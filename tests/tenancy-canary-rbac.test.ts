@@ -1262,4 +1262,23 @@ test('v10 kernel upgrade #3: tenancy_canary host-attested pre-existing victim_ba
   })
   assert.equal(evaluateTenancyCanary(base({ victimSetupExchange: victimIdDerived, probeExchange: probeIdDerived })).rejectedBy,
     'baseline_victim_marker_absent')
+
+  // FP 14 (Opus R3 B-N2a): GET collection baseline/anchor carrying request body or Range header MUST fail closed.
+  const attBodyFilter = tex({
+    exchangeId: 'att_body', seq: 2, method: 'GET', path: '/api/projects', ...ownerB,
+    requestBody: { filter: { name: 'zzz' }, limit: 1 }, responseJson: { projects: [] },
+  })
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: attBodyFilter, transcript: [attBodyFilter] })).rejectedBy,
+    'missing_attacker_baseline_control')
+  const victimBodyFilter = tex({
+    exchangeId: 'victim_list', seq: 1, method: 'GET', path: '/api/projects', ...ownerA,
+    requestBody: { scope: 'mine' }, responseJson: { projects: [{ id: BASELINE_ID, organization_id: 'org-a', name: 'Acme Q4 M&A' }] },
+  })
+  assert.equal(evaluateTenancyCanary(base({ victimSetupExchange: victimBodyFilter })).rejectedBy, 'missing_attacker_baseline_control')
+  const attRangeHdr = tex({
+    exchangeId: 'att_range', seq: 2, method: 'GET', path: '/api/projects', ...ownerB,
+    requestHeaders: { Range: 'items=0-0' }, responseJson: { projects: [] },
+  })
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: attRangeHdr, transcript: [attRangeHdr] })).rejectedBy,
+    'missing_attacker_baseline_control')
 })

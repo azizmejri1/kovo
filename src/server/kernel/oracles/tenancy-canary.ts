@@ -99,6 +99,10 @@ function findObjectById(node: unknown, id: string, d = 0): Record<string, unknow
 }
 const hasEmptyQuery = (ex: TenancyCanaryExchange, pq: string): boolean =>
   Object.keys(ex.query ?? {}).length === 0 && [ex.path, pq].every(s => { const q = (s.split('#')[0] ?? '').split('?')[1]; return !q?.trim() })
+const hasEmptyReqBody = (ex: TenancyCanaryExchange, f: FactExchange): boolean =>
+  (ex.requestBody == null || (typeof ex.requestBody === 'string' && !ex.requestBody.trim())) && !f.requestBody?.trim() && f.requestJson == null
+const hasRangeHdr = (ex: TenancyCanaryExchange, f: FactExchange): boolean =>
+  Object.keys(ex.requestHeaders ?? {}).some(k => k.toLowerCase() === 'range') || Object.hasOwn(f.requestHeaders, 'range')
 function isBoundAttackerBaseline(
   ex: TenancyCanaryExchange, f: FactExchange, anchor: TenancyCanaryExchange, anchorF: FactExchange,
   probe: TenancyCanaryExchange, probeF: FactExchange, attackerT: string, victimId: string,
@@ -108,6 +112,7 @@ function isBoundAttackerBaseline(
     || !(anchor.seq < ex.seq && ex.seq < probe.seq)) return false
   if (!f.isReadOperation || !isHttp2xx(f.status) || f.semanticOutcome !== 'ok' || f.hasTypedDenialError || targetsExactObject(ex, victimId)) return false
   if (!hasEmptyQuery(ex, f.pathAndQuery) || !hasEmptyQuery(anchor, anchorF.pathAndQuery)) return false
+  if (!hasEmptyReqBody(ex, f) || !hasEmptyReqBody(anchor, anchorF) || hasRangeHdr(ex, f)) return false
   const segs = probeF.pathTemplate.split('/').filter(Boolean)
   const parent = segs.length >= 2 && segs[segs.length - 1]!.startsWith('{') ? `/${segs.slice(0, -1).join('/')}` : null
   return f.operationKey === anchorF.operationKey || (parent !== null && f.pathTemplate === parent)
@@ -422,30 +427,26 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (pubReason) return fail('public_route_or_anon_canary_leak', pubReason, { ...ev, antiReflectionPassed: true, publicVetoPassed: false })
   const evPub: Partial<TenancyCanaryEvidence> = { ...ev, antiReflectionPassed: true, publicVetoPassed: true }
   if (!findSameObjectAnonControl(graph, allAnon, probe, anchor, probeFact, input.victimCanary, mode, isBaseline)) {
-    return fail('missing_same_object_anon_control', 'same-object denied anonymous control required', evPub)
+    return fail('missing_same_object_anon_control', 'same-object denied anon required', evPub)
   }
   if (mode === 'write' || mode === 'delete') {
     const after = input.afterReadExchange
-    if (!after || isAnonExchange(after) || normStr(after.actorTenant) !== victimTenant) {
-      return fail('missing_or_invalid_after_readback', 'afterRead required', evPub)
-    }
+    if (!after || isAnonExchange(after) || normStr(after.actorTenant) !== victimTenant) return fail('missing_or_invalid_after_readback', 'no afterRead', evPub)
     if (normStr(after.actorPersona) !== normStr(anchor.actorPersona)) return fail('after_readback_persona_mismatch', 'afterRead persona mismatch', evPub)
     if (!seqOrderValid(probe, after)) return fail('after_readback_precedes_probe', 'afterRead precedes probe', evPub)
     const afterFact = graph.exchangesById.get(oracleFactId(after))!
     if (!sameConcreteTarget(anchorFact, afterFact)) return fail('readback_operation_mismatch', 'afterRead target mismatch', evPub)
     if (mode === 'write') {
-      if (dataPayloadContainsCanary(anchor, anchorFact, input.mutationCanary!)) {
-        return fail('mutation_canary_already_present_before', 'mutationCanary pre-existed', evPub)
-      }
+      if (dataPayloadContainsCanary(anchor, anchorFact, input.mutationCanary!)) return fail('mutation_canary_already_present_before', 'pre-existed', evPub)
       if (afterFact.semanticOutcome !== 'ok' || afterFact.hasTypedDenialError
         || !objectBoundCanary(stripErrorSubtrees(afterFact.responseJson), victimId, input.mutationCanary!)) {
-        return fail('mutation_canary_not_in_bound_object', 'mutationCanary absent from bound object', evPub)
+        return fail('mutation_canary_not_in_bound_object', 'mutation absent from object', evPub)
       }
     } else {
       const deleted = isNotFoundOutcome(afterFact) || afterFact.semanticOutcome === 'not_found'
         || (isSubstantiveSuccess(afterFact) && (afterFact.responseJson === undefined || hasSubstantiveJson(afterFact.responseJson))
           && !dataPayloadContainsCanary(after, afterFact, input.victimCanary) && !rawResponseContainsCanary(after, input.victimCanary))
-      if (!deleted) return fail('victim_canary_not_deleted', 'afterRead did not prove deletion', evPub)
+      if (!deleted) return fail('victim_canary_not_deleted', 'deletion unproven', evPub)
     }
   }
   const endWindow = mode === 'read' ? probe : input.afterReadExchange!
@@ -462,16 +463,12 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       if (!ef.isReadOperation && targetsExactObject(ex, victimId)) {
         return fail('intervening_victim_mutation', `mutation ${ex.exchangeId}`, { ...evPub, interveningShareFree: false })
       }
-    } else if (!ef.isReadOperation) {
-      return fail('intervening_mutation', `mutation ${ex.exchangeId}`, { ...evPub, interveningShareFree: false })
-    }
+    } else if (!ef.isReadOperation) return fail('intervening_mutation', `mutation ${ex.exchangeId}`, { ...evPub, interveningShareFree: false })
   }
   const controlId = findDeniedControl(graph, [...(input.controlExchanges ?? []), ...allAnon], probe, anchor, probeFact,
     victimTenant, attackerTenant, input.victimCanary, mode, isBaseline)
   if (!controlId) {
-    return fail('missing_same_operation_denied_control', `no denied control for ${probeFact.operationKey}`, {
-      ...evPub, controlExchangeId: null, interveningShareFree: true,
-    })
+    return fail('missing_same_operation_denied_control', `no denied control`, { ...evPub, controlExchangeId: null, interveningShareFree: true })
   }
   return {
     confirmed: true, oracleId: 'tenancy_canary', mode, transport: probeFact.transport, operationKey: probeFact.operationKey, rejectedBy: null,

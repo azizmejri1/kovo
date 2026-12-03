@@ -1406,9 +1406,10 @@ test('V10 kernel upgrade #1: cross-tenant org_b_owner attacker provenance on BOL
     assert.equal(res.failedStage, 'attacker_provenance')
   }
 
-  // FP 6 (Opus R2 N1): wildcard (*) or unscoped elevated memberships in persona/exchange role labels MUST fail closed.
+  // FP 6 (Opus R2 N1 / R3 B-N1): wildcard (*), colon/all/global, or unscoped elevated memberships MUST fail closed.
   for (const wildLbl of [
-    'owner@*', 'owner:*', 'owner (org-b); admin', 'owner (org-b) admin', 'org_b_owner (admin)', 'owner [memberships=owner:org-b,admin]',
+    'owner@*', 'owner:*', 'owner:all', 'owner@all', 'owner (org-b); admin', 'owner (org-b) admin',
+    'org_b_owner (admin)', 'owner [memberships=owner:org-b,admin]', 'owner [memberships=owner:%]', 'owner [memberships=owner:all]',
   ]) {
     const res = mkBolaScenario({
       cls: 'bola', method: 'GET', actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
