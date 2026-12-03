@@ -21,7 +21,8 @@ import { host, plural } from '../format.ts'
 import { FIX_STATE_LABEL, FixStatePill, SevCell, SevGlyph, StatusGlyph } from '../glyphs.tsx'
 import { Icon } from '../icons.tsx'
 import { useShortcuts } from '../keyboard.tsx'
-import { prettyCat, SEV_LABEL, SEV_ORDER } from '../meta.ts'
+import { SEV_LABEL, SEV_ORDER } from '../meta.ts'
+import { displayTitle, humanizeCategory } from './finding-proof-cards.tsx'
 import type { FindingRow } from '../model.ts'
 import { useListNav, useNav, useViewState } from '../nav.tsx'
 import type { InspectorMap } from '../pane.tsx'
@@ -98,7 +99,7 @@ function groupKey(r: Row, g: Group, suppressedTab: boolean): [string, string, Re
   switch (g) {
     case 'severity': return [r.effectiveSeverity, SEV_LABEL[r.effectiveSeverity] ?? r.effectiveSeverity, <SevGlyph sev={r.effectiveSeverity} />, SEV_ORDER[r.effectiveSeverity] ?? 9]
     case 'fix': return [r.fix, FIX_STATE_LABEL[r.fix], <StatusGlyph status={r.fix === 'verified_fixed' ? 'fixed' : r.fix === 'still_reproducible' ? 'failed' : r.fix === 'verifying' ? 'running' : 'pending'} />, FIX_ORDER[r.fix]]
-    case 'category': { const c = prettyCat(r.finding.category); return [c, c, <span className="inline-flex text-fg-subtle"><Icon name="grid" /></span>, c] }
+    case 'category': { const c = humanizeCategory(r.finding.category); return [c, c, <span className="inline-flex text-fg-subtle"><Icon name="grid" /></span>, c] }
     case 'status': return [r.bucket, TAB_LABEL[r.bucket], bucketGlyph(r.bucket), BUCKET_ORDER[r.bucket]]
     default: { const h = host(r.finding.origin) || '—'; return [h, h, <span className="inline-flex text-fg-subtle"><Icon name="globe" /></span>, h] }
   }
@@ -249,13 +250,13 @@ function FindingRowView({ r, group, showFix, density, cur, onClick, style }: {
   >
     <SevCell sev={r.effectiveSeverity} machine={r.severityOverridden ? r.machineSeverity : null} />
     <span className="inline-flex size-3.5 flex-none items-center justify-center" title={TAB_LABEL[r.bucket]}>{bucketGlyph(r.bucket)}</span>
-    <span data-slot="finding-title" className="min-w-[38%] flex-1 truncate text-fg" title={f.title || undefined}>
-      <FindingTitle title={f.title} />
+    <span data-slot="finding-title" className="min-w-[38%] flex-1 truncate text-fg" title={displayTitle(f.title) || undefined}>
+      <FindingTitle title={displayTitle(f.title)} />
     </span>
     {r.bucket === 'needs_review' && <Tag tone="warn" className="flex-none">Needs review</Tag>}
     <FindingTriageBadges triage={triage} />
     {showFix && <span className="flex w-[124px] flex-none"><FixStatePill state={r.fix} /></span>}
-    {f.category && group !== 'category' && <span className={cn('min-w-0 max-w-[155px] shrink truncate text-[12px] text-fg-subtle max-[1360px]:hidden', (badges || showFix) && 'max-[1440px]:hidden')} title={prettyCat(f.category)}>{prettyCat(f.category)}</span>}
+    {f.category && group !== 'category' && <span className={cn('min-w-0 max-w-[155px] shrink truncate text-[12px] text-fg-subtle max-[1360px]:hidden', (badges || showFix) && 'max-[1440px]:hidden')} title={humanizeCategory(f.category)}>{humanizeCategory(f.category)}</span>}
     {group !== 'origin' && <span className="w-[150px] min-w-0 shrink truncate text-right font-mono text-[12px] text-fg-subtle max-[1320px]:w-[120px] max-[1180px]:hidden" title={host(f.origin) || undefined}>{host(f.origin)}</span>}
   </div>
 }

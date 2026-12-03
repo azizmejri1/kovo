@@ -21,13 +21,18 @@ import { CopyMorphIcon, FIX_STATE_LABEL, SevGlyph, StatusGlyph, useCopyFlash } f
 import { Icon } from '../icons.tsx'
 import type { IconName } from '../icons.tsx'
 import { useShortcuts } from '../keyboard.tsx'
-import { covCat, normFStatus, prettyCat, SEV_LABEL, stLabel } from '../meta.ts'
+import { covCat, normFStatus, SEV_LABEL, stLabel } from '../meta.ts'
 import type { Detail, FindingRow } from '../model.ts'
 import { useLinks } from '../nav.tsx'
 import { ExchangeLink, PaneBody, PaneFooter, PaneHeader } from '../pane.tsx'
 import type { InspectorProps } from '../pane.tsx'
 import { useToast } from '../toast.tsx'
 import { cn, runBtn, runDdItem, RW } from '../tw.ts'
+import {
+  AccessSequenceCard, classifyProofFamily, decideControlVariant, extractRateLimitProof, extractUploadPolicyProof, humanizeCategory,
+  presentFinding, RateLimitBucketCard, ReproduceBlock, reproExchangeIdFor, reproTargetOf, UploadPolicyCard,
+} from './finding-proof-cards.tsx'
+import type { FindingPresentation, ProofFamily, ProofPairDecision, RateLimitProof, ReproTarget, UploadPolicyProof } from './finding-proof-cards.tsx'
 import { getTriageStatusMeta, getTriageStatusOptions } from './findings.tsx'
 import type { FindingWithTriage } from './findings.tsx'
 import { CodeLocations, extractReplayInfraFailure, FoundBy, OnSurface, redactedCurlFor, ReplayFailureCallout } from './queue-read.tsx'
@@ -69,6 +74,8 @@ export interface CompositeDagHopSummary {
   consumedCapabilities: string[]
   isTerminal: boolean
   patchBrokeHere: boolean
+  /** Broker exchanges recorded for this hop (used to show the hop's final HTTP status). */
+  exchangeIds: string[]
 }
 
 export interface CompositeDagEdgeSummary {
@@ -257,6 +264,10 @@ export function extractCompositeProofSummary(
       consumedCapabilities: asStringList(raw.consumedCapabilities),
       isTerminal: hopId === terminalHopId,
       patchBrokeHere: patchBrokeHopId === hopId,
+      exchangeIds: [
+        ...asStringList(raw.exchangeIds),
+        ...(hopId === terminalHopId && typeof terminalImpact.terminalExchangeId === 'string' ? [terminalImpact.terminalExchangeId] : []),
+      ],
     }
   })
 
@@ -302,18 +313,25 @@ export function extractCompositeProofSummary(
  * Multi-hop CompositeProofReceipt card shared by FindingInspector and ReportView: one surface with the
  * chain header, the hop timeline (`children`, normally the lazily loaded `CompositeDagRail`) and the
  * terminal impact. Without a rail (static / SSR contexts) it lists the causal bindings inline.
+ * `variant="plain"` (Finding inspector) renders the same chain as a plain-English attack sequence and
+ * leaves chain ids / replay mode / oracle family to the inspector's Technical details.
  */
 export function CompositeProofDagCard({
   summary,
   title,
   compact = false,
+  variant = 'technical',
   children,
 }: {
   summary: CompositeDagSummary
   title?: string
   compact?: boolean
+  variant?: 'technical' | 'plain'
   children?: ReactNode
 }) {
+  if (variant === 'plain') {
+    return <AccessSequenceCard steps={summary.hops.length} confirmed={summary.confirmed} claimedImpact={summary.claimedImpact || null}>{children}</AccessSequenceCard>
+  }
   const modeLabel = summary.replayMode === 'fresh_clean_replay' ? 'Mode-A · fresh replay' : 'Mode-B · transcript'
   const oracleLabel = summary.confirmed === true
     ? 'Terminal oracle: Confirmed'
@@ -612,6 +630,7 @@ function TriagePopover({ runId, f }: { runId: string; f: FindingWithTriage }) {
 const loadProof = () => import('./proof-viewers.tsx')
 const ReceiptView = lazy(() => loadProof().then(m => ({ default: m.ReceiptView })))
 const ControlVariantCells = lazy(() => loadProof().then(m => ({ default: m.ControlVariantCells })))
+const ReceiptTree = lazy(() => loadProof().then(m => ({ default: m.ReceiptTree })))
 /** Lazily loaded `CompositeDagRail` (code-split proof viewers chunk), shared with ReportView. */
 export const LazyDagRail = lazy(() => loadProof().then(m => ({ default: m.CompositeDagRail })))
 
@@ -840,7 +859,7 @@ function findingPropRows(
 ): [ReactNode, ReactNode, (() => void)?][] {
   const rows: [ReactNode, ReactNode, (() => void)?][] = []
   if (f.origin) rows.push(['Origin', <HostLabel host={host(f.origin)} max={36} className="font-mono text-[12px]" />, on.origin])
-  rows.push(['Category', prettyCat(f.category), on.category])
+  rows.push(['Category', humanizeCategory(f.category), on.category])
   if (f.cwe) rows.push(['Weakness', <span className="font-mono text-[12px]" title={f.cwe}>{f.cwe}</span>])
   if (f.verificationTier) rows.push(['Verified', TIER_L[f.verificationTier] ?? cap(f.verificationTier)])
   if (spans.length > 1) {
@@ -857,7 +876,7 @@ const FIX_TAG_TONE: Record<FindingFixState, string> = {
 }
 
 /** Beat 1: the single elevated verdict surface (status, effective severity, Verify Fix outcome, summary, control vs. variant). */
-function VerdictCard({ f, st, sev, machineSev, fix, triage, replay, noReceipt }: {
+function VerdictCard({ f, st, sev, machineSev, fix, triage, replay, noReceipt, view, cv }: {
   f: FindingRow
   st: ReturnType<typeof normFStatus>
   sev: string
@@ -866,11 +885,13 @@ function VerdictCard({ f, st, sev, machineSev, fix, triage, replay, noReceipt }:
   triage: FindingWithTriage['operatorTriage']
   replay?: ReplayRow
   noReceipt: boolean
+  view: FindingPresentation
+  cv: ProofPairDecision
 }) {
   const triageMeta = triage && triage.status !== 'open' ? getTriageStatusMeta(triage.status) : null
   const fixText = fix.state === 'none' ? null
     : [(st === 'confirmed' ? 'Confirmed' : stLabel(st)) + ' → ' + FIX_STATE_LABEL[fix.state], fix.at ? fmtDate(fix.at) : ''].filter(Boolean).join(' · ')
-  const summary = firstSentence(f.reason)
+  const summary = view.summary
   return <section data-slot="verdict-card" aria-label="Verdict" className="mb-4 min-w-0 rounded-[10px] bg-raise p-3 shadow-[0_0_0_1px_var(--line-2),var(--shadow-sm)]">
     <div className="mb-2 flex min-w-0 flex-wrap items-center gap-1.5">
       <Tag tone={st === 'confirmed' ? 'accent' : st === 'static_verified' ? 'solid' : st === 'needs_review' ? 'warn' : undefined} className={BADGE_FADE}><StatusGlyph status={st} />{stLabel(st)}</Tag>
@@ -887,25 +908,50 @@ function VerdictCard({ f, st, sev, machineSev, fix, triage, replay, noReceipt }:
       <Icon name="alert" className="mt-0.5 flex-none text-warn" />
       <span><b className="font-medium text-fg">Needs review</b> — the policy judge found supporting evidence but could not confirm it by replay. Review the evidence before reporting this finding.</span>
     </div>}
-    <h2 className="m-0 mb-1.5 break-words text-[15px] font-semibold leading-[22px] tracking-[-0.012em] text-fg"><FindingTitle title={f.title} /></h2>
-    {summary && <p data-slot="verdict-summary" className="m-0 mb-2.5 line-clamp-2 text-[12.5px] leading-[19px] text-fg-muted" title={f.reason}>{summary}</p>}
-    <Suspense fallback={<div className="h-[44px]" aria-hidden="true" />}>
-      <ControlVariantCells diff={replay?.lastVerificationDiff} proofReceipt={replay?.proofReceipt} exchangeIds={f.exchangeIds ?? []} />
-    </Suspense>
+    <h2 className="m-0 mb-1.5 break-words text-[15px] font-semibold leading-[22px] tracking-[-0.012em] text-fg"><FindingTitle title={view.title} /></h2>
+    {summary && <p data-slot="verdict-summary" className={cn('m-0 break-words text-[12.5px] leading-[19px] text-fg-muted', cv.show && 'mb-2.5')}>{summary}</p>}
+    {cv.show && <Suspense fallback={<div className="h-[44px]" aria-hidden="true" />}>
+      <ControlVariantCells diff={replay?.lastVerificationDiff} proofReceipt={replay?.proofReceipt} exchangeIds={f.exchangeIds ?? []} pair={cv.pair} />
+    </Suspense>}
   </section>
 }
 
-/** Beat 2: evidence — expected/observed, structured receipt diff, composite chain rail and cited exchanges. */
-function ProofBeat({ f, st, replay, dag, exIds }: { f: FindingRow; st: string; replay?: ReplayRow; dag: CompositeDagSummary | null; exIds: readonly string[] }) {
+export interface ProofCards {
+  family: ProofFamily
+  upload: UploadPolicyProof | null
+  rateLimit: RateLimitProof | null
+  mintedAtMs: number | null
+  cv: ProofPairDecision
+  reproId?: string
+  reproFallback: ReproTarget | null
+}
+
+/** Beat 2: evidence — oracle-aware proof card, expected/observed, control vs. variant diff, inline repro and cited exchanges. */
+function ProofBeat({ f, st, replay, dag, exIds, view, cards }: {
+  f: FindingRow
+  st: string
+  replay?: ReplayRow
+  dag: CompositeDagSummary | null
+  exIds: readonly string[]
+  view: FindingPresentation
+  cards: ProofCards
+}) {
   const model = useRunModel()
   const obs = f.check?.observed
   const hasCheck = Boolean(f.check && (f.check.expected || obs !== undefined))
-  const longReason = Boolean(f.reason && firstSentence(f.reason) !== f.reason.trim())
-  if (!hasCheck && !replay && !dag && !exIds.length && !longReason) return null
+  const longReason = !view.reasonIsMachine && Boolean(f.reason && firstSentence(f.reason) !== f.reason.trim())
+  const hasRepro = Boolean(cards.reproId || cards.reproFallback?.origin)
+  const familyCard = cards.family === 'upload_policy' && cards.upload
+    ? <UploadPolicyCard proof={cards.upload} mintedAtMs={cards.mintedAtMs} />
+    : cards.family === 'xff_ratelimit' && cards.rateLimit
+      ? <RateLimitBucketCard proof={cards.rateLimit} />
+      : null
+  if (!hasCheck && !replay && !dag && !exIds.length && !longReason && !familyCard && !hasRepro) return null
   return <Disclosure title="Proof" defaultOpen={st === 'confirmed' || st === 'needs_review'}
     right={[replay ? 'receipt' : '', exIds.length ? plural(exIds.length, 'exchange') : ''].filter(Boolean).join(' · ') || undefined}>
     <div data-slot="proof-beat" className="min-w-0 pt-1">
       {longReason && <p className="mb-2.5! text-fg!">{f.reason}</p>}
+      {familyCard}
       {hasCheck && <div className={cn(RW.cmp, 'divide-y divide-line')}>
         <div className="grid grid-cols-[72px_1fr] text-[12px] leading-[18px]">
           <span className="min-w-0 border-r border-line bg-sunk px-2.5 py-[7px] text-fg-subtle">Expected</span>
@@ -917,9 +963,10 @@ function ProofBeat({ f, st, replay, dag, exIds }: { f: FindingRow; st: string; r
         </div>
       </div>}
       <Suspense fallback={<p className="text-[12px]! text-fg-subtle!">Loading proof…</p>}>
-        {replay && <ReceiptView diff={replay.lastVerificationDiff} proofReceipt={replay.proofReceipt} exchangeIds={exIds} />}
-        {dag && <CompositeProofDagCard summary={dag} compact><LazyDagRail summary={dag} /></CompositeProofDagCard>}
+        {dag && <CompositeProofDagCard summary={dag} variant="plain"><LazyDagRail summary={dag} /></CompositeProofDagCard>}
+        {replay && cards.cv.show && <ReceiptView diff={replay.lastVerificationDiff} proofReceipt={replay.proofReceipt} exchangeIds={exIds} pair={cards.cv.pair} />}
       </Suspense>
+      {hasRepro && <ReproduceBlock exchangeId={cards.reproId} fallback={cards.reproFallback} />}
       {exIds.length > 0 && <div data-slot="proof-exchanges" className="mb-1">
         {exIds.slice(0, 3).map(id => <ExchangeLink key={id} id={id} showHost={model.exchangeById.get(id)?.origin !== f.origin} />)}
         {exIds.length > 3 && <p className="mt-1! text-[12px]! text-fg-subtle!">{plural(exIds.length - 3, 'more exchange')} under Technical details.</p>}
@@ -968,8 +1015,37 @@ export function FindingInspector({ sel }: InspectorProps) {
   const fixLabel = fix.state === 'none' ? null : FIX_STATE_LABEL[fix.state]
   const hasPatches = (model.detail.patchProposals ?? []).some(p => p.findingId === f.id)
 
+  // Oracle-aware proof: classify the proof family, parse its evidence, and decide whether a genuine
+  // control vs. variant pair exists (policy inspections and multi-phase bursts never get one).
+  const family = classifyProofFamily(f, replay?.proofReceipt, Boolean(compositeDag))
+  const upload = family === 'upload_policy' ? extractUploadPolicyProof(f, replay?.proofReceipt) : null
+  const rateLimit = family === 'xff_ratelimit' ? extractRateLimitProof(f, replay?.proofReceipt) : null
+  const cv = decideControlVariant({ family, diff: replay?.lastVerificationDiff, proofReceipt: replay?.proofReceipt, exchangeIds: exIds, statusOf: id => model.exchangeById.get(id)?.status })
+  const view = presentFinding(f, family, { upload, rateLimit, steps: compositeDag?.hops.length, claimedImpact: compositeDag?.claimedImpact })
+  const reproId = reproExchangeIdFor(family, { upload, rateLimit }, exIds, id => model.exchangeById.has(id))
+  const cards: ProofCards = {
+    family, upload, rateLimit, cv, reproId,
+    mintedAtMs: upload?.signedExchangeId ? model.exchangeById.get(upload.signedExchangeId)?.createdAt ?? null : null,
+    reproFallback: reproTargetOf(replay?.proofReceipt),
+  }
+  const oracleRule = replay?.proofReceipt && typeof replay.proofReceipt === 'object'
+    ? (replay.proofReceipt as { verification?: { rule?: unknown } }).verification?.rule
+    : undefined
+  const internals: [ReactNode, ReactNode][] = [
+    ...(typeof oracleRule === 'string' && oracleRule ? [['Oracle', <span className="font-mono text-[12px]">{oracleRule}</span>] as [ReactNode, ReactNode]] : []),
+    ...(compositeDag ? [
+      ['Chain ID', <span className="min-w-0 truncate font-mono text-[12px]" title={compositeDag.chainId}>{compositeDag.chainId}</span>],
+      ['Replay mode', compositeDag.replayMode === 'fresh_clean_replay' ? 'Mode-A · fresh replay' : 'Mode-B · transcript'],
+      ...(compositeDag.terminalOracleFamily ? [['Terminal oracle', <span className="font-mono text-[12px]">{compositeDag.terminalOracleFamily}</span>]] : []),
+      ['Terminal hop', <span className="font-mono text-[12px]">{compositeDag.terminalHopId}</span>],
+      ...(compositeDag.patchBrokeHopId ? [['Patch broke at', <span className="font-mono text-[12px]">{compositeDag.patchBrokeHopId}</span>]] : []),
+    ] as [ReactNode, ReactNode][] : []),
+  ]
+  const machineReason = view.reasonIsMachine && f.reason?.trim() ? f.reason.trim() : null
+  const chainVerdict = compositeDag?.verificationReason && compositeDag.verificationReason !== machineReason ? compositeDag.verificationReason : null
+
   const hasTechnicalDetails = Boolean(
-    f.verification || replay || f.counterevidence
+    f.verification || replay || f.counterevidence || internals.length || machineReason
     || f.confidenceRationale || f.severityChangeConditions || f.runtimeProofGap
     || workers.length || cat || exIds.length || evs.length,
   )
@@ -986,7 +1062,7 @@ export function FindingInspector({ sel }: InspectorProps) {
     <PaneBody><div className={cn(RW.detail, 'pb-6 [overflow-wrap:anywhere]')}>
       {superseded && <div className={bannerCls}><Icon name="alert" /><span>Superseded by a newer finding.</span>
         <button type="button" className={cn(runBtn({ variant: 'ghost' }), 'ml-auto')} onClick={() => links.finding(superseded.id)}>Open<Icon name="arrowR" /></button></div>}
-      <VerdictCard f={f} st={st} sev={sev} machineSev={machineSev} fix={fix} triage={triage} replay={replay}
+      <VerdictCard f={f} st={st} sev={sev} machineSev={machineSev} fix={fix} triage={triage} replay={replay} view={view} cv={cv}
         noReceipt={st === 'confirmed' && !replay && !evs.length && !exIds.length} />
       {replayInfraFailure && <ReplayFailureCallout reason={replayInfraFailure} />}
       <Props rows={findingPropRows(f, spans, {
@@ -994,14 +1070,14 @@ export function FindingInspector({ sel }: InspectorProps) {
         category: cat ? () => links.cell(f.origin, cat) : undefined,
       })} />
 
-      {f.impact && <Section title="Why it matters"><p>{f.impact}</p></Section>}
+      {view.impact && <Section title="Why it matters"><p><ProseWithCode>{view.impact}</ProseWithCode></p></Section>}
 
-      <ProofBeat f={f} st={st} replay={replay} dag={compositeDag} exIds={exIds} />
+      <ProofBeat f={f} st={st} replay={replay} dag={compositeDag} exIds={exIds} view={view} cards={cards} />
 
-      {(f.remediation || f.recheck || codeLocs.length > 0 || canGeneratePatch(f) || hasPatches || retests.length > 0) && <Section title="Fix" right={fixLabel ?? undefined}>
-        {f.remediation && <p><ProseWithCode>{f.remediation}</ProseWithCode></p>}
-        {f.recheck && <p><b className="font-medium text-fg">Recheck.</b> <ProseWithCode>{f.recheck}</ProseWithCode></p>}
-        {!f.remediation && !f.recheck && !codeLocs.length && <p className="text-fg-subtle!">No remediation guidance was recorded for this finding.</p>}
+      {(view.remediation || view.recheck || codeLocs.length > 0 || canGeneratePatch(f) || hasPatches || retests.length > 0) && <Section title="Fix" right={fixLabel ?? undefined}>
+        {view.remediation && <p><ProseWithCode>{view.remediation}</ProseWithCode></p>}
+        {view.recheck && <p><b className="font-medium text-fg">Recheck.</b> <ProseWithCode>{view.recheck}</ProseWithCode></p>}
+        {!view.remediation && !view.recheck && !codeLocs.length && <p className="text-fg-subtle!">No remediation guidance was recorded for this finding.</p>}
         <CodeLocations codeLocs={codeLocs} />
         <FixHistory f={f} replay={replay} />
       </Section>}
@@ -1011,9 +1087,17 @@ export function FindingInspector({ sel }: InspectorProps) {
           ['Kind', <>{chain ? <><Icon name="chain" />Multi-step chain</> : 'Baseline check'}{f.check?.id && !chain && <span className="font-mono text-[12px] text-fg-subtle">{f.check.id}</span>}</>],
           ...(f.confidence ? [['Confidence', cap(f.confidence)] as [string, ReactNode]] : []),
         ]} />
+        {(internals.length > 0 || machineReason || chainVerdict) && <Section title="Proof internals">
+          <div data-slot="proof-internals">
+            {internals.length > 0 && <Props className="mb-2" rows={internals} />}
+            {machineReason && <p data-slot="kernel-verdict"><b className="font-medium text-fg">Kernel verdict.</b> <span className="font-mono text-[11.5px]">{machineReason}</span></p>}
+            {chainVerdict && <p><b className="font-medium text-fg">Chain verdict.</b> {chainVerdict}</p>}
+          </div>
+        </Section>}
+        {replay && !cv.show && <Suspense fallback={null}><ReceiptTree diff={replay.lastVerificationDiff} proofReceipt={replay.proofReceipt} /></Suspense>}
         {f.verification && <Section title="Verification"><p>{f.verification}</p></Section>}
         {replay && <Section title="Automated replay" right={replay.verifiedInline ? 'Verified inline' : plural(replay.attemptCount, 'attempt')}>
-          <p title={`Replay spec ${replay.id}`}>Automated replay over {(replay.sourceOrigins ?? []).map(host).filter(Boolean).join(', ') || 'the recorded origins'}. Re-sends the recorded HTTP requests directly and compares control vs. variant responses; the structured receipt is under Proof.</p>
+          <p title={`Replay spec ${replay.id}`}>Automated replay over {(replay.sourceOrigins ?? []).map(host).filter(Boolean).join(', ') || 'the recorded origins'}. {cv.show ? 'Re-sends the recorded HTTP requests directly and compares control vs. variant responses; the structured receipt is under Proof.' : 'Re-sends the recorded HTTP requests directly and re-checks the oracle; the structured receipt is below.'}</p>
           {typeof diff === 'string' && diff.trim() && <pre className={RW.pre}>{text(diff)}</pre>}
         </Section>}
         {f.counterevidence && <Section title="Counterevidence"><p>{f.counterevidence}</p></Section>}
@@ -1050,6 +1134,6 @@ export function FindingInspector({ sel }: InspectorProps) {
         </Section>}
       </Disclosure>}
     </div></PaneBody>
-    <FindingFooter f={f} replay={replay} primaryExchangeId={primaryExchangeId} fix={fix} fixLabel={fixLabel} />
+    <FindingFooter f={f} replay={replay} primaryExchangeId={reproId ?? primaryExchangeId} fix={fix} fixLabel={fixLabel} />
   </>
 }

@@ -17,6 +17,7 @@ import { Icon } from '../icons.tsx'
 import type { FullExchange } from '../data.tsx'
 import type { Exchange } from '../model.ts'
 import { cn, httpCodeClass, runBtn, RW } from '../tw.ts'
+import { differentialExchangePair, hopStatus, humanActor, NON_DIFFERENTIAL_ORACLES, parseLooseJson, receiptOracleId, statusClass, statusText } from './finding-proof-cards.tsx'
 import { CompositeProofDagCard, EDGE_KIND_LABEL, extractCompositeProofSummary } from './findings-inspector.tsx'
 import type { CompositeDagEdgeSummary, CompositeDagSummary } from './findings-inspector.tsx'
 
@@ -186,7 +187,10 @@ export function normalizeReceiptComparison(input: {
   const controlStep = steps.find(s => CONTROL_ROLE_RE.test(role(s))) ?? null
   const variantStep = [...steps].reverse().find(s => s !== controlStep && VARIANT_ROLE_RE.test(role(s)))
     ?? [...steps].reverse().find(s => s !== controlStep) ?? null
-  const paired = Boolean((controlStep && variantStep) || (input.control && input.variant))
+  // A genuine differential needs a control/variant step pair, or two exchanges of which at least one
+  // resolved with a real status. Policy-inspection / multi-phase oracles never render as a pair.
+  const exchangePair = Boolean(input.control && input.variant && (num(input.control.status) !== null || num(input.variant.status) !== null))
+  const paired = !NON_DIFFERENTIAL_ORACLES.has(receiptOracleId(input.proofReceipt) ?? '') && Boolean((controlStep && variantStep) || exchangePair)
   const control = paired ? mergeSide(sideFromStep(controlStep), sideFromExchange(input.control)) : EMPTY_SIDE
   const variant = paired ? mergeSide(sideFromStep(variantStep), sideFromExchange(input.variant)) : EMPTY_SIDE
   const row = (key: string, label: string, c: string, v: string, mono = true): ReceiptComparisonRow =>
@@ -298,6 +302,41 @@ function ComparisonTable({ rows, slot, labels = ['Control', 'Variant'] }: { rows
 
 const MAX_CHILDREN = 200
 
+/**
+ * Middle-truncate at word boundaries: the head ends and the tail starts on whitespace / punctuation
+ * when one is close by, so collapsed values never clip mid-word. Never longer than `max`.
+ */
+export function wordTruncate(s: string, max = 64): string {
+  if (s.length <= max) return s
+  const keep = Math.max(2, max - 1)
+  let head = s.slice(0, Math.ceil(keep / 2))
+  let tail = s.slice(s.length - (keep - head.length))
+  // Prefer whitespace boundaries; fall back to punctuation (kept on the head, skipped on the tail).
+  const hs = head.search(/\s\S*$/), hp = head.search(/[,;:/._-][^,;:/._-]*$/)
+  const hb = hs >= head.length - 12 && hs > 8 ? hs : hp >= head.length - 12 && hp > 8 ? hp + 1 : -1
+  if (hb > 0) head = head.slice(0, hb)
+  const ts = tail.search(/\s/), tp = tail.search(/[,;:/._-]/)
+  const tb = ts >= 0 && ts < 12 ? ts : tp >= 0 && tp < 12 ? tp + 1 : -1
+  if (tb >= 0 && tail.length - tb > 8) tail = tail.slice(tb)
+  const spaced = /\s$/.test(head) || /^\s/.test(tail)
+  const out = spaced ? `${head.trimEnd()} … ${tail.trimStart()}` : head + '…' + tail
+  return out.length <= max ? out : middleTruncate(s, max)
+}
+
+/** A JSON-encoded string value (e.g. `verification.observed`) parsed for display, redacted; null otherwise. */
+function parsedJsonString(value: string): { value: unknown; truncated: boolean } | null {
+  const t = value.trim()
+  if (t.length < 2 || !/^["{[]/.test(t)) return null
+  try {
+    let v: unknown = JSON.parse(t)
+    if (typeof v === 'string') v = JSON.parse(v)
+    return v && typeof v === 'object' ? { value: redactForClipboard(v), truncated: false } : null
+  } catch {
+    const loose = parseLooseJson(t)
+    return loose ? { value: redactForClipboard(loose.value), truncated: true } : null
+  }
+}
+
 function JsonString({ value }: { value: string }) {
   const [open, setOpen] = useState(false)
   if (value.length <= 64) return <span className="text-fg [overflow-wrap:anywhere]">&quot;{value}&quot;</span>
@@ -305,10 +344,10 @@ function JsonString({ value }: { value: string }) {
     type="button"
     data-slot="json-truncated"
     data-expanded={open || undefined}
-    className="h-auto min-w-0 cursor-pointer whitespace-normal rounded-[3px] border-0 bg-transparent p-0 text-left font-mono text-[11.5px] text-fg shadow-none [overflow-wrap:anywhere] hover:bg-hover"
+    className="h-auto min-w-0 cursor-pointer whitespace-pre-wrap rounded-[3px] border-0 bg-transparent p-0 text-left font-mono text-[11.5px] text-fg shadow-none [overflow-wrap:anywhere] hover:bg-hover"
     title={open ? 'Collapse value' : `Show all ${fmtN(value.length)} characters`}
     onClick={() => setOpen(o => !o)}
-  >&quot;{open ? value : middleTruncate(value, 64)}&quot;</button>
+  >&quot;{open ? value : wordTruncate(value, 64)}&quot;</button>
 }
 
 function JsonLeaf({ value }: { value: unknown }) {
@@ -320,9 +359,12 @@ function JsonLeaf({ value }: { value: unknown }) {
   return <JsonString value={String(value)} />
 }
 
-function JsonNode({ name, value, depth }: { name: string | null; value: unknown; depth: number }) {
+function JsonNode({ name, value: raw, depth }: { name: string | null; value: unknown; depth: number }) {
+  // JSON-encoded strings (e.g. `verification.observed`) render as nested keys, not one clipped string.
+  const parsed = useMemo(() => (typeof raw === 'string' ? parsedJsonString(raw) : null), [raw])
+  const value = parsed ? parsed.value : raw
   const isObj = value !== null && typeof value === 'object'
-  const [open, setOpen] = useState(depth < 2)
+  const [open, setOpen] = useState(depth < 2 || Boolean(parsed && depth < 4))
   const keyEl = name != null && <span className="flex-none text-fg-subtle">{name}:</span>
   if (!isObj) {
     return <div className="group flex min-w-0 items-start gap-1.5 py-px" data-slot="json-leaf">
@@ -342,6 +384,7 @@ function JsonNode({ name, value, depth }: { name: string | null; value: unknown;
       <Icon name="chev" className={cn('flex-none text-fg-subtle transition-transform duration-[var(--d2)] ease-kovo', !open && '-rotate-90')} />
       {name != null && <span className="text-fg-subtle">{name}:</span>}
       <span className="text-fg-faint">{summary}</span>
+      {parsed && <span data-slot="json-parsed" className="font-sans text-[11px] text-fg-subtle">{parsed.truncated ? 'parsed JSON · truncated' : 'parsed JSON'}</span>}
     </button>
     {open && <div className="ml-[5px] min-w-0 border-l border-line pl-2.5">
       {entries.slice(0, MAX_CHILDREN).map(([k, v]) => <JsonNode key={k} name={k} value={v} depth={depth + 1} />)}
@@ -371,11 +414,10 @@ export function JsonTree({ value, title = 'Structured receipt' }: { value: unkno
 
 // ---------------------------------------------------------------- ReceiptView
 
-function useReceiptComparison(diff: unknown, proofReceipt: unknown, exchangeIds: readonly string[]): ReceiptComparison {
+function useReceiptComparison(diff: unknown, proofReceipt: unknown, exchangeIds: readonly string[], pair?: readonly [string, string] | null): ReceiptComparison {
   const model = useRunModel()
-  const fromReceipt = receiptExchangeIds(proofReceipt)
-  const ids = fromReceipt.length >= 2 ? fromReceipt : exchangeIds
-  const [cId, vId] = ids.length >= 2 ? [ids[0]!, ids[1]!] : ['', '']
+  // Only a genuine two-exchange differential backs the cells: never the first two entries of a burst or chain.
+  const [cId, vId] = (pair === undefined ? differentialExchangePair(proofReceipt, exchangeIds) : pair) ?? ['', '']
   const cFull = useFullExchange(cId, Boolean(cId))
   const vFull = useFullExchange(vId, Boolean(vId))
   const control: ReceiptExchangeLike | null = cId ? (cFull ?? model.exchangeById.get(cId) ?? null) : null
@@ -384,8 +426,8 @@ function useReceiptComparison(diff: unknown, proofReceipt: unknown, exchangeIds:
 }
 
 /** Structured receipt diff: Control | Variant table (differences tinted) and a redacted JSON tree. */
-export function ReceiptView({ diff, proofReceipt, exchangeIds = [] }: { diff?: unknown; proofReceipt?: unknown; exchangeIds?: readonly string[] }) {
-  const cmp = useReceiptComparison(diff, proofReceipt, exchangeIds)
+export function ReceiptView({ diff, proofReceipt, exchangeIds = [], pair }: { diff?: unknown; proofReceipt?: unknown; exchangeIds?: readonly string[]; pair?: readonly [string, string] | null }) {
+  const cmp = useReceiptComparison(diff, proofReceipt, exchangeIds, pair)
   return <div data-slot="receipt-view" className="mb-3 min-w-0">
     {cmp.paired
       ? <ComparisonTable rows={cmp.rows} slot="receipt-table" />
@@ -394,9 +436,17 @@ export function ReceiptView({ diff, proofReceipt, exchangeIds = [] }: { diff?: u
   </div>
 }
 
+/** Redacted structured receipt tree alone (for proofs that are not a control vs. variant pair). */
+export function ReceiptTree({ diff, proofReceipt, title }: { diff?: unknown; proofReceipt?: unknown; title?: string }) {
+  const tree = useMemo(() => normalizeReceiptComparison({ diff, proofReceipt }).tree, [diff, proofReceipt])
+  return tree == null ? null : <div data-slot="receipt-tree" className="mb-3 min-w-0"><JsonTree value={tree} title={title} /></div>
+}
+
 /** Verdict-card outcome: control and variant as two `status · bytes · timing` mono cells. */
-export function ControlVariantCells({ diff, proofReceipt, exchangeIds = [] }: { diff?: unknown; proofReceipt?: unknown; exchangeIds?: readonly string[] }) {
-  const cmp = useReceiptComparison(diff, proofReceipt, exchangeIds)
+export function ControlVariantCells({ diff, proofReceipt, exchangeIds = [], pair }: { diff?: unknown; proofReceipt?: unknown; exchangeIds?: readonly string[]; pair?: readonly [string, string] | null }) {
+  const cmp = useReceiptComparison(diff, proofReceipt, exchangeIds, pair)
+  // Never render placeholder `— · — · —` cells: an unpaired proof shows nothing here.
+  if (!cmp.paired) return null
   return <ControlVariantGrid control={receiptCellText(cmp.control)} variant={receiptCellText(cmp.variant)} />
 }
 
@@ -424,20 +474,26 @@ function EdgeLabel({ edge }: { edge: CompositeDagEdgeSummary }) {
 
 /** Vertical timeline rail for a multi-hop composite proof: numbered nodes, inline edge labels, terminal/patch markers. */
 export function CompositeDagRail({ summary }: { summary: CompositeDagSummary }) {
+  const model = useRunModel()
+  const statusOf = (id: string) => model.exchangeById.get(id)?.status
   const [all, setAll] = useState(false)
   const incoming = useMemo(() => {
     const m = new Map<string, CompositeDagEdgeSummary[]>()
     for (const e of summary.edges) m.set(e.toHopId, [...(m.get(e.toHopId) ?? []), e])
     return m
   }, [summary.edges])
+  // Single-origin chains show `METHOD /path` (the host is already the finding's origin); multi-origin keep the host.
+  const singleOrigin = new Set(summary.hops.map(h => h.origin)).size <= 1
   const hidden = Math.max(0, summary.hops.length - RAIL_VISIBLE)
   const hops = all ? summary.hops : summary.hops.slice(0, RAIL_VISIBLE)
   return <div data-slot="dag-rail" className="min-w-0">
     <ol className="m-0 min-w-0 list-none p-0">
       {hops.map((hop, i) => {
         const last = i === hops.length - 1
-        const target = [hop.method, (hop.origin ? host(hop.origin) : '') + (hop.pathAndQuery ?? '')].filter(Boolean).join(' ')
+        const target = [hop.method, (hop.origin && !(singleOrigin && hop.pathAndQuery) ? host(hop.origin) : '') + (hop.pathAndQuery ?? '')].filter(Boolean).join(' ')
         const edges = incoming.get(hop.hopId) ?? []
+        const status = hopStatus(hop.exchangeIds ?? [], statusOf)
+        const label = ['Step ' + hop.order, humanActor(hop.actor), hop.surface && hop.surface !== 'http' ? hop.surface.toUpperCase() : null].filter(Boolean).join(' · ')
         return <li key={hop.hopId} data-slot="dag-hop" data-hop-id={hop.hopId} className="relative grid min-w-0 grid-cols-[18px_minmax(0,1fr)] gap-x-2.5 pb-3 last:pb-0">
           {!last && <span aria-hidden="true" className="absolute bottom-0 left-[8.5px] top-[18px] w-px bg-line-2" />}
           <span className={cn(
@@ -449,11 +505,15 @@ export function CompositeDagRail({ summary }: { summary: CompositeDagSummary }) 
           <div className="min-w-0 text-[12px] leading-[18px]">
             {edges.length > 0 && <div className="-mt-0.5 mb-0.5 flex min-w-0 flex-wrap gap-x-2">{edges.map((e, k) => <EdgeLabel key={e.fromHopId + k} edge={e} />)}</div>}
             <div className="flex min-w-0 flex-wrap items-center gap-x-1.5">
-              <span className="font-medium text-fg">{['Hop ' + hop.order, hop.surface, hop.actor].filter(Boolean).join(' · ')}</span>
-              {hop.isTerminal && <span className="text-[11px] font-medium text-accent">Terminal</span>}
+              <span className="font-medium text-fg" title={hop.actor ?? undefined}>{label}</span>
+              {hop.isTerminal && summary.hops.length > 1 && <span className="text-[11px] font-medium text-accent">Final step</span>}
               {hop.patchBrokeHere && <span className="text-[11px] font-medium text-warn">Patch broke here</span>}
             </div>
-            {target && <div className="truncate font-mono text-[11.5px] text-fg-muted" title={target}>{middleTruncate(target, 56)}</div>}
+            {(target || status != null) && <div className="flex min-w-0 items-center gap-1.5" data-slot="dag-hop-request">
+              {target && <span className="min-w-0 truncate font-mono text-[11.5px] text-fg-muted" title={target}>{middleTruncate(target, 56)}</span>}
+              {status != null && <span className="flex-none text-fg-subtle" aria-hidden="true">→</span>}
+              {status != null && <span data-slot="dag-hop-status" className={cn('flex-none', statusClass(status))}>{statusText(status)}</span>}
+            </div>}
             {hop.claimedDelta && <div className="text-fg-subtle [overflow-wrap:anywhere]">{hop.claimedDelta}</div>}
           </div>
         </li>
