@@ -13,6 +13,7 @@
         "http_send",
         "race_burst",
         "read_source",
+        "repo_bash",
         "verify_chain",
         "verify_corroborated"
       ],
@@ -107,6 +108,7 @@
         "http_send",
         "race_burst",
         "read_source",
+        "repo_bash",
         "verify_chain",
         "verify_corroborated"
       ],
@@ -201,6 +203,7 @@
         "http_send",
         "race_burst",
         "read_source",
+        "repo_bash",
         "verify_chain",
         "verify_corroborated"
       ],
