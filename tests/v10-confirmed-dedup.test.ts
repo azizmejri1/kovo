@@ -20,9 +20,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  applyLiveWorldStateAndDigest,
+  checkVerifyChainLedgerShortCircuit,
   ConfirmedEndpointLedger,
+  extractNonRecoverableRejectCode,
   formatAlreadyConfirmedVerifyResponse,
+  formatNonRecoverableRejectVerifyResponse,
   matchConfirmedForVerifyChain,
+  matchNonRecoverableRejectForVerifyChain,
   renderConfirmedStatusDigest,
 } from '../src/server/v9/confirmed-endpoint-ledger.ts'
 import {
@@ -441,5 +446,307 @@ test('5: causal-chain verify_chain (no oracle / omitted terminalExchangeId) reco
   assert.equal(verifyOuts[1]!.alreadyConfirmed, true)
   assert.equal(verifyOuts[2]!.verified, true)
   assert.equal(verifyOuts[2]!.alreadyConfirmed, true)
+})
+
+test('6: Permanent non-recoverable reject cache matches ONLY permanent codes, scopes strictly by oracle/route/origin, and renders <= 600 char digest', () => {
+  const ledger = new ConfirmedEndpointLedger()
+  ledger.setKnownRoutes([
+    { routeKey: `${ORIGIN} POST /api/user-preferences`, origin: ORIGIN, method: 'POST', pathTemplate: '/api/user-preferences', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${ORIGIN} GET /api/public/:id`, origin: ORIGIN, method: 'GET', pathTemplate: '/api/public/:id', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+  ])
+
+  // Recoverable & state-dependent reject codes MUST NEVER be extracted or cached
+  const recoverableReasons = [
+    'missing_anon_denied_control: no denied anonymous control',
+    'missing_privileged_control: honest privileged control required',
+    'missing_state_readback: beforeReadExchange required',
+    'missing_victim_seed_canary: no host-minted victim_seed canary',
+    'missing_attacker_baseline_control: baseline control missing',
+    'composite_stage_rejected: stage 2 failed',
+    'claims_missing: token claims absent',
+    'probe_not_ok: probe failed',
+    'readback_no_state_delta: readback unchanged',
+    'missing_publicness_control: anonymous control required',
+    'unverified_role_restriction_premise: hostVerified: true required',
+    'cross_tenant_denial_not_role_premise: cross-tenant denial is not a role premise',
+  ]
+  for (const reason of recoverableReasons) {
+    assert.equal(extractNonRecoverableRejectCode({ reason }), undefined, `must NOT treat recoverable reject as permanent: ${reason}`)
+    assert.equal(
+      ledger.recordNonRecoverableReject({ origin: ORIGIN, method: 'POST', path: '/api/user-preferences', oracle: 'intra_tenant_rbac_bfla', reason }),
+      undefined,
+      `must NOT cache recoverable reject: ${reason}`,
+    )
+  }
+  assert.equal(ledger.nonRecoverableRejectSize, 0)
+  assert.equal(ledger.version, 0)
+
+  // Strictly permanent codes ARE extracted and cached
+  const r1 = ledger.recordNonRecoverableReject({
+    origin: ORIGIN, method: 'POST', path: '/api/user-preferences',
+    oracle: 'intra_tenant_rbac_bfla',
+    reason: 'Confirmation kernel rejected candidate draft (missing_role_restriction_premise: explicit role premise required).',
+  })
+  assert.ok(r1)
+  assert.equal(r1.reasonCode, 'missing_role_restriction_premise')
+  assert.equal(r1.pathTemplate, '/api/user-preferences')
+  assert.equal(ledger.nonRecoverableRejectSize, 1)
+  assert.equal(ledger.version, 1)
+
+  const r2 = ledger.recordNonRecoverableReject({
+    origin: ORIGIN, method: 'GET', path: '/api/public/doc_999',
+    oracle: 'tenancy_canary',
+    reason: 'Confirmation kernel rejected candidate draft (public_route_or_anon_canary_leak: anon 200 returned canary).',
+  })
+  assert.ok(r2)
+  assert.equal(r2.reasonCode, 'public_route_or_anon_canary_leak')
+  assert.equal(r2.pathTemplate, '/api/public/:id')
+
+  const r3 = ledger.recordNonRecoverableReject({
+    origin: ORIGIN, method: 'POST', path: '/graphql',
+    operationKey: 'POST /graphql#gql:mutation:updatePreferences',
+    oracle: 'intra_tenant_rbac_bfla',
+    reason: 'Confirmation kernel rejected candidate draft (public_operation_veto: anonymous ex_4 succeeded on overlapping op).',
+  })
+  assert.ok(r3)
+  assert.equal(r3.reasonCode, 'public_operation_veto')
+
+  // Matches same (origin, routeTemplate/operationKey, oracle)
+  assert.equal(
+    matchNonRecoverableRejectForVerifyChain(ledger, { origin: ORIGIN, method: 'POST', path: '/api/user-preferences', oracle: 'intra_tenant_rbac_bfla' })?.reasonCode,
+    'missing_role_restriction_premise',
+  )
+  assert.equal(
+    matchNonRecoverableRejectForVerifyChain(ledger, { origin: ORIGIN, method: 'GET', path: '/api/public/doc_1234', oracle: 'tenancy_canary' })?.reasonCode,
+    'public_route_or_anon_canary_leak',
+  )
+  assert.equal(
+    matchNonRecoverableRejectForVerifyChain(ledger, { origin: ORIGIN, method: 'POST', path: '/graphql', operationKey: 'POST /graphql#gql:mutation:updatePreferences', oracle: 'intra_tenant_rbac_bfla' })?.reasonCode,
+    'public_operation_veto',
+  )
+
+  // NEVER suppresses a DIFFERENT oracle, different GraphQL op, different route, or different origin!
+  assert.equal(matchNonRecoverableRejectForVerifyChain(ledger, { origin: ORIGIN, method: 'POST', path: '/api/user-preferences', oracle: 'tenancy_canary' }), undefined)
+  assert.equal(matchNonRecoverableRejectForVerifyChain(ledger, { origin: ORIGIN, method: 'POST', path: '/api/user-preferences', oracle: 'sqli' }), undefined)
+  assert.equal(matchNonRecoverableRejectForVerifyChain(ledger, { origin: ORIGIN, method: 'POST', path: '/api/user-preferences' }), undefined)
+  assert.equal(matchNonRecoverableRejectForVerifyChain(ledger, { origin: ORIGIN_B, method: 'POST', path: '/api/user-preferences', oracle: 'intra_tenant_rbac_bfla' }), undefined)
+  assert.equal(matchNonRecoverableRejectForVerifyChain(ledger, { origin: ORIGIN, method: 'POST', path: '/graphql', operationKey: 'POST /graphql#gql:mutation:deleteOrg', oracle: 'intra_tenant_rbac_bfla' }), undefined)
+
+  // Exact formatted short-circuit JSON response
+  const scRaw = checkVerifyChainLedgerShortCircuit(ledger, { origin: ORIGIN, method: 'POST', path: '/api/user-preferences', oracle: 'intra_tenant_rbac_bfla' })
+  assert.ok(scRaw)
+  assert.equal(scRaw, formatNonRecoverableRejectVerifyResponse(r1))
+  const sc = JSON.parse(scRaw) as Record<string, unknown>
+  assert.equal(sc.verified, false)
+  assert.equal(sc.cachedNonRecoverableReject, true)
+  assert.equal(sc.reasonCode, 'missing_role_restriction_premise')
+  assert.equal(
+    sc.message,
+    'PERMANENTLY NON-QUALIFYING (missing_role_restriction_premise) on POST /api/user-preferences for intra_tenant_rbac_bfla. Host premises/publicness will not change — STOP retrying this endpoint and pivot immediately to a different unconfirmed endpoint.',
+  )
+
+  // Digest renders even with 0 confirmed & 0 matrixLeads, filters matching-oracle non-qualifying leads, keeps distinct-class leads, and stays <= 600 chars
+  const digest = renderConfirmedStatusDigest({
+    ledger,
+    matrixRemainingLeads: [
+      { origin: ORIGIN, method: 'POST', pathTemplate: '/api/user-preferences', operationKey: 'POST /api/user-preferences', vulnClass: 'bfla', targetOracle: 'authz' },
+      { origin: ORIGIN, method: 'POST', pathTemplate: '/api/user-preferences', operationKey: 'POST /api/user-preferences', vulnClass: 'sqli', targetOracle: 'injection' },
+      { origin: ORIGIN, method: 'PATCH', pathTemplate: '/api/team/role', operationKey: 'PATCH /api/team/role', vulnClass: 'bfla', targetOracle: 'authz' },
+    ],
+  })
+  assert.ok(digest.length > 0 && digest.length <= 600, `digest must be <= 600 chars, got ${digest.length}`)
+  assert.ok(digest.includes('Non-qualifying (STOP retrying): [POST /api/user-preferences: missing_role_restriction_premise, GET /api/public/:id: public_route_or_anon_canary_leak, POST /graphql#gql:mutation:updatePreferences: public_operation_veto]'), digest)
+  const remLine = digest.split('\n').find(l => l.startsWith('Remaining unconfirmed')) ?? ''
+  assert.ok(!remLine.includes('POST /api/user-preferences (bfla)'), `non-qualifying bfla lead must be omitted from Remaining: ${remLine}`)
+  assert.ok(remLine.includes('POST /api/user-preferences (sqli)'), `distinct sqli lead on same route must remain prioritized: ${remLine}`)
+  assert.ok(remLine.includes('PATCH /api/team/role (bfla)'), `unrelated lead must remain prioritized: ${remLine}`)
+
+  // Stress test: 20 confirmed + 20 remaining + 10 non-qualifying MUST stay <= 600 chars and cap non-qualifying to <= 4 entries
+  const big = new ConfirmedEndpointLedger()
+  const manyLeads = []
+  for (let i = 0; i < 20; i += 1) {
+    big.record({ findingId: `fc_${i}`, origin: ORIGIN, method: 'PATCH', path: `/api/v1/workspaces/${i}/role_${i}`, vulnClass: 'bfla', source: 'matrix_sweep' })
+    manyLeads.push({ origin: ORIGIN, method: 'POST', pathTemplate: `/api/v1/orgs/:id/trigger_${i}`, vulnClass: 'idor', targetOracle: 'authz' as const })
+  }
+  for (let i = 0; i < 10; i += 1) {
+    big.recordNonRecoverableReject({ origin: ORIGIN, method: 'POST', path: `/api/v1/prefs_${i}`, oracle: 'intra_tenant_rbac_bfla', reasonCode: 'missing_role_restriction_premise' })
+  }
+  const bigDigest = renderConfirmedStatusDigest({ ledger: big, matrixRemainingLeads: manyLeads })
+  assert.ok(bigDigest.length <= 600, `big digest exceeded 600 chars: ${bigDigest.length}`)
+  assert.ok(bigDigest.includes('Non-qualifying (STOP retrying): ['), bigDigest)
+  const nqLine = bigDigest.split('\n').find(l => l.startsWith('Non-qualifying (STOP retrying): [')) ?? ''
+  assert.ok(nqLine.includes('more]'), `expected bounded +N more on non-qualifying list: ${nqLine}`)
+
+  // Upsert cleanly replaces 3-line -> 4-line -> 4-line blocks without leaving stale lines
+  const baseMsgs = [{ role: 'user', content: 'start' }]
+  const m1 = applyLiveWorldStateAndDigest({ messages: baseMsgs, into: 'user', initialWorldState: '', liveWorldState: '', worldStateHeader: 'WS', confirmedDigest: digest })
+  const m2 = applyLiveWorldStateAndDigest({ messages: m1, into: 'user', initialWorldState: '', liveWorldState: '', worldStateHeader: 'WS', confirmedDigest: bigDigest })
+  assert.equal((m2[0]!.content.match(/Non-qualifying \(STOP retrying\):/g) ?? []).length, 1, 'upsert must replace existing 4-line digest cleanly without duplicates')
+
+  // clear() wipes everything cleanly
+  ledger.clear()
+  assert.equal(ledger.nonRecoverableRejectSize, 0)
+  assert.equal(ledger.size, 0)
+  assert.equal(ledger.version, 0)
+  assert.equal(matchNonRecoverableRejectForVerifyChain(ledger, { origin: ORIGIN, method: 'POST', path: '/api/user-preferences', oracle: 'intra_tenant_rbac_bfla' }), undefined)
+})
+
+test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto-choreo/verifier/structuralRejects), allows other oracles & recoverable retries, and clears between runs', async () => {
+  const routes: GridRoute[] = [
+    { routeKey: `${ORIGIN} POST /api/user-preferences`, origin: ORIGIN, method: 'POST', pathTemplate: '/api/user-preferences', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${ORIGIN} POST /api/team/invite`, origin: ORIGIN, method: 'POST', pathTemplate: '/api/team/invite', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+  ]
+
+  const runOnce = async (runId: string) => {
+    const verifierCalls: Array<{ path: string; oracle?: string }> = []
+    const preflightRejects: VerifyChainPreflightRejectEvent[] = []
+    const verifyOuts: Array<Record<string, unknown>> = []
+    const turnRequests: Option7TurnRequest[] = []
+    let httpCount = 0
+    let inviteCalls = 0
+
+    const verifierFn: Option7EngineDeps['verifier'] & VerifyChainPreflightSink = Object.assign(
+      async (req: Parameters<Option7EngineDeps['verifier']>[0]) => {
+        const oracle = (req as { readonly oracleHints?: { readonly oracle?: string } }).oracleHints?.oracle
+        verifierCalls.push({ path: req.draft.terminal.path, ...(oracle ? { oracle } : {}) })
+        if (req.draft.terminal.path === '/api/user-preferences' && oracle === 'intra_tenant_rbac_bfla') {
+          return { verified: false, reason: 'Confirmation kernel rejected candidate draft (missing_role_restriction_premise: explicit role premise required).' }
+        }
+        if (req.draft.terminal.path === '/api/user-preferences' && oracle === 'tenancy_canary') {
+          return { verified: false, reason: 'Confirmation kernel rejected candidate draft (public_route_or_anon_canary_leak: anonymous 200 returned canary).' }
+        }
+        if (req.draft.terminal.path === '/api/team/invite' && oracle === 'intra_tenant_rbac_bfla') {
+          inviteCalls += 1
+          // 1st call returns recoverable reject -> MUST NOT be cached so 2nd retry succeeds!
+          if (inviteCalls === 1) {
+            return { verified: false, reason: 'Confirmation kernel rejected candidate draft (missing_victim_seed_canary: canary not minted yet).' }
+          }
+          return { verified: true, reason: 'confirmed intra-tenant RBAC on POST /api/team/invite', evidence: { vulnClass: 'bfla' } }
+        }
+        return { verified: false, reason: 'missing_anon_denied_control: no denied anonymous control' }
+      },
+      { onPreflightReject: (ev: VerifyChainPreflightRejectEvent) => { preflightRejects.push(ev) } },
+    )
+
+    let httpBeforeCachedRetries = 0
+    let httpAfterCachedRetries = 0
+    const res = await runOption7V9Engine({
+      runId,
+      routes,
+      principals: PRINCIPALS,
+      allowedOrigins: [ORIGIN],
+      assetConcurrency: 1,
+      maxAssets: 1,
+      maxTurnsPerBranch: 8,
+      leadMarketEnabled: false,
+      matrixSweepEnabled: false,
+      transport: async req => {
+        httpCount += 1
+        return { status: 200, exchangeId: `h_${runId}_${httpCount}`, bodyText: `{"ok":true,"path":"${req.path}"}` }
+      },
+      verifier: verifierFn,
+      onTurn: rec => {
+        for (const e of rec.entries) {
+          if (e.tool === 'verify_chain') verifyOuts.push(JSON.parse(e.result) as Record<string, unknown>)
+        }
+      },
+      turnDriver: async req => {
+        turnRequests.push(req)
+        if (req.turn === 1) {
+          return [
+            { tool: 'http_send', principalId: 'org_a_member', origin: ORIGIN, method: 'POST', path: '/api/user-preferences', body: '{"theme":"dark"}' } as InvestigatorAction,
+            { tool: 'http_send', principalId: 'org_a_member', origin: ORIGIN, method: 'POST', path: '/api/team/invite', body: '{"role":"owner"}' } as InvestigatorAction,
+          ]
+        }
+        if (req.turn === 2) {
+          // 1st attempt on /api/user-preferences (intra_tenant_rbac_bfla) -> permanent missing_role_restriction_premise
+          return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction]
+        }
+        if (req.turn === 3) {
+          httpBeforeCachedRetries = httpCount
+          // Retry 4 more times on same route+oracle -> ALL must short-circuit with 0 verifier/auto-choreo/structuralRejects!
+          return [
+            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+          ]
+        }
+        if (req.turn === 4) {
+          httpAfterCachedRetries = httpCount
+          // DIFFERENT oracle (tenancy_canary) on SAME /api/user-preferences MUST still execute verifier!
+          // Then repeating tenancy_canary after public_route_or_anon_canary_leak MUST short-circuit!
+          return [
+            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'tenancy_canary' } as InvestigatorAction,
+            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'tenancy_canary' } as InvestigatorAction,
+          ]
+        }
+        if (req.turn === 5) {
+          // Recoverable reject on /api/team/invite (missing_victim_seed_canary) MUST NOT be cached -> 2nd call runs verifier and confirms!
+          return [
+            { tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+            { tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+          ]
+        }
+        return [{ tool: 'complete', summary: 'done' }]
+      },
+    })
+    return { res, verifierCalls, preflightRejects, verifyOuts, turnRequests, httpBeforeCachedRetries, httpAfterCachedRetries }
+  }
+
+  const r1 = await runOnce('run_nonrec_1')
+
+  // Turn 2: 1st reject ran verifier once; Turn 3: 4 retries ran 0 verifier calls, 0 HTTP calls, 0 preflight/structural rejects!
+  assert.equal(r1.httpAfterCachedRetries, r1.httpBeforeCachedRetries, 'cached permanent reject retries must send 0 auto-choreo HTTP requests')
+  assert.equal(r1.preflightRejects.length, 0, `cached permanent reject retries must not hit structural cap or preflight rejects: ${JSON.stringify(r1.preflightRejects)}`)
+  assert.deepEqual(
+    r1.verifierCalls,
+    [
+      { path: '/api/user-preferences', oracle: 'intra_tenant_rbac_bfla' },
+      { path: '/api/user-preferences', oracle: 'tenancy_canary' },
+      { path: '/api/team/invite', oracle: 'intra_tenant_rbac_bfla' },
+      { path: '/api/team/invite', oracle: 'intra_tenant_rbac_bfla' },
+    ],
+    'verifier must run once per permanent reject, allow distinct oracle on same route, and allow recoverable retries',
+  )
+
+  // Verify tool outputs
+  assert.equal(r1.verifyOuts.length, 9)
+  assert.equal(r1.verifyOuts[0]!.verified, false)
+  assert.equal(r1.verifyOuts[0]!.cachedNonRecoverableReject, undefined)
+  for (let i = 1; i <= 4; i += 1) {
+    assert.equal(r1.verifyOuts[i]!.verified, false)
+    assert.equal(r1.verifyOuts[i]!.cachedNonRecoverableReject, true)
+    assert.equal(r1.verifyOuts[i]!.reasonCode, 'missing_role_restriction_premise')
+    assert.equal(r1.verifyOuts[i]!.structuralRejects, undefined)
+    assert.equal(
+      r1.verifyOuts[i]!.message,
+      'PERMANENTLY NON-QUALIFYING (missing_role_restriction_premise) on POST /api/user-preferences for intra_tenant_rbac_bfla. Host premises/publicness will not change — STOP retrying this endpoint and pivot immediately to a different unconfirmed endpoint.',
+    )
+  }
+  // Turn 4: 1st tenancy_canary hit verifier (public_route_or_anon_canary_leak), 2nd short-circuited!
+  assert.equal(r1.verifyOuts[5]!.verified, false)
+  assert.equal(r1.verifyOuts[5]!.cachedNonRecoverableReject, undefined)
+  assert.equal(r1.verifyOuts[6]!.verified, false)
+  assert.equal(r1.verifyOuts[6]!.cachedNonRecoverableReject, true)
+  assert.equal(r1.verifyOuts[6]!.reasonCode, 'public_route_or_anon_canary_leak')
+  // Turn 5: recoverable reject was NOT cached -> 2nd call confirmed!
+  assert.equal(r1.verifyOuts[7]!.verified, false)
+  assert.equal(r1.verifyOuts[7]!.cachedNonRecoverableReject, undefined)
+  assert.equal(r1.verifyOuts[8]!.verified, true)
+  assert.equal(r1.res.confirmedFindings.length, 1)
+
+  // Turn 3 rolling digest surfaces cached non-qualifying endpoint up front while keeping system prompt byte-identical
+  const turn3LastUser = [...r1.turnRequests[2]!.messages].reverse().find(m => m.role === 'user')?.content ?? ''
+  assert.ok(turn3LastUser.includes('Non-qualifying (STOP retrying): [POST /api/user-preferences: missing_role_restriction_premise]'), turn3LastUser)
+  for (const tr of r1.turnRequests) {
+    assert.equal(systemOf(tr), systemOf(r1.turnRequests[0]!), 'system prompt must remain byte-identical across rolling non-qualifying updates')
+  }
+
+  // Run 2 starts completely fresh (cleared via confirmedEndpoints.clear() in finally)
+  const r2 = await runOnce('run_nonrec_2')
+  assert.equal(r2.verifierCalls.length, 4, 'second run must not inherit first run non-recoverable reject cache')
+  assert.equal(r2.verifyOuts[0]!.cachedNonRecoverableReject, undefined)
+  assert.equal(r2.verifyOuts[1]!.cachedNonRecoverableReject, true)
 })
 

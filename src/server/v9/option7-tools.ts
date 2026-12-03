@@ -31,7 +31,7 @@ import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'
 import { executeOracleToolAction, type OracleToolAction } from './oracle-tool-handlers.ts'
-import { formatAlreadyConfirmedVerifyResponse, matchConfirmedForVerifyChain, type ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
+import { checkVerifyChainLedgerShortCircuit, formatAlreadyConfirmedVerifyResponse, matchConfirmedForVerifyChain, recordVerifyChainNonRecoverableReject, type ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import { autoChoreographDirectOracleVerify } from './verify-auto-choreograph.ts'
 import {
   buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord,
@@ -726,8 +726,8 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
     const isOkAuth = (ex: BrokerExchangeRecord): boolean => ex.status >= 200 && ex.status < 300 && !isAnonPrincipal((ex.personaId ?? '').trim().toLowerCase()) && checkVerifyChainTerminalStatus(ctx.exchanges, ex.exchangeId) === null
     const termEx = matchedEx ?? [...ctx.exchanges].reverse().find(ex => isOkAuth(ex) && (assetOrigins.size === 0 || assetOrigins.has(ex.origin.trim().toLowerCase()))) ?? [...ctx.exchanges].reverse().find(isOkAuth)
     if (!termEx) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING'); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', `verify_chain (${oracle}): no succeeding authenticated 2xx exchange found`, 'Record a succeeding 2xx exchange as an authenticated non-anon attacker/member persona and pass its ex_N as terminalExchangeId.', { compiled: false, verified: false }) }
-    const alreadyDirect = matchConfirmedForVerifyChain(ctx.confirmedEndpoints, { origin: termEx.origin, method: termEx.method, path: termEx.path, operationKey: exOperationKey(termEx), oracle, ...(action.invariant ? { invariant: action.invariant } : {}) })
-    if (alreadyDirect) { ctx.markExchangeVerified(termEx.exchangeId); return formatAlreadyConfirmedVerifyResponse(alreadyDirect) }
+    const shortCircuit = checkVerifyChainLedgerShortCircuit(ctx.confirmedEndpoints, { origin: termEx.origin, method: termEx.method, path: termEx.path, operationKey: exOperationKey(termEx), oracle, ...(action.invariant ? { invariant: action.invariant } : {}) })
+    if (shortCircuit !== undefined) { ctx.markExchangeVerified(termEx.exchangeId); return shortCircuit }
     const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, termEx.exchangeId)
     if (non2xx !== null) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', non2xx.exchangeId); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) }) }
     ctx.markExchangeVerified(termEx.exchangeId)
@@ -743,6 +743,7 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
     const choreoFields = choreo?.choreographed ? { autoChoreographed: true, choreographedSteps: choreo.steps } : {}
     const principalId = finalTerm.personaId ?? 'unknown'
     if (!verdict.verified) {
+      recordVerifyChainNonRecoverableReject(ctx.confirmedEndpoints, { origin: finalDraft.terminal.origin, method: finalDraft.terminal.method, path: finalDraft.terminal.path, operationKey: exOperationKey(finalTerm), oracle, reason: verdict.reason, ...(verdict.evidence ? { evidence: verdict.evidence } : {}) })
       const postCap = choreo?.choreographed && ctx.verifyDedup ? checkStructuralVerifyRejectCap(ctx.verifyDedup, buildDirectOracleCapDraft(ctx, oracle, finalTerm, finalDraft)) : null
       const srec = ctx.verifyDedup && structuralCap ? recordDirectOracleStructuralReject(ctx.verifyDedup, structuralCap.key, verdict.reason) : { count: 0 }
       if (ctx.verifyDedup && postCap && !postCap.blocked && postCap.key !== structuralCap?.key) recordDirectOracleStructuralReject(ctx.verifyDedup, postCap.key, verdict.reason)

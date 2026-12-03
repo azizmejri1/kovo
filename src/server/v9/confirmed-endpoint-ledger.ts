@@ -18,6 +18,41 @@ import type { GridRoute } from './proxy-grid.ts'
 
 export type ConfirmedEndpointSource = 'matrix_sweep' | 'verify_chain' | 'submit_verify_script' | 'verify_corroborated'
 
+export type NonRecoverableRejectCode =
+  | 'missing_role_restriction_premise'
+  | 'public_operation_veto'
+  | 'public_route_or_anon_canary_leak'
+
+export interface NonRecoverableRejectEntry {
+  readonly origin: string
+  readonly method: string
+  readonly pathTemplate: string
+  /** Canonical operation key: REST `METHOD /normalized/path` or protocol `POST /graphql#gql:mutation:foo`. */
+  readonly operationKey: string
+  readonly oracle: string
+  readonly reasonCode: NonRecoverableRejectCode
+}
+
+export interface RecordNonRecoverableRejectInput {
+  readonly origin?: string
+  readonly method: string
+  readonly path: string
+  readonly operationKey?: string
+  readonly oracle: string
+  readonly reason?: string
+  readonly reasonCode?: string
+  readonly scriptReason?: string
+  readonly evidence?: Readonly<Record<string, string | number | boolean>>
+}
+
+export interface MatchNonRecoverableRejectInput {
+  readonly origin?: string
+  readonly method: string
+  readonly path: string
+  readonly operationKey?: string
+  readonly oracle?: string
+}
+
 export interface ConfirmedEndpointEntry {
   readonly findingId: string
   readonly origin: string
@@ -76,8 +111,60 @@ const MAX_CONFIRMED_DIGEST_CHARS = 600
 const DIGEST_HEADER = '## Confirmed & Remaining Status'
 const CONFIRMED_PREFIX = 'Already confirmed (DO NOT re-probe or re-verify): ['
 const REMAINING_PREFIX = 'Remaining unconfirmed leads/anomalies (PRIORITIZE THESE): ['
+const NON_QUALIFYING_PREFIX = 'Non-qualifying (STOP retrying): ['
+const MAX_DIGEST_NON_QUALIFYING_ITEMS = 4
+const NON_RECOVERABLE_REJECT_CODES: readonly NonRecoverableRejectCode[] = [
+  'missing_role_restriction_premise',
+  'public_operation_veto',
+  'public_route_or_anon_canary_leak',
+]
 const AUTHZ_FAMILIES: ReadonlySet<string> = new Set(['tenancy', 'rbac', 'authz'])
 const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
+
+function isCodeIdentChar(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122) || code === 95
+}
+
+function containsCodeToken(haystackLower: string, token: string): boolean {
+  let pos = haystackLower.indexOf(token)
+  while (pos >= 0) {
+    const beforeOk = pos === 0 || !isCodeIdentChar(haystackLower.charCodeAt(pos - 1))
+    const end = pos + token.length
+    const afterOk = end === haystackLower.length || !isCodeIdentChar(haystackLower.charCodeAt(end))
+    if (beforeOk && afterOk) return true
+    pos = haystackLower.indexOf(token, pos + 1)
+  }
+  return false
+}
+
+/** Extract a strictly permanent non-recoverable reject code, or `undefined` for any recoverable/state-dependent reject. */
+export function extractNonRecoverableRejectCode(input: {
+  readonly reason?: string
+  readonly reasonCode?: string
+  readonly scriptReason?: string
+  readonly evidence?: Readonly<Record<string, string | number | boolean>>
+}): NonRecoverableRejectCode | undefined {
+  const explicitCandidates = [
+    input.reasonCode,
+    typeof input.evidence?.reasonCode === 'string' ? input.evidence.reasonCode : undefined,
+    typeof input.evidence?.rejectedBy === 'string' ? input.evidence.rejectedBy : undefined,
+  ]
+  for (const raw of explicitCandidates) {
+    if (typeof raw !== 'string') continue
+    const norm = raw.trim().toLowerCase()
+    for (const code of NON_RECOVERABLE_REJECT_CODES) {
+      if (norm === code) return code
+    }
+  }
+  for (const raw of [input.reason, input.scriptReason]) {
+    if (typeof raw !== 'string' || raw.length === 0) continue
+    const lower = raw.toLowerCase()
+    for (const code of NON_RECOVERABLE_REJECT_CODES) {
+      if (containsCodeToken(lower, code)) return code
+    }
+  }
+  return undefined
+}
 
 function normalizeOrigin(raw?: string): string {
   if (typeof raw !== 'string') return ''
@@ -169,10 +256,13 @@ function defaultVulnLabel(input: RecordConfirmedEndpointInput): string {
 export class ConfirmedEndpointLedger {
   private readonly entries: ConfirmedEndpointEntry[] = []
   private readonly dedupKeys = new Set<string>()
+  private readonly nonRecoverableRejects: NonRecoverableRejectEntry[] = []
+  private readonly nonRecoverableKeys = new Set<string>()
   private knownRoutes: NormalizedKnownRoute[] = []
   private revision = 0
 
   get size(): number { return this.entries.length }
+  get nonRecoverableRejectSize(): number { return this.nonRecoverableRejects.length }
   get version(): number { return this.revision }
 
   setKnownRoutes(routes: readonly GridRoute[]): void {
@@ -255,9 +345,51 @@ export class ConfirmedEndpointLedger {
 
   list(): readonly ConfirmedEndpointEntry[] { return this.entries }
 
+  recordNonRecoverableReject(input: RecordNonRecoverableRejectInput): NonRecoverableRejectEntry | undefined {
+    const oracle = typeof input.oracle === 'string' ? input.oracle.trim().toLowerCase() : ''
+    if (oracle.length === 0) return undefined
+    const reasonCode = extractNonRecoverableRejectCode(input)
+    if (!reasonCode) return undefined
+    const norm = this.normalizeEndpoint(input)
+    const key = `${norm.origin}|${norm.operationKey}|${oracle}`
+    if (this.nonRecoverableKeys.has(key)) {
+      return this.nonRecoverableRejects.find(e => e.origin === norm.origin && e.operationKey === norm.operationKey && e.oracle === oracle)
+    }
+    const entry: NonRecoverableRejectEntry = {
+      origin: norm.origin,
+      method: norm.method,
+      pathTemplate: norm.pathTemplate,
+      operationKey: norm.operationKey,
+      oracle,
+      reasonCode,
+    }
+    this.nonRecoverableKeys.add(key)
+    this.nonRecoverableRejects.push(entry)
+    this.revision += 1
+    return entry
+  }
+
+  matchNonRecoverableReject(query: MatchNonRecoverableRejectInput): NonRecoverableRejectEntry | undefined {
+    if (this.nonRecoverableRejects.length === 0) return undefined
+    const oracle = typeof query.oracle === 'string' ? query.oracle.trim().toLowerCase() : ''
+    if (oracle.length === 0) return undefined
+    const norm = this.normalizeEndpoint(query)
+    for (const entry of this.nonRecoverableRejects) {
+      if (entry.operationKey !== norm.operationKey) continue
+      if (entry.oracle !== oracle) continue
+      if (entry.origin.length > 0 && norm.origin.length > 0 && entry.origin !== norm.origin) continue
+      return entry
+    }
+    return undefined
+  }
+
+  listNonRecoverableRejects(): readonly NonRecoverableRejectEntry[] { return this.nonRecoverableRejects }
+
   clear(): void {
     this.entries.length = 0
     this.dedupKeys.clear()
+    this.nonRecoverableRejects.length = 0
+    this.nonRecoverableKeys.clear()
     this.knownRoutes = []
     this.revision = 0
   }
@@ -336,6 +468,48 @@ export function formatAlreadyConfirmedVerifyResponse(entry: ConfirmedEndpointEnt
   })
 }
 
+/** Match an incoming `verify_chain` attempt against cached permanent non-recoverable rejects (strict oracle match). */
+export function matchNonRecoverableRejectForVerifyChain(
+  ledger: ConfirmedEndpointLedger | undefined,
+  input: MatchNonRecoverableRejectInput,
+): NonRecoverableRejectEntry | undefined {
+  if (!ledger || ledger.nonRecoverableRejectSize === 0) return undefined
+  return ledger.matchNonRecoverableReject(input)
+}
+
+/** Structured short-circuit response for repeated `verify_chain` calls on permanently non-qualifying endpoints. */
+export function formatNonRecoverableRejectVerifyResponse(entry: NonRecoverableRejectEntry): string {
+  return JSON.stringify({
+    verified: false,
+    cachedNonRecoverableReject: true,
+    reasonCode: entry.reasonCode,
+    message: `PERMANENTLY NON-QUALIFYING (${entry.reasonCode}) on ${entry.method} ${entry.pathTemplate} for ${entry.oracle}. Host premises/publicness will not change — STOP retrying this endpoint and pivot immediately to a different unconfirmed endpoint.`,
+  })
+}
+
+/** Combined ledger pre-check for `verify_chain`: returns already-confirmed or cached-non-recoverable JSON response, else `undefined`. */
+export function checkVerifyChainLedgerShortCircuit(
+  ledger: ConfirmedEndpointLedger | undefined,
+  input: Parameters<typeof matchConfirmedForVerifyChain>[1],
+): string | undefined {
+  const confirmed = matchConfirmedForVerifyChain(ledger, input)
+  if (confirmed) return formatAlreadyConfirmedVerifyResponse(confirmed)
+  const rejected = matchNonRecoverableRejectForVerifyChain(ledger, {
+    origin: input.origin, method: input.method, path: input.path,
+    ...(input.operationKey ? { operationKey: input.operationKey } : {}),
+    ...(input.oracle ? { oracle: input.oracle } : {}),
+  })
+  return rejected ? formatNonRecoverableRejectVerifyResponse(rejected) : undefined
+}
+
+/** Record a rejected `verify_chain` outcome if (and ONLY if) it failed with a permanently non-recoverable code. */
+export function recordVerifyChainNonRecoverableReject(
+  ledger: ConfirmedEndpointLedger | undefined,
+  input: RecordNonRecoverableRejectInput,
+): NonRecoverableRejectEntry | undefined {
+  return ledger?.recordNonRecoverableReject(input)
+}
+
 function parseMethodAndPathHint(raw?: string): { readonly method: string; readonly path: string; readonly operationKey?: string } | null {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
@@ -354,12 +528,13 @@ function parseMethodAndPathHint(raw?: string): { readonly method: string; readon
   return null
 }
 
-function packBoundedList(items: readonly string[], maxChars: number, emptyFallback: string): string {
+function packBoundedList(items: readonly string[], maxChars: number, emptyFallback: string, maxItems?: number): string {
   if (maxChars <= 0) return ''
   if (items.length === 0) return emptyFallback.length <= maxChars ? emptyFallback : emptyFallback.slice(0, maxChars)
+  const limit = maxItems !== undefined ? Math.min(items.length, maxItems) : items.length
   const kept: string[] = []
   let used = 0
-  for (let i = 0; i < items.length; i += 1) {
+  for (let i = 0; i < limit; i += 1) {
     const item = items[i]!
     const sep = kept.length > 0 ? 2 : 0
     const remainingAfter = items.length - i - 1
@@ -379,13 +554,52 @@ function packBoundedList(items: readonly string[], maxChars: number, emptyFallba
   return omitted > 0 ? `${kept.join(', ')}, +${omitted} more` : kept.join(', ')
 }
 
+function allocateBudgets(needs: readonly number[], totalBudget: number): number[] {
+  const alloc = needs.map(() => 0)
+  let remaining = Math.max(0, totalBudget)
+  let active = needs.map((_, idx) => idx)
+  while (active.length > 0 && remaining > 0) {
+    const share = Math.floor(remaining / active.length)
+    const nextActive: number[] = []
+    let settledAny = false
+    for (const idx of active) {
+      if (needs[idx]! <= share) {
+        alloc[idx] = needs[idx]!
+        remaining -= needs[idx]!
+        settledAny = true
+      } else {
+        nextActive.push(idx)
+      }
+    }
+    if (!settledAny) {
+      const base = Math.floor(remaining / nextActive.length)
+      let extra = remaining - base * nextActive.length
+      for (const idx of nextActive) {
+        alloc[idx] = base + (extra > 0 ? 1 : 0)
+        if (extra > 0) extra -= 1
+      }
+      break
+    }
+    active = nextActive
+  }
+  return alloc
+}
+
 /** Render a compact (<= 600 char) confirmed-vs-remaining digest for initial kickoff and rolling turn updates. */
 export function renderConfirmedStatusDigest(input: ConfirmedStatusDigestInput): string {
   const { ledger } = input
   const matrixLeads = input.matrixRemainingLeads ?? []
-  if (ledger.size === 0 && matrixLeads.length === 0) return ''
+  if (ledger.size === 0 && matrixLeads.length === 0 && ledger.nonRecoverableRejectSize === 0) return ''
 
   const confirmedItems = ledger.list().map(e => `${e.method} ${e.pathTemplate} (${e.vulnClass})`)
+  const nonQualItems: string[] = []
+  const seenNonQual = new Set<string>()
+  for (const entry of ledger.listNonRecoverableRejects()) {
+    const label = `${entry.method} ${entry.pathTemplate}: ${entry.reasonCode}`
+    if (seenNonQual.has(label)) continue
+    seenNonQual.add(label)
+    nonQualItems.push(label)
+  }
   const remainingItems: string[] = []
   const seenRemaining = new Set<string>()
   const pushRemaining = (cand: { readonly origin?: string; readonly method: string; readonly path: string; readonly operationKey?: string; readonly vulnClass?: string }): void => {
@@ -396,6 +610,8 @@ export function renderConfirmedStatusDigest(input: ConfirmedStatusDigestInput): 
       origin: norm.origin, method: norm.method, path: norm.pathTemplate, operationKey: norm.operationKey,
       ...(vc ? { vulnClass: vc } : {}), implicitInvariant: !vc,
     })) return
+    const leadOracle = family === 'rbac' ? 'intra_tenant_rbac_bfla' : family === 'tenancy' ? 'tenancy_canary' : undefined
+    if (leadOracle && ledger.matchNonRecoverableReject({ origin: norm.origin, method: norm.method, path: norm.pathTemplate, operationKey: norm.operationKey, oracle: leadOracle })) return
     const key = `${norm.operationKey}|${family}`
     if (seenRemaining.has(key)) return
     seenRemaining.add(key)
@@ -431,26 +647,25 @@ export function renderConfirmedStatusDigest(input: ConfirmedStatusDigestInput): 
     }
   }
 
-  const fixedLen = DIGEST_HEADER.length + 1 + CONFIRMED_PREFIX.length + 1 + 1 + REMAINING_PREFIX.length + 1
-  const itemBudget = Math.max(0, MAX_CONFIRMED_DIGEST_CHARS - fixedLen)
   const fullConf = confirmedItems.length > 0 ? confirmedItems.join(', ') : 'none'
   const fullRem = remainingItems.length > 0 ? remainingItems.join(', ') : 'none'
-  const half = Math.floor(itemBudget / 2)
-  let confBudget = half
-  let remBudget = itemBudget - half
-  if (fullConf.length + fullRem.length <= itemBudget) {
-    confBudget = fullConf.length
-    remBudget = fullRem.length
-  } else if (fullConf.length < half) {
-    confBudget = fullConf.length
-    remBudget = itemBudget - confBudget
-  } else if (fullRem.length < itemBudget - half) {
-    remBudget = fullRem.length
-    confBudget = itemBudget - remBudget
+  if (nonQualItems.length === 0) {
+    const fixedLen = DIGEST_HEADER.length + 1 + CONFIRMED_PREFIX.length + 1 + 1 + REMAINING_PREFIX.length + 1
+    const itemBudget = Math.max(0, MAX_CONFIRMED_DIGEST_CHARS - fixedLen)
+    const [confBudget, remBudget] = allocateBudgets([fullConf.length, fullRem.length], itemBudget)
+    const confText = packBoundedList(confirmedItems, confBudget!, 'none')
+    const remText = packBoundedList(remainingItems, remBudget!, 'none')
+    const out = `${DIGEST_HEADER}\n${CONFIRMED_PREFIX}${confText}]\n${REMAINING_PREFIX}${remText}]`
+    return out.length <= MAX_CONFIRMED_DIGEST_CHARS ? out : out.slice(0, MAX_CONFIRMED_DIGEST_CHARS)
   }
-  const confText = packBoundedList(confirmedItems, confBudget, 'none')
-  const remText = packBoundedList(remainingItems, remBudget, 'none')
-  const out = `${DIGEST_HEADER}\n${CONFIRMED_PREFIX}${confText}]\n${REMAINING_PREFIX}${remText}]`
+  const fixedLen = DIGEST_HEADER.length + 1 + CONFIRMED_PREFIX.length + 1 + 1 + REMAINING_PREFIX.length + 1 + 1 + NON_QUALIFYING_PREFIX.length + 1
+  const itemBudget = Math.max(0, MAX_CONFIRMED_DIGEST_CHARS - fixedLen)
+  const fullNonQual = packBoundedList(nonQualItems, itemBudget, 'none', MAX_DIGEST_NON_QUALIFYING_ITEMS)
+  const [confBudget, remBudget, nonQualBudget] = allocateBudgets([fullConf.length, fullRem.length, fullNonQual.length], itemBudget)
+  const confText = packBoundedList(confirmedItems, confBudget!, 'none')
+  const remText = packBoundedList(remainingItems, remBudget!, 'none')
+  const nonQualText = packBoundedList(nonQualItems, nonQualBudget!, 'none', MAX_DIGEST_NON_QUALIFYING_ITEMS)
+  const out = `${DIGEST_HEADER}\n${CONFIRMED_PREFIX}${confText}]\n${REMAINING_PREFIX}${remText}]\n${NON_QUALIFYING_PREFIX}${nonQualText}]`
   return out.length <= MAX_CONFIRMED_DIGEST_CHARS ? out : out.slice(0, MAX_CONFIRMED_DIGEST_CHARS)
 }
 
@@ -504,7 +719,15 @@ function upsertDigestBlock(content: string, digest: string): string {
   const idx = content.indexOf(DIGEST_HEADER)
   if (idx < 0) return `${content}\n${digest}`
   const lines = content.slice(idx).split('\n')
-  const blockEnd = lines.length >= 3 ? idx + lines[0]!.length + 1 + lines[1]!.length + 1 + lines[2]!.length : content.length
+  let count = 1
+  while (count < lines.length && (
+    lines[count]!.startsWith(CONFIRMED_PREFIX)
+    || lines[count]!.startsWith(REMAINING_PREFIX)
+    || lines[count]!.startsWith(NON_QUALIFYING_PREFIX)
+  )) {
+    count += 1
+  }
+  const blockEnd = idx + lines.slice(0, count).join('\n').length
   return `${content.slice(0, idx)}${digest}${content.slice(blockEnd)}`
 }
 
