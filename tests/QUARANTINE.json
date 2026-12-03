@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 131,
-  "maxKernelVerdictQuarantinedCases": 17,
+  "maxQuarantinedCases": 123,
+  "maxKernelVerdictQuarantinedCases": 10,
   "entries": [
     {
       "file": "tests/arch-a1-engine.test.ts",
@@ -350,92 +350,20 @@
     {
       "file": "tests/v7-agentic-lift-oracles.test.ts",
       "testName": "Seam 1 end-to-end: ctx.prove_access_boundary (TS) confirms forged-JWT auth bypass through verifyScript + ProofReceipt",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:378:1",
+      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:386:1",
       "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-agentic-lift-oracles.test.ts",
-      "testName": "Seam 1: auth_bypass & jwt_forgery ProofReceipts confirm valid bypasses and fail closed on normal login / status-only / public routes",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:157:1",
-      "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-agentic-lift-oracles.test.ts",
-      "testName": "Seam 2 end-to-end: ctx.prove_race_burst with readRoute emits conserved_balance ProofReceipt in TS (and fails closed when conserved)",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:476:1",
-      "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-agentic-lift-oracles.test.ts",
-      "testName": "Seam 2: single-use coupon over-credit race confirms with 4xx serial rejection control",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:613:1",
-      "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src gap (t2-p1 triage): verify-prove-handlers.ts default control/probe sessions differ so control-legitimacy rejects the probe jar, and verify-claims.ts anon_control_authz counts a caller_self_minted forged bearer as authenticated; needs a src/server/verify stream",
       "expires": "2026-12-07",
       "triageClass": "verdict_tp_loss"
     },
     {
       "file": "tests/v7-agentic-lift-oracles.test.ts",
       "testName": "Seam 3 end-to-end: POST & GET ctx.prove_injection_differential confirms evaluated SSTI/CMDi & SQL error fingerprints, and fails closed on reflection/bare-500",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:646:1",
+      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:918:1",
       "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src gap (t2-p1 triage): verify-runner.ts builds the verifyScript HostFactLog without a host runId so host_evaluated_expression claims always fail; passing sub-cases moved to a separate un-quarantined test",
       "expires": "2026-12-07",
       "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-conserved-balance-receipt.test.ts",
-      "testName": "buildAgentScriptReceipt builds and verifies a conserved_balance receipt from Layer-3 race claim",
-      "assertionLocation": "tests/v7-conserved-balance-receipt.test.ts:192:1",
-      "ownerStream": "triage-kernel-v7-conserved-balance-receipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-conserved-balance-receipt.test.ts",
-      "testName": "conserved_balance confirms cap/quota overshoot backed by 4xx serial rejection control",
-      "assertionLocation": "tests/v7-conserved-balance-receipt.test.ts:100:1",
-      "ownerStream": "triage-kernel-v7-conserved-balance-receipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-conserved-balance-receipt.test.ts",
-      "testName": "conserved_balance confirms negative balance / inventory oversell backed by 4xx serial rejection control",
-      "assertionLocation": "tests/v7-conserved-balance-receipt.test.ts:77:1",
-      "ownerStream": "triage-kernel-v7-conserved-balance-receipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-conserved-balance-receipt.test.ts",
-      "testName": "conserved_balance confirms under-debit double-spend backed by exact serial debit control",
-      "assertionLocation": "tests/v7-conserved-balance-receipt.test.ts:50:1",
-      "ownerStream": "triage-kernel-v7-conserved-balance-receipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-conserved-balance-receipt.test.ts",
-      "testName": "conserved_balance fails closed on missing control, missing readbacks, 5xx burst, status-only diff, conserved debit, and unverified IDs",
-      "assertionLocation": "tests/v7-conserved-balance-receipt.test.ts:122:1",
-      "ownerStream": "triage-kernel-v7-conserved-balance-receipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "reason_only"
     },
     {
       "file": "tests/v7-cut3a.test.ts",
