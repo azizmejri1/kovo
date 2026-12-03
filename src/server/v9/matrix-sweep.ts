@@ -24,7 +24,7 @@ import type { TenancyCanaryMode } from '../kernel/oracles/tenancy-canary.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './lead-market.ts'
 import { isOrgDeleteSlot, resolveSlotSchemaMeta } from './matrix-sweep-confirm-helpers.ts'
-import { buildProtocolSlotWireFallback, findLeafRouteEntry, isBaselineSeedOnlyExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
+import { buildProtocolSlotWireFallback, findLeafRouteEntry, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import { isDefaultOnFlagEnabled } from './spend-controller.ts'
@@ -89,7 +89,8 @@ export interface MatrixSweepHttpRequest {
 }
 export interface MatrixSweepHttpResponse {
   readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>
-  readonly bodyText?: string; readonly stateMutated?: boolean; readonly crossTenantData?: boolean; readonly durationMs?: number
+  readonly bodyText?: string; readonly finalUrl?: string; readonly redirectPaths?: readonly string[]
+  readonly stateMutated?: boolean; readonly crossTenantData?: boolean; readonly durationMs?: number
 }
 export type MatrixSweepTransport = (req: MatrixSweepHttpRequest) => Promise<MatrixSweepHttpResponse>
 export interface ExecuteMatrixSweepDeps {
@@ -111,7 +112,8 @@ export interface MatrixSweepAnomaly {
 export interface MatrixSweepResult {
   readonly sweepId: string; readonly slotsPlanned: number; readonly slotsExecuted: number; readonly anomaliesFound: number
   readonly leadsProduced: readonly ExecutableLeadInput[]; readonly anomalies?: readonly MatrixSweepAnomaly[]
-  readonly confirmedCount?: number; readonly elapsedMs: number; readonly aborted: boolean
+  readonly confirmedCount?: number; readonly seededObjectsCount?: number; readonly enrichedRoutesCount?: number
+  readonly elapsedMs: number; readonly aborted: boolean
 }
 export interface MatrixSweepTelemetry {
   readonly note: string
@@ -253,7 +255,7 @@ function planHydratedFallbacks(
       const hint = lead.routeHint ? stripTemplateMethod(lead.routeHint) : null
       const route = !hint?.path.startsWith('/') ? findHydratedRoute(routes, lead.resource, true) : undefined
       const rawPath = hint?.path.startsWith('/') ? hint.path : route?.pathTemplate
-      if (!rawPath || SHARE_ONLY_RE.test(rawPath)) continue
+      if (!rawPath || (SHARE_ONLY_RE.test(rawPath) && !PRIVILEGED_ROLE_OP_RE.test(rawPath))) continue
       const method = hint?.method ?? route?.method ?? 'PATCH'
       const entry = TEMPLATE_PARAM_RE.test(rawPath) ? (findLeafRouteEntry(rawPath, victimEntries) ?? findEntry(lead.resource)) : undefined
       if (TEMPLATE_PARAM_RE.test(rawPath) && !entry) continue
@@ -273,7 +275,7 @@ function planHydratedFallbacks(
   if (crossAttacker && victimEntries.length > 0) {
     let added = 0
     for (const r of [...routes].sort((a, b) => a.pathTemplate.localeCompare(b.pathTemplate))) {
-      if (added >= 12) break
+      if (added >= 24) break
       if (r.isAuthInfra || MUTATING_METHODS.has(r.method.toUpperCase()) || !TEMPLATE_PARAM_RE.test(r.pathTemplate)) continue
       const entry = findLeafRouteEntry(r.pathTemplate, victimEntries)
         ?? victimEntries.find(e => routeEntityMatch(r.pathTemplate, e.entityKind) || routeEntityMatch(r.pathTemplate, e.fieldName.replace(/(_?id)$/i, '')))
@@ -293,8 +295,9 @@ function planHydratedFallbacks(
   if (intraActor && (victimExemplarCount > 0 || victimEntries.length > 0)) {
     let added = 0
     for (const r of [...routes].sort((a, b) => a.pathTemplate.localeCompare(b.pathTemplate) || a.method.localeCompare(b.method))) {
-      if (added >= 8) break
-      if (r.isAuthInfra || !MUTATING_METHODS.has(r.method.toUpperCase()) || !PRIVILEGED_ROLE_OP_RE.test(r.pathTemplate) || SHARE_ONLY_RE.test(r.pathTemplate)) continue
+      if (added >= 16) break
+      const method = r.method.toUpperCase(), isPrivPath = PRIVILEGED_ROLE_OP_RE.test(r.pathTemplate)
+      if (r.isAuthInfra || !MUTATING_METHODS.has(method) || (!isPrivPath && method !== 'DELETE') || (SHARE_ONLY_RE.test(r.pathTemplate) && !isPrivPath)) continue
       const entry = TEMPLATE_PARAM_RE.test(r.pathTemplate) ? (findLeafRouteEntry(r.pathTemplate, victimEntries) ?? findEntry(r.pathTemplate.split('/').filter(s => s && !TEMPLATE_PARAM_RE.test(s)).pop() ?? null)) : undefined
       if (TEMPLATE_PARAM_RE.test(r.pathTemplate) && !entry) continue
       const path = entry ? materializeMultiParamPath(r.pathTemplate, entry.resourceId, victimEntries) : r.pathTemplate
@@ -349,6 +352,17 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
         request: requestFor(method, path, undefined, useEx), canaryRole: 'victim_seed', requiresExplicitPremise: false, requiredRole: null,
         reason: `cross-tenant primary-id read of ${entry.entityKind} ${entry.resourceId} (${entry.fieldName})`,
       })
+    } else if (crossAttacker && READABLE_SECONDARY_FK_FIELDS.has(normKey(entry.fieldName))) {
+      const hydratedRead = findHydratedRoute(routes, entry.entityKind, false, true)
+      const path = hydratedRead ? materializeMultiParamPath(hydratedRead.pathTemplate, entry.resourceId, victimEntries) : null
+      if (hydratedRead && path) {
+        slots.push({
+          slotId: makeSlotId('cross_tenant_primary_id', [crossAttacker.persona, entry.resourceId, entry.fieldName]), kind: 'cross_tenant_primary_id', oracleId: 'tenancy_canary', mode: 'read',
+          attackerPersona: crossAttacker.persona, victimPersona, attackerTenant: crossAttacker.tenant, victimTenant,
+          request: requestFor(hydratedRead.method, path), canaryRole: 'victim_seed', requiresExplicitPremise: false, requiredRole: null,
+          reason: `cross-tenant secondary-FK read of ${entry.entityKind} ${entry.resourceId} (${entry.fieldName}) via ${hydratedRead.pathTemplate}`,
+        })
+      }
     }
     if (isSecondaryFkField(entry.fieldName)) {
       if (!crossAttacker) { skipped.push({ kind: 'cross_tenant_secondary_fk', subject: entry.resourceId, reason: 'no cross-tenant owner persona' }); continue }
@@ -436,7 +450,8 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
     if (identity.tenant !== victimTenant || identity.anonymous) continue
     victimExemplarCount += 1
     const req = requestFor(exemplar.method, exemplar.path, undefined, exemplar)
-    if (crossAttacker && !isExemplarMutating(exemplar) && req.transport !== 'rest' && !isBaselineSeedOnlyExemplar(exemplar, req) && !seenMultiRead.has(req.operationKey)) {
+    const allowRestRead = req.transport === 'rest' && isEntityBearingRestReadExemplar(exemplar, victimEntries)
+    if (crossAttacker && !isExemplarMutating(exemplar) && (req.transport !== 'rest' || allowRestRead) && !isBaselineSeedOnlyExemplar(exemplar, req) && !seenMultiRead.has(req.operationKey)) {
       seenMultiRead.add(req.operationKey)
       slots.push({
         slotId: makeSlotId('cross_tenant_primary_id', [crossAttacker.persona, req.operationKey]), kind: 'cross_tenant_primary_id', oracleId: 'tenancy_canary', mode: 'read',
@@ -586,15 +601,13 @@ function buildSlotWireRequest(
 }
 
 function tryParseJsonBody(raw?: string): Record<string, unknown> | null {
-  if (!raw) return null
-  const t = raw.trim()
-  if (!t.startsWith('{')) return null
+  const t = raw?.trim()
+  if (!t || !t.startsWith('{')) return null
   try { const parsed: unknown = JSON.parse(t); return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null } catch { return null }
 }
 function isSelfScopedTenantResponse(variantBody: string | undefined, victimBody: string | undefined, attackerTenant: string, victimTenant: string | null): boolean {
   if (!victimTenant || attackerTenant === victimTenant || (victimBody && variantBody && variantBody === victimBody)) return false
-  const parsed = tryParseJsonBody(variantBody)
-  if (!parsed) return false
+  const parsed = tryParseJsonBody(variantBody); if (!parsed) return false
   let sawAttacker = false, sawVictim = false
   for (const [k, v] of Object.entries(parsed)) {
     if (!TENANT_FIELD_KEYS.has(normKey(k)) || typeof v !== 'string') continue
@@ -604,24 +617,16 @@ function isSelfScopedTenantResponse(variantBody: string | undefined, victimBody:
   }
   return sawAttacker && !sawVictim
 }
-
-function massAssignmentWasRejected(
-  variantBody: string | undefined, fields: readonly string[] | undefined, sentValues: Readonly<Record<string, unknown>>,
-): boolean {
+function massAssignmentWasRejected(variantBody: string | undefined, fields: readonly string[] | undefined, sentValues: Readonly<Record<string, unknown>>): boolean {
   if (!fields || fields.length === 0) return false
-  const parsed = tryParseJsonBody(variantBody)
-  if (!parsed) return false
+  const parsed = tryParseJsonBody(variantBody); if (!parsed) return false
   let checked = 0, matched = 0
   for (const f of fields) { if (!(f in parsed)) continue; checked += 1; if (parsed[f] === sentValues[f]) matched += 1 }
   return checked > 0 && matched === 0
 }
-function vulnClassForSlot(kind: MatrixSweepSlotKind): string {
-  switch (kind) {
-    case 'cross_tenant_primary_id': return 'cross_tenant_data_access'
-    case 'cross_tenant_secondary_fk': return 'secondary_fk_bola'
-    case 'intra_tenant_role_premise': return 'bfla'
-    case 'permissive_mass_assignment': return 'mass_assignment'
-  }
+const SLOT_VULN_CLASS: Readonly<Record<MatrixSweepSlotKind, string>> = {
+  cross_tenant_primary_id: 'cross_tenant_data_access', cross_tenant_secondary_fk: 'secondary_fk_bola',
+  intra_tenant_role_premise: 'bfla', permissive_mass_assignment: 'mass_assignment',
 }
 function leadFromSweepAnomaly(
   slot: MatrixSweepSlot, origin: string, decodedReq: DecodedRequest,
@@ -633,7 +638,7 @@ function leadFromSweepAnomaly(
   const requiredPersonas = [...new Set([slot.victimPersona, slot.attackerPersona, anonId].filter((p): p is string => Boolean(p)))]
   return {
     id: `matrix_${slot.slotId}`, operationKey: decodedReq.operationKey, origin, method: slot.request.method,
-    pathTemplate: decodedReq.key.pathTemplate, vulnClass: vulnClassForSlot(slot.kind), targetOracle: 'authz',
+    pathTemplate: decodedReq.key.pathTemplate, vulnClass: SLOT_VULN_CLASS[slot.kind], targetOracle: 'authz',
     missingCheck, requiredPersonas, evidenceStrength: 0.95, specialistId: 'matrix_sweep',
     summary: `[matrix-sweep] Live authorization differential on ${decodedReq.operationKey}: ${slot.attackerPersona} got HTTP ${variantRes.status} (${variantDecoded.outcome}) while ${anonId} got HTTP ${anonRes.status} (${anonDecoded.outcome}); ${slot.reason}`,
   }
@@ -763,6 +768,8 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
   return Object.freeze({
     sweepId: plan.sweepId, slotsPlanned: plan.slots.length, slotsExecuted, anomaliesFound,
     leadsProduced: Object.freeze(leadsProduced), anomalies: Object.freeze(anomalies),
+    ...(deps.personaLedger ? { seededObjectsCount: deps.personaLedger.list().length } : {}),
+    ...(deps.routes ? { enrichedRoutesCount: deps.routes.length } : {}),
     elapsedMs: Math.max(0, now() - startedAt), aborted,
   })
 }
@@ -770,15 +777,18 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
 /** Build the concise run note and structured `v10.matrix_sweep.completed` `onFact` payload. */
 export function formatMatrixSweepSummary(result: MatrixSweepResult, origin: string): MatrixSweepTelemetry {
   const confirmedSuffix = result.confirmedCount !== undefined ? ` confirmed=${result.confirmedCount}` : ''
+  const extra = `${confirmedSuffix}${result.seededObjectsCount !== undefined ? ` seeded=${result.seededObjectsCount}` : ''}${result.enrichedRoutesCount !== undefined ? ` routes=${result.enrichedRoutesCount}` : ''}`
   return {
-    note: `[v10-matrix-sweep] ${result.sweepId}: executed=${result.slotsExecuted}/${result.slotsPlanned} anomalies=${result.anomaliesFound} leads=${result.leadsProduced.length}${confirmedSuffix} elapsedMs=${result.elapsedMs}${result.aborted ? ' aborted=true' : ''}`,
+    note: `[v10-matrix-sweep] ${result.sweepId}: executed=${result.slotsExecuted}/${result.slotsPlanned} anomalies=${result.anomaliesFound} leads=${result.leadsProduced.length}${extra} elapsedMs=${result.elapsedMs}${result.aborted ? ' aborted=true' : ''}`,
     fact: {
       kind: 'note', origin,
       summary: `[v10.matrix_sweep.completed] ${result.sweepId}: ${result.slotsExecuted}/${result.slotsPlanned} slot(s), ${result.anomaliesFound} anomaly(ies), ${result.leadsProduced.length} lead(s)${confirmedSuffix ? `, ${result.confirmedCount} confirmed` : ''} (${result.elapsedMs}ms).`,
       data: {
         event: 'v10.matrix_sweep.completed', subkind: 'v10.matrix_sweep.completed', sweepId: result.sweepId,
-        slotsPlanned: result.slotsPlanned, slotsExecuted: result.slotsExecuted, anomaliesFound: result.anomaliesFound,
-        leadsProduced: result.leadsProduced.length, ...(result.confirmedCount !== undefined ? { confirmedCount: result.confirmedCount } : {}),
+        slotsPlanned: result.slotsPlanned, slotsExecuted: result.slotsExecuted, anomaliesFound: result.anomaliesFound, leadsProduced: result.leadsProduced.length,
+        ...(result.confirmedCount !== undefined ? { confirmedCount: result.confirmedCount } : {}),
+        ...(result.seededObjectsCount !== undefined ? { seededObjectsCount: result.seededObjectsCount } : {}),
+        ...(result.enrichedRoutesCount !== undefined ? { enrichedRoutesCount: result.enrichedRoutesCount } : {}),
         elapsedMs: result.elapsedMs, aborted: result.aborted,
       },
     },

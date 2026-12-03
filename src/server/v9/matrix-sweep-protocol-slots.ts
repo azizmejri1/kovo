@@ -12,8 +12,8 @@
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
-import type { MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
-import type { PersonaObjectEntry } from './persona-object-ledger.ts'
+import type { MatrixSweepHttpResponse, MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
+import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
@@ -452,11 +452,15 @@ export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): vo
         if (inner) for (const k of Object.keys(inner)) if (SECONDARY_FK_ALLOWED_NORM.has(normKey(k))) pushFk(k)
       }
       if (fkPairs.length === 0 && !sawPostEx) {
-        for (const [parentEntity, defaultField] of SECONDARY_FK_PARENT_PRIORITY) {
+        const cleanLower = clean.toLowerCase()
+        const orderedParents = [...SECONDARY_FK_PARENT_PRIORITY].sort(([a], [b]) =>
+          (cleanLower.includes(b) ? 1 : 0) - (cleanLower.includes(a) ? 1 : 0))
+        for (const [parentEntity, defaultField] of orderedParents) {
           if (parentEntity === routeEntity) continue
           const fkEntry = victimEntries.find(e => SECONDARY_FK_ALLOWED_NORM.has(normKey(e.fieldName)) && canonicalEntity(e.fieldName.replace(/_?id$/i, '')) === parentEntity)
           if (fkEntry) { fkPairs.push({ field: fkEntry.fieldName, entry: fkEntry }); break }
-          if (isTrpcCreate) { const pHit = pickVictimEntry(parentEntity, victimEntries, false); if (pHit) { fkPairs.push({ field: defaultField, entry: pHit }); break } }
+          const pHit = pickVictimEntry(parentEntity, victimEntries, false)
+          if (pHit) { fkPairs.push({ field: defaultField, entry: pHit }); break }
         }
       }
       const chosen = fkPairs[0]; if (!chosen) continue
@@ -646,4 +650,94 @@ export function extractNestedCollectionTemplates(routes: readonly GridRoute[], a
     if (!seen.has(key)) { seen.add(key); out.push({ origin, template, entityKind: canonicalEntity(lastCol) }) }
   }
   return out.sort((a, b) => a.template.localeCompare(b.template) || a.origin.localeCompare(b.origin))
+}
+
+export const READABLE_SECONDARY_FK_FIELDS: ReadonlySet<string> = new Set([
+  'environmentid', 'projectid', 'organizationid', 'orgid', 'surveyid', 'workspaceid', 'teamid', 'documentid', 'folderid', 'accountid',
+])
+const REST_STATIC_READ_SKIP_RE = /(?:^|\/)(?:auth|login|logout|signin|signout|signup|session|me|self|profile|health|ping|metrics|version|csrf|public|_next|assets|static)(?:\/|$)/i
+const SEED_API_PREFIX_RE = /^\/(?:api|v\d+|trpc|rest)(?:\/|$)/i
+const SEED_HIGH_VALUE_RE = /(?:^|[._/-])(?:list|all|index|get|find|me|viewer|org|orgs|organization|organizations|team|teams|workspace|workspaces|project|projects|document|documents|survey|surveys|item|items|user|users|member|members|environment|environments|company|companies|people|person|task|tasks|note|notes|opportunity|opportunities|template|templates|webhook|webhooks|role|roles|apikey|apikeys)(?:$|[._/-])/i
+const SEED_TRPC_MUTATE_RE = /(?:^|[._/-])(?:create|delete|remove|update|set|add|invite|revoke|rotate|logout|signout|mutate|archive|destroy)(?:$|[._/-])/i
+const SEED_SKIP_PATH_RE = /(?:^\/(?:_next|assets|static|favicon|robots\.txt|sitemap|login|logout|signin|signout|signup|auth\/)|\.(?:js|mjs|cjs|css|map|png|jpg|jpeg|gif|svg|ico|webp|woff|woff2|ttf|eot)$)/i
+const SEED_SESSION_ALLOW_RE = /^\/(?:api\/(?:v\d+\/)?)?(?:auth\/session|me)$/i
+const SEED_TRPC_EMPTY_INPUT = '?input=%7B%22json%22%3A%7B%7D%7D'
+const REDIRECT_AUTH_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|signup|sign-up|logout|signout|auth|api\/auth|oauth)(?:\/|\?|$)/i
+
+/** True when a REST read exemplar carries a concrete victim entity ID / parameterized segment rather than a static root path. */
+export function isEntityBearingRestReadExemplar(exemplar: WireExemplar, victimEntries: readonly PersonaObjectEntry[]): boolean {
+  const cleanPath = (exemplar.path.split('?')[0] ?? '/').trim() || '/'
+  if (cleanPath === '/' || PARAM_TOKEN_RE.test(cleanPath) || REST_STATIC_READ_SKIP_RE.test(cleanPath)) return false
+  if (PARAM_TOKEN_RE.test(exemplar.pathTemplate) && cleanPath !== exemplar.pathTemplate) return true
+  const segs = cleanPath.split('/').filter(Boolean)
+  return segs.length >= 2 && victimEntries.some(e => e.resourceId.length >= 4 && segs.includes(e.resourceId))
+}
+
+/** 3-segment normalized prefix key for the baseline seeder's consecutive 401/403 circuit-breaker. */
+export function seedDeniedPrefixOf(origin: string, path: string): string | null {
+  const segs = (path.split('?')[0] ?? path).trim().split('/').filter(Boolean)
+  return segs.length >= 3 ? `${origin} /${segs.slice(0, 3).join('/').toLowerCase()}` : null
+}
+
+function headerCI(headers: Readonly<Record<string, string>> | undefined, name: string): string | undefined {
+  if (!headers) return undefined
+  const target = name.toLowerCase()
+  for (const [k, v] of Object.entries(headers)) if (k.toLowerCase() === target && v.trim()) return v.trim()
+  return undefined
+}
+
+/** Harvest authenticated parent entity IDs from 3xx Location or 2xx finalUrl/redirectPaths into `PersonaObjectLedger`. */
+export function harvestSeedRedirectIds(
+  ledger: PersonaObjectLedger | null | undefined, origin: string, ownerPersona: string, res: MatrixSweepHttpResponse,
+): number {
+  if (!ledger || res.status < 200 || res.status >= 400) return 0
+  if (res.status >= 300) {
+    const loc = headerCI(res.headers, 'location') ?? headerCI(res.headers, 'x-nextjs-redirect')
+    return loc ? ledger.ingestRedirectOrPathIds({ origin, urlOrPath: loc, ownerPersona, status: res.status }).length : 0
+  }
+  const finalTarget = res.finalUrl ?? headerCI(res.headers, 'content-location')
+  let count = finalTarget ? ledger.ingestRedirectOrPathIds({ origin, urlOrPath: finalTarget, ownerPersona, status: res.status }).length : 0
+  if ((!finalTarget || !REDIRECT_AUTH_PATH_RE.test(finalTarget)) && res.redirectPaths?.length) {
+    for (const rp of res.redirectPaths) count += ledger.ingestRedirectOrPathIds({ origin, urlOrPath: rp, ownerPersona, status: res.status }).length
+  }
+  return count
+}
+
+function parentCollectionPath(pathTemplate: string): { path: string; entityKind: string } | null {
+  const clean = pathTemplate.split('?')[0]?.trim() ?? ''
+  if (!PARAM_TOKEN_RE.test(clean) || !SEED_API_PREFIX_RE.test(clean)) return null
+  const segs = clean.split('/').filter(Boolean)
+  if (segs.length < 2 || !PARAM_TOKEN_RE.test(segs[segs.length - 1]!)) return null
+  const parentSegs = segs.slice(0, -1), last = parentSegs[parentSegs.length - 1]!.toLowerCase()
+  if (parentSegs.some(s => PARAM_TOKEN_RE.test(s)) || GENERIC_SEG_RE.test(last)) return null
+  return { path: `/${parentSegs.join('/')}`, entityKind: last.replace(/s$/, '') }
+}
+
+/** Collect prioritized Pass-1/Pass-3 baseline GET candidates while excluding auth/static noise. */
+export function collectBaselineSeedCandidates(
+  routes: readonly GridRoute[], allowed: ReadonlySet<string>, alreadySeeded: ReadonlySet<string>,
+  victimLedgerKinds: ReadonlySet<string>, hasLedger: boolean,
+): { candidates: Array<{ origin: string; path: string; prio: number }>; seen: Set<string> } {
+  const candidates: Array<{ origin: string; path: string; prio: number }> = [], seen = new Set<string>()
+  const push = (origin: string, path: string, prio: number): void => {
+    const key = `${origin} ${path.split('?')[0] ?? path}`
+    if (seen.has(key) || alreadySeeded.has(key)) return
+    seen.add(key); candidates.push({ origin, path, prio })
+  }
+  for (const r of routes) {
+    const origin = r.origin.trim().toLowerCase(), path = r.pathTemplate.split('?')[0]?.trim() ?? '', method = r.method.toUpperCase()
+    const isReadOnlySession = method === 'GET' && SEED_SESSION_ALLOW_RE.test(path)
+    if (!allowed.has(origin) || !path.startsWith('/') || path.includes('*') || (!isReadOnlySession && (r.isAuthInfra || SEED_SKIP_PATH_RE.test(path)))) continue
+    if (method === 'GET' && !PARAM_TOKEN_RE.test(path)) {
+      if (path === '/') { if (!hasLedger && routes.length === 1) push(origin, path, 4); continue }
+      if (isTrpcPath(path) && SEED_TRPC_MUTATE_RE.test(path)) continue
+      const isApi = SEED_API_PREFIX_RE.test(path)
+      push(origin, isTrpcPath(path) ? `${path}${SEED_TRPC_EMPTY_INPUT}` : path, isReadOnlySession ? 0 : isApi ? (SEED_HIGH_VALUE_RE.test(path) ? 0 : 1) : 3)
+    } else if (method === 'GET') {
+      const parent = parentCollectionPath(path)
+      if (parent && !victimLedgerKinds.has(parent.entityKind)) push(origin, parent.path, 2)
+    }
+  }
+  candidates.sort((a, b) => a.prio - b.prio || a.path.localeCompare(b.path) || a.origin.localeCompare(b.origin))
+  return { candidates, seen }
 }

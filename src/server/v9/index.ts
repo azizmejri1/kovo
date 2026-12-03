@@ -64,7 +64,7 @@ export type { GrepSourceArgs, ReadSourceArgs } from './source-tools.ts'
 export { correlateServiceOrigins, renderPersonaWorldState } from './prompt-views.ts'
 export type { PersonaWorldStateInput } from './prompt-views.ts'
 export { extractDeepEntityIds, hydratePersonaLedgerFromStorage, parsePersonaIdentity, PersonaObjectLedger, SECONDARY_FK_SLOTS } from './persona-object-ledger.ts'
-export type { DeepExtractedEntityId, LiveResponseIngestInput, PersonaHint, PersonaObjectEntry, PersonaObjectMintSource, PersonaObjectQuery, PersonaRoleKind } from './persona-object-ledger.ts'
+export type { DeepExtractedEntityId, LiveResponseIngestInput, PersonaHint, PersonaObjectEntry, PersonaObjectMintSource, PersonaObjectQuery, PersonaRoleKind, RedirectOrPathIngestInput } from './persona-object-ledger.ts'
 export { buildRedactedBodySkeleton, extractSafeProtocolHeaders, getRunWireCatalog, registerRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog } from './wire-template-catalog.ts'
 export type { RedactedBodySkeleton, WireBodyKind, WireExemplar, WireExemplarCaptureInput, WireProtocolHeaders } from './wire-template-catalog.ts'
 export { buildMatrixSweepPlan, executeMatrixSweep, formatMatrixSweepSummary, isV10MatrixSweepEnabled, KOVO_V10_MATRIX_SWEEP_ENV } from './matrix-sweep.ts'
@@ -553,7 +553,10 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
             matrixSweep: {
               slotsPlanned: result.matrixSweep.slotsPlanned, slotsExecuted: result.matrixSweep.slotsExecuted,
               anomaliesFound: result.matrixSweep.anomaliesFound, leadsProduced: result.matrixSweep.leadsProduced.length,
-              confirmedCount: result.matrixSweep.confirmedCount ?? 0, elapsedMs: result.matrixSweep.elapsedMs,
+              confirmedCount: result.matrixSweep.confirmedCount ?? 0,
+              ...(result.matrixSweep.seededObjectsCount !== undefined ? { seededObjectsCount: result.matrixSweep.seededObjectsCount } : {}),
+              ...(result.matrixSweep.enrichedRoutesCount !== undefined ? { enrichedRoutesCount: result.matrixSweep.enrichedRoutesCount } : {}),
+              elapsedMs: result.matrixSweep.elapsedMs,
               aborted: result.matrixSweep.aborted,
             },
           } : {}),

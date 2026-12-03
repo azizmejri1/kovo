@@ -1166,7 +1166,7 @@ test('Wave 5 Zod-plausible POST/PATCH body synthesis without exemplar + policy-b
           if (typeof parsed.name !== 'string' || parsed.name.trim().length === 0 || typeof parsed.environmentId !== 'string' || parsed.environmentId.trim().length === 0) {
             return finish(400, { code: 'bad_request', message: 'ZodError: name and environmentId required' })
           }
-          if (mode === 'clean' && actor.role !== 'owner') return finish(403, { error: 'owner_role_required' })
+          if (mode === 'clean' && (actor.role !== 'owner' || actor.tenant !== 'org-a')) return finish(403, { error: 'owner_role_required' })
           return finish(201, { id: 'srv_created_101', environmentId: parsed.environmentId, name: parsed.name })
         }
 
@@ -1175,7 +1175,7 @@ test('Wave 5 Zod-plausible POST/PATCH body synthesis without exemplar + policy-b
           if (typeof parsed.name !== 'string' || parsed.name.trim().length === 0) {
             return finish(400, { code: 'bad_request', message: 'ZodError: name required' })
           }
-          if (mode === 'clean' && actor.role !== 'owner') return finish(403, { error: 'owner_role_required' })
+          if (mode === 'clean' && (actor.role !== 'owner' || actor.tenant !== 'org-a')) return finish(403, { error: 'owner_role_required' })
           return finish(200, { id: 'prj_org-a_202', name: parsed.name, updated: true })
         }
 
@@ -1253,7 +1253,9 @@ test('Wave 5 Zod-plausible POST/PATCH body synthesis without exemplar + policy-b
     assert.ok(mutProbes.every(b => b.body !== '{}' && b.status !== 400), `${mode}: Zod-validated mutations must never receive bare {} or HTTP 400, got ${JSON.stringify(mutProbes)}`)
 
     if (mode === 'vulnerable') {
-      assert.equal(result.anomaliesFound, 2, `vulnerable Zod twin must detect both policy-backed domain mutation anomalies (surveys + projects) without flagging unbacked documents, got ${JSON.stringify(result.leadsProduced)}`)
+      const bflaLeads = result.leadsProduced.filter(l => l.vulnClass === 'bfla')
+      assert.equal(bflaLeads.length, 2, `vulnerable Zod twin must detect both policy-backed domain mutation BFLA anomalies (surveys + projects) without flagging unbacked documents, got ${JSON.stringify(result.leadsProduced)}`)
+      assert.ok(result.anomaliesFound >= 2, `expected >= 2 anomalies on vulnerable Zod twin, got ${result.anomaliesFound}`)
       assert.ok(result.leadsProduced.some(l => l.operationKey?.includes('/surveys')))
       assert.ok(result.leadsProduced.some(l => l.operationKey?.includes('/projects')))
       assert.ok(!result.leadsProduced.some(l => l.operationKey?.includes('/documents')), 'unbacked member-allowed document mutation must never false-positive')
