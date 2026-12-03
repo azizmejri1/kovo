@@ -345,7 +345,8 @@ Isolation invariants:
   - target: shallow clone (git clone --depth 1) at the ref, commit_sha recorded, then every .git removed from
     /work/repo (blind white-box: no git history); mounted read-only into Kovo.
   - personas: anon (no credential) + org_a_owner / org_a_member (Org A) + org_b_owner (Org B) credentials only in
-    VM-local 0600 files; never echoed to host logs.
+    VM-local 0600 files; never echoed to host logs. Legacy two-org seeders (user-a (Org A) + user-b (Org B))
+    are canonicalized onto org_a_owner / org_b_owner.
   - scope: Kovo's only origin is http://$OSS_VM_USER_HOST:$TARGET_PORT (local-lab); no target port forwarded to the host.
   - kovo: README compose topology (docker-proxy EXEC: "0", no docker.sock on kovo, chromium-seccomp.json).
   - teardown: trap cleanup EXIT INT TERM -> SIGTERM/SIGKILL QEMU, rm -rf workdir (overlay disk, seed ISO,
@@ -703,7 +704,7 @@ emit() {
   jq -cn --arg target "$TARGET_NAME" --arg ref "$REF" --arg sha "$commit_sha" --arg status "${1}" \
     --arg tenancy "$TARGET_TENANCY_MODEL" --arg runId "$run_id" --arg cliExit "$cli_exit" \
     --arg health "$target_health" --argjson personas "$personas_ok" --argjson seedMeta "$seed_meta" \
-    --argjson personaMatrix "$persona_matrix" \
+    --argjson personaMatrix "${persona_matrix:-"{}"}" \
     --argjson seeded "$seed_ok" --argjson scan "$scan" --argjson wb "$wb" --argjson errors "$errors" \
     --arg kovoImage "$KOVO_IMAGE" --arg budget "$BUDGET_USD" '{
       target: $target, ref: $ref, commit_sha: (if $sha == "" then null else $sha end),
