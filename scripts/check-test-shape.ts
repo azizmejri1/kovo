@@ -24,6 +24,9 @@
  * decrease (`BASELINE_TICKET_PREFIX_FILES`); a new file under a capped prefix or a brand-new ticket
  * prefix fails. `ACTIVE_WAVE_TICKET_PREFIXES` (the in-flight test-suite v2 wave) is exempt.
  *
+ * LOC-pin ceiling: `src.split('\n').length` line-count pins over `src/**` text in test files are
+ * capped by the monotone total `BASELINE_TOTAL_LOC_PINS` (may only decrease).
+ *
  * Usage:
  *   node scripts/check-test-shape.ts [--root <dir>] [--dir tests] [--json] [--print-baseline] [-h|--help]
  */
@@ -67,6 +70,7 @@ export interface TestShapeRegression {
     | 'new_file' | 'count_increased' | 'total_exceeded' | 'file_count_exceeded'
     | 'probe_new_file' | 'probe_count_increased' | 'probe_total_exceeded' | 'probe_file_count_exceeded'
     | 'ticket_prefix_new' | 'ticket_prefix_increased'
+    | 'loc_pins_exceeded'
   baseline: number
   actual: number
   detail: string
@@ -104,6 +108,7 @@ export interface TestShapeScanOptions {
   probeBaselineByFile?: Readonly<Record<string, number>>
   ticketPrefixBaseline?: Readonly<Record<string, number>>
   exemptTicketPrefixes?: readonly string[]
+  locPinBaseline?: number
 }
 
 export interface TestShapeScanResult {
@@ -115,6 +120,7 @@ export interface TestShapeScanResult {
   filesWithSourceRegexAsserts: number
   totalSourceRegexAsserts: number
   totalLocPins: number
+  locPinBaseline: number
   baselineFiles: number
   baselineTotal: number
   countsByFile: Record<string, number>
@@ -197,7 +203,6 @@ export const BASELINE_SOURCE_TEXT_REGEX_ASSERTS: Readonly<Record<string, number>
   'tests/v8-q26-provenance-soundness.test.ts': 6,
   'tests/v8-q27-fix-binding.test.ts': 13,
   'tests/v8-q27-fix-sdk-ergo.test.ts': 3,
-  'tests/v8-q32-stub-telemetry.test.ts': 3,
   'tests/v8-q34-verify-binding.test.ts': 9,
   'tests/v8-sdk-adoption.test.ts': 3,
   'tests/v8-sdk-strict-camel.test.ts': 4,
@@ -308,28 +313,27 @@ export const BASELINE_TICKET_PREFIX_FILES: Readonly<Record<string, number>> = Ob
   'd1': 1,
   'd2': 1,
   'e1': 1,
-  'e3': 1,
   'm2': 11,
   'move2': 1,
   'move3': 1,
   'p0': 3,
   'p1': 1,
-  'r10': 3,
-  'r2': 23,
+  'r10': 2,
+  'r2': 22,
   'r3': 39,
   'r4': 14,
-  'r9': 3,
+  'r9': 2,
   't1': 6,
   't3': 2,
   'tw4': 1,
   'v2': 1,
   'v3': 2,
   'v4': 10,
-  'v5': 34,
+  'v5': 27,
   'v6': 21,
-  'v7': 48,
-  'v8': 78,
-  'v9': 52,
+  'v7': 35,
+  'v8': 57,
+  'v9': 31,
 })
 
 /**
@@ -339,6 +343,12 @@ export const BASELINE_TICKET_PREFIX_FILES: Readonly<Record<string, number>> = Ob
  * `BASELINE_TICKET_PREFIX_FILES` (regenerate with `--print-baseline`).
  */
 export const ACTIVE_WAVE_TICKET_PREFIXES: readonly string[] = Object.freeze(['t2', 'v10'])
+
+/**
+ * Monotone ceiling on total LOC pins (`src.split('\n').length` over `src/**` text) across test files.
+ * May ONLY decrease; regenerate with `--print-baseline`.
+ */
+export const BASELINE_TOTAL_LOC_PINS: number = 47
 
 const TICKET_PREFIX_RE = /^([a-z]{1,4}\d+[a-z]?)-/
 /** `<letters><digits>` stems that are vocabulary, not tickets. */
@@ -654,6 +664,7 @@ export function scanTestShape(options: TestShapeScanOptions = {}): TestShapeScan
   const probeBaselineByFile = options.probeBaselineByFile ?? BASELINE_SOURCE_TEXT_PROBES
   const ticketPrefixBaseline = options.ticketPrefixBaseline ?? BASELINE_TICKET_PREFIX_FILES
   const exemptTicketPrefixes = [...(options.exemptTicketPrefixes ?? ACTIVE_WAVE_TICKET_PREFIXES)]
+  const locPinBaseline = options.locPinBaseline ?? BASELINE_TOTAL_LOC_PINS
 
   const files = collectTestFiles(rootDir, dir)
   const probeCountsByFile: Record<string, number> = {}
@@ -773,6 +784,16 @@ export function scanTestShape(options: TestShapeScanOptions = {}): TestShapeScan
     })
   }
 
+  if (totalLocPins > locPinBaseline) {
+    regressions.push({
+      file: '<total>',
+      kind: 'loc_pins_exceeded',
+      baseline: locPinBaseline,
+      actual: totalLocPins,
+      detail: `LOC pins on src/** text grew (${totalLocPins} > baseline ${locPinBaseline}); test behavior, not file length`,
+    })
+  }
+
   // Ticket-prefixed filename ratchet.
   const ticketRatchet = ratchetCounts(ticketCountsByPrefix, ticketPrefixBaseline)
   for (const g of ticketRatchet.grew) {
@@ -798,6 +819,7 @@ export function scanTestShape(options: TestShapeScanOptions = {}): TestShapeScan
     filesWithSourceRegexAsserts: flaggedFiles.length,
     totalSourceRegexAsserts,
     totalLocPins,
+    locPinBaseline,
     baselineFiles,
     baselineTotal,
     countsByFile,
@@ -852,7 +874,7 @@ export function main(): void {
       printBaseline = true
     } else if (arg === '-h' || arg === '--help') {
       console.log(
-        'Usage: node scripts/check-test-shape.ts [--root <dir>] [--dir tests] [--json] [--print-baseline]  (prints all three baseline constants)',
+        'Usage: node scripts/check-test-shape.ts [--root <dir>] [--dir tests] [--json] [--print-baseline]  (prints all baseline constants)',
       )
       process.exit(0)
     } else {
@@ -866,12 +888,14 @@ export function main(): void {
     console.log(formatBaselineConstant('BASELINE_SOURCE_TEXT_REGEX_ASSERTS', res.countsByFile))
     console.log(formatBaselineConstant('BASELINE_SOURCE_TEXT_PROBES', res.sourceTextProbes.countsByFile))
     console.log(formatBaselineConstant('BASELINE_TICKET_PREFIX_FILES', res.ticketPrefixes.countsByPrefix))
+    console.log(`export const BASELINE_TOTAL_LOC_PINS: number = ${res.totalLocPins}`)
     process.exit(0)
   }
   if (jsonOut) {
     console.log(JSON.stringify(res, null, 2))
   } else if (res.ok) {
-    const improved = res.reductions.length + res.sourceTextProbes.reductions.length + res.ticketPrefixes.reductions.length
+    const improved = res.reductions.length + res.sourceTextProbes.reductions.length + res.ticketPrefixes.reductions.length +
+      (res.totalLocPins < res.locPinBaseline ? 1 : 0)
     const redNote = improved > 0
       ? ` (${improved} entr${improved === 1 ? 'y' : 'ies'} improved below baseline — run --print-baseline to tighten)`
       : ''
@@ -879,11 +903,11 @@ export function main(): void {
     const tickets = res.ticketPrefixes
     console.log(
       `check-test-shape: PASS (scanned=${res.filesScanned}, srcTextFiles=${res.filesReadingSrcText}, flaggedFiles=${res.filesWithSourceRegexAsserts}/${res.baselineFiles}, regexAsserts=${res.totalSourceRegexAsserts}/${res.baselineTotal}, ` +
-        `probeFiles=${probes.files}/${probes.baselineFiles}, probes=${probes.total}/${probes.baselineTotal}, ticketFiles=${tickets.total}/${tickets.baselineTotal} (exempt: ${tickets.exemptPrefixes.join(',') || 'none'}), locPins=${res.totalLocPins}, ${res.durationMs}ms)${redNote}`,
+        `probeFiles=${probes.files}/${probes.baselineFiles}, probes=${probes.total}/${probes.baselineTotal}, ticketFiles=${tickets.total}/${tickets.baselineTotal} (exempt: ${tickets.exemptPrefixes.join(',') || 'none'}), locPins=${res.totalLocPins}/${res.locPinBaseline}, ${res.durationMs}ms)${redNote}`,
     )
   } else {
     console.error(
-      `check-test-shape: FAIL (flaggedFiles=${res.filesWithSourceRegexAsserts}/${res.baselineFiles}, regexAsserts=${res.totalSourceRegexAsserts}/${res.baselineTotal}, probes=${res.sourceTextProbes.total}/${res.sourceTextProbes.baselineTotal}, ticketFiles=${res.ticketPrefixes.total}/${res.ticketPrefixes.baselineTotal}, regressions=${res.regressions.length}, ${res.durationMs}ms):`,
+      `check-test-shape: FAIL (flaggedFiles=${res.filesWithSourceRegexAsserts}/${res.baselineFiles}, regexAsserts=${res.totalSourceRegexAsserts}/${res.baselineTotal}, probes=${res.sourceTextProbes.total}/${res.sourceTextProbes.baselineTotal}, ticketFiles=${res.ticketPrefixes.total}/${res.ticketPrefixes.baselineTotal}, locPins=${res.totalLocPins}/${res.locPinBaseline}, regressions=${res.regressions.length}, ${res.durationMs}ms):`,
     )
     for (const r of res.regressions) {
       console.error(`  - ${r.detail}`)

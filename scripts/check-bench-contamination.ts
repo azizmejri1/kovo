@@ -7,7 +7,9 @@
  *      controls). Clean controls count as `dev` exposure (they run during hill-climbing).
  *   2. Front-door law — `scripts/kovo-bench.ts` and its whole relative import closure have zero `src/server/*`
  *      imports, invoke `kovo scan` through `scripts/cli.ts`, and never synthesize OpenAPI specs from briefings.
- *   3. Polyglot share — every suite × split keeps `nonTsShare >= 0.40` (JavaScript counts as TS-family).
+ *   3. Polyglot share — every suite × split keeps `nonTsShare >= 0.40` (JavaScript counts as TS-family): Tier 3
+ *      `advisory-replay` / `oss-multihop`, and Tier 2 `multihop-v2` + `mechanism-kit` (the kit's manifest apps via the
+ *      grader's own per-split discovery, so source-only apps drop out of `frozen_heldout` exactly as they do in runs).
  *
  * Prints structured counts only (no advisory ids, selectors, or file bodies). Exit 0 clean, 1 on any violation.
  *   npx tsx scripts/check-bench-contamination.ts [--json]
@@ -21,6 +23,7 @@ import {
   BENCH_SPLITS,
   MIN_BENCH_NON_TS_SHARE,
   REPO_ROOT,
+  discoverMechanismKitCases,
   discoverMultihopV2Cases,
   stackFamilyOf,
   type BenchSplit,
@@ -184,6 +187,8 @@ export function polyglotCells(exposures: readonly SuiteExposure[], repoRoot: str
     for (const split of BENCH_SPLITS) push(suite, split, exposures.filter((e) => e.suite === suite && e.split === split).map((e) => e.stack))
   }
   for (const split of BENCH_SPLITS) push('multihop-v2', split, discoverMultihopV2Cases(split, repoRoot).map((c) => c.stack))
+  // Fail-closed: a missing/invalid mechanism-kit manifest throws (the CLI reports FAIL) rather than silently skipping.
+  for (const split of BENCH_SPLITS) push('mechanism-kit', split, discoverMechanismKitCases(split, repoRoot).map((c) => c.stack))
   return cells
 }
 

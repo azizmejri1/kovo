@@ -470,6 +470,26 @@ describe('check-bench-contamination', () => {
     assert.equal(cell.pass, false)
     assert.equal(cell.nonTsShare, 0)
   })
+
+  test('mechanism-kit polyglot share is enforced per split; a TS-only kit manifest is flagged; a missing manifest fails closed', () => {
+    const real = polyglotCells([]).filter((c) => c.suite === 'mechanism-kit')
+    assert.deepEqual(real.map((c) => c.split), ['dev', 'frozen_heldout'])
+    const dev = real.find((c) => c.split === 'dev')!
+    assert.equal(dev.nonTsShare, 0.67) // edgekit (ts) + railforge (ruby) + laradesk (php)
+    assert.ok(real.every((c) => c.pass && c.nonTsShare >= 0.4), JSON.stringify(real))
+    assert.ok(runBenchContaminationChecks().polyglot.some((c) => c.suite === 'mechanism-kit'))
+
+    const root = join(scratch, 'mkit-ts-only')
+    mkdirSync(join(root, 'benchmarks/mechanism-kit'), { recursive: true })
+    const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'benchmarks/mechanism-kit/manifest.json'), 'utf8')) as { apps: Array<{ language: string }> }
+    for (const a of manifest.apps) a.language = 'typescript'
+    writeFileSync(join(root, 'benchmarks/mechanism-kit/manifest.json'), JSON.stringify(manifest))
+    const tsOnly = polyglotCells([], root).filter((c) => c.suite === 'mechanism-kit')
+    assert.equal(tsOnly.length, 2)
+    assert.ok(tsOnly.every((c) => !c.pass && c.nonTsShare === 0))
+
+    assert.throws(() => polyglotCells([], join(scratch, 'mkit-missing')), /mechanism-kit: manifest missing/)
+  })
 })
 
 describe('oss-dogfood-vm.sh 4-persona matrix', () => {
