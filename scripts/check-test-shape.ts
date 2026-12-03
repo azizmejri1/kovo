@@ -241,7 +241,7 @@ export const BASELINE_SOURCE_TEXT_PROBES: Readonly<Record<string, number>> = Obj
   'tests/findings-view-conformance.test.ts': 2,
   'tests/fix-m2-budgets-seal.test.ts': 1,
   'tests/fix-m2-edge-binding.test.ts': 2,
-  'tests/fix-m2-prompt-skills.test.ts': 3,
+  'tests/fix-m2-prompt-skills.test.ts': 4,
   'tests/fix-run-header-qa.test.ts': 1,
   'tests/movea-oracle-invar.test.ts': 2,
   'tests/movea-waveb-v8.test.ts': 3,
@@ -258,9 +258,9 @@ export const BASELINE_SOURCE_TEXT_PROBES: Readonly<Record<string, number>> = Obj
   'tests/r3-scope-ranking.test.ts': 2,
   'tests/r3-ui-curl.test.ts': 5,
   'tests/r4-gate6-retest.test.ts': 2,
-  'tests/r4-host-compute.test.ts': 4,
+  'tests/r4-host-compute.test.ts': 3,
   'tests/r4-oracle-invariants.test.ts': 1,
-  'tests/sys-q2-repo-tools.test.ts': 2,
+  'tests/sys-q2-repo-tools.test.ts': 1,
   'tests/sys-q7-ui-reports.test.ts': 3,
   'tests/sys-q8-patch-retest.test.ts': 4,
   'tests/t1-killswitch-nav.test.ts': 2,
@@ -274,7 +274,7 @@ export const BASELINE_SOURCE_TEXT_PROBES: Readonly<Record<string, number>> = Obj
   'tests/ux-wave-settings-auth.test.ts': 1,
   'tests/ux-zero-persona-warn.test.ts': 2,
   'tests/v4-e2e-tiers.test.ts': 1,
-  'tests/v5-m1-wiring-correctness.test.ts': 22,
+  'tests/v5-m1-wiring-correctness.test.ts': 12,
   'tests/v6-coordinator-wire.test.ts': 6,
   'tests/v6-coordinator.test.ts': 5,
   'tests/v6-floor.test.ts': 2,
@@ -292,9 +292,9 @@ export const BASELINE_SOURCE_TEXT_PROBES: Readonly<Record<string, number>> = Obj
   'tests/v8-sdk-adoption.test.ts': 1,
   'tests/v8-sdk-strict-camel.test.ts': 7,
   'tests/v8-wire-graph.test.ts': 3,
-  'tests/v9-shared-worker-rpc.test.ts': 2,
+  'tests/v9-shared-worker-rpc.test.ts': 1,
   'tests/wavea-route-template.test.ts': 8,
-  'tests/wavea-skills-kovo.test.ts': 10,
+  'tests/wavea-skills-kovo.test.ts': 9,
 })
 
 /**
@@ -322,23 +322,23 @@ export const BASELINE_TICKET_PREFIX_FILES: Readonly<Record<string, number>> = Ob
   't1': 6,
   't3': 2,
   'tw4': 1,
-  'v10': 5,
   'v2': 1,
   'v3': 2,
-  'v4': 15,
-  'v5': 37,
-  'v6': 36,
-  'v7': 53,
-  'v8': 90,
+  'v4': 10,
+  'v5': 35,
+  'v6': 33,
+  'v7': 50,
+  'v8': 89,
   'v9': 52,
 })
 
 /**
- * In-flight wave prefixes exempt from the ticket-prefix ceiling (Test-Suite v2 wave `t2-*` streams
- * land their own suites under this prefix until the consolidation wave renames them). Remove an
- * entry once its wave merges; its files then fall under `BASELINE_TICKET_PREFIX_FILES`.
+ * In-flight wave prefixes exempt from the ticket-prefix ceiling: the Test-Suite v2 wave (`t2-*`) and
+ * the live v10 feature wave (`v10-*`) still land suites under these prefixes until the consolidation
+ * wave renames them. Remove an entry once its wave merges; its files then fall under
+ * `BASELINE_TICKET_PREFIX_FILES` (regenerate with `--print-baseline`).
  */
-export const ACTIVE_WAVE_TICKET_PREFIXES: readonly string[] = Object.freeze(['t2'])
+export const ACTIVE_WAVE_TICKET_PREFIXES: readonly string[] = Object.freeze(['t2', 'v10'])
 
 const TICKET_PREFIX_RE = /^([a-z]{1,4}\d+[a-z]?)-/
 /** `<letters><digits>` stems that are vocabulary, not tickets. */

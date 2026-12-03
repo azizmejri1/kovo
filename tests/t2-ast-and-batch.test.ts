@@ -19,7 +19,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import {
   createSourceFileCache,
@@ -62,7 +62,7 @@ interface BatchesModule {
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const RUNNER = join(REPO_ROOT, 'scripts/run-static-checks.ts')
-const B = (await import('../scripts/lib/fast-test-batches.mjs')) as unknown as BatchesModule
+const B = (await import(pathToFileURL(join(REPO_ROOT, 'scripts/lib/fast-test-batches.mjs')).href)) as BatchesModule
 
 // Built by concatenation so this file's own source never matches the batch classifier's
 // process-global mutation patterns (it stays batchable).
