@@ -19,10 +19,13 @@ import {
   GATES_DIR,
   agenticModelSource,
   agenticPreflight,
+  agenticProfileFilter,
+  applyAgenticProfileFilter,
   buildBacktestPlan,
   buildRunPlan,
   main,
   parseSuite,
+  readSummarySpentUsd,
   scanChildEnv,
   scanFailureDiagnostics,
   seedAgenticDataDir,
@@ -310,6 +313,71 @@ describe('mechanism-kit agentic wiring (model source, Docker preflight, seeded c
       assert.throws(() => seedAgenticDataDir(join(root, 'missing'), join(root, 'cell2', 'data')), (e: Error) => e.message.startsWith('agentic_seed_failed:') && e.message.includes('kovo.sqlite'))
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('--profile-filter / KOVO_BENCH_PROFILE_FILTER pins agentic cells only; unset keeps every profile', () => {
+    assert.equal(agenticProfileFilter({}, {}), undefined)
+    assert.equal(agenticProfileFilter({}, { KOVO_BENCH_PROFILE_FILTER: '  ' }), undefined)
+    assert.equal(agenticProfileFilter({}, { KOVO_BENCH_PROFILE_FILTER: ' OpenRouter ' }), 'OpenRouter')
+    assert.equal(agenticProfileFilter({ 'profile-filter': 'deepseek' }, { KOVO_BENCH_PROFILE_FILTER: 'OpenRouter' }), 'deepseek')
+    const pinned = agenticPlan({}, { KOVO_DATA_DIR: '/srv/kovo-data', KOVO_BENCH_PROFILE_FILTER: 'OpenRouter' })
+    for (const t of pinned.targets) assert.equal(t.profileFilter, t.mode === 'agentic' ? 'OpenRouter' : undefined, `${t.targetId}/${t.mode}`)
+    assert.ok(!pinned.targets.some((t) => t.scanArgv.includes('OpenRouter')), 'the filter never reaches kovo scan argv')
+    assert.ok(agenticPlan({}, { KOVO_DATA_DIR: '/srv/kovo-data' }).targets.every((t) => t.profileFilter === undefined), 'default keeps all profiles')
+  })
+
+  test('applyAgenticProfileFilter keeps only matching seeded profiles and fails closed on no match', () => {
+    const root = mkdtempSync(join(tmpdir(), 'kb-agentic-filter-'))
+    try {
+      const cell = join(root, 'cell', 'data')
+      const seedCell = (): void => {
+        rmSync(cell, { recursive: true, force: true })
+        new Store(cell).close()
+        const db = new DatabaseSync(join(cell, 'kovo.sqlite'))
+        const ws = (db.prepare('select id from workspaces limit 1').get() as { id: string }).id
+        const ins = db.prepare('insert into model_profiles (id, workspace_id, name, endpoint, model, protocol, credential_id, enabled, updated_at) values (?, ?, ?, ?, ?, ?, ?, 1, ?)')
+        ins.run('p-or', ws, 'OpenRouter Primary', 'https://llm-a.example.test/v1', 'vendor/model-a', 'responses', 'cred-a', Date.now())
+        ins.run('p-slow', ws, 'Secondary Stalling', 'https://llm-b.example.test/v1', 'vendor/model-b', 'responses', 'cred-b', Date.now())
+        db.close()
+      }
+      const names = (): string[] => {
+        const db = new DatabaseSync(join(cell, 'kovo.sqlite'), { readOnly: true })
+        try { return (db.prepare('select name from model_profiles order by name').all() as Array<{ name: string }>).map((r) => r.name) } finally { db.close() }
+      }
+      seedCell()
+      assert.equal(applyAgenticProfileFilter(cell, 'openrouter'), 1, 'case-insensitive name match')
+      assert.deepEqual(names(), ['OpenRouter Primary'])
+      seedCell()
+      assert.equal(applyAgenticProfileFilter(cell, 'MODEL-B'), 1, 'model id match')
+      assert.deepEqual(names(), ['Secondary Stalling'])
+      seedCell()
+      assert.equal(applyAgenticProfileFilter(cell, 'vendor/'), 2)
+      assert.throws(() => applyAgenticProfileFilter(cell, 'no-such-provider'), (e: Error) => e.message.startsWith('agentic_profile_filter_no_match:') && !e.message.includes('no-such-provider'))
+      assert.deepEqual(names(), ['OpenRouter Primary', 'Secondary Stalling'], 'a failed filter leaves the cell untouched')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('readSummarySpentUsd surfaces kovo scan spend as run.costUsd; unmeasured cells stay undefined', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-agentic-cost-'))
+    try {
+      assert.equal(readSummarySpentUsd(dir), undefined, 'no summary.json')
+      writeFileSync(join(dir, 'summary.json'), JSON.stringify({ status: 'complete', spentUsd: 0.4275 }))
+      assert.equal(readSummarySpentUsd(dir), 0.4275)
+      writeFileSync(join(dir, 'summary.json'), JSON.stringify({ status: 'complete', spentUsd: 0 }))
+      assert.equal(readSummarySpentUsd(dir), 0)
+      writeFileSync(join(dir, 'summary.json'), JSON.stringify({ status: 'complete' }))
+      assert.equal(readSummarySpentUsd(dir), undefined, 'pre-spentUsd summaries stay unmeasured')
+      writeFileSync(join(dir, 'summary.json'), JSON.stringify({ spentUsd: '1.5' }))
+      assert.equal(readSummarySpentUsd(dir), undefined)
+      writeFileSync(join(dir, 'summary.json'), JSON.stringify({ spentUsd: -1 }))
+      assert.equal(readSummarySpentUsd(dir), undefined)
+      writeFileSync(join(dir, 'summary.json'), '{not json')
+      assert.equal(readSummarySpentUsd(dir), undefined)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 

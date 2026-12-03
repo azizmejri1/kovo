@@ -218,6 +218,11 @@ export interface TargetPlan {
    * isolated `<outputDir>/data` Store before the scan (profile rows only; keys are read in place, never copied).
    */
   modelSource?: string
+  /**
+   * Agentic cells: optional case-insensitive substring (`--profile-filter` / `$KOVO_BENCH_PROFILE_FILTER`); only seeded
+   * profiles whose name or model contains it stay in the cell Store. Unset keeps every enabled profile.
+   */
+  profileFilter?: string
 }
 
 export interface RunPlan {
@@ -314,6 +319,12 @@ export function agenticModelSource(flags: Flags, env: NodeJS.ProcessEnv = proces
   return raw ? resolve(raw) : undefined
 }
 
+/** Agentic profile pin: `--profile-filter` wins over `$KOVO_BENCH_PROFILE_FILTER`; blank means keep all profiles. */
+export function agenticProfileFilter(flags: Flags, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = (str(flags, 'profile-filter') ?? env.KOVO_BENCH_PROFILE_FILTER)?.trim()
+  return raw ? raw : undefined
+}
+
 export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env, probe: CommandProbe = probeCommand): { plan: RunPlan; cases: EvalCase[] } {
   const suite = parseSuite(need(flags, 'suite'))
   // `--tier` defaults to the suite's own tier; an explicit one must agree with it.
@@ -378,6 +389,8 @@ export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env,
   }
   const modelSource = agenticModelSource(flags, env)
   if (modelSource) for (const t of targets) if (t.mode === 'agentic') t.modelSource = modelSource
+  const profileFilter = agenticProfileFilter(flags, env)
+  if (profileFilter) for (const t of targets) if (t.mode === 'agentic') t.profileFilter = profileFilter
   return {
     cases,
     plan: { schema: 'kovo-bench-plan/v1', tier, suite, split, modes, seed, heldoutSaltPresent: saltPresent, frontDoor: FRONT_DOOR_CLI, frontDoorNodeFlags: FRONT_DOOR_NODE_FLAGS, targets, excludedApps },
@@ -637,6 +650,43 @@ export function seedAgenticDataDir(sourceDataDir: string, targetDir: string, pro
 }
 
 /**
+ * Pins a seeded cell Store (`<outputDir>/data`) to the profiles whose name or model contains `filter`
+ * (case-insensitive), deleting the rest so stalling secondary profiles never burn cell wall clock. Fails closed
+ * (`agentic_profile_filter_no_match`) when nothing matches — never a silent run with zero or unintended profiles.
+ * Returns the remaining profile count.
+ */
+export function applyAgenticProfileFilter(cellDataDir: string, filter: string): number {
+  const needle = filter.trim().toLowerCase()
+  if (!needle) throw new Error('agentic_profile_filter_empty')
+  const db = new DatabaseSync(join(cellDataDir, 'kovo.sqlite'))
+  try {
+    const rows = db.prepare('select id, name, model from model_profiles').all() as Array<{ id: string; name: unknown; model: unknown }>
+    const keep = rows.filter((r) => `${String(r.name)}\n${String(r.model)}`.toLowerCase().includes(needle))
+    if (keep.length === 0) throw new Error(`agentic_profile_filter_no_match: no seeded profile name/model contains the filter (${rows.length} seeded)`)
+    const del = db.prepare('delete from model_profiles where id = ?')
+    for (const r of rows) if (!keep.includes(r)) del.run(r.id)
+    return keep.length
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * Reads `spentUsd` from a scan's `summary.json` (written by `kovo scan`); `undefined` when the summary is absent,
+ * unreadable, or carries no finite non-negative number, so an unmeasured cell never reports a fake `$0`.
+ */
+export function readSummarySpentUsd(outputDir: string): number | undefined {
+  const summaryPath = join(outputDir, 'summary.json')
+  if (!existsSync(summaryPath)) return undefined
+  try {
+    const v = (readJson(summaryPath) as Record<string, unknown>).spentUsd
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Scan child env. Agentic cells read model keys in place via `KOVO_CREDENTIALS_DIR`; `KOVO_DATA_DIR` (the model
  * source) is dropped so the scan can never open, lock, or write the operator's data dir.
  */
@@ -722,6 +772,10 @@ async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: str
     if (t.mode === 'agentic') {
       if (!t.modelSource) throw new Error('agentic_model_source_missing: pass --data-dir or set KOVO_DATA_DIR')
       seeded = seedAgenticDataDir(t.modelSource, join(t.outputDir, 'data'), productRoot)
+      if (t.profileFilter) {
+        const kept = applyAgenticProfileFilter(join(t.outputDir, 'data'), t.profileFilter)
+        console.error(`[kovo-bench] target ${t.targetId} ${t.mode}: profile filter kept ${kept} profile(s)`)
+      }
     }
     // FRONT DOOR: `kovo scan` as a subprocess; never an in-process engine import.
     const logFd = openSync(join(t.outputDir, 'scan.log'), 'w', 0o600)
@@ -742,6 +796,8 @@ async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: str
       // Structured reasons only (never raw bodies); the full log stays in the 0600 scan.log.
       for (const line of scanFailureDiagnostics(t.outputDir)) console.error(`[kovo-bench]   scan: ${line}`)
     }
+    const spentUsd = readSummarySpentUsd(t.outputDir)
+    if (spentUsd !== undefined) run.costUsd = spentUsd
     const sarifs = readdirSync(t.outputDir).filter((n) => n.endsWith('.sarif.json'))
     for (const n of sarifs) run.findings.push(...sarifToFindings(readJson(join(t.outputDir, n))))
   } catch (err) {
@@ -1176,7 +1232,7 @@ function cmdCalibrate(flags: Flags): number {
 // ---------------------------------------------------------------------------------------------------------------
 
 /** `run` flags passed through to each leg's per-suite run plan (tier and out-dir are derived per suite/leg). */
-const BACKTEST_PASSTHROUGH_FLAGS = ['mode', 'split', 'seed', 'case', 'timeout-sec', 'budget-usd', 'checkout-root', 'data-dir'] as const
+const BACKTEST_PASSTHROUGH_FLAGS = ['mode', 'split', 'seed', 'case', 'timeout-sec', 'budget-usd', 'checkout-root', 'data-dir', 'profile-filter'] as const
 
 function backtestRunFlags(suite: BenchSuite, flags: Flags, legOutDir: string): Flags {
   const out: Flags = { tier: String(SUITE_TIER[suite]), suite, 'out-dir': join(legOutDir, suite) }
@@ -1291,9 +1347,10 @@ export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans onl
 
   run      [--tier <2|3>] --suite <multihop-v2|mechanism-kit|advisory-replay> [--mode no-llm|agentic|both] [--split dev|heldout]
            [--case <id|target|app>] [--seed <n>] [--timeout-sec <n>] [--budget-usd <n>] [--out-dir <dir>]
-           [--checkout-root <dir>] [--data-dir <kovo-data-dir>] [--dry-run]
+           [--checkout-root <dir>] [--data-dir <kovo-data-dir>] [--profile-filter <substr>] [--dry-run]
            agentic cells seed each scan's Store with the enabled model profiles of --data-dir (default $KOVO_DATA_DIR;
-           keys read in place via KOVO_CREDENTIALS_DIR, never copied) and need Docker (newgrp docker -c '<command>')
+           keys read in place via KOVO_CREDENTIALS_DIR, never copied) and need Docker (newgrp docker -c '<command>');
+           --profile-filter (default $KOVO_BENCH_PROFILE_FILTER) keeps only profiles whose name/model contains <substr>
   grade    --suite <...> --findings <findings.json> --out <report.json> [--split dev|heldout] [--mode no-llm|agentic|both]
   gate     --spec ${GATES_DIR}/<gate>.json --report <report.json> [--evidence <json>] [--ledger <path>]
   ledger   --summary | --append --report <report.json>   [--ledger <path>] [--git-sha <sha>]
@@ -1307,7 +1364,7 @@ export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans onl
            saturated packs; exits 1 on ${SYNTHETIC_DRIFT_ALARM}
   backtest [--baseline <ref> (default ${DEFAULT_BACKTEST_BASELINE_REF})] [--candidate <ref> (default ${DEFAULT_BACKTEST_CANDIDATE_REF})]
            [--suite mechanism-kit|advisory-replay|multihop-v2[,...]] [--mode no-llm|agentic|both] [--split dev|heldout]
-           [--out-dir <dir>] [--evidence-out <json>] [--checkout-root <dir>] [--data-dir <dir>] [--json] [--dry-run]
+           [--out-dir <dir>] [--evidence-out <json>] [--checkout-root <dir>] [--data-dir <dir>] [--profile-filter <substr>] [--json] [--dry-run]
            G1 gate: candidate harness + grader vs. 'kovo scan' at both refs in ephemeral worktrees (always removed);
            PASS iff candidate recall >= baseline recall and candidate FP == 0 (incl. clean twins)
 

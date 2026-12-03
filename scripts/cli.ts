@@ -40,7 +40,7 @@ export interface CliOptions {
   outputDir: string
   goal?: string
   timeoutSec: number
-  /** True when the operator passed `--timeout-sec` explicitly (threads a deep-run duration floor into the engine). */
+  /** True when the operator passed `--timeout-sec` explicitly (makes it the engine's explicit run budget). */
   timeoutExplicit?: boolean
   /** `--no-llm`: run `Execution` on its deterministic zero-LLM floor (no model profile required). */
   noLlm: boolean
@@ -291,7 +291,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
 }
 
 /**
- * Operator-requested engine wall-clock floor for an explicit `--timeout-sec`: the timeout minus a finalize margin
+ * Operator-requested engine wall-clock budget for an explicit `--timeout-sec`: the timeout minus a finalize margin
  * (10%, capped at 2 minutes, never below 1 minute) so the engine winds down and writes its report before the CLI
  * deadline stops the run. `undefined` without an explicit `--timeout-sec` keeps the workload-scaled default.
  */
@@ -299,6 +299,22 @@ export function cliRequestedRunDurationMs(opts: Pick<CliOptions, 'timeoutSec' | 
   if (!opts.timeoutExplicit || !Number.isFinite(opts.timeoutSec) || opts.timeoutSec <= 0) return undefined
   const totalMs = Math.floor(opts.timeoutSec) * 1000
   return Math.max(60_000, totalMs - Math.min(120_000, Math.floor(totalMs * 0.1)))
+}
+
+/**
+ * `Execution` wall-clock options for the CLI. An explicit `--timeout-sec` is the run's authoritative budget
+ * (`maxDurationMs` → `resolveRunWallClockBudget`'s `explicitMs`), so it is honored both above AND below the
+ * workload-scaled default; `requestedMaxDurationMs` is only a floor, which let a 300s CLI poll loop abort a run
+ * still budgeted at the scaled ~630s. Without an explicit flag the scaled default is unchanged.
+ */
+export function cliExecutionDurationOptions(opts: Pick<CliOptions, 'timeoutSec' | 'timeoutExplicit'>): { maxDurationMs?: number } {
+  const maxDurationMs = cliRequestedRunDurationMs(opts)
+  return maxDurationMs !== undefined ? { maxDurationMs } : {}
+}
+
+/** `summary.json` spend: the run row's `spentUsd` when numeric and finite, else 0. */
+export function cliSummarySpentUsd(run: { spentUsd?: unknown }): number {
+  return typeof run.spentUsd === 'number' && Number.isFinite(run.spentUsd) ? run.spentUsd : 0
 }
 
 export function computeGitDiffScope(repoPath: string, diffBase: string): { diffBase: string; changedFiles: string[] } {
@@ -660,10 +676,8 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
   if (opts.localLab) {
     await labRunner.recoverAll(storage).catch(() => [])
   }
-  const requestedMaxDurationMs = cliRequestedRunDurationMs(opts)
-  const requestedDurationOpts = requestedMaxDurationMs !== undefined ? { requestedMaxDurationMs } : {}
   const engine = new Execution(storage, {
-    labRunner, deterministicOnly: opts.noLlm, runtime: cliRuntime, ...requestedDurationOpts,
+    labRunner, deterministicOnly: opts.noLlm, runtime: cliRuntime, ...cliExecutionDurationOptions(opts),
   })
 
   try {
@@ -836,6 +850,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       exitCode,
       findingsTotal: detail.findings.length,
       confirmedCount: detail.findings.filter(f => f.status === 'confirmed').length,
+      spentUsd: cliSummarySpentUsd(finalRun),
       sarifPath: sarifOut,
       diffScopes,
     }

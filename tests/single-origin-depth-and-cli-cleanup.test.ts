@@ -16,7 +16,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 
-import { cliRequestedRunDurationMs, mountLocalReposReadOnlyCopy, parseCliArgs } from '../scripts/cli.ts'
+import { cliExecutionDurationOptions, cliRequestedRunDurationMs, cliSummarySpentUsd, mountLocalReposReadOnlyCopy, parseCliArgs } from '../scripts/cli.ts'
+import { RunWallClockBudgets } from '../src/server/orchestration/run-wallclock-helper.ts'
 import { closeOwnedScopedBrowser, releaseScopedBrowserForRun } from '../src/server/orchestration/browser-lifecycle.ts'
 import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { Execution } from '../src/server/execution.ts'
@@ -162,6 +163,44 @@ test('explicit --timeout-sec threads an operator duration floor; the default kee
   const requested = cliRequestedRunDurationMs(deep)
   assert.equal(requested, 2_280_000, '40m minus a 2m finalize margin')
   assert.equal(cliRequestedRunDurationMs({ timeoutSec: 30, timeoutExplicit: true }), 60_000, 'never below one minute')
+})
+
+test('explicit --timeout-sec is the engine run budget both below and above the scaled default', () => {
+  assert.deepEqual(cliExecutionDurationOptions(parseCliArgs(['scan', '--origin', 'https://app.example.test'])), {}, 'default keeps the scaled budget')
+
+  // Regression: `--timeout-sec 300` used to thread only a floor, so the engine kept its ~630s scaled budget and
+  // the CLI's 300s poll loop aborted every agentic cell with status=stopped.
+  const short = cliExecutionDurationOptions(parseCliArgs(['scan', '--origin', 'https://app.example.test', '--timeout-sec', '300']))
+  assert.deepEqual(short, { maxDurationMs: 270_000 }, '300s minus a 30s finalize margin')
+  assert.ok(!('requestedMaxDurationMs' in short), 'never the floor-only option')
+  const floorOnly = resolveRunWallClockBudget({ budgetUsd: 4, approvedHosts: 1, requestedMaxDurationMs: 270_000, env: NO_ENV })
+  assert.ok(floorOnly.ms > 300_000, `the floor-only path overruns the CLI deadline (${floorOnly.ms}ms)`)
+  const resolved = resolveRunWallClockBudget({ budgetUsd: 4, approvedHosts: 1, explicitMs: short.maxDurationMs, env: NO_ENV })
+  assert.deepEqual([resolved.ms, resolved.source], [270_000, 'explicit'])
+  assert.equal(resolveRunWallClockBudget({ explicitMs: short.maxDurationMs, env: { KOVO_MAX_DURATION_MS: '9000000' } }).ms, 270_000, 'flag beats env')
+
+  const deep = cliExecutionDurationOptions(parseCliArgs(['scan', '--origin', 'https://app.example.test', '--timeout-sec', '2400', '--budget-usd', '8']))
+  assert.deepEqual(deep, { maxDurationMs: 2_280_000 })
+  assert.equal(resolveRunWallClockBudget({ budgetUsd: 8, approvedHosts: 1, explicitMs: deep.maxDurationMs, env: NO_ENV }).ms, 2_280_000, 'deep runs still exceed the ~11m scaled default')
+
+  // The Execution host reader resolves the same explicit budget for an approved run.
+  const events: string[] = []
+  const budgets = new RunWallClockBudgets({
+    storage: { client: { prepare: () => ({ get: () => undefined }) }, run: () => { throw new Error('unused') } } as never,
+    approvedHostCount: () => 1, mountedRepoCount: () => 0, event: (_id, kind) => { events.push(kind) },
+  }, short.maxDurationMs, undefined)
+  assert.equal(budgets.defaultMs, 270_000)
+  const run = { id: 'r-1', projectId: 'p-1', candidates: [], budgetUsd: 4 } as never
+  assert.equal(budgets.resolve(run), 270_000)
+  assert.deepEqual(events, ['run.wall_clock_budget'])
+})
+
+test('summary.json spentUsd reports the run row spend, 0 when unmeasured', () => {
+  assert.equal(cliSummarySpentUsd({ spentUsd: 1.234 }), 1.234)
+  assert.equal(cliSummarySpentUsd({ spentUsd: 0 }), 0)
+  assert.equal(cliSummarySpentUsd({}), 0)
+  assert.equal(cliSummarySpentUsd({ spentUsd: Number.NaN }), 0)
+  assert.equal(cliSummarySpentUsd({ spentUsd: '3' }), 0)
 })
 
 test('resolveRunWallClockBudget honors max(scaled, operator request) for a 40m/$8 single-origin deep run', () => {
