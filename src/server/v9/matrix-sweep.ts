@@ -23,7 +23,7 @@ import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest, typ
 import type { TenancyCanaryMode } from '../kernel/oracles/tenancy-canary.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './lead-market.ts'
-import { buildProtocolSlotWireFallback, findLeafRouteEntry, isBaselineSeedOnlyExemplar, materializeMultiParamPath, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE } from './matrix-sweep-protocol-slots.ts'
+import { buildProtocolSlotWireFallback, findLeafRouteEntry, isBaselineSeedOnlyExemplar, isPolicyBackedDomainMutationSlot, materializeMultiParamPath, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE } from './matrix-sweep-protocol-slots.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { RedactedBodySkeleton, WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
@@ -732,7 +732,7 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
     const isRead = slot.kind === 'cross_tenant_primary_id'
     if (variantRes.status < 200 || variantRes.status >= 300 || variantDecoded.outcome !== 'ok') continue
     if (isRead && !variantDecoded.hasSubstantiveData) continue
-    if (slot.kind === 'intra_tenant_role_premise' && (massOps.has(slot.request.operationKey) || !PRIVILEGED_ROLE_OP_RE.test(slot.request.operationKey))) continue
+    if (slot.kind === 'intra_tenant_role_premise' && (massOps.has(slot.request.operationKey) || (!PRIVILEGED_ROLE_OP_RE.test(slot.request.operationKey) && !isPolicyBackedDomainMutationSlot(slot, deps.policyLeads)))) continue
     if (slot.kind === 'permissive_mass_assignment' && massAssignmentWasRejected(variantRes.bodyText, slot.massAssignmentFields, wire.sentMassValues)) continue
     if (stopped()) { aborted = true; break }
 

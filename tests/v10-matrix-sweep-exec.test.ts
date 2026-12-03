@@ -35,7 +35,7 @@ import {
 } from '../src/server/v9/index.ts'
 import { buildBrowserDiscoverySessionOptions, filterScopedBrowserCookies } from '../src/server/v9/browser-proxy-bridge.ts'
 import { personasFromGridPrincipals } from '../src/server/v9/matrix-sweep.ts'
-import { materializeMultiParamPath } from '../src/server/v9/matrix-sweep-protocol-slots.ts'
+import { buildPlausibleMutationBody, isPolicyBackedDomainMutationSlot, materializeMultiParamPath } from '../src/server/v9/matrix-sweep-protocol-slots.ts'
 import { runOption7MatrixSweepPipeline, seedAuthenticatedBaselines } from '../src/server/v9/matrix-sweep-confirm.ts'
 import { buildLiveOption7BrowserLaunch, buildV9LiveRepoBashAndBrowserSeam } from '../src/server/v9/repo-bash.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
@@ -1102,6 +1102,160 @@ test('Wave 4 multi-param Next.js App Router materialization (zero literal [...] 
       assert.ok(result.anomaliesFound >= 1, `vulnerable nested Next.js twin must detect cross-tenant survey read, got ${result.anomaliesFound}`)
     } else {
       assert.equal(result.anomaliesFound, 0, `clean nested Next.js twin must yield 0 anomalies, got ${JSON.stringify(result.leadsProduced)}`)
+    }
+  }
+})
+
+test('Wave 5 Zod-plausible POST/PATCH body synthesis without exemplar + policy-backed domain mutation anomalies (0 clean-twin FPs)', async t => {
+  // Unit check: buildPlausibleMutationBody synthesizes minimal plausible domain fields + victim ledger FKs instead of bare {}.
+  const unitEntries = [
+    { resourceId: 'env_a_1', entityKind: 'environment', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'live_create' as const },
+    { resourceId: 'prj_a_2', entityKind: 'project', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'live_create' as const },
+  ]
+  const surveySlot = {
+    slotId: 'intra_tenant_role_premise:pol_survey:POST:/api/v1/environments/env_a_1/surveys',
+    kind: 'intra_tenant_role_premise' as const,
+    oracleId: 'intra_tenant_rbac_bfla' as const,
+    mode: 'bfla' as const,
+    attackerPersona: 'org-a:member',
+    victimPersona: null,
+    attackerTenant: 'org-a',
+    victimTenant: 'org-a',
+    request: {
+      transport: 'rest',
+      method: 'POST',
+      path: '/api/v1/environments/env_a_1/surveys',
+      pathTemplate: '/api/v1/environments/env_a_1/surveys',
+      operationKey: 'POST /api/v1/environments/env_a_1/surveys',
+    },
+    canaryRole: 'none' as const,
+    requiresExplicitPremise: true,
+    requiredRole: 'owner',
+    reason: 'white-box policy lead pol_survey (src/app/api/v1/environments/[environmentId]/surveys/route.ts:24)',
+  }
+  const surveyBody = buildPlausibleMutationBody(surveySlot, unitEntries)
+  assert.equal(surveyBody.environmentId, 'env_a_1')
+  assert.equal(typeof surveyBody.name, 'string')
+  assert.equal(typeof surveyBody.title, 'string')
+  assert.equal(isPolicyBackedDomainMutationSlot(surveySlot, []), true)
+
+  // End-to-end loopback against a Formbricks/Next.js + tRPC Zod-validated twin (rejects bare {} with HTTP 400).
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const seenBodies: Array<{ method: string; path: string; body: string; status: number }> = []
+    const server = createServer((req, res) => {
+      void (async () => {
+        const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const actor = actorOf(req)
+        const raw = method === 'GET' || method === 'DELETE' ? '' : await readBody(req)
+        let parsed: Record<string, unknown> = {}
+        try { if (raw) parsed = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+
+        const finish = (status: number, payload: unknown) => {
+          seenBodies.push({ method, path: pathOnly, body: raw, status })
+          return sendJson(res, status, payload)
+        }
+
+        if (!actor) return finish(401, { error: 'unauthenticated' })
+
+        // 1. Policy-backed domain mutation: POST /api/v1/environments/env_org-a_101/surveys (Zod requires non-empty name + environmentId)
+        if (pathOnly === '/api/v1/environments/env_org-a_101/surveys' && method === 'POST') {
+          if (typeof parsed.name !== 'string' || parsed.name.trim().length === 0 || typeof parsed.environmentId !== 'string' || parsed.environmentId.trim().length === 0) {
+            return finish(400, { code: 'bad_request', message: 'ZodError: name and environmentId required' })
+          }
+          if (mode === 'clean' && actor.role !== 'owner') return finish(403, { error: 'owner_role_required' })
+          return finish(201, { id: 'srv_created_101', environmentId: parsed.environmentId, name: parsed.name })
+        }
+
+        // 2. Policy-backed domain mutation: PATCH /api/v1/projects/prj_org-a_202 (Zod requires non-empty name)
+        if (pathOnly === '/api/v1/projects/prj_org-a_202' && method === 'PATCH') {
+          if (typeof parsed.name !== 'string' || parsed.name.trim().length === 0) {
+            return finish(400, { code: 'bad_request', message: 'ZodError: name required' })
+          }
+          if (mode === 'clean' && actor.role !== 'owner') return finish(403, { error: 'owner_role_required' })
+          return finish(200, { id: 'prj_org-a_202', name: parsed.name, updated: true })
+        }
+
+        // 3. Unbacked member-allowed domain mutation exemplar: POST /api/v1/documents (allowed for members in BOTH modes -> MUST yield 0 FPs!)
+        if (pathOnly === '/api/v1/documents' && method === 'POST') {
+          return finish(201, { id: 'doc_member_ok', title: String(parsed.title ?? 'ok') })
+        }
+
+        return finish(404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    const catalog = new WireTemplateCatalog()
+    // Record ONLY an unbacked owner exemplar for POST /api/v1/documents (NO exemplars for surveys or projects!)
+    catalog.record({
+      origin, method: 'POST', path: '/api/v1/documents',
+      requestHeaders: { 'content-type': 'application/json' },
+      requestBody: JSON.stringify({ title: 'draft' }),
+      responseStatus: 201, responseBody: JSON.stringify({ id: 'doc_1', title: 'draft' }), personaLabel: 'org-a:owner',
+    })
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    ledger.record({
+      resourceId: 'env_org-a_101', entityKind: 'environment', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner',
+      fieldName: 'id', mintSource: 'live_create', origin,
+    })
+    ledger.record({
+      resourceId: 'prj_org-a_202', entityKind: 'project', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner',
+      fieldName: 'id', mintSource: 'live_create', origin,
+    })
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} POST /api/v1/environments/[environmentId]/surveys`, origin, method: 'POST', pathTemplate: '/api/v1/environments/[environmentId]/surveys', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} PATCH /api/v1/projects/[projectId]`, origin, method: 'PATCH', pathTemplate: '/api/v1/projects/[projectId]', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /api/v1/documents`, origin, method: 'POST', pathTemplate: '/api/v1/documents', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const policyLeads: MissingRoleGuardLead[] = [
+      {
+        id: 'pol_create_survey', language: 'typescript', resource: 'survey',
+        file: 'apps/web/app/api/v1/environments/[environmentId]/surveys/route.ts', line: 24,
+        enclosingSymbol: 'POST', operationHint: 'createSurvey', requiredRoles: ['owner'],
+        guardedSiblings: ['deleteSurvey'], confidence: 'high', reason: 'privileged_sibling_divergence',
+        routeHint: 'POST /api/v1/environments/[environmentId]/surveys',
+        rolePremise: { kind: 'sibling_handler_premise', resource: 'survey', operationHint: 'createSurvey', requiredRoles: ['owner'], file: 'route.ts', line: 24, evidenceSummary: 'sibling requires owner' },
+      },
+      {
+        id: 'pol_patch_project', language: 'typescript', resource: 'project',
+        file: 'apps/web/app/api/v1/projects/[projectId]/route.ts', line: 18,
+        enclosingSymbol: 'PATCH', operationHint: 'updateProject', requiredRoles: ['owner'],
+        guardedSiblings: ['deleteProject'], confidence: 'high', reason: 'privileged_sibling_divergence',
+        routeHint: 'PATCH /api/v1/projects/[projectId]',
+        rolePremise: { kind: 'sibling_handler_premise', resource: 'project', operationHint: 'updateProject', requiredRoles: ['owner'], file: 'route.ts', line: 18, evidenceSummary: 'sibling requires owner' },
+      },
+    ]
+
+    const result = await executeMatrixSweep({
+      enabled: true,
+      allowedOrigins: [origin],
+      routes,
+      principals: PRINCIPALS,
+      transport: makeLoopbackTransport(),
+      wireCatalog: catalog,
+      personaLedger: ledger,
+      policyLeads,
+    })
+
+    // Zero bare `{}` bodies sent on POST/PATCH without exemplars!
+    const mutProbes = seenBodies.filter(b => b.path.includes('/surveys') || b.path.includes('/projects'))
+    assert.ok(mutProbes.length >= 2, `${mode}: must probe both policy-backed mutations`)
+    assert.ok(mutProbes.every(b => b.body !== '{}' && b.status !== 400), `${mode}: Zod-validated mutations must never receive bare {} or HTTP 400, got ${JSON.stringify(mutProbes)}`)
+
+    if (mode === 'vulnerable') {
+      assert.equal(result.anomaliesFound, 2, `vulnerable Zod twin must detect both policy-backed domain mutation anomalies (surveys + projects) without flagging unbacked documents, got ${JSON.stringify(result.leadsProduced)}`)
+      assert.ok(result.leadsProduced.some(l => l.operationKey?.includes('/surveys')))
+      assert.ok(result.leadsProduced.some(l => l.operationKey?.includes('/projects')))
+      assert.ok(!result.leadsProduced.some(l => l.operationKey?.includes('/documents')), 'unbacked member-allowed document mutation must never false-positive')
+    } else {
+      assert.equal(result.anomaliesFound, 0, `clean twin must yield 0 anomalies and 0 FPs, got ${JSON.stringify(result.leadsProduced)}`)
     }
   }
 })
