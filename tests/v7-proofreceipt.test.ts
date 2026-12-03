@@ -204,7 +204,7 @@ test('M0 receipt: an OOB callback confirms only when a cited exchange carried th
   }
   const echoVerdict = verifyReceipt(receipt, responseOnlyEcho)
   assert.equal(echoVerdict.confirmed, false)
-  assert.match(echoVerdict.reason, /response-only echoes are never valid carriers/)
+  assert.ok(echoVerdict.reason.includes('response-only echoes are never valid carriers'), echoVerdict.reason)
 
   const notDelivered: ReceiptTranscript = {
     ...transcript,
@@ -255,7 +255,7 @@ test('M0 receipt: timing confirms only a stable >3x probe separation', () => {
   // A single control/probe pair is never a stable separation, however large the gap.
   const singlePair = verify(40, 2_400, 1)
   assert.equal(singlePair.confirmed, false)
-  assert.match(singlePair.reason, />= 5 control arms/)
+  assert.ok(singlePair.reason.includes('>= 5 control arms'), singlePair.reason)
 })
 
 test('M0 receipt: a static/unknown class never becomes runtime_confirmed', () => {
@@ -338,7 +338,7 @@ test('M0 receipt: boolean differential confirms a stable paired structural chang
     exchangeIds, oobEventIds: [], browserTraceIds: [], claimedDelta: 'The predicates diverge.',
   }, { entries: transcript.entries }, { hostMintedOracle: booleanOracle })
   assert.equal(noRunId.confirmed, false)
-  assert.match(noRunId.reason, /requires a host runId/)
+  assert.ok(noRunId.reason.includes('requires a host runId'), noRunId.reason)
 
   assert.equal(receiptRuleFor('sqli').rule, 'boolean')
   assert.equal(receiptRuleFor('blind_sqli').rule, 'timing', 'the timing path stays on blind_sqli')
@@ -369,7 +369,7 @@ test('M0 receipt: boolean differential rejects one round, echo-only, nonce-only 
     { baseline: stableNonce, true: stableNonce, false: rotatedNonce },
   ])
   assert.equal(nonceOnly.confirmed, false)
-  assert.match(nonceOnly.reason, /echoed|nonce/i)
+  assert.ok(nonceOnly.reason.includes('injected predicate echoed back (or a rotating nonce)'), nonceOnly.reason)
 
   // Error behaviour is never proof: a round whose arms all fail with 5xx is rejected as a server error.
   const serverError = verifyBoolean([
@@ -385,7 +385,7 @@ test('M0 receipt: boolean differential rejects one round, echo-only, nonce-only 
     { baseline: rows, true: rows, false: empty },
   ])
   assert.equal(falseArm5xx.confirmed, false)
-  assert.match(falseArm5xx.reason, /status class/i)
+  assert.ok(falseArm5xx.reason.includes('HTTP status class'), falseArm5xx.reason)
 
   const shapeMismatch = verifyBoolean([
     { baseline: rows, true: rows, false: empty, falseQuerySuffix: '&extra=1' },
