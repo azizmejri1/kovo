@@ -21,7 +21,7 @@ const KILL_SWITCHES = {
 // ---------- typed view of the untyped ESM module ----------
 
 type Tier = 'standard' | 'security-adjacent'
-type Mode = 'implement' | 'review'
+type Mode = 'implement' | 'review' | 'research'
 type Fallback = 'handoff' | 'opencode'
 
 interface DispatchOptions {
@@ -107,7 +107,14 @@ interface DispatchModule {
     baseEnv?: Record<string, string | undefined>
     claudeBin?: string
   }): Invocation
-  buildOpencodeInvocation(input: { worktree: string; prompt: string; opencodeBin?: string }): Invocation
+  buildOpencodeInvocation(input: { worktree: string; prompt: string; mode?: Mode; opencodeBin?: string }): Invocation
+  RESEARCH_OPENCODE_DIRECTIVE: string
+  resolveHandoffPath(input: { mode: Mode; worktree: string; env?: Record<string, string | undefined>; now?: number; pid?: number }): string
+  prepareWorkerPrompt(
+    prompt: string,
+    opts: { mode: Mode; preamble?: boolean },
+    ctx: { worktree: string; exists?: (p: string) => boolean; readFile?: (p: string) => string; baseline?: unknown },
+  ): { prompt: string; preamble: string | null }
   parseFrames(text: string, expectedModel?: string): InspectorState
   runDispatch(options: string[] | Partial<DispatchOptions>, deps?: DispatchDeps): Promise<DispatchResult>
 }
@@ -339,7 +346,7 @@ describe('dispatch-worker: claude invocation builder', () => {
   const wt = '/tmp/some-wt'
 
   it('always injects the 3 fallback kill-switches, even over a hostile base env', () => {
-    for (const mode of ['implement', 'review'] as const) {
+    for (const mode of ['implement', 'review', 'research'] as const) {
       const inv = mod.buildClaudeInvocation({
         mode,
         worktree: wt,
@@ -357,7 +364,7 @@ describe('dispatch-worker: claude invocation builder', () => {
   })
 
   it('never passes --fallback-model', () => {
-    for (const mode of ['implement', 'review'] as const) {
+    for (const mode of ['implement', 'review', 'research'] as const) {
       const { args } = mod.buildClaudeInvocation({ mode, worktree: wt, prompt: 'p' })
       assert.ok(!args.some((a) => a.startsWith('--fallback-model')), `${mode}: ${args.join(' ')}`)
     }
@@ -381,6 +388,48 @@ describe('dispatch-worker: claude invocation builder', () => {
     ])
     assert.ok(!args.includes('bypassPermissions'))
     assert.ok(!args.includes('--permission-mode'))
+  })
+
+  it('research mode: identical read-only flags to review (--safe-mode + Read,Grep,Glob; no write/Bash tools)', () => {
+    const research = mod.buildClaudeInvocation({ mode: 'research', worktree: wt, prompt: 'p' })
+    const review = mod.buildClaudeInvocation({ mode: 'review', worktree: wt, prompt: 'p' })
+    assert.deepEqual(research.args, review.args)
+    const tools = research.args[research.args.indexOf('--tools') + 1].split(',')
+    assert.deepEqual(tools, ['Read', 'Grep', 'Glob'])
+    for (const banned of ['Bash', 'Edit', 'Write', 'NotebookEdit']) assert.ok(!tools.includes(banned), banned)
+    assert.ok(!research.args.includes('bypassPermissions'))
+    assert.ok(!research.args.includes('--permission-mode'))
+    assert.deepEqual(research.args.slice(research.args.indexOf('--model'), research.args.indexOf('--model') + 2), ['--model', 'opus'])
+  })
+
+  it('research mode: opencode fallback prompt carries the read-only directive; other modes are untouched', () => {
+    const r = mod.buildOpencodeInvocation({ worktree: wt, prompt: 'Trace X.', mode: 'research' })
+    assert.deepEqual(r.args, [...OPENCODE_ARGS_PREFIX, `${mod.RESEARCH_OPENCODE_DIRECTIVE}Trace X.`])
+    assert.match(mod.RESEARCH_OPENCODE_DIRECTIVE, /READ-ONLY/)
+    for (const mode of ['implement', 'review'] as const) {
+      assert.deepEqual(mod.buildOpencodeInvocation({ worktree: wt, prompt: 'Trace X.', mode }).args, [...OPENCODE_ARGS_PREFIX, 'Trace X.'])
+    }
+  })
+
+  it('research mode never gets the writer-only velocity preamble (matches review)', () => {
+    const kovoLike = { exists: () => true, readFile: () => '--preflight', baseline: null }
+    const impl = mod.prepareWorkerPrompt('Task.', { mode: 'implement' }, { worktree: wt, ...kovoLike })
+    assert.ok(impl.preamble, 'implement mode gets the preamble in a Kovo checkout')
+    for (const mode of ['review', 'research'] as const) {
+      const p = mod.prepareWorkerPrompt('Task.', { mode }, { worktree: wt, ...kovoLike })
+      assert.equal(p.preamble, null, mode)
+      assert.equal(p.prompt, 'Task.', mode)
+    }
+  })
+
+  it('handoff path: writer modes stay in the worktree; research goes outside the repo', () => {
+    for (const mode of ['implement', 'review'] as const) {
+      assert.equal(mod.resolveHandoffPath({ mode, worktree: wt }), join(wt, mod.HANDOFF_FILENAME))
+    }
+    const p = mod.resolveHandoffPath({ mode: 'research', worktree: '/home/u/guardian', env: {}, now: 123, pid: 9 })
+    assert.equal(p, join(tmpdir(), 'kovo-research-handoffs', `guardian-123-9${mod.HANDOFF_FILENAME}`))
+    const q = mod.resolveHandoffPath({ mode: 'research', worktree: '/r/repo', env: { KOVO_DISPATCH_RESEARCH_HANDOFF_DIR: '/x/h' }, now: 1, pid: 2 })
+    assert.equal(q, join('/x/h', `repo-1-2${mod.HANDOFF_FILENAME}`))
   })
 
   it('opencode invocation is pinned to deepseek-v4.1-flash on the same worktree', () => {
@@ -582,6 +631,104 @@ describe('dispatch-worker: standard tier runner', () => {
   })
 })
 
+// ---------- runner: read-only research mode ----------
+
+describe('dispatch-worker: research mode runner', () => {
+  async function research(
+    opts: Partial<DispatchOptions>,
+    script: Script,
+    opencodeExit = 0,
+  ): Promise<{ res: DispatchResult; calls: SpawnCall[]; repo: string; handoffDir: string }> {
+    const repo = makeWorktree()
+    const handoffDir = mkdtempSync(join(tmpdir(), 'kovo-dispatch-research-ho-'))
+    tmpRoots.push(handoffDir)
+    const { spawnImpl, calls } = mockSpawn(script, opencodeExit)
+    const res = await mod.runDispatch(
+      { prompt: 'Where is X wired?', mode: 'research', ...opts, worktree: repo },
+      {
+        spawnImpl, claudeBin: 'mock-claude', opencodeBin: 'mock-opencode', stdout: sink(), stderr: sink(), killGraceMs: 50,
+        env: { PATH: '/usr/bin', KOVO_DISPATCH_RESEARCH_HANDOFF_DIR: handoffDir },
+      },
+    )
+    return { res, calls, repo, handoffDir }
+  }
+
+  it('parses --mode research', () => {
+    assert.equal(mod.parseArgs(['--mode', 'research', '--prompt', 'p']).mode, 'research')
+    assert.equal(mod.parseArgs(['--mode=research', '--prompt', 'p']).mode, 'research')
+  })
+
+  it('clean session: read-only flags, raw prompt on stdin (no preamble), cwd = repo, nothing written', async () => {
+    const { res, calls, repo, handoffDir } = await research({}, { frames: [init(), assistant(EXPECTED), result()], exitCode: 0 })
+    assert.equal(res.exitCode, 0)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].cwd, repo)
+    assert.ok(calls[0].args.includes('--safe-mode'))
+    assert.ok(!calls[0].args.includes('bypassPermissions'))
+    for (const [k, v] of Object.entries(KILL_SWITCHES)) assert.equal(calls[0].env?.[k], v)
+    assert.equal(calls[0].child.stdinText, 'Where is X wired?')
+    assertWorktreePreserved(repo, false)
+    assert.deepEqual(readdirSync(handoffDir), [])
+  })
+
+  it('refusal / downgrade -> exit 42 with the handoff written OUTSIDE the repo (repo stays clean)', async () => {
+    const { res, calls, repo, handoffDir } = await research({}, { frames: [init(), assistant('claude-opus-4-8')], hang: true })
+    assert.equal(res.exitCode, 42)
+    assert.equal(calls.length, 1)
+    assertWorktreePreserved(repo, false)
+    const files = readdirSync(handoffDir)
+    assert.equal(files.length, 1)
+    assert.ok(files[0].endsWith(mod.HANDOFF_FILENAME))
+    assert.equal(res.handoffPath, join(handoffDir, files[0]))
+    const h = JSON.parse(readFileSync(join(handoffDir, files[0]), 'utf8')) as HandoffRecord
+    assert.equal(h.mode, 'research')
+    assert.equal(h.worktree, repo)
+    assert.equal(h.nextTier, 'gemini-neon')
+    assert.ok(h.detectedModels.includes('claude-opus-4-8'))
+  })
+
+  it('security-adjacent + opencode: pre-routed handoff outside the repo, opencode gets the read-only directive', async () => {
+    const { res, calls, repo, handoffDir } = await research({ tier: 'security-adjacent', fallback: 'opencode' }, {}, 0)
+    assert.equal(res.exitCode, 0)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].command, 'mock-opencode')
+    assert.equal(calls[0].cwd, repo)
+    assert.deepEqual(calls[0].args, [...OPENCODE_ARGS_PREFIX, `${mod.RESEARCH_OPENCODE_DIRECTIVE}Where is X wired?`])
+    assertWorktreePreserved(repo, false)
+    assert.equal(readdirSync(handoffDir).length, 1)
+  })
+})
+
+describe('dispatch-worker: research mode worker registry', () => {
+  it('keys research entries per-process and omits `branch` so they never shadow a writer stream row', () => {
+    const reg = mod as unknown as {
+      registerWorkerStart(
+        info: { worktree: string; opts: Record<string, string> },
+        deps: { env: Record<string, string | undefined>; spawnImpl: () => { on(): void; unref(): void } },
+      ): { path: string; stream: string } | null
+    }
+    const repo = makeWorktree()
+    const git = (...args: string[]) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' })
+    assert.equal(git('init', '-q', '-b', 'agents/wip-z').status, 0)
+    assert.equal(git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init').status, 0)
+    const state = mkdtempSync(join(tmpdir(), 'kovo-dispatch-state-'))
+    tmpRoots.push(state)
+    const env = { PATH: process.env.PATH, KOVO_STATE_DIR: state }
+    const spawnImpl = () => ({ on() {}, unref() {} })
+    const handle = reg.registerWorkerStart(
+      { worktree: repo, opts: { tier: 'standard', mode: 'research', expectedModel: EXPECTED } },
+      { env, spawnImpl },
+    )
+    assert.ok(handle)
+    const key = `research:${resolve(repo).split('/').pop()}:${process.pid}`
+    assert.equal(handle.stream, key)
+    const entry = (JSON.parse(readFileSync(handle.path, 'utf8')) as { workers: Record<string, Record<string, unknown>> }).workers[key]
+    assert.equal(entry.mode, 'research')
+    assert.equal(entry.branch, undefined)
+    assert.equal(entry.checkoutBranch, 'agents/wip-z')
+  })
+})
+
 // ---------- 4. security-adjacent pre-routing ----------
 
 describe('dispatch-worker: security-adjacent pre-router', () => {
@@ -683,6 +830,7 @@ describe('dispatch-worker: CLI', () => {
     const r = runCli(['--help'], bins)
     assert.equal(r.status, 0)
     assert.match(r.stdout, /--tier <standard\|security-adjacent>/)
+    assert.match(r.stdout, /--mode <implement\|review\|research>/)
   })
 
   it('invalid flag values exit 2 without spawning anything', () => {
@@ -696,10 +844,13 @@ describe('dispatch-worker: CLI', () => {
   it('--dry-run prints a valid JSON plan for every tier/mode and writes nothing', () => {
     const bins = makeMockBins()
     for (const tier of ['standard', 'security-adjacent'] as const) {
-      for (const mode of ['implement', 'review'] as const) {
+      for (const mode of ['implement', 'review', 'research'] as const) {
         for (const fallback of ['handoff', 'opencode'] as const) {
           const wt = makeWorktree()
-          const r = runCli(['--dry-run', '--tier', tier, '--mode', mode, '--fallback', fallback, '--worktree', wt, '--prompt', 'Plan only.'], bins)
+          const hoDir = join(bins.dir, 'research-handoffs')
+          const r = runCli(['--dry-run', '--tier', tier, '--mode', mode, '--fallback', fallback, '--worktree', wt, '--prompt', 'Plan only.'], bins, {
+            KOVO_DISPATCH_RESEARCH_HANDOFF_DIR: hoDir,
+          })
           assert.equal(r.status, 0, r.stderr)
           const plan = JSON.parse(r.stdout) as Record<string, unknown> & { args: string[]; envOverrides: Record<string, string>; handoffPreview: HandoffRecord }
           for (const k of ['tier', 'mode', 'worktree', 'expectedModel', 'fallback', 'action', 'command', 'args', 'envOverrides', 'handoffPreview']) {
@@ -710,10 +861,15 @@ describe('dispatch-worker: CLI', () => {
           assert.equal(plan.worktree, wt)
           assert.equal(plan.expectedModel, EXPECTED)
           assert.equal(plan.handoffPreview.nextTier, 'gemini-neon')
+          assert.equal(plan.readOnly, mode !== 'implement')
+          const handoffPath = String(plan.handoffPath)
+          if (mode === 'research') assert.ok(handoffPath.startsWith(`${hoDir}/`), handoffPath)
+          else assert.equal(handoffPath, join(wt, mod.HANDOFF_FILENAME))
+          assert.equal(existsSync(hoDir), false, 'dry-run never creates the research handoff dir')
           if (tier === 'standard') {
             assert.equal(plan.action, 'spawn-claude')
             assert.deepEqual(plan.envOverrides, KILL_SWITCHES)
-            assert.equal(plan.args.includes('--safe-mode'), mode === 'review')
+            assert.equal(plan.args.includes('--safe-mode'), mode !== 'implement')
             assert.equal(plan.args.includes('bypassPermissions'), mode === 'implement')
             assert.ok(!plan.args.includes('--fallback-model'))
           } else {

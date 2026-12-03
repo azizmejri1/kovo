@@ -25,6 +25,14 @@
  *    `worker-gate.sh`, and the exact size-ratchet headroom of every baselined
  *    `src/server/*.ts` file the prompt names). Disable with `--no-preamble`.
  *
+ *  - Read-only research (`--mode research`): same pinned-model watchdog and escalation
+ *    ladder as `review` (`--safe-mode --tools "Read,Grep,Glob"`, no velocity preamble),
+ *    but aimed at ANY repo directory (typically a main checkout, no scratch worktree).
+ *    Its `.kovo-handoff.json` is written OUTSIDE the repo (`$KOVO_DISPATCH_RESEARCH_HANDOFF_DIR`,
+ *    default `$TMPDIR/kovo-research-handoffs/`) so a refusal never dirties a tracked tree,
+ *    its OpenCode fallback prompt is prefixed with a read-only directive, and its registry
+ *    entry is keyed `research:<dir>:<pid>` so it never shadows a writer stream's row.
+ *
  *  - Live status: real dispatches upsert `worker-registry.json` (running -> done |
  *    handoff | failed) and refresh the AUTO:LIVE block of `priorities.md` via
  *    `scripts/sync-priorities.mjs` (best-effort; never blocks or fails a dispatch).
@@ -38,8 +46,9 @@
 
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { kovoStateDir, readJson, reconcileRegistry, writeFileAtomic } from './sync-priorities.mjs'
@@ -53,6 +62,11 @@ export const NEXT_TIER = 'gemini-neon'
 export const TERTIARY_TIER = OPENCODE_MODEL
 export const SECURITY_ADJACENT_REASON = 'pre-routed:security-adjacent'
 export const REVIEW_TOOLS = 'Read,Grep,Glob'
+/** Default out-of-repo directory for `--mode research` handoff records. */
+export const RESEARCH_HANDOFF_DIRNAME = 'kovo-research-handoffs'
+/** Prefix for the OpenCode fallback prompt of a read-only research dispatch. */
+export const RESEARCH_OPENCODE_DIRECTIVE =
+  'READ-ONLY RESEARCH TASK: do not create, modify, delete, stage, or commit any file and do not run state-changing commands; report findings as text only.\n\n'
 export const DEFAULT_KILL_GRACE_MS = 3000
 export const WORKER_FAST_TEST_JOBS = '4'
 export const SIZE_BASELINE_REL = 'scripts/size-baseline.json'
@@ -63,7 +77,9 @@ export const TIGHT_HEADROOM_LINES = 50
 export const NEAR_LIMIT_LINES = 200
 
 export const TIERS = Object.freeze(['standard', 'security-adjacent'])
-export const MODES = Object.freeze(['implement', 'review'])
+export const MODES = Object.freeze(['implement', 'review', 'research'])
+/** Modes that run claude with read-only tools only (no writes, no Bash). */
+export const READ_ONLY_MODES = Object.freeze(['review', 'research'])
 export const FALLBACKS = Object.freeze(['handoff', 'opencode'])
 
 /** Env vars always injected into the Claude Code child (never overridable). */
@@ -82,12 +98,15 @@ Options:
   --no-preamble                        Do not prepend the Worker Velocity & Headroom preamble.
   --tier <standard|security-adjacent>  Risk tier (default: standard). security-adjacent
                                        never spawns claude (pre-routed handoff).
-  --worktree <dir>                     Worker git worktree (default: cwd).
+  --worktree <dir>                     Worker git worktree (default: cwd). research mode: any repo
+                                       directory (e.g. a main checkout); it is only read.
   --prompt <str>                       Task prompt (sent to claude on stdin).
   --prompt-file <path>                 Read the task prompt from a UTF-8 file.
   --expected-model <id>                Pinned model id (default: ${DEFAULT_EXPECTED_MODEL}).
-  --mode <implement|review>            implement: --permission-mode bypassPermissions;
-                                       review: --safe-mode --tools "${REVIEW_TOOLS}" (default: implement).
+  --mode <implement|review|research>   implement: --permission-mode bypassPermissions;
+                                       review/research: --safe-mode --tools "${REVIEW_TOOLS}" (read-only,
+                                       no velocity preamble). research writes ${HANDOFF_FILENAME} outside
+                                       the repo (default $TMPDIR/${RESEARCH_HANDOFF_DIRNAME}/) (default: implement).
   --fallback <handoff|opencode>        On violation: handoff -> write ${HANDOFF_FILENAME}, exit ${HANDOFF_EXIT_CODE};
                                        opencode -> write ${HANDOFF_FILENAME}, run
                                        opencode run -m ${OPENCODE_MODEL} --auto --archived <prompt>
@@ -96,6 +115,7 @@ Options:
   -h, --help                           Show this help.
 
 Env overrides: KOVO_DISPATCH_CLAUDE_BIN, KOVO_DISPATCH_OPENCODE_BIN,
+KOVO_DISPATCH_RESEARCH_HANDOFF_DIR (research-mode handoff dir, default $TMPDIR/${RESEARCH_HANDOFF_DIRNAME}),
 KOVO_DISPATCH_FAST_TEST_JOBS (worker KOVO_FAST_TEST_JOBS, default ${WORKER_FAST_TEST_JOBS}),
 KOVO_STATE_DIR (worker-registry.json + priorities.md dir, default ~/.config/kovo),
 KOVO_WORKER_REGISTRY=0 (skip the worker registry + priorities.md auto-sync).
@@ -248,7 +268,7 @@ export function resolveWorkerEnv(baseEnv = process.env) {
 export function buildClaudeInvocation({ mode = 'implement', worktree, prompt, baseEnv = process.env, claudeBin = 'claude' }) {
   assertChoice('--mode', mode, MODES)
   const modeArgs =
-    mode === 'review'
+    READ_ONLY_MODES.includes(mode)
       ? ['--safe-mode', '--tools', REVIEW_TOOLS]
       : ['--permission-mode', 'bypassPermissions']
   const args = ['-p', ...modeArgs, '--no-session-persistence', '--model', 'opus', '--output-format', 'stream-json', '--verbose']
@@ -258,12 +278,16 @@ export function buildClaudeInvocation({ mode = 'implement', worktree, prompt, ba
   return { command: claudeBin, args, env, envOverrides, workerEnv, cwd: worktree, stdin: prompt }
 }
 
-/** Build the tertiary OpenCode invocation on the exact same worktree. */
-export function buildOpencodeInvocation({ worktree, prompt, baseEnv = process.env, opencodeBin = 'opencode' }) {
+/**
+ * Build the tertiary OpenCode invocation on the exact same worktree. OpenCode has no
+ * read-only tool flag, so `--mode research` prefixes the prompt with a read-only directive.
+ */
+export function buildOpencodeInvocation({ worktree, prompt, mode = 'implement', baseEnv = process.env, opencodeBin = 'opencode' }) {
   const workerEnv = resolveWorkerEnv(baseEnv)
+  const text = mode === 'research' ? `${RESEARCH_OPENCODE_DIRECTIVE}${prompt}` : prompt
   return {
     command: opencodeBin,
-    args: ['run', '-m', OPENCODE_MODEL, '--auto', '--archived', prompt],
+    args: ['run', '-m', OPENCODE_MODEL, '--auto', '--archived', text],
     env: { ...baseEnv, ...workerEnv },
     envOverrides: {},
     workerEnv,
@@ -450,9 +474,20 @@ export function buildHandoffRecord({
   return record
 }
 
-/** Atomically write `<worktree>/.kovo-handoff.json`; never touches other files. */
-export function writeHandoff(worktree, record) {
-  const target = join(worktree, HANDOFF_FILENAME)
+/**
+ * Where a dispatch writes its handoff record. Writer modes: `<worktree>/.kovo-handoff.json`
+ * (the escalated tier resumes on that preserved worktree). `research`: a unique file OUTSIDE
+ * the repo so a read-only dispatch against a main checkout never dirties a tracked tree.
+ */
+export function resolveHandoffPath({ mode, worktree, env = process.env, now = Date.now(), pid = process.pid }) {
+  if (mode !== 'research') return join(worktree, HANDOFF_FILENAME)
+  const dir = env?.KOVO_DISPATCH_RESEARCH_HANDOFF_DIR?.trim() || join(tmpdir(), RESEARCH_HANDOFF_DIRNAME)
+  return join(resolve(dir), `${basename(worktree)}-${now}-${pid}${HANDOFF_FILENAME}`)
+}
+
+/** Atomically write the handoff record (default `<worktree>/.kovo-handoff.json`); never touches other files. */
+export function writeHandoff(worktree, record, target = join(worktree, HANDOFF_FILENAME)) {
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
   const tmp = `${target}.${process.pid}.tmp`
   writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
   renameSync(tmp, target)
@@ -636,6 +671,8 @@ export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, veloc
     tier: opts.tier,
     mode: opts.mode,
     worktree,
+    readOnly: READ_ONLY_MODES.includes(opts.mode),
+    handoffPath: resolveHandoffPath({ mode: opts.mode, worktree, env: baseEnv }),
     expectedModel: opts.expectedModel,
     fallback: opts.fallback,
     workerEnv: resolveWorkerEnv(baseEnv),
@@ -643,7 +680,7 @@ export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, veloc
       ? { preambleChars: velocity.preamble ? velocity.preamble.length : 0, headroom: velocity.headroom }
       : { preambleChars: 0, headroom: [] },
   }
-  const opencode = buildOpencodeInvocation({ worktree, prompt: workerPrompt, baseEnv, opencodeBin })
+  const opencode = buildOpencodeInvocation({ worktree, prompt: workerPrompt, mode: opts.mode, baseEnv, opencodeBin })
   const handoffBase = {
     tier: opts.tier,
     worktree,
@@ -689,8 +726,8 @@ function writeLine(stream, text) {
   stream?.write?.(text.endsWith('\n') ? text : `${text}\n`)
 }
 
-function runOpencode({ worktree, prompt, env, opencodeBin, spawnImpl, stdout, stderr, signal }) {
-  const inv = buildOpencodeInvocation({ worktree, prompt, baseEnv: env, opencodeBin })
+function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stdout, stderr, signal }) {
+  const inv = buildOpencodeInvocation({ worktree, prompt, mode, baseEnv: env, opencodeBin })
   writeLine(stderr, `[dispatch-worker] tertiary: ${inv.command} run -m ${OPENCODE_MODEL} --auto --archived <prompt> (cwd ${worktree})`)
   return new Promise((resolvePromise) => {
     let settled = false
@@ -846,10 +883,10 @@ export async function runDispatch(options, deps = {}) {
     promptFile: opts.promptFile,
   }
   const escalate = async (record) => {
-    const handoffPath = writeHandoff(worktree, record)
+    const handoffPath = writeHandoff(worktree, record, resolveHandoffPath({ mode: opts.mode, worktree, env }))
     writeLine(stderr, `[dispatch-worker] handoff written: ${handoffPath} (reason: ${record.reason})`)
     if (opts.fallback === 'opencode') {
-      const exitCode = await runOpencode({ worktree, prompt: workerPrompt, env, opencodeBin, spawnImpl, stdout, stderr, signal: deps.signal })
+      const exitCode = await runOpencode({ worktree, prompt: workerPrompt, mode: opts.mode, env, opencodeBin, spawnImpl, stdout, stderr, signal: deps.signal })
       return { exitCode, action: 'handoff+opencode', reason: record.reason, handoffPath }
     }
     writeLine(stderr, `[dispatch-worker] exit ${HANDOFF_EXIT_CODE}: coordinator should spawn a ${NEXT_TIER} worker on the preserved worktree`)
@@ -943,10 +980,13 @@ export function registerWorkerStart({ worktree, opts }, { env = process.env, std
     const branch = gitOut(worktree, ['rev-parse', '--abbrev-ref', 'HEAD'])
     if (!branch) return null // not a git worktree: nothing a stream table could track
     const path = workerRegistryPath(env)
-    const stream = basename(worktree)
+    // Read-only research runs against shared checkouts: key them per-process and omit `branch`
+    // so they never overwrite or shadow the writer stream row for the same worktree/branch.
+    const research = opts.mode === 'research'
+    const stream = research ? `research:${basename(worktree)}:${process.pid}` : basename(worktree)
     const startedAt = new Date().toISOString()
     upsertWorkerRegistry(path, stream, {
-      stream, worktree, branch, tier: opts.tier, mode: opts.mode, model: opts.expectedModel,
+      stream, worktree, ...(research ? { checkoutBranch: branch } : { branch }), tier: opts.tier, mode: opts.mode, model: opts.expectedModel,
       pid: process.pid, status: 'running', startedAt, exitCode: null, finishedAt: null, headSha: null,
     })
     const child = spawnImpl(process.execPath, syncPrioritiesArgs(path), { detached: true, stdio: ['ignore', 'ignore', 'inherit'], env })
