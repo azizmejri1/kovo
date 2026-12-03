@@ -131,3 +131,13 @@ Before writing a fix for any bug, benchmark drop, or audit finding, classify the
 
 - **One cohesive decision per message:** Never split tightly coupled choices across two separate tagged questions (especially when one answer overrides or contradicts another, such as prerelease vs. `:latest`). Combine coupled knobs into one self-contained tagged line (`TAG: a (...) | b (...) | c (...)`) with natural alphabetical ordering and `(Recommended)` inline.
 - **Independent questions only:** Only emit a second distinct tag when decisions are genuinely independent, and keep illustrative/proposed example tags inside fenced code blocks so chat UIs never parse examples as active action cards.
+
+## Default delegation to Claude Code (`opus`)
+
+Even outside `/swarm` / coordinator mode (see `.agents/skills/coordinator/SKILL.md`), treat the main session as the **architect / orchestrator** (planning, clarifying requirements, lease decomposition, reviewing structured summaries, merging verified branches via `scripts/merge-stream.sh`, visual QA inspection, and deploys) rather than doing hands-on multi-file implementation inline:
+
+1. **Delegate code changes, refactors, and test runs by default:** Dispatch standard engineering streams to local Claude Code (`opus`, pinned to `claude-opus-5-5`, isolated worktree, hard no-silent-fallback) through `scripts/dispatch-worker.mjs`. Never call `claude -p` directly and never pass `--fallback-model`.
+2. **Trivial-edit escape hatch (≤ 2 files, ≤ ~30 lines):** The main session may edit directly **only** for tiny mechanical changes (a 1–2 file copy/config tweak, single flag flip, or quick merge fixup) where spawning a worktree worker would add pure overhead. Anything larger—or any feature, refactor, or test suite buildout—must be delegated.
+3. **Read-only forensics & research:** Use `invoke_subagent(typeName: "research")` for multi-file codebase tracing, benchmark summaries, or log forensics instead of bulk-reading source files into the main context (quick `grep`/`rg` lookups are fine).
+4. **Risk-tiered security-adjacent exception:** Changes touching the confirmation kernel (`scripts/kernel-manifest.json`), broker/auth boundaries, or security-adjacent engine/verifier logic route to Gemini Neon (`invoke_subagent` / `swarm`) + cross-family Claude Opus review under the *Independent kernel review lane (R3-05)* rules above.
+5. **Visual QA & merges stay verified in the main session:** Workers run targeted tests + typecheck + `scripts/sim-gate.sh` in their worktrees; the main session inspects Playwright screenshots via `read_file`, merges verified branches through `scripts/merge-stream.sh`, and pushes `origin main`.
