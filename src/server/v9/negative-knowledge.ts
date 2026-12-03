@@ -1,7 +1,15 @@
 /**
  * V9-A1 Negative-Knowledge Cache — epoch-scoped memoization of proven-negative authorization
- * outcomes (`401` / `403` / confirmed-route `404`) keyed by
- * (normalized origin, UPPER method, normalized path-template shape, credential key, state epoch).
+ * outcomes (`401` / `403` / confirmed-route `404`, plus V10-P1 semantic `denied` / `not_found` decoded
+ * from `2xx` protocol envelopes) keyed by
+ * (normalized origin, canonical operation key, credential key, state epoch).
+ *
+ * V10-P1: the operation key is the Operation IR's canonical `formatOperationKey` string
+ * (`POST /graphql#gql:query:search`, `POST /settings#next-action:<id>`, `POST /rpc#jsonrpc:<m>`, ...),
+ * so distinct logical operations multiplexed on one URL never poison each other. Callers without an
+ * operation key fall back to `METHOD /normalized/path` — byte-identical to the IR's REST key, so REST
+ * callers with and without the IR share entries. Validation (`invalid`) and server-error (`error`)
+ * outcomes are NEVER cached: a malformed probe is not an endpoint denial.
  *
  * Defensive QA framing: a cached negative proof is a probe-budget pivot hint, never a verdict.
  * Entries are strictly epoch-scoped, so any state mutation (epoch bump) immediately re-opens
@@ -11,12 +19,15 @@
  * `:id` so route SHAPES — never concrete instance values — key the cache.
  */
 import { normalizePathTemplate } from '../core/url/path-shape.ts'
+import { semanticHttpStatus, type SemanticOutcome } from '../protocol/index.ts'
 
 export interface NegativeCacheKeyInput {
   readonly origin: string
   readonly method: string
   readonly pathTemplate: string
   readonly credentialKey: string
+  /** V10-P1 canonical Operation IR key (`formatOperationKey`); absent -> `METHOD /normalized/path`. */
+  readonly operationKey?: string
 }
 
 export type NegativeCacheStatus = 401 | 403 | 404
@@ -26,6 +37,8 @@ export interface NegativeProof {
   readonly origin: string
   readonly method: string
   readonly pathTemplate: string
+  /** Canonical operation key this proof is scoped to (REST: `METHOD /normalized/path`). */
+  readonly operationKey: string
   readonly credentialKey: string
   readonly status: NegativeCacheStatus
   readonly reason: string
@@ -48,6 +61,13 @@ export interface NegativeCacheRecordInput {
   readonly stateChanged?: boolean
   readonly confirmedRoute?: boolean
   readonly observedAt?: number
+  /** V10-P1 canonical Operation IR key (`formatOperationKey`); absent -> `METHOD /normalized/path`. */
+  readonly operationKey?: string
+  /**
+   * V10-P1 decoded semantic outcome. `invalid` / `error` / `ok` never cache (whatever the status); a `2xx` decoded
+   * as `denied` caches as `401`/`403` and as `not_found` caches as `404` (confirmed routes only).
+   */
+  readonly semanticOutcome?: SemanticOutcome
 }
 
 export type NegativeCacheLookupResult =
@@ -78,20 +98,25 @@ function normalizeOriginKey(origin: string): string {
   return trimmed.length > 1 && trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed
 }
 
-function buildNegativeKey(
-  origin: string,
-  method: string,
-  pathTemplate: string,
-  credentialKey: string,
-  epoch: number,
-): string {
-  return [
-    normalizeOriginKey(origin),
-    method.trim().toUpperCase(),
-    normalizePathTemplate(pathTemplate),
-    credentialKey.trim(),
-    String(epoch),
-  ].join(KEY_FIELD_SEPARATOR)
+/** Canonical operation key component: the caller's IR key, else the REST-equivalent `METHOD /normalized/path`. */
+function canonicalOperationKey(method: string, pathTemplate: string, operationKey: string | undefined): string {
+  const explicit = typeof operationKey === 'string' ? operationKey.trim() : ''
+  return explicit.length > 0 ? explicit : `${method.trim().toUpperCase()} ${normalizePathTemplate(pathTemplate)}`
+}
+
+function buildNegativeKey(origin: string, operationKey: string, credentialKey: string, epoch: number): string {
+  return [normalizeOriginKey(origin), operationKey, credentialKey.trim(), String(epoch)].join(KEY_FIELD_SEPARATOR)
+}
+
+/** Effective cacheable status, or `null` when the outcome must never be cached (fail open toward re-probing). */
+function cacheableStatus(input: NegativeCacheRecordInput): NegativeCacheStatus | null {
+  const { status, semanticOutcome } = input
+  if (semanticOutcome === 'invalid' || semanticOutcome === 'error' || semanticOutcome === 'ok') return null
+  if (status === 401 || status === 403) return status
+  if (status === 404) return input.confirmedRoute === true ? 404 : null
+  if (status < 200 || status >= 300) return null
+  if (semanticOutcome === 'denied') return semanticHttpStatus(status, { outcome: 'denied', ...(input.reason ? { denialReason: input.reason } : {}) }) === 401 ? 401 : 403
+  return semanticOutcome === 'not_found' && input.confirmedRoute === true ? 404 : null
 }
 
 function buildHint(status: NegativeCacheStatus, epoch: number): string {
@@ -116,22 +141,22 @@ export class NegativeKnowledgeCache {
 
   /**
    * Record a proven-negative outcome. Only state-STABLE denials are cached: `401`/`403` always,
-   * `404` only on an explicitly confirmed route. State-mutated exchanges, unknown statuses, and
+   * `404` only on an explicitly confirmed route, and a `2xx` only when its decoded `semanticOutcome` is
+   * `denied` (or `not_found` on a confirmed route). `invalid` / `error` outcomes never cache. State-mutated exchanges, unknown statuses, and
    * blank credential keys return `null` — the cache only ever fails open toward re-probing,
    * never toward blocking a future probe.
    */
   recordNegative(input: NegativeCacheRecordInput): NegativeProof | null {
     if (input.stateChanged === true) return null
-    const status = input.status
-    if (status !== 401 && status !== 403 && !(status === 404 && input.confirmedRoute === true)) {
-      return null
-    }
+    const status = cacheableStatus(input)
+    if (status === null) return null
     const credentialKey = input.credentialKey.trim()
     if (!credentialKey) return null
     const method = input.method.trim().toUpperCase()
     const pathTemplate = normalizePathTemplate(input.pathTemplate)
     const origin = normalizeOriginKey(input.origin)
-    const key = buildNegativeKey(origin, method, pathTemplate, credentialKey, input.stateEpoch)
+    const operationKey = canonicalOperationKey(method, pathTemplate, input.operationKey)
+    const key = buildNegativeKey(origin, operationKey, credentialKey, input.stateEpoch)
     const existing = this.entries.get(key)
     if (existing) {
       const refreshed: NegativeProof = {
@@ -148,9 +173,10 @@ export class NegativeKnowledgeCache {
       origin,
       method,
       pathTemplate,
+      operationKey,
       credentialKey,
       status,
-      reason: input.reason ?? `http_${status}`,
+      reason: input.reason ?? (status === input.status ? `http_${status}` : `semantic_${input.semanticOutcome ?? 'denied'}@http_${input.status}`),
       epoch: input.stateEpoch,
       firstExchangeId: input.exchangeId,
       lastExchangeId: input.exchangeId,
@@ -162,12 +188,12 @@ export class NegativeKnowledgeCache {
   }
 
   /**
-   * O(1) epoch-exact lookup. A hit means this exact (origin, method, shape, credential, epoch)
+   * O(1) epoch-exact lookup. A hit means this exact (origin, operation key, credential, epoch)
    * tuple was already proven denied; stale-epoch entries and probes carrying a different
    * credential key always miss. Increments `hitCount` on hit and returns the pivot hint.
    */
   checkNegativeCache(req: NegativeCacheKeyInput, stateEpoch: number): NegativeCacheLookupResult {
-    const key = buildNegativeKey(req.origin, req.method, req.pathTemplate, req.credentialKey, stateEpoch)
+    const key = buildNegativeKey(req.origin, canonicalOperationKey(req.method, req.pathTemplate, req.operationKey), req.credentialKey, stateEpoch)
     const entry = this.entries.get(key)
     if (!entry || entry.epoch !== stateEpoch) return { hit: false }
     const bumped: NegativeProof = { ...entry, hitCount: entry.hitCount + 1 }

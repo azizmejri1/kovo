@@ -19,7 +19,8 @@ import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { buildMissingDeniedControlHint } from './idor-prompt-helpers.ts'
 import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, callerProbeVariantCredentialTag, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, checkVerifyChainTerminalStatus, extractNextActionResponseCapture, extractRateLimitResponseHeaders, markRateLimitedRoute, recordControlLessVerifyRejection, recordStructuralVerifyReject, renderHeaderPresenceSentinelHint, renderVerifyCorroboratedReminder, shouldBypassProbeCaches, type VerifyDedupLedger } from './probing-helpers.ts'
-import { assertPrincipalAllowed, PrincipalScopeDeniedError } from './proxy-grid.ts'
+import { assertPrincipalAllowed, isDeniedObservation, isSucceedingObservation, PrincipalScopeDeniedError } from './proxy-grid.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, describeSemanticOutcome, isProtocolReadOperation, isSemanticSuccess, semanticHttpStatus } from '../protocol/index.ts'
 import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import { renderCompiledDraftHint, renderForkDirective, renderWritePersonaRetryHint } from './prompt-views.ts'
 import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts'
@@ -227,15 +228,17 @@ export async function executeInvestigatorAction(
 
 const isAnonPrincipal = (id: string): boolean => id === '' || id === 'anon' || id === 'anonymous'
 const CAP_401_AUTH_HINT = "HTTP 401 with capabilityId on a route where this persona previously got 403 — retry with this persona's own session WITHOUT capabilityId (or check if session token needs refresh)."
-const buildCap401AuthHint = (ctx: Option7ToolContext, origin: string, method: string, pathTemplate: string, lowerPrincipal: string, capabilityId: string | undefined, status: number): string | undefined =>
+/** V10-P1: canonical Operation IR key of a recorded exchange (REST: `METHOD /normalized/path`, identical to the legacy shape match). */
+const exOperationKey = (ex: BrokerExchangeRecord): string => decodeProtocolRequest({ method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}), ...(ex.headers ? { headers: ex.headers } : {}), ...(ex.body !== undefined ? { body: ex.body } : {}) }).operationKey
+const buildCap401AuthHint = (ctx: Option7ToolContext, origin: string, operationKey: string, lowerPrincipal: string, capabilityId: string | undefined, status: number): string | undefined =>
   status === 401 && capabilityId !== undefined && !isAnonPrincipal(lowerPrincipal)
-    && ctx.exchanges.some(ex => ex.status === 403 && ex.origin.toLowerCase() === origin && ex.method.toUpperCase() === method
-      && normalizePathTemplate(ex.path) === pathTemplate && (ex.personaId ?? '').trim().toLowerCase() === lowerPrincipal && (ex.consumedCapabilities?.length ?? 0) === 0)
+    && ctx.exchanges.some(ex => ex.status === 403 && ex.origin.toLowerCase() === origin && exOperationKey(ex) === operationKey
+      && (ex.personaId ?? '').trim().toLowerCase() === lowerPrincipal && (ex.consumedCapabilities?.length ?? 0) === 0)
     ? CAP_401_AUTH_HINT : undefined
 
-function hasPriorRouteDenial(ctx: Option7ToolContext, origin: string, method: string, pathTemplate: string, lowerPrincipal: string, usedCap: boolean): boolean {
+function hasPriorRouteDenial(ctx: Option7ToolContext, origin: string, method: string, operationKey: string, lowerPrincipal: string, usedCap: boolean): boolean {
   return ctx.exchanges.some(ex => {
-    if (ex.origin.toLowerCase() !== origin || ex.method.toUpperCase() !== method || normalizePathTemplate(ex.path) !== pathTemplate) return false
+    if (ex.origin.toLowerCase() !== origin || exOperationKey(ex) !== operationKey) return false
     const exPersona = (ex.personaId ?? '').trim().toLowerCase()
     if (method === 'GET') {
       if (ex.status !== 400 && ex.status !== 401 && ex.status !== 403 && ex.status !== 404) return false
@@ -348,22 +351,14 @@ export function buildVerifyRecoveryHint(reason: string): string | undefined {
 }
 
 function recordCrossHopUnlocks(params: {
-  readonly ctx: Option7ToolContext
-  readonly asset: CrownJewelAsset
-  readonly usedCapIds: readonly string[]
-  readonly routeKey: string
-  readonly origin: string
-  readonly method: string
-  readonly pathTemplate: string
-  readonly credentialKey: string
-  readonly principalId: string
-  readonly exchangeId: string
-  readonly response: EngineHttpResponse
+  readonly ctx: Option7ToolContext; readonly asset: CrownJewelAsset; readonly usedCapIds: readonly string[]; readonly routeKey: string; readonly origin: string
+  readonly method: string; readonly pathTemplate: string; readonly credentialKey: string; readonly principalId: string; readonly exchangeId: string
+  readonly response: EngineHttpResponse; /** V10-P1: `false` when a 2xx envelope decoded as denied/invalid/error — never an unlock. */ readonly semanticOk?: boolean
 }): { readonly unlockCount: number; readonly diffFromControl?: 'opened_2xx' | 'cross_tenant_data' | 'state_mutated' } {
-  const { ctx, asset, usedCapIds, routeKey, origin, method, pathTemplate, credentialKey, principalId, exchangeId, response } = params
-  if (usedCapIds.length === 0 || response.status < 200 || response.status >= 300) return { unlockCount: 0 }
+  const { ctx, asset, usedCapIds, routeKey, origin, method, pathTemplate, credentialKey, principalId, exchangeId, response, semanticOk = true } = params
+  if (usedCapIds.length === 0 || !semanticOk || response.status < 200 || response.status >= 300) return { unlockCount: 0 }
   const priorObs = ctx.grid.getObservations(routeKey)
-  const deniedPrior = [...priorObs].reverse().find(o => (o.status === 401 || o.status === 403) && o.credentialKey !== credentialKey) ?? null
+  const deniedPrior = [...priorObs].reverse().find(o => isDeniedObservation(o) && o.credentialKey !== credentialKey) ?? null
   const diffFromControl: 'opened_2xx' | 'cross_tenant_data' | 'state_mutated' =
     response.crossTenantData === true ? 'cross_tenant_data' : (response.stateMutated === true ? 'state_mutated' : 'opened_2xx')
   let unlockCount = 0
@@ -371,9 +366,7 @@ function recordCrossHopUnlocks(params: {
   for (const capId of usedCapIds) {
     const cap = ctx.grid.getCapability(capId)
     if (!cap || cap.mintedByExchangeId === exchangeId) continue
-    const alreadyUnlocked = priorObs.some(o =>
-      o.status >= 200 && o.status < 300 && (o.credentialKey === credentialKey || o.credentialKey === `cap:${capId}`),
-    )
+    const alreadyUnlocked = priorObs.some(o => isSucceedingObservation(o) && (o.credentialKey === credentialKey || o.credentialKey === `cap:${capId}`))
     if (alreadyUnlocked) continue
     const ev: CapabilityUnlockEvent = {
       routeKey, origin, method, pathTemplate, credentialKey, capabilityId: capId, principalId,
@@ -443,7 +436,11 @@ async function executeHttpSend(
   if (originDenied !== null) return originDenied
   const method = (typeof action.method === 'string' ? action.method : 'GET').trim().toUpperCase() || 'GET'
   const pathTemplate = normalizePathTemplate(path)
-  const routeKey = `${origin} ${method} ${pathTemplate}`
+  const query = sanitizeQueryRecord(action.query)
+  const body = Array.isArray(action.duplicateKeyEntries) ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries) : (typeof action.body === 'string' ? action.body : undefined)
+  // V10-P1: route / dedup / negative-cache identity is the logical operation (GraphQL op, tRPC proc, Next-Action id, JSON-RPC method).
+  const op = decodeProtocolRequest({ origin, method, path, ...(query ? { query } : {}), headers: coerceStringRecord(action.headers), ...(body !== undefined ? { body } : {}) })
+  const routeKey = `${origin} ${op.operationKey}`
   try {
     assertPrincipalAllowed(principalId, ctx.principalPolicy(), { origin, routeKey })
   } catch (err) {
@@ -464,10 +461,6 @@ async function executeHttpSend(
   }
   if (capabilityId === undefined) assertPersonaOriginScope(ctx, principalId, origin)
   const headers = withCapabilityHeaders(ctx, action.headers, capabilityId)
-  const query = sanitizeQueryRecord(action.query)
-  const body = Array.isArray(action.duplicateKeyEntries)
-    ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries)
-    : (typeof action.body === 'string' ? action.body : undefined)
   const sub = substituteRequestCapabilities(ctx.grid, { path, query, headers, body })
   if (!sub.ok) {
     return toolErrorSummary('http_send', 'UNKNOWN_CAPABILITY', `unknown capability handle(s): ${sub.unknownHandles.join(', ')}`, 'Only embed cap:cap<N> handles previously minted in this run.')
@@ -488,18 +481,19 @@ async function executeHttpSend(
     : derived.capabilityIds.length > 0 ? `${principalCred}+hmac:${derived.capabilityIds.join(',')}` : principalCred
   const credentialKey = `${baseCredKey}${callerProbeVariantCredentialTag(sub.headers)}`
   const cacheBypass = shouldBypassProbeCaches(ctx.grid, routeKey, origin, sub.headers, asset.codeAuditHypotheses)
-  const negation = cacheBypass.skipNegativeCache ? { hit: false as const } : ctx.grid.negativeCache.checkNegativeCache({ origin, method, pathTemplate, credentialKey }, ctx.grid.getStateEpoch())
+  const negation = cacheBypass.skipNegativeCache ? { hit: false as const } : ctx.grid.negativeCache.checkNegativeCache({ origin, method, pathTemplate, credentialKey, operationKey: op.operationKey }, ctx.grid.getStateEpoch())
   if (negation.hit) {
     ctx.counts.negativeCacheHits += 1
-    const authHint = buildCap401AuthHint(ctx, origin, method, pathTemplate, principalId.toLowerCase(), capabilityId, negation.cachedStatus)
+    const authHint = buildCap401AuthHint(ctx, origin, op.operationKey, principalId.toLowerCase(), capabilityId, negation.cachedStatus)
     return outcomeSummary({
       negativeCacheHit: true, cachedStatus: negation.cachedStatus, epoch: negation.epoch,
       hitCount: negation.hitCount, firstExchangeId: negation.firstExchangeId, hint: negation.hint,
       ...(authHint !== undefined ? { authHint } : {}), origin, method, pathTemplate, credentialKey, durationMs: 0, wireSent: false,
     })
   }
-  const getDedupKey = method === 'GET' && !cacheBypass.skipGetDedup ? buildGetDedupKey(credentialKey, effectiveSubPath, sub.query, sub.headers) : ''
-  const cachedGet = method === 'GET' && !cacheBypass.skipGetDedup ? ctx.checkDuplicateGet(origin, getDedupKey) : undefined
+  const readDedup = (method === 'GET' || (op.transport !== 'rest' && isProtocolReadOperation(op))) && !cacheBypass.skipGetDedup
+  const getDedupKey = readDedup ? `${buildGetDedupKey(credentialKey, effectiveSubPath, sub.query, sub.headers)}${method === 'GET' ? '' : `|${op.operationKey}|${body ?? ''}`}` : ''
+  const cachedGet = readDedup ? ctx.checkDuplicateGet(origin, getDedupKey) : undefined
   if (cachedGet !== undefined) {
     return outcomeSummary({
       ok: true, cachedDuplicateGet: true, status: cachedGet.status, exchangeId: cachedGet.exchangeId, wireSent: false, durationMs: 0,
@@ -510,10 +504,12 @@ async function executeHttpSend(
     origin: rawOriginTrimmed, method, path: effectiveSubPath, headers: sub.headers, ...(sub.query ? { query: sub.query } : {}),
     ...(sub.body !== undefined ? { body: sub.body } : {}), principalId, ...(capabilityId !== undefined ? { capabilityId } : {}),
   })
-  const lowerPrincipal = principalId.toLowerCase()
-  const priorDeniedOnRoute = hasPriorRouteDenial(ctx, origin, method, pathTemplate, lowerPrincipal, consumedCaps.length > 0)
-  const authHint = buildCap401AuthHint(ctx, origin, method, pathTemplate, lowerPrincipal, capabilityId, response.status)
-  const safeResponseJson = tryParsePreviewJson(response.status, redactForPreview(response, ctx)), rawCap = ctx.rawCapture(response)
+  const lowerPrincipal = principalId.toLowerCase(), rawCap = ctx.rawCapture(response)
+  const semantic = decodeProtocolResponse(op, { status: response.status, headers: response.headers ?? rawCap?.headers ?? {}, body: rawCap?.body ?? response.bodyText ?? '' })
+  const hintStatus = semanticHttpStatus(response.status, semantic), semanticOk = isSemanticSuccess(semantic)
+  const priorDeniedOnRoute = hasPriorRouteDenial(ctx, origin, method, op.operationKey, lowerPrincipal, consumedCaps.length > 0)
+  const authHint = buildCap401AuthHint(ctx, origin, op.operationKey, lowerPrincipal, capabilityId, hintStatus)
+  const safeResponseJson = tryParsePreviewJson(response.status, redactForPreview(response, ctx))
   const nextCapture = extractNextActionResponseCapture(headers, response.headers ?? rawCap?.headers, rawCap?.body ?? response.bodyText, () => [...[...ctx.vault].map(([id, r]) => ({ value: r.value, placeholder: `cap:${id}` })), ...(rawCap?.secrets ?? [])])
   const exchangeId = ctx.recordExchange({
     origin, method, path, status: response.status, headers: { ...headers }, ...(query ? { query } : {}), ...(body !== undefined ? { body } : {}), principalId,
@@ -523,18 +519,21 @@ async function executeHttpSend(
   })
   const rateLimitHeaders = extractRateLimitResponseHeaders(response.headers ?? ctx.rawCapture(response)?.headers)
   if (rateLimitHeaders !== undefined || response.status === 429) markRateLimitedRoute(ctx.grid, routeKey)
-  if (method === 'GET' && response.status === 200 && !cacheBypass.skipGetDedup && rateLimitHeaders === undefined) ctx.recordSucceededGet(origin, getDedupKey, { status: 200, exchangeId })
-  else if (MUTATING_METHODS.has(method) && response.status >= 200 && response.status < 300) ctx.invalidateOriginGets(origin)
+  if (readDedup && response.status === 200 && semanticOk && rateLimitHeaders === undefined) ctx.recordSucceededGet(origin, getDedupKey, { status: 200, exchangeId })
+  else if (MUTATING_METHODS.has(method) && !op.isReadOperation && response.status >= 200 && response.status < 300) ctx.invalidateOriginGets(origin)
   const usedAt = ctx.now()
   if (capabilityId !== undefined) ctx.grid.recordCapabilityUsage({ capabilityId, handle: `cap:${capabilityId}`, exchangeId, location: 'transport', usedAt })
   for (const u of sub.usages) ctx.grid.recordCapabilityUsage({ capabilityId: u.capabilityId, handle: `cap:${u.capabilityId}`, exchangeId, location: u.location, usedAt })
   if (!ctx.grid.getRoute(routeKey)) {
-    const candidate: GridRoute = { routeKey, origin, method, pathTemplate, authSchemes: [], isMutation: MUTATING_METHODS.has(method), isAuthInfra: false, authoritative: true }
+    const candidate: GridRoute = { routeKey, origin, method, pathTemplate, authSchemes: [], isMutation: MUTATING_METHODS.has(method) && !op.isReadOperation, isAuthInfra: false, authoritative: true, operationKey: op.operationKey }
     candidate.isAuthInfra = isAuthInfraRoute(candidate)
     ctx.grid.upsertRoute(candidate)
   }
-  const crossHop = recordCrossHopUnlocks({ ctx, asset, usedCapIds, routeKey, origin, method, pathTemplate, credentialKey, principalId, exchangeId, response })
-  ctx.grid.recordObservation({ routeKey, credentialKey, status: response.status, stateEpoch: ctx.grid.getStateEpoch(), exchangeId, observedAt: ctx.now(), ...(crossHop.diffFromControl !== undefined ? { diffFromControl: crossHop.diffFromControl } : {}) })
+  const crossHop = recordCrossHopUnlocks({ ctx, asset, usedCapIds, routeKey, origin, method, pathTemplate, credentialKey, principalId, exchangeId, response, semanticOk })
+  ctx.grid.recordObservation({
+    routeKey, credentialKey, status: response.status, stateEpoch: ctx.grid.getStateEpoch(), exchangeId, observedAt: ctx.now(), ...(crossHop.diffFromControl !== undefined ? { diffFromControl: crossHop.diffFromControl } : {}),
+    operationKey: op.operationKey, semanticOutcome: semantic.outcome, ...(semantic.denialReason !== undefined ? { denialReason: semantic.denialReason } : {}),
+  })
   const minted = ctx.detectMintedCapabilities(response, origin, principalId, exchangeId)
   const { mintedTransports, capabilitiesMinted } = buildMintedCapabilitySummaries(minted, id => ctx.grid.getCapability(id), ctx.vault, ctx.capabilityNodes)
   const discoveredCapabilities = buildDiscoveredCapabilities(minted, id => ctx.grid.getCapability(id), ctx.vault, ctx.capabilityNodes)
@@ -542,13 +541,13 @@ async function executeHttpSend(
   const asyncNextStepHint = buildAsyncNextStepHint(response.status, ctx.rawCapture(response)?.body ?? response.bodyText)
   const hasQueryToken = Boolean(effectiveSubPath.includes('?') || (sub.query && Object.keys(sub.query).length > 0))
   const baseVerifyHint = asyncNextStepHint ? undefined : buildVerifyHint(
-    method, pathTemplate, response.status, exchangeId, minted.length, unlockCount, capabilityId, principalId,
+    method, pathTemplate, hintStatus, exchangeId, minted.length, unlockCount, capabilityId, principalId,
     { priorDeniedOnRoute, usedCapability: consumedCaps.length > 0, hasQueryToken },
   ), corroboratedHint = renderVerifyCorroboratedReminder(asset.codeAuditHypotheses, { origin, status: response.status })
   const verifyHint = [baseVerifyHint, corroboratedHint].filter(Boolean).join(' ') || undefined
-  const retryHint = [renderHeaderPresenceSentinelHint({ leads: asset.codeAuditHypotheses, origin, method, pathTemplate, status: response.status, principalId, headers, usedCapability: consumedCaps.length > 0, exchanges: ctx.exchanges, currentExchangeId: exchangeId }), renderWritePersonaRetryHint({ method, pathTemplate, status: response.status, principalId, principals: ctx.deps.principals, allowedPrincipalIds: ctx.allowedPrincipalIds(), origin })].filter(Boolean).join(' ') || undefined
+  const retryHint = [renderHeaderPresenceSentinelHint({ leads: asset.codeAuditHypotheses, origin, method, pathTemplate, status: hintStatus, principalId, headers, usedCapability: consumedCaps.length > 0, exchanges: ctx.exchanges, currentExchangeId: exchangeId }), renderWritePersonaRetryHint({ method, pathTemplate, status: hintStatus, principalId, principals: ctx.deps.principals, allowedPrincipalIds: ctx.allowedPrincipalIds(), origin })].filter(Boolean).join(' ') || undefined
   return outcomeSummary({
-    status: response.status, exchangeId, wireSent: true, ...(rateLimitHeaders !== undefined ? { rateLimitHeaders } : {}),
+    status: response.status, exchangeId, wireSent: true, ...describeSemanticOutcome(op, semantic, response.status), ...(rateLimitHeaders !== undefined ? { rateLimitHeaders } : {}),
     ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports, capabilitiesMinted, discoveredCapabilities } : {}),
     ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}),
     ...(asyncNextStepHint !== undefined ? { asyncNextStepHint } : {}), ...(verifyHint !== undefined ? { verifyHint } : {}),
@@ -648,7 +647,7 @@ async function executeRaceBurst(
       return exId
     })
     if (successes[0] && exchangeIds[0] && consumedCaps.length > 0) {
-      const raceRouteKey = `${origin} ${method} ${pathTemplate}`, raceUsedIds = consumedCaps.map(c => c.slice(4))
+      const raceRouteKey = `${origin} ${decodeProtocolRequest({ origin, method, path, headers, ...(body !== undefined ? { body } : {}) }).operationKey}`, raceUsedIds = consumedCaps.map(c => c.slice(4))
       const raceCredKey = capabilityId !== undefined ? `cap:${capabilityId}` : `${principalId}+${raceUsedIds.join(',')}`
       const raceUnlock = recordCrossHopUnlocks({ ctx, asset, usedCapIds: raceUsedIds, routeKey: raceRouteKey, origin, method, pathTemplate, credentialKey: raceCredKey, principalId, exchangeId: exchangeIds[0], response: successes[0] })
       if (raceUnlock.unlockCount > 0) ctx.grid.recordObservation({ routeKey: raceRouteKey, credentialKey: raceCredKey, status: successes[0].status, stateEpoch: ctx.grid.getStateEpoch(), exchangeId: exchangeIds[0], observedAt: usedAt, diffFromControl: raceUnlock.diffFromControl })

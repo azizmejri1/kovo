@@ -1,0 +1,95 @@
+/**
+ * V10-P1 tRPC codec — recognizes `/<prefix>/trpc/<procedure>` (and comma-batched procedures with
+ * `?batch=1`), unwraps SuperJSON `{ json, meta }` inputs/results, splits batches into sub-operations,
+ * and maps tRPC error envelopes (`data.code` / JSON-RPC-style numeric codes / `httpStatus`) onto
+ * semantic outcomes so a `200`/`207` batch carrying `UNAUTHORIZED` is never read as a success.
+ *
+ * Defensive QA framing only. Pure, synchronous, zero I/O, zero dependencies, static regex literals only.
+ */
+import type { ArgSlot, CodecRequestMatch, CodecResponseDecode, ProtocolRequestView, ProtocolResponseView, SemanticOutcome } from '../operation-ir.ts'
+import { classifyErrorObject, isRecord, isSubstantive, outcomeFromHttpStatus, parseJsonLoose, slotsFromRecord, valueTypeOf, worstOutcome } from './rest.ts'
+
+const PROC_RE = /^[A-Za-z_$][\w$-]*(?:\.[A-Za-z_$][\w$-]*)*$/
+const MAX_BATCH = 32
+/** tRPC's JSON-RPC-style numeric error codes. */
+const NUMERIC_CODES: ReadonlyMap<number, SemanticOutcome> = new Map([
+  [-32001, 'denied'], [-32003, 'denied'], [-32004, 'not_found'], [-32600, 'invalid'], [-32700, 'invalid'], [-32022, 'invalid'], [-32012, 'invalid'],
+])
+
+/** Strip a SuperJSON `{ json, meta? }` wrapper; any other value passes through. */
+function unwrapSuperJson(value: unknown): unknown {
+  if (isRecord(value) && 'json' in value && Object.keys(value).every(k => k === 'json' || k === 'meta')) return value.json
+  return value
+}
+
+/** Decode a tRPC request; `null` unless the path ends in `trpc/<procedure[,procedure...]>`. */
+export function decodeTrpcRequest(req: ProtocolRequestView): CodecRequestMatch | null {
+  const segs = req.pathTemplate.split('/').filter(Boolean)
+  const idx = segs.lastIndexOf('trpc')
+  if (idx < 0 || idx !== segs.length - 2) return null
+  const procs = segs[idx + 1]!.split(',').map(p => p.trim()).filter(Boolean).slice(0, MAX_BATCH)
+  if (procs.length === 0 || !procs.every(p => PROC_RE.test(p))) return null
+  const isBatch = procs.length > 1 || req.query.batch === '1' || req.query.batch === 'true'
+  const sorted = [...new Set(procs)].sort()
+  const pathTemplate = `/${[...segs.slice(0, idx + 1), sorted.join(',')].join('/')}`
+  const location: ArgSlot['location'] = req.method === 'GET' ? 'query' : 'body'
+  const rawInput = req.method === 'GET' ? parseJsonLoose(req.query.input) : (req.bodyJson ?? parseJsonLoose(req.bodyText))
+  const inputs: unknown[] = isBatch ? procs.map((_, i) => (isRecord(rawInput) ? rawInput[String(i)] : undefined)) : [rawInput]
+  const args: Record<string, unknown> = {}
+  const argSlots: ArgSlot[] = []
+  inputs.forEach((raw, i) => {
+    const input = unwrapSuperJson(raw)
+    const prefix = isBatch ? `${i}.` : ''
+    if (isRecord(input)) {
+      for (const [k, v] of Object.entries(input)) args[`${prefix}${k}`] = v
+      argSlots.push(...slotsFromRecord(input, location, prefix))
+    } else if (input !== undefined) {
+      args[`${prefix}input`] = input
+      argSlots.push({ name: `${prefix}input`, location, valueType: valueTypeOf(input) })
+    }
+  })
+  const subOperations = procs.map(p => `trpc:${p}`)
+  return {
+    opId: isBatch ? `trpc:batch:${sorted.join(',')}` : `trpc:${procs[0]}`, isReadOperation: req.method === 'GET',
+    ...(isBatch ? { isBatch: true, subOperations } : {}), args, argSlots, pathTemplate,
+  }
+}
+
+interface OneDecode { readonly outcome: SemanticOutcome; readonly reason?: string; readonly substantive: boolean; readonly data?: unknown }
+
+function decodeOne(item: unknown, status: number): OneDecode {
+  const httpBase = outcomeFromHttpStatus(status)
+  if (!isRecord(item)) return { outcome: httpBase === 'ok' ? 'error' : httpBase, substantive: false }
+  if (item.error !== undefined && item.error !== null) {
+    const err = unwrapSuperJson(item.error)
+    const hit = classifyErrorObject(err)
+    if (hit) return { outcome: hit.outcome, reason: hit.reason, substantive: false }
+    const numeric = isRecord(err) && typeof err.code === 'number' ? NUMERIC_CODES.get(err.code) : undefined
+    if (numeric) return { outcome: numeric, reason: `trpc_${String((err as Record<string, unknown>).code)}`, substantive: false }
+    return { outcome: httpBase === 'ok' ? 'error' : httpBase, reason: 'trpc_error', substantive: false }
+  }
+  if (isRecord(item.result)) {
+    const data = unwrapSuperJson(item.result.data)
+    return { outcome: httpBase === 'ok' ? 'ok' : httpBase, substantive: isSubstantive(data), data }
+  }
+  return { outcome: httpBase === 'ok' ? 'error' : httpBase, reason: 'unrecognized_envelope', substantive: false }
+}
+
+/** Classify a tRPC response (single or batched, incl. `207` multi-status), fail-closed on unknown envelopes. */
+export function decodeTrpcResponse(res: ProtocolResponseView, isBatch: boolean): CodecResponseDecode {
+  if (res.json === undefined) {
+    const base = outcomeFromHttpStatus(res.status)
+    return { outcome: base === 'ok' ? 'error' : base, ...(base === 'denied' ? { denialReason: `http_${res.status}` } : {}), hasSubstantiveData: false }
+  }
+  // tRPC batches answer 207 Multi-Status; per-item envelopes carry the real outcome.
+  const status = isBatch && res.status === 207 ? 200 : res.status
+  const items = Array.isArray(res.json) ? res.json.slice(0, MAX_BATCH) : [res.json]
+  const decoded = items.map(it => decodeOne(it, status))
+  const outcome = worstOutcome(decoded.map(d => d.outcome))
+  const reason = decoded.find(d => d.outcome === outcome)?.reason
+  const payload = Array.isArray(res.json) ? decoded.map(d => d.data ?? null) : decoded[0]?.data
+  return {
+    outcome, ...(outcome === 'denied' ? { denialReason: reason ?? `http_${res.status}` } : {}),
+    hasSubstantiveData: decoded.some(d => d.substantive), ...(payload !== undefined ? { dataPayload: payload } : {}),
+  }
+}
