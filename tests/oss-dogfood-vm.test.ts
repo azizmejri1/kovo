@@ -589,3 +589,23 @@ test('prepare_out_dir creates the out dir and the oss-audit root as 0700', () =>
   assert.equal(statSync(out).mode & 0o777, 0o700)
   assert.equal(statSync(join(home, '.config', 'kovo', 'oss-audit')).mode & 0o777, 0o700)
 })
+
+test('documenso _ds_mail_token reads the href token when adjacent mail buttons glue labels onto plain-text links', () => {
+  // v2.22.0 organisation invites render Accept/Decline as sibling <a> tags, so the plain-text part reads
+  // `.../organisation/invite/<token>Decline ...`; a Text-first grep redeemed `<token>Decline` and got HTTP 404.
+  const token = 'Ab' + 'c'.repeat(27) + '_-9'
+  const message = JSON.stringify({
+    Text: `Accept http://app/organisation/invite/${token}Decline http://app/organisation/decline/${token}`,
+    HTML: `<a href="http://app/organisation/invite/${token}" style="x"><span>Accept</span></a><a href="http://app/organisation/decline/${token}">Decline</a>`,
+  })
+  const script = [
+    'set -euo pipefail',
+    `source ${JSON.stringify(join(TARGETS_DIR, 'documenso.sh'))}`,
+    'sleep() { :; }',
+    `curl() { case "$*" in *search*) printf '%s' '{"messages":[{"ID":"m1"}]}' ;; *message/m1*) printf '%s' ${JSON.stringify(message).replace(/'/g, '')} ;; esac; }`,
+    '_ds_mail_token member@org-a.example.com organisation/invite',
+  ].join('\n')
+  const res = spawnSync('bash', ['-c', script], { encoding: 'utf8', timeout: 20_000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout.trim(), token)
+})
