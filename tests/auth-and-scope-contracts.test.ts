@@ -484,6 +484,9 @@ describe('redirect, state-change, and approved-pattern scoping', () => {
   const PUBLIC_ADDRESS = '93.184.216.34'
 
   type WireRequest = { method: string; path: string; body?: string }
+  // DD-07 retired `Grant.isIdempotentPostAllowed`; untyped callers may still pass it, so keep
+  // proving the broker ignores the stale key at runtime.
+  const RETIRED_IDEMPOTENT_POST_PREDICATE = { isIdempotentPostAllowed: () => true } as Partial<Grant>
 
   function makeBroker(transport: Transport): RequestBroker {
     return new RequestBroker({
@@ -633,8 +636,9 @@ describe('redirect, state-change, and approved-pattern scoping', () => {
     for (const c of cases) {
       let hookCalls = 0
       const grant = makeGrant({
-        // The legacy predicate must never authorize anything by itself.
-        isIdempotentPostAllowed: () => true,
+        // DD-07: the retired legacy predicate (still smuggled in by stale JS grant builders) must
+        // never authorize anything by itself.
+        ...RETIRED_IDEMPOTENT_POST_PREDICATE,
         isStateChangeApproved: () => {
           hookCalls += 1
           return false
@@ -663,7 +667,7 @@ describe('redirect, state-change, and approved-pattern scoping', () => {
     })
     const grant = makeGrant({
       tier: 2,
-      isIdempotentPostAllowed: () => true,
+      ...RETIRED_IDEMPOTENT_POST_PREDICATE,
     })
 
     await assert.rejects(

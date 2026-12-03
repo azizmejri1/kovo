@@ -1761,7 +1761,6 @@ describe('R2-20 fixture-contamination ratchet, novelVocab, and cache owner marke
         maxRpsPerOrigin: 200,
         personas,
         canRead: o => o === origin,
-        isIdempotentPostAllowed: () => true,
         isStateChangeApproved: () => true,
         audit: () => undefined,
       }

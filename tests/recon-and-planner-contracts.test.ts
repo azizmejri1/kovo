@@ -77,7 +77,6 @@ describe('differential-probe signal contracts', () => {
   const grant = (origin: string): Grant => ({
     origin, tier: 3, allowLocalLab: true, maxRpsPerOrigin: 200,
     canRead: o => o === origin,
-    isIdempotentPostAllowed: () => true,
     isStateChangeApproved: () => true,
     audit: () => undefined,
   })
@@ -232,7 +231,6 @@ describe('differential-probe anomaly shapes', () => {
   const grant = (origin: string): Grant => ({
     origin, tier: 3, allowLocalLab: true, maxRpsPerOrigin: 200,
     canRead: o => o === origin,
-    isIdempotentPostAllowed: () => true,
     isStateChangeApproved: () => true,
     audit: () => undefined,
   })
