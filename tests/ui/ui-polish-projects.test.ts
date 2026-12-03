@@ -24,7 +24,7 @@ import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
-import { seedEnabledModelProfile, setModelProfileEnabled } from './helpers/seed-model-profile.ts'
+import { seedEnabledModelProfile, setModelProfileEnabled } from '../helpers/seed-model-profile.ts'
 
 const GITHUB_MOCK_ENV = 'KOVO_UI_POLISH_GITHUB_MOCK'
 const THIS_FILE = fileURLToPath(import.meta.url)
@@ -187,8 +187,8 @@ interface SeedIds {
 }
 
 async function seedMainWorkspace(dataDir: string): Promise<SeedIds> {
-  const { Store } = await import('../src/server/store.ts')
-  const { createProjectPersona } = await import('../src/server/boundary/custody/vault.ts')
+  const { Store } = await import('../../src/server/store.ts')
+  const { createProjectPersona } = await import('../../src/server/boundary/custody/vault.ts')
   const s = new Store(dataDir)
   const mk = (name: string, seeds: string[]) =>
     s.createProject({ requestId: randomUUID(), name, seeds, environment: 'public', includeSubdomains: false } as never)
@@ -391,7 +391,7 @@ async function openHeaderDialog(page: Page, item: 'Edit project' | 'Delete proje
 function defineSuite(): void {
   describe('run-state formatting (A-065)', () => {
     it('groups counts and formats currency', async () => {
-      const { formatCount, formatUsd } = await import('../src/components/run-state.ts')
+      const { formatCount, formatUsd } = await import('../../src/components/run-state.ts')
       assert.equal(formatCount(999_999), '999,999')
       assert.equal(formatCount(99_999), '99,999')
       assert.equal(formatCount(Number.NaN), '0')

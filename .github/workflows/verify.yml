@@ -69,12 +69,14 @@ jobs:
           node scripts/check-tsc-budget.ts --from-file /tmp/tsc-extended-diagnostics.txt
 
   fast-tests:
+    # Backend fast gate only: zero Chromium launches and no `npm run build`. Playwright/Chromium suites
+    # live in tests/ui/ and run in the e2e-ui job (guarded by tests/t2-ui-tier-split.test.ts).
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -85,33 +87,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run worker:install
-      - run: npm run build
-      - name: Resolve Playwright version for cache key
-        id: pw-version
-        run: |
-          PW_VER="$(node -p "const l = require('./package-lock.json'); l.packages?.['node_modules/playwright-core']?.version || l.packages?.['node_modules/@playwright/test']?.version || 'unknown'")"
-          echo "version=${PW_VER}" >> "$GITHUB_OUTPUT"
-      - name: Cache Playwright Chromium browser
-        id: pw-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
-      - name: Install Playwright Chromium system dependencies
-        run: |
-          # Remove pre-installed Microsoft APT repo to prevent upstream packages.microsoft.com 403 flakes on Ubuntu 24.04 runners.
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources || true
-          npx playwright install-deps chromium
-      - name: Install Playwright Chromium browser (cache miss)
-        if: steps.pw-cache.outputs.cache-hit != 'true'
-        run: npx playwright install chromium
-      - name: Enable unprivileged userns for Chromium sandbox (Ubuntu 24.04)
-        run: |
-          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-      - name: Run fast hermetic unit suites (shard ${{ matrix.shard }}/6, quarantine & orphan enforced)
-        run: bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --jobs 2 --shard ${{ matrix.shard }}/6
+      - name: Run fast hermetic unit suites (shard ${{ matrix.shard }}/2, quarantine & orphan enforced)
+        run: bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --jobs 2 --shard ${{ matrix.shard }}/2
 
   docker-and-boundaries:
     runs-on: ubuntu-24.04
@@ -200,7 +177,7 @@ jobs:
 
   e2e-ui:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -210,6 +187,7 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - run: npm run worker:install
       - name: Resolve Playwright version for cache key
         id: pw-version
         run: |
@@ -234,9 +212,18 @@ jobs:
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Run live Chromium E2E journeys
-        timeout-minutes: 12
-        run: npm run build && KOVO_ALLOW_LOCAL_MODEL=1 node --test tests/e2e-ui-journeys.test.ts
+      - name: Build SSR/client bundle once for UI suites and build-artifact contracts
+        run: npm run build
+      - name: Run tests/ui Playwright tier incl. live Chromium E2E journeys (UI concurrency capped, quarantine enforced)
+        timeout-minutes: 20
+        run: bash scripts/run-fast-tests.sh --suites-only --ui-only --quarantine tests/QUARANTINE.json --jobs 2
+      - name: Run build-artifact contracts (skip without build/; fast-tests no longer builds)
+        run: >-
+          bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --jobs 2
+          --file tests/cli-mcp-build-hash.test.ts
+          --file tests/tw4-foundation.test.ts
+          --file tests/arch-u1u4-ui-scale.test.ts
+          --file tests/t1-killswitch-nav.test.ts
 
   verify:
     runs-on: ubuntu-24.04

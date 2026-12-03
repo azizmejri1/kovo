@@ -28,7 +28,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Locator, Page } from '@playwright/test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { canApproveDiscovery, canReviewScope } from '../src/domain.ts'
+import { canApproveDiscovery, canReviewScope } from '../../src/domain.ts'
 import {
   lifecycleBreakdown,
   RUN_LIFECYCLES,
@@ -39,8 +39,8 @@ import {
   runModeMeta,
   runModeOf,
   runPhaseOf,
-} from '../src/components/run-state.ts'
-import { runStatusLabel } from '../src/components/run/meta.ts'
+} from '../../src/components/run-state.ts'
+import { runStatusLabel } from '../../src/components/run/meta.ts'
 import {
   ACTIVE_NOW_CAP,
   awaitingApprovalTitle,
@@ -54,13 +54,13 @@ import {
   SPARK_QUIET_MS,
   toolOpenByDefault,
   traceWindow,
-} from '../src/components/run/model.ts'
-import type { Assignment } from '../src/components/run/model.ts'
-import { compactNumber, formatNum, Num, numWidthCh } from '../src/components/run/num.tsx'
-import { HARDENED_NODE_FLAGS } from './app.ts'
-import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
+} from '../../src/components/run/model.ts'
+import type { Assignment } from '../../src/components/run/model.ts'
+import { compactNumber, formatNum, Num, numWidthCh } from '../../src/components/run/num.tsx'
+import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
 
-const REPO_ROOT = resolve(import.meta.dirname, '..')
+const REPO_ROOT = resolve(import.meta.dirname, '../..')
 const CI_MULT = process.env.CI ? 2 : 1
 const HOOK_TIMEOUT_MS = 120_000 * CI_MULT
 const SHOTS_DIR = process.env.KOVO_B2_SHOTS_DIR ?? ''

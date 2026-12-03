@@ -25,15 +25,15 @@ import {
   isPrefixApprovalPattern,
   newRun,
   runCommand,
-} from '../src/domain.ts'
-import { StateChangeApprovalLedger, authorizeStateChange } from '../src/server/boundary/transport/approval-judge.ts'
+} from '../../src/domain.ts'
+import { StateChangeApprovalLedger, authorizeStateChange } from '../../src/server/boundary/transport/approval-judge.ts'
 import {
   deriveOperatorPrefixPattern,
   matchesApprovedEndpointPattern,
   normalizeApprovalPathPattern,
-} from '../src/server/approval-pattern.ts'
-import { RequestAdmissionEngine } from '../src/server/boundary/transport/request-admission.ts'
-import { Store } from '../src/server/store.ts'
+} from '../../src/server/approval-pattern.ts'
+import { RequestAdmissionEngine } from '../../src/server/boundary/transport/request-admission.ts'
+import { Store } from '../../src/server/store.ts'
 
 const ORIGIN = 'https://academy.dyad.sh'
 const OTHER_ORIGIN = 'https://docs.dyad.sh'

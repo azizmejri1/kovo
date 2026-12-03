@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import test from 'node:test'
-import { BrokerDenied } from '../src/server/boundary/transport/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { BrokerDenied } from '../../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../src/server/boundary/transport/broker.ts'
 import {
   assertSafeParamName,
   hasForbiddenProtoSegment,
@@ -13,12 +13,12 @@ import {
   setJsonPath,
   surfaceParamLocations,
   toSafeJsonContainer,
-} from '../src/server/probes/context.ts'
-import type { DiffContext, ProbeRuntime } from '../src/server/probes/context.ts'
-import { diffMassAssignment } from '../src/server/probes/mass-assignment.ts'
-import { probeDifferential, probeSurface } from '../src/server/surface-engine.ts'
+} from '../../src/server/probes/context.ts'
+import type { DiffContext, ProbeRuntime } from '../../src/server/probes/context.ts'
+import { diffMassAssignment } from '../../src/server/probes/mass-assignment.ts'
+import { probeDifferential, probeSurface } from '../../src/server/surface-engine.ts'
 
-const REPO_ROOT = resolve(import.meta.dirname, '..')
+const REPO_ROOT = resolve(import.meta.dirname, '../..')
 const DUNDER_PROTO = `${'__'}proto${'__'}`
 const CTOR = 'constructor'
 const PROTO = 'prototype'

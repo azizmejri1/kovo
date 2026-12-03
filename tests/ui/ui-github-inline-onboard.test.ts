@@ -200,7 +200,7 @@ async function startKovo(dataDir: string, extraEnv: Record<string, string>): Pro
 }
 
 async function seedOneProject(dataDir: string): Promise<void> {
-  const { Store } = await import('../src/server/store.ts')
+  const { Store } = await import('../../src/server/store.ts')
   const s = new Store(dataDir)
   try {
     s.createProject({ requestId: randomUUID(), name: 'Existing project', seeds: ['https://existing.example.com'], environment: 'public', includeSubdomains: false } as never)
@@ -280,7 +280,7 @@ async function assertInViewport(page: Page, selector: string, vp: Viewport, ctx:
 function defineSuite(): void {
   describe('inline GitHub connect helpers', () => {
     it('picks Device Flow unless the server reports no Client ID', async () => {
-      const m = await import('../src/components/github/github-inline-connect.ts')
+      const m = await import('../../src/components/github/github-inline-connect.ts')
       assert.equal(m.inlineConnectMode(true), 'device')
       assert.equal(m.inlineConnectMode(undefined), 'device', 'older status payloads default to the Kovo app')
       assert.equal(m.inlineConnectMode(false), 'pat')
@@ -289,7 +289,7 @@ function defineSuite(): void {
     })
 
     it('keeps in-place installation details when the loader refreshes the same account', async () => {
-      const m = await import('../src/components/github/github-inline-connect.ts')
+      const m = await import('../../src/components/github/github-inline-connect.ts')
       const base = { configured: true, source: 'vault' as const, tokenKind: 'github_app' as const, login: 'kovo-qa' }
       const installations = [{ id: 7, accountLogin: 'kovo-qa', accountType: 'User', repositorySelection: 'all' as const }]
       const rich = { ...base, installations, privateRepoCount: 2, needsAppInstall: false }

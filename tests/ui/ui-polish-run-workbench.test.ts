@@ -22,14 +22,14 @@ import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
-import { fmtDur, fmtRel, fmtTok, fmtUsd, operatorErrorCopy } from '../src/components/run/format.ts'
-import { buildRunModel, buildVerdict, normalizeRunDetail } from '../src/components/run/model.ts'
-import type { Detail } from '../src/components/run/model.ts'
-import { RW, runBtn, runDdItem, runIconBtn, runStamp } from '../src/components/run/tw.ts'
-import { HARDENED_NODE_FLAGS } from './app.ts'
-import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
+import { fmtDur, fmtRel, fmtTok, fmtUsd, operatorErrorCopy } from '../../src/components/run/format.ts'
+import { buildRunModel, buildVerdict, normalizeRunDetail } from '../../src/components/run/model.ts'
+import type { Detail } from '../../src/components/run/model.ts'
+import { RW, runBtn, runDdItem, runIconBtn, runStamp } from '../../src/components/run/tw.ts'
+import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
 
-const REPO_ROOT = resolve(import.meta.dirname, '..')
+const REPO_ROOT = resolve(import.meta.dirname, '../..')
 const CI_MULT = process.env.CI ? 2 : 1
 const HOOK_TIMEOUT_MS = 90_000 * CI_MULT
 const SHOTS_DIR = process.env.KOVO_UI_SHOTS_DIR ?? ''

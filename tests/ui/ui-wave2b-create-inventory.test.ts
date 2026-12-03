@@ -28,7 +28,7 @@ import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
-import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
+import { seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
 
 const GITHUB_MOCK_ENV = 'KOVO_UI_W2B_GITHUB_MOCK'
 const THIS_FILE = fileURLToPath(import.meta.url)
@@ -86,7 +86,7 @@ function installGithubFetchMock(): void {
 function defineUnitSuite(): void {
   describe('[U12] origin chip editor helpers', () => {
     it('validates http(s) origins with a real host and normalises bare hosts', async () => {
-      const { normalizeOrigin } = await import('../src/components/project/OriginChipInput.tsx')
+      const { normalizeOrigin } = await import('../../src/components/project/OriginChipInput.tsx')
       assert.equal(normalizeOrigin('https://app.example.com').valid, true)
       assert.equal(normalizeOrigin('app.example.com').valid, true)
       assert.equal(normalizeOrigin('http://localhost:3000').valid, true)
@@ -97,7 +97,7 @@ function defineUnitSuite(): void {
     })
 
     it('tokenizes on new lines, commas, and spaces without shredding phrases', async () => {
-      const { tokenizeOrigins } = await import('../src/components/project/OriginChipInput.tsx')
+      const { tokenizeOrigins } = await import('../../src/components/project/OriginChipInput.tsx')
       assert.deepEqual(tokenizeOrigins('a.example.com\nb.example.com, c.example.com'), ['a.example.com', 'b.example.com', 'c.example.com'])
       assert.deepEqual(tokenizeOrigins('a.example.com b.example.com'), ['a.example.com', 'b.example.com'])
       assert.deepEqual(tokenizeOrigins('https://ok.example.com\nnot a url'), ['https://ok.example.com', 'not a url'])
@@ -105,7 +105,7 @@ function defineUnitSuite(): void {
     })
 
     it('dedupes, commits drafts on separators, and keeps text mode in sync', async () => {
-      const m = await import('../src/components/project/OriginChipInput.tsx')
+      const m = await import('../../src/components/project/OriginChipInput.tsx')
       assert.deepEqual(m.mergeOrigins(['https://a.example.com'], ['A.EXAMPLE.COM', 'b.example.com']), ['https://a.example.com', 'b.example.com'])
       // Comma / new line commit every segment; a typed space commits only a valid origin.
       assert.deepEqual(m.applyOriginDraft([], 'x.example.com,'), { values: ['x.example.com'], draft: '' })
@@ -125,7 +125,7 @@ function defineUnitSuite(): void {
     it('renders valid/invalid chips, the live count, and the inline error', async () => {
       const { createElement } = await import('react')
       const { renderToStaticMarkup } = await import('react-dom/server')
-      const { OriginChipInput } = await import('../src/components/project/OriginChipInput.tsx')
+      const { OriginChipInput } = await import('../../src/components/project/OriginChipInput.tsx')
       const html = renderToStaticMarkup(createElement(OriginChipInput, {
         values: ['https://a.example.com', 'not a url'],
         onChange: () => {},
@@ -141,7 +141,7 @@ function defineUnitSuite(): void {
 
   describe('[U12] persona stepper, New run combobox, project draft', () => {
     it('steps clamp, labels follow the method, and browser saves are gated until captured', async () => {
-      const m = await import('../src/components/project/PersonaFormModal.tsx')
+      const m = await import('../../src/components/project/PersonaFormModal.tsx')
       assert.equal(m.stepPersonaFlow(1, 1), 2)
       assert.equal(m.stepPersonaFlow(3, 1), 3)
       assert.equal(m.stepPersonaFlow(1, -1), 1)
@@ -160,7 +160,7 @@ function defineUnitSuite(): void {
     })
 
     it('filters accounts and caps the chip row with a +N overflow', async () => {
-      const m = await import('../src/components/project/ProjectNewRunSheet.tsx')
+      const m = await import('../../src/components/project/ProjectNewRunSheet.tsx')
       const personas = Array.from({ length: 12 }, (_, i) => ({
         id: `p${i}`,
         handle: `user-${String.fromCharCode(97 + i)}`,
@@ -181,7 +181,7 @@ function defineUnitSuite(): void {
     })
 
     it('persists only non-secret draft fields and rejects malformed drafts', async () => {
-      const m = await import('../src/components/project/CreateProjectGithubBlock.tsx')
+      const m = await import('../../src/components/project/CreateProjectGithubBlock.tsx')
       const raw = m.serializeProjectDraft({ name: 'Acme Web', sites: 'https://acme.example', token: 'ghp_secret' } as never)
       assert.ok(raw)
       assert.deepEqual(JSON.parse(raw), { name: 'Acme Web', sites: 'https://acme.example' })
@@ -195,7 +195,7 @@ function defineUnitSuite(): void {
 
   describe('[U15] inventory table + repo sheet helpers', () => {
     it('groups hosts by scope and keeps hidden selections on select-all', async () => {
-      const m = await import('../src/components/project/ProjectInventoryTab.tsx')
+      const m = await import('../../src/components/project/ProjectInventoryTab.tsx')
       const assets = [
         { id: 'a', origin: 'https://a.example.com', thirdParty: false },
         { id: 'b', origin: 'https://b.example.com', thirdParty: false },
@@ -220,7 +220,7 @@ function defineUnitSuite(): void {
     })
 
     it('summarises GitHub installations', async () => {
-      const m = await import('../src/components/project/ProjectSourcesTab.tsx')
+      const m = await import('../../src/components/project/ProjectSourcesTab.tsx')
       assert.equal(m.formatInstallationSummary(1), 'Installed on 1 account')
       assert.equal(m.formatInstallationSummary(4), 'Installed on 4 accounts')
     })
@@ -333,8 +333,8 @@ const SEED_ORIGINS = ['https://acme.example.com', 'https://api.acme.example.com'
 const PERSONA_COUNT = 12
 
 async function seedWorkspace(dataDir: string): Promise<Seed> {
-  const { Store } = await import('../src/server/store.ts')
-  const { createProjectPersona } = await import('../src/server/boundary/custody/vault.ts')
+  const { Store } = await import('../../src/server/store.ts')
+  const { createProjectPersona } = await import('../../src/server/boundary/custody/vault.ts')
   const s = new Store(dataDir)
   try {
     const project = s.createProject({

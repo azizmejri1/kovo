@@ -18,7 +18,7 @@ import { promisify } from 'node:util'
 import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, Page } from '@playwright/test'
-import { HARDENED_NODE_FLAGS } from './app.ts'
+import { HARDENED_NODE_FLAGS } from '../app.ts'
 
 const CLIENT_ASSETS = resolve('build/client/assets')
 const SYSTEM_CHROMIUM = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']
