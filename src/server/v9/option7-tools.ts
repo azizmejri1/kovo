@@ -30,6 +30,7 @@ import { buildDuplicateKeyJsonBody } from './tcp-race-barrier.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'
+import { executeOracleToolAction, type OracleToolAction } from './oracle-tool-handlers.ts'
 import {
   buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord,
   JOB_HANDLE_KEYS, normalizeHttpOriginAndPath, sanitizeQueryRecord, SIGNED_URL_KEYS, summarizeText, type GridCapabilityTransport,
@@ -92,6 +93,7 @@ export interface Option7ToolContext {
   maxTurns(): number
 }
 
+const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const AUTO_PROBE_OPTIONS: CapabilityProbeOptions = { includeMutations: true, maxProbes: 8, concurrency: 2 }
 const BODY_PREVIEW_CHARS = 600
@@ -196,8 +198,16 @@ export async function executeInvestigatorAction(
   asset: CrownJewelAsset,
   action: InvestigatorAction,
 ): Promise<string> {
-  const tool = isPlainRecord(action) && typeof action.tool === 'string' ? action.tool : 'unknown'
+  const tool: string = isPlainRecord(action) && typeof action.tool === 'string' ? action.tool : 'unknown'
   try {
+    if (tool === 'code_graph') {
+      const budget = ctx.consumeSourceReadBudget(asset.assetId)
+      if (!budget.allowed) {
+        return toolErrorSummary(tool, 'SOURCE_READ_BUDGET_REACHED', `Per-asset source read budget (${budget.limit}) reached for '${asset.assetId}'.`,
+          'You already inspected 8 source slices. Switch immediately to live http_send (POST/PATCH/PUT/GET), race_burst, and verify_chain!', { used: budget.used, limit: budget.limit })
+      }
+      return await executeOracleToolAction({ allowedOrigins: ctx.allowedOrigins, oracleHandlers: ctx.deps.oracleHandlers, confirmed: ctx.confirmed, notes: ctx.notes }, asset, action as unknown as OracleToolAction)
+    }
     switch (action.tool) {
       case 'http_send': return await executeHttpSend(ctx, branchId, asset, action)
       case 'hmac_sign': return executeHmacSign(ctx, action)
@@ -215,7 +225,7 @@ export async function executeInvestigatorAction(
           return toolErrorSummary(tool, 'SOURCE_READ_BUDGET_REACHED', `Per-asset source read budget (${budget.limit}) reached for '${asset.assetId}'.`,
             'You already inspected 8 source slices. Switch immediately to live http_send (POST/PATCH/PUT/GET), race_burst, and verify_chain!', { used: budget.used, limit: budget.limit })
         }
-        return action.tool === 'repo_bash' ? await executeRepoBashTool(ctx.deps.repoBash, action) : action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action)
+        return action.tool === 'repo_bash' ? await executeRepoBashTool(ctx.deps.repoBash!, action) : action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action)
       }
       case 'complete': return outcomeSummary({ tool: 'complete', settled: true, note: action.summary ?? 'settled' })
       default: return toolErrorSummary(tool, 'UNKNOWN_TOOL', `unknown tool '${tool}'`, 'Use an available tool from the tool list.')
@@ -287,41 +297,20 @@ export function buildDiscoveredCapabilities(
   for (const id of mintedIds) {
     const cap = getCapability(id), rec = vault.get(id)
     if (!cap || !rec) continue
-    const handle = `cap:${id}`
-    const source = nodes.find(n => n.capabilityId === id)?.sourceSelector
-    const leaf = normalizeSourceLeafKey(source)
+    const handle = `cap:${id}`, source = nodes.find(n => n.capabilityId === id)?.sourceSelector, leaf = normalizeSourceLeafKey(source), src = source ? { source } : {}
     if (cap.kind === 'signing_key') {
-      out.push({
-        handle, kind: 'signing_key', passIn: 'hmac_sign', ...(source ? { source } : {}),
-        usageHint: `Call hmac_sign({"capabilityId":"${id}","message":<payload>}) to sign requests with ${handle}.`,
-      })
+      out.push({ handle, kind: 'signing_key', passIn: 'hmac_sign', ...src, usageHint: `Call hmac_sign({"capabilityId":"${id}","message":<payload>}) to sign requests with ${handle}.` })
     } else if (rec.transport.kind === 'signing_key') {
       const isSignedUrl = (source?.includes('?') === true) || source === 'header:location' || SIGNED_URL_KEYS.has(leaf)
       const isJob = !isSignedUrl && JOB_HANDLE_KEYS.has(leaf)
-      const kind: DiscoveredCapabilityKind = isJob ? 'job_handle' : 'signed_url'
-      out.push({
-        handle, kind, passIn: 'url', ...(source ? { source } : {}),
-        usageHint: isJob
-          ? `Use ${handle} in the job/export/trace URL path via http_send to poll status or fetch final output.`
-          : `Follow/redeem this signed URL via http_send with ${handle} in the URL path/query to retrieve the protected resource.`,
-      })
+      out.push({ handle, kind: isJob ? 'job_handle' : 'signed_url', passIn: 'url', ...src, usageHint: isJob ? `Use ${handle} in the job/export/trace URL path via http_send to poll status or fetch final output.` : `Follow/redeem this signed URL via http_send with ${handle} in the URL path/query to retrieve the protected resource.` })
     } else if (rec.transport.kind === 'bearer') {
-      out.push({
-        handle, kind: 'bearer', passIn: 'headers', headerName: 'Authorization', ...(source ? { source } : {}),
-        usageHint: `Pass capabilityId="${id}" in http_send (never copy it into a raw Authorization header).`,
-      })
+      out.push({ handle, kind: 'bearer', passIn: 'headers', headerName: 'Authorization', ...src, usageHint: `Pass capabilityId="${id}" in http_send (never copy it into a raw Authorization header).` })
     } else if (rec.transport.kind === 'cookie') {
-      out.push({
-        handle, kind: 'cookie', passIn: 'headers', headerName: 'Cookie', ...(source ? { source } : {}),
-        usageHint: `Session cookie ${handle} is broker-owned: live targets deny raw Cookie headers and cookie capabilityIds (HEADER_COOKIE_DIRECT). Authenticate via the minting persona's principalId and cite this exchange in verify_chain.`,
-      })
+      out.push({ handle, kind: 'cookie', passIn: 'headers', headerName: 'Cookie', ...src, usageHint: `Session cookie ${handle} is broker-owned: live targets deny raw Cookie headers and cookie capabilityIds (HEADER_COOKIE_DIRECT). Authenticate via the minting persona's principalId and cite this exchange in verify_chain.` })
     } else {
       const headerName = rec.transport.headerName ?? 'x-api-key'
-      const kind: DiscoveredCapabilityKind = cap.kind === 'api_key' ? 'api_key' : 'header'
-      out.push({
-        handle, kind, passIn: 'headers', headerName, ...(source ? { source } : {}),
-        usageHint: `Pass capabilityId="${id}" or header ${headerName}: "${handle}" in http_send.`,
-      })
+      out.push({ handle, kind: cap.kind === 'api_key' ? 'api_key' : 'header', passIn: 'headers', headerName, ...src, usageHint: `Pass capabilityId="${id}" or header ${headerName}: "${handle}" in http_send.` })
     }
   }
   return out
@@ -383,29 +372,14 @@ function recordCrossHopUnlocks(params: {
   return { unlockCount, ...(unlockCount > 0 ? { diffFromControl } : {}) }
 }
 
-async function probeMintedCapabilities(
-  ctx: Option7ToolContext,
-  asset: CrownJewelAsset,
-  minted: readonly string[],
-  principalId: string,
-  exchangeId: string,
-  origin: string,
-  pathTemplate: string,
-): Promise<number> {
+async function probeMintedCapabilities(ctx: Option7ToolContext, asset: CrownJewelAsset, minted: readonly string[], principalId: string, exchangeId: string, origin: string, pathTemplate: string): Promise<number> {
   let unlockCount = 0
   for (const mintedId of minted) {
-    ctx.bus.publish({
-      kind: 'capability_minted', assetId: asset.assetId, principalId, capabilityId: mintedId,
-      sourceExchangeId: exchangeId, origin, pathTemplate,
-    })
-    const capability = ctx.grid.getCapability(mintedId)
-    const vaultRecord = ctx.vault.get(mintedId)
+    ctx.bus.publish({ kind: 'capability_minted', assetId: asset.assetId, principalId, capabilityId: mintedId, sourceExchangeId: exchangeId, origin, pathTemplate })
+    const capability = ctx.grid.getCapability(mintedId), vaultRecord = ctx.vault.get(mintedId)
     if (!capability || !vaultRecord || vaultRecord.transport.kind === 'signing_key') continue
     try {
-      const sendFn = ctx.brokerSendFn(asset, principalId, mintedId)
-      const unlocks = await probeNewCapabilityAgainstGrid(
-        ctx.grid, { kind: 'capability', capability, transportValue: vaultRecord.value }, sendFn, AUTO_PROBE_OPTIONS,
-      )
+      const unlocks = await probeNewCapabilityAgainstGrid(ctx.grid, { kind: 'capability', capability, transportValue: vaultRecord.value }, ctx.brokerSendFn(asset, principalId, mintedId), AUTO_PROBE_OPTIONS)
       ctx.publishUnlocks(asset, mintedId, principalId, unlocks)
       unlockCount += unlocks.length
     } catch (err) {
@@ -436,6 +410,7 @@ async function executeHttpSend(
   const originDenied = checkAllowedOrigin(ctx, 'http_send', origin)
   if (originDenied !== null) return originDenied
   const method = (typeof action.method === 'string' ? action.method : 'GET').trim().toUpperCase() || 'GET'
+  if (!HTTP_METHODS.has(method)) return toolErrorSummary('http_send', 'INVALID_TOOL_ARGS', `http_send unsupported HTTP method '${method}'`, 'Use one of GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE.')
   const pathTemplate = normalizePathTemplate(path)
   const query = sanitizeQueryRecord(action.query)
   const body = Array.isArray(action.duplicateKeyEntries) ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries) : (typeof action.body === 'string' ? action.body : undefined)
@@ -584,6 +559,7 @@ async function executeRaceBurst(
   const originDenied = checkAllowedOrigin(ctx, 'race_burst', origin)
   if (originDenied !== null) return originDenied
   const method = (typeof action.method === 'string' ? action.method : 'POST').trim().toUpperCase() || 'POST'
+  if (!HTTP_METHODS.has(method)) return toolErrorSummary('race_burst', 'INVALID_TOOL_ARGS', `race_burst unsupported HTTP method '${method}'`, 'Use one of GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE.')
   const pathTemplate = normalizePathTemplate(target.pathname)
   const resourceId = `race:${origin} ${method} ${pathTemplate}`
   try {
@@ -667,55 +643,34 @@ async function executeRaceBurst(
   }
 }
 
-async function executeForkBranch(
-  ctx: Option7ToolContext,
-  branchId: string,
-  asset: CrownJewelAsset,
-  action: Extract<InvestigatorAction, { tool: 'fork_branch' }>,
-): Promise<string> {
+async function executeForkBranch(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, action: Extract<InvestigatorAction, { tool: 'fork_branch' }>): Promise<string> {
   const reason = typeof action.reason === 'string' ? action.reason.trim() : ''
-  if (reason.length === 0) {
-    return toolErrorSummary('fork_branch', 'INVALID_TOOL_ARGS', 'fork_branch requires a non-empty reason', 'Provide a brief reason string describing the hypothesis for this branch.')
-  }
+  if (reason.length === 0) return toolErrorSummary('fork_branch', 'INVALID_TOOL_ARGS', 'fork_branch requires a non-empty reason', 'Provide a brief reason string describing the hypothesis for this branch.')
   const fork = ctx.forks.forkBranch(branchId, { reason, directive: typeof action.directive === 'string' ? action.directive : '' })
   if (!fork.ok) return outcomeSummary({ ok: false, errorCode: fork.code, forked: false, code: fork.code, message: fork.message })
   const child = fork.branch
   ctx.counts.forksCreated += 1
   let identityOk = false
-  try {
-    identityOk = ctx.forks.verifyPrefixIdentity(branchId, child.branchId)
-  } catch (err) {
+  try { identityOk = ctx.forks.verifyPrefixIdentity(branchId, child.branchId) } catch (err) {
     ctx.notes.push(`prefix identity check threw for ${child.branchId}: ${err instanceof Error ? err.message : String(err)}`)
   }
   if (identityOk) ctx.counts.prefixCachePreservedCount += 1
   else ctx.notes.push(`prefix identity check FAILED for child ${child.branchId} of ${branchId}`)
   ctx.forks.appendDelta(child.branchId, {
     role: 'user',
-    content: renderForkDirective({
-      branchId: child.branchId, parentBranchId: branchId, assetId: asset.assetId, depth: child.depth,
-      reason, focusRoutes: asset.routes.slice(0, 4), invariants: asset.invariants.map(invariant => invariant.kind),
-    }),
+    content: renderForkDirective({ branchId: child.branchId, parentBranchId: branchId, assetId: asset.assetId, depth: child.depth, reason, focusRoutes: asset.routes.slice(0, 4), invariants: asset.invariants.map(invariant => invariant.kind) }),
   })
   const confirmedBefore = ctx.confirmed.length
   let branchError: string | undefined
-  try {
-    await ctx.runBranchLoop(child.branchId, asset, Math.min(ctx.maxTurns(), 6))
-  } catch (err) {
-    if (isRunStopError(ctx, err)) {
-      ctx.forks.pruneBranch(child.branchId, 'run stopped during child branch')
-      throw err
-    }
+  try { await ctx.runBranchLoop(child.branchId, asset, Math.min(ctx.maxTurns(), 6)) } catch (err) {
+    if (isRunStopError(ctx, err)) { ctx.forks.pruneBranch(child.branchId, 'run stopped during child branch'); throw err }
     branchError = (err instanceof Error ? err.message : String(err)).slice(0, 200)
     ctx.notes.push(`child branch '${child.branchId}' isolated error: ${branchError}`)
   }
   const producedFinding = ctx.confirmed.length > confirmedBefore
   if (producedFinding) ctx.forks.completeBranch(child.branchId, 'fork produced a confirmed finding')
   else ctx.forks.pruneBranch(child.branchId, branchError ? `branch error: ${branchError}` : 'dead end: no confirmed finding on this branch')
-  return outcomeSummary({
-    ...(branchError ? { ok: false, errorCode: 'BRANCH_ERROR', message: branchError } : {}),
-    forked: true, childBranchId: child.branchId, depth: child.depth, prefixCachePreserved: identityOk,
-    pruned: !producedFinding,
-  })
+  return outcomeSummary({ ...(branchError ? { ok: false, errorCode: 'BRANCH_ERROR', message: branchError } : {}), forked: true, childBranchId: child.branchId, depth: child.depth, prefixCachePreserved: identityOk, pruned: !producedFinding })
 }
 
 function pickInvariantForDraft(asset: CrownJewelAsset, draft: CompiledReplayDraft, preferredKind?: string, terminalIsRaceBurst = false): SecurityInvariant {
@@ -737,28 +692,70 @@ type VerifyChainActionInput = Extract<InvestigatorAction, { tool: 'verify_chain'
   readonly oracle?: string; readonly mode?: string; readonly ownerExchangeId?: string; readonly controlExchangeId?: string
 }
 
+const findRecordedExchange = (ctx: Option7ToolContext, id: string): BrokerExchangeRecord | undefined =>
+  ctx.exchanges.find(ex => ex.exchangeId === id || ctx.resolveHostExchangeId(ex.exchangeId) === id || (ex as { hostExchangeId?: string }).hostExchangeId === id)
+
+function buildMinimalTenancyDraftStub(ex: BrokerExchangeRecord, forced: boolean): CompiledReplayDraft {
+  const impactTier = MUTATING_METHODS.has(ex.method.toUpperCase()) ? 'privileged_state_mutation' as const : 'read_disclosure' as const
+  return {
+    replaySpec: undefined as unknown as CompiledReplayDraft['replaySpec'],
+    causalEdges: [],
+    hops: [{ hopId: 'hop_1', exchangeId: ex.exchangeId, seq: ex.seq, origin: ex.origin, method: ex.method, path: ex.path, status: ex.status, ...(ex.personaId ? { personaId: ex.personaId } : {}), consumedCapabilities: [], mintedCapabilities: [], derivations: [] }],
+    terminal: { exchangeId: ex.exchangeId, origin: ex.origin, method: ex.method, path: ex.path, status: ex.status, resourceFamily: normalizePathTemplate(ex.path), impactTier, forced, candidateRanking: [], readbacks: {} },
+    control: { source: 'synthesized', request: { origin: ex.origin, method: ex.method, path: ex.path }, expectedStatus: [401, 403, 404] },
+    kovoVerifySnippet: '',
+    diagnostics: { maxDepth: 1, cycleBreaks: [], depthTruncations: [], prunedExchangeCount: 0, prunedExchangeIds: [], redactedSecretCount: 0, droppedCredentialHeaders: [] },
+  }
+}
+
 async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, rawAction: Extract<InvestigatorAction, { tool: 'verify_chain' }>): Promise<string> {
   const action = rawAction as VerifyChainActionInput
   const oracle: LiveTenancyOracleId | undefined = action.oracle === 'tenancy_canary' || action.oracle === 'intra_tenant_rbac_bfla' ? action.oracle : undefined
   const mode: LiveTenancyVerifyMode | undefined = action.mode === 'read' || action.mode === 'write' || action.mode === 'delete' ? action.mode : undefined
-  const ownerExId = typeof action.ownerExchangeId === 'string' && action.ownerExchangeId.trim().length > 0 ? action.ownerExchangeId.trim() : undefined
-  const ctrlExId = typeof action.controlExchangeId === 'string' && action.controlExchangeId.trim().length > 0 ? action.controlExchangeId.trim() : undefined
+  const rawOwner = typeof action.ownerExchangeId === 'string' && action.ownerExchangeId.trim().length > 0 ? action.ownerExchangeId.trim() : undefined
+  const rawCtrl = typeof action.controlExchangeId === 'string' && action.controlExchangeId.trim().length > 0 ? action.controlExchangeId.trim() : undefined
+  const ownerExId = rawOwner ? (findRecordedExchange(ctx, rawOwner)?.exchangeId ?? rawOwner) : undefined
+  const ctrlExId = rawCtrl ? (findRecordedExchange(ctx, rawCtrl)?.exchangeId ?? rawCtrl) : undefined
   const emitPreflight = (failedStage: VerifyChainPreflightRejectEvent['failedStage'], errorCode: string, terminalExchangeId?: string): void => {
     try { (ctx.deps.verifier as VerifyChainPreflightSink).onPreflightReject?.({ assetId: asset.assetId, failedStage, rejectedBy: 'option7_preflight', errorCode, ...(terminalExchangeId ? { terminalExchangeId: ctx.resolveHostExchangeId(terminalExchangeId) } : {}), ...(oracle ? { oracleId: oracle } : {}) }) } catch { /* telemetry never aborts tool */ }
   }
   if (ctx.exchanges.length === 0) { emitPreflight('preflight_no_recorded_exchanges', 'NO_RECORDED_EXCHANGES'); return toolErrorSummary('verify_chain', 'NO_RECORDED_EXCHANGES', 'verify_chain: no recorded exchanges to compile yet', 'Send HTTP probes via http_send before calling verify_chain.') }
   if (asset.invariants.length === 0) { emitPreflight('preflight_no_invariants', 'NO_INVARIANTS'); return toolErrorSummary('verify_chain', 'NO_INVARIANTS', 'verify_chain: asset has no falsifiable invariants', 'Complete this asset or switch to an asset with security invariants.') }
   const rawTerm = typeof action.terminalExchangeId === 'string' ? action.terminalExchangeId.trim() : ''
-  const matchedTerm = rawTerm.length > 0 && ctx.exchanges.some(ex => ex.exchangeId === rawTerm) ? rawTerm : undefined
+  const matchedEx = rawTerm.length > 0 ? findRecordedExchange(ctx, rawTerm) : undefined
+  if (rawTerm.length > 0 && !matchedEx) {
+    const recent = ctx.exchanges.slice(-8).map(ex => ex.exchangeId)
+    emitPreflight('preflight_causal_compile_failed', 'UNKNOWN_EXCHANGE_ID', rawTerm)
+    return toolErrorSummary('verify_chain', 'UNKNOWN_EXCHANGE_ID', `verify_chain: unknown terminalExchangeId '${rawTerm}'`, `Cite an exchangeId recorded in this run (recent: ${recent.join(', ')}).`, { compiled: false, verified: false, recentExchangeIds: recent })
+  }
+  const matchedTerm = matchedEx?.exchangeId
+  if (oracle) {
+    const assetOrigins = new Set(asset.origins.map(o => o.trim().toLowerCase()).filter(Boolean))
+    const isOkAuth = (ex: BrokerExchangeRecord): boolean => ex.status >= 200 && ex.status < 300 && !isAnonPrincipal((ex.personaId ?? '').trim().toLowerCase()) && checkVerifyChainTerminalStatus(ctx.exchanges, ex.exchangeId) === null
+    const termEx = matchedEx ?? [...ctx.exchanges].reverse().find(ex => isOkAuth(ex) && (assetOrigins.size === 0 || assetOrigins.has(ex.origin.trim().toLowerCase()))) ?? [...ctx.exchanges].reverse().find(isOkAuth)
+    if (!termEx) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING'); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', `verify_chain (${oracle}): no succeeding authenticated 2xx exchange found`, 'Record a succeeding 2xx exchange as an authenticated non-anon attacker/member persona and pass its ex_N as terminalExchangeId.', { compiled: false, verified: false }) }
+    const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, termEx.exchangeId)
+    if (non2xx !== null) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', non2xx.exchangeId); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) }) }
+    ctx.markExchangeVerified(termEx.exchangeId)
+    const draft = buildMinimalTenancyDraftStub(termEx, Boolean(matchedEx))
+    const preferredInv = action.invariant ?? (oracle === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary')
+    const invariant = pickInvariantForDraft(asset, draft, preferredInv, false)
+    const oracleHints: VerifyChainOracleHints = { oracle, ...(mode ? { mode } : {}), ...(ownerExId ? { ownerExchangeId: ctx.resolveHostExchangeId(ownerExId) } : {}), ...(ctrlExId ? { controlExchangeId: ctx.resolveHostExchangeId(ctrlExId) } : {}), terminalExchangeId: ctx.resolveHostExchangeId(termEx.exchangeId) }
+    const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport, oracleHints } as Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints })
+    const draftId = `direct_${oracle}_${termEx.exchangeId}`, principalId = termEx.personaId ?? 'unknown'
+    if (!verdict.verified) { const nextActionHint = buildVerifyRecoveryHint(verdict.reason); return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: false, reason: verdict.reason, ...(nextActionHint !== undefined ? { nextActionHint } : {}) }) }
+    const finding: Option7ConfirmedFinding = { findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason, terminal: { origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, impactTier: draft.terminal.impactTier }, verifierReason: verdict.reason }
+    ctx.confirmed.push(finding)
+    ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: invariant.kind, principalId, findingId: finding.findingId, draftId, summary: verdict.reason })
+    return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: true, findingId: finding.findingId, reason: verdict.reason })
+  }
   const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, matchedTerm)
   if (non2xx !== null) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', non2xx.exchangeId); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) }) }
   const input: CausalChainCompileInput = { brokerExchanges: [...ctx.exchanges], capabilityNodes: [...ctx.capabilityNodes], ...(matchedTerm ? { terminalExchangeId: matchedTerm } : {}) }
   const options: CausalAutoCompilerOptions = { maxDepth: ctx.compiler.maxDepth }
   const compileDraft = ctx.deps.draftCompiler ?? ((draftInput: CausalChainCompileInput, draftOptions?: CausalAutoCompilerOptions) => compileCausalReplayDraft(draftInput, draftOptions ?? options))
   let draft: CompiledReplayDraft
-  try {
-    draft = compileDraft(input, options)
-  } catch (err) {
+  try { draft = compileDraft(input, options) } catch (err) {
     if (matchedTerm) ctx.markExchangeVerified(matchedTerm)
     if (err instanceof CausalAutoCompileError) {
       emitPreflight('preflight_causal_compile_failed', err.code, matchedTerm)
@@ -778,8 +775,8 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
   ctx.enqueueBranchHint(branchId, renderCompiledDraftHint(draft))
   const terminalExchange = ctx.exchanges.find(exchange => exchange.exchangeId === draft.terminal.exchangeId)
   const invariant = pickInvariantForDraft(asset, draft, action.invariant, terminalExchange?.isRaceBurst === true)
-  const oracleHints: VerifyChainOracleHints | undefined = (oracle || mode || ownerExId || ctrlExId)
-    ? { ...(oracle ? { oracle } : {}), ...(mode ? { mode } : {}), ...(ownerExId ? { ownerExchangeId: ctx.resolveHostExchangeId(ownerExId) } : {}), ...(ctrlExId ? { controlExchangeId: ctx.resolveHostExchangeId(ctrlExId) } : {}), terminalExchangeId: ctx.resolveHostExchangeId(draft.terminal.exchangeId) }
+  const oracleHints: VerifyChainOracleHints | undefined = (mode || ownerExId || ctrlExId)
+    ? { ...(mode ? { mode } : {}), ...(ownerExId ? { ownerExchangeId: ctx.resolveHostExchangeId(ownerExId) } : {}), ...(ctrlExId ? { controlExchangeId: ctx.resolveHostExchangeId(ctrlExId) } : {}), terminalExchangeId: ctx.resolveHostExchangeId(draft.terminal.exchangeId) }
     : undefined
   const verifyReq: Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints } = { draft, asset, invariant, replay: ctx.deps.transport, ...(oracleHints ? { oracleHints } : {}) }
   const verdict = await ctx.deps.verifier(verifyReq)

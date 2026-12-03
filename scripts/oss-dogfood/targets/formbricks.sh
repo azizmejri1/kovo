@@ -105,7 +105,7 @@ _fb_seed_tenant() {
     [[ "$join_oid" =~ ^c[0-9a-f]+$ && "$join_pid" =~ ^c[0-9a-f]+$ ]] || { oss_say "formbricks: $handle has no Org A to join"; return 1; }
   fi
   uid="c$(oss_rand_hex 12)"; oid="c$(oss_rand_hex 12)"; pid="c$(oss_rand_hex 12)"; tid="c$(oss_rand_hex 12)"
-  [[ "$role" == owner ]] && canary="kovo-canary-${handle}-$(oss_rand_hex 6)"
+  [[ "$role" == owner ]] && canary="kovo_tc_$(oss_rand_hex 16)"
   email="${handle}-$(oss_rand_hex 4)@${org}.example.com"
   pwfile="$OSS_PERSONA_DIR/.${handle}.pw"; jar="$OSS_PERSONA_DIR/.${handle}.jar"
   ( umask 077; printf 'Kv1!%s' "$(oss_rand_hex 12)" > "$pwfile" )

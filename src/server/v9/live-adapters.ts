@@ -28,7 +28,11 @@ import type { ReplayProofReceiptRow } from '../storage/schema.ts'
 import type { AgentScriptProofRecord, Assignment, Run, Store } from '../store.ts'
 import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { agentProofAttribution, serializeCompositeProofReceiptRow } from '../verify/inline/exec-verify.ts'
-import { evaluateLiveTenancyOrRbac, selectSecondaryTenancyOracle, type HostCanaryMintRecord, type IntraTenantRolePremise, type LiveTenancyOracleId, type VerifyChainOracleHints, type VerifyChainPreflightRejectEvent, type VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
+import { collectDataAccessObligations, type GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
+import { extractPolicyModel, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import { evaluateLiveTenancyOrRbac, buildMinimalTenancyReplaySpec, seedHostMintLedgerFromGrant, selectSecondaryTenancyOracle, type HostCanaryMintRecord, type IntraTenantRolePremise, type LiveTenancyOracleId, type VerifyChainOracleHints, type VerifyChainPreflightRejectEvent, type VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
+import { persistMatrixTenancyFinding, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
+import { loadRuntimeServerActionsFromStorage } from './probing-helpers.ts'
 import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../verify/rpc/verify-rpc.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
@@ -55,7 +59,7 @@ import { adoptV9RunWorldState, releaseV9RunWorldState } from './run-world-state.
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import { classifyV9VerifyRejection, type V9VerifyGap } from './verify-reject-telemetry.ts'
 import type {
-  EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
+  EngineHttpRequest, EngineHttpResponse, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
   Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture,
 } from './option7-coordinator.ts'
 import type { GridPersonaPrincipal, GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
@@ -72,22 +76,11 @@ export interface V9LiveMetrics {
 }
 
 export interface V9LiveSeamHost {
-  readonly storage: Store; readonly broker: RequestBroker; readonly personaAuth: PersonaAuthManager
-  readonly canaryBroker: CanaryBroker; readonly backend?: WorkerBackend; readonly maxDurationMs: number
-  readonly profiles: readonly ResolvedModelProfile[]; readonly signal: AbortSignal
-  readonly permitted: (run: Run, origin: string) => boolean
-  readonly turnTimeouts?: V9TurnTimeoutOverrides
-  /** Host OWASP coverage sink: kernel-confirmed -> `reported`, kernel-rejected / swept -> route-scoped tested cells. */
-  readonly recordCoverage?: V9CoverageRecorder
-  /** Per-host timeout breaker tuning (defaults: 12s per probe, quarantine after 2 consecutive timeouts). */
-  readonly hostTimeouts?: HostTimeoutBreakerOptions
-  /** Register the v9 worker as live-owned (claim registry) -> release. Only then is it marked `running`: an
-   * unowned `running` row is reaped as "no live owner handle", so without this hook it stays `queued`. */
-  readonly claimLiveAssignment?: (assignment: Assignment) => (() => void) | null
-  /** Planner quarantine verdicts known before v9 starts (Phase-0 dead hosts): timeout-class ones pre-trip the breaker. */
-  readonly priorQuarantine?: (run: Run) => readonly V9PriorQuarantine[]
-  /** Opt-in Option 7 browser SPA discovery (default: `KOVO_V9_BROWSER_DISCOVERY`, OFF). */
-  readonly browserDiscovery?: boolean
+  readonly storage: Store; readonly broker: RequestBroker; readonly personaAuth: PersonaAuthManager; readonly canaryBroker: CanaryBroker
+  readonly backend?: WorkerBackend; readonly maxDurationMs: number; readonly profiles: readonly ResolvedModelProfile[]; readonly signal: AbortSignal
+  readonly permitted: (run: Run, origin: string) => boolean; readonly turnTimeouts?: V9TurnTimeoutOverrides; readonly recordCoverage?: V9CoverageRecorder
+  readonly hostTimeouts?: HostTimeoutBreakerOptions; readonly claimLiveAssignment?: (assignment: Assignment) => (() => void) | null
+  readonly priorQuarantine?: (run: Run) => readonly V9PriorQuarantine[]; readonly browserDiscovery?: boolean
 }
 
 const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
@@ -156,15 +149,9 @@ function buildSameActorStateTransitionScript(params: {
 }
 
 export function compileV9TraceScript(params: {
-  draft: CompiledReplayDraft
-  matched: { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string }
-  vulnClass: string
-  compileExchanges: RecordedRequestExchange[]
-  readbackExchangeId?: string
-  allowedPersonas: string[]
-  personaMetadata: readonly PersonaMetadataInput[]
-  /** Grant persona -> broker `originAllowlist`; when set, no request is ever bound to a persona its origin does not admit. */
-  personaOriginScopes?: V9PersonaOriginScopes
+  draft: CompiledReplayDraft; matched: { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string }
+  vulnClass: string; compileExchanges: RecordedRequestExchange[]; readbackExchangeId?: string; allowedPersonas: string[]
+  personaMetadata: readonly PersonaMetadataInput[]; personaOriginScopes?: V9PersonaOriginScopes
 }): { script?: string; reason?: string; warnings?: string[] } {
   const { draft, matched, vulnClass, readbackExchangeId, personaMetadata, personaOriginScopes: scopes } = params
   const termOrigin = draft.terminal.origin, admitsTerm = (p?: string): p is string => isNamedPersona(p) && v9PersonaAdmitsOrigin(scopes, p, termOrigin)
@@ -284,7 +271,11 @@ const effectiveDurationMs = (run: Run, fallbackMaxMs: number): number => { const
 const computeV9MaxTurnsPerBranch = (run: Run): number => { const raw = Number((run as { config?: { workerMaxTurns?: number } }).config?.workerMaxTurns ?? run.workerMaxTurns); return Math.max(18, Math.min(28, Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 24)) }
 /** Reserve a 15s graceful shutdown margin when run duration >= 30s so Option 7 completes before external stop timers fire. */
 export const computeV9DeadlineMs = (startedAt: number, maxDurationMs: number): number => { const effective = Number.isFinite(maxDurationMs) && maxDurationMs > 0 ? maxDurationMs : 30 * 60_000; return startedAt + (effective >= 30_000 ? Math.max(10_000, effective - 15_000) : effective) }
+const CANONICAL_ROLES: readonly string[] = ['superadmin', 'owner', 'admin', 'billing', 'manager', 'editor', 'member', 'user', 'viewer', 'readonly', 'guest']
+const PUBLIC_TENANT_NAMES: ReadonlySet<string> = new Set(['', 'anon', 'anonymous', 'public', 'unresolved', 'unknown', 'none', 'null'])
+const parseCanonicalRole = (raw?: string): string | undefined => { const toks = (raw ?? '').trim().toLowerCase().split(/[^a-z0-9]+/); return CANONICAL_ROLES.find(r => toks.includes(r)) }
 function checkRunLimit(host: V9LiveSeamHost, runId: string, metrics: V9LiveMetrics, deadlineMs: number): V9TerminationReason | null {
+  if (metrics.terminationReason !== 'completed') return metrics.terminationReason
   if (host.signal.aborted) return (metrics.terminationReason = 'aborted')
   if (Date.now() >= deadlineMs) return (metrics.terminationReason = 'timed_out')
   if (host.storage.checkBudgetExceeded(runId)) return (metrics.terminationReason = 'budget_exhausted')
@@ -349,7 +340,7 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
   }))
   const authPrincipals: GridPersonaPrincipal[] = [...personas.values()].map(p => {
     const cls = classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef })
-    return { id: p.handle, tenantId: p.tenantRef?.trim() || cls.tenants[0] || 'unresolved', role: p.roleLabel?.trim() || p.privilege || 'member', privilegeTier: mapPrivilegeTier(p, cls.elevated, cls.multiTenant), authState: cls.revokedStale ? 'revoked' : 'active', multiTenant: cls.multiTenant, ...v9PersonaOriginScope(p) }
+    return { id: p.handle, tenantId: p.tenantRef?.trim() || cls.tenants[0] || 'unresolved', role: p.privilege || parseCanonicalRole(p.handle) || p.roleLabel?.trim() || 'member', privilegeTier: mapPrivilegeTier(p, cls.elevated, cls.multiTenant), authState: cls.revokedStale ? 'revoked' : 'active', multiTenant: cls.multiTenant, ...v9PersonaOriginScope(p) }
   })
   const hasAnon = authPrincipals.some(p => { const id = p.id.toLowerCase(); return id === 'anon' || id === 'anonymous' })
   const principals: GridPrincipal[] = hasAnon ? authPrincipals : [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }, ...authPrincipals]
@@ -583,12 +574,15 @@ export function createV9KernelVerifier(
   const verifier: Option7Verifier & VerifyChainPreflightSink = async request => {
     const { draft, asset, invariant } = request
     const hints = (request as { readonly oracleHints?: VerifyChainOracleHints }).oracleHints
+    const isDirectTenancy = hints?.oracle === 'tenancy_canary' || hints?.oracle === 'intra_tenant_rbac_bfla'
     const actorHandle = draft.hops[draft.hops.length - 1]?.personaId
     const actorMeta = personaMetadata.find(p => p.handle === actorHandle)
     const isMultiTenant = actorMeta ? classifyPersonaMetadata(actorMeta).multiTenant : false
     let vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant, personaMetadata)
-    const matched = matchHostExchangeIds(draft, recordedExchanges, vulnClass, { victimSetup: isVictimSetupDraft(draft) })
-    if (vulnClass === 'temporal_revocation' && !matched.revocationExchangeId) vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
+    const matched = isDirectTenancy && hints?.terminalExchangeId
+      ? { exchangeIds: [hints.terminalExchangeId], terminalExchangeId: hints.terminalExchangeId }
+      : matchHostExchangeIds(draft, recordedExchanges, vulnClass, { victimSetup: isVictimSetupDraft(draft) })
+    if (vulnClass === 'temporal_revocation' && !('revocationExchangeId' in matched && matched.revocationExchangeId)) vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
     let scriptReason: string | undefined, kernelRan = false, gap: V9VerifyGap = 'v9_kernel_rejected', scopeWarnings: string[] = [], kernelVerdict: { reason?: string | null; rejectedBy?: string | null } = {}, oracleId: LiveTenancyOracleId | undefined
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
@@ -604,16 +598,16 @@ export function createV9KernelVerifier(
       const out = evaluateLiveTenancyOrRbac({ oracle: targetOracle, ...(hints?.mode ? { mode: hints.mode } : {}), recordedExchanges, personas: grant.personas ?? new Map(), terminalExchangeId: effectiveTermId, ...(hints?.ownerExchangeId ? { ownerExchangeId: hints.ownerExchangeId } : {}), ...(hints?.controlExchangeId ? { controlExchangeId: hints.controlExchangeId } : {}), ...(opts?.hostMintLedger ? { hostMintLedger: opts.hostMintLedger } : {}), ...(opts?.hostRolePremises ? { hostRolePremises: opts.hostRolePremises } : {}) })
       oracleId = out.oracleId; kernelRan = true; vulnClass = out.vulnClass
       if (out.confirmed && out.receiptRow) {
-        const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: out.vulnClass, reason: out.reason, script: `// kernel oracle: ${out.oracleId} (${out.operationKey ?? draft.terminal.path})`, receiptRow: out.receiptRow, exchangeIds: out.exchangeIds.length > 0 ? [...out.exchangeIds] : matched.exchangeIds, secrets, coverage, terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === effectiveTermId)?.requestHeaders })
+        const probeEx = recordedExchanges.find(x => x.exchangeId === effectiveTermId)
+        const persistDraft: CompiledReplayDraft = draft.replaySpec ? draft : { ...draft, replaySpec: buildMinimalTenancyReplaySpec({ origin: probeEx?.origin ?? draft.terminal.origin, method: probeEx?.method ?? draft.terminal.method, pathAndQuery: probeEx?.pathAndQuery ?? draft.terminal.path, persona: probeEx?.persona ?? draft.hops[draft.hops.length - 1]?.personaId, headers: probeEx?.requestHeaders, body: probeEx?.requestJson ?? probeEx?.requestBody, oracle: out.oracleId, reason: out.reason }) }
+        const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft: persistDraft, vulnClass: out.vulnClass, reason: out.reason, script: `// kernel oracle: ${out.oracleId} (${out.operationKey ?? draft.terminal.path})`, receiptRow: out.receiptRow, exchangeIds: out.exchangeIds.length > 0 ? [...out.exchangeIds] : matched.exchangeIds, secrets, coverage, terminalSentHeaders: probeEx?.requestHeaders })
         metrics.confirmedPersisted += 1; scriptReason = out.reason
         return finish(true, out.reason, { findingId, ...out.evidence })
       }
       scriptReason = out.reason; gap = 'v9_kernel_rejected'; kernelVerdict = { reason: out.rejectedBy ?? 'oracle_rejected', rejectedBy: out.oracleId }
       return null
     }
-    if (hints?.oracle === 'tenancy_canary' || hints?.oracle === 'intra_tenant_rbac_bfla') {
-      return runTenancyOracle(hints.oracle) ?? finish(false, scriptReason ?? 'no confirmed receipt')
-    }
+    if (isDirectTenancy && hints?.oracle) return runTenancyOracle(hints.oracle) ?? finish(false, scriptReason ?? 'no confirmed receipt')
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
       const termAllowedPersonas = allowedPersonas.filter(h => v9PersonaAdmitsOrigin(personaOriginScopes, h, draft.terminal.origin))
       const derivedRaw = buildDerivedCryptoVerifyScript({ draft, recordedExchanges, matchedExchangeIds: matched.exchangeIds, controlExchangeId: matched.controlExchangeId, vulnClass, allowedPersonas: termAllowedPersonas })
@@ -679,7 +673,7 @@ export function assertV9ModelConfigured(storage: Pick<Store, 'event'>, run: Pick
 }
 
 /** Build the complete live Option 7 v9 execution seam for an authorized `Execution` run (throws `V9_MODEL_REQUIRED` without a model). */
-export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7ExecutionSeam {
+export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7ExecutionSeam & { readonly onMatrixConfirmed?: Option7EngineDeps['onMatrixConfirmed']; readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly sdlOperations?: readonly GraphqlSdlOperation[] } {
   const startedAt = Date.now(), maxDurationMs = effectiveDurationMs(run, host.maxDurationMs), deadlineMs = computeV9DeadlineMs(startedAt, maxDurationMs)
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt, terminationReason: 'completed' }
   assertV9ModelConfigured(host.storage, run, host.profiles)
@@ -717,9 +711,20 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   })
   const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
-  const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId)
-  const v9OracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab') })
-  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage)
+  const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostMintLedger = seedHostMintLedgerFromGrant(grant.personas), hostRolePremises: IntraTenantRolePremise[] = []
+  let policyLeads: readonly MissingRoleGuardLead[] = [], sdlOperations: readonly GraphqlSdlOperation[] = []
+  if (v9RepoDir && !host.signal.aborted) {
+    try { const pm = extractPolicyModel({ repoRoot: v9RepoDir }); policyLeads = pm.missingGuardLeads; for (const rp of pm.rolePremises) hostRolePremises.push({ kind: 'whitebox_guard', hostVerified: true, operationKey: rp.operationHint, file: rp.file, line: rp.line, symbol: rp.resource, guardPattern: rp.evidenceSummary, requiredRole: rp.requiredRoles[0] ?? 'owner', scope: rp.kind === 'whitebox_guard_premise' ? 'target' : 'sibling' }) } catch { /* advisory */ }
+    try { sdlOperations = collectDataAccessObligations(v9RepoDir, { adapters: [], signal: host.signal }).sdlOperations } catch { /* advisory */ }
+  }
+  const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab') })
+  const v9OracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) => {
+    const res = await baseOracleHandlers.mintCanary!(args), firstNamed = [...(grant.personas?.values() ?? [])].find(p => !PUBLIC_TENANT_NAMES.has((p.tenantRef ?? '').trim().toLowerCase()))
+    if (res.token && firstNamed) hostMintLedger.push({ canary: res.token, ownerPersona: firstNamed.handle, ownerTenant: (firstNamed.tenantRef ?? '').trim().toLowerCase(), purpose: args.purpose === 'victim_seed' ? 'victim_seed' : 'attacker_mutation' })
+    return res
+  } } : baseOracleHandlers
+  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises }), runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
+  const onMatrixConfirmed = (outcome: MatrixTenancyCorroborationOutcome) => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) metrics.confirmedPersisted += 1; return p }
   const v9Verifier = Object.assign(serializeVerifierByOrigin(rawVerifier, {
     signal: host.signal,
     onQueued: ({ origins, waitedMs }) => { try { host.storage.event(run.id, 'v9.verify.origin_queued', `v9 verify_chain waited ${waitedMs}ms for an in-flight verify on ${origins.join(', ')}`, { assignmentId: assignment.id, origins: [...origins], waitedMs }) } catch { /* ignore if closed */ } },
@@ -772,17 +777,14 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   }
   return {
     storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport, ...(v9WebSocketTransport ? { v9WebSocketTransport } : {}), v9Verifier, v9CorroboratedVerifier, v9OracleHandlers, v9RepoDir, routes, allowedOrigins: approvedOrigins,
-    hasReasoningPool: specialistPool.hasDedicatedReasoning, personaLedger, wireCatalog,
-    // Late-bound white-box (Trivy + catalog) SCA results: `maybeRunV9Option7Engine` injects them after `runWhiteBoxPipeline`.
+    hasReasoningPool: specialistPool.hasDedicatedReasoning, personaLedger, wireCatalog, onMatrixConfirmed,
+    ...(policyLeads.length > 0 ? { policyLeads } : {}), ...(sdlOperations.length > 0 ? { sdlOperations } : {}), ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
     v9SetPrecomputedScaResults: v9CorroboratedVerifier.setPrecomputedScaResults,
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
-    // Read-only `repo_bash` worker pool (closed by `maybeRunV9Option7Engine` AND adopted by the run's fx `RunScope` for LIFO teardown) + opt-in browser discovery.
     ...buildV9LiveRepoBashAndBrowserSeam({ backend: host.backend, repoDir: v9RepoDir, runId: run.id, signal: host.signal, scope: liveRunScope(run.id, host.signal), allowedOrigins: approvedOrigins, ...(host.browserDiscovery !== undefined ? { browserDiscovery: host.browserDiscovery } : {}),
       hostBreaker: { breaker, hooks: hostBreakerHooks(egress) }, onError: message => { try { host.storage.event(run.id, 'v9.repo_bash.error', message, { assignmentId: assignment.id }) } catch { /* ignore if closed */ } } }),
     deadlineMs, ...(edgeProtectedOrigins.length > 0 ? { edgeProtectedOrigins } : {}),
     shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact, getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
-    // Durable per-turn transcript in the worker's `agent-sessions/<sessionId>.sqlite` (opened/closed by `maybeRunV9Option7Engine`)
-    // plus a live `turnsUsed` tick so the Workflow UI never shows "N turns ran, but no durable transcript was recorded".
     transcript: { directory: host.storage.directory, sessionId: assignment.sessionId, secrets },
     onTurn: record => { try { host.storage.updateWorker(assignment.id, { turnsUsed: record.turnsExecuted }) } catch { /* ignore if closed */ } },
     onComplete: result => finalizeRun(result), onError: err => finalizeRun(null, err instanceof Error ? err.message : String(err)),

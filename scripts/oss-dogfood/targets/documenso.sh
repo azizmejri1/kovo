@@ -225,7 +225,7 @@ _ds_seed_tenant() {
   local pwfile jar code verified canary team_id cookie object_created=false joined_via="" invited=false
   [[ "$role" == owner || "$role" == member ]] || { oss_say "documenso: $handle invalid role"; return 1; }
   [[ -n "$email" ]] || email="${handle}-$(oss_rand_hex 4)@${org}.example.com"
-  canary="kovo-canary-${handle}-$(oss_rand_hex 6)"
+  canary="kovo_tc_$(oss_rand_hex 16)"
   pwfile="$OSS_PERSONA_DIR/.${handle}.pw"; jar="$OSS_PERSONA_DIR/.${handle}.jar"
   ( umask 077; printf 'Kv1!%sZq' "$(oss_rand_hex 12)" > "$pwfile" )
   code="$(OSS_NAME="$handle" OSS_EMAIL="$email" OSS_PW="$(<"$pwfile")" \

@@ -249,10 +249,18 @@ export function pathAndQueryOf(path: string, query?: Record<string, string>): st
 
 /** Declarative spec steps never embed a literal Authorization (schema invariant): the anon sentinel lives only in the `kovo_verify` snippet. */
 function stepRequestOf(request: { origin: string; method: string; pathAndQuery: string; headers: Record<string, string>; body: unknown; personaId?: string }): ReplayStepDraft['request'] {
-  request = { ...request, headers: Object.fromEntries(Object.entries(request.headers).filter(([n, v]) => !isSyntheticSentinelAuthorizationHeader(n, v))) }
+  const safeHdrs: Record<string, string> = {}
+  for (const [n, v] of Object.entries(request.headers)) {
+    const key = n.trim().slice(0, 64)
+    if (!key || isSyntheticSentinelAuthorizationHeader(key, v)) continue
+    safeHdrs[key] = String(v).slice(0, 1024)
+  }
+  const rawPq = request.pathAndQuery.startsWith('/') && !request.pathAndQuery.startsWith('//')
+    ? request.pathAndQuery : `/${request.pathAndQuery.replace(/^\/+/, '')}`
+  const pathAndQuery = (rawPq.length <= 4096 ? rawPq : rawPq.slice(0, 4096)) || '/'
   return {
-    origin: request.origin, method: request.method as ReplayStepDraft['request']['method'], pathAndQuery: request.pathAndQuery,
-    ...(Object.keys(request.headers).length > 0 ? { headers: request.headers } : {}),
+    origin: request.origin, method: request.method as ReplayStepDraft['request']['method'], pathAndQuery,
+    ...(Object.keys(safeHdrs).length > 0 ? { headers: safeHdrs } : {}),
     ...(request.personaId !== undefined ? { persona: request.personaId } : {}),
     ...(request.body !== undefined ? (typeof request.body === 'string' ? { textBody: clampText(request.body, 32_768) } : { jsonBody: request.body }) : {}),
     followRedirects: false,
@@ -263,10 +271,11 @@ function hopStepOf(hop: EmitHopModel, hopCtx: { index: number; total: number; ti
   const isTerminalStep = hop.hopId === `hop_${hopCtx.index + 1}`, shortPath = clampText(hop.exchange.path, 160)
   const description = isTerminalStep ? `Terminal probe (${hopCtx.tier}): ${hop.exchange.method} ${shortPath} on resource family ${hopCtx.family}.`
     : `${hopCtx.ownerSetup ? 'Owner setup (victim provisioning, as owner persona) ' : 'Causal '}hop ${hopCtx.index + 1}/${hopCtx.total}: ${hop.exchange.method} ${shortPath} (observed ${hop.exchange.status}; consumed ${hop.consumed.length} sealed capability binding(s); minted ${hop.mintedHandles.length}).`
+  const extracts = hop.request.extracts.slice(0, 8).map(e => ({ ...e, selector: e.selector.slice(0, 256) }))
   return {
     id: hop.hopId, role: isTerminalStep ? 'probe' : 'setup', description: clampText(description, 400),
     expectedStatus: hop.exchange.status, request: stepRequestOf(hop.request),
-    ...(hop.request.extracts.length > 0 ? { extract: hop.request.extracts } : {}),
+    ...(extracts.length > 0 ? { extract: extracts } : {}),
   }
 }
 
@@ -305,6 +314,7 @@ export function buildReplaySpec(params: {
     steps.push(hopStepOf(hops[i]!, { index: i, total: hops.length, tier: terminal.impactTier, family: terminal.resourceFamily, ownerSetup: i < hops.length - 1 && isOwnerSetupHop(hops[i]!.exchange, hops[hops.length - 1]!.exchange.personaId) }))
   }
   if (readbacks.postMutation !== undefined) steps.push(descriptorStepOf('readback_post', 'probe', `Post-mutation readback (${readbacks.postMutation.source})`, readbacks.postMutation, terminal.resourceFamily))
+  if (steps.length > 12) steps.splice(1, steps.length - 12)
   const spec: CompiledReplaySpec = {
     version: 1, kind: 'http_chain', origin: terminal.origin, title, category: 'broken-access-control',
     cwe: mutating ? 'CWE-862' : 'CWE-200', severity: mutating ? 'high' : 'medium',
