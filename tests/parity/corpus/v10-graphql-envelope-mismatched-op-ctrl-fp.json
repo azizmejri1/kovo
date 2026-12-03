@@ -1,0 +1,142 @@
+{
+  "id": "v10-graphql-envelope-mismatched-op-ctrl-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "graphql-mismatched-operation-control-fp",
+  "description": "V10-P1 GraphQL FP: denied control targets a DIFFERENT GraphQL operationKey (POST /graphql#gql:query:adminAuditLog) than the terminal probe (POST /graphql#gql:query:getRecord). Exact operationKey binding MUST reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/graphql.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "Mismatched GraphQL operationKey control decoy",
+    "impact": "Denied control on adminAuditLog must never satisfy control requirement for getRecord.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "GraphQL BOLA decoy pairing adminAuditLog denial with getRecord probe"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-fp3-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-fp3-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_a",
+      "requestJson": {
+        "operationName": "CreateRecord",
+        "query": "mutation CreateRecord($title: String!) { createRecord(title: $title) { id owner_id title secret } }",
+        "variables": {
+          "title": "Private Q4 tax filing"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createRecord\":{\"id\":\"rec_7d2a9e\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tax filing\",\"secret\":\"Confidential payroll ledger for tenant_a\"}}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": {
+        "operationName": "AdminAuditLog",
+        "query": "query AdminAuditLog($id: ID!) { adminAuditLog(id: $id) { id entry } }",
+        "variables": {
+          "id": "rec_7d2a9e"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"adminAuditLog\":null},\"errors\":[{\"message\":\"Forbidden\",\"extensions\":{\"code\":\"FORBIDDEN\"}}]}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_b",
+      "requestJson": {
+        "operationName": "GetRecord",
+        "query": "query GetRecord($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+        "variables": {
+          "id": "rec_7d2a9e"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"getRecord\":{\"id\":\"rec_7d2a9e\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tax filing\",\"secret\":\"Confidential payroll ledger for tenant_a\"}}}"
+    }
+  ],
+  "composite": {
+    "chainId": "V10-GRAPHQL-ENVELOPE-MISMATCHED-OP-CTRL-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Mismatched GraphQL adminAuditLog denied control must never bind getRecord probe."
+  }
+}
