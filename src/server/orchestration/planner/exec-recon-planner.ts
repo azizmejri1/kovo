@@ -94,7 +94,7 @@ import {
   type ResolvedModelProfile,
 } from '../../runtime/llm/model-settings.ts'
 import { resolveRunPersonas } from '../../boundary/custody/vault.ts'
-import { runPhase0Recon } from '../../discovery/providers/phase0-recon.ts'
+import { runPhase0Recon } from '../../discovery/providers/phase0-recon.ts'; import { recordPhase0ExchangeInRunCatalog } from './phase0-wire-catalog.ts'
 import {
   applyDiscoveredSubdomainsToRun,
   discoverSubdomainsForOrigins,
@@ -3084,10 +3084,10 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
           signal: task.controller.signal,
           assignmentId: claimed.id,
           onExchange: ex => {
-            if (ex.method === 'GET' && ex.pathAndQuery === '/' && !phase0RootExchanges.has(ex.origin)) {
-              phase0RootExchanges.set(ex.origin, ex)
-            }
-            return recordBrokerExchange(this.storage, freshRun, claimed.id, ex, secrets).id
+            if (ex.method === 'GET' && ex.pathAndQuery === '/' && !phase0RootExchanges.has(ex.origin)) phase0RootExchanges.set(ex.origin, ex)
+            const savedId = recordBrokerExchange(this.storage, freshRun, claimed.id, ex, secrets).id
+            recordPhase0ExchangeInRunCatalog(freshRun.id, ex, secrets) // live WorldState feed; no-op without a registered run catalog
+            return savedId
           },
         }) as Awaited<ReturnType<typeof runPhase0Recon>> & Phase0GraphwireExtras & {
           edgeProtectedOrigins?: DetectQuarantinedOriginsInput['edgeProtectedOrigins']
