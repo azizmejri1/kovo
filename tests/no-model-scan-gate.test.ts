@@ -295,7 +295,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child, 'exit')
       child.kill('SIGTERM')
-      const timedOut = await Promise.race([exited.then(() => false), delay(3_000).then(() => true)])
+      const timedOut = await Promise.race([exited.then(() => false), delay(3_000, undefined, { ref: false }).then(() => true)])
       if (timedOut && child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL')
         await once(child, 'exit')
@@ -354,6 +354,23 @@ async function setAppearance(page: Page, mode: 'light' | 'dark'): Promise<void> 
   }, mode)
 }
 
+/**
+ * Wait until the page has loaded, its webfonts have settled and `target` (the control the test
+ * interacts with next) is visible and hydrated (React props attached). This replaces
+ * `waitUntil: 'networkidle'` (a fixed ≥500ms idle window per navigation) with the readiness the
+ * test actually needs; every assertion after it still waits on its own concrete element.
+ */
+async function waitInteractive(page: Page, target: Locator): Promise<void> {
+  await target.waitFor({ state: 'visible', timeout: 15_000 })
+  await page.waitForLoadState('load')
+  await page.evaluate(() => document.fonts?.ready)
+  const deadline = Date.now() + 15_000
+  while (!(await target.evaluate(el => Object.keys(el).some(k => k.startsWith('__reactProps$'))).catch(() => false))) {
+    if (Date.now() > deadline) throw new Error('target control never hydrated')
+    await delay(25)
+  }
+}
+
 async function assertNoOverflow(locator: Locator, label: string): Promise<void> {
   const m = await locator.evaluate(el => ({
     scrollWidth: el.scrollWidth,
@@ -399,9 +416,14 @@ describe('NO-MODEL-SCAN-UX (a): Playwright New Run + consent gate', { timeout: 1
       return
     }
     ensureBuilt()
-    modelServer = await startMockModelProvider(MODEL_KEY)
-    kovo = await startKovoServer()
-    browser = await pwEnv.pw.chromium.launch({ headless: true, executablePath: pwEnv.executablePath, args: ['--no-sandbox'] })
+    // Chromium boots while the mock provider and serve.ts come up.
+    const launching = pwEnv.pw.chromium.launch({ headless: true, executablePath: pwEnv.executablePath, args: ['--no-sandbox'] })
+    try {
+      modelServer = await startMockModelProvider(MODEL_KEY)
+      kovo = await startKovoServer()
+    } finally {
+      browser = await launching
+    }
     context = await browser.newContext({ viewport: { width: 1280, height: 720 } })
     page = await context.newPage()
     page.on('pageerror', err => { pageErrors.push(err instanceof Error ? err.message : String(err)) })
@@ -444,7 +466,8 @@ describe('NO-MODEL-SCAN-UX (a): Playwright New Run + consent gate', { timeout: 1
 
     for (const vp of viewports) {
       await page.setViewportSize({ width: vp.width, height: vp.height })
-      await page.goto(`${kovo.origin}/projects/${projectId}`, { waitUntil: 'networkidle' })
+      await page.goto(`${kovo.origin}/projects/${projectId}`, { waitUntil: 'domcontentloaded' })
+      await waitInteractive(page, page.getByRole('button', { name: 'New run', exact: true }))
       await page.getByRole('button', { name: 'New run', exact: true }).click()
       const dialog = page.getByRole('dialog')
       await dialog.waitFor({ state: 'visible', timeout: 10_000 })
@@ -488,7 +511,8 @@ describe('NO-MODEL-SCAN-UX (a): Playwright New Run + consent gate', { timeout: 1
 
     // Quick-add flow at 1280x720: customize the run form, add a model in place, form state survives.
     await page.setViewportSize({ width: 1280, height: 720 })
-    await page.goto(`${kovo.origin}/projects/${projectId}`, { waitUntil: 'networkidle' })
+    await page.goto(`${kovo.origin}/projects/${projectId}`, { waitUntil: 'domcontentloaded' })
+    await waitInteractive(page, page.getByRole('button', { name: 'New run', exact: true }))
     await page.getByRole('button', { name: 'New run', exact: true }).click()
     const runDialog = page.locator('[data-slot="new-run-form"]')
     await runDialog.waitFor({ state: 'visible', timeout: 10_000 })
@@ -559,9 +583,10 @@ describe('NO-MODEL-SCAN-UX (a): Playwright New Run + consent gate', { timeout: 1
 
     for (const vp of [{ width: 1280, height: 720 }, { width: 1440, height: 900 }]) {
       await page.setViewportSize(vp)
-      await page.reload({ waitUntil: 'networkidle' })
+      await page.reload({ waitUntil: 'domcontentloaded' })
       await page.getByRole('heading', { name: 'Review scope', level: 1 }).waitFor({ state: 'visible', timeout: 15_000 })
       const approve = page.getByTestId('consent-approve')
+      await waitInteractive(page, page.getByTestId('consent-sticky-bar').getByRole('button', { name: 'Configure a model', exact: true }))
       await page.getByTestId('model-required-callout').waitFor({ state: 'visible', timeout: 10_000 })
       assert.equal(await approve.isDisabled(), true, `Approve & start must be disabled without a model at ${vp.width}x${vp.height}`)
       assert.equal(await approve.getAttribute('aria-disabled'), 'true')

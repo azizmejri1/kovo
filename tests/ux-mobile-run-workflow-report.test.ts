@@ -128,7 +128,7 @@ async function startKovo(): Promise<Kovo> {
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child, 'exit')
       child.kill('SIGTERM')
-      if (await Promise.race([exited.then(() => false), delay(3_000).then(() => true)]) && child.exitCode === null) {
+      if (await Promise.race([exited.then(() => false), delay(3_000, undefined, { ref: false }).then(() => true)]) && child.exitCode === null) {
         child.kill('SIGKILL')
         await once(child, 'exit')
       }
@@ -260,7 +260,8 @@ async function overflowOffenders(page: Page): Promise<string[]> {
   })
 }
 
-describe('UX-B run shell geometry + hydration (Playwright, America/Los_Angeles)', () => {
+// Each combo opens its own browser contexts against the read-only seeded run, so the combos run concurrently.
+describe('UX-B run shell geometry + hydration (Playwright, America/Los_Angeles)', { concurrency: true }, () => {
   let skip: string | null = null
   let kovo: Kovo | undefined
   let browser: Browser | undefined
@@ -271,8 +272,13 @@ describe('UX-B run shell geometry + hydration (Playwright, America/Los_Angeles)'
     const env = await loadPlaywright()
     if (!env) { skip = 'Playwright or Chromium unavailable'; return }
     ensureBuilt()
-    kovo = await startKovo()
-    browser = await env.pw.chromium.launch({ headless: true, executablePath: env.executablePath, args: ['--no-sandbox'] })
+    // Chromium boots while serve.ts comes up.
+    const launching = env.pw.chromium.launch({ headless: true, executablePath: env.executablePath, args: ['--no-sandbox'] })
+    try {
+      kovo = await startKovo()
+    } finally {
+      browser = await launching
+    }
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } })
     const page = await ctx.newPage()
     await page.goto(`${kovo.origin}/?bootstrap=${encodeURIComponent(kovo.bootstrapSecret)}`, { waitUntil: 'load' })

@@ -169,7 +169,7 @@ async function startKovo(dataDir: string, extraEnv: Record<string, string>): Pro
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child, 'exit')
       child.kill('SIGTERM')
-      if (await Promise.race([exited.then(() => false), delay(3_000).then(() => true)])) {
+      if (await Promise.race([exited.then(() => false), delay(3_000, undefined, { ref: false }).then(() => true)])) {
         child.kill('SIGKILL')
         await once(child, 'exit')
       }
@@ -352,43 +352,73 @@ function defineSuite(): void {
       await settle(page)
     }
 
-    it('idle Connect GitHub card: geometry at 1280×720 and 1440×900, light and dark', async t => {
-      if (skipReason) return t.skip(skipReason)
-      const combos = [VP_1280, VP_1440].flatMap(vp => (['light', 'dark'] as const).map(theme => ({ vp, theme })))
-      await Promise.all(combos.map(({ vp, theme }) => withPage(onboarding!, vp, theme, async page => {
-        const ctx = `${vp.label}/${theme}`
-        await openOnboarding(page)
-        const card = page.locator('[data-slot=create-project-github]')
-        assert.equal(await card.getAttribute('data-state'), 'idle', ctx)
-        assert.equal(await card.getByRole('link', { name: /Connect in Settings/ }).count(), 0, `${ctx}: no detour CTA`)
-        await assertInViewport(page, '[data-slot=github-inline-connect-cta]', vp, ctx)
-        await assertInViewport(page, 'main form button[type=submit]', vp, `${ctx} Create project`)
-        await card.getByRole('button', { name: 'or use a Personal Access Token' }).click()
-        await card.getByLabel('GitHub personal access token').waitFor()
-        assert.deepEqual(await geometryProblems(page, 'main, main form, [data-slot=create-project-github]'), [], ctx)
-      })))
-    })
+    // These three only read the not-yet-connected onboarding server (an invalid token is never
+    // stored) or use the separate modal server, each in its own browser context, so they run
+    // concurrently. Device Flow approval (which connects the onboarding server) runs after them and
+    // the shared pageErrors check stays last.
+    describe('before Device Flow approval', { concurrency: true }, () => {
+      it('idle Connect GitHub card: geometry at 1280×720 and 1440×900, light and dark', async t => {
+        if (skipReason) return t.skip(skipReason)
+        const combos = [VP_1280, VP_1440].flatMap(vp => (['light', 'dark'] as const).map(theme => ({ vp, theme })))
+        await Promise.all(combos.map(({ vp, theme }) => withPage(onboarding!, vp, theme, async page => {
+          const ctx = `${vp.label}/${theme}`
+          await openOnboarding(page)
+          const card = page.locator('[data-slot=create-project-github]')
+          assert.equal(await card.getAttribute('data-state'), 'idle', ctx)
+          assert.equal(await card.getByRole('link', { name: /Connect in Settings/ }).count(), 0, `${ctx}: no detour CTA`)
+          await assertInViewport(page, '[data-slot=github-inline-connect-cta]', vp, ctx)
+          await assertInViewport(page, 'main form button[type=submit]', vp, `${ctx} Create project`)
+          await card.getByRole('button', { name: 'or use a Personal Access Token' }).click()
+          await card.getByLabel('GitHub personal access token').waitFor()
+          assert.deepEqual(await geometryProblems(page, 'main, main form, [data-slot=create-project-github]'), [], ctx)
+        })))
+      })
 
-    it('invalid token shows an inline error and never submits or clears the form', async t => {
-      if (skipReason) return t.skip(skipReason)
-      await withPage(onboarding!, VP_1280, 'light', async page => {
-        await openOnboarding(page)
-        await page.getByLabel('Project name').fill('Acme Web')
-        await page.getByLabel('Sites').fill('https://app.acme.example')
-        const card = page.locator('[data-slot=create-project-github]')
-        await card.getByRole('button', { name: 'or use a Personal Access Token' }).click()
-        const input = card.getByLabel('GitHub personal access token')
-        assert.equal(await input.getAttribute('type'), 'password')
-        assert.equal(await input.getAttribute('name'), null, 'token field never joins the project FormData')
-        await input.fill(INVALID_TOKEN)
-        await input.press('Enter') // must connect the token, not submit New project
-        await card.getByRole('alert').waitFor({ timeout: 15_000 })
-        assert.match(await card.getByRole('alert').innerText(), /401|Bad credentials/i)
-        assert.equal(new URL(page.url()).pathname, '/', 'still on the New project form')
-        assert.deepEqual(await formValues(page, 'main'), { name: 'Acme Web', sites: 'https://app.acme.example' })
-        assert.equal(await input.inputValue(), INVALID_TOKEN, 'rejected token stays editable')
-        assert.deepEqual(await geometryProblems(page, 'main, main form, [data-slot=create-project-github]'), [])
-        await shot(page, 'kovo-github-onboard-token-error-1280-light')
+      it('invalid token shows an inline error and never submits or clears the form', async t => {
+        if (skipReason) return t.skip(skipReason)
+        await withPage(onboarding!, VP_1280, 'light', async page => {
+          await openOnboarding(page)
+          await page.getByLabel('Project name').fill('Acme Web')
+          await page.getByLabel('Sites').fill('https://app.acme.example')
+          const card = page.locator('[data-slot=create-project-github]')
+          await card.getByRole('button', { name: 'or use a Personal Access Token' }).click()
+          const input = card.getByLabel('GitHub personal access token')
+          assert.equal(await input.getAttribute('type'), 'password')
+          assert.equal(await input.getAttribute('name'), null, 'token field never joins the project FormData')
+          await input.fill(INVALID_TOKEN)
+          await input.press('Enter') // must connect the token, not submit New project
+          await card.getByRole('alert').waitFor({ timeout: 15_000 })
+          assert.match(await card.getByRole('alert').innerText(), /401|Bad credentials/i)
+          assert.equal(new URL(page.url()).pathname, '/', 'still on the New project form')
+          assert.deepEqual(await formValues(page, 'main'), { name: 'Acme Web', sites: 'https://app.acme.example' })
+          assert.equal(await input.inputValue(), INVALID_TOKEN, 'rejected token stays editable')
+          assert.deepEqual(await geometryProblems(page, 'main, main form, [data-slot=create-project-github]'), [])
+          await shot(page, 'kovo-github-onboard-token-error-1280-light')
+        })
+      })
+
+      it('New project modal: read-only token connects inline and unlocks the repo picker', async t => {
+        if (skipReason) return t.skip(skipReason)
+        await withPage(modal!, VP_1280, 'light', async page => {
+          await page.goto(modal!.origin + '/?new=1', { waitUntil: 'domcontentloaded' })
+          const dialog = '[data-slot=dialog-content]'
+          await page.locator(dialog).waitFor({ state: 'visible', timeout: 10_000 })
+          await settle(page)
+          await page.locator(`${dialog} input[name=name]`).fill('Modal Web')
+          await page.locator(`${dialog} textarea[name=seeds]`).fill('https://modal.acme.example')
+          const card = page.locator(`${dialog} [data-slot=create-project-github]`)
+          await card.getByRole('button', { name: 'or use a Personal Access Token' }).click()
+          await card.getByLabel('GitHub personal access token').fill(VALID_TOKEN)
+          assert.deepEqual(await geometryProblems(page, `${dialog}, ${dialog} form, [data-slot=create-project-github]`), [], 'modal token')
+          const submit = await page.getByRole('button', { name: 'Create project', exact: true }).boundingBox()
+          assert.ok(submit && submit.y + submit.height <= VP_1280.height, 'Create project stays above the fold')
+          await card.getByRole('button', { name: 'Connect token' }).click()
+          await page.locator(`${dialog} [data-slot=create-project-github] input[type=search]`).waitFor({ timeout: 15_000 })
+          await page.locator(dialog).getByText('billing-worker', { exact: true }).first().waitFor()
+          assert.ok(await page.locator(dialog).isVisible(), 'modal stays open')
+          assert.deepEqual(await formValues(page, dialog), { name: 'Modal Web', sites: 'https://modal.acme.example' })
+          assert.deepEqual(await geometryProblems(page, `${dialog}, ${dialog} form, [data-slot=create-project-github]`), [], 'modal connected')
+        })
       })
     })
 
@@ -440,30 +470,6 @@ function defineSuite(): void {
         assert.deepEqual(await formValues(page, 'main'), { name: 'Acme Web', sites: 'https://app.acme.example\nhttps://api.acme.example' })
         assert.deepEqual(await geometryProblems(page, 'main, main form, [data-slot=create-project-github]'), [], '1280/light connected')
         await shot(page, 'kovo-github-onboard-connected-1280-light')
-      })
-    })
-
-    it('New project modal: read-only token connects inline and unlocks the repo picker', async t => {
-      if (skipReason) return t.skip(skipReason)
-      await withPage(modal!, VP_1280, 'light', async page => {
-        await page.goto(modal!.origin + '/?new=1', { waitUntil: 'domcontentloaded' })
-        const dialog = '[data-slot=dialog-content]'
-        await page.locator(dialog).waitFor({ state: 'visible', timeout: 10_000 })
-        await settle(page)
-        await page.locator(`${dialog} input[name=name]`).fill('Modal Web')
-        await page.locator(`${dialog} textarea[name=seeds]`).fill('https://modal.acme.example')
-        const card = page.locator(`${dialog} [data-slot=create-project-github]`)
-        await card.getByRole('button', { name: 'or use a Personal Access Token' }).click()
-        await card.getByLabel('GitHub personal access token').fill(VALID_TOKEN)
-        assert.deepEqual(await geometryProblems(page, `${dialog}, ${dialog} form, [data-slot=create-project-github]`), [], 'modal token')
-        const submit = await page.getByRole('button', { name: 'Create project', exact: true }).boundingBox()
-        assert.ok(submit && submit.y + submit.height <= VP_1280.height, 'Create project stays above the fold')
-        await card.getByRole('button', { name: 'Connect token' }).click()
-        await page.locator(`${dialog} [data-slot=create-project-github] input[type=search]`).waitFor({ timeout: 15_000 })
-        await page.locator(dialog).getByText('billing-worker', { exact: true }).first().waitFor()
-        assert.ok(await page.locator(dialog).isVisible(), 'modal stays open')
-        assert.deepEqual(await formValues(page, dialog), { name: 'Modal Web', sites: 'https://modal.acme.example' })
-        assert.deepEqual(await geometryProblems(page, `${dialog}, ${dialog} form, [data-slot=create-project-github]`), [], 'modal connected')
       })
     })
 
