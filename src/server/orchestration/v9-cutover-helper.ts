@@ -19,7 +19,6 @@ import { pythonDjangoSqlaAdapter } from '../discovery/audit/orm-adapters/python-
 import { tsPrismaTypeormAdapter } from '../discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
 import { extractPolicyModel, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { classifyPersonaMetadata } from '../persona-privilege.ts'
-import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import type { NamedSecret } from '../redact.ts'
 import { cloneWorkerPersona } from '../session-isolation.ts'
 import type { Run, Store } from '../store.ts'
@@ -29,9 +28,10 @@ import { stripNamedSecrets } from '../v9/corroborated-verify-helpers.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker } from '../v9/host-timeout-breaker.ts'
 import {
   buildV9LiveSeam, confirmMatrixSweepAnomalies, executeMatrixSweep, extractRouteHintsFromObligationFile,
-  formatMatrixSweepSummary, isV10MatrixSweepEnabled, maybeRunV9Option7Engine, resolveMatrixSweepActors,
+  formatMatrixSweepSummary, isV10MatrixSweepEnabled, maybeRunV9Option7Engine,
   type MatrixSweepConfirmResult, type MatrixSweepResult, type MatrixSweepTransport, type V9CoverageRecorder, type V9LiveSeamHost,
 } from '../v9/index.ts'
+import { seedAuthenticatedBaselines } from '../v9/matrix-sweep-confirm.ts'
 import { bootstrapV9Routes, buildV9Grant, computeV9DeadlineMs, resolveV9RepoDir, toBrokerRequest } from '../v9/live-adapters.ts'
 import { createV9CoverageLedger, markV9InvestigationPhase, recordV9OriginCoverage, seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9PersonaOriginScope, type V9PriorQuarantine } from '../v9/live-seam-helpers.ts'
 import { buildWorkspaceAuditMatrix } from '../v9/multirepo-layout.ts'
@@ -54,7 +54,6 @@ export interface MatrixNoLlmRunSummary {
 
 const NOLLM_ORM_ADAPTERS = [tsPrismaTypeormAdapter, pythonDjangoSqlaAdapter, ...POLYGLOT_ORM_ADAPTERS]
 const NOLLM_MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-const NOLLM_LIST_SEG_RE = /(?:^|[._/-])(?:list|all|index|get|me|viewer)$/i
 
 /** Host coverage sink for v9: taxonomy category -> OWASP cell, scope-gated, written through the authoritative `upsertCoverageEntry`. */
 export function createV9CoverageRecorder(storage: Store, permitted: (run: Run, origin: string) => boolean): V9CoverageRecorder {
@@ -154,23 +153,6 @@ function enrichNoLlmStaticRoutes(baseRoutes: GridRoute[], repoDir: string | null
   return out
 }
 
-async function seedNoLlmAuthenticatedBaselines(transport: MatrixSweepTransport, routes: readonly GridRoute[], principals: readonly GridPrincipal[], primaryOrigin: string, wireCatalog: WireTemplateCatalog, personaLedger: PersonaObjectLedger, signal: AbortSignal): Promise<void> {
-  const { victimOwner } = resolveMatrixSweepActors(principals)
-  if (!victimOwner) return
-  const readRoutes = routes.filter(r => r.origin.toLowerCase() === primaryOrigin.toLowerCase() && r.method.toUpperCase() === 'GET' && !r.pathTemplate.includes(':') && !r.pathTemplate.includes('*') && (r.pathTemplate !== '/' || routes.length === 1) && (!r.pathTemplate.startsWith('/trpc/') || NOLLM_LIST_SEG_RE.test(r.pathTemplate))).slice(0, 12)
-  for (const r of readRoutes) {
-    if (signal.aborted) break
-    try {
-      const res = await transport({ origin: r.origin, method: 'GET', path: r.pathTemplate, headers: { accept: 'application/json' }, principalId: victimOwner.id })
-      if (res.status < 200 || res.status >= 300) continue
-      const decoded = decodeProtocolResponse(decodeProtocolRequest({ origin: r.origin, method: 'GET', path: r.pathTemplate }), { status: res.status, ...(res.headers ? { headers: res.headers } : {}), ...(res.bodyText ? { body: res.bodyText } : {}) })
-      if (decoded.outcome !== 'ok') continue
-      personaLedger.ingestLiveResponse({ origin: r.origin, method: 'GET', path: r.pathTemplate, status: res.status, ownerPersona: victimOwner.id, ...(res.bodyText ? { bodyText: res.bodyText } : {}) })
-      wireCatalog.record({ origin: r.origin, method: 'GET', path: r.pathTemplate, requestHeaders: { accept: 'application/json' }, responseStatus: res.status, ...(res.headers ? { responseHeaders: res.headers } : {}), ...(res.bodyText ? { responseBody: res.bodyText } : {}), personaLabel: victimOwner.id })
-    } catch { /* best-effort baseline */ }
-  }
-}
-
 function closeMatrixNoLlmRun(host: V9LiveSeamHost, run: Run, assignmentId: string, wireCatalog: WireTemplateCatalog, breaker: HostTimeoutBreaker, secrets: readonly NamedSecret[], disposeClones: () => void, releaseLiveClaim: (() => void) | null, confirmedPersisted: number, probesSent: number): void {
   releaseV9RunWorldState(run.id, wireCatalog)
   try { disposeClones() } catch { /* ignore */ }
@@ -219,8 +201,8 @@ export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env
     }
     const routes = enrichNoLlmStaticRoutes(bootstrapV9Routes(host.storage, run), repoDir, primaryOrigin, obligations, sdlOperations)
     if (primaryOrigin && approvedOrigins.length > 0 && !host.signal.aborted) {
-      await seedNoLlmAuthenticatedBaselines(brokerTransport, routes, principals, primaryOrigin, wireCatalog, personaLedger, host.signal)
-      sweep = await executeMatrixSweep({ enabled: true, allowedOrigins: approvedOrigins, routes, principals, transport: brokerTransport, wireCatalog, personaLedger, obligations, hostBreaker: breaker, signal: host.signal, shouldStop, env })
+      await seedAuthenticatedBaselines({ transport: brokerTransport, routes, principals, allowedOrigins: approvedOrigins, wireCatalog, personaLedger, hostBreaker: breaker, signal: host.signal, shouldStop })
+      sweep = await executeMatrixSweep({ enabled: true, allowedOrigins: approvedOrigins, routes, principals, transport: brokerTransport, wireCatalog, personaLedger, obligations, policyLeads, hostBreaker: breaker, signal: host.signal, shouldStop, env })
       confirm = await confirmMatrixSweepAnomalies({
         anomalies: sweep.anomalies ?? [], leadsProduced: sweep.leadsProduced, transport: brokerTransport, principals, allowedOrigins: approvedOrigins, routes, wireCatalog, personaLedger, obligations, policyLeads, sdlOperations, runtimeServerActions, repoDir, hostBreaker: breaker, signal: host.signal, shouldStop,
         onConfirmed: outcome => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) confirmedPersisted += 1; return p },

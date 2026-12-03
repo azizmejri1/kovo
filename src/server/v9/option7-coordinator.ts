@@ -3,11 +3,12 @@ import { createHash } from 'node:crypto'
 import { countNextActionsByOrigin, normalizeEdgeProtectedOrigins, rankWave2Candidates } from './wave2-priority.ts'
 import { triageCrownJewelAssets, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
-import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
+import { buildBrowserDiscoverySessionOptions, createProxyWiredBrowserSession, type BrowserAuthCookie, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { computeBudgetGovernedTurnCap, isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
-import type { DataAccessObligation } from '../discovery/audit/data-access-obligations.ts'
-import { executeMatrixSweep, formatMatrixSweepSummary, isV10MatrixSweepEnabled, type MatrixSweepResult } from './matrix-sweep.ts'
-import { confirmMatrixSweepAnomalies } from './matrix-sweep-confirm.ts'
+import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
+import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import { isV10MatrixSweepEnabled, type MatrixSweepResult } from './matrix-sweep.ts'
+import { resolveMatrixSweepActors, runOption7MatrixSweepPipeline } from './matrix-sweep-confirm.ts'
 import { renderOriginRouteDirectory, type LeadMarketSnapshot } from './lead-market.ts'
 import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import { executeLeadMarketSweep } from './specialist-auditors.ts'
@@ -28,7 +29,7 @@ import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBu
 import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices } from './source-tools.ts'
-import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallBudgetBlocked, MAX_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress, renderSourceCapNudge, setSourceCallBudgetLimit, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET, type SourceCallBudgetState } from './source-call-budgets.ts'
+import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallBudgetBlocked, MAX_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress, renderSourceCapNudge, setSourceCallBudgetLimit, SOURCE_CALL_TOOLS, type SourceCallBudgetState } from './source-call-budgets.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
 import { executeInvestigatorAction, isRunStopError, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
@@ -93,7 +94,10 @@ export interface Option7VerifyRequest { readonly draft: CompiledReplayDraft; rea
 export interface Option7VerifyVerdict { readonly verified: boolean; readonly reason: string; readonly evidence?: Readonly<Record<string, string | number | boolean>> }
 export type Option7Verifier = (request: Option7VerifyRequest) => Promise<Option7VerifyVerdict>
 export interface Option7ModelClient { requestTurn(input: { system: string; messages: readonly ContextMessage[] }): Promise<readonly InvestigatorAction[]> }
-export interface Option7BrowserLaunch { readonly allowedOrigins: readonly string[]; readonly entryUrls: readonly string[]; readonly extraHTTPHeaders?: Readonly<Record<string, string>> }
+export interface Option7BrowserLaunch {
+  readonly allowedOrigins: readonly string[]; readonly entryUrls: readonly string[]; readonly extraHTTPHeaders?: Readonly<Record<string, string>>
+  readonly cookies?: readonly BrowserAuthCookie[]; readonly initScript?: string; readonly personaLabel?: string; readonly secrets?: readonly NamedSecret[]
+}
 
 export interface Option7EngineDeps {
   readonly runId: string; readonly routes: readonly GridRoute[]; readonly principals: readonly GridPrincipal[]
@@ -112,7 +116,7 @@ export interface Option7EngineDeps {
   readonly onFact?: (fact: Option7FactRecord) => void; readonly onTurn?: (record: Option7TurnRecord) => void
   readonly deadlineMs?: number; readonly runStartedAtMs?: number; readonly budgetUsd?: number; readonly spentUsd?: () => number; readonly maxTotalTurns?: number
   readonly edgeProtectedOrigins?: readonly string[]; readonly oracleHandlers?: Option7OracleHandlers | null
-  readonly dataAccessObligations?: readonly DataAccessObligation[]; readonly leadMarketEnabled?: boolean; readonly hasReasoningPool?: boolean; readonly requestBudget?: number
+  readonly dataAccessObligations?: readonly DataAccessObligation[]; readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly leadMarketEnabled?: boolean; readonly hasReasoningPool?: boolean; readonly requestBudget?: number
   /** V10-P2 (default-OFF `KOVO_V10_MATRIX_SWEEP`) deterministic path/ID matrix inputs; absent keeps the engine byte-identical. */
   readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null; readonly workflowPlans?: readonly import('./workflow-synthesizer.ts').WorkflowPlan[]; readonly matrixSweepEnabled?: boolean; readonly onMatrixConfirmed?: (outcome: import('../verify/inline/matrix-tenancy-corroborator.ts').MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
   readonly initialWorldState?: string; readonly renderWorldState?: (() => string) | null // live Persona World State, re-read every turn
@@ -151,7 +155,6 @@ export interface Option7RunResult {
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
 const ORACLE_TOOL_NAMES: readonly string[] = ['mint_canary', 'check_canary', 'browser_verify', 'submit_verify_script', 'code_graph']
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source'], REPO_BASH_TOOL_NAMES: readonly string[] = [...WHITEBOX_TOOL_NAMES, 'repo_bash']
-const SOURCE_TOOLS: ReadonlySet<string> = new Set(['read_source', 'grep_source', 'repo_bash'])
 const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
 const WAVE2_MIN_WALL_FRACTION = 0.25, WAVE2_MIN_USD_FRACTION = 0.2, WAVE2_MAX_BRANCHES = 4, WAVE2_MAX_SLICE_TURNS = 20, WAVE2_MAX_ROUNDS = 3
 const WAVE2_MIN_TURNS_PER_BRANCH = 12, WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }, LEAD_MARKET_TURN_RESULT = '{"ok":true,"handledBy":"lead_market"}'
@@ -321,18 +324,11 @@ class Option7Engine implements Option7ToolContext {
     for (const principal of this.deps.principals) this.grid.registerPrincipal(principal)
     const coveredOrigins = new Set<string>()
     for (const route of this.deps.routes) {
-      const origin = route.origin.trim().toLowerCase()
-      coveredOrigins.add(origin)
-      const candidate: GridRoute = {
-        routeKey: route.routeKey, origin, method: route.method, pathTemplate: route.pathTemplate,
-        authSchemes: route.authSchemes, isMutation: route.isMutation, isAuthInfra: route.isAuthInfra, authoritative: route.authoritative,
-      }
-      if (!candidate.isAuthInfra) candidate.isAuthInfra = isAuthInfraRoute(candidate)
+      const origin = route.origin.trim().toLowerCase(); coveredOrigins.add(origin)
+      const candidate: GridRoute = { routeKey: route.routeKey, origin, method: route.method, pathTemplate: route.pathTemplate, authSchemes: route.authSchemes, isMutation: route.isMutation, isAuthInfra: route.isAuthInfra || isAuthInfraRoute(route), authoritative: route.authoritative }
       this.grid.upsertRoute(candidate)
     }
-    for (const origin of this.allowedOrigins) {
-      if (!coveredOrigins.has(origin)) this.grid.upsertRoute({ routeKey: `${origin} GET /`, origin, method: 'GET', pathTemplate: '/', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true })
-    }
+    for (const origin of this.allowedOrigins) if (!coveredOrigins.has(origin)) this.grid.upsertRoute({ routeKey: `${origin} GET /`, origin, method: 'GET', pathTemplate: '/', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true })
   }
 
   private runAuthXRay(): AuthXRayState {
@@ -341,24 +337,11 @@ class Option7Engine implements Option7ToolContext {
       const knownLivePaths = this.deps.routes.map(r => r.pathTemplate)
       const report = this.deps.precomputedAuthXRay ?? analyzeRepoAuthXRay(this.deps.repoDir!, knownLivePaths.length > 0 ? { knownLivePaths } : {})
       const brief = renderAuthXRayBrief(report)
-      for (const f of report.asymmetries.slice(0, 24)) {
-        this.bus.publish({
-          kind: 'auth_asymmetry', assetId: `asset_service_${f.service.toLowerCase()}`, service: f.service,
-          method: f.method, path: f.path, asymmetryKind: f.kind, missingGuards: [f.expectedGuard], severity: f.severity,
-        })
-      }
-      if (report.summary.totalRoutes > 0) {
-        this.emitFact({
-          kind: 'auth', origin: this.allowedOrigins[0] ?? 'http://127.0.0.1',
-          summary: `Auth X-Ray scanned ${report.summary.filesScanned} file(s): ${report.summary.totalRoutes} route(s), ${report.summary.asymmetryCount} asymmetry(ies), ${report.summary.crossServiceEdgeCount} cross-service edge(s).`,
-          data: { filesScanned: report.summary.filesScanned, totalRoutes: report.summary.totalRoutes, asymmetryCount: report.summary.asymmetryCount, crossServiceEdgeCount: report.summary.crossServiceEdgeCount },
-        })
-      }
+      for (const f of report.asymmetries.slice(0, 24)) this.bus.publish({ kind: 'auth_asymmetry', assetId: `asset_service_${f.service.toLowerCase()}`, service: f.service, method: f.method, path: f.path, asymmetryKind: f.kind, missingGuards: [f.expectedGuard], severity: f.severity })
+      if (report.summary.totalRoutes > 0) this.emitFact({ kind: 'auth', origin: this.allowedOrigins[0] ?? 'http://127.0.0.1', summary: `Auth X-Ray scanned ${report.summary.filesScanned} file(s): ${report.summary.totalRoutes} route(s), ${report.summary.asymmetryCount} asymmetry(ies), ${report.summary.crossServiceEdgeCount} cross-service edge(s).`, data: { filesScanned: report.summary.filesScanned, totalRoutes: report.summary.totalRoutes, asymmetryCount: report.summary.asymmetryCount, crossServiceEdgeCount: report.summary.crossServiceEdgeCount } })
       return { report, brief, error: undefined }
     } catch (err) {
-      const error = err instanceof Error ? err.message : String(err)
-      this.notes.push(`auth-xray failed: ${error}`)
-      return { report: null, brief: '', error }
+      const error = err instanceof Error ? err.message : String(err); this.notes.push(`auth-xray failed: ${error}`); return { report: null, brief: '', error }
     }
   }
 
@@ -366,22 +349,20 @@ class Option7Engine implements Option7ToolContext {
     if (this.deps.browser === null || this.deps.browser === undefined) return null
     let session: Awaited<ReturnType<typeof createProxyWiredBrowserSession>> | null = null
     try {
-      session = await createProxyWiredBrowserSession({
-        allowedOrigins: this.deps.browser.allowedOrigins, runId: this.deps.runId,
-        ...(this.deps.browser.extraHTTPHeaders !== undefined ? { extraHTTPHeaders: this.deps.browser.extraHTTPHeaders } : {}),
-      })
-      for (const entryUrl of this.deps.browser.entryUrls) await session.navigate(entryUrl)
+      const b = this.deps.browser
+      session = await createProxyWiredBrowserSession(buildBrowserDiscoverySessionOptions({
+        ...b, runId: this.deps.runId, wireCatalog: this.deps.wireCatalog,
+        fallbackVictimOwnerId: resolveMatrixSweepActors(this.deps.principals).victimOwner?.id ?? null,
+      }))
+      for (const entryUrl of b.entryUrls) await session.navigate(entryUrl)
       const snapshot = session.snapshot()
+      if (snapshot.wireExemplars.length > 0) this.deps.personaLedger?.hydrateFromWireExemplars(snapshot.wireExemplars, b.secrets)
       for (const ep of snapshot.endpoints.slice(0, 64)) {
         this.bus.publish({ kind: 'browser_endpoint', assetId: 'asset_origin_browser', origin: ep.origin, method: ep.method, pathTemplate: ep.pathTemplate, source: 'browser_network' })
       }
       return snapshot
-    } catch (err) {
-      this.notes.push(`browser discovery failed: ${err instanceof Error ? err.message : String(err)}`)
-      return null
-    } finally {
-      await session?.close().catch(err => this.notes.push(`browser close failed: ${err instanceof Error ? err.message : String(err)}`))
-    }
+    } catch (err) { this.notes.push(`browser discovery failed: ${err instanceof Error ? err.message : String(err)}`); return null }
+    finally { await session?.close().catch(err => this.notes.push(`browser close failed: ${err instanceof Error ? err.message : String(err)}`)) }
   }
 
   private async runAssetOwner(asset: CrownJewelAsset): Promise<void> {
@@ -399,7 +380,7 @@ class Option7Engine implements Option7ToolContext {
     })
     const act = this.activityFor(asset.assetId)
     const whiteboxPrimed = this.hasSourceTools && ((asset.codeAuditHypotheses?.length ?? 0) > 0 || (preInlinedCodeSlices?.length ?? 0) > 0)
-    setSourceCallBudgetLimit(act.sourceBudget, whiteboxPrimed ? WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET : MAX_SOURCE_CALLS_PER_ASSET)
+    setSourceCallBudgetLimit(act.sourceBudget, { whiteboxPrimed, assetId: asset.assetId })
     const kickoffLines = [`Begin the defensive verification sweep for asset '${asset.assetId}'. Falsify or refute each listed invariant with differential probes, then settle.`]
     if (whiteboxPrimed) kickoffLines.push(`Source-read budget: ${act.sourceBudget.limit} combined ${this.activeToolNames.includes('repo_bash') ? 'read_source/grep_source/repo_bash' : 'read_source/grep_source'} call(s) for this asset — the white-box hypotheses and code slices above are already inlined, so spend turns on live http_send / hmac_sign / race_burst / verify_chain.`)
     if (this.activeToolNames.includes('code_graph')) kickoffLines.push('code_graph answers definitions / callers / route_handler / middleware_chain / stats in one bounded call — use it before multi-turn grep_source or repo_bash scans.')
@@ -477,7 +458,7 @@ class Option7Engine implements Option7ToolContext {
         if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
         if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
         if (action.tool === 'verify_chain' || action.tool === 'verify_corroborated') act.verifyCalls += 1
-        const sourceCapped = this.hasSourceTools && SOURCE_TOOLS.has(action.tool) && isSourceCallBudgetBlocked(act.sourceBudget)
+        const sourceCapped = this.hasSourceTools && SOURCE_CALL_TOOLS.has(action.tool) && isSourceCallBudgetBlocked(act.sourceBudget)
         const summary = sourceCapped
           ? renderSourceCapNudge(action.tool, act.sourceBudget)
           : isOracleToolAction(action)
@@ -756,9 +737,15 @@ class Option7Engine implements Option7ToolContext {
   private emitFact(fact: Option7FactRecord): void { try { this.deps.onFact?.(fact) } catch { /* ignore */ } }
   private async runMatrixSweep() {
     if (!(this.deps.matrixSweepEnabled ?? isV10MatrixSweepEnabled())) return []
-    const res = await executeMatrixSweep({ enabled: true, allowedOrigins: this.allowedOrigins, routes: this.liveRoutes, principals: this.deps.principals, transport: this.deps.transport, wireCatalog: this.deps.wireCatalog, personaLedger: this.deps.personaLedger, ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), now: this.now })
-    const conf = (res.anomalies?.length || this.deps.dataAccessObligations?.length) ? await confirmMatrixSweepAnomalies({ anomalies: res.anomalies ?? [], leadsProduced: res.leadsProduced, transport: this.deps.transport, principals: this.deps.principals, allowedOrigins: this.allowedOrigins, routes: this.liveRoutes, wireCatalog: this.deps.wireCatalog, personaLedger: this.deps.personaLedger, ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.repoDir ? { repoDir: this.deps.repoDir } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), now: this.now, onConfirmed: outcome => { const persisted = this.deps.onMatrixConfirmed?.(outcome); const fid = persisted?.findingId ?? `mxs_${this.confirmed.length + 1}`; if (!this.confirmed.some(f => f.findingId === fid)) { const inv: SecurityInvariantKind = outcome.oracleId === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary'; this.confirmed.push({ findingId: fid, assetId: 'asset_matrix_sweep', invariantKind: inv, principalId: 'host_verified', draftId: `matrix_${outcome.oracleId}`, summary: outcome.title, terminal: { origin: outcome.origin, method: outcome.method, path: outcome.path, impactTier: 'matrix_kernel_confirmed' }, verifierReason: outcome.reason }); this.bus.publish({ kind: 'invariant_falsified', assetId: 'asset_matrix_sweep', invariantKind: inv, principalId: 'host_verified', findingId: fid, draftId: `matrix_${outcome.oracleId}`, summary: outcome.reason }) } return persisted } }) : null
-    const merged: MatrixSweepResult = conf ? { ...res, confirmedCount: conf.confirmed.length } : res; const tel = formatMatrixSweepSummary(merged, this.allowedOrigins[0] ?? 'http://127.0.0.1'); this.matrixSweepResult = merged; this.notes.push(tel.note); this.emitFact(tel.fact); return conf ? conf.remainingLeads : res.leadsProduced }
+    const out = await runOption7MatrixSweepPipeline({
+      allowedOrigins: this.allowedOrigins, routes: this.liveRoutes, principals: this.deps.principals, transport: this.deps.transport, wireCatalog: this.deps.wireCatalog, personaLedger: this.deps.personaLedger,
+      ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.policyLeads ? { policyLeads: this.deps.policyLeads } : {}),
+      ...(this.deps.sdlOperations ? { sdlOperations: this.deps.sdlOperations } : {}), ...(this.deps.runtimeServerActions ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
+      ...(this.deps.repoDir ? { repoDir: this.deps.repoDir } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), now: this.now,
+      onConfirmed: outcome => { const persisted = this.deps.onMatrixConfirmed?.(outcome); const fid = persisted?.findingId ?? `mxs_${this.confirmed.length + 1}`; if (!this.confirmed.some(f => f.findingId === fid)) { const inv: SecurityInvariantKind = outcome.oracleId === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary'; this.confirmed.push({ findingId: fid, assetId: 'asset_matrix_sweep', invariantKind: inv, principalId: 'host_verified', draftId: `matrix_${outcome.oracleId}`, summary: outcome.title, terminal: { origin: outcome.origin, method: outcome.method, path: outcome.path, impactTier: 'matrix_kernel_confirmed' }, verifierReason: outcome.reason }); this.bus.publish({ kind: 'invariant_falsified', assetId: 'asset_matrix_sweep', invariantKind: inv, principalId: 'host_verified', findingId: fid, draftId: `matrix_${outcome.oracleId}`, summary: outcome.reason }) } return persisted },
+    })
+    this.matrixSweepResult = out.result; this.notes.push(out.telemetry.note); this.emitFact(out.telemetry.fact); return out.remainingLeads
+  }
   /** World state: stable run snapshot in the system prompt (prefix-cache safe) + changed live render as a trailing ephemeral user message; specialists: user brief. */
   private withLiveWorldState(messages: readonly ContextMessage[], into: 'system' | 'user'): readonly ContextMessage[] {
     const initial = this.deps.initialWorldState ?? ''; let live = initial; try { if (this.deps.renderWorldState) live = this.deps.renderWorldState() } catch (err) { if (!this.worldStateFailed) { this.worldStateFailed = true; this.notes.push(`world state render failed (using initial snapshot): ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) } }
