@@ -364,7 +364,7 @@ export type CallGraphRequest = z.input<typeof callGraphRequestSchema>
 export type CallGraphResult = z.output<typeof callGraphResultSchema>
 export { ptcExecRequestSchema, ptcExecResultSchema, type PtcExecRequest, type PtcExecResult }
 type _WorkerProtocolParity = WorkerProtocol.AssertProtocolParity<[WorkerProtocol.ProtocolParity<WorkerJob, WorkerProtocol.WorkerJob>, WorkerProtocol.ProtocolParity<WorkerResult, WorkerProtocol.WorkerResult>, WorkerProtocol.ProtocolParity<SastEngine, WorkerProtocol.SastEngine>, WorkerProtocol.ProtocolParity<SastSeverity, WorkerProtocol.SastSeverity>, WorkerProtocol.ProtocolParity<SastFinding, WorkerProtocol.SastFinding>, WorkerProtocol.ProtocolParity<SastScanRequest, WorkerProtocol.SastScanRequest>, WorkerProtocol.ProtocolParity<SastScanResult, WorkerProtocol.SastScanResult>, WorkerProtocol.ProtocolParity<OfflineScriptRequest, WorkerProtocol.OfflineScriptRequest>, WorkerProtocol.ProtocolParity<OfflineScriptResult, WorkerProtocol.OfflineScriptResult>, WorkerProtocol.ProtocolParity<VerifyScriptRequest, WorkerProtocol.HostVerifyScriptRequest>, WorkerProtocol.ProtocolParity<VerifyScriptResult, WorkerProtocol.VerifyScriptResult>, WorkerProtocol.ProtocolParity<PtcExecRequest, WorkerProtocol.HostPtcExecRequest>, WorkerProtocol.ProtocolParity<PtcExecResult, WorkerProtocol.PtcExecResult>, WorkerProtocol.ProtocolParity<AstVerifyRequest, WorkerProtocol.AstVerifyRequest>, WorkerProtocol.ProtocolParity<AstVerifyResult, WorkerProtocol.AstVerifyResult>, WorkerProtocol.ProtocolParity<CallGraphRequest, WorkerProtocol.CallGraphRequest>, WorkerProtocol.ProtocolParity<CallGraphResult, WorkerProtocol.HostCallGraphResult>, WorkerProtocol.ProtocolParity<z.infer<typeof callGraphSinkKindSchema>, WorkerProtocol.CallGraphSinkKind>]>
-export interface WorkerSession {
+export interface WorkerSession extends Partial<AsyncDisposable> {
   readonly ptcHostDir?: string
   stage(name: string, content: string, signal: AbortSignal): Promise<string>
   exec(command: string, outputs: string[], signal: AbortSignal, timeoutMs?: number): Promise<WorkerResult>
@@ -376,7 +376,7 @@ export interface WorkerSession {
   ptcExec?(req: PtcExecRequest, signal: AbortSignal): Promise<PtcExecResult>
   verifyStaticAst(req: AstVerifyRequest, signal: AbortSignal): Promise<AstVerifyResult>
   callGraph?(req: CallGraphRequest, signal: AbortSignal): Promise<CallGraphResult>
-  close(): Promise<void>
+  close(): Promise<void> // `[Symbol.asyncDispose]` (when present) = idempotent `close()` for `RunScope.use` reaping.
 }
 
 export interface WorkerSessionOptions {
@@ -3159,10 +3159,10 @@ export class LinuxWorkerBackend implements WorkerBackend {
         const res = await request({ op: 'call_graph', ...parsed }, opSignal, timeoutMs)
         return callGraphResultSchema.parse(res.result)
       },
-      async close() {
-        signal.removeEventListener('abort', onAbort)
-        await close()
-      },
+      // `RunScope.use` / `await using` reaping: `[Symbol.asyncDispose]` is the same idempotent teardown as
+      // `close()` (the inner `close` is memoized), so a leased session is reaped LIFO with the rest of the run.
+      async close() { signal.removeEventListener('abort', onAbort); await close() },
+      async [Symbol.asyncDispose]() { signal.removeEventListener('abort', onAbort); await close() },
     }
   }
 }
