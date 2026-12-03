@@ -30,6 +30,7 @@ import type { V9LiveMetrics, V9LiveSeamHost } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import { validateSynthesizedVerifyScript } from './proof-synthesizer.ts'
 import { classifyV9VerifyRejection, type V9VerifyRejectCodes } from './verify-reject-telemetry.ts'
+import type { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import { v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant } from './verify-persona-scope.ts'
 
 export const MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN = 16
@@ -108,6 +109,10 @@ export interface SubmitVerifyScriptOutcome {
   readonly reason: string
   readonly composite?: boolean
   readonly findingId?: string
+  readonly origin?: string
+  readonly method?: string
+  readonly path?: string
+  readonly vulnClass?: string
   readonly errorCode?: string
   /** Enum-safe rejection stage (same leak-free contract as `v9.option7.verify_result`); absent when confirmed. */
   readonly failedStage?: string
@@ -218,7 +223,7 @@ function persistConfirmedScriptProofFinding(input: {
   readonly host: V9LiveSeamHost; readonly run: Run; readonly assignment: Assignment
   readonly proof: AgentScriptProofResult; readonly script: string; readonly vulnClassHint?: string
   readonly reason: string; readonly approvedOrigins: readonly string[]; readonly secrets: readonly NamedSecret[]
-}): string {
+}): { readonly findingId: string; readonly origin: string; readonly method: string; readonly path: string; readonly vulnClass: string } {
   const { host, run, assignment, proof, script, approvedOrigins, secrets } = input
   const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
   const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
@@ -276,7 +281,7 @@ function persistConfirmedScriptProofFinding(input: {
     replaySpecId: specRow.id, exchangeIds, evidenceIds: [artifact.id], scopeRevision: run.scopeRevision,
   }
   const persisted = host.storage.upsertChainFinding(run, assetId, finding, specRow.id, origins)
-  return persisted?.id ?? findingId
+  return { findingId: persisted?.id ?? findingId, origin: termOrigin, method: termMethod.toUpperCase(), path: termPath, vulnClass }
 }
 
 export interface VerifyScriptSubmissionBudget {
@@ -308,6 +313,7 @@ export interface OracleToolDispatchContext {
   readonly allowedOrigins: readonly string[]
   readonly oracleHandlers?: Option7OracleHandlers | null
   readonly confirmed: Option7ConfirmedFinding[]
+  readonly confirmedEndpoints?: ConfirmedEndpointLedger
   readonly notes: string[]
   readonly onWireProgress?: () => void
 }
@@ -478,14 +484,14 @@ export function createV9LiveOracleHandlers(deps: {
           )
         }
         const reason = redact(rawReason, secrets).slice(0, 240)
-        const findingId = persistConfirmedScriptProofFinding({
+        const persisted = persistConfirmedScriptProofFinding({
           host, run, assignment, proof, script: trimmedScript,
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
           reason, approvedOrigins, secrets,
         })
         metrics.confirmedPersisted += 1
-        emit(true, reason, Boolean(comp), null, null, findingId)
-        return { confirmed, reason, composite: Boolean(comp), findingId }
+        emit(true, reason, Boolean(comp), null, null, persisted.findingId)
+        return { confirmed, reason, composite: Boolean(comp), findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass }
       } catch (err) {
         if (err instanceof BudgetExceededError || host.signal.aborted) throw err
         const rawMsg = err instanceof Error ? err.message : String(err)
@@ -686,21 +692,21 @@ export async function executeOracleToolAction(
       ctx.onWireProgress?.()
       if (res.confirmed) {
         const findingId = res.findingId ?? `v10_script_${ctx.confirmed.length + 1}`
+        const origin = res.origin ?? asset.origins[0] ?? ctx.allowedOrigins[0] ?? 'http://127.0.0.1'
+        const method = (res.method ?? asset.routes[0]?.method ?? 'POST').toUpperCase()
+        const path = res.path ?? asset.routes[0]?.pathTemplate ?? '/'
+        const invariantKind = asset.invariants[0]?.kind ?? 'input_execution_safety'
         ctx.confirmed.push({
           findingId,
           assetId: asset.assetId,
-          invariantKind: asset.invariants[0]?.kind ?? 'input_execution_safety',
+          invariantKind,
           principalId: 'script',
           draftId: action.leadId ?? findingId,
           summary: `Kernel-confirmed verification script on ${asset.assetId}: ${res.reason}`,
-          terminal: {
-            origin: asset.origins[0] ?? ctx.allowedOrigins[0] ?? 'http://127.0.0.1',
-            method: asset.routes[0]?.method ?? 'POST',
-            path: asset.routes[0]?.pathTemplate ?? '/',
-            impactTier: 'verified_script_proof',
-          },
+          terminal: { origin, method, path, impactTier: 'verified_script_proof' },
           verifierReason: res.reason,
         })
+        ctx.confirmedEndpoints?.record({ findingId, origin, method, path, vulnClass: res.vulnClass ?? action.vulnClass, invariantKind, source: 'submit_verify_script' })
       }
       return JSON.stringify({ ok: true, tool: 'submit_verify_script', wireSent: true, ...res })
     }
