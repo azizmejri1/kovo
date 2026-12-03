@@ -39,24 +39,32 @@ test('Fix C: workerInvestigationPrompt, KOVO_VERIFY guidance, and multihop-chain
   })
   const mhSkill = injected.find(s => s.name === MULTIHOP_CHAINS_SKILL)
   assert.ok(mhSkill, 'multihop-chains must be pre-injected for chain lane')
-  assert.match(mhSkill!.excerpt, /ONE low-priv\/derived persona/i)
-  assert.match(mhSkill!.excerpt, /NEVER stop at job creation, cache prime, or link\/token stubs/i)
+  // Contract drift: refactor 9173b12b (Phase 0 skills cleanup) and 75e528d3 trimmed multihop-chains.md; the
+  // retired "Copy-Pasteable 4-Hop Crypto + Async Recipe" section and its literal snippets were folded into the
+  // compact directives asserted below. The rules (single script, sealed custody + host-attested crypto/async
+  // helpers, low-priv attacker provenance, no standalone filing on intermediates) are unchanged.
+  assert.ok(mhSkill!.excerpt.length <= 1200, `pre-injected excerpt must stay within 1200 chars, got ${mhSkill!.excerpt.length}`)
+  assert.ok(mhSkill!.excerpt.includes('never call `kovo_verify` solely to seal one hop'))
   assert.ok(mhSkill!.excerpt.includes('ctx.seal_capability'))
   assert.ok(mhSkill!.excerpt.includes('ctx.hmac_sign'))
   assert.ok(mhSkill!.excerpt.includes('ctx.jwt_sign'))
   assert.ok(mhSkill!.excerpt.includes('ctx.await_async'))
   assert.ok(mhSkill!.excerpt.includes('ctx.prove_composite'))
-  assert.ok(mhSkill!.excerpt.includes('invariant_enforced_hardened'))
+  assert.ok(mhSkill!.excerpt.includes('raw keys never exposed'))
 
   const fullPlaybook = loadSkill(MULTIHOP_CHAINS_SKILL)?.content ?? ''
-  assert.match(fullPlaybook, /Copy-Pasteable 4-Hop Crypto \+ Async Recipe/i)
-  assert.ok(fullPlaybook.includes("chainId: 'chain-crypto-async-4hop'"))
-  assert.ok(fullPlaybook.includes('ctx.hmac_sign({ secretHandle: keyCap.handle'))
-  assert.ok(fullPlaybook.includes('ctx.jwt_sign({ secretHandle: keyCap.handle'))
-  assert.ok(fullPlaybook.includes('ctx.await_async({'))
-  assert.ok(fullPlaybook.includes("kind: 'derived_crypto_binding'"))
-  assert.ok(fullPlaybook.includes("kind: 'async_pivot_binding'"))
-  assert.ok(fullPlaybook.includes("kind: 'value_binding'"))
+  // Single-origin probe arm: low-priv attacker persona; privileged/victim personas only for control baselines.
+  assert.ok(fullPlaybook.includes('Start from a low-privilege attacker persona (or anonymous) and derive every downstream capability inside the DAG'))
+  assert.ok(fullPlaybook.includes('reserve privileged/victim personas strictly for `{ arm: "control" }` baselines'))
+  // No premature filing: intermediates stay capability_only.
+  assert.ok(fullPlaybook.includes('Intermediate IDs, metadata, or handles remain `capability_only`'))
+  assert.ok(fullPlaybook.includes('do not file standalone `CWE-200`'))
+  // Crypto/async recipe: host-attested helpers and every causal edge kind.
+  assert.ok(fullPlaybook.includes('Poll `{ pollRequest, matchPredicate, triggerExchangeId, correlationId }` instead of sleep loops'))
+  assert.ok(fullPlaybook.includes('`derived_crypto_binding`'))
+  assert.ok(fullPlaybook.includes('`async_pivot_binding`'))
+  assert.ok(fullPlaybook.includes('`value_binding`'))
+  assert.ok(fullPlaybook.includes('await chain.prove({'))
 
   // Validate the 4-hop recipe's CompositeProofReceipt structure directly against the live Zod schema.
   const recipeCheck = compositeProofReceiptSchema.safeParse({

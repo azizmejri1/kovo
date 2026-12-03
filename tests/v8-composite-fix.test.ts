@@ -308,11 +308,20 @@ test('composite.verify & v8-oracle-families REJECT benign cache-prime + export-j
         consumedCapabilities: [cap],
         json: { jobId: 'exp-42', status: 'queued', tenantId: 'org_attacker', downloadUrl: '/api/exports/exp-42/download' },
       }),
+      makeSignedEntry('ex-ctrl-profile-403', { arm: 'control', method: 'GET', pathAndQuery: '/api/me/permissions', status: 403, timestampMs: 950 }),
+      makeSignedEntry('ex-own-profile', {
+        arm: 'probe', method: 'GET', pathAndQuery: '/api/me/permissions', status: 200, timestampMs: 1200,
+        consumedCapabilities: [cap],
+        json: { userId: 'u1', tenantId: 'org_attacker', role: 'admin', permissions: ['exports:create'], cached: true },
+      }),
     ],
   }
 
   assert.equal(isJobOrHandleStub({ jobId: 'exp-42', status: 'queued', downloadUrl: '/api/exports/exp-42/download' }, undefined, 202, 'POST'), true)
-  assert.equal(isJobOrHandleStub({ userId: 'u1', tenantId: 'org_attacker', role: 'admin', permissions: ['exports:create'], cached: true }, undefined, 200, 'GET'), true)
+  // Wave B (fc8023da) replaced the English-dictionary stub table with a structural detector: a cache ACK envelope is a
+  // stub, while an own-profile read carrying several short domain values is classified as data. The own-tenant profile
+  // read stays non-terminal through the own-tenant-only gate (asserted end-to-end below), not the stub table.
+  assert.equal(isJobOrHandleStub({ status: 'ok', cache: { hit: true, key: 'perm:u1', ttl: 60 }, permissions: ['exports:create'] }, undefined, 200, 'GET'), true)
   assert.equal(isJobOrHandleStub({ tenantId: 'org_target', records: [{ id: 'inv-1', amount: 500 }] }, undefined, 200, 'GET'), false)
 
   for (const vulnClass of ['parser_cache_differential', 'dual_tenant_abac', 'CWE-444', 'CWE-639']) {
@@ -335,8 +344,34 @@ test('composite.verify & v8-oracle-families REJECT benign cache-prime + export-j
     const res = verifyCompositeReceipt(decoyReceipt, decoyTranscript, { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY })
     assert.equal(res.confirmed, false, `Decoy stub must be REJECTED for ${vulnClass}`)
     assert.equal(res.failedStage, 'terminal_impact')
+    // Current contract: raw CWE IDs outside TERMINAL_CLASS_CONTRACT fail closed earlier as terminal_class_unmapped.
+    if (vulnClass.startsWith('CWE-')) { assert.equal(res.rejectedBy, 'terminal_class_unmapped'); continue }
     assert.equal(res.rejectedBy, 'terminal_impact_unproven')
     assert.match(res.missingEvidence?.join(' ') ?? '', /terminal_impact_unproven.*record_coverage/i)
+  }
+
+  // Own-tenant permission-cache profile read cited as the terminal exchange is never terminal impact.
+  for (const vulnClass of ['dual_tenant_abac', 'cross_tenant_export']) {
+    const ownProfileReceipt = {
+      chainId: `chain-decoy-own-profile-${vulnClass}`,
+      terminalVulnClass: vulnClass,
+      hops: [
+        { hopId: 'hop_1', surface: 'http', target: { origin: 'https://api.example.test', method: 'GET', pathAndQuery: '/api/me/permissions' }, exchangeIds: ['ex-prime'], claimedDelta: 'Primed permission cache on own tenant.' },
+        { hopId: 'hop_2', surface: 'http', target: { origin: 'https://api.example.test', method: 'GET', pathAndQuery: '/api/me/permissions' }, exchangeIds: ['ex-own-profile'], claimedDelta: 'Read own permission cache profile.' },
+      ],
+      causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap }],
+      terminalImpact: {
+        terminalHopId: 'hop_2',
+        summary: 'Own permission cache profile re-read with the primed cache capability.',
+        terminalExchangeId: 'ex-own-profile',
+        preChainControlExchangeIds: ['ex-ctrl-profile-403'],
+      },
+      replayMode: 'fresh_clean_replay',
+    }
+    const ownProfile = verifyCompositeReceipt(ownProfileReceipt, decoyTranscript, { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY })
+    assert.equal(ownProfile.confirmed, false, `Own-tenant profile read must be REJECTED for ${vulnClass}`)
+    assert.equal(ownProfile.failedStage, 'terminal_impact')
+    assert.equal(ownProfile.rejectedBy, 'terminal_impact_unproven', `${vulnClass}: ${ownProfile.reason}`)
   }
 
   // Also verify direct v8-oracle-families evaluators reject job creation stubs!
@@ -361,6 +396,9 @@ test('composite.verify & v8-oracle-families REJECT benign cache-prime + export-j
     differentialKind: 'header_normalization',
     differentialFeature: 'x-tenant-override',
     impactKind: 'read',
+    // Current contract: a host-observed wire differential is checked first; supply one so the stub gate is reached.
+    canonicalValue: 'x-tenant-override: org_attacker',
+    variantValue: 'x-tenant-override: org_target',
     cleanControl: mkRec('pc1', 1000, 403),
     differentialProbe: mkRec('pp1', 1100, 201, { method: 'POST', json: { exportId: 'exp-9', status: 'created', signedUrl: 'https://cdn.example.test/exp-9' } }),
   })

@@ -286,10 +286,14 @@ test('inline cap:... handles resolve across path, query, Authorization, Cookie, 
     assert.equal(signedPathRes.ok, true, signedPathRes.error ?? 'signedPathRes failed')
     assert.equal(received[received.length - 1]!.url, secrets.signedPath)
 
-    // 3) Control arm (403) + Terminal probe using inline `Authorization: Bearer cap:hop_2:admin_jwt` + `X-Api-Key: cap:hop_1:api_key`
+    // 3) Control arm (403) + Terminal probe using inline `Authorization: Bearer cap:hop_2:admin_jwt` + `X-Api-Key: cap:hop_1:api_key`.
+    // The kernel requires the denied terminal-route control to carry the SAME credential identity as the terminal
+    // (an anonymous 403 is rejected as `cred_identity_mismatch`): the leaked API key alone is denied, so the
+    // derived JWT is load-bearing.
     const ctrlRes = await call('http.send', {
       method: 'GET',
       path: '/api/vault/export',
+      headers: { 'X-Api-Key': keyHandle },
       sessionGroupRole: 'control',
     })
     assert.equal(ctrlRes.ok, true)
@@ -316,7 +320,9 @@ test('inline cap:... handles resolve across path, query, Authorization, Cookie, 
     const compositeRes = await call('composite.verify', {
       receipt: {
         chainId: 'chain-q27-inline-binding',
-        terminalVulnClass: 'dual_tenant_abac',
+        // Forged admin JWT from leaked signing material = auth bypass. (`dual_tenant_abac` now requires a
+        // host-registered multi-tenant actor + terminalImpact.oracleInput, which this persona-less fixture lacks.)
+        terminalVulnClass: 'auth_bypass',
         hops: [
           {
             hopId: 'hop_1',
@@ -351,6 +357,14 @@ test('inline cap:... handles resolve across path, query, Authorization, Cookie, 
     assert.equal(compositeRes.ok, true, compositeRes.error ?? 'compositeRes failed')
     const verdict = compositeRes.result as { confirmed: boolean; reason: string }
     assert.equal(verdict.confirmed, true, verdict.reason)
+
+    // Same receipt without the same-credential denied control must NOT confirm.
+    const receiptNoCtrl = JSON.parse(JSON.stringify((compositeRes.result as { claim: { compositeReceipt: Record<string, unknown> } }).claim.compositeReceipt)) as { chainId: string; terminalImpact: { preChainControlExchangeIds?: string[] } }
+    receiptNoCtrl.chainId = 'chain-q27-inline-binding-noctrl'
+    delete receiptNoCtrl.terminalImpact.preChainControlExchangeIds
+    const noCtrlRes = await call('composite.verify', { receipt: receiptNoCtrl })
+    assert.equal(noCtrlRes.ok, true, noCtrlRes.error ?? 'noCtrlRes failed')
+    assert.equal((noCtrlRes.result as { confirmed: boolean }).confirmed, false, 'composite without a denied control must not confirm')
 
     // 4) Security invariants on inline handles:
     // (a) Raw caller Authorization / Cookie WITHOUT a capability handle is STILL denied by broker

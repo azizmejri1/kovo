@@ -5,10 +5,10 @@
  * Defensive QA: exercises real loopback HTTP server + `VerifyRpcServer` + TS SDK
  * to assert wire-level `Authorization: Bearer <rawToken>` and `Cookie:` headers across all
  * four call patterns, `hydrateExchange` handling of `json: null` and BOM bodies,
- * and non-JSON `capability.seal` diagnostics + regex fallback without ever leaking raw secrets.
+ * and non-JSON `capability.seal` diagnostics + retired-regex fail-closed without ever leaking raw secrets.
  */
 import assert from 'node:assert/strict'
-import { createHash, createHmac, randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -87,6 +87,12 @@ const fixture = createServer((req: IncomingMessage, res: ServerResponse) => {
       return jsonRes(res, 200, { ok: true, actor: 'cookie-minted' })
     }
     return jsonRes(res, 401, { error: 'session required' })
+  }
+
+  if (url.pathname === '/v1/settle-sig-check') {
+    const expected = createHmac('sha256', MINTED_HMAC_SECRET).update('POST /v1/settle').digest('hex')
+    if (req.headers['x-sig'] === expected) return jsonRes(res, 200, { ok: true, sig: 'valid' })
+    return jsonRes(res, 403, { error: 'bad signature' })
   }
 
   if (url.pathname === '/v1/cookie-user-ping') {
@@ -205,14 +211,23 @@ test('derived session token injects Authorization: Bearer <rawToken> on wire acr
   assert.equal(capDefault.scrubbedPreview.includes(MINTED_SESSION_TOKEN), false, 'seal scrubbedPreview must never leak sealed secret')
   const capHmac = await ctx.seal_capability({ exchange: mint, hopReceiptId: 'h1', slot: 'hmac_key', jsonPath: 'secret', kind: 'hmac_key' })
   const hmacSig = await ctx.hmac_sign({ secretHandle: capHmac.handle, payload: 'POST /v1/settle', alg: 'sha256', encoding: 'hex' })
-  assert.equal(hmacSig.signature, createHmac('sha256', MINTED_HMAC_SECRET).update('POST /v1/settle').digest('hex'), 'hmac_sign must sign with REAL unredacted secret, not [redacted]')
+  // Current custody contract: a signature derived from a sealed key comes back as an opaque `cap:` handle
+  // (raw derived secret never reaches the worker); the host interpolates the real HMAC on the wire.
+  const realSig = createHmac('sha256', MINTED_HMAC_SECRET).update('POST /v1/settle').digest('hex')
+  assert.ok(hmacSig.handle.startsWith('cap:hop_h1:hmac_'), `hmac_sign must return a derived cap handle, got ${hmacSig.handle}`)
+  assert.equal(JSON.stringify(hmacSig).includes(realSig), false, 'raw derived signature must never reach the worker')
+  assert.equal(JSON.stringify(hmacSig).includes(MINTED_HMAC_SECRET), false, 'raw hmac secret must never reach the worker')
+  const sigCheck = await ctx.http_send('/v1/settle-sig-check', { headers: { 'x-sig': hmacSig.handle } })
+  assert.equal(sigCheck.status, 200, 'hmac_sign must sign with REAL unredacted secret, not [redacted]')
   const capApi = await ctx.seal_capability({ exchange: mint, hopReceiptId: 'h1', slot: 'token', jsonPath: '$.token', kind: 'api_token' })
   const capBearer = await ctx.seal_capability({ exchange: mint, hopReceiptId: 'h1', slot: 'session', jsonPath: '$.token', kind: 'bearer_token' })
   const capSessAlias = await ctx.seal_capability({ exchange: mint, hopReceiptId: 'h1', slot: 'session_token', jsonPath: '$.token', kind: 'session_token' as never })
   const capHeaderNoName = await ctx.seal_capability({ exchange: mint, hopReceiptId: 'h1', slot: 'hdr_noname', jsonPath: '$.token', kind: 'header_secret' })
   const capPrefixed = await ctx.seal_capability({ exchange: mint, hopReceiptId: 'h1', slot: 'prefixed_tok', jsonPath: '$.prefixed' })
   const capSetCookie = await ctx.seal_capability({ exchange: mint, hopReceiptId: 'h1', slot: 'ck_hdr', cookie: 'sess_cookie' })
-  const capCookiePair = await ctx.seal_capability({ exchange: mint, hopReceiptId: 'h1', slot: 'ck_pair', jsonPath: '$.cookiePair' })
+  // Injection target is inferred from explicit target / sealed kind metadata (verify-rpc inferCapabilityTarget), not
+  // value shape: a cookie-shaped `name=value` pair is sealed with kind 'cookie' to inject as Cookie.
+  const capCookiePair = await ctx.seal_capability({ exchange: mint, hopReceiptId: 'h1', slot: 'ck_pair', jsonPath: '$.cookiePair', kind: 'cookie' })
 
   const assertWireBearer = async (label: string, fn: () => Promise<HttpExchange>, expectTenant?: string) => {
     const before = wireCaptures.length
@@ -265,8 +280,11 @@ test('derived session token injects Authorization: Bearer <rawToken> on wire acr
     ctx.http_send('/v1/me', { capability: { handle: capDefault.handle, target: 'bearer' }, as: 'cookie_user' }))
   assert.equal(cookieUserOverride.cookie, undefined, 'derived bearer must not carry base persona session cookie')
 
-  await assertWireBearer('b-keep-non-auth-header-user', () =>
-    ctx.http_send('/v1/me', { capability: { handle: capDefault.handle, target: 'bearer' }, as: 'header_user' }), HEADER_USER_SECRET)
+  // R3-H-4(a) (verify-rpc step 5): a capability-supplied credential drops EVERY base-persona credential header,
+  // including custom header-auth secrets such as header_user's X-Tenant, so the base persona never rides along.
+  const { cap: headerUserOverride } = await assertWireBearer('b-drop-header-user-credential', () =>
+    ctx.http_send('/v1/me', { capability: { handle: capDefault.handle, target: 'bearer' }, as: 'header_user' }))
+  assert.equal(headerUserOverride.xTenant, undefined, 'derived bearer must not carry base persona header credential')
 
   // Pattern (c): inline `headers` with Authorization (mixed/lower case, bare, double-Bearer) & Cookie
   await assertWireBearer('c-Authorization-Bearer', () => ctx.http_send('/v1/me', { headers: { Authorization: `Bearer ${capDefault.handle}` } }))
@@ -348,48 +366,52 @@ test('TS hydrateExchange parses valid JSON body even when raw.json is null (+ BO
 // 3. Non-JSON `capability.seal` `jsonPath` Fallback & Actionable Scrubbed Diagnostics
 // ============================================================================
 
-test('capability.seal falls back to regex on non-JSON when both jsonPath and regex are provided, else throws scrubbed status/content-type/preview diagnostic', async (t) => {
+test('capability.seal fails closed on the retired regex selector and throws scrubbed status/content-type diagnostics on non-JSON jsonPath', async (t) => {
   const { server, ctx } = await startRpc(t)
+  const msgOf = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
   const csvEx = await ctx.http_send('/v1/csv-export')
   assert.equal(csvEx.status, 200)
 
-  // Both jsonPath + regex on text/csv -> clean fallback to regex!
-  const sealedCsv = await ctx.seal_capability({
-    exchange: csvEx, hopReceiptId: 'h2', slot: 'csv_tok',
-    jsonPath: '$.token', regex: 'row1,([a-z0-9-]+)',
-  })
-  assert.equal(sealedCsv.handle, 'cap:hop_h2:csv_tok')
-  const expectedHash = createHash('sha256').update('csv-tok-88776655', 'utf8').digest('hex')
-  assert.equal(server.capabilityVault.getMeta(sealedCsv.handle)?.sha256, expectedHash)
+  // R2-C-3: the regex selector is retired and fails closed — no silent regex fallback, even when paired with
+  // jsonPath on a non-JSON body. Nothing is sealed.
+  for (const [i, sel] of [{ jsonPath: '$.token', regex: 'row1,([a-z0-9-]+)' }, { regex: 'row1,([a-z0-9-]+)' }].entries()) {
+    await assert.rejects(
+      () => ctx.seal_capability({ exchange: csvEx, hopReceiptId: 'h2', slot: `csv_tok_${i}`, ...sel } as never),
+      (err: unknown) => {
+        assert.ok(msgOf(err).includes('regex selector is retired'), msgOf(err))
+        return true
+      },
+    )
+    assert.equal(server.capabilityVault.getMeta(`cap:hop_h2:csv_tok_${i}`), null, 'retired regex selector must not seal anything')
+  }
 
-  // jsonPath only on 200 text/csv -> actionable error with HTTP 200 + text/csv + regex hint
+  // jsonPath only on 200 text/csv -> actionable error naming HTTP 200 + text/csv + structured selector hint
   await assert.rejects(
     () => ctx.seal_capability({ exchange: csvEx, hopReceiptId: 'h2', slot: 'csv_fail', jsonPath: '$.token' }),
     (err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err)
-      assert.match(msg, /HTTP 200/)
-      assert.match(msg, /text\/csv/i)
-      assert.match(msg, /regex/i)
+      const msg = msgOf(err)
+      assert.ok(msg.includes('non-JSON response'), msg)
+      assert.ok(msg.includes('HTTP 200'), msg)
+      assert.ok(msg.includes('text/csv'), msg)
+      assert.ok(msg.includes('header/setCookie'), msg)
+      assert.equal(msg.includes('csv-tok-88776655'), false, 'must never leak unsealed CSV value')
       return true
     },
   )
 
-  // jsonPath only on 404 text/plain containing unsealed secret & JWT -> includes HTTP 404, text/plain, preview <= 60 chars, NEVER raw secrets
+  // jsonPath only on 404 text/plain containing unsealed secret & JWT -> names HTTP 404, NEVER raw secrets, no unbounded preview
   const notFoundEx = await ctx.http_send('/v1/non-json-404')
   assert.equal(notFoundEx.status, 404)
   await assert.rejects(
     () => ctx.seal_capability({ exchange: notFoundEx, hopReceiptId: 'h2', slot: 'nf_fail', jsonPath: '$.token' }),
     (err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err)
-      assert.match(msg, /HTTP 404/)
-      assert.match(msg, /text\/plain/i)
-      assert.match(msg, /regex/i)
-      assert.equal(msg.includes(UNSEALED_PLAIN_SECRET), false, 'must never leak unsealed raw secret in preview')
-      assert.equal(msg.includes(UNSEALED_JWT), false, 'must never leak unsealed raw JWT in preview')
+      const msg = msgOf(err)
+      assert.ok(msg.includes('HTTP 404'), msg)
+      assert.equal(msg.includes(UNSEALED_PLAIN_SECRET), false, 'must never leak unsealed raw secret in diagnostic')
+      assert.equal(msg.includes(UNSEALED_JWT), false, 'must never leak unsealed raw JWT in diagnostic')
       const previewMatch = /preview: "([^"]*)"/.exec(msg)
-      assert.ok(previewMatch, `expected preview in message: ${msg}`)
-      assert.ok(previewMatch[1]!.length <= 60, `preview exceeded 60 chars: ${previewMatch[1]!.length}`)
+      if (previewMatch) assert.ok(previewMatch[1]!.length <= 60, `preview exceeded 60 chars: ${previewMatch[1]!.length}`)
       return true
     },
   )

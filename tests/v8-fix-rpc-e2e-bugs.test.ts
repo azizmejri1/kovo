@@ -90,6 +90,13 @@ const fixture = createServer((req: IncomingMessage, res: ServerResponse) => {
     return jsonRes(res, 403, { error: 'forbidden' })
   }
 
+  if (url.pathname === '/v1/signed-ping' && req.method === 'GET') {
+    // Accepts only the real HMAC over 'hello-world' under SIGNING_KEY (proves the sealed key is the raw secret).
+    const expected = createHmac('sha256', SIGNING_KEY).update('hello-world').digest('hex')
+    if (req.headers['x-signature'] === expected) return jsonRes(res, 200, { ok: true })
+    return jsonRes(res, 403, { error: 'bad signature' })
+  }
+
   return jsonRes(res, 404, { error: 'not_found' })
 })
 
@@ -570,7 +577,14 @@ test('Bug 3: redact(), redactJsonValue(), scanSecrets(), and live broker scrub c
 
   const capSigning = await ctx.seal_capability({ exchange: ex, hopReceiptId: 'h1', slot: 'sign_key', jsonPath: '$.signingKey', kind: 'hmac_key' })
   const sig = await ctx.hmac_sign({ secretHandle: capSigning.handle, payload: 'hello-world', alg: 'sha256', encoding: 'hex' })
-  assert.equal(sig.signature, createHmac('sha256', SIGNING_KEY).update('hello-world').digest('hex'))
+  // Current custody contract (R2-C-4): a signature derived from a sealed key is returned only as an opaque
+  // `cap:hop_<id>:hmac_*` handle; the raw derived signature never reaches the worker. The host substitutes it
+  // on the wire, so the fixture accepting it proves seal_capability extracted the real raw signing key.
+  const expectedSig = createHmac('sha256', SIGNING_KEY).update('hello-world').digest('hex')
+  assert.ok(sig.signature.startsWith('cap:hop_h1:hmac_'), sig.signature)
+  assert.equal(JSON.stringify(sig).includes(expectedSig), false, 'raw derived signature never returned to the worker')
+  const signed = await ctx.http_send('/v1/signed-ping', { method: 'GET', as: 'member_a', headers: { 'x-signature': sig.signature } })
+  assert.equal(signed.status, 200, 'host must resolve the derived signature handle to the real HMAC on the wire')
 })
 
 // ============================================================================

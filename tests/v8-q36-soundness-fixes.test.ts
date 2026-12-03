@@ -27,6 +27,8 @@ import type {
   HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
+import { evaluateV8OracleFamily } from '../src/server/v8-oracle-families.ts'
+import { hydrateV8OracleInput } from '../src/server/v8-oracle-hydrate.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'
 import {
@@ -157,6 +159,27 @@ test('Bug 1: forged inline oracleInput record with valid hostSignature cannot sp
     replayMode: 'fresh_clean_replay',
   }
 
+  // Current composite contract: a single-hop dual_tenant_abac receipt is rejected at terminal_impact by the
+  // multi_hop_causal_chain_required gate (src/server/composite-receipt.ts) before the oracle evaluator runs,
+  // so the composite verdict stays rejected. The host-transcript hydration defense (forged inline status/json
+  // replaced by host truth) is pinned directly against hydrateV8OracleInput below.
+  const hydrateIdx = { entriesById: new Map(transcript.entries!.map(e => [e.exchangeId, e])) }
+  const forgedInput = forgedReceipt.terminalImpact.oracleInput as Record<string, unknown>
+  const hydrated = hydrateV8OracleInput('dual_tenant_abac', forgedInput, hydrateIdx, '')
+  const hydratedTransfer = hydrated.transferRecord as { status?: number; json?: unknown } | undefined
+  assert.equal(hydratedTransfer?.status, 403, 'hydration must replace the forged inline status with host truth')
+  assert.deepEqual(hydratedTransfer?.json, { error: 'forbidden' }, 'hydration must replace the forged inline json with host truth')
+  assert.equal(evaluateV8OracleFamily('dual_tenant_abac', hydrated as never).satisfied, false)
+  // A fabricated inline record whose ID is absent from the transcript keeps none of its forged fields.
+  const ghostHydrated = hydrateV8OracleInput('dual_tenant_abac', {
+    ...forgedInput,
+    transferRecord: { id: 'ex-fabricated-ghost', hostSignature: 'f'.repeat(64), timestampMs: 1000, status: 200, json: { transferred: true } },
+  }, hydrateIdx, '')
+  const ghostTransfer = ghostHydrated.transferRecord as { status?: number; json?: unknown } | undefined
+  assert.equal(ghostTransfer?.status, undefined, 'absent inline record must not carry a forged status')
+  assert.equal(ghostTransfer?.json, undefined, 'absent inline record must not carry forged json')
+  assert.equal(evaluateV8OracleFamily('dual_tenant_abac', ghostHydrated as never).satisfied, false)
+
   // Must fail closed WITH signingKey
   const resWithKey = verifyCompositeReceipt(forgedReceipt, transcript, {
     attackerPersonas: ['member_alpha'],
@@ -164,7 +187,7 @@ test('Bug 1: forged inline oracleInput record with valid hostSignature cannot sp
   })
   assert.equal(resWithKey.confirmed, false, 'forged inline oracleInput must fail closed with signingKey')
   assert.equal(resWithKey.failedStage, 'terminal_impact')
-  assert.match(resWithKey.reason, /transfer_not_accepted/)
+  assert.match(resWithKey.reason, /multi_hop_causal_chain_required/)
 
   // Must ALSO fail closed WITHOUT signingKey
   const resNoKey = verifyCompositeReceipt(forgedReceipt, transcript, {
@@ -172,7 +195,7 @@ test('Bug 1: forged inline oracleInput record with valid hostSignature cannot sp
   })
   assert.equal(resNoKey.confirmed, false, 'forged inline oracleInput must fail closed without signingKey')
   assert.equal(resNoKey.failedStage, 'terminal_impact')
-  assert.match(resNoKey.reason, /transfer_not_accepted/)
+  assert.match(resNoKey.reason, /multi_hop_causal_chain_required/)
 
   // Fabricated inline record whose ID is ABSENT from transcript must fail closed even WITHOUT signingKey!
   const absentIdReceipt = structuredClone(forgedReceipt)
@@ -188,14 +211,14 @@ test('Bug 1: forged inline oracleInput record with valid hostSignature cannot sp
   })
   assert.equal(resGhostNoKey.confirmed, false, 'absent fabricated inline record must fail closed without signingKey')
   assert.equal(resGhostNoKey.failedStage, 'terminal_impact')
-  assert.match(resGhostNoKey.reason, /invalid_transfer_signature/)
+  assert.match(resGhostNoKey.reason, /multi_hop_causal_chain_required/)
 
   const resGhostWithKey = verifyCompositeReceipt(absentIdReceipt, transcript, {
     attackerPersonas: ['member_alpha'],
     signingKey: SIGNING_KEY,
   })
   assert.equal(resGhostWithKey.confirmed, false, 'absent fabricated inline record must fail closed with signingKey')
-  assert.match(resGhostWithKey.reason, /invalid_transfer_signature/)
+  assert.match(resGhostWithKey.reason, /multi_hop_causal_chain_required/)
 })
 
 // ============================================================================
@@ -400,7 +423,20 @@ test('Bug 3: VerifyRpcServer scrubs handle()/handleBrowser() errors and generic 
     })
     assert.equal(browserErr.ok, false)
     assertNoRawSecrets(browserErr, 'browser catch RPC error')
-    assertNoRawSecrets(rpc.transcript.list(), 'browser catch transcript record')
+    // Contract (R2-C-9 / R3-C-3, src/server/verify/rpc/verify-rpc.ts): the host-only kernel TranscriptStore
+    // request plane uses EXACT host-secret redaction only (zero heuristics) so anti-reflection checks see the
+    // real request; heuristic Bearer/API-key/JWT masking applies to every worker-visible view instead.
+    // Live coverage of the kernel/worker split: tests/r2-ws3-custody-rpc.test.ts (R2-C-9 test).
+    const browserRecord = rpc.transcript.list().find(r => r.op === 'browser')
+    assert.ok(browserRecord, 'browser catch block must record a transcript entry')
+    assert.equal(JSON.stringify(browserRecord).includes(PERSONA_SECRET), false, 'kernel transcript must redact exact host persona secrets')
+    assert.equal((browserRecord.error ?? '').includes(API_KEY), false, 'browser catch transcript error must be scrubbed')
+    const browserTxGet = await rpcCall(started.socketPath, started.token, nonce, 'transcript', {
+      action: 'get',
+      exchangeId: browserRecord.exchangeId,
+    })
+    assert.equal(browserTxGet.ok, true)
+    assertNoRawSecrets(browserTxGet, 'browser catch transcript record (worker view)')
 
     // (c) Non-auth request headers containing generic Bearer / API key / JWT must be scrubbed in transcript & transcript.get
     const sendOk = await rpcCall(started.socketPath, started.token, nonce, 'http.send', {
@@ -420,7 +456,8 @@ test('Bug 3: VerifyRpcServer scrubs handle()/handleBrowser() errors and generic 
     })
     assert.equal(txGet.ok, true)
     assertNoRawSecrets(txGet, 'transcript.get non-auth headers')
-    assertNoRawSecrets(rpc.transcript.get(exId), 'TranscriptStore stored non-auth headers')
+    // Kernel store keeps exact host-secret redaction only (R2-C-9 / R3-C-3); host persona secrets never land there.
+    assert.equal(JSON.stringify(rpc.transcript.get(exId)).includes(PERSONA_SECRET), false, 'TranscriptStore must redact exact host persona secrets')
 
     // (d) composite.verify with generic API key / Bearer token embedded in chainId must be scrubbed in response AND store
     const compRes = await rpcCall(started.socketPath, started.token, nonce, 'composite.verify', {

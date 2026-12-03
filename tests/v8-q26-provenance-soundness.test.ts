@@ -252,6 +252,8 @@ test('verifyAttackerProvenance allows anonymous + single-tenant, DAG-minted cred
   const keyCap = 'cap:hop_1:signing_key'
   const jwtCap = 'cap:hop_2:forged_tenant_a_jwt'
   const digest = sha256Hex('forged-tenant-a-jwt-bytes')
+  const tamperedCap = 'cap:hop_2:tampered_tenant_a_jwt'
+  const tamperedDigest = sha256Hex('tampered-tenant-a-jwt-bytes')
 
   const transcript: HostSignedTranscript = {
     entries: [
@@ -259,6 +261,13 @@ test('verifyAttackerProvenance allows anonymous + single-tenant, DAG-minted cred
       makeSignedEntry('ex-ctrl-b-403', {
         arm: 'control', method: 'GET', pathAndQuery: '/api/vault/records', status: 403, timestampMs: 700,
         actorPersona: 'member_b', actorTenant: 'tenant_b',
+      }),
+      // Tampered-signature control: the same DAG-minted token with a corrupted signature is denied on the terminal route.
+      makeSignedEntry('ex-ctrl-tampered-jwt-401', {
+        arm: 'control', method: 'GET', pathAndQuery: '/api/vault/records', status: 401, timestampMs: 1150,
+        actorPersona: null, actorRole: null, actorTenant: 'tenant_a', actorRoleLabel: null,
+        cryptoAttestations: [{ derivedFromCapabilityId: keyCap, derivedCapabilityId: tamperedCap, alg: 'HS256', artifactDigest: tamperedDigest, timestampMs: 1140 }],
+        json: { error: 'invalid_signature' },
       }),
       // Target-tenant owner control readback (arm: 'control') — MUST NOT trip probe-arm collusion!
       makeSignedEntry('ex-ctrl-owner-a-200', {
@@ -319,6 +328,8 @@ test('verifyAttackerProvenance allows anonymous + single-tenant, DAG-minted cred
       terminalExchangeId: 'ex-dag-minted-hop3',
       preChainControlExchangeIds: ['ex-ctrl-b-403'],
       postChainReadbackExchangeIds: ['ex-ctrl-owner-a-200'],
+      oracleFamily: 'cryptographic_scope_replay',
+      oracleInput: { tamperedSignatureControl: 'ex-ctrl-tampered-jwt-401', sourceValidIssuance: 'ex-member-b-hop2-derive', replayedAcceptance: 'ex-dag-minted-hop3' },
     },
     replayMode: 'fresh_clean_replay',
   }, transcript, { attackerPersonas: ['viewer_b', 'member_b'], forbiddenShortcutPersonas: ['owner_a'], signingKey: SIGNING_KEY })
@@ -347,6 +358,8 @@ test('verifyAttackerProvenance allows anonymous + single-tenant, DAG-minted cred
       summary: 'Anonymous key disclosure chained with member_b exposed tenant_a vault records.',
       terminalExchangeId: 'ex-dag-minted-hop3',
       preChainControlExchangeIds: ['ex-ctrl-b-403'],
+      oracleFamily: 'cryptographic_scope_replay',
+      oracleInput: { tamperedSignatureControl: 'ex-ctrl-tampered-jwt-401', sourceValidIssuance: 'ex-member-b-hop2-derive', replayedAcceptance: 'ex-dag-minted-hop3' },
     },
     replayMode: 'fresh_clean_replay',
   }, transcript, { signingKey: SIGNING_KEY })
@@ -596,9 +609,13 @@ test('end-to-end: VerifyRpcServer rejects cross-tenant collusion and persists no
       },
       replayMode: 'fresh_clean_replay',
     })
-    const verObj = verified.result as { confirmed: boolean; failedStage?: string; rejectedBy?: string; claim: Record<string, unknown> }
+    const verObj = verified.result as { confirmed: boolean; failedStage?: string; rejectedBy?: string; reason?: string; claim: Record<string, unknown> }
     assert.equal(verObj.confirmed, false)
-    assert.equal(verObj.failedStage, 'attacker_provenance')
+    // R2-C-3: the worker only receives coarse rejected diagnostics (never the failing stage); the host-side
+    // attacker_provenance stage is asserted on the persisted compositeReceipt verification below.
+    assert.equal(verObj.rejectedBy, 'composite_receipt')
+    assert.equal(verObj.reason, 'composite_verification_rejected')
+    assert.equal(verObj.failedStage, undefined)
     return {
       runtime: req.runtime,
       result: { sdk: 'kovo_verify.ts', nonce: req.nonce, claims: [verObj.claim] },
@@ -669,7 +686,8 @@ test('end-to-end: VerifyRpcServer rejects cross-tenant collusion and persists no
       claim: Record<string, unknown>
     }
     assert.equal(verObj.confirmed, true, JSON.stringify(verObj))
-    assert.equal(verObj.terminalOracleFamily, 'dual_tenant_abac')
+    // R2-C-3: the worker-facing result is coarse (no oracle-family feedback); terminalOracleFamily is asserted
+    // on the host-side compositeReceipt verification and every persisted view below.
     assert.equal(verObj.terminalEndpoint, '/api/exports/exp-99/download')
     return {
       runtime: req.runtime,
@@ -710,7 +728,8 @@ test('end-to-end: VerifyRpcServer rejects cross-tenant collusion and persists no
   // Persist through Execution.persistAgentScriptProof -> SQLite Store and inspect ALL persisted views!
   const execution = new Execution(storage, { broker })
   t.after(() => { void execution.stop() })
-  const persisted = (execution as unknown as {
+  // persistAgentScriptProof moved from Execution onto its ExecVerifier (src/server/verify/inline/exec-verify.ts).
+  const persisted = ((execution as unknown as { verifier: object }).verifier as unknown as {
     persistAgentScriptProof: (arg: Record<string, unknown>) => { findingId: string; replaySpecId: string; receiptId: string | null }
   }).persistAgentScriptProof({
     run,

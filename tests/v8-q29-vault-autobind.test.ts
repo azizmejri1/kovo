@@ -12,6 +12,7 @@
  *  4. Control: without a seal, literal values never produce consumed capabilities.
  */
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
@@ -92,7 +93,11 @@ async function startFixture() {
       }
       if (url.pathname === '/api/signed') {
         const sig = String(req.headers['x-signature'] ?? '')
-        return send(sig.length > 10 ? 200 : 401, { ok: sig.length > 10 })
+        const [jh, jp, js] = sig.split('.')
+        const validJwt = Boolean(jh && jp && js && createHmac('sha256', SIGNING_SECRET).update(`${jh}.${jp}`).digest('base64url') === js)
+        const validHmac = sig === createHmac('sha256', SIGNING_SECRET).update('GET /api/signed').digest('hex')
+        const ok = validJwt || validHmac
+        return send(ok ? 200 : 401, { ok })
       }
       return send(200, { ok: true })
     })
@@ -172,8 +177,10 @@ test('literal sealed order_id auto-binds on http.send, race (every burst exchang
     assert.equal(seal.ok, true, seal.error ?? "")
     const orderHandle = (seal.result as { handle: string }).handle
     assert.equal(orderHandle, 'cap:hop_1:order_id')
+    // Current seal contract: short / low-entropy values (<6 chars) are refused at seal time (fail closed), so they
+    // can never be auto-bound either.
     const shortSeal = await call('capability.seal', { exchangeId: createId, hopReceiptId: '1', slot: 'code', jsonPath: '$.code' })
-    assert.equal(shortSeal.ok, true, shortSeal.error ?? "")
+    assert.equal(shortSeal.ok, false, 'short/trivial value must not be sealable')
 
     // http.send with LITERAL order_id in path (+ short sealed value in query, which must not bind).
     const term = await call('http.send', { method: 'GET', path: `/api/orders/${ORDER_ID}/receipt?code=ab12`, sessionGroupRole: 'probe' })
@@ -222,40 +229,40 @@ test('literal sealed order_id auto-binds on http.send, race (every burst exchang
     }
 
     // value_binding Hop 1 (order created) -> Hop 2 (race settle burst).
-    const raceReceipt = await call('composite.verify', {
-      receipt: {
-        chainId: 'chain-q29-race-binding',
-        terminalVulnClass: 'race_double_spend',
-        hops: [
-          { hopId: 'hop_1', surface: 'http', target: { origin, method: 'POST', pathAndQuery: '/api/orders' }, exchangeIds: [createId], producedCapabilities: [orderHandle], claimedDelta: 'Created order and sealed order_id.' },
-          { hopId: 'hop_2', surface: 'http', target: { origin, method: 'POST', pathAndQuery: '/api/settle' }, exchangeIds: raceResults.map(r => r.exchangeId), consumedCapabilities: [orderHandle], claimedDelta: 'Concurrent settle burst on the same order.' },
-        ],
-        causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: orderHandle }],
-        terminalImpact: { terminalHopId: 'hop_2', summary: 'Order settled twice.', terminalExchangeId: raceResults.find(r => r.status === 200)!.exchangeId, preChainControlExchangeIds: [ctrlId] },
-        replayMode: 'fresh_clean_replay',
-      },
-    })
+    // R2-C-3: the worker-facing composite.verify result is coarse (no stage/edge feedback), so edge verification is
+    // asserted on the host-side verdict for the exact same receipt.
+    const raceReceiptIn = {
+      chainId: 'chain-q29-race-binding',
+      terminalVulnClass: 'race_double_spend',
+      hops: [
+        { hopId: 'hop_1', surface: 'http', target: { origin, method: 'POST', pathAndQuery: '/api/orders' }, exchangeIds: [createId], producedCapabilities: [orderHandle], claimedDelta: 'Created order and sealed order_id.' },
+        { hopId: 'hop_2', surface: 'http', target: { origin, method: 'POST', pathAndQuery: '/api/settle' }, exchangeIds: raceResults.map(r => r.exchangeId), consumedCapabilities: [orderHandle], claimedDelta: 'Concurrent settle burst on the same order.' },
+      ],
+      causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: orderHandle }],
+      terminalImpact: { terminalHopId: 'hop_2', summary: 'Order settled twice.', terminalExchangeId: raceResults.find(r => r.status === 200)!.exchangeId, preChainControlExchangeIds: [ctrlId] },
+      replayMode: 'fresh_clean_replay',
+    }
+    const raceReceipt = await call('composite.verify', { receipt: raceReceiptIn })
     assert.equal(raceReceipt.ok, true, raceReceipt.error ?? "")
-    const raceVerdict = raceReceipt.result as { failedStage?: string; reason: string; verifiedEdges: Array<{ kind: string; verified: boolean }> }
+    const raceVerdict = rpc.verifyComposite(raceReceiptIn)
     assert.notEqual(raceVerdict.failedStage, 'edge_binding', raceVerdict.reason)
     assert.equal(raceVerdict.verifiedEdges.find(e => e.kind === 'value_binding')?.verified, true, raceVerdict.reason)
 
     // Full confirmation on the http.send path.
-    const httpReceipt = await call('composite.verify', {
-      receipt: {
-        chainId: 'chain-q29-http-binding',
-        terminalVulnClass: 'dual_tenant_abac',
-        hops: [
-          { hopId: 'hop_1', surface: 'http', target: { origin, method: 'POST', pathAndQuery: '/api/orders' }, exchangeIds: [createId], producedCapabilities: [orderHandle], claimedDelta: 'Sealed order_id.' },
-          { hopId: 'hop_2', surface: 'http', target: { origin, method: 'GET', pathAndQuery: '/api/orders/x/receipt' }, exchangeIds: [termOut.exchangeId], consumedCapabilities: [orderHandle], claimedDelta: 'Read receipt with literal order_id.' },
-        ],
-        causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: orderHandle }],
-        terminalImpact: { terminalHopId: 'hop_2', summary: 'Foreign receipt exposed.', terminalExchangeId: termOut.exchangeId, preChainControlExchangeIds: [ctrlId] },
-        replayMode: 'fresh_clean_replay',
-      },
-    })
+    const httpReceiptIn = {
+      chainId: 'chain-q29-http-binding',
+      terminalVulnClass: 'dual_tenant_abac',
+      hops: [
+        { hopId: 'hop_1', surface: 'http', target: { origin, method: 'POST', pathAndQuery: '/api/orders' }, exchangeIds: [createId], producedCapabilities: [orderHandle], claimedDelta: 'Sealed order_id.' },
+        { hopId: 'hop_2', surface: 'http', target: { origin, method: 'GET', pathAndQuery: '/api/orders/x/receipt' }, exchangeIds: [termOut.exchangeId], consumedCapabilities: [orderHandle], claimedDelta: 'Read receipt with literal order_id.' },
+      ],
+      causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: orderHandle }],
+      terminalImpact: { terminalHopId: 'hop_2', summary: 'Foreign receipt exposed.', terminalExchangeId: termOut.exchangeId, preChainControlExchangeIds: [ctrlId] },
+      replayMode: 'fresh_clean_replay',
+    }
+    const httpReceipt = await call('composite.verify', { receipt: httpReceiptIn })
     assert.equal(httpReceipt.ok, true, httpReceipt.error ?? "")
-    const httpVerdict = httpReceipt.result as { failedStage?: string; reason: string; verifiedEdges: Array<{ kind: string; verified: boolean }> }
+    const httpVerdict = rpc.verifyComposite(httpReceiptIn)
     assert.notEqual(httpVerdict.failedStage, 'edge_binding', httpVerdict.reason)
     assert.equal(httpVerdict.verifiedEdges.find(e => e.kind === 'value_binding')?.verified, true, httpVerdict.reason)
   } finally {
@@ -281,11 +288,17 @@ test('literal derived JWT and HMAC signature in headers attest derived_crypto_bi
     // Derived JWT handle in a custom header: merged consumed list drives jwt crypto attestation.
     const viaInline = await call('http.send', { method: 'GET', path: '/api/signed', headers: { 'X-Signature': jwtHandle } })
     assert.equal(viaInline.ok, true, viaInline.error ?? "")
+    assert.equal((viaInline.result as { status: number }).status, 200, 'host must interpolate the real derived JWT on the wire')
 
     const hmac = await call('crypto.hmacSign', { secretHandle: signHandle, payload: 'GET /api/signed', alg: 'sha256', encoding: 'hex' })
     assert.equal(hmac.ok, true, hmac.error ?? "")
-    const signature = (hmac.result as { signature: string }).signature
-    const signed = await call('http.send', { method: 'GET', path: '/api/signed', headers: { 'X-Signature': signature } })
+    // Current custody contract (R2-C-4): a sealed-key HMAC returns only an opaque derived `cap:` handle — the raw
+    // signature never reaches the worker — and the host interpolates the real signature on the wire.
+    const hmacOut = hmac.result as { signature?: string; handle: string; derivedHandle: string }
+    assert.equal(hmacOut.signature, undefined, 'raw derived signature must never be returned for a sealed key')
+    assert.ok(hmacOut.handle.startsWith('cap:hop_'), hmacOut.handle)
+    assert.equal(JSON.stringify(hmac.result).includes(SIGNING_SECRET), false, 'raw signing key must never be returned')
+    const signed = await call('http.send', { method: 'GET', path: '/api/signed', headers: { 'X-Signature': hmacOut.handle } })
     assert.equal(signed.ok, true, signed.error ?? "")
     const out = signed.result as { status: number; derivedFromCapabilityIds?: string[] }
     assert.equal(out.status, 200)

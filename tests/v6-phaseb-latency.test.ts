@@ -193,16 +193,24 @@ test('warm pool: a two-slot pool serves many assignments with two launches', asy
 
 test('warm pool: a container that is still running is removed, never parked', async () => {
   const calls: string[][] = []
+  // Lifecycle model: the prewarmed container is `created` while idle (take() health-checks it with
+  // `container inspect` before handing it out); once the session has started it, it is still
+  // `running` when the assignment releases it.
+  let started = false
   const runner: DockerRunner = async (args) => {
     calls.push(args)
     if (args[1] === 'create') return 'created'
-    if (args[1] === 'inspect') return 'running'
+    if (args[1] === 'inspect') return started ? 'running' : 'created'
     return ''
   }
   const pool = new WarmWorkerPool({ cell: 'cell-b', image: 'img', dockerRunner: runner, runLabel: 'run-b', capacity: 1 })
   const name = await pool.take(new AbortController().signal)
   assert.ok(name)
+  assert.equal(calls.some(call => call[1] === 'rm'), false, 'a healthy idle container is handed out, not removed')
+  started = true
   assert.equal(await pool.release(name!), false)
-  assert.ok(calls.some(call => call[1] === 'rm'), 'a non-stopped container is force-removed')
+  assert.ok(calls.some(call => call[1] === 'rm' && call.includes(name!)), 'a non-stopped container is force-removed')
+  assert.equal(pool.stats.idle, 0, 'a running container is never parked')
+  assert.equal(pool.stats.returned, 0)
   await pool.close()
 })

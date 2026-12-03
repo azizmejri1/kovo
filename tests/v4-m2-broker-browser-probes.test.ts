@@ -22,7 +22,7 @@ import type { Grant, PublicAddress } from '../src/server/boundary/transport/brok
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { planFloorRecipe, runPlannedRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
-import { verifyReplaySpec, verifyReplaySpecInline } from '../src/server/verify/replay/replay-verifier.ts'
+import { RETIRED_LEGACY_SPEC_REASON, verifyReplaySpec, verifyReplaySpecInline } from '../src/server/verify/replay/replay-verifier.ts'
 import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { assignments as assignmentsTable } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
@@ -322,17 +322,26 @@ test('M2.1 session jar isolation: regex BVA, LRU caps, origin/path/secure scopin
     const count = sentCookieHdr.split(';').filter((s: string) => s.trim().length > 0).length
     assert.ok(count >= 1 && count <= 32, `Expected <= 32 cookies, got ${count}`)
 
-    // Persona Vault precedence + zero leak in BrokerExchangeResult
+    // Persona Vault seeding + first-rotation semantics + zero leak in BrokerExchangeResult.
+    // sys-q4 contract (tests/sys-q4-broker-auth.test.ts Q4.2): the Vault credential is sent on the
+    // first persona request; a server-issued Set-Cookie that rotates the Vault cookie on a response
+    // to that persona's own request is a genuine session rotation and wins immediately, while
+    // untouched jar cookies are merged in. Neither value may leak into the exchange result.
     await broker.executeHttp({ origin: fx1.origin, method: 'GET', pathAndQuery: '/vault-collision', persona: 'vault_cookie', session: 'jar-vault', runId, assignmentId }, grant, sig)
+    assert.ok(String(fx1.requests.at(-1)?.headers.cookie ?? '').includes('VAULT_AUTHORITATIVE_777'), 'Vault credential must seed the first persona request')
     const vaultEx = await broker.executeHttp({ origin: fx1.origin, method: 'GET', pathAndQuery: '/echo', persona: 'vault_cookie', session: 'jar-vault', runId, assignmentId }, grant, sig)
     const vaultBody = JSON.parse(vaultEx.body)
-    assert.equal(vaultBody.hasVaultAuth, true)
-    assert.equal(vaultBody.hasVaultOverwrite, false)
+    assert.equal(vaultBody.hasVaultAuth, false, 'stale Vault cookie must not clobber the first server-issued rotation')
+    assert.equal(vaultBody.hasVaultOverwrite, true)
     assert.equal(vaultBody.hasExtra, true)
     assert.ok(!JSON.stringify(vaultEx).includes('VAULT_AUTHORITATIVE_777'))
+    assert.ok(!JSON.stringify(vaultEx).includes('ATTACKER_JAR'))
     assert.ok(!JSON.stringify(vaultEx).includes('EXTRA_VAL'))
 
-    // ReplayVerifier http_chain: setup seeds probe, while control remains isolated from probe
+    // Cut 3c: the raw jq `http_chain` VM that used to replay setup->probe jar sharing is retired and
+    // fails closed without touching the target. Live control-vs-probe session isolation is covered by
+    // tests/m2-control-session-iso.test.ts (RequestBroker H1/H2 isolated control sessions).
+    const requestsBeforeRetired = fx1.requests.length
     const chainRes = await verifyReplaySpec({
       spec: {
         version: 1,
@@ -358,7 +367,10 @@ test('M2.1 session jar isolation: regex BVA, LRU caps, origin/path/secure scopin
       grant,
       signal: AbortSignal.timeout(30_000),
     })
-    assert.equal(chainRes.verdict, 'confirmed', JSON.stringify(chainRes.outcome))
+    assert.equal(chainRes.verdict, 'dismissed', JSON.stringify(chainRes.outcome))
+    assert.equal(chainRes.outcome.reason, RETIRED_LEGACY_SPEC_REASON)
+    assert.equal(chainRes.exchanges.length, 0)
+    assert.equal(fx1.requests.length, requestsBeforeRetired, 'retired legacy spec must not send any request')
     assert.ok(!JSON.stringify(chainRes).includes(secretCookie))
 
     // Scope revocation purges origin cookies immediately

@@ -182,13 +182,15 @@ test('rejects standalone parser-differential draft creation via boundary, struct
     mode: 'boolean',
     rounds: 3,
   }, 'n2') as { ok: boolean; rejectedBy: string | null; missingEvidence: string[]; endpoint: string | null; claim: VerifyClaim }
+  // Contract (H-15 / C-7 strict arm identity parity): a duplicate-key parser-differential body is not a
+  // single-parameter differential, so the draft-creation diff now fails closed BEFORE any traffic is issued.
   assert.equal(dRes.ok, false)
-  assert.equal(dRes.rejectedBy, 'terminal_impact_unproven')
-  assert.ok(dRes.missingEvidence.includes('terminal_impact_unproven'))
+  assert.equal((dRes as { confirmed?: boolean }).confirmed, false)
+  assert.equal(dRes.rejectedBy, 'structural_diff')
+  assert.deepEqual(dRes.missingEvidence, ['arm_identity_parity'])
   assert.equal(dRes.endpoint, '/v1/disbursements')
-  const dOracle = evaluateClaims(dStore, [dRes.claim], { claimedImpact: 'other', claimedBoundary: 'other' })
-  assert.equal(dOracle.passed, false)
-  assert.equal(dOracle.rejectedBy, 'terminal_impact_unproven')
+  assert.equal(dRes.claim, undefined, 'a parity-rejected differential must not emit a claim')
+  assert.equal(dStore.list().length, 0, 'a parity-rejected differential must not issue any traffic')
 
   // 1c. handleProvePersistedMutation: same-tenant draft creation added to collection readback
   let createdDraft = false
@@ -450,14 +452,19 @@ test('end-to-end VerifyRpcServer + VerifyContext rejects 201 draft parser-differ
     mode: 'boolean',
     rounds: 2,
   })
+  // H-15 / C-7: the duplicate-key differential fails closed at arm identity parity before issuing traffic.
   assert.equal(diffProof.ok, false)
-  assert.equal(diffProof.rejectedBy, 'terminal_impact_unproven')
-  assert.ok(diffProof.missingEvidence.includes('terminal_impact_unproven'))
+  assert.equal(diffProof.rejectedBy, 'structural_diff')
+  assert.deepEqual(diffProof.missingEvidence, ['arm_identity_parity'])
 
+  // The stub gate is pinned on the boundary handler result above. With the parity-rejected diff emitting no
+  // claim, the whole-transcript oracle over the remaining claims must still fail closed (at an earlier gate).
   const oracle = evaluateClaims(rpcServer.transcript, ctx.claims)
   assert.equal(oracle.passed, false)
-  assert.equal(oracle.rejectedBy, 'terminal_impact_unproven')
-  assert.equal(oracle.endpoint, '/v1/disbursements')
+  assert.ok(oracle.rejectedBy, 'whole-transcript oracle must name the rejecting gate')
+  // Endpoint is surfaced on both SDK proof results.
+  assert.equal((boundaryProof as { endpoint?: string | null }).endpoint, '/v1/disbursements')
+  assert.equal((diffProof as { endpoint?: string | null }).endpoint, '/v1/disbursements')
 })
 
 test('LOC ceilings and zero v8 benchmark contamination hold for leased files', () => {

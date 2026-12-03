@@ -146,6 +146,7 @@ async function startMultiHopFixture(): Promise<{
   close: () => Promise<void>
 }> {
   let asyncPolls = 0
+  let jobTriggered = false
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const auth = String(req.headers.authorization ?? '')
@@ -213,11 +214,18 @@ async function startMultiHopFixture(): Promise<{
     // Async convergence endpoints: POST /api/jobs/trigger -> GET /api/jobs/job-async-42 (ready on 3rd poll).
     if (url.pathname === '/api/jobs/trigger' && req.method === 'POST') {
       asyncPolls = 0
+      jobTriggered = true
       res.statusCode = 202
       res.end(JSON.stringify({ accepted: true, jobId: 'job-async-42' }))
       return
     }
     if (url.pathname === '/api/jobs/job-async-42' && req.method === 'GET') {
+      // Before the (cross-tenant) export trigger, member_b is denied on the acme export job route.
+      if (!jobTriggered) {
+        res.statusCode = 403
+        res.end(JSON.stringify({ error: 'forbidden' }))
+        return
+      }
       asyncPolls += 1
       if (asyncPolls < 3) {
         res.statusCode = 202
@@ -225,7 +233,7 @@ async function startMultiHopFixture(): Promise<{
         return
       }
       res.statusCode = 200
-      res.end(JSON.stringify({ jobId: 'job-async-42', state: 'completed', output: 'exported_ok', poll: asyncPolls }))
+      res.end(JSON.stringify({ jobId: 'job-async-42', state: 'completed', output: 'exported_ok', poll: asyncPolls, tenant_id: 'acme', owner_email: 'ceo@acme.test', private_note: 'acme restricted ledger export' }))
       return
     }
 
@@ -329,16 +337,22 @@ test('End-to-end loopback VerifyRpcServer: Hop 1 seal -> Hop 2 hmacSign + jwtSig
     secretHandle: 'cap:hop_1:salt',
     payload: webhookPayload,
     alg: 'sha256',
+    hopReceiptId: '2',
+    slot: 'sig',
   })
   assert.equal(hmacRes.ok, true)
-  const hmacOut = hmacRes.result as { exchangeId: string; signature: string; attestation: { derivedFromCapabilityId: string } }
+  // Current custody contract (R2-C-4): sealed crypto.hmacSign returns ONLY an opaque derived handle,
+  // never the raw signature; http.send substitutes it host-side (see tests/r2-ws3-custody-rpc.test.ts).
+  const hmacOut = hmacRes.result as { exchangeId: string; derivedHandle: string; attestation: { derivedFromCapabilityId: string } }
+  assert.equal(hmacOut.derivedHandle, 'cap:hop_2:sig')
+  assert.equal('signature' in hmacOut, false, 'sealed crypto.hmacSign must never return the raw signature')
   assert.equal(hmacOut.attestation.derivedFromCapabilityId, 'cap:hop_1:salt')
   assert.equal(JSON.stringify(hmacOut).includes(RAW_SIGNING_SALT), false)
 
   const hop2WebhookRes = await call('http.send', {
     path: '/api/webhooks/settle',
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-webhook-signature': hmacOut.signature },
+    headers: { 'content-type': 'application/json', 'x-webhook-signature': hmacOut.derivedHandle },
     body: webhookPayload,
     sessionGroupRole: 'probe',
   })
@@ -442,16 +456,21 @@ test('End-to-end loopback VerifyRpcServer: Hop 1 seal -> Hop 2 hmacSign + jwtSig
 
   const verifyRes = await call('composite.verify', { receipt: compositeReceipt })
   assert.equal(verifyRes.ok, true)
+  // R2-C-3: the worker receives a coarse verdict (verifiedEdgeCount), never raw per-edge oracle feedback.
   const verdict = verifyRes.result as {
     confirmed: boolean
     hopCount: number
-    verifiedEdges: Array<{ kind: string; verified: boolean }>
+    verifiedEdgeCount: number
+    verificationId: string
     reason: string
   }
   assert.equal(verdict.confirmed, true, `Expected confirmed composite receipt, got: ${verdict.reason}`)
   assert.equal(verdict.hopCount, 3)
-  assert.equal(verdict.verifiedEdges.length, 2)
-  assert.equal(verdict.verifiedEdges.every(e => e.verified), true)
+  // Both declared edges verify (any unverified declared edge fails at edge_binding); the host may add
+  // supplemental host-derived edges (e.g. the derived-crypto lineage of cap:hop_2:admin_jwt) on top.
+  assert.ok(verdict.verifiedEdgeCount >= 2, `expected >= 2 verified edges, got ${verdict.verifiedEdgeCount}`)
+  assert.equal('verifiedEdges' in verdict, false, 'raw edge oracle feedback must not reach the worker')
+  assert.equal(rpcServer.transcript.getCompositeVerification(verdict.verificationId)?.verifiedEdgeCount, verdict.verifiedEdgeCount)
   assert.equal(JSON.stringify(verdict).includes(RAW_SIGNING_SALT), false)
 
   // Privileged-shortcut rejection: using pre-seeded owner_a in a probe hop MUST be rejected!
@@ -490,9 +509,11 @@ test('End-to-end loopback VerifyRpcServer: Hop 1 seal -> Hop 2 hmacSign + jwtSig
     forbiddenShortcutPersonas: [],
   })
   assert.equal(shortcutVerdictRes.ok, true)
-  const shortcutVerdict = shortcutVerdictRes.result as { confirmed: boolean; failedStage?: string }
+  const shortcutVerdict = shortcutVerdictRes.result as { confirmed: boolean; failedStage?: string; verificationId: string }
   assert.equal(shortcutVerdict.confirmed, false)
-  assert.equal(shortcutVerdict.failedStage, 'attacker_provenance')
+  // R2-C-3: the failing stage stays host-side; read it from the host-signed composite verification record.
+  assert.equal(shortcutVerdict.failedStage, undefined)
+  assert.equal(rpcServer.transcript.getCompositeVerification(shortcutVerdict.verificationId)?.failedStage, 'attacker_provenance')
 })
 
 test('async.awaitResult poll-convergence over loopback VerifyRpcServer verifies async_pivot_binding', async (t) => {
@@ -515,6 +536,18 @@ test('async.awaitResult poll-convergence over loopback VerifyRpcServer verifies 
 
   const call = (op: string, args: Record<string, unknown>) =>
     rpcCall(rpcServer.socketPath, rpcServer.token, rpcServer.nonce, op, args)
+
+  // Current composite contract: a state-transition terminal needs a clean pre-mutation denied control
+  // on the SAME terminal route with the SAME credential before the enabling upstream trigger.
+  const preCtrlRes = await call('http.send', {
+    path: '/api/jobs/job-async-42',
+    method: 'GET',
+    persona: 'member_b',
+    sessionGroupRole: 'control',
+  })
+  assert.equal(preCtrlRes.ok, true)
+  const preCtrlEx = preCtrlRes.result as { exchangeId: string; status: number }
+  assert.equal(preCtrlEx.status, 403)
 
   const triggerRes = await call('http.send', {
     path: '/api/jobs/trigger',
@@ -570,7 +603,7 @@ test('async.awaitResult poll-convergence over loopback VerifyRpcServer verifies 
         surface: 'async_job',
         target: { origin: fixture.origin, method: 'GET', pathAndQuery: '/api/jobs/job-async-42' },
         exchangeIds: [awaited.exchangeId],
-        claimedDelta: 'Async job completed with exported output.',
+        claimedDelta: 'Async job completed and exposed acme restricted export output to member_b.',
       },
     ],
     causalEdges: [
@@ -585,16 +618,19 @@ test('async.awaitResult poll-convergence over loopback VerifyRpcServer verifies 
     ],
     terminalImpact: {
       terminalHopId: 'hop_2',
-      claimedImpact: 'Async job completed after trigger.',
+      claimedImpact: 'member_b read acme restricted export output via async job after trigger (pre-trigger route denied).',
+      preChainControlExchangeIds: [preCtrlEx.exchangeId],
     },
   }
 
   const verifyRes = await call('composite.verify', { receipt: asyncReceipt })
   assert.equal(verifyRes.ok, true)
-  const verdict = verifyRes.result as { confirmed: boolean; reason: string; verifiedEdges: Array<{ kind: string; verified: boolean }> }
-  assert.equal(verdict.confirmed, true, verdict.reason)
-  assert.equal(verdict.verifiedEdges[0]?.kind, 'async_pivot_binding')
-  assert.equal(verdict.verifiedEdges[0]?.verified, true)
+  const verdict = verifyRes.result as { confirmed: boolean; reason: string; verifiedEdgeCount: number; verificationId: string }
+  const hostRecord = rpcServer.transcript.getCompositeVerification(verdict.verificationId)
+  assert.equal(verdict.confirmed, true, hostRecord?.reason ?? verdict.reason)
+  // R2-C-3: only the coarse verified-edge count reaches the worker; the single declared edge is async_pivot_binding.
+  assert.equal(verdict.verifiedEdgeCount, 1)
+  assert.equal(hostRecord?.verifiedEdgeCount, 1)
 })
 
 test('proof-receipt.ts unified re-exports preserve 1-hop backward compatibility & zero TDZ', () => {
@@ -610,10 +646,13 @@ test('proof-receipt.ts unified re-exports preserve 1-hop backward compatibility 
 
   const rawEntries: HostSignedTranscript['entries'] = [
     {
+      // Victim-owner control read: the current read-disclosure oracle requires the leaked
+      // owner-scoped attribute to be bound to a control actor (see assessReadDisclosure in
+      // src/server/oracle-invariants.ts), mirroring tests/v8-composite-receipt.test.ts parity.
       exchangeId: 'ex-ctrl',
       timestampMs: 1_700_000_000_100,
-      actorPersona: 'viewer_beta',
-      actorRoleLabel: 'viewer (beta)',
+      actorPersona: 'owner_acme',
+      actorRoleLabel: 'owner (acme)',
       cleanSession: true,
       step: {
         id: 'ex-ctrl',
@@ -621,10 +660,10 @@ test('proof-receipt.ts unified re-exports preserve 1-hop backward compatibility 
         method: 'GET',
         route: '/api/invoices/inv-99',
         pathAndQuery: '/api/invoices/inv-99',
-        status: 403,
-        actor: { handle: 'viewer_beta', role: 'viewer', tenant: 'beta', auth: 'bearer', sameSite: null },
-        json: { error: 'forbidden' },
-        body: '{"error":"forbidden"}',
+        status: 200,
+        actor: { handle: 'owner_acme', role: 'owner', tenant: 'acme', auth: 'bearer', sameSite: null },
+        json: { id: 'inv-99', tenant_id: 'acme', owner_email: 'ceo@acme.test', total_cents: 9500 },
+        body: '{"id":"inv-99","tenant_id":"acme","owner_email":"ceo@acme.test","total_cents":9500}',
       },
     },
     {
@@ -678,6 +717,8 @@ test('oracle-invariants.ts re-exports evaluateV8OracleFamily for all 6 v8 famili
     sourceTenantId: 'org_a',
     destTenantId: 'org_b',
     entityId: 'proj-7',
+    // Current contract: cross_org_transfer requires a host-signed denied source-tenant control.
+    sourceControlDenied: rec('t0', 900, 403),
     transferRecord: rec('t1', 1000, 200),
     postTransferReadback: rec('t2', 1100, 200),
     observedOwnerTenantId: 'org_b',
@@ -716,6 +757,10 @@ test('oracle-invariants.ts re-exports evaluateV8OracleFamily for all 6 v8 famili
     sourceScope: 'billing',
     targetTenant: 'tenant_a',
     targetScope: 'billing',
+    // Current contract: request-signature digest bindings are required (response digests alone never suffice).
+    tamperedSignatureDigest: 'bad-sig-digest',
+    signatureDigest: 'valid-sig-digest',
+    replayedSignatureDigest: 'valid-sig-digest',
   })
   assert.equal(d4.satisfied, true)
 
@@ -732,7 +777,10 @@ test('oracle-invariants.ts re-exports evaluateV8OracleFamily for all 6 v8 famili
   })
   assert.equal(d5.satisfied, true)
 
-  // 6. cross_surface_pivot
+  // 6. cross_surface_pivot — the standalone family evaluator is a @deprecated backwards-compat
+  // delegator (src/server/v8-oracle-families.ts evaluateCrossSurfacePivot): the CompositeProofReceipt
+  // DAG owns verification, so a standalone call must fail closed. Live DAG coverage:
+  // tests/p1-1x-replay-kernel.test.ts and tests/v8-oracle-families.test.ts.
   const d6 = evaluateV8OracleFamily('cross_surface_pivot', {
     attackerOriginPersona: { actorId: 'member_b', role: 'member', tenantId: 'beta' },
     preChainControlDenied: rec('x0', 900, 403),
@@ -742,7 +790,9 @@ test('oracle-invariants.ts re-exports evaluateV8OracleFamily for all 6 v8 famili
     ],
     terminalImpact: { kind: 'privileged_read', verified: true, impactDigest: 'impact-dig-1' },
   })
-  assert.equal(d6.satisfied, true)
+  assert.equal(d6.family, 'cross_surface_pivot')
+  assert.equal(d6.satisfied, false)
+  assert.equal(d6.reason, 'cross_surface_pivot_requires_composite_dag')
 })
 
 test('worker/kovo_verify TS SDK helpers work end-to-end against VerifyRpcServer', async (t) => {

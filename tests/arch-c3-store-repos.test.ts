@@ -87,6 +87,8 @@ test('arch-c3 store export parity: store.ts preserves 100% of public runtime exp
     'InvariantError',
     'MAX_FTS_MAX_BODY_BYTES',
     'MIN_FTS_MAX_BODY_BYTES',
+    // Added by the run-delete active-guard fix (ce141b4a): 409 busy error owned by store.ts.
+    'RunDeleteBusyError',
     'STORE_SCHEMA_VERSION',
     'Store',
     'TenantIsolationError',
@@ -137,6 +139,13 @@ test('arch-c3 store export parity: store.ts preserves 100% of public runtime exp
   ] as const) {
     assert.strictEqual(storeMod[sym], storeSession[sym], `store.${sym} must re-export store-session.${sym}`)
   }
+
+  // RunDeleteBusyError is defined by the store.ts facade itself (not a re-export).
+  const busy = new storeMod.RunDeleteBusyError(['run-a'])
+  assert.ok(busy instanceof Error)
+  assert.equal(busy.name, 'RunDeleteBusyError')
+  assert.equal(busy.status, 409)
+  assert.deepEqual(busy.activeRunIds, ['run-a'])
 
   // Verify repository classes are exported from their respective modules.
   assert.equal(typeof storeSession.StoreSession, 'function')

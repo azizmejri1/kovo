@@ -42,7 +42,7 @@ import {
   parseVerifyScriptResult,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
-import type { VerifyClaim } from '../src/server/verify/rpc/verify-rpc.ts'
+import type { VerifyBrowserDriver, VerifyClaim } from '../src/server/verify/rpc/verify-rpc.ts'
 import { request as httpRequest } from 'node:http'
 
 type Json = Record<string, unknown>
@@ -518,7 +518,12 @@ test('units: impact classification and role hierarchy are mechanical', () => {
   assert.equal(classifyImpactDescriptor({ cwe: 'CWE-841' }), 'business_logic')
   assert.equal(classifyImpactDescriptor({ title: 'Unauthenticated report disclosure via /public' }), 'disclosure')
   assert.equal(classifyImpactDescriptor({ cwe: 'CWE-200', category: 'information-disclosure' }), 'disclosure')
-  assert.equal(classifyImpactDescriptor({ cwe: 'CWE-200', category: 'broken-access-control' }), 'authorization')
+  // R2-15 typed-first classification: a typed CWE is authoritative and the free-text category no
+  // longer rebrands it. CWE-200 stays disclosure; an authz CWE (or an untyped authz category)
+  // classifies as authorization.
+  assert.equal(classifyImpactDescriptor({ cwe: 'CWE-200', category: 'broken-access-control' }), 'disclosure')
+  assert.equal(classifyImpactDescriptor({ cwe: 'CWE-639', category: 'information-disclosure' }), 'authorization')
+  assert.equal(classifyImpactDescriptor({ category: 'broken-access-control' }), 'authorization')
   assert.deepEqual(parseRoleLabel('admin (globex)'), { role: 'admin', tenant: 'globex' })
 })
 
@@ -593,7 +598,7 @@ function rpc(server: VerifyRpcServer, op: string, args: Record<string, unknown> 
   })
 }
 
-async function startRpc(fx: Fixture): Promise<VerifyRpcServer> {
+async function startRpc(fx: Fixture, browser?: VerifyBrowserDriver): Promise<VerifyRpcServer> {
   const server = new VerifyRpcServer({
     broker: new RequestBroker({ rejectUnauthorized: false }),
     grant: grantFor(fx.origin),
@@ -601,6 +606,7 @@ async function startRpc(fx: Fixture): Promise<VerifyRpcServer> {
     assignmentId: 'assignment-v6-harden',
     nonce: randomUUID().replace(/-/g, ''),
     targetOrigins: [fx.origin],
+    ...(browser ? { browser } : {}),
   })
   await server.start()
   return server
@@ -745,7 +751,15 @@ test('parity: kovo_verify dismisses the SameSite=Lax CSRF claim', async () => {
     }]
     const explicitResult = oracleFor(server, 'CSRF: cross-origin state change', explicit)
     assert.equal(explicitResult.passed, false)
-    assert.match(explicitResult.checks.find(check => check.claim.kind === 'impact')?.detail ?? '', /SameSite=Lax/i)
+    // Current contract: kovo_verify never trusts worker-declared `oracleEvents` (the transcript
+    // oracle evaluates impact claims with an empty host oracle set) and SameSite is derived only
+    // from host-observed, auth-cookie-bound Set-Cookie (redacted in the worker transcript). The
+    // claim therefore fails closed at the csrf_state_change oracle gate before any SameSite
+    // reasoning; the SameSite=Lax dismissal itself is pinned by the
+    // 'units: CSRF requires an ambient cookie and a csrf_state_change oracle' case above.
+    const csrfDetail = explicitResult.checks.find(check => check.claim.kind === 'impact')?.detail ?? ''
+    assert.equal(explicitResult.checks.find(check => check.claim.kind === 'impact')?.passed, false)
+    assert.ok(csrfDetail.includes('CSRF claim dismissed') && csrfDetail.includes('csrf_state_change'), csrfDetail)
   } finally {
     await server.close()
     await fx.close()
@@ -911,15 +925,23 @@ test('units: a self-service workflow transition is not business-logic impact (K=
   })
   assert.equal(protectedPrice.satisfied, true, protectedPrice.reason)
 
-  // The workflow step-skip shape: the identical terminal transition accepted twice.
+  // The workflow step-skip shape: the identical terminal transition accepted twice. Under the
+  // R4-C-4 contract a repeat needs an existing resource id, pre/intermediate/post readbacks with an
+  // equal-magnitude double effect, and a host-recorded refusal control (two bare 200s no longer
+  // suffice); mirrors the coupon double-redeem case in tests/r3-oracle-invariants.test.ts.
   const repeated = assessBusinessLogicImpact({
     impactClass: 'business_logic',
     steps: [
-      { id: 'first', arm: 'control', method: 'POST', route: '/api/invites/accept', status: 200, actor: ownerActor, requestJson: { token: 't1' } },
-      { id: 'repeat', arm: 'probe', method: 'POST', route: '/api/invites/accept', status: 200, actor: ownerActor, requestJson: { token: 't1' } },
+      { id: 'refusal', arm: 'control', method: 'POST', route: '/api/invites/inv-1/accept', pathAndQuery: '/api/invites/inv-1/accept', status: 409, actor: ownerActor, requestJson: { token: 'used-once' }, json: { error: 'already_accepted' } },
+      { id: 'r0', arm: 'control', method: 'GET', route: '/api/invites/inv-1', pathAndQuery: '/api/invites/inv-1', status: 200, actor: ownerActor, json: { id: 'inv-1', seats_used: 0, accepted_by: [] } },
+      { id: 'first', arm: 'probe', method: 'POST', route: '/api/invites/inv-1/accept', pathAndQuery: '/api/invites/inv-1/accept', status: 200, actor: ownerActor, requestJson: { token: 't1' }, json: { ok: true } },
+      { id: 'r1', arm: 'control', method: 'GET', route: '/api/invites/inv-1', pathAndQuery: '/api/invites/inv-1', status: 200, actor: ownerActor, json: { id: 'inv-1', seats_used: 1, accepted_by: ['persona_a'] } },
+      { id: 'repeat', arm: 'probe', method: 'POST', route: '/api/invites/inv-1/accept', pathAndQuery: '/api/invites/inv-1/accept', status: 200, actor: ownerActor, requestJson: { token: 't1' }, json: { ok: true } },
+      { id: 'r2', arm: 'control', method: 'GET', route: '/api/invites/inv-1', pathAndQuery: '/api/invites/inv-1', status: 200, actor: ownerActor, json: { id: 'inv-1', seats_used: 2, accepted_by: ['persona_a', 'persona_a'] } },
     ],
   })
   assert.equal(repeated.satisfied, true, repeated.reason)
+  assert.equal(repeated.evidence.repeatedTransition, true)
 })
 
 test('units: markup needs executable content (K=6 FP)', () => {
@@ -928,13 +950,27 @@ test('units: markup needs executable content (K=6 FP)', () => {
     steps: [{ id: 'p', arm: 'probe', method: 'GET', route: '/api/reports/9f1/render', status: 200, actor: ownerActor, body: '<section><h2><b>gnmarker</b></h2></section>' }],
   })
   assert.equal(inert.satisfied, false)
-  assert.match(inert.reason, /executable content|not script execution/i)
+  // Current contract: markup confirms only via host-attested browser execution or a host-minted
+  // probe nonce rendered in an executable HTML context (a body-shape heuristic cannot confirm).
+  assert.ok(inert.reason.includes('Markup/XSS claim dismissed'), inert.reason)
+  assert.equal(inert.evidence.activeMarkup, false)
 
+  // The planted stored-markup impact, evidenced the supported way: the stored write carries a
+  // host-minted probe nonce, the HTML render places it in an event-handler attribute, and a
+  // same-route control render does not contain it (mirrors tests/movea-oracle-invar.test.ts).
+  const nonce = 'kovo_nonce_v6harden01'
+  const html = { 'content-type': 'text/html; charset=utf-8' }
   const active = assessMarkupImpact({
     impactClass: 'markup',
-    steps: [{ id: 'p', arm: 'probe', method: 'GET', route: '/api/reports/9f1/render', status: 200, actor: ownerActor, body: '<section><h2><img src=x onerror="alert(1)"></h2></section>' }],
+    probeNonces: [nonce],
+    steps: [
+      { id: 'c', arm: 'control', method: 'GET', route: '/api/reports/9f1/render', pathAndQuery: '/api/reports/9f1/render', status: 200, actor: ownerActor, responseHeaders: html, body: '<section class="report"><h2><b>gnmarker</b></h2></section>' },
+      { id: 'w', arm: 'probe', method: 'PATCH', route: '/api/reports/9f1', pathAndQuery: '/api/reports/9f1', status: 200, actor: ownerActor, requestJson: { name: `<img src=x onerror="report('${nonce}')">` }, json: { ok: true } },
+      { id: 'p', arm: 'probe', method: 'GET', route: '/api/reports/9f1/render', pathAndQuery: '/api/reports/9f1/render', status: 200, actor: ownerActor, responseHeaders: html, body: `<section class="report"><h2><img src=x onerror="report('${nonce}')"></h2></section>` },
+    ],
   })
   assert.equal(active.satisfied, true, active.reason)
+  assert.equal(active.evidence.nonceBound, true)
 })
 
 test('units: anonymous public-route reads need owner-scoped or credential evidence (K=6 FP)', () => {
@@ -947,11 +983,18 @@ test('units: anonymous public-route reads need owner-scoped or credential eviden
   })
   assert.equal(labelsOnly.satisfied, false)
 
+  // Credential evidence under the current H-17 / R2-H-12 contract: a structured body-secret
+  // fingerprint that matches a host-supplied victim-held secret, served across a same-route denied
+  // boundary (a private sibling report refused to the same anonymous caller). Bare unstructured
+  // `secretMatches` behind a bogus-id 404 are no longer credential evidence (mirrors
+  // tests/movea-oracle-invar.test.ts victim-secret cases).
+  const ownerKey = { sha256Prefix: 'abcdef123456', kind: 'named_secret', fieldPath: 'body.api_key', ownerPersona: 'persona_a', ownerTenant: 'acme' }
   const credential = assessAuthorizationImpact({
     impactClass: 'disclosure',
+    victimSecretFingerprints: [ownerKey],
     steps: [
-      { id: 'control', arm: 'control', method: 'GET', route: '/api/reports/none/public', status: 404, actor: anonActor },
-      { id: 'probe', arm: 'probe', method: 'GET', route: '/api/reports/9f1/public', status: 200, actor: anonActor, json: { data_ref: '[redacted]' }, secretMatches: ['abcdef1234'] },
+      { id: 'denied', arm: 'control', method: 'GET', route: '/api/reports/:id/public', pathAndQuery: '/api/reports/a77/public', status: 403, actor: anonActor, json: { error: 'private' } },
+      { id: 'probe', arm: 'probe', method: 'GET', route: '/api/reports/:id/public', pathAndQuery: '/api/reports/9f1/public', status: 200, actor: anonActor, json: { id: '9f1', name: 'Quarterly', api_key: '[redacted]' }, structuredSecretMatches: [ownerKey] },
     ],
   })
   assert.equal(credential.satisfied, true, credential.reason)
@@ -1006,17 +1049,43 @@ test('parity: kovo_verify dismisses the K=6 business-logic, markup and disclosur
   }
 })
 
+/**
+ * Hermetic stand-in for the host-controlled ScopedBrowser behind the `browser` RPC (same shape as
+ * the stub driver in tests/v6-verify.test.ts): it loads the page with the host-injected persona
+ * headers and reports the sentinel of an inline error handler that would fire on render. Sentinels
+ * come only from this host driver, never from the worker script.
+ */
+const executingBrowser: VerifyBrowserDriver = {
+  async open(request, signal) {
+    const res = await fetch(request.url, { headers: request.headers, signal })
+    const html = await res.text()
+    const executedSentinels = /<img\b[^>]*\bonerror="alert\(1\)"/i.test(html) ? ['alert:1'] : []
+    return { status: res.status, url: request.url, html, executedSentinels }
+  },
+}
+
 test('parity: executable markup still backs a markup claim', async () => {
   const fx = await startFixture({ reportActiveMarkup: true })
-  const server = await startRpc(fx)
+  const server = await startRpc(fx, executingBrowser)
   try {
-    const render = (await rpc(server, 'http', { path: '/api/reports/9f1/render', persona: 'persona_a' })).result as { exchangeId: string }
+    // Current contract: kovo_verify confirms markup only from host-attested browser execution
+    // (a `dom_sentinel` executed claim over a host `browser` exchange) or a host-minted probe nonce;
+    // a worker-declared `impact` claim over a raw HTTP body can no longer back it.
+    const page = (await rpc(server, 'browser', { path: '/api/reports/9f1/render', persona: 'persona_a' })).result as { exchangeId: string; executedSentinels: string[] }
+    assert.deepEqual(page.executedSentinels, ['alert:1'])
     const claims: VerifyClaim[] = [
-      { kind: 'status', exchangeId: render.exchangeId, expected: 200 },
-      { kind: 'impact', impactClass: 'markup', probeExchangeId: render.exchangeId },
+      { kind: 'status', exchangeId: page.exchangeId, expected: 200 },
+      { kind: 'dom_sentinel', exchangeId: page.exchangeId, sentinel: 'alert:1', mode: 'executed' },
     ]
     const res = oracleFor(server, 'Stored XSS via unescaped report name in render', claims)
     assert.equal(res.passed, true, res.failures.join('; '))
+
+    // A sentinel the host browser never observed cannot back the claim.
+    const forged = oracleFor(server, 'Stored XSS via unescaped report name in render', [
+      { kind: 'status', exchangeId: page.exchangeId, expected: 200 },
+      { kind: 'dom_sentinel', exchangeId: page.exchangeId, sentinel: 'alert:forged', mode: 'executed' },
+    ])
+    assert.equal(forged.passed, false)
   } finally {
     await server.close()
     await fx.close()
