@@ -156,6 +156,7 @@
         "buildEvidenceFactGraph"
       ],
       "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
       ]
     },
@@ -201,7 +202,8 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/kernel/fact-graph/builder.ts::buildEvidenceFactGraph"
+        "src/server/kernel/fact-graph/builder.ts::buildEvidenceFactGraph",
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {

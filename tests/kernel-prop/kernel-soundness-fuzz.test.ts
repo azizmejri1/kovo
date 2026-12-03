@@ -563,7 +563,7 @@ describe('Property Family 5: chain completeness & conversion guards', () => {
       const anchor = resolveRoleMutationAnchor({
         termEx: c.termEx, chainEntries: c.chainEntries, segsOf,
         classifyRoleMutation: e => (/^(?:PATCH|PUT)$/.test(e.step.method) && e.step.requestJson && typeof e.step.requestJson === 'object' && 'role' in (e.step.requestJson as object) ? { base: 'users', id: segsOf(e).at(-1)! } : null),
-        isStrictlyAfter: (a, b) => (a.seq ?? 0) > (b.seq ?? 0), is2xx: s => typeof s === 'number' && s >= 200 && s < 300,
+        isStrictlyAfter: (a, b) => (a.seq ?? 0) > (b.seq ?? 0),
         isNonProtectedDownstream: (segs, rec) => isCredentialIssuanceSegments(segs) || segs.includes(rec.id) || segs.includes('me'),
       })
       assert.equal(anchor !== null, c.expectAnchor, `F5-anchor#${i} ${c.kind}`)

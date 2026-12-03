@@ -27,9 +27,9 @@ function encodeBase64Bytes(bytes: Uint8Array | readonly number[]): string {
 }
 
 /** Pure Base64 / Base64URL ASCII decoder (zero Node `Buffer` dependency). */
-export function decodeBase64Ascii(raw: string): string | null {
+export function decodeBase64Ascii(raw: string, minLen = 8): string | null {
   const norm = raw.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '')
-  if (norm.length < 8 || norm.length % 4 === 1) return null
+  if (norm.length < minLen || norm.length % 4 === 1) return null
   const pad = norm.length % 4 === 0 ? norm : norm + '='.repeat(4 - (norm.length % 4))
   const bytes: number[] = []
   for (let i = 0; i < pad.length; i += 4) {

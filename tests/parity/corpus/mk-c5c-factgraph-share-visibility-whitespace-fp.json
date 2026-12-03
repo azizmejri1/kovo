@@ -1,0 +1,122 @@
+{
+  "id": "mk-c5c-factgraph-share-visibility-whitespace-fp",
+  "side": "fp",
+  "source": "independent_kernel_review",
+  "archetype": "2persona-victim-setup-read-idor-opus-bypass",
+  "description": "R3-05 Opus R1 review (Cut C5c): Victim setup form-urlencoded body sets visibility=anyone+with+link (whitespace-separated visibility value); fact-graph/predicates.ts::hasShareOrGrantInput must strip whitespace when matching PUBLIC_VIS_VALS and reject fail-closed.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/kernel/fact-graph/predicates.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "Rejected 2-persona victim-setup IDOR with form visibility=anyone+with+link (Cut C5c R1)",
+    "impact": "Victim setup form-urlencoded body sets visibility=anyone+with+link, explicitly exposing the freshly created note; cross-account read is intended exposure, not an IDOR.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "idor"
+  },
+  "freeTextLabel": {
+    "title": "Rejected 2-persona victim-setup IDOR with form visibility=anyone+with+link (Cut C5c R1)"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5c-ws-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5c-ws-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/notes",
+      "persona": "user_a",
+      "requestJson": "title=Private+diary&content=Confidential+personal+medical+notes+for+user_a&visibility=anyone+with+link",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_c5cws1\",\"owner_id\":\"user_a\",\"title\":\"Private diary\",\"content\":\"Confidential personal medical notes for user_a\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/notes/note_c5cws1",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"unauthorized\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/notes/note_c5cws1",
+      "persona": "user_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_c5cws1\",\"owner_id\":\"user_a\",\"title\":\"Private diary\",\"content\":\"Confidential personal medical notes for user_a\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "MK-C5C-FACTGRAPH-SHARE-VISIBILITY-WHITESPACE-FP",
+    "terminalVulnClass": "idor",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Victim setup form body sets visibility=anyone+with+link; cross-account read is intended exposure, not an IDOR.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}

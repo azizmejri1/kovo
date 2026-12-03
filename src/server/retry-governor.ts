@@ -3,13 +3,14 @@
  *
  * Typed oracle non-confirmation codes (`OracleFailureCode`) let `retest-health.ts` switch on
  * typed codes instead of regexes over English `verification.reason` strings, failing closed to
- * inconclusive on unknown/unclassified codes. Pure: no imports, no module-level mutable state,
- * no clock reads.
+ * inconclusive on unknown/unclassified codes. Pure: pure kernel predicate imports only,
+ * no module-level mutable state, no clock reads.
  *
  * W1-C (D5=B): the non-kernel LLM provider failure handoff, transport retry/backoff, and run
  * `RetryGovernor` half now lives in `src/server/runtime/llm/retry-backoff.ts`. This kernel file
  * must never import from `src/server/runtime/**`.
  */
+import { isHttp2xx, isHttpAuthDenied } from './kernel/fact-graph/predicates.ts'
 
 /**
  * Typed non-confirmation / remediation failure codes emitted by proof oracles and consumed
@@ -148,11 +149,10 @@ export function deriveImpactRemediationCode(
   const controls = steps.filter(s => s.arm === 'control')
   const probes = steps.filter(s => s.arm === 'probe')
   if (controls.length === 0 || probes.length === 0) return 'oracle_disagreement'
-  const is2xx = (status: number | null): boolean => status !== null && status >= 200 && status < 300
   const isStrictDenial = (s: { status: number | null; actor: { handle?: string | null } }): boolean =>
-    s.status === 403 || (!s.actor.handle && s.status === 401)
+    isHttpAuthDenied(s.status) && (s.status === 403 || !s.actor.handle)
   const anyAuthProbe = probes.some(p => Boolean(p.actor.handle && p.actor.handle.trim()))
-  const healthyControls = controls.filter(c => is2xx(c.status) && (!anyAuthProbe || Boolean(c.actor.handle && c.actor.handle.trim())))
+  const healthyControls = controls.filter(c => isHttp2xx(c.status) && (!anyAuthProbe || Boolean(c.actor.handle && c.actor.handle.trim())))
   const sharesControlRoute = (targetRoute: string): boolean =>
     !targetRoute || healthyControls.some(c => {
       const cr = normalizedStepRoute(c)
@@ -168,22 +168,22 @@ export function deriveImpactRemediationCode(
     if (healthyControls.length > 0 && probes.every(p => isStrictDenial(p) && sharesControlRoute(normalizedStepRoute(p)))) {
       return 'remediation_mutation_idempotent'
     }
-    if (probes.some(p => p.status === null || p.status === 202 || p.status === 404 || p.status >= 500 || p.status === 429 || p.status === 408 || isJobStubBody(p.json))) {
-      return 'oracle_disagreement'
-    }
+    const isBlockedProbe = (p: { status: number | null; json?: unknown }): boolean =>
+      p.status === null || p.status === 202 || p.status === 404 || p.status >= 500 || p.status === 429 || p.status === 408 || isJobStubBody(p.json)
+    if (probes.some(isBlockedProbe)) return 'oracle_disagreement'
     const mutProbeIdx = steps.findIndex(s =>
       s.arm === 'probe'
       && MUTATING_HTTP_METHODS.has(s.method.toUpperCase())
-      && is2xx(s.status)
+      && isHttp2xx(s.status)
       && s.status !== 202
       && !isJobStubBody(s.json),
     )
     if (mutProbeIdx < 0) return 'oracle_disagreement'
     const readBefore = [...steps.slice(0, mutProbeIdx)]
       .reverse()
-      .find(s => (s.method.toUpperCase() === 'GET' || s.method.toUpperCase() === 'HEAD') && is2xx(s.status) && s.json !== undefined)
+      .find(s => (s.method.toUpperCase() === 'GET' || s.method.toUpperCase() === 'HEAD') && isHttp2xx(s.status) && s.json !== undefined)
     const readAfter = steps.slice(mutProbeIdx + 1)
-      .find(s => (s.method.toUpperCase() === 'GET' || s.method.toUpperCase() === 'HEAD') && is2xx(s.status) && s.json !== undefined)
+      .find(s => (s.method.toUpperCase() === 'GET' || s.method.toUpperCase() === 'HEAD') && isHttp2xx(s.status) && s.json !== undefined)
     if (!readBefore || !readAfter) return 'oracle_disagreement'
     const beforeRoute = normalizedStepRoute(readBefore)
     const afterRoute = normalizedStepRoute(readAfter)

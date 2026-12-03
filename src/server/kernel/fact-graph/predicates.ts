@@ -26,15 +26,15 @@ const SHARE_PATH_SEGS: ReadonlySet<string> = new Set((
 const VISIBILITY_KEYS: ReadonlySet<string> = new Set(
   'visibility visibilitylevel privacy sharing sharemode audience accesslevel accessmode exposure listed discoverable scope'.split(' '))
 const PUBLIC_VIS_VALS: ReadonlySet<string> = new Set((
-  'public publicread publicwrite publiclink shared sharedlink anyone anyonewithlink authenticated loggedin '
-  + 'everyone world open external all team org organization workspace internal unlisted link linkonly read write').split(' '))
+  'public publicread publicwrite publiclink shared sharedlink anyone anyonewithlink anyonecanview anyonecanread anyonecanedit anyonecanwrite '
+  + 'authenticated loggedin everyone world open external all team org organization workspace internal unlisted link linkonly read write').split(' '))
 const PUBLIC_BOOL_KEYS: ReadonlySet<string> = new Set(
   'public ispublic shared isshared listed islisted discoverable published ispublished visible isvisible anyonecanview worldreadable'.split(' '))
 const PRIVATE_BOOL_KEYS: ReadonlySet<string> = new Set(
   'private isprivate restricted isrestricted hidden ishidden invisible isinvisible unpublished isunpublished'.split(' '))
 const SHARE_LIST_KEYS: ReadonlySet<string> = new Set((
-  'sharedwith share shares collaborator collaborators member members grantee grantees viewer viewers editor editors permission permissions acl role roles'
-).split(' '))
+  'sharedwith sharewith share shares collaborator collaborators member members grantee grantees viewer viewers editor editors permission permissions '
+  + 'acl role roles').split(' '))
 const EXCLUDED_ID_KEYS: ReadonlySet<string> = new Set(
   'userid ownerid tenantid orgid organizationid actorid accountid createdby updatedby'.split(' '))
 const OBJECT_ID_KEYS: ReadonlySet<string> = new Set((
@@ -49,7 +49,6 @@ const pass = (reasonCode?: string): FactPredicateOutcome => (reasonCode ? { ok: 
 const fail = (rejectedBy: string, failedStage: string): FactPredicateOutcome => ({ ok: false, rejectedBy, failedStage })
 const normToken = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim().toLowerCase() : '')
 const normKey = (k: string): string => k.trim().toLowerCase().replace(/[_-]+/g, '')
-
 /** True iff `key` is a non-substantive metadata/envelope key (e.g. `ok`, `status`, `message`, `id`). */
 export const isSubstantiveMetaKey = (key: string): boolean => META_KEYS.has(normKey(key))
 
@@ -68,44 +67,27 @@ export function hasSubstantiveJson(node: unknown, depth = 0): boolean {
 }
 
 /** True iff `key` names a valid resource/object ID field (excluding user/owner/tenant/org keys). */
-export function isObjectIdKey(key: string): boolean {
-  const nk = normKey(key)
-  return nk.length > 0 && !EXCLUDED_ID_KEYS.has(nk) && OBJECT_ID_KEYS.has(nk)
-}
-
+export const isObjectIdKey = (key: string): boolean => { const nk = normKey(key); return nk.length > 0 && !EXCLUDED_ID_KEYS.has(nk) && OBJECT_ID_KEYS.has(nk) }
 /** Pure HTTP 2xx status predicate (200..299 inclusive; rejects null/undefined/NaN/non-2xx). */
-export function isHttp2xx(status: number | null | undefined): boolean {
-  return typeof status === 'number' && status >= HTTP_SUCCESS_MIN && status <= HTTP_SUCCESS_MAX
-}
-
+export const isHttp2xx = (status: number | null | undefined): boolean =>
+  typeof status === 'number' && status >= HTTP_SUCCESS_MIN && status <= HTTP_SUCCESS_MAX
 /** Pure HTTP 401/403 authorization-denial status predicate. */
-export function isHttpAuthDenied(status: number | null | undefined): boolean {
-  return status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN
-}
-
+export const isHttpAuthDenied = (status: number | null | undefined): boolean => status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN
 /** Pure HTTP 401/403/404 denied-control status predicate. */
-export function isHttpDeniedOrNotFound(status: number | null | undefined): boolean {
-  return status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN || status === HTTP_NOT_FOUND
-}
-
+export const isHttpDeniedOrNotFound = (status: number | null | undefined): boolean =>
+  status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN || status === HTTP_NOT_FOUND
 /** Dual-polarity strict probe success: 2xx, semantic `ok`, substantive, non-stub, non-masked. */
-export function isSubstantiveSuccess(exchange: FactExchange): boolean {
-  if (!isHttp2xx(exchange.status)) return false
-  return exchange.semanticOutcome === 'ok' && !exchange.hasTypedDenialError && exchange.isSubstantive && !exchange.isJobStub && !exchange.isMasked
-}
-
+export const isSubstantiveSuccess = (exchange: FactExchange): boolean =>
+  isHttp2xx(exchange.status) && exchange.semanticOutcome === 'ok' && !exchange.hasTypedDenialError
+  && exchange.isSubstantive && !exchange.isJobStub && !exchange.isMasked
 /** Dual-polarity strict auth denial: 401/403 or typed structured denial without substantive data. */
-export function isAuthDenied(exchange: FactExchange): boolean {
-  if (isHttpAuthDenied(exchange.status)) return true
-  return STRUCTURED_TRANSPORTS.has(exchange.transport) && exchange.semanticOutcome === 'denied' && exchange.hasTypedDenialError && !exchange.isSubstantive
-}
-
+export const isAuthDenied = (exchange: FactExchange): boolean =>
+  isHttpAuthDenied(exchange.status)
+  || (STRUCTURED_TRANSPORTS.has(exchange.transport) && exchange.semanticOutcome === 'denied' && exchange.hasTypedDenialError && !exchange.isSubstantive)
 /** Dual-polarity strict not-found outcome: 404/410 or typed structured not_found without substantive data. */
-export function isNotFoundOutcome(exchange: FactExchange): boolean {
-  const st = exchange.status
-  if (st === HTTP_NOT_FOUND || st === HTTP_GONE) return true
-  return STRUCTURED_TRANSPORTS.has(exchange.transport) && exchange.semanticOutcome === 'not_found' && exchange.hasTypedDenialError && !exchange.isSubstantive
-}
+export const isNotFoundOutcome = (exchange: FactExchange): boolean =>
+  exchange.status === HTTP_NOT_FOUND || exchange.status === HTTP_GONE
+  || (STRUCTURED_TRANSPORTS.has(exchange.transport) && exchange.semanticOutcome === 'not_found' && exchange.hasTypedDenialError && !exchange.isSubstantive)
 
 function collectRequestParts(exchange: FactExchange): string[] {
   const parts: string[] = []
@@ -131,34 +113,81 @@ export function hasReflectionInRequest(exchange: FactExchange, needle: string): 
   if (trimmed.length < 4) return false
   const parts = collectRequestParts(exchange)
   if (parts.length === 0) return false
-  const rawJoined = parts.join(' ')
-  const rawConcat = parts.join('')
-  const b64Cores = threeAlignmentBase64Cores(trimmed)
+  const rawJoined = parts.join(' '), rawConcat = parts.join(''), b64Cores = threeAlignmentBase64Cores(trimmed)
   if (b64Cores.some(c => rawJoined.includes(c) || rawConcat.includes(c))) return true
   const decodedParts: string[] = []
   for (const part of parts) {
     const canon = canonicalizeReflectionText(part)
     if (canon.malformed) return true
     decodedParts.push(canon.text)
-    for (const m of part.match(B64_CHUNK_RE) ?? []) {
-      const dec = decodeBase64Ascii(m)
-      if (dec) decodedParts.push(canonicalizeReflectionText(dec).text)
-    }
+    for (const m of part.match(B64_CHUNK_RE) ?? []) { const dec = decodeBase64Ascii(m); if (dec) decodedParts.push(canonicalizeReflectionText(dec).text) }
   }
-  const decodedSpace = decodedParts.join(' ')
-  const decodedConcat = decodedParts.join('')
+  const decodedSpace = decodedParts.join(' '), decodedConcat = decodedParts.join('')
   if (b64Cores.some(c => decodedSpace.includes(c) || decodedConcat.includes(c))) return true
   const needleLow = canonicalizeReflectionText(trimmed).text.toLowerCase()
-  const spaceLow = decodedSpace.toLowerCase()
-  const concatLow = decodedConcat.toLowerCase()
+  const spaceLow = decodedSpace.toLowerCase(), concatLow = decodedConcat.toLowerCase()
   if (spaceLow.includes(needleLow) || concatLow.includes(needleLow)) return true
   if (needleLow.length < MIN_SLIDING_WINDOW) return false
   const limit = Math.min(needleLow.length - MIN_SLIDING_WINDOW + 1, MAX_WINDOWS)
   for (let i = 0; i < limit; i += 1) {
-    const win = needleLow.slice(i, i + MIN_SLIDING_WINDOW)
-    if (spaceLow.includes(win) || concatLow.includes(win)) return true
+    const w = needleLow.slice(i, i + MIN_SLIDING_WINDOW); if (spaceLow.includes(w) || concatLow.includes(w)) return true
   }
   return false
+}
+
+type ShareGrantKind = 'visibility' | 'public_bool' | 'private_bool' | 'share_list'
+
+function scanShareOrGrantPayload(opts: {
+  pathAndQuery?: string | null; requestJson?: unknown; requestBody?: string | null
+  responseJson?: unknown; extraBlockedTokens?: readonly string[]; signals: Set<string>
+}): void {
+  const blocked = new Set((opts.extraBlockedTokens ?? []).map(t => t.trim().toLowerCase()).filter(Boolean))
+  const classifyKey = (rawKey: string, inherited: ShareGrantKind | null): { kind: ShareGrantKind | null; seg: string } => {
+    const segs = rawKey.trim().split(/[\[\].]+/).filter(Boolean)
+    for (let i = segs.length - 1; i >= 0; i -= 1) {
+      const nk = normKey(segs[i]!)
+      if (VISIBILITY_KEYS.has(nk)) return { kind: 'visibility', seg: nk }
+      if (PUBLIC_BOOL_KEYS.has(nk)) return { kind: 'public_bool', seg: nk }
+      if (PRIVATE_BOOL_KEYS.has(nk)) return { kind: 'private_bool', seg: nk }
+      if (SHARE_LIST_KEYS.has(nk)) return { kind: 'share_list', seg: nk }
+    }
+    return { kind: inherited, seg: segs.length > 0 ? normKey(segs[segs.length - 1]!) : '' }
+  }
+  const walk = (node: unknown, rawKey: string, inherited: ShareGrantKind | null, depth: number): void => {
+    if (depth > 6 || node === null || node === undefined) return
+    const { kind, seg } = rawKey ? classifyKey(rawKey, inherited) : { kind: inherited, seg: '' }
+    const isPubBool = kind === 'public_bool' || PUBLIC_BOOL_KEYS.has(seg)
+    const isPrivBool = kind === 'private_bool' || PRIVATE_BOOL_KEYS.has(seg)
+    if (typeof node === 'boolean' || typeof node === 'number') {
+      if (isPubBool && (node === true || node === 1)) opts.signals.add(`public_bool:${seg}`)
+      if (isPrivBool && (node === false || node === 0)) opts.signals.add(`negated_private:${seg}`)
+      if (kind === 'share_list' && node === true) opts.signals.add(`share_grant:${seg}`)
+    } else if (typeof node === 'string') {
+      const s = node.trim(); if (!s) return
+      if (depth === 0 && /^[\[{]/.test(s)) { try { walk(JSON.parse(s) as unknown, '', null, 1); return } catch { /* fall through */ } }
+      if (depth === 0 && s.includes('=')) { for (const [k, v] of new URLSearchParams(s).entries()) walk(v, k, null, 1); return }
+      if (depth > 0 && /^[\[{]/.test(s)) { try { walk(JSON.parse(s) as unknown, '', kind, depth + 1) } catch { /* fall through */ } }
+      if (blocked.has(s.toLowerCase())) opts.signals.add('blocked_token')
+      const nv = s.toLowerCase().replace(/[\s_-]+/g, '')
+      if ((kind === 'visibility' || VISIBILITY_KEYS.has(seg)) && PUBLIC_VIS_VALS.has(nv)) opts.signals.add(`visibility:${seg}=${nv}`)
+      if (isPubBool && /^(?:true|1|yes|on)$/.test(nv)) opts.signals.add(`public_bool:${seg}`)
+      if (isPrivBool && /^(?:false|0|no|off)$/.test(nv)) opts.signals.add(`negated_private:${seg}`)
+      const nonGrant = /^(?:false|0|no|off|none|null)$/.test(nv) || ((seg === 'role' || seg === 'roles') && (nv === 'private' || nv === 'owner'))
+      if (kind === 'share_list' && nv.length > 0 && !nonGrant) opts.signals.add(`share_grant:${seg}`)
+    } else if (Array.isArray(node)) {
+      if (kind === 'share_list' && node.length > 0) opts.signals.add(`share_list:${seg}`)
+      for (const item of node.slice(0, 32)) walk(item, '', kind, depth + 1)
+    } else if (typeof node === 'object') {
+      const entries = Object.entries(node as Record<string, unknown>)
+      if (kind === 'share_list' && entries.length > 0) opts.signals.add(`share_obj:${seg}`)
+      for (const [k, v] of entries) walk(v, k, kind, depth + 1)
+    }
+  }
+  const pq = (opts.pathAndQuery ?? '').trim(), qIdx = pq.indexOf('?')
+  if (qIdx >= 0) for (const [k, v] of new URLSearchParams(pq.slice(qIdx + 1).split('#', 1)[0] ?? '').entries()) walk(v, k, null, 1)
+  walk(opts.requestJson, '', null, 0)
+  if (typeof opts.requestBody === 'string') walk(opts.requestBody, '', null, 0)
+  if (opts.responseJson !== undefined) walk(opts.responseJson, '', null, 0)
 }
 
 /** Pure scanner for share/grant/visibility/negated-private intent in request/response payloads. */
@@ -167,34 +196,17 @@ export function detectShareOrGrantSignals(exchange: FactExchange, includeRespons
   const pathSegs = (exchange.pathAndQuery.split(/[?#]/, 1)[0] ?? '').toLowerCase().split('/').filter(Boolean)
   if (pathSegs.some(s => SHARE_PATH_SEGS.has(s))) signals.add('path_share_grant')
   if (exchange.transport !== 'rest' && SHARE_OP_RE.test(exchange.opId)) signals.add('op_share_grant')
-  const walk = (node: unknown, key: string, depth: number): void => {
-    if (depth > 6 || node === null || node === undefined) return
-    const seg = normKey(key.trim().split(/[\[\].]+/).filter(Boolean).at(-1) ?? '')
-    if (typeof node === 'boolean' || typeof node === 'number') {
-      if (PUBLIC_BOOL_KEYS.has(seg) && (node === true || node === 1)) signals.add(`public_bool:${seg}`)
-      if (PRIVATE_BOOL_KEYS.has(seg) && (node === false || node === 0)) signals.add(`negated_private:${seg}`)
-    } else if (typeof node === 'string') {
-      const nv = normKey(node)
-      if (VISIBILITY_KEYS.has(seg) && PUBLIC_VIS_VALS.has(nv)) signals.add(`visibility:${seg}=${nv}`)
-      if (PUBLIC_BOOL_KEYS.has(seg) && /^(?:true|1|yes|on)$/.test(nv)) signals.add(`public_bool:${seg}`)
-      if (PRIVATE_BOOL_KEYS.has(seg) && /^(?:false|0|no|off)$/.test(nv)) signals.add(`negated_private:${seg}`)
-      if (SHARE_LIST_KEYS.has(seg) && nv.length > 0 && !/^(?:false|0|no|off|none|null|private|owner)$/.test(nv)) signals.add(`share_grant:${seg}`)
-    } else if (Array.isArray(node)) {
-      if (SHARE_LIST_KEYS.has(seg) && node.length > 0) signals.add(`share_list:${seg}`)
-      for (const item of node.slice(0, 32)) walk(item, seg, depth + 1)
-    } else if (typeof node === 'object') {
-      const entries = Object.entries(node as Record<string, unknown>)
-      if (SHARE_LIST_KEYS.has(seg) && entries.length > 0) signals.add(`share_obj:${seg}`)
-      const inVis = VISIBILITY_KEYS.has(seg)
-      for (const [k, v] of entries) walk(v, inVis && typeof v === 'string' ? seg : k, depth + 1)
-    }
-  }
-  const qIdx = exchange.pathAndQuery.indexOf('?')
-  if (qIdx >= 0) for (const [k, v] of new URLSearchParams(exchange.pathAndQuery.slice(qIdx + 1).split('#', 1)[0] ?? '').entries()) walk(v, k, 1)
-  walk(exchange.requestJson, '', 0)
-  if (includeResponse) walk(exchange.responseJson, '', 0)
+  scanShareOrGrantPayload({
+    pathAndQuery: exchange.pathAndQuery, requestJson: exchange.requestJson, requestBody: exchange.requestBody,
+    responseJson: includeResponse ? exchange.responseJson : undefined, signals,
+  })
   return [...signals]
 }
+
+/** Fail-closed scanner for public/shared/negated-private/blocked-token inputs across query, JSON, JSON-in-string, and form bodies. */
+export const hasShareOrGrantInput = (input: {
+  pathAndQuery?: string | null; requestJson?: unknown; requestBody?: string | null; extraBlockedTokens?: readonly string[]
+}): boolean => { const signals = new Set<string>(); scanShareOrGrantPayload({ ...input, signals }); return signals.size > 0 }
 
 /** Reject when anonymous 2xx/substantive access overlaps the target object/operation, or anchor declared public visibility. */
 export function hasPublicAccessVeto(graph: EvidenceFactGraph, query: PublicAccessVetoQuery): FactPredicateOutcome {
@@ -295,17 +307,14 @@ function exchangeMentionsMarker(exchange: FactExchange, markerLow: string): bool
   }
   return walk(exchange.requestJson, 0) || walk(exchange.responseJson, 0)
 }
-
 /** Verify post-probe readback bound to innermost target object ID, exact expected persona, and untainted marker provenance. */
 export function verifyTargetBoundReadback(graph: EvidenceFactGraph, query: TargetBoundReadbackQuery): FactPredicateOutcome {
   if (!graph.integrity.ok) return fail('transcript_integrity_failed', 'target_bound_readback')
-  const probe = graph.exchangesById.get(query.probeExchangeId)
-  const rb = graph.exchangesById.get(query.readbackExchangeId)
+  const probe = graph.exchangesById.get(query.probeExchangeId), rb = graph.exchangesById.get(query.readbackExchangeId)
   if (!probe || !rb || probe.exchangeId === rb.exchangeId) return fail('missing_probe_or_readback', 'target_bound_readback')
   if (rb.seq <= probe.seq) return fail('readback_not_after_probe', 'target_bound_readback')
   if (rb.origin !== probe.origin || !rb.isReadOperation) return fail('readback_invalid_operation', 'target_bound_readback')
-  const wantPersona = normToken(query.expectedPersona)
-  const wantObj = normToken(query.targetObjectId)
+  const wantPersona = normToken(query.expectedPersona), wantObj = normToken(query.targetObjectId)
   if (!wantPersona || rb.canonicalActor !== wantPersona) return fail('readback_persona_mismatch', 'target_bound_readback')
   if (!wantObj) return fail('missing_target_object_id', 'target_bound_readback')
   const excluded = [probe.exchangeId, rb.exchangeId, ...(query.anchorExchangeId ? [query.anchorExchangeId] : [])]
@@ -322,17 +331,13 @@ export function verifyTargetBoundReadback(graph: EvidenceFactGraph, query: Targe
   const marker = (query.expectedMarker ?? '').trim()
   if (marker.length < 4) return fail('missing_readback_marker', 'target_bound_readback')
   if (query.requireMintedMarker && !graph.mintedCanaries.some(c => c.value === marker)) return fail('unminted_readback_marker', 'target_bound_readback')
-  const markerLow = marker.toLowerCase()
-  const allowed = new Set([probe.exchangeId, rb.exchangeId, ...(query.allowedMarkerExchangeIds ?? [])])
-  for (const ex of graph.exchanges) {
-    if (!allowed.has(ex.exchangeId) && ex.seq < rb.seq && exchangeMentionsMarker(ex, markerLow)) {
-      return fail('tainted_marker_provenance', 'target_bound_readback')
-    }
+  const markerLow = marker.toLowerCase(), allowed = new Set([probe.exchangeId, rb.exchangeId, ...(query.allowedMarkerExchangeIds ?? [])])
+  if (graph.exchanges.some(ex => !allowed.has(ex.exchangeId) && ex.seq < rb.seq && exchangeMentionsMarker(ex, markerLow))) {
+    return fail('tainted_marker_provenance', 'target_bound_readback')
   }
   return containsMarkerInInnermostObject(rb.responseJson, markerLow, wantObj)
     ? pass('target_bound_readback_verified') : fail('readback_innermost_object_mismatch', 'target_bound_readback')
 }
-
 /** Exhaustive dispatcher for declarative clause evaluation over an `EvidenceFactGraph`. */
 export function evaluateFactGraphPredicate(graph: EvidenceFactGraph, check: FactGraphPredicateQuery): FactPredicateOutcome {
   switch (check.kind) {

@@ -24,6 +24,7 @@ import { z } from 'zod'
 import { originsAgree } from '../../v8-oracle-families.ts'
 import { canonicalNonAuthQuery } from '../../v8-oracle-hydrate.ts'
 import { isDistinctCrossRouteExportReadback } from '../invariants/state-witness.ts'
+import { isHttp2xx } from '../fact-graph/predicates.ts'
 
 /** Readback-independence witness (`kernel/invariants/state-witness.ts`, V9-C1); re-exported for API compatibility. */
 export { isDistinctCrossRouteExportReadback }
@@ -114,7 +115,6 @@ export function resolveRoleMutationAnchor<E extends ConversionEntryLike & { repl
   segsOf: (e: E) => readonly string[] | null
   classifyRoleMutation: (e: E) => { base: string; id: string } | null
   isStrictlyAfter: (later: E, earlier: E) => boolean
-  is2xx: (st: number | null | undefined) => boolean
   isNonProtectedDownstream: (segs: readonly string[], rec: { base: string; id: string }) => boolean
 }): { mutEx: E; rec: { base: string; id: string }; includeTermInHint: boolean } | null {
   const t = p.termEx
@@ -125,13 +125,13 @@ export function resolveRoleMutationAnchor<E extends ConversionEntryLike & { repl
   if (!tSegs || !isCredentialIssuanceSegments(tSegs)) return null
   let found: { mutEx: E; rec: { base: string; id: string } } | null = null
   for (const e of p.chainEntries) {
-    if (e.exchangeId === t.exchangeId || e.step.arm === 'control' || e.replayAttempt === 'ablation_control' || !p.is2xx(e.step.status) || !p.isStrictlyAfter(t, e)) continue
+    if (e.exchangeId === t.exchangeId || e.step.arm === 'control' || e.replayAttempt === 'ablation_control' || !isHttp2xx(e.step.status) || !p.isStrictlyAfter(t, e)) continue
     const rec = p.classifyRoleMutation(e)
     if (rec && (!found || p.isStrictlyAfter(e, found.mutEx))) found = { mutEx: e, rec }
   }
   if (!found) return null
   const hasDownstreamNonCredentialHop = p.chainEntries.some(e => {
-    if (e.exchangeId === found!.mutEx.exchangeId || e.exchangeId === t.exchangeId || e.step.arm === 'control' || e.replayAttempt === 'ablation_control' || !p.is2xx(e.step.status) || !p.isStrictlyAfter(e, found!.mutEx)) return false
+    if (e.exchangeId === found!.mutEx.exchangeId || e.exchangeId === t.exchangeId || e.step.arm === 'control' || e.replayAttempt === 'ablation_control' || !isHttp2xx(e.step.status) || !p.isStrictlyAfter(e, found!.mutEx)) return false
     const segs = p.segsOf(e)
     return Boolean(segs && !p.isNonProtectedDownstream(segs, found!.rec))
   })

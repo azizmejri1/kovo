@@ -38,12 +38,12 @@ const JOB_STUB_STATUSES: ReadonlySet<string> = new Set([
 const MASKED_VAL_RE = /^(?:[*•xX#]{3,}|\[?(?:redacted|masked|hidden|censored)\]?|<redacted>|\*{2,}[^*]{0,4}|[^*]{0,4}\*{3,})$/i
 const LOGIN_HTML_RE = /<input\b[^>]*type\s*=\s*["']?password["']?|<form\b[^>]*action\s*=\s*["'][^"']*(?:login|signin|sign-in|auth)/i
 const PLAIN_DENIAL_RE = /^\s*(?:unauthorized|unauthenticated|forbidden|access\s+denied|permission\s+denied|not\s+found|login\s+required)\b/i
-const TYPED_DENIAL_CODES: ReadonlySet<string> = new Set([
-  'UNAUTHENTICATED', 'UNAUTHORIZED', 'UNAUTHORISED', 'FORBIDDEN', 'ACCESS_DENIED', 'PERMISSION_DENIED',
-  'NOT_AUTHORIZED', 'NOT_AUTHENTICATED', 'AUTH_REQUIRED', 'AUTHENTICATION_REQUIRED', 'LOGIN_REQUIRED',
-  'INSUFFICIENT_PERMISSIONS', 'SESSION_EXPIRED', 'NOT_FOUND', 'RESOURCE_NOT_FOUND', 'NOTFOUND',
-])
-const TYPED_DENIAL_NUMS: ReadonlySet<number> = new Set([401, 403, 404, 410, -32001, -32003, -32004])
+const TYPED_DENIAL_CODES: ReadonlySet<string> = new Set((
+  'UNAUTHENTICATED UNAUTHORIZED UNAUTHORISED FORBIDDEN ACCESS_DENIED PERMISSION_DENIED NOT_AUTHORIZED NOT_AUTHENTICATED '
+  + 'AUTH_REQUIRED AUTHENTICATION_REQUIRED LOGIN_REQUIRED INSUFFICIENT_PERMISSIONS SESSION_EXPIRED').split(' '))
+const TYPED_NOT_FOUND_CODES: ReadonlySet<string> = new Set(['NOT_FOUND', 'RESOURCE_NOT_FOUND', 'NOTFOUND'])
+const TYPED_DENIAL_NUMS: ReadonlySet<number> = new Set([401, 403, -32001, -32003])
+const TYPED_NOT_FOUND_NUMS: ReadonlySet<number> = new Set([404, 410, -32004])
 
 const normKey = (k: string): string => k.trim().toLowerCase().replace(/[_-]+/g, '')
 const normLower = (v: string | null | undefined): string | null => (typeof v === 'string' && v.trim() ? v.trim().toLowerCase() : null)
@@ -62,19 +62,22 @@ function parseJsonSafe(raw: string | null | undefined): unknown {
   try { return JSON.parse(t) as unknown } catch { return undefined }
 }
 
-function errorHasTypedCode(err: unknown): boolean {
+/** Pure typed structured-error classifier (GraphQL / tRPC / JSON-RPC auth-denial and not-found codes). */
+export function errorObjMatchesTypedCode(err: unknown, want: 'denied' | 'not_found' | 'any' = 'any'): boolean {
   if (!err || typeof err !== 'object' || Array.isArray(err)) return false
   const rec = err as Record<string, unknown>
-  if (rec.json && typeof rec.json === 'object' && !Array.isArray(rec.json)) return errorHasTypedCode(rec.json)
-  const ext = rec.extensions && typeof rec.extensions === 'object' ? rec.extensions as Record<string, unknown> : undefined
-  const data = rec.data && typeof rec.data === 'object' ? rec.data as Record<string, unknown> : undefined
-  const extHttp = ext?.http && typeof ext.http === 'object' ? ext.http as Record<string, unknown> : undefined
+  if (rec.json && typeof rec.json === 'object' && !Array.isArray(rec.json)) return errorObjMatchesTypedCode(rec.json, want)
+  const ext = rec.extensions && typeof rec.extensions === 'object' && !Array.isArray(rec.extensions) ? rec.extensions as Record<string, unknown> : undefined
+  const data = rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data) ? rec.data as Record<string, unknown> : undefined
+  const extHttp = ext?.http && typeof ext.http === 'object' && !Array.isArray(ext.http) ? ext.http as Record<string, unknown> : undefined
+  const matchNum = (n: number): boolean => (want !== 'not_found' && TYPED_DENIAL_NUMS.has(n)) || (want !== 'denied' && TYPED_NOT_FOUND_NUMS.has(n))
+  const matchStr = (s: string): boolean => (want !== 'not_found' && TYPED_DENIAL_CODES.has(s)) || (want !== 'denied' && TYPED_NOT_FOUND_CODES.has(s))
   const vals = [ext?.code, data?.code, rec.code, rec.type, data?.httpStatus, ext?.status, extHttp?.status, rec.status, rec.statusCode]
   return vals.some(raw => {
-    if (typeof raw === 'number' && Number.isFinite(raw)) return TYPED_DENIAL_NUMS.has(raw)
+    if (typeof raw === 'number' && Number.isFinite(raw)) return matchNum(raw)
     if (typeof raw !== 'string') return false
     const t = raw.trim()
-    return /^\d{3}$/.test(t) ? TYPED_DENIAL_NUMS.has(Number(t)) : TYPED_DENIAL_CODES.has(t.toUpperCase().replace(/[\s-]+/g, '_'))
+    return /^\d{3}$/.test(t) ? matchNum(Number(t)) : matchStr(t.toUpperCase().replace(/[\s-]+/g, '_'))
   })
 }
 
@@ -84,10 +87,10 @@ function detectTypedStructuredDenial(transport: string, denialReason: string | u
   if (!responseJson || typeof responseJson !== 'object') return false
   if (transport === 'graphql') {
     const errs = (responseJson as Record<string, unknown>).errors
-    return Array.isArray(errs) && errs.length > 0 && errs.some(errorHasTypedCode)
+    return Array.isArray(errs) && errs.length > 0 && errs.some(e => errorObjMatchesTypedCode(e, 'any'))
   }
   const items = Array.isArray(responseJson) ? responseJson : [responseJson]
-  return items.length > 0 && items.every(it => Boolean(it && typeof it === 'object' && errorHasTypedCode((it as Record<string, unknown>).error)))
+  return items.length > 0 && items.every(it => Boolean(it && typeof it === 'object' && errorObjMatchesTypedCode((it as Record<string, unknown>).error, 'any')))
 }
 
 function detectJobStub(status: number | null, json: unknown, explicit: boolean | undefined): boolean {
