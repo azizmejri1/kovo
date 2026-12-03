@@ -79,28 +79,6 @@ according to this table:
 | Live VM / SSH / Docker / DB / network debugging (`ssh`, `docker exec`, `sqlite3`, container logs, port/network probes) | `invoke_subagent(typeName: "self")` | Isolated shell/SSH/Docker/DB investigation; returns a **<=10-line** structured summary of findings and next action. |
 | Code edits / fixes / tests / docs | `--tier standard`: `node scripts/dispatch-worker.mjs` (Claude Code `opus`); `--tier security-adjacent` or exit `42`: `swarm(action="add", workspace="share")` (Gemini Neon) | Exclusive disjoint file lease in an isolated worktree; commits locally and reports SHA + summary (escalate via the [3-tier ladder](#option-3--hard-no-opus-4-8-fallback-bridge-scriptsdispatch-workermjs); use OpenCode fallback below on content-safety block). |
 
-### Mechanical Enforcement (`PreToolUse` Hook)
-
-The project hook [`.agents/hooks.json`](../../../.agents/hooks.json) runs
-[`scripts/coordinator-pretool-hook.mjs`](../../../scripts/coordinator-pretool-hook.mjs)
-on `PreToolUse` to enforce this routing mechanically when coordinator mode is
-active:
-
-- **Hard-blocks** coordinator inline `run_command` containing `ssh`,
-  `docker exec`, `sqlite3`, and inline `read_file`/`view_file` targeting
-  `src/`, `worker/`, or `benchmarks/`.
-- **Always allows** `grep`/`rg`/`git grep`/`grep_search` and whitelisted
-  orchestration commands (`git`, `scripts/merge-stream.sh`,
-  `scripts/certify-v8.ts`,
-  `scripts/parallel-pulse.sh`, `scripts/worker-source-hash.sh`,
-  `npm run worker:build`, `uptime`, `df`, `ls`).
-- **Never blocks subagents or swarm workers:** enforces only when the active
-  conversation owns `.system_generated/swarm/swarm.json` (`swarm_id ===
-  conversationId`) or `KOVO_COORDINATOR_MODE=1` is explicitly set outside
-  worker worktrees (`worktrees/*/swarm-*`).
-- **Emergency escape hatch:** set `KOVO_COORDINATOR_HOOK_BYPASS=1` only when
-  explicitly instructed by the operator.
-
 ## Worker Dispatch & Model Routing
 
 The swarm runs **Option 1 + Option 2 + Option 3** together: a Gemini Neon

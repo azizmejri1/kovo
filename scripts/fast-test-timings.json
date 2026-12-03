@@ -30,7 +30,6 @@
   "tests/confirmation-gate-parity.test.ts": 900,
   "tests/contract-egress-gateway.test.ts": 3400,
   "tests/contract-wiring.test.ts": 1100,
-  "tests/coordinator-hook.test.ts": 2300,
   "tests/cq-13a-redaction-restore.test.ts": 1100,
   "tests/cq-3-merge-gate.test.ts": 2100,
   "tests/crash-recovery-contract.test.ts": 1400,
