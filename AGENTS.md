@@ -19,47 +19,9 @@ Kovo's product telemetry (`src/server/orchestration/telemetry/telemetry.ts`, hoo
 5. **Anonymous, resettable ID.** `distinct_id` is a random `crypto.randomUUID()` created lazily on opt-in (never derived from hostname, MAC, username, IP, or project data), rotated by `resetTelemetryInstallId`, and deleted when the user opts out.
 6. **Never break a user flow.** No third-party SDK; one plain `fetch` with a 3s abort, fire-and-forget; failures are swallowed.
 
-## Hill-climb consultation & push cadence
+## Room orchestration & multi-stream rules
 
-1. **Consult after every major threshold AND at least hourly.** Thresholds: a recall move of ≥5 percentage points on any suite, a class milestone flip, a capability/release gate status change, or a merged stream that changes the funnel, precision, or worker reliability. While a batch is in flight, also check in at least once an hour even without a threshold. Load the `hillclimb-consult` skill and use its helper (`scripts/consult.sh`); the operator's review pane is `0:2.1` when it is running `agy`, otherwise discover the `agy` pane.
-2. **Ask for an architecture review, not just metrics.** Each hourly check-in must ask whether the design is still sound: unwired primitives accumulating beside live v5 code, dual paths, default-flip/deletion debt, LOC direction, safety invariants, and the realism-gate plan. Give the reviewer current metrics, what merged, what is unwired, and specific questions.
-3. **The reviewer gets summaries, not raw data.** Send current metrics, what changed, per-class gaps, blockers, and specific questions. Explicitly state: do not re-read raw benchmark JSON/logs and do not re-run benchmarks unless the operator asks for a fresh independent measurement. Never include secrets.
-4. **Triage every recommendation.** Record accept/reject/defer with a reason and an owner stream, then log a short entry in the “Consult log” section of `plans/ROADMAP-v5.md`.
-5. **Commit and push after every meaningful progress.** This includes a benchmark metric change, a merged stream, a gate result, or a substantive fix. Use the keyring credential helper and never print or store the token:
-
-   ```bash
-   git -c credential.helper='!gh auth git-credential' push origin main
-   ```
-
-6. **Iterate with the smoke tier, not full matrices.** Use `scripts/hillclimb-loop.sh` (realistic seed 42 + agentic `--smoke` + typecheck, in parallel) between tweaks; run `--full`/`reverify-v5.sh --full` only once per batch or at milestones. Batch 3–5 related fixes before validating.
-
-## Parallelization by default
-
-1. **Split before starting.** Enumerate the files a task touches and carve them into disjoint leases. If there are **two or more independent sets, launch two or more agents in separate worktrees immediately**. Serial execution is allowed only when edits share a file or a hard dependency exists — and the coordinator must state the reason.
-2. **One writer per file.** Use unique branches (`agents/<stream>`). Two streams must never edit the same file; if they must, split the file by section or serialize with an explicit handoff.
-3. **Checkpoint, don't run silent (enforced).** Every stream commits a WIP checkpoint within ~15 minutes or at each milestone. Commit code + typecheck + worker-gate first, then run long evals from committed code, posting a 3-line heartbeat every 15–20 minutes (SHA, step, partial metric). Any stream silent >25–30 minutes with a dirty tree is interrupted to checkpoint or split. A long-running stream with no commit is a process bug, not progress.
-4. **Merge as streams finish.** Do not batch merges behind the slowest stream; integrate each completed stream through `scripts/merge-stream.sh <branch>` and re-run the smoke floor.
-5. **Parallelize validation too.** Independent suites and benchmark legs (dev, held-out, agentic) run concurrently with isolated dirs. Use the smoke tier between tweaks; full matrices/gates only at batch boundaries.
-6. **Report the plan.** Before dispatching, state the parallel streams, their file leases, the merge order, and any serialization exception.
-7. **Feed the swarm from the backlog.** Keep `plans/STREAM-BACKLOG.md` current and maintain **≥3 active streams** whenever a `ready` task has a free lease. One stage per stream; split tasks touching >2 files or spanning >1 milestone. The pulse prints **UNDER-PARALLELIZED** when this is violated.
-8. **Merge clean branches within one pulse via the merged-tree fast gate (<60s).** Any `clean + ahead` branch older than ~15 minutes is an **ACTION MERGE NOW**, not a later batch. Every branch — including docs/tests/bench-only branches — merges through `scripts/merge-stream.sh <branch>`, which checks latest `verify.yml` CI status on `main` (auto-setting `${KOVO_GATE_STATE_DIR:-$HOME/.config/kovo}/main-red.lock` if CI concluded `failure`), merges onto a temporary worktree, runs the fast `<60s` `scripts/worker-gate.sh` on the merged tree (typecheck + `check-v8-contamination.ts` + `check-contract-change.ts` + `check-unwired.ts` + hermetic fast suites; never slow Playwright/Docker/dogfood suites), stamps `refs/notes/merge-gate` (`merge-gate: PASS <digest> <tree-sha>`) onto `MERGED_SHA`, fast-forwards `main` only on PASS, and refuses merges while `main-red.lock` exists (clear via `--clear-red-lock` only after verifying green). Install the local main-ref guard via `scripts/install-main-guard.sh` (`.githooks/reference-transaction` refuses direct `refs/heads/main` updates without a valid `refs/notes/merge-gate` note; emergency `KOVO_MAIN_GUARD_OVERRIDE=1` appends an audit entry to `main-guard-overrides.log`).
-9. **Interrupt dirty streams at 30 minutes.** A dirty tree with no commit for 30 minutes is an **ACTION CHECKPOINT/SPLIT**; park or split it rather than waiting.
-
-Read-only audits, compatibility analysis, docs, and verifier-only changes are usually parallelizable even when the main engine is busy — use them.
-
-## Parallel pulse (every ~30 minutes)
-
-While a multi-stream batch is in flight:
-
-1. Run `scripts/parallel-pulse.sh`. It lists actionable streams (unmerged commits or dirty trees), mergeable (clean + ahead), in-progress, and the files each holds.
-2. Answer its five questions explicitly:
-   - clean + ahead → run `scripts/merge-stream.sh <branch>` (gates the merged tree with fast `<60s` `scripts/worker-gate.sh` and fast-forwards `main` on PASS), then push;
-   - P0 item unstarted on a free lease → launch that stream now;
-   - P0 blocked only by a lease → park the holder and reclaim the file;
-   - acceptance gate unmeasured → start the measurement;
-   - otherwise say “nothing actionable” and stop.
-3. Do not invent work to fill the pulse. Silence is a valid result.
-4. The in-session reminder is a background `sleep 1800` timer that prints the pulse; relaunch it after each pulse. `consult.sh` stamps `~/.config/kovo/last-consult` (host-side state outside the repo), and the pulse prints **GEMINI CHECK-IN OVERDUE** when it is older than 60 minutes — that is the hard backstop; do not let a long benchmark batch hide it.
+Orchestrator-only rules (*Hill-climb consultation & push cadence*, *Parallelization by default*, *Parallel pulse*) live in [`.agents/skills/room-manager/SKILL.md`](.agents/skills/room-manager/SKILL.md) §6; room hosts load it with [`.agents/skills/coordinator/SKILL.md`](.agents/skills/coordinator/SKILL.md). Every worker still: stays inside its file lease (one writer per file, branch `agents/<stream>`); commits a WIP checkpoint within ~15 minutes or at each milestone; never pushes or touches `main` unless asked (merges go only through `scripts/merge-stream.sh <branch>`).
 
 ## Meta-process: product-first and the inner loop
 

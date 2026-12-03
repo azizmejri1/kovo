@@ -132,6 +132,11 @@ static_checks_declare() {
   if [[ -f scripts/check-kernel-guards.ts && -f scripts/kernel-guards-baseline.json ]]; then
     static_check "kernel structural guards ratchet (line length, bytes, helper dedup)" node scripts/check-kernel-guards.ts
   fi
+  # AGENTS.md hard 22 KB cap (<1ms): agy truncates AGENTS.md near ~24 KB, silently dropping its bottom
+  # sections. Exports main() (in-process runner). Registered only when the tree ships AGENTS.md.
+  if [[ -f scripts/check-agents-md-size.ts && -f AGENTS.md ]]; then
+    static_check "AGENTS.md 22 KB size cap" node scripts/check-agents-md-size.ts
+  fi
   # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
   # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
   # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
