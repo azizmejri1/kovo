@@ -13,8 +13,10 @@
  * never the reverse).
  */
 import type { CodeAuditHypothesis } from './asset-triage.ts'
-import { resolveDeepRunMaxAssets } from './deep-run-breadth.ts'
+import { resolveLeadMarketBreadth } from './deep-run-breadth.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
+import type { Option7OracleHandlers } from './oracle-tool-handlers.ts'
+import { isV10LeadMarketEnabled } from './spend-controller.ts'
 import type { NamedSecret } from '../redact.ts'
 import type { ResourceSampleRow } from '../resource-harvest.ts'
 import { computeV9DeadlineMs, type V9WebSocketTransport } from './live-adapters.ts'
@@ -65,6 +67,16 @@ export { buildRedactedBodySkeleton, extractSafeProtocolHeaders, getRunWireCatalo
 export type { RedactedBodySkeleton, WireBodyKind, WireExemplar, WireExemplarCaptureInput, WireProtocolHeaders } from './wire-template-catalog.ts'
 export { planWhiteBoxHypothesesDetailed }
 export type { WhiteBoxPlanInput, WhiteBoxPlanStats }
+export { isV10LeadMarketEnabled, KOVO_V10_LEAD_MARKET_ENV, SpendController } from './spend-controller.ts'
+export type { SpendControllerInput, SpendControllerTelemetry, SpendFrontierSnapshot, SpendPoolAllocation, SpendPoolKind, SpendStopDecision, SpendStopReason } from './spend-controller.ts'
+export { buildUnmappedEndpointSweepLeads, LeadMarket, MAX_LEAD_MARKET_CAPACITY } from './lead-market.ts'
+export type { BetaPosterior, CodeObservation, ExecutableLead, ExecutableLeadInput, LeadMarketSnapshot, LeadOracleKind } from './lead-market.ts'
+export { executeLeadMarketSweep, resolveSpecialistModelPool, runSpecialistAuditors, SPECIALIST_AUDITORS } from './specialist-auditors.ts'
+export type { SpecialistAuditorConfig, SpecialistAuditorId, SpecialistAuditorsResult, SpecialistRunSummary } from './specialist-auditors.ts'
+export { buildProofSynthesisUserBrief, escalateStuckLead, isLeadEligibleForEscalation, validateSynthesizedVerifyScript } from './proof-synthesizer.ts'
+export type { FailedTraceEntry, ProofSynthesisInput, ProofSynthesisOutcome } from './proof-synthesizer.ts'
+export { createV9LiveOracleHandlers, executeOracleToolAction, isOracleToolAction } from './oracle-tool-handlers.ts'
+export type { BrowserVerifyArgs, BrowserVerifyOutcome, CheckCanaryArgs, CheckCanaryOutcome, MintCanaryArgs, MintCanaryOutcome, Option7OracleHandlers, SubmitVerifyScriptArgs, SubmitVerifyScriptOutcome } from './oracle-tool-handlers.ts'
 
 /** Minimal structural run reference satisfied by the orchestration layer's `Run` rows. */
 export interface V9Option7RunRef {
@@ -101,6 +113,9 @@ export interface V9Option7ExecutionSeam {
   readonly wireCatalog?: WireTemplateCatalog | null
   readonly v9Verifier?: Option7Verifier | null
   readonly v9CorroboratedVerifier?: Option7CorroboratedVerifier | null
+  readonly v9OracleHandlers?: Option7OracleHandlers | null
+  readonly hasReasoningPool?: boolean
+  readonly leadMarketEnabled?: boolean
   /**
    * Late-binding sink for the white-box pipeline's (Trivy + catalog) SCA × config results. The corroborated verifier is
    * built before the pre-pass runs, so the engine injects `runWhiteBoxPipeline` results through this hook.
@@ -186,14 +201,15 @@ function resolveV9RunBudget(
 
 /** `{ maxAssets }` only for an explicitly deep single/few-origin audit (`resolveDeepRunMaxAssets`); `{}` keeps the default 8. */
 function deepRunMaxAssets(
-  seam: V9Option7ExecutionSeam, routes: Option7EngineDeps['routes'], budget: Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd'>,
+  seam: V9Option7ExecutionSeam, routes: Option7EngineDeps['routes'], budget: Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd'>, leadCount = 0,
 ): { maxAssets?: number } {
   const origins = new Set(seam.allowedOrigins && seam.allowedOrigins.length > 0 ? seam.allowedOrigins : routes.map(r => r.origin)).size
   const deadlineMinutes = budget.deadlineMs !== undefined && budget.runStartedAtMs !== undefined
     ? (budget.deadlineMs - budget.runStartedAtMs) / 60_000 : undefined
-  const maxAssets = resolveDeepRunMaxAssets({
+  const maxAssets = resolveLeadMarketBreadth({
     endpoints: routes.length, origins, ...(budget.budgetUsd !== undefined ? { budgetUsd: budget.budgetUsd } : {}),
-    ...(deadlineMinutes !== undefined ? { deadlineMinutes } : {}),
+    ...(deadlineMinutes !== undefined ? { deadlineMinutes } : {}), leadCount,
+    leadMarketEnabled: seam.leadMarketEnabled ?? isV10LeadMarketEnabled(),
   })
   return maxAssets !== undefined ? { maxAssets } : {}
 }
@@ -596,7 +612,10 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
       runId: runRef.id,
       routes,
       ...runBudget,
-      ...deepRunMaxAssets(seam, routes, runBudget),
+      ...deepRunMaxAssets(seam, routes, runBudget, codeAuditHypotheses.length),
+      ...(seam.v9OracleHandlers ? { oracleHandlers: seam.v9OracleHandlers } : {}),
+      ...(seam.hasReasoningPool !== undefined ? { hasReasoningPool: seam.hasReasoningPool } : {}),
+      ...(seam.leadMarketEnabled !== undefined ? { leadMarketEnabled: seam.leadMarketEnabled } : {}),
       ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
       ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
       ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
