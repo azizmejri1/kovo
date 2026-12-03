@@ -71,12 +71,13 @@ describe('GraphQL codec', () => {
     assert.equal(leaked.outcome, 'ok', 'populated target data means the message did not deny the read')
   })
 
-  test('batched operations: sub-operations listed, worst outcome wins, batch key order-independent', () => {
+  test('batched operations: sub-operations listed, worst outcome wins, batch key preserves slot order (B1)', () => {
     const a = decodeProtocolRequest({ method: 'POST', path: '/graphql', body: [{ query: '{ a { id } }' }, { query: 'mutation { b(id: 1) { id } }' }] })
     const b = decodeProtocolRequest({ method: 'POST', path: '/graphql', body: [{ query: 'mutation { b(id: 2) { id } }' }, { query: '{ a { id } }' }] })
     assert.equal(a.isBatch, true)
     assert.deepEqual(a.subOperations, ['gql:query:a', 'gql:mutation:b'])
-    assert.equal(a.operationKey, b.operationKey)
+    assert.equal(a.operationKey, 'POST /graphql#gql:batch:[gql:query:a|gql:mutation:b]')
+    assert.notEqual(a.operationKey, b.operationKey, 'swapped batch slots must never collide on operationKey')
     assert.equal(a.isReadOperation, false)
     const res = decodeProtocolResponse(a, { status: 200, json: [{ data: { a: { id: 1 } } }, { data: { b: null }, errors: [{ message: 'x', extensions: { code: 'UNAUTHENTICATED' } }] }] })
     assert.equal(res.outcome, 'denied')
@@ -106,10 +107,10 @@ describe('tRPC codec', () => {
     assert.equal(ok.hasSubstantiveData, true)
   })
 
-  test('batched SuperJSON: canonical sorted key, sub-operations, 207 with a FORBIDDEN item is denied', () => {
+  test('batched SuperJSON: position-preserving key, sub-operations, 207 with a FORBIDDEN item is denied', () => {
     const input = encodeURIComponent(JSON.stringify({ 0: { json: { id: 'p1' } }, 1: { json: null } }))
     const d = decodeProtocolRequest({ method: 'GET', path: `/api/trpc/post.byId,account.list?batch=1&input=${input}` })
-    assert.equal(d.operationKey, 'GET /api/trpc/account.list,post.byId')
+    assert.equal(d.operationKey, 'GET /api/trpc/post.byId,account.list')
     assert.deepEqual(d.subOperations, ['trpc:post.byId', 'trpc:account.list'])
     assert.equal(d.argSlots[0]?.name, '0.id')
     const res = decodeProtocolResponse(d, { status: 207, json: [{ result: { data: { json: { id: 'p1' } } } }, { error: { json: { message: 'x', code: -32003, data: { code: 'FORBIDDEN' } } } }] })
@@ -162,7 +163,7 @@ describe('JSON-RPC 2.0 + WebSocket codec', () => {
     assert.equal(decodeProtocolResponse(d, { status: 200, json: { jsonrpc: '2.0', result: { balance: 3 }, id: 1 } }).outcome, 'ok')
     assert.equal(decodeProtocolResponse(d, { status: 200, json: { jsonrpc: '2.0', id: 1 } }).outcome, 'error', 'no result fails closed')
     const batch = decodeProtocolRequest({ method: 'POST', path: '/rpc', body: [{ jsonrpc: '2.0', method: 'b', id: 1 }, { jsonrpc: '2.0', method: 'a', id: 2 }] })
-    assert.equal(batch.opId, 'jsonrpc:batch:a,b')
+    assert.equal(batch.opId, 'jsonrpc:batch:b,a')
   })
 
   test('WS frames key on type/event/action; error frames classify by code', () => {

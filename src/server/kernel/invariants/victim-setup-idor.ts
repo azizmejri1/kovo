@@ -33,16 +33,14 @@
  */
 import type { CompositeProofReceipt, HostTranscriptEntry, VerifiedEdgeResult } from '../../composite-receipt.ts'
 import { hasNextActionRequestDifferential, nextActionHeadersAgree as coreNextActionHeadersAgree, nextActionRequestBodiesAgree } from '../../core/http/next-flight.ts'
-import {
-  decodeProtocolRequest, decodeProtocolResponse, isProtocolReadOperation, isSemanticDenial, isSemanticSuccess, semanticHttpStatus,
-  type DecodedRequest, type DecodedResponse,
-} from '../../protocol/operation-ir.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, graphqlHasTypedTargetDenial, inspectGraphqlRequestSlots, isProtocolReadOperation, isSemanticDenial, isSemanticSuccess, protocolOperationsOverlapForPublicVeto, semanticHttpStatus, type DecodedRequest, type DecodedResponse, type ProtocolRequestInput, type ProtocolResponseInput } from '../../protocol/operation-ir.ts'
 
 const ANON_ACTOR_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i
 const CREATE_METHOD_RE = /^(?:POST|PUT)$/i
 const BASELINE_READ_METHOD_RE = /^(?:GET|HEAD)$/i
 const LOGIN_OR_CRED_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|authenticate|oauth\/token|scim\/tokens?|auth\/(?:token|session|refresh)|sessions?|api[_-]?keys?|personal[_-]?access[_-]?tokens?|keys?|tokens?|credentials?)(?:\/|$)/i
 const SHARE_OR_GRANT_PATH_RE = /(?:^|\/)(?:shares?|grants?|invites?|collaborators?|members?|permissions?|acl|access|visibility|publish)(?:\/|$)/i
+const SHARE_OR_GRANT_OP_RE = /(?:^|[^a-z])(?:shares?|grants?|invites?|collaborators?|permissions?|acl|visibility|publish)(?:[^a-z]|$)|(?:share|grant|invite|collaborator|permission|visibility|publish)[A-Z]/i
 const DENIED_STATUSES: ReadonlySet<number> = new Set([401, 403, 404])
 const SCOPE_OR_META_ID_KEY_RE = /^(?:tenant|tenant_?id|org|org_?id|organization|organization_?id|workspace|workspace_?id|role|roles|status|status_?code|state|ok|success|error|errors|message|detail|code|kind|type|method|version)$/i
 const CREDENTIAL_KEY_RE = /^(?:token|secret|key|apikey|api_?key|plaintext_?key|password|passwd|pwd|session|session_?id|session_?token|jwt|bearer|bearer_?token|cookie|credential|credentials|auth|auth_?token|access_?token|refresh_?token|id_?token|private_?key|signing_?key|client_?secret|secret_?key|csrf|xsrf|nonce|sig|signature|hmac|passcode|otp|pin)$|(?:Token|Secret|Key|Password|Passwd|SessionId|Credential|ClientSecret)$|_(?:token|secret|key|password|passwd|session_?id|credential)$/i
@@ -69,10 +67,15 @@ const TYPED_DENIAL_NUMS: ReadonlySet<number> = new Set([401, 403, -32001, -32003
 const STRUCTURED_ENVELOPE_TRANSPORTS: ReadonlySet<string> = new Set(['graphql', 'trpc', 'jsonrpc'])
 
 /** Decode a host transcript entry's request / response into canonical `OperationKey` + `SemanticOutcome`. */
-export const decodeEntryRequest = (e: HostTranscriptEntry): DecodedRequest => decodeProtocolRequest({ origin: e.origin, method: e.step.method, path: e.step.pathAndQuery ?? e.step.route ?? '/', headers: e.step.requestHeaders ?? undefined, body: e.step.requestJson !== undefined ? e.step.requestJson : e.step.requestBody })
-export const decodeEntryResponse = (e: HostTranscriptEntry, decodedReq?: DecodedRequest): DecodedResponse => decodeProtocolResponse(decodedReq ?? decodeEntryRequest(e), { status: e.step.status ?? 0, headers: e.step.responseHeaders ?? undefined, body: typeof e.step.body === 'string' ? e.step.body : undefined, json: e.step.json })
+const toEntryReqInput = (e: HostTranscriptEntry): ProtocolRequestInput => ({ origin: e.origin, method: e.step.method, path: e.step.pathAndQuery ?? e.step.route ?? '/', headers: e.step.requestHeaders ?? undefined, body: e.step.requestJson !== undefined ? e.step.requestJson : e.step.requestBody })
+const toEntryResInput = (e: HostTranscriptEntry): ProtocolResponseInput => ({ status: e.step.status ?? 0, headers: e.step.responseHeaders ?? undefined, body: typeof e.step.body === 'string' ? e.step.body : undefined, json: e.step.json })
+export const decodeEntryRequest = (e: HostTranscriptEntry): DecodedRequest => decodeProtocolRequest(toEntryReqInput(e))
+export const decodeEntryResponse = (e: HostTranscriptEntry, decodedReq?: DecodedRequest): DecodedResponse => decodeProtocolResponse(decodedReq ?? decodeEntryRequest(e), toEntryResInput(e))
+export const isStructuredEnvelopeTransport = (transport: string): boolean => STRUCTURED_ENVELOPE_TRANSPORTS.has(transport)
 export const isEntryReadOperation = (e: HostTranscriptEntry, decodedReq?: DecodedRequest): boolean => isProtocolReadOperation(decodedReq ?? decodeEntryRequest(e))
 export const isProtocolSucceedingEntry = (e: HostTranscriptEntry, decodedReq?: DecodedRequest, decodedRes?: DecodedResponse): boolean => { if (!is2xx(e.step.status)) return false; const dReq = decodedReq ?? decodeEntryRequest(e), dRes = decodedRes ?? decodeEntryResponse(e, dReq); return dReq.transport === 'rest' ? !isSemanticDenial(dRes) : isSemanticSuccess(dRes) }
+/** B5 fail-closed mutation check: a 2xx non-read exchange may have landed unless it is (denied|not_found|invalid) with zero substantive data. */
+const isMutationPossiblyLanded = (e: HostTranscriptEntry, decodedReq?: DecodedRequest): boolean => { if (!is2xx(e.step.status)) return false; const dReq = decodedReq ?? decodeEntryRequest(e); if (isProtocolReadOperation(dReq)) return false; const dRes = decodeEntryResponse(e, dReq); return !((dRes.outcome === 'denied' || dRes.outcome === 'not_found' || dRes.outcome === 'invalid') && !dRes.hasSubstantiveData) }
 export const protocolOperationsAgree = (aReq: DecodedRequest, bReq: DecodedRequest, aEntry?: HostTranscriptEntry, bEntry?: HostTranscriptEntry): boolean => !(aEntry && bEntry && !coreNextActionHeadersAgree(aEntry.step.requestHeaders, bEntry.step.requestHeaders)) && (aReq.transport !== 'rest' || bReq.transport !== 'rest' ? aReq.transport === bReq.transport && aReq.operationKey === bReq.operationKey : true)
 function errorObjMatchesTypedCode(err: unknown, want: 'denied' | 'not_found'): boolean {
   if (!err || typeof err !== 'object' || Array.isArray(err)) return false
@@ -81,16 +84,15 @@ function errorObjMatchesTypedCode(err: unknown, want: 'denied' | 'not_found'): b
   const strSet = want === 'denied' ? TYPED_DENIAL_CODES : TYPED_NOT_FOUND_CODES, numSet = want === 'denied' ? TYPED_DENIAL_NUMS : TYPED_NOT_FOUND_NUMS
   return [ext?.code, data?.code, rec.code, rec.type, data?.httpStatus, ext?.status, extHttp?.status, rec.status, rec.statusCode].some(raw => (typeof raw === 'number' && Number.isFinite(raw) && numSet.has(raw)) || (typeof raw === 'string' && ((/^\d{3}$/.test(raw.trim()) && numSet.has(Number(raw.trim()))) || strSet.has(raw.trim().toUpperCase().replace(/[\s-]+/g, '_')))))
 }
-/** True iff a structured GraphQL/tRPC/JSON-RPC response carries a typed auth/not-found error code AND null/absent target data. */
-export function hasTypedProtocolErrorCode(entry: HostTranscriptEntry, dReq: DecodedRequest, dRes: DecodedResponse): boolean {
+/** True iff a structured GraphQL/tRPC/JSON-RPC response carries a target-bound typed auth/not-found error code AND null/absent target data (B3). */
+export function hasTypedProtocolErrorCode(entry: HostTranscriptEntry, dReq: DecodedRequest, dRes: DecodedResponse, termEx?: HostTranscriptEntry): boolean {
   if (!STRUCTURED_ENVELOPE_TRANSPORTS.has(dReq.transport) || (dRes.outcome !== 'denied' && dRes.outcome !== 'not_found') || dRes.hasSubstantiveData) return false
   const parsed = parseJsonBody(entry); if (!parsed || typeof parsed !== 'object') return false
-  const items = Array.isArray(parsed) ? parsed : [parsed], want = dRes.outcome
-  return dReq.transport === 'graphql' ? items.some(it => Boolean(it && typeof it === 'object' && !Array.isArray(it) && Array.isArray((it as Record<string, unknown>).errors) && ((it as Record<string, unknown>).errors as unknown[]).some(err => errorObjMatchesTypedCode(err, want)))) : items.some(it => Boolean(it && typeof it === 'object' && !Array.isArray(it) && errorObjMatchesTypedCode((it as Record<string, unknown>).error, want)))
-}
-function normalizedGraphqlQueryText(e: HostTranscriptEntry): string | null {
-  const rb = e.step.requestJson !== undefined ? e.step.requestJson : (typeof e.step.requestBody === 'string' ? (() => { try { return JSON.parse(e.step.requestBody) as unknown } catch { return e.step.requestBody } })() : undefined)
-  return typeof rb === 'string' ? rb.replace(/\s+/g, ' ').trim() : (rb && typeof rb === 'object' && !Array.isArray(rb) && typeof (rb as Record<string, unknown>).query === 'string' ? ((rb as Record<string, unknown>).query as string).replace(/\s+/g, ' ').trim() : null)
+  const want = dRes.outcome
+  if (dReq.transport === 'graphql') return graphqlHasTypedTargetDenial(toEntryReqInput(entry), parsed, err => errorObjMatchesTypedCode(err, want), termEx ? parseJsonBody(termEx) : undefined)
+  const items = Array.isArray(parsed) ? parsed : [parsed]
+  if (items.length === 0 || (dReq.isBatch && items.length !== (dReq.subOperations?.length ?? 0))) return false
+  return items.every(it => Boolean(it && typeof it === 'object' && !Array.isArray(it) && errorObjMatchesTypedCode((it as Record<string, unknown>).error, want)))
 }
 function stableCanonVal(v: unknown, depth = 0): string | null {
   if (depth > 8) return null; if (v === undefined) return ''; if (v === null || typeof v !== 'object') return JSON.stringify(v)
@@ -98,10 +100,14 @@ function stableCanonVal(v: unknown, depth = 0): string | null {
   const es = Object.keys(v as Record<string, unknown>).sort().map(k => { const c = stableCanonVal((v as Record<string, unknown>)[k], depth + 1); return c === null ? null : `${JSON.stringify(k)}:${c}` })
   return es.some(e => e === null) ? null : `{${es.join(',')}}`
 }
-function protocolControlArgsMatch(c: HostTranscriptEntry, termEx: HostTranscriptEntry, cReq: DecodedRequest, tReq: DecodedRequest, allowSiblingIdTokens?: ReadonlySet<string>, isDynamicResourceIdSegment?: (seg: string) => boolean): { matched: boolean; isSibling: boolean } {
-  if (tReq.transport === 'graphql') { const cq = normalizedGraphqlQueryText(c), tq = normalizedGraphqlQueryText(termEx); if (cq !== null && tq !== null && cq !== tq) return { matched: false, isSibling: false } }
+/** B1+B2 fail-closed control-vs-probe argument, per-slot GraphQL query text, and persisted-hash matcher. */
+export function protocolControlArgsMatch(c: HostTranscriptEntry, termEx: HostTranscriptEntry, cReq: DecodedRequest, tReq: DecodedRequest, allowSiblingIdTokens?: ReadonlySet<string>, isDynamicResourceIdSegment?: (seg: string) => boolean): { matched: boolean; isSibling: boolean } {
+  if (tReq.transport === 'graphql') {
+    const cSlots = inspectGraphqlRequestSlots(toEntryReqInput(c)), tSlots = inspectGraphqlRequestSlots(toEntryReqInput(termEx))
+    if (!cSlots || !tSlots || cSlots.length !== tSlots.length || cSlots.some((s, i) => s.canonicalSignature !== tSlots[i]!.canonicalSignature)) return { matched: false, isSibling: false }
+  }
   const cKeys = Object.keys(cReq.args).sort(), tKeys = Object.keys(tReq.args).sort()
-  if (cKeys.length === 0 && tKeys.length === 0) return { matched: tReq.transport !== 'graphql' || nextActionRequestBodiesAgree(c.step.requestJson, c.step.requestBody, termEx.step.requestJson, termEx.step.requestBody), isSibling: false }
+  if (cKeys.length === 0 && tKeys.length === 0) return { matched: true, isSibling: false }
   if (cKeys.length !== tKeys.length || cKeys.some((k, i) => k !== tKeys[i])) return { matched: false, isSibling: false }
   let diffs = 0
   for (const k of cKeys) {
@@ -119,7 +125,7 @@ export function isBoundProtocolSemanticDenial(c: HostTranscriptEntry | undefined
   const cRes = decodeEntryResponse(c, cReq), tRes = decodeEntryResponse(termEx, tReq); if (!isProtocolSucceedingEntry(termEx, tReq, tRes)) return false
   if ((opts.termAuthd && opts.samePrincipal && !opts.termMintedCred && !opts.hasVerifiedTermEdge) || (!opts.termAuthd && !opts.hasVerifiedTermEdge && !hasNextActionRequestDifferential(c.step.pathAndQuery ?? c.step.route, c.step.requestHeaders, termEx.step.pathAndQuery ?? termEx.step.route, termEx.step.requestHeaders))) return false
   if (tReq.transport === 'next-action') return nextActionRequestBodiesAgree(c.step.requestJson, c.step.requestBody, termEx.step.requestJson, termEx.step.requestBody) && cRes.outcome === 'denied' && (cRes.denialReason === 'auth_redirect' || cRes.denialReason === 'rsc_auth_denial')
-  return hasTypedProtocolErrorCode(c, cReq, cRes) && protocolControlArgsMatch(c, termEx, cReq, tReq, opts.allowSiblingIdTokens, opts.isDynamicResourceIdSegment).matched
+  return hasTypedProtocolErrorCode(c, cReq, cRes, termEx) && protocolControlArgsMatch(c, termEx, cReq, tReq, opts.allowSiblingIdTokens, opts.isDynamicResourceIdSegment).matched
 }
 /** Effective HTTP status of a control (maps 2xx semantic denials to 401/403/404 via `semanticHttpStatus`). */
 export const effectiveProtocolControlStatus = (c: HostTranscriptEntry, cRes?: DecodedResponse): number | null => { const raw = c.step.status; if (typeof raw !== 'number') return null; const res = cRes ?? decodeEntryResponse(c); return res.outcome === 'denied' || res.outcome === 'not_found' ? semanticHttpStatus(raw, res) : raw }
@@ -587,7 +593,7 @@ function hasInterveningMutation(
   return allEntries.some(other => {
     if (excludedIds.has(other.exchangeId)) return false
     const oReq = decodeEntryRequest(other)
-    if (isProtocolReadOperation(oReq) || !isProtocolSucceedingEntry(other, oReq)) return false
+    if (!isMutationPossiblyLanded(other, oReq)) return false
     if (isFiniteTs(other.timestampMs) && (other.timestampMs < windowStartMs || other.timestampMs > windowEndMs)) return false
     if (!originsAgree(other, termEx)) return false
     const oExact = cleanExactPath(other.step.pathAndQuery ?? other.step.route)
@@ -663,15 +669,15 @@ export function findVictimSetupCandidate(input: VictimSetupCandidateInput): Vict
     if (setupEx.entityId?.trim()) mintedIdTokens.add(setupEx.entityId.trim().toLowerCase())
     if (termEx.entityId?.trim() && setupIdTokens.has(termEx.entityId.trim().toLowerCase())) mintedIdTokens.add(termEx.entityId.trim().toLowerCase())
 
-    // N3 + B4 (transcript-wide): Also reject if victim performed a sharing/grant mutation on the minted resource between setup and terminal probe (missing timestampMs fails closed).
+    // N3 + B4/B5 (transcript-wide): Also reject if victim performed a sharing/grant mutation (incl. partial GraphQL mutation) on the minted resource between setup and terminal probe (missing timestampMs fails closed).
     const victimSharedLater = allEntries.some(o => {
       if (o.exchangeId === setupEx.exchangeId || o.exchangeId === termEx.exchangeId) return false
       const oReq = decodeEntryRequest(o)
-      return !isProtocolReadOperation(oReq) && isProtocolSucceedingEntry(o, oReq) &&
+      return isMutationPossiblyLanded(o, oReq) &&
         helpers.canonKey(actorOf(o)) === victimCanonKey &&
         (!isFiniteTs(o.timestampMs) || (o.timestampMs >= setupEx.timestampMs! && o.timestampMs <= termEx.timestampMs!)) &&
         entryContainsTokenInNonCredTarget(o, mintedIdTokens, true) &&
-        (SHARE_OR_GRANT_PATH_RE.test((o.step.route ?? o.step.pathAndQuery ?? '').split(/[?#]/, 1)[0] ?? '') || setupGrantsAccessOrTargetsAttacker(o, attackerActor, attackerCanonKey))
+        (SHARE_OR_GRANT_PATH_RE.test((o.step.route ?? o.step.pathAndQuery ?? '').split(/[?#]/, 1)[0] ?? '') || (oReq.transport !== 'rest' && SHARE_OR_GRANT_OP_RE.test(oReq.opId)) || setupGrantsAccessOrTargetsAttacker(o, attackerActor, attackerCanonKey))
     })
     if (victimSharedLater) continue
 
@@ -700,17 +706,20 @@ export function evaluateVictimSetupIdorQualification(input: VictimSetupIdorInput
   const termReq = decodeEntryRequest(termEx), termRes = decodeEntryResponse(termEx, termReq)
   const sameExplicitTenant = Boolean(victimTenant && attackerTenant && victimTenant === attackerTenant)
 
-  // 1. Item 3: Global public-route veto scoped to `operationKey` (multiplexed protocols) or normalized route template (REST).
+  // 1. Item 3 + B4: Global public-route veto scoped to overlapping logical sub-operations/root-fields (structured protocols) or normalized route template (REST).
   for (const e of allEntries) {
     if (e.exchangeId === termEx.exchangeId || e.exchangeId === setupEx.exchangeId) continue
-    const eReq = decodeEntryRequest(e)
-    if (!isUnauthenticatedEntry(e) || !helpers.isSucceedingEntry(e) || !isProtocolSucceedingEntry(e, eReq) || e.step.method.toUpperCase() !== termMethod) continue
-    if (!originsAgree(e, termEx) || !nextActionHeadersAgree(e.step.requestHeaders, termEx.step.requestHeaders) || !protocolOperationsAgree(eReq, termReq, e, termEx)) continue
+    const eReq = decodeEntryRequest(e), eRes = decodeEntryResponse(e, eReq), isStruct = STRUCTURED_ENVELOPE_TRANSPORTS.has(termReq.transport)
+    const anonSuccess = isStruct ? (is2xx(e.step.status) && (isProtocolSucceedingEntry(e, eReq, eRes) || eRes.hasSubstantiveData)) : (helpers.isSucceedingEntry(e) && isProtocolSucceedingEntry(e, eReq, eRes))
+    if (!isUnauthenticatedEntry(e) || !anonSuccess || !originsAgree(e, termEx) || !nextActionHeadersAgree(e.step.requestHeaders, termEx.step.requestHeaders)) continue
+    if (isStruct) {
+      if (eReq.transport === termReq.transport && protocolOperationsOverlapForPublicVeto(toEntryReqInput(e), toEntryResInput(e), toEntryReqInput(termEx), toEntryResInput(termEx))) return { qualified: false, veto: true, rejectedBy: 'victim_setup_idor_public_route', reason: `victim_setup_idor_public_route: unauthenticated exchange "${e.exchangeId}" returned ${e.step.status} overlapping "${termReq.operationKey}", proving the operation is publicly accessible rather than an IDOR.`, candidate }
+      continue
+    }
+    if (e.step.method.toUpperCase() !== termMethod || !protocolOperationsAgree(eReq, termReq, e, termEx)) continue
     const eRaw = e.step.pathAndQuery ?? e.step.route ?? '', eExact = cleanExactPath(eRaw)
     const exactMatch = Boolean(eExact && termExact && eExact === termExact) && (canonicalNonAuthQuery(eRaw) === termQuery || matchesIdQuerySlotControl(eRaw, termRaw, mintedIdTokens, isDynamicResourceIdSegment))
-    if (exactMatch || (matchesNormalizedCtrlPath(eRaw, termRaw) && canonicalNonAuthQuery(eRaw) === termQuery)) {
-      return { qualified: false, veto: true, rejectedBy: 'victim_setup_idor_public_route', reason: `victim_setup_idor_public_route: unauthenticated exchange "${e.exchangeId}" returned ${e.step.status} on "${termReq.transport !== 'rest' ? termReq.operationKey : eExact}", proving the operation is publicly accessible rather than an IDOR.`, candidate }
-    }
+    if (exactMatch || (matchesNormalizedCtrlPath(eRaw, termRaw) && canonicalNonAuthQuery(eRaw) === termQuery)) return { qualified: false, veto: true, rejectedBy: 'victim_setup_idor_public_route', reason: `victim_setup_idor_public_route: unauthenticated exchange "${e.exchangeId}" returned ${e.step.status} on "${termReq.transport !== 'rest' ? termReq.operationKey : eExact}", proving the operation is publicly accessible rather than an IDOR.`, candidate }
   }
 
   // 2. Clean bound denied control (Item 2: requireSighting=true on 404/NOT_FOUND; Item 7: same-tenant teammates cannot use anon-only control).
@@ -726,7 +735,7 @@ export function evaluateVictimSetupIdorQualification(input: VictimSetupIdorInput
     const argMatch = isStructuredEnv ? protocolControlArgsMatch(c, termEx, cReq, termReq, mintedIdTokens, isDynamicResourceIdSegment) : null
     if (isStructuredEnv && !argMatch!.matched) return false
     const rawSt = c.step.status
-    const structDenial = isStructuredEnv && is2xx(rawSt) && isProtocolSucceedingEntry(termEx, termReq, termRes) && hasTypedProtocolErrorCode(c, cReq, cRes)
+    const structDenial = isStructuredEnv && is2xx(rawSt) && isProtocolSucceedingEntry(termEx, termReq, termRes) && hasTypedProtocolErrorCode(c, cReq, cRes, termEx)
     const st = structDenial ? semanticHttpStatus(rawSt ?? 0, cRes) : rawSt
     if (!nextDenial && !structDenial && !(typeof rawSt === 'number' && DENIED_STATUSES.has(rawSt))) return false
     const cRaw = c.step.pathAndQuery ?? c.step.route ?? '', cExact = cleanExactPath(cRaw), exactPath = Boolean(cExact && termExact && cExact === termExact)

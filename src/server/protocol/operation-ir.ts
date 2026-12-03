@@ -18,11 +18,12 @@
  * Pure, synchronous, zero I/O, zero external dependencies — importable by the confirmation kernel.
  */
 import { normalizePathTemplate } from '../core/url/path-shape.ts'
-import { decodeGraphqlRequest, decodeGraphqlResponse } from './codecs/graphql.ts'
+import { decodeGraphqlRequest, decodeGraphqlResponse, graphqlOverlapSets, graphqlResponseHasTypedTargetDenial, inspectGraphqlRequestView, type GraphqlSlotInfo, type GraphqlSlotSelection } from './codecs/graphql.ts'
 import { decodeJsonRpcRequest, decodeJsonRpcResponse, decodeWsRequest, decodeWsResponse, isWebSocketRequest } from './codecs/jsonrpc-ws.ts'
 import { decodeNextActionRequest, decodeNextActionResponse } from './codecs/next-action.ts'
-import { decodeRestRequest, decodeRestResponse, parseJsonLoose } from './codecs/rest.ts'
+import { decodeRestRequest, decodeRestResponse, isRecord, isSubstantive, parseJsonLoose } from './codecs/rest.ts'
 import { decodeTrpcRequest, decodeTrpcResponse } from './codecs/trpc.ts'
+export type { GraphqlSlotInfo, GraphqlSlotSelection }
 
 export type ProtocolTransport = 'rest' | 'graphql' | 'trpc' | 'next-action' | 'jsonrpc' | 'ws'
 export type SemanticOutcome = 'ok' | 'denied' | 'not_found' | 'invalid' | 'error'
@@ -201,6 +202,76 @@ export function decodeProtocolResponse(req: ProtocolRequestInput | DecodedReques
 export function isSemanticDenial(decoded: Pick<DecodedResponse, 'outcome'>): boolean { return decoded.outcome === 'denied' }
 export function isSemanticSuccess(decoded: Pick<DecodedResponse, 'outcome'>): boolean { return decoded.outcome === 'ok' }
 export function isProtocolReadOperation(decoded: Pick<DecodedRequest, 'isReadOperation'>): boolean { return decoded.isReadOperation }
+
+/** Per-slot GraphQL inspection (resolved fragments, per-slot query/persisted-hash canonical signature). */
+export function inspectGraphqlRequestSlots(req: ProtocolRequestInput): GraphqlSlotInfo[] | null {
+  return inspectGraphqlRequestView(toRequestView(req))
+}
+
+/** B3: True iff every target GraphQL slot/root-field carries a typed denial error bound to that field (`path[0]`, or pathless ONLY when it is the sole root field). */
+export function graphqlHasTypedTargetDenial(
+  ctrlReqInput: ProtocolRequestInput, ctrlResJson: unknown, isTypedError: (err: unknown) => boolean, probeResJson?: unknown,
+): boolean {
+  return graphqlResponseHasTypedTargetDenial(inspectGraphqlRequestView(toRequestView(ctrlReqInput)), ctrlResJson, isTypedError, probeResJson)
+}
+
+function trpcPrefix(pathTemplate: string): string {
+  const segs = pathTemplate.split('/').filter(Boolean)
+  const idx = segs.lastIndexOf('trpc')
+  return idx >= 0 ? `/${segs.slice(0, idx + 1).join('/')}` : pathTemplate
+}
+
+function batchSubOpsWithData(dReq: DecodedRequest, resJson: unknown, requireSubstantive: boolean): Set<string> {
+  const ops = dReq.subOperations ?? [dReq.opId]
+  const items = Array.isArray(resJson) ? resJson : [resJson]
+  const out = new Set<string>()
+  for (let i = 0; i < ops.length; i += 1) {
+    const it = i < items.length && isRecord(items[i]) ? items[i] as Record<string, unknown> : undefined
+    const hasErr = it !== undefined && it.error !== undefined && it.error !== null
+    const dataVal = dReq.transport === 'trpc'
+      ? (it && isRecord(it.result) ? (isRecord(it.result.data) && 'json' in it.result.data ? it.result.data.json : it.result.data) : undefined)
+      : (it ? it.result : undefined)
+    if (!hasErr && (!requireSubstantive || isSubstantive(dataVal))) out.add(ops[i]!)
+  }
+  return out
+}
+
+/**
+ * True when an anonymous successful/data-bearing operation overlaps a probe's data-bearing operation/root-fields
+ * for public-route vetoing (B4): splits batches into sub-operations, resolves GraphQL fragment spreads, and checks
+ * overlap against probe data-bearing root fields while keeping disjoint operations (e.g. `__typename` vs `getRecord`) separate.
+ */
+export function protocolOperationsOverlapForPublicVeto(
+  anonReqInput: ProtocolRequestInput, anonResInput: ProtocolResponseInput,
+  probeReqInput: ProtocolRequestInput, probeResInput: ProtocolResponseInput,
+): boolean {
+  const anonView = toRequestView(anonReqInput), probeView = toRequestView(probeReqInput)
+  const anonReq = decodeProtocolRequest(anonReqInput), probeReq = decodeProtocolRequest(probeReqInput)
+  if (anonReq.transport !== probeReq.transport) return false
+  if (probeReq.transport === 'rest') return true
+  if (probeReq.transport === 'next-action' || probeReq.transport === 'ws') return anonReq.operationKey === probeReq.operationKey
+  const anonResView = toResponseView(anonResInput), probeResView = toResponseView(probeResInput)
+  if (probeReq.transport === 'graphql') {
+    if (anonReq.key.pathTemplate !== probeReq.key.pathTemplate) return false
+    const aSlots = inspectGraphqlRequestView(anonView), pSlots = inspectGraphqlRequestView(probeView)
+    if (!aSlots || !pSlots) return anonReq.operationKey === probeReq.operationKey
+    const a = graphqlOverlapSets(aSlots, anonResView.json, 'anon'), p = graphqlOverlapSets(pSlots, probeResView.json, 'probe')
+    for (const tok of p.typed) if (a.typed.has(tok)) return true
+    for (const h of p.persisted) if (a.persisted.has(h)) return true
+    if (a.persisted.size > 0 || p.persisted.size > 0) for (const f of p.anyField) if (a.anyField.has(f)) return true
+    return false
+  }
+  if (probeReq.transport === 'trpc') {
+    if (trpcPrefix(anonReq.key.pathTemplate) !== trpcPrefix(probeReq.key.pathTemplate)) return false
+  } else if (anonReq.key.pathTemplate !== probeReq.key.pathTemplate) {
+    return false
+  }
+  const aOps = batchSubOpsWithData(anonReq, anonResView.json, true)
+  const pDataOps = batchSubOpsWithData(probeReq, probeResView.json, true)
+  const pOps = pDataOps.size > 0 ? pDataOps : new Set(probeReq.subOperations ?? [probeReq.opId])
+  for (const op of pOps) if (aOps.has(op)) return true
+  return false
+}
 
 /**
  * HTTP-status equivalent of a semantic outcome for status-keyed consumers (hints, verify gates): a `2xx` that

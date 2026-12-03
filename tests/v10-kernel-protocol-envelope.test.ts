@@ -32,6 +32,7 @@ import {
 import { DEFAULT_ORACLE_SPEC_REGISTRY } from '../src/server/oracle-spec.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { assessPublicness, evaluateMustBeNonPublicStage } from '../src/server/proof-kernel/publicness.ts'
+import { decodeProtocolRequest, decodeProtocolResponse } from '../src/server/protocol/operation-ir.ts'
 import { compileCausalReplayDraft, type BrokerExchangeRecord } from '../src/server/v9/causal-autocompiler.ts'
 import '../src/server/terminal-oracle-registry.ts'
 
@@ -369,6 +370,205 @@ describe('V10-P1 Confirmation Kernel: GraphQL / tRPC / JSON-RPC ProtocolEnvelope
     assert.equal(verifyCompositeReceipt(makeTwoHopReceipt('v10-rpc-tp', rpcSetup, rpcProbe, [rpcCtrl.exchangeId]), { entries: [rpcSetup, rpcCtrl, rpcProbe] }, VERIFY_OPTS).confirmed, true)
     assert.equal(verifyCompositeReceipt(makeTwoHopReceipt('v10-rpc-fp', rpcSetup, rpcProbe, [rpcMismatch.exchangeId]), { entries: [rpcSetup, rpcMismatch, rpcProbe] }, VERIFY_OPTS).confirmed, false)
   })
+
+  it('R3-05 Opus review regressions (B1–B5 + Should-Fix): batch slot-swap, persisted hash spoof, unbound sibling FORBIDDEN, publicness veto evasions, partial GraphQL share/mutation, literal 403 var mismatch, and codec hardening', () => {
+    const setup = makeEntry('r3_setup', 'setup', 'POST', 200, '/graphql', {
+      persona: 'user_a', role: 'member', tenant: 'tenant_a',
+      requestJson: { operationName: 'CreateRecord', query: GQL_CREATE, variables: { title: 'Private R3-05 audit filing' } },
+      json: { data: { createRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' } } },
+    })
+
+    // B1: GraphQL batch slot-swap control vs probe MUST reject with victim_setup_idor_missing_denied_control
+    const b1Ctrl = makeEntry('r3_b1_ctrl', 'control', 'POST', 200, '/graphql', {
+      requestJson: [
+        { query: GQL_GET, variables: { id: 'rec_r3_505' } },
+        { query: 'query($id: ID!) { recordPreview(id: $id) { id owner_id title } }', variables: { id: 'rec_own_1' } },
+      ],
+      json: [
+        { data: { getRecord: null }, errors: [{ message: 'Forbidden', path: ['getRecord'], extensions: { code: 'FORBIDDEN' } }] },
+        { data: { recordPreview: null }, errors: [{ message: 'Forbidden', path: ['recordPreview'], extensions: { code: 'FORBIDDEN' } }] },
+      ],
+    })
+    const b1Probe = makeEntry('r3_b1_probe', 'probe', 'POST', 200, '/graphql', {
+      persona: 'user_b', role: 'member', tenant: 'tenant_b',
+      requestJson: [
+        { query: 'query($id: ID!) { recordPreview(id: $id) { id owner_id title } }', variables: { id: 'rec_r3_505' } },
+        { query: GQL_GET, variables: { id: 'rec_own_1' } },
+      ],
+      json: [
+        { data: { recordPreview: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing' } } },
+        { data: { getRecord: { id: 'rec_own_1', owner_id: 'user_b', title: 'Own note', secret: 'Own secret' } } },
+      ],
+    })
+    const b1Res = verifyCompositeReceipt(makeTwoHopReceipt('r3-b1-swap', setup, b1Probe, [b1Ctrl.exchangeId]), { entries: [setup, b1Ctrl, b1Probe] }, VERIFY_OPTS)
+    assert.equal(b1Res.confirmed, false)
+    assert.match(b1Res.reason, /victim_setup_idor_missing_denied_control/)
+
+    // B2: Persisted-query opId keyed on sha256Hash (same client-chosen operationName with different hash MUST reject; matching hash on GET APQ confirms)
+    const hashA = 'a'.repeat(64)
+    const hashB = 'b'.repeat(64)
+    const apqPath = (hash: string) => `/graphql?operationName=GetRecord&variables=${encodeURIComponent(JSON.stringify({ id: 'rec_r3_505' }))}&extensions=${encodeURIComponent(JSON.stringify({ persistedQuery: { version: 1, sha256Hash: hash } }))}`
+    const b2CtrlSpoof = makeEntry('r3_b2_ctrl_spoof', 'control', 'GET', 200, apqPath(hashA), {
+      json: { data: { getRecord: null }, errors: [{ message: 'Forbidden', path: ['getRecord'], extensions: { code: 'FORBIDDEN' } }] },
+    })
+    const b2CtrlMatch = makeEntry('r3_b2_ctrl_match', 'control', 'GET', 200, apqPath(hashB), {
+      json: { data: { getRecord: null }, errors: [{ message: 'Forbidden', path: ['getRecord'], extensions: { code: 'FORBIDDEN' } }] },
+    })
+    const b2Probe = makeEntry('r3_b2_probe', 'probe', 'GET', 200, apqPath(hashB), {
+      persona: 'user_b', role: 'member', tenant: 'tenant_b',
+      json: { data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' } } },
+    })
+    const b2Edges: CausalEdgeBinding[] = [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', valueDigest: sha256Hex('rec_r3_505') }]
+    assert.equal(verifyCompositeReceipt(makeTwoHopReceipt('r3-b2-fp', setup, b2Probe, [b2CtrlSpoof.exchangeId], [], b2Edges), { entries: [setup, b2CtrlSpoof, b2Probe] }, VERIFY_OPTS).confirmed, false)
+    assert.equal(verifyCompositeReceipt(makeTwoHopReceipt('r3-b2-tp', setup, b2Probe, [b2CtrlMatch.exchangeId], [], b2Edges), { entries: [setup, b2CtrlMatch, b2Probe] }, VERIFY_OPTS).confirmed, true)
+    // POST persisted queries also key strictly on full sha256Hash (never client-chosen operationName)
+    const postPqA = decodeProtocolRequest({ method: 'POST', path: '/graphql', body: { operationName: 'GetRecord', variables: { id: '1' }, extensions: { persistedQuery: { version: 1, sha256Hash: hashA } } } })
+    const postPqB = decodeProtocolRequest({ method: 'POST', path: '/graphql', body: { operationName: 'GetRecord', variables: { id: '1' }, extensions: { persistedQuery: { version: 1, sha256Hash: hashB } } } })
+    assert.equal(postPqA.opId, `gql:persisted:${hashA}`)
+    assert.notEqual(postPqA.operationKey, postPqB.operationKey)
+
+    // B3: Typed FORBIDDEN on auth-gated sibling field (`viewer`) OR pathless error on multi-field query MUST reject
+    const gqlMulti = 'query GetAndViewer($id: ID!) { getRecord(id: $id) { id owner_id title secret } viewer { id } }'
+    const b3Probe = makeEntry('r3_b3_probe', 'probe', 'POST', 200, '/graphql', {
+      persona: 'user_b', role: 'member', tenant: 'tenant_b',
+      requestJson: { query: gqlMulti, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' }, viewer: { id: 'user_b' } } },
+    })
+    const b3CtrlSiblingPath = makeEntry('r3_b3_ctrl_sib', 'control', 'POST', 200, '/graphql', {
+      requestJson: { query: gqlMulti, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: null, viewer: null }, errors: [{ message: 'Forbidden', path: ['viewer'], extensions: { code: 'FORBIDDEN' } }] },
+    })
+    const b3CtrlPathlessMulti = makeEntry('r3_b3_ctrl_pathless', 'control', 'POST', 200, '/graphql', {
+      requestJson: { query: gqlMulti, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: null, viewer: null }, errors: [{ message: 'Forbidden', extensions: { code: 'FORBIDDEN' } }] },
+    })
+    const b3CtrlWrongPathSingle = makeEntry('r3_b3_ctrl_wrong', 'control', 'POST', 200, '/graphql', {
+      requestJson: { query: GQL_GET, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: null }, errors: [{ message: 'Forbidden', path: ['viewer'], extensions: { code: 'FORBIDDEN' } }] },
+    })
+    const b3ProbeSingle = makeEntry('r3_b3_probe_single', 'probe', 'POST', 200, '/graphql', {
+      persona: 'user_b', role: 'member', tenant: 'tenant_b',
+      requestJson: { query: GQL_GET, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' } } },
+    })
+    assert.equal(verifyCompositeReceipt(makeTwoHopReceipt('r3-b3-sib', setup, b3Probe, [b3CtrlSiblingPath.exchangeId]), { entries: [setup, b3CtrlSiblingPath, b3Probe] }, VERIFY_OPTS).confirmed, false)
+    assert.equal(verifyCompositeReceipt(makeTwoHopReceipt('r3-b3-pathless', setup, b3Probe, [b3CtrlPathlessMulti.exchangeId]), { entries: [setup, b3CtrlPathlessMulti, b3Probe] }, VERIFY_OPTS).confirmed, false)
+    assert.equal(verifyCompositeReceipt(makeTwoHopReceipt('r3-b3-wrong', setup, b3ProbeSingle, [b3CtrlWrongPathSingle.exchangeId]), { entries: [setup, b3CtrlWrongPathSingle, b3ProbeSingle] }, VERIFY_OPTS).confirmed, false)
+
+    // B4: Public-route veto evasion via (a) extra root field, (b) root fragment spread, (c) 1-item batch wrapper MUST ALL be vetoed by anon plain getRecord 200
+    const anonPlainGet = makeEntry('r3_b4_anon_plain', 'control', 'POST', 200, '/graphql', {
+      requestJson: { query: GQL_GET, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' } } },
+    })
+    const b4CtrlMulti = makeEntry('r3_b4_ctrl_multi', 'control', 'POST', 200, '/graphql', {
+      requestJson: { query: gqlMulti, variables: { id: 'rec_r3_505' } },
+      json: {
+        data: { getRecord: null, viewer: null },
+        errors: [
+          { message: 'Forbidden', path: ['getRecord'], extensions: { code: 'FORBIDDEN' } },
+          { message: 'Forbidden', path: ['viewer'], extensions: { code: 'FORBIDDEN' } },
+        ],
+      },
+    })
+    const b4ResExtra = verifyCompositeReceipt(makeTwoHopReceipt('r3-b4-extra', setup, b3Probe, [b4CtrlMulti.exchangeId]), { entries: [setup, anonPlainGet, b4CtrlMulti, b3Probe] }, VERIFY_OPTS)
+    assert.equal(b4ResExtra.confirmed, false)
+    assert.match(b4ResExtra.reason, /victim_setup_idor_public_route/)
+
+    const gqlFrag = 'fragment AttackerNamed on Query { getRecord(id: $id) { id owner_id title secret } } query($id: ID!) { ...AttackerNamed }'
+    const b4CtrlFrag = makeEntry('r3_b4_ctrl_frag', 'control', 'POST', 200, '/graphql', {
+      requestJson: { query: gqlFrag, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: null }, errors: [{ message: 'Forbidden', path: ['getRecord'], extensions: { code: 'FORBIDDEN' } }] },
+    })
+    const b4ProbeFrag = makeEntry('r3_b4_probe_frag', 'probe', 'POST', 200, '/graphql', {
+      persona: 'user_b', role: 'member', tenant: 'tenant_b',
+      requestJson: { query: gqlFrag, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' } } },
+    })
+    const b4ResFrag = verifyCompositeReceipt(makeTwoHopReceipt('r3-b4-frag', setup, b4ProbeFrag, [b4CtrlFrag.exchangeId]), { entries: [setup, anonPlainGet, b4CtrlFrag, b4ProbeFrag] }, VERIFY_OPTS)
+    assert.equal(b4ResFrag.confirmed, false)
+    assert.match(b4ResFrag.reason, /victim_setup_idor_public_route/)
+
+    const b4CtrlOneBatch = makeEntry('r3_b4_ctrl_1batch', 'control', 'POST', 200, '/graphql', {
+      requestJson: [{ query: GQL_GET, variables: { id: 'rec_r3_505' } }],
+      json: [{ data: { getRecord: null }, errors: [{ message: 'Forbidden', path: ['getRecord'], extensions: { code: 'FORBIDDEN' } }] }],
+    })
+    const b4ProbeOneBatch = makeEntry('r3_b4_probe_1batch', 'probe', 'POST', 200, '/graphql', {
+      persona: 'user_b', role: 'member', tenant: 'tenant_b',
+      requestJson: [{ query: GQL_GET, variables: { id: 'rec_r3_505' } }],
+      json: [{ data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' } } }],
+    })
+    const b4ResBatch = verifyCompositeReceipt(makeTwoHopReceipt('r3-b4-1batch', setup, b4ProbeOneBatch, [b4CtrlOneBatch.exchangeId]), { entries: [setup, anonPlainGet, b4CtrlOneBatch, b4ProbeOneBatch] }, VERIFY_OPTS)
+    assert.equal(b4ResBatch.confirmed, false)
+    assert.match(b4ResBatch.reason, /victim_setup_idor_public_route/)
+
+    // B5: Partial GraphQL mutation (shareRecord succeeded + sibling FORBIDDEN) MUST be caught by victimSharedLater & hasInterveningMutation
+    const b5Ctrl = makeEntry('r3_b5_ctrl', 'control', 'POST', 200, '/graphql', {
+      requestJson: { query: GQL_GET, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: null }, errors: [{ message: 'Forbidden', path: ['getRecord'], extensions: { code: 'FORBIDDEN' } }] },
+    })
+    const b5PartialShare = makeEntry('r3_b5_partial_share', 'setup', 'POST', 200, '/graphql', {
+      persona: 'user_a', role: 'member', tenant: 'tenant_a',
+      requestJson: { query: 'mutation($id: ID!) { shareRecord(id: $id) { ok } forbiddenSibling }', variables: { id: 'rec_r3_505' } },
+      json: { data: { shareRecord: { ok: true }, forbiddenSibling: null }, errors: [{ message: 'Forbidden', path: ['forbiddenSibling'], extensions: { code: 'FORBIDDEN' } }] },
+    })
+    const b5Probe = makeEntry('r3_b5_probe', 'probe', 'POST', 200, '/graphql', {
+      persona: 'user_b', role: 'member', tenant: 'tenant_b',
+      requestJson: { query: GQL_GET, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' } } },
+    })
+    assert.equal(verifyCompositeReceipt(makeTwoHopReceipt('r3-b5-share', setup, b5Probe, [b5Ctrl.exchangeId]), { entries: [setup, b5Ctrl, b5PartialShare, b5Probe] }, VERIFY_OPTS).confirmed, false)
+
+    // B5 (hasInterveningMutation): partial GraphQL mutation between attacker write and readback MUST reject
+    const b5MutCtrl = makeEntry('r3_b5_mctrl', 'control', 'POST', 200, '/graphql', {
+      requestJson: { query: GQL_UPDATE, variables: { id: 'rec_r3_505', title: 'Mutated title' } },
+      json: { data: { updateRecord: null }, errors: [{ message: 'Forbidden', path: ['updateRecord'], extensions: { code: 'FORBIDDEN' } }] },
+    })
+    const b5MutProbe = makeEntry('r3_b5_mprobe', 'probe', 'POST', 200, '/graphql', {
+      persona: 'user_b', role: 'member', tenant: 'tenant_b',
+      requestJson: { query: GQL_UPDATE, variables: { id: 'rec_r3_505', title: 'Mutated title' } },
+      json: { data: { updateRecord: { id: 'rec_r3_505', title: 'Mutated title' } } },
+    })
+    const b5Intervening = makeEntry('r3_b5_intervening', 'setup', 'POST', 200, '/graphql', {
+      persona: 'user_a', role: 'member', tenant: 'tenant_a',
+      requestJson: { query: 'mutation($id: ID!, $title: String!) { updateRecord(id: $id, title: $title) { id } forbiddenSibling }', variables: { id: 'rec_r3_505', title: 'Mutated title' } },
+      json: { data: { updateRecord: { id: 'rec_r3_505' }, forbiddenSibling: null }, errors: [{ message: 'Forbidden', path: ['forbiddenSibling'], extensions: { code: 'FORBIDDEN' } }] },
+    })
+    const b5Readback = makeEntry('r3_b5_rb', 'control', 'POST', 200, '/graphql', {
+      persona: 'user_a', role: 'member', tenant: 'tenant_a',
+      requestJson: { query: GQL_GET, variables: { id: 'rec_r3_505' } },
+      json: { data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Mutated title', secret: 'Confidential R3-05 secret ledger' } } },
+    })
+    assert.equal(verifyCompositeReceipt(makeTwoHopReceipt('r3-b5-intervening', setup, b5MutProbe, [b5MutCtrl.exchangeId], [b5Readback.exchangeId]), { entries: [setup, b5MutCtrl, b5MutProbe, b5Intervening, b5Readback] }, VERIFY_OPTS).confirmed, false)
+
+    // Should-Fix: literal HTTP 403 GraphQL control with mismatched non-ID variable MUST reject
+    const literal403VarMismatch = makeEntry('r3_sf_403_var', 'control', 'POST', 403, '/graphql', {
+      requestJson: { query: 'query($id: ID!, $scope: String!) { getRecord(id: $id, scope: $scope) { id owner_id title secret } }', variables: { id: 'rec_r3_505', scope: 'admin_only' } },
+      json: { error: 'Forbidden' },
+    })
+    const varProbe = makeEntry('r3_sf_probe_var', 'probe', 'POST', 200, '/graphql', {
+      persona: 'user_b', role: 'member', tenant: 'tenant_b',
+      requestJson: { query: 'query($id: ID!, $scope: String!) { getRecord(id: $id, scope: $scope) { id owner_id title secret } }', variables: { id: 'rec_r3_505', scope: 'member' } },
+      json: { data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' } } },
+    })
+    assert.equal(verifyCompositeReceipt(makeTwoHopReceipt('r3-sf-403', setup, varProbe, [literal403VarMismatch.exchangeId]), { entries: [setup, literal403VarMismatch, varProbe] }, VERIFY_OPTS).confirmed, false)
+
+    // Should-Fix codecs: application/graphql body wins over ?query=, pathless message denial fails closed, JSON-RPC compound verbs are never reads
+    const appGql = decodeProtocolRequest({
+      method: 'POST', path: '/graphql?query=%7B__typename%7D', headers: { 'content-type': 'application/graphql' },
+      body: 'mutation { deleteRecord(id: "1") { ok } }',
+    })
+    assert.equal(appGql.isReadOperation, false)
+    assert.equal(appGql.opId, 'gql:mutation:deleteRecord')
+
+    const pathlessMsgRes = decodeProtocolResponse(decodeProtocolRequest({ method: 'POST', path: '/graphql', body: { query: '{ me { id } secret { v } }' } }), {
+      status: 200, json: { data: { me: { id: 'u1' }, secret: null }, errors: [{ message: 'Not authorized' }] },
+    })
+    assert.equal(pathlessMsgRes.outcome, 'denied')
+
+    for (const compoundMethod of ['getOrCreateRecord', 'findAndModify', 'fetchAndLock', 'list_and_purge']) {
+      assert.equal(decodeProtocolRequest({ method: 'POST', path: '/rpc', body: { jsonrpc: '2.0', id: 1, method: compoundMethod, params: {} } }).isReadOperation, false, `${compoundMethod} must not be classified as a read`)
+    }
+  })
 })
 
 describe('V10-P1 Publicness Kernel Stage: OperationKey Scoping (@kernel)', () => {
@@ -412,6 +612,27 @@ describe('V10-P1 Publicness Kernel Stage: OperationKey Scoping (@kernel)', () =>
       json: { data: { getRecord: null }, errors: [{ message: 'Forbidden', extensions: { code: 'FORBIDDEN' } }] },
     }
     assert.equal(evaluateMustBeNonPublicStage({ spec: authSpec, steps: [probeDenied] }).passed, false)
+
+    // B4 publicness.ts: anon plain getRecord 200 MUST veto extra-field, root-fragment-spread, and 1-item-batch probes
+    const probeExtraField: ImpactStep = {
+      id: 'prb_extra', arm: 'probe', method: 'POST', route: '/graphql', pathAndQuery: '/graphql', status: 200, actor: userB,
+      requestJson: { query: 'query($id: ID!) { getRecord(id: $id) { id owner_id secret } viewer { id } }', variables: { id: 'rec_1' } },
+      json: { data: { getRecord: { id: 'rec_1', owner_id: 'user_a', secret: 'Private invoice' }, viewer: { id: 'user_b' } } },
+    }
+    const probeFragment: ImpactStep = {
+      id: 'prb_frag', arm: 'probe', method: 'POST', route: '/graphql', pathAndQuery: '/graphql', status: 200, actor: userB,
+      requestJson: { query: 'fragment F on Query { getRecord(id: $id) { id owner_id secret } } query($id: ID!) { ...F }', variables: { id: 'rec_1' } },
+      json: { data: { getRecord: { id: 'rec_1', owner_id: 'user_a', secret: 'Private invoice' } } },
+    }
+    const probeOneBatch: ImpactStep = {
+      id: 'prb_1batch', arm: 'probe', method: 'POST', route: '/graphql', pathAndQuery: '/graphql', status: 200, actor: userB,
+      requestJson: [{ query: GQL_GET, variables: { id: 'rec_1' } }],
+      json: [{ data: { getRecord: { id: 'rec_1', owner_id: 'user_a', secret: 'Private invoice' } } }],
+    }
+    for (const p of [probeExtraField, probeFragment, probeOneBatch]) {
+      assert.equal(assessPublicness({ steps: [anonPublicSameOp, p], probe: p }).public, true, `${p.id} must be vetoed by anon plain getRecord`)
+      assert.equal(evaluateMustBeNonPublicStage({ spec: authSpec, steps: [anonPublicSameOp, p], probe: p }).passed, false, `${p.id} must fail must_be_non_public`)
+    }
   })
 })
 
@@ -560,6 +781,11 @@ describe('V10-P1 SCA Corroborated CVE Oracle: Subpath Reachability & True CVSS S
     const labelSev = evaluateScaCorroboratedCve(makeHonoInput({ lockfile: { cvssScore: null, advisorySeverity: 'moderate' } }))
     assert.equal(labelSev.confirmed, true)
     assert.equal(labelSev.severity, 'medium')
+
+    // CVSS 6.95 stays medium (never inflated to high by 1-decimal rounding)
+    const boundary695 = evaluateScaCorroboratedCve(makeHonoInput({ lockfile: { cvssScore: 6.95 } }))
+    assert.equal(boundary695.confirmed, true)
+    assert.equal(boundary695.severity, 'medium')
   })
 
   it('FP: rejects unused hono/css subpath, declared_only/not_applicable leads, missing symbol reachability, out-of-workspace evidence, and invalid CVSS', () => {

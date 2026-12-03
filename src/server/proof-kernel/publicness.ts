@@ -38,8 +38,11 @@ import {
   isProtocolReadOperation,
   isSemanticDenial,
   isSemanticSuccess,
+  protocolOperationsOverlapForPublicVeto,
   type DecodedRequest,
   type DecodedResponse,
+  type ProtocolRequestInput,
+  type ProtocolResponseInput,
 } from '../protocol/operation-ir.ts'
 import type { ActorIdentity, ImpactStep, RegisteredCanaryMarker } from '../oracle-invariants.ts'
 
@@ -118,23 +121,31 @@ function isSuccessStatus(status: number | null | undefined): boolean {
   return typeof status === 'number' && status >= 200 && status < 300
 }
 
-function decodeStepRequest(step: ImpactStep): DecodedRequest {
-  return decodeProtocolRequest({
+function toStepReqInput(step: ImpactStep): ProtocolRequestInput {
+  return {
     origin: step.origin,
     method: step.method,
     path: step.pathAndQuery ?? step.route ?? '/',
     headers: step.requestHeaders ?? undefined,
     body: step.requestJson !== undefined ? step.requestJson : step.requestBody,
-  })
+  }
 }
 
-function decodeStepResponse(step: ImpactStep, dReq?: DecodedRequest): DecodedResponse {
-  return decodeProtocolResponse(dReq ?? decodeStepRequest(step), {
+function toStepResInput(step: ImpactStep): ProtocolResponseInput {
+  return {
     status: step.status ?? 0,
     headers: step.responseHeaders ?? undefined,
     body: typeof step.body === 'string' ? step.body : undefined,
     json: step.json,
-  })
+  }
+}
+
+function decodeStepRequest(step: ImpactStep): DecodedRequest {
+  return decodeProtocolRequest(toStepReqInput(step))
+}
+
+function decodeStepResponse(step: ImpactStep, dReq?: DecodedRequest): DecodedResponse {
+  return decodeProtocolResponse(dReq ?? decodeStepRequest(step), toStepResInput(step))
 }
 
 function isStepReadOp(step: ImpactStep, dReq?: DecodedRequest): boolean {
@@ -148,6 +159,17 @@ function isStepSemanticSuccess(step: ImpactStep, dReq?: DecodedRequest): boolean
   return req.transport === 'rest' ? !isSemanticDenial(res) : isSemanticSuccess(res)
 }
 
+function isAnonPublicCandidateSuccess(step: ImpactStep, dReq?: DecodedRequest): boolean {
+  if (!isSuccessStatus(step.status)) return false
+  const req = dReq ?? decodeStepRequest(step)
+  const res = decodeStepResponse(step, req)
+  if (req.transport === 'rest') return !isSemanticDenial(res)
+  if (req.transport === 'graphql' || req.transport === 'trpc' || req.transport === 'jsonrpc') {
+    return isSemanticSuccess(res) || res.hasSubstantiveData
+  }
+  return isSemanticSuccess(res)
+}
+
 function normRoute(step: Pick<ImpactStep, 'route' | 'pathAndQuery'>): string {
   const raw = step.route ?? step.pathAndQuery ?? ''
   return raw.split('?')[0]!.split('#')[0]!.replace(/\/+$/, '').toLowerCase()
@@ -159,7 +181,7 @@ function sameRouteSteps(a: ImpactStep, b: ImpactStep): boolean {
   return ar !== '' && ar === br
 }
 
-/** Logical operation parity: multiplexed protocols scope publicness strictly to `operationKey` so anon `__typename` never vetoes `getRecord`. */
+/** Logical operation parity: multiplexed protocols scope owner-reference comparisons strictly to `operationKey`. */
 function sameOperationSteps(a: ImpactStep, b: ImpactStep, aReq?: DecodedRequest, bReq?: DecodedRequest): boolean {
   const da = aReq ?? decodeStepRequest(a)
   const db = bReq ?? decodeStepRequest(b)
@@ -167,6 +189,16 @@ function sameOperationSteps(a: ImpactStep, b: ImpactStep, aReq?: DecodedRequest,
     return da.transport === db.transport && da.operationKey === db.operationKey
   }
   return sameRouteSteps(a, b)
+}
+
+/** B4: Anonymous public-route overlap check — splits batches, resolves GraphQL fragment spreads, and checks root-field overlap against probe data-bearing fields. */
+function anonOverlapsProbeOperation(anonStep: ImpactStep, probe: ImpactStep, anonReq?: DecodedRequest, probeReq?: DecodedRequest): boolean {
+  const da = anonReq ?? decodeStepRequest(anonStep)
+  const db = probeReq ?? decodeStepRequest(probe)
+  if (da.transport !== 'rest' || db.transport !== 'rest') {
+    return protocolOperationsOverlapForPublicVeto(toStepReqInput(anonStep), toStepResInput(anonStep), toStepReqInput(probe), toStepResInput(probe))
+  }
+  return sameRouteSteps(anonStep, probe)
 }
 
 function stepActorTenants(actor: Pick<ActorIdentity, 'tenant' | 'tenants'>): Set<string> {
@@ -279,8 +311,11 @@ export function assessPublicness(args: {
     const stepReq = decodeStepRequest(step)
     return isStepReadOp(step, stepReq) && isStepSemanticSuccess(step, stepReq) && sameOperationSteps(step, probe, stepReq, probeReq)
   })
-  const anonymousRead = [probe, ...sameRouteReads].find(step =>
-    isAnonymousActor(step.actor) && step.json !== undefined && step.json !== null)
+  const anonymousRead = [probe, ...steps.filter(step => {
+    if (step === probe || step.json === undefined || step.json === null) return false
+    const stepReq = decodeStepRequest(step)
+    return isStepReadOp(step, stepReq) && isAnonPublicCandidateSuccess(step, stepReq) && anonOverlapsProbeOperation(step, probe, stepReq, probeReq)
+  })].find(step => isAnonymousActor(step.actor) && step.json !== undefined && step.json !== null)
   if (anonymousRead) {
     return {
       public: true,
@@ -536,8 +571,8 @@ function hasAnonymousSameRoutePublicAccess(
   for (const step of steps) {
     if (step === probe || step.id === probe.id) continue
     const stepReq = decodeStepRequest(step)
-    if (!isStepSemanticSuccess(step, stepReq)) continue
-    if (!sameOperationSteps(step, probe, stepReq, probeReq)) continue
+    if (!isAnonPublicCandidateSuccess(step, stepReq)) continue
+    if (!anonOverlapsProbeOperation(step, probe, stepReq, probeReq)) continue
     if (stepCarriesAuthOrSignatureArtifact(step)) continue
     if (!hasPayload(step)) continue
     const sameVerb = step.method.toUpperCase() === probe.method.toUpperCase()

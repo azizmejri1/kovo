@@ -214,10 +214,12 @@ function normalizeSubpathSpec(raw: unknown, basePkg: string): string | null {
 
 function resolveScaSeverity(cvssScore: unknown, advisorySeverity: unknown): { readonly ok: true; readonly severity: ScaSeverity; readonly cvssScore: number | null } | { readonly ok: false; readonly rejectedBy: string; readonly reason: string } {
   let parsedScore: number | null = null
+  let rawScore: number | null = null
   if (cvssScore !== undefined && cvssScore !== null) {
     if (typeof cvssScore !== 'number' || !Number.isFinite(cvssScore) || cvssScore < 0 || cvssScore > 10) {
       return { ok: false, rejectedBy: 'sca_invalid_cvss_score', reason: `Invalid CVSS score "${String(cvssScore)}"; expected a finite number in [0.0, 10.0].` }
     }
+    rawScore = cvssScore
     parsedScore = Math.round(cvssScore * 10) / 10
   }
   let parsedLabel: ScaSeverity | null = null
@@ -229,8 +231,8 @@ function resolveScaSeverity(cvssScore: unknown, advisorySeverity: unknown): { re
     if (!mapped) return { ok: false, rejectedBy: 'sca_invalid_severity', reason: `Unrecognized advisorySeverity "${advisorySeverity.trim()}".` }
     parsedLabel = mapped
   }
-  if (parsedScore !== null) {
-    const severity: ScaSeverity = parsedScore >= 9.0 ? 'critical' : parsedScore >= 7.0 ? 'high' : parsedScore >= 4.0 ? 'medium' : parsedScore > 0 ? 'low' : 'info'
+  if (parsedScore !== null && rawScore !== null) {
+    const severity: ScaSeverity = rawScore >= 9.0 ? 'critical' : rawScore >= 7.0 ? 'high' : rawScore >= 4.0 ? 'medium' : rawScore > 0 ? 'low' : 'info'
     return { ok: true, severity, cvssScore: parsedScore }
   }
   return { ok: true, severity: parsedLabel ?? 'medium', cvssScore: null }
