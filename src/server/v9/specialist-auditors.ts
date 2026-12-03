@@ -521,7 +521,12 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
     const concurrency = Math.min(Math.max(1, market.listQueued().length), spend.recommendedConcurrency(market.listQueued().length))
     const worker = async (): Promise<void> => {
       while (true) {
-        if (input.signal?.aborted || input.shouldStop?.() !== null) return
+        if (input.signal?.aborted) return
+        const hostStop = input.shouldStop?.() ?? null
+        if (hostStop !== null) {
+          input.onNote?.(`lead-market stopped: ${hostStop}`)
+          return
+        }
         const stop = spend.evaluateStop(market.frontierState())
         if (stop.shouldStop) {
           input.onNote?.(`lead-market stopped: ${stop.reason}`)
