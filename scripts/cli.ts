@@ -42,7 +42,8 @@ export interface CliOptions {
   timeoutSec: number
   /** True when the operator passed `--timeout-sec` explicitly (makes it the engine's explicit run budget). */
   timeoutExplicit?: boolean
-  /** `--no-llm`: run `Execution` on its deterministic zero-LLM floor (no model profile required). */
+  /** `--no-llm`: run `Execution` with zero LLM (no model profile required): the default-ON deterministic Recall v10
+   *  matrix sweep, or the legacy deterministic floor when `KOVO_V10_MATRIX_SWEEP=0`. */
   noLlm: boolean
   help: boolean
 }
@@ -94,8 +95,10 @@ export function formatCliHelp(): string {
     '  --output-dir <dir>         Output directory for SQLite state, Markdown & JSON reports',
     '  --goal <text>              Custom assessment goal prompt',
     '  --timeout-sec <n>          Maximum run duration in seconds (default: 900)',
-    '  --no-llm                   Deterministic zero-LLM floor (no model profile needed; without it a live scan',
-    '                             requires an enabled model profile and fails fast with V9_MODEL_REQUIRED)',
+    '  --no-llm                   Zero-LLM scan (no model profile needed): runs the deterministic Recall v10 matrix',
+    '                             sweep by default (KOVO_V10_MATRIX_SWEEP=0 opts out to the legacy deterministic floor).',
+    '                             Without it a live scan requires an enabled model profile and fails fast with',
+    '                             V9_MODEL_REQUIRED',
     '  -h, --help                 Show this help message',
     '',
     'Exit Codes:',

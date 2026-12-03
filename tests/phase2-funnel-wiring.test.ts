@@ -162,7 +162,7 @@ const hermeticEnv = (home: string): Record<string, string> => ({
   PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TMPDIR: home, KOVO_RELEASE_VM_CACHE: join(home, 'vm-cache'),
 })
 
-test('oss-dogfood-vm.sh --dry-run forwards only the opted-in v10 Phase 2 flags (all default OFF)', () => {
+test('oss-dogfood-vm.sh --dry-run forwards only the explicitly pinned v10 Phase 2 flags (product default-ON)', () => {
   const run = (extra: string[]) => {
     const home = tempDir()
     const res = spawnSync('bash', [SCRIPT_PATH, '--dry-run', '--target', 'twenty', ...extra], { cwd: ROOT, encoding: 'utf8', timeout: 30_000, env: hermeticEnv(home) })
@@ -170,8 +170,8 @@ test('oss-dogfood-vm.sh --dry-run forwards only the opted-in v10 Phase 2 flags (
     return res.stdout
   }
   const off = run([])
-  assert.ok(off.includes('feature flags:    none (v10 Phase 2 engine flags default OFF)'))
-  for (const name of ['KOVO_V10_LEAD_MARKET', 'KOVO_V10_MATRIX_SWEEP', 'KOVO_V9_BROWSER_DISCOVERY']) assert.ok(!off.includes(`${name}=1`), `${name} must stay OFF by default`)
+  assert.ok(off.includes('feature flags:    default-ON (KOVO_V10_LEAD_MARKET, KOVO_V10_MATRIX_SWEEP, KOVO_V10_POLICY_LEADS, KOVO_V9_BROWSER_DISCOVERY; set =0 to opt out)'))
+  for (const name of ['KOVO_V10_LEAD_MARKET', 'KOVO_V10_MATRIX_SWEEP', 'KOVO_V9_BROWSER_DISCOVERY']) assert.ok(!off.includes(`${name}=1`), `${name}=1 is only forwarded when explicitly pinned`)
 
   const all = run(['--lead-market', '--matrix-sweep', '--browser-discovery'])
   assert.ok(all.includes('feature flags:    KOVO_V10_LEAD_MARKET=1 KOVO_V10_MATRIX_SWEEP=1 KOVO_V9_BROWSER_DISCOVERY=1'))

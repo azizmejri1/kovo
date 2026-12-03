@@ -1,0 +1,2 @@
+{"schema":"kovo-bench-ledger/v1","timestamp":"2026-12-03T22:15:48.810Z","gitSha":"cf62a8cf","tier":2,"suite":"mechanism-kit","split":"dev","mode":"no_llm","recall":0.88,"fpCount":0,"cleanTwinFpCount":0,"nonTsShare":0.5,"costUsd":0,"durationSec":70.8,"srcr":null}
+{"schema":"kovo-bench-ledger/v1","timestamp":"2026-12-03T22:15:48.874Z","gitSha":"cf62a8cf","tier":2,"suite":"mechanism-kit","split":"dev","mode":"agentic","recall":0.88,"fpCount":0,"cleanTwinFpCount":0,"nonTsShare":0.5,"costUsd":2.58,"durationSec":3004.7,"srcr":null}

@@ -15,7 +15,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import test from 'node:test'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
+import { declarativeReplaySpecSchema, summarizeVerifiedReplaySpec } from '../src/replay-spec.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { floorRecipe, runFloorRecipe, brokerFloorRecipeDeps } from '../src/server/verify/floor/floor-recipes.ts'
 import type { BooleanOrTimingArgs } from '../src/server/verify/floor/floor-recipes.ts'
@@ -169,3 +169,46 @@ test('v7 retest receipts: a recipe that cannot execute is inconclusive, never fa
   assert.equal(result.verdict, 'inconclusive', result.replay.outcome.reason ?? 'no reason')
 })
 
+test('v7 retest receipts: retired race_burst floor envelopes are not summarized as runtime-verified floor recipes', () => {
+  const origin = 'http://127.0.0.1:9'
+  const burstRequest = { origin, method: 'POST' as const, pathAndQuery: '/api/checkout/redeem', jsonBody: { code: 'GIFT-1' } }
+  const raceArgs = { origin, method: 'POST', pathAndQuery: '/api/checkout/redeem', vulnClass: 'race_double_spend', burst: 3 }
+  const base = {
+    version: 1 as const,
+    title: 'Persisted race recipe',
+    cwe: 'CWE-362',
+    category: 'race_double_spend',
+    severity: 'high' as const,
+    severityRationale: 'Concurrent redemption race on checkout endpoint.',
+    impact: 'Repeated redemption beyond single-use limit.',
+    remediation: 'Enforce atomic transaction isolation on redemption.',
+    recheckInstructions: 'Re-run the floor recipe.',
+    origin,
+  }
+  const raceSpec = (recipeId: string) => ({ ...base, kind: 'race_burst' as const, burst: [burstRequest, burstRequest], recipe: { recipeId, args: raceArgs } })
+  const httpChainSpec = (recipeId: string) => ({
+    ...base,
+    kind: 'http_chain' as const,
+    steps: [
+      { id: 'c1', role: 'control', description: 'read balance', request: { origin, method: 'GET', pathAndQuery: '/api/checkout/balance' } },
+      { id: 'p1', role: 'probe', description: 'redeem', request: { origin, method: 'POST', pathAndQuery: '/api/checkout/redeem' } },
+    ],
+    recipe: { recipeId, args: raceArgs },
+  })
+
+  // Both envelopes stay schema-valid (the ReplaySpec union keeps `race_burst`); only the summary changes.
+  for (const spec of [raceSpec('race_burst'), httpChainSpec('race_burst')]) {
+    const parsed = declarativeReplaySpecSchema.safeParse(spec)
+    assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
+    const summary = summarizeVerifiedReplaySpec(spec)
+    assert.equal(summary.currency, 'legacy', `${spec.kind} + retired race_burst recipe must not export as floor_recipe`)
+    assert.equal(summary.verificationTier, 'unverified')
+    assert.equal(summary.recipeId, undefined)
+  }
+
+  // The active conserved_balance recipe still confirms the race_burst spec kind.
+  const active = summarizeVerifiedReplaySpec(raceSpec('conserved_balance'))
+  assert.equal(active.currency, 'floor_recipe')
+  assert.equal(active.verificationTier, 'runtime')
+  assert.equal(active.recipeId, 'conserved_balance')
+})
