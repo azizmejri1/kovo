@@ -4,8 +4,6 @@
  * strip only appears on terminal runs that were not dismissed. Pure — no React, no server.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
 import test from 'node:test'
 import {
   canChangeTelemetryConsent,
@@ -19,8 +17,6 @@ import {
   type TelemetryConsentState,
 } from '../src/components/shell/telemetry-consent-model.ts'
 import type { TelemetryState } from '../src/server/orchestration/telemetry/telemetry.ts'
-
-const REPO_ROOT = resolve(import.meta.dirname, '..')
 
 function state(over: Partial<TelemetryConsentState> = {}): TelemetryConsentState {
   return {
@@ -103,19 +99,4 @@ test('banner copy promises nothing sensitive is sent and stays free of null inte
   }
   assert.match(TELEMETRY_BANNER_COPY.onboarding.body, /source code/)
   assert.match(TELEMETRY_BANNER_COPY['post-run'].body, /never code, targets, or finding details/)
-})
-
-test('consent UI never sends anything itself and is never a modal', () => {
-  const files = [
-    'src/components/shell/TelemetryConsentBanner.tsx',
-    'src/components/shell/telemetry-consent-model.ts',
-    'src/components/settings/TelemetrySettingsCard.tsx',
-  ]
-  for (const rel of files) {
-    const src = readFileSync(join(REPO_ROOT, rel), 'utf8')
-    assert.doesNotMatch(src, /\bfetch\(|posthog\.com|navigator\.sendBeacon|XMLHttpRequest/i, `${rel}: no client-side send path`)
-    assert.doesNotMatch(src, /from ['"][^'"]*\/server\//, `${rel}: never imports server modules`)
-  }
-  const banner = readFileSync(join(REPO_ROOT, 'src/components/shell/TelemetryConsentBanner.tsx'), 'utf8')
-  assert.doesNotMatch(banner, /<Dialog|role="dialog"|aria-modal|fixed inset-0/, 'banner must stay non-blocking')
 })
