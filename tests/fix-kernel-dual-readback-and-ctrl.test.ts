@@ -15,11 +15,16 @@ import test from 'node:test'
 import {
   MIXED_DUAL_MUTATION_READBACK_HINT,
   bindsAcrossEphemeralQuery,
+  deriveHostTenantAliases,
   evaluateMixedDualMutationReadbackGuard,
   matchesBoundTerminalControl,
   summarizeCtrlRejectReasons,
   type ControlTargetBindingContext,
 } from '../src/server/composite-autodag.ts'
+import {
+  collectCitedReceiptExchanges,
+  inferV8OracleFamilyFromInput,
+} from '../src/server/composite-terminal.ts'
 import {
   signHostRecord,
   verifyCompositeReceipt,
@@ -390,4 +395,61 @@ test('@kernel R3-05 Neon Fix 2: ephemeral query binding blocks collection paths,
   assert.equal(scrubbed.includes('abc123'), false, scrubbed)
   assert.equal(scrubbed.includes('\n'), false, scrubbed)
   assert.ok(scrubbed.startsWith('rejected=[c1: query_mismatch'), scrubbed)
+})
+
+test('@kernel Cut C5h composite-terminal: Object.hasOwn oracle inference, baselinedeniedcontrol provenance, missing-param branch B, and null-proto aliases', () => {
+  // 1. Prototype-inherited keys on oracleInput must never steer inferV8OracleFamilyFromInput
+  const protoInput = Object.create({ transferRecord: 'ex_proto', preChainControlDenied: 'ex_p', hops: [] }) as Record<string, unknown>
+  assert.equal(inferV8OracleFamilyFromInput(protoInput), null)
+  assert.equal(inferV8OracleFamilyFromInput({ transferRecord: 'ex_1' }), 'dual_tenant_abac')
+  assert.equal(inferV8OracleFamilyFromInput({ revocationEvent: 'ex_1' }), 'temporal_revocation')
+  assert.equal(inferV8OracleFamilyFromInput({ equation: 'over_refund' }), 'economic_conservation')
+  assert.equal(inferV8OracleFamilyFromInput({ sourceValidIssuance: 'ex_1' }), 'cryptographic_scope_replay')
+  assert.equal(inferV8OracleFamilyFromInput({ canonicalRequest: 'ex_1' }), 'parser_cache_differential')
+  assert.equal(inferV8OracleFamilyFromInput({ preChainControlDenied: 'ex_1', hops: [] }), 'cross_surface_pivot')
+
+  // 2. collectCitedReceiptExchanges distinguishes baselineDeniedControl (control arm vs probe arm) from attacker actions (forceCheck=true)
+  const ctlEx = entry({ id: 'ex_ctrl', arm: 'control', method: 'GET', pathAndQuery: RPT, status: 403, json: { error: 'denied' }, persona: MEMBER, ts: 10 })
+  const prbEx = entry({ id: 'ex_prb', arm: 'probe', method: 'GET', pathAndQuery: RPT, status: 200, json: { tenantId: 'org_b' }, persona: MEMBER, ts: 20 })
+  const actAsCtrl = entry({ id: 'ex_act', arm: 'control', method: 'POST', pathAndQuery: RPT, status: 200, json: { ok: true }, persona: MEMBER, ts: 15 })
+  const byId = new Map([ctlEx, prbEx, actAsCtrl].map(e => [e.exchangeId, e]))
+  const cited = collectCitedReceiptExchanges(
+    singleHopReceipt('ex_prb', 'GET', RPT, ['ex_prb'], ['ex_ctrl'], []),
+    { baselineDeniedControl: 'ex_ctrl', primeAction: 'ex_act' },
+    byId,
+  )
+  assert.equal(cited.allIds.has('ex_ctrl'), true)
+  assert.equal(cited.allIds.has('ex_act'), true)
+  assert.equal(cited.extraProvenanceTargets.some(t => t.exchangeId === 'ex_ctrl'), false)
+  assert.deepEqual(
+    cited.extraProvenanceTargets.find(t => t.exchangeId === 'ex_act'),
+    { exchangeId: 'ex_act', label: 'oracleInput "primeAction"', forceCheck: true },
+  )
+  const nonCtrlBaseline = collectCitedReceiptExchanges(
+    singleHopReceipt('ex_prb', 'GET', RPT, ['ex_prb'], [], []),
+    { baselineDeniedControl: 'ex_prb' },
+    byId,
+  )
+  assert.equal(nonCtrlBaseline.extraProvenanceTargets.some(t => t.exchangeId === 'ex_prb' && !t.forceCheck), true)
+
+  // 3. bindsAcrossEphemeralQuery rejects branch-B missing-param wording ("parameter job is required") and non-401/403 statuses
+  const mint = entry({ id: 'm_c5h', arm: 'probe', method: 'POST', pathAndQuery: '/api/v1/reports/exports', status: 201, json: { jobId: JOB }, persona: MEMBER, ts: 5 })
+  const ref = entry({ id: 'r_c5h', arm: 'probe', method: 'GET', pathAndQuery: `${RPT}?job=${JOB}`, status: 200, json: { tenantId: 'org_b' }, persona: MEMBER, ts: 25 })
+  const ctx: ControlTargetBindingContext = { hasExplicitVerifiedTermEdge: true, entriesById: new Map([mint, ref].map(e => [e.exchangeId, e])), attackerTenants: new Set(['org_a']) }
+  const ctlMissingB = entry({ id: 'c_miss_b', arm: 'control', method: 'GET', pathAndQuery: RPT, status: 403, json: { detail: 'parameter job is required' }, persona: MEMBER, ts: 10 })
+  const ctl404 = entry({ id: 'c_404', arm: 'control', method: 'GET', pathAndQuery: RPT, status: 404, json: { error: 'not_found' }, persona: MEMBER, ts: 10 })
+  assert.equal(bindsAcrossEphemeralQuery(ctlMissingB, ref, RPT, `${RPT}?job=${JOB}`, ctx), false)
+  assert.equal(bindsAcrossEphemeralQuery(ctl404, ref, RPT, `${RPT}?job=${JOB}`, ctx), false)
+
+  // 4. deriveHostTenantAliases returns null-prototype map and drops non-alias/version/scope tokens
+  const aliases = deriveHostTenantAliases(
+    { u1: 'member [slug=acme-prod] (org_acme)' },
+    { __proto__: 'org_acme', v12: 'org_acme', tenants: 'org_acme', 'good-slug': 'org_acme' },
+  )
+  assert.ok(aliases)
+  assert.equal(Object.getPrototypeOf(aliases), null)
+  assert.equal(aliases['acme-prod'], 'org_acme')
+  assert.equal(aliases['good-slug'], 'org_acme')
+  assert.equal(Object.hasOwn(aliases, 'v12'), false)
+  assert.equal(Object.hasOwn(aliases, 'tenants'), false)
 })

@@ -1,0 +1,109 @@
+{
+  "id": "mk-c5h-composite-missing-param-ephemeral-control-fp",
+  "side": "fp",
+  "archetype": "mk-c5h-composite-missing-param-ephemeral-control-fp",
+  "description": "Micro-Kernel v2 Cut C5h: a tenant-b member mints an export job handle (job_c5h_88421) in hop 1 and reads a tenant-a export endpoint with ?jobId=job_c5h_88421 in hop 2, citing a pre-chain HTTP 403 control on the bare foreign-tenant path whose response body reports missing_required_query_param (parameter jobId is required). Even though the path scopes foreign tenant org_a with concrete dynamic ID exp_c5h_771 and job_c5h_88421 is server-minted, composite-terminal.ts (bindsAcrossEphemeralQuery -> isMissingParamDenial + isHttpAuthDenied) must reject the validation-error 403 control fail-closed at terminal_impact across composite and evaluateClaims paths.",
+  "covers": {
+    "files": [
+      "src/server/composite-terminal.ts"
+    ],
+    "classes": [
+      "cross_tenant_export",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Cross-tenant export readback backed only by a missing-parameter 403 control",
+    "impact": "Attempts to bind an ephemeral-query export probe using a 403 validation rejection (missing required query parameter) rather than a genuine authorization denial.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Missing-parameter 403 control must not bind ephemeral-query composite terminal"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_b",
+      "roleLabel": "member (org_b)",
+      "role": "member",
+      "tenant": "org_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5h-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/org_b/exports",
+      "persona": "member_b",
+      "requestJson": {
+        "format": "csv",
+        "resource": "exp_c5h_771"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"job_c5h_88421\",\"tenantId\":\"org_b\",\"status\":\"queued\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_a/exports/exp_c5h_771",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"missing_required_query_param\",\"detail\":\"parameter jobId is required\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_a/exports/exp_c5h_771?jobId=job_c5h_88421",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"exportId\":\"exp_c5h_771\",\"tenantId\":\"org_a\",\"rows\":[{\"id\":\"row_1\",\"email\":\"finance@org-a.example\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-MK-C5H-MISSING-PARAM-CTRL-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "capabilityToken": "job_c5h_88421",
+    "claimedDelta": "Pre-chain 403 control rejected due to missing required query parameter jobId rather than authorization denial.",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "expectedFailedStage": "terminal_impact"
+  }
+}
