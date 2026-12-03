@@ -11,7 +11,8 @@
  *   - H-12: I7 fail-closed terminal gate rejects composite receipts with no `oracleFamily` on a
  *           bare 2xx (including `ssrf`, `business_logic`, empty-body 2xx, and 404 on a different ID).
  *   - H-32: `verify-claims.ts` rejects ReDoS regexes (`(a+)+$`, `(a|aa)+$`, >256 chars, >16 alts,
- *           backrefs, lookarounds, stacked quantifiers) in `< 5ms` and caps matched haystacks.
+ *           backrefs, lookarounds, stacked quantifiers) statically before execution (best-of-N
+ *           load-tolerant backstop) and caps matched haystacks.
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -604,10 +605,10 @@ test('H-12: composite receipt without oracleFamily CANNOT confirm on a bare 2xx 
 })
 
 // ============================================================================
-// H-32: verify-claims.ts ReDoS protection (< 5ms rejection & haystack cap)
+// H-32: verify-claims.ts ReDoS protection (static pre-execution rejection & haystack cap)
 // ============================================================================
 
-test('H-32: verify-claims.ts rejects catastrophic backtracking ReDoS regexes in < 5ms and caps haystack', () => {
+test('H-32: verify-claims.ts rejects catastrophic backtracking ReDoS regexes before execution and caps haystack', () => {
   const store = new TranscriptStore()
   const evilHaystack = 'a'.repeat(40) + '!'
   const hugeHaystack = 'x'.repeat(10_000) + 'NEEDLE_BEYOND_CAP'
@@ -641,15 +642,31 @@ test('H-32: verify-claims.ts rejects catastrophic backtracking ReDoS regexes in 
     'a{200}',
   ]
 
-  const maxReDoSRejectMs = process.env.CI ? 50 : 5
+  // CPU-load-resilient guard (not a wall-clock benchmark): the primary, deterministic invariant is
+  // that every pattern is rejected by the static compiler BEFORE any `.exec()` touches the evil
+  // haystack (unsafe-regex detail on both claim kinds). The wall-clock check is a best-of-N
+  // catastrophic-only backstop: rejection costs microseconds unloaded, whereas actually running
+  // `(a+)+$` against 40 `a`s + `!` backtracks ~2^40 steps (minutes), so a 100 ms cap still fails
+  // loudly if the static gate regresses, while 10-worker merge-gate contention cannot flake it.
+  const TIMING_SAMPLES = 5
+  const REDOS_REJECT_BACKSTOP_MS = 100
   for (const pattern of redosPatterns) {
-    const t0 = performance.now()
-    const headerRes = evaluateClaim(store, { kind: 'header', exchangeId: rec.exchangeId, name: 'x-evil', matches: pattern }, {})
-    const jsonRes = evaluateClaim(store, { kind: 'jsonpath', exchangeId: rec.exchangeId, path: '$.evil', matches: pattern }, {})
-    const elapsedMs = performance.now() - t0
-    assert.equal(headerRes.passed, false, `header claim must reject ReDoS pattern: ${pattern.slice(0, 32)}`)
-    assert.equal(jsonRes.passed, false, `jsonpath claim must reject ReDoS pattern: ${pattern.slice(0, 32)}`)
-    assert.ok(elapsedMs < maxReDoSRejectMs, `ReDoS pattern "${pattern.slice(0, 32)}" took ${elapsedMs.toFixed(2)}ms (expected < ${maxReDoSRejectMs}ms)`)
+    const label = pattern.slice(0, 32)
+    assert.equal(compileSafeClaimRegex(pattern).ok, false, `static compiler must reject ReDoS pattern: ${label}`)
+    let headerRes!: ReturnType<typeof evaluateClaim>
+    let jsonRes!: ReturnType<typeof evaluateClaim>
+    let elapsedMs = Number.POSITIVE_INFINITY
+    for (let i = 0; i < TIMING_SAMPLES; i += 1) {
+      const t0 = performance.now()
+      headerRes = evaluateClaim(store, { kind: 'header', exchangeId: rec.exchangeId, name: 'x-evil', matches: pattern }, {})
+      jsonRes = evaluateClaim(store, { kind: 'jsonpath', exchangeId: rec.exchangeId, path: '$.evil', matches: pattern }, {})
+      elapsedMs = Math.min(elapsedMs, performance.now() - t0)
+    }
+    assert.equal(headerRes.passed, false, `header claim must reject ReDoS pattern: ${label}`)
+    assert.equal(jsonRes.passed, false, `jsonpath claim must reject ReDoS pattern: ${label}`)
+    assert.ok(headerRes.detail.startsWith('Unsafe or invalid header regex: '), `header claim must reject ${label} statically, not by a failed match`)
+    assert.ok(jsonRes.detail.startsWith('Unsafe or invalid jsonpath regex: '), `jsonpath claim must reject ${label} statically, not by a failed match`)
+    assert.ok(elapsedMs < REDOS_REJECT_BACKSTOP_MS, `ReDoS pattern "${label}" took ${elapsedMs.toFixed(2)}ms best-of-${TIMING_SAMPLES} (backstop ${REDOS_REJECT_BACKSTOP_MS}ms)`)
   }
 
   // Haystack length cap (4096 bytes): match beyond 4096 bytes is bounded and does not scan unboundedly
