@@ -131,7 +131,7 @@ function findObjectInCollectionArray(node: unknown, id: string, inArray = false,
     return null
   }
   const rec = node as Record<string, unknown>
-  for (const v of Object.values(rec)) if (v && typeof v === 'object') { const h = findObjectInCollectionArray(v, id, inArray, d + 1); if (h) return h }
+  for (const v of Object.values(rec)) if (v && typeof v === 'object') { const h = findObjectInCollectionArray(v, id, false, d + 1); if (h) return h }
   return inArray && hasOwnId(rec, id) ? rec : null
 }
 function sameParentCollection(anchorF: FactExchange, baseF: FactExchange, victimT: string, attackerT: string): boolean {

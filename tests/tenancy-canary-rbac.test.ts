@@ -1444,6 +1444,21 @@ test('v10-w7 capability #1: tenancy_canary secondary_fk_write cross-tenant creat
   assert.equal(evaluateTenancyCanary(base({ victimSetupExchange: nonArraySetup })).rejectedBy, 'missing_attacker_baseline_control')
   const nonArrayBase = tex({ exchangeId: 'att_teams', seq: 2, method: 'GET', path: '/api/teams', ...ownerB, responseJson: { team: { id: ATT_FK, organization_id: 'org-b' } } })
   assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: nonArrayBase, transcript: [nonArrayBase] })).rejectedBy, 'missing_attacker_baseline_control')
+  // FP 10b (Opus R2-1): victimFkId nested inside a foreign collection's item (GET /api/tasks -> { tasks: [{ id: 'task_a0', team: { id: VICTIM_FK } }] }) MUST fail closed.
+  const nestedVictimTasks = tex({
+    exchangeId: 'victim_tasks', seq: 1, method: 'GET', path: '/api/tasks', ...ownerA,
+    responseJson: { tasks: [{ id: 'task_a0', team: { id: VICTIM_FK, organization_id: 'org-a' } }] },
+  })
+  const emptyAttTasks = tex({ exchangeId: 'att_tasks', seq: 2, method: 'GET', path: '/api/tasks', ...ownerB, responseJson: { tasks: [] } })
+  assert.equal(evaluateTenancyCanary(base({
+    hostMintLedger: [
+      { canary: VICTIM_FK, ownerPersona: ownerA.actorPersona, ownerTenant: ownerA.actorTenant, purpose: 'victim_baseline_id', mintedInExchangeId: 'victim_tasks' },
+      { canary: WRITE_CANARY, ownerPersona: ownerB.actorPersona, ownerTenant: ownerB.actorTenant, purpose: 'attacker_mutation' },
+    ],
+    victimSetupExchange: nestedVictimTasks, attackerBaselineExchange: emptyAttTasks, beforeReadExchange: emptyAttTasks,
+    probeExchange: tex({ ...probeCreate, seq: 3 }), afterReadExchange: tex({ ...afterTasks, seq: 4 }),
+    anonExchanges: [tex({ ...anon401, seq: 5 })], transcript: [emptyAttTasks],
+  })).rejectedBy, 'missing_attacker_baseline_control')
 
   // FP 11 (Opus R1 Blocker #2): Intervening 303 redirect mutation touching victimFkId between baseline and probe MUST fail closed.
   const move303 = tex({
