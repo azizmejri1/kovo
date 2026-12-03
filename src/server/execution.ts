@@ -31,7 +31,7 @@ import { CanaryBroker, scanSecondOrderMarkers, type SecondOrderStore } from './b
 import { hasCuratedAdvisory, queryCves } from './cve-broker.ts'
 import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/custody/derived.ts'
 import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
-import { runAllRunDisposers, settleOrReport, settleOrReportAsync } from './run-disposers.ts'
+import { disposeRunScope, getOrCreateRunScope, settleOrReport, settleOrReportAsync, type RunScopeDisposeResult } from './run-disposers.ts'
 import { recordRunCompletedTelemetry } from './orchestration/telemetry/telemetry-hooks.ts'
 import { clearRunLivenessState, emitRunLivenessViolations } from './lifecycle.ts'
 import { RunWallClockBudgets, settleTerminalBoardMembers, type ExecutionWallClockOptions } from './orchestration/run-wallclock-helper.ts'
@@ -634,7 +634,8 @@ export class Execution {
     return this.runState.get(runId)
   }
 
-  private cleanupRunState(runId: string, actor?: RunActor): void {
+  /** Clear per-run state; the returned promise settles once the run's `RunScope` (fx-2) is LIFO-disposed. */
+  private cleanupRunState(runId: string, actor?: RunActor): Promise<RunScopeDisposeResult> {
     purgeActiveJobsForRun(this.active, runId, this.claimRegistry)
     this.reconPlanner.clearRunState(runId)
     this.runState.disposeRun(runId, { onDetLeadConsumedIds: ids => { for (const factId of ids) this.detLeadConsumed.delete(factId) } })
@@ -643,11 +644,12 @@ export class Execution {
     this.broker.disposeRun(runId)
     void releaseScopedBrowserForRun(this.browser, runId) // per-run contexts only; the shared pool stays warm
     resetRunCustodyBudgets(runId)
-    runAllRunDisposers(runId)
     clearRunLivenessState(this.livenessEmittedByRun, runId)
     this.wallClock.dispose(runId)
     this.shadowRuns.dispose(runId)
     if (!actor || this.actors.get(runId) === actor) this.actors.delete(runId)
+    // fx-2: abort scope.signal → LIFO run-scoped resources → registerRunDisposer drain (errors reported, never thrown)
+    return disposeRunScope(runId, (id, k, m, d) => this.safeEvent(id, k, m, d))
   }
 
   private scheduleRunDisposal(runId: string, terminalState: TerminalRunActorState, reason: string): Promise<RunDrainReport | null> {
@@ -716,7 +718,7 @@ export class Execution {
       ? existingCtx
       : this.runtime.createRunContext(runId, { tenantId })
     const actor = new RunActor({ context, initialState })
-
+    getOrCreateRunScope(runId, actor.signal) // fx-2: actor abort (stop/cancel) aborts the run scope's signal; 'run-state:cleanup' disposes it LIFO
     actor.registerResource('staging:teardown', () => teardownRunStaging({
       runId,
       storage: this.storage,
@@ -752,9 +754,7 @@ export class Execution {
     actor.registerResource('oob:canary-unsubscribe', { holdIn: ['running', 'paused', 'budget_paused', 'waiting'], dispose: () => { try { this.canaryBroker.unsubscribeRun(runId) } catch { /* ignore */ } } })
     actor.registerResource('trace:close', () => { const trace = this.runTraces.get(runId); if (trace) { this.runTraces.delete(runId); try { trace.closeTrace() } catch { /* ignore */ } } })
     actor.registerResource('broker-custody:dispose', () => { this.broker.disposeRun(runId); resetRunCustodyBudgets(runId) })
-    actor.registerResource('run-state:cleanup', () => {
-      this.cleanupRunState(runId, actor)
-    })
+    actor.registerResource('run-state:cleanup', async () => { await this.cleanupRunState(runId, actor) })
 
     this.actors.set(runId, actor)
     return actor
@@ -813,7 +813,7 @@ export class Execution {
         await settleOrReportAsync(runId, 'warm_pool.evict', async () => { await this.backend.evictRunWarmPool?.(runId) }, (id, k, m, d) => this.safeEvent(id, k, m, d))
       }
       this.evictCapabilityVault(runId)
-      this.cleanupRunState(runId)
+      await this.cleanupRunState(runId)
       try { this.canaryBroker.unsubscribeRun(runId) } catch { /* ignore */ }
       return report
     })().finally(() => {
