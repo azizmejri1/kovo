@@ -222,7 +222,7 @@ const SELF_SERVICE_RE = /accept|decline|leave|join|self|profile|password|login|l
  */
 const TENANT_OBJ_RE = /^(?:orgs?|organi[sz]ations?|workspaces?|teams?|tenants?|compan(?:y|ies))$/
 const TEARDOWN_VERB_RE = /^(?:delete|destroy|remove|purge|wipe|close|terminate|deactivate|disable)$/
-const FILLER_WORDS: ReadonlySet<string> = new Set(['my', 'current', 'this', 'the', 'by', 'id', 'action', 'handler', 'entire', 'whole'])
+const FILLER_WORDS: ReadonlySet<string> = new Set(['my', 'current', 'this', 'the', 'by', 'id', 'action', 'handler', 'route', 'procedure', 'entire', 'whole'])
 const ROLE_CHANGE_VERB_RE = /^(?:change|update|set|assign|grant|revoke|edit|modify|promote|demote)$/
 const ROLE_OBJ_RE = /^(?:roles?|permissions?|privileges?|admins?|owners?)$/
 const SENSITIVE_CONFIG_OBJ_RE = /^(?:billing|plans?|subscriptions?|apikeys?|webhooks?|sso|saml|oidc|scim)$/
@@ -257,6 +257,27 @@ const NEXT_VERBS: ReadonlySet<string> = new Set(['GET', 'POST', 'PUT', 'PATCH', 
 
 const normNextSeg = (s: string): string => (NEXT_DYNAMIC_SEG_RE.test(s) ? ':id' : s)
 const trpcRouterName = (raw: string): string => raw.replace(/Router$/, '').replace(/[-_](?:router|routes?)$/i, '')
+const NON_GROUP_DIRS: ReadonlySet<string> = new Set([
+  'src', 'app', 'apps', 'packages', 'server', 'api', 'trpc', 'routers', 'router', 'routes', 'procedures',
+  'controllers', 'handlers', 'resolvers', 'endpoints', 'actions', 'utils', 'lib', 'helpers', 'middleware', 'shared', 'common', 'types',
+])
+
+function trpcRouterDirInfo(rel: string): { readonly dir: string; readonly routerName: string; readonly resource: string } | undefined {
+  const parts = rel.split('/').filter(Boolean)
+  if (parts.length < 2) return undefined
+  const dir = parts.slice(0, -1).join('/'), parent = parts[parts.length - 2]!
+  if (/^[\w-]+[-_]router$/i.test(parent)) {
+    const routerName = trpcRouterName(parent)
+    return { dir, routerName, resource: resKey(routerName) }
+  }
+  const gp = parts.length >= 3 ? parts[parts.length - 3]!.toLowerCase() : ''
+  const inGroupDir = gp === 'routers' || gp === 'router' || parts.slice(0, -1).some(s => s.toLowerCase() === 'trpc')
+  if (inGroupDir && !NON_GROUP_DIRS.has(parent.toLowerCase())) {
+    const routerName = trpcRouterName(parent)
+    return { dir, routerName, resource: resKey(routerName) }
+  }
+  return undefined
+}
 
 const resKey = (s: string): string => s.replace(/[^A-Za-z0-9]/g, '').toLowerCase()
 const normRes = (cls: string): string => resKey(cls.replace(RES_SUFFIX_RE, '')) || resKey(cls)
@@ -355,6 +376,7 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
   }
   const trpcRouterAt = (i: number): string | undefined =>
     trpcRouters.filter(r => r.start < i && i <= r.end).sort((a, b) => b.start - a.start)[0]?.name
+  const routerDir = lang === 'typescript' ? trpcRouterDirInfo(f.rel) : undefined
   const units: Unit[] = [], covered = new Uint8Array(lines.length)
   for (let i = 0, lastEnd = -1; i < lines.length; i += 1) {
     if (i <= lastEnd) continue
@@ -365,9 +387,9 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
     const isTrpcProc = lang === 'typescript' && /\b\w*procedure\b/i.test(raw)
     const end = isTrpcProc ? trpcProcedureEnd(lines, i) : blockEnd(lines, i, brace)
     let deco = i
-    while (deco > 0 && i - deco < 12) {
+    while (deco > 0 && i - deco < 24) {
       const t = (lines[deco - 1] ?? '').trim()
-      const decoAbove = lines.slice(Math.max(0, deco - 6), deco - 1).some(x => /^\s*@/.test(x))
+      const decoAbove = lines.slice(Math.max(0, deco - 12), deco - 1).some(x => /^\s*@/.test(x))
       const continuation = decoAbove && !/[;{}]$/.test(t) && enclosingSymbolAt([t], 1, style).name === '(module)'
       const ok = /^(?:@|#)/.test(t) || t === '' || (brace && (/^(?:\*|\/)/.test(t) || continuation))
       if (!ok || (c && deco - 1 <= c.start)) break
@@ -397,10 +419,9 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
     }
     if (!routeHint && lang === 'typescript' && (isTrpcProc || (/\.(?:mutation|query)\s*\(/.test(text) && /procedure/i.test(text)))) {
       const isQueryOnly = /\.query\s*\(/.test(text) && !/\.mutation\s*\(/.test(text)
-      const routerDir = /(?:^|\/)([\w-]+)-router\//i.exec(f.rel)?.[1]
-      const router = trpcRouterAt(i) ?? (routerDir ? trpcRouterName(routerDir) : undefined) ?? fileRes(f.rel)
+      const router = trpcRouterAt(i) ?? routerDir?.routerName ?? fileRes(f.rel)
       const isObjProp = /^\s*([A-Za-z_$]\w*)\s*:/.exec(raw)?.[1] === name
-      const proc = isObjProp ? name : (name.replace(/Route$/, '') || name)
+      const proc = isObjProp ? name : (name.replace(/(?:Route|Procedure)$/, '') || name)
       routeHint = `${isQueryOnly ? 'GET' : 'POST'} /api/trpc/${router ? `${router}.` : ''}${proc}`
     }
     if (!routeHint && NEXT_VERBS.has(name) && /(?:^|\/)app\/(.*)\/route\.\w+$/.test(f.rel)) {
@@ -410,7 +431,8 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
       && (WRITE_VERB_RE.test(l) || WRITE_VERB_RE.test(body[k - 1] ?? '')))
     const policyClass = !!cls && (POLICY_CLASS_RE.test(cls) || /BasePermission/.test(c?.ext ?? ''))
     units.push({
-      name, file: f.rel, lang, start: i + 1, end: end + 1, deco: deco + 1, ...(cls ? { cls } : {}), resource: cls ? normRes(cls) : fileRes(f.rel),
+      name, file: f.rel, lang, start: i + 1, end: end + 1, deco: deco + 1, ...(cls ? { cls } : {}),
+      resource: cls ? normRes(cls) : (routerDir?.resource || fileRes(f.rel)),
       isPrivate, policyClass, mutatesRole, denySignal: DENY_SIGNAL_RE.test(lines.slice(i + 1, end + 1).join('\n')), tokens: new Set(identifiersIn(text)),
       guards: lineGuards.slice(deco, end + 1).flat(), ...(routeHint ? { routeHint } : {}),
       handlerLike: !policyClass && (!!routeHint || useServer || /procedure/i.test(t0) || (cls ? HANDLER_CLASS_RE.test(cls) : isHandlerPath(f.rel))),
@@ -422,9 +444,9 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
       const only = actionFilter(lines[i] ?? '', 'only'), except = actionFilter(lines[i] ?? '', 'except')
       for (const g of gs) classGuards.push({ cls: c.name, g: { ...g, ...(only ? { only } : {}), ...(except ? { except } : {}) } })
     }
-    for (let j = c.start - 1; j >= 0 && c.start - j <= 10; j -= 1) {
+    for (let j = c.start - 1; j >= 0 && c.start - j <= 24; j -= 1) {
       const t = (lines[j] ?? '').trim()
-      const decoAbove = lines.slice(Math.max(0, j - 6), j).some(x => /^\s*@/.test(x))
+      const decoAbove = lines.slice(Math.max(0, j - 12), j).some(x => /^\s*@/.test(x))
       if (!/^(?:@|#\[|$)/.test(t) && !(brace && decoAbove && !/[;{}]$/.test(t))) break
       scoped(j, lineGuards[j] ?? [])
     }
@@ -571,7 +593,9 @@ export function extractPolicyModel(input: {
   // Resources, premises, sibling RBAC divergence leads.
   const groups = new Map<string, Unit[]>()
   for (const u of units) {
-    if (u.handlerLike && !u.isPrivate && !helperRoles.has(u.name)) groups.set(`${u.file}|${u.resource}`, [...(groups.get(`${u.file}|${u.resource}`) ?? []), u])
+    if (!u.handlerLike || u.isPrivate || helperRoles.has(u.name)) continue
+    const groupScope = u.lang === 'typescript' && !u.cls ? trpcRouterDirInfo(u.file)?.dir ?? u.file : u.file
+    groups.set(`${groupScope}|${u.resource}`, [...(groups.get(`${groupScope}|${u.resource}`) ?? []), u])
   }
   const resourcePolicies: ResourcePolicySummary[] = [], rolePremises: ExtractedRolePremise[] = [], missingGuardLeads: MissingRoleGuardLead[] = []
   const urPriv = (u: Unit): string[] => privRoles(u.guards.flatMap(g => g.roles))

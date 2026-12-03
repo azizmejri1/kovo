@@ -530,14 +530,33 @@ function findMarkerField(afterNode: unknown, beforeNode: unknown, marker: string
   return null
 }
 
+function trpcProcMatches(pProc: string, probeProc: string, hintRes?: string): boolean {
+  if (pProc === probeProc || probeProc.endsWith(`.${pProc}`)) return true
+  const tok = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const split = (s: string) => { const i = s.lastIndexOf('.'); return i >= 0 ? { r: tok(s.slice(0, i)), l: tok(s.slice(i + 1)) } : { r: '', l: tok(s) } }
+  const p = split(pProc), q = split(probeProc), pR = p.r || tok(hintRes ?? '')
+  if (!p.l || !q.l || (!q.r && pR)) return false
+  if (pR && q.r && pR !== q.r && !q.r.endsWith(pR) && !pR.endsWith(q.r)) return false
+  if (p.l === q.l) return pR === q.r || (!p.r && !q.r)
+  const r = q.r || pR
+  if (!r) return false
+  const strip = (leaf: string): string => {
+    const stem = r.endsWith('s') && r.length > 3 ? r.slice(0, -1) : r
+    for (const t of [r, stem]) { if (t.length >= 2 && leaf.includes(t)) { const out = leaf.replace(t, ''); if (out) return out } }
+    return leaf
+  }
+  return strip(p.l) === strip(q.l)
+}
+
 function premiseMatchesProbe(p: IntraTenantRolePremise, probeReq: DecodedRequest): boolean {
   if (p.operationKey === probeReq.operationKey) return true
   const raw = p.operationKey.trim()
   if (probeReq.transport === 'graphql') {
     const m = /^(?:POST|GET|ANY)\s+(\/[^#\s]+)#(.+)$/i.exec(raw)
     if (!m) return false
-    const pPath = normalizeTemplatePath(m[1]!), frag = m[2]!.trim()
-    if (pPath !== probeReq.key.pathTemplate) return false
+    const pPath = normalizeTemplatePath(m[1]!), frag = m[2]!.trim(), qPath = probeReq.key.pathTemplate
+    const gqlPathOk = pPath === qPath || ((pPath === '/graphql' || pPath === '/metadata') && (qPath === '/graphql' || qPath === '/metadata'))
+    if (!gqlPathOk) return false
     if (frag === probeReq.opId) return true
     if (frag.startsWith('gql:')) return false
     const opMatch = /^gql:(?:query|mutation|subscription):([^,]+)$/.exec(probeReq.opId)
@@ -550,7 +569,7 @@ function premiseMatchesProbe(p: IntraTenantRolePremise, probeReq: DecodedRequest
     if (!m) return false
     const pMethod = m[1]?.toUpperCase(), pProc = m[2]!.trim()
     if (pMethod && pMethod !== 'ANY' && pMethod !== probeReq.key.method) return false
-    return pProc === probeProc || probeProc.endsWith(`.${pProc}`)
+    return trpcProcMatches(pProc, probeProc, p.kind === 'whitebox_guard' ? p.symbol : undefined)
   }
   const m = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+(\/[^\s#?]*)$/i.exec(raw)
   if (!m) return false

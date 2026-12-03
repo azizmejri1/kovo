@@ -562,3 +562,108 @@ test('TS Next.js App Router (Formbricks): dynamic [param] segments normalize to 
   assert.ok(m.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'DELETE /api/v1/management/surveys/:id'))
   assert.ok(m.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'PATCH /api/v2/organizations/:id/members/:id'))
 })
+
+// ---- Wave 5: Cross-file tRPC router sibling grouping + 20-line NestJS decorator lookback ---------------------
+
+test('Wave 5 TS tRPC: one-procedure-per-file router directories group siblings across files (*-router/, routers/<group>/, /trpc/<group>/)', () => {
+  const buildTeamRouterDir = (twin: Twin): Files => ({
+    'packages/trpc/server/team-router/create-team.ts': [
+      `export const createTeamRoute = authenticatedProcedure`,
+      `  .input(z.object({ name: z.string() }))`,
+      `  .mutation(async ({ ctx, input }) => {`,
+      `    if (!isTeamRoleWithinUserHierarchy(ctx.member.role, TeamMemberRole.ADMIN)) throw new Error('denied')`,
+      `    return createTeam(input)`,
+      `  })`,
+    ].join('\n'),
+    'packages/trpc/server/team-router/invite-member.ts': [
+      `export const inviteMemberRoute = authenticatedProcedure`,
+      `  .input(z.object({ teamId: z.number(), email: z.string() }))`,
+      `  .mutation(async ({ ctx, input }) => {`,
+      `    const team = await findTeam({ teamId: input.teamId, minimumTeamRole: TeamMemberRole.ADMIN })`,
+      `    return inviteMember(team, input.email)`,
+      `  })`,
+    ].join('\n'),
+    'packages/trpc/server/team-router/update-team-settings.ts': [
+      `export const updateTeamSettingsRoute = authenticatedProcedure`,
+      `  .input(z.object({ teamId: z.number(), name: z.string() }))`,
+      `  .mutation(async ({ ctx, input }) => {`,
+      `    const team = await findTeam({ roles: TEAM_MEMBER_ROLE_PERMISSIONS_MAP['MANAGE_TEAM'] })`,
+      `    return updateTeam(team, input.name)`,
+      `  })`,
+    ].join('\n'),
+    'packages/trpc/server/team-router/delete-team.ts': [
+      `export const deleteTeamRoute = authenticatedProcedure`,
+      `  .input(z.object({ teamId: z.number() }))`,
+      `  .mutation(async ({ ctx, input }) => {`,
+      ...(twin === 'clean' ? [`    if (!isTeamRoleWithinUserHierarchy(ctx.member.role, TeamMemberRole.ADMIN)) throw new Error('denied')`] : []),
+      `    return ctx.db.team.delete({ where: { id: input.teamId } })`,
+      `  })`,
+    ].join('\n'),
+  })
+  const vuln = assertTwin('trpc-cross-file-dir', buildTeamRouterDir, { symbol: 'deleteTeamRoute', roles: ['admin'], language: 'typescript' })
+  assert.equal(vuln.missingGuardLeads[0]!.resource, 'team')
+  assert.equal(vuln.missingGuardLeads[0]!.routeHint, 'POST /api/trpc/team.deleteTeam')
+  assert.equal(vuln.missingGuardLeads[0]!.rolePremise.kind, 'sibling_handler_premise')
+  assert.equal(vuln.missingGuardLeads[0]!.rolePremise.operationHint, 'POST /api/trpc/team.deleteTeam')
+
+  // routers/<group>/*.ts also groups across files; flat /trpc/routers/<router>.ts files stay isolated by file.
+  const routersGroup = modelOf({
+    'src/server/routers/billing/updatePlan.ts': `export const updatePlanProcedure = adminProcedure.mutation(async () => ({ ok: true }))\n`,
+    'src/server/routers/billing/rotateApiKey.ts': `export const rotateApiKeyProcedure = protectedProcedure.mutation(async () => ({ ok: true }))\n`,
+  })
+  assert.equal(routersGroup.missingGuardLeads.length, 1)
+  assert.equal(routersGroup.missingGuardLeads[0]!.routeHint, 'POST /api/trpc/billing.rotateApiKey')
+  assert.equal(routersGroup.missingGuardLeads[0]!.resource, 'billing')
+
+  const flatSeparateRouters = modelOf({
+    'src/server/trpc/routers/team.ts': `export const deleteTeam = adminProcedure.mutation(async () => ({ ok: true }))\n`,
+    'src/server/trpc/routers/billing.ts': `export const deleteBilling = protectedProcedure.mutation(async () => ({ ok: true }))\n`,
+  })
+  assert.equal(flatSeparateRouters.missingGuardLeads.length, 0, 'distinct router files under /trpc/routers/ must never cross-group')
+})
+
+test('Wave 5 TS NestJS: 20-line decorator stack above @Mutation retains @UseGuards without truncation', () => {
+  const buildTall = (twin: Twin): Files => ({
+    'src/engine/core-modules/workspace/workspace.resolver.ts': [
+      `import { UseGuards } from '@nestjs/common'`,
+      `import { Mutation, Resolver } from '@nestjs/graphql'`,
+      `@Resolver()`,
+      `export class WorkspaceResolver {`,
+      `  @UseGuards(SettingsPermissionGuard(PermissionFlagType.WORKSPACE))`,
+      `  @UseFilters(WorkspaceGraphqlApiExceptionFilter)`,
+      `  // Tall decorator/comment stack (20 lines between @UseGuards and method signature)`,
+      `  /**`,
+      `   * Updates workspace settings for the authenticated tenant.`,
+      `   * Line 1`,
+      `   * Line 2`,
+      `   * Line 3`,
+      `   * Line 4`,
+      `   * Line 5`,
+      `   * Line 6`,
+      `   * Line 7`,
+      `   * Line 8`,
+      `   * Line 9`,
+      `   * Line 10`,
+      `   */`,
+      `  @Mutation(() => WorkspaceDTO, {`,
+      `    name: 'updateWorkspaceSettings',`,
+      `    nullable: true,`,
+      `  })`,
+      `  async updateWorkspaceSettings() {`,
+      `    return this.svc.update()`,
+      `  }`,
+      ...(twin === 'clean' ? [`  @UseGuards(SettingsPermissionGuard(PermissionFlagType.WORKSPACE))`] : []),
+      `  @Mutation(() => Boolean)`,
+      `  async deleteWorkspace() {`,
+      `    return this.svc.deleteWorkspace()`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+  })
+  const vuln = modelOf(buildTall('vulnerable'))
+  assert.ok(vuln.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /graphql#gql:mutation:updateWorkspaceSettings'),
+    'guard 20 lines above method signature must be captured')
+  assert.equal(vuln.missingGuardLeads.length, 1)
+  assert.equal(vuln.missingGuardLeads[0]!.enclosingSymbol, 'deleteWorkspace')
+  assert.equal(modelOf(buildTall('clean')).missingGuardLeads.length, 0)
+})
