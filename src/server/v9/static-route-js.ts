@@ -2,6 +2,7 @@
  * WB-1 JS / TS route extractor (TypeScript compiler API, `ts.createSourceFile`, no typechecker): Express / Hono /
  * Fastify / Koa router calls and mounts, NestJS controllers, Next.js App Router handlers, Pages API routes,
  * `"use server"` actions, Payload-style CMS collections, GraphQL servers and Next.js middleware matchers. Emits
+ * tRPC procedures (`trpc:<path>`) and NestJS GraphQL resolvers (`graphql:<Op>.<field>`) as logical operations. Emits
  * per-file facts (imports, client singletons, per-function sink / auth summaries, raw routes, `use()` mounts)
  * that `static-route-matrix.ts` resolves across files.
  */
@@ -29,10 +30,8 @@ const endLineOf = (ctx: { sf: ts.SourceFile }, node: ts.Node): number => ctx.sf.
 
 function unwrap(e: ts.Expression): ts.Expression {
   let cur = e
-  for (;;) {
-    if (ts.isParenthesizedExpression(cur) || ts.isAwaitExpression(cur) || ts.isNonNullExpression(cur) || ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isTypeAssertionExpression(cur)) cur = cur.expression
-    else return cur
-  }
+  while (ts.isParenthesizedExpression(cur) || ts.isAwaitExpression(cur) || ts.isNonNullExpression(cur) || ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isTypeAssertionExpression(cur)) cur = cur.expression
+  return cur
 }
 
 /** Identifier chain of a callee (`db.select().from` -> `['db','select','from']`, `cookies().set` -> `['cookies()','set']`). */
@@ -41,26 +40,16 @@ function chainOf(e: ts.Expression): string[] | undefined {
   if (ts.isIdentifier(x)) return [x.text]
   if (x.kind === ts.SyntaxKind.ThisKeyword) return ['this']
   if (ts.isPropertyAccessExpression(x)) { const base = chainOf(x.expression); return base ? [...base, x.name.text] : undefined }
-  if (ts.isElementAccessExpression(x)) {
-    const base = chainOf(x.expression)
-    return base && ts.isStringLiteral(x.argumentExpression) ? [...base, x.argumentExpression.text] : base
-  }
-  if (ts.isCallExpression(x)) {
-    const base = chainOf(x.expression)
-    if (!base) return undefined
-    return base.length === 1 ? [`${base[0]}()`] : base
-  }
+  if (ts.isElementAccessExpression(x)) { const base = chainOf(x.expression); return base && ts.isStringLiteral(x.argumentExpression) ? [...base, x.argumentExpression.text] : base }
+  if (ts.isCallExpression(x)) { const base = chainOf(x.expression); return base && (base.length === 1 ? [`${base[0]}()`] : base) }
   return undefined
 }
 
-const literalText = (e: ts.Expression | undefined): string | undefined =>
-  e && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) ? e.text : undefined
-const isFnLike = (e: ts.Node | undefined): e is ts.ArrowFunction | ts.FunctionExpression =>
-  !!e && (ts.isArrowFunction(e) || ts.isFunctionExpression(e))
+const literalText = (e: ts.Expression | undefined): string | undefined => e && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) ? e.text : undefined
+const isFnLike = (e: ts.Node | undefined): e is ts.ArrowFunction | ts.FunctionExpression => !!e && (ts.isArrowFunction(e) || ts.isFunctionExpression(e))
 
 function objectKeys(e: ts.Expression | undefined): string[] {
-  if (!e || !ts.isObjectLiteralExpression(e)) return []
-  return e.properties.flatMap(p => (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? [p.name.text] : []))
+  return !e || !ts.isObjectLiteralExpression(e) ? [] : e.properties.flatMap(p => (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? [p.name.text] : []))
 }
 
 function objectProp(e: ts.Expression | undefined, key: string): ts.Expression | undefined {
@@ -74,9 +63,7 @@ function objectProp(e: ts.Expression | undefined, key: string): ts.Expression | 
   return undefined
 }
 
-function moduleOf(ctx: JsCtx, root: string): string | undefined {
-  return ctx.imports.get(root)?.spec ?? ctx.clientVars.get(root)
-}
+const moduleOf = (ctx: JsCtx, root: string): string | undefined => ctx.imports.get(root)?.spec ?? ctx.clientVars.get(root)
 
 function resolveSpec(fromRel: string, spec: string, fileSet: ReadonlySet<string>): string | undefined {
   let base: string
@@ -161,15 +148,11 @@ function summarizeInto(ctx: JsCtx, node: ts.Node, s: FnSummary): void {
 }
 
 function recordCall(ctx: JsCtx, n: ts.CallExpression | ts.NewExpression, chain: string[], s: FnSummary): void {
-  const root = rootName(chain), mod = moduleOf(ctx, root), line = lineOf(ctx, n), args = n.arguments ?? ts.factory.createNodeArray()
-  const last = chain[chain.length - 1] ?? ''
+  const root = rootName(chain), mod = moduleOf(ctx, root), line = lineOf(ctx, n), args = n.arguments ?? ts.factory.createNodeArray(), last = chain[chain.length - 1] ?? ''
   if (last === 'header' || last === 'headers' || last === 'headers()' || root === 'headers' || last === 'cookies()' || root === 'cookies') s.readsHeaders = true
-  const firstNonNumeric = args.find(a => !ts.isNumericLiteral(a))
-  const firstArgLiteral = literalText(args[0])
+  const firstNonNumeric = args.find(a => !ts.isNumericLiteral(a)), firstArgLiteral = literalText(args[0])
   const tag = sinkTagOf({
-    chain, moduleOfRoot: mod, isNew: ts.isNewExpression(n),
-    ...(firstArgLiteral !== undefined ? { firstArgLiteral } : {}),
-    firstNonNumericArgDynamic: firstNonNumeric !== undefined && literalText(firstNonNumeric) === undefined,
+    chain, moduleOfRoot: mod, isNew: ts.isNewExpression(n), ...(firstArgLiteral !== undefined ? { firstArgLiteral } : {}), firstNonNumericArgDynamic: firstNonNumeric !== undefined && literalText(firstNonNumeric) === undefined,
   })
   if (tag) {
     s.sinks.push({ tag, callee: chain.join('.'), file: ctx.cite, line })
@@ -198,20 +181,15 @@ function signedUploadSignal(ctx: JsCtx, call: ts.CallExpression | ts.NewExpressi
 }
 
 function summarizeFn(ctx: JsCtx, name: string, node: ts.Node): FnSummary {
-  const s = newSummary(name, lineOf(ctx, node), endLineOf(ctx, node))
-  summarizeInto(ctx, node, s)
-  return s
+  const s = newSummary(name, lineOf(ctx, node), endLineOf(ctx, node)); summarizeInto(ctx, node, s); return s
 }
 
 function mwRefOf(ctx: JsCtx, e: ts.Expression): MwRef[] {
   const x = unwrap(e)
   if (ts.isArrayLiteralExpression(x)) return x.elements.flatMap(el => mwRefOf(ctx, el as ts.Expression))
-  const target = ts.isCallExpression(x) ? x.expression : x
-  const chain = chainOf(target)
+  const chain = chainOf(ts.isCallExpression(x) ? x.expression : x)
   if (!chain) return []
-  const name = chain.join('.').split('()').join('')
-  const root = rootName(chain)
-  const limits = ctx.multerVars.get(root)
+  const name = chain.join('.').split('()').join(''), limits = ctx.multerVars.get(rootName(chain))
   return [{ name, chain, line: lineOf(ctx, x), ...(limits !== undefined ? { uploadLimits: limits } : {}) }]
 }
 
@@ -310,9 +288,8 @@ function trustProxyFromOptions(ctx: JsCtx, init: ts.Expression, signals: StaticC
 }
 
 function trustProxySignal(ctx: JsCtx, call: ts.CallExpression, signals: StaticConfigSignal[]): void {
-  const v = call.arguments[1] && unwrap(call.arguments[1])
+  const v = call.arguments[1] && unwrap(call.arguments[1]), line = lineOf(ctx, call)
   if (!v) return
-  const line = lineOf(ctx, call)
   if (v.kind === ts.SyntaxKind.TrueKeyword) signals.push({ code: 'trust_proxy_all', file: ctx.cite, line })
   else if (ts.isNumericLiteral(v)) signals.push({ code: 'trust_proxy_hops', file: ctx.cite, line, detail: `hops:${v.text}` })
   else if (literalText(v) !== undefined) signals.push({ code: 'trust_proxy_hops', file: ctx.cite, line, detail: 'list' })
@@ -320,24 +297,17 @@ function trustProxySignal(ctx: JsCtx, call: ts.CallExpression, signals: StaticCo
 
 /** Next.js App Router path from a `route.ts` file location (route groups / parallel slots / private dirs stripped). */
 function nextRoutePath(appRel: string): string | undefined {
-  const segs = appRel.split('/')
-  const appIdx = segs[0] === 'app' ? 0 : segs[0] === 'src' && segs[1] === 'app' ? 1 : -1
+  const segs = appRel.split('/'), appIdx = segs[0] === 'app' ? 0 : segs[0] === 'src' && segs[1] === 'app' ? 1 : -1
   if (appIdx < 0) return undefined
-  const dirs = segs.slice(appIdx + 1, -1)
-  const out = stripNextAppRouterUrlLessSegments(dirs).filter(d => !d.startsWith('_')).map(d => {
-    if (d.startsWith('[[...') || d.startsWith('[...')) return '*'
-    if (d.startsWith('[') && d.endsWith(']')) return `:${d.slice(1, -1)}`
-    return d
-  })
+  const out = stripNextAppRouterUrlLessSegments(segs.slice(appIdx + 1, -1)).filter(d => !d.startsWith('_'))
+    .map(d => (d.startsWith('[[...') || d.startsWith('[...') ? '*' : d.startsWith('[') && d.endsWith(']') ? `:${d.slice(1, -1)}` : d))
   return `/${out.join('/')}`
 }
 
 function pagesApiPath(appRel: string): string | undefined {
-  const segs = appRel.split('/')
-  const i = segs[0] === 'pages' ? 0 : segs[0] === 'src' && segs[1] === 'pages' ? 1 : -1
+  const segs = appRel.split('/'), i = segs[0] === 'pages' ? 0 : segs[0] === 'src' && segs[1] === 'pages' ? 1 : -1
   if (i < 0 || segs[i + 1] !== 'api') return undefined
-  const rest = segs.slice(i + 1)
-  const lastSeg = rest[rest.length - 1]!
+  const rest = segs.slice(i + 1), lastSeg = rest[rest.length - 1]!
   rest[rest.length - 1] = lastSeg.slice(0, lastSeg.lastIndexOf('.'))
   if (rest[rest.length - 1] === 'index') rest.pop()
   return `/${rest.map(d => (d.startsWith('[...') || d.startsWith('[[...') ? '*' : d.startsWith('[') ? `:${d.slice(1, -1)}` : d)).join('/')}`
@@ -503,7 +473,42 @@ function recordUse(st: JsExtractState, call: ts.CallExpression, receiver: string
   if (useArgs.length > 0) facts.uses.push({ receiver, pos, line, ...(prefix !== undefined ? { prefix } : {}), args: useArgs })
 }
 
-/** NestJS `@Controller()` classes: class + method guards, explicit public markers, HTTP method decorators. */
+const GQL_OP_DECOS: ReadonlySet<string> = new Set(['Query', 'Mutation', 'Subscription', 'ResolveField'])
+const TRPC_OPS: ReadonlySet<string> = new Set(['query', 'mutation', 'subscription'])
+const TRPC_ROUTER_FACTORIES: ReadonlySet<string> = new Set(['router', 'createTRPCRouter', 'createRouter', 'mergeRouters'])
+const isTrpcRouterCall = (n: ts.Node | undefined): n is ts.CallExpression =>
+  !!n && ts.isCallExpression(n) && TRPC_ROUTER_FACTORIES.has(chainOf(n.expression)?.at(-1) ?? '') && !!n.arguments[0] && ts.isObjectLiteralExpression(unwrap(n.arguments[0]))
+
+/** tRPC `router({ proc: procedure.use(mw).input(s).query(fn) })` -> one logical `trpc:<dotted.path>` operation per procedure. */
+function visitTrpcRouter(st: JsExtractState, call: ts.CallExpression, prefix = ''): void {
+  const { ctx } = st
+  const nestedIn = call.parent && ts.isPropertyAssignment(call.parent) ? call.parent.parent?.parent : undefined
+  if (!isTrpcRouterCall(call) || (!prefix && isTrpcRouterCall(nestedIn))) return
+  for (const p of (unwrap(call.arguments[0]!) as ts.ObjectLiteralExpression).properties) {
+    if (!ts.isPropertyAssignment(p) || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) continue
+    const key = `${prefix}${p.name.text}`, init = unwrap(p.initializer)
+    if (isTrpcRouterCall(init)) { visitTrpcRouter(st, init, `${key}.`); continue }
+    const mws: MwRef[] = []
+    let op: string | undefined, fn: ts.Expression | undefined, cur: ts.Expression = init
+    while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+      const name = cur.expression.name.text
+      if (TRPC_OPS.has(name) && !op) { op = name; fn = cur.arguments[0] } else if (name === 'use') for (const a of cur.arguments) mws.unshift(...mwRefOf(ctx, a))
+      cur = unwrap(cur.expression.expression)
+    }
+    const base = chainOf(cur)
+    if (!op) continue
+    if (base) mws.unshift({ name: base.join('.'), chain: base, line: lineOf(ctx, p) })
+    pushRoute(st, {
+      kind: 'http_route', method: op === 'query' ? 'GET' : 'POST', path: `trpc:${key}`, line: lineOf(ctx, p), endLine: endLineOf(ctx, p), pos: p.getStart(ctx.sf),
+      receiver: 'trpc', mws, routerGroup: 'trpc', ...(fn ? { handler: summarizeFn(ctx, key, fn) } : {}),
+    })
+  }
+}
+
+/**
+ * NestJS `@Controller()` classes (HTTP method decorators) and `@Resolver()` classes (`@Query` / `@Mutation` /
+ * `@Subscription` / `@ResolveField` -> logical `graphql:<Op>.<field>` operations): class + method guards, public markers.
+ */
 function visitNestClass(st: JsExtractState, cls: ts.ClassDeclaration): void {
   const { ctx } = st
   const decos = (n: ts.Node): ts.Decorator[] => (ts.canHaveDecorators(n) ? [...(ts.getDecorators(n) ?? [])] : [])
@@ -512,9 +517,9 @@ function visitNestClass(st: JsExtractState, cls: ts.ClassDeclaration): void {
     if (ts.isCallExpression(e)) { const c = chainOf(e.expression); return c ? { name: c.join('.'), args: e.arguments } : undefined }
     const c = chainOf(e); return c ? { name: c.join('.'), args: [] } : undefined
   }
-  const ctrl = decos(cls).map(decoInfo).find(d => d?.name === 'Controller')
-  if (!ctrl) return
-  const prefix = literalText(ctrl.args[0]) ?? literalText(objectProp(ctrl.args[0], 'path')) ?? ''
+  const classDecos = decos(cls).map(decoInfo), ctrl = classDecos.find(d => d?.name === 'Controller'), resolver = classDecos.some(d => d?.name === 'Resolver')
+  if (!ctrl && !resolver) return
+  const prefix = ctrl ? literalText(ctrl.args[0]) ?? literalText(objectProp(ctrl.args[0], 'path')) ?? '' : ''
   const guardsOf = (n: ts.Node): { mws: MwRef[]; isPublic: boolean } => {
     const mws: MwRef[] = []
     let isPublic = false
@@ -530,14 +535,15 @@ function visitNestClass(st: JsExtractState, cls: ts.ClassDeclaration): void {
   const classGuards = guardsOf(cls)
   for (const m of cls.members) {
     if (!ts.isMethodDeclaration(m) || !m.body) continue
-    const httpDeco = decos(m).map(decoInfo).find(d => d && NEXT_METHODS.has(d.name.toUpperCase()) || d?.name === 'All')
-    if (!httpDeco) continue
-    const own = guardsOf(m)
-    const path = joinPath(prefix.startsWith('/') || !prefix ? prefix : `/${prefix}`, (() => { const p = literalText(httpDeco.args[0]) ?? ''; return p && !p.startsWith('/') ? `/${p}` : p })())
-    const methodName = m.name && ts.isIdentifier(m.name) ? m.name.text : 'handler'
-    const classMws = classGuards.mws
+    const httpDeco = ctrl ? decos(m).map(decoInfo).find(d => d && NEXT_METHODS.has(d.name.toUpperCase()) || d?.name === 'All') : undefined
+    const gqlDeco = !httpDeco && resolver ? decos(m).map(decoInfo).find(d => d && GQL_OP_DECOS.has(d.name)) : undefined
+    if (!httpDeco && !gqlDeco) continue
+    const own = guardsOf(m), methodName = m.name && ts.isIdentifier(m.name) ? m.name.text : 'handler', classMws = classGuards.mws
+    const route = httpDeco
+      ? { kind: 'http_route' as const, method: httpDeco.name.toUpperCase(), path: joinPath(prefix.startsWith('/') || !prefix ? prefix : `/${prefix}`, (() => { const p = literalText(httpDeco.args[0]) ?? ''; return p && !p.startsWith('/') ? `/${p}` : p })()) || '/' }
+      : { kind: 'graphql_endpoint' as const, method: 'POST', path: `graphql:${gqlDeco!.name === 'ResolveField' ? 'Field' : gqlDeco!.name}.${gqlDeco!.args.map(a => literalText(objectProp(a, 'name'))).find(Boolean) ?? methodName}` }
     pushRoute(st, {
-      kind: 'http_route', method: httpDeco.name.toUpperCase(), path: path || '/', line: lineOf(ctx, m), endLine: endLineOf(ctx, m), pos: m.getStart(ctx.sf),
+      ...route, line: lineOf(ctx, m), endLine: endLineOf(ctx, m), pos: m.getStart(ctx.sf),
       receiver: cls.name?.text ?? 'controller', mws: [...classMws, ...own.mws], handler: summarizeFn(ctx, methodName, m),
       scopeOf: mw => (classMws.includes(mw) ? 'router' : 'decorator'), declaredPublic: classGuards.isPublic || own.isPublic,
     })
@@ -593,19 +599,15 @@ function findLocalFnNode(sf: ts.SourceFile, name: string): { node: ts.Node; init
 
 /** Payload-style CMS collection configs (`{ slug, fields, access, auth }`) -> one `cms_collection` entry each. */
 function visitCmsCollection(st: JsExtractState, obj: ts.ObjectLiteralExpression): void {
-  const { ctx } = st
-  const slug = literalText(objectProp(obj, 'slug'))
-  const fields = objectProp(obj, 'fields')
+  const { ctx } = st, slug = literalText(objectProp(obj, 'slug')), fields = objectProp(obj, 'fields')
   if (!slug || !fields || !ts.isArrayLiteralExpression(fields)) return
   const line = lineOf(ctx, obj), signals: StaticConfigSignal[] = []
   const authProp = objectProp(obj, 'auth')
-  const isAuth = !!authProp && authProp.kind !== ts.SyntaxKind.FalseKeyword
-  if (isAuth) {
+  if (!!authProp && authProp.kind !== ts.SyntaxKind.FalseKeyword) {
     signals.push({ code: 'cms_auth_collection', file: ctx.cite, line })
     if (authProp && ts.isObjectLiteralExpression(authProp) && objectProp(authProp, 'forgotPassword')) signals.push({ code: 'cms_forgot_password_enabled', file: ctx.cite, line: lineOf(ctx, authProp) })
   }
-  const access = objectProp(obj, 'access')
-  const accessFns: MwRef[] = []
+  const access = objectProp(obj, 'access'), accessFns: MwRef[] = []
   for (const op of ['create', 'read', 'update', 'delete']) {
     const v = objectProp(access, op)
     if (!v) continue
@@ -635,17 +637,13 @@ function isPublicAccessFn(v: ts.Expression): boolean {
 
 /** `new ApolloServer({...})`, `createYoga({...})`, `graphqlHTTP({...})`, `createHandler({...})` -> graphql endpoint. */
 function visitGraphql(st: JsExtractState, n: ts.CallExpression | ts.NewExpression): void {
-  const { ctx } = st
-  const chain = chainOf(n.expression)
-  const last = chain?.[chain.length - 1] ?? ''
+  const { ctx } = st, chain = chainOf(n.expression), last = chain?.[chain.length - 1] ?? ''
   if (!['ApolloServer', 'createYoga', 'graphqlHTTP', 'createHandler', 'createGraphQLHandler', 'startServerAndCreateNextHandler'].includes(last)) return
   if (last === 'createHandler' && !moduleMatches(moduleOf(ctx, rootName(chain!)), ['graphql-http', 'graphql-sse', 'graphql-ws'])) return
-  const opts = n.arguments?.[0]
-  const signals: StaticConfigSignal[] = []
+  const opts = n.arguments?.[0], signals: StaticConfigSignal[] = []
   const intro = objectProp(opts, 'introspection') ?? objectProp(opts, 'graphiql')
   if (intro && intro.kind === ts.SyntaxKind.TrueKeyword) signals.push({ code: 'graphql_introspection_enabled', file: ctx.cite, line: lineOf(ctx, intro) })
-  const ctxFn = objectProp(opts, 'context')
-  const handler = ctxFn ? summarizeFn(ctx, 'graphql.context', ctxFn) : undefined
+  const ctxFn = objectProp(opts, 'context'), handler = ctxFn ? summarizeFn(ctx, 'graphql.context', ctxFn) : undefined
   pushRoute(st, {
     kind: 'graphql_endpoint', method: 'POST', path: literalText(objectProp(opts, 'graphqlEndpoint')) ?? '/graphql',
     line: lineOf(ctx, n), endLine: endLineOf(ctx, n), pos: n.getStart(ctx.sf), mws: [], ...(handler ? { handler } : {}), signals,
@@ -780,7 +778,7 @@ export function parseJsFile(file: WalkedFile, cite: string, fileSet: ReadonlySet
     if (ts.isIfStatement(n)) ifs.push(n)
     // Function-local routers / SDK clients (`function buildRouter() { const router = new Router(); ... }`).
     if (ts.isVariableDeclaration(n) && !trackedDecls.has(n)) { trackVariable(ctx, n, facts.routerVars, facts.signals); trackedDecls.add(n) }
-    if (ts.isCallExpression(n)) { visitRouterCall(st, n); visitGraphql(st, n); visitRateLimiterCall(ctx, n, facts.signals) }
+    if (ts.isCallExpression(n)) { visitRouterCall(st, n); visitGraphql(st, n); visitTrpcRouter(st, n); visitRateLimiterCall(ctx, n, facts.signals) }
     else if (ts.isNewExpression(n)) { visitGraphql(st, n); visitRateLimiterCall(ctx, n, facts.signals) }
     else if (ts.isClassDeclaration(n)) visitNestClass(st, n)
     else if (ts.isObjectLiteralExpression(n)) visitCmsCollection(st, n)

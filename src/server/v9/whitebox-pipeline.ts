@@ -4,7 +4,9 @@
  *   WB-1 `buildWorkspaceAuditMatrix`  monorepo / multi-repo app split + full-codebase static
  *                                     route x auth x sink matrix + deterministic sibling-guard anomalies;
  *   WB-2 `scanAndCorrelateAppSca`     per web/API/worker app lockfile SCA x app-config correlation;
- *   WB-3 `planWhiteBoxHypothesesDetailed` sharded per-app auditor (multi-app workspaces) or the chunked
+ *   WB-2b `collectDataAccessObligations` polyglot ORM data-access obligation graph (TS / Python / Ruby / Go / Java)
+ *   WB-3 `runShardedAppAudit` repo-root-jailed, obligation-enriched sharded per-app auditor (multi-app workspaces,
+ *        plus shared workspace packages carrying auth / router / ORM symbols as `closure_library` shards) or the chunked
  *                                     planner (single-app / multi-repo without monorepos) + deterministic
  *                                     promotion of high-confidence sibling-diff and confirmed SCA x config leads.
  *
@@ -12,6 +14,10 @@
  * briefs via `prompt-views.ts`; `relatedFiles` resolve through `source-tools.ts`). Telemetry is counts only
  * (`v9.option7.wb_static_matrix`) — never raw source, probe strings, or payloads.
  */
+import { collectDataAccessObligations, type DataAccessObligation, type DataAccessObligationReport } from '../discovery/audit/data-access-obligations.ts'
+import { POLYGLOT_ORM_ADAPTERS } from '../discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
+import { pythonDjangoSqlaAdapter } from '../discovery/audit/orm-adapters/python-django-sqla.ts'
+import { tsPrismaTypeormAdapter } from '../discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
 import { runBoundedParallel } from '../run-safety-budgets.ts'
 import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout, isEnvTemplateSource, matchAppToOrigins, sharedNameTokens, type RepoLayout, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
@@ -24,11 +30,11 @@ import { defaultTrivyRunner, serializeTrivyRunner, type TrivyRunner, type TrivyR
 import type { SiblingGuardAnomaly, SuggestedAuthState } from './sibling-guard-diff.ts'
 import type { StaticRouteEntry } from './static-route-types.ts'
 import {
-  discoverAppAuditUnits, hasWorkspaceMonorepoApps, parseRouteToken, promoteDeterministicHypotheses,
-  type AppAuditUnit, type CodeGuidedAuthState, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary,
+  discoverAppAuditUnits, hasWorkspaceMonorepoApps, parseRouteToken, promoteDeterministicHypotheses, runShardedAppAudit,
+  type AppAuditUnit, type ObligationLeadSummary, type ShardedAppAuditResult, type CodeGuidedAuthState, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary,
 } from './whitebox-app-auditor.ts'
 import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
-import type { WorkspaceAppUnit } from './workspace-apps.ts'
+import { workspaceDependencyClosure, type WorkspaceAppUnit } from './workspace-apps.ts'
 
 export const WB_STATIC_MATRIX_EVENT = 'v9.option7.wb_static_matrix'
 
@@ -53,6 +59,9 @@ export interface WhiteBoxStaticMatrixStats {
   readonly trivyAppStatus: Readonly<Partial<Record<TrivyStatus, number>>>
   readonly truncatedApps: number; readonly workspaceTruncated: boolean; readonly forwardTruncated: boolean
   readonly deterministicAppended: number; readonly elapsedMs: number; readonly error?: string
+  /** v10 obligation graph: obligations found / forwarded, scan truncation, shared-package shards, logical ops, unmapped routers. */
+  readonly dataAccessObligations?: number; readonly obligationsTruncated?: boolean; readonly closureLibraries?: number
+  readonly logicalOperations?: number; readonly unmappedRouterApps?: number
 }
 
 export interface WhiteBoxPipelineInput {
@@ -86,6 +95,48 @@ export interface WhiteBoxPipelineResult {
 
 const WEB_SURFACES: ReadonlySet<WorkspaceAppUnit['surfaceKind']> = new Set(['web_api', 'web_fullstack', 'worker_service'])
 const isWebUnit = (u: WorkspaceAppUnit): boolean => WEB_SURFACES.has(u.surfaceKind)
+/** Shared package carrying auth / router / tRPC / resolver / ORM symbols: audited as a `closure_library` shard, never inert. */
+const isSecurityLibrary = (u: WorkspaceAppUnit): boolean => u.surfaceKind === 'library' && (u.securitySymbols?.length ?? 0) > 0
+/** Composition root for the polyglot ORM obligation adapters (the obligation core never value-imports an adapter). */
+const ORM_OBLIGATION_ADAPTERS = [tsPrismaTypeormAdapter, pythonDjangoSqlaAdapter, ...POLYGLOT_ORM_ADAPTERS]
+const isLogicalOp = (path: string): boolean => path.startsWith('trpc:') || path.startsWith('graphql:')
+/** Static route evidence that maps a logical router marker kind (an unmapped kind keeps the shard tracing past turn 1). */
+const ROUTER_MAPPED_BY: Readonly<Record<string, (r: StaticRouteEntry) => boolean>> = {
+  trpc: r => r.path.startsWith('trpc:'), graphql: r => r.kind === 'graphql_endpoint', server_action: r => r.kind === 'nextjs_server_action',
+  django: r => r.file.endsWith('.py'), rails: r => r.file.endsWith('.rb'), spring: r => r.file.endsWith('.java') || r.file.endsWith('.kt'),
+}
+const underRel = (file: string, root: string): boolean => !root || file === root || file.startsWith(`${root}/`)
+/** Longest-prefix owner of a repo-relative file among the audited units. */
+const ownerOf = (file: string, units: readonly { appId: string; relRoot: string }[]): string | undefined =>
+  units.filter(u => underRel(file, u.relRoot)).sort((a, b) => b.relRoot.length - a.relRoot.length)[0]?.appId
+
+function toObligationLead(o: DataAccessObligation, appId: string | undefined): ObligationLeadSummary {
+  return {
+    id: o.id, ...(appId ? { appId } : {}), kind: o.kind, language: o.language, model: o.model, file: o.file, line: o.line, enclosingSymbol: o.enclosingSymbol,
+    missingPredicates: o.missingPredicates, secondaryFkFields: o.secondaryFkFields, severity: o.severityHint, summary: o.summary,
+    ...(o.siblingEvidence ? { siblingScoped: `${o.siblingEvidence.withScope}/${o.siblingEvidence.total} sibling queries on ${o.model} scope by tenant` } : {}),
+  }
+}
+
+/** Plan stats for the sharded auditor (same field mapping as the planner's sharded branch, which direct planner callers keep). */
+function shardedPlanStats(sharded: ShardedAppAuditResult): WhiteBoxPlanStats {
+  return {
+    filesPacked: sharded.filesPacked, sourceChars: sharded.sourceChars, hypothesesCount: sharded.hypothesesCount, elapsedMs: sharded.elapsedMs, auditMode: 'sharded_app',
+    chunksTotal: sharded.appShardsTotal, chunksSucceeded: sharded.appShardsSucceeded, parseFailures: sharded.parseFailures,
+    chunkResults: sharded.shardResults.map(s => ({
+      chunkIndex: s.shardIndex, files: s.relRoot ? s.files.map(f => `${s.relRoot}/${f}`) : s.files, sourceChars: s.sourceChars, promptChars: s.promptChars,
+      status: s.status === 'empty' ? 'ok' : s.status, ...(s.source ? { source: s.source } : {}), hypothesesCount: s.hypothesesCount, elapsedMs: s.elapsedMs,
+      ...(s.error ? { error: s.error } : {}), ...(s.repairAttempted ? { repairAttempted: s.repairAttempted } : {}),
+    })),
+    appShardsTotal: sharded.appShardsTotal, appShardsSucceeded: sharded.appShardsSucceeded,
+    followUpTurnsTotal: sharded.followUpTurnsTotal, followUpFilesReadTotal: sharded.followUpFilesReadTotal,
+    deterministicPromotedCount: sharded.deterministicPromotedCount, budgetTelemetry: sharded.budgetTelemetry,
+    shardResults: sharded.shardResults, walkTruncated: sharded.walkTruncated, hypothesisCap: sharded.hypothesisCap, candidateHypotheses: sharded.candidateHypotheses,
+    hypothesesPerRepo: sharded.hypothesesPerApp, reposWithHypotheses: sharded.appsWithHypotheses,
+    ...(sharded.reposDetected !== undefined ? { reposDetected: sharded.reposDetected, reposPacked: sharded.reposPacked, repoOriginBindings: sharded.repoOriginBindings } : {}),
+    ...(sharded.error ? { error: sharded.error } : {}),
+  }
+}
 
 const ANOMALY_AUTH: Readonly<Record<SuggestedAuthState, CodeGuidedAuthState>> = {
   anonymous: 'anon', authenticated_low_priv: 'user', forged_header_only: 'anon', anonymous_unsigned: 'anon', anonymous_spoofed_forwarded_for: 'anon',
@@ -128,7 +179,7 @@ function toRouteSummary(
   runtimeActions?: readonly RuntimeServerAction[], preferredOrigins?: readonly string[],
 ): StaticRouteSummary {
   const bp = normalizeBasePath(basePath)
-  const path = bp ? applyBasePath(bp, r.path) : r.path
+  const path = bp && !isLogicalOp(r.path) ? applyBasePath(bp, r.path) : r.path
   const exportName = r.kind === 'nextjs_server_action' && r.path.startsWith('action:') ? r.path.slice('action:'.length) : undefined
   const matched = exportName ? matchRuntimeServerAction(exportName, runtimeActions, preferredOrigins) : undefined
   const pagePath = matched ? applyBasePath(bp, resolveServerActionPagePath(matched)) : undefined
@@ -352,22 +403,53 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   const layout = detectRepoLayout(input.repoDir)
   try { matrix = buildWorkspaceAuditMatrix(input.repoDir, { layout }) } catch (err) { error = `static_matrix: ${errText(err)}` }
   const apps = matrix?.apps ?? []
-  const auditable = apps.filter(a => input.includeNonWebApps || isWebUnit(a.unit))
+  const webAuditable = apps.filter(a => input.includeNonWebApps || isWebUnit(a.unit))
+  // v10: shared packages with auth / router / ORM symbols are part of their consumers' surface (never dropped as inert).
+  const closureLibs = apps.filter(a => !webAuditable.includes(a) && isSecurityLibrary(a.unit))
+  const auditable = [...webAuditable, ...closureLibs]
+  let obligationReport: DataAccessObligationReport | undefined
+  if (!input.signal?.aborted) {
+    try {
+      obligationReport = collectDataAccessObligations(input.repoDir, { adapters: ORM_OBLIGATION_ADAPTERS, env, ...(input.signal ? { signal: input.signal } : {}) })
+      const adapterErr = obligationReport.adapterErrors[0]
+      if (adapterErr) error = [error, `obligations: ${obligationReport.adapterErrors.length} adapter error(s), first ${String(adapterErr).slice(0, 160)}`].filter(Boolean).join('; ')
+    } catch (err) { error = [error, `obligations: ${errText(err)}`].filter(Boolean).join('; ') }
+  }
   const frameworkOf = new Map(apps.map(a => [a.unit.appId, a.unit.frameworks[0]] as const))
   const auditableIds = new Set(auditable.map(a => a.unit.appId))
 
   let sca: ScaPhaseResult = { leads: [], basePathsByApp: new Map(), confirmed: 0, plausible: 0, errors: 0, scanned: 0, skipped: 0, trivy: 'not_run', trivyErrors: 0, trivyAppStatus: {}, results: [] }
   if (auditable.length > 0 && !input.signal?.aborted) {
-    try { sca = await runScaPhase(input.repoDir, auditable, input) } catch (err) { error = [error, `sca: ${errText(err)}`].filter(Boolean).join('; ') }
+    try { sca = await runScaPhase(input.repoDir, webAuditable, input) } catch (err) { error = [error, `sca: ${errText(err)}`].filter(Boolean).join('; ') }
   }
   if (sca.firstError) error = [error, `sca: ${sca.firstError}`].filter(Boolean).join('; ')
 
   const sharded = shouldShard(input.repoDir, layout, matrix, env), withInputs = sharded && auditable.length > 0
   // Raw WB-1 units (config-declared origins only): the auditor binds the rest via repo -> origin correlation.
-  const rawUnits = auditable.map(a => {
-    const unit = toAppUnit(a), scaBp = sca.basePathsByApp.get(a.unit.appId)
+  const relRootOf = new Map(apps.map(a => [a.unit.appId, a.relRoot] as const))
+  const closureOf = new Map(auditable.map(a => {
+    const peers = apps.filter(p => p.repoKey === a.repoKey).map(p => p.unit)
+    return [a.unit.appId, workspaceDependencyClosure(peers, a.unit).map(id => relRootOf.get(id)).filter((r): r is string => r !== undefined)] as const
+  }))
+  const unitRoutes = (a: WorkspaceAuditMatrix['apps'][number]): StaticRouteEntry[] => (matrix?.routes ?? []).filter(r => r.appId === a.unit.appId)
+  const markerOwners = auditable.map(a => ({ appId: a.unit.appId, relRoot: a.relRoot }))
+  const unmappedOf = (a: WorkspaceAuditMatrix['apps'][number]): string[] => {
+    const kinds = uniq((obligationReport?.routerMarkers ?? []).filter(m => ownerOf(m.file, markerOwners) === a.unit.appId).map(m => m.kind)), routes = unitRoutes(a)
+    return kinds.filter(k => !routes.some(r => ROUTER_MAPPED_BY[k]?.(r) ?? true)).sort()
+  }
+  const baseUnits = auditable.map(a => {
+    const unit = toAppUnit(a), scaBp = sca.basePathsByApp.get(a.unit.appId), closureRoots = closureOf.get(a.unit.appId) ?? [], unmappedRouters = unmappedOf(a)
     const mergedBps = uniq([...(unit.basePaths ?? []), ...(scaBp ? [scaBp] : [])].map(normalizeBasePath).filter(Boolean))
-    return mergedBps.length > 0 ? { ...unit, basePaths: mergedBps } : unit
+    return {
+      ...unit, ...(mergedBps.length > 0 ? { basePaths: mergedBps } : {}), ...(closureRoots.length > 0 ? { closureRoots } : {}),
+      ...(closureLibs.includes(a) ? { unitKind: 'closure_library' as const } : {}), ...(unmappedRouters.length > 0 ? { unmappedRouters } : {}),
+    }
+  })
+  // A `closure_library` shard inherits its consumers' declared origins (it is reachable only through them).
+  const rawUnits: AppAuditUnit[] = baseUnits.map(u => {
+    if (u.unitKind !== 'closure_library' || u.origins) return u
+    const inherited = uniq(baseUnits.filter(c => c.unitKind !== 'closure_library' && (c.closureRoots ?? []).includes(u.relRoot)).flatMap(c => c.origins ?? []))
+    return inherited.length > 0 ? { ...u, origins: inherited } : u
   })
   const basePathOf = new Map(rawUnits.filter(u => u.basePaths && u.basePaths.length > 0).map(u => [u.appId, u.basePaths![0]!] as const))
   const originsOf = new Map(rawUnits.map(u => [u.appId, u.origins ?? input.allowedOrigins] as const))
@@ -380,20 +462,32 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     .flatMap(rs => [...rs].sort((a, b) => routeRisk(b) - routeRisk(a)).slice(0, MAX_ROUTES_PER_APP))
     .slice(0, MAX_ROUTES_TOTAL)
     .map(r => toRouteSummary(r, frameworkOf.get(r.appId), basePathOf.get(r.appId), input.runtimeServerActions, originsOf.get(r.appId)))
+  // GraphQL SDL / code-first schema operations become logical `graphql:<Op>.<field>` routes for their owning unit.
+  const sdlRoutes: StaticRouteSummary[] = (obligationReport?.sdlOperations ?? []).flatMap(op => {
+    const appId = ownerOf(op.file, markerOwners)
+    return appId ? [{ appId, method: 'POST', path: `graphql:${op.type}.${op.field}`, file: op.file, line: op.line, framework: 'graphql' }] : []
+  }).filter(r => !staticRoutes.some(s => s.appId === r.appId && s.path === r.path)).slice(0, Math.max(0, MAX_ROUTES_TOTAL - staticRoutes.length))
+  staticRoutes.push(...sdlRoutes)
+  const obligationLeads = (obligationReport?.obligations ?? []).map(o => toObligationLead(o, ownerOf(o.file, markerOwners)))
   const anomalies = (matrix?.anomalies ?? []).filter(a => auditableIds.has(a.appId))
   const guardAnomalies = anomalies.slice(0, MAX_ANOMALIES_TOTAL)
     .map(a => toAnomalySummary(a, basePathOf.get(a.appId), input.runtimeServerActions, originsOf.get(a.appId)))
   let planStats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
-  const planned = await planWhiteBoxHypothesesDetailed({
+  // With WB inputs: the repo-root-jailed, obligation-enriched sharded auditor directly. Chunked mode keeps the planner.
+  const planned: { readonly hypotheses: readonly CodeGuidedHypothesis[]; readonly auditMode?: WhiteBoxPlanStats['auditMode'] } = withInputs
+    ? await runShardedAppAudit({
+      repoDir: input.repoDir, authXRay: input.authXRay, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
+      ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}), ...(input.signal ? { signal: input.signal } : {}), ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}),
+      ...(input.repoBash ? { repoBash: input.repoBash } : {}), env,
+      appUnits: rawUnits, staticRoutes, guardAnomalies, scaLeads: sca.leads, obligations: obligationLeads,
+    }).then(sharded => { planStats = shardedPlanStats(sharded); return { hypotheses: sharded.hypotheses, auditMode: 'sharded_app' as const } })
+    : await planWhiteBoxHypothesesDetailed({
     repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
     ...(input.authXRay !== undefined ? { authXRay: input.authXRay } : {}), ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}),
     ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}), ...(input.signal ? { signal: input.signal } : {}),
     ...(input.repoBash ? { repoBash: input.repoBash } : {}),
     // Chunked mode keeps the planner's request shape byte-identical (no WB inputs => no prompt/turn drift).
-    ...(withInputs
-      ? { shardedAudit: true, appUnits: rawUnits, staticRoutes, guardAnomalies, scaLeads: sca.leads }
-      : { shardedAudit: sharded }),
-    onStats: s => { planStats = s },
+    shardedAudit: sharded, onStats: s => { planStats = s },
   })
 
   let hypotheses: CodeGuidedHypothesis[] = [...planned.hypotheses], deterministicAppended = 0
@@ -406,11 +500,11 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   }
   const bindings = correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, repoRoutePaths, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
   const units = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: rawUnits, layout, bindings, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
-  if (!withInputs && (guardAnomalies.length > 0 || sca.leads.length > 0)) {
+  if (!withInputs && (guardAnomalies.length > 0 || sca.leads.length > 0 || obligationLeads.length > 0)) {
     // With WB inputs the sharded auditor promotes these itself; otherwise the planner never sees them, so promote here (same primitive).
     const seen = new Set(hypotheses.map(hypKey))
     // Highest-priority leads (critical SCA, high-severity sibling diffs) survive the append cap first.
-    const promoted = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads: sca.leads, allowedOrigins: input.allowedOrigins })
+    const promoted = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads: sca.leads, obligations: obligationLeads, allowedOrigins: input.allowedOrigins })
       .map((h, i) => ({ h, i })).sort((a, b) => (b.h.priority ?? 0) - (a.h.priority ?? 0) || a.i - b.i).map(x => x.h)
       .filter(h => { const k = hypKey(h); if (seen.has(k)) return false; seen.add(k); return true })
       .slice(0, MAX_DETERMINISTIC_APPENDED)
@@ -439,6 +533,11 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     truncatedApps: matrix?.truncatedApps.length ?? 0, workspaceTruncated: matrix?.workspaceTruncated ?? false,
     forwardTruncated: staticRoutes.length < allRoutes.length || guardAnomalies.length < anomalies.length,
     deterministicAppended, elapsedMs: Date.now() - startedAt, ...(error ? { error: error.slice(0, 400) } : {}),
+    ...(obligationReport ? {
+      dataAccessObligations: obligationReport.obligations.length, obligationsTruncated: obligationReport.truncated || obligationReport.obligationsDropped > 0,
+      logicalOperations: allRoutes.filter(r => isLogicalOp(r.path)).length + sdlRoutes.length,
+    } : {}),
+    closureLibraries: closureLibs.length, unmappedRouterApps: rawUnits.filter(u => (u.unmappedRouters?.length ?? 0) > 0).length,
   }
   try { input.onPlanStats?.(planStats) } catch { /* observer only */ }
   try { input.onMatrixStats?.(matrixStats) } catch { /* observer only */ }
@@ -452,6 +551,8 @@ export function describeWhiteBoxStaticMatrix(s: WhiteBoxStaticMatrixStats): stri
     `${s.staticRoutes} static route(s), ${s.siblingAnomalies} sibling-guard anomaly(ies), `,
     `SCA x config ${s.scaConfirmedLeads} confirmed / ${s.scaPlausibleLeads} plausible lead(s) (trivy ${s.trivyStatus}${s.trivyErrors > 0 ? `, ${s.trivyErrors} app(s) failed` : ''}) in ${s.elapsedMs}ms`,
     s.deterministicAppended > 0 ? `; ${s.deterministicAppended} deterministic lead(s) promoted` : '',
+    s.dataAccessObligations !== undefined ? `; ${s.dataAccessObligations} data-access obligation(s)${s.obligationsTruncated ? ' (truncated)' : ''}, ${s.logicalOperations ?? 0} logical op(s)` : '',
+    s.closureLibraries ? `; ${s.closureLibraries} shared package shard(s)` : '', s.unmappedRouterApps ? `; ${s.unmappedRouterApps} app(s) with unmapped routers` : '',
     s.truncatedApps > 0 || s.workspaceTruncated || s.forwardTruncated ? '; truncated' : '',
     s.error ? `; degraded: ${s.error.slice(0, 160)}` : '', '.',
   ].join('')

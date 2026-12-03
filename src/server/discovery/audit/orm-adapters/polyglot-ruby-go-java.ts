@@ -157,6 +157,8 @@ function scanGo(ctx: ScanCtx): void {
 
 // ---- Java / JPA -------------------------------------------------------------------------------------------------------
 
+const JAVA_STATEMENT_WORDS: ReadonlySet<string> = new Set(['return', 'throw', 'else', 'case', 'new', 'yield', 'assert', 'import', 'package'])
+
 function javaEntities(f: RepoSourceFile): TenantModelInfo[] {
   const out: TenantModelInfo[] = []
   let from = 0
@@ -170,10 +172,13 @@ function javaEntities(f: RepoSourceFile): TenantModelInfo[] {
     const fields: string[] = []
     let pendingJoin: string | undefined
     for (const raw of body.split('\n')) {
-      const l = raw.trim(), join = /@JoinColumn\(\s*name\s*=\s*"(\w+)"/.exec(l)
+      const l = raw.trim()
+      if (l.length > 400) continue // bounded per-line regex work (no pathological backtracking on minified sources)
+      const join = /@JoinColumn\(\s*name\s*=\s*"(\w+)"/.exec(l)
       if (join) pendingJoin = join[1]
-      const decl = /^(?:@\w+(?:\([^)]*\))?\s+)*(?:private|protected|public)\s+(?:final\s+)?[\w<>, ?]+\s+(\w+)\s*(?:=[^;]*)?;/.exec(l)
-      if (decl) { fields.push(decl[1]!); if (pendingJoin) fields.push(pendingJoin); pendingJoin = undefined }
+      // Field declarations with or without an access modifier (package-private JPA fields are common).
+      const decl = /^(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:private|protected|public)\s+)?(?:final\s+)?([\w<>, ?]+?)\s+(\w+)\s*(?:=[^;]*)?;/.exec(l)
+      if (decl && !JAVA_STATEMENT_WORDS.has(decl[1]!.trim().split(/\s+/)[0]!)) { fields.push(decl[2]!); if (pendingJoin) fields.push(pendingJoin); pendingJoin = undefined }
     }
     out.push(modelInfo(cls[1]!, 'java', f.rel, f.text.slice(0, idx).split('\n').length, fields))
   }

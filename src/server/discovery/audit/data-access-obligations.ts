@@ -461,7 +461,10 @@ export function collectDataAccessObligations(repoRoot: string, opts: {
   const obligations = ordered.slice(0, budgets.maxObligations)
   const byKind: Partial<Record<DataAccessObligationKind, number>> = {}, byLanguage: Partial<Record<ObligationLanguage, number>> = {}
   for (const o of obligations) { byKind[o.kind] = (byKind[o.kind] ?? 0) + 1; byLanguage[o.language] = (byLanguage[o.language] ?? 0) + 1 }
-  const sdlOperations = index.files.filter(f => f.ext === '.graphql' || f.ext === '.gql').flatMap(f => parseGraphqlSdlOperations(f.text, f.rel)).slice(0, budgets.maxObligations)
+  // SDL files plus code-first schemas embedded in `gql` / `graphql` tagged templates or `typeDefs` strings.
+  const hasSdl = (f: RepoSourceFile): boolean => f.ext === '.graphql' || f.ext === '.gql'
+    || ((f.text.includes('gql`') || f.text.includes('graphql`') || f.text.includes('typeDefs')) && (f.text.includes('type Query') || f.text.includes('type Mutation')))
+  const sdlOperations = index.files.filter(hasSdl).flatMap(f => parseGraphqlSdlOperations(f.text, f.rel)).slice(0, budgets.maxObligations)
   return {
     obligations, tenantModels: models.filter(m => m.tenantKeys.length > 0).length, accessSites: sites.length, siblingScopingAnomalies: anomalies.length,
     byKind, byLanguage, routerMarkers: detectLogicalRouterMarkers(index), sdlOperations, filesScanned: index.files.length, bytesRead: index.bytesRead,

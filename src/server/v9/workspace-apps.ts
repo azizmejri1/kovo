@@ -45,7 +45,14 @@ export interface WorkspaceAppUnit {
   readonly originHints: readonly WorkspaceOriginHint[]
   readonly frameworks: readonly WorkspaceFramework[]
   readonly packageName?: string
+  /** v10: `appId`s of OTHER units in this detection that this unit depends on (package.json / pyproject / go.mod path deps). */
+  readonly workspaceDeps?: readonly string[]
+  /** v10: security-relevant symbols in a `library` unit (auth, routers, tRPC, GraphQL resolvers, ORM repositories). */
+  readonly securitySymbols?: readonly WorkspaceSecuritySymbol[]
 }
+
+/** Security-relevant symbol families that make a shared workspace package auditable (never an inert library). */
+export type WorkspaceSecuritySymbol = 'auth' | 'router' | 'trpc' | 'graphql_resolver' | 'orm_repository'
 
 export interface WorkspaceDetection {
   readonly repoName: string
@@ -109,6 +116,17 @@ const PY_IMPORT_FRAMEWORKS: ReadonlyArray<readonly [string, WorkspaceFramework]>
   ['fastapi', 'python-fastapi'], ['starlette', 'python-fastapi'], ['flask', 'python-flask'], ['django', 'python-django'],
 ]
 const GO_HTTP_SERVE_CALLS: readonly string[] = ['ListenAndServe', 'HandleFunc(', 'http.Handle(', 'http.NewServeMux(']
+/** Library security-symbol probe ceilings (per unit / per detection) so 200-package monorepos stay bounded. */
+const SYMBOL_SCAN_FILES_PER_UNIT = 80, SYMBOL_SCAN_FILES_PER_DETECTION = 1_600
+const SYMBOL_SOURCE_EXT: readonly string[] = [...SIGNAL_SOURCE_EXT, '.tsx', '.jsx', '.rb', '.java', '.kt', '.prisma']
+/** Plain substring markers per security symbol family (bounded scan of library units only). */
+const SECURITY_SYMBOL_MARKERS: ReadonlyArray<readonly [WorkspaceSecuritySymbol, readonly string[]]> = [
+  ['trpc', ['initTRPC', '@trpc/server', 'createTRPCRouter', '.procedure', 'publicProcedure', 'protectedProcedure']],
+  ['graphql_resolver', ['@Resolver(', '@Query(', '@Mutation(', 'makeExecutableSchema', 'type Query', 'graphene.ObjectType', 'strawberry.type']],
+  ['router', ['Router(', 'APIRouter(', 'Blueprint(', 'urlpatterns', '@Controller(', '@RestController', 'Rails.application.routes', 'mux.NewRouter', 'gin.New', 'gin.Default']],
+  ['auth', ['getServerSession', 'jwt.verify', 'jwtVerify', 'passport', '@UseGuards(', 'CanActivate', 'requireAuth', 'login_required', 'authenticate(', 'before_action :authenticate', '@PreAuthorize', 'next-auth', 'authOptions']],
+  ['orm_repository', ['@prisma/client', 'PrismaClient', 'prisma.', '@Entity(', 'Repository<', 'drizzle-orm', 'models.Model', 'declarative_base', 'DeclarativeBase', 'gorm.', 'JpaRepository', 'ApplicationRecord', 'ActiveRecord::Base', '@relation(', 'datasource db']],
+]
 
 const posixJoin = (a: string, b: string): string => (a ? (b ? `${a}/${b}` : a) : b)
 const lowerCmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
@@ -322,26 +340,32 @@ function sourceFileFrameworks(name: string, text: string, out: Set<WorkspaceFram
  * requirements, or a non-standard layout): server framework imports in a bounded shallow source walk, plus deploy
  * config that exposes a listener (`http`) or runs a long-lived process (`process`).
  */
-function serverSignals(absRoot: string, skipAbs: ReadonlySet<string>): { frameworks: WorkspaceFramework[]; deploy: 'http' | 'process' | null } {
-  const found = new Set<WorkspaceFramework>()
-  let filesRead = 0
+/** Bounded, symlink-free shallow source walk (stops when `onFile` returns `false` or the file ceiling is hit). */
+function walkSignalSources(absRoot: string, skipAbs: ReadonlySet<string>, exts: readonly string[], onFile: (lowerName: string, text: string) => boolean | void, maxDepth = MAX_SIGNAL_DEPTH, maxFiles = MAX_SIGNAL_FILES): number {
+  let filesRead = 0, stop = false
   const visit = (dir: string, depth: number): void => {
     let names: string[]
     try { names = readdirSync(dir).sort(lowerCmp) } catch { return }
     for (const name of names) {
-      if (filesRead >= MAX_SIGNAL_FILES) return
+      if (stop || filesRead >= maxFiles) return
       if (name.startsWith('.')) continue
       const abs = join(dir, name), st = lstatSync(abs, { throwIfNoEntry: false })
       if (!st || st.isSymbolicLink()) continue
-      if (st.isDirectory()) { if (depth < MAX_SIGNAL_DEPTH && !SIGNAL_SKIP_DIRS.has(name) && !skipAbs.has(abs)) visit(abs, depth + 1); continue }
+      if (st.isDirectory()) { if (depth < maxDepth && !SIGNAL_SKIP_DIRS.has(name) && !skipAbs.has(abs)) visit(abs, depth + 1); continue }
       const lower = name.toLowerCase()
-      if (!st.isFile() || !SIGNAL_SOURCE_EXT.some(e => lower.endsWith(e)) || lower.endsWith('.d.ts') || lower.includes('.test.') || lower.includes('.spec.')) continue
+      if (!st.isFile() || !exts.some(e => lower.endsWith(e)) || lower.endsWith('.d.ts') || lower.includes('.test.') || lower.includes('.spec.')) continue
       const text = readText(abs, MAX_SIGNAL_FILE_BYTES)
       filesRead += 1
-      if (text !== undefined) sourceFileFrameworks(lower, text, found)
+      if (text !== undefined && onFile(lower, text) === false) stop = true
     }
   }
   visit(absRoot, 0)
+  return filesRead
+}
+
+function serverSignals(absRoot: string, skipAbs: ReadonlySet<string>): { frameworks: WorkspaceFramework[]; deploy: 'http' | 'process' | null } {
+  const found = new Set<WorkspaceFramework>()
+  walkSignalSources(absRoot, skipAbs, SIGNAL_SOURCE_EXT, (lower, text) => { sourceFileFrameworks(lower, text, found) })
   const docker = readText(join(absRoot, 'Dockerfile'))
   const exposes = docker !== undefined && docker.split('\n').some(l => (l.trim().split(/\s+/)[0] ?? '').toUpperCase() === 'EXPOSE')
   const procfileWeb = (readText(join(absRoot, 'Procfile')) ?? '').split('\n').some(l => l.trim().startsWith('web:'))
@@ -521,6 +545,65 @@ function buildUnit(repoName: string, repoAbs: string, relRoot: string, monorepo:
   }
 }
 
+/**
+ * Security symbol families present in a shared package (bounded scan). A package carrying auth, routers, tRPC,
+ * GraphQL resolvers, or ORM repositories is part of its consumers' attack surface and is never an inert library.
+ */
+function detectSecuritySymbols(absRoot: string, skipAbs: ReadonlySet<string>, maxFiles: number): { symbols: WorkspaceSecuritySymbol[]; filesRead: number } {
+  const found = new Set<WorkspaceSecuritySymbol>()
+  const filesRead = maxFiles <= 0 ? 0 : walkSignalSources(absRoot, skipAbs, SYMBOL_SOURCE_EXT, (_lower, text) => {
+    for (const [sym, markers] of SECURITY_SYMBOL_MARKERS) if (!found.has(sym) && markers.some(m => text.includes(m))) found.add(sym)
+    return found.size < SECURITY_SYMBOL_MARKERS.length
+  }, MAX_SIGNAL_DEPTH + 2, maxFiles)
+  return { symbols: SECURITY_SYMBOL_MARKERS.map(([sym]) => sym).filter(sym => found.has(sym)), filesRead }
+}
+
+/** Local path dependencies declared by Python (`path = "../x"`, `-e ../x`) and Go (`replace ... => ../x`) manifests. */
+function pathDependencyDirs(absRoot: string): string[] {
+  const out: string[] = []
+  const add = (raw: string): void => { const v = unquote(raw.trim()); if (v.startsWith('.')) out.push(join(absRoot, v)) }
+  for (const m of (readText(join(absRoot, 'pyproject.toml')) ?? '').matchAll(/\bpath\s*=\s*["']([^"'\n]{1,200})["']/g)) add(m[1]!)
+  for (const line of (readText(join(absRoot, 'requirements.txt')) ?? '').split('\n')) {
+    const t = line.trim()
+    if (t.startsWith('-e ')) add(t.slice(3)); else if (t.startsWith('.')) add(t.split(/\s/)[0] ?? '')
+  }
+  for (const line of (readText(join(absRoot, 'go.mod')) ?? '').split('\n')) { const arrow = line.indexOf('=>'); if (arrow >= 0) add(line.slice(arrow + 2).trim().split(/\s+/)[0] ?? '') }
+  return out
+}
+
+/** Attach intra-workspace dependency edges (`workspaceDeps`, as appIds) + library security symbols to every unit. */
+function linkWorkspaceClosure(units: readonly WorkspaceAppUnit[]): WorkspaceAppUnit[] {
+  const byName = new Map(units.filter(u => u.packageName).map(u => [u.packageName!, u.appId] as const))
+  const byAbs = new Map(units.map(u => [u.absRoot, u.appId] as const))
+  const nestedOf = (u: WorkspaceAppUnit): Set<string> => new Set(units.filter(o => o !== u && o.absRoot.startsWith(`${u.absRoot}/`)).map(o => o.absRoot))
+  let symbolBudget = SYMBOL_SCAN_FILES_PER_DETECTION
+  return units.map(u => {
+    const deps = new Set<string>()
+    for (const dep of depNames(readJson(join(u.absRoot, 'package.json')))) { const id = byName.get(dep); if (id && id !== u.appId) deps.add(id) }
+    for (const dir of pathDependencyDirs(u.absRoot)) { const id = byAbs.get(dir.replace(/\/+$/, '')); if (id && id !== u.appId) deps.add(id) }
+    let symbols: WorkspaceSecuritySymbol[] = []
+    if (u.surfaceKind === 'library') {
+      const probe = detectSecuritySymbols(u.absRoot, nestedOf(u), Math.min(SYMBOL_SCAN_FILES_PER_UNIT, symbolBudget))
+      symbolBudget -= probe.filesRead; symbols = probe.symbols
+    }
+    return { ...u, ...(deps.size > 0 ? { workspaceDeps: [...deps].sort(lowerCmp) } : {}), ...(symbols.length > 0 ? { securitySymbols: symbols } : {}) }
+  })
+}
+
+/**
+ * Transitive workspace dependency closure (appIds) of `unit`, bounded by the unit count (cycle-safe).
+ */
+export function workspaceDependencyClosure(units: readonly WorkspaceAppUnit[], unit: WorkspaceAppUnit): string[] {
+  const byId = new Map(units.map(u => [u.appId, u] as const)), seen = new Set<string>(), queue = [...(unit.workspaceDeps ?? [])]
+  while (queue.length > 0 && seen.size < units.length) {
+    const id = queue.shift()!
+    if (seen.has(id) || id === unit.appId) continue
+    seen.add(id)
+    queue.push(...(byId.get(id)?.workspaceDeps ?? []))
+  }
+  return [...seen].sort(lowerCmp)
+}
+
 /** True when the repo root itself hosts application source (not only workspace manifests / tooling). */
 function rootHasOwnApp(repoAbs: string, unitTops: ReadonlySet<string>): boolean {
   return ['src', 'app', 'pages', 'api', 'server', 'routes', 'collections'].some(d => !unitTops.has(d) && existsSync(join(repoAbs, d)))
@@ -544,8 +627,9 @@ export function detectWorkspaceApps(repoDir: string, repoName?: string): Workspa
   const built = dirs.map(rel => buildUnit(name, repoAbs, rel, true))
   const idCounts = new Map<string, number>()
   for (const u of built) idCounts.set(u.appId, (idCounts.get(u.appId) ?? 0) + 1)
-  const units = built.map(u => (idCounts.get(u.appId)! > 1 ? { ...u, appId: `${name}/${u.relRoot}` } : u))
-  if (rootHasOwnApp(repoAbs, new Set(dirs.map(d => d.split('/')[0]!)))) units.unshift({ ...buildUnit(name, repoAbs, '', false, new Set(built.map(u => u.absRoot))), appId: `${name}/(root)` })
+  const named = built.map(u => (idCounts.get(u.appId)! > 1 ? { ...u, appId: `${name}/${u.relRoot}` } : u))
+  if (rootHasOwnApp(repoAbs, new Set(dirs.map(d => d.split('/')[0]!)))) named.unshift({ ...buildUnit(name, repoAbs, '', false, new Set(built.map(u => u.absRoot))), appId: `${name}/(root)` })
+  const units = linkWorkspaceClosure(named)
   const rank: Record<WorkspaceSurfaceKind, number> = { web_api: 0, web_fullstack: 0, worker_service: 1, desktop_or_cli: 2, library: 3 }
   units.sort((a, b) => rank[a.surfaceKind] - rank[b.surfaceKind] || lowerCmp(a.relRoot, b.relRoot))
   return { repoName: name, absRoot: repoAbs, isMonorepo: true, tool: effectiveTool, workspaceGlobs: globs, apps: units, truncated }
