@@ -78,6 +78,21 @@ export interface RedirectOrPathIngestInput {
   readonly secrets?: readonly NamedSecret[]
 }
 
+export type TenantHeaderSource = 'observed_header' | 'wire_exemplar' | 'ledger_entity'
+export interface ObservedTenantHeader { readonly headerName: string; readonly value: string; readonly personaId: string; readonly tenant: string; readonly source: TenantHeaderSource }
+export interface ListTenantHeadersOptions { readonly staticHeaderNames?: readonly string[] }
+export const TENANT_CONTEXT_HEADER_RE = /^x-(?:team|org|organization|organisation|workspace|tenant|environment|project|account)-id$/i
+export const MAX_TENANT_HEADERS_PER_PERSONA = 32
+export const TENANT_HEADER_TO_ENTITY_KINDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'x-team-id': ['team'], 'x-org-id': ['organization', 'organisation', 'org'],
+  'x-organization-id': ['organization', 'organisation', 'org'], 'x-organisation-id': ['organisation', 'organization', 'org'],
+  'x-workspace-id': ['workspace'], 'x-tenant-id': ['tenant'], 'x-environment-id': ['environment'], 'x-project-id': ['project'], 'x-account-id': ['account'],
+})
+const TENANT_HEADER_IGNORED_VALUES: ReadonlySet<string> = new Set(['true', 'false', 'null', 'undefined', 'none', 'default', 'all', 'public', 'anon', 'anonymous', 'unknown', 'unresolved'])
+const TENANT_HEADER_SECRET_VAL_RE = /^(?:eyJ[A-Za-z0-9_-]+\.|Bearer\s|Basic\s|sk_(?:live|test)_|pk_(?:live|test)_|gh[pousr]_|xox[baprs]-|AKIA|glpat-)/i
+const TENANT_HEADER_SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+const TENANT_HEADER_SOURCE_RANK: Readonly<Record<TenantHeaderSource, number>> = { observed_header: 0, wire_exemplar: 1, ledger_entity: 2 }
+
 const MAX_DEEP_DEPTH = 14
 const MAX_VISITED_NODES = 512
 const MAX_ARRAY_ITEMS = 24
@@ -242,6 +257,16 @@ function isSafeNonSecretEntityId(raw: unknown, keyed: boolean, secrets: readonly
   return val
 }
 
+function isSafeTenantHeaderValue(raw: unknown, secrets: readonly NamedSecret[] = []): string | null {
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 0 && raw <= 9_007_199_254_740_991 ? String(raw) : null
+  if (typeof raw !== 'string') return null
+  const val = raw.trim()
+  if (!val || val.length > 128 || /[\s/?#=;:\r\n\0]/.test(val)) return null
+  if (val.startsWith('cap:') || val.toLowerCase().includes('[redacted') || TENANT_HEADER_IGNORED_VALUES.has(val.toLowerCase()) || TENANT_HEADER_SECRET_VAL_RE.test(val)) return null
+  if (isSafeNonSecretEntityId(val, true, secrets) !== null) return val
+  return TENANT_HEADER_SAFE_ID_RE.test(val) && redact(val, secrets) === val ? val : null
+}
+
 function classifyIdField(key: string): { isPrimary: boolean; isSecondaryFk: boolean } | null {
   if (!key || isSecretKey(key)) return null
   const norm = normalizeKey(key)
@@ -378,6 +403,7 @@ function normalizeSampleTemplate(method: string, path: string): string {
 export class PersonaObjectLedger {
   private readonly entries = new Map<string, PersonaObjectEntry>()
   private readonly personaMeta = new Map<string, { readonly tenant: string; readonly role: PersonaRoleKind }>()
+  private readonly tenantHeaders = new Map<string, Map<string, ObservedTenantHeader>>()
   private readonly maxEntries: number
 
   constructor(opts: { readonly principals?: readonly (GridPrincipal | PersonaHint)[]; readonly maxEntries?: number } = {}) {
@@ -478,12 +504,21 @@ export class PersonaObjectLedger {
     return added
   }
 
-  /** Hydrate extracted entity IDs from captured browser `WireTemplateCatalog` exemplars. */
-  hydrateFromWireExemplars(exemplars: readonly WireExemplar[], secrets: readonly NamedSecret[] = []): number {
+  /** Hydrate extracted entity IDs and observed tenant-context headers from captured browser `WireTemplateCatalog` exemplars. */
+  hydrateFromWireExemplars(
+    exemplars: readonly (WireExemplar & { readonly requestHeaders?: Readonly<Record<string, string>> })[],
+    secrets: readonly NamedSecret[] = [],
+  ): number {
     let added = 0
     for (const ex of exemplars) {
-      if (!ex.extractedEntityIds || ex.extractedEntityIds.length === 0) continue
       const ownerPersona = ex.personaLabel?.trim() || 'browser'
+      if (ex.requestHeaders) {
+        this.recordObservedTenantHeaders(ownerPersona, ex.requestHeaders, { secrets, source: 'wire_exemplar' })
+      }
+      if (ex.protocolHeaders && typeof ex.protocolHeaders === 'object') {
+        this.recordObservedTenantHeaders(ownerPersona, ex.protocolHeaders as Readonly<Record<string, unknown>>, { secrets, source: 'wire_exemplar' })
+      }
+      if (!ex.extractedEntityIds || ex.extractedEntityIds.length === 0) continue
       const { tenant, role } = parsePersonaIdentity(ownerPersona, this.personaMeta)
       const method = ex.method.toUpperCase()
       const template = normalizeSampleTemplate(method, ex.path)
@@ -504,6 +539,65 @@ export class PersonaObjectLedger {
       }
     }
     return added
+  }
+
+  /** Record allowlisted non-secret tenant-context HTTP headers per persona (max 32/persona; never auth/cookie/secret). */
+  recordObservedTenantHeaders(
+    personaId: string, headers: Readonly<Record<string, unknown>> | null | undefined,
+    opts: { readonly secrets?: readonly NamedSecret[]; readonly source?: TenantHeaderSource } = {},
+  ): number {
+    if (!headers || typeof headers !== 'object') return 0
+    const cleanPersona = personaId.trim(); if (!cleanPersona) return 0
+    const resolved = parsePersonaIdentity(cleanPersona, this.personaMeta)
+    if (resolved.role === 'anon' || resolved.tenant === 'public') return 0
+    const personaKey = cleanPersona.toLowerCase(), secrets = opts.secrets ?? [], source: TenantHeaderSource = opts.source ?? 'observed_header'
+    let bucket = this.tenantHeaders.get(personaKey), added = 0
+    for (const [rawKey, rawVal] of Object.entries(headers)) {
+      const headerName = rawKey.trim().toLowerCase()
+      if (!TENANT_CONTEXT_HEADER_RE.test(headerName) || isSecretKey(headerName)) continue
+      const cleanVal = isSafeTenantHeaderValue(rawVal, secrets); if (!cleanVal) continue
+      if (!bucket) { bucket = new Map<string, ObservedTenantHeader>(); this.tenantHeaders.set(personaKey, bucket) }
+      const dedupKey = `${headerName}|${cleanVal}`, prev = bucket.get(dedupKey)
+      if (prev) {
+        if (TENANT_HEADER_SOURCE_RANK[source] < TENANT_HEADER_SOURCE_RANK[prev.source]) {
+          bucket.set(dedupKey, { headerName, value: cleanVal, personaId: cleanPersona, tenant: resolved.tenant, source })
+        }
+        continue
+      }
+      if (bucket.size >= MAX_TENANT_HEADERS_PER_PERSONA) break
+      bucket.set(dedupKey, { headerName, value: cleanVal, personaId: cleanPersona, tenant: resolved.tenant, source })
+      added += 1
+    }
+    return added
+  }
+
+  /** List recorded tenant headers (plus entity-derived fallbacks when `opts.staticHeaderNames` is given). */
+  listTenantHeaders(personaId?: string, opts: ListTenantHeadersOptions = {}): ObservedTenantHeader[] {
+    const targetKey = personaId?.trim().toLowerCase(), out: ObservedTenantHeader[] = [], seen = new Set<string>(), countByPersona = new Map<string, number>()
+    const pushIfRoom = (item: ObservedTenantHeader): void => {
+      const pKey = item.personaId.toLowerCase(), key = `${pKey}|${item.headerName}|${item.value}`, cur = countByPersona.get(pKey) ?? 0
+      if (seen.has(key) || cur >= MAX_TENANT_HEADERS_PER_PERSONA) return
+      seen.add(key); countByPersona.set(pKey, cur + 1); out.push(item)
+    }
+    if (targetKey) { for (const item of this.tenantHeaders.get(targetKey)?.values() ?? []) pushIfRoom(item) }
+    else { for (const bucket of this.tenantHeaders.values()) for (const item of bucket.values()) pushIfRoom(item) }
+    const staticNames = [...new Set((opts.staticHeaderNames ?? []).map(h => h.trim().toLowerCase()).filter(h => TENANT_CONTEXT_HEADER_RE.test(h)))].sort()
+    if (staticNames.length > 0) {
+      const sortedEntries = [...this.entries.values()].sort((a, b) => a.ownerPersona.localeCompare(b.ownerPersona) || a.entityKind.localeCompare(b.entityKind) || a.fieldName.localeCompare(b.fieldName) || a.resourceId.localeCompare(b.resourceId))
+      for (const headerName of staticNames) {
+        const kinds = TENANT_HEADER_TO_ENTITY_KINDS[headerName]; if (!kinds?.length) continue
+        const kindSet = new Set(kinds)
+        for (const entry of sortedEntries) {
+          if (entry.role === 'anon' || entry.tenant === 'public' || entry.tenant === 'unresolved') continue
+          if (targetKey && entry.ownerPersona.toLowerCase() !== targetKey) continue
+          const fieldKind = entityKindFromKey(entry.fieldName)
+          if (!kindSet.has(entry.entityKind.toLowerCase()) && (!fieldKind || !kindSet.has(fieldKind.toLowerCase()))) continue
+          const cleanVal = isSafeTenantHeaderValue(entry.resourceId); if (!cleanVal) continue
+          pushIfRoom({ headerName, value: cleanVal, personaId: entry.ownerPersona, tenant: entry.tenant, source: 'ledger_entity' })
+        }
+      }
+    }
+    return out.sort((a, b) => a.personaId.localeCompare(b.personaId) || a.headerName.localeCompare(b.headerName) || TENANT_HEADER_SOURCE_RANK[a.source] - TENANT_HEADER_SOURCE_RANK[b.source] || a.value.localeCompare(b.value))
   }
 
   /** Ingest entity IDs from a live 2xx HTTP response (GraphQL / batched tRPC SuperJSON / REST). */

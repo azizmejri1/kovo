@@ -25,6 +25,7 @@ import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from
 import type { ExecutableLeadInput } from './lead-market.ts'
 import { isOrgDeleteSlot, resolveSlotSchemaMeta } from './matrix-sweep-confirm-helpers.ts'
 import { buildProtocolSlotWireFallback, findLeafRouteEntry, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
+import { buildTenantHeaderBaselineHeaders, harvestExemplarTenantHeaders, planTenantHeaderSwapSlots, type TenantHeaderSwapMeta } from './matrix-sweep-tenant-headers.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import { isDefaultOnFlagEnabled } from './spend-controller.ts'
@@ -48,7 +49,7 @@ export interface MatrixSweepSlot {
   readonly canaryRole: 'victim_seed' | 'attacker_mutation' | 'none'
   /** Intra-tenant slots never confirm without an independently supplied, host-verified premise. */
   readonly requiresExplicitPremise: boolean; readonly requiredRole: string | null
-  readonly massAssignmentFields?: readonly string[]; readonly reason: string
+  readonly massAssignmentFields?: readonly string[]; readonly tenantHeaderSwap?: TenantHeaderSwapMeta; readonly reason: string
 }
 export interface MatrixSweepSkip { readonly kind: MatrixSweepSlotKind; readonly subject: string; readonly reason: string }
 export interface MatrixSweepPlan {
@@ -62,6 +63,7 @@ export interface MatrixSweepInput {
   readonly obligations?: readonly DataAccessObligation[]; readonly policyLeads?: readonly MissingRoleGuardLead[]
   readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly routes?: readonly GridRoute[]; readonly personas?: readonly MatrixSweepPersona[]; readonly maxSlots?: number
+  readonly repoDir?: string | null; readonly staticTenantHeaders?: readonly string[]
 }
 
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -217,6 +219,7 @@ function selectVictimTenant(
 
 const slotKey = (slot: MatrixSweepSlot): string =>
   [slot.kind, slot.attackerPersona, slot.victimPersona ?? 'self', slot.request.operationKey, slot.massAssignmentFields?.join('+') ?? ''].join('|')
+  + (slot.tenantHeaderSwap ? `|hdr:${slot.tenantHeaderSwap.headerName}=${slot.tenantHeaderSwap.victimValue}` : '')
 const makeSlotId = (kind: MatrixSweepSlotKind, parts: readonly string[]): string => `${kind}:${parts.join(':')}`
 
 function ledgerEntries(ledger: PersonaObjectLedger | null | undefined): readonly PersonaObjectEntry[] {
@@ -318,13 +321,12 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
   const personas = (input.personas && input.personas.length > 0 ? input.personas : DEFAULT_PERSONAS)
     .map(p => ({ ...p, tenant: normTenant(p.tenant), role: p.anonymous ? 'anon' : normalizeCanonicalRole(p.role, parsePersonaIdentity(p.persona).role) }))
   const exemplars = input.catalog ? input.catalog.list() : []
-  const entries = ledgerEntries(input.ledger)
-  const obligations = [...(input.obligations ?? [])].sort((a, b) => a.id.localeCompare(b.id))
-  const routes = input.routes ?? []
-  const victimTenant = selectVictimTenant(personas, entries, exemplars)
-  const victimEntries = entries.filter(e => normTenant(e.tenant) === victimTenant)
+  harvestExemplarTenantHeaders(input.ledger, exemplars)
+  const entries = ledgerEntries(input.ledger), obligations = [...(input.obligations ?? [])].sort((a, b) => a.id.localeCompare(b.id)), routes = input.routes ?? []
+  const victimTenant = selectVictimTenant(personas, entries, exemplars), victimEntries = entries.filter(e => normTenant(e.tenant) === victimTenant)
   const tenantPersonas = personas.filter(p => !p.anonymous && p.tenant === victimTenant)
   const maxVictimRank = tenantPersonas.reduce((hi, p) => Math.max(hi, rankOfRole(p.role)), 1)
+  const victimOwner = tenantPersonas.find(p => p.role === 'owner') ?? [...tenantPersonas].sort((a, b) => rankOfRole(b.role) - rankOfRole(a.role))[0]
   const intraActor = tenantPersonas.find(p => p.role === 'member')
     ?? tenantPersonas.filter(p => rankOfRole(p.role) < maxVictimRank).sort((a, b) => rankOfRole(a.role) - rankOfRole(b.role))[0]
   const crossAttacker = personas.find(p => !p.anonymous && p.tenant !== victimTenant && p.role === 'owner')
@@ -480,13 +482,17 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
   })
 
   const maxSlots = Math.max(1, input.maxSlots ?? DEFAULT_MAX_SLOTS), seenKeys = new Set<string>()
-  const ordered = slots.sort((a, b) => a.slotId.localeCompare(b.slotId)).filter(slot => { const key = slotKey(slot); if (seenKeys.has(key)) return false; seenKeys.add(key); return true }).slice(0, maxSlots)
+  const takeUnique = (list: readonly MatrixSweepSlot[]) => list.filter(slot => { const key = slotKey(slot); if (seenKeys.has(key)) return false; seenKeys.add(key); return true })
+  const primaryOrdered = takeUnique(slots.sort((a, b) => a.slotId.localeCompare(b.slotId))).slice(0, maxSlots)
+  const remainingSlots = Math.max(0, maxSlots - primaryOrdered.length)
+  const tenantHdrSlots = remainingSlots > 0 ? takeUnique(planTenantHeaderSwapSlots({ ledger: input.ledger ?? null, exemplars, routes, victimOwner, attackerOwner: crossAttacker, victimEntries, ...(input.repoDir !== undefined ? { repoDir: input.repoDir } : {}), ...(input.staticTenantHeaders ? { staticHeaders: input.staticTenantHeaders } : {}), maxSlots: remainingSlots })) : []
+  const ordered = [...primaryOrdered, ...tenantHdrSlots].slice(0, maxSlots)
   const counts: Record<MatrixSweepSlotKind, number> = { cross_tenant_primary_id: 0, cross_tenant_secondary_fk: 0, intra_tenant_role_premise: 0, permissive_mass_assignment: 0 }
   for (const slot of ordered) counts[slot.kind] += 1
   const digest = createHash('sha256').update(JSON.stringify({ personas: personas.map(p => `${p.persona}@${p.tenant}:${p.role}`), slots: ordered.map(slotKey) })).digest('hex').slice(0, 16)
   return Object.freeze({
     sweepId: `v10-matrix-sweep:${digest}`, personas: Object.freeze(personas.map(p => Object.freeze({ ...p }))),
-    slots: Object.freeze(ordered.map(slot => Object.freeze({ ...slot, request: Object.freeze({ ...slot.request }), ...(slot.massAssignmentFields ? { massAssignmentFields: Object.freeze([...slot.massAssignmentFields]) } : {}) }))),
+    slots: Object.freeze(ordered.map(slot => Object.freeze({ ...slot, request: Object.freeze({ ...slot.request, ...(slot.request.headers ? { headers: Object.freeze({ ...slot.request.headers }) } : {}) }), ...(slot.massAssignmentFields ? { massAssignmentFields: Object.freeze([...slot.massAssignmentFields]) } : {}), ...(slot.tenantHeaderSwap ? { tenantHeaderSwap: Object.freeze({ ...slot.tenantHeaderSwap }) } : {}) }))),
     skipped: Object.freeze(skipped.map(s => Object.freeze({ ...s }))), counts: Object.freeze(counts),
   })
 }
@@ -520,42 +526,28 @@ function hydrateSkeletonValue(node: unknown): unknown {
   }
   return node
 }
-
 function massAssignmentValueForField(field: string, requiredRole: string | null): unknown {
-  const lower = field.toLowerCase()
-  if (lower.includes('role')) return requiredRole || 'owner'
-  if (/^(?:is|has|can)[A-Z_]|admin|owner|verified|super/i.test(field)) return true
-  return 'kovo_qa_elevated'
+  if (field.toLowerCase().includes('role')) return requiredRole || 'owner'
+  return /^(?:is|has|can)[A-Z_]|admin|owner|verified|super/i.test(field) ? true : 'kovo_qa_elevated'
 }
-
 function findMatchingExemplar(slot: MatrixSweepSlot, exemplars: readonly WireExemplar[]): WireExemplar | undefined {
-  for (const ex of exemplars) {
-    const proto = exemplarProtocolInput(ex)
-    const decoded = decodeProtocolRequest(proto)
-    if (decoded.operationKey === slot.request.operationKey) return ex
-  }
+  for (const ex of exemplars) if (decodeProtocolRequest(exemplarProtocolInput(ex)).operationKey === slot.request.operationKey) return ex
   if (slot.request.transport === 'graphql' || slot.request.transport === 'next-action' || slot.request.transport === 'jsonrpc') return undefined
   const method = slot.request.method.toUpperCase()
   return exemplars.find(ex => ex.method.toUpperCase() === method && (ex.path === slot.request.path || ex.pathTemplate === slot.request.pathTemplate))
 }
-
 function resolveSlotOrigin(
   slot: MatrixSweepSlot, exemplar: WireExemplar | undefined, entries: readonly PersonaObjectEntry[],
   routes: readonly GridRoute[] | undefined, allowed: ReadonlySet<string>,
 ): string | null {
   const accept = (raw?: string): string | null => {
-    if (!raw) return null
-    const norm = raw.trim().toLowerCase()
-    if (!norm.startsWith('http://') && !norm.startsWith('https://')) return null
-    return allowed.size === 0 || allowed.has(norm) ? norm : null
+    const norm = raw?.trim().toLowerCase() ?? ''
+    return (norm.startsWith('http://') || norm.startsWith('https://')) && (allowed.size === 0 || allowed.has(norm)) ? norm : null
   }
-  const fromEx = accept(exemplar?.origin)
-  if (fromEx) return fromEx
-  const fromLedger = entries.find(e => e.origin && slot.request.path.includes(e.resourceId))?.origin
-  const okLedger = accept(fromLedger)
-  if (okLedger) return okLedger
-  const fromRoute = routes?.find(r => r.method.toUpperCase() === slot.request.method && (r.pathTemplate === slot.request.pathTemplate || slot.request.path.startsWith(r.pathTemplate.split(/[:{[]/)[0] ?? '')))?.origin
-  return accept(fromRoute) ?? ([...allowed][0] ?? null)
+  return accept(exemplar?.origin)
+    ?? accept(entries.find(e => e.origin && slot.request.path.includes(e.resourceId))?.origin)
+    ?? accept(routes?.find(r => r.method.toUpperCase() === slot.request.method && (r.pathTemplate === slot.request.pathTemplate || slot.request.path.startsWith(r.pathTemplate.split(/[:{[]/)[0] ?? '')))?.origin)
+    ?? ([...allowed][0] ?? null)
 }
 
 function buildSlotWireRequest(
@@ -609,13 +601,17 @@ function isSelfScopedTenantResponse(variantBody: string | undefined, victimBody:
   if (!victimTenant || attackerTenant === victimTenant || (victimBody && variantBody && variantBody === victimBody)) return false
   const parsed = tryParseJsonBody(variantBody); if (!parsed) return false
   let sawAttacker = false, sawVictim = false
-  for (const [k, v] of Object.entries(parsed)) {
-    if (!TENANT_FIELD_KEYS.has(normKey(k)) || typeof v !== 'string') continue
-    const lower = v.trim().toLowerCase()
-    if (lower === attackerTenant.toLowerCase()) sawAttacker = true
-    if (lower === victimTenant.toLowerCase()) sawVictim = true
+  const attLc = attackerTenant.toLowerCase(), vicLc = victimTenant.toLowerCase()
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 6 || !node || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const item of node.slice(0, 16)) walk(item, depth + 1); return }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (typeof v === 'string' && TENANT_FIELD_KEYS.has(normKey(k))) {
+        const lower = v.trim().toLowerCase(); if (lower === attLc) sawAttacker = true; if (lower === vicLc) sawVictim = true
+      } else if (v && typeof v === 'object') walk(v, depth + 1)
+    }
   }
-  return sawAttacker && !sawVictim
+  walk(parsed, 0); return sawAttacker && !sawVictim
 }
 function massAssignmentWasRejected(variantBody: string | undefined, fields: readonly string[] | undefined, sentValues: Readonly<Record<string, unknown>>): boolean {
   if (!fields || fields.length === 0) return false
@@ -692,7 +688,8 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
     catalog: deps.wireCatalog ?? null, ledger: deps.personaLedger ?? null,
     ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(deps.policyLeads ? { policyLeads: deps.policyLeads } : {}),
     ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(deps.runtimeServerActions ? { runtimeServerActions: deps.runtimeServerActions } : {}),
-    ...(deps.routes ? { routes: deps.routes } : {}), ...(personas.length > 0 ? { personas } : {}), ...(deps.maxSlots !== undefined ? { maxSlots: deps.maxSlots } : {}),
+    ...(deps.routes ? { routes: deps.routes } : {}), ...(personas.length > 0 ? { personas } : {}),
+    ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}), ...(deps.maxSlots !== undefined ? { maxSlots: deps.maxSlots } : {}),
   })
   const exemplars = deps.wireCatalog ? deps.wireCatalog.list() : []
   const entries = deps.personaLedger ? deps.personaLedger.list() : []
@@ -751,25 +748,22 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
         victimRes = vRes
         const victimDecoded = decodeProtocolResponse(decodedReq, { status: vRes.status, ...(vRes.headers ? { headers: vRes.headers } : {}), ...(vRes.bodyText !== undefined ? { body: vRes.bodyText } : {}) })
         recordWorldState2xx(deps, origin, wire, vRes, victimDecoded, slot.victimPersona)
+        if (slot.tenantHeaderSwap && (vRes.status < 200 || vRes.status >= 300 || victimDecoded.outcome !== 'ok')) continue
         if (isSelfScopedTenantResponse(variantRes.bodyText, vRes.bodyText, slot.attackerTenant, slot.victimTenant)) continue
       }
     }
-
+    if (slot.tenantHeaderSwap && !stopped()) {
+      const attBaseRes = await safeSend(origin, { origin, method: wire.method, path: wire.path, headers: buildTenantHeaderBaselineHeaders(wire.headers, slot.tenantHeaderSwap), ...(wire.body !== undefined ? { body: wire.body } : {}), principalId: slot.attackerPersona })
+      if (attBaseRes && attBaseRes.status >= 200 && attBaseRes.status < 300 && attBaseRes.bodyText?.trim() && attBaseRes.bodyText.trim() === (variantRes.bodyText?.trim() ?? '')) continue
+    }
     anomaliesFound += 1
     const lead = leadFromSweepAnomaly(slot, origin, decodedReq, variantRes, variantDecoded, anonRes, anonDecoded, anonId)
     leadsProduced.push(lead)
-    anomalies.push({
-      slot, origin, method: wire.method, path: wire.path, headers: wire.headers,
-      ...(wire.body !== undefined ? { body: wire.body } : {}), sentMassValues: wire.sentMassValues,
-      variantRes, anonRes, ...(victimRes ? { victimRes } : {}), lead,
-    })
+    anomalies.push({ slot, origin, method: wire.method, path: wire.path, headers: wire.headers, ...(wire.body !== undefined ? { body: wire.body } : {}), sentMassValues: wire.sentMassValues, variantRes, anonRes, ...(victimRes ? { victimRes } : {}), lead })
   }
-
   return Object.freeze({
-    sweepId: plan.sweepId, slotsPlanned: plan.slots.length, slotsExecuted, anomaliesFound,
-    leadsProduced: Object.freeze(leadsProduced), anomalies: Object.freeze(anomalies),
-    ...(deps.personaLedger ? { seededObjectsCount: deps.personaLedger.list().length } : {}),
-    ...(deps.routes ? { enrichedRoutesCount: deps.routes.length } : {}),
+    sweepId: plan.sweepId, slotsPlanned: plan.slots.length, slotsExecuted, anomaliesFound, leadsProduced: Object.freeze(leadsProduced), anomalies: Object.freeze(anomalies),
+    ...(deps.personaLedger ? { seededObjectsCount: deps.personaLedger.list().length } : {}), ...(deps.routes ? { enrichedRoutesCount: deps.routes.length } : {}),
     elapsedMs: Math.max(0, now() - startedAt), aborted,
   })
 }
