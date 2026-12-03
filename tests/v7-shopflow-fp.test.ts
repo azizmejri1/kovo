@@ -117,12 +117,29 @@ test('shopflow SQLi finding matches the planted product-search-sqli target', () 
 })
 
 test('legitimate workflow confirmation survives the tightened taxonomy', () => {
-  const repeated = assessBusinessLogicImpact(input([
-    step({ id: 'control', arm: 'control', route: '/api/v1/orders/:orderId/confirm', method: 'POST', requestJson: {} }),
-    step({ id: 'probe', arm: 'probe', route: '/api/v1/orders/:orderId/confirm', method: 'POST', requestJson: {} }),
+  // R4-C-4: a repeated terminal transition is impact only with a host-recorded refusal control,
+  // pre-first / intermediate / post-second readbacks, and an equal-magnitude double effect.
+  const confirmRoute = '/api/v1/orders/:orderId/confirm'
+  const orderRoute = '/api/v1/orders/:orderId'
+  const confirmSteps = [
+    step({ id: 'refusal', seq: 1, arm: 'control', route: confirmRoute, pathAndQuery: '/api/v1/orders/o-7/confirm', method: 'POST', status: 409, requestJson: {}, json: { error: 'already_confirmed' } }),
+    step({ id: 'r0', seq: 2, arm: 'control', route: orderRoute, pathAndQuery: '/api/v1/orders/o-7', method: 'GET', json: { id: 'o-7', captured_cents: 0 } }),
+    step({ id: 't1', seq: 3, arm: 'probe', route: confirmRoute, pathAndQuery: '/api/v1/orders/o-7/confirm', method: 'POST', requestJson: {}, json: { ok: true } }),
+    step({ id: 'r1', seq: 4, arm: 'control', route: orderRoute, pathAndQuery: '/api/v1/orders/o-7', method: 'GET', json: { id: 'o-7', captured_cents: 4999 } }),
+    step({ id: 't2', seq: 5, arm: 'probe', route: confirmRoute, pathAndQuery: '/api/v1/orders/o-7/confirm', method: 'POST', requestJson: {}, json: { ok: true } }),
+    step({ id: 'r2', seq: 6, arm: 'control', route: orderRoute, pathAndQuery: '/api/v1/orders/o-7', method: 'GET', json: { id: 'o-7', captured_cents: 9998 } }),
+  ]
+  const repeated = assessBusinessLogicImpact(input(confirmSteps, { allTranscriptSteps: confirmSteps }))
+  assert.equal(repeated.satisfied, true, repeated.reason)
+  assert.equal(repeated.evidence.repeatedTransition, true)
+  assert.ok(repeated.reason.includes('accepted a second time'), repeated.reason)
+
+  // Two bare 2xx confirm echoes with no readback remain a non-impact (the response echo is not a delta).
+  const echoOnly = assessBusinessLogicImpact(input([
+    step({ id: 'control', arm: 'control', route: confirmRoute, method: 'POST', requestJson: {} }),
+    step({ id: 'probe', arm: 'probe', route: confirmRoute, method: 'POST', requestJson: {} }),
   ]))
-  assert.equal(repeated.satisfied, true)
-  assert.match(repeated.reason, /accepted a second time/)
+  assert.equal(echoOnly.satisfied, false, echoOnly.reason)
 
   // A persisted protected financial field that the probe itself sent is still impact.
   const persisted = assessBusinessLogicImpact(input([

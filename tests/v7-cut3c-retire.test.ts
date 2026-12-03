@@ -30,6 +30,8 @@ test('Cut 3c recipe wiring: redirect, browser_sink, and injection_fingerprint pe
     assert.ok((floorRecipeIds as readonly string[]).includes(id), `floorRecipeIds missing ${id}`)
   }
 
+  // Host-minted canaries/stamps are bound to a per-run nonce ledger (production retests pass runId).
+  const runId = 'run-v7-cut3c-retire'
   let fixed = false
   const broker = new RequestBroker({
     transport: async url => {
@@ -59,7 +61,7 @@ test('Cut 3c recipe wiring: redirect, browser_sink, and injection_fingerprint pe
       method: 'GET',
       pathAndQuery: '/login?next=/dashboard',
       controlPathAndQuery: '/login?next=/dashboard',
-      probePathAndQuery: '/login?next=https://external.example/landing',
+      probePathAndQuery: '/login?next=https://{{redirectHost}}/landing',
       vulnClass: 'open_redirect',
       actor,
     },
@@ -72,6 +74,7 @@ test('Cut 3c recipe wiring: redirect, browser_sink, and injection_fingerprint pe
     origin,
     broker,
     grant: labGrant(),
+    runId,
     signal: AbortSignal.timeout(5_000),
   })
   assert.equal(redirectRepro.verdict, 'reproduced', redirectRepro.replay.outcome.reason ?? '')
@@ -98,6 +101,7 @@ test('Cut 3c recipe wiring: redirect, browser_sink, and injection_fingerprint pe
     origin,
     broker,
     grant: labGrant(),
+    runId,
     signal: AbortSignal.timeout(5_000),
   })
   assert.equal(fpRepro.verdict, 'reproduced', fpRepro.replay.outcome.reason ?? '')
@@ -122,6 +126,7 @@ test('Cut 3c recipe wiring: redirect, browser_sink, and injection_fingerprint pe
     origin,
     broker,
     grant: labGrant(),
+    runId,
     signal: AbortSignal.timeout(5_000),
     browserTrace: () => ({ id: 'trace-cut3c-1', origin, sinks: ['dom_xss'] }),
   })
@@ -137,6 +142,7 @@ test('Cut 3c recipe wiring: redirect, browser_sink, and injection_fingerprint pe
     origin,
     broker,
     grant: labGrant(),
+    runId,
     signal: AbortSignal.timeout(5_000),
   })
   assert.equal(redirectFixed.verdict, 'fixed')
@@ -149,6 +155,7 @@ test('Cut 3c recipe wiring: redirect, browser_sink, and injection_fingerprint pe
     origin,
     broker,
     grant: labGrant(),
+    runId,
     signal: AbortSignal.timeout(5_000),
   })
   assert.equal(fpFixed.verdict, 'fixed')
@@ -161,6 +168,7 @@ test('Cut 3c recipe wiring: redirect, browser_sink, and injection_fingerprint pe
     origin,
     broker,
     grant: labGrant(),
+    runId,
     signal: AbortSignal.timeout(5_000),
     browserTrace: () => ({ id: 'trace-cut3c-2', origin, sinks: [] }),
   })
