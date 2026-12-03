@@ -676,3 +676,224 @@ test('documenso _ds_mail_token reads the href token when adjacent mail buttons g
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout.trim(), token)
 })
+
+// Strict shape every top_rejected_attempts metadata string must satisfy (or be null).
+const FORENSIC_META_RE = /^[A-Za-z0-9_.:/\- ]{1,80}$/
+const FORENSIC_KEYS = ['tool', 'oracle', 'method', 'pathTemplate', 'opId', 'failedStage', 'reasonCode', 'count']
+function assertForensicEntryShape(entry: Record<string, unknown>): void {
+  assert.deepEqual(Object.keys(entry), FORENSIC_KEYS)
+  for (const key of FORENSIC_KEYS.slice(0, -1)) {
+    const v = entry[key]
+    assert.ok(v === null || (typeof v === 'string' && FORENSIC_META_RE.test(v)), `${key}=${JSON.stringify(v)} must be allowlisted or null`)
+  }
+  assert.ok(Number.isInteger(entry.count) && (entry.count as number) >= 0)
+}
+
+test('findings_js projects secret-free top_rejected_attempts and matrix_sweep_details from verify events', () => {
+  const home = tempDir()
+  const dataDir = join(home, 'data')
+  mkdirSync(dataDir)
+  const db = new DatabaseSync(join(dataDir, 'kovo.sqlite'))
+  db.exec(`
+    CREATE TABLE endpoints (run_id TEXT, source TEXT, code_location TEXT);
+    CREATE TABLE chain_steps (run_id TEXT, category TEXT, skills TEXT, title TEXT, hypothesis TEXT);
+    CREATE TABLE facts (run_id TEXT, kind TEXT);
+    CREATE TABLE findings (id TEXT, run_id TEXT, finding TEXT, replay_spec_id TEXT);
+    CREATE TABLE replay_specs (id TEXT, spec TEXT, proof_kind TEXT);
+    CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, kind TEXT, message TEXT, detail TEXT);
+    CREATE TABLE broker_exchanges (id TEXT PRIMARY KEY, run_id TEXT, method TEXT, path_and_query TEXT, req_headers TEXT, body_preview TEXT);
+  `)
+  const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.' + 'eyJzdWIiOiJTRUNSRVRKV1QifQ' + '.c2lnbmF0dXJlMTIzNDU2Nzg5'
+  const exch = db.prepare('INSERT INTO broker_exchanges VALUES (?, ?, ?, ?, ?, ?)')
+  const headers = JSON.stringify({ cookie: 'session=SECRETCOOKIE', authorization: `Bearer ${fakeJwt}` })
+  exch.run('ex_trpc', 'run1', 'post', '/api/trpc/team.delete?batch=1&input=SECRETQUERY', headers, 'SECRETBODY')
+  exch.run('ex_doc_a', 'run1', 'GET', '/api/v1/documents/42/shares/3f2a9c1e-8b7d-4e6f-9a0b-1c2d3e4f5a6b?token=SECRETTOKEN', headers, 'SECRETBODY')
+  exch.run('ex_doc_b', 'run1', 'GET', '/api/v1/documents/7/shares/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d#frag', headers, 'SECRETBODY')
+  exch.run('ex_leak', 'run1', 'DELETE', `/api/users/alice@example.com/kovo-canary-user-a-1/${fakeJwt}`, headers, 'SECRETBODY')
+  exch.run('ex_other_run', 'run2', 'PUT', '/api/should/not/resolve', headers, 'SECRETBODY')
+  const ev = db.prepare('INSERT INTO events (run_id, kind, message, detail) VALUES (?, ?, ?, ?)')
+  const verify = (detail: Record<string, unknown>, times = 1) => {
+    for (let i = 0; i < times; i += 1) {
+      ev.run('run1', 'v9.option7.verify_result', 'v9 verify_chain rejected: SECRETMESSAGE', JSON.stringify({
+        assetId: 'asset_x', verified: false, outcome: 'rejected', reason: `SECRETREASON Bearer ${fakeJwt}`, scriptReason: 'SECRETSCRIPT', ...detail,
+      }))
+    }
+  }
+  verify({ terminalExchangeId: 'ex_trpc', oracleId: 'intra_tenant_rbac_bfla', failedStage: 'missing_role_restriction_premise', rejectedBy: 'intra_tenant_rbac' }, 14)
+  verify({ terminalExchangeId: 'ex_doc_a', oracleId: 'tenancy_canary', failedStage: 'oracle_failed', rejectedBy: 'confirmation_kernel' }, 3)
+  verify({ terminalExchangeId: 'ex_doc_b', oracleId: 'tenancy_canary', failedStage: 'oracle_failed', rejectedBy: 'confirmation_kernel' }, 2)
+  verify({ terminalExchangeId: 'ex_leak', oracleId: SENTINEL_KEY, failedStage: 'kernel_verdict_rejected', rejectedBy: 'confirmation_kernel' })
+  verify({ terminalExchangeId: 'ex_other_run', failedStage: 'exchange_match_missing', rejectedBy: 'host_preflight' })
+  for (let i = 0; i < 22; i += 1) {
+    const tail = String.fromCharCode(97 + i)
+    verify({ method: 'PATCH', path: `/api/filler_${tail}?q=SECRETQUERY`, failedStage: 'claims_missing', rejectedBy: 'confirmation_kernel' })
+  }
+  ev.run('run1', 'v9.option7.verify_result', 'confirmed', JSON.stringify({ terminalExchangeId: 'ex_trpc', verified: true, outcome: 'confirmed' }))
+  for (let i = 0; i < 3; i += 1) {
+    ev.run('run1', 'v9.option7.submit_verify_script', 'submit_verify_script rejected: SECRETMESSAGE', JSON.stringify({
+      assignmentId: 'a1', leadId: 'lead_SECRETLEAD', vulnClass: 'idor', confirmed: false, composite: false,
+      reason: 'SECRETREASON cookie=SECRETCOOKIE', failedStage: 'trace_compile_failed', rejectedBy: 'trace_compiler',
+    }))
+  }
+  ev.run('run1', 'v9.option7.corroborated_verify', 'rejected: SECRETMESSAGE', JSON.stringify({
+    oracleId: 'xff_ratelimit_bypass', confirmed: false, rejectedBy: 'host_rate_limit_not_observed', exchangeIds: ['ex_trpc'],
+    params: { kind: 'xff_ratelimit_bypass', method: 'POST', path: '/api/auth/signin' },
+  }))
+  ev.run('run2', 'v9.option7.verify_result', 'x', JSON.stringify({ verified: false, failedStage: 'other_run_stage', terminalExchangeId: 'ex_other_run' }))
+  ev.run('run1', 'v10.matrix_sweep.completed', 'SECRETNOTE', JSON.stringify({
+    mode: 'no_llm', sweepId: 'ms_SECRETSWEEP', slotsPlanned: 40, slotsExecuted: 38, anomaliesFound: 4, confirmedPersisted: 2,
+    seededObjectsCount: 6, enrichedRoutesCount: 11, rawBody: 'SECRETRAWBODY',
+  }))
+  db.close()
+  const js = sourceAndRun('findings_js', home)
+  assert.equal(js.status, 0, js.stderr)
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', js.stdout], {
+    encoding: 'utf8', env: { PATH: process.env.PATH ?? '', OSS_DATA_DIR: dataDir, OSS_RUN_ID: 'run1' },
+  })
+  assert.equal(res.status, 0, res.stderr)
+  assert.doesNotMatch(res.stdout, /SECRET|example\.com|alice|kovo-canary|eyJ|Bearer|cookie|sk-or-v1|lead_|asset_x|ex_trpc|ex_doc|should\/not/i)
+  for (const pattern of SECRET_PATTERNS) assert.doesNotMatch(res.stdout, pattern)
+  const out = JSON.parse(res.stdout.trim().split('\n').pop() ?? '{}')
+  assert.equal(out.counter_errors, undefined)
+
+  const top = out.top_rejected_attempts as Array<Record<string, unknown>>
+  assert.equal(top.length, 20, 'capped at 20 entries')
+  for (const entry of top) assertForensicEntryShape(entry)
+  for (let i = 1; i < top.length; i += 1) assert.ok((top[i - 1].count as number) >= (top[i].count as number), 'sorted by count desc')
+  assert.deepEqual(top.slice(0, 3), [
+    {
+      tool: 'verify_chain', oracle: 'intra_tenant_rbac_bfla', method: 'POST', pathTemplate: '/api/trpc/team.delete', opId: 'team.delete',
+      failedStage: 'missing_role_restriction_premise', reasonCode: 'missing_role_restriction_premise', count: 14,
+    },
+    {
+      tool: 'verify_chain', oracle: 'tenancy_canary', method: 'GET', pathTemplate: '/api/v1/documents/:id/shares/:id', opId: null,
+      failedStage: 'oracle_failed', reasonCode: 'oracle_failed', count: 5,
+    },
+    {
+      tool: 'submit_verify_script', oracle: 'idor', method: null, pathTemplate: null, opId: null,
+      failedStage: 'trace_compile_failed', reasonCode: 'trace_compile_failed', count: 3,
+    },
+  ])
+  assert.equal(new Set(top.map(e => JSON.stringify(e))).size, top.length)
+
+  // Rerun without the 22 filler groups' cap pressure to check the single-count entries are fully projected.
+  const all = spawnSync(process.execPath, ['--input-type=module', '-e', js.stdout.replace('const FORENSIC_TOP = 20', 'const FORENSIC_TOP = 100')], {
+    encoding: 'utf8', env: { PATH: process.env.PATH ?? '', OSS_DATA_DIR: dataDir, OSS_RUN_ID: 'run1' },
+  })
+  assert.equal(all.status, 0, all.stderr)
+  assert.doesNotMatch(all.stdout, /SECRET|example\.com|alice|kovo-canary|eyJ|Bearer|sk-or-v1|should\/not/i)
+  const full = JSON.parse(all.stdout.trim().split('\n').pop() ?? '{}').top_rejected_attempts as Array<Record<string, unknown>>
+  assert.equal(full.length, 28)
+  for (const entry of full) assertForensicEntryShape(entry)
+  assert.deepEqual(full.find(e => e.failedStage === 'kernel_verdict_rejected'), {
+    tool: 'verify_chain', oracle: null, method: 'DELETE', pathTemplate: '/api/users/:id/:id/:id', opId: null,
+    failedStage: 'kernel_verdict_rejected', reasonCode: 'kernel_verdict_rejected', count: 1,
+  }, 'emails, canary markers, and token-shaped path segments collapse to :id; a key-shaped oracle id is dropped')
+  assert.deepEqual(full.find(e => e.failedStage === 'exchange_match_missing'), {
+    tool: 'verify_chain', oracle: null, method: null, pathTemplate: null, opId: null,
+    failedStage: 'exchange_match_missing', reasonCode: 'exchange_match_missing', count: 1,
+  }, 'another run\'s exchange never resolves')
+  assert.deepEqual(full.find(e => e.tool === 'verify_corroborated'), {
+    tool: 'verify_corroborated', oracle: 'xff_ratelimit_bypass', method: 'POST', pathTemplate: '/api/auth/signin', opId: null,
+    failedStage: null, reasonCode: 'host_rate_limit_not_observed', count: 1,
+  })
+  assert.deepEqual(full.find(e => e.pathTemplate === '/api/filler_a'), {
+    tool: 'verify_chain', oracle: null, method: 'PATCH', pathTemplate: '/api/filler_a', opId: null,
+    failedStage: 'claims_missing', reasonCode: 'claims_missing', count: 1,
+  })
+  // Forensics reconcile with the aggregate tally.
+  const byCode: Record<string, number> = {}
+  for (const e of full) byCode[e.reasonCode as string] = (byCode[e.reasonCode as string] ?? 0) + (e.count as number)
+  assert.deepEqual(byCode, out.verify_reject_counts)
+
+  assert.deepEqual(out.matrix_sweep_details, {
+    confirmedCount: 2, seededObjectsCount: 6, enrichedRoutesCount: 11, slotsPlanned: 40, slotsExecuted: 38, anomaliesFound: 4,
+  })
+})
+
+test('findings_js leaves top_rejected_attempts empty and matrix_sweep_details null without verify or sweep events', () => {
+  const home = tempDir()
+  const dataDir = join(home, 'data')
+  mkdirSync(dataDir)
+  const db = new DatabaseSync(join(dataDir, 'kovo.sqlite'))
+  db.exec(`
+    CREATE TABLE endpoints (run_id TEXT, source TEXT, code_location TEXT);
+    CREATE TABLE chain_steps (run_id TEXT, category TEXT, skills TEXT, title TEXT, hypothesis TEXT);
+    CREATE TABLE facts (run_id TEXT, kind TEXT);
+    CREATE TABLE findings (id TEXT, run_id TEXT, finding TEXT, replay_spec_id TEXT);
+    CREATE TABLE replay_specs (id TEXT, spec TEXT, proof_kind TEXT);
+    CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, kind TEXT, message TEXT, detail TEXT);
+  `)
+  db.close()
+  const js = sourceAndRun('findings_js', home)
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', js.stdout], {
+    encoding: 'utf8', env: { PATH: process.env.PATH ?? '', OSS_DATA_DIR: dataDir, OSS_RUN_ID: 'run1' },
+  })
+  assert.equal(res.status, 0, res.stderr)
+  const out = JSON.parse(res.stdout.trim().split('\n').pop() ?? '{}')
+  assert.deepEqual(out.top_rejected_attempts, [])
+  assert.equal(out.matrix_sweep_details, null)
+  assert.equal(out.counter_errors, undefined)
+})
+
+test('driver emit() forwards forensics and write_scorecard re-sanitizes top_rejected_attempts / matrix_sweep_details', () => {
+  const home = tempDir()
+  const gen = sourceAndRun('OSS_TARGET=twenty; load_target_plugin; vm_driver_sh', home)
+  assert.equal(gen.status, 0, gen.stderr)
+  const addError = /^add_error\(\)[^\n]*/m.exec(gen.stdout)?.[0] ?? ''
+  const emit = /^emit\(\) \{[\s\S]*?^\}/m.exec(gen.stdout)?.[0] ?? ''
+  const entry = { tool: 'verify_chain', oracle: 'intra_tenant_rbac_bfla', method: 'POST', pathTemplate: '/api/trpc/team.delete',
+    opId: 'team.delete', failedStage: 'missing_role_restriction_premise', reasonCode: 'missing_role_restriction_premise', count: 14 }
+  const details = { confirmedCount: 1, seededObjectsCount: 2, enrichedRoutesCount: 3, slotsPlanned: 4, slotsExecuted: 5, anomaliesFound: 6 }
+  const emitted = spawnSync('bash', ['-c', [
+    'set -euo pipefail', addError, emit,
+    'TARGET_NAME=twenty; TARGET_TENANCY_MODEL=x; REF=r; KOVO_IMAGE=i; BUDGET_USD=5.00; commit_sha=""; run_id=""',
+    `cli_exit=0; target_health=200; personas_ok=false; seed_meta='{}'; seed_ok=false; scan='{}'; errors='[]'`,
+    'wb="$WB"; emit complete',
+  ].join('\n')], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', WB: JSON.stringify({ top_rejected_attempts: [entry], matrix_sweep_details: details }) } })
+  assert.equal(emitted.status, 0, emitted.stderr)
+  const card = JSON.parse(emitted.stdout)
+  assert.deepEqual(card.top_rejected_attempts, [entry])
+  assert.deepEqual(card.matrix_sweep_details, details)
+  const bare = spawnSync('bash', ['-c', [
+    'set -euo pipefail', addError, emit,
+    'TARGET_NAME=twenty; TARGET_TENANCY_MODEL=x; REF=r; KOVO_IMAGE=i; BUDGET_USD=5.00; commit_sha=""; run_id=""',
+    `cli_exit=0; target_health=200; personas_ok=false; seed_meta='{}'; seed_ok=false; scan='{}'; wb='{}'; errors='[]'; emit complete`,
+  ].join('\n')], { encoding: 'utf8' })
+  assert.equal(bare.status, 0, bare.stderr)
+  assert.deepEqual(JSON.parse(bare.stdout).top_rejected_attempts, [])
+  assert.equal(JSON.parse(bare.stdout).matrix_sweep_details, null)
+
+  // A poisoned driver payload (e.g. a future regression inside the VM) is re-allowlisted on the host before it hits disk.
+  const poisoned = [
+    { ...entry, body: 'SECRETBODY', headers: { cookie: 'SECRETCOOKIE' } },
+    { tool: 'verify_chain', oracle: 'alice@example.com', method: 'GET', pathTemplate: '/api/docs?token=SECRETTOKEN',
+      opId: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTRUNSRVQifQ', failedStage: SENTINEL_KEY, reasonCode: 'kovo-canary-user-a-1', count: '9' },
+    // ALL-CAPS marker words (sentinels/secrets) pass the character allowlist but are refused in identifier/path slots.
+    { tool: 'verify_chain', oracle: 'SECRETORACLE', method: 'POST', pathTemplate: '/api/SECRETPATH', opId: 'SECRETOP.run',
+      failedStage: 'stage_x', reasonCode: 'code_y', count: 1 },
+    ...Array.from({ length: 30 }, () => ({ ...entry, count: 1 })),
+  ]
+  const outDir = join(home, 'out')
+  mkdirSync(outDir, { mode: 0o700 })
+  const res = sourceAndRun(
+    `WORKDIR=""; OSS_OUT_DIR=${JSON.stringify(outDir)}; OSS_TARGET=twenty; OSS_REF=r; OSS_SCORECARD_JSON="$POISON"; cleanup 0`,
+    home,
+    { POISON: JSON.stringify({ target: 'twenty', status: 'complete', top_rejected_attempts: poisoned,
+      matrix_sweep_details: { ...details, slotsPlanned: 'SECRETSTRING', anomaliesFound: -3, extra: 'SECRETEXTRA' } }) },
+  )
+  assert.equal(res.status, 0, res.stderr)
+  const raw = readFileSync(join(outDir, 'scorecard.json'), 'utf8')
+  assert.doesNotMatch(raw, /SECRET|example\.com|kovo-canary|eyJ|sk-or-v1|cookie|"body"|"headers"|"extra"/i)
+  const written = JSON.parse(raw)
+  assert.equal(written.top_rejected_attempts.length, 20)
+  for (const e of written.top_rejected_attempts) assertForensicEntryShape(e)
+  assert.deepEqual(written.top_rejected_attempts[0], entry)
+  assert.deepEqual(written.top_rejected_attempts[1], {
+    tool: 'verify_chain', oracle: null, method: 'GET', pathTemplate: null, opId: null, failedStage: null, reasonCode: null, count: 0,
+  })
+  assert.deepEqual(written.top_rejected_attempts[2], {
+    tool: 'verify_chain', oracle: null, method: 'POST', pathTemplate: null, opId: null, failedStage: 'stage_x', reasonCode: 'code_y', count: 1,
+  })
+  assert.deepEqual(written.matrix_sweep_details, { ...details, slotsPlanned: null, anomaliesFound: null })
+})

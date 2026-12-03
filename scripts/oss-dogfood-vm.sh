@@ -395,7 +395,10 @@ Steps:
   7. Export scorecard.json: target, ref, commit_sha, elapsed_s, spend_usd, status, phase0_completed,
      endpoints_count, static_routes_count, wb_hypotheses_count (v9 wb_plan/completed events, legacy fallback),
      wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts (verify rejection enum codes only),
-     verify_outcomes, matrix_sweep, feature_flags, confirmed_findings[id, severity, cwe, title, endpoint, oracle, has_replay_spec],
+     verify_outcomes, matrix_sweep, matrix_sweep_details (integer counters only),
+     top_rejected_attempts (<= 20 x {tool, oracle, method, pathTemplate, opId, failedStage, reasonCode, count}; structural
+     metadata only — :id path templates, no query values, bodies, headers, cookies, or reason text),
+     feature_flags, confirmed_findings[id, severity, cwe, title, endpoint, oracle, has_replay_spec],
      durable_transcript_turns, persona_matrix, errors, teardown (no cookies, no keys, no reason text).
   8. Destroy the VM.
 EOF
@@ -404,6 +407,26 @@ EOF
 # ---------------------------------------------------------------------------------------------
 # Cleanup (guaranteed on every exit path) + scorecard export
 # ---------------------------------------------------------------------------------------------
+
+# Host-side defense in depth for the VM's forensic projections: top_rejected_attempts keeps <= 20 entries of
+# allowlisted ([A-Za-z0-9_.:/\- ] only, <= 80 chars; any other character, a token-like value, or an ALL-CAPS marker word in an identifier/path slot -> null) structural metadata + an integer count;
+# matrix_sweep_details keeps only non-negative integer counters. Anything else is dropped.
+OSS_FORENSICS_JQ='def fmeta: if type == "string" then (ltrimstr(" ") | rtrimstr(" ")) as $t
+    | if ($t | length) == 0 or ($t | length) > 80 or ($t | test("[^A-Za-z0-9_.:/ -]")) or ($t | test("kovo[-_](canary|tc)[-_]"; "i"))
+        or ([$t | splits("[^A-Za-z0-9]+") | select(length >= 32 or (length >= 16 and test("[0-9]")) or test("^[0-9a-fA-F]{12,}$"))] | length > 0)
+      then null else $t end
+  else null end;
+def fident: fmeta | if type == "string" and ([splits("[^A-Za-z0-9]+") | select(length >= 4 and test("[A-Z]") and (test("[a-z]") | not))] | length > 0) then null else . end;
+def fcount: if type == "number" and . >= 0 and . < 1e12 then floor else null end;
+.top_rejected_attempts = ((.top_rejected_attempts // []) | if type == "array" then [.[:20][] | select(type == "object")
+    | {tool: (.tool | fident), oracle: (.oracle | fident), method: (.method | fmeta), pathTemplate: (.pathTemplate | fident),
+       opId: (.opId | fident), failedStage: (.failedStage | fident), reasonCode: (.reasonCode | fident), count: ((.count | fcount) // 0)}]
+  else [] end)
+| .matrix_sweep_details = ((.matrix_sweep_details // null) | if type == "object" then
+    {confirmedCount: (.confirmedCount | fcount), seededObjectsCount: (.seededObjectsCount | fcount),
+     enrichedRoutesCount: (.enrichedRoutesCount | fcount), slotsPlanned: (.slotsPlanned | fcount),
+     slotsExecuted: (.slotsExecuted | fcount), anomaliesFound: (.anomaliesFound | fcount)}
+  else null end)'
 
 # Writes the secret-free scorecard (0600) into the 0700 out dir, stamping the teardown result.
 write_scorecard() {
@@ -416,7 +439,7 @@ write_scorecard() {
   fi
   local tmp="$OSS_OUT_DIR/.scorecard.json.part"
   jq --arg vm "$vm_state" --arg wd "$dir_state" --argjson elapsed "$(( SECONDS - OSS_STARTED ))" \
-    '. + {elapsed_s: (.elapsed_s // $elapsed), teardown: {vm: $vm, workdir: $wd, summary: ("teardown: vm=" + $vm + " workdir=" + $wd)}}' \
+    "$OSS_FORENSICS_JQ"' | . + {elapsed_s: (.elapsed_s // $elapsed), teardown: {vm: $vm, workdir: $wd, summary: ("teardown: vm=" + $vm + " workdir=" + $wd)}}' \
     <<<"$json" > "$tmp" && chmod 600 -- "$tmp" && mv -f -- "$tmp" "$OSS_OUT_DIR/scorecard.json"
   log "scorecard: $OSS_OUT_DIR/scorecard.json (0600, secret-free)"
 }
@@ -581,6 +604,7 @@ function endpointOf(specText, origin) {
 const out = {
   static_routes_count: 0, wb_hypotheses_count: 0, wb_hypotheses_source: 'legacy', confirmed_findings: [], findings_total: 0,
   v9_tool_counts: {}, wave2_turns: 0, wb_mode: null, verify_reject_counts: {}, verify_outcomes: {}, matrix_sweep: null,
+  top_rejected_attempts: [], matrix_sweep_details: null,
 }
 const V9_TOOL_KEYS = [
   'repo_bash', 'read_source', 'grep_source', 'http_send', 'verify_chain', 'race_burst',
@@ -656,6 +680,93 @@ try {
     if (lead) { const sub = enumCode(m[3]); return sub ? lead + ':' + sub : lead }
     return typeof d.scriptReason === 'string' && d.scriptReason.trim().toLowerCase().startsWith('compile:') ? 'compile_failed' : 'unclassified'
   }
+  // top_rejected_attempts: secret-free per-attempt forensics grouped by (tool, oracle, METHOD, path template, op id,
+  // failed stage, reject code). Paths come only from the host-recorded terminal exchange's method + path (query and
+  // fragment dropped; any segment that is not a plain word becomes :id), structured enum fields must be identifier-shaped,
+  // and every emitted string must match [A-Za-z0-9_.:/\- ]{1,80} and not look like a token (else it becomes null).
+  // Bodies, headers, cookies, query values, probe strings, and reason text are never read for this projection.
+  const FORENSIC_TOP = 20
+  const FORENSIC_GROUP_CAP = 2000
+  const META_MAX = 80
+  const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
+  const tokenPiece = p => p.length >= 32 || (p.length >= 16 && /[0-9]/.test(p)) || /^[0-9a-f]{12,}$/i.test(p)
+  // Kovo canary markers (kovo-canary-*, kovo_tc_*, kovo_canary_*) are refused outright; enum ids such as tenancy_canary stay.
+  const tokenLike = s => /kovo[-_](?:canary|tc)[-_]/i.test(s) || s.split(/[^A-Za-z0-9]+/).some(tokenPiece)
+  // Route words, op ids, and oracle ids are lower/camel-case; an ALL-CAPS word piece (>= 4 chars, no lowercase) is
+  // marker/constant-shaped (sentinels, secrets, env names), so identifier and path-segment slots refuse it.
+  const markerLike = s => s.split(/[^A-Za-z0-9]+/).some(p => p.length >= 4 && /[A-Z]/.test(p) && !/[a-z]/.test(p))
+  const finalMeta = v => {
+    if (v == null) return null
+    const t = String(v).trim()
+    return t && t.length <= META_MAX && /^[A-Za-z0-9_.:\/\- ]+$/.test(t) && !tokenLike(t) ? t : null
+  }
+  const metaId = v => {
+    if (typeof v !== 'string') return null
+    const t = v.trim()
+    return t.length <= META_MAX && /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(t) && !tokenLike(t) && !markerLike(t) ? t : null
+  }
+  const SEGMENT_RE = /^(?:v[0-9]{1,2}|[A-Za-z_][A-Za-z_.-]{0,39})$/
+  const pathTemplateOf = raw => {
+    if (typeof raw !== 'string' || !raw || raw.length > 4096) return null
+    let pathname
+    try { pathname = new URL(raw, 'http://target.invalid').pathname } catch { return null }
+    const tpl = pathname.split('/').map((seg, i) => (i === 0 || seg === '' || (SEGMENT_RE.test(seg) && !/canary/i.test(seg) && !tokenLike(seg) && !markerLike(seg)) ? seg : ':id')).join('/')
+    return finalMeta(tpl.length > META_MAX ? tpl.slice(0, META_MAX) : tpl)
+  }
+  const OP_RE = /^[A-Za-z_][A-Za-z0-9_]{0,39}(?:\.[A-Za-z_][A-Za-z0-9_]{0,39}){0,4}$/
+  const opIdOf = (d, raw) => {
+    for (const v of [d.opId, d.operationId, d.operationName, d.params?.operationName]) {
+      const t = typeof v === 'string' && OP_RE.test(v.trim()) ? metaId(v.trim()) : null
+      if (t) return t
+    }
+    if (typeof raw !== 'string') return null
+    let segs
+    try { segs = new URL(raw, 'http://target.invalid').pathname.split('/') } catch { return null }
+    const at = segs.findIndex(seg => seg.toLowerCase() === 'trpc')
+    const first = at >= 0 && segs[at + 1] ? segs[at + 1].split(',')[0] : ''
+    return OP_RE.test(first) ? metaId(first) : null
+  }
+  let exchangeStmt = null
+  try {
+    if (db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'broker_exchanges'").get()) {
+      exchangeStmt = db.prepare('SELECT method, path_and_query AS p FROM broker_exchanges WHERE id = ? AND run_id = ?')
+    }
+  } catch (err) {
+    (out.counter_errors ??= []).push('top_rejected_attempts: ' + short(err))
+  }
+  const exchangeCache = new Map()
+  const exchangeOf = id => {
+    if (!exchangeStmt || typeof id !== 'string' || !id || id.length > 128) return null
+    if (exchangeCache.has(id)) return exchangeCache.get(id)
+    let row = null
+    try { row = exchangeStmt.get(id, runId) ?? null } catch { row = null }
+    if (exchangeCache.size < 10000) exchangeCache.set(id, row)
+    return row
+  }
+  const forensicGroups = new Map()
+  const recordRejectedAttempt = (tool, d, reasonCode) => {
+    const ex = exchangeOf(d.terminalExchangeId)
+    const rawMethod = ex?.method ?? d.method ?? d.params?.method
+    const rawPath = ex?.p ?? d.path ?? d.params?.path
+    const method = typeof rawMethod === 'string' && HTTP_METHODS.has(rawMethod.trim().toUpperCase()) ? rawMethod.trim().toUpperCase() : null
+    let entry = {
+      tool,
+      oracle: metaId(d.oracleId) ?? metaId(d.oracle) ?? metaId(d.vulnClass),
+      method,
+      pathTemplate: pathTemplateOf(rawPath),
+      opId: opIdOf(d, rawPath),
+      failedStage: enumCode(d.failedStage),
+      reasonCode: finalMeta(reasonCode),
+    }
+    let key = JSON.stringify(Object.values(entry))
+    if (!forensicGroups.has(key) && forensicGroups.size >= FORENSIC_GROUP_CAP) {
+      entry = { tool, oracle: null, method: null, pathTemplate: null, opId: null, failedStage: null, reasonCode: 'other' }
+      key = JSON.stringify(Object.values(entry))
+    }
+    const g = forensicGroups.get(key)
+    if (g) g.count += 1
+    else forensicGroups.set(key, { ...entry, count: 1 })
+  }
   const rejectCounts = {}
   out.verify_outcomes = {}
   for (const label of Object.values(VERIFY_KINDS)) out.verify_outcomes[label] = { confirmed: 0, rejected: 0 }
@@ -672,11 +783,19 @@ try {
       let code = rejectCodeOf(d)
       if (!(code in rejectCounts) && Object.keys(rejectCounts).length >= MAX_REJECT_CODES) code = 'other'
       rejectCounts[code] = (rejectCounts[code] ?? 0) + 1
+      recordRejectedAttempt(VERIFY_KINDS[row.kind], d, code)
     }
   } catch (err) {
     (out.counter_errors ??= []).push('verify_reject_counts: ' + short(err))
   }
   out.verify_reject_counts = Object.fromEntries(Object.entries(rejectCounts).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)))
+  out.top_rejected_attempts = [...forensicGroups.entries()]
+    .sort((a, b) => b[1].count - a[1].count || (a[0] < b[0] ? -1 : 1))
+    .slice(0, FORENSIC_TOP)
+    .map(([, g]) => ({
+      tool: finalMeta(g.tool), oracle: finalMeta(g.oracle), method: finalMeta(g.method), pathTemplate: finalMeta(g.pathTemplate),
+      opId: finalMeta(g.opId), failedStage: finalMeta(g.failedStage), reasonCode: finalMeta(g.reasonCode), count: g.count,
+    }))
   // v10.matrix_sweep.completed summary from facts (strictly integer counts + boolean aborted; never raw bodies or secrets).
   try {
     const factCols = new Set(db.prepare('PRAGMA table_info(facts)').all().map(r => r.name))
@@ -686,6 +805,19 @@ try {
       if (msRow?.data) { const parsed = JSON.parse(msRow.data); if (parsed && typeof parsed === 'object') ms = parsed }
     }
     if (!ms && completed?.matrixSweep && typeof completed.matrixSweep === 'object') ms = completed.matrixSweep
+    // matrix_sweep_details: pure numeric counters (latest facts/completed sweep, else the no-LLM cutover event); null when absent.
+    const hasEvents = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'events'").get())
+    const msDetails = ms ?? (hasEvents ? v9Event('v10.matrix_sweep.completed') : null)
+    if (msDetails) {
+      out.matrix_sweep_details = {
+        confirmedCount: num(msDetails.confirmedCount) ?? num(msDetails.confirmedPersisted),
+        seededObjectsCount: num(msDetails.seededObjectsCount),
+        enrichedRoutesCount: num(msDetails.enrichedRoutesCount),
+        slotsPlanned: num(msDetails.slotsPlanned),
+        slotsExecuted: num(msDetails.slotsExecuted),
+        anomaliesFound: num(msDetails.anomaliesFound),
+      }
+    }
     if (ms) {
       out.matrix_sweep = {
         slots_planned: num(ms.slotsPlanned) ?? 0,
@@ -823,7 +955,8 @@ emit() {
       static_routes_count: ($wb.static_routes_count // 0), wb_hypotheses_count: ($wb.wb_hypotheses_count // 0),
       wb_hypotheses_source: ($wb.wb_hypotheses_source // "legacy"), v9_tool_counts: ($wb.v9_tool_counts // {}),
       wave2_turns: ($wb.wave2_turns // 0), wb_mode: ($wb.wb_mode // null),
-      verify_reject_counts: ($wb.verify_reject_counts // {}), verify_outcomes: ($wb.verify_outcomes // {}), matrix_sweep: ($wb.matrix_sweep // null), feature_flags: $featureFlags,
+      verify_reject_counts: ($wb.verify_reject_counts // {}), verify_outcomes: ($wb.verify_outcomes // {}), matrix_sweep: ($wb.matrix_sweep // null),
+      matrix_sweep_details: ($wb.matrix_sweep_details // null), top_rejected_attempts: ($wb.top_rejected_attempts // []), feature_flags: $featureFlags,
       findings_total: ($wb.findings_total // 0), confirmed_findings: ($wb.confirmed_findings // []),
       counter_errors: (($wb.counter_errors // []) + (if $wb.error then [$wb.error] else [] end)),
       turns_used: ($scan.turnsUsed // 0), durable_transcript_turns: ($scan.durableTranscriptTurns // 0),
@@ -1080,10 +1213,12 @@ run_vm_dogfood() {
   [[ -n "$summary" ]] && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$summary" \
     || die "VM driver produced no structured scorecard (driver exit $rc)."
   OSS_SCORECARD_JSON="$(jq -c --argjson elapsed "$(( SECONDS - OSS_STARTED ))" --arg model "$OSS_MODEL_ID" \
-    --argjson ram "$OSS_RAM_MB" --argjson cpus "$OSS_CPUS" '. + {elapsed_s: $elapsed, model: $model, vm: {ram_mb: $ram, cpus: $cpus}}' <<<"$summary")"
+    --argjson ram "$OSS_RAM_MB" --argjson cpus "$OSS_CPUS" \
+    "$OSS_FORENSICS_JQ"' | . + {elapsed_s: $elapsed, model: $model, vm: {ram_mb: $ram, cpus: $cpus}}' <<<"$summary")"
   printf '\nOSS Dogfood Scorecard (%s @ %s)\n' "$OSS_TARGET" "$OSS_REF"
   jq '{target, ref, commit_sha, status, spend_usd, phase0_completed, endpoints_count, static_routes_count,
-    wb_hypotheses_count, wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts, matrix_sweep, feature_flags, confirmed: (.confirmed_findings | length),
+    wb_hypotheses_count, wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts, matrix_sweep, matrix_sweep_details,
+    top_rejected_attempts: ((.top_rejected_attempts // [])[:5]), feature_flags, confirmed: (.confirmed_findings | length),
     durable_transcript_turns, personas_seeded, persona_matrix, errors}' \
     <<<"$OSS_SCORECARD_JSON"
   if [[ "$rc" -ne 0 ]]; then
