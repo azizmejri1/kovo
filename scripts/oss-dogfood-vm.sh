@@ -31,6 +31,7 @@
 #   bash scripts/oss-dogfood-vm.sh --target <name> [--ref <tag|branch|sha>] [--personas 4|2] [--dry-run]
 #                                  [--lead-market] [--matrix-sweep] [--policy-leads] [--browser-discovery]
 #   bash scripts/oss-dogfood-vm.sh --list-targets | --check-prereqs
+#   bash scripts/oss-dogfood-vm.sh --target <name> --host <alias> [...]   (delegate to a second lab box)
 #
 # Exit codes: 0 run completed + scorecard written (or --dry-run / --list-targets / --check-prereqs OK),
 #             1 runtime/harness failure, 2 invalid arguments, 3 missing prerequisites.
@@ -152,6 +153,14 @@ Output / VM:
   --dry-run                Print the redacted plan + isolation invariants; no VM, no keys, no out-dir.
   --check-prereqs          Check /dev/kvm, QEMU, SSH, and a seed-ISO builder; print install hints.
   -h, --help               Show this help.
+
+Remote lab box (docs/remote-lab-box.md):
+  --host <alias>           Delegate the whole run to a second Linux lab box over SSH via
+                           scripts/remote-lab-exec.sh --run-oss: HEAD synced as a git bundle, the key streamed over
+                           SSH stdin into a remote 0600 ephemeral file, ONLY scorecard.json pulled back to --out-dir.
+                           --dry-run prints its JSON plan; --check-prereqs becomes the remote --check;
+                           --key-file / --out-dir stay local; --local-tarball is not supported.
+                           Without --host the run is fully local (unchanged).
 EOF
 }
 
@@ -228,6 +237,7 @@ parse_args() {
       --rebuild-base) REBUILD_BASE=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       --check-prereqs) CHECK_PREREQS_ONLY=1; shift ;;
+      --host) need_value "$1" "${2-}"; shift 2 ;;  # only reached with --help / --list-targets (handled locally)
       -h|--help) usage; exit 0 ;;
       *) usage_error "Unknown argument: $1" ;;
     esac
@@ -1246,7 +1256,37 @@ run_vm_dogfood() {
   printf 'DOGFOOD: COMPLETE (full scorecard: %s/scorecard.json)\n' "$OSS_OUT_DIR"
 }
 
+# `--host <alias>`: hand the invocation to scripts/remote-lab-exec.sh --run-oss (every other flag forwarded as-is;
+# remote-lab-exec.sh validates the alias and allowlists the forwarded flags). No `--host` => returns, local path.
+oss_delegate_to_host() {
+  local host="" have_host=0 mode="--run-oss"
+  local -a fwd=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --host) need_value "$1" "${2-}"; host="$2"; have_host=1; shift 2 ;;
+      -h|--help|--list-targets) return 0 ;;
+      --check-prereqs) mode="--check"; shift ;;
+      *) fwd+=("$1"); shift ;;
+    esac
+  done
+  [[ "$have_host" -eq 1 ]] || return 0
+  if [[ "$mode" == "--check" ]]; then
+    local -a check_fwd=()
+    local i
+    for (( i = 0; i < ${#fwd[@]}; i++ )); do
+      case "${fwd[$i]}" in
+        --dry-run) check_fwd+=(--dry-run) ;;
+        --target) (( i += 1 )) ;;
+        *) usage_error "--check-prereqs --host only takes --target / --dry-run (got ${fwd[$i]})." ;;
+      esac
+    done
+    fwd=("${check_fwd[@]}")
+  fi
+  exec bash "$OSS_SCRIPT_DIR/remote-lab-exec.sh" --host "$host" "$mode" "${fwd[@]}"
+}
+
 main() {
+  oss_delegate_to_host "$@"
   parse_args "$@"
   if [[ "$OSS_LIST_TARGETS" -eq 1 ]]; then
     list_targets
