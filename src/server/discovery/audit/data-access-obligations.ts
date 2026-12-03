@@ -372,6 +372,35 @@ const isTestFile = (name: string): boolean => {
 }
 const extOf = (name: string): string => { const dot = name.lastIndexOf('.'); return dot > 0 ? name.slice(dot).toLowerCase() : '' }
 
+/** Directory-name tokens walked first (server tier) / last (client tier); everything else sits in between. */
+const SERVER_WALK_TOKENS: ReadonlySet<string> = new Set([
+  'server', 'servers', 'backend', 'backends', 'api', 'apis', 'prisma', 'orm', 'graphql', 'trpc', 'resolver', 'resolvers',
+  'controller', 'controllers', 'model', 'models', 'handler', 'handlers', 'route', 'routes', 'action', 'actions',
+])
+const CLIENT_WALK_TOKENS: ReadonlySet<string> = new Set([
+  'front', 'frontend', 'frontends', 'ui', 'web', 'webapp', 'website', 'client', 'clients', 'mobile', 'doc', 'docs',
+  'storybook', 'stories', 'test', 'tests', 'e2e',
+])
+/** Name tokens: split on non-alphanumerics and camelCase boundaries (`twenty-server`, `appServer` -> `server`). */
+const walkTokensOf = (name: string): string[] =>
+  name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+/** Walk tier: 0 = server/backend/data-access, 1 = neutral, 2 = frontend/docs/test. A server token always wins. */
+export function repoWalkPriority(name: string): 0 | 1 | 2 {
+  const tokens = walkTokensOf(name)
+  if (tokens.some(t => SERVER_WALK_TOKENS.has(t))) return 0
+  return tokens.some(t => CLIENT_WALK_TOKENS.has(t)) ? 2 : 1
+}
+/**
+ * Deterministic server-first sibling order: under a tight `maxFiles` budget a monorepo's backend
+ * (`packages/app-server`) is indexed before its frontend (`packages/app-front`); ties stay code-unit lexicographic.
+ */
+export function orderRepoWalkEntries(names: readonly string[]): string[] {
+  return names
+    .map(name => ({ name, tier: repoWalkPriority(name) }))
+    .sort((a, b) => a.tier - b.tier || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .map(e => e.name)
+}
+
 /** Bounded, symlink-free, secret-free repo-root source walk shared by every adapter (one read per file). */
 export function buildRepoSourceIndex(repoRoot: string, budgets: DataAccessObligationScanBudgets): RepoSourceIndex {
   let root: string
@@ -381,7 +410,7 @@ export function buildRepoSourceIndex(repoRoot: string, budgets: DataAccessObliga
   const visit = (abs: string, rel: string, depth: number): void => {
     if (truncated) return
     let names: string[]
-    try { names = readdirSync(abs).sort() } catch { return }
+    try { names = orderRepoWalkEntries(readdirSync(abs)) } catch { return }
     for (const name of names) {
       if (files.length >= budgets.maxFiles || bytesRead >= budgets.maxTotalBytes) { truncated = true; return }
       if (name.startsWith('.') && name !== '.') continue

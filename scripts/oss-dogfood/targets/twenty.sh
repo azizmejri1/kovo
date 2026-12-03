@@ -29,7 +29,7 @@ TARGET_DEFAULT_REF="twenty/v2.66.2"
 TARGET_PORT="3000"
 TARGET_APP_SERVICE="server"
 TARGET_TENANCY_MODEL="workspace (Workspace A / Workspace B), multi-workspace mode"
-TARGET_SEED_STRATEGY="app /metadata GraphQL signUp + signUpInNewWorkspace + getAuthTokensFromLoginToken + activateWorkspace; private company via REST (/graphql fallback)"
+TARGET_SEED_STRATEGY="app /metadata GraphQL signUp + signUpInNewWorkspace + getAuthTokensFromLoginToken + activateWorkspace; private company via REST (/graphql fallback); org_a_member via signUpInWorkspace + workspace invite hash (default Member role)"
 TARGET_IMAGE="twentycrm/twenty"
 TARGET_REDIS_IMAGE="redis:7.4.12-alpine"
 
@@ -136,9 +136,11 @@ _tw_gql() {
   rm -f "$hdr"
 }
 
-# _tw_seed_tenant <handle> <org-label> <seed-object 0|1>
+# _tw_seed_tenant <handle> <org-label> <seed-object 0|1> [capture-invite 0|1]: sets _TW_LAST_WORKSPACE_ID; with
+# capture-invite=1 it also reads the workspace's own public invite hash (owner-only GraphQL, SQL fallback) into
+# _TW_ORG_A_INVITE_HASH (kept in memory, never printed) so org_a_member can join through the app's invite flow.
 _tw_seed_tenant() {
-  local handle="$1" org="$2" want_object="$3" email resp canary object_created=false code hdr="$OSS_PERSONA_DIR/.hdr"
+  local handle="$1" org="$2" want_object="$3" capture_invite="${4:-0}" email resp canary object_created=false code ws_id hdr="$OSS_PERSONA_DIR/.hdr"
   email="${handle}-$(oss_rand_hex 4)@${org}.example.com"
   canary="kovo-canary-${handle}-$(oss_rand_hex 6)"
   local OSS_EMAIL="$email" OSS_PW OSS_AGNOSTIC OSS_LOGIN OSS_ORIGIN OSS_ACCESS
@@ -154,8 +156,10 @@ _tw_seed_tenant() {
   OSS_LOGIN="$(jq -r '.data.signUpInNewWorkspace.loginToken.token // empty' <<<"$resp" 2>/dev/null || true)"
   OSS_ORIGIN="$(jq -r '.data.signUpInNewWorkspace.workspace.workspaceUrls.subdomainUrl // empty' <<<"$resp" 2>/dev/null || true)"
   [[ -n "$OSS_LOGIN" ]] || { oss_say "twenty: $handle signUpInNewWorkspace failed: $(jq -r '.errors[0].message // "no login token"' <<<"$resp" 2>/dev/null | cut -c1-160)"; return 1; }
+  ws_id="$(jq -r '.data.signUpInNewWorkspace.workspace.id // empty' <<<"$resp" 2>/dev/null || true)"
   [[ -n "$OSS_ORIGIN" ]] || OSS_ORIGIN="$OSS_TARGET_ORIGIN"
   export OSS_LOGIN OSS_ORIGIN
+  _TW_LAST_WORKSPACE_ID="$ws_id"
   resp="$(_tw_gql metadata 'mutation Tokens($loginToken: String!, $origin: String!) { getAuthTokensFromLoginToken(loginToken: $loginToken, origin: $origin) { tokens { accessOrWorkspaceAgnosticToken { token } } } }' \
     '{loginToken: env.OSS_LOGIN, origin: env.OSS_ORIGIN}')"
   OSS_ACCESS="$(jq -r '.data.getAuthTokensFromLoginToken.tokens.accessOrWorkspaceAgnosticToken.token // empty' <<<"$resp" 2>/dev/null || true)"
@@ -164,6 +168,17 @@ _tw_seed_tenant() {
     '{data: {displayName: env.OSS_ORG_NAME}}' OSS_ACCESS)"
   jq -e '.data.activateWorkspace.id' >/dev/null 2>&1 <<<"$resp" \
     || oss_say "twenty: $handle activateWorkspace: $(jq -r '.errors[0].message // "no id"' <<<"$resp" 2>/dev/null | cut -c1-160) (continuing)"
+  if [[ "$capture_invite" == 1 ]]; then
+    _TW_ORG_A_INVITE_HASH=""
+    resp="$(_tw_gql metadata 'query Ws { currentWorkspace { id inviteHash isPublicInviteLinkEnabled } }' '{}' OSS_ACCESS)"
+    if [[ "$(jq -r '.data.currentWorkspace.isPublicInviteLinkEnabled // true' <<<"$resp" 2>/dev/null || true)" != false ]]; then
+      _TW_ORG_A_INVITE_HASH="$(jq -r '.data.currentWorkspace.inviteHash // empty' <<<"$resp" 2>/dev/null || true)"
+    fi
+    if [[ -z "$_TW_ORG_A_INVITE_HASH" && "$ws_id" =~ ^[0-9a-f-]{36}$ ]]; then
+      _TW_ORG_A_INVITE_HASH="$(oss_psql db postgres default "SELECT \"inviteHash\" FROM core.workspace WHERE id = '${ws_id}' AND \"isPublicInviteLinkEnabled\";" 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    [[ -n "$_TW_ORG_A_INVITE_HASH" ]] || oss_say "twenty: $handle workspace invite link unavailable; org_a_member will be skipped"
+  fi
   if [[ "$want_object" == 1 ]]; then
     # Private seed object: a company record inside Workspace A (REST first, GraphQL fallback).
     ( umask 077; printf 'Authorization: Bearer %s\n' "$OSS_ACCESS" > "$hdr" )
@@ -187,8 +202,53 @@ _tw_seed_tenant() {
   unset OSS_EMAIL OSS_PW OSS_AGNOSTIC OSS_LOGIN OSS_ORIGIN OSS_ACCESS OSS_ORG_NAME OSS_CO
 }
 
+# _tw_seed_member <handle> <org-label> <workspace-id>: a plain (non-admin) workspace member of <workspace-id>, joined
+# through the app's own signUpInWorkspace + public invite hash flow, so it lands on the workspace's default
+# Member role. The returned token is only accepted once currentWorkspace confirms it is scoped to that workspace.
+_tw_seed_member() {
+  local handle="$1" org="$2" ws_id="$3" email resp joined_ws
+  [[ "$ws_id" =~ ^[0-9a-f-]{36}$ && -n "${_TW_ORG_A_INVITE_HASH-}" ]] || { oss_say "twenty: $handle has no Org A workspace invite"; return 1; }
+  email="${handle}-$(oss_rand_hex 4)@${org}.example.com"
+  local OSS_EMAIL="$email" OSS_PW OSS_LOGIN OSS_ORIGIN OSS_ACCESS OSS_WS_ID="$ws_id" OSS_INVITE_HASH="$_TW_ORG_A_INVITE_HASH"
+  OSS_PW="Kv1!$(oss_rand_hex 12)Zq"
+  export OSS_EMAIL OSS_PW OSS_WS_ID OSS_INVITE_HASH
+  resp="$(_tw_gql metadata 'mutation Join($email: String!, $password: String!, $workspaceId: UUID, $workspaceInviteHash: String) { signUpInWorkspace(email: $email, password: $password, workspaceId: $workspaceId, workspaceInviteHash: $workspaceInviteHash) { loginToken { token } workspace { id workspaceUrls { subdomainUrl } } } }' \
+    '{email: env.OSS_EMAIL, password: env.OSS_PW, workspaceId: env.OSS_WS_ID, workspaceInviteHash: env.OSS_INVITE_HASH}')"
+  OSS_LOGIN="$(jq -r '.data.signUpInWorkspace.loginToken.token // empty' <<<"$resp" 2>/dev/null || true)"
+  OSS_ORIGIN="$(jq -r '.data.signUpInWorkspace.workspace.workspaceUrls.subdomainUrl // empty' <<<"$resp" 2>/dev/null || true)"
+  joined_ws="$(jq -r '.data.signUpInWorkspace.workspace.id // empty' <<<"$resp" 2>/dev/null || true)"
+  [[ -n "$OSS_LOGIN" && "$joined_ws" == "$ws_id" ]] || { oss_say "twenty: $handle signUpInWorkspace failed: $(jq -r '.errors[0].message // "not joined to Org A"' <<<"$resp" 2>/dev/null | cut -c1-160)"; unset OSS_EMAIL OSS_PW OSS_WS_ID OSS_INVITE_HASH; return 1; }
+  [[ -n "$OSS_ORIGIN" ]] || OSS_ORIGIN="$OSS_TARGET_ORIGIN"
+  export OSS_LOGIN OSS_ORIGIN
+  resp="$(_tw_gql metadata 'mutation Tokens($loginToken: String!, $origin: String!) { getAuthTokensFromLoginToken(loginToken: $loginToken, origin: $origin) { tokens { accessOrWorkspaceAgnosticToken { token } } } }' \
+    '{loginToken: env.OSS_LOGIN, origin: env.OSS_ORIGIN}')"
+  OSS_ACCESS="$(jq -r '.data.getAuthTokensFromLoginToken.tokens.accessOrWorkspaceAgnosticToken.token // empty' <<<"$resp" 2>/dev/null || true)"
+  [[ -n "$OSS_ACCESS" ]] || { oss_say "twenty: $handle getAuthTokensFromLoginToken failed: $(jq -r '.errors[0].message // "no access token"' <<<"$resp" 2>/dev/null | cut -c1-160)"; unset OSS_EMAIL OSS_PW OSS_WS_ID OSS_INVITE_HASH OSS_LOGIN OSS_ORIGIN; return 1; }
+  resp="$(_tw_gql metadata 'query Ws { currentWorkspace { id } }' '{}' OSS_ACCESS)"
+  [[ "$(jq -r '.data.currentWorkspace.id // empty' <<<"$resp" 2>/dev/null || true)" == "$ws_id" ]] \
+    || { oss_say "twenty: $handle session is not scoped to the Org A workspace"; unset OSS_EMAIL OSS_PW OSS_WS_ID OSS_INVITE_HASH OSS_LOGIN OSS_ORIGIN OSS_ACCESS; return 1; }
+  OSS_PERSONA_SECRET="$OSS_ACCESS" oss_write_persona "$handle" bearer "$org" "$handle ($org workspace member)" "" member || return 1
+  oss_seed_meta "$handle" "$(jq -cn --arg org "$org" \
+    '{org: $org, role: "workspace member (default role)", seed_object: null, signed_in_via: "graphql-login-token", joined_via: "public-invite-hash", token_ttl: "6h"}')"
+  unset OSS_EMAIL OSS_PW OSS_WS_ID OSS_INVITE_HASH OSS_LOGIN OSS_ORIGIN OSS_ACCESS
+}
+
 seed_two_org_personas() {
   _tw_seed_tenant user-a org-a 1 || return 1
   _tw_seed_tenant user-b org-b 0 || return 1
   oss_seed_meta method '"app-graphql-signup+login-token"'
+}
+
+# seed_four_personas: org_a_owner + org_a_member (non-admin member of Workspace A via the app's invite-hash join) +
+# org_b_owner; anon needs no credential. Owners are required; a failed member join is reported (the driver then
+# records `member_persona_missing`) without failing the cross-tenant pair.
+seed_four_personas() {
+  local org_a_ws
+  _TW_LAST_WORKSPACE_ID=""; _TW_ORG_A_INVITE_HASH=""
+  _tw_seed_tenant org_a_owner org-a 1 1 || return 1
+  org_a_ws="$_TW_LAST_WORKSPACE_ID"
+  _tw_seed_tenant org_b_owner org-b 0 || return 1
+  _tw_seed_member org_a_member org-a "$org_a_ws" || oss_say "twenty: org_a_member not seeded (intra-tenant checks degraded)"
+  _TW_ORG_A_INVITE_HASH=""
+  oss_seed_meta method '"app-graphql-signup+login-token+invite-hash-join"'
 }
