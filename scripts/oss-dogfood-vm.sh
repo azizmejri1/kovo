@@ -370,6 +370,7 @@ OSS dogfood plan (redacted):
   vm:               -enable-kvm -m $OSS_RAM_MB -smp $OSS_CPUS, overlay ${OSS_DISK_GB}G
   docker-ready base: $base_desc
   out dir:          $OSS_OUT_DIR (created 0700 at run time; scorecard.json 0600; outside any git working tree)
+  vm workdir:       $(vm_tmp_root)/kovo-oss-dogfood.XXXXXXXX (mktemp 0700 at run time; honours \$TMPDIR)
 Isolation invariants:
   - golden base: read-only (0444), SHA256-verified, shared with release-smoke-vm.sh; every run writes ONLY to a
     disposable CoW overlay (qemu-img create -f qcow2 -F qcow2 -b <0444 base>) in an ephemeral mktemp workdir.
@@ -532,9 +533,23 @@ EOF
   make_seed_iso "$seed_dir" "$WORKDIR/seed.iso"
 }
 
-boot_vm() {
-  WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-oss-dogfood.XXXXXXXX")"
+# Ephemeral workdir root. Honours $TMPDIR (e.g. ~/.cache/kovo/vm-tmp) so multi-GiB qcow2 overlays
+# never land in a RAM-backed /tmp tmpfs during multi-VM runs.
+vm_tmp_root() {
+  printf '%s' "${TMPDIR:-/tmp}"
+}
+
+# Creates the 0700 mktemp workdir under vm_tmp_root, creating the root (0700) first if it is missing.
+make_vm_workdir() {
+  local root
+  root="$(vm_tmp_root)"
+  (umask 077 && mkdir -p -- "$root")
+  WORKDIR="$(mktemp -d "$root/kovo-oss-dogfood.XXXXXXXX")"
   chmod 700 -- "$WORKDIR"
+}
+
+boot_vm() {
+  make_vm_workdir
   log "workdir: $WORKDIR"
   ssh-keygen -q -t ed25519 -N '' -C "kovo-oss-dogfood-ephemeral" -f "$WORKDIR/id_ed25519" >/dev/null
   build_seed_iso

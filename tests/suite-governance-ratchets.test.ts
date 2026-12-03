@@ -42,13 +42,7 @@ import {
   isGateRepairSubject,
 } from '../scripts/check-verdict-flip.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
-import {
-  brokerExternalApexRpsCap,
-  brokerPerOriginConcurrencyCap,
-  brokerPerOriginRpsCap,
-  externalApexBucketKey,
-  RequestBroker,
-} from '../src/server/boundary/transport/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   constantTimeStringEqual,
@@ -1285,11 +1279,16 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
   // ---------------------------------------------------------------------------
 
   test('R3-10b.3: broker.ts delegates directly to target-load-policy and enforces unified apex/IP aggregate buckets + disposal', async () => {
-    // Zero legacy wrapper indirection: exported compat aliases point directly to target-load-policy resolvers.
-    assert.strictEqual(externalApexBucketKey, resolveExternalApexBucketKey)
-    assert.strictEqual(brokerExternalApexRpsCap, resolveExternalApexRpsCap)
-    assert.strictEqual(brokerPerOriginConcurrencyCap, resolveBrokerPerOriginConcurrencyCap)
-    assert.strictEqual(brokerPerOriginRpsCap, resolveBrokerPerOriginRpsCap)
+    // DD-02 retired: broker.ts no longer re-exports test-only cap/bucket aliases; callers import the
+    // target-load-policy resolvers directly (single authoritative path).
+    const brokerModule = await import('../src/server/boundary/transport/broker.ts')
+    for (const legacy of ['externalApexBucketKey', 'brokerExternalApexRpsCap', 'brokerPerOriginConcurrencyCap', 'brokerPerOriginRpsCap']) {
+      assert.equal(legacy in brokerModule, false, `broker.ts must not re-export legacy alias ${legacy}`)
+    }
+    assert.equal(typeof resolveExternalApexBucketKey, 'function')
+    assert.equal(typeof resolveExternalApexRpsCap, 'function')
+    assert.equal(typeof resolveBrokerPerOriginConcurrencyCap, 'function')
+    assert.equal(typeof resolveBrokerPerOriginRpsCap, 'function')
 
     let fakeNow = 1_700_000_000_000
     const origins = ['https://a.site-one.test', 'https://b.site-one.test', 'https://c.site-two.test']

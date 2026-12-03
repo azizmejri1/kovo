@@ -3,17 +3,19 @@ import test from 'node:test'
 import { defaultMaxRpsPerOrigin, maxRpsPerOriginCeiling } from '../src/domain.ts'
 import {
   BrokerCircuitOpen,
-  brokerExternalApexRpsCap,
-  brokerPerOriginConcurrencyCap,
-  brokerPerOriginRpsCap,
   EXTERNAL_APEX_MAX_RPS_CAP,
   EXTERNAL_ORIGIN_MAX_IN_FLIGHT,
   EXTERNAL_ORIGIN_MAX_RPS_CAP,
-  externalApexBucketKey,
   LOOPBACK_ORIGIN_MAX_RPS_CAP,
   RequestBroker,
 } from '../src/server/boundary/transport/broker.ts'
 import type { Grant, Transport } from '../src/server/boundary/transport/broker.ts'
+import {
+  resolveBrokerPerOriginConcurrencyCap,
+  resolveBrokerPerOriginRpsCap,
+  resolveExternalApexBucketKey,
+  resolveExternalApexRpsCap,
+} from '../src/server/target-load-policy.ts'
 
 async function withEnv<T>(patch: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
   const prev = new Map<string, string | undefined>()
@@ -51,9 +53,9 @@ test('default RPS and external concurrency constants are raised safely while kee
   assert.equal(EXTERNAL_ORIGIN_MAX_RPS_CAP, 20)
   assert.equal(LOOPBACK_ORIGIN_MAX_RPS_CAP, 100)
   assert.equal(EXTERNAL_APEX_MAX_RPS_CAP, 45)
-  assert.equal(brokerPerOriginConcurrencyCap('https://api.example.test'), 4)
-  assert.equal(brokerPerOriginRpsCap('https://api.example.test', 50), 20)
-  assert.equal(brokerPerOriginRpsCap('http://127.0.0.1:8080', 50), 50)
+  assert.equal(resolveBrokerPerOriginConcurrencyCap('https://api.example.test'), 4)
+  assert.equal(resolveBrokerPerOriginRpsCap('https://api.example.test', 50), 20)
+  assert.equal(resolveBrokerPerOriginRpsCap('http://127.0.0.1:8080', 50), 50)
 
   // Verify external origin allows 4 concurrent in-flight requests (and strictly caps at 4).
   let active = 0
@@ -268,19 +270,19 @@ test('Cloudflare/origin-down 520-526 responses across distinct path templates op
 
 test('shared-apex rate limiter caps aggregate RPS across subdomains, bypasses loopback/local-lab, keeps per-origin caps independent, and cleans up on disposeRun', async () => {
   // Helper unit invariants
-  assert.equal(brokerExternalApexRpsCap({}), 45)
-  assert.equal(brokerExternalApexRpsCap({ KOVO_EXTERNAL_APEX_MAX_RPS: '30' }), 30)
-  assert.equal(brokerExternalApexRpsCap({ KOVO_EXTERNAL_APEX_MAX_RPS: '9999' }), 200)
-  assert.equal(brokerExternalApexRpsCap({ KOVO_EXTERNAL_APEX_MAX_RPS: '0' }), 45)
-  assert.equal(brokerExternalApexRpsCap({ KOVO_EXTERNAL_APEX_MAX_RPS: 'invalid' }), 45)
+  assert.equal(resolveExternalApexRpsCap({}), 45)
+  assert.equal(resolveExternalApexRpsCap({ KOVO_EXTERNAL_APEX_MAX_RPS: '30' }), 30)
+  assert.equal(resolveExternalApexRpsCap({ KOVO_EXTERNAL_APEX_MAX_RPS: '9999' }), 200)
+  assert.equal(resolveExternalApexRpsCap({ KOVO_EXTERNAL_APEX_MAX_RPS: '0' }), 45)
+  assert.equal(resolveExternalApexRpsCap({ KOVO_EXTERNAL_APEX_MAX_RPS: 'invalid' }), 45)
 
-  assert.equal(externalApexBucketKey('https://a.example.test'), 'example.test')
-  assert.equal(externalApexBucketKey('https://api.sub.acme.co.uk'), 'acme.co.uk')
-  assert.equal(externalApexBucketKey('https://a.example.test', true), null)
-  assert.equal(externalApexBucketKey('http://127.0.0.1:8080'), null)
-  assert.equal(externalApexBucketKey('http://localhost:3000'), null)
-  assert.equal(externalApexBucketKey('http://10.0.0.5:8080'), null)
-  assert.equal(externalApexBucketKey('https://svc.lab.local'), null)
+  assert.equal(resolveExternalApexBucketKey('https://a.example.test'), 'example.test')
+  assert.equal(resolveExternalApexBucketKey('https://api.sub.acme.co.uk'), 'acme.co.uk')
+  assert.equal(resolveExternalApexBucketKey('https://a.example.test', true), null)
+  assert.equal(resolveExternalApexBucketKey('http://127.0.0.1:8080'), null)
+  assert.equal(resolveExternalApexBucketKey('http://localhost:3000'), null)
+  assert.equal(resolveExternalApexBucketKey('http://10.0.0.5:8080'), null)
+  assert.equal(resolveExternalApexBucketKey('https://svc.lab.local'), null)
 
   // 4. Per-origin cap remains enforced independently when below the apex ceiling (45 req/s).
   // It runs concurrently with parts 1+3 (its pacing window overlaps theirs), so the apex ceiling

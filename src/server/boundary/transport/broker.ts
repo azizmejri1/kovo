@@ -2066,10 +2066,6 @@ export {
   isLoopbackOrigin,
   LOOPBACK_ORIGIN_MAX_IN_FLIGHT,
   LOOPBACK_ORIGIN_MAX_RPS_CAP,
-  resolveBrokerPerOriginConcurrencyCap as brokerPerOriginConcurrencyCap,
-  resolveBrokerPerOriginRpsCap as brokerPerOriginRpsCap,
-  resolveExternalApexBucketKey as externalApexBucketKey,
-  resolveExternalApexRpsCap as brokerExternalApexRpsCap,
 }
 
 function resolveGrantMaxRps(grant: Grant, fallback: number): number {

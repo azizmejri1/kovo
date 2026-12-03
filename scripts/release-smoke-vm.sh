@@ -365,7 +365,7 @@ Steps:
      in a keyless build VM (docker.io, docker-compose-v2, curl, jq only; scrub authorized_keys, SSH host keys,
      /var/lib/cloud/instances, /etc/machine-id; clean poweroff; flatten; chmod 444; atomic mv). ZERO API keys,
      Docker images, /data, SSH keys.
-  3. mktemp workdir; qemu-img create -f qcow2 -F qcow2 -b <$boot_desc> overlay.qcow2 $VM_DISK_SIZE (disposable CoW).
+  3. mktemp workdir under $(vm_tmp_root) (honours \$TMPDIR); qemu-img create -f qcow2 -F qcow2 -b <$boot_desc> overlay.qcow2 $VM_DISK_SIZE (disposable CoW).
   4. Generate ephemeral Ed25519 SSH keypair + $seed_desc.
   5. Boot qemu-system-x86_64 -enable-kvm -m $VM_MEMORY_MB -smp $VM_CPUS with hostfwd 127.0.0.1:<free port> -> :22.
   6. trap cleanup EXIT/INT/TERM: SIGTERM -> SIGKILL QEMU, rm -rf workdir (overlay, seed ISO, SSH key) + any bake workdir.
@@ -731,9 +731,23 @@ vm_ssh() {
   ssh "${SSH_OPTS[@]}" "$VM_USER@127.0.0.1" "$@"
 }
 
-boot_vm() {
-  WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-release-vm.XXXXXXXX")"
+# Ephemeral workdir root. Honours $TMPDIR (e.g. ~/.cache/kovo/vm-tmp) so multi-GiB qcow2 overlays
+# never land in a RAM-backed /tmp tmpfs during multi-VM runs.
+vm_tmp_root() {
+  printf '%s' "${TMPDIR:-/tmp}"
+}
+
+# Creates the 0700 mktemp workdir under vm_tmp_root, creating the root (0700) first if it is missing.
+make_vm_workdir() {
+  local root
+  root="$(vm_tmp_root)"
+  (umask 077 && mkdir -p -- "$root")
+  WORKDIR="$(mktemp -d "$root/kovo-release-vm.XXXXXXXX")"
   chmod 700 -- "$WORKDIR"
+}
+
+boot_vm() {
+  make_vm_workdir
   log "workdir: $WORKDIR"
   ssh-keygen -q -t ed25519 -N '' -C "kovo-release-smoke-ephemeral" -f "$WORKDIR/id_ed25519" >/dev/null
   build_seed_iso

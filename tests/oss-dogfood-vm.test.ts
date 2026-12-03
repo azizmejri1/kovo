@@ -322,6 +322,43 @@ test('cleanup() writes a harness_error scorecard when the run fails before the V
   assert.equal(card.teardown.vm, 'destroyed')
 })
 
+const RELEASE_SMOKE_SCRIPT_PATH = join(ROOT, 'scripts', 'release-smoke-vm.sh')
+
+test('VM workdirs honour ${TMPDIR:-/tmp} (creating a missing TMPDIR 0700) so qcow2 overlays stay off RAM tmpfs', () => {
+  for (const [script, prefix] of [[SCRIPT_PATH, 'kovo-oss-dogfood.'], [RELEASE_SMOKE_SCRIPT_PATH, 'kovo-release-vm.']] as const) {
+    const home = tempDir()
+    // A not-yet-existing TMPDIR, as with a fresh `TMPDIR="$HOME/.cache/kovo/vm-tmp"`.
+    const vmTmp = join(home, '.cache', 'kovo', 'vm-tmp')
+    const res = spawnSync('bash', ['-c', 'set -euo pipefail; source "$1"; make_vm_workdir; printf "%s" "$WORKDIR"', 'harness', script], {
+      cwd: ROOT, encoding: 'utf8', timeout: 30_000, env: hermeticEnv(home, { TMPDIR: vmTmp }),
+    })
+    assert.equal(res.status, 0, res.stderr)
+    const workdir = res.stdout
+    assert.ok(workdir.startsWith(`${vmTmp}/${prefix}`), `${script}: workdir ${workdir} must live under TMPDIR`)
+    assert.equal(statSync(workdir).mode & 0o777, 0o700)
+    assert.equal(statSync(vmTmp).mode & 0o777, 0o700, 'a missing TMPDIR root is created owner-only')
+    // Unset/empty TMPDIR falls back to /tmp (resolved only; nothing is created).
+    const fallback = spawnSync('bash', ['-c', 'source "$1"; vm_tmp_root', 'harness', script], {
+      cwd: ROOT, encoding: 'utf8', timeout: 30_000, env: hermeticEnv(home, { TMPDIR: '' }),
+    })
+    assert.equal(fallback.status, 0, fallback.stderr)
+    assert.equal(fallback.stdout, '/tmp')
+    // Static guard: no hardcoded /tmp mktemp workdir anywhere in the runner, and boot_vm uses the helper.
+    const source = readFileSync(script, 'utf8')
+    assert.doesNotMatch(source, /mktemp\s+(?:-\w+\s+)*["']?\/tmp\//, `${script} must not hardcode a /tmp mktemp workdir`)
+    assert.match(fnBody(source, 'boot_vm'), /^\s*make_vm_workdir$/m)
+  }
+})
+
+test('--dry-run plans the workdir under $TMPDIR without creating it', () => {
+  const home = tempDir()
+  const vmTmp = join(home, 'vm-tmp')
+  const res = runScript(['--dry-run', '--target', 'twenty'], { TMPDIR: vmTmp }, home)
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(res.stdout.includes(`vm workdir:       ${vmTmp}/kovo-oss-dogfood.XXXXXXXX (mktemp 0700 at run time; honours $TMPDIR)`))
+  assert.equal(existsSync(vmTmp), false, 'dry-run must not create TMPDIR')
+})
+
 test('the in-VM driver strips .git, scopes Kovo to the VM-local origin, and gates the durable-transcript invariant', () => {
   for (const target of TARGETS) {
     const home = tempDir()
