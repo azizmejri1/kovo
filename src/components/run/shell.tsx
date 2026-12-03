@@ -21,7 +21,7 @@ import { FallbackInspector, PaneLayoutProvider } from './pane.tsx'
 import { PaletteProvider, usePalette } from './palette.tsx'
 import { PanelErrorBoundary } from './panel-error-boundary.tsx'
 import { Rail, RailFallback } from './rail.tsx'
-import { useTheme } from './theme.ts'
+import { useTheme, withoutTransitions } from './theme.ts'
 import { ToastProvider, useToast } from './toast.tsx'
 import { cn, runBtn, runIconBtn } from './tw.ts'
 import { isTerminalRunStatus } from '../../shared/run-status.ts'
@@ -255,12 +255,17 @@ function Workspace() {
   const paneRef = useRef<HTMLElement>(null)
   const hideBoardBeforeApproval = isBoardHiddenBeforeApproval(detail.run.phase)
   useLayoutEffect(() => {
-    const saved = Number(storeGet(PANE_KEY))
-    if (saved >= PANE_MIN && saved <= PANE_MAX_CEILING) setPaneW(saved)
-    const pin = storeGet(PANE_PIN_KEY)
-    if (pin === '1' || pin === '0') setPinnedPref(pin === '1')
     const sync = () => setViewportW(window.innerWidth)
-    sync()
+    // SSR renders a 1440px viewport with no saved prefs; snapping to the real ones (e.g. docked ->
+    // overlay pane at 1280px) is a hydration correction, not a user action, so it must not fade or
+    // slide the pane on load (A-137). Updates set here commit synchronously inside the flip.
+    withoutTransitions(() => {
+      const saved = Number(storeGet(PANE_KEY))
+      if (saved >= PANE_MIN && saved <= PANE_MAX_CEILING) setPaneW(saved)
+      const pin = storeGet(PANE_PIN_KEY)
+      if (pin === '1' || pin === '0') setPinnedPref(pin === '1')
+      sync()
+    })
     window.addEventListener('resize', sync)
     return () => window.removeEventListener('resize', sync)
   }, [])

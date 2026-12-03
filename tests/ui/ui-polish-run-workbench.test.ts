@@ -427,6 +427,13 @@ async function geometryOffenders(page: Page, narrow: boolean): Promise<string[]>
   }, narrow)
 }
 
+// Init script: record (event, property/animation, element) for every CSS transition/animation start.
+const MOTION_RECORDER = `globalThis.__kovoMotionLog = [];
+for (const ev of ['transitionrun', 'animationstart']) document.addEventListener(ev, e => {
+  const t = e.target, cls = String((t.getAttribute && t.getAttribute('class')) || '').slice(0, 60)
+  globalThis.__kovoMotionLog.push({ ev, p: e.propertyName || e.animationName, el: (t.tagName || '').toLowerCase() + (cls ? '.' + cls : '') })
+}, true)`
+
 async function settle(page: Page): Promise<void> {
   await page.evaluate(async () => {
     try { await document.fonts?.ready } catch { /* offline */ }
@@ -491,7 +498,7 @@ describe('Run workbench rendered geometry (Playwright)', () => {
     await kovo?.stop().catch(() => undefined)
   })
 
-  async function open(combo: Combo, path: string): Promise<{ page: Page; ctx: BrowserContext }> {
+  async function open(combo: Combo, path: string, opts: { recordMotion?: boolean } = {}): Promise<{ page: Page; ctx: BrowserContext }> {
     const ctx = await browser!.newContext({
       viewport: { width: combo.width, height: combo.height },
       colorScheme: combo.theme,
@@ -501,6 +508,9 @@ describe('Run workbench rendered geometry (Playwright)', () => {
     // tsx/esbuild keep-names wraps named inner functions in `__name(...)`; give serialized evaluate bodies a no-op.
     await ctx.addInitScript({ content: 'globalThis.__name = globalThis.__name || (f => f)' })
     await ctx.addInitScript((theme: string) => { try { localStorage.setItem('kovo-appearance', theme) } catch { /* noop */ } }, combo.theme)
+    // Log every transition/animation that starts from first paint, so a load-time state flip fails
+    // deterministically instead of only when CI samples it mid-flight (A-137).
+    if (opts.recordMotion) await ctx.addInitScript({ content: MOTION_RECORDER })
     const page = await ctx.newPage()
     page.setDefaultTimeout(20_000 * CI_MULT)
     page.on('pageerror', err => { pageErrors.push(`${path}: ${err instanceof Error ? err.message : String(err)}`) })
@@ -726,17 +736,26 @@ describe('Run workbench rendered geometry (Playwright)', () => {
     }
   })
 
+  // Root cause of the CI flake: SSR rendered defaults (1440px viewport → docked pane; List mode) that
+  // hydration then corrected, and the correction ran 150–200ms colour/opacity transitions. Corrections
+  // must snap, so no transition/animation may even start during an interaction-free load.
   it('reduced motion: no running non-zero-duration CSS animation after load; graph settles at once (A-137)', { timeout: 60_000 * CI_MULT }, async t => {
     if (skip || !seeded) { t.skip(skip ?? 'not seeded'); return }
     const reduced = COMBOS.find(c => c.reduced)!
     for (const path of [`/runs/${seeded.runId}?view=overview`, `/runs/${seeded.runId}?view=workflow&mode=graph`]) {
-      const { page, ctx } = await open(reduced, path)
+      const { page, ctx } = await open(reduced, path, { recordMotion: true })
       try {
         const moving = await page.evaluate(() => document.getAnimations()
           .filter(a => a.playState === 'running')
-          .map(a => ({ d: Number(a.effect?.getComputedTiming().duration ?? 0), k: a.constructor.name }))
+          .map(a => {
+            const el = (a.effect as KeyframeEffect | null)?.target
+            const name = (a as CSSAnimation).animationName ?? (a as CSSTransition).transitionProperty ?? ''
+            return { d: Number(a.effect?.getComputedTiming().duration ?? 0), k: a.constructor.name, name, el: el ? el.tagName.toLowerCase() : '' }
+          })
           .filter(a => a.d > 0))
         assert.deepEqual(moving, [], `${path}: nothing moves under prefers-reduced-motion`)
+        const started = await page.evaluate(() => (globalThis as { __kovoMotionLog?: unknown[] }).__kovoMotionLog ?? [])
+        assert.deepEqual(started, [], `${path}: no transition/animation starts during load (hydration corrections must snap)`)
       } finally {
         await ctx.close()
       }

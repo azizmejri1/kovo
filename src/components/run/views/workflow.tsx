@@ -4,6 +4,7 @@
 // a pinned "Needs attention" lane (failed workers grouped by signature, approvals,
 // stalled workers), "Active now" capped at 6 rows, then grouped worker rows (each
 // worker listed once). Inspectors: worker, stack, queued steps, step, graph digest.
+import { useRouterState } from '@tanstack/react-router'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 import { isTerminalRunStatus } from '../../../shared/run-status.ts'
@@ -63,7 +64,10 @@ export function WorkflowView() {
   const L = useWorkflowLayout()
   const runId = detail.run.id
   const terminal = isTerminalRunStatus(detail.activity?.lifecycle ?? detail.run.status) || detail.run.phase === 'complete'
-  const [mode, setModeState] = useViewState<Mode>('wf.mode', 'list')
+  // Seed from the router location (SSR sees it too) so a `?mode=graph` deep link server-renders the
+  // graph instead of hydrating List and flipping after mount, which ran the toggle's transitions on load (A-137).
+  const urlMode = useRouterState({ select: s => new URLSearchParams(s.location.searchStr).get('mode') })
+  const [mode, setModeState] = useViewState<Mode>('wf.mode', isWorkflowMode(urlMode) ? urlMode : 'list')
   const [filter, setFilter] = useViewState<Filter>('wf.filter', 'all')
   const [query, setQuery] = useViewState('wf.q', '')
   const [replay, setReplay] = useState(false)

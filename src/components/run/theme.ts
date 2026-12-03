@@ -30,8 +30,11 @@ function syncTheme(mode?: Theme | 'system'): Theme {
  * Run `flip` with every CSS transition suspended for two frames, so a theme
  * change repaints all surfaces at once instead of rippling through dozens of
  * colour transitions with mixed durations (`.no-transitions` lives in app.css).
+ * Also used for post-hydration restores (viewport width, saved pane prefs): a
+ * correction of the server-rendered default is not a user action and must not
+ * animate, even under reduced motion (A-137).
  */
-function withoutTransitions<T>(flip: () => T): T {
+export function withoutTransitions<T>(flip: () => T): T {
   const root = document.documentElement
   root.classList.add('no-transitions')
   try {
