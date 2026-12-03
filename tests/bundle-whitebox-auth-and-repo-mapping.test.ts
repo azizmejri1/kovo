@@ -1803,6 +1803,7 @@ describe('program-graph origin binding, asset triage, and dedup', () => {
     const outputs: Array<Record<string, unknown>> = []
     await runOption7V9Engine({
       runId: 'run-c10a-dedup',
+      leadMarketEnabled: false, // pins the classic investigator flow this scripted turn driver drives
       allowedOrigins: [API],
       routes: [route(API, 'POST', '/api/uploads/:id')],
       principals: [{ id: 'anon', tenantId: 'public', role: 'anonymous', privilegeTier: 'anon', authState: 'active', multiTenant: false }],
@@ -1983,7 +1984,7 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
     assert.deepEqual(formatted, { tool: 'repo_bash', ok: false, exit_code: 124, timed_out: true, truncated: false, error: 'timed_out after 1000ms', stdout: '', stderr: 'deadline' })
   })
 
-  test('4: only LinuxWorkerBackend supports repo_bash; the live seam omits it otherwise; browser discovery is opt-in', () => {
+  test('4: only LinuxWorkerBackend supports repo_bash; the live seam omits it otherwise; browser discovery is default-ON with explicit opt-out', () => {
     const linux = Object.create(LinuxWorkerBackend.prototype) as WorkerBackend
     assert.equal(isRepoBashSupportedBackend(linux), true)
     assert.equal(isRepoBashSupportedBackend(new LocalJqBackend()), false, 'local-jq is replay-only')
@@ -1994,7 +1995,10 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
     const jq = buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: new LocalJqBackend() })
     assert.equal(jq.repoBash, undefined)
     assert.equal(jq.closeRepoBash, undefined)
-    assert.equal(jq.browser, undefined, 'browser discovery stays OFF by default')
+    assert.deepEqual(jq.browser, { allowedOrigins: ['https://app.example.test'], entryUrls: ['https://app.example.test/'] }, 'browser discovery is ON by default')
+    for (const optOut of ['0', 'false', 'off']) {
+      assert.equal(buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: undefined, env: { KOVO_V9_BROWSER_DISCOVERY: optOut } }).browser, undefined, `env opt-out ${optOut}`)
+    }
     assert.equal(buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: linux, repoDir: null }).repoBash, undefined, 'black-box runs get no repo_bash')
     const wired = buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: linux })
     assert.equal(typeof wired.repoBash, 'function')
@@ -2108,7 +2112,7 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
       const records: Option7TurnRecord[] = []
       const seenToolNames: string[][] = []
       const result = await runOption7V9Engine({
-        runId: 'run_v9_repo_bash', routes, principals, repoDir: root, repoBash,
+        runId: 'run_v9_repo_bash', routes, principals, repoDir: root, repoBash, leadMarketEnabled: false,
         transport: async () => ({ status: 200, exchangeId: 'ex_1', bodyText: '{"ok":true}' }),
         verifier: async () => ({ verified: false, reason: 'clean control' }),
         onTurn: record => { records.push(record) },
@@ -2129,7 +2133,7 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
 
       const plain: string[][] = []
       await runOption7V9Engine({
-        runId: 'run_v9_repo_bash_off', routes, principals, repoDir: root,
+        runId: 'run_v9_repo_bash_off', routes, principals, repoDir: root, leadMarketEnabled: false,
         transport: async () => ({ status: 200, exchangeId: 'ex_1', bodyText: '{"ok":true}' }),
         verifier: async () => ({ verified: false, reason: 'clean control' }),
         turnDriver: async req => { plain.push([...req.toolNames]); return [{ tool: 'complete', summary: 'done' }] },

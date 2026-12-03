@@ -112,6 +112,7 @@ test('1c: maybeRunV9Option7Engine threads the LIVE ledger (empty pre-run state s
   const wireCatalog = new WireTemplateCatalog()
   const seen: Option7TurnRequest[] = []
   const ok = await maybeRunV9Option7Engine({
+    leadMarketEnabled: false, matrixSweepEnabled: false, // pins the classic flow so the scripted turn 1 is the first investigator turn
     storage: { event: () => undefined, listEndpoints: () => [], run: () => ({ id: 'run-live-ws', approvedPersonaIds: ['org-a:owner', 'org-b:owner'] }) },
     routes: ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN], personaLedger, wireCatalog, assetConcurrency: 1, maxTurnsPerBranch: 3,
     v9Transport: async () => ({ status: 200, exchangeId: 'ex-1', headers: {}, bodyText: '{}' }),

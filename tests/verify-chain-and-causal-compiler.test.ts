@@ -890,6 +890,7 @@ describe('trace compiler anon sentinel, bucket bindings, and SCA corroboration n
       {
         using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
         await runOption7V9Engine({
+          leadMarketEnabled: false,
           runId: 'run_c15_corroborated_nudge', routes, principals, maxTurnsPerBranch: 12, assetConcurrency: 1,
           codeAuditHypotheses: [lead as unknown as CodeAuditHypothesis],
           transport: async () => ({ status: 200, exchangeId: 'wire_ok', bodyText: '{"ok":true}' }),

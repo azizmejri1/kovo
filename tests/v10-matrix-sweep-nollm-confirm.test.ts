@@ -10,8 +10,8 @@
  *   3. Full `runV10MatrixSweepNoLlm` runs with `profiles: []` (no LLM configured!), persists
  *      confirmed findings with valid `ReplaySpec` + `AgentScriptProofRecord` passing
  *      `storage.assertConfirmationEvidence(...)`, and records `0` findings on the clean twin.
- *   4. Default-OFF guard: `runV10MatrixNoLlmCutover` is a no-op when `KOVO_V10_MATRIX_SWEEP` is
- *      unset/`0`, and `runV10MatrixSweepNoLlm` fails closed when the flag is off.
+ *   4. Opt-out guard (flag is default-ON): `runV10MatrixNoLlmCutover` is a no-op when `KOVO_V10_MATRIX_SWEEP` is
+ *      `0|false|off`, and `runV10MatrixSweepNoLlm` fails closed when the flag is explicitly off.
  *   5. Agentic `runOption7V9Engine` confirms deterministic matrix anomalies directly, removes them
  *      from `remainingLeads`, exposes the extended `toolCounts` keys, and emits aggregate
  *      `matrixSweep` / `leadMarket` / `spendController` counts on `v9.option7.completed`.
@@ -372,18 +372,16 @@ test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Sto
   }
 })
 
-test('default-OFF guard: runV10MatrixSweepNoLlm fails closed and runV10MatrixNoLlmCutover is a no-op when flag is unset/0', async () => {
+test('opt-out guard: runV10MatrixSweepNoLlm fails closed and runV10MatrixNoLlmCutover is a no-op when flag is explicitly 0/false/off', async () => {
   const prev = process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-  delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
+  process.env[KOVO_V10_MATRIX_SWEEP_ENV] = 'off'
   try {
-    await assert.rejects(
-      runV10MatrixSweepNoLlm({} as never, {} as never, {}),
-      /KOVO_V10_MATRIX_SWEEP=1/,
-    )
-    await assert.rejects(
-      runV10MatrixSweepNoLlm({} as never, {} as never, { [KOVO_V10_MATRIX_SWEEP_ENV]: '0' }),
-      /KOVO_V10_MATRIX_SWEEP=1/,
-    )
+    for (const optOut of ['0', 'false', 'off']) {
+      await assert.rejects(
+        runV10MatrixSweepNoLlm({} as never, {} as never, { [KOVO_V10_MATRIX_SWEEP_ENV]: optOut }),
+        /KOVO_V10_MATRIX_SWEEP=1/,
+      )
+    }
     // runV10MatrixNoLlmCutover must return immediately without touching host when flag is off.
     await runV10MatrixNoLlmCutover({} as never, {} as never)
   } finally {

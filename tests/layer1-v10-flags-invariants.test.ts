@@ -1,5 +1,5 @@
 /**
- * Layer 1 invariants for the default-OFF v10 flip candidates (`KOVO_V10_LEAD_MARKET`, `KOVO_V9_BROWSER_DISCOVERY`,
+ * Layer 1 invariants for the (now default-ON, certified) v10 flip flags (`KOVO_V10_LEAD_MARKET`, `KOVO_V9_BROWSER_DISCOVERY`,
  * `KOVO_V10_MATRIX_SWEEP`). Each case guards a failure class caught by `scripts/verify-flip-gates.sh` dogfood runs:
  *
  *   1. Lead-market drain with NO host `shouldStop` hook must still execute leads (an optional-hook `undefined !== null`
@@ -108,7 +108,7 @@ test('live seam: origins quarantined before v9 get no browser entry URL but stay
   assert.equal(none.browser, undefined, 'no browser launch when every approved origin is quarantined')
 
   const off = buildV9LiveRepoBashAndBrowserSeam({ repoDir: null, runId: 'run_layer1_flags_off', browserDiscovery: false, allowedOrigins: [APP], hostBreaker: { breaker, hooks } })
-  assert.equal(off.browser, undefined, 'browser discovery stays default-OFF')
+  assert.equal(off.browser, undefined, 'explicit host opt-out disables browser discovery')
 })
 
 test('Layer 2 org-sim compose forwards the v10 flip-candidate flags into the kovo container', () => {
@@ -118,7 +118,7 @@ test('Layer 2 org-sim compose forwards the v10 flip-candidate flags into the kov
   const nextService = yml.slice(kovoStart + 1).search(/\n {2}[a-z][\w-]*:\n/)
   const kovoBlock = nextService >= 0 ? yml.slice(kovoStart, kovoStart + 1 + nextService) : yml.slice(kovoStart)
   for (const flag of ['KOVO_V10_LEAD_MARKET', 'KOVO_V10_MATRIX_SWEEP', 'KOVO_V9_BROWSER_DISCOVERY']) {
-    assert.ok(kovoBlock.includes(`      ${flag}: \${${flag}:-}\n`), `kovo service environment must forward ${flag} from the host (default empty = OFF)`)
+    assert.ok(kovoBlock.includes(`      ${flag}: \${${flag}:-}\n`), `kovo service environment must forward ${flag} from the host (default empty = ON; 0 opts out)`)
   }
 })
 

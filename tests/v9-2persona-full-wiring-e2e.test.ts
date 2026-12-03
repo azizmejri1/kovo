@@ -374,7 +374,11 @@ async function runTwoPersonaScan(): Promise<ScanHarness> {
   const model = createScriptedModel(org)
   let ran: boolean | null = null, engineError: string | null = null
   try {
-    ran = await maybeRunV9Option7Engine({ ...seam, v9Transport: observingTransport, v9TurnDriver: model.driver }, { id: setup.runId })
+    ran = await maybeRunV9Option7Engine({
+      ...seam, v9Transport: observingTransport, v9TurnDriver: model.driver,
+      // The step-scripted model drives the classic investigator flow; pin the certified default-ON v10 stages off explicitly.
+      leadMarketEnabled: false, matrixSweepEnabled: false,
+    }, { id: setup.runId })
   } catch (err) {
     engineError = err instanceof Error ? err.message : String(err)
   }

@@ -509,6 +509,7 @@ test('all 6 verify_chain preflight reject paths emit structured v9.option7.verif
   const runScenario = async (actions: InvestigatorAction[], rejectReason: string, opts: { forceNoInvariants?: boolean; failCompile?: boolean } = {}) => {
     let idx = 0
     await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: h.run.id,
       routes: [{ routeKey: `${origin} GET /api/items`, origin, method: 'GET', pathTemplate: '/api/items', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true }],
       principals: [
@@ -951,6 +952,7 @@ test('Wave 5: buildVerifyRecoveryHint covers RBAC/tenancy rejects & direct-oracl
   const toolOutputs: string[] = []
   let idx = 0
   await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: h.run.id,
     routes: [{ routeKey: `${origin} POST /api/trpc/team.delete`, origin, method: 'POST', pathTemplate: '/api/trpc/team.delete', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true }],
     principals: [

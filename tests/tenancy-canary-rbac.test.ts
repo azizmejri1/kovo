@@ -7,7 +7,7 @@
  *     anonymous controls, host-complete canary provenance, encoded/folded anti-reflection (B1-B5);
  *   - `intra-tenant-rbac`: operation-bound role premise, honest privileged control, marker-attributed
  *     before/after readback (B6-B8);
- *   - `matrix-sweep`: the default-OFF deterministic planner driven into the live app.
+ *   - `matrix-sweep`: the default-ON deterministic planner driven into the live app.
  */
 import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -930,9 +930,10 @@ function ledgerEntry(entry: Omit<PersonaObjectEntry, 'mintSource'>): PersonaObje
   return { ...entry, mintSource: 'live_create' }
 }
 
-test('v10 matrix-sweep: default-OFF deterministic plan feeds the live tenancy oracle', async t => {
-  assert.equal(isV10MatrixSweepEnabled({}), false)
+test('v10 matrix-sweep: default-ON deterministic plan feeds the live tenancy oracle', async t => {
+  assert.equal(isV10MatrixSweepEnabled({}), true)
   assert.equal(isV10MatrixSweepEnabled({ [KOVO_V10_MATRIX_SWEEP_ENV]: '1' }), true)
+  assert.equal(isV10MatrixSweepEnabled({ [KOVO_V10_MATRIX_SWEEP_ENV]: '0' }), false)
   const origin = await startServer(t, { items: new Map(), keys: new Map(), nextKey: 0 })
 
   const setup = await call(origin, 'POST', '/api/items', owner, { secret: READ_CANARY, name: 'matrix-target' })

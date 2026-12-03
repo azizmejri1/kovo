@@ -11,7 +11,7 @@
  * into tactical so the full lead queue drains cleanly instead of stalling early.
  */
 
-/** Feature gate env var for the v10 Lead Market + SpendController path (default-OFF until dogfood gates pass). */
+/** Feature gate env var for the v10 Lead Market + SpendController path (default-ON; `=0|false|off|no` opts out). */
 export const KOVO_V10_LEAD_MARKET_ENV = 'KOVO_V10_LEAD_MARKET'
 
 export type SpendPoolKind = 'reasoning' | 'tactical' | 'closed_loop'
@@ -95,10 +95,20 @@ export const HYBRID_MAX_CONCURRENCY = 8
 /** Finite ceiling on closed-loop follow-up passes (each pass is also bounded by USD, wall-clock, abort, and host stop). */
 export const MAX_CLOSED_LOOP_PASSES = 24
 
-/** True only when `KOVO_V10_LEAD_MARKET=1|true` (stays default-OFF until Layer 1 + Layer 2 dogfood gates pass). */
-export function isV10LeadMarketEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const raw = env[KOVO_V10_LEAD_MARKET_ENV]?.trim().toLowerCase()
-  return raw === '1' || raw === 'true'
+/** Explicit opt-out values for the certified default-ON v10 feature flags (case/whitespace-insensitive). */
+export const DEFAULT_ON_FLAG_OPT_OUT_VALUES: ReadonlySet<string> = new Set(['0', 'false', 'off', 'no'])
+
+/**
+ * Shared parser for every certified default-ON v10 flag (lead market, matrix sweep, policy leads, browser discovery):
+ * unset/empty/any other value => ON; only an explicit `0|false|off|no` opts out (A/B arms + rollback).
+ */
+export function isDefaultOnFlagEnabled(raw: string | undefined): boolean {
+  return !DEFAULT_ON_FLAG_OPT_OUT_VALUES.has((raw ?? '').trim().toLowerCase())
+}
+
+/** Default-ON (Layer 1 + Layer 2 + OSS KVM certified); `KOVO_V10_LEAD_MARKET=0|false|off|no` opts out. */
+export function isV10LeadMarketEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  return isDefaultOnFlagEnabled(env[KOVO_V10_LEAD_MARKET_ENV])
 }
 
 const finitePositive = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0)

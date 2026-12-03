@@ -1,5 +1,5 @@
 /**
- * v10 Phase 3 pipeline wiring: `KOVO_V10_POLICY_LEADS` (default OFF) -> policy dossiers (chunked + sharded) ->
+ * v10 Phase 3 pipeline wiring: `KOVO_V10_POLICY_LEADS` (default ON, `=0` opts out) -> policy dossiers (chunked + sharded) ->
  * `synthesizeWorkflowPlans` multi-actor plans on the white-box output -> `LeadMarket.ingestWorkflowPlans`, which
  * supersedes the raw dossier lead on the same operation instead of duplicating it.
  *
@@ -116,20 +116,22 @@ test('kit clean twins (Ruby, PHP, TS): zero policy leads, zero dossiers, zero wo
   }
 })
 
-test('flag OFF (unset or KOVO_V10_POLICY_LEADS=0): zero policy leads and a byte-identical result (no new keys)', { skip: !existsSync(KIT) }, async () => {
+test('flag OFF (explicit KOVO_V10_POLICY_LEADS=0|false|off opt-out): zero policy leads and a byte-identical result (no new keys)', { skip: !existsSync(KIT) }, async () => {
   for (const app of ['railforge', 'laradesk', 'edgekit']) {
-    const unset = await run(join(KIT, app, 'vulnerable'), {})
     const off = await run(join(KIT, app, 'vulnerable'), { [POLICY_LEADS_ENV]: '0' })
-    for (const r of [unset, off]) {
+    const offs = [off, await run(join(KIT, app, 'vulnerable'), { [POLICY_LEADS_ENV]: 'false' }), await run(join(KIT, app, 'vulnerable'), { [POLICY_LEADS_ENV]: 'off' })]
+    for (const r of offs) {
       assert.equal(rbacOf(r).length, 0, `${app}: flag OFF emits no policy dossiers`)
       assert.ok(!('workflowPlans' in r), `${app}: no workflowPlans key`)
       for (const k of ['policyLeads', 'policyModelTruncated', 'policyDossiers', 'workflowPlans'] as const) assert.ok(!(k in r.matrixStats), `${app}: no ${k} stat`)
       assert.doesNotMatch(describeWhiteBoxStaticMatrix(r.matrixStats), /workflow plan/)
+      assert.deepEqual(stable(r), stable(off))
     }
-    assert.deepEqual(stable(off), stable(unset))
-    // Flag ON only adds: every flag-OFF dossier is still emitted unchanged.
+    // Flag ON (default when unset, or =1) only adds: every flag-OFF dossier is still emitted unchanged.
+    const unset = await run(join(KIT, app, 'vulnerable'), {})
     const on = await run(join(KIT, app, 'vulnerable'), ON)
-    assert.deepEqual(on.hypotheses.filter(h => h.rolePremise === undefined).map(h => h.id), unset.hypotheses.map(h => h.id))
+    assert.deepEqual(stable(unset), stable(on), `${app}: unset env equals explicit ON (default-ON)`)
+    assert.deepEqual(on.hypotheses.filter(h => h.rolePremise === undefined).map(h => h.id), off.hypotheses.map(h => h.id))
   }
 })
 
@@ -189,8 +191,9 @@ test('multi-app workspace (sharded): per-app policy dossiers -> deduplicated wor
     assert.deepEqual(plans.map(p => p.pathTemplate).sort(), ['/boards/:id/keys', '/projects/:id/keys'])
     assert.ok(plans.every(p => p.premiseRef?.includes('.controller.ts:')))
 
-    const off = await run(root, {})
+    const off = await run(root, { [POLICY_LEADS_ENV]: '0' })
     assert.equal(rbacOf(off).length, 0)
+    assert.equal((await run(root, {})).workflowPlans?.length, 2, 'unset env is default-ON')
     assert.ok(!('workflowPlans' in off))
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

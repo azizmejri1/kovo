@@ -363,6 +363,7 @@ describe('static route sealing, Server Action page routes, and shared-origin lea
     let verifierCalls = 0, turn = 0, exSeq = 0
     const outputs: Array<Record<string, unknown>> = []
     await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: 'run-c9a-structural',
       allowedOrigins: [APP_ORIGIN],
       routes: [{ routeKey: `${APP_ORIGIN} POST /hub/api/graphql`, origin: APP_ORIGIN, method: 'POST', pathTemplate: '/hub/api/graphql', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true }],
@@ -879,6 +880,7 @@ describe('anon sentinel and corroborated-verify prompt hints', () => {
       {
         using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
         await runOption7V9Engine({
+          leadMarketEnabled: false,
           runId: 'run_ca_w1_sentinel_hint',
           allowedOrigins: [originTarget],
           routes: [makeRoute(originTarget, 'POST', '/api/export'), makeRoute(originTarget, 'GET', '/api/status'), makeRoute(originTarget, 'POST', '/api/pre-sent')],
@@ -953,6 +955,7 @@ describe('anon sentinel and corroborated-verify prompt hints', () => {
       {
         using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
         await runOption7V9Engine({
+          leadMarketEnabled: false,
           runId: 'run_ca_w1_sca_exact',
           allowedOrigins: [origin],
           routes: [makeRoute(origin, 'GET', '/api/health')],
@@ -1009,6 +1012,7 @@ describe('anon sentinel and corroborated-verify prompt hints', () => {
       const leadA: CodeAuditHypothesis = { id: 'mo_a', origin: ORIGIN_A, method: 'POST', pathTemplate: '/api/docs', category: 'documents_storage', priority: 90, summary: 'doc lead on alpha' }
       const leadB: CodeAuditHypothesis = { id: 'mo_b', origin: ORIGIN_B, method: 'POST', pathTemplate: '/api/files', category: 'documents_storage', priority: 90, summary: 'file lead on beta' }
       const result = await runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_ca_w1_multi_origin_wave2',
         allowedOrigins: [ORIGIN_A, ORIGIN_B],
         routes: [makeRoute(ORIGIN_A, 'POST', '/api/docs'), makeRoute(ORIGIN_B, 'POST', '/api/files')],
@@ -1207,6 +1211,7 @@ describe('two-persona IDOR prompting, nudge, and control hint', () => {
 
       const seenNudgesWhenBUnused: string[] = []
       await runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_2persona_nudge_fires',
         allowedOrigins: [origin],
         routes,

@@ -218,6 +218,8 @@ async function runCassetteEndToEnd(filePath: string, manifest: CassetteManifest)
     KOVO_ALLOW_LOCAL_LAB: '1',
     KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_V9_ENGINE: '1',
+    // Promoted cassettes were recorded on the classic investigator flow (before the v10 lead market defaulted ON).
+    KOVO_V10_LEAD_MARKET: '0',
     [CASSETTE_PLAYBACK_ENV]: filePath,
     [CASSETTE_RECORD_ENV]: undefined,
     KOVO_OFFLINE: undefined,

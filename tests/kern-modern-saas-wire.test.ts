@@ -403,6 +403,7 @@ describe('CC-WIRE: End-to-end modern-SaaS corroborated oracles against AcmeCloud
     try {
       let step = 0
       const result = await runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: h.run.id,
         routes: [{ routeKey: `${h.uploadOrigin} POST /generate-upload-url`, origin: h.uploadOrigin, method: 'POST', pathTemplate: '/generate-upload-url', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true }],
         principals: [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }],

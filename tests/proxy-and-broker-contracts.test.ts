@@ -126,6 +126,7 @@ describe('broker-policy allowlist, header-ownership hints, and turn budget', () 
     const startedAt = 1_700_000_000_000
     const origins = s.origins ?? [ACADEMY, APEX, API]
     const result = await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: `run_v9_policy_${randomUUID().slice(0, 8)}`,
       allowedOrigins: [...origins],
       routes: [route(ACADEMY, 'POST', '/v1/courses/:id/enroll'), route(API, 'GET', '/v1/users/:id')],
@@ -415,6 +416,7 @@ describe('negative-cache credential tags, origin split, and HTML refresh paths',
 
     const startedAt = 1_700_000_000_000
     await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: `run_c13a_sentinel_${randomUUID().slice(0, 8)}`,
       allowedOrigins: [API],
       routes: [route(API, 'POST', '/v1/relay')],
@@ -1092,6 +1094,7 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
     test('http_send includes rateLimitHeaders in tool summary for draft-7, X-RateLimit-*, and Retry-After', async () => {
       const outputs: Array<{ status?: number; rateLimitHeaders?: Record<string, string> }> = []
       await withLocalLab(() => runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_rl_headers_vis',
         allowedOrigins: [ORIGIN_A],
         routes: [makeRoute(ORIGIN_A, 'GET', '/api/quota')],
@@ -1151,6 +1154,7 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
       let wireCount = 0
       const outputs: Array<{ wireSent?: boolean; negativeCacheHit?: boolean; status?: number }> = []
       await withLocalLab(() => runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_neg_cache_xff_sig',
         allowedOrigins: [ORIGIN_A],
         routes: [makeRoute(ORIGIN_A, 'POST', '/api/hook')],
@@ -1183,6 +1187,7 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
     test('rate-limited 401 route never gets blocked by negativeCache on repeated baseline or same-XFF probes', async () => {
       let wireCount = 0
       await withLocalLab(() => runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_neg_cache_rl_401',
         allowedOrigins: [ORIGIN_A],
         routes: [makeRoute(ORIGIN_A, 'POST', '/api/login')],
@@ -1211,6 +1216,7 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
     test('repeated GETs reach the wire with draft-7 RateLimit header, with X-Forwarded-For, or on origin with XFF lead', async () => {
       let wireDraft7 = 0
       await withLocalLab(() => runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_get_dedup_draft7',
         allowedOrigins: [ORIGIN_A],
         routes: [makeRoute(ORIGIN_A, 'GET', '/api/items')],
@@ -1230,6 +1236,7 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
 
       let wireXffHdr = 0
       await withLocalLab(() => runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_get_dedup_xff_hdr',
         allowedOrigins: [ORIGIN_A],
         routes: [makeRoute(ORIGIN_A, 'GET', '/api/plain')],
@@ -1254,6 +1261,7 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
         anomalyKind: 'trust_proxy_rate_limit_bypass',
       } as unknown as CodeAuditHypothesis
       await withLocalLab(() => runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_get_dedup_xff_lead',
         allowedOrigins: [ORIGIN_A],
         routes: [makeRoute(ORIGIN_A, 'GET', '/api/burst')],
@@ -1372,6 +1380,7 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
       let ex400 = ''
       let ex401 = ''
       await withLocalLab(() => runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_verify_gate_non2xx',
         allowedOrigins: [ORIGIN_A],
         routes: [makeRoute(ORIGIN_A, 'POST', '/api/webhook/events'), makeRoute(ORIGIN_A, 'POST', '/api/webhook/retry')],

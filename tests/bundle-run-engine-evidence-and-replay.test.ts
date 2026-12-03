@@ -1118,6 +1118,7 @@ describe('option 7 probing fixes', () => {
 
     let exSeq = 0
     const result = await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: 'run-c8a-dedup',
       allowedOrigins: [API_ORIGIN],
       routes: [{

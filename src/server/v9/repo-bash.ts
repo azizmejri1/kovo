@@ -28,6 +28,7 @@ import type { HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-
 import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 import type { Option7BrowserLaunch } from './option7-coordinator.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
+import { isDefaultOnFlagEnabled } from './spend-controller.ts'
 
 export const REPO_BASH_TOOL_NAME = 'repo_bash'
 export const REPO_BASH_MAX_OUTPUT_BYTES = 16 * 1024
@@ -38,7 +39,7 @@ export const REPO_BASH_DEFAULT_TIMEOUT_MS = 15_000
 export const REPO_BASH_MAX_CWD_CHARS = 256
 export const REPO_BASH_ASSIGNMENT_ID = 'v9-repo-bash'
 export const REPO_BASH_TRUNCATION_MARKER = '\n...[output truncated at 16 KiB]'
-/** Opt-in for the Option 7 browser discovery seam on live runs (default OFF until the Layer-1/Layer-2 dogfood gates pass). */
+/** Option 7 browser discovery seam on live runs (default-ON; `=0|false|off|no` opts out). */
 export const V9_BROWSER_DISCOVERY_ENV = 'KOVO_V9_BROWSER_DISCOVERY'
 
 const REPOS_ROOT = '/repos'
@@ -331,7 +332,9 @@ export function resolveV9RepoDir(storage: Store, projectId: string): string | nu
   } catch { return null }
 }
 
-const isTruthyFlag = (raw: string | undefined): boolean => raw === '1' || raw?.trim().toLowerCase() === 'true'
+/** Default-ON (certified); `KOVO_V9_BROWSER_DISCOVERY=0|false|off|no` opts out. */
+export const isBrowserDiscoveryEnabled = (env: Readonly<Record<string, string | undefined>> = process.env): boolean =>
+  isDefaultOnFlagEnabled(env[V9_BROWSER_DISCOVERY_ENV])
 
 function resolveBrowserPersonaAuth(input: {
   readonly browsable: readonly string[]; readonly tier?: number
@@ -420,7 +423,7 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
 }): { repoBash?: RepoBashExecutor; closeRepoBash?: () => Promise<void>; browser?: Option7BrowserLaunch } {
   const originGuard = input.hostBreaker ? createBreakerBrowserOriginGuard(input.hostBreaker.breaker, input.hostBreaker.hooks) : undefined
   const browser = buildLiveOption7BrowserLaunch({
-    enabled: input.browserDiscovery ?? isTruthyFlag((input.env ?? process.env)[V9_BROWSER_DISCOVERY_ENV]), allowedOrigins: input.allowedOrigins,
+    enabled: input.browserDiscovery ?? isBrowserDiscoveryEnabled(input.env ?? process.env), allowedOrigins: input.allowedOrigins,
     ...(originGuard ? { originGuard } : {}), ...(input.tier !== undefined ? { tier: input.tier } : {}),
     ...(input.personas ? { personas: input.personas } : {}), ...(input.principals ? { principals: input.principals } : {}),
     ...(input.secrets ? { secrets: input.secrets } : {}),

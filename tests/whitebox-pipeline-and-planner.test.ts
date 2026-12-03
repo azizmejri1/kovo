@@ -892,6 +892,7 @@ describe('white-box pipeline end-to-end wiring', () => {
       const events: Array<{ kind: string; message: string; detail?: Record<string, unknown> }> = []
       const log: DriverLog = { plannerBranches: [], plannerPrompts: [], investigatorSystems: [] }
       const ok = await maybeRunV9Option7Engine({
+        leadMarketEnabled: false,
         storage: {
           event: (_runId, kind, message, detail) => { events.push({ kind, message, ...(detail ? { detail } : {}) }) },
           listEndpoints: () => [],

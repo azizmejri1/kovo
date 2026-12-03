@@ -11,16 +11,16 @@ import { discriminatingOrigin } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { obligationRouteFields } from './obligation-route-binding.ts'
 import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './probing-helpers.ts'
+import { isDefaultOnFlagEnabled } from './spend-controller.ts'
 import type {
   AppAuditUnit, CodeGuidedAuthState, CodeGuidedHypothesis, GuardAnomalySummary, ObligationLeadSummary, ScaLeadSummary, StaticRouteSummary, VerificationHint,
 } from './whitebox-app-auditor.ts'
 import { XFF_RATE_LIMIT_ANOMALY_KIND, xffRateLimitVerificationHint } from './whitebox-hypothesis-selection.ts'
 import { normWorkspaceRel as normRel } from './whitebox-shard-paths.ts'
 
-/** Env flag (default OFF until the dogfood gate certifies it) that runs the policy extractor inside the sharded auditor. */
+/** Env flag (default-ON; `=0|false|off|no` opts out) that runs the policy extractor inside the sharded auditor. */
 export const POLICY_LEADS_ENV = 'KOVO_V10_POLICY_LEADS'
-export const policyLeadsEnabled = (env: Readonly<Record<string, string | undefined>>): boolean =>
-  ['1', 'true', 'on'].includes((env[POLICY_LEADS_ENV] ?? '').trim().toLowerCase())
+export const policyLeadsEnabled = (env: Readonly<Record<string, string | undefined>>): boolean => isDefaultOnFlagEnabled(env[POLICY_LEADS_ENV])
 
 /** Sibling-diff anomaly kinds always promoted deterministically (even at medium severity / no LLM corroboration). */
 const ALWAYS_PROMOTE_ANOMALY_KINDS: ReadonlySet<string> = new Set([

@@ -196,6 +196,7 @@ test('direct tenancy_canary and intra_tenant_rbac_bfla dispatch bypasses compile
   const toolResults: string[] = []
   let turn = 0
   await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: run.id,
     routes: [{ routeKey: `${origin} GET /api/leaky/items/:id`, origin, method: 'GET', pathTemplate: '/api/leaky/items/:id', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true }],
     principals: [

@@ -406,16 +406,20 @@ test('promoteDeterministicHypotheses surfaces high-confidence leads as intra_ten
   assert.ok(h.verificationHint?.controlVsVariant?.includes('SAME tenant'))
 })
 
-test('runShardedAppAudit runs the policy extractor only behind KOVO_V10_POLICY_LEADS (default OFF)', async () => {
+test('runShardedAppAudit runs the policy extractor behind KOVO_V10_POLICY_LEADS (default ON, explicit opt-out)', async () => {
   const turnDriver: Option7TurnDriver = async () => [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] } as unknown as InvestigatorAction]
   const run = (env: Record<string, string>) => runShardedAppAudit({
     repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'], turnDriver, env, maxFollowUpTurns: 0,
   })
   const rbac = (hs: readonly { anomalyKind?: string }[]) => hs.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla')
-  assert.equal(rbac((await run({})).hypotheses).length, 0, 'flag OFF: no policy-derived dossiers')
-  const on = rbac((await run({ [POLICY_LEADS_ENV]: '1' })).hypotheses)
-  assert.equal(on.length, 1)
-  assert.equal((on[0] as { routeOrAction?: string }).routeOrAction, 'POST /members/{member}/promote')
+  for (const optOut of ['0', 'false', 'off']) {
+    assert.equal(rbac((await run({ [POLICY_LEADS_ENV]: optOut })).hypotheses).length, 0, `flag OFF (${optOut}): no policy-derived dossiers`)
+  }
+  for (const env of [{}, { [POLICY_LEADS_ENV]: '1' }] as Record<string, string>[]) {
+    const on = rbac((await run(env)).hypotheses)
+    assert.equal(on.length, 1)
+    assert.equal((on[0] as { routeOrAction?: string }).routeOrAction, 'POST /members/{member}/promote')
+  }
 })
 
 test('runShardedAppAudit is fail-safe when the static policy-model pass throws (structured diagnostic, audit continues)', async () => {
