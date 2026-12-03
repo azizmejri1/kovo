@@ -179,10 +179,6 @@ EXCLUDE_SPECS=(
   "docker-live|tests/v5-m4-sast-templates-patch.test.ts|Docker-gated kovo-worker:v4 SAST template tests"
   "docker-live|tests/v6-verify.test.ts|Docker-gated kovo-worker:v4 verification tests"
 
-  # playwright-e2e: Real Playwright Chromium suites that cannot move into tests/ui/ (UI suites live
-  # in tests/ui/*.test.ts and run via --ui-only / --include-ui; see tests/t2-ui-tier-split.test.ts)
-  "playwright-e2e|tests/v7-realism1-spa.test.ts|launches real Playwright Chromium ScopedBrowser (>60s)"
-
   # ui-broken: tests/ui suites already failing on main before the Move 2a eviction (they were excluded and
   # never ran in CI). Kept out of --ui-only so e2e-ui stays green; fix and drop the entry to enable.
   "ui-broken|tests/ui/ui-bucket-b1-state-settings.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"

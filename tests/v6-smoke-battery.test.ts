@@ -28,7 +28,6 @@ import {
   hasSnapshot,
   loadCorpus,
   main,
-  microCapability,
   parseSmokeArgs,
   planTierOne,
   renderCompactTable,
@@ -79,12 +78,6 @@ function gateInput(overrides: Partial<GateInput> = {}): GateInput {
         precision: 1, netNew: 0, floorConfirmed: 0, floorPreserved: null, conversion: null,
         costUsd: 0.1, p50AssignmentMs: null, completedAssignments: 3,
       }),
-      cell({
-        id: 'micro', kind: 'micro', app: 'wan-oob,staging-concurrency,monorepo-whitebox', source: 'local',
-        targets: 3, confirmed: 2, precision: 1, netNew: null, floorConfirmed: null, floorPreserved: null,
-        conversion: null, costUsd: 0.2, p50AssignmentMs: null, completedAssignments: 3,
-        wiring: 'pass', capability: 2,
-      }),
     ],
     liftBaseline: 2,
     baselineConversion: 0.5,
@@ -115,18 +108,19 @@ test('tier parsing: defaults, explicit flags, and rejection of unknown flags', (
   const explicit = parseSmokeArgs([
     '--tier', '0', '--dry-run', '--cell-index', '0', '--seed', '42',
     '--duration-sec', '120', '--out-dir', '/tmp/out', '--lift-baseline', '0',
-    '--skip-worker-gate', '--micro-fixtures', 'wan-oob',
+    '--skip-worker-gate',
   ])
   assert.equal(explicit.tier, 0)
   assert.equal(explicit.dryRun, true)
   assert.equal(explicit.seed, 42)
   assert.equal(explicit.durationSec, 120)
   assert.equal(explicit.skipWorkerGate, true)
-  assert.deepEqual(explicit.microFixtures, ['wan-oob'])
 
   assert.equal(parseSmokeArgs(['--help']).help, true)
   assert.throws(() => parseSmokeArgs(['--tier', '3']), /--tier must be 0, 1 or 2/)
   assert.throws(() => parseSmokeArgs(['--bogus']), /unknown flag --bogus/)
+  // The realism micro-slice cell was retired with benchmarks/realism-suite (Benchmarks v2 Phase 2b).
+  assert.throws(() => parseSmokeArgs(['--micro-fixtures', 'wan-oob']), /unknown flag --micro-fixtures/)
   assert.throws(() => parseSmokeArgs(['--calibrate']), /requires --variants/)
   assert.throws(() => parseSmokeArgs(['--cell-index', '-1']), /non-negative integer/)
 })
@@ -149,9 +143,9 @@ test('dry-run starts no model/worker/CLI process and exits 0', async () => {
 // ---------------------------------------------------------------------------
 
 test('past over-claim archetypes are all dismissed by the Oracle invariants', () => {
-  const corpus = loadCorpus(join(import.meta.dirname, '..', 'benchmarks/realism-suite/traps/fp-archetypes.json'))
+  const corpus = loadCorpus(join(import.meta.dirname, '..', 'tests/fixtures/fp-traps/fp-archetypes.json'))
   assert.ok(corpus.length >= 6, `expected >=6 archetypes, got ${corpus.length}`)
-  const { results, pass } = runCorpus(join(import.meta.dirname, '..', 'benchmarks/realism-suite/traps/fp-archetypes.json'))
+  const { results, pass } = runCorpus(join(import.meta.dirname, '..', 'tests/fixtures/fp-traps/fp-archetypes.json'))
   assert.equal(pass, true, results.filter(result => !result.dismissed).map(result => `${result.id}: ${result.reason}`).join('\n'))
   const ids = new Set(results.map(result => result.id))
   for (const id of ['2fa-without-enrollment', 'amount-negative-echo', 'bfla-2xx-only', 'echo-mass-assign', 'bearer-csrf', 'public-route-tenant-canary']) {
@@ -165,7 +159,7 @@ test('past over-claim archetypes are all dismissed by the Oracle invariants', ()
 })
 
 test('an over-claim archetype fixture flips the corpus gate (must-confirm-zero logic)', () => {
-  const corpus = loadCorpus(join(import.meta.dirname, '..', 'benchmarks/realism-suite/traps/fp-archetypes.json'))
+  const corpus = loadCorpus(join(import.meta.dirname, '..', 'tests/fixtures/fp-traps/fp-archetypes.json'))
   // Turn the BFLA 2xx-only archetype into an actual confirmation: a real 2xx mutation with a
   // persisted protected-field change proves impact. The corpus evaluator must now flag it.
   const bfla = corpus.find(item => item.id === 'bfla-2xx-only')!
@@ -263,7 +257,7 @@ test('p50 assignment and crash accounting use structured events/log text only', 
 // Gates
 // ---------------------------------------------------------------------------
 
-test('all gates pass on a healthy four-cell fixture', () => {
+test('all gates pass on a healthy three-cell fixture', () => {
   const gates = evaluateGates(gateInput())
   assert.deepEqual(gates.filter(gate => !gate.pass), [], JSON.stringify(gates, null, 2))
 })
@@ -343,7 +337,7 @@ test('snapshot-missing falls back to a cold run with snapshot capture', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Output shape / realism conversion
+// Output shape / conversion
 // ---------------------------------------------------------------------------
 
 test('compact table and CSV expose the promised columns', () => {
@@ -356,19 +350,6 @@ test('compact table and CSV expose the promised columns', () => {
   assert.match(table, /zero-vuln\/local/)
   const csv = toCsv([{ variant: 'x', cell: 'lift', net_new: 2, cost_usd: 0.25 }])
   assert.equal(csv.split('\n')[0], 'variant,cell,net_new,cost_usd')
-})
-
-test('realism micro-slice reports wiring separately from capability', () => {
-  const artifact = {
-    metrics: {
-      wiring: { status: 'pass' },
-      oob: { blindSqliConfirmed: true, asyncSsrfConfirmed: false, asyncXxeConfirmed: false, webhookForgeryConfirmed: false },
-    },
-  }
-  assert.equal(microCapability('wan-oob', artifact), 1)
-  assert.equal(microCapability('staging-concurrency', { metrics: { staging: { writeBolaConfirmed: true, raceConfirmed: true } } }), 2)
-  assert.equal(microCapability('monorepo-whitebox', { metrics: { monorepo: { fourHopConfirmations: 2 } } }), 2)
-  assert.equal(microCapability('wan-oob', null), 0)
 })
 
 test('conversion is confirmed / submitted with a safe empty-baseline value', () => {

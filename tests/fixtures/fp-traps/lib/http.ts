@@ -1,4 +1,4 @@
-// Minimal zero-dependency HTTP router shared by every fixture. Intentionally compact:
+// Minimal zero-dependency HTTP router shared by the loopback FP-trap fixtures. Intentionally compact:
 // path params, query strings, bounded body reads, response helpers and cookies.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { closeServer, listenLoopback, originFor } from './safety.ts'

@@ -9,7 +9,7 @@
  *      every sub-mode/equation) through `evaluateTerminalOracle` against all 8 benign archetypes.
  *   3. Runs a lateral same-CWE label sweep across sibling `vulnClass` labels on each archetype's
  *      strongest-claim `HostFactLog` to ensure relabeling never flips a dismissal into a confirm.
- *   4. Replays all 12 Tier-0 traps from `benchmarks/realism-suite/traps/fp-archetypes.json` through
+ *   4. Replays all 12 Tier-0 traps from `tests/fixtures/fp-traps/fp-archetypes.json` through
  *      `evaluateTerminalOracle` (closing direct assessor-only bypasses).
  *   5. Enforces 0 non-exempt confirmations, prints the full Oracle × Archetype coverage grid,
  *      pins a non-decreasing coverage floor, and enforces `< 5s` execution budget.
@@ -51,7 +51,7 @@ import {
 } from './fixtures/benign-archetypes/index.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const FP_ARCHETYPES_PATH = join(REPO_ROOT, 'benchmarks', 'realism-suite', 'traps', 'fp-archetypes.json')
+const FP_ARCHETYPES_PATH = join(REPO_ROOT, 'tests', 'fixtures', 'fp-traps', 'fp-archetypes.json')
 const MAX_MATRIX_DURATION_MS = 5_000
 
 export interface MatrixExemption {
