@@ -1,5 +1,6 @@
 import { httpMethods } from '../domain.ts'
 import type { HttpMethod } from '../domain.ts'
+import { redactSecretQueryParams } from '../secret-redaction.ts'
 
 export interface ParsedCurlCredentials {
   origin?: string
@@ -514,7 +515,9 @@ export interface FormatCurlExchangeInput {
  */
 export function formatExchangeAsCurl(ex: FormatCurlExchangeInput): string {
   const method = normalizeCurlHttpMethod(ex.method)
-  const url = `${ex.origin}${ex.pathAndQuery}`
+  // Clipboard is an external surface: stored exchanges keep signed-URL params verbatim (the `signed_url_mint` oracle reads
+  // them), so scrub signature / credential / token query params here before the command can leave Kovo.
+  const url = `${ex.origin}${redactSecretQueryParams(ex.pathAndQuery)}`
   const lines = [`curl -i -X ${quotePosixShellArg(method)} ${quotePosixShellArg(url)}`]
   const entries = Object.entries(ex.reqHeaders ?? {})
   for (const [key, value] of entries) {

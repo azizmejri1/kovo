@@ -18,7 +18,7 @@ import type {
   CompositeReceiptExportInput,
   PortableCompositeReceiptRecord,
 } from './receipt-export.ts'
-import { redact, redactPii } from './redact.ts'
+import { redact, redactForExport, redactPii, redactSignedUrlQueryParams } from './redact.ts'
 import type { NamedSecret } from './redact.ts'
 import { brokerExchanges, facts as factsTable, findings as findingsTable, replaySpecs, reports, retestRuns } from './storage/schema.ts'
 import type { Store } from './store.ts'
@@ -363,7 +363,7 @@ function parseArtifactChangesFromPatch(patch: SarifPatchInput, secrets: readonly
 }
 
 function scrubSarifText(value: string, secrets: readonly NamedSecret[], zdr: boolean): string {
-  return zdr ? redactPii(value, { secrets }) : redact(value, secrets)
+  return zdr ? redactSignedUrlQueryParams(redactPii(value, { secrets })) : redactForExport(value, secrets)
 }
 
 function redactDeep<T>(value: T, secrets: readonly NamedSecret[], zdr = false): T {
@@ -592,7 +592,7 @@ export function buildSarifLog(input: SarifBuildInput): SarifLog {
     const ruleIndex = ensureRule(ruleMeta.id, () => ({
       id: ruleMeta.id,
       name: ruleMeta.name,
-      shortDescription: { text: redact(ruleMeta.name, secrets) },
+      shortDescription: { text: redactForExport(ruleMeta.name, secrets) },
       fullDescription: {
         text: redact(
           finding.impact || finding.reason || `Security vulnerability classified under ${ruleMeta.id}.`,

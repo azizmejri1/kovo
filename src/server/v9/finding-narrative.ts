@@ -9,7 +9,7 @@
 import { isAnonReplayPersona } from '../core/auth/replay-sentinel-header.ts'
 import { isUnauthenticatedActor } from '../core/dedup/root-violation-edge.ts'
 import { lookupVulnTaxonomy } from '../../vuln-taxonomy.ts'
-import { redact, redactHeaders } from '../redact.ts'
+import { redact, redactForExport, redactHeaders } from '../redact.ts'
 
 /** Capitalize the first letter only (keeps acronyms such as "SQL" / "XFF" intact). */
 export function sentenceCase(text: string): string {
@@ -219,14 +219,15 @@ export function composeKernelFindingNarrative(input: KernelFindingNarrativeInput
   const verification = `Confirmed by Kovo's verification kernel from a fresh ${modeLabel} of ${input.hopCount} request step${input.hopCount === 1 ? '' : 's'}${edges}; the full proof receipt is attached.`
   // User-facing copy interpolates host routes, persona labels and attribution text: scrub credential shapes on the way out.
   return {
-    title: clampAtBoundary(redact(title), 200), reason: redact(reason), impact: redact(impact), remediation: redact(remediation),
-    recheck: redact(recheck), verification: redact(verification), actorMode: mode,
+    title: clampAtBoundary(redactForExport(title), 200), reason: redactForExport(reason), impact: redactForExport(impact), remediation: redactForExport(remediation),
+    recheck: redactForExport(recheck), verification: redactForExport(verification), actorMode: mode,
   }
 }
 
 /**
  * `Store.recordExchange` fields for one replayed transcript exchange (run/assignment/secrets are added by the caller).
  * Value-shape redaction runs here too (defense in depth; `recordExchange` re-applies it with the run's exact secrets).
+ * Write-time `redact()` (not `redactForExport`): signed-URL query params must survive for the `signed_url_mint` oracle.
  */
 export function brokerExchangeRowInput(ex: ReplayTranscriptExchange) {
   return {

@@ -761,12 +761,22 @@ function applyHeuristicRedaction(text: string): string {
           return `${origPrefix}${preserved !== undefined ? preserved : '"[redacted]"'}`
         })
   }
-  if (out.includes('=')) {
-    out = out.replace(SECRET_QUERY_PARAM_RE, (m: string, lead: string, name: string, value: string) => (
-      value.startsWith('[') || OPAQUE_V9_CAP_HANDLE_RE.test(value) || value.startsWith('cap:hop_') || isSyntheticProbeSentinelValue(value) ? m : `${lead}${name}=[redacted]`
-    ))
-  }
   return out
+}
+
+/**
+ * Export-only scrub of signed-URL / secret query parameters (`X-Amz-Signature`, `X-Goog-Credential`, `sig`, `key`, …)
+ * to `name=[redacted]`, keeping redaction placeholders, opaque v9 capability handles and the anon probe sentinel.
+ *
+ * Deliberately NOT part of write-time `redact()`: `recordExchange()` persists `broker_exchanges.response_body` through
+ * `redact()`, and the `signed_url_mint` confirmation oracle must read the minted signature there to prove a real
+ * cryptographic grant. Every user-facing / external surface goes through `redactForExport*` instead.
+ */
+export function redactSignedUrlQueryParams(text: string): string {
+  if (!text || !text.includes('=')) return text
+  return text.replace(SECRET_QUERY_PARAM_RE, (m: string, lead: string, name: string, value: string) => (
+    value.startsWith('[') || OPAQUE_V9_CAP_HANDLE_RE.test(value) || value.startsWith('cap:hop_') || isSyntheticProbeSentinelValue(value) ? m : `${lead}${name}=[redacted]`
+  ))
 }
 
 export function redactWithMatcher(text: string, matcher?: SecretMatcher): string {
@@ -780,6 +790,14 @@ export function redact(text: string, secrets: readonly NamedSecret[] = []): stri
   if (!text) return text
   const matcher = secrets.length > 0 ? compileSecretMatcher(secrets, { minLength: 4 }) : undefined
   return redactWithMatcher(text, matcher)
+}
+
+/**
+ * User-facing / external redaction (SARIF, v9 narratives & corroborated copy, proof display text): everything `redact()`
+ * scrubs plus signed-URL query parameters. Never use on write-time evidence an oracle re-reads (see `redactSignedUrlQueryParams`).
+ */
+export function redactForExport(text: string, secrets: readonly NamedSecret[] = []): string {
+  return redactSignedUrlQueryParams(redact(text, secrets))
 }
 
 export const secretMatchKinds = [
@@ -1193,9 +1211,12 @@ const sensitiveCredentialKeyPattern = new RegExp(
   'i',
 )
 
-function redactJsonNode<T>(value: T, matcher?: SecretMatcher): T {
-  if (typeof value === 'string') return redactWithMatcher(value, matcher) as unknown as T
-  if (Array.isArray(value)) return value.map(item => redactJsonNode(item, matcher)) as unknown as T
+function redactJsonNode<T>(value: T, matcher?: SecretMatcher, forExport = false): T {
+  if (typeof value === 'string') {
+    const out = redactWithMatcher(value, matcher)
+    return (forExport ? redactSignedUrlQueryParams(out) : out) as unknown as T
+  }
+  if (Array.isArray(value)) return value.map(item => redactJsonNode(item, matcher, forExport)) as unknown as T
   if (value && typeof value === 'object') {
     const src = value as Record<string, unknown>
     const out = createSafeRedactedObject<Record<string, unknown>>(src)
@@ -1203,7 +1224,7 @@ function redactJsonNode<T>(value: T, matcher?: SecretMatcher): T {
       defineSafeOwnProperty(
         out,
         k,
-        sensitiveCredentialKeyPattern.test(k) || SENSITIVE_HTTP_HEADER_RE.test(k) ? scrubSensitiveSubtree(v) : redactJsonNode(v, matcher),
+        sensitiveCredentialKeyPattern.test(k) || SENSITIVE_HTTP_HEADER_RE.test(k) ? scrubSensitiveSubtree(v) : redactJsonNode(v, matcher, forExport),
       )
     }
     return out as T
@@ -1214,6 +1235,12 @@ function redactJsonNode<T>(value: T, matcher?: SecretMatcher): T {
 export function redactJsonValue<T>(value: T, secrets: readonly NamedSecret[] = []): T {
   const matcher = secrets.length > 0 ? compileSecretMatcher(secrets, { minLength: 4 }) : undefined
   return redactJsonNode(value, matcher)
+}
+
+/** `redactJsonValue` for user-facing / external JSON (adds the export-only signed-URL query-param scrub to every string). */
+export function redactJsonValueForExport<T>(value: T, secrets: readonly NamedSecret[] = []): T {
+  const matcher = secrets.length > 0 ? compileSecretMatcher(secrets, { minLength: 4 }) : undefined
+  return redactJsonNode(value, matcher, true)
 }
 
 /**
@@ -1229,7 +1256,7 @@ export function redactProofReceiptDisplayText<T extends { receipt?: unknown } | 
   const scrub = (rec: Record<string, unknown> | undefined, keys: readonly string[]): Record<string, unknown> | undefined => {
     if (!rec || typeof rec !== 'object') return rec
     const out = { ...rec }
-    for (const k of keys) if (typeof out[k] === 'string') out[k] = redact(out[k] as string)
+    for (const k of keys) if (typeof out[k] === 'string') out[k] = redactForExport(out[k] as string)
     return out
   }
   return {

@@ -8,7 +8,7 @@
 import type { CodeLocation } from '../../domain.ts'
 import { clampAtBoundary } from './finding-narrative.ts'
 import { resolveVulnTaxonomy } from '../../vuln-taxonomy.ts'
-import { redact, redactJsonValue } from '../redact.ts'
+import { redactForExport, redactJsonValueForExport } from '../redact.ts'
 
 export interface CorroboratedCopyInput {
   readonly oracleId: string
@@ -136,12 +136,12 @@ export function corroboratedFindingCopy(input: CorroboratedCopyInput): Corrobora
       : input.oracleId === 'sca_corroborated_cve' || input.oracleId === 'version_cve' ? scaCopy(route, ev)
         : fallbackCopy(route)
   const impact = base.impact.trim().toLowerCase() === input.title.trim().toLowerCase() ? `${base.impact} ${base.summary}` : base.impact
-  const observed = redact(base.observed)
+  const observed = redactForExport(base.observed)
   const verification = clampAtBoundary(`Confirmed by Kovo's ${CORROBORATED_ORACLE_LABELS[input.oracleId] ?? resolveVulnTaxonomy(input.oracleId)?.label ?? 'corroborated'} check against host-recorded requests: ${observed}`, 600)
   // Evidence strings (bucket, IPs, package names, handler paths) are interpolated verbatim: scrub credential shapes.
   return {
-    impact: redact(impact), remediation: redact(base.remediation), recheck: redact(base.recheck), summary: redact(base.summary),
-    observed, verification: redact(verification),
+    impact: redactForExport(impact), remediation: redactForExport(base.remediation), recheck: redactForExport(base.recheck), summary: redactForExport(base.summary),
+    observed, verification: redactForExport(verification),
   }
 }
 
@@ -172,7 +172,7 @@ export function corroboratedProofFields(oracleId: string, evidence: Readonly<Rec
     if (out.postSpoofControlRemaining !== undefined) out.controlRemaining = out.postSpoofControlRemaining
   }
   // Stored as `proofReceipt.oracleEvidence` and rendered/copied by the UI: never carry raw credential material.
-  return redactJsonValue(out)
+  return redactJsonValueForExport(out)
 }
 
 /**

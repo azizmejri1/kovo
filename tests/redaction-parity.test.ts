@@ -3,7 +3,7 @@
  *
  * One synthetic adversarial secret vector is pushed through EVERY user-facing surface that can carry finding / proof /
  * exchange text out of Kovo:
- *   1. server redactor (`redact`, `redactHeaders`, `redactJsonValue`) + the browser-safe shared module itself;
+ *   1. server redactor (`redactForExport`, `redactHeaders`, `redactJsonValueForExport`) + the browser-safe shared module;
  *   2. SARIF 2.1.0 export (`buildSarifLog`);
  *   3. v9 kernel narratives (`composeKernelFindingNarrative`, `brokerExchangeRowInput`) and corroborated copy
  *      (`corroboratedFindingCopy`, `corroboratedProofFields`);
@@ -12,6 +12,11 @@
  *   5. report summary (`reportHighlights().priority.label`);
  *   6. CLI / MCP (`packages/cli/src/fix-prompt.mjs`: `redactText`, `findingDetail`, `formatFixPrompt`).
  * Each surface must emit ZERO raw secret substrings while benign values stay readable.
+ *
+ * Write-time contract (0. below): `redact()` — which `recordExchange()` applies to `broker_exchanges` — must KEEP
+ * signed-URL query parameters (`X-Amz-Signature`, `X-Goog-Signature`, `X-Amz-Credential`, `sig`, `key`, …) verbatim,
+ * because the `signed_url_mint` confirmation oracle reads the minted signature from the stored response body. Those
+ * params are scrubbed only on the way OUT (`redactForExport*`, shared module, SARIF, narratives, UI, cURL, CLI).
  *
  * Every fake credential below is assembled at runtime from obviously synthetic `kovoTEST…` parts so repository
  * secret scanners never see a credential-shaped literal.
@@ -31,7 +36,9 @@ import {
 } from '../src/components/run/views/finding-proof-model.ts'
 import { reportHighlights } from '../src/report-summary.ts'
 import { redactCredentialHeaders, redactCredentialText } from '../src/secret-redaction.ts'
-import { redact, redactHeaders, redactJsonValue, redactProofReceiptDisplayText } from '../src/server/redact.ts'
+import {
+  redact, redactForExport, redactHeaders, redactJsonValue, redactJsonValueForExport, redactProofReceiptDisplayText, redactSignedUrlQueryParams,
+} from '../src/server/redact.ts'
 import { buildSarifLog } from '../src/server/sarif-export.ts'
 import { corroboratedFindingCopy, corroboratedProofFields } from '../src/server/v9/corroborated-finding-copy.ts'
 import { brokerExchangeRowInput, composeKernelFindingNarrative } from '../src/server/v9/finding-narrative.ts'
@@ -100,13 +107,18 @@ const VECTOR = [
 const RAW_SECRETS: readonly string[] = [...Object.values(S), `${T}pw0a1b2c3`, `${T}cs0a1b2c3`]
 const BENIGN: readonly string[] = ['/api/v1/items/42', 'page=2', 'limit=20', 'key_count=5', 'signature_algorithm=RS256', 'primary_key', 'monkey']
 
-function assertNoSecrets(surface: string, value: unknown): string {
+/** Signed-URL query values that write-time `redact()` must preserve for the `signed_url_mint` oracle. */
+const SIGNED_URL_QUERY_SECRETS: readonly string[] = [S.amzCred, S.amzSigQuery, S.googSigQuery, S.sigQuery, S.keyQuery]
+
+function assertNoSecrets(surface: string, value: unknown, allowed: readonly string[] = []): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value)
   for (const secret of RAW_SECRETS) {
+    if (allowed.includes(secret)) continue
     assert.equal(text.includes(secret), false, `${surface} leaked a raw secret (${secret.slice(0, 12)}…)`)
   }
   // The `kovoTEST` marker is embedded in every fake secret: any survivor is a partial leak.
-  assert.equal(/kovoTEST|KOVOTEST/.test(text), false, `${surface} leaked a partial secret: ${text.match(/.{0,40}(?:kovoTEST|KOVOTEST).{0,20}/)?.[0]}`)
+  const residue = allowed.reduce((t, a) => t.replaceAll(a, ''), text)
+  assert.equal(/kovoTEST|KOVOTEST/.test(residue), false, `${surface} leaked a partial secret: ${residue.match(/.{0,40}(?:kovoTEST|KOVOTEST).{0,20}/)?.[0]}`)
   return text
 }
 
@@ -117,16 +129,34 @@ function assertBenignIntact(surface: string, text: string, benign: readonly stri
 // ---------------------------------------------------------------- surfaces
 
 describe('redaction parity: one adversarial vector, every surface', () => {
-  it('1. shared browser-safe module + server redact / redactHeaders / redactJsonValue', () => {
+  it('0. write-time redact() keeps signed-URL query params for the signed_url_mint oracle; everything else is scrubbed', () => {
+    const stored = redact(VECTOR)
+    for (const sig of SIGNED_URL_QUERY_SECRETS) assert.ok(stored.includes(sig), `write-time redact must preserve signed-URL param (${sig.slice(0, 12)}…)`)
+    assertBenignIntact('redact', assertNoSecrets('redact', stored, SIGNED_URL_QUERY_SECRETS))
+    assert.equal(redact(redact(VECTOR)), stored, 'write-time redaction is idempotent')
+    // A minted presigned URL inside a stored JSON response body survives byte-for-byte.
+    const minted = JSON.stringify({ uploadUrl: `https://bucket.s3.example.test${SIGNED_PATH.replace(/&access_token=[^&]+/, '')}`, expiresIn: 900 })
+    assert.equal(redact(minted), minted)
+    const row = brokerExchangeRowInput({ exchangeId: 'gx-0', origin: 'https://storage.example.test', method: 'POST', pathAndQuery: '/presign', status: 200, body: minted })
+    assert.equal(row.body, minted, 'recordExchange input keeps the minted signature for the oracle')
+    // The same stored text is fully scrubbed on every way out.
+    assertBenignIntact('redactSignedUrlQueryParams(redact)', assertNoSecrets('redactSignedUrlQueryParams(redact)', redactSignedUrlQueryParams(stored)))
+    assert.equal(redactForExport(stored), redactForExport(VECTOR), 'export redaction of stored text equals export redaction of the raw text')
+    // Opaque capability handles and the anon probe sentinel stay readable on export.
+    assert.equal(redactSignedUrlQueryParams('/x?token=cap:cap7&sig=[redacted]&token=kovo-invalid-probe'), '/x?token=cap:cap7&sig=[redacted]&token=kovo-invalid-probe')
+    assert.deepEqual(redactJsonValue({ url: SIGNED_PATH }).url.includes(S.amzSigQuery), true, 'write-time JSON redaction preserves signed-URL params')
+  })
+
+  it('1. shared browser-safe module + server redactForExport / redactHeaders / redactJsonValueForExport', () => {
     assertBenignIntact('redactCredentialText', assertNoSecrets('redactCredentialText', redactCredentialText(VECTOR)))
-    assertBenignIntact('redact', assertNoSecrets('redact', redact(VECTOR)))
+    assertBenignIntact('redactForExport', assertNoSecrets('redactForExport', redactForExport(VECTOR)))
     assertNoSecrets('redactCredentialHeaders', redactCredentialHeaders(HEADERS))
     const headers = assertNoSecrets('redactHeaders', redactHeaders(HEADERS))
     assert.ok(headers.includes('application/json'), 'non-sensitive header values survive')
-    const json = assertNoSecrets('redactJsonValue', redactJsonValue({ url: `https://storage.example.test${SIGNED_PATH}`, headers: HEADERS, note: VECTOR, items: '/api/v1/items/42' }))
-    assertBenignIntact('redactJsonValue', json, ['/api/v1/items/42', 'page=2', 'limit=20'])
+    const json = assertNoSecrets('redactJsonValueForExport', redactJsonValueForExport({ url: `https://storage.example.test${SIGNED_PATH}`, headers: HEADERS, note: VECTOR, items: '/api/v1/items/42' }))
+    assertBenignIntact('redactJsonValueForExport', json, ['/api/v1/items/42', 'page=2', 'limit=20'])
     // Idempotent: a second pass is a no-op.
-    assert.equal(redact(redact(VECTOR)), redact(VECTOR))
+    assert.equal(redactForExport(redactForExport(VECTOR)), redactForExport(VECTOR))
     assert.equal(redactCredentialText(redactCredentialText(VECTOR)), redactCredentialText(VECTOR))
   })
 
@@ -174,8 +204,10 @@ describe('redaction parity: one adversarial vector, every surface', () => {
       exchangeId: 'gx-1', origin: 'https://storage.example.test', method: 'post', pathAndQuery: SIGNED_PATH, status: 200,
       requestHeaders: HEADERS, responseHeaders: { 'Set-Cookie': `sid=${S.setCookie}`, 'X-Debug': S.jwt }, body: VECTOR,
     })
-    const rowText = assertNoSecrets('brokerExchangeRowInput', row)
+    // Write-time row (`recordExchange` input): signed-URL params kept for the oracle, every other credential scrubbed.
+    const rowText = assertNoSecrets('brokerExchangeRowInput', row, SIGNED_URL_QUERY_SECRETS)
     assert.ok(row.pathAndQuery.startsWith('/upload/report.zip?') && rowText.includes('page=2'), 'route and benign params survive')
+    assert.ok(row.pathAndQuery.includes(`X-Amz-Signature=${S.amzSigQuery}`), 'stored path keeps the signature for the oracle')
 
     const evidence = { provider: 's3', bucket: `uploads-${S.stripe}`, objectKey: `u/1.zip?X-Amz-Signature=${S.amzSigQuery}`, handlerFile: 'src/upload.ts', status: 200 }
     assertNoSecrets('corroboratedFindingCopy', corroboratedFindingCopy({ oracleId: 'signed_url_upload_policy', title: 't', method: 'POST', path: SIGNED_PATH, evidence }))
@@ -200,8 +232,10 @@ describe('redaction parity: one adversarial vector, every surface', () => {
     )
     assertNoSecrets('buildFindingFixPrompt', prompt)
 
-    // `redactedCurlFor`: server-stored exchange (path redacted at write) + UI-redacted request headers.
+    // `redactedCurlFor`: server-stored exchange (signed-URL params kept at write) + UI-redacted request headers;
+    // `formatExchangeAsCurl` scrubs the signed-URL params on the way to the clipboard.
     const stored = brokerExchangeRowInput({ exchangeId: 'gx-2', origin: 'https://storage.example.test', method: 'POST', pathAndQuery: redact(SIGNED_PATH), status: 200, requestHeaders: HEADERS })
+    assert.ok(stored.pathAndQuery.includes(S.amzSigQuery), 'stored exchange keeps the signature')
     const clip = formatExchangeAsCurl({ method: stored.method, origin: stored.origin, pathAndQuery: stored.pathAndQuery, reqHeaders: uiRedactHeaders(HEADERS), personaHandle: 'user_a' })
     assert.ok(assertNoSecrets('redactedCurlFor pipeline', clip).includes('page=2'))
   })
