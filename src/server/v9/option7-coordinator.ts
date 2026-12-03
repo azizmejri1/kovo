@@ -6,7 +6,7 @@ import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from '.
 import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { computeBudgetGovernedTurnCap, isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
 import type { DataAccessObligation } from '../discovery/audit/data-access-obligations.ts'
-import { buildMatrixSweepPlan, isV10MatrixSweepEnabled } from './matrix-sweep.ts'
+import { buildMatrixSweepPlanNote, isV10MatrixSweepEnabled } from './matrix-sweep.ts'
 import { renderOriginRouteDirectory, type LeadMarketSnapshot } from './lead-market.ts'
 import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import { executeLeadMarketSweep } from './specialist-auditors.ts'
@@ -543,14 +543,12 @@ class Option7Engine implements Option7ToolContext {
     const total = deadline - (finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs)
     return total <= 0 ? 0 : Math.max(0, Math.min(1, (deadline - this.now()) / total))
   }
-
   /** Remaining USD fraction in [0, 1]; 1 when the run carries no positive USD ceiling. */
   private remainingUsdFraction(): number {
     const budget = finiteNum(this.deps.budgetUsd)
     if (budget === undefined || budget <= 0 || !this.deps.spentUsd) return 1
     try { return Math.max(0, Math.min(1, (budget - (finiteNum(this.deps.spentUsd()) ?? 0)) / budget)) } catch (err) { this.notes.push(`spentUsd probe failed: ${err instanceof Error ? err.message : String(err)}`); return 0 }
   }
-
   private totalTurnCap(): number | null {
     const explicit = finiteNum(this.deps.maxTotalTurns), deadline = finiteNum(this.deps.deadlineMs)
     if (explicit !== undefined && explicit > 0) return Math.floor(explicit)
@@ -558,7 +556,6 @@ class Option7Engine implements Option7ToolContext {
   }
   /** Turns charged against the global cap: pure policy-rejection turns are credited back (bounded by `V9_MAX_POLICY_ONLY_TURN_CREDIT`). */
   private chargedTurns(): number { return this.counts.turnsExecuted - this.policyOnlyTurns }
-
   private wave2Gate(cap: number): string | null {
     const wall = this.remainingWallFraction()
     if (wall === null || wall <= 0) return wall === null ? 'no wall-clock deadline configured' : 'no wall-clock time remaining'
@@ -640,22 +637,18 @@ class Option7Engine implements Option7ToolContext {
   principalPolicy(): PrincipalScopePolicy | readonly string[] {
     return this.deps.principalScopePolicy !== undefined ? this.deps.principalScopePolicy : this.deps.principals.map(p => p.id)
   }
-
   allowedPrincipalIds(): readonly string[] {
     const policy = this.principalPolicy()
     return 'allowedPrincipalIds' in policy ? policy.allowedPrincipalIds : policy
   }
 
   checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined { return this.succeededGets.get(origin)?.get(dedupKey) }
-
   recordSucceededGet(origin: string, dedupKey: string, entry: { status: number; exchangeId: string }): void {
     let byKey = this.succeededGets.get(origin)
     if (!byKey) { byKey = new Map(); this.succeededGets.set(origin, byKey) }
     byKey.set(dedupKey, entry)
   }
-
   invalidateOriginGets(origin: string): void { this.succeededGets.delete(origin) }
-
   capabilityHeaders(capabilityId: string | undefined): Record<string, string> {
     if (capabilityId === undefined) return {}
     const record = this.vault.get(capabilityId)
@@ -665,15 +658,12 @@ class Option7Engine implements Option7ToolContext {
     if (record.transport.kind === 'signing_key') return {}
     return { [record.transport.headerName ?? 'x-api-key']: record.value }
   }
-
   rawCapture(response: EngineHttpResponse): RawResponseCapture | undefined {
     return RAW_CAPTURES.get(response)
   }
-
   markExchangeVerified(exchangeId: string): void {
     if (exchangeId) this.verifiedExchangeIds.add(exchangeId)
   }
-
   recordExchange(input: {
     origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
@@ -761,17 +751,7 @@ class Option7Engine implements Option7ToolContext {
   private assetConcurrency(): number { const raw = this.deps.assetConcurrency; return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(8, Math.max(1, Math.floor(raw))) : DEFAULT_ASSET_CONCURRENCY }
   private preferredOriginForAsset(asset: CrownJewelAsset): string { return asset.origins.find(o => o.startsWith('http://') || o.startsWith('https://')) ?? this.allowedOrigins[0] ?? 'http://127.0.0.1' }
   private emitFact(fact: Option7FactRecord): void { try { this.deps.onFact?.(fact) } catch { /* ignore */ } }
-  /** V10-P2: default-OFF; plan-only, deterministic, zero probes. Never flips an engine stage on its own. */
-  private emitMatrixSweepNote(): void {
-    if (!isV10MatrixSweepEnabled()) return
-    const plan = buildMatrixSweepPlan({
-      catalog: this.deps.wireCatalog ?? null, ledger: this.deps.personaLedger ?? null,
-      ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}),
-    })
-    const c = plan.counts
-    this.notes.push(`[v10-matrix-sweep] ${plan.sweepId}: ${plan.slots.length} slot(s) primary=${c.cross_tenant_primary_id} secondary=${c.cross_tenant_secondary_fk} intra=${c.intra_tenant_role_premise} mass=${c.permissive_mass_assignment}`)
-    this.emitFact({ kind: 'note', origin: this.allowedOrigins[0] ?? 'http://127.0.0.1', summary: `V10 matrix sweep planned ${plan.slots.length} deterministic slot(s).`, data: { sweepId: plan.sweepId, slots: plan.slots.length, skipped: plan.skipped.length } })
-  }
+  private emitMatrixSweepNote(): void { const note = buildMatrixSweepPlanNote({ enabled: isV10MatrixSweepEnabled(), origin: this.allowedOrigins[0] ?? 'http://127.0.0.1', ...this.deps }); if (note) { this.notes.push(note.note); this.emitFact(note.fact) } }
   /** World state: stable run snapshot in the system prompt (prefix-cache safe) + changed live render as a trailing ephemeral user message; specialists: user brief. */
   private withLiveWorldState(messages: readonly ContextMessage[], into: 'system' | 'user'): readonly ContextMessage[] {
     const initial = this.deps.initialWorldState ?? ''; let live = initial; try { if (this.deps.renderWorldState) live = this.deps.renderWorldState() } catch (err) { if (!this.worldStateFailed) { this.worldStateFailed = true; this.notes.push(`world state render failed (using initial snapshot): ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) } }

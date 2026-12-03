@@ -99,6 +99,28 @@ const DEFAULT_PERSONAS: readonly MatrixSweepPersona[] = Object.freeze([
   Object.freeze({ persona: 'anon', tenant: 'public', role: 'anon', anonymous: true }),
 ])
 
+/** Engine facts are host-side records; this is the subset of deps the note builder reads (nothing else is touched). */
+export interface MatrixSweepNoteDeps {
+  /** Explicit opt-in (`isV10MatrixSweepEnabled()`); `false` emits no note and no fact, keeping the run byte-identical. */
+  readonly enabled: boolean
+  /** Approved origin the evidence-bus fact is attributed to. */
+  readonly origin: string
+  readonly wireCatalog?: WireTemplateCatalog | null
+  readonly personaLedger?: PersonaObjectLedger | null
+  readonly dataAccessObligations?: readonly DataAccessObligation[]
+}
+
+/** Run note plus evidence-bus fact payload for a planned matrix sweep. */
+export interface MatrixSweepPlanNote {
+  readonly note: string
+  readonly fact: {
+    readonly kind: 'note'
+    readonly origin: string
+    readonly summary: string
+    readonly data: { readonly sweepId: string; readonly slots: number; readonly skipped: number }
+  }
+}
+
 /** True only when `KOVO_V10_MATRIX_SWEEP` is explicitly `1` / `true` (default-OFF). */
 export function isV10MatrixSweepEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
   const raw = env[KOVO_V10_MATRIX_SWEEP_ENV]?.trim().toLowerCase()
@@ -322,4 +344,25 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
     skipped: Object.freeze(skipped.map(s => Object.freeze({ ...s }))),
     counts: Object.freeze(counts),
   })
+}
+
+/**
+ * V10-P2: default-OFF; plan-only, deterministic, zero probes. Never flips an engine stage on its own.
+ * Returns `null` when the sweep is disabled so the caller emits nothing; pure (no I/O, clock, RNG or model calls).
+ */
+export function buildMatrixSweepPlanNote(deps: MatrixSweepNoteDeps): MatrixSweepPlanNote | null {
+  if (!deps.enabled) return null
+  const plan = buildMatrixSweepPlan({
+    catalog: deps.wireCatalog ?? null, ledger: deps.personaLedger ?? null,
+    ...(deps.dataAccessObligations ? { obligations: deps.dataAccessObligations } : {}),
+  })
+  const c = plan.counts
+  return {
+    note: `[v10-matrix-sweep] ${plan.sweepId}: ${plan.slots.length} slot(s) primary=${c.cross_tenant_primary_id} secondary=${c.cross_tenant_secondary_fk} intra=${c.intra_tenant_role_premise} mass=${c.permissive_mass_assignment}`,
+    fact: {
+      kind: 'note', origin: deps.origin,
+      summary: `V10 matrix sweep planned ${plan.slots.length} deterministic slot(s).`,
+      data: { sweepId: plan.sweepId, slots: plan.slots.length, skipped: plan.skipped.length },
+    },
+  }
 }
