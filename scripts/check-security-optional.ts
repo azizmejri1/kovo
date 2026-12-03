@@ -672,7 +672,7 @@ export function writeRemovalOnlyBaseline(
   return { writtenKeys: nextKeys, prunedCount }
 }
 
-function main() {
+export function main(): void {
   const args = process.argv.slice(2)
   const jsonMode = args.includes('--json')
   const writeBaseline = args.includes('--write-baseline')

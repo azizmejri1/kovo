@@ -560,7 +560,7 @@ function parseArgs(argv: string[]): FixProvenanceOptions & { json: boolean } {
   return opts
 }
 
-function main(): void {
+export function main(): void {
   const opts = parseArgs(process.argv.slice(2))
   const report = runFixProvenanceCheck(opts)
   if (opts.json) {

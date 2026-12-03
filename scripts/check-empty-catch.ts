@@ -333,8 +333,7 @@ function parseArgs(argv: string[]): { rootDir?: string; json: boolean; help: boo
   return out
 }
 
-const isMain = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url
-if (isMain) {
+export function main(): void {
   const args = parseArgs(process.argv.slice(2))
   if (args.help) {
     console.log('Usage: node scripts/check-empty-catch.ts [--root <dir>] [--json]')
@@ -355,4 +354,9 @@ if (isMain) {
     }
   }
   process.exit(result.ok ? 0 : 1)
+}
+
+const isMain = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url
+if (isMain) {
+  main()
 }

@@ -351,7 +351,7 @@ function usage(): string {
   return 'Usage: node scripts/check-boundaries-fast.ts [--root <dir>] [--json] [-h|--help]'
 }
 
-function main(argv: readonly string[]): number {
+export function main(argv: readonly string[]): number {
   let root: string | undefined
   let json = false
   for (let i = 0; i < argv.length; i += 1) {
