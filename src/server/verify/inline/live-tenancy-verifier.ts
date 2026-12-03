@@ -19,8 +19,9 @@ import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import {
   buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
-  findMarkerField, isBenignFieldOnlyPatchExchange, isCleanEmptyQueryGet, isValidBaselineId,
-  registerBaselineIdsFromExchange, responseHasRoleField,
+  findMarkerField, hasSecondaryFkWriteSignal, isBenignFieldOnlyPatchExchange, isCleanEmptyQueryGet, isValidBaselineId,
+  parsePathAndQuery, registerBaselineIdsFromExchange, resolveSecondaryFkWritePlan, responseHasRoleField,
+  sameConcretePathAndQuery,
 } from './live-tenancy-baseline-helpers.ts'
 
 export { buildMinimalTenancyReplaySpec, registerBaselineIdsFromExchange }
@@ -189,16 +190,6 @@ function buildPersonaDirectory(personas: ReadonlyMap<string, ResolvedPersona>): 
   return map
 }
 
-function parsePathAndQuery(pathAndQuery: string): { path: string; query?: Record<string, string> } {
-  const raw = pathAndQuery.startsWith('/') ? pathAndQuery : `/${pathAndQuery}`
-  const qIdx = raw.indexOf('?')
-  if (qIdx < 0) return { path: raw }
-  const path = raw.slice(0, qIdx) || '/'
-  const query: Record<string, string> = {}
-  for (const [k, v] of new URLSearchParams(raw.slice(qIdx + 1))) query[k] = v
-  return Object.keys(query).length > 0 ? { path, query } : { path }
-}
-
 function toKernelExchange(ex: RecordedRequestExchange, seq: number, dir: ReadonlyMap<string, HostPersonaIdentity>): TenancyCanaryExchange & IntraTenantRbacExchange {
   const pKey = norm(ex.persona)
   const ident = pKey && pKey !== 'anon' && pKey !== 'anonymous' ? dir.get(pKey) ?? null : null
@@ -242,13 +233,6 @@ function exchangeTextHas(ex: TenancyCanaryExchange, token: string, scope: 'req' 
   return false
 }
 
-function sameConcretePathAndQuery(a: TenancyCanaryExchange, b: TenancyCanaryExchange): boolean {
-  if (pathOnly(a.path) !== pathOnly(b.path)) return false
-  const qa = a.query ?? {}, qb = b.query ?? {}
-  const ka = Object.keys(qa).sort(), kb = Object.keys(qb).sort()
-  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && qa[k] === qb[k])
-}
-
 /** True iff the host transcript includes exchanges from at least two distinct authenticated personas in the run grant. */
 export function hasGenuineMultiPersonaExchanges(
   recordedExchanges: readonly RecordedRequestExchange[],
@@ -286,15 +270,19 @@ export function selectSecondaryTenancyOracle(
   if (!probeIdent || !probeIdent.tenant) return null
 
   const probeIsRead = decodeProtocolRequest({ origin: probeRaw.origin, method: probeRaw.method, path: probeRaw.pathAndQuery, ...(probeRaw.requestHeaders ? { headers: probeRaw.requestHeaders } : {}), ...(probeRaw.requestJson !== undefined ? { body: probeRaw.requestJson } : probeRaw.requestBody !== undefined ? { body: probeRaw.requestBody } : {}) }).isReadOperation
+  const otherTenantBaselineIds = new Set<string>()
+  for (const ex of recordedExchanges) {
+    const id = dir.get(norm(ex.persona))
+    if (id?.tenant && id.tenant !== probeIdent.tenant && ex.status >= 200 && ex.status < 300
+      && isCleanEmptyQueryGet({ method: ex.method, path: ex.pathAndQuery, ...(ex.requestHeaders ? { requestHeaders: ex.requestHeaders } : {}), ...(ex.requestBody !== undefined ? { requestBody: ex.requestBody } : {}) })) {
+      for (const bid of extractBaselineObjectIds(ex.responseJson)) otherTenantBaselineIds.add(bid)
+    }
+  }
   const hasCrossTenantCanary = (
     hostMintLedger.some(m => (m.purpose === 'victim_seed' && TENANCY_CANARY_RE.test(m.canary) || (probeIsRead && m.purpose === 'victim_baseline_id' && isValidBaselineId(m.canary))) && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== probeIdent.tenant)
     || [...dir.values()].some(p => p.tenant && p.tenant !== probeIdent.tenant && p.canaryMarkers.some(c => TENANCY_CANARY_RE.test(c)))
-    || (probeIsRead && recordedExchanges.some(ex => {
-      const id = dir.get(norm(ex.persona))
-      return id !== undefined && id.tenant !== null && id.tenant !== probeIdent.tenant && ex.status >= 200 && ex.status < 300
-        && isCleanEmptyQueryGet({ method: ex.method, path: ex.pathAndQuery, ...(ex.requestHeaders ? { requestHeaders: ex.requestHeaders } : {}), ...(ex.requestBody !== undefined ? { requestBody: ex.requestBody } : {}) })
-        && extractBaselineObjectIds(ex.responseJson).some(bid => pathOnly(probeRaw.pathAndQuery).split('/').includes(bid))
-    }))
+    || (probeIsRead && [...otherTenantBaselineIds].some(bid => pathOnly(probeRaw.pathAndQuery).split('/').includes(bid)))
+    || (!probeIsRead && hasSecondaryFkWriteSignal({ probeBody: probeRaw.requestJson ?? probeRaw.requestBody, probeTenant: probeIdent.tenant, hostMintLedger, baselineIdsByOtherTenant: otherTenantBaselineIds }))
   )
   const hasOtherTenantEx = recordedExchanges.some(ex => {
     const id = dir.get(norm(ex.persona))
@@ -435,10 +423,16 @@ function evaluateLiveTenancyCanary(
   probe: TenancyCanaryExchange,
 ): LiveTenancyVerificationOutcome {
   const probeDec = decodeEx(probe)
-  const mode: TenancyCanaryMode = input.mode ?? (probeDec.req.isReadOperation ? 'read' : probe.method === 'DELETE' ? 'delete' : 'write')
   const hostMintLedger = buildHostMintLedger(allExchanges, dir, probe, input.hostMintLedger ?? [], input.ownerExchangeId)
+  const explicitOwner = input.ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === input.ownerExchangeId) : undefined
+  const secFkPlan = (input.mode === 'secondary_fk_write' || (!input.mode && !probeDec.req.isReadOperation && probe.method !== 'DELETE'))
+    ? resolveSecondaryFkWritePlan({ allExchanges, probe, hostMintLedger, ...(explicitOwner ? { explicitOwner } : {}) })
+    : null
+  const hasVictimSeed = hostMintLedger.some(m => m.purpose === 'victim_seed' && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant))
+  const useSecFk = Boolean(secFkPlan && (input.mode === 'secondary_fk_write' || secFkPlan.complete || !hasVictimSeed))
+  const mode: TenancyCanaryMode = useSecFk ? 'secondary_fk_write' : (input.mode ?? (probeDec.req.isReadOperation ? 'read' : probe.method === 'DELETE' ? 'delete' : 'write'))
   const victimMints = hostMintLedger.filter(m =>
-    (m.purpose === 'victim_seed' || (mode === 'read' && m.purpose === 'victim_baseline_id'))
+    (m.purpose === 'victim_seed' || ((mode === 'read' || mode === 'secondary_fk_write') && m.purpose === 'victim_baseline_id'))
     && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant))
   if (victimMints.length === 0) {
     return {
@@ -449,7 +443,6 @@ function evaluateLiveTenancyCanary(
     }
   }
 
-  const explicitOwner = input.ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === input.ownerExchangeId) : undefined
   const findAnchorForMint = (mint: HostCanaryMintRecord): TenancyCanaryExchange | undefined => {
     if (mint.purpose === 'victim_baseline_id') {
       const isCleanVictimGet = (ex: TenancyCanaryExchange) => norm(ex.actorPersona) === norm(mint.ownerPersona) && (ex.seq ?? 0) < (probe.seq ?? 0) && ex.status >= 200 && ex.status < 300 && isCleanEmptyQueryGet(ex) && extractBaselineObjectIds(ex.responseJson).includes(mint.canary)
@@ -476,19 +469,20 @@ function evaluateLiveTenancyCanary(
   const seedMints = victimMints.filter(m => m.purpose === 'victim_seed')
   const baselineMints = victimMints.filter(m => m.purpose === 'victim_baseline_id')
   const probeTargetsBaseline = (m: HostCanaryMintRecord): boolean => pathOnly(probe.path).split('/').includes(m.canary) || exchangeTextHas(probe, m.canary, 'res')
-  let selectedMint = (explicitOwner ? seedMints.find(m => exchangeTextHas(explicitOwner, m.canary, 'any')) : undefined)
+  let selectedMint = useSecFk && secFkPlan ? secFkPlan.victimMint
+    : (explicitOwner ? seedMints.find(m => exchangeTextHas(explicitOwner, m.canary, 'any')) : undefined)
     ?? seedMints.find(m => mode === 'read' && exchangeTextHas(probe, m.canary, 'res') && findAnchorForMint(m) !== undefined)
     ?? seedMints.find(m => { const anc = findAnchorForMint(m); return Boolean(anc && (mode === 'read' || findAfterForAnchor(anc))) })
     ?? seedMints.find(m => findAnchorForMint(m) !== undefined)
     ?? baselineMints.find(m => { const anc = findAnchorForMint(m); return Boolean(anc && probeTargetsBaseline(m) && findAttackerBaselineExchange(allExchanges, anc, probe, norm(probe.actorTenant), m.canary)) })
     ?? baselineMints.find(m => probeTargetsBaseline(m) && findAnchorForMint(m) !== undefined)
     ?? seedMints[0] ?? baselineMints[0]
-  const anchor = selectedMint ? findAnchorForMint(selectedMint) : explicitOwner
-  const attackerBaselineExchange = selectedMint?.purpose === 'victim_baseline_id' && anchor
-    ? findAttackerBaselineExchange(allExchanges, anchor, probe, norm(probe.actorTenant), selectedMint.canary)
-    : undefined
-  const afterRead = mode !== 'read' && anchor ? findAfterForAnchor(anchor) : undefined
-  const mutationMint = mode === 'write'
+  const anchor = useSecFk && secFkPlan ? secFkPlan.victimSetupExchange : (selectedMint ? findAnchorForMint(selectedMint) : explicitOwner)
+  const attackerBaselineExchange = useSecFk && secFkPlan ? secFkPlan.attackerBaselineExchange
+    : (selectedMint?.purpose === 'victim_baseline_id' && anchor ? findAttackerBaselineExchange(allExchanges, anchor, probe, norm(probe.actorTenant), selectedMint.canary) : undefined)
+  const beforeRead = useSecFk && secFkPlan ? secFkPlan.beforeReadExchange : (mode !== 'read' ? anchor : undefined)
+  const afterRead = useSecFk && secFkPlan ? secFkPlan.afterReadExchange : (mode !== 'read' && anchor ? findAfterForAnchor(anchor) : undefined)
+  const mutationMint = useSecFk && secFkPlan ? { canary: secFkPlan.mutationCanary } : mode === 'write'
     ? hostMintLedger.find(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant) && exchangeTextHas(probe, m.canary, 'req'))
       ?? hostMintLedger.find(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant))
     : undefined
@@ -515,13 +509,14 @@ function evaluateLiveTenancyCanary(
 
   const kernelInput: TenancyCanaryInput = {
     mode, victimCanary: selectedMint?.canary ?? '', ...(mutationMint ? { mutationCanary: mutationMint.canary } : {}),
-    hostMintLedger: effectiveLedger, ...(mode === 'read' && anchor ? { victimSetupExchange: anchor } : {}),
+    ...(useSecFk && secFkPlan ? { secondaryFkField: secFkPlan.secondaryFkField } : {}),
+    hostMintLedger: effectiveLedger, ...((mode === 'read' || mode === 'secondary_fk_write') && anchor ? { victimSetupExchange: anchor } : {}),
     ...(attackerBaselineExchange ? { attackerBaselineExchange } : {}),
-    ...(mode !== 'read' && anchor ? { beforeReadExchange: anchor } : {}), probeExchange: probe,
+    ...(beforeRead ? { beforeReadExchange: beforeRead } : {}), probeExchange: probe,
     ...(afterRead ? { afterReadExchange: afterRead } : {}), controlExchanges, anonExchanges, transcript: allExchanges,
   }
   const verdict = createKernel().evaluateTenancyCanary(kernelInput)
-  const citedIds = [verdict.evidence.controlExchangeId ?? '', anchor?.exchangeId ?? '', attackerBaselineExchange?.exchangeId ?? '', probe.exchangeId, afterRead?.exchangeId ?? ''].filter(Boolean)
+  const citedIds = [verdict.evidence.controlExchangeId ?? '', anchor?.exchangeId ?? '', attackerBaselineExchange?.exchangeId ?? '', beforeRead?.exchangeId ?? '', probe.exchangeId, afterRead?.exchangeId ?? ''].filter(Boolean)
   const receiptRow = verdict.confirmed ? buildReceiptRow({
     confirmed: verdict.confirmed, vulnClass: 'cross_tenant_data_access', oracleId: 'tenancy_canary', probe, exchangeIds: citedIds, reason: verdict.reason,
     observed: `${verdict.evidence.attackerTenant ?? 'attacker'} performed cross-tenant ${mode} on ${verdict.operationKey ?? probe.path} exposing/mutating ${verdict.evidence.victimTenant ?? 'victim'} host-minted canary`,

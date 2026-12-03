@@ -21,7 +21,7 @@ import {
   type MatrixSweepTelemetry, type MatrixSweepTransport,
 } from './matrix-sweep.ts'
 import { buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, extractNestedCollectionTemplates, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint } from './matrix-sweep-protocol-slots.ts'
-import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, effectKindForOp, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
+import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, effectKindForOp, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
 export { extractRouteHintsFromObligationFile }
 import { buildWorkspaceAuditMatrix } from './multirepo-layout.ts'
 import { parsePersonaIdentity, type PersonaObjectLedger } from './persona-object-ledger.ts'
@@ -41,6 +41,7 @@ export interface MatrixSweepConfirmDeps {
   readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
   readonly onConfirmed?: (outcome: MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
   readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
+  readonly preConfirmedOpKeys?: ReadonlySet<string>
 }
 export interface MatrixSweepConfirmResult {
   readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]; readonly findingIds: readonly string[]
@@ -445,38 +446,6 @@ async function discoverBenignPatchReadbacks(
   }
   return []
 }
-function writeCanaryBody(baseObj: Record<string, unknown>, canary: string, wrapKey?: string): string {
-  if (baseObj.json && typeof baseObj.json === 'object' && !Array.isArray(baseObj.json)) return JSON.stringify({ ...baseObj, json: { ...(baseObj.json as Record<string, unknown>), title: canary, note: canary, name: canary } })
-  const base = wrapKey && baseObj[wrapKey] && typeof baseObj[wrapKey] === 'object' && !Array.isArray(baseObj[wrapKey]) ? (baseObj[wrapKey] as Record<string, unknown>) : baseObj
-  const inner: Record<string, unknown> = { ...base, title: canary, note: canary, name: canary }
-  if (wrapKey) delete inner[wrapKey]
-  return JSON.stringify(wrapKey ? { ...inner, [wrapKey]: inner } : inner)
-}
-function writeReadbackCandidates(deps: MatrixSweepConfirmDeps, a: MatrixSweepAnomaly, fkField?: string, fkVal?: string): string[] {
-  const out: string[] = [], add = (p: string) => { if (p.startsWith('/') && !out.includes(p)) out.push(p) }
-  const originL = a.origin.toLowerCase(), isTrpc = isTrpcPath(a.path), fkEnt = fkField ? normKey(fkField).replace(/id$/, '') : ''
-  if (!isTrpc && a.method.toUpperCase() !== 'POST') add(a.path)
-  if (fkEnt && fkVal) {
-    for (const r of deps.routes) {
-      if (r.origin.toLowerCase() !== originL || r.method.toUpperCase() !== 'GET' || !SEED_PARAM_SEG_RE.test(r.pathTemplate)) continue
-      if (r.pathTemplate.split('/').filter(Boolean).some(s => !SEED_PARAM_SEG_RE.test(s) && normKey(s).replace(/s$/, '') === fkEnt)) {
-        const mat = materializeMultiParamPath(r.pathTemplate, fkVal, deps.personaLedger?.list() ?? []); if (mat) add(mat)
-      }
-    }
-  }
-  if (isTrpc) {
-    const m = /^(\/(?:api\/)?trpc)\/([A-Za-z_$][\w$-]*)\./i.exec(a.path.split('?')[0] ?? ''), isApi = /^\/api\/trpc\//i.test(a.path)
-    if (m) {
-      const enc = (p: Record<string, unknown>) => `${m[1]}/${m[2]}.list?input=${encodeURIComponent(JSON.stringify(isApi ? { json: p } : p))}`
-      if (fkField && fkVal) add(enc({ [fkField]: fkVal }))
-      add(enc({}))
-    }
-  } else {
-    if (fkField && fkVal) add(`${a.path}${a.path.includes('?') ? '&' : '?'}${encodeURIComponent(fkField)}=${encodeURIComponent(fkVal)}`)
-    add(a.path)
-  }
-  return out
-}
 
 async function confirmCrossTenantWrites(
   rec: SweepRecorder, deps: MatrixSweepConfirmDeps,
@@ -485,6 +454,7 @@ async function confirmCrossTenantWrites(
 ): Promise<void> {
   for (const a of deps.anomalies ?? []) {
     if (stopped() || a.slot.kind !== 'cross_tenant_secondary_fk') continue
+    if (deps.preConfirmedOpKeys?.has(a.slot.request.operationKey) || deps.preConfirmedOpKeys?.has(`${a.method.toUpperCase()} ${a.path}`)) continue
     const seedCanary = mintTenancyCanary(), seedBodyObj = (tryParseJson(a.body) ?? {}) as Record<string, unknown>
     const inner = seedBodyObj.json && typeof seedBodyObj.json === 'object' && !Array.isArray(seedBodyObj.json) ? (seedBodyObj.json as Record<string, unknown>) : seedBodyObj
     const fkField = a.slot.request.mutationFields?.[0], fkVal = fkField && typeof inner[fkField] === 'string' ? String(inner[fkField]) : undefined
@@ -492,6 +462,10 @@ async function confirmCrossTenantWrites(
     const obl = deps.obligations?.find(o => o.kind === 'unverified_secondary_fk_binding' && entity && normKey(o.model) === normKey(entity) && !/\btrpc\b/i.test(o.file))
       ?? deps.obligations?.find(o => o.kind === 'unverified_secondary_fk_binding' && entity && normKey(o.model) === normKey(entity))
     const wrapKey = obl ? extractInputSchemaMetaFromFile(deps.repoDir, obl.file, obl.model).wrapKey : undefined
+    if (fkField && await confirmSecondaryFkWriteTarget({
+      rec, routes: deps.routes, victimOwner, crossAttacker, anon, mintCanary: mintTenancyCanary, encodeWriteBody: writeCanaryBody, recordOutcome,
+      target: { origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, baseBody: seedBodyObj, fkField, ...(fkVal ? { preferredFkVal: fkVal } : {}), ...(wrapKey ? { wrapKey } : {}), opKey: a.slot.request.operationKey },
+    })) continue
     const seedSent = await rec.send({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, body: writeCanaryBody(seedBodyObj, seedCanary, wrapKey), principalId: victimOwner.id })
     if (!seedSent || seedSent.ex.status < 200 || seedSent.ex.status >= 300) continue
     let beforeSent: { res: MatrixSweepHttpResponse; ex: RecordedExchange } | null = null, readbackPath = a.path
@@ -543,9 +517,10 @@ async function confirmIntraTenantRbac(
   const add = (t: RbacConfirmTarget) => { const k = `${t.origin}|${t.method}|${t.path}|${t.headers['Next-Action'] ?? ''}|${t.targetField}`; if (!seen.has(k)) { seen.add(k); targets.push(t) } }
   for (const a of deps.anomalies ?? []) {
     if (a.slot.kind !== 'permissive_mass_assignment' && a.slot.kind !== 'intra_tenant_role_premise') continue
-    const parsed = tryParseJson(a.body), baseBody: Record<string, unknown> = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { ...(parsed as Record<string, unknown>) } : {}
-    const orgDel = isOrgDeleteSlot(a.slot), field = orgDel ? 'deleted' : (a.slot.massAssignmentFields?.[0] ?? 'role'); delete baseBody[field]
-    add({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, baseBody, targetField: field, requiredRole: a.slot.requiredRole ?? 'owner', vulnClass: a.slot.kind === 'permissive_mass_assignment' ? 'mass_assignment' : 'bfla', opKey: a.slot.request.operationKey, ...(a.slot.request.transport === 'next-action' ? { isNextAction: true } : {}), ...(orgDel ? { isOrgDelete: true } : {}) })
+    const orgDel = isOrgDeleteSlot(a.slot), field = orgDel ? 'deleted' : (a.slot.massAssignmentFields?.[0] ?? 'role')
+    const meta = resolveSlotSchemaMeta(a.slot, deps.repoDir, deps.obligations, boundLeads)
+    const { baseBody, wrapKey } = unwrapRbacAnomalyBody(tryParseJson(a.body), field, meta.wrapKey)
+    add({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, baseBody, ...(wrapKey ? { wrapKey } : {}), targetField: field, requiredRole: a.slot.requiredRole ?? 'owner', vulnClass: a.slot.kind === 'permissive_mass_assignment' ? 'mass_assignment' : 'bfla', opKey: a.slot.request.operationKey, ...(a.slot.request.transport === 'next-action' ? { isNextAction: true } : {}), ...(orgDel ? { isOrgDelete: true } : {}) })
   }
   for (const obl of deps.obligations ?? []) {
     if (obl.kind !== 'permissive_schema_mass_assignment') continue
@@ -595,6 +570,7 @@ async function confirmIntraTenantRbac(
     let readbacks = await discoverSelfReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.path)
     if (readbacks.length === 0) readbacks = await discoverBenignPatchReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.wrapKey)
     const isSelfProfile = PROFILE_PATH_RE.test(target.path) && !target.path.split('/').some(s => s.length >= 8 && /\d/.test(s))
+    if (isRoleOp && readbacks.length > 0) await resetElevatedActorRole({ rec, target, readbacks, isSelfProfile, victimOwner, intraActor, encodeBody })
     let privBody = encodeBody(target.baseBody, target.wrapKey, Object.keys(target.baseBody).length === 0 && isSafeWrapKey(target.wrapKey) && !target.isNextAction ? { displayName: 'kovo_qa_baseline', display_name: 'kovo_qa_baseline' } : undefined, target.isNextAction)
     let privSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: privBody, principalId: victimOwner.id })
     if (privSent && (privSent.ex.status === 400 || privSent.ex.status === 422)) {
@@ -655,7 +631,7 @@ async function confirmIntraTenantRbac(
 /** Submit deterministic matrix-sweep anomalies & obligations directly through the confirmation kernel at `$0.00` LLM. */
 export async function confirmMatrixSweepAnomalies(deps: MatrixSweepConfirmDeps): Promise<MatrixSweepConfirmResult> {
   const now = deps.now ?? (() => Date.now()), startedAt = now(), actors = resolveMatrixSweepActors(deps.principals)
-  const rec = new SweepRecorder(deps, actors.byId), confirmed: MatrixTenancyCorroborationOutcome[] = [], findingIds: string[] = [], rejectedReasons: string[] = [], confirmedOpKeys = new Set<string>()
+  const rec = new SweepRecorder(deps, actors.byId), confirmed: MatrixTenancyCorroborationOutcome[] = [], findingIds: string[] = [], rejectedReasons: string[] = [], confirmedOpKeys = new Set<string>(deps.preConfirmedOpKeys ?? [])
   let attempted = 0, rejected = 0
   const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= MAX_CONFIRM_DURATION_MS)
   const defaultOrigin = deps.allowedOrigins[0]?.trim().toLowerCase() ?? deps.routes[0]?.origin.trim().toLowerCase() ?? ''
@@ -730,6 +706,37 @@ export interface Option7MatrixSweepPipelineDeps {
   readonly onEvent?: MatrixSweepConfirmDeps['onEvent']
 }
 
+/** Shared pre-sweep `secondary_fk_write` confirmation for both `--no-llm` and agentic pipelines (runs before Pass-1 mutations). */
+export async function confirmPreSweepSecondaryFkObligations(deps: Pick<
+  MatrixSweepConfirmDeps,
+  'transport' | 'principals' | 'allowedOrigins' | 'routes' | 'wireCatalog' | 'personaLedger' | 'obligations' | 'repoDir' | 'hostBreaker' | 'signal' | 'shouldStop' | 'now' | 'onConfirmed' | 'onEvent'
+>): Promise<{ readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]; readonly confirmedOpKeys: ReadonlySet<string>; readonly attempted: number; readonly rejected: number }> {
+  const actors = resolveMatrixSweepActors(deps.principals)
+  const defaultOrigin = (deps.allowedOrigins[0] ?? deps.routes[0]?.origin ?? '').trim().toLowerCase()
+  const confirmed: MatrixTenancyCorroborationOutcome[] = []
+  let attempted = 0, rejected = 0
+  if (!defaultOrigin || !actors.victimOwner || !actors.crossAttacker || !(deps.obligations ?? []).some(o => o.kind === 'unverified_secondary_fk_binding')) {
+    return { confirmed, confirmedOpKeys: new Set<string>(), attempted, rejected }
+  }
+  const now = deps.now ?? (() => Date.now()), startedAt = now()
+  const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= MAX_CONFIRM_DURATION_MS)
+  const rec = new SweepRecorder(deps, actors.byId)
+  const confirmedOpKeys = await runPreSweepSecondaryFkConfirm({
+    rec, defaultOrigin, routes: deps.routes, obligations: deps.obligations, repoDir: deps.repoDir, personaLedger: deps.personaLedger,
+    victimOwner: actors.victimOwner, crossAttacker: actors.crossAttacker, anon: actors.anon,
+    mintCanary: mintTenancyCanary, encodeWriteBody: writeCanaryBody, stopped,
+    recordOutcome: o => {
+      attempted += 1
+      if (o.confirmed) {
+        confirmed.push(o)
+        const p = deps.onConfirmed?.(o)
+        deps.onEvent?.('v10.matrix_sweep.confirmed', `Matrix sweep confirmed ${o.oracleId} on ${o.method} ${o.path}`, { oracleId: o.oracleId, vulnClass: o.vulnClass, origin: o.origin, method: o.method, path: o.path, exchangeIds: [...o.exchangeIds], ...(p?.findingId ? { findingId: p.findingId } : {}) })
+      } else rejected += 1
+    },
+  })
+  return { confirmed, confirmedOpKeys, attempted, rejected }
+}
+
 /** Shared live Option 7 matrix-sweep pipeline: enrich static routes -> seed `victimOwner` baselines -> execute deterministic sweep -> confirm via kernel. */
 export async function runOption7MatrixSweepPipeline(deps: Option7MatrixSweepPipelineDeps): Promise<{
   readonly result: MatrixSweepResult; readonly remainingLeads: readonly ExecutableLeadInput[]; readonly telemetry: MatrixSweepTelemetry
@@ -745,6 +752,13 @@ export async function runOption7MatrixSweepPipeline(deps: Option7MatrixSweepPipe
     transport: deps.transport, routes, principals: deps.principals, allowedOrigins: deps.allowedOrigins,
     wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}),
     ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}),
+  })
+  const preConf = await confirmPreSweepSecondaryFkObligations({
+    transport: deps.transport, principals: deps.principals, allowedOrigins: deps.allowedOrigins, routes,
+    wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.obligations ? { obligations: deps.obligations } : {}),
+    ...(deps.repoDir ? { repoDir: deps.repoDir } : {}), ...(deps.signal ? { signal: deps.signal } : {}),
+    ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}),
+    ...(deps.onConfirmed ? { onConfirmed: deps.onConfirmed } : {}), ...(deps.onEvent ? { onEvent: deps.onEvent } : {}),
   })
   const res = await executeMatrixSweep({
     enabled: true, allowedOrigins: deps.allowedOrigins, routes, principals: deps.principals, transport: deps.transport,
@@ -762,8 +776,9 @@ export async function runOption7MatrixSweepPipeline(deps: Option7MatrixSweepPipe
     ...(deps.repoDir ? { repoDir: deps.repoDir } : {}), ...(deps.signal ? { signal: deps.signal } : {}),
     ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}),
     ...(deps.onConfirmed ? { onConfirmed: deps.onConfirmed } : {}), ...(deps.onEvent ? { onEvent: deps.onEvent } : {}),
+    ...(preConf.confirmedOpKeys.size > 0 ? { preConfirmedOpKeys: preConf.confirmedOpKeys } : {}),
   }) : null
-  const merged: MatrixSweepResult = conf ? { ...res, confirmedCount: conf.confirmed.length } : res
+  const merged: MatrixSweepResult = (conf || preConf.confirmed.length > 0) ? { ...res, confirmedCount: preConf.confirmed.length + (conf?.confirmed.length ?? 0) } : res
   const telemetry = formatMatrixSweepSummary(merged, deps.allowedOrigins[0] ?? 'http://127.0.0.1')
   return { result: merged, remainingLeads: conf ? conf.remainingLeads : res.leadsProduced, telemetry }
 }

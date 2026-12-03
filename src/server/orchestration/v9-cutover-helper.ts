@@ -30,7 +30,7 @@ import {
   formatMatrixSweepSummary, isV10MatrixSweepEnabled, maybeRunV9Option7Engine,
   type MatrixSweepConfirmResult, type MatrixSweepResult, type MatrixSweepTransport, type V9CoverageRecorder, type V9LiveSeamHost,
 } from '../v9/index.ts'
-import { seedAuthenticatedBaselines } from '../v9/matrix-sweep-confirm.ts'
+import { confirmPreSweepSecondaryFkObligations, seedAuthenticatedBaselines } from '../v9/matrix-sweep-confirm.ts'
 import { bootstrapV9Routes, buildV9Grant, computeV9DeadlineMs, resolveV9RepoDir, toBrokerRequest } from '../v9/live-adapters.ts'
 import { createV9CoverageLedger, markV9InvestigationPhase, recordV9OriginCoverage, seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9PersonaOriginScope, type V9PriorQuarantine } from '../v9/live-seam-helpers.ts'
 import { hydratePersonaLedgerFromStorage, PersonaObjectLedger } from '../v9/persona-object-ledger.ts'
@@ -183,15 +183,18 @@ export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env
     const routes = enrichMatrixSweepRoutes({ baseRoutes: bootstrapV9Routes(host.storage, run), primaryOrigin, repoDir, obligations, policyLeads, sdlOperations })
     if (primaryOrigin && approvedOrigins.length > 0 && !host.signal.aborted) {
       await seedAuthenticatedBaselines({ transport: brokerTransport, routes, principals, allowedOrigins: approvedOrigins, wireCatalog, personaLedger, sdlOperations, hostBreaker: breaker, signal: host.signal, shouldStop })
+      const onConfirmed = (outcome: Parameters<typeof persistMatrixTenancyFinding>[0]['outcome']) => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) confirmedPersisted += 1; return p }
+      const onEvent = (kind: string, message: string, detail: Record<string, unknown>) => { try { host.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail }) } catch { /* ignore */ } }
+      const preConf = await confirmPreSweepSecondaryFkObligations({ transport: brokerTransport, principals, allowedOrigins: approvedOrigins, routes, wireCatalog, personaLedger, obligations, repoDir, hostBreaker: breaker, signal: host.signal, shouldStop, onConfirmed, onEvent })
       sweep = await executeMatrixSweep({ enabled: true, allowedOrigins: approvedOrigins, routes, principals, transport: brokerTransport, wireCatalog, personaLedger, obligations, policyLeads, sdlOperations, hostBreaker: breaker, signal: host.signal, shouldStop, env })
       confirm = await confirmMatrixSweepAnomalies({
         anomalies: sweep.anomalies ?? [], leadsProduced: sweep.leadsProduced, transport: brokerTransport, principals, allowedOrigins: approvedOrigins, routes, wireCatalog, personaLedger, obligations, policyLeads, sdlOperations, runtimeServerActions, repoDir, hostBreaker: breaker, signal: host.signal, shouldStop,
-        onConfirmed: outcome => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) confirmedPersisted += 1; return p },
-        onEvent: (kind, message, detail) => { try { host.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail }) } catch { /* ignore */ } },
+        onConfirmed, onEvent, ...(preConf.confirmedOpKeys.size > 0 ? { preConfirmedOpKeys: preConf.confirmedOpKeys } : {}),
       })
-      const tel = formatMatrixSweepSummary({ ...sweep, confirmedCount: confirm.confirmed.length }, primaryOrigin)
+      const totalConfirmed = preConf.confirmed.length + confirm.confirmed.length
+      const tel = formatMatrixSweepSummary({ ...sweep, confirmedCount: totalConfirmed }, primaryOrigin)
       try { host.storage.addFact(run, assignment, { kind: tel.fact.kind, origin: tel.fact.origin, summary: tel.fact.summary.slice(0, 320), data: tel.fact.data, secrets }) } catch { /* ignore */ }
-      try { host.storage.event(run.id, 'v10.matrix_sweep.completed', tel.note, { mode: 'no_llm', sweepId: sweep.sweepId, slotsPlanned: sweep.slotsPlanned, slotsExecuted: sweep.slotsExecuted, anomaliesFound: sweep.anomaliesFound, confirmAttempted: confirm.attempted, confirmRejected: confirm.rejected, confirmedPersisted, probesSent, obligationsCount: obligations.length, policyLeadsCount: policyLeads.length, elapsedMs: Date.now() - startedAt }) } catch { /* ignore */ }
+      try { host.storage.event(run.id, 'v10.matrix_sweep.completed', tel.note, { mode: 'no_llm', sweepId: sweep.sweepId, slotsPlanned: sweep.slotsPlanned, slotsExecuted: sweep.slotsExecuted, anomaliesFound: sweep.anomaliesFound, confirmAttempted: preConf.attempted + confirm.attempted, confirmRejected: preConf.rejected + confirm.rejected, confirmedPersisted, probesSent, obligationsCount: obligations.length, policyLeadsCount: policyLeads.length, elapsedMs: Date.now() - startedAt }) } catch { /* ignore */ }
     }
   } finally { closeMatrixNoLlmRun(host, run, assignment.id, wireCatalog, breaker, secrets, disposeClones, releaseLiveClaim, confirmedPersisted, probesSent) }
   return { sweep, confirm, probesSent, confirmedPersisted }
