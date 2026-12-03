@@ -109,6 +109,10 @@ export const CONFIRMATION_ENTRY_ROOTS: ReadonlyArray<{
   { file: 'src/server/kernel/support/structural-diff.ts', symbols: ['structuralDiffNormalized', 'intersectStructuralDeltas'] },
   // W4-A3 pure boolean-pair minting/parity guard (zero I/O, zero purity violations).
   { file: 'src/server/kernel/support/boolean-pair.ts', symbols: ['mintHostBooleanPair', 'verifyBooleanArmBaseParity'] },
+  // V10-P2: pure host-minted tenancy-canary and intra-tenant RBAC verdict oracles, bound on the `createKernel()`
+  // facade (not dispatched through `terminal-oracle-registry.ts`, so the call-graph walk cannot discover them).
+  { file: 'src/server/kernel/oracles/tenancy-canary.ts', symbols: ['evaluateTenancyCanary'] },
+  { file: 'src/server/kernel/oracles/intra-tenant-rbac.ts', symbols: ['evaluateIntraTenantRbac'] },
 ])
 
 /**

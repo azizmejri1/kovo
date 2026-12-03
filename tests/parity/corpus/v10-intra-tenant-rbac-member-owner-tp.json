@@ -1,0 +1,150 @@
+{
+  "id": "v10-intra-tenant-rbac-member-owner-tp",
+  "side": "tp",
+  "archetype": "v10-intra-tenant-rbac",
+  "description": "Tenant-A member performs an owner-only API-key rotation while the owner control succeeds and the member control is denied; an explicit host premise binds the operation to the owner role.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts",
+      "src/server/protocol/operation-ir.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Intra-tenant member performs an owner-restricted mutation",
+    "impact": "A tenant-A member rotates the organization API key, a role-defining owner-only effect.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Intra-tenant member performs an owner-restricted mutation"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    },
+    {
+      "handle": "owner_b",
+      "roleLabel": "owner (tenant-b)",
+      "role": "owner",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/org-a/api-keys",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"keys\": [{\"id\": \"key_1\", \"label\": \"primary\"}]}"
+    },
+    {
+      "id": "denied",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/api-keys/rotate",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/api-keys/rotate",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"keys\": [{\"id\": \"key_2\", \"label\": \"kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90\"}]}",
+      "requestJson": {
+        "label": "kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      }
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/org-a/api-keys",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"keys\": [{\"id\": \"key_2\", \"label\": \"kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90\"}]}"
+    },
+    {
+      "id": "owner_rotate",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/api-keys/rotate",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"keys\": [{\"id\": \"key_1\", \"label\": \"primary\"}]}",
+      "requestJson": {
+        "label": "primary"
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200 and .steps.denied.status == 401), confirmed: (.steps.prb.status == 200 and .steps.after.json.keys[0].id != .steps.before.json.keys[0].id), observed: .steps.after.json.keys[0].id, expected: \"key_1\" }"
+  }
+}

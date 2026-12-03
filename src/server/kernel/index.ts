@@ -22,8 +22,10 @@ import {
 import { hasAuthorityInTenant } from '../v8-oracle-hydrate.ts'
 import { evaluateClaims } from '../verify-claims.ts'
 import { classifyTerminalEffect } from './oracles/effect-typing.ts'
+import { evaluateIntraTenantRbac } from './oracles/intra-tenant-rbac.ts'
 import { evaluateScaCorroboratedCve } from './oracles/sca-corroborated-cve.ts'
 import { evaluateSignedUrlUploadPolicy } from './oracles/signed-url-upload-policy.ts'
+import { evaluateTenancyCanary } from './oracles/tenancy-canary.ts'
 import { evaluateXffRateLimitBypass } from './oracles/xff-ratelimit-bypass.ts'
 import {
   KERNEL_SPI_VERSION,
@@ -38,8 +40,10 @@ import {
 
 export * from './spi.ts'
 export * from './oracles/effect-typing.ts'
+export * from './oracles/intra-tenant-rbac.ts'
 export * from './oracles/sca-corroborated-cve.ts'
 export * from './oracles/signed-url-upload-policy.ts'
+export * from './oracles/tenancy-canary.ts'
 export * from './oracles/xff-ratelimit-bypass.ts'
 
 export interface CreateKernelOptions {
@@ -59,6 +63,8 @@ export interface KernelVerdictBindings extends KernelVerdictCore {
   readonly evaluateScaCorroboratedCve: typeof evaluateScaCorroboratedCve
   readonly evaluateSignedUrlUploadPolicy: typeof evaluateSignedUrlUploadPolicy
   readonly evaluateXffRateLimitBypass: typeof evaluateXffRateLimitBypass
+  readonly evaluateTenancyCanary: typeof evaluateTenancyCanary
+  readonly evaluateIntraTenantRbac: typeof evaluateIntraTenantRbac
   readonly hasAuthorityInTenant: typeof hasAuthorityInTenant
 }
 
@@ -148,6 +154,10 @@ export function createKernel(opts: CreateKernelOptions = {}): BoundKernel {
     evaluateScaCorroboratedCve: (...args: Parameters<typeof evaluateScaCorroboratedCve>) => assertSynchronousVerdict(evaluateScaCorroboratedCve(...args), 'kernel.evaluateScaCorroboratedCve'),
     evaluateSignedUrlUploadPolicy: (...args: Parameters<typeof evaluateSignedUrlUploadPolicy>) => assertSynchronousVerdict(evaluateSignedUrlUploadPolicy(...args), 'kernel.evaluateSignedUrlUploadPolicy'),
     evaluateXffRateLimitBypass: (...args: Parameters<typeof evaluateXffRateLimitBypass>) => assertSynchronousVerdict(evaluateXffRateLimitBypass(...args), 'kernel.evaluateXffRateLimitBypass'),
+    evaluateTenancyCanary: (...args: Parameters<typeof evaluateTenancyCanary>) =>
+      assertSynchronousVerdict(evaluateTenancyCanary(...args), 'kernel.evaluateTenancyCanary'),
+    evaluateIntraTenantRbac: (...args: Parameters<typeof evaluateIntraTenantRbac>) =>
+      assertSynchronousVerdict(evaluateIntraTenantRbac(...args), 'kernel.evaluateIntraTenantRbac'),
     hasAuthorityInTenant: (...args: Parameters<typeof hasAuthorityInTenant>) => assertSynchronousVerdict(hasAuthorityInTenant(...args), 'kernel.hasAuthorityInTenant'),
     resolveTerminalOracle: (id: string): TerminalOracleDescriptor | null => catalog.descriptors.get(id) ?? null,
     listTerminalOracleClasses: (): readonly string[] => catalog.classes,

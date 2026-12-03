@@ -1,0 +1,116 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-after-readback-persona",
+  "description": "The attacker's DELETE probe returns 2xx but does nothing, and the after-readback is performed by a DIFFERENT victim-tenant persona that gets 404 because of per-user visibility. A 404 for another persona does not prove deletion, so the after-readback must be the exact anchor persona (`normStr(after.actorPersona) === normStr(anchor.actorPersona)`) for both write and delete. Rejected with `after_readback_persona_mismatch` (R3-05 B12).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/protocol/operation-ir.ts"
+    ],
+    "classes": ["bola", "authorization"]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Another tenant persona's 404 does not prove the attacker deleted the record",
+    "impact": "The record still exists; a different victim-tenant persona merely lacks visibility.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Another tenant persona's 404 does not prove the attacker deleted the record"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": { "confirmed": false },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/9001",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"id\": 9001, \"tenant_id\": \"tenant-a\", \"secret\": \"kovo_tc_19c4f7a2d8e6b0c3a5f9d1e7b3c8a0f2\"}"
+    },
+    {
+      "id": "delete_probe",
+      "arm": "probe",
+      "role": "probe",
+      "method": "DELETE",
+      "pathAndQuery": "/api/items/9001",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"deleted\": true, \"id\": 9001}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "DELETE",
+      "pathAndQuery": "/api/items/9001",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "after_other_persona",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/9001",
+      "persona": "member_a",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200 and .steps.anon_same_object.status == 401), confirmed: (.steps.delete_probe.status == 200 and .steps.after_other_persona.status == 404 and .steps.after_other_persona.persona == .steps.before.persona), expected: \"rejected: after_readback_persona_mismatch\" }"
+  }
+}

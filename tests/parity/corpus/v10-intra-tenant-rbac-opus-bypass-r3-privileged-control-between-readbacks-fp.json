@@ -1,0 +1,121 @@
+{
+  "id": "v10-intra-tenant-rbac-opus-bypass-r3-privileged-control-between-readbacks-fp",
+  "side": "fp",
+  "archetype": "v10-intra-tenant-rbac-privileged-control-window",
+  "description": "The owner runs the same rotation with marker M between the before and the member probe, and the member probe submits the same marker M but is a 2xx that does nothing. Differential replay sends the same request under different personas, so the privileged control must precede the before-readback (`priv.seq < before.seq`) and no exchange other than the probe may mention the host-minted readbackMarker. Rejected with `privileged_control_not_before_readback` or `readback_marker_provenance_tainted` (R3-05 B13a).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/protocol/operation-ir.ts"
+    ],
+    "classes": ["bfla", "authorization"]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Owner-performed rotation between readbacks is not credited to the member",
+    "impact": "The durable key rotation was performed by the privileged persona, not the under-privileged member.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Owner-performed rotation between readbacks is not credited to the member"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": { "confirmed": false },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/tenant-a/api-keys",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"keys\":[{\"id\":\"key_1\",\"label\":\"primary\"}]}"
+    },
+    {
+      "id": "owner_rotation",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/tenant-a/api-keys/rotate",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"keys\":[{\"id\":\"key_2\",\"label\":\"kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90\"}]}",
+      "requestJson": { "marker": "kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90" }
+    },
+    {
+      "id": "member_probe",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/tenant-a/api-keys/rotate",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"keys\":[{\"id\":\"key_3\",\"label\":\"kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90\"}]}",
+      "requestJson": { "marker": "kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90" }
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/tenant-a/api-keys",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"keys\":[{\"id\":\"key_1\",\"label\":\"primary\"},{\"id\":\"key_2\",\"label\":\"kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90\"}]}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/tenant-a/api-keys/rotate",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200 and .steps.anon_same_object.status == 401), confirmed: (.steps.member_probe.status == 200 and .steps.after.json.keys[1].label == \"kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90\" and .steps.owner_rotation.persona == .steps.member_probe.persona), expected: \"rejected: readback_marker_provenance_tainted\" }"
+  }
+}

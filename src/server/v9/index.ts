@@ -65,6 +65,8 @@ export { extractDeepEntityIds, hydratePersonaLedgerFromStorage, parsePersonaIden
 export type { DeepExtractedEntityId, LiveResponseIngestInput, PersonaHint, PersonaObjectEntry, PersonaObjectMintSource, PersonaObjectQuery, PersonaRoleKind } from './persona-object-ledger.ts'
 export { buildRedactedBodySkeleton, extractSafeProtocolHeaders, getRunWireCatalog, registerRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog } from './wire-template-catalog.ts'
 export type { RedactedBodySkeleton, WireBodyKind, WireExemplar, WireExemplarCaptureInput, WireProtocolHeaders } from './wire-template-catalog.ts'
+export { buildMatrixSweepPlan, isV10MatrixSweepEnabled, KOVO_V10_MATRIX_SWEEP_ENV } from './matrix-sweep.ts'
+export type { MatrixSweepInput, MatrixSweepOracleId, MatrixSweepPersona, MatrixSweepPlan, MatrixSweepRequest, MatrixSweepSkip, MatrixSweepSlot, MatrixSweepSlotKind } from './matrix-sweep.ts'
 export { planWhiteBoxHypothesesDetailed }
 export type { WhiteBoxPlanInput, WhiteBoxPlanStats }
 export { isV10LeadMarketEnabled, KOVO_V10_LEAD_MARKET_ENV, SpendController } from './spend-controller.ts'
@@ -611,6 +613,8 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
       principals,
       ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
       ...(seam.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: seam.edgeProtectedOrigins } : {}),
+      wireCatalog,
+      personaLedger,
       ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
       ...(codeAuditHypotheses.length > 0 ? { codeAuditHypotheses } : {}),
       ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),

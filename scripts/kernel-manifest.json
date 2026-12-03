@@ -19,8 +19,11 @@
     "src/server/kernel/invariants/state-witness.ts",
     "src/server/kernel/invariants/victim-setup-idor.ts",
     "src/server/kernel/oracles/effect-typing.ts",
+    "src/server/kernel/oracles/intra-tenant-rbac.ts",
     "src/server/kernel/oracles/sca-corroborated-cve.ts",
     "src/server/kernel/oracles/signed-url-upload-policy.ts",
+    "src/server/kernel/oracles/tenancy-canary.ts",
+    "src/server/kernel/oracles/tenancy-visibility.ts",
     "src/server/kernel/oracles/xff-ratelimit-bypass.ts",
     "src/server/kernel/receipts/composite-host.ts",
     "src/server/kernel/receipts/composite-script.ts",
@@ -90,7 +93,8 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
       ]
     },
     {
@@ -110,7 +114,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
       ]
     },
     {
@@ -174,8 +178,10 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/kernel/oracles/effect-typing.ts::re-export",
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::re-export",
         "src/server/kernel/oracles/sca-corroborated-cve.ts::re-export",
         "src/server/kernel/oracles/signed-url-upload-policy.ts::re-export",
+        "src/server/kernel/oracles/tenancy-canary.ts::re-export",
         "src/server/kernel/oracles/xff-ratelimit-bypass.ts::re-export",
         "src/server/kernel/spi.ts::re-export"
       ]
@@ -253,6 +259,17 @@
       ]
     },
     {
+      "file": "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "reasons": [
+        "call_graph_reachable",
+        "confirmation_entrypoint"
+      ],
+      "matchedExports": [
+        "evaluateIntraTenantRbac"
+      ],
+      "reachableFrom": []
+    },
+    {
       "file": "src/server/kernel/oracles/sca-corroborated-cve.ts",
       "reasons": [
         "call_graph_reachable"
@@ -270,6 +287,28 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+      ]
+    },
+    {
+      "file": "src/server/kernel/oracles/tenancy-canary.ts",
+      "reasons": [
+        "call_graph_reachable",
+        "confirmation_entrypoint"
+      ],
+      "matchedExports": [
+        "evaluateTenancyCanary"
+      ],
+      "reachableFrom": []
+    },
+    {
+      "file": "src/server/kernel/oracles/tenancy-visibility.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
+        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
     },
     {
@@ -574,7 +613,8 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
       ]
     },
     {
@@ -584,7 +624,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
       ]
     },
     {
@@ -594,7 +634,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
       ]
     },
     {
@@ -604,7 +644,8 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
       ]
     },
     {
@@ -614,7 +655,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
       ]
     },
     {
@@ -625,7 +666,9 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
-        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
+        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
     },
     {

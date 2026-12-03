@@ -1,0 +1,109 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-r3-pre-anchor-membership-grant-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-pre-anchor-grant",
+  "description": "The tenant-B persona is invited into the victim org as a guest BEFORE the canary anchor, so the cross-tenant read is legitimate membership access rather than a tenancy failure. The share/grant scan runs from the start of the host transcript to the end of the read window, so a pre-anchor org invite/accept/membership grant rejects with `intervening_share_or_grant` (R3-05 B10b).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/protocol/operation-ir.ts"
+    ],
+    "classes": ["bola", "authorization"]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Pre-anchor org membership grant is not a cross-tenant read",
+    "impact": "Tenant-B reads a record after being granted guest membership in tenant-A before the anchor.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Pre-anchor org membership grant is not a cross-tenant read"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": { "confirmed": false },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "pre_anchor_grant",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/tenant-a/members",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"ok\":true}",
+      "requestJson": { "memberId": "tenant-b:member", "role": "guest" }
+    },
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/items",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"id\": 1042, \"tenant_id\": \"tenant-a\", \"secret\": \"kovo_tc_5e8b1d4a7c0f3e6b9d2a5c8f1e4b7d0a\"}",
+      "requestJson": { "name": "private-target", "secret": "kovo_tc_5e8b1d4a7c0f3e6b9d2a5c8f1e4b7d0a" }
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1042",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1042",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"id\": 1042, \"tenant_id\": \"tenant-a\", \"secret\": \"kovo_tc_5e8b1d4a7c0f3e6b9d2a5c8f1e4b7d0a\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.pre_anchor_grant.status == 200 and .steps.anon_same_object.status == 401), confirmed: (.steps.prb.status == 200 and .steps.pre_anchor_grant.status != 200), expected: \"rejected: intervening_share_or_grant\" }"
+  }
+}
