@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 27,
+  "maxQuarantinedCases": 26,
   "maxKernelVerdictQuarantinedCases": 8,
   "entries": [
     {
@@ -9,14 +9,6 @@
       "assertionLocation": "tests/v3-protocol-browser.test.ts:556:1",
       "ownerStream": "v4-v5-triage",
       "reason": "Environment-dependent: passes with real Chromium (node --test), but run-fast-tests hides Playwright browsers from backend suites (PLAYWRIGHT_BROWSERS_PATH=/nonexistent); needs UI-tier pinning by the run-fast-tests lease owner.",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v3-protocol-browser.test.ts",
-      "testName": "v3 WebSocket: probeWebsocket origin/scope/bounds/redaction & ws_chain replay confirmation/dismissal",
-      "assertionLocation": "tests/v3-protocol-browser.test.ts:124:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "src-blocked (src/server/boundary/transport/broker.ts wsExchangeHooks): persona-injected headers are run through canonicalizeCallerHeaders/validateCallerHeaders, so any real persona Authorization/Cookie credential is rejected as a forbidden caller header (only alg-JWT-shaped self-minted bearers pass); the HTTP path does not do this. Persona-authenticated WS probes cannot run.",
       "expires": "2026-12-26"
     },
     {
