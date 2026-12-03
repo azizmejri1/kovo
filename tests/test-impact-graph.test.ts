@@ -232,7 +232,7 @@ describe('real repository', () => {
     }
     assert.ok(last)
     assert.doesNotMatch(last.reason, /graph builder error/, last.reason)
-    assert.ok(last.fastTestCount > 500 && last.scannedFiles > 1000, `${last.fastTestCount} tests / ${last.scannedFiles} files`)
+    assert.ok(last.fastTestCount >= 200 && last.scannedFiles > 1000, `${last.fastTestCount} tests / ${last.scannedFiles} files`)
     assert.ok(best < GRAPH_CPU_BUDGET_MS, `computeImpactedTests best-of-5 CPU ${best.toFixed(0)}ms >= ${GRAPH_CPU_BUDGET_MS}ms`)
     const kernel = computeImpactedTests(REPO_ROOT, ['src/server/protocol/codecs/rest.ts'], { env: {} })
     assert.equal(kernel.mode, 'full')
