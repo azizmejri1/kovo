@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -18,7 +18,8 @@ const SENTINEL_KEY = 'sk-or-v1-' + 'e'.repeat(8) + 'kovolabexecsentinel' + '0'.r
 
 const scratch: string[] = []
 function tempDir(prefix = 'kovo-remote-lab-test-'): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix))
+  // Canonicalize: merge-stream.sh points TMPDIR at a /tmp/kt-* symlink, and the script realpath's --out-dir.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
   scratch.push(dir)
   return dir
 }
