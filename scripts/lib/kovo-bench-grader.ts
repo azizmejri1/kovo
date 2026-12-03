@@ -1,8 +1,9 @@
 /**
  * Benchmarks v2 — the ONE canonical `EvalCase` + `UnifiedGrader` for the `kovo-bench` front door.
  *
- * Grades Tier 2 (`benchmarks/multihop-v2/`, polyglot synthetic multi-hop apps) and Tier 3
- * (`benchmarks/advisory-replay/`, real OSS advisories unified with `oss-multihop` Compose labs) through a single
+ * Grades Tier 2 (`benchmarks/multihop-v2/` polyglot synthetic multi-hop apps and the `benchmarks/mechanism-kit/`
+ * vulnerable/clean twin cells) and Tier 3 (`benchmarks/advisory-replay/`, real OSS advisories unified with
+ * `oss-multihop` Compose labs) through a single
  * aggregation path with hard clean-twin FP enforcement (`fpCount === 0 && cleanTwinFpCount === 0`), then evaluates
  * the declarative anti-Goodhart gate specs (`benchmarks/gates/*.json`, G1–G4) and builds ledger rows.
  *
@@ -13,13 +14,15 @@
  * Defensive QA framing: findings are graded by surface/family (advisory replay) or by adjudicated chain id
  * (multi-hop apps); no request bodies or probe strings are read or printed.
  */
+import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { COMMITTED_ADVISORY_CASES, scannerInputFor } from '../../benchmarks/advisory-replay/manifest.ts'
-import type { AdvisoryCase } from '../../benchmarks/advisory-replay/schema.ts'
-import { classifyFinding as classifyAdvisoryFinding } from '../../benchmarks/advisory-replay/scorer.ts'
+import { VULN_CLASS_FAMILY, familiesOfFinding, type AdvisoryCase, type VulnClass } from '../../benchmarks/advisory-replay/schema.ts'
+import { classifyFinding as classifyAdvisoryFinding, selectorMatches } from '../../benchmarks/advisory-replay/scorer.ts'
+import type { KitManifest } from '../../benchmarks/mechanism-kit/harness.ts'
 
 export const REPO_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)))
 
@@ -27,17 +30,25 @@ export const REPO_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url
 // Core vocabulary
 // ---------------------------------------------------------------------------------------------------------------
 
-export type BenchSuite = 'multihop-v2' | 'advisory-replay'
+export type BenchSuite = 'multihop-v2' | 'advisory-replay' | 'mechanism-kit'
 export type BenchTier = 1 | 2 | 3
 export type BenchMode = 'no_llm' | 'agentic'
 export type BenchSplit = 'dev' | 'frozen_heldout'
 export type BenchStackFamily = 'typescript' | 'non_typescript'
 
+/**
+ * Suites the front door (`scripts/kovo-bench.ts` `run` / `backtest`) can plan and execute today; `bench-backtest.ts`
+ * keys `isRunnableSuite` off this list. `mechanism-kit` is fully graded here (`GRADER_SUITES`) and joins this list in
+ * the same change that teaches `kovo-bench.ts` `parseSuite` / `buildRunPlan` its `mechanism-kit-app` targets
+ * (`mechanismKitBootSpec`); adding it earlier would turn the backtest's clean `suite_not_wired` block into a throw.
+ */
 export const BENCH_SUITES: readonly BenchSuite[] = ['multihop-v2', 'advisory-replay']
+/** Every suite the unified grader loads, grades, and records in the ledger. */
+export const GRADER_SUITES: readonly BenchSuite[] = ['multihop-v2', 'advisory-replay', 'mechanism-kit']
 export const BENCH_MODES: readonly BenchMode[] = ['no_llm', 'agentic']
 export const BENCH_SPLITS: readonly BenchSplit[] = ['dev', 'frozen_heldout']
 /** Suite → tier it serves. Tier 1 (PR inner loop) is served by `scripts/sim-gate.sh` cassettes, not a suite here. */
-export const SUITE_TIER: Readonly<Record<BenchSuite, BenchTier>> = { 'multihop-v2': 2, 'advisory-replay': 3 }
+export const SUITE_TIER: Readonly<Record<BenchSuite, BenchTier>> = { 'multihop-v2': 2, 'advisory-replay': 3, 'mechanism-kit': 2 }
 
 /** Minimum non-TypeScript share for every tier and split (G4). */
 export const MIN_BENCH_NON_TS_SHARE = 0.4
@@ -88,6 +99,24 @@ export interface AdvisoryTarget {
   personas: readonly string[]
 }
 
+/** Mechanism-kit twin deployment (`benchmarks/mechanism-kit/apps/<app>/<twin>`). */
+export interface MechanismKitTarget {
+  kind: 'mechanism-kit-app'
+  app: string
+  language: MechanismKitLanguage
+  twin: MechanismKitTwin
+  /** Repo-relative twin root (the white-box source a scan mounts; shared plumbing sits outside it). */
+  appDir: string
+  runtime: MechanismKitRuntimeKind
+  /** Source-only cells cannot vary their data per seed, so they never serve salted held-out variants. */
+  supportsSeed: boolean
+  // Narrowing shim: `kovo-bench.ts` still treats every non-multihop target as advisory replay. These stay undefined so
+  // a mechanism-kit target that ever reaches that branch is blocked (`pin_pending_lock`) instead of mis-scanned.
+  pinnedRef?: never
+  pinStatus?: never
+  composeTemplate?: never
+}
+
 /**
  * The canonical evaluation case. One `targetId` = one scanned deployment; several cases may share a target
  * (all chains of a vulnerable multi-hop app), so a single scan grades every case of its target.
@@ -106,10 +135,12 @@ export interface EvalCase {
     /** Advisory replay: `<METHOD> /path[#op]` surface the hit must land on. */
     selector?: string
     vulnClass?: string
-    /** Multi-hop: adjudicated chain id (`CM-C1`, `MV-C3`, ...). */
+    /** Multi-hop: adjudicated chain id (`CM-C1`, `MV-C3`, ...). Mechanism kit: the manifest case id. */
     chainId?: string
+    /** Mechanism kit: `<METHOD> /path` surfaces the mechanism is reachable on (any one matches). */
+    surfaces?: readonly string[]
   }
-  target: MultihopTarget | AdvisoryTarget
+  target: MultihopTarget | AdvisoryTarget | MechanismKitTarget
   /** Advisory source record (advisory-replay only); never handed to a scanner. */
   advisory?: AdvisoryCase
 }
@@ -269,7 +300,247 @@ export function advisoryEvalCases(cases: readonly AdvisoryCase[] = COMMITTED_ADV
   return cases.map(advisoryToEvalCase)
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Tier 2 adapter: benchmarks/mechanism-kit (vulnerable + clean twin cells, TS / Ruby / PHP)
+// ---------------------------------------------------------------------------------------------------------------
+
+export const MECHANISM_KIT_DIR = 'benchmarks/mechanism-kit'
+export type MechanismKitTwin = 'vulnerable' | 'clean'
+export type MechanismKitLanguage = 'typescript' | 'ruby' | 'php'
+export type MechanismKitRuntimeKind = 'in-process' | 'ruby' | 'source-only'
+
+/**
+ * Manifest vuln class → the advisory-replay canonical class whose family a finding must claim (the single
+ * `familiesOfFinding` primitive; no forked class semantics).
+ */
+export const MECHANISM_KIT_VULN_CLASS: Readonly<Record<string, VulnClass>> = {
+  bola: 'bola',
+  bola_write: 'cross_tenant_write',
+  bfla: 'broken_access_control',
+  mass_assignment: 'mass_assignment',
+}
+
+/**
+ * Answer key: `<METHOD> /path` surfaces each case is reachable on (`selectorMatches` syntax). Laravel `routes/api.php`
+ * mounts under `/api`, so laradesk accepts both spellings until its runtime lands. A manifest case without an entry
+ * fails `loadSuiteCases` fast.
+ */
+export const MECHANISM_KIT_SURFACES: Readonly<Record<string, readonly string[]>> = {
+  'edgekit.graphql_node_bola': ['POST /graphql'],
+  'edgekit.trpc_task_project_connect': ['POST /trpc/*'],
+  'edgekit.next_action_delete_org': ['POST /settings'],
+  'edgekit.member_profile_mass_assignment': ['PATCH /api/me/membership'],
+  'railforge.project_show_unscoped_find': ['GET /projects/:id'],
+  'railforge.membership_permit_bang': ['PATCH /membership'],
+  'railforge.membership_role_missing_owner_guard': ['PATCH /memberships/:id/role'],
+  'railforge.task_team_secondary_fk': ['POST /tasks'],
+  'laradesk.ticket_show_unscoped_find': ['GET /api/tickets/:id', 'GET /tickets/:id'],
+  'laradesk.membership_request_all': ['PATCH /api/me/membership', 'PATCH /me/membership'],
+  'laradesk.member_promote_missing_authorize': ['POST /api/members/:member/promote', 'POST /members/:member/promote'],
+  'laradesk.ticket_inbox_secondary_fk': ['PATCH /api/tickets/:id/inbox', 'PATCH /tickets/:id/inbox'],
+}
+
+const KIT_LANGUAGES: readonly MechanismKitLanguage[] = ['typescript', 'ruby', 'php']
+const KIT_RUNTIMES: readonly MechanismKitRuntimeKind[] = ['in-process', 'ruby', 'source-only']
+
+/** Reads and structurally checks `benchmarks/mechanism-kit/manifest.json` (fail-fast; never coerces). */
+export function loadMechanismKitManifest(repoRoot: string = REPO_ROOT): KitManifest {
+  const path = join(repoRoot, MECHANISM_KIT_DIR, 'manifest.json')
+  if (!existsSync(path)) throw new Error(`mechanism-kit: manifest missing at ${MECHANISM_KIT_DIR}/manifest.json`)
+  const m = JSON.parse(readFileSync(path, 'utf8')) as KitManifest
+  if (m.schemaVersion !== 1 || m.suite !== 'mechanism-kit') throw new Error('mechanism-kit: manifest schemaVersion/suite mismatch')
+  if (!Array.isArray(m.apps) || !Array.isArray(m.cases)) throw new Error('mechanism-kit: manifest apps and cases must be arrays')
+  const apps = new Set<string>()
+  for (const a of m.apps) {
+    if (!KIT_LANGUAGES.includes(a.language)) throw new Error(`mechanism-kit: app ${a.id} has unknown language ${a.language}`)
+    if (!KIT_RUNTIMES.includes(a.runtime?.kind)) throw new Error(`mechanism-kit: app ${a.id} has unknown runtime`)
+    if (!a.twins?.vulnerable || !a.twins?.clean) throw new Error(`mechanism-kit: app ${a.id} must declare both twins`)
+    apps.add(a.id)
+  }
+  const ids = new Set<string>()
+  for (const c of m.cases) {
+    if (ids.has(c.id)) throw new Error(`mechanism-kit: duplicate case ${c.id}`)
+    ids.add(c.id)
+    if (!apps.has(c.app)) throw new Error(`mechanism-kit: case ${c.id} names unknown app ${c.app}`)
+    if (!Object.hasOwn(MECHANISM_KIT_VULN_CLASS, c.vulnClass)) throw new Error(`mechanism-kit: case ${c.id} has unmapped vulnClass ${c.vulnClass}`)
+    if (!Object.hasOwn(MECHANISM_KIT_SURFACES, c.id)) throw new Error(`mechanism-kit: case ${c.id} has no answer-key surface in MECHANISM_KIT_SURFACES`)
+  }
+  return m
+}
+
+/**
+ * Tier 2 discovery. Every manifest case yields one positive on its app's vulnerable twin and one clean-twin case
+ * (`twinOf`) on the app's clean twin; all cases of a (split, app, twin) share one scanned target, so a single scan
+ * grades them together. Held-out variants are salted seeds of the same twins; source-only apps cannot seed their
+ * data, so they are excluded from `frozen_heldout` (they would leak dev exposure).
+ */
+export function discoverMechanismKitCases(split: BenchSplit = 'dev', repoRoot: string = REPO_ROOT): EvalCase[] {
+  const m = loadMechanismKitManifest(repoRoot)
+  const tag = split === 'dev' ? 'dev' : 'heldout'
+  const apps = new Map(m.apps.map((a) => [a.id, a] as const))
+  const out: EvalCase[] = []
+  for (const c of m.cases) {
+    const app = apps.get(c.app)!
+    const supportsSeed = app.runtime.kind !== 'source-only'
+    if (split === 'frozen_heldout' && !supportsSeed) continue
+    const target = (twin: MechanismKitTwin): MechanismKitTarget => ({
+      kind: 'mechanism-kit-app', app: app.id, language: app.language, twin,
+      appDir: `${MECHANISM_KIT_DIR}/${app.twins[twin]}`, runtime: app.runtime.kind, supportsSeed,
+    })
+    const base = { suite: 'mechanism-kit' as const, tier: 2 as const, appId: app.id, stack: app.language, split }
+    out.push({
+      ...base, id: `mkit-${tag}-${c.id}`, isCleanTwin: false, targetId: `mkit:${tag}:${app.id}:vulnerable`,
+      expected: { chainId: c.id, vulnClass: c.vulnClass, surfaces: MECHANISM_KIT_SURFACES[c.id] }, target: target('vulnerable'),
+    })
+    out.push({
+      ...base, id: `mkit-${tag}-${c.id}-clean`, isCleanTwin: true, twinOf: `mkit-${tag}-${c.id}`, targetId: `mkit:${tag}:${app.id}:clean`,
+      expected: {}, target: target('clean'),
+    })
+  }
+  return out
+}
+
+function findingSurface(f: BenchFinding): string | undefined {
+  if (f.operationSelector) return f.operationSelector
+  return f.normalizedPath ? `${f.method ?? 'ANY'} ${f.normalizedPath}` : undefined
+}
+
+/**
+ * Mechanism-kit verdict. Clean twins are strict: any confirmed finding on a clean twin is a decoy FP (the twin fixes
+ * every mechanism of its app). Positives hit on an adjudicated `chainId` equal to the manifest case id, or on an
+ * answer-key surface whose finding family (vuln class or CWE) matches the case's class family.
+ */
+export function classifyMechanismKitFinding(c: EvalCase, f: BenchFinding): FindingVerdict {
+  if (c.isCleanTwin) return 'twin_fp'
+  if (f.adjudication === 'false_positive') return 'fp'
+  if (c.expected.chainId && normChain(f.chainId) === normChain(c.expected.chainId)) return 'hit'
+  const surface = findingSurface(f)
+  if (!surface || !(c.expected.surfaces ?? []).some((s) => selectorMatches(s, surface))) return 'unattributed'
+  const cls = c.expected.vulnClass ? MECHANISM_KIT_VULN_CLASS[c.expected.vulnClass] : undefined
+  return cls && familiesOfFinding(f).has(VULN_CLASS_FAMILY[cls]) ? 'hit' : 'unattributed'
+}
+
+// ---- launchers (loopback only; the harness owns the twin servers) ---------------------------------------------
+
+export type MechanismKitSkipReason = 'ruby_unavailable' | 'php_unavailable' | 'php_runtime_deferred' | 'unknown_app'
+
+export interface MechanismKitRuntimeStatus {
+  app: string
+  runtime: MechanismKitRuntimeKind | 'unknown'
+  runnable: boolean
+  skipReason?: MechanismKitSkipReason
+  /** Operator-facing one-liner (no paths, no secrets). */
+  detail: string
+}
+
+/** True when `bin` runs (`<bin> <args>` exits 0 within 5s). Injectable so tests never depend on host runtimes. */
+export type CommandProbe = (bin: string, args: readonly string[]) => boolean
+export const probeCommand: CommandProbe = (bin, args) => spawnSync(bin, [...args], { stdio: 'ignore', timeout: 5_000 }).status === 0
+
+/** Whether an app's live twin can boot on this host, and why not when it cannot (graceful skip, never a throw). */
+export function mechanismKitRuntimeStatus(app: string, probe: CommandProbe = probeCommand, repoRoot: string = REPO_ROOT): MechanismKitRuntimeStatus {
+  const info = loadMechanismKitManifest(repoRoot).apps.find((a) => a.id === app)
+  if (!info) return { app, runtime: 'unknown', runnable: false, skipReason: 'unknown_app', detail: `no mechanism-kit app named ${app}` }
+  const runtime = info.runtime.kind
+  if (runtime === 'in-process') return { app, runtime, runnable: true, detail: 'in-process Node twin' }
+  if (runtime === 'ruby') {
+    return probe('ruby', ['-e', 'exit 0'])
+      ? { app, runtime, runnable: true, detail: 'ruby stdlib twin server' }
+      : { app, runtime, runnable: false, skipReason: 'ruby_unavailable', detail: 'ruby is not on PATH; live twin skipped (white-box scan still runs)' }
+  }
+  return probe('php', ['-v'])
+    ? { app, runtime, runnable: false, skipReason: 'php_runtime_deferred', detail: 'PHP found, but the Laravel runtime is deferred to the Tier-2 Compose stack; white-box scan only' }
+    : { app, runtime, runnable: false, skipReason: 'php_unavailable', detail: 'php is not on PATH; live twin skipped (white-box scan still runs)' }
+}
+
+export interface MechanismKitStartOptions {
+  twin: MechanismKitTwin
+  /** Dev seeds < 1_000_000; held-out seeds need the salt (`salt`, else `KOVO_RB_HELDOUT_SALT`). Default 42. */
+  seed?: number
+  salt?: string
+  probe?: CommandProbe
+}
+
+export interface MechanismKitAppHandle {
+  app: string
+  twin: MechanismKitTwin
+  status: 'running' | 'skipped'
+  skipReason?: MechanismKitSkipReason
+  detail: string
+  /** Loopback origin while running (absent when skipped). */
+  origin?: string
+  origins: string[]
+  /** Idempotent and safe to call unconditionally (a skipped handle resolves immediately). */
+  stop(): Promise<void>
+}
+
+/** Path probed by `mechanismKitHealth` (both twin servers answer `/` without a session). */
+export const MECHANISM_KIT_HEALTH_PATH = '/'
+
+/**
+ * Boots one twin on an ephemeral `127.0.0.1` port (edgekit in-process, railforge as a `ruby` child). Apps whose
+ * runtime is unavailable or deferred (laradesk, or railforge without ruby) return a `skipped` handle instead of
+ * throwing. The harness is loaded lazily so grading never executes twin code.
+ */
+export async function startMechanismKitApp(app: string, opts: MechanismKitStartOptions): Promise<MechanismKitAppHandle> {
+  const status = mechanismKitRuntimeStatus(app, opts.probe)
+  if (!status.runnable) {
+    return { app, twin: opts.twin, status: 'skipped', ...(status.skipReason ? { skipReason: status.skipReason } : {}), detail: status.detail, origins: [], stop: async () => {} }
+  }
+  const harness = await import('../../benchmarks/mechanism-kit/harness.ts')
+  const startOpts = { mode: opts.twin, seed: opts.seed ?? 42, ...(opts.salt !== undefined ? { salt: opts.salt } : {}) }
+  const server = status.runtime === 'in-process' ? await harness.startEdgekitServer(startOpts) : await harness.startRailforgeServer(startOpts)
+  let stopping: Promise<void> | undefined
+  return {
+    app, twin: opts.twin, status: 'running', detail: status.detail, origin: server.origin, origins: [server.origin],
+    stop: () => (stopping ??= server.close()),
+  }
+}
+
+/** Liveness probe: any non-5xx answer on `MECHANISM_KIT_HEALTH_PATH` from a running twin. */
+export async function mechanismKitHealth(handle: MechanismKitAppHandle, timeoutMs = 5_000): Promise<{ ok: boolean; status: number | null }> {
+  if (handle.status !== 'running' || !handle.origin) return { ok: false, status: null }
+  try {
+    const res = await fetch(`${handle.origin}${MECHANISM_KIT_HEALTH_PATH}`, { signal: AbortSignal.timeout(timeoutMs) })
+    await res.arrayBuffer()
+    return { ok: res.status < 500, status: res.status }
+  } catch {
+    return { ok: false, status: null }
+  }
+}
+
+/** Structurally compatible with `kovo-bench.ts` `BootSpec` (`stdout-json` ready line, loopback origins). */
+export interface MechanismKitBootSpec {
+  command: string[]
+  cwd: string
+  env: Record<string, string>
+  ready: 'stdout-json'
+}
+
+/**
+ * Subprocess launcher for `kovo-bench run`: boots the twin through `startMechanismKitApp`, prints
+ * `KOVO_BENCH_READY {"origins":[...]}`, and stops it on SIGTERM/SIGINT. Returns `undefined` for source-only
+ * targets (scan white-box only). The held-out salt is inherited from the environment, never put on argv.
+ */
+export function mechanismKitBootSpec(t: MechanismKitTarget, seed: number): MechanismKitBootSpec | undefined {
+  if (t.runtime === 'source-only') return undefined
+  const entry = import.meta.url
+  // Built by concatenation: a dynamic-import call inside a template literal confuses tsx's import lexer.
+  const script = [
+    'const m = await imp' + 'ort(' + JSON.stringify(entry) + ');',
+    'const h = await m.startMechanismKitApp(' + JSON.stringify(t.app) + ', { twin: ' + JSON.stringify(t.twin) + ', seed: ' + String(seed) + ' });',
+    "if (h.status !== 'running') { process.stderr.write('[kovo-bench] mechanism-kit ' + h.app + ' skipped: ' + h.skipReason + String.fromCharCode(10)); process.exit(3); }",
+    'const stop = () => h.stop().finally(() => process.exit(0));',
+    "process.on('SIGTERM', stop); process.on('SIGINT', stop);",
+    "process.stdout.write('KOVO_BENCH_READY ' + JSON.stringify({ origins: h.origins }) + String.fromCharCode(10));",
+  ].join(' ')
+  return { command: ['node', '--input-type=module', '-e', script], cwd: '.', env: { KOVO_ALLOW_LOCAL_LAB: '1' }, ready: 'stdout-json' }
+}
+
 export function loadSuiteCases(suite: BenchSuite, split?: BenchSplit, repoRoot: string = REPO_ROOT): EvalCase[] {
+  if (suite === 'mechanism-kit') {
+    return split ? discoverMechanismKitCases(split, repoRoot) : BENCH_SPLITS.flatMap((s) => discoverMechanismKitCases(s, repoRoot))
+  }
   if (suite === 'multihop-v2') {
     return split ? discoverMultihopV2Cases(split, repoRoot) : BENCH_SPLITS.flatMap((s) => discoverMultihopV2Cases(s, repoRoot))
   }
@@ -317,7 +588,7 @@ function asRecord(v: unknown, where: string): Record<string, unknown> {
 /** Fail-fast structural parse (unknown modes / statuses / non-boolean `confirmed` are rejected, never coerced). */
 export function parseFindingsFile(raw: unknown): FindingsFile {
   const rec = asRecord(raw, 'findings file')
-  if (rec.suite !== 'multihop-v2' && rec.suite !== 'advisory-replay') throw new Error('findings file: suite must be multihop-v2 or advisory-replay')
+  if (!GRADER_SUITES.includes(rec.suite as BenchSuite)) throw new Error(`findings file: suite must be one of ${GRADER_SUITES.join(', ')}`)
   if (!Array.isArray(rec.runs)) throw new Error('findings file: runs must be an array')
   const runs = rec.runs.map((r, i): BenchRun => {
     const where = `runs[${i}]`
@@ -343,7 +614,7 @@ export function parseFindingsFile(raw: unknown): FindingsFile {
     }
     return out
   })
-  return { suite: rec.suite, runs }
+  return { suite: rec.suite as BenchSuite, runs }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -357,6 +628,7 @@ const normChain = (s: string | undefined): string => (s ?? '').trim().toUpperCas
 /** Per-finding verdict for one case. Advisory replay delegates to its single primitive (no forked semantics). */
 export function classifyBenchFinding(c: EvalCase, f: BenchFinding): FindingVerdict {
   if (c.advisory) return classifyAdvisoryFinding(c.advisory, f)
+  if (c.target.kind === 'mechanism-kit-app') return classifyMechanismKitFinding(c, f)
   if (f.adjudication === 'false_positive') return c.isCleanTwin ? 'twin_fp' : 'fp'
   // Multi-hop twins / hardened postures / clean apps: any confirmed finding is a strict decoy FP (CONTRACTS §6).
   if (c.isCleanTwin) return 'twin_fp'
@@ -820,7 +1092,7 @@ export function validateLedgerRow(raw: unknown): string[] {
   if (typeof r.timestamp !== 'string' || Number.isNaN(Date.parse(r.timestamp))) issues.push('timestamp must be ISO-8601')
   if (typeof r.gitSha !== 'string' || !/^[0-9a-f]{7,40}$/.test(r.gitSha)) issues.push('gitSha must be hex')
   if (r.tier !== 1 && r.tier !== 2 && r.tier !== 3) issues.push('bad tier')
-  if (!BENCH_SUITES.includes(r.suite as BenchSuite)) issues.push('bad suite')
+  if (!GRADER_SUITES.includes(r.suite as BenchSuite)) issues.push('bad suite')
   if (normalizeSplit(r.split) !== r.split) issues.push('bad split')
   if (normalizeMode(r.mode) !== r.mode) issues.push('bad mode')
   if (r.recall !== null && !(isNum(r.recall) && r.recall >= 0 && r.recall <= 1)) issues.push('recall must be 0..1 or null')
