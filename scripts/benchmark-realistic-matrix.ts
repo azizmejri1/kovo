@@ -1,6 +1,11 @@
 /**
  * Parallel runner for benchmarks/realistic-bench cells (app x seed).
  *
+ * Every cell is the real product deterministic floor: `scripts/benchmark-realistic.ts
+ * --no-llm` (real `Execution`, Zero-LLM). The frozen procedural harness
+ * (`benchmark-probes`/`benchmark-specs*`, `benchmark-recall`, `xben-25`) was deleted in
+ * Benchmarks v2 Phase 1a; this runner never scores anything but `Execution`.
+ *
  * Runs each cell in its own child process so the 16-core host is used instead of
  * executing a 9-cell matrix serially. It only reads each cell's structured scorecard
  * JSON and prints aggregate metrics (no raw logs).
@@ -76,17 +81,16 @@ export interface RealisticMatrixTotals {
   costUsd: number
 }
 
-type MatrixSuite = 'realistic' | 'xben-25' | 'held-out-saas'
+type MatrixSuite = 'realistic'
 
 const KNOWN_APPS = ['acme-saas', 'shopflow', 'opsportal'] as const
-const KNOWN_SUITES: MatrixSuite[] = ['realistic', 'xben-25', 'held-out-saas']
+const KNOWN_SUITES: MatrixSuite[] = ['realistic']
 const DEFAULT_MIN_FREE_MEM_GB = 6
 const DEFAULT_MAX_ACTIVE_WORKERS = 16
 
 function parseArgs(argv: readonly string[]): {
   suite: MatrixSuite; apps: string[]; seeds: number[]; split: 'dev' | 'heldout'; concurrency: number
-  outDir: string; timeoutMs: number; mode: string; profileMode: string
-  maxRequests?: number; probeConcurrency?: number; verifyConcurrency?: number; slowProbes?: number
+  outDir: string; timeoutMs: number; mode: string
   minFreeMemGb: number; maxActiveWorkers: number; warmWorkers: boolean
   ledgerPath?: string; promoteLedgerPath?: string
 } {
@@ -94,11 +98,7 @@ function parseArgs(argv: readonly string[]): {
     suite: 'realistic' as MatrixSuite,
     apps: [...KNOWN_APPS] as string[], seeds: [42, 1, 2], split: 'dev' as 'dev' | 'heldout',
     concurrency: Math.min(9, Math.max(1, availableParallelism() - 1)),
-    outDir: '/tmp/rb-matrix', timeoutMs: 600_000, mode: 'grey-box', profileMode: 'v4-full',
-    maxRequests: undefined as number | undefined,
-    probeConcurrency: undefined as number | undefined,
-    verifyConcurrency: undefined as number | undefined,
-    slowProbes: undefined as number | undefined,
+    outDir: '/tmp/rb-matrix', timeoutMs: 600_000, mode: 'grey-box',
     minFreeMemGb: Number(process.env.KOVO_MATRIX_MIN_FREE_GB) > 0
       ? Number(process.env.KOVO_MATRIX_MIN_FREE_GB) : DEFAULT_MIN_FREE_MEM_GB,
     maxActiveWorkers: Number(process.env.KOVO_MATRIX_MAX_WORKERS) >= 1
@@ -119,7 +119,9 @@ function parseArgs(argv: readonly string[]): {
     switch (arg) {
       case '--suite': {
         const v = take() as MatrixSuite
-        if (!KNOWN_SUITES.includes(v)) throw new Error('--suite must be realistic, xben-25 or held-out-saas')
+        if (!KNOWN_SUITES.includes(v)) {
+          throw new Error('--suite must be realistic (the procedural xben-25/held-out-saas recall suites were deleted; every cell runs Execution --no-llm)')
+        }
         out.suite = v
         break
       }
@@ -135,11 +137,6 @@ function parseArgs(argv: readonly string[]): {
       case '--out-dir': out.outDir = take(); break
       case '--timeout-ms': out.timeoutMs = Math.max(1000, Number(take())); break
       case '--mode': out.mode = take(); break
-      case '--profile-mode': out.profileMode = take(); break
-      case '--max-requests': out.maxRequests = int(arg, take(), 1, 1_000_000); break
-      case '--probe-concurrency': out.probeConcurrency = int(arg, take(), 1, 8); break
-      case '--verify-concurrency': out.verifyConcurrency = int(arg, take(), 1, 4); break
-      case '--slow-probes': out.slowProbes = int(arg, take(), 0, 64); break
       case '--min-free-gb': out.minFreeMemGb = int(arg, take(), 0, 1024); break
       case '--max-workers': out.maxActiveWorkers = int(arg, take(), 1, 256); break
       case '--no-warm-workers': out.warmWorkers = false; break
@@ -160,17 +157,15 @@ function parseArgs(argv: readonly string[]): {
         break
       }
       case '--help': case '-h':
-        console.log('Usage: node scripts/benchmark-realistic-matrix.ts [--suite realistic|xben-25|held-out-saas] [--apps a,b] [--seeds 1,2] [--split dev|heldout] [--concurrency N] [--out-dir DIR] [--timeout-ms N] [--mode grey-box] [--profile-mode v4-full] [--max-requests N] [--probe-concurrency 1-8] [--verify-concurrency 1-4] [--slow-probes N] [--min-free-gb N] [--max-workers N] [--no-warm-workers]')
+        console.log('Usage: node scripts/benchmark-realistic-matrix.ts [--suite realistic] [--apps a,b] [--seeds 1,2] [--split dev|heldout] [--concurrency N] [--out-dir DIR] [--timeout-ms N] [--mode grey-box] [--min-free-gb N] [--max-workers N] [--no-warm-workers] [--ledger [path]] [--promote-ledger [path]]\nEach cell runs the product deterministic floor: scripts/benchmark-realistic.ts --no-llm (real Execution).')
         process.exit(0)
         break
       default: throw new Error(`Unknown option: ${arg}`)
     }
   }
-  if (out.suite === 'realistic') {
-    if (out.apps.length === 0) throw new Error('No apps selected')
-    if (out.seeds.length === 0) throw new Error('No seeds selected')
-  }
-  if (out.suite === 'realistic' && out.split === 'heldout' && (process.env.KOVO_RB_HELDOUT_SALT ?? '').length < 16) {
+  if (out.apps.length === 0) throw new Error('No apps selected')
+  if (out.seeds.length === 0) throw new Error('No seeds selected')
+  if (out.split === 'heldout' && (process.env.KOVO_RB_HELDOUT_SALT ?? '').length < 16) {
     throw new Error('heldout requires KOVO_RB_HELDOUT_SALT (>=16 chars)')
   }
   return out
@@ -201,8 +196,12 @@ function readScorecard(file: string): Partial<CellResult> | null {
   } catch { return null }
 }
 
+function cellIdFor(cell: Cell): string {
+  return cellLabel(`realistic-${cell.app}-seed${cell.seed}`)
+}
+
 export function orchestrationEnv(opts: ReturnType<typeof parseArgs>, cell: Cell): Record<string, string> {
-  const id = cellLabel(opts.suite === 'realistic' ? `realistic-${cell.app}-seed${cell.seed}` : `${opts.suite}-seed${cell.seed}`)
+  const id = cellIdFor(cell)
   const env: Record<string, string> = {
     KOVO_ALLOW_LOCAL_LAB: '1',
     // Cell isolation: stable label + unique data dir + unique run label per cell.
@@ -211,32 +210,30 @@ export function orchestrationEnv(opts: ReturnType<typeof parseArgs>, cell: Cell)
     KOVO_DATA_DIR: resolve(opts.outDir, 'cells', id, 'data'),
     KOVO_WARM_WORKERS: opts.warmWorkers ? '1' : '0',
   }
-  if (opts.maxRequests !== undefined) env.KOVO_BENCH_MAX_REQUESTS = String(opts.maxRequests)
-  if (opts.probeConcurrency !== undefined) env.KOVO_BENCH_PROBE_CONCURRENCY = String(opts.probeConcurrency)
-  if (opts.verifyConcurrency !== undefined) env.KOVO_BENCH_VERIFY_CONCURRENCY = String(opts.verifyConcurrency)
-  if (opts.slowProbes !== undefined) env.KOVO_BENCH_SLOW_PROBES = String(opts.slowProbes)
   return env
 }
 
+/**
+ * Child argv for one cell: the real product deterministic floor (`Execution --no-llm`).
+ * The child writes `<cellOutDir>/<app>-seed<seed>-<mode>.json`; the matrix owns the ledger
+ * rows, so the child runs with `--no-ledger` to avoid double-recording the cell.
+ */
+export function cellCommand(opts: ReturnType<typeof parseArgs>, cell: Cell): { args: string[]; scorecardPath: string } {
+  const cellOutDir = resolve(opts.outDir, 'cells', cellIdFor(cell), 'out')
+  const args = [
+    'scripts/benchmark-realistic.ts',
+    '--app', cell.app, '--seed', String(cell.seed),
+    ...(opts.split === 'heldout' ? ['--held-out'] : []),
+    '--mode', opts.mode, '--no-llm', '--concurrency', '1', '--no-ledger',
+    '--max-duration-ms', String(opts.timeoutMs),
+    '--out-dir', cellOutDir,
+  ]
+  return { args, scorecardPath: resolve(cellOutDir, `${cell.app}-seed${cell.seed}-${opts.mode}.json`) }
+}
+
 function runCell(cell: Cell, opts: ReturnType<typeof parseArgs>): Promise<CellResult> {
-  const suiteTag = opts.suite === 'realistic' ? cell.app : opts.suite
-  const json = resolve(opts.outDir, `${suiteTag}-${cell.seed}.json`)
-  const findings = resolve(opts.outDir, `${suiteTag}-${cell.seed}.findings.json`)
-  const log = resolve(opts.outDir, `${suiteTag}-${cell.seed}.log`)
+  const { args, scorecardPath: json } = cellCommand(opts, cell)
   const started = Date.now()
-  const args = opts.suite === 'realistic'
-    ? [
-        'benchmarks/realistic-bench/benchmark-realistic.ts',
-        '--app', cell.app, '--seed', String(cell.seed), '--split', opts.split,
-        '--profile-mode', opts.profileMode, '--mode', opts.mode,
-        '--out-json', json, '--out-findings', findings,
-      ]
-    : [
-        'scripts/benchmark-recall.ts',
-        '--suite', opts.suite, '--profile-mode', opts.profileMode,
-        '--db', resolve(opts.outDir, `${opts.suite}-db`),
-        '--out-json', json, '--out-md', resolve(opts.outDir, `${opts.suite}.md`),
-      ]
   return new Promise(resolvePromise => {
     const child = spawn(process.execPath, args, {
       cwd: resolve(import.meta.dirname, '..'),
@@ -247,7 +244,8 @@ function runCell(cell: Cell, opts: ReturnType<typeof parseArgs>): Promise<CellRe
     const cap = (chunk: Buffer) => { if (logText.length < 20_000) logText += chunk.toString() }
     child.stdout.on('data', cap)
     child.stderr.on('data', cap)
-    const timer = setTimeout(() => { child.kill('SIGKILL') }, opts.timeoutMs)
+    // The child caps its own wall-clock at --max-duration-ms; leave grace for grading.
+    const timer = setTimeout(() => { child.kill('SIGKILL') }, opts.timeoutMs + 120_000)
     child.on('error', err => {
       clearTimeout(timer)
       resolvePromise({ app: cell.app, seed: cell.seed, ok: false, exitCode: null, runtimeMs: Date.now() - started, confirmed: 0, targets: 0, recall: null, precision: null, decoyFp: 0, decoys: 0, unmatchedFp: 0, costUsd: 0, error: err.message })
@@ -409,20 +407,15 @@ export function formatMatrixSummaryLine(input: {
 
 async function main(): Promise<number> {
   const opts = parseArgs(process.argv.slice(2))
-  if (opts.suite === 'realistic' && opts.split === 'heldout' && !process.env.KOVO_RB_HELDOUT_SALT) {
+  if (opts.split === 'heldout' && !process.env.KOVO_RB_HELDOUT_SALT) {
     console.error('heldout split requires KOVO_RB_HELDOUT_SALT')
     return 2
   }
   mkdirSync(opts.outDir, { recursive: true })
   const cells: Cell[] = []
-  if (opts.suite === 'realistic') {
-    for (const app of opts.apps) for (const seed of opts.seeds) cells.push({ app, seed })
-  } else {
-    // Recall suites are deterministic single runs; the seed label is only a report tag.
-    cells.push({ app: opts.suite, seed: opts.seeds[0] ?? 42 })
-  }
+  for (const app of opts.apps) for (const seed of opts.seeds) cells.push({ app, seed })
 
-  const cellIds = cells.map(cell => cellLabel(opts.suite === 'realistic' ? `realistic-${cell.app}-seed${cell.seed}` : `${opts.suite}-seed${cell.seed}`))
+  const cellIds = cells.map(cellIdFor)
   const reaper = new CellReaper(cellIds)
   const guard = new ResourceGuard({
     minFreeMemBytes: opts.minFreeMemGb * 1024 ** 3,
@@ -460,7 +453,7 @@ async function main(): Promise<number> {
 
   results.sort((a, b) => a.app.localeCompare(b.app) || a.seed - b.seed)
   const totals = summarizeMatrix(results)
-  const suiteName: BenchmarkSuiteName = opts.suite === 'realistic' ? 'realistic-bench' : opts.suite
+  const suiteName: BenchmarkSuiteName = 'realistic-bench'
   const { benchmarkVersion } = computeBenchmarkVersion(suiteName)
   const { effectiveConfigHash, effectiveConfig } = computeEffectiveConfig({
     deterministicOnly: true,
@@ -468,7 +461,7 @@ async function main(): Promise<number> {
     approvalPolicy: 'auto_review',
     wordlistOn: false,
     mode: opts.mode,
-    extra: { profileMode: opts.profileMode },
+    extra: { runner: 'execution-no-llm' },
   })
   const gitState = resolveGitState()
   const recordedAt = new Date().toISOString()
@@ -507,7 +500,7 @@ async function main(): Promise<number> {
     ['cell'.padEnd(40), 'recall'.padEnd(11), 'prec'.padEnd(7), 'decoy/unmFP'.padEnd(12), 'wall'.padEnd(7), 'cost'.padEnd(8), 'status'].join(' '),
     '-'.repeat(90),
     ...results.map(result => [
-      (opts.suite === 'realistic' ? `realistic-${result.app}-seed${result.seed}` : `${opts.suite}-seed${result.seed}`).padEnd(40),
+      `realistic-${result.app}-seed${result.seed}`.padEnd(40),
       (result.ok ? `${result.confirmed}/${result.targets}` : 'n/a').padEnd(11),
       fmtPct(result.precision).padEnd(7),
       `${result.decoyFp}/${result.unmatchedFp}`.padEnd(12),

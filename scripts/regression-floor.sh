@@ -4,14 +4,20 @@
 # Runs (NOT per-merge worker-gate.sh — run at batch boundaries / pre-push / CI):
 #   1. Golden E2E multi-hop chain suite (`tests/v8-seam1-golden-e2e.test.ts`)
 #   2. Boundary contract suites (`npm run test:boundaries`)
-#   3. Optional deterministic floor checks (`--with-xben`, `--with-heldout-saas`, or `--all-suites`),
-#      diffed against a committed baseline JSON (default: `benchmarks/baselines/floor.json`)
-#      or a JSONL ledger file (`--baseline benchmarks/results/ledger.jsonl`).
+#   3. Optional product deterministic floor (`--with-floor` / `--all-suites`): the real
+#      `Execution --no-llm` path (`scripts/benchmark-realistic.ts --no-llm`) over realistic-bench
+#      apps x seeds, aggregated into suite `realistic-no-llm` and diffed against a committed
+#      baseline JSON (default: `benchmarks/baselines/floor.json`) or a JSONL ledger file
+#      (`--baseline benchmarks/results/ledger.jsonl`; aggregates the latest VALID
+#      `realistic-bench` + `deterministic-no-llm` row per app/seed).
 #      Fails closed on any lost TP (confirmedCount drop or previously confirmed target with
 #      `outcome === 'confirmed'` lost) or any gained FP (falsePositiveCount increase).
+#      The frozen procedural `xben-25` / `held-out-saas` recall suites (`benchmark-recall.ts`)
+#      were deleted in Benchmarks v2 Phase 1a; `--with-xben` / `--with-heldout-saas` now fail.
 #
 # Usage:
-#   bash scripts/regression-floor.sh [--with-xben] [--with-heldout-saas] [--all-suites]
+#   bash scripts/regression-floor.sh [--with-floor] [--all-suites]
+#                                    [--floor-apps a,b,c] [--floor-seeds 42,1]
 #                                    [--baseline <path>] [--actual-json <path>] [--out-dir <dir>]
 #                                    [--skip-boundaries] [--skip-golden]
 #                                    [--verifier-backend <auto|docker|local-jq>]
@@ -21,8 +27,10 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-WITH_XBEN=0
-WITH_HELDOUT_SAAS=0
+WITH_FLOOR=0
+FLOOR_SUITE="realistic-no-llm"
+FLOOR_APPS="acme-saas,shopflow,opsportal"
+FLOOR_SEEDS="42"
 SKIP_BOUNDARIES=0
 SKIP_GOLDEN=0
 WRITE_BASELINE=0
@@ -33,9 +41,12 @@ VERIFIER_BACKEND="auto"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --with-xben) WITH_XBEN=1; shift;;
-    --with-heldout-saas) WITH_HELDOUT_SAAS=1; shift;;
-    --all-suites) WITH_XBEN=1; WITH_HELDOUT_SAAS=1; shift;;
+    --with-floor|--all-suites) WITH_FLOOR=1; shift;;
+    --with-xben|--with-heldout-saas)
+      echo "$1 was removed: the procedural xben-25/held-out-saas recall suites were deleted (Benchmarks v2 Phase 1a); use --with-floor (Execution --no-llm)" >&2
+      exit 2;;
+    --floor-apps) FLOOR_APPS="${2:?--floor-apps requires a comma list}"; shift 2;;
+    --floor-seeds) FLOOR_SEEDS="${2:?--floor-seeds requires a comma list}"; shift 2;;
     --skip-boundaries) SKIP_BOUNDARIES=1; shift;;
     --skip-golden) SKIP_GOLDEN=1; shift;;
     --write-baseline) WRITE_BASELINE=1; shift;;
@@ -43,7 +54,7 @@ while [[ $# -gt 0 ]]; do
     --actual-json) ACTUAL_JSON_PATH="${2:?--actual-json requires a path}"; shift 2;;
     --out-dir) OUT_DIR="${2:?--out-dir requires a directory}"; shift 2;;
     --verifier-backend) VERIFIER_BACKEND="${2:?--verifier-backend requires a value}"; shift 2;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -73,8 +84,7 @@ if (( SKIP_BOUNDARIES == 0 )); then
 fi
 
 SUITES=()
-if (( WITH_XBEN == 1 )); then SUITES+=("xben-25"); fi
-if (( WITH_HELDOUT_SAAS == 1 )); then SUITES+=("held-out-saas"); fi
+if (( WITH_FLOOR == 1 )); then SUITES+=("$FLOOR_SUITE"); fi
 
 if (( ${#SUITES[@]} > 0 )); then
   if (( WRITE_BASELINE == 0 )) && [[ ! -f "$BASELINE_PATH" ]]; then
@@ -93,13 +103,47 @@ if (( ${#SUITES[@]} > 0 )); then
         echo "Using precomputed $suite report -> $out_json"
       else
         out_json="$OUT_DIR/${suite}.json"
-        if KOVO_ALLOW_LOCAL_LAB=1 node scripts/benchmark-recall.ts \
-             --suite "$suite" \
-             --verifier-backend "$VERIFIER_BACKEND" \
-             --out-json "$out_json"; then
-          echo "Completed $suite -> $out_json"
-        else
-          echo "FAIL: benchmark-recall.ts failed for $suite" >&2
+        cells_dir="$OUT_DIR/${suite}-cells"
+        # Real product deterministic floor: Execution --no-llm (never the deleted procedural harness).
+        if ! KOVO_ALLOW_LOCAL_LAB=1 node scripts/benchmark-realistic.ts \
+             --app "$FLOOR_APPS" --seeds "$FLOOR_SEEDS" --no-llm --no-ledger \
+             --verifier "$VERIFIER_BACKEND" \
+             --out-dir "$cells_dir"; then
+          echo "FAIL: benchmark-realistic.ts --no-llm failed for $suite" >&2
+          fail=1
+          continue
+        fi
+        # Aggregate per-cell scorecards into the floor report contract
+        # ({ gitSha, targetsTotal, confirmedCount, falsePositiveCount, perTarget[] }).
+        if node --input-type=module - "$cells_dir" "$out_json" "$(git rev-parse HEAD 2>/dev/null || echo unknown)" <<'EOF'
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const [cellsDir, outJsonPath, gitSha] = process.argv.slice(2)
+const files = readdirSync(cellsDir)
+  .filter(f => /-seed\d+-[a-z-]+\.json$/.test(f) && !f.endsWith('.meta.json'))
+  .sort()
+if (files.length === 0) {
+  console.error(`FAIL: no Execution --no-llm scorecards under ${cellsDir}`)
+  process.exit(1)
+}
+let targetsTotal = 0
+let confirmedCount = 0
+let falsePositiveCount = 0
+const perTarget = []
+for (const f of files) {
+  const card = JSON.parse(readFileSync(join(cellsDir, f), 'utf8'))
+  targetsTotal += Number(card.targets ?? 0)
+  confirmedCount += Number(card.confirmed ?? 0)
+  falsePositiveCount += Number(card.decoyFalsePositives ?? 0) + Number(card.unmatchedFalsePositives ?? 0)
+  for (const v of Array.isArray(card.vulns) ? card.vulns : []) {
+    perTarget.push({ id: `${card.app}:${card.seed}:${v.siteId}`, vulnClass: v.vulnClass, isDecoy: false, outcome: v.outcome })
+  }
+}
+writeFileSync(outJsonPath, `${JSON.stringify({ gitSha, runner: 'execution-no-llm', cells: files.length, targetsTotal, confirmedCount, falsePositiveCount, perTarget }, null, 2)}\n`)
+console.log(`Completed Execution --no-llm floor: ${files.length} cell(s), confirmed=${confirmedCount}/${targetsTotal}, fp=${falsePositiveCount} -> ${outJsonPath}`)
+EOF
+        then :; else
           fail=1
           continue
         fi
@@ -161,19 +205,24 @@ if (baselinePath.endsWith('.jsonl')) {
     .map(l => l.trim())
     .filter(l => l && !l.startsWith('#'))
     .map(l => JSON.parse(l))
-    .filter(r => r && r.suite === suite && r.status === 'VALID')
-  const latest = rows[rows.length - 1]
-  if (latest) {
-    const confirmedIds = latest.siteOutcomes && typeof latest.siteOutcomes === 'object'
-      ? Object.entries(latest.siteOutcomes)
+    .filter(r => r && r.status === 'VALID' && (suite === 'realistic-no-llm'
+      ? r.suite === 'realistic-bench' && r.llm === 'deterministic-no-llm'
+      : r.suite === suite))
+  // Latest VALID row per app/seed cell (ledger rows are per cell).
+  const latestByCell = new Map()
+  for (const r of rows) latestByCell.set(`${r.app ?? ''}:${r.seed ?? ''}`, r)
+  const latest = [...latestByCell.values()]
+  if (latest.length > 0) {
+    const confirmedIds = latest.flatMap(row => row.siteOutcomes && typeof row.siteOutcomes === 'object'
+      ? Object.entries(row.siteOutcomes)
           .filter(([, outcome]) => outcome === 'confirmed')
-          .map(([id]) => String(id))
-          .sort()
-      : []
+          .map(([id]) => (suite === 'realistic-no-llm' ? `${row.app}:${row.seed}:${id}` : String(id)))
+      : []).sort()
     expected = {
-      gitSha: latest.gitSha ?? null,
-      confirmedCount: Number(latest.confirmed ?? 0),
-      falsePositiveCount: Number(latest.decoyFalsePositives ?? 0) + Number(latest.unmatchedFalsePositives ?? 0),
+      gitSha: latest[latest.length - 1].gitSha ?? null,
+      confirmedCount: latest.reduce((n, row) => n + Number(row.confirmed ?? 0), 0),
+      falsePositiveCount: latest.reduce(
+        (n, row) => n + Number(row.decoyFalsePositives ?? 0) + Number(row.unmatchedFalsePositives ?? 0), 0),
       confirmedIds,
     }
   }

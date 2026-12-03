@@ -6,10 +6,12 @@
 // `benchmarks/realistic-bench` app, then grades the persisted findings with the
 // benchmark's immutable grader.
 //
-// It deliberately does NOT touch `scripts/benchmark-probes.ts`,
-// `scripts/benchmark-specs*.ts` or `benchmarks/realistic-bench/kovo-adapter.ts`
-// (the procedural pipeline). The only benchmark inputs are `startRealisticApp`,
-// `briefingFor`, `gradeRun` and `renderScorecard`.
+// This is the only realistic-bench scorer: the frozen procedural pipeline
+// (`benchmark-probes`/`benchmark-specs*`, `kovo-adapter`) was deleted in Benchmarks v2
+// Phase 1a. `--no-llm` is the deterministic product floor used by the inner loop
+// (`scripts/hillclimb-loop.sh`, `scripts/bench-slice.sh`, `scripts/regression-floor.sh`).
+// The only benchmark inputs are `startRealisticApp`, `briefingFor`, `gradeRun` and
+// `renderScorecard`.
 //
 // Usage:
 //   KOVO_ALLOW_LOCAL_LAB=1 npm run benchmark:realistic -- \
@@ -213,7 +215,7 @@ Usage:
   KOVO_ALLOW_LOCAL_LAB=1 npm run benchmark:realistic -- [flags]
 
 Flags:
-  --app <name|all>        acme-saas | shopflow | opsportal | all (default: all)
+  --app <name|list|all>   acme-saas | shopflow | opsportal | comma list | all (default: all)
   --seed <n>              single dev seed (1..9999)
   --seeds <a,b,c>         comma-separated seeds
   --held-out              seeds are held-out (>= 1000000) and need KOVO_RB_HELDOUT_SALT
@@ -386,10 +388,14 @@ export function parseWorkerConcurrency(raw: string): number {
 
 function parseAppList(raw: string | undefined): AppName[] {
   if (!raw || raw === 'all') return [...appNames]
-  if (!(appNames as readonly string[]).includes(raw)) {
-    fail(`--app must be one of ${appNames.join(', ')}, or all (got '${raw}')`)
+  const names = [...new Set(raw.split(',').map(s => s.trim()).filter(Boolean))]
+  for (const name of names) {
+    if (!(appNames as readonly string[]).includes(name)) {
+      fail(`--app must be one of ${appNames.join(', ')}, a comma list of them, or all (got '${raw}')`)
+    }
   }
-  return [raw as AppName]
+  if (names.length === 0) fail(`--app must name at least one app (got '${raw}')`)
+  return names as AppName[]
 }
 
 function parseSeeds(a: Record<string, string | boolean>): number[] {

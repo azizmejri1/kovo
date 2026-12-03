@@ -6,7 +6,8 @@
  * `plans/v8.md` §Milestones (M2, M3, M4):
  *  - Universal Precision Gate: 100.0% worst-run precision (0 hardened-twin decoy FPs,
  *    0 unmatched FPs, 0 OSS clean-control FPs across every single cell/repeat).
- *  - Universal Anti-Heuristic Gate: `multihop-saas --no-llm <= 5%`.
+ *  - Deterministic floor measured: `multihop-saas --no-llm` reported (no recall ceiling; the former
+ *    `<= 5%` anti-heuristic ceiling was removed in Benchmarks v2 Phase 1a).
  *  - M2 Gate (`$5/30m`, Dev 12 chains + 9 twins): GB >= 33%, WB >= 50%, WB-GB lift >= +15 pp, 0 twin FPs.
  *  - M3 Gate (Dev scaling matrix `$2/10m`, `$5/30m`, `$15/60m`, n >= 3):
  *    strict monotonic median recall, `$15/60m - $2/10m >= +20 pp`,
@@ -89,7 +90,6 @@ export const SCALING_TIERS = {
 
 export const V8_THRESHOLDS = {
   precisionWorstRunMin: 1.0,
-  antiHeuristicNoLlmMax: 0.05,
   heldOutSeedMin: 1_000_000,
   minRepeats: 3,
   m2: {
@@ -480,7 +480,7 @@ export interface GateCheckResult {
   id: string
   category:
     | 'precision'
-    | 'anti-heuristic'
+    | 'deterministic-floor'
     | 'recall'
     | 'lift'
     | 'scaling'
@@ -607,12 +607,16 @@ export interface V8CertificationReport {
     inertAgenticCells: number
     passed: boolean
   }
-  antiHeuristic: {
+  /**
+   * Product deterministic floor (`multihop-saas --no-llm`). Reported, never capped: the former
+   * `antiHeuristicNoLlmMax: 0.05` ceiling penalized real deterministic capability (a Goodhart
+   * trap removed in Benchmarks v2 Phase 1a). The gate only requires the floor to be measured.
+   */
+  deterministicFloor: {
     cells: number
     chainsConfirmed: number
     chainsTotal: number
     recall: number | null
-    ceiling: number
     passed: boolean
   }
   modeSummaries: ModeSplitSummary[]
@@ -1581,7 +1585,8 @@ export function normalizeV7Floor(raw: unknown): NormalizedV7Floor | null {
   if (!raw || typeof raw !== 'object') return null
   const obj = raw as Record<string, unknown>
 
-  // Support both dedicated `V7RegressionFloorInput` AND `certify-phase1.ts` Certificate shape.
+  // Support both dedicated `V7RegressionFloorInput` AND the legacy phase-1 Certificate shape
+  // (historical artifacts from the deleted `certify-phase1.ts`).
   const rawXben = obj.xben as Record<string, unknown> | undefined
   const xben =
     rawXben && typeof rawXben === 'object'
@@ -1799,26 +1804,26 @@ export function evaluateV8Certification(input: CertifyV8Input): V8CertificationR
     detail: integrityOffenders.length > 0 ? integrityOffenders.slice(0, 5).join('; ') : undefined,
   })
 
-  // ---- 2. Universal Anti-Heuristic Gate (`multihop-saas --no-llm <= 5%`) ----
+  // ---- 2. Deterministic floor measured (`multihop-saas --no-llm`, reported, no ceiling) ----
+  // Every capability claim reports both `Execution --no-llm` and agentic. The floor must be
+  // measured, but its recall is never capped: deterministic confirmations are real product
+  // capability, not a heuristic to penalize.
   const noLlmCells = cells.filter((c) => c.llm === 'deterministic-no-llm')
   const noLlmConfirmed = noLlmCells.reduce((n, c) => n + c.chainsConfirmed, 0)
   const noLlmTotal = noLlmCells.reduce((n, c) => n + c.chainsTotal, 0)
   const noLlmRecall = noLlmTotal > 0 ? safeRatio(noLlmConfirmed, noLlmTotal) : null
-  const antiHeuristicPassed =
-    noLlmCells.length > 0 &&
-    noLlmRecall !== null &&
-    noLlmRecall <= V8_THRESHOLDS.antiHeuristicNoLlmMax + EPS
+  const deterministicFloorMeasured = noLlmCells.length > 0 && noLlmRecall !== null
 
   addCheck({
-    id: 'anti_heuristic_no_llm',
-    category: 'anti-heuristic',
-    description: 'Anti-heuristic ceiling (multihop-saas --no-llm <= 5%)',
-    threshold: `<= ${pct(V8_THRESHOLDS.antiHeuristicNoLlmMax)}`,
+    id: 'deterministic_floor_measured',
+    category: 'deterministic-floor',
+    description: 'Deterministic floor measured (multihop-saas --no-llm reported; no recall ceiling)',
+    threshold: '--no-llm cells present (reported, never capped)',
     observed:
       noLlmRecall === null
         ? 'missing (--no-llm cells required)'
         : `${pct(noLlmRecall)} (${noLlmConfirmed}/${noLlmTotal})`,
-    status: antiHeuristicPassed ? 'PASS' : 'FAIL',
+    status: deterministicFloorMeasured ? 'PASS' : 'FAIL',
   })
 
   // ---- Helper slices for agentic cells ----
@@ -2625,13 +2630,12 @@ export function evaluateV8Certification(input: CertifyV8Input): V8CertificationR
       inertAgenticCells,
       passed: precisionPassed && integrityPassed,
     },
-    antiHeuristic: {
+    deterministicFloor: {
       cells: noLlmCells.length,
       chainsConfirmed: noLlmConfirmed,
       chainsTotal: noLlmTotal,
       recall: noLlmRecall,
-      ceiling: V8_THRESHOLDS.antiHeuristicNoLlmMax,
-      passed: antiHeuristicPassed,
+      passed: deterministicFloorMeasured,
     },
     modeSummaries,
     scalingCurve,
@@ -2831,11 +2835,11 @@ export function renderCalibrationMarkdown(report: V8CertificationReport): string
           '<= +20.0 pp',
         ],
         [
-          'Anti-heuristic (`--no-llm`)',
-          report.antiHeuristic.recall === null
+          'Deterministic floor (`--no-llm`)',
+          report.deterministicFloor.recall === null
             ? 'n/a'
-            : `${pct(report.antiHeuristic.recall)} (${report.antiHeuristic.chainsConfirmed}/${report.antiHeuristic.chainsTotal})`,
-          '<= 5.0%',
+            : `${pct(report.deterministicFloor.recall)} (${report.deterministicFloor.chainsConfirmed}/${report.deterministicFloor.chainsTotal})`,
+          'reported (no ceiling)',
         ],
       ],
     ),
