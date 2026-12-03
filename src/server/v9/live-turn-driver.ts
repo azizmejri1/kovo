@@ -346,11 +346,9 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
   const player = playbackPath ? createCassettePlayer(playbackPath, cassetteOrigins) : null
   const recorder = recordPath ? createCassetteRecorder(recordPath, { knownOrigins: cassetteOrigins, secrets: deps.secrets }) : null
   const circuitRouter = new ProviderCircuitBreakerRouter()
-  const turnBudget = resolveV9GlobalTurnBudget({
-    maxDurationMs: deps.maxDurationMs ?? Math.max(0, deps.deadlineMs - Date.now()),
-    budgetUsd: deps.budgetUsd ?? Number(deps.run.budgetUsd),
-  })
-  const maxGlobalTurns = turnBudget.maxTurns
+  const turnWindowMs = deps.maxDurationMs ?? Math.max(0, deps.deadlineMs - Date.now())
+  const turnBudgetUsd = deps.budgetUsd ?? Number(deps.run.budgetUsd)
+  const maxGlobalTurns = computeV9MaxGlobalTurns(turnWindowMs, turnBudgetUsd)
   let logicalTurns = 0, turnCapReported = false
   // Structured truncation telemetry, emitted once: the host stop seam reads `terminationReason` to stop popping leads.
   const onTurnCap = (): readonly InvestigatorAction[] => {
@@ -359,7 +357,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
       turnCapReported = true
       try {
         deps.storage.event(deps.run.id, 'v9.turn_budget.exhausted', `Option 7 v9 global turn ceiling reached (${maxGlobalTurns} turns).`, {
-          maxTurns: maxGlobalTurns, source: turnBudget.source, durationScaled: turnBudget.durationScaled, truncated: turnBudget.truncated,
+          maxTurns: maxGlobalTurns, maxDurationMs: turnWindowMs, ...(Number.isFinite(turnBudgetUsd) ? { budgetUsd: turnBudgetUsd } : {}),
         })
       } catch { /* telemetry is additive; the stop signal above is authoritative */ }
     }
