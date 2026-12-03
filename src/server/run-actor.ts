@@ -11,6 +11,11 @@
  *  3. Host-only planner control signal trust helpers (`M-47`) preventing untrusted worker
  *     `record_fact` calls from spoofing `det_lead` or `hop_checkpoint` control facts.
  *  4. Per-run budget/telemetry/code-audit helpers extracted from `execution.ts`.
+ *
+ * fx-5 (Effect-Lite): teardown runs on the native `core/fx` `RunScope`. `RunContext` defers every
+ * `registerResource()` onto its scope, so `drainAndDispose()` disposes run resources in strict LIFO
+ * order (last registered — e.g. `run-state:cleanup` — first), and each supervised task's abort
+ * links are owned by a per-task scope that detaches them when the task settles.
  */
 import { and, eq } from 'drizzle-orm'
 import { ActiveClock, pauseAssignmentClock, registerRunClock, resumeAssignmentClock } from './orchestration/scope/active-clock.ts'
@@ -44,6 +49,7 @@ import { BudgetExceededError } from './runtime/llm/provider.ts'
 import type { NamedSecret } from './redact.ts'
 import { RunContext, type RunDrainReport, type RunResourceRegistration } from './run-context.ts'
 import { createRunScope, RunScopeRegistry, RunTombstonedError, type RunScope, type RunScopeOptions } from './orchestration/scope/run-scope.ts'
+import { RunScope as NativeRunScope } from './core/fx/run-scope.ts'
 import { createInitialRunState, type RunState } from './orchestration/state/types.ts'
 import { approvalRequests, findings } from './storage/schema.ts'
 import type { Assignment, Fact, Run, Store } from './store.ts'
@@ -244,19 +250,14 @@ export class TaskSupervisor {
       }
     }
 
-    const onRunAbort = () => abortTask(runSignal.reason)
-    runSignal.addEventListener('abort', onRunAbort, { once: true })
-
-    let detachExtra: (() => void) | null = null
-    if (options.signal) {
-      const extra = options.signal
-      if (extra.aborted) {
-        abortTask(extra.reason)
-      } else {
-        const onExtraAbort = () => abortTask(extra.reason)
-        extra.addEventListener('abort', onExtraAbort, { once: true })
-        detachExtra = () => extra.removeEventListener('abort', onExtraAbort)
-      }
+    // fx-5: per-task abort links (run signal + optional extra signal) are owned by a native
+    // `RunScope` and detached in LIFO order when the task settles — no hand-rolled detach state.
+    const links = new NativeRunScope()
+    for (const source of options.signal ? [runSignal, options.signal] : [runSignal]) {
+      if (source.aborted) { abortTask(source.reason); continue }
+      const onAbort = () => abortTask(source.reason)
+      source.addEventListener('abort', onAbort, { once: true })
+      links.defer(() => source.removeEventListener('abort', onAbort))
     }
 
     let raw: Promise<T> | T
@@ -276,8 +277,7 @@ export class TaskSupervisor {
         return undefined
       })
       .finally(() => {
-        runSignal.removeEventListener('abort', onRunAbort)
-        try { detachExtra?.() } catch { /* ignore */ }
+        void links.dispose().catch(() => undefined)
         this.tasks.delete(id)
       })
 
