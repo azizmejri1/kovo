@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "id": "tier2-nightly",
   "tier": 2,
-  "description": "Tier 2 nightly salted polyglot synthetic (dev + held-out seeds >= 1,000,000): G1 backtest adoption ceiling at 013448f3, 6/6 ablation canaries with >= 10pp drop, SYNTHETIC_DRIFT_ALARM when a Tier 3 held-out measurement exists, and the mandatory zero-FP clean-twin + polyglot + generalization bounds with dual --no-llm/agentic reporting.",
-  "suites": ["multihop-v2"],
+  "description": "Tier 2 nightly salted polyglot synthetic (multihop-v2 + mechanism-kit TS/Ruby/PHP twins; dev + held-out seeds >= 1,000,000): G1 backtest adoption ceiling at 013448f3, 6/6 ablation canaries with >= 10pp drop, SYNTHETIC_DRIFT_ALARM when a Tier 3 held-out measurement exists, and the mandatory zero-FP clean-twin + polyglot + generalization bounds with dual --no-llm/agentic reporting.",
+  "suites": ["multihop-v2", "mechanism-kit"],
   "gates": {
     "G1": {
       "enabled": true,

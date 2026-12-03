@@ -74,7 +74,13 @@ describe('kovo-bench backtest --dry-run plan', () => {
     const plan = await dryRunPlan(['--baseline', 'HEAD', '--candidate', 'HEAD', '--suite', 'mechanism-kit', '--out-dir', outDir])
     assert.deepEqual(plan, {
       schema: 'kovo-bench-backtest-plan/v1',
-      suites: [{ suite: 'mechanism-kit', tier: 2, runnable: false, targets: [], blocked: 'suite_not_wired_in_kovo_bench_grader' }],
+      suites: [{
+        suite: 'mechanism-kit', tier: 2, runnable: true,
+        targets: ['edgekit', 'railforge', 'laradesk'].flatMap((app) => [
+          { targetId: `mkit:dev:${app}:vulnerable`, mode: 'no_llm', caseCount: 4, cleanTarget: false },
+          { targetId: `mkit:dev:${app}:clean`, mode: 'no_llm', caseCount: 4, cleanTarget: true },
+        ]),
+      }],
       modes: ['no_llm'],
       split: 'dev',
       harness: 'candidate-tree',
@@ -86,7 +92,7 @@ describe('kovo-bench backtest --dry-run plan', () => {
       ],
       cleanup: 'unconditional',
       acceptance: { recall: 'candidate>=baseline', candidateFp: 0, candidateCleanTwinFp: 0, candidateUnmeasuredCleanTwinRuns: 0 },
-      blocked: ['mechanism-kit:suite_not_wired_in_kovo_bench_grader'],
+      blocked: [],
     })
   })
 

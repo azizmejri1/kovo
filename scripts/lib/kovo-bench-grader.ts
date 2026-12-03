@@ -37,12 +37,10 @@ export type BenchSplit = 'dev' | 'frozen_heldout'
 export type BenchStackFamily = 'typescript' | 'non_typescript'
 
 /**
- * Suites the front door (`scripts/kovo-bench.ts` `run` / `backtest`) can plan and execute today; `bench-backtest.ts`
- * keys `isRunnableSuite` off this list. `mechanism-kit` is fully graded here (`GRADER_SUITES`) and joins this list in
- * the same change that teaches `kovo-bench.ts` `parseSuite` / `buildRunPlan` its `mechanism-kit-app` targets
- * (`mechanismKitBootSpec`); adding it earlier would turn the backtest's clean `suite_not_wired` block into a throw.
+ * Suites the front door (`scripts/kovo-bench.ts` `run` / `backtest`) can plan and execute; `kovo-bench.ts`
+ * `parseSuite` and `bench-backtest.ts` `isRunnableSuite` both key off this list (one authoritative suite set).
  */
-export const BENCH_SUITES: readonly BenchSuite[] = ['multihop-v2', 'advisory-replay']
+export const BENCH_SUITES: readonly BenchSuite[] = ['multihop-v2', 'advisory-replay', 'mechanism-kit']
 /** Every suite the unified grader loads, grades, and records in the ledger. */
 export const GRADER_SUITES: readonly BenchSuite[] = ['multihop-v2', 'advisory-replay', 'mechanism-kit']
 export const BENCH_MODES: readonly BenchMode[] = ['no_llm', 'agentic']
@@ -110,8 +108,8 @@ export interface MechanismKitTarget {
   runtime: MechanismKitRuntimeKind
   /** Source-only cells cannot vary their data per seed, so they never serve salted held-out variants. */
   supportsSeed: boolean
-  // Narrowing shim: `kovo-bench.ts` still treats every non-multihop target as advisory replay. These stay undefined so
-  // a mechanism-kit target that ever reaches that branch is blocked (`pin_pending_lock`) instead of mis-scanned.
+  // Narrowing shim: these stay undefined so a mechanism-kit target that ever reaches the advisory-replay branch of
+  // `kovo-bench.ts` `buildRunPlan` is blocked (`pin_pending_lock`) instead of mis-scanned.
   pinnedRef?: never
   pinStatus?: never
   composeTemplate?: never
