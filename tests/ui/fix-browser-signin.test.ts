@@ -22,14 +22,14 @@ import {
   resolveBrowserSessionEgressPolicy,
   startInteractiveLoginCapture,
   wwwSiblingOrigin,
-} from '../src/server/boundary/auth/browser-session-auth.ts'
-import { refreshBrowserSessionForTest } from './helpers/browser-session-test-factory.ts'
+} from '../../src/server/boundary/auth/browser-session-auth.ts'
+import { refreshBrowserSessionForTest } from '../helpers/browser-session-test-factory.ts'
 import { eq } from 'drizzle-orm'
-import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
-import { listProjectPersonas, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
-import { projects } from '../src/server/storage/schema.ts'
-import { Store } from '../src/server/store.ts'
-import { HARDENED_NODE_FLAGS } from './app.ts'
+import { PersonaAuthManager } from '../../src/server/boundary/auth/persona-auth.ts'
+import { listProjectPersonas, resolveRunPersonas } from '../../src/server/boundary/custody/vault.ts'
+import { projects } from '../../src/server/storage/schema.ts'
+import { Store } from '../../src/server/store.ts'
+import { HARDENED_NODE_FLAGS } from '../app.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB ??= '1'
 

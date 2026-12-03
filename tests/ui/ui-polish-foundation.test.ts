@@ -22,7 +22,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Locator, Page } from '@playwright/test'
-import { HARDENED_NODE_FLAGS } from './app.ts'
+import { HARDENED_NODE_FLAGS } from '../app.ts'
 
 type Theme = 'light' | 'dark'
 type Motion = 'reduce' | 'no-preference'

@@ -26,8 +26,8 @@ import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Locator, Page } from '@playwright/test'
 import { and, eq } from 'drizzle-orm'
-import { configureModelPool, POOL_TIER_PRESETS } from '../scripts/configure-model-pool.ts'
-import { setModelProfilePrioritiesInStore } from '../src/server/app/rpc/models.ts'
+import { configureModelPool, POOL_TIER_PRESETS } from '../../scripts/configure-model-pool.ts'
+import { setModelProfilePrioritiesInStore } from '../../src/server/app/rpc/models.ts'
 import {
   EMPTY_QUARANTINE,
   hydrateHistoricalEvents,
@@ -40,24 +40,24 @@ import {
   quarantineRunEvents,
   recordRowQuarantine,
   recordStreamQuarantine,
-} from '../src/components/run/data.tsx'
-import { buildRunModel, normalizeRunDetail } from '../src/components/run/model.ts'
-import type { Detail } from '../src/components/run/model.ts'
+} from '../../src/components/run/data.tsx'
+import { buildRunModel, normalizeRunDetail } from '../../src/components/run/model.ts'
+import type { Detail } from '../../src/components/run/model.ts'
 import {
   editServerDraft,
   initialServerDraft,
   reconcileServerDraft,
   serverDraftFlags,
-} from '../src/components/settings/useServerDraft.ts'
-import { describeStateError, stateErrorDetails } from '../src/components/ui/state-panel.tsx'
-import { DEFAULT_PROVIDER } from '../src/domain.ts'
-import { failoverPriorities, failoverRoleLabel } from '../src/model-pool-presets.ts'
-import { listModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
-import { modelProfiles } from '../src/server/storage/schema.ts'
-import { Store } from '../src/server/store.ts'
-import { HARDENED_NODE_FLAGS } from './app.ts'
-import { removeModelProfileRow, restoreModelProfileRow, seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
-import type { ModelProfileRow } from './helpers/seed-model-profile.ts'
+} from '../../src/components/settings/useServerDraft.ts'
+import { describeStateError, stateErrorDetails } from '../../src/components/ui/state-panel.tsx'
+import { DEFAULT_PROVIDER } from '../../src/domain.ts'
+import { failoverPriorities, failoverRoleLabel } from '../../src/model-pool-presets.ts'
+import { listModelProfiles, saveModelProfile } from '../../src/server/runtime/llm/model-settings.ts'
+import { modelProfiles } from '../../src/server/storage/schema.ts'
+import { Store } from '../../src/server/store.ts'
+import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { removeModelProfileRow, restoreModelProfileRow, seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
+import type { ModelProfileRow } from '../helpers/seed-model-profile.ts'
 
 // ===========================================================================
 // Part 1 — hermetic behavioural contracts

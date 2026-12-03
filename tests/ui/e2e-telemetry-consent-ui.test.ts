@@ -20,9 +20,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, Locator, Page } from '@playwright/test'
-import { newRun } from '../src/domain.ts'
-import { HARDENED_NODE_FLAGS } from './app.ts'
-import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
+import { newRun } from '../../src/domain.ts'
+import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
 
 const SYSTEM_CHROMIUM = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']
 const SHOT_DIR = process.env.KOVO_UI_SCREENSHOT_DIR?.trim() || ''
@@ -66,7 +66,7 @@ async function startKovo(seedRun: boolean): Promise<Kovo> {
   await seedEnabledModelProfile(dataDir)
   let runId: string | null = null
   if (seedRun) {
-    const { Store } = await import('../src/server/store.ts')
+    const { Store } = await import('../../src/server/store.ts')
     const store = new Store(dataDir)
     try {
       const project = store.createProject({

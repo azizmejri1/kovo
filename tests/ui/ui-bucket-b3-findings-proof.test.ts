@@ -25,21 +25,21 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { CopyMorphIcon, FixStatePill } from '../src/components/run/glyphs.tsx'
-import { buildVerdict, normalizeRunDetail } from '../src/components/run/model.ts'
-import type { Detail, FindingRow } from '../src/components/run/model.ts'
+import { CopyMorphIcon, FixStatePill } from '../../src/components/run/glyphs.tsx'
+import { buildVerdict, normalizeRunDetail } from '../../src/components/run/model.ts'
+import type { Detail, FindingRow } from '../../src/components/run/model.ts'
 import {
   diffExchanges, formatFindingMarkdown, isSensitiveHeader, middleTruncate, normalizeReceiptComparison,
   receiptCellText, receiptExchangeIds, REDACTED, redactForClipboard, redactHeaders, wordTruncate,
-} from '../src/components/run/views/proof-viewers.tsx'
+} from '../../src/components/run/views/proof-viewers.tsx'
 import {
   ACTIVE_TRIAGE_BUCKETS, indexFindingFixStates, projectRunFindings, projectTriagedFindings, runFindingsScopeContext,
-} from '../src/findings-view.ts'
-import type { FindingsViewInputRow } from '../src/findings-view.ts'
-import { HARDENED_NODE_FLAGS } from './app.ts'
-import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
+} from '../../src/findings-view.ts'
+import type { FindingsViewInputRow } from '../../src/findings-view.ts'
+import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
 
-const REPO_ROOT = resolve(import.meta.dirname, '..')
+const REPO_ROOT = resolve(import.meta.dirname, '../..')
 const CI_MULT = process.env.CI ? 2 : 1
 const HOOK_TIMEOUT_MS = 90_000 * CI_MULT
 const SHOTS_DIR = process.env.KOVO_UI_SHOTS_DIR ?? ''

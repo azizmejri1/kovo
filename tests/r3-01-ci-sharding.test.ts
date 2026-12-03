@@ -9,7 +9,8 @@
  *  4. Execution & stale-quarantine detection are scoped to the shard's files while orphan
  *     check and `maxQuarantinedCases` cap still validate the full repo inventory.
  *  5. `.github/workflows/verify.yml` is valid YAML, parallelizes across 4 jobs + `verify`
- *     aggregator, covers all 6 shards, and preserves every mandatory check.
+ *     aggregator, covers both backend fast-test shards (Test-Suite v2 Move 2a cut 6 -> 2 once the
+ *     Playwright suites moved to tests/ui/ + the e2e-ui job), and preserves every mandatory check.
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -214,7 +215,7 @@ test('R3-01: sharded execution scopes stale-quarantine checks to own shard while
   assert.ok(capErrors.some(e => /quarantine cap exceeded/i.test(e)), `expected cap error: ${capErrors.join('; ')}`)
 })
 
-test('R3-01: .github/workflows/verify.yml is valid YAML, 6-way sharded, parallelized, and preserves every mandatory check', () => {
+test('R3-01: .github/workflows/verify.yml is valid YAML, 2-way sharded, parallelized, and preserves every mandatory check', () => {
   const raw = readFileSync(VERIFY_YML, 'utf8')
 
   // Validate YAML syntax and parse structure using PyYAML.
@@ -243,7 +244,7 @@ test('R3-01: .github/workflows/verify.yml is valid YAML, 6-way sharded, parallel
   // Matrix sharding invariants on fast-tests.
   const fastJob = doc.jobs['fast-tests']!
   assert.equal(fastJob.strategy?.['fail-fast'], false, 'fast-tests strategy.fail-fast must be false')
-  assert.deepEqual(fastJob.strategy?.matrix?.shard, [1, 2, 3, 4, 5, 6], 'fast-tests must run shards [1, 2, 3, 4, 5, 6]')
+  assert.deepEqual(fastJob.strategy?.matrix?.shard, [1, 2], 'fast-tests must run shards [1, 2]')
 
   // Aggregator job preserves `verify` name and waits on all 4 parallel jobs.
   const verifyJob = doc.jobs.verify!
@@ -262,12 +263,13 @@ test('R3-01: .github/workflows/verify.yml is valid YAML, 6-way sharded, parallel
     'NODE_OPTIONS: "--max-old-space-size=6144"',
     '--extendedDiagnostics',
     'node scripts/check-tsc-budget.ts',
-    'bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --jobs 2 --shard ${{ matrix.shard }}/6',
+    'bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --jobs 2 --shard ${{ matrix.shard }}/2',
     'worker:build',
     'kovo-worker:v4',
     'bash scripts/docker-smoke.sh',
     'npm run test:boundaries',
-    'npm run build && KOVO_ALLOW_LOCAL_MODEL=1 node --test tests/e2e-ui-journeys.test.ts',
+    'run: npm run build',
+    'bash scripts/run-fast-tests.sh --suites-only --ui-only --quarantine tests/QUARANTINE.json',
     '~/.cache/ms-playwright',
     'npx playwright install-deps chromium',
     'kernel.apparmor_restrict_unprivileged_userns=0',

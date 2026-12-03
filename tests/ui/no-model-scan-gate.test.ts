@@ -25,16 +25,16 @@ import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Locator, Page } from '@playwright/test'
-import { createActionContext } from '../src/server/app/action-context.ts'
-import type { ActionContext } from '../src/server/app/action-context.ts'
-import { projectsRpc } from '../src/server/app/rpc/projects.ts'
-import { runsRpc } from '../src/server/app/rpc/runs.ts'
-import { newRun } from '../src/domain.ts'
-import { Store } from '../src/server/store.ts'
-import { HARDENED_NODE_FLAGS } from './app.ts'
-import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
+import { createActionContext } from '../../src/server/app/action-context.ts'
+import type { ActionContext } from '../../src/server/app/action-context.ts'
+import { projectsRpc } from '../../src/server/app/rpc/projects.ts'
+import { runsRpc } from '../../src/server/app/rpc/runs.ts'
+import { newRun } from '../../src/domain.ts'
+import { Store } from '../../src/server/store.ts'
+import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
 
-const REPO_ROOT = resolve(import.meta.dirname, '..')
+const REPO_ROOT = resolve(import.meta.dirname, '../..')
 
 // ---------------------------------------------------------------------------------------------
 // RPC fail-closed guard

@@ -29,20 +29,20 @@ import {
   middleTruncate,
   projectDisambiguators,
   RAIL_FEED_LIMIT,
-} from '../src/components/shell/AppShell.tsx'
+} from '../../src/components/shell/AppShell.tsx'
 import {
   groupPaletteItems,
   paletteAnnouncement,
   paletteOptionId,
   PALETTE_LIST_ID,
-} from '../src/components/shell/GlobalPalette.tsx'
+} from '../../src/components/shell/GlobalPalette.tsx'
 import {
   hoverHighlightStyle,
   isMouseHover,
   SYNTHETIC_MOUSE_AFTER_TOUCH_MS,
   TOOLTIP_DELAY_MS,
   TOOLTIP_WARM_TIMEOUT_MS,
-} from '../src/components/ui/tooltip.tsx'
+} from '../../src/components/ui/tooltip.tsx'
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -255,7 +255,7 @@ interface Seed {
 }
 
 async function seedWorkspace(dataDir: string): Promise<Seed> {
-  const { Store } = await import('../src/server/store.ts')
+  const { Store } = await import('../../src/server/store.ts')
   const s = new Store(dataDir)
   const mk = (name: string, seeds: string[]) =>
     s.createProject({ requestId: randomUUID(), name, seeds, environment: 'public', includeSubdomains: false } as never)

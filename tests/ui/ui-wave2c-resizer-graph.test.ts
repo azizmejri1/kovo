@@ -37,7 +37,7 @@ import {
   paneSnapPoints,
   resolvePaneMode,
   stepPaneWidth,
-} from '../src/components/run/shell.tsx'
+} from '../../src/components/run/shell.tsx'
 import {
   COLLAPSED_PHASE_GAP,
   COLLAPSED_PHASE_W,
@@ -50,14 +50,14 @@ import {
   SEMANTIC_LOD_K,
   semanticZoomTier,
   shouldShowMinimap,
-} from '../src/components/run/views/workflow-graph.tsx'
-import { WF } from '../src/components/run/views/workflow-layout.ts'
-import type { WfEdge, WfHead, WfLayout, WfNode } from '../src/components/run/views/workflow-layout.ts'
-import type { Assignment } from '../src/components/run/model.ts'
-import { HARDENED_NODE_FLAGS } from './app.ts'
-import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
+} from '../../src/components/run/views/workflow-graph.tsx'
+import { WF } from '../../src/components/run/views/workflow-layout.ts'
+import type { WfEdge, WfHead, WfLayout, WfNode } from '../../src/components/run/views/workflow-layout.ts'
+import type { Assignment } from '../../src/components/run/model.ts'
+import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
 
-const REPO_ROOT = resolve(import.meta.dirname, '..')
+const REPO_ROOT = resolve(import.meta.dirname, '../..')
 const CI_MULT = process.env.CI ? 2 : 1
 const HOOK_TIMEOUT_MS = 120_000 * CI_MULT
 const SHOTS_DIR = process.env.KOVO_W2C_SHOTS_DIR ?? ''
