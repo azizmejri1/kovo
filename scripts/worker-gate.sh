@@ -13,9 +13,12 @@
 #     `src/`, `scripts/`, `worker/`, `benchmarks/`, `public/`, `tsconfig*.json`,
 #     `package*.json`, `tests/parity/`, `.githooks/`, confirmation-kernel files,
 #     or non-`*.test.ts` helpers/fixtures under `tests/`.
-#   - Pure non-code diffs (e.g. `.github/**`, `docs/**`, `plans/**`, `*.md`) skip
-#     `tsc` and the 505 fast suites while still enforcing all fast static & trailer
-#     guards (`check-unwired.ts` still runs whenever `ARCHITECTURE.md` changed).
+#   - Pure non-code diffs (e.g. `.github/**`, `docs/**`, `plans/**`, `.agents/**`,
+#     `.opencode/**`, and `**/*.md` outside the denied roots above — so `src/skills/*.md`
+#     prompt skills always gate FULL) skip `tsc`, `vite build`, and the fast-suite corpus
+#     while still enforcing all fast static & trailer guards (`check-unwired.ts` still runs
+#     whenever `ARCHITECTURE.md` changed). Only "doc-pinned" suites — top-level
+#     `tests/*.test.ts` that read a touched doc by path — run, scoped and without `tsc`.
 #   - Test-only diffs (top-level `tests/*.test.ts` + optional non-code files) run
 #     seeded incremental `tsc` and ONLY the touched `tests/*.test.ts` file(s).
 #   - Any code/config/helper change or undetermined/empty diff fails closed to FULL.
@@ -82,7 +85,7 @@ SCOPE_PLAN_JSON="$(
   KOVO_CONTRACT_BASE="${KOVO_CONTRACT_BASE:-}" \
   node - <<'EOF'
 const { execFileSync } = require('node:child_process');
-const { existsSync, lstatSync, readFileSync } = require('node:fs');
+const { existsSync, lstatSync, readFileSync, readdirSync } = require('node:fs');
 const { join } = require('node:path');
 
 const root = process.env.ROOT_DIR || process.cwd();
@@ -237,8 +240,11 @@ function classify() {
   const TOP_LEVEL_TEST_RE = /^tests\/[^/]+\.test\.ts$/;
   const CODE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|sh|bash|zsh|sql|py|rb|go|rs|c|cc|cpp|h|hpp)$/i;
   const ALLOWED_NON_CODE_ROOT_RE = /^(?:[^/]+\.md|LICENSE(?:\.[^/]+)?|\.gitignore|\.dockerignore|\.env\.example|\.editorconfig|\.gitattributes|\.nvmrc|\.node-version|CODEOWNERS|CITATION\.cff)$/i;
+  const NON_CODE_DIR_PREFIXES = ['.github/', 'docs/', 'plans/', '.agents/', '.opencode/'];
+  const NON_CODE_MARKDOWN_RE = /\.md$/i;
 
   const touchedTests = [];
+  const nonCodeFiles = [];
   let hasTsFiles = false;
   let touchesArchitectureDoc = false;
 
@@ -264,14 +270,16 @@ function classify() {
       continue;
     }
 
-    // Strict allowlist for non-code paths.
-    const inAllowedNonCodeDir =
-      f.startsWith('.github/') ||
-      f.startsWith('docs/') ||
-      f.startsWith('plans/');
+    // Strict allowlist for non-code paths. Agent skill/hook docs (`.agents/**`, `.opencode/**`)
+    // and Markdown anywhere else are non-code; Markdown under a DENIED_PREFIXES root (notably the
+    // runtime prompt skills `src/skills/*.md`, and benchmark/local-lab specs read by harnesses)
+    // already failed closed to FULL above. Code-extension files (e.g. `.opencode/**/*.sh`) never
+    // qualify.
+    const inAllowedNonCodeDir = NON_CODE_DIR_PREFIXES.some((p) => f.startsWith(p));
     const isAllowedNonCode =
       (inAllowedNonCodeDir && !CODE_EXT_RE.test(f)) ||
-      ALLOWED_NON_CODE_ROOT_RE.test(f);
+      ALLOWED_NON_CODE_ROOT_RE.test(f) ||
+      NON_CODE_MARKDOWN_RE.test(f);
 
     if (!isAllowedNonCode) {
       return fullPlan(`path outside narrow allowlist: ${f}`, { baseRef: baseSha, changedFiles });
@@ -279,7 +287,41 @@ function classify() {
     if (f === 'ARCHITECTURE.md') {
       touchesArchitectureDoc = true;
     }
+    nonCodeFiles.push(f);
   }
+
+  // Doc-pinned suites: a narrow non-code diff still runs (scoped, no tsc) every top-level
+  // tests/*.test.ts that reads a touched non-code file by literal path (`'.agents/skills/x/SKILL.md'`)
+  // or by path segments (`join(ROOT, '.agents', 'skills', 'x', 'SKILL.md')`), so a doc/skill edit can
+  // never silently break a suite that pins that doc's contract. Unreadable test dir => fail closed.
+  const docPinnedTests = [];
+  if (nonCodeFiles.length > 0) {
+    let testNames;
+    try {
+      testNames = readdirSync(join(root, 'tests')).filter((n) => n.endsWith('.test.ts')).sort();
+    } catch {
+      return fullPlan('failed to scan tests/ for doc-pinned suites', { baseRef: baseSha, changedFiles });
+    }
+    const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const matchers = nonCodeFiles.map((f) => {
+      const segs = f.split('/').map(escapeRe);
+      return { literal: f, segments: segs.length > 1 ? new RegExp(segs.join(`['"\`]\\s*,\\s*['"\`]`)) : null };
+    });
+    for (const name of testNames) {
+      const rel = `tests/${name}`;
+      if (touchedTests.includes(rel)) continue;
+      let src;
+      try {
+        src = readFileSync(join(root, rel), 'utf8');
+      } catch {
+        continue;
+      }
+      if (matchers.some((m) => src.includes(m.literal) || (m.segments && m.segments.test(src)))) {
+        docPinnedTests.push(rel);
+      }
+    }
+  }
+  const scopedTestFiles = [...touchedTests, ...docPinnedTests];
 
   // Note on check-unwired.ts: it scans `src/`, `scripts/`, `worker/`, `tests/`, `scripts/unwired-baseline.json`,
   // and `ARCHITECTURE.md`; its pass/fail verdict only depends on `src/`, `scripts/`, `worker/`,
@@ -294,8 +336,9 @@ function classify() {
     changedFiles,
     runTsc: hasTsFiles,
     runUnwired: touchesArchitectureDoc,
-    fastTestMode: touchedTests.length > 0 ? 'scoped' : 'skip',
-    scopedTestFiles: touchedTests,
+    fastTestMode: scopedTestFiles.length > 0 ? 'scoped' : 'skip',
+    scopedTestFiles,
+    docPinnedTestFiles: docPinnedTests,
   };
 }
 
@@ -447,7 +490,22 @@ static_checks_report() {
 
 # The SSR/client bundle must exist before anything runs in parallel: check-prod-deps scans
 # build/server/** and UI suites would otherwise race their own lazy `npm run build`s into build/.
-if [[ "$FAST_TEST_MODE" != "skip" && -f package.json && -x node_modules/.bin/vite ]] \
+# Scoped (narrow) runs only prebuild when a scoped suite actually consumes the bundle; narrow
+# non-code diffs (FAST_TEST_MODE=skip) and `--preflight` never run `vite build`.
+scoped_needs_build() {
+  local tf
+  for tf in "${SCOPED_TEST_FILES[@]}"; do
+    case "$tf" in tests/ux-*|tests/ui-*|tests/e2e-*) return 0;; esac
+    if grep -Eq "build/(server|client)|npm run build|['\"]build['\"]" "$tf" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+if [[ "$FAST_TEST_MODE" == "full" ]] || { [[ "$FAST_TEST_MODE" == "scoped" ]] && scoped_needs_build; }; then
+  NEED_PREBUILD=1
+else
+  NEED_PREBUILD=0
+fi
+if (( NEED_PREBUILD == 1 )) && [[ -f package.json && -x node_modules/.bin/vite ]] \
   && [[ ! -f build/server/server.js || ! -d build/client ]]; then
   step "prebuild (build/ missing)"
   if npm run build >"$GATE_LOG_DIR/build.log" 2>&1; then

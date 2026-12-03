@@ -272,6 +272,8 @@ scoped task to **OpenCode** in an isolated git worktree:
 - **Never split tightly coupled knobs into two separate questions in one message** (especially when one option overrides or invalidates the other, such as prerelease vs `:latest` or ref vs version). Bake coupled parameters into a single cohesive tagged choice instead.
 - Preserve natural alphabetical order (`a | b | c | d`) with `(Recommended)` inline; never reorder options to put `(Recommended)` first.
 - Only use a second distinct tag in the same message when the two decisions are genuinely independent, and keep illustrative example tags inside fenced code blocks so chat UIs never parse examples as live action cards.
+- **Retire superseded cards explicitly (Pino auto-supersede):** whenever a new question replaces an open action card, or the user already answered it in prose, name the old tag(s) with one of Pino's supersede forms — a standalone `SUPERSEDES: OLD-TAG, OTHER-TAG` line, an inline `(supersedes OLD-TAG)`, or a trailing `NEW-TAG: a | b — SUPERSEDES: OLD-TAG`.
+- Never leave a stale card live: every re-asked, re-scoped, or prose-answered decision must carry the supersede marker in the same message so Pino retires the old card automatically.
 
 ## Per-Turn Coordinator Checklist
 

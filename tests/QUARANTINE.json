@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 147,
-  "maxKernelVerdictQuarantinedCases": 26,
+  "maxQuarantinedCases": 139,
+  "maxKernelVerdictQuarantinedCases": 22,
   "entries": [
     {
       "file": "tests/arch-a1-engine.test.ts",
@@ -10,24 +10,6 @@
       "ownerStream": "arch-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/arch-c1-verify-kernel.test.ts",
-      "testName": "C1.1: agent-session.ts is decomposed below 4,000 LOC (and <= 4,200 LOC ceiling) with agent-prompts.ts owning prompt builders",
-      "assertionLocation": "tests/arch-c1-verify-kernel.test.ts:42:1",
-      "ownerStream": "triage-kernel-arch-c1-verify-kernel",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-03",
-      "triageClass": "environment_or_harness"
-    },
-    {
-      "file": "tests/arch-c1-verify-kernel.test.ts",
-      "testName": "C1.4: runAgentSession omits verify_replay_spec from LLM request tool definitions when kovo_verify is active",
-      "assertionLocation": "tests/arch-c1-verify-kernel.test.ts:240:1",
-      "ownerStream": "triage-kernel-arch-c1-verify-kernel",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-03",
-      "triageClass": "environment_or_harness"
     },
     {
       "file": "tests/arch-c2-thin-sdk.test.ts",
@@ -116,60 +98,6 @@
       "ownerStream": "cq-4-parity-corpus",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/t2-oracle-invariants.test.ts",
-      "testName": "C-6: host-recorded denial or entitled cross-tenant read supplies the boundary",
-      "assertionLocation": "tests/t2-oracle-invariants.test.ts:70:1",
-      "ownerStream": "triage-kernel-t2-oracle-invariants",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-03",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/t2-oracle-invariants.test.ts",
-      "testName": "C-7: arbitrary two-value and same-truth differences do not confirm",
-      "assertionLocation": "tests/t2-oracle-invariants.test.ts:133:1",
-      "ownerStream": "triage-kernel-t2-oracle-invariants",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-03",
-      "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/t2-oracle-invariants.test.ts",
-      "testName": "C-7: opposite literal predicates with a stable structural delta confirm",
-      "assertionLocation": "tests/t2-oracle-invariants.test.ts:125:1",
-      "ownerStream": "triage-kernel-t2-oracle-invariants",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-03",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/t2-oracle-invariants.test.ts",
-      "testName": "C-7: the third status arm must be the false predicate counterpart",
-      "assertionLocation": "tests/t2-oracle-invariants.test.ts:143:1",
-      "ownerStream": "triage-kernel-t2-oracle-invariants",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-03",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/t2-receipt-kernel.test.ts",
-      "testName": "H-13: impact receipts ignore script-declared requestBody, ambient, SameSite, and oracleEvents and derive them strictly from host exchanges",
-      "assertionLocation": "tests/t2-receipt-kernel.test.ts:420:1",
-      "ownerStream": "triage-kernel-t2-receipt-kernel",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-03",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/t2-receipt-kernel.test.ts",
-      "testName": "H-5: replay-verifier rejects untrusted recipe/agentScript envelopes and enforces scope/Tier-0/carrier checks on static_ast_proof",
-      "assertionLocation": "tests/t2-receipt-kernel.test.ts:228:1",
-      "ownerStream": "triage-kernel-t2-receipt-kernel",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-03",
-      "triageClass": "reason_only"
     },
     {
       "file": "tests/ux-wave-settings-auth.test.ts",

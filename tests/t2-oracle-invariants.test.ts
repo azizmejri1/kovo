@@ -68,15 +68,20 @@ test('C-6: declared role/tenant labels alone never confirm business-logic impact
 })
 
 test('C-6: host-recorded denial or entitled cross-tenant read supplies the boundary', () => {
+  // The boundary alone is not impact: both arms also carry a host-recorded before/after GET
+  // readback proving the probe's own sent value persisted (a mutation echo is not a state delta).
   const denied = assessBusinessLogicImpact({
     impactClass: 'business_logic',
     steps: [
-      step({ id: 'deny', arm: 'control', actor: admin, status: 403 }),
+      step({ id: 'before', arm: 'control', method: 'GET', actor: viewer, json: { id: 1, status: 'draft' } }),
+      step({ id: 'deny', arm: 'control', actor: admin, status: 403, requestJson: { status: 'paid' } }),
       step({ id: 'write', requestJson: { status: 'paid' }, json: { ok: true } }),
+      step({ id: 'after', arm: 'control', method: 'GET', actor: viewer, json: { id: 1, status: 'paid' } }),
     ],
   })
   assert.equal(denied.satisfied, true, denied.reason)
   assert.equal(denied.evidence.boundary, true)
+  assert.equal(denied.evidence.persisted, true)
 
   const entitledRead = assessBusinessLogicImpact({
     impactClass: 'business_logic',
@@ -84,10 +89,12 @@ test('C-6: host-recorded denial or entitled cross-tenant read supplies the bound
     steps: [
       step({ id: 'entitled', arm: 'control', method: 'GET', actor: foreignOwner, json: { id: 1, status: 'draft' } }),
       step({ id: 'write', requestJson: { status: 'paid' }, json: { ok: true } }),
+      step({ id: 'victim-after', arm: 'control', method: 'GET', actor: foreignOwner, json: { id: 1, status: 'paid' } }),
     ],
   })
   assert.equal(entitledRead.satisfied, true, entitledRead.reason)
   assert.equal(entitledRead.evidence.boundary, true)
+  assert.equal(entitledRead.evidence.persisted, true)
 })
 
 test('C-6: attributable persisted protected state remains positive evidence', () => {
@@ -103,8 +110,17 @@ test('C-6: attributable persisted protected state remains positive evidence', ()
   assert.ok(persisted.evidence.protectedFields.includes('balance'))
 })
 
-function booleanRounds(controlValue: string, probeValue: string): BooleanDifferentialRound[] {
+function booleanRounds(controlValue: string, probeValue: string, baselineValue?: string): BooleanDifferentialRound[] {
   return [0, 1].map(() => ({
+    ...(baselineValue === undefined ? {} : {
+      baseline: {
+        status: 200,
+        method: 'POST',
+        pathAndQuery: '/api/search',
+        requestJson: { q: baselineValue },
+        json: { count: 2, results: [{ id: 1 }, { id: 2 }] },
+      },
+    }),
     control: {
       status: 200,
       method: 'POST',
@@ -123,33 +139,72 @@ function booleanRounds(controlValue: string, probeValue: string): BooleanDiffere
 }
 
 test('C-7: opposite literal predicates with a stable structural delta confirm', () => {
-  const assessment = assessBooleanDifferential({ rounds: booleanRounds('7919=7919', '7919=7920'), param: 'q' })
+  // Full baseline / true-variant / false-variant triangle per round: the predicates are bound to
+  // the benign baseline value, the true arm matches the baseline structure, the false arm diverges.
+  const assessment = assessBooleanDifferential({ rounds: booleanRounds('42 AND 7919=7919', '42 AND 7919=7920', '42'), param: 'q' })
   assert.equal(assessment.satisfied, true, assessment.reason)
   assert.equal(assessment.evidence.predicateContrast, true)
   assert.equal(assessment.evidence.controlStable, true)
   assert.equal(assessment.evidence.probeStable, true)
+  assert.equal(assessment.evidence.hasBaseline, true)
+  assert.equal(assessment.evidence.trueMatchesBaseline, true)
 })
 
 test('C-7: arbitrary two-value and same-truth differences do not confirm', () => {
   const arbitrary = assessBooleanDifferential({ rounds: booleanRounds('red', 'blue'), param: 'q' })
   assert.equal(arbitrary.satisfied, false, arbitrary.reason)
-  assert.match(arbitrary.reason, /opposite, recognisable boolean predicates/i)
+  assert.equal(arbitrary.evidence.predicateContrast, false)
+  assert.match(arbitrary.reason, /baseline \/ true-variant \/ false-variant triangle/i)
 
   const sameTruth = assessBooleanDifferential({ rounds: booleanRounds('1=1', '2=2'), param: 'q' })
   assert.equal(sameTruth.satisfied, false, sameTruth.reason)
-  assert.match(sameTruth.reason, /opposite, recognisable boolean predicates/i)
+  assert.equal(sameTruth.evidence.predicateContrast, false)
+  assert.match(sameTruth.reason, /baseline \/ true-variant \/ false-variant triangle/i)
+
+  // Even with a full triangle (benign baseline present), arbitrary values and same-truth
+  // predicates are not an opposite predicate contrast.
+  const arbitraryTriangle = assessBooleanDifferential({ rounds: booleanRounds('red', 'blue', 'green'), param: 'q' })
+  assert.equal(arbitraryTriangle.satisfied, false, arbitraryTriangle.reason)
+  assert.equal(arbitraryTriangle.evidence.predicateContrast, false)
+  assert.match(arbitraryTriangle.reason, /opposite, explicit non-empty-base boolean predicate/i)
+
+  const sameTruthTriangle = assessBooleanDifferential({ rounds: booleanRounds('42 AND 1=1', '42 AND 2=2', '42'), param: 'q' })
+  assert.equal(sameTruthTriangle.satisfied, false, sameTruthTriangle.reason)
+  assert.equal(sameTruthTriangle.evidence.predicateContrast, false)
+  assert.match(sameTruthTriangle.reason, /opposite, explicit non-empty-base boolean predicate/i)
 })
 
 test('C-7: the third status arm must be the false predicate counterpart', () => {
   const benign = step({ id: 'benign', arm: 'control', method: 'GET', route: '/api/items', pathAndQuery: '/api/items?sku=item' })
   const tautology = step({ id: 'true', method: 'GET', route: '/api/items', pathAndQuery: '/api/items?sku=1%3D1' })
   const contradiction = step({ id: 'false', method: 'GET', route: '/api/items', pathAndQuery: '/api/items?sku=1%3D2', status: 403 })
-  const positive = assessInjectionImpact({
+  // Standalone empty-base predicates are not bound to the benign baseline value and never confirm.
+  const unbound = assessInjectionImpact({
     impactClass: 'injection',
     steps: [benign, tautology, contradiction],
     injection: { family: 'sqli', statusBoolean: { benign, tautology, contradiction } },
   })
+  assert.equal(unbound.satisfied, false, unbound.reason)
+
+  // Paired status-boolean contrast: benign 2xx baseline + 2xx tautology + 403 contradiction, with
+  // both predicate arms bound to the baseline value on the same canonical skeleton and length.
+  const boundTautology = step({ id: 'true', method: 'GET', route: '/api/items', pathAndQuery: '/api/items?sku=item%20AND%201%3D1' })
+  const boundContradiction = step({ id: 'false', method: 'GET', route: '/api/items', pathAndQuery: '/api/items?sku=item%20AND%201%3D2', status: 403 })
+  const positive = assessInjectionImpact({
+    impactClass: 'injection',
+    steps: [benign, boundTautology, boundContradiction],
+    injection: { family: 'sqli', statusBoolean: { benign, tautology: boundTautology, contradiction: boundContradiction } },
+  })
   assert.equal(positive.satisfied, true, positive.reason)
+  assert.equal(positive.evidence?.statusBoolean, true)
+
+  const boundAnotherTrue = step({ id: 'another-true', method: 'GET', route: '/api/items', pathAndQuery: '/api/items?sku=item%20AND%202%3D2', status: 403 })
+  const boundNegative = assessInjectionImpact({
+    impactClass: 'injection',
+    steps: [benign, boundTautology, boundAnotherTrue],
+    injection: { family: 'sqli', statusBoolean: { benign, tautology: boundTautology, contradiction: boundAnotherTrue } },
+  })
+  assert.equal(boundNegative.satisfied, false, boundNegative.reason)
 
   const anotherTrue = step({ id: 'another-true', method: 'GET', route: '/api/items', pathAndQuery: '/api/items?sku=2%3D2', status: 403 })
   const negative = assessInjectionImpact({

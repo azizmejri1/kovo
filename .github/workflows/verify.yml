@@ -27,14 +27,40 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run worker:install
-      - name: Fast static ratchets (v8 contamination, fixture contamination, unwired exports, contract-change)
-        env:
-          CONTRACT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      # Parity with scripts/worker-gate.sh static_checks_launch (+ the merge-stream.sh kernel review
+      # lane): every local static ratchet and git-trailer guard also runs in CI, so a branch merged
+      # outside merge-stream.sh (or a direct PR) cannot skip verdict-flip / kernel-review enforcement.
+      - name: Fast static ratchets (worker-gate.sh parity)
         run: |
           node scripts/check-v8-contamination.ts
           node scripts/check-fixture-contamination.ts
+          node scripts/check-direct-db-writes.ts
+          node scripts/check-run-scoped-state.ts
+          node scripts/check-clones.ts
+          node scripts/check-function-growth.ts --baseline
+          node scripts/check-test-shape.ts
+          node scripts/check-security-optional.ts
+          node scripts/check-empty-catch.ts
+          node scripts/check-exhaustive.ts
+          node scripts/check-kernel-purity.ts --strict-verdict-core
+          node scripts/check-layer-boundaries.ts
+          node scripts/check-boundaries-fast.ts
+          node scripts/check-no-prose-regex.ts
+          node scripts/check-extension-footprint.ts --self-check
+          node scripts/check-prod-deps.ts
           node scripts/check-unwired.ts
+      - name: Git-trailer security guards (contract-change, verdict-flip, kernel review lane, fix provenance)
+        env:
+          CONTRACT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # A brand-new ref push reports an all-zero `before`; fall back to the first parent.
+          if [[ -z "$CONTRACT_BASE" || "$CONTRACT_BASE" =~ ^0+$ ]] || ! git rev-parse --verify --quiet "${CONTRACT_BASE}^{commit}" >/dev/null; then
+            CONTRACT_BASE="$(git rev-parse HEAD~1)"
+          fi
           node scripts/check-contract-change.ts --base "$CONTRACT_BASE"
+          node scripts/check-verdict-flip.ts --base "$CONTRACT_BASE"
+          node scripts/check-kernel-review.ts --base "$CONTRACT_BASE"
+          node scripts/check-fix-provenance.ts --base "$CONTRACT_BASE"
       - name: Typecheck and enforce tsc memory/time budget
         env:
           NODE_OPTIONS: "--max-old-space-size=6144"

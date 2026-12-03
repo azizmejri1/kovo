@@ -520,19 +520,53 @@ acquire_worktree() {
 # Gate / review / stamp / fast-forward primitives (shared by single-branch and --train)
 # ---------------------------------------------------------------------------------------------
 
+# gate_scope_fast_test_mode <base_sha>: classify the merged tree's gate scope BEFORE any build by
+# asking worker-gate.sh for its own fail-closed plan (`--print-plan`), so build decisions and the
+# gate can never disagree. Prints the plan's fastTestMode (`full` | `scoped` | `skip`); prints
+# `full` whenever the plan cannot be resolved (custom --gate-cmd, missing script, parse error).
+gate_scope_fast_test_mode() {
+  local base_sha="$1" plan_json=""
+  if [[ "$GATE_CMD" != "$DEFAULT_GATE_CMD" || ! -f "${WORKTREE_DIR}/scripts/worker-gate.sh" ]]; then
+    echo full
+    return 0
+  fi
+  plan_json="$(
+    cd "$WORKTREE_DIR" && \
+      KOVO_GATE_BASE_REF="$base_sha" KOVO_CONTRACT_BASE="$base_sha" \
+      KOVO_GATE_FULL="$([[ "$FORCE_FULL_GATE" == "1" ]] && echo 1 || echo 0)" \
+      bash scripts/worker-gate.sh --print-plan 2>/dev/null
+  )" || plan_json=""
+  PLAN_JSON="$plan_json" node -e '
+    try {
+      const p = JSON.parse(process.env.PLAN_JSON || "")
+      const m = p && p.fastTestMode
+      process.stdout.write(m === "skip" || m === "scoped" || m === "full" ? m : "full")
+    } catch { process.stdout.write("full") }
+  ' 2>/dev/null || echo full
+}
+
+# Frontend/SSR bundle inputs: a merged diff touching any of these must rebuild build/.
+UI_BUILD_INPUT_RE='^src/(components|routes|styles|root\.tsx|app\.css|entry\.|findings-view)|^(vite|react-router|tsconfig)\.config|^package\.json'
+
 # prepare_build <base_sha> <merged_sha>: build/ before worker-gate.sh so parallel Playwright suites
-# never race on `npm run build`. Rebuild when the merged diff touches frontend/SSR build inputs or
-# REPO_ROOT/build is missing; otherwise symlink REPO_ROOT/build. Returns the build exit code.
+# never race on `npm run build`. Runs AFTER scope classification:
+#   - rebuild only when the merged diff touches frontend/SSR build inputs (UI_BUILD_INPUT_RE);
+#   - otherwise symlink REPO_ROOT/build when it exists;
+#   - when REPO_ROOT/build is missing, build only if the gate will actually run suites
+#     (fastTestMode full/scoped) — narrow non-code diffs (fastTestMode=skip) NEVER run `vite build`.
+# Returns the build exit code.
 prepare_build() {
-  local base_sha="$1" merged_sha="$2" need_build=0 build_rc=0 build_target
+  local base_sha="$1" merged_sha="$2" need_build=0 build_rc=0 build_target fast_mode="full" have_root_build=0
   if [[ -f "${WORKTREE_DIR}/package.json" && -e "${WORKTREE_DIR}/node_modules" && ! -e "${WORKTREE_DIR}/build" ]]; then
-    if [[ ! -f "${REPO_ROOT}/build/server/server.js" || ! -d "${REPO_ROOT}/build/client" ]]; then
+    fast_mode="$(gate_scope_fast_test_mode "$base_sha")"
+    if [[ -f "${REPO_ROOT}/build/server/server.js" && -d "${REPO_ROOT}/build/client" ]]; then
+      have_root_build=1
+    fi
+    if [[ "$merged_sha" != "$base_sha" ]] \
+      && git -C "$WORKTREE_DIR" diff --name-only "$base_sha..$merged_sha" | grep -Eq "$UI_BUILD_INPUT_RE"; then
       need_build=1
-    elif [[ "$merged_sha" != "$base_sha" ]]; then
-      if git -C "$WORKTREE_DIR" diff --name-only "$base_sha..$merged_sha" \
-        | grep -Eq '^src/(components|routes|styles|root\.tsx|app\.css|entry\.|findings-view)|^(vite|react-router|tsconfig)\.config|^package\.json'; then
-        need_build=1
-      fi
+    elif (( have_root_build == 0 )) && [[ "$fast_mode" != "skip" ]]; then
+      need_build=1
     fi
     if (( need_build == 1 )); then
       set +e
@@ -545,9 +579,11 @@ prepare_build() {
         build_rc=$?
       fi
       set -e
-    else
+    elif (( have_root_build == 1 )); then
       build_target="$(readlink -f "${REPO_ROOT}/build" 2>/dev/null || echo "${REPO_ROOT}/build")"
       ln -s "$build_target" "${WORKTREE_DIR}/build"
+    elif (( JSON_OUT == 0 )); then
+      echo "== merge-stream: skipping client/SSR build (gate scope fastTestMode=${fast_mode}; no UI/SSR inputs touched)"
     fi
   fi
   return "$build_rc"
