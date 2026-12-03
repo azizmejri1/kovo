@@ -23,8 +23,7 @@
           "boolean_or_timing",
           "disclosure",
           "oob_callback",
-          "persisted_mutation",
-          "race_burst"
+          "persisted_mutation"
         ],
         "cut3": [
           "browser_sink",
@@ -118,8 +117,7 @@
           "boolean_or_timing",
           "disclosure",
           "oob_callback",
-          "persisted_mutation",
-          "race_burst"
+          "persisted_mutation"
         ],
         "cut3": [
           "browser_sink",
@@ -213,8 +211,7 @@
           "boolean_or_timing",
           "disclosure",
           "oob_callback",
-          "persisted_mutation",
-          "race_burst"
+          "persisted_mutation"
         ],
         "cut3": [
           "browser_sink",

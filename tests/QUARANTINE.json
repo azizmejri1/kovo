@@ -1,25 +1,6 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 2,
-  "maxKernelVerdictQuarantinedCases": 2,
-  "entries": [
-    {
-      "file": "tests/v7-floor-recipes.test.ts",
-      "testName": "race_burst confirms a repeated terminal transition with divergent outcomes",
-      "assertionLocation": "tests/v7-floor-recipes.test.ts:418:1",
-      "ownerStream": "triage-kernel-v7-floor-recipes",
-      "reason": "kernel-lane (retire-or-review): legacy race_burst recipe is superseded by conserved_balance (planRaceRecipe never emits it) but stays reachable via retest of persisted envelopes because kernel/support/conversion-guards.ts still allowlists it. The kernel impact rule (oracle-invariants.ts assessBusinessLogicImpact) cannot confirm a concurrent burst by design (no in-between readback; concurrent writer not excluded), so this TP case cannot pass without weakening the kernel. Fix: retire race_burst (drop from FLOOR_RECIPE_IDS/SPEC_KIND_RECIPES + conversion-guards allowlists) under R3-05 review.",
-      "expires": "2026-12-08",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-floor-recipes.test.ts",
-      "testName": "race_burst rejects a uniform burst even when the receipt oracle would pass",
-      "assertionLocation": "tests/v7-floor-recipes.test.ts:437:1",
-      "ownerStream": "triage-kernel-v7-floor-recipes",
-      "reason": "kernel-lane (retire-or-review): legacy race_burst recipe is superseded by conserved_balance (planRaceRecipe never emits it) but stays reachable via retest of persisted envelopes because kernel/support/conversion-guards.ts still allowlists it. The kernel impact rule (oracle-invariants.ts assessBusinessLogicImpact) cannot confirm a concurrent burst by design (no in-between readback; concurrent writer not excluded), so this TP case cannot pass without weakening the kernel. Fix: retire race_burst (drop from FLOOR_RECIPE_IDS/SPEC_KIND_RECIPES + conversion-guards allowlists) under R3-05 review.",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    }
-  ]
+  "maxQuarantinedCases": 0,
+  "maxKernelVerdictQuarantinedCases": 0,
+  "entries": []
 }

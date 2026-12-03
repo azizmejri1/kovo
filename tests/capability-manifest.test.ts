@@ -27,6 +27,7 @@ import { Execution } from '../src/server/execution.ts'
 import {
   CUT3_FLOOR_RECIPE_IDS,
   FLOOR_RECIPE_IDS,
+  RETIRED_FLOOR_RECIPE_IDS,
   WIRED_SPECKIND_RECIPES,
 } from '../src/server/verify/floor/floor-recipes.ts'
 import type { Assignment, Run, Store } from '../src/server/store.ts'
@@ -385,11 +386,15 @@ test('verify-script support is PRESENT on docker and DooD and ABSENT on local-jq
 
 test('Reachable recipes, terminal oracle families, and approval binders are complete and aligned', async () => {
   const manifest = await liveCapabilityManifest()
-  const unionRecipes = [...new Set([...FLOOR_RECIPE_IDS, ...CUT3_FLOOR_RECIPE_IDS])].sort()
+  const unionRecipes = [...new Set([...FLOOR_RECIPE_IDS, ...CUT3_FLOOR_RECIPE_IDS, ...RETIRED_FLOOR_RECIPE_IDS])].sort()
 
   for (const profile of ['docker', 'dood', 'local-jq'] as const) {
     const snap = manifest.backends[profile]
-    assert.deepEqual(snap.reachableRecipes.persisted, unionRecipes, `${profile}: persisted recipe IDs must equal core ∪ cut3`)
+    assert.deepEqual(snap.reachableRecipes.persisted, unionRecipes, `${profile}: persisted recipe IDs must equal core ∪ cut3 ∪ retired`)
+    for (const retired of RETIRED_FLOOR_RECIPE_IDS) {
+      assert.equal(snap.reachableRecipes.core.includes(retired), false, `${profile}: retired recipe ${retired} must be absent from core`)
+      assert.equal(snap.reachableRecipes.cut3.includes(retired), false, `${profile}: retired recipe ${retired} must be absent from cut3`)
+    }
     assert.deepEqual(snap.oracleFamilies.v8Families, [...REGISTERED_V8_ORACLE_FAMILIES].sort())
     assert.deepEqual(snap.oracleFamilies.singleHopRules, [...SINGLE_HOP_ORACLE_RULES].sort())
     assert.equal(snap.approvalBinders.brokerReauthWired, true)

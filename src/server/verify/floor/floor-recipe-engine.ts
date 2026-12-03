@@ -38,27 +38,12 @@ import type { EnginePersona } from '../../discovery/detectors/deterministic-engi
 import type { DifferentialResult } from '../../surface-engine.ts'
 import { anomalyCandidatePairs, buildTypedRunnerCandidate, probeClassCandidatePairs, requestFromInjection } from '../../floor-candidate-planner.ts'
 import { floorTimingValueTemplate, isFloorTimingDialect } from './floor-timing-construct.ts'
-import { CUT3_FLOOR_RECIPE_IDS, brokerFloorRecipeDeps, browserSinkEnvelopeFromSteps, cut3FloorRecipe, floorRecipe, isProtocolBrowserSpec, runCut3Recipe, runFloorRecipe, wiredRecipeForSpecKind } from './floor-recipes.ts'
+import { CUT3_FLOOR_RECIPE_IDS, RETIRED_FLOOR_RECIPE_ID_SET, brokerFloorRecipeDeps, browserSinkEnvelopeFromSteps, cut3FloorRecipe, floorRecipe, isProtocolBrowserSpec, runCut3Recipe, runFloorRecipe, wiredRecipeForSpecKind } from './floor-recipes.ts'
 import type {
-  AccessBoundaryArgs,
-  BooleanOrTimingArgs,
-  BrowserSinkArgs,
-  ConservedBalanceArgs,
-  Cut3FloorRecipeArgs,
-  DisclosureArgs,
-  OobCallbackArgs,
-  Cut3FloorRecipeArgsMap,
-  Cut3FloorRecipeId,
-  FloorActor,
-  FloorRecipeArgs,
-  FloorRecipeArgsMap,
-  FloorRecipeDeps,
-  FloorRecipeExecution,
-  FloorRecipeId,
-  FloorRequestSpec,
-  InjectionFingerprintArgs,
-  PersistedMutationArgs,
-  RaceBurstArgs,
+  AccessBoundaryArgs, BooleanOrTimingArgs, BrowserSinkArgs, ConservedBalanceArgs,
+  Cut3FloorRecipeArgs, Cut3FloorRecipeArgsMap, Cut3FloorRecipeId, DisclosureArgs,
+  FloorActor, FloorRecipeArgs, FloorRecipeArgsMap, FloorRecipeDeps, FloorRecipeExecution,
+  FloorRecipeId, FloorRequestSpec, InjectionFingerprintArgs, OobCallbackArgs, PersistedMutationArgs,
 } from './floor-recipes.ts'
 import { assessBoundary, assessMassAssignmentImpact, assessMfaBypass, classifyBoundaryClaim, resolvePersonaIdentity } from '../../oracle-invariants.ts'
 import type { ImpactStep, PersonaCredentialSource, RoleName } from '../../oracle-invariants.ts'
@@ -103,7 +88,7 @@ function isCut3RecipeId(id: PersistedFloorRecipeId): id is Cut3FloorRecipeId {
   return CUT3_RECIPE_ID_SET.has(id)
 }
 
-/** Dispatch any persisted floor recipe id (core 6 + Cut 3 recipes) through its typed runner and TerminalOracleRegistry. */
+/** Dispatch any persisted floor recipe id (core 5 + Cut 3 recipes) through its typed runner and TerminalOracleRegistry. */
 export async function executeFloorRecipeById(
   recipeId: PersistedFloorRecipeId,
   args: PersistedFloorRecipeArgs,
@@ -827,7 +812,6 @@ export function planFloorRecipe(input: FloorRecipePlanInput): FloorRecipePlan | 
   if (!recipe) return null
   switch (recipe) {
     case 'boolean_or_timing': return planBooleanRecipe(input)
-    case 'race_burst':
     case 'conserved_balance': return planRaceRecipe(input)
     case 'browser_sink': return planBrowserRecipe(input)
     case 'access_boundary': return planAuthzRecipe(input)
@@ -1130,7 +1114,6 @@ const TITLE_BY_RECIPE: Readonly<Record<PersistedFloorRecipeId, string>> = {
   persisted_mutation: 'Persisted unauthorized state change',
   boolean_or_timing: 'SQL injection differential',
   oob_callback: 'Out-of-band callback from injected payload',
-  race_burst: 'Synchronized burst double-spend',
   disclosure: 'Unauthorized record disclosure',
   redirect: 'Open redirect to off-origin destination',
   browser_sink: 'Client-side browser sink execution',
@@ -1198,7 +1181,7 @@ function recordSpecFor(
     }
   }
   if (plan.specKind === 'race_burst') {
-    const args = plan.args as RaceBurstArgs
+    const args = plan.args as ConservedBalanceArgs
     const burst = steps
       .filter(step => step.role === 'probe')
       .map(step => ({
@@ -1322,9 +1305,13 @@ export async function retestPersistedRecipe(input: {
   browserTrace?: FloorRecipeDeps['browserTrace']
   browserSession?: FloorRecipeDeps['browserSession']
 }): Promise<RetestReplayResult & { execution: FloorRecipeExecution | null }> {
+  if (RETIRED_FLOOR_RECIPE_ID_SET.has(input.envelope.recipeId)) {
+    return { verdict: 'inconclusive', execution: null, replay: retiredFloorRecipeResult(input.specKind, input.envelope.recipeId, true) }
+  }
+  const activeRecipeId = input.envelope.recipeId as PersistedFloorRecipeId
   const args = input.envelope.args as unknown as PersistedFloorRecipeArgs
   const plan: FloorRecipePlan = {
-    recipeId: input.envelope.recipeId,
+    recipeId: activeRecipeId,
     specKind: input.specKind,
     vulnClass: input.vulnClass,
     endpoint: input.endpoint,
@@ -1347,7 +1334,7 @@ export async function retestPersistedRecipe(input: {
       ...(input.browserTrace ? { browserTrace: input.browserTrace } : {}),
       ...(input.browserSession ? { browserSession: input.browserSession } : {}),
     }
-    execution = await executeFloorRecipeById(input.envelope.recipeId, args, deps)
+    execution = await executeFloorRecipeById(activeRecipeId, args, deps)
   } catch (error) {
     // A recipe that cannot execute at all is not evidence the vulnerability is gone.
     const reason = `recipe retest could not run: ${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)}`
@@ -2489,6 +2476,11 @@ export function retiredLegacyResult(
     evidencePayload,
     evidenceSha256,
   }
+}
+
+export function retiredFloorRecipeResult(kind: string, recipeId: string, includeRetestHealth = false): ReplayVerificationResult {
+  const retestHealth: RetestHealthAssessment = { healthy: false, code: 'receipt_unbuildable', failureReason: 'receipt_unbuildable', reason: RETIRED_LEGACY_SPEC_REASON }
+  return inconclusiveResult(RETIRED_LEGACY_SPEC_REASON, [], [], { kind, recipeId, retired: true, reason: RETIRED_LEGACY_SPEC_REASON, ...(includeRetestHealth ? { retestHealth } : {}) })
 }
 
 export function inconclusiveResult(

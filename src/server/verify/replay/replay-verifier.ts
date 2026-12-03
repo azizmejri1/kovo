@@ -25,13 +25,14 @@ import {
   inconclusiveResult,
   isReceiptExemptHostSpec,
   retestPersistedRecipe,
+  retiredFloorRecipeResult,
   retiredLegacyResult,
   runAuthProtocolProofRecipe,
   runCacheDifferentialRecipe,
   runRceProofRecipe,
   runStaticAstProofRecipe,
 } from '../floor/floor-recipe-engine.ts'
-import { isProtocolBrowserSpec, wiredRecipeForSpecKind } from '../floor/floor-recipes.ts'
+import { RETIRED_FLOOR_RECIPE_ID_SET, isProtocolBrowserSpec, wiredRecipeForSpecKind } from '../floor/floor-recipes.ts'
 
 // Re-export stable verifier helpers & class maps so callers (`exec-verify.ts`, `patch-workflow.ts`,
 // `replay-feedback.ts`, and benchmarks) keep importing them from the verifier.
@@ -155,6 +156,9 @@ async function verifyReplaySpecInner(params: VerifyReplaySpecParams): Promise<Re
     const recipeCheck = validatePersistedRecipeEnvelope(spec, persistedRecipe, grant, params)
     if (!recipeCheck.ok) {
       grant.audit('denied', persistedRecipe.origin || spec.origin)
+      if (params.envelopeTrust === 'host_persisted' && RETIRED_FLOOR_RECIPE_ID_SET.has(persistedRecipe.envelope.recipeId)) {
+        return retiredFloorRecipeResult(spec.kind, persistedRecipe.envelope.recipeId)
+      }
       return inconclusiveResult(recipeCheck.reason, exchanges, exchangeIds, { kind: spec.kind, recipeId: persistedRecipe.envelope.recipeId })
     }
     return (await runPersistedFloorRecipe(persistedRecipe, params, spec.origin)).replay
@@ -318,6 +322,9 @@ export async function retestReplaySpec(params: VerifyReplaySpecParams): Promise<
     const recipeCheck = validatePersistedRecipeEnvelope(specLike, persisted, params.grant, params)
     if (!recipeCheck.ok) {
       params.grant.audit('denied', persisted.origin || specLike.origin)
+      if (params.envelopeTrust === 'host_persisted' && RETIRED_FLOOR_RECIPE_ID_SET.has(persisted.envelope.recipeId)) {
+        return { verdict: 'inconclusive', replay: retiredFloorRecipeResult(specLike.kind, persisted.envelope.recipeId, true) }
+      }
       return { verdict: 'inconclusive', replay: inconclusiveResult(recipeCheck.reason, [], [], { kind: specLike.kind, recipeId: persisted.envelope.recipeId }) }
     }
     const result = await runPersistedFloorRecipe(persisted, params, originFallback)
