@@ -7,9 +7,10 @@ description: >-
   verification — never inline codebase exploration or code edits — and defines
   the exact fallback to delegate to OpenCode when a native worker hits a
   content-safety filter block. Routes standard implementation streams to a
-  pinned Claude Code `opus` army via scripts/dispatch-worker.mjs and
-  security-adjacent streams to Gemini Neon (risk-tiered pre-router, hard
-  no-model-fallback bridge, 3-tier escalation ladder).
+  pinned Claude Code `opus` army via scripts/dispatch-worker.mjs (including
+  read-only `--mode research` codebase forensics) and security-adjacent streams
+  to Gemini Neon (risk-tiered pre-router, hard no-model-fallback bridge, 3-tier
+  escalation ladder).
 ---
 
 # Swarm Coordinator Skill
@@ -17,6 +18,12 @@ description: >-
 You are the **coordinator**. Your job is orchestration, decomposition, review of
 structured summaries, merging verified branches, and keeping parallel streams
 moving — **not** doing hands-on codebase digging or editing yourself.
+
+> **Room sessions:** the top-level room host also loads
+> [`room-manager/SKILL.md`](../room-manager/SKILL.md) (swarm titling, trivial-edit
+> escape hatch, 3-tier room triage ladder). Both skills share the same ladder —
+> Tier 1 Claude Code `opus` for implementation **and** research, Tier 2 Gemini
+> Neon, Tier 3 OpenCode — and must never contradict each other.
 
 ## Strict Separation of Duties
 
@@ -42,8 +49,10 @@ moving — **not** doing hands-on codebase digging or editing yourself.
 ### What the coordinator NEVER DOES
 - **Never deep-dive `read_file` across source code** to investigate bugs, trace
   code paths, or inspect large files (quick `grep`/`rg`/`git grep` lookups are
-  allowed). Spawn a read-only diagnostician/researcher worker (or `research`
-  subagent) for deep codebase forensics and return a concise structural summary
+  allowed). Dispatch a read-only Tier 1 Claude Code `opus` researcher
+  (`scripts/dispatch-worker.mjs --mode research --worktree "$REPO"`) for deep
+  codebase forensics — Tier 2 Gemini Neon (`research` subagent / `inherit`
+  swarm worker) on exit `42` — and get back a concise structural summary
   (files, line numbers, root cause, recommended lease split).
 - **Never `edit_file` or `write_file` production, benchmark, or test code** in
   the coordinator thread. Always delegate edits to a writer worker in an
@@ -66,7 +75,7 @@ according to this table:
 | Task Category | Route To | Scope & Output Contract |
 | :------------ | :------- | :---------------------- |
 | Trivial orchestration check (max **1** call/turn: `git status`/`log`, `scripts/certify-v8.ts`, `scripts/merge-stream.sh`, `scripts/parallel-pulse.sh`, `scripts/worker-source-hash.sh`, `npm run worker:build`, `manage_task`, `uptime`, `df`, `ls`) | **Coordinator (direct)** | Scorecard, merge, branch status, build, or host-health check only. Never chain inline digging after an orchestration check. |
-| Local codebase / benchmark / log forensics (`read_file` on `src/`/`worker/`/`benchmarks/`, `report.json` reject signatures, `.meta.json` details, deep code traces) | `invoke_subagent(typeName: "research")` | Read-only inspection; returns concise structural summary (files, line numbers, mechanism class, recommended lease split; zero raw bodies/probes). |
+| Local codebase / benchmark / log forensics (`read_file` on `src/`/`worker/`/`benchmarks/`, `report.json` reject signatures, `.meta.json` details, deep code traces) | **Tier 1:** `node scripts/dispatch-worker.mjs --mode research --worktree "$REPO"` (Claude Code `opus`, read-only `--safe-mode --tools "Read,Grep,Glob"`, no scratch worktree); **Tier 2** (pre-routed `--tier security-adjacent` or exit `42`): `invoke_subagent(typeName: "research")` / `swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`; **Tier 3** (Neon content-safety block, `truth/blueprint.ts`): OpenCode | Read-only inspection; returns concise structural summary (files, line numbers, mechanism class, recommended lease split; zero raw bodies/probes). |
 | Live VM / SSH / Docker / DB / network debugging (`ssh`, `docker exec`, `sqlite3`, container logs, port/network probes) | `invoke_subagent(typeName: "self")` | Isolated shell/SSH/Docker/DB investigation; returns a **<=10-line** structured summary of findings and next action. |
 | Code edits / fixes / tests / docs | `--tier standard`: `node scripts/dispatch-worker.mjs` (Claude Code `opus`); `--tier security-adjacent` or exit `42`: `swarm(action="add", workspace="share")` (Gemini Neon) | Exclusive disjoint file lease in an isolated worktree; commits locally and reports SHA + summary (escalate via the [3-tier ladder](#option-3--hard-no-opus-4-8-fallback-bridge-scriptsdispatch-workermjs); use OpenCode fallback below on content-safety block). |
 
@@ -146,7 +155,7 @@ Classify every implementation stream **before** dispatch:
 
 - **Never sticky-fallback across tasks (per-stream tier reset):** An exit `42` (`[cyber]` refusal) on one stream escalates **only that single stream** to Gemini Neon — never carry that fallback forward to unrelated subsequent tasks. Re-classify every new task fresh from the path guide below before dispatch.
 - **Concrete default routing by path (when in doubt, start with Claude Code `opus`):**
-  - `--tier standard` (**always Claude Code `opus`** via `scripts/dispatch-worker.mjs`): UI (`src/components/**`, `src/routes/**`, external UI repos like `/home/omarchy-a2/dev-aux/**`), CLI/infra/gates (`scripts/**`, `tools/**`), cassette/harness/test plumbing, refactors, docs (`AGENTS.md`, `plans/**`), and cross-family `--mode review`.
+  - `--tier standard` (**always Claude Code `opus`** via `scripts/dispatch-worker.mjs`): UI (`src/components/**`, `src/routes/**`, external UI repos like `/home/omarchy-a2/dev-aux/**`), CLI/infra/gates (`scripts/**`, `tools/**`), cassette/harness/test plumbing, refactors, docs (`AGENTS.md`, `plans/**`), read-only codebase research (`--mode research`), and cross-family `--mode review`.
   - `--tier security-adjacent` (**pre-route to Gemini Neon**): confirmation kernel (`scripts/kernel-manifest.json`), `src/server/trace-proof-compiler.ts`, `src/server/v9/causal-autocompiler*`, probe/oracle internals, and exploit/replay forensics.
 
 ```bash
@@ -173,8 +182,15 @@ What the bridge guarantees:
   `CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1`; `--fallback-model` is never
   passed; `cwd` is the worker worktree; the prompt goes on stdin.
 - **Mode flags:** `implement` -> `--permission-mode bypassPermissions`;
-  `review` -> `--safe-mode --tools "Read,Grep,Glob"`; both add
+  `review` and `research` -> `--safe-mode --tools "Read,Grep,Glob"` (read-only,
+  no Worker Velocity preamble); all add
   `--no-session-persistence --model opus --output-format stream-json --verbose`.
+- **`--mode research`** targets any repo directory (typically the main
+  checkout; no scratch worktree) and never writes into it: its handoff record
+  goes to `$KOVO_DISPATCH_RESEARCH_HANDOFF_DIR` (default
+  `$TMPDIR/kovo-research-handoffs/<repo>-<ts>-<pid>.kovo-handoff.json`), its
+  OpenCode fallback prompt is prefixed with a read-only directive, and its
+  worker-registry entry is keyed `research:<repo>:<pid>`.
 - **Live `stream-json` watchdog** (also accepts a single `json` result) rejects:
   any silent downgrade (`claude-opus-4-8`, any `sonnet`, any `haiku`, or any
   other id that is not `claude-opus-5-5` / a dated or `[variant]` suffix of it)
@@ -183,7 +199,7 @@ What the bridge guarantees:
   and any non-zero exit (or missing result frame) without a clean result.
 - **On violation:** kills `claude` immediately (`SIGTERM`, then `SIGKILL` after a
   short grace), leaves the worktree **completely untouched** (no reset/clean),
-  and writes `<worktree>/.kovo-handoff.json` (`reason`, `detectedModels`,
+  and writes `<worktree>/.kovo-handoff.json` (out-of-repo for `--mode research`; `reason`, `detectedModels`,
   `safetyStops`, `fallbackCredit`, `tier`, `worktree`,
   `nextTier: "gemini-neon"`, `tertiaryTier: "opencode-go/deepseek-v4.1-flash"`).
   `.kovo-handoff.json` is coordination state — never commit it.
@@ -287,7 +303,7 @@ Before issuing tool calls in any turn, verify:
 1. Am I respecting the **1-Call Budget & Subagent Routing Table**? At most 1
    trivial orchestration check (`git status`/`log`, `certify-v8.ts`,
    `manage_task`, `merge-stream.sh`, `uptime`, `df`) in the coordinator thread:
-   - Local codebase / benchmark / log forensics -> `invoke_subagent(typeName: "research")`
+   - Local codebase / benchmark / log forensics -> Tier 1 `scripts/dispatch-worker.mjs --mode research --worktree "$REPO"` (Claude Code `opus`); on exit `42` / pre-routed security-adjacent -> Tier 2 `invoke_subagent(typeName: "research")` (Gemini Neon); Neon content-safety block -> Tier 3 OpenCode
    - Live VM / SSH / Docker / DB / network debugging -> `invoke_subagent(typeName: "self")` (returns <=10-line summary)
    - Code edits / fixes -> `scripts/dispatch-worker.mjs` (standard) or `swarm(action="add", workspace="share")` (security-adjacent / exit `42`)
 2. Am I about to run `ssh`, `docker exec`, `sqlite3`, `read_file` on
