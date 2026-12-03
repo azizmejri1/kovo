@@ -15,6 +15,7 @@ import type {
 } from '../src/server/discovery/audit/semantic-audit.ts'
 import type { CodeAuditSuspectData } from '../src/server/runtime/agent/agent-session.ts'
 import { buildCallGraphFromFiles } from '../worker/analyzers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 // ---------------------------------------------------------------------------
 // 1. Guard vs. sanitizer separation and statement-order dominance (worker AST)
@@ -225,9 +226,7 @@ test('M1-static T7: semver comparator matrix (unions, hyphen ranges, patches)', 
 })
 
 test('M1-static T8: curated advisories respect affectedRange for patched versions', async () => {
-  const prevOffline = process.env.KOVO_OFFLINE
-  process.env.KOVO_OFFLINE = '1'
-  try {
+  await withEnv({ KOVO_OFFLINE: '1' }, async () => {
     assert.deepEqual(await queryCves({ ecosystem: 'npm', package: 'next', version: '15.5.0' }), [])
     assert.deepEqual(await queryCves({ ecosystem: 'npm', package: 'express', version: '5.1.0' }), [])
 
@@ -250,8 +249,5 @@ test('M1-static T8: curated advisories respect affectedRange for patched version
     assert.ok((await queryCves({ ecosystem: 'npm', package: 'next' })).length >= 3)
     assert.equal(advisoryMatchesVersion({ affectedRange: '<1.0.0' }, undefined), true)
     assert.equal(advisoryMatchesVersion({ affectedRange: '<1.0.0' }, 'latest'), true)
-  } finally {
-    if (prevOffline === undefined) delete process.env.KOVO_OFFLINE
-    else process.env.KOVO_OFFLINE = prevOffline
-  }
+  })
 })

@@ -64,6 +64,7 @@ import {
   type MultihopCellInput,
 } from '../scripts/certify-v8.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -561,16 +562,12 @@ describe('R2-06: wordlist default OFF, effective_config event, Store guard, cert
     assert.match(String(badPayload.body.error), /SDK version mismatch/i)
 
     // Matching VerifyContext.hello() MUST succeed and return kovo_verify/v8.
-    const prev = {
-      sock: process.env[VERIFY_RPC_SOCKET_ENV],
-      tok: process.env[VERIFY_RPC_TOKEN_ENV],
-      ctx: process.env[VERIFY_RPC_CONTEXT_ENV],
-      nonce: process.env[VERIFY_NONCE_ENV],
-    }
-    process.env[VERIFY_RPC_SOCKET_ENV] = rpc.socketPath
-    process.env[VERIFY_RPC_TOKEN_ENV] = join(rpc.hostDir, 'token')
-    process.env[VERIFY_RPC_CONTEXT_ENV] = join(rpc.hostDir, 'context.json')
-    process.env[VERIFY_NONCE_ENV] = rpc.nonce
+    const verifyEnv = withEnv({
+      [VERIFY_RPC_SOCKET_ENV]: rpc.socketPath,
+      [VERIFY_RPC_TOKEN_ENV]: join(rpc.hostDir, 'token'),
+      [VERIFY_RPC_CONTEXT_ENV]: join(rpc.hostDir, 'context.json'),
+      [VERIFY_NONCE_ENV]: rpc.nonce,
+    })
     try {
       const ctx = new VerifyContext()
       assert.equal(ctx.sdkVersion, VERIFY_RPC_SDK_VERSION)
@@ -579,15 +576,7 @@ describe('R2-06: wordlist default OFF, effective_config event, Store guard, cert
       assert.equal(hello.runId, 'run-handshake')
       await assert.rejects(() => ctx.hello('kovo_verify/v6-mvp'), /SDK version mismatch/i)
     } finally {
-      for (const [k, v] of [
-        [VERIFY_RPC_SOCKET_ENV, prev.sock],
-        [VERIFY_RPC_TOKEN_ENV, prev.tok],
-        [VERIFY_RPC_CONTEXT_ENV, prev.ctx],
-        [VERIFY_NONCE_ENV, prev.nonce],
-      ] as const) {
-        if (v === undefined) delete process.env[k]
-        else process.env[k] = v
-      }
+      verifyEnv[Symbol.dispose]()
     }
   })
 

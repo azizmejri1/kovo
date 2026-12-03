@@ -9,11 +9,17 @@
  *   - Every fast test file is classified `isolated` (one hermetic process per file, the historical
  *     behaviour) or `batch` (shares one `node --test --test-isolation=none f1 f2 ...` process with
  *     up to `batchSize` other pure unit files). Classification is conservative: quarantined files,
- *     heavy/UI/sim/perf paths, slow or unknown seed timings, and any file whose source mutates
- *     process-global state (env, cwd, globals, console, process listeners/exit, global mocks,
- *     root-level hooks that would leak into sibling files) stay isolated. The one tolerated env
- *     write is a module-scope constant (`process.env.K = 'v'` at column 0); such files only share
- *     a process with files declaring the identical env profile.
+ *     heavy/UI/sim/perf paths, slow seed timings, and any file whose source mutates process-global
+ *     state (env, cwd, globals, console, process listeners/exit, global mocks, root-level hooks
+ *     that would leak into sibling files) stay isolated. Files with no seed timing yet (new files)
+ *     are batched when statically pure: a batch that fails is re-run file-by-file isolated and the
+ *     culprit is learned host-side, so a stale seed never needs to cost a process per new file.
+ *   - Env writes: per-test overrides go through `withEnv(...)` (`tests/helpers/with-env.ts`), which
+ *     restores the exact prior env on dispose/settle. Batched files run strictly sequentially in one
+ *     process (`--test-isolation=none` forces concurrency 1), so a scoped, self-restoring override
+ *     cannot leak into a sibling file; such files contain no direct `process.env` write and batch as
+ *     `pure`. The one tolerated direct env write is a module-scope constant (`process.env.K = 'v'`
+ *     at column 0); such files only share a process with files declaring the identical env profile.
  *   - Batched children run with two reporters: TAP (the canonical per-case stream parsed by
  *     `parseTapOutput`) and this module's JSONL reporter, which records the owning file of every
  *     top-level (nesting 0) result in the same event order. `splitBatchTapByFile` uses that 1:1
@@ -21,14 +27,15 @@
  *     quarantine matching are identical to an isolated run. Any mismatch/truncation returns null and
  *     the runner falls back to isolated re-runs of the whole batch.
  */
-import { basename, dirname } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-export const DEFAULT_FAST_TEST_BATCH_SIZE = 16
+export const DEFAULT_FAST_TEST_BATCH_SIZE = 24
 export const MAX_FAST_TEST_BATCH_SIZE = 64
 /** Files whose seed timing exceeds this stay process-isolated. */
 export const BATCH_SLOW_MS = 2500
 /** Soft cap on the summed seed timing of one batch so no shared process becomes a long-tail straggler. */
-export const DEFAULT_BATCH_BUDGET_MS = 8000
+export const DEFAULT_BATCH_BUDGET_MS = 12000
 /** Upper bound on files bumped to the front of the queue by affected-first ordering. */
 export const DEFAULT_AFFECTED_MAX = 48
 
@@ -107,6 +114,7 @@ export function scanGlobalMutation(source) {
 
 /**
  * Classify one fast test file.
+ * Missing `seedMs` (file not in the checked-in timing seed yet) no longer isolates on its own.
  * @param {{ file: string, source?: string|null, quarantined?: boolean, seedMs?: number|undefined, slowMs?: number }} input
  * @returns {{ mode: 'batch'|'isolated', reason: string, envProfile: string }}
  */
@@ -115,8 +123,9 @@ export function classifyFastTestFile({ file, source, quarantined = false, seedMs
   if (quarantined) return isolated('quarantined')
   const pathMatch = ISOLATE_PATH_RE.exec(file)
   if (pathMatch) return isolated(`path:${pathMatch[0]}`)
-  if (typeof seedMs !== 'number' || !Number.isFinite(seedMs)) return isolated('no-seed-timing')
-  if (seedMs > slowMs) return isolated(`slow:${seedMs}ms`)
+  // Unseeded (new) files are judged on source alone; only a measured slow seed isolates on timing.
+  const seeded = typeof seedMs === 'number' && Number.isFinite(seedMs)
+  if (seeded && seedMs > slowMs) return isolated(`slow:${seedMs}ms`)
   if (source === null || source === undefined) return isolated('unreadable')
   const { envProfile, conflicting, residual } = extractModuleEnvProfile(source)
   if (conflicting) return isolated('global:env-profile-conflict')
@@ -360,4 +369,58 @@ export default async function* fastTestFileReporter(source) {
       durationMs: Number(data.details?.duration_ms) || 0,
     })}\n`
   }
+}
+
+/**
+ * Static scheduling census (`node scripts/lib/fast-test-batches.mjs [--json] [--list]`): classify every
+ * fast-discovered test file exactly as `run-fast-tests.sh` does from checked-in inputs (EXCLUDE_SPECS,
+ * tests/QUARANTINE.json, scripts/fast-test-timings.json) and print isolated/batched counts by reason.
+ * Host-side learned interference isolation is intentionally ignored (it is per-host and expires).
+ */
+async function runCensusCli(argv) {
+  const { readFileSync, readdirSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+  const read = rel => readFileSync(join(repoRoot, rel), 'utf8')
+  const excluded = new Set([...read('scripts/run-fast-tests.sh').matchAll(/^\s*"[\w-]+\|(tests\/[^|"]+)\|/gm)].map(m => m[1]))
+  const files = []
+  for (const dir of ['tests', 'tests/sim', 'tests/kernel-prop', 'tests/chaos']) {
+    let names = []
+    try { names = readdirSync(join(repoRoot, dir)) } catch { continue }
+    for (const n of names) if (n.endsWith('.test.ts') && !excluded.has(`${dir}/${n}`)) files.push(`${dir}/${n}`)
+  }
+  files.sort()
+  let quarantined = new Set()
+  try { quarantined = new Set((JSON.parse(read('tests/QUARANTINE.json')).entries || []).map(e => e.file)) } catch { /* none */ }
+  let seed = {}
+  try { seed = JSON.parse(read('scripts/fast-test-timings.json')).files || {} } catch { /* none */ }
+  const byReason = new Map()
+  const isolatedFiles = []
+  for (const file of files) {
+    let source = null
+    try { source = read(file) } catch { /* unreadable */ }
+    const cls = classifyFastTestFile({ file, source, quarantined: quarantined.has(file), seedMs: seed[file] })
+    if (cls.mode !== 'isolated') continue
+    const bucket = cls.reason.replace(/^(slow|path):.*/, '$1')
+    byReason.set(bucket, (byReason.get(bucket) || 0) + 1)
+    isolatedFiles.push({ file, reason: cls.reason })
+  }
+  const summary = {
+    fastFiles: files.length,
+    isolated: isolatedFiles.length,
+    batched: files.length - isolatedFiles.length,
+    byReason: Object.fromEntries([...byReason].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))),
+  }
+  if (argv.includes('--json')) {
+    console.log(JSON.stringify(argv.includes('--list') ? { ...summary, isolatedFiles } : summary, null, 2))
+    return
+  }
+  const pct = files.length ? Math.round((100 * isolatedFiles.length) / files.length) : 0
+  console.log(`fast-test census: ${files.length} fast files, ${isolatedFiles.length} isolated (${pct}%), ${summary.batched} batchable`)
+  for (const [reason, n] of Object.entries(summary.byReason)) console.log(`  ${String(n).padStart(4)}  ${reason}`)
+  if (argv.includes('--list')) for (const { file, reason } of isolatedFiles) console.log(`${reason}\t${file}`)
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  await runCensusCli(process.argv.slice(2))
 }

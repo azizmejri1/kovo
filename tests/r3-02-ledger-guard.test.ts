@@ -25,6 +25,7 @@ import {
   type LedgerRow,
 } from '../scripts/bench-ledger.ts'
 import { buildHermeticTestEnv, prepareHermeticTestDir } from '../scripts/runtime-profile.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const HEAD_SHA = resolveGitState(REPO_ROOT).gitSha
@@ -311,12 +312,8 @@ describe('R3-02 Step 2: KOVO_LEDGER_ROOT isolation and run-fast-tests.sh drift g
     assert.equal(resolveDefaultPerRunLedgerDir({}), DEFAULT_PER_RUN_LEDGER_DIR)
     assert.equal(resolveDefaultPerRunLedgerDir({ KOVO_LEDGER_ROOT: env.KOVO_LEDGER_ROOT }), env.KOVO_LEDGER_ROOT)
 
-    const prevEnv = process.env.KOVO_LEDGER_ROOT
-    process.env.KOVO_LEDGER_ROOT = env.KOVO_LEDGER_ROOT
-    t.after(() => {
-      if (prevEnv === undefined) delete process.env.KOVO_LEDGER_ROOT
-      else process.env.KOVO_LEDGER_ROOT = prevEnv
-    })
+    const ledgerEnv = withEnv({ KOVO_LEDGER_ROOT: env.KOVO_LEDGER_ROOT })
+    t.after(() => ledgerEnv[Symbol.dispose]())
 
     const resolvedPath = perRunLedgerPath('r302-isolated-check')
     assert.ok(resolvedPath.startsWith(env.KOVO_LEDGER_ROOT!))

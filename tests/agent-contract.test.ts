@@ -72,6 +72,7 @@ import {
   type KovoVerifyAliasKey,
 } from '../src/server/verify/script/verify-runner.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SESSION_SRC_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT)))
@@ -440,12 +441,8 @@ test('rendered prompt budgets match AssignmentBudget thresholds exactly across a
 })
 
 test('runAgentSession enforces budget.settlementTurn directly rather than recomputing floor(0.85 * maxTurns)', async t => {
-  const prevLocal = process.env.KOVO_ALLOW_LOCAL_MODEL
-  process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-  t.after(() => {
-    if (prevLocal === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-    else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocal
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_MODEL: '1' })
+  t.after(() => env[Symbol.dispose]())
 
   const dir = mkdtempSync(join(tmpdir(), 'kovo-agent-contract-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))

@@ -13,6 +13,7 @@ import * as labTelemetry from '../src/server/lab-telemetry.ts'
 import type { DockerRunner, LabContainerStore } from '../src/server/lab-runner.ts'
 import type { Store } from '../src/server/store.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const MOVE_LEDGER = loadRepoMoveLedger(REPO_ROOT)
@@ -318,8 +319,7 @@ test('arch-c3 crash-recovery consolidation: skips duplicate tmpdir JSON record w
     await Promise.all(servers.map(s => new Promise<void>(r => s.close(() => r()))))
   })
 
-  const prevAllow = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
   try {
     const runner = new labRunner.LabRunner({ docker, stateDir })
     await runner.startLabTarget({
@@ -361,7 +361,6 @@ test('arch-c3 crash-recovery consolidation: skips duplicate tmpdir JSON record w
     await runner.stopLabTarget('run-standalone')
     assert.deepEqual(existsSync(stateDir) ? readdirSync(stateDir) : [], [], 'stopLabTarget cleans up standalone record')
   } finally {
-    if (prevAllow === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevAllow
+    env[Symbol.dispose]()
   }
 })

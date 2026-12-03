@@ -17,6 +17,7 @@ import {
   TransportConfigError,
   WebSocketSession,
 } from '../src/server/boundary/transport/transport.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const APP_ORIGIN = 'https://app.example.test'
 const IDP_ORIGIN = 'https://idp.example.test'
@@ -54,23 +55,6 @@ function scopePolicy(overrides: Partial<ScopePolicy> = {}): ScopePolicy {
     authOrigins: [IDP_ORIGIN],
     routeDenylist: ['/blocked'],
     ...overrides,
-  }
-}
-
-async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
-  const previous: Record<string, string | undefined> = {}
-  for (const [key, value] of Object.entries(vars)) {
-    previous[key] = process.env[key]
-    if (value === undefined) delete process.env[key]
-    else process.env[key] = value
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
-    }
   }
 }
 

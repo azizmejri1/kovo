@@ -28,26 +28,12 @@ import {
   workerAutoPullEnabled,
   workerContainerCreateArgs,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function withTempDir(t: test.TestContext, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   return dir
-}
-
-function withEnv(t: test.TestContext, overrides: Record<string, string | undefined>): void {
-  const previous = new Map<string, string | undefined>()
-  for (const [key, val] of Object.entries(overrides)) {
-    previous.set(key, process.env[key])
-    if (val === undefined) delete process.env[key]
-    else process.env[key] = val
-  }
-  t.after(() => {
-    for (const [key, val] of previous) {
-      if (val === undefined) delete process.env[key]
-      else process.env[key] = val
-    }
-  })
 }
 
 function extractMounts(args: string[]): string[] {
@@ -232,12 +218,13 @@ test('LinuxWorkerBackend.run stages repos & IPC in isolated per-session scratch 
   writeFileSync(join(externalRepos, 'app', 'server.ts'), 'export const x = 1\n', { mode: 0o600 })
   writeFileSync(join(externalRepos, 'app', '.env'), 'SECRET=123\n', { mode: 0o600 })
 
-  withEnv(t, {
+  const env = withEnv({
     KOVO_CONTAINER_SCRATCH_DIR: scratchRoot,
     KOVO_WORKER_SCRATCH_VOLUME: 'kovo_scratch',
     KOVO_HOST_SCRATCH_DIR: undefined,
     KOVO_WARM_WORKERS: '0',
   })
+  t.after(() => env[Symbol.dispose]())
 
   const createCalls: string[][] = []
   const backend = new LinuxWorkerBackend({
@@ -314,10 +301,11 @@ test('DOCKER_HOST is preserved for socket-proxy TCP and preserved when spawning 
   )
   chmodSync(shimBin, 0o755)
 
-  withEnv(t, {
+  const env = withEnv({
     PATH: `${shimDir}:${process.env.PATH ?? ''}`,
     DOCKER_HOST: 'tcp://docker-proxy:2375',
   })
+  t.after(() => env[Symbol.dispose]())
   const observed = await dockerCliRunner(['version'], AbortSignal.timeout(5_000))
   assert.equal(observed, 'tcp://docker-proxy:2375')
 })
@@ -398,11 +386,12 @@ test('KOVO_WORKER_AUTO_PULL=1 inspects first, deduplicates concurrent pulls, and
 })
 
 test('LinuxWorkerBackend uses KOVO_WORKER_IMAGE env and deduplicates auto-pull across concurrent runs', async t => {
-  withEnv(t, {
+  const env = withEnv({
     KOVO_WORKER_IMAGE: 'ghcr.io/kovo-sh/kovo-worker:v1.2.3',
     KOVO_WORKER_AUTO_PULL: '1',
     KOVO_WARM_WORKERS: '0',
   })
+  t.after(() => env[Symbol.dispose]())
   const imagesSeen: string[] = []
   let inspectCount = 0
   let pullCount = 0

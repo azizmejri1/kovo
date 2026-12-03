@@ -28,6 +28,7 @@ import {
 } from '../src/server/discovery/providers/phase0-recon.ts'
 import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const GiB = 1024 ** 3
 const ORIGIN = 'https://app.example.invalid'
@@ -125,8 +126,7 @@ test('DockerVerifySemaphore bounds 6 concurrent tasks to 2 active, preserves FIF
 })
 
 test('LinuxWorkerBackend bounds 6 concurrent verification sessions to dockerVerifyHardwareCap=2 while releasing on close', async (t) => {
-  const prevWarm = process.env.KOVO_WARM_WORKERS
-  process.env.KOVO_WARM_WORKERS = '0'
+  const warmEnv = withEnv({ KOVO_WARM_WORKERS: '0' })
   const rpcDirs = Array.from({ length: 6 }, (_, i) => mkdtempSync(join(tmpdir(), `kovo-verify-sem-${i}-`)))
   t.after(() => {
     for (const d of rpcDirs) { try { rmSync(d, { recursive: true, force: true }) } catch { /* ignore */ } }
@@ -176,8 +176,7 @@ test('LinuxWorkerBackend bounds 6 concurrent verification sessions to dockerVeri
     assert.equal(backend.verifySemaphoreStats.activeCount, 0)
     await backend.close()
   } finally {
-    if (prevWarm === undefined) delete process.env.KOVO_WARM_WORKERS
-    else process.env.KOVO_WARM_WORKERS = prevWarm
+    warmEnv[Symbol.dispose]()
   }
 })
 

@@ -20,6 +20,7 @@ import {
   TransportConfigError,
   WebSocketSession,
 } from '../src/server/boundary/transport/transport.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 // ============================================================================
 // v6 Phase 3 Layer-1 transport
@@ -32,23 +33,6 @@ import {
 
 const localAddr: PublicAddress = { address: '127.0.0.1', family: 4 }
 const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }
-
-async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
-  const prev: Record<string, string | undefined> = {}
-  for (const [k, v] of Object.entries(vars)) {
-    prev[k] = process.env[k]
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
-}
 
 function labGrant(origin: string, overrides: Partial<Grant> = {}): Grant {
   return {

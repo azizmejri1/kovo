@@ -38,6 +38,7 @@ import {
 } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
 import type { Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function createFakeLabDocker(options: {
   onRun?: (name: string, args: string[]) => Promise<void> | void
@@ -145,10 +146,7 @@ test('C2: LabRunner consumes worker-parsed Compose document and never interpolat
     rmSync(dir, { recursive: true, force: true })
   })
 
-  const prevAllow = process.env.KOVO_ALLOW_LOCAL_LAB
-  const prevSecret = process.env.KOVO_AUDIT_C2_HOST_SECRET
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  process.env.KOVO_AUDIT_C2_HOST_SECRET = 'top-secret-host-token'
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1', KOVO_AUDIT_C2_HOST_SECRET: 'top-secret-host-token' })
 
   try {
     // 1. parseAndSanitizeComposeYaml never defaults to or forwards process.env
@@ -220,10 +218,7 @@ test('C2: LabRunner consumes worker-parsed Compose document and never interpolat
     assert.match(labRunnerSrc, /resolveLabStackServices\(\{[\s\S]*composeDocument/)
     assert.doesNotMatch(labRunnerSrc, /resolveLabStackServices\(\{[\s\S]*composeYaml/)
   } finally {
-    if (prevAllow === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevAllow
-    if (prevSecret === undefined) delete process.env.KOVO_AUDIT_C2_HOST_SECRET
-    else process.env.KOVO_AUDIT_C2_HOST_SECRET = prevSecret
+    env[Symbol.dispose]()
   }
 })
 
@@ -257,8 +252,7 @@ test('H3: UntrustedComputePool enforces payload limits, strips process.env, and 
       '})',
     ].join('\n'),
   )
-  const prevSecret = process.env.KOVO_AUDIT_H3_SECRET
-  process.env.KOVO_AUDIT_H3_SECRET = 'secret-h3-value'
+  const env = withEnv({ KOVO_AUDIT_H3_SECRET: 'secret-h3-value' })
   const envPool = new UntrustedComputePool({ maxConcurrency: 1, workerEntry: envProbeWorker })
   t.after(() => envPool.close())
   try {
@@ -266,8 +260,7 @@ test('H3: UntrustedComputePool enforces payload limits, strips process.env, and 
     assert.equal(probed.leaked, null)
     assert.equal(probed.keys.includes('KOVO_AUDIT_H3_SECRET'), false)
   } finally {
-    if (prevSecret === undefined) delete process.env.KOVO_AUDIT_H3_SECRET
-    else process.env.KOVO_AUDIT_H3_SECRET = prevSecret
+    env[Symbol.dispose]()
   }
 
   // 3. Timeout termination keeps event loop responsive
@@ -442,8 +435,7 @@ test('H4: recoverAll() & recoverOnStartup() skip mid-boot runs while reaping cra
   fake.live.set('kovo-lab-crashed-app', { id: 'c000000000881', runId: orphanRun.id, ownerPid: '99999' })
   store.recordLabContainer({ runId: orphanRun.id, containerName: 'kovo-lab-crashed-app', status: 'running' })
 
-  const prevAllow = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
   try {
     // Launch bootRun and pause mid-boot right after primary container launch + proxy start
     const bootPromise = runner.startLabTarget({
@@ -497,8 +489,7 @@ test('H4: recoverAll() & recoverOnStartup() skip mid-boot runs while reaping cra
     assert.ok(preWipedResults.some(r => r.runId === 'run-prewiped' && r.containersRemoved >= 1))
     assert.equal(fake.live.has('kovo-lab-prewiped-1'), false)
   } finally {
-    if (prevAllow === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevAllow
+    env[Symbol.dispose]()
   }
 })
 

@@ -43,6 +43,7 @@ import {
 import { LabRunner } from '../src/server/lab-runner.ts'
 import type { DockerRunner } from '../src/server/lab-runner.ts'
 import { closeSharedUntrustedComputePool, parseComposeInWorker } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const SHA256_SAMPLE = '0123456789abcdef'.repeat(4)
 const SHA384_SAMPLE = 'a1b2c3d4'.repeat(12)
@@ -438,8 +439,7 @@ test('R2-C-1: LabRunner blocks hostile compose image before Docker, runs valid s
     rmSync(dir, { recursive: true, force: true })
   })
 
-  const prevAllow = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
   try {
     // 1. Hostile compose file with injected `--volume=...` fails BEFORE any Docker CLI call
     writeFileSync(
@@ -567,8 +567,7 @@ test('R2-C-1: LabRunner blocks hostile compose image before Docker, runs valid s
 
     await runner.stopLabTarget('run-r2c1-valid')
   } finally {
-    if (prevAllow === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevAllow
+    labEnv[Symbol.dispose]()
   }
 })
 

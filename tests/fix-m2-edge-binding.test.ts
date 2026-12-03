@@ -51,6 +51,7 @@ import {
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -111,13 +112,13 @@ async function readBody(req: IncomingMessage): Promise<string> {
 }
 
 function bindEnv(server: VerifyRpcServer): () => void {
-  const keys = [VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_CONTEXT_ENV, VERIFY_NONCE_ENV] as const
-  const prev = keys.map(k => process.env[k])
-  process.env[VERIFY_RPC_SOCKET_ENV] = server.socketPath
-  process.env[VERIFY_RPC_TOKEN_ENV] = join(server.hostDir, 'token')
-  process.env[VERIFY_RPC_CONTEXT_ENV] = join(server.hostDir, 'context.json')
-  process.env[VERIFY_NONCE_ENV] = server.nonce
-  return () => keys.forEach((k, i) => { if (prev[i] === undefined) delete process.env[k]; else process.env[k] = prev[i] })
+  const env = withEnv({
+    [VERIFY_RPC_SOCKET_ENV]: server.socketPath,
+    [VERIFY_RPC_TOKEN_ENV]: join(server.hostDir, 'token'),
+    [VERIFY_RPC_CONTEXT_ENV]: join(server.hostDir, 'context.json'),
+    [VERIFY_NONCE_ENV]: server.nonce,
+  })
+  return () => env[Symbol.dispose]()
 }
 
 // ============================================================================

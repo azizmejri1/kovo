@@ -31,6 +31,7 @@ import type { Option7TurnRecord } from '../src/server/v9/live-transcript-writer.
 import { buildDiscoveredCapabilities } from '../src/server/v9/option7-tools.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ACADEMY = 'https://academy.example.test'
 const APEX = 'https://example.test'
@@ -239,19 +240,13 @@ test('3: global turn cap scales with origin count (21 hosts no longer starve Wav
   assert.ok(V9_MAX_POLICY_ONLY_TURN_CREDIT > 0 && Number.isFinite(V9_MAX_POLICY_ONLY_TURN_CREDIT), 'policy-turn credit stays finite')
 })
 
-function applyEnv(vars: Readonly<Record<string, string | undefined>>): () => void {
-  const prev = new Map<string, string | undefined>()
-  for (const [k, v] of Object.entries(vars)) { prev.set(k, process.env[k]); if (v === undefined) delete process.env[k]; else process.env[k] = v }
-  return () => { for (const [k, v] of prev) { if (v === undefined) delete process.env[k]; else process.env[k] = v } }
-}
-
 test('4: per-origin sweep cards are named by hostname, v9 advances run.phase to investigation, and caller Cookie never reaches the broker', async () => {
   assert.equal(v9OriginSweepTitle('https://api.example.test'), 'Option 7 v9 · api.example.test')
   assert.equal(v9OriginSweepTitle('not a url'), 'Option 7 v9 Origin Sweep')
 
   const APP = 'https://app.example.test'
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-policy-'))
-  const restoreEnv = applyEnv({ KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: undefined, KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined })
+  const env = withEnv({ KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: undefined, KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined })
   const storage = new Store(dataDir)
   try {
     await saveModelProfile({
@@ -291,7 +286,7 @@ test('4: per-origin sweep cards are named by hostname, v9 advances run.phase to 
     assert.equal(storage.run(setup.runId).phase, 'complete')
   } finally {
     try { storage.close() } catch { /* ignore */ }
-    restoreEnv()
+    env[Symbol.dispose]()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })

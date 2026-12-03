@@ -20,17 +20,13 @@ import {
 import { discoverSubdomainsForOrigins, type SubdomainDnsResolver } from '../src/server/discovery/surface/subdomain-discovery.ts'
 import { egressFetch } from '../src/server/boundary/egress/gateway.ts'
 import { resolveTargetLoadPolicy } from '../src/server/target-load-policy.ts'
+import { withEnv as withScopedEnv } from './helpers/with-env.ts'
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
 function withEnv(t: { after: (fn: () => void) => void }, key: string, value: string | undefined): void {
-  const prev = process.env[key]
-  if (value === undefined) delete process.env[key]
-  else process.env[key] = value
-  t.after(() => {
-    if (prev === undefined) delete process.env[key]
-    else process.env[key] = prev
-  })
+  const env = withScopedEnv({ [key]: value })
+  t.after(() => env[Symbol.dispose]())
 }
 
 const SIX_ORIGINS = Array.from({ length: 6 }, (_, i) => `https://h${i}.speedup.example`)

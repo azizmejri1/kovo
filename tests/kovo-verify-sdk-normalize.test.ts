@@ -27,6 +27,7 @@ import {
   normalizeProofCapabilities,
   unwrapCapabilityHandle,
 } from '../worker/kovo_verify/kovo_verify.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -144,22 +145,13 @@ async function startFixture(t: TestContext, runId: string): Promise<{ origin: st
   await server.start()
   t.after(() => server.close())
 
-  const prev = {
-    sock: process.env[VERIFY_RPC_SOCKET_ENV],
-    tok: process.env[VERIFY_RPC_TOKEN_ENV],
-    ctx: process.env[VERIFY_RPC_CONTEXT_ENV],
-    nonce: process.env[VERIFY_NONCE_ENV],
-  }
-  process.env[VERIFY_RPC_SOCKET_ENV] = server.socketPath
-  process.env[VERIFY_RPC_TOKEN_ENV] = join(server.hostDir, 'token')
-  process.env[VERIFY_RPC_CONTEXT_ENV] = join(server.hostDir, 'context.json')
-  process.env[VERIFY_NONCE_ENV] = server.nonce
-  t.after(() => {
-    if (prev.sock === undefined) delete process.env[VERIFY_RPC_SOCKET_ENV]; else process.env[VERIFY_RPC_SOCKET_ENV] = prev.sock
-    if (prev.tok === undefined) delete process.env[VERIFY_RPC_TOKEN_ENV]; else process.env[VERIFY_RPC_TOKEN_ENV] = prev.tok
-    if (prev.ctx === undefined) delete process.env[VERIFY_RPC_CONTEXT_ENV]; else process.env[VERIFY_RPC_CONTEXT_ENV] = prev.ctx
-    if (prev.nonce === undefined) delete process.env[VERIFY_NONCE_ENV]; else process.env[VERIFY_NONCE_ENV] = prev.nonce
+  const verifyEnv = withEnv({
+    [VERIFY_RPC_SOCKET_ENV]: server.socketPath,
+    [VERIFY_RPC_TOKEN_ENV]: join(server.hostDir, 'token'),
+    [VERIFY_RPC_CONTEXT_ENV]: join(server.hostDir, 'context.json'),
+    [VERIFY_NONCE_ENV]: server.nonce,
   })
+  t.after(() => verifyEnv[Symbol.dispose]())
 
   return { origin, server, ctx: new VerifyContext() }
 }

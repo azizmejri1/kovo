@@ -21,21 +21,7 @@ import {
 // Hypotheses-only view over the single planner entry point (the thin wrapper export was retired in WB-4).
 const planWhiteBoxHypotheses = async (input: WhiteBoxPlanInput) => [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]
 import { setupApprovedRun } from './v4-tier-helpers.ts'
-
-function applyEnv(vars: Readonly<Record<string, string | undefined>>): () => void {
-  const prev = new Map<string, string | undefined>()
-  for (const [k, v] of Object.entries(vars)) {
-    prev.set(k, process.env[k])
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  return () => {
-    for (const [k, v] of prev) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
-}
+import { withEnv } from './helpers/with-env.ts'
 
 test('1: V9-C1 chunks an ~85KB multi-service repo into <=28KB parallel chunks with cross-service index header and deduplicates/merges up to 10 hypotheses', async () => {
   const repoDir = mkdtempSync(join(tmpdir(), 'kovo-v9-c1-85kb-'))
@@ -265,7 +251,7 @@ test('2: V9-C1 parses structured tool calls, fenced/trailing-comma JSON, recover
 test('3: V9-C1 live-turn-driver registers submit_whitebox_hypotheses tool schema and keeps oneShotPlanner isolation active', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-c1-driver-'))
   const repoDir = join(dataDir, 'repo')
-  const restoreEnv = applyEnv({
+  const env = withEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
@@ -336,7 +322,7 @@ test('3: V9-C1 live-turn-driver registers submit_whitebox_hypotheses tool schema
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
     try { storage.close() } catch { /* ignore */ }
-    restoreEnv()
+    env[Symbol.dispose]()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })

@@ -32,6 +32,7 @@ import {
   validateDiffPath,
   validateUnifiedDiff,
 } from '../src/server/unified-diff.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 async function startCapturingProvider(): Promise<{
   endpoint: string
@@ -396,12 +397,8 @@ test('M-23: default receipt bundle uses a randomly generated 0600 Ed25519 keypai
     rmSync(dir2, { recursive: true, force: true })
   })
 
-  const prevEnv = process.env.KOVO_RECEIPT_SIGNING_KEY
-  delete process.env.KOVO_RECEIPT_SIGNING_KEY
-  t.after(() => {
-    if (prevEnv !== undefined) process.env.KOVO_RECEIPT_SIGNING_KEY = prevEnv
-    else delete process.env.KOVO_RECEIPT_SIGNING_KEY
-  })
+  const signingEnv = withEnv({ KOVO_RECEIPT_SIGNING_KEY: undefined })
+  t.after(() => signingEnv[Symbol.dispose]())
 
   const storage1 = new Store(dir1)
   const storage2 = new Store(dir2)

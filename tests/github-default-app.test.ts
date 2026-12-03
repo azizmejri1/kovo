@@ -16,6 +16,7 @@ import {
   saveGithubClientId,
   startGithubDeviceFlow,
 } from '../src/server/github-auth.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function tempDataDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix))
@@ -47,10 +48,7 @@ async function startMockGithubServer(handler: (
 
 test('default Kovo Security GitHub App constants, resolution, and auth status work out of the box', () => {
   const dataDir = tempDataDir('kovo-gh-default-app-')
-  const prevClientId = process.env.KOVO_GITHUB_CLIENT_ID
-  const prevSlug = process.env.KOVO_GITHUB_APP_SLUG
-  delete process.env.KOVO_GITHUB_CLIENT_ID
-  delete process.env.KOVO_GITHUB_APP_SLUG
+  const env = withEnv({ KOVO_GITHUB_CLIENT_ID: undefined, KOVO_GITHUB_APP_SLUG: undefined })
 
   try {
     assert.equal(DEFAULT_KOVO_GITHUB_CLIENT_ID, 'Iv23liqXkHdhMBUVcldr')
@@ -73,20 +71,14 @@ test('default Kovo Security GitHub App constants, resolution, and auth status wo
     assert.equal(status.appSlug, 'kovo-security')
     assert.equal(status.installUrl, 'https://github.com/apps/kovo-security/installations/new')
   } finally {
-    if (prevClientId === undefined) delete process.env.KOVO_GITHUB_CLIENT_ID
-    else process.env.KOVO_GITHUB_CLIENT_ID = prevClientId
-    if (prevSlug === undefined) delete process.env.KOVO_GITHUB_APP_SLUG
-    else process.env.KOVO_GITHUB_APP_SLUG = prevSlug
+    env[Symbol.dispose]()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
 
 test('explicit input, env vars, and saved github-app.json cleanly override the built-in Kovo defaults', () => {
   const dataDir = tempDataDir('kovo-gh-override-')
-  const prevClientId = process.env.KOVO_GITHUB_CLIENT_ID
-  const prevSlug = process.env.KOVO_GITHUB_APP_SLUG
-  delete process.env.KOVO_GITHUB_CLIENT_ID
-  delete process.env.KOVO_GITHUB_APP_SLUG
+  const env = withEnv({ KOVO_GITHUB_CLIENT_ID: undefined, KOVO_GITHUB_APP_SLUG: undefined })
 
   try {
     // Saved vault config overrides built-in default
@@ -111,8 +103,7 @@ test('explicit input, env vars, and saved github-app.json cleanly override the b
     assert.equal(vaultStatus.installUrl, 'https://github.com/apps/acme-enterprise-app/installations/new')
 
     // Env vars override saved vault config
-    process.env.KOVO_GITHUB_CLIENT_ID = 'Iv23liENVCUSTOM0002'
-    process.env.KOVO_GITHUB_APP_SLUG = 'acme-env-app'
+    using _envOverride = withEnv({ KOVO_GITHUB_CLIENT_ID: 'Iv23liENVCUSTOM0002', KOVO_GITHUB_APP_SLUG: 'acme-env-app' })
 
     assert.deepEqual(resolveGithubClientId(dataDir), {
       clientId: 'Iv23liENVCUSTOM0002',
@@ -131,20 +122,14 @@ test('explicit input, env vars, and saved github-app.json cleanly override the b
       source: 'input',
     })
   } finally {
-    if (prevClientId === undefined) delete process.env.KOVO_GITHUB_CLIENT_ID
-    else process.env.KOVO_GITHUB_CLIENT_ID = prevClientId
-    if (prevSlug === undefined) delete process.env.KOVO_GITHUB_APP_SLUG
-    else process.env.KOVO_GITHUB_APP_SLUG = prevSlug
+    env[Symbol.dispose]()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
 
 test('startGithubDeviceFlow uses DEFAULT_KOVO_GITHUB_CLIENT_ID out of the box without persisting a custom override', async () => {
   const dataDir = tempDataDir('kovo-gh-default-flow-')
-  const prevClientId = process.env.KOVO_GITHUB_CLIENT_ID
-  const prevSlug = process.env.KOVO_GITHUB_APP_SLUG
-  delete process.env.KOVO_GITHUB_CLIENT_ID
-  delete process.env.KOVO_GITHUB_APP_SLUG
+  const env = withEnv({ KOVO_GITHUB_CLIENT_ID: undefined, KOVO_GITHUB_APP_SLUG: undefined })
 
   const seenClientIds: string[] = []
   const server = await startMockGithubServer((req, body, res) => {
@@ -220,10 +205,7 @@ test('startGithubDeviceFlow uses DEFAULT_KOVO_GITHUB_CLIENT_ID out of the box wi
     assert.equal(existsSync(join(dataDir, 'credentials', 'github-app.json')), false)
   } finally {
     await server.close()
-    if (prevClientId === undefined) delete process.env.KOVO_GITHUB_CLIENT_ID
-    else process.env.KOVO_GITHUB_CLIENT_ID = prevClientId
-    if (prevSlug === undefined) delete process.env.KOVO_GITHUB_APP_SLUG
-    else process.env.KOVO_GITHUB_APP_SLUG = prevSlug
+    env[Symbol.dispose]()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
