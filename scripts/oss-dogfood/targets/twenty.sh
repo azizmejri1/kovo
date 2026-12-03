@@ -15,6 +15,11 @@
 # Tenancy: multi-workspace mode (IS_MULTIWORKSPACE_ENABLED=true, workspace creation open to every
 # user) so user-a and user-b each own a separate workspace, created through the app's own GraphQL
 # flow: signUp -> signUpInNewWorkspace -> getAuthTokensFromLoginToken -> activateWorkspace.
+#
+# Endpoints: in v2.x the auth + workspace resolvers are @MetadataResolver()s served on /metadata (the
+# frontend imports them from generated-metadata). /graphql is the workspace-data schema only and its
+# direct-execution hook rejects any request without a resolved workspace with "Authentication required",
+# so the pre-workspace auth flow must go to /metadata; only record mutations (createCompany) use /graphql.
 
 TARGET_NAME="twenty"
 TARGET_REPO_URL="https://github.com/twentyhq/twenty.git"
@@ -24,7 +29,7 @@ TARGET_DEFAULT_REF="twenty/v2.66.2"
 TARGET_PORT="3000"
 TARGET_APP_SERVICE="server"
 TARGET_TENANCY_MODEL="workspace (Workspace A / Workspace B), multi-workspace mode"
-TARGET_SEED_STRATEGY="app GraphQL signUp + signUpInNewWorkspace + getAuthTokensFromLoginToken + activateWorkspace; private company via REST/GraphQL"
+TARGET_SEED_STRATEGY="app /metadata GraphQL signUp + signUpInNewWorkspace + getAuthTokensFromLoginToken + activateWorkspace; private company via REST (/graphql fallback)"
 TARGET_IMAGE="twentycrm/twenty"
 TARGET_REDIS_IMAGE="redis:7.4.12-alpine"
 
@@ -115,17 +120,19 @@ wait_for_target_health() {
   oss_wait_http "$OSS_TARGET_ORIGIN/healthz" 1200 '^200$'
 }
 
-# _tw_gql <query> <variables-jq-filter> [bearer-env-var-name]: POST /graphql with a body built by jq
-# from env vars (stdin, never argv); the optional bearer is read by curl from a 0600 header file.
+# _tw_gql <metadata|graphql> <query> <variables-jq-filter> [bearer-env-var-name]: POST /<endpoint> with
+# a body built by jq from env vars (stdin, never argv); the optional bearer is read by curl from a 0600
+# header file. Auth/workspace mutations live on /metadata; workspace record mutations on /graphql.
 _tw_gql() {
-  local query="$1" vars="$2" bearer_var="${3-}" hdr="$OSS_PERSONA_DIR/.hdr"
+  local endpoint="$1" query="$2" vars="$3" bearer_var="${4-}" hdr="$OSS_PERSONA_DIR/.hdr"
+  [[ "$endpoint" == metadata || "$endpoint" == graphql ]] || return 2
   local -a auth=()
   if [[ -n "$bearer_var" ]]; then
     ( umask 077; printf 'Authorization: Bearer %s\n' "${!bearer_var}" > "$hdr" )
     auth=(-H "@$hdr")
   fi
   OSS_GQL_QUERY="$query" jq -cn "{query: env.OSS_GQL_QUERY, variables: ($vars)}" \
-    | curl -s --max-time 120 -H 'content-type: application/json' "${auth[@]}" --data-binary @- "$OSS_TARGET_ORIGIN/graphql"
+    | curl -s --max-time 120 -H 'content-type: application/json' "${auth[@]}" --data-binary @- "$OSS_TARGET_ORIGIN/$endpoint"
   rm -f "$hdr"
 }
 
@@ -137,23 +144,23 @@ _tw_seed_tenant() {
   local OSS_EMAIL="$email" OSS_PW OSS_AGNOSTIC OSS_LOGIN OSS_ORIGIN OSS_ACCESS
   OSS_PW="Kv1!$(oss_rand_hex 12)Zq"
   export OSS_EMAIL OSS_PW
-  resp="$(_tw_gql 'mutation SignUp($email: String!, $password: String!) { signUp(email: $email, password: $password) { tokens { accessOrWorkspaceAgnosticToken { token } } } }' \
+  resp="$(_tw_gql metadata 'mutation SignUp($email: String!, $password: String!) { signUp(email: $email, password: $password) { tokens { accessOrWorkspaceAgnosticToken { token } } } }' \
     '{email: env.OSS_EMAIL, password: env.OSS_PW}')"
   OSS_AGNOSTIC="$(jq -r '.data.signUp.tokens.accessOrWorkspaceAgnosticToken.token // empty' <<<"$resp" 2>/dev/null || true)"
   [[ -n "$OSS_AGNOSTIC" ]] || { oss_say "twenty: $handle signUp failed: $(jq -r '.errors[0].message // "no token"' <<<"$resp" 2>/dev/null | cut -c1-160)"; return 1; }
   export OSS_ORG_NAME="$org"
-  resp="$(_tw_gql 'mutation NewWs($input: SignUpInNewWorkspaceInput) { signUpInNewWorkspace(input: $input) { loginToken { token } workspace { id workspaceUrls { subdomainUrl } } } }' \
+  resp="$(_tw_gql metadata 'mutation NewWs($input: SignUpInNewWorkspaceInput) { signUpInNewWorkspace(input: $input) { loginToken { token } workspace { id workspaceUrls { subdomainUrl } } } }' \
     '{input: {displayName: env.OSS_ORG_NAME}}' OSS_AGNOSTIC)"
   OSS_LOGIN="$(jq -r '.data.signUpInNewWorkspace.loginToken.token // empty' <<<"$resp" 2>/dev/null || true)"
   OSS_ORIGIN="$(jq -r '.data.signUpInNewWorkspace.workspace.workspaceUrls.subdomainUrl // empty' <<<"$resp" 2>/dev/null || true)"
   [[ -n "$OSS_LOGIN" ]] || { oss_say "twenty: $handle signUpInNewWorkspace failed: $(jq -r '.errors[0].message // "no login token"' <<<"$resp" 2>/dev/null | cut -c1-160)"; return 1; }
   [[ -n "$OSS_ORIGIN" ]] || OSS_ORIGIN="$OSS_TARGET_ORIGIN"
   export OSS_LOGIN OSS_ORIGIN
-  resp="$(_tw_gql 'mutation Tokens($loginToken: String!, $origin: String!) { getAuthTokensFromLoginToken(loginToken: $loginToken, origin: $origin) { tokens { accessOrWorkspaceAgnosticToken { token } } } }' \
+  resp="$(_tw_gql metadata 'mutation Tokens($loginToken: String!, $origin: String!) { getAuthTokensFromLoginToken(loginToken: $loginToken, origin: $origin) { tokens { accessOrWorkspaceAgnosticToken { token } } } }' \
     '{loginToken: env.OSS_LOGIN, origin: env.OSS_ORIGIN}')"
   OSS_ACCESS="$(jq -r '.data.getAuthTokensFromLoginToken.tokens.accessOrWorkspaceAgnosticToken.token // empty' <<<"$resp" 2>/dev/null || true)"
   [[ -n "$OSS_ACCESS" ]] || { oss_say "twenty: $handle getAuthTokensFromLoginToken failed: $(jq -r '.errors[0].message // "no access token"' <<<"$resp" 2>/dev/null | cut -c1-160)"; return 1; }
-  resp="$(_tw_gql 'mutation Activate($data: ActivateWorkspaceInput!) { activateWorkspace(data: $data) { id } }' \
+  resp="$(_tw_gql metadata 'mutation Activate($data: ActivateWorkspaceInput!) { activateWorkspace(data: $data) { id } }' \
     '{data: {displayName: env.OSS_ORG_NAME}}' OSS_ACCESS)"
   jq -e '.data.activateWorkspace.id' >/dev/null 2>&1 <<<"$resp" \
     || oss_say "twenty: $handle activateWorkspace: $(jq -r '.errors[0].message // "no id"' <<<"$resp" 2>/dev/null | cut -c1-160) (continuing)"
@@ -167,7 +174,7 @@ _tw_seed_tenant() {
       object_created=true
     else
       export OSS_CO="$canary"
-      resp="$(_tw_gql 'mutation Co($data: CompanyCreateInput!) { createCompany(data: $data) { id } }' '{data: {name: env.OSS_CO}}' OSS_ACCESS)"
+      resp="$(_tw_gql graphql 'mutation Co($data: CompanyCreateInput!) { createCompany(data: $data) { id } }' '{data: {name: env.OSS_CO}}' OSS_ACCESS)"
       jq -e '.data.createCompany.id' >/dev/null 2>&1 <<<"$resp" && object_created=true
     fi
     [[ "$object_created" == true ]] || oss_say "twenty: $handle private seed company not created (HTTP ${code:-000}); continuing"

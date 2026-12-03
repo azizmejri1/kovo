@@ -15,6 +15,11 @@
 # are separate tenants by construction. Signup goes through the app's own email-password API; the
 # verification mail is caught by a VM-local Mailpit (no external SMTP) and the link token is
 # redeemed through the app's own verify-email endpoint (SQL emailVerified fallback if no mail lands).
+#
+# CSRF: since v2.x the app mounts an Origin-check middleware on /api/auth/*, /api/trpc/*, /api/v2/*,
+# /api/files/* (apps/remix/server/csrf-middleware.ts): every non-GET request without a bearer must carry
+# `Origin` exactly equal to new URL(NEXT_PUBLIC_WEBAPP_URL).origin or it gets a bare HTTP 403. All
+# mutations below therefore send `Origin: $OSS_TARGET_ORIGIN` (== NEXT_PUBLIC_WEBAPP_URL in compose).
 
 TARGET_NAME="documenso"
 TARGET_REPO_URL="https://github.com/documenso/documenso.git"
@@ -24,7 +29,7 @@ TARGET_DEFAULT_REF="v2.22.0"
 TARGET_PORT="3000"
 TARGET_APP_SERVICE="documenso"
 TARGET_TENANCY_MODEL="personal organisation + team per user (Org A / Org B)"
-TARGET_SEED_STRATEGY="app signup (/api/auth/email-password/signup) + Mailpit verify-email + csrf/authorize sign-in; private folder via tRPC"
+TARGET_SEED_STRATEGY="app signup (/api/auth/email-password/signup, same-origin Origin header) + Mailpit verify-email + csrf/authorize sign-in; private folder via tRPC"
 TARGET_IMAGE="documenso/documenso"
 TARGET_MAILPIT_IMAGE="axllent/mailpit:v1.34.1"
 TARGET_MAILPIT_API_PORT="18025"
@@ -117,11 +122,13 @@ wait_for_target_health() {
 }
 
 # _ds_post_json <path> <jq-filter> [extra curl args...]: POST a JSON body built by jq from env vars
-# (secrets never on argv), body over stdin; prints the HTTP status.
+# (secrets never on argv), body over stdin; prints the HTTP status. Sends the same-origin `Origin`
+# header the app's CSRF middleware requires (a browser sends it on every same-origin fetch POST).
 _ds_post_json() {
   local path="$1" filter="$2"; shift 2
   jq -cn "$filter" | curl -s --max-time 60 -o "$OSS_PERSONA_DIR/.resp" -w '%{http_code}' \
-    -H 'content-type: application/json' --data-binary @- "$@" "$OSS_TARGET_ORIGIN$path"
+    -H 'content-type: application/json' -H "Origin: $OSS_TARGET_ORIGIN" -H "Referer: $OSS_TARGET_ORIGIN/" \
+    --data-binary @- "$@" "$OSS_TARGET_ORIGIN$path"
 }
 
 # _ds_verify_email <email>: redeem the signup verification token from the VM-local Mailpit inbox.
@@ -155,7 +162,7 @@ _ds_seed_tenant() {
   ( umask 077; printf 'Kv1!%sZq' "$(oss_rand_hex 12)" > "$pwfile" )
   code="$(OSS_NAME="$handle" OSS_EMAIL="$email" OSS_PW="$(<"$pwfile")" \
     _ds_post_json /api/auth/email-password/signup '{name: env.OSS_NAME, email: env.OSS_EMAIL, password: env.OSS_PW}')"
-  [[ "$code" =~ ^2 ]] || { oss_say "documenso: $handle signup failed (HTTP $code)"; rm -f "$pwfile"; return 1; }
+  [[ "$code" =~ ^2 ]] || { oss_say "documenso: $handle signup failed (HTTP $code: $(jq -r '.code // .message // empty' "$OSS_PERSONA_DIR/.resp" 2>/dev/null | cut -c1-80))"; rm -f "$pwfile"; return 1; }
   verified="$(_ds_verify_email "$email")" || { oss_say "documenso: $handle email verification failed"; rm -f "$pwfile"; return 1; }
   : > "$jar"
   local csrf

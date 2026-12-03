@@ -801,12 +801,16 @@ if [[ "$personas_ok" == true ]]; then
 fi
 oss_say "running bounded scan: budget \$$BUDGET_USD / $BUDGET_REQUESTS requests / ${DURATION_MIN}m; origin $OSS_TARGET_ORIGIN only"
 set +e
-docker exec -w /app -e KOVO_ALLOW_LOCAL_LAB=1 "$CONTAINER" node "${NODE_FLAGS[@]}" \
+# Hard wall-clock backstop: the CLI's own --timeout-sec plus 3 min for report export + shutdown. If the
+# scan ever stalls (e.g. a leaked listener after "complete"), the VM moves on instead of idling to the
+# overall harness timeout; SIGKILL follows 30s after SIGTERM.
+timeout -k 30s "$(( DURATION_MIN * 60 + 180 ))s" docker exec -w /app -e KOVO_ALLOW_LOCAL_LAB=1 "$CONTAINER" node "${NODE_FLAGS[@]}" \
   scripts/cli.ts scan --local-lab --origin "$OSS_TARGET_ORIGIN" --repo "$REPO_DIR" "${persona_args[@]}" \
   --budget-usd "$BUDGET_USD" --budget-requests "$BUDGET_REQUESTS" --timeout-sec "$(( DURATION_MIN * 60 ))" \
   --fail-on critical --output-dir "$SCAN_OUT" > "$OSS_DIR/cli.log" 2>&1
 cli_exit=$?
 set -e
+if [[ "$cli_exit" -eq 124 || "$cli_exit" -eq 137 ]]; then add_error "scan_hard_timeout (cli exit $cli_exit)"; fi
 run_id="$(docker exec "$CONTAINER" cat "$SCAN_OUT/summary.json" 2>/dev/null | jq -r '.runId // empty' 2>/dev/null || true)"
 if [[ -n "$run_id" && "$run_id" =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
   step=scorecard

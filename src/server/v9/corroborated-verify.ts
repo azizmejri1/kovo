@@ -10,6 +10,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from '
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
 import { isAnonReplayPersona } from '../core/auth/replay-sentinel-header.ts'
+import { compareSemver, parseSemver, type ParsedSemver } from '../cve-broker.ts'
 import type { ModernSaasOracleId, SignedUrlPersonaPrivilege } from '../kernel/index.ts'
 import type { NamedSecret } from '../redact.ts'
 import type { Assignment, Run, Store } from '../store.ts'
@@ -420,6 +421,36 @@ export function normalizeScaLeadRoutePattern(path: string, basePath: string | nu
   return `/${segs.map(seg => (PLACEHOLDER_RE.test(seg) ? `{${seg.match(PLACEHOLDER_RE)![0].slice(1, -1).replace(/\W/g, '') || 'param'}}` : seg)).join('/')}`
 }
 
+const FULL_SEMVER_SHAPE_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+
+/**
+ * Normalize a multi-branch scanner `fixedVersion` (Trivy emits e.g. `"15.5.18, 16.2.6"` or `"3.90.0, 4.0.0-canary.34"`,
+ * one fix per release line) to the single fix that applies to `installedVersion`, so the confirmation kernel's strict
+ * SemVer + same-branch checks run on one version instead of rejecting the whole list (`sca_invalid_fixed_semver`).
+ * Prefers the installed release line (same major; same minor on 0.x), then the lowest fix above the installed version
+ * (non-prerelease first unless the installed version is itself a prerelease). A single value, or a list with no
+ * parseable full-SemVer entry, is returned verbatim so the kernel still fails closed on it.
+ */
+export function selectScaFixedVersion(fixedVersion: string | null | undefined, installedVersion: string): string | null {
+  const raw = typeof fixedVersion === 'string' ? fixedVersion.trim() : ''
+  if (!raw) return fixedVersion ?? null
+  const parts = raw.split(',').map(part => part.trim()).filter(Boolean)
+  const installed = FULL_SEMVER_SHAPE_RE.test(installedVersion.trim()) ? parseSemver(installedVersion) : null
+  if (parts.length < 2 || !installed) return raw
+  const parsed = parts.flatMap(text => {
+    const version = FULL_SEMVER_SHAPE_RE.test(text) ? parseSemver(text) : null
+    return version ? [{ text, version }] : []
+  })
+  if (parsed.length === 0) return raw
+  const sameLine = (v: ParsedSemver) => v.major === installed.major && (installed.major !== 0 || v.minor === installed.minor)
+  const pool = parsed.some(c => sameLine(c.version)) ? parsed.filter(c => sameLine(c.version)) : parsed
+  const above = pool.filter(c => compareSemver(c.version, installed) > 0)
+  const stable = installed.prerelease.length === 0 ? above.filter(c => c.version.prerelease.length === 0) : []
+  const ascending = (list: typeof parsed) => [...list].sort((a, b) => compareSemver(a.version, b.version))
+  // Nothing above the installed version: hand the kernel the highest same-line fix so it reports `already_patched`.
+  return (stable.length > 0 ? ascending(stable)[0] : above.length > 0 ? ascending(above)[0] : ascending(pool).at(-1))!.text
+}
+
 function extractScaLeadsFromResults(results: readonly ScaCorrelationResult[]): IndexedHostScaLead[] {
   const out: IndexedHostScaLead[] = []
   const seen = new Set<string>()
@@ -460,7 +491,7 @@ function extractScaLeadsFromResults(results: readonly ScaCorrelationResult[]): I
             advisoryId: primaryAdvisory,
             packageName: lead.packageName,
             installedVersion: lead.installedVersion,
-            fixedVersion: lead.fixedVersion ?? null,
+            fixedVersion: selectScaFixedVersion(lead.fixedVersion, lead.installedVersion),
             // M1: Only carry a real matched advisory range; never fabricate `{ introduced: '0', fixed }` from fixedVersion alone.
             vulnerableRange: vuln?.matchedRange ?? null,
             lockfilePath,

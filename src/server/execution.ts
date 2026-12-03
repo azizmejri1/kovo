@@ -2405,14 +2405,14 @@ export class Execution {
     key: string,
     eventPrefix: 'deterministic_probes' | 'deterministic_engine',
     label: string,
-    execPass: () => Promise<void>,
+    execPass: (signal: AbortSignal) => Promise<void>, // supervised-task signal so `stop()` aborts the pass promptly
     onFinallyBeforeAdvance?: () => void,
   ) {
     if (this.deterministicCompleted.has(key) || this.deterministicInFlight.has(key)) return
     this.deterministicInFlight.add(key)
-    const spawned = this.spawnRunTask(run.id, `deterministic:${eventPrefix}`, async () => {
+    const spawned = this.spawnRunTask(run.id, `deterministic:${eventPrefix}`, async signal => {
       try {
-        await execPass()
+        await execPass(signal)
       } catch (error) {
         try {
           const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 300)
@@ -2450,7 +2450,7 @@ export class Execution {
     const key = `${run.id}:${run.goalRevision}:${run.scopeRevision}:engine`
     this.launchDeterministicPass(
       run, key, 'deterministic_engine', 'Deterministic engine',
-      () => this.runEngineInvestigation(run),
+      signal => this.runEngineInvestigation(run, { signal }),
       () => { try { this.settleFloorRequestPhase(run.id, 'no_llm_complete') } catch { /* metrics only */ } },
     )
   }

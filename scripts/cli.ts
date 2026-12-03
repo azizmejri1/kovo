@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { assetOriginForEnvironment, personaHandle } from '../src/domain.ts'
 import type { CapabilityTier, Finding, PersonaPrivilege } from '../src/domain.ts'
-import { AppRuntime } from '../src/server/app-runtime.ts'
+import { getAppRuntime } from '../src/server/app-runtime.ts'
 import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { assertLocalLabAllowed, getSharedLabRunner, LabRunner } from '../src/server/lab-runner.ts'
@@ -621,12 +621,14 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
 
   const labRunner = getSharedLabRunner()
   const storage = new Store(dataDir, { autoRecover: false })
-  const cliRuntime = new AppRuntime({ dataDir, store: storage, maintenance: false, autoStartMaintenance: false })
+  // One composition root for the whole CLI process: Execution reuses it (no second registry runtime owning
+  // the OOB relay / canary broker), and the `finally` below disposes it so no listener or FD outlives the scan.
+  const cliRuntime = getAppRuntime({ dataDir, store: storage, maintenance: false, autoStartMaintenance: false })
   await cliRuntime.startupRecover({ labRunner }).catch(() => undefined)
   if (opts.localLab) {
     await labRunner.recoverAll(storage).catch(() => [])
   }
-  const engine = new Execution(storage, { labRunner, deterministicOnly: opts.noLlm })
+  const engine = new Execution(storage, { labRunner, deterministicOnly: opts.noLlm, runtime: cliRuntime })
 
   try {
     const environment: 'public' | 'local-lab' = opts.localLab ? 'local-lab' : 'public'
@@ -810,6 +812,8 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
   } finally {
     await engine.stop().catch(() => undefined)
     await labRunner.stopAll().catch(() => undefined)
+    // Closes the OOB relay + canary broker (listen socket, oob-relay.sqlite FD) and the owned store.
+    await cliRuntime.dispose().catch(() => undefined)
     storage.close()
   }
 }

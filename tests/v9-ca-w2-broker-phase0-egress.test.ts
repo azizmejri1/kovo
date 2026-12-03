@@ -39,7 +39,11 @@ function grantFor(origin: string): Grant {
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
-test('429 Retry-After wait runs before the wire clock: a 1s rate-limit sleep + 600ms response never trips a 1s timeout', async () => {
+test('429 Retry-After wait runs before the wire clock: a 1s rate-limit sleep + 900ms response never trips a 1.5s timeout', async () => {
+  // The admission budget is the request timeoutMs: 1.5s leaves a 500ms margin over the 1s Retry-After sleep for
+  // timer jitter on loaded 2-core CI runners, while sleep + wire (1.9s) still exceeds the timeout if the
+  // admission wait ever consumed the wire clock. The 900ms wire response alone stays 600ms under it.
+  const timeoutMs = 1_500
   const origin = 'https://ratelimit.w2b.example'
   let calls = 0
   const broker = new RequestBroker({
@@ -47,17 +51,17 @@ test('429 Retry-After wait runs before the wire clock: a 1s rate-limit sleep + 6
     transport: async (): Promise<RawHttpResponse> => {
       calls += 1
       if (calls === 1) return { status: 429, headers: { 'retry-after': '1' }, body: 'slow down' }
-      await sleep(600)
+      await sleep(900)
       return { status: 200, headers: {}, body: 'ok' }
     },
   })
   const grant = grantFor(origin)
-  const first = await broker.executeHttp({ origin, method: 'GET', pathAndQuery: '/api/items', timeoutMs: 1_000 }, grant, AbortSignal.timeout(10_000))
+  const first = await broker.executeHttp({ origin, method: 'GET', pathAndQuery: '/api/items', timeoutMs }, grant, AbortSignal.timeout(10_000))
   assert.equal(first.status, 429)
   const started = Date.now()
-  const second = await broker.executeHttp({ origin, method: 'GET', pathAndQuery: '/api/items', timeoutMs: 1_000 }, grant, AbortSignal.timeout(10_000))
+  const second = await broker.executeHttp({ origin, method: 'GET', pathAndQuery: '/api/items', timeoutMs }, grant, AbortSignal.timeout(10_000))
   assert.equal(second.status, 200, 'admission sleep must not consume the per-request network timeout')
-  assert.ok(Date.now() - started >= 1_300, 'the request really waited for Retry-After before the wire')
+  assert.ok(Date.now() - started >= 1_600, 'the request really waited for Retry-After before the wire')
   assert.equal(broker.isCircuitOpen(origin), false)
 })
 
