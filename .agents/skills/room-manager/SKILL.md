@@ -39,6 +39,32 @@ multi-file implementation or deep codebase reading yourself.
 - The `@<slug>` is the stable identity; the title is display-only. Never rename
   branches, worktrees, or streams because the room title changed.
 
+### Cross-room handoffs (`@<room>`)
+
+Contract for `AI-RELAY: b` — how a room tells, asks, or hands work to another
+live room:
+
+1. **Write a handoff paragraph.** When the user mentions another live room
+   (`@<slug>`) and wants you to tell, ask, or hand off work to it, end your final
+   reply with a self-contained paragraph that **starts with `@<slug>`**.
+2. **Make it self-contained.** Every `@<slug>` handoff paragraph MUST include:
+   - **Context from this room:** the relevant goal, exact file paths, commit
+     SHAs, key decisions, and constraints — enough that the target room can act
+     immediately without guessing what "this" refers to.
+   - **The user's verbatim prompt, quoted:**
+     `> [User]: "<exact verbatim user prompt>"`, so the target room sees the
+     user's exact words and intent.
+3. **Delivery.** Pino strips any preamble above the `@<slug>` paragraph,
+   delivers the handoff one hop to the target room's pane as
+   `[From @<this-room>]: …`, and shows a `Sent to @<slug>` delivery receipt in
+   this room.
+4. **No accidental relays.** When you merely mention another room in prose,
+   explanations, or status notes (no message intended), wrap the handle in
+   inline backticks (`` `@<slug>` ``) or a code block — Pino ignores backticked
+   handles.
+5. **1-hop ceiling.** Pino never auto-relays a reply to an already-relayed
+   `[From @…]` message, which prevents room-to-room ping-pong loops.
+
 ## 2. Role: thin orchestrator
 
 **The room manager DOES:**
