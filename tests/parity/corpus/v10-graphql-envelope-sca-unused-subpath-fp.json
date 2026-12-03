@@ -1,0 +1,185 @@
+{
+  "id": "v10-graphql-envelope-sca-unused-subpath-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "sca-corroborated-cve-unused-subpath-fp",
+  "description": "V10-P1 SCA subpath reachability FP: advisory targets subpath hono/css without verified subpath import/reachability metadata. Kernel oracle MUST fail closed with sca_subpath_not_reachable.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/sca-corroborated-cve.ts"
+    ],
+    "classes": [
+      "sca_corroborated_cve"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-1395",
+    "category": "vulnerable_component",
+    "title": "Corroborated SCA unused hono/css subpath decoy",
+    "vulnClass": "sca_corroborated_cve"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "modernSaas": true
+  },
+  "expected": {
+    "confirmed": false,
+    "rejectedByOneOf": [
+      "sca_subpath_not_reachable"
+    ]
+  },
+  "personas": [],
+  "modernSaas": {
+    "request": {
+      "kind": "sca_corroborated_cve",
+      "advisoryId": "CVE-2026-99102",
+      "packageName": "hono/css",
+      "expectedRoutePattern": "/api/render",
+      "liveExchangeId": "live1",
+      "negativeControlExchangeId": "neg1"
+    },
+    "brokerEgressIp": "203.0.113.10",
+    "precomputedScaResults": [
+      {
+        "appRelPath": "edge-api",
+        "basePath": "/",
+        "surfaces": [
+          {
+            "kind": "public_read",
+            "evidence": [
+              {
+                "file": "edge-api/src/index.ts",
+                "line": 4,
+                "detail": "hono app mounted"
+              }
+            ]
+          }
+        ],
+        "counts": {
+          "confirmed": 1,
+          "plausible": 0,
+          "dependencyOnly": 0
+        },
+        "filesInspected": 2,
+        "truncated": false,
+        "scan": {
+          "appRelPath": "edge-api",
+          "repoRoot": "/tmp",
+          "lockfiles": [
+            "edge-api/package-lock.json"
+          ],
+          "appManifests": [
+            "edge-api/package.json"
+          ],
+          "dependencies": [],
+          "vulnerabilities": [
+            {
+              "ecosystem": "npm",
+              "packageName": "hono/css",
+              "installedVersion": "4.6.1",
+              "fixedVersion": "4.6.5",
+              "advisoryId": "CVE-2026-99102",
+              "cveIds": [
+                "CVE-2026-99102"
+              ],
+              "severity": "medium",
+              "vulnClass": "xss",
+              "title": "Unused hono/css subpath fixture",
+              "lockfile": "edge-api/package-lock.json",
+              "dev": false,
+              "direct": true,
+              "source": "trivy"
+            }
+          ],
+          "trivy": {
+            "status": "disabled",
+            "runs": []
+          },
+          "warnings": []
+        },
+        "leads": [
+          {
+            "id": "lead-hono-css-subpath-fp-1",
+            "advisoryId": "CVE-2026-99102",
+            "cveIds": [
+              "CVE-2026-99102"
+            ],
+            "ecosystem": "npm",
+            "packageName": "hono/css",
+            "installedVersion": "4.6.1",
+            "fixedVersion": "4.6.5",
+            "severity": "medium",
+            "vulnClass": "xss",
+            "advisoryTitle": "Unused hono/css subpath fixture",
+            "source": "trivy",
+            "matchStrength": "confirmed_config_match",
+            "requiredSurfaces": [
+              "public_read"
+            ],
+            "missingSurfaces": [],
+            "configEvidence": [
+              {
+                "file": "edge-api/package-lock.json",
+                "line": 1,
+                "detail": "pins hono@4.6.1"
+              },
+              {
+                "file": "edge-api/src/index.ts",
+                "line": 4,
+                "detail": "imports hono core only"
+              }
+            ],
+            "candidateRoutes": [
+              {
+                "method": "GET",
+                "path": "/api/render",
+                "purpose": "hono route"
+              }
+            ],
+            "requiredAuthState": "anon",
+            "verificationHint": "verify",
+            "priority": 70
+          }
+        ]
+      }
+    ]
+  },
+  "exchanges": [
+    {
+      "id": "live1",
+      "persona": null,
+      "method": "GET",
+      "pathAndQuery": "/api/render",
+      "timestampMs": 1796169600000,
+      "requestHeaders": {
+        "accept": "application/json"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"rendered\":true}"
+    },
+    {
+      "id": "neg1",
+      "persona": null,
+      "method": "GET",
+      "pathAndQuery": "/api/nonexistent-sibling-99",
+      "timestampMs": 1796169600500,
+      "requestHeaders": {
+        "accept": "application/json"
+      },
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  ]
+}
