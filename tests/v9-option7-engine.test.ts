@@ -1013,7 +1013,7 @@ test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps white-box-pri
     assert.equal(jailedSlices[0]!.file, 'api.ts')
     assert.ok(!jailedSlices[0]!.code.includes('MUST_NEVER_BE_INLINED'))
 
-    // 3. Per-asset SOURCE_READ_BUDGET_REACHED after 8 source calls, Turn-10 nudge (with adjacency intact), verifyHint, and verify_chain optional args
+    // 3. Per-asset SOURCE_READ_BUDGET_REACHED after the primed (8) source-call cap, Turn-10 nudge (with adjacency intact), verifyHint, and verify_chain optional args
     const origin = 'http://127.0.0.1:43010'
     const routes: GridRoute[] = [
       { routeKey: `${origin} POST /v1/payouts/:id/approve`, origin, method: 'POST', pathTemplate: '/v1/payouts/:id/approve', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
@@ -1068,11 +1068,11 @@ test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps white-box-pri
 
     const finResults = seenToolResults.get('asset_financial_ledger') ?? []
     const budgetErr = finResults.find(r => r.errorCode === 'SOURCE_READ_BUDGET_REACHED')
-    assert.ok(budgetErr, `expected SOURCE_READ_BUDGET_REACHED once the white-box-primed cap (4) is spent, got: ${JSON.stringify(finResults.slice(0, 10))}`)
-    assert.equal(budgetErr.limit, 4, 'pre-inlined Auth X-Ray slices on Turn 1 tighten the combined source-read cap to 4')
-    assert.ok(String(budgetErr.message ?? '').includes('Source-read cap (4) reached'), `expected structured source-cap nudge, got: ${String(budgetErr.message)}`)
-    assert.ok(String(budgetErr.hint ?? '').includes('already inspected 4 source slice'), `expected actionable source budget hint, got: ${String(budgetErr.hint)}`)
-    assert.equal(finResults.filter(r => r.ok === true && (r.tool === 'read_source' || r.tool === 'grep_source')).length <= 4, true, 'at most 4 source reads may execute')
+    assert.ok(budgetErr, `expected SOURCE_READ_BUDGET_REACHED once the white-box-primed cap (8) is spent, got: ${JSON.stringify(finResults.slice(0, 10))}`)
+    assert.equal(budgetErr.limit, 8, 'pre-inlined Auth X-Ray slices on Turn 1 tighten the combined source-read cap to 8 (12 without)')
+    assert.ok(String(budgetErr.message ?? '').includes('Source-read cap (8) reached'), `expected structured source-cap nudge, got: ${String(budgetErr.message)}`)
+    assert.ok(String(budgetErr.hint ?? '').includes('already inspected 8 source slice'), `expected actionable source budget hint, got: ${String(budgetErr.hint)}`)
+    assert.equal(finResults.filter(r => r.ok === true && (r.tool === 'read_source' || r.tool === 'grep_source')).length <= 8, true, 'at most 8 source reads may execute')
     assert.equal(sawTurn10Nudge, true, 'expected turn-10 live-execution nudge after 10 turns with 0 mutations and 0 verify_chain calls')
     assert.equal(sawPreInlinedSnippet, true, 'expected white-box Turn 1 system prompt to pre-inline handler snippets')
     const postRes = finResults.find(r => typeof r.verifyHint === 'string')
@@ -2105,7 +2105,7 @@ test('22: V9-C2 Turn-1 kickoff carries a compact, deduplicated Exact Known Route
   }
 })
 
-test('23: V9-C2 combined read_source + grep_source cap tightens to 4 with white-box hypotheses on Turn 1 (8 without) and returns a structured live-execution nudge', async () => {
+test('23: V9-C2 combined read_source + grep_source cap tightens to 8 with white-box hypotheses on Turn 1 (12 without) and returns a structured live-execution nudge', async () => {
   const jailRoot = mkdtempSync(join(tmpdir(), 'kovo-v9-c2-srccap-'))
   try {
     writeFileSync(join(jailRoot, 'api.ts'), 'export function approve() {\n  return true\n}\n', 'utf8')
@@ -2115,7 +2115,7 @@ test('23: V9-C2 combined read_source + grep_source cap tightens to 4 with white-
       await runOption7V9Engine({
         runId: `run_v9_c2_srccap_${withHypotheses ? 'wb' : 'plain'}`, allowedOrigins: [C2_PRIMARY],
         routes: [c2Route(C2_PRIMARY, 'POST', '/v1/payouts/:id/approve')], principals: C2_PRINCIPALS, repoDir: jailRoot,
-        maxAssets: 1, maxTurnsPerBranch: 12, assetConcurrency: 1,
+        maxAssets: 1, maxTurnsPerBranch: 16, assetConcurrency: 1,
         ...(withHypotheses ? { codeAuditHypotheses: [{ id: 'h1', method: 'POST', pathTemplate: '/v1/payouts/:id/approve', summary: 'approve handler lacks an ownership check', priority: 95 }] } : {}),
         transport: async () => ({ status: 200, exchangeId: 'w_ok', bodyText: '{}' }),
         verifier: async () => ({ verified: false, reason: 'n/a' }),
@@ -2125,7 +2125,7 @@ test('23: V9-C2 combined read_source + grep_source cap tightens to 4 with white-
             if (m.role !== 'tool' || !m.name || byCall.has(m.name)) continue
             try { byCall.set(m.name, JSON.parse(m.content) as Record<string, unknown>) } catch { byCall.set(m.name, { raw: true }) }
           }
-          if (req.turn <= 10) return [req.turn % 2 === 0 ? { tool: 'grep_source', query: 'approve' } : { tool: 'read_source', path: 'api.ts', startLine: 1, endLine: 3 }]
+          if (req.turn <= 14) return [req.turn % 2 === 0 ? { tool: 'grep_source', query: 'approve' } : { tool: 'read_source', path: 'api.ts', startLine: 1, endLine: 3 }]
           return [{ tool: 'complete', summary: 'done' }]
         },
       })
@@ -2133,17 +2133,17 @@ test('23: V9-C2 combined read_source + grep_source cap tightens to 4 with white-
     }
     const wb = await runCapScenario(true)
     const capped = wb.outputs.filter(o => o.errorCode === 'SOURCE_READ_BUDGET_REACHED')
-    assert.equal(wb.outputs.length, 10, `all 10 source call results are observed: ${JSON.stringify(wb.outputs.map(o => o.errorCode ?? o.ok ?? Object.keys(o).join('|')))}`)
-    assert.equal(capped.length, 6, 'with white-box hypotheses only 4 of 10 source calls may execute')
-    assert.equal(capped[0]!.limit, 4)
-    assert.equal(capped[0]!.message, 'Source-read cap (4) reached — use the routes/hypotheses already in context and execute live http_send / hmac_sign / race_burst / verify_chain calls now.')
+    assert.equal(wb.outputs.length, 14, `all 14 source call results are observed: ${JSON.stringify(wb.outputs.map(o => o.errorCode ?? o.ok ?? Object.keys(o).join('|')))}`)
+    assert.equal(capped.length, 6, 'with white-box hypotheses only 8 of 14 source calls may execute')
+    assert.equal(capped[0]!.limit, 8)
+    assert.equal(capped[0]!.message, 'Source-read cap (8) reached — use the routes/hypotheses already in context and execute live http_send / hmac_sign / race_burst / verify_chain calls now.')
     assert.equal(capped[0]!.wireSent, false)
-    assert.ok(wb.kickoff.includes('Source-read budget: 4 combined read_source/grep_source call(s)'), `kickoff must announce the tight budget:\n${wb.kickoff}`)
+    assert.ok(wb.kickoff.includes('Source-read budget: 8 combined read_source/grep_source call(s)'), `kickoff must announce the tight budget:\n${wb.kickoff}`)
 
     const plain = await runCapScenario(false)
     const plainCapped = plain.outputs.filter(o => o.errorCode === 'SOURCE_READ_BUDGET_REACHED')
-    assert.equal(plainCapped.length, 2, 'without white-box context the legacy 8-call cap still applies')
-    assert.equal(plainCapped[0]!.limit, 8)
+    assert.equal(plainCapped.length, 2, 'without white-box context the wider 12-call cap applies')
+    assert.equal(plainCapped[0]!.limit, 12)
     assert.ok(!plain.kickoff.includes('Source-read budget:'))
   } finally {
     rmSync(jailRoot, { recursive: true, force: true })

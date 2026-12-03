@@ -6469,7 +6469,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
               scopeRevision,
               origin,
               personas: lowPrivOriginPersonas.length > 0 ? lowPrivOriginPersonas : orderedOriginPersonas,
-              maxPages: Math.min(10, Math.max(1, Math.floor(crawlBudget / 2))),
+              maxPages: resolveSpaCrawlMaxPages(crawlBudget, hostsTotal),
               maxDepth: 3,
               budgetRemaining: crawlBudget,
               browser: params.browser!,
@@ -7058,6 +7058,16 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     ...(truncations.length > 0 ? { truncations } : {}),
     ...(discoverySpi ? { discoverySpi } : {}),
   }
+}
+
+/**
+ * Per-origin page ceiling for the authenticated SPA crawl (shared by anon + every low-priv persona): generous on
+ * single-origin / small-org runs so each persona reaches its authenticated screens + XHR/GraphQL/tRPC wire calls,
+ * tighter on wide multi-origin runs; always bounded by half the origin's remaining request budget.
+ */
+export function resolveSpaCrawlMaxPages(crawlBudget: number, hostsTotal: number): number {
+  const ceiling = hostsTotal <= 3 ? 24 : hostsTotal <= 8 ? 16 : 10
+  return Math.min(ceiling, Math.max(1, Math.floor(crawlBudget / 2)))
 }
 
 /**

@@ -19,6 +19,7 @@ import {
 } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { AuthXRayCodeSlice } from './source-tools.ts'
+import { MAX_SOURCE_CALLS_PER_ASSET } from './source-call-budgets.ts'
 import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
 import { compareDossiersDeterministicFirst, isDeterministicDossier } from './whitebox-hypothesis-selection.ts'
 
@@ -498,7 +499,7 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   lines.push('## Operating rules')
   lines.push('- Use http_send and race_burst ONLY against Allowed Live Origins above using exact Available principalIds; attach capabilityId when replaying a minted capability and omit it on controls.')
   if (input.hasSourceTools === true) {
-    lines.push('- White-box budget discipline: read_source supports up to 250 lines (12 KB) via maxLines and lists sibling files when given an appRoot directory path; spend AT MOST 3-5 turns on read_source/grep_source (hard cap: 8 calls per asset; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.')
+    lines.push(`- White-box budget discipline: read_source supports up to 250 lines (12 KB) via maxLines and lists sibling files when given an appRoot directory path; spend AT MOST 3-5 turns on read_source/grep_source (hard cap: ${MAX_SOURCE_CALLS_PER_ASSET} calls per asset; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.`)
   }
   lines.push('- Call verify_chain({"terminalExchangeId":"..."}) immediately as soon as a cross-tenant read, privilege escalation, revoked-token access, or forged-webhook state mutation succeeds.')
   lines.push('- Unique-identity create/register/signup/invite routes (unique email, username, slug): use a fresh, never-before-submitted identifier on every create attempt (never re-submit one an earlier exchange already created, which only yields a duplicate 400/409). verify_chain re-binds those fields to a fresh per-attempt nonce on replay, so cite the successful 2xx creation exchange. Open self-registration (201) alone is not a finding unless chained (register -> login -> access a denied protected route).')

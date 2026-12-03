@@ -259,19 +259,27 @@ async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], 
   return { leads, basePathsByApp, confirmed, plausible, errors, scanned, skipped, trivy, trivyErrors, trivyAppStatus, results, ...(firstError ? { firstError } : {}) }
 }
 
+/** Code files (WB-1 matrix walk) above which a lone root web/API unit is a real service, not a toy single-dir repo. */
+const MIN_SINGLE_UNIT_SHARD_FILES = 20
+
 /**
- * Sharded per-app auditing engages for any workspace monorepo split (`apps/*`/`services/*`, including a monorepo
- * nested inside a multi-repo `<owner>/<repo>` org), a single-root workspace with WB-1 >= 2 web/API/worker units, or
- * `KOVO_WB_SHARDED_AUDITOR=1`. Flat multi-repo parents (every repo a single app) keep the fair-share chunked planner
- * (+ deterministic leads); shard citations are re-rooted by `resolveShardFilePath` so cross-repo paths never double-prefix.
+ * Sharded per-app auditing (multi-turn, with jailed `grep_source` / `read_source` / `read_app_files` follow-ups) engages
+ * for any workspace monorepo split (`apps/*`/`services/*`, including a monorepo nested inside a multi-repo
+ * `<owner>/<repo>` org), any single-root workspace whose WB-1 matrix finds >= 1 web/API/worker unit that is either a
+ * workspace member (`packages/*`, `apps/*`, ... — framework-agnostic) or a root app with > {@link MIN_SINGLE_UNIT_SHARD_FILES}
+ * scanned code files, or `KOVO_WB_SHARDED_AUDITOR=1`. Only tiny single-dir repos (and flat multi-repo parents, which keep
+ * the fair-share chunked planner + deterministic leads) stay on the 1-turn chunked planner; shard citations are
+ * re-rooted by `resolveShardFilePath` so cross-repo paths never double-prefix.
  */
-function shouldShard(repoDir: string, layout: RepoLayout, matrix: WorkspaceAuditMatrix | null, env: NodeJS.ProcessEnv): boolean {
+export function shouldShard(repoDir: string, layout: RepoLayout, matrix: WorkspaceAuditMatrix | null, env: NodeJS.ProcessEnv): boolean {
   const flag = env.KOVO_WB_SHARDED_AUDITOR?.trim()
   if (flag === '0') return false
   if (flag === '1') return true
   if (hasWorkspaceMonorepoApps(repoDir, layout)) return true
-  if (layout.kind === 'repo_parent') return false
-  return (matrix?.apps.filter(a => isWebUnit(a.unit)).length ?? 0) >= 2
+  if (layout.kind === 'repo_parent' || !matrix) return false
+  // `matrices[i]` is built in lockstep with `apps[i]` by `buildWorkspaceAuditMatrix`.
+  const web = matrix.apps.map((a, i) => ({ a, files: matrix.matrices[i]?.telemetry.filesScanned ?? 0 })).filter(x => isWebUnit(x.a.unit))
+  return web.length >= 2 || web.some(x => x.a.unit.relRoot !== '' || x.files > MIN_SINGLE_UNIT_SHARD_FILES)
 }
 
 const hypKey = (h: CodeGuidedHypothesis): string =>

@@ -2,7 +2,7 @@
  * V9-WB3 Sharded Per-App White-Box LLM Auditor & Code-Guided Verification Dossiers.
  * Bounded-parallel per-App-Unit white-box shards with optional WB-1/WB-2 typed inputs, generous
  * per-app budgets (24 files / 48K chars) + USD-scaled org ceilings & truncation telemetry,
- * up to 2 jailed `read_app_files` follow-up turns (single-turn compatible), and deterministic
+ * up to 4 (hard 6) jailed `grep_source` / `read_app_files` / `read_source` follow-up turns (single-turn compatible), and deterministic
  * promotion of high-confidence `sibling_diff` and `confirmed_config_match` SCA leads.
  * Strictly defensive QA framing; zero raw `fetch()`, zero `RegExp`, zero prose regexes.
  */
@@ -14,8 +14,8 @@ import type { ContextMessage } from './context-fork.ts'
 import { backfillScaLeadMetadata, correlateRepoOrigins, detectRepoLayout, discriminatingOrigin, matchAppToOrigins, sharedNameTokens, type RepoLayout, type RepoOriginBinding } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
-import { readJailedSourceWindow } from './source-tools.ts'
-import { buildChunkRepairMessages, extractHypothesesFromActions, parseJsonTolerant, PLANNER_TOOL_NAME, salvageHypothesisItems, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
+import { AUDITOR_FOLLOWUP_TOOL_NAMES, buildFollowUpRule, extractFollowUpRequests, followUpTurnGuidance, fulfillFollowUps, READ_APP_FILES_TOOL_NAME, sparseRouteHint } from './whitebox-auditor-followups.ts'
+import { buildChunkRepairMessages, extractHypothesesFromActions, PLANNER_TOOL_NAME, salvageHypothesisItems, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
 import { normWorkspaceRel, rerootRelatedFiles, resolveShardFilePath, type ShardPathContext } from './whitebox-shard-paths.ts'
 import { collectAppUnitSourceFiles, type CandidateFile, type LeadFilePriority } from './whitebox-source-walk.ts'
 import { parseBoundedBudgetEnv, runBoundedParallel } from '../run-safety-budgets.ts'
@@ -23,7 +23,7 @@ import { SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './probing-helpers.ts'
 import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap, XFF_RATE_LIMIT_ANOMALY_KIND, xffRateLimitVerificationHint } from './whitebox-hypothesis-selection.ts'
 
-export const READ_APP_FILES_TOOL_NAME = 'read_app_files'
+export { READ_APP_FILES_TOOL_NAME }
 export type HypothesisEvidenceSource = 'static_matrix' | 'sibling_diff' | 'sca_config' | 'llm_audit'
 export type CodeGuidedAuthState = 'anon' | 'self_register' | 'user' | 'cross_tenant' | 'admin'
 export type AppShardAuditStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted' | 'empty'
@@ -74,7 +74,7 @@ export interface AppShardAuditResult {
   readonly shardIndex: number; readonly appId: string; readonly relRoot: string; readonly origins: readonly string[]
   readonly files: readonly string[]; readonly filesPacked: number; readonly sourceChars: number; readonly promptChars: number
   readonly status: AppShardAuditStatus; readonly source?: WhiteBoxPlanExtractSource; readonly hypothesesCount: number; readonly deterministicPromotedCount: number
-  readonly followUpTurns: number; readonly followUpFilesRead: readonly string[]; readonly followUpDeniedPaths: readonly string[]
+  readonly followUpTurns: number; readonly followUpFilesRead: readonly string[]; readonly followUpDeniedPaths: readonly string[]; readonly followUpGreps?: number
   readonly walkTruncated: boolean; readonly packTruncated: boolean; readonly elapsedMs: number; readonly repairAttempted?: boolean; readonly error?: string
   /** Bounded re-issues of a thrown (stalled / transient) model turn. */
   readonly driverRetries?: number
@@ -102,19 +102,19 @@ export interface ResolvedShardedBudgets {
   readonly maxFilesPerApp: number; readonly maxCharsPerApp: number; readonly orgMaxFiles: number; readonly orgMaxChars: number
   readonly maxAppShards: number; readonly maxFollowUpTurns: number; readonly concurrency: number
 }
-interface FollowUpFileRequest { readonly path: string; readonly startLine?: number; readonly endLine?: number; readonly maxLines?: number }
 interface PackedAppSource { readonly relPaths: readonly string[]; readonly packedSource: string; readonly sourceChars: number; readonly unreadFiles: readonly string[]; readonly walkTruncated: boolean; readonly packTruncated: boolean }
 
 const DEFAULT_MAX_FILES_PER_APP = 24, HARD_MAX_FILES_PER_APP = 64
 const DEFAULT_MAX_CHARS_PER_APP = 48_000, HARD_MAX_CHARS_PER_APP = 120_000, DEFAULT_PER_FILE_CHARS = 12_000
 const DEFAULT_MAX_APP_SHARDS = 24, HARD_MAX_APP_SHARDS = 48, HARD_ORG_MAX_FILES = 480, HARD_ORG_MAX_CHARS = 960_000
 const DEFAULT_SHARD_CONCURRENCY = 4, SHARD_CONCURRENCY_CEILING = 8
-const DEFAULT_MAX_FOLLOWUP_TURNS = 2, HARD_MAX_FOLLOWUP_TURNS = 2, MAX_FILES_PER_FOLLOWUP = 6
+/** Bounded follow-up source turns per app shard (enough to grep entrypoints, then read guards + sinks). */
+const DEFAULT_MAX_FOLLOWUP_TURNS = 4, HARD_MAX_FOLLOWUP_TURNS = 6
 /** Sibling-diff anomaly kinds always promoted deterministically (even at medium severity / no LLM corroboration). */
 const ALWAYS_PROMOTE_ANOMALY_KINDS: ReadonlySet<string> = new Set([
   'missing_auth_vs_siblings', 'missing_gateway_vs_siblings', 'unbounded_upload', 'public_cms_self_registration', 'missing_webhook_signature', XFF_RATE_LIMIT_ANOMALY_KIND,
 ])
-const MAX_UNREAD_INDEX_FILES = 40, MAX_LINE_CHARS = 240, MAX_FOLLOWUP_RESPONSE_CHARS = 24_000, MAX_STATIC_CONTEXT_CHARS = 6_000
+const MAX_UNREAD_INDEX_FILES = 40, MAX_LINE_CHARS = 240, MAX_STATIC_CONTEXT_CHARS = 6_000
 
 const APP_CONTAINER_DIRS: readonly string[] = ['apps', 'services']
 const APP_MANIFEST_FILES: readonly string[] = ['package.json', 'go.mod', 'pyproject.toml', 'requirements.txt', 'Cargo.toml', 'Gemfile', 'composer.json', 'deno.json']
@@ -488,11 +488,9 @@ function buildStaticContextBlock(
 
 function buildShardPrompts(input: {
   readonly unit: AppAuditUnit; readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
-  readonly packed: PackedAppSource; readonly staticContext: string; readonly maxFollowUpTurns: number
+  readonly packed: PackedAppSource; readonly staticContext: string; readonly maxFollowUpTurns: number; readonly staticRouteCount: number
 }): { systemPrompt: string; userPrompt: string } {
-  const followUpRule = input.maxFollowUpTurns > 0
-    ? `- Multi-file tracing: if a packed handler imports an unread middleware, auth helper, or sink listed in Unread App Files, call "${READ_APP_FILES_TOOL_NAME}" with { "files": ["rel/path.ts", ...] } (max ${MAX_FILES_PER_FOLLOWUP} files/turn, up to ${input.maxFollowUpTurns} follow-up turn(s), strictly inside this app root) OR call "read_source" BEFORE calling "${PLANNER_TOOL_NAME}". If you already have enough context, call "${PLANNER_TOOL_NAME}" immediately on turn 1.`
-    : `- Call "${PLANNER_TOOL_NAME}" directly on this turn with your structured hypotheses.`
+  const followUpRule = buildFollowUpRule(input.maxFollowUpTurns), routeHint = sparseRouteHint(input.staticRouteCount, input.maxFollowUpTurns)
   const systemPrompt = [
     '# White-Box Per-App Verification Auditor (Defensive Security QA)',
     'You are an authorized defensive security QA auditor reviewing one application unit for an authorized target.',
@@ -508,73 +506,14 @@ function buildShardPrompts(input: {
     `## App Audit Unit: ${input.unit.appId}${input.unit.relRoot ? ` (root: ${input.unit.relRoot})` : ''}${input.unit.framework ? ` [framework: ${input.unit.framework}]` : ''}${input.unit.basePaths?.length ? ` [basePath: ${input.unit.basePaths.join(', ')}]` : ''}`,
     `Bound Live Origins: ${(input.unit.origins && input.unit.origins.length > 0 ? input.unit.origins : input.allowedOrigins).join(', ') || '(none)'}${input.unit.basePaths?.length ? ` (keep basePath ${input.unit.basePaths[0]} on all HTTP routes; never strip or double-prefix)` : ''}`,
     `Allowed Personas: ${input.allowedPersonas.join(', ') || '(none)'}`,
-    ...(input.staticContext ? [input.staticContext] : []),
+    ...(input.staticContext ? [input.staticContext] : []), ...(routeHint ? [routeHint] : []),
     ...(unreadSection ? [unreadSection] : []),
     `## Packed Application Source (${input.packed.relPaths.length} file(s), ${input.packed.sourceChars} chars)\n${input.packed.packedSource}`,
-    `Trace handler -> middleware -> sink chains for ${input.unit.appId} and either call "${READ_APP_FILES_TOOL_NAME}" for unread imported helpers or call "${PLANNER_TOOL_NAME}" now.`,
+    input.maxFollowUpTurns > 0
+      ? `Trace entrypoint -> middleware/guard -> sink chains for ${input.unit.appId}: call "grep_source" / "${READ_APP_FILES_TOOL_NAME}" / "read_source" for unmapped entrypoints and unread helpers, or call "${PLANNER_TOOL_NAME}" now.`
+      : `Trace handler -> middleware -> sink chains for ${input.unit.appId} and call "${PLANNER_TOOL_NAME}" now.`,
   ].join('\n\n')
   return { systemPrompt, userPrompt }
-}
-
-function parseFollowUpItem(raw: unknown): FollowUpFileRequest | null {
-  if (typeof raw === 'string' && raw.trim().length > 0) return { path: raw.trim() }
-  if (!isPlainRecord(raw)) return null
-  const p = nonEmptyStr(raw.path) ?? nonEmptyStr(raw.file)
-  if (!p) return null
-  return {
-    path: p,
-    ...(typeof raw.startLine === 'number' && Number.isFinite(raw.startLine) ? { startLine: Math.floor(raw.startLine) } : {}),
-    ...(typeof raw.endLine === 'number' && Number.isFinite(raw.endLine) ? { endLine: Math.floor(raw.endLine) } : {}),
-    ...(typeof raw.maxLines === 'number' && Number.isFinite(raw.maxLines) ? { maxLines: Math.floor(raw.maxLines) } : {}),
-  }
-}
-
-function extractFollowUpReadRequests(actions: readonly InvestigatorAction[]): FollowUpFileRequest[] {
-  const out: FollowUpFileRequest[] = [], seen = new Set<string>()
-  const push = (req: FollowUpFileRequest | null): void => {
-    if (!req || out.length >= MAX_FILES_PER_FOLLOWUP) return
-    const key = `${req.path}|${req.startLine ?? ''}|${req.endLine ?? ''}`
-    if (!seen.has(key)) { seen.add(key); out.push(req) }
-  }
-  for (const action of actions) {
-    if (!isPlainRecord(action)) continue
-    const rec = action as Record<string, unknown>
-    if (rec.tool === READ_APP_FILES_TOOL_NAME) {
-      const list = Array.isArray(rec.files) ? rec.files : Array.isArray(rec.paths) ? rec.paths : Array.isArray(rec.arguments) ? rec.arguments : undefined
-      if (list) for (const entry of list) push(parseFollowUpItem(entry))
-      else if (typeof rec.arguments === 'string') {
-        const parsed = parseJsonTolerant(rec.arguments)
-        if (isPlainRecord(parsed)) for (const entry of (Array.isArray(parsed.files) ? parsed.files : Array.isArray(parsed.paths) ? parsed.paths : [])) push(parseFollowUpItem(entry))
-      }
-      continue
-    }
-    if (rec.tool === 'read_source') { push(parseFollowUpItem(rec)); continue }
-    for (const field of [rec.summary, rec.text, rec.content]) {
-      if (typeof field !== 'string' || field.trim().length === 0) continue
-      const parsed = parseJsonTolerant(field)
-      if (!isPlainRecord(parsed)) continue
-      const list = Array.isArray(parsed.read_app_files) ? parsed.read_app_files : (parsed.action === READ_APP_FILES_TOOL_NAME && Array.isArray(parsed.files) ? parsed.files : null)
-      if (list) for (const entry of list) push(parseFollowUpItem(entry))
-    }
-  }
-  return out
-}
-
-function fulfillFollowUpReads(appAbsRoot: string, unitRelRoot: string, requests: readonly FollowUpFileRequest[]): { text: string; filesRead: string[]; deniedPaths: string[] } {
-  const blocks: string[] = [], filesRead: string[] = [], deniedPaths: string[] = [], prefix = unitRelRoot ? `${unitRelRoot}/` : ''
-  let usedChars = 0
-  for (const req of requests.slice(0, MAX_FILES_PER_FOLLOWUP)) {
-    let rel = req.path.trim().split('\\').join('/')
-    while (rel.startsWith('./')) rel = rel.slice(2)
-    if (prefix && rel.startsWith(prefix)) rel = rel.slice(prefix.length)
-    const read = readJailedSourceWindow(appAbsRoot, rel, { startLine: req.startLine, endLine: req.endLine, maxLines: req.maxLines ?? 200 })
-    if (!read.ok) { deniedPaths.push(req.path); blocks.push(`=== DENIED: ${req.path} (${read.errorCode}: ${read.message}) ===`); continue }
-    const wsRel = unitRelRoot ? `${unitRelRoot}/${read.relPath}` : read.relPath
-    const block = `=== FOLLOW-UP FILE: ${wsRel} (lines ${read.startLine}-${read.endLine}/${read.totalLines}) ===\n${read.content}`
-    if (blocks.length > 0 && usedChars + block.length > MAX_FOLLOWUP_RESPONSE_CHARS) break
-    filesRead.push(wsRel); blocks.push(block); usedChars += block.length + 2
-  }
-  return { text: blocks.join('\n\n'), filesRead, deniedPaths }
 }
 
 function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, allowedOrigins: readonly string[], pathCtx?: ShardPathContext): { hypotheses: CodeGuidedHypothesis[]; dropped: number } {
@@ -617,13 +556,13 @@ async function runOneAppShard(params: {
   readonly shardIndex: number; readonly unit: AppAuditUnit; readonly repoRoot: string; readonly packed: PackedAppSource
   readonly staticContext: string; readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
   readonly turnDriver: Option7TurnDriver; readonly plannerAsset: CrownJewelAsset
-  readonly maxFollowUpTurns: number; readonly deterministicCount: number; readonly signal?: AbortSignal
+  readonly maxFollowUpTurns: number; readonly deterministicCount: number; readonly staticRouteCount: number; readonly signal?: AbortSignal
   readonly knownRoots?: readonly string[]; readonly scaLeads?: readonly ScaLeadSummary[]
 }): Promise<{ hypotheses: CodeGuidedHypothesis[]; result: AppShardAuditResult }> {
   const startedAt = Date.now(), origins = params.unit.origins && params.unit.origins.length > 0 ? params.unit.origins : params.allowedOrigins
   const { systemPrompt, userPrompt } = buildShardPrompts({
     unit: params.unit, allowedOrigins: params.allowedOrigins, allowedPersonas: params.allowedPersonas,
-    packed: params.packed, staticContext: params.staticContext, maxFollowUpTurns: params.maxFollowUpTurns,
+    packed: params.packed, staticContext: params.staticContext, maxFollowUpTurns: params.maxFollowUpTurns, staticRouteCount: params.staticRouteCount,
   })
   const makeResult = (patch: Partial<AppShardAuditResult> & { status: AppShardAuditStatus }): AppShardAuditResult => ({
     shardIndex: params.shardIndex, appId: params.unit.appId, relRoot: params.unit.relRoot, origins,
@@ -637,35 +576,26 @@ async function runOneAppShard(params: {
   const appAbsRoot = params.unit.relRoot ? join(params.repoRoot, params.unit.relRoot) : params.repoRoot
   const messages: ContextMessage[] = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }]
   const followUpFilesRead: string[] = [], followUpDeniedPaths: string[] = []
-  let followUpTurns = 0, repairAttempted = false, driverRetries = 0
+  let followUpTurns = 0, followUpGreps = 0, repairAttempted = false, driverRetries = 0
   const onRetry = (): void => { driverRetries += 1 }
   try {
     let extracted: ReturnType<typeof extractHypothesesFromActions> = { items: [], source: 'empty', parseFailure: 'no turn executed' }
     for (let step = 0; step <= params.maxFollowUpTurns; step += 1) {
       if (params.signal?.aborted) return { hypotheses: [], result: makeResult({ status: 'aborted', followUpTurns, followUpFilesRead, followUpDeniedPaths, error: 'aborted' }) }
       const allowFollowUp = step < params.maxFollowUpTurns
-      const toolNames = allowFollowUp ? [PLANNER_TOOL_NAME, READ_APP_FILES_TOOL_NAME, 'read_source'] : [PLANNER_TOOL_NAME]
+      const toolNames = allowFollowUp ? [PLANNER_TOOL_NAME, ...AUDITOR_FOLLOWUP_TOOL_NAMES] : [PLANNER_TOOL_NAME]
       const branchId = step === 0 ? `wb_audit_${params.unit.appId}` : `wb_audit_${params.unit.appId}_f${step}`
       const actions = await driveTurnWithRetry(params.turnDriver, { asset: params.plannerAsset, branchId, turn: params.shardIndex + step, messages, toolNames }, params.signal, onRetry)
       if (params.signal?.aborted) return { hypotheses: [], result: makeResult({ status: 'aborted', followUpTurns, followUpFilesRead, followUpDeniedPaths, error: 'aborted' }) }
       const maybeHypotheses = extractHypothesesFromActions(actions)
       if (maybeHypotheses.source === 'tool_call' || maybeHypotheses.source === 'json_text' || maybeHypotheses.source === 'recovered_truncated_json') { extracted = maybeHypotheses; break }
       if (allowFollowUp) {
-        const readReqs = extractFollowUpReadRequests(actions)
-        if (readReqs.length > 0) {
+        const reqs = extractFollowUpRequests(actions)
+        if (reqs.reads.length > 0 || reqs.greps.length > 0) {
           followUpTurns += 1
-          const fulfilled = fulfillFollowUpReads(appAbsRoot, params.unit.relRoot, readReqs)
-          followUpFilesRead.push(...fulfilled.filesRead); followUpDeniedPaths.push(...fulfilled.deniedPaths)
-          messages.push({ role: 'assistant', content: JSON.stringify({ tool: READ_APP_FILES_TOOL_NAME, files: readReqs.map(r => r.path) }) })
-          const remaining = params.maxFollowUpTurns - step - 1
-          messages.push({
-            role: 'user',
-            content: [
-              `## Follow-Up Read Result (Turn ${followUpTurns}/${params.maxFollowUpTurns})`, fulfilled.text || '(No readable files returned.)',
-              remaining > 0 ? `You may issue at most ${remaining} more "${READ_APP_FILES_TOOL_NAME}" request or call "${PLANNER_TOOL_NAME}" now.`
-                : `Final turn: call "${PLANNER_TOOL_NAME}" now with your complete CodeGuidedHypothesis dossiers.`,
-            ].join('\n\n'),
-          })
+          const fulfilled = fulfillFollowUps(appAbsRoot, params.unit.relRoot, reqs, `wb${params.shardIndex}_f${followUpTurns}`)
+          followUpFilesRead.push(...fulfilled.filesRead); followUpDeniedPaths.push(...fulfilled.deniedPaths); followUpGreps += fulfilled.grepQueries
+          messages.push(...fulfilled.messages, { role: 'user', content: followUpTurnGuidance(followUpTurns, params.maxFollowUpTurns, params.maxFollowUpTurns - step - 1, fulfilled) })
           continue
         }
       }
@@ -685,7 +615,7 @@ async function runOneAppShard(params: {
     const normalized = normalizeShardItems(extracted.items, params.unit, params.allowedOrigins, { repoRoot: params.repoRoot, knownRoots: params.knownRoots ?? [] }), dropped = normalized.dropped, hypotheses = backfillScaLeadMetadata(normalized.hypotheses, params.scaLeads ?? [])
     const status: AppShardAuditStatus = extracted.source === 'recovered_truncated_json' ? 'recovered_truncated'
       : (extracted.source === 'parse_error' || extracted.source === 'empty') ? 'parse_error' : 'ok'
-    return { hypotheses, result: makeResult({ status, source: extracted.source, hypothesesCount: hypotheses.length, ...(dropped > 0 ? { droppedItems: dropped } : {}), followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), ...(driverRetries > 0 ? { driverRetries } : {}), ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}) }) }
+    return { hypotheses, result: makeResult({ status, source: extracted.source, hypothesesCount: hypotheses.length, ...(dropped > 0 ? { droppedItems: dropped } : {}), followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(followUpGreps > 0 ? { followUpGreps } : {}), ...(repairAttempted ? { repairAttempted } : {}), ...(driverRetries > 0 ? { driverRetries } : {}), ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}) }) }
   } catch (err) {
     return { hypotheses: [], result: makeResult({ status: 'driver_error', followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), ...(driverRetries > 0 ? { driverRetries } : {}), error: (err instanceof Error ? err.message : String(err)).slice(0, 220) }) }
   }
@@ -749,7 +679,7 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
     filesPackedPerApp[unit.appId] = packed.relPaths.length; charsPackedPerApp[unit.appId] = packed.sourceChars
     walkTruncated ||= packed.walkTruncated; if (packed.packTruncated) appBudgetsTruncated += 1
     if (walk.files.length > packed.relPaths.length && (orgFilesUsed >= budgets.orgMaxFiles || orgCharsUsed >= budgets.orgMaxChars)) orgBudgetTruncated = true
-    return { shardIndex: idx + 1, unit, packed, scaLeads, staticContext: buildStaticContextBlock(unit, routes, anomalies, scaLeads, input.authXRay), deterministicCount: detCountByApp.get(unit.appId) ?? 0 }
+    return { shardIndex: idx + 1, unit, packed, scaLeads, staticRouteCount: routes.length, staticContext: buildStaticContextBlock(unit, routes, anomalies, scaLeads, input.authXRay), deterministicCount: detCountByApp.get(unit.appId) ?? 0 }
   })
 
   const plannerAsset: CrownJewelAsset = {

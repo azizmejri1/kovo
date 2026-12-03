@@ -26,6 +26,7 @@ import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBu
 import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices } from './source-tools.ts'
+import { MAX_SOURCE_CALLS_PER_ASSET, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET } from './source-call-budgets.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
 import { executeInvestigatorAction, isRunStopError, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
@@ -138,9 +139,7 @@ export interface Option7RunResult {
 
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source']
-const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16, MAX_SOURCE_CALLS_PER_ASSET = 8
-/** Combined read_source + grep_source cap per asset when white-box hypotheses / pre-inlined slices already ride on Turn 1. */
-const WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET = 4
+const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
 /** Wave-2 continuation gates & caps: remaining wall-clock / USD fractions, branch fan-in, slice turns, rounds, global turn scaling. */
 const WAVE2_MIN_WALL_FRACTION = 0.25, WAVE2_MIN_USD_FRACTION = 0.2, WAVE2_MAX_BRANCHES = 4, WAVE2_MAX_SLICE_TURNS = 20, WAVE2_MAX_ROUNDS = 3
 const WAVE2_MIN_TURNS_PER_BRANCH = 12, MAX_ROUTE_DIRECTORY_ENTRIES = 24, ROUTE_DIRECTORY_PER_ORIGIN_FLOOR = 4
