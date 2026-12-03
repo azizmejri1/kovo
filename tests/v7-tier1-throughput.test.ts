@@ -249,7 +249,9 @@ test('resumed --resume-snapshot conversion counts preserved floor findings from 
     assert.equal(overlapAcc.netNew, 1, 're-confirming a preserved floor site is not net-new')
     assert.equal(overlapAcc.effectiveConfirmed, 14, 'union of preserved + confirmed must not double-count')
 
-    // Explicit baseline scorecard with `vulns` continues to work directly without snapshot DB.
+    // Explicit baseline scorecard with `vulns`: preserved floor sites still require snapshot-DB
+    // evidence (cq-1 fail-closed scoring). Without the snapshot finding IDs, a resumed
+    // `claimed_without_impact` row is NOT credited as preserved.
     const explicitBaseline = {
       app: 'acme-saas',
       seed: 1,
@@ -257,12 +259,25 @@ test('resumed --resume-snapshot conversion counts preserved floor findings from 
       confirmed: 13,
       vulns: floorRows.map((_, i) => ({ siteId: `acme.floor-${i + 1}`, outcome: 'confirmed' })),
     }
+    const explicitNoDbAcc = computeCellAccounting({
+      kind: 'lift',
+      source: 'snapshot',
+      card: resumedCard,
+      baseline: explicitBaseline,
+      liftBaseline: 0,
+    })
+    assert.equal(explicitNoDbAcc.floorPreserved, 0, 'claimed_without_impact without snapshot evidence must not count as preserved')
+    assert.equal(explicitNoDbAcc.netNew, 1)
+    assert.equal(explicitNoDbAcc.effectiveConfirmed, 1)
+
     const explicitAcc = computeCellAccounting({
       kind: 'lift',
       source: 'snapshot',
       card: resumedCard,
       baseline: explicitBaseline,
       liftBaseline: 0,
+      snapshotFindingIds,
+      resumedFindingIds,
     })
     assert.equal(explicitAcc.floorPreserved, 13)
     assert.equal(explicitAcc.netNew, 1)

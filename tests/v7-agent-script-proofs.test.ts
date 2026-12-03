@@ -3,8 +3,9 @@
  *
  * Covers (with zero Docker, using an in-process fake WorkerBackend wired to the real VerifyRpcServer):
  *   1. Schema v8 -> v9 additive migration + replay_specs proof columns + Store accessors.
- *   2. buildAgentScriptReceipt() + verifyReceipt() pass on impact (cross-tenant write with readback),
- *      structural_diff (paired boolean differential), and timing separation — AND fail-closed
+ *   2. buildAgentScriptReceipt() + verifyReceipt() pass on impact (cross-tenant write with readback)
+ *      and host-minted timing separation, reject worker-chosen structural_diff boolean pairs
+ *      (R4-C-1 host-minted triangles only) — AND fail-closed
  *      rejection on oracle invariant violations (status-only, missing post-mutation readback,
  *      anon-401 control for cross-tenant write, and unmapped claim classes).
  *   3. runAgentScriptProof() end-to-end over real VerifyRpcServer + RequestBroker + HMAC transcript
@@ -34,7 +35,8 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import { buildAgentScriptReceipt, verifyReceipt } from '../src/server/proof-receipt.ts'
+import type { NamedSecret } from '../src/server/redact.ts'
+import { buildAgentScriptReceipt, defaultHostMintedOracle, verifyReceipt } from '../src/server/proof-receipt.ts'
 import type { ScriptProofExchange } from '../src/server/proof-receipt.ts'
 import { persistedAgentScriptOf, retestReplaySpec, runAgentScriptProof } from '../src/server/verify/replay/replay-verifier.ts'
 import type { AgentScriptProofResult } from '../src/server/verify/replay/replay-verifier.ts'
@@ -491,7 +493,7 @@ test('v7 agent-script-proofs: schema v8->v9 additive migration and proof column 
 // 2. buildAgentScriptReceipt + verifyReceipt: pass & fail-closed oracle checks
 // ---------------------------------------------------------------------------
 
-test('v7 agent-script-proofs: buildAgentScriptReceipt + verifyReceipt pass on impact, boolean, and timing', () => {
+test('v7 agent-script-proofs: buildAgentScriptReceipt + verifyReceipt pass on impact and host-minted timing; worker-chosen boolean pairs fail closed', () => {
   const origin = 'http://127.0.0.1:9922'
 
   // (a) Impact: cross-tenant write with before readback, authenticated peer denial, PATCH probe, after readback.
@@ -539,7 +541,10 @@ test('v7 agent-script-proofs: buildAgentScriptReceipt + verifyReceipt pass on im
   assert.equal(impactVer.confirmed, true, impactVer.reason)
   assert.equal(impactVer.rule, 'impact')
 
-  // (b) Structural diff (boolean differential): 2 paired rounds differing in `q` (even with unset sessionRole).
+  // (b) Structural diff (boolean differential) with WORKER-CHOSEN predicates: 2 paired rounds differing
+  //     in `q`. R4-C-1 requires host-minted baseline/true/false triangles (covered positively in
+  //     tests/v7-proofreceipt.test.ts); a worker-chosen pair builds a boolean receipt but must fail closed.
+  const boolRunId = 'run-v7-agent-script-proofs-bool'
   const boolExchanges: ScriptProofExchange[] = [
     { exchangeId: 'b-c1', method: 'GET', pathAndQuery: '/api/items?q=alpha', origin, status: 200, body: JSON.stringify({ rows: [{ id: 1, name: 'alpha' }] }) },
     { exchangeId: 'b-v1', method: 'GET', pathAndQuery: '/api/items?q=alpha_false', origin, status: 200, body: JSON.stringify({ rows: [] }) },
@@ -551,35 +556,61 @@ test('v7 agent-script-proofs: buildAgentScriptReceipt + verifyReceipt pass on im
     exchanges: boolExchanges,
     origin,
     title: 'Paired boolean differential',
+    runId: boolRunId,
   })
   assert.ok(boolBuilt, 'structural_diff claim must build a boolean receipt')
   const boolVer = verifyReceipt(boolBuilt.receipt, boolBuilt.transcript)
-  assert.equal(boolVer.confirmed, true, boolVer.reason)
   assert.equal(boolVer.rule, 'boolean')
+  assert.equal(boolVer.confirmed, false, 'worker-chosen boolean predicate pairs must be rejected (R4-C-1)')
+  assert.ok(boolVer.reason.includes('missing host-minted hostBooleanPair stamp'), boolVer.reason)
 
-  // (c) Timing separation: 5 fast controls + 5 slow probes (>3x, >=1000ms).
-  const timingExchanges: ScriptProofExchange[] = [
-    ...Array.from({ length: 5 }, (_, i) => ({
-      exchangeId: `t-c${i}`, method: 'GET', pathAndQuery: '/api/report?id=1', origin, status: 200, durationMs: 45, body: '{"ok":true}',
-    })),
-    ...Array.from({ length: 5 }, (_, i) => ({
-      exchangeId: `t-v${i}`, method: 'GET', pathAndQuery: '/api/report?id=2', origin, status: 200, durationMs: 1_500, body: '{"ok":true}',
-    })),
-  ]
+  // (c) Timing separation: 5 fast controls + 5 slow probes (>3x, >=1000ms), every arm stamped with a
+  //     host-minted timing challenge bound to the run, target route, and parameter (H-15 / R3-16).
+  const timingRunId = 'run-v7-agent-script-proofs-timing'
+  const timingChallenge = defaultHostMintedOracle.mintTimingChallenge('sqli', 1_000, undefined, {
+    runId: timingRunId, origin, method: 'GET', route: '/api/report', param: 'id',
+  })
+  // Arms are interleaved control/probe in host transcript order.
+  const timingExchanges: ScriptProofExchange[] = Array.from({ length: 5 }, (_, i) => [
+    {
+      exchangeId: `t-c${i}`, method: 'GET', pathAndQuery: `/api/report?id=${encodeURIComponent(timingChallenge.controlToken)}`, origin, status: 200, durationMs: 45, body: '{"ok":true}',
+      hostTimingChallenge: defaultHostMintedOracle.stampTimingChallengeArm(timingChallenge, 'control', { exchangeId: `t-c${i}` }),
+    },
+    {
+      exchangeId: `t-v${i}`, method: 'GET', pathAndQuery: `/api/report?id=${encodeURIComponent(timingChallenge.delayToken)}`, origin, status: 200, durationMs: 1_500, body: '{"ok":true}',
+      hostTimingChallenge: defaultHostMintedOracle.stampTimingChallengeArm(timingChallenge, 'probe', { exchangeId: `t-v${i}` }),
+    },
+  ]).flat()
   const timingBuilt = buildAgentScriptReceipt({
     claims: [{
       kind: 'timing',
       controlIds: ['t-c0', 't-c1', 't-c2', 't-c3', 't-c4'],
       variantIds: ['t-v0', 't-v1', 't-v2', 't-v3', 't-v4'],
+      hostMintedTimingChallengeId: timingChallenge.challengeId,
     }],
     exchanges: timingExchanges,
     origin,
     title: 'Timing differential',
+    runId: timingRunId,
   })
   assert.ok(timingBuilt, 'timing claim must build a timing receipt')
   const timingVer = verifyReceipt(timingBuilt.receipt, timingBuilt.transcript)
   assert.equal(timingVer.confirmed, true, timingVer.reason)
   assert.equal(timingVer.rule, 'timing')
+
+  // (c') The same timing evidence without a host-minted challenge does not build a receipt.
+  const unstampedTiming = buildAgentScriptReceipt({
+    claims: [{
+      kind: 'timing',
+      controlIds: ['t-c0', 't-c1', 't-c2', 't-c3', 't-c4'],
+      variantIds: ['t-v0', 't-v1', 't-v2', 't-v3', 't-v4'],
+    }],
+    exchanges: timingExchanges.map(({ hostTimingChallenge: _drop, ...rest }) => rest),
+    origin,
+    title: 'Timing differential without host challenge',
+    runId: timingRunId,
+  })
+  assert.equal(unstampedTiming, null, 'timing evidence without a host-minted challenge must not build a receipt')
 
   // (d) Unmapped claim class (boundary-only) conservatively returns null.
   const unmapped = buildAgentScriptReceipt({
@@ -734,7 +765,7 @@ test('v7 agent-script-proofs: runAgentScriptProof + persistAgentScriptProof sati
   assert.equal(proof.vulnClass, 'authorization')
   assert.equal(proof.transcriptDigests.length, 1)
 
-  // Persist via Execution.persistAgentScriptProof and verify every persisted invariant.
+  // Persist via the Execution-owned ExecVerifier.persistAgentScriptProof and verify every persisted invariant.
   const execInternal = (execution as unknown as { verifier: object }).verifier as unknown as {
     persistAgentScriptProof: (input: {
       run: Run
@@ -743,7 +774,7 @@ test('v7 agent-script-proofs: runAgentScriptProof + persistAgentScriptProof sati
       runtime: 'ts'
       title?: string
       proof: AgentScriptProofResult
-      secrets: ReadonlyArray<{ label: string; value: string }>
+      secrets: ReadonlyArray<NamedSecret>
     }) => { findingId: string; replaySpecId: string; receiptId: string | null }
   }
   const persisted = execInternal.persistAgentScriptProof({
@@ -753,7 +784,7 @@ test('v7 agent-script-proofs: runAgentScriptProof + persistAgentScriptProof sati
     runtime: 'ts',
     title: 'Cross-tenant record write',
     proof,
-    secrets: [{ label: 'test_token', value: secretToken }],
+    secrets: [{ value: secretToken, placeholder: '[test_token]' }],
   })
   assert.ok(persisted.findingId)
   assert.ok(persisted.replaySpecId)
@@ -886,12 +917,12 @@ test('v7 agent-script-proofs: executeInlineVerification short-circuits receipt-f
       runtime: 'ts'
       title?: string
       proof: AgentScriptProofResult
-      secrets: ReadonlyArray<{ label: string; value: string }>
+      secrets: ReadonlyArray<NamedSecret>
     }) => { findingId: string; replaySpecId: string; receiptId: string | null }
     executeInlineVerification: (params: {
       job: { assignment: Assignment; origins: Set<string>; controller: AbortController }
       grant: Grant
-      currentSecrets: () => ReadonlyArray<{ label: string; value: string }>
+      currentSecrets: () => ReadonlyArray<NamedSecret>
       spec: DeclarativeReplaySpec
       findingId?: string
       replaySpecId?: string
@@ -1007,7 +1038,7 @@ test('v7 agent-script-proofs: retestReplaySpec runs persisted agent script (repr
   })
   assert.equal(proof.verdict.confirmed, true)
 
-  const persisted = (execution as unknown as {
+  const persisted = ((execution as unknown as { verifier: object }).verifier as unknown as {
     persistAgentScriptProof: (input: {
       run: Run
       assignment: Assignment
@@ -1015,7 +1046,7 @@ test('v7 agent-script-proofs: retestReplaySpec runs persisted agent script (repr
       runtime: 'ts'
       title?: string
       proof: AgentScriptProofResult
-      secrets: ReadonlyArray<{ label: string; value: string }>
+      secrets: ReadonlyArray<NamedSecret>
     }) => { findingId: string; replaySpecId: string; receiptId: string | null }
   }).persistAgentScriptProof({
     run,
@@ -1035,6 +1066,20 @@ test('v7 agent-script-proofs: retestReplaySpec runs persisted agent script (repr
     assertionsJq: '{ controlPassed: false, confirmed: false, observed: "legacy vm must not run", expected: "never" }',
   } as unknown as DeclarativeReplaySpec
 
+  // (0) H-5: the envelope is only executed when the caller vouches it was loaded from host storage;
+  //     omitting envelopeTrust default-denies to 'inconclusive' (never 'reproduced' or 'fixed').
+  const untrusted = await retestReplaySpec({
+    spec: sabotagedSpec,
+    broker,
+    backend,
+    grant,
+    signal: AbortSignal.timeout(20_000),
+    runId: run.id,
+    assignmentId: assignment.id,
+  })
+  assert.equal(untrusted.verdict, 'inconclusive')
+  assert.equal(untrusted.replay.verdict, 'inconclusive')
+
   // (a) Still vulnerable -> 'reproduced' with fresh confirmed receipt.
   const stillVuln = await retestReplaySpec({
     spec: sabotagedSpec,
@@ -1044,6 +1089,7 @@ test('v7 agent-script-proofs: retestReplaySpec runs persisted agent script (repr
     signal: AbortSignal.timeout(20_000),
     runId: run.id,
     assignmentId: assignment.id,
+    envelopeTrust: 'host_persisted',
   })
   assert.equal(stillVuln.verdict, 'reproduced', stillVuln.replay.outcome.reason ?? stillVuln.replay.outcome.observed)
   assert.equal(stillVuln.replay.verdict, 'confirmed')
@@ -1061,6 +1107,7 @@ test('v7 agent-script-proofs: retestReplaySpec runs persisted agent script (repr
     signal: AbortSignal.timeout(20_000),
     runId: run.id,
     assignmentId: assignment.id,
+    envelopeTrust: 'host_persisted',
   })
   assert.equal(afterPatch.verdict, 'fixed', afterPatch.replay.outcome.reason ?? afterPatch.replay.outcome.observed)
   assert.equal(afterPatch.replay.verdict, 'dismissed')
@@ -1082,6 +1129,7 @@ test('v7 agent-script-proofs: retestReplaySpec runs persisted agent script (repr
     signal: AbortSignal.timeout(20_000),
     runId: run.id,
     assignmentId: assignment.id,
+    envelopeTrust: 'host_persisted',
   })
   assert.equal(errored.verdict, 'inconclusive', errored.replay.outcome.reason ?? errored.replay.outcome.observed)
   assert.equal(errored.replay.verdict, 'inconclusive')
@@ -1097,9 +1145,9 @@ test('v7 agent-script-proofs: mutating POST boundary claim without readback fail
   const { storage } = makeStore(t)
   // Local endpoint where both owner_acme and member_beta receive 200 on POST (reproduces #150's
   // mutating boundary claim without before/after readback: assessBoundary passes the actor
-  // differential, buildAgentScriptReceipt returns null for mutating boundary claims, and
-  // runAgentScriptProof MUST fail closed with rejectedBy='receipt' instead of confirming a
-  // receiptless CWE-200 FP).
+  // differential, but the transcript re-check rejects it as terminal_impact_unproven and
+  // runAgentScriptProof MUST fail closed with no receipt instead of confirming a receiptless
+  // CWE-200 FP).
   const postServer = createServer((req, res) => {
     res.setHeader('content-type', 'application/json')
     if (req.method === 'POST' && req.url === '/api/inbox/alert-1/read') {
@@ -1181,9 +1229,13 @@ test('v7 agent-script-proofs: mutating POST boundary claim without readback fail
   })
 
   assert.equal(proof.verdict.confirmed, false, 'mutating boundary claim without ProofReceipt MUST fail closed')
-  assert.equal(proof.verdict.rejectedBy, 'receipt')
-  assert.ok(proof.verdict.missingEvidence?.includes('verified_proof_receipt'))
+  // The transcript re-check now rejects the mutating boundary claim before receipt building: a
+  // 2xx POST echo without readback is not terminal impact (STANDALONE_TERMINAL_IMPACT_HINT).
+  assert.equal(proof.verdict.reason, 'receipt_unbuildable')
+  assert.equal(proof.verdict.rejectedBy, 'terminal_impact_unproven')
+  assert.ok(proof.verdict.missingEvidence?.includes('terminal_impact_unproven'))
   assert.equal(proof.receipt, null)
+  assert.equal(proof.compositeReceipt, null)
 
   // Even if a caller artificially forces verdict.confirmed=true with receipt=null, persistAgentScriptProof
   // MUST throw InvariantError and leave zero findings persisted.
@@ -1197,7 +1249,7 @@ test('v7 agent-script-proofs: mutating POST boundary claim without readback fail
       runtime: 'ts'
       title?: string
       proof: AgentScriptProofResult
-      secrets: ReadonlyArray<{ label: string; value: string }>
+      secrets: ReadonlyArray<NamedSecret>
     }) => { findingId: string; replaySpecId: string; receiptId: string | null }
   }
   const forgedReceiptless: AgentScriptProofResult = {
