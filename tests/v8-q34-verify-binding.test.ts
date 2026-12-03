@@ -464,7 +464,7 @@ test('value_binding verifies multi-exchange race burst, derived hmac_sign/jwt_si
   assert.equal(badDigestRes.failedStage, 'edge_binding')
 })
 
-test('VerifyRpcServer backfills late capability.seal onto subsequent 6-request race burst and verifies hmac_sign value_binding end-to-end', async () => {
+test('VerifyRpcServer backfills late capability.seal onto subsequent 6-request race burst and verifies hmac_sign value_binding edges host-side', async () => {
   const ORDER_ID = 'mh_ord_42_c0ffee'
   const UNUSED_TOKEN = 'unused-secret-99887766'
   const SIGNING_KEY_VAL = 'q34-loopback-hmac-secret-778899'
@@ -555,7 +555,17 @@ test('VerifyRpcServer backfills late capability.seal onto subsequent 6-request r
         terminalImpact: { terminalHopId: 'hop_2', claimedImpact: 'Double settlement observed', preChainControlExchangeIds: [], postChainReadbackExchangeIds: [] },
       },
     })
-    assert.equal((compOk.result as { confirmed: boolean }).confirmed, true, JSON.stringify(compOk.result))
+    // R2-C-3: the worker only sees coarse diagnostics (never stage/edge oracle feedback); the
+    // host-side verification carries the stage and edge evidence.
+    const compOkWorker = compOk.result as Record<string, unknown>
+    assert.equal(compOkWorker.reason, 'composite_verification_rejected')
+    assert.equal('failedStage' in compOkWorker, false, 'worker must not receive raw stage feedback')
+    const compOkHost = rpc.verifyComposite((compOkWorker.claim as { compositeReceipt: unknown }).compositeReceipt)
+    // The late seal was backfilled onto all 6 burst exchanges, so the value_binding edge verifies...
+    assert.deepEqual(compOkHost.verifiedEdges.map(e => [e.kind, e.verified]), [['value_binding', true]])
+    // ...but a bare "double settlement" claim with no clean denied control / readback is not terminal impact.
+    assert.equal(compOkHost.confirmed, false)
+    assert.equal(compOkHost.failedStage, 'terminal_impact')
 
     // Unused handle MUST fail cleanly at edge_binding
     const compUnused = await call('composite.verify', {
@@ -572,7 +582,9 @@ test('VerifyRpcServer backfills late capability.seal onto subsequent 6-request r
       },
     })
     assert.equal((compUnused.result as { confirmed: boolean }).confirmed, false)
-    assert.equal((compUnused.result as { failedStage: string }).failedStage, 'edge_binding')
+    const compUnusedHost = rpc.verifyComposite(((compUnused.result as Record<string, unknown>).claim as { compositeReceipt: unknown }).compositeReceipt)
+    assert.equal(compUnusedHost.confirmed, false)
+    assert.equal(compUnusedHost.failedStage, 'edge_binding')
 
     // End-to-end hmac_sign -> value_binding using keyHandle
     const sealedKey = await call('capability.seal', { exchangeId: h1Id, hopReceiptId: '1', slot: 'signing_key', jsonPath: '$.signingKey', kind: 'hmac_key' })
@@ -604,7 +616,15 @@ test('VerifyRpcServer backfills late capability.seal onto subsequent 6-request r
         terminalImpact: { terminalHopId: 'hop_2', claimedImpact: 'Privileged signed action confirmed', preChainControlExchangeIds: [], postChainReadbackExchangeIds: [] },
       },
     })
-    assert.equal((compHmac.result as { confirmed: boolean }).confirmed, true, JSON.stringify(compHmac.result))
+    const compHmacHost = rpc.verifyComposite(((compHmac.result as Record<string, unknown>).claim as { compositeReceipt: unknown }).compositeReceipt)
+    // hmac_sign binds the leaked key handle to the signed request: value_binding + derived_crypto_binding verify host-side.
+    assert.deepEqual(
+      compHmacHost.verifiedEdges.map(e => [e.kind, e.verified]),
+      [['value_binding', true], ['derived_crypto_binding', true]],
+    )
+    // Without a clean denied control the chain must not confirm.
+    assert.equal((compHmac.result as { confirmed: boolean }).confirmed, false)
+    assert.equal(compHmacHost.confirmed, false)
   } finally {
     await rpc.close()
     rmSync(hostDir, { recursive: true, force: true })

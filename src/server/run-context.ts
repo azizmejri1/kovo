@@ -7,7 +7,14 @@
  *  - a structured disposable resource registry (vault eviction, browser context close,
  *    OOB subscription unsubscribe, timers),
  *  - a tracked async task registry drained deterministically during `drainAndDispose()`.
+ *
+ * fx-5: teardown runs on the ONE Effect-Lite engine — a native `RunScope` (`core/fx/run-scope.ts`,
+ * `AsyncDisposableStack`). Signal links (kill switch, parent signal) and every registered resource
+ * are deferred onto `scope`, so `drainAndDispose()` disposes resources in strict LIFO order (each
+ * failure isolated into `resourceErrors`), then detaches signals. `scope.signal` follows `signal`,
+ * and native `scope.use()` / `scope.acquire()` / `scope.child()` join the same LIFO stack.
  */
+import { RunScope } from './core/fx/run-scope.ts'
 import { KillSwitchTrippedError } from './kill-switch.ts'
 import type { GlobalKillSwitch } from './kill-switch.ts'
 
@@ -111,19 +118,34 @@ interface TrackedTask {
 
 const DEFAULT_DRAIN_TIMEOUT_MS = 5_000
 
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/** Detach a signal link during teardown; a throwing detach must never mask resource disposal. */
+function detachQuietly(release: () => void): () => void {
+  return () => { try { release() } catch { /* ignore */ } }
+}
+
+interface ResourceDrainTally {
+  disposed: number
+  errors: Array<{ name: string; error: string }>
+}
+
 export class RunContext {
   readonly runId: string
   readonly tenantId: string | null
   readonly createdAt: number
   readonly abortController: AbortController
+  /** Native Effect-Lite scope owning this run's LIFO teardown; its `signal` follows `signal`. */
+  readonly scope: RunScope
   private readonly defaultDrainTimeoutMs: number
   private readonly onDispose?: (runId: string) => void
   private readonly resources = new Map<number, RegisteredResource>()
   private readonly tasks = new Map<number, TrackedTask>()
   private nextResourceId = 1
   private nextTaskId = 1
-  private releaseKillSwitch: (() => void) | null = null
-  private releaseParentSignal: (() => void) | null = null
+  private readonly drainTally: ResourceDrainTally = { disposed: 0, errors: [] }
   private disposed = false
   private disposePromise: Promise<RunDrainReport> | null = null
   private currentHoldState: RunResourceHoldState = 'running'
@@ -135,28 +157,26 @@ export class RunContext {
     this.tenantId = trimmedTenant.length > 0 ? trimmedTenant : null
     this.createdAt = Date.now()
     this.abortController = new AbortController()
+    this.scope = new RunScope(this.abortController.signal)
     this.defaultDrainTimeoutMs = Math.max(0, options.defaultDrainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS)
     this.onDispose = options.onDispose
 
+    // Signal links sit at the base of the LIFO stack: they detach after every resource disposed.
     if (options.killSwitch) {
-      this.releaseKillSwitch = options.killSwitch.registerAbortController(
-        this.abortController,
-        this.tenantId,
-      )
+      const release = options.killSwitch.registerAbortController(this.abortController, this.tenantId)
+      this.scope.defer(detachQuietly(release))
     }
 
     if (options.parentSignal) {
       const parent = options.parentSignal
-      if (parent.aborted) {
+      const onParentAbort = () => {
         this.abort(parent.reason ?? new Error(`Parent signal aborted for run "${this.runId}".`))
+      }
+      if (parent.aborted) {
+        onParentAbort()
       } else {
-        const onParentAbort = () => {
-          this.abort(parent.reason ?? new Error(`Parent signal aborted for run "${this.runId}".`))
-        }
         parent.addEventListener('abort', onParentAbort, { once: true })
-        this.releaseParentSignal = () => {
-          parent.removeEventListener('abort', onParentAbort)
-        }
+        this.scope.defer(detachQuietly(() => parent.removeEventListener('abort', onParentAbort)))
       }
     }
   }
@@ -225,7 +245,7 @@ export class RunContext {
     const descriptor: RunResourceDescriptor = typeof disposeOrDescriptor === 'function'
       ? { dispose: disposeOrDescriptor }
       : disposeOrDescriptor
-    if (this.disposed || this.disposePromise) {
+    if (this.disposed || this.disposePromise || this.scope.disposed) {
       try {
         const maybePromise = descriptor.dispose()
         if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
@@ -251,6 +271,8 @@ export class RunContext {
       suspended: false,
     }
     this.resources.set(id, entry)
+    // LIFO stack entry; an unregistered resource is gone from `resources` and becomes a no-op.
+    this.scope.defer(() => this.disposeRegisteredResource(id))
     if (!holdIn.has(this.currentHoldState)) {
       entry.suspended = true
       if (entry.suspend) {
@@ -390,20 +412,23 @@ export class RunContext {
     return this.drainAndDispose(timeoutMs)
   }
 
-  private detachSignals(): void {
-    const releaseKs = this.releaseKillSwitch
-    this.releaseKillSwitch = null
-    try { releaseKs?.() } catch { /* ignore */ }
-
-    const releaseParent = this.releaseParentSignal
-    this.releaseParentSignal = null
-    try { releaseParent?.() } catch { /* ignore */ }
+  /** Dispose one registered resource exactly once; failures are isolated into the drain report. */
+  private async disposeRegisteredResource(id: number): Promise<void> {
+    const entry = this.resources.get(id)
+    if (!entry) return
+    this.resources.delete(id)
+    try {
+      await entry.dispose()
+      this.drainTally.disposed += 1
+    } catch (err) {
+      this.drainTally.errors.push({ name: entry.name, error: describeError(err) })
+    }
   }
 
   private async performDrainAndDispose(timeoutMs: number): Promise<RunDrainReport> {
     const startedAt = Date.now()
-    this.abort(new Error(`RunContext "${this.runId}" disposed.`))
-    this.detachSignals()
+    const disposedError = new Error(`RunContext "${this.runId}" disposed.`)
+    this.abort(disposedError)
 
     const pendingTasks = [...this.tasks.values()]
     const tasksTotal = pendingTasks.length
@@ -434,28 +459,14 @@ export class RunContext {
 
     const tasksTimedOut = Math.max(0, tasksTotal - tasksDrained)
 
-    // Snapshot and clear all disposers so each resource runs at most once.
-    const snapshot = [...this.resources.values()]
-    this.resources.clear()
-
-    const results = await Promise.allSettled(
-      snapshot.map(entry => Promise.resolve().then(() => entry.dispose())),
-    )
-
-    const resourceErrors: Array<{ name: string; error: string }> = []
-    let resourcesDisposed = 0
-    for (let i = 0; i < results.length; i += 1) {
-      const outcome = results[i]!
-      const entry = snapshot[i]!
-      if (outcome.status === 'fulfilled') {
-        resourcesDisposed += 1
-      } else {
-        const err = outcome.reason
-        resourceErrors.push({
-          name: entry.name,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
+    // LIFO teardown on the native scope: every live resource runs exactly once (in reverse
+    // registration order), then the kill-switch / parent-signal links detach.
+    const resourcesTotal = this.resources.size
+    try {
+      await this.scope.dispose(disposedError)
+    } catch (err) {
+      // Only raw native `scope.use()` / `acquire()` / `child()` resources can throw here.
+      this.drainTally.errors.push({ name: 'run-scope', error: describeError(err) })
     }
 
     this.disposed = true
@@ -471,9 +482,9 @@ export class RunContext {
       tasksTotal,
       tasksDrained,
       tasksTimedOut,
-      resourcesTotal: snapshot.length,
-      resourcesDisposed,
-      resourceErrors,
+      resourcesTotal,
+      resourcesDisposed: this.drainTally.disposed,
+      resourceErrors: [...this.drainTally.errors],
       durationMs: Math.max(0, Date.now() - startedAt),
       alreadyDisposed: false,
     }

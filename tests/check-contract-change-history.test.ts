@@ -81,26 +81,31 @@ test('R3-04: isConfirmationKernelFile and kernel-manifest.json include all 7 pre
   const manifestFiles = loadKernelManifestFiles(REPO_ROOT)
   assert.ok(manifestFiles, 'scripts/kernel-manifest.json must exist and load cleanly')
 
-  // W4-A3 demoted verify-rpc / agent-script-proof to `src/server/verify/{rpc,script}/` (layer verify); their
-  // verdict authority is now gated through these live kernel successors.
-  const w4a3Successors: Record<string, string> = {
+  // W4-A3 demoted verify-rpc / agent-script-proof to `src/server/verify/{rpc,script}/` (layer verify);
+  // Cut C2 ejected non-verdict proposers/handlers (verify-prove-handlers, causal-proof-compiler, composite-autodag)
+  // out of the pure de Bruijn confirmation kernel — their verdict authority is gated through these live kernel successors.
+  const demotedSuccessors: Record<string, string> = {
     'src/server/verify-rpc.ts': 'src/server/verify-claims.ts',
     'src/server/agent-script-proof.ts': 'src/server/kernel/receipts/composite-script.ts',
+    'src/server/verify-prove-handlers.ts': 'src/server/verify-claims.ts',
+    'src/server/causal-proof-compiler.ts': 'src/server/composite-terminal.ts',
+    'src/server/composite-autodag.ts': 'src/server/composite-terminal.ts',
   }
-  for (const [demoted, successor] of Object.entries(w4a3Successors)) {
-    assert.equal(isConfirmationKernelFile(demoted), false, `${demoted} left the kernel (W4-A3)`)
+  for (const [demoted, successor] of Object.entries(demotedSuccessors)) {
+    assert.equal(isConfirmationKernelFile(demoted), false, `${demoted} left the kernel (W4-A3 / Cut C2)`)
     assert.equal(isConfirmationKernelFile(successor), true, `isConfirmationKernelFile must gate ${successor}`)
     assert.equal(manifestFiles.has(successor), true, `scripts/kernel-manifest.json must include ${successor}`)
   }
 
-  for (const file of sevenMissingFiles.filter(f => !(f in w4a3Successors))) {
+  for (const file of sevenMissingFiles.filter(f => !(f in demotedSuccessors))) {
     assert.equal(isConfirmationKernelFile(file), true, `isConfirmationKernelFile must gate ${file}`)
     assert.equal(manifestFiles.has(file), true, `scripts/kernel-manifest.json must include ${file}`)
   }
 
-  // Non-kernel server files stay excluded.
+  // R3-05 Opus S4: safe-regex.ts affects kernel verdicts (runUntrustedRegex) and stays inside the manifest;
+  // non-kernel server files stay excluded.
+  assert.equal(isConfirmationKernelFile('src/server/safe-regex.ts'), true)
   assert.equal(isConfirmationKernelFile('src/server/ui-server.ts'), false)
-  assert.equal(isConfirmationKernelFile('src/server/safe-regex.ts'), false)
   assert.equal(isConfirmationKernelFile('src/server/store.ts'), false)
 })
 
@@ -188,13 +193,29 @@ test('R3-04 corpus covers: all 40 corpus files declare valid covers.files/classe
   const isLiveDemotionShim = (f: string): boolean =>
     moveLedger.moves.some(m => m.from === f && m.to.startsWith('src/server/verify/')) && isPureReexportShim(join(REPO_ROOT, f))
 
+  // Cut C2 ejected non-verdict proposers/runners/judges from the pure confirmation kernel; historical parity
+  // corpus entries citing them remain valid while every live manifest file still requires corpus coverage.
+  const C2_EJECTED_KERNEL_FILES: ReadonlySet<string> = new Set([
+    'src/server/policy-judge.ts',
+    'src/server/verify-fix-predicate.ts',
+    'src/server/verify-prove-handlers.ts',
+    'src/server/retest-health.ts',
+    'src/server/retry-governor.ts',
+    'src/server/composite-autodag.ts',
+    'src/server/causal-proof-compiler.ts',
+    'src/server/kernel/support/boolean-pair.ts',
+  ])
+
   const coveredKernelFiles = new Set<string>()
   for (const [id, meta] of cases) {
     assert.ok(meta.covers, `corpus case ${id} must declare covers: { files, classes }`)
     assert.ok(meta.covers.files.length > 0, `corpus case ${id} must declare non-empty covers.files`)
     assert.ok(meta.covers.classes.length > 0, `corpus case ${id} must declare non-empty covers.classes`)
     for (const f of meta.covers.files) {
-      assert.ok(manifestFiles.has(f) || isLiveDemotionShim(f), `corpus case ${id} covers.files entry "${f}" is not in scripts/kernel-manifest.json`)
+      assert.ok(
+        manifestFiles.has(f) || isLiveDemotionShim(f) || C2_EJECTED_KERNEL_FILES.has(f),
+        `corpus case ${id} covers.files entry "${f}" is not in scripts/kernel-manifest.json`,
+      )
       coveredKernelFiles.add(f)
     }
   }

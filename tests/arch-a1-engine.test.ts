@@ -448,7 +448,7 @@ test('A1.2: proof-receipt.ts has zero circular createRequire/loadCompositeModule
 // 3. Deliverable 3: Unified runAgentScriptProof & v8 Composite Patch Retest
 // ============================================================================
 
-test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof (zero monkey-patch) and retestPersistedAgentScript handles v8 CompositeProofReceipt', async (t) => {
+test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof (zero monkey-patch) and retestPersistedAgentScript handles v8 CompositeProofReceipt (reproduced unpatched, fail-closed inconclusive when patched)', async (t) => {
   // Exact same function reference, zero monkey-patching in exec-verify.ts or agent-script-proof.ts!
   assert.equal(runV8AgentScriptProof, runAgentScriptProof)
   const execVerifySrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
@@ -463,7 +463,7 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
     const auth = req.headers.authorization ?? ''
     if (req.url === '/api/meta' && auth === 'Bearer tok_member_a') {
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ signingSalt: rawSalt }))
+      res.end(JSON.stringify({ signingSalt: rawSalt, buildNonce: 'bn_public_build_nonce_5544332211' }))
       return
     }
     if (req.url === '/api/vault/export') {
@@ -534,6 +534,14 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
           const saltHandle = (sealed.result as { handle: string }).handle
           const minted = await rpc('crypto.jwtSign', { secretHandle: saltHandle, claims: { sub: 'member_a', scope: 'export' }, alg: 'HS256', hopReceiptId: 'r2', slot: 'jwt', allowedOrigins: [origin] })
           const mintedObj = minted.result as { exchangeId: string; derivedHandle: string }
+          // Tampered-signature control: the same export route with a JWT signed by a WRONG key (a
+          // public build nonce) is denied, proving the server enforces signatures (host-attested digest).
+          const wrongKey = await rpc('capability.seal', { exchangeId: h1Id, hopReceiptId: 'r0', slot: 'wrong_key', jsonPath: 'buildNonce', kind: 'signing_salt', allowedOrigins: [origin] })
+          const wrongKeyHandle = (wrongKey.result as { handle: string }).handle
+          const tamperedJwt = await rpc('crypto.jwtSign', { secretHandle: wrongKeyHandle, claims: { sub: 'member_a', scope: 'export' }, alg: 'HS256', hopReceiptId: 'r0', slot: 'tampered_jwt', allowedOrigins: [origin] })
+          const tamperedHandle = (tamperedJwt.result as { derivedHandle: string }).derivedHandle
+          const tampered = await rpc('http.send', { origin, method: 'GET', path: '/api/vault/export', capability: { handle: tamperedHandle, target: 'bearer' }, sessionGroupRole: 'control' })
+          const tamperedId = (tampered.result as { exchangeId: string }).exchangeId
           const h3 = await rpc('http.send', { origin, method: 'GET', path: '/api/vault/export', capability: { handle: mintedObj.derivedHandle, target: 'bearer' }, sessionGroupRole: 'probe' })
           const h3Id = (h3.result as { exchangeId: string }).exchangeId
 
@@ -543,7 +551,11 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
             replayMode: 'fresh_clean_replay',
             hops: [
               { hopId: 'hop_1', surface: 'http', target: { origin, method: 'GET', pathAndQuery: '/api/meta' }, exchangeIds: [h1Id], producedCapabilities: [saltHandle], claimedDelta: 'Leaked signing salt handle.' },
-              { hopId: 'hop_2', surface: 'http', target: { origin, method: 'POST', pathAndQuery: '/crypto/jwt/HS256' }, exchangeIds: [mintedObj.exchangeId], consumedCapabilities: [saltHandle], producedCapabilities: [mintedObj.derivedHandle], claimedDelta: 'Minted HS256 JWT handle.' },
+              // The host records crypto.jwtSign as a signed host-op exchange (`JWT_SIGN /crypto/jwt/<alg>`),
+              // not an HTTP request: transcript_integrity rejects a hop target method that disagrees with
+              // it, and the schema only admits HTTP verbs, so a host-op hop omits `method` (as the SDK's
+              // normalizeHopTarget does) and binds by path.
+              { hopId: 'hop_2', surface: 'http', target: { origin, pathAndQuery: '/crypto/jwt/HS256' }, exchangeIds: [mintedObj.exchangeId], consumedCapabilities: [saltHandle], producedCapabilities: [mintedObj.derivedHandle], claimedDelta: 'Minted HS256 JWT handle.' },
               { hopId: 'hop_3', surface: 'http', target: { origin, method: 'GET', pathAndQuery: '/api/vault/export' }, exchangeIds: [h3Id], consumedCapabilities: [mintedObj.derivedHandle], claimedDelta: 'Read foreign org_victim vault export.' },
             ],
             causalEdges: [
@@ -554,7 +566,11 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
               terminalHopId: 'hop_3',
               summary: 'Derived HS256 JWT bypassed authorization to read foreign org_victim vault export.',
               terminalExchangeId: h3Id,
-              preChainControlExchangeIds: [ctrlId],
+              preChainControlExchangeIds: [ctrlId, tamperedId],
+              // Current contract: cryptographic_scope_replay is a v8 oracle family and requires a
+              // role-named oracleInput; every operand/digest is re-derived from host records.
+              oracleFamily: 'cryptographic_scope_replay',
+              oracleInput: { tamperedSignatureControlExchangeId: tamperedId, sourceValidIssuanceExchangeId: h1Id, replayedAcceptanceExchangeId: h3Id },
             },
           }
           const verified = await rpc('composite.verify', { receipt: compositeReceipt })
@@ -607,7 +623,10 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
   assert.equal(unpatchedRetest.replay.verdict, 'confirmed')
   assert.ok((unpatchedRetest.replay.evidencePayload as Record<string, unknown>).compositeReceipt)
 
-  // (b) Patched target -> retestPersistedAgentScript detects fix cleanly!
+  // (b) Patched target -> the terminal hop is denied, so the host rejects the CompositeProofReceipt
+  //     at 'terminal_impact'. A host-recorded composite rejection is final and NOT fixed-eligible
+  //     (agent-script-proof A1 + retest-health R3-14): the retest is 'inconclusive' — never
+  //     'reproduced', and never a false 'fixed' from a rejected chain.
   patched = true
   const patchedRetest = await retestPersistedAgentScript(envelope, {
     spec: { origin, agentScript: envelope },
@@ -620,6 +639,12 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
     signal: new AbortController().signal,
     compositeVerifyOptions: { attackerPersonas: ['member_a'] },
   })
-  assert.equal(patchedRetest.verdict, 'fixed', patchedRetest.replay.outcome.reason ?? 'expected fixed')
-  assert.equal(patchedRetest.replay.verdict, 'dismissed')
+  assert.equal(patchedRetest.verdict, 'inconclusive', patchedRetest.replay.outcome.reason ?? 'expected inconclusive')
+  assert.equal(patchedRetest.replay.verdict, 'inconclusive')
+  assert.equal(patchedRetest.replay.outcome.confirmed, false)
+  assert.equal(patchedRetest.replay.receipt, undefined)
+  assert.ok(
+    (patchedRetest.replay.outcome.reason ?? '').includes("rejected at stage 'terminal_impact'"),
+    patchedRetest.replay.outcome.reason ?? 'missing retest outcome reason',
+  )
 })

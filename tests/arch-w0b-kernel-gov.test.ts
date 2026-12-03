@@ -509,19 +509,19 @@ test('W0-B.5: kernel purity passes vs baseline and catches new node:fs imports, 
   const manifest = loadKernelManifestStrict(REPO_ROOT)
   assert.equal(live.kernelFileCount >= 32, true)
   assert.equal(live.kernelFileCount, manifest.files.size)
-  assert.equal(live.totals['async-in-verdict-core'], 0, 'D6=B: verdict-core is async-free today')
-  assert.ok(live.totals['async-in-runner'] > 0)
-  // --strict-verdict-core would pass today; --strict (Wave 4 target) would not.
-  assert.ok(live.total > 0)
+  assert.equal(live.totals['async-in-verdict-core'], 0, 'D6=B: verdict-core is async-free')
+  assert.equal(live.totals['async-in-runner'], 0, 'Cut C2: all async runners ejected from confirmation kernel')
+  assert.equal(live.total, 0, 'Cut C2: confirmation kernel reaches strict zero purity violations')
+  assert.equal(runKernelPurity({ rootDir: REPO_ROOT, mode: 'strict' }).ok, true, 'Cut C2: --strict kernel purity passes')
   assert.equal(classifyKernelFile(VERIFY_RUNNER), 'verdict-core', 'W4-A3: verify-runner.ts left KERNEL_RUNNER_FILES')
   assert.equal(classifyKernelFile(SCRIPT_REPLAY_KERNEL), 'verdict-core')
   assert.equal(classifyKernelFile('src/server/composite-receipt.ts'), 'verdict-core')
   assert.equal(classifyKernelFile('src/server/some-new-kernel-file.ts'), 'verdict-core', 'unclassified files default to the strict role')
   for (const f of KERNEL_RUNNER_FILES) assert.equal(live.roles[f], 'runner', `${f} must be a manifest runner file`)
 
-  // composite-terminal.ts has a zero baseline: any new violation is a regression, even if another file shrank.
+  // Every manifest file has a zero baseline in Cut C2: any new violation is a regression.
   const target = 'src/server/composite-terminal.ts'
-  assert.equal(runKernelPurity({ rootDir: REPO_ROOT, kernelFiles: new Set([target]), mode: 'strict' }).ok, true)
+  assert.equal(runKernelPurity({ rootDir: REPO_ROOT, kernelFiles: manifest.files, mode: 'strict' }).ok, true)
   const injected = (src: string) =>
     runKernelPurity({ rootDir: REPO_ROOT, kernelFiles: new Set([target]), sourceOverrides: new Map([[target, src]]) })
   const fsImport = injected("import { readFileSync } from 'node:fs'\nexport const read = () => readFileSync('/x', 'utf8')\n")

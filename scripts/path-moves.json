@@ -70,7 +70,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "40c08415e4ce7aff3c3c243e6241dc28b58ebcd2aeb8e5be31dd6f278f7ea5eb"
+      "astFingerprint": "2f286903458bef5bc98d16a2606ae13af46bbea5dc935d87707954c5cbaf0b43"
     },
     {
       "from": "src/server/world-graph.ts",
@@ -405,7 +405,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "0739cb7ddd0e3090fe049087403a47c86e265a87e6ded6448e36fe6e7ba42b34"
+      "astFingerprint": "bac03d7a276d58b4239907b02890e42e00dbb49e36313f07479b4db537082f80"
     },
     {
       "from": "src/server/exec-recon-multiorigin.ts",
@@ -493,7 +493,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "7de00aef83f0bbf7065f471c9bc6169ed2af5a2b9818581d770282bab67867e9"
+      "astFingerprint": "615dbc50a48288b3aa2c15b46d89827b4d1c3fcd29661a0966a29c77363fa341"
     },
     {
       "from": "src/server/floor-recipe-engine.ts",
@@ -501,7 +501,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "aa9a216e067bdd02050c55b5170e9bc208315247aab6b7397daace7458af86ba"
+      "astFingerprint": "d247ad8c075371bf988d7d844c6101ee58f98f3387d63f0a880925f93fb5585a"
     },
     {
       "from": "src/server/replay-verifier.ts",
@@ -525,7 +525,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "4efe9c41904c96b522e17e183b92ab575f964a74e3f1b095c8f3baf00733e69f"
+      "astFingerprint": "92237a26e938b0e4567e4badc9559dc19a11f028768b6089c5d691cf3aeaa02e"
     },
     {
       "from": "src/server/verify-support.ts",
@@ -541,7 +541,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "d7dc7025013971821b7b3d456921791355314a917ca9d7836125b035d06161f7"
+      "astFingerprint": "500212d15d23c55c5e4474bb23691dd2cd720b7f181d4590bbf6c98db2b0c8fc"
     },
     {
       "from": "src/server/agent-script-proof.ts",

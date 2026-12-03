@@ -15,6 +15,8 @@ import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from '..
 import { personaSecrets, resolveRunPersonas, type ResolvedPersona } from '../boundary/custody/vault.ts'
 import { BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest, type BrokerWebsocketRequest, type BrokerWebsocketResult, type Grant, type RequestBroker } from '../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
+import { evaluateRequestBudget, unwrapOrThrow } from '../core/fx/index.ts'
+import { liveRunScope } from '../run-disposers.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from '../persona-privilege.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { resolveAppAsset } from '../runtime/app-paths.ts'
@@ -48,7 +50,9 @@ import { stripNamedSecrets } from './corroborated-verify-helpers.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
 import { hydratePersonaLedgerFromStorage, PersonaObjectLedger } from './persona-object-ledger.ts'
-import { registerRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog } from './wire-template-catalog.ts'
+import { adoptV9RunWorldState, releaseV9RunWorldState } from './run-world-state.ts'
+import type { WireTemplateCatalog } from './wire-template-catalog.ts'
+import { classifyV9VerifyRejection, type V9VerifyGap } from './verify-reject-telemetry.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
   Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture,
@@ -481,9 +485,9 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
     stateMutated: MUTATION_METHODS.has(res.method.toUpperCase()) && res.status >= 200 && res.status < 300 }, raw)
 }
 
-/** Per-host timeout breaker around one live send (fail fast on quarantine; ONE `host.quarantined` event per trip). */
-const viaHostBreaker = <T>(e: V9EgressCtx, origin: string, send: () => Promise<T>): Promise<T> => sendThroughHostBreaker(e.breaker, origin, { aborted: () => e.host.signal.aborted,
-  emitQuarantined: (msg, detail) => { try { e.host.storage.event(e.run.id, 'host.quarantined', msg, { assignmentId: e.assignmentId, ...detail }) } catch { /* ignore if closed */ } } }, send)
+/** Per-host timeout breaker hooks (fail fast on quarantine; ONE `host.quarantined` event per trip), shared by live sends and browser navigations. */
+const hostBreakerHooks = (e: V9EgressCtx): Parameters<typeof sendThroughHostBreaker>[2] => ({ aborted: () => e.host.signal.aborted, emitQuarantined: (msg, detail) => { try { e.host.storage.event(e.run.id, 'host.quarantined', msg, { assignmentId: e.assignmentId, ...detail }) } catch { /* ignore if closed */ } } })
+const viaHostBreaker = <T>(e: V9EgressCtx, origin: string, send: () => Promise<T>): Promise<T> => sendThroughHostBreaker(e.breaker, origin, hostBreakerHooks(e), send)
 
 const createV9BrokerTransport = (e: V9EgressCtx): Option7HttpTransport => async (req: EngineHttpRequest): Promise<EngineHttpResponse> => {
   assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs)
@@ -497,7 +501,7 @@ const createV9BrokerTransport = (e: V9EgressCtx): Option7HttpTransport => async 
 const createV9BrokerRaceTransport = (e: V9EgressCtx): Option7RaceTransport => async req => {
   assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs)
   const fresh = e.host.storage.run(e.run.id)
-  if (fresh.budgetRequests > 0 && fresh.spentRequests + req.count > fresh.budgetRequests) throw new BrokerDenied(`race_burst of ${req.count} request(s) would exceed the run request budget (${fresh.spentRequests}/${fresh.budgetRequests}).`)
+  unwrapOrThrow(evaluateRequestBudget({ label: 'race_burst', count: req.count, spentRequests: fresh.spentRequests, budgetRequests: fresh.budgetRequests }), rejection => new BrokerDenied(rejection.message))
   const raws: Array<RawResponseCapture | null> = Array.from({ length: req.count }, () => null)
   const built = raws.map((_, i) => toBrokerRequest(e, req, r => { raws[i] = r }, req.timeoutMs ?? e.breaker.requestTimeoutMs))
   const { results } = await viaHostBreaker(e, req.origin, () => e.host.broker.executeRaceBurst(built.map(b => b.brokerReq), e.grant, e.host.signal))
@@ -609,11 +613,12 @@ function createV9KernelVerifier(
     if (vulnClass === 'temporal_revocation' && !matched.revocationExchangeId) {
       vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
     }
-    let scriptReason: string | undefined, kernelRan = false, gap = 'v9_kernel_rejected', scopeWarnings: string[] = []
+    let scriptReason: string | undefined, kernelRan = false, gap: V9VerifyGap = 'v9_kernel_rejected', scopeWarnings: string[] = [], kernelVerdict: { reason?: string | null; rejectedBy?: string | null } = {}
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
       const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean([scriptReason, ...(verified ? [] : scopeWarnings)].filter(Boolean).join(' | ')), terminalExchangeId = matched.terminalExchangeId ?? draft.terminal.exchangeId
-      try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, { assetId: asset.assetId, terminalExchangeId, verified, reason: cleanReason, ...(sReason ? { scriptReason: sReason } : {}), ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}), invariant: invariant.kind, hopCount: draft.hops.length }) } catch { /* ignore */ }
+      const rejectCodes = verified ? null : classifyV9VerifyRejection({ gap, kernelReason: kernelVerdict.reason, kernelRejectedBy: kernelVerdict.rejectedBy }) // enum-safe failedStage/rejectedBy, never reason text
+      try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, { assetId: asset.assetId, terminalExchangeId, verified, reason: cleanReason, ...(rejectCodes ?? {}), ...(sReason ? { scriptReason: sReason } : {}), ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}), invariant: invariant.kind, hopCount: draft.hops.length }) } catch { /* ignore */ }
       const termEx = kernelRan ? recordedExchanges.find(ex => ex.exchangeId === terminalExchangeId && ex.origin.toLowerCase() === draft.terminal.origin.toLowerCase()) : undefined
       if (!verified) coverage.report({ origin: draft.terminal.origin, category: agentProofAttribution(vulnClass).category, route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`, summary: `Option 7 v9 verify_chain rejected a ${vulnClass} candidate: ${cleanReason}`, ...(termEx ? { status: 'no_issue_found', exchangeIds: [termEx.exchangeId] } : { status: 'needs_follow_up', proofGapReason: gap }) })
       return { verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`, ...(sReason ? { scriptReason: sReason } : {}), ...(evidence ? { evidence } : {}) }
@@ -658,6 +663,7 @@ function createV9KernelVerifier(
             return finish(true, reason, { findingId, kernelConfirmed: true, composite: Boolean(comp) })
           }
           scriptReason = proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
+          kernelVerdict = { reason: proof.verdict.reason, rejectedBy: proof.verdict.rejectedBy }
         } catch (err) {
           if (err instanceof BudgetExceededError || host.signal.aborted) throw err
           scriptReason = `script proof error: ${err instanceof Error ? err.message : String(err)}`; gap = 'v9_kernel_script_error'
@@ -665,7 +671,7 @@ function createV9KernelVerifier(
       }
     } else {
       scriptReason = !verifyBackend ? 'no verify backend' : recordedExchanges.length === 0 ? 'no recorded exchanges' : 'no matched host exchanges'
-      gap = `v9_${scriptReason.replace(/ /g, '_')}`
+      gap = !verifyBackend ? 'v9_no_verify_backend' : recordedExchanges.length === 0 ? 'v9_no_recorded_exchanges' : 'v9_no_matched_host_exchanges'
     }
 
     // Single authoritative confirmation path: never bypass CompositeProofReceipt via legacy single-route floor recipes.
@@ -709,9 +715,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   try { priorQuarantine = host.priorQuarantine?.(run) ?? [] } catch { /* advisory */ }
   try { seedV9BreakerFromPriorQuarantine(breaker, priorQuarantine, approvedOrigins, (msg, detail) => host.storage.event(run.id, 'host.quarantined', msg, { assignmentId: assignment.id, ...detail })) } catch { /* advisory */ }
   const edgeProtectedOrigins = v9EdgeProtectedOrigins(priorQuarantine, approvedOrigins)
-  const personaLedger = new PersonaObjectLedger({ principals }), wireCatalog = new WireTemplateCatalog()
-  registerRunWireCatalog(run.id, wireCatalog)
-  wireCatalog.onRecord(ex => { personaLedger.hydrateFromWireExemplars([ex], secrets) })
+  const personaLedger = new PersonaObjectLedger({ principals }), wireCatalog = adoptV9RunWorldState({ runId: run.id, storage: host.storage, approvedOrigins, secrets, personaLedger }) // pre-Phase-0 catalog, backfilled from stored Phase-0 exchanges
   hydratePersonaLedgerFromStorage(personaLedger, host.storage, run.id, secrets)
   const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, principalTiers, deadlineMs, breaker, personaLedger, wireCatalog }
   const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress), v9WebSocketTransport = createV9BrokerWebSocketTransport(egress)
@@ -743,7 +747,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   }
 
   const finalizeRun = (result: Option7RunResult | null, failedError?: string): void => {
-    unregisterRunWireCatalog(run.id)
+    releaseV9RunWorldState(run.id, wireCatalog)
     try { disposeClones() } catch { /* ignore */ }
     try { host.personaAuth.stopRunRefreshers(run.id) } catch { /* ignore */ }
     const turns = result?.turnsExecuted ?? 0, hasProgress = metrics.probesSent > 0 || metrics.tokens > 0 || turns > 0
@@ -782,9 +786,9 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     // Late-bound white-box (Trivy + catalog) SCA results: `maybeRunV9Option7Engine` injects them after `runWhiteBoxPipeline`.
     v9SetPrecomputedScaResults: v9CorroboratedVerifier.setPrecomputedScaResults,
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
-    // Read-only `repo_bash` worker session (closed by `maybeRunV9Option7Engine`) + opt-in browser discovery.
-    ...buildV9LiveRepoBashAndBrowserSeam({ backend: host.backend, repoDir: v9RepoDir, runId: run.id, signal: host.signal, allowedOrigins: approvedOrigins, ...(host.browserDiscovery !== undefined ? { browserDiscovery: host.browserDiscovery } : {}),
-      onError: message => { try { host.storage.event(run.id, 'v9.repo_bash.error', message, { assignmentId: assignment.id }) } catch { /* ignore if closed */ } } }),
+    // Read-only `repo_bash` worker pool (closed by `maybeRunV9Option7Engine` AND adopted by the run's fx `RunScope` for LIFO teardown) + opt-in browser discovery.
+    ...buildV9LiveRepoBashAndBrowserSeam({ backend: host.backend, repoDir: v9RepoDir, runId: run.id, signal: host.signal, scope: liveRunScope(run.id, host.signal), allowedOrigins: approvedOrigins, ...(host.browserDiscovery !== undefined ? { browserDiscovery: host.browserDiscovery } : {}),
+      hostBreaker: { breaker, hooks: hostBreakerHooks(egress) }, onError: message => { try { host.storage.event(run.id, 'v9.repo_bash.error', message, { assignmentId: assignment.id }) } catch { /* ignore if closed */ } } }),
     deadlineMs, ...(edgeProtectedOrigins.length > 0 ? { edgeProtectedOrigins } : {}),
     shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact, getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
     // Durable per-turn transcript in the worker's `agent-sessions/<sessionId>.sqlite` (opened/closed by `maybeRunV9Option7Engine`)

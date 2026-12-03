@@ -7,7 +7,7 @@
  * static filename allowlist:
  *   1. Export-signature discovery across `src/server/*.ts`: any module exporting
  *      `assess*`, `verify*Receipt`, `evaluate*Oracle`, `evaluateClaims`,
- *      `evaluateV8OracleFamily`, or `handleProve*` is a kernel root.
+ *      or `evaluateV8OracleFamily` is a kernel root.
  *   2. Explicit confirmation-entry roots: the pure verdict halves of the demoted verification runners —
  *      `kernel/floor/{recipe,engine}-verdicts.ts` (W4-A1 demoted the floor/replay runners to `verify/**`),
  *      the W4-A2 cores `kernel/receipts/{composite-host,script-replay}.ts`, and the W4-A3 core
@@ -16,7 +16,7 @@
  *      A root whose file or symbol disappears FAILS `--check` (no silent drop on moves).
  *   3. Call-graph walk from pure verdict/oracle root functions (`verifyReceipt`,
  *      `evaluateClaims`, `verifyCompositeReceipt`, `evaluateTerminalOracle`,
- *      `evaluateV8OracleFamily`, `handleProve*`, `assess*`) via `ts.TypeChecker`,
+ *      `evaluateV8OracleFamily`, `assess*`) via `ts.TypeChecker`,
  *      following resolved callee symbols across `src/server/*.ts` (stopping at
  *      explicitly declared non-verdict infrastructure boundaries).
  *
@@ -77,7 +77,7 @@ export interface KernelManifestFreshnessResult {
  * and prove-handler functions in `src/server/*.ts`.
  */
 export const KERNEL_EXPORT_RE =
-  /^(?:assess[A-Z][A-Za-z0-9_]*|verify[A-Za-z0-9_]*Receipt|evaluate[A-Za-z0-9_]*Oracle[A-Za-z0-9_]*|evaluateClaims|evaluateV8OracleFamily|handleProve[A-Z][A-Za-z0-9_]*)$/
+  /^(?:assess[A-Z][A-Za-z0-9_]*|verify[A-Za-z0-9_]*Receipt|evaluate[A-Za-z0-9_]*Oracle[A-Za-z0-9_]*|evaluateClaims|evaluateV8OracleFamily)$/
 
 /**
  * Host-side verification orchestration entry points that own live confirmation/retest
@@ -103,8 +103,12 @@ export const CONFIRMATION_ENTRY_ROOTS: ReadonlyArray<{
   { file: 'src/server/kernel/receipts/script-replay.ts', symbols: ['evaluateScriptReplayVerdict', 'findUnhandledServerError5xx'] },
   // W4-A3: the multi-hop CompositeProofReceipt verdict of agent proof scripts; the demoted I/O shell
   // `src/server/verify/script/agent-script-proof.ts::runAgentScriptProof` relays it. (`VerifyRpcServer`,
-  // now `src/server/verify/rpc/verify-rpc.ts`, relays `evaluateClaims` / `handleProve*` kernel verdicts.)
+  // now `src/server/verify/rpc/verify-rpc.ts`, relays `evaluateClaims` / `verifyCompositeReceipt` verdicts.)
   { file: 'src/server/kernel/receipts/composite-script.ts', symbols: ['evaluateCompositeScriptVerdict', 'selectDeepestConfirmedComposite'] },
+  // Pure structural-diff helper invoked by `verify-claims.ts::evaluateStructuralDiffClaim` via registered claim dispatch.
+  { file: 'src/server/kernel/support/structural-diff.ts', symbols: ['structuralDiffNormalized', 'intersectStructuralDeltas'] },
+  // W4-A3 pure boolean-pair minting/parity guard (zero I/O, zero purity violations).
+  { file: 'src/server/kernel/support/boolean-pair.ts', symbols: ['mintHostBooleanPair', 'verifyBooleanArmBaseParity'] },
   // V10-P2: pure host-minted tenancy-canary and intra-tenant RBAC verdict oracles, bound on the `createKernel()`
   // facade (not dispatched through `terminal-oracle-registry.ts`, so the call-graph walk cannot discover them).
   { file: 'src/server/kernel/oracles/tenancy-canary.ts', symbols: ['evaluateTenancyCanary'] },
@@ -122,7 +126,6 @@ const CALL_GRAPH_ROOT_FILES: ReadonlySet<string> = new Set([
   'src/server/terminal-oracle-registry.ts',
   'src/server/v8-oracle-families.ts',
   'src/server/oracle-invariants.ts',
-  'src/server/verify-prove-handlers.ts',
 ])
 
 /**
@@ -130,7 +133,6 @@ const CALL_GRAPH_ROOT_FILES: ReadonlySet<string> = new Set([
  * stops (transport, storage, regex safety, redaction, budgets, custody utilities).
  */
 export const NON_KERNEL_INFRA_BOUNDARY_FILES: ReadonlySet<string> = new Set([
-  'src/server/safe-regex.ts',
   'src/server/boundary/egress/sanitizer.ts',
   'src/server/boundary/egress/gateway.ts',
   'src/server/boundary/custody/derived.ts',
@@ -153,6 +155,12 @@ export const NON_KERNEL_INFRA_BOUNDARY_FILES: ReadonlySet<string> = new Set([
   'src/server/orchestration/exec-exchange.ts',
   'src/server/core/dedup/finding-fingerprint.ts',
   'src/server/response-checks.ts',
+  'src/server/retest-health.ts',
+  'src/server/policy-judge.ts',
+  'src/server/verify-fix-predicate.ts',
+  'src/server/verify-prove-handlers.ts',
+  'src/server/composite-autodag.ts',
+  'src/server/causal-proof-compiler.ts',
 ])
 
 const TEST_FILE_RE = /(?:\.test|\.spec)\.[^./\\]+$/i
@@ -254,6 +262,9 @@ function unwrapCallableDeclaration(decl: ts.Declaration): ts.Node | null {
  */
 export function scanKernelExportFiles(rootDir: string = REPO_ROOT): Map<string, string[]> {
   const absRoot = resolve(rootDir)
+  const moveLedger = loadRepoMoveLedger(absRoot)
+  const isInfraBoundary = (rel: string): boolean =>
+    expandPathAliases(rel, moveLedger).some(alias => NON_KERNEL_INFRA_BOUNDARY_FILES.has(alias))
   const files = listServerFiles(absRoot)
   const program = ts.createProgram(files, {
     target: ts.ScriptTarget.ESNext,
@@ -266,7 +277,7 @@ export function scanKernelExportFiles(rootDir: string = REPO_ROOT): Map<string, 
   const matched = new Map<string, string[]>()
   for (const sf of program.getSourceFiles()) {
     const rel = normalizeRelPath(absRoot, sf.fileName)
-    if (!isServerSource(rel)) continue
+    if (!isServerSource(rel) || isInfraBoundary(rel)) continue
     const exportsMap = extractValueExportNames(sf)
     const hits = [...exportsMap.keys()].filter(name => KERNEL_EXPORT_RE.test(name)).sort()
     if (hits.length > 0) {
@@ -321,6 +332,7 @@ export function generateKernelManifest(rootDir: string = REPO_ROOT): KernelManif
   const visitedDecls = new Set<ts.Node>()
 
   for (const [rel, exportsMap] of [...exportsByRel.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (isInfraBoundary(rel)) continue
     const hits = [...exportsMap.keys()].filter(name => KERNEL_EXPORT_RE.test(name)).sort()
     if (hits.length === 0) continue
     ensureFile(rel)
@@ -346,6 +358,10 @@ export function generateKernelManifest(rootDir: string = REPO_ROOT): KernelManif
     reasonsByFile.get(entry.file)!.add('confirmation_entrypoint')
     for (const symName of presentSymbols) {
       matchedExportsByFile.get(entry.file)!.add(symName)
+      const decl = exportsMap.get(symName)
+      if (decl) {
+        worklist.push({ node: decl, originLabel: `${entry.file}::${symName}` })
+      }
     }
   }
 
@@ -706,6 +722,20 @@ export const VERDICT_TRIPWIRE_ALLOWLIST: readonly VerdictTripwireAllowEntry[] = 
     context: 'verifyScript',
     maxHits: 1,
     justification: 'W4-A3 demoted I/O runner (layer `verify`): runs the isolated script attempts and returns the kernel `evaluateScriptReplayVerdict` (`src/server/kernel/receipts/script-replay.ts`) result verbatim; relay, never a producer.',
+  },
+  {
+    file: 'src/server/retest-health.ts',
+    rule: 'kernel-export-name',
+    context: 'assessRetestHealth',
+    maxHits: 1,
+    justification: 'Cut C2 ejected advisor: classifies patch-retest drift vs fix from already-computed kernel results; zero confirmation verdicts, zero kernel callers.',
+  },
+  {
+    file: 'src/server/retest-health.ts',
+    rule: 'kernel-export-name',
+    context: 'assessDeclarativeRetestHealth',
+    maxHits: 1,
+    justification: 'Cut C2 ejected advisor: classifies declarative patch-retest drift vs fix from already-computed replay results; zero confirmation verdicts, zero kernel callers.',
   },
 ])
 

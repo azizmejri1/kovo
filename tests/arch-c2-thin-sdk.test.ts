@@ -39,7 +39,7 @@ const SDK_DIR = join(REPO_ROOT, 'worker', 'kovo_verify')
 const ALICE = 'alice-thin-sdk-secret-1'
 const BOB = 'bob-thin-sdk-secret-2'
 
-const state = { balance: 100, hardened: false, slot: 0 }
+const state = { balance: 100, hardened: false, wallet: 100, inFlight: 0, seq: 0 }
 
 function json(res: ServerResponse, status: number, value: unknown): void {
   const body = JSON.stringify(value)
@@ -74,10 +74,23 @@ const fixture = createServer(async (req, res) => {
       ? `<html><body data-request-id="${nonce}"><h1>Welcome administrator</h1><table id="panel"><tr><td>ledger</td></tr></table></body></html>`
       : `<html><body data-request-id="${nonce}"><p>Access denied</p></body></html>`)
   }
-  if (url.pathname === '/race/redeem') {
+  // Race fixture (conserved-balance contract): prove.race needs a host-executed `readRoute` for the
+  // baseline/post/serial conservation check, and a mutating (non-GET) burst.
+  if (url.pathname === '/race/wallet' && req.method === 'GET') return json(res, 200, { balance: state.wallet })
+  if (url.pathname === '/race/redeem' && req.method === 'POST') {
+    const parsed = JSON.parse(await readBody(req) || '{}') as { amount?: number }
+    const amount = typeof parsed.amount === 'number' ? parsed.amount : 10
+    // Hardened: an idempotent redeem — identical bodies and statuses must not look like a race.
     if (state.hardened) return json(res, 200, { ok: true })
-    state.slot += 1
-    return json(res, 200, { ok: true, slot: state.slot })
+    state.inFlight += 1
+    const snapshot = state.wallet
+    const concurrent = state.inFlight >= 2
+    await new Promise(resolve => setTimeout(resolve, 25))
+    state.inFlight -= 1
+    state.seq += 1
+    // Vulnerable: concurrent writers overwrite from a stale snapshot (lost update / under-debit).
+    state.wallet = concurrent ? snapshot - amount : state.wallet - amount
+    return json(res, 200, { ok: true, tx: `tx-${state.seq}`, debited: amount, remaining: state.wallet })
   }
   return json(res, 404, { error: 'not found' })
 })
@@ -127,7 +140,9 @@ const factory = () => createLocalAttemptFactory({
 function reset(): void {
   state.balance = 100
   state.hardened = false
-  state.slot = 0
+  state.wallet = 100
+  state.inFlight = 0
+  state.seq = 0
 }
 
 const describeVerdict = (v: Awaited<ReturnType<typeof verifyScript>>) =>
@@ -201,11 +216,12 @@ test('every prove_* helper verdict matches the host transcript oracle on vulnera
       assert.equal(diff.ok, !hardened, diff.missingEvidence.join(','))
       agree(diff.ok, diff.claim as unknown as VerifyClaim)
 
-      state.slot = 0
-      const race = await ctx.prove_race_burst({ requests: ['/race/redeem', '/race/redeem'] })
+      state.wallet = 100
+      const redeem = { path: '/race/redeem', method: 'POST', body: { amount: 10 }, as: 'alice' }
+      const race = await ctx.prove_race_burst({ requests: [redeem, redeem, redeem], readRoute: '/race/wallet', balanceField: 'balance', unitDebit: 10 })
       assert.equal(race.mode, 'http1-fallback')
       assert.equal(race.ok, !hardened, race.missingEvidence.join(','))
-      if (hardened) assert.ok(race.missingEvidence.includes('duplicate_effect'))
+      if (hardened) assert.ok(race.missingEvidence.includes('duplicate_effect'), race.missingEvidence.join(','))
       agree(race.ok, race.claim as unknown as VerifyClaim)
     }
 
@@ -284,7 +300,8 @@ return ctx.result({ title: 'Admin view boolean differential' })
     {
       name: 'race.ts',
       code: `
-const proof = await ctx.prove_race_burst({ requests: [{ path: '/race/redeem', method: 'GET', as: 'alice' }, { path: '/race/redeem', method: 'GET', as: 'alice' }] })
+const redeem = { path: '/race/redeem', method: 'POST', body: { amount: 10 }, as: 'alice' }
+const proof = await ctx.prove_race_burst({ requests: [redeem, redeem, redeem], readRoute: '/race/wallet', balanceField: 'balance', unitDebit: 10 })
 if (!proof.ok) throw new Error(proof.missingEvidence.join(','))
 return ctx.result({ title: 'Concurrent duplicate redemption burst' })
 `,

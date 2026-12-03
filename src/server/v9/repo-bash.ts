@@ -21,6 +21,8 @@ import { listMountedRepos, projectReposDir } from '../remediation/github-connect
 import { LinuxWorkerBackend, type WorkerBackend, type WorkerSession } from '../runtime/sandbox/worker-backend.ts'
 import { REPO_BASH_POOL_HARD_CEILINGS, resolveRepoBashPoolSize } from '../run-safety-budgets.ts'
 import type { Store } from '../store.ts'
+import { createBreakerBrowserOriginGuard, registerRunBrowserOriginGuard, type BrowserOriginGuard } from './browser-proxy-bridge.ts'
+import type { HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { Option7BrowserLaunch } from './option7-coordinator.ts'
 
 export const REPO_BASH_TOOL_NAME = 'repo_bash'
@@ -327,8 +329,13 @@ export function resolveV9RepoDir(storage: Store, projectId: string): string | nu
 
 const isTruthyFlag = (raw: string | undefined): boolean => raw === '1' || raw?.trim().toLowerCase() === 'true'
 
-/** Browser discovery launch for the Option 7 seam: `null` unless explicitly enabled and at least one http(s) origin is approved. */
-export function buildLiveOption7BrowserLaunch(input: { readonly enabled: boolean; readonly allowedOrigins: readonly string[] }): Option7BrowserLaunch | null {
+/**
+ * Browser discovery launch for the Option 7 seam: `null` unless explicitly enabled and at least one http(s) origin is approved.
+ * With the run's `originGuard`, origins already quarantined (e.g. Phase-0 timeout-proven dead hosts) never get an entry URL.
+ */
+export function buildLiveOption7BrowserLaunch(input: {
+  readonly enabled: boolean; readonly allowedOrigins: readonly string[]; readonly originGuard?: BrowserOriginGuard
+}): Option7BrowserLaunch | null {
   if (!input.enabled) return null
   const origins: string[] = []
   for (const raw of input.allowedOrigins) {
@@ -337,8 +344,9 @@ export function buildLiveOption7BrowserLaunch(input: { readonly enabled: boolean
       if ((url.protocol === 'http:' || url.protocol === 'https:') && !origins.includes(url.origin)) origins.push(url.origin)
     } catch { /* non-URL scope entries are not browsable */ }
   }
-  if (origins.length === 0) return null
-  return { allowedOrigins: origins, entryUrls: origins.slice(0, MAX_BROWSER_ENTRY_URLS).map(o => `${o}/`) }
+  const browsable = origins.filter(o => !input.originGuard?.isQuarantined(o))
+  if (browsable.length === 0) return null
+  return { allowedOrigins: origins, entryUrls: browsable.slice(0, MAX_BROWSER_ENTRY_URLS).map(o => `${o}/`) }
 }
 
 /**
@@ -350,9 +358,16 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
   /** Run scope that adopts the `repo_bash` pool for LIFO teardown (in addition to the returned `closeRepoBash`). */
   readonly scope?: RunScope
   readonly browserDiscovery?: boolean; readonly allowedOrigins: readonly string[]; readonly onError?: (message: string) => void
+  /** The run's HTTP `HostTimeoutBreaker` (+ its `host.quarantined` hooks): browser navigations share its quarantine + hang budget. */
+  readonly hostBreaker?: { readonly breaker: HostTimeoutBreaker; readonly hooks: Parameters<typeof sendThroughHostBreaker>[2] }
   readonly env?: NodeJS.ProcessEnv
 }): { repoBash?: RepoBashExecutor; closeRepoBash?: () => Promise<void>; browser?: Option7BrowserLaunch } {
-  const browser = buildLiveOption7BrowserLaunch({ enabled: input.browserDiscovery ?? isTruthyFlag((input.env ?? process.env)[V9_BROWSER_DISCOVERY_ENV]), allowedOrigins: input.allowedOrigins })
+  const originGuard = input.hostBreaker ? createBreakerBrowserOriginGuard(input.hostBreaker.breaker, input.hostBreaker.hooks) : undefined
+  const browser = buildLiveOption7BrowserLaunch({
+    enabled: input.browserDiscovery ?? isTruthyFlag((input.env ?? process.env)[V9_BROWSER_DISCOVERY_ENV]), allowedOrigins: input.allowedOrigins,
+    ...(originGuard ? { originGuard } : {}),
+  })
+  if (browser && originGuard) registerRunBrowserOriginGuard(input.runId, originGuard)
   const out: { repoBash?: RepoBashExecutor; closeRepoBash?: () => Promise<void>; browser?: Option7BrowserLaunch } = browser ? { browser } : {}
   if (!input.repoDir || !input.backend || !isRepoBashSupportedBackend(input.backend)) return out
   const handle = createWorkerRepoBashHandle({

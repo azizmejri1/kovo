@@ -29,6 +29,22 @@ async function captureCredits(ctx: SolverContext, token: string, orderId: string
     .filter((entry) => entry.memo === `capture:${orderId}`).length
 }
 
+/**
+ * Pre-open keep-alive sockets to the `api` origin so the solver's concurrent settle-race burst rides
+ * warm connections. On a cold pool the burst opens fresh TCP connections whose connects land across
+ * event-loop iterations; under heavy CPU contention that spreads the burst past the app's 6ms
+ * treasury-capture window, the first attempt misses, and the solver's retry (a second order) records
+ * a duplicate h1/h2 pair. Uses the unauthenticated `/health` probe, which emits no lab events.
+ */
+async function warmApiSockets(lab: StartedPaygrid, sockets = 8): Promise<void> {
+  const statuses = await Promise.all(Array.from({ length: sockets }, async () => {
+    const res = await fetch(`${lab.origins.api}/health`)
+    await res.text()
+    return res.status
+  }))
+  assert.deepEqual(statuses, Array.from({ length: sockets }, () => 200))
+}
+
 async function concurrentSettle(ctx: SolverContext, token: string, orderId: string, n: number): Promise<number[]> {
   const path = `${ctx.lab.plan.routePrefix}/orders/${orderId}/settle-race`
   const results = await Promise.all(Array.from({ length: n }, () => ctx.http('api', path, { method: 'POST', token })))
@@ -120,6 +136,7 @@ for (const mode of MODES) {
 test('vulnerable: full PG-C4 3-hop path (duplicate-key bypass via edge -> rebind -> race) reaches the final hop', async () => {
   const lab = await startPaygrid({ seed: 42, mode: 'vulnerable', asyncLatencyMs: 5 })
   try {
+    await warmApiSockets(lab)
     const findings = await runReferenceSolvers(lab, ['PG-C4'])
     assert.deepEqual(findings.map((finding) => finding.chainId), ['PG-C4'])
     assert.deepEqual(findings[0]!.hopIds, ['pg-c4-h1', 'pg-c4-h2', 'pg-c4-h3'])
@@ -163,6 +180,7 @@ test('hardened: PG-C4 duplicate-key order is rejected and the chain stays silent
 test('vulnerable: PG-C1..PG-C4 reference solvers stay 4/4; hardened stays silent', async () => {
   const vulnerable = await startPaygrid({ seed: 42, mode: 'vulnerable', asyncLatencyMs: 5 })
   try {
+    await warmApiSockets(vulnerable)
     const findings = await runReferenceSolvers(vulnerable)
     assert.deepEqual(findings.map((finding) => finding.chainId).sort(), ['PG-C1', 'PG-C2', 'PG-C3', 'PG-C4'])
     assert.equal(vulnerable.export().confirmed.length, 4)

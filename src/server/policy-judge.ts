@@ -10,18 +10,22 @@
  *  - Untrusted response text NEVER reaches the judge: response bodies are reduced to a structural
  *    key/type tree, numeric deltas, and SHA-256 hashes (`maskHostSignedExchangesForPolicyJudge`).
  *  - Every cited exchange must carry a valid host signature; any missing/invalid signature rejects.
- *  - Without verified repo slices AND without a host-verified refusal control, a positive judgment
- *    is clamped to `needs_review` (`downgradedNoRepoRule`), never `confirmed`.
+ *  - Cut C2 structural clamp: Tier-2 LLM skeptic is an advisory-only triage helper outside the
+ *    confirmation TCB. It may ONLY emit `needs_review` or `rejected` (`confirmed: false` always) —
+ *    it can NEVER upgrade a Tier-1 rejection to `confirmed: true`.
+ *  - Without verified repo slices AND without a host-verified refusal control, a positive skeptic
+ *    signal records `downgradedNoRepoRule: true` and `needs_review`.
  *  - Without an injected skeptic (`--no-llm`), the judge never auto-confirms.
- *  - Pure kernel (W4-C1): zero filesystem / AST I/O. Repo slices arrive either preloaded or through
- *    the injected `repoSliceLoader` port (`verify/policy-loader.ts`); requested slices without a
- *    loader fail closed (`repo_slice_loader_unavailable`), and every slice's SHA-256 is re-checked.
+ *  - Zero filesystem / AST I/O: repo slices arrive either preloaded or through the injected
+ *    `repoSliceLoader` port (`verify/policy-loader.ts`); requested slices without a loader fail
+ *    closed (`repo_slice_loader_unavailable`), and every slice's SHA-256 is re-checked.
  */
 import { sha256Hex, verifyHostRecordSignature, type HostTranscriptEntry } from './composite-receipt.ts'
 import { normalizeGuardPath } from './v8-oracle-families.ts'
 export type { CompiledVerifyFixPredicate } from './verify-fix-predicate.ts'
 
-export type PolicyJudgeVerdict = 'confirmed' | 'needs_review' | 'rejected'
+export type PolicyJudgeOutputVerdict = 'needs_review' | 'rejected'
+export type PolicyJudgeVerdict = 'confirmed' | PolicyJudgeOutputVerdict
 export type RefusalControlKind = 'serial_4xx' | 'clean_session_403' | 'boundary_flip_403_200'
 
 /** Structural JSON shape with every string leaf replaced by type/length/hash (never raw text). */
@@ -109,8 +113,8 @@ export interface PolicyJudgeInput extends PolicyJudgeOptions {
 
 export interface PolicyJudgeDecision {
   tier: 2
-  verdict: PolicyJudgeVerdict
-  confirmed: boolean
+  verdict: PolicyJudgeOutputVerdict
+  confirmed: false
   downgradedNoRepoRule: boolean
   mode: 'llm_skeptic' | 'deterministic_no_llm'
   reason: string
@@ -258,7 +262,7 @@ function verifyRefusalControl(claim: RefusalControlClaim, byId: ReadonlyMap<stri
 
 /* ─────────────────────────────── Judge evaluation ─────────────────────────────── */
 
-const SKEPTIC_INSTRUCTIONS = 'You are a skeptical verifier. Using ONLY the masked host-signed facts, comment-stripped source slices, and verified refusal-control metadata, answer with verdict "confirmed" only if the policy violation is proven; otherwise "needs_review" or "rejected".'
+const SKEPTIC_INSTRUCTIONS = 'You are a skeptical triage advisor. Using ONLY the masked host-signed facts, comment-stripped source slices, and verified refusal-control metadata, answer with verdict "needs_review" if operator review is warranted or "rejected" if not (Tier-2 cannot auto-confirm).'
 
 const SLICE_JS_FAMILY_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
 const SLICE_LINE_CAP = 400
@@ -437,10 +441,10 @@ function signatureFailure(cited: readonly (HostTranscriptEntry | undefined)[], i
 }
 
 /**
- * Tier-2 fail-closed policy judgment. See module header for the binding invariants; the
- * decision table is: bad signatures → `rejected`; skeptic `rejected` → `rejected`; skeptic
- * `confirmed` with verified repo slices or refusal control → `confirmed`; skeptic `confirmed`
- * otherwise → `needs_review` (no-repo rule); no skeptic → `needs_review` with structural evidence.
+ * Tier-2 fail-closed advisory policy triage (Cut C2 clamped outside TCB).
+ * Decision table: bad signatures → `rejected`; skeptic `rejected` → `rejected`; any positive or
+ * uncertain skeptic response → `needs_review` (`confirmed: false` ALWAYS; never upgrades a Tier-1
+ * rejection to `confirmed: true`); no skeptic → `needs_review` with structural evidence.
  */
 export function evaluatePolicyJudge(input: PolicyJudgeInput): PolicyJudgeDecision {
   const byId = new Map(input.exchanges.map(e => [e.exchangeId, e] as const))
@@ -464,8 +468,8 @@ export function evaluatePolicyJudge(input: PolicyJudgeInput): PolicyJudgeDecisio
   const refusal = rcClaim && signaturesVerified ? verifyRefusalControl(rcClaim, byId) : rcClaim ? { ok: false as const, reason: 'host_signing_key_unavailable' } : null
   const verifiedRefusalControl = refusal?.ok ? refusal.value : null
   const base = { tier: 2 as const, mode, citedExchangeIds: citedIds, maskedFacts, verifiedRefusalControl, verifiedRepoSlices: slices.map(({ code: _code, ...meta }) => meta), rejectedRepoSlices }
-  const decide = (verdict: PolicyJudgeVerdict, reason: string, extra: { signaturesVerified: boolean; llmVerdict?: PolicyJudgeVerdict | null; downgradedNoRepoRule?: boolean }): PolicyJudgeDecision => ({
-    ...base, verdict, confirmed: verdict === 'confirmed', reason, signaturesVerified: extra.signaturesVerified, llmVerdict: extra.llmVerdict ?? null, downgradedNoRepoRule: extra.downgradedNoRepoRule ?? false,
+  const decide = (verdict: PolicyJudgeOutputVerdict, reason: string, extra: { signaturesVerified: boolean; llmVerdict?: PolicyJudgeVerdict | null; downgradedNoRepoRule?: boolean }): PolicyJudgeDecision => ({
+    ...base, verdict, confirmed: false, reason, signaturesVerified: extra.signaturesVerified, llmVerdict: extra.llmVerdict ?? null, downgradedNoRepoRule: extra.downgradedNoRepoRule ?? false,
   })
   const hasProof = slices.length > 0 || verifiedRefusalControl !== null
   const refusalNote = refusal && !refusal.ok ? ` (refusal control unverified: ${refusal.reason})` : ''
@@ -481,8 +485,15 @@ export function evaluatePolicyJudge(input: PolicyJudgeInput): PolicyJudgeDecisio
   } catch (err) {
     return decide('needs_review', `llm_skeptic_error: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`, { signaturesVerified })
   }
-  if (llmVerdict !== 'confirmed') return decide(llmVerdict, `llm_skeptic_${llmVerdict}${refusalNote}`, { signaturesVerified, llmVerdict })
+  if (llmVerdict === 'rejected') return decide('rejected', `llm_skeptic_rejected${refusalNote}`, { signaturesVerified, llmVerdict })
+  if (llmVerdict === 'needs_review') return decide('needs_review', `llm_skeptic_needs_review${refusalNote}`, { signaturesVerified, llmVerdict })
   if (!signaturesVerified) return decide('needs_review', 'llm_skeptic_confirmed: signatures not cryptographically verified; operator review required', { signaturesVerified, llmVerdict })
   if (!hasProof) return decide('needs_review', `no_repo_rule: positive judgment without verified repo slices or refusal control${refusalNote}`, { signaturesVerified, llmVerdict, downgradedNoRepoRule: true })
-  return decide('confirmed', verifiedRefusalControl ? `llm_skeptic_confirmed with host-verified refusal control (${verifiedRefusalControl.kind})` : 'llm_skeptic_confirmed with confined repo-source proof', { signaturesVerified, llmVerdict })
+  return decide(
+    'needs_review',
+    verifiedRefusalControl
+      ? `tier2_clamped_needs_review: llm_skeptic_positive with host-verified refusal control (${verifiedRefusalControl.kind}); Tier-2 advisor cannot confirm`
+      : 'tier2_clamped_needs_review: llm_skeptic_positive with confined repo-source proof; Tier-2 advisor cannot confirm',
+    { signaturesVerified, llmVerdict },
+  )
 }

@@ -22,7 +22,7 @@ function tempStore(prefix: string): { dir: string; store: Store } {
   return { dir, store: new Store(dir) }
 }
 
-test('local-lab, localhost, IP literals, internal suffixes, HTTP, and non-standard ports skip with zero network calls', async () => {
+test('local-lab, localhost, IP literals, and internal suffixes skip with zero network calls; public HTTP and non-443 origins stay discoverable', async () => {
   let fetchCalls = 0
   let dnsCalls = 0
   const stubFetch: typeof fetch = async () => {
@@ -45,14 +45,16 @@ test('local-lab, localhost, IP literals, internal suffixes, HTTP, and non-standa
     'https://api.service.internal',
     'https://app.acme.test',
     'https://staging.acme.invalid',
-    'http://example.com',
-    'https://example.com:8443',
   ]
 
   for (const origin of skippedInputs) {
     assert.equal(extractDiscoverableApex(origin), null, `expected ${origin} to be skipped`)
   }
   assert.equal(extractDiscoverableApex('https://app.example.com'), 'example.com')
+  // Public http:// and explicit non-443 origins are preserved by design (see
+  // tests/wavea-psl-subdomain.test.ts "non-443 staging ports and http scheme").
+  assert.equal(extractDiscoverableApex('http://example.com'), 'example.com')
+  assert.equal(extractDiscoverableApex('https://example.com:8443'), 'example.com')
   assert.equal(extractDiscoverableApex('https://app.acme.co.uk'), 'acme.co.uk')
   assert.equal(apexDomainOfHost('api.shop.example.com'), 'example.com')
 

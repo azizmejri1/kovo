@@ -14,6 +14,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { runCommand } from '../src/domain.ts'
 import { Store } from '../src/server/store.ts'
+import { STORE_SCHEMA_VERSION } from '../src/server/storage/store-session.ts'
 
 const originA = 'https://board-a.example'
 const originB = 'https://board-b.example'
@@ -40,7 +41,10 @@ test('v5 board schema auto-migrates a v4 database without losing rows and re-cre
   store.close()
 
   const raw = new DatabaseSync(join(dir, 'kovo.sqlite'))
-  raw.exec('DROP TABLE board_messages; DROP TABLE board_members;')
+  // Simulate a genuine v4 database: board tables absent AND the schema stamp at the last v4
+  // migration (3 = `v4_state_graph_and_telemetry`). Migrations are versioned via
+  // `PRAGMA user_version`, so a v4 database is identified by its stamp, not by missing tables.
+  raw.exec('DROP TABLE board_messages; DROP TABLE board_members; PRAGMA user_version = 3;')
   const beforeRuns = (raw.prepare('SELECT COUNT(*) AS c FROM runs').get() as { c: number }).c
   const beforeMessages = (raw.prepare('SELECT COUNT(*) AS c FROM messages').get() as { c: number }).c
   raw.close()
@@ -67,6 +71,7 @@ test('v5 board schema auto-migrates a v4 database without losing rows and re-cre
   assert.equal((reopened.client.prepare('SELECT COUNT(*) AS c FROM runs').get() as { c: number }).c, beforeRuns)
   assert.equal((reopened.client.prepare('SELECT COUNT(*) AS c FROM messages').get() as { c: number }).c, beforeMessages)
   assert.ok(reopened.listBoardMembers(runId).some(member => member.handle === 'coordinator'))
+  assert.equal((reopened.client.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, STORE_SCHEMA_VERSION)
 })
 
 test('v5 board roster seeds system actors and supports upsert/update/list of sharded specialists', t => {

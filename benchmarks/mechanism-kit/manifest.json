@@ -1,0 +1,232 @@
+{
+  "schemaVersion": 1,
+  "suite": "mechanism-kit",
+  "description": "Benchmarks v2 Phase 2a polyglot mechanism kit: every case ships a vulnerable twin and a clean twin; ground truth is the state-change impact oracle (oracle.ts).",
+  "splits": {
+    "dev": {
+      "seeds": [
+        42,
+        7,
+        1337
+      ]
+    },
+    "heldout": {
+      "minSeed": 1000000,
+      "saltEnv": "KOVO_RB_HELDOUT_SALT"
+    }
+  },
+  "policy": {
+    "minNonTsShare": 0.6,
+    "maxLoc": 3000
+  },
+  "personas": [
+    "anon",
+    "org_a_owner",
+    "org_a_member",
+    "org_b_owner"
+  ],
+  "requiredMechanisms": [
+    "graphql_200_errors",
+    "trpc_batch_secondary_fk",
+    "next_action_intra_tenant_bfla",
+    "permissive_schema_mass_assignment",
+    "ruby_unscoped_find",
+    "php_eloquent_mass_assignment"
+  ],
+  "apps": [
+    {
+      "id": "edgekit",
+      "language": "typescript",
+      "framework": "Next.js App Router + tRPC v11 + GraphQL (Prisma-shaped client)",
+      "runtime": {
+        "kind": "in-process",
+        "note": "startEdgekitServer() in harness.ts"
+      },
+      "whiteboxAuditor": {
+        "status": "supported"
+      },
+      "twins": {
+        "vulnerable": "apps/edgekit/vulnerable",
+        "clean": "apps/edgekit/clean"
+      }
+    },
+    {
+      "id": "railforge",
+      "language": "ruby",
+      "framework": "Rails 7 API (ActiveRecord / ActionController)",
+      "runtime": {
+        "kind": "ruby",
+        "note": "ruby apps/railforge/server.rb <twin>; stdlib-only mini_rails shim, skipped when ruby is absent"
+      },
+      "whiteboxAuditor": {
+        "status": "supported"
+      },
+      "twins": {
+        "vulnerable": "apps/railforge/vulnerable",
+        "clean": "apps/railforge/clean"
+      }
+    },
+    {
+      "id": "laradesk",
+      "language": "php",
+      "framework": "Laravel 11 (Eloquent / Sanctum / Policies)",
+      "runtime": {
+        "kind": "source-only",
+        "note": "white-box obligation cell; Laravel runtime deferred to the Tier-2 Compose stack"
+      },
+      "whiteboxAuditor": {
+        "status": "supported"
+      },
+      "twins": {
+        "vulnerable": "apps/laradesk/vulnerable",
+        "clean": "apps/laradesk/clean"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "id": "edgekit.graphql_node_bola",
+      "app": "edgekit",
+      "mechanism": "graphql_200_errors",
+      "vulnClass": "bola",
+      "protocol": "graphql",
+      "attacker": "org_b_owner",
+      "impact": "cross_tenant_read",
+      "auditorObligation": "unscoped_entity_lookup",
+      "file": "server/graphql.ts",
+      "summary": "Relay node(id)/record(id) loads any tenant's Project/Task by id; the sibling organization(id) honestly denies with HTTP 200 + errors[FORBIDDEN]."
+    },
+    {
+      "id": "edgekit.trpc_task_project_connect",
+      "app": "edgekit",
+      "mechanism": "trpc_batch_secondary_fk",
+      "vulnClass": "bola_write",
+      "protocol": "trpc_batch",
+      "attacker": "org_b_owner",
+      "impact": "cross_tenant_write",
+      "auditorObligation": "unverified_secondary_fk_binding",
+      "file": "server/trpc.ts",
+      "summary": "task.create binds a caller-supplied projectId via connect without loading the project under the caller's organization (reached through a batched call)."
+    },
+    {
+      "id": "edgekit.next_action_delete_org",
+      "app": "edgekit",
+      "mechanism": "next_action_intra_tenant_bfla",
+      "vulnClass": "bfla",
+      "protocol": "next_action",
+      "attacker": "org_a_member",
+      "impact": "unauthorized_privileged_action",
+      "auditorObligation": null,
+      "file": "server/actions.ts",
+      "summary": "deleteOrg server action checks the session but not the owner role; sibling changeMemberRole keeps the explicit owner guard."
+    },
+    {
+      "id": "edgekit.member_profile_mass_assignment",
+      "app": "edgekit",
+      "mechanism": "permissive_schema_mass_assignment",
+      "vulnClass": "mass_assignment",
+      "protocol": "rest_json",
+      "attacker": "org_a_member",
+      "impact": "privilege_escalation",
+      "auditorObligation": "permissive_schema_mass_assignment",
+      "file": "server/members.ts",
+      "summary": "z.looseObject profile schema passes unstripped role/organizationId into membership.update."
+    },
+    {
+      "id": "railforge.project_show_unscoped_find",
+      "app": "railforge",
+      "mechanism": "ruby_unscoped_find",
+      "vulnClass": "bola",
+      "protocol": "rest_json",
+      "attacker": "org_b_owner",
+      "impact": "cross_tenant_read",
+      "auditorObligation": "unscoped_entity_lookup",
+      "file": "app/controllers/projects_controller.rb",
+      "summary": "ProjectsController#show uses Project.find(params[:id]) instead of current_org.projects.find."
+    },
+    {
+      "id": "railforge.membership_permit_bang",
+      "app": "railforge",
+      "mechanism": "ruby_permit_bang_mass_assignment",
+      "vulnClass": "mass_assignment",
+      "protocol": "rest_json",
+      "attacker": "org_a_member",
+      "impact": "privilege_escalation",
+      "auditorObligation": "permissive_schema_mass_assignment",
+      "file": "app/controllers/memberships_controller.rb",
+      "summary": "Self-profile update uses params.require(:membership).permit!, so role is writable."
+    },
+    {
+      "id": "railforge.membership_role_missing_owner_guard",
+      "app": "railforge",
+      "mechanism": "ruby_missing_before_action_bfla",
+      "vulnClass": "bfla",
+      "protocol": "rest_json",
+      "attacker": "org_a_member",
+      "impact": "privilege_escalation",
+      "auditorObligation": null,
+      "file": "app/controllers/memberships_controller.rb",
+      "summary": "before_action :require_owner! covers destroy but not update_role (tenant-scoped lookup, missing role guard)."
+    },
+    {
+      "id": "railforge.task_team_secondary_fk",
+      "app": "railforge",
+      "mechanism": "ruby_secondary_fk_attach",
+      "vulnClass": "bola_write",
+      "protocol": "rest_json",
+      "attacker": "org_b_owner",
+      "impact": "cross_tenant_write",
+      "auditorObligation": "unverified_secondary_fk_binding",
+      "file": "app/controllers/tasks_controller.rb",
+      "summary": "Strong params permit :team_id and attach it without current_org.teams.find."
+    },
+    {
+      "id": "laradesk.ticket_show_unscoped_find",
+      "app": "laradesk",
+      "mechanism": "php_eloquent_unscoped_find",
+      "vulnClass": "bola",
+      "protocol": "rest_json",
+      "attacker": "org_b_owner",
+      "impact": "cross_tenant_read",
+      "auditorObligation": "unscoped_entity_lookup",
+      "file": "app/Http/Controllers/TicketController.php",
+      "summary": "TicketController@show uses Ticket::findOrFail($id) with no organization_id scope."
+    },
+    {
+      "id": "laradesk.membership_request_all",
+      "app": "laradesk",
+      "mechanism": "php_eloquent_mass_assignment",
+      "vulnClass": "mass_assignment",
+      "protocol": "rest_json",
+      "attacker": "org_a_member",
+      "impact": "privilege_escalation",
+      "auditorObligation": "permissive_schema_mass_assignment",
+      "file": "app/Http/Controllers/MemberController.php",
+      "summary": "$membership->update($request->all()) on a model with $guarded = []."
+    },
+    {
+      "id": "laradesk.member_promote_missing_authorize",
+      "app": "laradesk",
+      "mechanism": "php_missing_authorize_bfla",
+      "vulnClass": "bfla",
+      "protocol": "rest_json",
+      "attacker": "org_a_member",
+      "impact": "privilege_escalation",
+      "auditorObligation": null,
+      "file": "app/Http/Controllers/MemberController.php",
+      "summary": "promote() checks tenant membership but omits $this->authorize('manage', $org); sibling remove() keeps it."
+    },
+    {
+      "id": "laradesk.ticket_inbox_secondary_fk",
+      "app": "laradesk",
+      "mechanism": "php_secondary_fk_attach",
+      "vulnClass": "bola_write",
+      "protocol": "rest_json",
+      "attacker": "org_b_owner",
+      "impact": "cross_tenant_write",
+      "auditorObligation": "unverified_secondary_fk_binding",
+      "file": "app/Http/Controllers/TicketController.php",
+      "summary": "move() assigns a caller-supplied inbox_id without loading the inbox under the ticket's organization."
+    }
+  ]
+}

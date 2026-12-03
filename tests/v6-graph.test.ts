@@ -456,9 +456,12 @@ describe('github connector: preserved history and diff mining', () => {
     git(source, ['commit', '-m', 'harden user route authorization'])
     execFileSync('git', ['clone', '--bare', source, bare], { stdio: 'ignore' })
 
+    // The default clone is now shallow (DEFAULT_CLONE_DEPTH = 1); history mining opts into the
+    // bounded 100-commit ceiling explicitly via `historyDepth`.
     const repos = await cloneGithubRepos(['acme/app'], join(work, 'data'), AbortSignal.timeout(30_000), {
       patPath: pat,
       gitBaseUrl: `file://${origin}`,
+      historyDepth: 100,
     })
     assert.equal(repos.length, 1)
     const repo = repos[0]
@@ -486,6 +489,7 @@ describe('github connector: preserved history and diff mining', () => {
     })
     assert.equal(existsSync(join(work, 'data-stripped', 'acme', 'app', '.git')), false)
     assert.equal(stripped[0].gitHistory?.metadataPreserved, false)
+    assert.equal(stripped[0].gitHistory?.depth, 1, 'default clone stays shallow')
     assert.ok((stripped[0].gitHistory?.commitDiffs.length ?? 0) > 0, 'diffs survive optional metadata cleanup')
   })
 })

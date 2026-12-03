@@ -34,6 +34,7 @@ import { RequestBroker, type Grant } from '../src/server/boundary/transport/brok
 import { Execution, FrontierWaveController, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from '../src/server/execution.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { extractStoreCompositeReceipts } from '../src/server/receipt-export.ts'
+import type { ExecVerifier } from '../src/server/verify/inline/exec-verify.ts'
 import { evidence, findings, replaySpecs } from '../src/server/storage/schema.ts'
 import { InvariantError, Store } from '../src/server/store.ts'
 import {
@@ -56,6 +57,8 @@ process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 const execFileAsync = promisify(execFile)
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const RAW_SIGNING_SALT = 's_v8_exec_wire_secret_salt_7a6b5c4d3e2f'
+/** A rotated-out signing salt the target no longer accepts (drives the tampered-signature control arm). */
+const RETIRED_SIGNING_SALT = 's_v8_exec_wire_retired_salt_1f2e3d4c5b6a'
 
 function makeStore(t: { after: (fn: () => void) => void }): { storage: Store; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-v8-exec-wire-'))
@@ -157,8 +160,22 @@ async function startMultiHopTarget(): Promise<{ origin: string; close: () => Pro
       res.end(JSON.stringify({
         service: 'ledger-edge',
         signing_salt: RAW_SIGNING_SALT,
+        retired_signing_salt: RETIRED_SIGNING_SALT,
         banner: `raw-salt=${RAW_SIGNING_SALT}`,
       }))
+      return
+    }
+
+    // member_b's own-tenant (beta) ledger: accepts an HS256 JWT signed with RAW_SIGNING_SALT for sub=member_b.
+    if (url.pathname === '/api/ledger/beta' && req.method === 'GET') {
+      const claims = verifyHs256Jwt(auth, RAW_SIGNING_SALT)
+      if (claims && claims.sub === 'member_b') {
+        res.statusCode = 200
+        res.end(JSON.stringify({ tenant: 'beta', entries: 2 }))
+        return
+      }
+      res.statusCode = 403
+      res.end(JSON.stringify({ error: 'forbidden' }))
       return
     }
 
@@ -217,6 +234,14 @@ async function startMultiHopTarget(): Promise<{ origin: string; close: () => Pro
       await new Promise<void>(resolveClose => server.close(() => resolveClose()))
     },
   }
+}
+
+/**
+ * `persistAgentScriptProof` moved off `Execution` into the extracted `ExecVerifier` service module
+ * (src/server/verify/inline/exec-verify.ts), which shares Execution's run-scoped capability vault.
+ */
+function execVerifierOf(execution: Execution): ExecVerifier {
+  return (execution as unknown as { verifier: ExecVerifier }).verifier
 }
 
 type RpcClient = (op: string, args: Record<string, unknown>) => Promise<{ ok: boolean; result?: unknown; error?: string }>
@@ -347,9 +372,7 @@ test('1. Run-scoped DerivedCapabilityVault persists sealed handles across two Ve
 
   // Intermediate capabilities MUST NEVER be promoted to standalone findings.
   assert.throws(
-    () => (execution as unknown as {
-      persistAgentScriptProof: (arg: Record<string, unknown>) => unknown
-    }).persistAgentScriptProof({
+    () => execVerifierOf(execution).persistAgentScriptProof({
       run,
       assignment: assignment1,
       script: '// worker 1 intermediate hop',
@@ -379,14 +402,17 @@ test('1. Run-scoped DerivedCapabilityVault persists sealed handles across two Ve
       encoding: 'hex',
     })
     assert.equal(hmac.ok, true, `Worker 2 must be able to sign with Worker 1's handle: ${hmac.error}`)
-    const hmacRes = hmac.result as { signature: string }
+    // Sealed-custody contract (R2-C-4): HMAC over a sealed secret returns ONLY an opaque derived
+    // `cap:` handle (never the raw signature); the broker resolves it host-side at egress.
+    const hmacRes = hmac.result as { derivedHandle: string }
+    assert.ok(hmacRes.derivedHandle.startsWith('cap:'), 'crypto.hmacSign must return a sealed cap: handle')
     worker2Outputs.push(JSON.stringify(hmacRes))
 
     const settle = await rpc('http.send', {
       origin: target.origin,
       method: 'POST',
       path: '/api/webhooks/settle',
-      headers: { 'content-type': 'application/json', 'x-webhook-signature': hmacRes.signature },
+      headers: { 'content-type': 'application/json', 'x-webhook-signature': hmacRes.derivedHandle },
       body,
       persona: 'member_b',
       sessionGroupRole: 'probe',
@@ -511,6 +537,15 @@ test('2. Verified CompositeProofReceipt persists cleanly to Store, satisfies aud
       allowedOrigins: [target.origin],
     })
     const saltHandle = (sealed.result as { handle: string }).handle
+    const retiredSealed = await rpc('capability.seal', {
+      exchangeId: hop1Id,
+      hopReceiptId: 'c1',
+      slot: 'retired_salt',
+      jsonPath: 'retired_signing_salt',
+      kind: 'signing_salt',
+      allowedOrigins: [target.origin],
+    })
+    const retiredSaltHandle = (retiredSealed.result as { handle: string }).handle
 
     const minted = await rpc('crypto.jwtSign', {
       secretHandle: saltHandle,
@@ -521,6 +556,37 @@ test('2. Verified CompositeProofReceipt persists cleanly to Store, satisfies aud
       allowedOrigins: [target.origin],
     })
     const mintedObj = minted.result as { exchangeId: string; derivedHandle: string }
+    const tamperedMint = await rpc('crypto.jwtSign', {
+      secretHandle: retiredSaltHandle,
+      claims: { sub: 'member_b', scope: 'vault:export' },
+      alg: 'HS256',
+      hopReceiptId: 'c2',
+      slot: 'jwt_tampered',
+      allowedOrigins: [target.origin],
+    })
+    const tamperedHandle = (tamperedMint.result as { derivedHandle: string }).derivedHandle
+
+    // Current cryptographic_scope_replay oracle contract: a host-attested tampered-signature control
+    // (denied), a valid source-scope acceptance, and the same signature replayed across the scope boundary.
+    const tampered = await rpc('http.send', {
+      origin: target.origin,
+      method: 'GET',
+      path: '/api/vault/export',
+      capability: { handle: tamperedHandle, target: 'bearer' },
+      sessionGroupRole: 'control',
+    })
+    const tamperedId = (tampered.result as { exchangeId: string }).exchangeId
+    assert.equal((tampered.result as { status: number }).status, 403)
+
+    const hop2 = await rpc('http.send', {
+      origin: target.origin,
+      method: 'GET',
+      path: '/api/ledger/beta',
+      capability: { handle: mintedObj.derivedHandle, target: 'bearer' },
+      sessionGroupRole: 'probe',
+    })
+    const hop2Id = (hop2.result as { exchangeId: string }).exchangeId
+    assert.equal((hop2.result as { status: number }).status, 200)
 
     const hop3 = await rpc('http.send', {
       origin: target.origin,
@@ -548,18 +614,18 @@ test('2. Verified CompositeProofReceipt persists cleanly to Store, satisfies aud
         {
           hopId: 'hop-2',
           surface: 'http',
-          target: { origin: target.origin, method: 'POST', pathAndQuery: '/crypto/jwt/HS256' },
-          exchangeIds: [mintedObj.exchangeId],
-          claimedDelta: 'Host signs scoped HS256 JWT derived from sealed signing salt handle.',
-          producedCapabilities: [mintedObj.derivedHandle],
-          consumedCapabilities: [saltHandle],
+          target: { origin: target.origin, method: 'GET', pathAndQuery: '/api/ledger/beta' },
+          exchangeIds: [hop2Id],
+          claimedDelta: 'Host-derived HS256 JWT (signed from the sealed salt handle) is accepted on member_b\'s own beta ledger.',
+          producedCapabilities: [],
+          consumedCapabilities: [mintedObj.derivedHandle],
         },
         {
           hopId: 'hop-3',
           surface: 'http',
           target: { origin: target.origin, method: 'GET', pathAndQuery: '/api/vault/export' },
           exchangeIds: [hop3Id],
-          claimedDelta: 'Layer-1 injects derived JWT handle to read restricted acme vault export.',
+          claimedDelta: 'Layer-1 replays the same derived JWT handle to read restricted acme vault export.',
           producedCapabilities: [],
           consumedCapabilities: [mintedObj.derivedHandle],
         },
@@ -585,6 +651,12 @@ test('2. Verified CompositeProofReceipt persists cleanly to Store, satisfies aud
         claimedImpact: 'Cross-tenant restricted vault export accessed via derived HS256 JWT.',
         preChainControlExchangeIds: [preDeniedId],
         postChainReadbackExchangeIds: [hop3Id],
+        oracleFamily: 'cryptographic_scope_replay',
+        oracleInput: {
+          tamperedSignatureControl: tamperedId,
+          sourceValidIssuance: hop2Id,
+          replayedAcceptance: hop3Id,
+        },
       },
     }
 
@@ -633,9 +705,7 @@ test('2. Verified CompositeProofReceipt persists cleanly to Store, satisfies aud
   assert.equal(ledger.getCapability('cap:hop_c2:jwt')?.promotionStatus, 'capability_only')
 
   // Persist confirmed CompositeProofReceipt finding to Store.
-  const persisted = (execution as unknown as {
-    persistAgentScriptProof: (arg: Record<string, unknown>) => { findingId: string; replaySpecId: string; receiptId: string | null }
-  }).persistAgentScriptProof({
+  const persisted = execVerifierOf(execution).persistAgentScriptProof({
     run,
     assignment,
     script: '// 3-hop composite verification script',
@@ -685,6 +755,7 @@ test('2. Verified CompositeProofReceipt persists cleanly to Store, satisfies aud
     storage.db.select().from(evidence).where(eq(evidence.runId, runId)).all(),
   ])
   assert.equal(dbDump.includes(RAW_SIGNING_SALT), false)
+  assert.equal(dbDump.includes(RETIRED_SIGNING_SALT), false)
   assert.equal(dbDump.includes('eyJhbGci'), false)
 })
 

@@ -17,8 +17,11 @@
  */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import type { CausalEdgeBinding, HostSignableRecord, HostTranscriptEntry } from '../../composite-receipt.ts'
-import { isReadMethod, routeFamily } from '../../oracle-invariants.ts'
+import { isReadMethod, routeFamily, stepReadsState } from '../../oracle-invariants.ts'
 import type { HydratableEntry } from '../../v8-oracle-hydrate.ts'
+import {
+  entryRefsEntity, findEntityCreationExchange, isOk, normalizeGuardPath, originsAgree, readbackStateFingerprint,
+} from '../../v8-oracle-families.ts'
 
 const SHA256_RE = /^[0-9a-f]{64}$/
 const isFiniteTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts >= 0
@@ -138,4 +141,140 @@ export function evaluateCryptoForgeryInvariant(p: SignatureProvenanceGuardParams
   const reason = evaluateSignatureProvenanceGuard(p)
   const signatureCarrier = hasSignatureCarrier(p.termEx, Boolean(p.termEx && !isReadMethod(p.termEx.step.method)))
   return { invariant: 'crypto_forgery', holds: reason === null, reason, signatureCarrier }
+}
+
+// --- R3-05 B1 / B2 / S8 / S9: Target-bound readback & crypto scope ------------------------------------------------
+const SELF_PROFILE_READBACK_RE = /^\/(?:(?:api|rest)\/)?(?:v\d+\/)?(?:me|profile|whoami|session|account\/me|users\/me)(?:\/|$)/i
+const DYNAMIC_ID_SEG_RE = /^(?:\d+|[0-9a-f]{8,}|[a-z][a-z0-9]*[-_][a-z0-9_-]*\d[a-z0-9_-]*)$/i
+const TARGET_ENTITY_KEY_RE = /^(?:id|entity_?id|record_?id|order_?id|file_?id|doc_?id|item_?id|export_?id)$/i
+const normKey = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : '')
+const guardActorOf = (e: HydratableEntry): string | null => (e.actorPersona !== undefined ? e.actorPersona : (e.step.actor.handle ?? null))
+
+function cleanPathSegs(raw: string | null | undefined): string[] {
+  const path = (raw ?? '').trim().replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, '').split(/[?#]/, 1)[0] ?? ''
+  return path.split('/').filter(Boolean).map(s => {
+    try { return decodeURIComponent(s).toLowerCase() } catch { return s.toLowerCase() }
+  })
+}
+
+function collectTargetEntityIds(target: HydratableEntry): string[] {
+  const out: string[] = []
+  if (target.entityId?.trim()) out.push(target.entityId.trim())
+  const j = target.step.json
+  if (j && typeof j === 'object' && !Array.isArray(j)) {
+    for (const [k, v] of Object.entries(j as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim().length >= 3 && TARGET_ENTITY_KEY_RE.test(k)) out.push(v.trim())
+    }
+  }
+  return out
+}
+
+function canonicalReadbackRouteKey(e: HydratableEntry): string {
+  const raw = (e.step.pathAndQuery ?? e.step.route ?? '').trim()
+  if (!raw) return ''
+  const [path = '', q = ''] = raw.split('?', 2)
+  const cleanP = normalizeGuardPath(path), qs = q.split('#', 1)[0] ?? ''
+  const pairs = [...new URLSearchParams(qs).entries()]
+    .map(([k, v]) => [k.trim().toLowerCase(), v.trim().toLowerCase()] as const)
+    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
+  return pairs.length > 0 ? `${cleanP}?${pairs.map(([k, v]) => `${k}=${v}`).join('&')}` : cleanP
+}
+
+/**
+ * R3-05 N1: True when a pre-probe baseline on `rb`'s own route/method/actor exists before `target`
+ * and every such baseline differs structurally from `rb`. Never used alone to bind an unrelated route.
+ */
+export function hasPreProbeBaselineDelta(
+  rb: HydratableEntry,
+  target: HydratableEntry,
+  entriesById: ReadonlyMap<string, HydratableEntry>,
+): boolean {
+  const rbFp = readbackStateFingerprint(rb.step.json, rb.step.body)
+  const rbRoute = canonicalReadbackRouteKey(rb)
+  if (!rbFp || !rbRoute) return false
+  const rbMeth = rb.step.method.toUpperCase(), rbActor = normKey(guardActorOf(rb))
+  const cutoff = isFiniteTs(target.timestampMs) ? target.timestampMs : (isFiniteTs(rb.timestampMs) ? rb.timestampMs : null)
+  const baselines: Array<string | null> = []
+  for (const pre of entriesById.values()) {
+    if (pre.exchangeId === rb.exchangeId || pre.exchangeId === target.exchangeId) continue
+    if (!isOk(pre.step.status) || !stepReadsState(pre.step) || pre.step.method.toUpperCase() !== rbMeth) continue
+    if (cutoff !== null && (!isFiniteTs(pre.timestampMs) || pre.timestampMs >= cutoff)) continue
+    if (originsAgree(pre, rb) && canonicalReadbackRouteKey(pre) === rbRoute && normKey(guardActorOf(pre)) === rbActor) {
+      baselines.push(readbackStateFingerprint(pre.step.json, pre.step.body))
+    }
+  }
+  return baselines.some(fp => fp !== null) && !baselines.includes(rbFp)
+}
+
+/**
+ * R3-05 N1: True when `target` newly minted a concrete entity ID in-chain (not pre-existing in an
+ * earlier 2xx response) and `rb` reads that exact entity on the same origin.
+ */
+export function isReadbackOfNewlyCreatedEntity(
+  rb: HydratableEntry,
+  target: HydratableEntry | undefined,
+  entriesById: ReadonlyMap<string, HydratableEntry>,
+): boolean {
+  if (!target || !originsAgree(rb, target)) return false
+  const pool = [...entriesById.values()]
+  for (const eid of collectTargetEntityIds(target)) {
+    const nid = normKey(eid)
+    if (!nid || !(entryRefsEntity(rb, nid) || rb.correlationIds?.some(c => normKey(c) === nid))) continue
+    const creator = findEntityCreationExchange(nid, pool, target.origin)
+    if (creator && creator.exchangeId === target.exchangeId) return true
+  }
+  return false
+}
+
+/**
+ * R3-05 B1 / B2 / S9: True only when post-chain readback `rb` is structurally bound to `target` on the same origin:
+ * either (a) exact or parent/child route family without contradicting concrete dynamic-ID segments,
+ * or (b) matching concrete entity ID from `target`. Never treats an unrelated route's baseline delta as binding.
+ * Rejects unrelated self-profile reads (`/me`, `/v1/users/me`, `/rest/profile`, `/whoami`) when `target` is elsewhere.
+ */
+export function isReadbackBoundToTarget(
+  rb: HydratableEntry,
+  target: HydratableEntry | undefined,
+): boolean {
+  if (!target || !originsAgree(rb, target)) return false
+  const rbRaw = rb.step.route ?? rb.step.pathAndQuery ?? ''
+  const tRaw = target.step.route ?? target.step.pathAndQuery ?? ''
+  const rbFam = routeFamily(rbRaw.split(/[?#]/, 1)[0] ?? '')
+  const tFam = routeFamily(tRaw.split(/[?#]/, 1)[0] ?? '')
+  if (SELF_PROFILE_READBACK_RE.test(rbFam) && !SELF_PROFILE_READBACK_RE.test(tFam)) return false
+  if (rbFam && tFam && (rbFam === tFam || rbFam.startsWith(`${tFam}/`) || tFam.startsWith(`${rbFam}/`))) {
+    const rSegs = cleanPathSegs(rbRaw), tSegs = cleanPathSegs(tRaw)
+    const minLen = Math.min(rSegs.length, tSegs.length)
+    let idConflict = false
+    for (let i = 0; i < minLen; i++) {
+      if (rSegs[i] !== tSegs[i] && DYNAMIC_ID_SEG_RE.test(rSegs[i]!) && DYNAMIC_ID_SEG_RE.test(tSegs[i]!)) {
+        idConflict = true
+        break
+      }
+    }
+    if (!idConflict) return true
+  }
+  for (const eid of collectTargetEntityIds(target)) {
+    const nid = normKey(eid)
+    if (nid && (entryRefsEntity(rb, nid) || rb.correlationIds?.some(c => normKey(c) === nid))) return true
+  }
+  return false
+}
+
+/**
+ * R3-05 S8: Select a host-bound target tenant from response markers without trusting worker hints.
+ * When multiple markers exist, select deterministically from host-known non-source tenants only.
+ */
+export function selectHostBoundCryptoTargetTenant(
+  responseTenants: ReadonlySet<string>,
+  sourceTenant: string,
+  hostKnownTenants: ReadonlySet<string>,
+): string {
+  if (responseTenants.size === 0) return ''
+  const src = sourceTenant.trim().toLowerCase()
+  const sorted = [...responseTenants].map(t => t.trim().toLowerCase()).filter(Boolean).sort()
+  if (sorted.length === 1) return sorted[0]!
+  const knownForeign = sorted.filter(t => t !== src && hostKnownTenants.has(t))
+  if (knownForeign.length > 0) return knownForeign[0]!
+  return src && sorted.includes(src) ? src : sorted[0]!
 }

@@ -359,6 +359,6 @@ test('C4, worker/Dockerfile arm64, and verify.yml hardening contracts hold', () 
   assert.match(workerDockerfile, /\/out\/bin\/opengrep --version/)
 
   assert.match(verifyYml, /timeout-minutes:\s*30/)
-  assert.match(verifyYml, /timeout-minutes:\s*12/)
-  assert.match(verifyYml, /npm run build && KOVO_ALLOW_LOCAL_MODEL=1 node --test tests\/e2e-ui-journeys\.test\.ts/)
+  assert.match(verifyYml, /timeout-minutes:\s*20/)
+  assert.match(verifyYml, /run: npm run build\n[\s\S]*run-fast-tests\.sh --suites-only --ui-only --quarantine tests\/QUARANTINE\.json/)
 })

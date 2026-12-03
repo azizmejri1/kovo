@@ -15,8 +15,12 @@
 #      Kovo never sees git history).
 #   2. The target plugin writes a minimal pinned official Compose stack (local Postgres/Redis/...,
 #      email+password auth, zero external OAuth) and boots it on 127.0.0.1:<TARGET_PORT> inside the VM.
-#   3. The plugin seeds two separate-org personas (user-a in Org A, user-b in Org B) plus one private
-#      seed object in Org A; credentials go ONLY to VM-local 0600 persona files.
+#   3. The plugin seeds the 4-persona matrix: `anon` (unauthenticated, implicit), `org_a_owner`,
+#      `org_a_member` (low-privilege member inside Org A: intra-tenant BFLA), and `org_b_owner`
+#      (cross-tenant owner), plus one private seed object in Org A; credentials go ONLY to VM-local
+#      0600 persona files. Plugins define `seed_four_personas` (preferred); legacy plugins that only
+#      define `seed_two_org_personas` (user-a/user-b) still work: their files are canonicalized onto
+#      org_a_owner/org_b_owner and the scorecard records `org_a_member` as degraded.
 #   4. Kovo boots from the README compose topology (docker-proxy EXEC=0 + chromium-seccomp.json), the
 #      OpenRouter profile is seeded from a key streamed over SSH stdin, and a bounded autonomous scan
 #      runs against ONLY the VM-local target origin with /work/repo as the white-box source.
@@ -24,7 +28,8 @@
 #      the VM + workdir are destroyed on every exit path.
 #
 # Usage:
-#   bash scripts/oss-dogfood-vm.sh --target <name> [--ref <tag|branch|sha>] [--dry-run]
+#   bash scripts/oss-dogfood-vm.sh --target <name> [--ref <tag|branch|sha>] [--personas 4|2] [--dry-run]
+#                                  [--lead-market] [--matrix-sweep] [--browser-discovery]
 #   bash scripts/oss-dogfood-vm.sh --list-targets | --check-prereqs
 #
 # Exit codes: 0 run completed + scorecard written (or --dry-run / --list-targets / --check-prereqs OK),
@@ -53,6 +58,15 @@ readonly OSS_TARGET_NAME_RE='^[a-z0-9][a-z0-9-]{0,39}$'
 readonly OSS_PLUGIN_VARS=(TARGET_NAME TARGET_REPO_URL TARGET_STACK TARGET_SECURITY_URL TARGET_DEFAULT_REF TARGET_PORT
   TARGET_APP_SERVICE TARGET_TENANCY_MODEL TARGET_SEED_STRATEGY)
 readonly OSS_PLUGIN_FUNCS=(start_target_in_vm wait_for_target_health seed_two_org_personas)
+# Optional plugin contract: `seed_four_personas` writes org_a_owner.json, org_a_member.json, org_b_owner.json
+# (anon needs no credential file). Plugins without it fall back to seed_two_org_personas (backward compatible).
+readonly OSS_OPTIONAL_PLUGIN_FUNCS=(seed_four_personas)
+# Persona matrix shared with benchmarks/advisory-replay/schema.ts PERSONA_MATRIX.
+readonly OSS_PERSONA_MATRIX=(anon org_a_owner org_a_member org_b_owner)
+readonly OSS_AUTH_PERSONAS=(org_a_owner org_a_member org_b_owner)
+# v10 Phase 2 opt-in engine flags (all default-OFF). Only these exact NAME=1 assignments are ever forwarded into
+# the scan's `docker exec` environment; the driver re-validates them against the same allowlist.
+readonly OSS_FEATURE_FLAG_ALLOWLIST=(KOVO_V10_LEAD_MARKET KOVO_V10_MATRIX_SWEEP KOVO_V9_BROWSER_DISCOVERY)
 
 OSS_TARGET=""
 OSS_REF=""
@@ -70,6 +84,10 @@ OSS_RAM_MB=12288
 OSS_CPUS=8
 OSS_DISK_GB=40
 OSS_LIST_TARGETS=0
+OSS_PERSONAS=4
+OSS_LEAD_MARKET=0
+OSS_MATRIX_SWEEP=0
+OSS_BROWSER_DISCOVERY=0
 OSS_PLUGIN_DEFINED_FUNCS=()
 OSS_UTC_TS=""
 OSS_COMPOSE_BASE_URL=""
@@ -94,6 +112,9 @@ Target:
   --target <name>          Target plugin (scripts/oss-dogfood/targets/<name>.sh)
   --list-targets           List available target plugins and exit
   --ref <tag|branch|sha>   Target source ref (default: the plugin's TARGET_DEFAULT_REF, latest stable)
+  --personas <4|2>         Persona matrix (default: 4 = anon + org_a_owner + org_a_member + org_b_owner via the
+                           plugin's seed_four_personas, falling back to the legacy two-owner seeder when absent;
+                           2 = legacy two-owner matrix only)
 
 Kovo:
   --kovo-image <image>     Kovo server image (default: ghcr.io/kovo-sh/kovo:v0.0.6)
@@ -108,6 +129,11 @@ Scan:
   --duration-min <n>       Max scan duration in minutes, 1-180 (default: 25)
   --budget-requests <n>    Max brokered requests, 1-50000 (default: 10000)
   --model <id>             OpenRouter model id (default: deepseek/deepseek-v4.1-flash-1017)
+
+v10 Phase 2 engine flags (all default OFF; forwarded only into the scan's environment):
+  --lead-market            KOVO_V10_LEAD_MARKET=1 (SpendController lead market)
+  --matrix-sweep           KOVO_V10_MATRIX_SWEEP=1 (authorization matrix sweep)
+  --browser-discovery      KOVO_V9_BROWSER_DISCOVERY=1 (Option 7 browser SPA discovery)
   --key-file <path>        Owner-only (0600) OpenRouter key file. Default: $KOVO_OPENROUTER_KEY_FILE, else the
                            enabled OpenRouter profile credential in $KOVO_DATA_DIR (~/guardian-data)/credentials/.
                            The value is never printed, never on argv, never in cloud-init.
@@ -176,6 +202,7 @@ parse_args() {
       --target) need_value "$1" "${2-}"; OSS_TARGET="$2"; shift 2 ;;
       --list-targets) OSS_LIST_TARGETS=1; shift ;;
       --ref) need_value "$1" "${2-}"; OSS_REF="$2"; shift 2 ;;
+      --personas) need_value "$1" "${2-}"; OSS_PERSONAS="$2"; shift 2 ;;
       --kovo-image) need_value "$1" "${2-}"; OSS_KOVO_IMAGE="$2"; shift 2 ;;
       --worker-image) need_value "$1" "${2-}"; OSS_WORKER_IMAGE="$2"; shift 2 ;;
       --local-tarball) need_value "$1" "${2-}"; OSS_LOCAL_TARBALL="$2"; shift 2 ;;
@@ -185,6 +212,9 @@ parse_args() {
       --duration-min) need_value "$1" "${2-}"; OSS_DURATION_MIN="$2"; shift 2 ;;
       --budget-requests) need_value "$1" "${2-}"; OSS_BUDGET_REQUESTS="$2"; shift 2 ;;
       --model) need_value "$1" "${2-}"; OSS_MODEL_ID="$2"; shift 2 ;;
+      --lead-market) OSS_LEAD_MARKET=1; shift ;;
+      --matrix-sweep) OSS_MATRIX_SWEEP=1; shift ;;
+      --browser-discovery) OSS_BROWSER_DISCOVERY=1; shift ;;
       --key-file) need_value "$1" "${2-}"; KEY_FILE="$2"; shift 2 ;;
       --out-dir) need_value "$1" "${2-}"; OSS_OUT_DIR="$2"; shift 2 ;;
       --ram-mb) need_value "$1" "${2-}"; OSS_RAM_MB="$2"; shift 2 ;;
@@ -197,6 +227,15 @@ parse_args() {
       *) usage_error "Unknown argument: $1" ;;
     esac
   done
+}
+
+# Space-separated NAME=1 engine flag assignments for the scan (empty when every flag is OFF, the default).
+oss_feature_flags() {
+  local -a flags=()
+  [[ "$OSS_LEAD_MARKET" -eq 1 ]] && flags+=(KOVO_V10_LEAD_MARKET=1)
+  [[ "$OSS_MATRIX_SWEEP" -eq 1 ]] && flags+=(KOVO_V10_MATRIX_SWEEP=1)
+  [[ "$OSS_BROWSER_DISCOVERY" -eq 1 ]] && flags+=(KOVO_V9_BROWSER_DISCOVERY=1)
+  printf '%s' "${flags[*]}"
 }
 
 # Nearest existing ancestor of a (possibly not-yet-created) absolute path.
@@ -247,6 +286,7 @@ validate_args() {
     OSS_COMPOSE_BASE_URL="https://raw.githubusercontent.com/${OSS_SOURCE_REPO}/${OSS_COMPOSE_REF}"
   fi
   [[ "$OSS_BUDGET_USD" =~ ^[0-9]+(\.[0-9]{1,4})?$ ]] || usage_error "Invalid --budget-usd '$OSS_BUDGET_USD'."
+  [[ "$OSS_PERSONAS" == 4 || "$OSS_PERSONAS" == 2 ]] || usage_error "--personas must be 4 or 2."
   awk -v b="$OSS_BUDGET_USD" 'BEGIN { exit !(b > 0 && b <= 25) }' || usage_error "--budget-usd must be > 0 and <= 25."
   [[ "$OSS_DURATION_MIN" =~ ^[0-9]+$ ]] && (( OSS_DURATION_MIN >= 1 && OSS_DURATION_MIN <= 180 )) \
     || usage_error "--duration-min must be an integer between 1 and 180."
@@ -275,7 +315,18 @@ validate_args() {
 # ---------------------------------------------------------------------------------------------
 
 print_plan() {
-  local key_desc base_desc hash="" images_desc
+  local key_desc base_desc hash="" images_desc persona_desc persona_args_desc feature_flags feature_desc
+  feature_flags="$(oss_feature_flags)"
+  feature_desc="${feature_flags:-none (v10 Phase 2 engine flags default OFF)}"
+  if [[ "$OSS_PERSONAS" == 4 ]] && declare -F seed_four_personas >/dev/null; then
+    persona_desc="4-persona matrix (${OSS_PERSONA_MATRIX[*]}) via seed_four_personas"
+  elif [[ "$OSS_PERSONAS" == 4 ]]; then
+    persona_desc="4-persona matrix requested; plugin lacks seed_four_personas -> legacy seed_two_org_personas (org_a_member degraded)"
+  else
+    persona_desc="legacy 2-persona matrix (anon org_a_owner org_b_owner) via seed_two_org_personas"
+  fi
+  persona_args_desc="--persona org_a_owner:<0600> --persona org_a_member:<0600> --persona org_b_owner:<0600>"
+  [[ "$OSS_PERSONAS" == 2 ]] && persona_args_desc="--persona org_a_owner:<0600> --persona org_b_owner:<0600>"
   if [[ -n "$KEY_FILE" ]]; then
     key_desc="$KEY_FILE (value redacted; never read in dry-run)"
   else
@@ -300,6 +351,7 @@ OSS dogfood plan (redacted):
   security policy:  $TARGET_SECURITY_URL
   tenancy model:    $TARGET_TENANCY_MODEL
   persona seeding:  $TARGET_SEED_STRATEGY
+  persona matrix:   $persona_desc
   target origin:    http://$OSS_VM_USER_HOST:$TARGET_PORT (VM-internal only; never forwarded to the host)
   kovo image:       $OSS_KOVO_IMAGE
   worker image:     $OSS_WORKER_IMAGE
@@ -307,6 +359,7 @@ OSS dogfood plan (redacted):
   model:            OpenRouter $OSS_MODEL_ID ($MODEL_PROTOCOL @ $MODEL_ENDPOINT)
   openrouter key:   $key_desc
   budget:           \$$OSS_BUDGET_USD USD, $OSS_BUDGET_REQUESTS requests, ${OSS_DURATION_MIN} min
+  feature flags:    $feature_desc
   vm:               -enable-kvm -m $OSS_RAM_MB -smp $OSS_CPUS, overlay ${OSS_DISK_GB}G
   docker-ready base: $base_desc
   out dir:          $OSS_OUT_DIR (created 0700 at run time; scorecard.json 0600; outside any git working tree)
@@ -318,7 +371,9 @@ Isolation invariants:
     profile seeder, then shredded; never on argv, never in cloud-init, never logged.
   - target: shallow clone (git clone --depth 1) at the ref, commit_sha recorded, then every .git removed from
     /work/repo (blind white-box: no git history); mounted read-only into Kovo.
-  - personas: user-a (Org A) + user-b (Org B) credentials only in VM-local 0600 files; never echoed to host logs.
+  - personas: anon (no credential) + org_a_owner / org_a_member (Org A) + org_b_owner (Org B) credentials only in
+    VM-local 0600 files; never echoed to host logs. Legacy two-org seeders (user-a (Org A) + user-b (Org B))
+    are canonicalized onto org_a_owner / org_b_owner.
   - scope: Kovo's only origin is http://$OSS_VM_USER_HOST:$TARGET_PORT (local-lab); no target port forwarded to the host.
   - kovo: README compose topology (docker-proxy EXEC: "0", no docker.sock on kovo, chromium-seccomp.json).
   - teardown: trap cleanup EXIT INT TERM -> SIGTERM/SIGKILL QEMU, rm -rf workdir (overlay disk, seed ISO,
@@ -327,15 +382,17 @@ Steps:
   1. Verify/bake the Docker-ready golden base (no host package installs, no host Docker).
   2. Boot the VM from a CoW overlay; wait for SSH, cloud-init, Docker.
   3. Fetch $TARGET_REPO_URL @ $OSS_REF -> /work/repo, record commit_sha, strip .git.
-  4. start_target_in_vm (pinned official compose) -> wait_for_target_health -> seed_two_org_personas.
+  4. start_target_in_vm (pinned official compose) -> wait_for_target_health -> seed_four_personas
+     (fallback: seed_two_org_personas).
   5. Boot Kovo (docker-proxy EXEC=0), seed the model profile via stdin, shred the VM key file.
-  6. kovo scan --local-lab --origin http://$OSS_VM_USER_HOST:$TARGET_PORT --repo /work/repo
-       --persona user-a:<0600> --persona user-b:<0600> --budget-usd $OSS_BUDGET_USD
+  6. ${feature_flags:+$feature_flags }kovo scan --local-lab --origin http://$OSS_VM_USER_HOST:$TARGET_PORT --repo /work/repo
+       $persona_args_desc --budget-usd $OSS_BUDGET_USD
        --budget-requests $OSS_BUDGET_REQUESTS --timeout-sec $(( OSS_DURATION_MIN * 60 ))
   7. Export scorecard.json: target, ref, commit_sha, elapsed_s, spend_usd, status, phase0_completed,
      endpoints_count, static_routes_count, wb_hypotheses_count (v9 wb_plan/completed events, legacy fallback),
-     wb_mode, wave2_turns, v9_tool_counts, confirmed_findings[id, severity, cwe, title,
-     endpoint, oracle, has_replay_spec], durable_transcript_turns, errors, teardown (no cookies, no keys).
+     wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts (verify rejection enum codes only),
+     verify_outcomes, feature_flags, confirmed_findings[id, severity, cwe, title, endpoint, oracle, has_replay_spec],
+     durable_transcript_turns, persona_matrix, errors, teardown (no cookies, no keys, no reason text).
   8. Destroy the VM.
 EOF
 }
@@ -519,7 +576,7 @@ function endpointOf(specText, origin) {
 }
 const out = {
   static_routes_count: 0, wb_hypotheses_count: 0, wb_hypotheses_source: 'legacy', confirmed_findings: [], findings_total: 0,
-  v9_tool_counts: {}, wave2_turns: 0, wb_mode: null,
+  v9_tool_counts: {}, wave2_turns: 0, wb_mode: null, verify_reject_counts: {}, verify_outcomes: {},
 }
 const V9_TOOL_KEYS = ['repo_bash', 'read_source', 'grep_source', 'http_send', 'verify_chain', 'race_burst']
 const WB_MODES = ['sharded_app', 'chunked']
@@ -564,6 +621,47 @@ try {
   out.wave2_turns = num(completed?.wave2Turns) ?? 0
   const mode = WB_MODES.includes(matrix?.mode) ? matrix.mode : WB_MODES.includes(wbPlan?.auditMode) ? wbPlan.auditMode : null
   out.wb_mode = mode
+  // Verify rejection tally: structured enum codes ONLY (failedStage / rejectedBy, else the leading snake_case code of
+  // the kernel reason). Reason text, URLs, bodies, cookies, tokens, and payloads never leave the VM: every key must
+  // match a strict [a-z0-9_] code shape, hex-like runs are refused, and anything else is counted as `unclassified`.
+  const VERIFY_KINDS = { 'v9.option7.verify_result': 'verify_chain', 'v9.option7.submit_verify_script': 'submit_verify_script', 'v9.option7.corroborated_verify': 'verify_corroborated' }
+  const CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/
+  const REASON_CODE_RE = /^([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?:\s*\(([a-z][a-z0-9_]*)\))?(?:\s*:\s*([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?![A-Za-z0-9_]))?/
+  const MAX_REJECT_CODES = 40
+  const enumCode = v => {
+    if (typeof v !== 'string') return null
+    const t = v.trim().toLowerCase()
+    return t.length <= 64 && CODE_RE.test(t) && !/[0-9a-f]{16,}/.test(t) ? t : null
+  }
+  const rejectCodeOf = d => {
+    const structured = enumCode(d.failedStage) ?? enumCode(d.rejectedBy)
+    if (structured) return structured
+    const m = typeof d.reason === 'string' ? REASON_CODE_RE.exec(d.reason.trim()) : null
+    const lead = m ? enumCode(m[1]) : null
+    if (lead) { const sub = enumCode(m[3]); return sub ? lead + ':' + sub : lead }
+    return typeof d.scriptReason === 'string' && d.scriptReason.trim().toLowerCase().startsWith('compile:') ? 'compile_failed' : 'unclassified'
+  }
+  const rejectCounts = {}
+  out.verify_outcomes = {}
+  for (const label of Object.values(VERIFY_KINDS)) out.verify_outcomes[label] = { confirmed: 0, rejected: 0 }
+  try {
+    const kinds = Object.keys(VERIFY_KINDS)
+    const vrows = db.prepare(`SELECT kind, detail FROM events WHERE run_id = ? AND kind IN (${kinds.map(() => '?').join(', ')}) LIMIT 50000`).all(runId, ...kinds)
+    for (const row of vrows) {
+      let d = null
+      try { d = row.detail ? JSON.parse(row.detail) : null } catch { d = null }
+      if (!d || typeof d !== 'object') continue
+      const tally = out.verify_outcomes[VERIFY_KINDS[row.kind]]
+      if (d.verified === true || d.confirmed === true) { tally.confirmed += 1; continue }
+      tally.rejected += 1
+      let code = rejectCodeOf(d)
+      if (!(code in rejectCounts) && Object.keys(rejectCounts).length >= MAX_REJECT_CODES) code = 'other'
+      rejectCounts[code] = (rejectCounts[code] ?? 0) + 1
+    }
+  } catch (err) {
+    (out.counter_errors ??= []).push('verify_reject_counts: ' + short(err))
+  }
+  out.verify_reject_counts = Object.fromEntries(Object.entries(rejectCounts).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)))
   out.findings_total = count('findings_total', 'SELECT COUNT(*) AS n FROM findings WHERE run_id = ?', runId)
   const rows = db.prepare(`SELECT f.id AS id, f.finding AS finding, f.replay_spec_id AS rsid, r.spec AS spec, r.proof_kind AS proofKind
     FROM findings f LEFT JOIN replay_specs r ON r.id = f.replay_spec_id
@@ -611,17 +709,19 @@ oss_wait_http() {
 oss_psql() { oss_compose exec -T "$1" psql -X -q -t -A -v ON_ERROR_STOP=1 -U "$2" -d "$3" -c "$4"; }
 # oss_cookie_header <jar>: "name=value; ..." for every cookie in a curl jar (stdout; caller captures it).
 oss_cookie_header() { awk -F'\t' 'NF >= 7 && $1 !~ /^# / { sub(/^#HttpOnly_/, "", $1); printf "%s%s=%s", (n++ ? "; " : ""), $6, $7 }' "$1"; }
-# oss_write_persona <handle> <authKind> <tenantRef> <roleLabel> [canaryMarker]: secret comes from the
-# OSS_PERSONA_SECRET env var (never argv); the file is 0600 and owned by the kovo container UID.
+# oss_write_persona <handle> <authKind> <tenantRef> <roleLabel> [canaryMarker] [privilege]: secret comes from
+# the OSS_PERSONA_SECRET env var (never argv); the file is 0600 and owned by the kovo container UID.
+# privilege defaults to "owner"; seed_four_personas passes "member" for org_a_member.
 oss_write_persona() {
-  local handle="$1" kind="$2" tenant="$3" label="$4" canary="${5-}" file="$OSS_PERSONA_DIR/$1.json"
+  local handle="$1" kind="$2" tenant="$3" label="$4" canary="${5-}" privilege="${6:-owner}" file="$OSS_PERSONA_DIR/$1.json"
   [[ -n "${OSS_PERSONA_SECRET-}" ]] || { oss_say "persona $handle: empty credential"; return 1; }
+  [[ "$privilege" =~ ^(owner|admin|member|viewer)$ ]] || { oss_say "persona $handle: invalid privilege"; return 1; }
   ( umask 077; jq -n --arg kind "$kind" --arg tenant "$tenant" --arg role_label "$label" --arg canary "$canary" \
-      --arg origin "$OSS_TARGET_ORIGIN" '{secret: env.OSS_PERSONA_SECRET, authKind: $kind, tenantRef: $tenant,
-        roleLabel: $role_label, privilege: "owner", originAllowlist: [$origin],
+      --arg privilege "$privilege" --arg origin "$OSS_TARGET_ORIGIN" '{secret: env.OSS_PERSONA_SECRET, authKind: $kind,
+        tenantRef: $tenant, roleLabel: $role_label, privilege: $privilege, originAllowlist: [$origin],
         canaryMarkers: (if $canary == "" then [] else [$canary] end)}' > "$file" )
   chown 10001:10001 "$file" && chmod 600 "$file"
-  oss_say "persona $handle: written to a VM-local 0600 file (tenant $tenant; credential not printed)"
+  oss_say "persona $handle: written to a VM-local 0600 file (tenant $tenant, $privilege; credential not printed)"
 }
 # oss_seed_meta <key> <json-value>: secret-free seeding metadata surfaced in the scorecard.
 oss_seed_meta() {
@@ -644,10 +744,14 @@ vm_driver_sh() {
   local -a target_vars
   mapfile -t target_vars < <(compgen -v TARGET_)
   declare -p "${target_vars[@]}"
+  declare -p OSS_AUTH_PERSONAS OSS_FEATURE_FLAG_ALLOWLIST
   cat <<'EOF'
 set -euo pipefail
 umask 077
 REF="$1"; KOVO_IMAGE="$2"; WORKER_IMAGE="$3"; BUDGET_USD="$4"; DURATION_MIN="$5"; BUDGET_REQUESTS="$6"; COMPOSE_BASE_URL="$7"
+PERSONA_MODE="${8:-4}"
+FEATURE_FLAGS="${9:-none}"
+feature_env=(); feature_flags_json='[]'
 WORK=/work
 REPO_DIR=/work/repo
 OSS_DIR=/tmp/oss-dogfood
@@ -664,13 +768,16 @@ DATA_DIR=/data/oss-dogfood/data
 SCAN_OUT=/data/oss-dogfood
 NODE_FLAGS=(--disable-proto=delete --enable-experimental-regexp-engine-on-excessive-backtracks --regexp-backtracks-before-fallback=10000)
 step=init; commit_sha=""; target_health=0; personas_ok=false; seed_meta='{}'; seed_ok=false
+persona_matrix='{}'
 cli_exit=-1; run_id=""; scan='{}'; wb='{}'; errors='[]'; CONTAINER=""
 add_error() { errors="$(jq -c --arg e "$1" '. + [$e]' <<<"$errors")"; }
 emit() {
   jq -cn --arg target "$TARGET_NAME" --arg ref "$REF" --arg sha "$commit_sha" --arg status "${1}" \
     --arg tenancy "$TARGET_TENANCY_MODEL" --arg runId "$run_id" --arg cliExit "$cli_exit" \
     --arg health "$target_health" --argjson personas "$personas_ok" --argjson seedMeta "$seed_meta" \
+    --argjson personaMatrix "${persona_matrix:-"{}"}" \
     --argjson seeded "$seed_ok" --argjson scan "$scan" --argjson wb "$wb" --argjson errors "$errors" \
+    --argjson featureFlags "${feature_flags_json:-[]}" \
     --arg kovoImage "$KOVO_IMAGE" --arg budget "$BUDGET_USD" '{
       target: $target, ref: $ref, commit_sha: (if $sha == "" then null else $sha end),
       status: (if $status == "complete" then ($scan.status // "unknown") else $status end),
@@ -679,12 +786,14 @@ emit() {
       static_routes_count: ($wb.static_routes_count // 0), wb_hypotheses_count: ($wb.wb_hypotheses_count // 0),
       wb_hypotheses_source: ($wb.wb_hypotheses_source // "legacy"), v9_tool_counts: ($wb.v9_tool_counts // {}),
       wave2_turns: ($wb.wave2_turns // 0), wb_mode: ($wb.wb_mode // null),
+      verify_reject_counts: ($wb.verify_reject_counts // {}), verify_outcomes: ($wb.verify_outcomes // {}), feature_flags: $featureFlags,
       findings_total: ($wb.findings_total // 0), confirmed_findings: ($wb.confirmed_findings // []),
       counter_errors: (($wb.counter_errors // []) + (if $wb.error then [$wb.error] else [] end)),
       turns_used: ($scan.turnsUsed // 0), durable_transcript_turns: ($scan.durableTranscriptTurns // 0),
       transcripts_missing: ($scan.transcriptsMissing // 0),
       run_id: (if $runId == "" then null else $runId end), cli_exit: (($cliExit | tonumber?) // -1), kovo_image: $kovoImage,
       target_health_http: (($health | tonumber?) // 0), tenancy_model: $tenancy, personas_seeded: $personas, persona_seed: $seedMeta,
+      persona_matrix: $personaMatrix,
       model_profile_seeded: $seeded, errors: $errors
     }'
 }
@@ -699,6 +808,20 @@ finish() {
 }
 trap finish EXIT
 oss_say "driver: target=$TARGET_NAME ref=$REF"
+# Re-validate the v10 engine flags against the allowlist: only exact NAME=1 assignments reach the scan environment.
+step=feature-flags
+if [[ "$FEATURE_FLAGS" != none ]]; then
+  for kv in $FEATURE_FLAGS; do
+    name="${kv%%=*}"
+    if [[ "$kv" == "$name=1" && " ${OSS_FEATURE_FLAG_ALLOWLIST[*]} " == *" $name "* ]]; then
+      feature_env+=(-e "$kv")
+      feature_flags_json="$(jq -c --arg f "$name" '. + [$f]' <<<"$feature_flags_json")"
+    else
+      add_error "unknown_feature_flag"
+      exit 2
+    fi
+  done
+fi
 
 step=docker-engine
 if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
@@ -747,8 +870,27 @@ else
 fi
 
 step=seed-personas
-if seed_two_org_personas; then
-  if [[ -s "$OSS_PERSONA_DIR/user-a.json" && -s "$OSS_PERSONA_DIR/user-b.json" ]]; then personas_ok=true; fi
+# 4-persona matrix: anon (implicit, no credential) + org_a_owner + org_a_member + org_b_owner.
+persona_seeder=seed_two_org_personas
+if [[ "$PERSONA_MODE" == 4 ]] && declare -F seed_four_personas >/dev/null; then
+  persona_seeder=seed_four_personas
+  seed_four_personas || add_error "four_persona_seed_failed"
+elif seed_two_org_personas; then
+  # Legacy seeders write user-a (Org A owner) / user-b (Org B owner): canonicalize onto the matrix handles.
+  [[ -s "$OSS_PERSONA_DIR/user-a.json" ]] && mv -f "$OSS_PERSONA_DIR/user-a.json" "$OSS_PERSONA_DIR/org_a_owner.json"
+  [[ -s "$OSS_PERSONA_DIR/user-b.json" ]] && mv -f "$OSS_PERSONA_DIR/user-b.json" "$OSS_PERSONA_DIR/org_b_owner.json"
+fi
+# Legacy mode never scans with a member persona, even if a plugin wrote one.
+[[ "$PERSONA_MODE" == 2 ]] && rm -f "$OSS_PERSONA_DIR/org_a_member.json"
+persona_present() { [[ -s "$OSS_PERSONA_DIR/$1.json" ]] && echo true || echo false; }
+persona_matrix="$(jq -cn --arg mode "$PERSONA_MODE" --arg seeder "$persona_seeder" \
+  --argjson a "$(persona_present org_a_owner)" --argjson m "$(persona_present org_a_member)" --argjson b "$(persona_present org_b_owner)" \
+  '{requested: ($mode | tonumber), seeder: $seeder, anon: "implicit", org_a_owner: $a, org_a_member: $m, org_b_owner: $b}')"
+# Cross-tenant minimum (backward compatible meaning of personas_seeded): both tenant owners present.
+if [[ "$(persona_present org_a_owner)" == true && "$(persona_present org_b_owner)" == true ]]; then personas_ok=true; fi
+if [[ "$PERSONA_MODE" == 4 && "$(persona_present org_a_member)" != true ]]; then
+  add_error "member_persona_missing"
+  oss_say "org_a_member not seeded; intra-tenant BFLA checks degraded"
 fi
 [[ -f "$OSS_PERSONA_DIR/seed-meta.json" ]] && seed_meta="$(jq -c . "$OSS_PERSONA_DIR/seed-meta.json" 2>/dev/null || echo '{}')"
 # Scrub seeding scratch (password files, cookie jars, header files, responses) before Kovo mounts the dir.
@@ -832,14 +974,17 @@ fi
 step=bounded-scan
 persona_args=()
 if [[ "$personas_ok" == true ]]; then
-  persona_args=(--persona "user-a:$OSS_PERSONA_DIR/user-a.json" --persona "user-b:$OSS_PERSONA_DIR/user-b.json" --tier 2)
+  for p in "${OSS_AUTH_PERSONAS[@]}"; do
+    [[ -s "$OSS_PERSONA_DIR/$p.json" ]] && persona_args+=(--persona "$p:$OSS_PERSONA_DIR/$p.json")
+  done
+  persona_args+=(--tier 2)
 fi
-oss_say "running bounded scan: budget \$$BUDGET_USD / $BUDGET_REQUESTS requests / ${DURATION_MIN}m; origin $OSS_TARGET_ORIGIN only"
+oss_say "running bounded scan: budget \$$BUDGET_USD / $BUDGET_REQUESTS requests / ${DURATION_MIN}m; origin $OSS_TARGET_ORIGIN only; flags: $FEATURE_FLAGS"
 set +e
 # Hard wall-clock backstop: the CLI's own --timeout-sec plus 3 min for report export + shutdown. If the
 # scan ever stalls (e.g. a leaked listener after "complete"), the VM moves on instead of idling to the
 # overall harness timeout; SIGKILL follows 30s after SIGTERM.
-timeout -k 30s "$(( DURATION_MIN * 60 + 180 ))s" docker exec -w /app -e KOVO_ALLOW_LOCAL_LAB=1 "$CONTAINER" node "${NODE_FLAGS[@]}" \
+timeout -k 30s "$(( DURATION_MIN * 60 + 180 ))s" docker exec -w /app -e KOVO_ALLOW_LOCAL_LAB=1 "${feature_env[@]}" "$CONTAINER" node "${NODE_FLAGS[@]}" \
   scripts/cli.ts scan --local-lab --origin "$OSS_TARGET_ORIGIN" --repo "$REPO_DIR" "${persona_args[@]}" \
   --budget-usd "$BUDGET_USD" --budget-requests "$BUDGET_REQUESTS" --timeout-sec "$(( DURATION_MIN * 60 ))" \
   --fail-on critical --output-dir "$SCAN_OUT" > "$OSS_DIR/cli.log" 2>&1
@@ -886,10 +1031,12 @@ run_vm_dogfood() {
   transfer_key
 
   OSS_STEP="vm-driver"
-  local remote_cmd output rc=0 summary
-  remote_cmd="$(printf 'sudo env SMOKE_MODEL_NAME=%q SMOKE_MODEL_ENDPOINT=%q SMOKE_MODEL_ID=%q SMOKE_MODEL_PROTOCOL=%q bash /tmp/oss-dogfood/driver.sh %q %q %q %q %q %q %q' \
+  local remote_cmd output rc=0 summary feature_flags
+  feature_flags="$(oss_feature_flags)"
+  remote_cmd="$(printf 'sudo env SMOKE_MODEL_NAME=%q SMOKE_MODEL_ENDPOINT=%q SMOKE_MODEL_ID=%q SMOKE_MODEL_PROTOCOL=%q bash /tmp/oss-dogfood/driver.sh %q %q %q %q %q %q %q %q %q' \
     "OpenRouter $OSS_MODEL_ID" "$MODEL_ENDPOINT" "$OSS_MODEL_ID" "$MODEL_PROTOCOL" \
-    "$OSS_REF" "$OSS_KOVO_IMAGE" "$OSS_WORKER_IMAGE" "$OSS_BUDGET_USD" "$OSS_DURATION_MIN" "$OSS_BUDGET_REQUESTS" "$OSS_COMPOSE_BASE_URL")"
+    "$OSS_REF" "$OSS_KOVO_IMAGE" "$OSS_WORKER_IMAGE" "$OSS_BUDGET_USD" "$OSS_DURATION_MIN" "$OSS_BUDGET_REQUESTS" "$OSS_COMPOSE_BASE_URL" \
+    "$OSS_PERSONAS" "${feature_flags:-none}")"
   local overall_timeout=$(( OSS_DURATION_MIN * 60 + 3600 ))
   output="$(timeout --kill-after=30 "$overall_timeout" ssh "${SSH_OPTS[@]}" "$VM_USER@127.0.0.1" "$remote_cmd")" || rc=$?
   summary="$(printf '%s\n' "$output" | sed -n 's/^KOVO_OSS_SCORECARD=//p' | tail -n 1)"
@@ -899,8 +1046,8 @@ run_vm_dogfood() {
     --argjson ram "$OSS_RAM_MB" --argjson cpus "$OSS_CPUS" '. + {elapsed_s: $elapsed, model: $model, vm: {ram_mb: $ram, cpus: $cpus}}' <<<"$summary")"
   printf '\nOSS Dogfood Scorecard (%s @ %s)\n' "$OSS_TARGET" "$OSS_REF"
   jq '{target, ref, commit_sha, status, spend_usd, phase0_completed, endpoints_count, static_routes_count,
-    wb_hypotheses_count, wb_mode, wave2_turns, v9_tool_counts, confirmed: (.confirmed_findings | length),
-    durable_transcript_turns, personas_seeded, errors}' \
+    wb_hypotheses_count, wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts, feature_flags, confirmed: (.confirmed_findings | length),
+    durable_transcript_turns, personas_seeded, persona_matrix, errors}' \
     <<<"$OSS_SCORECARD_JSON"
   if [[ "$rc" -ne 0 ]]; then
     printf 'DOGFOOD: FAIL (driver exit %s)\n' "$rc"

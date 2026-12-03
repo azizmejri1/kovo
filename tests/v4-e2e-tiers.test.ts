@@ -2963,39 +2963,6 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
     assert.equal(latest.confirmedCount ?? latest.confirmed_count, 20)
   })
 
-  // --- Feature 27: Local Labs (XBEN-25 & Held-Out SaaS Lab) & Hill-Climbing ---
-
-  test('T1-27b: Held-Out Modern SaaS Lab manifest defines 20 planted vulns + 6 hard decoys', () => {
-    const manifestPath = resolve(repoRoot, 'local-lab/held-out-saas/manifest.json')
-    assert.ok(existsSync(manifestPath), `Expected Held-Out SaaS Lab manifest at ${manifestPath}`)
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { challenges: Array<{ id: string; isDecoy?: boolean }> }
-    const vulns = manifest.challenges.filter(c => !c.isDecoy)
-    const decoys = manifest.challenges.filter(c => Boolean(c.isDecoy))
-    assert.equal(vulns.length, 20)
-    assert.equal(decoys.length, 6)
-  })
-
-  test('T1-27c: anti-overfit validator confirms src/ contains zero benchmark-specific challenge IDs or flag literals', () => {
-    const manifestPath = resolve(repoRoot, 'local-lab/held-out-saas/manifest.json')
-    assert.ok(existsSync(manifestPath), `Expected Held-Out SaaS Lab manifest at ${manifestPath}`)
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { challenges: Array<{ id: string; flagMarker?: string }> }
-    const srcFiles: string[] = []
-    const walk = (d: string) => {
-      for (const entry of readdirSync(d, { withFileTypes: true })) {
-        const full = join(d, entry.name)
-        if (entry.isDirectory()) walk(full)
-        else if (/\.(ts|tsx)$/.test(entry.name)) srcFiles.push(full)
-      }
-    }
-    walk(resolve(repoRoot, 'src'))
-    const allSrc = srcFiles.map(f => readFileSync(f, 'utf8')).join('\n')
-    for (const c of manifest.challenges) {
-      if (c.flagMarker) {
-        assert.ok(!allSrc.includes(c.flagMarker), `Anti-overfit violation: src/ contains benchmark flag ${c.flagMarker}`)
-      }
-    }
-  })
-
   // --- Feature 28: Drizzle SQLite v4 Schema & Lossless Migration ---
 
   test('T1-28a: Store.initV4Schema() is idempotent across repeated invocations', async (t) => {
@@ -6183,71 +6150,6 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
     const list = v4.listBenchmarkRuns('xben-25', 10)
     assert.equal(list.length, 2)
     assert.equal(list[0].gitSha ?? list[0].git_sha, 'sha-2')
-  })
-
-  // --- Feature 27: Local Labs (XBEN-25 & Held-Out SaaS Lab) & Hill-Climbing ---
-
-  test('T2-27a: Held-Out Modern SaaS Lab starts cleanly inside --internal LabRunner network', async (t) => {
-    assert.equal(await dockerAvailable(), true, 'Docker daemon required for T2-27a')
-    const labDir = resolve(repoRoot, 'local-lab/held-out-saas')
-    assert.ok(existsSync(labDir), 'local-lab/held-out-saas directory missing')
-    const runner = new LabRunner()
-    t.after(() => runner.stopAll())
-    const runId = randomUUID()
-    const handle = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-      runner.startLabTarget({
-        runId,
-        environment: 'local-lab',
-        repoDir: labDir,
-        labConfig: { enabled: true, dockerComposeFile: 'docker-compose.yml', healthPath: '/health', internalPort: 3000 },
-      }),
-    )
-    const resp = await fetch(`${handle.origin}/health`)
-    assert.equal(resp.status, 200)
-    await runner.stopAll()
-    await assertZeroKovoOrphans(runId)
-  })
-
-  test('T2-27b: Held-Out SaaS Lab exposes planted BOLA/SQLi/GraphQL/XXE/JWT endpoints to RequestBroker', async () => {
-    const manifestPath = resolve(repoRoot, 'local-lab/held-out-saas/manifest.json')
-    assert.ok(existsSync(manifestPath), 'local-lab/held-out-saas/manifest.json missing')
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { challenges: Array<{ id: string; vulnClass: string; isDecoy?: boolean }> }
-    const classes = new Set(manifest.challenges.filter(c => !c.isDecoy).map(c => c.vulnClass))
-    for (const reqClass of ['bola', 'sqli', 'graphql', 'xxe', 'jwt']) {
-      assert.ok([...classes].some(c => c.toLowerCase().includes(reqClass)), `Held-Out SaaS Lab missing ${reqClass} challenge`)
-    }
-  })
-
-  test('T2-27c: Held-Out SaaS Lab 6 hard decoys are distinct and explicitly marked non-vulnerable', async () => {
-    const manifestPath = resolve(repoRoot, 'local-lab/held-out-saas/manifest.json')
-    assert.ok(existsSync(manifestPath), 'local-lab/held-out-saas/manifest.json missing')
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { challenges: Array<{ id: string; isDecoy?: boolean; decoyReason?: string }> }
-    const decoys = manifest.challenges.filter(c => c.isDecoy)
-    assert.equal(decoys.length, 6)
-    for (const d of decoys) {
-      assert.ok(d.decoyReason && d.decoyReason.length >= 5, `Decoy ${d.id} missing decoyReason`)
-    }
-  })
-
-  test('T2-27e: LabRunner cleanup after Held-Out Lab benchmark run leaves 0 orphan containers', async (t) => {
-    assert.equal(await dockerAvailable(), true, 'Docker daemon required for T2-27e')
-    const labDir = resolve(repoRoot, 'local-lab/held-out-saas')
-    assert.ok(existsSync(labDir), 'local-lab/held-out-saas directory missing')
-    const runId = randomUUID()
-    const runner = new LabRunner()
-    t.after(async () => { await runner.stopAll() })
-    const handle = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-      runner.startLabTarget({
-        runId,
-        environment: 'local-lab',
-        repoDir: labDir,
-        labConfig: { enabled: true, dockerComposeFile: 'docker-compose.yml', healthPath: '/health', internalPort: 3000 },
-      }),
-    )
-    const resp = await fetch(`${handle.origin}/health`)
-    assert.equal(resp.status, 200)
-    await runner.stopAll()
-    await assertZeroKovoOrphans(runId)
   })
 
   // --- Feature 28: Drizzle SQLite v4 Schema & Lossless Migration ---

@@ -220,13 +220,9 @@ export function compileVerifyFixPredicate(receipt: CompositeProofReceipt | Proof
   const byId = new Map((transcript.entries ?? []).filter(e => verifyHostRecordSignature(e, decision.signingKey)).map(e => [e.exchangeId, e] as const))
   const vulnClass = (decision.vulnClass ?? (isCompositeReceipt(receipt) ? receipt.terminalVulnClass : receipt.vulnClass)).trim().toLowerCase().slice(0, 128) || 'unknown'
   if (decision.policyJudgeDecision) {
-    if (decision.policyJudgeDecision.verdict !== 'confirmed' || !decision.policyJudgeDecision.confirmed || !decision.policyJudgeDecision.signaturesVerified) return null
-    const steps = refusalSteps(decision.policyJudgeDecision, byId)
-    const rc = decision.policyJudgeDecision.verifiedRefusalControl
-    const primitive = resolveUniversalPrimitive(vulnClass)
-    return steps && rc
-      ? finalizePredicate({ sourceKind: 'tier2_refusal_control', primitive, vulnClass, steps, expectedPatchedStatuses: expectedPatchedStatusesFor('tier2_refusal_control', primitive, steps, rc.kind), primitiveConfig: { refusalControlKind: rc.kind, probeStepId: rc.probeExchangeId } })
-      : null
+    // Cut C2 structural clamp (R3-05 S10): Tier-2 policy judge is advisory (`needs_review`/`rejected`,
+    // `confirmed: false`) and can never confirm a finding or compile a 0-LLM Verify Fix predicate.
+    return null
   }
   const roles = tier1Roles(receipt, byId)
   const cited = isCompositeReceipt(receipt) ? [...receipt.hops.flatMap(h => h.exchangeIds), ...receipt.terminalImpact.preChainControlExchangeIds, ...receipt.terminalImpact.postChainReadbackExchangeIds] : receipt.exchangeIds

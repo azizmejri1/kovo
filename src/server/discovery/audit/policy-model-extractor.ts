@@ -1,0 +1,517 @@
+/**
+ * v10 Phase 3a: polyglot whole-app Policy Model & Role-Restriction Premise Extractor.
+ *
+ * A zero-LLM, deterministic defensive-QA pass that reads the app's own authorization code (TS/JS, Python, Ruby,
+ * Go, PHP, Java) and produces:
+ *
+ *   - `rules`             one `can(role, action, objectType, scope)` row per recognized guard (decorators, role calls,
+ *                         role comparisons / flags, policy & ability checks, `before_action`, route middleware);
+ *   - `rolePremises`      explicit role-restriction premises (`whitebox_guard_premise` per role-guarded handler and
+ *                         `sibling_handler_premise` per lead). `intra_tenant_rbac_bfla` uses these premises; it never infers
+ *                         owner-only from a cross-tenant denial;
+ *   - `missingGuardLeads` sibling RBAC divergence: handlers on the SAME resource / controller enforce a privileged
+ *                         role while a privileged sibling enforces none. A clean twin, where every privileged handler
+ *                         carries the guard, yields zero leads.
+ *
+ * The patterns are language / framework grammar only, with no target-app identifiers. When a handler shows any authz
+ * or deny signal we cannot interpret, it is never a lead (conservative, 0-FP direction). The source walk is the
+ * bounded, secret-free `buildRepoSourceIndex`. Truncation is reported, never silent.
+ */
+import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
+import {
+  buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle,
+} from './data-access-obligations.ts'
+
+export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
+export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
+  | 'role_procedure' | 'policy_authorize' | 'before_action' | 'middleware' | 'policy_method' | 'permission_class' | 'dependency'
+export type PolicyScope = 'tenant' | 'global' | 'unknown'
+
+/** One extracted `can(role, action, objectType, scope)` authorization rule. */
+export interface PolicyRule {
+  readonly role: string; readonly action: string; readonly objectType: string; readonly scope: PolicyScope; readonly guardKind: PolicyGuardKind
+  readonly file: string; readonly line: number; readonly enclosingSymbol: string; readonly language: PolicyLanguage; readonly routeHint?: string
+}
+export interface ResourcePolicySummary {
+  readonly resource: string; readonly file: string; readonly language: PolicyLanguage; readonly handlers: number; readonly guardedHandlers: number
+  readonly roles: readonly string[]; readonly unguardedPrivileged: readonly string[]
+}
+/** Explicit role-restriction premise (white-box guard or sibling-handler evidence) for `intra_tenant_rbac_bfla`. */
+export interface ExtractedRolePremise {
+  readonly kind: 'whitebox_guard_premise' | 'sibling_handler_premise'; readonly resource: string; readonly operationHint: string
+  readonly requiredRoles: readonly string[]; readonly file: string; readonly line: number; readonly evidenceSummary: string
+}
+export interface MissingRoleGuardLead {
+  readonly id: string; readonly language: PolicyLanguage; readonly resource: string; readonly file: string; readonly line: number
+  readonly enclosingSymbol: string; readonly operationHint: string; readonly requiredRoles: readonly string[]; readonly guardedSiblings: readonly string[]
+  readonly confidence: 'high' | 'medium'; readonly reason: 'role_defining_mutation' | 'privileged_sibling_divergence'
+  readonly routeHint?: string; readonly rolePremise: ExtractedRolePremise
+}
+export interface PolicyModel {
+  readonly rules: readonly PolicyRule[]; readonly roleHierarchy: readonly string[]; readonly resourcePolicies: readonly ResourcePolicySummary[]
+  readonly missingGuardLeads: readonly MissingRoleGuardLead[]; readonly rolePremises: readonly ExtractedRolePremise[]
+  readonly truncated: boolean; readonly filesScanned: number
+}
+
+// ---- role vocabulary ------------------------------------------------------------------------------------------
+
+/** Canonical role ladder (most privileged first); `roleHierarchy` is the observed subset in this order. */
+const ROLE_RANK: readonly string[] = [
+  'superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff', 'billing', 'editor', 'member', 'viewer', 'guest',
+]
+const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff'])
+const ROLE_ALIASES: Readonly<Record<string, string>> = { superuser: 'superadmin', administrator: 'admin', sysadmin: 'superadmin' }
+const NAME_ROLE_WORDS: readonly string[] = ['superadmin', 'superuser', 'owner', 'admin', 'staff', 'manager', 'maintainer', 'moderator']
+
+const roleOf = (token: string): string | undefined => {
+  let t = token.toLowerCase().replace(/[^a-z0-9]/g, '')
+  if (t.startsWith('role') && t.length > 4) t = t.slice(4)
+  t = ROLE_ALIASES[t] ?? t
+  return ROLE_RANK.includes(t) ? t : undefined
+}
+const uniq = <T>(xs: readonly T[]): T[] => [...new Set(xs)]
+const rankRoles = (roles: readonly string[]): string[] =>
+  uniq(roles).sort((a, b) => (ROLE_RANK.indexOf(a) + 1 || 99) - (ROLE_RANK.indexOf(b) + 1 || 99) || a.localeCompare(b))
+/** Roles named explicitly in an argument / literal list (`'ADMIN'`, `Role.OWNER`, `:owner`, `ROLE_ADMIN`). */
+const rolesInArgs = (text: string): string[] => rankRoles(identifiersIn(text).map(roleOf).filter((r): r is string => !!r))
+/** Roles implied by an identifier name (`requireOrgAdmin`, `is_superuser`, `IsOrgOwner`, `adminProcedure`). */
+const rolesInName = (name: string): string[] => {
+  const lower = name.toLowerCase().replace(/[^a-z]/g, '')
+  if (lower.includes('ownership')) return []
+  const hits = NAME_ROLE_WORDS.filter(w => lower.includes(w)).map(w => ROLE_ALIASES[w] ?? w)
+  return rankRoles(hits.includes('superadmin') ? hits.filter(h => h !== 'admin') : hits)
+}
+const privRoles = (roles: readonly string[]): string[] => roles.filter(r => PRIVILEGED_ROLES.has(r))
+
+// ---- guard grammar ---------------------------------------------------------------------------------------------
+
+interface Guard {
+  readonly kind: PolicyGuardKind; roles: string[]; readonly line: number; action?: string; objectType?: string; readonly text: string
+  readonly refs?: readonly string[]; readonly only?: readonly string[]; readonly except?: readonly string[]
+}
+type GuardPart = Partial<Pick<Guard, 'roles' | 'action' | 'objectType' | 'refs'>>
+type GuardRule = readonly [RegExp, PolicyGuardKind, ReadonlySet<PolicyLanguage> | null, (m: RegExpExecArray, before: string) => GuardPart | undefined]
+
+const L = (...langs: PolicyLanguage[]): ReadonlySet<PolicyLanguage> => new Set(langs)
+const args = (s: string | undefined): GuardPart => ({ roles: rolesInArgs(s ?? '') })
+const named = (s: string | undefined): GuardPart => ({ roles: rolesInName(s ?? '') })
+/** True when a `role:` key sits inside a query filter (`where: { role: ... }`) rather than a write payload. */
+const inWhereCtx = (before: string): boolean => before.lastIndexOf('where') > Math.max(before.lastIndexOf('data'), before.lastIndexOf('values'))
+const AUTHN_ONLY = /^(?:IsAuthenticated|AllowAny|IsAuthenticatedOrReadOnly|permissions\.IsAuthenticated|permissions\.AllowAny)$/
+
+const GUARD_RULES: readonly GuardRule[] = [
+  [/@Roles\s*\(([^)]*)\)/g, 'role_decorator', L('typescript'), m => args(m[1])],
+  [/@(?:RequirePermissions?|Permissions|CheckPolicies|CheckAbility)\s*\(\s*['"]?([\w:.-]*)/g, 'permission_decorator', L('typescript'),
+    m => ({ action: m[1] || 'permission' })],
+  [/@PreAuthorize\(\s*"([^"]*)"/g, 'role_decorator', L('java'), m => args(m[1])],
+  [/@(?:Secured|RolesAllowed)\s*\(\s*\{?([^)}]*)/g, 'role_decorator', L('java'), m => args(m[1])],
+  [/\b(?:[rR]equire|[aA]ssert|[hH]as|[cC]heck|[eE]nsure)(?:Any)?Roles?\s*\(([^)]*)\)/g, 'role_call', null, m => args(m[1])],
+  [/\b(?:has_role\?|has_any_role\?|require_role|ensure_role|check_role)\s*\(?([^)\n]*)/g, 'role_call', L('ruby', 'python'), m => args(m[1])],
+  [/\b(?:require|assert|ensure|must|check|verify|only)\w{0,16}?(?:admin|owner|superuser|staff|manager|maintainer)\w*[!?]?/gi,
+    'role_call', null, m => named(m[0])],
+  [/\b(?:admin|owner|staff)_?only\b/gi, 'role_call', null, m => named(m[0])],
+  [/\b(?:is|can)_?(?:org|team|workspace|organi[sz]ation|project|account|super|site|tenant|instance)?_?(?:admin|owner|superuser|superadmin|staff)\b/gi,
+    'role_flag', null, m => named(m[0])],
+  [/\.(admin|owner|superuser|superadmin|staff|manager)\?/g, 'role_flag', L('ruby'), m => named(m[1])],
+  [/\b(?:admin|owner|superAdmin|orgAdmin|orgOwner|teamAdmin|teamOwner|workspaceAdmin|staff)Procedure\b/gi, 'role_procedure', L('typescript'), m => named(m[0])],
+  [/(?:\.|->|\[['":])(?:get)?role\w*['"]?\]?(?:\(\))?(?:\.\w+)?\s*(?:===|!==|==|!=|\.equals\()\s*([\w.:'"-]+)/gi, 'role_comparison', null, m => args(m[1])],
+  [/(['"][\w-]+['"]|\b[A-Z]\w*(?:\.|::)\w+)\s*(?:===|!==|==|!=)\s*[\w$?.>-]*(?:\.|->|\[['":])(?:get)?[rR]ole\b/g, 'role_comparison', null, m => args(m[1])],
+  [/\[([^\]]*)\]\s*\.(?:includes|include\?)\(\s*[\w$?.>-]*(?:\.|->)role\w*\s*\)/gi, 'role_comparison', null, m => args(m[1])],
+  [/(?:\.|\[['"])role\w*['"]?\]?\s+(?:not\s+)?in\s+[[({]([^\])}]*)/gi, 'role_comparison', L('python'), m => args(m[1])],
+  [/\brole\s*:\s*(?:\{\s*in\s*:\s*\[([^\]]*)\]|([\w.'"]+))/g, 'role_comparison', L('typescript'), (m, b) => (inWhereCtx(b) ? args(m[1] ?? m[2]) : undefined)],
+  [/\b(?:ability|abilities|caslAbility|currentAbility)\.(?:can|cannot)\s*\(\s*['"](\w+)['"]\s*,\s*['"]?(\w+)/g, 'ability_check', L('typescript'),
+    m => ({ action: m[1], objectType: m[2] })],
+  [/\bauthorize!\s*\(?\s*:(\w+)\s*,\s*@?(\w+)/g, 'ability_check', L('ruby'), m => ({ action: m[1], objectType: m[2] })],
+  [/\bauthorize[\s(]+@?(\w+)(?:\s*,\s*:(\w+)\??)?/g, 'policy_authorize', L('ruby'), m => ({ objectType: m[1], ...(m[2] ? { action: m[2] } : {}) })],
+  [/\$this->authorize\(\s*['"]([\w-]+)['"]/g, 'policy_authorize', L('php'), m => ({ action: m[1] })],
+  [/\bGate::(?:authorize|allows|denies|check|inspect|any)\(\s*\[?\s*['"]([\w-]+)['"]/g, 'policy_authorize', L('php'), m => ({ action: m[1] })],
+  [/->(?:can|cannot)\(\s*['"]([\w-]+)['"]/g, 'policy_authorize', L('php'), m => ({ action: m[1] })],
+  [/middleware\(\s*\[?\s*['"](can|role|permission|ability|abilities):([^'"]+)['"]/g, 'middleware', L('php'),
+    m => (m[1] === 'role' ? args(m[2]) : { action: (m[2] ?? '').split(',')[0] })],
+  [/@permission_required\(\s*['"]?([\w.:-]*)/g, 'permission_decorator', L('python'), m => ({ action: m[1] || 'permission' })],
+  [/@user_passes_test\(([^)\n]*)/g, 'role_call', L('python'), m => named(m[1])],
+  [/@(?:staff_member_required|superuser_required|admin_required)\b/g, 'role_decorator', L('python'), m => named(m[0])],
+  [/\bpermission_classes\s*=\s*[[(]([^\])]*)/g, 'permission_class', L('python'), m => {
+    const refs = (m[1] ?? '').split(',').map(s => s.trim()).filter(s => s && !AUTHN_ONLY.test(s))
+    return refs.length ? { roles: rankRoles(refs.flatMap(rolesInName)), refs: refs.map(r => r.split('.').pop()!), action: refs.join('|') } : undefined
+  }],
+  [/\b(?:Depends|Security)\(\s*(\w+)\s*(?:\(([^)]*)\))?/g, 'dependency', L('python'),
+    m => ({ roles: rankRoles([...rolesInArgs(m[2] ?? ''), ...rolesInName(m[1] ?? '')]), refs: [m[1] ?? ''] })],
+]
+const GUARD_PREFILTER_A = /role|admin|owner|permission|authori|abilit|staff|superuser|procedure|secured|gate::|middleware|depends/i
+const GUARD_PREFILTER_B = /security\(|passes_test|only|manager|maintainer|moderator|\bcan\b|->can/i
+const hasGuardWords = (text: string): boolean => GUARD_PREFILTER_A.test(text) || GUARD_PREFILTER_B.test(text)
+
+function detectGuards(text: string, lang: PolicyLanguage, line: number, pre = ''): Guard[] {
+  if (!hasGuardWords(text)) return []
+  const out: Guard[] = []
+  for (const [re, kind, langs, fn] of GUARD_RULES) {
+    if (langs && !langs.has(lang)) continue
+    re.lastIndex = 0
+    for (let m = re.exec(text); m; m = re.exec(text)) {
+      const g = fn(m, pre + text.slice(0, m.index))
+      if (g && ((g.roles?.length ?? 0) > 0 || g.action || g.objectType || (g.refs?.length ?? 0) > 0)) {
+        out.push({ kind, roles: g.roles ?? [], line, text: text.trim().slice(0, 160), ...(g.action ? { action: g.action } : {}),
+          ...(g.objectType ? { objectType: g.objectType } : {}), ...(g.refs ? { refs: g.refs } : {}) })
+      }
+    }
+  }
+  return out
+}
+
+/** `only:` / `except:` (Rails) and `->only([...])` / `->except([...])` (Laravel) action filters on a class-level guard. */
+function actionFilter(text: string, key: 'only' | 'except'): string[] | undefined {
+  const m = (key === 'only' ? /\bonly(?::\s*|\(\s*)\[?([^\]\n)]*)/ : /\bexcept(?::\s*|\(\s*)\[?([^\]\n)]*)/).exec(text)
+  return m ? identifiersIn(m[1] ?? '').map(s => s.toLowerCase()) : undefined
+}
+
+// ---- file structure: classes, handler units, routes ----------------------------------------------------------
+
+const LANG_BY_EXT: Readonly<Record<string, PolicyLanguage>> = {
+  '.ts': 'typescript', '.tsx': 'typescript', '.mts': 'typescript', '.cts': 'typescript', '.js': 'typescript', '.jsx': 'typescript', '.mjs': 'typescript',
+  '.cjs': 'typescript', '.py': 'python', '.rb': 'ruby', '.go': 'go', '.php': 'php', '.java': 'java', '.kt': 'java',
+}
+const STYLE: Readonly<Record<PolicyLanguage, SymbolStyle>> = { typescript: 'js', python: 'py', ruby: 'rb', go: 'go', php: 'php', java: 'java' }
+const CLASS_RE = /^\s*(?:export\s+)?(?:default\s+)?(?:(?:public|private|protected|final|abstract|static|sealed|open|data)\s+)*class\s+([A-Za-z_]\w*)(.*)$/
+const GO_RECV_RE = /^func\s*\(\s*\w*\s*\*?\s*(\w+)\s*\)/
+const HANDLER_CLASS_RE = /(?:Controller|Handlers?|Resource|ViewSet|APIView|Views?|Resolver|Router|Api|API|Endpoints?)$/
+const HANDLER_DIR_RE = /(?:^|\/)(?:controllers?|handlers?|routers?|routes?|views?|resolvers?|api|endpoints?|actions?|procedures?)(?:\/|[._-]|$)/i
+const HANDLER_FILE_RE = /(?:controller|handler|router|resolver|views|endpoint)s?\.\w+$/i
+const isHandlerPath = (rel: string): boolean => HANDLER_DIR_RE.test(rel) || HANDLER_FILE_RE.test(rel)
+const POLICY_CLASS_RE = /(?:Policy|Ability|Permission)$|^Is[A-Z]/
+const CTOR_NAMES: ReadonlySet<string> = new Set(['constructor', '__construct', 'initialize', '__init__', 'init', 'new'])
+const RES_SUFFIX_RE = /(?:Controller|Handlers?|Resource|ViewSet|APIView|Views?|Resolver|Router|Api|API|Endpoints?|Service|Procedures?|Policy)$/
+const GENERIC_STEMS: ReadonlySet<string> = new Set(
+  ['route', 'routes', 'index', 'handler', 'handlers', 'controller', 'views', 'api', 'router', 'page', 'actions', 'main'],
+)
+const PRIV_VERB_RE = /delete|destroy|remove|purge|revoke|ban|suspend|promote|demote|transfer|invite|grant|archive|impersonat/i
+const PRIV_OBJECT_RE = /role|billing|subscription|setting|permission|member|owner|admin|danger|plan/i
+/** Self-service flows (accept an invite, leave a team, edit own profile) are never privileged sibling candidates. */
+const SELF_SERVICE_RE = /accept|decline|leave|join|self|profile|password|login|logout|register|signup|verify|confirm|^me$|^own/i
+const KEEP_WITHOUT_ROLES: ReadonlySet<PolicyGuardKind> = new Set(
+  ['permission_decorator', 'permission_class', 'policy_authorize', 'ability_check', 'middleware'],
+)
+const ROLE_WRITE_RE = /\brole['"]?\s*(?:=>|:)|(?:\.|->)role\s*=(?!=)|\bset_?role\s*\(|\[['"]role['"]\]\s*=(?!=)/i
+const WRITE_VERB_RE = /\b(?:update|create|save|upsert|insert|set|assign|promote|demote|change|patch|put)\w*[!?]?\s*\(|\.(?:update|save|create)\w*[!?]?\b/i
+/** Any authz / deny signal we may not interpret: such a handler is never a lead (conservative). */
+const DENY_SIGNAL_RE =
+  /authori[sz]e|permission|forbidden|access_?denied|accessdenied|permissiondenied|unauthori[sz]ed|statusforbidden|\b403\b|policy|ability|\bcan\?|abort\(/i
+const ROUTE_DECO_RE = /@(?:(Get|Post|Put|Patch|Delete|All)(?:Mapping)?|\w+\.(get|post|put|patch|delete|route))\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]?([^'")]*)/
+const CLASS_PREFIX_RE = /@(?:Controller|RequestMapping|RestController)\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]([^'"]*)['"]/
+const NEXT_VERBS: ReadonlySet<string> = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
+
+const resKey = (s: string): string => s.replace(/[^A-Za-z0-9]/g, '').toLowerCase()
+const normRes = (cls: string): string => resKey(cls.replace(RES_SUFFIX_RE, '')) || resKey(cls)
+function fileRes(rel: string): string {
+  const parts = rel.split('/'), stem = (parts[parts.length - 1] ?? '').replace(/\.[^.]+$/, '')
+    .replace(/[._-]?(?:controller|handlers?|router|routes?|views?|resolver|api|endpoints?|actions?|procedures?|service)$/i, '')
+  return resKey(!stem || GENERIC_STEMS.has(stem.toLowerCase()) ? (parts[parts.length - 2] ?? stem) : stem)
+}
+const stripStrings = (l: string): string => l.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""').replace(/\/\/.*$/, '')
+const indentOf = (l: string): number => l.length - l.trimStart().length
+const joinPath = (a = '', b = ''): string => `/${[a, b].map(s => s.replace(/^\/+|\/+$/g, '')).filter(Boolean).join('/')}`
+
+/** Last line (0-based) of the block opened at `start`: brace balance, or indentation for Python / Ruby. */
+function blockEnd(lines: readonly string[], start: number, brace: boolean): number {
+  if (!brace) {
+    const ind = indentOf(lines[start] ?? '')
+    for (let i = start + 1; i < lines.length; i += 1) {
+      const t = (lines[i] ?? '').trim()
+      if (t && !t.startsWith('#') && indentOf(lines[i] ?? '') <= ind) return t === 'end' ? i : i - 1
+    }
+    return lines.length - 1
+  }
+  let depth = 0, opened = false
+  for (let i = start; i < lines.length && i - start < 4_000; i += 1) {
+    const s = stripStrings(lines[i] ?? ''), t = s.trim()
+    for (const ch of s) { if (ch === '{') { depth += 1; opened = true } else if (ch === '}') depth -= 1 }
+    if (depth < 0) return i
+    if (opened && depth === 0 && (i === start ? t.endsWith('}') : t.startsWith('}') || t.endsWith('}'))) return i
+    if (!opened && (t.endsWith(';') || i - start >= 6)) return i
+  }
+  return Math.min(lines.length - 1, start + 4_000)
+}
+
+interface ClassInfo { readonly name: string; readonly start: number; readonly end: number; readonly ext: string; readonly prefix?: string }
+interface Unit {
+  readonly name: string; readonly file: string; readonly lang: PolicyLanguage; readonly start: number; readonly end: number; readonly deco: number
+  readonly cls?: string; readonly resource: string; readonly isPrivate: boolean; readonly policyClass: boolean; readonly handlerLike: boolean
+  readonly mutatesRole: boolean; readonly denySignal: boolean; readonly tokens: ReadonlySet<string>; guards: Guard[]; routeHint?: string; ambiguous?: boolean
+}
+interface ParsedFile { readonly file: string; readonly lang: PolicyLanguage; readonly units: Unit[]; readonly classGuards: Array<{ cls: string; g: Guard }> }
+
+function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
+  const lines = f.text.split('\n'), brace = lang !== 'python' && lang !== 'ruby', style = STYLE[lang]
+  // Route-registration lines bind their guards to the registered handler (see `collectRoutes`), not to the enclosing function.
+  const lineGuards = lines.map((l, i) => (isRouteLine(l) ? [] : detectGuards(l, lang, i + 1, `${lines[i - 2] ?? ''}\n${lines[i - 1] ?? ''}\n`)))
+  const classes: ClassInfo[] = []
+  lines.forEach((l, i) => {
+    const m = CLASS_RE.exec(l)
+    if (!m || (lang === 'typescript' && /^\s*\*|\/\//.test(l))) return
+    let prefix: string | undefined
+    for (let j = i - 1; j >= 0 && i - j <= 6 && /^\s*(@|#\[|$)/.test(lines[j] ?? ''); j -= 1) prefix ??= CLASS_PREFIX_RE.exec(lines[j] ?? '')?.[1]
+    classes.push({ name: m[1]!, start: i, end: blockEnd(lines, i, brace), ext: m[2] ?? '', ...(prefix !== undefined ? { prefix } : {}) })
+  })
+  const classAt = (i: number): ClassInfo | undefined => classes.filter(c => c.start < i && i <= c.end).sort((a, b) => b.start - a.start)[0]
+  const privateMarks = lang === 'ruby' ? lines.flatMap((l, i) => (/^\s*(?:private|protected)\s*$/.test(l) ? [i] : [])) : []
+  const useServer = /^\s*['"]use server['"]/m.test(f.text)
+  const units: Unit[] = [], covered = new Uint8Array(lines.length)
+  for (let i = 0, lastEnd = -1; i < lines.length; i += 1) {
+    if (i <= lastEnd) continue
+    const raw = lines[i] ?? '', name = enclosingSymbolAt([raw], 1, style).name
+    if (name === '(module)' || (lang === 'typescript' && /^\s*(?:if|for|while|switch|catch|return)\b/.test(raw))) continue
+    const end = blockEnd(lines, i, brace), c = classAt(i)
+    let deco = i
+    while (deco > 0 && i - deco < 8) {
+      const t = (lines[deco - 1] ?? '').trim()
+      const decoAbove = lines.slice(Math.max(0, deco - 5), deco - 1).some(x => /^\s*@/.test(x))
+      const continuation = decoAbove && !/[;{}]$/.test(t) && enclosingSymbolAt([t], 1, style).name === '(module)'
+      const ok = /^(?:@|#)/.test(t) || t === '' || (brace && (/^(?:\*|\/)/.test(t) || continuation))
+      if (!ok || (c && deco - 1 <= c.start)) break
+      deco -= 1
+    }
+    const cls = c?.name ?? (lang === 'go' ? GO_RECV_RE.exec(raw.trim())?.[1] : undefined)
+    const isCtor = CTOR_NAMES.has(name)
+    lastEnd = end
+    if (!isCtor) for (let k = deco; k <= end; k += 1) covered[k] = 1
+    if (isCtor) continue
+    const body = lines.slice(deco, end + 1), text = body.join('\n'), t0 = raw.trim()
+    const isPrivate = /^(?:private|protected)\b|^#/.test(t0) || (lang === 'python' && name.startsWith('_'))
+      || privateMarks.some(p => p < i && (!c || p > c.start))
+    let routeHint: string | undefined
+    for (const l of lines.slice(deco, i + 1)) {
+      const m = ROUTE_DECO_RE.exec(l)
+      if (m) { routeHint = `${(m[1] ?? m[2] ?? 'ANY').toUpperCase().replace('ROUTE', 'ANY').replace('ALL', 'ANY')} ${joinPath(c?.prefix, m[3])}`; break }
+    }
+    if (!routeHint && NEXT_VERBS.has(name) && /(?:^|\/)app\/(.*)\/route\.\w+$/.test(f.rel)) {
+      routeHint = `${name} ${joinPath(/(?:^|\/)app\/(.*)\/route\.\w+$/.exec(f.rel)![1]!.split('/').filter(s => !/^\(.*\)$/.test(s)).join('/'))}`
+    }
+    const mutatesRole = body.some((l, k) => ROLE_WRITE_RE.test(l) && !inWhereCtx(`${body[k - 1] ?? ''}${l.split(/\brole\b/i)[0]}`)
+      && (WRITE_VERB_RE.test(l) || WRITE_VERB_RE.test(body[k - 1] ?? '')))
+    const policyClass = !!cls && (POLICY_CLASS_RE.test(cls) || /BasePermission/.test(c?.ext ?? ''))
+    units.push({
+      name, file: f.rel, lang, start: i + 1, end: end + 1, deco: deco + 1, ...(cls ? { cls } : {}), resource: cls ? normRes(cls) : fileRes(f.rel),
+      isPrivate, policyClass, mutatesRole, denySignal: DENY_SIGNAL_RE.test(lines.slice(i + 1, end + 1).join('\n')), tokens: new Set(identifiersIn(text)),
+      guards: lineGuards.slice(deco, end + 1).flat(), ...(routeHint ? { routeHint } : {}),
+      handlerLike: !policyClass && (!!routeHint || useServer || /procedure/i.test(t0) || (cls ? HANDLER_CLASS_RE.test(cls) : isHandlerPath(f.rel))),
+    })
+  }
+  const classGuards: Array<{ cls: string; g: Guard }> = []
+  for (const c of classes) {
+    const scoped = (i: number, gs: readonly Guard[]): void => {
+      const only = actionFilter(lines[i] ?? '', 'only'), except = actionFilter(lines[i] ?? '', 'except')
+      for (const g of gs) classGuards.push({ cls: c.name, g: { ...g, ...(only ? { only } : {}), ...(except ? { except } : {}) } })
+    }
+    for (let j = c.start - 1; j >= 0 && c.start - j <= 6 && /^\s*(@|#\[|$)/.test(lines[j] ?? ''); j -= 1) scoped(j, lineGuards[j] ?? [])
+    for (let i = c.start + 1; i <= c.end; i += 1) {
+      if (covered[i]) continue
+      const ba = /\bbefore_action\s+:(\w+[!?]?)/.exec(lines[i] ?? '')
+      const gs: Guard[] = ba
+        ? [{ kind: 'before_action', roles: rolesInName(ba[1]!), line: i + 1, action: ba[1]!, text: (lines[i] ?? '').trim(),
+            refs: [ba[1]!.replace(/[!?]$/, '')] }]
+        : []
+      scoped(i, [...gs, ...(lineGuards[i] ?? [])])
+    }
+  }
+  return { file: f.rel, lang, units, classGuards }
+}
+
+interface RouteEntry { readonly hint: string; readonly guards: Guard[] }
+const RAILS_ROUTE_RE = /\b(get|post|put|patch|delete)\s+['"]([^'"]+)['"]\s*,\s*to:\s*['"]([\w/]+)#(\w+)['"]/
+const LARAVEL_ROUTE_RE = /Route::(get|post|put|patch|delete|any)\(\s*['"]([^'"]+)['"]\s*,\s*\[\s*(\w+)::class\s*,\s*['"](\w+)['"]\s*\]\s*\)(.*)$/
+const GENERIC_ROUTE_RE = /\.(get|post|put|patch|delete|Get|Post|Put|Patch|Delete|GET|POST|PUT|PATCH|DELETE|HandleFunc|Handle)\(\s*['"`](\/[^'"`]*)['"`]\s*,(.*)/
+const isRouteLine = (l: string): boolean => RAILS_ROUTE_RE.test(l) || LARAVEL_ROUTE_RE.test(l) || GENERIC_ROUTE_RE.test(l)
+const ROUTE_FILE_RE = /Route::|routes\.draw|\.(?:get|post|put|patch|delete|Get|Post|Put|Patch|Delete|HandleFunc|Handle)\(\s*['"`]\//
+
+/** Route registrations (Rails / Laravel / Express / Go) keyed `resource#action` and `#handler`, with route-level + group guards. */
+function collectRoutes(f: RepoSourceFile, lang: PolicyLanguage, into: Map<string, RouteEntry[]>): void {
+  const lines = f.text.split('\n'), scopes: Array<{ minDepth: number; guards: Guard[] }> = []
+  let depth = 0
+  lines.forEach((l, i) => {
+    const before = depth, gs = detectGuards(l, lang, i + 1)
+    const rails = RAILS_ROUTE_RE.exec(l), lara = rails ? null : LARAVEL_ROUTE_RE.exec(l), gen = rails || lara ? null : GENERIC_ROUTE_RE.exec(l)
+    for (const ch of stripStrings(l)) { if (ch === '{') depth += 1; else if (ch === '}') depth -= 1 }
+    while (scopes.length && depth < scopes[scopes.length - 1]!.minDepth) scopes.pop()
+    const active = scopes.flatMap(s => s.guards)
+    const add = (key: string, method: string, path: string, own: Guard[]): void => {
+      const list = into.get(key) ?? []
+      const verb = method.toUpperCase().replace('HANDLEFUNC', 'ANY').replace('HANDLE', 'ANY')
+      list.push({ hint: `${verb} ${path}`, guards: [...active, ...own] }); into.set(key, list)
+    }
+    if (rails) add(`${resKey(rails[3]!.split('/').pop()!)}#${rails[4]!.toLowerCase()}`, rails[1]!, rails[2]!, gs)
+    else if (lara) add(`${normRes(lara[3]!)}#${lara[4]!.toLowerCase()}`, lara[1]!, joinPath('', lara[2]!), detectGuards(lara[5] ?? '', lang, i + 1))
+    else if (gen) { const h = identifiersIn(gen[3] ?? '').pop(); if (h) add(`#${h.toLowerCase()}`, gen[1]!, gen[2]!, gs) }
+    else if (gs.length && /\b(?:group|Group|use|Use)\s*\(/.test(l)) scopes.push({ minDepth: depth > before ? before + 1 : before, guards: gs })
+  })
+}
+
+// ---- assembly ---------------------------------------------------------------------------------------------------
+
+const verbOf = (name: string): string => {
+  const n = name.toLowerCase()
+  if (/delete|destroy|remove|purge|revoke/.test(n)) return 'delete'
+  if (/update|edit|patch|set|change|promote|demote|transfer|move|assign/.test(n)) return 'update'
+  if (/create|add|invite|new|store|post/.test(n)) return 'create'
+  return /list|index|show|get|find|read|view|fetch/.test(n) ? 'read' : 'manage'
+}
+const scopeOf = (text: string, roles: readonly string[]): PolicyScope =>
+  roles.includes('superadmin') || /superuser|super_?admin|is_staff|site_?admin|instance_?admin|sysadmin/i.test(text) ? 'global'
+    : /org|team|workspace|tenant|member|project|account/i.test(text) ? 'tenant' : 'unknown'
+const fnv = (s: string): string => {
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i += 1) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0 }
+  return h.toString(16).padStart(8, '0')
+}
+
+/** Extract the whole-app policy model (rules, role premises, sibling RBAC divergence leads) from a repo root or a prebuilt index. */
+export function extractPolicyModel(input: {
+  readonly repoRoot?: string; readonly index?: RepoSourceIndex; readonly env?: Readonly<Record<string, string | undefined>>
+  /** Explicit caps (clamped to the hard ceilings in `run-safety-budgets.ts`); otherwise `KOVO_POLICY_*` env, then defaults. */
+  readonly limits?: PolicyModelScanOverrides
+}): PolicyModel {
+  const lim = resolvePolicyModelScanBudget({ env: input.env ?? process.env, ...(input.limits ? { overrides: input.limits } : {}) })
+  const index = input.index ?? (input.repoRoot ? buildRepoSourceIndex(input.repoRoot, lim.walk) : undefined)
+  if (!index) return { rules: [], roleHierarchy: [], resourcePolicies: [], missingGuardLeads: [], rolePremises: [], truncated: false, filesScanned: 0 }
+  const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry[]>()
+  let truncated = index.truncated
+  for (const f of index.files) {
+    const lang = LANG_BY_EXT[f.ext]
+    if (!lang) continue
+    if (ROUTE_FILE_RE.test(f.text)) collectRoutes(f, lang, routes)
+    if (hasGuardWords(f.text) || isHandlerPath(f.rel)) parsed.push(parseFile(f, lang))
+  }
+  const units = parsed.flatMap(p => p.units)
+  // Helper guards (`require_owner!`, `requireOrgAdmin()`, DRF `IsOrgOwner`) and policy abilities (Pundit / Laravel / Gate).
+  const helperRoles = new Map<string, string[]>(), policyRoles = new Map<string, string[]>()
+  const addRoles = (m: Map<string, string[]>, k: string, roles: readonly string[]): void => {
+    if (roles.length) m.set(k, rankRoles([...(m.get(k) ?? []), ...roles]))
+  }
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const u of units) {
+      const roles = privRoles([...u.guards.flatMap(g => g.roles), ...[...helperRoles].filter(([h]) => h !== u.name && u.tokens.has(h)).flatMap(([, r]) => r)])
+      if (u.policyClass && u.cls) {
+        addRoles(helperRoles, u.cls, roles.length ? roles : privRoles(rolesInName(u.cls)))
+        if (/(?:Policy|Ability)$/.test(u.cls)) {
+          addRoles(policyRoles, u.name.toLowerCase(), roles); addRoles(policyRoles, `${normRes(u.cls)}.${u.name.toLowerCase()}`, roles)
+        }
+      } else if (!u.handlerLike || /^(?:require|assert|ensure|check|authori[sz]e|must|verify|guard|only|is|has|can)|(?:required|only|guard)$/i.test(u.name)) {
+        if (/require|assert|ensure|check|authori|must|verify|guard|only|admin|owner|staff|role/i.test(u.name)) addRoles(helperRoles, u.name, roles)
+      }
+    }
+  }
+  for (const f of index.files) {
+    if (f.ext !== '.php' || !f.text.includes('Gate::define')) continue
+    for (const m of f.text.matchAll(/Gate::define\(\s*['"]([\w-]+)['"]([\s\S]{0,600}?)\}\s*\)/g)) {
+      addRoles(policyRoles, m[1]!.toLowerCase(), privRoles(m[2]!.split('\n').flatMap(l => detectGuards(l, 'php', 0)).flatMap(g => g.roles)))
+    }
+  }
+  const resolve = (g: Guard, unit?: Unit): Guard => {
+    const roles = [...g.roles, ...(g.refs ?? []).flatMap(r => helperRoles.get(r) ?? [])]
+    if (g.kind === 'policy_authorize' || g.kind === 'middleware' || g.kind === 'ability_check') {
+      const action = (g.action ?? unit?.name ?? '').toLowerCase().replace(/\?$/, '')
+      roles.push(...(policyRoles.get(`${resKey(g.objectType ?? '')}.${action}`) ?? policyRoles.get(action) ?? []))
+    }
+    return { ...g, roles: rankRoles(roles) }
+  }
+  const nameOwners = new Map<string, Set<string>>()
+  for (const u of units) if (u.handlerLike) nameOwners.set(u.name.toLowerCase(), (nameOwners.get(u.name.toLowerCase()) ?? new Set()).add(u.resource))
+  for (const p of parsed) {
+    for (const u of p.units) {
+      const lname = u.name.toLowerCase(), helperHits = [...helperRoles].filter(([h]) => h !== u.name && !helperRoles.has(u.name) && u.tokens.has(h))
+      const classGs = p.classGuards.filter(x => x.cls === u.cls && (!x.g.only || x.g.only.includes(lname)) && !(x.g.except ?? []).includes(lname)).map(x => x.g)
+      const exact = routes.get(`${u.resource}#${lname}`) ?? [], byName = u.handlerLike ? routes.get(`#${lname}`) ?? [] : []
+      if (byName.some(r => r.guards.length) && (nameOwners.get(lname)?.size ?? 0) > 1) u.ambiguous = true
+      u.routeHint ??= (exact[0] ?? byName[0])?.hint
+      u.guards = [
+        ...u.guards, ...classGs, ...[...exact, ...byName].flatMap(r => r.guards),
+        ...helperHits.map(([h, roles]) => ({ kind: 'role_call' as const, roles, line: u.start, text: h, refs: [h] })),
+      ].map(g => resolve(g, u))
+        .filter(g => g.roles.length > 0 || KEEP_WITHOUT_ROLES.has(g.kind)
+          || (g.kind === 'before_action' && /authori|permission|polic|access/i.test(g.action ?? '')))
+        .filter((g, k, all) => all.findIndex(o => o.line === g.line && o.roles.join() === g.roles.join() && (o.action ?? '') === (g.action ?? '')) === k)
+    }
+  }
+  // Rules.
+  const rules: PolicyRule[] = []
+  for (const u of units) {
+    for (const g of u.guards) {
+      for (const role of g.roles.length ? g.roles : [g.kind === 'permission_decorator' || g.kind === 'permission_class' ? 'permission' : 'policy']) {
+        if (rules.length >= lim.maxRules) { truncated = true; break }
+        rules.push({ role, action: g.action ?? (u.policyClass ? u.name : verbOf(u.name)), objectType: g.objectType ?? (u.cls ? normRes(u.cls) : u.resource),
+          scope: scopeOf(`${g.text} ${u.resource}`, g.roles), guardKind: u.policyClass && g.kind === 'role_comparison' ? 'policy_method' : g.kind,
+          file: u.file, line: g.line, enclosingSymbol: u.name, language: u.lang, ...(u.routeHint ? { routeHint: u.routeHint } : {}) })
+      }
+    }
+  }
+  // Resources, premises, sibling RBAC divergence leads.
+  const groups = new Map<string, Unit[]>()
+  for (const u of units) {
+    if (u.handlerLike && !u.isPrivate && !helperRoles.has(u.name)) groups.set(`${u.file}|${u.resource}`, [...(groups.get(`${u.file}|${u.resource}`) ?? []), u])
+  }
+  const resourcePolicies: ResourcePolicySummary[] = [], rolePremises: ExtractedRolePremise[] = [], missingGuardLeads: MissingRoleGuardLead[] = []
+  const urPriv = (u: Unit): string[] => privRoles(u.guards.flatMap(g => g.roles))
+  const isPriv = (u: Unit): boolean => u.mutatesRole
+    || (!SELF_SERVICE_RE.test(u.name) && (PRIV_VERB_RE.test(u.name) || (PRIV_OBJECT_RE.test(u.name) && !['read', 'manage'].includes(verbOf(u.name)))))
+  const pushPremise = (p: ExtractedRolePremise): void => { if (rolePremises.length < lim.maxPremises) rolePremises.push(p); else truncated = true }
+  for (const hs of groups.values()) {
+    const guarded = hs.filter(u => urPriv(u).length > 0), priv = hs.filter(isPriv), first = hs[0]!
+    if (!hs.some(u => u.guards.length > 0)) continue
+    if (resourcePolicies.length < lim.maxResources) {
+      resourcePolicies.push({
+        resource: first.resource, file: first.file, language: first.lang, handlers: hs.length, guardedHandlers: hs.filter(u => u.guards.length).length,
+        roles: rankRoles(hs.flatMap(u => u.guards.flatMap(g => g.roles))),
+        unguardedPrivileged: priv.filter(u => !u.guards.length && !u.ambiguous).map(u => u.name),
+      })
+    } else truncated = true
+    for (const u of guarded) {
+      const g = u.guards.find(x => privRoles(x.roles).length)!
+      pushPremise({
+        kind: 'whitebox_guard_premise', resource: u.resource, operationHint: u.routeHint ?? u.name, requiredRoles: urPriv(u), file: u.file, line: g.line,
+        evidenceSummary: `${g.kind} on ${u.name} requires ${urPriv(u).join('|')}`,
+      })
+    }
+    for (const c of priv) {
+      if (c.guards.length || c.denySignal || c.ambiguous) continue
+      const sibs = guarded.filter(u => u !== c), guardedPriv = sibs.filter(isPriv).length
+      if (!sibs.length) continue
+      const share = guardedPriv / Math.max(1, priv.length - 1)
+      const reason = c.mutatesRole ? 'role_defining_mutation' as const : 'privileged_sibling_divergence' as const
+      const confidence = c.mutatesRole || (sibs.length >= 3 && guardedPriv >= 2 && share >= 0.6) ? 'high' as const
+        : sibs.length >= 2 && guardedPriv >= 1 ? 'medium' as const : undefined
+      if (!confidence) continue
+      const counts = new Map<string, number>()
+      for (const s of sibs) for (const r of urPriv(s)) counts.set(r, (counts.get(r) ?? 0) + 1)
+      const requiredRoles = rankRoles([...counts].filter(([, n]) => n * 2 >= sibs.length).map(([r]) => r))
+      const names = sibs.slice(0, 6).map(s => s.name), operationHint = c.routeHint ?? `${verbOf(c.name)} ${c.resource} (${c.name})`
+      const rolePremise: ExtractedRolePremise = {
+        kind: 'sibling_handler_premise', resource: c.resource, operationHint, requiredRoles, file: c.file, line: c.start,
+        evidenceSummary: `${sibs.length} sibling handler(s) on ${c.resource} (${names.join(', ')}) enforce ${requiredRoles.join('|')}; `
+          + `${c.name} enforces no role guard${c.mutatesRole ? ' and performs a role-defining mutation' : ''}`,
+      }
+      if (missingGuardLeads.length >= lim.maxLeads) { truncated = true; break }
+      pushPremise(rolePremise)
+      missingGuardLeads.push({ id: `rbac_${fnv(`${c.file}:${c.start}:${c.name}`)}`, language: c.lang, resource: c.resource, file: c.file, line: c.start,
+        enclosingSymbol: c.name, operationHint, requiredRoles, guardedSiblings: names, confidence, reason, ...(c.routeHint ? { routeHint: c.routeHint } : {}),
+        rolePremise,
+      })
+    }
+  }
+  // CanCanCan ability rows (`can :manage, Project if user.admin?`) are rules without a handler unit.
+  for (const f of index.files) {
+    if (f.ext !== '.rb' || !/^\s*can\s+:/m.test(f.text)) continue
+    f.text.split('\n').forEach((l, i, ls) => {
+      const m = /^\s*can\s+:(\w+)\s*,\s*([\w:]+)/.exec(l)
+      if (!m || rules.length >= lim.maxRules) return
+      const ctx = [l, ...ls.slice(Math.max(0, i - 3), i).filter(x => /\bif\b|\bwhen\b/.test(x))].join(' ')
+      const roles = rankRoles([...detectGuards(ctx, 'ruby', i + 1).flatMap(g => g.roles), ...rolesInArgs(/has_role\?\s*\(?\s*:(\w+)/.exec(ctx)?.[1] ?? '')])
+      for (const role of roles.length ? roles : ['user']) {
+        rules.push({ role, action: m[1]!, objectType: m[2]!, scope: scopeOf(ctx, roles), guardKind: 'ability_check', file: f.rel, line: i + 1,
+          enclosingSymbol: enclosingSymbolAt(ls, i + 1, 'rb').name, language: 'ruby' })
+      }
+    })
+  }
+  return {
+    rules, roleHierarchy: rankRoles(rules.map(r => r.role).filter(r => ROLE_RANK.includes(r))), resourcePolicies, missingGuardLeads, rolePremises,
+    truncated, filesScanned: index.files.length,
+  }
+}

@@ -39,7 +39,7 @@ export interface OrmScopingFinding {
   readonly cohort: { readonly withScope: number; readonly total: number }
   readonly siblingExamples: ReadonlyArray<{ readonly file: string; readonly line: number; readonly tenantPredicates: readonly string[] }>
 }
-export type ObligationLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'java'
+export type ObligationLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'java' | 'php'
 export type DataAccessObligationKind = 'unscoped_entity_lookup' | 'unverified_secondary_fk_binding' | 'permissive_schema_mass_assignment'
 export type ObligationSeverity = 'high' | 'medium' | 'low'
 
@@ -271,7 +271,7 @@ export function tenantStemsIn(text: string): string[] {
   return [...out]
 }
 
-export type SymbolStyle = 'js' | 'py' | 'rb' | 'go' | 'java'
+export type SymbolStyle = 'js' | 'py' | 'rb' | 'go' | 'java' | 'php'
 const JS_DECL_PREFIXES = ['function ', 'async function ', 'export function ', 'export async function ', 'export default async function ', 'export default function ']
 
 /** Nearest enclosing function / method / procedure symbol at or above `line` (1-based); `'(module)'` when none. */
@@ -286,6 +286,14 @@ export function enclosingSymbolAt(lines: readonly string[], line: number, style:
 
 function symbolNameOf(t: string, style: SymbolStyle): string | undefined {
   const firstIdent = (s: string): string | undefined => identifiersIn(s)[0]
+  if (style === 'php') {
+    // `public function show(Request $request)` / `function &ref()`; closures (`function (Blueprint $t)`) are not symbols.
+    const at = t.startsWith('function ') ? 0 : t.indexOf(' function ') + 1
+    if (at < 0 || (at === 0 && !t.startsWith('function '))) return undefined
+    let j = at + 9
+    while (t[j] === ' ' || t[j] === '&') j += 1
+    return identifierAt(t, j) || undefined
+  }
   if (style === 'py') return t.startsWith('def ') || t.startsWith('async def ') ? firstIdent(t.slice(t.indexOf('def ') + 4)) : undefined
   if (style === 'rb') return t.startsWith('def ') ? identifiersIn(t.slice(4)).filter(x => x !== 'self')[0] : undefined
   if (style === 'go') {
@@ -350,7 +358,7 @@ export function obligationId(kind: DataAccessObligationKind, file: string, line:
 // ---- bounded repo-root walk ----------------------------------------------------------------------------------
 
 const SOURCE_EXTS: ReadonlySet<string> = new Set([
-  '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rb', '.go', '.java', '.kt', '.prisma', '.graphql', '.gql',
+  '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rb', '.go', '.java', '.kt', '.php', '.prisma', '.graphql', '.gql',
 ])
 const WALK_SKIP_DIRS: ReadonlySet<string> = new Set([
   'node_modules', '.git', 'dist', 'build', 'out', '.next', '.nuxt', '.svelte-kit', '.turbo', 'coverage', 'vendor', '__pycache__', 'venv', '.venv',
@@ -360,9 +368,38 @@ const WALK_SKIP_DIRS: ReadonlySet<string> = new Set([
 const isTestFile = (name: string): boolean => {
   const n = name.toLowerCase()
   return n.includes('.test.') || n.includes('.spec.') || n.endsWith('_test.go') || n.startsWith('test_') || n.endsWith('_test.py') || n.endsWith('_spec.rb')
-    || n.endsWith('test.java') || n.endsWith('.d.ts') || n.endsWith('.stories.tsx') || n.endsWith('.min.js')
+    || n.endsWith('test.java') || n.endsWith('test.php') || n.endsWith('.d.ts') || n.endsWith('.stories.tsx') || n.endsWith('.min.js')
 }
 const extOf = (name: string): string => { const dot = name.lastIndexOf('.'); return dot > 0 ? name.slice(dot).toLowerCase() : '' }
+
+/** Directory-name tokens walked first (server tier) / last (client tier); everything else sits in between. */
+const SERVER_WALK_TOKENS: ReadonlySet<string> = new Set([
+  'server', 'servers', 'backend', 'backends', 'api', 'apis', 'prisma', 'orm', 'graphql', 'trpc', 'resolver', 'resolvers',
+  'controller', 'controllers', 'model', 'models', 'handler', 'handlers', 'route', 'routes', 'action', 'actions',
+])
+const CLIENT_WALK_TOKENS: ReadonlySet<string> = new Set([
+  'front', 'frontend', 'frontends', 'ui', 'web', 'webapp', 'website', 'client', 'clients', 'mobile', 'doc', 'docs',
+  'storybook', 'stories', 'test', 'tests', 'e2e',
+])
+/** Name tokens: split on non-alphanumerics and camelCase boundaries (`twenty-server`, `appServer` -> `server`). */
+const walkTokensOf = (name: string): string[] =>
+  name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+/** Walk tier: 0 = server/backend/data-access, 1 = neutral, 2 = frontend/docs/test. A server token always wins. */
+export function repoWalkPriority(name: string): 0 | 1 | 2 {
+  const tokens = walkTokensOf(name)
+  if (tokens.some(t => SERVER_WALK_TOKENS.has(t))) return 0
+  return tokens.some(t => CLIENT_WALK_TOKENS.has(t)) ? 2 : 1
+}
+/**
+ * Deterministic server-first sibling order: under a tight `maxFiles` budget a monorepo's backend
+ * (`packages/app-server`) is indexed before its frontend (`packages/app-front`); ties stay code-unit lexicographic.
+ */
+export function orderRepoWalkEntries(names: readonly string[]): string[] {
+  return names
+    .map(name => ({ name, tier: repoWalkPriority(name) }))
+    .sort((a, b) => a.tier - b.tier || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .map(e => e.name)
+}
 
 /** Bounded, symlink-free, secret-free repo-root source walk shared by every adapter (one read per file). */
 export function buildRepoSourceIndex(repoRoot: string, budgets: DataAccessObligationScanBudgets): RepoSourceIndex {
@@ -373,7 +410,7 @@ export function buildRepoSourceIndex(repoRoot: string, budgets: DataAccessObliga
   const visit = (abs: string, rel: string, depth: number): void => {
     if (truncated) return
     let names: string[]
-    try { names = readdirSync(abs).sort() } catch { return }
+    try { names = orderRepoWalkEntries(readdirSync(abs)) } catch { return }
     for (const name of names) {
       if (files.length >= budgets.maxFiles || bytesRead >= budgets.maxTotalBytes) { truncated = true; return }
       if (name.startsWith('.') && name !== '.') continue
@@ -456,7 +493,7 @@ export function parseGraphqlSdlOperations(text: string, file: string): GraphqlSd
 const SEVERITY_ORDER: Readonly<Record<ObligationSeverity, number>> = { high: 0, medium: 1, low: 2 }
 
 function siblingObligation(a: OrmScopingFinding): DataAccessObligation {
-  const lang = (['typescript', 'python', 'ruby', 'go', 'java'] as const).find(l => l === a.language) ?? 'typescript'
+  const lang = (['typescript', 'python', 'ruby', 'go', 'java', 'php'] as const).find(l => l === a.language) ?? 'typescript'
   return {
     id: obligationId('unscoped_entity_lookup', a.file, a.line, a.model), language: lang, kind: 'unscoped_entity_lookup', model: a.model, file: a.file, line: a.line,
     enclosingSymbol: a.enclosingSymbol, missingPredicates: a.missingPredicates, secondaryFkFields: [], severityHint: 'high',

@@ -228,6 +228,7 @@ test('worker-gate --print-static-checks is the runner registry: every in-process
   for (const required of [
     'check-v8-contamination', 'check-test-shape', 'check-kernel-purity', 'check-layer-boundaries',
     'check-boundaries-fast', 'check-prod-deps', 'check-contract-change', 'check-verdict-flip', 'check-fix-provenance',
+    'check-bench-sprawl',
   ]) {
     assert.ok(ids.includes(required), `${required} must stay registered`)
   }

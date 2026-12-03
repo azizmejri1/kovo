@@ -30,6 +30,7 @@ import {
   type XffRateLimitBypassInput,
   type XffRateLimitExchange,
 } from '../../kernel/index.ts'
+import { buildEvidenceFactGraph, evaluateFactGraphPredicate } from '../../kernel/fact-graph/index.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { AgentScriptProofRecord, Assignment, Run, Store } from '../../store.ts'
@@ -578,6 +579,30 @@ export function corroboratedFindingId(runId: string, outcome: Pick<ModernSaasCor
   return `corr-${sha256Hex(`${runId}|${outcome.oracleId}|${outcome.origin.toLowerCase()}|${outcome.method.toUpperCase()}|${normalizedPath}`).slice(0, 24)}`
 }
 
+function buildCorroboratedFactGraphShadow(pair: ModernSaasCorroborationOutcome['replayPair']) {
+  if (!pair) return undefined
+  const graph = buildEvidenceFactGraph({
+    exchanges: [
+      {
+        exchangeId: pair.control.exchangeId, seq: 0, timestampMs: pair.control.timestampMs, origin: pair.control.origin,
+        method: pair.control.method, pathAndQuery: pair.control.pathAndQuery, arm: 'control',
+        actorPersona: pair.control.personaHandle ?? pair.control.actor ?? null, status: pair.control.status,
+        requestHeaders: pair.control.requestHeaders, requestBody: pair.control.requestBody,
+        responseHeaders: pair.control.responseHeaders, responseBody: pair.control.responseBody, responseJson: pair.control.responseJson,
+      },
+      {
+        exchangeId: pair.probe.exchangeId, seq: 1, timestampMs: pair.probe.timestampMs, origin: pair.probe.origin,
+        method: pair.probe.method, pathAndQuery: pair.probe.pathAndQuery, arm: 'probe',
+        actorPersona: pair.probe.personaHandle ?? pair.probe.actor ?? null, status: pair.probe.status,
+        requestHeaders: pair.probe.requestHeaders, requestBody: pair.probe.requestBody,
+        responseHeaders: pair.probe.responseHeaders, responseBody: pair.probe.responseBody, responseJson: pair.probe.responseJson,
+      },
+    ],
+  })
+  const veto = evaluateFactGraphPredicate(graph, { kind: 'public_access_veto', query: { probeExchangeId: pair.probe.exchangeId } })
+  return { exchanges: graph.exchanges.length, controls: graph.controls.length, publicVetoOk: veto.ok, integrityOk: graph.integrity.ok }
+}
+
 /**
  * Persist a kernel-confirmed modern-SaaS corroborated finding + durable receipt artifact into `Store`.
  * D5: `created === false` when the finding already exists (a repeat confirmed call), so callers never re-count it.
@@ -600,9 +625,10 @@ export function persistCorroboratedModernSaasFinding(input: {
   const findingId = corroboratedFindingId(run.id, outcome)
   const existing = storage.queryFindings(run.id).find(f => f.id === findingId)
   if (existing) return { findingId: existing.id, created: false }
+  const factGraphShadow = buildCorroboratedFactGraphShadow(outcome.replayPair)
   const artifact = storage.addArtifact(
     run, assignment, 'replay', `v9 corroborated kernel · ${outcome.oracleId} · ${outcome.method} ${outcome.path.split('?')[0]}`,
-    JSON.stringify({ oracleId: outcome.oracleId, findingOrigin: outcome.findingOrigin, verdict: outcome.verdict, receipt: outcome.receiptRow, exchangeIds: outcome.exchangeIds }, null, 2),
+    JSON.stringify({ oracleId: outcome.oracleId, findingOrigin: outcome.findingOrigin, verdict: outcome.verdict, receipt: outcome.receiptRow, exchangeIds: outcome.exchangeIds, ...(factGraphShadow ? { factGraphShadow } : {}) }, null, 2),
     `v9-corroborated:${findingId}`, secrets,
   )
   const confirmedAt = Date.now()

@@ -318,40 +318,104 @@ test('C1: WeakMap non-serialization, rotation scrubbing (isolated + cloned sessi
   assert.equal(disposePrincipalCustodyStore(runId), false)
 })
 
-test('C1: scale bound — 300 response seals + 300 reverse lookups complete in < 50ms', () => {
-  const store = new PrincipalCustodyStore({ runId: 'run-c1-scale' })
+const SCALE_ORIGIN = 'https://app.example.test'
+
+function scaleToken(i: number): string {
+  return `tok_scale_${i.toString(36).padStart(4, '0')}+x${(i * 7919).toString(16)}/y${(i * 104729).toString(36)}`
+}
+
+function scaleLookupVariant(tok: string, i: number): string {
+  return i % 3 === 0 ? tok : i % 3 === 1 ? `Bearer ${tok}` : encodeURIComponent(tok)
+}
+
+function makeScaleStore(runId: string): PrincipalCustodyStore {
+  const store = new PrincipalCustodyStore({ runId })
   store.registerPersona(makePersona({
     handle: 'scale_user',
     roleLabel: 'Member',
     tenantRef: 'tenant-scale',
     privilege: 'member',
   }), 0)
+  return store
+}
 
-  const tokens: string[] = []
-  const count = 300
-  const t0 = performance.now()
+function sealScaleToken(store: PrincipalCustodyStore, i: number): void {
+  store.indexResponse({
+    hopReceiptId: `h_${i}`,
+    origin: SCALE_ORIGIN,
+    ownerHandle: 'scale_user',
+    extractions: [{ slot: 'tok', rawValue: scaleToken(i), carrier: 'body' }],
+  })
+}
 
-  for (let i = 0; i < count; i += 1) {
-    const raw = `tok_scale_${i.toString(36).padStart(4, '0')}+x${(i * 7919).toString(16)}/y${(i * 104729).toString(36)}`
-    tokens.push(raw)
-    store.indexResponse({
-      hopReceiptId: `h_${i}`,
-      origin: 'https://app.example.test',
-      ownerHandle: 'scale_user',
-      extractions: [{ slot: 'tok', rawValue: raw, carrier: 'body' }],
-    })
+function lookupScaleToken(store: PrincipalCustodyStore, i: number): boolean {
+  return store.lookupHandleByRawValue(scaleLookupVariant(scaleToken(i), i), SCALE_ORIGIN)?.matchType === 'capability'
+}
+
+/**
+ * Per-op cost (ms) as the MIN over short chunks. Each chunk is ~0.1ms, so it is rarely preempted;
+ * the min tracks the true per-op cost even when 24+ parallel test workers oversubscribe the CPU.
+ */
+function minPerOpMs(indices: readonly number[], chunk: number, op: (i: number) => void): number {
+  let best = Number.POSITIVE_INFINITY
+  for (let c = 0; c + chunk <= indices.length; c += chunk) {
+    const t0 = performance.now()
+    for (let k = c; k < c + chunk; k += 1) op(indices[k]!)
+    best = Math.min(best, (performance.now() - t0) / chunk)
   }
+  return best
+}
 
-  let matchedCount = 0
-  for (let i = 0; i < count; i += 1) {
-    const tok = tokens[i]!
-    const variant = i % 3 === 0 ? tok : i % 3 === 1 ? `Bearer ${tok}` : encodeURIComponent(tok)
-    const hit = store.lookupHandleByRawValue(variant, 'https://app.example.test')
-    if (hit?.matchType === 'capability') matchedCount += 1
+/** Per-seal and per-lookup cost once `size` capabilities are already sealed in the store. */
+function measureCustodyOpCosts(size: number, runId: string): { sealMs: number; lookupMs: number } {
+  const store = makeScaleStore(runId)
+  try {
+    for (let i = 0; i < size; i += 1) sealScaleToken(store, i)
+    const extra = Array.from({ length: 200 }, (_, k) => size + k)
+    const sealMs = minPerOpMs(extra, 20, i => sealScaleToken(store, i))
+    // Probe lookups spread across the whole store (oldest → newest), two passes for more samples.
+    const stride = Math.max(1, Math.floor((size + extra.length) / 200))
+    const probes = Array.from({ length: 200 }, (_, k) => (k * stride) % (size + extra.length))
+    let misses = 0
+    const lookupMs = minPerOpMs([...probes, ...probes], 25, i => { if (!lookupScaleToken(store, i)) misses += 1 })
+    assert.equal(misses, 0, `every sealed token must reverse-resolve (store size ${size})`)
+    return { sealMs, lookupMs }
+  } finally {
+    store.dispose()
   }
+}
 
-  const elapsedMs = performance.now() - t0
-  assert.equal(matchedCount, count)
-  assert.ok(elapsedMs < 50, `Expected 300 seals + 300 lookups in < 50ms, took ${elapsedMs.toFixed(2)}ms`)
-  store.dispose()
+test('C1: scale bound — 300 response seals + 300 reverse lookups resolve every token (< 250ms backstop)', () => {
+  const store = makeScaleStore('run-c1-scale')
+  try {
+    const count = 300
+    const t0 = performance.now()
+    for (let i = 0; i < count; i += 1) sealScaleToken(store, i)
+    let matchedCount = 0
+    for (let i = 0; i < count; i += 1) if (lookupScaleToken(store, i)) matchedCount += 1
+    const elapsedMs = performance.now() - t0
+    assert.equal(matchedCount, count)
+    // Catastrophic-regression backstop only (unloaded budget was 50ms; 5x headroom for CI contention).
+    // The real complexity guard is the per-op scaling test below.
+    assert.ok(elapsedMs < 250, `Expected ${count} seals + ${count} lookups in < 250ms, took ${elapsedMs.toFixed(2)}ms`)
+  } finally {
+    store.dispose()
+  }
+})
+
+// Complexity guard, not a wall-clock benchmark: with indexed reverse lookups, per-seal and
+// per-lookup cost is ~flat as the store grows (ratio ≈ 1). A per-op scan over every sealed value
+// would make a 10x larger store ≈ 10x slower per op. The bound (3x) sits well between the two and is
+// measured as min-over-short-chunks, so CPU contention cannot push a healthy store across it.
+test('C1: scale bound — per-op seal and reverse-lookup cost stays ~flat from 300 to 3000 sealed capabilities', () => {
+  measureCustodyOpCosts(300, 'run-c1-scale-warmup') // JIT warm-up; not measured.
+  const small = measureCustodyOpCosts(300, 'run-c1-scale-small')
+  const large = measureCustodyOpCosts(3000, 'run-c1-scale-large')
+  // Floor denominators at 0.5µs/op so timer granularity on a tiny cost cannot inflate the ratio.
+  const sealRatio = large.sealMs / Math.max(small.sealMs, 0.0005)
+  const lookupRatio = large.lookupMs / Math.max(small.lookupMs, 0.0005)
+  const detail = `seal ${(small.sealMs * 1000).toFixed(1)}µs → ${(large.sealMs * 1000).toFixed(1)}µs (x${sealRatio.toFixed(2)}), ` +
+    `lookup ${(small.lookupMs * 1000).toFixed(1)}µs → ${(large.lookupMs * 1000).toFixed(1)}µs (x${lookupRatio.toFixed(2)})`
+  assert.ok(sealRatio < 3, `per-seal cost must not grow with store size: ${detail}`)
+  assert.ok(lookupRatio < 3, `per-lookup cost must not grow with store size: ${detail}`)
 })

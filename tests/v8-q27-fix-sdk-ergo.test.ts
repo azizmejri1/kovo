@@ -174,20 +174,31 @@ test('TS SDK hmac_sign, jwt_sign, and await_async support options objects, posit
   const sigPosShort = await ctx.hmacSign(keyCap.handle, payload, 'sha256')
   const sigCapObj = await ctx.hmac_sign(keyCap as unknown as Record<string, unknown>, payload)
 
+  // Current custody contract: a signature derived from a sealed key is itself returned as an opaque
+  // `cap:hop_<id>:hmac_*` handle (raw derived secret never reaches the worker); `.signature`/`.handle`/
+  // `.derivedHandle` all alias that handle, and the host interpolates the real HMAC on the wire.
   for (const s of [sigObj, sigAlias, sigSnake, sigPos, sigPosShort, sigCapObj]) {
-    assert.equal(s.signature, expectedSig)
-    assert.equal(s.handle, expectedSig)
-    assert.equal(s.derivedHandle, expectedSig)
+    assert.ok(s.handle.startsWith('cap:hop_1:hmac_'), s.handle)
+    assert.equal(s.signature, s.handle)
+    assert.equal(s.derivedHandle, s.handle)
     assert.ok(s.exchangeId.length > 0)
+    assert.equal(s.attestation?.derivedFromCapabilityId, keyCap.handle)
+    assert.equal(JSON.stringify(s).includes(expectedSig), false, 'raw derived signature never returned to the worker')
+    assert.equal(JSON.stringify(s).includes(SIGNING_KEY), false, 'raw signing key never returned to the worker')
   }
 
   // jwt_sign / jwtSign: options object (canonical + aliases) AND positional forms, with .handle & .token aliases
   const jwtObj = await ctx.jwt_sign({ secretHandle: keyCap.handle, claims: { sub: 'svc', scope: 'export' }, alg: 'HS256', hopReceiptId: '2a', slot: 'jwt_a' })
-  const jwtAlias = await ctx.jwtSign({ keyHandle: keyCap.handle, payload: { sub: 'svc', scope: 'export' }, algorithm: 'HS256', hop_receipt_id: '2b', slot: 'jwt_b' })
+  // jwt_sign options are strict camelCase (2dfac25b pruned the v6/v7 alias shims): legacy
+  // keyHandle/payload/algorithm/hop_receipt_id keys fail fast as sdk_preflight instead of silently translating.
+  await assert.rejects(
+    () => ctx.jwtSign({ keyHandle: keyCap.handle, payload: { sub: 'svc', scope: 'export' }, algorithm: 'HS256', hop_receipt_id: '2b', slot: 'jwt_b' } as unknown as Parameters<VerifyContext['jwt_sign']>[0]),
+    (err: Error) => err.message.includes('sdk_preflight[empty_secret_handle] jwt_sign.secretHandle'),
+  )
   const jwtPos = await ctx.jwt_sign(keyCap.handle, { sub: 'svc', scope: 'export' }, { alg: 'HS256', hopReceiptId: '2c', slot: 'jwt_c' })
   const jwtPosAlg = await ctx.jwtSign(keyCap.handle, { sub: 'svc', scope: 'export' }, 'HS256')
 
-  for (const j of [jwtObj, jwtAlias, jwtPos, jwtPosAlg]) {
+  for (const j of [jwtObj, jwtPos, jwtPosAlg]) {
     assert.match(j.derivedHandle, /^cap:hop_/)
     assert.equal(j.handle, j.derivedHandle)
     assert.equal(j.token, j.derivedHandle)
@@ -202,7 +213,7 @@ test('TS SDK hmac_sign, jwt_sign, and await_async support options objects, posit
   // await_async / awaitAsync: nested AND flat forms never throw and converge cleanly
   const trig = await ctx.http_send('/api/v1/webhooks/trigger', {
     method: 'POST', as: 'member_b', role: 'probe',
-    headers: { 'x-signature': sigPos.signature, 'content-type': 'application/json' },
+    headers: { 'x-signature': sigPos.signature, 'content-type': 'application/json' }, // host resolves the handle to the real HMAC over `payload`
     body: payload,
   })
   assert.equal(trig.status, 200)
@@ -232,22 +243,24 @@ test('TS SDK hmac_sign, jwt_sign, and await_async support options objects, posit
   assert.match(polFlatPath.exchange?.body ?? '', /"actor":"member_b"/)
   assert.match(polFlatPath.exchange?.body ?? '', /"probeHeader":"flat-ts"/)
 
+  // Flat url/path forms use the current strict camelCase AsyncAwaitInput contract (worker/rpc-contract.ts):
+  // the retired `until` / `timeout_ms` / `interval_ms` aliases were pruned with the v6/v7 shims (2dfac25b).
   const polFlatUrlUntil = await ctx.awaitAsync({
     url: `${origin}/api/v1/jobs/ts-flat-url`,
     method: 'GET',
     persona: 'member_b',
-    until: { json_path: '$.state', equals: 'ready' } as unknown as Record<string, unknown>,
-    timeout_ms: 3000,
-    interval_ms: 20,
+    matchPredicate: { jsonPath: '$.state', equals: 'ready' },
+    timeoutMs: 3000,
+    intervalMs: 20,
   })
   assert.equal(polFlatUrlUntil.converged, true)
   assert.equal(polFlatUrlUntil.exchange?.status, 200)
 
   const polFlatStrUntil = await ctx.await_async({
     path: '/api/v1/jobs/ts-flat-str',
-    until: 'ready',
-    timeout_ms: 3000,
-    interval_ms: 20,
+    matchPredicate: { bodyContains: 'ready' },
+    timeoutMs: 3000,
+    intervalMs: 20,
   })
   assert.equal(polFlatStrUntil.converged, true)
 })

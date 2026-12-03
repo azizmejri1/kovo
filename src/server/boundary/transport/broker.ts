@@ -36,6 +36,7 @@ import {
   hasDestructiveContent,
   isLocalLabEnabled,
   isSyntheticAuthMutation,
+  isValidHttpToken,
   isValidWebsocketSubprotocol,
   RequestAdmissionEngine,
   resolveSyntheticApiKeyHeaderName,
@@ -69,6 +70,7 @@ import { createH1Transport } from './transports/h1.ts'
 import { createH2Transport } from './transports/h2.ts'
 import { createWsTransport } from './transports/ws.ts'
 import { bodyPreviewLimit, withAbort } from './wire-helpers.ts'
+import { err, ok, unwrapOrThrow, type BrokerRejection, type Result } from '../../core/fx/index.ts'
 export { websocketResultToExchange } from './wire-helpers.ts'
 
 export interface PublicObservation extends PreparedObservation {
@@ -1061,6 +1063,12 @@ export class BrokerDenied extends Error {
   }
 }
 
+/** Admission decision narrowed to an allowed request (normalized origin + parsed URL present). */
+export type AllowedAdmissionDecision = AdmissionDecision & { outcome: 'allow'; normalizedOrigin: string; parsedUrl: URL }
+/** fx-5: grant-scope seam success — the run key plus a newer scope revision to advance to, if any. */
+export interface GrantScopeCheck { readonly scopeRunId: string; readonly advanceToRevision?: number }
+const toBrokerDenied = (rejection: BrokerRejection): BrokerDenied => new BrokerDenied(rejection.message)
+
 /** `scope: 'route'` = only that (origin, method, route[, Server Action]) is cooling down; siblings stay reachable. */
 export class BrokerCircuitOpen extends Error {
   readonly origin: string
@@ -1753,6 +1761,23 @@ function canonicalizeCallerHeaders(
   const checked = validateCallerHeaders(headers, options)
   if (!checked.ok) throw new BrokerDenied(checked.reason)
   return checked.headers
+}
+
+/**
+ * Host-owned credential headers (vault persona frames) are not caller headers: they may carry
+ * Authorization/Cookie, so they skip the forbidden-caller-header check, but they are still
+ * canonicalized and wire-syntax validated (RFC 7230 token names, no CR/LF/NUL, no case dupes).
+ */
+function canonicalizeHostCredentialHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    const name = k.toLowerCase()
+    if (!isValidHttpToken(k) || /[\r\n\0]/.test(v) || Object.prototype.hasOwnProperty.call(out, name)) {
+      throw new BrokerDenied('Invalid persona credential header.')
+    }
+    out[name] = v
+  }
+  return out
 }
 
 function stripRedirectHeaders(
@@ -3949,56 +3974,60 @@ export class RequestBroker implements BrokerPort {
     }
   }
 
+  /**
+   * fx-5 typed admission seam: performs the same deny/approval audit + out-of-scope jar purge as
+   * before, but returns `Err(BrokerRejection)` (`denied` | `approval_required`) instead of throwing.
+   */
+  tryValidateRequestAdmission(
+    decision: AdmissionDecision,
+    req: { pathAndQuery: string; persona?: string; secrets?: readonly NamedSecret[]; runId?: string },
+    grant: Grant,
+  ): Result<AllowedAdmissionDecision, BrokerRejection> {
+    if (decision.outcome === 'allow') return ok(decision as AllowedAdmissionDecision)
+    const audit = (origin: string) => this.auditDenied(grant, origin, {
+      reason: decision.reason, method: decision.normalizedMethod, path: req.pathAndQuery, ...(req.persona ? { persona: req.persona } : {}),
+    }, req.secrets, req.runId)
+    const meta = { origin: decision.normalizedOrigin ?? '', method: decision.normalizedMethod, reasonCode: decision.reasonCode }
+    if (decision.outcome === 'require_approval') {
+      if (decision.matchedRule === 'tier3_redirect_approval_required' && decision.normalizedOrigin) audit(decision.normalizedOrigin)
+      return err({ kind: 'approval_required', message: decision.reason, meta })
+    }
+    const origin = decision.normalizedOrigin
+    if (origin && (decision.reasonCode === 'out_of_scope' || decision.reasonCode === 'port_not_allowed' || decision.reasonCode === 'protocol_not_allowed')) {
+      this.purgeSessionJars(req.runId ?? grant.scopePolicy?.runId ?? undefined, origin)
+    }
+    if (origin && decision.reasonCode !== 'tier_offline' && decision.reasonCode !== 'malformed_origin') audit(origin)
+    return err({ kind: 'denied', message: decision.reason, meta })
+  }
+
+  /** Throwing wrapper over {@link tryValidateRequestAdmission}; public error types/messages unchanged. */
   private enforceAdmission(
     decision: AdmissionDecision,
     req: { pathAndQuery: string; persona?: string; secrets?: readonly NamedSecret[]; runId?: string },
     grant: Grant,
-  ): asserts decision is AdmissionDecision & { outcome: 'allow'; normalizedOrigin: string; parsedUrl: URL } {
-    if (decision.outcome === 'allow') return
-    if (decision.outcome === 'require_approval') {
-      if (decision.matchedRule === 'tier3_redirect_approval_required' && decision.normalizedOrigin) {
-        this.auditDenied(
-          grant,
-          decision.normalizedOrigin,
-          {
-            reason: decision.reason,
-            method: decision.normalizedMethod,
-            path: req.pathAndQuery,
-            ...(req.persona ? { persona: req.persona } : {}),
-          },
-          req.secrets,
-          req.runId,
-        )
-      }
-      throw new BrokerApprovalRequired(decision.normalizedOrigin!, decision.normalizedMethod, req.pathAndQuery)
+  ): asserts decision is AllowedAdmissionDecision {
+    unwrapOrThrow(this.tryValidateRequestAdmission(decision, req, grant), rejection => rejection.kind === 'approval_required'
+      ? new BrokerApprovalRequired(decision.normalizedOrigin!, decision.normalizedMethod, req.pathAndQuery)
+      : toBrokerDenied(rejection))
+  }
+
+  /** fx-5 typed grant-scope seam: tier-0 offline, session-handle shape, and scope-revision freshness. */
+  tryCheckGrantScope(
+    req: Pick<BrokerHttpRequest, 'runId' | 'session' | 'scopeRevision'>,
+    grant: Grant,
+  ): Result<GrantScopeCheck, BrokerRejection> {
+    if ((grant.tier ?? 1) === 0) return err({ kind: 'denied', message: 'Live HTTP requests are disabled in Tier 0 (offline prepared mode).' })
+    if (req.session !== undefined && !sessionHandleRegex.test(req.session)) {
+      return err({ kind: 'denied', message: 'Invalid session handle; expected /^[a-z0-9_-]{1,32}$/.' })
     }
-    if (
-      decision.normalizedOrigin &&
-      (decision.reasonCode === 'out_of_scope' ||
-        decision.reasonCode === 'port_not_allowed' ||
-        decision.reasonCode === 'protocol_not_allowed')
-    ) {
-      this.purgeSessionJars(req.runId ?? grant.scopePolicy?.runId ?? undefined, decision.normalizedOrigin)
+    const scopeRunId = this.resolveScopeRunKey(req, grant)
+    const reqScopeRev = req.scopeRevision ?? grant.scopeRevision
+    if (reqScopeRev === undefined) return ok({ scopeRunId })
+    const latestForRun = this.latestScopeRevisionByRun.get(scopeRunId) ?? 0
+    if (reqScopeRev < latestForRun) {
+      return err({ kind: 'denied', message: 'Request scopeRevision is stale relative to the current scope revision.', meta: { requested: reqScopeRev, latest: latestForRun } })
     }
-    if (
-      decision.normalizedOrigin &&
-      decision.reasonCode !== 'tier_offline' &&
-      decision.reasonCode !== 'malformed_origin'
-    ) {
-      this.auditDenied(
-        grant,
-        decision.normalizedOrigin,
-        {
-          reason: decision.reason,
-          method: decision.normalizedMethod,
-          path: req.pathAndQuery,
-          ...(req.persona ? { persona: req.persona } : {}),
-        },
-        req.secrets,
-        req.runId,
-      )
-    }
-    throw new BrokerDenied(decision.reason)
+    return ok(reqScopeRev > latestForRun ? { scopeRunId, advanceToRevision: reqScopeRev } : { scopeRunId })
   }
 
   private auditDenied(
@@ -4204,22 +4233,8 @@ export class RequestBroker implements BrokerPort {
     timeoutMs: number
   } {
     const tier = grant.tier ?? 1
-    if (tier === 0) throw new BrokerDenied('Live HTTP requests are disabled in Tier 0 (offline prepared mode).')
-
-    if (req.session !== undefined && !sessionHandleRegex.test(req.session)) {
-      throw new BrokerDenied('Invalid session handle; expected /^[a-z0-9_-]{1,32}$/.')
-    }
-    const scopeRunId = this.resolveScopeRunKey(req, grant)
-    const reqScopeRev = req.scopeRevision ?? grant.scopeRevision
-    if (reqScopeRev !== undefined) {
-      const latestForRun = this.latestScopeRevisionByRun.get(scopeRunId) ?? 0
-      if (reqScopeRev < latestForRun) {
-        throw new BrokerDenied('Request scopeRevision is stale relative to the current scope revision.')
-      }
-      if (reqScopeRev > latestForRun) {
-        this.revokeScope(scopeRunId, reqScopeRev)
-      }
-    }
+    const { scopeRunId, advanceToRevision } = unwrapOrThrow(this.tryCheckGrantScope(req, grant), toBrokerDenied)
+    if (advanceToRevision !== undefined) this.revokeScope(scopeRunId, advanceToRevision)
 
     const personaHandle = req.persona ?? req.personaHandle
     const usesRedactionRegistry =
@@ -6012,19 +6027,15 @@ export class RequestBroker implements BrokerPort {
         initialOrigin = decision.normalizedOrigin
         url = decision.parsedUrl
         localLab = Boolean(decision.localLab)
-        resolvedPersonaHeaders = personaHandle
-          ? canonicalizeCallerHeaders(
-              this.resolvePersonaHeadersForRequest(
-                { method: 'WS' as HttpMethod, pathAndQuery: req.pathAndQuery, personaHeaders: req.personaHeaders, secrets: req.secrets },
-                grant,
-                initialOrigin,
-                personaHandle,
-              ),
-              { allowSelfMintedBearer: true },
-            )
-          : undefined
-
+        // Untrusted caller headers are validated BEFORE host-owned persona credentials are merged
+        // (mirrors the HTTP path): workers still cannot smuggle raw Authorization/Cookie.
         cleanHeaders = { ...(decision.normalizedHeaders ?? canonicalizeCallerHeaders(req.headers, { allowSelfMintedBearer: false })) }
+        resolvedPersonaHeaders = personaHandle
+          ? canonicalizeHostCredentialHeaders(this.resolvePersonaHeadersForRequest(
+              { method: 'WS' as HttpMethod, pathAndQuery: req.pathAndQuery, personaHeaders: req.personaHeaders, secrets: req.secrets },
+              grant, initialOrigin, personaHandle,
+            ))
+          : undefined
         effectiveOriginHeader = req.originHeader ?? cleanHeaders.origin ?? initialOrigin
         if (/[\r\n\0]/.test(effectiveOriginHeader)) {
           this.auditDenied(grant, initialOrigin, { reason: 'Invalid WebSocket Origin header.', method: 'WS', path: req.pathAndQuery, ...(personaHandle ? { persona: personaHandle } : {}) }, req.secrets)

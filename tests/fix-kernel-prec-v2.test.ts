@@ -26,7 +26,7 @@ import {
   type CompositeReceiptVerification,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { matchesBoundTerminalControl } from '../src/server/composite-autodag.ts'
+import { augmentCompositeReceiptWithAutoDag, matchesBoundTerminalControl } from '../src/server/composite-autodag.ts'
 import { evaluateCausalDag, evaluateOwnScopeTerminalGuard, extractTenantMarkers, type HostSignedRecord, type OwnScopeGuardParams } from '../src/server/v8-oracle-families.ts'
 import { findEntityCreationExchange, isPreCreationNonexistenceControl, type HydratableEntry } from '../src/server/v8-oracle-hydrate.ts'
 import { assertLegitimateControl } from '../src/server/proof-kernel/control-legitimacy.ts'
@@ -78,7 +78,7 @@ function receiptOf(chainId: string, cls: string, hops: HopSpec[], causalEdges: C
     },
   }
 }
-const verify = (r: CompositeProofReceipt, entries: HostTranscriptEntry[]): CompositeReceiptVerification => verifyCompositeReceipt(r, { entries }, { signingKey: KEY })
+const verify = (r: CompositeProofReceipt, entries: HostTranscriptEntry[]): CompositeReceiptVerification => verifyCompositeReceipt(r, { entries }, { signingKey: KEY, autoDagAugmenter: augmentCompositeReceiptWithAutoDag })
 
 // ---------------------------------------------------------------------------------------------
 // Fix 1a — pre_creation_nonexistence_404

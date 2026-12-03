@@ -1,20 +1,24 @@
 /**
- * Host-transcript hydration for v8 extended oracle families and logical-key matching
- * for `state_transition_binding`.
- *
- * Pure, deterministic, fail-closed helpers. Verification scripts only observe exchange IDs
- * (`"gx-..."`) and can never know host HMAC signatures; this module resolves exchange-ID
- * references strictly against the host-signed transcript, allowlists ONLY safe structural
- * identifiers from `rawInput`, and derives all numeric operands, digests, tenant markers,
- * and boolean impact predicates exclusively from host-recorded transcript records.
+ * Host-transcript hydration for v8 extended oracle families and logical-key matching for `state_transition_binding`.
+ * Pure, deterministic, fail-closed: resolves exchange-IDs strictly against host-signed transcripts and derives all
+ * operands, digests, tenant markers, and impact predicates exclusively from host-recorded transcript records.
  */
 import { createHash } from 'node:crypto'
 import { parseBodyFromCarrierText, type WireCredentialProvenance } from './host-fact-log.ts'
 import { ROLE_RANK, normalizeRole, parseRoleMemberships, resolvePersonaIdentity, routeFamily, stepReadsState, type RoleName } from './oracle-invariants.ts'
 import type { ProofReceipt } from './proof-receipt.ts'
-import { compareChronoAsc, containsExactTenantToken, deriveRecordAuthzDimension, evaluateJsonPathNumber, extractIssuedSignedUrl, extractTenantMarkers, findNonErrorBatchRecord, isJobOrHandleStub, isPreCreationNonexistenceControl, normalizeGuardPath, normalizeTerminalVulnClass, originsAgree, resolveEntityLessReadStateTransition, type HostAuthzDimension, type HostSignedRecord, type V8OracleFamily } from './v8-oracle-families.ts'
-import { hasSignatureCarrier } from './kernel/invariants/crypto-forgery.ts'; import { buildTerminalClassContractMap, resolveTerminalContractKind, type OracleTerminalContractKind } from './oracle-spec.ts'
-
+import {
+  compareChronoAsc, containsExactTenantToken, deriveRecordAuthzDimension, evaluateJsonPathNumber,
+  extractIssuedSignedUrl, extractTenantMarkers, findNonErrorBatchRecord, hasSubstantivePayload,
+  isJobOrHandleStub, isMaskedReadPayload, isPreCreationNonexistenceControl, normalizeGuardPath,
+  normalizeTerminalVulnClass, originsAgree, resolveEntityLessReadStateTransition,
+  type HostAuthzDimension, type HostSignedRecord, type V8OracleFamily,
+} from './v8-oracle-families.ts'
+import {
+  hasPreProbeBaselineDelta, hasSignatureCarrier, isReadbackBoundToTarget,
+  isReadbackOfNewlyCreatedEntity, selectHostBoundCryptoTargetTenant,
+} from './kernel/invariants/crypto-forgery.ts'
+import { buildTerminalClassContractMap, resolveTerminalContractKind, type OracleTerminalContractKind } from './oracle-spec.ts'
 export interface HydratableEntry {
   exchangeId: string; op?: string; seq?: number; timestampMs?: number; origin?: string
   actorPersona?: string | null; actorRoleLabel?: string | null; actorTenant?: string | null; actorPrivilege?: RoleName | null
@@ -27,8 +31,7 @@ export interface HydratableEntry {
 export interface HydratableOobEvent { id: string; delivered: boolean; receivedAtMs?: number; token?: string; emittedCapabilities?: readonly string[]; observedValueDigests?: readonly string[]; hostSignature?: string }
 export interface HydratableBrowserTrace { id: string; timestampMs?: number; actorPersona?: string | null; emittedCapabilities?: readonly string[]; observedValueDigests?: readonly string[]; hostSignature?: string }
 export interface HydratableTranscriptIndex { entriesById: ReadonlyMap<string, HydratableEntry>; oobById?: ReadonlyMap<string, HydratableOobEvent>; tracesById?: ReadonlyMap<string, HydratableBrowserTrace>; personaRoleLabels?: Readonly<Record<string, string>> }
-export interface EconomicAutoHydrateContext { preChainControlExchangeIds: readonly string[]; termHopExchangeIds: readonly string[]; postChainReadbackExchangeIds: readonly string[]; citedExchangeIds?: readonly string[]; personaRoleLabels?: Readonly<Record<string, string>> }
-
+export interface EconomicAutoHydrateContext { preChainControlExchangeIds: readonly string[]; termHopExchangeIds: readonly string[]; postChainReadbackExchangeIds: readonly string[]; verifiedPostMutationReadbackId?: string | null; citedExchangeIds?: readonly string[]; personaRoleLabels?: Readonly<Record<string, string>> }
 const sha256Hex = (value: string): string => createHash('sha256').update(value, 'utf8').digest('hex')
 const isFiniteTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts >= 0
 const isPosTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts > 0
@@ -37,24 +40,22 @@ const actorOfEntry = (e: HydratableEntry): string | null =>
   e.actorPersona !== undefined ? e.actorPersona : (e.step.actor.handle ?? null)
 export const resolveEntryIdentity = (e: HydratableEntry) => resolvePersonaIdentity({ roleLabel: e.actorRoleLabel ?? (e.actorTenant === undefined && !e.step.actor.tenant ? e.actorPersona ?? null : null), tenantRef: e.actorTenant ?? e.step.actor.tenant ?? null, privilege: e.actorPrivilege ?? e.step.actor.role ?? null, handle: e.actorPersona ?? e.step.actor.handle ?? null })
 const roleOfEntry = (e: HydratableEntry): string | null => resolveEntryIdentity(e).role
-
 const PRIV_HANDLE_RE = /^(?:admin|owner|super_?admin|org_?admin|tenant_?admin|root|system|manager|operator|staff|superuser)(?:[_-]|$)|(?:^|[_-])(?:super_?admin|org_?admin|tenant_?admin|owner|root)$/i
 const PRIV_ROLE_WORD_RE = /(?:^|[^a-z])(owner|superadmin|super|admin|administrator|manager|staff|operator|root|superuser)(?:$|[^a-z])/i
 const GLOBAL_PRIV_LABEL_RE = /(?:^|[\s,:;_@(-])(?:super[\s_-]?admin|platform[\s_-]?admin|sys[\s_-]?admin|global[\s_-]?admin|root|superuser|owner)(?:$|[\s,:;_@)-])/i
-const LOW_PRIV_ROLE_SET = new Set(['viewer', 'member', 'guest', 'user', 'editor', 'customer', 'anon', 'anonymous', 'unauthenticated', 'revoked', 'demoted', 'readonly', 'basic', 'standard', 'contractor', 'external', 'outsider', 'analyst', 'billing', 'support', 'developer', 'contributor', 'requester', 'reporter', 'subscriber', 'client', 'partner', 'tenant'])
+const LOW_PRIV_ROLE_SET: ReadonlySet<string> = new Set(['viewer', 'member', 'guest', 'user', 'editor', 'customer', 'anon', 'anonymous', 'unauthenticated', 'revoked', 'demoted', 'readonly', 'basic', 'standard', 'contractor', 'external', 'outsider', 'analyst', 'billing', 'support', 'developer', 'contributor', 'requester', 'reporter', 'subscriber', 'client', 'partner', 'tenant'])
 const MIN_TOKEN_LEN = 3
-const SIG_HEADER_NAMES = new Set(['x-sig', 'x-signature', 'x-hmac-signature', 'x-hub-signature-256', 'x-webhook-signature', 'x-kovo-derivation'])
-const SURFACE_SET = new Set(['http', 'graphql', 'ws', 'sse', 'browser', 'webhook', 'async_job', 'idp', 'cdn', 'storage'])
-const DUAL_MODE_SET = new Set(['cross_org_transfer', 'dual_org_cache_bleed', 'batch_partial_authz'])
-const CRED_KIND_SET = new Set(['token', 'session', 'role', 'invite', 'pat', 'async_job', 'webhook_callback'])
-const ECON_EQ_SET = new Set(['over_refund', 'balance_minting', 'underpaid_fulfillment', 'ineligible_discount', 'quantity_conservation'])
-const PARSER_MODE_SET = new Set(['parser_differential', 'cache_primed'])
-const CACHE_PRIMED_MODE_ALIASES = new Set(['cache_poisoning', 'cache_deception', 'cache_bleed', 'cache_priming'])
-const DIFF_KIND_SET = new Set(['duplicate_json_key', 'path_normalization', 'header_normalization', 'hop_by_hop_smuggling', 'content_type_confusion'])
-const IMPACT_KIND_SET = new Set(['read', 'mutation'])
-const PIVOT_CTRL_SET = new Set(['authz_denied', 'unreachable_internal'])
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
-
+const SIG_HEADER_NAMES: ReadonlySet<string> = new Set(['x-sig', 'x-signature', 'x-hmac-signature', 'x-hub-signature-256', 'x-webhook-signature', 'x-kovo-derivation'])
+const SURFACE_SET: ReadonlySet<string> = new Set(['http', 'graphql', 'ws', 'sse', 'browser', 'webhook', 'async_job', 'idp', 'cdn', 'storage'])
+const DUAL_MODE_SET: ReadonlySet<string> = new Set(['cross_org_transfer', 'dual_org_cache_bleed', 'batch_partial_authz'])
+const CRED_KIND_SET: ReadonlySet<string> = new Set(['token', 'session', 'role', 'invite', 'pat', 'async_job', 'webhook_callback'])
+const ECON_EQ_SET: ReadonlySet<string> = new Set(['over_refund', 'balance_minting', 'underpaid_fulfillment', 'ineligible_discount', 'quantity_conservation'])
+const PARSER_MODE_SET: ReadonlySet<string> = new Set(['parser_differential', 'cache_primed'])
+const CACHE_PRIMED_MODE_ALIASES: ReadonlySet<string> = new Set(['cache_poisoning', 'cache_deception', 'cache_bleed', 'cache_priming'])
+const DIFF_KIND_SET: ReadonlySet<string> = new Set(['duplicate_json_key', 'path_normalization', 'header_normalization', 'hop_by_hop_smuggling', 'content_type_confusion'])
+const IMPACT_KIND_SET: ReadonlySet<string> = new Set(['read', 'mutation'])
+const PIVOT_CTRL_SET: ReadonlySet<string> = new Set(['authz_denied', 'unreachable_internal'])
+const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
 function parseExtendedRole(raw: string | null | undefined): 'owner' | 'admin' | 'low' | 'unknown' | null {
   if (!raw) return null
   const head = raw.replace(/\[[^\]]*\]/g, ' ').replace(/\([^)]*\)/g, ' ').trim()
@@ -71,7 +72,6 @@ function parseExtendedRole(raw: string | null | undefined): 'owner' | 'admin' | 
   if (words.length > 0 && words.every(w => LOW_PRIV_ROLE_SET.has(w))) return 'low'
   return PRIV_ROLE_WORD_RE.test(norm) ? 'admin' : 'unknown'
 }
-
 type AuthorityClass = 'owner' | 'admin' | 'low' | 'unknown'
 interface TenantMembership { readonly cls: AuthorityClass | null; readonly role: string; readonly tenant: string | null }
 const TM_AT_RE = /^([a-z0-9_.-]{1,40})@([a-z0-9_.:-]{1,64})$/i, TM_PAREN_RE = /^([^()]*?)\s*\(([^)]{1,64})\)\s*$/, TM_PAIR_RE = /^([a-z0-9_.-]{1,40})[:@]([a-z0-9_.:-]{1,64})$/i
@@ -178,22 +178,16 @@ export function resolveHostTargetTenant<T>(tiers: readonly (readonly (T | undefi
   return all.size === 1 ? [...all][0]! : null
 }
 export const collectHostKnownTenants = <T>(labels: Readonly<Record<string, string>> | undefined, entries: Iterable<T>, tenantsOf: (e: T) => readonly string[]): ReadonlySet<string> => new Set([...Object.values(labels ?? {}).flatMap(l => parseTenantMemberships(l).flatMap(m => (m.tenant ? [m.tenant] : []))), ...[...entries].flatMap(e => [...tenantsOf(e), ...parseTenantMemberships((e as { actorRoleLabel?: string | null }).actorRoleLabel).flatMap(m => (m.tenant ? [m.tenant] : []))])])
-
 const LOGIN_ROUTE_RE = /(?:^|\/)(?:login|signin|sign-in|authenticate)(?:\/|$)/i
-const LOGIN_TENANT_KEYS = new Set([
-  'tenant', 'tenantid', 'tenant_id', 'org', 'orgid', 'org_id',
-  'orgslug', 'org_slug', 'organization', 'organizationid', 'organization_id',
-  'workspace', 'workspaceid', 'workspace_id',
+const LOGIN_TENANT_KEYS: ReadonlySet<string> = new Set([
+  'tenant', 'tenantid', 'tenant_id', 'org', 'orgid', 'org_id', 'orgslug', 'org_slug',
+  'organization', 'organizationid', 'organization_id', 'workspace', 'workspaceid', 'workspace_id',
 ])
-const LOGIN_EMAIL_KEYS = new Set(['email', 'useremail', 'user_email', 'username'])
-
+const LOGIN_EMAIL_KEYS: ReadonlySet<string> = new Set(['email', 'useremail', 'user_email', 'username'])
 function findFirstStringByKeys(val: unknown, keys: ReadonlySet<string>, depth = 0): string | null {
   if (depth > 3 || val == null || typeof val !== 'object') return null
   if (Array.isArray(val)) {
-    for (const item of val) {
-      const hit = findFirstStringByKeys(item, keys, depth + 1)
-      if (hit) return hit
-    }
+    for (const item of val) { const hit = findFirstStringByKeys(item, keys, depth + 1); if (hit) return hit }
     return null
   }
   for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
@@ -207,10 +201,8 @@ function findFirstStringByKeys(val: unknown, keys: ReadonlySet<string>, depth = 
   }
   return null
 }
-
 export interface CapEmitterOrigin { exchangeId: string; arm: string; isLogin: boolean; actor: string | null; role: string | null; roleLabel: string | null; tenant: string | null }
 export interface CapOriginIndex { loginTenantOf(cap: string): string | null; loginActorOf(cap: string): { actor: string | null; role: string | null; roleLabel: string | null } | null; nonProbeOriginActorOf(cap: string): { actor: string | null; role: string | null; roleLabel: string | null } | null; emitterActorOf(cap: string): CapEmitterOrigin | null; actorOf(cap: string): string | null }
-
 export function buildCapOriginIndex(entries: Iterable<HydratableEntry>, anonActorRe: RegExp): CapOriginIndex {
   const isHostOp = (e: HydratableEntry): boolean => e.evidenceRole === 'host_capability_op' || e.evidenceRole === 'host_crypto_op'
   const isLoginEx = (e: HydratableEntry): boolean => !isHostOp(e) && e.step.method.toUpperCase() === 'POST' && is2xx(e.step.status) && LOGIN_ROUTE_RE.test((e.step.route ?? e.step.pathAndQuery ?? '').split('?', 1)[0] ?? '')
@@ -260,7 +252,6 @@ export function buildCapOriginIndex(entries: Iterable<HydratableEntry>, anonActo
   }
   return { loginTenantOf, loginActorOf, nonProbeOriginActorOf, emitterActorOf: (cap: string) => emitterActorOf(cap), actorOf: (cap: string) => actorOf(cap) }
 }
-
 export function isHydratedStub(rec: unknown): boolean {
   if (!rec || typeof rec !== 'object') return false
   const r = rec as HostSignedRecord; return isJobOrHandleStub(r.json, r.body, r.status, r.method, r.route)
@@ -312,28 +303,22 @@ function hydrateRecordArrayField(out: Record<string, unknown>, raw: Record<strin
   else out[field] = []
   return true
 }
-
 const hasEntryBody = (e: HydratableEntry): boolean =>
   e.step.json !== undefined || (typeof e.step.body === 'string' && e.step.body.trim().length > 0)
-
 const isRecObj = (v: unknown): v is HostSignedRecord =>
   Boolean(v && typeof v === 'object' && !Array.isArray(v) && typeof (v as HostSignedRecord).id === 'string')
-
 const pickStr = (raw: Record<string, unknown>, key: string, max = 256): string | undefined => {
   const v = raw[key]
   if (typeof v !== 'string') return undefined
   const t = v.trim()
   return t.length > 0 && t.length <= max ? t : undefined
 }
-
 const pickEnum = (raw: Record<string, unknown>, key: string, allowed: ReadonlySet<string>): string | undefined => {
   const s = pickStr(raw, key, 64)
   return s && allowed.has(s) ? s : undefined
 }
-
 const pickFiniteNonNeg = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
-
 function parseRecJson(rec: HostSignedRecord | undefined): unknown {
   if (!rec) return undefined
   if (rec.json !== undefined) return rec.json
@@ -345,7 +330,6 @@ function parseRecJson(rec: HostSignedRecord | undefined): unknown {
   }
   return undefined
 }
-
 function findNumericField(root: unknown, keys: readonly string[]): number | undefined {
   if (root == null || typeof root !== 'object') return undefined
   const keySet = new Set(keys), queue: Array<{ node: unknown; depth: number }> = [{ node: root, depth: 0 }]
@@ -392,7 +376,6 @@ function extractBalanceMap(rec: HostSignedRecord | undefined): Record<string, nu
   const single = findNumericField(json, ['balance', 'balancecents', 'balance_cents', 'availablebalance', 'available_balance', 'walletbalance', 'wallet_balance', 'ledgerbalance', 'ledger_balance', 'credits', 'funds'])
   return single !== undefined ? { [findStringField(json, ['accountid', 'account_id', 'walletid', 'wallet_id', 'userid', 'user_id', 'id']) ?? 'default']: single } : extractLedgerBalanceMap(json)
 }
-
 function collectJsonStringLeaves(node: unknown, out: Set<string>, depth = 0): void {
   if (depth > 5 || out.size > 256 || node == null) return
   if (typeof node === 'string') { const t = node.trim(); if (t.length > 0 && t.length <= 1024) out.add(t) }
@@ -400,7 +383,6 @@ function collectJsonStringLeaves(node: unknown, out: Set<string>, depth = 0): vo
   else if (Array.isArray(node)) for (const x of node) collectJsonStringLeaves(x, out, depth + 1)
   else if (typeof node === 'object') for (const x of Object.values(node as Record<string, unknown>)) collectJsonStringLeaves(x, out, depth + 1)
 }
-
 /** Exact JSON leaf token match with minimum length floor (R2-C-8: never substring/regex scan raw body). */
 function recordContainsToken(rec: HostSignedRecord | undefined, token: string): boolean {
   const needle = token.trim()
@@ -409,7 +391,6 @@ function recordContainsToken(rec: HostSignedRecord | undefined, token: string): 
   collectJsonStringLeaves(parseRecJson(rec), leaves)
   return leaves.has(needle)
 }
-
 /** Exact structural request reference match (entityId, correlationIds, path segment, query value, or requestJson leaf). */
 function entryReferencesToken(entry: HydratableEntry | undefined, token: string): boolean {
   const needle = token.trim()
@@ -432,7 +413,6 @@ function entryReferencesToken(entry: HydratableEntry | undefined, token: string)
   collectJsonStringLeaves(entry.step.requestJson, leaves)
   return leaves.has(needle)
 }
-
 /** Exact structural correlation match (no substring/regex scanning over raw body or carrierText). */
 function entryContainsCorrelation(entry: HydratableEntry | undefined, token: string): boolean {
   const needle = token.trim()
@@ -443,7 +423,6 @@ function entryContainsCorrelation(entry: HydratableEntry | undefined, token: str
   collectJsonStringLeaves(entry.step.json, leaves)
   return leaves.has(needle)
 }
-
 function deriveHostSurface(entry: HydratableEntry | undefined, rec: HostSignedRecord | undefined): string {
   if (rec?.surface && SURFACE_SET.has(rec.surface)) return rec.surface
   const route = (entry?.step.route ?? entry?.step.pathAndQuery ?? rec?.route ?? '').split('?', 1)[0]!.toLowerCase()
@@ -455,9 +434,8 @@ function deriveHostSurface(entry: HydratableEntry | undefined, rec: HostSignedRe
   if (/(?:^|\/)webhooks?(?:\/|$)/.test(route)) return 'webhook'
   return 'http'
 }
-
-const SIG_QUERY_KEYS = new Set(['sig', 'signature', 'hmac', 'mac', 'token', 'x-amz-signature'])
-const VOLATILE_DIFF_HEADERS = new Set([
+const SIG_QUERY_KEYS: ReadonlySet<string> = new Set(['sig', 'signature', 'hmac', 'mac', 'token', 'x-amz-signature'])
+const VOLATILE_DIFF_HEADERS: ReadonlySet<string> = new Set([
   'host', 'content-length', 'connection', 'user-agent', 'accept', 'accept-encoding',
   'x-request-id', 'x-correlation-id', 'x-trace-id', 'traceparent', 'tracestate', 'date',
 ])
@@ -465,7 +443,6 @@ const INTERNAL_TRANSFER_PAIRS: readonly [string, string][] = [
   ['from', 'to'], ['source', 'destination'], ['fromaccount', 'toaccount'],
   ['sourceaccount', 'destinationaccount'], ['debitaccount', 'creditaccount'],
 ]
-
 function extractRequestSigDigest(rec: HostSignedRecord | undefined, entry?: HydratableEntry): string | undefined {
   if (rec?.requestHeaders) for (const [k, v] of Object.entries(rec.requestHeaders)) if (SIG_HEADER_NAMES.has(k.toLowerCase()) && typeof v === 'string' && v.trim() && !v.includes('[redacted')) return sha256Hex(v.trim())
   const pq = entry?.step.pathAndQuery ?? rec?.route ?? '', qIdx = pq.indexOf('?')
@@ -544,13 +521,11 @@ function hasDuplicateJsonKeyInRaw(raw: string): boolean {
   }
   return false
 }
-
 function isInternalTransferRequest(request: unknown): boolean {
   if (!request || typeof request !== 'object' || Array.isArray(request)) return false
   const keys = new Set(Object.keys(request as Record<string, unknown>).map(key => key.replace(/[_-]/g, '').toLowerCase()))
   return INTERNAL_TRANSFER_PAIRS.some(([from, to]) => keys.has(from) && keys.has(to))
 }
-
 export type V8OracleInferenceResult = { kind: 'matched'; family: V8OracleFamily } | { kind: 'ambiguous'; families: V8OracleFamily[] } | { kind: 'conflicting'; keys: string[] } | { kind: 'unmapped' }
 const toCamelKey = (key: string): string => key.replace(/[_-]+([a-zA-Z0-9])/g, (_, ch: string) => ch.toUpperCase())
 function sameJsonVal(a: unknown, b: unknown, depth = 0): boolean {
@@ -778,9 +753,31 @@ function hydrateCryptoScope(h: HydrationCtx): void {
   roleOf(h, 'tamperedSignatureControl', 'tamperedControlExchangeId'); roleOf(h, 'sourceValidIssuance', 'sourceIssuanceExchangeId'); roleOf(h, 'replayedAcceptance', 'replayedExchangeId')
   const tRec = recOf(h, 'tamperedSignatureControl'), sRec = recOf(h, 'sourceValidIssuance'), rRec = recOf(h, 'replayedAcceptance')
   const tE = entryOf(h, 'tamperedSignatureControl'), sE = entryOf(h, 'sourceValidIssuance'), rE = entryOf(h, 'replayedAcceptance'), capIdx = buildCapOriginIndex(idx.entriesById.values(), ANON_HANDLE_RE)
-  const sDim = hostAuthzDim(sE, capIdx, pickStr(raw, 'sourceTenant', 128)?.toLowerCase()), rDim = hostAuthzDim(rE, capIdx, pickStr(raw, 'targetTenant', 128)?.toLowerCase())
+  const sDim = hostAuthzDim(sE, capIdx), rDim = hostAuthzDim(rE, capIdx)
+  const hostKnown = collectHostKnownTenants(idx.personaRoleLabels ?? h.econCtx?.personaRoleLabels, idx.entriesById.values(), e => [...(e.actorTenant ? [e.actorTenant.toLowerCase()] : []), ...(e.step.actor.tenant ? [e.step.actor.tenant.toLowerCase()] : [])])
+  const rbIds = h.econCtx?.verifiedPostMutationReadbackId !== undefined ? (h.econCtx.verifiedPostMutationReadbackId ? [h.econCtx.verifiedPostMutationReadbackId] : []) : (h.econCtx?.postChainReadbackExchangeIds ?? [])
+  const replayIsStubOrThin = Boolean(
+    rE && ((!rRec || !hasSubstantivePayload(rRec))
+      || isJobOrHandleStub(rE.step.json, rE.step.body, rE.step.status, rE.step.method, rE.step.route ?? rE.step.pathAndQuery)),
+  )
+  const postRb = rE && !stepReadsState(rE.step) && rbIds.length > 0
+    ? rbIds.map(id => idx.entriesById.get(id)).find((rb): rb is HydratableEntry => Boolean(
+      rb && rb.exchangeId !== rE.exchangeId && rb.exchangeId !== tE?.exchangeId && rb.exchangeId !== sE?.exchangeId
+      && is2xx(rb.step.status) && stepReadsState(rb.step) && isPosTs(rb.timestampMs)
+      && (!isPosTs(rE.timestampMs) || rb.timestampMs! >= rE.timestampMs!)
+      && hasEntryBody(rb)
+      && !isJobOrHandleStub(rb.step.json, rb.step.body, rb.step.status, rb.step.method, rb.step.route ?? rb.step.pathAndQuery)
+      && !isMaskedReadPayload(rb.step.json, rb.step.body)
+      && isReadbackBoundToTarget(rb, rE)
+      && (!replayIsStubOrThin
+        || hasPreProbeBaselineDelta(rb, rE, idx.entriesById)
+        || isReadbackOfNewlyCreatedEntity(rb, rE, idx.entriesById)),
+    ))
+    : undefined
+  const rbDim = postRb ? hostAuthzDim(postRb, capIdx) : null
   const sSigned = sDim.issuedSignedResource || (extractRequestSigDigest(sRec, sE) ? sDim.requestSignedResource : ''), rSigned = rDim.requestSignedResource
-  const srcT = sDim.tenant, dstT = rDim.responseTenants.size > 0 ? rDim.tenant : (srcT || rDim.tenant)
+  const srcT = sDim.tenant, rSelT = selectHostBoundCryptoTargetTenant(rDim.responseTenants, srcT, hostKnown), rbSelT = rbDim ? selectHostBoundCryptoTargetTenant(rbDim.responseTenants, srcT, hostKnown) : ''
+  const dstT = rSelT || rbSelT || srcT || rDim.tenant; if (postRb) out.persistedImpact = true
   if (srcT) out.sourceTenant = srcT; if (dstT) out.targetTenant = dstT; if (sSigned) out.sourceSignedResource = sSigned; if (rSigned) out.targetSignedResource = rSigned
   const [srcS, dstS] = sSigned && rSigned && sSigned !== rSigned ? [`resource:${sSigned}`, `resource:${rSigned}`] : sDim.responseScope && rDim.responseScope ? [sDim.responseScope, rDim.responseScope] : sSigned && rSigned ? [`resource:${sSigned}`, `resource:${rSigned}`] : [srcT ? `tenant:${srcT}` : '', dstT ? `tenant:${dstT}` : '']
   if (srcS) out.sourceScope = srcS; if (dstS) out.targetScope = dstS
@@ -898,7 +895,7 @@ function hydrateEconomicOperands(out: Record<string, unknown>, rawInput: Record<
  * the benign ceiling comes ONLY from a host-signed control readback pair bracketing a serial replay of at
  * least as many same-route mutating attempts (never from a worker-supplied authorized delta).
  */
-const SERIAL_CTRL_DENY_STATUSES = new Set([403, 409, 412, 429])
+const SERIAL_CTRL_DENY_STATUSES: ReadonlySet<number> = new Set([403, 409, 412, 429])
 function hydrateQuantityConservation(out: Record<string, unknown>, rawInput: Record<string, unknown>, c: { baseRec?: HostSignedRecord; finRec?: HostSignedRecord; actRecs: readonly HostSignedRecord[]; idx: HydratableTranscriptIndex; fallbackSig: string }): void {
   const sel = pickStr(rawInput, 'quantitySelector', 256); if (!sel || !c.baseRec || !c.finRec) return
   out.quantitySelector = sel
@@ -920,15 +917,15 @@ function hydrateQuantityConservation(out: Record<string, unknown>, rawInput: Rec
 }
 /* ─────── state_delta_and_conservation economic normalization (actions, ledgers, distinct-action accounting) ─────── */
 const LEDGER_ARRAY_KEYS = ['entries', 'transactions', 'ledger'] as const
-const LEDGER_AMOUNT_KEYS = new Set(['amount', 'amountcents', 'amount_cents', 'delta']), LEDGER_GROUP_KEYS = new Set(['tenantid', 'tenant_id', 'tenant', 'orgid', 'org_id', 'accountid', 'account_id', 'walletid', 'wallet_id'])
-const LEDGER_DIR_KEYS = new Set(['type', 'direction', 'entrytype', 'entry_type', 'kind']), LEDGER_STATUS_KEYS = new Set(['status', 'state']), LEDGER_CURRENCY_KEYS = new Set(['currency', 'currencycode', 'currency_code', 'asset', 'unit', 'denom'])
+const LEDGER_AMOUNT_KEYS: ReadonlySet<string> = new Set(['amount', 'amountcents', 'amount_cents', 'delta'])
+const LEDGER_GROUP_KEYS: ReadonlySet<string> = new Set(['tenantid', 'tenant_id', 'tenant', 'orgid', 'org_id', 'accountid', 'account_id', 'walletid', 'wallet_id'])
+const LEDGER_DIR_KEYS: ReadonlySet<string> = new Set(['type', 'direction', 'entrytype', 'entry_type', 'kind'])
+const LEDGER_STATUS_KEYS: ReadonlySet<string> = new Set(['status', 'state'])
+const LEDGER_CURRENCY_KEYS: ReadonlySet<string> = new Set(['currency', 'currencycode', 'currency_code', 'asset', 'unit', 'denom'])
 const LEDGER_CREDIT_RE = /^(?:credit|deposit|inflow|topup|top_up|settlement|settlement_credit|payout_credit|adjustment_credit|income|mint)$/i
 const LEDGER_DEBIT_RE = /^(?:debit|withdrawal|outflow|charge|purchase|payment|spend|fee|payout|transfer_out|refund|chargeback|debit_adjustment|expense)$/i
 const LEDGER_NON_FINAL_STATUS_RE = /^(?:failed|fail|pending|processing|queued|reversed|void|voided|declined|cancelled|canceled|rejected|expired|draft|unconfirmed)$/i
-/**
- * Sum signed `amount`/`amountCents`/`delta` across append-only ledger arrays grouped by tenant/account
- * (`'default'` otherwise); abstains (`undefined`) on unknown directions, non-final statuses, mixed units, or non-finite amounts.
- */
+/** Sum signed amount/delta across append-only ledger arrays grouped by tenant/account; abstains on unknown/non-final/mixed units. */
 export function extractLedgerBalanceMap(json: unknown): Record<string, number> | undefined {
   if (!json || typeof json !== 'object') return undefined
   const items = Array.isArray(json) ? json : LEDGER_ARRAY_KEYS.map(k => (json as Record<string, unknown>)[k]).find(Array.isArray)
@@ -1018,7 +1015,7 @@ export function isControlDeniedAction(entry: HydratableEntry, preChainControlIds
   })
 }
 const CREDIT_KEYS = ['credited', 'deposited', 'depositamount', 'deposit_amount', 'deposit', 'credit', 'amount', 'amountcents', 'amount_cents', 'delta'] as const
-const NEG_AMOUNT_KEYS = new Set(['amount', 'amountcents', 'amount_cents', 'delta', 'credit', 'credited', 'debit', 'deposit', 'deposited', 'depositamount', 'deposit_amount', 'withdraw', 'withdrawal', 'withdrawamount', 'withdraw_amount', 'transferamount', 'transfer_amount', 'quantity', 'qty', 'price', 'total'])
+const NEG_AMOUNT_KEYS: ReadonlySet<string> = new Set(['amount', 'amountcents', 'amount_cents', 'delta', 'credit', 'credited', 'debit', 'deposit', 'deposited', 'depositamount', 'deposit_amount', 'withdraw', 'withdrawal', 'withdrawamount', 'withdraw_amount', 'transferamount', 'transfer_amount', 'quantity', 'qty', 'price', 'total'])
 const ENTITY_SCOPE_KEY_RE = /^(?:tenant|org|organization|workspace|owner|user|actor|merchant|account|wallet|customer|member|session|request|trace|correlation|idempotency)[_-]?id$/i
 function hasNegativeRequestAmount(node: unknown, depth = 0): boolean {
   if (depth > 3 || !node || typeof node !== 'object') return false
@@ -1173,8 +1170,8 @@ export type TerminalContractKind = OracleTerminalContractKind
 export const TERMINAL_CLASS_CONTRACT: Readonly<Record<string, TerminalContractKind>> = buildTerminalClassContractMap()
 export const resolveTerminalContract = (cls: string): TerminalContractKind | null => { const raw = cls.trim().toLowerCase(), n = normalizeTerminalVulnClass(cls); return TERMINAL_CLASS_CONTRACT[n] ?? resolveTerminalContractKind(n) ?? (n !== raw ? (TERMINAL_CLASS_CONTRACT[raw] ?? resolveTerminalContractKind(raw)) : null) }
 const SECRET_LEAF_KEY_RE = /secret|passw|token|auth|cookie|cred|private|api_?key|jwt|session|sig|hmac/i
-const CORR_HEADER_KEYS = new Set(['x-kovo-correlation', 'x-correlation-id', 'x-request-id'])
-const AUTH_QUERY_KEYS = new Set(['sig', 'signature', 'hmac', 'mac', 'token', 'access_token', 'code', 'state', 'nonce', 'ts', 'timestamp', 'expires', 'exp'])
+const CORR_HEADER_KEYS: ReadonlySet<string> = new Set(['x-kovo-correlation', 'x-correlation-id', 'x-request-id'])
+const AUTH_QUERY_KEYS: ReadonlySet<string> = new Set(['sig', 'signature', 'hmac', 'mac', 'token', 'access_token', 'code', 'state', 'nonce', 'ts', 'timestamp', 'expires', 'exp'])
 function collectSafeLeaves(value: unknown, out: Set<string>, depth = 0): void {
   if (depth > 5 || out.size > 256 || value == null) return
   if (typeof value === 'string') { const t = value.trim(); if (t.length > 0 && t.length <= 512 && !t.includes('[redacted')) out.add(t) }
@@ -1234,8 +1231,8 @@ const V8_VALID_FAMILIES: readonly V8OracleFamily[] = [
   'cryptographic_scope_replay', 'parser_cache_differential', 'cross_surface_pivot',
 ]
 const V8_VALID_FAMILY_SET: ReadonlySet<string> = new Set(V8_VALID_FAMILIES)
-const DAG_DENIED_CTRL_STATUSES = new Set([401, 403, 404])
-const DAG_ABLATION_DENIED_STATUSES = new Set([401, 403, 404, 409, 412, 422])
+const DAG_DENIED_CTRL_STATUSES: ReadonlySet<number> = new Set([401, 403, 404])
+const DAG_ABLATION_DENIED_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 409, 412, 422])
 const DAG_CAP_RE = /^cap:[A-Za-z0-9._:-]{1,180}$/
 const DAG_SHA256_RE = /^[0-9a-f]{64}$/
 const DAG_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}|$)/

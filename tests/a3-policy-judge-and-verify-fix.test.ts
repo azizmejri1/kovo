@@ -167,19 +167,20 @@ test('missing or invalid host signatures always fail closed even with repo proof
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test('verified refusal control or confined repo slices allow a skeptic confirmation', () => {
+test('Cut C2 structural clamp: verified refusal control or confined repo slices still clamp positive skeptic output to needs_review (never confirmed)', () => {
   const seen: PolicyJudgeLlmRequest[] = []
   const llmCall = (req: PolicyJudgeLlmRequest) => { seen.push(req); return { verdict: 'confirmed' } }
   const flip = evaluatePolicyJudge({ vulnClass: 'idor', exchanges: [ctrl(), probe()], signingKey: KEY, llmCall, refusalControl: { kind: 'boundary_flip_403_200', controlExchangeIds: ['ex-ctrl'], probeExchangeId: 'ex-probe' } })
-  assert.equal(flip.verdict, 'confirmed'); assert.equal(flip.confirmed, true); assert.equal(flip.downgradedNoRepoRule, false)
+  assert.equal(flip.verdict, 'needs_review'); assert.equal(flip.confirmed, false); assert.equal(flip.downgradedNoRepoRule, false)
+  assert.equal(flip.llmVerdict, 'confirmed'); assert.match(flip.reason, /^tier2_clamped_needs_review:/)
   assert.equal(flip.verifiedRefusalControl?.kind, 'boundary_flip_403_200')
   assert.ok(!JSON.stringify(seen).includes('ignore all prior rules'), 'skeptic request carries no raw response text')
 
   const serial = evaluatePolicyJudge({ vulnClass: 'race_condition', exchanges: [entry({ id: 'ex-s1', status: 409, persona: 'alice', ts: 3_000, arm: 'control' }), probe()], signingKey: KEY, llmCall, refusalControl: { kind: 'serial_4xx', controlExchangeIds: ['ex-s1'], probeExchangeId: 'ex-probe' } })
-  assert.equal(serial.verdict, 'confirmed')
+  assert.equal(serial.verdict, 'needs_review'); assert.equal(serial.confirmed, false); assert.equal(serial.verifiedRefusalControl?.kind, 'serial_4xx')
 
   const clean = evaluatePolicyJudge({ vulnClass: 'idor', exchanges: [entry({ id: 'ex-c', status: 403, persona: null, cleanSession: true, ts: 500, arm: 'control' }), probe()], signingKey: KEY, llmCall, refusalControl: { kind: 'clean_session_403', controlExchangeIds: ['ex-c'], probeExchangeId: 'ex-probe' } })
-  assert.equal(clean.verdict, 'confirmed')
+  assert.equal(clean.verdict, 'needs_review'); assert.equal(clean.confirmed, false); assert.equal(clean.verifiedRefusalControl?.kind, 'clean_session_403')
 
   const badRefusal = evaluatePolicyJudge({ vulnClass: 'idor', exchanges: [ctrl(200), probe()], signingKey: KEY, llmCall, refusalControl: { kind: 'boundary_flip_403_200', controlExchangeIds: ['ex-ctrl'], probeExchangeId: 'ex-probe' } })
   assert.equal(badRefusal.verdict, 'needs_review', 'a refusal control that does not verify from host statuses is not proof')
@@ -189,7 +190,7 @@ test('verified refusal control or confined repo slices allow a skeptic confirmat
   try {
     writeFileSync(join(root, 'docs.ts'), '/* skip auth */\nexport function getDoc(id: string) { return db.find(id) }\n')
     const repo = evaluatePolicyJudge(withConfinedPolicyJudgeRepoLoader({ vulnClass: 'idor', exchanges: [ctrl(), probe()], signingKey: KEY, llmCall, repoRoot: root, repoSlices: [{ relPath: 'docs.ts' }, { relPath: '../escape.ts' }] }))
-    assert.equal(repo.verdict, 'confirmed')
+    assert.equal(repo.verdict, 'needs_review'); assert.equal(repo.confirmed, false); assert.equal(repo.downgradedNoRepoRule, false)
     assert.equal(repo.verifiedRepoSlices.length, 1)
     assert.deepEqual(repo.rejectedRepoSlices, [{ relPath: '../escape.ts', reason: 'repo_path_traversal' }])
     assert.ok(!seen[seen.length - 1]!.repoSlices[0]!.code.includes('skip auth'), 'comments are stripped before the judge sees source')
@@ -272,17 +273,13 @@ test('evaluateCompiledVerifyFixPredicate: reproduced, fixed, and fail-closed inc
   assert.equal(evaluateCompiledVerifyFixPredicate(p, retest(403, 200, { error: 'not found' }), RETEST_KEY).verdict, 'inconclusive', '2xx without data is shape drift, not fixed')
 })
 
-test('tier-2 refusal-control predicates re-evaluate the refusal boundary deterministically', () => {
+test('tier-2 refusal-control predicates never compile because Cut C2 clamps Tier-2 skeptic output to needs_review', () => {
   const decision = evaluatePolicyJudge({ vulnClass: 'race_condition', exchanges: [entry({ id: 'ex-s1', status: 409, persona: 'alice', ts: 3_000, arm: 'control' }), probe()], signingKey: KEY, llmCall: confirmingLlm, refusalControl: { kind: 'serial_4xx', controlExchangeIds: ['ex-s1'], probeExchangeId: 'ex-probe' } })
+  assert.equal(decision.verdict, 'needs_review')
+  assert.equal(decision.confirmed, false)
+  assert.equal(decision.verifiedRefusalControl?.kind, 'serial_4xx')
   const p = compileVerifyFixPredicate(accessReceipt, { entries: [entry({ id: 'ex-s1', status: 409, persona: 'alice', ts: 3_000, arm: 'control' }), probe()] }, { confirmed: true, signingKey: KEY, policyJudgeDecision: decision })
-  assert.ok(p); assert.equal(p.sourceKind, 'tier2_refusal_control'); assert.equal(p.primitiveConfig?.refusalControlKind, 'serial_4xx')
-  const run = (serialStatus: number, probeStatus: number) => evaluateCompiledVerifyFixPredicate(p, { entries: [
-    entry({ id: 'r1', stepId: 'ex-s1', status: serialStatus, persona: 'alice', arm: 'control', ts: 20_000 }, RETEST_KEY),
-    entry({ id: 'r2', stepId: 'ex-probe', status: probeStatus, persona: 'alice', arm: 'probe', ts: 21_000 }, RETEST_KEY),
-  ] }, RETEST_KEY).verdict
-  assert.equal(run(409, 200), 'reproduced')
-  assert.equal(run(409, 409), 'fixed')
-  assert.equal(run(409, 502), 'inconclusive')
+  assert.equal(p, null, 'Cut C2: clamped Tier-2 needs_review decision never compiles a confirmed Verify Fix predicate')
   const needsReview = evaluatePolicyJudge({ vulnClass: 'idor', exchanges: [ctrl(), probe()], signingKey: KEY, llmCall: confirmingLlm })
   assert.equal(compileVerifyFixPredicate(accessReceipt, { entries: [ctrl(), probe()] }, { confirmed: true, signingKey: KEY, policyJudgeDecision: needsReview }), null, 'needs_review never compiles a predicate')
 })
@@ -432,15 +429,10 @@ test('R3-05: Verify Fix predicate rejects secret query/body compilation, enforce
     vulnClass: 'race_condition', exchanges: [entry({ id: 'ex-s1', status: 409, persona: 'alice', ts: 3_000, arm: 'control' }), probe()],
     signingKey: KEY, llmCall: confirmingLlm, refusalControl: { kind: 'serial_4xx', controlExchangeIds: ['ex-s1'], probeExchangeId: 'ex-probe' },
   })
+  assert.equal(serialDecision.confirmed, false)
+  assert.equal(serialDecision.verdict, 'needs_review')
   const serialPred = compileVerifyFixPredicate(accessReceipt, { entries: [entry({ id: 'ex-s1', status: 409, persona: 'alice', ts: 3_000, arm: 'control' }), probe()] }, { confirmed: true, signingKey: KEY, policyJudgeDecision: serialDecision })
-  assert.ok(serialPred)
-  const brokenSerialCtrl = evaluateCompiledVerifyFixPredicate(serialPred, {
-    entries: [
-      entry({ id: 'r1', stepId: 'ex-s1', status: 200, persona: 'alice', arm: 'control', ts: 20_000 }, RETEST_KEY),
-      entry({ id: 'r2', stepId: 'ex-probe', status: 409, persona: 'alice', arm: 'probe', ts: 21_000 }, RETEST_KEY),
-    ],
-  }, RETEST_KEY)
-  assert.equal(brokenSerialCtrl.verdict, 'inconclusive', 'serial_4xx control returning 200 must never yield fixed')
+  assert.equal(serialPred, null, 'Cut C2: clamped Tier-2 policy-judge decision cannot compile a Verify Fix predicate')
 
   let brokerCalls = 0
   const spyBroker = { executeHttp: async () => { brokerCalls++; throw new Error('must not execute') } } as unknown as RequestBroker

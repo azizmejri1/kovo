@@ -18,7 +18,7 @@ import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
 import { browserSinkEnvelopeFromSteps } from '../src/server/verify/floor/floor-recipes.ts'
-import { verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
+import { RETIRED_LEGACY_SPEC_REASON, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
@@ -243,6 +243,20 @@ test('v3 WebSocket: probeWebsocket origin/scope/bounds/redaction & ws_chain repl
       BrokerDenied,
       'Persona-authenticated WS probe must be denied below Tier 2',
     )
+    // Untrusted caller headers are still validated before host persona credentials merge:
+    // a worker cannot smuggle raw Authorization/Cookie, with or without a persona handle.
+    for (const [name, value, persona] of [
+      ['Authorization', `Bearer ${personaSecret}`, undefined],
+      ['Authorization', `Bearer ${personaSecret}`, 'alice'],
+      ['Cookie', 'sid=caller-smuggled', 'alice'],
+    ] as const) {
+      await assert.rejects(
+        broker.probeWebsocket({ origin, pathAndQuery: '/ws/strict', headers: { [name]: value }, ...(persona ? { persona } : {}) },
+          makeLabGrant(origin, { tier: 2, personas }), sig),
+        BrokerDenied,
+        `caller-supplied ${name} must stay forbidden on WS probes (persona=${persona ?? 'none'})`,
+      )
+    }
 
     // Same-origin vs untrusted-origin on strict endpoint
     const strictSame = await broker.probeWebsocket({
@@ -706,9 +720,11 @@ test('v3 ScopedBrowser & browser_chain: 100% broker-proxied, out-of-scope abort,
       {
         id: 'probe',
         role: 'probe' as const,
-        description: 'Vulnerable innerHTML rendering captures verifier canary in sink hook',
+        description: 'Vulnerable innerHTML rendering executes markup that writes the verifier canary',
         origin: appOrigin,
-        pathAndQuery: '/vuln?q={{canary_token}}',
+        // The current browser_sink kernel requires an execution effect (a non-server-rendered
+        // document.title equal to the verifier canary), not a mere inert canary in innerHTML.
+        pathAndQuery: `/vuln?q=${encodeURIComponent('<img src=x onerror="document.title=\'')}{{canary_token}}${encodeURIComponent('\'">')}`,
         action: 'dom_xss_sink_hook' as const,
         enableSinkHook: true,
       },
@@ -737,10 +753,45 @@ test('v3 ScopedBrowser & browser_chain: 100% broker-proxied, out-of-scope abort,
       backend,
       grant,
       signal: sig,
+      // H-5: recipe envelopes default-deny unless host-persisted; this one is minted by the host
+      // floor helper `browserSinkEnvelopeFromSteps`, mirroring the persisted-floor replay path.
+      envelopeTrust: 'host_persisted',
     })
     assert.equal(chainConfirmed.verdict, 'confirmed', `expected browser_chain confirmed, got ${chainConfirmed.verdict}: ${chainConfirmed.outcome.observed}`)
     assert.equal(chainConfirmed.verificationTier, 'runtime_confirmed')
     assert.equal(thirdPartyHits, 0, 'browser_chain must maintain 100% broker proxying and abort third-party origins')
+
+    // Fail-closed controls: an inert canary that merely lands in innerHTML (no execution effect)
+    // must not confirm, and the same envelope without host-persisted trust is rejected (H-5).
+    const inertSteps = browserSteps.map(step => step.role === 'probe' ? { ...step, pathAndQuery: '/vuln?q={{canary_token}}' } : step)
+    const inertRecipe = browserSinkEnvelopeFromSteps({ origin: appOrigin, vulnClass: 'dom_xss', steps: inertSteps })
+    assert.ok(inertRecipe, 'expected inert browser_sink recipe envelope')
+    const baseSpec = {
+      version: 1 as const,
+      kind: 'browser_chain' as const,
+      origin: appOrigin,
+      title: 'DOM XSS via innerHTML sink on /vuln',
+      category: 'xss-client-side',
+      cwe: 'CWE-79',
+      severity: 'high' as const,
+      severityRationale: 'User-controlled input flows into Element.prototype.innerHTML.',
+      impact: 'Arbitrary JavaScript execution in the victim browser origin.',
+      remediation: 'Use textContent instead of innerHTML for untrusted text.',
+      recheckInstructions: 'Verify canary input does not reach innerHTML sink.',
+      assertionsJq: '{ controlPassed: true, confirmed: true, observed: "model", expected: "model" }',
+    }
+    const inert = await verifyReplaySpec({
+      spec: { ...baseSpec, steps: inertSteps, recipe: inertRecipe },
+      broker, browser, backend, grant, signal: sig, envelopeTrust: 'host_persisted',
+    })
+    assert.notEqual(inert.verdict, 'confirmed', 'an inert canary in innerHTML without an execution effect must not confirm')
+    const untrusted = await verifyReplaySpec({
+      spec: { ...baseSpec, steps: browserSteps, recipe: browserRecipe },
+      broker, browser, backend, grant, signal: sig,
+    })
+    assert.notEqual(untrusted.verdict, 'confirmed', 'an untrusted (non-host-persisted) recipe envelope must not confirm')
+    assert.ok((untrusted.outcome.reason ?? '').includes('Untrusted model-supplied recipe envelope'), String(untrusted.outcome.reason))
+    assert.equal(thirdPartyHits, 0)
   })
 })
 
@@ -772,18 +823,52 @@ test('v3 ReplayVerifier requireControlNonError: unexpected 404/503 yields inconc
     const grant = makeLabGrant(origin, { tier: 1 })
     const sig = AbortSignal.timeout(45_000)
 
-    const basePostureSpec = (pathAndQuery: string, stepExpectedStatus?: number) => ({
+    // Cut 3c: the raw jq `http_chain` posture VM (which used to host this guardrail) is retired and
+    // fails closed without sending a request. The guardrail lives on in the zero-jq typed runners
+    // (`auth_protocol_proof`, `cache_differential` in floor-recipe-engine.ts); exercise it there.
+    const legacyPosture = await verifyReplaySpec({
+      spec: {
+        version: 1,
+        kind: 'http_chain',
+        origin,
+        title: 'Security header posture check',
+        category: 'security-misconfiguration',
+        cwe: 'CWE-693',
+        severity: 'low',
+        severityRationale: 'Missing Content-Security-Policy header.',
+        impact: 'Reduced browser security-header defense-in-depth.',
+        remediation: 'Add a strict Content-Security-Policy response header.',
+        recheckInstructions: 'Verify header on live 200 response.',
+        steps: [
+          { id: 'control', role: 'control', description: 'Baseline GET', request: { origin, method: 'GET', pathAndQuery: '/gone' } },
+          { id: 'probe', role: 'probe', description: 'Probe GET', request: { origin, method: 'GET', pathAndQuery: '/gone' } },
+        ],
+        assertionsJq: '{ controlPassed: true, confirmed: true, observed: "model", expected: "model" }',
+      },
+      broker,
+      backend,
+      grant,
+      signal: sig,
+    })
+    assert.equal(legacyPosture.verdict, 'dismissed')
+    assert.equal(legacyPosture.outcome.reason, RETIRED_LEGACY_SPEC_REASON)
+    assert.equal(legacyPosture.exchanges.length, 0, 'retired legacy spec must not touch the target')
+
+    const guardedSpec = (pathAndQuery: string, stepExpectedStatus?: number) => ({
       version: 1 as const,
-      kind: 'http_chain' as const,
+      kind: 'auth_protocol_proof' as const,
+      protocol: 'session' as const,
+      spaCatchallControl: false,
       origin,
-      title: 'Security header posture check',
+      title: 'Session protocol check',
       category: 'security-misconfiguration',
       cwe: 'CWE-693',
       severity: 'low' as const,
-      severityRationale: 'Missing Content-Security-Policy header.',
-      impact: 'Reduced browser security-header defense-in-depth.',
-      remediation: 'Add a strict Content-Security-Policy response header.',
-      recheckInstructions: 'Verify header on live 200 response.',
+      severityRationale: 'Session token handling posture.',
+      impact: 'Reduced session hardening.',
+      remediation: 'Reject invalid session tokens.',
+      recheckInstructions: 'Verify behavior on a live 200 response.',
+      requireControlNonError: true,
       steps: [
         {
           id: 'control',
@@ -800,39 +885,22 @@ test('v3 ReplayVerifier requireControlNonError: unexpected 404/503 yields inconc
           ...(stepExpectedStatus !== undefined ? { expectedStatus: stepExpectedStatus } : {}),
         },
       ],
-      assertionsJq: '{ controlPassed: true, confirmed: ((.steps.probe.headers["content-security-policy"] // "") == ""), observed: ("status=" + (.steps.probe.status | tostring)), expected: "csp header present" }',
     })
 
     // Unexpected 404 -> inconclusive
-    const res404 = await verifyReplaySpec({
-      spec: basePostureSpec('/gone'),
-      broker,
-      backend,
-      grant,
-      signal: sig,
-    })
+    const res404 = await verifyReplaySpec({ spec: guardedSpec('/gone'), broker, backend, grant, signal: sig })
     assert.equal(res404.verdict, 'inconclusive', `expected inconclusive on unexpected 404, got ${res404.verdict}`)
-    assert.match(res404.outcome.reason ?? '', /Unexpected HTTP 404/)
+    assert.ok((res404.outcome.reason ?? '').includes('Unexpected HTTP 404'), String(res404.outcome.reason))
 
     // Unexpected 503 -> inconclusive
-    const res503 = await verifyReplaySpec({
-      spec: basePostureSpec('/err503'),
-      broker,
-      backend,
-      grant,
-      signal: sig,
-    })
+    const res503 = await verifyReplaySpec({ spec: guardedSpec('/err503'), broker, backend, grant, signal: sig })
     assert.equal(res503.verdict, 'inconclusive', `expected inconclusive on unexpected 503, got ${res503.verdict}`)
-    assert.match(res503.outcome.reason ?? '', /Unexpected HTTP 503/)
+    assert.ok((res503.outcome.reason ?? '').includes('Unexpected HTTP 503'), String(res503.outcome.reason))
 
-    // Explicit expectedStatus: 404 opts in to checking 404 response behavior
-    const explicit404 = await verifyReplaySpec({
-      spec: basePostureSpec('/gone', 404),
-      broker,
-      backend,
-      grant,
-      signal: sig,
-    })
-    assert.equal(explicit404.verdict, 'confirmed', `explicit expectedStatus 404 should evaluate normally, got ${explicit404.verdict}`)
+    // Explicit expectedStatus: 404 opts in to checking 404 response behavior: the guardrail no longer
+    // forces inconclusive and the typed runner evaluates normally (identical 404s prove nothing -> dismissed).
+    const explicit404 = await verifyReplaySpec({ spec: guardedSpec('/gone', 404), broker, backend, grant, signal: sig })
+    assert.ok(!(explicit404.outcome.reason ?? '').includes('requireControlNonError'), `explicit expectedStatus 404 must bypass the guardrail: ${explicit404.outcome.reason}`)
+    assert.equal(explicit404.verdict, 'dismissed', `explicit expectedStatus 404 should evaluate normally, got ${explicit404.verdict}`)
   })
 })

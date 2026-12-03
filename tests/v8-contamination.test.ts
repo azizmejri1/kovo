@@ -81,13 +81,17 @@ function startCliRuns(): NonNullable<typeof cliRuns> {
   return cliRuns
 }
 
+// Wall-clock ceiling for in-process real-repo scans. Contention-tolerant (10-worker merge-gate host load inflates
+// a ~0.5-1s scan past 2s) while still catching catastrophic/super-linear regressions.
+const REAL_REPO_SCAN_BUDGET_MS = 6000
+
 describe('v8 anti-contamination lint (scripts/check-v8-contamination.ts)', () => {
   it('passes cleanly on the real repository src/server and src/skills trees', () => {
     const result = scanSourceTreeForContamination(REPO_ROOT)
     assert.equal(result.ok, true, formatContaminationReport(result))
     assert.equal(result.hits.length, 0)
     assert.ok(result.filesScanned > 10, `expected >10 scanned files, got ${result.filesScanned}`)
-    assert.ok(result.durationMs < 2000, `expected fast scan (<2s), took ${result.durationMs}ms`)
+    assert.ok(result.durationMs < REAL_REPO_SCAN_BUDGET_MS, `expected fast scan (<${REAL_REPO_SCAN_BUDGET_MS}ms), took ${result.durationMs}ms`)
   })
 
   it('detects synthetic leaks across all 4 forbidden token families with exact file, line, and token', () => {
@@ -184,7 +188,7 @@ describe('zero-allowlist internal-provider contamination pass (all of src/**)', 
     assert.equal(result.ok, true, formatContaminationReport(result, 'internal-provider-contamination'))
     assert.deepEqual(result.scannedDirs, ['src'])
     assert.ok(result.filesScanned > 500, `expected the whole src/** tree, got ${result.filesScanned}`)
-    assert.ok(result.durationMs < 2000, `expected fast scan (<2s), took ${result.durationMs}ms`)
+    assert.ok(result.durationMs < REAL_REPO_SCAN_BUDGET_MS, `expected fast scan (<${REAL_REPO_SCAN_BUDGET_MS}ms), took ${result.durationMs}ms`)
   })
 
   it('fails closed on synthetic leaks in UI, shared, server, and nested test/benchmark dirs', () => {

@@ -348,6 +348,11 @@ test('execution Tier-3 gate: local-lab approval is origin-bound, strict-aware, a
     rmSync(dir, { recursive: true, force: true })
   })
   const priv = execution as unknown as Record<string, any>
+  // Isolate the Tier-3 gate from the run actor: parking a worker on a HITL card calls
+  // `scheduleWake()`, and a woken actor would drive this model-less fixture run to a terminal
+  // partial report (V9_MODEL_REQUIRED), canceling the still-pending card before we can assert it.
+  // Same isolation as tests/t2-broker-approvals.test.ts.
+  priv.scheduleWake = () => undefined
 
   const makeJob = async (origin: string, tier: 3 | 2 = 3) => {
     const { runId } = await setupApprovedRun(storage, {
@@ -403,9 +408,18 @@ test('execution Tier-3 gate: local-lab approval is origin-bound, strict-aware, a
     priv.waitForTier3Approval(loopback.job, approvalInput(LOOPBACK_ORIGIN), AbortSignal.timeout(120)),
     /abort|timeout/i,
   )
-  const strictRows = storage.listApprovalRequests(loopback.runId, 'pending')
+  // R2-H-18 / H-28b: when the waiter aborts, the still-pending HITL card is canceled (never left
+  // dangling, never approved). Proof that strict opened a human card: one `approval.requested`
+  // event and exactly one operator-undecided card that ended `canceled`, with no new approvals.
+  assert.equal(
+    storage.eventsAfter(loopback.runId, 0, 200).filter(event => event.kind === 'approval.requested').length,
+    1,
+    'strict policy must open a HITL card',
+  )
+  const strictRows = storage.listApprovalRequests(loopback.runId, 'canceled')
   assert.equal(strictRows.length, 1, 'strict policy must open a HITL card')
   assert.equal(strictRows[0]?.decidedBy, null)
+  assert.equal(storage.listApprovalRequests(loopback.runId, 'approved').length, 1, 'strict policy must not approve')
   assert.equal(
     storage.eventsAfter(loopback.runId, 0, 200).filter(event => event.kind === 'approval.auto_approved').length,
     1,
@@ -418,7 +432,16 @@ test('execution Tier-3 gate: local-lab approval is origin-bound, strict-aware, a
     priv.waitForTier3Approval(external.job, approvalInput(EXTERNAL_ORIGIN), AbortSignal.timeout(120)),
     /abort|timeout/i,
   )
-  const externalRows = storage.listApprovalRequests(external.runId, 'pending')
+  assert.equal(
+    storage.eventsAfter(external.runId, 0, 200).filter(event => event.kind === 'approval.requested').length,
+    1,
+    'external mislabeled origin must require human approval',
+  )
+  assert.equal(
+    storage.eventsAfter(external.runId, 0, 200).filter(event => event.kind === 'approval.auto_approved').length,
+    0,
+  )
+  const externalRows = storage.listApprovalRequests(external.runId, 'canceled')
   assert.equal(externalRows.length, 1, 'external mislabeled origin must require human approval')
   assert.equal(externalRows[0]?.decidedBy, null)
   assert.equal(storage.listApprovalRequests(external.runId, 'approved').length, 0)

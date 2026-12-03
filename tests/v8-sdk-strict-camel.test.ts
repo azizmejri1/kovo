@@ -76,15 +76,12 @@ test('kovo_verify.ts drops dead v6/v7 shims and all redundant snake_case option 
     'capability_header_name',
     'capability_cookie_name',
     'capability_query_param',
-    'exchange_id',
     'hop_receipt_id',
     'hop_id',
-    'json_path',
     'ttl_ms',
     'default_header_name',
     'default_cookie_name',
     'allowed_origins',
-    'secret_handle',
     'key_handle',
     'poll_request',
     'match_predicate',
@@ -102,12 +99,19 @@ test('kovo_verify.ts drops dead v6/v7 shims and all redundant snake_case option 
     'expect_delta',
     'immediate_ms',
     'window_ms',
-    'cap_id',
-    'hopId?:',
   ]
   for (const token of removedTokens) {
     assert.equal(sdk.includes(token), false, `legacy alias/shim "${token}" must be removed from kovo_verify.ts`)
   }
+  // Contract update: a small set of call-shape aliases was deliberately reintroduced by the SDK preflight /
+  // alias-normalization layer (commits ac312c7e "align kovo_verify SDK ... (R3 lever 3)" and 8d154c4f
+  // "hmac_sign / hash argument-alias normalization"): `exchange_id` (EXCHANGE_ARG_KEYS), `secret_handle`
+  // (HMAC_HANDLE_KEYS, runtime mirror of rpc-contract normalizeHmacSignArgs), capability-injection
+  // `json_path` / `cap_id`, and the `hopId` seal alias. They are pinned to those normalizer tables rather than
+  // scattered option translators. Live coverage: tests/recall-r3-sdk-skills.test.ts,
+  // tests/v8-q27-fix-sdk-ergo.test.ts, tests/sdk-hash-and-redacted-preflight.test.ts.
+  assert.ok(sdk.includes("EXCHANGE_ARG_KEYS = ['exchangeId', 'exchange', 'exchange_id',"), 'exchange_id must only appear as an EXCHANGE_ARG_KEYS normalizer alias')
+  assert.ok(sdk.includes("HMAC_HANDLE_KEYS = ['secretHandle', 'handle', 'capability', 'keyHandle', 'secret', 'key', 'secret_handle']"), 'secret_handle must only appear as a HMAC_HANDLE_KEYS normalizer alias')
 })
 
 test('canonical strict camelCase options work end-to-end and legacy snake_case options fail closed', async (t) => {
@@ -183,10 +187,17 @@ test('canonical strict camelCase options work end-to-end and legacy snake_case o
   })
   assert.equal(keyCap.handle, 'cap:hop_h1:signing_key')
 
-  // Legacy snake_case option keys on seal_capability fail closed (no silent translation).
+  // Legacy snake_case selector keys on seal_capability still fail closed (no silent translation of the
+  // load-bearing `json_path` selector). `exchange_id` is now a documented EXCHANGE_ARG_KEYS alias, so the
+  // host rejects on the missing selector instead of the missing exchange.
   await assert.rejects(
     () => ctx.seal_capability({ exchange_id: h1.exchangeId, slot: 'bad', json_path: '$.signingKey' } as unknown as Parameters<VerifyContext['seal_capability']>[0]),
-    /requires exchangeId or exchange/i,
+    /requires a selector/i,
+  )
+  // A seal call with no exchange at all fails fast in SDK preflight.
+  await assert.rejects(
+    () => ctx.seal_capability({ slot: 'bad2', jsonPath: '$.signingKey' }),
+    /requires exchangeId/i,
   )
 
   // Canonical camelCase object + positional forms (used by seam1 golden E2E) both succeed.
@@ -194,15 +205,26 @@ test('canonical strict camelCase options work end-to-end and legacy snake_case o
   const payload = JSON.stringify({ action: 'export' })
   const sigObj = await ctx.hmac_sign({ secretHandle: keyCap.handle, payload, alg: 'sha256', encoding: 'hex' })
   const sigPos = await ctx.hmac_sign(keyCap.handle, payload)
-  assert.equal(sigObj.signature, undefined)
-  assert.equal(sigPos.signature, undefined)
+  // Current SDK contract: `.signature` mirrors the opaque derived handle (so workers can interpolate it);
+  // the raw HMAC bytes never reach the worker.
+  const rawSig = createHmac('sha256', SIGNING_KEY).update(payload).digest('hex')
+  assert.equal(sigObj.signature, sigObj.derivedHandle)
+  assert.equal(sigPos.signature, sigPos.derivedHandle)
+  assert.equal(JSON.stringify(sigObj).includes(rawSig), false, 'raw HMAC signature must never reach the worker')
+  assert.equal(JSON.stringify(sigPos).includes(rawSig), false, 'raw HMAC signature must never reach the worker')
   assert.match(sigObj.derivedHandle, /^cap:hop_/)
   assert.match(sigPos.derivedHandle, /^cap:hop_/)
 
-  // Legacy snake_case secret_handle fails closed instead of silently translating.
+  // `secret_handle` is now a documented host-parity alias (8d154c4f: HMAC_HANDLE_KEYS mirrors
+  // rpc-contract normalizeHmacSignArgs) and still returns only an opaque derived handle; a blank
+  // handle fails fast in SDK preflight instead of being silently sent.
+  const sigSnake = await ctx.hmac_sign({ secret_handle: keyCap.handle, payload } as unknown as Parameters<VerifyContext['hmac_sign']>[0])
+  assert.equal(sigSnake.signature, sigSnake.derivedHandle)
+  assert.equal(JSON.stringify(sigSnake).includes(rawSig), false, 'raw HMAC signature must never reach the worker')
+  assert.ok(sigSnake.derivedHandle.startsWith('cap:hop_'))
   await assert.rejects(
-    () => ctx.hmac_sign({ secret_handle: keyCap.handle, payload }),
-    /secretHandle|capability|handle/i,
+    () => ctx.hmac_sign({ secretHandle: '', payload }),
+    /empty_secret_handle/,
   )
 
   // Canonical camelCase jwt_sign + positional form both succeed.

@@ -1,6 +1,6 @@
 /**
  * cq-2: Versioned results ledger, held-out seed hygiene, rawPrecision/validUnplanted,
- * and Gap #3 v8 multihop-saas / certify-v8 parity.
+ * and Gap #3 v8 multihop-saas fail-closed parity.
  */
 import assert from 'node:assert/strict'
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -44,11 +44,6 @@ import {
   parseMultihopArgs,
   type MultihopCellMeta,
 } from '../scripts/benchmark-multihop.ts'
-import {
-  evaluateV8Certification,
-  normalizeCell,
-  type MultihopCellInput,
-} from '../scripts/certify-v8.ts'
 
 const TEST_SALT = '0123456789abcdef0123456789abcdef0123456789abcdef'
 const TEST_GIT_SHA = resolveGitState().gitSha
@@ -568,7 +563,7 @@ describe('cq-2 #4: grader rawPrecision headline and replay-evidenced validUnplan
 })
 
 // ---------------------------------------------------------------------------
-// 5. Gap #3: v8 benchmark-multihop & certify-v8 parity
+// 5. Gap #3: v8 benchmark-multihop fail-closed parity
 // ---------------------------------------------------------------------------
 
 describe('cq-2 #5: Gap #3 v8 benchmark-multihop .meta.json FP detail & fail-closed status/precision', () => {
@@ -657,7 +652,7 @@ describe('cq-2 #5: Gap #3 v8 benchmark-multihop .meta.json FP detail & fail-clos
     assert.ok(!('reason' in item), 'must NEVER include raw reason/body fields')
   })
 
-  test('benchmark-multihop & certify-v8 enforce precision: null when tp+fp===0 and status: INVALID on failed cells', () => {
+  test('benchmark-multihop enforces precision: null when tp+fp===0 and status: INVALID on failed cells', () => {
     // 1) parseMultihopArgs supports --ledger
     const parsed = parseMultihopArgs(['--no-llm', '--ledger', 'benchmarks/results/ledger.jsonl'], {})
     assert.equal(parsed.ledgerPath, 'benchmarks/results/ledger.jsonl')
@@ -688,47 +683,5 @@ describe('cq-2 #5: Gap #3 v8 benchmark-multihop .meta.json FP detail & fail-clos
     assert.equal(report.status, 'INVALID')
     assert.equal(report.failedCells, 1)
     assert.equal(report.agentic.recall, null)
-
-    // 4) certify-v8 normalizeCell returns precision: null when tp+fp===0 (even if input claimed precision: 1)
-    const emptyV8Input: MultihopCellInput = {
-      app: 'paygrid',
-      seed: 1,
-      mode: 'grey-box',
-      llm: 'deterministic-no-llm',
-      chainsTotal: 4,
-      chainsConfirmed: 0,
-      precision: 1,
-      hardenedTwinDecoyFps: 0,
-      unmatchedFalsePositives: 0,
-    }
-    const normEmpty = normalizeCell(emptyV8Input)
-    assert.equal(normEmpty.precision, null)
-    assert.equal(normEmpty.status, 'VALID')
-
-    // 5) certify-v8 evaluateV8Certification enforces status: INVALID and verdict: FAIL on failed cells
-    const failedInput: MultihopCellInput = {
-      app: 'paygrid',
-      seed: 1,
-      mode: 'white-box',
-      llm: 'agentic',
-      status: 'INVALID',
-      failed: true,
-      chainsTotal: 4,
-      chainsConfirmed: 0,
-      precision: null,
-      hardenedTwinDecoyFps: 0,
-      unmatchedFalsePositives: 0,
-    }
-    const v8Cert = evaluateV8Certification({
-      gate: 'm2',
-      cells: [emptyV8Input, failedInput],
-      options: { gitSha: 'deadbeef1234', generatedAt: '2026-11-26T00:00:00.000Z' },
-    })
-    assert.equal(v8Cert.status, 'INVALID')
-    assert.equal(v8Cert.failedCells, 1)
-    assert.equal(v8Cert.verdict, 'FAIL')
-    assert.equal(v8Cert.precision.worstRunPrecision, null)
-    assert.ok(v8Cert.failedChecks.some(c => c.id === 'cell_validity'))
-    assert.match(v8Cert.benchmarkVersion, /^[0-9a-f]{64}$/)
   })
 })

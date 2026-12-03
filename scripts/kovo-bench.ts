@@ -1,0 +1,954 @@
+#!/usr/bin/env node
+/**
+ * kovo-bench — the ONE front-door benchmark CLI (Benchmarks v2 P1).
+ *
+ *   npx tsx scripts/kovo-bench.ts run      --tier <1|2|3> --suite <multihop-v2|advisory-replay> [--mode no-llm|agentic]
+ *                                          [--split dev|heldout] [--case <id>] [--seed <n>] [--out-dir <dir>] [--dry-run]
+ *   npx tsx scripts/kovo-bench.ts grade    --suite <...> --findings <path.json> --out <report.json> [--split ..] [--mode ..]
+ *   npx tsx scripts/kovo-bench.ts gate     --spec benchmarks/gates/<gate>.json --report <report.json> [--evidence <json>] [--ledger <path>]
+ *   npx tsx scripts/kovo-bench.ts ledger   --summary | --append --report <report.json> [--ledger <path>] [--git-sha <sha>]
+ *   npx tsx scripts/kovo-bench.ts validate [--json]
+ *   npx tsx scripts/kovo-bench.ts backtest [--baseline <ref>] [--candidate <ref>] [--suite mechanism-kit|advisory-replay|multihop-v2]
+ *                                          [--mode no-llm|agentic|both] [--out-dir <dir>] [--evidence-out <json>] [--json] [--dry-run]
+ *
+ * FRONT-DOOR LAW: scans run ONLY through `kovo scan` (`scripts/cli.ts`) as a subprocess. This file and its import
+ * closure never import `src/server/*` and never synthesize OpenAPI specs; the benchmark app's own surface is what
+ * the scanner discovers. Enforced by `scripts/check-bench-contamination.ts` (and `validate`).
+ *
+ * Output is structured metrics only (counts, recall, FP counts, gate reasons): never finding bodies, advisory ids,
+ * expected selectors, credentials, or the held-out salt.
+ */
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+import { loadAdvisoryManifest } from '../benchmarks/advisory-replay/manifest.ts'
+import { formatContaminationReport, runBenchContaminationChecks } from './check-bench-contamination.ts'
+import {
+  DEFAULT_BACKTEST_BASELINE_REF,
+  DEFAULT_BACKTEST_CANDIDATE_REF,
+  EPHEMERAL_WORKTREE_ROOT,
+  SHARED_DEP_DIRS,
+  backtestSuiteTier,
+  buildBacktestResult,
+  buildScorecard,
+  formatBacktestMarkdown,
+  isRunnableSuite,
+  legPlan,
+  parseBacktestSuites,
+  planBlockers,
+  resolveCommit,
+  suiteScoreFromReport,
+  withBacktestWorktrees,
+  type BacktestLegPlan,
+  type BacktestPlan,
+  type BacktestScorecard,
+  type BacktestSuite,
+  type BacktestSuitePlan,
+  type BacktestSuiteScore,
+} from './lib/bench-backtest.ts'
+import {
+  BENCH_MODES,
+  HELDOUT_SEED_FLOOR,
+  REPO_ROOT,
+  SUITE_TIER,
+  evaluateGate,
+  gradeBench,
+  latestTier2HeldoutRecall,
+  ledgerRowsFromReport,
+  listMultihopApps,
+  loadSuiteCases,
+  normalizeMode,
+  normalizeSplit,
+  parseFindingsFile,
+  validateGateSpec,
+  validateLedgerRow,
+  type BenchFinding,
+  type BenchMode,
+  type BenchReport,
+  type BenchRun,
+  type BenchSplit,
+  type BenchSuite,
+  type EvalCase,
+  type GateSpec,
+  type KovoBenchLedgerRow,
+  type MultihopTarget,
+} from './lib/kovo-bench-grader.ts'
+
+/** The product front door. Every scan goes through this file as a subprocess. */
+export const FRONT_DOOR_CLI = 'scripts/cli.ts'
+/** Same hardening flags as `npm run scan`; the CLI refuses to start without them. */
+export const FRONT_DOOR_NODE_FLAGS: readonly string[] = [
+  '--disable-proto=delete',
+  '--enable-experimental-regexp-engine-on-excessive-backtracks',
+  '--regexp-backtracks-before-fallback=10000',
+]
+/**
+ * kovo-bench rows live beside (not inside) the legacy v1 ledger: `scripts/bench-ledger.ts` hard-rejects any row
+ * that is not its own schemaVersion 1, so mixing row kinds in `benchmarks/results/ledger.jsonl` would break
+ * `benchmark-*-matrix.ts --ledger` and `render-verification-tables.ts`. Converge once bench-ledger reads both.
+ */
+export const DEFAULT_KOVO_BENCH_LEDGER = 'benchmarks/results/kovo-bench-ledger.jsonl'
+export const GATES_DIR = 'benchmarks/gates'
+export const REQUIRED_GATE_SPECS = ['tier1-pr', 'tier2-nightly', 'tier3-milestone'] as const
+const HELDOUT_SALT_ENV = 'KOVO_RB_HELDOUT_SALT'
+
+class UsageError extends Error {}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Arg parsing
+// ---------------------------------------------------------------------------------------------------------------
+
+type Flags = Record<string, string | true>
+
+const BOOLEAN_FLAGS = new Set(['dry-run', 'summary', 'append', 'json', 'help'])
+
+export function parseFlags(argv: readonly string[]): Flags {
+  const flags: Flags = {}
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (!arg.startsWith('--')) throw new UsageError(`unexpected argument: ${arg}`)
+    const key = arg.slice(2)
+    if (BOOLEAN_FLAGS.has(key)) {
+      flags[key] = true
+      continue
+    }
+    const value = argv[i + 1]
+    if (value === undefined || value.startsWith('--')) throw new UsageError(`--${key} requires a value`)
+    flags[key] = value
+    i++
+  }
+  return flags
+}
+
+function str(flags: Flags, key: string): string | undefined {
+  const v = flags[key]
+  return typeof v === 'string' ? v : undefined
+}
+
+function need(flags: Flags, key: string): string {
+  const v = str(flags, key)
+  if (!v) throw new UsageError(`--${key} is required`)
+  return v
+}
+
+function parseSuite(raw: string): BenchSuite {
+  if (raw !== 'multihop-v2' && raw !== 'advisory-replay') throw new UsageError(`--suite must be multihop-v2 or advisory-replay`)
+  return raw
+}
+
+function parseModes(raw: string | undefined, fallback: readonly BenchMode[]): BenchMode[] {
+  if (!raw) return [...fallback]
+  if (raw === 'both') return [...BENCH_MODES]
+  const m = normalizeMode(raw)
+  if (!m) throw new UsageError('--mode must be no-llm, agentic, or both')
+  return [m]
+}
+
+function parseSplitFlag(raw: string | undefined): BenchSplit | undefined {
+  if (raw === undefined) return undefined
+  const s = normalizeSplit(raw)
+  if (!s) throw new UsageError('--split must be dev or heldout')
+  return s
+}
+
+function readJson(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch (err) {
+    throw new UsageError(`cannot read JSON ${path} (${(err as NodeJS.ErrnoException).code ?? 'parse_error'})`)
+  }
+}
+
+function writeJson(path: string, value: unknown): void {
+  mkdirSync(dirname(resolve(path)), { recursive: true })
+  writeFileSync(path, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// run: plan
+// ---------------------------------------------------------------------------------------------------------------
+
+export interface BootSpec {
+  command: string[]
+  cwd: string
+  /** Env var NAMES the launcher sets (values are not echoed; the held-out salt is inherited, never printed). */
+  env: Record<string, string>
+  ready: 'stdout-json' | 'manifest-file'
+  manifestPath?: string
+  /** Optional pre-step (e.g. medvault posture policy dump) written to `stdoutTo`. */
+  pre?: { command: string[]; stdoutTo: string }
+}
+
+export interface TargetPlan {
+  targetId: string
+  caseCount: number
+  cleanTarget: boolean
+  mode: BenchMode
+  boot?: BootSpec
+  /** `kovo scan` argv (relative to the repo root); `<origin:*>` placeholders are filled from the booted app. */
+  scanArgv: string[]
+  outputDir: string
+  blocked?: string
+}
+
+export interface RunPlan {
+  schema: 'kovo-bench-plan/v1'
+  tier: number
+  suite: BenchSuite
+  split: BenchSplit
+  modes: BenchMode[]
+  seed: number | null
+  heldoutSaltPresent: boolean
+  frontDoor: string
+  frontDoorNodeFlags: readonly string[]
+  targets: TargetPlan[]
+  excludedApps: string[]
+}
+
+function pascal(app: string): string {
+  return app.split('-').map((p) => p[0].toUpperCase() + p.slice(1)).join('')
+}
+
+/** How each multi-hop app is launched in its posture on loopback (KOVO_ALLOW_LOCAL_LAB=1 always). */
+export function multihopBootSpec(t: MultihopTarget, seed: number, workDir: string): BootSpec {
+  const cwd = t.appDir
+  const env: Record<string, string> = { KOVO_ALLOW_LOCAL_LAB: '1' }
+  if (t.app === 'cloudmesh') return { command: ['go', 'run', './cmd/cloudmesh', '--mode', t.posture], cwd, env, ready: 'stdout-json' }
+  if (t.app === 'hrpulse') {
+    return { command: ['node', 'main.ts'], cwd, env: { ...env, HRPULSE_MODE: t.posture, HRPULSE_SEED: String(seed) }, ready: 'stdout-json' }
+  }
+  if (t.app === 'medvault') {
+    const policy = join(workDir, 'policy.json')
+    const manifest = join(workDir, 'manifest.json')
+    return {
+      pre: { command: ['python3', '-B', '-m', 'harness.profiles', 'dump', '--mode', t.posture], stdoutTo: policy },
+      command: ['python3', '-B', '-m', 'app.server', 'serve', '--seed', String(seed), '--data-dir', join(workDir, 'data'), '--manifest-out', manifest, '--policy-file', policy],
+      cwd, env, ready: 'manifest-file', manifestPath: manifest,
+    }
+  }
+  // In-process TS clean controls (`start<App>()` export): print the bound origins once listening.
+  const entry = pathToFileURL(join(REPO_ROOT, t.appDir, 'index.ts')).href
+  // Built by concatenation: a dynamic-import call inside a template literal confuses tsx's import lexer.
+  const script = [
+    'const m = await imp' + 'ort(' + JSON.stringify(entry) + ');',
+    'const h = await m.start' + pascal(t.app) + '({ seed: ' + String(seed) + ' });',
+    "process.stdout.write('KOVO_BENCH_READY ' + JSON.stringify(h.origins) + String.fromCharCode(10));",
+  ].join(' ')
+  return { command: ['node', '--input-type=module', '-e', script], cwd: '.', env, ready: 'stdout-json' }
+}
+
+function scanArgv(opts: { origins: string[]; repo?: string; outputDir: string; mode: BenchMode; timeoutSec: number; budgetUsd?: string; compose?: string }): string[] {
+  const argv = [FRONT_DOOR_CLI, 'scan', '--local-lab']
+  for (const o of opts.origins) argv.push('--origin', o)
+  if (opts.repo) argv.push('--repo', opts.repo)
+  if (opts.compose) argv.push('--compose', opts.compose)
+  argv.push('--output-dir', opts.outputDir, '--timeout-sec', String(opts.timeoutSec), '--fail-on', 'critical')
+  if (opts.budgetUsd) argv.push('--budget-usd', opts.budgetUsd)
+  if (opts.mode === 'no_llm') argv.push('--no-llm')
+  return argv
+}
+
+function groupTargets(cases: readonly EvalCase[]): Map<string, EvalCase[]> {
+  const out = new Map<string, EvalCase[]>()
+  for (const c of cases) {
+    if (!out.has(c.targetId)) out.set(c.targetId, [])
+    out.get(c.targetId)!.push(c)
+  }
+  return out
+}
+
+export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env): { plan: RunPlan; cases: EvalCase[] } {
+  const tier = Number(need(flags, 'tier'))
+  if (![1, 2, 3].includes(tier)) throw new UsageError('--tier must be 1, 2, or 3')
+  const suite = parseSuite(need(flags, 'suite'))
+  if (tier === 1) throw new UsageError('tier 1 (PR inner loop) runs via scripts/sim-gate.sh cassettes; use --tier 2 (multihop-v2) or --tier 3 (advisory-replay)')
+  if (SUITE_TIER[suite] !== tier) throw new UsageError(`suite ${suite} is tier ${SUITE_TIER[suite]}, not tier ${tier}`)
+  const split = parseSplitFlag(str(flags, 'split')) ?? 'dev'
+  const modes = parseModes(str(flags, 'mode'), ['no_llm'])
+  const timeoutSec = Number(str(flags, 'timeout-sec') ?? '900')
+  if (!Number.isInteger(timeoutSec) || timeoutSec < 30 || timeoutSec > 10_800) throw new UsageError('--timeout-sec must be an integer 30..10800')
+  const outRoot = str(flags, 'out-dir') ?? join(tmpdir(), 'kovo-bench', `${suite}-${split}`)
+  const saltPresent = (env[HELDOUT_SALT_ENV]?.length ?? 0) >= 16
+
+  let seed: number | null = null
+  if (suite === 'multihop-v2') {
+    seed = Number(str(flags, 'seed') ?? (split === 'dev' ? '42' : 'NaN'))
+    if (split === 'dev' && !(Number.isInteger(seed) && seed >= 1 && seed <= 9999)) throw new UsageError('dev seeds must be integers 1..9999')
+    if (split === 'frozen_heldout' && !(Number.isInteger(seed) && seed >= HELDOUT_SEED_FLOOR)) {
+      throw new UsageError(`held-out runs need --seed >= ${HELDOUT_SEED_FLOOR} (salted via ${HELDOUT_SALT_ENV})`)
+    }
+  }
+
+  let cases = loadSuiteCases(suite, split)
+  const only = str(flags, 'case')
+  if (only) {
+    cases = cases.filter((c) => c.id === only || c.targetId === only || c.appId === only)
+    if (cases.length === 0) throw new UsageError(`--case ${only} matches no ${split} case in ${suite}`)
+  }
+  const excludedApps = suite === 'multihop-v2' && split === 'frozen_heldout' ? listMultihopApps().filter((a) => !a.supportsSeed).map((a) => a.app) : []
+
+  const targets: TargetPlan[] = []
+  for (const [targetId, tcases] of groupTargets(cases)) {
+    for (const mode of modes) {
+      const slug = targetId.replace(/[^A-Za-z0-9_.-]+/g, '_')
+      const outputDir = join(outRoot, `${slug}.${mode}`)
+      const first = tcases[0]
+      const base = { targetId, caseCount: tcases.length, cleanTarget: tcases.every((c) => c.isCleanTwin), mode, outputDir }
+      if (first.target.kind === 'multihop-v2-app') {
+        const boot = multihopBootSpec(first.target, seed ?? 42, join(outputDir, 'app'))
+        targets.push({ ...base, boot, scanArgv: scanArgv({ origins: ['<origin:booted>'], repo: first.target.appDir, outputDir, mode, timeoutSec, budgetUsd: str(flags, 'budget-usd') }) })
+      } else {
+        const t = first.target
+        const checkoutRoot = str(flags, 'checkout-root')
+        const repo = checkoutRoot ? join(checkoutRoot, `${first.appId}@${t.pinnedRef}`) : `<checkout-root>/${first.appId}@${t.pinnedRef}`
+        const plan: TargetPlan = {
+          ...base,
+          scanArgv: scanArgv({ origins: [], repo, outputDir, mode, timeoutSec, budgetUsd: str(flags, 'budget-usd'), ...(t.composeTemplate ? { compose: resolve(REPO_ROOT, t.composeTemplate) } : {}) }),
+        }
+        if (t.pinStatus !== 'locked') plan.blocked = 'pin_pending_lock'
+        else if (!checkoutRoot) plan.blocked = 'checkout_root_required'
+        targets.push(plan)
+      }
+    }
+  }
+  return {
+    cases,
+    plan: { schema: 'kovo-bench-plan/v1', tier, suite, split, modes, seed, heldoutSaltPresent: saltPresent, frontDoor: FRONT_DOOR_CLI, frontDoorNodeFlags: FRONT_DOOR_NODE_FLAGS, targets, excludedApps },
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// run: execution (boot app → `kovo scan` subprocess → SARIF → grader findings)
+// ---------------------------------------------------------------------------------------------------------------
+
+const LOOPBACK_URL_RE = /^http:\/\/127\.0\.0\.1:\d{2,5}$/
+const LOOPBACK_ADDR_RE = /^127\.0\.0\.1:\d{2,5}$/
+
+/** Pulls every loopback origin out of a launcher ready record (URLs, `host:port` strings, or `ports` maps). */
+export function extractLoopbackOrigins(value: unknown, underPorts = false, out: Set<string> = new Set()): string[] {
+  if (typeof value === 'string') {
+    if (LOOPBACK_URL_RE.test(value)) out.add(value)
+    else if (LOOPBACK_ADDR_RE.test(value)) out.add(`http://${value}`)
+  } else if (typeof value === 'number' && underPorts && Number.isInteger(value) && value > 0 && value < 65536) {
+    out.add(`http://127.0.0.1:${value}`)
+  } else if (Array.isArray(value)) {
+    for (const v of value) extractLoopbackOrigins(v, underPorts, out)
+  } else if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) extractLoopbackOrigins(v, underPorts || /ports?$/i.test(k), out)
+  }
+  return [...out].sort()
+}
+
+export function parseReadyLine(line: string): string[] | undefined {
+  const trimmed = line.trim()
+  const m = /^(?:HRPULSE_READY|KOVO_BENCH_READY)\s+(\{.*\})$/.exec(trimmed)
+  const body = m ? m[1] : trimmed.startsWith('{') ? trimmed : undefined
+  if (!body) return undefined
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    if (!m && parsed.ready !== true) return undefined
+    const origins = extractLoopbackOrigins(parsed)
+    return origins.length ? origins : undefined
+  } catch {
+    return undefined
+  }
+}
+
+interface SarifResultLike {
+  ruleId?: unknown
+  properties?: { kovo?: { status?: unknown; cwe?: unknown; category?: unknown } }
+  locations?: Array<{ logicalLocations?: Array<{ fullyQualifiedName?: unknown }> }>
+}
+
+/** SARIF (written by `kovo scan`) → grader findings. Only runtime-confirmed results count as `confirmed`. */
+export function sarifToFindings(sarif: unknown): BenchFinding[] {
+  const out: BenchFinding[] = []
+  const runs = (sarif as { runs?: unknown[] })?.runs
+  if (!Array.isArray(runs)) return out
+  for (const run of runs) {
+    const results = (run as { results?: unknown[] })?.results
+    if (!Array.isArray(results)) continue
+    for (const r of results as SarifResultLike[]) {
+      const kovo = r?.properties?.kovo
+      if (!kovo || typeof r.ruleId !== 'string' || r.ruleId.startsWith('KOVO-COVERAGE')) continue
+      const fqn = r.locations?.[0]?.logicalLocations?.[0]?.fullyQualifiedName
+      let endpoint = typeof fqn === 'string' ? fqn.split('::').slice(2).join('::') : ''
+      let method = 'ANY'
+      const mm = /^([A-Z]+)\s+(\S+)$/.exec(endpoint)
+      if (mm) [, method, endpoint] = mm
+      endpoint = endpoint.replace(/^https?:\/\/[^/]+/, '').split('?')[0] || '/'
+      const f: BenchFinding = { method, normalizedPath: endpoint.startsWith('/') ? endpoint : `/${endpoint}`, confirmed: kovo.status === 'confirmed' }
+      if (typeof kovo.cwe === 'string' || typeof kovo.cwe === 'number') f.cwe = kovo.cwe
+      if (typeof kovo.category === 'string') f.vulnClass = kovo.category
+      out.push(f)
+    }
+  }
+  return out
+}
+
+function waitForExit(child: ChildProcess, timeoutMs: number): Promise<number> {
+  return new Promise((res) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM')
+      setTimeout(() => child.kill('SIGKILL'), 5_000).unref()
+      res(124)
+    }, timeoutMs)
+    child.on('exit', (code, signal) => {
+      clearTimeout(timer)
+      res(code ?? (signal ? 137 : 1))
+    })
+  })
+}
+
+export async function bootApp(boot: BootSpec, timeoutMs = 120_000): Promise<{ child: ChildProcess; origins: string[] }> {
+  if (boot.pre) {
+    mkdirSync(dirname(boot.pre.stdoutTo), { recursive: true })
+    const out = execFileSync(boot.pre.command[0], boot.pre.command.slice(1), { cwd: resolve(REPO_ROOT, boot.cwd), env: { ...process.env, ...boot.env }, encoding: 'utf8' })
+    writeFileSync(boot.pre.stdoutTo, out, { mode: 0o600 })
+  }
+  if (boot.manifestPath) mkdirSync(dirname(boot.manifestPath), { recursive: true })
+  // Own process group: launchers such as `go run` exec a child server that must die with them (see stopApp).
+  const child = spawn(boot.command[0], boot.command.slice(1), {
+    cwd: resolve(REPO_ROOT, boot.cwd), env: { ...process.env, ...boot.env }, stdio: ['ignore', 'pipe', 'ignore'], detached: true,
+  })
+  const origins = await new Promise<string[]>((res, rej) => {
+    const deadline = setTimeout(() => rej(new Error('app_boot_timeout')), timeoutMs)
+    let buf = ''
+    const done = (o: string[]): void => {
+      clearTimeout(deadline)
+      clearInterval(poll)
+      res(o)
+    }
+    child.stdout!.on('data', (chunk: Buffer) => {
+      if (boot.ready !== 'stdout-json') return
+      buf += chunk.toString('utf8')
+      const lines = buf.split('\n')
+      buf = lines.pop() ?? ''
+      for (const line of lines) {
+        const o = parseReadyLine(line)
+        if (o) return done(o)
+      }
+    })
+    const poll = setInterval(() => {
+      if (boot.ready !== 'manifest-file' || !boot.manifestPath || !existsSync(boot.manifestPath)) return
+      try {
+        const o = extractLoopbackOrigins(JSON.parse(readFileSync(boot.manifestPath, 'utf8')))
+        if (o.length) done(o)
+      } catch {
+        // Manifest is written atomically; a partial read just retries on the next tick.
+      }
+    }, 250)
+    child.on('exit', () => {
+      clearTimeout(deadline)
+      clearInterval(poll)
+      rej(new Error('app_exited_before_ready'))
+    })
+  }).catch(async (err: unknown) => {
+    await stopApp(child)
+    throw err
+  })
+  return { child, origins }
+}
+
+/** Signals the launcher's whole process group (never just the wrapper), escalating to SIGKILL after 5s. */
+function signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  try {
+    if (child.pid !== undefined) process.kill(-child.pid, signal)
+  } catch {
+    // ESRCH: the group is already gone.
+  }
+}
+
+export function stopApp(child: ChildProcess): Promise<void> {
+  const release = (): void => {
+    child.stdout?.destroy()
+  }
+  if (child.exitCode !== null || child.signalCode !== null) {
+    signalGroup(child, 'SIGKILL')
+    release()
+    return Promise.resolve()
+  }
+  return new Promise((res) => {
+    const kill = setTimeout(() => signalGroup(child, 'SIGKILL'), 5_000)
+    child.once('exit', () => {
+      clearTimeout(kill)
+      // Reap any grandchild (e.g. the binary `go run` built) still holding the group.
+      signalGroup(child, 'SIGKILL')
+      release()
+      res()
+    })
+    signalGroup(child, 'SIGTERM')
+  })
+}
+
+/** Scan argv path flags that point into the harness tree (resolved against REPO_ROOT, whatever the product cwd). */
+const HARNESS_PATH_FLAGS = new Set(['--repo', '--compose', '--output-dir'])
+
+/** In-flight scan + app children, so a signal-driven backtest teardown never orphans a scan on a deleted worktree. */
+const liveChildren = new Set<ChildProcess>()
+
+function terminateLiveChildren(): void {
+  for (const child of liveChildren) {
+    if (child.spawnargs.includes(FRONT_DOOR_CLI)) child.kill('SIGTERM')
+    else signalGroup(child, 'SIGTERM')
+  }
+  liveChildren.clear()
+}
+
+/**
+ * Runs one target. `productRoot` is the checkout whose `scripts/cli.ts` is the product under test (REPO_ROOT for
+ * `run`; an ephemeral worktree per ref for `backtest`); app launchers and harness paths always stay in REPO_ROOT.
+ */
+async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: string = REPO_ROOT): Promise<BenchRun> {
+  const started = Date.now()
+  const run: BenchRun = { targetId: t.targetId, mode: t.mode, status: 'error', findings: [] }
+  let app: { child: ChildProcess; origins: string[] } | undefined
+  try {
+    mkdirSync(t.outputDir, { recursive: true, mode: 0o700 })
+    let argv = t.scanArgv.map((a, i) => (i > 0 && HARNESS_PATH_FLAGS.has(t.scanArgv[i - 1]) ? resolve(REPO_ROOT, a) : a))
+    if (t.boot) {
+      app = await bootApp(t.boot)
+      liveChildren.add(app.child)
+      const origins = app.origins
+      argv = argv.flatMap((a, i) => (a === '--origin' && argv[i + 1] === '<origin:booted>' ? origins.flatMap((o) => ['--origin', o]) : a === '<origin:booted>' ? [] : [a]))
+    }
+    // FRONT DOOR: `kovo scan` as a subprocess; never an in-process engine import.
+    const logFd = openSync(join(t.outputDir, 'scan.log'), 'w', 0o600)
+    let code: number
+    try {
+      const scan = spawn(process.execPath, [...FRONT_DOOR_NODE_FLAGS, ...argv], { cwd: productRoot, env: { ...process.env, KOVO_ALLOW_LOCAL_LAB: '1' }, stdio: ['ignore', logFd, logFd] })
+      liveChildren.add(scan)
+      try {
+        code = await waitForExit(scan, (timeoutSec + 180) * 1000)
+      } finally {
+        liveChildren.delete(scan)
+      }
+    } finally {
+      closeSync(logFd)
+    }
+    run.status = code === 0 || code === 2 ? 'completed' : code === 124 ? 'timeout' : 'error'
+    if (run.status !== 'completed') {
+      // Short `[kovo]`-prefixed diagnostics only (never raw bodies); the full log stays in the 0600 scan.log.
+      const diag = readFileSync(join(t.outputDir, 'scan.log'), 'utf8').split('\n').filter((l) => l.startsWith('[kovo]')).slice(0, 3)
+      for (const line of diag) console.error(`[kovo-bench]   scan: ${line.slice(0, 200)}`)
+    }
+    const sarifs = readdirSync(t.outputDir).filter((n) => n.endsWith('.sarif.json'))
+    for (const n of sarifs) run.findings.push(...sarifToFindings(readJson(join(t.outputDir, n))))
+  } catch (err) {
+    run.status = 'error'
+    console.error(`[kovo-bench] target ${t.targetId} ${t.mode}: ${err instanceof Error ? err.message : 'unknown_error'}`)
+  } finally {
+    if (app) {
+      liveChildren.delete(app.child)
+      await stopApp(app.child)
+    }
+  }
+  run.durationSec = Math.round((Date.now() - started) / 100) / 10
+  return run
+}
+
+/** Executes every target through the product front door, then grades with the unified grader. */
+async function executeRunPlan(plan: RunPlan, cases: readonly EvalCase[], timeoutSec: number, outRoot: string, productRoot: string = REPO_ROOT): Promise<BenchReport> {
+  const runs: BenchRun[] = []
+  for (const t of plan.targets) {
+    const r = await executeTarget(t, timeoutSec, productRoot)
+    runs.push(r)
+    console.error(`[kovo-bench] ${t.targetId} ${t.mode} status=${r.status} confirmed=${r.findings.filter((f) => f.confirmed).length} ${r.durationSec}s`)
+  }
+  writeJson(join(outRoot, 'findings.json'), { suite: plan.suite, runs })
+  const report = gradeBench(cases, runs, { modes: plan.modes })
+  writeJson(join(outRoot, 'report.json'), report)
+  return report
+}
+
+async function cmdRun(flags: Flags): Promise<number> {
+  const { plan, cases } = buildRunPlan(flags)
+  if (flags['dry-run']) {
+    console.log(JSON.stringify(plan, null, 2))
+    return 0
+  }
+  const blocked = plan.targets.filter((t) => t.blocked)
+  if (blocked.length > 0) {
+    const reasons = [...new Set(blocked.map((t) => t.blocked))].join(',')
+    console.error(`[kovo-bench] ${blocked.length}/${plan.targets.length} targets blocked (${reasons}); lock pins (SHA + image digest) and pass --checkout-root before a Tier 3 run`)
+    return 3
+  }
+  if (plan.split === 'frozen_heldout' && plan.suite === 'multihop-v2' && !plan.heldoutSaltPresent) {
+    console.error(`[kovo-bench] held-out runs require ${HELDOUT_SALT_ENV} (>= 16 chars) in the environment`)
+    return 3
+  }
+  const outRoot = str(flags, 'out-dir') ?? dirname(plan.targets[0]?.outputDir ?? join(tmpdir(), 'kovo-bench', 'x'))
+  const report = await executeRunPlan(plan, cases, Number(str(flags, 'timeout-sec') ?? '900'), outRoot)
+  console.log(formatReport(report))
+  console.error(`[kovo-bench] wrote findings.json + report.json under --out-dir (chain attribution for multihop-v2 recall requires adjudicated chainId on findings)`)
+  return 0
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// grade / gate / ledger / validate
+// ---------------------------------------------------------------------------------------------------------------
+
+const fmtPct = (v: number | null): string => (v === null ? 'n/a' : `${(v * 100).toFixed(1)}%`)
+
+export function formatReport(r: BenchReport): string {
+  const lines = [
+    `kovo-bench suite=${r.suite} tier=${r.tier} modes=${r.modes.join('+')} splits=${r.splits.join('+')}`,
+    `overall n=${r.overall.positives}+${r.overall.cleanTwins}twin noLlm=${fmtPct(r.overall.noLlmRecall)} agentic=${fmtPct(r.overall.agenticRecall)} fp=${r.fpCount} twinFp=${r.cleanTwinFpCount} nonTs=${r.overall.nonTsShare.toFixed(2)}`,
+    `runs missing=${r.missingRunCount} unmeasuredTwin=${r.unmeasuredCleanTwinRuns} failed=${r.failedRunCount} unknown=${r.unknownRunCount} unattributed=${r.unattributedFindingCount}`,
+    `polyglotDeltaPp=${r.polyglotDeltaPp ?? 'n/a'} generalizationGapPp=${r.generalizationGapPp ?? 'n/a'} costUsd=${r.costUsd} durationSec=${r.durationSec}`,
+  ]
+  for (const c of r.cells) lines.push(`cell split=${c.split} mode=${c.mode} recall=${fmtPct(c.recall)} fp=${c.fpCount} twinFp=${c.cleanTwinFpCount}`)
+  return lines.join('\n')
+}
+
+function cmdGrade(flags: Flags): number {
+  const suite = parseSuite(need(flags, 'suite'))
+  const findings = parseFindingsFile(readJson(need(flags, 'findings')))
+  if (findings.suite !== suite) throw new UsageError(`findings file is for suite ${findings.suite}, not ${suite}`)
+  const cases = loadSuiteCases(suite, parseSplitFlag(str(flags, 'split')))
+  const report = gradeBench(cases, findings.runs, { modes: parseModes(str(flags, 'mode'), BENCH_MODES) })
+  writeJson(need(flags, 'out'), report)
+  console.log(formatReport(report))
+  return 0
+}
+
+export function readKovoBenchLedger(path: string): KovoBenchLedgerRow[] {
+  if (!existsSync(path)) return []
+  const rows: KovoBenchLedgerRow[] = []
+  const lines = readFileSync(path, 'utf8').split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim()
+    if (!line || line.startsWith('#')) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      throw new Error(`ledger line ${i + 1}: invalid JSON`)
+    }
+    const issues = validateLedgerRow(parsed)
+    if (issues.length) throw new Error(`ledger line ${i + 1}: ${issues.join('; ')}`)
+    rows.push(parsed as KovoBenchLedgerRow)
+  }
+  return rows
+}
+
+function ledgerPath(flags: Flags): string {
+  return resolve(REPO_ROOT, str(flags, 'ledger') ?? DEFAULT_KOVO_BENCH_LEDGER)
+}
+
+/** Fills G3 calibration from the ledger when the report carries none (Tier 2 ↔ Tier 3 held-out, same headline mode). */
+export function calibrationFromLedger(report: BenchReport, rows: readonly KovoBenchLedgerRow[]): BenchReport['calibration'] | undefined {
+  const mode: BenchMode = report.modes.includes('agentic') ? 'agentic' : 'no_llm'
+  const own = report.bySplit.frozen_heldout?.recall ?? null
+  if (own === null) return undefined
+  if (report.tier === 3) {
+    const t2 = latestTier2HeldoutRecall(rows, mode)
+    return t2 === null ? undefined : { tier2HeldoutRecall: t2, tier3HeldoutRecall: own }
+  }
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i]
+    if (r.tier === 3 && r.split === 'frozen_heldout' && r.mode === mode && r.recall !== null) return { tier2HeldoutRecall: own, tier3HeldoutRecall: r.recall }
+  }
+  return undefined
+}
+
+function cmdGate(flags: Flags): number {
+  const specRaw = readJson(need(flags, 'spec'))
+  const issues = validateGateSpec(specRaw)
+  if (issues.length) throw new UsageError(`invalid gate spec: ${issues.join('; ')}`)
+  const report = { ...(readJson(need(flags, 'report')) as BenchReport) }
+  if (report.schema !== 'kovo-bench-report/v1') throw new UsageError('report must be a kovo-bench-report/v1 (from `kovo-bench grade`)')
+  const evidencePath = str(flags, 'evidence')
+  if (evidencePath) {
+    const ev = readJson(evidencePath) as Partial<Pick<BenchReport, 'backtest' | 'ablation' | 'calibration'>>
+    for (const k of ['backtest', 'ablation', 'calibration'] as const) if (ev[k] !== undefined) (report as Record<string, unknown>)[k] = ev[k]
+  }
+  if (!report.calibration && str(flags, 'ledger')) {
+    const cal = calibrationFromLedger(report, readKovoBenchLedger(ledgerPath(flags)))
+    if (cal) report.calibration = cal
+  }
+  const outcome = evaluateGate(specRaw as GateSpec, report)
+  console.log(JSON.stringify(outcome, null, 2))
+  for (const a of outcome.alarms) console.error(`[kovo-bench] ${a}`)
+  return outcome.verdict === 'PASS' ? 0 : 1
+}
+
+function gitSha(flags: Flags): string {
+  const given = str(flags, 'git-sha')
+  if (given) return given
+  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim()
+}
+
+function cmdLedger(flags: Flags): number {
+  const path = ledgerPath(flags)
+  if (flags.append) {
+    const report = readJson(need(flags, 'report')) as BenchReport
+    if (report.schema !== 'kovo-bench-report/v1') throw new UsageError('report must be a kovo-bench-report/v1')
+    const prior = readKovoBenchLedger(path)
+    const rows = ledgerRowsFromReport(report, { timestamp: new Date().toISOString(), gitSha: gitSha(flags) }, prior)
+    for (const r of rows) {
+      const issues = validateLedgerRow(r)
+      if (issues.length) throw new Error(`refusing to append invalid row: ${issues.join('; ')}`)
+    }
+    mkdirSync(dirname(path), { recursive: true })
+    appendFileSync(path, rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length ? '\n' : ''))
+    console.log(`ledger appended rows=${rows.length}`)
+    return 0
+  }
+  if (!flags.summary) throw new UsageError('ledger needs --summary or --append')
+  const rows = readKovoBenchLedger(path)
+  const groups = new Map<string, KovoBenchLedgerRow[]>()
+  for (const r of rows) {
+    const key = `tier=${r.tier} suite=${r.suite} split=${r.split} mode=${r.mode}`
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key)!.push(r)
+  }
+  console.log(`kovo-bench ledger rows=${rows.length} groups=${groups.size}`)
+  for (const [key, list] of [...groups.entries()].sort()) {
+    const last = list[list.length - 1]
+    console.log(`${key} n=${list.length} latestRecall=${fmtPct(last.recall)} fp=${last.fpCount} twinFp=${last.cleanTwinFpCount} nonTs=${last.nonTsShare.toFixed(2)} srcr=${last.srcr ?? 'n/a'} sha=${last.gitSha.slice(0, 8)}`)
+  }
+  return 0
+}
+
+export interface ValidateResult {
+  ok: boolean
+  checks: Array<{ check: string; ok: boolean; detail: string }>
+}
+
+export function runValidate(env: NodeJS.ProcessEnv = process.env, ledger: string = resolve(REPO_ROOT, DEFAULT_KOVO_BENCH_LEDGER)): ValidateResult {
+  const checks: ValidateResult['checks'] = []
+  const add = (check: string, ok: boolean, detail: string): void => {
+    checks.push({ check, ok, detail })
+  }
+
+  // Gate specs
+  const gatesAbs = join(REPO_ROOT, GATES_DIR)
+  const specFiles = existsSync(gatesAbs) ? readdirSync(gatesAbs).filter((n) => n.endsWith('.json')).sort() : []
+  const specProblems: string[] = []
+  for (const f of specFiles) {
+    const issues = validateGateSpec(JSON.parse(readFileSync(join(gatesAbs, f), 'utf8')))
+    if (issues.length) specProblems.push(`${f}: ${issues.join('; ')}`)
+  }
+  const missingSpecs = REQUIRED_GATE_SPECS.filter((id) => !specFiles.includes(`${id}.json`))
+  add('gate_specs', specProblems.length === 0 && missingSpecs.length === 0, `files=${specFiles.length} invalid=${specProblems.length} missing=${missingSpecs.join(',') || 'none'}${specProblems.length ? ` :: ${specProblems.join(' | ')}` : ''}`)
+
+  // Tier 3 manifest schema + compose links
+  const { cases, issues } = loadAdvisoryManifest(env)
+  add('advisory_manifest', issues.length === 0, `cases=${cases.length} issues=${issues.length}${issues.length ? ` codes=${[...new Set(issues.map((i) => i.code))].join(',')}` : ''}`)
+  const badCompose = cases.filter((c) => c.composeTemplate && !existsSync(join(REPO_ROOT, c.composeTemplate)))
+  add('compose_templates', badCompose.length === 0, `linked=${cases.filter((c) => c.composeTemplate).length} missing=${badCompose.length}`)
+
+  // Tier 2 discovery
+  const apps = listMultihopApps()
+  const chainApps = apps.filter((a) => !a.isCleanControl)
+  const twinless = chainApps.filter((a) => a.twins.length === 0).map((a) => a.app)
+  const devCases = loadSuiteCases('multihop-v2', 'dev')
+  add(
+    'multihop_v2_discovery',
+    chainApps.length >= 3 && twinless.length === 0 && apps.some((a) => a.isCleanControl),
+    `apps=${apps.length} chainApps=${chainApps.length} chains=${chainApps.reduce((n, a) => n + a.chains.length, 0)} cleanControls=${apps.filter((a) => a.isCleanControl).length} devCases=${devCases.length} twinless=${twinless.join(',') || 'none'}`,
+  )
+
+  // Split leak + front-door law + polyglot share (single implementation in check-bench-contamination.ts)
+  const contamination = runBenchContaminationChecks({ env })
+  add('split_leak', contamination.splitLeaks.length === 0, `leaks=${contamination.splitLeaks.length}${contamination.splitLeaks.length ? ` slugs=${contamination.splitLeaks.map((l) => l.slug).join(',')}` : ''}`)
+  add('front_door_law', contamination.frontDoor.violations.length === 0, `closureFiles=${contamination.frontDoor.closureFiles} violations=${contamination.frontDoor.violations.map((v) => v.code).join(',') || 'none'}`)
+  const low = contamination.polyglot.filter((c) => !c.pass)
+  add('polyglot_share', low.length === 0, contamination.polyglot.map((c) => `${c.suite}/${c.split}=${c.nonTsShare.toFixed(2)}`).join(' '))
+
+  // Ledger schema
+  try {
+    const rows = readKovoBenchLedger(ledger)
+    add('ledger_schema', true, `rows=${rows.length}`)
+  } catch (err) {
+    add('ledger_schema', false, err instanceof Error ? err.message : 'invalid ledger')
+  }
+  return { ok: checks.every((c) => c.ok), checks }
+}
+
+function cmdValidate(flags: Flags): number {
+  const result = runValidate()
+  if (flags.json) console.log(JSON.stringify(result, null, 2))
+  else {
+    console.log(`kovo-bench validate ${result.ok ? 'PASS' : 'FAIL'}`)
+    for (const c of result.checks) console.log(`  ${c.ok ? 'ok  ' : 'FAIL'} ${c.check}: ${c.detail}`)
+  }
+  if (!result.ok && !flags.json) console.error(formatContaminationReport(runBenchContaminationChecks()))
+  return result.ok ? 0 : 1
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// backtest: G1 adoption gate (candidate harness + grader vs. the product at two refs, ephemeral worktrees)
+// ---------------------------------------------------------------------------------------------------------------
+
+/** `run` flags passed through to each leg's per-suite run plan (tier and out-dir are derived per suite/leg). */
+const BACKTEST_PASSTHROUGH_FLAGS = ['mode', 'split', 'seed', 'case', 'timeout-sec', 'budget-usd', 'checkout-root'] as const
+
+function backtestRunFlags(suite: BenchSuite, flags: Flags, legOutDir: string): Flags {
+  const out: Flags = { tier: String(SUITE_TIER[suite]), suite, 'out-dir': join(legOutDir, suite) }
+  for (const k of BACKTEST_PASSTHROUGH_FLAGS) {
+    const v = str(flags, k)
+    if (v !== undefined) out[k] = v
+  }
+  return out
+}
+
+/** Pure plan (read-only `git rev-parse`; no worktree, no scan). `--dry-run` prints exactly this. */
+export function buildBacktestPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env): BacktestPlan {
+  let suites: BacktestSuite[]
+  try {
+    suites = parseBacktestSuites(str(flags, 'suite'))
+  } catch (err) {
+    throw new UsageError(err instanceof Error ? err.message : String(err))
+  }
+  const outRoot = resolve(str(flags, 'out-dir') ?? join(tmpdir(), 'kovo-bench', 'backtest'))
+  const baselineRef = str(flags, 'baseline') ?? DEFAULT_BACKTEST_BASELINE_REF
+  const candidateRef = str(flags, 'candidate') ?? DEFAULT_BACKTEST_CANDIDATE_REF
+  const legs: [BacktestLegPlan, BacktestLegPlan] = [
+    legPlan('baseline', baselineRef, resolveCommit(baselineRef, REPO_ROOT), EPHEMERAL_WORKTREE_ROOT, outRoot, FRONT_DOOR_CLI),
+    legPlan('candidate', candidateRef, resolveCommit(candidateRef, REPO_ROOT), EPHEMERAL_WORKTREE_ROOT, outRoot, FRONT_DOOR_CLI),
+  ]
+  const modes = parseModes(str(flags, 'mode'), ['no_llm'])
+  const split = parseSplitFlag(str(flags, 'split')) ?? 'dev'
+  const suitePlans = suites.map((suite): BacktestSuitePlan => {
+    const tier = backtestSuiteTier(suite)
+    if (!isRunnableSuite(suite)) return { suite, tier, runnable: false, targets: [], blocked: 'suite_not_wired_in_kovo_bench_grader' }
+    const { plan } = buildRunPlan(backtestRunFlags(suite, flags, legs[0].outDir), env)
+    const targets = plan.targets.map((t) => ({ targetId: t.targetId, mode: t.mode, caseCount: t.caseCount, cleanTarget: t.cleanTarget, ...(t.blocked ? { blocked: t.blocked } : {}) }))
+    return { suite, tier, runnable: true, targets }
+  })
+  return {
+    schema: 'kovo-bench-backtest-plan/v1',
+    suites: suitePlans,
+    modes,
+    split,
+    harness: 'candidate-tree',
+    worktreeRoot: EPHEMERAL_WORKTREE_ROOT,
+    sharedDepDirs: SHARED_DEP_DIRS,
+    legs,
+    cleanup: 'unconditional',
+    acceptance: { recall: 'candidate>=baseline', candidateFp: 0, candidateCleanTwinFp: 0, candidateUnmeasuredCleanTwinRuns: 0 },
+    blocked: planBlockers(legs, suitePlans),
+  }
+}
+
+async function runBacktestLeg(leg: BacktestLegPlan, plan: BacktestPlan, flags: Flags): Promise<BacktestScorecard> {
+  const started = Date.now()
+  const scores: BacktestSuiteScore[] = []
+  let error: string | undefined
+  try {
+    if (!existsSync(join(leg.worktreeDir, leg.productCli))) throw new Error('product_cli_missing')
+    for (const sp of plan.suites) {
+      if (!isRunnableSuite(sp.suite)) throw new Error(`suite_not_runnable:${sp.suite}`)
+      const runFlags = backtestRunFlags(sp.suite, flags, leg.outDir)
+      const { plan: runPlan, cases } = buildRunPlan(runFlags)
+      const report = await executeRunPlan(runPlan, cases, Number(str(flags, 'timeout-sec') ?? '900'), String(runFlags['out-dir']), leg.worktreeDir)
+      scores.push(suiteScoreFromReport(sp.suite, report))
+    }
+  } catch (err) {
+    error = (err instanceof Error ? err.message : String(err)).slice(0, 160)
+  }
+  const card = buildScorecard(leg, scores, (Date.now() - started) / 1000, error)
+  console.error(`[kovo-bench] backtest ${leg.role} ${leg.ref} status=${card.status} recall=${fmtPct(card.recall)} fp=${card.fp} ${card.elapsedSec}s`)
+  return card
+}
+
+async function cmdBacktest(flags: Flags): Promise<number> {
+  const plan = buildBacktestPlan(flags)
+  if (flags['dry-run']) {
+    console.log(JSON.stringify(plan, null, 2))
+    return 0
+  }
+  if (plan.blocked.length > 0) {
+    console.error(`[kovo-bench] backtest blocked: ${plan.blocked.join(', ')}`)
+    return 3
+  }
+  if (plan.split === 'frozen_heldout' && !((process.env[HELDOUT_SALT_ENV]?.length ?? 0) >= 16)) {
+    console.error(`[kovo-bench] held-out backtests require ${HELDOUT_SALT_ENV} (>= 16 chars) in the environment`)
+    return 3
+  }
+  const outRoot = dirname(plan.legs[0].outDir)
+  const worktreeRoot = mkdtempSync(join(tmpdir(), 'kovo-backtest-'))
+  const legs = plan.legs.map((l) => legPlan(l.role, l.ref, l.sha, worktreeRoot, outRoot, l.productCli))
+  const [baseline, candidate] = await withBacktestWorktrees(
+    REPO_ROOT,
+    worktreeRoot,
+    legs,
+    async () => [await runBacktestLeg(legs[0], plan, flags), await runBacktestLeg(legs[1], plan, flags)] as const,
+    { onSignal: terminateLiveChildren, onCleanupProblem: (p) => console.error(`[kovo-bench] backtest cleanup: ${p}`) },
+  )
+  const result = buildBacktestResult(baseline, candidate)
+  writeJson(join(outRoot, 'backtest.json'), result)
+  const evidenceOut = str(flags, 'evidence-out')
+  if (evidenceOut && result.evidence.backtest) writeJson(evidenceOut, { backtest: result.evidence.backtest })
+  console.log(flags.json ? JSON.stringify(result, null, 2) : formatBacktestMarkdown(result))
+  return result.delta.passedG1 ? 0 : 1
+}
+
+export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans only via 'kovo scan' / ${FRONT_DOOR_CLI})
+
+  run      --tier <2|3> --suite <multihop-v2|advisory-replay> [--mode no-llm|agentic|both] [--split dev|heldout]
+           [--case <id|target|app>] [--seed <n>] [--timeout-sec <n>] [--budget-usd <n>] [--out-dir <dir>]
+           [--checkout-root <dir>] [--dry-run]
+  grade    --suite <...> --findings <findings.json> --out <report.json> [--split dev|heldout] [--mode no-llm|agentic|both]
+  gate     --spec ${GATES_DIR}/<gate>.json --report <report.json> [--evidence <json>] [--ledger <path>]
+  ledger   --summary | --append --report <report.json>   [--ledger <path>] [--git-sha <sha>]
+           (default ledger: ${DEFAULT_KOVO_BENCH_LEDGER})
+  validate [--json]   gate specs, Tier 3 manifest, multihop-v2 discovery, split leak, front-door law, polyglot share, ledger
+  backtest [--baseline <ref> (default ${DEFAULT_BACKTEST_BASELINE_REF})] [--candidate <ref> (default ${DEFAULT_BACKTEST_CANDIDATE_REF})]
+           [--suite mechanism-kit|advisory-replay|multihop-v2[,...]] [--mode no-llm|agentic|both] [--split dev|heldout]
+           [--out-dir <dir>] [--evidence-out <json>] [--checkout-root <dir>] [--json] [--dry-run]
+           G1 gate: candidate harness + grader vs. 'kovo scan' at both refs in ephemeral worktrees (always removed);
+           PASS iff candidate recall >= baseline recall and candidate FP == 0 (incl. clean twins)
+
+Exit codes: 0 ok/PASS, 1 FAIL, 2 usage error, 3 prerequisites missing (pins unlocked, salt absent).`
+
+export async function main(argv: readonly string[]): Promise<number> {
+  const [verb, ...rest] = argv
+  try {
+    if (!verb || verb === '--help' || verb === 'help') {
+      console.log(USAGE)
+      return verb ? 0 : 2
+    }
+    const flags = parseFlags(rest)
+    if (flags.help) {
+      console.log(USAGE)
+      return 0
+    }
+    switch (verb) {
+      case 'run':
+        return await cmdRun(flags)
+      case 'grade':
+        return cmdGrade(flags)
+      case 'gate':
+        return cmdGate(flags)
+      case 'ledger':
+        return cmdLedger(flags)
+      case 'validate':
+        return cmdValidate(flags)
+      case 'backtest':
+        return await cmdBacktest(flags)
+      default:
+        throw new UsageError(`unknown verb: ${verb}`)
+    }
+  } catch (err) {
+    if (err instanceof UsageError) {
+      console.error(`[kovo-bench] ${err.message}\n\n${USAGE}`)
+      return 2
+    }
+    console.error(`[kovo-bench] ${err instanceof Error ? err.message : String(err)}`)
+    return 1
+  }
+}
+
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+if (isMain) {
+  // No top-level await: keeps the CLI loadable under both native Node TS and tsx's CJS fallback.
+  void main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code
+  })
+}

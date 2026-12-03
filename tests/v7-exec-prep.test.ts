@@ -86,6 +86,10 @@ test('provider resets idle timeout and forwards onStreamActivity during slow mul
   assert.ok(addr && typeof addr !== 'string')
   const endpoint = `http://127.0.0.1:${addr.port}/v1`
 
+  // Loopback model endpoints require the explicit local-model opt-in (plaintext HTTP egress
+  // to 127.0.0.1 is otherwise refused by the provider egress policy).
+  const prevAllowLocalModel = process.env.KOVO_ALLOW_LOCAL_MODEL
+  process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
   try {
     let activities = 0
     // idleTimeoutMs (120 ms) is shorter than total stream duration (~225 ms), proving upstream
@@ -105,6 +109,8 @@ test('provider resets idle timeout and forwards onStreamActivity during slow mul
     for await (const _ev of stream) { /* consume */ }
     assert.ok(activities >= 5, `expected >= 5 upstream SSE activity pings, got ${activities}`)
   } finally {
+    if (prevAllowLocalModel === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
+    else process.env.KOVO_ALLOW_LOCAL_MODEL = prevAllowLocalModel
     await new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()) })
   }
 })

@@ -128,11 +128,11 @@ export interface StampedBooleanPairRoundInput {
   exactPathnameOf: (pathAndQuery: string) => string
 }
 
-export const BOOLEAN_VOLATILE_HEADERS = new Set([
+export const BOOLEAN_VOLATILE_HEADERS: ReadonlySet<string> = new Set([
   'authorization', 'cookie', 'proxy-authorization', 'x-request-id', 'x-correlation-id',
   'x-trace-id', 'traceparent', 'tracestate', 'date', 'set-cookie',
 ])
-const AUTH_SHAPE_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization', 'x-api-key'])
+const AUTH_SHAPE_HEADERS: ReadonlySet<string> = new Set(['authorization', 'cookie', 'proxy-authorization', 'x-api-key'])
 const UUID_TEXT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const MAX_PREDICATE_INPUT_LEN = 4096
 const TRAILING_NUMERIC_PRED_RE = /(\bNOT\s+)?(\(\s*)?(\d{1,12})(\s*)(==|=|!=|<>)(\s*)(\d{1,12})(?:(\s*)([+-])(\s*)(\d{1,12}))?\s*$/i

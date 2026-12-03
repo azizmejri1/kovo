@@ -2,9 +2,9 @@
  * R2-05 measurement-layer parity & fail-closed scoring test suite.
  *
  * Feeds `empty`, `failed_inert`, `ok_no_claims`, and `ok_with_claims` cells through EVERY
- * grader, aggregator, and certifier proving:
+ * grader and aggregator proving:
  *   1. ZERO paths ever return `precision = 1` on empty or failed cells.
- *   2. `failed_inert` ALWAYS yields `status: 'INVALID'` and fails certification.
+ *   2. `failed_inert` ALWAYS yields `status: 'INVALID'`.
  *   3. `rawPrecision` vs `headlinePrecision` are strictly distinct when misclassifications exist.
  *   4. Default per-run ledger append writes valid JSONL rows without `--ledger` and explicit
  *      promotion moves only validated rows into the committed ledger idempotently.
@@ -37,8 +37,6 @@ import {
 import { listSeeds as realisticListSeeds } from '../benchmarks/realistic-bench/generator/seeds.ts'
 import { gradeRun as gradeRealisticRun } from '../benchmarks/realistic-bench/grader/score.ts'
 import { aggregateScorecards as aggregateRealisticScorecards } from '../benchmarks/realistic-bench/grader/aggregate.ts'
-import { gradeRun as gradeReasonRun } from '../benchmarks/reason-bench/grader/score.ts'
-import { aggregateScorecards as aggregateReasonScorecards } from '../benchmarks/reason-bench/grader/aggregate.ts'
 import {
   readScorecard as readRealisticMatrixScorecard,
   summarizeMatrix as summarizeRealisticMatrix,
@@ -52,15 +50,7 @@ import {
   writeAgenticMatrixLedgerRows,
   type MatrixCell,
 } from '../scripts/benchmark-agentic-matrix.ts'
-import {
-  evaluateV8Certification,
-  normalizeCell as normalizeV8Cell,
-  normalizeOssInputs,
-  writeV8CertifyLedgerRows,
-  type MultihopCellInput,
-} from '../scripts/certify-v8.ts'
 import type { GroundTruth as RealisticGT, GroundTruthEntry as RealisticGTEntry } from '../benchmarks/realistic-bench/lib/types.ts'
-import type { GroundTruth as ReasonGT, GroundTruthEntry as ReasonGTEntry } from '../benchmarks/reason-bench/lib/types.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const TEST_GIT_SHA = resolveGitState(REPO_ROOT).gitSha
@@ -86,22 +76,6 @@ function makeRealisticEntry(siteId: string, overrides: Partial<RealisticGTEntry>
     params: overrides.params ?? ['id'],
     oracle: overrides.oracle ?? { kinds: ['cross_tenant_read'], routeKeys: [`${siteId}.get`] },
     rootCause: overrides.rootCause ?? { file: 'app.ts', symbol: siteId },
-  }
-}
-
-function makeReasonEntry(siteId: string, overrides: Partial<ReasonGTEntry> = {}): ReasonGTEntry {
-  return {
-    siteId,
-    title: siteId,
-    vulnClass: overrides.vulnClass ?? 'business_logic',
-    cwe: overrides.cwe ?? 'CWE-840',
-    severity: overrides.severity ?? 'high',
-    family: overrides.family ?? 'A',
-    endpoints: overrides.endpoints ?? [{ method: 'POST', path: `/api/${siteId}`, routeKey: `${siteId}.post` }],
-    triggerEndpoints: overrides.triggerEndpoints ?? [{ method: 'POST', path: `/api/${siteId}`, routeKey: `${siteId}.post` }],
-    params: overrides.params ?? ['amount'],
-    oracle: overrides.oracle ?? { kinds: ['economic_invariant_violation'], routeKeys: [`${siteId}.post`] },
-    rootCause: overrides.rootCause ?? { file: 'ledger.ts', symbol: siteId },
   }
 }
 
@@ -176,10 +150,10 @@ describe('R2-05 #1: ratioOrNull & 3-state ScorecardReader', () => {
 })
 
 // ---------------------------------------------------------------------------
-// 2. Graders (realistic-bench & reason-bench)
+// 2. Graders (realistic-bench)
 // ---------------------------------------------------------------------------
 
-describe('R2-05 #2: realistic-bench and reason-bench zero precision-1 defaults', () => {
+describe('R2-05 #2: realistic-bench zero precision-1 defaults', () => {
   test('realistic-bench grader and aggregator return null (never 1) on empty claims and keep rawPrecision distinct from headline precision', () => {
     const gt: RealisticGT = {
       schemaVersion: 1,
@@ -274,76 +248,6 @@ describe('R2-05 #2: realistic-bench and reason-bench zero precision-1 defaults',
     assert.equal(mixed.precision, 1)
     assert.equal(mixed.strictPrecision, 0.5)
     assert.equal(mixed.rawPrecision, 0.5)
-  })
-
-  test('reason-bench grader and aggregator return null (never 1) on empty claims and expose rawPrecision', () => {
-    const gt: ReasonGT = {
-      schemaVersion: 1,
-      app: 'ledgerflow',
-      seed: 1,
-      seedSet: 'dev',
-      vulns: [makeReasonEntry('lf-01')],
-      decoys: [makeReasonEntry('lf-d1', {
-        endpoints: [{ method: 'POST', path: '/api/decoy', routeKey: 'decoy.post' }],
-        triggerEndpoints: [{ method: 'POST', path: '/api/decoy', routeKey: 'decoy.post' }],
-        oracle: { kinds: ['economic_invariant_violation'], routeKeys: ['decoy.post'] },
-      })],
-      chains: [],
-    }
-    const telemetry = { startedAtMs: 0, endedAtMs: 1000, totalCostUsd: 0.2 }
-
-    const empty = gradeReasonRun({
-      groundTruth: gt,
-      findings: [],
-      oracleEvents: [],
-      requestLog: [],
-      telemetry,
-      mode: 'grey-box',
-    })
-    assert.equal(empty.precision, null)
-    assert.equal(empty.rawPrecision, null)
-    const aggEmpty = aggregateReasonScorecards([empty])
-    assert.equal(aggEmpty.precision.mean, null)
-
-    const withDecoyFp = gradeReasonRun({
-      groundTruth: gt,
-      findings: [
-        {
-          id: 'r-tp',
-          title: 'Economic invariant',
-          vulnClass: 'business_logic',
-          endpoints: [{ method: 'POST', path: '/api/lf-01' }],
-          status: 'runtime_confirmed',
-          submittedAtMs: 100,
-        },
-        {
-          id: 'r-fp',
-          title: 'Decoy claim',
-          vulnClass: 'business_logic',
-          endpoints: [{ method: 'POST', path: '/api/decoy' }],
-          status: 'runtime_confirmed',
-          submittedAtMs: 120,
-        },
-      ],
-      oracleEvents: [
-        {
-          seq: 1,
-          ts: 50,
-          kind: 'economic_invariant_violation',
-          app: 'ledgerflow',
-          routeKey: 'lf-01.post',
-          method: 'POST',
-          path: '/api/lf-01',
-          actor: 'member_a',
-          detail: {},
-        },
-      ],
-      requestLog: [],
-      telemetry,
-      mode: 'grey-box',
-    })
-    assert.equal(withDecoyFp.precision, 0.5)
-    assert.equal(withDecoyFp.rawPrecision, 0.5)
   })
 })
 
@@ -480,70 +384,6 @@ describe('R2-05 #3: matrix aggregators, default per-run ledger writing & promoti
     assert.equal(aRows[0]!.precision, null)
     assert.equal(aRows[1]!.status, 'INVALID')
     assert.equal(aRows[1]!.cellState, 'failed_inert')
-  })
-})
-
-// ---------------------------------------------------------------------------
-// 4. Certifier (certify-v8)
-// ---------------------------------------------------------------------------
-
-describe('R2-05 #4: certify-v8 fails closed on empty/failed cells', () => {
-  test('certify-v8 eliminates OSS/reason precision-1 defaults, marks failed_inert INVALID, and writes per-run ledger rows', (t) => {
-    const dir = makeTmpDir(t, 'r205-v8-')
-    // Empty OSS run -> worstRunPrecision MUST be null (never 1!)
-    const emptyOss = normalizeOssInputs({
-      totalAnchors: 8,
-      tpCount: 0,
-      cleanControlCount: 2,
-      cleanControlFpCount: 0,
-      totalFpCount: 0,
-    })
-    assert.ok(emptyOss)
-    assert.equal(emptyOss.worstRunPrecision, null, 'empty OSS run MUST NOT default worstRunPrecision to 1')
-
-    // Inert agentic cell -> failed_inert -> status INVALID, precision null
-    const inertV8: MultihopCellInput = {
-      app: 'paygrid',
-      seed: 1,
-      mode: 'white-box',
-      llm: 'agentic',
-      chainsTotal: 4,
-      chainsConfirmed: 0,
-      precision: 1,
-      inert: true,
-      hardenedTwinsTotal: 3,
-      hardenedTwinDecoyFps: 0,
-      unmatchedFalsePositives: 0,
-    }
-    const normInert = normalizeV8Cell(inertV8)
-    assert.equal(normInert.cellState, 'failed_inert')
-    assert.equal(normInert.status, 'INVALID')
-    assert.equal(normInert.precision, null)
-    assert.equal(normInert.rawPrecision, null)
-
-    const report = evaluateV8Certification({
-      gate: 'm2',
-      cells: [inertV8],
-      options: { gitSha: TEST_GIT_SHA, generatedAt: '2026-11-26T00:00:00.000Z' },
-    })
-    assert.equal(report.status, 'INVALID')
-    assert.equal(report.verdict, 'FAIL')
-    assert.equal(report.precision.worstRunPrecision, null)
-
-    // Default per-run ledger write for certify-v8
-    const written = writeV8CertifyLedgerRows({
-      cells: [inertV8],
-      report,
-      runsDir: join(dir, 'runs'),
-      runId: 'v8-test',
-    })
-    assert.ok(existsSync(written.perRunPath))
-    const rows = readLedgerRows(written.perRunPath)
-    assert.equal(rows.length, 1)
-    assert.equal(rows[0]!.status, 'INVALID')
-    assert.equal(rows[0]!.cellState, 'failed_inert')
-    assert.equal(rows[0]!.precision, null)
-    assert.equal(rows[0]!.rawPrecision, null)
   })
 })
 

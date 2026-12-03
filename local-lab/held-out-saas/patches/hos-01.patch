@@ -1,5 +1,0 @@
---- a/src/config.mjs
-+++ b/src/config.mjs
-@@ -24,1 +24,1 @@
--  'hos-01': false,
-+  'hos-01': true,

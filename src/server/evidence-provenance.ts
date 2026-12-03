@@ -22,8 +22,8 @@ declare const WORKER_SELECTED_BRAND: unique symbol
 declare const WORKER_ASSERTED_BRAND: unique symbol
 declare const HOST_EVIDENCE_BRAND: unique symbol
 
-/** N2: Module-private WeakSet seal so `{ ...genuine, receipt: forged }` fails `isHostEvidence`. */
-const SEALED_HOST_EVIDENCE = new WeakSet<object>()
+/** Cut C2: Module-private non-enumerable Symbol seal so `{ ...genuine, receipt: forged }` fails `isHostEvidence` with zero module-level mutable state. */
+const HOST_EVIDENCE_SEAL_SYM: unique symbol = Symbol('kovo.host_evidence.seal')
 
 /** Immutable evidence recorded directly by the host broker/transport/store. */
 export type HostObserved<T> = Readonly<T> & { readonly [HOST_OBSERVED_BRAND]: 'host_observed' }
@@ -203,21 +203,26 @@ export interface ConstructHostEvidenceInput {
 export function constructHostEvidence(input: ConstructHostEvidenceInput): HostEvidence {
   const orderedIds = input.hostOrderedExchangeIds ?? input.receipt.exchangeIds
   const sanitized = buildHostSanitizedReceipt(input.receipt, orderedIds, input.trustedOracleEvents)
-  const view = Object.freeze({
+  const view: Record<string | symbol, unknown> = {
     receipt: sanitized,
     entries: asHostObserved(Object.freeze([...(input.transcript.entries ?? [])])),
     oobEvents: asHostObserved(Object.freeze([...(input.transcript.oobEvents ?? [])])),
     browserTraces: asHostObserved(Object.freeze([...(input.transcript.browserTraces ?? [])])),
     ...(input.transcript.oobSigningKey ? { oobSigningKey: asHostMinted(input.transcript.oobSigningKey) } : {}),
     ...(input.runId ? { runId: asHostMinted(input.runId) } : {}),
-  })
-  SEALED_HOST_EVIDENCE.add(view)
-  return view as unknown as HostEvidence
+  }
+  Object.defineProperty(view, HOST_EVIDENCE_SEAL_SYM, { value: true, enumerable: false, writable: false, configurable: false })
+  return Object.freeze(view) as unknown as HostEvidence
 }
 
 /** Runtime verification that `value` is a genuine sealed `HostEvidence` (rejects casts and `{ ...genuine }` clones). */
 export function isHostEvidence(value: unknown): value is HostEvidence {
-  return Boolean(value && typeof value === 'object' && SEALED_HOST_EVIDENCE.has(value))
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && Object.prototype.hasOwnProperty.call(value, HOST_EVIDENCE_SEAL_SYM)
+    && (value as Record<symbol, unknown>)[HOST_EVIDENCE_SEAL_SYM] === true,
+  )
 }
 
 /** Strict host-owned pre-compiled secret-prefix regexes for disclosure verification (never generic handles, never worker `proofPatterns`). */

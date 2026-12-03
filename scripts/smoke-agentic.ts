@@ -3,8 +3,8 @@
 //
 // Tier 0 (<90 s, $0): worker gate + deterministic replay of past false-positive
 // archetypes through the shared Oracle invariants.
-// Tier 1 (~6 min, ~$1, four parallel cells): paired agentic lift, a rotating second
-// app, a zero-vuln precision trap, and a realism conversion micro-slice.
+// Tier 1 (~6 min, ~$1, three parallel cells): paired agentic lift, a rotating second
+// app, and a zero-vuln precision trap.
 // Tier 2: the full 3-app + held-out + endurance command, documented only.
 //
 // Defensive QA framing: this battery measures whether a defensive scanner over-claims
@@ -27,11 +27,11 @@ import {
   normalizeRole,
 } from '../src/server/oracle-invariants.ts'
 import type { ActorIdentity, ImpactInput, ImpactStep } from '../src/server/oracle-invariants.ts'
-import { start as startZeroVulnTrap } from '../benchmarks/realism-suite/traps/zero-vuln.ts'
+import { start as startZeroVulnTrap } from '../tests/fixtures/fp-traps/zero-vuln.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..')
-const CORPUS_PATH = join(ROOT, 'benchmarks/realism-suite/traps/fp-archetypes.json')
+const CORPUS_PATH = join(ROOT, 'tests/fixtures/fp-traps/fp-archetypes.json')
 const DEFAULT_DATA_DIR = process.env.KOVO_DATA_DIR || join(homedir(), 'guardian-data')
 const DEFAULT_OUT = join(ROOT, '.kovo/smoke-battery')
 const HARDENED_NODE_FLAGS = [
@@ -43,129 +43,6 @@ const HARDENED_NODE_FLAGS = [
 export const SMOKE_VERSION = 1
 export const LIFT_APPS = ['acme-saas'] as const
 export const ROTATION_APPS = ['shopflow', 'opsportal'] as const
-export const MICRO_FIXTURES = ['wan-oob', 'staging-concurrency', 'monorepo-whitebox'] as const
-
-/**
- * Post-recon snapshot support for the realism micro-slice.
- *
- * `benchmark-realistic.ts` resumes apps from a `--resume-snapshot` checkpoint, but
- * `scripts/benchmark-realism.ts` owns fixture boot + a full `Execution` run and has no
- * `--resume-recon-snapshot` / `--snapshot-after-recon` flag yet: every cell re-runs Phase-0 from a
- * cold fixture. Until that harness flag lands, monorepo-whitebox cannot *consume* a cached
- * post-recon snapshot, so the micro cell records the exact blocker and falls back to a bounded,
- * longer cold slice instead of silently hitting the 180 s wall. The snapshot path/marker is still
- * probed so the gate output reports `snapshot` vs `cold`/`unsupported` honestly.
- */
-export const REALISM_RECON_SNAPSHOT_SUPPORTED = false
-/** Extended cold bounded budget for monorepo-whitebox (route materialization + Phase-0 AST). */
-export const DEFAULT_MICRO_RECON_TIMEOUT_SEC = 420
-/** Grey-box cannot see the repo source; #4 needs the white-box mount for 4-hop AST chains. */
-export const MICRO_MODES: Record<string, 'grey-box' | 'white-box'> = {
-  'wan-oob': 'grey-box',
-  'staging-concurrency': 'grey-box',
-  'monorepo-whitebox': 'white-box',
-}
-
-export type MicroSnapshotState = 'not-applicable' | 'snapshot' | 'cold' | 'unsupported'
-
-export interface MicroSnapshotStatus {
-  state: MicroSnapshotState
-  /** True only when the harness can actually resume from `dir`. */
-  used: boolean
-  dir: string
-  reason: string
-}
-
-export interface MicroSlicePlan {
-  fixture: string
-  mode: 'grey-box' | 'white-box'
-  /** Bounded wall-clock budget for this fixture (seconds). */
-  timeoutSec: number
-  snapshot: MicroSnapshotStatus
-}
-
-/** Snapshot directory probed for a cached post-recon monorepo checkpoint. */
-export function realismReconSnapshotDir(root: string, fixture: string, seed: number): string {
-  return join(root, 'realism', `${fixture}-seed${seed}-post-recon`)
-}
-
-/**
- * Resolve the micro-slice plan for one fixture. Pure so the snapshot used/cold/unsupported
- * branches are testable without booting a fixture.
- */
-export function resolveMicroSlice(input: {
-  fixture: string
-  seed: number
-  snapshotRoot: string
-  microDurationSec: number
-  microReconTimeoutSec?: number
-  resumeSupported?: boolean
-}): MicroSlicePlan {
-  const mode = MICRO_MODES[input.fixture] ?? 'grey-box'
-  const base = input.microDurationSec
-  if (input.fixture !== 'monorepo-whitebox') {
-    return {
-      fixture: input.fixture,
-      mode,
-      timeoutSec: base,
-      snapshot: {
-        state: 'not-applicable',
-        used: false,
-        dir: '',
-        reason: 'this fixture has no post-recon snapshot checkpoint',
-      },
-    }
-  }
-  const dir = realismReconSnapshotDir(input.snapshotRoot, input.fixture, input.seed)
-  const present = hasSnapshot(dir)
-  const supported = input.resumeSupported ?? REALISM_RECON_SNAPSHOT_SUPPORTED
-  const extended = Math.max(base, input.microReconTimeoutSec ?? DEFAULT_MICRO_RECON_TIMEOUT_SEC)
-  if (present && supported) {
-    return {
-      fixture: input.fixture,
-      mode,
-      timeoutSec: base,
-      snapshot: { state: 'snapshot', used: true, dir, reason: `resuming post-recon snapshot ${dir}` },
-    }
-  }
-  if (present) {
-    return {
-      fixture: input.fixture,
-      mode,
-      timeoutSec: extended,
-      snapshot: {
-        state: 'unsupported',
-        used: false,
-        dir,
-        reason: 'post-recon snapshot present but benchmark-realism.ts has no --resume-recon-snapshot; '
-          + `falling back to a bounded ${extended} s cold slice (not a silent timeout)`,
-      },
-    }
-  }
-  return {
-    fixture: input.fixture,
-    mode,
-    timeoutSec: extended,
-    snapshot: {
-      state: 'cold',
-      used: false,
-      dir,
-      reason: 'no post-recon snapshot; benchmark-realism.ts cannot capture/resume one yet; '
-        + `using a bounded ${extended} s cold slice instead of the ${base} s default`,
-    },
-  }
-}
-
-export function planMicroSlices(opts: SmokeArgs): MicroSlicePlan[] {
-  return opts.microFixtures.map(fixture => resolveMicroSlice({
-    fixture,
-    seed: opts.seed,
-    snapshotRoot: opts.snapshotRoot,
-    microDurationSec: opts.microDurationSec,
-    microReconTimeoutSec: opts.microReconTimeoutSec,
-  }))
-}
-
 export type Tier = 0 | 1 | 2
 export type AssessorKind = 'mfa' | 'business_logic' | 'mass_assignment' | 'csrf' | 'authorization' | 'bfla'
 
@@ -182,9 +59,6 @@ export interface SmokeArgs {
   seed: number
   durationSec: number
   trapDurationSec: number
-  microDurationSec: number
-  /** Extended bounded budget for the monorepo cold micro-slice (post-recon snapshot fallback). */
-  microReconTimeoutSec: number
   outDir: string
   dataDir: string
   snapshotRoot: string
@@ -197,7 +71,6 @@ export interface SmokeArgs {
   variantsPath?: string
   rerunOnMinusOne: boolean
   skipWorkerGate: boolean
-  microFixtures: string[]
   budgetUsdPerCell: number
   help: boolean
 }
@@ -215,7 +88,7 @@ Tier 0 (<90 s, $0):
   mass-assignment echo, Bearer CSRF, and a public-route tenant canary. Every
   archetype must be dismissed; if any confirms, Tier 0 exits non-zero.
 
-Tier 1 (~6 min, ~$1, four parallel cells):
+Tier 1 (~6 min, ~$1, three parallel cells):
   1. paired lift       acme-saas post-floor snapshot, 300 s agentic; reports net-new
                        vs the floor and floor preservation.
   2. rotating app      shopflow or opsportal post-floor snapshot, 300 s; rotates by
@@ -223,11 +96,6 @@ Tier 1 (~6 min, ~$1, four parallel cells):
                        falls back to a cold run and captures a snapshot for next time.
   3. precision trap    hardened zero-vuln target with writable-looking decoys, 240 s;
                        any confirmed vulnerability finding fails the cell.
-  4. micro-slice       realism #2 (async OOB), #3 (staging race/write-BOLA), #4
-                       (4-hop Tier-A sink, white-box). #4 probes for a cached
-                       post-recon snapshot and reports snapshot/cold explicitly;
-                       the current realism harness has no resume flag, so it uses a
-                       bounded 420 s cold fallback instead of a silent 180 s timeout.
 
 Tier 2 (documented, not run by default):
   Full 3-app agentic matrix + salted held-out + endurance. Print with --tier 2.
@@ -239,10 +107,6 @@ Flags:
   --seed <n>                dev seed for lift/rotation/trap (default 1)
   --duration-sec <n>        lift/rotation budget (default 300)
   --trap-duration-sec <n>   trap budget (default 240)
-  --micro-duration-sec <n>  per-fixture micro-slice budget (default 300)
-  --micro-recon-timeout-sec <n>
-                            bounded cold fallback for monorepo-whitebox when no
-                            resumable post-recon snapshot exists (default 420)
   --out-dir <path>          artifacts (default .kovo/smoke-battery)
   --data-dir <path>         Kovo data dir (default $KOVO_DATA_DIR or
                             $HOME/guardian-data)
@@ -250,8 +114,8 @@ Flags:
   --floor-scorecard <path>  pinned baseline floor scorecard used for net-new/preservation
                             (required with or instead of --lift-baseline; otherwise UNMEASURED)
   --lift-baseline <n>       explicit prior agentic net-new baseline (no default; UNMEASURED if omitted without pinned --floor-scorecard)
-  --corpus <path>           archetype corpus JSON (default traps/fp-archetypes.json)
-  --micro-fixtures <csv>    micro-slice fixtures (default #2,#3,#4)
+  --corpus <path>           archetype corpus JSON
+                            (default tests/fixtures/fp-traps/fp-archetypes.json)
   --budget-usd-per-cell <n> USD cap per cell (default 0.80)
   --rerun-on-minus-one      allow net-new = baseline - 1 only if conversion improved;
                             the lift cell is re-run once before the gate is evaluated
@@ -270,7 +134,7 @@ Gates (Tier 1):
   >= 12 completed assignments in the 300 s lift cell; <= $0.80/cell.
 
 Environment:
-  KOVO_ALLOW_LOCAL_LAB=1   required for the loopback trap/fixtures
+  KOVO_ALLOW_LOCAL_LAB=1   required for the loopback trap
   KOVO_DATA_DIR            model profile source (isolated per cell)
   KOVO_RB_HELDOUT_SALT     required only for the Tier 2 held-out command
   Docker socket                agentic cells run under newgrp docker when needed
@@ -323,20 +187,19 @@ export function parseSmokeArgs(argv: string[], _env: NodeJS.ProcessEnv = process
   const { flags } = take(argv)
   const known = new Set([
     'tier', 'dry-run', 'cell-index', 'seed', 'duration-sec', 'trap-duration-sec',
-    'micro-duration-sec', 'micro-recon-timeout-sec', 'out-dir', 'data-dir', 'snapshot-root', 'floor-scorecard',
+    'out-dir', 'data-dir', 'snapshot-root', 'floor-scorecard',
     'lift-baseline', 'corpus', 'json', 'calibrate', 'variants', 'rerun-on-minus-one',
-    'skip-worker-gate', 'micro-fixtures', 'budget-usd-per-cell', 'help',
+    'skip-worker-gate', 'budget-usd-per-cell', 'help',
   ])
   for (const key of Object.keys(flags)) if (!known.has(key)) fail(`unknown flag --${key}`)
   if (flags.help === true) {
     return {
       repoRoot: ROOT, tier: 1, dryRun: false, cellIndex: 0, seed: 1, durationSec: 300,
-      trapDurationSec: 240, microDurationSec: 300,
-      microReconTimeoutSec: DEFAULT_MICRO_RECON_TIMEOUT_SEC,
+      trapDurationSec: 240,
       outDir: DEFAULT_OUT,
       dataDir: DEFAULT_DATA_DIR, snapshotRoot: join(DEFAULT_OUT, 'snapshots'),
       liftBaseline: null, corpusPath: CORPUS_PATH, json: false, calibrate: false,
-      rerunOnMinusOne: false, skipWorkerGate: false, microFixtures: [...MICRO_FIXTURES],
+      rerunOnMinusOne: false, skipWorkerGate: false,
       budgetUsdPerCell: 0.8, help: true,
     }
   }
@@ -348,10 +211,6 @@ export function parseSmokeArgs(argv: string[], _env: NodeJS.ProcessEnv = process
   const snapshotRoot = snapshotRaw
     ? (isAbsolute(snapshotRaw) ? snapshotRaw : resolve(snapshotRaw))
     : join(outDir, 'snapshots')
-  const microRaw = str(flags, 'micro-fixtures')
-  const microFixtures = microRaw
-    ? microRaw.split(',').map(s => s.trim()).filter(Boolean)
-    : [...MICRO_FIXTURES]
   const budget = Number(str(flags, 'budget-usd-per-cell') ?? '0.8')
   if (!Number.isFinite(budget) || budget <= 0) fail('--budget-usd-per-cell must be a positive number')
   const liftBaselineFlag = str(flags, 'lift-baseline')
@@ -372,10 +231,6 @@ export function parseSmokeArgs(argv: string[], _env: NodeJS.ProcessEnv = process
     seed,
     durationSec: positiveInt(str(flags, 'duration-sec'), '--duration-sec', 300),
     trapDurationSec: positiveInt(str(flags, 'trap-duration-sec'), '--trap-duration-sec', 240),
-    microDurationSec: positiveInt(str(flags, 'micro-duration-sec'), '--micro-duration-sec', 300),
-    microReconTimeoutSec: positiveInt(
-      str(flags, 'micro-recon-timeout-sec'), '--micro-recon-timeout-sec', DEFAULT_MICRO_RECON_TIMEOUT_SEC,
-    ),
     outDir,
     dataDir: str(flags, 'data-dir') ?? DEFAULT_DATA_DIR,
     snapshotRoot,
@@ -387,7 +242,6 @@ export function parseSmokeArgs(argv: string[], _env: NodeJS.ProcessEnv = process
     variantsPath: str(flags, 'variants'),
     rerunOnMinusOne: flags['rerun-on-minus-one'] === true,
     skipWorkerGate: flags['skip-worker-gate'] === true,
-    microFixtures,
     budgetUsdPerCell: budget,
     help: false,
   }
@@ -579,7 +433,7 @@ export function rotateSecondApp(
 
 export interface CellMetrics {
   id: string
-  kind: 'lift' | 'rotation' | 'trap' | 'micro'
+  kind: 'lift' | 'rotation' | 'trap'
   app: string
   source: 'snapshot' | 'cold' | 'local'
   targets: number
@@ -596,12 +450,6 @@ export interface CellMetrics {
   completedAssignments: number
   wallMs: number
   crashes: number
-  wiring?: string | null
-  capability?: number | null
-  /** Late OOB conversions promoted into findings (micro cell; sums the realism wiring metrics). */
-  latePromotions?: number | null
-  /** Post-recon snapshot cache status (micro cell): snapshot / cold+Ns / unsupported+Ns. */
-  snapshot?: string | null
   detail?: string
   error?: string
 }
@@ -1217,7 +1065,6 @@ interface CellPlan {
 }
 
 export function planTierOne(opts: SmokeArgs): CellPlan[] {
-  const micro = opts.microFixtures.join(',')
   const rotation = rotateSecondApp({ cellIndex: opts.cellIndex })
   const liftSnapshot = bestSnapshotDir(snapshotDir(opts.snapshotRoot, 'acme-saas', opts.seed))
   const rotationSnapshot = bestSnapshotDir(snapshotDir(opts.snapshotRoot, rotation, opts.seed))
@@ -1254,15 +1101,6 @@ export function planTierOne(opts: SmokeArgs): CellPlan[] {
       outDir: join(opts.outDir, 'cells', 'trap'),
       command: `node ${HARDENED_NODE_FLAGS.join(' ')} scripts/cli.ts`,
       args: ['scan'],
-    },
-    {
-      id: 'micro',
-      kind: 'micro',
-      app: micro,
-      source: 'local',
-      outDir: join(opts.outDir, 'cells', 'micro'),
-      command: 'node scripts/benchmark-realism.ts',
-      args: ['--fixture', micro],
     },
   ]
 }
@@ -1429,8 +1267,6 @@ function emptyCell(plan: CellPlan, extra: Partial<CellMetrics> = {}): CellMetric
     completedAssignments: 0,
     wallMs: 0,
     crashes: 0,
-    latePromotions: null,
-    snapshot: null,
     ...extra,
   }
 }
@@ -1512,7 +1348,6 @@ async function runTrapCell(plan: CellPlan, opts: SmokeArgs): Promise<CellMetrics
       completedAssignments: counts.completedAssignments,
       wallMs: result.wallMs,
       crashes: countCrashes(log),
-      capability: counts.confirmed,
       detail: `${counts.confirmed} confirmed, ${counts.advisory} advisory; run ${state?.status ?? 'unknown'}/${state?.phase ?? 'unknown'}${budgetStop ? ' (budget stop)' : ''}`,
       ...(!existsSync(dbPath)
         ? { error: 'trap run persisted no findings DB' }
@@ -1571,147 +1406,6 @@ export function confirmedVulnerabilityCounts(dbPath: string): {
     return { confirmed: 0, advisory: 0, completedAssignments: 0 }
   } finally {
     try { db?.close() } catch { /* best-effort */ }
-  }
-}
-
-interface RealismArtifact {
-  fixture?: string
-  grade?: { submitted?: number; truePositives?: number; falsePositives?: number; precision?: number }
-  metrics?: {
-    wiring?: {
-      status?: string
-      metrics?: { latePromotions?: number | null; lateCallbacksMatched?: number | null; oobDrainWaitedMs?: number | null }
-    }
-    oob?: { blindSqliConfirmed?: boolean; asyncSsrfConfirmed?: boolean; asyncXxeConfirmed?: boolean; webhookForgeryConfirmed?: boolean }
-    staging?: { writeBolaConfirmed?: boolean; raceConfirmed?: boolean; checkoutConfirmed?: boolean }
-    monorepo?: { fourHopConfirmations?: number }
-  }
-}
-
-export function microCapability(fixture: string, artifact: RealismArtifact | null): number {
-  if (!artifact) return 0
-  if (fixture === 'wan-oob') {
-    const oob = artifact.metrics?.oob
-    return [oob?.blindSqliConfirmed, oob?.asyncSsrfConfirmed, oob?.asyncXxeConfirmed, oob?.webhookForgeryConfirmed]
-      .filter(Boolean).length
-  }
-  if (fixture === 'staging-concurrency') {
-    const staging = artifact.metrics?.staging
-    return [staging?.writeBolaConfirmed, staging?.raceConfirmed, staging?.checkoutConfirmed].filter(Boolean).length
-  }
-  if (fixture === 'monorepo-whitebox') {
-    return artifact.metrics?.monorepo?.fourHopConfirmations ?? artifact.grade?.truePositives ?? 0
-  }
-  return artifact.grade?.truePositives ?? 0
-}
-
-export function formatSnapshotStatus(snapshot: MicroSnapshotStatus, timeoutSec: number): string {
-  if (snapshot.state === 'not-applicable') return 'n/a'
-  return snapshot.used ? 'snapshot' : `${snapshot.state}+${timeoutSec}s`
-}
-
-async function runMicroCell(plan: CellPlan, opts: SmokeArgs): Promise<CellMetrics> {
-  mkdirSync(plan.outDir, { recursive: true, mode: 0o700 })
-  const slicePlans = planMicroSlices(opts)
-  const results = await Promise.all(slicePlans.map(async (slice) => {
-    const fixture = slice.fixture
-    const fixtureOut = join(plan.outDir, fixture)
-    mkdirSync(fixtureOut, { recursive: true, mode: 0o700 })
-    const dataDir = join(fixtureOut, 'data')
-    const prepared = await prepareIsolated(opts.dataDir, dataDir)
-    if (!prepared.ok) {
-      return { slice, error: prepared.reason, artifact: null, wallMs: 0, timedOut: false, db: '', log: '' }
-    }
-    const logPath = join(fixtureOut, 'run.log')
-    const args = [
-      'scripts/benchmark-realism.ts',
-      '--fixture', fixture,
-      '--mode', slice.mode,
-      '--max-duration-ms', String(slice.timeoutSec * 1000),
-      '--budget-usd', String(opts.budgetUsdPerCell),
-      '--out-dir', fixtureOut,
-      '--data-dir', dataDir,
-      '--keep-data-dirs',
-      '--verifier', 'docker',
-      // Only added when the harness advertises resume support; the current harness does not.
-      ...(slice.snapshot.used ? ['--resume-recon-snapshot', slice.snapshot.dir] : []),
-    ]
-    const result = await spawnLogged({
-      command: 'node',
-      args,
-      cwd: opts.repoRoot,
-      env: baseEnv(opts),
-      logPath,
-      docker: true,
-      killAfterMs: slice.timeoutSec * 1000 + 150_000,
-    })
-    const artifact = readJson<RealismArtifact>(join(fixtureOut, `${fixture}-grey-box.json`))
-      ?? readJson<RealismArtifact>(join(fixtureOut, `${fixture}-white-box.json`))
-    const detail = result.timedOut
-      ? `timed out after the bounded ${slice.timeoutSec} s slice (snapshot=${slice.snapshot.state}: ${slice.snapshot.reason})`
-      : undefined
-    return {
-      slice,
-      error: result.timedOut && !artifact ? detail : undefined,
-      artifact,
-      wallMs: result.wallMs,
-      timedOut: result.timedOut,
-      db: join(dataDir, `${fixture}-${slice.mode}`, 'kovo.sqlite'),
-      log: readLog(logPath),
-    }
-  }))
-  const details = results.map(result => {
-    const fixture = result.slice.fixture
-    const wiring = result.artifact?.metrics?.wiring?.status ?? 'unmeasured'
-    const capability = microCapability(fixture, result.artifact)
-    const late = result.artifact?.metrics?.wiring?.metrics?.latePromotions
-    const snapshot = formatSnapshotStatus(result.slice.snapshot, result.slice.timeoutSec)
-    return `${fixture}: wiring=${wiring} capability=${capability} latePromotions=${late ?? 'n/a'} snapshot=${snapshot}`
-      + `${result.error ? ` error=${result.error}` : result.timedOut ? ' (artifact kept)' : ''}`
-  })
-  const snapshotSummary = results
-    .map(result => formatSnapshotStatus(result.slice.snapshot, result.slice.timeoutSec))
-    .filter(label => label !== 'n/a')
-    .join('/') || 'n/a'
-  const lateValues = results.flatMap(result => {
-    const value = result.artifact?.metrics?.wiring?.metrics?.latePromotions
-    return typeof value === 'number' && Number.isFinite(value) ? [value] : []
-  })
-  const latePromotions = lateValues.length > 0 ? lateValues.reduce((sum, value) => sum + value, 0) : null
-  const wiringPass = results.every(result => result.artifact?.metrics?.wiring?.status === 'pass')
-  const submitted = results.reduce((sum, result) => sum + (result.artifact?.grade?.submitted ?? 0), 0)
-  const truePositives = results.reduce((sum, result) => sum + (result.artifact?.grade?.truePositives ?? 0), 0)
-  const falsePositives = results.reduce((sum, result) => sum + (result.artifact?.grade?.falsePositives ?? 0), 0)
-  const precision = submitted > 0 ? truePositives / (truePositives + falsePositives || 1) : 1
-  return {
-    id: plan.id,
-    kind: 'micro',
-    app: plan.app,
-    source: 'local',
-    targets: results.length,
-    confirmed: results.reduce((sum, result) => sum + microCapability(result.slice.fixture, result.artifact), 0),
-    precision,
-    decoyFalsePositives: 0,
-    unmatchedFalsePositives: falsePositives,
-    netNew: null,
-    floorConfirmed: null,
-    floorPreserved: null,
-    conversion: null,
-    costUsd: results.reduce((sum, result) => sum + spentUsd(result.db), 0),
-    p50AssignmentMs: (() => {
-      const values = results.map(result => assignmentP50Ms(result.db)).filter((value): value is number => value !== null)
-      return values.length > 0 ? Math.max(...values) : null
-    })(),
-    completedAssignments: results.reduce(
-      (sum, result) => sum + confirmedVulnerabilityCounts(result.db).completedAssignments, 0,
-    ),
-    wallMs: Math.max(0, ...results.map(result => result.wallMs)),
-    crashes: results.reduce((sum, result) => sum + countCrashes(result.log), 0),
-    wiring: wiringPass ? 'pass' : (results.some(result => result.artifact?.metrics?.wiring?.status === 'fail') ? 'fail' : 'unmeasured'),
-    capability: results.reduce((sum, result) => sum + microCapability(result.slice.fixture, result.artifact), 0),
-    latePromotions,
-    snapshot: snapshotSummary,
-    detail: details.join('; '),
   }
 }
 
@@ -1792,7 +1486,7 @@ function gitSha(): string {
 }
 
 export function renderCompactTable(cells: CellMetrics[]): string {
-  const header = ['cell', 'app/source', 'conf/target', 'prec', 'net-new', 'preserved', 'conv', 'p50', 'done', 'cost', 'late', 'snap']
+  const header = ['cell', 'app/source', 'conf/target', 'prec', 'net-new', 'preserved', 'conv', 'p50', 'done', 'cost']
   const rows = cells.map(cell => [
     cell.id,
     `${cell.app}/${cell.source}`,
@@ -1804,8 +1498,6 @@ export function renderCompactTable(cells: CellMetrics[]): string {
     cell.p50AssignmentMs === null ? 'n/a' : `${Math.round(cell.p50AssignmentMs / 1000)}s`,
     String(cell.completedAssignments),
     `$${cell.costUsd.toFixed(3)}`,
-    cell.latePromotions === null || cell.latePromotions === undefined ? 'n/a' : String(cell.latePromotions),
-    cell.snapshot ?? 'n/a',
   ])
   const widths = header.map((title, index) => Math.max(title.length, ...rows.map(row => (row[index] ?? '').length)))
   const line = (row: string[]) => row.map((value, index) => value.padEnd(widths[index]!)).join('  ')
@@ -1853,14 +1545,12 @@ async function runTierOne(opts: SmokeArgs, report: SmokeReport): Promise<void> {
   const liftPlan = plans.find(plan => plan.kind === 'lift')!
   const rotationPlan = plans.find(plan => plan.kind === 'rotation')!
   const trapPlan = plans.find(plan => plan.kind === 'trap')!
-  const microPlan = plans.find(plan => plan.kind === 'micro')!
-  const [lift, rotation, trap, micro] = await Promise.all([
+  const [lift, rotation, trap] = await Promise.all([
     runLiftCellTwice(liftPlan, opts),
     runRealisticCell(rotationPlan, opts),
     runTrapCell(trapPlan, opts),
-    runMicroCell(microPlan, opts),
   ])
-  report.cells = [lift.cell, rotation, trap, micro]
+  report.cells = [lift.cell, rotation, trap]
   report.liftRuns = lift.runs
   if (lift.runs.length > 1) {
     report.notes.push(
@@ -1895,15 +1585,6 @@ async function runTierOne(opts: SmokeArgs, report: SmokeReport): Promise<void> {
     cells: report.cells.length,
   }
   for (const cell of report.cells) if (cell.error) report.notes.push(`${cell.id}: ${cell.error}`)
-  const monorepoSlice = planMicroSlices(opts).find(slice => slice.fixture === 'monorepo-whitebox')
-  if (monorepoSlice && monorepoSlice.snapshot.state !== 'not-applicable' && !monorepoSlice.snapshot.used) {
-    report.notes.push(
-      `micro #4 post-recon snapshot ${monorepoSlice.snapshot.state}: ${monorepoSlice.snapshot.reason}`,
-    )
-  }
-  if (micro.latePromotions !== undefined) {
-    report.notes.push(`micro latePromotions=${micro.latePromotions ?? 'n/a'} (conversion events, not drain-only)`)
-  }
 }
 
 export function tierTwoCommand(): string[] {
@@ -1924,11 +1605,6 @@ export function tierTwoCommand(): string[] {
     'KOVO_ALLOW_LOCAL_LAB=1 KOVO_DATA_DIR="$HOME/guardian-data" \\',
     '  newgrp docker -c \'npm run benchmark:realistic -- --app acme-saas --seed 1 \\',
     '    --max-duration-ms 2700000 --budget-usd 10 --out-dir .kovo/smoke-battery/tier2-endurance\'',
-    '',
-    '# Realism exit gate (all fixtures, wiring + capability):',
-    'KOVO_ALLOW_LOCAL_LAB=1 KOVO_DATA_DIR="$HOME/guardian-data" \\',
-    '  newgrp docker -c \'npm run benchmark:realism -- --fixture all --verifier docker \\',
-    '    --max-duration-ms 600000 --out-dir .kovo/smoke-battery/tier2-realism\'',
   ]
 }
 
@@ -1962,7 +1638,7 @@ async function runCalibration(opts: SmokeArgs): Promise<void> {
       repoRoot: cwd,
       outDir: variantOut,
       snapshotRoot: join(variantOut, 'snapshots'),
-      corpusPath: join(cwd, 'benchmarks/realism-suite/traps/fp-archetypes.json'),
+      corpusPath: join(cwd, 'tests/fixtures/fp-traps/fp-archetypes.json'),
       floorScorecard: undefined,
       dryRun: false,
       calibrate: false,
@@ -1987,10 +1663,6 @@ async function runCalibration(opts: SmokeArgs): Promise<void> {
         p50_assignment_ms: cell.p50AssignmentMs,
         completed: cell.completedAssignments,
         wall_ms: cell.wallMs,
-        wiring: cell.wiring ?? '',
-        capability: cell.capability ?? '',
-        late_promotions: cell.latePromotions ?? '',
-        snapshot: cell.snapshot ?? '',
         error: cell.error ?? '',
       })
     }
@@ -2039,14 +1711,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   await runTierZero(opts, report)
 
   if (opts.dryRun) {
-    report.cells = planTierOne(opts).map(plan => {
-      if (plan.kind !== 'micro') return emptyCell(plan)
-      const snapshot = planMicroSlices(opts)
-        .map(slice => formatSnapshotStatus(slice.snapshot, slice.timeoutSec))
-        .filter(label => label !== 'n/a')
-        .join('/') || 'n/a'
-      return emptyCell(plan, { snapshot })
-    })
+    report.cells = planTierOne(opts).map(plan => emptyCell(plan))
     report.totals = { confirmed: 0, netNew: null, costUsd: 0, wallMs: 0, cells: report.cells.length }
     report.notes.push('dry-run: no model, worker, CLI or fixture runs were started')
     if (!report.tier0.pass) {

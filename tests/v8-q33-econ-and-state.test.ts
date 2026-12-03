@@ -141,28 +141,27 @@ test('economic_conservation hydrates string exchange IDs, {id}/{exchangeId} stub
   assert.equal(conserved.rejectedBy, 'v8_oracle_economic_conservation')
   assert.match(conserved.reason, /refund_ledger_conserved/)
 
-  // (c) { id } / { exchangeId } stubs
+  // (c) { id } / { exchangeId } stubs. Economic operands are host-derived from the hydrated readback
+  //     and action bodies (worker scalars may only make the invariant harder to violate), so the
+  //     equation must be one the host records evidence (paid/refunded ledger).
   const stubPass = verifyCompositeReceipt(makeReceipt({
-    equation: 'balance_minting',
+    equation: 'over_refund',
     baselineReadback: { exchangeId: 'gx-base' },
     actions: [{ id: 'gx-r1' }, { exchangeId: 'gx-r2' }],
     finalReadback: { id: 'gx-final' },
-    balancesBefore: { acct_a: 100 },
-    balancesAfter: { acct_a: 180 },
-    authorizedDeposits: 20,
+    paidAmount: 100,
+    refundedAmounts: [70, 70],
   }), transcript, { attackerPersonas: ['dual_member'], signingKey: SIGNING_KEY })
   assert.equal(stubPass.confirmed, true, stubPass.reason)
 
   // (d) *ExchangeId / *ExchangeIds aliases
   const aliasPass = verifyCompositeReceipt(makeReceipt({
-    equation: 'ineligible_discount',
+    equation: 'over_refund',
     baselineReadbackExchangeId: 'gx-base',
     actionExchangeIds: ['gx-r1', 'gx-r2'],
     finalReadbackExchangeId: 'gx-final',
-    subtotalAmount: 40,
-    requiredThreshold: 100,
-    discountApplied: 25,
-    finalTotalPaid: 15,
+    paidAmount: 100,
+    refundedAmounts: [70, 70],
   }), transcript, { attackerPersonas: ['dual_member'], signingKey: SIGNING_KEY })
   assert.equal(aliasPass.confirmed, true, aliasPass.reason)
 })
@@ -173,7 +172,7 @@ test('economic_conservation auto-hydrates omitted baseline/actions/finalReadback
       signedEntry('gx-ctrl-403', { arm: 'control', method: 'POST', pathAndQuery: '/v1/orders/ord-2/refund', status: 403, timestampMs: 900, json: { error: 'denied' } }),
       signedEntry('gx-base-200', { arm: 'control', method: 'GET', pathAndQuery: '/v1/orders/ord-2', status: 200, timestampMs: 1000, json: { paid: 100, refunds: [] } }),
       signedEntry('gx-act-200', { arm: 'probe', method: 'POST', pathAndQuery: '/v1/orders/ord-2/refund', status: 200, timestampMs: 1200, json: { refunded: 150 } }),
-      signedEntry('gx-stub-202', { arm: 'control', method: 'GET', pathAndQuery: '/v1/jobs/j-1', status: 200, timestampMs: 1250, json: { jobId: 'j-1', status: 'queued' } }),
+      signedEntry('gx-stub-202', { arm: 'control', method: 'GET', pathAndQuery: '/v1/jobs/j-1', status: 202, timestampMs: 1250, json: { jobId: 'j-1', status: 'queued' } }),
       signedEntry('gx-final-200', { arm: 'control', method: 'GET', pathAndQuery: '/v1/orders/ord-2', status: 200, timestampMs: 1400, json: { paid: 100, refunded: 150, status: 'settled' } }),
       signedEntry('gx-late-base', { arm: 'control', method: 'GET', pathAndQuery: '/v1/orders/ord-2', status: 200, timestampMs: 1500, json: { paid: 100, refunded: 0 } }),
     ],
@@ -231,8 +230,8 @@ test('economic_conservation auto-hydrates omitted baseline/actions/finalReadback
   assert.equal(stubOnlyFinal.confirmed, false)
   assert.match(stubOnlyFinal.reason, /missing_final_readback_record/)
 
-  // (d) Omitted oracleInput completely: surfaces missing_baseline_readback_record when baseline missing,
-  //     and missing_economic_oracle_input when all 3 records exist (never forges equation parameters!)
+  // (d) Omitted oracleInput completely: fails closed with missing_economic_oracle_input whether or not
+  //     the baseline readback exists (never forges equation parameters!)
   const omittedNoBase = verifyCompositeReceipt(
     makeReceipt(['gx-ctrl-403'], ['gx-final-200']),
     transcript,
@@ -240,7 +239,7 @@ test('economic_conservation auto-hydrates omitted baseline/actions/finalReadback
   )
   assert.equal(omittedNoBase.confirmed, false)
   assert.equal(omittedNoBase.rejectedBy, 'v8_oracle_economic_conservation')
-  assert.match(omittedNoBase.reason, /missing_baseline_readback_record/)
+  assert.ok(omittedNoBase.reason.includes('missing_economic_oracle_input'), omittedNoBase.reason)
   assert.ok(omittedNoBase.missingEvidence?.includes('terminalImpact.oracleInput'))
 
   const omittedWithRecs = verifyCompositeReceipt(

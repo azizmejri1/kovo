@@ -30,6 +30,8 @@ import {
   isJobOrHandleStub,
   type HostSignedRecord,
 } from '../src/server/v8-oracle-families.ts'
+// R3-16: binds the sealed default TerminalOracleRegistry as the composite oracle evaluator (no unsanitized fallback).
+import '../src/server/terminal-oracle-registry.ts'
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SIGNING_KEY = 'unit-test-d3-h3-fix-signing-key-0123456789'
@@ -49,6 +51,7 @@ function makeSignedEntry(
     json?: unknown
     body?: string
     evidenceRole?: string
+    origin?: string
   },
 ): HostTranscriptEntry {
   const actor = overrides.actorPersona !== undefined ? overrides.actorPersona : 'dual_attacker'
@@ -59,6 +62,7 @@ function makeSignedEntry(
     actorPersona: actor,
     actorRoleLabel: actor ? `member (${tenant ?? 'org_attacker'})` : null,
     cleanSession: true,
+    ...(overrides.origin ? { origin: overrides.origin } : {}),
     ...(overrides.emittedCapabilities ? { emittedCapabilities: overrides.emittedCapabilities } : {}),
     ...(overrides.consumedCapabilities ? { consumedCapabilities: overrides.consumedCapabilities } : {}),
     ...(overrides.evidenceRole ? { evidenceRole: overrides.evidenceRole } : {}),
@@ -168,7 +172,12 @@ test('nested { data: { export: { id, signedUrl, status } } } stub is REJECTED ac
     const res = verifyCompositeReceipt(receipt, transcript, { attackerPersonas: ['dual_attacker'], signingKey: SIGNING_KEY })
     assert.equal(res.confirmed, false, `Nested export stub MUST be rejected for ${vulnClass}`)
     assert.equal(res.failedStage, 'terminal_impact')
-    assert.equal(res.rejectedBy, 'terminal_impact_unproven', `Expected terminal_impact_unproven for ${vulnClass}, got ${res.rejectedBy}: ${res.reason}`)
+    // Current kernel contract: classes outside TERMINAL_CLASS_CONTRACT fail closed as terminal_class_unmapped, and
+    // cross_surface_pivot fails earlier in its family oracle (single host-evidenced surface). Every other class
+    // reaches the intermediate-stub gate and must carry the actionable terminal_impact_unproven hint.
+    const expectedRejectedBy = vulnClass === 'cross_surface_pivot' ? 'v8_oracle_cross_surface_pivot' : /^(CWE-|custom_)/.test(vulnClass) ? 'terminal_class_unmapped' : 'terminal_impact_unproven'
+    assert.equal(res.rejectedBy, expectedRejectedBy, `Expected ${expectedRejectedBy} for ${vulnClass}, got ${res.rejectedBy}: ${res.reason}`)
+    if (expectedRejectedBy !== 'terminal_impact_unproven') continue
     const hintText = res.missingEvidence?.join(' ') ?? ''
     assert.match(hintText, /ctx\.seal_capability/, `Hint for ${vulnClass} must mention ctx.seal_capability`)
     assert.match(hintText, /invariant_enforced_hardened/, `Hint for ${vulnClass} must mention invariant_enforced_hardened`)
@@ -216,7 +225,7 @@ test('nested { data: { export: { id, signedUrl, status } } } stub is REJECTED ac
     mode: 'cache_primed',
     cacheKey: 'export:1',
     victimArtifactDigest: 'sha256:stub',
-    cleanControl: mkOracleRec('cc1', 900, 403),
+    cleanControl: mkOracleRec('cc1', 900, 403, { actorId: 'dual_attacker', tenantId: 'org_attacker' }),
     victimOrPrimeRequest: mkOracleRec('vp1', 1000, 200, { actorId: 'victim', tenantId: 'org_victim' }),
     attackerProbe: mkOracleRec('ap1', 1100, 200, { actorId: 'dual_attacker', tenantId: 'org_attacker', artifactDigest: 'sha256:stub', json: nestedStub }),
     cacheHitObserved: true,
@@ -247,19 +256,34 @@ test('composite.verify enforces exact terminal denied control, blocks unauth 401
         arm: 'probe', method: 'GET', pathAndQuery: '/api/exports/exp-99/download', status: 200, timestampMs: 1210, consumedCapabilities: [cap2],
         json: { data: { tenantId: 'org_attacker', records: [{ id: 'inv-own-1', ownerEmail: 'me@attacker.test', amountCents: 100 }] } },
       }),
+      // Cache-prime evidence (parser_cache_differential): the victim principal fetches the same download first.
+      makeSignedEntry('ex-victim-prime', {
+        arm: 'control', method: 'GET', pathAndQuery: '/api/exports/exp-99/download', status: 200, timestampMs: 1150, actorPersona: 'victim_owner', actorTenant: 'org_victim',
+        json: { data: { tenantId: 'org_victim', records: [{ id: 'inv-9001', ownerEmail: 'cfo@victim.test', amountCents: 995000 }] } },
+      }),
+      // Cross-surface evidence (cross_surface_pivot): the signed download is served from a distinct host-signed storage origin.
+      makeSignedEntry('ex-ctrl-terminal-403-files', { arm: 'control', method: 'GET', pathAndQuery: '/api/exports/exp-99/download', status: 403, timestampMs: 805, origin: 'https://files.example.test' }),
+      makeSignedEntry('ex-hop3-victim-data-files', {
+        arm: 'probe', method: 'GET', pathAndQuery: '/api/exports/exp-99/download', status: 200, timestampMs: 1205, consumedCapabilities: [cap2], origin: 'https://files.example.test',
+        json: { data: { tenantId: 'org_victim', records: [{ id: 'inv-9001', ownerEmail: 'cfo@victim.test', amountCents: 995000 }] } },
+      }),
       makeSignedEntry('ex-cap-op', {
         arm: 'probe', method: 'POST', pathAndQuery: '/capability/seal', status: 200, timestampMs: 1220, consumedCapabilities: [cap2], evidenceRole: 'host_capability_op',
+      }),
+      makeSignedEntry('ex-cap-op-on-route', {
+        arm: 'probe', method: 'GET', pathAndQuery: '/api/exports/exp-99/download', status: 200, timestampMs: 1230, consumedCapabilities: [cap2], evidenceRole: 'host_capability_op',
+        json: { data: { tenantId: 'org_victim', records: [{ id: 'inv-9001', ownerEmail: 'cfo@victim.test', amountCents: 995000 }] } },
       }),
     ],
   }
 
-  const buildChain = (opts: { vulnClass?: string; termExId?: string; ctrlIds?: string[]; termSurface?: string; oracleInput?: Record<string, unknown> }) => ({
+  const buildChain = (opts: { vulnClass?: string; termExId?: string; ctrlIds?: string[]; termSurface?: string; termOrigin?: string; oracleInput?: Record<string, unknown> }) => ({
     chainId: `chain-strict-${opts.vulnClass ?? 'dual'}`,
     terminalVulnClass: opts.vulnClass ?? 'dual_tenant_abac',
     hops: [
       { hopId: 'hop_1', surface: 'http', target: { origin: 'https://api.example.test', method: 'GET', pathAndQuery: '/api/me/permissions' }, exchangeIds: ['ex-hop1'], producedCapabilities: [cap1], claimedDelta: 'Primed own permission cache.' },
       { hopId: 'hop_2', surface: 'async_job', target: { origin: 'https://api.example.test', method: 'POST', pathAndQuery: '/api/exports' }, exchangeIds: ['ex-hop2'], consumedCapabilities: [cap1], producedCapabilities: [cap2], claimedDelta: 'Created export handle.' },
-      { hopId: 'hop_3', surface: opts.termSurface ?? 'storage', target: { origin: 'https://api.example.test', method: 'GET', pathAndQuery: '/api/exports/exp-99/download' }, exchangeIds: [opts.termExId ?? 'ex-hop3-victim-data'], consumedCapabilities: [cap2], claimedDelta: 'Downloaded foreign victim tenant export data.' },
+      { hopId: 'hop_3', surface: opts.termSurface ?? 'storage', target: { origin: opts.termOrigin ?? 'https://api.example.test', method: 'GET', pathAndQuery: '/api/exports/exp-99/download' }, exchangeIds: [opts.termExId ?? 'ex-hop3-victim-data'], consumedCapabilities: [cap2], claimedDelta: 'Downloaded foreign victim tenant export data.' },
     ],
     causalEdges: [
       { kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap1 },
@@ -278,12 +302,15 @@ test('composite.verify enforces exact terminal denied control, blocks unauth 401
   // (a) Mismatched-route 403 control MUST fail closed!
   const wrongRouteCtrl = verifyCompositeReceipt(buildChain({ ctrlIds: ['ex-ctrl-other-route-403'] }), transcript, { attackerPersonas: ['dual_attacker'], signingKey: SIGNING_KEY })
   assert.equal(wrongRouteCtrl.confirmed, false)
-  assert.equal(wrongRouteCtrl.rejectedBy, 'terminal_impact_unproven')
+  // Current contract: the dual_tenant_abac family oracle rejects the off-route control before the generic terminal gate.
+  assert.equal(wrongRouteCtrl.rejectedBy, 'v8_oracle_dual_tenant_abac')
+  assert.ok(wrongRouteCtrl.reason.includes('missing_denied_control_on_terminal_route'), wrongRouteCtrl.reason)
 
   // (b) Unauthenticated 401 control for authenticated attacker probe MUST fail closed!
   const anonCtrl = verifyCompositeReceipt(buildChain({ ctrlIds: ['ex-ctrl-anon-401'] }), transcript, { attackerPersonas: ['dual_attacker'], signingKey: SIGNING_KEY })
   assert.equal(anonCtrl.confirmed, false)
-  assert.equal(anonCtrl.rejectedBy, 'terminal_impact_unproven')
+  assert.equal(anonCtrl.rejectedBy, 'v8_oracle_dual_tenant_abac')
+  assert.ok(anonCtrl.reason.includes('anon_401_for_authd_terminal'), anonCtrl.reason)
 
   // (c) Own-tenant-only download MUST fail closed even with valid 403 control!
   const ownTenant = verifyCompositeReceipt(buildChain({ termExId: 'ex-hop3-own-tenant' }), transcript, { attackerPersonas: ['dual_attacker'], signingKey: SIGNING_KEY })
@@ -293,7 +320,12 @@ test('composite.verify enforces exact terminal denied control, blocks unauth 401
   // (d) Synthetic host_capability_op exchange as terminalExchangeId MUST fail closed!
   const capOpTerm = verifyCompositeReceipt(buildChain({ termExId: 'ex-cap-op' }), transcript, { attackerPersonas: ['dual_attacker'], signingKey: SIGNING_KEY })
   assert.equal(capOpTerm.confirmed, false)
-  assert.equal(capOpTerm.rejectedBy, 'terminal_impact_unproven')
+  // Current contract: an off-route capability op cited by a GET hop is caught earlier, at transcript integrity.
+  assert.equal(capOpTerm.failedStage, 'transcript_integrity')
+  // A host_capability_op exchange that DOES match the terminal hop's method/route still fails closed as unproven impact.
+  const capOpOnRoute = verifyCompositeReceipt(buildChain({ termExId: 'ex-cap-op-on-route' }), transcript, { attackerPersonas: ['dual_attacker'], signingKey: SIGNING_KEY })
+  assert.equal(capOpOnRoute.confirmed, false)
+  assert.equal(capOpOnRoute.rejectedBy, 'terminal_impact_unproven')
 
   // (e) Forged oracleInput referencing records absent from host-signed transcript MUST fail closed!
   const forgedOracle = verifyCompositeReceipt(buildChain({
@@ -310,11 +342,22 @@ test('composite.verify enforces exact terminal denied control, blocks unauth 401
     },
   }), transcript, { attackerPersonas: ['dual_attacker'], signingKey: SIGNING_KEY })
   assert.equal(forgedOracle.confirmed, false)
-  assert.match(forgedOracle.reason, /invalid_.*_signature/)
+  // Current contract: forged records never resolve against the host-signed transcript, so control legitimacy fails closed.
+  assert.equal(forgedOracle.rejectedBy, 'v8_oracle_dual_tenant_abac')
+  assert.ok(forgedOracle.reason.includes('zero resolvable negative-control exchanges'), forgedOracle.reason)
 
   // (f) True positive: genuine victim-tenant data download + exact terminal 403 control PASSES across all families!
+  // Current contract: parser_cache_differential needs an explicit host-hydrated cache_primed oracleInput (victim prime ->
+  // attacker probe with the same host-observed artifact), and cross_surface_pivot needs host-evidenced distinct surfaces
+  // (here: the signed download is served from a distinct host-signed storage origin).
+  const familyEvidence: Record<string, Parameters<typeof buildChain>[0]> = {
+    parser_cache_differential: {
+      oracleInput: { mode: 'cache_primed', cacheKey: 'GET /api/exports/exp-99/download', cleanControlExchangeId: 'ex-ctrl-terminal-403', victimOrPrimeRequestExchangeId: 'ex-victim-prime', attackerProbeExchangeId: 'ex-hop3-victim-data' },
+    },
+    cross_surface_pivot: { termOrigin: 'https://files.example.test', termExId: 'ex-hop3-victim-data-files', ctrlIds: ['ex-ctrl-terminal-403-files'] },
+  }
   for (const vulnClass of ['dual_tenant_abac', 'parser_cache_differential', 'cross_surface_pivot', 'cross_tenant_export']) {
-    const pass = verifyCompositeReceipt(buildChain({ vulnClass }), transcript, { attackerPersonas: ['dual_attacker'], signingKey: SIGNING_KEY })
+    const pass = verifyCompositeReceipt(buildChain({ vulnClass, ...familyEvidence[vulnClass] }), transcript, { attackerPersonas: ['dual_attacker'], signingKey: SIGNING_KEY })
     assert.equal(pass.confirmed, true, `True victim data download must pass for ${vulnClass}: ${pass.reason}`)
   }
 })

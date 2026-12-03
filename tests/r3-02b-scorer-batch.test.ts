@@ -5,7 +5,7 @@
  *     (`benchmark-realistic.ts`, `benchmark-multihop.ts`, `benchmark-agentic-matrix.ts`).
  *  2. Observed `run.effective_config` enforcement (never fabricating `effectiveConfig` from caller args;
  *     marking rows `INVALID` when observed config is absent).
- *  3. Per-cell teardown isolation (`benchmark-multihop.ts` & `benchmark-reason.ts` NEVER call
+ *  3. Per-cell teardown isolation (`benchmark-multihop.ts` NEVER calls
  *     process-global `cleanup.runAll()` inside `runCell()` `finally`, so 1 failing cell never tears
  *     down sibling cells).
  *  4. `waitForTerminal` fail-fast when `Execution.isStopped` flips true while a run is non-terminal.
@@ -42,9 +42,6 @@ import {
   type MultihopCellMeta,
   type MultihopRuntime,
 } from '../scripts/benchmark-multihop.ts'
-import {
-  waitForTerminal as waitForReasonTerminal,
-} from '../scripts/benchmark-reason.ts'
 import {
   collectCellResult as collectAgenticCellResult,
   parseMatrixArgs,
@@ -488,8 +485,8 @@ describe('R3-02b: default per-run ledger emission & observed effective_config en
 
 describe('R3-02b: per-cell teardown isolation & waitForTerminal fail-fast', () => {
   test('4. 1 failing cell in benchmark-multihop never tears down concurrent sibling cells (no cleanup.runAll() in cell finally)', async (t) => {
-    // (a) Static invariant: neither benchmark-multihop nor benchmark-reason calls cleanup.runAll() inside runCell()
-    for (const rel of ['scripts/benchmark-multihop.ts', 'scripts/benchmark-reason.ts']) {
+    // (a) Static invariant: benchmark-multihop never calls cleanup.runAll() inside runCell()
+    for (const rel of ['scripts/benchmark-multihop.ts']) {
       const src = readFileSync(join(REPO_ROOT, rel), 'utf8')
       const startIdx = src.indexOf('export async function runCell(')
       assert.ok(startIdx > 0, `runCell not found in ${rel}`)
@@ -564,7 +561,6 @@ describe('R3-02b: per-cell teardown isolation & waitForTerminal fail-fast', () =
     for (const [label, waitFn] of [
       ['benchmark-multihop', waitForMultihopTerminal],
       ['benchmark-realistic', waitForRealisticTerminal],
-      ['benchmark-reason', waitForReasonTerminal],
     ] as const) {
       const t0 = Date.now()
       await assert.rejects(

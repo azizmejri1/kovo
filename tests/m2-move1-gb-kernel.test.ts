@@ -15,6 +15,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import test from 'node:test'
+import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
 import {
   compileCausalChainFromTranscript,
   inferV8OracleFamilyFromInput,
@@ -562,6 +563,7 @@ test('Req 3: compileCausalChainFromTranscript rebinds mis-anchored ancestor valu
 
   // End-to-end verifyCompositeReceipt confirms cleanly with all 3 edges verified!
   const verified = verifyCompositeReceipt(misAnchoredReceipt, transcript, {
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     signingKey: SIGNING_KEY, attackerPersonas: ['member_a'],
   })
   assert.equal(verified.confirmed, true, `Expected ancestor-rewired chain to confirm, got: ${verified.reason}`)

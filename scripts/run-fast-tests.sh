@@ -10,6 +10,15 @@
 #      in parallel via `node --test` under `scripts/runtime-profile.ts` hermetic env + hardened
 #      Node flags, with TAP per-case drift detection and 2-pass stale-entry verification.
 #
+# UI tier (Test-Suite v2 Move 2a): real Playwright/Chromium suites live in tests/ui/*.test.ts and are
+# NOT part of the default backend fast gate (zero Chromium launches there). `--ui-only` runs just the
+# UI tier and `--include-ui` runs both; UI suites never share a process (always isolated) and at most
+# KOVO_UI_TEST_JOBS (default 4, also capped by --jobs) run concurrently so Chromium never stampedes.
+# UI_TIER_PINNED lists top-level real-Chromium suites that belong to the UI tier but cannot be git mv'd
+# yet. Backend suites run with PLAYWRIGHT_BROWSERS_PATH pointed at a missing sentinel, so any backend
+# Chromium launch fails loudly (CI fast-tests installs no browser); KOVO_FAST_TEST_ALLOW_CHROMIUM=1
+# opts out. tests/t2-ui-tier-split.test.ts guards that no top-level suite imports Playwright again.
+#
 # Scheduling: CPU/memory-aware default concurrency (4..24 from os.availableParallelism());
 # longest-expected-first (LPT) ordering from per-file timing history; shared NODE_COMPILE_CACHE for
 # child processes; `--json` reports per-file `files[].ms` and `files[].mode`.
@@ -30,6 +39,10 @@
 #   bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --shard 1/6
 #   bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --file tests/foo.test.ts
 #   bash scripts/run-fast-tests.sh --check-only --quarantine tests/QUARANTINE.json [--now YYYY-MM-DD]
+#   bash scripts/run-fast-tests.sh --suites-only --ui-only --quarantine tests/QUARANTINE.json   # tests/ui only
+#   bash scripts/run-fast-tests.sh --suites-only --include-ui --quarantine tests/QUARANTINE.json
+#   KOVO_UI_TEST_JOBS=2 ...                 # max concurrent tests/ui Chromium suites (default 4)
+#   KOVO_FAST_TEST_ALLOW_CHROMIUM=1 ...     # let backend suites find the host Playwright Chromium
 #   KOVO_FAST_TEST_JOBS=12 bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json
 #   KOVO_FAST_TEST_COMPILE_CACHE=0 ...      # disable the shared V8/TS compile cache
 #   KOVO_FAST_TEST_TIMINGS=0 ...            # ignore/skip updating host timing history (seed only)
@@ -57,6 +70,7 @@ BACKLOG_PATH=""
 PREV_QUARANTINE_PATH=""
 FORBID_KERNEL_VERDICTS=0
 ONLY_FILES=()
+UI_MODE="exclude"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -76,7 +90,9 @@ while [[ $# -gt 0 ]]; do
     --json) JSON_OUT=1; shift;;
     --update-timings-seed) UPDATE_TIMINGS_SEED=1; shift;;
     --skip-git-cap-check) SKIP_GIT_CAP_CHECK=1; shift;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0;;
+    --ui-only) UI_MODE="only"; shift;;
+    --include-ui) UI_MODE="include"; shift;;
+    -h|--help) sed -n '2,/^set -uo pipefail$/{/^set -uo pipefail$/!p}' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -163,22 +179,31 @@ EXCLUDE_SPECS=(
   "docker-live|tests/v5-m4-sast-templates-patch.test.ts|Docker-gated kovo-worker:v4 SAST template tests"
   "docker-live|tests/v6-verify.test.ts|Docker-gated kovo-worker:v4 verification tests"
 
-  # playwright-e2e: Real Playwright Chromium browser E2E suites
-  "playwright-e2e|tests/e2e-ui-journeys.test.ts|launches real Playwright Chromium browser UI journeys (~27s)"
-  "playwright-e2e|tests/e2e-findings-ux.test.ts|launches real Playwright Chromium Findings UX proof cards & fix-prompt footer assertions (~25s)"
-  "playwright-e2e|tests/ui-bucket-b1-state-settings.test.ts|launches real Playwright Chromium Desktop Bucket B PR B1 StatePanel/Settings assertions (~45s)"
-  "playwright-e2e|tests/ui-bucket-b2-telemetry-workers.test.ts|launches real Playwright Chromium Desktop Bucket B PR B2 Telemetry/Hero/Workers assertions (~55s)"
-  "playwright-e2e|tests/ui-bucket-b3-findings-proof.test.ts|launches real Playwright Chromium Desktop Bucket B PR B3 Findings/Proof/Exchanges assertions (~60s)"
-  "playwright-e2e|tests/ui-polish-foundation.test.ts|launches real Playwright Chromium Foundation/Settings Bucket A geometry/motion assertions (~55s)"
-  "playwright-e2e|tests/ui-polish-projects.test.ts|launches real Playwright Chromium Projects/Modals Bucket A geometry/motion assertions (~25s)"
-  "playwright-e2e|tests/ui-polish-run-workbench.test.ts|launches real Playwright Chromium Run Workbench Bucket A geometry/motion assertions (~80s)"
-  "playwright-e2e|tests/ui-wave2a-palette-rail-micro.test.ts|launches real Playwright Chromium Desktop Wave 2A Palette/Rail/Micro-interactions assertions (~45s)"
-  "playwright-e2e|tests/ui-wave2b-create-inventory.test.ts|launches real Playwright Chromium Desktop Wave 2B Guided Create & Dense Inventory assertions (~30s)"
-  "playwright-e2e|tests/ui-wave2c-resizer-graph.test.ts|launches real Playwright Chromium Desktop Wave 2C Resizer/Graph assertions (~50s)"
-  "playwright-e2e|tests/v7-realism1-spa.test.ts|launches real Playwright Chromium ScopedBrowser (>60s)"
+  # ui-broken: tests/ui suites already failing on main before the Move 2a eviction (they were excluded and
+  # never ran in CI). Kept out of --ui-only so e2e-ui stays green; fix and drop the entry to enable.
+  "ui-broken|tests/ui/ui-bucket-b1-state-settings.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
+  "ui-broken|tests/ui/ui-bucket-b2-telemetry-workers.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
+  "ui-broken|tests/ui/ui-bucket-b3-findings-proof.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
+  "ui-broken|tests/ui/ui-wave2a-palette-rail-micro.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
+  "ui-broken|tests/ui/ui-wave2b-create-inventory.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
+  "ui-broken|tests/ui/ui-wave2c-resizer-graph.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
+  "ui-broken|tests/ui/e2e-findings-ux.test.ts|pre-existing on main: 'footer: Copy fix prompt' case fails (12/13 pass); per-case quarantine needs the QUARANTINE.json lease"
 
   # batch-boundary-slow: Batch-boundary / regression-floor tier (run by scripts/regression-floor.sh)
   "batch-boundary-slow|tests/v8-seam1-golden-e2e.test.ts|50s golden multi-hop E2E suite (run in scripts/regression-floor.sh)"
+)
+
+# UI tier members that still live at top level (tier|file|reason): real-Chromium suites that run with
+# --ui-only / --include-ui (CI e2e-ui job), never in the backend fast gate. Each entry names what blocks
+# its `git mv` into tests/ui/; move it (and drop the entry) once that lease frees.
+UI_TIER_PINNED=(
+  "ui-pinned|tests/ux-consent-sticky.test.ts|Playwright UI suite; git mv blocked on path-keyed scripts/check-test-shape.ts baselines"
+  "ui-pinned|tests/ux-round0-stepper.test.ts|Playwright UI suite; git mv blocked on path-keyed scripts/check-test-shape.ts baselines"
+  "ui-pinned|tests/ux-zero-persona-warn.test.ts|Playwright UI suite; git mv blocked on path-keyed scripts/check-test-shape.ts baselines"
+  "ui-pinned|tests/universal-browser-auth.test.ts|real Chromium via src browser-session helpers; git mv blocked on check-test-shape.ts baselines"
+  "ui-pinned|tests/ux-wave-settings-auth.test.ts|real Chromium via persona-auth adapters; git mv blocked on QUARANTINE.json entry + check-test-shape.ts baselines"
+  "ui-pinned|tests/v4-m2-broker-browser-probes.test.ts|real Chromium ScopedBrowser sessions; git mv blocked on QUARANTINE.json entries"
+  "ui-pinned|tests/v9-browser-proxy-bridge.test.ts|real Chromium discovery through the scoped proxy (indirect launch via src/server)"
 )
 
 gate_fail=0
@@ -273,6 +298,11 @@ export FAST_TEST_BATCH_SIZE="${KOVO_FAST_TEST_BATCH_SIZE:-}"
 export FAST_TEST_AFFECTED_FIRST="${KOVO_AFFECTED_FIRST:-1}"
 export FAST_TEST_AFFECTED_BASE="${KOVO_AFFECTED_BASE:-main}"
 export FAST_TEST_BATCH_SEED="${KOVO_FAST_TEST_BATCH_SEED:-}"
+export FAST_TEST_UI_MODE="$UI_MODE"
+export FAST_TEST_UI_JOBS="${KOVO_UI_TEST_JOBS:-4}"
+export FAST_TEST_ALLOW_CHROMIUM="${KOVO_FAST_TEST_ALLOW_CHROMIUM:-0}"
+UI_PINNED_JOINED="$(printf '%s\n' "${UI_TIER_PINNED[@]}")"
+export UI_PINNED_JOINED
 
 node --input-type=module <<'EOF'
 import { execFile, execFileSync } from 'node:child_process'
@@ -317,6 +347,16 @@ const prevQuarantineArg = (process.env.FAST_TEST_PREV_QUARANTINE || '').trim()
 const forbidKernelVerdicts = process.env.FAST_TEST_FORBID_KERNEL_VERDICTS === '1'
 const todayStr = (process.env.FAST_TEST_NOW || '').trim() || new Date().toISOString().slice(0, 10)
 const jobs = Math.max(1, Number(process.env.FAST_TEST_JOBS) || 8)
+const uiMode = ['only', 'include'].includes(process.env.FAST_TEST_UI_MODE || '') ? process.env.FAST_TEST_UI_MODE : 'exclude'
+// Max concurrent tests/ui Chromium suites (never above the overall job count).
+const uiJobs = Math.max(1, Math.min(jobs, Number(process.env.FAST_TEST_UI_JOBS) || 4))
+// Backend suites get a missing Playwright browsers dir so a leaked Chromium launch fails loudly
+// (parity with CI fast-tests, which installs no browser). UI-tier suites keep the real browsers.
+const allowBackendChromium = process.env.FAST_TEST_ALLOW_CHROMIUM === '1'
+const NO_CHROMIUM_SENTINEL = '/nonexistent/kovo-backend-fast-gate-has-no-chromium--move-real-browser-suites-to-tests-ui'
+// UI suites drive real Chromium (20-80s per file): longer per-test and per-file ceilings.
+const UI_TEST_TIMEOUT_MS = 180_000
+const UI_FILE_TIMEOUT_MS = 600_000
 const skipGitCapCheck = process.env.FAST_TEST_SKIP_GIT_CAP === '1' || !isDefaultTestsDir
 const shardIndexRaw = (process.env.FAST_TEST_SHARD_INDEX || '').trim()
 const shardTotalRaw = (process.env.FAST_TEST_SHARD_TOTAL || '').trim()
@@ -356,6 +396,14 @@ for (const line of (process.env.EXCLUDED_JOINED || '').split(/\r?\n/)) {
   if (!trimmed) continue
   const [tier, file, ...rest] = trimmed.split('|')
   if (tier && file) excludedMap.set(file, { tier, reason: rest.join('|') })
+}
+
+const uiPinnedMap = new Map()
+for (const line of (process.env.UI_PINNED_JOINED || '').split(/\r?\n/)) {
+  const trimmed = line.trim()
+  if (!trimmed) continue
+  const [tier, file, ...rest] = trimmed.split('|')
+  if (tier && file) uiPinnedMap.set(file, { tier, reason: rest.join('|') })
 }
 
 function discoverTestFilesRecursive(dirAbs, baseAbs, out = []) {
@@ -461,11 +509,15 @@ const errors = []
 // 1. Discover all *.test.ts files recursively under tests/
 //    Fast discovery covers top-level tests/*.test.ts plus the approved nested suites
 //    tests/{sim,kernel-prop,chaos}/*.test.ts; any other nested *.test.ts must be categorized
-//    in EXCLUDE_TESTS or fails the M-35 orphan-test check.
+//    in EXCLUDE_TESTS or fails the M-35 orphan-test check. tests/ui/*.test.ts is the Playwright/Chromium
+//    UI tier: accounted for (never an orphan) but only executed with --ui-only / --include-ui.
 const FAST_DISCOVERED_RE = /^tests\/(?:(?:sim|kernel-prop|chaos)\/)?[^/]+\.test\.ts$/
+const UI_TIER_RE = /^tests\/ui\/[^/]+\.test\.ts$/
+const isUiTierFile = f => UI_TIER_RE.test(f) || uiPinnedMap.has(f)
 const allDiscovered = discoverTestFilesRecursive(testsDirAbs, testsDirAbs).sort()
-const fastCandidateFiles = allDiscovered.filter(f => FAST_DISCOVERED_RE.test(f))
-const unknownNestedFiles = allDiscovered.filter(f => !FAST_DISCOVERED_RE.test(f))
+const fastCandidateFiles = allDiscovered.filter(f => FAST_DISCOVERED_RE.test(f) && !isUiTierFile(f))
+const uiCandidateFiles = allDiscovered.filter(f => isUiTierFile(f))
+const unknownNestedFiles = allDiscovered.filter(f => !FAST_DISCOVERED_RE.test(f) && !isUiTierFile(f))
 const discoveredSet = new Set(allDiscovered)
 
 // 2. Validate QUARANTINE.json (schema v2: per-case entries + R3-06 hardened rules)
@@ -762,8 +814,16 @@ if (!onlyFilesActive) {
 
   if (isDefaultTestsDir) {
     for (const [file, meta] of excludedMap) {
-      if (!discoveredSet.has(file)) {
+      // ui-broken rows are checked by tests/t2-ui-tier-split.test.ts (fixture repos copy this script).
+      if (!discoveredSet.has(file) && meta.tier !== 'ui-broken') {
         errors.push(`Stale EXCLUDE_TESTS entry (${meta.tier}): ${file} does not exist on disk`)
+      }
+    }
+    // Missing UI_TIER_PINNED files are tolerated here (partial fixture repos copy this script);
+    // tests/t2-ui-tier-split.test.ts fails on stale pins in the real repo.
+    for (const file of uiPinnedMap.keys()) {
+      if (excludedMap.has(file)) {
+        errors.push(`UI_TIER_PINNED entry ${file} is also categorized in EXCLUDE_TESTS; keep exactly one`)
       }
     }
   }
@@ -779,12 +839,21 @@ if (!onlyFilesActive) {
 }
 
 // ALWAYS execute all non-excluded fast files, INCLUDING those with per-case quarantine entries!
-const runFiles = fastCandidateFiles.filter(f => !excludedMap.has(f))
+// The UI tier selects which of the backend fast set / tests/ui set this invocation runs.
+const backendRunFiles = fastCandidateFiles.filter(f => !excludedMap.has(f))
+const uiRunFiles = uiCandidateFiles.filter(f => !excludedMap.has(f))
+const runFiles = uiMode === 'only'
+  ? uiRunFiles
+  : uiMode === 'include'
+    ? [...backendRunFiles, ...uiRunFiles].sort()
+    : backendRunFiles
+const skippedByTier = uiMode === 'only' ? backendRunFiles : uiMode === 'include' ? [] : uiRunFiles
 const skippedByExclude = allDiscovered.filter(f => excludedMap.has(f))
 const quarantinedFileCount = quarantinedByFile.size
 
-// Accounting invariant: every discovered test file is either executed or excluded.
-const accounted = runFiles.length + skippedByExclude.length
+// Accounting invariant: every discovered test file is either executed, excluded, or in the tier
+// (backend fast vs tests/ui) this invocation did not select.
+const accounted = runFiles.length + skippedByExclude.length + skippedByTier.length
 if (!onlyFilesActive && accounted !== allDiscovered.length && orphanFiles.length === 0) {
   errors.push(`Test accounting mismatch: ${accounted} accounted != ${allDiscovered.length} discovered`)
 }
@@ -796,6 +865,8 @@ if (errors.length > 0) {
       checkOnly,
       discovered: allDiscovered.length,
       fast: runFiles.length,
+      uiMode,
+      ui: uiRunFiles.length,
       excluded: skippedByExclude.length,
       quarantined: totalQuarantinedCases,
       quarantinedCases: totalQuarantinedCases,
@@ -846,6 +917,8 @@ if (checkOnly) {
         : {}),
       discovered: allDiscovered.length,
       fast: runFiles.length,
+      uiMode,
+      ui: uiRunFiles.length,
       ...(shardActive
         ? {
             shard: `${shardIndex}/${shardTotal}`,
@@ -874,8 +947,11 @@ if (checkOnly) {
       : ''
     const shardNote = shardActive ? `, shard ${shardIndex}/${shardTotal}: ${selectedRunFiles.length} files` : ''
     const scopeNote = onlyFilesActive ? `, scoped: ${selectedRunFiles.length}/${onlyFiles.length} files` : ''
+    const uiNote = uiMode === 'exclude'
+      ? `, ${uiRunFiles.length} tests/ui not selected`
+      : uiMode === 'include' ? ` incl. ${uiRunFiles.length} tests/ui` : `, ${backendRunFiles.length} backend not selected`
     console.log(
-      `Fast-test inventory PASS: ${allDiscovered.length} discovered (${runFiles.length} fast, ${skippedByExclude.length} excluded${qNote}${shardNote}${scopeNote}, 0 orphans)`,
+      `Fast-test inventory PASS: ${allDiscovered.length} discovered (${runFiles.length} ${uiMode === 'only' ? 'ui' : 'fast'}${uiNote}, ${skippedByExclude.length} excluded${qNote}${shardNote}${scopeNote}, 0 orphans)`,
     )
   }
   process.exit(0)
@@ -956,6 +1032,10 @@ const learnedIsolate = batchIsolatePath && batchSize > 0 ? readBatchIsolateFile(
 const testFileAbs = file => (isDefaultTestsDir ? join(repoRoot, file) : join(testsDirAbs, file.replace(/^tests\//, '')))
 const classByFile = new Map()
 for (const f of orderedRunFiles) {
+  if (isUiTierFile(f)) {
+    classByFile.set(f, { mode: 'isolated', reason: 'ui-tier', envProfile: '' })
+    continue
+  }
   if (batchSize === 0) {
     classByFile.set(f, { mode: 'isolated', reason: 'batching-disabled', envProfile: '' })
     continue
@@ -1043,7 +1123,10 @@ const qBanner = quarantinePath
   ? `, ${totalQuarantinedCases}/${maxQuarantinedCases} quarantined cases in ${quarantinedFileCount} files`
   : ''
 const shardBanner = shardActive ? `shard ${shardIndex}/${shardTotal}: ${selectedRunFiles.length}/` : ''
-const effectiveJobs = orderedRunFiles.length > 0 ? Math.min(jobs, orderedRunFiles.length) : 1
+const effectiveJobs = orderedRunFiles.length > 0
+  ? Math.min(uiMode === 'only' ? uiJobs : jobs, orderedRunFiles.length)
+  : 1
+const uiSelectedCount = orderedRunFiles.filter(f => isUiTierFile(f)).length
 if (!jsonOut) {
   if (onlyFilesActive) {
     const exclNote = skippedSelectedExcluded.length > 0
@@ -1054,7 +1137,10 @@ if (!jsonOut) {
     )
   } else {
     console.log(
-      `Discovered ${allDiscovered.length} test files (${shardBanner}${runFiles.length} fast zero-LLM, ${skippedByExclude.length} excluded${qBanner}, 0 orphans; concurrency=${jobs})`,
+      `Discovered ${allDiscovered.length} test files (${shardBanner}${runFiles.length} ${uiMode === 'only' ? 'tests/ui Playwright' : 'fast zero-LLM'}` +
+        `${uiMode === 'include' ? ` incl. ${uiRunFiles.length} tests/ui` : ''}, ${skippedByExclude.length} excluded, ` +
+        `${skippedByTier.length} ${uiMode === 'only' ? 'backend' : 'tests/ui'} not selected${qBanner}, 0 orphans; ` +
+        `concurrency=${effectiveJobs}${uiSelectedCount > 0 ? `, ui<=${uiJobs}` : ''})`,
     )
   }
   if (batchCount > 0 || affectedFiles.length > 0) {
@@ -1315,12 +1401,15 @@ function runOneRaw(file) {
   const absFile = isDefaultTestsDir ? file : join(testsDirAbs, file.replace(/^tests\//, ''))
   const sandboxDir = createRunSandboxDir(preferredTmpRoot, 'kf-')
   const tapPath = join(sandboxDir, 'r.tap')
-  const env = buildHermeticTestEnv(
-    sandboxDir,
-    compileCacheDir ? { extraEnv: { NODE_COMPILE_CACHE: compileCacheDir } } : {},
-  )
+  const uiFile = isUiTierFile(file)
+  const extraEnv = {}
+  if (compileCacheDir) extraEnv.NODE_COMPILE_CACHE = compileCacheDir
+  if (!uiFile && !allowBackendChromium) extraEnv.PLAYWRIGHT_BROWSERS_PATH = NO_CHROMIUM_SENTINEL
+  // A runner nested inside a backend suite inherits the sentinel; UI suites must still find Chromium.
+  if (uiFile && process.env.PLAYWRIGHT_BROWSERS_PATH === NO_CHROMIUM_SENTINEL) extraEnv.PLAYWRIGHT_BROWSERS_PATH = undefined
+  const env = buildHermeticTestEnv(sandboxDir, { extraEnv })
   const args = buildHermeticNodeTestArgs(absFile, [
-    '--test-timeout=25000',
+    `--test-timeout=${uiFile ? UI_TEST_TIMEOUT_MS : 25000}`,
     '--test-force-exit',
     `--test-reporter-destination=${tapPath}`,
   ])
@@ -1329,7 +1418,7 @@ function runOneRaw(file) {
     execFile(
       process.execPath,
       args,
-      { env, timeout: 55_000, maxBuffer: 8 * 1024 * 1024 },
+      { env, timeout: uiFile ? UI_FILE_TIMEOUT_MS : 55_000, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const ms = Date.now() - t0
         const tapText = existsSync(tapPath) ? readFileSync(tapPath, 'utf8') : ''
@@ -1369,6 +1458,7 @@ function runBatchRaw(files, expectedTotalMs, envProfile = '') {
   // set/restore writes in any member file are no-ops for its siblings.
   const extraEnv = { ...batchMod.batchEnvForProfile(envProfile) }
   if (compileCacheDir) extraEnv.NODE_COMPILE_CACHE = compileCacheDir
+  if (!allowBackendChromium) extraEnv.PLAYWRIGHT_BROWSERS_PATH = NO_CHROMIUM_SENTINEL
   const env = buildHermeticTestEnv(sandboxDir, { extraEnv })
   const absFiles = files.map(f => resolve(testFileAbs(f)))
   const args = [
@@ -1453,6 +1543,13 @@ async function runBatch(unit) {
 const queue = [...plannedUnits]
 const batchFallbacks = []
 let inflight = 0
+// tests/ui Chromium suites in flight; capped at uiJobs so --include-ui never stampedes Chromium.
+let uiInflight = 0
+const isUiUnit = unit => unit.files.some(f => isUiTierFile(f))
+function takeUnit() {
+  const idx = uiInflight < uiJobs ? 0 : queue.findIndex(u => !isUiUnit(u))
+  return idx === -1 || idx >= queue.length ? undefined : queue.splice(idx, 1)[0]
+}
 const idleWaiters = []
 const wakeIdle = () => {
   while (idleWaiters.length > 0) idleWaiters.shift()()
@@ -1463,13 +1560,15 @@ function noteAffectedFailure(r) {
 }
 async function worker() {
   for (;;) {
-    const unit = queue.shift()
+    const unit = takeUnit()
     if (!unit) {
       if (inflight === 0) return
       await new Promise(res => idleWaiters.push(res))
       continue
     }
+    const uiUnit = isUiUnit(unit)
     inflight += 1
+    if (uiUnit) uiInflight += 1
     try {
       if (unit.kind === 'batch') {
         const out = await runBatch(unit)
@@ -1495,6 +1594,7 @@ async function worker() {
       }
     } finally {
       inflight -= 1
+      if (uiUnit) uiInflight -= 1
       wakeIdle()
     }
   }
@@ -1644,6 +1744,8 @@ if (jsonOut) {
     wallSec,
     discovered: allDiscovered.length,
     fast: results.length,
+    uiMode,
+    ui: results.filter(r => isUiTierFile(r.file)).length,
     passedFiles: passedFiles.length,
     failedFiles: failedFiles.map(r => ({
       file: r.file,

@@ -28,7 +28,7 @@ import { CanaryBroker, scanSecondOrderMarkers, type SecondOrderStore } from './b
 import { hasCuratedAdvisory, queryCves } from './cve-broker.ts'
 import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/custody/derived.ts'
 import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
-import { disposeRunScope, getOrCreateRunScope, settleOrReport, settleOrReportAsync, type RunScopeDisposeResult } from './run-disposers.ts'
+import { deferRunCleanup, disposeRunScope, settleOrReport, settleOrReportAsync, type RunScopeDisposeResult } from './run-disposers.ts'
 import { recordRunCompletedTelemetry } from './orchestration/telemetry/telemetry-hooks.ts'
 import { clearRunLivenessState, emitRunLivenessViolations } from './lifecycle.ts'
 import { RunWallClockBudgets, settleTerminalBoardMembers, type ExecutionWallClockOptions } from './orchestration/run-wallclock-helper.ts'
@@ -60,10 +60,8 @@ import { joinScanStartRepoSync, prefetchScanStartRepoSync } from './orchestratio
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
 import { assertV9ModelConfigured, closeUnsettledV9Run, runV9Cutover } from './orchestration/v9-cutover-helper.ts'
-import {
-  privateModelProfiles,
-  type ResolvedModelProfile,
-} from './runtime/llm/model-settings.ts'
+import { openV9RunWorldState, releaseV9RunWorldState } from './v9/run-world-state.ts'
+import { privateModelProfiles, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
 import { drainPendingOob, scheduleFinalReport, type OobDrainOptions, type OobDrainResult } from './orchestration/assignments/oob-drain.ts'
 import { generateAndReviewPatch } from './remediation/patch-workflow.ts'
 import { PersonaAuthManager, type PersonaSessionClone } from './boundary/auth/persona-auth.ts'
@@ -628,7 +626,7 @@ export class Execution {
     this.budgetTracker.deleteRun(runId)
     this.board.cleanupRun(runId)
     this.broker.disposeRun(runId)
-    void releaseScopedBrowserForRun(this.browser, runId) // per-run contexts only; the shared pool stays warm
+    deferRunCleanup(runId, 'scoped-browser:release', () => releaseScopedBrowserForRun(this.browser, runId)) // fx-4: awaited in the LIFO scope drain below (no-op if adopted at actor start); per-run contexts only, the shared pool stays warm
     resetRunCustodyBudgets(runId)
     clearRunLivenessState(this.livenessEmittedByRun, runId)
     this.wallClock.dispose(runId)
@@ -704,7 +702,7 @@ export class Execution {
       ? existingCtx
       : this.runtime.createRunContext(runId, { tenantId })
     const actor = new RunActor({ context, initialState })
-    getOrCreateRunScope(runId, actor.signal) // fx-2: actor abort (stop/cancel) aborts the run scope's signal; 'run-state:cleanup' disposes it LIFO
+    deferRunCleanup(runId, 'scoped-browser:release', () => releaseScopedBrowserForRun(this.browser, runId), { parentSignal: actor.signal }) // fx-2/fx-4: actor abort aborts the run scope's signal; ScopedBrowser contexts sit at the base of its LIFO stack
     actor.registerResource('staging:teardown', () => teardownRunStaging({
       runId,
       storage: this.storage,
@@ -1710,7 +1708,7 @@ export class Execution {
       }
     })()
     const resolvedReceiptMode = (() => {
-      try { return proofReceiptMode() } catch { return (process.env.KOVO_PROOF_RECEIPT ?? 'strict').trim().toLowerCase() || 'strict' }
+      try { return proofReceiptMode(process.env) } catch { return (process.env.KOVO_PROOF_RECEIPT ?? 'strict').trim().toLowerCase() || 'strict' }
     })()
     const siblings = /^(?:1|true|on|yes)$/i.test((process.env.KOVO_RECON_SIBLINGS ?? '').trim())
     const effectiveMaxDurationMs = this.runMaxDurationMs(run)
@@ -1842,6 +1840,7 @@ export class Execution {
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
+      const worldState = useV9 ? openV9RunWorldState(run.id) : null // run's WireTemplateCatalog registered BEFORE Phase-0 (prepareRunForV9) and adopted by the v9 seam; released on every exit path below
       try { if (useV9) assertV9ModelConfigured(this.storage, run, profiles); await joinScanStartRepoSync(this.storage, run, signal) // fail fast without a model; REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery (joins the auth-overlapped prefetch); prepareRunForV9 maps black-box surfaces (Phase-0) before v9 bootstraps routes
         await (useV9 ? runV9Cutover({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, await this.reconPlanner.prepareRunForV9(run, task), { approvedHosts: () => this.approvedOriginsSet(run).size, mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length, explicitOverride: this.workerConcurrencyOverride }) : this.reconPlanner.runThreatModel(run, task))
       } catch (error) {
@@ -1855,6 +1854,7 @@ export class Execution {
         })
       } finally {
         this.threatModeling.delete(run.id)
+        if (worldState) releaseV9RunWorldState(run.id, worldState)
         if (useV9) closeUnsettledV9Run(this.storage, run.id, controller.signal.aborted || signal.aborted)
         this.scheduleWake()
       }

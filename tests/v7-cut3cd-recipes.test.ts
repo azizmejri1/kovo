@@ -68,14 +68,29 @@ describe('cut3cd: redirect recipe', () => {
   }
 
   test('confirms an off-origin Location that no control reaches', async () => {
+    // The vulnerable app reflects `next` into Location verbatim; the recipe substitutes its host-minted
+    // redirect canary for `{{redirectHost}}` so the off-origin destination is bound to the probe.
+    const seenNext: string[] = []
     const execution = await runCut3Recipe(
+      cut3FloorRecipe('redirect', { ...args, controlPathAndQuery: '/login?next=/dashboard', probePathAndQuery: '/login?next=https://{{redirectHost}}/x' }),
+      depsFor(spec => {
+        const next = new URL(spec.pathAndQuery, origin).searchParams.get('next') ?? '/'
+        seenNext.push(next)
+        return { status: 302, location: next }
+      }),
+    )
+    assert.equal(execution.result.confirmed, true, execution.result.verification.reason)
+    assert.equal(execution.result.verification.rule, 'redirect')
+    assert.ok(seenNext.some(next => /^https:\/\/[^/]+\/x$/.test(next) && !next.includes('{{')), `probe must carry the minted canary host (${seenNext.join(', ')})`)
+
+    // A fixed attacker host that is not the host-minted canary does not confirm.
+    const unbound = await runCut3Recipe(
       cut3FloorRecipe('redirect', { ...args, controlPathAndQuery: '/login?next=/dashboard', probePathAndQuery: '/login?next=https://evil.example/x' }),
       depsFor(spec => spec.pathAndQuery.includes('evil.example')
         ? { status: 302, location: 'https://evil.example/x' }
         : { status: 302, location: '/dashboard' }),
     )
-    assert.equal(execution.result.confirmed, true, execution.result.verification.reason)
-    assert.equal(execution.result.verification.rule, 'redirect')
+    assert.equal(unbound.result.confirmed, false, 'an off-origin Location not bound to the host-minted canary must not confirm')
   })
 
   test('rejects a 3xx without a Location header', async () => {
@@ -281,14 +296,29 @@ describe('cut3cd: browser session seam evidence channels', () => {
   })
 
   test('cites a DOM sink trace with the canary', async () => {
-    const result = await seam([visit({ domSinkTraces: [{ sink: 'innerHTML', preview: 'x', containsCanary: true, timestamp: 1 }] })])({
+    const sinkTrace = { sink: 'innerHTML', preview: 'x', containsCanary: true, timestamp: 1 }
+    // A canary-bearing sink write alone may be inert markup: it is not execution evidence.
+    const inert = await seam([visit({ domSinkTraces: [sinkTrace] })])({
       origin,
       steps: [{ role: 'probe', action: 'navigate', pathAndQuery: '/' }],
       canaryToken: 'kovo-dom-abc123',
       actor,
     })
-    assert.equal(result?.sinkHit, true)
-    assert.deepEqual(result?.traces[0]?.sinks, ['dom_xss:innerHTML'])
+    assert.equal(inert?.sinkHit, false)
+    assert.deepEqual(inert?.traces, [])
+
+    // With the verifier-owned window execution flag, the sink trace is cited alongside the execution.
+    const executed = await seam([visit({
+      domSinkTraces: [sinkTrace],
+      canaryCheck: { token: 'kovo-dom-abc123', triggered: true, detail: 'DOM execution canary flag observed on window.' },
+    })])({
+      origin,
+      steps: [{ role: 'probe', action: 'navigate', pathAndQuery: '/' }],
+      canaryToken: 'kovo-dom-abc123',
+      actor,
+    })
+    assert.equal(executed?.sinkHit, true)
+    assert.deepEqual(executed?.traces[0]?.sinks, ['dom_xss:innerHTML', 'canary:executed'])
   })
 })
 

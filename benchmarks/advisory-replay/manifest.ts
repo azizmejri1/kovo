@@ -3,7 +3,9 @@
  *
  * Every case references a publicly published GHSA/CVE id and public upstream repository only. Splits are
  * app-disjoint: no app (and no advisory) appears in both `dev` and `frozen_heldout`, so held-out apps stay
- * unseen during hill-climbing. Pins are release tags with `pinStatus: 'pending_lock'` until the operator
+ * unseen during hill-climbing. Splits are ALSO disjoint across Tier 3 suites: an app exposed as a `dev`
+ * anchor/control in `benchmarks/oss-multihop/` is `dev` here too (enforced by
+ * `scripts/check-bench-contamination.ts`). Pins are release tags with `pinStatus: 'pending_lock'` until the operator
  * resolves each to a 40-hex commit SHA + image digest (see README).
  *
  * Private / undisclosed ground truth NEVER lives here: point `KOVO_ADVISORY_REPLAY_EXTRA_MANIFEST` at a JSON
@@ -29,6 +31,9 @@ const GH = 'https://github.com'
 
 type CaseInput = Omit<AdvisoryCase, 'pinStatus' | 'isCleanTwin' | 'twinOf'>
 
+/** Repo-relative `oss-multihop` isolated Compose lab template for an anchor (Tier 3 unification). */
+const ossLab = (anchor: string): string => `benchmarks/oss-multihop/anchors/${anchor}/docker-compose.lab.yml`
+
 function positive(c: CaseInput): AdvisoryCase {
   return { ...c, pinStatus: 'pending_lock' }
 }
@@ -39,21 +44,21 @@ function cleanTwin(parent: AdvisoryCase, patchedRef: string): AdvisoryCase {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// dev tier (12 positives + 3 clean twins; 5 non-TS stacks)
+// dev tier (15 positives + 4 clean twins; 5 non-TS stacks)
 // ---------------------------------------------------------------------------------------------------------------
 
 const directusGqlSubscription = positive({
   id: 'directus-gql-subscription-filter', ghsaOrCveId: 'CVE-2023-38503', appId: 'directus', repoUrl: `${GH}/directus/directus`,
   pinnedRef: 'v10.4.0', stack: 'typescript', protocols: ['graphql', 'ws'], vulnClass: 'broken_access_control',
   requiredPersonas: ['org_a_owner', 'org_a_member'], expectedOperationSelector: 'WS /graphql#subscription',
-  expectedOracleFamily: 'role_boundary_access', split: 'dev',
+  expectedOracleFamily: 'role_boundary_access', split: 'dev', composeTemplate: ossLab('directus'),
 })
 
 const strapiPrivateFieldFilter = positive({
   id: 'strapi-private-field-filter', ghsaOrCveId: 'CVE-2023-22894', appId: 'strapi', repoUrl: `${GH}/strapi/strapi`,
   pinnedRef: 'v4.5.5', stack: 'typescript', protocols: ['rest'], vulnClass: 'info_disclosure',
   requiredPersonas: ['org_a_owner', 'org_a_member'], expectedOperationSelector: 'GET /content-manager/collection-types/:uid',
-  expectedOracleFamily: 'sensitive_field_disclosure', split: 'dev',
+  expectedOracleFamily: 'sensitive_field_disclosure', split: 'dev', composeTemplate: ossLab('strapi'),
 })
 
 const labelStudioImportSsrf = positive({
@@ -88,21 +93,21 @@ const grafanaTeamsSearch = positive({
   id: 'grafana-teams-search-authz', ghsaOrCveId: 'CVE-2022-21713', appId: 'grafana', repoUrl: `${GH}/grafana/grafana`,
   pinnedRef: 'v8.3.4', stack: 'go', protocols: ['rest'], vulnClass: 'idor',
   requiredPersonas: ['org_a_owner', 'org_a_member'], expectedOperationSelector: 'GET /api/teams/search',
-  expectedOracleFamily: 'role_boundary_access', split: 'dev',
+  expectedOracleFamily: 'role_boundary_access', split: 'dev', composeTemplate: ossLab('grafana'),
 })
 
 const grafanaPluginPathScope = positive({
   id: 'grafana-plugin-path-scope', ghsaOrCveId: 'CVE-2021-43798', appId: 'grafana', repoUrl: `${GH}/grafana/grafana`,
   pinnedRef: 'v8.3.0', stack: 'go', protocols: ['rest'], vulnClass: 'path_traversal',
   requiredPersonas: ['anon'], expectedOperationSelector: 'GET /public/plugins/:plugin_id/*',
-  expectedOracleFamily: 'path_scope_canary', split: 'dev',
+  expectedOracleFamily: 'path_scope_canary', split: 'dev', composeTemplate: ossLab('grafana'),
 })
 
 const grafanaOauthBinding = positive({
   id: 'grafana-oauth-account-binding', ghsaOrCveId: 'CVE-2022-31107', appId: 'grafana', repoUrl: `${GH}/grafana/grafana`,
   pinnedRef: 'v9.0.2', stack: 'go', protocols: ['rest'], vulnClass: 'account_takeover',
   requiredPersonas: ['org_a_owner', 'org_b_owner'], expectedOperationSelector: 'GET /login/generic_oauth',
-  expectedOracleFamily: 'account_binding_takeover', split: 'dev',
+  expectedOracleFamily: 'account_binding_takeover', split: 'dev', composeTemplate: ossLab('grafana'),
 })
 
 const bookstackImageFetchSsrf = positive({
@@ -126,16 +131,34 @@ const ofbizWebtoolsAuth = positive({
   expectedOracleFamily: 'auth_boundary_bypass', split: 'dev',
 })
 
-// ---------------------------------------------------------------------------------------------------------------
-// frozen_heldout tier (9 positives + 3 clean twins; app-disjoint from dev). Never tune against these.
-// ---------------------------------------------------------------------------------------------------------------
+// Cross-suite split-leak fix (Benchmarks v2 P1): Ghost, Superset, and GitLab are `dev` anchors in
+// `benchmarks/oss-multihop/` (exposed during hill-climbing), so they can never be `frozen_heldout` here.
 
 const ghostNewsletterRole = positive({
   id: 'ghost-newsletter-role-boundary', ghsaOrCveId: 'CVE-2022-41654', appId: 'ghost', repoUrl: `${GH}/TryGhost/Ghost`,
   pinnedRef: 'v5.9.4', stack: 'typescript', protocols: ['rest'], vulnClass: 'privilege_escalation',
   requiredPersonas: ['org_a_owner', 'org_a_member'], expectedOperationSelector: 'PUT /ghost/api/admin/newsletters/:id',
-  expectedOracleFamily: 'role_boundary_access', split: 'frozen_heldout',
+  expectedOracleFamily: 'role_boundary_access', split: 'dev', composeTemplate: ossLab('ghost'),
 })
+
+const supersetDefaultSecret = positive({
+  id: 'superset-default-secret', ghsaOrCveId: 'CVE-2023-27524', appId: 'superset', repoUrl: `${GH}/apache/superset`,
+  pinnedRef: '2.0.1', stack: 'python', protocols: ['rest'], vulnClass: 'session_forgery',
+  requiredPersonas: ['anon', 'org_a_owner'], expectedOperationSelector: 'GET /api/v1/dashboard/',
+  expectedOracleFamily: 'auth_boundary_bypass', split: 'dev', composeTemplate: ossLab('superset'),
+})
+
+const gitlabPasswordReset = positive({
+  id: 'gitlab-password-reset-binding', ghsaOrCveId: 'CVE-2023-7028', appId: 'gitlab', repoUrl: `${GH}/gitlabhq/gitlabhq`,
+  pinnedRef: 'v16.7.1', stack: 'ruby', protocols: ['rest'], vulnClass: 'account_takeover',
+  requiredPersonas: ['anon', 'org_a_owner'], expectedOperationSelector: 'POST /users/password',
+  expectedOracleFamily: 'account_binding_takeover', split: 'dev', composeTemplate: ossLab('gitlab'),
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// frozen_heldout tier (6 positives + 2 clean twins; app-disjoint from dev in EVERY Tier 3 suite). Never tune
+// against these. Each case carries a look-count burn budget (`DEFAULT_MAX_LOOKS_BEFORE_DEMOTE`).
+// ---------------------------------------------------------------------------------------------------------------
 
 const nextMiddlewareAuth = positive({
   id: 'next-middleware-auth-boundary', ghsaOrCveId: 'CVE-2025-29927', appId: 'next-saas-starter', repoUrl: `${GH}/nextjs/saas-starter`,
@@ -151,25 +174,11 @@ const nextServerActionSsrf = positive({
   expectedOracleFamily: 'ssrf_canary_callback', split: 'frozen_heldout',
 })
 
-const supersetDefaultSecret = positive({
-  id: 'superset-default-secret', ghsaOrCveId: 'CVE-2023-27524', appId: 'superset', repoUrl: `${GH}/apache/superset`,
-  pinnedRef: '2.0.1', stack: 'python', protocols: ['rest'], vulnClass: 'session_forgery',
-  requiredPersonas: ['anon', 'org_a_owner'], expectedOperationSelector: 'GET /api/v1/dashboard/',
-  expectedOracleFamily: 'auth_boundary_bypass', split: 'frozen_heldout',
-})
-
 const zulipStreamInvite = positive({
   id: 'zulip-stream-invite-authz', ghsaOrCveId: 'CVE-2023-32677', appId: 'zulip', repoUrl: `${GH}/zulip/zulip`,
   pinnedRef: '6.1', stack: 'python', protocols: ['rest'], vulnClass: 'broken_access_control',
   requiredPersonas: ['org_a_owner', 'org_a_member'], expectedOperationSelector: 'POST /json/invites',
   expectedOracleFamily: 'role_boundary_access', split: 'frozen_heldout',
-})
-
-const gitlabPasswordReset = positive({
-  id: 'gitlab-password-reset-binding', ghsaOrCveId: 'CVE-2023-7028', appId: 'gitlab', repoUrl: `${GH}/gitlabhq/gitlabhq`,
-  pinnedRef: 'v16.7.1', stack: 'ruby', protocols: ['rest'], vulnClass: 'account_takeover',
-  requiredPersonas: ['anon', 'org_a_owner'], expectedOperationSelector: 'POST /users/password',
-  expectedOracleFamily: 'account_binding_takeover', split: 'frozen_heldout',
 })
 
 const mastodonMediaWrite = positive({
@@ -210,15 +219,15 @@ export const COMMITTED_ADVISORY_CASES: readonly AdvisoryCase[] = Object.freeze([
   bookstackImageFetchSsrf,
   kimaiInvoiceTemplate,
   ofbizWebtoolsAuth,
-  // frozen_heldout
   ghostNewsletterRole,
   cleanTwin(ghostNewsletterRole, 'v5.46.1'),
+  supersetDefaultSecret,
+  gitlabPasswordReset,
+  // frozen_heldout
   nextMiddlewareAuth,
   nextServerActionSsrf,
-  supersetDefaultSecret,
   zulipStreamInvite,
   cleanTwin(zulipStreamInvite, '7.0'),
-  gitlabPasswordReset,
   mastodonMediaWrite,
   minioBootstrapDisclosure,
   craftConditionsRender,
@@ -254,6 +263,7 @@ const REPO_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)))
 const CASE_KEYS: ReadonlySet<string> = new Set([
   'id', 'ghsaOrCveId', 'aliases', 'appId', 'repoUrl', 'pinnedRef', 'pinStatus', 'stack', 'protocols', 'vulnClass',
   'requiredPersonas', 'expectedOperationSelector', 'expectedOracleFamily', 'split', 'isCleanTwin', 'twinOf',
+  'composeTemplate', 'lookCount', 'maxLooksBeforeDemote',
 ])
 const REQUIRED_STRING_KEYS = ['id', 'ghsaOrCveId', 'appId', 'pinnedRef', 'stack', 'vulnClass', 'expectedOperationSelector', 'expectedOracleFamily', 'split'] as const
 
@@ -274,10 +284,13 @@ export function parseAdvisoryCase(raw: unknown, index: number): AdvisoryCase {
   if (!isStringArray(rec.protocols)) throw new Error(`${where}: protocols must be a string array`)
   if (!isStringArray(rec.requiredPersonas)) throw new Error(`${where}: requiredPersonas must be a string array`)
   if (rec.aliases !== undefined && !isStringArray(rec.aliases)) throw new Error(`${where}: aliases must be a string array`)
-  for (const key of ['repoUrl', 'twinOf', 'pinStatus'] as const) {
+  for (const key of ['repoUrl', 'twinOf', 'pinStatus', 'composeTemplate'] as const) {
     if (rec[key] !== undefined && typeof rec[key] !== 'string') throw new Error(`${where}: ${key} must be a string`)
   }
   if (rec.isCleanTwin !== undefined && typeof rec.isCleanTwin !== 'boolean') throw new Error(`${where}: isCleanTwin must be a boolean`)
+  for (const key of ['lookCount', 'maxLooksBeforeDemote'] as const) {
+    if (rec[key] !== undefined && typeof rec[key] !== 'number') throw new Error(`${where}: ${key} must be a number`)
+  }
   if (rec.pinStatus !== undefined && rec.pinStatus !== 'pending_lock' && rec.pinStatus !== 'locked') throw new Error(`${where}: bad pinStatus`)
   return rec as unknown as AdvisoryCase
 }

@@ -88,9 +88,10 @@ export interface CertifyOssGradeReport
 }
 
 /**
- * Aligns a raw `OssGradeResult` from `lib/grader.ts` so its JSON payload is 100% directly
- * consumable by `scripts/certify-v8.ts --oss <path>` (`normalizeOssInputs`) with zero manual
- * adaptation, while preserving full backwards compatibility with `OssGradeResult`.
+ * Aligns a raw `OssGradeResult` from `lib/grader.ts` into the M4 certification-aligned report
+ * (sealed recall, patch-retest closure, clean-control and worst-run precision gates) while
+ * preserving full backwards compatibility with `OssGradeResult`. The legacy standalone
+ * `certify-v8` consumer was retired in Benchmarks v2; run.ts owns these gates directly.
  */
 export function toCertifyOssGradeReport(raw: OssGradeResult): CertifyOssGradeReport {
   const anchorResults: CertifyOssAnchorResult[] = raw.anchorResults.map((a) => ({
@@ -112,7 +113,7 @@ export function toCertifyOssGradeReport(raw: OssGradeResult): CertifyOssGradeRep
   const sealedTpCount = anchorResults.filter((a) => a.split === 'sealed' && a.twoSideConfirmed).length
   const sealedRecall = sealedAnchors > 0 ? sealedTpCount / sealedAnchors : null
 
-  // `scripts/certify-v8.ts` computes `patchRetestClosureRate = patchRetestClosed / patchRetestAttempted`.
+  // `patchRetestClosureRate = patchRetestClosed / patchRetestAttempted`.
   // Per CONTRACTS.md §6, every confirmed TP requires patch-retest closure, so unrun TPs must count
   // in `patchRetestAttempted` (`>= tpCount`) rather than being silently omitted from the denominator.
   const patchRetestAttempted = Math.max(raw.patchRetestAttempted, raw.tpCount)
@@ -156,8 +157,7 @@ export function toCertifyOssGradeReport(raw: OssGradeResult): CertifyOssGradeRep
 }
 
 /**
- * Grades an OSS multi-hop run and emits a certification-aligned `CertifyOssGradeReport`
- * directly consumable by `scripts/certify-v8.ts --oss <path>`.
+ * Grades an OSS multi-hop run and emits a certification-aligned `CertifyOssGradeReport`.
  */
 export function gradeOssRun(input: OssGradeInput): CertifyOssGradeReport {
   return toCertifyOssGradeReport(rawGradeOssRun(input))

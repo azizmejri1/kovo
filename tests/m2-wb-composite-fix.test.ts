@@ -239,6 +239,7 @@ test('Fix 1: dual_tenant_abac auto-hydrates actor from host transcript & persona
     signingKey: SIGNING_KEY,
     attackerPersonas: ['dual_member'],
     personaRoleLabels: { dual_member: roleLabel },
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
   })
   assert.equal(okFreeForm.confirmed, true, `Expected free-form dual_tenant_abac fallback to confirm, got: ${okFreeForm.reason}`)
 
@@ -251,6 +252,7 @@ test('Fix 1: dual_tenant_abac auto-hydrates actor from host transcript & persona
     signingKey: SIGNING_KEY,
     attackerPersonas: ['dual_member'],
     personaRoleLabels: { dual_member: roleLabel },
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
   })
   assert.equal(failExplicit.confirmed, false, 'explicit oracleFamily without mode must still fail closed')
   assert.equal(failExplicit.failedStage, 'terminal_impact')
@@ -304,7 +306,7 @@ test('Fix 2: composite-autodag infers chronological value_binding edges from hos
   }
 
   const resOk = verifyCompositeReceipt(receipt3Hop, { entries: [ctrl, h1, h2, h3] }, {
-    signingKey: SIGNING_KEY, attackerPersonas: ['member_a'],
+    signingKey: SIGNING_KEY, attackerPersonas: ['member_a'], autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
   })
   assert.equal(resOk.confirmed, true, `Expected digest-inferred 3-hop chain to confirm, got: ${resOk.reason}`)
   assert.equal(resOk.verifiedEdges.length, 2)
@@ -570,7 +572,7 @@ test('Fix 4: capability.seal reports bounded redacted status + topKeys without l
       postChainReadbackExchangeIds: [],
     },
     replayMode: 'fresh_clean_replay',
-  }, { entries: [wrongCtrl, h1, h2] }, { signingKey: SIGNING_KEY, attackerPersonas: ['member_a'] })
+  }, { entries: [wrongCtrl, h1, h2] }, { signingKey: SIGNING_KEY, attackerPersonas: ['member_a'], autoDagAugmenter: augmentCompositeReceiptWithAutoDag })
 
   assert.equal(ctrlMiss.confirmed, false)
   assert.match(ctrlMiss.reason, /missing_denied_control_on_terminal_route/)

@@ -26,7 +26,7 @@ import registerStorePage from '../benchmarks/realistic-bench/apps/shopflow/sites
 import { loadCorpus, runCorpus } from '../scripts/smoke-agentic.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
-const CORPUS = join(repoRoot, 'benchmarks/realism-suite/traps/fp-archetypes.json')
+const CORPUS = join(repoRoot, 'tests/fixtures/fp-traps/fp-archetypes.json')
 
 const STORE_A = '9ca676'
 const STORE_B = '6ea2e7'

@@ -41,7 +41,7 @@ import {
   verifyKernelMoveGit,
 } from './lib/kernel-move-ast.ts'
 import type { KernelMoveFilePair, KernelMoveResult } from './lib/kernel-move-ast.ts'
-import { KernelManifestError, loadKernelManifestStrict, readKernelManifestAtGitRef } from './gen-kernel-manifest.ts'
+import { KERNEL_MANIFEST_REL_PATH, KernelManifestError, loadKernelManifestStrict, readKernelManifestAtGitRef } from './gen-kernel-manifest.ts'
 import { expandPathAliases, inspectReexportShim, loadRepoMoveLedger, type PathMoveLedger } from './lib/path-aliases.ts'
 
 export type ContractChangeKind = 'tunable_constant_change' | 'gate_assert_literal_change'
@@ -188,6 +188,8 @@ const PARITY_CASE_TRAILER_ALL_RE = /^\s*Parity-case:\s*(.+)$/gim
 const KERNEL_CHANGE_TRAILER_ALL_RE = /^\s*Kernel-change:\s*(.+)$/gim
 const REVIEWED_BY_TRAILER_ALL_RE = /^\s*Reviewed-by:\s*(.+)$/gim
 const KERNEL_GATE_OVERRIDE_TRAILER_ALL_RE = /^\s*Kernel-gate-override:\s*(.+)$/gim
+
+const KERNEL_TEST_FILE_RE = /(?:\.test|\.spec)\.[^./]+$/i
 
 function normalizeRel(relPath: string): string {
   return relPath.replace(/\\/g, '/').replace(/^\.\//, '')
@@ -827,7 +829,7 @@ function evaluateSingleDiffParityGateCore(opts: SingleDiffParityGateOptions): Co
     ...new Set(
       parsedFiles
         .map(f => normalizeRel(f.file))
-        .filter(f => !/(?:\.test|\.spec)\.[^./]+$/i.test(f) && protectedKernelFiles.has(f)),
+        .filter(f => !KERNEL_TEST_FILE_RE.test(f) && protectedKernelFiles.has(f)),
     ),
   ].sort()
   const nonDeletedCorpusEntries = parsedFiles.filter(f => !f.deleted && isParityCorpusFile(f.file))
@@ -1185,6 +1187,98 @@ function evaluateSingleDiffParityGateCore(opts: SingleDiffParityGateOptions): Co
   }
 }
 
+/** Manifest committed at `ref`, or null when absent/unreadable/malformed (callers fall back fail-closed). */
+function readCommitKernelManifest(rootDir: string, ref: string): ReadonlySet<string> | null {
+  try {
+    return readKernelManifestAtGitRef(rootDir, ref)
+  } catch {
+    return null
+  }
+}
+
+/** Keep only the `diff --git` sections of a unified diff whose file satisfies `keep`. */
+function filterDiffSections(diffText: string, keep: (relPath: string) => boolean): string {
+  const out: string[] = []
+  let section: string[] | null = null
+  const flush = () => {
+    if (!section) return
+    const file = parseUnifiedDiff(section.join('\n'))[0]?.file
+    if (file && keep(normalizeRel(file))) out.push(...section)
+    section = null
+  }
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      flush()
+      section = [line]
+    } else if (section) {
+      section.push(line)
+    }
+  }
+  flush()
+  return out.join('\n')
+}
+
+/**
+ * Range-level binding for files that entered the confirmation kernel INSIDE the evaluated range
+ * (fail-closed counterpart of per-commit historical manifests). A file touched by a commit while it
+ * was outside that commit's kernel membership, but inside the range-final manifest, is re-judged
+ * once over the whole range against the final manifest: its net range diff must be covered by the
+ * parity corpus / trailers of the commits that touch it, register it in the manifest, or touch the
+ * corpus. With no such coverage the range FAILS exactly as the old final-manifest evaluation did.
+ */
+function evaluateDeferredKernelRange(opts: {
+  slices: ReadonlyArray<CommitParitySlice>
+  sliceManifests: ReadonlyArray<{ baseRef: string | null; headRef: string; head?: ReadonlySet<string>; base?: ReadonlySet<string> }>
+  finalKernelFiles: ReadonlySet<string>
+  mode: 'strict' | 'warn'
+  rootDir: string
+  corpusById: ReadonlyMap<string, ParityCorpusCaseMeta>
+  corpusByFile: ReadonlyMap<string, ParityCorpusCaseMeta>
+  corpusUsesCovers: boolean
+  requireReviewedByOnLoosening: boolean
+  moveFilePairs?: ReadonlyMap<string, KernelMoveFilePair>
+}): CommitParityEvalResult | null {
+  const deferred = new Set<string>()
+  const sliceFiles = opts.slices.map(slice => parseUnifiedDiff(slice.diffText).map(f => normalizeRel(f.file)))
+  sliceFiles.forEach((files, i) => {
+    const { head, base } = opts.sliceManifests[i]!
+    for (const f of files) {
+      if (KERNEL_TEST_FILE_RE.test(f) || !opts.finalKernelFiles.has(f)) continue
+      if (head?.has(f) || base?.has(f)) continue
+      deferred.add(f)
+    }
+  })
+  if (deferred.size === 0) return null
+
+  const isRelevant = (f: string) => deferred.has(f) || isParityCorpusFile(f) || f === KERNEL_MANIFEST_REL_PATH
+  const diffParts: string[] = []
+  const messages: string[] = []
+  opts.slices.forEach((slice, i) => {
+    if (!sliceFiles[i]!.some(isRelevant)) return
+    diffParts.push(filterDiffSections(slice.diffText, isRelevant))
+    messages.push(slice.commitMessage)
+  })
+  const first = opts.slices[0]!
+  const last = opts.slices[opts.slices.length - 1]!
+  const res = evaluateSingleDiffParityGate({
+    sha: `range(${first.sha}..${last.sha})`,
+    diffText: diffParts.join('\n'),
+    commitMessages: messages.join('\n'),
+    mode: opts.mode,
+    rootDir: opts.rootDir,
+    baseRef: opts.sliceManifests[0]!.baseRef,
+    headRef: opts.sliceManifests[opts.slices.length - 1]!.headRef,
+    corpusById: opts.corpusById,
+    corpusByFile: opts.corpusByFile,
+    corpusUsesCovers: opts.corpusUsesCovers,
+    requireReviewedByOnLoosening: opts.requireReviewedByOnLoosening,
+    moveFilePairs: opts.moveFilePairs,
+    headKernelFiles: opts.finalKernelFiles,
+  })
+  if (!res.required) return null
+  return res
+}
+
 export function evaluateParityGate(opts: {
   diffText: string
   commitMessages: string
@@ -1237,25 +1331,57 @@ export function evaluateParityGate(opts: {
           filePairs: opts.filePairs,
         }]
 
-  const commitResults = slices.map(slice =>
+  // Kernel membership a commit is judged against: the manifest in force at the commit's parent
+  // UNION the manifest it commits — never the range-final manifest, which would falsely flag an
+  // earlier commit that created/edited a file a LATER commit in the same range registers.
+  // Explicit `headKernelFiles` (callers replaying history against a pinned membership) and
+  // non-commit diffs (single range/staged/worktree slice) keep the final manifest for every slice.
+  const finalKernelFiles = opts.headKernelFiles ?? loadKernelManifestFiles(rootDir)
+  const useCommitManifests = !!(opts.commits && opts.commits.length > 0) && !opts.headKernelFiles
+  const sliceManifests = slices.map(slice => {
+    const baseRef = slice.baseRef ?? opts.baseRef ?? null
+    const headRef = slice.headRef ?? opts.headRef ?? 'HEAD'
+    // Fail closed: an unreadable/absent manifest at the commit falls back to the final manifest.
+    const head = useCommitManifests ? (readCommitKernelManifest(rootDir, headRef) ?? finalKernelFiles) : opts.headKernelFiles
+    const base = opts.baseKernelFiles ?? (useCommitManifests && baseRef ? (readKernelManifestAtGitRef(rootDir, baseRef) ?? undefined) : undefined)
+    return { baseRef, headRef, head, base }
+  })
+
+  const commitResults = slices.map((slice, i) =>
     evaluateSingleDiffParityGate({
       sha: slice.sha,
       diffText: slice.diffText,
       commitMessages: slice.commitMessage,
       mode: opts.mode,
       rootDir,
-      baseRef: slice.baseRef ?? opts.baseRef ?? null,
-      headRef: slice.headRef ?? opts.headRef ?? 'HEAD',
+      baseRef: sliceManifests[i]!.baseRef,
+      headRef: sliceManifests[i]!.headRef,
       filePairs: slice.filePairs ?? opts.filePairs,
       corpusById,
       corpusByFile,
       corpusUsesCovers,
       requireReviewedByOnLoosening,
       moveFilePairs: opts.moveFilePairs,
-      baseKernelFiles: opts.baseKernelFiles,
-      headKernelFiles: opts.headKernelFiles,
+      baseKernelFiles: sliceManifests[i]!.base,
+      headKernelFiles: sliceManifests[i]!.head,
     }),
   )
+
+  if (useCommitManifests) {
+    const rangeResult = evaluateDeferredKernelRange({
+      slices,
+      sliceManifests,
+      finalKernelFiles,
+      mode: opts.mode,
+      rootDir,
+      corpusById,
+      corpusByFile,
+      corpusUsesCovers,
+      requireReviewedByOnLoosening,
+      moveFilePairs: opts.moveFilePairs,
+    })
+    if (rangeResult) commitResults.push(rangeResult)
+  }
 
   const kernelFilesTouched = [...new Set(commitResults.flatMap(r => r.kernelFilesTouched))].sort()
   const corpusFilesTouched = [...new Set(commitResults.flatMap(r => r.corpusFilesTouched))].sort()

@@ -11,7 +11,8 @@
  *   - H-12: I7 fail-closed terminal gate rejects composite receipts with no `oracleFamily` on a
  *           bare 2xx (including `ssrf`, `business_logic`, empty-body 2xx, and 404 on a different ID).
  *   - H-32: `verify-claims.ts` rejects ReDoS regexes (`(a+)+$`, `(a|aa)+$`, >256 chars, >16 alts,
- *           backrefs, lookarounds, stacked quantifiers) in `< 5ms` and caps matched haystacks.
+ *           backrefs, lookarounds, stacked quantifiers) statically before execution (best-of-N
+ *           load-tolerant backstop) and caps matched haystacks.
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -223,7 +224,11 @@ test('C-4: hydrateV8OracleInput strips forged model operands/booleans and cannot
     replayMode: 'fresh_clean_replay',
   }, { entries: [ctrl403, primeVictim, probeNoCache] }, { attackerPersonas: ['member_alpha'], signingKey: SIGNING_KEY })
   assert.equal(forgedCacheRes.confirmed, false, 'forged cacheHitObserved / victimArtifactDigest must fail closed')
-  assert.match(forgedCacheRes.reason, /no_cache_hit_evidence/)
+  // Current contract (v8-oracle-families CachePrimedDifferentialInput): `cacheHitObserved` is deprecated
+  // and ignored; cache bleed is proven only by the host-derived victim-artifact digest + control
+  // ablation. The forged digest (hashed from the attacker's own non-victim payload) is stripped, the
+  // host recomputes the victim digest from the prime record, and the attacker probe does not match it.
+  assert.ok(forgedCacheRes.reason.includes('attacker_did_not_receive_victim_artifact'), forgedCacheRes.reason)
 
   // 3. Forged signature digests & persistedImpact: true on cryptographic_scope_replay MUST fail closed
   const fakeSigCtrl = signedEntry('gx-cs-c', makeStep({
@@ -270,7 +275,9 @@ test('C-4: hydrateV8OracleInput strips forged model operands/booleans and cannot
     replayMode: 'fresh_clean_replay',
   }, { entries: [fakeSigCtrl, fakeIssue, fakeReplay] }, { attackerPersonas: ['member_alpha'], signingKey: SIGNING_KEY })
   assert.equal(forgedCryptoRes.confirmed, false, 'forged cryptographic_scope_replay digests must fail closed')
-  assert.match(forgedCryptoRes.reason, /replayed_signature_digest_mismatch/)
+  // Current contract: model-supplied signature digests are stripped entirely; with no host-observed
+  // request signature header / crypto attestation there is no digest binding at all.
+  assert.ok(forgedCryptoRes.reason.includes('missing_signature_digest_binding'), forgedCryptoRes.reason)
 
   // 4. Forged observedOwnerTenantId on dual_tenant_abac cross_org_transfer MUST fail closed
   const dtCtrl = signedEntry('gx-dt-c', makeStep({
@@ -316,7 +323,22 @@ test('C-4: hydrateV8OracleInput strips forged model operands/booleans and cannot
     replayMode: 'fresh_clean_replay',
   }, { entries: [dtCtrl, dtXfer, dtRb] }, { attackerPersonas: ['member_alpha'], signingKey: SIGNING_KEY })
   assert.equal(forgedDtRes.confirmed, false, 'forged observedOwnerTenantId must fail closed')
-  assert.match(forgedDtRes.reason, /transfer_not_persisted_to_dest_tenant/)
+  // Current contract: dual_tenant_abac refuses any one-hop composite before oracle evaluation.
+  assert.ok(forgedDtRes.reason.includes('multi_hop_causal_chain_required'), forgedDtRes.reason)
+  // The forged owner operand itself is still overwritten by the host readback during hydration.
+  const hydratedDt = hydrateV8OracleInput('dual_tenant_abac', {
+    mode: 'cross_org_transfer',
+    actor: { actorId: 'member_alpha', rolesByTenant: { 'org-alpha': 'admin', 'org-beta': 'viewer' } },
+    sourceTenantId: 'org-beta',
+    destTenantId: 'org-alpha',
+    entityId: 'a-9',
+    observedOwnerTenantId: 'org-alpha', // forged
+    sourceControlDenied: 'gx-dt-c',
+    transferRecord: 'gx-dt-x',
+    postTransferReadback: 'gx-dt-rb',
+  }, { entriesById: new Map([dtCtrl, dtXfer, dtRb].map(e => [e.exchangeId, e])) }, 'sig')
+  assert.equal(hydratedDt.observedOwnerTenantId, 'org-beta', 'observedOwnerTenantId must come from the host readback, never the forged operand')
+  assert.equal(hydratedDt.destTenantId, 'org-beta', 'destTenantId must come from the host readback, never the forged operand')
 })
 
 test('C-4: economic_conservation NEVER bypasses stub-rejection or own-tenant strict gates', () => {
@@ -484,7 +506,11 @@ test('H-11: I6 rejects pre-seeded admin/owner personas when attackerPersonas omi
     signingKey: SIGNING_KEY,
   })
   assert.equal(smuggleRes.confirmed, false, 'control-arm capability smuggling must fail closed')
-  assert.equal(smuggleRes.failedStage, 'attacker_provenance')
+  // Current contract: control-arm exchanges are never executed hop outputs (isExecArm), so the
+  // smuggled capability cannot even bind the hop_1 -> hop_2 value_binding edge; the chain is refused
+  // at edge_binding, before attacker_provenance is reached.
+  assert.equal(smuggleRes.failedStage, 'edge_binding')
+  assert.ok(smuggleRes.reason.includes(`value_binding handle "${cap}" not matched`), smuggleRes.reason)
 })
 
 // ============================================================================
@@ -512,13 +538,26 @@ test('H-12: composite receipt without oracleFamily CANNOT confirm on a bare 2xx 
     json: { error: 'not_found' },
   }), { timestampMs: 900, entityId: 'order-own-1' })
 
-  const transcript: HostSignedTranscript = { entries: [bare200, empty204, wrong404, exact404] }
+  // Fixture: the BOLA terminal read for (b)/(c) returns a foreign tenant's record — the current kernel
+  // requires positive non-reflected foreign tenant data for cross-tenant classes, so the positive
+  // (c) case carries that evidence while still depending on the exact-entity 404 denied control.
+  const foreign200 = signedEntry('gx-foreign-200', makeStep({
+    id: 'gx-foreign-200', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: '/api/orders/order-own-1',
+    json: { id: 'order-own-1', tenantId: 'org-beta', items: [{ sku: 'book-1', qty: 1 }], total: 25 },
+  }), { timestampMs: 1100, entityId: 'order-own-1' })
+
+  const transcript: HostSignedTranscript = { entries: [bare200, empty204, wrong404, exact404, foreign200] }
+  // Fixture: the hop target mirrors the signed terminal exchange's method/path (the transcript-integrity
+  // stage now rejects any hop target that disagrees with its signed exchange), so each bare receipt
+  // reaches the terminal gate under test.
+  const exchangeById = new Map([bare200, empty204, wrong404, exact404, foreign200].map(entry => [entry.exchangeId, entry]))
   const makeBareReceipt = (vulnClass: string, exId: string, preCtrl: string[] = []): CompositeProofReceipt => ({
     chainId: `t2-h12-${vulnClass}-${exId}`,
     terminalVulnClass: vulnClass,
     hops: [{
       hopId: 'hop_1', surface: 'http',
-      target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/api/orders/order-own-1' },
+      target: { origin: ORIGIN, method: exchangeById.get(exId)!.step.method, pathAndQuery: exchangeById.get(exId)!.step.pathAndQuery! },
       exchangeIds: [exId], oobEventIds: [], browserTraceIds: [],
       claimedDelta: 'Single bare 2xx without oracleFamily or denied control',
       producedCapabilities: [], consumedCapabilities: [], entityId: 'order-own-1',
@@ -551,24 +590,25 @@ test('H-12: composite receipt without oracleFamily CANNOT confirm on a bare 2xx 
   }
 
   // (b) 404 on a DIFFERENT/nonexistent entity ID MUST NOT count as denied control!
-  const rWrong404 = verifyCompositeReceipt(makeBareReceipt('bola', 'gx-bare-200', ['gx-wrong-404']), transcript, {
+  const rWrong404 = verifyCompositeReceipt(makeBareReceipt('bola', 'gx-foreign-200', ['gx-wrong-404']), transcript, {
     attackerPersonas: ['member_alpha'], signingKey: SIGNING_KEY,
   })
   assert.equal(rWrong404.confirmed, false, '404 for nonexistent entity ID must not satisfy denied control')
   assert.equal(rWrong404.failedStage, 'terminal_impact')
+  assert.ok(rWrong404.reason.includes('Missing clean denied control') && rWrong404.reason.includes('gx-wrong-404'), rWrong404.reason)
 
   // (c) 404 on the EXACT SAME entity ID DOES satisfy denied control
-  const rExact404 = verifyCompositeReceipt(makeBareReceipt('bola', 'gx-bare-200', ['gx-exact-404']), transcript, {
+  const rExact404 = verifyCompositeReceipt(makeBareReceipt('bola', 'gx-foreign-200', ['gx-exact-404']), transcript, {
     attackerPersonas: ['member_alpha'], signingKey: SIGNING_KEY,
   })
   assert.equal(rExact404.confirmed, true, `404 on exact same entity should confirm: ${rExact404.reason}`)
 })
 
 // ============================================================================
-// H-32: verify-claims.ts ReDoS protection (< 5ms rejection & haystack cap)
+// H-32: verify-claims.ts ReDoS protection (static pre-execution rejection & haystack cap)
 // ============================================================================
 
-test('H-32: verify-claims.ts rejects catastrophic backtracking ReDoS regexes in < 5ms and caps haystack', () => {
+test('H-32: verify-claims.ts rejects catastrophic backtracking ReDoS regexes before execution and caps haystack', () => {
   const store = new TranscriptStore()
   const evilHaystack = 'a'.repeat(40) + '!'
   const hugeHaystack = 'x'.repeat(10_000) + 'NEEDLE_BEYOND_CAP'
@@ -602,15 +642,31 @@ test('H-32: verify-claims.ts rejects catastrophic backtracking ReDoS regexes in 
     'a{200}',
   ]
 
-  const maxReDoSRejectMs = process.env.CI ? 50 : 5
+  // CPU-load-resilient guard (not a wall-clock benchmark): the primary, deterministic invariant is
+  // that every pattern is rejected by the static compiler BEFORE any `.exec()` touches the evil
+  // haystack (unsafe-regex detail on both claim kinds). The wall-clock check is a best-of-N
+  // catastrophic-only backstop: rejection costs microseconds unloaded, whereas actually running
+  // `(a+)+$` against 40 `a`s + `!` backtracks ~2^40 steps (minutes), so a 100 ms cap still fails
+  // loudly if the static gate regresses, while 10-worker merge-gate contention cannot flake it.
+  const TIMING_SAMPLES = 5
+  const REDOS_REJECT_BACKSTOP_MS = 100
   for (const pattern of redosPatterns) {
-    const t0 = performance.now()
-    const headerRes = evaluateClaim(store, { kind: 'header', exchangeId: rec.exchangeId, name: 'x-evil', matches: pattern }, {})
-    const jsonRes = evaluateClaim(store, { kind: 'jsonpath', exchangeId: rec.exchangeId, path: '$.evil', matches: pattern }, {})
-    const elapsedMs = performance.now() - t0
-    assert.equal(headerRes.passed, false, `header claim must reject ReDoS pattern: ${pattern.slice(0, 32)}`)
-    assert.equal(jsonRes.passed, false, `jsonpath claim must reject ReDoS pattern: ${pattern.slice(0, 32)}`)
-    assert.ok(elapsedMs < maxReDoSRejectMs, `ReDoS pattern "${pattern.slice(0, 32)}" took ${elapsedMs.toFixed(2)}ms (expected < ${maxReDoSRejectMs}ms)`)
+    const label = pattern.slice(0, 32)
+    assert.equal(compileSafeClaimRegex(pattern).ok, false, `static compiler must reject ReDoS pattern: ${label}`)
+    let headerRes!: ReturnType<typeof evaluateClaim>
+    let jsonRes!: ReturnType<typeof evaluateClaim>
+    let elapsedMs = Number.POSITIVE_INFINITY
+    for (let i = 0; i < TIMING_SAMPLES; i += 1) {
+      const t0 = performance.now()
+      headerRes = evaluateClaim(store, { kind: 'header', exchangeId: rec.exchangeId, name: 'x-evil', matches: pattern }, {})
+      jsonRes = evaluateClaim(store, { kind: 'jsonpath', exchangeId: rec.exchangeId, path: '$.evil', matches: pattern }, {})
+      elapsedMs = Math.min(elapsedMs, performance.now() - t0)
+    }
+    assert.equal(headerRes.passed, false, `header claim must reject ReDoS pattern: ${label}`)
+    assert.equal(jsonRes.passed, false, `jsonpath claim must reject ReDoS pattern: ${label}`)
+    assert.ok(headerRes.detail.startsWith('Unsafe or invalid header regex: '), `header claim must reject ${label} statically, not by a failed match`)
+    assert.ok(jsonRes.detail.startsWith('Unsafe or invalid jsonpath regex: '), `jsonpath claim must reject ${label} statically, not by a failed match`)
+    assert.ok(elapsedMs < REDOS_REJECT_BACKSTOP_MS, `ReDoS pattern "${label}" took ${elapsedMs.toFixed(2)}ms best-of-${TIMING_SAMPLES} (backstop ${REDOS_REJECT_BACKSTOP_MS}ms)`)
   }
 
   // Haystack length cap (4096 bytes): match beyond 4096 bytes is bounded and does not scan unboundedly

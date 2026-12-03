@@ -74,6 +74,10 @@ const NO_TRANSCRIPT = 'no durable transcript was recorded'
 const PLANNER_TOOL = 'submit_whitebox_hypotheses'
 /** Hermetic Phase-0 probe timeout (`KOVO_PHASE0_REQUEST_TIMEOUT_MS`); equals the broker's 1s per-request floor. */
 const PHASE0_REQUEST_TIMEOUT_MS = 1_000
+/** Product default when `KOVO_PHASE0_REQUEST_TIMEOUT_MS` is unset (`resolvePhase0RequestTimeoutMs`). */
+const PHASE0_DEFAULT_REQUEST_TIMEOUT_MS = 8_000
+/** Max tarpit hold: 5x the configured timeout (CPU-contention jitter), still 3s below the 8s default it must never reach. */
+const TARPIT_TEARDOWN_CEILING_MS = 5_000
 const AUTONOMOUS_GOAL = [...DEFAULT_SCAN_MODE_GOAL_TITLES].find(([, title]) => title === 'Autonomous Scan')?.[0] ?? ''
 
 function applyEnv(vars: Readonly<Record<string, string | undefined>>): () => void {
@@ -621,7 +625,10 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   const holds = phase0Tarpit.map(c => (c.closeAt ?? Number.POSITIVE_INFINITY) - c.openAt)
   t.diagnostic(`tarpit phase0 connections=${phase0Tarpit.length} hold(ms)=${holds.join(',')}`)
   assert.ok(phase0Tarpit.length >= 1 && phase0Tarpit.length <= 6, `Phase-0 dead-host detection must stop dialing the tarpit quickly, got ${phase0Tarpit.length} connection(s)`)
-  for (const hold of holds) assert.ok(hold <= PHASE0_REQUEST_TIMEOUT_MS + 1_000, `tarpit connection must be torn down at ~${PHASE0_REQUEST_TIMEOUT_MS}ms, held ${hold}ms`)
+  // The teardown ceiling separates "client timeout fired" from "waited out the 8s default" with jitter headroom: under
+  // 24-way CPU contention timer + socket-close latency stretched a 1s teardown to ~2.15s, while a regression that drops
+  // the configured timeout holds each connection >= PHASE0_DEFAULT_REQUEST_TIMEOUT_MS (or until the tarpit is closed).
+  for (const hold of holds) assert.ok(hold < TARPIT_TEARDOWN_CEILING_MS, `tarpit connection must be torn down by the ${PHASE0_REQUEST_TIMEOUT_MS}ms Phase-0 timeout (< ${TARPIT_TEARDOWN_CEILING_MS}ms, well under the ${PHASE0_DEFAULT_REQUEST_TIMEOUT_MS}ms default), held ${hold}ms`)
   assert.ok(Math.max(...holds) >= PHASE0_REQUEST_TIMEOUT_MS * 0.75, `the Phase-0 request timeout (not an instant reset) ends tarpit probes: ${holds.join(',')}`)
 
   // Edge-401 wall host: Phase-0 fingerprints the uniform edge-protection wall after 3 distinct anonymous paths, quarantines

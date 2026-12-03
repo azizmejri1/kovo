@@ -29,7 +29,7 @@ TARGET_DEFAULT_REF="v2.22.0"
 TARGET_PORT="3000"
 TARGET_APP_SERVICE="documenso"
 TARGET_TENANCY_MODEL="personal organisation + team per user (Org A / Org B)"
-TARGET_SEED_STRATEGY="app signup (/api/auth/email-password/signup, same-origin Origin header) + Mailpit verify-email + csrf/authorize sign-in; private folder via tRPC"
+TARGET_SEED_STRATEGY="app signup (/api/auth/email-password/signup, same-origin Origin header) + Mailpit verify-email + csrf/authorize sign-in; private folder via tRPC; org_a_member via tRPC organisation invite (MEMBER) + accept"
 TARGET_IMAGE="documenso/documenso"
 TARGET_MAILPIT_IMAGE="axllent/mailpit:v1.34.1"
 TARGET_MAILPIT_API_PORT="18025"
@@ -131,19 +131,29 @@ _ds_post_json() {
     --data-binary @- "$@" "$OSS_TARGET_ORIGIN$path"
 }
 
-# _ds_verify_email <email>: redeem the signup verification token from the VM-local Mailpit inbox.
-_ds_verify_email() {
-  local email="$1" id="" token="" i
+# _ds_mail_token <email> <link-path>: token of the newest `/<link-path>/<token>` link in <email>'s VM-local Mailpit
+# inbox. Scans the newest few messages so an earlier mail (e.g. an organisation invite) never shadows the one
+# wanted (e.g. verify-email). Prints the token only (stdout; the caller captures it, never logs it).
+_ds_mail_token() {
+  local email="$1" link="$2" ids id token="" i
   for i in $(seq 1 30); do
-    id="$(curl -s --max-time 10 "http://127.0.0.1:${TARGET_MAILPIT_API_PORT}/api/v1/search?query=to:${email}" \
-      | jq -r '.messages[0].ID // empty' 2>/dev/null || true)"
-    [[ -n "$id" ]] && break
+    ids="$(curl -s --max-time 10 "http://127.0.0.1:${TARGET_MAILPIT_API_PORT}/api/v1/search?query=to:${email}" \
+      | jq -r '.messages[0:5][]?.ID // empty' 2>/dev/null || true)"
+    for id in $ids; do
+      [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+      token="$(curl -s --max-time 10 "http://127.0.0.1:${TARGET_MAILPIT_API_PORT}/api/v1/message/${id}" \
+        | jq -r '(.Text // "") + " " + (.HTML // "")' 2>/dev/null | grep -oE "/${link}/[A-Za-z0-9_-]{8,}" | head -n 1 | sed 's#.*/##' || true)"
+      [[ -n "$token" ]] && { printf '%s\n' "$token"; return 0; }
+    done
     sleep 2
   done
-  if [[ -n "$id" ]]; then
-    token="$(curl -s --max-time 10 "http://127.0.0.1:${TARGET_MAILPIT_API_PORT}/api/v1/message/${id}" \
-      | jq -r '(.Text // "") + " " + (.HTML // "")' | grep -oE '/verify-email/[A-Za-z0-9_-]{8,}' | head -n 1 | cut -d/ -f3)"
-  fi
+  return 1
+}
+
+# _ds_verify_email <email>: redeem the signup verification token from the VM-local Mailpit inbox.
+_ds_verify_email() {
+  local email="$1" token=""
+  token="$(_ds_mail_token "$email" verify-email || true)"
   if [[ -n "$token" ]] && [[ "$(OSS_TOKEN="$token" _ds_post_json /api/auth/email-password/verify-email '{token: env.OSS_TOKEN}')" =~ ^2 ]]; then
     printf 'mailpit-verify-email\n'
     return 0
@@ -153,10 +163,46 @@ _ds_verify_email() {
   printf 'sql-email-verified-fallback\n'
 }
 
-# _ds_seed_tenant <handle> <org-label> <seed-object 0|1>
+# _ds_invite_member <owner-jar> <owner-email> <member-email>: the Org A owner invites <member-email> as a plain
+# MEMBER (non-owner, non-admin) through the app's own tRPC route. The invite row is written before the mail is
+# sent, so a mail failure still leaves a redeemable invite. Sets _DS_ORG_A_ID on success.
+_ds_invite_member() {
+  local jar="$1" owner_email="$2" member_email="$3" org_id code pending
+  org_id="$(oss_psql database documenso documenso "SELECT o.id FROM \"Organisation\" o JOIN \"User\" u ON u.id = o.\"ownerUserId\" WHERE u.email = '${owner_email}' ORDER BY o.\"createdAt\" LIMIT 1;" 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ "$org_id" =~ ^[A-Za-z0-9_-]+$ ]] || { oss_say "documenso: Org A organisation id unavailable; member invite skipped"; return 1; }
+  code="$(OSS_ORG_ID="$org_id" OSS_MEMBER_EMAIL="$member_email" _ds_post_json /api/trpc/organisation.member.invite.createMany \
+    '{json: {organisationId: env.OSS_ORG_ID, invitations: [{email: env.OSS_MEMBER_EMAIL, organisationRole: "MEMBER"}]}}' -b "$jar")"
+  pending="$(oss_psql database documenso documenso "SELECT count(*) FROM \"OrganisationMemberInvite\" WHERE email = '${member_email}' AND \"organisationId\" = '${org_id}' AND \"organisationRole\" = 'MEMBER';" 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ "$pending" =~ ^[1-9][0-9]*$ ]] || { oss_say "documenso: org_a member invite not created (HTTP ${code:-000})"; return 1; }
+  _DS_ORG_A_ID="$org_id"
+}
+
+# _ds_accept_member_invite <member-email>: redeem the Org A invite (Mailpit link, DB token fallback) through the app's
+# own accept route, then require a real OrganisationMember row in Org A. Prints how the token was obtained.
+_ds_accept_member_invite() {
+  local email="$1" token="" via=mailpit-invite code joined
+  [[ "${_DS_ORG_A_ID-}" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+  token="$(_ds_mail_token "$email" organisation/invite || true)"
+  if [[ -z "$token" ]]; then
+    via=db-invite-token-fallback
+    token="$(oss_psql database documenso documenso "SELECT token FROM \"OrganisationMemberInvite\" WHERE email = '${email}' AND \"organisationId\" = '${_DS_ORG_A_ID}' AND status = 'PENDING' ORDER BY \"createdAt\" DESC LIMIT 1;" 2>/dev/null | tr -d '[:space:]' || true)"
+  fi
+  [[ "$token" =~ ^[A-Za-z0-9_-]{8,}$ ]] || return 1
+  code="$(OSS_TOKEN="$token" _ds_post_json /api/trpc/organisation.member.invite.accept '{json: {token: env.OSS_TOKEN}}')"
+  joined="$(oss_psql database documenso documenso "SELECT count(*) FROM \"OrganisationMember\" m JOIN \"User\" u ON u.id = m.\"userId\" WHERE u.email = '${email}' AND m.\"organisationId\" = '${_DS_ORG_A_ID}';" 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ "$joined" =~ ^[1-9][0-9]*$ ]] || { oss_say "documenso: org_a member invite not accepted (HTTP ${code:-000})"; return 1; }
+  printf '%s\n' "$via"
+}
+
+# _ds_seed_tenant <handle> <org-label> <seed-object 0|1> [role owner|member] [email] [invite-member-email]
+#   owner (default): signs up into its own personal organisation; with <invite-member-email> it also invites that
+#                    address into its organisation as a plain MEMBER while its session is live.
+#   member:          <email> must already be invited (see _ds_invite_member); the invite is accepted before sign-in.
 _ds_seed_tenant() {
-  local handle="$1" org="$2" want_object="$3" email pwfile jar code verified canary team_id cookie object_created=false
-  email="${handle}-$(oss_rand_hex 4)@${org}.example.com"
+  local handle="$1" org="$2" want_object="$3" role="${4:-owner}" email="${5-}" invite_email="${6-}"
+  local pwfile jar code verified canary team_id cookie object_created=false joined_via="" invited=false
+  [[ "$role" == owner || "$role" == member ]] || { oss_say "documenso: $handle invalid role"; return 1; }
+  [[ -n "$email" ]] || email="${handle}-$(oss_rand_hex 4)@${org}.example.com"
   canary="kovo-canary-${handle}-$(oss_rand_hex 6)"
   pwfile="$OSS_PERSONA_DIR/.${handle}.pw"; jar="$OSS_PERSONA_DIR/.${handle}.jar"
   ( umask 077; printf 'Kv1!%sZq' "$(oss_rand_hex 12)" > "$pwfile" )
@@ -164,6 +210,9 @@ _ds_seed_tenant() {
     _ds_post_json /api/auth/email-password/signup '{name: env.OSS_NAME, email: env.OSS_EMAIL, password: env.OSS_PW}')"
   [[ "$code" =~ ^2 ]] || { oss_say "documenso: $handle signup failed (HTTP $code: $(jq -r '.code // .message // empty' "$OSS_PERSONA_DIR/.resp" 2>/dev/null | cut -c1-80))"; rm -f "$pwfile"; return 1; }
   verified="$(_ds_verify_email "$email")" || { oss_say "documenso: $handle email verification failed"; rm -f "$pwfile"; return 1; }
+  if [[ "$role" == member ]]; then
+    joined_via="$(_ds_accept_member_invite "$email")" || { oss_say "documenso: $handle could not join $org as a member"; rm -f "$pwfile"; return 1; }
+  fi
   : > "$jar"
   local csrf
   csrf="$(curl -s --max-time 30 -c "$jar" -b "$jar" "$OSS_TARGET_ORIGIN/api/auth/csrf" | jq -r '.csrfToken // empty')"
@@ -172,6 +221,9 @@ _ds_seed_tenant() {
     '{email: env.OSS_EMAIL, password: env.OSS_PW, csrfToken: env.OSS_CSRF}' -c "$jar" -b "$jar")"
   rm -f "$pwfile"
   grep -qE '[[:space:]](__Secure-)?sessionId[[:space:]]' "$jar" || { oss_say "documenso: $handle sign-in failed (HTTP $code)"; rm -f "$jar"; return 1; }
+  if [[ -n "$invite_email" && "$role" == owner ]]; then
+    _ds_invite_member "$jar" "$email" "$invite_email" && invited=true
+  fi
   if [[ "$want_object" == 1 ]]; then
     # Private seed object: a folder owned by the user's own team (team id from the app's own DB).
     team_id="$(oss_psql database documenso documenso "SELECT t.id FROM \"Team\" t JOIN \"Organisation\" o ON o.id = t.\"organisationId\" JOIN \"User\" u ON u.id = o.\"ownerUserId\" WHERE u.email = '${email}' ORDER BY t.id LIMIT 1;" 2>/dev/null | tr -d '[:space:]' || true)"
@@ -184,10 +236,12 @@ _ds_seed_tenant() {
   fi
   cookie="$(oss_cookie_header "$jar")"
   rm -f "$jar" "$OSS_PERSONA_DIR/.resp"
-  OSS_PERSONA_SECRET="$cookie" oss_write_persona "$handle" cookie "$org" "$handle ($org owner)" \
-    "$([[ "$object_created" == true ]] && printf '%s' "$canary")" || return 1
-  oss_seed_meta "$handle" "$(jq -cn --arg org "$org" --arg v "$verified" --argjson obj "$object_created" \
-    '{org: $org, role: "owner", email_verification: $v, seed_object: (if $obj then "folder" else null end), signed_in_via: "csrf+authorize"}')"
+  OSS_PERSONA_SECRET="$cookie" oss_write_persona "$handle" cookie "$org" "$handle ($org $role)" \
+    "$([[ "$object_created" == true ]] && printf '%s' "$canary")" "$role" || return 1
+  oss_seed_meta "$handle" "$(jq -cn --arg org "$org" --arg role "$role" --arg v "$verified" --argjson obj "$object_created" \
+    --arg joined "$joined_via" --argjson invited "$invited" \
+    '{org: $org, role: $role, email_verification: $v, seed_object: (if $obj then "folder" else null end), signed_in_via: "csrf+authorize"}
+      + (if $joined == "" then {} else {joined_via: $joined} end) + (if $invited then {member_invited: true} else {} end)')"
   [[ "$want_object" != 1 ]] || oss_seed_meta private_seed_object "$(jq -cn --argjson c "$object_created" '{org: "org-a", kind: "folder", created: $c}')"
 }
 
@@ -195,4 +249,21 @@ seed_two_org_personas() {
   _ds_seed_tenant user-a org-a 1 || return 1
   _ds_seed_tenant user-b org-b 0 || return 1
   oss_seed_meta method '"app-signup+app-signin"'
+}
+
+# seed_four_personas: org_a_owner + org_a_member (a plain MEMBER invited into Org A through the app's own invite
+# flow) + org_b_owner; anon needs no credential. Owners are required; a failed member join is reported (the driver
+# then records `member_persona_missing`) without failing the cross-tenant pair.
+seed_four_personas() {
+  local member_email
+  member_email="org_a_member-$(oss_rand_hex 4)@org-a.example.com"
+  _DS_ORG_A_ID=""
+  _ds_seed_tenant org_a_owner org-a 1 owner "" "$member_email" || return 1
+  _ds_seed_tenant org_b_owner org-b 0 owner || return 1
+  if [[ -n "$_DS_ORG_A_ID" ]]; then
+    _ds_seed_tenant org_a_member org-a 0 member "$member_email" || oss_say "documenso: org_a_member not seeded (intra-tenant checks degraded)"
+  else
+    oss_say "documenso: org_a_member not seeded (no Org A invite; intra-tenant checks degraded)"
+  fi
+  oss_seed_meta method '"app-signup+app-invite+app-signin"'
 }

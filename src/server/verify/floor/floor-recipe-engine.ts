@@ -118,11 +118,11 @@ export async function executeFloorRecipeById(
         deps,
       )
   if (!exec.result.confirmed) return exec
-  const factLog = HostFactLog.fromTranscript(exec.result.transcript)
+  const factLog = HostFactLog.fromTranscript(exec.result.transcript, { runId: deps.runId })
   const oracle = defaultTerminalOracleRegistry.evaluate(
     factLog,
     { kind: 'single_hop', receipt: exec.receipt },
-    { strictHostDerivation: false },
+    { strictHostDerivation: false, runId: deps.runId },
   )
   if (oracle.confirmed) return applyTier1Gate(recipeId, args, exec)
   const verification: ReceiptVerification = oracle.singleHop ?? {

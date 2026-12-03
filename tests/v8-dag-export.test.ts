@@ -525,6 +525,9 @@ test('v8 Stream D: formatCompositeChainMarkdown renders 4-hop DAG chain, binding
         hopActors: { hop_1: 'member_a', hop_2: 'member_a', hop_3: null, hop_4: null },
         patchBrokeHopId: 'hop_3',
         patchRetestVerdict: 'fixed',
+        // Contract (a3678bb7 receipt-export hardening): export fails closed — a chain renders as
+        // Mode-A Verified only when the caller passes the host verifier's confirmed result.
+        verification: { confirmed: true },
       },
     ],
     {
@@ -532,6 +535,11 @@ test('v8 Stream D: formatCompositeChainMarkdown renders 4-hop DAG chain, binding
       zdr: true,
     },
   )
+
+  // Fail-closed default: the same chain without a host verification result renders as Unverified.
+  const unverifiedMd = formatCompositeChainMarkdown([{ receipt: compositeReceipt }], { zdr: true })
+  assert.match(unverifiedMd, /\[Mode-A Unverified\]/)
+  assert.doesNotMatch(unverifiedMd, /\[Mode-A Verified\]/)
 
   // Structural assertions on the 4-hop DAG Markdown rendering
   assert.match(md, /^## Multi-Hop Causal Chains/m)
@@ -558,21 +566,22 @@ test('v8 Stream D: formatCompositeChainMarkdown renders 4-hop DAG chain, binding
   assert.ok(!md.includes(rawCanary), 'Markdown leaked raw canaryToken')
 
   // Mode-B badge rendering check
-  const modeBMd = formatCompositeChainMarkdown([
-    makeFourHopComposite({
-      chainId: 'chain-mode-b',
-      exchangeIds: ['ex-1', 'ex-2', 'ex-3', 'ex-4'],
-      ablationExchangeId: 'ex-ablation',
-      secretToken,
-      personaSecret,
-      piiEmail,
-      piiSsn,
-      rawCanary,
-      replayMode: 'one_shot_transcript',
-    }),
-  ])
+  const modeBReceipt = makeFourHopComposite({
+    chainId: 'chain-mode-b',
+    exchangeIds: ['ex-1', 'ex-2', 'ex-3', 'ex-4'],
+    ablationExchangeId: 'ex-ablation',
+    secretToken,
+    personaSecret,
+    piiEmail,
+    piiSsn,
+    rawCanary,
+    replayMode: 'one_shot_transcript',
+  })
+  const modeBMd = formatCompositeChainMarkdown([{ receipt: modeBReceipt, verification: { confirmed: true, modeBVerified: true } }])
   assert.match(modeBMd, /\[Mode-B Verified\]/)
   assert.match(modeBMd, /one_shot_transcript/)
+  // A bare Mode-B receipt (no host verification result) fails closed to Unverified.
+  assert.match(formatCompositeChainMarkdown([modeBReceipt]), /\[Mode-B Unverified\]/)
 
   // End-to-end integration with exportReportMarkdown (including scope filtering)
   const dir = tempDir('v8-dag-md')

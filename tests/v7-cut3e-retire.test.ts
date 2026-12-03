@@ -76,7 +76,10 @@ test('Cut 3e: bare browser_chain is retired while browser_sink recipe envelope c
         cookieNames: [],
         localStorageKeys: [],
         sessionStorageKeys: [],
-        canaryCheck: { token: steps[0]?.canaryToken ?? null, triggered: false, detail: null },
+        // The probe executes the canary (verifier-owned window flag); a sink write alone is not execution.
+        canaryCheck: isProbe
+          ? { token: steps[0]?.canaryToken ?? null, triggered: true, detail: 'DOM execution canary flag observed on window.' }
+          : { token: steps[0]?.canaryToken ?? null, triggered: false, detail: null },
         domSinkTraces: isProbe ? [{ sink: 'innerHTML', preview: String(steps[0]?.canaryToken ?? ''), containsCanary: true, atMs: 1 }] : [],
         exchangeIds: [],
       }]
@@ -116,6 +119,8 @@ test('Cut 3e: bare browser_chain is retired while browser_sink recipe envelope c
     backend,
     grant,
     signal: AbortSignal.timeout(5_000),
+    // H-5: the envelope was built host-side (browserSinkEnvelopeFromSteps), not supplied by a model.
+    envelopeTrust: 'host_persisted',
   })
   assert.equal(enveloped.verdict, 'confirmed')
   assert.equal(enveloped.verificationTier, 'runtime_confirmed')

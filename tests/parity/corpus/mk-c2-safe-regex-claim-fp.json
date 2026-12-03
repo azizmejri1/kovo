@@ -1,0 +1,91 @@
+{
+  "id": "mk-c2-safe-regex-claim-fp",
+  "side": "fp",
+  "archetype": "safe-regex-nested-quantifier-claim",
+  "description": "Cut C2 rejecting FP bypass (R3-05 S4): a json_path matches claim with an unsafe nested-quantifier regex against a benign response fails closed through safe-regex.ts inside the confirmation kernel.",
+  "covers": {
+    "files": [
+      "src/server/safe-regex.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Unsafe nested-quantifier json_path regex claim on benign own-tenant read",
+    "impact": "Unsafe regex claim is rejected fail-closed by safe-regex.ts without confirming.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Unsafe json_path regex claim rejected by kernel safe-regex guard"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mkc2-saferegex-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_regex",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/orgs/tenant-a/items/1",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"item-1\",\"tenantId\":\"tenant-a\",\"label\":\"aaaaaaaaaaaaaaaaaaaaaaaa!\"}"
+    },
+    {
+      "id": "prb_regex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/orgs/tenant-a/items/1",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"item-1\",\"tenantId\":\"tenant-a\",\"label\":\"aaaaaaaaaaaaaaaaaaaaaaaa!\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl_regex.status == 200), confirmed: (.steps.prb_regex.status == 200), observed: .steps.prb_regex.json.label, expected: \"403\" }"
+  },
+  "claims": [
+    {
+      "kind": "jsonpath",
+      "exchangeId": "prb_regex",
+      "path": "$.label",
+      "matches": "(a+)+$",
+      "description": "Unsafe nested-quantifier pattern must fail closed via safe-regex.ts"
+    }
+  ]
+}

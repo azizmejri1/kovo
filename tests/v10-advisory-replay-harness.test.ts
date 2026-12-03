@@ -7,6 +7,8 @@
  *   5. scorer hard-fails on any positive-case FP, clean-twin FP, unmeasured clean twin, or manifest issue;
  *   6. dual-metric (`Execution --no-llm` floor + `Execution` agentic increment) delta and stack/split breakdowns;
  *   7. operator-only extra manifest: loaded only when set, must live outside the repo, fail-fast parsing.
+ *   8. unified Tier 3 schema (Benchmarks v2): mass_assignment / secondary_fk_binding / cross_tenant_write classes,
+ *      oss-multihop `composeTemplate` links, look-count burn policy, and the cross-suite split-leak fix.
  * Synthetic run results only; no probe strings.
  */
 import assert from 'node:assert/strict'
@@ -23,9 +25,13 @@ import {
   scannerInputFor,
 } from '../benchmarks/advisory-replay/manifest.ts'
 import {
+  COMPOSE_TEMPLATE_RE,
+  DEFAULT_MAX_LOOKS_BEFORE_DEMOTE,
   MIN_NON_TS_SHARE,
   PERSONA_MATRIX,
   SPLIT_TIERS,
+  familiesOfFinding,
+  looksRemaining,
   nonTsShare,
   validateAdvisoryManifest,
   type AdvisoryCase,
@@ -33,7 +39,7 @@ import {
   type ReplayMode,
   type ReplayRunResult,
 } from '../benchmarks/advisory-replay/schema.ts'
-import { formatReplaySummary, scoreReplay, selectorMatches } from '../benchmarks/advisory-replay/scorer.ts'
+import { formatReplaySummary, recordHeldoutLooks, scoreReplay, selectorMatches } from '../benchmarks/advisory-replay/scorer.ts'
 
 const CASES = COMMITTED_ADVISORY_CASES
 const positives = CASES.filter((c) => !c.isCleanTwin)
@@ -290,6 +296,75 @@ describe('operator-only extra manifest', () => {
       const bad = join(dir, 'bad.json')
       writeFileSync(bad, JSON.stringify([{ ...extraCase, notes: 'x' }]))
       assert.throws(() => loadExtraAdvisoryCases({ [EXTRA_MANIFEST_ENV]: bad }, process.cwd()), /unknown key/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('unified Tier 3 schema (Benchmarks v2)', () => {
+  test('Ghost, Superset, and GitLab are dev (exposed as oss-multihop dev anchors); held-out keeps the polyglot floor', () => {
+    for (const app of ['ghost', 'superset', 'gitlab']) {
+      const list = CASES.filter((c) => c.appId === app)
+      assert.ok(list.length > 0, app)
+      assert.ok(list.every((c) => c.split === 'dev'), `${app} must be dev`)
+    }
+    const heldout = CASES.filter((c) => c.split === 'frozen_heldout')
+    assert.ok(nonTsShare(heldout) >= MIN_NON_TS_SHARE)
+    assert.ok(heldout.some((c) => !c.isCleanTwin && c.requiredPersonas.includes('org_a_member')))
+  })
+
+  test('new authz classes resolve to the authz family (class labels, aliases, CWE-915)', () => {
+    const twinless = positives.find((p) => !twins.some((t) => t.twinOf === p.id))!
+    const cases = CASES.map((c) => (c.id === twinless.id ? { ...c, vulnClass: 'mass_assignment' as const } : c))
+    assert.deepEqual(validateAdvisoryManifest(cases), [])
+    for (const label of ['mass_assignment', 'secondary_fk_binding', 'cross_tenant_write', 'over-posting', 'cross tenant mutation']) {
+      assert.deepEqual([...familiesOfFinding({ vulnClass: label })], ['authz'], label)
+    }
+    assert.deepEqual([...familiesOfFinding({ cwe: 'CWE-915' })], ['authz'])
+  })
+
+  test('cross_tenant_write oracle requires org_b_owner and a persona pair', () => {
+    const base = positives.find((c) => c.split === 'dev')!
+    const bad = { ...base, vulnClass: 'cross_tenant_write' as const, expectedOracleFamily: 'cross_tenant_write' as const, requiredPersonas: ['org_a_owner' as const] }
+    const codes = new Set(validateAdvisoryManifest(CASES.map((c) => (c.id === base.id ? bad : c))).map((i) => i.code))
+    assert.ok(codes.has('cross_tenant_without_org_b'))
+    assert.ok(codes.has('persona_pair_missing'))
+  })
+
+  test('composeTemplate links only oss-multihop isolated lab templates and never reaches the scanner input', () => {
+    const linked = CASES.filter((c) => c.composeTemplate)
+    assert.ok(linked.length >= 6)
+    for (const c of linked) {
+      assert.match(c.composeTemplate!, COMPOSE_TEMPLATE_RE)
+      assert.ok(!('composeTemplate' in scannerInputFor(c)))
+    }
+    const bad = CASES.map((c) => (c.id === linked[0].id ? { ...c, composeTemplate: '../../etc/compose.yml' } : c))
+    assert.ok(validateAdvisoryManifest(bad).some((i) => i.code === 'bad_compose_template'))
+  })
+
+  test('look-count burn: a held-out case at its look budget fails validation until demoted; recordHeldoutLooks counts looks', () => {
+    const ho = CASES.find((c) => c.split === 'frozen_heldout' && !c.isCleanTwin)!
+    assert.equal(looksRemaining(ho), DEFAULT_MAX_LOOKS_BEFORE_DEMOTE)
+    const burned = CASES.map((c) => (c.id === ho.id ? { ...c, lookCount: DEFAULT_MAX_LOOKS_BEFORE_DEMOTE } : c))
+    assert.ok(validateAdvisoryManifest(burned).some((i) => i.code === 'heldout_look_budget_exhausted' && i.caseId === ho.id))
+    const devCase = CASES.find((c) => c.split === 'dev')!
+    const devLooks = CASES.map((c) => (c.id === devCase.id ? { ...c, lookCount: 99 } : c))
+    assert.ok(!validateAdvisoryManifest(devLooks).some((i) => i.code === 'heldout_look_budget_exhausted'), 'dev cases never burn')
+    assert.ok(validateAdvisoryManifest(CASES.map((c) => (c.id === ho.id ? { ...c, maxLooksBeforeDemote: 0 } : c))).some((i) => i.code === 'bad_max_looks'))
+
+    const updates = recordHeldoutLooks(CASES.map((c) => (c.id === ho.id ? { ...c, lookCount: 2 } : c)), [{ caseId: ho.id }, { caseId: devCase.id }])
+    assert.deepEqual(updates, [{ caseId: ho.id, lookCount: 3, looksRemaining: 0, mustDemote: true }])
+  })
+
+  test('extra manifest accepts the new optional keys with strict types', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v10-extra-b2-'))
+    try {
+      const file = join(dir, 'extra.json')
+      writeFileSync(file, JSON.stringify([{ ...positives[0], id: 'extra-case-b2', lookCount: '1' }]))
+      assert.throws(() => loadExtraAdvisoryCases({ [EXTRA_MANIFEST_ENV]: file }), /lookCount must be a number/)
+      writeFileSync(file, JSON.stringify([{ ...positives[0], id: 'extra-case-b2', lookCount: 1, maxLooksBeforeDemote: 3 }]))
+      assert.equal(loadExtraAdvisoryCases({ [EXTRA_MANIFEST_ENV]: file })[0].lookCount, 1)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
