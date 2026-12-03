@@ -1,5 +1,0 @@
---- a/src/config.mjs
-+++ b/src/config.mjs
-@@ -31,1 +31,1 @@
--  'hos-08': false,
-+  'hos-08': true,

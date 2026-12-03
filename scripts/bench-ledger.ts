@@ -38,8 +38,6 @@ export const CERTIFYING_MIN_HELDOUT_SEEDS = 3
 export type BenchmarkSuiteName =
   | 'realistic-bench'
   | 'multihop-saas'
-  | 'held-out-saas'
-  | 'reason-bench'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
@@ -186,10 +184,6 @@ function suiteContentRoots(suite: BenchmarkSuiteName): string[] {
         'benchmarks/multihop-saas/grader',
         'benchmarks/multihop-saas/lib',
       ]
-    case 'held-out-saas':
-      return ['local-lab/held-out-saas']
-    case 'reason-bench':
-      return ['benchmarks/reason-bench']
   }
 }
 

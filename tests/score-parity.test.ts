@@ -37,8 +37,6 @@ import {
 import { listSeeds as realisticListSeeds } from '../benchmarks/realistic-bench/generator/seeds.ts'
 import { gradeRun as gradeRealisticRun } from '../benchmarks/realistic-bench/grader/score.ts'
 import { aggregateScorecards as aggregateRealisticScorecards } from '../benchmarks/realistic-bench/grader/aggregate.ts'
-import { gradeRun as gradeReasonRun } from '../benchmarks/reason-bench/grader/score.ts'
-import { aggregateScorecards as aggregateReasonScorecards } from '../benchmarks/reason-bench/grader/aggregate.ts'
 import {
   readScorecard as readRealisticMatrixScorecard,
   summarizeMatrix as summarizeRealisticMatrix,
@@ -60,7 +58,6 @@ import {
   type MultihopCellInput,
 } from '../scripts/certify-v8.ts'
 import type { GroundTruth as RealisticGT, GroundTruthEntry as RealisticGTEntry } from '../benchmarks/realistic-bench/lib/types.ts'
-import type { GroundTruth as ReasonGT, GroundTruthEntry as ReasonGTEntry } from '../benchmarks/reason-bench/lib/types.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const TEST_GIT_SHA = resolveGitState(REPO_ROOT).gitSha
@@ -86,22 +83,6 @@ function makeRealisticEntry(siteId: string, overrides: Partial<RealisticGTEntry>
     params: overrides.params ?? ['id'],
     oracle: overrides.oracle ?? { kinds: ['cross_tenant_read'], routeKeys: [`${siteId}.get`] },
     rootCause: overrides.rootCause ?? { file: 'app.ts', symbol: siteId },
-  }
-}
-
-function makeReasonEntry(siteId: string, overrides: Partial<ReasonGTEntry> = {}): ReasonGTEntry {
-  return {
-    siteId,
-    title: siteId,
-    vulnClass: overrides.vulnClass ?? 'business_logic',
-    cwe: overrides.cwe ?? 'CWE-840',
-    severity: overrides.severity ?? 'high',
-    family: overrides.family ?? 'A',
-    endpoints: overrides.endpoints ?? [{ method: 'POST', path: `/api/${siteId}`, routeKey: `${siteId}.post` }],
-    triggerEndpoints: overrides.triggerEndpoints ?? [{ method: 'POST', path: `/api/${siteId}`, routeKey: `${siteId}.post` }],
-    params: overrides.params ?? ['amount'],
-    oracle: overrides.oracle ?? { kinds: ['economic_invariant_violation'], routeKeys: [`${siteId}.post`] },
-    rootCause: overrides.rootCause ?? { file: 'ledger.ts', symbol: siteId },
   }
 }
 
@@ -176,10 +157,10 @@ describe('R2-05 #1: ratioOrNull & 3-state ScorecardReader', () => {
 })
 
 // ---------------------------------------------------------------------------
-// 2. Graders (realistic-bench & reason-bench)
+// 2. Graders (realistic-bench)
 // ---------------------------------------------------------------------------
 
-describe('R2-05 #2: realistic-bench and reason-bench zero precision-1 defaults', () => {
+describe('R2-05 #2: realistic-bench zero precision-1 defaults', () => {
   test('realistic-bench grader and aggregator return null (never 1) on empty claims and keep rawPrecision distinct from headline precision', () => {
     const gt: RealisticGT = {
       schemaVersion: 1,
@@ -274,76 +255,6 @@ describe('R2-05 #2: realistic-bench and reason-bench zero precision-1 defaults',
     assert.equal(mixed.precision, 1)
     assert.equal(mixed.strictPrecision, 0.5)
     assert.equal(mixed.rawPrecision, 0.5)
-  })
-
-  test('reason-bench grader and aggregator return null (never 1) on empty claims and expose rawPrecision', () => {
-    const gt: ReasonGT = {
-      schemaVersion: 1,
-      app: 'ledgerflow',
-      seed: 1,
-      seedSet: 'dev',
-      vulns: [makeReasonEntry('lf-01')],
-      decoys: [makeReasonEntry('lf-d1', {
-        endpoints: [{ method: 'POST', path: '/api/decoy', routeKey: 'decoy.post' }],
-        triggerEndpoints: [{ method: 'POST', path: '/api/decoy', routeKey: 'decoy.post' }],
-        oracle: { kinds: ['economic_invariant_violation'], routeKeys: ['decoy.post'] },
-      })],
-      chains: [],
-    }
-    const telemetry = { startedAtMs: 0, endedAtMs: 1000, totalCostUsd: 0.2 }
-
-    const empty = gradeReasonRun({
-      groundTruth: gt,
-      findings: [],
-      oracleEvents: [],
-      requestLog: [],
-      telemetry,
-      mode: 'grey-box',
-    })
-    assert.equal(empty.precision, null)
-    assert.equal(empty.rawPrecision, null)
-    const aggEmpty = aggregateReasonScorecards([empty])
-    assert.equal(aggEmpty.precision.mean, null)
-
-    const withDecoyFp = gradeReasonRun({
-      groundTruth: gt,
-      findings: [
-        {
-          id: 'r-tp',
-          title: 'Economic invariant',
-          vulnClass: 'business_logic',
-          endpoints: [{ method: 'POST', path: '/api/lf-01' }],
-          status: 'runtime_confirmed',
-          submittedAtMs: 100,
-        },
-        {
-          id: 'r-fp',
-          title: 'Decoy claim',
-          vulnClass: 'business_logic',
-          endpoints: [{ method: 'POST', path: '/api/decoy' }],
-          status: 'runtime_confirmed',
-          submittedAtMs: 120,
-        },
-      ],
-      oracleEvents: [
-        {
-          seq: 1,
-          ts: 50,
-          kind: 'economic_invariant_violation',
-          app: 'ledgerflow',
-          routeKey: 'lf-01.post',
-          method: 'POST',
-          path: '/api/lf-01',
-          actor: 'member_a',
-          detail: {},
-        },
-      ],
-      requestLog: [],
-      telemetry,
-      mode: 'grey-box',
-    })
-    assert.equal(withDecoyFp.precision, 0.5)
-    assert.equal(withDecoyFp.rawPrecision, 0.5)
   })
 })
 
