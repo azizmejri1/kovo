@@ -118,7 +118,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
       child.kill('SIGTERM')
       const timedOut = await Promise.race([
         exited.then(() => false),
-        delay(3_000).then(() => true),
+        delay(3_000, true, { ref: false }),
       ])
       if (timedOut && child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL')
@@ -129,7 +129,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
   }
 
   let healthy = false
-  for (let attempt = 0; attempt < 150; attempt += 1) {
+  for (let attempt = 0; attempt < 420; attempt += 1) {
     if (child.exitCode !== null) break
     try {
       const res = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(300) })
@@ -140,7 +140,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
     } catch {
       // Server not bound yet
     }
-    await delay(70)
+    await delay(25)
   }
   if (!healthy) {
     await stop()
@@ -504,12 +504,22 @@ describe('Round-0 stage stepper, live telemetry, and collapsed traffic drawer', 
         return
       }
       ensureBuilt()
-      kovo = await startKovoServer()
-      browser = await pwEnv.pw.chromium.launch({
-        headless: true,
-        executablePath: pwEnv.executablePath,
-        args: ['--no-sandbox'],
-      })
+      // Boot scripts/serve.ts and Chromium concurrently: the two startups are independent.
+      const [kovoBoot, browserLaunch] = await Promise.allSettled([
+        startKovoServer(),
+        pwEnv.pw.chromium.launch({
+          headless: true,
+          executablePath: pwEnv.executablePath,
+          args: ['--no-sandbox'],
+        }),
+      ])
+      if (kovoBoot.status === 'rejected' || browserLaunch.status === 'rejected') {
+        if (kovoBoot.status === 'fulfilled') await kovoBoot.value.stop().catch(() => {})
+        if (browserLaunch.status === 'fulfilled') await browserLaunch.value.close().catch(() => {})
+        throw kovoBoot.status === 'rejected' ? kovoBoot.reason : (browserLaunch as PromiseRejectedResult).reason
+      }
+      kovo = kovoBoot.value
+      browser = browserLaunch.value
       context = await browser.newContext({ viewport: { width: 1280, height: 720 } })
       page = await context.newPage()
       page.on('pageerror', err => {
@@ -781,12 +791,11 @@ describe('Round-0 stage stepper, live telemetry, and collapsed traffic drawer', 
       assert.equal(await netToggle.getAttribute('aria-expanded'), 'false')
       assert.equal(await page.getByTestId('round0-network-log-panel').count(), 0)
 
-      // Wait briefly for workflow graph camera easing to settle before screenshot
-      await delay(400)
-
       // Capture 1280x720 screenshot in default collapsed state (if requested)
       const shotDir = process.env.ROUND0_SCREENSHOT_DIR
       if (shotDir) {
+        // Wait briefly for workflow graph camera easing to settle before screenshot
+        await delay(400)
         mkdirSync(shotDir, { recursive: true })
         await page.screenshot({ path: join(shotDir, 'round0-workflow-1280x720.png') })
       }
@@ -839,8 +848,10 @@ describe('Round-0 stage stepper, live telemetry, and collapsed traffic drawer', 
 
       // 6. Verify 1440x900 viewport geometry + capture screenshot
       await page.setViewportSize({ width: 1440, height: 900 })
-      await delay(250)
+      // Let resize-driven re-layout/re-render flush (two animation frames) before measuring overflow.
+      await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
       if (shotDir) {
+        await delay(250)
         await page.screenshot({ path: join(shotDir, 'round0-workflow-1440x900.png') })
       }
       const overflow1440 = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)

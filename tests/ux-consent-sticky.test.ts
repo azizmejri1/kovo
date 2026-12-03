@@ -115,7 +115,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
       child.kill('SIGTERM')
       const timedOut = await Promise.race([
         exited.then(() => false),
-        delay(3_000).then(() => true),
+        delay(3_000, true, { ref: false }),
       ])
       if (timedOut && child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL')
@@ -126,7 +126,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
   }
 
   let healthy = false
-  for (let attempt = 0; attempt < 150; attempt += 1) {
+  for (let attempt = 0; attempt < 420; attempt += 1) {
     if (child.exitCode !== null) break
     try {
       const res = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(300) })
@@ -137,7 +137,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
     } catch {
       // Server not bound yet.
     }
-    await delay(70)
+    await delay(25)
   }
   if (!healthy) {
     await stop()
@@ -335,12 +335,22 @@ describe('Scope Review (consent.tsx) — Option 1 Sticky Action Bar & Compact He
         return
       }
       ensureBuilt()
-      kovo = await startKovoServer()
-      browser = await pwEnv.pw.chromium.launch({
-        headless: true,
-        executablePath: pwEnv.executablePath,
-        args: ['--no-sandbox'],
-      })
+      // Boot scripts/serve.ts and Chromium concurrently: the two startups are independent.
+      const [kovoBoot, browserLaunch] = await Promise.allSettled([
+        startKovoServer(),
+        pwEnv.pw.chromium.launch({
+          headless: true,
+          executablePath: pwEnv.executablePath,
+          args: ['--no-sandbox'],
+        }),
+      ])
+      if (kovoBoot.status === 'rejected' || browserLaunch.status === 'rejected') {
+        if (kovoBoot.status === 'fulfilled') await kovoBoot.value.stop().catch(() => {})
+        if (browserLaunch.status === 'fulfilled') await browserLaunch.value.close().catch(() => {})
+        throw kovoBoot.status === 'rejected' ? kovoBoot.reason : (browserLaunch as PromiseRejectedResult).reason
+      }
+      kovo = kovoBoot.value
+      browser = browserLaunch.value
       context = await browser.newContext({ viewport: { width: 1280, height: 720 } })
       page = await context.newPage()
       page.on('pageerror', err => {
@@ -400,10 +410,12 @@ describe('Scope Review (consent.tsx) — Option 1 Sticky Action Bar & Compact He
     })
 
     it('renders concise header without default goal wall of text and pins Approve & start above the fold across 1280x720, 1024x640, and 1440x900', async t => {
-      if (skipReason || !page || !kovo) {
+      if (skipReason || !page || !kovo || !browser || !context) {
         t.skip(skipReason ?? 'Browser setup unavailable')
         return
       }
+      const origin = kovo.origin
+      const sharedBrowser = browser
 
       const captureDir = process.env.KOVO_CAPTURE_CONSENT_SHOTS_DIR
       if (captureDir) mkdirSync(captureDir, { recursive: true })
@@ -414,9 +426,9 @@ describe('Scope Review (consent.tsx) — Option 1 Sticky Action Bar & Compact He
         { width: 1024, height: 640, shotName: null },
       ] as const
 
-      for (const vp of viewports) {
+      const checkViewport = async (page: Page, vp: (typeof viewports)[number]) => {
         await page.setViewportSize({ width: vp.width, height: vp.height })
-        await page.goto(`${kovo.origin}/runs/${runId}`, { waitUntil: 'networkidle' })
+        await page.goto(`${origin}/runs/${runId}`, { waitUntil: 'networkidle' })
         await page.getByRole('heading', { name: 'Review scope', level: 1 }).waitFor({ state: 'visible', timeout: 10_000 })
 
         // 1. Header copy: crisp "Review scope" + concise dynamic subtitle; NO default goal wall of text
@@ -490,17 +502,42 @@ describe('Scope Review (consent.tsx) — Option 1 Sticky Action Bar & Compact He
       }
 
       // 5. Dynamic updates when toggling hosts and switching Scan Mode / Approval Policy at 1280x720
-      await page.setViewportSize({ width: 1280, height: 720 })
-      await page.goto(`${kovo.origin}/runs/${runId}`, { waitUntil: 'networkidle' })
-      await page.getByRole('checkbox', { name: 'Include admin.acme-saas.example' }).uncheck()
-      assert.equal((await page.getByTestId('consent-subtitle').innerText()).trim(), '27 candidate hosts found · 23 selected')
-      assert.equal((await page.getByTestId('consent-bar-summary').innerText()).trim(), '23 hosts · Supervised · Ask before risky actions')
+      // (client-side draft state only — no server writes, so it can run beside the viewport checks)
+      const checkDynamicSummary = async (page: Page) => {
+        await page.setViewportSize({ width: 1280, height: 720 })
+        await page.goto(`${origin}/runs/${runId}`, { waitUntil: 'networkidle' })
+        await page.getByRole('checkbox', { name: 'Include admin.acme-saas.example' }).uncheck()
+        assert.equal((await page.getByTestId('consent-subtitle').innerText()).trim(), '27 candidate hosts found · 23 selected')
+        assert.equal((await page.getByTestId('consent-bar-summary').innerText()).trim(), '23 hosts · Supervised · Ask before risky actions')
 
-      await page.getByLabel('Approval policy').selectOption('strict')
-      assert.equal((await page.getByTestId('consent-bar-summary').innerText()).trim(), '23 hosts · Supervised · Approve every write')
+        await page.getByLabel('Approval policy').selectOption('strict')
+        assert.equal((await page.getByTestId('consent-bar-summary').innerText()).trim(), '23 hosts · Supervised · Approve every write')
 
-      await page.getByLabel('Scan mode').selectOption('passive')
-      assert.equal((await page.getByTestId('consent-bar-summary').innerText()).trim(), '23 hosts · Passive · Read-only')
+        await page.getByLabel('Scan mode').selectOption('passive')
+        assert.equal((await page.getByTestId('consent-bar-summary').innerText()).trim(), '23 hosts · Passive · Read-only')
+      }
+
+      // Steps 1–4 (per viewport) and step 5 are read-only against the server, so each runs in its own
+      // authenticated browser context concurrently instead of serially re-navigating one page.
+      const authState = await context.storageState()
+      const isolated = await Promise.all(
+        [...viewports, { width: 1280, height: 720 }].map(async vp => {
+          const vpContext = await sharedBrowser.newContext({ viewport: { width: vp.width, height: vp.height }, storageState: authState })
+          const vpPage = await vpContext.newPage()
+          vpPage.on('pageerror', err => {
+            pageErrors.push(err instanceof Error ? err.message : String(err))
+          })
+          return { vpContext, vpPage }
+        }),
+      )
+      try {
+        await Promise.all([
+          ...viewports.map((vp, i) => checkViewport(isolated[i]!.vpPage, vp)),
+          checkDynamicSummary(isolated[viewports.length]!.vpPage),
+        ])
+      } finally {
+        await Promise.all(isolated.map(({ vpContext }) => vpContext.close().catch(() => {})))
+      }
 
       // 6. Custom non-default goal renders ONLY as a compact muted 1-line truncated chip
       const longCustomGoal = 'Audit tenant isolation across billing APIs, webhook signing endpoints, and admin impersonation flows before the Q4 enterprise launch.'
