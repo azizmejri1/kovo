@@ -8,6 +8,7 @@
  */
 import { readdirSync, readFileSync, statSync, type Dirent } from 'node:fs'
 import { join, relative, sep } from 'node:path'
+import { type AstGrepAdapterOptions, createAstGrepCodeGraphAdapter, detectAstGrep } from './ast-grep-adapter.ts'
 
 export type CodeLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export interface CodeSymbolDef {
@@ -394,23 +395,26 @@ class PolyglotCodeGraph implements CodeGraphPort {
   }
 }
 
-/** Merges an external adapter (queried first) with the built-in provider; adapter failures are counted in `stats()`, built-in failures throw. */
+/** Keeps the higher-priority binding; middleware is unioned (built-in group/mount guards an external adapter cannot see stay visible). */
+const foldRoute = (a: RouteHandlerBinding, b: RouteHandlerBinding) => ({ ...b, ...a, middleware: [...new Set([...a.middleware, ...b.middleware])] })
+/** External adapter (queried first) + built-in provider: stable dedup, duplicate routes union middleware; adapter failures counted, built-in throw. */
 export class CompositeCodeGraph implements CodeGraphPort {
   private adapterErrors = 0
   private readonly ports: readonly CodeGraphPort[]
   constructor(parts: { external?: CodeGraphPort; builtin: CodeGraphPort }) { this.ports = parts.external ? [parts.external, parts.builtin] : [parts.builtin] }
-  private merge<T>(query: (p: CodeGraphPort) => readonly T[], key: (x: T) => string, limit = Infinity): T[] {
-    const seen = new Set<string>(); const out: T[] = []
+  private merge<T>(query: (p: CodeGraphPort) => readonly T[], key: (x: T) => string, limit = Infinity, fold: (kept: T, dup: T) => T = kept => kept): T[] {
+    const seen = new Map<string, number>(); const out: T[] = []
     for (const [i, port] of this.ports.entries()) {
       let rows: readonly T[] = []
       try { rows = query(port) } catch (err) { if (i === this.ports.length - 1) throw err; this.adapterErrors++ }
-      for (const row of rows) if (out.length < limit && !seen.has(key(row)) && seen.add(key(row))) out.push(row)
+      for (const row of rows) if (!seen.has(key(row))) { if (out.length < limit) seen.set(key(row), out.push(row) - 1) }
+        else { const at = seen.get(key(row))!; out[at] = fold(out[at]!, row) }
     }
     return out
   }
   findDefinitions(symbol: string, opts: DefinitionQuery = {}) { return this.merge(p => p.findDefinitions(symbol, opts), locKey, opts.limit ?? DEFAULT_LIMIT) }
   findCallers(symbol: string, opts: { limit?: number } = {}) { return this.merge(p => p.findCallers(symbol, opts), locKey, opts.limit ?? DEFAULT_LIMIT) }
-  resolveRouteHandler(hint: string) { return this.merge(p => p.resolveRouteHandler(hint), r => `${r.method} ${r.path} ${locKey(r)}`) }
+  resolveRouteHandler(hint: string) { return this.merge(p => p.resolveRouteHandler(hint), r => `${r.method} ${r.path} ${locKey(r)}`, Infinity, foldRoute) }
   traceMiddlewareChain(file: string, symbol: string) { return this.merge(p => p.traceMiddlewareChain(file, symbol), s => `${s.scope}:${s.name}`) }
   stats(): CodeGraphStats {
     const all = this.ports.flatMap(p => { try { return [p.stats()] } catch { this.adapterErrors++; return [] } })
@@ -426,6 +430,19 @@ export function createPolyglotCodeGraph(rootDir: string, opts: CodeGraphOptions 
   return opts.external ? new CompositeCodeGraph({ external: opts.external, builtin }) : builtin
 }
 
+/** Built-in provider behind the `ast-grep`/SCIP adapter (when `ast-grep` is detected / `enableAstGrep: true`, or `<rootDir>/index.scip`
+ * exists); adapter failures degrade to built-in answers (`stats().adapterErrors`). `enableAstGrep: false` / `KOVO_CODEGRAPH_AST_GREP=0` opt out. */
+type BestEffortOptions = CodeGraphOptions & { enableAstGrep?: boolean; astGrep?: AstGrepAdapterOptions }
+export function createBestEffortCodeGraph(rootDir: string, opts: BestEffortOptions = {}): CodeGraphPort {
+  const { enableAstGrep, astGrep = {}, ...base } = opts; const builtin = createPolyglotCodeGraph(rootDir, base)
+  if (enableAstGrep === false || process.env.KOVO_CODEGRAPH_AST_GREP === '0') return builtin
+  const sg = enableAstGrep ?? detectAstGrep(astGrep.binary, astGrep.execFn)
+  const helpers = { splitHandler, normalizePath: normalizeRoutePath, pathMatches, classify: (n: string) => step(n, 'method', '', 0).kind,
+    isPlainDecorator: (n: string) => PY_PLAIN_DECORATORS.has(lastSeg(n)) }
+  const adapter = createAstGrepCodeGraphAdapter(rootDir, { ...astGrep, files: opts.files, astGrep: sg, helpers })
+  return sg || adapter.stats().filesIndexed > 0 ? new CompositeCodeGraph({ external: adapter, builtin }) : builtin
+}
+
 /**
  * Program Graph post-pass: routes the structural extractor left unbound (no `route_handler` edge, no `handlerFile`)
  * get `handlerFile`/`handlerLine` when the polyglot index has exactly one (or one same-file) definition. Only files
@@ -439,7 +456,8 @@ export function backfillUnresolvedHandlers<G extends {
   const pending = graph.routes.filter(r => !bound.has(r.id) && !r.handlerFile && /^[\w$.#@:/]+[!?]?$/.test(r.handler) && !/anonymous/.test(r.handler))
   if (!pending.length) return graph
   const syms = [...new Set(pending.map(r => splitHandler(r.handler).sym))]
-  const cg = createPolyglotCodeGraph('', { files: files.filter(f => syms.some(s => f.content.includes(s))) })
+  const cg = createBestEffortCodeGraph('', { files: files.filter(f => syms.some(s => f.content.includes(s))),
+    enableAstGrep: process.env.KOVO_CODEGRAPH_AST_GREP === '1' ? undefined : false }) // ast-grep opt-in until the Layer 1+2 dogfood gate
   for (const route of pending) {
     const defs = cg.findDefinitions(route.handler, { limit: 8 }).filter(d => d.kind !== 'class')
     const sameFile = defs.filter(d => d.file === route.file)
