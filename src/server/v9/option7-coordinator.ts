@@ -155,6 +155,8 @@ const SOURCE_TOOLS: ReadonlySet<string> = new Set(['read_source', 'grep_source',
 const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
 const WAVE2_MIN_WALL_FRACTION = 0.25, WAVE2_MIN_USD_FRACTION = 0.2, WAVE2_MAX_BRANCHES = 4, WAVE2_MAX_SLICE_TURNS = 20, WAVE2_MAX_ROUNDS = 3
 const WAVE2_MIN_TURNS_PER_BRANCH = 12, WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }, LEAD_MARKET_TURN_RESULT = '{"ok":true,"handledBy":"lead_market"}'
+/** Tools outside a lead-market turn's offered vocabulary are never executed; the durable transcript must say so, never a fabricated success. */
+const leadMarketNotOfferedResult = (tool: string): string => JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy: 'lead_market', detail: `${tool.slice(0, 64)} is not offered on this lead-market turn; it was ignored and not executed` })
 type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]
   mutation2xx: Set<string>; minted: Set<string>; origins: Set<string>; raceAnomalies: number; recent: string[]; wave2Slices: number; scoreAtLastSlice: number; authBoundary: Set<string> }
 const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
@@ -767,7 +769,7 @@ class Option7Engine implements Option7ToolContext {
   /** Lead-market specialist + proof-synthesizer LLM turns count in `turnsExecuted` and reach `onTurn`, so turnsUsed > 0 => durable transcript turns > 0. */
   private recordedLeadMarketDriver(driver: Option7TurnDriver): Option7TurnDriver {
     return async req => {
-      const actions = await driver({ ...req, messages: this.withLiveWorldState(req.messages, 'user') }), turnsExecuted = ++this.counts.turnsExecuted, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, LEAD_MARKET_TURN_RESULT) })
+      const actions = await driver({ ...req, messages: this.withLiveWorldState(req.messages, 'user') }), turnsExecuted = ++this.counts.turnsExecuted, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, req.toolNames.includes(tool) ? LEAD_MARKET_TURN_RESULT : leadMarketNotOfferedResult(tool)) })
       this.emitTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, turnsExecuted, entries }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE); return actions
     }
   }
