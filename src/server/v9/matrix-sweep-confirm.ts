@@ -20,7 +20,7 @@ import {
   type MatrixSweepAnomaly, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse, type MatrixSweepResult,
   type MatrixSweepTelemetry, type MatrixSweepTransport,
 } from './matrix-sweep.ts'
-import { buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, extractNestedCollectionTemplates, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint } from './matrix-sweep-protocol-slots.ts'
+import { buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, collectBaselineSeedCandidates, extractNestedCollectionTemplates, harvestSeedRedirectIds, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint, seedDeniedPrefixOf } from './matrix-sweep-protocol-slots.ts'
 import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, effectKindForOp, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
 export { extractRouteHintsFromObligationFile }
 import { buildWorkspaceAuditMatrix } from './multirepo-layout.ts'
@@ -57,16 +57,10 @@ const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
 const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const PROFILE_PATH_RE = /(?:^|\/)(?:me|self|profile|account|session|membership|settings|viewer)(?:\/|$)/i
 const CREATE_SEG_RE = /(?:^|[._/-])(?:create|new|add)$/i
-const SEED_API_PREFIX_RE = /^\/(?:api|v\d+|trpc|rest)(?:\/|$)/i
-const SEED_HIGH_VALUE_RE = /(?:^|[._/-])(?:list|all|index|get|find|me|viewer|org|orgs|organization|organizations|team|teams|workspace|workspaces|project|projects|document|documents|survey|surveys|item|items|user|users|member|members|environment|environments|company|companies|people|person|task|tasks|note|notes|opportunity|opportunities|template|templates|webhook|webhooks|role|roles|apikey|apikeys)(?:$|[._/-])/i
-const SEED_TRPC_MUTATE_RE = /(?:^|[._/-])(?:create|delete|remove|update|set|add|invite|revoke|rotate|logout|signout|mutate|archive|destroy)(?:$|[._/-])/i
-const SEED_TRPC_EMPTY_INPUT = '?input=%7B%22json%22%3A%7B%7D%7D'
 const GQL_CONNECTION_RETRY_RE = /(?:cannot query field ["']?id["']?|connection|edges)/i
-const SEED_SKIP_PATH_RE = /(?:^\/(?:_next|assets|static|favicon|robots\.txt|sitemap|login|logout|signin|signout|signup|auth\/)|\.(?:js|mjs|cjs|css|map|png|jpg|jpeg|gif|svg|ico|webp|woff|woff2|ttf|eot)$)/i
-const SEED_SESSION_ALLOW_RE = /^\/(?:api\/(?:v\d+\/)?)?(?:auth\/session|me)$/i
 const SEED_SESSION_FALLBACK_PATHS: readonly string[] = ['/api/auth/session', '/api/v1/me', '/api/me']
 const SEED_PARAM_SEG_RE = /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[[A-Za-z_][A-Za-z0-9_]*\])/
-const MAX_CONFIRM_DURATION_MS = 25_000, PER_REQ_TIMEOUT_MS = 5_000, DEFAULT_SEED_MAX_ROUTES = 16, DEFAULT_SEED_DURATION_MS = 8_000
+const MAX_CONFIRM_DURATION_MS = 25_000, PER_REQ_TIMEOUT_MS = 5_000, DEFAULT_SEED_MAX_ROUTES = 32, DEFAULT_SEED_DURATION_MS = 8_000, MAX_CONSECUTIVE_SEED_DENIALS_PER_PREFIX = 2
 
 const mintTenancyCanary = (): string => `kovo_tc_${randomBytes(16).toString('hex')}`
 const mintReadbackMarker = (): string => `kovo_rb_${randomBytes(12).toString('hex')}`
@@ -109,24 +103,12 @@ export interface SeedAuthenticatedBaselinesResult {
   readonly victimOwnerId: string | null; readonly attempted: number; readonly succeeded: number
 }
 
-function parentCollectionPath(pathTemplate: string): { path: string; entityKind: string } | null {
-  const clean = pathTemplate.split('?')[0]?.trim() ?? ''
-  if (!SEED_PARAM_SEG_RE.test(clean) || !SEED_API_PREFIX_RE.test(clean)) return null
-  const segs = clean.split('/').filter(Boolean)
-  if (segs.length < 2 || !SEED_PARAM_SEG_RE.test(segs[segs.length - 1]!)) return null
-  const parentSegs = segs.slice(0, -1)
-  if (parentSegs.some(s => SEED_PARAM_SEG_RE.test(s))) return null
-  const last = parentSegs[parentSegs.length - 1]!.toLowerCase()
-  if (/^(?:api|v\d+|trpc|graphql|rest)$/i.test(last)) return null
-  return { path: `/${parentSegs.join('/')}`, entityKind: last.replace(/s$/, '') }
-}
-
 /** Shared bounded authenticated baseline seeder (used by BOTH `--no-llm` and live agentic `Option7Engine.runMatrixSweep()`). */
 export async function seedAuthenticatedBaselines(input: SeedAuthenticatedBaselinesInput): Promise<SeedAuthenticatedBaselinesResult> {
   const { victimOwner } = resolveMatrixSweepActors(input.principals)
   if (!victimOwner || (!input.wireCatalog && !input.personaLedger)) return { victimOwnerId: victimOwner?.id ?? null, attempted: 0, succeeded: 0 }
   const now = input.now ?? (() => Date.now()), startedAt = now()
-  const maxRoutes = Math.max(1, Math.min(24, Math.floor(input.maxRoutes ?? DEFAULT_SEED_MAX_ROUTES)))
+  const maxRoutes = Math.max(1, Math.min(48, Math.floor(input.maxRoutes ?? DEFAULT_SEED_MAX_ROUTES)))
   const maxDurationMs = Math.max(500, Math.floor(input.maxDurationMs ?? DEFAULT_SEED_DURATION_MS))
   const allowed = new Set<string>(
     (input.allowedOrigins.length > 0 ? input.allowedOrigins : input.routes.map(r => r.origin))
@@ -139,8 +121,7 @@ export async function seedAuthenticatedBaselines(input: SeedAuthenticatedBaselin
     if (normTenant(parsePersonaIdentity(ex.personaLabel).tenant) !== victimOwner.tenant) continue
     const o = ex.origin.trim().toLowerCase()
     if (ex.method.toUpperCase() === 'GET') {
-      alreadySeeded.add(`${o} ${ex.path.split('?')[0] ?? ex.path}`)
-      alreadySeeded.add(`${o} ${ex.pathTemplate}`)
+      alreadySeeded.add(`${o} ${ex.path.split('?')[0] ?? ex.path}`); alreadySeeded.add(`${o} ${ex.pathTemplate}`)
     } else if (ex.redactedBodySkeleton?.kind === 'graphql' && ex.redactedBodySkeleton.graphqlQuery) {
       const dec = decodeProtocolRequest({ origin: o, method: ex.method, path: ex.path, headers: { 'content-type': 'application/json' }, body: { query: ex.redactedBodySkeleton.graphqlQuery } })
       seededGqlOps.add(`${o} ${dec.operationKey}`)
@@ -149,48 +130,43 @@ export async function seedAuthenticatedBaselines(input: SeedAuthenticatedBaselin
   const victimLedgerKinds = new Set<string>(
     (input.personaLedger?.list() ?? []).filter(e => normTenant(e.tenant) === victimOwner.tenant).map(e => e.entityKind.trim().toLowerCase().replace(/s$/, '')),
   )
-
-  const candidates: Array<{ origin: string; path: string; prio: number }> = [], seen = new Set<string>()
-  const push = (origin: string, path: string, prio: number): void => {
-    const clean = path.split('?')[0] ?? path, key = `${origin} ${clean}`
-    if (seen.has(key) || alreadySeeded.has(key)) return
-    seen.add(key); candidates.push({ origin, path, prio })
-  }
-  for (const r of input.routes) {
-    const origin = r.origin.trim().toLowerCase(), path = r.pathTemplate.split('?')[0]?.trim() ?? ''
-    const method = r.method.toUpperCase()
-    const isReadOnlySession = method === 'GET' && SEED_SESSION_ALLOW_RE.test(path)
-    if (!allowed.has(origin) || !path.startsWith('/') || path.includes('*') || (!isReadOnlySession && (r.isAuthInfra || SEED_SKIP_PATH_RE.test(path)))) continue
-    if (method === 'GET' && !SEED_PARAM_SEG_RE.test(path)) {
-      if (path === '/') { if (input.routes.length === 1) push(origin, path, 4); continue }
-      if (isTrpcPath(path) && SEED_TRPC_MUTATE_RE.test(path)) continue
-      const isApi = SEED_API_PREFIX_RE.test(path)
-      const wirePath = isTrpcPath(path) ? `${path}${SEED_TRPC_EMPTY_INPUT}` : path
-      push(origin, wirePath, isReadOnlySession ? 0 : isApi ? (SEED_HIGH_VALUE_RE.test(path) ? 0 : 1) : 3)
-    } else if (method === 'GET') {
-      const parent = parentCollectionPath(path)
-      if (parent && !victimLedgerKinds.has(parent.entityKind)) push(origin, parent.path, 2)
-    }
-  }
-  candidates.sort((a, b) => a.prio - b.prio || a.path.localeCompare(b.path) || a.origin.localeCompare(b.origin))
+  const { candidates, seen } = collectBaselineSeedCandidates(input.routes, allowed, alreadySeeded, victimLedgerKinds, Boolean(input.personaLedger))
+  const nestedTemplates = input.personaLedger ? extractNestedCollectionTemplates(input.routes, allowed) : []
+  const pass2Reserve = input.personaLedger
+    ? (maxRoutes > 6 ? Math.min(Math.max(6, Math.min(nestedTemplates.length + SEED_SESSION_FALLBACK_PATHS.length + allowed.size, 12)), maxRoutes - 2) : Math.floor(maxRoutes / 2))
+    : 0
+  const pass1Limit = Math.max(1, maxRoutes - pass2Reserve), consecutiveDeniedByPrefix = new Map<string, number>()
 
   let attempted = 0, succeeded = 0
-  const canContinue = (): boolean => attempted < maxRoutes && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null && (now() - startedAt) < maxDurationMs
-  const runSeedReq = async (origin: string, method: string, path: string, body?: string): Promise<{ ok: boolean; bodyText?: string }> => {
-    if (!canContinue() || input.hostBreaker?.check(origin).quarantined) return { ok: false }
+  const canContinue = (limit = maxRoutes): boolean => attempted < limit && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null && (now() - startedAt) < maxDurationMs
+  const runSeedReq = async (
+    origin: string, method: string, path: string, body?: string, opts?: { readonly limit?: number; readonly accept?: string },
+  ): Promise<{ ok: boolean; bodyText?: string }> => {
+    if (!canContinue(opts?.limit ?? maxRoutes) || input.hostBreaker?.check(origin).quarantined) return { ok: false }
+    const deniedPrefix = method.toUpperCase() === 'GET' ? seedDeniedPrefixOf(origin, path) : null
+    if (deniedPrefix && (consecutiveDeniedByPrefix.get(deniedPrefix) ?? 0) >= MAX_CONSECUTIVE_SEED_DENIALS_PER_PREFIX) return { ok: false }
     attempted += 1
-    const headers: Record<string, string> = { accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }
+    const headers: Record<string, string> = { accept: opts?.accept ?? 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }
     try {
       const send = () => input.transport({ origin, method, path, headers, ...(body !== undefined ? { body } : {}), principalId: victimOwner.id })
       const res = input.hostBreaker
         ? await sendThroughHostBreaker(input.hostBreaker, origin, { aborted: () => Boolean(input.signal?.aborted), emitQuarantined: () => undefined }, send)
         : await send()
+      if (deniedPrefix) consecutiveDeniedByPrefix.set(deniedPrefix, res.status === 401 || res.status === 403 ? (consecutiveDeniedByPrefix.get(deniedPrefix) ?? 0) + 1 : 0)
+      const harvested = harvestSeedRedirectIds(input.personaLedger, origin, victimOwner.id, res)
+      if (res.status >= 300 && res.status < 400) {
+        if (harvested > 0) { succeeded += 1; return { ok: true, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) } }
+        return { ok: false, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) }
+      }
       if (res.status < 200 || res.status >= 300) return { ok: false, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) }
       const decoded = decodeProtocolResponse(
         decodeProtocolRequest({ origin, method, path, headers, ...(body !== undefined ? { body } : {}) }),
         { status: res.status, ...(res.headers ? { headers: res.headers } : {}), ...(res.bodyText !== undefined ? { body: res.bodyText } : {}) },
       )
-      if (decoded.outcome !== 'ok') return { ok: false, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) }
+      if (decoded.outcome !== 'ok') {
+        if (harvested > 0) { succeeded += 1; return { ok: true, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) } }
+        return { ok: false, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) }
+      }
       succeeded += 1
       input.personaLedger?.ingestLiveResponse({ origin, method, path, status: res.status, ownerPersona: victimOwner.id, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) })
       input.wireCatalog?.record({ origin, method, path, requestHeaders: headers, ...(body !== undefined ? { requestBody: body } : {}), responseStatus: res.status, ...(res.headers ? { responseHeaders: res.headers } : {}), ...(res.bodyText !== undefined ? { responseBody: res.bodyText } : {}), personaLabel: victimOwner.id })
@@ -198,34 +174,31 @@ export async function seedAuthenticatedBaselines(input: SeedAuthenticatedBaselin
     } catch { return { ok: false } }
   }
 
-  // Pass 1: high-value top-level API / tRPC / REST collection GETs (prio <= 2).
   for (const cand of candidates.filter(c => c.prio <= 2)) {
-    if (!canContinue()) break
-    await runSeedReq(cand.origin, 'GET', cand.path)
+    if (!canContinue(pass1Limit)) break
+    await runSeedReq(cand.origin, 'GET', cand.path, undefined, { limit: pass1Limit })
   }
-
-  // GraphQL list/viewer baseline POST queries from SDL operations.
   for (const spec of buildGraphqlBaselineSeedSpecs(input.sdlOperations ?? [], input.routes, allowed)) {
-    if (!canContinue()) break
+    if (!canContinue(pass1Limit)) break
     if (seededGqlOps.has(`${spec.origin} ${spec.operationKey}`)) continue
-    const first = await runSeedReq(spec.origin, 'POST', spec.path, spec.body)
+    const first = await runSeedReq(spec.origin, 'POST', spec.path, spec.body, { limit: pass1Limit })
     if (!first.ok && spec.connectionRetryBody && first.bodyText && GQL_CONNECTION_RETRY_RE.test(first.bodyText)) {
-      await runSeedReq(spec.origin, 'POST', spec.path, spec.connectionRetryBody)
+      await runSeedReq(spec.origin, 'POST', spec.path, spec.connectionRetryBody, { limit: pass1Limit })
     }
   }
-
-  // Pass 2: nested parent collection GETs materialized from Pass 1 ledger IDs (e.g. Next.js App Router).
   if (canContinue() && input.personaLedger) {
-    const nestedTemplates = extractNestedCollectionTemplates(input.routes, allowed)
+    for (const origin of allowed) {
+      if (!canContinue()) break
+      const rootKey = `${origin} /`; if (seen.has(rootKey)) continue
+      seen.add(rootKey); await runSeedReq(origin, 'GET', '/', undefined, { accept: 'text/html,application/json' })
+    }
     let victimEntries = input.personaLedger.list().filter(e => normTenant(e.tenant) === victimOwner.tenant)
     if (nestedTemplates.length > 0 && !nestedTemplates.some(n => materializeMultiParamPath(n.template, null, victimEntries))) {
       for (const origin of new Set(nestedTemplates.map(n => n.origin))) {
         for (const p of SEED_SESSION_FALLBACK_PATHS) {
           if (!canContinue()) break
-          const key = `${origin} ${p}`
-          if (seen.has(key) || alreadySeeded.has(key)) continue
-          seen.add(key)
-          await runSeedReq(origin, 'GET', p)
+          const key = `${origin} ${p}`; if (seen.has(key) || alreadySeeded.has(key)) continue
+          seen.add(key); await runSeedReq(origin, 'GET', p)
         }
       }
       victimEntries = input.personaLedger.list().filter(e => normTenant(e.tenant) === victimOwner.tenant)
@@ -235,15 +208,11 @@ export async function seedAuthenticatedBaselines(input: SeedAuthenticatedBaselin
         if (!canContinue()) break
         const materialized = materializeMultiParamPath(nested.template, null, victimEntries)
         if (!materialized) continue
-        const key = `${nested.origin} ${materialized}`
-        if (seen.has(key) || alreadySeeded.has(key)) continue
-        seen.add(key)
-        await runSeedReq(nested.origin, 'GET', materialized)
+        const key = `${nested.origin} ${materialized}`; if (seen.has(key) || alreadySeeded.has(key)) continue
+        seen.add(key); await runSeedReq(nested.origin, 'GET', materialized)
       }
     }
   }
-
-  // Remaining low-priority non-API routes (prio >= 3) if budget remains.
   for (const cand of candidates.filter(c => c.prio >= 3)) {
     if (!canContinue()) break
     await runSeedReq(cand.origin, 'GET', cand.path)
@@ -748,7 +717,7 @@ export async function runOption7MatrixSweepPipeline(deps: Option7MatrixSweepPipe
     ...(boundLeads ? { policyLeads: boundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}),
     ...(deps.precomputedAuthXRay !== undefined ? { precomputedAuthXRay: deps.precomputedAuthXRay } : {}),
   })
-  await seedAuthenticatedBaselines({
+  const seedRes = await seedAuthenticatedBaselines({
     transport: deps.transport, routes, principals: deps.principals, allowedOrigins: deps.allowedOrigins,
     wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}),
     ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}),
@@ -778,7 +747,14 @@ export async function runOption7MatrixSweepPipeline(deps: Option7MatrixSweepPipe
     ...(deps.onConfirmed ? { onConfirmed: deps.onConfirmed } : {}), ...(deps.onEvent ? { onEvent: deps.onEvent } : {}),
     ...(preConf.confirmedOpKeys.size > 0 ? { preConfirmedOpKeys: preConf.confirmedOpKeys } : {}),
   }) : null
-  const merged: MatrixSweepResult = (conf || preConf.confirmed.length > 0) ? { ...res, confirmedCount: preConf.confirmed.length + (conf?.confirmed.length ?? 0) } : res
+  const seededObjectsCount = deps.personaLedger?.list().length ?? seedRes.succeeded
+  const enrichedRoutesCount = routes.length
+  const merged: MatrixSweepResult = {
+    ...res,
+    ...((conf || preConf.confirmed.length > 0) ? { confirmedCount: preConf.confirmed.length + (conf?.confirmed.length ?? 0) } : {}),
+    seededObjectsCount,
+    enrichedRoutesCount,
+  }
   const telemetry = formatMatrixSweepSummary(merged, deps.allowedOrigins[0] ?? 'http://127.0.0.1')
   return { result: merged, remainingLeads: conf ? conf.remainingLeads : res.leadsProduced, telemetry }
 }

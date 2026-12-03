@@ -70,6 +70,14 @@ export interface LiveResponseIngestInput {
   readonly secrets?: readonly NamedSecret[]
 }
 
+export interface RedirectOrPathIngestInput {
+  readonly origin: string
+  readonly urlOrPath: string
+  readonly ownerPersona: string
+  readonly status?: number
+  readonly secrets?: readonly NamedSecret[]
+}
+
 const MAX_DEEP_DEPTH = 14
 const MAX_VISITED_NODES = 512
 const MAX_ARRAY_ITEMS = 24
@@ -111,6 +119,49 @@ const WRAPPER_OBJECT_KEYS: ReadonlySet<string> = new Set([
 const GENERIC_PATH_SEGMENTS: ReadonlySet<string> = new Set([
   'api', 'v1', 'v2', 'v3', 'v4', 'rest', 'graphql', 'trpc', 'rpc', 'actions', 'create', 'new', 'list', 'get', 'update', 'delete',
 ])
+
+const AUTH_REDIRECT_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|signup|sign-up|logout|signout|auth|api\/auth|oauth|register|forgot-password|reset-password|verify-email)(?:\/|$)/i
+
+const PATH_PARENT_SEGMENT_MAP: Readonly<Record<string, { readonly entityKind: string; readonly fieldName: string }>> = {
+  environment: { entityKind: 'environment', fieldName: 'environmentId' },
+  environments: { entityKind: 'environment', fieldName: 'environmentId' },
+  organization: { entityKind: 'organization', fieldName: 'organizationId' },
+  organizations: { entityKind: 'organization', fieldName: 'organizationId' },
+  organisation: { entityKind: 'organization', fieldName: 'organizationId' },
+  organisations: { entityKind: 'organization', fieldName: 'organizationId' },
+  org: { entityKind: 'organization', fieldName: 'organizationId' },
+  orgs: { entityKind: 'organization', fieldName: 'organizationId' },
+  project: { entityKind: 'project', fieldName: 'projectId' },
+  projects: { entityKind: 'project', fieldName: 'projectId' },
+  workspace: { entityKind: 'workspace', fieldName: 'workspaceId' },
+  workspaces: { entityKind: 'workspace', fieldName: 'workspaceId' },
+  team: { entityKind: 'team', fieldName: 'teamId' },
+  teams: { entityKind: 'team', fieldName: 'teamId' },
+  survey: { entityKind: 'survey', fieldName: 'surveyId' },
+  surveys: { entityKind: 'survey', fieldName: 'surveyId' },
+  document: { entityKind: 'document', fieldName: 'documentId' },
+  documents: { entityKind: 'document', fieldName: 'documentId' },
+  folder: { entityKind: 'folder', fieldName: 'folderId' },
+  folders: { entityKind: 'folder', fieldName: 'folderId' },
+  account: { entityKind: 'account', fieldName: 'accountId' },
+  accounts: { entityKind: 'account', fieldName: 'accountId' },
+  tenant: { entityKind: 'tenant', fieldName: 'tenantId' },
+  tenants: { entityKind: 'tenant', fieldName: 'tenantId' },
+  company: { entityKind: 'company', fieldName: 'companyId' },
+  companies: { entityKind: 'company', fieldName: 'companyId' },
+  space: { entityKind: 'space', fieldName: 'spaceId' },
+  spaces: { entityKind: 'space', fieldName: 'spaceId' },
+  site: { entityKind: 'site', fieldName: 'siteId' },
+  sites: { entityKind: 'site', fieldName: 'siteId' },
+  app: { entityKind: 'app', fieldName: 'appId' },
+  apps: { entityKind: 'app', fieldName: 'appId' },
+  group: { entityKind: 'group', fieldName: 'groupId' },
+  groups: { entityKind: 'group', fieldName: 'groupId' },
+  member: { entityKind: 'member', fieldName: 'memberId' },
+  members: { entityKind: 'member', fieldName: 'memberId' },
+  user: { entityKind: 'user', fieldName: 'userId' },
+  users: { entityKind: 'user', fieldName: 'userId' },
+}
 
 const PREFIX_TO_ENTITY: Readonly<Record<string, string>> = {
   org: 'organization', env: 'environment', seg: 'segment', srv: 'survey', surv: 'survey',
@@ -482,6 +533,57 @@ export class PersonaObjectLedger {
         ...(isCreateOrMut ? { sampleMutateTemplate: template } : { sampleReadTemplate: template }),
       }
       if (this.record(entry, input.secrets ?? [])) recorded.push(entry)
+    }
+    return recorded
+  }
+
+  /**
+   * Harvest parent entity IDs from authenticated same-origin redirect `Location` targets or 2xx final URLs
+   * (e.g. `/environments/<id>/surveys`, `/organizations/<id>/projects/<id>`).
+   * Strictly ignores unauthenticated/login/auth redirects, cross-origin URLs, and 4xx/5xx responses.
+   */
+  ingestRedirectOrPathIds(input: RedirectOrPathIngestInput): PersonaObjectEntry[] {
+    if (input.status !== undefined && (input.status < 200 || input.status >= 400)) return []
+    const ownerPersona = input.ownerPersona.trim()
+    if (!ownerPersona) return []
+    const { tenant, role } = parsePersonaIdentity(ownerPersona, this.personaMeta)
+    if (role === 'anon' || tenant === 'public' || tenant === 'unresolved') return []
+    const rawTarget = input.urlOrPath.trim()
+    if (!rawTarget || rawTarget.startsWith('#') || /^(?:javascript|data|mailto):/i.test(rawTarget)) return []
+    let pathname: string
+    try {
+      const base = new URL(input.origin)
+      const parsed = new URL(rawTarget, base)
+      if (parsed.origin.toLowerCase() !== base.origin.toLowerCase()) return []
+      pathname = parsed.pathname
+    } catch {
+      return []
+    }
+    if (!pathname || AUTH_REDIRECT_PATH_RE.test(pathname)) return []
+    const segs = pathname.split('/').filter(Boolean)
+    const secrets = input.secrets ?? []
+    const recorded: PersonaObjectEntry[] = []
+    for (let i = 0; i < segs.length - 1; i += 1) {
+      const meta = PATH_PARENT_SEGMENT_MAP[segs[i]!.toLowerCase()]
+      if (!meta) continue
+      let decoded = segs[i + 1]!
+      try { decoded = decodeURIComponent(decoded) } catch { /* keep raw segment */ }
+      const lowerVal = decoded.trim().toLowerCase()
+      if (!lowerVal || lowerVal in PATH_PARENT_SEGMENT_MAP || GENERIC_PATH_SEGMENTS.has(lowerVal)) continue
+      const cleanId = isSafeNonSecretEntityId(decoded, false, secrets)
+      if (!cleanId) continue
+      const entry: PersonaObjectEntry = {
+        resourceId: cleanId,
+        entityKind: meta.entityKind,
+        ownerPersona,
+        tenant,
+        role,
+        fieldName: meta.fieldName,
+        mintSource: 'resource_harvest',
+        origin: input.origin.toLowerCase(),
+      }
+      if (this.record(entry, secrets)) recorded.push(entry)
+      i += 1
     }
     return recorded
   }
