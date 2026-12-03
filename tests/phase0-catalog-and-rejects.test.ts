@@ -35,7 +35,7 @@ process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
 const ORIGIN = 'http://127.0.0.1:4810'
 const SECRET = 'sk-live-phase0-canary-7f3c9a21b4d8e6f0'
-const VALID_SCRIPT = 'export default async function (ctx) { await ctx.http({ method: "GET", path: "/" }) }'
+const VALID_SCRIPT = 'export default async function (ctx) { const r = await ctx.http({ method: "GET", path: "/" }); ctx.expect.status(r, 200); return ctx.result({ title: "t" }) }'
 
 // Same acceptance logic as the dogfood scorecard (`scripts/oss-dogfood-vm.sh` enumCode): strict snake_case, no hex runs.
 const scorecardAccepts = (v: unknown): boolean => typeof v === 'string' && v.length <= 64 && VERIFY_REJECT_CODE_RE.test(v) && !/[0-9a-f]{16,}/.test(v)

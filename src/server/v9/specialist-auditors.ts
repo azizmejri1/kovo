@@ -16,7 +16,7 @@ import type { ContextMessage } from './context-fork.ts'
 import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
-import { escalateStuckLead, isLeadEligibleForEscalation, type FailedTraceEntry } from './proof-synthesizer.ts'
+import { escalateStuckLead, isLeadEligibleForEscalation, type FailedTraceEntry, type ProofSynthesisSubmitVerdict } from './proof-synthesizer.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { SpendController, type SpendControllerTelemetry } from './spend-controller.ts'
 import type { WorkflowPlan } from './workflow-synthesizer.ts'
@@ -504,14 +504,17 @@ export interface LeadMarketSweepInput {
     readonly kernelRejectReasons: readonly string[]
     readonly failedTrace: readonly FailedTraceEntry[]
     readonly hitSetupWall?: boolean
+    /** Optional bounded source snippet of the handler under test for Tier-2 proof synthesis. */
+    readonly handlerSlice?: string
     /** Model turns the focused branch actually executed (`0` = the turn driver served nothing for this lead). */
     readonly turnsUsed?: number
     /** True when the turn driver reported exhaustion (turn ceiling / budget / deadline) during the branch. */
     readonly driverExhausted?: boolean
   }>
+  readonly resolveHandlerSlice?: (lead: ExecutableLead) => string | undefined
   readonly submitVerifyScript?: (req: {
     readonly script: string; readonly title: string; readonly vulnClass: string; readonly leadId: string
-  }) => Promise<{ readonly confirmed: boolean; readonly reason: string; readonly findingId?: string }>
+  }) => Promise<ProofSynthesisSubmitVerdict>
   readonly onNote?: (note: string) => void
 }
 
@@ -533,6 +536,42 @@ export function detectLeadSetupWall(
   if (outcome.failedTrace.length < SETUP_WALL_MIN_LIVE_ATTEMPTS) return false
   if (outcome.kernelRejectReasons.length >= 1) return true
   return outcome.failedTrace.every(t => !(t.status >= 200 && t.status < 300))
+}
+
+const MAX_LEAD_HANDLER_SLICE_CHARS = 4_000
+
+/** Resolve a bounded handler context slice for Tier-2 ProofSynthesizer from branch output, resolver, or lead metadata. */
+function resolveLeadHandlerSlice(
+  lead: ExecutableLead,
+  asset: CrownJewelAsset,
+  outcome: { readonly handlerSlice?: string },
+  input: Pick<LeadMarketSweepInput, 'resolveHandlerSlice' | 'obligations' | 'codeAuditHypotheses'>,
+): string | undefined {
+  if (typeof outcome.handlerSlice === 'string' && outcome.handlerSlice.trim().length > 0) {
+    return outcome.handlerSlice.trim().slice(0, MAX_LEAD_HANDLER_SLICE_CHARS)
+  }
+  const resolved = input.resolveHandlerSlice?.(lead)
+  if (typeof resolved === 'string' && resolved.trim().length > 0) {
+    return resolved.trim().slice(0, MAX_LEAD_HANDLER_SLICE_CHARS)
+  }
+  const parts: string[] = []
+  const fileLoc = lead.handlerFileLine?.trim()
+  const normLeadPath = lead.pathTemplate ? normalizePathTemplate(lead.pathTemplate) : ''
+  for (const ob of input.obligations ?? []) {
+    const loc = `${ob.file}:${ob.line}`
+    if ((fileLoc && loc === fileLoc) || (lead.obligationKind && ob.kind === lead.obligationKind && fileLoc?.startsWith(ob.file))) {
+      parts.push(`[${ob.kind}] ${loc} (${ob.enclosingSymbol}, model=${ob.model}): missing=${ob.missingPredicates.join(',') || ob.secondaryFkFields.join(',')} — ${ob.summary}`)
+    }
+  }
+  for (const hyp of [...(input.codeAuditHypotheses ?? []), ...(asset.codeAuditHypotheses ?? [])]) {
+    const loc = hyp.file ? (hyp.line !== undefined ? `${hyp.file}:${hyp.line}` : hyp.file) : ''
+    const pathHit = Boolean(normLeadPath && hyp.pathTemplate && normalizePathTemplate(hyp.pathTemplate) === normLeadPath)
+    if ((fileLoc && loc === fileLoc) || pathHit) {
+      parts.push([loc ? `[${loc}]` : '', hyp.summary, hyp.detail ? `\n${hyp.detail}` : ''].filter(Boolean).join(' '))
+    }
+  }
+  const unique = [...new Set(parts)].join('\n').trim()
+  return unique.length > 0 ? unique.slice(0, MAX_LEAD_HANDLER_SLICE_CHARS) : undefined
 }
 
 export interface LeadMarketSweepResult {
@@ -661,13 +700,19 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
           }
           if (escalateNow && input.turnDriver && input.submitVerifyScript) {
             market.markEscalated(lead.id)
+            const targetOrigin = lead.origin ?? asset.origins[0] ?? input.allowedOrigins[0]
+            const handlerSlice = resolveLeadHandlerSlice(lead, asset, outcome, input)
             const synth = await escalateStuckLead({
               lead,
               asset,
               failedTrace: outcome.failedTrace,
+              ...(targetOrigin ? { targetOrigin } : {}),
+              availablePersonas: input.principals,
+              ...(handlerSlice ? { handlerSlice } : {}),
               turnDriver: input.turnDriver,
               submitVerifyScript: input.submitVerifyScript,
               spendController: spend,
+              shouldStop: activeStopReason,
               ...(input.signal ? { signal: input.signal } : {}),
             })
             market.resolveEscalation(lead.id, synth.confirmed)
