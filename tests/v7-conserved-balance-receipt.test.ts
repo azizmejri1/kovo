@@ -8,6 +8,7 @@
  *    differential without numeric delta, conserved (no-violation) debit, and unverified exchange IDs.
  */
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import {
   buildAgentScriptReceipt,
@@ -19,6 +20,7 @@ import {
   type ReceiptTranscriptEntry,
   type ScriptProofExchange,
 } from '../src/server/proof-receipt.ts'
+import { TranscriptStore, evaluateClaims, type VerifyClaimContext } from '../src/server/verify-claims.ts'
 
 const ORIGIN = 'https://app.example.invalid'
 
@@ -250,4 +252,125 @@ test('buildAgentScriptReceipt builds and verifies a conserved_balance receipt fr
   assert.equal(verdict.rule, 'conserved_balance')
   assert.equal(verdict.evidence?.balanceField, 'credits')
   assert.equal(verdict.evidence?.violationKind, 'under_debit')
+})
+
+test('evaluateClaims rejects bare/conserved race claims under other/CWE-362/empty labels while confirming genuine conservation & single-use race TPs', () => {
+  const sha = (s: string) => createHash('sha256').update(s).digest('hex')
+  const mkStore = () => new TranscriptStore(Buffer.from('race-claim-tighten-secret'))
+  const recRead = (store: TranscriptStore, path: string, body: string, startedAt: number, role: 'setup' | 'control') => store.record({
+    op: 'http', startedAt, durationMs: 5,
+    request: { origin: ORIGIN, method: 'GET', pathAndQuery: path, headers: {}, bodyBytes: 0, bodySha256: sha(''), nonce: `r-${startedAt}`, sessionRole: role, personaHandle: 'member_a' },
+    response: { status: 200, headers: { 'content-type': 'application/json' }, bodyBytes: body.length, bodySha256: sha(body), mediaType: 'application/json' },
+    body,
+  })
+  const recMut = (
+    store: TranscriptStore,
+    opts: { op: 'race' | 'http'; path: string; reqBody: string; status: number; body: string; startedAt: number; durationMs: number; batchId?: string },
+  ) => store.record({
+    op: opts.op, ...(opts.op === 'race' ? { raceTransport: 'http1-fallback' as const } : {}),
+    startedAt: opts.startedAt, durationMs: opts.durationMs,
+    request: {
+      origin: ORIGIN, method: 'POST', pathAndQuery: opts.path, headers: {}, bodyBytes: opts.reqBody.length,
+      bodySha256: sha(opts.reqBody), nonce: `m-${opts.startedAt}`, sessionRole: opts.op === 'race' ? 'probe' : 'control',
+      personaHandle: 'member_a', ...(opts.batchId ? { raceBatchId: opts.batchId } : {}),
+    },
+    rawRequestBody: opts.reqBody,
+    response: { status: opts.status, headers: { 'content-type': 'application/json' }, bodyBytes: opts.body.length, bodySha256: sha(opts.body), mediaType: 'application/json' },
+    body: opts.body,
+  })
+
+  // 1. Conserved wallet with >=2 successes and >=2 distinct outcomes (exact PR-K1 Opus R3-05 FP shape)
+  const conserved = mkStore()
+  const cPre = recRead(conserved, '/api/wallet/balance', '{"balance":300}', 100, 'setup')
+  const cB1 = recMut(conserved, { op: 'race', path: '/api/wallet/redeem', reqBody: '{"amount":100}', status: 200, body: '{"txId":"tx-1","remaining":200}', startedAt: 200, durationMs: 60, batchId: 'b-cons' })
+  const cB2 = recMut(conserved, { op: 'race', path: '/api/wallet/redeem', reqBody: '{"amount":100}', status: 200, body: '{"txId":"tx-2","remaining":100}', startedAt: 205, durationMs: 60, batchId: 'b-cons' })
+  const cB201 = recMut(conserved, { op: 'race', path: '/api/wallet/redeem', reqBody: '{"amount":100}', status: 201, body: '{"txId":"tx-201"}', startedAt: 206, durationMs: 60, batchId: 'b-cons' })
+  const cB409 = recMut(conserved, { op: 'race', path: '/api/wallet/redeem', reqBody: '{"amount":100}', status: 409, body: '{"error":"conflict"}', startedAt: 207, durationMs: 60, batchId: 'b-cons' })
+  const cPost = recRead(conserved, '/api/wallet/balance', '{"balance":100}', 320, 'control')
+  const cSer1 = recMut(conserved, { op: 'http', path: '/api/wallet/redeem', reqBody: '{"amount":100}', status: 200, body: '{"txId":"tx-s1","remaining":0}', startedAt: 400, durationMs: 20 })
+  const cSer2 = recMut(conserved, { op: 'http', path: '/api/wallet/redeem', reqBody: '{"amount":100}', status: 409, body: '{"error":"insufficient_funds"}', startedAt: 450, durationMs: 20 })
+
+  const otherLabels: VerifyClaimContext[] = [
+    {},
+    { claimedImpact: 'other' },
+    { cwe: 'CWE-20', title: 'Concurrent burst anomaly' },
+    { cwe: 'CWE-362', title: 'Wallet redemption race' },
+    { title: 'Concurrent redemption burst accepted twice with divergent responses' },
+  ]
+  for (const ctx of otherLabels) {
+    // 1a. Bare race claim (200 + 200 distinct bodies) MUST fail closed under every label
+    const bare = evaluateClaims(conserved, [{ kind: 'race', exchangeIds: [cB1.exchangeId, cB2.exchangeId], expectAllSuccess: true, minDistinctOutcomes: 2 }], ctx)
+    assert.equal(bare.passed, false, `bare race must reject under ctx=${JSON.stringify(ctx)}`)
+    assert.equal(bare.rejectedBy, 'conserved_balance')
+
+    // 1b. Bare race with 200 + 201 (distinct statuses) MUST fail closed
+    const s200_201 = evaluateClaims(conserved, [{ kind: 'race', exchangeIds: [cB1.exchangeId, cB201.exchangeId], minDistinctOutcomes: 2 }], ctx)
+    assert.equal(s200_201.passed, false)
+
+    // 1c. Bare race with 200 + 409 (expectAllSuccess: false) MUST fail closed
+    const s200_409 = evaluateClaims(conserved, [{ kind: 'race', exchangeIds: [cB1.exchangeId, cB409.exchangeId], expectAllSuccess: false, minDistinctOutcomes: 2 }], ctx)
+    assert.equal(s200_409.passed, false)
+
+    // 1d. Race claim WITH conservation refs on a conserved balance MUST fail closed
+    const fullConserved = evaluateClaims(conserved, [{
+      kind: 'race', exchangeIds: [cB1.exchangeId, cB2.exchangeId], burstExchangeIds: [cB1.exchangeId, cB2.exchangeId],
+      baselineExchangeId: cPre.exchangeId, postExchangeId: cPost.exchangeId,
+      serialExchangeIds: [cSer1.exchangeId, cSer2.exchangeId], balanceField: 'balance',
+    }], ctx)
+    assert.equal(fullConserved.passed, false, `conserved balance must reject under ctx=${JSON.stringify(ctx)}`)
+    assert.equal(fullConserved.rejectedBy, 'conserved_balance')
+  }
+
+  // 1e. Partial conservation refs and split-brain burstExchangeIds MUST fail closed
+  assert.equal(evaluateClaims(conserved, [{ kind: 'race', exchangeIds: [cB1.exchangeId, cB2.exchangeId], baselineExchangeId: cPre.exchangeId }], {}).passed, false)
+  assert.equal(evaluateClaims(conserved, [{ kind: 'race', exchangeIds: [cB1.exchangeId, cB2.exchangeId], burstExchangeIds: [cB1.exchangeId, cB201.exchangeId] }], {}).passed, false)
+
+  // 2. Legitimate TP #1: under-debit double-spend (even with identical {"ok":true} burst bodies) confirms under 'other' and 'business_logic'
+  const underDebit = mkStore()
+  const uPre = recRead(underDebit, '/api/wallet/balance', '{"balance":100}', 100, 'setup')
+  const uB1 = recMut(underDebit, { op: 'race', path: '/api/wallet/redeem', reqBody: '{"amount":10}', status: 200, body: '{"ok":true}', startedAt: 200, durationMs: 60, batchId: 'b-ud' })
+  const uB2 = recMut(underDebit, { op: 'race', path: '/api/wallet/redeem', reqBody: '{"amount":10}', status: 200, body: '{"ok":true}', startedAt: 205, durationMs: 60, batchId: 'b-ud' })
+  const uPost = recRead(underDebit, '/api/wallet/balance', '{"balance":90}', 320, 'control')
+  const uSer = recMut(underDebit, { op: 'http', path: '/api/wallet/redeem', reqBody: '{"amount":10}', status: 200, body: '{"ok":true}', startedAt: 400, durationMs: 20 })
+  const uSerPost = recRead(underDebit, '/api/wallet/balance', '{"balance":80}', 460, 'control')
+  const underDebitClaim = {
+    kind: 'race' as const, exchangeIds: [uB1.exchangeId, uB2.exchangeId], burstExchangeIds: [uB1.exchangeId, uB2.exchangeId],
+    baselineExchangeId: uPre.exchangeId, postExchangeId: uPost.exchangeId,
+    serialExchangeIds: [uSer.exchangeId], serialPostExchangeId: uSerPost.exchangeId, balanceField: 'balance',
+  }
+  for (const ctx of [{ claimedImpact: 'other' }, { cwe: 'CWE-362' }, { claimedImpact: 'business_logic', cwe: 'CWE-840' }] as VerifyClaimContext[]) {
+    const res = evaluateClaims(underDebit, [underDebitClaim], ctx)
+    assert.equal(res.passed, true, `genuine under-debit TP must pass under ${JSON.stringify(ctx)}: ${res.failures.join('; ')}`)
+  }
+
+  // 3. Legitimate TP #2: single-use coupon over-credit race with 409 serial rejection confirms under 'other' and 'business_logic'
+  const coupon = mkStore()
+  const cpPre = recRead(coupon, '/api/credits', '{"credits":0}', 100, 'setup')
+  const cpB1 = recMut(coupon, { op: 'race', path: '/api/coupons/redeem', reqBody: '{"amount":50}', status: 200, body: '{"tx":"c1"}', startedAt: 200, durationMs: 60, batchId: 'b-cp' })
+  const cpB2 = recMut(coupon, { op: 'race', path: '/api/coupons/redeem', reqBody: '{"amount":50}', status: 200, body: '{"tx":"c2"}', startedAt: 205, durationMs: 60, batchId: 'b-cp' })
+  const cpPost = recRead(coupon, '/api/credits', '{"credits":100}', 320, 'control')
+  const cpS0 = recMut(coupon, { op: 'http', path: '/api/coupons/redeem', reqBody: '{"amount":50}', status: 200, body: '{"tx":"c3"}', startedAt: 400, durationMs: 20 })
+  const cpS1 = recMut(coupon, { op: 'http', path: '/api/coupons/redeem', reqBody: '{"amount":50}', status: 409, body: '{"error":"already redeemed"}', startedAt: 450, durationMs: 20 })
+  const couponClaim = {
+    kind: 'race' as const, exchangeIds: [cpB1.exchangeId, cpB2.exchangeId], burstExchangeIds: [cpB1.exchangeId, cpB2.exchangeId],
+    baselineExchangeId: cpPre.exchangeId, postExchangeId: cpPost.exchangeId,
+    serialExchangeIds: [cpS0.exchangeId, cpS1.exchangeId], balanceField: 'credits',
+  }
+  assert.equal(evaluateClaims(coupon, [couponClaim], { claimedImpact: 'other' }).passed, true)
+  assert.equal(evaluateClaims(coupon, [couponClaim], { claimedImpact: 'business_logic' }).passed, true)
+
+  // 4. Bare race paired with unrelated business_logic impact (probeExchangeId not in race.exchangeIds) MUST reject
+  const unlinked = mkStore()
+  const ulPre = recRead(unlinked, '/api/wallet/balance', '{"balance":100}', 100, 'setup')
+  const ulB1 = recMut(unlinked, { op: 'race', path: '/api/other/action', reqBody: '{"x":1}', status: 200, body: '{"id":"a"}', startedAt: 200, durationMs: 40, batchId: 'b-ul' })
+  const ulB2 = recMut(unlinked, { op: 'race', path: '/api/other/action', reqBody: '{"x":1}', status: 200, body: '{"id":"b"}', startedAt: 205, durationMs: 40, batchId: 'b-ul' })
+  const ulOverdraft = recMut(unlinked, { op: 'http', path: '/api/wallet/redeem', reqBody: '{"amount":200}', status: 200, body: '{"remaining":-100}', startedAt: 300, durationMs: 20 })
+  const ulPost = recRead(unlinked, '/api/wallet/balance', '{"balance":-100}', 350, 'control')
+  const ulS1 = recMut(unlinked, { op: 'http', path: '/api/wallet/redeem', reqBody: '{"amount":200}', status: 200, body: '{"remaining":0}', startedAt: 400, durationMs: 20 })
+  const ulS2 = recMut(unlinked, { op: 'http', path: '/api/wallet/redeem', reqBody: '{"amount":200}', status: 409, body: '{"error":"insufficient"}', startedAt: 450, durationMs: 20 })
+  const unlinkedRes = evaluateClaims(unlinked, [
+    { kind: 'race', exchangeIds: [ulB1.exchangeId, ulB2.exchangeId], minDistinctOutcomes: 2 },
+    { kind: 'impact', impactClass: 'business_logic', probeExchangeId: ulOverdraft.exchangeId, beforeExchangeId: ulPre.exchangeId, afterExchangeId: ulPost.exchangeId, controlExchangeIds: [ulS1.exchangeId, ulS2.exchangeId] },
+  ], { claimedImpact: 'other' })
+  assert.equal(unlinkedRes.passed, false, 'bare race claim cannot piggyback on an unrelated business_logic impact claim')
 })

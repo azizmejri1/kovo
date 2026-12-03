@@ -591,7 +591,8 @@ test('R3-13 verify-claims.ts migrated OracleSpec dispatch evaluates timing, oob,
   })
   assert.equal(evaluateClaims(store, [{ kind: 'oob', exchangeId: oobMint.exchangeId }], {}).passed, true)
 
-  // Race: idempotent identical outcomes must fail closed; divergent outcomes pass claim check.
+  // Race: idempotent identical outcomes AND bare divergent-body bursts without conservation evidence
+  // MUST fail closed under 'other'/empty labels; only host-verified conserved_balance passes.
   const r1 = store.record({
     op: 'http2',
     startedAt: 10000,
@@ -617,7 +618,46 @@ test('R3-13 verify-claims.ts migrated OracleSpec dispatch evaluates timing, oob,
     body: '{"redeemed":2}',
   })
   assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [r1.exchangeId, r2.exchangeId], mode: 'h2-single-packet' }], {}).passed, false)
-  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [r1.exchangeId, r3.exchangeId], mode: 'h2-single-packet' }], {}).passed, true)
+  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [r1.exchangeId, r3.exchangeId], mode: 'h2-single-packet' }], {}).passed, false)
+
+  // Conserved-balance h2-single-packet race: under-debit passes; conserved balance fails closed.
+  const raceOrigin = 'http://127.0.0.1:41999'
+  const mkWal = (bal: number, startedAt: number, role: 'setup' | 'control') => store.record({
+    op: 'http', startedAt, durationMs: 5,
+    request: { origin: raceOrigin, method: 'GET', pathAndQuery: '/api/wallet', headers: {}, bodyBytes: 0, bodySha256: sha(''), nonce: `w-${startedAt}`, sessionRole: role, personaHandle: 'member_a' },
+    response: { status: 200, headers: { 'content-type': 'application/json' }, bodyBytes: 16, bodySha256: sha(`{"balance":${bal}}`), mediaType: 'application/json' },
+    body: `{"balance":${bal}}`,
+  })
+  const mkRedeem = (op: 'race' | 'http', startedAt: number, durationMs: number, body: string, batchId?: string) => store.record({
+    op, ...(op === 'race' ? { raceTransport: 'h2-single-packet' as const } : {}), startedAt, durationMs,
+    request: {
+      origin: raceOrigin, method: 'POST', pathAndQuery: '/api/redeem', headers: {}, bodyBytes: 13,
+      bodySha256: sha('{"amount":10}'), nonce: `rd-${startedAt}`, sessionRole: op === 'race' ? 'probe' : 'control',
+      personaHandle: 'member_a', ...(batchId ? { raceBatchId: batchId } : {}),
+    },
+    rawRequestBody: '{"amount":10}',
+    response: { status: 200, headers: { 'content-type': 'application/json' }, bodyBytes: body.length, bodySha256: sha(body), mediaType: 'application/json' },
+    body,
+  })
+  const cPre = mkWal(100, 11000, 'setup')
+  const cb1 = mkRedeem('race', 11050, 40, '{"tx":"t1"}', 'batch-r313-tp')
+  const cb2 = mkRedeem('race', 11052, 40, '{"tx":"t2"}', 'batch-r313-tp')
+  const cPost = mkWal(90, 11120, 'control')
+  const cSer = mkRedeem('http', 11150, 15, '{"tx":"t3"}')
+  const cSerPost = mkWal(80, 11200, 'control')
+  assert.equal(evaluateClaims(store, [{
+    kind: 'race', exchangeIds: [cb1.exchangeId, cb2.exchangeId], burstExchangeIds: [cb1.exchangeId, cb2.exchangeId],
+    baselineExchangeId: cPre.exchangeId, postExchangeId: cPost.exchangeId,
+    serialExchangeIds: [cSer.exchangeId], serialPostExchangeId: cSerPost.exchangeId,
+    balanceField: 'balance', mode: 'h2-single-packet',
+  }], {}).passed, true)
+  const cPostSafe = mkWal(80, 11220, 'control')
+  assert.equal(evaluateClaims(store, [{
+    kind: 'race', exchangeIds: [cb1.exchangeId, cb2.exchangeId], burstExchangeIds: [cb1.exchangeId, cb2.exchangeId],
+    baselineExchangeId: cPre.exchangeId, postExchangeId: cPostSafe.exchangeId,
+    serialExchangeIds: [cSer.exchangeId], serialPostExchangeId: cSerPost.exchangeId,
+    balanceField: 'balance', mode: 'h2-single-packet',
+  }], {}).passed, false)
 })
 
 // ============================================================================
