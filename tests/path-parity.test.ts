@@ -474,7 +474,6 @@ export const FP_RULE_BACKFILL_RATCHET: ReadonlyArray<FpCorpusBackfillRatchetEntr
   { oracle: 'timing', ticket: 'R3-12-FP-CORPUS-BACKFILL', reason: 'Pending FP corpus fixture once tests/parity/corpus/*.json lease is free (covered live in tests/kernel-archetype-matrix.test.ts).', expires: '2026-12-31' },
   { oracle: 'browser', ticket: 'R3-12-FP-CORPUS-BACKFILL', reason: 'Pending FP corpus fixture once tests/parity/corpus/*.json lease is free (covered live in tests/kernel-archetype-matrix.test.ts).', expires: '2026-12-31' },
   { oracle: 'redirect', ticket: 'R3-12-FP-CORPUS-BACKFILL', reason: 'Pending FP corpus fixture once tests/parity/corpus/*.json lease is free (covered live in tests/kernel-archetype-matrix.test.ts).', expires: '2026-12-31' },
-  { oracle: 'conserved_balance', ticket: 'R3-12-FP-CORPUS-BACKFILL', reason: 'Pending FP corpus fixture once tests/parity/corpus/*.json lease is free (covered live in tests/kernel-archetype-matrix.test.ts).', expires: '2026-12-31' },
   { oracle: 'webhook', ticket: 'R3-12-FP-CORPUS-BACKFILL', reason: 'Pending FP corpus fixture once tests/parity/corpus/*.json lease is free (covered live in tests/kernel-archetype-matrix.test.ts).', expires: '2026-12-31' },
 ]
 
