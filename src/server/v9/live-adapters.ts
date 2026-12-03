@@ -30,7 +30,7 @@ import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '..
 import { agentProofAttribution, serializeCompositeProofReceiptRow } from '../verify/inline/exec-verify.ts'
 import { collectDataAccessObligations, type GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import { extractPolicyModel, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
-import { evaluateLiveTenancyOrRbac, buildMinimalTenancyReplaySpec, seedHostMintLedgerFromGrant, selectSecondaryTenancyOracle, type HostCanaryMintRecord, type IntraTenantRolePremise, type LiveTenancyOracleId, type VerifyChainOracleHints, type VerifyChainPreflightRejectEvent, type VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
+import { buildHostRolePremisesFromPolicy, buildMinimalTenancyReplaySpec, evaluateLiveTenancyOrRbac, mintTenancyCanaryIntoLedger, seedHostMintLedgerFromGrant, selectSecondaryTenancyOracle, type HostCanaryMintRecord, type IntraTenantRolePremise, type LiveTenancyOracleId, type VerifyChainOracleHints, type VerifyChainPreflightRejectEvent, type VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
 import { persistMatrixTenancyFinding, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import { loadRuntimeServerActionsFromStorage } from './probing-helpers.ts'
 import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../verify/rpc/verify-rpc.ts'
@@ -714,15 +714,13 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostMintLedger = seedHostMintLedgerFromGrant(grant.personas), hostRolePremises: IntraTenantRolePremise[] = []
   let policyLeads: readonly MissingRoleGuardLead[] = [], sdlOperations: readonly GraphqlSdlOperation[] = []
   if (v9RepoDir && !host.signal.aborted) {
-    try { const pm = extractPolicyModel({ repoRoot: v9RepoDir }); policyLeads = pm.missingGuardLeads; for (const rp of pm.rolePremises) hostRolePremises.push({ kind: 'whitebox_guard', hostVerified: true, operationKey: rp.operationHint, file: rp.file, line: rp.line, symbol: rp.resource, guardPattern: rp.evidenceSummary, requiredRole: rp.requiredRoles[0] ?? 'owner', scope: rp.kind === 'whitebox_guard_premise' ? 'target' : 'sibling' }) } catch { /* advisory */ }
+    try { const pm = extractPolicyModel({ repoRoot: v9RepoDir }); policyLeads = pm.missingGuardLeads; hostRolePremises.push(...buildHostRolePremisesFromPolicy(pm.rolePremises)) } catch { /* advisory */ }
     try { sdlOperations = collectDataAccessObligations(v9RepoDir, { adapters: [], signal: host.signal }).sdlOperations } catch { /* advisory */ }
   }
   const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab') })
-  const v9OracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) => {
-    const res = await baseOracleHandlers.mintCanary!(args), firstNamed = [...(grant.personas?.values() ?? [])].find(p => !PUBLIC_TENANT_NAMES.has((p.tenantRef ?? '').trim().toLowerCase()))
-    if (res.token && firstNamed) hostMintLedger.push({ canary: res.token, ownerPersona: firstNamed.handle, ownerTenant: (firstNamed.tenantRef ?? '').trim().toLowerCase(), purpose: args.purpose === 'victim_seed' ? 'victim_seed' : 'attacker_mutation' })
-    return res
-  } } : baseOracleHandlers
+  const v9OracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) =>
+    mintTenancyCanaryIntoLedger(args as Parameters<typeof mintTenancyCanaryIntoLedger>[0], grant.personas, hostMintLedger) ?? baseOracleHandlers.mintCanary!(args),
+  } : baseOracleHandlers
   const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises }), runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
   const onMatrixConfirmed = (outcome: MatrixTenancyCorroborationOutcome) => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) metrics.confirmedPersisted += 1; return p }
   const v9Verifier = Object.assign(serializeVerifierByOrigin(rawVerifier, {

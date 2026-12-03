@@ -101,6 +101,32 @@ const AUTHN_ONLY = /^(?:IsAuthenticated|AllowAny|IsAuthenticatedOrReadOnly|permi
 
 const GUARD_RULES: readonly GuardRule[] = [
   [/@Roles\s*\(([^)]*)\)/g, 'role_decorator', L('typescript'), m => args(m[1])],
+  [/@UseGuards\s*\(((?:[^()]|\([^()]*\))*)\)/g, 'permission_decorator', L('typescript'), m => {
+    const inner = m[1] ?? ''
+    if (!/(?:PermissionGuard|WorkspacePermission|(?:SuperAdmin|Admin|Owner|Staff|Role)\w*Guard)/.test(inner)) return undefined
+    const explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)])
+    return { roles: explicit.length ? explicit : ['admin'], action: inner.trim().slice(0, 80) || 'guard' }
+  }],
+  [/\b\w*PermissionGuard\s*\(([^)]*)\)/g, 'permission_decorator', L('typescript'), (m, b) => {
+    if (/@UseGuards\s*\([^)\n]*$/.test(b)) return undefined
+    const inner = m[1] ?? '', explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)])
+    return { roles: explicit.length ? explicit : ['admin'], action: inner.trim().slice(0, 80) || 'permission' }
+  }],
+  [/\b(\w*(?:SuperAdmin|Admin|Owner|Staff)\w*Guard)\b/g, 'role_decorator', L('typescript'), (m, b) =>
+    (/@UseGuards\s*\(/.test(b) && !/@UseGuards\s*\([^)\n]*$/.test(b) && !/\bclass\s+$/.test(b) ? named(m[1]) : undefined)],
+  [/\bWorkspacePermission\.([A-Z0-9_]+)/g, 'permission_decorator', L('typescript'), (m, b) => {
+    if (/@UseGuards\s*\([^)\n]*$|\w*PermissionGuard\s*\([^)\n]*$/.test(b)) return undefined
+    const explicit = rankRoles([...rolesInArgs(m[1] ?? ''), ...rolesInName(m[1] ?? '')])
+    return { roles: explicit.length ? explicit : ['admin'], action: m[1] }
+  }],
+  [/\bis(?:Team|Organi[sz]ation|Workspace)RoleWithinUserHierarchy\s*\(([^)]*)\)/g, 'role_call', L('typescript'), m => args(m[1])],
+  [/\bminimum(?:Team|Organi[sz]ation|Workspace)Role\s*[:=]\s*([\w.'"-]+)/g, 'role_comparison', L('typescript'), m => args(m[1])],
+  [/\b[A-Z][A-Z0-9_]*_ROLE_PERMISSIONS_MAP\s*(?:\[\s*['"]([\w-]+)['"]\s*\]|\.([A-Z0-9_]+))/g, 'role_comparison', L('typescript'), m => {
+    const key = m[1] ?? m[2] ?? ''
+    if (!key || /^(?:VIEW|READ|GET|LIST)_/i.test(key)) return undefined
+    const explicit = rolesInArgs(key)
+    return { roles: explicit.length ? explicit : ['admin'], action: key }
+  }],
   [/@(?:RequirePermissions?|Permissions|CheckPolicies|CheckAbility)\s*\(\s*['"]?([\w:.-]*)/g, 'permission_decorator', L('typescript'),
     m => ({ action: m[1] || 'permission' })],
   [/@PreAuthorize\(\s*"([^"]*)"/g, 'role_decorator', L('java'), m => args(m[1])],
@@ -175,7 +201,7 @@ const STYLE: Readonly<Record<PolicyLanguage, SymbolStyle>> = { typescript: 'js',
 const CLASS_RE = /^\s*(?:export\s+)?(?:default\s+)?(?:(?:public|private|protected|final|abstract|static|sealed|open|data)\s+)*class\s+([A-Za-z_]\w*)(.*)$/
 const GO_RECV_RE = /^func\s*\(\s*\w*\s*\*?\s*(\w+)\s*\)/
 const HANDLER_CLASS_RE = /(?:Controller|Handlers?|Resource|ViewSet|APIView|Views?|Resolver|Router|Api|API|Endpoints?)$/
-const HANDLER_DIR_RE = /(?:^|\/)(?:controllers?|handlers?|routers?|routes?|views?|resolvers?|api|endpoints?|actions?|procedures?)(?:\/|[._-]|$)/i
+const HANDLER_DIR_RE = /(?:^|\/)(?:controllers?|handlers?|routers?|routes?|views?|resolvers?|api|endpoints?|actions?|procedures?|trpc)(?:\/|[._-]|$)|(?:^|\/)[\w-]+-(?:router|resolver|controller)(?:\/|$)/i
 const HANDLER_FILE_RE = /(?:controller|handler|router|resolver|views|endpoint)s?\.\w+$/i
 const isHandlerPath = (rel: string): boolean => HANDLER_DIR_RE.test(rel) || HANDLER_FILE_RE.test(rel)
 const POLICY_CLASS_RE = /(?:Policy|Ability|Permission)$|^Is[A-Z]/
@@ -221,8 +247,16 @@ const WRITE_VERB_RE = /\b(?:update|create|save|upsert|insert|set|assign|promote|
 const DENY_SIGNAL_RE =
   /authori[sz]e|permission|forbidden|access_?denied|accessdenied|permissiondenied|unauthori[sz]ed|statusforbidden|\b403\b|policy|ability|\bcan\?|abort\(/i
 const ROUTE_DECO_RE = /@(?:(Get|Post|Put|Patch|Delete|All)(?:Mapping)?|\w+\.(get|post|put|patch|delete|route))\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]?([^'")]*)/
+const GQL_DECO_RE = /@(Mutation|Query)\s*\(((?:[^()]|\([^()]*\))*)\)/
+const TRPC_ROUTER_DECL_RE = /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:createTRPCRouter|createRouter|t\.router|router)\s*\(\s*\{/
+const TS_MULTILINE_METHOD_RE = /^\s*(?:(?:public|private|protected|static|readonly|override|async)\s+)*([A-Za-z_$]\w*)\s*(?:<[^>{};]*>)?\s*\([^)]*$/
+const CONTROL_KW_RE = /^(?:if|for|while|switch|catch|return|super|constructor)$/
+const NEXT_DYNAMIC_SEG_RE = /^\[\[?(?:\.\.\.)?[^\]]+\]\]?$/
 const CLASS_PREFIX_RE = /@(?:Controller|RequestMapping|RestController)\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]([^'"]*)['"]/
 const NEXT_VERBS: ReadonlySet<string> = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
+
+const normNextSeg = (s: string): string => (NEXT_DYNAMIC_SEG_RE.test(s) ? ':id' : s)
+const trpcRouterName = (raw: string): string => raw.replace(/Router$/, '').replace(/[-_](?:router|routes?)$/i, '')
 
 const resKey = (s: string): string => s.replace(/[^A-Za-z0-9]/g, '').toLowerCase()
 const normRes = (cls: string): string => resKey(cls.replace(RES_SUFFIX_RE, '')) || resKey(cls)
@@ -251,9 +285,42 @@ function blockEnd(lines: readonly string[], start: number, brace: boolean): numb
     for (const ch of s) { if (ch === '{') { depth += 1; opened = true } else if (ch === '}') depth -= 1 }
     if (depth < 0) return i
     if (opened && depth === 0 && (i === start ? t.endsWith('}') : t.startsWith('}') || t.endsWith('}'))) return i
-    if (!opened && (t.endsWith(';') || i - start >= 6)) return i
+    if (!opened && (t.endsWith(';') || i - start >= 12)) return i
   }
   return Math.min(lines.length - 1, start + 4_000)
+}
+
+/** End line of a tRPC procedure chain (`prop: authenticatedProcedure.meta({...}).input(...).mutation(...)`). */
+function trpcProcedureEnd(lines: readonly string[], start: number): number {
+  let braces = 0, parens = 0, seenCall = false
+  for (let i = start; i < lines.length && i - start < 4_000; i += 1) {
+    const s = stripStrings(lines[i] ?? '')
+    for (const ch of s) {
+      if (ch === '{') braces += 1
+      else if (ch === '}') braces -= 1
+      else if (ch === '(') { parens += 1; seenCall = true }
+      else if (ch === ')') parens -= 1
+    }
+    if (braces < 0 || parens < 0) return Math.max(start, i - 1)
+    if (braces === 0 && parens === 0) {
+      let next = i + 1
+      while (next < lines.length && !(lines[next] ?? '').trim()) next += 1
+      if ((lines[next] ?? '').trim().startsWith('.')) continue
+      if (seenCall || s.trim().endsWith(',') || s.trim().endsWith(';')) return i
+    }
+  }
+  return Math.min(lines.length - 1, start + 4_000)
+}
+
+function multiLineTsMethodName(lines: readonly string[], i: number): string | undefined {
+  const m = TS_MULTILINE_METHOD_RE.exec(lines[i] ?? '')
+  if (!m || CONTROL_KW_RE.test(m[1]!)) return undefined
+  for (let j = i + 1; j < lines.length && j - i <= 10; j += 1) {
+    const t = stripStrings(lines[j] ?? '').trim()
+    if (t.includes('{')) return m[1]
+    if (t.endsWith(';')) return undefined
+  }
+  return undefined
 }
 
 interface ClassInfo { readonly name: string; readonly start: number; readonly end: number; readonly ext: string; readonly prefix?: string }
@@ -279,16 +346,28 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
   const classAt = (i: number): ClassInfo | undefined => classes.filter(c => c.start < i && i <= c.end).sort((a, b) => b.start - a.start)[0]
   const privateMarks = lang === 'ruby' ? lines.flatMap((l, i) => (/^\s*(?:private|protected)\s*$/.test(l) ? [i] : [])) : []
   const useServer = /^\s*['"]use server['"]/m.test(f.text)
+  const trpcRouters: Array<{ name: string; start: number; end: number }> = []
+  if (lang === 'typescript') {
+    lines.forEach((l, i) => {
+      const m = TRPC_ROUTER_DECL_RE.exec(l)
+      if (m) trpcRouters.push({ name: trpcRouterName(m[1]!), start: i, end: blockEnd(lines, i, true) })
+    })
+  }
+  const trpcRouterAt = (i: number): string | undefined =>
+    trpcRouters.filter(r => r.start < i && i <= r.end).sort((a, b) => b.start - a.start)[0]?.name
   const units: Unit[] = [], covered = new Uint8Array(lines.length)
   for (let i = 0, lastEnd = -1; i < lines.length; i += 1) {
     if (i <= lastEnd) continue
-    const raw = lines[i] ?? '', name = enclosingSymbolAt([raw], 1, style).name
+    const raw = lines[i] ?? '', c = classAt(i)
+    let name = enclosingSymbolAt([raw], 1, style).name
+    if (name === '(module)' && lang === 'typescript' && c) name = multiLineTsMethodName(lines, i) ?? '(module)'
     if (name === '(module)' || (lang === 'typescript' && /^\s*(?:if|for|while|switch|catch|return)\b/.test(raw))) continue
-    const end = blockEnd(lines, i, brace), c = classAt(i)
+    const isTrpcProc = lang === 'typescript' && /\b\w*procedure\b/i.test(raw)
+    const end = isTrpcProc ? trpcProcedureEnd(lines, i) : blockEnd(lines, i, brace)
     let deco = i
-    while (deco > 0 && i - deco < 8) {
+    while (deco > 0 && i - deco < 12) {
       const t = (lines[deco - 1] ?? '').trim()
-      const decoAbove = lines.slice(Math.max(0, deco - 5), deco - 1).some(x => /^\s*@/.test(x))
+      const decoAbove = lines.slice(Math.max(0, deco - 6), deco - 1).some(x => /^\s*@/.test(x))
       const continuation = decoAbove && !/[;{}]$/.test(t) && enclosingSymbolAt([t], 1, style).name === '(module)'
       const ok = /^(?:@|#)/.test(t) || t === '' || (brace && (/^(?:\*|\/)/.test(t) || continuation))
       if (!ok || (c && deco - 1 <= c.start)) break
@@ -307,8 +386,25 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
       const m = ROUTE_DECO_RE.exec(l)
       if (m) { routeHint = `${(m[1] ?? m[2] ?? 'ANY').toUpperCase().replace('ROUTE', 'ANY').replace('ALL', 'ANY')} ${joinPath(c?.prefix, m[3])}`; break }
     }
+    if (!routeHint && lang === 'typescript' && deco < i) {
+      const gqlM = GQL_DECO_RE.exec(lines.slice(deco, i).join('\n'))
+      if (gqlM) {
+        const gqlKind = gqlM[1]!.toLowerCase(), gqlArgs = gqlM[2] ?? ''
+        const opName = /\bname\s*:\s*['"]([A-Za-z_]\w*)['"]/.exec(gqlArgs)?.[1] ?? /^\s*['"]([A-Za-z_]\w*)['"]/.exec(gqlArgs)?.[1] ?? name
+        const endpoint = /(?:^|\/)metadata(?:[-_/]|$)/i.test(f.rel) ? '/metadata' : '/graphql'
+        routeHint = `POST ${endpoint}#gql:${gqlKind}:${opName}`
+      }
+    }
+    if (!routeHint && lang === 'typescript' && (isTrpcProc || (/\.(?:mutation|query)\s*\(/.test(text) && /procedure/i.test(text)))) {
+      const isQueryOnly = /\.query\s*\(/.test(text) && !/\.mutation\s*\(/.test(text)
+      const routerDir = /(?:^|\/)([\w-]+)-router\//i.exec(f.rel)?.[1]
+      const router = trpcRouterAt(i) ?? (routerDir ? trpcRouterName(routerDir) : undefined) ?? fileRes(f.rel)
+      const isObjProp = /^\s*([A-Za-z_$]\w*)\s*:/.exec(raw)?.[1] === name
+      const proc = isObjProp ? name : (name.replace(/Route$/, '') || name)
+      routeHint = `${isQueryOnly ? 'GET' : 'POST'} /api/trpc/${router ? `${router}.` : ''}${proc}`
+    }
     if (!routeHint && NEXT_VERBS.has(name) && /(?:^|\/)app\/(.*)\/route\.\w+$/.test(f.rel)) {
-      routeHint = `${name} ${joinPath(/(?:^|\/)app\/(.*)\/route\.\w+$/.exec(f.rel)![1]!.split('/').filter(s => !/^\(.*\)$/.test(s)).join('/'))}`
+      routeHint = `${name} ${joinPath(/(?:^|\/)app\/(.*)\/route\.\w+$/.exec(f.rel)![1]!.split('/').filter(s => !/^\(.*\)$/.test(s)).map(normNextSeg).join('/'))}`
     }
     const mutatesRole = body.some((l, k) => ROLE_WRITE_RE.test(l) && !inWhereCtx(`${body[k - 1] ?? ''}${l.split(/\brole\b/i)[0]}`)
       && (WRITE_VERB_RE.test(l) || WRITE_VERB_RE.test(body[k - 1] ?? '')))
@@ -326,7 +422,12 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
       const only = actionFilter(lines[i] ?? '', 'only'), except = actionFilter(lines[i] ?? '', 'except')
       for (const g of gs) classGuards.push({ cls: c.name, g: { ...g, ...(only ? { only } : {}), ...(except ? { except } : {}) } })
     }
-    for (let j = c.start - 1; j >= 0 && c.start - j <= 6 && /^\s*(@|#\[|$)/.test(lines[j] ?? ''); j -= 1) scoped(j, lineGuards[j] ?? [])
+    for (let j = c.start - 1; j >= 0 && c.start - j <= 10; j -= 1) {
+      const t = (lines[j] ?? '').trim()
+      const decoAbove = lines.slice(Math.max(0, j - 6), j).some(x => /^\s*@/.test(x))
+      if (!/^(?:@|#\[|$)/.test(t) && !(brace && decoAbove && !/[;{}]$/.test(t))) break
+      scoped(j, lineGuards[j] ?? [])
+    }
     for (let i = c.start + 1; i <= c.end; i += 1) {
       if (covered[i]) continue
       const ba = /\bbefore_action\s+:(\w+[!?]?)/.exec(lines[i] ?? '')
@@ -478,6 +579,7 @@ export function extractPolicyModel(input: {
   const isPriv = (u: Unit): boolean => u.mutatesRole || isTenantPriv(u)
     || (!SELF_SERVICE_RE.test(u.name) && (PRIV_VERB_RE.test(u.name) || (PRIV_OBJECT_RE.test(u.name) && !['read', 'manage'].includes(verbOf(u.name)))))
   const isMutation = (u: Unit): boolean => u.mutatesRole || ['create', 'update', 'delete'].includes(verbOf(u.name))
+    || Boolean(u.routeHint && (u.routeHint.includes('#gql:mutation:') || u.routeHint.startsWith('POST /api/trpc/')))
   const pushPremise = (p: ExtractedRolePremise): void => { if (rolePremises.length < lim.maxPremises) rolePremises.push(p); else truncated = true }
   for (const hs of groups.values()) {
     const guarded = hs.filter(u => urPriv(u).length > 0), priv = hs.filter(isPriv), first = hs[0]!

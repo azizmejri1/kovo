@@ -430,3 +430,135 @@ test('runShardedAppAudit is fail-safe when the static policy-model pass throws (
   assert.equal(res.hypotheses.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla').length, 0, 'no policy dossiers after the fault')
   assert.ok(res.appShardsTotal >= 1 && res.appShardsSucceeded === res.appShardsTotal, 'the shard audit itself still ran to completion')
 })
+
+// ---- Wave 4: NestJS/GraphQL (Twenty), tRPC (Documenso), Next.js App Router (Formbricks) ----------------------
+
+test('TS NestJS/GraphQL (Twenty): @Mutation/@Query route hints (/graphql & /metadata) + @UseGuards(PermissionGuard/AdminGuard)/WorkspacePermission', () => {
+  const buildCore = (twin: Twin): Files => ({
+    'src/engine/core-modules/workspace/workspace.resolver.ts': [
+      `import { UseGuards } from '@nestjs/common'`,
+      `import { Mutation, Query, Resolver } from '@nestjs/graphql'`,
+      `@Resolver()`,
+      `export class WorkspaceResolver {`,
+      `  @Query(() => WorkspaceDTO)`,
+      `  async currentWorkspace() {`,
+      `    return this.svc.current()`,
+      `  }`,
+      `  @UseGuards(WorkspaceAuthGuard, SettingsPermissionGuard(PermissionFlagType.WORKSPACE))`,
+      `  @Mutation(() => WorkspaceDTO, { name: 'updateWorkspaceSettings' })`,
+      `  async updateWorkspace(`,
+      `    @AuthWorkspace() workspace: Workspace,`,
+      `  ): Promise<WorkspaceDTO> {`,
+      `    return this.svc.update(workspace.id)`,
+      `  }`,
+      `  @UseGuards(AdminPanelGuard)`,
+      `  @Mutation(() => Boolean)`,
+      `  async rotateApiKey() {`,
+      `    return this.svc.rotate()`,
+      `  }`,
+      `  @UseGuards(PermissionGuard(WorkspacePermission.MANAGE_BILLING))`,
+      `  @Mutation(() => Boolean)`,
+      `  async updateBillingPlan() {`,
+      `    return this.svc.billing()`,
+      `  }`,
+      ...(twin === 'clean' ? [`  @UseGuards(SettingsPermissionGuard(PermissionFlagType.WORKSPACE))`] : []),
+      `  @Mutation(() => Boolean, { name: 'deleteWorkspace' })`,
+      `  async removeWorkspace(`,
+      `    @AuthWorkspace() workspace: Workspace,`,
+      `  ): Promise<boolean> {`,
+      `    return this.svc.deleteWorkspace(workspace.id)`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+  })
+  const vulnCore = assertTwin('twenty-graphql', buildCore, { symbol: 'removeWorkspace', roles: ['admin'], language: 'typescript' })
+  assert.equal(vulnCore.missingGuardLeads[0]!.routeHint, 'POST /graphql#gql:mutation:deleteWorkspace')
+  assert.ok(vulnCore.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /graphql#gql:mutation:updateWorkspaceSettings'))
+  assert.ok(vulnCore.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /graphql#gql:mutation:rotateApiKey'))
+  assert.ok(vulnCore.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /graphql#gql:mutation:updateBillingPlan'))
+
+  const meta = modelOf({
+    'src/engine/metadata-modules/role/role.resolver.ts': [
+      `@Resolver()`,
+      `export class RoleResolver {`,
+      `  @UseGuards(SettingsPermissionGuard(PermissionFlagType.ROLES))`,
+      `  @Query(() => [RoleDTO])`,
+      `  async getRoles() {`,
+      `    return this.svc.findAll()`,
+      `  }`,
+      `  @UseGuards(SettingsPermissionGuard(PermissionFlagType.ROLES))`,
+      `  @Mutation(() => RoleDTO)`,
+      `  async updateOneRole() {`,
+      `    return this.svc.updateRole()`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+  })
+  assert.ok(meta.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /metadata#gql:query:getRoles'))
+  assert.ok(meta.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /metadata#gql:mutation:updateOneRole'))
+})
+
+test('TS tRPC (Documenso): object-property procedures, POST /api/trpc/<router>.<proc> hints, and role-hierarchy / permissions-map guards', () => {
+  const buildTrpc = (twin: Twin): Files => ({
+    'packages/trpc/server/team-router/router.ts': [
+      `export const teamRouter = router({`,
+      `  getTeam: authenticatedProcedure`,
+      `    .input(z.object({ teamId: z.number() }))`,
+      `    .query(async ({ ctx, input }) => {`,
+      `      return getTeamById({ teamId: input.teamId, userId: ctx.user.id })`,
+      `    }),`,
+      `  updateTeam: authenticatedProcedure`,
+      `    .meta({`,
+      `      openapi: { method: 'POST', path: '/team/update' },`,
+      `    })`,
+      `    .input(z.object({ teamId: z.number(), name: z.string() }))`,
+      `    .mutation(async ({ ctx, input }) => {`,
+      `      if (!isTeamRoleWithinUserHierarchy(ctx.member.role, TeamMemberRole.ADMIN)) throw new Error('denied')`,
+      `      return updateTeam(input)`,
+      `    }),`,
+      `  updateOrganisationSettings: authenticatedProcedure`,
+      `    .input(z.object({ orgId: z.string() }))`,
+      `    .mutation(async ({ ctx, input }) => {`,
+      `      const org = await findOrg({ orgId: input.orgId, minimumOrganisationRole: OrganisationMemberRole.ADMIN })`,
+      `      return updateOrg(org)`,
+      `    }),`,
+      `  archiveTeamBilling: authenticatedProcedure`,
+      `    .input(z.object({ teamId: z.number() }))`,
+      `    .mutation(async ({ ctx, input }) => {`,
+      `      const team = await findTeam({ roles: TEAM_MEMBER_ROLE_PERMISSIONS_MAP['MANAGE_TEAM'] })`,
+      `      return archiveBilling(team)`,
+      `    }),`,
+      `  deleteTeam: authenticatedProcedure`,
+      `    .input(z.object({ teamId: z.number() }))`,
+      `    .mutation(async ({ ctx, input }) => {`,
+      ...(twin === 'clean' ? [`      if (!isOrganizationRoleWithinUserHierarchy(ctx.member.role, OrganisationMemberRole.ADMIN)) throw new Error('denied')`] : []),
+      `      return ctx.db.team.delete({ where: { id: input.teamId } })`,
+      `    }),`,
+      `})`,
+    ].join('\n'),
+  })
+  const vuln = assertTwin('documenso-trpc', buildTrpc, { symbol: 'deleteTeam', roles: ['admin'], language: 'typescript' })
+  assert.equal(vuln.missingGuardLeads[0]!.routeHint, 'POST /api/trpc/team.deleteTeam')
+  assert.ok(vuln.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /api/trpc/team.updateTeam'))
+  assert.ok(vuln.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /api/trpc/team.updateOrganisationSettings'))
+  assert.ok(vuln.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /api/trpc/team.archiveTeamBilling'))
+})
+
+test('TS Next.js App Router (Formbricks): dynamic [param] segments normalize to canonical :id routeHint', () => {
+  const m = modelOf({
+    'apps/web/app/api/v1/management/surveys/[surveyId]/route.ts': [
+      `export async function DELETE(req: Request) {`,
+      `  await requireOrgAdmin(req)`,
+      `  return Response.json({ ok: true })`,
+      `}`,
+    ].join('\n'),
+    'apps/web/app/(app)/api/v2/organizations/[organizationId]/members/[memberId]/route.ts': [
+      `export async function PATCH(req: Request) {`,
+      `  if (membership.role !== 'OWNER') return new Response(null, { status: 403 })`,
+      `  return Response.json({ ok: true })`,
+      `}`,
+    ].join('\n'),
+  })
+  assert.ok(m.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'DELETE /api/v1/management/surveys/:id'))
+  assert.ok(m.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'PATCH /api/v2/organizations/:id/members/:id'))
+})

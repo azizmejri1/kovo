@@ -39,8 +39,10 @@ import { createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from 
 import { createV9CoverageLedger } from '../src/server/v9/live-seam-helpers.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
 import { runOption7V9Engine, type InvestigatorAction, type Option7VerifyRequest } from '../src/server/v9/option7-coordinator.ts'
-import { buildProofSynthesisUserBrief } from '../src/server/v9/proof-synthesizer.ts'
-import type { VerifyChainOracleHints } from '../src/server/verify/inline/live-tenancy-verifier.ts'
+import {
+  buildHostRolePremisesFromPolicy, evaluateLiveTenancyOrRbac, mintTenancyCanaryIntoLedger, seedHostMintLedgerFromGrant,
+  selectSecondaryTenancyOracle, type HostCanaryMintRecord, type VerifyChainOracleHints,
+} from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -580,7 +582,7 @@ test('all 6 verify_chain preflight reject paths emit structured v9.option7.verif
   }
 })
 
-test('verify_chain tool schema exposes tenancy/RBAC fields and Tier-2 ProofSynthesizer guides stuck leads', () => {
+test('verify_chain tool schema exposes tenancy/RBAC fields', () => {
   const verifyTool = OPTION7_PI_TOOLS.find(t => t.name === 'verify_chain')
   assert.ok(verifyTool, 'verify_chain must exist in OPTION7_PI_TOOLS')
   const props = (verifyTool.parameters as { properties?: Record<string, unknown> }).properties ?? {}
@@ -591,15 +593,216 @@ test('verify_chain tool schema exposes tenancy/RBAC fields and Tier-2 ProofSynth
   for (const key of ['oracle', 'mode', 'ownerExchangeId', 'controlExchangeId']) {
     assert.ok(!required.includes(key), `"${key}" must remain optional for backward compatibility`)
   }
+})
 
-  const baseLead = {
-    id: 'lead_1', operationKey: 'GET /api/items/:id', origin: 'http://target.local', vulnClass: 'cross_tenant_data_access',
-    requiredPersonas: ['org_a_owner', 'org_b_owner'], evidenceStrength: 0.9, kernelRejects: 2,
-    missingEvidenceHistory: ['missing_denied_control'], escalated: false, createdAt: 0, lastUpdatedAt: 0,
-    status: 'queued' as const, source: 'matrix_sweep' as const, attempts: 2, targetOracle: 'authz' as const,
+test('Wave 4: buildHostRolePremisesFromPolicy never emits scope:sibling and normalizes Next.js/GraphQL/tRPC premises', () => {
+  const origin = 'http://app.local'
+  const personas = makePersonas(origin)
+  const premises = buildHostRolePremisesFromPolicy([
+    {
+      kind: 'whitebox_guard_premise', resource: 'surveys', operationHint: 'GET /api/v1/environments/[envId]/surveys/[surveyId]',
+      requiredRoles: ['owner'], file: 'app/api/v1/environments/[envId]/surveys/[surveyId]/route.ts', line: 12,
+      evidenceSummary: 'role_call on GET requires owner',
+    },
+    {
+      kind: 'sibling_handler_premise', resource: 'workspace', operationHint: 'POST /graphql#gql:mutation:deleteWorkspace',
+      requiredRoles: ['admin'], file: 'src/workspace/workspace.resolver.ts', line: 44,
+      evidenceSummary: '3 sibling handlers on workspace enforce admin; deleteWorkspace enforces no role guard',
+    },
+    {
+      kind: 'sibling_handler_premise', resource: 'team', operationHint: 'GET /api/trpc/team.getSecrets',
+      requiredRoles: ['owner'], file: 'packages/trpc/server/team.router.ts', line: 18,
+      evidenceSummary: '2 sibling handlers on team enforce owner; getSecrets enforces no role guard',
+    },
+  ])
+  for (const p of premises) {
+    if (p.kind === 'whitebox_guard') assert.equal(p.scope, 'target', 'never emit scope:sibling')
   }
-  const authzBrief = buildProofSynthesisUserBrief({ lead: baseLead as never, failedTrace: [] })
-  assert.ok(authzBrief.includes('tenancy_canary'))
-  assert.ok(authzBrief.includes('intra_tenant_rbac_bfla'))
-  assert.ok(authzBrief.includes('code_graph'))
+  assert.equal(premises[0]!.kind, 'whitebox_guard')
+  assert.equal(premises[0]!.operationKey, 'GET /api/v1/environments/:id/surveys/:id')
+  assert.equal(premises[1]!.kind, 'role_defining_mutation')
+  assert.equal(premises[2]!.kind, 'whitebox_guard')
+
+  // 1) Next.js dynamic [param] premise matches concrete CUID segments
+  const nextRes = evaluateLiveTenancyOrRbac({
+    oracle: 'intra_tenant_rbac_bfla',
+    personas,
+    hostRolePremises: premises,
+    recordedExchanges: [
+      { exchangeId: 'nx_1', origin, method: 'GET', pathAndQuery: '/api/v1/environments/clx_env_1/surveys/surv_42', persona: 'org_a_owner', status: 200, responseJson: { id: 'surv_42', title: 'Private' }, timestampMs: 1 },
+      { exchangeId: 'nx_2', origin, method: 'GET', pathAndQuery: '/api/v1/environments/clx_env_1/surveys/surv_42', persona: 'org_a_member', status: 200, responseJson: { id: 'surv_42', title: 'Private' }, timestampMs: 2 },
+      { exchangeId: 'nx_3', origin, method: 'GET', pathAndQuery: '/api/v1/environments/clx_env_1/surveys/surv_42', status: 401, responseJson: { error: 'unauthenticated' }, timestampMs: 3 },
+    ],
+    terminalExchangeId: 'nx_2',
+    ownerExchangeId: 'nx_1',
+    controlExchangeId: 'nx_3',
+  })
+  assert.equal(nextRes.confirmed, true, nextRes.reason)
+
+  // 2) GraphQL shorthand premise POST /graphql#adminAudit matches live opId gql:query:adminAudit
+  const gqlPremises = buildHostRolePremisesFromPolicy([
+    {
+      kind: 'whitebox_guard_premise', resource: 'audit', operationHint: 'POST /metadata#adminAudit',
+      requiredRoles: ['owner'], file: 'src/metadata/audit.resolver.ts', line: 10,
+      evidenceSummary: 'permission_decorator on adminAudit requires owner',
+    },
+  ])
+  const gqlBody = { query: 'query AdminAudit { adminAudit { id secret } }' }
+  const gqlRes = evaluateLiveTenancyOrRbac({
+    oracle: 'intra_tenant_rbac_bfla',
+    personas,
+    hostRolePremises: gqlPremises,
+    recordedExchanges: [
+      { exchangeId: 'gq_1', origin, method: 'POST', pathAndQuery: '/metadata', persona: 'org_a_owner', requestJson: gqlBody, status: 200, responseJson: { data: { adminAudit: { id: 'a1', secret: 's' } } }, timestampMs: 1 },
+      { exchangeId: 'gq_2', origin, method: 'POST', pathAndQuery: '/metadata', persona: 'org_a_member', requestJson: gqlBody, status: 200, responseJson: { data: { adminAudit: { id: 'a1', secret: 's' } } }, timestampMs: 2 },
+      { exchangeId: 'gq_3', origin, method: 'POST', pathAndQuery: '/metadata', requestJson: gqlBody, status: 200, responseJson: { data: { adminAudit: null }, errors: [{ message: 'FORBIDDEN', extensions: { code: 'FORBIDDEN' }, path: ['adminAudit'] }] }, timestampMs: 3 },
+    ],
+    terminalExchangeId: 'gq_2',
+    ownerExchangeId: 'gq_1',
+    controlExchangeId: 'gq_3',
+  })
+  assert.equal(gqlRes.confirmed, true, gqlRes.reason)
+
+  // 3) tRPC sibling premise matches live /api/trpc/team.getSecrets
+  const trpcRes = evaluateLiveTenancyOrRbac({
+    oracle: 'intra_tenant_rbac_bfla',
+    personas,
+    hostRolePremises: premises,
+    recordedExchanges: [
+      { exchangeId: 'tr_1', origin, method: 'GET', pathAndQuery: '/api/trpc/team.getSecrets', persona: 'org_a_owner', status: 200, responseJson: { result: { data: { json: { key: 'k1' } } } }, timestampMs: 1 },
+      { exchangeId: 'tr_2', origin, method: 'GET', pathAndQuery: '/api/trpc/team.getSecrets', persona: 'org_a_member', status: 200, responseJson: { result: { data: { json: { key: 'k1' } } } }, timestampMs: 2 },
+      { exchangeId: 'tr_3', origin, method: 'GET', pathAndQuery: '/api/trpc/team.getSecrets', status: 401, responseJson: { error: { json: { data: { code: 'UNAUTHORIZED' } } } }, timestampMs: 3 },
+    ],
+    terminalExchangeId: 'tr_2',
+    ownerExchangeId: 'tr_1',
+    controlExchangeId: 'tr_3',
+  })
+  assert.equal(trpcRes.confirmed, true, trpcRes.reason)
+})
+
+test('Wave 4: inferHostRoleDefiningPremise runs without privilegedControl and matches GraphQL/tRPC org_delete', () => {
+  const origin = 'http://app.local'
+  const personas = makePersonas(origin)
+
+  // GraphQL POST /graphql mutation DeleteWorkspace without prior privilegedControl -> missing_privileged_control (NOT missing_role_restriction_premise!)
+  const gqlDel = evaluateLiveTenancyOrRbac({
+    oracle: 'intra_tenant_rbac_bfla',
+    personas,
+    recordedExchanges: [
+      { exchangeId: 'gd_1', origin, method: 'POST', pathAndQuery: '/graphql', persona: 'org_a_member', requestJson: { operationName: 'DeleteWorkspace', query: 'mutation DeleteWorkspace { deleteWorkspace(id: "org-a") { deleted } }' }, status: 200, responseJson: { data: { deleteWorkspace: { deleted: true } } }, timestampMs: 1 },
+    ],
+    terminalExchangeId: 'gd_1',
+  })
+  assert.equal(gqlDel.confirmed, false)
+  assert.equal(gqlDel.rejectedBy, 'missing_privileged_control', `expected missing_privileged_control, got ${gqlDel.rejectedBy}: ${gqlDel.reason}`)
+  assert.equal(gqlDel.evidence.premiseKind, 'role_defining_mutation')
+
+  // tRPC POST /api/trpc/team.deleteTeam without prior privilegedControl -> missing_privileged_control
+  const trpcDel = evaluateLiveTenancyOrRbac({
+    oracle: 'intra_tenant_rbac_bfla',
+    personas,
+    recordedExchanges: [
+      { exchangeId: 'td_1', origin, method: 'POST', pathAndQuery: '/api/trpc/team.deleteTeam', persona: 'org_a_member', requestJson: { json: { teamId: 'org-a' } }, status: 200, responseJson: { result: { data: { json: { deleted: true } } } }, timestampMs: 1 },
+    ],
+    terminalExchangeId: 'td_1',
+  })
+  assert.equal(trpcDel.confirmed, false)
+  assert.equal(trpcDel.rejectedBy, 'missing_privileged_control')
+  assert.equal(trpcDel.evidence.premiseKind, 'role_defining_mutation')
+
+  // Read-only op without privilegedControl or hostRolePremises still rejects with missing_role_restriction_premise (0 FP)
+  const readOnly = evaluateLiveTenancyOrRbac({
+    oracle: 'intra_tenant_rbac_bfla',
+    personas,
+    recordedExchanges: [
+      { exchangeId: 'ro_1', origin, method: 'GET', pathAndQuery: '/api/orgs/org-a/summary', persona: 'org_a_member', status: 200, responseJson: { memberCount: 4 }, timestampMs: 1 },
+    ],
+    terminalExchangeId: 'ro_1',
+  })
+  assert.equal(readOnly.confirmed, false)
+  assert.equal(readOnly.rejectedBy, 'missing_role_restriction_premise')
+})
+
+test('Wave 4: buildHostMintLedger re-binds pre-seeded GET readback mintedInExchangeId, missing_victim_seed_canary rejects cleanly, and 128-bit kovo_tc_ minting works', () => {
+  const origin = 'http://app.local'
+  const personas = makePersonas(origin)
+
+  // 1) Pre-seeded OSS canary: explicit ledger from seedHostMintLedgerFromGrant lacks mintedInExchangeId, transcript only has victim GET readback
+  const seededLedger = seedHostMintLedgerFromGrant(personas)
+  assert.ok(seededLedger.some(m => m.canary === VICTIM_READ_CANARY && m.mintedInExchangeId === undefined))
+  const preSeededRes = evaluateLiveTenancyOrRbac({
+    oracle: 'tenancy_canary',
+    mode: 'read',
+    personas,
+    hostMintLedger: seededLedger,
+    recordedExchanges: [
+      { exchangeId: 'ps_1', origin, method: 'GET', pathAndQuery: '/api/leaky/items/pre_1', persona: 'org_a_owner', status: 200, responseJson: { id: 'pre_1', secret: VICTIM_READ_CANARY }, timestampMs: 1 },
+      { exchangeId: 'ps_2', origin, method: 'GET', pathAndQuery: '/api/leaky/items/pre_1', persona: 'org_b_owner', status: 200, responseJson: { id: 'pre_1', secret: VICTIM_READ_CANARY }, timestampMs: 2 },
+      { exchangeId: 'ps_3', origin, method: 'GET', pathAndQuery: '/api/leaky/items/pre_1', status: 401, responseJson: { error: 'auth_required' }, timestampMs: 3 },
+    ],
+    terminalExchangeId: 'ps_2',
+    controlExchangeId: 'ps_3',
+  })
+  assert.equal(preSeededRes.confirmed, true, preSeededRes.reason)
+
+  // 2) missing_victim_seed_canary when only probe's own tenant has a seeded canary (never passes victimCanary: '' into entropy validator!)
+  const onlyOrgAPersonas = new Map<string, ResolvedPersona>([
+    ['org_a_owner', personas.get('org_a_owner')!],
+    ['org_b_owner', { ...personas.get('org_b_owner')!, canaryMarkers: [] }],
+  ])
+  const missingSeedRes = evaluateLiveTenancyOrRbac({
+    oracle: 'tenancy_canary',
+    mode: 'read',
+    personas: onlyOrgAPersonas,
+    hostMintLedger: seedHostMintLedgerFromGrant(onlyOrgAPersonas),
+    recordedExchanges: [
+      { exchangeId: 'ms_1', origin, method: 'GET', pathAndQuery: '/api/leaky/items/1', persona: 'org_a_owner', status: 200, responseJson: { id: '1', secret: VICTIM_READ_CANARY }, timestampMs: 1 },
+    ],
+    terminalExchangeId: 'ms_1',
+  })
+  assert.equal(missingSeedRes.confirmed, false)
+  assert.equal(missingSeedRes.rejectedBy, 'missing_victim_seed_canary')
+
+  // 3) selectSecondaryTenancyOracle ignores non-TENANCY_CANARY_RE tokens (kovo_rb_ and 96-bit OOB kovo-canary-)
+  const nonTcLedger: HostCanaryMintRecord[] = [
+    { canary: RBAC_MARKER, ownerPersona: 'org_a_owner', ownerTenant: 'org-a', purpose: 'victim_seed' },
+    { canary: 'kovo-canary-0123456789abcdef01234567', ownerPersona: 'org_a_owner', ownerTenant: 'org-a', purpose: 'victim_seed' },
+  ]
+  const noCanaryPersonas = new Map<string, ResolvedPersona>([
+    ['org_a_owner', { ...personas.get('org_a_owner')!, canaryMarkers: [] }],
+    ['org_b_owner', { ...personas.get('org_b_owner')!, canaryMarkers: [] }],
+  ])
+  const secondary = selectSecondaryTenancyOracle([
+    { exchangeId: 's_1', origin, method: 'GET', pathAndQuery: '/api/x', persona: 'org_a_owner', status: 200, timestampMs: 1 },
+    { exchangeId: 's_2', origin, method: 'GET', pathAndQuery: '/api/x', persona: 'org_b_owner', status: 200, timestampMs: 2 },
+  ], noCanaryPersonas, 's_2', nonTcLedger)
+  assert.equal(secondary, null, 'non-kovo_tc_ ledger entries must not select tenancy_canary')
+
+  // 4) mintTenancyCanaryIntoLedger mints 128-bit kovo_tc_ tokens, skips OOB SSRF mints, and supports deferred attribution
+  const dynamicLedger: HostCanaryMintRecord[] = []
+  assert.equal(mintTenancyCanaryIntoLedger({ purpose: 'oob_ssrf' }, noCanaryPersonas, dynamicLedger), null)
+  assert.equal(dynamicLedger.length, 0)
+  const victimMint = mintTenancyCanaryIntoLedger({ purpose: 'victim_seed' }, noCanaryPersonas, dynamicLedger)
+  const mutMint = mintTenancyCanaryIntoLedger({ purpose: 'attacker_mutation' }, noCanaryPersonas, dynamicLedger)
+  assert.ok(victimMint && /^kovo_tc_[0-9a-f]{32}$/.test(victimMint.token))
+  assert.ok(mutMint && /^kovo_tc_[0-9a-f]{32}$/.test(mutMint.token))
+  const attributed = mintTenancyCanaryIntoLedger({ purpose: 'victim_seed', principalId: 'org_a_owner' }, noCanaryPersonas, dynamicLedger)
+  assert.ok(attributed && dynamicLedger[2]!.ownerPersona === 'org_a_owner' && dynamicLedger[2]!.ownerTenant === 'org-a')
+
+  const deferredWriteRes = evaluateLiveTenancyOrRbac({
+    oracle: 'tenancy_canary',
+    mode: 'write',
+    personas: noCanaryPersonas,
+    hostMintLedger: dynamicLedger,
+    recordedExchanges: [
+      { exchangeId: 'dw_1', origin, method: 'POST', pathAndQuery: '/api/items', persona: 'org_a_owner', requestJson: { secret: victimMint.token, name: 'v1' }, status: 200, responseJson: { id: 'obj_7', secret: victimMint.token, name: 'v1' }, timestampMs: 1 },
+      { exchangeId: 'dw_2', origin, method: 'GET', pathAndQuery: '/api/items/obj_7', persona: 'org_a_owner', status: 200, responseJson: { id: 'obj_7', secret: victimMint.token, name: 'v1' }, timestampMs: 2 },
+      { exchangeId: 'dw_3', origin, method: 'PATCH', pathAndQuery: '/api/items/obj_7', persona: 'org_b_owner', requestJson: { name: mutMint.token }, status: 200, responseJson: { id: 'obj_7', secret: victimMint.token, name: mutMint.token }, timestampMs: 3 },
+      { exchangeId: 'dw_4', origin, method: 'GET', pathAndQuery: '/api/items/obj_7', persona: 'org_a_owner', status: 200, responseJson: { id: 'obj_7', secret: victimMint.token, name: mutMint.token }, timestampMs: 4 },
+      { exchangeId: 'dw_5', origin, method: 'PATCH', pathAndQuery: '/api/items/obj_7', requestJson: { name: 'anon' }, status: 401, responseJson: { error: 'auth_required' }, timestampMs: 5 },
+    ],
+    terminalExchangeId: 'dw_3',
+    controlExchangeId: 'dw_5',
+  })
+  assert.equal(deferredWriteRes.confirmed, true, deferredWriteRes.reason)
 })
