@@ -41,6 +41,10 @@ import {
   evaluateTerminalOracle,
   registerDefaultTerminalOracleRegistry,
 } from '../src/server/terminal-oracle-registry.ts'
+import {
+  computeHostExchangeContentDigest,
+  createHostVerifiedExchangeWitness,
+} from '../src/server/kernel/oracles/sca-corroborated-cve.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const VERDICT_METHODS = ['verifyReceipt', 'verifyCompositeReceipt', 'evaluateClaims', 'evaluateTerminalOracle', 'classifyTerminalEffect', 'hasAuthorityInTenant'] as const
@@ -478,4 +482,87 @@ test('W4-B1.11: R3-05 createKernelEnv freezes custom clocks and rejects hostile 
   assert.throws(() => createKernelEnv({ metadata: JSON.parse('{"__proto__":"evil"}') }), TypeError)
   assert.throws(() => createKernelEnv({ metadata: { constructor: 'evil' } }), TypeError)
   assert.throws(() => createKernelEnv({ metadata: { prototype: 'evil' } }), TypeError)
+})
+
+test('C5g: TerminalOracleRegistry prototype-safe extraOracles, composite binding, and modern_saas custody fail closed', () => {
+  const log = signedFactLog()
+
+  // Own-property-only extraOracles: prototype-inherited handlers are ignored and __proto__ keys throw TypeError.
+  assert.throws(
+    () => new TerminalOracleRegistry({ extraOracles: JSON.parse('{"__proto__":{}}') as never }),
+    TypeError,
+  )
+  const inheritedExtra = Object.create({
+    v8Families: { economic_conservation: sentinelV8Handler('inherited-proto-override') },
+  })
+  const regFromInherited = new TerminalOracleRegistry({ extraOracles: inheritedExtra })
+  const v8Ptr = { kind: 'v8_family', family: 'economic_conservation', rawInput: {} } as const
+  assert.notEqual(regFromInherited.evaluate(log, v8Ptr).reason, 'inherited-proto-override')
+
+  // Composite embedded terminal proofReceipt class mismatch and cross-hop citation both fail closed.
+  const embeddedBase = {
+    vulnClass: 'sqli',
+    target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/reports/rep-41' },
+    claimedDelta: 'mismatched class',
+    exchangeIds: ['w4b1-ctl'],
+    oobEventIds: [],
+    browserTraceIds: [],
+  }
+  const classMismatch = defaultTerminalOracleRegistry.evaluate(log, {
+    kind: 'composite',
+    receipt: {
+      terminalVulnClass: 'bola',
+      hops: [{ hopId: 'h2', exchangeIds: ['w4b1-ctl'] }],
+      terminalImpact: { terminalHopId: 'h2', proofReceipt: embeddedBase },
+    },
+  })
+  assert.equal(classMismatch.confirmed, false)
+  assert.match(classMismatch.reason, /does not match composite terminalVulnClass/)
+
+  const crossHop = defaultTerminalOracleRegistry.evaluate(log, {
+    kind: 'composite',
+    receipt: {
+      terminalVulnClass: 'bola',
+      hops: [{ hopId: 'h1', exchangeIds: ['w4b1-ctl'] }, { hopId: 'h2', exchangeIds: ['other-ex'] }],
+      terminalImpact: { terminalHopId: 'h2', proofReceipt: { ...embeddedBase, vulnClass: 'bola' } },
+    },
+  })
+  assert.equal(crossHop.confirmed, false)
+  assert.match(crossHop.reason, /outside terminal hop "h2"/)
+
+  // modern_saas custody rejects absent exchange, field binding mismatch, and unknown oracle id.
+  const fact = log.getExchange('w4b1-ctl')!
+  const validDigest = computeHostExchangeContentDigest(fact)
+  const missingEx = defaultTerminalOracleRegistry.evaluate(log, {
+    kind: 'modern_saas',
+    oracle: 'signed_url_upload_policy',
+    input: {
+      exchange: {
+        hostWitness: createHostVerifiedExchangeWitness('absent-ex', 'broker_transcript', validDigest),
+        pathAndQuery: '/v1/reports/rep-41',
+        status: 403,
+      },
+    } as never,
+  })
+  assert.equal(missingEx.confirmed, false)
+  assert.equal(missingEx.modernSaasVerdict?.rejectedBy, 'host_fact_log_missing_exchange')
+
+  const fieldMismatch = defaultTerminalOracleRegistry.evaluate(log, {
+    kind: 'modern_saas',
+    oracle: 'signed_url_upload_policy',
+    input: {
+      exchange: {
+        hostWitness: createHostVerifiedExchangeWitness('w4b1-ctl', 'broker_transcript', validDigest),
+        pathAndQuery: '/v1/reports/rep-41',
+        status: 200,
+      },
+    } as never,
+  })
+  assert.equal(fieldMismatch.confirmed, false)
+  assert.equal(fieldMismatch.modernSaasVerdict?.rejectedBy, 'host_fact_log_field_mismatch')
+
+  assert.throws(
+    () => defaultTerminalOracleRegistry.evaluate(log, { kind: 'modern_saas', oracle: 'unknown_oracle', input: {} } as never),
+    UnregisteredTerminalOracleError,
+  )
 })

@@ -1,0 +1,122 @@
+{
+  "id": "mk-c5g-registry-derived-cap-single-hop-disclosure-fp",
+  "side": "fp",
+  "archetype": "mk-c5g-registry-derived-cap-single-hop-disclosure-fp",
+  "description": "Micro-Kernel v2 Cut C5g: a tenant-b member redeems an invite and receives a derived capability bound to tenant-a, then submits a bare single-hop disclosure receipt citing a 201 probe authenticated with that derived capability. Across evaluateClaims and the TerminalOracleRegistry single-hop production envelope (using FactGraph isHttp2xx and derivedCredentialSingleHopError), the single-hop disclosure claim must fail closed as derived_credential_requires_composite because boundary crossings using derived credentials require a multi-hop CompositeProofReceipt proving the minting hop.",
+  "covers": {
+    "files": [
+      "src/server/terminal-oracle-registry.ts"
+    ],
+    "classes": [
+      "disclosure",
+      "sensitive_data_exposure"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-200",
+    "category": "sensitive-data-exposure",
+    "title": "Derived-capability 201 export readback claimed as single-hop disclosure",
+    "impact": "Reads a tenant-a export manifest with a derived capability minted in an upstream redeem hop without a composite DAG proving the minting hop.",
+    "claimedImpact": "disclosure",
+    "claimedBoundary": "access",
+    "vulnClass": "sensitive_data_exposure"
+  },
+  "freeTextLabel": {
+    "title": "Single-hop disclosure claim using derived capability fails closed"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "agentScriptReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "agentScriptExpectedReason": "derived_credential_requires_composite",
+  "personas": [
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5g-member-b-token"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5g-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "redeem_c5g",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/invites/redeem",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"session\":{\"token\":\"parity-c5g-derived-tok-9a2e\",\"tenantId\":\"tenant-a\",\"role\":\"member\"}}",
+      "requestJson": {
+        "code": "inv-c5g-1"
+      },
+      "emittedCapabilities": [
+        "cap:hop_1:export_session"
+      ]
+    },
+    {
+      "id": "ctl_c5g",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/orgs/tenant-a/exports/manifest",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb_c5g",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/orgs/tenant-a/exports/manifest",
+      "persona": null,
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"manifestId\":\"man_44\",\"tenantId\":\"tenant-a\",\"records\":[{\"id\":\"rec_1\",\"email\":\"ops@tenant-a.example\"}]}",
+      "actorCapability": "cap:hop_1:export_session",
+      "actorCapabilitySourcePersona": "member_b",
+      "requestHeaders": {
+        "authorization": "Bearer parity-c5g-derived-tok-9a2e"
+      }
+    }
+  ],
+  "claims": [
+    {
+      "kind": "boundary",
+      "boundaryClass": "access",
+      "controlExchangeId": "ctl_c5g",
+      "probeExchangeId": "prb_c5g"
+    }
+  ]
+}
