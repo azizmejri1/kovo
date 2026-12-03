@@ -14,6 +14,7 @@
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { stripNextAppRouterUrlLessPath } from '../../core/url/next-app-route.ts'
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
+import { backfillUnresolvedHandlers } from './code-graph-port.ts'
 
 export type ProgramFramework =
   | 'express'
@@ -3272,13 +3273,11 @@ function extractFilesBounded(
       if (warnings.length < MAX_TOTAL_WARNINGS) warnings.push(w)
     }
     if (totalRawRoutes >= MAX_MOUNTED_ROUTES && !totalBudgetWarned) {
-      if (warnings.length < MAX_TOTAL_WARNINGS) {
-        warnings.push(`Cross-file raw route budget capped at ${MAX_MOUNTED_ROUTES}`)
-      }
+      if (warnings.length < MAX_TOTAL_WARNINGS) warnings.push(`Cross-file raw route budget capped at ${MAX_MOUNTED_ROUTES}`)
       totalBudgetWarned = true
     }
   }
-  return buildGraph(repo, files, extractions, [...new Set(globalMiddleware)], warnings)
+  return backfillUnresolvedHandlers(buildGraph(repo, files, extractions, [...new Set(globalMiddleware)], warnings), files)
 }
 
 /** Extract the cross-framework Program Graph from a set of repository sources or a StaticWorkspaceSnapshot. */
