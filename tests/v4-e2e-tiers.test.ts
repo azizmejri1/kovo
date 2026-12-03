@@ -33,7 +33,7 @@ import {
   sqlBooleanDiffReplaySpecSchema,
 } from '../src/replay-spec.ts'
 import { browserSinkEnvelopeFromSteps } from '../src/server/verify/floor/floor-recipes.ts'
-import { AGENTIC_MIN_MAX_TURNS, roleAffinityForScenario } from '../src/server/runtime/agent/agent-session.ts'
+import { roleAffinityForScenario } from '../src/server/runtime/agent/agent-prompts.ts'
 import { BrokerApprovalRequired, BrokerCircuitOpen, BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { normalizeEndpointTemplate } from '../src/server/core/dedup/dedupe.ts'
@@ -2593,7 +2593,8 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
     })
     const worker = storage.workerList(runId).find(w => w.stepId === step.id)
     assert.ok(worker, 'Expected specialist assignment to be created')
-    assert.ok(worker.maxTurns >= AGENTIC_MIN_MAX_TURNS && worker.maxTurns <= 60, `Specialist maxTurns=${worker.maxTurns} out of bounds [${AGENTIC_MIN_MAX_TURNS}..60]`)
+    // Floor of 6 = the agentic turn-budget floor (formerly the deleted v8 `AGENTIC_MIN_MAX_TURNS` constant).
+    assert.ok(worker.maxTurns >= 6 && worker.maxTurns <= 60, `Specialist maxTurns=${worker.maxTurns} out of bounds [6..60]`)
   })
 
   test('T1-23c: resolving an unknown specialist profile throws explicit validation error', async (t) => {

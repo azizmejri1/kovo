@@ -23,7 +23,6 @@ import { createLocalAttemptFactory } from '../src/server/verify/rpc/verify-rpc.t
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import { summarizeKovoVerifyOutcome } from '../src/server/runtime/agent/agent-prompts.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -104,14 +103,6 @@ test('clean exit (0) with 0 claims and host-sealed capability returns checkpoint
   assert.match(verdict.detail, /ctx\.prove_composite/)
   assert.ok(verdict.usageHint && verdict.usageHint.includes('cap:hop_1:signing_key'))
   assert.match(verdict.usageHint, /ctx\.prove_composite/)
-
-  const summary = summarizeKovoVerifyOutcome(verdict)
-  assert.equal(summary.confirmed, false)
-  assert.equal(summary.reason, 'checkpoint_only')
-  assert.equal(summary.rejectedBy, 'checkpoint')
-  assert.deepEqual(summary.missingEvidence, ['composite_receipt'])
-  assert.match(summary.detail, /cap:hop_1:signing_key/)
-  assert.match(summary.failures.join(' '), /cap:hop_1:signing_key/)
 })
 
 test('clean exit (0) with 0 claims and crypto / async_poll / extended host ops returns checkpoint_only', async () => {

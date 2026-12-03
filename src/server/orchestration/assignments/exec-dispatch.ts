@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto'
 import { and, eq } from 'drizzle-orm'
-import { z } from 'zod'
 import {
   defaultWorkerConcurrency,
   maxWorkerConcurrency,
@@ -2666,35 +2665,8 @@ export function countConsecutiveDrySteps(
   return dry
 }
 
-const chainHopStepFields = { stepKind: z.enum(['single_surface', 'multi_hop_chain']).optional(), chainHops: z.array(z.object({ hop: z.number().optional(), origin: z.string().optional(), method: z.string().optional(), endpoint: z.string(), role: z.string().optional() })).max(8).optional(), terminalVulnClass: z.string().optional() }
-export const plannerResponseSchema = z.object({
-  summary: z.string().default(''),
-  newSteps: z.array(z.object({
-    title: z.string().min(1).max(200),
-    hypothesis: z.string().min(1).max(1200),
-    category: z.string().default('misconfig-exposure'),
-    priority: z.number().min(0).max(100).default(60),
-    origins: z.array(z.string()).min(1),
-    skills: z.array(z.string()).default([]),
-    dependsOnFactIds: z.array(z.string()).default([]),
-    dependsOnStepIds: z.array(z.string()).default([]), ...chainHopStepFields,
-  })).default([]),
-  cancelStepIds: z.array(z.string()).default([]),
-  done: z.boolean().default(false),
-})
-
 export function derivedResult(result: { exitStatus: number; result: string; stdout: string }) {
   return JSON.stringify({ exitStatus: result.exitStatus, result: (result.result || result.stdout).slice(0, 1200) })
-}
-
-export function stripJsonFences(raw: string): string {
-  const trimmed = raw.trim()
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed)
-  if (fenced) return fenced[1].trim()
-  const start = trimmed.indexOf('{')
-  const end = trimmed.lastIndexOf('}')
-  if (start >= 0 && end > start) return trimmed.slice(start, end + 1)
-  return trimmed
 }
 
 export const hostTierOrder: Record<HostTier, number> = {

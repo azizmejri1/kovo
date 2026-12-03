@@ -1,36 +1,27 @@
 /**
- * Code Mode / PTC (Programmatic Tool Calling) runtime & host RPC bridge tests.
+ * Code Mode / PTC (Programmatic Tool Calling) worker-side runtime tests.
  *
  * Covers:
- *  1. `PtcRpcServer` constant-time token auth (401 on missing/wrong), `allowedOps` enforcement,
- *     256 KiB body cap, per-exec `maxCallsPerExec` budget & `resetCallBudget()`, secret-redacted
- *     error responses, and `close()` unlinking socket+token while preserving `hostDir` for warm reuse.
- *  2. `worker/ptc_client.ts` live Unix-socket round-trip against `PtcRpcServer` for `http` (both
+ *  1. `worker/ptc_client.ts` live Unix-socket round-trip (test-local RPC host stub) for `http` (both
  *     positional and object call forms), `batch`, `race`, `browser`, `oob`, `probe`, `analyze`,
  *     `searchRun`, `repo`, `recordFact`, `queryCves`, and error propagation.
- *  3. `runPtcScript` from `worker/bridge.ts` executing async TS snippets against a live
- *     `PtcRpcServer`, returning structured JSON separately from `console.log` stdout, masking
- *     secrets, capping result JSON at 32 KiB, and removing its temp dir in `finally`.
- *  4. `LinuxWorkerBackend` & `WarmWorkerPool` `/kovo-ptc` readonly mount lifecycle (cold session,
+ *  2. `runPtcScript` from `worker/bridge.ts` executing async TS snippets against the stub host,
+ *     returning structured JSON separately from `console.log` stdout, masking secrets, capping result
+ *     JSON at 32 KiB, and removing its temp dir in `finally`.
+ *  3. `LinuxWorkerBackend` & `WarmWorkerPool` `/kovo-ptc` readonly mount lifecycle (cold session,
  *     Layer-3 `rpcMountDir` exclusion, warm-pool reuse preservation, and `session.ptcExec` NDJSON).
  */
 import assert from 'node:assert/strict'
 import { type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { request as httpRequest } from 'node:http'
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, test } from 'node:test'
-import {
-  DEFAULT_PTC_ALLOWED_OPS,
-  PTC_CONTAINER_DIR,
-  PTC_RPC_HEADER,
-  PtcRpcServer,
-  readPtcClientSource,
-} from '../src/server/runtime/tools/ptc-rpc.ts'
+import { PTC_CONTAINER_DIR, readPtcClientSource } from '../src/server/runtime/tools/ptc-rpc.ts'
 import { LinuxWorkerBackend, type DockerRunner } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { runPtcScript } from '../worker/bridge.ts'
 import { createKovoClient } from '../worker/ptc_client.ts'
@@ -39,36 +30,6 @@ function makeTempDir(t: { after(fn: () => void | Promise<void>): void }, prefix 
   const dir = mkdtempSync(join(tmpdir(), prefix))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   return dir
-}
-
-function rawUnixRpc(
-  socketPath: string,
-  opts: { method?: string; path?: string; token?: string; body?: string },
-): Promise<{ status: number; body: Record<string, unknown> }> {
-  const payload = opts.body ?? ''
-  return new Promise((resolve, reject) => {
-    const headers: Record<string, string | number> = {
-      'content-type': 'application/json',
-      'content-length': Buffer.byteLength(payload),
-    }
-    if (opts.token !== undefined) headers[PTC_RPC_HEADER] = opts.token
-    // `agent: false` = one fresh connection per call. The default global agent keeps sockets alive
-    // per socketPath, so after `server.close()` a restarted server on the SAME preserved socket path
-    // could be handed a pooled socket the old server already destroyed (write EPIPE race).
-    const req = httpRequest(
-      { socketPath, path: opts.path ?? '/rpc', method: opts.method ?? 'POST', headers, agent: false },
-      res => {
-        const chunks: Buffer[] = []
-        res.on('data', (chunk: Buffer) => chunks.push(chunk))
-        res.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8')
-          resolve({ status: res.statusCode ?? 0, body: JSON.parse(text) as Record<string, unknown> })
-        })
-      },
-    )
-    req.on('error', reject)
-    req.end(payload)
-  })
 }
 
 function extractMounts(args: string[]): string[] {
@@ -125,130 +86,51 @@ function makeFakeSessionSpawner(onRequest: (msg: Record<string, unknown>) => Rec
   return { spawner, children }
 }
 
-describe('PtcRpcServer', () => {
-  test('enforces token auth (401), op allowlist (403), body cap (413), per-exec call budget (429 + reset), and preserves hostDir on close', async t => {
-    const hostDir = makeTempDir(t)
-    const calls: Array<{ op: string; args: Record<string, unknown> }> = []
-    const server = new PtcRpcServer({
-      hostDir,
-      maxCallsPerExec: 3,
-      dispatch: async (op, args) => {
-        calls.push({ op, args })
-        if (args.failWithSecret) {
-          const tok = readFileSync(join(hostDir, 'token'), 'utf8').trim()
-          throw new Error(`boom Authorization: Bearer sk-live-secret-abcdef1234567890 token=${tok}`)
-        }
-        return { echoedOp: op, echoedArgs: args }
-      },
+/** Minimal test-local stand-in for the host PTC RPC endpoint the worker client talks to
+ * (`POST /rpc` on `<hostDir>/ptc.sock`, `x-kovo-rpc-token` auth, `{ ok, result | error }` envelope). */
+async function startPtcHostStub(
+  t: { after(fn: () => void | Promise<void>): void },
+  hostDir: string,
+  dispatch: (op: string, args: Record<string, unknown>) => Promise<unknown>,
+): Promise<{ socketPath: string; tokenPath: string }> {
+  const socketPath = join(hostDir, 'ptc.sock')
+  const tokenPath = join(hostDir, 'token')
+  const token = randomUUID()
+  writeFileSync(tokenPath, token, { mode: 0o600 })
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', () => {
+      const reply = (status: number, body: Record<string, unknown>) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method !== 'POST' || req.url !== '/rpc') return reply(404, { ok: false, error: 'Unknown PTC RPC endpoint.' })
+      if (req.headers['x-kovo-rpc-token'] !== token) return reply(401, { ok: false, error: 'Unauthorized PTC RPC token.' })
+      const { op, args } = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { op: string; args: Record<string, unknown> }
+      dispatch(op, args ?? {}).then(
+        result => reply(200, { ok: true, result }),
+        (err: unknown) => reply(200, { ok: false, error: err instanceof Error ? err.message : String(err) }),
+      )
     })
-    await server.start()
-    t.after(() => server.close())
-
-    // Token file (32 random bytes = 64 hex chars) and Unix socket exist with expected non-world perms.
-    const token = readFileSync(server.tokenPath, 'utf8').trim()
-    assert.match(token, /^[a-f0-9]{64}$/)
-    const tokMode = statSync(server.tokenPath).mode & 0o777
-    const sockMode = statSync(server.socketPath).mode & 0o777
-    assert.equal(tokMode & 0o007, 0, 'token file must not be world-accessible')
-    assert.equal(sockMode & 0o007, 0, 'socket must not be world-accessible')
-
-    // Missing or wrong token -> 401 and dispatch never runs.
-    const noTok = await rawUnixRpc(server.socketPath, { body: JSON.stringify({ op: 'http', args: {} }) })
-    assert.equal(noTok.status, 401)
-    const badTok = await rawUnixRpc(server.socketPath, {
-      token: '0'.repeat(64),
-      body: JSON.stringify({ op: 'http', args: {} }),
-    })
-    assert.equal(badTok.status, 401)
-
-    // Wrong HTTP method / path -> 404.
-    const wrongPath = await rawUnixRpc(server.socketPath, { path: '/other', token, body: '{}' })
-    assert.equal(wrongPath.status, 404)
-
-    // Disallowed op -> 403 and does not consume call budget.
-    const disallowed = await rawUnixRpc(server.socketPath, {
-      token,
-      body: JSON.stringify({ op: 'shell_exec', args: {} }),
-    })
-    assert.equal(disallowed.status, 403)
-    assert.equal(server.callsUsed, 0)
-
-    // Oversized body (> 256 KiB) -> 413.
-    const huge = await rawUnixRpc(server.socketPath, {
-      token,
-      body: JSON.stringify({ op: 'http', args: { pad: 'x'.repeat(260 * 1024) } }),
-    })
-    assert.equal(huge.status, 413)
-    assert.equal(calls.length, 0)
-
-    // Budget enforcement (3 calls allowed; 4th returns 429).
-    for (let i = 0; i < 3; i += 1) {
-      const ok = await rawUnixRpc(server.socketPath, {
-        token,
-        body: JSON.stringify({ op: 'http', args: { idx: i } }),
-      })
-      assert.equal(ok.status, 200)
-      assert.equal(ok.body.ok, true)
-    }
-    const overBudget = await rawUnixRpc(server.socketPath, {
-      token,
-      body: JSON.stringify({ op: 'http', args: { idx: 3 } }),
-    })
-    assert.equal(overBudget.status, 429)
-    assert.equal(overBudget.body.ok, false)
-    assert.equal(calls.length, 3)
-
-    // resetCallBudget() restores capacity and secret-scrubbing redacts tokens/bearer secrets.
-    server.resetCallBudget()
-    assert.equal(server.callsUsed, 0)
-    const errRes = await rawUnixRpc(server.socketPath, {
-      token,
-      body: JSON.stringify({ op: 'probe', args: { failWithSecret: true } }),
-    })
-    assert.equal(errRes.status, 200)
-    assert.equal(errRes.body.ok, false)
-    assert.equal(String(errRes.body.error).includes(token), false, 'RPC token must never leak in error message')
-    assert.equal(String(errRes.body.error).includes('sk-live-secret-abcdef1234567890'), false, 'bearer secret must be redacted')
-
-    // close() removes ptc.sock + token while leaving hostDir intact for warm container reuse.
-    await server.close()
-    assert.equal(existsSync(hostDir), true, 'hostDir must remain intact after close()')
-    assert.equal(existsSync(server.socketPath), false, 'ptc.sock must be unlinked on close()')
-    assert.equal(existsSync(server.tokenPath), false, 'token must be unlinked on close()')
-
-    // A second server can cleanly start on the same preserved hostDir.
-    const reused = new PtcRpcServer({
-      hostDir,
-      dispatch: async op => ({ reused: true, op }),
-    })
-    await reused.start()
-    t.after(() => reused.close())
-    const reusedToken = readFileSync(reused.tokenPath, 'utf8').trim()
-    assert.notEqual(reusedToken, token, 'warm reuse must mint a fresh per-session token')
-    const ping = await rawUnixRpc(reused.socketPath, {
-      token: reusedToken,
-      body: JSON.stringify({ op: 'searchRun', args: { query: 'invoices' } }),
-    })
-    assert.equal(ping.status, 200)
-    assert.deepEqual(ping.body, { ok: true, result: { reused: true, op: 'searchRun' } })
   })
-})
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, () => resolve())
+  })
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+  return { socketPath, tokenPath }
+}
 
-describe('worker/ptc_client.ts end-to-end against PtcRpcServer', () => {
+describe('worker/ptc_client.ts end-to-end against the host RPC socket', () => {
   test('routes http (both overloads), batch, race, searchRun, all allowed ops, and propagates errors', async t => {
     const hostDir = makeTempDir(t)
     const received: Array<{ op: string; args: Record<string, unknown> }> = []
-    const server = new PtcRpcServer({
-      hostDir,
-      maxCallsPerExec: 40,
-      dispatch: async (op, args) => {
-        received.push({ op, args })
-        if (args.triggerError) throw new Error('upstream scope denied')
-        return { op, args, status: 200 }
-      },
+    const server = await startPtcHostStub(t, hostDir, async (op, args) => {
+      received.push({ op, args })
+      if (args.triggerError) throw new Error('upstream scope denied')
+      return { op, args, status: 200 }
     })
-    await server.start()
-    t.after(() => server.close())
 
     const kovo = createKovoClient({ socketPath: server.socketPath, tokenFile: server.tokenPath })
 
@@ -293,8 +175,8 @@ describe('worker/ptc_client.ts end-to-end against PtcRpcServer', () => {
     await kovo.queryCves({ package: 'express' })
 
     const seenOps = new Set(received.map(r => r.op))
-    for (const op of DEFAULT_PTC_ALLOWED_OPS) {
-      if (op === 'race') continue // kovo.race routes through http with mode: 'race'
+    for (const op of ['http', 'browser', 'oob', 'probe', 'analyze', 'searchRun', 'repo', 'recordFact', 'queryCves']) {
+      // kovo.race routes through http with mode: 'race'
       assert.equal(seenOps.has(op), true, `expected op ${op} to be dispatched`)
     }
 
@@ -307,12 +189,7 @@ describe('worker/bridge.ts runPtcScript', () => {
   test('executes async TS snippet, separates JSON result from stdout, masks secrets, caps result size, and cleans temp dir', async t => {
     const hostDir = makeTempDir(t)
     const evidenceDir = makeTempDir(t, 'kovo-ptc-ev-')
-    const server = new PtcRpcServer({
-      hostDir,
-      dispatch: async (op, args) => ({ op, status: 200, path: args.pathAndQuery, actor: args.as }),
-    })
-    await server.start()
-    t.after(() => server.close())
+    const server = await startPtcHostStub(t, hostDir, async (op, args) => ({ op, status: 200, path: args.pathAndQuery, actor: args.as }))
 
     const clientCode = readPtcClientSource()
     const beforeTmp = new Set(readdirSync(tmpdir()).filter(n => n.startsWith('kovo-ptc-')))

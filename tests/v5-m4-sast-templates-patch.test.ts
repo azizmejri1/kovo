@@ -9,7 +9,6 @@ import {
   hasCuratedAdvisory,
   parseDependencyManifests,
   queryCves,
-  templateIdsForCves,
   versionSatisfiesRange,
 } from '../src/server/cve-broker.ts'
 import {
@@ -485,7 +484,6 @@ test('M4-T8: tech tags unify live headers with mounted manifests; SCA advisories
 
   const advisories = await withEnv({ KOVO_OFFLINE: '1' }, () => queryCves({ ecosystem: 'PyPI', package: 'django', version: '4.0.1' }))
   assert.ok(advisories.some(a => a.id === 'CVE-2022-28346'), 'expected curated Django SQLi advisory for 4.0.1')
-  assert.ok(templateIdsForCves(['CVE-2025-29927']).includes('nextjs-middleware-subrequest-bypass'))
 })
 
 // ============================================================================

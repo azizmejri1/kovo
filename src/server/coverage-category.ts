@@ -202,8 +202,6 @@ export interface RecordCoverageStatusRule {
   readonly ruleSummary: string
 }
 
-export const RECORD_COVERAGE_BASE_FIELDS = ['origin', 'category', 'status', 'summary'] as const
-
 /**
  * R3-15: Single authoritative `record_coverage` contract shared across:
  *   - `agent-session.ts` (tool JSON schema descriptions + pre-handler validation),
@@ -340,42 +338,6 @@ export function validateRecordCoverageContractInput(
     }
   }
   return { ok: true, rule, candidateExchangeIds }
-}
-
-/** Generate the authoritative `record_coverage` tool description from `RECORD_COVERAGE_CONTRACT`. */
-export function buildRecordCoverageToolDescription(): string {
-  return [
-    'Update the per-origin OWASP/API Top 10 closure coverage ledger (governed by RECORD_COVERAGE_CONTRACT):',
-    `- ${RECORD_COVERAGE_CONTRACT.reported.ruleSummary}`,
-    `- ${RECORD_COVERAGE_CONTRACT.ruled_out.ruleSummary}`,
-    `- ${RECORD_COVERAGE_CONTRACT.no_issue_found.ruleSummary}`,
-    `- ${RECORD_COVERAGE_CONTRACT.needs_follow_up.ruleSummary}`,
-    `- ${RECORD_COVERAGE_CONTRACT.not_applicable.ruleSummary}`,
-    'Proof gaps are route-scoped: a coded gap MUST name the route it applies to via route="METHOD /path" (e.g. route="GET /api/orders/:id"); a closure on one route never overwrites an open needs_follow_up gap on another route.',
-  ].join(' ')
-}
-
-/** Generate `record_coverage` parameter descriptions directly from `RECORD_COVERAGE_CONTRACT`. */
-export function buildRecordCoverageFieldDescriptions(proofGapCodes: readonly string[]): {
-  enforcingControl: string
-  proofGapReason: string
-  route: string
-  linkedFindingId: string
-  exchangeIds: string
-} {
-  const requiredStatuses = (field: RecordCoverageFieldName): string =>
-    (Object.values(RECORD_COVERAGE_CONTRACT) as RecordCoverageStatusRule[])
-      .filter(r => r.requiredFields.includes(field))
-      .map(r => `"${r.status}"`)
-      .join(' or ')
-
-  return {
-    enforcingControl: `REQUIRED when status=${requiredStatuses('enforcingControl')}: concrete guard verified on the attacker path (must pair with >= 1 run-owned, origin-matched broker exchangeId in exchangeIds or cited here; unverified /repos file:line prose alone is rejected).`,
-    proofGapReason: `REQUIRED when status=${requiredStatuses('proofGapReason')}: machine-readable code plus detail (${proofGapCodes.join('|')}) explaining the exact blocker; use when no live exchange exists.`,
-    route: 'Route this closure applies to, as "METHOD /path" (path parameters may be concrete: "GET /api/orders/1001"). REQUIRED for a coded needs_follow_up gap when more than one route was probed, because per-route status keeps open gaps isolated from other routes.',
-    linkedFindingId: `REQUIRED when status=${requiredStatuses('linkedFindingId')}: Finding ID linking to a confirmed or static_verified finding.`,
-    exchangeIds: `REQUIRED when status=${requiredStatuses('exchangeIds')}: >= 1 run-owned, origin-matched broker exchangeId proving the route was probed on the live target (use status="needs_follow_up" if no live exchange exists).`,
-  }
 }
 
 /** Compact single-line `record_coverage` contract summary for worker assignment briefs (<= 200 bytes). */

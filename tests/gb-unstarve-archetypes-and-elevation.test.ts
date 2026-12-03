@@ -1,18 +1,16 @@
 /**
- * Stream G2/G3 — grey-box route archetype + terminal-family classification, state-mutation
- * terminal elevation, and search Hop-1 persona discipline.
+ * Stream G2/G3 — grey-box route archetype + terminal-family classification and search Hop-1
+ * persona discipline.
  *
  *  2. `classifyRouteArchetypes` recognizes all 4 generic archetypes from standard route shapes.
  *  3. `normalizeSearchHop1StepPersona` rewrites secondary/peer-tenant persona references on search
  *     discovery Hop-1 steps while leaving object-ID differential steps untouched.
- *  4. Worker guardrails carry highest-impact state-mutation elevation guidance.
  *  5. `classifyTerminalFamily` domain coverage and search Hop-1 persona exclusion.
  */
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import type { WorldGraphDeclaredOperation } from '../src/server/discovery/graph/world-graph-openapi.ts'
 import { classifyRouteArchetypes, isSearchDiscoveryHop1Route, normalizeSearchHop1PlannedSteps, normalizeSearchHop1StepPersona } from '../src/server/orchestration/planner/greybox-fanout-archetypes.ts'
-import { STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE, workerInvestigationPrompt } from '../src/server/runtime/agent/agent-prompts.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -107,18 +105,6 @@ test('3: search Hop-1 persona normalization rewrites peer/multi-tenant actors on
   const [live] = normalizeSearchHop1PlannedSteps(storage, run, [peerStep])
   assert.equal(live!.hypothesis.includes('member_b'), false)
   assert.ok(live!.hypothesis.includes('[search_hop1_persona=member_a]'))
-})
-
-test('4: worker guardrails elevate to the highest-impact state-mutation terminal with readback', () => {
-  for (const needle of ['highest-impact state-mutation chain', 'post-mutation readback', 'kovo_verify', 'intermediate GET', '200']) {
-    assert.ok(STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE.includes(needle), `guidance mentions ${needle}`)
-  }
-  const prompt = JSON.parse(workerInvestigationPrompt({
-    goal: 'Verify minted-capability authorization boundaries',
-    step: { id: 'step-elev-1', title: 'Capability fan-out', hypothesis: 'Verify capability boundary', category: 'broken-access-control', skills: ['multihop-chains'] },
-    origins: [ORIGIN_API], capabilityTier: 2, maxTurns: 10,
-  })) as { explorationGuardrails?: { stateMutationTerminalElevation?: string } }
-  assert.equal(prompt.explorationGuardrails?.stateMutationTerminalElevation, STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE)
 })
 
 test('5g: search Hop-1 normalization excludes sparse dual, secondary-tenant, privileged, bot, and revoked personas', () => {

@@ -1,13 +1,11 @@
 /**
  * Pillar 4 (S4) — Messy-LLM chaos & transport fault-injection suite.
  *
- * Defensive QA: every case drives the REAL production layers (RequestBroker, brokered transport
- * handlers, origin-route hint resolver, exchange recorder,
+ * Defensive QA: every case drives the REAL production layers (RequestBroker, exchange recorder,
  * VerifyRpcServer + worker `VerifyContext` SDK, SSE tool-arg tracker, proof-draft sanitizers, and the
  * SQLite `Store` / CapabilityLedger) against loopback `127.0.0.1:0` fixtures with synthetic canary
  * tokens only. Zero LLM calls, zero external network, deterministic seeded PRNG fuzzing.
  *
- *   1. Cross-origin 404 `originHint` + path-casing chaos (3 loopback origins, store-backed routes).
  *   2. Secret value redaction vs. field/header-name fidelity across 32+ seeded response shapes.
  *   3. Messy tool-arg / alias chaos (`hmac_sign`, `hash`, `http_send` nested `cap:*`, malformed JSON).
  *   4. Proof-draft sanitization hygiene (`sanitizeProofDraft`).
@@ -25,14 +23,13 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { setImmediate as yieldTurn } from 'node:timers/promises'
 
+import type { HttpMethod } from '../../src/domain.ts'
 import { RequestBroker } from '../../src/server/boundary/transport/broker.ts'
 import type { BrokerExchangeResult, Grant } from '../../src/server/boundary/transport/broker.ts'
-import { buildBrokeredTransportHandlers, type ExecBrokeredTransportHost } from '../../src/server/boundary/transport/exec-brokered-transport.ts'
-import { MAX_ORIGIN_HINT_ROUTES, createOriginRouteHintResolver } from '../../src/server/boundary/transport/origin-route-hint.ts'
 import { sanitizeProofDraft } from '../../src/server/capability-ledger.ts'
+import { recordBrokerExchange } from '../../src/server/orchestration/exec-exchange.ts'
 import { redact, redactHeaders, redactJsonValue, redactZdrJsonValue, SENSITIVE_HTTP_HEADER_RE } from '../../src/server/redact.ts'
 import { SseToolCallArgTracker, TOOL_CALL_JSON_REPAIR_HINT } from '../../src/server/runtime/llm/provider.ts'
-import { detectMalformedToolCallArgs, formatMalformedToolArgsError } from '../../src/server/runtime/agent/session-middleware.ts'
 import type { Run, Store as StoreType } from '../../src/server/store.ts'
 import { Store } from '../../src/server/store.ts'
 import {
@@ -136,16 +133,14 @@ function makeMultiOriginGrant(origins: readonly string[], ports: readonly number
   }
 }
 
-type ToolRes = { status: number; originHint?: string; bodyPreview: string; respHeaders?: Record<string, string>; exchangeId: string }
+type ToolRes = BrokerExchangeResult & { exchangeId: string }
 
 /**
- * Real `buildBrokeredTransportHandlers` wired to a real `RequestBroker` and a real temp `Store`.
- * Only host plumbing unrelated to the assertions (approval coordinator, staging tags, second-order
- * scan, coverage marks) is inert. `discoveredRoutes` mirrors execution.ts exactly, behind a spy.
+ * Real `RequestBroker.executeHttp` + `recordBrokerExchange` (the live host primitives every brokered
+ * request path composes) wired to a real temp `Store`. The returned view is the full broker result
+ * plus the persisted exchange id.
  */
-function buildRealTransport(storage: StoreType, run: Run, origins: readonly string[], ports: readonly number[], opts: {
-  onExchange?: (run: Run, res: BrokerExchangeResult, exchangeId: string) => void
-} = {}) {
+function buildRealTransport(storage: StoreType, run: Run, origins: readonly string[], ports: readonly number[]) {
   const broker = new RequestBroker({ transportConfig: { http2: false } })
   const grant = makeMultiOriginGrant(origins, ports)
   const asset = run.candidates[0]!
@@ -154,172 +149,17 @@ function buildRealTransport(storage: StoreType, run: Run, origins: readonly stri
     priority: 50, targetAssetIds: [asset.id], sourceOrigins: [...origins], skills: [],
   })
   const worker = storage.makeWorker(run, 'investigation', asset, step.title, step.hypothesis, { stepId: step.id, sourceOrigins: [...origins] })
-  const spy = { routeLookups: 0 }
-  const host = {
-    storage,
-    broker,
-    browser: {},
-    canaryBroker: {},
-    stagingCreatedEntities: new Map<string, Set<string>>(),
-    check: () => run,
-    approvedOriginsSet: () => new Set(origins),
-    parseOriginForRun: (_r: Run, raw: string) => new URL(raw).origin,
-    markEndpointCoverage: () => {},
-    discoveredRoutes: (r: Run) => {
-      spy.routeLookups += 1
-      return storage.listEndpoints(r.id, { orderBy: 'updated', limit: MAX_ORIGIN_HINT_ROUTES })
-    },
-    scanSecondOrderExchange: () => {},
-    postCanaryLead: () => null,
-    stagingTagAgentRequest: () => ({ headers: {} }),
-    stageAgentRaceBurst: (_a: unknown, _b: unknown, _c: unknown, _d: unknown, reqs: unknown) => reqs,
-    waitForTier3Approval: async () => ({ approved: true }),
-    executeApprovedRaceBurst: async (_j: unknown, _r: unknown, _g: unknown, _s: unknown, o: { execute: () => Promise<unknown> }) => o.execute(),
-    executeApprovedBatch: async (_j: unknown, _r: unknown, _g: unknown, _s: unknown, o: { execute: () => Promise<unknown> }) => o.execute(),
-  } as unknown as ExecBrokeredTransportHost
-  const handlers = buildBrokeredTransportHandlers(host, {
-    job: { run, assignment: worker } as never,
-    step,
-    grant,
-    session: { stage: async () => null } as never,
-    boardTools: { noteEvidence: () => {} } as never,
-    currentSecrets: () => [],
-    trackPersonaResources: (r: Run, res: BrokerExchangeResult, id: string) => opts.onExchange?.(r, res, id),
-  } as never)
   const signal = AbortSignal.timeout(20_000)
-  const send = async (origin: string, method: string, pathAndQuery: string, extra: Record<string, unknown> = {}): Promise<ToolRes> =>
-    await handlers.request_http!({ origin, method, pathAndQuery, ...extra } as never, signal) as unknown as ToolRes
-  return { handlers, send, spy, broker, grant, worker }
+  const send = async (origin: string, method: HttpMethod, pathAndQuery: string): Promise<ToolRes> => {
+    const res = await broker.executeHttp({
+      origin, method, pathAndQuery,
+      runId: run.id, assignmentId: worker.id, scopeRevision: run.scopeRevision, followRedirects: false,
+    }, grant, signal)
+    const saved = recordBrokerExchange(storage, run, worker.id, res, [])
+    return { ...res, exchangeId: saved.id }
+  }
+  return { send, broker, grant, worker }
 }
-
-// ===========================================================================
-// 1. Cross-Origin 404 `originHint` & Path-Casing Chaos
-// ===========================================================================
-
-test('1: cross-origin 404 originHint + path-casing chaos over 3 real loopback origins', async () => {
-  const hits: string[] = []
-  const api = await listenLoopback((req, _b, res) => {
-    const u = new URL(req.url ?? '/', 'http://x'); hits.push(`api ${req.method} ${u.pathname}`)
-    if (req.method === 'PATCH' && /^\/v1\/scim\/users\/[^/]+$/.test(u.pathname)) return sendJson(res, 200, { ok: true })
-    if (u.pathname === '/v1/me') return sendJson(res, 401, { error: 'unauthenticated' })
-    if (u.pathname === '/v1/admin/audit') return sendJson(res, 403, { error: 'forbidden' })
-    if (u.pathname === '/v1/health') return sendJson(res, 200, { ok: true })
-    return sendJson(res, 404, { error: 'not found' })
-  })
-  const idp = await listenLoopback((req, _b, res) => {
-    const u = new URL(req.url ?? '/', 'http://x'); hits.push(`idp ${req.method} ${u.pathname}`)
-    if (u.pathname === '/oauth/authorize') return sendJson(res, 200, { ok: true })
-    return sendJson(res, 404, { error: 'not found' })
-  })
-  const cdn = await listenLoopback((req, _b, res) => {
-    const u = new URL(req.url ?? '/', 'http://x'); hits.push(`cdn ${req.method} ${u.pathname}`)
-    if (u.pathname === '/assets/app.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end('body{}') }
-    return sendJson(res, 404, { error: 'not found' })
-  })
-  const { storage, dispose } = openTempStore('hint')
-  try {
-    const origins = [api.origin, idp.origin, cdn.origin]
-    const { run } = await setupApprovedRun(storage, { seeds: origins, tier: 2 })
-    const seed = (origin: string, method: string, pathTemplate: string) =>
-      storage.upsertEndpoint({ runId: run.id, origin, method, pathTemplate, source: 'openapi' })
-    seed(api.origin, 'PATCH', '/v1/scim/users/:id')
-    seed(api.origin, 'GET', '/v1/me')
-    seed(api.origin, 'GET', '/v1/admin/audit')
-    seed(api.origin, 'GET', '/v1/health')
-    seed(idp.origin, 'GET', '/oauth/authorize')
-    seed(idp.origin, 'POST', '/oauth/token')
-    seed(cdn.origin, 'GET', '/assets/app.css')
-
-    const t = buildRealTransport(storage, run, origins, [api.port, idp.port, cdn.port])
-
-    // Non-404 statuses (200 / 401 / 403) never pay the discovered-route lookup and never carry a hint.
-    const ok = await t.send(api.origin, 'PATCH', '/v1/scim/users/usr_1', { jsonBody: { active: false } })
-    const unauth = await t.send(api.origin, 'GET', '/v1/me')
-    const forbidden = await t.send(api.origin, 'GET', '/v1/admin/audit')
-    const cdnOk = await t.send(cdn.origin, 'GET', '/assets/app.css')
-    assert.deepEqual([ok.status, unauth.status, forbidden.status, cdnOk.status], [200, 401, 403, 200])
-    for (const r of [ok, unauth, forbidden, cdnOk]) assert.equal(r.originHint, undefined, 'non-404 must not carry originHint')
-    assert.equal(t.spy.routeLookups, 0, 'hint resolver must not touch the endpoint table for non-404 statuses')
-
-    // API route sent to the wrong sibling origin -> exact hint naming the api origin.
-    const toIdp = await t.send(idp.origin, 'PATCH', '/v1/scim/users/usr_1', { jsonBody: { active: false } })
-    const toCdn = await t.send(cdn.origin, 'PATCH', '/v1/scim/users/usr_1?attributes=active', { jsonBody: { active: false } })
-    assert.equal(toIdp.status, 404)
-    assert.equal(toIdp.originHint, `404 on ${idp.origin}; discovered matching route PATCH ${api.origin}/v1/scim/users/:id`)
-    assert.equal(toCdn.status, 404)
-    assert.equal(toCdn.originHint, `404 on ${cdn.origin}; discovered matching route PATCH ${api.origin}/v1/scim/users/:id`)
-    assert.equal(t.spy.routeLookups, 1, 'route lookups are cached across 404 bursts (TTL)')
-
-    // Wrong path casing on the right origin -> same-origin case-sensitive hint.
-    const casing = await t.send(api.origin, 'PATCH', '/v1/scim/Users/usr_1', { jsonBody: { active: false } })
-    assert.equal(casing.status, 404)
-    assert.equal(casing.originHint, `404 on ${api.origin}; discovered matching route PATCH ${api.origin}/v1/scim/users/:id (case-sensitive path)`)
-    // Casing chaos across every segment variant still resolves to the canonical template.
-    for (const variant of ['/V1/SCIM/USERS/usr_2', '/v1/Scim/users/usr_3', '/v1/scim/uSeRs/usr_4']) {
-      const r = await t.send(api.origin, 'PATCH', variant, { jsonBody: {} })
-      assert.equal(r.status, 404)
-      assert.equal(r.originHint, `404 on ${api.origin}; discovered matching route PATCH ${api.origin}/v1/scim/users/:id (case-sensitive path)`, variant)
-    }
-    // Method mismatch on a sibling origin notes the requested method rather than inventing a route.
-    const getOnCdn = await t.send(cdn.origin, 'GET', '/v1/scim/users/usr_1')
-    assert.equal(getOnCdn.originHint, `404 on ${cdn.origin}; discovered matching route PATCH ${api.origin}/v1/scim/users/:id (requested GET)`)
-
-    // Genuine non-existent routes never get a hallucinated hint (every origin, several shapes).
-    for (const origin of origins) {
-      for (const path of ['/v1/does-not-exist', '/v1/scim/users', '/v1/scim/users/usr_1/extra', '/']) {
-        const r = await t.send(origin, 'GET', path)
-        assert.equal(r.status, 404, `${path} must 404`)
-        assert.equal(r.originHint, undefined, `no hallucinated hint for ${path}`)
-      }
-    }
-    // A 404 on the exact-case route that the requested origin itself serves is an ID miss, not a routing miss.
-    const idMiss = await t.send(idp.origin, 'POST', '/oauth/token', { jsonBody: { grant_type: 'client_credentials' } })
-    assert.equal(idMiss.status, 404)
-    assert.equal(idMiss.originHint, undefined)
-
-    // Batch path attaches identical hints per element.
-    const batch = await t.handlers.request_http_batch!({
-      requests: [
-        { origin: idp.origin, method: 'GET', pathAndQuery: '/v1/me' },
-        { origin: api.origin, method: 'GET', pathAndQuery: '/v1/me' },
-        { origin: cdn.origin, method: 'GET', pathAndQuery: '/oauth/authorize' },
-      ],
-    } as never, AbortSignal.timeout(10_000)) as unknown as { results: Array<{ status: number; originHint?: string }> }
-    assert.deepEqual(batch.results.map(r => r.status), [404, 401, 404])
-    assert.equal(batch.results[0]!.originHint, `404 on ${idp.origin}; discovered matching route GET ${api.origin}/v1/me`)
-    assert.equal(batch.results[1]!.originHint, undefined)
-    assert.equal(batch.results[2]!.originHint, `404 on ${cdn.origin}; discovered matching route GET ${idp.origin}/oauth/authorize`)
-
-    // Every exchange really hit the loopback wire (no short-circuit), and every one was persisted.
-    assert.ok(hits.some(h => h === 'idp PATCH /v1/scim/users/usr_1'))
-    assert.ok(hits.some(h => h === 'api PATCH /v1/scim/Users/usr_1'))
-    const persisted = storage.client.prepare('SELECT COUNT(*) AS n FROM broker_exchanges WHERE run_id = ?').get(run.id) as { n: number }
-    assert.equal(persisted.n, hits.length)
-  } finally {
-    dispose()
-    await Promise.all([api, idp, cdn].map(s => closeLoopback(s.server)))
-  }
-})
-
-test('1b: createOriginRouteHintResolver lookup spy — lazy on 404 only, TTL-bounded, garbage-origin tolerant', () => {
-  let lookups = 0, clock = 0
-  const resolve = createOriginRouteHintResolver(() => { lookups += 1; return [] }, { ttlMs: 1000, now: () => clock })
-  for (const status of [200, 201, 204, 301, 302, 400, 401, 403, 405, 409, 422, 429, 500, 502]) {
-    assert.deepEqual(resolve({ status, origin: 'http://127.0.0.1:1', method: 'GET', pathAndQuery: '/x' }), {})
-  }
-  assert.equal(lookups, 0)
-  assert.deepEqual(resolve({ status: 404, origin: 'http://127.0.0.1:1', method: 'GET', pathAndQuery: '/x' }), {})
-  clock += 500
-  resolve({ status: 404, origin: 'http://127.0.0.1:1', method: 'GET', pathAndQuery: '/y' })
-  assert.equal(lookups, 1)
-  clock += 1001
-  resolve({ status: 404, origin: 'http://127.0.0.1:1', method: 'GET', pathAndQuery: '/z' })
-  assert.equal(lookups, 2)
-  // Garbage origins / paths never throw and never hint.
-  for (const origin of ['', 'not a url', 'javascript:alert', 'http://']) {
-    assert.deepEqual(resolve({ status: 404, origin, method: 'GET', pathAndQuery: '/x' }), {})
-  }
-})
 
 // ===========================================================================
 // 2. Secret Key & Header Name Fidelity Under Redaction Chaos
@@ -390,7 +230,7 @@ function buildChaosShapeCore(id: number): Omit<ChaosShape, 'headerCanaries'> {
   }
 }
 
-test('2: 32+ seeded response shapes — raw canaries never reach request_http results or persisted exchange rows', async () => {
+test('2: 32+ seeded response shapes — raw canaries never reach broker results or persisted exchange rows', async () => {
   const SHAPES = Array.from({ length: 36 }, (_, i) => buildChaosShape(i))
   // Strict leak set: every body canary (including `*Salt`-keyed signing material) + every secret response header canary.
   const saltKeyed = (s: ChaosShape, c: string): boolean => new RegExp(`Salt["']?\\s*[:=]\\s*["']?${c}`).test(s.body)
@@ -439,7 +279,7 @@ test('2: 32+ seeded response shapes — raw canaries never reach request_http re
   }
 })
 
-test('2b: every fingerprinted secret response header is value-redacted (request_http + persisted row) without benign-header FPs', async () => {
+test('2b: every fingerprinted secret response header is value-redacted (broker result + persisted row) without benign-header FPs', async () => {
   const rng = mulberry32(0x2b2b)
   const extraSecretHeaders = [
     'X-Webhook-Signing-Salt',
@@ -710,7 +550,7 @@ test('3: hmac_sign / hash alias chaos, nested cap:* substitution in http_send, c
   }
 })
 
-test('3b: malformed / truncated tool-call JSON yields actionable diagnostics, never a silent {} (SSE tracker + middleware)', () => {
+test('3b: malformed / truncated tool-call JSON yields actionable diagnostics, never a silent {} (SSE tracker)', () => {
   const rng = mulberry32(0x5eed3b)
   const valid = JSON.stringify({ script: 'await ctx.http_send("/api/v1/echo", { method: "POST" })', secretHandle: 'cap:hop_1:k' })
   const corruptions: Array<{ label: string; raw: string; truncated: boolean }> = [
@@ -765,26 +605,6 @@ test('3b: malformed / truncated tool-call JSON yields actionable diagnostics, ne
   inc.feedData({ type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_i', delta: '{"a":1,}' })
   inc.feedData({ type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } })
   assert.equal(inc.diagnosticForToolCall({ id: 'call_i', name: 'http_send' }, 0)?.kind, 'truncated_json')
-
-  // Middleware marker detection across every marker spelling/value shape.
-  const markers: Array<[Record<string, unknown>, boolean]> = [
-    [{ __kovoToolArgsParseError: 'Unexpected end of JSON input' }, true],
-    [{ __parseError: true, __parseErrorMessage: 'Unterminated string in JSON' }, true],
-    [{ __malformedToolArgs: { message: 'bad comma', rawLength: 42 } }, false],
-    [{ __truncatedToolArgs: true }, true],
-    [{ _parseError: 'Expected property name' }, false],
-  ]
-  for (const [args, truncated] of markers) {
-    const d = detectMalformedToolCallArgs(args)
-    assert.ok(d, `marker ${Object.keys(args)[0]} detected`)
-    assert.equal(d.truncated, truncated, `marker ${Object.keys(args)[0]} truncation flag`)
-    const msg = formatMalformedToolArgsError('hmac_sign', d)
-    assert.match(msg, /^Tool hmac_sign call arguments were (truncated\/)?malformed JSON/)
-    assert.match(msg, /retry with valid JSON/)
-  }
-  for (const benign of [{}, { secretHandle: 'cap:hop_1:k', payload: '{}' }, { __parseError: false }, { __parseError: null }, null, [], 'str']) {
-    assert.equal(detectMalformedToolCallArgs(benign), null, `benign args ${JSON.stringify(benign)} not flagged`)
-  }
 })
 
 // ===========================================================================

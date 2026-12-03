@@ -6,7 +6,7 @@
  */
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { extractDeclaredOperations, parseDeclaredChainHops, type WorldGraphDeclaredOperation, type WorldGraphSpecInput } from '../../discovery/graph/world-graph.ts'
-import { derivePersonaTenancy, isMultiTenantTenancy, type LlmPlannerStepProposal } from '../../llm-planner.ts'
+import { derivePersonaTenancy, isMultiTenantTenancy, type LlmPlannerStepProposal } from './persona-tenancy.ts'
 import { classifyPersonaMetadata, type PersonaPrivilegeClassification } from '../../persona-privilege.ts'
 import type { Assignment, ChainStep, Fact, Run, Store } from '../../store.ts'
 import {
