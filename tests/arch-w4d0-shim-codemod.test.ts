@@ -1,6 +1,6 @@
 /**
  * Stream W4-D0: hermetic tests for `scripts/codemod-retire-shims.ts` (AST shim-retirement import codemod)
- * plus a read-only dry-run against the real repository ledger.
+ * (the read-only real-repo dry-run is asserted by tests/arch-w4d-closeout.test.ts).
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -281,15 +281,6 @@ describe('W4-D0 runCodemod / planShimRetirement (hermetic temp repo)', () => {
   })
 })
 
-describe('W4-D0 real-repo dry-run', () => {
-  test('every scanned file parses and the codemod has fully retired every ledger shim (W4-D)', () => {
-    const plan = planShimRetirement({ root: REPO_ROOT })
-    assert.deepEqual(plan.parseErrors, [])
-    assert.equal(plan.filesToRewrite.length, 0)
-    assert.equal(plan.totalSpecifiersToRewrite, 0)
-    assert.equal(plan.shimsEligibleForDeletion.length, 0)
-    assert.ok(plan.absentShims.length > 0)
-    assert.deepEqual(plan.nonShimFiles, [])
-    assert.deepEqual(plan.remainingShimReferences, [])
-  })
-})
+// The read-only real-repo dry-run (planShimRetirement over REPO_ROOT, ~5s full-repo AST parse) lives in
+// tests/arch-w4d-closeout.test.ts ('the codemod plan is empty: nothing to rewrite, no shim references,
+// nothing to delete'), which asserts a strict superset of the former duplicate here.

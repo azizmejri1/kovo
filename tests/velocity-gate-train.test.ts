@@ -16,7 +16,7 @@
  * All repos are hermetic temp repos with stub check scripts (no 600-file suite, no network).
  */
 import assert from 'node:assert/strict'
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import {
   chmodSync,
   copyFileSync,
@@ -86,6 +86,24 @@ function initRepo(t: TestCtx, prefix: string) {
   return { repo, git }
 }
 
+interface SpawnResult { status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }
+
+/**
+ * Async `spawnSync` equivalent. The describes below declare `{ concurrency: true }`; a synchronous spawn would
+ * block the event loop and silently serialize them, so every gate / merge-stream run goes through this.
+ */
+function spawnAsync(cmd: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; timeout: number }): Promise<SpawnResult> {
+  return new Promise((resolveRun, reject) => {
+    const child = spawn(cmd, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', (d: string) => { stdout += d })
+    child.stderr.setEncoding('utf8').on('data', (d: string) => { stderr += d })
+    child.on('error', reject)
+    child.on('close', (status, signal) => resolveRun({ status, signal, stdout, stderr }))
+  })
+}
+
 function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0)
@@ -142,26 +160,25 @@ function createGateRepo(t: TestCtx) {
   return { repo, git }
 }
 
-function runGate(repo: string, args: string[], env: Record<string, string>) {
+async function runGate(repo: string, args: string[], env: Record<string, string>) {
   const fullEnv: NodeJS.ProcessEnv = { ...process.env, KOVO_TSC_INCREMENTAL: '0', ...env }
   delete fullEnv.KOVO_GATE_FULL
   delete fullEnv.KOVO_GATE_BASE_REF
   delete fullEnv.KOVO_CONTRACT_BASE
   const started = Date.now()
-  const res = spawnSync('bash', ['scripts/worker-gate.sh', ...args], {
+  const res = await spawnAsync('bash', ['scripts/worker-gate.sh', ...args], {
     cwd: repo,
     env: fullEnv,
-    encoding: 'utf8',
     timeout: 90_000,
   })
   return { ...res, ms: Date.now() - started, out: `${res.stdout}\n${res.stderr}` }
 }
 
 describe('VELOCITY c: worker-gate fail-fast + --preflight', { concurrency: true }, () => {
-  test('static failure kills the 60s fast-suite process group and FAILs in < 5s, printing every sibling result', (t) => {
+  test('static failure kills the 60s fast-suite process group and FAILs in < 5s, printing every sibling result', async (t) => {
     const { repo } = createGateRepo(t)
     const pidFile = join(makeTempDir(t, 'vel-pid-'), 'fast.pid')
-    const res = runGate(repo, [], { STUB_FAIL: 'check-clones.ts', FAST_PID_FILE: pidFile })
+    const res = await runGate(repo, [], { STUB_FAIL: 'check-clones.ts', FAST_PID_FILE: pidFile })
 
     assert.notEqual(res.status, 0, `gate must FAIL:\n${res.out}`)
     assert.ok(res.ms < 5000, `fail-fast must return in < 5s, took ${res.ms}ms:\n${res.out}`)
@@ -184,10 +201,10 @@ describe('VELOCITY c: worker-gate fail-fast + --preflight', { concurrency: true 
     }
   })
 
-  test('a sibling static check outliving the fail-fast grace is ABORTED (never reported as PASS)', (t) => {
+  test('a sibling static check outliving the fail-fast grace is ABORTED (never reported as PASS)', async (t) => {
     const { repo } = createGateRepo(t)
     const pidFile = join(makeTempDir(t, 'vel-pid-'), 'fast.pid')
-    const res = runGate(repo, [], {
+    const res = await runGate(repo, [], {
       STUB_FAIL: 'check-v8-contamination.ts',
       STUB_SLOW: 'check-exhaustive.ts',
       KOVO_GATE_FAILFAST_GRACE_S: '1',
@@ -200,27 +217,27 @@ describe('VELOCITY c: worker-gate fail-fast + --preflight', { concurrency: true 
     assert.ok(!res.out.includes('PASS: check-exhaustive.ts'))
   })
 
-  test('all-green full gate still waits for the fast suites and PASSes (no false kill)', (t) => {
+  test('all-green full gate still waits for the fast suites and PASSes (no false kill)', async (t) => {
     const { repo } = createGateRepo(t)
     const pidFile = join(makeTempDir(t, 'vel-pid-'), 'fast.pid')
-    const res = runGate(repo, [], { FAST_SLEEP_S: '1', FAST_PID_FILE: pidFile })
+    const res = await runGate(repo, [], { FAST_SLEEP_S: '1', FAST_PID_FILE: pidFile })
     assert.equal(res.status, 0, `all-green gate must PASS:\n${res.out}`)
     assert.match(res.out, /FAST_SUITES_DONE/)
     assert.match(res.out, /worker-gate: PASS/)
   })
 
-  test('--preflight skips the fast suites, runs every static check + typecheck, exits < 20s, and catches a static failure', (t) => {
+  test('--preflight skips the fast suites, runs every static check + typecheck, exits < 20s, and catches a static failure', async (t) => {
     const { repo } = createGateRepo(t)
     const pidFile = join(makeTempDir(t, 'vel-pid-'), 'fast.pid')
 
-    const bad = runGate(repo, ['--preflight'], { STUB_FAIL: 'check-fix-provenance.ts', FAST_PID_FILE: pidFile })
+    const bad = await runGate(repo, ['--preflight'], { STUB_FAIL: 'check-fix-provenance.ts', FAST_PID_FILE: pidFile })
     assert.notEqual(bad.status, 0, `preflight must catch the static failure:\n${bad.out}`)
     assert.ok(bad.ms < 20_000, `preflight must exit < 20s, took ${bad.ms}ms`)
     assert.match(bad.out, /FAILED: fix provenance trailer guard/)
     assert.match(bad.out, /worker-gate: PREFLIGHT FAIL/)
     assert.equal(existsSync(pidFile), false, 'preflight must never start run-fast-tests.sh')
 
-    const good = runGate(repo, ['--preflight'], { FAST_PID_FILE: pidFile })
+    const good = await runGate(repo, ['--preflight'], { FAST_PID_FILE: pidFile })
     assert.equal(good.status, 0, `clean preflight must PASS:\n${good.out}`)
     assert.ok(good.ms < 20_000, `preflight must exit < 20s, took ${good.ms}ms`)
     assert.match(good.out, /preflight=1/)
@@ -232,7 +249,7 @@ describe('VELOCITY c: worker-gate fail-fast + --preflight', { concurrency: true 
     }
     assert.equal(existsSync(pidFile), false, 'preflight must never start run-fast-tests.sh')
 
-    const combo = runGate(repo, ['--preflight', '--full'], {})
+    const combo = await runGate(repo, ['--preflight', '--full'], {})
     assert.equal(combo.status, 2, '--preflight --full must be rejected')
   })
 })
@@ -293,15 +310,15 @@ function createTrainRepo(t: TestCtx) {
   return { repo, git, baseSha }
 }
 
-function runMergeStream(repo: string, args: string[], env: Record<string, string>) {
+function runMergeStream(repo: string, args: string[], env: Record<string, string>): Promise<SpawnResult> {
   const fullEnv: NodeJS.ProcessEnv = { ...process.env, ...env }
   delete fullEnv.KOVO_MAIN_GUARD_OVERRIDE
   delete fullEnv.KOVO_GATE_FULL
-  return spawnSync('bash', [MERGE_STREAM_SH, ...args], { cwd: repo, env: fullEnv, encoding: 'utf8', timeout: 120_000 })
+  return spawnAsync('bash', [MERGE_STREAM_SH, ...args], { cwd: repo, env: fullEnv, timeout: 120_000 })
 }
 
-describe('VELOCITY c: merge-stream.sh --train + warm merge slots', () => {
-  test('train lands clean branches with valid merge-gate notes, bisects out the failing one, ejects conflict, skips unreviewed kernel', (t) => {
+describe('VELOCITY c: merge-stream.sh --train + warm merge slots', { concurrency: true }, () => {
+  test('train lands clean branches with valid merge-gate notes, bisects out the failing one, ejects conflict, skips unreviewed kernel', async (t) => {
     const { repo, git, baseSha } = createTrainRepo(t)
     const stateDir = makeTempDir(t, 'vel-state-')
     const slotsDir = makeTempDir(t, 'vel-slots-')
@@ -312,7 +329,7 @@ describe('VELOCITY c: merge-stream.sh --train + warm merge slots', () => {
     assert.throws(() => git('update-ref', 'refs/heads/main', unnoted, baseSha), /main-guard|REFUSED|reference-transaction|aborted/i)
     assert.equal(git('rev-parse', 'main'), baseSha)
 
-    const res = runMergeStream(
+    const res = await runMergeStream(
       repo,
       ['--train', 'feat/a', 'feat/bad', 'feat/conflict', 'feat/b', 'feat/kernel', '--base', 'main', '--skip-ci-check',
         '--gate-cmd', 'test ! -e bad.txt', '--json'],
@@ -374,7 +391,7 @@ describe('VELOCITY c: merge-stream.sh --train + warm merge slots', () => {
     }
     const gate = ['--skip-ci-check', '--skip-kernel-review', '--gate-cmd', 'test ! -e stray.txt && test ! -e bad.txt']
 
-    const first = runMergeStream(repo, ['feat/b', '--base', 'main', ...gate, '--json'], env)
+    const first = await runMergeStream(repo, ['feat/b', '--base', 'main', ...gate, '--json'], env)
     assert.equal(first.status, 0, `first merge failed:\n${first.stdout}\n${first.stderr}`)
     assert.match(first.stderr, /created warm merge slot/)
     assert.ok(noteIsValid(git, git('rev-parse', 'main')))
@@ -387,7 +404,7 @@ describe('VELOCITY c: merge-stream.sh --train + warm merge slots', () => {
     mkdirSync(join(slot, '.kovo'), { recursive: true })
     writeFileSync(join(slot, '.kovo/tsc.tsbuildinfo'), '{"fileNames":[]}\n')
 
-    const second = runMergeStream(repo, ['feat/a', '--base', 'main', ...gate, '--json'], env)
+    const second = await runMergeStream(repo, ['feat/a', '--base', 'main', ...gate, '--json'], env)
     assert.equal(second.status, 0, `warm-slot merge failed:\n${second.stdout}\n${second.stderr}`)
     assert.match(second.stderr, /reusing warm merge slot/)
     assert.equal(existsSync(join(slot, 'stray.txt')), false, 'slot reset must remove untracked files')
@@ -419,7 +436,7 @@ describe('VELOCITY c: merge-stream.sh --train + warm merge slots', () => {
     git('checkout', '-q', '-b', 'feat/c', 'main')
     commitFile(git, repo, 'c.txt', 'c\n', 'c: add c.txt')
     git('checkout', '-q', 'main')
-    const third = runMergeStream(repo, ['feat/c', '--base', 'main', ...gate, '--json'], env)
+    const third = await runMergeStream(repo, ['feat/c', '--base', 'main', ...gate, '--json'], env)
     releaseLock()
     assert.equal(third.status, 0, `busy-slot fallback merge failed:\n${third.stdout}\n${third.stderr}`)
     assert.doesNotMatch(third.stderr, /warm merge slot/)
@@ -429,11 +446,11 @@ describe('VELOCITY c: merge-stream.sh --train + warm merge slots', () => {
     assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, 2)
   })
 
-  test('all-green train fast-forwards main exactly once with a single gate run', (t) => {
+  test('all-green train fast-forwards main exactly once with a single gate run', async (t) => {
     const { repo, git } = createTrainRepo(t)
     const stateDir = makeTempDir(t, 'vel-state-')
     const slotsDir = makeTempDir(t, 'vel-slots-')
-    const res = runMergeStream(
+    const res = await runMergeStream(
       repo,
       ['--train', 'feat/a', 'feat/b', '--base', 'main', '--skip-ci-check', '--gate-cmd', 'test ! -e bad.txt', '--json'],
       { KOVO_GATE_STATE_DIR: stateDir, KOVO_MERGE_SLOTS_DIR: slotsDir, KOVO_MERGE_WARM_SLOTS: '1' },
@@ -447,11 +464,11 @@ describe('VELOCITY c: merge-stream.sh --train + warm merge slots', () => {
     assert.ok(noteIsValid(git, summary.newSha))
   })
 
-  test('train respects main-red.lock exactly like single-branch mode', (t) => {
+  test('train respects main-red.lock exactly like single-branch mode', async (t) => {
     const { repo, git, baseSha } = createTrainRepo(t)
     const stateDir = makeTempDir(t, 'vel-state-')
     writeFileSync(join(stateDir, 'main-red.lock'), 'reason=test red\n')
-    const res = runMergeStream(
+    const res = await runMergeStream(
       repo,
       ['--train', 'feat/a', 'feat/b', '--base', 'main', '--skip-ci-check', '--gate-cmd', 'true', '--json'],
       { KOVO_GATE_STATE_DIR: stateDir, KOVO_MERGE_WARM_SLOTS: '0' },

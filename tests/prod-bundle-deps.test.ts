@@ -22,6 +22,12 @@ import type { PackageJsonLike, PackageLockLike } from '../scripts/check-prod-dep
 
 const ROOT = resolve(import.meta.dirname, '..')
 
+// The real-repo scan (serve.ts closure + src/server/** AST walk, ~1.3s) is read-only and identical for both
+// real-repo tests below; compute it once per file instead of once per test.
+let realRepoScan: ReturnType<typeof collectScanSources> | undefined
+const realRepoScanSources = (): ReturnType<typeof collectScanSources> =>
+  (realRepoScan ??= collectScanSources(ROOT, { includeBuild: false }))
+
 const PKG: PackageJsonLike = {
   name: 'kovo',
   dependencies: { 'drizzle-orm': '1.0.0', zod: '4.0.0', '@scope/runtime': '1.0.0' },
@@ -253,7 +259,7 @@ test('scan set: serve.ts closure + src/server/** (tests excluded) + build/server
 test('real repo: every static runtime package import is reachable under npm ci --omit=dev', () => {
   const packageJson = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as PackageJsonLike
   const lock = JSON.parse(readFileSync(join(ROOT, 'package-lock.json'), 'utf8')) as PackageLockLike
-  const { sources } = collectScanSources(ROOT, { includeBuild: false })
+  const { sources } = realRepoScanSources()
   assert.ok(sources.some(s => s.rel === 'scripts/serve.ts'), 'scan set must include scripts/serve.ts')
   assert.ok(sources.some(s => s.rel === 'src/server/verify/policy-loader.ts'), 'scan set must include src/server/**')
   assert.equal(sources.some(s => /\.test\.ts$/.test(s.rel)), false, 'tests must be excluded')
@@ -326,7 +332,7 @@ test('Dockerfile COPY guard: fails closed on a dockerignored runtime file and on
 })
 
 test('real repo Dockerfile: the runtime stage carries every repo-local runtime file (and the guard catches a dropped COPY like worker/analyzers.ts)', () => {
-  const scan = collectScanSources(ROOT, { includeBuild: false })
+  const scan = realRepoScanSources()
   assert.ok(scan.sources.some(s => s.rel === 'scripts/cli.ts'), 'scan set must include scripts/cli.ts')
   assert.ok(scan.sources.some(s => s.rel === 'worker/analyzers.ts'), 'closure must follow src/server/** into worker/analyzers.ts')
   const fixed = checkRepoDockerfileCopies(ROOT, scan)

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { describe, it } from 'node:test'
+import { after, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -42,6 +42,43 @@ function makeTempTree(): string {
   mkdirSync(join(dir, 'src', 'server'), { recursive: true })
   mkdirSync(join(dir, 'src', 'skills'), { recursive: true })
   return dir
+}
+
+interface CliRun { status: number; stdout: string; stderr: string }
+
+function runNodeScript(args: string[]): Promise<CliRun> {
+  return new Promise((resolveRun) => {
+    execFile(process.execPath, args, { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const code = (err as { code?: unknown } | null)?.code
+      resolveRun({ status: err ? (typeof code === 'number' ? code : -1) : 0, stdout: String(stdout), stderr: String(stderr) })
+    })
+  })
+}
+
+// Every real-CLI smoke spawn in this file is independent (read-only real repo, or its own temp root), so they
+// are launched together on first use and awaited by each CLI test, instead of paying ~4 serial node startups.
+// They start only after the in-process real-repo scan above has run, so its `durationMs` bound is unaffected.
+const cliTempDirs: string[] = []
+after(() => {
+  for (const dir of cliTempDirs) rmSync(dir, { recursive: true, force: true })
+})
+let cliRuns: { clean: Promise<CliRun>; serverLeak: Promise<CliRun>; uiLeak: Promise<CliRun>; multihopHelp: Promise<CliRun> } | undefined
+function startCliRuns(): NonNullable<typeof cliRuns> {
+  if (cliRuns) return cliRuns
+  const serverLeakDir = makeTempTree()
+  cliTempDirs.push(serverLeakDir)
+  writeFileSync(join(serverLeakDir, 'src', 'server', 'bad.ts'), 'export const host = "billing.internal"\n', 'utf8')
+  const uiLeakDir = makeTempTree()
+  cliTempDirs.push(uiLeakDir)
+  mkdirSync(join(uiLeakDir, 'src', 'components', 'settings'), { recursive: true })
+  writeFileSync(join(uiLeakDir, 'src', 'components', 'settings', 'Sheet.tsx'), 'export const label = "OpenScale"\n', 'utf8')
+  cliRuns = {
+    clean: runNodeScript(['scripts/check-v8-contamination.ts']),
+    serverLeak: runNodeScript(['scripts/check-v8-contamination.ts', '--root', serverLeakDir]),
+    uiLeak: runNodeScript(['scripts/check-v8-contamination.ts', '--root', uiLeakDir]),
+    multihopHelp: runNodeScript(['scripts/benchmark-multihop.ts', '--help']),
+  }
+  return cliRuns
 }
 
 describe('v8 anti-contamination lint (scripts/check-v8-contamination.ts)', () => {
@@ -126,35 +163,18 @@ describe('v8 anti-contamination lint (scripts/check-v8-contamination.ts)', () =>
     }
   })
 
-  it('CLI exits 0 on clean repo and exits 1 on a contaminated temp root', () => {
-    const stdout = execFileSync(process.execPath, ['scripts/check-v8-contamination.ts'], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-    })
-    assert.match(stdout, /v8-contamination: PASS/)
+  it('CLI exits 0 on clean repo and exits 1 on a contaminated temp root', async () => {
+    const runs = startCliRuns()
+    // Settle every parallel CLI smoke here so none overlaps the later in-process `durationMs` scan bound.
+    await Promise.all(Object.values(runs))
+    const clean = await runs.clean
+    assert.equal(clean.status, 0, clean.stderr)
+    assert.match(clean.stdout, /v8-contamination: PASS/)
 
-    const dir = makeTempTree()
-    try {
-      writeFileSync(join(dir, 'src', 'server', 'bad.ts'), 'export const host = "billing.internal"\n', 'utf8')
-      let exitStatus = 0
-      let stderr = ''
-      try {
-        execFileSync(process.execPath, ['scripts/check-v8-contamination.ts', '--root', dir], {
-          cwd: REPO_ROOT,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        })
-      } catch (err) {
-        const e = err as { status?: number; stderr?: string }
-        exitStatus = e.status ?? -1
-        stderr = String(e.stderr ?? '')
-      }
-      assert.equal(exitStatus, 1)
-      assert.match(stderr, /src\/server\/bad\.ts:1:/)
-      assert.match(stderr, /billing\.internal/)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
+    const { status: exitStatus, stderr } = await runs.serverLeak
+    assert.equal(exitStatus, 1)
+    assert.match(stderr, /src\/server\/bad\.ts:1:/)
+    assert.match(stderr, /billing\.internal/)
   })
 })
 
@@ -225,39 +245,19 @@ describe('zero-allowlist internal-provider contamination pass (all of src/**)', 
     }
   })
 
-  it('CLI exits 1 when only a UI file leaks an internal provider', () => {
-    const dir = makeTempTree()
-    try {
-      mkdirSync(join(dir, 'src', 'components', 'settings'), { recursive: true })
-      writeFileSync(join(dir, 'src', 'components', 'settings', 'Sheet.tsx'), 'export const label = "OpenScale"\n', 'utf8')
-      let exitStatus = 0
-      let stderr = ''
-      try {
-        execFileSync(process.execPath, ['scripts/check-v8-contamination.ts', '--root', dir], {
-          cwd: REPO_ROOT,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        })
-      } catch (err) {
-        const e = err as { status?: number; stderr?: string }
-        exitStatus = e.status ?? -1
-        stderr = String(e.stderr ?? '')
-      }
-      assert.equal(exitStatus, 1)
-      assert.match(stderr, /internal-provider-contamination: FAIL/)
-      assert.match(stderr, /src\/components\/settings\/Sheet\.tsx:1:/)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
+  it('CLI exits 1 when only a UI file leaks an internal provider', async () => {
+    const { status: exitStatus, stderr } = await startCliRuns().uiLeak
+    assert.equal(exitStatus, 1)
+    assert.match(stderr, /internal-provider-contamination: FAIL/)
+    assert.match(stderr, /src\/components\/settings\/Sheet\.tsx:1:/)
   })
 })
 
 describe('v8 multihop-saas product runner (scripts/benchmark-multihop.ts)', () => {
-  it('node scripts/benchmark-multihop.ts --help exits 0 cleanly without benchmarks/multihop-saas present', () => {
-    const out = execFileSync(process.execPath, ['scripts/benchmark-multihop.ts', '--help'], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-    })
+  it('node scripts/benchmark-multihop.ts --help exits 0 cleanly without benchmarks/multihop-saas present', async () => {
+    const help = await startCliRuns().multihopHelp
+    assert.equal(help.status, 0, help.stderr)
+    const out = help.stdout
     assert.match(out, /--app <name\|dev\|all>/)
     assert.match(out, /--seed <n>/)
     assert.match(out, /--mode <m>/)

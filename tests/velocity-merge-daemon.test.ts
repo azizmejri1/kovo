@@ -103,7 +103,8 @@ function createQueueRepo(t: TestCtx, branches: string[]) {
 
 /**
  * Fake merge command. `--train` prints `$FAKE/train.out`, lands every branch in `$FAKE/train.land` onto main
- * (merge commit via merge-tree/commit-tree), and exits `$FAKE/train.rc`. `<branch>` (isolated retry) prints
+ * (merge commit via merge-tree/commit-tree), and exits `$FAKE/train.rc`; with `$FAKE/hold` present the train blocks
+ * until `$FAKE/release` exists. `<branch>` (isolated retry) prints
  * `$FAKE/single-<slug>.out`, lands the branch when `$FAKE/single-<slug>.land` exists. Every call is logged.
  */
 function writeFakeMerge(root: string) {
@@ -123,7 +124,10 @@ land() {
   git update-ref refs/heads/main "$commit"
 }
 if [[ "$1" == "--train" ]]; then
-  [[ -f "$FAKE/sleep" ]] && sleep "$(cat "$FAKE/sleep")"
+  if [[ -f "$FAKE/hold" ]]; then
+    # Hold the train (and so the daemon's queue lock) until the test drops $FAKE/release (or removes $FAKE; 30s cap).
+    for _ in $(seq 1 1500); do [[ -f "$FAKE/release" || ! -d "$FAKE" ]] && break; sleep 0.02; done
+  fi
   if [[ -f "$FAKE/train.land" ]]; then while read -r b; do [[ -n "$b" ]] && land "$b"; done <"$FAKE/train.land"; fi
   cat "$FAKE/train.out" 2>/dev/null
   exit "$(cat "$FAKE/train.rc" 2>/dev/null || echo 0)"
@@ -379,7 +383,8 @@ describe('VELOCITY c: merge-queue-daemon.mjs', () => {
     const { root, repo, worktrees, wgit, stateDir } = createQueueRepo(t, ['clean'])
     commitFile(wgit('clean'), worktrees.clean, 'clean.txt', 'c\n', 'clean: work')
     const fm = writeFakeMerge(root)
-    writeFileSync(join(fm.fake, 'sleep'), '2')
+    writeFileSync(join(fm.fake, 'hold'), '')
+    t.after(() => { if (existsSync(fm.fake)) writeFileSync(join(fm.fake, 'release'), '') })
     writeFileSync(join(fm.fake, 'train.land'), 'agents/clean\n')
     writeFileSync(join(fm.fake, 'train.out'), 'TRAIN_MERGED=agents/clean TRAIN_FAILED= TRAIN_CONFLICT= TRAIN_SKIP_KERNEL=\nmerge-stream: TRAIN_PASS\n')
 
@@ -405,6 +410,7 @@ describe('VELOCITY c: merge-queue-daemon.mjs', () => {
     const status = runDaemon(repo, stateDir, ['--status', '--json'])
     assert.equal(lastJson<{ queueLockHeld: boolean }>(status.stdout).queueLockHeld, true)
 
+    writeFileSync(join(fm.fake, 'release'), '')
     assert.equal(await firstDone, 0)
     assert.equal(lastJson<PassResult>(firstOut).status, 'MERGED')
     assert.equal(fm.calls().length, 1, 'only one train ran')
