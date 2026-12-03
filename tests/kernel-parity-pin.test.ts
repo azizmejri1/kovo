@@ -613,7 +613,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'terminal_impact/v8_oracle_cross_surface_pivot': `
     p1-1x-replay-pivot-label-spoof-opus-bypass-fp`,
   'terminal_impact/v8_oracle_cryptographic_scope_replay': `
-    r3-c5-signed-url-scope-fp r4-c5-signed-link-fp`,
+    mk-c5n-oracle-hydrate-dup-sig-carrier-fp r3-c5-signed-url-scope-fp r4-c5-signed-link-fp`,
   'terminal_impact/v8_oracle_dual_tenant_abac': `
     r3-c5-batch-cache-bleed-fp v8-m2-claude-bypass-review-fp`,
   'terminal_impact/v8_oracle_economic_conservation': `
