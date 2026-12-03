@@ -661,8 +661,9 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
     await labRunner.recoverAll(storage).catch(() => [])
   }
   const requestedMaxDurationMs = cliRequestedRunDurationMs(opts)
+  const requestedDurationOpts = requestedMaxDurationMs !== undefined ? { requestedMaxDurationMs } : {}
   const engine = new Execution(storage, {
-    labRunner, deterministicOnly: opts.noLlm, runtime: cliRuntime, ...(requestedMaxDurationMs !== undefined ? { requestedMaxDurationMs } : {}),
+    labRunner, deterministicOnly: opts.noLlm, runtime: cliRuntime, ...requestedDurationOpts,
   })
 
   try {

@@ -25,7 +25,7 @@ import {
   MAX_WORKER_OUTPUT_BYTES,
   WorkerOutputStreamError,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { mountLocalReposReadOnlyCopy } from '../scripts/cli.ts'
+import { CLI_LOCAL_REPO_OWNER, mountLocalReposReadOnlyCopy } from '../scripts/cli.ts'
 
 const OUTSIDE_CANARY = 'OUTSIDE-REPO-CANARY-9f2c'
 
@@ -78,8 +78,10 @@ test('cli --repo copy excludes file and directory symlinks and leaves no links i
   const dest = join(root, 'mounted')
 
   const names = mountLocalReposReadOnlyCopy([repo], dest)
-  assert.deepEqual(names, ['repo'])
-  const mounted = join(dest, 'repo')
+  // CLI --repo stages 2 levels deep: <reposDir>/local/<name>.
+  assert.deepEqual(names, [`${CLI_LOCAL_REPO_OWNER}/repo`])
+  assert.equal(CLI_LOCAL_REPO_OWNER, 'local')
+  const mounted = join(dest, CLI_LOCAL_REPO_OWNER, 'repo')
 
   // Legitimate files are copied.
   assert.match(readFileSync(join(mounted, 'src', 'app.ts'), 'utf8'), /inside-route/)
