@@ -7,7 +7,7 @@
  * strictly on the host from jailed `repoDir` + real broker exchanges — never from LLM arguments.
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
 import { isAnonReplayPersona } from '../core/auth/replay-sentinel-header.ts'
 import type { ModernSaasOracleId, SignedUrlPersonaPrivilege } from '../kernel/index.ts'
@@ -24,6 +24,7 @@ import {
   type ModernSaasCorroboratorHost,
 } from '../verify/inline/modern-saas-corroborator.ts'
 import type { CrownJewelAsset } from './asset-triage.ts'
+import { corroboratedFindingCopy, corroboratedProofFields, handlerCodeLocation } from './corroborated-finding-copy.ts'
 import { corroboratedVerifyEventParams, parseVerifyCorroboratedAction, type HostExchangeCustodyMeta } from './corroborated-verify-helpers.ts'
 import type { V9CoverageLedger } from './live-seam-helpers.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
@@ -260,7 +261,7 @@ export function resolveSignedUrlHandlerFromRepo(
   handlerSymbol: string,
   liveMethod?: string,
   livePath?: string,
-): HostSignedUrlHandlerRecord | null {
+): ResolvedSignedUrlHandler | null {
   const jailed = resolveJailedRepoFileTolerant(repoDir, handlerFile)
   if (!jailed) return null
   const sym = handlerSymbol.trim()
@@ -351,14 +352,22 @@ export function resolveSignedUrlHandlerFromRepo(
   }
   inspectHandler(targetNode)
 
+  const lineOf = (pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
   return {
     handlerFile: jailed.rel,
     handlerSymbol: canonicalSymbol,
     missingSizeBoundInSource: hasSigningCall && !hasSizeBound,
     allowedBuckets: [...scopedBuckets],
     unauthenticatedMint: !hasAuthMw,
+    startLine: lineOf(targetNode.getStart(sf)), endLine: lineOf(targetNode.getEnd()),
   }
 }
+
+/** `resolveV9RepoDir` single-mount shape `<data>/repos/<projectId>/<owner>/<repo>` (else a multi-repo `<owner>/<repo>/...` root). */
+const isSingleMountedRepoDir = (repoDir: string): boolean => basename(dirname(dirname(dirname(resolve(repoDir))))) === 'repos'
+
+/** Host handler record plus the handler's 1-based source line span (feeds structured `codeLocations`). */
+export type ResolvedSignedUrlHandler = HostSignedUrlHandlerRecord & { readonly startLine?: number; readonly endLine?: number }
 
 /** Fallback SCA discovery ceilings (depth 5 reaches `<reposDir>/<owner>/<repo>/apps/<app>`) + finite visit DoS bound. */
 const SCA_DISCOVERY_DEPTH_LIMIT = 5, SCA_DISCOVERY_APP_DIR_LIMIT = 128, SCA_DISCOVERY_VISIT_LIMIT = 8_000
@@ -589,13 +598,17 @@ export function createV9CorroboratedVerifier(opts: CreateV9CorroboratedVerifierI
   const verify = async (req: CorroboratedVerifyRequest): Promise<Option7CorroboratedResult> => {
     const scaLeads = req.kind === 'sca_corroborated_cve' ? await ensureScaLeads() : []
     const liveExchangePath = req.kind === 'sca_corroborated_cve' ? (loadExchange(req.liveExchangeId)?.pathAndQuery ?? null) : null
+    let resolvedHandler: ResolvedSignedUrlHandler | null = null
     const host: ModernSaasCorroboratorHost = {
       inScopeOrigins: opts.inScopeOrigins,
       now: opts.now,
       loadExchange,
       resolveScaLead: (advisoryId, packageName, expectedRoutePattern) =>
         selectScaLead(scaLeads, advisoryId, packageName, expectedRoutePattern ?? null, liveExchangePath),
-      resolveSignedUrlHandler: (handlerFile, handlerSymbol, liveMethod, livePath) => (opts.repoDir ? resolveSignedUrlHandlerFromRepo(opts.repoDir, handlerFile, handlerSymbol, liveMethod, livePath) : null),
+      resolveSignedUrlHandler: (handlerFile, handlerSymbol, liveMethod, livePath) => {
+        resolvedHandler = opts.repoDir ? resolveSignedUrlHandlerFromRepo(opts.repoDir, handlerFile, handlerSymbol, liveMethod, livePath) : null
+        return resolvedHandler
+      },
     }
 
     const outcome = evaluateModernSaasCorroboration(host, req)
@@ -616,7 +629,13 @@ export function createV9CorroboratedVerifier(opts: CreateV9CorroboratedVerifierI
       }
     }
 
-    const { findingId, created } = persistCorroboratedModernSaasFinding({ storage: opts.storage, run: opts.run, assignment: opts.assignment, outcome, secrets: opts.secrets })
+    const copy = corroboratedFindingCopy({ oracleId: outcome.oracleId, title: outcome.title, method: outcome.method, path: outcome.path, evidence: outcome.verdict.evidence })
+    const handler = resolvedHandler as ResolvedSignedUrlHandler | null
+    const codeLocation = handler && opts.repoDir ? handlerCodeLocation({ repoDir: opts.repoDir, multiRepoRoot: !isSingleMountedRepoDir(opts.repoDir), handlerFile: handler.handlerFile, handlerSymbol: handler.handlerSymbol, startLine: handler.startLine ?? null, endLine: handler.endLine ?? null }) : null
+    const { findingId, created } = persistCorroboratedModernSaasFinding({
+      storage: opts.storage, run: opts.run, assignment: opts.assignment, outcome, secrets: opts.secrets,
+      copy: { ...copy, proofFields: corroboratedProofFields(outcome.oracleId, outcome.verdict.evidence), ...(codeLocation ? { codeLocations: [codeLocation] } : {}) },
+    })
     const confirmedResult: Option7CorroboratedResult = {
       verified: true, oracleId: outcome.oracleId, reason: outcome.verdict.reason,
       rejectedBy: null, missingEvidence: [], findingId, origin: outcome.origin, method: outcome.method, path: outcome.path,
