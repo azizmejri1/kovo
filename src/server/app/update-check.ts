@@ -9,12 +9,16 @@
  *     30m) and in-flight requests deduplicated, so the UI never hammers GitHub or stalls a page load.
  *   - Never self-updates. The UI only shows copyable host-side commands (`npx @kovo-sh/cli@latest
  *     upgrade` / `docker compose up -d --pull always`).
+ *   - Dialed only through the canonical `EgressGateway` (`egressFetch`): public-address-only DNS
+ *     pinning, no redirects, bounded body + timeout. No raw `fetch` outside the gateway.
  *   - Opt-out: `KOVO_DISABLE_UPDATE_CHECK=1` or `KOVO_OFFLINE=1`. Disabled under tests
- *     (`NODE_ENV=test` / `node --test`) unless a `fetchImpl` is injected.
+ *     (`NODE_ENV=test`, `node --test` child or `--test-isolation=none` batch) unless a `fetchImpl`
+ *     is injected.
  *   - Release-notes URLs are derived from the validated semver tag, never taken from the network.
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { egressFetch } from '../boundary/egress/gateway.ts'
 
 export const UPDATE_CHECK_URL = 'https://api.github.com/repos/kovo-sh/kovo/releases/latest'
 export const RELEASES_BASE_URL = 'https://github.com/kovo-sh/kovo/releases'
@@ -217,8 +221,14 @@ export function createUpdateCheckStore(): UpdateCheckStore {
 
 const processStore = createUpdateCheckStore()
 
-function isTestEnv(env: NodeJS.ProcessEnv): boolean {
-  return env.NODE_ENV === 'test' || Boolean(env.NODE_TEST_CONTEXT)
+/**
+ * True under any Node test runner shape: `NODE_ENV=test`, a process-isolated `node --test` child
+ * (`NODE_TEST_CONTEXT`), or a shared `--test-isolation=none` batch (`scripts/run-fast-tests.sh`),
+ * which sets neither env var but always carries `--test` in this process's `execArgv`.
+ */
+function isTestEnv(env: NodeJS.ProcessEnv, execArgv: readonly string[] = process.execArgv): boolean {
+  if (env.NODE_ENV === 'test' || Boolean(env.NODE_TEST_CONTEXT)) return true
+  return execArgv.some(arg => arg === '--test' || arg.startsWith('--test='))
 }
 
 function disabledReason(env: NodeJS.ProcessEnv, injected: boolean): string | null {
@@ -285,10 +295,19 @@ function disabledStatus(currentVersion: string | null, reason: string): KovoUpda
   return { currentVersion, latestVersion: null, updateAvailable: false, releaseUrl: null, releaseSummary: null, publishedAt: null, disabled: true, error: reason }
 }
 
+/** Canonical outbound path: public GitHub API only, via `EgressGateway` (DNS-pinned, SSRF-checked, no redirects). */
+function gatewayFetch(timeoutMs: number): FetchLike {
+  return (input, init) => egressFetch(input, init, {
+    followRedirects: false,
+    timeoutMs,
+    maxResponseBytes: MAX_RESPONSE_BYTES,
+  })
+}
+
 function refresh(opts: CheckForKovoUpdateOptions, store: UpdateCheckStore, now: () => number): Promise<LatestRelease> {
   if (store.inflight) return store.inflight
-  const fetchImpl = opts.fetchImpl ?? (globalThis.fetch as FetchLike)
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const fetchImpl: FetchLike = opts.fetchImpl ?? gatewayFetch(timeoutMs)
   const pending = fetchLatestRelease(fetchImpl, timeoutMs).then(release => {
     store.entry = { release, expiresAt: now() + (release.error ? FAILURE_TTL_MS : TTL_MS) }
     return release
