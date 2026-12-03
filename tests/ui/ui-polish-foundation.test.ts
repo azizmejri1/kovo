@@ -319,6 +319,25 @@ async function gotoApp(page: Page, path: string, ready: () => Promise<unknown>) 
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
 }
 
+/**
+ * Press ⌘K and return the palette locator. `/settings` is server-rendered, so the table
+ * `gotoApp` waits on is visible before React hydrates; under CPU contention the AppShell
+ * effect that installs the window keydown listener can land after the settle frames and the
+ * first press is dropped (CI e2e-ui: palette never became visible). React flushes the discrete
+ * keydown update synchronously, so once the press has been dispatched an un-attached palette
+ * means the listener was not installed yet — only then is the press repeated. A palette that is
+ * already attached is never re-toggled, and callers still assert it becomes visible.
+ */
+async function pressPaletteShortcut(page: Page): Promise<Locator> {
+  const popup = page.locator('[data-slot=dialog-content][aria-label="Command palette"]')
+  const deadline = Date.now() + 20_000
+  for (;;) {
+    await page.keyboard.press('Control+k')
+    const attached = await popup.waitFor({ state: 'attached', timeout: 1_500 }).then(() => true, () => false)
+    if (attached || Date.now() > deadline) return popup
+  }
+}
+
 async function settleTransitions(page: Page) {
   await page.waitForFunction(() => document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getTiming().iterations === Infinity), undefined, { timeout: 5_000 })
 }
@@ -673,8 +692,7 @@ describe('UI polish foundation — tokens, overlays, shell, sign-in & settings (
     for (const theme of THEMES) {
       const { page, context } = await openPage({ viewport: DESKTOP, theme })
       await gotoApp(page, '/settings', () => waitForSettingsTable(page))
-      await page.keyboard.press('Control+k')
-      const popup = page.locator('[data-slot=dialog-content][aria-label="Command palette"]')
+      const popup = await pressPaletteShortcut(page)
       await popup.waitFor({ state: 'visible' })
       const firstFrame = await popup.evaluate(el => ({
         opacity: getComputedStyle(el).opacity,
@@ -751,7 +769,7 @@ describe('UI polish foundation — tokens, overlays, shell, sign-in & settings (
     // Phone: the chip yields to the search field.
     const { page, context } = await openPage({ viewport: PHONE })
     await gotoApp(page, '/settings', () => waitForSettingsTable(page))
-    await page.keyboard.press('Control+k')
+    await pressPaletteShortcut(page)
     const phoneInput = page.getByRole('combobox', { name: 'Search workspace' })
     await phoneInput.waitFor({ state: 'visible' })
     const phone = await phoneInput.evaluate(el => {

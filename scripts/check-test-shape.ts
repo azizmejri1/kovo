@@ -326,9 +326,9 @@ export const BASELINE_TICKET_PREFIX_FILES: Readonly<Record<string, number>> = Ob
   'v3': 2,
   'v4': 10,
   'v5': 34,
-  'v6': 30,
+  'v6': 21,
   'v7': 48,
-  'v8': 89,
+  'v8': 78,
   'v9': 52,
 })
 
