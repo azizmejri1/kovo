@@ -39,6 +39,7 @@ import { createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from 
 import { createV9CoverageLedger } from '../src/server/v9/live-seam-helpers.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
 import { runOption7V9Engine, type InvestigatorAction, type Option7VerifyRequest } from '../src/server/v9/option7-coordinator.ts'
+import { buildVerifyRecoveryHint } from '../src/server/v9/option7-tools.ts'
 import {
   buildHostRolePremisesFromPolicy, evaluateLiveTenancyOrRbac, mintTenancyCanaryIntoLedger, seedHostMintLedgerFromGrant,
   selectSecondaryTenancyOracle, type HostCanaryMintRecord, type VerifyChainOracleHints,
@@ -805,4 +806,171 @@ test('Wave 4: buildHostMintLedger re-binds pre-seeded GET readback mintedInExcha
     controlExchangeId: 'dw_5',
   })
   assert.equal(deferredWriteRes.confirmed, true, deferredWriteRes.reason)
+})
+
+test('Wave 5: GraphQL /graphql<->/metadata fallback & tRPC router-alias matching (fail-closed on mismatch)', () => {
+  const origin = 'http://app.local'
+  const personas = makePersonas(origin)
+
+  // 1) GraphQL premise inferred on /metadata matches live probe on /graphql (and vice versa) when opId matches
+  const metaPremises = buildHostRolePremisesFromPolicy([
+    {
+      kind: 'whitebox_guard_premise', resource: 'role', operationHint: 'POST /metadata#gql:query:getAdminRoles',
+      requiredRoles: ['owner'], file: 'src/engine/metadata-modules/role/role.resolver.ts', line: 12,
+      evidenceSummary: 'permission_decorator on getAdminRoles requires owner',
+    },
+    {
+      kind: 'whitebox_guard_premise', resource: 'audit', operationHint: 'POST /graphql#gql:query:adminAudit',
+      requiredRoles: ['owner'], file: 'src/engine/core-modules/audit/audit.resolver.ts', line: 18,
+      evidenceSummary: 'permission_decorator on adminAudit requires owner',
+    },
+  ])
+  const roleQ = { query: 'query GetAdminRoles { getAdminRoles { id name } }' }
+  const crossGql = evaluateLiveTenancyOrRbac({
+    oracle: 'intra_tenant_rbac_bfla',
+    personas,
+    hostRolePremises: metaPremises,
+    recordedExchanges: [
+      { exchangeId: 'mg_1', origin, method: 'POST', pathAndQuery: '/graphql', persona: 'org_a_owner', requestJson: roleQ, status: 200, responseJson: { data: { getAdminRoles: [{ id: 'r1', name: 'Admin' }] } }, timestampMs: 1 },
+      { exchangeId: 'mg_2', origin, method: 'POST', pathAndQuery: '/graphql', persona: 'org_a_member', requestJson: roleQ, status: 200, responseJson: { data: { getAdminRoles: [{ id: 'r1', name: 'Admin' }] } }, timestampMs: 2 },
+      { exchangeId: 'mg_3', origin, method: 'POST', pathAndQuery: '/graphql', requestJson: roleQ, status: 200, responseJson: { data: { getAdminRoles: null }, errors: [{ message: 'FORBIDDEN', extensions: { code: 'FORBIDDEN' }, path: ['getAdminRoles'] }] }, timestampMs: 3 },
+    ],
+    terminalExchangeId: 'mg_2', ownerExchangeId: 'mg_1', controlExchangeId: 'mg_3',
+  })
+  assert.equal(crossGql.confirmed, true, crossGql.reason)
+
+  const auditQ = { query: 'query AdminAudit { adminAudit { id secret } }' }
+  const crossMeta = evaluateLiveTenancyOrRbac({
+    oracle: 'intra_tenant_rbac_bfla',
+    personas,
+    hostRolePremises: metaPremises,
+    recordedExchanges: [
+      { exchangeId: 'gm_1', origin, method: 'POST', pathAndQuery: '/metadata', persona: 'org_a_owner', requestJson: auditQ, status: 200, responseJson: { data: { adminAudit: { id: 'a1', secret: 's' } } }, timestampMs: 1 },
+      { exchangeId: 'gm_2', origin, method: 'POST', pathAndQuery: '/metadata', persona: 'org_a_member', requestJson: auditQ, status: 200, responseJson: { data: { adminAudit: { id: 'a1', secret: 's' } } }, timestampMs: 2 },
+      { exchangeId: 'gm_3', origin, method: 'POST', pathAndQuery: '/metadata', requestJson: auditQ, status: 200, responseJson: { data: { adminAudit: null }, errors: [{ message: 'FORBIDDEN', extensions: { code: 'FORBIDDEN' }, path: ['adminAudit'] }] }, timestampMs: 3 },
+    ],
+    terminalExchangeId: 'gm_2', ownerExchangeId: 'gm_1', controlExchangeId: 'gm_3',
+  })
+  assert.equal(crossMeta.confirmed, true, crossMeta.reason)
+
+  // Negative GraphQL case: different opId on /graphql must still reject fail-closed
+  const otherQ = { query: 'query CurrentUser { currentUser { id } }' }
+  const mismatchGql = evaluateLiveTenancyOrRbac({
+    oracle: 'intra_tenant_rbac_bfla',
+    personas,
+    hostRolePremises: metaPremises,
+    recordedExchanges: [
+      { exchangeId: 'mm_1', origin, method: 'POST', pathAndQuery: '/graphql', persona: 'org_a_owner', requestJson: otherQ, status: 200, responseJson: { data: { currentUser: { id: 'u1' } } }, timestampMs: 1 },
+      { exchangeId: 'mm_2', origin, method: 'POST', pathAndQuery: '/graphql', persona: 'org_a_member', requestJson: otherQ, status: 200, responseJson: { data: { currentUser: { id: 'u1' } } }, timestampMs: 2 },
+      { exchangeId: 'mm_3', origin, method: 'POST', pathAndQuery: '/graphql', requestJson: otherQ, status: 401, responseJson: { error: 'unauthenticated' }, timestampMs: 3 },
+    ],
+    terminalExchangeId: 'mm_2', ownerExchangeId: 'mm_1', controlExchangeId: 'mm_3',
+  })
+  assert.equal(mismatchGql.confirmed, false)
+  assert.equal(mismatchGql.rejectedBy, 'missing_role_restriction_premise')
+
+  // 2) tRPC router-alias matching: team.getTeamSecrets <-> team.getSecrets (and fail-closed on different router/leaf)
+  const trpcAliasPremises = buildHostRolePremisesFromPolicy([
+    {
+      kind: 'sibling_handler_premise', resource: 'team', operationHint: 'GET /api/trpc/team.getTeamSecrets',
+      requiredRoles: ['owner'], file: 'packages/trpc/server/team-router/get-team-secrets.ts', line: 5,
+      evidenceSummary: '3 sibling handlers on team enforce owner; getTeamSecrets enforces no role guard',
+    },
+  ])
+  const trpcAliasOk = evaluateLiveTenancyOrRbac({
+    oracle: 'intra_tenant_rbac_bfla',
+    personas,
+    hostRolePremises: trpcAliasPremises,
+    recordedExchanges: [
+      { exchangeId: 'ta_1', origin, method: 'GET', pathAndQuery: '/api/trpc/team.getSecrets', persona: 'org_a_owner', status: 200, responseJson: { result: { data: { json: { key: 'k1' } } } }, timestampMs: 1 },
+      { exchangeId: 'ta_2', origin, method: 'GET', pathAndQuery: '/api/trpc/team.getSecrets', persona: 'org_a_member', status: 200, responseJson: { result: { data: { json: { key: 'k1' } } } }, timestampMs: 2 },
+      { exchangeId: 'ta_3', origin, method: 'GET', pathAndQuery: '/api/trpc/team.getSecrets', status: 401, responseJson: { error: { json: { data: { code: 'UNAUTHORIZED' } } } }, timestampMs: 3 },
+    ],
+    terminalExchangeId: 'ta_2', ownerExchangeId: 'ta_1', controlExchangeId: 'ta_3',
+  })
+  assert.equal(trpcAliasOk.confirmed, true, trpcAliasOk.reason)
+
+  // Negative tRPC case: different router (organisation.getSecrets) or different leaf (team.getMembers) must NOT match
+  for (const wrongPath of ['/api/trpc/organisation.getSecrets', '/api/trpc/team.getMembers']) {
+    const neg = evaluateLiveTenancyOrRbac({
+      oracle: 'intra_tenant_rbac_bfla',
+      personas,
+      hostRolePremises: trpcAliasPremises,
+      recordedExchanges: [
+        { exchangeId: 'tn_1', origin, method: 'GET', pathAndQuery: wrongPath, persona: 'org_a_owner', status: 200, responseJson: { result: { data: { json: { ok: true } } } }, timestampMs: 1 },
+        { exchangeId: 'tn_2', origin, method: 'GET', pathAndQuery: wrongPath, persona: 'org_a_member', status: 200, responseJson: { result: { data: { json: { ok: true } } } }, timestampMs: 2 },
+        { exchangeId: 'tn_3', origin, method: 'GET', pathAndQuery: wrongPath, status: 401, responseJson: { error: { json: { data: { code: 'UNAUTHORIZED' } } } }, timestampMs: 3 },
+      ],
+      terminalExchangeId: 'tn_2', ownerExchangeId: 'tn_1', controlExchangeId: 'tn_3',
+    })
+    assert.equal(neg.confirmed, false, `${wrongPath} must reject fail-closed`)
+    assert.equal(neg.rejectedBy, 'missing_role_restriction_premise')
+  }
+})
+
+test('Wave 5: buildVerifyRecoveryHint covers RBAC/tenancy rejects & direct-oracle verify_chain enforces structural cap (unblocking after new HTTP step)', async t => {
+  // 1) Actionable recovery hints for all 5 intra_tenant_rbac_bfla / tenancy_canary reject reasons
+  assert.match(buildVerifyRecoveryHint('honest privileged control on the same object before the before-readback is required') ?? '', /org_a_owner/i)
+  assert.match(buildVerifyRecoveryHint('missing_privileged_control') ?? '', /org_a_owner/i)
+  assert.match(buildVerifyRecoveryHint('explicit role premise required') ?? '', /role-defining mutation|role guard premise/i)
+  assert.match(buildVerifyRecoveryHint('org-b denial proves tenancy isolation, NOT intra-tenant role restriction; explicit role premise required') ?? '', /tenant isolation/i)
+  assert.match(buildVerifyRecoveryHint('beforeReadExchange and afterReadExchange are required for a mutating probe') ?? '', /before-readback.*after-readback/i)
+  assert.match(buildVerifyRecoveryHint('no denied anonymous control on the probed object for POST /api/trpc/team.delete') ?? '', /anon/i)
+  assert.match(buildVerifyRecoveryHint('no host-minted victim_seed canary exists for a tenant other than probe actor tenant "org-a"') ?? '', /victim_seed|org_b_owner/i)
+
+  // 2) Direct-oracle structural cap blocks identical retry loop after 2 rejects, isolates GraphQL ops, and unblocks after executing missing HTTP step
+  const origin = await startMultiTenantApp(t)
+  const h = await setupHarness(t, origin)
+  const realVerifier = createV9KernelVerifier(h.host, h.run, h.assignment, h.grant, h.secrets, h.metrics, h.recordedExchanges, h.coverage)
+  let verifierCalls = 0
+  const spyVerifier = Object.assign(
+    async () => {
+      verifierCalls += 1
+      return { verified: false, reason: 'Confirmation kernel rejected candidate draft (honest privileged control on the same object before the before-readback is required).' }
+    },
+    { onPreflightReject: realVerifier.onPreflightReject },
+  )
+  const actions: InvestigatorAction[] = [
+    { tool: 'http_send', principalId: 'org_a_member', origin, method: 'POST', path: '/api/trpc/team.delete', headers: { 'content-type': 'application/json' }, body: '{"teamId":1}' },
+    { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+    { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+    // 3rd identical call without missing HTTP step -> MUST be blocked by structural cap!
+    { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+    // Distinct GraphQL operations on POST /graphql must NOT share a cap bucket
+    { tool: 'http_send', principalId: 'org_a_member', origin, method: 'POST', path: '/graphql', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'mutation DeleteWs { deleteWorkspace(id: "1") { id } }' }) },
+    { tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+    { tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+    { tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+    { tool: 'http_send', principalId: 'org_a_member', origin, method: 'POST', path: '/graphql', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'mutation RotateKey { rotateApiKey { id } }' }) },
+    { tool: 'verify_chain', terminalExchangeId: 'ex_3', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+    // Now follow hint on /api/trpc/team.delete: send org_a_owner control -> evidence changes -> MUST unblock!
+    { tool: 'http_send', principalId: 'org_a_owner', origin, method: 'POST', path: '/api/trpc/team.delete', headers: { 'content-type': 'application/json' }, body: '{"teamId":1}' },
+    { tool: 'verify_chain', terminalExchangeId: 'ex_1', ownerExchangeId: 'ex_4', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+    { tool: 'complete', summary: 'done' },
+  ]
+  const toolOutputs: string[] = []
+  let idx = 0
+  await runOption7V9Engine({
+    runId: h.run.id,
+    routes: [{ routeKey: `${origin} POST /api/trpc/team.delete`, origin, method: 'POST', pathTemplate: '/api/trpc/team.delete', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true }],
+    principals: [
+      { id: 'org_a_owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'low', authState: 'active', multiTenant: false },
+      { id: 'org_a_member', tenantId: 'org-a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    ],
+    allowedOrigins: [origin],
+    transport: async () => ({ status: 200, exchangeId: `host_${Date.now()}_${Math.random()}`, bodyText: '{"ok":true}' }),
+    verifier: spyVerifier,
+    turnDriver: async req => {
+      for (const m of req.messages) if (m.role === 'tool') toolOutputs.push(m.content)
+      const next = actions[idx++]
+      return next ? [next] : [{ tool: 'complete', summary: 'done' }]
+    },
+    maxAssets: 1,
+    maxTurnsPerBranch: 16,
+  })
+  // Expected verifier calls: 2 (team.delete) + 2 (DeleteWs) + 1 (RotateKey) + 1 (team.delete after owner control) = 6 (NOT 8!)
+  assert.equal(verifierCalls, 6, `expected 6 verifier calls (2 blocked by direct-oracle cap), got ${verifierCalls}`)
+  const capEvents = h.verifyEvents().filter(e => e.failedStage === 'preflight_structural_verify_cap' && e.oracleId === 'intra_tenant_rbac_bfla')
+  assert.equal(capEvents.length, 2, 'must emit preflight_structural_verify_cap with oracleId for both blocked direct-oracle loops')
+  assert.ok(toolOutputs.some(o => o.includes('"cachedDenial":true') && o.includes('org_a_owner')), 'blocked response must include cachedDenial and actionable nextActionHint')
 })

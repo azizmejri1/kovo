@@ -18,7 +18,7 @@ import { collectDerivedCryptoBindings, executeHmacSign, normalizeCapabilityId, s
 import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { buildMissingDeniedControlHint } from './idor-prompt-helpers.ts'
-import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, callerProbeVariantCredentialTag, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, checkVerifyChainTerminalStatus, extractNextActionResponseCapture, extractRateLimitResponseHeaders, markRateLimitedRoute, recordControlLessVerifyRejection, recordStructuralVerifyReject, renderHeaderPresenceSentinelHint, renderVerifyCorroboratedReminder, shouldBypassProbeCaches, type VerifyDedupLedger } from './probing-helpers.ts'
+import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, callerProbeVariantCredentialTag, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, checkVerifyChainTerminalStatus, extractNextActionResponseCapture, extractRateLimitResponseHeaders, markRateLimitedRoute, MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS, normalizeVerifyRejectReason, recordControlLessVerifyRejection, recordStructuralVerifyReject, renderHeaderPresenceSentinelHint, renderVerifyCorroboratedReminder, shouldBypassProbeCaches, STRUCTURAL_VERIFY_REJECT_HINT, type VerifyDedupLedger } from './probing-helpers.ts'
 import { assertPrincipalAllowed, isDeniedObservation, isSucceedingObservation, PrincipalScopeDeniedError } from './proxy-grid.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, describeSemanticOutcome, isProtocolReadOperation, isSemanticSuccess, semanticHttpStatus } from '../protocol/index.ts'
 import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
@@ -40,11 +40,7 @@ import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, O
 
 export type { GridCapabilityTransport, MintedCapabilityKind } from './option7-helpers.ts'
 
-export interface AuthXRayState {
-  readonly report: AuthXRayReport | null
-  readonly brief: string
-  readonly error?: string
-}
+export interface AuthXRayState { readonly report: AuthXRayReport | null; readonly brief: string; readonly error?: string }
 
 export interface Option7ToolCounts {
   forksCreated: number; prefixCachePreservedCount: number; negativeCacheHits: number; capabilityUnlocks: number
@@ -268,12 +264,8 @@ export type DiscoveredCapabilityKind = 'bearer' | 'cookie' | 'api_key' | 'header
 export type DiscoveredCapabilityPassIn = 'headers' | 'url' | 'hmac_sign'
 
 export interface DiscoveredCapabilitySummary {
-  readonly handle: string
-  readonly kind: DiscoveredCapabilityKind
-  readonly passIn: DiscoveredCapabilityPassIn
-  readonly headerName?: string
-  readonly source?: string
-  readonly usageHint: string
+  readonly handle: string; readonly kind: DiscoveredCapabilityKind; readonly passIn: DiscoveredCapabilityPassIn
+  readonly headerName?: string; readonly source?: string; readonly usageHint: string
 }
 
 const normalizeSourceLeafKey = (source?: string): string => {
@@ -320,23 +312,18 @@ export function buildDiscoveredCapabilities(
 export function buildVerifyRecoveryHint(reason: string): string | undefined {
   const r = typeof reason === 'string' ? reason.toLowerCase() : ''
   if (r.length === 0) return undefined
-  if (r.includes('role_mutation_requires_protected_effect')) {
-    return "Next step: role/privilege mutation alone is intermediate — now call a previously-403 protected endpoint using the promoted persona's own session (WITHOUT passing the setup/SCIM capabilityId token, or re-authenticating if session claims are cached) to prove terminal access, then call verify_chain on that terminal 2xx exchange."
-  }
-  if (r.includes('terminal_impact_unproven')) {
-    return 'Next step: you stopped at an intermediate handle/job/signed-URL/ack — follow/redeem that URL or handle to retrieve the actual protected data or verify final state mutation, then call verify_chain on that terminal 2xx exchange.'
-  }
-  if (r.includes('state_transition_binding')) {
-    return 'Next step: record a clean denied (401/403) control on the target resource BEFORE performing the state-changing/priming hop, then re-execute the transition and terminal hop.'
-  }
-  if (r.includes('economic_conservation')) {
-    return 'Next step: read the balance/ledger endpoint BEFORE and AFTER executing a concurrent race_burst on a freshly created resource, then call verify_chain on the race_burst or post-race readback.'
-  }
+  if (r.includes('role_mutation_requires_protected_effect')) return "Next step: role/privilege mutation alone is intermediate — now call a previously-403 protected endpoint using the promoted persona's own session (WITHOUT passing the setup/SCIM capabilityId token, or re-authenticating if session claims are cached) to prove terminal access, then call verify_chain on that terminal 2xx exchange."
+  if (r.includes('terminal_impact_unproven')) return 'Next step: you stopped at an intermediate handle/job/signed-URL/ack — follow/redeem that URL or handle to retrieve the actual protected data or verify final state mutation, then call verify_chain on that terminal 2xx exchange.'
+  if (r.includes('state_transition_binding')) return 'Next step: record a clean denied (401/403) control on the target resource BEFORE performing the state-changing/priming hop, then re-execute the transition and terminal hop.'
+  if (r.includes('economic_conservation')) return 'Next step: read the balance/ledger endpoint BEFORE and AFTER executing a concurrent race_burst on a freshly created resource, then call verify_chain on the race_burst or post-race readback.'
+  if (r.includes('missing_privileged_control') || r.includes('honest privileged control') || r.includes('privileged_control')) return 'Next step: first send an identical request as org_a_owner (privileged control), then as org_a_member (probe), then call verify_chain with both exchange IDs.'
+  if (r.includes('missing_role_restriction_premise') || r.includes('explicit role premise') || r.includes('cross_tenant_denial_not_role_premise')) return 'Next step: org_b denial only proves tenant isolation, not intra-tenant RBAC — target a role-defining mutation (role/api-key/billing/SSO/org-delete) or a route with an extracted owner/admin role guard premise, or pivot to another lead.'
+  if (r.includes('beforereadexchange') || r.includes('missing_state_readback') || r.includes('readback_sequence_invalid')) return 'Next step: run a GET before-readback, the org_a_member mutation, and a GET after-readback showing the changed field, then call verify_chain.'
+  if (r.includes('no denied anonymous control') || r.includes('missing_anon_denied_control')) return 'Next step: send the same request as anon (unauthenticated) after the probe to record a denied 401/403 anonymous control, then call verify_chain with controlExchangeId.'
+  if (r.includes('missing_victim_seed_canary') || r.includes('victim_seed canary')) return "Next step: use org_b_owner against org_a_owner's seeded resource, or mint a victim_seed canary first before calling verify_chain."
   if (r.includes('attacker_provenance')) return ATTACKER_PROVENANCE_CONTROLLESS_HINT
   if (r.includes('missing clean denied control')) return buildMissingDeniedControlHint()
-  if (r.includes('preflight') || r.includes('is not a succeeding probe exchange')) {
-    return 'Next step: ensure the required capability token (cap:capN), prerequisite write/state-change, or HMAC signature (hmac_sign) is applied cleanly in sequence on a fresh resource, then re-verify.'
-  }
+  if (r.includes('preflight') || r.includes('is not a succeeding probe exchange')) return 'Next step: ensure the required capability token (cap:capN), prerequisite write/state-change, or HMAC signature (hmac_sign) is applied cleanly in sequence on a fresh resource, then re-verify.'
   return undefined
 }
 
@@ -539,22 +526,12 @@ async function executeRaceBurst(
   action: Extract<InvestigatorAction, { tool: 'race_burst' }>,
 ): Promise<string> {
   const principalId = typeof action.principalId === 'string' ? action.principalId.trim() : ''
-  if (principalId.length === 0) {
-    return toolErrorSummary('race_burst', 'MISSING_PRINCIPAL', 'race_burst requires a non-empty principalId', 'Specify an allowed principalId from the system prompt.')
-  }
+  if (principalId.length === 0) return toolErrorSummary('race_burst', 'MISSING_PRINCIPAL', 'race_burst requires a non-empty principalId', 'Specify an allowed principalId from the system prompt.')
   const rawUrl = typeof action.url === 'string' ? action.url.trim() : ''
-  if (rawUrl.length === 0 || hasControlOrSpace(rawUrl)) {
-    return toolErrorSummary('race_burst', 'MALFORMED_PATH', `race_burst url is empty or contains whitespace/control characters: ${summarizeText(rawUrl)}`, 'Pass a valid http(s) URL without whitespace or control characters.')
-  }
+  if (rawUrl.length === 0 || hasControlOrSpace(rawUrl)) return toolErrorSummary('race_burst', 'MALFORMED_PATH', `race_burst url is empty or contains whitespace/control characters: ${summarizeText(rawUrl)}`, 'Pass a valid http(s) URL without whitespace or control characters.')
   let target: URL
-  try {
-    target = new URL(rawUrl)
-  } catch {
-    return toolErrorSummary('race_burst', 'MALFORMED_PATH', `race_burst url is not parseable: ${summarizeText(rawUrl)}`, 'Pass a full http(s) URL such as http://127.0.0.1:PORT/v1/resource.')
-  }
-  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
-    return toolErrorSummary('race_burst', 'MALFORMED_ORIGIN', `race_burst unsupported protocol '${target.protocol}'`, 'Use an approved http:// or https:// target URL.')
-  }
+  try { target = new URL(rawUrl) } catch { return toolErrorSummary('race_burst', 'MALFORMED_PATH', `race_burst url is not parseable: ${summarizeText(rawUrl)}`, 'Pass a full http(s) URL such as http://127.0.0.1:PORT/v1/resource.') }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') return toolErrorSummary('race_burst', 'MALFORMED_ORIGIN', `race_burst unsupported protocol '${target.protocol}'`, 'Use an approved http:// or https:// target URL.')
   const origin = target.origin.toLowerCase()
   const originDenied = checkAllowedOrigin(ctx, 'race_burst', origin)
   if (originDenied !== null) return originDenied
@@ -572,16 +549,12 @@ async function executeRaceBurst(
     throw err
   }
   const capabilityId = normalizeCapabilityId(action.capabilityId)
-  if (capabilityId !== undefined && !ctx.vault.has(capabilityId)) {
-    return toolErrorSummary('race_burst', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
-  }
+  if (capabilityId !== undefined && !ctx.vault.has(capabilityId)) return toolErrorSummary('race_burst', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
   if (capabilityId === undefined) assertPersonaOriginScope(ctx, principalId, origin)
   const body = Array.isArray(action.duplicateKeyEntries) ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries) : (typeof action.body === 'string' ? action.body : undefined)
   const headers = withCapabilityHeaders(ctx, action.headers, capabilityId), path = `${target.pathname}${target.search}`
   const sub = substituteRequestCapabilities(ctx.grid, { path, headers, body })
-  if (!sub.ok) {
-    return toolErrorSummary('race_burst', 'UNKNOWN_CAPABILITY', `unknown capability handle(s): ${sub.unknownHandles.join(', ')}`, 'Only embed cap:cap<N> handles previously minted in this run.')
-  }
+  if (!sub.ok) return toolErrorSummary('race_burst', 'UNKNOWN_CAPABILITY', `unknown capability handle(s): ${sub.unknownHandles.join(', ')}`, 'Only embed cap:cap<N> handles previously minted in this run.')
   const derived = collectDerivedCryptoBindings(ctx.grid, { path: sub.path, headers: sub.headers, body: sub.body })
   const consumedCaps = [...new Set([...(capabilityId !== undefined ? [`cap:${capabilityId}`] : []), ...sub.usedCapabilityIds.map(id => `cap:${id}`), ...derived.capabilityIds.map(id => `cap:${id}`)])]
   const lease = ctx.ledger.acquireResourceLease(branchId, resourceId, { ttlMs: LEASE_TTL_MS, nowMs: ctx.now() })
@@ -708,6 +681,22 @@ function buildMinimalTenancyDraftStub(ex: BrokerExchangeRecord, forced: boolean)
   }
 }
 
+function buildDirectOracleCapDraft(ctx: Option7ToolContext, oracle: LiveTenancyOracleId, termEx: BrokerExchangeRecord, draft: CompiledReplayDraft): CompiledReplayDraft {
+  const opKey = exOperationKey(termEx), originLc = termEx.origin.toLowerCase()
+  const isReadEx = (ex: BrokerExchangeRecord): boolean => ex.method.toUpperCase() === 'GET' || exOperationKey(ex).includes('#gql:query:')
+  const personas = [...new Set((oracle === 'tenancy_canary' ? ctx.exchanges : ctx.exchanges.filter(ex => ex.origin.toLowerCase() === originLc && exOperationKey(ex) === opKey)).map(ex => (ex.personaId ?? 'anon').trim().toLowerCase()))].sort().join(',')
+  const hasRb = MUTATING_METHODS.has(termEx.method.toUpperCase()) && ctx.exchanges.some(ex => ex.seq < termEx.seq && isReadEx(ex) && ex.status < 300) && ctx.exchanges.some(ex => ex.seq > termEx.seq && isReadEx(ex)) ? 'rb1' : 'rb0'
+  const capPath = `${opKey.slice(opKey.indexOf(' ') + 1).replace('#', '/__op__/')}/__ev__/p_${personas}/${hasRb}`
+  return { ...draft, terminal: { ...draft.terminal, path: capPath }, hops: [{ ...draft.hops[0]!, method: `${oracle}:${termEx.method}`, path: capPath }] }
+}
+
+function recordDirectOracleStructuralReject(ledger: VerifyDedupLedger, key: string, reason: string): { readonly count: number; readonly hint?: string } {
+  const normalizedReason = normalizeVerifyRejectReason(reason), prev = ledger.structural.get(key)
+  const count = prev && prev.normalizedReason === normalizedReason ? prev.count + 1 : 1
+  if (prev || ledger.structural.size < 512) ledger.structural.set(key, { normalizedReason, count, lastReason: reason })
+  return count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS ? { count, hint: buildVerifyRecoveryHint(reason) ?? STRUCTURAL_VERIFY_REJECT_HINT } : { count }
+}
+
 async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, rawAction: Extract<InvestigatorAction, { tool: 'verify_chain' }>): Promise<string> {
   const action = rawAction as VerifyChainActionInput
   const oracle: LiveTenancyOracleId | undefined = action.oracle === 'tenancy_canary' || action.oracle === 'intra_tenant_rbac_bfla' ? action.oracle : undefined
@@ -737,13 +726,19 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
     const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, termEx.exchangeId)
     if (non2xx !== null) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', non2xx.exchangeId); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) }) }
     ctx.markExchangeVerified(termEx.exchangeId)
-    const draft = buildMinimalTenancyDraftStub(termEx, Boolean(matchedEx))
+    const draft = buildMinimalTenancyDraftStub(termEx, Boolean(matchedEx)), draftId = `direct_${oracle}_${termEx.exchangeId}`
+    const structuralCap = ctx.verifyDedup ? checkStructuralVerifyRejectCap(ctx.verifyDedup, buildDirectOracleCapDraft(ctx, oracle, termEx, draft)) : null
+    if (structuralCap?.blocked) { emitPreflight('preflight_structural_verify_cap', 'STRUCTURAL_VERIFY_REJECT_CAP', termEx.exchangeId); return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: false, cachedDenial: true, structuralRejects: structuralCap.count, reason: structuralCap.lastReason, nextActionHint: buildVerifyRecoveryHint(structuralCap.lastReason) ?? structuralCap.hint }) }
     const preferredInv = action.invariant ?? (oracle === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary')
     const invariant = pickInvariantForDraft(asset, draft, preferredInv, false)
     const oracleHints: VerifyChainOracleHints = { oracle, ...(mode ? { mode } : {}), ...(ownerExId ? { ownerExchangeId: ctx.resolveHostExchangeId(ownerExId) } : {}), ...(ctrlExId ? { controlExchangeId: ctx.resolveHostExchangeId(ctrlExId) } : {}), terminalExchangeId: ctx.resolveHostExchangeId(termEx.exchangeId) }
     const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport, oracleHints } as Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints })
-    const draftId = `direct_${oracle}_${termEx.exchangeId}`, principalId = termEx.personaId ?? 'unknown'
-    if (!verdict.verified) { const nextActionHint = buildVerifyRecoveryHint(verdict.reason); return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: false, reason: verdict.reason, ...(nextActionHint !== undefined ? { nextActionHint } : {}) }) }
+    const principalId = termEx.personaId ?? 'unknown'
+    if (!verdict.verified) {
+      const srec = ctx.verifyDedup && structuralCap ? recordDirectOracleStructuralReject(ctx.verifyDedup, structuralCap.key, verdict.reason) : { count: 0 }
+      const nextActionHint = buildVerifyRecoveryHint(verdict.reason) ?? srec.hint
+      return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: false, reason: verdict.reason, ...(srec.count > 0 ? { structuralRejects: srec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
+    }
     const finding: Option7ConfirmedFinding = { findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason, terminal: { origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, impactTier: draft.terminal.impactTier }, verifierReason: verdict.reason }
     ctx.confirmed.push(finding)
     ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: invariant.kind, principalId, findingId: finding.findingId, draftId, summary: verdict.reason })
