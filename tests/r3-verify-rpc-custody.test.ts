@@ -390,7 +390,8 @@ test('R3-H-2: prove.differential emits NO plaintext stableDelta fragments, hashe
   resetRunCustodyBudgets(runId)
   t.after(() => resetRunCustodyBudgets(runId))
 
-  const VAULT_SECRET_A = 'CaSeSeNs_AlphaTok_9911'
+  // Numeric-ish suffix carries a non-hex char so random hex digests (hmac:/sha256/UUID) can never collide with it.
+  const VAULT_SECRET_A = 'CaSeSeNs_AlphaTok_99z1'
   const VAULT_SECRET_B = 'CaSeSeNs_BetaTok_7733'
 
   const target = createServer((req, res) => {
@@ -442,7 +443,7 @@ test('R3-H-2: prove.differential emits NO plaintext stableDelta fragments, hashe
   assert.equal('stableDelta' in d1.stats, false, 'prove.differential stats must NOT expose raw plaintext stableDelta array')
   assert.equal(d1Json.includes('casesens'), false, 'lowercased secret prefix must never leak in prove.differential')
   assert.equal(d1Json.includes('alphatok'), false, 'lowercased secret token must never leak in prove.differential')
-  assert.equal(d1Json.includes('9911'), false, 'secret numeric fragment must never leak in prove.differential')
+  assert.equal(d1Json.includes('99z1'), false, 'secret numeric fragment must never leak in prove.differential')
   assert.equal(typeof d1.stats.stableDeltaCount, 'number')
   const digests = d1.stats.stableDeltaDigests as string[]
   assert.ok(Array.isArray(digests) && digests.every(d => /^hmac:[0-9a-f]{16}$/.test(d)), 'stableDeltaDigests must be keyed HMAC digests')

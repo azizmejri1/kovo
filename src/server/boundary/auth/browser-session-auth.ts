@@ -41,6 +41,7 @@ import {
 } from '../browser/launch.ts'
 export { formatChromiumSandboxError as formatChromiumSandboxLaunchError }
 import { classifyDetailedAddress, isLoopbackLiteral } from '../egress/gateway.ts'
+import { OBSERVABLE_AUTH_HEADER_RE, buildObservedHeaderMaps, createTargetRequestObserver, findJwtInStorage, mergeRefreshObservedHeaders } from './browser-session-headers.ts'
 import { defaultEgressBoundary as egressBoundary } from '../egress/spi.ts'
 import type { EgressLoopbackProxy } from '../egress/gateway.ts'
 import {
@@ -101,8 +102,6 @@ export const DEFAULT_REFRESH_SETTLE_MS = 2_500
 export const DEFAULT_REFRESH_TIMEOUT_MS = 20_000
 export const MAX_CONCURRENT_CAPTURES = 4
 
-const OBSERVABLE_AUTH_HEADER_RE = /^(?:authorization|x-api-key|x-auth-token|x-access-token|x-csrf-token|x-xsrf-token)$/i
-const JWT_SHAPE_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*$/
 
 export type BrowserSessionChromiumLaunchOptions = Readonly<PlaywrightChromiumLaunchOptions>
 
@@ -279,6 +278,8 @@ export interface RefreshBrowserSessionOptions {
   timeoutMs?: number
   /** Previously observed auth headers from capture/prior refresh. */
   priorObservedHeaders?: Record<string, string>
+  /** Previously observed per-origin auth headers (preserved across refreshes). */
+  priorObservedHeadersByOrigin?: Record<string, Record<string, string>>
   /** Optional path to persist updated BrowserStorageBundle back to disk (mode 0600). */
   persistBundlePath?: string
   signal?: AbortSignal
@@ -1187,87 +1188,6 @@ async function installBrowserSessionContextGuards(
   })
 }
 
-function createTargetRequestObserver(
-  observedOrigins: ReadonlySet<string>,
-  targetOrigin: string,
-): {
-  observedHeaders: Record<string, string>
-  onRequest: (req: unknown) => void
-} {
-  const observedHeaders: Record<string, string> = {}
-  const targetHost = (() => {
-    try { return normalizeHostname(new URL(targetOrigin).hostname) } catch { return '' }
-  })()
-
-  const onRequest = (rawReq: unknown) => {
-    if (!rawReq || typeof rawReq !== 'object') return
-    const req = rawReq as { url?: () => string; headers?: () => Record<string, string> }
-    if (typeof req.url !== 'function' || typeof req.headers !== 'function') return
-    let reqUrl: URL
-    try {
-      reqUrl = new URL(req.url())
-    } catch {
-      return
-    }
-    const reqHost = normalizeHostname(reqUrl.hostname)
-    const inTargetScope = observedOrigins.has(reqUrl.origin) || (Boolean(targetHost) && reqHost === targetHost)
-    if (!inTargetScope) return
-
-    const hdrs = req.headers()
-    for (const [name, value] of Object.entries(hdrs)) {
-      if (!OBSERVABLE_AUTH_HEADER_RE.test(name)) continue
-      const trimmed = typeof value === 'string' ? value.trim() : ''
-      if (!trimmed || /[\r\n\0]/.test(trimmed)) continue
-      const canonical = name.toLowerCase() === 'authorization' ? 'Authorization' : name
-      observedHeaders[canonical] = trimmed
-    }
-  }
-
-  return { observedHeaders, onRequest }
-}
-
-function findJwtInStorage(storageState: PlaywrightStorageState, allowedOrigins: ReadonlySet<string>): string | null {
-  const looksJwt = (v: string) => v.length > 40 && v.length < 8192 && v.startsWith('eyJ') && JWT_SHAPE_RE.test(v)
-  const keyHint = /(?:token|jwt|auth|access|id_token|session)/i
-  const visit = (val: unknown, depth: number): string | null => {
-    if (depth > 3 || val === null || val === undefined) return null
-    if (typeof val === 'string') {
-      const t = val.trim()
-      if (looksJwt(t)) return t
-      if ((t.startsWith('{') || t.startsWith('"')) && t.length < 8192) {
-        try { return visit(JSON.parse(t), depth + 1) } catch { return null }
-      }
-      return null
-    }
-    if (Array.isArray(val)) {
-      for (const item of val.slice(0, 32)) {
-        const hit = visit(item, depth + 1)
-        if (hit) return hit
-      }
-      return null
-    }
-    if (typeof val === 'object') {
-      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-        if (typeof v === 'string' && looksJwt(v) && (keyHint.test(k) || v.startsWith('eyJ'))) return v
-        if (typeof v === 'object') {
-          const hit = visit(v, depth + 1)
-          if (hit) return hit
-        }
-      }
-    }
-    return null
-  }
-
-  for (const originEntry of storageState.origins) {
-    if (!allowedOrigins.has(originEntry.origin)) continue
-    for (const item of originEntry.localStorage) {
-      const hit = visit(item.value, 0)
-      if (hit) return hit
-    }
-  }
-  return null
-}
-
 // ---------------------------------------------------------------------------
 // 1. Interactive Login Capture via Embedded CDP Screencast
 // ---------------------------------------------------------------------------
@@ -1653,16 +1573,10 @@ export async function startInteractiveLoginCapture(
           ...meta.capturedAppOrigins.filter(o => o !== meta.verifyOrigin),
           meta.verifyOrigin,
         ]
-        const headers: Record<string, string> = {}
-        for (const appOrigin of appHeaderOrder) {
-          const bucket = headersByOrigin.get(appOrigin)
-          if (bucket) Object.assign(headers, bucket)
-        }
-        const appOriginSet = new Set<string>(meta.capturedAppOrigins)
-        if (!headers.Authorization) {
-          const storageJwt = findJwtInStorage(storageState, appOriginSet)
-          if (storageJwt) headers.Authorization = `Bearer ${storageJwt}`
-        }
+        const { observedHeaders: headers, observedHeadersByOrigin } = buildObservedHeaderMaps(
+          headersByOrigin, appHeaderOrder, meta.verifyOrigin,
+          () => findJwtInStorage(storageState, new Set<string>(meta.capturedAppOrigins)),
+        )
         return normalizeBrowserStorageBundle(
           {
             v: 1,
@@ -1671,6 +1585,7 @@ export async function startInteractiveLoginCapture(
             capturedAt: Date.now(),
             storageState,
             ...(Object.keys(headers).length ? { observedHeaders: headers } : {}),
+            ...(observedHeadersByOrigin ? { observedHeadersByOrigin } : {}),
           },
           meta.verifyOrigin,
         )
@@ -2336,7 +2251,7 @@ export async function refreshBrowserSession(
   // H-8 credential isolation: observe and extract target auth headers strictly on persona origins
   // (never on external IdP origins).
   const observedOrigins = new Set<string>(egressPolicy.personaOrigins)
-  const { observedHeaders, onRequest } = createTargetRequestObserver(observedOrigins, targetUrl.origin)
+  const { observedHeaders, observedHeadersByOrigin, onRequest } = createTargetRequestObserver(observedOrigins, targetUrl.origin)
 
   let proxy: EgressLoopbackProxy | undefined
   let browser: PlaywrightBrowserLike | undefined
@@ -2391,17 +2306,15 @@ export async function refreshBrowserSession(
       allowThirdPartyCookies: options.allowThirdPartyCookies,
     })
 
-    // Merge newly observed headers over prior headers (fresh wins).
-    const mergedHeaders: Record<string, string> = {
-      ...(options.priorObservedHeaders ?? {}),
-      ...observedHeaders,
-    }
-    if (!observedHeaders.Authorization) {
-      const freshJwt = findJwtInStorage(freshStorageState, observedOrigins)
-      if (freshJwt) {
-        mergedHeaders.Authorization = `Bearer ${freshJwt}`
-      }
-    }
+    // Merge newly observed headers over prior headers (fresh wins), per origin and flat.
+    const { observedHeaders: mergedHeaders, observedHeadersByOrigin: mergedByOrigin } = mergeRefreshObservedHeaders({
+      targetOrigin: targetUrl.origin,
+      priorObservedHeaders: options.priorObservedHeaders,
+      priorObservedHeadersByOrigin: options.priorObservedHeadersByOrigin,
+      freshObservedHeaders: observedHeaders,
+      freshObservedHeadersByOrigin: observedHeadersByOrigin,
+      storageJwt: () => findJwtInStorage(freshStorageState, observedOrigins),
+    })
 
     const updatedBundle = normalizeBrowserStorageBundle(
       {
@@ -2411,6 +2324,7 @@ export async function refreshBrowserSession(
         capturedAt: Date.now(),
         storageState: freshStorageState,
         ...(Object.keys(mergedHeaders).length ? { observedHeaders: mergedHeaders } : {}),
+        ...(mergedByOrigin ? { observedHeadersByOrigin: mergedByOrigin } : {}),
       },
       targetUrl.origin,
     )

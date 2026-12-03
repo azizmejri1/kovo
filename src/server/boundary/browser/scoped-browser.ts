@@ -23,7 +23,8 @@ import { buildPersonaBrowserAttachment, personaSecrets } from '../custody/vault.
 import { EgressGateway } from '../egress/gateway.ts'
 import type { EgressLoopbackProxy, LoopbackProxyContextBinding } from '../egress/gateway.ts'
 import { createEgressSanitizer } from '../egress/sanitizer.ts'
-import { isIpLiteralHost } from '../../public-suffix.ts'
+import { alignSeedCookieDomain, filterCookiesForOrigin, originLockInitScript, seededPoolKey, seedStorageInitScript, toPlaywrightSeedCookie } from './session-seed.ts'
+export { filterCookiesForOrigin, originLockInitScript }
 import { redact } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { evaluateBrowserScopeRequest, isRouteDenylisted } from '../../core/scope/policy.ts'
@@ -1629,16 +1630,8 @@ async function mirrorJarCookies(
         }
       }
     }
-    await context.addCookies(cookies.map(cookie => ({
-      name: cookie.name,
-      value: cookie.value,
-      domain: cookie.domain,
-      path: cookie.path,
-      secure: cookie.secure,
-      httpOnly: false,
-      sameSite: cookie.sameSite,
-      ...(cookie.expires !== undefined ? { expires: cookie.expires } : {}),
-    })))
+    const seeded = cookies.flatMap(cookie => toPlaywrightSeedCookie({ ...alignSeedCookieDomain(cookie, origin), httpOnly: false }, origin) ?? [])
+    if (seeded.length) await context.addCookies(seeded)
   } catch {
     // Best-effort mirroring: a cookie that Playwright rejects must never fail a visit.
   }
@@ -1839,7 +1832,7 @@ export function personaSessionBundle(grant: Grant, persona: string | undefined, 
         const cookies = attachment.cookies.map(cookie => ({
           name: cookie.name,
           value: cookie.value,
-          domain: cookie.domain,
+          domain: alignSeedCookieDomain(cookie, origin).domain,
           path: cookie.path,
           secure: cookie.secure,
           httpOnly: cookie.httpOnly,
@@ -1892,77 +1885,6 @@ export function personaSessionBundle(grant: Grant, persona: string | undefined, 
   })
 }
 
-/** Wrap any storage hydration script so it executes ONLY when `window.location.origin === targetOrigin`. */
-export function originLockInitScript(script: string, targetOrigin: string): string {
-  const originJson = JSON.stringify(targetOrigin)
-  return `(() => {
-  try {
-    if (window.location.origin !== ${originJson}) return;
-  } catch { return; }
-  ${script}
-})();`
-}
-
-function seedStorageInitScript(bundle: BrowserSessionBundle | null, origin: string): string | null {
-  if (!bundle) return null
-  if (bundle.initScript) {
-    return originLockInitScript(bundle.initScript, origin)
-  }
-  const local = bundle.localStorage ?? {}
-  const session = bundle.sessionStorage ?? {}
-  if (Object.keys(local).length === 0 && Object.keys(session).length === 0) return null
-  const payload = JSON.stringify({ origin, local, session })
-  return `(() => {
-  try {
-    const seed = ${payload};
-    if (window.location.origin !== seed.origin) return;
-    const apply = (store, entries) => {
-      for (const key of Object.keys(entries || {})) {
-        try { if (store.getItem(key) === null) store.setItem(key, entries[key]); } catch {}
-      }
-    };
-    apply(window.localStorage, seed.local);
-    apply(window.sessionStorage, seed.session);
-  } catch {}
-})();`
-}
-
-/**
- * Strictly filter bundle cookies to those applicable to `targetOrigin` (H9):
- * - Host-only cookies (no leading `.`) require exact hostname match.
- * - Domain cookies (leading `.`) require domain or subdomain match (never IP suffix matches).
- * - `Secure` cookies are never hydrated onto plaintext `http:` origins.
- */
-export function filterCookiesForOrigin(
-  cookies: readonly BrowserSeedCookie[],
-  targetOrigin: string,
-): BrowserSeedCookie[] {
-  let parsed: URL
-  try {
-    parsed = new URL(targetOrigin)
-  } catch {
-    return []
-  }
-  const targetHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  const isHttps = parsed.protocol === 'https:'
-  const targetIsIp = isIpLiteralHost(targetHost)
-
-  return cookies.filter(cookie => {
-    if (!cookie.name || !cookie.domain) return false
-    if (cookie.secure && !isHttps) return false
-    const rawDomain = cookie.domain.trim().toLowerCase().replace(/^\[|\]$/g, '')
-    if (!rawDomain) return false
-    if (rawDomain.startsWith('.')) {
-      const base = rawDomain.slice(1)
-      if (!base || targetIsIp || isIpLiteralHost(base)) {
-        return targetHost === base
-      }
-      return targetHost === base || targetHost.endsWith(`.${base}`)
-    }
-    return targetHost === rawDomain
-  })
-}
-
 async function hydrateContextSession(
   context: PlaywrightContext,
   bundle: BrowserSessionBundle | null,
@@ -1981,18 +1903,19 @@ async function hydrateContextSession(
       // Best-effort placeholder header binding; never fail a visit if mock context refuses.
     }
   }
-  if (!context.addCookies || !prepared.cookies.length) return
+  const seeded = prepared.cookies.flatMap(cookie => toPlaywrightSeedCookie({
+    name: cookie.name,
+    value: cookie.value,
+    domain: cookie.domain,
+    path: cookie.path,
+    secure: cookie.secure,
+    httpOnly: cookie.httpOnly === true,
+    ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+    ...(cookie.expires !== undefined ? { expires: cookie.expires } : {}),
+  }, origin) ?? [])
+  if (!context.addCookies || !seeded.length) return
   try {
-    await context.addCookies(prepared.cookies.map(cookie => ({
-      name: cookie.name,
-      value: cookie.value,
-      domain: cookie.domain,
-      path: cookie.path,
-      secure: cookie.secure,
-      httpOnly: cookie.httpOnly === true,
-      ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
-      ...(cookie.expires !== undefined ? { expires: cookie.expires } : {}),
-    })))
+    await context.addCookies(seeded)
   } catch {
     // Hydration is best-effort: a rejected cookie must never fail a visit.
   }
@@ -2715,6 +2638,16 @@ export class ScopedBrowser {
     }
   }
 
+  /** Retire same run/persona/origin contexts whose baked storage seed predates a mid-run refresh. */
+  private retireStaleSeedRuntimes(freshKey: string): void {
+    const prefix = freshKey.slice(0, freshKey.lastIndexOf('::seed:') + '::seed:'.length)
+    for (const entry of [...this.pooled.values()]) {
+      if (entry.key === freshKey || !entry.key.startsWith(prefix)) continue
+      if (entry.activeLeases === 0 && entry.active === null && entry.leaseQueue.length === 0) void this.closePooledRuntime(entry).catch(() => undefined)
+      else entry.closeOnRelease = true
+    }
+  }
+
   private async ensurePooledContext(
     browser: PlaywrightBrowserLike,
     req: BrowserVisitRequest,
@@ -2722,8 +2655,8 @@ export class ScopedBrowser {
     bundle: BrowserSessionBundle | null,
     signal?: AbortSignal,
   ): Promise<PooledRuntime> {
-    // H9: Include `initialOrigin` in the pool key so cookies, initScripts, and storage never leak across origins.
-    const key = `${req.runId ?? 'default'}::${req.persona ? `persona:${req.persona}` : 'anonymous'}::${initialOrigin}`
+    // H9: `initialOrigin` in the key keeps cookies/initScripts/storage per origin; the seed fingerprint retires pre-refresh tokens.
+    const { key, storageSeed } = seededPoolKey(`${req.runId ?? 'default'}::${req.persona ? `persona:${req.persona}` : 'anonymous'}::${initialOrigin}`, bundle, initialOrigin)
     const existing = this.pooled.get(key)
     if (existing && !existing.closed && !existing.closeOnRelease) {
       existing.lastUsed = Date.now()
@@ -2866,7 +2799,6 @@ export class ScopedBrowser {
         },
         audit: (decision, origin) => { runtime.activeGrant?.audit(decision, origin) },
       })
-      const storageSeed = seedStorageInitScript(bundle, initialOrigin)
       if (storageSeed) await context.addInitScript(storageSeed)
 
       await context.route('**/*', async route => {
@@ -3020,6 +2952,7 @@ export class ScopedBrowser {
         runtime.cdp = await attachWebSocketCapture(context, runtime.page, runtime.sockets, [])
       }
       this.pooled.set(key, runtime)
+      this.retireStaleSeedRuntimes(key)
       slotReserved = false
       this.pooledCreating = Math.max(0, this.pooledCreating - 1)
       return runtime
