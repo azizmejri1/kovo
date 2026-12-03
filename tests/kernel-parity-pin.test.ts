@@ -552,6 +552,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     r4-c2-h7-fp`,
   'claims/boundary+confirmation+impact': `
     arch-w1c-retry-governor-demotion-fp r3-01e-auth-bypass-patched-fp r3-01e-claude-bypass-review-fp`,
+  'claims/boundary+header+impact+jsonpath': `
+    mk-c5k-verify-claims-dup-header-proto-jsonpath-fp`,
   'claims/boundary+impact': `
     anon-control-authz-fp arch-w4a1-floor-replay-demotion-fp bfla-in-policy-fp cross-tenant-bola-public-fp
     d1-disclosure-owner-as-probe-lower-role-denied-opus-fp derived-capability-entitled-collection-read-fp derived-capability-same-path-404-peer-fp

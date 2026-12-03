@@ -31,7 +31,6 @@
     "src/server/storage/repos/findings.ts": 3409,
     "src/server/storage/repos/runs.ts": 4519,
     "src/server/store.ts": 2340,
-    "src/server/verify-claims.ts": 2212,
     "src/server/verify/floor/floor-recipe-engine.ts": 2812,
     "src/server/verify/floor/floor-recipes.ts": 2442,
     "src/server/verify/inline/exec-verify.ts": 3813,
