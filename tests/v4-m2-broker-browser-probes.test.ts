@@ -429,7 +429,7 @@ test('M2.2 csrfBind: extracts XSRF cookie, meta, hidden input, JSON token; rotat
   t.after(() => fx.close())
 
   const broker = new RequestBroker({ rejectUnauthorized: false })
-  const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+  const grant = makeLabGrant(fx.origin)
   const sig = AbortSignal.timeout(15_000)
 
   await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
@@ -877,7 +877,7 @@ async function assertBooleanCarrierConfirms(
 test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate', async t => {
   const { fx } = await m27Fixture(t)
   const broker = new RequestBroker({ rejectUnauthorized: false })
-  const grant = makeLabGrant(fx.origin, { tier: 3, isIdempotentPostAllowed: () => true })
+  const grant = makeLabGrant(fx.origin, { tier: 3 })
   const sig = AbortSignal.timeout(45_000)
   await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
     await assertBooleanCarrierConfirms('xml', fx, broker, grant, sig)
@@ -1049,7 +1049,7 @@ test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#
 test('M2.7 & M2.8 form sqli_boolean + host-minted sql_time_diff (#14) non-overlap and public gate', async t => {
   const { fx, state } = await m27Fixture(t)
   const broker = new RequestBroker({ rejectUnauthorized: false })
-  const grant = makeLabGrant(fx.origin, { tier: 3, isIdempotentPostAllowed: () => true })
+  const grant = makeLabGrant(fx.origin, { tier: 3 })
   const sig = AbortSignal.timeout(45_000)
 
   await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
@@ -1172,7 +1172,7 @@ test('M2.9 & M2.10 new probe classes and auth_protocol_proof OOB jku_x5u_canary'
       originAllowlist: [fx.origin], authKind: 'bearer', secret: origJwt, canaryMarkers: [],
     })
     const personas = resolveRunPersonas(tmp.storage, projectId, [pid])
-    const grant = makeLabGrant(fx.origin, { personas, isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin, { personas })
     const xss = await probeDifferential({ probeClass: 'xss_context', origin: fx.origin, pathAndQuery: '/xss?q=1', param: 'q' }, broker, grant, canary, sig)
     assert.equal(xss.verdict, 'signal')
     assert.equal(xss.details.context, 'html_attr')

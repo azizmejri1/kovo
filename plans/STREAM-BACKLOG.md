@@ -46,7 +46,7 @@ Tracked legacy dual paths and compatibility helpers targeted for retirement (`R3
 | `DD-04` | `src/server/exec-verify.ts` local `isSensitiveRepoEntry` copy (baselined in `scripts/clone-baseline.json`) | Shared `isSensitiveRepoEntry` in `src/server/safety-primitives.ts` (under R3-05 kernel review) | `r3-13-oracle-registry` | `R3-13 (2026-12-20)` | `open` |
 | `DD-05` | `src/server/exec-dispatch.ts`, `phase0-recon.ts`, `exec-recon-planner.ts` local lane-concurrency env parsers | `resolveTargetLoadPolicy().lanes` in `src/server/target-load-policy.ts` (R2-16 Stage 2) | `r2-16-stage2` | `v8-m1 (2026-12-20)` | `open` |
 | `DD-06` | `src/server/browser-session-auth.ts`, `scoped-browser.ts`, `persona-auth.ts` duplicated WebSocket/WebRTC egress guards | Shared browser egress guard helper in `src/server/safety-primitives.ts` | `r3-10-followup` | `v8-m1 (2026-12-20)` | `open` |
-| `DD-07` | `src/server/broker.ts` deprecated `Grant.isIdempotentPostAllowed` source-compat field | Exact-fingerprint `Grant.isStateChangeApproved` | `r3-03-followup` | `v8-m1 (2026-12-20)` | `open` |
+| `DD-07` | `src/server/boundary/transport/broker.ts` deprecated `Grant.isIdempotentPostAllowed` source-compat field | Exact-fingerprint `Grant.isStateChangeApproved` | `r3-03-followup` | `v8-m1 (2026-12-20)` | `retired` |
 
 ## Sequence after Queue #14 (`main` @ `fb93a8a`)
 

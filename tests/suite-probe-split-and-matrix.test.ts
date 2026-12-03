@@ -119,7 +119,6 @@ describe('probe-family registry split', () => {
     origin, tier: 3, allowLocalLab: true, maxRpsPerOrigin: 200,
     ...(personas ? { personas } : {}),
     canRead: o => o === origin,
-    isIdempotentPostAllowed: () => true,
     isStateChangeApproved: () => true,
     audit: () => undefined,
   })

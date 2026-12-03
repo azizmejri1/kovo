@@ -2317,7 +2317,6 @@ describe('v6-verifier-harden', () => {
       allowLocalLab: true,
       maxRpsPerOrigin: 100,
       canRead: candidate => candidate === origin,
-      isIdempotentPostAllowed: () => true,
       isStateChangeApproved: () => true,
       personas,
       audit: () => undefined,
@@ -3404,7 +3403,6 @@ describe('v6-verify-loop', () => {
       maxRpsPerOrigin: 100,
       personas,
       canRead: candidate => candidate === origin,
-      isIdempotentPostAllowed: () => true,
       isStateChangeApproved: () => true,
       audit: () => undefined,
     }

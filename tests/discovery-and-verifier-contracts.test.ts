@@ -205,7 +205,6 @@ describe('reflection occurrence analysis', () => {
   const grant = (origin: string): Grant => ({
     origin, tier: 3, allowLocalLab: true, maxRpsPerOrigin: 200,
     canRead: o => o === origin,
-    isIdempotentPostAllowed: () => true,
     isStateChangeApproved: () => true,
     audit: () => undefined,
   })

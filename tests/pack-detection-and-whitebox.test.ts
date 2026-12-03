@@ -719,7 +719,6 @@ describe('SQLi boolean differential baseline grounding (formerly v7-sqli-baselin
     allowLocalLab: true,
     maxRpsPerOrigin: 200,
     canRead: o => o === ORIGIN,
-    isIdempotentPostAllowed: () => true,
     isStateChangeApproved: () => true,
     audit: () => undefined,
   }
