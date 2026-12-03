@@ -33,9 +33,12 @@ import { projectsRpc } from './server/app/rpc/projects.ts'
 import { reportsRpc } from './server/app/rpc/reports.ts'
 import { runProjectionRpc } from './server/app/rpc/run-projection.ts'
 import { runsRpc } from './server/app/rpc/runs.ts'
+import { peekKovoUpdateStatus } from './server/app/update-check.ts'
 
+// `updateStatus` is a non-blocking peek at the cached GitHub release check (null while the cache is
+// cold; a background refresh is kicked off), so the shell's root loader never waits on the network.
 export const workspaceData = createServerFn({ method: 'GET' })
-  .handler(() => projectsRpc.workspaceData(actionContext()))
+  .handler(() => ({ ...projectsRpc.workspaceData(actionContext()), updateStatus: peekKovoUpdateStatus() }))
 
 // --- Model Profiles (Multi-Profile Failover Pool) ---
 

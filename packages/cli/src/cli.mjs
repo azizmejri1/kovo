@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util'
 import { runDoctor } from './doctor.mjs'
 import { cmdMcp } from './mcp.mjs'
 import { cmdRunsExport, cmdRunsInspect, cmdRunsList, cmdScan } from './runs.mjs'
-import { cmdDown, cmdLogin, cmdLogs, cmdStatus, cmdUp } from './stack.mjs'
+import { cmdDown, cmdLogin, cmdLogs, cmdStatus, cmdUp, cmdUpgrade } from './stack.mjs'
 import { CliError, createContext, redactSecrets } from './util.mjs'
 import { CLI_VERSION, DEFAULT_IMAGE_TAG, DEFAULT_KOVO_IMAGE, DEFAULT_WORKER_IMAGE } from './version.mjs'
 
@@ -20,6 +20,7 @@ Usage: kovo <command> [options]
 
 Stack (Docker Compose: kovo + docker-proxy with EXEC=0):
   up        Start Kovo (pins ${DEFAULT_KOVO_IMAGE})
+  upgrade   Upgrade Kovo to this CLI's release (refuses while scans are running)
   down      Stop Kovo (data volumes are kept unless --volumes)
   status    Show container state and /health
   logs      Show or follow container logs
@@ -37,7 +38,8 @@ Options:
   -h, --help       Show help (also: kovo <command> --help)
   -v, --version    Print the CLI version
 
-Environment: KOVO_HOME (default ~/.kovo), KOVO_URL, KOVO_TOKEN
+Upgrade:     npx @kovo-sh/cli@latest upgrade   (or: docker compose up -d --pull always)
+Environment: KOVO_HOME (default ~/.kovo), KOVO_URL, KOVO_TOKEN, KOVO_DISABLE_UPDATE_CHECK=1
 Exit codes:  0 ok · 1 error/timeout/auth · 2 scan found verified findings >= --fail-on`
 
 const COMMANDS = {
@@ -58,6 +60,29 @@ Options:
   --no-wait         Return right after \`docker compose up -d\`
   --timeout <sec>   Health wait timeout (default 180)
   --json            Machine-readable output`,
+  },
+  upgrade: {
+    options: { ...DIR, port: str, bind: str, tag: str, url: str, force: bool, 'no-wait': bool, timeout: str, json: bool },
+    run: cmdUpgrade,
+    help: `Usage: kovo upgrade [options]
+
+Upgrade an existing stack in place (run it as \`npx @kovo-sh/cli@latest upgrade\` to get the newest
+release). Refuses while a scan is running or queued, refreshes docker-compose.yml +
+docker/chromium-seccomp.json (your .env, compose.override.yml, and data volumes are kept), always
+pulls the pinned server + worker images, recreates the containers, and waits for /health.
+
+Options:
+  --tag <vX.Y.Z>    Image tag (default ${DEFAULT_IMAGE_TAG}; also how you roll back)
+  --force           Upgrade even if scans are running (they are interrupted)
+  --url <url>       Server to check for active scans (default: the local stack)
+  --port <n>        Host port (default: saved / 8000)
+  --bind <ip>       Host bind address (default: saved / 127.0.0.1)
+  --dir <path>      Kovo home (default ~/.kovo; or KOVO_HOME)
+  --no-wait         Return right after \`docker compose up -d\`
+  --timeout <sec>   Health wait timeout (default 180)
+  --json            Machine-readable output
+
+Docker Compose without the CLI: \`docker compose up -d --pull always\` in your compose directory.`,
   },
   down: {
     options: { ...DIR, volumes: bool },
@@ -185,6 +210,8 @@ function parse(argv, options, allowPositionals) {
 /** Run the CLI with `argv` (without node/script). Returns the process exit code. */
 export async function runCli(argv, overrides = {}) {
   const ctx = createContext(overrides)
+  // Test seam for the passive "newer release" hint (doctor/status/upgrade); see maybePrintUpdateHint.
+  if (typeof overrides.latestRelease === 'function') ctx.latestRelease = overrides.latestRelease
   try {
     const [command, ...rest] = argv
     if (command === undefined || command === '--help' || command === '-h' || command === 'help') {

@@ -15,6 +15,7 @@ import { runStatusLabel } from '../run/meta.ts'
 import { useTheme } from '../run/theme.ts'
 import { DevicesIcon, DevicesSessionModal } from '../settings/DevicesSessionModal.tsx'
 import { HintTooltip, TooltipProvider, useMouseHoverHighlight } from '../ui/tooltip.tsx'
+import { UpdateAvailablePill, hasActiveScan } from './UpdateAvailablePill.tsx'
 import {
   formatFullDateTime,
   formatRelativeTime,
@@ -427,6 +428,10 @@ export function AppShell({ data, children }: { data: ShellWorkspaceData; childre
   const drawerToggleRef = useRef<HTMLButtonElement>(null)
   const sidebarRef = useRef<HTMLElement>(null)
   const drawerActive = isDrawerViewport && drawerOpen
+  const activeScan = useMemo(
+    () => hasActiveScan([...data.recentRuns, ...data.projects.map(p => p.latestRun)]),
+    [data.recentRuns, data.projects],
+  )
 
   const closeDrawer = useCallback((restoreFocus = false) => {
     setDrawerOpen(false)
@@ -647,6 +652,7 @@ export function AppShell({ data, children }: { data: ShellWorkspaceData; childre
         </div>
 
         <div className="flex-none border-t border-line px-2 py-1.5">
+          <UpdateAvailablePill status={data.updateStatus} activeScan={activeScan} />
           <button
             type="button"
             className={cn(

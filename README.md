@@ -111,6 +111,17 @@ To work on findings from a coding agent, register the CLI's MCP server. It provi
 claude mcp add kovo -- npx -y @kovo-sh/cli mcp   # Claude Code; uses the session from `kovo login`
 ```
 
+#### Upgrading Kovo
+
+When a new release is out, a small **Update** pill appears in the sidebar. Kovo never updates itself from inside its container. Run the upgrade on the host instead:
+
+```sh
+npx @kovo-sh/cli@latest upgrade      # CLI installs: refuses while a scan is running (--force to override)
+docker compose up -d --pull always   # Option A installs: run in the directory that holds docker-compose.yml
+```
+
+`kovo upgrade` refreshes `docker-compose.yml` and `docker/chromium-seccomp.json`, pulls the pinned `kovo` and `kovo-worker` images, recreates the containers, and waits for `/health`. Your `.env`, `compose.override.yml`, and data volumes are kept. To roll back, run `kovo upgrade --tag <previous tag>`. The release check is a single anonymous request to the GitHub Releases API, cached for 6 hours. Set `KOVO_DISABLE_UPDATE_CHECK=1` to turn it off.
+
 #### Option B — Run from source
 
 Requires **Node.js 24.13.1+** and a local Docker daemon for isolated `--network=none` worker containers:
