@@ -1,6 +1,7 @@
 /**
  * M7 discovery stream: generic parameter extraction (OpenAPI / HTML / JS / XML shape probes)
- * and parameter/route-semantics -> probe-class hypothesis mapping.
+ * in the live Phase-0 recon provider. (The route-semantics -> hypothesis mapping cases covered the
+ * procedural harness deleted in Benchmarks v2 Phase 1a.)
  *
  * These tests use synthetic fixtures only; no benchmark challenge identifiers or endpoint
  * literals from any manifest appear in engine-facing assertions.
@@ -16,13 +17,6 @@ import {
   harvestJsRequestParams,
   parseOpenApiDoc,
 } from '../src/server/discovery/providers/phase0-recon.ts'
-import {
-  formHypotheses,
-  profileCaps,
-  hasPathPlaceholder,
-  fillPlaceholders,
-} from '../scripts/benchmark-probes.ts'
-import type { DiscoveredEndpoint } from '../scripts/benchmark-probes.ts'
 import { makeTempDir } from './v4-tier-helpers.ts'
 
 function makeRunStore(t: TestContext): { storage: Store; runId: string; origin: string; scopeRevision: number } {
@@ -43,10 +37,6 @@ function makeRunStore(t: TestContext): { storage: Store; runId: string; origin: 
   const assetIds = storage.runDetail(runId).run.candidates.map(c => c.id)
   storage.command({ requestId: randomUUID(), runId, action: 'scope', expectedScopeRevision: 0, assetIds, consent: true } as unknown as Parameters<Store['command']>[0])
   return { storage, runId, origin, scopeRevision: storage.runDetail(runId).run.scopeRevision }
-}
-
-function param(name: string, location: string): DiscoveredEndpoint['params'][number] {
-  return { name, location, isObjectId: false, isCsrf: false }
 }
 
 describe('M7 discovery: HTML form/control/link extraction', () => {
@@ -172,81 +162,5 @@ describe('M7 discovery: XML shape inference', () => {
     assert.equal(tags[tags.length - 1], 'name')
     assert.ok(!tags.includes('error'))
     assert.deepEqual(extractXmlHintTags('<error>missing parameter</error>'), [])
-  })
-})
-
-describe('M7 hypothesis mapping: route/parameter semantics', () => {
-  const endpoints: DiscoveredEndpoint[] = [
-    { method: 'GET', path: '/greet', source: 'surface_probe', params: [param('name', 'query')] },
-    { method: 'GET', path: '/wizard', source: 'surface_probe', params: [param('display-name', 'query')] },
-    { method: 'POST', path: '/api/xml/lookup', source: 'js_ast', params: [param('name', 'xml')] },
-    { method: 'POST', path: '/api/xml/import', source: 'js_ast', params: [] },
-    { method: 'GET', path: '/api/comments', source: 'openapi', params: [] },
-    { method: 'POST', path: '/api/comments', source: 'openapi', params: [param('body', 'json')] },
-    { method: 'GET', path: '/comments', source: 'surface_probe', params: [] },
-    { method: 'GET', path: '/cache/banner', source: 'surface_probe', params: [] },
-    { method: 'GET', path: '/account/summary', source: 'surface_probe', params: [] },
-    { method: 'GET', path: '/api/profile', source: 'openapi', params: [] },
-    {
-      method: 'GET', path: '/oauth/authorize', source: 'surface_probe',
-      params: [param('client_id', 'query'), param('redirect_uri', 'query'), param('state', 'query'), param('code_challenge', 'query')],
-    },
-    { method: 'POST', path: '/graphql', source: 'graphql', params: [param('category', 'graphql_var')] },
-    { method: 'GET', path: '/api/track', source: 'openapi', params: [param('X-Tracking-Id', 'header')] },
-  ]
-  const caps = profileCaps('v4-full')
-  const plan = formHypotheses(endpoints, caps)
-  const find = (probeClass: string, path: string, paramName?: string) =>
-    plan.hypotheses.find(h => h.probeClass === probeClass && h.endpoint.path === path && (paramName === undefined || h.param?.name === paramName))
-
-  test('maps body/XML/header/GraphQL encodings to injection probes', () => {
-    assert.ok(find('sqli_boolean', '/greet', 'name'))
-    assert.ok(find('ssti_math', '/greet', 'name'))
-    assert.ok(find('xss_context', '/greet', 'name'))
-    assert.equal(find('sqli_boolean', '/api/xml/lookup', 'name')?.location, 'xml')
-    assert.ok(find('xxe_canary', '/api/xml/import'), 'body-wide XML import gets an XXE probe')
-    assert.equal(find('sqli_boolean', '/api/track', 'X-Tracking-Id')?.location, 'header')
-    const gql = find('sqli_boolean', '/graphql', 'category')
-    assert.equal(gql?.location, 'graphql_var')
-    assert.ok(find('sqli_time_diff', '/graphql', 'category'))
-  })
-
-  test('attaches second-order read routes and browser fallback hints', () => {
-    const stored = find('xss_context', '/api/comments', 'body')
-    assert.equal(stored?.secondOrder, true)
-    assert.ok(stored?.readPaths?.includes('/comments'), 'stored probe must re-read the rendered listing route')
-    const dom = find('xss_context', '/wizard', 'display-name')
-    assert.equal(dom?.browserEligible, true)
-  })
-
-  test('forms cache probes only for parameterless GETs and bounds their count', () => {
-    const cache = plan.hypotheses.filter(h => h.probeClass === 'cache_poison_deception')
-    assert.ok(cache.length > 0 && cache.length <= 5)
-    const paths = cache.map(h => h.endpoint.path)
-    assert.ok(paths.includes('/cache/banner'))
-    assert.ok(paths.includes('/account/summary'))
-    for (const h of cache) assert.equal(h.endpoint.params.filter(p => !p.isCsrf).length, 0)
-  })
-
-  test('keeps auth protocol auditing on parameterized auth routes but skips protocol params as inject targets', () => {
-    assert.ok(find('auth_protocol_audit', '/oauth/authorize'))
-    const injections = plan.hypotheses.filter(h =>
-      h.endpoint.path === '/oauth/authorize' && ['sqli_boolean', 'ssti_math', 'xss_context', 'ssrf_canary'].includes(h.probeClass))
-    assert.deepEqual(injections, [], 'client_id/state/code_challenge are protocol controls, not user sinks')
-  })
-
-  test('deduplicates write-only probe classes and honors path placeholders', () => {
-    const mass = plan.hypotheses.filter(h => h.probeClass === 'mass_assignment' && h.endpoint.path === '/api/profile')
-    assert.equal(mass.length, 1)
-    assert.ok(hasPathPlaceholder('/api/items/{sku}'))
-    assert.equal(fillPlaceholders('/api/items/{sku}', 'abc'), '/api/items/abc')
-  })
-
-  test('v3-baseline profile reports unsupported XML/GraphQL encodings instead of dropping them silently', () => {
-    const baseline = formHypotheses(endpoints, profileCaps('v3-baseline'))
-    assert.ok(baseline.hypotheses.every(h => h.location !== 'xml' && h.location !== 'graphql_var'))
-    const skipped = new Set(baseline.encodingSkips.map(s => s.location))
-    assert.ok(skipped.has('xml'))
-    assert.ok(skipped.has('graphql_var'))
   })
 })

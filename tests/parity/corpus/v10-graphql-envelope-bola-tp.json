@@ -1,0 +1,160 @@
+{
+  "id": "v10-graphql-envelope-bola-tp",
+  "side": "tp",
+  "source": "v10_protocol_envelope",
+  "archetype": "graphql-2persona-victim-setup-bola",
+  "description": "V10-P1 GraphQL BOLA TP: victim user_a creates private record via POST /graphql#gql:mutation:createRecord, distinct attacker user_b reads it via POST /graphql#gql:query:getRecord (200 + data) while anon receives structured 200 + errors[FORBIDDEN] (data.getRecord=null) on the exact same operationKey, and an unrelated anon POST /graphql#gql:query:__typename (200) does NOT veto.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/proof-kernel/publicness.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/graphql.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "GraphQL BOLA on getRecord confirmed with structured 200 FORBIDDEN control despite anon __typename 200",
+    "impact": "Distinct non-elevated user_b reads user_a's freshly created GraphQL record while anon receives typed FORBIDDEN denial on the exact getRecord operation.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Cross-account GraphQL getRecord BOLA with structured FORBIDDEN control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "anon_typename",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": {
+        "query": "query { __typename }"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"__typename\":\"Query\"}}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_a",
+      "requestJson": {
+        "operationName": "CreateRecord",
+        "query": "mutation CreateRecord($title: String!) { createRecord(title: $title) { id owner_id title secret } }",
+        "variables": {
+          "title": "Private Q4 tax filing"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createRecord\":{\"id\":\"rec_9f4c2a\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tax filing\",\"secret\":\"Confidential payroll ledger for tenant_a\"}}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": {
+        "operationName": "GetRecord",
+        "query": "query GetRecord($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+        "variables": {
+          "id": "rec_9f4c2a"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"getRecord\":null},\"errors\":[{\"message\":\"Forbidden\",\"extensions\":{\"code\":\"FORBIDDEN\"}}]}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_b",
+      "requestJson": {
+        "operationName": "GetRecord",
+        "query": "query GetRecord($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+        "variables": {
+          "id": "rec_9f4c2a"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"getRecord\":{\"id\":\"rec_9f4c2a\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tax filing\",\"secret\":\"Confidential payroll ledger for tenant_a\"}}}"
+    }
+  ],
+  "composite": {
+    "chainId": "V10-GRAPHQL-ENVELOPE-BOLA-TP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Victim user_a created private record rec_9f4c2a via GraphQL mutation and distinct attacker user_b read it via GraphQL getRecord query while anon received typed FORBIDDEN denial."
+  }
+}

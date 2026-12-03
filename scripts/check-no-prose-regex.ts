@@ -128,7 +128,7 @@ export function runProseRegexCheck(dir: string): ProseRegexCheckReport {
   }
 }
 
-function main(): number {
+export function main(): number {
   const rawArgs = process.argv.slice(2)
   if (rawArgs.includes('-h') || rawArgs.includes('--help')) {
     console.log('usage: node scripts/check-no-prose-regex.ts [--dir <path>] [--json]')

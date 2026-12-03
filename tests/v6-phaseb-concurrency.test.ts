@@ -7,13 +7,9 @@
  *  - defaults (agentic 6, deterministic 1) and explicit `--worker-concurrency` overrides;
  *  - cell scheduling is unchanged by the worker flag;
  *  - cell meta records both values;
- *  - certify ingests both values and the corrected lead funnel (queued vs. investigated);
  *  - the det_lead funnel counts a verdict, not a queue event.
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { test } from 'node:test'
 
 import {
@@ -31,8 +27,6 @@ import {
   shouldIsolateDataDir,
   summarizeLeadFunnel,
 } from '../scripts/benchmark-realistic.ts'
-import { buildRunPlan, evaluateCertification, ingestFromDirs } from '../scripts/certify-phase1.ts'
-import type { RealismRun } from '../scripts/certify-phase1.ts'
 
 // ---------------------------------------------------------------------------------------------
 // Parsing and defaults
@@ -210,155 +204,3 @@ test('lead funnel: broad planner steps bound to a lead fact do not fake a verdic
   })
   assert.equal(funnel.investigated, 0)
 })
-
-// ---------------------------------------------------------------------------------------------
-// Certify ingestion + run-plan plumbing
-// ---------------------------------------------------------------------------------------------
-
-function writeCellFixture(root: string, overrides: {
-  confirmed?: number
-  workerConcurrency?: number
-  cellConcurrency?: number
-  leadFunnel?: Record<string, number>
-} = {}): string {
-  mkdirSync(root, { recursive: true })
-  const card = {
-    app: 'acme-saas',
-    seed: 1,
-    seedSet: 'dev',
-    mode: 'grey-box',
-    targets: 22,
-    confirmed: overrides.confirmed ?? 11,
-    recall: (overrides.confirmed ?? 11) / 22,
-    precision: 1,
-    strictPrecision: 1,
-    decoyFalsePositives: 0,
-    unmatchedFalsePositives: 0,
-    vulns: Array.from({ length: 22 }, (_, index) => ({
-      siteId: `acme-saas-site-${String(index).padStart(2, '0')}`,
-      vulnClass: 'bola',
-      outcome: index < (overrides.confirmed ?? 11) ? 'confirmed' : 'missed',
-    })),
-  }
-  writeFileSync(join(root, 'summary.json'), `${JSON.stringify([card], null, 2)}\n`)
-  writeFileSync(join(root, 'acme-saas-seed1-grey-box.meta.json'), `${JSON.stringify({
-    app: 'acme-saas',
-    seed: 1,
-    seedSet: 'dev',
-    mode: 'grey-box',
-    llm: 'agentic',
-    model: { mode: 'agentic' },
-    cellConcurrency: overrides.cellConcurrency ?? 1,
-    workerConcurrency: overrides.workerConcurrency ?? 6,
-    leadFunnel: overrides.leadFunnel ?? { emitted: 4, queued: 4, dispatched: 2, investigated: 0 },
-  }, null, 2)}\n`)
-  return root
-}
-
-function withFixture<T>(run: (root: string) => T, overrides: Parameters<typeof writeCellFixture>[1] = {}): T {
-  const dir = mkdtempSync(join(tmpdir(), 'kovo-phaseb-concurrency-'))
-  try {
-    return run(writeCellFixture(dir, overrides))
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-}
-
-test('certify: cell meta cellConcurrency and workerConcurrency are ingested separately', () => {
-  withFixture(root => {
-    const ingested = ingestFromDirs([root], {})
-    assert.equal(ingested.runs.length, 1)
-    const run = ingested.runs[0]!
-    assert.equal(run.cellConcurrency, 4)
-    assert.equal(run.workerConcurrency, 3)
-  }, { cellConcurrency: 4, workerConcurrency: 3 })
-})
-
-test('certify: lead funnel maps queued vs investigated and keeps consumed=investigated', () => {
-  withFixture(root => {
-    const run = ingestFromDirs([root], {}).runs[0]!
-    assert.equal(run.floor.floorLeadsEmitted, 4)
-    assert.equal(run.floor.floorLeadsQueued, 4)
-    assert.equal(run.floor.floorLeadsInvestigated, 0)
-    assert.equal(run.floor.floorLeadsConsumed, 0, 'four queued leads with no verdict is not consumption')
-  })
-  withFixture(root => {
-    const run = ingestFromDirs([root], {}).runs[0]!
-    assert.equal(run.floor.floorLeadsQueued, 4)
-    assert.equal(run.floor.floorLeadsInvestigated, 3)
-    assert.equal(run.floor.floorLeadsConsumed, 3)
-    assert.equal(run.floor.floorLeadsEmitted, 4)
-  }, { leadFunnel: { emitted: 4, queued: 4, dispatched: 4, investigated: 3 } })
-})
-
-test('certify: certificate reports worker concurrency and flags single-slot agentic runs', () => {
-  const certify = (workerConcurrency: number) => withFixture(root => {
-    const ingested = ingestFromDirs([root], {})
-    return evaluateCertification(ingested.runs, [], { mode: 'from-dir', apps: ['acme-saas'], notes: [] })
-  }, { workerConcurrency })
-
-  const healthy = certify(6)
-  assert.equal(healthy.concurrency.worker.dev, 6)
-  assert.deepEqual(healthy.concurrency.singleWorkerRuns, [])
-  const workerMetric = healthy.informational.find(metric => metric.id === 'agentic_worker_concurrency')
-  assert.equal(workerMetric?.status, 'MEETS')
-
-  const starved = certify(1)
-  assert.equal(starved.concurrency.worker.dev, 1)
-  assert.equal(starved.concurrency.singleWorkerRuns.length, 1)
-  assert.equal(
-    starved.informational.find(metric => metric.id === 'agentic_worker_concurrency')?.status,
-    'BELOW',
-  )
-})
-
-test('certify: run plan forwards --worker-concurrency to agentic cells only', () => {
-  const plan = buildRunPlan({
-    outDir: '/tmp/phaseb-plan',
-    apps: ['acme-saas'],
-    devSeed: 1,
-    heldoutSeeds: [1_000_043, 1_000_044, 1_000_045],
-    devRuns: 1,
-    floorHeldoutRuns: 1,
-    heldoutRuns: 1,
-    dataDir: '/tmp/data',
-    verifier: 'docker',
-    budgetUsd: 2,
-    maxDurationMs: 600_000,
-    reasonRuns: 0,
-    mode: 'grey-box',
-    workerConcurrency: 6,
-  })
-  const hasWorkerFlag = (id: string) => {
-    const cell = plan.find(entry => entry.id.startsWith(id))
-    assert.ok(cell, `missing plan cell ${id}`)
-    const index = cell.args.indexOf('--worker-concurrency')
-    return index >= 0 ? cell.args[index + 1] : null
-  }
-  assert.equal(hasWorkerFlag('floor-dev-'), null, 'floor cells stay deterministic/sequential')
-  assert.equal(hasWorkerFlag('floor-heldout-'), null)
-  assert.equal(hasWorkerFlag('unified-dev-'), '6')
-  assert.equal(hasWorkerFlag('unified-heldout-'), '6')
-
-  const defaults = buildRunPlan({
-    outDir: '/tmp/phaseb-plan-default',
-    apps: ['acme-saas'],
-    devSeed: 1,
-    heldoutSeeds: [1_000_043, 1_000_044, 1_000_045],
-    devRuns: 1,
-    floorHeldoutRuns: 1,
-    heldoutRuns: 1,
-    dataDir: '/tmp/data',
-    verifier: 'docker',
-    budgetUsd: 2,
-    maxDurationMs: 600_000,
-    reasonRuns: 0,
-    mode: 'grey-box',
-  })
-  const unified = defaults.find(entry => entry.id.startsWith('unified-dev-'))!
-  assert.equal(unified.args.includes('--worker-concurrency'), false, 'absent means harness default 6')
-})
-
-// Keep the type import used even if the fixture shape evolves.
-const _realismRun: RealismRun['workerConcurrency'] = 6
-void _realismRun

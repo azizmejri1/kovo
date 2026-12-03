@@ -100,14 +100,3 @@ export function observedAuthFromMatrix(matrix: Record<string, { '2xx': number; '
   if (personaOk && anon && anon['401'] + anon['403'] > 0) return 'authenticated'
   return undefined
 }
-
-/**
- * Prompt-facing surface path: binds a bare `/path` to its full origin (and auth scheme) when the
- * surface ref knows them; refs without an origin, or with non-path labels, render unchanged.
- */
-export function boundSurfacePath(ref: { origin?: string | null; path: string; authScheme?: string | null }): string {
-  const origin = canonicalOrigin(ref.origin)
-  if (!origin || !ref.path.startsWith('/')) return ref.path
-  const auth = normalizeAuthScheme(ref.authScheme)
-  return `${origin}${ref.path}${auth ? ` [auth=${auth}]` : ''}`
-}

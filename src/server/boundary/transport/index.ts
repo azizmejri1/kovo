@@ -1,6 +1,6 @@
 /**
  * Public surface of `boundary/transport` (Wave 2 W2-A): the request broker, its HTTP/WS wire
- * transport, request admission + approval judge, canary broker, brokered worker transport, and the
+ * transport, request admission + approval judge, canary broker, and the
  * Section 3.2 transport SPI / pipeline / protocol transports.
  *
  * The SPI's protocol `Transport` interface is exported as `ProtocolTransport` so it never collides
@@ -11,7 +11,6 @@ export * from './transport.ts'
 export * from './request-admission.ts'
 export * from './approval-judge.ts'
 export * from './canary-broker.ts'
-export * from './exec-brokered-transport.ts'
 export * from './pipeline.ts'
 export * from './wire-helpers.ts'
 export * from './transports/h1.ts'

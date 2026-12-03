@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Fast hill-climb loop. Runs the cheap, independent checks in parallel:
-#   - realistic dev smoke matrix (seed 42, 3 apps)
+#   - product deterministic floor: realistic dev matrix (seed 42, 3 apps), every cell is
+#     real `Execution --no-llm` via scripts/benchmark-realistic-matrix.ts ->
+#     scripts/benchmark-realistic.ts --no-llm (never the deleted procedural harness)
 #   - agentic smoke matrix (Execution, 90 s / $0.25 per cell) when Docker is reachable
 #   - typecheck
 #
@@ -65,7 +67,7 @@ wait
 status=0
 section() { printf '\n== %s ==\n' "$1"; }
 
-section "realistic ($MODE)"
+section "realistic Execution --no-llm ($MODE)"
 if [[ -f "$OUT/realistic.log" ]]; then
   grep -E '^\[matrix\]' "$OUT/realistic.log" || tail -2 "$OUT/realistic.log"
   [[ "$(cat "$OUT/realistic.rc" 2>/dev/null)" == "0" ]] || status=1

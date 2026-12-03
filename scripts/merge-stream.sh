@@ -723,6 +723,21 @@ refresh_tsc_seed() {
   return 0
 }
 
+# sync_priorities: refresh the AUTO:LIVE block of priorities.md right after BASE_REF moved
+# (scripts/sync-priorities.mjs, ~50ms, $0 LLM). Best-effort: never fails or slows the merge.
+# An overridden KOVO_GATE_STATE_DIR (tests/sandboxes) keeps the output beside that state dir
+# instead of the real ~/.config/kovo/priorities.md.
+sync_priorities() {
+  local script="${REPO_ROOT}/scripts/sync-priorities.mjs"
+  local -a out_args=()
+  [[ -f "$script" ]] && command -v node >/dev/null 2>&1 || return 0
+  if [[ -n "${KOVO_GATE_STATE_DIR:-}" && -z "${KOVO_STATE_DIR:-}" ]]; then
+    out_args=(--out "${STATE_DIR}/priorities.md")
+  fi
+  node "$script" --quiet --repo "$REPO_ROOT" "${out_args[@]}" </dev/null >/dev/null || true
+  return 0
+}
+
 merge_args_base() {
   MERGE_ARGS=(merge --no-edit)
   if (( NO_FF == 1 )); then
@@ -974,6 +989,9 @@ if (( TRAIN == 1 )); then
     rm -f "$LOCK_FILE"
     LOCK_CLEARED="true"
   fi
+  if (( DRY_RUN == 0 && ${#TRAIN_LANDINGS[@]} > 0 )); then
+    sync_priorities
+  fi
 
   not_landed=$(( ${#TRAIN_FAILED[@]} + ${#TRAIN_CONFLICT[@]} + ${#TRAIN_SKIP_KERNEL[@]} + ${#TRAIN_SKIP_MISSING[@]} ))
   if [[ -n "$TRAIN_ABORT_STATUS" ]]; then
@@ -1119,6 +1137,9 @@ if (( CLEAR_RED_LOCK == 1 )) && [[ -f "$LOCK_FILE" ]]; then
   rm -f "$LOCK_FILE"
   LOCK_CLEARED="true"
 fi
+
+# 8. Refresh the live status block of priorities.md (best-effort, never fails the merge).
+sync_priorities
 
 elapsed=$(( $(date +%s) - t0 ))
 emit_result "PASS" "true" "merged tree passed gate and fast-forwarded ${BASE_REF}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "$LOCK_CLEARED"

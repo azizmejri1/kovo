@@ -1,17 +1,12 @@
 /**
- * Track B Cut 1 — pure-fact World Graph + lightweight closed-loop planner (behavioral tests only).
+ * Track B Cut 1 — pure-fact World Graph (behavioral tests only).
  *
  * Covers: deterministic <= 4 KB serialization with exact truncation accounting on a 500-endpoint app,
- * per-principal auth-matrix prioritization and edge/fact caps, compact program-graph controller
- * summary, planner answer parsing, and the `$0` / `--no-llm` deterministic fallback plan.
+ * per-principal auth-matrix prioritization and edge/fact caps, and the compact program-graph
+ * controller summary.
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import {
-  buildDeterministicFallbackPlan,
-  decidePlannerAnswer,
-  plannerResponseSchema,
-} from '../src/server/llm-planner.ts'
 import {
   buildWorldGraphSnapshot,
   serializeWorldGraph,
@@ -164,39 +159,4 @@ test('compact program-graph controller summary keeps <= 12 routes with guards/si
   assert.deepEqual(snapshot.codeRoutes[0], { method: 'POST', path: `/api/v1/widgets/${word(12)}`, file: 'src/controllers/widgets-12.ts', guards: [], sinks: ['sql', 'fetch'] })
   assert.deepEqual(snapshot.codeRoutes[1]!.sinks, ['sql'])
   assert.deepEqual(snapshot.codeRoutes[1]!.guards, ['requireSession', 'ownsWidget'])
-})
-
-test('decidePlannerAnswer and plannerResponseSchema accept a minimal valid planner answer', () => {
-  const parsed = decidePlannerAnswer(JSON.stringify({ newSteps: [] }), 4)
-  assert.equal(parsed.parseError, null)
-  assert.equal(plannerResponseSchema.safeParse({ newSteps: [{ title: 't', hypothesis: 'h', origins: [ORIGIN_A] }] }).success, true)
-})
-
-test('$0 / --no-llm deterministic fallback plan synthesizes bounded proposals', () => {
-  const snapshot = buildWorldGraphSnapshot({
-    runId: 'run-floor', approvedOrigins: [ORIGIN_A, ORIGIN_B],
-    endpoints: [{ origin: ORIGIN_A, method: 'GET', pathTemplate: '/api/v1/catalog' }],
-    exchanges: [
-      exchange('/api/v1/orders/4', 'alice', 200), exchange('/api/v1/orders/4', null, 401),
-      exchange('/api/v1/payouts/2', 'alice', 200, 'PATCH'), exchange('/api/v1/payouts/2', 'bob', 403, 'PATCH'),
-      exchange('/api/v1/catalog', 'alice', 200), exchange('/api/v1/catalog', null, 200),
-    ],
-    facts: [
-      { id: 'lead-1', origin: ORIGIN_A, kind: 'note', summary: 'Deterministic lead on export route.', data: { subkind: 'det_lead', route: '/api/v1/exports/9' } },
-      { id: 'note-1', origin: ORIGIN_A, kind: 'note', summary: 'Plain observation without a route.' },
-    ],
-    apiDependencies: [{ id: 'dep-x', resourceKey: 'payout_id', producerOrigin: ORIGIN_A, producerMethod: 'POST', producerPath: '/api/v1/payouts', consumerOrigin: ORIGIN_B, consumerMethod: 'GET', consumerPath: '/v2/ledger/{id}' }],
-  })
-  const steps = buildDeterministicFallbackPlan({ snapshot, approvedOrigins: [ORIGIN_A, ORIGIN_B], remainingStepCap: 10 })
-  assert.ok(steps.some(s => s.category === 'broken-access-control' && s.hypothesis.includes('/api/v1/payouts/:id') && s.priority === 88))
-  assert.ok(steps.some(s => s.dependsOnFactIds.includes('lead-1') && s.hypothesis.includes('/api/v1/exports/:id')))
-  assert.ok(steps.some(s => s.skills.includes('cross-host-chaining') && s.origins[0] === ORIGIN_B))
-  assert.ok(!steps.some(s => s.title.includes('/api/v1/catalog')), 'symmetric groups produce no proposals')
-  assert.ok(!steps.some(s => s.dependsOnFactIds.includes('note-1')), 'route-less non-lead facts produce no proposals')
-
-  assert.equal(buildDeterministicFallbackPlan({ snapshot, approvedOrigins: [ORIGIN_A, ORIGIN_B], remainingStepCap: 2 }).length, 2)
-  assert.equal(buildDeterministicFallbackPlan({ snapshot, approvedOrigins: [ORIGIN_A], remainingStepCap: 10, maxNewSteps: 3 }).length, 3)
-  assert.deepEqual(buildDeterministicFallbackPlan({ snapshot, approvedOrigins: [ORIGIN_A, ORIGIN_B], remainingStepCap: 0 }), [])
-  const onlyA = buildDeterministicFallbackPlan({ snapshot, approvedOrigins: [ORIGIN_A], remainingStepCap: 10 })
-  assert.ok(onlyA.every(s => s.origins.every(o => o === ORIGIN_A)), 'proposals stay inside approved origins')
 })

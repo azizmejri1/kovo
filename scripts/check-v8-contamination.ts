@@ -222,8 +222,9 @@ export const LEGACY_ENGINE_SCAN_DIRS = ['src/server'] as const
 
 /**
  * Kill-v8 Stage 2 deleted the legacy v8 planner/scheduler/worker-loop engine and its
- * `KOVO_V9_ENGINE=0` rollback switch; pure v9 Option 7 owns every live run and `--no-llm`
- * keeps the deterministic floor. These identifiers must never reappear in `src/server/**`
+ * `KOVO_V9_ENGINE=0` rollback switch; KILL-DEAD-ENGINE Tier A deleted the host-side v5–v8 worker
+ * session loop and the decoupled Exploiter / PTC / proof-writer pipeline. Pure v9 Option 7 owns
+ * every live run and `--no-llm` keeps the deterministic floor. These identifiers must never reappear in `src/server/**`
  * (zero allowlist, comments included) so the dual path cannot silently come back.
  */
 export const LEGACY_V8_ENGINE_RULES: readonly ContaminationRule[] = [
@@ -256,6 +257,18 @@ export const LEGACY_V8_ENGINE_RULES: readonly ContaminationRule[] = [
     category: 'legacy_v8_engine',
     pattern: /\bPhaseBConcurrencyController\b/g,
     description: 'deleted v8 Phase-B AIMD concurrency controller',
+  },
+  {
+    id: 'legacy-engine-host-worker-loop',
+    category: 'legacy_v8_engine',
+    pattern: /\b(?:runAgentSession|buildWorkerTools|SpecSubmissionTracker|ProviderStallWaitTracker|buildBrokeredTransportHandlers)\b/g,
+    description: 'deleted v5–v8 host-side worker session loop / worker tool surface (KILL-DEAD-ENGINE Tier A)',
+  },
+  {
+    id: 'legacy-engine-exploiter-pipeline',
+    category: 'legacy_v8_engine',
+    pattern: /\b(?:createConsolidatedExploiterHandlers|buildConsolidatedExploiterToolset|buildPtcExploiterToolset|runProofWriterSpecialist|PtcRpcServer)\b/g,
+    description: 'deleted decoupled Exploiter / PTC RPC / proof-writer pipeline (KILL-DEAD-ENGINE Tier A)',
   },
 ] as const
 

@@ -953,7 +953,7 @@ function parseArgs(argv: string[]): FunctionGrowthOptions & { json: boolean; sug
   return opts
 }
 
-function main(): void {
+export function main(): void {
   const opts = parseArgs(process.argv.slice(2))
   if (opts.suggest) {
     const suggest = buildHeadroomSuggestions({

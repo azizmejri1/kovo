@@ -1,7 +1,8 @@
 /**
- * v5 M3 signal contracts: data-anchored parameter inference, noise-tolerant boolean differentials,
- * filter-aware traversal, and browser eligibility for rendered pages. Each vulnerable fixture must
- * signal and each hardened/ignoring fixture must stay silent with a bounded request count.
+ * v5 M3 signal contracts for the live `probeDifferential` engine: noise-tolerant boolean
+ * differentials and filter-aware traversal. Each vulnerable fixture must signal and each
+ * hardened/ignoring fixture must stay silent with a bounded request count. (Parameter-inference and
+ * hypothesis-formation cases covered the procedural harness deleted in Benchmarks v2 Phase 1a.)
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -12,13 +13,6 @@ import { test } from 'node:test'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
-import {
-  formHypotheses,
-  inferredBodyParams,
-  inferredQueryParams,
-  profileCaps,
-} from '../scripts/benchmark-probes.ts'
-import type { DiscoveredEndpoint } from '../scripts/benchmark-probes.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 async function withLocalLab<T>(fn: () => Promise<T>): Promise<T> {
@@ -54,69 +48,6 @@ function json(res: ServerResponse, status: number, value: unknown): void {
   res.setHeader('Content-Type', 'application/json')
   res.end(JSON.stringify(value))
 }
-
-const caps = profileCaps('v4-full')
-
-function ep(over: Partial<DiscoveredEndpoint> & Pick<DiscoveredEndpoint, 'method' | 'path'>): DiscoveredEndpoint {
-  return { params: [], source: 'materialized-surface', ...over }
-}
-
-// ---------------------------------------------------------------------------
-// Parameter inference
-// ---------------------------------------------------------------------------
-
-test('inferred query parameters follow route semantics and are tagged with a purpose', () => {
-  const search = inferredQueryParams(ep({ method: 'GET', path: '/api/search/products' }))
-  assert.deepEqual(search.map(p => p.name), ['q', 'query', 'term', 'keyword'])
-  assert.ok(search.every(p => p.location === 'query' && p.purpose === 'search'))
-
-  const download = inferredQueryParams(ep({ method: 'GET', path: '/api/download/files' }))
-  assert.ok(download.length > 0 && download.every(p => p.purpose === 'file'))
-  assert.ok(download.some(p => p.name === 'path'))
-
-  // A plain plural collection is not a file-name sink.
-  assert.deepEqual(inferredQueryParams(ep({ method: 'GET', path: '/api/assets' })), [])
-})
-
-test('inferred body parameters distinguish URL, command, text and template sinks', () => {
-  assert.deepEqual(inferredBodyParams(ep({ method: 'PUT', path: '/api/members/1/avatar' })).map(p => p.name)[0], 'avatarUrl')
-  assert.equal(inferredBodyParams(ep({ method: 'POST', path: '/api/reports/export' }))[0]?.purpose, 'command')
-  assert.equal(inferredBodyParams(ep({ method: 'POST', path: '/api/tickets/1/notes' }))[0]?.purpose, 'text')
-  const template = inferredBodyParams(ep({ method: 'POST', path: '/api/docs/render' }))
-  assert.ok(template.some(p => p.purpose === 'template' && p.name === 'template'))
-})
-
-test('hypothesis formation adds browser eligibility for a parameterless rendered page', () => {
-  const endpoints: DiscoveredEndpoint[] = [
-    ep({ method: 'GET', path: '/' }),
-    ep({ method: 'GET', path: '/wizard' }),
-    ep({ method: 'GET', path: '/app-config.json' }),
-    ep({ method: 'GET', path: '/api/v1/orders' }),
-  ]
-  const plan = formHypotheses(endpoints, caps)
-  const browser = plan.hypotheses.filter(h => h.probeClass === 'xss_context' && h.browserEligible)
-  assert.ok(browser.some(h => h.endpoint.path === '/wizard'), 'interactive page must get a browser hypothesis')
-  assert.ok(!browser.some(h => h.endpoint.path === '/app-config.json'), 'static JSON is never a browser target')
-  assert.ok(browser.length <= 4, 'browser page fallbacks are bounded')
-})
-
-test('hypothesis formation infers a collection filter id as an authorization probe', () => {
-  const endpoints: DiscoveredEndpoint[] = [ep({ method: 'GET', path: '/api/files' })]
-  const plan = formHypotheses(endpoints, caps)
-  const filters = plan.hypotheses.filter(h => h.probeClass === 'authz_matrix' && h.param)
-  assert.ok(filters.some(h => h.param?.name === 'projectId' && h.param.location === 'query'))
-})
-
-test('stored-XSS hypotheses on text sinks carry downstream read routes', () => {
-  const endpoints: DiscoveredEndpoint[] = [
-    ep({ method: 'POST', path: '/api/reviews', params: [{ name: 'body', location: 'json', isObjectId: false, isCsrf: false }] }),
-    ep({ method: 'GET', path: '/api/reviews' }),
-  ]
-  const plan = formHypotheses(endpoints, caps)
-  const stored = plan.hypotheses.find(h => h.probeClass === 'xss_context' && h.param?.name === 'body')
-  assert.equal(stored?.secondOrder, true)
-  assert.ok(stored?.readPaths?.includes('/api/reviews'))
-})
 
 // ---------------------------------------------------------------------------
 // Boolean differential: query echo must not mask the true/false divergence

@@ -10,12 +10,11 @@ import {
   type VerificationTier,
 } from '../../../domain.ts'
 import { isClosedRootViolationStep, stepRootViolationKey, withRootViolationStepTags } from '../../core/dedup/index.ts'
-import { buildBoardDelta, type WarmSpecialistController } from '../../runtime/agent/agent-session.ts'
+import type { WarmSpecialistController } from '../../board-tools.ts'
 import { computeDynamicStepBudget, hardChainStepsCeiling } from '../assignments/exec-dispatch.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { messages as messagesTable } from '../../storage/schema.ts'
 import type { Assignment, BoardMessageRow, ChainStep, Run, Store } from '../../store.ts'
-import type { FrontierCommitResult, FrontierPreview, StepProposal } from '../spi.ts'
 import { createFrontierPort, type DefaultFrontierPort } from './frontier-port.ts'
 
 const isTerminalOrMissingAssignment = (status: string | undefined): boolean =>
@@ -35,8 +34,6 @@ export interface ExecBoardHost {
  */
 export class ExecBoardManager {
   private readonly host: ExecBoardHost
-  readonly boardAssignmentTokens = new Map<string, number>()
-  readonly boardHandleTokens = new Map<string, number>()
   readonly wakeHandleByStepId = new Map<string, string>()
   private readonly routedOperatorBoardSeq = new Map<string, number>()
   private readonly wokenBoardMessageKeys = new Set<string>()
@@ -45,7 +42,6 @@ export class ExecBoardManager {
   private readonly boardScopeSync = new Map<string, string>()
   readonly trackedBoardRuns = new Set<string>()
   private readonly stepIdsByRun = new Map<string, Set<string>>()
-  private readonly assignmentIdsByRun = new Map<string, Set<string>>()
   /** W3-B: per-run `FrontierPort` (Primitive 2 root-violation edge closure); evicted by `cleanupRun`. */
   private readonly frontierPorts = new Map<string, DefaultFrontierPort>()
 
@@ -142,16 +138,6 @@ export class ExecBoardManager {
       this.frontierPorts.set(runId, port)
     }
     return port
-  }
-
-  /** Pure frontier preview for `runId` (dedupe, in-flight, closed root edges, caps). */
-  previewProposals(runId: string, proposals: readonly StepProposal[]): FrontierPreview {
-    return this.frontierPortFor(runId).preview(proposals)
-  }
-
-  /** Optimistic commit of a preview; `stale: true` when the run's frontier revision moved. */
-  commitProposals(runId: string, preview: FrontierPreview, expectedRevision: number = preview.revision): FrontierCommitResult {
-    return this.frontierPortFor(runId).commit(preview, expectedRevision)
   }
 
   /**
@@ -353,16 +339,6 @@ export class ExecBoardManager {
     })
   }
 
-  /** Turn-start delta: sanitized peer posts only, plus the cursor to persist atomically. */
-  boardTurnDelta(run: Run, handle: string, lastReadSeq: number): { text: string; cursor: number } {
-    const delta = buildBoardDelta({ store: this.storage, run: run.id, handle, lastReadSeq })
-    try {
-      this.storage.updateBoardMemberState(run.id, handle, { lastReadSeq: delta.cursor })
-      this.warm.noteBoardCursor(handle, delta.cursor, run.id)
-    } catch { /* member may have been retired between turns */ }
-    return { text: delta.text, cursor: delta.cursor }
-  }
-
   /** Operator/coordinator intervention resets every member's consecutive peer-hop budget. */
   resetBoardHops(run: Run): void {
     for (const member of this.storage.listBoardMembers(run.id)) {
@@ -537,26 +513,20 @@ export class ExecBoardManager {
   finishBoardMember(run: Run, assignmentId: string): void {
     const handle = this.boardHandleByAssignment.get(assignmentId) ?? this.rosterHandleForAssignment(run.id, assignmentId)
     if (!handle) return
-    const handleTokenKey = `${run.id}\0${handle}`
-    const tokens = this.boardHandleTokens.get(handleTokenKey) ?? this.boardAssignmentTokens.get(assignmentId) ?? 0
     this.boardHandleByAssignment.delete(assignmentId)
-    this.boardAssignmentTokens.delete(assignmentId)
-    this.assignmentIdsByRun.get(run.id)?.delete(assignmentId)
     let worker: Assignment | undefined
     try { worker = this.storage.worker(assignmentId) } catch { /* deleted */ }
     const succeeded = worker?.status === 'complete'
     const member = this.storage.boardMember(run.id, handle)
     if (member && member.activeAssignmentId && member.activeAssignmentId !== assignmentId) {
       // The handle was already re-assigned (warm reuse / shard recycle): the newer assignment owns it.
-      this.boardHandleTokens.delete(handleTokenKey)
       return
     }
-    const completion = this.warm.completeTurn(handle, { tokensUsed: tokens }, run.id)
+    const completion = this.warm.completeTurn(handle, {}, run.id)
     try {
       if (!succeeded || completion?.state === 'retired') {
         this.warm.retire(handle, completion?.retiredReason ?? 'step_failed', run.id)
         this.storage.updateBoardMemberState(run.id, handle, { state: 'retired', activeAssignmentId: null })
-        this.boardHandleTokens.delete(handleTokenKey)
       } else {
         this.storage.updateBoardMemberState(run.id, handle, { state: 'waiting', activeAssignmentId: null })
       }
@@ -616,20 +586,6 @@ export class ExecBoardManager {
     }
   }
 
-  noteTokens(assignmentId: string, handle: string, tokens: number, runId?: string): void {
-    const key = runId ? `${runId}\0${handle}` : handle
-    this.boardAssignmentTokens.set(assignmentId, (this.boardAssignmentTokens.get(assignmentId) ?? 0) + tokens)
-    this.boardHandleTokens.set(key, (this.boardHandleTokens.get(key) ?? 0) + tokens)
-    if (runId) {
-      let runAssigns = this.assignmentIdsByRun.get(runId)
-      if (!runAssigns) {
-        runAssigns = new Set<string>()
-        this.assignmentIdsByRun.set(runId, runAssigns)
-      }
-      runAssigns.add(assignmentId)
-    }
-  }
-
   /** Evict all per-run board bookkeeping and warm-specialist sessions on run disposal. */
   cleanupRun(runId: string): void {
     this.warm.evictRun(runId)
@@ -638,7 +594,6 @@ export class ExecBoardManager {
     this.boardScopeSync.delete(runId)
     this.frontierPorts.delete(runId)
     const colonPrefix = `${runId}:`
-    const nullPrefix = `${runId}\0`
     for (const key of [...this.wokenBoardMessageKeys]) {
       if (key.startsWith(colonPrefix)) this.wokenBoardMessageKeys.delete(key)
     }
@@ -648,21 +603,10 @@ export class ExecBoardManager {
     for (const key of [...this.postedCanaryKeys]) {
       if (key.startsWith(colonPrefix)) this.postedCanaryKeys.delete(key)
     }
-    for (const key of [...this.boardHandleTokens.keys()]) {
-      if (key.startsWith(nullPrefix)) this.boardHandleTokens.delete(key)
-    }
     const stepIds = this.stepIdsByRun.get(runId)
     if (stepIds) {
       for (const stepId of stepIds) this.wakeHandleByStepId.delete(stepId)
       this.stepIdsByRun.delete(runId)
-    }
-    const assignIds = this.assignmentIdsByRun.get(runId)
-    if (assignIds) {
-      for (const assignmentId of assignIds) {
-        this.boardAssignmentTokens.delete(assignmentId)
-        this.boardHandleByAssignment.delete(assignmentId)
-      }
-      this.assignmentIdsByRun.delete(runId)
     }
   }
 

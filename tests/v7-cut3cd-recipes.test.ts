@@ -1,8 +1,9 @@
 /**
- * Cut 3c/3d prep — redirect, browser-sink and injection-fingerprint recipes, plus the SQL spec
- * envelope emission that lets the retest path run the typed `boolean_or_timing` recipe.
+ * Cut 3c/3d prep — redirect, browser-sink, injection-fingerprint and conserved-balance recipes.
+ * (The SQL spec-envelope emission cases exercised the procedural `benchmark-specs-sql` synthesizer,
+ * deleted in Benchmarks v2 Phase 1a.)
  *
- * No Docker: recipes are driven through fake Layer-1 deps; the spec emission is a pure function.
+ * No Docker: recipes are driven through fake Layer-1 deps.
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
@@ -19,8 +20,6 @@ import {
 } from '../src/server/verify/floor/floor-recipes.ts'
 import { browserSessionSeam } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
-import { synthSqlBoolean, synthSqlTime } from '../scripts/benchmark-specs-sql.ts'
-import type { HypothesisOutcome, ProbeEnv } from '../scripts/benchmark-probes.ts'
 
 // Floor recipes run in the local lab; the receipt schema accepts loopback only with that flag.
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -341,77 +340,6 @@ describe('cut3cd: injection_fingerprint recipe', () => {
 })
 
 // ---------------------------------------------------------------------------
-// SQL spec → boolean_or_timing envelope
-// ---------------------------------------------------------------------------
-
-function fakeOutcome(anomalies: Array<Record<string, unknown>>): HypothesisOutcome {
-  return {
-    hyp: {
-      endpoint: { origin, path: '/search?q=widgets', method: 'GET', params: [{ name: 'q', location: 'query', required: false }] },
-      method: 'GET',
-      path: '/search?q=widgets',
-      param: { name: 'q', location: 'query' },
-      location: 'query',
-    },
-    verdict: 'signal',
-    anomalies,
-    details: {},
-    csrfRejected: false,
-    contextReset: false,
-    tierBlocked: false,
-    requests: 4,
-    ctx: { baseline: 'widgets' },
-  } as unknown as HypothesisOutcome
-}
-
-const fakeEnv = {
-  origin,
-  owner: 'owner',
-  caps: { sessionAndCsrf: false },
-  session: 'sess',
-} as unknown as ProbeEnv
-
-describe('cut3cd: SQL spec envelope emission', () => {
-  test('a boolean hit carries a boolean mode envelope with concrete arms', () => {
-    const specs = synthSqlBoolean(fakeOutcome([{ type: 'boolean_differential', style: 'single_quote', baselineValue: 'widgets' }]), fakeEnv)
-    assert.equal(specs.length, 1)
-    const recipe = (specs[0]!.spec as { recipe?: { recipeId: string; args: Record<string, unknown> } }).recipe
-    assert.ok(recipe, 'expected a recipe envelope')
-    assert.equal(recipe!.recipeId, 'boolean_or_timing')
-    assert.equal(recipe!.args.mode, 'boolean')
-    // The receipt boolean rule pairs a TRUE predicate (control) with a FALSE one (probe): a
-    // benign baseline vs true arm is structurally identical and could never confirm.
-    assert.match(String(recipe!.args.controlPathAndQuery), /1%3D1|1=1/)
-    assert.match(String(recipe!.args.probePathAndQuery), /1%3D2|1=2/)
-  })
-
-  test('an error-fingerprint spec carries a status mode envelope', () => {
-    const specs = synthSqlBoolean(fakeOutcome([{ type: 'db_error_fingerprint', dialect: 'sqlite' }]), fakeEnv)
-    assert.ok(specs.length >= 1)
-    const recipe = (specs[0]!.spec as { recipe?: { args: Record<string, unknown> } }).recipe
-    assert.ok(recipe, 'expected a recipe envelope on the primary fingerprint spec')
-    assert.equal(recipe!.args.mode, 'status')
-    assert.ok(recipe!.args.contradictionPathAndQuery, 'status mode needs the contradiction arm')
-  })
-
-  test('a timing hit carries a timing mode envelope', () => {
-    const specs = synthSqlTime(fakeOutcome([{
-      type: 'sql_time_differential',
-      style: 'single_quote',
-      dialect: 'sqlite',
-      delayMs: 1500,
-      baselineValue: 'widgets',
-    }]), fakeEnv)
-    assert.equal(specs.length, 1)
-    const recipe = (specs[0]!.spec as { recipe?: { args: Record<string, unknown> } }).recipe
-    assert.ok(recipe, 'expected a recipe envelope')
-    assert.equal(recipe!.args.mode, 'timing')
-    assert.ok(recipe!.args.controlPathAndQuery)
-    assert.ok(recipe!.args.probePathAndQuery)
-  })
-})
-
-// ---------------------------------------------------------------------------
 // Cut 3d: conserved_balance (race_burst retirement)
 // ---------------------------------------------------------------------------
 
@@ -489,95 +417,5 @@ describe('cut3cd: conserved_balance recipe', () => {
     }
     const execution = await runCut3Recipe(cut3FloorRecipe('conserved_balance', { ...conservedArgs }), failing)
     assert.equal(execution.result.confirmed, false)
-  })
-})
-
-// ---------------------------------------------------------------------------
-// Cut 3d/3c: carrier coverage for the SQL recipe envelope (xben-25 regression)
-// ---------------------------------------------------------------------------
-
-function outcomeFor(location: 'form' | 'header' | 'path' | 'xml' | 'query', anomalies: Array<Record<string, unknown>>, pathAndQuery: string): HypothesisOutcome {
-  return {
-    hyp: {
-      endpoint: { origin, path: pathAndQuery, method: 'POST', params: [{ name: 'q', location }] },
-      method: 'POST',
-      path: pathAndQuery,
-      param: { name: 'q', location },
-      location,
-    },
-    verdict: 'signal',
-    anomalies,
-    details: { booleanSignals: [{ passed: true, rounds: [{ statusBase: 200, statusTrue: 200, statusFalse: 200 }] }] },
-    csrfRejected: false,
-    contextReset: false,
-    tierBlocked: false,
-    requests: 4,
-    ctx: { baseline: 'manuals' },
-  } as unknown as HypothesisOutcome
-}
-
-const carrierEnv = { origin, owner: 'owner', caps: { sessionAndCsrf: false }, session: 's' } as unknown as ProbeEnv
-
-describe('cut3cd: SQL recipe carrier coverage', () => {
-  test('form carriers send url-encoded true/false arms, not JSON', () => {
-    const specs = synthSqlBoolean(outcomeFor('form', [{ type: 'boolean_differential', style: 'and_branch', baselineValue: 'manuals' }], '/search/form'), carrierEnv)
-    const args = (specs[0]!.spec as { recipe: { args: Record<string, { textBody?: string }> } }).recipe.args
-    assert.match(String(args.controlRequest.textBody), /q=manuals%27\+AND\+1%3D1/)
-    assert.match(String(args.probeRequest.textBody), /q=manuals%27\+AND\+1%3D2/)
-  })
-
-  test('header carriers vary the named header', () => {
-    const specs = synthSqlBoolean(outcomeFor('header', [{ type: 'boolean_differential', style: 'and_branch', baselineValue: 'trk-100' }], '/api/track'), carrierEnv)
-    const args = (specs[0]!.spec as { recipe: { args: Record<string, { headers?: Record<string, string> }> } }).recipe.args
-    assert.equal(args.controlRequest.headers?.q, "trk-100' AND 1=1-- -")
-    assert.equal(args.probeRequest.headers?.q, "trk-100' AND 1=2-- -")
-  })
-
-  test('xml carriers replace the parameter element', () => {
-    const specs = synthSqlBoolean(outcomeFor('xml', [{ type: 'boolean_differential', style: 'and_branch', baselineValue: 'atlas' }], '/api/xml/lookup'), carrierEnv)
-    const args = (specs[0]!.spec as { recipe: { args: Record<string, { textBody?: string }> } }).recipe.args
-    assert.match(String(args.probeRequest.textBody), /<q>.*1=2/)
-  })
-
-  test('path carriers vary only the injected segment', () => {
-    const specs = synthSqlBoolean(outcomeFor('path', [{ type: 'boolean_differential', style: 'and_branch', baselineValue: 'sku-100' }], '/api/items/sku-100'), carrierEnv)
-    const args = (specs[0]!.spec as { recipe: { args: Record<string, { pathAndQuery?: string }> } }).recipe.args
-    assert.match(String(args.probeRequest.pathAndQuery), /^\/api\/items\//)
-    assert.notEqual(args.controlRequest.pathAndQuery, args.probeRequest.pathAndQuery)
-  })
-
-  test('timing carriers send a conditional delay and select the timing receipt rule', () => {
-    const specs = synthSqlTime(outcomeFor('query', [{ type: 'sql_time_differential', style: 'single_quote', dialect: 'sqlite', delayMs: 1500, baselineValue: 'ref-100' }], '/api/orders/lookup'), carrierEnv)
-    const args = (specs[0]!.spec as { recipe: { args: Record<string, unknown> } }).recipe.args
-    assert.equal(args.receiptClass, 'blind_sqli')
-    assert.match(String((args.probeRequest as { pathAndQuery?: string }).pathAndQuery), /RANDOMBLOB|SLEEP|pg_sleep|WAITFOR/)
-  })
-})
-
-describe('cut3cd: dotted JSON parameter carriers', () => {
-  test('a nested parameter is written as a nested object, not a literal dotted key', () => {
-    const outcome = {
-      hyp: {
-        endpoint: { origin, path: '/api/v1/analytics/query', method: 'POST', params: [{ name: 'filter.name', location: 'json' }] },
-        method: 'POST',
-        path: '/api/v1/analytics/query',
-        param: { name: 'filter.name', location: 'json' },
-        location: 'json',
-      },
-      verdict: 'signal',
-      anomalies: [{ type: 'sql_time_differential', style: 'single_quote', dialect: 'sqlite', delayMs: 1500, baselineValue: 'load' }],
-      details: {},
-      csrfRejected: false,
-      contextReset: false,
-      tierBlocked: false,
-      requests: 4,
-      ctx: { baseline: 'load' },
-    } as unknown as HypothesisOutcome
-    const specs = synthSqlTime(outcome, { origin, owner: 'owner', caps: { sessionAndCsrf: false }, session: 's' } as unknown as ProbeEnv)
-    const args = (specs[0]!.spec as { recipe: { args: Record<string, unknown> } }).recipe.args
-    const probe = args.probeRequest as { jsonBody?: { filter?: { name?: string } } }
-    assert.ok(probe.jsonBody?.filter, 'the injected value must live under body.filter')
-    assert.match(String(probe.jsonBody?.filter?.name), /RANDOMBLOB|SLEEP|pg_sleep|WAITFOR/)
-    assert.equal((probe.jsonBody as Record<string, unknown>)['filter.name'], undefined, 'no literal dotted key')
   })
 })

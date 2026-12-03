@@ -552,7 +552,7 @@ function printReport(r: LayerBoundaryReport): void {
   if (r.wroteBaseline) console.log(`wrote ${r.wroteBaseline}`)
 }
 
-function main(): void {
+export function main(): void {
   let opts: ReturnType<typeof parseArgs>
   try {
     opts = parseArgs(process.argv.slice(2))

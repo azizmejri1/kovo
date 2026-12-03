@@ -1,6 +1,6 @@
 /**
- * v5.1 agentic-prompts stream: assignment evidence brief, prompt contract injection,
- * batched micro-task guidance, skill slimming, and turn/wall budgets.
+ * v5.1 agentic-prompts stream (live subset): assignment evidence brief, det_lead derivation,
+ * and single-step turn/wall budgets.
  *
  * All fixtures are generic/synthetic: no benchmark/app/route/seed literals.
  */
@@ -12,21 +12,7 @@ import {
   buildAssignmentBriefPacket,
   measureAssignmentBriefBytes,
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
-import {
-  AGENTIC_CONTRACT_LINES,
-  AGENTIC_DET_LEAD_LIMIT,
-  AGENTIC_MAX_MAX_TURNS,
-  AGENTIC_MIN_MAX_TURNS,
-  AGENTIC_UPGRADE_MAX_TURNS,
-  SPECIALIST_PROFILES,
-  buildAgenticPromptContext,
-  chainPlannerPrompt,
-  confirmedRefsFromParentFacts,
-  detLeadsFromParentFacts,
-  resolveAgenticTurnBudget,
-  settlementNudgeTurnFor,
-  workerInvestigationPrompt,
-} from '../src/server/runtime/agent/agent-session.ts'
+import { detLeadsFromParentFacts } from '../src/server/runtime/agent/agent-session.ts'
 import {
   SINGLE_STEP_ASSIGNMENT_MAX_TURNS,
   SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
@@ -194,7 +180,7 @@ test('brief: a custom cap is honored deterministically', () => {
 })
 
 // ============================================================================
-// 2. Prompt contract injection
+// 2. det_lead derivation
 // ============================================================================
 
 const detLeadFacts = [
@@ -215,150 +201,6 @@ const detLeadFacts = [
   },
 ]
 
-test('specialist prompt: contract, read-only confirmed block, hard-surface block, and top-K det_lead summary', () => {
-  const prompt = workerInvestigationPrompt({
-    goal: 'defensive authorization review',
-    step: {
-      id: 'step-1',
-      title: 'Cross-tenant read check',
-      hypothesis: 'A lower-privileged persona can read another tenant record',
-      category: 'broken-access-control',
-      skills: ['bola-idor-race'],
-      specialistProfile: 'bola-bfla-specialist',
-    },
-    origins: [origin],
-    capabilityTier: 2,
-    maxTurns: 9,
-    parentFacts: detLeadFacts,
-    alreadyConfirmed: [{ method: 'GET', path: '/api/invoices/:id', param: 'id', cwe: 'CWE-639' }],
-    unconfirmedHardSurface: [{ method: 'POST', path: '/api/refund', category: 'business-logic', reason: 'workflow step skip' }],
-    assignmentBrief: '{"mission":"det_lead_upgrade"}',
-  })
-  const parsed = parse<{
-    settlementNudgeAtTurn: number
-    availableSkills: string[]
-    agenticContext: {
-      contract: string[]
-      alreadyConfirmedReadOnly?: { label: string; items: Array<{ path: string }> }
-      unconfirmedHardSurface?: { label: string; items: Array<{ path: string }> }
-      detLeadSummary?: { label: string; items: Array<{ probeClass: string; endpoint?: string }> }
-      microTaskGuidance: Record<string, string>
-      evidenceBrief?: string
-    }
-  }>(prompt)
-
-  assert.deepEqual(parsed.agenticContext.contract, [...AGENTIC_CONTRACT_LINES])
-  assert.equal(parsed.agenticContext.alreadyConfirmedReadOnly?.label, 'Already Confirmed (do not duplicate; MAY chain/escalate)')
-  assert.equal(parsed.agenticContext.alreadyConfirmedReadOnly?.items[0]?.path, '/api/invoices/:id')
-  assert.equal(parsed.agenticContext.unconfirmedHardSurface?.label, 'Unconfirmed Hard Surface')
-  assert.equal(parsed.agenticContext.unconfirmedHardSurface?.items[0]?.path, '/api/refund')
-  assert.ok(parsed.agenticContext.detLeadSummary)
-  assert.ok((parsed.agenticContext.detLeadSummary?.items.length ?? 0) <= AGENTIC_DET_LEAD_LIMIT)
-  assert.equal(parsed.agenticContext.detLeadSummary?.items[0]?.probeClass, 'authz_matrix', 'highest-signal lead first')
-  assert.equal(parsed.agenticContext.detLeadSummary?.items[0]?.endpoint, '/api/high')
-  assert.equal(parsed.agenticContext.evidenceBrief, '{"mission":"det_lead_upgrade"}')
-  assert.equal(parsed.settlementNudgeAtTurn, 7)
-
-  const guidance = parsed.agenticContext.microTaskGuidance
-  assert.match(guidance.batching ?? '', /request_http_batch/)
-  assert.match(guidance.batching ?? '', /4-8/)
-  assert.match(guidance.parallelReadOnly ?? '', /parallel|together/)
-  assert.match(guidance.assignmentTarget ?? '', /1-3 linked routes/)
-  assert.match(guidance.turnBudget ?? '', /^9 turns \(settlement starts at turn 7\)/)
-  assert.match(guidance.settlement ?? '', /N-2/)
-})
-
-test('planner prompt: contract and read-only blocks are injected when data exists', () => {
-  const prompt = chainPlannerPrompt({
-    goal: 'defensive review',
-    roundNo: 2,
-    capabilityTier: 2,
-    approvedOrigins: [origin],
-    activeFacts: [],
-    coldDigests: [],
-    chainSteps: [],
-    alreadyConfirmed: [{ method: 'GET', path: '/api/confirmed', param: 'id', cwe: 'CWE-639' }],
-    uncoveredEndpoints: [
-      { id: 'e-low', origin, method: 'GET', pathTemplate: '/api/low-risk', riskScore: 10, coveragePct: 100, testedClasses: ['sqli_boolean'] },
-      { id: 'e-high', origin, method: 'POST', pathTemplate: '/api/refund', riskScore: 95, coveragePct: 0, testedClasses: [] },
-    ],
-    detLeads: [{ probeClass: 'authz_matrix', endpoint: '/api/leads', signalSummary: 'no replayable proof' }],
-  })
-  const parsed = parse<{
-    agenticContext: {
-      contract: string[]
-      alreadyConfirmedReadOnly?: { items: Array<{ path: string }> }
-      unconfirmedHardSurface?: { items: Array<{ path: string }> }
-      detLeadSummary?: { items: Array<{ probeClass: string }> }
-    }
-  }>(prompt)
-  assert.deepEqual(parsed.agenticContext.contract, [...AGENTIC_CONTRACT_LINES])
-  assert.equal(parsed.agenticContext.alreadyConfirmedReadOnly?.items[0]?.path, '/api/confirmed')
-  assert.equal(parsed.agenticContext.unconfirmedHardSurface?.items[0]?.path, '/api/refund')
-  assert.equal(parsed.agenticContext.detLeadSummary?.items[0]?.probeClass, 'authz_matrix')
-})
-
-test('agentic context omits data blocks when no data exists but keeps the contract', () => {
-  const context = buildAgenticPromptContext()
-  assert.deepEqual(context.contract, [...AGENTIC_CONTRACT_LINES])
-  assert.equal('alreadyConfirmedReadOnly' in context, false)
-  assert.equal('unconfirmedHardSurface' in context, false)
-  assert.equal('detLeadSummary' in context, false)
-  assert.ok(context.microTaskGuidance)
-})
-
-test('confirmed refs are derived read-only from replay-verified parent facts', () => {
-  const refs = confirmedRefsFromParentFacts([
-    {
-      data: {
-        subkind: 'deterministic_engine_confirmed',
-        endpoint: '/api/invoices/:id',
-        method: 'GET',
-        param: 'id',
-        vulnClass: 'authz_matrix',
-        verdict: 'confirmed',
-      },
-    },
-    {
-      data: {
-        subkind: 'deterministic_engine_confirmed',
-        endpoint: '/api/invoices/:id',
-        method: 'GET',
-        param: 'id',
-        vulnClass: 'authz_matrix',
-      },
-    },
-    { data: { kind: 'det_lead', endpoint: '/api/not-confirmed' } },
-  ])
-  assert.equal(refs.length, 1, 'duplicates and leads must not enter the confirmed block')
-  assert.deepEqual(refs[0], {
-    method: 'GET',
-    path: '/api/invoices/:id',
-    param: 'id',
-    probeClass: 'authz_matrix',
-  })
-
-  const prompt = workerInvestigationPrompt({
-    goal: 'defensive authorization review',
-    step: {
-      id: 'step-2', title: 'Escalate confirmed read', hypothesis: 'chain the confirmed read into a mutation',
-      category: 'broken-access-control', skills: ['bola-idor-race'], specialistProfile: 'bola-bfla-specialist',
-    },
-    origins: [origin],
-    capabilityTier: 2,
-    maxTurns: 9,
-    parentFacts: [{
-      id: 'confirmed-1', kind: 'note', origin, summary: 'replay verified',
-      data: { subkind: 'deterministic_engine_confirmed', endpoint: '/api/invoices/:id', method: 'GET', param: 'id' },
-    }],
-  })
-  const parsed = parse<{
-    agenticContext: { alreadyConfirmedReadOnly?: { items: Array<{ path: string; method?: string }> } }
-  }>(prompt)
-  assert.equal(parsed.agenticContext.alreadyConfirmedReadOnly?.items[0]?.path, '/api/invoices/:id')
-  assert.equal(parsed.agenticContext.alreadyConfirmedReadOnly?.items[0]?.method, 'GET')
-})
-
 test('det_lead derivation ranks anomaly/canary signal and caps the summary', () => {
   const leads = detLeadsFromParentFacts(detLeadFacts)
   assert.equal(leads.length, 2)
@@ -376,43 +218,11 @@ test('det_lead derivation ranks anomaly/canary signal and caps the summary', () 
 })
 
 // ============================================================================
-// 3. Skill slimming
+// 3. Turn / wall budgets
 // ============================================================================
 
-test('specialist prompt advertises only its matching playbooks, not the whole catalog', () => {
-  const profile = SPECIALIST_PROFILES['bola-bfla-specialist']
-  const prompt = workerInvestigationPrompt({
-    goal: 'defensive authorization review',
-    step: {
-      id: 'step-1', title: 'BOLA check', hypothesis: 'cross-tenant read',
-      category: 'broken-access-control', skills: ['bola-idor-race'], specialistProfile: 'bola-bfla-specialist',
-    },
-    origins: [origin],
-    capabilityTier: 2,
-    maxTurns: 9,
-  })
-  const parsed = parse<{ availableSkills: string[] }>(prompt)
-  assert.deepEqual(parsed.availableSkills, [...new Set(profile.skills)])
-  assert.ok(!parsed.availableSkills.includes('cache-smuggling-desync'))
-  assert.ok(parsed.availableSkills.length < 10)
-})
-
-// ============================================================================
-// 4. Turn / wall budgets
-// ============================================================================
-
-test('agentic turn budgets and N-2 settlement nudge are derived from resolveAssignmentBudget', () => {
+test('single-step turn and wall budgets are derived from resolveAssignmentBudget', () => {
   const single = resolveAssignmentBudget({ budgetClass: 'single_step' }, { baseMaxTurns: SINGLE_STEP_ASSIGNMENT_MAX_TURNS })
   assert.equal(single.maxTurns, SINGLE_STEP_ASSIGNMENT_MAX_TURNS)
   assert.equal(single.wallClockMs, SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS)
-  assert.ok(AGENTIC_UPGRADE_MAX_TURNS >= 6 && AGENTIC_UPGRADE_MAX_TURNS <= 8)
-  assert.ok(AGENTIC_MIN_MAX_TURNS <= AGENTIC_UPGRADE_MAX_TURNS)
-  assert.ok(AGENTIC_MAX_MAX_TURNS >= 9)
-  assert.equal(resolveAgenticTurnBudget('det_lead_upgrade'), AGENTIC_UPGRADE_MAX_TURNS)
-  assert.equal(resolveAgenticTurnBudget('chain_step_2'), AGENTIC_UPGRADE_MAX_TURNS)
-  assert.equal(resolveAgenticTurnBudget('class_scan'), 9)
-  assert.equal(settlementNudgeTurnFor(9), 7)
-  assert.equal(settlementNudgeTurnFor(10), 8)
-  assert.equal(settlementNudgeTurnFor(6), 4)
-  assert.equal(settlementNudgeTurnFor(1), 1)
 })

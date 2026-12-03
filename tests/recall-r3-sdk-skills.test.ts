@@ -9,8 +9,7 @@
  *   4. Blank/whitespace `headerName` is omitted when unused and rejected with an actionable diagnostic when load-bearing.
  *   5. Every SDK preflight rejection is reported as structured host telemetry (stderr line + result.json fields)
  *      without weakening the rejection itself (no RPC is sent, the call still throws).
- *   6. Prompt/tool/skill contracts: persona base rules and the negative-effect (`temporal_revocation`) skill recipe
- *      behave as documented when built/executed.
+ *   6. Skill contracts: the negative-effect (`temporal_revocation`) skill recipe behaves as documented when executed.
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -19,12 +18,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import ts from 'typescript'
-import {
-  KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-  KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
-  kovoVerifyHelperGuidance,
-} from '../src/server/runtime/agent/agent-prompts.ts'
-import { buildExploiterSystemPrompt, buildExploiterUserPrompt } from '../src/server/runtime/tools/exploiter-tools.ts'
 import { clearSkillsCache, loadSkill } from '../src/server/runtime/tools/skills.ts'
 import {
   KovoSdkPreflightError,
@@ -323,31 +316,8 @@ test('runVerification reports preflight telemetry in result.json for uncaught (r
 })
 
 // ---------------------------------------------------------------------------
-// 6. Prompt / tool / skill contracts
+// 6. Skill contracts
 // ---------------------------------------------------------------------------
-test('persona base contract: multi-tenant personas are hop-1 bases only for dual_tenant_abac / cross-tenant ABAC, never single-tenant BOLA/BFLA', () => {
-  const personas = [
-    { handle: 'member_a', roleLabel: 'member (tenant-a)', originAllowlist: [ORIGIN] },
-    { handle: 'dual_member', roleLabel: 'memberships=member:org_a,member:org_b', originAllowlist: [ORIGIN] },
-  ]
-  const user = JSON.parse(buildExploiterUserPrompt({ goal: 'Verify authorization boundaries', step: { id: 's1', title: 'Authz', hypothesis: 'BOLA on records', category: 'broken-access-control' }, origins: [ORIGIN], capabilityTier: 2, maxTurns: 10, personas })) as Record<string, { instruction: string; personas: Array<{ handle: string }> }>
-  assert.deepEqual(user.attackerBasePersonas!.personas.map(p => p.handle), ['member_a'])
-  assert.deepEqual(user.multiTenantBasePersonas!.personas.map(p => p.handle), ['dual_member'])
-  const mt = user.multiTenantBasePersonas!.instruction
-  assert.ok(mt.includes('ONLY for dual_tenant_abac') && mt.includes('NEVER for single-tenant bola/bfla/broken_access_control'), mt)
-  assert.ok(user.attackerBasePersonas!.instruction.includes('single-tenant non-elevated personas'))
-
-  const rule1 = buildExploiterSystemPrompt().split('\n').find(l => l.startsWith('1. '))!
-  assert.ok(rule1.includes('`multiTenantBasePersonas` are hop-1 bases ONLY for `dual_tenant_abac`'), rule1)
-  assert.equal(rule1.includes('(`attackerBasePersonas` / `multiTenantBasePersonas`)'), false, 'no "any non-elevated incl. multi-tenant" base wording')
-
-  const guidance = kovoVerifyHelperGuidance()
-  assert.ok(Buffer.byteLength(guidance, 'utf8') <= KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES)
-  assert.ok(guidance.includes('multi-tenant (dual-member) personas only as hop-1 base for cross-tenant ABAC classes, never single-tenant BOLA/BFLA'))
-  assert.ok(KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN.length <= 2000)
-  assert.ok(KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN.includes('accessDifferential({ baseline, revocation, control, variant })'))
-})
-
 test('multihop-chains negative-effect recipe executes end to end: temporal_revocation slots in order, connected value_binding DAG, zero ablation edges', async t => {
   clearSkillsCache()
   const skill = loadSkill('multihop-chains')

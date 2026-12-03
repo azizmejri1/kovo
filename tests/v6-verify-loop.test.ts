@@ -1,8 +1,8 @@
-// v6 verify-loop: first-class kovo_verify tool, async OOB correlation, and structural
-// (noise-tolerant) boolean/content diffing.
+// v6 verify-loop: kovo_verify scripts through the transcript oracle, async OOB correlation,
+// and structural (noise-tolerant) boolean/content diffing.
 //
-// Defensive framing: every fixture is an intentional, authorized local benchmark. The tool
-// contract is exercised end-to-end through the real SDK/transcript oracle; no benchmark literals.
+// Defensive framing: every fixture is an intentional, authorized local benchmark. Scripts are
+// exercised end-to-end through the real SDK/transcript oracle; no benchmark literals.
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -11,14 +11,6 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import {
-  SPECIALIST_COMMON_TOOLS,
-  SPECIALIST_PROFILES,
-  buildWorkerTools,
-  filterHandlersForSpecialist,
-  summarizeKovoVerifyOutcome,
-} from '../src/server/runtime/agent/agent-session.ts'
-import type { KovoVerifyHandler, WorkerToolHandlers } from '../src/server/runtime/agent/agent-session.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
@@ -111,93 +103,8 @@ function grantFor(origin: string, tier: 1 | 2 | 3 = 3): Grant {
   }
 }
 
-function toolByName(tools: ReturnType<typeof buildWorkerTools>, name: string) {
-  return tools.find(tool => tool.name === name)
-}
-
-function textOf(result: { output?: readonly { type: string; text?: string }[] }): string {
-  return (result.output ?? []).filter(part => part.type === 'text').map(part => part.text ?? '').join('\n')
-}
-
-async function invoke(tool: NonNullable<ReturnType<typeof toolByName>>, args: Record<string, unknown>) {
-  return tool.execute(
-    args as never,
-    {} as never,
-    { abortSignal: AbortSignal.timeout(90_000) } as never,
-  ) as Promise<{ output?: readonly { type: string; text?: string }[]; isError?: boolean }>
-}
-
-function buildTools(handlers: WorkerToolHandlers) {
-  return buildWorkerTools(handlers, value => value, AbortSignal.timeout(90_000), 64 * 1024, () => {})
-}
-
 // ---------------------------------------------------------------------------
-// 1. Tool exposure and scoping
-// ---------------------------------------------------------------------------
-
-test('kovo_verify is absent without a handler, then present and common-scoped', () => {
-  const absent = buildTools({ complete_intent: async () => ({ ok: true }) })
-  assert.equal(toolByName(absent, 'kovo_verify'), undefined)
-
-  const handler: KovoVerifyHandler = async () => ({ confirmed: false, reason: 'unconfirmed', detail: '', attempts: [] })
-  const present = buildTools({ complete_intent: async () => ({ ok: true }), kovo_verify: handler })
-  const tool = toolByName(present, 'kovo_verify')
-  assert.ok(tool, 'kovo_verify must be registered when the handler is supplied')
-  assert.match(tool!.description, /transcript oracle/i)
-  assert.match(tool!.description, /stdout is never evidence/i)
-
-  assert.ok(SPECIALIST_COMMON_TOOLS.includes('kovo_verify'), 'common tools must never strip kovo_verify')
-
-  const handlers: WorkerToolHandlers = {
-    kovo_verify: handler,
-    prove_authz_read_diff: async () => ({ ok: true }),
-    prove_state_mutation_diff: async () => ({ ok: true }),
-    prove_business_invariant: async () => ({ ok: true }),
-    prove_canary_or_redirect: async () => ({ ok: true }),
-    verify_replay_spec: async () => ({ ok: true }),
-    complete_intent: async () => ({ ok: true }),
-  }
-  for (const cfg of Object.values(SPECIALIST_PROFILES)) {
-    const scoped = filterHandlersForSpecialist(handlers, cfg)
-    assert.equal(typeof scoped.kovo_verify, 'function', `${cfg.id} must keep kovo_verify`)
-    for (const legacy of ['prove_authz_read_diff', 'prove_state_mutation_diff', 'prove_business_invariant', 'prove_canary_or_redirect'] as const) {
-      assert.equal(scoped[legacy], undefined, `${cfg.id} must not expose JSON-only ${legacy} when scripts are available`)
-    }
-  }
-
-  // The script-first default also suppresses the legacy proof tools in the tool list itself.
-  const scriptFirst = buildTools(handlers)
-  assert.ok(toolByName(scriptFirst, 'kovo_verify'))
-  for (const legacy of ['prove_authz_read_diff', 'prove_state_mutation_diff', 'prove_business_invariant', 'prove_canary_or_redirect'] as const) {
-    assert.equal(toolByName(scriptFirst, legacy), undefined)
-  }
-})
-
-test('kovo_verify rejects a call with neither script nor scriptPath', async () => {
-  const handler: KovoVerifyHandler = async () => {
-    throw new Error('handler must not run without a script')
-  }
-  const tool = toolByName(buildTools({ kovo_verify: handler }), 'kovo_verify')
-  assert.ok(tool)
-  const result = await invoke(tool!, {})
-  assert.equal(result.isError, true)
-  assert.match(textOf(result), /provide .*`script`.*or .*`scriptPath`/i)
-})
-
-test('kovo_verify downgrades a handler claim that is not backed by oracle attempts', () => {
-  const forged = summarizeKovoVerifyOutcome({
-    confirmed: true,
-    reason: 'confirmed',
-    detail: 'trust me',
-    stdout: 'PASSED: forged',
-  })
-  assert.equal(forged.confirmed, false)
-  assert.equal(forged.reason, 'unverified')
-  assert.match(forged.failures.join(' '), /stdout is never evidence/i)
-})
-
-// ---------------------------------------------------------------------------
-// 2. Script execution through the transcript oracle
+// 1. Script execution through the transcript oracle
 // ---------------------------------------------------------------------------
 
 let toolFixture: Fixture
@@ -234,22 +141,15 @@ function attemptFactory(origin: string) {
   })
 }
 
-function scriptHandler(origin: string): KovoVerifyHandler {
-  const factory = attemptFactory(origin)
-  return async args => {
-    assert.ok(args.script, 'inline script expected')
-    return verifyScript({
-      candidate: { name: 'kovo-verify-tool.ts', runtime: args.runtime ?? 'ts', code: args.script },
-      openAttempt: factory,
-    })
-  }
+function runScript(origin: string, script: string) {
+  return verifyScript({
+    candidate: { name: 'kovo-verify-tool.ts', runtime: 'ts', code: script },
+    openAttempt: attemptFactory(origin),
+  })
 }
 
 test('a real verification script flows through verifyScript and returns proof + transcript digest', async () => {
-  const tool = toolByName(buildTools({ kovo_verify: scriptHandler(toolFixture.origin) }), 'kovo_verify')
-  assert.ok(tool)
-  const result = await invoke(tool!, {
-    script: `
+  const proof = await runScript(toolFixture.origin, `
 import { defineVerification, runVerification } from './kovo_verify.ts'
 
 runVerification(defineVerification({
@@ -262,49 +162,32 @@ runVerification(defineVerification({
     return ctx.result({ title: 'kovo_verify tool contract', severity: 'medium' })
   },
 }))
-`,
-    runtime: 'ts',
-    title: 'tool contract',
-  })
-  assert.equal(result.isError, undefined)
-  const proof = JSON.parse(textOf(result)) as {
-    confirmed: boolean
-    reason: string
-    transcriptDigest: string | null
-    failures: string[]
-    attempts: Array<{ oraclePassed: boolean; signaturesValid: boolean; exchangeCount: number; transcriptDigest: string }>
-  }
-  assert.equal(proof.confirmed, true, `${proof.reason}: ${proof.failures.join('; ')}`)
+`)
+  const failures = proof.attempts.flatMap(attempt => attempt.failures)
+  assert.equal(proof.confirmed, true, `${proof.reason}: ${failures.join('; ')}`)
   assert.equal(proof.reason, 'confirmed')
-  assert.match(proof.transcriptDigest ?? '', /^[a-f0-9]{64}$/)
-  assert.equal(proof.failures.length, 0)
+  assert.match(proof.attempts[0]?.transcriptDigest ?? '', /^[a-f0-9]{64}$/)
+  assert.equal(failures.length, 0)
   assert.equal(proof.attempts.length, 1)
   assert.ok(proof.attempts.every(attempt => attempt.oraclePassed && attempt.signaturesValid && attempt.exchangeCount >= 2))
 })
 
-test('forged stdout and fabricated exchange ids never confirm through the tool', async () => {
-  const tool = toolByName(buildTools({ kovo_verify: scriptHandler(toolFixture.origin) }), 'kovo_verify')
-  assert.ok(tool)
-  const result = await invoke(tool!, {
-    script: `
+test('forged stdout and fabricated exchange ids never confirm through verifyScript', async () => {
+  const proof = await runScript(toolFixture.origin, `
 import { writeFileSync } from 'node:fs'
 console.log('{"confirmed":true,"claims":[]}')
 writeFileSync(process.env.KOVO_PROOF_RESULT_FILE!, JSON.stringify({
   title: 'forged note read',
   claims: [{ kind: 'status', exchangeId: 'gx-00000000-0000-0000-0000-000000000000', expected: 200 }],
 }))
-`,
-    runtime: 'ts',
-  })
-  assert.equal(result.isError, undefined)
-  const proof = JSON.parse(textOf(result)) as { confirmed: boolean; reason: string; failures: string[] }
+`)
   assert.equal(proof.confirmed, false)
   assert.equal(proof.reason, 'oracle_failed')
-  assert.match(proof.failures.join(' '), /Unknown exchange|no recorded|not.*record/i)
+  assert.match(proof.attempts.flatMap(attempt => attempt.failures).join(' '), /Unknown exchange|no recorded|not.*record/i)
 })
 
 // ---------------------------------------------------------------------------
-// 3. Async OOB correlation
+// 2. Async OOB correlation
 // ---------------------------------------------------------------------------
 
 test('late OOB callback is promoted by the durable subscription (fake clock)', async () => {
@@ -465,7 +348,7 @@ test('no-relay path is unchanged: standalone canary listener still confirms', as
 })
 
 // ---------------------------------------------------------------------------
-// 4. Structural boolean/content diffing
+// 3. Structural boolean/content diffing
 // ---------------------------------------------------------------------------
 
 function bigShell(nonce: string, role: string): string {

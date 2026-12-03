@@ -2,18 +2,16 @@
 // The app's contained egress only reaches loopback ports it was started with; the harness must
 // create the Kovo canary listener first, pass that exact port to the app, and reuse the same
 // broker for SSRF/XXE verification. Unregistered loopback ports must stay blocked.
+// The procedural adapter / createEngineEnv cases were removed with the frozen harness in
+// Benchmarks v2 Phase 1a; the product runner (`scripts/benchmark-realistic.ts`) starts the real
+// `CanaryBroker` itself, which `startOobCanaryBroker` below mirrors.
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { resolveOobCallbackPorts, createEngineEnv } from '../scripts/benchmark-env.ts'
-import { profileCaps } from '../scripts/benchmark-probes.ts'
-import type { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
-import {
-  runKovoAgainstMaterialized, startOobCanaryBroker,
-} from '../benchmarks/realistic-bench/kovo-adapter.ts'
-import type { EngineModuleLike } from '../benchmarks/realistic-bench/kovo-adapter.ts'
+import { resolveOobCallbackPorts } from '../scripts/benchmark-env.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { briefingFor, startRealisticApp } from '../benchmarks/realistic-bench/run.ts'
 import { loginPersonas } from '../benchmarks/realistic-bench/kovo-login.ts'
 import type { Briefing, SiteMode, StartedApp } from '../benchmarks/realistic-bench/lib/types.ts'
@@ -29,6 +27,17 @@ function withLocalLab<T>(fn: () => Promise<T>): Promise<T> {
     if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
     else process.env.KOVO_ALLOW_LOCAL_LAB = prev
   })
+}
+
+/** Loopback-only canary listener on the real `CanaryBroker` (mirrors the product runner). */
+async function startOobCanaryBroker(): Promise<{ port: number; broker: unknown; stop: () => Promise<void> }> {
+  const broker = new CanaryBroker()
+  const info = await broker.startListener({ host: '127.0.0.1', port: 0 })
+  if (!info.running || !info.port || info.host !== '127.0.0.1') {
+    await broker.stopListener().catch(() => undefined)
+    throw new Error('OOB canary listener did not bind a loopback port')
+  }
+  return { port: info.port, broker, stop: () => broker.stopListener() }
 }
 
 async function loginPersona(started: StartedApp, briefing: Briefing): Promise<{ cookie?: string; token?: string; headerName?: string }> {
@@ -134,32 +143,6 @@ test('OOB wiring: a simulated OOB callback correlates to its Kovo token', async 
   }
 })
 
-test('OOB wiring: createEngineEnv reuses the caller broker and does not stop it', async () => {
-  await withLocalLab(async () => {
-    const oob = await startOobCanaryBroker()
-    try {
-      const env = await createEngineEnv(
-        { origin: 'http://127.0.0.1:9', port: 9, personas: {}, close: async () => undefined },
-        profileCaps('v4-full'),
-        'oob-test',
-        { canaryBroker: oob.broker as CanaryBroker, oobCallbackPorts: [oob.port] },
-      )
-      try {
-        assert.equal(env.canaryBroker, oob.broker)
-        assert.deepEqual(env.oobCallbackPorts, [oob.port])
-        assert.equal(env.grant.canaryBroker, oob.broker, 'grant and probes must share the same broker')
-      } finally {
-        await env.cleanup()
-      }
-      const broker = oob.broker as { listenerInfo: () => { running: boolean; port: number | null } }
-      assert.equal(broker.listenerInfo().running, true, 'caller-owned broker must survive env cleanup')
-      assert.equal(broker.listenerInfo().port, oob.port)
-    } finally {
-      await oob.stop()
-    }
-  })
-})
-
 test('OOB wiring exposes no listener secret material', async () => {
   const oob = await startOobCanaryBroker()
   try {
@@ -176,57 +159,6 @@ test('OOB wiring exposes no listener secret material', async () => {
   } finally {
     await oob.stop()
   }
-})
-
-test('OOB wiring: adapter forwards the same broker and never serializes persona secrets', async () => {
-  await withLocalLab(async () => {
-    const sentinel = 'rb-persona-password-leak-sentinel'
-    const treeDir = mkdtempSync(join(tmpdir(), 'oob-adapter-'))
-    mkdirSync(treeDir, { recursive: true })
-    writeFileSync(join(treeDir, 'variant.json'), JSON.stringify({
-      app: 'acme-saas', apiPrefix: '/api', idFormat: 'int',
-      routes: { login: { method: 'POST', path: '/api/auth/login' } }, params: {},
-    }))
-    let captured: unknown
-    let cleaned = 0
-    let oobStops = 0
-    const env = { probeEnv: { origin: 'http://127.0.0.1:49160' }, requestsUsed: () => 0, cleanup: async () => { cleaned += 1 } }
-    const engine: EngineModuleLike = {
-      profileCaps: () => ({ mode: 'v4-full', tier: 3, inlineRetries: 0 }),
-      createEngineEnv: async (_h, _c, _l, opts) => { captured = opts; return env },
-      discoverEndpoints: async () => [],
-      formHypotheses: () => ({ hypotheses: [], encodingSkips: [] }),
-      runHypothesis: async () => ({ hyp: { key: 'none' } as never, verdict: 'no_signal', anomalies: [], csrfRejected: false, contextReset: false, tierBlocked: false }),
-      synthesizeSpec: () => null,
-      selectVerifierBackend: async () => ({ kind: 'local-jq', backend: {} }),
-      verifyReplaySpec: async () => ({ verdict: 'confirmed' }),
-    }
-    const oob = { port: 45_551, broker: { tag: 'shared-broker' }, stop: async () => { oobStops += 1 } }
-    const started = {
-      app: 'acme-saas', origin: 'http://127.0.0.1:49160', sourceDir: treeDir,
-      plan: {
-        seed: 1, routes: { login: { method: 'POST', path: '/api/auth/login' } }, params: {},
-        personas: { persona_a: { id: 'persona_a', email: 'a@example.test', password: sentinel, tenant: 't1', role: 'owner' } },
-      },
-      stop: async () => undefined,
-    }
-    try {
-      const result = await runKovoAgainstMaterialized({
-        treeDir, seed: 1, app: 'acme-saas', profileMode: 'v4-full', verifierBackend: 'local-jq', started, oobCanary: oob,
-      }, {
-        loadEngine: async () => engine,
-        briefing: () => ({ origin: started.origin, mode: 'grey-box', personas: [], apiReference: [] }),
-        fetchImpl: (async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch,
-      })
-      assert.deepEqual(captured, { canaryBroker: oob.broker, oobCallbackPorts: [oob.port] })
-      assert.equal(cleaned, 1)
-      assert.equal(oobStops, 0, 'caller keeps ownership of the OOB broker')
-      const blob = JSON.stringify(result)
-      assert.doesNotMatch(blob, new RegExp(sentinel), 'persona passwords must never reach result artefacts')
-    } finally {
-      rmSync(treeDir, { recursive: true, force: true })
-    }
-  })
 })
 
 async function startShopflowWithModes(seed: number, modes: Record<string, SiteMode>, oobPort: number): Promise<StartedApp> {

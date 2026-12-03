@@ -95,18 +95,6 @@
       ]
     },
     {
-      "hash": "59dcba335d191ea8",
-      "lines": 7,
-      "files": [
-        "src/server/runtime/agent/agent-session.ts",
-        "src/server/runtime/sandbox/untrusted-compute-pool.ts"
-      ],
-      "sampleNames": [
-        "isBinaryBuffer",
-        "isWorkerBinaryBuffer"
-      ]
-    },
-    {
       "hash": "662fdf0b7c39b6f1",
       "lines": 14,
       "files": [
@@ -150,17 +138,6 @@
       "sampleNames": [
         "currentPidNamespace",
         "readSupervisorPidNamespace"
-      ]
-    },
-    {
-      "hash": "72ea5923925d338d",
-      "lines": 7,
-      "files": [
-        "src/server/runtime/agent/session-middleware.ts",
-        "src/server/worker-session-reader.ts"
-      ],
-      "sampleNames": [
-        "<anonymous>"
       ]
     },
     {
