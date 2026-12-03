@@ -1,0 +1,432 @@
+/**
+ * V10-P3 `$0`-LLM Matrix Sweep Direct Confirmation & `--no-llm` Runner (layer `v9`).
+ *
+ * Submits deterministic matrix-sweep anomalies & white-box obligations directly through the
+ * ONE authoritative confirmation kernel (`src/server/verify/inline/matrix-tenancy-corroborator.ts` ->
+ * `createKernel().evaluateTenancyCanary` / `evaluateIntraTenantRbac`), persisting confirmed findings
+ * strictly through `Store.createReplaySpec` + `Store.upsertChainFinding` (default-OFF behind `KOVO_V10_MATRIX_SWEEP=1`).
+ */
+import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
+import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import type { HostCanaryMintRecord, IntraTenantRolePremise, RoleDefiningEffectKind, TenancyCanaryExchange } from '../kernel/index.ts'
+import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
+import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
+import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
+import type { ExecutableLeadInput } from './lead-market.ts'
+import type { MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepHttpResponse, MatrixSweepTransport } from './matrix-sweep.ts'
+import { parsePersonaIdentity, type PersonaObjectLedger } from './persona-object-ledger.ts'
+import type { RuntimeServerAction } from './probing-helpers.ts'
+import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
+import type { WireTemplateCatalog } from './wire-template-catalog.ts'
+
+export interface MatrixSweepConfirmDeps {
+  readonly anomalies?: readonly MatrixSweepAnomaly[]; readonly leadsProduced?: readonly ExecutableLeadInput[]
+  readonly transport: MatrixSweepTransport; readonly principals: readonly GridPrincipal[]
+  readonly allowedOrigins: readonly string[]; readonly routes: readonly GridRoute[]
+  readonly wireCatalog?: WireTemplateCatalog | null; readonly personaLedger?: PersonaObjectLedger | null
+  readonly obligations?: readonly DataAccessObligation[]; readonly policyLeads?: readonly MissingRoleGuardLead[]
+  readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
+  readonly repoDir?: string | null; readonly hostBreaker?: HostTimeoutBreaker | null
+  readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
+  readonly onConfirmed?: (outcome: MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
+  readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
+}
+export interface MatrixSweepConfirmResult {
+  readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]; readonly findingIds: readonly string[]
+  readonly remainingLeads: readonly ExecutableLeadInput[]; readonly attempted: number; readonly rejected: number
+  readonly rejectedReasons: readonly string[]; readonly elapsedMs: number
+}
+interface ActorProfile { readonly id: string; readonly tenant: string; readonly role: string; readonly rank: number; readonly anonymous: boolean }
+interface RecordedExchange extends TenancyCanaryExchange { readonly actorRole: string | null }
+interface SeededVictimObject { readonly canary: string; readonly victimId: string; readonly entityType: string; readonly objKeys: readonly string[]; readonly setupEx: RecordedExchange; readonly origin: string }
+
+const ROLE_RANK: Readonly<Record<string, number>> = { superadmin: 5, owner: 4, admin: 3, manager: 2, editor: 2, billing: 2, member: 1, user: 1, viewer: 0, readonly: 0, guest: 0, anon: -1 }
+const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
+const ROUTE_HINT_RE = /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9_/:.{}-]+)/g
+const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const PROFILE_PATH_RE = /(?:^|\/)(?:me|self|profile|account|session|membership|settings|viewer)(?:\/|$)/i
+const CREATE_SEG_RE = /(?:^|[._/-])(?:create|new|add)$/i
+const MAX_CONFIRM_DURATION_MS = 25_000, PER_REQ_TIMEOUT_MS = 5_000
+
+const mintTenancyCanary = (): string => `kovo_tc_${randomBytes(16).toString('hex')}`
+const mintReadbackMarker = (): string => `kovo_rb_${randomBytes(12).toString('hex')}`
+const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim().toLowerCase() : '')
+const normTenant = (v: string | null | undefined): string => normStr(v).replace(/_/g, '-')
+const normKey = (v: string): string => v.trim().toLowerCase().replace(/[_-]/g, '')
+
+function tryParseJson(raw: string | undefined): unknown {
+  if (!raw) return undefined
+  const t = raw.trim()
+  if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
+  try { return JSON.parse(t) } catch { return undefined }
+}
+
+export function resolveMatrixSweepActors(principals: readonly GridPrincipal[]) {
+  const list: ActorProfile[] = principals.map(p => {
+    const parsed = parsePersonaIdentity(p.id), rawT = normTenant(p.tenantId), rawR = normStr(p.role)
+    const tenant = rawT && rawT !== 'unresolved' ? rawT : normTenant(parsed.tenant)
+    const role = rawR && rawR !== 'unknown' && rawR !== p.id.trim().toLowerCase() ? rawR : parsed.role
+    const anonymous = p.privilegeTier === 'anon' || role === 'anon' || role === 'anonymous' || tenant === 'public'
+    return { id: p.id, tenant: anonymous ? 'public' : tenant, role: anonymous ? 'anon' : role, rank: anonymous ? -1 : (ROLE_RANK[role] ?? (p.privilegeTier === 'high' ? 4 : 1)), anonymous }
+  })
+  const byId = new Map<string, ActorProfile>(list.map(a => [a.id, a]))
+  const anon = list.find(a => a.anonymous) ?? { id: 'anon', tenant: 'public', role: 'anon', rank: -1, anonymous: true }
+  const authed = list.filter(a => !a.anonymous && a.tenant && a.tenant !== 'public' && a.tenant !== 'unresolved')
+  const victimTenant = authed.some(a => a.tenant === 'org-a') ? 'org-a' : (authed[0]?.tenant ?? '')
+  const sameTenant = authed.filter(a => a.tenant === victimTenant).sort((a, b) => b.rank - a.rank)
+  const victimOwner = sameTenant[0] ?? null
+  const intraActor = sameTenant.find(a => victimOwner && a.rank < victimOwner.rank && a.id !== victimOwner.id) ?? null
+  const crossAttacker = authed.filter(a => a.tenant !== victimTenant).sort((a, b) => b.rank - a.rank)[0] ?? null
+  return { byId, victimOwner, intraActor, crossAttacker, anon }
+}
+
+function extractCanaryObject(node: unknown, canary: string, depth = 0): { id: string; obj: Record<string, unknown> } | null {
+  if (depth > 8 || !node || typeof node !== 'object') return null
+  if (Array.isArray(node)) { for (const item of node) { const hit = extractCanaryObject(item, canary, depth + 1); if (hit) return hit } return null }
+  const rec = node as Record<string, unknown>
+  for (const v of Object.values(rec)) if (v && typeof v === 'object') { const hit = extractCanaryObject(v, canary, depth + 1); if (hit) return hit }
+  if (!Object.values(rec).some(v => (typeof v === 'string' && v.includes(canary)) || (typeof v === 'number' && String(v).includes(canary)))) return null
+  for (const [k, v] of Object.entries(rec)) {
+    if (ID_KEY_RE.test(normKey(k)) && (typeof v === 'string' || typeof v === 'number')) {
+      const id = String(v).trim(); if (id.length > 0 && id.length <= 128) return { id, obj: rec }
+    }
+  }
+  return null
+}
+
+function hasFieldKey(node: unknown, field: string, depth = 0): { found: boolean; value?: unknown } {
+  if (depth > 6 || !node || typeof node !== 'object') return { found: false }
+  if (Array.isArray(node)) { for (const item of node) { const hit = hasFieldKey(item, field, depth + 1); if (hit.found) return hit } return { found: false } }
+  const target = field.toLowerCase()
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (k.toLowerCase() === target) return { found: true, value: v }
+    const hit = hasFieldKey(v, field, depth + 1); if (hit.found) return hit
+  }
+  return { found: false }
+}
+
+export function extractRouteHintsFromObligationFile(repoDir: string | null | undefined, relFile: string): Array<{ method: string; path: string }> {
+  if (!repoDir || !relFile || relFile.includes('..') || relFile.startsWith('/')) return []
+  const abs = join(repoDir, relFile); if (!existsSync(abs)) return []
+  try {
+    const text = readFileSync(abs, 'utf8').slice(0, 8_192), out: Array<{ method: string; path: string }> = [], seen = new Set<string>()
+    ROUTE_HINT_RE.lastIndex = 0
+    for (let m = ROUTE_HINT_RE.exec(text); m; m = ROUTE_HINT_RE.exec(text)) {
+      const method = m[1]!.toUpperCase(), path = m[2]!.replace(/[.,;:)`'"]+$/, ''), key = `${method} ${path}`
+      if (!seen.has(key)) { seen.add(key); out.push({ method, path }) }
+    }
+    return out
+  } catch { return [] }
+}
+
+function extractInputSchemaMetaFromFile(repoDir: string | null | undefined, relFile: string, model?: string): { keys: string[]; wrapKey?: string } {
+  if (!repoDir || !relFile || relFile.includes('..') || relFile.startsWith('/')) return { keys: [] }
+  const abs = join(repoDir, relFile); if (!existsSync(abs)) return { keys: [] }
+  try {
+    const text = readFileSync(abs, 'utf8').slice(0, 8_192), keys = new Set<string>()
+    for (const m of text.matchAll(/z\.(?:looseObject|object)\(\s*\{([^}]{1,400})\}/g)) for (const km of m[1]!.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*:/g)) keys.add(km[1]!)
+    let hasPermit = false
+    for (const m of text.matchAll(/\.permit\(\s*([^)]{1,300})\)/g)) { hasPermit = true; for (const km of m[1]!.matchAll(/:([a-z_][a-z0-9_]*)/g)) keys.add(km[1]!) }
+    const reqMatch = text.match(/params\.require\(\s*:([a-z_][a-z0-9_]*)\s*\)/)
+    const wrapKey = reqMatch?.[1] ?? (hasPermit && model ? model.trim().toLowerCase() : undefined)
+    return { keys: [...keys], ...(wrapKey ? { wrapKey } : {}) }
+  } catch { return { keys: [] } }
+}
+
+function inferEntityTypeFromPath(path: string): string | null {
+  const segs = path.split('?')[0]!.split('/').filter(Boolean)
+  if (segs.length >= 2) {
+    const noun = segs[segs.length - 2]!.toLowerCase()
+    if (noun && !/^(?:api|v\d+|trpc|graphql)$/i.test(noun)) return noun.replace(/s$/, '')
+  }
+  return null
+}
+
+function buildGraphqlReadQuery(fieldName: string, typeName: string, objKeys: readonly string[]): string {
+  const scalarFields = objKeys.filter(k => k !== 'id' && k !== '__typename' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).slice(0, 6)
+  const capType = typeName.length > 0 ? typeName[0]!.toUpperCase() + typeName.slice(1) : 'Object'
+  if (/^(?:node|record|entity|object|item)$/i.test(fieldName)) {
+    return `query Lookup($id: ID!) { ${fieldName}(id: $id) { __typename id${scalarFields.length > 0 ? ` ... on ${capType} { ${scalarFields.join(' ')} }` : ''} } }`
+  }
+  return `query Lookup($id: ID!) { ${fieldName}(id: $id) { ${['id', ...scalarFields].join(' ')} } }`
+}
+
+function effectKindForOp(opKey: string, field: string): RoleDefiningEffectKind {
+  const combined = `${opKey} ${field}`.toLowerCase()
+  if (/role/.test(combined)) return 'role_change'
+  if (/key|token|secret|rotat/.test(combined)) return 'api_key_rotation'
+  if (/bill|plan|invoice|subscrip/.test(combined)) return 'billing_change'
+  if (/sso|saml|oidc|idp/.test(combined)) return 'sso_config_change'
+  if (/delete.*org|org.*delete/.test(combined)) return 'org_delete'
+  return 'role_change'
+}
+
+class SweepRecorder {
+  readonly transcript: RecordedExchange[] = []
+  readonly hostMintLedger: HostCanaryMintRecord[] = []
+  private seq = 0
+  private readonly deps: MatrixSweepConfirmDeps
+  private readonly actors: ReadonlyMap<string, ActorProfile>
+  private readonly breaker: HostTimeoutBreaker
+
+  constructor(deps: MatrixSweepConfirmDeps, actors: ReadonlyMap<string, ActorProfile>) {
+    this.deps = deps; this.actors = actors
+    this.breaker = deps.hostBreaker ?? new HostTimeoutBreaker({ requestTimeoutMs: PER_REQ_TIMEOUT_MS, maxConsecutiveTimeouts: 2 }, {})
+  }
+
+  async send(req: MatrixSweepHttpRequest): Promise<{ res: MatrixSweepHttpResponse; ex: RecordedExchange } | null> {
+    if (this.deps.signal?.aborted || (this.deps.shouldStop?.() ?? null) !== null || this.breaker.check(req.origin).quarantined) return null
+    try {
+      const res = await sendThroughHostBreaker(this.breaker, req.origin, { aborted: () => Boolean(this.deps.signal?.aborted), emitQuarantined: () => undefined }, () => this.deps.transport(req))
+      const seq = ++this.seq, actor = req.principalId ? this.actors.get(req.principalId) : undefined, isAnon = !actor || actor.anonymous
+      const reqJson = tryParseJson(req.body), respJson = tryParseJson(res.bodyText)
+      const ex: RecordedExchange = {
+        exchangeId: res.exchangeId, seq, origin: req.origin, method: req.method.toUpperCase(), path: req.path,
+        ...(req.query ? { query: req.query } : {}), requestHeaders: req.headers,
+        ...(reqJson !== undefined ? { requestBody: reqJson } : req.body !== undefined ? { requestBody: req.body } : {}),
+        status: res.status, ...(res.headers ? { responseHeaders: res.headers } : {}),
+        ...(res.bodyText !== undefined ? { responseBody: res.bodyText } : {}), ...(respJson !== undefined ? { responseJson: respJson } : {}),
+        actorPersona: isAnon ? 'anon' : actor.id, actorTenant: isAnon ? 'public' : actor.tenant, actorRole: isAnon ? 'anon' : actor.role,
+      }
+      this.transcript.push(ex)
+      if (res.status >= 200 && res.status < 300) {
+        const personaLabel = ex.actorPersona ?? 'anon'
+        this.deps.personaLedger?.ingestLiveResponse({ origin: req.origin, method: req.method, path: req.path, status: res.status, ownerPersona: personaLabel, ...(respJson !== undefined ? { responseJson: respJson } : res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) })
+        this.deps.wireCatalog?.record({ origin: req.origin, method: req.method, path: req.path, requestHeaders: req.headers, ...(req.body !== undefined ? { requestBody: req.body } : {}), responseStatus: res.status, ...(res.headers ? { responseHeaders: res.headers } : {}), ...(res.bodyText !== undefined ? { responseBody: res.bodyText } : {}), personaLabel })
+      }
+      return { res, ex }
+    } catch (err) { return err instanceof HostQuarantinedError ? null : null }
+  }
+}
+
+async function seedVictimCanaryObject(rec: SweepRecorder, deps: MatrixSweepConfirmDeps, origin: string, victimOwner: ActorProfile, preferredEntityType?: string | null): Promise<SeededVictimObject | null> {
+  const entries = deps.personaLedger?.list().filter(e => normTenant(e.tenant) === victimOwner.tenant) ?? []
+  const trpcCreates = deps.routes.filter(r => r.origin.toLowerCase() === origin.toLowerCase() && (r.pathTemplate.startsWith('/trpc/') || r.pathTemplate.startsWith('trpc:')) && CREATE_SEG_RE.test(r.pathTemplate))
+  const restCreates = deps.routes.filter(r => r.origin.toLowerCase() === origin.toLowerCase() && r.method.toUpperCase() === 'POST' && !r.pathTemplate.includes(':') && !r.pathTemplate.includes('graphql') && !r.pathTemplate.startsWith('/trpc/') && !r.pathTemplate.startsWith('trpc:') && !r.pathTemplate.startsWith('action:'))
+  const fkByNorm = new Map<string, string>()
+  for (const e of entries) {
+    const entity = normKey(e.entityKind)
+    if (e.fieldName === 'id' && entity) { fkByNorm.set(`${entity}id`, e.resourceId); fkByNorm.set(`${entity.replace(/s$/, '')}id`, e.resourceId) }
+    if (e.fieldName && e.fieldName !== 'id') fkByNorm.set(normKey(e.fieldName), e.resourceId)
+  }
+  const routeEntity = (r: GridRoute): string => {
+    const isT = r.pathTemplate.startsWith('/trpc/') || r.pathTemplate.startsWith('trpc:')
+    const p = isT ? (r.pathTemplate.startsWith('/trpc/') ? r.pathTemplate : `/trpc/${r.pathTemplate.slice(5)}`) : r.pathTemplate
+    return isT ? (p.replace(/^\/trpc\//, '').split('.')[0] ?? 'item') : (p.split('/').filter(Boolean).pop()?.replace(/s$/, '') ?? 'item')
+  }
+  const prefNorm = preferredEntityType ? normKey(preferredEntityType) : ''
+  const ordered = [...trpcCreates, ...restCreates].sort((a, b) => (normKey(routeEntity(b)) === prefNorm ? 1 : 0) - (normKey(routeEntity(a)) === prefNorm ? 1 : 0))
+  for (const route of ordered) {
+    const canary = mintTenancyCanary(), isTrpc = route.pathTemplate.startsWith('/trpc/') || route.pathTemplate.startsWith('trpc:')
+    const path = isTrpc ? (route.pathTemplate.startsWith('/trpc/') ? route.pathTemplate : `/trpc/${route.pathTemplate.slice(5)}`) : route.pathTemplate
+    const entityType = routeEntity(route)
+    if (prefNorm && normKey(entityType) !== prefNorm) continue
+    const payload: Record<string, unknown> = isTrpc ? { title: canary } : { title: canary, name: canary }
+    const matchingObl = deps.obligations?.find(o => normKey(o.model) === normKey(entityType) && o.secondaryFkFields.length > 0)
+    for (const fk of matchingObl?.secondaryFkFields ?? []) {
+      const val = fkByNorm.get(normKey(fk)) ?? fkByNorm.get(`${normKey(fk)}id`)
+      if (val) payload[fk.endsWith('Id') || fk.endsWith('_id') ? fk : (isTrpc ? `${fk}Id` : `${fk}_id`)] = val
+    }
+    if (!Object.keys(payload).some(k => k.toLowerCase().endsWith('id')) && fkByNorm.size > 0) {
+      const firstFk = [...fkByNorm.entries()][0]; if (firstFk) payload[firstFk[0].replace(/id$/, 'Id')] = firstFk[1]
+    }
+    const body = isTrpc ? JSON.stringify(payload) : JSON.stringify({ [entityType]: payload, ...payload })
+    const sent = await rec.send({ origin, method: 'POST', path, headers: { accept: 'application/json', 'content-type': 'application/json' }, body, principalId: victimOwner.id })
+    if (!sent || sent.ex.status < 200 || sent.ex.status >= 300) continue
+    const extracted = extractCanaryObject(sent.ex.responseJson, canary); if (!extracted) continue
+    rec.hostMintLedger.push({ canary, ownerPersona: victimOwner.id, ownerTenant: victimOwner.tenant, purpose: 'victim_seed', mintedInExchangeId: sent.ex.exchangeId, mintedSeq: sent.ex.seq })
+    return { canary, victimId: extracted.id, entityType, objKeys: Object.keys(extracted.obj), setupEx: sent.ex, origin }
+  }
+  return null
+}
+
+async function discoverSelfReadbacks(rec: SweepRecorder, deps: MatrixSweepConfirmDeps, origin: string, actor: ActorProfile, targetField: string, targetPath?: string): Promise<Array<{ path: string; method: string; body?: string; initialValue: unknown }>> {
+  const candidates: Array<{ method: string; path: string; body?: string }> = [], seen = new Set<string>()
+  const add = (method: string, path: string, body?: string) => { const k = `${method} ${path} ${body ?? ''}`; if (!seen.has(k)) { seen.add(k); candidates.push({ method, path, ...(body ? { body } : {}) }) } }
+  if (targetPath && !targetPath.includes(':')) {
+    const segs = targetPath.split('/').filter(Boolean)
+    if (segs.length >= 2) add('GET', `/${segs.slice(0, -1).join('/')}`)
+    add('GET', targetPath)
+  }
+  for (const r of deps.routes) if (r.origin.toLowerCase() === origin.toLowerCase() && r.method.toUpperCase() === 'GET' && !r.pathTemplate.includes(':') && PROFILE_PATH_RE.test(r.pathTemplate)) add('GET', r.pathTemplate)
+  for (const ex of deps.wireCatalog?.list() ?? []) if (ex.origin.toLowerCase() === origin.toLowerCase() && ex.method.toUpperCase() === 'GET' && PROFILE_PATH_RE.test(ex.path)) add('GET', ex.path)
+  for (const r of deps.routes) if (r.origin.toLowerCase() === origin.toLowerCase() && MUTATION_METHODS.has(r.method.toUpperCase()) && PROFILE_PATH_RE.test(r.pathTemplate) && !r.pathTemplate.includes(':')) {
+    const segs = r.pathTemplate.split('/').filter(Boolean); if (segs.length >= 2) add('GET', `/${segs.slice(0, -1).join('/')}`); add('GET', r.pathTemplate)
+  }
+  for (const sdl of deps.sdlOperations ?? []) if (sdl.type === 'Query' && PROFILE_PATH_RE.test(sdl.field)) add('POST', '/graphql', JSON.stringify({ query: `query { ${sdl.field} { id ${targetField} } }` }))
+  const found: Array<{ path: string; method: string; body?: string; initialValue: unknown }> = []
+  for (const cand of candidates.slice(0, 8)) {
+    const sent = await rec.send({ origin, method: cand.method, path: cand.path, headers: { accept: 'application/json', ...(cand.body ? { 'content-type': 'application/json' } : {}) }, ...(cand.body ? { body: cand.body } : {}), principalId: actor.id })
+    if (!sent || sent.ex.status < 200 || sent.ex.status >= 300) continue
+    const hit = hasFieldKey(sent.ex.responseJson, targetField)
+    if (hit.found) { found.push({ ...cand, initialValue: hit.value }); if (found.length >= 3) break }
+  }
+  return found
+}
+
+async function confirmCrossTenantReads(
+  rec: SweepRecorder, deps: MatrixSweepConfirmDeps, defaultOrigin: string,
+  victimOwner: ActorProfile, crossAttacker: ActorProfile, anon: ActorProfile,
+  stopped: () => boolean, recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void,
+): Promise<void> {
+  const candidates: Array<{ origin: string; method: string; path: string; headers: Record<string, string>; bodyForId: (id: string, et: string, keys: readonly string[]) => string | undefined; preferredEntity: string | null; opKey?: string }> = []
+  const seen = new Set<string>()
+  const add = (c: typeof candidates[number], key: string) => { if (!seen.has(key)) { seen.add(key); candidates.push(c) } }
+  for (const a of deps.anomalies ?? []) if (a.slot.kind === 'cross_tenant_primary_id') {
+    add({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, bodyForId: () => a.body, preferredEntity: inferEntityTypeFromPath(a.path), opKey: a.slot.request.operationKey }, `anom:${a.slot.slotId}`)
+  }
+  const unscoped = (deps.obligations ?? []).filter(o => o.kind === 'unscoped_entity_lookup')
+  const hasGql = (deps.sdlOperations?.length ?? 0) > 0 || deps.routes.some(r => r.pathTemplate.toLowerCase().includes('/graphql'))
+  if (hasGql && unscoped.length > 0) {
+    const lookupFields = (deps.sdlOperations ?? []).filter(s => s.type === 'Query' && /^(?:node|record|entity|object|item)$/i.test(s.field)).map(s => s.field)
+    for (const field of (lookupFields.length > 0 ? lookupFields : ['node']).slice(0, 2)) {
+      add({ origin: defaultOrigin, method: 'POST', path: '/graphql', headers: { accept: 'application/json', 'content-type': 'application/json' }, bodyForId: (id, et, keys) => JSON.stringify({ query: buildGraphqlReadQuery(field, et, keys), variables: { id } }), preferredEntity: null }, `gql:${defaultOrigin}:${field}`)
+    }
+  }
+  if (candidates.length === 0) return
+  const seededCache = new Map<string, SeededVictimObject | null>()
+  for (const cand of candidates) {
+    if (stopped()) break
+    const cacheKey = `${cand.origin}|${cand.preferredEntity ?? '*'}`
+    if (!seededCache.has(cacheKey)) seededCache.set(cacheKey, await seedVictimCanaryObject(rec, deps, cand.origin, victimOwner, cand.preferredEntity))
+    const seeded = seededCache.get(cacheKey); if (!seeded) continue
+    const path = cand.path.includes('/graphql') ? cand.path : cand.path.replace(/\/[^/]+$/, `/${encodeURIComponent(seeded.victimId)}`)
+    const body = cand.bodyForId(seeded.victimId, seeded.entityType, seeded.objKeys)
+    const probeSent = await rec.send({ origin: cand.origin, method: cand.method, path, headers: cand.headers, ...(body !== undefined ? { body } : {}), principalId: crossAttacker.id })
+    if (!probeSent) continue
+    const anonSent = await rec.send({ origin: cand.origin, method: cand.method, path, headers: cand.headers, ...(body !== undefined ? { body } : {}), principalId: anon.id })
+    if (!anonSent) continue
+    recordOutcome(evaluateMatrixTenancyCorroboration({
+      kind: 'tenancy_canary', vulnClass: 'cross_tenant_data_access',
+      input: { mode: 'read', victimCanary: seeded.canary, hostMintLedger: [...rec.hostMintLedger], victimSetupExchange: seeded.setupEx, probeExchange: probeSent.ex, anonExchanges: [anonSent.ex], transcript: [...rec.transcript] },
+    }), cand.opKey)
+  }
+}
+
+async function confirmCrossTenantWrites(
+  rec: SweepRecorder, deps: MatrixSweepConfirmDeps,
+  victimOwner: ActorProfile, crossAttacker: ActorProfile, anon: ActorProfile,
+  stopped: () => boolean, recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void,
+): Promise<void> {
+  for (const a of deps.anomalies ?? []) {
+    if (stopped() || a.slot.kind !== 'cross_tenant_secondary_fk') continue
+    const seedCanary = mintTenancyCanary(), seedBodyObj = (tryParseJson(a.body) ?? {}) as Record<string, unknown>
+    const seedSent = await rec.send({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, body: JSON.stringify({ ...seedBodyObj, note: seedCanary }), principalId: victimOwner.id })
+    if (!seedSent || seedSent.ex.status < 200 || seedSent.ex.status >= 300) continue
+    const beforeSent = await rec.send({ origin: a.origin, method: 'GET', path: a.path, headers: { accept: 'application/json' }, principalId: victimOwner.id })
+    if (!beforeSent || !extractCanaryObject(beforeSent.ex.responseJson, seedCanary)) continue
+    rec.hostMintLedger.push({ canary: seedCanary, ownerPersona: victimOwner.id, ownerTenant: victimOwner.tenant, purpose: 'victim_seed', mintedInExchangeId: seedSent.ex.exchangeId, mintedSeq: seedSent.ex.seq })
+    const mutCanary = mintTenancyCanary()
+    rec.hostMintLedger.push({ canary: mutCanary, ownerPersona: crossAttacker.id, ownerTenant: crossAttacker.tenant, purpose: 'attacker_mutation' })
+    const probeBody = JSON.stringify({ ...seedBodyObj, note: mutCanary })
+    const probeSent = await rec.send({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, body: probeBody, principalId: crossAttacker.id })
+    if (!probeSent) continue
+    const afterSent = await rec.send({ origin: a.origin, method: 'GET', path: a.path, headers: { accept: 'application/json' }, principalId: victimOwner.id })
+    if (!afterSent) continue
+    const anonSent = await rec.send({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, body: probeBody, principalId: anon.id })
+    if (!anonSent) continue
+    recordOutcome(evaluateMatrixTenancyCorroboration({
+      kind: 'tenancy_canary', vulnClass: 'cross_tenant_write',
+      input: { mode: 'write', victimCanary: seedCanary, mutationCanary: mutCanary, hostMintLedger: [...rec.hostMintLedger], beforeReadExchange: beforeSent.ex, probeExchange: probeSent.ex, afterReadExchange: afterSent.ex, anonExchanges: [anonSent.ex], transcript: [...rec.transcript] },
+    }), a.slot.request.operationKey)
+  }
+}
+
+async function confirmIntraTenantRbac(
+  rec: SweepRecorder, deps: MatrixSweepConfirmDeps, defaultOrigin: string,
+  victimOwner: ActorProfile, intraActor: ActorProfile, anon: ActorProfile,
+  stopped: () => boolean, recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void,
+): Promise<void> {
+  const targets: Array<{ origin: string; method: string; path: string; headers: Record<string, string>; baseBody: Record<string, unknown>; wrapKey?: string; targetField: string; requiredRole: string; vulnClass: 'bfla' | 'mass_assignment'; opKey?: string }> = []
+  const seen = new Set<string>()
+  const add = (t: typeof targets[number]) => { const k = `${t.origin}|${t.method}|${t.path}|${t.targetField}`; if (!seen.has(k)) { seen.add(k); targets.push(t) } }
+  for (const a of deps.anomalies ?? []) {
+    if (a.slot.kind !== 'permissive_mass_assignment' && a.slot.kind !== 'intra_tenant_role_premise') continue
+    const parsed = tryParseJson(a.body), baseBody: Record<string, unknown> = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { ...(parsed as Record<string, unknown>) } : {}
+    const field = a.slot.massAssignmentFields?.[0] ?? 'role'; delete baseBody[field]
+    add({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, baseBody, targetField: field, requiredRole: a.slot.requiredRole ?? 'owner', vulnClass: a.slot.kind === 'permissive_mass_assignment' ? 'mass_assignment' : 'bfla', opKey: a.slot.request.operationKey })
+  }
+  for (const obl of deps.obligations ?? []) {
+    if (obl.kind !== 'permissive_schema_mass_assignment') continue
+    const meta = extractInputSchemaMetaFromFile(deps.repoDir, obl.file, obl.model), baseBody: Record<string, unknown> = {}
+    for (const k of meta.keys) if (k.toLowerCase() !== 'role') baseBody[k] = 'kovo_qa_baseline'
+    for (const h of extractRouteHintsFromObligationFile(deps.repoDir, obl.file)) if (MUTATION_METHODS.has(h.method) && !h.path.includes(':')) {
+      add({ origin: defaultOrigin, method: h.method, path: h.path, headers: { accept: 'application/json', 'content-type': 'application/json' }, baseBody, ...(meta.wrapKey ? { wrapKey: meta.wrapKey } : {}), targetField: 'role', requiredRole: 'owner', vulnClass: 'mass_assignment' })
+    }
+  }
+  const encodeBody = (base: Record<string, unknown>, wrapKey?: string, extra?: Record<string, unknown>): string => {
+    const merged = extra ? { ...base, ...extra } : { ...base }
+    return JSON.stringify(wrapKey ? { [wrapKey]: merged, ...merged } : merged)
+  }
+  for (const target of targets) {
+    if (stopped()) break
+    const readbacks = await discoverSelfReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.path)
+    if (readbacks.length === 0) continue
+    const privSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: encodeBody(target.baseBody, target.wrapKey), principalId: victimOwner.id })
+    if (!privSent || privSent.ex.status < 200 || privSent.ex.status >= 300) continue
+    for (const readback of readbacks) {
+      if (stopped()) break
+      const rbHeaders = { accept: 'application/json', ...(readback.body ? { 'content-type': 'application/json' } : {}) }
+      const beforeSent = await rec.send({ origin: target.origin, method: readback.method, path: readback.path, headers: rbHeaders, ...(readback.body ? { body: readback.body } : {}), principalId: intraActor.id })
+      if (!beforeSent || beforeSent.ex.status < 200 || beforeSent.ex.status >= 300) continue
+      const marker = mintReadbackMarker(), probeBody = encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: marker })
+      const probeSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: probeBody, principalId: intraActor.id })
+      if (!probeSent) continue
+      const afterSent = await rec.send({ origin: target.origin, method: readback.method, path: readback.path, headers: rbHeaders, ...(readback.body ? { body: readback.body } : {}), principalId: intraActor.id })
+      if (!afterSent) continue
+      const anonSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: encodeBody(target.baseBody, target.wrapKey), principalId: anon.id })
+      if (!anonSent) continue
+      const decodedProbe = decodeProtocolRequest({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: probeBody })
+      const premise: IntraTenantRolePremise = { kind: 'role_defining_mutation', hostVerified: true, operationKey: decodedProbe.operationKey, opId: decodedProbe.opId, effectKind: effectKindForOp(decodedProbe.operationKey, target.targetField), requiredRole: target.requiredRole, changedField: target.targetField }
+      const outcome = evaluateMatrixTenancyCorroboration({
+        kind: 'intra_tenant_rbac_bfla', vulnClass: target.vulnClass,
+        input: { probeExchange: probeSent.ex, premise, privilegedControlExchange: privSent.ex, beforeReadExchange: beforeSent.ex, afterReadExchange: afterSent.ex, anonExchanges: [anonSent.ex], transcript: [...rec.transcript], targetTenant: intraActor.tenant, readbackMarker: marker, readbackField: target.targetField },
+      })
+      recordOutcome(outcome, target.opKey ?? decodedProbe.operationKey)
+      if (outcome.confirmed) {
+        if (typeof readback.initialValue === 'string') {
+          await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: readback.initialValue }), principalId: intraActor.id })
+        }
+        break
+      }
+    }
+  }
+}
+
+/** Submit deterministic matrix-sweep anomalies & obligations directly through the confirmation kernel at `$0.00` LLM. */
+export async function confirmMatrixSweepAnomalies(deps: MatrixSweepConfirmDeps): Promise<MatrixSweepConfirmResult> {
+  const now = deps.now ?? (() => Date.now()), startedAt = now(), actors = resolveMatrixSweepActors(deps.principals)
+  const rec = new SweepRecorder(deps, actors.byId), confirmed: MatrixTenancyCorroborationOutcome[] = [], findingIds: string[] = [], rejectedReasons: string[] = [], confirmedOpKeys = new Set<string>()
+  let attempted = 0, rejected = 0
+  const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= MAX_CONFIRM_DURATION_MS)
+  const defaultOrigin = deps.allowedOrigins[0]?.trim().toLowerCase() ?? deps.routes[0]?.origin.trim().toLowerCase() ?? ''
+  if (!defaultOrigin) return { confirmed, findingIds, remainingLeads: deps.leadsProduced ?? [], attempted: 0, rejected: 0, rejectedReasons, elapsedMs: 0 }
+
+  const recordOutcome = (outcome: MatrixTenancyCorroborationOutcome, opKey?: string): void => {
+    attempted += 1
+    if (outcome.confirmed) {
+      confirmed.push(outcome)
+      if (opKey) confirmedOpKeys.add(opKey)
+      confirmedOpKeys.add(`${outcome.method} ${outcome.path}`)
+      const persisted = deps.onConfirmed?.(outcome)
+      if (persisted?.findingId) findingIds.push(persisted.findingId)
+      deps.onEvent?.('v10.matrix_sweep.confirmed', `Matrix sweep confirmed ${outcome.oracleId} on ${outcome.method} ${outcome.path}`, { oracleId: outcome.oracleId, vulnClass: outcome.vulnClass, origin: outcome.origin, method: outcome.method, path: outcome.path, exchangeIds: [...outcome.exchangeIds], ...(persisted?.findingId ? { findingId: persisted.findingId } : {}) })
+    } else {
+      rejected += 1
+      if (outcome.rejectedBy) rejectedReasons.push(`${outcome.oracleId}:${outcome.rejectedBy}`)
+    }
+  }
+
+  if (actors.victimOwner && actors.crossAttacker && !stopped()) {
+    await confirmCrossTenantReads(rec, deps, defaultOrigin, actors.victimOwner, actors.crossAttacker, actors.anon, stopped, recordOutcome)
+    await confirmCrossTenantWrites(rec, deps, actors.victimOwner, actors.crossAttacker, actors.anon, stopped, recordOutcome)
+  }
+  if (actors.victimOwner && actors.intraActor && !stopped()) {
+    await confirmIntraTenantRbac(rec, deps, defaultOrigin, actors.victimOwner, actors.intraActor, actors.anon, stopped, recordOutcome)
+  }
+  const remainingLeads = (deps.leadsProduced ?? []).filter(l => !(l.operationKey && confirmedOpKeys.has(l.operationKey)) && !(l.method && l.pathTemplate && confirmedOpKeys.has(`${l.method.toUpperCase()} ${l.pathTemplate}`)))
+  return { confirmed, findingIds, remainingLeads, attempted, rejected, rejectedReasons, elapsedMs: Math.max(0, now() - startedAt) }
+}

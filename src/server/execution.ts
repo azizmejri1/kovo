@@ -59,7 +59,7 @@ import { listMountedRepos, parseDependenciesFromFile, projectReposDir } from './
 import { joinScanStartRepoSync, prefetchScanStartRepoSync } from './orchestration/startup-parallel.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
-import { assertV9ModelConfigured, closeUnsettledV9Run, runV9Cutover } from './orchestration/v9-cutover-helper.ts'
+import { assertV9ModelConfigured, closeUnsettledV9Run, isV10MatrixSweepEnabled, runV10MatrixNoLlmCutover, runV9Cutover } from './orchestration/v9-cutover-helper.ts'
 import { openV9RunWorldState, releaseV9RunWorldState } from './v9/run-world-state.ts'
 import { privateModelProfiles, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
 import { drainPendingOob, scheduleFinalReport, type OobDrainOptions, type OobDrainResult } from './orchestration/assignments/oob-drain.ts'
@@ -1664,7 +1664,7 @@ export class Execution {
         continue
       }
 
-      if (run.phase === 'threat_model' || (run.phase === 'investigation' && !this.deterministicOnly)) { // pure v9 owns every live run; restart resume re-enters v9
+      if (run.phase === 'threat_model' || (run.phase === 'investigation' && (!this.deterministicOnly || isV10MatrixSweepEnabled()))) { // pure v9 owns live runs; KOVO_V10_MATRIX_SWEEP=1 owns `--no-llm`
         if (!this.threatModeling.has(run.id)) this.startThreatModel(run, profiles)
         continue
       }
@@ -1836,13 +1836,13 @@ export class Execution {
   // --- Phase 1: Round-0 Threat Model & Initial Baseline Checks ---
 
   private startThreatModel(run: Run, profiles: readonly ResolvedModelProfile[]) {
-    const useV9 = !this.deterministicOnly, controller = new AbortController() // pure v9 owns every live run; `--no-llm` keeps the deterministic recon/floor path
+    const useMatrixNoLlm = this.deterministicOnly && isV10MatrixSweepEnabled(), useV9 = !this.deterministicOnly, useV9Host = useV9 || useMatrixNoLlm, controller = new AbortController() // pure v9 owns live runs; `--no-llm` uses deterministic floor unless KOVO_V10_MATRIX_SWEEP=1
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
-    const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
-      const worldState = useV9 ? openV9RunWorldState(run.id) : null // run's WireTemplateCatalog registered BEFORE Phase-0 (prepareRunForV9) and adopted by the v9 seam; released on every exit path below
-      try { if (useV9) assertV9ModelConfigured(this.storage, run, profiles); await joinScanStartRepoSync(this.storage, run, signal) // fail fast without a model; REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery (joins the auth-overlapped prefetch); prepareRunForV9 maps black-box surfaces (Phase-0) before v9 bootstraps routes
-        await (useV9 ? runV9Cutover({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, await this.reconPlanner.prepareRunForV9(run, task), { approvedHosts: () => this.approvedOriginsSet(run).size, mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length, explicitOverride: this.workerConcurrencyOverride }) : this.reconPlanner.runThreatModel(run, task))
+    const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : useMatrixNoLlm ? 'v10-matrix-nollm' : 'threat-model', async signal => {
+      const worldState = useV9Host ? openV9RunWorldState(run.id) : null // run's WireTemplateCatalog registered BEFORE Phase-0 (prepareRunForV9) and adopted by the v9 seam; released on every exit path below
+      try { if (useV9) assertV9ModelConfigured(this.storage, run, profiles); await joinScanStartRepoSync(this.storage, run, signal) // fail fast without a model on live runs; REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery
+        await (useV9Host ? (useV9 ? runV9Cutover : runV10MatrixNoLlmCutover)({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, await this.reconPlanner.prepareRunForV9(run, task), { approvedHosts: () => this.approvedOriginsSet(run).size, mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length, explicitOverride: this.workerConcurrencyOverride }) : this.reconPlanner.runThreatModel(run, task))
       } catch (error) {
         if (!this.currentCoordinator(run.id, task)) return
         const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 300)
@@ -1855,7 +1855,7 @@ export class Execution {
       } finally {
         this.threatModeling.delete(run.id)
         if (worldState) releaseV9RunWorldState(run.id, worldState)
-        if (useV9) closeUnsettledV9Run(this.storage, run.id, controller.signal.aborted || signal.aborted)
+        if (useV9Host) closeUnsettledV9Run(this.storage, run.id, controller.signal.aborted || signal.aborted)
         this.scheduleWake()
       }
     }, { controller })

@@ -943,6 +943,7 @@ test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure tele
     assert.ok(wbPrompt.includes('Available principalIds: anon, member_a'), 'system prompt must list available persona IDs')
     assert.deepEqual(result.toolCounts, {
       http_send: 1, hmac_sign: 0, read_source: 1, grep_source: 1, repo_bash: 0, verify_chain: 1, fork_branch: 1, race_burst: 0,
+      code_graph: 0, mint_canary: 0, check_canary: 0, browser_verify: 0, submit_verify_script: 0, verify_corroborated: 0,
     })
   } finally {
     rmSync(root, { recursive: true, force: true })

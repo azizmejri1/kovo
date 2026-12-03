@@ -21,7 +21,7 @@
  * expected selectors, credentials, or the held-out salt.
  */
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -390,6 +390,10 @@ export function extractLoopbackOrigins(value: unknown, underPorts = false, out: 
 }
 
 export function parseReadyLine(line: string): string[] | undefined {
+  return parseReadyPayload(line)?.origins
+}
+
+function parseReadyPayload(line: string): { origins: string[]; personas: string[] } | undefined {
   const trimmed = line.trim()
   const m = /^(?:HRPULSE_READY|KOVO_BENCH_READY)\s+(\{.*\})$/.exec(trimmed)
   const body = m ? m[1] : trimmed.startsWith('{') ? trimmed : undefined
@@ -398,7 +402,11 @@ export function parseReadyLine(line: string): string[] | undefined {
     const parsed = JSON.parse(body) as Record<string, unknown>
     if (!m && parsed.ready !== true) return undefined
     const origins = extractLoopbackOrigins(parsed)
-    return origins.length ? origins : undefined
+    if (!origins.length) return undefined
+    const personas = Array.isArray(parsed.personas)
+      ? parsed.personas.filter((p): p is string => typeof p === 'string' && p.includes(':'))
+      : []
+    return { origins, personas }
   } catch {
     return undefined
   }
@@ -406,9 +414,12 @@ export function parseReadyLine(line: string): string[] | undefined {
 
 interface SarifResultLike {
   ruleId?: unknown
-  properties?: { kovo?: { status?: unknown; cwe?: unknown; category?: unknown } }
+  message?: { text?: unknown }
+  properties?: { kovo?: { status?: unknown; cwe?: unknown; category?: unknown; endpoint?: unknown } }
   locations?: Array<{ logicalLocations?: Array<{ fullyQualifiedName?: unknown }> }>
 }
+
+const SARIF_MSG_ENDPOINT_RE = /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/[^\s():,"']+)/
 
 /** SARIF (written by `kovo scan`) → grader findings. Only runtime-confirmed results count as `confirmed`. */
 export function sarifToFindings(sarif: unknown): BenchFinding[] {
@@ -423,6 +434,11 @@ export function sarifToFindings(sarif: unknown): BenchFinding[] {
       if (!kovo || typeof r.ruleId !== 'string' || r.ruleId.startsWith('KOVO-COVERAGE')) continue
       const fqn = r.locations?.[0]?.logicalLocations?.[0]?.fullyQualifiedName
       let endpoint = typeof fqn === 'string' ? fqn.split('::').slice(2).join('::') : ''
+      if ((!endpoint || endpoint === '/') && typeof kovo.endpoint === 'string' && kovo.endpoint.trim()) endpoint = kovo.endpoint.trim()
+      if ((!endpoint || endpoint === '/') && typeof r.message?.text === 'string') {
+        const msgMatch = SARIF_MSG_ENDPOINT_RE.exec(r.message.text)
+        if (msgMatch) endpoint = `${msgMatch[1]} ${msgMatch[2]}`
+      }
       let method = 'ANY'
       const mm = /^([A-Z]+)\s+(\S+)$/.exec(endpoint)
       if (mm) [, method, endpoint] = mm
@@ -450,24 +466,25 @@ function waitForExit(child: ChildProcess, timeoutMs: number): Promise<number> {
   })
 }
 
-export async function bootApp(boot: BootSpec, timeoutMs = 120_000): Promise<{ child: ChildProcess; origins: string[] }> {
+export async function bootApp(boot: BootSpec, timeoutMs = 120_000, extraEnv?: Readonly<Record<string, string>>): Promise<{ child: ChildProcess; origins: string[]; personas: string[] }> {
+  const env = { ...process.env, ...boot.env, ...(extraEnv ?? {}) }
   if (boot.pre) {
     mkdirSync(dirname(boot.pre.stdoutTo), { recursive: true })
-    const out = execFileSync(boot.pre.command[0], boot.pre.command.slice(1), { cwd: resolve(REPO_ROOT, boot.cwd), env: { ...process.env, ...boot.env }, encoding: 'utf8' })
+    const out = execFileSync(boot.pre.command[0], boot.pre.command.slice(1), { cwd: resolve(REPO_ROOT, boot.cwd), env, encoding: 'utf8' })
     writeFileSync(boot.pre.stdoutTo, out, { mode: 0o600 })
   }
   if (boot.manifestPath) mkdirSync(dirname(boot.manifestPath), { recursive: true })
   // Own process group: launchers such as `go run` exec a child server that must die with them (see stopApp).
   const child = spawn(boot.command[0], boot.command.slice(1), {
-    cwd: resolve(REPO_ROOT, boot.cwd), env: { ...process.env, ...boot.env }, stdio: ['ignore', 'pipe', 'ignore'], detached: true,
+    cwd: resolve(REPO_ROOT, boot.cwd), env, stdio: ['ignore', 'pipe', 'ignore'], detached: true,
   })
-  const origins = await new Promise<string[]>((res, rej) => {
+  const ready = await new Promise<{ origins: string[]; personas: string[] }>((res, rej) => {
     const deadline = setTimeout(() => rej(new Error('app_boot_timeout')), timeoutMs)
     let buf = ''
-    const done = (o: string[]): void => {
+    const done = (r: { origins: string[]; personas: string[] }): void => {
       clearTimeout(deadline)
       clearInterval(poll)
-      res(o)
+      res(r)
     }
     child.stdout!.on('data', (chunk: Buffer) => {
       if (boot.ready !== 'stdout-json') return
@@ -475,15 +492,15 @@ export async function bootApp(boot: BootSpec, timeoutMs = 120_000): Promise<{ ch
       const lines = buf.split('\n')
       buf = lines.pop() ?? ''
       for (const line of lines) {
-        const o = parseReadyLine(line)
-        if (o) return done(o)
+        const r = parseReadyPayload(line)
+        if (r) return done(r)
       }
     })
     const poll = setInterval(() => {
       if (boot.ready !== 'manifest-file' || !boot.manifestPath || !existsSync(boot.manifestPath)) return
       try {
         const o = extractLoopbackOrigins(JSON.parse(readFileSync(boot.manifestPath, 'utf8')))
-        if (o.length) done(o)
+        if (o.length) done({ origins: o, personas: [] })
       } catch {
         // Manifest is written atomically; a partial read just retries on the next tick.
       }
@@ -497,7 +514,7 @@ export async function bootApp(boot: BootSpec, timeoutMs = 120_000): Promise<{ ch
     await stopApp(child)
     throw err
   })
-  return { child, origins }
+  return { child, origins: ready.origins, personas: ready.personas }
 }
 
 /** Signals the launcher's whole process group (never just the wrapper), escalating to SIGKILL after 5s. */
@@ -552,15 +569,21 @@ function terminateLiveChildren(): void {
 async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: string = REPO_ROOT): Promise<BenchRun> {
   const started = Date.now()
   const run: BenchRun = { targetId: t.targetId, mode: t.mode, status: 'error', findings: [] }
-  let app: { child: ChildProcess; origins: string[] } | undefined
+  let app: { child: ChildProcess; origins: string[]; personas: string[] } | undefined
+  let personaDir: string | undefined
   try {
     mkdirSync(t.outputDir, { recursive: true, mode: 0o700 })
     let argv = t.scanArgv.map((a, i) => (i > 0 && HARNESS_PATH_FLAGS.has(t.scanArgv[i - 1]) ? resolve(REPO_ROOT, a) : a))
     if (t.boot) {
-      app = await bootApp(t.boot)
+      personaDir = mkdtempSync(join(tmpdir(), 'kovo-bench-personas-'))
+      app = await bootApp(t.boot, 120_000, { KOVO_BENCH_PERSONA_DIR: personaDir })
       liveChildren.add(app.child)
       const origins = app.origins
       argv = argv.flatMap((a, i) => (a === '--origin' && argv[i + 1] === '<origin:booted>' ? origins.flatMap((o) => ['--origin', o]) : a === '<origin:booted>' ? [] : [a]))
+      if (app.personas.length > 0) {
+        if (!argv.includes('--tier')) argv.push('--tier', '3')
+        for (const p of app.personas) argv.push('--persona', p)
+      }
     }
     // FRONT DOOR: `kovo scan` as a subprocess; never an in-process engine import.
     const logFd = openSync(join(t.outputDir, 'scan.log'), 'w', 0o600)
@@ -591,6 +614,9 @@ async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: str
     if (app) {
       liveChildren.delete(app.child)
       await stopApp(app.child)
+    }
+    if (personaDir) {
+      try { rmSync(personaDir, { recursive: true, force: true }) } catch { /* ignore cleanup errors */ }
     }
   }
   run.durationSec = Math.round((Date.now() - started) / 100) / 10

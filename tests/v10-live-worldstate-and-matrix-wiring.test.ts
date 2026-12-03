@@ -238,3 +238,50 @@ test('3b: a turn with no tool calls still records one durable host note (turnsUs
   assert.ok(lmRes.turnsExecuted > 0)
   assert.equal(lm.length, lmRes.turnsExecuted, 'every counted lead-market turn (specialist or focused) is recorded')
 })
+
+test('4: maybeRunV9Option7Engine threads dataAccessObligations to Option7Engine and emits matrixSweep/leadMarket/spendController counts', async () => {
+  const prevMatrix = process.env.KOVO_V10_MATRIX_SWEEP
+  process.env.KOVO_V10_MATRIX_SWEEP = '1'
+  try {
+    let completedDetail: Record<string, unknown> | undefined
+    const seenSpecialistUsers: string[] = []
+    const ok = await maybeRunV9Option7Engine({
+      storage: {
+        event: (_runId, kind, _msg, detail) => { if (kind === 'v9.option7.completed') completedDetail = detail },
+        listEndpoints: () => [],
+        run: () => ({ id: 'run-obl-thread', approvedPersonaIds: ['org-a:owner', 'org-b:owner'], budgetRequests: 50, budgetUsd: 2 }),
+      },
+      routes: [
+        { routeKey: `${ORIGIN} GET /api/projects`, origin: ORIGIN, method: 'GET', pathTemplate: '/api/projects', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+        { routeKey: `${ORIGIN} POST /graphql`, origin: ORIGIN, method: 'POST', pathTemplate: '/graphql', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      ],
+      principals: PRINCIPALS,
+      allowedOrigins: [ORIGIN],
+      leadMarketEnabled: true,
+      hasReasoningPool: true,
+      budgetUsd: 2,
+      codeAuditHypotheses: [],
+      dataAccessObligations: [{
+        id: 'obl_gql_project', kind: 'unscoped_entity_lookup', language: 'typescript',
+        file: 'server/graphql.ts', line: 10, model: 'Project', enclosingSymbol: 'resolveNode',
+        missingPredicates: ['organizationId'], secondaryFkFields: [],
+        severityHint: 'high', summary: 'Project lookup missing organizationId predicate',
+      }],
+      v9Transport: async () => ({ status: 404, exchangeId: 'ex-1', headers: {}, bodyText: '{"error":"not_found"}' }),
+      v9Verifier: async () => ({ verified: false, reason: 'clean' }),
+      v9TurnDriver: async req => {
+        if (req.branchId.startsWith('specialist_')) seenSpecialistUsers.push(lastUserOf(req))
+        return [{ tool: 'complete', summary: 'done' }]
+      },
+    }, { id: 'run-obl-thread' })
+    assert.equal(ok, true)
+    assert.ok(seenSpecialistUsers.some(u => u.includes('server/graphql.ts') || u.includes('Project')), 'dataAccessObligations must reach LeadMarket specialists')
+    assert.ok(completedDetail && typeof completedDetail === 'object', 'v9.option7.completed event must be emitted')
+    assert.ok(completedDetail!.matrixSweep && typeof completedDetail!.matrixSweep === 'object', 'completed event must include matrixSweep counts')
+    assert.ok(completedDetail!.leadMarket && typeof completedDetail!.leadMarket === 'object', 'completed event must include leadMarket counts')
+    assert.ok(completedDetail!.spendController && typeof completedDetail!.spendController === 'object', 'completed event must include spendController stats')
+  } finally {
+    if (prevMatrix === undefined) delete process.env.KOVO_V10_MATRIX_SWEEP
+    else process.env.KOVO_V10_MATRIX_SWEEP = prevMatrix
+  }
+})
