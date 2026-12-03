@@ -3,9 +3,10 @@
  * Contract-Change Diff Lint (`cq-3-merge-gate` / `R2-03`, plans/claude_quality_2.md §3).
  *
  * Inspects a git diff for edits to:
- *   1. Exported tunable/cap constants (`*_DEFAULT`, `*_BUDGET`, `*_MS`, `*_CAP`, `*_MAX_*`,
- *      `MAX_*`, `*_IN_FLIGHT`, `*_RPS`, `*_LIMIT`, plus camelCase `default*`/`max*` tunables)
- *      in `src/server/**`, `src/domain.ts`, or `scripts/benchmark-core.ts`, OR
+ *   1. Exported tunable/cap constants (`*_DEFAULT`, `*_DEFAULTS`, `*_BUDGET`, `*_MS`, `*_CAP`,
+ *      `*_MAX_*`, `MAX_*`, `*_IN_FLIGHT`, `*_RPS`, `*_LIMIT`, plus camelCase `default*`/`max*`
+ *      tunables) in `src/server/**`, `src/domain.ts`, or `scripts/benchmark-core.ts` — including
+ *      property lines inside multi-line `export const *_DEFAULTS = { ... }` objects — OR
  *   2. Numeric literals inside `assert.*` lines of gate, precision-kernel, `tests/r2-*`,
  *      `tests/r3-*`, or `tests/*security*` test suites.
  *
@@ -63,6 +64,10 @@ export interface ParsedDiffHunk {
   newStart: number
   removed: Array<{ lineNo: number; text: string }>
   added: Array<{ lineNo: number; text: string }>
+  /** Git funcname section text after the closing `@@` (enclosing top-level declaration, if any). */
+  section?: string
+  /** Ordered hunk body (context, removed, added) so enclosing-scope state can be tracked. */
+  body?: Array<{ op: ' ' | '-' | '+'; text: string; oldLineNo: number; newLineNo: number }>
 }
 
 export interface ParsedDiffFile {
@@ -178,9 +183,21 @@ export interface CheckGitRepoOptions {
 export const EXTENDED_CONTRACT_TEST_RE = /^tests\/(?:r2-|r3-|.*security).*\.test\.ts$/
 
 const SCREAMING_TUNABLE_EXPORT_RE =
-  /^\s*export\s+(?:const|let)\s+((?:[A-Z][A-Z0-9_]*_(?:DEFAULT|BUDGET|MS|CAP|IN_FLIGHT|RPS|LIMIT)|(?:[A-Z][A-Z0-9_]*_)?MAX_[A-Z0-9_]+))\b[^=]*=\s*(.+)$/
+  /^\s*export\s+(?:const|let)\s+((?:[A-Z][A-Z0-9_]*_(?:DEFAULTS?|BUDGET|MS|CAP|IN_FLIGHT|RPS|LIMIT)|(?:[A-Z][A-Z0-9_]*_)?MAX_[A-Z0-9_]+))\b[^=]*=\s*(.+)$/
 const CAMEL_TUNABLE_EXPORT_RE =
   /^\s*export\s+(?:const|let)\s+((?:(?:default|max)[A-Z][A-Za-z0-9]*|[a-z][A-Za-z0-9]*(?:Default|Budget|Ms|Cap|InFlight|Rps|Limit)))\b[^=]*=\s*(.+)$/
+/**
+ * Opener of a multi-line exported `*_DEFAULTS` object (`export const FOO_DEFAULTS = {` /
+ * `= Object.freeze({`). Property lines inside it are tunables keyed by the object symbol.
+ */
+const DEFAULTS_OBJECT_OPEN_RE =
+  /^\s*export\s+(?:const|let)\s+([A-Z][A-Z0-9_]*_DEFAULTS)\b[^=]*=\s*(?:Object\.freeze\(\s*)?\{\s*(?:\/\/.*)?$/
+/** A non-indented, non-blank, non-comment line closes any enclosing top-level object. */
+const TOP_LEVEL_LINE_RE = /^[^\s/*]/
+/** Git truncates funcname sections (~80 bytes); a truncated `*_DEFAULTS` opener still seeds scope. */
+const DEFAULTS_OBJECT_SECTION_PREFIX_RE = /^\s*export\s+(?:const|let)\s+([A-Z][A-Z0-9_]*_DEFAULTS)\b[^}]*$/
+const COMMENT_ONLY_LINE_RE = /^\s*(?:\/\/|\/\*|\*)/
+const OBJECT_PROPERTY_LINE_RE = /^\s+([A-Za-z_$][\w$]*|'[^']*'|"[^"]*")\s*:\s*(.*)$/
 const FUNCTION_RHS_RE = /^(?:async\s+)?(?:\(|function\b|<[^>]+>\s*\()/
 const ASSERT_CALL_RE = /\bassert\.[A-Za-z_]\w*\s*\(/
 const NUMERIC_LITERAL_RE = /(?<![A-Za-z0-9_$])(?:\d[\d_]*(?:\.[\d_]+)?|\.\d[\d_]*)(?![A-Za-z0-9_$])/g
@@ -351,6 +368,80 @@ export function isTunableSourceFile(relPath: string): boolean {
   return norm.endsWith('.ts')
 }
 
+function normalizeObjectLine(text: string): string {
+  if (COMMENT_ONLY_LINE_RE.test(text)) return ''
+  return normalizeRhs(text.replace(/\/\*.*?\*\//g, ' ')).replace(/\s+/g, ' ').replace(/[,;]+$/, '').trim()
+}
+
+/**
+ * Detect edited property lines inside multi-line exported `*_DEFAULTS` objects. Tracks the
+ * enclosing object on the old and new side independently (seeded from the hunk's git funcname
+ * section, then updated by opener / top-level lines in hunk order). Pure formatting (numeric
+ * separators, trailing commas, whitespace, comments) is ignored; newly added properties are
+ * ignored like newly added constants.
+ */
+function detectDefaultsObjectEdits(file: string, hunk: ParsedDiffHunk): ContractChangeHit[] {
+  if (!hunk.body || hunk.body.length === 0) return []
+  const section = hunk.section ?? ''
+  const seed =
+    DEFAULTS_OBJECT_OPEN_RE.exec(section) ??
+    (section.length >= 76 ? DEFAULTS_OBJECT_SECTION_PREFIX_RE.exec(section) : null)
+  let oldSym: string | null = seed ? seed[1]! : null
+  let newSym: string | null = oldSym
+  type Entry = { lineNo: number; text: string; norm: string }
+  const removed = new Map<string, Map<string, Entry[]>>()
+  const added = new Map<string, Map<string, Entry[]>>()
+  const push = (bucket: Map<string, Map<string, Entry[]>>, sym: string, key: string, entry: Entry) => {
+    let byKey = bucket.get(sym)
+    if (!byKey) bucket.set(sym, (byKey = new Map()))
+    const list = byKey.get(key)
+    if (list) list.push(entry)
+    else byKey.set(key, [entry])
+  }
+  const step = (sym: string | null, text: string): string | null => {
+    const opener = DEFAULTS_OBJECT_OPEN_RE.exec(text)
+    if (opener) return opener[1]!
+    if (TOP_LEVEL_LINE_RE.test(text)) return null
+    return sym
+  }
+  for (const line of hunk.body) {
+    const text = line.text
+    const prevOld = oldSym
+    const prevNew = newSym
+    if (line.op !== '+') oldSym = step(oldSym, text)
+    if (line.op !== '-') newSym = step(newSym, text)
+    if (line.op === ' ') continue
+    const sym = line.op === '-' ? prevOld : prevNew
+    // Only lines strictly inside the object body count (not the opener / closer themselves).
+    if (!sym || (line.op === '-' ? oldSym : newSym) !== sym) continue
+    const norm = normalizeObjectLine(text)
+    if (norm.length === 0) continue
+    const prop = OBJECT_PROPERTY_LINE_RE.exec(text)
+    const key = prop ? prop[1]!.replace(/^['"]|['"]$/g, '') : ''
+    const entry: Entry = { lineNo: line.op === '-' ? line.oldLineNo : line.newLineNo, text: text.trim(), norm }
+    push(line.op === '-' ? removed : added, sym, key, entry)
+  }
+  const hits: ContractChangeHit[] = []
+  for (const [sym, byKey] of removed) {
+    for (const [key, before] of byKey) {
+      const after = added.get(sym)?.get(key) ?? []
+      const beforeNorms = before.map(e => e.norm).sort()
+      const afterNorms = after.map(e => e.norm).sort()
+      if (isSubMultiset(beforeNorms, afterNorms)) continue
+      hits.push({
+        kind: 'tunable_constant_change',
+        id: sym,
+        file,
+        line: after[0]?.lineNo ?? before[0]!.lineNo,
+        symbol: sym,
+        before: before.map(e => e.text).join(' '),
+        after: after.length > 0 ? after.map(e => e.text).join(' ') : '(removed)',
+      })
+    }
+  }
+  return hits
+}
+
 function matchTunableExport(line: string): { symbol: string; rhs: string } | null {
   const m1 = SCREAMING_TUNABLE_EXPORT_RE.exec(line)
   if (m1) return { symbol: m1[1]!, rhs: m1[2]!.trim() }
@@ -435,11 +526,11 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
       continue
     }
     if (rawLine.startsWith('@@ ')) {
-      const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(rawLine)
+      const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)$/.exec(rawLine)
       if (match && currentFile) {
         oldLine = Number(match[1])
         newLine = Number(match[2])
-        currentHunk = { oldStart: oldLine, newStart: newLine, removed: [], added: [] }
+        currentHunk = { oldStart: oldLine, newStart: newLine, removed: [], added: [], section: match[3] ?? '', body: [] }
         currentFile.hunks.push(currentHunk)
       }
       continue
@@ -447,11 +538,14 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
     if (!currentHunk) continue
     if (rawLine.startsWith('-') && !rawLine.startsWith('---')) {
       currentHunk.removed.push({ lineNo: oldLine, text: rawLine.slice(1) })
+      currentHunk.body?.push({ op: '-', text: rawLine.slice(1), oldLineNo: oldLine, newLineNo: newLine })
       oldLine += 1
     } else if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
       currentHunk.added.push({ lineNo: newLine, text: rawLine.slice(1) })
+      currentHunk.body?.push({ op: '+', text: rawLine.slice(1), oldLineNo: oldLine, newLineNo: newLine })
       newLine += 1
     } else if (rawLine.startsWith(' ')) {
+      currentHunk.body?.push({ op: ' ', text: rawLine.slice(1), oldLineNo: oldLine, newLineNo: newLine })
       oldLine += 1
       newLine += 1
     }
@@ -520,6 +614,7 @@ export function detectContractChanges(
             })
           }
         }
+        hits.push(...detectDefaultsObjectEdits(fileEntry.file, hunk))
       }
 
       if (gateTest) {

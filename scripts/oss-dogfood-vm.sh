@@ -64,7 +64,8 @@ readonly OSS_OPTIONAL_PLUGIN_FUNCS=(seed_four_personas)
 # Persona matrix shared with benchmarks/advisory-replay/schema.ts PERSONA_MATRIX.
 readonly OSS_PERSONA_MATRIX=(anon org_a_owner org_a_member org_b_owner)
 readonly OSS_AUTH_PERSONAS=(org_a_owner org_a_member org_b_owner)
-# v10 Phase 2 opt-in engine flags (all default-OFF). Only these exact NAME=1 assignments are ever forwarded into
+# v10 Phase 2 engine flags (all default-ON in the product since cf62a8cf; `NAME=0` opts out at the product level).
+# The switches below only pin an explicit NAME=1; only these exact NAME=1 assignments are ever forwarded into
 # the scan's `docker exec` environment; the driver re-validates them against the same allowlist.
 readonly OSS_FEATURE_FLAG_ALLOWLIST=(KOVO_V10_LEAD_MARKET KOVO_V10_MATRIX_SWEEP KOVO_V9_BROWSER_DISCOVERY KOVO_V10_POLICY_LEADS)
 
@@ -131,7 +132,8 @@ Scan:
   --budget-requests <n>    Max brokered requests, 1-50000 (default: 10000)
   --model <id>             OpenRouter model id (default: deepseek/deepseek-v4.1-flash-1017)
 
-v10 Phase 2 engine flags (all default OFF; forwarded only into the scan's environment):
+v10 Phase 2 engine flags (all default-ON in the product; setting NAME=0 opts out there. These switches
+only pin an explicit NAME=1, forwarded only into the scan's environment):
   --lead-market            KOVO_V10_LEAD_MARKET=1 (SpendController lead market)
   --matrix-sweep           KOVO_V10_MATRIX_SWEEP=1 (authorization matrix sweep)
   --policy-leads           KOVO_V10_POLICY_LEADS=1 (whole-app RBAC/policy lead extractor)
@@ -232,7 +234,8 @@ parse_args() {
   done
 }
 
-# Space-separated NAME=1 engine flag assignments for the scan (empty when every flag is OFF, the default).
+# Space-separated NAME=1 engine flag pins for the scan (empty when no switch is passed; the product then applies
+# its own defaults, which are default-ON for all four v10 Phase 2 flags).
 oss_feature_flags() {
   local -a flags=()
   [[ "$OSS_LEAD_MARKET" -eq 1 ]] && flags+=(KOVO_V10_LEAD_MARKET=1)

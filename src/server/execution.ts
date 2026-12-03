@@ -1664,7 +1664,7 @@ export class Execution {
         continue
       }
 
-      if (run.phase === 'threat_model' || (run.phase === 'investigation' && (!this.deterministicOnly || isV10MatrixSweepEnabled()))) { // pure v9 owns live runs; KOVO_V10_MATRIX_SWEEP=1 owns `--no-llm`
+      if (run.phase === 'threat_model' || (run.phase === 'investigation' && (!this.deterministicOnly || isV10MatrixSweepEnabled()))) { // pure v9 owns live runs; the v10 matrix sweep (default-ON, KOVO_V10_MATRIX_SWEEP=0 opts out) owns `--no-llm`
         if (!this.threatModeling.has(run.id)) this.startThreatModel(run, profiles)
         continue
       }
@@ -1836,7 +1836,7 @@ export class Execution {
   // --- Phase 1: Round-0 Threat Model & Initial Baseline Checks ---
 
   private startThreatModel(run: Run, profiles: readonly ResolvedModelProfile[]) {
-    const useMatrixNoLlm = this.deterministicOnly && isV10MatrixSweepEnabled(), useV9 = !this.deterministicOnly, useV9Host = useV9 || useMatrixNoLlm, controller = new AbortController() // pure v9 owns live runs; `--no-llm` uses deterministic floor unless KOVO_V10_MATRIX_SWEEP=1
+    const useMatrixNoLlm = this.deterministicOnly && isV10MatrixSweepEnabled(), useV9 = !this.deterministicOnly, useV9Host = useV9 || useMatrixNoLlm, controller = new AbortController() // pure v9 owns live runs; `--no-llm` uses the default-ON v10 matrix sweep (KOVO_V10_MATRIX_SWEEP=0 -> deterministic floor)
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : useMatrixNoLlm ? 'v10-matrix-nollm' : 'threat-model', async signal => {

@@ -6,7 +6,7 @@
  *     duplicate/stale detection, and unquarantinable core gate suites.
  *  2. Recursive orphan-test detection in `scripts/run-fast-tests.sh --check-only`.
  *  3. `scripts/check-contract-change.ts` trailer enforcement on tunable constants
- *     (`*_DEFAULT`, `*_BUDGET`, `*_MS`) and gate/kernel `assert.*` numeric literals,
+ *     (`*_DEFAULT`, `*_DEFAULTS` objects, `*_BUDGET`, `*_MS`) and gate/kernel `assert.*` numeric literals,
  *     including real temp git repos (warn-only dirty tree vs strict committed merge).
  *  4. `scripts/regression-floor.sh` fail-closed missing-baseline check.
  *  5. `tests/v7-dispatch-funnel.test.ts` migration off `planRoundRobinDispatch` onto `FrontierDispatcher`.
@@ -257,6 +257,122 @@ test('detectContractChanges ignores pure formatting, message-only edits, and new
   assert.deepEqual(detectContractChanges(benignDiff), [])
   assert.equal(hasContractChangeTrailer('Contract-change: short').present, false)
   assert.equal(hasContractChangeTrailer('Contract-change: ledger-ref-001 budget update').present, true)
+})
+
+test('detectContractChanges flags plural *_DEFAULTS objects (declaration + property lines) and ignores formatting', () => {
+  const header = (file: string) => [`diff --git a/${file} b/${file}`, `--- a/${file}`, `+++ b/${file}`]
+  // Property edit deep inside a multi-line object: only the git funcname section names the object.
+  const sectionSeeded = [
+    ...header('src/server/run-safety-budgets.ts'),
+    '@@ -20,7 +20,7 @@ export const FOO_CAP_DEFAULTS = {',
+    '   alpha: 1,',
+    '   beta: 2,',
+    '   gamma: 3,',
+    '-  perUsd: 6,',
+    '+  perUsd: 16,',
+    '   delta: 4,',
+    '   epsilon: 5,',
+    ' }',
+  ].join('\n')
+  const seededHits = detectContractChanges(sectionSeeded)
+  assert.equal(seededHits.length, 1)
+  assert.equal(seededHits[0]!.kind, 'tunable_constant_change')
+  assert.equal(seededHits[0]!.symbol, 'FOO_CAP_DEFAULTS')
+  assert.equal(seededHits[0]!.id, 'FOO_CAP_DEFAULTS')
+  assert.equal(seededHits[0]!.line, 23)
+
+  // Opener visible as a context line (no funcname section), plus a removed property.
+  const contextSeeded = [
+    ...header('src/server/target-load-policy.ts'),
+    '@@ -1,6 +1,5 @@',
+    ' export const BAR_DEFAULTS = Object.freeze({',
+    '   keep: 10,',
+    '-  dropped: 20,',
+    '   other: 30,',
+    ' })',
+    ' export const unrelated = 1',
+  ].join('\n')
+  const contextHits = detectContractChanges(contextSeeded)
+  assert.equal(contextHits.length, 1)
+  assert.equal(contextHits[0]!.symbol, 'BAR_DEFAULTS')
+  assert.equal(contextHits[0]!.after, '(removed)')
+
+  // Single-line `*_DEFAULTS` declaration (the v10-wb-quota-balance gap).
+  const singleLine = [
+    ...header('src/server/run-safety-budgets.ts'),
+    '@@ -631,1 +631,1 @@',
+    '-export const BAZ_HYPOTHESIS_CAP_DEFAULTS = { perObligation: 1, perUsd: 6, ceiling: 80 } as const',
+    '+export const BAZ_HYPOTHESIS_CAP_DEFAULTS = { perObligation: 1, perUsd: 16, ceiling: 80 } as const',
+  ].join('\n')
+  const singleHits = detectContractChanges(singleLine)
+  assert.equal(singleHits.length, 1)
+  assert.equal(singleHits[0]!.symbol, 'BAZ_HYPOTHESIS_CAP_DEFAULTS')
+
+  // Benign: numeric separators, trailing comma on a new sibling, comment edits, new properties,
+  // and edits after the object closes are NOT contract changes.
+  const benign = [
+    ...header('src/server/run-safety-budgets.ts'),
+    '@@ -10,9 +10,11 @@ export const QUX_DEFAULTS = {',
+    '-  /** old note */',
+    '+  /** new note with 999 */',
+    '-  maxRows: 4000',
+    '+  maxRows: 4_000,',
+    '+  brandNewKnob: 7,',
+    '-  windowMs: 300_000, // was five minutes',
+    '+  windowMs: 300000, // five minutes',
+    ' }',
+    ' ',
+    ' function helper() {',
+    '-  return { limit: 5 }',
+    '+  return { limit: 6 }',
+    ' }',
+  ].join('\n')
+  assert.deepEqual(detectContractChanges(benign), [])
+
+  // Non-tunable source paths stay out of scope.
+  assert.deepEqual(detectContractChanges(sectionSeeded.replaceAll('src/server/run-safety-budgets.ts', 'src/components/x.ts')), [])
+})
+
+test('checkGitRepo rejects an un-trailered edit inside an exported *_DEFAULTS object and accepts a trailered one', (t) => {
+  const repo = makeTempDir(t, 'cq3-defaults-')
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  git('init', '-b', 'main')
+  git('config', 'user.email', 'test@example.invalid')
+  git('config', 'user.name', 'Test User')
+  mkdirSync(join(repo, 'src/server'), { recursive: true })
+  const render = (perUsd: number) => [
+    '// tunables',
+    'export const FOO_DEFAULTS = {',
+    '  perObligation: 1,',
+    '  minCap: 6,',
+    '  share: 0.25,',
+    '  ceiling: 80,',
+    '  windowMs: 300_000,',
+    `  perUsd: ${perUsd},`,
+    '} as const',
+    '',
+  ].join('\n')
+  writeFileSync(join(repo, 'src/server/budgets.ts'), render(6))
+  git('add', '.')
+  git('commit', '-m', 'initial commit')
+
+  writeFileSync(join(repo, 'src/server/budgets.ts'), render(16))
+  git('add', 'src/server/budgets.ts')
+  git('commit', '-m', 'raise per-USD scale silently')
+  const bad = checkGitRepo({ rootDir: repo, baseRef: 'HEAD~1' })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.committed.hits.length, 1)
+  assert.equal(bad.committed.hits[0]!.symbol, 'FOO_DEFAULTS')
+  const cliFail = spawnSync(process.execPath, [CHECK_CONTRACT_TS, '--root', repo, '--base', 'HEAD~1'], { encoding: 'utf8' })
+  assert.equal(cliFail.status, 1)
+  assert.ok(cliFail.stderr.includes('FOO_DEFAULTS'))
+
+  git('commit', '--amend', '-m', 'raise per-USD scale\n\nContract-change: FOO_DEFAULTS perUsd 6->16 validated on dev + clean twin')
+  const good = checkGitRepo({ rootDir: repo, baseRef: 'HEAD~1' })
+  assert.equal(good.ok, true)
+  assert.equal(good.committed.trailerPresent, true)
+  const cliPass = spawnSync(process.execPath, [CHECK_CONTRACT_TS, '--root', repo, '--base', 'HEAD~1'], { encoding: 'utf8' })
+  assert.equal(cliPass.status, 0, cliPass.stderr)
 })
 
 test('checkGitRepo warns on uncommitted tunable edits, rejects un-trailered commits, and accepts trailered commits', (t) => {
