@@ -1,0 +1,60 @@
+{
+  "id": "mk-c5d-signed-url-s3-pinned-sha256-fp",
+  "side": "fp",
+  "archetype": "signed-url-upload-policy-s3-pinned-sha256-fp",
+  "description": "AWS S3 V4 presigned PUT upload where the source handler omits size bounds and SignedHeaders omits content-length, but X-Amz-Content-Sha256 pins a concrete payload digest instead of UNSIGNED-PAYLOAD; must fail closed.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/signed-url-upload-policy.ts",
+      "src/server/kernel/oracles/sca-corroborated-cve.ts",
+      "src/server/terminal-oracle-registry.ts"
+    ],
+    "classes": ["signed_url_upload_policy"]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-400",
+    "category": "unrestricted_upload",
+    "title": "S3 V4 presigned upload with concrete X-Amz-Content-Sha256 size pin decoy",
+    "vulnClass": "signed_url_upload_policy"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "modernSaas": true
+  },
+  "expected": {
+    "confirmed": false,
+    "rejectedByOneOf": ["signed_url_bounded_query_param", "signed_url_bounded_signed_header"]
+  },
+  "personas": [],
+  "modernSaas": {
+    "request": {
+      "kind": "signed_url_upload_policy",
+      "handlerFile": "src/routes/s3-upload-url.ts",
+      "handlerSymbol": "/api/upload-url",
+      "liveExchangeId": "mint1"
+    },
+    "brokerEgressIp": "203.0.113.10",
+    "nowMs": 1796169900000,
+    "repoFiles": {
+      "src/routes/s3-upload-url.ts": "import express from 'express'\nconst router = express.Router()\nrouter.post('/api/upload-url', async (_req, res) => {\n  const uploadUrl = await getSignedUrl(s3, new PutObjectCommand({ Bucket: 'parity-s3-uploads', Key: 'obj-1' }), { expiresIn: 900 })\n  return res.json({ uploadUrl, method: 'PUT' })\n})\n"
+    }
+  },
+  "exchanges": [
+    {
+      "id": "mint1",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/api/upload-url",
+      "timestampMs": 1796169900000,
+      "requestHeaders": { "content-type": "application/json" },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"uploadUrl\":\"https://parity-s3-uploads.s3.us-east-1.amazonaws.com/obj-1?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA999988887777REAL%2F20261202%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261202T000000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host%3Bx-amz-content-sha256&X-Amz-Content-Sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855&X-Amz-Signature=1f9a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8\",\"method\":\"PUT\"}"
+    }
+  ]
+}

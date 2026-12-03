@@ -414,6 +414,46 @@ describe('Oracle 3: evaluateXffRateLimitBypass (@kernel)', () => {
       spoofed: makeXffExchange({ hostWitness: witness('bd-s1'), ts: NOW_MS + 3000, requestBodyHash: '22222222222222222222222222222222', requestHeaders: { 'content-type': 'application/json', 'X-Forwarded-For': '198.51.100.77' }, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '9' } }),
     }))
     assert.equal(diffBody.rejectedBy, 'xff_request_body_mismatch')
+
+    const baseRealIpHeaders = { 'content-type': 'application/json', 'x-real-ip': '203.0.113.10' }
+    const smuggledRealIpHeaders = {
+      'content-type': 'application/json',
+      'x-forwarded-for': '198.51.100.7',
+      'X-Real-IP': '198.51.100.7',
+      'x-real-ip': '203.0.113.10',
+    }
+    const dupCaseHeader = evaluateXffRateLimitBypass(makeXffInput({
+      baseline: [
+        makeXffExchange({ hostWitness: witness('dc-b1'), ts: NOW_MS, requestHeaders: baseRealIpHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '9', 'RateLimit-Reset': '60' } }),
+        makeXffExchange({ hostWitness: witness('dc-b2'), ts: NOW_MS + 1000, requestHeaders: baseRealIpHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '8', 'RateLimit-Reset': '59' } }),
+        makeXffExchange({ hostWitness: witness('dc-b3'), ts: NOW_MS + 2000, requestHeaders: baseRealIpHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '7', 'RateLimit-Reset': '58' } }),
+      ],
+      spoofed: makeXffExchange({ hostWitness: witness('dc-s1'), ts: NOW_MS + 3000, requestHeaders: smuggledRealIpHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '9', 'RateLimit-Reset': '60' } }),
+      spoofedFollowUp: makeXffExchange({ hostWitness: witness('dc-s2'), ts: NOW_MS + 4000, requestHeaders: smuggledRealIpHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '8', 'RateLimit-Reset': '59' } }),
+      postSpoofControl: makeXffExchange({ hostWitness: witness('dc-c1'), ts: NOW_MS + 5000, requestHeaders: baseRealIpHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '6', 'RateLimit-Reset': '55' } }),
+    }))
+    assert.equal(dupCaseHeader.confirmed, false)
+    assert.equal(dupCaseHeader.rejectedBy, 'xff_request_headers_asymmetric')
+    assert.equal(dupCaseHeader.evidence.header, '<duplicate>')
+
+    const nonStringDupHeaders = {
+      'content-type': 'application/json',
+      'x-forwarded-for': '198.51.100.7',
+      'X-Real-IP': ['198.51.100.7'] as unknown as string,
+      'x-real-ip': '203.0.113.10',
+    }
+    const nonStringHeaderRes = evaluateXffRateLimitBypass(makeXffInput({
+      baseline: [
+        makeXffExchange({ hostWitness: witness('ns-b1'), ts: NOW_MS, requestHeaders: baseRealIpHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '9', 'RateLimit-Reset': '60' } }),
+        makeXffExchange({ hostWitness: witness('ns-b2'), ts: NOW_MS + 1000, requestHeaders: baseRealIpHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '8', 'RateLimit-Reset': '59' } }),
+        makeXffExchange({ hostWitness: witness('ns-b3'), ts: NOW_MS + 2000, requestHeaders: baseRealIpHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '7', 'RateLimit-Reset': '58' } }),
+      ],
+      spoofed: makeXffExchange({ hostWitness: witness('ns-s1'), ts: NOW_MS + 3000, requestHeaders: nonStringDupHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '9', 'RateLimit-Reset': '60' } }),
+      spoofedFollowUp: makeXffExchange({ hostWitness: witness('ns-s2'), ts: NOW_MS + 4000, requestHeaders: nonStringDupHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '8', 'RateLimit-Reset': '59' } }),
+      postSpoofControl: makeXffExchange({ hostWitness: witness('ns-c1'), ts: NOW_MS + 5000, requestHeaders: baseRealIpHeaders, responseHeaders: { 'RateLimit-Limit': '10', 'RateLimit-Remaining': '6', 'RateLimit-Reset': '55' } }),
+    }))
+    assert.equal(nonStringHeaderRes.confirmed, false)
+    assert.equal(nonStringHeaderRes.rejectedBy, 'xff_request_headers_asymmetric')
   })
 
   it('FP #6 (Med): rejects epoch X-RateLimit-Reset = floor((spoofTs + 500) / 1000) under 1000ms skew margin, non-epoch ts, and unbranded witness', () => {
