@@ -1,30 +1,14 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 8,
+  "maxQuarantinedCases": 5,
   "maxKernelVerdictQuarantinedCases": 2,
   "entries": [
-    {
-      "file": "tests/v3-protocol-browser.test.ts",
-      "testName": "v3 ScopedBrowser & browser_chain: 100% broker-proxied, out-of-scope abort, fill/click/wait_for_selector/dom_xss_sink_hook",
-      "assertionLocation": "tests/v3-protocol-browser.test.ts:556:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Environment-dependent: passes with real Chromium (node --test), but run-fast-tests hides Playwright browsers from backend suites (PLAYWRIGHT_BROWSERS_PATH=/nonexistent); needs UI-tier pinning by the run-fast-tests lease owner.",
-      "expires": "2026-12-26"
-    },
     {
       "file": "tests/v4-m2-broker-browser-probes.test.ts",
       "testName": "M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate",
       "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:872:1",
       "ownerStream": "r3-05-kernel-lane",
       "reason": "src-blocked (kernel, src/server/proof-receipt.ts extractRequestParamValue): the receipt boolean rule re-extracts the injected param from query/form/JSON carriers only, so an XML-element (or header) carrier never byte-matches its host-minted boolean pair ('baseline request param does not equal host-minted baseValue'); proof-kernel/boolean-differential.ts extractBooleanParamValue already reads XML/header. Only the XML leg remains under this name; form/timing/public-gate coverage runs unquarantined in the sibling M2.7 test.",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-cut3e-retire.test.ts",
-      "testName": "Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through browser_sink, produces schema-valid recordSpec, retests, and fails closed when patched",
-      "assertionLocation": "tests/v7-cut3e-retire.test.ts:358:1",
-      "ownerStream": "v7-triage",
-      "reason": "Environment-dependent only: the browserSessionSeam clean-trace fix (floor-recipe-engine.ts) makes this pass under plain node --test with real Chromium, but run-fast-tests hides Playwright browsers from backend suites (PLAYWRIGHT_BROWSERS_PATH sentinel) and this case launches Chromium indirectly via src. Needs a UI_TIER_PINNED row in scripts/run-fast-tests.sh (run-fast-tests lease owner), like tests/v3-protocol-browser.test.ts.",
       "expires": "2026-12-26"
     },
     {
@@ -47,16 +31,8 @@
     },
     {
       "file": "tests/v8-q33-econ-and-state.test.ts",
-      "testName": "host hydration works across dual_tenant_abac, temporal_revocation, cryptographic_scope_replay, parser_cache_differential, and cross_surface_pivot",
-      "assertionLocation": "tests/v8-q33-econ-and-state.test.ts:312:1",
-      "ownerStream": "v8-triage",
-      "reason": "Test-fixable but deferred: 4/5 family fixtures predate host-derived oracle contracts (dual_tenant_abac actor tenancy actor_not_dual_tenant, temporal_revocation terminal control, cryptographic_scope_replay missing_signature_digest_binding, parser_cache_differential no_request_differential); cross_surface_pivot passes. crypto family overlaps kernel-quarantined v8-q25.",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q33-econ-and-state.test.ts",
       "testName": "hydration NEVER forges missing/tampered records or trusts client-spoofed stub fields",
-      "assertionLocation": "tests/v8-q33-econ-and-state.test.ts:257:1",
+      "assertionLocation": "tests/v8-q33-econ-and-state.test.ts:264:1",
       "ownerStream": "v8-triage",
       "reason": "src-blocked (kernel, src/server/v8-oracle-hydrate.ts hydrateEconomic): an unresolvable cited action ID (actions: ['gx-act-200','gx-ghost']) is now silently dropped (hydrateRecordArrayField -> undefined, filtered by isRecObj) instead of failing closed with missing_action_N_record; the receipt confirms. Regressed in 5d5dd3e0 (Track A2 primitive collapse). Other negative cases in this test still pass.",
       "expires": "2026-12-26"

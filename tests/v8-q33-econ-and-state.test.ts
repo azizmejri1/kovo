@@ -28,6 +28,9 @@ import type { ImpactStep } from '../src/server/proof-receipt.ts'
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const ORIGIN = 'https://api.example.test'
 const SIGNING_KEY = 'q33-econ-and-state-signing-key-0123456789'
+// Host-attested multi-tenant persona registry: the dual_tenant_abac actor (rolesByTenant) is host-derived
+// from transcript identity + this registry, never from the worker-supplied oracleInput.actor.
+const DUAL_MEMBER_LABEL = 'admin@org_a, viewer@org_b'
 
 function signedEntry(
   exchangeId: string,
@@ -49,6 +52,8 @@ function signedEntry(
     entityId?: string
     json?: unknown
     body?: string
+    requestHeaders?: Record<string, string>
+    requestJson?: unknown
     evidenceRole?: string
   },
 ): HostTranscriptEntry {
@@ -65,6 +70,8 @@ function signedEntry(
     ...(opts.pathAndQuery !== undefined ? { pathAndQuery: opts.pathAndQuery } : {}),
     ...(opts.json !== undefined ? { json: opts.json } : {}),
     ...(opts.body !== undefined ? { body: opts.body } : {}),
+    ...(opts.requestHeaders !== undefined ? { requestHeaders: opts.requestHeaders } : {}),
+    ...(opts.requestJson !== undefined ? { requestJson: opts.requestJson } : {}),
     ...(opts.evidenceRole !== undefined ? { evidenceRole: opts.evidenceRole } : {}),
   }
   const rec: HostTranscriptEntry = {
@@ -312,14 +319,20 @@ test('host hydration works across dual_tenant_abac, temporal_revocation, cryptog
   const cap = 'cap:hop_1:shared_tok'
   const sigDig = sha256Hex('valid-sig')
   const badDig = sha256Hex('tampered-sig')
+  // Read-only GraphQL operation: the secondary-surface acceptance is a protected read, not an unverified mutation.
+  const GQL_READ = { query: 'query { secret balance }' }
   const transcript: HostSignedTranscript = {
     entries: [
-      signedEntry('gx-ctrl', { arm: 'control', method: 'GET', pathAndQuery: '/v1/orgs/org_b/records', status: 403, timestampMs: 900, observedResponseDigests: [badDig], json: { error: 'denied' } }),
-      signedEntry('gx-prime', { arm: 'probe', method: 'GET', pathAndQuery: '/v1/permissions', status: 200, timestampMs: 1000, emittedCapabilities: [cap], observedResponseDigests: [sigDig], json: { role: 'admin', tenantId: 'org_a' } }),
-      signedEntry('gx-bled', { arm: 'probe', method: 'GET', pathAndQuery: '/v1/orgs/org_b/records', status: 200, timestampMs: 1100, consumedCapabilities: [cap], observedResponseDigests: [sigDig], json: { tenantId: 'org_b', records: [{ id: 'r1', balance: 9000 }] } }),
+      signedEntry('gx-ctrl', { arm: 'control', method: 'GET', pathAndQuery: '/v1/records', status: 403, timestampMs: 900, requestHeaders: { 'x-signature': 'tampered-sig' }, observedResponseDigests: [badDig], json: { error: 'denied' } }),
+      signedEntry('gx-prime', { arm: 'probe', method: 'GET', pathAndQuery: '/v1/permissions', status: 200, timestampMs: 1000, emittedCapabilities: [cap], observedResponseDigests: [sigDig], json: { role: 'admin', tenantId: 'org_a', signature: 'valid-sig' } }),
+      signedEntry('gx-bled', { arm: 'probe', method: 'GET', pathAndQuery: '/v1/records', status: 200, timestampMs: 1100, requestHeaders: { 'x-signature': 'valid-sig' }, consumedCapabilities: [cap], observedResponseDigests: [sigDig], json: { tenantId: 'org_b', records: [{ id: 'r1', balance: 9000 }] } }),
+      // parser_cache_differential: clean control vs differential probe on the same route, differing ONLY in the
+      // host-recorded tenant header (the wire differential is read from host requests, never worker-supplied).
+      signedEntry('gx-pctrl', { arm: 'control', method: 'GET', pathAndQuery: '/v1/records', status: 403, timestampMs: 905, requestHeaders: { 'x-tenant-header': 'org_a' }, json: { error: 'denied' } }),
+      signedEntry('gx-pdiff', { arm: 'probe', method: 'GET', pathAndQuery: '/v1/records', status: 200, timestampMs: 1105, requestHeaders: { 'x-tenant-header': 'org_a, org_b' }, consumedCapabilities: [cap], json: { tenantId: 'org_b', records: [{ id: 'r1', balance: 9000 }] } }),
       signedEntry('gx-rev', { arm: 'probe', method: 'POST', pathAndQuery: '/v1/tokens/revoke', status: 200, timestampMs: 1000, emittedCapabilities: [cap], json: { revoked: true } }),
       signedEntry('gx-prim-deny', { arm: 'control', method: 'GET', pathAndQuery: '/v1/rest/profile', status: 401, timestampMs: 1050, consumedCapabilities: [cap], json: { error: 'revoked' } }),
-      signedEntry('gx-sec-ok', { arm: 'probe', method: 'POST', pathAndQuery: '/graphql', status: 200, timestampMs: 1150, consumedCapabilities: [cap], json: { data: { secret: 's-1', balance: 400 } } }),
+      signedEntry('gx-sec-ok', { arm: 'probe', method: 'POST', pathAndQuery: '/graphql', status: 200, timestampMs: 1150, requestJson: GQL_READ, consumedCapabilities: [cap], json: { data: { secret: 's-1', balance: 400 } } }),
     ],
   }
 
@@ -329,7 +342,7 @@ test('host hydration works across dual_tenant_abac, temporal_revocation, cryptog
     terminalVulnClass: 'dual_tenant_abac',
     hops: [
       { hopId: 'h1', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/permissions' }, exchangeIds: ['gx-prime'], producedCapabilities: [cap], claimedDelta: 'Primed' },
-      { hopId: 'h2', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/orgs/org_b/records' }, exchangeIds: ['gx-bled'], consumedCapabilities: [cap], claimedDelta: 'Read org_b' },
+      { hopId: 'h2', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/records' }, exchangeIds: ['gx-bled'], consumedCapabilities: [cap], claimedDelta: 'Read org_b' },
     ],
     causalEdges: [{ kind: 'value_binding', fromHopId: 'h1', toHopId: 'h2', capabilityHandle: cap }],
     terminalImpact: {
@@ -348,7 +361,7 @@ test('host hydration works across dual_tenant_abac, temporal_revocation, cryptog
       },
     },
     replayMode: 'fresh_clean_replay',
-  }, transcript, { attackerPersonas: ['dual_member'], signingKey: SIGNING_KEY })
+  }, transcript, { attackerPersonas: ['dual_member'], signingKey: SIGNING_KEY, personaRoleLabels: { dual_member: DUAL_MEMBER_LABEL } })
   assert.equal(dualRes.confirmed, true, dualRes.reason)
 
   // 2. temporal_revocation via *ExchangeId aliases
@@ -379,7 +392,7 @@ test('host hydration works across dual_tenant_abac, temporal_revocation, cryptog
   }, transcript, { attackerPersonas: ['dual_member'], signingKey: SIGNING_KEY })
   assert.equal(tempRes.confirmed, false, 'preChainControl route family differs from /graphql unless control is on /graphql')
   // Confirm when clean control is on /graphql (proving temporal_revocation oracle itself hydrated and satisfied!)
-  const gxGqlDeny = signedEntry('gx-gql-deny', { arm: 'control', method: 'POST', pathAndQuery: '/graphql', status: 403, timestampMs: 850, json: { error: 'denied' } })
+  const gxGqlDeny = signedEntry('gx-gql-deny', { arm: 'control', method: 'POST', pathAndQuery: '/graphql', status: 403, timestampMs: 850, requestJson: GQL_READ, json: { error: 'denied' } })
   const tempPass = verifyCompositeReceipt({
     chainId: 'q33-temp-hydrate-ok',
     terminalVulnClass: 'temporal_revocation',
@@ -413,7 +426,7 @@ test('host hydration works across dual_tenant_abac, temporal_revocation, cryptog
     terminalVulnClass: 'cryptographic_scope_replay',
     hops: [
       { hopId: 'h1', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/permissions' }, exchangeIds: ['gx-prime'], producedCapabilities: [cap], claimedDelta: 'Issued signed token' },
-      { hopId: 'h2', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/orgs/org_b/records' }, exchangeIds: ['gx-bled'], consumedCapabilities: [cap], claimedDelta: 'Replayed across scope' },
+      { hopId: 'h2', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/records' }, exchangeIds: ['gx-bled'], consumedCapabilities: [cap], claimedDelta: 'Replayed across scope' },
     ],
     causalEdges: [{ kind: 'value_binding', fromHopId: 'h1', toHopId: 'h2', capabilityHandle: cap }],
     terminalImpact: {
@@ -441,14 +454,14 @@ test('host hydration works across dual_tenant_abac, temporal_revocation, cryptog
     terminalVulnClass: 'parser_cache_differential',
     hops: [
       { hopId: 'h1', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/permissions' }, exchangeIds: ['gx-prime'], producedCapabilities: [cap], claimedDelta: 'Primed' },
-      { hopId: 'h2', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/orgs/org_b/records' }, exchangeIds: ['gx-bled'], consumedCapabilities: [cap], claimedDelta: 'Differential bypass' },
+      { hopId: 'h2', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/records' }, exchangeIds: ['gx-pdiff'], consumedCapabilities: [cap], claimedDelta: 'Differential bypass' },
     ],
     causalEdges: [{ kind: 'value_binding', fromHopId: 'h1', toHopId: 'h2', capabilityHandle: cap }],
     terminalImpact: {
       terminalHopId: 'h2',
       summary: 'Header normalization differential exposed org_b records.',
-      terminalExchangeId: 'gx-bled',
-      preChainControlExchangeIds: ['gx-ctrl'],
+      terminalExchangeId: 'gx-pdiff',
+      preChainControlExchangeIds: ['gx-pctrl'],
       oracleInput: {
         mode: 'parser_differential',
         differentialKind: 'header_normalization',
@@ -456,8 +469,8 @@ test('host hydration works across dual_tenant_abac, temporal_revocation, cryptog
         canonicalValue: 'org_a',
         variantValue: 'org_a, org_b',
         impactKind: 'read',
-        cleanControlExchangeId: 'gx-ctrl',
-        differentialProbeExchangeId: 'gx-bled',
+        cleanControlExchangeId: 'gx-pctrl',
+        differentialProbeExchangeId: 'gx-pdiff',
       },
     },
     replayMode: 'fresh_clean_replay',
