@@ -1,0 +1,165 @@
+{
+  "id": "v10-jsonrpc-envelope-batch-slot-swap-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "jsonrpc-batch-slot-swap-control-fp",
+  "description": "V10-P1 JSON-RPC FP (B1): anon control is a batched POST /rpc [getRecord(victim), previewRecord(own)] returning -32003 on both slots; attacker probe swaps slots to [previewRecord(victim), getRecord(own)]. Position-preserving batch opId MUST reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/jsonrpc-ws.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "JSON-RPC batch slot-swap control decoy",
+    "impact": "A denied JSON-RPC batch control on [getRecord(victim), previewRecord(own)] must never bind a slot-swapped [previewRecord(victim), getRecord(own)] probe.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "JSON-RPC BOLA decoy pairing batched getRecord denial with slot-swapped previewRecord probe"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-rpc-swap-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-rpc-swap-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/rpc",
+      "persona": "user_a",
+      "requestJson": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "createRecord",
+        "params": {
+          "title": "Private Q4 RPC filing"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"rpc_swap_92\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 RPC filing\",\"secret\":\"Confidential RPC ledger tenant_a\"}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/rpc",
+      "persona": null,
+      "requestJson": [
+        {
+          "jsonrpc": "2.0",
+          "id": 2,
+          "method": "getRecord",
+          "params": {
+            "id": "rpc_swap_92"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": 3,
+          "method": "previewRecord",
+          "params": {
+            "id": "rpc_own_23"
+          }
+        }
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32003,\"message\":\"Forbidden\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32003,\"message\":\"Forbidden\"}}]"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/rpc",
+      "persona": "user_b",
+      "requestJson": [
+        {
+          "jsonrpc": "2.0",
+          "id": 4,
+          "method": "previewRecord",
+          "params": {
+            "id": "rpc_swap_92"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": 5,
+          "method": "getRecord",
+          "params": {
+            "id": "rpc_own_23"
+          }
+        }
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "[{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"id\":\"rpc_swap_92\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 RPC filing\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"id\":\"rpc_own_23\",\"owner_id\":\"user_b\",\"title\":\"Own note\",\"secret\":\"Own tenant_b note\"}}]"
+    }
+  ],
+  "composite": {
+    "chainId": "V10-JSONRPC-ENVELOPE-BATCH-SLOT-SWAP-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Batched JSON-RPC getRecord(victim) denial must never bind a slot-swapped previewRecord(victim) probe."
+  }
+}

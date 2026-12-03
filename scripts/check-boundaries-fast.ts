@@ -106,7 +106,6 @@ export const EGRESS_CALL_ALLOWLIST: Readonly<Record<string, number>> = Object.fr
   'src/server/broker.ts': Number.POSITIVE_INFINITY,
   'src/server/runtime/llm/provider.ts': Number.POSITIVE_INFINITY,
   'src/server/persona-auth.ts': Number.POSITIVE_INFINITY,
-  'src/server/web-search-tool.ts': 1,
   'src/server/verify-rpc.ts': 0,
 })
 

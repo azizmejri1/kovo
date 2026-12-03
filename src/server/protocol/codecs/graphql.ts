@@ -1,7 +1,8 @@
 /**
  * V10-P1 GraphQL codec — decodes `{ operationName, query, variables }` envelopes (POST JSON, GET query
  * params, `application/graphql` bodies, batched arrays, persisted-query hashes) into a canonical
- * `gql:<query|mutation|subscription>:<sorted root fields | opName>` operation id, and classifies the
+ * `gql:<query|mutation|subscription>:<sorted root fields | opName>` operation id (position-preserving
+ * for batches; full hash for persisted queries; root fragment spreads resolved), and classifies the
  * classic `200 + errors[]` response so an authorization denial is never counted as a succeeding read.
  *
  * Defensive QA framing only. Pure, synchronous, zero I/O, zero dependencies; a bounded hand-rolled
@@ -11,12 +12,24 @@ import type { ArgSlot, CodecRequestMatch, CodecResponseDecode, ProtocolRequestVi
 import { classifyErrorObject, headerCI, isRecord, isSubstantive, outcomeFromHttpStatus, parseJsonLoose, slotsFromRecord, worstOutcome } from './rest.ts'
 
 type GqlOpType = 'query' | 'mutation' | 'subscription'
-interface GqlOperation { readonly type: GqlOpType; readonly name?: string; readonly rootFields: string[] }
+export interface GraphqlSlotSelection { readonly field: string; readonly responseKey: string }
+export interface GraphqlSlotInfo {
+  readonly opId: string
+  readonly type: GqlOpType | 'persisted'
+  readonly rootSelections: readonly GraphqlSlotSelection[]
+  readonly normalizedQuery: string | null
+  readonly persistedHash: string | null
+  readonly canonicalSignature: string
+  /** True when the tokenizer hit `MAX_QUERY_CHARS`/`MAX_TOKENS` or fragment expansion hit `MAX_FRAG_DEPTH`/cycle (fail-closed). */
+  readonly truncated: boolean
+}
+interface GqlOperation { readonly type: GqlOpType; readonly name?: string; readonly rootFields: string[]; readonly rootSelections: GraphqlSlotSelection[]; readonly truncated: boolean }
 interface GqlEnvelope { readonly query?: string; readonly operationName?: string; readonly variables?: Record<string, unknown>; readonly persistedHash?: string }
 
 const MAX_QUERY_CHARS = 65_536
 const MAX_TOKENS = 8_192
 const MAX_BATCH = 32
+const MAX_FRAG_DEPTH = 8
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 const NAME_START_RE = /[A-Za-z_]/
 const NAME_CHAR_RE = /[A-Za-z0-9_]/
@@ -24,7 +37,7 @@ const GRAPHQL_PATH_SEGMENTS: ReadonlySet<string> = new Set(['graphql', 'gql', 'g
 const OP_KEYWORDS: ReadonlySet<string> = new Set(['query', 'mutation', 'subscription'])
 const PUNCT = '{}()[]:@$!=|&'
 
-function tokenize(src: string): string[] {
+function tokenize(src: string): { tokens: string[]; truncated: boolean } {
   const out: string[] = []
   const n = Math.min(src.length, MAX_QUERY_CHARS)
   let i = 0
@@ -41,7 +54,7 @@ function tokenize(src: string): string[] {
     if (NAME_START_RE.test(c)) { let j = i + 1; while (j < n && NAME_CHAR_RE.test(src[j]!)) j += 1; out.push(src.slice(i, j)); i = j; continue }
     i += 1
   }
-  return out
+  return { tokens: out, truncated: src.length > MAX_QUERY_CHARS || i < n }
 }
 
 function skipBalanced(t: readonly string[], i: number, open: string, close: string): number {
@@ -58,40 +71,77 @@ function skipDirectives(t: readonly string[], j: number): number {
   return j
 }
 
-/** Root selection-set field names (aliases resolved to field names; inline fragments flattened; spreads as `...Name`). */
-function readSelection(t: readonly string[], start: number): { fields: string[]; next: number } {
-  const fields: string[] = []
+/** Root selection-set fields (aliases map `responseKey -> field`; inline fragments flattened; spreads recorded as `...Name` for fragment resolution). */
+function readSelection(t: readonly string[], start: number): { selections: GraphqlSlotSelection[]; next: number } {
+  const selections: GraphqlSlotSelection[] = []
   let j = start + 1
   while (j < t.length && t[j] !== '}') {
     const tok = t[j]!
     if (tok === '...') {
       j += 1
       if (t[j] === 'on') j += 2
-      else if (t[j] !== undefined && NAME_RE.test(t[j]!)) { fields.push(`...${t[j]}`); j += 1 }
+      else if (t[j] !== undefined && NAME_RE.test(t[j]!)) { const sp = `...${t[j]}`; selections.push({ field: sp, responseKey: sp }); j += 1 }
       j = skipDirectives(t, j)
-      if (t[j] === '{') { const inner = readSelection(t, j); fields.push(...inner.fields); j = inner.next }
+      if (t[j] === '{') { const inner = readSelection(t, j); selections.push(...inner.selections); j = inner.next }
       continue
     }
     if (!NAME_RE.test(tok)) { j += 1; continue }
     let field = tok
+    const responseKey = tok
     j += 1
     if (t[j] === ':' && t[j + 1] !== undefined && NAME_RE.test(t[j + 1]!)) { field = t[j + 1]!; j += 2 }
-    if (field !== '__typename') fields.push(field)
+    if (field !== '__typename') selections.push({ field, responseKey })
     if (t[j] === '(') j = skipBalanced(t, j, '(', ')')
     j = skipDirectives(t, j)
     if (t[j] === '{') j = skipBalanced(t, j, '{', '}')
   }
-  return { fields, next: j + 1 }
+  return { selections, next: j + 1 }
 }
 
-function parseOperations(query: string): GqlOperation[] {
-  const t = tokenize(query)
-  const ops: GqlOperation[] = []
+/** Cycle-safe, depth-bounded resolution of root fragment spreads (`...FragName`) into their real root selections; sets `state.truncated` on depth overflow or cycle. */
+function resolveFragmentSpreads(
+  raw: readonly GraphqlSlotSelection[], fragments: ReadonlyMap<string, readonly GraphqlSlotSelection[]>, state: { truncated: boolean }, seen: ReadonlySet<string> = new Set(), depth = 0,
+): GraphqlSlotSelection[] {
+  if (depth > MAX_FRAG_DEPTH) { state.truncated = true; return [] }
+  const out: GraphqlSlotSelection[] = []
+  for (const s of raw) {
+    if (s.field.startsWith('...')) {
+      const name = s.field.slice(3)
+      const target = fragments.get(name)
+      if (target && !seen.has(name)) {
+        const nextSeen = new Set(seen); nextSeen.add(name)
+        out.push(...resolveFragmentSpreads(target, fragments, state, nextSeen, depth + 1))
+      } else if (target && seen.has(name)) {
+        state.truncated = true
+      } else {
+        out.push(s)
+      }
+    } else {
+      out.push(s)
+    }
+  }
+  return out
+}
+
+function parseOperations(query: string): { ops: GqlOperation[]; truncated: boolean } {
+  const { tokens: t, truncated: tokTrunc } = tokenize(query)
+  const rawOps: Array<{ type: GqlOpType; name?: string; rawSelections: GraphqlSlotSelection[] }> = []
+  const fragments = new Map<string, GraphqlSlotSelection[]>()
   let i = 0
   while (i < t.length) {
     const tok = t[i]!
-    if (tok === '{') { const sel = readSelection(t, i); ops.push({ type: 'query', rootFields: sel.fields }); i = sel.next; continue }
-    if (tok === 'fragment') { while (i < t.length && t[i] !== '{') i += 1; i = skipBalanced(t, i, '{', '}'); continue }
+    if (tok === '{') { const sel = readSelection(t, i); rawOps.push({ type: 'query', rawSelections: sel.selections }); i = sel.next; continue }
+    if (tok === 'fragment') {
+      const fragName = t[i + 1] !== undefined && NAME_RE.test(t[i + 1]!) ? t[i + 1]! : undefined
+      i += 2
+      while (i < t.length && t[i] !== '{') i = t[i] === '(' ? skipBalanced(t, i, '(', ')') : i + 1
+      if (i < t.length) {
+        const sel = readSelection(t, i)
+        if (fragName) fragments.set(fragName, sel.selections)
+        i = sel.next
+      }
+      continue
+    }
     if (!OP_KEYWORDS.has(tok)) { i += 1; continue }
     const type = tok as GqlOpType
     i += 1
@@ -99,10 +149,15 @@ function parseOperations(query: string): GqlOperation[] {
     while (i < t.length && t[i] !== '{') i = t[i] === '(' ? skipBalanced(t, i, '(', ')') : i + 1
     if (i >= t.length) break
     const sel = readSelection(t, i)
-    ops.push({ type, ...(name !== undefined ? { name } : {}), rootFields: sel.fields })
+    rawOps.push({ type, ...(name !== undefined ? { name } : {}), rawSelections: sel.selections })
     i = sel.next
   }
-  return ops
+  const ops = rawOps.map(op => {
+    const state = { truncated: tokTrunc }
+    const rootSelections = resolveFragmentSpreads(op.rawSelections, fragments, state)
+    return { type: op.type, ...(op.name !== undefined ? { name: op.name } : {}), rootSelections, rootFields: rootSelections.map(s => s.field), truncated: state.truncated }
+  })
+  return { ops, truncated: tokTrunc || ops.some(o => o.truncated) }
 }
 
 /** A record given inline or as a JSON-encoded string (GET query params); `undefined` otherwise. */
@@ -117,7 +172,8 @@ function envelopeOf(raw: unknown): GqlEnvelope | null {
   const variables = recordOrJson(raw.variables)
   const ext = recordOrJson(raw.extensions)
   const pq = recordOrJson(ext?.persistedQuery)
-  const persistedHash = typeof pq?.sha256Hash === 'string' ? pq.sha256Hash.trim().toLowerCase() : undefined
+  const rawHash = typeof pq?.sha256Hash === 'string' ? pq.sha256Hash.trim().toLowerCase() : ''
+  const persistedHash = rawHash.length > 0 ? rawHash : undefined
   const query = typeof raw.query === 'string' ? raw.query : undefined
   if (query === undefined && persistedHash === undefined) return null
   return {
@@ -126,36 +182,159 @@ function envelopeOf(raw: unknown): GqlEnvelope | null {
   }
 }
 
-function selectOperation(env: GqlEnvelope): GqlOperation | null {
-  if (env.query === undefined) return null
-  const ops = parseOperations(env.query)
-  if (ops.length === 0) return null
-  return (env.operationName ? ops.find(o => o.name === env.operationName) : undefined) ?? ops[0]!
+function selectOperation(env: GqlEnvelope): { op: GqlOperation | null; multiOp: boolean; truncated: boolean } {
+  if (env.query === undefined) return { op: null, multiOp: false, truncated: false }
+  const { ops, truncated } = parseOperations(env.query)
+  if (ops.length === 0) {
+    // If padding truncated the query before any operation token, keep a synthetic truncated slot so GraphQL paths fail closed instead of dropping to REST.
+    return truncated
+      ? { op: { type: 'mutation', rootFields: [], rootSelections: [], truncated: true }, multiOp: false, truncated: true }
+      : { op: null, multiOp: false, truncated: false }
+  }
+  const op = (env.operationName ? ops.find(o => o.name === env.operationName) : undefined) ?? ops[0]!
+  return { op, multiOp: ops.length > 1, truncated: truncated || op.truncated }
 }
 
+/** Canonical opId: persisted queries ALWAYS key on full `sha256Hash` (never client-chosen `operationName`). */
 function opIdOf(env: GqlEnvelope, op: GqlOperation | null): string {
-  if (!op) return `gql:persisted:${env.operationName ?? (env.persistedHash ?? 'unknown').slice(0, 16)}`
+  if (!op) return `gql:persisted:${env.persistedHash ?? 'unknown'}`
+  if (op.truncated && op.rootFields.length === 0) return 'gql:truncated'
   const fields = [...new Set(op.rootFields)].sort()
   return `gql:${op.type}:${fields.length > 0 ? fields.join(',') : (op.name ?? env.operationName ?? 'anonymous')}`
 }
 
-/** Decode a GraphQL request; `null` when the request is not GraphQL-shaped. */
-export function decodeGraphqlRequest(req: ProtocolRequestView): CodecRequestMatch | null {
+interface ParsedGqlRequest {
+  readonly isBatch: boolean
+  readonly pairs: ReadonlyArray<{ readonly env: GqlEnvelope; readonly op: GqlOperation | null; readonly multiOp: boolean; readonly truncated: boolean }>
+}
+
+function parseGraphqlRequestView(req: ProtocolRequestView): ParsedGqlRequest | null {
   const segs = req.pathTemplate.toLowerCase().split('/').filter(Boolean)
   const gqlPath = segs.some(s => GRAPHQL_PATH_SEGMENTS.has(s))
   const ct = headerCI(req.headers, 'content-type').toLowerCase()
   let raws: unknown[]
-  if (ct.includes('application/graphql') && typeof req.bodyText === 'string') raws = [{ query: req.bodyText, ...req.query }]
+  // For `application/graphql`, body ALWAYS wins over URL `?query=` so a query param cannot spoof a mutation as a read.
+  if (ct.includes('application/graphql') && typeof req.bodyText === 'string') raws = [{ ...req.query, query: req.bodyText }]
   else if (Array.isArray(req.bodyJson)) raws = req.bodyJson.slice(0, MAX_BATCH)
   else if (isRecord(req.bodyJson)) raws = [req.bodyJson]
   else raws = typeof req.query.query === 'string' || typeof req.query.extensions === 'string' ? [req.query] : []
   const envs = raws.map(envelopeOf)
   if (envs.length === 0 || envs.some(e => e === null)) return null
-  const pairs = (envs as GqlEnvelope[]).map(env => ({ env, op: selectOperation(env) }))
+  const pairs = (envs as GqlEnvelope[]).map(env => ({ env, ...selectOperation(env) }))
   if (pairs.some(p => p.op === null && (p.env.persistedHash === undefined || !gqlPath))) return null
   if (!gqlPath && pairs.some(p => p.op !== null && p.op.rootFields.length === 0)) return null
+  return { isBatch: Array.isArray(req.bodyJson), pairs }
+}
+
+/** Per-slot GraphQL inspection for confirmation-kernel binding (per-slot query/hash signature + resolved root fields). */
+export function inspectGraphqlRequestView(req: ProtocolRequestView): GraphqlSlotInfo[] | null {
+  const parsed = parseGraphqlRequestView(req)
+  if (!parsed) return null
+  return parsed.pairs.map(({ env, op, multiOp, truncated }) => {
+    const normalizedQuery = typeof env.query === 'string' ? env.query.replace(/\s+/g, ' ').trim() : null
+    const persistedHash = env.persistedHash ?? null
+    const opPart = multiOp ? `|op:${op?.name ?? ''}` : ''
+    const canonicalSignature = normalizedQuery !== null
+      ? `q:${normalizedQuery}${opPart}${persistedHash ? `|p:${persistedHash}` : ''}`
+      : `p:${persistedHash ?? 'unknown'}`
+    return {
+      opId: opIdOf(env, op),
+      type: op ? op.type : 'persisted',
+      rootSelections: op ? op.rootSelections : [],
+      normalizedQuery,
+      persistedHash,
+      canonicalSignature,
+      truncated,
+    }
+  })
+}
+
+/** Extract canonical GraphQL root-field / persisted-hash overlap tokens for public-route veto checks. */
+export function graphqlOverlapSets(slots: readonly GraphqlSlotInfo[], resJson: unknown, side: 'anon' | 'probe'): { typed: Set<string>; anyField: Set<string>; persisted: Set<string> } {
+  const typed = new Set<string>(), anyField = new Set<string>(), persisted = new Set<string>()
+  const items = Array.isArray(resJson) ? resJson : [resJson]
+  for (let i = 0; i < slots.length; i += 1) {
+    const slot = slots[i]!
+    const item = i < items.length && isRecord(items[i]) ? items[i] as Record<string, unknown> : undefined
+    const data = item && isRecord(item.data) ? item.data : undefined
+    const dataSubsKeys = data ? Object.keys(data).filter(k => k !== '__typename' && isSubstantive(data[k])) : []
+    if (side === 'anon') {
+      if (dataSubsKeys.length === 0) continue
+      for (const sel of slot.rootSelections) {
+        if (isSubstantive(data![sel.responseKey])) { typed.add(`${slot.type}:${sel.field}`); anyField.add(sel.field) }
+      }
+      if (slot.rootSelections.length === 0) {
+        for (const k of dataSubsKeys) anyField.add(k)
+        if (slot.persistedHash) persisted.add(slot.persistedHash)
+      }
+    } else {
+      let addedData = false
+      if (data) {
+        for (const sel of slot.rootSelections) {
+          if (isSubstantive(data[sel.responseKey])) { typed.add(`${slot.type}:${sel.field}`); anyField.add(sel.field); addedData = true }
+        }
+        if (!addedData) for (const k of dataSubsKeys) { anyField.add(k); addedData = true }
+      }
+      if (!addedData) for (const sel of slot.rootSelections) { typed.add(`${slot.type}:${sel.field}`); anyField.add(sel.field) }
+      if (slot.persistedHash) persisted.add(slot.persistedHash)
+    }
+  }
+  return { typed, anyField, persisted }
+}
+
+/** True iff every target GraphQL slot/root-field carries a typed denial error bound to that field (`path[0]`, or pathless ONLY when it is the sole root field). */
+export function graphqlResponseHasTypedTargetDenial(
+  slots: readonly GraphqlSlotInfo[] | null,
+  ctrlResJson: unknown,
+  isTypedError: (err: unknown) => boolean,
+  probeResJson?: unknown,
+): boolean {
+  if (!slots || slots.length === 0 || slots.some(s => s.truncated)) return false
+  const items = Array.isArray(ctrlResJson) ? ctrlResJson : [ctrlResJson]
+  if (items.length !== slots.length) return false
+  const pItems = probeResJson !== undefined ? (Array.isArray(probeResJson) ? probeResJson : [probeResJson]) : null
+  const dataSubsIndices = pItems && pItems.length === slots.length
+    ? slots.map((_, i) => i).filter(i => {
+      const pi = pItems[i]
+      const pd = isRecord(pi) && isRecord(pi.data) ? pi.data : undefined
+      return Boolean(pd && Object.entries(pd).some(([k, v]) => k !== '__typename' && isSubstantive(v)))
+    })
+    : []
+  const targetSlots = dataSubsIndices.length > 0 ? dataSubsIndices : slots.map((_, i) => i)
+  for (const i of targetSlots) {
+    const it = items[i], slot = slots[i]!
+    if (!isRecord(it) || !Array.isArray(it.errors)) return false
+    const typedErrs = it.errors.filter(isTypedError)
+    if (typedErrs.length === 0) return false
+    const pData = pItems && isRecord(pItems[i]) && isRecord((pItems[i] as Record<string, unknown>).data) ? (pItems[i] as Record<string, unknown>).data as Record<string, unknown> : undefined
+    const probeSubsKeys = pData ? Object.keys(pData).filter(k => k !== '__typename' && isSubstantive(pData[k])) : []
+    const cData = isRecord(it.data) ? it.data as Record<string, unknown> : undefined
+    const cDataKeys = cData ? Object.keys(cData).filter(k => k !== '__typename') : []
+    const selKeys = [...new Set(slot.rootSelections.map(s => s.responseKey))]
+    const targetKeys = probeSubsKeys.length > 0 ? probeSubsKeys : (selKeys.length > 0 ? selKeys : cDataKeys)
+    const soleRootField = slot.rootSelections.length === 1 || (slot.rootSelections.length === 0 && targetKeys.length <= 1 && cDataKeys.length <= 1)
+    if (targetKeys.length === 0) {
+      if (!typedErrs.some(err => !isRecord(err) || !Array.isArray(err.path) || err.path.length === 0)) return false
+      continue
+    }
+    for (const tk of targetKeys) {
+      const canonField = slot.rootSelections.find(s => s.responseKey === tk)?.field ?? tk
+      const bound = typedErrs.some(err => {
+        const p = isRecord(err) && Array.isArray(err.path) ? err.path : []
+        return p.length > 0 ? (typeof p[0] === 'string' && (p[0] === tk || p[0] === canonField)) : soleRootField
+      })
+      if (!bound) return false
+    }
+  }
+  return true
+}
+
+/** Decode a GraphQL request; `null` when the request is not GraphQL-shaped. */
+export function decodeGraphqlRequest(req: ProtocolRequestView): CodecRequestMatch | null {
+  const parsed = parseGraphqlRequestView(req)
+  if (!parsed) return null
+  const { isBatch, pairs } = parsed
   const location: ArgSlot['location'] = req.method === 'GET' ? 'query' : 'body'
-  const isBatch = Array.isArray(req.bodyJson)
   const subOperations = pairs.map(p => opIdOf(p.env, p.op))
   const args: Record<string, unknown> = {}
   const argSlots: ArgSlot[] = []
@@ -165,8 +344,9 @@ export function decodeGraphqlRequest(req: ProtocolRequestView): CodecRequestMatc
     for (const [k, v] of Object.entries(vars)) args[`${prefix}${k}`] = v
     argSlots.push(...slotsFromRecord(vars, location, prefix))
   })
-  const isReadOperation = pairs.every(p => p.op?.type === 'query')
-  const opId = isBatch ? `gql:batch:[${[...subOperations].sort().join('|')}]` : subOperations[0]!
+  const isReadOperation = pairs.every(p => (p.op ? p.op.type === 'query' : req.method === 'GET'))
+  // Position-preserving batch opId so slot swaps (`[getRecord, preview]` vs `[preview, getRecord]`) never collide.
+  const opId = isBatch ? `gql:batch:[${subOperations.join('|')}]` : subOperations[0]!
   return { opId, isReadOperation, ...(isBatch ? { isBatch: true, subOperations } : {}), args, argSlots }
 }
 
@@ -185,7 +365,8 @@ function decodeOne(result: unknown, status: number): OneDecode {
     if (!hit) continue
     if (hit.reason === 'message') {
       const root = isRecord(err) && Array.isArray(err.path) && typeof err.path[0] === 'string' ? err.path[0] : undefined
-      const targetEmpty = data === undefined || (root !== undefined ? !isSubstantive(data[root]) : !substantive)
+      // Only dismiss a message-only denial when it explicitly names a root field whose data IS substantive; pathless denials fail closed.
+      const targetEmpty = data === undefined || (root !== undefined ? !isSubstantive(data[root]) : true)
       if (!targetEmpty) continue
     }
     hits.push(hit)

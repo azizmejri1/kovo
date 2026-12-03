@@ -53,22 +53,12 @@ import {
   type MatrixCell,
 } from '../scripts/benchmark-agentic-matrix.ts'
 import {
-  buildRunEvidence,
-  evaluateCertification as evaluatePhase1Certification,
-  ingestFromDirs as ingestPhase1Dirs,
-  writePhase1CertifyLedgerRows,
-  type RealismRun,
-  type ReasonRun,
-  type ScorecardLike,
-} from '../scripts/certify-phase1.ts'
-import {
   evaluateV8Certification,
   normalizeCell as normalizeV8Cell,
   normalizeOssInputs,
   writeV8CertifyLedgerRows,
   type MultihopCellInput,
 } from '../scripts/certify-v8.ts'
-import { countFalsePositives } from '../scripts/benchmark-core.ts'
 import type { GroundTruth as RealisticGT, GroundTruthEntry as RealisticGTEntry } from '../benchmarks/realistic-bench/lib/types.ts'
 import type { GroundTruth as ReasonGT, GroundTruthEntry as ReasonGTEntry } from '../benchmarks/reason-bench/lib/types.ts'
 
@@ -186,10 +176,10 @@ describe('R2-05 #1: ratioOrNull & 3-state ScorecardReader', () => {
 })
 
 // ---------------------------------------------------------------------------
-// 2. Graders (realistic-bench & reason-bench) & benchmark-recall
+// 2. Graders (realistic-bench & reason-bench)
 // ---------------------------------------------------------------------------
 
-describe('R2-05 #2: realistic-bench, reason-bench, and benchmark-recall zero precision-1 defaults', () => {
+describe('R2-05 #2: realistic-bench and reason-bench zero precision-1 defaults', () => {
   test('realistic-bench grader and aggregator return null (never 1) on empty claims and keep rawPrecision distinct from headline precision', () => {
     const gt: RealisticGT = {
       schemaVersion: 1,
@@ -355,20 +345,6 @@ describe('R2-05 #2: realistic-bench, reason-bench, and benchmark-recall zero pre
     assert.equal(withDecoyFp.precision, 0.5)
     assert.equal(withDecoyFp.rawPrecision, 0.5)
   })
-
-  test('benchmark-recall counts unmatchedConfirmed as false positives', () => {
-    const traces = [
-      { id: 't1', isDecoy: false, surfaceDiscovered: true, hypothesisFormed: true, signalObserved: true, specSubmitted: true, confirmed: true },
-      { id: 'd1', isDecoy: true, surfaceDiscovered: true, hypothesisFormed: true, signalObserved: false, specSubmitted: false, confirmed: false },
-    ]
-    const breakdown = countFalsePositives(traces, {
-      includeBreakdown: true,
-      unmatchedConfirmed: [{ path: '/api/unlisted', probeClass: 'sqli_boolean', confirmed: true }],
-    })
-    assert.equal(breakdown.decoyFalsePositives, 0)
-    assert.equal(breakdown.unmatchedConfirmed, 1)
-    assert.equal(breakdown.total, 1)
-  })
 })
 
 // ---------------------------------------------------------------------------
@@ -508,134 +484,10 @@ describe('R2-05 #3: matrix aggregators, default per-run ledger writing & promoti
 })
 
 // ---------------------------------------------------------------------------
-// 4. Certifiers (certify-phase1 & certify-v8)
+// 4. Certifier (certify-v8)
 // ---------------------------------------------------------------------------
 
-describe('R2-05 #4: certify-phase1 & certify-v8 fail closed on empty/failed cells and expected reason targets', () => {
-  test('certify-phase1 never defaults empty precision to 1, marks failed_inert INVALID, and enforces expected reason targets', (t) => {
-    const dir = makeTmpDir(t, 'r205-phase1-')
-    // Empty scorecard that falsely reports precision: 1
-    const emptyCard: ScorecardLike = {
-      app: 'acme-saas',
-      seed: 1,
-      seedSet: 'dev',
-      mode: 'grey-box',
-      targets: 22,
-      confirmed: 0,
-      recall: 0,
-      precision: 1,
-      strictPrecision: 1,
-      decoyFalsePositives: 0,
-      unmatchedFalsePositives: 0,
-      vulns: [],
-    }
-    const ev = buildRunEvidence(emptyCard, null, [])
-    assert.equal(ev.cellState, 'ok_no_claims')
-    assert.equal(ev.precision, null)
-    assert.equal(ev.rawPrecision, null)
-    assert.equal(ev.strictPrecision, null)
-
-    // Ingesting a crashed/inert scorecard produces failed_inert
-    writeFileSync(join(dir, 'summary.json'), JSON.stringify([
-      { ...emptyCard, app: 'acme-saas', inert: true },
-    ]))
-    const ingested = ingestPhase1Dirs([dir], {})
-    assert.equal(ingested.runs.length, 1)
-    assert.equal(ingested.runs[0]!.cellState, 'failed_inert')
-    assert.equal(ingested.runs[0]!.precision, null)
-
-    // Evaluate certification with failed_inert realism cell -> INVALID + FAIL
-    const certFailedRealism = evaluatePhase1Certification(ingested.runs, [], {
-      mode: 'from-dir',
-      checkMatrix: false,
-      generatedAt: '2026-11-26T00:00:00.000Z',
-      gitSha: TEST_GIT_SHA,
-    })
-    assert.equal(certFailedRealism.status, 'INVALID')
-    assert.equal(certFailedRealism.failedCells, 1)
-    assert.equal(certFailedRealism.verdict, 'FAIL')
-    assert.ok(certFailedRealism.criteria.some(c => c.id === 'cell_validity' && c.status === 'FAIL'))
-    assert.equal(certFailedRealism.precision.worst, null)
-
-    // Reason-bench: 1 healthy app (14 targets, 7 confirmed) + 1 crashed/missing app ->
-    // denominator MUST stay 28 (expected targets), NOT shrink to 14 (which would fake 50% recall!)
-    const okRun: RealismRun = {
-      id: 'ok-1',
-      dir: '/syn',
-      file: null,
-      app: 'acme-saas',
-      seed: 1,
-      seedSet: 'dev',
-      mode: 'grey-box',
-      llm: 'agentic',
-      targets: 22,
-      confirmed: 10,
-      recall: 10 / 22,
-      precision: 1,
-      rawPrecision: 0.5,
-      strictPrecision: 0.5,
-      cellState: 'ok_with_claims',
-      cellConcurrency: 1,
-      workerConcurrency: 6,
-      incompatibleClassCount: 0,
-      misclassifiedFindingIds: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7', 'm8', 'm9', 'm10'],
-      decoyFalsePositives: 0,
-      unmatchedFalsePositives: 0,
-      confirmedKeys: Array.from({ length: 10 }, (_, i) => `site:acme-saas|s${i}`),
-      floor: { floorConfirmed: 8, floorLeadsConsumed: 4, floorLeadsEmitted: 4, floorLeadsQueued: 4, floorLeadsInvestigated: 4, source: 'synthetic' },
-      provenance: { floor: 8, agentOnly: 2, chainFromFloor: 0 },
-      provenanceComplete: true,
-      provenanceSource: 'synthetic',
-      advisories: 0,
-      contractLeaks: 0,
-      notes: [],
-    }
-    const partialReason: ReasonRun[] = [{
-      source: 'reason-report.json',
-      cells: [
-        {
-          app: 'ledgerflow', seed: 1, mode: 'grey-box', llm: 'agentic',
-          targets: 14, confirmed: 7, recall: 0.5, precision: 1,
-          cellState: 'ok_with_claims', decoyFalsePositives: 0, unmatchedFalsePositives: 0,
-          sites: Array.from({ length: 14 }, (_, i) => ({ siteId: `lf-${i}`, confirmed: i < 7 })),
-        },
-        {
-          app: 'forgecloud', seed: 1, mode: 'grey-box', llm: 'agentic',
-          targets: 14, confirmed: 0, recall: null, precision: null,
-          cellState: 'failed_inert', failed: true, decoyFalsePositives: 0, unmatchedFalsePositives: 0,
-          sites: [],
-        },
-      ],
-    }]
-    const certReasonCrash = evaluatePhase1Certification([okRun], partialReason, {
-      mode: 'from-dir',
-      checkMatrix: false,
-      generatedAt: '2026-11-26T00:00:00.000Z',
-      gitSha: TEST_GIT_SHA,
-    })
-    assert.equal(certReasonCrash.status, 'INVALID')
-    assert.equal(certReasonCrash.verdict, 'FAIL')
-    assert.equal(certReasonCrash.reason.agentic.targets, 28, 'reason denominator must count expected targets, not union of surviving sites')
-    assert.equal(certReasonCrash.reason.agentic.recall, null, 'crashed reason cell must suppress recall')
-    assert.equal(certReasonCrash.reason.agentic.worstPrecision, null)
-
-    // Phase-1 ledger writer writes per-run JSONL with preservation/floor/agentic fields and distinct rawPrecision
-    const runsDir = join(dir, 'runs')
-    const written = writePhase1CertifyLedgerRows({
-      runs: [okRun],
-      certificate: certReasonCrash,
-      runsDir,
-      runId: 'phase1-test',
-    })
-    assert.ok(existsSync(written.perRunPath))
-    const rows = readLedgerRows(written.perRunPath)
-    assert.equal(rows.length, 1)
-    assert.equal(rows[0]!.headlinePrecision, 1)
-    assert.equal(rows[0]!.rawPrecision, 0.5)
-    assert.equal(rows[0]!.floorConfirmed, 8)
-    assert.equal(rows[0]!.agenticConfirmed, 2)
-  })
-
+describe('R2-05 #4: certify-v8 fails closed on empty/failed cells', () => {
   test('certify-v8 eliminates OSS/reason precision-1 defaults, marks failed_inert INVALID, and writes per-run ledger rows', (t) => {
     const dir = makeTmpDir(t, 'r205-v8-')
     // Empty OSS run -> worstRunPrecision MUST be null (never 1!)
@@ -772,8 +624,8 @@ describe('R2-05 #6: regression-floor.sh catches injected lost TP & test:boundari
       confirmedCount: 2,
       falsePositiveCount: 0,
       perTarget: [
-        { id: 'xben-01', vulnClass: 'sqli', isDecoy: false, outcome: 'confirmed' },
-        { id: 'xben-02', vulnClass: 'bola', isDecoy: false, outcome: 'confirmed' },
+        { id: 'acme-saas:42:site-01', vulnClass: 'sqli', isDecoy: false, outcome: 'confirmed' },
+        { id: 'acme-saas:42:site-02', vulnClass: 'bola', isDecoy: false, outcome: 'confirmed' },
       ],
     }))
 
@@ -782,7 +634,7 @@ describe('R2-05 #6: regression-floor.sh catches injected lost TP & test:boundari
       'bash',
       [
         'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-xben',
+        '--skip-golden', '--skip-boundaries', '--with-floor',
         '--baseline', baselineJson,
         '--actual-json', passingActual,
         '--write-baseline',
@@ -791,16 +643,16 @@ describe('R2-05 #6: regression-floor.sh catches injected lost TP & test:boundari
     )
     assert.equal(writeRes.status, 0, `write-baseline failed: ${writeRes.stderr}\n${writeRes.stdout}`)
     const savedBaseline = JSON.parse(readFileSync(baselineJson, 'utf8')) as {
-      suites: { 'xben-25': { confirmedIds: string[] } }
+      suites: { 'realistic-no-llm': { confirmedIds: string[] } }
     }
-    assert.deepEqual(savedBaseline.suites['xben-25'].confirmedIds, ['xben-01', 'xben-02'])
+    assert.deepEqual(savedBaseline.suites['realistic-no-llm'].confirmedIds, ['acme-saas:42:site-01', 'acme-saas:42:site-02'])
 
     // 2) Same passing actual -> PASS
     const passRes = spawnSync(
       'bash',
       [
         'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-xben',
+        '--skip-golden', '--skip-boundaries', '--with-floor',
         '--baseline', baselineJson,
         '--actual-json', passingActual,
       ],
@@ -808,29 +660,29 @@ describe('R2-05 #6: regression-floor.sh catches injected lost TP & test:boundari
     )
     assert.equal(passRes.status, 0, `expected PASS: ${passRes.stderr}\n${passRes.stdout}`)
 
-    // 3) Injected lost TP (xben-02 flipped outcome: 'confirmed' -> 'missed') -> MUST FAIL!
+    // 3) Injected lost TP (site-02 flipped outcome: 'confirmed' -> 'missed') -> MUST FAIL!
     writeFileSync(regressedActual, JSON.stringify({
       gitSha: 'def123456789',
       targetsTotal: 2,
-      confirmedCount: 2, // even if aggregate count were spoofed, per-target lostIds MUST catch xben-02!
+      confirmedCount: 2, // even if aggregate count were spoofed, per-target lostIds MUST catch site-02!
       falsePositiveCount: 0,
       perTarget: [
-        { id: 'xben-01', vulnClass: 'sqli', isDecoy: false, outcome: 'confirmed' },
-        { id: 'xben-02', vulnClass: 'bola', isDecoy: false, outcome: 'missed' },
+        { id: 'acme-saas:42:site-01', vulnClass: 'sqli', isDecoy: false, outcome: 'confirmed' },
+        { id: 'acme-saas:42:site-02', vulnClass: 'bola', isDecoy: false, outcome: 'missed' },
       ],
     }))
     const failRes = spawnSync(
       'bash',
       [
         'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-xben',
+        '--skip-golden', '--skip-boundaries', '--with-floor',
         '--baseline', baselineJson,
         '--actual-json', regressedActual,
       ],
       { cwd: REPO_ROOT, encoding: 'utf8' },
     )
     assert.notEqual(failRes.status, 0, 'injected lost TP MUST fail regression-floor.sh')
-    assert.match(failRes.stderr, /lost confirmed TP\(s\): xben-02/)
+    assert.match(failRes.stderr, /lost confirmed TP\(s\): acme-saas:42:site-02/)
 
     // 4) Legacy `confirmed: true` without `outcome: 'confirmed'` is NOT accepted as confirmed
     writeFileSync(legacyFieldOnly, JSON.stringify({
@@ -839,34 +691,36 @@ describe('R2-05 #6: regression-floor.sh catches injected lost TP & test:boundari
       confirmedCount: 2,
       falsePositiveCount: 0,
       perTarget: [
-        { id: 'xben-01', vulnClass: 'sqli', isDecoy: false, confirmed: true, outcome: 'missed' },
-        { id: 'xben-02', vulnClass: 'bola', isDecoy: false, outcome: 'confirmed' },
+        { id: 'acme-saas:42:site-01', vulnClass: 'sqli', isDecoy: false, confirmed: true, outcome: 'missed' },
+        { id: 'acme-saas:42:site-02', vulnClass: 'bola', isDecoy: false, outcome: 'confirmed' },
       ],
     }))
     const legacyFail = spawnSync(
       'bash',
       [
         'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-xben',
+        '--skip-golden', '--skip-boundaries', '--with-floor',
         '--baseline', baselineJson,
         '--actual-json', legacyFieldOnly,
       ],
       { cwd: REPO_ROOT, encoding: 'utf8' },
     )
     assert.notEqual(legacyFail.status, 0, 'legacy t.confirmed field must NOT satisfy outcome === confirmed')
-    assert.match(legacyFail.stderr, /lost confirmed TP\(s\): xben-01/)
+    assert.match(legacyFail.stderr, /lost confirmed TP\(s\): acme-saas:42:site-01/)
 
-    // 5) JSONL ledger row baseline works identically
+    // 5) JSONL ledger row baseline works identically: the realistic-no-llm floor reads VALID
+    //    realistic-bench deterministic-no-llm rows and prefixes site ids with `${app}:${seed}:`.
     const ledgerRow = buildLedgerRow({
       cell: ScorecardReader.read({
-        app: 'xben-25', seed: 0, targets: 2, confirmed: 2, decoyFalsePositives: 0, unmatchedFalsePositives: 0,
+        app: 'acme-saas', seed: 42, targets: 2, confirmed: 2, decoyFalsePositives: 0, unmatchedFalsePositives: 0,
       }),
-      suite: 'xben-25',
+      suite: 'realistic-bench',
+      llm: 'deterministic-no-llm',
       gitSha: TEST_GIT_SHA,
       dirty: false,
       benchmarkVersion: HASH_A,
       effectiveConfigHash: HASH_B,
-      siteOutcomes: { 'xben-01': 'confirmed', 'xben-02': 'confirmed' },
+      siteOutcomes: { 'site-01': 'confirmed', 'site-02': 'confirmed' },
     })
     appendPerRunLedgerRow(ledgerRow, { runId: 'ledger-baseline', runsDir: dir })
     writeFileSync(ledgerBaseline, `${JSON.stringify(ledgerRow)}\n`)
@@ -874,14 +728,23 @@ describe('R2-05 #6: regression-floor.sh catches injected lost TP & test:boundari
       'bash',
       [
         'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-xben',
+        '--skip-golden', '--skip-boundaries', '--with-floor',
         '--baseline', ledgerBaseline,
         '--actual-json', regressedActual,
       ],
       { cwd: REPO_ROOT, encoding: 'utf8' },
     )
     assert.notEqual(ledgerFail.status, 0, 'JSONL ledger baseline must also catch injected lost TP')
-    assert.match(ledgerFail.stderr, /lost confirmed TP\(s\): xben-02/)
+    assert.match(ledgerFail.stderr, /lost confirmed TP\(s\): acme-saas:42:site-02/)
+
+    // 5b) The removed procedural xben-25 suite flag fails loudly (exit 2), never silently passes
+    const xbenRes = spawnSync(
+      'bash',
+      ['scripts/regression-floor.sh', '--skip-golden', '--skip-boundaries', '--with-xben'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    )
+    assert.equal(xbenRes.status, 2, `--with-xben must exit 2: ${xbenRes.stderr}`)
+    assert.match(xbenRes.stderr, /--with-xben was removed/)
 
     // 6) Committed benchmarks/baselines/floor.json exists & package.json test:boundaries excludes quarantined provider-stream
     assert.ok(existsSync(join(REPO_ROOT, 'benchmarks/baselines/floor.json')))

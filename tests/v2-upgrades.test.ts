@@ -21,11 +21,8 @@ import {
   mergeChainFindings,
   reportHighlights,
 } from '../src/report-summary.ts'
-import {
-  classifyHostTier,
-  loadSkill,
-  skillsByTag,
-} from '../src/server/runtime/agent/agent-session.ts'
+import { classifyHostTier } from '../src/server/runtime/agent/agent-session.ts'
+import { loadSkill, skillsByTag } from '../src/server/runtime/tools/skills.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'

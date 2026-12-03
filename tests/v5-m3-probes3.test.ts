@@ -1,5 +1,5 @@
 /**
- * v5 M3 probes3: anomaly shapes consumed by the merged specs3 synthesizers.
+ * v5 M3 probes3: anomaly shapes emitted by the live `probeDifferential` engine.
  *
  * These fixtures are deliberately target-agnostic: form-encoded create + detail read, body-token
  * forging, inline webhook keys, and a read-then-write quantity invariant. Each test asserts the exact
@@ -15,8 +15,6 @@ import { test } from 'node:test'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
-import { formHypotheses, profileCaps } from '../scripts/benchmark-probes.ts'
-import type { DiscoveredEndpoint } from '../scripts/benchmark-probes.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 async function withLocalLab<T>(fn: () => Promise<T>): Promise<T> {
@@ -50,12 +48,6 @@ function json(res: ServerResponse, status: number, value: unknown): void {
   res.statusCode = status
   res.setHeader('Content-Type', 'application/json')
   res.end(JSON.stringify(value))
-}
-
-const caps = profileCaps('v4-full')
-
-function ep(over: Partial<DiscoveredEndpoint> & Pick<DiscoveredEndpoint, 'method' | 'path'>): DiscoveredEndpoint {
-  return { params: [], source: 'materialized-surface', ...over }
 }
 
 test('csrf: form-encoded create is proven through the created detail (form encoding + record selector)', async () => {
@@ -229,31 +221,4 @@ test('invariant: a negative quantity that changes the conserved total emits the 
       await fx.close()
     }
   })
-})
-
-test('hypothesis shaping: DELETE keeps its verb, cache includes templated public views, and class caps hold', () => {
-  const endpoints: DiscoveredEndpoint[] = [
-    ep({ method: 'DELETE', path: '/api/admin/members/:memberId', params: [{ name: 'memberId', location: 'path', isObjectId: true, isCsrf: false }] }),
-    ep({ method: 'GET', path: '/api/reports/:reportId/public' }),
-    ep({ method: 'GET', path: '/api/reports' }),
-    ep({ method: 'POST', path: '/api/refunds' }),
-    ep({ method: 'GET', path: '/api/refunds/:refundId' }),
-    ep({ method: 'GET', path: '/graphql' }),
-    ep({ method: 'POST', path: '/graphql' }),
-  ]
-  const plan = formHypotheses(endpoints, caps)
-  const del = plan.hypotheses.find(h => h.endpoint.method === 'DELETE')
-  assert.ok(del, 'DELETE authz hypothesis required')
-  assert.equal(del.deleteMethod, true)
-  assert.equal(del.method, 'DELETE', 'DELETE keeps its real verb so findings attribute to the DELETE truth route')
-
-  const cache = plan.hypotheses.filter(h => h.probeClass === 'cache_poison_deception')
-  assert.ok(cache.some(h => h.endpoint.path === '/api/reports/:reportId/public'), 'templated public view is cache-eligible')
-  assert.ok(cache.length <= 5)
-
-  const csrf = plan.hypotheses.filter(h => h.probeClass === 'csrf_state_change')
-  assert.ok(csrf.length <= 6)
-  assert.ok(csrf.some(h => h.csrfCreate === true), 'create-shaped form post is collected for CSRF')
-  const graphql = plan.hypotheses.filter(h => h.probeClass === 'graphql_audit')
-  assert.ok(graphql.length <= 5)
 })

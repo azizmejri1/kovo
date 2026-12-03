@@ -1,42 +1,25 @@
 /**
- * v8 Queue #31 Multi-Hop Step Detection & Composite SDK Adoption Regression Tests.
+ * v8 Queue #31 Multi-Hop Step Detection Regression Tests.
  *
  * Verifies (Docker-free, zero benchmark contamination):
- *  1. `isMultiHopChainStep` (`src/server/exec-dispatch.ts`) and `workerInvestigationPrompt`
- *     (`src/server/agent-prompts.ts`) share the exact same `matchesMultiHopStepSignal` rule and
- *     detect late-wave planner multi-stage steps:
+ *  1. `isMultiHopChainStep` (`src/server/exec-dispatch.ts`) shares the `matchesMultiHopStepSignal`
+ *     rule (`src/server/agent-prompts.ts`) and detects late-wave planner multi-stage steps:
  *     - "Clean-session chain · ..."
  *     - "Compose verified intermediates into one Mode-A causal proof..."
  *     - "Final confirm: ..."
  *     - "Close open proof gap ..."
  *     - "composite chain" / "composite proof" / "causal proof"
  *     - explicit multi-stage arrow sequences (`->` / `→` linking 2+ stages/routes/services)
- *     - multi-fact steps (`dependsOnFactIds.length >= 2`, or `parentFacts.length >= 2` when
- *       `dependsOnFactIds` is omitted on the prompt step)
- *     granting them the scaled 270s (15m) / 300s (30m) wall-clock window and `multiHopDirectives`.
+ *     - multi-fact steps (`dependsOnFactIds.length >= 2`)
+ *     granting them the scaled multi-hop wall-clock window.
  *  2. Genuine standalone single-route sweeps (0–1 parent facts, no chain/compose/arrow signals,
  *     including bare HTTP status arrows like `200 -> 403` and HTML comments `-->`) stay at the
- *     fast 120s rotation window and omit `multiHopDirectives`.
- *  3. `workerInvestigationPrompt`'s `multiHopDirectives` unmistakably mandates
- *     `ctx.seal_capability(...)` + `ctx.prove_composite(...)` (using `ctx.hmac_sign`,
- *     `ctx.jwt_sign`, `ctx.await_async`, `ctx.prove_race_burst` as intermediate hop primitives
- *     inside the SAME script), forbids substituting standalone single-hop
- *     `prove_access_boundary` / `prove_persisted_mutation` as the final proof, and includes the
- *     1-line call signature reminder.
- *  4. `kovoVerifyHelperGuidance() <= 2048 B`, `kovoVerifyPromptHint() <= 512 B`, and
- *     zero v8 benchmark literals exist in `src/server/**` or `src/skills/**`.
+ *     fast 120s rotation window.
  */
 import assert from 'node:assert/strict'
-import { resolve } from 'node:path'
 import { test } from 'node:test'
 
-import {
-  KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-  kovoVerifyHelperGuidance,
-  kovoVerifyPromptHint,
-  matchesMultiHopStepSignal,
-  workerInvestigationPrompt,
-} from '../src/server/runtime/agent/agent-prompts.ts'
+import { matchesMultiHopStepSignal } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   classifyDispatchLane,
   isMultiHopChainStep,
@@ -45,18 +28,7 @@ import {
   type DispatchLaneStep,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 
-const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 const ORIGIN = 'https://multihop.example.invalid'
-
-type MultiHopDirectivesShape = {
-  requiredCompositeProof?: string
-  compositeCallSignature?: string
-  noPrematureSingleHop?: string
-  singleOriginProbeArm?: string
-  cryptoAndAsyncHelpers?: string
-  singleScriptConsolidation?: string
-  stateTransitionControlOrder?: string
-}
 
 function makeStep(overrides: Partial<DispatchLaneStep> & { title: string; hypothesis: string }): DispatchLaneStep {
   return {
@@ -72,7 +44,7 @@ function makeStep(overrides: Partial<DispatchLaneStep> & { title: string; hypoth
   }
 }
 
-test('Q31.1: late-wave planner multi-stage steps match isMultiHopChainStep, get 270s-300s wall-clock, and receive multiHopDirectives', () => {
+test('Q31.1: late-wave planner multi-stage steps match isMultiHopChainStep and get the multi-hop wall-clock window', () => {
   const plannerCases: Array<{ label: string; step: DispatchLaneStep }> = [
     {
       label: 'Clean-session chain title',
@@ -162,67 +134,10 @@ test('Q31.1: late-wave planner multi-stage steps match isMultiHopChainStep, get 
     assert.equal(resolveWorkerWallClockMs(step, 1_800_000), 210_000, `${label}: 30m run must get 210s wall-clock cap`)
     assert.equal(resolveWorkerSettlementMs(180_000, true), 155_000)
     assert.equal(resolveWorkerSettlementMs(210_000, true), 185_000)
-
-    const parsed = JSON.parse(workerInvestigationPrompt({
-      goal: 'Verify end-to-end cross-service boundary',
-      step: {
-        id: step.id,
-        title: step.title,
-        hypothesis: step.hypothesis ?? '',
-        category: step.category ?? 'broken-access-control',
-        skills: step.skills ?? [],
-        dependsOnStepIds: step.dependsOnStepIds,
-        dependsOnFactIds: step.dependsOnFactIds,
-      },
-      origins: [ORIGIN],
-      capabilityTier: 2,
-      maxTurns: 12,
-    })) as { multiHopDirectives?: MultiHopDirectivesShape }
-
-    assert.ok(parsed.multiHopDirectives, `${label}: workerInvestigationPrompt must emit multiHopDirectives`)
   }
 })
 
-test('Q31.2: workerInvestigationPrompt aligns with exec-worker-runner when parentFacts.length >= 2 without step.dependsOnFactIds', () => {
-  const promptWith2Facts = JSON.parse(workerInvestigationPrompt({
-    goal: 'Correlate two verified leads',
-    step: {
-      id: 'step-parent-facts-2',
-      title: 'Verify cross-service impact',
-      hypothesis: 'Exercise correlated endpoints in one verification run.',
-      category: 'broken-access-control',
-      skills: ['bola-idor-race'],
-    },
-    origins: [ORIGIN],
-    capabilityTier: 2,
-    maxTurns: 12,
-    parentFacts: [
-      { id: 'f-1', kind: 'code_audit_suspect', origin: ORIGIN, summary: 'Suspect 1' },
-      { id: 'f-2', kind: 'code_audit_suspect', origin: ORIGIN, summary: 'Suspect 2' },
-    ],
-  })) as { multiHopDirectives?: MultiHopDirectivesShape }
-  assert.ok(promptWith2Facts.multiHopDirectives, '2+ parentFacts must trigger multiHopDirectives')
-
-  const promptWith1Fact = JSON.parse(workerInvestigationPrompt({
-    goal: 'Check single route',
-    step: {
-      id: 'step-parent-facts-1',
-      title: 'Single-route access sweep',
-      hypothesis: 'Check GET /api/v1/items/:id authorization matrix.',
-      category: 'broken-access-control',
-      skills: ['bola-idor-race'],
-    },
-    origins: [ORIGIN],
-    capabilityTier: 2,
-    maxTurns: 8,
-    parentFacts: [
-      { id: 'f-1', kind: 'endpoint', origin: ORIGIN, summary: 'Single endpoint discovery' },
-    ],
-  })) as { multiHopDirectives?: unknown }
-  assert.equal(promptWith1Fact.multiHopDirectives, undefined, 'single parentFact on single-route step must omit multiHopDirectives')
-})
-
-test('Q31.3: genuine standalone single-route sweeps stay at 120s rotation window and omit multiHopDirectives', () => {
+test('Q31.3: genuine standalone single-route sweeps stay at 120s rotation window', () => {
   const singleRouteCases: Array<{ label: string; step: DispatchLaneStep; expectedWallClockMs?: number }> = [
     {
       label: 'Single-route access sweep',
@@ -280,74 +195,5 @@ test('Q31.3: genuine standalone single-route sweeps stay at 120s rotation window
     assert.equal(resolveWorkerWallClockMs(step, 900_000), expectedWallClockMs, `${label}: 15m run must stay at ${expectedWallClockMs}ms`)
     assert.equal(resolveWorkerWallClockMs(step, 1_800_000), expectedWallClockMs, `${label}: 30m run must stay at ${expectedWallClockMs}ms`)
     assert.equal(resolveWorkerWallClockMs(step, undefined), expectedWallClockMs, `${label}: default run must stay at ${expectedWallClockMs}ms`)
-
-    const parsed = JSON.parse(workerInvestigationPrompt({
-      goal: 'Single route verification',
-      step: {
-        id: step.id,
-        title: step.title,
-        hypothesis: step.hypothesis ?? '',
-        category: step.category ?? 'broken-access-control',
-        skills: step.skills ?? [],
-        dependsOnStepIds: step.dependsOnStepIds,
-        dependsOnFactIds: step.dependsOnFactIds,
-      },
-      origins: [ORIGIN],
-      capabilityTier: 2,
-      maxTurns: 8,
-    })) as { multiHopDirectives?: unknown }
-
-    assert.equal(parsed.multiHopDirectives, undefined, `${label}: single-route sweep must omit multiHopDirectives`)
   }
-})
-
-test('Q31.4: multiHopDirectives unmistakably mandates ctx.seal_capability + ctx.prove_composite and includes compact signature reminder', () => {
-  const parsed = JSON.parse(workerInvestigationPrompt({
-    goal: 'Verify end-to-end multi-stage chain',
-    step: {
-      id: 'step-q31-sdk',
-      title: 'Clean-session chain · Cross-service escalation',
-      hypothesis: 'Stage 1 -> Stage 2 -> Stage 3 -> Terminal readback.',
-      category: 'broken-access-control',
-      skills: ['bola-idor-race'],
-    },
-    origins: [ORIGIN],
-    capabilityTier: 2,
-    maxTurns: 16,
-  })) as { multiHopDirectives?: MultiHopDirectivesShape }
-
-  const directives = parsed.multiHopDirectives
-  assert.ok(directives, 'multiHopDirectives must be present')
-
-  // Unmistakable composite verification contract forbidding single-hop substitution.
-  assert.ok(directives.requiredCompositeProof, 'requiredCompositeProof directive must be present')
-  assert.match(directives.requiredCompositeProof!, /MUST verify the end-to-end causal chain with ctx\.seal_capability\(\.\.\.\) \+ ctx\.prove_composite\(\.\.\.\)/)
-  assert.match(directives.requiredCompositeProof!, /ctx\.hmac_sign \/ ctx\.jwt_sign \/ ctx\.await_async \/ ctx\.prove_race_burst/)
-  assert.match(directives.requiredCompositeProof!, /do NOT substitute a standalone single-hop prove_access_boundary \/ prove_persisted_mutation call as your final proof/i)
-
-  // Compact 1-line call signature reminder.
-  assert.ok(directives.compositeCallSignature, 'compositeCallSignature must be present')
-  assert.equal(directives.compositeCallSignature!.includes('\n'), false, 'compositeCallSignature must be a single line')
-  assert.equal(
-    directives.compositeCallSignature,
-    'ctx.seal_capability({ exchangeId, slot, jsonPath, kind }) -> ctx.hmac_sign/jwt_sign/await_async -> ctx.prove_composite({ chainId, terminalVulnClass, replayMode: "fresh_clean_replay", hops, causalEdges, terminalImpact })',
-  )
-
-  // Existing directives remain intact.
-  assert.ok(directives.noPrematureSingleHop)
-  assert.ok(directives.singleOriginProbeArm)
-  assert.ok(directives.cryptoAndAsyncHelpers)
-  assert.ok(directives.singleScriptConsolidation)
-  assert.ok(directives.stateTransitionControlOrder)
-})
-
-test('Q31.5: prompt guidance stays within <= 2048 B budget and source tree has zero v8 contamination', () => {
-  const guidanceBytes = Buffer.byteLength(kovoVerifyHelperGuidance(), 'utf8')
-  const hintBytes = Buffer.byteLength(kovoVerifyPromptHint(), 'utf8')
-  assert.ok(
-    guidanceBytes <= KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-    `kovoVerifyHelperGuidance() is ${guidanceBytes} B (> ${KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES} B)`,
-  )
-  assert.ok(hintBytes <= 512, `kovoVerifyPromptHint() is ${hintBytes} B (> 512 B)`)
-  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

@@ -25,8 +25,8 @@ import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import {
   defaultThinkingForRole,
   roleAffinityForScenario,
-  runAgentSession,
-} from '../src/server/runtime/agent/agent-session.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
+import { agentTurn } from '../src/server/runtime/agent/agent-session.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
@@ -652,7 +652,7 @@ test('M1.2 roleAffinity tiered routing: priority vs role precedence, single-prof
   assert.equal(defaultThinkingForRole('fast', 'medium'), 'low')
 
   const hitCountBeforeCodeAudit = hitLog.length
-  const sessionRes = await runAgentSession({
+  const sessionAnswer = await agentTurn({
     directory: dir,
     sessionId: 'route-reason-test',
     requestId: randomUUID(),
@@ -661,9 +661,8 @@ test('M1.2 roleAffinity tiered routing: priority vs role precedence, single-prof
     prompt: 'Analyze repo.',
     signal: AbortSignal.timeout(10_000),
     maxTurns: 1,
-    requireCompleteIntent: false,
   })
-  assert.equal(sessionRes.answer, 'ok-reasoning')
+  assert.equal(sessionAnswer, 'ok-reasoning')
   assert.equal(hitLog[hitCountBeforeCodeAudit].target, 'reasoning')
   const sentBody = hitLog[hitCountBeforeCodeAudit].body as { output_config?: { effort?: string }; thinking?: unknown }
   assert.ok(sentBody.thinking, 'reasoning scenario must enable Anthropic thinking')
@@ -1426,7 +1425,7 @@ test('M1.8 Regression: openai-responses reasoningEffort wire forwarding & open-c
       cooldownUntil: null,
       lastError: null,
     }
-    await runAgentSession({
+    await agentTurn({
       directory: dir,
       sessionId: `resp-effort-${role}`,
       requestId: randomUUID(),
@@ -1436,7 +1435,6 @@ test('M1.8 Regression: openai-responses reasoningEffort wire forwarding & open-c
       prompt: 'Check reasoning wire forwarding.',
       signal: AbortSignal.timeout(10_000),
       maxTurns: 1,
-      requireCompleteIntent: false,
     })
     const sent = capturedBodies.at(-1) as { reasoning?: { effort?: string } }
     assert.equal(sent.reasoning?.effort, expectedEffort, `responses role=${role} must send reasoning.effort=${expectedEffort}`)
@@ -1463,7 +1461,7 @@ test('M1.8 Regression: openai-responses reasoningEffort wire forwarding & open-c
     cooldownUntil: null,
     lastError: null,
   }
-  await runAgentSession({
+  await agentTurn({
     directory: dir,
     sessionId: 'resp-effort-off',
     requestId: randomUUID(),
@@ -1473,7 +1471,6 @@ test('M1.8 Regression: openai-responses reasoningEffort wire forwarding & open-c
     prompt: 'Check off thinking.',
     signal: AbortSignal.timeout(10_000),
     maxTurns: 1,
-    requireCompleteIntent: false,
   })
   assert.equal((capturedBodies.at(-1) as { reasoning?: unknown }).reasoning, undefined)
 
@@ -1525,7 +1522,7 @@ test('M1.8 Regression: openai-responses reasoningEffort wire forwarding & open-c
   assert.equal(poolModel.contextWindow, 200_000)
 
   const beforeFallbackIdx = capturedBodies.length
-  await runAgentSession({
+  await agentTurn({
     directory: dir,
     sessionId: 'open-fallback-thinking',
     requestId: randomUUID(),
@@ -1535,7 +1532,6 @@ test('M1.8 Regression: openai-responses reasoningEffort wire forwarding & open-c
     prompt: 'Compact findings.',
     signal: AbortSignal.timeout(10_000),
     maxTurns: 1,
-    requireCompleteIntent: false,
   })
   const fallbackBody = capturedBodies[beforeFallbackIdx] as { model?: string; thinking?: unknown }
   assert.equal(fallbackBody.model, 'reason-healthy')

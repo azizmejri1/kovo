@@ -7,6 +7,7 @@
  */
 import { httpChainReplaySpecSchema } from '../../replay-spec.ts'
 import { classifyPersonaMetadata } from '../persona-privilege.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, isProtocolReadOperation, isSemanticDenial, isSemanticSuccess } from '../protocol/index.ts'
 import type {
   BrokerExchangeRecord, CompiledReplaySpec, ControlDescriptor, DerivedCryptoBindingRecord,
   ImpactTier, ReadbackDescriptor, ReplayRequestDescriptor, TerminalSelection,
@@ -27,19 +28,9 @@ const PREREQ_READ: ReadonlySet<string> = new Set(['GET', 'HEAD'])
 const PREREQ_VERSION_RE = /^v\d+$/i
 const PREREQ_ID_SEG_RE = /^(?:\d+|[0-9a-f]{8,}|[a-z]{2,10}_[A-Za-z0-9_-]{4,}|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)$/i
 
-const isAnonPersona = (personaId?: string): boolean => {
-  const norm = (personaId ?? '').trim().toLowerCase()
-  return !norm || norm === 'anon' || norm === 'anonymous' || norm === 'unauthenticated' || norm === 'guest'
-}
-const baseAccountOf = (personaId?: string): string => {
-  const norm = (personaId ?? '').trim().toLowerCase()
-  return isAnonPersona(norm) ? '' : (norm.split('__')[0] ?? '')
-}
-const sameActorOrAccount = (a?: string, b?: string): boolean => {
-  const na = (a ?? '').trim().toLowerCase(), nb = (b ?? '').trim().toLowerCase()
-  if (isAnonPersona(na) || isAnonPersona(nb)) return false
-  return na === nb || baseAccountOf(na) === baseAccountOf(nb)
-}
+const isAnonPersona = (personaId?: string): boolean => { const n = (personaId ?? '').trim().toLowerCase(); return !n || n === 'anon' || n === 'anonymous' || n === 'unauthenticated' || n === 'guest' }
+const baseAccountOf = (personaId?: string): string => { const n = (personaId ?? '').trim().toLowerCase(); return isAnonPersona(n) ? '' : (n.split('__')[0] ?? '') }
+const sameActorOrAccount = (a?: string, b?: string): boolean => { const na = (a ?? '').trim().toLowerCase(), nb = (b ?? '').trim().toLowerCase(); return !isAnonPersona(na) && !isAnonPersona(nb) && (na === nb || baseAccountOf(na) === baseAccountOf(nb)) }
 const MULTI_TENANT_HANDLE_RE = /(?:^|[_-])(?:dual|multi[_-]?tenant|cross[_-]?tenant)(?:[_-]|$)|__/i
 const isForbiddenPrereqPersona = (
   priorPersona?: string,
@@ -148,7 +139,9 @@ const isOwnerProvenancePrior = (owner?: string, attacker?: string, terminal?: st
   && (isAnonPersona(terminal) || sameActorOrAccount(attacker, terminal)) && !MULTI_TENANT_HANDLE_RE.test(owner!) && !isElevatedOrMultiTenantHandle(owner!)
 const isElevatedOrMultiTenantHandle = (handle: string): boolean => { const c = classifyPersonaMetadata({ handle }); return c.elevated || c.multiTenant }
 /** Audit #8 D1 `ownerSetup` tag (single classifier for emit, trace compiler, and class routing): a non-terminal 2xx mutation by a non-elevated, non-multi-tenant named owner preceding a DIFFERENT non-elevated named terminal actor is a victim-provisioning setup hop, replayed `role:'setup'` as the OWNER (never the attacker). */
-export const isOwnerSetupHop = (hop: { method: string; status: number; personaId?: string }, terminalPersonaId?: string): boolean => PREREQ_MUTATING.has(hop.method.toUpperCase()) && hop.status >= 200 && hop.status < 300
+const isProtocolReadEx = (ex: { method: string; path?: string; query?: Record<string, string>; headers?: Record<string, string>; body?: unknown }): boolean =>
+  ex.path !== undefined ? isProtocolReadOperation(decodeProtocolRequest({ method: ex.method, path: ex.path, query: ex.query, headers: ex.headers, body: ex.body })) : PREREQ_READ.has(ex.method.toUpperCase())
+export const isOwnerSetupHop = (hop: { method: string; status: number; personaId?: string; path?: string; headers?: Record<string, string>; body?: unknown }, terminalPersonaId?: string): boolean => !isProtocolReadEx(hop) && PREREQ_MUTATING.has(hop.method.toUpperCase()) && hop.status >= 200 && hop.status < 300
   && !isAnonPersona(terminalPersonaId) && !classifyPersonaMetadata({ handle: terminalPersonaId! }).elevated && isOwnerProvenancePrior(hop.personaId, terminalPersonaId, terminalPersonaId)
 export const ownerSetupExchangeIds = (hops: ReadonlyArray<{ exchangeId: string; method: string; status: number; personaId?: string }>): string[] => hops.slice(0, -1).filter(h => isOwnerSetupHop(h, hops[hops.length - 1]?.personaId)).map(h => h.exchangeId)
 /** Select up to `maxCount` bounded prior stateful prerequisite exchanges (2xx writes, 202 async triggers, cross-origin value-linked reads, or dual-account primes). */
@@ -172,20 +165,16 @@ export function selectStatefulPrerequisites(params: {
   const targetIds = new Set(pathEntityIds(target.path))
   const targetColl = collectionPrefixOf(target.path)
   const targetFam = resourceFamilyOf(target.path)
-  const targetIsReadAtRoot = depth === 0 && PREREQ_READ.has(target.method)
-  const targetHadPriorDenied = targetIsReadAtRoot && exchanges.some(ex =>
-    ex.seq < target.seq && (ex.status === 401 || ex.status === 403) && ex.origin === target.origin
-    && ex.method === target.method && resourceFamilyOf(ex.path) === targetFam,
-  )
-  const sharesEntity = (ex: BrokerExchangeRecord): boolean => targetIds.size > 0 && pathEntityIds(ex.path).some(id => targetIds.has(id))
-  const valueLinkedIds = new Set<string>()
+  const targetReq = decodeProtocolRequest({ origin: target.origin, method: target.method, path: target.path, query: target.query, headers: target.headers, body: target.body }), targetIsReadAtRoot = depth === 0 && isProtocolReadOperation(targetReq)
+  const targetHadPriorDenied = targetIsReadAtRoot && exchanges.some(ex => { if (ex.seq >= target.seq || ex.origin !== target.origin || ex.method !== target.method) return false; const exReq = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, query: ex.query, headers: ex.headers, body: ex.body }); if (targetReq.transport !== 'rest' ? (exReq.transport !== targetReq.transport || exReq.operationKey !== targetReq.operationKey) : resourceFamilyOf(ex.path) !== targetFam) return false; return ex.status === 401 || ex.status === 403 || (exReq.transport !== 'rest' && isSemanticDenial(decodeProtocolResponse(exReq, { status: ex.status, headers: ex.responseHeaders, body: ex.responseBody, json: ex.responseJson }))) })
+  const sharesEntity = (ex: BrokerExchangeRecord): boolean => targetIds.size > 0 && pathEntityIds(ex.path).some(id => targetIds.has(id)), valueLinkedIds = new Set<string>()
   const cands = exchanges.filter(prior => {
-    if (prior.seq >= target.seq || prior.status < 200 || prior.status >= 300) return false
-    if (prior.exchangeId === target.exchangeId || excluded.has(prior.exchangeId)) return false
-    if (prior.origin === target.origin && prior.method === target.method && prior.path === target.path && prior.personaId === target.personaId) return false
+    if (prior.seq >= target.seq || prior.status < 200 || prior.status >= 300 || prior.exchangeId === target.exchangeId || excluded.has(prior.exchangeId)) return false
+    const priorReq = decodeProtocolRequest({ origin: prior.origin, method: prior.method, path: prior.path, query: prior.query, headers: prior.headers, body: prior.body })
+    if (prior.responseJson !== undefined || typeof prior.responseBody === 'string') { const pRes = decodeProtocolResponse(priorReq, { status: prior.status, headers: prior.responseHeaders, body: prior.responseBody, json: prior.responseJson }); if (priorReq.transport === 'rest' ? isSemanticDenial(pRes) : !isSemanticSuccess(pRes)) return false }
+    if (prior.origin === target.origin && prior.method === target.method && prior.path === target.path && prior.personaId === target.personaId && priorReq.operationKey === targetReq.operationKey) return false
     if (isForbiddenPrereqPersona(prior.personaId, target.personaId, terminalPersonaId, basePersonaId)) return false
-    const sameOrig = prior.origin === target.origin, sameAcc = sameActorOrAccount(prior.personaId, target.personaId)
-    const isMut = PREREQ_MUTATING.has(prior.method), isRead = PREREQ_READ.has(prior.method)
+    const sameOrig = prior.origin === target.origin, sameAcc = sameActorOrAccount(prior.personaId, target.personaId), isRead = isProtocolReadOperation(priorReq), isMut = !isRead && PREREQ_MUTATING.has(prior.method)
     const baseActorCompat = sameAcc || isAnonPersona(prior.personaId) || isAnonPersona(target.personaId)
     if (targetIs4xx5xx) return sameOrig && isMut && baseActorCompat
     const entMatch = sharesEntity(prior), collMatch = targetColl.length > 0 && collectionPrefixOf(prior.path) === targetColl
@@ -217,10 +206,9 @@ export function selectStatefulPrerequisites(params: {
   const out: BrokerExchangeRecord[] = [], seenFam = new Set<string>()
   const cap = targetIs4xx5xx ? 1 : maxCount
   for (const c of cands) {
-    const key = `${c.origin}|${c.method}|${resourceFamilyOf(c.path)}`
-    if (seenFam.has(key)) continue
-    seenFam.add(key); out.push(c)
-    if (out.length >= cap) break
+    const cReq = decodeProtocolRequest({ origin: c.origin, method: c.method, path: c.path, query: c.query, headers: c.headers, body: c.body })
+    const key = cReq.transport !== 'rest' ? `${c.origin}|${cReq.operationKey}` : `${c.origin}|${c.method}|${resourceFamilyOf(c.path)}`
+    if (seenFam.has(key)) continue; seenFam.add(key); out.push(c); if (out.length >= cap) break
   }
   return out
 }
@@ -433,7 +421,7 @@ function discoverSnippetCollectionBindings(params: {
 
   for (let i = 0; i < hops.length; i += 1) {
     const hop = hops[i]!
-    if (!PREREQ_MUTATING.has(hop.exchange.method)) continue
+    if (isProtocolReadEx(hop.exchange) || !PREREQ_MUTATING.has(hop.exchange.method)) continue
     for (const target of extractEntityCollectionTargets(hop.exchange.path)) {
       const { entityId: origId, collectionPath } = target
       if (assignedValues.has(origId) || seenOrig.has(origId)) continue

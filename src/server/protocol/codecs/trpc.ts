@@ -30,8 +30,8 @@ export function decodeTrpcRequest(req: ProtocolRequestView): CodecRequestMatch |
   const procs = segs[idx + 1]!.split(',').map(p => p.trim()).filter(Boolean).slice(0, MAX_BATCH)
   if (procs.length === 0 || !procs.every(p => PROC_RE.test(p))) return null
   const isBatch = procs.length > 1 || req.query.batch === '1' || req.query.batch === 'true'
-  const sorted = [...new Set(procs)].sort()
-  const pathTemplate = `/${[...segs.slice(0, idx + 1), sorted.join(',')].join('/')}`
+  // Position-preserving batch pathTemplate & opId so slot-swapped batches never bind across different procedures.
+  const pathTemplate = `/${[...segs.slice(0, idx + 1), procs.join(',')].join('/')}`
   const location: ArgSlot['location'] = req.method === 'GET' ? 'query' : 'body'
   const rawInput = req.method === 'GET' ? parseJsonLoose(req.query.input) : (req.bodyJson ?? parseJsonLoose(req.bodyText))
   const inputs: unknown[] = isBatch ? procs.map((_, i) => (isRecord(rawInput) ? rawInput[String(i)] : undefined)) : [rawInput]
@@ -50,7 +50,7 @@ export function decodeTrpcRequest(req: ProtocolRequestView): CodecRequestMatch |
   })
   const subOperations = procs.map(p => `trpc:${p}`)
   return {
-    opId: isBatch ? `trpc:batch:${sorted.join(',')}` : `trpc:${procs[0]}`, isReadOperation: req.method === 'GET',
+    opId: isBatch ? `trpc:batch:${procs.join(',')}` : `trpc:${procs[0]}`, isReadOperation: req.method === 'GET',
     ...(isBatch ? { isBatch: true, subOperations } : {}), args, argSlots, pathTemplate,
   }
 }

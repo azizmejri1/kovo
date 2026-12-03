@@ -17,7 +17,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { settlementNudgeTurnFor } from '../src/server/runtime/agent/agent-session.ts'
 import {
   CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
   CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
@@ -105,7 +104,6 @@ test('budget: the settlement nudge still fires at N-2 for every budget', () => {
     planAssignmentBudget({ routes: ['/a'], parentEvidenceIds: [], dependsOnStepIds: [], baseMaxTurns: 8, baseWallClockMs: 60_000 }),
   ]) {
     assert.ok(budget.maxTurns >= 4)
-    assert.equal(budget.settlementTurn, settlementNudgeTurnFor(budget.maxTurns))
     assert.equal(budget.settlementTurn, budget.maxTurns - 2)
   }
 })

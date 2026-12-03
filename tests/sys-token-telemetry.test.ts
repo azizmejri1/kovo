@@ -1,8 +1,8 @@
 /**
  * Gap #4 — Structured Cost/Token Economics & Prompt-Cache Hit Telemetry Tests:
  *  1. Prompt-cache hit rate math (`cached / (cached + uncached)`), reasoning tokens, and clamping.
- *  2. Retry, stall, and truncated-tool-call waste attribution (`retryStallWasteUsd`) + rotations.
- *  3. Per-tool result byte & spill tracking (`toolResultBytesByTool` + `topToolResultDrivers` ranking).
+ *  2. Retry, stall, and truncated-tool-call waste attribution (`retryStallWasteUsd`).
+ *  3. Per-tool result byte driver ranking (`rankToolResultByteDrivers`).
  *  4. Secret-free summary guarantees and bounded per-run memory + `disposeRunTokenTelemetry` cleanup.
  *  5. End-to-end integration with `provider()` and `providerPool()` SSE streaming (Responses &
  *     Messages cache/reasoning usage, 429/503 failover retries, idle/stall timeouts, and Q1
@@ -22,7 +22,6 @@ import {
   type UsageEvent,
 } from '../src/server/runtime/llm/provider.ts'
 import {
-  MAX_TOOLS_PER_RUN_TELEMETRY,
   MAX_TRACKED_RUN_TELEMETRY,
   disposeRunTokenTelemetry,
   getRunTokenTelemetrySummary,
@@ -30,8 +29,6 @@ import {
   hasRunTokenTelemetry,
   rankToolResultByteDrivers,
   recordProviderUsageTelemetry,
-  recordToolResultSizeTelemetry,
-  recordWallClockRotationTelemetry,
   type ProviderUsageTelemetryInput,
 } from '../src/server/runtime/llm/token-telemetry.ts'
 
@@ -192,64 +189,30 @@ describe('Gap #4: Token Telemetry Accumulator & Math', () => {
       truncatedToolCalls: 2,
     })
 
-    recordWallClockRotationTelemetry(runId)
-    recordWallClockRotationTelemetry(runId, 2)
-
     const summary = getRunTokenTelemetrySummary(runId)
     assert.equal(summary.providerCalls, 4)
     assert.equal(summary.providerStalls, 1)
     assert.equal(summary.providerRetries, 1)
     assert.equal(summary.truncatedToolCalls, 2)
-    assert.equal(summary.wallClockRotations, 3)
     assert.ok(Math.abs(summary.totalCostUsd - 0.19) < 1e-12, `expected 0.19 totalCostUsd, got ${summary.totalCostUsd}`)
     assert.ok(Math.abs(summary.retryStallWasteUsd - 0.09) < 1e-12, `expected 0.09 retryStallWasteUsd, got ${summary.retryStallWasteUsd}`)
   })
 
-  test('ranks toolResultBytesByTool descending by bytes to highlight context bloat drivers', () => {
-    const runId = trackRun('run-tool-drivers-1')
-
-    recordToolResultSizeTelemetry({ runId, toolName: 'query_facts', bytes: 1_200, spilled: false })
-    recordToolResultSizeTelemetry({ runId, toolName: 'derive_evidence', bytes: 42_000, spilled: true })
-    recordToolResultSizeTelemetry({ runId, toolName: 'request_http', bytes: 8_500, spilled: false })
-    recordToolResultSizeTelemetry({ runId, toolName: 'request_http', bytes: 19_500, spilled: true })
-    recordToolResultSizeTelemetry({ runId, toolName: 'derive_evidence', bytes: 18_000, spilled: true })
-
-    const summary = getRunTokenTelemetrySummary(runId)
-    assert.equal(summary.totalToolResultBytes, 89_200)
-    assert.equal(summary.toolResultSpills, 3)
-    assert.deepEqual(Object.keys(summary.toolResultBytesByTool), [
+  test('rankToolResultByteDrivers ranks tool-result byte drivers descending by bytes to highlight context bloat', () => {
+    const byTool = {
+      query_facts: { calls: 1, bytes: 1_200, spilledCount: 0 },
+      derive_evidence: { calls: 2, bytes: 60_000, spilledCount: 2 },
+      request_http: { calls: 2, bytes: 28_000, spilledCount: 1 },
+    }
+    assert.deepEqual(rankToolResultByteDrivers(byTool).map(d => d.toolName), [
       'derive_evidence',
       'request_http',
       'query_facts',
     ])
-    assert.deepEqual(summary.toolResultBytesByTool.derive_evidence, {
-      calls: 2,
-      bytes: 60_000,
-      spilledCount: 2,
-    })
-    assert.deepEqual(summary.toolResultBytesByTool.request_http, {
-      calls: 2,
-      bytes: 28_000,
-      spilledCount: 1,
-    })
-    assert.deepEqual(summary.toolResultBytesByTool.query_facts, {
-      calls: 1,
-      bytes: 1_200,
-      spilledCount: 0,
-    })
-    assert.deepEqual(summary.topToolResultDrivers.map(d => d.toolName), [
-      'derive_evidence',
-      'request_http',
-      'query_facts',
-    ])
-    assert.deepEqual(rankToolResultByteDrivers(summary.toolResultBytesByTool, 2).map(d => d.toolName), [
+    assert.deepEqual(rankToolResultByteDrivers(byTool, 2).map(d => d.toolName), [
       'derive_evidence',
       'request_http',
     ])
-
-    // Mutating returned summary must not corrupt internal state
-    summary.toolResultBytesByTool.derive_evidence!.bytes = 0
-    assert.equal(getRunTokenTelemetrySummary(runId).toolResultBytesByTool.derive_evidence?.bytes, 60_000)
   })
 })
 
@@ -261,7 +224,6 @@ describe('Gap #4: Memory Bounds, Disposal Cleanup & Secret Hygiene', () => {
   test('disposeRunTokenTelemetry clears state completely without re-allocating on subsequent reads', () => {
     const runId = trackRun('run-dispose-clean-1')
     recordProviderUsageTelemetry({ runId, inputTokens: 100, outputTokens: 20, costUsd: 0.001 })
-    recordToolResultSizeTelemetry({ runId, toolName: 'request_http', bytes: 512 })
     assert.equal(hasRunTokenTelemetry(runId), true)
 
     const beforeCount = getTrackedRunTelemetryCount()
@@ -280,16 +242,7 @@ describe('Gap #4: Memory Bounds, Disposal Cleanup & Secret Hygiene', () => {
     assert.equal(getTrackedRunTelemetryCount(), beforeCount - 1)
   })
 
-  test('bounds tracked runs (LRU) and per-run tool buckets (overflow bucket)', () => {
-    const toolOverflowRun = trackRun('run-tool-cap-1')
-    for (let i = 0; i < MAX_TOOLS_PER_RUN_TELEMETRY + 15; i++) {
-      recordToolResultSizeTelemetry({ runId: toolOverflowRun, toolName: `tool_${i}`, bytes: 10 })
-    }
-    const toolSummary = getRunTokenTelemetrySummary(toolOverflowRun)
-    assert.equal(Object.keys(toolSummary.toolResultBytesByTool).length, MAX_TOOLS_PER_RUN_TELEMETRY + 1)
-    assert.equal(toolSummary.toolResultBytesByTool.__other__?.calls, 15)
-    assert.equal(toolSummary.toolResultBytesByTool.__other__?.bytes, 150)
-
+  test('bounds tracked runs (LRU)', () => {
     // Verify global run map stays bounded at MAX_TRACKED_RUN_TELEMETRY
     const prefix = 'run-lru-cap-'
     for (let i = 0; i < MAX_TRACKED_RUN_TELEMETRY + 20; i++) {

@@ -38,7 +38,6 @@ export const CERTIFYING_MIN_HELDOUT_SEEDS = 3
 export type BenchmarkSuiteName =
   | 'realistic-bench'
   | 'multihop-saas'
-  | 'xben-25'
   | 'held-out-saas'
   | 'reason-bench'
 
@@ -187,8 +186,6 @@ function suiteContentRoots(suite: BenchmarkSuiteName): string[] {
         'benchmarks/multihop-saas/grader',
         'benchmarks/multihop-saas/lib',
       ]
-    case 'xben-25':
-      return ['benchmarks/xben-25']
     case 'held-out-saas':
       return ['local-lab/held-out-saas']
     case 'reason-bench':

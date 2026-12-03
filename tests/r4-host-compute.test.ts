@@ -1,9 +1,8 @@
 // @kernel @fixes R4-H-15, R4-H-16
 /**
  * WS-11 (`R4-H-15` & `R4-H-16`) fast class-level stress & static-lint regression guards:
- * 1. R4-H-15: `search_repo` executes off the host event loop inside `UntrustedComputePool` with
- *    hard wall-clock `searchRepoDeadlineMs` worker termination, `searchRepoMaxBytes` budget
- *    enforcement, structured truncation/timeout telemetry, and responsive host event-loop ticks.
+ * 1. R4-H-15: the host-side `search_repo` worker tool (`searchRepoHostInWorker` / `buildWorkerTools`)
+ *    was deleted with the v5–v8 worker loop (KILL-DEAD-ENGINE Tier A); its stress cases were retired.
  * 2. R4-H-16: Shared O(n) `buildLineIndex` / `lineAtOffset` / `extractLineRange` helper; linear
  *    `< 250ms` adversarial scaling across `buildGuardAsymmetryMatrix`, `buildTrustBoundaryGraph`,
  *    `synthesizeInvariants`, Dockerfile `EXPOSE` (`mapServicesToOrigins`), and
@@ -11,8 +10,8 @@
  *    (`synthesizeInvariantsInWorker`, `mapServicesToOriginsInWorker`, `extractStaticFrameworkRoutesInWorker`).
  * 3. Static lint extending R3-H-12: bans `.slice(0, ...).split('\n')` on repo content across
  *    `src/server/{invariant-synthesizer,program-graph,phase0-recon}.ts`, bans multiline `/^\s*EXPOSE/`,
- *    bans raw `.code.includes(` in `inferServerActionPageRoute`, and verifies `search_repo` routes
- *    through `searchRepoHostInWorker` + `resolveRunSafetyBudgets`.
+ *    bans raw `.code.includes(` in `inferServerActionPageRoute`, and keeps `agent-session.ts` free of
+ *    dynamic `new RegExp()` calls.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -20,7 +19,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { describe, test } from 'node:test'
-import { buildWorkerTools, searchRepoHostInWorker } from '../src/server/runtime/agent/agent-session.ts'
 import {
   buildGuardAsymmetryMatrix,
   buildTrustBoundaryGraph,
@@ -34,7 +32,6 @@ import {
   lineAtOffset,
   mapServicesToOrigins,
 } from '../src/server/discovery/graph/program-graph.ts'
-import { RUN_SAFETY_BUDGET_DEFAULTS, resolveRunSafetyBudgets } from '../src/server/run-safety-budgets.ts'
 import {
   closeSharedUntrustedComputePool,
   extractStaticFrameworkRoutesInWorker,
@@ -108,162 +105,13 @@ describe('WS-11 static lint (R4-H-15 & R4-H-16)', () => {
       'inferServerActionPageRoute must use single-pass indexed page tokens instead of .code.includes()',
     )
 
-    // Verify `agent-session.ts` routes live `search_repo` tool through `searchRepoHostInWorker` and `resolveRunSafetyBudgets`
+    // Verify `agent-session.ts` stays free of dynamic RegExp construction
     const sessionSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
-    assert.match(sessionSrc, /\bresolveRunSafetyBudgets\s*\(/, 'agent-session.ts must consume resolveRunSafetyBudgets')
-    assert.match(sessionSrc, /\bsearchRepoHostInWorker\s*\(/, 'agent-session.ts must route search_repo through searchRepoHostInWorker')
-    const toolMatch = /name:\s*'search_repo'[\s\S]{0,1600}execute:\s*async[\s\S]{0,400}\}/.exec(sessionSrc)
-    assert.ok(toolMatch, 'agent-session.ts must register search_repo tool')
-    assert.match(
-      toolMatch[0],
-      /(?:searchRepoHostInWorker|HOST_REPO_SEARCH_RUNNERS\.worker)\s*\(/,
-      'live search_repo tool handler must invoke searchRepoHostInWorker, not sync searchRepoHost',
-    )
     assert.equal(
       /\bnew\s+RegExp\s*\(/.test(sessionSrc),
       false,
       'agent-session.ts must contain zero dynamic new RegExp() calls',
     )
-  })
-})
-
-describe('R4-H-15: off-host search_repo worker thread with hard deadline and byte budgets', () => {
-  test('long-line repo tree + single-quantifier regex runs off the host event loop under searchRepoDeadlineMs with structured telemetry', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'kovo-r4-h15-search-'))
-    t.after(async () => {
-      await closeSharedUntrustedComputePool()
-      rmSync(dir, { recursive: true, force: true })
-    })
-
-    const repoSrc = join(dir, 'acme', 'longlines', 'src')
-    mkdirSync(repoSrc, { recursive: true })
-    // 1. Moderately sized long-line repo + single-quantifier regex finds real matches cleanly
-    const longLine = `${'a'.repeat(4_090)}\n`
-    writeFileSync(join(repoSrc, 'blob_00.txt'), longLine.repeat(12), 'utf8')
-    writeFileSync(join(repoSrc, 'z_target.ts'), `export const ok = 'aaaa_CANARY_HIT_42'\n`, 'utf8')
-
-    // Default RunSafetyBudgets search with single-quantifier regex finishes well under deadlineMs
-    // while keeping host event-loop timer responsive.
-    const budgets = resolveRunSafetyBudgets()
-    assert.equal(budgets.searchRepoDeadlineMs, RUN_SAFETY_BUDGET_DEFAULTS.searchRepoDeadlineMs)
-    assert.equal(budgets.searchRepoMaxBytes, RUN_SAFETY_BUDGET_DEFAULTS.searchRepoMaxBytes)
-
-    let ticks = 0
-    let maxLagMs = 0
-    let lastTick = performance.now()
-    const timer = setInterval(() => {
-      const now = performance.now()
-      const lag = now - lastTick
-      if (lag > maxLagMs) maxLagMs = lag
-      lastTick = now
-      ticks += 1
-    }, 5)
-
-    const start = performance.now()
-    let res!: Awaited<ReturnType<typeof searchRepoHostInWorker>>
-    try {
-      res = await searchRepoHostInWorker(dir, {
-        query: 'a+_CANARY_HIT_[0-9]+',
-        regex: true,
-      })
-    } finally {
-      clearInterval(timer)
-    }
-    const elapsed = performance.now() - start
-
-    assert.ok(
-      elapsed < budgets.searchRepoDeadlineMs,
-      `Long-line single-quantifier search_repo took ${elapsed.toFixed(1)}ms (expected < ${budgets.searchRepoDeadlineMs}ms)`,
-    )
-    assert.ok(maxLagMs < 150, `Host event-loop lag spiked to ${maxLagMs.toFixed(1)}ms during worker search_repo`)
-    assert.ok(ticks >= 1, `Expected host timer ticks during off-host search_repo, got ${ticks}`)
-    assert.equal(res.mode, 'regex')
-    assert.equal(res.deadlineMs, budgets.searchRepoDeadlineMs)
-    assert.equal(res.maxBytes, budgets.searchRepoMaxBytes)
-    assert.ok(res.bytesScanned > 0)
-    assert.equal(res.matchCount, 1)
-    assert.equal(res.matches[0]?.path, '/repos/acme/longlines/src/z_target.ts')
-
-    // 2. Hard byte budget enforcement emits structured `max_bytes` truncation telemetry
-    const byteDir = join(dir, 'acme', 'bytes')
-    mkdirSync(byteDir, { recursive: true })
-    const chunk256k = longLine.repeat(64)
-    for (let i = 0; i < 4; i += 1) {
-      writeFileSync(join(byteDir, `b_${i}.txt`), chunk256k, 'utf8')
-    }
-    const byteCapped = await searchRepoHostInWorker(
-      dir,
-      { query: 'CANARY_HIT', regex: false, pathPrefix: '/repos/acme/bytes' },
-      { maxBytes: 300 * 1024 },
-    )
-    assert.equal(byteCapped.truncated, true)
-    assert.equal(byteCapped.truncationReason, 'max_bytes')
-    assert.ok(byteCapped.bytesScanned <= 300 * 1024 + 512 * 1024)
-
-    // 3. Adversarial ~4 MiB long-line tree + single-quantifier regex hits hard wall-clock deadline
-    //    and terminates cleanly off-host without stalling the host event loop or poisoning the pool.
-    const heavyDir = join(dir, 'acme', 'heavy')
-    mkdirSync(heavyDir, { recursive: true })
-    const heavyChunk = longLine.repeat(120) // ~490 KiB per file
-    for (let i = 0; i < 8; i += 1) {
-      writeFileSync(join(heavyDir, `h_${String(i).padStart(2, '0')}.txt`), heavyChunk, 'utf8')
-    }
-
-    let timeoutTicks = 0
-    let timeoutLagMs = 0
-    let lastTimeoutTick = performance.now()
-    const timeoutTimer = setInterval(() => {
-      const now = performance.now()
-      const lag = now - lastTimeoutTick
-      if (lag > timeoutLagMs) timeoutLagMs = lag
-      lastTimeoutTick = now
-      timeoutTicks += 1
-    }, 5)
-
-    const timeoutStart = performance.now()
-    let timedOutRes!: Awaited<ReturnType<typeof searchRepoHostInWorker>>
-    try {
-      timedOutRes = await searchRepoHostInWorker(
-        dir,
-        { query: 'a+_CANARY_NEVER_FOUND_[0-9]+', regex: true, pathPrefix: '/repos/acme/heavy' },
-        { deadlineMs: 150, maxBytes: 16 * 1024 * 1024 },
-      )
-    } finally {
-      clearInterval(timeoutTimer)
-    }
-    const timeoutElapsed = performance.now() - timeoutStart
-
-    assert.ok(
-      timeoutElapsed < budgets.searchRepoDeadlineMs && timeoutElapsed < 750,
-      `Adversarial long-line search_repo took ${timeoutElapsed.toFixed(1)}ms (expected fast termination < 750ms)`,
-    )
-    assert.ok(timeoutTicks >= 5, `Expected responsive host timer ticks during worker termination, got ${timeoutTicks}`)
-    assert.ok(timeoutLagMs < 150, `Host event-loop lag spiked to ${timeoutLagMs.toFixed(1)}ms during timed-out search_repo`)
-    assert.equal(timedOutRes.deadlineMs, 150)
-    assert.equal(timedOutRes.timedOut, true)
-    assert.equal(timedOutRes.truncated, true)
-    assert.equal(timedOutRes.truncationReason, 'deadline_exceeded')
-
-    // Pool recovers cleanly after worker termination
-    const followUp = await searchRepoHostInWorker(dir, {
-      query: 'CANARY_HIT_42',
-      pathPrefix: '/repos/acme/longlines/src/z_target.ts',
-    })
-    assert.equal(followUp.matchCount, 1)
-    assert.equal(followUp.timedOut, undefined)
-
-    // 4. Live `search_repo` tool built by `buildWorkerTools` works asynchronously off-host
-    const rootAbort = new AbortController()
-    const tools = buildWorkerTools({}, text => text, rootAbort.signal, 8_192, () => {}, { reposDir: dir })
-    const searchTool = tools.find(tool => tool.name === 'search_repo')
-    assert.ok(searchTool, 'buildWorkerTools must expose search_repo when reposDir is provided')
-    const toolOut = await searchTool.execute(
-      { query: 'CANARY_HIT_42', pathPrefix: '/repos/acme/longlines/src/z_target.ts' },
-      {} as never,
-      { abortSignal: rootAbort.signal } as never,
-    )
-    const serialized = typeof toolOut === 'string' ? toolOut : JSON.stringify(toolOut)
-    assert.match(serialized, /z_target\.ts/)
   })
 })
 

@@ -32,6 +32,18 @@ import {
   hasTraversalOrSeparatorDifferential,
   normalizeRequestCarrier,
 } from './reflection.ts'
+import {
+  decodeProtocolRequest,
+  decodeProtocolResponse,
+  isProtocolReadOperation,
+  isSemanticDenial,
+  isSemanticSuccess,
+  protocolOperationsOverlapForPublicVeto,
+  type DecodedRequest,
+  type DecodedResponse,
+  type ProtocolRequestInput,
+  type ProtocolResponseInput,
+} from '../protocol/operation-ir.ts'
 import type { ActorIdentity, ImpactStep, RegisteredCanaryMarker } from '../oracle-invariants.ts'
 
 export type PublicnessReplayEnvironmentMode = 'prod_readonly' | 'staging_isolated' | 'ephemeral_lab'
@@ -100,18 +112,62 @@ export interface PublicnessStageResult {
   readonly replayTelemetry?: PublicnessReplayTelemetry
 }
 
-const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 const SAFE_PUBLICNESS_REPLAY_METHODS = new Set(['GET', 'HEAD'])
 const PRINCIPAL_IDENTITY_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:owner(?:_?id)?|tenant(?:_?id)?|user(?:_?id)?|email|username|created_?by)$/i
 const ATTRIBUTION_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:author|subject)$/i
 const EMAIL_VALUE_RE = /^[^\s@]{1,64}@[^\s@]{1,128}\.[a-z]{2,24}$/i
 
-function isReadMethodLocal(method: string | null | undefined): boolean {
-  return READ_METHODS.has((method ?? '').toUpperCase())
-}
-
 function isSuccessStatus(status: number | null | undefined): boolean {
   return typeof status === 'number' && status >= 200 && status < 300
+}
+
+function toStepReqInput(step: ImpactStep): ProtocolRequestInput {
+  return {
+    origin: step.origin,
+    method: step.method,
+    path: step.pathAndQuery ?? step.route ?? '/',
+    headers: step.requestHeaders ?? undefined,
+    body: step.requestJson !== undefined ? step.requestJson : step.requestBody,
+  }
+}
+
+function toStepResInput(step: ImpactStep): ProtocolResponseInput {
+  return {
+    status: step.status ?? 0,
+    headers: step.responseHeaders ?? undefined,
+    body: typeof step.body === 'string' ? step.body : undefined,
+    json: step.json,
+  }
+}
+
+function decodeStepRequest(step: ImpactStep): DecodedRequest {
+  return decodeProtocolRequest(toStepReqInput(step))
+}
+
+function decodeStepResponse(step: ImpactStep, dReq?: DecodedRequest): DecodedResponse {
+  return decodeProtocolResponse(dReq ?? decodeStepRequest(step), toStepResInput(step))
+}
+
+function isStepReadOp(step: ImpactStep, dReq?: DecodedRequest): boolean {
+  return isProtocolReadOperation(dReq ?? decodeStepRequest(step))
+}
+
+function isStepSemanticSuccess(step: ImpactStep, dReq?: DecodedRequest): boolean {
+  if (!isSuccessStatus(step.status)) return false
+  const req = dReq ?? decodeStepRequest(step)
+  const res = decodeStepResponse(step, req)
+  return req.transport === 'rest' ? !isSemanticDenial(res) : isSemanticSuccess(res)
+}
+
+function isAnonPublicCandidateSuccess(step: ImpactStep, dReq?: DecodedRequest): boolean {
+  if (!isSuccessStatus(step.status)) return false
+  const req = dReq ?? decodeStepRequest(step)
+  const res = decodeStepResponse(step, req)
+  if (req.transport === 'rest') return !isSemanticDenial(res)
+  if (req.transport === 'graphql' || req.transport === 'trpc' || req.transport === 'jsonrpc') {
+    return isSemanticSuccess(res) || res.hasSubstantiveData
+  }
+  return isSemanticSuccess(res)
 }
 
 function normRoute(step: Pick<ImpactStep, 'route' | 'pathAndQuery'>): string {
@@ -123,6 +179,26 @@ function sameRouteSteps(a: ImpactStep, b: ImpactStep): boolean {
   const ar = normRoute(a)
   const br = normRoute(b)
   return ar !== '' && ar === br
+}
+
+/** Logical operation parity: multiplexed protocols scope owner-reference comparisons strictly to `operationKey`. */
+function sameOperationSteps(a: ImpactStep, b: ImpactStep, aReq?: DecodedRequest, bReq?: DecodedRequest): boolean {
+  const da = aReq ?? decodeStepRequest(a)
+  const db = bReq ?? decodeStepRequest(b)
+  if (da.transport !== 'rest' || db.transport !== 'rest') {
+    return da.transport === db.transport && da.operationKey === db.operationKey
+  }
+  return sameRouteSteps(a, b)
+}
+
+/** B4: Anonymous public-route overlap check — splits batches, resolves GraphQL fragment spreads, and checks root-field overlap against probe data-bearing fields. */
+function anonOverlapsProbeOperation(anonStep: ImpactStep, probe: ImpactStep, anonReq?: DecodedRequest, probeReq?: DecodedRequest): boolean {
+  const da = anonReq ?? decodeStepRequest(anonStep)
+  const db = probeReq ?? decodeStepRequest(probe)
+  if (da.transport !== 'rest' || db.transport !== 'rest') {
+    return protocolOperationsOverlapForPublicVeto(toStepReqInput(anonStep), toStepResInput(anonStep), toStepReqInput(probe), toStepResInput(probe))
+  }
+  return sameRouteSteps(anonStep, probe)
 }
 
 function stepActorTenants(actor: Pick<ActorIdentity, 'tenant' | 'tenants'>): Set<string> {
@@ -188,7 +264,8 @@ function payloadKey(step: ImpactStep): string | null {
 function listingLeaves(steps: readonly ImpactStep[]): Set<string> {
   const leaves = new Set<string>()
   for (const step of steps) {
-    if (!isReadMethodLocal(step.method) || !isSuccessStatus(step.status) || step.json === undefined) continue
+    const dReq = decodeStepRequest(step)
+    if (!isStepReadOp(step, dReq) || !isStepSemanticSuccess(step, dReq) || step.json === undefined) continue
     const flat = flattenJson(step.json)
     if (![...flat.keys()].some(path => path.includes('['))) continue
     for (const path of flat.keys()) {
@@ -227,21 +304,23 @@ export function assessPublicness(args: {
   matchCanary?: (value: string, extra?: ReadonlyArray<string | RegisteredCanaryMarker> | null) => unknown
 }): PublicnessAssessment {
   const { steps, probe, canaryMarkers, matchCanary } = args
-  if (!isReadMethodLocal(probe.method) || !isSuccessStatus(probe.status)) return { public: false, reason: '' }
-  const sameRouteReads = steps.filter(step =>
-    step !== probe &&
-    isReadMethodLocal(step.method) &&
-    isSuccessStatus(step.status) &&
-    sameRouteSteps(step, probe) &&
-    step.json !== undefined &&
-    step.json !== null)
-  const anonymousRead = [probe, ...sameRouteReads].find(step =>
-    isAnonymousActor(step.actor) && step.json !== undefined && step.json !== null)
+  const probeReq = decodeStepRequest(probe)
+  if (!isStepReadOp(probe, probeReq) || !isStepSemanticSuccess(probe, probeReq)) return { public: false, reason: '' }
+  const sameRouteReads = steps.filter(step => {
+    if (step === probe || step.json === undefined || step.json === null) return false
+    const stepReq = decodeStepRequest(step)
+    return isStepReadOp(step, stepReq) && isStepSemanticSuccess(step, stepReq) && sameOperationSteps(step, probe, stepReq, probeReq)
+  })
+  const anonymousRead = [probe, ...steps.filter(step => {
+    if (step === probe || step.json === undefined || step.json === null) return false
+    const stepReq = decodeStepRequest(step)
+    return isStepReadOp(step, stepReq) && isAnonPublicCandidateSuccess(step, stepReq) && anonOverlapsProbeOperation(step, probe, stepReq, probeReq)
+  })].find(step => isAnonymousActor(step.actor) && step.json !== undefined && step.json !== null)
   if (anonymousRead) {
     return {
       public: true,
       referenceId: anonymousRead.id,
-      reason: `an unauthenticated caller was served a payload on the same route (${anonymousRead.id}), so the surface is publicly readable`,
+      reason: `an unauthenticated caller was served a payload on the same ${probeReq.transport !== 'rest' ? `operation (${probeReq.operationKey})` : 'route'} (${anonymousRead.id}), so the surface is publicly readable`,
     }
   }
   const probeKey = payloadKey(probe)
@@ -467,7 +546,9 @@ function hasAnonymousSameRoutePublicAccess(
   probe: ImpactStep,
 ): { public: boolean; referenceId?: string; reason: string } {
   const probeRoute = normRoute(probe)
-  if (!probeRoute || !isSuccessStatus(probe.status)) return { public: false, reason: '' }
+  const probeReq = decodeStepRequest(probe)
+  if (!probeRoute || !isStepSemanticSuccess(probe, probeReq)) return { public: false, reason: '' }
+  const probeOpLabel = probeReq.transport !== 'rest' ? probeReq.operationKey : probeRoute
   const probeKey = payloadKey(probe)
   const isUnauthBypassSurface =
     spec.id === 'impact:signed_url_mint' ||
@@ -489,12 +570,13 @@ function hasAnonymousSameRoutePublicAccess(
 
   for (const step of steps) {
     if (step === probe || step.id === probe.id) continue
-    if (!isSuccessStatus(step.status)) continue
-    if (normRoute(step) !== probeRoute) continue
+    const stepReq = decodeStepRequest(step)
+    if (!isAnonPublicCandidateSuccess(step, stepReq)) continue
+    if (!anonOverlapsProbeOperation(step, probe, stepReq, probeReq)) continue
     if (stepCarriesAuthOrSignatureArtifact(step)) continue
     if (!hasPayload(step)) continue
     const sameVerb = step.method.toUpperCase() === probe.method.toUpperCase()
-    const readAccess = isReadMethodLocal(step.method)
+    const readAccess = isStepReadOp(step, stepReq)
     if (!sameVerb && !readAccess) continue
     // On `impact:signed_url_mint` key-traversal proofs, the benign baseline may be an unauthenticated
     // upload-URL mint when the probe explicitly introduces a path traversal / separator differential
@@ -510,12 +592,12 @@ function hasAnonymousSameRoutePublicAccess(
     const anonKey = payloadKey(step)
     const bodyMatches = Boolean(probeKey && anonKey && probeKey === anonKey)
     // R3-17 B2c: For signed-URL minting, auth_bypass, and cryptographic_scope_replay, any bare-anonymous
-    // same-route same-verb 2xx with a non-empty payload proves public access even when each minted token/URL differs.
+    // same-operation same-verb 2xx with a non-empty payload proves public access even when each minted token/URL differs.
     if (readAccess || bodyMatches || (isUnauthBypassSurface && sameVerb)) {
       return {
         public: true,
         referenceId: step.id,
-        reason: `${spec.id} dismissed (publicness): bare unauthenticated ${step.method.toUpperCase()} exchange ${step.id} succeeded with ${step.status} on ${probeRoute}, proving the surface is publicly accessible.`,
+        reason: `${spec.id} dismissed (publicness): bare unauthenticated ${step.method.toUpperCase()} exchange ${step.id} succeeded with ${step.status} on ${probeOpLabel}, proving the surface is publicly accessible.`,
       }
     }
   }
@@ -568,7 +650,7 @@ export function evaluateMustBeNonPublicStage(input: PublicnessStageInput): Publi
     }
   }
 
-  const probe = input.probe ?? input.steps.find(s => s.arm === 'probe' && isSuccessStatus(s.status)) ?? null
+  const probe = input.probe ?? input.steps.find(s => s.arm === 'probe' && isStepSemanticSuccess(s)) ?? null
   if (!probe) {
     return {
       required: true,

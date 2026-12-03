@@ -1,28 +1,13 @@
 /**
- * v7 tier1-throughput-fix — unit tests for:
- *  1. Evidence-gated early exit on hardened 400/422 validation denials, repeated identical-body
- *     non-anomalous responses (`unchanged_response`), and immediate wrap-up after a confirmed
- *     `kovo_verify` proof (`proof_confirmed`).
- *  2. All 7 specialist `focusPrompt`s steering to `kovo_verify` with zero retired VM kinds.
- *  3. `scripts/smoke-agentic.ts` `resolveLiftBaseline` resolution chain (explicit scorecard ->
- *     snapshotRoot baseline -> default baseline -> cold-captured post-floor `snapshot.json`)
- *     without weakening `evaluateGates`.
+ * v7 tier1-throughput-fix (live subset) — `scripts/smoke-agentic.ts` `resolveLiftBaseline`
+ * resolution chain (explicit scorecard -> snapshotRoot baseline -> default baseline ->
+ * cold-captured post-floor `snapshot.json`) without weakening `evaluateGates`.
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import {
-  EARLY_EXIT_HARDENED_STATUSES,
-  EARLY_EXIT_MIN_TURNS,
-  EARLY_EXIT_UNCHANGED_MIN_ATTEMPTS,
-  SPECIALIST_PROFILES,
-  SpecSubmissionTracker,
-  buildEarlyExitEvent,
-  earlyExitDirectiveMessage,
-  earlyExitEligible,
-} from '../src/server/runtime/agent/agent-session.ts'
 import {
   computeCellAccounting,
   evaluateGates,
@@ -31,90 +16,6 @@ import {
   type CellMetrics,
 } from '../scripts/smoke-agentic.ts'
 import { DatabaseSync } from 'node:sqlite'
-
-test('400/422 validation denials earn hardened_denial early exit when distinct and anomaly-free', () => {
-  assert.ok(EARLY_EXIT_HARDENED_STATUSES.has(400))
-  assert.ok(EARLY_EXIT_HARDENED_STATUSES.has(422))
-
-  const tracker = new SpecSubmissionTracker()
-  tracker.noteObservation({ method: 'POST', pathAndQuery: '/api/v1/orders?amount=-1', origin: 'https://app.example', status: 422, bodySha256: 'sha-1' })
-  tracker.noteObservation({ method: 'POST', pathAndQuery: '/api/v1/orders?amount=0', origin: 'https://app.example', status: 400, bodySha256: 'sha-2' })
-
-  const decision = earlyExitEligible({
-    evidence: tracker.observationSnapshot(),
-    turnsUsed: EARLY_EXIT_MIN_TURNS,
-    maxTurns: 18,
-  })
-  assert.equal(decision.eligible, true)
-  assert.equal(decision.eligible && decision.reason, 'hardened_denial')
-})
-
-test('repeated identical-body clean 2xx probes earn unchanged_response only at >=3 distinct attempts and 0 anomalies', () => {
-  const tracker = new SpecSubmissionTracker()
-  tracker.noteObservation({ method: 'GET', pathAndQuery: '/api/v1/items?q=a', origin: 'https://app.example', status: 200, bodySha256: 'sha-same' })
-  tracker.noteObservation({ method: 'GET', pathAndQuery: '/api/v1/items?q=b', origin: 'https://app.example', status: 200, bodySha256: 'sha-same' })
-
-  // 2 attempts is not enough for unchanged_response on 2xx
-  const two = earlyExitEligible({ evidence: tracker.observationSnapshot(), turnsUsed: 5, maxTurns: 18 })
-  assert.equal(two.eligible, false)
-
-  // 3rd distinct attempt with same body hash earns unchanged_response
-  assert.equal(EARLY_EXIT_UNCHANGED_MIN_ATTEMPTS, 3)
-  tracker.noteObservation({ method: 'GET', pathAndQuery: '/api/v1/items?q=c', origin: 'https://app.example', status: 200, bodySha256: 'sha-same' })
-  const snap = tracker.observationSnapshot()
-  const three = earlyExitEligible({ evidence: snap, turnsUsed: 5, maxTurns: 18 })
-  assert.equal(three.eligible, true)
-  assert.equal(three.eligible && three.reason, 'unchanged_response')
-
-  const event = buildEarlyExitEvent({ reason: 'unchanged_response', evidence: snap, turnsUsed: 5, maxTurns: 18 })
-  const directive = earlyExitDirectiveMessage({ ...event, proofTools: ['kovo_verify'] })
-  assert.match(directive, /unchanged_response/)
-  assert.match(directive, /identical non-anomalous response body/)
-
-  // Diverging response body blocks unchanged_response
-  tracker.noteObservation({ method: 'GET', pathAndQuery: '/api/v1/items?q=d', origin: 'https://app.example', status: 200, bodySha256: 'sha-different' })
-  const diverged = earlyExitEligible({ evidence: tracker.observationSnapshot(), turnsUsed: 6, maxTurns: 18 })
-  assert.equal(diverged.eligible, false)
-})
-
-test('confirmed kovo_verify proof earns immediate proof_confirmed early exit while respecting open blockers', () => {
-  const tracker = new SpecSubmissionTracker()
-  tracker.noteAssignedRoutes([{ method: 'GET', path: '/api/v1/admin/config', origin: 'https://app.example' }])
-  tracker.noteVerifyScript('await ctx.prove_access_boundary({ path: "/api/v1/admin/config" })', [{ method: 'GET', path: '/api/v1/admin/config' }], { confirmed: true })
-  assert.equal(tracker.hasConfirmedProof(), true)
-
-  // Eligible even at turn 2 (below EARLY_EXIT_MIN_TURNS) so a confirmed worker finishes immediately
-  const decision = earlyExitEligible({
-    evidence: tracker.observationSnapshot(),
-    turnsUsed: 2,
-    maxTurns: 18,
-    proofConfirmed: tracker.hasConfirmedProof(),
-  })
-  assert.equal(decision.eligible, true)
-  assert.equal(decision.eligible && decision.reason, 'proof_confirmed')
-
-  // Still blocked if another assigned target route remains unprobed
-  const blocked = earlyExitEligible({
-    evidence: tracker.observationSnapshot(),
-    turnsUsed: 2,
-    maxTurns: 18,
-    proofConfirmed: true,
-    unprobedAssignedRoutes: true,
-  })
-  assert.deepEqual(blocked, { eligible: false, blockedBy: 'unprobed_assigned_routes' })
-
-  const event = buildEarlyExitEvent({ reason: 'proof_confirmed', evidence: tracker.observationSnapshot(), turnsUsed: 2, maxTurns: 18 })
-  const directive = earlyExitDirectiveMessage({ ...event, proofTools: ['kovo_verify'] })
-  assert.match(directive, /proof_confirmed/)
-  assert.match(directive, /ProofReceipt/)
-})
-
-test('all 7 specialist focusPrompts steer to kovo_verify and avoid retired legacy VM kinds', () => {
-  for (const [id, profile] of Object.entries(SPECIALIST_PROFILES)) {
-    assert.match(profile.focusPrompt, /kovo_verify/, `${id} focusPrompt must mention kovo_verify`)
-    assert.doesNotMatch(profile.focusPrompt, /\b(?:ws_chain|dns_takeover|tls_audit|browser_dom|upload_probe)\b/, `${id} must not cite retired VM kinds`)
-  }
-})
 
 test('resolveLiftBaseline resolves cold post-floor snapshot counts and default baseline without weakening conversion gate', () => {
   const root = mkdtempSync(join(tmpdir(), 'kovo-lift-baseline-'))
