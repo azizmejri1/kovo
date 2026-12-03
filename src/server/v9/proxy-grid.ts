@@ -15,10 +15,9 @@
  * `semanticOutcome`, so per-operation (not per-URL) dedup, negative caching, and unlock inference hold on
  * multiplexed endpoints, and a `2xx` that decoded as `denied` is a denial, never an `opened_2xx` unlock.
  */
-import { createHash } from 'node:crypto'
 import { registerRunDisposer } from '../run-disposers.ts'
 import type { SemanticOutcome } from '../protocol/index.ts'
-import { NegativeKnowledgeCache, normalizePathTemplate, type NegativeCacheKeyInput, type NegativeCacheLookupResult } from './negative-knowledge.ts'
+import { NegativeKnowledgeCache, normalizePathTemplate, type NegativeCacheHeaderBag, type NegativeCacheKeyInput, type NegativeCacheLookupResult } from './negative-knowledge.ts'
 import { probeNewCapabilityAgainstGrid } from './capability-matrix-prober.ts'
 import type { BrokerSendFn, CapabilityProbeOptions, CapabilityProbeTarget, CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 
@@ -200,46 +199,14 @@ function requireNonEmpty(value: string, field: string): string {
   return trimmed
 }
 
-/**
- * Caller-set request headers that select a distinct server-side code path, so a denial proven without them (or with a
- * different value) never proves the variant: the client-IP key a rate limiter may trust, and webhook signature schemes.
- */
-export const NEGATIVE_CACHE_VARIANT_HEADERS: readonly string[] = [
-  'x-forwarded-for', 'stripe-signature', 'x-hub-signature-256', 'x-hub-signature', 'svix-signature', 'x-webhook-signature', 'x-signature',
-]
 /** Response headers proving a rate limiter answered: that route's 401/403/404 is budget state, never a stable denial. */
 export const RATE_LIMIT_RESPONSE_HEADERS: readonly string[] = [
   'ratelimit', 'ratelimit-limit', 'ratelimit-remaining', 'ratelimit-reset', 'ratelimit-policy',
   'x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset', 'retry-after',
 ]
-export type GridHeaderBag = Readonly<Record<string, string | readonly string[] | undefined>>
+export type GridHeaderBag = NegativeCacheHeaderBag
 /** Optional per-exchange header context for {@link ProxyGrid.recordObservation} (used for cache keying only; never stored). */
 export interface GridObservationHeaders { readonly requestHeaders?: GridHeaderBag; readonly responseHeaders?: GridHeaderBag }
-
-function headerValue(headers: GridHeaderBag | undefined, name: string): string | undefined {
-  if (!headers) return undefined
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.trim().toLowerCase() !== name || v === undefined) continue
-    return typeof v === 'string' ? v : v.join(',')
-  }
-  return undefined
-}
-
-/**
- * Negative-cache credential-key suffix for the caller's variant headers: `|hv:<name>=<sha256-16>;...` in fixed header order
- * (`''` when none is present). `x-forwarded-for` is normalized (hop list trimmed + lowercased) before digesting; header
- * values never enter the key in clear, so signature material is not retained.
- */
-export function negativeCacheVariantTag(headers?: GridHeaderBag): string {
-  const parts: string[] = []
-  for (const name of NEGATIVE_CACHE_VARIANT_HEADERS) {
-    const raw = headerValue(headers, name)
-    if (raw === undefined) continue
-    const norm = name === 'x-forwarded-for' ? raw.split(',').map(p => p.trim().toLowerCase()).filter(Boolean).join(',') : raw.trim()
-    parts.push(`${name}=${createHash('sha256').update(norm).digest('hex').slice(0, 16)}`)
-  }
-  return parts.length > 0 ? `|hv:${parts.join(';')}` : ''
-}
 
 /** True when any rate-limit / `Retry-After` response header is present (case-insensitive). */
 export function hasRateLimitResponseHeaders(headers?: GridHeaderBag): boolean {
@@ -253,16 +220,17 @@ function routeShapeKey(r: { readonly origin: string; readonly method: string; re
 }
 
 /**
- * Grid negative cache: a lookup's optional `requestHeaders` variant tag ({@link negativeCacheVariantTag}) joins the
- * credential key, so an `X-Forwarded-For` / signature-header variant never short-circuits on the plain control's denial;
- * a route that ever answered with rate-limit headers never short-circuits at all.
+ * Grid negative cache: a lookup's optional `requestHeaders` key the entry by their canonical non-volatile digest
+ * (`negativeCacheHeaderDigest` in the base cache), so a header-switched variant (tenant selector, `X-Forwarded-For`,
+ * `Origin`, signature, ...) never short-circuits on the plain control's denial; a route that ever answered with
+ * rate-limit headers never short-circuits at all.
  */
 export class GridNegativeCache extends NegativeKnowledgeCache {
   private readonly rateLimitedRoutes = new Set<string>()
 
-  override checkNegativeCache(req: NegativeCacheKeyInput & { readonly requestHeaders?: GridHeaderBag }, stateEpoch: number): NegativeCacheLookupResult {
+  override checkNegativeCache(req: NegativeCacheKeyInput, stateEpoch: number): NegativeCacheLookupResult {
     if (this.rateLimitedRoutes.has(routeShapeKey(req))) return { hit: false }
-    return super.checkNegativeCache({ ...req, credentialKey: `${req.credentialKey}${negativeCacheVariantTag(req.requestHeaders)}` }, stateEpoch)
+    return super.checkNegativeCache(req, stateEpoch)
   }
 
   markRateLimited(route: { readonly origin: string; readonly method: string; readonly pathTemplate: string }): void { this.rateLimitedRoutes.add(routeShapeKey(route)) }
@@ -472,7 +440,7 @@ export class ProxyGrid {
    * history + latest views, captures meaningful transitions, and feeds state-stable denials
    * into the negative cache (`401`/`403` always; `404` only on authoritative routes; never for
    * `state_mutated` differentials, never with rate-limit response headers). Optional `requestHeaders` key the negative entry
-   * by the caller's variant headers ({@link negativeCacheVariantTag}); neither header bag is stored.
+   * by the caller's non-volatile request headers (`negativeCacheHeaderDigest`); neither header bag is stored.
    */
   recordObservation(observation: GridObservation & GridObservationHeaders): GridObservation {
     this.ensureLive()
@@ -672,7 +640,8 @@ export class ProxyGrid {
       pathTemplate: route.pathTemplate,
       ...(route.operationKey !== undefined ? { operationKey: route.operationKey } : {}),
       ...(stored.semanticOutcome !== undefined ? { semanticOutcome: stored.semanticOutcome } : {}),
-      credentialKey: `${stored.credentialKey}${negativeCacheVariantTag(headers.requestHeaders)}`,
+      credentialKey: stored.credentialKey,
+      ...(headers.requestHeaders !== undefined ? { requestHeaders: headers.requestHeaders } : {}),
       status,
       stateEpoch: stored.stateEpoch,
       exchangeId: stored.exchangeId,

@@ -17,9 +17,19 @@
  * another credential's proof. Pure, deterministic, zero-LLM, zero-network; static regex literals
  * only (WS-20) and dynamic ID path segments (UUID / pure-numeric / long-hex token) collapse to
  * `:id` so route SHAPES — never concrete instance values — key the cache.
+ *
+ * Header-variant isolation: callers pass the caller-set `requestHeaders`, and every header outside the
+ * volatile/transport/persona-keyed denylist ({@link NEGATIVE_CACHE_VOLATILE_HEADERS}) joins the key as one bounded
+ * SHA-256 digest ({@link negativeCacheHeaderDigest}). A header-switched authorization differential (tenant / org /
+ * workspace selector, `X-Forwarded-*`, `X-Original-URL`, `Origin`, `Referer`, `Next-Action`, method override, webhook
+ * signatures, ...) is therefore never suppressed by the plain control's denial, while an identical retry still dedups.
  */
+import { createHash } from 'node:crypto'
 import { normalizePathTemplate } from '../core/url/path-shape.ts'
 import { semanticHttpStatus, type SemanticOutcome } from '../protocol/index.ts'
+
+/** Caller-set request header bag (case-insensitive names; array values join with `,`). Used for keying only; never stored. */
+export type NegativeCacheHeaderBag = Readonly<Record<string, string | readonly string[] | undefined>>
 
 export interface NegativeCacheKeyInput {
   readonly origin: string
@@ -28,6 +38,8 @@ export interface NegativeCacheKeyInput {
   readonly credentialKey: string
   /** V10-P1 canonical Operation IR key (`formatOperationKey`); absent -> `METHOD /normalized/path`. */
   readonly operationKey?: string
+  /** Caller-set request headers; non-volatile ones key the entry via {@link negativeCacheHeaderDigest}. */
+  readonly requestHeaders?: NegativeCacheHeaderBag
 }
 
 export type NegativeCacheStatus = 401 | 403 | 404
@@ -40,6 +52,8 @@ export interface NegativeProof {
   /** Canonical operation key this proof is scoped to (REST: `METHOD /normalized/path`). */
   readonly operationKey: string
   readonly credentialKey: string
+  /** {@link negativeCacheHeaderDigest} of the proven exchange's variant headers (`''` when none). */
+  readonly headerDigest: string
   readonly status: NegativeCacheStatus
   readonly reason: string
   readonly epoch: number
@@ -68,6 +82,8 @@ export interface NegativeCacheRecordInput {
    * as `denied` caches as `401`/`403` and as `not_found` caches as `404` (confirmed routes only).
    */
   readonly semanticOutcome?: SemanticOutcome
+  /** Caller-set request headers of the proven exchange; non-volatile ones key the entry ({@link negativeCacheHeaderDigest}). */
+  readonly requestHeaders?: NegativeCacheHeaderBag
 }
 
 export type NegativeCacheLookupResult =
@@ -90,8 +106,46 @@ export interface NegativeKnowledgeCacheOptions {
 /** Field separator for composite cache keys; never appears in normalized route components. */
 const KEY_FIELD_SEPARATOR = '\u241f'
 const DEFAULT_MAX_ENTRIES = 4096
+/** Hex chars kept from the header-variant SHA-256: bounded O(1) key growth per entry regardless of header count/size. */
+const HEADER_DIGEST_HEX_CHARS = 16
+
+/**
+ * Request headers that never distinguish a probe variant: transport framing, content negotiation, volatile tracing ids,
+ * and the persona-keyed credentials (`cookie` / `authorization` are already part of the credential key). EVERY other
+ * header — tenant / org / workspace / role selectors, `x-forwarded-*`, `x-original-*`, `x-rewrite-*`, `origin`,
+ * `referer`, `next-action`, `content-type`, `x-http-method-override`, signatures, custom `x-*` — keys the cache.
+ */
+export const NEGATIVE_CACHE_VOLATILE_HEADERS: ReadonlySet<string> = new Set([
+  'cookie', 'authorization', 'user-agent', 'accept', 'accept-encoding', 'accept-language', 'connection', 'keep-alive',
+  'content-length', 'host', 'date', 'x-request-id', 'x-correlation-id', 'traceparent', 'tracestate', 'baggage',
+])
 
 export { normalizePathTemplate }
+
+function canonicalHeaderValue(name: string, value: string | readonly string[]): string {
+  const joined = typeof value === 'string' ? value : value.join(',')
+  // Hop lists compare by normalized hops so whitespace / case noise never forges a distinct client-IP variant.
+  return name === 'x-forwarded-for' ? joined.split(',').map(p => p.trim().toLowerCase()).filter(Boolean).join(',') : joined.trim()
+}
+
+/**
+ * Canonical variant digest of the caller's request headers: lowercased `name=value` pairs of every non-volatile header
+ * ({@link NEGATIVE_CACHE_VOLATILE_HEADERS}), sorted, SHA-256 truncated to 16 hex chars. `''` when no variant header is
+ * present, so header-less callers keep byte-identical keys. Header values never enter the key in clear.
+ */
+export function negativeCacheHeaderDigest(headers?: NegativeCacheHeaderBag): string {
+  if (!headers) return ''
+  const pairs: string[] = []
+  for (const [rawName, value] of Object.entries(headers)) {
+    if (value === undefined) continue
+    const name = rawName.trim().toLowerCase()
+    if (name.length === 0 || NEGATIVE_CACHE_VOLATILE_HEADERS.has(name)) continue
+    pairs.push(`${name}=${canonicalHeaderValue(name, value)}`)
+  }
+  if (pairs.length === 0) return ''
+  pairs.sort()
+  return createHash('sha256').update(pairs.join('\n')).digest('hex').slice(0, HEADER_DIGEST_HEX_CHARS)
+}
 
 function normalizeOriginKey(origin: string): string {
   const trimmed = origin.trim().toLowerCase()
@@ -104,8 +158,10 @@ function canonicalOperationKey(method: string, pathTemplate: string, operationKe
   return explicit.length > 0 ? explicit : `${method.trim().toUpperCase()} ${normalizePathTemplate(pathTemplate)}`
 }
 
-function buildNegativeKey(origin: string, operationKey: string, credentialKey: string, epoch: number): string {
-  return [normalizeOriginKey(origin), operationKey, credentialKey.trim(), String(epoch)].join(KEY_FIELD_SEPARATOR)
+function buildNegativeKey(origin: string, operationKey: string, credentialKey: string, epoch: number, headerDigest: string): string {
+  const fields = [normalizeOriginKey(origin), operationKey, credentialKey.trim(), String(epoch)]
+  if (headerDigest.length > 0) fields.push(`hv:${headerDigest}`)
+  return fields.join(KEY_FIELD_SEPARATOR)
 }
 
 /** Effective cacheable status, or `null` when the outcome must never be cached (fail open toward re-probing). */
@@ -156,7 +212,8 @@ export class NegativeKnowledgeCache {
     const pathTemplate = normalizePathTemplate(input.pathTemplate)
     const origin = normalizeOriginKey(input.origin)
     const operationKey = canonicalOperationKey(method, pathTemplate, input.operationKey)
-    const key = buildNegativeKey(origin, operationKey, credentialKey, input.stateEpoch)
+    const headerDigest = negativeCacheHeaderDigest(input.requestHeaders)
+    const key = buildNegativeKey(origin, operationKey, credentialKey, input.stateEpoch, headerDigest)
     const existing = this.entries.get(key)
     if (existing) {
       const refreshed: NegativeProof = {
@@ -175,6 +232,7 @@ export class NegativeKnowledgeCache {
       pathTemplate,
       operationKey,
       credentialKey,
+      headerDigest,
       status,
       reason: input.reason ?? (status === input.status ? `http_${status}` : `semantic_${input.semanticOutcome ?? 'denied'}@http_${input.status}`),
       epoch: input.stateEpoch,
@@ -188,12 +246,12 @@ export class NegativeKnowledgeCache {
   }
 
   /**
-   * O(1) epoch-exact lookup. A hit means this exact (origin, operation key, credential, epoch)
+   * O(1) epoch-exact lookup. A hit means this exact (origin, operation key, credential, epoch, header variant)
    * tuple was already proven denied; stale-epoch entries and probes carrying a different
-   * credential key always miss. Increments `hitCount` on hit and returns the pivot hint.
+   * credential key or a different non-volatile header set always miss. Increments `hitCount` on hit and returns the pivot hint.
    */
   checkNegativeCache(req: NegativeCacheKeyInput, stateEpoch: number): NegativeCacheLookupResult {
-    const key = buildNegativeKey(req.origin, canonicalOperationKey(req.method, req.pathTemplate, req.operationKey), req.credentialKey, stateEpoch)
+    const key = buildNegativeKey(req.origin, canonicalOperationKey(req.method, req.pathTemplate, req.operationKey), req.credentialKey, stateEpoch, negativeCacheHeaderDigest(req.requestHeaders))
     const entry = this.entries.get(key)
     if (!entry || entry.epoch !== stateEpoch) return { hit: false }
     const bumped: NegativeProof = { ...entry, hitCount: entry.hitCount + 1 }

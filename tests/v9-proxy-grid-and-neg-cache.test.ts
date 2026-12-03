@@ -14,6 +14,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { after, before, test } from 'node:test'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
+import { runOption7V9Engine } from '../src/server/v9/index.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from '../src/server/v9/negative-knowledge.ts'
 import { isAuthInfraRoute, probeNewCapabilityAgainstGrid } from '../src/server/v9/capability-matrix-prober.ts'
 import type { BrokerSendFn, CapabilityProbeStats } from '../src/server/v9/capability-matrix-prober.ts'
@@ -527,4 +528,100 @@ test('(e) run-scoped disposal drains the v9 proxy grid with zero leaks', () => {
   after.dispose()
   assert.ok(after.isDisposed())
   after.dispose()
+})
+
+test('(f) header-variant isolation: a header-less 401/403 control never suppresses a header-switched probe', () => {
+  const origin = 'https://saas.invalid'
+  const cache = new NegativeKnowledgeCache()
+  const rec = (requestHeaders?: Record<string, string>, exchangeId = 'ex-f-ctrl') =>
+    cache.recordNegative({ origin, method: 'GET', pathTemplate: '/api/projects/2002/secret-notes', credentialKey: 'member_a', status: 403, stateEpoch: 0, exchangeId, ...(requestHeaders ? { requestHeaders } : {}) })
+  const hit = (requestHeaders?: Record<string, string>) =>
+    cache.checkNegativeCache({ origin, method: 'GET', pathTemplate: '/api/projects/2003/secret-notes', credentialKey: 'member_a', ...(requestHeaders ? { requestHeaders } : {}) }, 0).hit
+
+  const control = rec()
+  assert.ok(control)
+  assert.equal(control.headerDigest, '')
+  assert.equal(hit(), true, 'identical header-less control dedups')
+  const variants: Array<Record<string, string>> = [{ 'x-acme-tenant': 'tenant-b' }, { Origin: 'https://evil.test' }, { 'Next-Action': 'abc' }, { 'X-Org-Id': 'org_2' }, { 'X-Original-URL': '/admin' }, { 'X-HTTP-Method-Override': 'DELETE' }, { Referer: 'https://saas.invalid/admin' }, { 'Content-Type': 'application/json' }]
+  for (const variant of variants) {
+    assert.equal(hit(variant), false, `${Object.keys(variant)[0]} variant reaches the wire`)
+  }
+  const volatiles: Array<Record<string, string>> = [{ 'X-Request-Id': 'req-1' }, { 'User-Agent': 'kovo-probe/1' }, { traceparent: '00-abc-def-01', Accept: 'application/json', 'Accept-Language': 'en' }, { Cookie: 'sid=1', Authorization: 'Bearer t' }]
+  for (const volatile of volatiles) {
+    assert.equal(hit(volatile), true, `volatile-only ${Object.keys(volatile).join('+')} does not bust the cache`)
+  }
+
+  const tenantB = rec({ 'X-Acme-Tenant': 'tenant-b', 'X-Request-Id': 'req-1' }, 'ex-f-b')
+  assert.ok(tenantB)
+  assert.match(tenantB.headerDigest, /^[0-9a-f]{16}$/)
+  assert.ok(!tenantB.key.includes('tenant-b'), 'header values never enter the key in clear')
+  assert.equal(hit({ 'x-acme-tenant': ' tenant-b ', 'x-request-id': 'req-2', 'user-agent': 'other' }), true, 'identical variant (case / whitespace / volatile noise) dedups')
+  assert.equal(hit({ 'x-acme-tenant': 'tenant-c' }), false, 'a fresh tenant value is a new probe')
+  assert.equal(hit({ 'x-acme-tenant': 'tenant-b', origin: 'https://evil.test' }), false, 'an extra security-relevant header is a new probe')
+  assert.equal(cache.size(), 2)
+
+  const many: Record<string, string> = {}
+  for (let i = 0; i < 200; i += 1) many[`x-custom-${i}`] = 'v'.repeat(512)
+  const big = rec(many, 'ex-f-big')
+  assert.ok(big && big.key.length === tenantB.key.length, 'key size is O(1) regardless of header count / size')
+  const reordered = Object.fromEntries(Object.entries(many).reverse())
+  assert.equal(hit(reordered), true, 'header order never changes the digest')
+})
+
+test('(g) ProxyGrid: requestHeaders on recordObservation + checkNegativeCache key the grid entry by header variant', () => {
+  const grid = new ProxyGrid()
+  const route = mkRoute('https://saas.invalid', 'GET', '/api/projects/:id/secret-notes', ['cookie'])
+  grid.upsertRoute(route)
+  grid.recordObservation({ routeKey: route.routeKey, credentialKey: 'member_a', status: 403, stateEpoch: 0, exchangeId: 'ex-g-1', observedAt: 1 })
+  const check = (requestHeaders?: Record<string, string>) =>
+    grid.negativeCache.checkNegativeCache({ origin: route.origin, method: 'GET', pathTemplate: '/api/projects/2002/secret-notes', credentialKey: 'member_a', ...(requestHeaders ? { requestHeaders } : {}) }, 0).hit
+  assert.equal(check(), true)
+  assert.equal(check({ 'X-Request-Id': 'r-9' }), true)
+  assert.equal(check({ 'x-acme-tenant': 'tenant-b' }), false)
+  grid.recordObservation({ routeKey: route.routeKey, credentialKey: 'member_a', status: 403, stateEpoch: 0, exchangeId: 'ex-g-2', observedAt: 2, requestHeaders: { 'x-acme-tenant': 'tenant-b' } })
+  assert.equal(check({ 'X-Acme-Tenant': 'tenant-b' }), true, 'proven variant denial dedups on identical retry')
+  assert.equal(check({ 'x-acme-tenant': 'tenant-c' }), false)
+})
+
+test('(h) live http_send: a header-less 403 control never negative-caches the x-acme-tenant variant on the same route', async () => {
+  const ORIGIN = 'http://127.0.0.1:43291'
+  const anon: GridPrincipal = { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }
+  const wireHeaders: Array<Record<string, string>> = []
+  const outputs: Array<{ wireSent?: boolean; negativeCacheHit?: boolean }> = []
+  const prior = process.env.KOVO_ALLOW_LOCAL_LAB
+  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  try {
+    const send = (headers?: Record<string, string>) => [{ tool: 'http_send' as const, principalId: 'anon', origin: ORIGIN, method: 'GET', path: '/api/projects/2002/secret-notes', ...(headers ? { headers } : {}) }]
+    await runOption7V9Engine({
+      runId: 'run_neg_cache_header_variants',
+      allowedOrigins: [ORIGIN],
+      routes: [mkRoute(ORIGIN, 'GET', '/api/projects/:id/secret-notes', [])],
+      principals: [anon],
+      maxTurnsPerBranch: 8,
+      assetConcurrency: 1,
+      transport: async req => {
+        wireHeaders.push({ ...(req.headers ?? {}) })
+        return { status: 403, exchangeId: `w_${wireHeaders.length}`, bodyText: '{"error":"forbidden"}' }
+      },
+      verifier: async () => ({ verified: false, reason: 'unused' }),
+      turnDriver: async req => {
+        const last = req.messages[req.messages.length - 1]
+        if (last?.role === 'tool') outputs.push(JSON.parse(last.content))
+        if (req.turn === 1) return send()
+        if (req.turn === 2) return send({ 'X-Request-Id': 'req-2' })
+        if (req.turn === 3) return send({ 'x-acme-tenant': 'tenant-b' })
+        if (req.turn === 4) return send({ Origin: 'https://evil.test' })
+        if (req.turn === 5) return send({ 'x-acme-tenant': 'tenant-b' })
+        return [{ tool: 'complete', summary: 'done' }]
+      },
+    })
+  } finally {
+    if (prior === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
+    else process.env.KOVO_ALLOW_LOCAL_LAB = prior
+  }
+  assert.equal(wireHeaders.length, 3, 'control + tenant variant + origin variant reach the wire; volatile-only and identical retries dedup')
+  assert.deepEqual(outputs.slice(0, 5).map(o => o.wireSent), [true, false, true, true, false])
+  assert.equal(outputs[1]?.negativeCacheHit, true, 'volatile x-request-id alone does not bust the control proof')
+  assert.equal(outputs[4]?.negativeCacheHit, true, 'identical tenant-variant retry dedups')
+  assert.equal(wireHeaders[1]?.['x-acme-tenant'], 'tenant-b')
 })
