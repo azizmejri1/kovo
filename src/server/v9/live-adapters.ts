@@ -41,6 +41,7 @@ import {
 } from './live-seam-helpers.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { captureV9ExchangeCustody, createV9CorroboratedVerifier, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
+import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
 import { stripNamedSecrets } from './corroborated-verify-helpers.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
@@ -537,21 +538,21 @@ function persistConfirmedKernelFinding(input: {
   reason: string; script: string; receiptRow: ReplayProofReceiptRow; exchangeIds: string[]; secrets: readonly NamedSecret[]; coverage: V9CoverageLedger
   /** D4: host-recorded request headers of the terminal probe hop (restores the exact anon sentinel on the persisted probe step). */
   terminalSentHeaders?: Readonly<Record<string, string>>
+  /** Kernel replay transcript: cited `gx-*` exchanges are persisted to `broker_exchanges` and the receipt display IDs remapped. */
+  transcript?: readonly ReplayTranscriptExchange[]
 }): string {
-  const { storage, run, assignment, draft, vulnClass, reason, script, receiptRow, exchangeIds, secrets } = input
+  const { storage, run, assignment, draft, vulnClass, script, secrets } = input
   const origin = draft.terminal.origin
   const asset = run.candidates.find(c => c.origin.toLowerCase() === origin.toLowerCase()) ?? run.candidates.find(c => run.approved.includes(c.id)) ?? run.candidates[0]!
   const findingId = randomUUID()
   const attribution = agentProofAttribution(vulnClass)
-  const artifact = storage.addArtifact(
-    run, assignment, 'replay', `v9 kernel-verified · ${draft.terminal.method} ${draft.terminal.path}`,
-    JSON.stringify({ vulnClass, terminal: draft.terminal, causalEdges: draft.causalEdges, receipt: receiptRow, exchangeIds }, null, 2),
-    `v9-verify:${findingId}`, secrets,
-  )
-  const proofRecord: AgentScriptProofRecord = {
-    replaySpecId: '', findingId, verdict: 'confirmed', runtime: 'ts',
-    scriptSha256: createHash('sha256').update(script).digest('hex'), artifactId: artifact.id, receipt: receiptRow, createdAt: Date.now(),
-  }
+  const linked = linkReceiptExchangeIds(input.receiptRow, input.transcript ?? [], ex => storage.recordExchange({ runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision, ...brokerExchangeRowInput(ex), secrets }).id)
+  const receiptRow = linked.row, exchangeIds = [...new Set([...receiptRow.receipt.exchangeIds.filter(id => linked.persistedIds.includes(id)), ...input.exchangeIds])] // replay pair (control first), then exploration
+  const story = composeKernelFindingNarrative({ vulnClass, attribution, method: draft.terminal.method, path: draft.terminal.path, ...kernelReceiptShape(receiptRow, draft.hops.map(h => h.personaId)), exchanges: input.transcript ?? [] })
+  const artifact = storage.addArtifact(run, assignment, 'replay', `v9 kernel-verified · ${draft.terminal.method} ${draft.terminal.path}`,
+    JSON.stringify({ vulnClass, terminal: draft.terminal, causalEdges: draft.causalEdges, receipt: receiptRow, exchangeIds, kernelReason: input.reason }, null, 2), `v9-verify:${findingId}`, secrets)
+  const proofRecord: AgentScriptProofRecord = { replaySpecId: '', findingId, verdict: 'confirmed', runtime: 'ts',
+    scriptSha256: createHash('sha256').update(script).digest('hex'), artifactId: artifact.id, receipt: receiptRow, createdAt: Date.now() }
   const origins = [...new Set([origin, ...draft.hops.map(h => h.origin)])]
   const terminalStepId = draft.hops[draft.hops.length - 1]?.hopId
   const replaySpec = terminalStepId && input.terminalSentHeaders
@@ -559,14 +560,11 @@ function persistConfirmedKernelFinding(input: {
     : draft.replaySpec
   const specRow = storage.createReplaySpec(run, assignment, findingId, replaySpec, origins, { initialAttemptCount: 1, verifiedInline: true, proof: proofRecord })
   const finding: Finding = {
-    id: findingId, origin, title: `${attribution.label} on ${draft.terminal.method} ${draft.terminal.path}`.slice(0, 200),
-    status: 'confirmed', severity: draft.terminal.impactTier === 'privileged_state_mutation' ? 'high' : 'medium',
-    reason: redact(reason, secrets), remediation: attribution.remediation, impact: attribution.impact,
-    recheck: 'Re-run the persisted verification proof and re-validate its receipt.',
-    category: attribution.category, cwe: attribution.cwe, confidence: 'high',
-    verification: `ProofReceipt verified by confirmation kernel · ${reason.slice(0, 180)}`,
+    id: findingId, origin, title: story.title, status: 'confirmed', severity: draft.terminal.impactTier === 'privileged_state_mutation' ? 'high' : 'medium',
+    reason: redact(story.reason, secrets), remediation: redact(story.remediation, secrets), impact: redact(story.impact, secrets), recheck: redact(story.recheck, secrets),
+    category: attribution.category, cwe: attribution.cwe, confidence: 'high', verification: story.verification,
     verificationTier: 'runtime_confirmed', findingKind: draft.hops.length >= 2 ? 'multi_step_chain' : undefined,
-    replaySpecId: specRow.id, exchangeIds: [...new Set(exchangeIds)].slice(0, 16), evidenceIds: [artifact.id], scopeRevision: run.scopeRevision,
+    replaySpecId: specRow.id, exchangeIds: exchangeIds.slice(0, 16), evidenceIds: [artifact.id], scopeRevision: run.scopeRevision,
   }
   storage.upsertChainFinding(run, asset.id, finding, specRow.id, origins)
   input.coverage.report({ origin, category: attribution.category, status: 'reported', summary: finding.title, linkedFindingId: findingId,
@@ -668,7 +666,7 @@ function createV9KernelVerifier(
             const receiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : toSingleReceiptRow(single!.receipt, single!.verification)
             const reason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
             const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets, coverage,
-              terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.requestHeaders })
+              terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.requestHeaders, transcript: replayTranscriptExchangesOf(proof) })
             metrics.confirmedPersisted += 1; scriptReason = reason
             return finish(true, reason, { findingId, kernelConfirmed: true, composite: Boolean(comp) })
           }

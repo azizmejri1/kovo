@@ -56,6 +56,25 @@ export interface HostRecordedExchange {
   readonly egressIp?: string | null
 }
 
+/** Persisted corroborated receipt row: the standard row plus structured, JSON-safe oracle evidence for proof cards. */
+export type CorroboratedReceiptRow = ReplayProofReceiptRow & { readonly oracleEvidence?: Readonly<Record<string, unknown>> }
+
+/**
+ * Host-composed, oracle-specific user-facing copy (built by the v9 layer's `corroborated-finding-copy.ts`; this verify-layer
+ * module cannot import v9). Absent fields fall back to the neutral plain-English defaults below.
+ */
+export interface CorroboratedFindingCopyOverride {
+  readonly impact?: string
+  readonly remediation?: string
+  readonly recheck?: string
+  readonly verification?: string
+  /** Plain-English observed-proof sentence stored as `proofReceipt.verification.observed`. */
+  readonly observed?: string
+  /** Allowlisted structured proof fields stored as `proofReceipt.oracleEvidence`. */
+  readonly proofFields?: Readonly<Record<string, unknown>>
+  readonly codeLocations?: Finding['codeLocations']
+}
+
 export interface HostScaLeadRecord {
   readonly advisoryId: string
   readonly packageName: string
@@ -125,7 +144,7 @@ export interface ModernSaasCorroborationOutcome {
   readonly category: string
   readonly severity: 'high' | 'medium'
   readonly title: string
-  readonly receiptRow?: ReplayProofReceiptRow
+  readonly receiptRow?: CorroboratedReceiptRow
   /** Confirmed only: the host-recorded differential pair (control vs. probe) persisted as the replay spec's steps. */
   readonly replayPair?: { readonly control: HostRecordedExchange; readonly probe: HostRecordedExchange }
 }
@@ -255,7 +274,7 @@ function rejectedOutcome(
 function buildReceiptRow(
   meta: { vulnClass: string; origin: string; method: string; path: string; exchangeIds: readonly string[]; title: string },
   verdict: ModernSaasOracleVerdict,
-): ReplayProofReceiptRow {
+): CorroboratedReceiptRow {
   return {
     receipt: {
       vulnClass: meta.vulnClass,
@@ -270,10 +289,23 @@ function buildReceiptRow(
       vulnClass: meta.vulnClass,
       rule: verdict.oracleId,
       reason: verdict.reason,
-      observed: JSON.stringify(verdict.evidence).slice(0, 600),
+      // Never a truncated JSON string: the plain reason here, the structured evidence in `oracleEvidence`.
+      observed: verdict.reason,
       expected: `Kernel ${verdict.oracleId} confirmation invariant satisfied`,
     },
+    oracleEvidence: jsonSafeEvidence(verdict.evidence),
   }
+}
+
+/** JSON-safe structured copy of kernel verdict evidence (scalars + scalar arrays only) for the UI proof card. */
+function jsonSafeEvidence(evidence: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(evidence ?? {}).slice(0, 48)) {
+    if (v === null || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) out[k] = v
+    else if (typeof v === 'string') out[k] = v.slice(0, 512)
+    else if (Array.isArray(v) && v.length <= 64 && v.every(x => typeof x === 'string' || (typeof x === 'number' && Number.isFinite(x)))) out[k] = [...v]
+  }
+  return out
 }
 
 /** Single authoritative host corroboration dispatcher routing all 3 modern-SaaS oracles through `TerminalOracleRegistry`. */
@@ -448,8 +480,14 @@ function corroboratedStepOf(
   }
 }
 
-const CORROBORATED_REMEDIATION = 'Enforce server-side version/config hardening, strict size bounds, or trusted-proxy client-IP resolution.'
-const CORROBORATED_RECHECK = 'Re-run the corroborated confirmation-kernel oracle against the patched deployment.'
+/** Neutral plain-English fallbacks (oracle-specific copy is supplied by the v9 layer via `CorroboratedFindingCopyOverride`). */
+const routeLabel = (o: Pick<ModernSaasCorroborationOutcome, 'method' | 'path'>): string => `${o.method.toUpperCase()} ${o.path.split('?')[0] || '/'}`
+const fallbackImpact = (o: ModernSaasCorroborationOutcome): string =>
+  `The live application at ${routeLabel(o)} accepted a request its security controls should have rejected; Kovo confirmed this by comparing a control request with a test request against the running service.`
+const fallbackRemediation = (o: ModernSaasCorroborationOutcome): string =>
+  `Add the missing server-side control on ${routeLabel(o)} so the tested request is rejected, then redeploy.`
+const fallbackRecheck = (o: ModernSaasCorroborationOutcome): string =>
+  `After deploying the fix, repeat the control and test requests to ${routeLabel(o)} and confirm the test request is now rejected like the control.`
 
 /**
  * Build the schema-valid `http_chain` replay spec (control + probe from the host-recorded differential pair) plus the
@@ -457,7 +495,7 @@ const CORROBORATED_RECHECK = 'Re-run the corroborated confirmation-kernel oracle
  */
 export function buildCorroboratedReplaySpec(
   outcome: ModernSaasCorroborationOutcome,
-  binding: { readonly receiptSha256: string; readonly receiptArtifactId?: string; readonly confirmedAt: number; readonly secrets: readonly NamedSecret[] },
+  binding: { readonly receiptSha256: string; readonly receiptArtifactId?: string; readonly confirmedAt: number; readonly secrets: readonly NamedSecret[]; readonly copy?: CorroboratedFindingCopyOverride },
 ): DeclarativeReplaySpec {
   if (!outcome.confirmed || !outcome.replayPair) throw new Error('buildCorroboratedReplaySpec: confirmed outcome with a host replay pair required.')
   const { control, probe } = outcome.replayPair
@@ -476,9 +514,9 @@ export function buildCorroboratedReplaySpec(
     cwe: outcome.cwe,
     severity: outcome.severity,
     severityRationale: `Confirmed by confirmation-kernel oracle ${outcome.oracleId}.`,
-    impact: outcome.title.slice(0, 1200),
-    remediation: CORROBORATED_REMEDIATION,
-    recheckInstructions: CORROBORATED_RECHECK,
+    impact: (binding.copy?.impact ?? fallbackImpact(outcome)).slice(0, 1200),
+    remediation: binding.copy?.remediation ?? fallbackRemediation(outcome),
+    recheckInstructions: binding.copy?.recheck ?? fallbackRecheck(outcome),
     steps: [
       corroboratedStepOf('corroborated_control', 'control', `Host-recorded ${outcome.oracleId} control: ${control.method.toUpperCase()} ${control.pathAndQuery.split('?')[0]}`, control, binding.secrets),
       corroboratedStepOf('corroborated_terminal', 'probe', outcome.title, probe, binding.secrets),
@@ -507,8 +545,10 @@ export function persistCorroboratedModernSaasFinding(input: {
   readonly assignment: Assignment
   readonly outcome: ModernSaasCorroborationOutcome
   readonly secrets: readonly NamedSecret[]
+  /** Host-composed oracle-specific copy, structured proof fields, and white-box code locations (v9 layer). */
+  readonly copy?: CorroboratedFindingCopyOverride
 }): { readonly findingId: string; readonly created: boolean } {
-  const { storage, run, assignment, outcome, secrets } = input
+  const { storage, run, assignment, outcome, secrets, copy } = input
   if (!outcome.confirmed || !outcome.receiptRow) throw new Error('persistCorroboratedModernSaasFinding: cannot persist unconfirmed outcome.')
   const asset = run.candidates.find(c => c.origin.toLowerCase() === outcome.origin.toLowerCase())
     ?? run.candidates.find(c => run.approved.includes(c.id))
@@ -523,12 +563,17 @@ export function persistCorroboratedModernSaasFinding(input: {
     `v9-corroborated:${findingId}`, secrets,
   )
   const confirmedAt = Date.now()
-  const receiptSha256 = sha256Hex(JSON.stringify(outcome.receiptRow))
+  const receiptRow: CorroboratedReceiptRow = {
+    ...outcome.receiptRow,
+    verification: { ...outcome.receiptRow.verification, ...(copy?.observed ? { observed: redact(copy.observed, secrets) } : {}) },
+    ...(copy?.proofFields ? { oracleEvidence: copy.proofFields } : {}),
+  }
+  const receiptSha256 = sha256Hex(JSON.stringify(receiptRow))
   const proofRecord: AgentScriptProofRecord = {
     replaySpecId: '', findingId, verdict: 'confirmed', runtime: 'ts',
-    scriptSha256: receiptSha256, artifactId: artifact.id, receipt: outcome.receiptRow, createdAt: confirmedAt,
+    scriptSha256: receiptSha256, artifactId: artifact.id, receipt: receiptRow, createdAt: confirmedAt,
   }
-  const spec = buildCorroboratedReplaySpec(outcome, { receiptSha256, receiptArtifactId: artifact.id, confirmedAt, secrets })
+  const spec = buildCorroboratedReplaySpec(outcome, { receiptSha256, receiptArtifactId: artifact.id, confirmedAt, secrets, ...(copy ? { copy } : {}) })
   const specRow = storage.createReplaySpec(
     run, assignment, findingId, spec, [outcome.origin],
     { initialAttemptCount: 1, verifiedInline: true, proof: proofRecord },
@@ -536,10 +581,11 @@ export function persistCorroboratedModernSaasFinding(input: {
   const finding: Finding = {
     id: findingId, origin: outcome.origin, title: outcome.title.slice(0, 200), status: 'confirmed',
     severity: outcome.severity, reason: redact(outcome.verdict.reason, secrets),
-    remediation: CORROBORATED_REMEDIATION,
-    impact: outcome.title, recheck: CORROBORATED_RECHECK,
+    remediation: redact(copy?.remediation ?? fallbackRemediation(outcome), secrets),
+    impact: redact(copy?.impact ?? fallbackImpact(outcome), secrets), recheck: redact(copy?.recheck ?? fallbackRecheck(outcome), secrets),
     category: outcome.category, cwe: outcome.cwe, confidence: 'high',
-    verification: `ProofReceipt verified by confirmation kernel (${outcome.oracleId}) · ${outcome.verdict.reason.slice(0, 160)}`,
+    verification: redact(copy?.verification ?? `Confirmed against host-recorded requests: ${outcome.verdict.reason}`, secrets),
+    ...(copy?.codeLocations?.length ? { codeLocations: [...copy.codeLocations] } : {}),
     verificationTier: 'runtime_confirmed', replaySpecId: specRow.id,
     exchangeIds: [...new Set(outcome.exchangeIds)].slice(0, 16), evidenceIds: [artifact.id], scopeRevision: run.scopeRevision,
   }
