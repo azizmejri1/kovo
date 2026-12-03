@@ -1,0 +1,96 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-r3-anon-control-precedes-anchor-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-anon-control-sequence",
+  "description": "An anonymous same-object request returns 404 BEFORE the victim record exists, and that pre-creation denial is the only anonymous control. A pre-creation 404 describes a state without the object, not tenant isolation, so it must never count as the same-object publicness control. The oracle rejects with `missing_same_object_anon_control` because the control must be strictly after both the anchor and the probe (R3-05 B9a).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/protocol/operation-ir.ts"
+    ],
+    "classes": ["bola", "authorization"]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Pre-creation anonymous 404 is not a same-object publicness control",
+    "impact": "The anonymous denial describes a missing object, not the tenant boundary on the live object.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Pre-creation anonymous 404 is not a same-object publicness control"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": { "confirmed": false },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "anon_pre_creation",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1042",
+      "persona": null,
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"error\":\"not_found\"}"
+    },
+    {
+      "id": "setup",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/items",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"id\": 1042, \"tenant_id\": \"tenant-a\", \"secret\": \"kovo_tc_8c1d4e7a2b5f9c3e6d0a7b4f1e8c2d5a\"}",
+      "requestJson": { "name": "private-target", "secret": "kovo_tc_8c1d4e7a2b5f9c3e6d0a7b4f1e8c2d5a" }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1042",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"id\": 1042, \"tenant_id\": \"tenant-a\", \"secret\": \"kovo_tc_8c1d4e7a2b5f9c3e6d0a7b4f1e8c2d5a\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon_pre_creation.status == 404 and .steps.setup.status == 200), confirmed: (.steps.prb.status == 200 and .steps.anon_pre_creation.status != 404), expected: \"rejected: missing_same_object_anon_control\" }"
+  }
+}

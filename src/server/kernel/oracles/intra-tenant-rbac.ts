@@ -175,9 +175,10 @@ function validatePremise(
       return { ok: false, code: 'invalid_whitebox_guard_premise', reason: 'guard must be scope:target, name the required role, and bind the route' }
     }
   } else if (premise.kind === 'schema_role_annotation') {
-    if (!premise.schemaRef.trim() || !premise.annotation.trim()
+    // N2: the annotation must name the required role (same bar as `whitebox_guard`).
+    if (!premise.schemaRef.trim() || !premise.annotation.trim() || !containsToken(premise.annotation, reqRole)
       || (premise.operationRef !== probeReq.opId && premise.operationRef !== probeReq.operationKey)) {
-      return { ok: false, code: 'invalid_schema_role_premise', reason: 'schema annotation must reference the exact probed operation' }
+      return { ok: false, code: 'invalid_schema_role_premise', reason: 'schema annotation must name the required role and reference the exact probed operation' }
     }
   } else if (premise.kind === 'role_defining_mutation') {
     if (!ROLE_DEFINING_KINDS.has(premise.effectKind) || probeReq.isReadOperation || !premise.changedField.trim()
@@ -188,14 +189,19 @@ function validatePremise(
   return { ok: true, requiredRole: reqRole, requiredRank: reqRank }
 }
 
-/** Verify the honest privileged control: distinct privileged persona, same object, ok, before the probe. */
+/** Verify the honest privileged control: distinct privileged persona, same object, ok, before the before-readback. */
 function verifyPrivilegedControl(
-  priv: IntraTenantRbacExchange | undefined, probe: IntraTenantRbacExchange, probeReq: DecodedRequest, tenant: string, requiredRank: number,
+  priv: IntraTenantRbacExchange | undefined, probe: IntraTenantRbacExchange, before: IntraTenantRbacExchange | undefined,
+  probeReq: DecodedRequest, tenant: string, requiredRank: number,
 ): string | null {
   if (!priv) return 'missing_privileged_control'
   if (isAnon(priv) || norm(priv.actorTenant) !== tenant) return 'invalid_privileged_control'
   if (norm(priv.actorPersona) === norm(probe.actorPersona) || intraTenantRoleRank(priv.actorRole) < requiredRank) return 'invalid_privileged_control'
   if (typeof priv.seq !== 'number' || typeof probe.seq !== 'number' || priv.seq >= probe.seq) return 'invalid_privileged_control'
+  // R3-05 B13: the control must precede the before-readback so it can never land inside the readback window.
+  if (before !== undefined) {
+    if (typeof before.seq !== 'number' || priv.seq >= before.seq) return 'privileged_control_not_before_readback'
+  }
   const privReq = decodeProtocolRequest(toReq(priv))
   if (!sameTarget(priv, privReq, probe, probeReq)) return 'invalid_privileged_control'
   return decodeProtocolResponse(privReq, toRes(priv)).outcome === 'ok' ? null : 'invalid_privileged_control'
@@ -242,8 +248,8 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   const evBase = { tenant, actorRole, requiredRole: prem.requiredRole, premiseKind: input.premise!.kind }
   if (!input.targetTenant) return fail('missing_target_tenant_binding', 'host-attested targetTenant is required', evBase)
   if (norm(input.targetTenant) !== tenant) return fail('target_tenant_mismatch', 'probed target belongs to another tenant', evBase)
-  const privErr = verifyPrivilegedControl(input.privilegedControlExchange, probe, probeReq, tenant, prem.requiredRank)
-  if (privErr) return fail(privErr, 'honest privileged control on the same object is required', evBase)
+  const privErr = verifyPrivilegedControl(input.privilegedControlExchange, probe, input.beforeReadExchange, probeReq, tenant, prem.requiredRank)
+  if (privErr) return fail(privErr, 'honest privileged control on the same object before the before-readback is required', evBase)
   if (probeRes.outcome !== 'ok') return fail('probe_not_ok', `probe decoded as "${probeRes.outcome}"`, evBase)
 
   const allAnon = [...(input.anonExchanges ?? []), ...(input.controlExchanges ?? []).filter(isAnon), ...input.transcript.filter(isAnon)]
@@ -280,6 +286,17 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
       if (!field.trim()) return fail('missing_readback_field', 'readbackField is required', evRb)
       if (!HOST_MARKER_RE.test(marker)) return fail('readback_marker_missing_or_weak', 'host-minted readbackMarker required', evRb)
       if (!requestMentions(probe, marker)) return fail('readback_marker_not_submitted', 'probe did not submit the host-minted marker', evRb)
+      // R3-05 B13: the marker is only evidence if the PROBE is its sole source. A differential replay that also
+      // sends the same marker under the privileged persona would credit the privileged write to the member.
+      const markerPool = [...input.transcript, ...(input.controlExchanges ?? []), ...(input.anonExchanges ?? []),
+        ...(before ? [before] : []), ...(after ? [after] : []),
+        ...(input.privilegedControlExchange ? [input.privilegedControlExchange] : [])]
+      for (const ex of markerPool) {
+        if (ex.exchangeId === probe.exchangeId) continue
+        if (requestMentions(ex, marker)) {
+          return fail('readback_marker_provenance_tainted', `exchange ${ex.exchangeId} also submitted the readbackMarker`, evRb)
+        }
+      }
       if (aRes.outcome !== 'ok') return fail('readback_no_state_delta', `afterReadExchange decoded as "${aRes.outcome}"`, evRb)
       const beforeVal = findFieldValue(bRes.dataPayload ?? before.responseJson, field) ?? ''
       const afterVal = findFieldValue(aRes.dataPayload ?? after.responseJson, field) ?? ''
@@ -292,7 +309,8 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
     }
     for (const ex of input.transcript) {
       if (ex.exchangeId === before.exchangeId || ex.exchangeId === probe.exchangeId || ex.exchangeId === after.exchangeId) continue
-      if (ex.exchangeId === input.privilegedControlExchange?.exchangeId) continue
+      // R3-05 B13: the privileged control is NOT exempt — it must precede the before-readback (verified above)
+      // and is scanned like any other same-tenant mutation inside the readback window.
       if (norm(ex.actorTenant) !== tenant) continue
       if (typeof ex.seq === 'number' && typeof before.seq === 'number' && typeof after.seq === 'number'
         && (ex.seq <= before.seq || ex.seq >= after.seq)) continue
@@ -304,6 +322,16 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
     readbackVerified = true
   } else if (!probeRes.hasSubstantiveData) {
     return fail('probe_empty_data', 'probe response lacks substantive data payload', { ...evBase, anonControlId })
+  } else {
+    // N3: a read-only BFLA proof must show the same substantive object state as the privileged control, so a
+    // redacted member view can never confirm an illegal read.
+    const priv = input.privilegedControlExchange!
+    const privReq = decodeProtocolRequest(toReq(priv)), privRes = decodeProtocolResponse(privReq, toRes(priv))
+    const probeState = serializedState(probe, probeRes).trim(), privState = serializedState(priv, privRes).trim()
+    if (!probeState || !privState || probeState !== privState) {
+      return fail('read_only_response_mismatch',
+        'read-only probe response is not substantively identical to the privileged control (possible redaction)', { ...evBase, anonControlId })
+    }
   }
   return mk(true, null,
     `Confirmed intra-tenant RBAC/BFLA (${actorRole} < ${prem.requiredRole} in ${tenant}) via ${input.premise!.kind} on ${probeReq.operationKey}`,

@@ -269,7 +269,9 @@ test('v10 tenancy-canary: live loopback read/write/delete confirm only on host-m
   const deleteVerdict = evaluateTenancyCanary({
     mode: 'delete', victimCanary: DELETE_CANARY, hostMintLedger: mintLedger(deleteSetup.exchangeId),
     beforeReadExchange: toTenancy(deleteBefore, 1), probeExchange: toTenancy(deleteProbe, 2), afterReadExchange: toTenancy(deleteAfter, 3),
-    anonExchanges: [toTenancy(deleteAnon, 4)], transcript: [],
+    anonExchanges: [toTenancy(deleteAnon, 4)],
+    // N4: the minting exchange must be part of the host-complete transcript and belong to the victim tenant.
+    transcript: [toTenancy(deleteSetup, 0)],
   })
   assert.equal(deleteVerdict.confirmed, true, deleteVerdict.reason)
 })
@@ -387,10 +389,12 @@ test('v10 tenancy-canary R3-05 B1-B5: object-bound controls and provenance rejec
   // B4: an attacker-tenant share/grant is intervening too (not just victim-tenant ones).
   const attackerShare = tex({ exchangeId: 'attacker_share', seq: 2, method: 'POST', path: '/api/items/1042/share', ...ownerB, requestBody: { shareWith: 'org-b:member' }, responseJson: { isPublic: true } })
   const probeAt3 = tex({ exchangeId: 'prb', seq: 3, method: 'GET', path: '/api/items/1042', ...ownerB, responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY } })
-  assert.equal(rejectCode(base({ probeExchange: probeAt3, transcript: [attackerShare] })), 'intervening_share_or_grant')
+  // B9: the anonymous control must be strictly after the probe to describe the state at probe time.
+  const anonAfterProbeAt3 = tex({ exchangeId: 'anon_same', seq: 4, method: 'GET', path: '/api/items/1042', status: 403, responseJson: { error: 'forbidden' } })
+  assert.equal(rejectCode(base({ probeExchange: probeAt3, anonExchanges: [anonAfterProbeAt3], transcript: [attackerShare] })), 'intervening_share_or_grant')
   // B4: any mutation touching the probed object before the read invalidates it.
   const victimPatch = tex({ exchangeId: 'victim_patch', seq: 2, method: 'PATCH', path: '/api/items/1042', ...ownerA, requestBody: { name: 'x' }, responseJson: { id: 1042 } })
-  assert.equal(rejectCode(base({ probeExchange: probeAt3, transcript: [victimPatch] })), 'intervening_victim_mutation')
+  assert.equal(rejectCode(base({ probeExchange: probeAt3, anonExchanges: [anonAfterProbeAt3], transcript: [victimPatch] })), 'intervening_victim_mutation')
 
   // B5: delete readback must prove actual deletion at the exact before-state object.
   const delBase: TenancyCanaryInput = {
@@ -413,21 +417,127 @@ test('v10 tenancy-canary R3-05 B1-B5: object-bound controls and provenance rejec
   assert.equal(deleteTp.confirmed, true, deleteTp.reason)
 })
 
+test('v10 tenancy-canary R3-05 B9-B12/N1/N4: sequence, privacy, innermost-object, persona, mint gates', () => {
+  const ledger = mintLedger('setup')
+  const setupPrivate = tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    requestBody: { name: 'private-target', secret: READ_CANARY },
+    responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY },
+  })
+  const prb = tex({ exchangeId: 'prb', seq: 3, method: 'GET', path: '/api/items/1042', ...ownerB, responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY } })
+  const anonSame = tex({ exchangeId: 'anon_same', seq: 5, method: 'GET', path: '/api/items/1042', status: 403, responseJson: { error: 'forbidden' } })
+  const base = (over: Partial<TenancyCanaryInput>): TenancyCanaryInput => ({
+    mode: 'read', victimCanary: READ_CANARY, hostMintLedger: ledger, victimSetupExchange: setupPrivate,
+    probeExchange: prb, anonExchanges: [anonSame], transcript: [], ...over,
+  })
+  const code = (input: TenancyCanaryInput): string | null => {
+    const verdict = evaluateTenancyCanary(input)
+    return verdict.confirmed ? null : verdict.rejectedBy
+  }
+  assert.equal(code(base({})), null, 'private anchor with a post-probe same-object denial must still confirm')
+
+  // B9a: the only anonymous control predates the record's creation (a pre-creation 404).
+  const anonPreCreation = tex({ exchangeId: 'anon_pre', seq: 0, method: 'GET', path: '/api/items/1042', status: 404, responseJson: { error: 'not_found' } })
+  assert.equal(code(base({ anonExchanges: [anonPreCreation] })), 'missing_same_object_anon_control')
+  // B9b: the anonymous denial predates a later visibility change (state before publication).
+  const anonBeforePublish = tex({ exchangeId: 'anon_before_publish', seq: 2, method: 'GET', path: '/api/items/1042', status: 403, responseJson: { error: 'forbidden' } })
+  assert.equal(code(base({ anonExchanges: [anonBeforePublish] })), 'missing_same_object_anon_control')
+
+  // B10a: negated-private keys and server-defaulted visibility levels are public/share intent.
+  const setupNegatedPrivate = tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    requestBody: { name: 'x', secret: READ_CANARY, is_private: false },
+    responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY },
+  })
+  assert.equal(code(base({ victimSetupExchange: setupNegatedPrivate })), 'victim_anchor_public_or_shared')
+  const setupDefaultedVisibility = tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    requestBody: { name: 'x', secret: READ_CANARY },
+    responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY, visibility_level: 'authenticated' },
+  })
+  assert.equal(code(base({ victimSetupExchange: setupDefaultedVisibility })), 'victim_anchor_public_or_shared')
+
+  // B10b: an org membership grant that happens BEFORE the anchor still invalidates isolation.
+  const preAnchorGrant = tex({
+    exchangeId: 'grant', seq: 0, method: 'POST', path: '/api/orgs/org-a/members', ...ownerA,
+    requestBody: { memberId: 'org-b:owner', role: 'guest' }, responseJson: { ok: true },
+  })
+  assert.equal(code(base({ transcript: [preAnchorGrant] })), 'intervening_share_or_grant')
+  // B10c: a successful sub-resource mutation that targets the victim object invalidates the read proof.
+  const subResourceMutation = tex({
+    exchangeId: 'publish_sub', seq: 2, method: 'PATCH', path: '/api/items/1042/privacy', ...ownerA,
+    requestBody: { published: 'yes' }, responseJson: { id: 1042 },
+  })
+  assert.equal(code(base({ transcript: [subResourceMutation] })), 'intervening_victim_mutation')
+
+  // N1: a 12-char reflection window split across a path and the adjacent query key must still be caught.
+  const splitReflection = tex({
+    exchangeId: 'prb', seq: 3, method: 'GET', path: '/api/items/1042?9c1e5b', query: { '8d2f4a': '1' }, ...ownerB,
+    responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY },
+  })
+  assert.equal(code(base({ probeExchange: splitReflection })), 'canary_reflected_from_request')
+
+  // B11: the probe must target the innermost object holding the victim canary, not an attacker-owned sibling.
+  const writeLedger = mintLedger('setup_w')
+  const feedPayload = { items: [{ id: 9001, tenant_id: 'org-a', secret: WRITE_CANARY }, { id: 9002, tenant_id: 'org-b', name: 'attacker-item' }] }
+  const feedSetup = tex({ exchangeId: 'setup_w', seq: 1, method: 'POST', path: '/api/feeds', ...ownerA, requestBody: { name: 'feed', secret: WRITE_CANARY }, responseJson: feedPayload })
+  const feedBefore = tex({ exchangeId: 'before_w', seq: 2, method: 'GET', path: '/api/feeds', ...ownerA, responseJson: feedPayload })
+  const feedAfterAttackerItem = tex({ exchangeId: 'after_w', seq: 4, method: 'GET', path: '/api/feeds', ...ownerA,
+    responseJson: { items: [{ id: 9001, tenant_id: 'org-a', secret: WRITE_CANARY }, { id: 9002, tenant_id: 'org-b', name: MUTATION_CANARY }] } })
+  const anonAt = (id: string): TenancyCanaryExchange => tex({ exchangeId: `anon_${id}`, seq: 5, method: 'PATCH', path: `/api/items/${id}`, status: 401, responseJson: { error: 'authentication_required' } })
+  const writeBase = (over: Partial<TenancyCanaryInput>): TenancyCanaryInput => ({
+    mode: 'write', victimCanary: WRITE_CANARY, mutationCanary: MUTATION_CANARY, hostMintLedger: writeLedger,
+    beforeReadExchange: feedBefore, probeExchange: tex({ exchangeId: 'prb_w', seq: 3, method: 'PATCH', path: '/api/items/9002', ...ownerB,
+      requestBody: { name: MUTATION_CANARY }, responseJson: { id: 9002 } }),
+    afterReadExchange: feedAfterAttackerItem, anonExchanges: [anonAt('9002')],
+    transcript: [feedSetup, feedBefore], ...over,
+  })
+  assert.equal(code(writeBase({})), 'probe_target_object_mismatch')
+  // B11 write binding: after-readback must observe mutationCanary inside the SAME object that held victimCanary.
+  const victimItemProbe = tex({ exchangeId: 'prb_victim', seq: 3, method: 'PATCH', path: '/api/items/9001', ...ownerB,
+    requestBody: { name: MUTATION_CANARY }, responseJson: { id: 9001 } })
+  assert.equal(code(writeBase({ probeExchange: victimItemProbe, anonExchanges: [anonAt('9001')] })), 'mutation_canary_not_in_bound_object')
+
+  // N4: the mint exchange skipped by the provenance scan must belong to the victim tenant.
+  const attackerMintSetup = tex({ exchangeId: 'setup_w', seq: 1, method: 'POST', path: '/api/feeds', ...ownerB,
+    requestBody: { name: 'feed', secret: WRITE_CANARY }, responseJson: feedPayload })
+  assert.equal(code(writeBase({ transcript: [attackerMintSetup, feedBefore] })), 'victim_mint_actor_mismatch')
+  const ghostLedger = [
+    { canary: WRITE_CANARY, ownerPersona: 'org-a:owner', ownerTenant: 'org-a', purpose: 'victim_seed' as const, mintedInExchangeId: 'ghost' },
+    { canary: MUTATION_CANARY, ownerPersona: 'org-b:owner', ownerTenant: 'org-b', purpose: 'attacker_mutation' as const },
+  ]
+  assert.equal(code(writeBase({ hostMintLedger: ghostLedger, transcript: [feedBefore] })), 'victim_mint_exchange_missing')
+
+  // B12: a delete readback by a DIFFERENT victim-tenant persona does not prove the record was deleted.
+  const deleteLedger = mintLedger('del_before')
+  const deleteBase = (afterPersona: typeof ownerA | typeof memberA): TenancyCanaryInput => ({
+    mode: 'delete', victimCanary: DELETE_CANARY, hostMintLedger: deleteLedger,
+    beforeReadExchange: tex({ exchangeId: 'del_before', seq: 1, method: 'GET', path: '/api/items/9001', ...ownerA, responseJson: { id: 9001, secret: DELETE_CANARY } }),
+    probeExchange: tex({ exchangeId: 'del_prb', seq: 2, method: 'DELETE', path: '/api/items/9001', ...ownerB, responseJson: { deleted: true } }),
+    afterReadExchange: tex({ exchangeId: 'del_after', seq: 3, method: 'GET', path: '/api/items/9001', ...afterPersona, status: 404, responseJson: { error: 'not_found' } }),
+    anonExchanges: [tex({ exchangeId: 'del_anon', seq: 4, method: 'DELETE', path: '/api/items/9001', status: 401, responseJson: { error: 'authentication_required' } })],
+    transcript: [],
+  })
+  assert.equal(code(deleteBase(memberA)), 'after_readback_persona_mismatch')
+  assert.equal(code(deleteBase(ownerA)), null, 'the anchor persona 404 still proves deletion')
+})
+
 test('v10 intra-tenant RBAC: operation-bound premise, privileged control, marker readback', async t => {
   const origin = await startServer(t, { items: new Map(), keys: new Map([['org-a', [{ id: 'key_1', label: 'primary' }]]]), nextKey: 1 })
   const rotateKey = opKey('POST', '/api/orgs/org-a/api-keys/rotate')
   const anonRotate = await anonCall(origin, 'POST', '/api/orgs/org-a/api-keys/rotate')
 
   // TP 1: white-box guard premise bound to the exact probed operation + honest owner control.
-  const before = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
+  // B13: the privileged control precedes the before-readback so it can never sit inside the readback window.
   const privRotate = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', owner, { marker: RBAC_MARKER_2 })
+  const before = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
   const rotateProbe = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', member, { marker: RBAC_MARKER })
   const after = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
   const guardVerdict = evaluateIntraTenantRbac({
-    probeExchange: toRbac(rotateProbe, 3), privilegedControlExchange: toRbac(privRotate, 2), beforeReadExchange: toRbac(before, 1),
+    probeExchange: toRbac(rotateProbe, 3), privilegedControlExchange: toRbac(privRotate, 1), beforeReadExchange: toRbac(before, 2),
     afterReadExchange: toRbac(after, 4), anonExchanges: [toRbac(anonRotate, 5)],
     // The honest privileged control is part of the host-complete transcript and must not count as intervening.
-    transcript: [toRbac(privRotate, 2)], targetTenant: 'org-a',
+    transcript: [toRbac(privRotate, 1)], targetTenant: 'org-a',
     readbackMarker: RBAC_MARKER, readbackField: 'keys',
     premise: { kind: 'whitebox_guard', hostVerified: true, operationKey: rotateKey, file: 'src/app/api/orgs/[org]/api-keys/rotate/route.ts', line: 12,
       symbol: 'POST', guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target' },
@@ -437,12 +547,12 @@ test('v10 intra-tenant RBAC: operation-bound premise, privileged control, marker
   assert.equal(guardVerdict.evidence.readbackVerified, true)
 
   // TP 2: role-defining mutation premise + readback-verified durable key rotation.
-  const before2 = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
   const privRotate2 = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', owner, { marker: RBAC_MARKER_4 })
+  const before2 = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
   const rotateAgain = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', member, { marker: RBAC_MARKER_3 })
   const after2 = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
   const mutationVerdict = evaluateIntraTenantRbac({
-    probeExchange: toRbac(rotateAgain, 3), privilegedControlExchange: toRbac(privRotate2, 2), beforeReadExchange: toRbac(before2, 1),
+    probeExchange: toRbac(rotateAgain, 3), privilegedControlExchange: toRbac(privRotate2, 1), beforeReadExchange: toRbac(before2, 2),
     afterReadExchange: toRbac(after2, 4), anonExchanges: [toRbac(await anonCall(origin, 'POST', '/api/orgs/org-a/api-keys/rotate'), 5)],
     transcript: [], targetTenant: 'org-a', readbackMarker: RBAC_MARKER_3, readbackField: 'keys',
     premise: { kind: 'role_defining_mutation', hostVerified: true, operationKey: rotateKey, effectKind: 'api_key_rotation', requiredRole: 'owner', changedField: 'keys' },
@@ -472,8 +582,8 @@ test('v10 intra-tenant RBAC R3-05 B6-B8: operation binding, privileged control, 
   const origin = await startServer(t, { items: new Map(), keys: new Map([['org-a', [{ id: 'key_1', label: 'primary' }]]]), nextKey: 1 })
   const rotateKey = opKey('POST', '/api/orgs/org-a/api-keys/rotate')
   const settingsKey = opKey('POST', '/api/orgs/org-a/settings')
-  const before = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
   const priv = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', owner, { marker: RBAC_MARKER_2 })
+  const before = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
   const probe = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', member, { marker: RBAC_MARKER })
   const after = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
   const anon = await anonCall(origin, 'POST', '/api/orgs/org-a/api-keys/rotate')
@@ -482,7 +592,7 @@ test('v10 intra-tenant RBAC R3-05 B6-B8: operation binding, privileged control, 
     line: 12, symbol: 'POST', guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target' as const,
   }
   const good: IntraTenantRbacInput = {
-    probeExchange: toRbac(probe, 3), privilegedControlExchange: toRbac(priv, 2), beforeReadExchange: toRbac(before, 1),
+    probeExchange: toRbac(probe, 3), privilegedControlExchange: toRbac(priv, 1), beforeReadExchange: toRbac(before, 2),
     afterReadExchange: toRbac(after, 4), anonExchanges: [toRbac(anon, 5)], transcript: [], targetTenant: 'org-a',
     readbackMarker: RBAC_MARKER, readbackField: 'keys', premise: guardPremise,
   }
@@ -500,8 +610,8 @@ test('v10 intra-tenant RBAC R3-05 B6-B8: operation binding, privileged control, 
     effectKind: 'api_key_rotation', requiredRole: 'owner', changedField: 'plan' } }), 'invalid_role_defining_mutation_premise')
   // B7: the honest privileged control is mandatory and must be the same object, ok, distinct, and earlier.
   assert.equal(code({ ...good, privilegedControlExchange: undefined }), 'missing_privileged_control')
-  assert.equal(code({ ...good, privilegedControlExchange: rbacEx({ exchangeId: 'wrong_obj', seq: 2, method: 'POST', path: '/api/orgs/org-a/settings', ...ownerA, requestBody: { marker: RBAC_MARKER_2 } }) }), 'invalid_privileged_control')
-  assert.equal(code({ ...good, privilegedControlExchange: rbacEx({ exchangeId: 'denied_priv', seq: 2, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', ...ownerA, status: 403, responseJson: { error: 'forbidden' } }) }), 'invalid_privileged_control')
+  assert.equal(code({ ...good, privilegedControlExchange: rbacEx({ exchangeId: 'wrong_obj', seq: 0, method: 'POST', path: '/api/orgs/org-a/settings', ...ownerA, requestBody: { marker: RBAC_MARKER_2 } }) }), 'invalid_privileged_control')
+  assert.equal(code({ ...good, privilegedControlExchange: rbacEx({ exchangeId: 'denied_priv', seq: 0, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', ...ownerA, status: 403, responseJson: { error: 'forbidden' } }) }), 'invalid_privileged_control')
   const noTarget = { ...good } as Record<string, unknown>
   delete noTarget.targetTenant
   assert.equal(code(noTarget as unknown as IntraTenantRbacInput), 'missing_target_tenant_binding')
@@ -532,6 +642,82 @@ test('v10 intra-tenant RBAC R3-05 B6-B8: operation binding, privileged control, 
       symbol: 'rotateKey', guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target' },
   })
   assert.equal(gqlVerdict.rejectedBy, 'probe_not_ok')
+})
+
+test('v10 intra-tenant RBAC R3-05 B13/N2/N3: control ordering, marker provenance, annotation, read parity', () => {
+  const rotateKey = opKey('POST', '/api/orgs/org-a/api-keys/rotate')
+  const readKey = opKey('GET', '/api/orgs/org-a/api-keys')
+  const guard = {
+    kind: 'whitebox_guard' as const, hostVerified: true as const, operationKey: rotateKey,
+    file: 'src/app/api/orgs/[org]/api-keys/rotate/route.ts', line: 12, symbol: 'POST',
+    guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target' as const,
+  }
+  const rotate = (method: 'POST' | 'GET', id: string, seq: number) =>
+    (method === 'POST' ? '/api/orgs/org-a/api-keys/rotate' : '/api/orgs/org-a/api-keys')
+  void rotate
+  const privAt = (seq: number, marker: string): IntraTenantRbacExchange => rbacEx({
+    exchangeId: `priv_${seq}_${marker}`, seq, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', ...ownerA,
+    requestBody: { marker }, responseJson: { keys: [{ id: 'key_2', label: marker }] },
+  })
+  const probeAt = (seq: number, marker: string): IntraTenantRbacExchange => rbacEx({
+    exchangeId: `probe_${seq}_${marker}`, seq, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', ...memberA,
+    requestBody: { marker }, responseJson: { keys: [{ id: 'key_3', label: marker }], role: 'member' },
+  })
+  const beforeAt = (seq: number): IntraTenantRbacExchange => rbacEx({
+    exchangeId: `before_${seq}`, seq, method: 'GET', path: '/api/orgs/org-a/api-keys', ...ownerA,
+    responseJson: { keys: [{ id: 'key_1', label: 'primary' }] },
+  })
+  const afterAt = (seq: number, marker: string): IntraTenantRbacExchange => rbacEx({
+    exchangeId: `after_${seq}_${marker}`, seq, method: 'GET', path: '/api/orgs/org-a/api-keys', ...ownerA,
+    responseJson: { keys: [{ id: 'key_1', label: 'primary' }, { id: 'key_3', label: marker }] },
+  })
+  const anonAt = (seq: number): IntraTenantRbacExchange => rbacEx({
+    exchangeId: `anon_${seq}`, seq, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', status: 401,
+    responseJson: { error: 'authentication_required' },
+  })
+  const base = (over: Partial<IntraTenantRbacInput>): IntraTenantRbacInput => ({
+    probeExchange: probeAt(3, RBAC_MARKER), privilegedControlExchange: privAt(1, RBAC_MARKER_2), beforeReadExchange: beforeAt(2),
+    afterReadExchange: afterAt(4, RBAC_MARKER), anonExchanges: [anonAt(5)], transcript: [privAt(1, RBAC_MARKER_2)],
+    targetTenant: 'org-a', readbackMarker: RBAC_MARKER, readbackField: 'keys', premise: guard, ...over,
+  })
+  const code = (input: IntraTenantRbacInput): string | null => {
+    const verdict = evaluateIntraTenantRbac(input)
+    return verdict.confirmed ? null : verdict.rejectedBy
+  }
+  assert.equal(code(base({})), null, 'distinct-marker control that precedes the before-readback still confirms')
+
+  // B13a: a privileged control that runs between before and probe (and performs the same write) must be rejected.
+  assert.equal(code(base({ beforeReadExchange: beforeAt(1), privilegedControlExchange: privAt(2, RBAC_MARKER_2), transcript: [] })),
+    'privileged_control_not_before_readback')
+  // B13a: the same host-minted readbackMarker submitted by any non-probe exchange taints marker provenance.
+  assert.equal(code(base({ privilegedControlExchange: privAt(1, RBAC_MARKER), transcript: [privAt(1, RBAC_MARKER)] })),
+    'readback_marker_provenance_tainted')
+
+  // N2: a schema role annotation must name the required role, exactly like a white-box guard.
+  assert.equal(code({
+    probeExchange: probeAt(3, RBAC_MARKER), transcript: [], targetTenant: 'org-a',
+    premise: { kind: 'schema_role_annotation', hostVerified: true, operationKey: rotateKey, schemaRef: 'schema.ts#rotateKey',
+      operationRef: rotateKey, annotation: 'requires authentication', requiredRole: 'owner' },
+  }), 'invalid_schema_role_premise')
+  assert.notEqual(code({
+    probeExchange: probeAt(3, RBAC_MARKER), transcript: [], targetTenant: 'org-a',
+    premise: { kind: 'schema_role_annotation', hostVerified: true, operationKey: rotateKey, schemaRef: 'schema.ts#rotateKey',
+      operationRef: rotateKey, annotation: 'requires owner role', requiredRole: 'owner' },
+  }), 'invalid_schema_role_premise')
+
+  // N3: a read-only probe must show the same substantive state as the privileged control (no redacted view).
+  const readPremise = { ...guard, operationKey: readKey, symbol: 'GET' }
+  const readPriv = rbacEx({ exchangeId: 'read_priv', seq: 1, method: 'GET', path: '/api/orgs/org-a/api-keys', ...ownerA,
+    responseJson: { keys: [{ id: 'key_1', label: 'primary' }] } })
+  const readAnon = rbacEx({ exchangeId: 'read_anon', seq: 3, method: 'GET', path: '/api/orgs/org-a/api-keys', status: 401,
+    responseJson: { error: 'authentication_required' } })
+  const readRedacted = rbacEx({ exchangeId: 'read_probe', seq: 2, method: 'GET', path: '/api/orgs/org-a/api-keys', ...memberA,
+    responseJson: { keys: [{ id: 'key_1', label: 'redacted' }] } })
+  const readParity = rbacEx({ exchangeId: 'read_probe_parity', seq: 2, method: 'GET', path: '/api/orgs/org-a/api-keys', ...memberA,
+    responseJson: { keys: [{ id: 'key_1', label: 'primary' }] } })
+  const readBase = { privilegedControlExchange: readPriv, anonExchanges: [readAnon], transcript: [], targetTenant: 'org-a', premise: readPremise }
+  assert.equal(code({ ...readBase, probeExchange: readRedacted }), 'read_only_response_mismatch')
+  assert.equal(code({ ...readBase, probeExchange: readParity }), null)
 })
 
 function ledgerEntry(entry: Omit<PersonaObjectEntry, 'mintSource'>): PersonaObjectEntry {

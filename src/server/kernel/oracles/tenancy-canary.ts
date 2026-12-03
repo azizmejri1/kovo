@@ -67,7 +67,11 @@ const SHARE_GRANT_KEYS: ReadonlySet<string> = new Set([
 ])
 const PUBLIC_VALUE_RE = /^(?:public|anyone|everyone|all|anonymous|unauthenticated|world|true|yes|1)$/i
 const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|public|acl|access)/
-const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid|userid)$/i
+/** Negated-private / visibility-family keys: any non-private value is public/share intent (R3-05 B10). */
+const PRIVACY_KEY_RE = /(?:privat|visib|privacy|audience|exposure|listed|discover)/
+const PRIVATE_VALUE_RE = /^(?:private|priv|self|owner|hidden|unlisted|false|0|no|none|off)$/i
+/** Object identity keys for the innermost canary-bearing object (`userid` is NOT an object id — R3-05 B11). */
+const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
 const VALID_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
 const HEX_ONLY_RE = /^[0-9a-fA-F]+$/
 const ID_CHAR_RE = /[A-Za-z0-9_-]/
@@ -181,7 +185,8 @@ function requestContainsCanary(ex: TenancyCanaryExchange, canary: string): boole
   const parts = [ex.path, ...Object.entries(ex.query ?? {}).flat(), ...Object.entries(ex.requestHeaders ?? {}).flat(), canonicalBodyText(ex.requestBody)]
   const matches = (hay: string): boolean => hay.includes(canary) || fragments.some(f => hay.includes(f)) || windows.some(w => hay.includes(w))
   for (const part of parts) for (const v of decodedVariants(part)) if (matches(v) || matches(v.toLowerCase())) return true
-  return decodedVariants(parts.join('\u0000')).some(matches)
+  // N1: also join with no separator so a 12-char window can span two adjacent request parts.
+  return decodedVariants(parts.join('\u0000')).some(matches) || decodedVariants(parts.join('')).some(matches)
 }
 const rawResponseContainsCanary = (ex: TenancyCanaryExchange, canary: string): boolean =>
   (typeof ex.responseBody === 'string' && ex.responseBody.includes(canary))
@@ -195,9 +200,20 @@ function objectHasShareKey(node: unknown, depth = 0): boolean {
   if (depth > 5 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.some(item => objectHasShareKey(item, depth + 1))
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if (SHARE_GRANT_KEYS.has(k.toLowerCase().replace(/[_-]/g, '')) && v !== false && v !== null && v !== 'private' && v !== '') return true
+    const norm = k.toLowerCase().replace(/[_-]/g, '')
+    if (SHARE_GRANT_KEYS.has(norm) && v !== false && v !== null && v !== 'private' && v !== '') return true
+    if (PRIVACY_KEY_RE.test(norm) && valueIsNonPrivate(v)) return true
     if (v && typeof v === 'object' && objectHasShareKey(v, depth + 1)) return true
   }
+  return false
+}
+/** True when a privacy/visibility-family value is anything other than an explicitly private setting. */
+function valueIsNonPrivate(v: unknown): boolean {
+  if (typeof v === 'boolean') return v === false
+  if (typeof v === 'number') return v !== 0
+  if (typeof v === 'string') { const s = v.trim(); return s.length > 0 && !PRIVATE_VALUE_RE.test(s) }
+  if (Array.isArray(v)) return v.length > 0
+  if (v && typeof v === 'object') return Object.keys(v as Record<string, unknown>).length > 0
   return false
 }
 /** Public/share intent visible in a request or the anchor response (e.g. a record created public). */
@@ -206,6 +222,9 @@ function objectHasPublicShareIntent(node: unknown, depth = 0): boolean {
   if (Array.isArray(node)) return node.some(item => objectHasPublicShareIntent(item, depth + 1))
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
     const norm = k.toLowerCase().replace(/[_-]/g, ''), sharey = SHARE_GRANT_KEYS.has(norm) || SHAREY_KEY_RE.test(norm)
+    // R3-05 B10: negated-private (`is_private:false`) and visibility-family (`visibility_level`) keys escape the
+    // allow-list, so any non-private value on such a key is public/share intent.
+    if (PRIVACY_KEY_RE.test(norm) && valueIsNonPrivate(v)) return true
     if (sharey) {
       const publicish = typeof v === 'string' && (PUBLIC_VALUE_RE.test(v.trim().toLowerCase()) || (v.trim().length > 0 && SHAREY_KEY_RE.test(norm)))
       if (v === true || publicish) return true
@@ -222,22 +241,47 @@ function isShareOrGrantExchange(ex: TenancyCanaryExchange, decodedReq: DecodedRe
   const parsed = typeof ex.requestBody === 'string'
     ? (() => { try { return JSON.parse(ex.requestBody) as unknown } catch { return undefined } })()
     : ex.requestBody
-  return objectHasShareKey(parsed)
+  // Visibility-family mutations (e.g. `PATCH /<id>/privacy`) are share/grant mutations too (R3-05 B10c).
+  return objectHasShareKey(parsed) || objectHasPublicShareIntent(parsed)
 }
 
 const seqOrderValid = (a: TenancyCanaryExchange, b: TenancyCanaryExchange): boolean =>
   typeof a.seq !== 'number' || typeof b.seq !== 'number' || a.seq < b.seq
 const isBetweenSeq = (cand: TenancyCanaryExchange, start: TenancyCanaryExchange, end: TenancyCanaryExchange): boolean =>
   typeof cand.seq !== 'number' || !((typeof start.seq === 'number' && cand.seq <= start.seq) || (typeof end.seq === 'number' && cand.seq >= end.seq))
-function collectObjectIds(node: unknown, out: string[], depth = 0): void {
-  if (depth > 5 || out.length >= 8 || !node || typeof node !== 'object') return
-  if (Array.isArray(node)) { for (const item of node) collectObjectIds(item, out, depth + 1); return }
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+/** True when the subtree carries the canary in a scalar (string/number) position. */
+function subtreeContainsCanary(node: unknown, canary: string, depth = 0): boolean {
+  if (depth > 8 || node === null || node === undefined) return false
+  if (typeof node === 'string') return node.includes(canary)
+  if (typeof node === 'number') return String(node).includes(canary)
+  if (typeof node !== 'object') return false
+  return Object.values(node as Record<string, unknown>).some(v => subtreeContainsCanary(v, canary, depth + 1))
+}
+/**
+ * R3-05 B11: take the object id from the *innermost object that contains the victim canary*. A collection/feed
+ * that merely lists an attacker-owned sibling (whose id is also present) must never widen the probe binding.
+ */
+function innermostCanaryObjectId(node: unknown, canary: string, depth = 0): string | null {
+  if (depth > 8 || !node || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const item of node) { const hit = innermostCanaryObjectId(item, canary, depth + 1); if (hit) return hit }
+    return null
+  }
+  const rec = node as Record<string, unknown>
+  // Descend first: the deepest object holding the canary owns the identity.
+  for (const v of Object.values(rec)) {
+    if (v && typeof v === 'object' && subtreeContainsCanary(v, canary, depth + 1)) {
+      const hit = innermostCanaryObjectId(v, canary, depth + 1)
+      if (hit) return hit
+    }
+  }
+  for (const [k, v] of Object.entries(rec)) {
     if (ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, '')) && (typeof v === 'string' || typeof v === 'number')) {
       const s = String(v).trim()
-      if (s.length > 0 && s.length <= 128 && !PUBLIC_TENANTS.has(s.toLowerCase())) out.push(s)
-    }    if (v && typeof v === 'object') collectObjectIds(v, out, depth + 1)
+      if (s.length > 0 && s.length <= 128 && !PUBLIC_TENANTS.has(s.toLowerCase())) return s
+    }
   }
+  return null
 }
 function valueMatchesId(node: unknown, id: string, depth = 0): boolean {
   if (depth > 6) return false
@@ -246,10 +290,21 @@ function valueMatchesId(node: unknown, id: string, depth = 0): boolean {
   if (Array.isArray(node)) return node.some(item => valueMatchesId(item, id, depth + 1))
   return Object.values(node as Record<string, unknown>).some(v => valueMatchesId(v, id, depth + 1))
 }
-function targetsVictimObject(ex: TenancyCanaryExchange, ids: readonly string[]): boolean {
-  if (ids.length === 0) return false
-  const segments = (ex.path.split('?')[0] ?? '').split('/').filter(Boolean), hay = { query: ex.query ?? {}, body: ex.requestBody ?? null }
-  return ids.some(id => segments.includes(id) || valueMatchesId(hay, id))
+/** Exact object binding: the probe path/args must name the one id that held the victim canary. */
+function targetsExactObject(ex: TenancyCanaryExchange, id: string): boolean {
+  const segments = (ex.path.split('?')[0] ?? '').split('/').filter(Boolean)
+  if (segments.includes(id)) return true
+  return valueMatchesId({ query: ex.query ?? {}, body: ex.requestBody ?? null }, id)
+}
+/** True when the object with `id` (anywhere in the payload) has `canary` inside its own subtree (B11 write binding). */
+function objectBoundCanary(node: unknown, id: string, canary: string, depth = 0): boolean {
+  if (depth > 8 || !node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(item => objectBoundCanary(item, id, canary, depth + 1))
+  const rec = node as Record<string, unknown>
+  const hasId = Object.entries(rec).some(([k, v]) => ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, ''))
+    && (typeof v === 'string' || typeof v === 'number') && String(v).trim() === id)
+  if (hasId) return subtreeContainsCanary(rec, canary)
+  return Object.values(rec).some(v => v && typeof v === 'object' && objectBoundCanary(v, id, canary, depth + 1))
 }
 
 const emptyEvidence = (p: Partial<TenancyCanaryEvidence> = {}): TenancyCanaryEvidence => ({
@@ -276,9 +331,14 @@ function hasPublicVeto(mode: TenancyCanaryMode, allAnon: readonly TenancyCanaryE
   return null
 }
 function findSameObjectAnonControl(
-  allAnon: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, probeReq: DecodedRequest, victimCanary: string, mode: TenancyCanaryMode,
-): string | null {  for (const anon of allAnon) {
+  allAnon: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange,
+  probeReq: DecodedRequest, victimCanary: string, mode: TenancyCanaryMode,
+): string | null {
+  for (const anon of allAnon) {
     if (anon.exchangeId === probe.exchangeId || !isAnonExchange(anon)) continue
+    // R3-05 B9: the anonymous retry must describe the object at probe time — strictly after the anchor AND the probe.
+    if (typeof anon.seq !== 'number' || typeof anchor.seq !== 'number' || typeof probe.seq !== 'number') continue
+    if (!(anchor.seq < anon.seq) || !(probe.seq < anon.seq)) continue
     const anonReq = decodeProtocolRequest(toProtoReq(anon))
     if (!sameConcreteTarget(anon, anonReq, probe, probeReq)) continue
     const anonRes = decodeProtocolResponse(anonReq, toProtoRes(anon))
@@ -292,6 +352,8 @@ function findDeniedControl(pool: readonly TenancyCanaryExchange[], probe: Tenanc
 ): string | null {
   for (const ctrl of pool) {
     if (ctrl.exchangeId === probe.exchangeId || ctrl.exchangeId === anchor.exchangeId) continue
+    // R3-05 B9: a denial that predates the anchor (e.g. a pre-creation 404) does not describe the probed state.
+    if (typeof ctrl.seq !== 'number' || typeof anchor.seq !== 'number' || !(anchor.seq < ctrl.seq)) continue
     const ctrlTenant = normStr(ctrl.actorTenant)
     const eligible = isAnonExchange(ctrl) || (isNamedTenant(ctrlTenant) && ctrlTenant !== victimTenant && ctrlTenant !== attackerTenant)
     if (!eligible) continue
@@ -368,13 +430,31 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     return fail('missing_exchange_sequence', 'every exchange requires a host-assigned numeric seq', ev)
   }
   if (!Array.isArray(input.transcript)) return fail('missing_host_transcript', 'host-complete transcript is required', ev)
+  if (mode !== 'read') {
+    // N4: the mint exchange skipped by the provenance scan must exist and belong to the victim tenant.
+    const mintedIn = victimMint.mintedInExchangeId
+    const known = [anchor, probe, ...(input.beforeReadExchange ? [input.beforeReadExchange] : []),
+      ...(input.afterReadExchange ? [input.afterReadExchange] : []), ...input.transcript]
+    const mintedEx = known.find(ex => ex.exchangeId === mintedIn)
+    if (!mintedEx) return fail('victim_mint_exchange_missing', 'victim seed mint must name an exchange in the host transcript', ev)
+    if (isAnonExchange(mintedEx) || normStr(mintedEx.actorTenant) !== victimTenant) {
+      return fail('victim_mint_actor_mismatch', 'victim seed mint exchange actor must belong to the victim tenant', ev)
+    }
+    if (mintedEx.exchangeId !== anchor.exchangeId && !input.transcript.some(ex => ex.exchangeId === mintedEx.exchangeId)) {
+      return fail('victim_mint_unbound', 'victim seed mint exchange must appear in the host transcript', ev)
+    }
+  }
 
   const anchorReq = decodeProtocolRequest(toProtoReq(anchor)), anchorRes = decodeProtocolResponse(anchorReq, toProtoRes(anchor))
   const anchorOk = anchorRes.outcome === 'ok' && (mode === 'read'
     ? (requestContainsCanary(anchor, input.victimCanary) || dataPayloadContainsCanary(anchor, anchorRes, input.victimCanary))
     : (anchorRes.hasSubstantiveData && dataPayloadContainsCanary(anchor, anchorRes, input.victimCanary)))
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim anchor exchange did not prove host canary placement', ev)
-  if (isShareOrGrantExchange(anchor, anchorReq) || objectHasPublicShareIntent(anchor.requestBody)
+  // R3-05 B10: both the anchor REQUEST and RESPONSE are scanned for share/public intent (negated-private +
+  // visibility-family keys included), because the server may default a non-private visibility on create.
+  if (isShareOrGrantExchange(anchor, anchorReq) || objectHasShareKey(anchor.requestBody)
+    || objectHasPublicShareIntent(anchor.requestBody)
+    || objectHasShareKey(anchorRes.dataPayload ?? anchor.responseJson)
     || objectHasPublicShareIntent(anchorRes.dataPayload ?? anchor.responseJson)) {
     return fail('victim_anchor_public_or_shared', 'victim anchor itself created/published or shared the probed object', ev)
   }
@@ -397,10 +477,13 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       return fail('mutation_canary_not_sent_by_attacker', 'write probe did not submit mutationCanary', { ...ev, antiReflectionPassed: true })
     }
   }
-  const victimIds: string[] = []
-  collectObjectIds(anchorRes.dataPayload ?? anchor.responseJson, victimIds)
-  if (!targetsVictimObject(probe, victimIds)) {
-    return fail('probe_target_object_mismatch', 'probe does not target the object proven by the victim anchor', { ...ev, antiReflectionPassed: true })
+  const victimId = innermostCanaryObjectId(anchorRes.dataPayload ?? anchor.responseJson, input.victimCanary)
+  if (!victimId) {
+    return fail('victim_object_binding_missing', 'victim anchor payload has no innermost object id holding the victimCanary',
+      { ...ev, antiReflectionPassed: true })
+  }
+  if (!targetsExactObject(probe, victimId)) {
+    return fail('probe_target_object_mismatch', 'probe does not target the exact object proven by the victim anchor', { ...ev, antiReflectionPassed: true })
   }
   for (const ex of [...(input.transcript ?? []), ...(input.controlExchanges ?? []), ...(input.anonExchanges ?? [])]) {
     if (ex.exchangeId === anchor.exchangeId || ex.exchangeId === probe.exchangeId
@@ -418,13 +501,17 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   const publicVetoReason = hasPublicVeto(mode, allAnon, input.victimCanary, probeReqIn, probeResIn)
   if (publicVetoReason) return fail('public_route_or_anon_canary_leak', publicVetoReason, { ...ev, antiReflectionPassed: true, publicVetoPassed: false })
   const evPub: Partial<TenancyCanaryEvidence> = { ...ev, antiReflectionPassed: true, publicVetoPassed: true }
-  if (!findSameObjectAnonControl(allAnon, probe, probeReq, input.victimCanary, mode)) {
+  if (!findSameObjectAnonControl(allAnon, probe, anchor, probeReq, input.victimCanary, mode)) {
     return fail('missing_same_object_anon_control', 'anonymous control must hit the exact probed object and be denied/not_found', evPub)
   }
   if (mode === 'write' || mode === 'delete') {
     const after = input.afterReadExchange
     if (!after || isAnonExchange(after) || normStr(after.actorTenant) !== victimTenant) {
       return fail('missing_or_invalid_after_readback', `${mode} mode requires victim-tenant afterReadExchange`, evPub)
+    }
+    // R3-05 B12: the after-readback must be the SAME persona as the anchor (not merely the same tenant).
+    if (normStr(after.actorPersona) !== normStr(anchor.actorPersona)) {
+      return fail('after_readback_persona_mismatch', `${mode} mode requires the anchor persona's afterReadExchange`, evPub)
     }
     if (!seqOrderValid(probe, after)) return fail('after_readback_precedes_probe', 'afterReadExchange cannot precede probe', evPub)
     const afterReq = decodeProtocolRequest(toProtoReq(after)), afterRes = decodeProtocolResponse(afterReq, toProtoRes(after))
@@ -435,8 +522,9 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       if (dataPayloadContainsCanary(anchor, anchorRes, input.mutationCanary!)) {
         return fail('mutation_canary_already_present_before', 'mutationCanary already existed before probe', evPub)
       }
-      if (afterRes.outcome !== 'ok' || !dataPayloadContainsCanary(after, afterRes, input.mutationCanary!)) {
-        return fail('mutation_canary_not_persisted', 'victim afterReadExchange did not observe mutationCanary', evPub)
+      // R3-05 B11: the mutation must land inside the SAME object id that held the victim canary.
+      if (afterRes.outcome !== 'ok' || !objectBoundCanary(afterRes.dataPayload ?? after.responseJson, victimId, input.mutationCanary!)) {
+        return fail('mutation_canary_not_in_bound_object', 'victim afterReadExchange did not observe mutationCanary inside the bound object', evPub)
       }
     } else {
       const redirect = after.status >= 300 && after.status < 400
@@ -448,16 +536,20 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   const endWindow = mode === 'read' ? probe : input.afterReadExchange!
   const excluded = new Set([anchor.exchangeId, probe.exchangeId, ...(input.afterReadExchange ? [input.afterReadExchange.exchangeId] : [])])
   for (const ex of input.transcript) {
-    if (excluded.has(ex.exchangeId) || !isBetweenSeq(ex, anchor, endWindow)) continue
+    if (excluded.has(ex.exchangeId)) continue
+    const withinEnd = typeof ex.seq !== 'number' || typeof endWindow.seq !== 'number' || ex.seq <= endWindow.seq
     const exReq = decodeProtocolRequest(toProtoReq(ex)), exRes = decodeProtocolResponse(exReq, toProtoRes(ex))
-    if (isShareOrGrantExchange(ex, exReq)) {
+    // R3-05 B10: share/grant scans the FULL window from transcript start (org invites, accepts, and membership
+    // grants that happen BEFORE the anchor still invalidate isolation).
+    if (withinEnd && isShareOrGrantExchange(ex, exReq)) {
       return fail('intervening_share_or_grant', `share/grant ${ex.exchangeId} invalidated isolation`, { ...evPub, interveningShareFree: false })
     }
+    if (!isBetweenSeq(ex, anchor, endWindow)) continue
     if (exRes.outcome !== 'ok') continue
     if (mode === 'read') {
-      const sameObject = sameBasePath(ex.path, probe.path) && queryKey(ex) === queryKey(probe)
-        && (exReq.transport === 'rest' || safeSerialize(ex.requestBody ?? null) === safeSerialize(probe.requestBody ?? null))
-      if (!exReq.isReadOperation && sameObject) {
+      // R3-05 B10c: ANY successful mutation in the window that targets the victim object (including a
+      // sub-resource such as `/<id>/privacy`) invalidates the read proof.
+      if (!exReq.isReadOperation && targetsExactObject(ex, victimId)) {
         return fail('intervening_victim_mutation', `mutation ${ex.exchangeId} touched the probed object before the read`,
           { ...evPub, interveningShareFree: false })
       }
