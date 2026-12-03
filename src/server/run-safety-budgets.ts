@@ -692,6 +692,59 @@ export function resolveDataAccessObligationScanBudgets(input: {
 }
 
 // ---------------------------------------------------------------------------
+// v10 P3: Polyglot policy-model extractor ceilings (repo-root walk + rule / lead / premise / resource caps)
+// ---------------------------------------------------------------------------
+
+/**
+ * The policy extractor reuses the bounded, secret-free repo source walk (`buildRepoSourceIndex`), so its walk ceilings
+ * (`maxFiles`, `maxTotalBytes`) fall back to the resolved `KOVO_DAO_*` obligation-scan caps when no `KOVO_POLICY_*`
+ * override is set (one operator knob widens both passes on large monorepos). The model caps bound the in-memory
+ * policy model; hitting any of them sets `PolicyModel.truncated` (never silent).
+ */
+export const POLICY_MODEL_SCAN_DEFAULTS = {
+  maxFiles: DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS.maxFiles, maxTotalBytes: DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS.maxTotalBytes,
+  maxRules: 5_000, maxLeads: 200, maxPremises: 1_000, maxResources: 1_000,
+} as const
+export const POLICY_MODEL_SCAN_HARD_CEILINGS = {
+  maxFiles: DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS.maxFiles, maxTotalBytes: DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS.maxTotalBytes,
+  maxRules: 50_000, maxLeads: 2_000, maxPremises: 10_000, maxResources: 10_000,
+} as const
+export const POLICY_MODEL_SCAN_ENV_KEYS = {
+  maxFiles: 'KOVO_POLICY_MAX_FILES', maxTotalBytes: 'KOVO_POLICY_MAX_TOTAL_BYTES', maxRules: 'KOVO_POLICY_MAX_RULES',
+  maxLeads: 'KOVO_POLICY_MAX_LEADS', maxPremises: 'KOVO_POLICY_MAX_PREMISES', maxResources: 'KOVO_POLICY_MAX_RESOURCES',
+} as const
+
+export interface PolicyModelScanBudget {
+  /** Repo source walk ceilings handed to `buildRepoSourceIndex` (shared shape with the obligation scan). */
+  readonly walk: DataAccessObligationScanBudgets
+  readonly maxRules: number; readonly maxLeads: number; readonly maxPremises: number; readonly maxResources: number
+}
+export type PolicyModelScanOverrides = Partial<Pick<PolicyModelScanBudget, 'maxRules' | 'maxLeads' | 'maxPremises' | 'maxResources'>
+  & Pick<DataAccessObligationScanBudgets, 'maxFiles' | 'maxTotalBytes'>>
+
+/**
+ * Resolve the policy-model ceilings: explicit > `KOVO_POLICY_*` env > fallback, each clamped to `[1, hardCeiling]`.
+ * Walk fallbacks are the resolved `KOVO_DAO_*` caps; model-cap fallbacks are `POLICY_MODEL_SCAN_DEFAULTS`.
+ */
+export function resolvePolicyModelScanBudget(input: {
+  readonly overrides?: PolicyModelScanOverrides; readonly env?: Readonly<Record<string, string | undefined>>
+} = {}): PolicyModelScanBudget {
+  const env = input.env ?? process.env, o = input.overrides ?? {}, d = POLICY_MODEL_SCAN_DEFAULTS, h = POLICY_MODEL_SCAN_HARD_CEILINGS
+  const k = POLICY_MODEL_SCAN_ENV_KEYS, dao = resolveDataAccessObligationScanBudgets({ env })
+  return {
+    walk: {
+      ...dao,
+      maxFiles: resolveBoundedBudgetCap(o.maxFiles, k.maxFiles, dao.maxFiles, h.maxFiles, env),
+      maxTotalBytes: resolveBoundedBudgetCap(o.maxTotalBytes, k.maxTotalBytes, dao.maxTotalBytes, h.maxTotalBytes, env),
+    },
+    maxRules: resolveBoundedBudgetCap(o.maxRules, k.maxRules, d.maxRules, h.maxRules, env),
+    maxLeads: resolveBoundedBudgetCap(o.maxLeads, k.maxLeads, d.maxLeads, h.maxLeads, env),
+    maxPremises: resolveBoundedBudgetCap(o.maxPremises, k.maxPremises, d.maxPremises, h.maxPremises, env),
+    maxResources: resolveBoundedBudgetCap(o.maxResources, k.maxResources, d.maxResources, h.maxResources, env),
+  }
+}
+
+// ---------------------------------------------------------------------------
 // v10: Bounded `repo_bash` read-only worker session pool (shards no longer serialize on one session)
 // ---------------------------------------------------------------------------
 

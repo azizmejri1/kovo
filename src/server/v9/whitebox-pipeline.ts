@@ -14,6 +14,7 @@
  * briefs via `prompt-views.ts`; `relatedFiles` resolve through `source-tools.ts`). Telemetry is counts only
  * (`v9.option7.wb_static_matrix`) — never raw source, probe strings, or payloads.
  */
+import { extractPolicyModel, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { collectDataAccessObligations, type DataAccessObligation, type DataAccessObligationReport } from '../discovery/audit/data-access-obligations.ts'
 import { POLYGLOT_ORM_ADAPTERS } from '../discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
 import { pythonDjangoSqlaAdapter } from '../discovery/audit/orm-adapters/python-django-sqla.ts'
@@ -33,6 +34,7 @@ import {
   discoverAppAuditUnits, hasWorkspaceMonorepoApps, parseRouteToken, promoteDeterministicHypotheses, runShardedAppAudit,
   type AppAuditUnit, type ObligationLeadSummary, type ShardedAppAuditResult, type CodeGuidedAuthState, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary,
 } from './whitebox-app-auditor.ts'
+import { policyLeadsEnabled } from './whitebox-deterministic-promotion.ts'
 import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import { workspaceDependencyClosure, type WorkspaceAppUnit } from './workspace-apps.ts'
 
@@ -62,6 +64,8 @@ export interface WhiteBoxStaticMatrixStats {
   /** v10 obligation graph: obligations found / forwarded, scan truncation, shared-package shards, logical ops, unmapped routers. */
   readonly dataAccessObligations?: number; readonly obligationsTruncated?: boolean; readonly closureLibraries?: number
   readonly logicalOperations?: number; readonly unmappedRouterApps?: number
+  /** v10 P3 chunked mode only (present only when `KOVO_V10_POLICY_LEADS` is on): sibling RBAC divergence leads found / model truncation. */
+  readonly policyLeads?: number; readonly policyModelTruncated?: boolean
 }
 
 export interface WhiteBoxPipelineInput {
@@ -500,16 +504,30 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   }
   const bindings = correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, repoRoutePaths, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
   const units = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: rawUnits, layout, bindings, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
-  if (!withInputs && (guardAnomalies.length > 0 || sca.leads.length > 0 || obligationLeads.length > 0)) {
+  // v10 P3 (default OFF behind KOVO_V10_POLICY_LEADS): the sharded auditor runs the policy extractor itself; chunked mode runs it here.
+  let policyLeads: readonly MissingRoleGuardLead[] = [], policyModelTruncated: boolean | undefined
+  const policyOn = !withInputs && policyLeadsEnabled(env)
+  if (policyOn && !input.signal?.aborted) {
+    try {
+      const model = extractPolicyModel({ repoRoot: input.repoDir, env })
+      policyLeads = model.missingGuardLeads; policyModelTruncated = model.truncated
+    } catch (err) { error = [error, `policy_model: ${errText(err)}`].filter(Boolean).join('; ') }
+  }
+  if (!withInputs && (guardAnomalies.length > 0 || sca.leads.length > 0 || obligationLeads.length > 0 || policyLeads.length > 0)) {
     // With WB inputs the sharded auditor promotes these itself; otherwise the planner never sees them, so promote here (same primitive).
     const seen = new Set(hypotheses.map(hypKey))
+    const dedupe = (h: CodeGuidedHypothesis): boolean => { const k = hypKey(h); if (seen.has(k)) return false; seen.add(k); return true }
     // Highest-priority leads (critical SCA, high-severity sibling diffs) survive the append cap first.
-    const promoted = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads: sca.leads, obligations: obligationLeads, allowedOrigins: input.allowedOrigins })
+    const all = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads: sca.leads, obligations: obligationLeads, allowedOrigins: input.allowedOrigins, policyLeads })
+    // Role-premise (sibling RBAC) dossiers are bounded by the policy `maxLeads` budget and, like the sharded auditor's
+    // protected deterministic set, never displaced by the generic append cap (sharded / chunked parity).
+    const rbac = all.filter(h => h.rolePremise !== undefined).filter(dedupe)
+    const promoted = all.filter(h => h.rolePremise === undefined)
       .map((h, i) => ({ h, i })).sort((a, b) => (b.h.priority ?? 0) - (a.h.priority ?? 0) || a.i - b.i).map(x => x.h)
-      .filter(h => { const k = hypKey(h); if (seen.has(k)) return false; seen.add(k); return true })
+      .filter(dedupe)
       .slice(0, MAX_DETERMINISTIC_APPENDED)
-    deterministicAppended = promoted.length
-    hypotheses = [...promoted, ...hypotheses]
+    deterministicAppended = promoted.length + rbac.length
+    hypotheses = [...promoted, ...rbac, ...hypotheses]
   }
   if (basePathOf.size > 0) {
     hypotheses = hypotheses.map(h => {
@@ -538,6 +556,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
       logicalOperations: allRoutes.filter(r => isLogicalOp(r.path)).length + sdlRoutes.length,
     } : {}),
     closureLibraries: closureLibs.length, unmappedRouterApps: rawUnits.filter(u => (u.unmappedRouters?.length ?? 0) > 0).length,
+    ...(policyOn ? { policyLeads: policyLeads.length, ...(policyModelTruncated !== undefined ? { policyModelTruncated } : {}) } : {}),
   }
   try { input.onPlanStats?.(planStats) } catch { /* observer only */ }
   try { input.onMatrixStats?.(matrixStats) } catch { /* observer only */ }

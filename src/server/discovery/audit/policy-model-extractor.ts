@@ -17,7 +17,7 @@
  * or deny signal we cannot interpret, it is never a lead (conservative, 0-FP direction). The source walk is the
  * bounded, secret-free `buildRepoSourceIndex`. Truncation is reported, never silent.
  */
-import { resolveDataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
+import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
 import {
   buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle,
 } from './data-access-obligations.ts'
@@ -52,8 +52,6 @@ export interface PolicyModel {
   readonly missingGuardLeads: readonly MissingRoleGuardLead[]; readonly rolePremises: readonly ExtractedRolePremise[]
   readonly truncated: boolean; readonly filesScanned: number
 }
-export interface PolicyModelLimits { readonly maxRules: number; readonly maxLeads: number; readonly maxPremises: number; readonly maxResources: number }
-export const DEFAULT_POLICY_MODEL_LIMITS: PolicyModelLimits = { maxRules: 5_000, maxLeads: 200, maxPremises: 1_000, maxResources: 1_000 }
 
 // ---- role vocabulary ------------------------------------------------------------------------------------------
 
@@ -368,11 +366,11 @@ const fnv = (s: string): string => {
 /** Extract the whole-app policy model (rules, role premises, sibling RBAC divergence leads) from a repo root or a prebuilt index. */
 export function extractPolicyModel(input: {
   readonly repoRoot?: string; readonly index?: RepoSourceIndex; readonly env?: Readonly<Record<string, string | undefined>>
-  readonly limits?: Partial<PolicyModelLimits>
+  /** Explicit caps (clamped to the hard ceilings in `run-safety-budgets.ts`); otherwise `KOVO_POLICY_*` env, then defaults. */
+  readonly limits?: PolicyModelScanOverrides
 }): PolicyModel {
-  const lim = { ...DEFAULT_POLICY_MODEL_LIMITS, ...input.limits }
-  const budgets = resolveDataAccessObligationScanBudgets({ env: input.env ?? process.env })
-  const index = input.index ?? (input.repoRoot ? buildRepoSourceIndex(input.repoRoot, budgets) : undefined)
+  const lim = resolvePolicyModelScanBudget({ env: input.env ?? process.env, ...(input.limits ? { overrides: input.limits } : {}) })
+  const index = input.index ?? (input.repoRoot ? buildRepoSourceIndex(input.repoRoot, lim.walk) : undefined)
   if (!index) return { rules: [], roleHierarchy: [], resourcePolicies: [], missingGuardLeads: [], rolePremises: [], truncated: false, filesScanned: 0 }
   const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry[]>()
   let truncated = index.truncated
