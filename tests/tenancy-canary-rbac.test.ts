@@ -519,6 +519,47 @@ test('v10 tenancy-canary R3-05 B9-B12/N1/N4: sequence, privacy, innermost-object
   assert.equal(code(base({ victimSetupExchange: setupKeyValue('unhidden', true) })), 'victim_anchor_public_or_shared')
   assert.equal(code(base({ victimSetupExchange: setupKeyValue('invisible', true) })), null, 'invisible:true stays private and must not veto')
 
+  // RC-1: whole-token `public` is an affirmative visibility stem, including negated forms (not/non/no tokens
+  // and in-token non/not/no/un prefixes) — every false/0 reading below is "not private", so it is public.
+  for (const [key, value] of [
+    ['isNotPublic', false], ['notPublic', false], ['nonPublic', 0], ['not_public', false], ['nonpublic', false],
+    ['unPublished', false], ['deListed', false],
+  ] as const) {
+    assert.equal(
+      code(base({ victimSetupExchange: setupKeyValue(key, value) })),
+      'victim_anchor_public_or_shared',
+      `RC-1: ${key}: ${String(value)} is a negated public stem and must veto`,
+    )
+  }
+  // RC-1 control: `public`/`isPublic` are positive stems, so `false` means private (no veto).
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('public', false) })), null, 'public:false stays private and must not veto')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('isPublic', false) })), null, 'isPublic:false stays private and must not veto')
+  // RC-1: semantic-head positives read `false` as private, never as a fail-closed ambiguity.
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('publicly', false) })), null, 'publicly:false stays private and must not veto')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('publicAccess', false) })), null, 'publicAccess:false stays private and must not veto')
+  // RC-1: metadata/identifier compounds are NOT boolean visibility flags, whatever the value.
+  for (const [key, value] of [
+    ['publicId', 'pub_123'], ['publicKey', 'kid_123'], ['publicUrl', 'https://cdn.example.test/x'],
+    ['publicationYear', 2024],
+  ] as const) {
+    assert.equal(
+      code(base({ victimSetupExchange: setupKeyValue(key, value) })),
+      null,
+      `RC-1: ${key} is metadata, not a visibility flag; it must not veto`,
+    )
+  }
+  // R5-1 extra polarity coverage: qualified affirmative keys and non-private double negations are public.
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('domainVisible', true) })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('pluginVisible', true) })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('nodeVisible', true) })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('signedinvisible', true) })), 'victim_anchor_public_or_shared')
+  assert.equal(
+    code(base({ victimSetupExchange: setupKeyValue('signedinvisible', false) })),
+    'victim_anchor_public_or_shared',
+    'RC-1: a boundary-free embedded stem fails closed for BOTH boolean readings',
+  )
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('nonPrivate', true) })), 'victim_anchor_public_or_shared')
+
   // F1-c: non-boolean values on false-means-public keys are still share intent via the fail-closed scalar policy.
   const setupPrivacy = (value: unknown): TenancyCanaryExchange => tex({
     exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,

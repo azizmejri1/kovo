@@ -66,7 +66,8 @@ const SHARE_GRANT_KEYS: ReadonlySet<string> = new Set([
   'allowpublic', 'permission', 'permissions', 'role', 'roles', 'acl', 'access',
 ])
 const PUBLIC_VALUE_RE = /^(?:public|anyone|everyone|all|anonymous|unauthenticated|world|true|yes|1)$/i
-const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|public|acl|access)/
+/** RC-1: `public` is handled token-wise by `keyHasPublicHead` so metadata compounds (`publicId`) never match. */
+const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|acl|access)/
 /**
  * R3-05 B10/F1 + R5-1: visibility key polarity is decided **per token**, from the raw key split on
  * camelCase and `_`/`-`/`.` boundaries. Negated-private keys (`private`, `privacy`, `hidden`) read `false`
@@ -77,17 +78,31 @@ const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|p
  * `unhidden`) restores `true` = public. Deciding per token (rather than per substring) means a qualified
  * affirmative key such as `signedInVisible` or `domainVisible` can never flip direction. A boundary-free
  * all-lowercase key whose stem is not at the start is ambiguous and fails closed (public if EITHER reading
- * says public).
+ * says public). RC-1 adds the whole-token `public`/`publicly` stem (negated by `not`/`non`/`no` tokens or by
+ * in-token `non`/`not`/`no`/`un` prefixes) gated on semantic head position, plus `un`/`de`/`dis` as
+ * camelCase-split negation tokens.
  */
 const AFFIRMATIVE_STEM_RE = /^(?:visib|publish|discover|listed|search|index)/
 const PRIVATE_STEM_RE = /^(?:privat|privacy|hidden|unlisted)/
 const TRUE_AFFIRMATIVE_STEM_RE = /^(?:visib|publish|discover|listed|search|index|audience|exposure)/
+/**
+ * RC-1: `public`/`publicly` is a **whole-token** affirmative stem, never a substring stem. `publicationYear`
+ * and `publisherName` therefore stay non-visibility keys; `publicId`/`publicKey`/`publicUrl` are metadata
+ * compounds and are only a stem when `public` is the semantic head (see `isPublicHeadTokenAt`).
+ */
+const PUBLIC_STEM_RE = /^public(?:ly)?$/
+/** Tokens that may follow a semantic `public` head without demoting it (`publicAccess`, `is_public_flag`). */
+const PUBLIC_FOLLOW_TOKENS: ReadonlySet<string> = new Set([
+  'flag', 'enabled', 'enable', 'access', 'readable', 'writable', 'visible', 'visibility', 'share', 'shared',
+])
 const NEGATION_PREFIXES: readonly string[] = Object.freeze(['dis', 'non', 'not', 'no', 'un', 'in', 'de'])
-const NEGATION_TOKENS: ReadonlySet<string> = new Set(['not', 'non', 'no'])
+/** RC-1: camelCase-split prefixes (`unPublished`, `deListed`, `disConnected`) negate the following stem token. */
+const NEGATION_TOKENS: ReadonlySet<string> = new Set(['not', 'non', 'no', 'un', 'de', 'dis'])
 const AUX_TOKENS: ReadonlySet<string> = new Set(['is', 'has', 'are', 'was', 'should', 'can', 'be'])
 const AUX_PREFIXES: readonly string[] = Object.freeze(['is', 'has', 'are', 'was', 'should', 'can', 'be'])
 const VISIBILITY_STEMS: readonly string[] = Object.freeze([
   'visib', 'publish', 'discover', 'listed', 'search', 'index', 'privat', 'privacy', 'hidden', 'audience', 'exposure',
+  'public',
 ])
 type VisibilityPolarity = 'pos' | 'neg' | 'ambig'
 interface StemReading { readonly base: 'pos' | 'neg'; readonly negated: boolean }
@@ -101,26 +116,41 @@ function splitKeyTokens(raw: string): string[] {
   }
   return out
 }
+/**
+ * RC-1: `public`/`publicly` is the semantic visibility head only when it is the last token or every
+ * following token is a visibility/access/flag word. `publicId`, `publicKey`, `publicUrl`, `publicName`,
+ * `publicationYear` and the like are identifiers/metadata, never boolean visibility flags.
+ */
+function isPublicHeadTokenAt(tokens: readonly string[], index: number): boolean {
+  if (!PUBLIC_STEM_RE.test(tokens[index] ?? '')) return false
+  for (let j = index + 1; j < tokens.length; j += 1) if (!PUBLIC_FOLLOW_TOKENS.has(tokens[j]!)) return false
+  return true
+}
+/** True when the raw key carries a semantic whole-token `public` head (used by the share-intent scan too). */
+function keyHasPublicHead(raw: string): boolean {
+  const tokens = splitKeyTokens(raw)
+  return tokens.some((_, i) => isPublicHeadTokenAt(tokens, i))
+}
 /** Stem reading for a single token, including a leading negation prefix and an optional leading auxiliary. */
-function stemReading(token: string): StemReading | null {
-  const direct = baseStemReading(token)
+function stemReading(token: string, publicHead: boolean): StemReading | null {
+  const direct = baseStemReading(token, publicHead)
   if (direct) return direct
   for (const aux of AUX_PREFIXES) {
     if (token.length > aux.length && token.startsWith(aux)) {
-      const rest = baseStemReading(token.slice(aux.length))
+      const rest = baseStemReading(token.slice(aux.length), publicHead)
       if (rest) return rest
     }
   }
   return null
 }
-function baseStemReading(token: string): StemReading | null {
+function baseStemReading(token: string, publicHead: boolean): StemReading | null {
   for (const prefix of NEGATION_PREFIXES) {
     if (!token.startsWith(prefix)) continue
     const rest = token.slice(prefix.length)
-    if (AFFIRMATIVE_STEM_RE.test(rest)) return { base: 'pos', negated: true }
+    if (AFFIRMATIVE_STEM_RE.test(rest) || (publicHead && PUBLIC_STEM_RE.test(rest))) return { base: 'pos', negated: true }
     if (PRIVATE_STEM_RE.test(rest)) return { base: 'neg', negated: true }
   }
-  if (TRUE_AFFIRMATIVE_STEM_RE.test(token)) return { base: 'pos', negated: false }
+  if (TRUE_AFFIRMATIVE_STEM_RE.test(token) || (publicHead && PUBLIC_STEM_RE.test(token))) return { base: 'pos', negated: false }
   if (PRIVATE_STEM_RE.test(token)) return { base: 'neg', negated: false }
   return null
 }
@@ -130,17 +160,18 @@ function visibilityKeyPolarity(raw: string): VisibilityPolarity | null {
   if (tokens.length === 0) return null
   if (tokens.length === 1) {
     const token = tokens[0]!
-    const reading = stemReading(token)
+    const reading = stemReading(token, true)
     if (reading) return reading.negated ? flipPolarity(reading.base) : reading.base
     // Boundary-free key: an embedded stem is ambiguous (`signedinvisible`), so fail closed.
     return VISIBILITY_STEMS.some(stem => token.indexOf(stem) > 0) ? 'ambig' : null
   }
   const readings = new Set<'pos' | 'neg'>()
   let pendingNegation = false, sawEmbeddedAmbiguity = false
-  for (const token of tokens) {
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!
     if (NEGATION_TOKENS.has(token)) { pendingNegation = !pendingNegation; continue }
     if (AUX_TOKENS.has(token)) continue
-    const reading = stemReading(token)
+    const reading = stemReading(token, isPublicHeadTokenAt(tokens, i))
     if (!reading) {
       if (VISIBILITY_STEMS.some(stem => token.indexOf(stem) > 0)) sawEmbeddedAmbiguity = true
       continue
@@ -338,16 +369,17 @@ function objectHasPublicShareIntent(node: unknown, depth = 0): boolean {
   if (depth > 6 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.some(item => objectHasPublicShareIntent(item, depth + 1))
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    const norm = k.toLowerCase().replace(/[_-]/g, ''), sharey = SHARE_GRANT_KEYS.has(norm) || SHAREY_KEY_RE.test(norm)
+    const norm = k.toLowerCase().replace(/[_-]/g, ''), publicHead = keyHasPublicHead(k)
+    const sharey = SHARE_GRANT_KEYS.has(norm) || SHAREY_KEY_RE.test(norm) || publicHead
     // R3-05 B10/F1: negated-private (`is_private:false`), visibility-family (`visibility_level`) and
-    // affirmative-public (`visible|listed|discover|publish`) keys escape the allow-list, so their public
+    // affirmative-public (`visible|listed|discover|publish|public`) keys escape the allow-list, so their public
     // polarity — whichever direction it runs — is share intent.
     if (visibilityValueIsPublic(k, v) === true) return true
     if (sharey) {
-      const publicish = typeof v === 'string' && (PUBLIC_VALUE_RE.test(v.trim().toLowerCase()) || (v.trim().length > 0 && SHAREY_KEY_RE.test(norm)))
+      const publicish = typeof v === 'string' && (PUBLIC_VALUE_RE.test(v.trim().toLowerCase()) || (v.trim().length > 0 && (SHAREY_KEY_RE.test(norm) || publicHead)))
       if (v === true || publicish) return true
-      if (Array.isArray(v) && v.length > 0 && SHAREY_KEY_RE.test(norm)) return true
-      if (v && typeof v === 'object' && Object.keys(v).length > 0 && SHAREY_KEY_RE.test(norm)) return true
+      if (Array.isArray(v) && v.length > 0 && (SHAREY_KEY_RE.test(norm) || publicHead)) return true
+      if (v && typeof v === 'object' && Object.keys(v).length > 0 && (SHAREY_KEY_RE.test(norm) || publicHead)) return true
     }
     if (v && typeof v === 'object' && objectHasPublicShareIntent(v, depth + 1)) return true
   }
