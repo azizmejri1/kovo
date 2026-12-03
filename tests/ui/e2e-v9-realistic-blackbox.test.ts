@@ -423,10 +423,12 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
   assert.ok(!events.some(e => e.message.includes(NO_TRANSCRIPT)), 'no run event may report a missing durable transcript')
   // `/feed` and `/status` exist only in the tarpit probes: they must fail fast as errors, never hang.
   const tarpitSends = allTools.filter(tool => tool.name === 'http_send' && /^GET \/(?:feed|status)\b/.test(tool.argsPreview))
-  t.diagnostic(`tarpit sends: ${JSON.stringify(tarpitSends.slice(0, 2).map(x => ({ status: x.status, ms: x.durationMs, r: String(x.resultPreview ?? '').slice(0, 200) })))}`)
-  assert.ok(tarpitSends.length >= 1, 'tarpit probes are present in the durable transcript')
-  for (const send of tarpitSends) {
-    assert.equal(send.status, 'error', 'quarantined-host probes surface as tool errors')
+  t.diagnostic(`tarpit sends (${tarpitSends.length}): ${JSON.stringify(tarpitSends.slice(0, 2).map(x => ({ status: x.status, ms: x.durationMs, r: String(x.resultPreview ?? '').slice(0, 200) })))}`)
+  // Lead-market specialist turns (KOVO_V10_LEAD_MARKET) never execute un-offered tools; those entries are TOOL_NOT_OFFERED errors.
+  const executedTarpitSends = tarpitSends.filter(tool => !/TOOL_NOT_OFFERED/.test(tool.resultPreview ?? ''))
+  assert.ok(executedTarpitSends.length >= 1, 'executed tarpit probes are present in the durable transcript')
+  for (const send of tarpitSends) assert.equal(send.status, 'error', 'quarantined-host (or un-offered) probes surface as tool errors, never fabricated successes')
+  for (const send of executedTarpitSends) {
     assert.match(send.resultPreview ?? '', /BROKER_CIRCUIT_OPEN|quarantined/i, 'quarantined-host probes fail fast with an actionable code')
   }
   t.diagnostic(`engine phase done in ${Date.now() - wallStart}ms`)
