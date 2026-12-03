@@ -41,11 +41,15 @@ export interface ExtractedRolePremise {
   readonly kind: 'whitebox_guard_premise' | 'sibling_handler_premise'; readonly resource: string; readonly operationHint: string
   readonly requiredRoles: readonly string[]; readonly file: string; readonly line: number; readonly evidenceSummary: string
 }
+export interface NextServerActionBinding {
+  readonly actionId: string; readonly exportName?: string; readonly actionName?: string
+  readonly pagePath?: string; readonly pageRoute?: string; readonly origin?: string
+}
 export interface MissingRoleGuardLead {
   readonly id: string; readonly language: PolicyLanguage; readonly resource: string; readonly file: string; readonly line: number
   readonly enclosingSymbol: string; readonly operationHint: string; readonly requiredRoles: readonly string[]; readonly guardedSiblings: readonly string[]
   readonly confidence: 'high' | 'medium'; readonly reason: 'role_defining_mutation' | 'privileged_sibling_divergence'
-  readonly routeHint?: string; readonly rolePremise: ExtractedRolePremise
+  readonly routeHint?: string; readonly nextActionId?: string; readonly rolePremise: ExtractedRolePremise
 }
 export interface PolicyModel {
   readonly rules: readonly PolicyRule[]; readonly roleHierarchy: readonly string[]; readonly resourcePolicies: readonly ResourcePolicySummary[]
@@ -348,7 +352,8 @@ interface ClassInfo { readonly name: string; readonly start: number; readonly en
 interface Unit {
   readonly name: string; readonly file: string; readonly lang: PolicyLanguage; readonly start: number; readonly end: number; readonly deco: number
   readonly cls?: string; readonly resource: string; readonly isPrivate: boolean; readonly policyClass: boolean; readonly handlerLike: boolean
-  readonly mutatesRole: boolean; readonly denySignal: boolean; readonly tokens: ReadonlySet<string>; guards: Guard[]; routeHint?: string; ambiguous?: boolean
+  readonly isServerAction: boolean; readonly mutatesRole: boolean; readonly denySignal: boolean; readonly tokens: ReadonlySet<string>
+  guards: Guard[]; routeHint?: string; nextActionId?: string; ambiguous?: boolean
 }
 interface ParsedFile { readonly file: string; readonly lang: PolicyLanguage; readonly units: Unit[]; readonly classGuards: Array<{ cls: string; g: Guard }> }
 
@@ -433,7 +438,7 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
     units.push({
       name, file: f.rel, lang, start: i + 1, end: end + 1, deco: deco + 1, ...(cls ? { cls } : {}),
       resource: cls ? normRes(cls) : (routerDir?.resource || fileRes(f.rel)),
-      isPrivate, policyClass, mutatesRole, denySignal: DENY_SIGNAL_RE.test(lines.slice(i + 1, end + 1).join('\n')), tokens: new Set(identifiersIn(text)),
+      isPrivate, policyClass, isServerAction: useServer && !cls, mutatesRole, denySignal: DENY_SIGNAL_RE.test(lines.slice(i + 1, end + 1).join('\n')), tokens: new Set(identifiersIn(text)),
       guards: lineGuards.slice(deco, end + 1).flat(), ...(routeHint ? { routeHint } : {}),
       handlerLike: !policyClass && (!!routeHint || useServer || /procedure/i.test(t0) || (cls ? HANDLER_CLASS_RE.test(cls) : isHandlerPath(f.rel))),
     })
@@ -510,11 +515,52 @@ const fnv = (s: string): string => {
   return h.toString(16).padStart(8, '0')
 }
 
+interface ResolvedServerAction { readonly actionId: string; readonly pageRoute: string }
+const SERVER_ACTION_ID_BAD_RE = /[\s\r\n\0]/
+function normServerActionPage(a: Pick<NextServerActionBinding, 'pagePath' | 'pageRoute'>): string {
+  const raw = (a.pagePath ?? a.pageRoute ?? '/').trim()
+  if (!raw) return '/'
+  const clean = (raw.startsWith('/') ? raw : `/${raw}`).split(/[?#]/, 1)[0]!.replace(/\/{2,}/g, '/')
+  return clean.length > 1 && clean.endsWith('/') ? clean.slice(0, -1) : (clean || '/')
+}
+function buildServerActionMap(actions: readonly NextServerActionBinding[] | undefined): Map<string, ResolvedServerAction> {
+  const byName = new Map<string, ResolvedServerAction>()
+  for (const a of actions ?? []) {
+    const actionId = typeof a.actionId === 'string' ? a.actionId.trim() : ''
+    const rawName = (a.exportName ?? a.actionName ?? '').trim().toLowerCase()
+    if (!actionId || SERVER_ACTION_ID_BAD_RE.test(actionId) || !rawName) continue
+    const pageRoute = normServerActionPage(a)
+    const prev = byName.get(rawName)
+    if (!prev || (prev.pageRoute === '/' && pageRoute !== '/')) byName.set(rawName, { actionId, pageRoute })
+  }
+  return byName
+}
+/** Bind Phase-0 discovered Next.js Server Actions (`POST <pageRoute>#next-action:<id>`) onto pre-extracted `'use server'` leads. */
+export function bindServerActionsToPolicyLeads(
+  leads: readonly MissingRoleGuardLead[],
+  actions: readonly NextServerActionBinding[] | undefined,
+): readonly MissingRoleGuardLead[] {
+  const byName = buildServerActionMap(actions)
+  if (byName.size === 0 || leads.length === 0) return leads
+  return leads.map(lead => {
+    if (lead.nextActionId || lead.routeHint?.includes('#next-action:')) return lead
+    const hit = byName.get(lead.enclosingSymbol.trim().toLowerCase())
+    if (!hit || (lead.routeHint && lead.routeHint.trim().startsWith('/'))) return lead
+    const routeHint = `POST ${hit.pageRoute}#next-action:${hit.actionId.toLowerCase()}`
+    return {
+      ...lead, routeHint, operationHint: routeHint, nextActionId: hit.actionId,
+      rolePremise: { ...lead.rolePremise, operationHint: routeHint },
+    }
+  })
+}
+
 /** Extract the whole-app policy model (rules, role premises, sibling RBAC divergence leads) from a repo root or a prebuilt index. */
 export function extractPolicyModel(input: {
   readonly repoRoot?: string; readonly index?: RepoSourceIndex; readonly env?: Readonly<Record<string, string | undefined>>
   /** Explicit caps (clamped to the hard ceilings in `run-safety-budgets.ts`); otherwise `KOVO_POLICY_*` env, then defaults. */
   readonly limits?: PolicyModelScanOverrides
+  /** Optional Phase-0 Next.js Server Actions (`pageRoute` + `Next-Action` ID) to bind onto matching `'use server'` leads & premises. */
+  readonly runtimeServerActions?: readonly NextServerActionBinding[]
 }): PolicyModel {
   const lim = resolvePolicyModelScanBudget({ env: input.env ?? process.env, ...(input.limits ? { overrides: input.limits } : {}) })
   const index = input.index ?? (input.repoRoot ? buildRepoSourceIndex(input.repoRoot, lim.walk) : undefined)
@@ -560,6 +606,7 @@ export function extractPolicyModel(input: {
     }
     return { ...g, roles: rankRoles(roles) }
   }
+  const serverActions = buildServerActionMap(input.runtimeServerActions)
   const nameOwners = new Map<string, Set<string>>()
   for (const u of units) if (u.handlerLike) nameOwners.set(u.name.toLowerCase(), (nameOwners.get(u.name.toLowerCase()) ?? new Set()).add(u.resource))
   for (const p of parsed) {
@@ -569,6 +616,10 @@ export function extractPolicyModel(input: {
       const exact = routes.get(`${u.resource}#${lname}`) ?? [], byName = u.handlerLike ? routes.get(`#${lname}`) ?? [] : []
       if (byName.some(r => r.guards.length) && (nameOwners.get(lname)?.size ?? 0) > 1) u.ambiguous = true
       u.routeHint ??= (exact[0] ?? byName[0])?.hint
+      if (u.isServerAction && !u.routeHint && serverActions.size > 0) {
+        const hit = serverActions.get(lname)
+        if (hit) { u.routeHint = `POST ${hit.pageRoute}#next-action:${hit.actionId.toLowerCase()}`; u.nextActionId = hit.actionId }
+      }
       u.guards = [
         ...u.guards, ...classGs, ...[...exact, ...byName].flatMap(r => r.guards),
         ...helperHits.map(([h, roles]) => ({ kind: 'role_call' as const, roles, line: u.start, text: h, refs: [h] })),
@@ -603,7 +654,7 @@ export function extractPolicyModel(input: {
   const isPriv = (u: Unit): boolean => u.mutatesRole || isTenantPriv(u)
     || (!SELF_SERVICE_RE.test(u.name) && (PRIV_VERB_RE.test(u.name) || (PRIV_OBJECT_RE.test(u.name) && !['read', 'manage'].includes(verbOf(u.name)))))
   const isMutation = (u: Unit): boolean => u.mutatesRole || ['create', 'update', 'delete'].includes(verbOf(u.name))
-    || Boolean(u.routeHint && (u.routeHint.includes('#gql:mutation:') || u.routeHint.startsWith('POST /api/trpc/')))
+    || Boolean(u.routeHint && (u.routeHint.includes('#gql:mutation:') || u.routeHint.startsWith('POST /api/trpc/') || u.routeHint.includes('#next-action:')))
   const pushPremise = (p: ExtractedRolePremise): void => { if (rolePremises.length < lim.maxPremises) rolePremises.push(p); else truncated = true }
   for (const hs of groups.values()) {
     const guarded = hs.filter(u => urPriv(u).length > 0), priv = hs.filter(isPriv), first = hs[0]!
@@ -645,7 +696,7 @@ export function extractPolicyModel(input: {
       pushPremise(rolePremise)
       missingGuardLeads.push({ id: `rbac_${fnv(`${c.file}:${c.start}:${c.name}`)}`, language: c.lang, resource: c.resource, file: c.file, line: c.start,
         enclosingSymbol: c.name, operationHint, requiredRoles, guardedSiblings: names, confidence, reason, ...(c.routeHint ? { routeHint: c.routeHint } : {}),
-        rolePremise,
+        ...(c.nextActionId ? { nextActionId: c.nextActionId } : {}), rolePremise,
       })
     }
   }

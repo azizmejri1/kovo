@@ -10,6 +10,14 @@ import { buildTerminalClassContractMap } from './oracle-spec.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from './persona-privilege.ts'
 import { canonicalNonAuthQuery } from './v8-oracle-hydrate.ts'
 import { TRACE_TERMINAL_CLASS_ALIASES } from '../vuln-taxonomy.ts'
+import {
+  extractTargetTenantFromExchange,
+  isCrossTenantOwnerAuthzClass,
+  isCrossTenantOwnerEligible,
+  isCrossTenantOwnerPair,
+  resolvePersonaCrossTenant,
+  type CrossTenantOwnerCandidate,
+} from './verify/script/agent-script-proof.ts'
 import { isCreateShapedExchange, UniqueFreshRegistry } from './verify/script/trace-proof-unique-fresh.ts'
 
 export interface RecordedRequestExchange {
@@ -193,6 +201,32 @@ export function extractEntityCollectionTargets(pathAndQuery: string, blocked?: R
   return out
 }
 
+interface CrossOwnerCompileCtx {
+  readonly allow: boolean
+  readonly vulnClass: string
+  readonly oracleFamily?: string
+  readonly targetTenant?: string | null
+}
+function tracePersonaCandidate(
+  handle: string,
+  metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>,
+): CrossTenantOwnerCandidate {
+  const m = metaByHandle?.get(handle)
+  return m ? { ...m, handle } : { handle }
+}
+function isCrossOwnerTracePersona(
+  handle: string | undefined,
+  metaByHandle: ReadonlyMap<string, PersonaMetadataInput> | undefined,
+  crossOwner: CrossOwnerCompileCtx | undefined,
+): boolean {
+  if (!handle || !crossOwner?.allow) return false
+  return isCrossTenantOwnerEligible({
+    actor: tracePersonaCandidate(handle, metaByHandle),
+    vulnClass: crossOwner.vulnClass,
+    oracleFamily: crossOwner.oracleFamily,
+    targetTenant: crossOwner.targetTenant,
+  })
+}
 function classifyTracePersona(
   handle: string,
   metaByHandle: ReadonlyMap<string, PersonaMetadataInput> | undefined,
@@ -205,12 +239,14 @@ function personaPrivilegeRank(
   allowedSet: ReadonlySet<string> | undefined,
   allowMultiTenant: boolean,
   metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>,
+  crossOwner?: CrossOwnerCompileCtx,
 ): number {
   const inAllowed = !allowedSet || allowedSet.has(handle)
   const cls = classifyTracePersona(handle, metaByHandle)
   if (!cls.elevated && !cls.multiTenant && !cls.revokedStale) return inAllowed ? 0 : 2
   if (cls.multiTenant) return allowMultiTenant ? (inAllowed ? 1 : 3) : (inAllowed ? 4 : 5)
   if (cls.revokedStale) return inAllowed ? 4 : 5
+  if (isCrossOwnerTracePersona(handle, metaByHandle, crossOwner)) return inAllowed ? 1 : 3
   return inAllowed ? 6 : 7
 }
 function isDisallowedRootPersona(
@@ -218,9 +254,11 @@ function isDisallowedRootPersona(
   allowedSet: ReadonlySet<string> | undefined,
   allowMultiTenant: boolean,
   metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>,
+  crossOwner?: CrossOwnerCompileCtx,
 ): boolean {
   const cls = classifyTracePersona(handle, metaByHandle)
-  return Boolean((allowedSet && !allowedSet.has(handle)) || cls.elevated || (!allowMultiTenant && cls.multiTenant))
+  const elevatedBlocked = cls.elevated && !isCrossOwnerTracePersona(handle, metaByHandle, crossOwner)
+  return Boolean((allowedSet && !allowedSet.has(handle)) || elevatedBlocked || (!allowMultiTenant && cls.multiTenant))
 }
 function inferAttackerPersona(
   traceCandidates: Array<string | undefined>,
@@ -228,24 +266,28 @@ function inferAttackerPersona(
   allowedSet: ReadonlySet<string> | undefined,
   allowMultiTenant: boolean,
   metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>,
+  crossOwner?: CrossOwnerCompileCtx,
 ): string | undefined {
   const pickBest = (list: readonly string[]): { handle: string; rank: number } | undefined => {
     if (!list.length) return undefined
-    let best = list[0]!, bestRank = personaPrivilegeRank(best, allowedSet, allowMultiTenant, metaByHandle)
+    let best = list[0]!, bestRank = personaPrivilegeRank(best, allowedSet, allowMultiTenant, metaByHandle, crossOwner)
     for (let i = 1; i < list.length; i += 1) {
-      const cand = list[i]!, rank = personaPrivilegeRank(cand, allowedSet, allowMultiTenant, metaByHandle)
+      const cand = list[i]!, rank = personaPrivilegeRank(cand, allowedSet, allowMultiTenant, metaByHandle, crossOwner)
       if (rank < bestRank) { best = cand; bestRank = rank }
     }
     return { handle: best, rank: bestRank }
   }
   const traceUnique: string[] = []
   for (const raw of traceCandidates) { const t = raw?.trim(); if (t && !traceUnique.includes(t)) traceUnique.push(t) }
+  if (traceUnique[0] && isCrossOwnerTracePersona(traceUnique[0], metaByHandle, crossOwner) && (!allowedSet || allowedSet.has(traceUnique[0]))) {
+    return traceUnique[0]
+  }
   const tracePick = pickBest(traceUnique)
   if (tracePick && tracePick.rank <= 1) return tracePick.handle
   const allowedLowPriv = (allowedPersonas ?? []).map(p => p.trim()).filter(p => {
     if (!p) return false
     const cls = classifyTracePersona(p, metaByHandle)
-    return !cls.elevated && !cls.revokedStale && (!cls.multiTenant || allowMultiTenant)
+    return (!cls.elevated || isCrossOwnerTracePersona(p, metaByHandle, crossOwner)) && !cls.revokedStale && (!cls.multiTenant || allowMultiTenant)
   })
   const allowedPick = pickBest(allowedLowPriv)
   if (allowedPick && (!tracePick || allowedPick.rank < tracePick.rank)) return allowedPick.handle
@@ -1127,13 +1169,14 @@ function resolveStepPersona(
   p: StepPlan, isRoot: boolean, attackerPersona: string | undefined,
   allowedSet: ReadonlySet<string> | undefined, allowMultiTenant: boolean, warnings: string[],
   metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>,
+  crossOwner?: CrossOwnerCompileCtx,
 ): string | undefined {
   if (p.omitPersona) return undefined
   const raw = p.exchange.persona?.trim()
   if (!isRoot) return raw || undefined
   if (!raw) return attackerPersona
-  if (attackerPersona && raw !== attackerPersona && isDisallowedRootPersona(raw, allowedSet, allowMultiTenant, metaByHandle)
-    && personaPrivilegeRank(attackerPersona, allowedSet, allowMultiTenant, metaByHandle) < personaPrivilegeRank(raw, allowedSet, allowMultiTenant, metaByHandle)) {
+  if (attackerPersona && raw !== attackerPersona && isDisallowedRootPersona(raw, allowedSet, allowMultiTenant, metaByHandle, crossOwner)
+    && personaPrivilegeRank(attackerPersona, allowedSet, allowMultiTenant, metaByHandle, crossOwner) < personaPrivilegeRank(raw, allowedSet, allowMultiTenant, metaByHandle, crossOwner)) {
     warnings.push(`Root hop ${p.hopId} persona "${raw}" replaced with lower-privilege attackerPersona "${attackerPersona}".`)
     return attackerPersona
   }
@@ -1293,11 +1336,12 @@ function resolveAuxPersona(
   auxPlan: StepPlan, attackerPersona: string | undefined,
   allowedSet: ReadonlySet<string> | undefined, allowMultiTenant: boolean,
   metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>,
+  crossOwner?: CrossOwnerCompileCtx,
 ): string | undefined {
   if (auxPlan.omitPersona || auxPlan.primaryCapability) return undefined
   const raw = auxPlan.exchange.persona?.trim()
   if (raw) {
-    if (attackerPersona && raw !== attackerPersona && isDisallowedRootPersona(raw, allowedSet, allowMultiTenant, metaByHandle)) return attackerPersona
+    if (attackerPersona && raw !== attackerPersona && isDisallowedRootPersona(raw, allowedSet, allowMultiTenant, metaByHandle, crossOwner)) return attackerPersona
     return raw
   }
   const hadAuth = Object.keys(auxPlan.exchange.requestHeaders ?? {}).some(k => AUTH_HDR_RE.test(k))
@@ -1306,9 +1350,9 @@ function resolveAuxPersona(
 function formatCollectionSelectorLines(params: {
   cb: CollectionFreshIdPlan; isRetryTarget: boolean; attackerPersona: string | undefined
   allowedSet: ReadonlySet<string> | undefined; allowMultiTenant: boolean; runOrigin: string | undefined
-  metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>; indent?: string; assignOnly?: boolean
+  metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>; crossOwner?: CrossOwnerCompileCtx; indent?: string; assignOnly?: boolean
 }): string[] {
-  const { cb, isRetryTarget, attackerPersona, allowedSet, allowMultiTenant, runOrigin, metaByHandle, indent = '  ', assignOnly = false } = params
+  const { cb, isRetryTarget, attackerPersona, allowedSet, allowMultiTenant, runOrigin, metaByHandle, crossOwner, indent = '  ', assignOnly = false } = params
   const out: string[] = []
   const idxTag = cb.varName.replace(/^freshId_/, '')
   const idKeyLit = JSON.stringify(cb.listMatch?.idKey ?? 'id')
@@ -1319,7 +1363,7 @@ function formatCollectionSelectorLines(params: {
     out.push(`${indent}const ${cb.candsVarName} = _pickFreshIds(${arrExpr}, ${JSON.stringify(cb.origId)}, ${idKeyLit}, ${stKeyLit})`)
   } else if (cb.listPlan) {
     const lp = cb.listPlan
-    const lpPersona = resolveAuxPersona(lp, attackerPersona, allowedSet, allowMultiTenant, metaByHandle)
+    const lpPersona = resolveAuxPersona(lp, attackerPersona, allowedSet, allowMultiTenant, metaByHandle, crossOwner)
     const lpOpts = formatHttpOpts({ method: lp.exchange.method || 'GET', persona: lpPersona, headersExpr: lp.headersExpr, bodyExpr: lp.bodyExpr, followRedirectsFalse: lp.forceNoFollowRedirects, capability: lp.primaryCapability, role: 'setup' })
     const listVar = `_list_${idxTag}`
     out.push(`${indent}const ${listVar} = await ctx.http_send(${formatTarget(lp.exchange.origin, lp.pathExpr, runOrigin, Boolean(lp.signedUrlCapVar))}, ${lpOpts})`)
@@ -1330,7 +1374,7 @@ function formatCollectionSelectorLines(params: {
   }
   if (cb.postCreatorPlan) {
     const cp = cb.postCreatorPlan
-    const cpPersona = resolveAuxPersona(cp, attackerPersona, allowedSet, allowMultiTenant, metaByHandle)
+    const cpPersona = resolveAuxPersona(cp, attackerPersona, allowedSet, allowMultiTenant, metaByHandle, crossOwner)
     const cpOpts = formatHttpOpts({ method: cp.exchange.method || 'POST', persona: cpPersona, headersExpr: cp.headersExpr, bodyExpr: cp.bodyExpr, followRedirectsFalse: cp.forceNoFollowRedirects, capability: cp.primaryCapability, role: 'setup' })
     const createVar = `_create_${idxTag}`, createdIdVar = `_createdId_${idxTag}`
     out.push(
@@ -1408,9 +1452,9 @@ function formatCollectionRetryBlockLines(params: {
   ctrlLine: string; extraSelectorsByStep: ReadonlyMap<number, readonly CollectionFreshIdPlan[]>
   attackerPersona: string | undefined; allowedSet: ReadonlySet<string> | undefined; ownerSetupIdx: ReadonlySet<number>
   allowMultiTenantPersona: boolean; warnings: string[]; runOrigin: string | undefined
-  metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>
+  metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>; crossOwner?: CrossOwnerCompileCtx
 }): string[] {
-  const { retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep, ctrlUsesRetryCb, ctrlInRetryAfterIdx, ctrlLine, extraSelectorsByStep, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle, ownerSetupIdx } = params
+  const { retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep, ctrlUsesRetryCb, ctrlInRetryAfterIdx, ctrlLine, extraSelectorsByStep, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle, crossOwner, ownerSetupIdx } = params
   const { plans } = st
   const declaresCtrlInBlock = ctrlUsesRetryCb || ctrlInRetryAfterIdx >= 0
   const out: string[] = [`  ${retryCb.varName} = ${retryCb.candsVarName}[0]`]
@@ -1426,7 +1470,7 @@ function formatCollectionRetryBlockLines(params: {
   for (let j = retryStartIdx; j < plans.length; j += 1) {
     const rp = plans[j]!, rStepVar = `step_${rp.stepNumber}`, rIsRace = j === terminalIdx && raceConcurrency >= 2
     const rIsRoot = j === 0 || !st.edges.some(e => e.toStepIdx === j)
-    const rPersona = ownerSetupIdx.has(j) ? rp.exchange.persona!.trim() : resolveStepPersona(rp, rIsRoot, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, metaByHandle)
+    const rPersona = ownerSetupIdx.has(j) ? rp.exchange.persona!.trim() : resolveStepPersona(rp, rIsRoot, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, metaByHandle, crossOwner)
     if (j === terminalIdx && dynPreRb && readbackPlan) {
       out.push(`    preRb = await ctx.http_send(${formatTarget(readbackPlan.exchange.origin, readbackPlan.pathExpr, runOrigin, Boolean(readbackPlan.signedUrlCapVar))}, ${formatPlanHttpOpts(readbackPlan, attackerPersona, undefined, 'control')})`)
     }
@@ -1448,7 +1492,7 @@ function formatCollectionRetryBlockLines(params: {
       if (pollPlan) out.push(`  ${formatAsyncAwaitLine(rStepVar, pollPlan, attackerPersona, runOrigin)}`)
     }
     for (const extraCb of extraSelectorsByStep.get(j) ?? []) {
-      out.push(...formatCollectionSelectorLines({ cb: extraCb, isRetryTarget: false, attackerPersona, allowedSet, allowMultiTenant: allowMultiTenantPersona, runOrigin, metaByHandle, indent: '    ', assignOnly: true }))
+      out.push(...formatCollectionSelectorLines({ cb: extraCb, isRetryTarget: false, attackerPersona, allowedSet, allowMultiTenant: allowMultiTenantPersona, runOrigin, metaByHandle, crossOwner, indent: '    ', assignOnly: true }))
     }
     if (!ctrlUsesRetryCb && ctrlInRetryAfterIdx === j) out.push(ctrlLine)
   }
@@ -1493,6 +1537,7 @@ const OWNER_MULTI_TENANT_HANDLE_RE = /(?:^|[_-])(?:dual|multi[_-]?tenant|cross[_
 function detectOwnerSetupCandidates(
   plans: readonly StepPlan[], terminalIdx: number, submission: ExploitTraceSubmission,
   allowedSet: ReadonlySet<string> | undefined, metaByHandle: ReadonlyMap<string, PersonaMetadataInput> | undefined,
+  allowCrossTenantOwner = false,
 ): Set<number> {
   const out = new Set<number>(), tagged = new Set(submission.ownerSetupExchangeIds ?? [])
   const termActor = plans[terminalIdx]?.exchange.persona?.trim() || submission.attackerPersona?.trim()
@@ -1502,20 +1547,31 @@ function detectOwnerSetupCandidates(
     if (p.omitPersona || !owner || isAnonReplayPersona(owner) || sameControlAccount(owner, termActor)) continue
     if (READ_ONLY_METHODS.has(method) || ex.status < 200 || ex.status >= 300) continue
     if (!tagged.has(ex.exchangeId) && !isCreateShapedExchange(method, ex.pathAndQuery, ex.status)) continue
-    if (personaPrivilegeRank(owner, allowedSet, false, metaByHandle) === 0 && !OWNER_MULTI_TENANT_HANDLE_RE.test(owner)) out.add(i)
+    if (OWNER_MULTI_TENANT_HANDLE_RE.test(owner)) continue
+    if (personaPrivilegeRank(owner, allowedSet, false, metaByHandle) === 0
+      || (allowCrossTenantOwner && isCrossTenantOwnerPair(tracePersonaCandidate(owner, metaByHandle), tracePersonaCandidate(termActor!, metaByHandle)))) {
+      out.add(i)
+    }
   }
   return out
 }
-/** Keep only owner-setup hops whose owner differs from a non-elevated attacker that IS the terminal actor; record every decision. */
+/** Keep only owner-setup hops whose owner differs from a non-elevated (or cross-tenant single-tenant owner) attacker that IS the terminal actor; record every decision. */
 function finalizeOwnerSetup(
   plans: readonly StepPlan[], cands: ReadonlySet<number>, submission: ExploitTraceSubmission, termActor: string | undefined,
   attackerPersona: string | undefined, metaByHandle: ReadonlyMap<string, PersonaMetadataInput> | undefined, warnings: string[],
+  crossOwner?: CrossOwnerCompileCtx,
 ): Set<number> {
   const out = new Set<number>()
-  const attackerOk = Boolean(attackerPersona && !isAnonReplayPersona(attackerPersona) && !classifyTracePersona(attackerPersona, metaByHandle).elevated && sameControlAccount(termActor, attackerPersona))
+  const attackerCls = attackerPersona ? classifyTracePersona(attackerPersona, metaByHandle) : null
+  const attackerOk = Boolean(
+    attackerPersona && !isAnonReplayPersona(attackerPersona) && sameControlAccount(termActor, attackerPersona)
+    && (!attackerCls?.elevated || isCrossOwnerTracePersona(attackerPersona, metaByHandle, crossOwner)),
+  )
   for (const i of [...cands].sort((a, b) => a - b)) {
     const owner = plans[i]!.exchange.persona!.trim()
     if (!attackerOk || sameControlAccount(owner, attackerPersona)) continue
+    const ownerCls = classifyTracePersona(owner, metaByHandle)
+    if ((ownerCls.elevated || attackerCls?.elevated) && !isCrossTenantOwnerPair(tracePersonaCandidate(owner, metaByHandle), tracePersonaCandidate(attackerPersona!, metaByHandle))) continue
     out.add(i)
     warnings.push(`Owner-setup hop ${plans[i]!.hopId} replays as owner persona "${owner}" (role: setup); attackerPersona "${attackerPersona}" stays the terminal probe actor.`)
   }
@@ -1569,16 +1625,21 @@ export function compileTraceToKovoVerifyScript(input: {
   if (requestedTemporal && !hasTemporalRevocation) {
     warnings.push('No in-chain mutating 2xx revocation exchange found for temporal_revocation; falling back to broken_access_control.')
   }
-  const terminalVulnClass = requestedTemporal && !hasTemporalRevocation ? 'broken_access_control' : normClass.terminalVulnClass
+  let terminalVulnClass = requestedTemporal && !hasTemporalRevocation ? 'broken_access_control' : normClass.terminalVulnClass
   const validOracleFamily = requestedTemporal ? (hasTemporalRevocation ? 'temporal_revocation' : undefined) : normClass.validOracleFamily
   const allowMultiTenantPersona = validOracleFamily === 'dual_tenant_abac' || terminalVulnClass === 'dual_tenant_abac' || /^cross_tenant_/.test(terminalVulnClass)
+  const allowCrossTenantOwner = !requestedTemporal && (isCrossTenantOwnerAuthzClass(terminalVulnClass, validOracleFamily) || (validOracleFamily === undefined && isCrossTenantOwnerAuthzClass(submission.vulnClass, validOracleFamily)))
   // C15-A: a 1-hop anon sentinel-only differential stays anon (no `as:` override); its control is the clean no-header anon arm.
   const anonSentinelTrace = causal.length === 1 && !termPlan.primaryCapability && isAnonSentinelOnlyRequest(terminalEx.requestHeaders, terminalEx.persona)
-  const ownerSetupCands = anonSentinelTrace ? new Set<number>() : detectOwnerSetupCandidates(plans, terminalIdx, submission, allowedSet, metaByHandle)
+  const ownerSetupCands = anonSentinelTrace ? new Set<number>() : detectOwnerSetupCandidates(plans, terminalIdx, submission, allowedSet, metaByHandle, allowCrossTenantOwner)
+  const setupOwnerHandle = [...ownerSetupCands].sort((a, b) => a - b).map(i => plans[i]?.exchange.persona?.trim()).find(Boolean)
+  const targetTenant = (setupOwnerHandle ? resolvePersonaCrossTenant(tracePersonaCandidate(setupOwnerHandle, metaByHandle)) : null) ?? extractTargetTenantFromExchange(terminalEx)
+  const crossOwner: CrossOwnerCompileCtx = { allow: allowCrossTenantOwner, vulnClass: isCrossTenantOwnerAuthzClass(terminalVulnClass, validOracleFamily) ? terminalVulnClass : submission.vulnClass, ...(validOracleFamily ? { oracleFamily: validOracleFamily } : {}), targetTenant }
   const termActor = terminalEx.persona?.trim() || submission.attackerPersona?.trim()
-  const attackerPersona = anonSentinelTrace ? undefined : inferAttackerPersona([submission.attackerPersona, ...(ownerSetupCands.size ? [termActor] : []), ...causal.filter((_, i) => !ownerSetupCands.has(i)).map(e => e.persona), explicitControl?.persona, explicitReadback?.persona, ...exchanges.map(e => e.persona)], allowedPersonas, allowedSet, allowMultiTenantPersona, metaByHandle)
+  const attackerPersona = anonSentinelTrace ? undefined : inferAttackerPersona([submission.attackerPersona, ...(ownerSetupCands.size ? [termActor] : []), ...causal.filter((_, i) => !ownerSetupCands.has(i)).map(e => e.persona), explicitControl?.persona, explicitReadback?.persona, ...exchanges.map(e => e.persona)], allowedPersonas, allowedSet, allowMultiTenantPersona, metaByHandle, crossOwner)
+  if (terminalVulnClass === 'dual_tenant_abac' && allowCrossTenantOwner && isCrossOwnerTracePersona(attackerPersona, metaByHandle, crossOwner)) terminalVulnClass = 'cross_tenant'
   if (attackerPersona && allowedSet && !allowedSet.has(attackerPersona)) warnings.push(`Base attackerPersona "${attackerPersona}" is not in allowedPersonas.`)
-  const ownerSetupIdx = finalizeOwnerSetup(plans, ownerSetupCands, submission, termActor, attackerPersona, metaByHandle, warnings)
+  const ownerSetupIdx = finalizeOwnerSetup(plans, ownerSetupCands, submission, termActor, attackerPersona, metaByHandle, warnings, crossOwner)
   const isTerminalMutation = !READ_ONLY_METHODS.has((terminalEx.method || 'GET').toUpperCase())
   const explicitControlMatches = Boolean(explicitControl && (
     matchesControlTarget(explicitControl, terminalEx)
@@ -1673,7 +1734,7 @@ export function compileTraceToKovoVerifyScript(input: {
   const emitSelector = (cb: CollectionFreshIdPlan): void => {
     if (emittedSelectors.has(cb.varName)) return
     emittedSelectors.add(cb.varName)
-    lines.push(...formatCollectionSelectorLines({ cb, isRetryTarget: cb === retryCb, attackerPersona, allowedSet, allowMultiTenant: allowMultiTenantPersona, runOrigin, metaByHandle, assignOnly: true }))
+    lines.push(...formatCollectionSelectorLines({ cb, isRetryTarget: cb === retryCb, attackerPersona, allowedSet, allowMultiTenant: allowMultiTenantPersona, runOrigin, metaByHandle, crossOwner, assignOnly: true }))
   }
 
   const dynPreRb = Boolean(emitBaselineReadback && readbackPlan && readbackPlan.usesDynamicUrlOrBody)
@@ -1719,7 +1780,7 @@ export function compileTraceToKovoVerifyScript(input: {
       lines.push(...formatCollectionRetryBlockLines({
         retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep,
         ctrlUsesRetryCb, ctrlInRetryAfterIdx, ctrlLine: ctrlLine(true, '    '), extraSelectorsByStep,
-        attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle, ownerSetupIdx,
+        attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle, crossOwner, ownerSetupIdx,
       }))
       if (ctrlUsesRetryCb || ctrlInRetryAfterIdx >= 0) {
         ctrlEmitted = true
@@ -1729,7 +1790,7 @@ export function compileTraceToKovoVerifyScript(input: {
       break
     }
     const p = plans[i]!, stepVar = `step_${p.stepNumber}`, isRaceStep = i === terminalIdx && raceConcurrency >= 2
-    const stepPersona = ownerSetupIdx.has(i) ? p.exchange.persona!.trim() : resolveStepPersona(p, i === 0 || !st.edges.some(e => e.toStepIdx === i), attackerPersona, allowedSet, allowMultiTenantPersona, warnings, metaByHandle)
+    const stepPersona = ownerSetupIdx.has(i) ? p.exchange.persona!.trim() : resolveStepPersona(p, i === 0 || !st.edges.some(e => e.toStepIdx === i), attackerPersona, allowedSet, allowMultiTenantPersona, warnings, metaByHandle, crossOwner)
     if (i === terminalIdx && dynPreRb && readbackPlan) {
       lines.push(`  const preRb = await ctx.http_send(${formatTarget(readbackPlan.exchange.origin, readbackPlan.pathExpr, runOrigin, Boolean(readbackPlan.signedUrlCapVar))}, ${formatPlanHttpOpts(readbackPlan, attackerPersona, undefined, 'control')})`)
     }

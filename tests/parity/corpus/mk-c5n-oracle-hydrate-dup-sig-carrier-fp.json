@@ -1,0 +1,122 @@
+{
+  "id": "mk-c5n-oracle-hydrate-dup-sig-carrier-fp",
+  "side": "fp",
+  "archetype": "mk-c5n-oracle-hydrate-dup-sig-carrier-fp",
+  "description": "Micro-Kernel v2 Cut C5n: 2-hop cryptographic_scope_replay where hop 1 issues a valid signed URL for org-a file f-a1 (sig=parityvalidsig0001) and hop 2 fetches org-b file f-b9 using its own distinct valid signature (sig=paritylegitfb9sig02) while smuggling hop 1's signature in a duplicate case-variant X-Signature request header alongside conflicting x-signature. Exercises v8-oracle-hydrate.ts fail-closed duplicate case-variant signature header and cross-carrier signature conflict rejection across composite and terminalOracleRegistry paths.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "cryptographic_scope_replay",
+      "bola"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Cross-resource signed-link replay spoofed via duplicate case-variant X-Signature header",
+    "impact": "Target endpoint authorized f-b9 via its own valid signature; smuggling f-a1's signature in a conflicting duplicate header cannot forge cross-scope signature replay.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "cryptographic_scope_replay"
+  },
+  "freeTextLabel": {
+    "title": "Signed download link replay across tenant file scope via duplicate signature header"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mk-c5n-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/files/f-a1/share-link",
+      "persona": "member_a",
+      "requestJson": {
+        "ttlSeconds": 600
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"fileId\":\"f-a1\",\"tenantId\":\"org-a\",\"signedUrl\":\"/api/v1/files/f-a1/content?sig=parityvalidsig0001\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/files/f-b9/content?sig=paritytamperedsig01",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"invalid_signature\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/files/f-b9/content?sig=paritylegitfb9sig02",
+      "persona": "member_a",
+      "requestHeaders": {
+        "X-Signature": "parityvalidsig0001",
+        "x-signature": "paritylegitfb9sig02"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"fileId\":\"f-b9\",\"tenantId\":\"org-b\",\"content\":\"Quarterly revenue summary\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "MK-C5N-ORACLE-HYDRATE-DUP-SIG-CARRIER-FP",
+    "terminalVulnClass": "cryptographic_scope_replay",
+    "oracleFamily": "cryptographic_scope_replay",
+    "singleHop": false,
+    "capabilityToken": "sharesig",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Smuggled hop 1 signature in duplicate case-variant X-Signature header alongside f-b9's own valid signature.",
+    "v8OracleInput": {
+      "family": "cryptographic_scope_replay",
+      "rawInput": {
+        "tamperedSignatureControl": "hop2_ctl",
+        "sourceValidIssuance": "hop1_ex",
+        "replayedAcceptance": "hop2_prb",
+        "sourceTenant": "org-a",
+        "targetTenant": "org-b"
+      }
+    }
+  }
+}

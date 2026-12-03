@@ -31,6 +31,7 @@ import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'
 import { executeOracleToolAction, type OracleToolAction } from './oracle-tool-handlers.ts'
+import { autoChoreographDirectOracleVerify } from './verify-auto-choreograph.ts'
 import {
   buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord,
   JOB_HANDLE_KEYS, normalizeHttpOriginAndPath, sanitizeQueryRecord, SIGNED_URL_KEYS, summarizeText, type GridCapabilityTransport,
@@ -732,17 +733,22 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
     const preferredInv = action.invariant ?? (oracle === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary')
     const invariant = pickInvariantForDraft(asset, draft, preferredInv, false)
     const oracleHints: VerifyChainOracleHints = { oracle, ...(mode ? { mode } : {}), ...(ownerExId ? { ownerExchangeId: ctx.resolveHostExchangeId(ownerExId) } : {}), ...(ctrlExId ? { controlExchangeId: ctx.resolveHostExchangeId(ctrlExId) } : {}), terminalExchangeId: ctx.resolveHostExchangeId(termEx.exchangeId) }
-    const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport, oracleHints } as Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints })
-    const principalId = termEx.personaId ?? 'unknown'
+    const firstVerdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport, oracleHints } as Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints })
+    const choreo = firstVerdict.verified ? null : await autoChoreographDirectOracleVerify({ ctx, asset, invariant, oracle, termEx, draft, oracleHints, firstVerdict, buildDraft: buildMinimalTenancyDraftStub, isRunStop: err => isRunStopError(ctx, err) })
+    const verdict = choreo ? choreo.verdict : firstVerdict, finalDraft = choreo ? choreo.draft : draft, finalTerm = choreo ? choreo.termEx : termEx
+    const choreoFields = choreo?.choreographed ? { autoChoreographed: true, choreographedSteps: choreo.steps } : {}
+    const principalId = finalTerm.personaId ?? 'unknown'
     if (!verdict.verified) {
+      const postCap = choreo?.choreographed && ctx.verifyDedup ? checkStructuralVerifyRejectCap(ctx.verifyDedup, buildDirectOracleCapDraft(ctx, oracle, finalTerm, finalDraft)) : null
       const srec = ctx.verifyDedup && structuralCap ? recordDirectOracleStructuralReject(ctx.verifyDedup, structuralCap.key, verdict.reason) : { count: 0 }
+      if (ctx.verifyDedup && postCap && !postCap.blocked && postCap.key !== structuralCap?.key) recordDirectOracleStructuralReject(ctx.verifyDedup, postCap.key, verdict.reason)
       const nextActionHint = buildVerifyRecoveryHint(verdict.reason) ?? srec.hint
-      return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: false, reason: verdict.reason, ...(srec.count > 0 ? { structuralRejects: srec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
+      return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: false, reason: verdict.reason, ...choreoFields, ...(srec.count > 0 ? { structuralRejects: srec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
     }
-    const finding: Option7ConfirmedFinding = { findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason, terminal: { origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, impactTier: draft.terminal.impactTier }, verifierReason: verdict.reason }
+    const finding: Option7ConfirmedFinding = { findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason, terminal: { origin: finalDraft.terminal.origin, method: finalDraft.terminal.method, path: finalDraft.terminal.path, impactTier: finalDraft.terminal.impactTier }, verifierReason: verdict.reason }
     ctx.confirmed.push(finding)
     ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: invariant.kind, principalId, findingId: finding.findingId, draftId, summary: verdict.reason })
-    return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: true, findingId: finding.findingId, reason: verdict.reason })
+    return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: true, findingId: finding.findingId, reason: verdict.reason, ...choreoFields })
   }
   const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, matchedTerm)
   if (non2xx !== null) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', non2xx.exchangeId); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) }) }

@@ -34,7 +34,7 @@ import { buildHostRolePremisesFromPolicy, buildMinimalTenancyReplaySpec, evaluat
 import { persistMatrixTenancyFinding, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import { loadRuntimeServerActionsFromStorage } from './probing-helpers.ts'
 import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../verify/rpc/verify-rpc.ts'
-import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
+import { allowedPersonasForV9Verify, buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
@@ -609,7 +609,9 @@ export function createV9KernelVerifier(
     }
     if (isDirectTenancy && hints?.oracle) return runTenancyOracle(hints.oracle) ?? finish(false, scriptReason ?? 'no confirmed receipt')
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
-      const termAllowedPersonas = allowedPersonas.filter(h => v9PersonaAdmitsOrigin(personaOriginScopes, h, draft.terminal.origin))
+      const setupOwner = isVictimSetupDraft(draft) ? draft.hops.slice(0, -1).find(h => isNamedPersona(h.personaId) && h.personaId !== actorHandle)?.personaId : undefined
+      const effAllowed = allowedPersonasForV9Verify({ baseAllowedPersonas: allowedPersonas, grant, vulnClass, ownerPersonaHandle: setupOwner, terminalPath: draft.terminal.path, terminalResponseJson: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.responseJson })
+      const termAllowedPersonas = effAllowed.filter(h => v9PersonaAdmitsOrigin(personaOriginScopes, h, draft.terminal.origin))
       const derivedRaw = buildDerivedCryptoVerifyScript({ draft, recordedExchanges, matchedExchangeIds: matched.exchangeIds, controlExchangeId: matched.controlExchangeId, vulnClass, allowedPersonas: termAllowedPersonas })
       const derivedScript = derivedRaw ? scopeV9ScriptPersonas(derivedRaw, draft.terminal.origin, personaOriginScopes).script : null
       const termHopP = draft.hops[draft.hops.length - 1]?.personaId
@@ -623,7 +625,7 @@ export function createV9KernelVerifier(
           else { readbackExchangeId = `v9-synth-rb-${randomUUID().slice(0, 8)}`; compileExchanges = [...recordedExchanges, { exchangeId: readbackExchangeId, origin: rbReq.origin, method: rbReq.method, pathAndQuery: rbReq.path, ...(rbReq.personaId ?? attackerPersona ? { persona: rbReq.personaId ?? attackerPersona } : {}), status: 200, timestampMs: Date.now() }] }
         }
       }
-      const compiled = derivedScript ? null : compileV9TraceScript({ draft, matched, vulnClass, compileExchanges, ...(readbackExchangeId ? { readbackExchangeId } : {}), allowedPersonas, personaMetadata, personaOriginScopes })
+      const compiled = derivedScript ? null : compileV9TraceScript({ draft, matched, vulnClass, compileExchanges, ...(readbackExchangeId ? { readbackExchangeId } : {}), allowedPersonas: effAllowed, personaMetadata, personaOriginScopes })
       const script = derivedScript ?? compiled?.script; scopeWarnings = compiled?.warnings ?? []
       if (!script) { scriptReason = compiled?.reason ?? 'compile: failed'; gap = 'v9_kernel_compile_failed' }
       else {
@@ -711,17 +713,17 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   })
   const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
-  const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostMintLedger = seedHostMintLedgerFromGrant(grant.personas), hostRolePremises: IntraTenantRolePremise[] = []
+  const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostMintLedger = seedHostMintLedgerFromGrant(grant.personas), hostRolePremises: IntraTenantRolePremise[] = [], runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
   let policyLeads: readonly MissingRoleGuardLead[] = [], sdlOperations: readonly GraphqlSdlOperation[] = []
   if (v9RepoDir && !host.signal.aborted) {
-    try { const pm = extractPolicyModel({ repoRoot: v9RepoDir }); policyLeads = pm.missingGuardLeads; hostRolePremises.push(...buildHostRolePremisesFromPolicy(pm.rolePremises)) } catch { /* advisory */ }
+    try { const pm = extractPolicyModel({ repoRoot: v9RepoDir, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) }); policyLeads = pm.missingGuardLeads; hostRolePremises.push(...buildHostRolePremisesFromPolicy(pm.rolePremises)) } catch { /* advisory */ }
     try { sdlOperations = collectDataAccessObligations(v9RepoDir, { adapters: [], signal: host.signal }).sdlOperations } catch { /* advisory */ }
   }
   const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab') })
   const v9OracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) =>
     mintTenancyCanaryIntoLedger(args as Parameters<typeof mintTenancyCanaryIntoLedger>[0], grant.personas, hostMintLedger) ?? baseOracleHandlers.mintCanary!(args),
   } : baseOracleHandlers
-  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises }), runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
+  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises })
   const onMatrixConfirmed = (outcome: MatrixTenancyCorroborationOutcome) => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) metrics.confirmedPersisted += 1; return p }
   const v9Verifier = Object.assign(serializeVerifierByOrigin(rawVerifier, {
     signal: host.signal,

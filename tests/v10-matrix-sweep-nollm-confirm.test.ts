@@ -28,6 +28,7 @@ import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../src/server/discovery/audit/data-access-obligations.ts'
+import type { MissingRoleGuardLead } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { runV10MatrixNoLlmCutover, runV10MatrixSweepNoLlm } from '../src/server/orchestration/v9-cutover-helper.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { Store } from '../src/server/store.ts'
@@ -526,4 +527,239 @@ test('runOption7MatrixSweepPipeline forwards sdlOperations to GraphQL seeder + s
   assert.ok(wireSeen.every(w => !w.url.includes('[') && !w.url.includes(']')), 'no literal [...] params may ever be sent')
   assert.ok(result.slotsPlanned >= 4, `expected >= 4 multi-protocol slots (GraphQL + tRPC + nested REST), got ${result.slotsPlanned}`)
   assert.ok(result.anomaliesFound >= 3, `expected >= 3 anomalies across GraphQL, tRPC, and nested REST, got ${result.anomaliesFound}`)
+})
+
+test('confirmIntraTenantRbac: materializes :id routes from caller personaLedger, confirms via kernel, and supports enum-role fallback + benign PATCH readback (0 clean-twin FP)', async t => {
+  // 1. Parameterized :id / multi-param routes materialized from caller ledger & confirmed fail-closed by untouched kernel.
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const roles: Record<string, string> = { mem_a_owner: 'owner', mem_a_member: 'member' }
+    const actors: Record<string, Actor & { membershipId: string }> = {
+      [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', role: 'owner', membershipId: 'mem_a_owner' },
+      [TOKENS.org_a_member!]: { id: 'org_a_member', tenant: 'org-a', role: 'member', membershipId: 'mem_a_member' },
+      [TOKENS.org_b_owner!]: { id: 'org_b_owner', tenant: 'org-b', role: 'owner', membershipId: 'mem_b_owner' },
+    }
+    const seenPaths: string[] = []
+    const server = createServer((req, res) => {
+      void (async () => {
+        const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        seenPaths.push(`${method} ${pathOnly}`)
+        const auth = req.headers.authorization
+        const actor = typeof auth === 'string' && auth.startsWith('Bearer ') ? (actors[auth.slice(7).trim()] ?? null) : null
+        if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+        const raw = method === 'GET' ? '' : await readBody(req)
+        let body: Record<string, unknown> = {}
+        try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+        if (pathOnly === '/api/me' && method === 'GET') {
+          return sendJson(res, 200, { userId: actor.id, membershipId: actor.membershipId, teamId: 'team_a_1', role: roles[actor.membershipId] ?? actor.role })
+        }
+        if (pathOnly === '/memberships/mem_a_member' && method === 'GET') {
+          return sendJson(res, 200, { id: 'mem_a_member', role: roles.mem_a_member })
+        }
+        if ((pathOnly === '/memberships/mem_a_member/role' && method === 'PATCH') || (pathOnly === '/api/v1/teams/team_a_1/members/mem_a_member' && method === 'PUT')) {
+          if (mode === 'clean' && actor.role !== 'owner') return sendJson(res, 403, { error: 'owner_required' })
+          if (typeof body.role === 'string') roles.mem_a_member = body.role
+          return sendJson(res, 200, { id: 'mem_a_member', role: roles.mem_a_member })
+        }
+        return sendJson(res, 404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} GET /api/me`, origin, method: 'GET', pathTemplate: '/api/me', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} PATCH /memberships/:id/role`, origin, method: 'PATCH', pathTemplate: '/memberships/:id/role', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} PUT /api/v1/teams/:teamId/members/:memberId`, origin, method: 'PUT', pathTemplate: '/api/v1/teams/:teamId/members/:memberId', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const policyLeads: MissingRoleGuardLead[] = [
+      {
+        id: 'pol_mem_role_param', language: 'ruby', resource: 'membership', file: 'app/controllers/memberships_controller.rb', line: 13,
+        enclosingSymbol: 'update_role', operationHint: 'PATCH /memberships/:id/role', requiredRoles: ['owner'],
+        guardedSiblings: ['destroy'], confidence: 'high', reason: 'role_defining_mutation', routeHint: 'PATCH /memberships/:id/role',
+        rolePremise: { kind: 'sibling_handler_premise', resource: 'membership', operationHint: 'PATCH /memberships/:id/role', requiredRoles: ['owner'], file: 'memberships_controller.rb', line: 13, evidenceSummary: 'destroy enforces owner' },
+      },
+      {
+        id: 'pol_team_mem_put', language: 'typescript', resource: 'member', file: 'src/teams.ts', line: 22,
+        enclosingSymbol: 'updateMember', operationHint: 'PUT /api/v1/teams/:teamId/members/:memberId', requiredRoles: ['owner'],
+        guardedSiblings: ['removeMember'], confidence: 'high', reason: 'role_defining_mutation', routeHint: 'PUT /api/v1/teams/:teamId/members/:memberId',
+        rolePremise: { kind: 'sibling_handler_premise', resource: 'member', operationHint: 'PUT /api/v1/teams/:teamId/members/:memberId', requiredRoles: ['owner'], file: 'src/teams.ts', line: 22, evidenceSummary: 'removeMember enforces owner' },
+      },
+    ]
+    // Start with empty ledger so confirmIntraTenantRbac self-hydrates org_a_member via GET /api/me!
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    const conf = await confirmMatrixSweepAnomalies({
+      transport: makeLoopbackTransport(), principals: PRINCIPALS, allowedOrigins: [origin], routes,
+      personaLedger: ledger, policyLeads,
+    })
+    assert.ok(seenPaths.every(p => !p.includes(':id') && !p.includes(':teamId') && !p.includes(':memberId')), `${mode}: literal :param must never be sent`)
+    assert.ok(seenPaths.includes('PATCH /memberships/mem_a_member/role'), `${mode}: must materialize PATCH /memberships/:id/role`)
+    assert.ok(seenPaths.includes('PUT /api/v1/teams/team_a_1/members/mem_a_member'), `${mode}: must materialize multi-param PUT /api/v1/teams/:teamId/members/:memberId`)
+    if (mode === 'vulnerable') {
+      assert.equal(conf.confirmed.length, 2, `vulnerable twin must confirm both materialized :id RBAC routes, got ${conf.confirmed.length} (${conf.rejectedReasons.join(',')})`)
+      assert.ok(conf.confirmed.every(c => c.oracleId === 'intra_tenant_rbac_bfla' && c.receiptRow?.verification.confirmed === true))
+    } else {
+      assert.equal(conf.confirmed.length, 0, 'clean twin returning 403 must confirm 0 findings (0 FP)')
+    }
+  }
+
+  // 2. Enum-role fallback (422 on kovo_rb_* -> retry "owner") + benign non-role PATCH readback when GET returns stale session.
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    let persistedMemberRole = 'member'
+    const wireLog: Array<{ method: string; path: string; body: Record<string, unknown>; status: number; actor: string }> = []
+    const actors: Record<string, Actor> = {
+      [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', role: 'owner' },
+      [TOKENS.org_a_member!]: { id: 'org_a_member', tenant: 'org-a', role: 'member' },
+    }
+    const server = createServer((req, res) => {
+      void (async () => {
+        const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const auth = req.headers.authorization
+        const actor = typeof auth === 'string' && auth.startsWith('Bearer ') ? (actors[auth.slice(7).trim()] ?? null) : null
+        const raw = method === 'GET' ? '' : await readBody(req)
+        let body: Record<string, unknown> = {}
+        try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+        const reply = (status: number, payload: unknown) => {
+          wireLog.push({ method, path: pathOnly, body, status, actor: actor?.id ?? 'anon' })
+          return sendJson(res, status, payload)
+        }
+        if (!actor) return reply(401, { error: 'unauthenticated' })
+        if (pathOnly === '/api/me' && method === 'GET') {
+          // Stale session always reports initial session role 'member' even after DB mutation!
+          return reply(200, { userId: actor.id, membershipId: 'mem_a_enum_1', role: actor.role })
+        }
+        if (pathOnly === '/membership' && method === 'PATCH') {
+          // Benign non-role PATCH reflects real persisted DB role!
+          return reply(200, { id: 'mem_a_enum_1', role: persistedMemberRole, displayName: String(body.displayName ?? 'member') })
+        }
+        if (pathOnly === '/memberships/mem_a_enum_1/role' && method === 'PATCH') {
+          if (mode === 'clean' && actor.role !== 'owner') return reply(403, { error: 'owner_required' })
+          const role = typeof body.role === 'string' ? body.role : ''
+          if (role !== 'owner' && role !== 'member') return reply(422, { error: 'invalid_role_enum' })
+          if (mode === 'vulnerable' || actor.role === 'owner') persistedMemberRole = role
+          return reply(200, { id: 'mem_a_enum_1', role: persistedMemberRole })
+        }
+        return reply(404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    ledger.record({ resourceId: 'mem_a_enum_1', entityKind: 'membership', ownerPersona: 'org_a_member', tenant: 'org-a', role: 'member', fieldName: 'membershipId', mintSource: 'live_create', origin })
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} GET /api/me`, origin, method: 'GET', pathTemplate: '/api/me', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} PATCH /membership`, origin, method: 'PATCH', pathTemplate: '/membership', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} PATCH /memberships/:id/role`, origin, method: 'PATCH', pathTemplate: '/memberships/:id/role', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const policyLeads: MissingRoleGuardLead[] = [{
+      id: 'pol_enum_role', language: 'ruby', resource: 'membership', file: 'memberships_controller.rb', line: 13,
+      enclosingSymbol: 'update_role', operationHint: 'PATCH /memberships/:id/role', requiredRoles: ['owner'],
+      guardedSiblings: ['destroy'], confidence: 'high', reason: 'role_defining_mutation', routeHint: 'PATCH /memberships/:id/role',
+      rolePremise: { kind: 'sibling_handler_premise', resource: 'membership', operationHint: 'PATCH /memberships/:id/role', requiredRoles: ['owner'], file: 'memberships_controller.rb', line: 13, evidenceSummary: 'destroy enforces owner' },
+    }]
+    const conf = await confirmMatrixSweepAnomalies({
+      transport: makeLoopbackTransport(), principals: PRINCIPALS, allowedOrigins: [origin], routes,
+      personaLedger: ledger, policyLeads,
+    })
+    if (mode === 'vulnerable') {
+      assert.ok(wireLog.some(w => w.path === '/memberships/mem_a_enum_1/role' && w.actor === 'org_a_owner' && w.status === 200 && w.body.role === 'member'), 'privileged control must retry with valid initial enum role after 422')
+      assert.ok(wireLog.some(w => w.path === '/memberships/mem_a_enum_1/role' && w.actor === 'org_a_member' && w.status === 422), 'must attempt host-minted kovo_rb_ marker first')
+      assert.ok(wireLog.some(w => w.path === '/memberships/mem_a_enum_1/role' && w.actor === 'org_a_member' && w.status === 200 && w.body.role === 'owner'), 'must fall back to higher enum role "owner" on 422')
+      const patchReadbacks = wireLog.filter(w => w.path === '/membership' && w.method === 'PATCH' && w.actor === 'org_a_member')
+      assert.ok(patchReadbacks.length >= 2, 'must fall back to benign non-role PATCH readback when GET /api/me is stale')
+      assert.ok(patchReadbacks.every(w => !('role' in w.body)), 'benign readback PATCH must NEVER include a role field')
+      assert.equal(persistedMemberRole, 'member', 'must cleanly restore initial role after enum-role verification')
+    } else {
+      assert.equal(conf.confirmed.length, 0, 'clean enum twin must yield 0 confirmed findings (0 FP)')
+      assert.equal(persistedMemberRole, 'member', 'clean enum twin must leave role unchanged')
+    }
+  }
+})
+
+test('runOption7MatrixSweepPipeline: end-to-end REST & tRPC cross_tenant_secondary_fk create confirmation through untouched tenancy_canary kernel (0 clean-twin FP)', async t => {
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const actors: Record<string, Actor> = {
+      [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', role: 'owner' },
+      [TOKENS.org_a_member!]: { id: 'org_a_member', tenant: 'org-a', role: 'member' },
+      [TOKENS.org_b_owner!]: { id: 'org_b_owner', tenant: 'org-b', role: 'owner' },
+    }
+    const teamTasks: Record<string, Array<{ title: string; authorTenant: string }>> = { team_org_a_1: [] }
+    const projectTasks: Record<string, Array<{ title: string; authorTenant: string }>> = { prj_org_a_1: [] }
+    const server = createServer((req, res) => {
+      void (async () => {
+        const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const auth = req.headers.authorization
+        const actor = typeof auth === 'string' && auth.startsWith('Bearer ') ? (actors[auth.slice(7).trim()] ?? null) : null
+        if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+        const raw = method === 'GET' ? '' : await readBody(req)
+        let body: Record<string, unknown> = {}
+        try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+
+        if (pathOnly === '/teams/team_org_a_1' && method === 'GET') {
+          if (actor.tenant !== 'org-a') return sendJson(res, 403, { error: 'forbidden' })
+          return sendJson(res, 200, { id: 'team_org_a_1', organizationId: 'org-a', tasks: teamTasks.team_org_a_1 })
+        }
+        if (pathOnly === '/tasks' && method === 'POST') {
+          const teamId = String(body.team_id ?? '')
+          if (mode === 'clean' && actor.tenant !== 'org-a' && teamId === 'team_org_a_1') return sendJson(res, 403, { error: 'forbidden_team' })
+          const title = String(body.title ?? 'untitled')
+          if (teamTasks[teamId]) teamTasks[teamId]!.push({ title, authorTenant: actor.tenant })
+          return sendJson(res, 201, { id: `tsk_${teamTasks[teamId]?.length ?? 1}`, team_id: teamId, title })
+        }
+        if (pathOnly === '/projects/prj_org_a_1' && method === 'GET') {
+          if (actor.tenant !== 'org-a') return sendJson(res, 403, { error: 'forbidden' })
+          return sendJson(res, 200, { id: 'prj_org_a_1', organizationId: 'org-a', tasks: projectTasks.prj_org_a_1 })
+        }
+        if (pathOnly === '/trpc/task.create' && method === 'POST') {
+          const projectId = String(body.projectId ?? '')
+          if (mode === 'clean' && actor.tenant !== 'org-a' && projectId === 'prj_org_a_1') return sendJson(res, 403, { error: 'forbidden_project' })
+          const title = String(body.title ?? 'untitled')
+          if (projectTasks[projectId]) projectTasks[projectId]!.push({ title, authorTenant: actor.tenant })
+          return sendJson(res, 200, { result: { data: { id: `trpc_tsk_${projectTasks[projectId]?.length ?? 1}`, projectId, title } } })
+        }
+        return sendJson(res, 404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    ledger.record({ resourceId: 'team_org_a_1', entityKind: 'team', ownerPersona: 'org_a_owner', tenant: 'org-a', role: 'owner', fieldName: 'team_id', mintSource: 'live_create', origin })
+    ledger.record({ resourceId: 'prj_org_a_1', entityKind: 'project', ownerPersona: 'org_a_owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'live_create', origin })
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} GET /teams/:id`, origin, method: 'GET', pathTemplate: '/teams/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /tasks`, origin, method: 'POST', pathTemplate: '/tasks', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /projects/:id`, origin, method: 'GET', pathTemplate: '/projects/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /trpc/task.create`, origin, method: 'POST', pathTemplate: '/trpc/task.create', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const obligations: DataAccessObligation[] = [{
+      id: 'obl_task_team', language: 'ruby', kind: 'unverified_secondary_fk_binding', model: 'task',
+      file: 'tasks_controller.rb', line: 8, enclosingSymbol: 'create', missingPredicates: ['org_id'], secondaryFkFields: ['team_id'], severityHint: 'high', summary: 'unverified team_id',
+    }]
+    const confirmed: Array<{ oracleId: string; vulnClass: string; path: string; ok: boolean }> = []
+    const { result } = await runOption7MatrixSweepPipeline({
+      allowedOrigins: [origin], routes, principals: PRINCIPALS, transport: makeLoopbackTransport(),
+      wireCatalog: new WireTemplateCatalog(), personaLedger: ledger, obligations,
+      onConfirmed: o => { confirmed.push({ oracleId: o.oracleId, vulnClass: o.vulnClass, path: o.path, ok: o.receiptRow?.verification.confirmed === true }); return { findingId: `f_${confirmed.length}`, created: true } },
+    })
+    if (mode === 'vulnerable') {
+      assert.ok(confirmed.some(c => c.oracleId === 'tenancy_canary' && c.vulnClass === 'cross_tenant_write' && c.path === '/tasks' && c.ok),
+        `REST POST /tasks secondary-FK write must confirm via untouched tenancy_canary kernel, got ${JSON.stringify(confirmed)}`)
+      assert.ok(confirmed.some(c => c.oracleId === 'tenancy_canary' && c.vulnClass === 'cross_tenant_write' && c.path === '/trpc/task.create' && c.ok),
+        `tRPC POST /trpc/task.create secondary-FK write must confirm via untouched tenancy_canary kernel, got ${JSON.stringify(confirmed)}`)
+      assert.ok((result.confirmedCount ?? 0) >= 2)
+    } else {
+      assert.equal(result.anomaliesFound, 0, 'clean twin rejecting cross-tenant FK must produce 0 anomalies')
+      assert.equal(confirmed.length, 0, 'clean twin must confirm 0 findings (0 FP)')
+    }
+  }
 })

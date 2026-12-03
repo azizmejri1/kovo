@@ -10,7 +10,9 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { extractPolicyModel, type PolicyModel } from '../src/server/discovery/audit/policy-model-extractor.ts'
+import { bindServerActionsToPolicyLeads, extractPolicyModel, type NextServerActionBinding, type PolicyModel } from '../src/server/discovery/audit/policy-model-extractor.ts'
+import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
+import { buildHostRolePremisesFromPolicy } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import type { InvestigatorAction, Option7TurnDriver } from '../src/server/v9/option7-coordinator.ts'
 import { promoteDeterministicHypotheses, runShardedAppAudit } from '../src/server/v9/whitebox-app-auditor.ts'
 import { POLICY_LEADS_ENV } from '../src/server/v9/whitebox-deterministic-promotion.ts'
@@ -666,4 +668,38 @@ test('Wave 5 TS NestJS: 20-line decorator stack above @Mutation retains @UseGuar
   assert.equal(vuln.missingGuardLeads.length, 1)
   assert.equal(vuln.missingGuardLeads[0]!.enclosingSymbol, 'deleteWorkspace')
   assert.equal(modelOf(buildTall('clean')).missingGuardLeads.length, 0)
+})
+
+test('binds Phase-0 Next.js Server Actions onto use-server policyLeads & hostRolePremises (canonical POST <pageRoute>#next-action:<id>; 0 clean-twin leads)', { skip: !existsSync(KIT) }, () => {
+  const deleteId = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'
+  const changeId = 'f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5'
+  const actions: readonly NextServerActionBinding[] = [
+    { origin: 'http://127.0.0.1:4100', actionId: deleteId, exportName: 'deleteOrg', pageRoute: '/settings' },
+    { origin: 'http://127.0.0.1:4100', actionId: changeId, exportName: 'changeMemberRole', pageRoute: '/settings' },
+  ]
+  const vuln = extractPolicyModel({ repoRoot: join(KIT, 'edgekit', 'vulnerable'), env: {}, runtimeServerActions: actions })
+  const clean = extractPolicyModel({ repoRoot: join(KIT, 'edgekit', 'clean'), env: {}, runtimeServerActions: actions })
+
+  assert.equal(clean.missingGuardLeads.length, 0, 'clean twin must still have zero leads when server actions are bound')
+  assert.equal(vuln.missingGuardLeads.length, 1)
+  const lead = vuln.missingGuardLeads[0]!
+  const expectedOpKey = `POST /settings#next-action:${deleteId}`
+  assert.equal(lead.enclosingSymbol, 'deleteOrg')
+  assert.equal(lead.routeHint, expectedOpKey)
+  assert.equal(lead.operationHint, expectedOpKey)
+  assert.equal(lead.nextActionId, deleteId)
+  assert.equal(lead.rolePremise.operationHint, expectedOpKey)
+
+  const decoded = decodeProtocolRequest({ method: 'POST', path: '/settings', headers: { 'Next-Action': deleteId, Accept: 'text/x-component' }, body: '[]' })
+  const hostPremises = buildHostRolePremisesFromPolicy(vuln.rolePremises)
+  assert.ok(hostPremises.some(p => p.operationKey === decoded.operationKey && p.requiredRole === 'owner'),
+    `hostRolePremises must carry canonical ${decoded.operationKey}, got ${JSON.stringify(hostPremises.map(p => p.operationKey))}`)
+  assert.ok(hostPremises.some(p => p.operationKey === `POST /settings#next-action:${changeId}`),
+    'guarded server action sibling must also bind its canonical Next-Action operationKey')
+
+  // Post-extraction binding helper produces identical canonical bindings.
+  const unbound = extractPolicyModel({ repoRoot: join(KIT, 'edgekit', 'vulnerable'), env: {} })
+  const rebound = bindServerActionsToPolicyLeads(unbound.missingGuardLeads, actions)
+  assert.equal(rebound[0]?.routeHint, expectedOpKey)
+  assert.equal(rebound[0]?.nextActionId, deleteId)
 })

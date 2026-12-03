@@ -5,6 +5,7 @@
  * `option7-tools.ts`. Zero kernel imports, zero dynamic `RegExp`, zero prose regexes.
  */
 import { classifyPersonaMetadata } from '../persona-privilege.ts'
+import { isCrossTenantOwnerPair, resolveSingleTenantOwner, type CrossTenantOwnerCandidate } from '../verify/script/agent-script-proof.ts'
 import { personaAllowsOrigin } from './broker-policy.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
 
@@ -38,6 +39,10 @@ function isReadOnlyPersona(p: GridPrincipal): boolean {
   return splitTokens(p.role).some(t => READONLY_TOKENS.has(t)) || splitTokens(p.id).some(t => READONLY_TOKENS.has(t))
 }
 
+function toOwnerCandidate(p: GridPrincipal): CrossTenantOwnerCandidate {
+  return { handle: p.id, role: p.role, tenant: p.tenantId, multiTenant: p.multiTenant, authState: p.authState }
+}
+
 function isEligibleNonElevatedNamedPersona(p: GridPrincipal): boolean {
   if (isAnonId(p.id)) return false
   if (p.privilegeTier === 'anon' || p.privilegeTier === 'high' || p.privilegeTier === 'service') return false
@@ -47,7 +52,21 @@ function isEligibleNonElevatedNamedPersona(p: GridPrincipal): boolean {
   return !cls.elevated && !cls.revokedStale && !cls.multiTenant
 }
 
-function selectNonElevatedNamedPersonas(
+function isEligibleCrossTenantOwnerPersona(p: GridPrincipal): boolean {
+  if (isAnonId(p.id) || p.privilegeTier === 'anon' || p.privilegeTier === 'service') return false
+  if (p.authState === 'revoked' || p.multiTenant) return false
+  if (Array.isArray(p.originAllowlist) && p.originAllowlist.length === 0) return false
+  return resolveSingleTenantOwner(toOwnerCandidate(p)).eligible
+}
+
+function isValidIdorPair(a: GridPrincipal, b: GridPrincipal): boolean {
+  const acctA = baseAccountOf(a.id), acctB = baseAccountOf(b.id)
+  if (!acctA || !acctB || acctA === acctB) return false
+  if (isEligibleNonElevatedNamedPersona(a) && isEligibleNonElevatedNamedPersona(b)) return true
+  return isCrossTenantOwnerPair(toOwnerCandidate(a), toOwnerCandidate(b))
+}
+
+function selectEligibleIdorPersonas(
   principals: readonly GridPrincipal[],
   allowedPrincipalIds?: readonly string[],
 ): GridPrincipal[] {
@@ -68,19 +87,23 @@ function selectNonElevatedNamedPersonas(
       seenIds.add(id)
     }
   }
-  const byAccount: GridPrincipal[] = []
+  const nonElevated: GridPrincipal[] = []
+  const crossOwners: GridPrincipal[] = []
   const seenAccounts = new Set<string>()
   for (const p of candidates) {
-    if (!isEligibleNonElevatedNamedPersona(p)) continue
+    const isNonElev = isEligibleNonElevatedNamedPersona(p)
+    const isCrossOwner = !isNonElev && isEligibleCrossTenantOwnerPersona(p)
+    if (!isNonElev && !isCrossOwner) continue
     const acct = baseAccountOf(p.id)
     if (!acct || seenAccounts.has(acct)) continue
     seenAccounts.add(acct)
-    byAccount.push(p)
+    if (isNonElev) nonElevated.push(p)
+    else crossOwners.push(p)
   }
-  // Prefer write-capable personas first as resource creator <A>, preserving grant order within each group.
-  const writeCapable = byAccount.filter(p => !isReadOnlyPersona(p))
-  const readOnly = byAccount.filter(p => isReadOnlyPersona(p))
-  return [...writeCapable, ...readOnly]
+  // Prefer write-capable non-elevated personas first, then read-only non-elevated, then single-tenant cross-tenant owners.
+  const writeCapable = nonElevated.filter(p => !isReadOnlyPersona(p))
+  const readOnly = nonElevated.filter(p => isReadOnlyPersona(p))
+  return [...writeCapable, ...readOnly, ...crossOwners]
 }
 
 function normalizeOrigin(raw: unknown): string {
@@ -108,22 +131,19 @@ export function renderCrossAccountIdorRecipe(
   principals: readonly GridPrincipal[],
   liveOrigins?: readonly string[],
 ): string | undefined {
-  const eligible = selectNonElevatedNamedPersonas(principals)
+  const eligible = selectEligibleIdorPersonas(principals)
   if (eligible.length < 2) return undefined
   const normOrigins = (liveOrigins ?? []).map(normalizeOrigin).filter(Boolean)
   let pair: readonly [GridPrincipal, GridPrincipal] | undefined
-  if (normOrigins.length > 0) {
-    for (let i = 0; i < eligible.length && !pair; i += 1) {
-      for (let j = i + 1; j < eligible.length; j += 1) {
-        const a = eligible[i]!, b = eligible[j]!
-        if (normOrigins.some(o => personaAllowsOrigin(a.originAllowlist, o) && personaAllowsOrigin(b.originAllowlist, o))) {
-          pair = [a, b]
-          break
-        }
+  for (let i = 0; i < eligible.length && !pair; i += 1) {
+    for (let j = i + 1; j < eligible.length; j += 1) {
+      const a = eligible[i]!, b = eligible[j]!
+      if (!isValidIdorPair(a, b)) continue
+      if (normOrigins.length === 0 || normOrigins.some(o => personaAllowsOrigin(a.originAllowlist, o) && personaAllowsOrigin(b.originAllowlist, o))) {
+        pair = [a, b]
+        break
       }
     }
-  } else {
-    pair = [eligible[0]!, eligible[1]!]
   }
   if (!pair) return undefined
   const [a, b] = pair
@@ -165,7 +185,7 @@ export function createBranchSecondPersonaTracker(input: {
   readonly principals: readonly GridPrincipal[]
   readonly allowedPrincipalIds?: readonly string[]
 }): BranchSecondPersonaTracker {
-  const eligible = selectNonElevatedNamedPersonas(input.principals, input.allowedPrincipalIds)
+  const eligible = selectEligibleIdorPersonas(input.principals, input.allowedPrincipalIds)
   const eligibleAccounts = new Set(eligible.map(p => baseAccountOf(p.id)))
   const sentAccounts = new Set<string>()
   const mutations2xx: ObservedMutation2xx[] = []
@@ -214,10 +234,11 @@ export function createBranchSecondPersonaTracker(input: {
         if (currentTurn !== undefined && currentTurn <= m.turn) continue
         const onOrigin = eligible.filter(p => personaAllowsOrigin(p.originAllowlist, m.origin))
         if (onOrigin.length < 2) continue
-        if (!onOrigin.some(p => baseAccountOf(p.id) === m.accountKey)) continue
+        const actor = onOrigin.find(p => baseAccountOf(p.id) === m.accountKey)
+        if (!actor) continue
         const unusedPeer = onOrigin.find(p => {
           const peerAcct = baseAccountOf(p.id)
-          return peerAcct !== m.accountKey && !sentAccounts.has(peerAcct)
+          return peerAcct !== m.accountKey && !sentAccounts.has(peerAcct) && isValidIdorPair(actor, p)
         })
         if (!unusedPeer) continue
         nudged = true
