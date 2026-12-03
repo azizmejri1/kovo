@@ -40,7 +40,7 @@ const CREATE_METHOD_RE = /^(?:POST|PUT)$/i
 const BASELINE_READ_METHOD_RE = /^(?:GET|HEAD)$/i
 const LOGIN_OR_CRED_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|authenticate|oauth\/token|scim\/tokens?|auth\/(?:token|session|refresh)|sessions?|api[_-]?keys?|personal[_-]?access[_-]?tokens?|keys?|tokens?|credentials?)(?:\/|$)/i
 const SHARE_OR_GRANT_PATH_RE = /(?:^|\/)(?:shares?|grants?|invites?|collaborators?|members?|permissions?|acl|access|visibility|publish)(?:\/|$)/i
-const SHARE_OR_GRANT_OP_RE = /(?:^|[^a-z])(?:shares?|grants?|invites?|collaborators?|permissions?|acl|visibility|publish)(?:[^a-z]|$)|(?:share|grant|invite|collaborator|permission|visibility|publish)[A-Z]/i
+const SHARE_OR_GRANT_OP_RE = /(?:^|[^A-Za-z])(?:[Ss]hares?|[Gg]rants?|[Ii]nvites?|[Cc]ollaborators?|[Pp]ermissions?|[Aa][Cc][Ll]|[Vv]isibility|[Pp]ublish)(?:[^A-Za-z]|$)|(?:^|[^A-Za-z])(?:share|grant|invite|collaborator|permission|visibility|publish)[A-Z]|(?:Share|Grant|Invite|Collaborator|Permission|Visibility|Publish)(?:[A-Z]|[^A-Za-z]|$)/
 const DENIED_STATUSES: ReadonlySet<number> = new Set([401, 403, 404])
 const SCOPE_OR_META_ID_KEY_RE = /^(?:tenant|tenant_?id|org|org_?id|organization|organization_?id|workspace|workspace_?id|role|roles|status|status_?code|state|ok|success|error|errors|message|detail|code|kind|type|method|version)$/i
 const CREDENTIAL_KEY_RE = /^(?:token|secret|key|apikey|api_?key|plaintext_?key|password|passwd|pwd|session|session_?id|session_?token|jwt|bearer|bearer_?token|cookie|credential|credentials|auth|auth_?token|access_?token|refresh_?token|id_?token|private_?key|signing_?key|client_?secret|secret_?key|csrf|xsrf|nonce|sig|signature|hmac|passcode|otp|pin)$|(?:Token|Secret|Key|Password|Passwd|SessionId|Credential|ClientSecret)$|_(?:token|secret|key|password|passwd|session_?id|credential)$/i
@@ -104,7 +104,7 @@ function stableCanonVal(v: unknown, depth = 0): string | null {
 export function protocolControlArgsMatch(c: HostTranscriptEntry, termEx: HostTranscriptEntry, cReq: DecodedRequest, tReq: DecodedRequest, allowSiblingIdTokens?: ReadonlySet<string>, isDynamicResourceIdSegment?: (seg: string) => boolean): { matched: boolean; isSibling: boolean } {
   if (tReq.transport === 'graphql') {
     const cSlots = inspectGraphqlRequestSlots(toEntryReqInput(c)), tSlots = inspectGraphqlRequestSlots(toEntryReqInput(termEx))
-    if (!cSlots || !tSlots || cSlots.length !== tSlots.length || cSlots.some((s, i) => s.canonicalSignature !== tSlots[i]!.canonicalSignature)) return { matched: false, isSibling: false }
+    if (!cSlots || !tSlots || cSlots.length !== tSlots.length || cSlots.some(s => s.truncated) || tSlots.some(s => s.truncated) || cSlots.some((s, i) => s.canonicalSignature !== tSlots[i]!.canonicalSignature)) return { matched: false, isSibling: false }
   }
   const cKeys = Object.keys(cReq.args).sort(), tKeys = Object.keys(tReq.args).sort()
   if (cKeys.length === 0 && tKeys.length === 0) return { matched: true, isSibling: false }

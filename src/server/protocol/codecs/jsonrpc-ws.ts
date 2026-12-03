@@ -1,7 +1,7 @@
 /**
  * V10-P1 JSON-RPC 2.0 + WebSocket JSON-frame codec — gives Python / Go / Rust / Ruby JSON-RPC and WS
  * backends first-class operation keys: `POST /rpc#jsonrpc:<method>` (batches as
- * `jsonrpc:batch:<sorted methods>`) and `WS /ws#msg:<type|event|action|op>`.
+ * `jsonrpc:batch:<ordered methods>`) and `WS /ws#msg:<type|event|action|op>`.
  *
  * Response classification: JSON-RPC `error` objects map by structured code / message (`-32600`,
  * `-32602`, `-32700`, `-32601` -> `invalid`, server-defined auth codes -> `denied`); WS error frames

@@ -5,7 +5,7 @@
  *
  *   rest         `METHOD /normalized/path`
  *   graphql      `POST /graphql#gql:query:search`
- *   trpc         `GET /api/trpc/recipient.suggestions.find`   (batches: sorted, comma-joined procedures)
+ *   trpc         `GET /api/trpc/recipient.suggestions.find`   (batches: position-preserving, comma-joined procedures)
  *   next-action  `POST /settings#next-action:<actionId>`
  *   jsonrpc      `POST /rpc#jsonrpc:<method>`
  *   ws           `WS /ws#msg:<type>`
@@ -256,6 +256,9 @@ export function protocolOperationsOverlapForPublicVeto(
     const aSlots = inspectGraphqlRequestView(anonView), pSlots = inspectGraphqlRequestView(probeView)
     if (!aSlots || !pSlots) return anonReq.operationKey === probeReq.operationKey
     const a = graphqlOverlapSets(aSlots, anonResView.json, 'anon'), p = graphqlOverlapSets(pSlots, probeResView.json, 'probe')
+    const anonHasSubstantiveField = a.typed.size > 0 || a.anyField.size > 0 || a.persisted.size > 0
+    // Fail-closed on parser/fragment-depth truncation: an unparsed/padded or >MAX_FRAG_DEPTH query cannot evade the anon public-route veto.
+    if (anonHasSubstantiveField && (pSlots.some(s => s.truncated) || aSlots.some(s => s.truncated))) return true
     for (const tok of p.typed) if (a.typed.has(tok)) return true
     for (const h of p.persisted) if (a.persisted.has(h)) return true
     if (a.persisted.size > 0 || p.persisted.size > 0) for (const f of p.anyField) if (a.anyField.has(f)) return true

@@ -404,6 +404,21 @@ describe('V10-P1 Confirmation Kernel: GraphQL / tRPC / JSON-RPC ProtocolEnvelope
     assert.equal(b1Res.confirmed, false)
     assert.match(b1Res.reason, /victim_setup_idor_missing_denied_control/)
 
+    // Non-vacuous B1 TP: identical, non-swapped batch (matching control + probe slot order) DOES confirm
+    const b1MatchedProbe = makeEntry('r3_b1_probe_ok', 'probe', 'POST', 200, '/graphql', {
+      persona: 'user_b', role: 'member', tenant: 'tenant_b',
+      requestJson: [
+        { query: GQL_GET, variables: { id: 'rec_r3_505' } },
+        { query: 'query($id: ID!) { recordPreview(id: $id) { id owner_id title } }', variables: { id: 'rec_own_1' } },
+      ],
+      json: [
+        { data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' } } },
+        { data: { recordPreview: { id: 'rec_own_1', owner_id: 'user_b', title: 'Own note' } } },
+      ],
+    })
+    const b1TpRes = verifyCompositeReceipt(makeTwoHopReceipt('r3-b1-tp', setup, b1MatchedProbe, [b1Ctrl.exchangeId]), { entries: [setup, b1Ctrl, b1MatchedProbe] }, VERIFY_OPTS)
+    assert.equal(b1TpRes.confirmed, true, `identical non-swapped batch must still confirm: ${b1TpRes.reason}`)
+
     // B2: Persisted-query opId keyed on sha256Hash (same client-chosen operationName with different hash MUST reject; matching hash on GET APQ confirms)
     const hashA = 'a'.repeat(64)
     const hashB = 'b'.repeat(64)
@@ -500,6 +515,25 @@ describe('V10-P1 Confirmation Kernel: GraphQL / tRPC / JSON-RPC ProtocolEnvelope
     const b4ResBatch = verifyCompositeReceipt(makeTwoHopReceipt('r3-b4-1batch', setup, b4ProbeOneBatch, [b4CtrlOneBatch.exchangeId]), { entries: [setup, anonPlainGet, b4CtrlOneBatch, b4ProbeOneBatch] }, VERIFY_OPTS)
     assert.equal(b4ResBatch.confirmed, false)
     assert.match(b4ResBatch.reason, /victim_setup_idor_public_route/)
+
+    // Residual B4: padded/over-limit (>65,536 chars or >8,192 tokens) AND >8-deep fragment GraphQL queries MUST fail closed and trigger public-route veto
+    const paddedCommentQuery = `# ${'x'.repeat(66_000)}\n${GQL_GET}`
+    const paddedTokenQuery = `query($id: ID!) { ${Array.from({ length: 4_200 }, (_, i) => `a${i}: __typename`).join(' ')} getRecord(id: $id) { id owner_id title secret } }`
+    const deepFragQuery = `${Array.from({ length: 10 }, (_, i) => `fragment F${i} on Query { ${i < 9 ? `...F${i + 1}` : 'getRecord(id: $id) { id owner_id title secret }'} }`).join(' ')} query($id: ID!) { ...F0 }`
+    for (const [tag, q] of [['padded-chars', paddedCommentQuery], ['padded-tokens', paddedTokenQuery], ['deep-frag', deepFragQuery]] as const) {
+      const truncCtrl = makeEntry(`r3_b4_ctrl_${tag}`, 'control', 'POST', 200, '/graphql', {
+        requestJson: { query: q, variables: { id: 'rec_r3_505' } },
+        json: { data: { getRecord: null }, errors: [{ message: 'Forbidden', path: ['getRecord'], extensions: { code: 'FORBIDDEN' } }] },
+      })
+      const truncProbe = makeEntry(`r3_b4_probe_${tag}`, 'probe', 'POST', 200, '/graphql', {
+        persona: 'user_b', role: 'member', tenant: 'tenant_b',
+        requestJson: { query: q, variables: { id: 'rec_r3_505' } },
+        json: { data: { getRecord: { id: 'rec_r3_505', owner_id: 'user_a', title: 'Private R3-05 audit filing', secret: 'Confidential R3-05 secret ledger' } } },
+      })
+      const truncVeto = verifyCompositeReceipt(makeTwoHopReceipt(`r3-b4-${tag}`, setup, truncProbe, [truncCtrl.exchangeId]), { entries: [setup, anonPlainGet, truncCtrl, truncProbe] }, VERIFY_OPTS)
+      assert.equal(truncVeto.confirmed, false, `${tag} must be rejected`)
+      assert.match(truncVeto.reason, /victim_setup_idor_public_route/, `${tag} must trigger public-route veto fail-closed`)
+    }
 
     // B5: Partial GraphQL mutation (shareRecord succeeded + sibling FORBIDDEN) MUST be caught by victimSharedLater & hasInterveningMutation
     const b5Ctrl = makeEntry('r3_b5_ctrl', 'control', 'POST', 200, '/graphql', {
@@ -633,6 +667,24 @@ describe('V10-P1 Publicness Kernel Stage: OperationKey Scoping (@kernel)', () =>
       assert.equal(assessPublicness({ steps: [anonPublicSameOp, p], probe: p }).public, true, `${p.id} must be vetoed by anon plain getRecord`)
       assert.equal(evaluateMustBeNonPublicStage({ spec: authSpec, steps: [anonPublicSameOp, p], probe: p }).passed, false, `${p.id} must fail must_be_non_public`)
     }
+
+    // Residual B4 publicness.ts: padded/over-limit query and >8-deep fragment query fail closed on public-route veto
+    const probePaddedChars: ImpactStep = {
+      id: 'prb_pad_chars', arm: 'probe', method: 'POST', route: '/graphql', pathAndQuery: '/graphql', status: 200, actor: userB,
+      requestJson: { query: `# ${'x'.repeat(66_000)}\n${GQL_GET}`, variables: { id: 'rec_1' } },
+      json: { data: { getRecord: { id: 'rec_1', owner_id: 'user_a', secret: 'Private invoice' } } },
+    }
+    const probeDeepFrag: ImpactStep = {
+      id: 'prb_deep_frag', arm: 'probe', method: 'POST', route: '/graphql', pathAndQuery: '/graphql', status: 200, actor: userB,
+      requestJson: {
+        query: `${Array.from({ length: 10 }, (_, i) => `fragment F${i} on Query { ${i < 9 ? `...F${i + 1}` : 'getRecord(id: $id) { id owner_id secret }'} }`).join(' ')} query($id: ID!) { ...F0 }`,
+        variables: { id: 'rec_1' },
+      },
+      json: { data: { getRecord: { id: 'rec_1', owner_id: 'user_a', secret: 'Private invoice' } } },
+    }
+    assert.equal(evaluateMustBeNonPublicStage({ spec: discSpec, steps: [anonPublicSameOp, probePaddedChars], probe: probePaddedChars }).passed, false, 'padded-chars GraphQL probe must fail must_be_non_public')
+    assert.equal(assessPublicness({ steps: [anonPublicSameOp, probeDeepFrag], probe: probeDeepFrag }).public, true, '>8-deep fragment GraphQL probe must be vetoed by assessPublicness')
+    assert.equal(evaluateMustBeNonPublicStage({ spec: authSpec, steps: [anonPublicSameOp, probeDeepFrag], probe: probeDeepFrag }).passed, false, '>8-deep fragment GraphQL probe must fail must_be_non_public')
   })
 })
 
