@@ -69,8 +69,8 @@ export { buildRedactedBodySkeleton, extractSafeProtocolHeaders, getRunWireCatalo
 export type { RedactedBodySkeleton, WireBodyKind, WireExemplar, WireExemplarCaptureInput, WireProtocolHeaders } from './wire-template-catalog.ts'
 export { buildMatrixSweepPlan, executeMatrixSweep, formatMatrixSweepSummary, isV10MatrixSweepEnabled, KOVO_V10_MATRIX_SWEEP_ENV } from './matrix-sweep.ts'
 export type { ExecuteMatrixSweepDeps, MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepHttpResponse, MatrixSweepInput, MatrixSweepOracleId, MatrixSweepPersona, MatrixSweepPlan, MatrixSweepRequest, MatrixSweepResult, MatrixSweepSkip, MatrixSweepSlot, MatrixSweepSlotKind, MatrixSweepTelemetry, MatrixSweepTransport } from './matrix-sweep.ts'
-export { confirmMatrixSweepAnomalies, extractRouteHintsFromObligationFile, resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
-export type { MatrixSweepConfirmDeps, MatrixSweepConfirmResult } from './matrix-sweep-confirm.ts'
+export { confirmMatrixSweepAnomalies, enrichMatrixSweepRoutes, extractRouteHintsFromObligationFile, resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
+export type { EnrichMatrixSweepRoutesInput, MatrixSweepConfirmDeps, MatrixSweepConfirmResult } from './matrix-sweep-confirm.ts'
 export { planWhiteBoxHypothesesDetailed }
 export type { WhiteBoxPlanInput, WhiteBoxPlanStats }
 export { isV10LeadMarketEnabled, KOVO_V10_LEAD_MARKET_ENV, SpendController } from './spend-controller.ts'
@@ -122,6 +122,11 @@ export interface V9Option7ExecutionSeam {
   readonly v9OracleHandlers?: Option7OracleHandlers | null
   readonly hasReasoningPool?: boolean
   readonly leadMarketEnabled?: boolean
+  readonly matrixSweepEnabled?: Option7EngineDeps['matrixSweepEnabled']
+  readonly onMatrixConfirmed?: Option7EngineDeps['onMatrixConfirmed']
+  readonly policyLeads?: Option7EngineDeps['policyLeads']
+  readonly sdlOperations?: Option7EngineDeps['sdlOperations']
+  readonly onEvent?: Option7EngineDeps['onEvent']
   /**
    * Late-binding sink for the white-box pipeline's (Trivy + catalog) SCA × config results. The corroborated verifier is
    * built before the pre-pass runs, so the engine injects `runWhiteBoxPipeline` results through this hook.
@@ -664,6 +669,11 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
       ...(seam.v9OracleHandlers ? { oracleHandlers: seam.v9OracleHandlers } : {}),
       ...(seam.hasReasoningPool !== undefined ? { hasReasoningPool: seam.hasReasoningPool } : {}),
       ...(seam.leadMarketEnabled !== undefined ? { leadMarketEnabled: seam.leadMarketEnabled } : {}),
+      ...(seam.matrixSweepEnabled !== undefined ? { matrixSweepEnabled: seam.matrixSweepEnabled } : {}),
+      ...(seam.onMatrixConfirmed ? { onMatrixConfirmed: seam.onMatrixConfirmed } : {}),
+      ...(seam.policyLeads?.length ? { policyLeads: seam.policyLeads } : {}),
+      ...(seam.sdlOperations?.length ? { sdlOperations: seam.sdlOperations } : {}),
+      onEvent: seam.onEvent ?? ((kind, message, detail) => { try { seam.storage.event(runRef.id, kind, message, detail) } catch { /* ignore */ } }),
       ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
       ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
       ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),

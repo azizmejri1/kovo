@@ -23,24 +23,21 @@ import type { NamedSecret } from '../redact.ts'
 import { cloneWorkerPersona } from '../session-isolation.ts'
 import type { Run, Store } from '../store.ts'
 import { persistMatrixTenancyFinding } from '../verify/inline/matrix-tenancy-corroborator.ts'
-import { analyzeRepoAuthXRay } from '../v9/auth-xray.ts'
 import { stripNamedSecrets } from '../v9/corroborated-verify-helpers.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker } from '../v9/host-timeout-breaker.ts'
 import {
-  buildV9LiveSeam, confirmMatrixSweepAnomalies, executeMatrixSweep, extractRouteHintsFromObligationFile,
+  buildV9LiveSeam, confirmMatrixSweepAnomalies, enrichMatrixSweepRoutes, executeMatrixSweep,
   formatMatrixSweepSummary, isV10MatrixSweepEnabled, maybeRunV9Option7Engine,
   type MatrixSweepConfirmResult, type MatrixSweepResult, type MatrixSweepTransport, type V9CoverageRecorder, type V9LiveSeamHost,
 } from '../v9/index.ts'
 import { seedAuthenticatedBaselines } from '../v9/matrix-sweep-confirm.ts'
 import { bootstrapV9Routes, buildV9Grant, computeV9DeadlineMs, resolveV9RepoDir, toBrokerRequest } from '../v9/live-adapters.ts'
 import { createV9CoverageLedger, markV9InvestigationPhase, recordV9OriginCoverage, seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9PersonaOriginScope, type V9PriorQuarantine } from '../v9/live-seam-helpers.ts'
-import { buildWorkspaceAuditMatrix } from '../v9/multirepo-layout.ts'
 import { hydratePersonaLedgerFromStorage, PersonaObjectLedger } from '../v9/persona-object-ledger.ts'
 import { loadRuntimeServerActionsFromStorage, type RuntimeServerAction } from '../v9/probing-helpers.ts'
-import type { GridPersonaPrincipal, GridPrincipal, GridRoute } from '../v9/proxy-grid.ts'
+import type { GridPersonaPrincipal, GridPrincipal } from '../v9/proxy-grid.ts'
 import { adoptV9RunWorldState, releaseV9RunWorldState } from '../v9/run-world-state.ts'
 import { diffOrmQueryScoping } from '../v9/sibling-guard-diff.ts'
-import { buildStaticRouteMatrix } from '../v9/static-route-matrix.ts'
 import { policyLeadsEnabled } from '../v9/whitebox-deterministic-promotion.ts'
 import type { WireTemplateCatalog } from '../v9/wire-template-catalog.ts'
 import { parseEnvPhaseBConcurrencyOverride } from './assignments/exec-dispatch.ts'
@@ -137,22 +134,6 @@ function bootstrapNoLlmPersonas(host: V9LiveSeamHost, run: Run, assignmentId: st
   return { personas, principals, secrets: mergeRunSecretsWithCustody([], personaSecrets(personas), custody), disposeClones: () => { for (const c of clones) c.dispose() } }
 }
 
-function enrichNoLlmStaticRoutes(baseRoutes: GridRoute[], repoDir: string | null, primaryOrigin: string | undefined, obligations: readonly DataAccessObligation[], sdlOperations: readonly GraphqlSdlOperation[]): GridRoute[] {
-  if (!primaryOrigin) return baseRoutes
-  const seen = new Set(baseRoutes.map(r => r.routeKey)), out = [...baseRoutes]
-  const add = (method: string, pathTemplate: string) => {
-    const m = method.toUpperCase(), key = `${primaryOrigin} ${m} ${pathTemplate}`
-    if (!seen.has(key)) { seen.add(key); out.push({ routeKey: key, origin: primaryOrigin, method: m, pathTemplate, authSchemes: [], isMutation: NOLLM_MUTATION_METHODS.has(m), isAuthInfra: false, authoritative: true }) }
-  }
-  if (repoDir) {
-    try { for (const r of analyzeRepoAuthXRay(repoDir).routes) if (r.path.startsWith('/')) add(r.method, r.path) } catch { /* advisory */ }
-    try { for (const app of buildWorkspaceAuditMatrix(repoDir).apps) for (const r of buildStaticRouteMatrix(app.unit).routes) { if (r.path.startsWith('trpc:')) add(r.method, `/trpc/${r.path.slice(5)}`); else if (r.path.startsWith('/')) add(r.method, r.path) } } catch { /* advisory */ }
-    for (const obl of obligations) for (const h of extractRouteHintsFromObligationFile(repoDir, obl.file)) add(h.method, h.path)
-  }
-  if (sdlOperations.length > 0) add('POST', '/graphql')
-  return out
-}
-
 function closeMatrixNoLlmRun(host: V9LiveSeamHost, run: Run, assignmentId: string, wireCatalog: WireTemplateCatalog, breaker: HostTimeoutBreaker, secrets: readonly NamedSecret[], disposeClones: () => void, releaseLiveClaim: (() => void) | null, confirmedPersisted: number, probesSent: number): void {
   releaseV9RunWorldState(run.id, wireCatalog)
   try { disposeClones() } catch { /* ignore */ }
@@ -199,10 +180,10 @@ export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env
       try { const ob = collectDataAccessObligations(repoDir, { adapters: NOLLM_ORM_ADAPTERS, scopingDiff: diffOrmQueryScoping, env, signal: host.signal }); obligations = ob.obligations; sdlOperations = ob.sdlOperations } catch { /* advisory */ }
       if (policyLeadsEnabled(env)) try { policyLeads = extractPolicyModel({ repoRoot: repoDir }).missingGuardLeads } catch { /* advisory */ }
     }
-    const routes = enrichNoLlmStaticRoutes(bootstrapV9Routes(host.storage, run), repoDir, primaryOrigin, obligations, sdlOperations)
+    const routes = enrichMatrixSweepRoutes({ baseRoutes: bootstrapV9Routes(host.storage, run), primaryOrigin, repoDir, obligations, policyLeads, sdlOperations })
     if (primaryOrigin && approvedOrigins.length > 0 && !host.signal.aborted) {
-      await seedAuthenticatedBaselines({ transport: brokerTransport, routes, principals, allowedOrigins: approvedOrigins, wireCatalog, personaLedger, hostBreaker: breaker, signal: host.signal, shouldStop })
-      sweep = await executeMatrixSweep({ enabled: true, allowedOrigins: approvedOrigins, routes, principals, transport: brokerTransport, wireCatalog, personaLedger, obligations, policyLeads, hostBreaker: breaker, signal: host.signal, shouldStop, env })
+      await seedAuthenticatedBaselines({ transport: brokerTransport, routes, principals, allowedOrigins: approvedOrigins, wireCatalog, personaLedger, sdlOperations, hostBreaker: breaker, signal: host.signal, shouldStop })
+      sweep = await executeMatrixSweep({ enabled: true, allowedOrigins: approvedOrigins, routes, principals, transport: brokerTransport, wireCatalog, personaLedger, obligations, policyLeads, sdlOperations, hostBreaker: breaker, signal: host.signal, shouldStop, env })
       confirm = await confirmMatrixSweepAnomalies({
         anomalies: sweep.anomalies ?? [], leadsProduced: sweep.leadsProduced, transport: brokerTransport, principals, allowedOrigins: approvedOrigins, routes, wireCatalog, personaLedger, obligations, policyLeads, sdlOperations, runtimeServerActions, repoDir, hostBreaker: breaker, signal: host.signal, shouldStop,
         onConfirmed: outcome => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) confirmedPersisted += 1; return p },
