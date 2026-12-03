@@ -8,9 +8,6 @@
  * and fail-closed through `createKernel().evaluateTenancyCanary` / `createKernel().evaluateIntraTenantRbac`.
  */
 import { randomBytes } from 'node:crypto'
-import type { z } from 'zod'
-import { personaHandle, type HttpMethod } from '../../../domain.ts'
-import { httpChainReplaySpecSchema } from '../../../replay-spec.ts'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import {
   createKernel, type HostCanaryMintRecord, type IntraTenantRbacExchange, type IntraTenantRbacInput, type IntraTenantRolePremise,
@@ -20,7 +17,13 @@ import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest } from '../../protocol/operation-ir.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
+import {
+  buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
+  findMarkerField, isBenignFieldOnlyPatchExchange, isCleanEmptyQueryGet, isValidBaselineId,
+  registerBaselineIdsFromExchange, responseHasRoleField,
+} from './live-tenancy-baseline-helpers.ts'
 
+export { buildMinimalTenancyReplaySpec, registerBaselineIdsFromExchange }
 export type { HostCanaryMintRecord, IntraTenantRolePremise }
 export type LiveTenancyOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'
 export type LiveTenancyVerifyMode = TenancyCanaryMode
@@ -282,9 +285,16 @@ export function selectSecondaryTenancyOracle(
   const probeIdent = dir.get(norm(probeRaw.persona))
   if (!probeIdent || !probeIdent.tenant) return null
 
+  const probeIsRead = decodeProtocolRequest({ origin: probeRaw.origin, method: probeRaw.method, path: probeRaw.pathAndQuery, ...(probeRaw.requestHeaders ? { headers: probeRaw.requestHeaders } : {}), ...(probeRaw.requestJson !== undefined ? { body: probeRaw.requestJson } : probeRaw.requestBody !== undefined ? { body: probeRaw.requestBody } : {}) }).isReadOperation
   const hasCrossTenantCanary = (
-    hostMintLedger.some(m => m.purpose === 'victim_seed' && TENANCY_CANARY_RE.test(m.canary) && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== probeIdent.tenant)
+    hostMintLedger.some(m => (m.purpose === 'victim_seed' && TENANCY_CANARY_RE.test(m.canary) || (probeIsRead && m.purpose === 'victim_baseline_id' && isValidBaselineId(m.canary))) && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== probeIdent.tenant)
     || [...dir.values()].some(p => p.tenant && p.tenant !== probeIdent.tenant && p.canaryMarkers.some(c => TENANCY_CANARY_RE.test(c)))
+    || (probeIsRead && recordedExchanges.some(ex => {
+      const id = dir.get(norm(ex.persona))
+      return id !== undefined && id.tenant !== null && id.tenant !== probeIdent.tenant && ex.status >= 200 && ex.status < 300
+        && isCleanEmptyQueryGet({ method: ex.method, path: ex.pathAndQuery, ...(ex.requestHeaders ? { requestHeaders: ex.requestHeaders } : {}), ...(ex.requestBody !== undefined ? { requestBody: ex.requestBody } : {}) })
+        && extractBaselineObjectIds(ex.responseJson).some(bid => pathOnly(probeRaw.pathAndQuery).split('/').includes(bid))
+    }))
   )
   const hasOtherTenantEx = recordedExchanges.some(ex => {
     const id = dir.get(norm(ex.persona))
@@ -360,8 +370,11 @@ function buildHostMintLedger(
         }
       }
     }
-    if (rec.purpose === 'victim_seed' && !rec.mintedInExchangeId && isNamedTenant(rec.ownerTenant)) {
-      const seedEx = findVictimSeedExchange(allExchanges, rec.ownerPersona, rec.ownerTenant, rec.canary, probeSeq, ownerExchangeId)
+    if ((rec.purpose === 'victim_seed' || rec.purpose === 'victim_baseline_id') && !rec.mintedInExchangeId && isNamedTenant(rec.ownerTenant)) {
+      const seedEx = rec.purpose === 'victim_baseline_id'
+        ? allExchanges.find(ex => (rec.ownerPersona ? norm(ex.actorPersona) === norm(rec.ownerPersona) : norm(ex.actorTenant) === norm(rec.ownerTenant))
+            && (ex.seq ?? 0) < probeSeq && ex.status >= 200 && ex.status < 300 && isCleanEmptyQueryGet(ex) && extractBaselineObjectIds(ex.responseJson).includes(rec.canary))
+        : findVictimSeedExchange(allExchanges, rec.ownerPersona, rec.ownerTenant, rec.canary, probeSeq, ownerExchangeId)
       if (seedEx) {
         rec = {
           ...rec, ...(seedEx.actorPersona ? { ownerPersona: seedEx.actorPersona } : {}),
@@ -373,10 +386,23 @@ function buildHostMintLedger(
   }
 
   for (const raw of explicit) {
-    if (!TENANCY_CANARY_RE.test(raw.canary)) continue
+    if (raw.purpose === 'victim_baseline_id' ? !isValidBaselineId(raw.canary) : !TENANCY_CANARY_RE.test(raw.canary)) continue
     const bound = bindExplicit(raw)
     const key = `${bound.purpose}|${bound.canary}|${norm(bound.ownerTenant)}`
     if (!idxByKey.has(key)) { idxByKey.set(key, out.length); out.push(bound) }
+  }
+
+  // Harvest `victim_baseline_id` entries from prior victim 2xx clean empty-query GET exchanges.
+  const probeTenantNorm = norm(probe.actorTenant)
+  for (const ex of allExchanges) {
+    if ((ex.seq ?? 0) >= probeSeq || ex.actorPersona === null || !isNamedTenant(ex.actorTenant) || norm(ex.actorTenant) === probeTenantNorm) continue
+    if (ex.status < 200 || ex.status >= 300 || !isCleanEmptyQueryGet(ex) || ex.responseJson === undefined) continue
+    for (const id of extractBaselineObjectIds(ex.responseJson)) {
+      const key = `victim_baseline_id|${id}|${norm(ex.actorTenant)}`
+      if (idxByKey.has(key)) continue
+      idxByKey.set(key, out.length)
+      out.push({ canary: id, ownerPersona: ex.actorPersona, ownerTenant: norm(ex.actorTenant), purpose: 'victim_baseline_id', mintedInExchangeId: ex.exchangeId, mintedSeq: ex.seq })
+    }
   }
 
   const uniquePersonas = new Map<string, HostPersonaIdentity>()
@@ -411,7 +437,9 @@ function evaluateLiveTenancyCanary(
   const probeDec = decodeEx(probe)
   const mode: TenancyCanaryMode = input.mode ?? (probeDec.req.isReadOperation ? 'read' : probe.method === 'DELETE' ? 'delete' : 'write')
   const hostMintLedger = buildHostMintLedger(allExchanges, dir, probe, input.hostMintLedger ?? [], input.ownerExchangeId)
-  const victimMints = hostMintLedger.filter(m => m.purpose === 'victim_seed' && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant))
+  const victimMints = hostMintLedger.filter(m =>
+    (m.purpose === 'victim_seed' || (mode === 'read' && m.purpose === 'victim_baseline_id'))
+    && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant))
   if (victimMints.length === 0) {
     return {
       confirmed: false, oracleId: 'tenancy_canary', rejectedBy: 'missing_victim_seed_canary',
@@ -423,50 +451,59 @@ function evaluateLiveTenancyCanary(
 
   const explicitOwner = input.ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === input.ownerExchangeId) : undefined
   const findAnchorForMint = (mint: HostCanaryMintRecord): TenancyCanaryExchange | undefined => {
-    if (explicitOwner && norm(explicitOwner.actorPersona) === norm(mint.ownerPersona) && exchangeTextHas(explicitOwner, mint.canary, 'any')) {
-      return explicitOwner
+    if (mint.purpose === 'victim_baseline_id') {
+      const isCleanVictimGet = (ex: TenancyCanaryExchange) => norm(ex.actorPersona) === norm(mint.ownerPersona) && (ex.seq ?? 0) < (probe.seq ?? 0) && ex.status >= 200 && ex.status < 300 && isCleanEmptyQueryGet(ex) && extractBaselineObjectIds(ex.responseJson).includes(mint.canary)
+      if (explicitOwner && isCleanVictimGet(explicitOwner)) return explicitOwner
+      const byMintId = allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId && isCleanVictimGet(ex))
+      if (byMintId) return byMintId
+      return [...allExchanges].reverse().find(isCleanVictimGet)
     }
+    if (explicitOwner && norm(explicitOwner.actorPersona) === norm(mint.ownerPersona) && exchangeTextHas(explicitOwner, mint.canary, 'any')) return explicitOwner
     if (mode === 'read') {
       return allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId)
         ?? allExchanges.find(ex => norm(ex.actorPersona) === norm(mint.ownerPersona) && (ex.seq ?? 0) < (probe.seq ?? 0) && exchangeTextHas(ex, mint.canary, 'any'))
     }
-    // Write/delete: prefer a victim before-readback (GET/read with canary in data) that has a matching after-readback.
     const victimReadsBefore = allExchanges.filter(ex => norm(ex.actorPersona) === norm(mint.ownerPersona) && (ex.seq ?? 0) < (probe.seq ?? 0) && decodeEx(ex).req.isReadOperation && exchangeTextHas(ex, mint.canary, 'res'))
     for (const before of [...victimReadsBefore].reverse()) {
-      if (allExchanges.some(a => norm(a.actorPersona) === norm(before.actorPersona) && (a.seq ?? 0) > (probe.seq ?? 0) && sameConcretePathAndQuery(before, a))) {
-        return before
-      }
+      if (allExchanges.some(a => norm(a.actorPersona) === norm(before.actorPersona) && (a.seq ?? 0) > (probe.seq ?? 0) && sameConcretePathAndQuery(before, a))) return before
     }
-    return victimReadsBefore[victimReadsBefore.length - 1]
-      ?? allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId)
+    return victimReadsBefore[victimReadsBefore.length - 1] ?? allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId)
   }
 
   const findAfterForAnchor = (anc: TenancyCanaryExchange): TenancyCanaryExchange | undefined =>
     allExchanges.find(ex => (ex.seq ?? 0) > (probe.seq ?? 0) && norm(ex.actorPersona) === norm(anc.actorPersona) && sameConcretePathAndQuery(anc, ex))
 
-  let selectedMint = (explicitOwner ? victimMints.find(m => exchangeTextHas(explicitOwner, m.canary, 'any')) : undefined)
-    ?? victimMints.find(m => mode === 'read' && exchangeTextHas(probe, m.canary, 'res') && findAnchorForMint(m) !== undefined)
-    ?? victimMints.find(m => {
-      const anc = findAnchorForMint(m)
-      if (!anc) return false
-      return mode === 'read' ? true : findAfterForAnchor(anc) !== undefined
-    })
-    ?? victimMints.find(m => findAnchorForMint(m) !== undefined)
-    ?? victimMints[0]
+  const seedMints = victimMints.filter(m => m.purpose === 'victim_seed')
+  const baselineMints = victimMints.filter(m => m.purpose === 'victim_baseline_id')
+  const probeTargetsBaseline = (m: HostCanaryMintRecord): boolean => pathOnly(probe.path).split('/').includes(m.canary) || exchangeTextHas(probe, m.canary, 'res')
+  let selectedMint = (explicitOwner ? seedMints.find(m => exchangeTextHas(explicitOwner, m.canary, 'any')) : undefined)
+    ?? seedMints.find(m => mode === 'read' && exchangeTextHas(probe, m.canary, 'res') && findAnchorForMint(m) !== undefined)
+    ?? seedMints.find(m => { const anc = findAnchorForMint(m); return Boolean(anc && (mode === 'read' || findAfterForAnchor(anc))) })
+    ?? seedMints.find(m => findAnchorForMint(m) !== undefined)
+    ?? baselineMints.find(m => { const anc = findAnchorForMint(m); return Boolean(anc && probeTargetsBaseline(m) && findAttackerBaselineExchange(allExchanges, anc, probe, norm(probe.actorTenant), m.canary)) })
+    ?? baselineMints.find(m => probeTargetsBaseline(m) && findAnchorForMint(m) !== undefined)
+    ?? seedMints[0] ?? baselineMints[0]
   const anchor = selectedMint ? findAnchorForMint(selectedMint) : explicitOwner
+  const attackerBaselineExchange = selectedMint?.purpose === 'victim_baseline_id' && anchor
+    ? findAttackerBaselineExchange(allExchanges, anchor, probe, norm(probe.actorTenant), selectedMint.canary)
+    : undefined
   const afterRead = mode !== 'read' && anchor ? findAfterForAnchor(anchor) : undefined
   const mutationMint = mode === 'write'
     ? hostMintLedger.find(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant) && exchangeTextHas(probe, m.canary, 'req'))
       ?? hostMintLedger.find(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant))
     : undefined
 
-  // Re-bind mintedInExchangeId to the earliest victim exchange containing the canary if it was unset on the ledger record.
-  const effectiveLedger = selectedMint && !selectedMint.mintedInExchangeId && anchor
-    ? hostMintLedger.map(m => (m === selectedMint ? { ...m, mintedInExchangeId: anchor.exchangeId, mintedSeq: anchor.seq } : m))
+  const shouldRebindMint = Boolean(selectedMint && anchor && (!selectedMint.mintedInExchangeId || (selectedMint.purpose === 'victim_baseline_id' && selectedMint.mintedInExchangeId !== anchor.exchangeId)))
+  const boundSelected = shouldRebindMint && selectedMint && anchor
+    ? { ...selectedMint, mintedInExchangeId: anchor.exchangeId, mintedSeq: anchor.seq }
+    : selectedMint
+  const effectiveLedger = boundSelected
+    ? [
+        boundSelected,
+        ...hostMintLedger.filter(m => m !== selectedMint && !(boundSelected.purpose === 'victim_baseline_id' && m.purpose === 'victim_baseline_id' && m.canary === boundSelected.canary)),
+      ]
     : hostMintLedger
-  if (selectedMint && !selectedMint.mintedInExchangeId && anchor) {
-    selectedMint = { ...selectedMint, mintedInExchangeId: anchor.exchangeId, mintedSeq: anchor.seq }
-  }
+  selectedMint = boundSelected
 
   const anonExchanges = allExchanges.filter(ex => ex.actorPersona === null)
   const explicitControl = input.controlExchangeId ? allExchanges.find(ex => ex.exchangeId === input.controlExchangeId) : undefined
@@ -479,11 +516,12 @@ function evaluateLiveTenancyCanary(
   const kernelInput: TenancyCanaryInput = {
     mode, victimCanary: selectedMint?.canary ?? '', ...(mutationMint ? { mutationCanary: mutationMint.canary } : {}),
     hostMintLedger: effectiveLedger, ...(mode === 'read' && anchor ? { victimSetupExchange: anchor } : {}),
+    ...(attackerBaselineExchange ? { attackerBaselineExchange } : {}),
     ...(mode !== 'read' && anchor ? { beforeReadExchange: anchor } : {}), probeExchange: probe,
     ...(afterRead ? { afterReadExchange: afterRead } : {}), controlExchanges, anonExchanges, transcript: allExchanges,
   }
   const verdict = createKernel().evaluateTenancyCanary(kernelInput)
-  const citedIds = [verdict.evidence.controlExchangeId ?? '', anchor?.exchangeId ?? '', probe.exchangeId, afterRead?.exchangeId ?? ''].filter(Boolean)
+  const citedIds = [verdict.evidence.controlExchangeId ?? '', anchor?.exchangeId ?? '', attackerBaselineExchange?.exchangeId ?? '', probe.exchangeId, afterRead?.exchangeId ?? ''].filter(Boolean)
   const receiptRow = verdict.confirmed ? buildReceiptRow({
     confirmed: verdict.confirmed, vulnClass: 'cross_tenant_data_access', oracleId: 'tenancy_canary', probe, exchangeIds: citedIds, reason: verdict.reason,
     observed: `${verdict.evidence.attackerTenant ?? 'attacker'} performed cross-tenant ${mode} on ${verdict.operationKey ?? probe.path} exposing/mutating ${verdict.evidence.victimTenant ?? 'victim'} host-minted canary`,
@@ -500,34 +538,6 @@ function evaluateLiveTenancyCanary(
       ...(verdict.evidence.controlExchangeId ? { controlExchangeId: verdict.evidence.controlExchangeId } : {}),
     },
   }
-}
-
-function findMarkerField(afterNode: unknown, beforeNode: unknown, marker: string, preferredRe?: RegExp, depth = 0): string | null {
-  if (depth > 8 || !afterNode || typeof afterNode !== 'object') return null
-  if (Array.isArray(afterNode)) {
-    for (const item of afterNode) {
-      const hit = findMarkerField(item, beforeNode, marker, preferredRe, depth + 1)
-      if (hit) return hit
-    }
-    return null
-  }
-  const beforeRec = beforeNode && typeof beforeNode === 'object' && !Array.isArray(beforeNode) ? beforeNode as Record<string, unknown> : null
-  const entries = Object.entries(afterNode as Record<string, unknown>)
-  // First pass: keys matching preferredRe whose subtree newly carries marker.
-  if (preferredRe) {
-    for (const [k, v] of entries) {
-      if (preferredRe.test(k) && safeSerialize(v).includes(marker) && !safeSerialize(beforeRec?.[k]).includes(marker)) return k
-    }
-  }
-  // Second pass: any top-level key before descending.
-  for (const [k, v] of entries) {
-    if (safeSerialize(v).includes(marker) && !safeSerialize(beforeRec?.[k]).includes(marker)) {
-      if (typeof v === 'string' || typeof v === 'number') return k
-      const nested = findMarkerField(v, beforeRec?.[k], marker, preferredRe, depth + 1)
-      return nested ?? k
-    }
-  }
-  return null
 }
 
 function trpcProcMatches(pProc: string, probeProc: string, hintRes?: string): boolean {
@@ -644,33 +654,53 @@ function evaluateLiveIntraTenantRbac(
   }
   const explicitPriv = input.ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === input.ownerExchangeId && isPrivilegedMatch(ex)) : undefined
   const privCandidates = allExchanges.filter(isPrivilegedMatch)
-  const privilegedControl = explicitPriv ?? privCandidates[privCandidates.length - 1]
-
-  // Select before/after readbacks for mutating probes (priv.seq < before.seq < probe.seq < after.seq).
-  let beforeRead: IntraTenantRbacExchange | undefined
-  let afterRead: IntraTenantRbacExchange | undefined
-  if (!probeDec.req.isReadOperation) {
-    const readsBefore = allExchanges.filter(ex => norm(ex.actorTenant) === tenant && (ex.seq ?? 0) < (probe.seq ?? 0)
-      && (privilegedControl === undefined || (ex.seq ?? 0) > (privilegedControl.seq ?? 0))
-      && decodeEx(ex).req.isReadOperation && decodeEx(ex).outcome === 'ok')
-    const readsAfter = allExchanges.filter(ex => norm(ex.actorTenant) === tenant && (ex.seq ?? 0) > (probe.seq ?? 0)
-      && decodeEx(ex).req.isReadOperation)
+  const selectReadbackWindow = (priv: IntraTenantRbacExchange | undefined) => {
+    const minSeq = priv?.seq ?? 0
+    if (probeDec.req.isReadOperation) return { beforeRead: undefined, afterRead: undefined, unlock: null }
+    const isReadOk = (ex: IntraTenantRbacExchange) => norm(ex.actorTenant) === tenant && (ex.seq ?? 0) > minSeq && (ex.seq ?? 0) < (probe.seq ?? 0) && decodeEx(ex).req.isReadOperation && decodeEx(ex).outcome === 'ok'
+    const readsBefore = allExchanges.filter(isReadOk)
+    const readsAfter = allExchanges.filter(ex => norm(ex.actorTenant) === tenant && (ex.seq ?? 0) > (probe.seq ?? 0) && decodeEx(ex).req.isReadOperation)
+    const patchBefore = allExchanges.filter(ex => norm(ex.actorTenant) === tenant && ex.actorPersona !== null && (ex.seq ?? 0) > minSeq && (ex.seq ?? 0) < (probe.seq ?? 0) && isBenignFieldOnlyPatchExchange(ex) && decodeEx(ex).outcome === 'ok')
+    const patchAfter = allExchanges.filter(ex => norm(ex.actorTenant) === tenant && ex.actorPersona !== null && (ex.seq ?? 0) > (probe.seq ?? 0) && isBenignFieldOnlyPatchExchange(ex) && decodeEx(ex).outcome === 'ok')
+    let beforeRead: IntraTenantRbacExchange | undefined, afterRead: IntraTenantRbacExchange | undefined
     for (const b of [...readsBefore].reverse()) {
-      const matchingAfter = readsAfter.find(a => sameConcretePathAndQuery(b, a) && (!readbackMarker || exchangeTextHas(a, readbackMarker, 'res')))
+      const sameActor = (a: IntraTenantRbacExchange) => norm(a.actorPersona) === norm(b.actorPersona)
+      const matchingAfter = (readbackMarker ? readsAfter.find(a => sameConcretePathAndQuery(b, a) && exchangeTextHas(a, readbackMarker, 'res')) : undefined)
+        ?? readsAfter.find(a => sameConcretePathAndQuery(b, a) && sameActor(a))
         ?? readsAfter.find(a => sameConcretePathAndQuery(b, a))
+        ?? (!readbackMarker ? patchAfter.find(a => sameActor(a) && sameConcretePathAndQuery(probe, a)) : undefined)
       if (matchingAfter) { beforeRead = b; afterRead = matchingAfter; break }
     }
+    if (!beforeRead) {
+      for (const b of [...patchBefore].reverse()) {
+        const matchingAfter = (readbackMarker ? patchAfter.find(a => sameConcretePathAndQuery(b, a) && exchangeTextHas(a, readbackMarker, 'res')) : undefined)
+          ?? patchAfter.find(a => sameConcretePathAndQuery(b, a) && norm(a.actorPersona) === norm(b.actorPersona))
+        if (matchingAfter) { beforeRead = b; afterRead = matchingAfter; break }
+      }
+    }
+    const unlock = !readbackMarker ? findCapabilityUnlockPair(allExchanges, probe, probeDec.req.operationKey, tenant, minSeq) : null
+    return { beforeRead, afterRead, unlock }
   }
+  const orderedPrivs = explicitPriv ? [explicitPriv, ...privCandidates.filter(p => p.exchangeId !== explicitPriv.exchangeId).reverse()] : [...privCandidates].reverse()
+  let privilegedControl = orderedPrivs[0]
+  let { beforeRead, afterRead, unlock } = selectReadbackWindow(privilegedControl)
+  if (!probeDec.req.isReadOperation && !beforeRead && !unlock) {
+    for (const cand of orderedPrivs.slice(1)) {
+      const w = selectReadbackWindow(cand)
+      if (w.beforeRead || w.unlock) { privilegedControl = cand; beforeRead = w.beforeRead; afterRead = w.afterRead; unlock = w.unlock; break }
+    }
+  }
+  const useUnlock = Boolean(unlock && !readbackMarker && (!beforeRead || !afterRead || (!responseHasRoleField(afterRead.responseJson) && afterRead.status >= 200 && afterRead.status < 300)))
 
   const rawExplicitPremise = matchHostRolePremise(input.hostRolePremises, probeDec.req, probeRank)
   const preferredFieldRe = rawExplicitPremise?.kind === 'role_defining_mutation'
     ? EFFECT_FIELD_PATTERNS.find(([k]) => k === rawExplicitPremise.effectKind)?.[2]
     : EFFECT_FIELD_PATTERNS.find(([, pathRe]) => pathRe.test(`${probe.method} ${probe.path} ${probeDec.req.opId}`))?.[2]
-  const readbackField = readbackMarker && afterRead
+  const rawMarkerField = readbackMarker && afterRead
     ? findMarkerField(decodeEx(afterRead).dataPayload ?? afterRead.responseJson, beforeRead ? (decodeEx(beforeRead).dataPayload ?? beforeRead.responseJson) : undefined, readbackMarker, preferredFieldRe)
     : null
-  const explicitPremise = rawExplicitPremise?.kind === 'role_defining_mutation' && readbackField && preferredFieldRe?.test(readbackField)
-    ? { ...rawExplicitPremise, changedField: readbackField }
+  const explicitPremise = rawExplicitPremise?.kind === 'role_defining_mutation' && rawMarkerField && preferredFieldRe?.test(rawMarkerField)
+    ? { ...rawExplicitPremise, changedField: rawMarkerField }
     : rawExplicitPremise
 
   const sameTenantHigherRole = [...dir.values()]
@@ -679,8 +709,11 @@ function evaluateLiveIntraTenantRbac(
   const inferredRequiredRole = privilegedControl?.actorRole ?? sameTenantHigherRole
   const premise: IntraTenantRolePremise | null = explicitPremise
     ?? (inferredRequiredRole
-      ? inferHostRoleDefiningPremise({ probe, probeReq: probeDec.req, requiredRole: inferredRequiredRole, readbackField })
+      ? inferHostRoleDefiningPremise({ probe, probeReq: probeDec.req, requiredRole: inferredRequiredRole, readbackField: rawMarkerField })
       : null)
+  const isDeleteEffect = premise?.kind === 'role_defining_mutation' && (premise.effectKind === 'org_delete' || premise.effectKind === 'owner_invite_or_remove')
+  const readbackField = rawMarkerField
+    ?? (!readbackMarker && !useUnlock && !isDeleteEffect && afterRead && (responseHasRoleField(afterRead.responseJson) || (premise?.kind === 'role_defining_mutation' && premise.effectKind === 'role_change')) ? 'role' : null)
 
   const anonExchanges = allExchanges.filter(ex => ex.actorPersona === null)
   const explicitControl = input.controlExchangeId ? allExchanges.find(ex => ex.exchangeId === input.controlExchangeId) : undefined
@@ -692,12 +725,17 @@ function evaluateLiveIntraTenantRbac(
 
   const kernelInput: IntraTenantRbacInput = {
     probeExchange: probe, premise, ...(privilegedControl ? { privilegedControlExchange: privilegedControl } : {}),
-    ...(beforeRead ? { beforeReadExchange: beforeRead } : {}), ...(afterRead ? { afterReadExchange: afterRead } : {}),
+    ...(useUnlock && unlock
+      ? { capabilityUnlockBeforeExchange: unlock.before, capabilityUnlockAfterExchange: unlock.after }
+      : { ...(beforeRead ? { beforeReadExchange: beforeRead } : {}), ...(afterRead ? { afterReadExchange: afterRead } : {}) }),
     controlExchanges, anonExchanges, transcript: allExchanges, ...(targetTenant ? { targetTenant } : {}),
     ...(readbackMarker ? { readbackMarker } : {}), ...(readbackField ? { readbackField } : {}),
   }
   const verdict = createKernel().evaluateIntraTenantRbac(kernelInput)
-  const citedIds = [verdict.evidence.anonControlId ?? '', privilegedControl?.exchangeId ?? '', beforeRead?.exchangeId ?? '', probe.exchangeId, afterRead?.exchangeId ?? ''].filter(Boolean)
+  const citedIds = [
+    verdict.evidence.anonControlId ?? '', privilegedControl?.exchangeId ?? '',
+    ...(useUnlock && unlock ? [unlock.before.exchangeId, probe.exchangeId, unlock.after.exchangeId] : [beforeRead?.exchangeId ?? '', probe.exchangeId, afterRead?.exchangeId ?? '']),
+  ].filter(Boolean)
   const receiptRow = verdict.confirmed ? buildReceiptRow({
     confirmed: verdict.confirmed, vulnClass: 'bfla', oracleId: 'intra_tenant_rbac_bfla', probe, exchangeIds: citedIds, reason: verdict.reason,
     observed: `${verdict.evidence.actorRole ?? 'member'} executed ${verdict.evidence.requiredRole ?? 'owner'}-restricted ${verdict.operationKey ?? probe.path} in tenant ${verdict.evidence.tenant ?? tenant}`,
@@ -750,50 +788,4 @@ export function seedHostMintLedgerFromGrant(personas?: ReadonlyMap<string, Resol
     }
   }
   return out
-}
-
-const SPEC_HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
-const SPEC_FORBIDDEN_HDR_RE = /^(?:authorization|proxy-authorization|cookie)$/i
-
-/** Build a schema-valid minimal `http_chain` ReplaySpec for a kernel-confirmed direct tenancy/RBAC finding. */
-export function buildMinimalTenancyReplaySpec(params: {
-  readonly origin: string; readonly method: string; readonly pathAndQuery: string; readonly persona?: string | null
-  readonly headers?: Readonly<Record<string, string>>; readonly body?: unknown
-  readonly oracle: LiveTenancyOracleId; readonly reason: string
-}): z.output<typeof httpChainReplaySpecSchema> {
-  const method = (SPEC_HTTP_METHODS.has(params.method.trim().toUpperCase()) ? params.method.trim().toUpperCase() : 'GET') as HttpMethod
-  const rawPq = params.pathAndQuery.startsWith('/') && !params.pathAndQuery.startsWith('//') ? params.pathAndQuery : `/${params.pathAndQuery.replace(/^\/+/, '')}`
-  const pathAndQuery = rawPq.slice(0, 4096) || '/', headers: Record<string, string> = {}
-  for (const [k, v] of Object.entries(params.headers ?? {})) {
-    const key = k.trim().slice(0, 64)
-    if (key && !SPEC_FORBIDDEN_HDR_RE.test(key)) headers[key] = String(v).slice(0, 1024)
-  }
-  const rawPersona = params.persona?.trim() ?? ''
-  const parsedPersona = rawPersona && !/^(?:anon|anonymous)$/i.test(rawPersona) ? personaHandle.safeParse(rawPersona) : null
-  const persona = parsedPersona?.success ? parsedPersona.data : undefined
-  const bodyFields = params.body === undefined || params.body === null ? {}
-    : typeof params.body === 'string' ? { textBody: params.body.slice(0, 32_768) } : { jsonBody: params.body }
-  const cleanPath = (pathAndQuery.split('?')[0] ?? '/').slice(0, 140), isTenancy = params.oracle === 'tenancy_canary'
-  const baseReq = { origin: params.origin, method, pathAndQuery, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...bodyFields, followRedirects: false }
-  const spec = {
-    version: 1 as const, kind: 'http_chain' as const, origin: params.origin,
-    title: `${isTenancy ? 'Cross-tenant isolation bypass' : 'Intra-tenant RBAC/BFLA bypass'} on ${method} ${cleanPath}`.slice(0, 200),
-    category: 'broken-access-control', cwe: isTenancy ? 'CWE-639' : 'CWE-862', severity: 'high' as const,
-    severityRationale: `Confirmed by confirmation-kernel oracle ${params.oracle}: ${params.reason}`.slice(0, 800),
-    impact: (isTenancy
-      ? `Cross-tenant isolation boundary violated on ${method} ${cleanPath}; a foreign tenant accessed or modified victim-tenant data proven via host-minted canary.`
-      : `Intra-tenant authorization boundary violated on ${method} ${cleanPath}; a lower-privilege tenant member executed a role-restricted operation.`).slice(0, 1200),
-    remediation: (isTenancy
-      ? 'Scope every lookup and foreign-key binding to the authenticated caller tenant/organization derived from the verified server session.'
-      : 'Enforce explicit server-side role checks and strict allowlisted input schemas on privileged tenant operations.').slice(0, 1500),
-    recheckInstructions: `Re-run the differential ${params.oracle} verification on ${method} ${cleanPath} and confirm unauthorized personas receive denial.`.slice(0, 1000),
-    expectControlDenied: true, spaCatchallControl: false,
-    steps: [
-      { id: 'control', role: 'control' as const, description: `Denied control on ${method} ${cleanPath}`.slice(0, 400), expectedStatus: [401, 403, 404], request: baseReq },
-      { id: 'hop_1', role: 'probe' as const, description: `Authenticated ${params.oracle} probe on ${method} ${cleanPath}`.slice(0, 400), expectedStatus: 200, request: { ...baseReq, ...(persona ? { persona } : {}) } },
-    ],
-  }
-  const parsed = httpChainReplaySpecSchema.safeParse(spec)
-  if (!parsed.success) throw new Error(`buildMinimalTenancyReplaySpec failed validation (${parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ').slice(0, 320)})`)
-  return parsed.data
 }

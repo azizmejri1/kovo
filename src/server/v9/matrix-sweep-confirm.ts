@@ -7,11 +7,9 @@
  * strictly through `Store.createReplaySpec` + `Store.upsertChainFinding` (default-OFF behind `KOVO_V10_MATRIX_SWEEP=1`).
  */
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import { bindServerActionsToPolicyLeads, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
-import type { HostCanaryMintRecord, IntraTenantRolePremise, RoleDefiningEffectKind, TenancyCanaryExchange } from '../kernel/index.ts'
+import type { HostCanaryMintRecord, IntraTenantRolePremise, TenancyCanaryExchange } from '../kernel/index.ts'
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
@@ -23,6 +21,8 @@ import {
   type MatrixSweepTelemetry, type MatrixSweepTransport,
 } from './matrix-sweep.ts'
 import { buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, extractNestedCollectionTemplates, isTrpcPath, materializeMultiParamPath, parseNextActionRouteHint } from './matrix-sweep-protocol-slots.ts'
+import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, effectKindForOp, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isSafeWrapKey, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
+export { extractRouteHintsFromObligationFile }
 import { buildWorkspaceAuditMatrix } from './multirepo-layout.ts'
 import { parsePersonaIdentity, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
@@ -53,7 +53,6 @@ interface SeededVictimObject { readonly canary: string; readonly victimId: strin
 
 const ROLE_RANK: Readonly<Record<string, number>> = { superadmin: 5, owner: 4, admin: 3, manager: 2, editor: 2, billing: 2, member: 1, user: 1, viewer: 0, readonly: 0, guest: 0, anon: -1 }
 const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
-const ROUTE_HINT_RE = /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9_/:.{}-]+)/g
 const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const PROFILE_PATH_RE = /(?:^|\/)(?:me|self|profile|account|session|membership|settings|viewer)(?:\/|$)/i
 const CREATE_SEG_RE = /(?:^|[._/-])(?:create|new|add)$/i
@@ -276,34 +275,6 @@ function hasFieldKey(node: unknown, field: string, depth = 0): { found: boolean;
   return { found: false }
 }
 
-export function extractRouteHintsFromObligationFile(repoDir: string | null | undefined, relFile: string): Array<{ method: string; path: string }> {
-  if (!repoDir || !relFile || relFile.includes('..') || relFile.startsWith('/')) return []
-  const abs = join(repoDir, relFile); if (!existsSync(abs)) return []
-  try {
-    const text = readFileSync(abs, 'utf8').slice(0, 8_192), out: Array<{ method: string; path: string }> = [], seen = new Set<string>()
-    ROUTE_HINT_RE.lastIndex = 0
-    for (let m = ROUTE_HINT_RE.exec(text); m; m = ROUTE_HINT_RE.exec(text)) {
-      const method = m[1]!.toUpperCase(), path = m[2]!.replace(/[.,;:)`'"]+$/, ''), key = `${method} ${path}`
-      if (!seen.has(key)) { seen.add(key); out.push({ method, path }) }
-    }
-    return out
-  } catch { return [] }
-}
-
-function extractInputSchemaMetaFromFile(repoDir: string | null | undefined, relFile: string, model?: string): { keys: string[]; wrapKey?: string } {
-  if (!repoDir || !relFile || relFile.includes('..') || relFile.startsWith('/')) return { keys: [] }
-  const abs = join(repoDir, relFile); if (!existsSync(abs)) return { keys: [] }
-  try {
-    const text = readFileSync(abs, 'utf8').slice(0, 8_192), keys = new Set<string>()
-    for (const m of text.matchAll(/z\.(?:looseObject|object)\(\s*\{([^}]{1,400})\}/g)) for (const km of m[1]!.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*:/g)) keys.add(km[1]!)
-    let hasPermit = false
-    for (const m of text.matchAll(/\.permit\(\s*([^)]{1,300})\)/g)) { hasPermit = true; for (const km of m[1]!.matchAll(/:([a-z_][a-z0-9_]*)/g)) keys.add(km[1]!) }
-    const reqMatch = text.match(/params\.require\(\s*:([a-z_][a-z0-9_]*)\s*\)/)
-    const wrapKey = reqMatch?.[1] ?? (hasPermit && model ? model.trim().toLowerCase() : undefined)
-    return { keys: [...keys], ...(wrapKey ? { wrapKey } : {}) }
-  } catch { return { keys: [] } }
-}
-
 function inferEntityTypeFromPath(path: string): string | null {
   const segs = path.split('?')[0]!.split('/').filter(Boolean)
   if (segs.length >= 2) {
@@ -311,25 +282,6 @@ function inferEntityTypeFromPath(path: string): string | null {
     if (noun && !/^(?:api|v\d+|trpc|graphql)$/i.test(noun)) return noun.replace(/s$/, '')
   }
   return null
-}
-
-function buildGraphqlReadQuery(fieldName: string, typeName: string, objKeys: readonly string[]): string {
-  const scalarFields = objKeys.filter(k => k !== 'id' && k !== '__typename' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).slice(0, 6)
-  const capType = typeName.length > 0 ? typeName[0]!.toUpperCase() + typeName.slice(1) : 'Object'
-  if (/^(?:node|record|entity|object|item)$/i.test(fieldName)) {
-    return `query Lookup($id: ID!) { ${fieldName}(id: $id) { __typename id${scalarFields.length > 0 ? ` ... on ${capType} { ${scalarFields.join(' ')} }` : ''} } }`
-  }
-  return `query Lookup($id: ID!) { ${fieldName}(id: $id) { ${['id', ...scalarFields].join(' ')} } }`
-}
-
-function effectKindForOp(opKey: string, field: string): RoleDefiningEffectKind {
-  const combined = `${opKey} ${field}`.toLowerCase()
-  if (/role/.test(combined)) return 'role_change'
-  if (/key|token|secret|rotat/.test(combined)) return 'api_key_rotation'
-  if (/bill|plan|invoice|subscrip/.test(combined)) return 'billing_change'
-  if (/sso|saml|oidc|idp/.test(combined)) return 'sso_config_change'
-  if (/delete.*org|org.*delete/.test(combined)) return 'org_delete'
-  return 'role_change'
 }
 
 class SweepRecorder {
@@ -460,7 +412,11 @@ async function confirmCrossTenantReads(
     if (stopped()) break
     const cacheKey = `${cand.origin}|${cand.preferredEntity ?? '*'}`
     if (!seededCache.has(cacheKey)) seededCache.set(cacheKey, await seedVictimCanaryObject(rec, deps, cand.origin, victimOwner, cand.preferredEntity))
-    const seeded = seededCache.get(cacheKey); if (!seeded) continue
+    const seeded = seededCache.get(cacheKey)
+    if (!seeded) {
+      if (!cand.path.includes('/graphql')) await confirmBaselineCrossTenantRead({ rec, origin: cand.origin, method: cand.method, path: cand.path, headers: cand.headers, ...(cand.opKey ? { opKey: cand.opKey } : {}), victimOwner, crossAttacker, anon, recordOutcome })
+      continue
+    }
     const path = cand.path.includes('/graphql') ? cand.path : cand.path.replace(/\/[^/]+$/, `/${encodeURIComponent(seeded.victimId)}`)
     const body = cand.bodyForId(seeded.victimId, seeded.entityType, seeded.objKeys)
     const probeSent = await rec.send({ origin: cand.origin, method: cand.method, path, headers: cand.headers, ...(body !== undefined ? { body } : {}), principalId: crossAttacker.id })
@@ -478,7 +434,9 @@ async function discoverBenignPatchReadbacks(
   rec: SweepRecorder, deps: MatrixSweepConfirmDeps, origin: string, actor: ActorProfile, targetField: string, wrapKey?: string,
 ): Promise<Array<{ path: string; method: string; body?: string; initialValue: unknown }>> {
   const paths = [...new Set(deps.routes.filter(r => r.origin.toLowerCase() === origin.toLowerCase() && r.method.toUpperCase() === 'PATCH' && PROFILE_PATH_RE.test(r.pathTemplate) && !SEED_PARAM_SEG_RE.test(r.pathTemplate) && !/\/(?:role|promote)\b/i.test(r.pathTemplate)).map(r => r.pathTemplate))]
-  const benign: Record<string, unknown> = { displayName: 'kovo_qa_readback' }, body = JSON.stringify(wrapKey ? { [wrapKey]: benign, ...benign } : { membership: benign, ...benign })
+  const benign: Record<string, unknown> = { displayName: 'kovo_qa_readback', display_name: 'kovo_qa_readback' }
+  const safeWrap = isSafeWrapKey(wrapKey) ? wrapKey : 'membership'
+  const body = JSON.stringify({ [safeWrap]: benign, ...benign })
   for (const p of paths.slice(0, 3)) {
     const sent = await rec.send({ origin, method: 'PATCH', path: p, headers: { accept: 'application/json', 'content-type': 'application/json' }, body, principalId: actor.id })
     const hit = sent && sent.ex.status >= 200 && sent.ex.status < 300 ? hasFieldKey(sent.ex.responseJson, targetField) : { found: false }
@@ -571,13 +529,14 @@ async function confirmIntraTenantRbac(
       if (stopped()) break
       await rec.send({ origin: defaultOrigin, method: 'GET', path: p, headers: { accept: 'application/json' }, principalId: intraActor.id })
     }
+    if (!deps.personaLedger.list().some(e => normStr(e.ownerPersona) === normStr(intraActor.id))) await discoverBenignPatchReadbacks(rec, deps, defaultOrigin, intraActor, 'role')
   }
   const tenantEntries = (deps.personaLedger?.list() ?? []).filter(e => normTenant(e.tenant) === intraActor.tenant)
   const actorFirstEntries = [...tenantEntries.filter(e => normStr(e.ownerPersona) === normStr(intraActor.id)), ...tenantEntries.filter(e => normStr(e.ownerPersona) !== normStr(intraActor.id))]
   const materialize = (raw: string): string | null => (SEED_PARAM_SEG_RE.test(raw) ? materializeMultiParamPath(raw, null, actorFirstEntries) : raw)
-  const targets: Array<{ origin: string; method: string; path: string; headers: Record<string, string>; baseBody: Record<string, unknown>; wrapKey?: string; targetField: string; requiredRole: string; vulnClass: 'bfla' | 'mass_assignment'; opKey?: string; isNextAction?: boolean }> = []
+  const targets: RbacConfirmTarget[] = []
   const seen = new Set<string>()
-  const add = (t: typeof targets[number]) => { const k = `${t.origin}|${t.method}|${t.path}|${t.headers['Next-Action'] ?? ''}|${t.targetField}`; if (!seen.has(k)) { seen.add(k); targets.push(t) } }
+  const add = (t: RbacConfirmTarget) => { const k = `${t.origin}|${t.method}|${t.path}|${t.headers['Next-Action'] ?? ''}|${t.targetField}`; if (!seen.has(k)) { seen.add(k); targets.push(t) } }
   for (const a of deps.anomalies ?? []) {
     if (a.slot.kind !== 'permissive_mass_assignment' && a.slot.kind !== 'intra_tenant_role_premise') continue
     const parsed = tryParseJson(a.body), baseBody: Record<string, unknown> = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { ...(parsed as Record<string, unknown>) } : {}
@@ -593,9 +552,9 @@ async function confirmIntraTenantRbac(
     }
   }
   for (const lead of boundLeads) {
-    const reqRole = lead.requiredRoles[0] ?? 'owner', na = parseNextActionRouteHint(lead.routeHint, lead.nextActionId)
+    const reqRole = lead.requiredRoles[0] ?? 'owner', na = parseNextActionRouteHint(lead.routeHint, lead.nextActionId), orgDel = isOrgDeleteLead(lead)
     if (na) {
-      add({ origin: defaultOrigin, method: 'POST', path: na.pagePath, headers: { ...buildNextActionHeaders(na.actionId) }, baseBody: {}, targetField: 'role', requiredRole: reqRole, vulnClass: 'bfla', isNextAction: true })
+      add({ origin: defaultOrigin, method: 'POST', path: na.pagePath, headers: { ...buildNextActionHeaders(na.actionId) }, baseBody: {}, targetField: orgDel ? 'deleted' : 'role', requiredRole: reqRole, vulnClass: 'bfla', isNextAction: true, ...(orgDel ? { isOrgDelete: true } : {}) })
       continue
     }
     const meta = extractInputSchemaMetaFromFile(deps.repoDir, lead.file, lead.resource)
@@ -606,7 +565,7 @@ async function confirmIntraTenantRbac(
       else if (lead.routeHint.trim().startsWith('/')) hints.unshift({ method: 'PATCH', path: lead.routeHint.trim().split('#')[0]! })
     }
     for (const h of hints) if (MUTATION_METHODS.has(h.method)) {
-      const path = materialize(h.path); if (path) add({ origin: defaultOrigin, method: h.method, path, headers: { accept: 'application/json', 'content-type': 'application/json' }, baseBody: {}, ...(meta.wrapKey ? { wrapKey: meta.wrapKey } : {}), targetField: 'role', requiredRole: reqRole, vulnClass: lead.reason === 'role_defining_mutation' ? 'mass_assignment' : 'bfla' })
+      const path = materialize(h.path); if (path) add({ origin: defaultOrigin, method: h.method, path, headers: { accept: 'application/json', 'content-type': 'application/json' }, baseBody: {}, ...(meta.wrapKey ? { wrapKey: meta.wrapKey } : {}), targetField: orgDel ? 'deleted' : 'role', requiredRole: reqRole, vulnClass: lead.reason === 'role_defining_mutation' ? 'mass_assignment' : 'bfla', ...(orgDel ? { isOrgDelete: true } : {}) })
     }
   }
   const encodeBody = (base: Record<string, unknown>, wrapKey?: string, extra?: Record<string, unknown>, isNa?: boolean): string => {
@@ -616,17 +575,23 @@ async function confirmIntraTenantRbac(
   }
   for (const target of targets) {
     if (stopped()) break
+    if (target.isOrgDelete) {
+      await confirmOrgDeleteTarget({ rec, target, routes: deps.routes, ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), personaLedger: deps.personaLedger, victimOwner, intraActor, anon, encodeBody, recordOutcome })
+      continue
+    }
+    const isRoleOp = target.targetField.toLowerCase().includes('role') || /role|permission|promote/i.test(target.path)
     let readbacks = await discoverSelfReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.path)
     if (readbacks.length === 0) readbacks = await discoverBenignPatchReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.wrapKey)
-    if (readbacks.length === 0) continue
-    let privBody = encodeBody(target.baseBody, target.wrapKey, undefined, target.isNextAction)
+    const isSelfProfile = PROFILE_PATH_RE.test(target.path) && !target.path.split('/').some(s => s.length >= 8 && /\d/.test(s))
+    let privBody = encodeBody(target.baseBody, target.wrapKey, Object.keys(target.baseBody).length === 0 && isSafeWrapKey(target.wrapKey) && !target.isNextAction ? { displayName: 'kovo_qa_baseline', display_name: 'kovo_qa_baseline' } : undefined, target.isNextAction)
     let privSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: privBody, principalId: victimOwner.id })
-    if (privSent && (privSent.ex.status === 400 || privSent.ex.status === 422) && typeof readbacks[0]?.initialValue === 'string') {
-      privBody = encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: readbacks[0].initialValue }, target.isNextAction)
+    if (privSent && (privSent.ex.status === 400 || privSent.ex.status === 422)) {
+      const privRole = isSelfProfile ? victimOwner.role : (typeof readbacks[0]?.initialValue === 'string' ? readbacks[0].initialValue : intraActor.role)
+      privBody = encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: privRole }, target.isNextAction)
       privSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: privBody, principalId: victimOwner.id })
     }
     if (!privSent || privSent.ex.status < 200 || privSent.ex.status >= 300) continue
-    const isRoleOp = target.targetField.toLowerCase().includes('role') || /role|permission|promote/i.test(target.path)
+    let targetConfirmed = false
     for (let rbIdx = 0; rbIdx < readbacks.length; rbIdx += 1) {
       if (stopped()) break
       const readback = readbacks[rbIdx]!
@@ -636,17 +601,17 @@ async function confirmIntraTenantRbac(
       const marker = mintReadbackMarker(), probeBody = encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: marker }, target.isNextAction)
       const probeSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: probeBody, principalId: intraActor.id })
       if (!probeSent) continue
-      let usedProbe = probeSent, usedBody = probeBody, usedMarker = marker, usedAfter: { res: MatrixSweepHttpResponse; ex: RecordedExchange } | null = null
+      let usedProbe = probeSent, usedBody = probeBody, usedVal = marker, isEnumFallback = false
       if ((probeSent.ex.status === 400 || probeSent.ex.status === 422) && isRoleOp) {
         const initRole = normStr(typeof readback.initialValue === 'string' ? readback.initialValue : intraActor.role)
         const enumCands = [...new Set([normStr(target.requiredRole), 'owner', 'admin'].filter(r => r && r !== initRole && (ROLE_RANK[r] ?? -1) > intraActor.rank))]
         for (const enumVal of enumCands) {
           const eBody = encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: enumVal }, target.isNextAction)
           const eSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: eBody, principalId: intraActor.id })
-          if (eSent && eSent.ex.status >= 200 && eSent.ex.status < 300) { usedProbe = eSent; usedBody = eBody; usedMarker = enumVal; break }
+          if (eSent && eSent.ex.status >= 200 && eSent.ex.status < 300) { usedProbe = eSent; usedBody = eBody; usedVal = enumVal; isEnumFallback = true; break }
         }
       }
-      usedAfter = await rec.send({ origin: target.origin, method: readback.method, path: readback.path, headers: rbHeaders, ...(readback.body ? { body: readback.body } : {}), principalId: intraActor.id })
+      const usedAfter = await rec.send({ origin: target.origin, method: readback.method, path: readback.path, headers: rbHeaders, ...(readback.body ? { body: readback.body } : {}), principalId: intraActor.id })
       if (!usedAfter) continue
       const anonSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: privBody, principalId: anon.id })
       if (!anonSent) continue
@@ -654,19 +619,23 @@ async function confirmIntraTenantRbac(
       const premise: IntraTenantRolePremise = { kind: 'role_defining_mutation', hostVerified: true, operationKey: decodedProbe.operationKey, opId: decodedProbe.opId, effectKind: effectKindForOp(decodedProbe.operationKey, target.targetField), requiredRole: target.requiredRole, changedField: target.targetField }
       const outcome = evaluateMatrixTenancyCorroboration({
         kind: 'intra_tenant_rbac_bfla', vulnClass: target.vulnClass,
-        input: { probeExchange: usedProbe.ex, premise, privilegedControlExchange: privSent.ex, beforeReadExchange: beforeSent.ex, afterReadExchange: usedAfter.ex, anonExchanges: [anonSent.ex], transcript: [...rec.transcript], targetTenant: intraActor.tenant, readbackMarker: usedMarker, readbackField: target.targetField },
+        input: { probeExchange: usedProbe.ex, premise, privilegedControlExchange: privSent.ex, beforeReadExchange: beforeSent.ex, afterReadExchange: usedAfter.ex, anonExchanges: [anonSent.ex], transcript: [...rec.transcript], targetTenant: intraActor.tenant, ...(isEnumFallback ? {} : { readbackMarker: usedVal }), readbackField: target.targetField },
       })
       recordOutcome(outcome, target.opKey ?? decodedProbe.operationKey)
       const observedAfter = hasFieldKey(usedAfter.ex.responseJson, target.targetField).value
       const observedProbe = hasFieldKey(usedProbe.ex.responseJson, target.targetField).value
-      const mutated = outcome.confirmed || (typeof observedAfter === 'string' && normStr(observedAfter) === normStr(usedMarker)) || (typeof observedProbe === 'string' && normStr(observedProbe) === normStr(usedMarker))
+      const mutated = outcome.confirmed || (typeof observedAfter === 'string' && normStr(observedAfter) === normStr(usedVal)) || (typeof observedProbe === 'string' && normStr(observedProbe) === normStr(usedVal))
       if (mutated && typeof readback.initialValue === 'string') {
         await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: readback.initialValue }, target.isNextAction), principalId: intraActor.id })
       }
-      if (outcome.confirmed) break
-      if (readback.method === 'GET' && usedProbe.ex.status >= 200 && usedProbe.ex.status < 300 && normStr(String(observedAfter ?? '')) === normStr(String(readback.initialValue ?? '')) && normStr(String(observedProbe ?? '')) === normStr(usedMarker)) {
+      if (outcome.confirmed) { targetConfirmed = true; break }
+      if (readback.method === 'GET' && usedProbe.ex.status >= 200 && usedProbe.ex.status < 300 && normStr(String(observedAfter ?? '')) === normStr(String(readback.initialValue ?? '')) && normStr(String(observedProbe ?? '')) === normStr(usedVal)) {
         for (const pRb of await discoverBenignPatchReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.wrapKey)) if (!readbacks.some(x => x.method === pRb.method && x.path === pRb.path)) readbacks.push(pRb)
       }
+    }
+    if (!targetConfirmed && isRoleOp && !stopped()) {
+      const enumCands = [...new Set([normStr(target.requiredRole), 'owner', 'admin'].filter(r => r && r !== normStr(intraActor.role) && (ROLE_RANK[r] ?? -1) > intraActor.rank))]
+      await confirmCapabilityUnlockTarget({ rec, target, privSent, privBody, routes: deps.routes, ...(deps.policyLeads ? { policyLeads: boundLeads } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), personaLedger: deps.personaLedger, intraActor, anon, enumCands, encodeBody, recordOutcome })
     }
   }
 }

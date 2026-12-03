@@ -161,6 +161,7 @@ export function evaluateMatrixTenancyCorroboration(
       : req.input.anonExchanges?.[0]
     const replayExchanges = uniqueExchanges([
       req.input.victimSetupExchange,
+      req.input.attackerBaselineExchange,
       req.input.beforeReadExchange,
       probe,
       req.input.afterReadExchange,
@@ -221,8 +222,10 @@ export function evaluateMatrixTenancyCorroboration(
     : req.input.anonExchanges?.[0]
   const replayExchanges = uniqueExchanges([
     req.input.privilegedControlExchange,
+    req.input.capabilityUnlockBeforeExchange,
     req.input.beforeReadExchange,
     probe,
+    req.input.capabilityUnlockAfterExchange,
     req.input.afterReadExchange,
     anonHit,
   ])
