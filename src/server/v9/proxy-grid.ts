@@ -10,9 +10,14 @@
  * never returns a boolean fail-open. `renderCompactSummary` is a strictly one-way, pure read-only
  * formatter (deterministic regardless of insertion order; capability `valueDigest` shown as a
  * prefix only — raw secret material never renders).
+ *
+ * V10-P1: routes and observations carry the Operation IR's canonical `operationKey` and decoded
+ * `semanticOutcome`, so per-operation (not per-URL) dedup, negative caching, and unlock inference hold on
+ * multiplexed endpoints, and a `2xx` that decoded as `denied` is a denial, never an `opened_2xx` unlock.
  */
 import { createHash } from 'node:crypto'
 import { registerRunDisposer } from '../run-disposers.ts'
+import type { SemanticOutcome } from '../protocol/index.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate, type NegativeCacheKeyInput, type NegativeCacheLookupResult } from './negative-knowledge.ts'
 import { probeNewCapabilityAgainstGrid } from './capability-matrix-prober.ts'
 import type { BrokerSendFn, CapabilityProbeOptions, CapabilityProbeTarget, CapabilityUnlockEvent } from './capability-matrix-prober.ts'
@@ -26,6 +31,8 @@ export interface GridRoute {
   isMutation: boolean
   isAuthInfra: boolean
   authoritative: boolean
+  /** V10-P1 canonical Operation IR key (`formatOperationKey`); absent on legacy REST-only routes. */
+  operationKey?: string
 }
 
 export interface GridPrincipal {
@@ -67,6 +74,18 @@ export interface CryptoAttestation {
 export interface GridObservation {
   routeKey: string; credentialKey: string; status: number; stateEpoch: number; exchangeId: string; observedAt: number
   diffFromControl?: 'opened_2xx' | 'cross_tenant_data' | 'state_mutated' | 'revoked_accepted' | 'none'
+  /** V10-P1 canonical operation key (defaults to the route's) and decoded semantic outcome of this exchange. */
+  operationKey?: string; semanticOutcome?: SemanticOutcome; denialReason?: string
+}
+
+/** A proven denial: HTTP `401`/`403`, or a `2xx` whose protocol envelope decoded as `denied`. */
+export function isDeniedObservation(o: Pick<GridObservation, 'status' | 'semanticOutcome'>): boolean {
+  return o.status === 401 || o.status === 403 || (o.status >= 200 && o.status < 300 && o.semanticOutcome === 'denied')
+}
+
+/** A genuinely succeeding exchange: `2xx` and not decoded as a semantic denial / validation / error envelope. */
+export function isSucceedingObservation(o: Pick<GridObservation, 'status' | 'semanticOutcome'>): boolean {
+  return o.status >= 200 && o.status < 300 && (o.semanticOutcome === undefined || o.semanticOutcome === 'ok')
 }
 
 export interface PrincipalScopePolicy { readonly allowedPrincipalIds: readonly string[]; readonly policyName?: string; readonly stage?: string }
@@ -277,7 +296,7 @@ function latestDeniedUnderOtherCredential(
 ): GridObservation | null {
   for (let i = observations.length - 1; i >= 0; i -= 1) {
     const prior = observations[i]!
-    if ((prior.status === 401 || prior.status === 403) && prior.credentialKey !== credentialKey) return prior
+    if (isDeniedObservation(prior) && prior.credentialKey !== credentialKey) return prior
   }
   return null
 }
@@ -337,6 +356,7 @@ export class ProxyGrid {
       isMutation: route.isMutation === true,
       isAuthInfra: route.isAuthInfra === true,
       authoritative: route.authoritative === true,
+      ...(typeof route.operationKey === 'string' && route.operationKey.trim() ? { operationKey: route.operationKey.trim() } : {}),
     }
     this.routes.set(stored.routeKey, stored)
     return stored
@@ -460,6 +480,7 @@ export class ProxyGrid {
     const credentialKey = requireNonEmpty(observation.credentialKey, 'observation credentialKey')
     const priors = this.observationsByRoute.get(routeKey) ?? []
     const diff = observation.diffFromControl ?? this.inferDiffFromControl(observation, priors)
+    const operationKey = observation.operationKey?.trim() || this.routes.get(routeKey)?.operationKey
     const stored: GridObservation = {
       routeKey,
       credentialKey,
@@ -468,6 +489,9 @@ export class ProxyGrid {
       exchangeId: observation.exchangeId,
       observedAt: observation.observedAt,
       ...(diff !== undefined ? { diffFromControl: diff } : {}),
+      ...(operationKey ? { operationKey } : {}),
+      ...(observation.semanticOutcome !== undefined ? { semanticOutcome: observation.semanticOutcome } : {}),
+      ...(observation.denialReason ? { denialReason: observation.denialReason } : {}),
     }
     this.observationLog.push(stored)
     const history = this.observationsByRoute.get(routeKey)
@@ -588,15 +612,9 @@ export class ProxyGrid {
     observation: GridObservation,
     priors: readonly GridObservation[],
   ): NonNullable<GridObservation['diffFromControl']> {
-    if (observation.status < 200 || observation.status >= 300) return 'none'
+    if (!isSucceedingObservation(observation)) return 'none'
     if (this.credentialIsRevoked(observation.credentialKey)) return 'revoked_accepted'
-    if (
-      priors.some(
-        prior => (prior.status === 401 || prior.status === 403) && prior.credentialKey !== observation.credentialKey,
-      )
-    ) {
-      return 'opened_2xx'
-    }
+    if (priors.some(prior => isDeniedObservation(prior) && prior.credentialKey !== observation.credentialKey)) return 'opened_2xx'
     return 'none'
   }
 
@@ -645,17 +663,20 @@ export class ProxyGrid {
     if (stored.diffFromControl === 'state_mutated') return
     if (hasRateLimitResponseHeaders(headers.responseHeaders)) { this.negativeCache.markRateLimited(route); return }
     const status = stored.status
-    if (status !== 401 && status !== 403 && !(status === 404 && route.authoritative)) return
+    const semantic2xx = status >= 200 && status < 300 && (stored.semanticOutcome === 'denied' || stored.semanticOutcome === 'not_found')
+    if (status !== 401 && status !== 403 && !(status === 404 && route.authoritative) && !semantic2xx) return
     if (this.negativeCache.isRateLimited(route)) return
     this.negativeCache.recordNegative({
       origin: route.origin,
       method: route.method,
       pathTemplate: route.pathTemplate,
+      ...(route.operationKey !== undefined ? { operationKey: route.operationKey } : {}),
+      ...(stored.semanticOutcome !== undefined ? { semanticOutcome: stored.semanticOutcome } : {}),
       credentialKey: `${stored.credentialKey}${negativeCacheVariantTag(headers.requestHeaders)}`,
       status,
       stateEpoch: stored.stateEpoch,
       exchangeId: stored.exchangeId,
-      reason: `http_${status}`,
+      reason: semantic2xx ? `semantic_${stored.semanticOutcome}:${stored.denialReason ?? 'envelope'}@http_${status}` : `http_${status}`,
       confirmedRoute: route.authoritative,
       stateChanged: false,
       observedAt: stored.observedAt,

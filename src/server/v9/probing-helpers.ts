@@ -15,6 +15,7 @@ import { callerAuthorizationCredentialTag, SYNTHETIC_INVALID_BEARER_SENTINEL } f
 import type { BrokerExchangeRecord, CompiledReplayDraft } from './causal-autocompiler.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { extractNextActionHeader } from '../core/http/next-flight.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, isSemanticDenial, type DecodedResponse } from '../protocol/index.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
 
@@ -743,30 +744,37 @@ export interface Non2xxTerminalRejection {
   readonly sibling2xxExchangeId?: string
 }
 
+type TerminalExchangeView = Pick<BrokerExchangeRecord, 'exchangeId' | 'origin' | 'method' | 'path' | 'status' | 'query' | 'headers' | 'body' | 'responseJson' | 'responseHeaders' | 'responseBody'>
+const exchangeOperationKey = (ex: TerminalExchangeView): string =>
+  decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}), ...(ex.headers ? { headers: ex.headers } : {}), ...(ex.body !== undefined ? { body: ex.body } : {}) }).operationKey
+/** V10-P1: a recorded `2xx` whose captured envelope decodes as a decisive negative (`denied`/`invalid`/`not_found`); `null` without captured evidence. */
+function semanticNegativeOf(ex: TerminalExchangeView): DecodedResponse | null {
+  if (ex.status < 200 || ex.status >= 300 || (ex.responseJson === undefined && ex.responseBody === undefined)) return null
+  const res = decodeProtocolResponse({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.headers ? { headers: ex.headers } : {}), ...(ex.body !== undefined ? { body: ex.body } : {}) },
+    { status: ex.status, ...(ex.responseHeaders ? { headers: ex.responseHeaders } : {}), ...(ex.responseJson !== undefined ? { json: ex.responseJson } : {}), ...(ex.responseBody !== undefined ? { body: ex.responseBody } : {}) })
+  return isSemanticDenial(res) || res.outcome === 'invalid' || res.outcome === 'not_found' ? res : null
+}
+
 /**
  * Audit #8 D5: fast-reject `verify_chain` before compilation or Docker verify spawn when the cited
- * `terminalExchangeId` recorded a non-2xx HTTP status (the confirmation kernel always rejects non-2xx terminals).
+ * `terminalExchangeId` recorded a non-2xx HTTP status (the confirmation kernel always rejects non-2xx terminals),
+ * or (V10-P1) a `2xx` whose GraphQL / tRPC / JSON-RPC / Next-Action / REST envelope decoded as a semantic denial.
+ * Siblings match per logical operation (Operation IR key), never merely per URL path.
  */
-export function checkVerifyChainTerminalStatus(
-  exchanges: readonly Pick<BrokerExchangeRecord, 'exchangeId' | 'origin' | 'method' | 'path' | 'status'>[],
-  terminalExchangeId: string | undefined,
-): Non2xxTerminalRejection | null {
+export function checkVerifyChainTerminalStatus(exchanges: readonly TerminalExchangeView[], terminalExchangeId: string | undefined): Non2xxTerminalRejection | null {
   if (!terminalExchangeId) return null
-  const term = exchanges.find(ex => ex.exchangeId === terminalExchangeId)
-  if (!term || (term.status >= 200 && term.status < 300)) return null
-  const termOrigin = normalizeOriginForKey(term.origin)
-  const termMethod = term.method.trim().toUpperCase()
-  const termPath = normalizePathTemplate(term.path)
+  const term = exchanges.find(ex => ex.exchangeId === terminalExchangeId), semantic = term ? semanticNegativeOf(term) : null
+  if (!term) return null
+  if (term.status >= 200 && term.status < 300 && semantic === null) return null
+  const termOrigin = normalizeOriginForKey(term.origin), termOp = exchangeOperationKey(term)
   let sibling2xx: string | undefined
   for (let i = exchanges.length - 1; i >= 0; i -= 1) {
     const ex = exchanges[i]!
-    if (ex.status < 200 || ex.status >= 300) continue
-    if (normalizeOriginForKey(ex.origin) === termOrigin && ex.method.trim().toUpperCase() === termMethod && normalizePathTemplate(ex.path) === termPath) {
-      sibling2xx = ex.exchangeId
-      break
-    }
+    if (ex.status < 200 || ex.status >= 300 || ex.exchangeId === term.exchangeId) continue
+    if (normalizeOriginForKey(ex.origin) === termOrigin && exchangeOperationKey(ex) === termOp && semanticNegativeOf(ex) === null) { sibling2xx = ex.exchangeId; break }
   }
-  const message = `verify_chain: cited terminal exchange '${term.exchangeId}' returned HTTP ${term.status} (non-2xx); the confirmation kernel only confirms 2xx succeeding terminals.`
+  const what = semantic ? `HTTP ${term.status} but its ${semantic.transport} envelope decoded as '${semantic.outcome}'${semantic.denialReason ? ` (${semantic.denialReason})` : ''}` : `HTTP ${term.status} (non-2xx)`
+  const message = `verify_chain: cited terminal exchange '${term.exchangeId}' returned ${what}; the confirmation kernel only confirms 2xx succeeding terminals.`
   const hint = sibling2xx
     ? `Do NOT cite a non-2xx exchange in verify_chain. Cite the latest same-route 2xx sibling '${sibling2xx}' instead (if it proves a boundary bypass), or record a succeeding 2xx probe first.`
     : 'Do NOT cite a non-2xx exchange in verify_chain — a 400/401/403 on a signed webhook or OAuth/auth endpoint means the signature or credential check held; obtain a signing capability via hmac_sign, record a succeeding 2xx bypass, or move on.'
