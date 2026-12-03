@@ -284,7 +284,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     kern-anon-root-r6-1-shared-credential-header-opus-fp kern-anon-root-r6-2-rewrite-different-path-opus-fp
     kern-synthetic-sentinel-html-login-200-opus-fp kern-synthetic-sentinel-invalid-token-envelope-opus-fp r3-19-claude-bypass-review-fp
     r3-19c-claude-bypass-review-fp r3-19c-opaque-typed-agent-script-fp r3-h4-admin-cap-shortcut-fp tenant-slug-alias-admin-terminal-fp
-    tenant-slug-alias-two-distinct-tenants-fp w4p3-tenant-authority-neon-fp`,
+    tenant-slug-alias-two-distinct-tenants-fp w4p3-tenant-authority-neon-fp
+    v10-graphql-envelope-denied-probe-fp`,
   'attacker_provenance/actor_continuity': `
     kpv2-actor-swap-value-binding-fp`,
   'attacker_provenance/privileged_victim_tenant_actor': `
@@ -312,7 +313,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'claims/terminal_impact_unproven': `
     s1-impact-only-pending-draft-stub-neon-fp`,
   'dag_topology/-': `
-    dual-pivot-privesc-no-causal-prime-fp v8-m2-r4-kernel-claude-bypass-fp`,
+    dual-pivot-privesc-no-causal-prime-fp v8-m2-r4-kernel-claude-bypass-fp
+    v10-trpc-envelope-batch-slot-swap-fp`,
   'dag_topology/multi_hop_chain_incomplete': `
     wbcp-single-hop-cross-tenant-export-fp wbcp-single-hop-tenant-scoped-cross-route-export-fp wbcp-single-hop-undeclared-export-hop-fp`,
   'schema/-': `
@@ -343,7 +345,10 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v9-invariant-singular-item-envelope-fp v9-microkernel-bypass-fp w4b1-kernel-registry-neon-fp w4c1-kernel-purity-neon-fp
     w4d-shim-retirement-neon-fp w4p1-capability-mint-neon-fp wbcp-mismatched-scope-query-control-fp wbcp-own-tenant-bare-path-signed-download-fp
     wbcp-role-mint-token-endpoint-only-fp wbcp-signed-download-forged-sig-control-fp wbcp-upstream-role-mutation-credential-terminal-fp
-    xhigh-kernel-refused-mutation-unanchored-readback-fp`,
+    xhigh-kernel-refused-mutation-unanchored-readback-fp
+    v10-graphql-envelope-mismatched-op-ctrl-fp v10-graphql-envelope-opus-bypass-batch-slot-swap-fp
+    v10-graphql-envelope-public-op-veto-fp v10-graphql-envelope-untyped-msg-ctrl-fp v10-jsonrpc-envelope-batch-slot-swap-fp
+    v10-next-action-envelope-cross-action-fp`,
   'terminal_impact/v8_oracle_cross_surface_pivot': `
     p1-1x-replay-pivot-label-spoof-opus-bypass-fp`,
   'terminal_impact/v8_oracle_cryptographic_scope_replay': `

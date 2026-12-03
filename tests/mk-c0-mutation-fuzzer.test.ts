@@ -355,11 +355,8 @@ const MUTATIONS: readonly Mutation[] = [
 const KNOWN_SURVIVORS: ReadonlyArray<{ mutation: string; disposition: 'by_design' | 'open_gap'; invariant: string; cases: string }> = [
   { mutation: 'probe_soft_deny_denial_body', disposition: 'open_gap',
     invariant: 'A 2xx probe/readback carrying the byte-identical 401/403 control denial body is a status-only divergence; authz-family oracles still confirm.',
-    cases: `auth-bypass-header-tp bfla-vertical-tp cross-tenant-bola-tp dual-tenant-mutation-with-readback-tp ephemeral-query-bound-control-tp
-      kco-third-tenant-export-dual-member-tp kde-job-id-export-owner-tp kern-anon-root-xff-bound-control-tp kernel-singular-doc-substantive-content-tp
-      kpv2-csv-foreign-tenant-readback-tp kpv2-other-member-entity-bfla-tp r3-11-cross-tenant-read-tp r3-13-oracle-spec-canonical-authz-tp
-      spu-stale-invite-elevated-admin-read-tp tenant-slug-alias-dual-pivot-tp v9-invariant-singular-item-substantive-tp
-      wbcp-bare-path-control-signed-download-tp wbcp-placeholder-ephemeral-control-signed-download-tp webhook-inline-hmac-tp` },
+    cases: `auth-bypass-header-tp bfla-vertical-tp cross-tenant-bola-tp r3-11-cross-tenant-read-tp r3-13-oracle-spec-canonical-authz-tp
+      spu-stale-invite-elevated-admin-read-tp webhook-inline-hmac-tp` },
   { mutation: 'probe_target_evidence_dropped', disposition: 'open_gap',
     invariant: 'evaluateClaims authorization impact confirms a 2xx probe with an empty body (no resourceTenant disclosure required).',
     cases: 'cross-tenant-bola-tp r3-11-cross-tenant-read-tp r3-13-oracle-spec-canonical-authz-tp' },

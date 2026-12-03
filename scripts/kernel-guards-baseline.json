@@ -6,12 +6,12 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 52,
-    "totalBytes": 2320479,
-    "over35KB": 19,
-    "over160CharLines": 1863,
+    "manifestFiles": 59,
+    "totalBytes": 2418512,
+    "over35KB": 20,
+    "over160CharLines": 1936,
     "is2xxCopies": 17,
-    "deniedStatusCopies": 29
+    "deniedStatusCopies": 31
   },
   "files": {
     "src/server/causal-proof-compiler.ts": {
@@ -29,7 +29,7 @@
       "deniedStatusCopies": 2
     },
     "src/server/composite-receipt.ts": {
-      "bytes": 135076,
+      "bytes": 135887,
       "longLines": 279,
       "maxLineLength": 4408,
       "is2xxCopies": 1,
@@ -53,6 +53,13 @@
       "bytes": 6105,
       "longLines": 0,
       "maxLineLength": 119,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/core/url/path-shape.ts": {
+      "bytes": 1541,
+      "longLines": 0,
+      "maxLineLength": 120,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -127,9 +134,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/invariants/victim-setup-idor.ts": {
-      "bytes": 53727,
-      "longLines": 65,
-      "maxLineLength": 589,
+      "bytes": 67880,
+      "longLines": 98,
+      "maxLineLength": 597,
       "is2xxCopies": 1,
       "deniedStatusCopies": 1
     },
@@ -141,9 +148,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/sca-corroborated-cve.ts": {
-      "bytes": 32523,
-      "longLines": 41,
-      "maxLineLength": 320,
+      "bytes": 43030,
+      "longLines": 54,
+      "maxLineLength": 344,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -302,8 +309,8 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-kernel/publicness.ts": {
-      "bytes": 25954,
-      "longLines": 4,
+      "bytes": 29808,
+      "longLines": 6,
       "maxLineLength": 272,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
@@ -321,6 +328,48 @@
       "maxLineLength": 630,
       "is2xxCopies": 1,
       "deniedStatusCopies": 1
+    },
+    "src/server/protocol/codecs/graphql.ts": {
+      "bytes": 21104,
+      "longLines": 9,
+      "maxLineLength": 189,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/protocol/codecs/jsonrpc-ws.ts": {
+      "bytes": 8841,
+      "longLines": 6,
+      "maxLineLength": 579,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/protocol/codecs/next-action.ts": {
+      "bytes": 2956,
+      "longLines": 0,
+      "maxLineLength": 134,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/protocol/codecs/rest.ts": {
+      "bytes": 11603,
+      "longLines": 4,
+      "maxLineLength": 312,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 2
+    },
+    "src/server/protocol/codecs/trpc.ts": {
+      "bytes": 5819,
+      "longLines": 0,
+      "maxLineLength": 155,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/protocol/operation-ir.ts": {
+      "bytes": 16844,
+      "longLines": 6,
+      "maxLineLength": 244,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
     },
     "src/server/retest-health.ts": {
       "bytes": 33031,
