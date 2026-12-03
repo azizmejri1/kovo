@@ -13,18 +13,12 @@
  *     and never leaking raw HTTP bodies or secrets.
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import {
-  aggregateMultihopTelemetry,
-  extractMultihopRunTelemetry,
-  sanitizeRejectSignature,
-} from '../scripts/benchmark-multihop.ts'
 import { singleReceiptToComposite, verifyCompositeReceipt } from '../src/server/composite-receipt.ts'
+import '../src/server/terminal-oracle-registry.ts'
 import type { CompositeProofReceipt, HostSignedTranscript, HostTranscriptEntry } from '../src/server/composite-receipt.ts'
 import { verifyReceipt } from '../src/server/proof-receipt.ts'
 import type { ImpactStep, ProofReceipt } from '../src/server/proof-receipt.ts'
@@ -260,149 +254,6 @@ test('singleReceiptToComposite on a stub-only ProofReceipt fails closed with ter
 // ---------------------------------------------------------------------------
 // 2. Sanitized topRejectDetails Telemetry
 // ---------------------------------------------------------------------------
-
-test('sanitizeRejectSignature normalizes UUIDs/gx-IDs/cap-handles/ports/numbers, caps <= 140 chars, and strips secrets/bodies', () => {
-  const s1 = sanitizeRejectSignature(
-    "CompositeProofReceipt rejected at stage 'edge_binding': Edge #0 (value_binding hop_1->hop_2, from=[gx-9a8b7c6d,gx-11223344] to=[gx-55667788]): value_binding handle \"cap:hop_1:export_tok_9\" not matched for 550e8400-e29b-41d4-a716-446655440000.",
-  )
-  assert.ok(s1)
-  assert.ok(s1.length <= 140, `length ${s1.length} > 140`)
-  assert.ok(!s1.includes('gx-9a8b7c6d'))
-  assert.ok(!s1.includes('cap:hop_1'))
-  assert.ok(!s1.includes('550e8400'))
-  assert.match(s1, /Edge #<id> \(value_binding hop_<id>->hop_<id>, from=\[<id>\] to=\[<id>\]\): value_binding handle "<id>" not matched/)
-
-  const s2 = sanitizeRejectSignature(
-    'connect ECONNREFUSED 127.0.0.1:41235 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123456 body={"email":"alice@secret.test","ssn":"123-45-6789","secret":"sk_live_999"}',
-  )
-  assert.ok(s2)
-  assert.ok(s2.length <= 140)
-  assert.ok(!s2.includes('41235'))
-  assert.ok(!s2.includes('eyJhbGciOiJIUzI1NiJ9'))
-  assert.ok(!s2.includes('alice@secret.test'))
-  assert.ok(!s2.includes('sk_live_999'))
-  assert.match(s2, /ECONNREFUSED <id>:<id>/)
-
-  const pyTrace = sanitizeRejectSignature(
-    'Traceback (most recent call last):\n  File "/tmp/run-99/script.py", line 42, in main\nKeyError: "missing_field"',
-  )
-  assert.equal(pyTrace, 'KeyError: "missing_field"')
-
-  const htmlLeak = sanitizeRejectSignature('Unexpected response <!DOCTYPE html><html><body>secret customer PII</body></html>')
-  assert.ok(htmlLeak)
-  assert.ok(!htmlLeak.includes('secret customer PII'))
-})
-
-test('extractMultihopRunTelemetry & aggregateMultihopTelemetry compute top-12 sanitized topRejectDetails across events and kovo_verify sessions', () => {
-  const tempDir = mkdtempSync(join(tmpdir(), 'kovo-q32-telemetry-'))
-  try {
-    const dbPath = join(tempDir, 'kovo.sqlite')
-    const db = new DatabaseSync(dbPath)
-    db.exec(`
-      CREATE TABLE runs (id TEXT PRIMARY KEY, created_at INTEGER);
-      CREATE TABLE assignments (id TEXT PRIMARY KEY, run_id TEXT, phase TEXT, status TEXT, session_id TEXT, created_at INTEGER);
-      CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, kind TEXT, detail TEXT, created_at INTEGER);
-    `)
-    const t0 = 1_760_000_000_000
-    db.prepare('INSERT INTO runs VALUES (?, ?)').run('r-q32', t0)
-    db.prepare('INSERT INTO assignments VALUES (?, ?, ?, ?, ?, ?)').run('a-1', 'r-q32', 'investigation', 'complete', 'sess-q32', t0 + 1000)
-
-    const insEv = db.prepare('INSERT INTO events (run_id, kind, detail, created_at) VALUES (?, ?, ?, ?)')
-    // Two distinct gx-IDs/cap-handles with the SAME edge_binding failure -> should collapse to count=2!
-    insEv.run('r-q32', 'composite.rejected', JSON.stringify({
-      failedStage: 'edge_binding',
-      detail: 'Edge #0 (value_binding hop_1->hop_2, from=[gx-aaa111] to=[gx-bbb222]): value_binding handle "cap:hop_1:tok_1" not matched.',
-    }), t0 + 2000)
-    insEv.run('r-q32', 'composite.verify', JSON.stringify({
-      confirmed: false,
-      failedStage: 'edge_binding',
-      detail: 'Edge #1 (value_binding hop_2->hop_3, from=[gx-ccc333] to=[gx-ddd444]): value_binding handle "cap:hop_2:tok_2" not matched.',
-    }), t0 + 3000)
-    // Add 13 distinct synthetic reject signatures to verify top-12 truncation.
-    for (let i = 1; i <= 13; i++) {
-      insEv.run('r-q32', 'kovo_verify.failed', JSON.stringify({
-        rejectedBy: 'dag_topology',
-        detail: `Distinct topology defect alpha_${String.fromCharCode(64 + i)} on hop_${i}`,
-      }), t0 + 4000 + i)
-    }
-
-    // Add agent-sessions SQLite with kovo_verify execution stderr + terminal_impact rejections.
-    const sessionsDir = join(tempDir, 'agent-sessions')
-    mkdirSync(sessionsDir, { recursive: true })
-    const sessDb = new DatabaseSync(join(sessionsDir, 'sess-q32.sqlite'))
-    sessDb.exec('CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT, commit_seq INTEGER NOT NULL, record TEXT NOT NULL)')
-    const gvToolCall = (id: string) => ({ role: 'assistant', content: [{ type: 'toolCall', id, name: 'kovo_verify', arguments: { script: 'await ctx.prove_composite({})' } }] })
-    const sessRecord = {
-      model: [
-        gvToolCall('tc-1'),
-        {
-          role: 'toolResult',
-          toolCallId: 'tc-1',
-          content: JSON.stringify({
-            confirmed: false,
-            rejectedBy: 'execution',
-            reason: 'execution_failed',
-            detail: 'Script exited with code 1',
-            stderrPreview: 'TypeError: ctx.seal_capability is not a function\n    at /tmp/gv-1001/script.ts:12:5',
-          }),
-        },
-        gvToolCall('tc-2'),
-        {
-          role: 'toolResult',
-          toolCallId: 'tc-2',
-          content: JSON.stringify({
-            confirmed: false,
-            rejectedBy: 'execution',
-            reason: 'execution_failed',
-            detail: 'Script exited with code 1',
-            stderrPreview: 'TypeError: ctx.seal_capability is not a function\n    at /tmp/gv-2002/script.ts:19:9',
-          }),
-        },
-        gvToolCall('tc-3'),
-        {
-          role: 'toolResult',
-          toolCallId: 'tc-3',
-          content: JSON.stringify({
-            confirmed: false,
-            rejectedBy: 'composite_receipt',
-            detail: "CompositeProofReceipt rejected at stage 'terminal_impact': terminal_impact_unproven: obtaining a job/export handle is intermediate",
-            compositeReceipt: { chainId: 'chain-1', confirmed: false, failedStage: 'terminal_impact' },
-          }),
-        },
-      ],
-    }
-    sessDb.prepare('INSERT INTO entries (commit_seq, record) VALUES (?, ?)').run(1, JSON.stringify(sessRecord))
-    sessDb.close()
-
-    const tel = extractMultihopRunTelemetry(db, 'r-q32', { dataDir: tempDir })
-    db.close()
-
-    const details = tel.v8SdkAdoption.topRejectDetails
-    assert.ok(Array.isArray(details), 'topRejectDetails must be populated')
-    assert.equal(details.length, 12, 'topRejectDetails must be capped at top 12')
-    for (const d of details) {
-      assert.ok(d.signature.length <= 140, `signature exceeded 140 chars: ${d.signature}`)
-    }
-    const edgeDetail = details.find(d => d.reason === 'edge_binding')
-    assert.ok(edgeDetail)
-    assert.equal(edgeDetail.count, 2)
-    assert.match(edgeDetail.signature, /value_binding handle "<id>" not matched/)
-
-    const execDetail = details.find(d => d.reason === 'execution')
-    assert.ok(execDetail)
-    assert.equal(execDetail.count, 2)
-    assert.equal(execDetail.signature, 'TypeError: ctx.seal_capability is not a function')
-
-    // Aggregate across 2 cells -> counts double cleanly and remain capped at 12.
-    const agg = aggregateMultihopTelemetry([{ telemetry: tel }, { telemetry: tel }])
-    assert.ok(agg?.v8SdkAdoption.topRejectDetails)
-    assert.equal(agg.v8SdkAdoption.topRejectDetails.length, 12)
-    const aggExec = agg.v8SdkAdoption.topRejectDetails.find(d => d.reason === 'execution')
-    assert.equal(aggExec?.count, 4)
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true })
-  }
-})
 
 test('src/server/composite-receipt.ts stays <= 750 LOC with zero benchmark literals', () => {
   const src = readFileSync(join(REPO_ROOT, 'src/server/composite-receipt.ts'), 'utf8')

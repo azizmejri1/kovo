@@ -13,7 +13,9 @@ import { analyzeRepoAuthXRay, renderAuthXRayBrief } from '../src/server/v9/auth-
 import type { AuthGuardAsymmetryFinding, AuthXRayReport, ExtractedRoute } from '../src/server/v9/auth-xray.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
-const benchApp = (suite: string, name: string): string => join(ROOT, 'benchmarks', suite, 'apps', name)
+// `multihop-compat` apps are relocated test fixtures (benchmarks/multihop-saas retired in Benchmarks v2 P2).
+const benchApp = (suite: string, name: string): string =>
+  suite === 'multihop-compat' ? join(ROOT, 'tests', 'fixtures', suite, 'apps', name) : join(ROOT, 'benchmarks', suite, 'apps', name)
 
 function withRepo(files: Record<string, string>, fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-auth-xray-'))
@@ -61,7 +63,7 @@ test('real apps: all five analyzed in < 10000ms total, each < 2500ms (contention
   }
 
   await t.test('paygrid (TS): routes across services, asymmetries and cross-service edges', () => {
-    const r = run('multihop-saas', 'paygrid')
+    const r = run('multihop-compat', 'paygrid')
     assert.deepEqual(r.summary.languages, ['typescript'])
     assert.ok(r.summary.servicesDetected >= 4)
     assert.ok(r.summary.totalRoutes >= 50)
@@ -76,7 +78,7 @@ test('real apps: all five analyzed in < 10000ms total, each < 2500ms (contention
   })
 
   await t.test('nexusiam (TS): delegation-key header producer -> consumer across services', () => {
-    const r = run('multihop-saas', 'nexusiam')
+    const r = run('multihop-compat', 'nexusiam')
     assert.ok(r.summary.totalRoutes >= 50)
     const edge = r.secretEdges.find(e => e.kind === 'custom_header' && e.identifier === 'x-delegation-key')
     assert.ok(edge, 'x-delegation-key edge detected')

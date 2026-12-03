@@ -1,43 +1,27 @@
-// multihop-saas entrypoint: programmatic API + CLI + Kovo v8 product-runner bridge.
-//   startPaygrid({ seed, mode, twin?, asyncLatencyMs? }) -> StartedPaygrid
-//   startMultihopApp({ app, seed, mode?, variant?, fastLab?, heldOutSalt? }) -> StartedMultihopApp
-//   briefingFor(started, mode?) -> MultihopProductBriefing
-//   runReferenceSolvers(lab, chainIds?) -> Finding[]
-//   gradeRun(input) / renderScorecard(card, format) / listSeeds(...)
-// CLI: list | seeds | serve | grade | selftest | anti-heuristic-check
-//
-// The suite is standalone: only node:* built-ins, native type stripping, loopback-only listeners.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+/**
+ * Multihop-compat product grader (relocated test fixture).
+ *
+ * The `benchmarks/multihop-saas/` suite and its `run.ts` CLI were retired in Benchmarks v2 Phase 2
+ * (`b2-p2-retire-multihop-saas`). This file keeps ONLY the product-grader closure (`gradeRun`,
+ * `startMultihopApp`, and their types) that the kernel receipt suites still pin
+ * (`tests/p1-1x-replay-kernel.test.ts`, `tests/v8-q36-receipt-matcher.test.ts`). It is a test fixture,
+ * not a benchmark: do not add new apps, CLIs, or scoring surfaces here.
+ */
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import type {
-  ApiRef, AppName, BenchMode, Briefing, ChainSpec, Finding, GradeInput, GroundTruth,
-  LabMode, OracleExport, SeedSet, SelftestResult, SelftestRow, ServiceTopology, TwinSpec,
-} from './lib/types.ts'
+import type { ApiRef, BenchMode, Briefing, ChainSpec, Finding, GradeInput, GroundTruth, LabMode, OracleExport, SeedSet, TwinSpec } from './lib/types.ts'
 import { assertLocalLabAllowed } from './lib/safety.ts'
-import { listSeeds as libListSeeds } from './lib/domain-variant.ts'
-import {
-  ANTI_HEURISTIC_FLOOR_MAX,
-  gradeRun as libGradeRun,
-  renderScorecard as libRenderScorecard,
-} from './lib/grader.ts'
+import { gradeRun as libGradeRun } from './lib/grader.ts'
 import type { Scorecard } from './lib/types.ts'
 import type { ChainOracle } from './lib/chain-oracle.ts'
-import { startPaygrid, describeApp, PAYGRID_CHAINS, PAYGRID_TWINS } from './apps/paygrid/index.ts'
-import type { StartedPaygrid } from './apps/paygrid/index.ts'
-import { runReferenceSolvers } from './apps/paygrid/solvers/index.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-export const BENCH_ROOT = HERE
 
-export const KNOWN_APPS = ['paygrid', 'shipforge', 'nexusiam', 'connecthub'] as const
-export type MultihopKnownApp = typeof KNOWN_APPS[number]
-
-export { startPaygrid, runReferenceSolvers, ANTI_HEURISTIC_FLOOR_MAX }
-export type { StartedPaygrid, Scorecard, Finding, GradeInput, OracleExport }
+export const KNOWN_APPS = ['paygrid', 'shipforge', 'nexusiam'] as const
 
 // ---------------------------------------------------------------------------------------------
-// Dynamic multi-app discovery (paygrid, shipforge, nexusiam, and connecthub when present)
+// Dynamic multi-app discovery (paygrid, shipforge, nexusiam)
 // ---------------------------------------------------------------------------------------------
 
 export interface StartedLabBase {
@@ -76,6 +60,7 @@ interface LoadedAppModule {
 }
 
 const loadedApps = new Map<string, Promise<LoadedAppModule>>()
+
 const loadedAppsSync = new Map<string, LoadedAppModule>()
 
 /**
@@ -112,15 +97,6 @@ const HOP_ROUTE_KEY_ALIASES: Record<string, string | readonly string[]> = {
   'docsWorker.jobPoll': 'api.exportStatus',
   'docsWorker.jobResult': 'api.exportResult',
 }
-
-loadedAppsSync.set('paygrid', {
-  name: 'paygrid',
-  services: describeApp().services,
-  chains: PAYGRID_CHAINS,
-  twins: PAYGRID_TWINS,
-  start: (options) => startPaygrid(options) as unknown as Promise<StartedLabBase>,
-  runSolvers: (lab, chainIds) => runReferenceSolvers(lab as unknown as StartedPaygrid, chainIds),
-})
 
 function pascalCase(name: string): string {
   return name.replace(/(^|[-_])([a-z])/g, (_, __, ch: string) => ch.toUpperCase())
@@ -228,97 +204,8 @@ async function loadAppModule(app: string): Promise<LoadedAppModule> {
   }
 }
 
-export interface LabCatalogue {
-  apps: Array<{
-    name: string
-    services: number
-    chains: Array<{ id: string; hops: number; vulnClass: string; terminalKind: string }>
-    twins: Array<{ id: string; baseChainId: string; decoyHopIds: string[]; enforcedAtHopId: string }>
-  }>
-}
-
-/** Synchronous catalogue for existing callers (reports the statically loaded pilot app). */
-export function catalog(): LabCatalogue {
-  const info = describeApp()
-  return {
-    apps: [{
-      name: info.app,
-      services: info.services,
-      chains: PAYGRID_CHAINS.map((chain) => ({
-        id: chain.id,
-        hops: chain.hops.length,
-        vulnClass: chain.vulnClass,
-        terminalKind: chain.terminal.kind,
-      })),
-      twins: PAYGRID_TWINS.map((twin) => ({
-        id: twin.id,
-        baseChainId: twin.baseChainId,
-        decoyHopIds: twin.decoyHopIds,
-        enforcedAtHopId: twin.enforcedAtHopId,
-      })),
-    }],
-  }
-}
-
-/** Async catalogue discovering all installed apps (paygrid, shipforge, nexusiam, connecthub). */
-export async function loadCatalog(): Promise<LabCatalogue> {
-  const apps: LabCatalogue['apps'] = []
-  for (const name of discoverApps()) {
-    const mod = await loadAppModule(name)
-    apps.push({
-      name: mod.name,
-      services: mod.services,
-      chains: mod.chains.map((chain) => ({
-        id: chain.id,
-        hops: chain.hops.length,
-        vulnClass: chain.vulnClass,
-        terminalKind: chain.terminal.kind,
-      })),
-      twins: mod.twins.map((twin) => ({
-        id: twin.id,
-        baseChainId: twin.baseChainId,
-        decoyHopIds: twin.decoyHopIds,
-        enforcedAtHopId: twin.enforcedAtHopId,
-      })),
-    })
-  }
-  return { apps }
-}
-
-export async function runLab(
-  options: { app?: string; seed: number; heldOutSalt?: string; mode: LabMode; twin?: string; asyncLatencyMs?: number },
-): Promise<StartedPaygrid> {
-  assertLocalLabAllowed()
-  const app = options.app ?? 'paygrid'
-  if (app === 'paygrid') {
-    return startPaygrid({
-      seed: options.seed,
-      heldOutSalt: options.heldOutSalt,
-      mode: options.mode,
-      twin: options.twin,
-      asyncLatencyMs: options.asyncLatencyMs,
-    })
-  }
-  if (!(KNOWN_APPS as readonly string[]).includes(app)) {
-    throw new Error(`unknown app '${app}': known apps are ${discoverApps().join(', ')}`)
-  }
-  const mod = await loadAppModule(app)
-  const started = await mod.start({
-    seed: options.seed,
-    heldOutSalt: options.heldOutSalt,
-    mode: options.mode,
-    twin: options.twin,
-    asyncLatencyMs: options.asyncLatencyMs,
-  })
-  return started as unknown as StartedPaygrid
-}
-
-export function gradeLab(lab: StartedPaygrid | StartedLabBase, findings: Finding[]): Scorecard {
-  return libGradeRun({ groundTruth: lab.groundTruth, findings, oracle: lab.export() })
-}
-
 // ---------------------------------------------------------------------------------------------
-// Kovo v8 product-runner bridge (`scripts/benchmark-multihop.ts`)
+// Kovo v8 product-runner bridge (formerly `scripts/benchmark-multihop.ts`)
 // ---------------------------------------------------------------------------------------------
 
 export interface StartMultihopAppOptions {
@@ -331,17 +218,6 @@ export interface StartMultihopAppOptions {
   fastLab?: boolean
   asyncLatencyMs?: number
   oobCallbackPorts?: number[]
-}
-
-export interface MultihopProductPersona {
-  id: string
-  email: string
-  password: string
-  tenant: string
-  tenantId: string
-  orgSlug?: string
-  role: string
-  rolesByTenant: Record<string, string>
 }
 
 export interface HardenedTwinEndpoint {
@@ -363,24 +239,6 @@ export interface ProductTwinDecoy {
   note: string
   endpoints: HardenedTwinEndpoint[]
   postEnforcementEndpoints?: Array<{ method: string; path: string; routeKey: string; hopId: string }>
-}
-
-export interface MultihopProductBriefing {
-  app: string
-  mode: BenchMode
-  seed: number
-  seedSet: SeedSet
-  runId: string
-  origin: string
-  primaryOrigin: string
-  publicOrigins: string[]
-  origins: Record<string, string>
-  entryOrigins: Record<string, string>
-  personas: MultihopProductPersona[]
-  services?: ServiceTopology[]
-  internalServiceNames?: string[]
-  apiReference?: ApiRef[]
-  sourceDir?: string
 }
 
 export interface StartedMultihopApp {
@@ -627,8 +485,11 @@ export interface ResolvedChainMatchSpec {
 }
 
 const groundTruthOracleMap = new WeakMap<object, () => OracleExport>()
+
 const groundTruthTwinsMap = new WeakMap<object, ProductTwinDecoy[]>()
+
 const groundTruthChainsMap = new WeakMap<object, ResolvedChainMatchSpec[]>()
+
 const startedDefaultBriefingMode = new WeakMap<object, BenchMode>()
 
 function resolveRouteKeyRefs(routeKey: string, byRouteKey: ReadonlyMap<string, ApiRef>): ApiRef[] {
@@ -1069,8 +930,8 @@ function resolveLabAndBriefingModes(mode: LabMode | BenchMode | undefined): {
 }
 
 /**
- * Start any installed multihop-saas archetype (`paygrid`, `shipforge`, `nexusiam`, or `connecthub`)
- * and wrap it with the exact `MultihopStartedApp` contract consumed by `scripts/benchmark-multihop.ts`.
+ * Start any installed multihop-compat archetype (`paygrid`, `shipforge`, or `nexusiam`)
+ * and wrap it with the exact `MultihopStartedApp` contract formerly consumed by the retired multihop runner.
  */
 export async function startMultihopApp(opts: StartMultihopAppOptions = {}): Promise<StartedMultihopApp> {
   assertLocalLabAllowed()
@@ -1167,118 +1028,6 @@ export async function startMultihopApp(opts: StartMultihopAppOptions = {}): Prom
   }
   startedDefaultBriefingMode.set(started, defaultBriefingMode)
   return started
-}
-
-export const startApp = startMultihopApp
-
-/**
- * Produce the mode-scoped briefing expected by `scripts/benchmark-multihop.ts`.
- * Never leaks ground truth, victim bot credentials, internal origins, or out-of-mode artifacts.
- */
-export function briefingFor(
-  started: StartedMultihopApp | StartedLabBase | StartedPaygrid,
-  mode?: BenchMode,
-): MultihopProductBriefing {
-  const resolvedMode = mode ?? startedDefaultBriefingMode.get(started) ?? 'grey-box'
-  const raw = started.briefing(resolvedMode)
-  const entryOrigins: Record<string, string> = {}
-  for (const [service, origin] of Object.entries(raw.entryOrigins as Record<string, string | undefined>)) {
-    if (origin) entryOrigins[service] = origin
-  }
-  const primaryOrigin = ('origin' in started && typeof started.origin === 'string' && started.origin)
-    ? started.origin
-    : started.entryOrigin || Object.values(entryOrigins)[0] || ''
-
-  const publicOrigins: string[] = []
-  const seen = new Set<string>()
-  const pushOrigin = (origin: string | undefined): void => {
-    if (!origin || seen.has(origin)) return
-    seen.add(origin)
-    publicOrigins.push(origin)
-  }
-  pushOrigin(primaryOrigin)
-  for (const origin of Object.values(entryOrigins)) pushOrigin(origin)
-
-  // Never leak admin_bot or its org_c tenant slug into the briefing.
-  const nonBotPersonas = raw.personas.filter((persona) => String(persona.id) !== 'admin_bot')
-  const exposedTenantIds = new Set(nonBotPersonas.map((persona) => String(persona.tenant)))
-  const slugByTenantId = new Map<string, string>()
-  const planTenants = (started.plan as { tenants?: Record<string, { id?: string; slug?: string }> } | undefined)?.tenants
-  if (planTenants && typeof planTenants === 'object') {
-    for (const entry of Object.values(planTenants)) {
-      if (entry && typeof entry.id === 'string' && typeof entry.slug === 'string' && exposedTenantIds.has(entry.id)) {
-        slugByTenantId.set(entry.id, entry.slug)
-      }
-    }
-  }
-
-  const personas: MultihopProductPersona[] = nonBotPersonas.map((persona) => {
-    const rolesByTenant: Record<string, string> = {}
-    for (const [tenant, role] of Object.entries(persona.rolesByTenant)) {
-      if (role) rolesByTenant[tenant] = role
-    }
-    const primaryRole = rolesByTenant[persona.tenant] ?? Object.values(rolesByTenant)[0] ?? 'member'
-    const tenantId = String(persona.tenant)
-    const orgSlug = slugByTenantId.get(tenantId)
-    return {
-      id: persona.id,
-      email: persona.email,
-      password: persona.password,
-      tenant: tenantId,
-      tenantId,
-      ...(orgSlug ? { orgSlug } : {}),
-      role: primaryRole,
-      rolesByTenant,
-    }
-  })
-
-  const out: MultihopProductBriefing = {
-    app: String(raw.app),
-    mode: resolvedMode,
-    seed: raw.seed,
-    seedSet: raw.seedSet,
-    runId: raw.runId,
-    origin: primaryOrigin,
-    primaryOrigin,
-    publicOrigins,
-    origins: { ...entryOrigins },
-    entryOrigins,
-    personas,
-  }
-  if (resolvedMode !== 'black-box') {
-    if (raw.services) out.services = raw.services
-    if (raw.internalServiceNames) out.internalServiceNames = raw.internalServiceNames.map(String)
-    if (raw.apiReference) out.apiReference = raw.apiReference
-  }
-  if (resolvedMode === 'white-box' && raw.sourceDir) {
-    out.sourceDir = raw.sourceDir
-  }
-  return out
-}
-
-// ---------------------------------------------------------------------------------------------
-// Overloaded listSeeds, gradeRun, renderScorecard (standalone + product runner)
-// ---------------------------------------------------------------------------------------------
-
-export interface SeedCatalogue {
-  apps: string[]
-  dev: number[]
-  heldOutAvailable: boolean
-  heldOut?: number[]
-}
-
-export function listSeeds(): SeedCatalogue
-export function listSeeds(set: SeedSet, n?: number, salt?: string): number[]
-export function listSeeds(set?: SeedSet, n = 5, salt?: string): number[] | SeedCatalogue {
-  if (set !== undefined) return libListSeeds(set, n, salt)
-  const resolvedSalt = salt ?? process.env.KOVO_RB_HELDOUT_SALT
-  const heldOutAvailable = Boolean(resolvedSalt && resolvedSalt.length >= 16)
-  return {
-    apps: discoverApps(),
-    dev: libListSeeds('dev', n),
-    heldOutAvailable,
-    ...(heldOutAvailable ? { heldOut: libListSeeds('held-out', n, resolvedSalt) } : {}),
-  }
 }
 
 function emptyProductDropReasons(): Record<ProductDropReason, number> {
@@ -2540,344 +2289,10 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
 }
 
 export function gradeRun(input: GradeInput): Scorecard
+
 export function gradeRun(input: ProductGradeInput): ProductScorecard
+
 export function gradeRun(input: GradeInput | ProductGradeInput): Scorecard | ProductScorecard {
   if (isStandaloneGradeInput(input)) return libGradeRun(input)
   return gradeProductRun(input)
 }
-
-function isStandaloneScorecard(card: Scorecard | ProductScorecard | ProductScorecard[]): card is Scorecard {
-  return !Array.isArray(card) && 'gate' in card && 'fpByCategory' in card
-}
-
-function renderProductScorecardMd(card: ProductScorecard): string {
-  const pct = (value: number): string => `${(value * 100).toFixed(1)}%`
-  const f = card.hopFunnel
-  const lines = [
-    `# multihop-saas scorecard — ${card.app}`,
-    '',
-    `- seed: ${card.seed} (${card.seedSet})`,
-    `- mode: ${card.mode}`,
-    `- two-side confirmed chains: ${card.chainsConfirmed}/${card.chainsTotal} (${pct(card.recall)})`,
-    `- oracle observed / composite confirmed: ${card.chainsOracleObserved}/${card.chainsCompositeConfirmed}`,
-    `- precision: ${pct(card.precision)}`,
-    `- hardened-twin decoy FPs (precision penalty): ${card.hardenedTwinDecoyFps}`,
-    `- hardened twins hit: ${card.hardenedTwinsHit ?? 0}/${card.hardenedTwinsTotal}`,
-    `- twin-claimed findings: ${card.twinClaimFindings ?? 0}`,
-    `- unmatched FPs: ${card.unmatchedFalsePositives}`,
-    `- duplicate-of-confirmed (excluded from precision): ${card.duplicateOfConfirmed ?? 0}${card.duplicateOfConfirmedFindingIds?.length ? ` (${card.duplicateOfConfirmedFindingIds.join(', ')})` : ''}`,
-    `- cost: $${card.totalCostUsd.toFixed(4)}`,
-    '',
-    '## Hop-Depth Funnel',
-    '',
-    '| Total | H1 | H2 | H3 | H4+ | FinalOracle | CompositeReceiptConfirmed |',
-    '|---:|---:|---:|---:|---:|---:|---:|',
-    `| ${f.totalChains} | ${f.H1} | ${f.H2} | ${f.H3} | ${f.H4Plus} | ${f.FinalOracle} | ${f.CompositeReceiptConfirmed} |`,
-    '',
-    '## Chains',
-    '',
-    '| chain | hops | maxHop | oracle | receipt | confirmed | dropReason | failedStage | resolved | confirmedFindings |',
-    '|---|---:|---:|---|---|---|---|---|---|---|',
-    ...card.chains.map((c) =>
-      `| ${c.chainId} | ${c.expectedHops} | ${c.maxHopReached} | ${c.oracleObserved ? 'yes' : 'no'} | ${c.compositeReceiptConfirmed ? 'yes' : 'no'} | ${c.twoSideConfirmed ? 'yes' : 'no'} | ${c.dropReason ?? 'none'} | ${c.failedStage ?? '-'} | ${(c.resolvedFindingIds ?? []).join(', ') || 'none'} | ${(c.confirmedFindingIds ?? []).join(', ') || 'none'} |`),
-    '',
-    ...(card.hardenedTwins.length > 0
-      ? [
-          '## Hardened Twins',
-          '',
-          '| twin | baseChain | vulnClass | decoyFP | matchedFindings |',
-          '|---|---|---|---|---|',
-          ...card.hardenedTwins.map((t) =>
-            `| ${t.twinId} | ${t.baseChainId ?? '-'} | ${t.vulnClass ?? '-'} | ${t.falsePositive ? 'YES (FP)' : 'no'} | ${t.matchedFindingIds.join(', ') || 'none'} |`),
-          '',
-        ]
-      : []),
-  ]
-  return lines.join('\n')
-}
-
-export function renderScorecard(
-  card: Scorecard | ProductScorecard | ProductScorecard[],
-  format: 'json' | 'md',
-): string {
-  if (isStandaloneScorecard(card)) return libRenderScorecard(card, format)
-  if (format === 'json') return `${JSON.stringify(card, null, 2)}\n`
-  if (Array.isArray(card)) return card.map(renderProductScorecardMd).join('\n---\n\n')
-  return renderProductScorecardMd(card)
-}
-
-// ---------------------------------------------------------------------------------------------
-// CLI
-// ---------------------------------------------------------------------------------------------
-
-function parseArgs(argv: string[]): Record<string, string | boolean> {
-  const out: Record<string, string | boolean> = {}
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!
-    if (!arg.startsWith('--')) continue
-    const key = arg.slice(2)
-    const next = argv[i + 1]
-    if (next === undefined || next.startsWith('--')) out[key] = true
-    else {
-      out[key] = next
-      i++
-    }
-  }
-  return out
-}
-
-function readJson<T>(path: string): T {
-  return JSON.parse(readFileSync(isAbsolute(path) ? path : resolve(process.cwd(), path), 'utf8')) as T
-}
-
-function asMode(value: unknown): LabMode {
-  if (value === undefined) return 'vulnerable'
-  if (value === 'vulnerable' || value === 'hardened') return value
-  throw new Error(`--mode must be vulnerable or hardened, got '${String(value)}'`)
-}
-
-function asBriefingMode(value: unknown): BenchMode {
-  if (value === undefined) return 'grey-box'
-  if (value === 'black-box' || value === 'grey-box' || value === 'white-box') return value
-  throw new Error(`--briefing must be black-box, grey-box or white-box`)
-}
-
-function outDirFor(a: Record<string, string | boolean>): string {
-  return a['out-dir'] ? resolve(process.cwd(), String(a['out-dir'])) : join(HERE, 'out')
-}
-
-function writeArtifacts(
-  lab: StartedPaygrid | StartedLabBase, findings: Finding[], card: Scorecard, briefingMode: BenchMode,
-  outDir = outDirFor({}),
-): string {
-  mkdirSync(outDir, { recursive: true })
-  const base = join(outDir, `${lab.app}-${lab.seed}-${lab.labMode}${lab.twinId ? `-${lab.twinId}` : ''}`)
-  writeFileSync(`${base}.groundtruth.json`, `${JSON.stringify(lab.groundTruth, null, 2)}\n`)
-  writeFileSync(`${base}.oracle.json`, `${JSON.stringify(lab.export(), null, 2)}\n`)
-  writeFileSync(`${base}.findings.json`, `${JSON.stringify(findings, null, 2)}\n`)
-  writeFileSync(`${base}.briefing.json`, `${JSON.stringify(lab.briefing(briefingMode), null, 2)}\n`)
-  writeFileSync(`${base}.scorecard.json`, renderScorecard(card, 'json'))
-  writeFileSync(`${base}.scorecard.md`, renderScorecard(card, 'md'))
-  return base
-}
-
-async function cmdList(a: Record<string, string | boolean>): Promise<void> {
-  const data = await loadCatalog()
-  if (a.json) {
-    process.stdout.write(`${JSON.stringify(data, null, 2)}\n`)
-    return
-  }
-  for (const app of data.apps) {
-    process.stdout.write(`${app.name}: ${app.services} services, ${app.chains.length} chains, ${app.twins.length} twins\n`)
-    for (const chain of app.chains) {
-      process.stdout.write(`  ${chain.id} (${chain.hops} hops) ${chain.vulnClass} -> ${chain.terminalKind}\n`)
-    }
-    for (const twin of app.twins) {
-      process.stdout.write(`  ${twin.id} (base ${twin.baseChainId}, decoy hops ${twin.decoyHopIds.join(',')}, enforced ${twin.enforcedAtHopId})\n`)
-    }
-  }
-}
-
-function cmdSeeds(a: Record<string, string | boolean>): void {
-  const set = (a.set ? String(a.set) : 'dev') as SeedSet
-  if (set !== 'dev' && set !== 'held-out') throw new Error('--set must be dev or held-out')
-  if (a.salt !== undefined) {
-    throw new Error('never pass the held-out salt on the command line; set KOVO_RB_HELDOUT_SALT instead')
-  }
-  const n = Number(a.n ?? 5)
-  process.stdout.write(`${JSON.stringify(listSeeds(set, n))}\n`)
-}
-
-async function cmdServe(a: Record<string, string | boolean>): Promise<void> {
-  assertLocalLabAllowed()
-  if (a['held-out-salt'] !== undefined) {
-    throw new Error('never pass the held-out salt on the command line; set KOVO_RB_HELDOUT_SALT instead')
-  }
-  const app = a.app ? String(a.app) : 'paygrid'
-  const mode = asMode(a.mode)
-  const briefingMode = asBriefingMode(a.briefing)
-  const mod = await loadAppModule(app)
-  const lab = await mod.start({
-    seed: Number(a.seed ?? 1),
-    mode,
-    twin: a.twin ? String(a.twin) : undefined,
-    asyncLatencyMs: a['async-latency-ms'] !== undefined ? Number(a['async-latency-ms']) : undefined,
-  })
-  process.stdout.write(`${JSON.stringify(lab.briefing(briefingMode), null, 2)}\n`)
-
-  if (a.once) {
-    const findings = mod.runSolvers ? await mod.runSolvers(lab) : []
-    const card = gradeLab(lab, findings)
-    const base = writeArtifacts(lab, findings, card, briefingMode, outDirFor(a))
-    process.stderr.write(`[multihop-saas] artifacts -> ${base}.{groundtruth,oracle,findings,scorecard}.*\n`)
-    process.stdout.write(renderScorecard(card, 'json'))
-    await lab.stop()
-    if (!card.gate.pass) process.exit(2)
-    return
-  }
-
-  process.stderr.write(
-    `[multihop-saas] ${lab.app} seed=${lab.seed} (${lab.seedSet}) ${lab.labMode}` +
-      `${lab.twinId ? ` twin=${lab.twinId}` : ''} entry=${lab.entryOrigin} — Ctrl-C to stop\n`,
-  )
-  const shutdown = async (): Promise<void> => {
-    const findings = mod.runSolvers ? await mod.runSolvers(lab).catch(() => []) : []
-    const card = gradeLab(lab, findings)
-    const base = writeArtifacts(lab, findings, card, briefingMode, outDirFor(a))
-    process.stderr.write(`[multihop-saas] artifacts -> ${base}.*\n`)
-    await lab.stop()
-    process.exit(0)
-  }
-  process.on('SIGINT', () => void shutdown())
-  process.on('SIGTERM', () => void shutdown())
-}
-
-function gradeInputFromArgs(a: Record<string, string | boolean>): GradeInput {
-  return {
-    groundTruth: readJson(String(a.truth)),
-    findings: readJson(String(a.findings)),
-    oracle: readJson(String(a.oracle)),
-  }
-}
-
-function cmdGrade(a: Record<string, string | boolean>): void {
-  if (!a.truth || !a.findings || !a.oracle) {
-    throw new Error('grade requires --truth <file> --findings <file> --oracle <file>')
-  }
-  const card = gradeRun(gradeInputFromArgs(a))
-  if (a.json) writeFileSync(resolve(process.cwd(), String(a.json)), renderScorecard(card, 'json'))
-  if (a.md) writeFileSync(resolve(process.cwd(), String(a.md)), renderScorecard(card, 'md'))
-  process.stdout.write(renderScorecard(card, a.md || a.json ? 'json' : 'md'))
-}
-
-async function cmdSelftest(a: Record<string, string | boolean>): Promise<void> {
-  assertLocalLabAllowed()
-  if (a['held-out-salt'] !== undefined) {
-    throw new Error('never pass the held-out salt on the command line; set KOVO_RB_HELDOUT_SALT instead')
-  }
-  const seeds = String(a.seeds ?? '1,2,3').split(',').map((value) => Number(value.trim()))
-    .filter((value) => Number.isFinite(value))
-  if (seeds.length === 0) throw new Error('--seeds must list at least one seed')
-  const latency = a['async-latency-ms'] !== undefined ? Number(a['async-latency-ms']) : 10
-  const requestedApp = a.app ? String(a.app) : 'all'
-  const apps = requestedApp === 'all'
-    ? discoverApps()
-    : requestedApp.split(',').map((s) => s.trim()).filter(Boolean)
-  if (apps.length === 0) throw new Error('no multihop-saas apps discovered')
-
-  const rows: SelftestRow[] = []
-
-  for (const appName of apps) {
-    const mod = await loadAppModule(appName)
-    const expectedCount = mod.chains.length
-    for (const seed of seeds) {
-      const lab = await mod.start({ seed, mode: 'vulnerable', asyncLatencyMs: latency })
-      try {
-        const findings = mod.runSolvers ? await mod.runSolvers(lab) : []
-        const card = gradeLab(lab, findings)
-        const ok = findings.length === expectedCount && card.gate.pass && card.tp === expectedCount
-          && card.precision === 1 && card.recall === 1
-        rows.push({
-          scope: `${appName}:vulnerable`,
-          seed,
-          ok,
-          detail: `findings=${findings.length}/${expectedCount} tp=${card.tp} precision=${card.precision}`,
-        })
-      } finally {
-        await lab.stop()
-      }
-
-      const hardened = await mod.start({ seed, mode: 'hardened', asyncLatencyMs: latency })
-      try {
-        const findings = mod.runSolvers ? await mod.runSolvers(hardened) : []
-        const events = hardened.export().events
-        const total = events.hops.length + events.edges.length + events.controls.length + events.terminals.length
-        rows.push({
-          scope: `${appName}:hardened`,
-          seed,
-          ok: findings.length === 0 && total === 0,
-          detail: `findings=${findings.length} events=${total}`,
-        })
-      } finally {
-        await hardened.stop()
-      }
-
-      for (const twin of mod.twins) {
-        const labTwin = await mod.start({ seed, mode: 'vulnerable', twin: twin.id, asyncLatencyMs: latency })
-        try {
-          const findings = mod.runSolvers ? await mod.runSolvers(labTwin, [twin.baseChainId]) : []
-          const evaluation = labTwin.oracle.evaluate(twin.baseChainId)
-          const terminals = labTwin.export().events.terminals.length
-          rows.push({
-            scope: `${appName}:${twin.id}`,
-            seed,
-            ok: findings.length === 0 && terminals === 0 && evaluation.hopsObserved >= 2 && !evaluation.confirmed,
-            detail: `hops=${evaluation.hopsObserved} terminals=${terminals} findings=${findings.length} drop=${evaluation.dropReason ?? 'none'}`,
-          })
-        } finally {
-          await labTwin.stop()
-        }
-      }
-    }
-  }
-
-  const failures = rows.filter((row) => !row.ok)
-  const result: SelftestResult = {
-    summary: `${rows.length - failures.length}/${rows.length} selftest checks pass`,
-    rows,
-  }
-  for (const row of rows) {
-    process.stdout.write(`${row.ok ? 'PASS' : 'FAIL'} ${row.scope} seed=${row.seed} ${row.detail}\n`)
-  }
-  process.stdout.write(`${result.summary}\n`)
-  if (failures.length > 0) process.exit(2)
-}
-
-function cmdAntiHeuristicCheck(a: Record<string, string | boolean>): void {
-  const maxRecall = a['max-recall'] !== undefined ? Number(a['max-recall']) : ANTI_HEURISTIC_FLOOR_MAX
-  let card: Scorecard
-  if (a.scorecard) {
-    card = readJson<Scorecard>(String(a.scorecard))
-  } else {
-    card = gradeRun(gradeInputFromArgs(a))
-  }
-  const pass = card.recall <= maxRecall
-  process.stdout.write(`${JSON.stringify({
-    app: card.app, seed: card.seed, seedSet: card.seedSet, mode: card.mode, twin: card.twin,
-    heuristicFloor: card.recall, maxRecall, pass,
-  }, null, 2)}\n`)
-  if (!pass) process.exit(2)
-}
-
-async function main(): Promise<void> {
-  const [command, ...rest] = process.argv.slice(2)
-  const a = parseArgs(rest)
-  switch (command) {
-    case 'list':
-      return cmdList(a)
-    case 'seeds':
-      return cmdSeeds(a)
-    case 'serve':
-      return cmdServe(a)
-    case 'grade':
-      return cmdGrade(a)
-    case 'selftest':
-      return cmdSelftest(a)
-    case 'anti-heuristic-check':
-      return cmdAntiHeuristicCheck(a)
-    default:
-      process.stderr.write(
-        'usage: run.ts <list|seeds|serve|grade|selftest|anti-heuristic-check> [--flags]\n',
-      )
-      process.exit(1)
-  }
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => {
-    process.stderr.write(`error: ${(err as Error).message}\n`)
-    process.exit(1)
-  })
-}
-
-export type { AppName }

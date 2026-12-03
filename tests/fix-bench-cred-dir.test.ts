@@ -9,7 +9,6 @@
  *   when --no-llm is NOT set and 0 usable profiles load.
  */
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
   chmodSync,
@@ -27,7 +26,6 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
-import { promisify } from 'node:util'
 import { eq } from 'drizzle-orm'
 import {
   CREDENTIALS_DIR_ENV,
@@ -38,15 +36,7 @@ import {
 } from '../src/server/runtime/llm/model-settings.ts'
 import { modelProfiles } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import { assertMultihopPreflight } from '../scripts/benchmark-multihop.ts'
-import {
-  PreflightError,
-  acquireCredentialsDirEnv,
-  openCellStore,
-  prepareIsolatedDataDir,
-} from '../scripts/benchmark-realistic.ts'
-
-const execFileAsync = promisify(execFile)
+import { acquireCredentialsDirEnv, openCellStore, prepareIsolatedDataDir } from '../scripts/benchmark-realistic.ts'
 
 const TEST_KEY_CANARY = 'sk-or-v1-test-canary-never-copy-9f8e7d6c5b4a'
 
@@ -382,96 +372,6 @@ describe('M-15 anti-symlink protection + KOVO_CREDENTIALS_DIR host override', ()
     assert.throws(
       () => prepareIsolatedDataDir({ sourceDataDir: host.dir, targetDir: join(tmpRoot, 'out-2') }),
       /symbolic link/i,
-    )
-  })
-})
-
-describe('benchmark-multihop fail-fast (no silent fallback to deterministic-no-llm)', () => {
-  test('assertMultihopPreflight throws PreflightError (exit 2) when --no-llm is NOT set and 0 profiles loaded', () => {
-    assert.throws(
-      () => assertMultihopPreflight({
-        hasProfiles: false,
-        noLlm: false,
-        allowInertWorkers: false,
-        backendKind: 'docker',
-        workerSessions: true,
-        workerSessionsDetail: 'ok',
-        profileLoadError: 'The workspace KOVO_CREDENTIALS_DIR credentials directory must not be a symbolic link.',
-      }),
-      (err: unknown) =>
-        err instanceof PreflightError
-        && err.exitCode === 2
-        && /refusing silent fallback to deterministic-no-llm/i.test(err.message)
-        && /symbolic link/i.test(err.message),
-    )
-
-    // --no-llm explicitly requested still passes with 0 profiles
-    assert.doesNotThrow(() => assertMultihopPreflight({
-      hasProfiles: false,
-      noLlm: true,
-      allowInertWorkers: false,
-      backendKind: 'local-jq',
-      workerSessions: false,
-      workerSessionsDetail: 'local-jq is replay-only',
-    }))
-  })
-
-  test('benchmark-multihop CLI fails fast with exit code 2 when agentic mode has 0 profiles (empty data-dir or symlinked KOVO_CREDENTIALS_DIR)', async t => {
-    const tmpRoot = mkdtempSync(join(tmpdir(), 'kovo-mh-failfast-'))
-    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }))
-
-    const outDir = join(tmpRoot, 'out')
-    const emptyDataDir = join(tmpRoot, 'empty-data')
-    const emptyStore = new Store(emptyDataDir)
-    emptyStore.close()
-
-    const env: NodeJS.ProcessEnv = { ...process.env, KOVO_ALLOW_LOCAL_LAB: '1' }
-    delete env.KOVO_DATA_DIR
-    delete env[CREDENTIALS_DIR_ENV]
-
-    await assert.rejects(
-      execFileAsync(process.execPath, [
-        'scripts/benchmark-multihop.ts',
-        '--app', 'paygrid',
-        '--seed', '1',
-        '--mode', 'white-box',
-        '--verifier', 'local-jq',
-        '--no-isolate-data-dir',
-        '--data-dir', emptyDataDir,
-        '--out-dir', outDir,
-      ], { env, timeout: 20_000 }),
-      (err: unknown) => {
-        const e = err as { code?: number; stderr?: string }
-        assert.equal(e.code, 2, `expected exit code 2, got ${String(e.code)}; stderr=${e.stderr ?? ''}`)
-        assert.match(e.stderr ?? '', /refusing silent fallback to deterministic-no-llm/i)
-        return true
-      },
-    )
-
-    // Also test with a valid source data-dir BUT KOVO_CREDENTIALS_DIR overridden to a symlink -> must exit 2!
-    const host = createSourceWorkspace({ legacyUnpinned: true })
-    t.after(() => host.cleanup())
-    const badSymlink = join(tmpRoot, 'bad-cred-symlink')
-    symlinkSync(host.credDir, badSymlink, 'dir')
-
-    await assert.rejects(
-      execFileAsync(process.execPath, [
-        'scripts/benchmark-multihop.ts',
-        '--app', 'paygrid',
-        '--seed', '1',
-        '--mode', 'white-box',
-        '--verifier', 'local-jq',
-        '--isolate-data-dir',
-        '--data-dir', host.dir,
-        '--out-dir', join(tmpRoot, 'out-sym'),
-      ], { env: { ...env, [CREDENTIALS_DIR_ENV]: badSymlink }, timeout: 20_000 }),
-      (err: unknown) => {
-        const e = err as { code?: number; stderr?: string }
-        assert.equal(e.code, 2, `expected exit code 2, got ${String(e.code)}; stderr=${e.stderr ?? ''}`)
-        assert.match(e.stderr ?? '', /refusing silent fallback to deterministic-no-llm/i)
-        assert.match(e.stderr ?? '', /symbolic link/i)
-        return true
-      },
     )
   })
 })

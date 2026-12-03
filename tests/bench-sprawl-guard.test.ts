@@ -15,6 +15,8 @@ import {
   CANONICAL_BENCH_SUITES,
   LEGACY_BENCH_SUITES,
   LEGACY_BENCHMARK_RUNNERS,
+  RETIRED_BENCH_SUITES,
+  RETIRED_BENCHMARK_RUNNERS,
   checkBenchSprawl,
   main,
 } from '../scripts/check-bench-sprawl.ts'
@@ -51,14 +53,40 @@ test('an unapproved new benchmarks/ suite dir fails closed', t => {
   assert.deepEqual(r.violations.map(v => [v.code, v.path]), [['unapproved_bench_dir', 'benchmarks/new-toy-suite']])
 })
 
-test('resurrected retired suites (realism-suite, reason-bench) fail closed', t => {
-  for (const retired of ['realism-suite', 'reason-bench']) {
+test('resurrected retired suites (multihop-saas, realism-suite, reason-bench, xben-25) fail closed as retired', t => {
+  assert.ok(RETIRED_BENCH_SUITES.includes('multihop-saas'), 'Benchmarks v2 P2 retired multihop-saas')
+  for (const retired of RETIRED_BENCH_SUITES) {
     const root = tempRepo(t)
     mkdirSync(join(root, 'benchmarks', retired))
     const r = checkBenchSprawl(root)
     assert.equal(r.ok, false, retired)
-    assert.deepEqual(r.violations.map(v => v.path), [`benchmarks/${retired}`])
+    assert.deepEqual(r.violations.map(v => [v.code, v.path]), [['unapproved_bench_dir', `benchmarks/${retired}`]])
+    assert.match(r.violations[0]!.detail, /^retired benchmark suite/)
   }
+})
+
+test('resurrected retired runner (benchmark-multihop) fails closed as retired, including extension swaps', t => {
+  assert.ok(RETIRED_BENCHMARK_RUNNERS.includes('benchmark-multihop.ts'), 'Benchmarks v2 P2 retired benchmark-multihop.ts')
+  for (const name of ['benchmark-multihop.ts', 'benchmark-multihop.mjs']) {
+    const root = tempRepo(t)
+    writeFileSync(join(root, 'scripts', name), 'export {}\n')
+    const r = checkBenchSprawl(root)
+    assert.equal(r.ok, false, name)
+    assert.deepEqual(r.violations.map(v => [v.code, v.path]), [['unapproved_benchmark_runner', `scripts/${name}`]])
+    assert.match(r.violations[0]!.detail, /^retired benchmark runner/)
+  }
+})
+
+test('retired lockout lists never overlap the allowed suite/runner lists', () => {
+  const allowedDirs = new Set([...CANONICAL_BENCH_SUITES, ...BENCH_SUPPORT_DIRS, ...LEGACY_BENCH_SUITES])
+  assert.deepEqual(RETIRED_BENCH_SUITES.filter(d => allowedDirs.has(d)), [])
+  assert.deepEqual(RETIRED_BENCHMARK_RUNNERS.filter(r => LEGACY_BENCHMARK_RUNNERS.includes(r)), [])
+})
+
+test('the real repo has retired multihop-saas and benchmark-multihop.ts', () => {
+  const r = checkBenchSprawl()
+  assert.ok(!r.benchDirs.includes('multihop-saas'))
+  assert.ok(!r.runners.some(n => n.startsWith('benchmark-multihop.')))
 })
 
 test('an unapproved scripts/benchmark-*.ts runner fails closed (and extension swaps do not dodge it)', t => {
@@ -71,9 +99,9 @@ test('an unapproved scripts/benchmark-*.ts runner fails closed (and extension sw
   }
 })
 
-test('deleting a legacy suite (multihop-saas) or legacy runner passes', t => {
-  const dirs = [...CANONICAL_BENCH_SUITES, ...BENCH_SUPPORT_DIRS, ...LEGACY_BENCH_SUITES.filter(d => d !== 'multihop-saas')]
-  const runners = LEGACY_BENCHMARK_RUNNERS.filter(r => r !== 'benchmark-multihop.ts')
+test('deleting a legacy suite (realistic-bench) or legacy runner passes', t => {
+  const dirs = [...CANONICAL_BENCH_SUITES, ...BENCH_SUPPORT_DIRS, ...LEGACY_BENCH_SUITES.filter(d => d !== 'realistic-bench')]
+  const runners = LEGACY_BENCHMARK_RUNNERS.filter(r => r !== 'benchmark-realistic-matrix.ts')
   const r = checkBenchSprawl(tempRepo(t, { dirs, runners }))
   assert.equal(r.ok, true, JSON.stringify(r.violations))
   assert.equal(r.legacyBenchDirsRemaining, LEGACY_BENCH_SUITES.length - 1)

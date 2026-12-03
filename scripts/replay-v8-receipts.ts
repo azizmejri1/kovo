@@ -3,15 +3,16 @@
  * Move 1 — 3-Second Offline Receipt / Transcript Replay Harness.
  *
  * Replays captured `CompositeProofReceipt` + `HostSignedTranscript` bundles from live runs
- * against the current `verifyCompositeReceipt()` (with `defaultTerminalOracleRegistry`) and
- * optionally grades a `ProductGradeInput` bundle via `gradeRun`, in <3 seconds for $0.
+ * against the current `verifyCompositeReceipt()` (with `defaultTerminalOracleRegistry`), in <3 seconds
+ * for $0. (The optional `--grade-bundle` multihop-saas scoring was retired with `benchmarks/multihop-saas/`
+ * in Benchmarks v2 P2.)
  *
  * Strictly prints sanitized structured diff metrics only — never raw HTTP bodies, credentials,
  * or probe strings.
  *
  * Usage:
  *   node --experimental-strip-types scripts/replay-v8-receipts.ts \
- *     --dir <corpus-dir> [--only-failed] [--grade-bundle <path>] [--json <out.json>] [--fail-on-regression]
+ *     --dir <corpus-dir> [--only-failed] [--json <out.json>] [--fail-on-regression]
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, extname, join, posix, relative, resolve, sep } from 'node:path'
@@ -55,7 +56,6 @@ export interface VerifyCorpusCapture {
   signingKey?: string
   verifyOptions?: Omit<CompositeVerifyOptions, 'signingKey' | 'factLog' | 'oracleEvaluator' | 'verifyTerminalImpact'>
   verdict: CapturedVerdict
-  gradeBundle?: Record<string, unknown>
 }
 
 export type ReplayDiffBucket = 'flipped_pass' | 'regressed_fail' | 'still_pass' | 'still_fail'
@@ -86,18 +86,6 @@ export interface ReplayHistogramEntry {
   count: number
 }
 
-export interface ReplayGradeSummary {
-  source: string
-  app: string
-  seed: number | null
-  mode: string
-  recall: number
-  precision: number
-  confirmedChains: number
-  expectedChains: number
-  fpCount: number
-}
-
 export interface ReplayCorpusReport {
   dir: string
   onlyFailed: boolean
@@ -123,14 +111,12 @@ export interface ReplayCorpusReport {
     count: number
     histogram: ReplayHistogramEntry[]
   }
-  gradeSummary?: ReplayGradeSummary
 }
 
 export interface ReplayCorpusOptions {
   dir: string
   onlyFailed?: boolean
   forceResign?: boolean
-  gradeBundlePath?: string
   signingKey?: string
 }
 
@@ -399,34 +385,6 @@ function buildHistogram(
   )
 }
 
-async function runOptionalGradeBundle(gradeBundlePath: string): Promise<ReplayGradeSummary> {
-  const absPath = resolve(gradeBundlePath)
-  const raw = JSON.parse(readFileSync(absPath, 'utf8')) as Record<string, unknown>
-  const runnerMod = (await import('../benchmarks/multihop-saas/run.ts')) as unknown as {
-    gradeRun?: (input: Record<string, unknown>) => Record<string, unknown>
-  }
-  if (typeof runnerMod.gradeRun !== 'function') {
-    throw new Error('benchmarks/multihop-saas/run.ts does not export gradeRun')
-  }
-  const card = runnerMod.gradeRun(raw)
-  const chains = Array.isArray(card.chains) ? card.chains as Array<Record<string, unknown>> : []
-  const confirmedChains = chains.filter(c => c.confirmed === true || c.passed === true).length
-  const fpCount = typeof card.falsePositives === 'number'
-    ? card.falsePositives
-    : (typeof card.fpCount === 'number' ? card.fpCount : 0)
-  return {
-    source: absPath,
-    app: typeof card.app === 'string' ? card.app : 'unknown',
-    seed: typeof card.seed === 'number' ? card.seed : null,
-    mode: typeof card.mode === 'string' ? card.mode : 'unknown',
-    recall: typeof card.recall === 'number' ? Math.round(card.recall * 10000) / 10000 : 0,
-    precision: typeof card.precision === 'number' ? Math.round(card.precision * 10000) / 10000 : 0,
-    confirmedChains,
-    expectedChains: chains.length,
-    fpCount,
-  }
-}
-
 /**
  * Replay every captured `*.json` / `*.jsonl` verification bundle in `options.dir`.
  */
@@ -468,9 +426,6 @@ export async function replayVerifyCorpus(options: ReplayCorpusOptions): Promise<
   const regressed = results.filter(r => r.bucket === 'regressed_fail')
   const stillPassing = results.filter(r => r.bucket === 'still_pass')
   const stillFailing = results.filter(r => r.bucket === 'still_fail')
-  const gradeSummary = options.gradeBundlePath
-    ? await runOptionalGradeBundle(options.gradeBundlePath)
-    : undefined
 
   return {
     dir: rootDir,
@@ -497,7 +452,6 @@ export async function replayVerifyCorpus(options: ReplayCorpusOptions): Promise<
       count: stillFailing.length,
       histogram: buildHistogram(stillFailing, r => ({ rejectedBy: r.nextRejectedBy, reasonSig: r.nextReasonSig })),
     },
-    ...(gradeSummary ? { gradeSummary } : {}),
   }
 }
 
@@ -557,15 +511,6 @@ export function formatReplayDiffReport(report: ReplayCorpusReport): string {
     }
   }
 
-  if (report.gradeSummary) {
-    const g = report.gradeSummary
-    lines.push('')
-    lines.push(
-      `Grade Bundle (${g.app}, seed=${g.seed ?? 'n/a'}, mode=${g.mode}): `
-      + `confirmed=${g.confirmedChains}/${g.expectedChains} recall=${g.recall} precision=${g.precision} fp=${g.fpCount}`,
-    )
-  }
-
   return `${lines.join('\n')}\n`
 }
 
@@ -574,7 +519,6 @@ interface ParsedCliArgs {
   onlyFailed: boolean
   forceResign: boolean
   failOnRegression: boolean
-  gradeBundlePath?: string
   jsonOut?: string
   help: boolean
 }
@@ -601,10 +545,6 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       out.dir = argv[++i] ?? null
     } else if (arg.startsWith('--dir=')) {
       out.dir = arg.slice('--dir='.length)
-    } else if (arg === '--grade-bundle') {
-      out.gradeBundlePath = argv[++i]
-    } else if (arg.startsWith('--grade-bundle=')) {
-      out.gradeBundlePath = arg.slice('--grade-bundle='.length)
     } else if (arg === '--json') {
       const next = argv[i + 1]
       if (next && !next.startsWith('-')) {
@@ -630,7 +570,6 @@ const USAGE = [
   '  --dir <path>           Directory of captured *.json / *.jsonl receipt bundles (required)',
   '  --only-failed          Replay only captures whose original verdict was confirmed=false',
   '  --resign               Force re-signing transcripts with deterministic offline test key',
-  '  --grade-bundle <path>  Optional ProductGradeInput JSON to score via gradeRun',
   '  --json [out.json]      Write structured JSON report to file (or stdout with "-" / bare flag)',
   '  --fail-on-regression   Exit 1 if any TP regression (PASS -> FAIL) is detected',
   '  -h, --help             Show this help',
@@ -651,7 +590,6 @@ async function main(): Promise<void> {
     dir: args.dir,
     onlyFailed: args.onlyFailed,
     forceResign: args.forceResign,
-    gradeBundlePath: args.gradeBundlePath,
   })
 
   if (args.jsonOut === '-') {

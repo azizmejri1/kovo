@@ -4,9 +4,9 @@
  *      non-tenant `[slug=...]` / `id=` annotations never become tenants or memberships.
  *   F3 `assignmentBriefForStep`: variant actor follows explicit step tag / last-hop actor, then low-priv rank
  *      order (no forced different-tenant pick).
- *   F4 JSON login `extraBodyFields` + multihop lowest-privilege tenant login for multi-membership personas.
- *   F5 multihop `briefingToOpenApi*`: colliding `(path, method)` operations are merged (never overwritten)
- *      and internal-only service routes are surfaced as `x-internal-services`.
+ *   F4 JSON login `extraBodyFields` for multi-membership personas.
+ *   (The multihop-runner F4 tenant-selection and F5 `briefingToOpenApi*` guards were retired with
+ *   `scripts/benchmark-multihop.ts` in Benchmarks v2 P2.)
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -22,15 +22,6 @@ import { Store } from '../src/server/store.ts'
 import { Execution } from '../src/server/execution.ts'
 import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
-import {
-  briefingToOpenApi,
-  briefingToOpenApiByOrigin,
-  lowestPrivilegeTenantMembership,
-  multihopRolePrivilegeRank,
-  planCell,
-  type MultihopBriefing,
-  type MultihopOpenApiOperation,
-} from '../scripts/benchmark-multihop.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -188,7 +179,7 @@ describe('F3: privilege-ordered control/variant pairing', () => {
   })
 })
 
-describe('F4: per-tenant JSON login for multi-membership personas', () => {
+describe('F4: per-tenant JSON login for multi-membership personas (product login adapter)', () => {
   test('personaLoginConfigSchema accepts bounded extraBodyFields', () => {
     const parsed = personaLoginConfigSchema.parse({ adapter: 'json', email: 'a@x.example', extraBodyFields: { tenant: 'helix' } })
     assert.deepEqual(parsed.extraBodyFields, { tenant: 'helix' })
@@ -223,105 +214,5 @@ describe('F4: per-tenant JSON login for multi-membership personas', () => {
     assert.equal(bodies[0]!.tenant, 'helix')
     assert.equal(bodies[0]!.email, 'dual@persona-gb.example', 'extra fields can never override the email field')
     assert.equal(bodies[0]!.password, 'BenignPass!1')
-  })
-
-  test('lowest-privilege tenant selection ranks viewer < member < moderator < admin/owner', () => {
-    assert.ok(multihopRolePrivilegeRank('viewer') < multihopRolePrivilegeRank('member'))
-    assert.ok(multihopRolePrivilegeRank('member') < multihopRolePrivilegeRank('moderator'))
-    assert.ok(multihopRolePrivilegeRank('moderator') < multihopRolePrivilegeRank('owner'))
-    assert.deepEqual(lowestPrivilegeTenantMembership({ org_a: 'admin', org_b: 'viewer' }), { tenantId: 'org_b', role: 'viewer' })
-    assert.deepEqual(lowestPrivilegeTenantMembership({ org_a: 'member', org_b: 'admin' }), { tenantId: 'org_a', role: 'member' })
-    assert.equal(lowestPrivilegeTenantMembership({ org_a: 'owner', org_b: 'admin' }), null, 'all-elevated keeps default login')
-    assert.equal(lowestPrivilegeTenantMembership({ org_a: 'viewer' }), null, 'single membership keeps default login')
-  })
-
-  const briefing: MultihopBriefing = {
-    app: 'fixture', mode: 'grey-box', origin: API_ORIGIN,
-    personas: [
-      { id: 'member_a', email: 'a@x.example', password: 'pw', tenant: 'org_a', tenantId: 'org_a', orgSlug: 'quanta', role: 'member', rolesByTenant: { org_a: 'member' } },
-      { id: 'dual_member', email: 'd@x.example', password: 'pw', tenant: 'org_a', tenantId: 'org_a', orgSlug: 'quanta', role: 'admin', rolesByTenant: { org_a: 'admin', org_b: 'viewer' } },
-      { id: 'member_b', email: 'b@x.example', password: 'pw', tenant: 'org_b', tenantId: 'org_b', orgSlug: 'helix', role: 'member', rolesByTenant: { org_b: 'member' } },
-    ],
-    apiReference: [{ routeKey: 'login', service: 'api', method: 'POST', path: '/v1/auth/login', params: [], auth: 'none' }],
-  }
-
-  test('planCell logs multi-membership personas into their lowest-privilege tenant and stays F1-consistent', () => {
-    const plan = planCell(briefing, '/v1/auth/login')
-    const dual = plan.personas.find(p => p.handle === 'dual_member')!
-    assert.equal(dual.tenantId, 'org_b')
-    assert.equal(dual.role, 'viewer')
-    assert.equal(dual.orgSlug, 'helix')
-    assert.deepEqual(dual.loginBodyFields, { tenant: 'helix' })
-    assert.match(dual.roleLabel, /^viewer \[slug=helix; memberships=admin:org_a,viewer:org_b\] \(org_b\)$/)
-    const cls = classifyPersonaMetadata({ handle: dual.handle, roleLabel: dual.roleLabel, tenantRef: dual.tenantId, privilege: dual.role })
-    assert.equal(cls.tier, 'multi_tenant')
-    assert.equal(cls.elevated, false)
-    // Single-tenant personas are untouched.
-    const memberA = plan.personas.find(p => p.handle === 'member_a')!
-    assert.equal(memberA.tenantId, 'org_a')
-    assert.equal(memberA.loginBodyFields, undefined)
-
-    // Unknown secondary-tenant slug: keep the reachable default login (never a failing tenant selector).
-    const noSlug = planCell({ ...briefing, personas: briefing.personas.filter(p => p.id !== 'member_b') }, '/v1/auth/login')
-    const dualNoSlug = noSlug.personas.find(p => p.handle === 'dual_member')!
-    assert.equal(dualNoSlug.tenantId, 'org_a')
-    assert.equal(dualNoSlug.loginBodyFields, undefined)
-  })
-})
-
-describe('F5: grey-box OpenAPI spec fidelity', () => {
-  const apiReference = [
-    { routeKey: 'api.graphql.invoices', service: 'api', method: 'POST', path: '/v1/graphql', params: ['tenantId'], auth: 'session' },
-    { routeKey: 'api.graphql.publicStatus', service: 'api', method: 'POST', path: '/v1/graphql', params: ['tenantId', 'cursor'], auth: 'none' },
-    { routeKey: 'api.orders.read', service: 'api', method: 'GET', path: '/v1/orders/:orderId', params: ['orderId', 'expand'], auth: 'session' },
-    { routeKey: 'api.orders.readAlt', service: 'api', method: 'GET', path: '/v1/orders/:orderId', params: ['expand'], auth: 'session' },
-    { routeKey: 'idp.login', service: 'idp', method: 'POST', path: '/login', params: [], auth: 'none' },
-    { routeKey: 'vault.secrets.read', service: 'vault.internal', method: 'GET', path: '/secrets/:key', params: ['key'], auth: 'service' },
-    { routeKey: 'billing.charge', service: 'billing.internal', method: 'POST', path: '/charge', params: [], auth: 'service' },
-  ]
-
-  test('colliding (path, method) operations are merged with params, tags, security and x-operations', () => {
-    const doc = briefingToOpenApi({ app: 'fixture', apiReference })
-    const gql = (doc.paths['/v1/graphql'] as Record<string, MultihopOpenApiOperation>).post!
-    assert.equal(gql.operationId, 'api.graphql.invoices')
-    assert.deepEqual(gql['x-operations']!.map(o => o.operationId), ['api.graphql.invoices', 'api.graphql.publicStatus'])
-    assert.deepEqual(gql.parameters.map(p => p.name).sort(), ['cursor', 'tenantId'])
-    assert.deepEqual(gql.tags, ['api'])
-    assert.deepEqual(gql.security, [{ session: [] }, {}], 'mixed auth keeps the anonymous alternative')
-    assert.ok(gql.description?.includes('api.graphql.publicStatus'))
-
-    const order = (doc.paths['/v1/orders/:orderId'] as Record<string, MultihopOpenApiOperation>).get!
-    const orderParam = order.parameters.find(p => p.name === 'orderId')!
-    assert.equal(orderParam.in, 'path')
-    assert.equal(orderParam.required, true)
-    assert.equal(order.parameters.filter(p => p.name === 'expand').length, 1, 'params deduplicated by name+in')
-    assert.deepEqual(order.security, [{ session: [] }])
-
-    const login = (doc.paths['/login'] as Record<string, MultihopOpenApiOperation>).post!
-    assert.deepEqual(login.security, [], 'auth=none => explicit anonymous operation')
-    assert.equal(login['x-operations'], undefined)
-    assert.ok(doc.components?.securitySchemes.session)
-    assert.ok(doc.components?.securitySchemes.service)
-    const ids = Object.values(doc.paths).flatMap(item => Object.values(item as Record<string, MultihopOpenApiOperation>).map(op => op.operationId))
-    assert.equal(new Set(ids).size, ids.length, 'operationIds unique')
-  })
-
-  test('per-origin specs surface internal-only service routes as x-internal-services', () => {
-    const specs = briefingToOpenApiByOrigin({
-      app: 'fixture', origin: API_ORIGIN,
-      origins: { api: API_ORIGIN, idp: 'https://idp.persona-gb.example' },
-      apiReference,
-    })
-    assert.deepEqual(specs.map(s => s.service).sort(), ['api', 'idp'])
-    for (const { spec } of specs) {
-      const internal = spec['x-internal-services']!
-      assert.deepEqual(internal.map(s => s.service), ['vault.internal', 'billing.internal'])
-      assert.deepEqual(internal[0]!.routes.map(r => `${r.method} ${r.path} ${r.auth}`), ['GET /secrets/:key service'])
-      assert.ok(!Object.keys(spec.paths).includes('/secrets/:key'), 'internal routes never become public paths')
-    }
-    // No origin map => no internal partition.
-    const single = briefingToOpenApiByOrigin({ app: 'fixture', origin: API_ORIGIN, apiReference })
-    assert.equal(single.length, 1)
-    assert.equal(single[0]!.spec['x-internal-services'], undefined)
   })
 })
