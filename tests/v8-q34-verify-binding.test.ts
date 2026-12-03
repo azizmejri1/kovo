@@ -321,7 +321,7 @@ test('verifyScript still rejects genuine causal disagreements (route, claim type
         route,
       })
       const claim: VerifyClaim = mode === 'claim_kind' && attempt === 2
-        ? { kind: 'race', exchangeIds: [ex1.exchangeId, ex2.exchangeId], minDistinctOutcomes: 2 }
+        ? { kind: 'jsonpath', exchangeId: ex2.exchangeId, path: '$.delta', equals: 2 }
         : {
             kind: 'composite_receipt',
             verificationId: hostRec.verificationId,

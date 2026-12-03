@@ -22,10 +22,11 @@ import {
   intermediateLifecycleState, isJobOrHandleStub, readbackStateFingerprint,
 } from './v8-oracle-families.ts'
 import {
-  deriveRecordAuthMeta, resolveCanonicalArm, stepHasRedactedRequestPlane, type HostFactLog,
+  deriveRecordAuthMeta, HostFactLog, resolveCanonicalArm, stepHasRedactedRequestPlane,
 } from './host-fact-log.ts'
 import {
-  diffRequestParams, exactPathnameOf, verifyHostExpressionProbe, verifySignedUrlMintPair,
+  buildAgentScriptReceipt, diffRequestParams, exactPathnameOf, verifyHostExpressionProbe,
+  verifyReceipt, verifySignedUrlMintPair,
   type HostMintedExpressionChallenge, type HostMintedRedirectCanary,
   type HostMintedTimingChallenge, type HostStampedBooleanPair,
 } from './proof-receipt.ts'
@@ -866,7 +867,17 @@ function claimedExchangeIds(claims: readonly VerifyClaim[], includeImpact = fals
     }
     if (c.kind === 'structural_diff') { add(c.controlIds); add(c.variantIds); continue }
     if (c.kind === 'host_evaluated_expression') { add(c.controlIds); add(c.probeIds); continue }
-    if (c.kind === 'race' || c.kind === 'composite_receipt') { add(c.exchangeIds); continue }
+    if (c.kind === 'race') {
+      add(c.exchangeIds)
+      if (c.burstExchangeIds) add(c.burstExchangeIds)
+      if (c.baselineExchangeId) ids.add(c.baselineExchangeId)
+      if (c.postExchangeId) ids.add(c.postExchangeId)
+      if (c.serialPreExchangeId) ids.add(c.serialPreExchangeId)
+      if (c.serialPostExchangeId) ids.add(c.serialPostExchangeId)
+      if (c.serialExchangeIds) add(c.serialExchangeIds)
+      continue
+    }
+    if (c.kind === 'composite_receipt') { add(c.exchangeIds); continue }
     if (c.kind === 'boundary') { ids.add(c.controlExchangeId); ids.add(c.probeExchangeId); continue }
     if (c.kind === 'mfa') {
       ids.add(c.enrolledExchangeId); ids.add(c.preChallengeExchangeId); ids.add(c.postChallengeExchangeId)
@@ -1036,12 +1047,63 @@ function evaluateStructuralDiffClaim(
   return mkCheck(claim, distinct, detail, obs)
 }
 
+function verifyRaceConservation(
+  store: TranscriptStore,
+  claim: Extract<VerifyClaim, { kind: 'race' }>,
+  ctx: VerifyClaimContext,
+  records: readonly VerifyTranscriptRecord[],
+  baseObs: Record<string, unknown>,
+): VerifyClaimCheck {
+  const refIds = [
+    claim.baselineExchangeId, claim.postExchangeId,
+    claim.serialPreExchangeId, claim.serialPostExchangeId,
+    ...(claim.serialExchangeIds ?? []),
+  ].filter((id): id is string => typeof id === 'string' && id.length > 0)
+  const missingRef = refIds.find(id => !requireAllowedRecord(store, ctx, id))
+  if (missingRef) {
+    return failCheck(claim, `Unknown or disallowed race conservation exchange ${missingRef}.`,
+      { ...baseObs, conservedBalanceConfirmed: false, rejectedBy: 'conserved_balance' })
+  }
+  const factLog = ctx.factLog ?? HostFactLog.fromTranscriptStore(store, ctx.runId ? { runId: ctx.runId } : undefined)
+  const built = buildAgentScriptReceipt({
+    claims: [claim as unknown as Record<string, unknown>],
+    exchanges: [],
+    factLog,
+    origin: records[0]?.request?.origin ?? '',
+    title: ctx.title ?? 'race conserved_balance claim',
+    ...(ctx.runId ? { runId: ctx.runId } : {}),
+  })
+  if (!built) {
+    return failCheck(claim,
+      'race claim supplied incomplete or aliased conservation exchange references; baseline readback, ' +
+        '>=2 burst mutations, post-burst readback, and serial control are required.',
+      { ...baseObs, conservedBalanceConfirmed: false, rejectedBy: 'conserved_balance' })
+  }
+  const verdict = verifyReceipt(built.receipt, built.transcript)
+  if (!verdict.confirmed) {
+    return failCheck(claim, `race conservation check rejected: ${verdict.reason}`, {
+      ...baseObs, conservedBalanceConfirmed: false, rejectedBy: 'conserved_balance',
+      failureCode: verdict.failureCode ?? null,
+    })
+  }
+  return mkCheck(claim, true, verdict.reason, {
+    ...baseObs, conservedBalanceConfirmed: true,
+    violationKind: verdict.evidence?.violationKind ?? null,
+    serialControlKind: verdict.evidence?.serialControlKind ?? null,
+  })
+}
+
 function evaluateRaceClaim(
   store: TranscriptStore, claim: Extract<VerifyClaim, { kind: 'race' }>, ctx: VerifyClaimContext,
 ): VerifyClaimCheck {
   const minDistinct = Math.max(2, Math.min(claim.minDistinctOutcomes ?? 2, claim.exchangeIds.length))
   if (claim.exchangeIds.length < 2 || claim.exchangeIds.length > 10) {
     return failCheck(claim, `race needs between 2 and 10 exchanges; got ${claim.exchangeIds.length}.`)
+  }
+  if (claim.burstExchangeIds && claim.burstExchangeIds.length > 0) {
+    const idSet = new Set(claim.exchangeIds)
+    const extraId = claim.burstExchangeIds.find(id => !idSet.has(id))
+    if (extraId) return failCheck(claim, `race burstExchangeIds contains ${extraId} absent from exchangeIds.`)
   }
   const { records, missingId } = collectResponseRecords(store, ctx, claim.exchangeIds)
   if (missingId) return failCheck(claim, `Unknown or failed race exchange ${missingId}.`)
@@ -1055,17 +1117,30 @@ function evaluateRaceClaim(
       'race burst expected every participant to succeed; at least one exchange was denied or errored, ' +
         'so no duplicate effect is attributable to the burst.', { statuses })
   }
+  const okCount = records.filter(hasOkStatus).length
+  if (okCount < 2) {
+    return failCheck(claim,
+      `race burst had only ${okCount} successful exchange(s); at least 2 acknowledged concurrent mutations are required.`,
+      { statuses, okCount })
+  }
   const distinctBodies = new Set(records.map(r => r.response?.bodySha256 ?? '')).size
   const distinctStatuses = new Set(records.map(r => r.response?.status ?? 0)).size
-  const distinctOutcomes = Math.max(distinctBodies, distinctStatuses), ok = distinctOutcomes >= minDistinct
-  const detail = ok
-    ? `Race burst produced ${distinctOutcomes} distinct outcome(s) across ${records.length} synchronized exchanges ` +
-      `(${claim.mode ?? 'mode-unspecified'}); a serialized/idempotent handler would return one outcome.`
-    : `Race burst produced one idempotent outcome across ${records.length} synchronized exchanges; duplicate-effect evidence is missing.`
-  return mkCheck(claim, ok, detail, {
+  const distinctOutcomes = Math.max(distinctBodies, distinctStatuses)
+  const baseObs = {
     distinctBodies, distinctStatuses, distinctOutcomes, statuses,
     mode: claim.mode ?? null, ops: [...new Set(records.map(r => r.op))],
-  })
+  }
+  const hasConservationRefs = Boolean(
+    claim.baselineExchangeId || claim.postExchangeId || claim.serialPreExchangeId ||
+    claim.serialPostExchangeId || (claim.serialExchangeIds && claim.serialExchangeIds.length > 0),
+  )
+  if (hasConservationRefs) return verifyRaceConservation(store, claim, ctx, records, baseObs)
+  const ok = distinctOutcomes >= minDistinct
+  const detail = ok
+    ? `Race burst produced ${distinctOutcomes} distinct outcome(s) across ${records.length} synchronized exchanges ` +
+      `(${claim.mode ?? 'mode-unspecified'}); requires host-verified conservation or business-logic invariant evidence.`
+    : `Race burst produced one idempotent outcome across ${records.length} synchronized exchanges; duplicate-effect evidence is missing.`
+  return mkCheck(claim, ok, detail, { ...baseObs, conservedBalanceConfirmed: false })
 }
 
 function toSignedUrlExchange(store: TranscriptStore, ctx: VerifyClaimContext, id: string | undefined) {
@@ -1321,7 +1396,9 @@ const MASS_MISS_RULES: ReadonlyArray<readonly [RegExp, string]> = [
 const RACE_MISS_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/HTTP\/1\.1 fallback/, 'h2_single_packet_barrier'],
   [/expected every participant to succeed/, 'all_participants_success'],
+  [/at least 2 acknowledged/, 'acked_burst_mutations'],
   [/needs between 2 and 10/, 'race_requests'],
+  [/conservation/i, 'conservation_violation'],
 ]
 const SDIFF_MISS_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/identical after token stripping/, 'arm_differential'], [/needs \d+ control/, 'control_variant_rounds'],
@@ -1505,8 +1582,30 @@ const STATUS_INDEPENDENT_KINDS: ReadonlySet<VerifyClaim['kind']> = new Set<Verif
   'structural_diff', 'timing', 'oob', 'race', 'impact', 'boundary', 'mfa',
   'dom_sentinel', 'composite_receipt', 'host_evaluated_expression',
 ])
-const isTerminalKind = (kind: VerifyClaim['kind']): boolean =>
-  STATUS_INDEPENDENT_KINDS.has(kind) && kind !== 'structural_diff'
+const isConservedRaceCheck = (c: VerifyClaimCheck): boolean =>
+  c.claim.kind === 'race' &&
+  (c.observed as { conservedBalanceConfirmed?: unknown } | undefined)?.conservedBalanceConfirmed === true
+const isStatusIndependentCheck = (c: VerifyClaimCheck): boolean =>
+  c.claim.kind === 'race' ? isConservedRaceCheck(c) : STATUS_INDEPENDENT_KINDS.has(c.claim.kind)
+const isTerminalCheck = (c: VerifyClaimCheck): boolean =>
+  isStatusIndependentCheck(c) && c.claim.kind !== 'structural_diff'
+
+function findUnbackedRaceFailure(okChecks: readonly VerifyClaimCheck[], compFailed: boolean): string | null {
+  if (compFailed) return null
+  const unbacked = okChecks.find(c => {
+    if (c.claim.kind !== 'race' || isConservedRaceCheck(c)) return false
+    const raceIds = new Set(c.claim.exchangeIds)
+    const backedByImpact = okChecks.some(imp =>
+      imp.claim.kind === 'impact' && imp.claim.impactClass === 'business_logic' && raceIds.has(imp.claim.probeExchangeId))
+    const backedByComposite = okChecks.some(comp =>
+      comp.claim.kind === 'composite_receipt' && comp.claim.exchangeIds.some(id => raceIds.has(id)))
+    return !backedByImpact && !backedByComposite
+  })
+  if (!unbacked) return null
+  return 'race: a bare race burst (>=2 successes / distinct outcomes) cannot confirm a vulnerability under any label; ' +
+    'provide host-verified conservation evidence on the race claim (baselineExchangeId, postExchangeId, serialExchangeIds) ' +
+    'or pair it with a passing business_logic impact / composite_receipt claim proving a conservation or single-use violation.'
+}
 
 const FAILURE_MISSING_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^terminal_impact_unproven:/, 'terminal_impact_unproven'],
@@ -1515,10 +1614,11 @@ const FAILURE_MISSING_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/impact: .* requires a passing impact-evidence claim/, 'impact_claim'],
   [/^boundary: authentication/, 'boundary_claim'], [/^boundary: MFA/, 'mfa_claim'],
   [/^boundary: access-control/, 'boundary_or_disclosure'],
+  [/^race: /, 'conservation_violation'],
 ]
 const FAILURE_REJECTED_BY_RULES: ReadonlyArray<readonly [string, string]> = [
   ['composite_receipt:', 'composite_receipt'], ['terminal_impact_unproven:', 'terminal_impact_unproven'],
-  ['boundary:', 'boundary_gate'], ['impact:', 'impact_gate'],
+  ['race:', 'conserved_balance'], ['boundary:', 'boundary_gate'], ['impact:', 'impact_gate'],
 ]
 
 export function evaluateClaims(
@@ -1531,7 +1631,7 @@ export function evaluateClaims(
   if (statusOnly.statusOnly) {
     const pStep = statusOnly.probeId ? statusSteps.find(s => s.id === statusOnly.probeId) : undefined
     const fpBacked = Boolean(pStep && matchStrippedInjectionFingerprint(pStep, family) !== null)
-    if (!fpBacked && !okChecks.some(c => STATUS_INDEPENDENT_KINDS.has(c.claim.kind))) {
+    if (!fpBacked && !okChecks.some(isStatusIndependentCheck)) {
       failures.push(
         `confirmation: ${statusOnly.reason} A status-only divergence cannot confirm injection, XSS, SSRF, ` +
           `traversal or any other class; cite an engine/parser fingerprint, a stable structural differential, ` +
@@ -1543,7 +1643,7 @@ export function evaluateClaims(
   const injPassed = okChecks.some(c =>
     (c.claim.kind === 'impact' && c.claim.impactClass === 'injection') || c.claim.kind === 'host_evaluated_expression' ||
     c.claim.kind === 'structural_diff' || c.claim.kind === 'timing' || c.claim.kind === 'oob' || hasFp(c))
-  const hasTerminal = okChecks.some(c => isTerminalKind(c.claim.kind))
+  const hasTerminal = okChecks.some(isTerminalCheck)
   let effClaimed: Exclude<ImpactClass, 'other'> | undefined =
     ctx.claimedImpact && ctx.claimedImpact !== 'other' ? ctx.claimedImpact : undefined
   if (!effClaimed && (ctx.cwe || ctx.category || ctx.title || ctx.description)) {
@@ -1583,9 +1683,12 @@ export function evaluateClaims(
         'other claims cannot fall back to a single-hop confirmation after the host rejected the chain.',
     )
   }
-  const impactBacked = compPassed || okChecks.some(c => c.claim.kind === 'impact' &&
-    (c.claim.impactClass === effClaimed ||
-      ((effClaimed === 'bfla' || effClaimed === 'disclosure') && c.claim.impactClass === 'authorization')))
+  const isRaceCwe = /^CWE-362$/i.test((ctx.cwe ?? '').trim())
+  const impactBacked = compPassed ||
+    ((effClaimed === 'business_logic' || isRaceCwe) && okChecks.some(isConservedRaceCheck)) ||
+    okChecks.some(c => c.claim.kind === 'impact' &&
+      (c.claim.impactClass === effClaimed ||
+        ((effClaimed === 'bfla' || effClaimed === 'disclosure') && c.claim.impactClass === 'authorization')))
   if (effClaimed && !impactBacked && !compFailed) {
     if (effClaimed === 'authorization' || effClaimed === 'disclosure') {
       const d = implicitReadDisclosure(store, claims, ctx)
@@ -1611,6 +1714,8 @@ export function evaluateClaims(
       )
     }
   }
+  const unbackedRaceErr = findUnbackedRaceFailure(okChecks, compFailed)
+  if (unbackedRaceErr) failures.push(unbackedRaceErr)
   if (!compPassed && !compFailed) {
     if (ctx.claimedBoundary === 'mfa' && !okChecks.some(c => c.claim.kind === 'mfa')) {
       failures.push(
@@ -1640,7 +1745,7 @@ export function evaluateClaims(
         a.claim.text === pc.text && a.claim.exchangeId !== pc.exchangeId && hasOkStatus(store.get(a.claim.exchangeId)))
   })
   const citedRecords = citedHttpRecords(store, claims, ctx.allowedExchangeIds, false)
-  if (!okChecks.some(c => isTerminalKind(c.claim.kind) && !claimProbeIsUnverifiedStub(store, c)) && !hasEvalOrFp) {
+  if (!okChecks.some(c => isTerminalCheck(c) && !claimProbeIsUnverifiedStub(store, c)) && !hasEvalOrFp) {
     const ok2xx = citedHttpRecords(store, claims, ctx.allowedExchangeIds, true).filter(hasOkStatus)
     const p2xx = ok2xx.filter(r => r.request?.sessionRole === 'probe'), m2xx = ok2xx.filter(r => isMutatingMethod(r.request?.method))
     const primary = p2xx.length > 0 ? p2xx : (m2xx.length > 0 ? m2xx : ok2xx)

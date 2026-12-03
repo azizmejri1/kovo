@@ -338,28 +338,52 @@ test('Fix 1: VerifyRpcServer forwards startedAt/endedAt/seq/op and records op="r
 
 test('Fix 1b (R3-05 Must-Fix 1): evaluateClaims validates signed raceTransport for h2-single-packet and includes op="race" in transcriptStatusSteps & citedRecords', () => {
   const store = new TranscriptStore(Buffer.from('r4-race-transport-secret'))
-  const mkRace = (transport: 'h2-single-packet' | 'http1-fallback' | undefined, body: string, path = '/api/redeem') => store.record({
+  const mkRead = (bal: number, startedAt: number, role: 'setup' | 'control') => store.record({
+    op: 'http', startedAt, durationMs: 5,
+    request: { origin: ORIGIN, method: 'GET', pathAndQuery: '/api/wallet', headers: {}, bodyBytes: 0, bodySha256: sha256Hex(''), nonce: `w-${startedAt}`, sessionRole: role, personaHandle: 'member_a' },
+    response: { status: 200, headers: { 'content-type': 'application/json' }, bodyBytes: 16, bodySha256: sha256Hex(`{"balance":${bal}}`), mediaType: 'application/json' },
+    body: `{"balance":${bal}}`,
+  })
+  const mkRace = (transport: 'h2-single-packet' | 'http1-fallback' | undefined, body: string, startedAt: number, raceBatchId: string, path = '/api/redeem') => store.record({
     op: 'race',
     ...(transport ? { raceTransport: transport } : {}),
-    startedAt: 10_000,
-    durationMs: 12,
-    request: { origin: ORIGIN, method: 'POST', pathAndQuery: path, headers: {}, bodyBytes: 2, bodySha256: sha256Hex('{}'), nonce: 'n1', sessionRole: 'probe', personaHandle: 'member_a' },
+    startedAt,
+    durationMs: 30,
+    request: { origin: ORIGIN, method: 'POST', pathAndQuery: path, headers: {}, bodyBytes: 13, bodySha256: sha256Hex('{"amount":10}'), nonce: `n-${startedAt}`, sessionRole: 'probe', personaHandle: 'member_a', raceBatchId } as never,
+    rawRequestBody: '{"amount":10}',
     response: { status: 200, headers: { 'content-type': 'application/json' }, bodyBytes: body.length, bodySha256: sha256Hex(body), mediaType: 'application/json' },
     body,
   })
-  const h2a = mkRace('h2-single-packet', '{"redeemed":1}')
-  const h2b = mkRace('h2-single-packet', '{"redeemed":2}')
-  const h1a = mkRace('http1-fallback', '{"redeemed":1}')
-  const h1b = mkRace('http1-fallback', '{"redeemed":2}')
-  const noTr = mkRace(undefined, '{"redeemed":3}')
+  const pre = mkRead(100, 9_900, 'setup')
+  const h2a = mkRace('h2-single-packet', '{"redeemed":1}', 10_000, 'batch-r4-h2')
+  const h2b = mkRace('h2-single-packet', '{"redeemed":2}', 10_002, 'batch-r4-h2')
+  const h1a = mkRace('http1-fallback', '{"redeemed":1}', 10_000, 'batch-r4-h1')
+  const h1b = mkRace('http1-fallback', '{"redeemed":2}', 10_002, 'batch-r4-h1')
+  const noTr = mkRace(undefined, '{"redeemed":3}', 10_003, 'batch-r4-h2')
+  const post = mkRead(90, 10_100, 'control')
+  const serial = store.record({
+    op: 'http', startedAt: 10_200, durationMs: 10,
+    request: { origin: ORIGIN, method: 'POST', pathAndQuery: '/api/redeem', headers: {}, bodyBytes: 13, bodySha256: sha256Hex('{"amount":10}'), nonce: 's1', sessionRole: 'control', personaHandle: 'member_a' },
+    rawRequestBody: '{"amount":10}',
+    response: { status: 200, headers: { 'content-type': 'application/json' }, bodyBytes: 14, bodySha256: sha256Hex('{"redeemed":1}'), mediaType: 'application/json' },
+    body: '{"redeemed":1}',
+  })
+  const serialPost = mkRead(80, 10_300, 'control')
+  const cons = {
+    baselineExchangeId: pre.exchangeId, postExchangeId: post.exchangeId,
+    serialExchangeIds: [serial.exchangeId], serialPostExchangeId: serialPost.exchangeId,
+    balanceField: 'balance',
+  }
 
-  // h2-single-packet passes ONLY when all race records have signed raceTransport='h2-single-packet'
-  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h2a.exchangeId, h2b.exchangeId], mode: 'h2-single-packet' }]).passed, true)
-  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h1a.exchangeId, h1b.exchangeId], mode: 'h2-single-packet' }]).passed, false)
-  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h2a.exchangeId, h1b.exchangeId], mode: 'h2-single-packet' }]).passed, false)
-  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h2a.exchangeId, noTr.exchangeId], mode: 'h2-single-packet' }]).passed, false)
-  // http1-fallback still passes when mode is 'http1-fallback'
-  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h1a.exchangeId, h1b.exchangeId], mode: 'http1-fallback' }]).passed, true)
+  // Bare race claims without conservation evidence MUST fail closed under 'other'/empty labels
+  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h2a.exchangeId, h2b.exchangeId], mode: 'h2-single-packet' }]).passed, false)
+  // h2-single-packet passes ONLY when all race records have signed raceTransport='h2-single-packet' + conservation evidence
+  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h2a.exchangeId, h2b.exchangeId], mode: 'h2-single-packet', ...cons }]).passed, true)
+  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h1a.exchangeId, h1b.exchangeId], mode: 'h2-single-packet', ...cons }]).passed, false)
+  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h2a.exchangeId, h1b.exchangeId], mode: 'h2-single-packet', ...cons }]).passed, false)
+  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h2a.exchangeId, noTr.exchangeId], mode: 'h2-single-packet', ...cons }]).passed, false)
+  // http1-fallback still passes when mode is 'http1-fallback' + conservation evidence
+  assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [h1a.exchangeId, h1b.exchangeId], mode: 'http1-fallback', ...cons }]).passed, true)
 
   // op='race' exchanges participate in citedRecords (intermediate-stub gate catches a queued-job race record)
   const stubStore = new TranscriptStore(Buffer.from('r4-race-stub-secret'))

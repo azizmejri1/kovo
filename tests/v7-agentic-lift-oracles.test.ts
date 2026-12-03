@@ -593,7 +593,7 @@ test('Seam 2 end-to-end: ctx.prove_race_burst with readRoute emits conserved_bal
   const restoreSafe = bindRpcEnv(rpcSafe)
   try {
     const ctx = new VerifyContext()
-    await ctx.prove_race_burst({
+    const safeProof = await ctx.prove_race_burst({
       requests: [
         { path: '/api/v1/wallet/redeem', method: 'POST', body: { amount: 10 }, as: 'alice' },
         { path: '/api/v1/wallet/redeem', method: 'POST', body: { amount: 10 }, as: 'alice' },
@@ -602,11 +602,13 @@ test('Seam 2 end-to-end: ctx.prove_race_burst with readRoute emits conserved_bal
       balanceField: 'balance',
       unitDebit: 10,
     })
+    assert.equal(safeProof.ok, false, 'prove_race_burst MUST fail closed on a conserved wallet')
+    assert.equal(evaluateClaims(rpcSafe.transcript, [safeProof.claim as never], { claimedImpact: 'other' }).passed, false)
     const built = buildAgentScriptReceipt({
       origin,
       title: 'Conserved wallet must not confirm',
       ...hostScriptEvidence(rpcSafe),
-      claims: ctx.claims as unknown as Record<string, unknown>[],
+      claims: ctx.effectiveClaims() as unknown as Record<string, unknown>[],
     })
     assert.ok(built)
     const verification = verifyReceipt(built.receipt, built.transcript)
