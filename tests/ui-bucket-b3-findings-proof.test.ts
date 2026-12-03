@@ -30,7 +30,7 @@ import { buildVerdict, normalizeRunDetail } from '../src/components/run/model.ts
 import type { Detail, FindingRow } from '../src/components/run/model.ts'
 import {
   diffExchanges, formatFindingMarkdown, isSensitiveHeader, middleTruncate, normalizeReceiptComparison,
-  receiptCellText, receiptExchangeIds, REDACTED, redactForClipboard, redactHeaders,
+  receiptCellText, receiptExchangeIds, REDACTED, redactForClipboard, redactHeaders, wordTruncate,
 } from '../src/components/run/views/proof-viewers.tsx'
 import {
   ACTIVE_TRIAGE_BUCKETS, indexFindingFixStates, projectRunFindings, projectTriagedFindings, runFindingsScopeContext,
@@ -226,6 +226,16 @@ describe('[U5] receipt normalization and redaction helpers', () => {
     assert.equal(receiptCellText(cmp.control), '403 · 88 B · 41 ms')
     const tree = cmp.tree as { lastVerificationDiff: { failedStepId: unknown } }
     assert.equal(tree.lastVerificationDiff.failedStepId, null)
+  })
+
+  it('[5B] policy / multi-phase oracles and unresolved exchanges never pair; word-aware truncation stays in budget', () => {
+    const steps = { stepStatuses: [{ role: 'control', status: 200 }, { role: 'probe', status: 200 }] }
+    assert.equal(normalizeReceiptComparison({ diff: steps, proofReceipt: { verification: { rule: 'xff_ratelimit_bypass' } } }).paired, false, 'policy / multi-phase oracles never pair in the receipt view')
+    assert.equal(normalizeReceiptComparison({ control: {}, variant: {} }).paired, false, 'two unresolved exchanges are not a pair')
+    for (const s of ['Variant response carried sibling-tenant invoice line items while the control response was denied', 'z'.repeat(200), 'a b '.repeat(40)]) {
+      const t = wordTruncate(s, 64)
+      assert.ok(t.length <= 64 && t.includes('…'), t)
+    }
   })
 
   it('reads receipt exchange ids defensively', () => {
@@ -693,7 +703,8 @@ describe('B3 findings proof rendered DOM + geometry (Playwright)', () => {
       await settle(page)
       const verify = await aside.getByTestId('verify-fix').boundingBox()
       assert.ok(verify && verify.y >= 0 && verify.y + verify.height <= 720, `Verify Fix stays pinned after scrolling: ${JSON.stringify(verify)}`)
-      assert.ok(await aside.getByTestId('verify-fix').evaluate(el => el.className.includes('bg-accent')), 'Verify Fix is the filled primary action')
+      assert.ok(await aside.getByTestId('copy-primary').evaluate(el => el.className.includes('bg-accent') && (el.textContent ?? '').includes('Copy fix prompt')), '"Copy fix prompt" is the filled primary action')
+      assert.ok(!(await aside.getByTestId('verify-fix').evaluate(el => el.className.includes('bg-accent'))), 'Verify Fix is the secondary action beside it')
 
       const popover = aside.locator('[data-slot="triage-popover"]')
       assert.equal(await popover.count(), 0, 'triage form is not in the body flow')
@@ -725,7 +736,8 @@ describe('B3 findings proof rendered DOM + geometry (Playwright)', () => {
       assert.ok(!receiptJson.includes('canary-token'), 'receipt JSON clipboard export is redacted')
       assert.ok(receiptJson.includes('[redacted]'))
 
-      await aside.getByTestId('copy-primary').click()
+      await aside.getByTestId('copy-menu').click()
+      await aside.getByRole('menuitem', { name: 'Copy as cURL' }).click()
       await page.waitForFunction(async () => (await navigator.clipboard.readText()).startsWith('curl'))
       const curl = await page.evaluate(() => navigator.clipboard.readText())
       assert.ok(!curl.includes('canary-token') && !curl.includes('canary-session-cookie-value'), 'cURL clipboard export is redacted')

@@ -211,6 +211,7 @@ function buildGateRepoTemplate(templateRoot: string): GateRepoTemplate {
     'tests/v5-m4-sast-templates-patch.test.ts',
     'tests/v6-verify.test.ts',
     'tests/e2e-ui-journeys.test.ts',
+    'tests/e2e-findings-ux.test.ts',
     'tests/ui-bucket-b1-state-settings.test.ts',
     'tests/ui-bucket-b2-telemetry-workers.test.ts',
     'tests/ui-bucket-b3-findings-proof.test.ts',
