@@ -13,7 +13,14 @@ export const Route = createFileRoute('/runs/$runId')({
     view: isViewId(search.view) || search.view === 'trace' ? search.view : undefined,
     sel: typeof search.sel === 'string' && search.sel ? search.sel : undefined,
   }),
-  loader: ({ params }) => runData({ data: { runId: params.runId } }),
+  // SSR: resolve the workflow graph/inspector chunks before rendering so a deep link (`sel=worker:…`)
+  // renders inline instead of streaming a hidden Suspense segment. `import.meta.env.SSR` is a build-time
+  // `false` on the client, so the browser bundle never references these chunks from the route entry.
+  loader: async ({ params }) => {
+    const preload = import.meta.env.SSR ? import('../components/run/views/workflow-chunks.ts').then(m => m.preloadWorkflowChunksForSsr()) : undefined
+    const [detail] = await Promise.all([runData({ data: { runId: params.runId } }), preload])
+    return detail
+  },
   // Live updates come over SSE inside the shell; view/selection changes must not refetch the run.
   staleTime: Infinity,
   component: RunPage,

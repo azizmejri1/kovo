@@ -740,7 +740,15 @@ describe('Round-0 stage stepper, live telemetry, and collapsed traffic drawer', 
 
       const url = `${kovo.origin}/runs/${runId}?view=workflow&sel=worker:${round0WorkerId}`
       await page.setViewportSize({ width: 1280, height: 720 })
-      await page.goto(url, { waitUntil: 'domcontentloaded' })
+      const docResponse = await page.goto(url, { waitUntil: 'domcontentloaded' })
+
+      // 0. The cold deep link must SSR the inspector inline. A server `lazy()` that suspends makes React
+      // stream it in a hidden `<div hidden id="S:n">` segment revealed a frame later; if hydration
+      // client-renders the boundary first, the DOM briefly holds two steppers (strict-mode flake).
+      const ssrHtml = (await docResponse?.text()) ?? ''
+      const ssrStepperAt = ssrHtml.indexOf('data-testid="round0-stage-stepper"')
+      assert.ok(ssrStepperAt > 0, 'Deep-link SSR must render the Round-0 stepper')
+      assert.equal(ssrHtml.lastIndexOf('<div hidden id="S:', ssrStepperAt), -1, 'Round-0 inspector must SSR inline, not in a hidden streamed segment')
 
       const stepper = page.getByTestId('round0-stage-stepper')
       await stepper.waitFor({ state: 'visible', timeout: 15_000 })
