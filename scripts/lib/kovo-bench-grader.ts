@@ -891,11 +891,12 @@ export interface GateSpec {
   }
 }
 
+/** Mirrors `ABLATION_CANARY_IDS` in `scripts/lib/ablation-canaries.ts` (not imported: it reaches src/server). */
 export const G2_CANONICAL_CANARIES: readonly string[] = [
   'drop_org_a_member',
   'disable_graphql_errors_codec',
   'disable_origin_csrf_binding',
-  'disable_secondary_fk_body_mutation',
+  'disable_secondary_fk_mutation',
   'disable_mass_assignment_check',
   'force_ts_only_extractor',
 ]
@@ -931,6 +932,8 @@ export function validateGateSpec(raw: unknown): string[] {
     ...(isOnMissing(x.onMissing) ? [] : ['onMissing invalid']),
     ...(Array.isArray(x.canaries) && x.canaries.length > 0 && x.canaries.every((c) => typeof c === 'string') ? [] : ['canaries must be a non-empty string array']),
     ...(isNum(x.minTripped) && Array.isArray(x.canaries) && x.minTripped >= 1 && x.minTripped <= x.canaries.length ? [] : ['minTripped must be 1..canaries.length']),
+    // Spec ids must name real canaries: a stale id is silently `canary_unmeasured` and lowers the effective floor.
+    ...(Array.isArray(x.canaries) ? x.canaries.filter((c) => typeof c === 'string' && !G2_CANONICAL_CANARIES.includes(c)).map((c) => `unknown G2 canary ${c}`) : []),
     ...(isNum(x.minRecallDropPp) && x.minRecallDropPp >= 0 ? [] : ['minRecallDropPp must be >= 0']),
   ])
   gate('G3', (x) => [
@@ -1073,6 +1076,10 @@ export interface KovoBenchLedgerRow {
   durationSec: number
   /** Synthetic-vs-real calibration ratio (Tier 3 held-out rows only, when a Tier 2 held-out row exists). */
   srcr: number | null
+  /** Optional: marks a per-vuln-family recall row (G3 sign agreement). Aggregate rows omit it. */
+  vulnFamily?: string
+  /** Optional: G5 saturation pack label (defaults to `suite`). */
+  pack?: string
 }
 
 export const LEDGER_ROW_KEYS = [
@@ -1080,12 +1087,18 @@ export const LEDGER_ROW_KEYS = [
   'nonTsShare', 'costUsd', 'durationSec', 'srcr',
 ] as const
 
+/** Optional extension keys shared with `scripts/lib/bench-calibration.ts` (one ledger format for summary + calibrate). */
+export const LEDGER_ROW_OPTIONAL_KEYS = ['vulnFamily', 'pack'] as const
+/** Lowercase label for `vulnFamily` / `pack` (no paths, URLs, or free text). */
+export const LEDGER_LABEL_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/
+
 export function validateLedgerRow(raw: unknown): string[] {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return ['row must be an object']
   const r = raw as Record<string, unknown>
   const issues: string[] = []
   for (const k of LEDGER_ROW_KEYS) if (!Object.hasOwn(r, k)) issues.push(`missing ${k}`)
-  for (const k of Object.keys(r)) if (!(LEDGER_ROW_KEYS as readonly string[]).includes(k)) issues.push(`unknown key ${k}`)
+  const known: readonly string[] = [...LEDGER_ROW_KEYS, ...LEDGER_ROW_OPTIONAL_KEYS]
+  for (const k of Object.keys(r)) if (!known.includes(k)) issues.push(`unknown key ${k}`)
   if (r.schema !== 'kovo-bench-ledger/v1') issues.push('schema must be kovo-bench-ledger/v1')
   if (typeof r.timestamp !== 'string' || Number.isNaN(Date.parse(r.timestamp))) issues.push('timestamp must be ISO-8601')
   if (typeof r.gitSha !== 'string' || !/^[0-9a-f]{7,40}$/.test(r.gitSha)) issues.push('gitSha must be hex')
@@ -1097,14 +1110,17 @@ export function validateLedgerRow(raw: unknown): string[] {
   for (const k of ['fpCount', 'cleanTwinFpCount'] as const) if (!(Number.isInteger(r[k]) && (r[k] as number) >= 0)) issues.push(`${k} must be a non-negative integer`)
   for (const k of ['nonTsShare', 'costUsd', 'durationSec'] as const) if (!(isNum(r[k]) && (r[k] as number) >= 0)) issues.push(`${k} must be >= 0`)
   if (r.srcr !== null && !(isNum(r.srcr) && r.srcr >= 0)) issues.push('srcr must be >= 0 or null')
+  for (const k of LEDGER_ROW_OPTIONAL_KEYS) {
+    if (Object.hasOwn(r, k) && !(typeof r[k] === 'string' && LEDGER_LABEL_RE.test(r[k] as string))) issues.push(`${k} must be a lowercase label`)
+  }
   return issues
 }
 
-/** Latest Tier 2 held-out recall for a mode (the SRCR denominator). */
+/** Latest Tier 2 held-out aggregate recall for a mode (the SRCR denominator); per-family rows are skipped. */
 export function latestTier2HeldoutRecall(rows: readonly KovoBenchLedgerRow[], mode: BenchMode): number | null {
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i]
-    if (r.tier === 2 && r.split === 'frozen_heldout' && r.mode === mode && r.recall !== null) return r.recall
+    if (r.vulnFamily === undefined && r.tier === 2 && r.split === 'frozen_heldout' && r.mode === mode && r.recall !== null) return r.recall
   }
   return null
 }

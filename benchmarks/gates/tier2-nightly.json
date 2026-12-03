@@ -18,7 +18,7 @@
         "drop_org_a_member",
         "disable_graphql_errors_codec",
         "disable_origin_csrf_binding",
-        "disable_secondary_fk_body_mutation",
+        "disable_secondary_fk_mutation",
         "disable_mass_assignment_check",
         "force_ts_only_extractor"
       ],
