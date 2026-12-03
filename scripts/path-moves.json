@@ -94,7 +94,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "7711f3a862381fce4d83103a5f4ce94eb2201d599473da89a3990c9c98b6492c"
+      "astFingerprint": "11780d2eb783af7d1a91820a2c8316f06f79b4f70356146f1732cb8508036e03"
     },
     {
       "from": "src/server/route-template.ts",

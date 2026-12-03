@@ -11,9 +11,12 @@
  *
  * Sessions form a bounded per-run pool (`KOVO_REPO_BASH_POOL_SIZE`, default 4, max 8) shared by all app shards and
  * investigators, so parallel shards no longer serialize on one session lock; each worker session still serializes its
- * own NDJSON requests, and the seam owner MUST call `close()` when the run ends (see `maybeRunV9Option7Engine`).
+ * own NDJSON requests. The pool is backed by a `RunScope`: every opened session is registered for LIFO teardown, the
+ * scope signal is linked to the run `signal` / parent `scope` (an abort disposes the pool), and the seam owner MUST
+ * still dispose the handle when the run ends (`close()` / `await using`, see `maybeRunV9Option7Engine`).
  */
 import { join } from 'node:path'
+import { RunScope } from '../core/fx/run-scope.ts'
 import { listMountedRepos, projectReposDir } from '../remediation/github-connector.ts'
 import { LinuxWorkerBackend, type WorkerBackend, type WorkerSession } from '../runtime/sandbox/worker-backend.ts'
 import { REPO_BASH_POOL_HARD_CEILINGS, resolveRepoBashPoolSize } from '../run-safety-budgets.ts'
@@ -43,13 +46,16 @@ export interface RepoBashResult {
   readonly truncated: boolean; readonly timedOut: boolean; readonly error?: string
 }
 export type RepoBashExecutor = (req: RepoBashRequest) => Promise<RepoBashResult>
-export interface RepoBashHandle { readonly exec: RepoBashExecutor; readonly close: () => Promise<void> }
+/** `close()` and `[Symbol.asyncDispose]()` share one idempotent, never-throwing disposal of every pooled session. */
+export interface RepoBashHandle extends AsyncDisposable { readonly exec: RepoBashExecutor; readonly close: () => Promise<void> }
 
 export interface WorkerRepoBashOptions {
   readonly backend: WorkerBackend; readonly reposDir: string; readonly runId: string
   /** Relative directory under `/repos` used when a request omits `cwd`. */
   readonly defaultCwd?: string
   readonly signal?: AbortSignal
+  /** Parent run scope: adopts the handle for LIFO teardown and links its abort signal into the pool scope. */
+  readonly scope?: RunScope
   /** Diagnostic sink for session open/exec/close failures (the failure is also returned to the caller). */
   readonly onError?: (message: string) => void
   /** Max concurrent read-only worker sessions (default 1; live runs use `resolveRepoBashPoolSize`, default 4, max 8). */
@@ -142,10 +148,14 @@ export function repoBashReadOnlyViolation(command: string): string | undefined {
  * live seam passes {@link resolveRepoBashPoolSize}, default 4). A call takes an idle session, opens a new one while the
  * pool has room (concurrent first calls on a 1-slot pool coalesce onto one `openSession`), or waits for a release. A
  * session that fails mid-command is dropped so the next call reopens; an open failure fails every waiter (no retry
- * storm); `close()` is idempotent, never throws, and tears down late-opening sessions.
+ * storm). Sessions are acquired through a `RunScope` (LIFO teardown; a session that finishes opening after disposal is
+ * closed immediately); `close()` / `[Symbol.asyncDispose]()` are idempotent, never throw, and an abort of the linked
+ * run signal disposes the pool so no worker container outlives the run.
  */
 export function createWorkerRepoBashHandle(opts: WorkerRepoBashOptions): RepoBashHandle {
-  const sessionSignal = opts.signal ?? new AbortController().signal
+  const parentSignals = [opts.signal, opts.scope?.signal].filter((s): s is AbortSignal => s !== undefined)
+  const scope = new RunScope(parentSignals.length > 1 ? AbortSignal.any(parentSignals) : parentSignals[0])
+  const sessionSignal = scope.signal
   const poolSize = Math.max(1, Math.min(REPO_BASH_POOL_HARD_CEILINGS.poolSize, Math.floor(opts.poolSize ?? 1)))
   const live = new Set<WorkerSession>(), idle: WorkerSession[] = [], openings = new Set<Promise<WorkerSession>>()
   let waiters: Array<{ resolve: () => void; reject: (err: unknown) => void }> = []
@@ -154,16 +164,26 @@ export function createWorkerRepoBashHandle(opts: WorkerRepoBashOptions): RepoBas
   const report = (message: string): void => { try { opts.onError?.(message) } catch { /* diagnostics must never break the tool call */ } }
   const closedError = (): Error => new Error('repo_bash handle is closed')
   const wakeOne = (): void => { waiters.shift()?.resolve() }
+  // One close per session, shared by mid-command drops and the scope's LIFO teardown (never throws).
+  const sessionCloses = new WeakMap<WorkerSession, Promise<void>>()
+  const closeSession = (s: WorkerSession, what: string): Promise<void> => {
+    let closing = sessionCloses.get(s)
+    if (!closing) {
+      closing = Promise.resolve().then(() => s.close()).catch(err => report(`repo_bash ${what} failed: ${errorText(err)}`))
+      sessionCloses.set(s, closing)
+    }
+    return closing
+  }
 
   const openOne = (): Promise<WorkerSession> => {
-    const pending: Promise<WorkerSession> = opts.backend.openSession(REPO_BASH_ASSIGNMENT_ID, sessionSignal, { reposDir: opts.reposDir, runId: opts.runId })
-      .then(async opened => {
+    // `scope.acquire` closes a session that finishes opening after disposal started, so no worker container leaks.
+    const pending: Promise<WorkerSession> = scope.acquire(
+      () => opts.backend.openSession(REPO_BASH_ASSIGNMENT_ID, sessionSignal, { reposDir: opts.reposDir, runId: opts.runId }),
+      s => closeSession(s, 'session close'),
+    )
+      .then(opened => {
         openings.delete(pending)
-        if (closed) {
-          // `close()` won the race: tear the late session down here so no worker container leaks.
-          await opened.close().catch(err => report(`repo_bash late session close failed: ${errorText(err)}`))
-          throw closedError()
-        }
+        if (closed) throw closedError()
         live.add(opened)
         wakeOne()
         return opened
@@ -188,25 +208,26 @@ export function createWorkerRepoBashHandle(opts: WorkerRepoBashOptions): RepoBas
   const release = (s: WorkerSession): void => { if (live.has(s) && !closed) { idle.push(s); wakeOne() } }
   const drop = async (s: WorkerSession): Promise<void> => {
     if (!live.delete(s)) return
-    await s.close().catch(closeErr => report(`repo_bash session close after failure failed: ${errorText(closeErr)}`))
+    await closeSession(s, 'session close after failure')
     wakeOne()
   }
 
+  const closedFailure = (): RepoBashResult => (opts.signal?.aborted || opts.scope?.signal.aborted ? failure(130, 'aborted') : failure(1, 'repo_bash_closed'))
   const exec: RepoBashExecutor = async req => {
-    if (closed) return failure(1, 'repo_bash_closed')
+    if (closed) return closedFailure()
     const command = typeof req?.command === 'string' ? req.command : ''
     if (command.trim().length === 0 || command.length > REPO_BASH_MAX_COMMAND_CHARS) return failure(2, 'invalid_command')
     const readOnly = repoBashReadOnlyViolation(command)
     if (readOnly) return failure(2, readOnly)
     const cwdPath = resolveRepoBashCwd(req.cwd ?? opts.defaultCwd)
     if (cwdPath === null) return failure(2, INVALID_CWD_ERROR)
-    if (opts.signal?.aborted) return failure(130, 'aborted')
+    if (sessionSignal.aborted) return failure(130, 'aborted')
     const timeoutMs = clampRepoBashTimeoutMs(req.timeoutMs)
     let active: WorkerSession
     try {
       active = await acquire()
     } catch (err) {
-      if (closed) return failure(1, 'repo_bash_closed')
+      if (closed) return closedFailure()
       const message = `session_open_failed: ${errorText(err)}`
       report(`repo_bash ${message}`)
       return failure(1, message)
@@ -220,7 +241,7 @@ export function createWorkerRepoBashHandle(opts: WorkerRepoBashOptions): RepoBas
     } catch (err) {
       // The worker session closes itself on host-side timeouts, aborts, and crashes: forget it so the next call reopens.
       await drop(active)
-      if (opts.signal?.aborted) return failure(130, 'aborted')
+      if (sessionSignal.aborted) return closed ? closedFailure() : failure(130, 'aborted')
       const message = `session_error: ${errorText(err)}`
       report(`repo_bash ${message}`)
       return failure(1, message)
@@ -233,15 +254,22 @@ export function createWorkerRepoBashHandle(opts: WorkerRepoBashOptions): RepoBas
     closing = (async () => {
       const woken = waiters; waiters = []
       for (const w of woken) w.resolve() // they observe `closed` and return `repo_bash_closed`
-      await Promise.all([...openings].map(p => p.then(() => undefined, () => undefined))) // late sessions close themselves
-      const sessions = [...live]
       live.clear(); idle.length = 0
-      await Promise.all(sessions.map(s => s.close().catch(err => report(`repo_bash session close failed: ${errorText(err)}`))))
+      // Aborts the scope signal (live sessions start closing in parallel), then runs the LIFO session closes.
+      await scope.dispose().catch(err => report(`repo_bash scope dispose failed: ${errorText(err)}`))
+      await Promise.all([...openings].map(p => p.then(() => undefined, () => undefined))) // late sessions close themselves
     })()
     return closing
   }
+  // Linked abort (run signal or parent scope) disposes the pool even if the seam owner never reaches `close()`.
+  if (sessionSignal.aborted) void close()
+  else sessionSignal.addEventListener('abort', () => { if (!closed) void close() }, { once: true })
 
-  return { exec, close }
+  const handle: RepoBashHandle = { exec, close, [Symbol.asyncDispose]: close }
+  if (opts.scope) {
+    try { opts.scope.use(handle) } catch (err) { void close(); throw err }
+  }
+  return handle
 }
 
 /** Parse one LLM `repo_bash` tool call (`{ command, cwd?, timeoutMs? }`); `null` when `command` is not a string. */
@@ -319,6 +347,8 @@ export function buildLiveOption7BrowserLaunch(input: { readonly enabled: boolean
  */
 export function buildV9LiveRepoBashAndBrowserSeam(input: {
   readonly backend?: WorkerBackend; readonly repoDir: string | null; readonly runId: string; readonly signal?: AbortSignal
+  /** Run scope that adopts the `repo_bash` pool for LIFO teardown (in addition to the returned `closeRepoBash`). */
+  readonly scope?: RunScope
   readonly browserDiscovery?: boolean; readonly allowedOrigins: readonly string[]; readonly onError?: (message: string) => void
   readonly env?: NodeJS.ProcessEnv
 }): { repoBash?: RepoBashExecutor; closeRepoBash?: () => Promise<void>; browser?: Option7BrowserLaunch } {
@@ -327,7 +357,7 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
   if (!input.repoDir || !input.backend || !isRepoBashSupportedBackend(input.backend)) return out
   const handle = createWorkerRepoBashHandle({
     backend: input.backend, reposDir: input.repoDir, runId: input.runId, poolSize: resolveRepoBashPoolSize({ env: input.env ?? process.env }),
-    ...(input.signal ? { signal: input.signal } : {}), ...(input.onError ? { onError: input.onError } : {}),
+    ...(input.signal ? { signal: input.signal } : {}), ...(input.scope ? { scope: input.scope } : {}), ...(input.onError ? { onError: input.onError } : {}),
   })
   return { ...out, repoBash: handle.exec, closeRepoBash: handle.close }
 }
