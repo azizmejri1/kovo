@@ -9,11 +9,12 @@
  *    dropped; every string value is re-checked for URLs, paths, emails, IPs, and secret-shaped tokens.
  *  - `distinct_id` is a random UUID (never derived from host/user/project data), resettable, and the
  *    payload pins `$ip: null` + `$geoip_disable: true`.
- *  - Zero third-party SDKs; one bounded `fetch` with a 3s abort; failures are swallowed so telemetry
- *    can never break or slow a user flow.
+ *  - Zero third-party SDKs; one bounded POST through the canonical `egressFetch` gateway (public HTTPS
+ *    only, no redirects, 3s abort); failures are swallowed so telemetry can never break or slow a user flow.
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
+import { egressFetch } from '../../boundary/egress/gateway.ts'
 import { countTerminalRuns, deleteStoreSetting, readStoreSetting, writeStoreSetting } from '../../storage/repos/telemetry-settings.ts'
 import type { StoreSettingsClient } from '../../storage/repos/telemetry-settings.ts'
 
@@ -31,6 +32,7 @@ export type TelemetryStore = StoreSettingsClient
 export type TelemetryPropertyValue = string | number | boolean | null
 
 export const TELEMETRY_TIMEOUT_MS = 3000
+const TELEMETRY_MAX_RESPONSE_BYTES = 16 * 1024
 export const DEFAULT_POSTHOG_HOST = 'https://us.i.posthog.com'
 const SETTING = {
   consent: 'telemetry_consent',
@@ -216,12 +218,22 @@ export async function captureTelemetryEvent(
     if (!isTelemetryActive(store, opts)) return false
     const payload = buildCapturePayload(event, props, ensureInstallId(store), env)
     if (!payload) return false
-    const res = await (opts.fetchImpl ?? fetch)(`${posthogHost(env)}/capture/`, {
+    const timeoutMs = Math.min(TELEMETRY_TIMEOUT_MS, Math.max(1, opts.timeoutMs ?? TELEMETRY_TIMEOUT_MS))
+    const url = `${posthogHost(env)}/capture/`
+    const init: RequestInit = {
       method: 'POST',
+      redirect: 'manual',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(Math.min(TELEMETRY_TIMEOUT_MS, Math.max(1, opts.timeoutMs ?? TELEMETRY_TIMEOUT_MS))),
-    })
+      signal: AbortSignal.timeout(timeoutMs),
+    }
+    // Default transport is the canonical EgressGateway (DNS-pinned, SSRF-checked, public HTTPS only).
+    const res = opts.fetchImpl
+      ? await opts.fetchImpl(url, init)
+      : await egressFetch(url, init, {
+          allowLocalLab: false, allowHttp: false, followRedirects: false,
+          timeoutMs, maxResponseBytes: TELEMETRY_MAX_RESPONSE_BYTES, rejectUnauthorized: true,
+        })
     return res.ok
   } catch (err) {
     // Deliberate swallow: telemetry must never surface errors into user flows (debug-only trace).
