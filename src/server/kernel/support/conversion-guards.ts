@@ -297,10 +297,10 @@ const KERNEL_ALLOWED_RECIPES_BY_SPEC_KIND: Readonly<Record<string, ReadonlySet<s
   browser_chain: new Set(['browser_sink']),
   sql_boolean_diff: new Set(['boolean_or_timing']),
   sql_time_diff: new Set(['boolean_or_timing']),
-  race_burst: new Set(['conserved_balance', 'race_burst']),
+  race_burst: new Set(['conserved_balance']),
   http_chain: new Set([
     'access_boundary', 'persisted_mutation', 'boolean_or_timing', 'oob_callback',
-    'race_burst', 'disclosure', 'redirect', 'injection_fingerprint', 'conserved_balance',
+    'disclosure', 'redirect', 'injection_fingerprint', 'conserved_balance',
   ]),
 })
 

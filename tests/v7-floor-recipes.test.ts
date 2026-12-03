@@ -7,14 +7,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildProofReceipt } from '../src/server/proof-receipt.ts'
+import { isKernelRecipeAllowedForSpecKind } from '../src/server/kernel/support/conversion-guards.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   FLOOR_RECIPE_IDS,
   MAX_FLOOR_RECIPE_STEPS,
   SPEC_KIND_RECIPES,
+  WIRED_SPECKIND_RECIPES,
   floorRecipe,
   recipeForSpecKind,
   runFloorRecipe,
+  wiredRecipeForSpecKind,
 } from '../src/server/verify/floor/floor-recipes.ts'
+import { retestPersistedRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { RETIRED_LEGACY_SPEC_REASON, retestReplaySpec, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import type {
   AccessBoundaryArgs,
   BooleanOrTimingArgs,
@@ -25,7 +33,6 @@ import type {
   FloorRequestSpec,
   OobCallbackArgs,
   PersistedMutationArgs,
-  RaceBurstArgs,
 } from '../src/server/verify/floor/floor-recipes.ts'
 
 const ORIGIN = 'https://app.example.invalid'
@@ -47,14 +54,13 @@ function fixtureDeps(
 // Registry and migration table
 // ============================================================================
 
-test('registry exposes exactly the six Cut 3 recipes', () => {
+test('registry exposes exactly the five active Cut 3 core recipes', () => {
   assert.deepEqual([...FLOOR_RECIPE_IDS].sort(), [
     'access_boundary',
     'boolean_or_timing',
     'disclosure',
     'oob_callback',
     'persisted_mutation',
-    'race_burst',
   ])
   const recipe = floorRecipe('access_boundary', accessArgs())
   assert.equal(recipe.id, 'access_boundary')
@@ -78,7 +84,7 @@ test('spec-kind mapping is 1:1 for receipt-shaped kinds and explicit about the g
   const booleanMapping = SPEC_KIND_RECIPES.find(row => row.specKind === 'sql_boolean_diff')!
   assert.match(booleanMapping.note, /Boolean rule/)
   assert.doesNotMatch(booleanMapping.note, /EXCEPTION/)
-  assert.equal(recipeForSpecKind('race_burst', 'race_double_spend'), 'race_burst')
+  assert.equal(recipeForSpecKind('race_burst', 'race_double_spend'), 'conserved_balance')
   assert.equal(recipeForSpecKind('browser_chain', 'xss_stored'), null)
   assert.equal(recipeForSpecKind('rce_proof', 'ssti'), null)
   assert.equal(recipeForSpecKind('http_chain', 'path_traversal'), null)
@@ -419,60 +425,106 @@ test('oob_callback rejects a callback that arrived before injection, naming call
 })
 
 // ============================================================================
-// race_burst
+// race_burst (retired legacy floor recipe -> superseded by conserved_balance)
 // ============================================================================
 
-function raceArgs(): RaceBurstArgs {
-  return {
-    origin: ORIGIN,
-    method: 'POST',
-    pathAndQuery: '/api/checkout/redeem',
-    vulnClass: 'business_logic',
-    actor: { handle: 'member', role: 'member', tenant: 'acme' },
-    body: { code: 'GIFT-1' },
-    burst: 3,
-  }
-}
+test('legacy floor race_burst recipe is retired from registries, kernel allowlists, and persisted replay/retest', async () => {
+  assert.equal((FLOOR_RECIPE_IDS as readonly string[]).includes('race_burst'), false)
+  assert.equal(SPEC_KIND_RECIPES.some(row => (row.recipe as string | null) === 'race_burst'), false)
+  assert.equal(WIRED_SPECKIND_RECIPES.some(row => (row.recipe as string | null) === 'race_burst'), false)
+  assert.equal(wiredRecipeForSpecKind('race_burst', 'race_double_spend'), 'conserved_balance')
+  assert.equal(isKernelRecipeAllowedForSpecKind('race_burst', 'race_burst'), false)
+  assert.equal(isKernelRecipeAllowedForSpecKind('http_chain', 'race_burst'), false)
+  assert.equal(isKernelRecipeAllowedForSpecKind('race_burst', 'conserved_balance'), true)
 
-function raceDeps(outcomes: FloorExchange[]): FloorRecipeDeps {
-  let index = 0
-  return fixtureDeps(spec => {
-    assert.match(spec.role, /^burst_\d+$/)
-    const outcome = outcomes[Math.min(index, outcomes.length - 1)]!
-    index += 1
-    return outcome
+  let transportCalls = 0
+  const broker = new RequestBroker({
+    transport: async () => {
+      transportCalls += 1
+      return { status: 200, headers: { 'content-type': 'application/json' }, body: '{"balance":0}' }
+    },
   })
-}
+  const grant: Grant = {
+    tier: 3,
+    allowLocalLab: true,
+    canRead: (origin: string) => origin === ORIGIN,
+    audit: () => {},
+  } as unknown as Grant
+  const legacyEnvelope = {
+    recipeId: 'race_burst' as const,
+    args: {
+      origin: ORIGIN,
+      method: 'POST',
+      pathAndQuery: '/api/checkout/redeem',
+      vulnClass: 'race_double_spend',
+      actor: { handle: 'member', role: 'member', tenant: 'acme' },
+      body: { code: 'GIFT-1' },
+      burst: 3,
+    },
+  }
+  const legacySpec = {
+    version: 1 as const,
+    kind: 'race_burst' as const,
+    title: 'Legacy persisted race_burst recipe',
+    cwe: 'CWE-362',
+    category: 'race_double_spend',
+    severity: 'high' as const,
+    severityRationale: 'Concurrent redemption race on checkout endpoint.',
+    impact: 'Repeated redemption beyond single-use limit.',
+    remediation: 'Enforce atomic transaction isolation on redemption.',
+    recheckInstructions: 'Re-run conserved_balance recipe.',
+    origin: ORIGIN,
+    burst: [
+      { origin: ORIGIN, method: 'POST' as const, pathAndQuery: '/api/checkout/redeem', jsonBody: { code: 'GIFT-1' } },
+      { origin: ORIGIN, method: 'POST' as const, pathAndQuery: '/api/checkout/redeem', jsonBody: { code: 'GIFT-1' } },
+    ],
+    recipe: legacyEnvelope,
+  }
 
-test('race_burst confirms a repeated terminal transition with divergent outcomes', async () => {
-  const run = await runFloorRecipe(floorRecipe('race_burst', raceArgs()), raceDeps([
-    { exchangeId: 'ex-b1', status: 200, json: { balance: 0 } },
-    { exchangeId: 'ex-b2', status: 200, json: { balance: -100 } },
-    { exchangeId: 'ex-b3', status: 409, json: { error: 'conflict' } },
-  ]))
-  assert.equal(run.failure, undefined, run.failure?.message ?? "unexpected failure")
-  assert.equal(run.result.confirmed, true)
-  assert.equal(run.result.verification.rule, 'impact')
+  const directRetest = await retestPersistedRecipe({
+    envelope: legacyEnvelope,
+    specKind: 'race_burst',
+    vulnClass: 'race_double_spend',
+    endpoint: '/api/checkout/redeem',
+    origin: ORIGIN,
+    broker,
+    grant,
+    signal: AbortSignal.timeout(5_000),
+  })
+  assert.equal(directRetest.verdict, 'inconclusive')
+  assert.equal(directRetest.replay.verdict, 'inconclusive')
+  assert.equal(directRetest.replay.outcome.confirmed, false)
+  assert.equal(directRetest.replay.evidencePayload.retired, true)
+  assert.equal(directRetest.replay.outcome.reason, RETIRED_LEGACY_SPEC_REASON)
 
-  const single = await runFloorRecipe(floorRecipe('race_burst', raceArgs()), raceDeps([
-    { exchangeId: 'ex-b1', status: 200, json: { balance: 0 } },
-    { exchangeId: 'ex-b2', status: 409, json: { error: 'conflict' } },
-    { exchangeId: 'ex-b3', status: 409, json: { error: 'conflict' } },
-  ]))
-  assert.equal(single.result.confirmed, false)
-  assert.ok(single.failure!.missingRoles.includes('burst_repeat'), single.failure!.missingRoles.join(','))
-})
+  const backend = new LinuxWorkerBackend()
+  const verified = await verifyReplaySpec({
+    spec: legacySpec,
+    broker,
+    backend,
+    grant,
+    signal: AbortSignal.timeout(5_000),
+    envelopeTrust: 'host_persisted',
+  })
+  assert.equal(verified.verdict, 'inconclusive')
+  assert.equal(verified.outcome.confirmed, false)
+  assert.equal(verified.evidencePayload.retired, true)
+  assert.equal(verified.outcome.reason, RETIRED_LEGACY_SPEC_REASON)
 
-test('race_burst rejects a uniform burst even when the receipt oracle would pass', async () => {
-  const run = await runFloorRecipe(floorRecipe('race_burst', raceArgs()), raceDeps([
-    { exchangeId: 'ex-b1', status: 200, json: { balance: 0 } },
-    { exchangeId: 'ex-b2', status: 200, json: { balance: 0 } },
-    { exchangeId: 'ex-b3', status: 200, json: { balance: 0 } },
-  ]))
-  assert.equal(run.result.confirmed, false)
-  assert.equal(run.result.verification.confirmed, true, 'the repeated-transition rule alone accepts this')
-  assert.equal(run.failure!.code, 'precondition_unsatisfied')
-  assert.deepEqual(run.failure!.missingRoles, ['burst_divergence'])
+  const retested = await retestReplaySpec({
+    spec: legacySpec,
+    broker,
+    backend,
+    grant,
+    signal: AbortSignal.timeout(5_000),
+    envelopeTrust: 'host_persisted',
+  })
+  assert.equal(retested.verdict, 'inconclusive')
+  assert.equal(retested.replay.verdict, 'inconclusive')
+  assert.equal(retested.replay.outcome.confirmed, false)
+  assert.equal(retested.replay.evidencePayload.retired, true)
+  assert.equal(retested.replay.outcome.reason, RETIRED_LEGACY_SPEC_REASON)
+  assert.equal(transportCalls, 0, 'retired race_burst floor recipe must perform zero network calls')
 })
 
 // ============================================================================

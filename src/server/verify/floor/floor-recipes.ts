@@ -31,7 +31,7 @@
  * | `http_chain`           | xxe / ssrf / webhook_forgery              | `oob_callback`       | delivered durable callback carrying the injected token |
  * | `sql_boolean_diff`     | sqli                                      | `boolean_or_timing`  | boolean rule: >=2 paired rounds, stable structural change |
  * | `sql_time_diff`        | sqli                                      | `boolean_or_timing`  | timing rule, >3x separation |
- * | `race_burst`           | race_double_spend                         | `race_burst`         | repeated terminal transition + divergent burst outcomes |
+ * | `race_burst`           | race_double_spend                         | `conserved_balance`  | pre/post readback + serial control proving under-debit / oversell |
  * | `browser_chain`        | xss_* / dom_* (navigate/fill/click)       | `browser_sink`       | browser rule: host-recorded trace with the canary in an executable sink |
  * | `browser_chain`        | protocol (postMessage/fetch/builtin)      | — (no recipe)        | claim is not expressible as a sink trace |
  * | `rce_proof`            | ssti / command_injection                  | typed runner         | Tier-1 oob_and_execution_witness (host-evaluated expression / OOB canary) |
@@ -74,7 +74,6 @@ export type FloorRecipeId =
   | 'persisted_mutation'
   | 'boolean_or_timing'
   | 'oob_callback'
-  | 'race_burst'
   | 'disclosure'
 
 export const FLOOR_RECIPE_IDS: readonly FloorRecipeId[] = [
@@ -82,7 +81,6 @@ export const FLOOR_RECIPE_IDS: readonly FloorRecipeId[] = [
   'persisted_mutation',
   'boolean_or_timing',
   'oob_callback',
-  'race_burst',
   'disclosure',
 ]
 
@@ -100,6 +98,11 @@ export const CUT3_FLOOR_RECIPE_IDS: readonly Cut3FloorRecipeId[] = [
   'injection_fingerprint',
   'conserved_balance',
 ]
+
+/** Historical persisted floor recipe IDs retired from execution (fail closed with RETIRED_LEGACY_SPEC_REASON). */
+export const RETIRED_FLOOR_RECIPE_IDS = ['race_burst'] as const
+export type RetiredFloorRecipeId = (typeof RETIRED_FLOOR_RECIPE_IDS)[number]
+export const RETIRED_FLOOR_RECIPE_ID_SET: ReadonlySet<string> = new Set(RETIRED_FLOOR_RECIPE_IDS)
 
 /** A persona the recipe sends as. Host-resolved in production; explicit in fixtures. */
 export interface FloorActor {
@@ -389,21 +392,6 @@ export interface ConservedBalanceStepSpec {
   extract?: ReadonlyArray<{ varName: string; selector: string }>
 }
 
-export interface RaceBurstArgs extends FloorRecipeBaseArgs {
-  actor: FloorActor
-  /** Identical body for every burst request (the terminal transition). */
-  body: Record<string, unknown>
-  /** Number of synchronized requests, clamped to 2..8. */
-  burst: number
-  /** Optional readback request run before and after the burst to prove persisted invariant delta. */
-  readback?: ConservedBalanceStepSpec
-  /** Optional ordered prerequisite steps (e.g. minting a single-use token) run before the burst. */
-  setupSteps?: readonly ConservedBalanceStepSpec[]
-  /** Optional cleanup steps run in `finally` (never cited in the receipt). */
-  cleanupSteps?: readonly ConservedBalanceStepSpec[]
-  oracleEvents?: string[]
-}
-
 export interface ConservedBalanceArgs extends FloorRecipeBaseArgs {
   actor: FloorActor
   /** Body for each concurrent burst mutation (supports `{{var}}` from `setupSteps`). */
@@ -504,7 +492,6 @@ export interface FloorRecipeArgsMap {
   persisted_mutation: PersistedMutationArgs
   boolean_or_timing: BooleanOrTimingArgs
   oob_callback: OobCallbackArgs
-  race_burst: RaceBurstArgs
   disclosure: DisclosureArgs
 }
 
@@ -1424,16 +1411,6 @@ const oobCallback = defineRecipe<OobCallbackArgs>('oob_callback', async (args, c
   })
 })
 
-/** Distinct outcome signature for a burst request (status + stable body). */
-function outcomeOf(step: FloorRecipeStep): string {
-  return `${step.exchange.status ?? 'none'}:${JSON.stringify(step.exchange.json ?? step.exchange.body ?? null)}`
-}
-
-/**
- * Synchronized race burst: identical terminal transitions sent together. The receipt confirms the
- * repeated terminal transition (business-logic impact); the recipe separately requires a divergent
- * outcome set, because a burst where everything succeeded/failed uniformly proves no race.
- */
 function interpolateVarString(template: string, vars: Readonly<Record<string, string>>): string {
   return template.replace(/\{\{([A-Za-z0-9_.-]+)\}\}/g, (match, name: string) =>
     Object.prototype.hasOwnProperty.call(vars, name) ? vars[name]! : match)
@@ -1537,42 +1514,6 @@ function buildBurstSpecs(
     ...(args.headers ? { headers: args.headers } : {}),
   }))
 }
-
-const raceBurst = defineRecipe<RaceBurstArgs>('race_burst', async (args, ctx) => {
-  const count = Math.min(MAX_RACE_BURST, Math.max(MIN_RACE_BURST, Math.trunc(args.burst)))
-  const vars: Record<string, string> = {}
-  await runSetupSequence(ctx, args.setupSteps, args.actor, args.headers, vars)
-  let beforeRead: FloorRecipeStep | null = null, afterRead: FloorRecipeStep | null = null, steps: FloorRecipeStep[] = []
-  const sendReadback = (arm: 'control' | 'probe', role: string): Promise<FloorRecipeStep> => ctx.send({
-    arm, role, method: args.readback!.method, pathAndQuery: interpolateVarString(args.readback!.pathAndQuery, vars),
-    actor: args.readback!.actor ?? args.actor ?? ANONYMOUS,
-    ...(args.readback!.jsonBody !== undefined ? { jsonBody: interpolateVarValue(args.readback!.jsonBody, vars) } : {}),
-    ...(args.readback!.headers ?? args.headers ? { headers: { ...(args.headers ?? {}), ...(args.readback!.headers ?? {}) } } : {}),
-  })
-  try {
-    if (args.readback) beforeRead = await sendReadback('control', 'before_read')
-    steps = await ctx.sendBurst(buildBurstSpecs(args, count, vars))
-    if (args.readback) afterRead = await sendReadback('probe', 'after_read')
-  } finally {
-    await runCleanupSequence(ctx, args.cleanupSteps, args.actor, args.headers, vars)
-  }
-  const successes = steps.filter(step => isSuccess(step.exchange.status))
-  const distinct = new Set(steps.map(outcomeOf)).size
-
-  ctx.require(successes.length >= 2, 'burst_repeat', `Only ${successes.length} of ${count} burst requests were accepted; a race needs the terminal transition accepted twice.`, 'probe')
-  ctx.require(distinct >= 2, 'burst_divergence', `The burst produced ${distinct} distinct outcome(s); a uniform burst is not race evidence.`, 'probe')
-
-  const exchangeIds = [...(beforeRead ? [beforeRead.exchangeId] : []), ...steps.map(step => step.exchangeId), ...(afterRead ? [afterRead.exchangeId] : [])]
-  return buildProofReceipt({
-    vulnClass: args.vulnClass,
-    target: targetOf(args),
-    exchangeIds,
-    oobEventIds: [],
-    browserTraceIds: [],
-    claimedDelta: `A synchronized burst of ${count} identical ${args.method.toUpperCase()} ${pathOnly(args.pathAndQuery)} requests was accepted ${successes.length} times with ${distinct} distinct outcomes.`,
-    ...(args.oracleEvents ? { oracleEvents: args.oracleEvents } : { oracleEvents: ['invariant_violation', 'state_delta'] }),
-  })
-})
 
 /**
  * Read disclosure: an entitled control serves the victim record, a peer is denied on the same
@@ -2032,7 +1973,6 @@ const DEFINITIONS: { readonly [K in FloorRecipeId]: FloorRecipeDefinition<FloorR
   persisted_mutation: persistedMutation,
   boolean_or_timing: booleanOrTiming,
   oob_callback: oobCallback,
-  race_burst: raceBurst,
   disclosure,
 }
 
@@ -2351,8 +2291,8 @@ export const SPEC_KIND_RECIPES: readonly SpecKindRecipeMapping[] = [
   {
     specKind: 'race_burst',
     vulnClasses: ['race_double_spend'],
-    recipe: 'race_burst',
-    note: 'Identical terminal transitions accepted twice plus a divergent outcome set; business-logic receipt rule.',
+    recipe: 'conserved_balance',
+    note: 'Pre/post conserved-value readbacks + serial control proving under-debit, oversell, or cap overshoot; legacy race_burst floor recipe is retired.',
   },
   { specKind: 'browser_chain', vulnClasses: [], recipe: null, note: 'Navigate/fill/click DOM-sink proofs are wired to `browser_sink` (see WIRED_SPECKIND_RECIPES); protocol proofs (postMessage/fetch/builtin) keep the browser spec path.' },
   { specKind: 'rce_proof', vulnClasses: [], recipe: null, note: 'No receipt rule for command execution/template evaluation.' },

@@ -34,7 +34,7 @@ import { TerminalOracleRegistry } from '../src/server/terminal-oracle-registry.t
 import { isJobOrHandleStub } from '../src/server/v8-oracle-families.ts'
 import { hydrateV8OracleInput } from '../src/server/v8-oracle-hydrate.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'
-import { floorRecipe, runFloorRecipe } from '../src/server/verify/floor/floor-recipes.ts'
+import { cut3FloorRecipe, floorRecipe, runCut3Recipe, runFloorRecipe } from '../src/server/verify/floor/floor-recipes.ts'
 import { executeFloorRecipeById } from '../src/server/verify/floor/floor-recipe-engine.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -323,17 +323,19 @@ test('Cut C2 #4: runId forwarding and floor-recipes boolean 3-arm / timing >=5 /
   }), { request: fakeSend, runId: 'run-mk-c2-time' })
   assert.ok(timingRes.result.steps.length >= 10, `expected >= 10 timing exchanges (5 pairs), got ${timingRes.result.steps.length}`)
 
-  // race_burst emits before_read and after_read when readback is configured.
+  // conserved_balance emits baseline_read and post_read bracketing the burst + serial control.
   let burstIdx = 0
-  const raceRes = await runFloorRecipe(floorRecipe('race_burst', {
+  const raceRes = await runCut3Recipe(cut3FloorRecipe('conserved_balance', {
     origin: ORIGIN,
-    vulnClass: 'race_condition',
+    vulnClass: 'race_double_spend',
     method: 'POST',
     pathAndQuery: '/api/redeem',
     burst: 3,
     actor: { handle: 'member_a', role: 'member', tenant: 'tenant-a', auth: 'bearer', sameSite: null },
-    body: { code: 'ONCE' },
+    body: { code: 'ONCE', amount: 10 },
     readback: { method: 'GET', pathAndQuery: '/api/wallet' },
+    balanceField: 'balance',
+    unitDebit: 10,
   }), {
     runId: 'run-mk-c2-race',
     request: async (spec) => {
@@ -342,15 +344,15 @@ test('Cut C2 #4: runId forwarding and floor-recipes boolean 3-arm / timing >=5 /
         exchangeId: `rx-${burstIdx}`,
         status: spec.method === 'GET' ? 200 : (burstIdx <= 3 ? 200 : 409),
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(spec.method === 'GET' ? { balance: burstIdx === 1 ? 0 : 200 } : { accepted: burstIdx <= 3 }),
-        json: spec.method === 'GET' ? { balance: burstIdx === 1 ? 0 : 200 } : { accepted: burstIdx <= 3 },
+        body: JSON.stringify(spec.method === 'GET' ? { balance: burstIdx === 1 ? 100 : 80 } : { accepted: burstIdx <= 3 }),
+        json: spec.method === 'GET' ? { balance: burstIdx === 1 ? 100 : 80 } : { accepted: burstIdx <= 3 },
         durationMs: 10,
         timestampMs: 2_000 + burstIdx * 10,
       }
     },
   })
-  assert.equal(raceRes.result.steps[0]?.role, 'before_read')
-  assert.equal(raceRes.result.steps[raceRes.result.steps.length - 1]?.role, 'after_read')
+  assert.equal(raceRes.result.steps[0]?.role, 'baseline_read')
+  assert.ok(raceRes.result.steps.some(s => s.role === 'post_read'))
 
   // executeFloorRecipeById forwards runId through recipe execution cleanly without throwing.
   const execRes = await executeFloorRecipeById('boolean_or_timing', {
