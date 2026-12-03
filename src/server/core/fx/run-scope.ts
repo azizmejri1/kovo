@@ -77,10 +77,13 @@ export class RunScope implements AsyncDisposable {
     return child
   }
 
-  /** Idempotent: concurrent and repeated calls share a single disposal. */
-  dispose(): Promise<void> {
+  /**
+   * Idempotent: concurrent and repeated calls share a single disposal. `abortReason` (first call only)
+   * becomes `signal.reason`; it defaults to a `scope_disposed` boundary error.
+   */
+  dispose(abortReason?: unknown): Promise<void> {
     if (!this.#disposal) {
-      this.#controller.abort(scopeDisposedError('continue work'))
+      this.#controller.abort(abortReason ?? scopeDisposedError('continue work'))
       this.#disposal = this.#stack.disposeAsync()
     }
     return this.#disposal
