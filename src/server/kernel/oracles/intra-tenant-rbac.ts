@@ -253,6 +253,18 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   if (probeRes.outcome !== 'ok') return fail('probe_not_ok', `probe decoded as "${probeRes.outcome}"`, evBase)
 
   const allAnon = [...(input.anonExchanges ?? []), ...(input.controlExchanges ?? []).filter(isAnon), ...input.transcript.filter(isAnon)]
+  // R3-05 N7: an anonymous denial only describes the probed state when it is ordered with the probe — strictly
+  // after it normally, and strictly between the before-readback and the probe for delete-effect mutations, where
+  // the object no longer exists afterwards (a post-delete 404 would be a trivial not_found).
+  const premiseKind = input.premise!.kind
+  const deleteEffectProbe = premiseKind === 'role_defining_mutation'
+    && (input.premise!.effectKind === 'org_delete' || input.premise!.effectKind === 'owner_invite_or_remove')
+  const anonControlSeqOk = (cand: IntraTenantRbacExchange): boolean => {
+    if (typeof cand.seq !== 'number' || typeof probe.seq !== 'number') return false
+    if (!deleteEffectProbe) return probe.seq < cand.seq
+    const beforeSeq = input.beforeReadExchange?.seq
+    return typeof beforeSeq === 'number' && beforeSeq < cand.seq && cand.seq < probe.seq
+  }
   let anonControlId: string | null = null
   const seenAnon = new Set<string>()
   for (const anon of allAnon) {
@@ -264,7 +276,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
       return fail('public_operation_veto', `anonymous ${anon.exchangeId} succeeded on overlapping op`, evBase)
     }
     if (!anonControlId && aReq.operationKey === probeReq.operationKey && sameTarget(anon, aReq, probe, probeReq)
-      && (aRes.outcome === 'denied' || aRes.outcome === 'not_found')) anonControlId = anon.exchangeId
+      && (aRes.outcome === 'denied' || aRes.outcome === 'not_found') && anonControlSeqOk(anon)) anonControlId = anon.exchangeId
   }
   if (!anonControlId) return fail('missing_anon_denied_control', `no denied anonymous control on the probed object for ${probeReq.operationKey}`, evBase)
 

@@ -67,8 +67,16 @@ const SHARE_GRANT_KEYS: ReadonlySet<string> = new Set([
 ])
 const PUBLIC_VALUE_RE = /^(?:public|anyone|everyone|all|anonymous|unauthenticated|world|true|yes|1)$/i
 const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|public|acl|access)/
-/** Negated-private / visibility-family keys: any non-private value is public/share intent (R3-05 B10). */
-const PRIVACY_KEY_RE = /(?:privat|visib|privacy|audience|exposure|listed|discover)/
+/**
+ * R3-05 B10/F1: visibility keys split by polarity — `false` means public for the negated-private family
+ * (`private`, `hidden`, `unlisted`), `true` means public for the affirmative family (`visible`, `listed`,
+ * `discover*`, `publish*`, `searchable`, `indexable`, `audience`, `exposure`).
+ */
+const FALSE_MEANS_PUBLIC_KEY_RE = /(?:privat|privacy|hidden|unlisted)/
+const TRUE_MEANS_PUBLIC_KEY_RE = /(?:visib|listed|discover|publish|searchable|indexable|audience|exposure)/
+/** Union of both families; any other key here has unclear polarity, so ANY boolean on it is share intent. */
+const VISIBILITY_KEY_RE = /(?:privat|privacy|hidden|unlisted|visib|listed|discover|publish|searchable|indexable|audience|exposure)/
+const FALSE_MEANS_PUBLIC_VALUE_RE = /^(?:false|no|off|0|none|public|anyone|everyone|all|anonymous|unauthenticated|world|visible|listed|open)$/i
 const PRIVATE_VALUE_RE = /^(?:private|priv|self|owner|hidden|unlisted|false|0|no|none|off)$/i
 /** Object identity keys for the innermost canary-bearing object (`userid` is NOT an object id — R3-05 B11). */
 const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
@@ -202,7 +210,7 @@ function objectHasShareKey(node: unknown, depth = 0): boolean {
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
     const norm = k.toLowerCase().replace(/[_-]/g, '')
     if (SHARE_GRANT_KEYS.has(norm) && v !== false && v !== null && v !== 'private' && v !== '') return true
-    if (PRIVACY_KEY_RE.test(norm) && valueIsNonPrivate(v)) return true
+    if (visibilityValueIsPublic(norm, v) === true) return true
     if (v && typeof v === 'object' && objectHasShareKey(v, depth + 1)) return true
   }
   return false
@@ -216,15 +224,37 @@ function valueIsNonPrivate(v: unknown): boolean {
   if (v && typeof v === 'object') return Object.keys(v as Record<string, unknown>).length > 0
   return false
 }
+/**
+ * R3-05 F1: public polarity of a visibility-family value, or `null` when the key is not visibility-family.
+ * `private|hidden|unlisted` invert the boolean (`false` is public); `visible|listed|discover|publish|
+ * searchable|indexable|audience|exposure` read `true` as public. A key whose polarity is unclear flags ANY
+ * boolean, because a missed rejection is a false positive and a spurious rejection only costs recall.
+ */
+function visibilityValueIsPublic(normKey: string, v: unknown): boolean | null {
+  if (!VISIBILITY_KEY_RE.test(normKey)) return null
+  // Negated-private keys are matched first so `unlisted` never falls through to the affirmative `listed` family.
+  if (FALSE_MEANS_PUBLIC_KEY_RE.test(normKey)) {
+    if (typeof v === 'boolean') return v === false
+    if (typeof v === 'number') return v === 0
+    if (typeof v === 'string') return FALSE_MEANS_PUBLIC_VALUE_RE.test(v.trim().toLowerCase())
+    return false
+  }
+  if (TRUE_MEANS_PUBLIC_KEY_RE.test(normKey)) {
+    if (typeof v === 'boolean') return v === true
+    return valueIsNonPrivate(v)
+  }
+  return typeof v === 'boolean' ? true : valueIsNonPrivate(v)
+}
 /** Public/share intent visible in a request or the anchor response (e.g. a record created public). */
 function objectHasPublicShareIntent(node: unknown, depth = 0): boolean {
   if (depth > 6 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.some(item => objectHasPublicShareIntent(item, depth + 1))
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
     const norm = k.toLowerCase().replace(/[_-]/g, ''), sharey = SHARE_GRANT_KEYS.has(norm) || SHAREY_KEY_RE.test(norm)
-    // R3-05 B10: negated-private (`is_private:false`) and visibility-family (`visibility_level`) keys escape the
-    // allow-list, so any non-private value on such a key is public/share intent.
-    if (PRIVACY_KEY_RE.test(norm) && valueIsNonPrivate(v)) return true
+    // R3-05 B10/F1: negated-private (`is_private:false`), visibility-family (`visibility_level`) and
+    // affirmative-public (`visible|listed|discover|publish`) keys escape the allow-list, so their public
+    // polarity — whichever direction it runs — is share intent.
+    if (visibilityValueIsPublic(norm, v) === true) return true
     if (sharey) {
       const publicish = typeof v === 'string' && (PUBLIC_VALUE_RE.test(v.trim().toLowerCase()) || (v.trim().length > 0 && SHAREY_KEY_RE.test(norm)))
       if (v === true || publicish) return true
@@ -263,6 +293,9 @@ function subtreeContainsCanary(node: unknown, canary: string, depth = 0): boolea
  */
 function innermostCanaryObjectId(node: unknown, canary: string, depth = 0): string | null {
   if (depth > 8 || !node || typeof node !== 'object') return null
+  // R3-05 F2: an object only owns an identity when the victim canary sits inside its own subtree, so the first
+  // attacker-owned sibling in a collection can never win the id.
+  if (!subtreeContainsCanary(node, canary)) return null
   if (Array.isArray(node)) {
     for (const item of node) { const hit = innermostCanaryObjectId(item, canary, depth + 1); if (hit) return hit }
     return null
@@ -336,9 +369,14 @@ function findSameObjectAnonControl(
 ): string | null {
   for (const anon of allAnon) {
     if (anon.exchangeId === probe.exchangeId || !isAnonExchange(anon)) continue
-    // R3-05 B9: the anonymous retry must describe the object at probe time — strictly after the anchor AND the probe.
+    // R3-05 B9/N5: the anonymous retry must describe the object at probe time. Read/write require it strictly
+    // after the probe; delete mode destroys the object at probe time, so there it must precede the probe
+    // (`anchor < control < probe`) or a trivial post-delete 404 would prove nothing.
     if (typeof anon.seq !== 'number' || typeof anchor.seq !== 'number' || typeof probe.seq !== 'number') continue
-    if (!(anchor.seq < anon.seq) || !(probe.seq < anon.seq)) continue
+    const ordered = mode === 'delete'
+      ? anchor.seq < anon.seq && anon.seq < probe.seq
+      : anchor.seq < anon.seq && probe.seq < anon.seq
+    if (!ordered) continue
     const anonReq = decodeProtocolRequest(toProtoReq(anon))
     if (!sameConcreteTarget(anon, anonReq, probe, probeReq)) continue
     const anonRes = decodeProtocolResponse(anonReq, toProtoRes(anon))
@@ -352,8 +390,10 @@ function findDeniedControl(pool: readonly TenancyCanaryExchange[], probe: Tenanc
 ): string | null {
   for (const ctrl of pool) {
     if (ctrl.exchangeId === probe.exchangeId || ctrl.exchangeId === anchor.exchangeId) continue
-    // R3-05 B9: a denial that predates the anchor (e.g. a pre-creation 404) does not describe the probed state.
+    // R3-05 B9/N5: a denial that predates the anchor (e.g. a pre-creation 404) does not describe the probed
+    // state. Delete mode additionally requires the denial to precede the probe, which removes the object.
     if (typeof ctrl.seq !== 'number' || typeof anchor.seq !== 'number' || !(anchor.seq < ctrl.seq)) continue
+    if (mode === 'delete' && (typeof probe.seq !== 'number' || !(ctrl.seq < probe.seq))) continue
     const ctrlTenant = normStr(ctrl.actorTenant)
     const eligible = isAnonExchange(ctrl) || (isNamedTenant(ctrlTenant) && ctrlTenant !== victimTenant && ctrlTenant !== attackerTenant)
     if (!eligible) continue

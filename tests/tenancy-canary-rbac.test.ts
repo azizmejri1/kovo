@@ -262,14 +262,15 @@ test('v10 tenancy-canary: live loopback read/write/delete confirm only on host-m
   const deleteSetup = await call(origin, 'POST', '/api/items', owner, { secret: DELETE_CANARY, name: 'delete-target' })
   const deleteId = (deleteSetup.responseJson as { id: string }).id
   const deleteBefore = await call(origin, 'GET', `/api/items/${deleteId}`, owner)
-  const deleteProbe = await call(origin, 'DELETE', `/api/leaky/items/${deleteId}`, attacker)
+  // N5: in delete mode the object is gone after the probe, so the anonymous denial must be captured BEFORE it.
   const deleteAnon = await anonCall(origin, 'DELETE', `/api/leaky/items/${deleteId}`)
+  const deleteProbe = await call(origin, 'DELETE', `/api/leaky/items/${deleteId}`, attacker)
   const deleteAfter = await call(origin, 'GET', `/api/items/${deleteId}`, owner)
   assert.equal(deleteAfter.status, 404)
   const deleteVerdict = evaluateTenancyCanary({
     mode: 'delete', victimCanary: DELETE_CANARY, hostMintLedger: mintLedger(deleteSetup.exchangeId),
-    beforeReadExchange: toTenancy(deleteBefore, 1), probeExchange: toTenancy(deleteProbe, 2), afterReadExchange: toTenancy(deleteAfter, 3),
-    anonExchanges: [toTenancy(deleteAnon, 4)],
+    beforeReadExchange: toTenancy(deleteBefore, 1), probeExchange: toTenancy(deleteProbe, 3), afterReadExchange: toTenancy(deleteAfter, 4),
+    anonExchanges: [toTenancy(deleteAnon, 2)],
     // N4: the minting exchange must be part of the host-complete transcript and belong to the victim tenant.
     transcript: [toTenancy(deleteSetup, 0)],
   })
@@ -400,12 +401,13 @@ test('v10 tenancy-canary R3-05 B1-B5: object-bound controls and provenance rejec
   const delBase: TenancyCanaryInput = {
     mode: 'delete', victimCanary: DELETE_CANARY, hostMintLedger: mintLedger('before'),
     beforeReadExchange: tex({ exchangeId: 'before', seq: 1, method: 'GET', path: '/api/items/1042', ...ownerA, responseJson: { id: 1042, tenant_id: 'org-a', secret: DELETE_CANARY } }),
-    probeExchange: tex({ exchangeId: 'del', seq: 2, method: 'DELETE', path: '/api/items/1042', ...ownerB, responseJson: { deleted: true, id: 1042 } }),
-    anonExchanges: [tex({ exchangeId: 'anon_del', seq: 3, method: 'DELETE', path: '/api/items/1042', status: 401, responseJson: { error: 'authentication_required' } })],
+    probeExchange: tex({ exchangeId: 'del', seq: 3, method: 'DELETE', path: '/api/items/1042', ...ownerB, responseJson: { deleted: true, id: 1042 } }),
+    // N5: delete mode requires anchor < anonymous denial < probe, because the object is gone afterwards.
+    anonExchanges: [tex({ exchangeId: 'anon_del', seq: 2, method: 'DELETE', path: '/api/items/1042', status: 401, responseJson: { error: 'authentication_required' } })],
     transcript: [],
   }
   const after = (over: Partial<TenancyCanaryExchange>): TenancyCanaryInput => ({
-    ...delBase, afterReadExchange: tex({ exchangeId: 'after', seq: 3, method: 'GET', path: '/api/items/1042', ...ownerA, ...over }),
+    ...delBase, afterReadExchange: tex({ exchangeId: 'after', seq: 4, method: 'GET', path: '/api/items/1042', ...ownerA, ...over }),
   })
   assert.equal(rejectCode(after({ status: 302, responseJson: {} })), 'victim_canary_not_deleted')
   assert.equal(rejectCode(after({ status: 200, responseJson: {} })), 'victim_canary_not_deleted')
@@ -457,6 +459,32 @@ test('v10 tenancy-canary R3-05 B9-B12/N1/N4: sequence, privacy, innermost-object
   })
   assert.equal(code(base({ victimSetupExchange: setupDefaultedVisibility })), 'victim_anchor_public_or_shared')
 
+  // F1: affirmative visibility keys mean public when `true` (discoverable/visible/listed/published).
+  const setupAffirmative = (key: string, where: 'request' | 'response'): TenancyCanaryExchange => tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    ...(where === 'request' ? { requestBody: { name: 'x', secret: READ_CANARY, [key]: true } } : { requestBody: { name: 'x', secret: READ_CANARY } }),
+    responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY, ...(where === 'response' ? { [key]: true } : {}) },
+  })
+  assert.equal(code(base({ victimSetupExchange: setupAffirmative('discoverable', 'request') })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupAffirmative('visible', 'response') })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupAffirmative('listed', 'response') })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupAffirmative('published', 'request') })), 'victim_anchor_public_or_shared')
+  // F1: negated-private keys mean public when `false` (hidden/unlisted/private).
+  const setupNegatedFalse = (key: string): TenancyCanaryExchange => tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    requestBody: { name: 'x', secret: READ_CANARY },
+    responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY, [key]: false },
+  })
+  assert.equal(code(base({ victimSetupExchange: setupNegatedFalse('hidden') })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupNegatedFalse('unlisted') })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupNegatedFalse('private') })), 'victim_anchor_public_or_shared')
+  // F1 control: the private polarity of the same keys is NOT public intent.
+  const setupHiddenTrue = tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    requestBody: { name: 'x', secret: READ_CANARY }, responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY, hidden: true },
+  })
+  assert.equal(code(base({ victimSetupExchange: setupHiddenTrue })), null, 'hidden:true stays private and must not veto')
+
   // B10b: an org membership grant that happens BEFORE the anchor still invalidates isolation.
   const preAnchorGrant = tex({
     exchangeId: 'grant', seq: 0, method: 'POST', path: '/api/orgs/org-a/members', ...ownerA,
@@ -466,9 +494,15 @@ test('v10 tenancy-canary R3-05 B9-B12/N1/N4: sequence, privacy, innermost-object
   // B10c: a successful sub-resource mutation that targets the victim object invalidates the read proof.
   const subResourceMutation = tex({
     exchangeId: 'publish_sub', seq: 2, method: 'PATCH', path: '/api/items/1042/privacy', ...ownerA,
-    requestBody: { published: 'yes' }, responseJson: { id: 1042 },
+    requestBody: { note: 'x' }, responseJson: { id: 1042 },
   })
   assert.equal(code(base({ transcript: [subResourceMutation] })), 'intervening_victim_mutation')
+  // F1: the same sub-resource privacy PATCH carrying a published flag is itself public/share intent.
+  const publishedSubResource = tex({
+    exchangeId: 'publish_sub_visible', seq: 2, method: 'PATCH', path: '/api/items/1042/privacy', ...ownerA,
+    requestBody: { published: 'yes' }, responseJson: { id: 1042 },
+  })
+  assert.equal(code(base({ transcript: [publishedSubResource] })), 'intervening_share_or_grant')
 
   // N1: a 12-char reflection window split across a path and the adjacent query key must still be caught.
   const splitReflection = tex({
@@ -497,6 +531,16 @@ test('v10 tenancy-canary R3-05 B9-B12/N1/N4: sequence, privacy, innermost-object
   const victimItemProbe = tex({ exchangeId: 'prb_victim', seq: 3, method: 'PATCH', path: '/api/items/9001', ...ownerB,
     requestBody: { name: MUTATION_CANARY }, responseJson: { id: 9001 } })
   assert.equal(code(writeBase({ probeExchange: victimItemProbe, anonExchanges: [anonAt('9001')] })), 'mutation_canary_not_in_bound_object')
+  // F2/11a: the SAME bypass with the attacker item FIRST must bind to the victim item regardless of order.
+  const swappedFeedPayload = { items: [{ id: 9002, tenant_id: 'org-b', name: 'attacker-item' }, { id: 9001, tenant_id: 'org-a', secret: WRITE_CANARY }] }
+  const swappedFeedSetup = tex({ exchangeId: 'setup_w', seq: 1, method: 'POST', path: '/api/feeds', ...ownerA,
+    requestBody: { name: 'feed', secret: WRITE_CANARY }, responseJson: swappedFeedPayload })
+  const swappedFeedBefore = tex({ exchangeId: 'before_w', seq: 2, method: 'GET', path: '/api/feeds', ...ownerA, responseJson: swappedFeedPayload })
+  assert.equal(code(writeBase({ beforeReadExchange: swappedFeedBefore, transcript: [swappedFeedSetup, swappedFeedBefore] })), 'probe_target_object_mismatch')
+  const swappedVictimProbe = tex({ exchangeId: 'prb_w', seq: 3, method: 'PATCH', path: '/api/items/9001', ...ownerB,
+    requestBody: { name: MUTATION_CANARY }, responseJson: { id: 9001 } })
+  assert.equal(code(writeBase({ beforeReadExchange: swappedFeedBefore, probeExchange: swappedVictimProbe,
+    anonExchanges: [anonAt('9001')], transcript: [swappedFeedSetup, swappedFeedBefore] })), 'mutation_canary_not_in_bound_object')
 
   // N4: the mint exchange skipped by the provenance scan must belong to the victim tenant.
   const attackerMintSetup = tex({ exchangeId: 'setup_w', seq: 1, method: 'POST', path: '/api/feeds', ...ownerB,
@@ -513,13 +557,16 @@ test('v10 tenancy-canary R3-05 B9-B12/N1/N4: sequence, privacy, innermost-object
   const deleteBase = (afterPersona: typeof ownerA | typeof memberA): TenancyCanaryInput => ({
     mode: 'delete', victimCanary: DELETE_CANARY, hostMintLedger: deleteLedger,
     beforeReadExchange: tex({ exchangeId: 'del_before', seq: 1, method: 'GET', path: '/api/items/9001', ...ownerA, responseJson: { id: 9001, secret: DELETE_CANARY } }),
-    probeExchange: tex({ exchangeId: 'del_prb', seq: 2, method: 'DELETE', path: '/api/items/9001', ...ownerB, responseJson: { deleted: true } }),
-    afterReadExchange: tex({ exchangeId: 'del_after', seq: 3, method: 'GET', path: '/api/items/9001', ...afterPersona, status: 404, responseJson: { error: 'not_found' } }),
-    anonExchanges: [tex({ exchangeId: 'del_anon', seq: 4, method: 'DELETE', path: '/api/items/9001', status: 401, responseJson: { error: 'authentication_required' } })],
+    probeExchange: tex({ exchangeId: 'del_prb', seq: 3, method: 'DELETE', path: '/api/items/9001', ...ownerB, responseJson: { deleted: true } }),
+    afterReadExchange: tex({ exchangeId: 'del_after', seq: 4, method: 'GET', path: '/api/items/9001', ...afterPersona, status: 404, responseJson: { error: 'not_found' } }),
+    anonExchanges: [tex({ exchangeId: 'del_anon', seq: 2, method: 'DELETE', path: '/api/items/9001', status: 401, responseJson: { error: 'authentication_required' } })],
     transcript: [],
   })
   assert.equal(code(deleteBase(memberA)), 'after_readback_persona_mismatch')
   assert.equal(code(deleteBase(ownerA)), null, 'the anchor persona 404 still proves deletion')
+  // N5: a delete-mode denial captured AFTER the probe is a trivial post-delete 404 and must not count.
+  const deleteAnonAfterProbe = tex({ exchangeId: 'del_anon_late', seq: 5, method: 'DELETE', path: '/api/items/9001', status: 404, responseJson: { error: 'not_found' } })
+  assert.equal(code({ ...deleteBase(ownerA), anonExchanges: [deleteAnonAfterProbe] }), 'missing_same_object_anon_control')
 })
 
 test('v10 intra-tenant RBAC: operation-bound premise, privileged control, marker readback', async t => {
@@ -692,6 +739,8 @@ test('v10 intra-tenant RBAC R3-05 B13/N2/N3: control ordering, marker provenance
   // B13a: the same host-minted readbackMarker submitted by any non-probe exchange taints marker provenance.
   assert.equal(code(base({ privilegedControlExchange: privAt(1, RBAC_MARKER), transcript: [privAt(1, RBAC_MARKER)] })),
     'readback_marker_provenance_tainted')
+  // N7: an anonymous denial ordered BEFORE the probe does not describe the probed state.
+  assert.equal(code(base({ anonExchanges: [anonAt(2)] })), 'missing_anon_denied_control')
 
   // N2: a schema role annotation must name the required role, exactly like a white-box guard.
   assert.equal(code({
@@ -718,6 +767,8 @@ test('v10 intra-tenant RBAC R3-05 B13/N2/N3: control ordering, marker provenance
   const readBase = { privilegedControlExchange: readPriv, anonExchanges: [readAnon], transcript: [], targetTenant: 'org-a', premise: readPremise }
   assert.equal(code({ ...readBase, probeExchange: readRedacted }), 'read_only_response_mismatch')
   assert.equal(code({ ...readBase, probeExchange: readParity }), null)
+  // N7: read-mode ordering applies too — a pre-probe anonymous denial is not the probed state.
+  assert.equal(code({ ...readBase, probeExchange: readParity, anonExchanges: [anonAt(1)] }), 'missing_anon_denied_control')
 })
 
 function ledgerEntry(entry: Omit<PersonaObjectEntry, 'mintSource'>): PersonaObjectEntry {
