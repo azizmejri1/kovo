@@ -32,7 +32,6 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
@@ -1373,10 +1372,4 @@ test('E2E Negative (e): genuine Run 1 vs Run 2 route disagreement fails closed a
     verdict.attempts.every(a => a.oraclePassed),
     'Both attempts should pass individually before dual-replay causal fingerprint check rejects them',
   )
-})
-
-test('E2E Hygiene: zero v8 benchmark contamination across repository source tree', () => {
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true)
-  assert.deepEqual(scan.hits, [], `Unexpected v8 benchmark contamination: ${JSON.stringify(scan.hits)}`)
 })

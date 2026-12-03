@@ -19,8 +19,9 @@
  * `readWorkerSession`, and the built Workflow UI renders the turns with ZERO
  * "no durable transcript was recorded".
  *
- * Wall time is dominated by Phase-0's fixed dead-host detection on the tarpit (3 sequential 8s probe timeouts in
- * `phase0-recon.ts`); the v9 leg itself is sub-second because it inherits that verdict and never re-probes the host.
+ * Phase-0's dead-host detection on the tarpit costs 3 sequential probe timeouts (`phase0-recon.ts`); the test lowers
+ * the per-request timeout via `KOVO_PHASE0_REQUEST_TIMEOUT_MS` (production default 8s) to the broker's 1s floor, so the
+ * floor is ~3s instead of ~24s. The v9 leg itself is sub-second because it inherits that verdict and never re-probes the host.
  * Diagnostics: `KOVO_L1_SHOT=<png>` overrides the screenshot path (default: inside the ephemeral data dir), `KOVO_L1_KEEP_DIR=1` keeps the data dir.
  */
 import assert from 'node:assert/strict'
@@ -257,8 +258,12 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_V9_ENGINE: undefined, // default-ON: no opt-in flag
     KOVO_V9_HTTP_TIMEOUT_MS: '1000', KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS: '2',
+    // Hermetic Phase-0 probe timeout (production default 8s): dead-host detection = 3 sequential timeouts on the tarpit.
+    KOVO_PHASE0_REQUEST_TIMEOUT_MS: '1000',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined, KOVO_LLM_CASSETTE_PLAYBACK: undefined, KOVO_LLM_CASSETTE_RECORD: undefined,
   })
+  // Launch Chromium for the UI leg concurrently with the engine leg (independent; awaited only after the run).
+  const browserLaunch = launchChromium()
   const origins = await startHostileOrigins()
   const { app, waf, tarpit, api } = origins
   const mock = await startMockModel(step => {
@@ -297,7 +302,7 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
   let browser: Browser | null = null
   let phase0Browser: { close(): Promise<void> } | undefined
   t.after(async () => {
-    await browser?.close().catch(() => undefined)
+    await (browser ?? await browserLaunch)?.close().catch(() => undefined)
     await kovo?.stop().catch(() => undefined)
     if (execution) await stopExecution(execution as never).catch(() => undefined)
     await phase0Browser?.close().catch(() => undefined)
@@ -337,9 +342,9 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
   phase0Browser = (execution as unknown as { browser?: { close(): Promise<void> } }).browser
   execution.start()
   if (process.env.KOVO_L1_KEEP_DIR) t.diagnostic(`dataDir=${dataDir}`)
-  // Wait up to the asserted `runMs < 35_000` bound: the run has a ~24s fixed timer floor (Phase-0 dead-host
-  // detection = 3 sequential 8s probe timeouts on the tarpit) plus CPU work that stretches under parallel
-  // load, so a shorter wait misreported a slow-but-bounded run as "got running".
+  // Wait up to the asserted `runMs < 35_000` bound: the run has a ~3s fixed timer floor (Phase-0 dead-host
+  // detection = 3 sequential 1s probe timeouts on the tarpit) plus browser-crawl settles and CPU work that
+  // stretch under parallel load, so a shorter wait misreported a slow-but-bounded run as "got running".
   const finalRun = await waitForTerminal(storage, runId, 35_000)
   const runMs = Date.now() - runStart
   await stopExecution(execution as never)
@@ -433,7 +438,7 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
   storage = null
 
   // 6. Real Workflow UI against the same data dir.
-  browser = await launchChromium()
+  browser = await browserLaunch
   if (!browser) { t.diagnostic('Playwright/Chromium unavailable: UI leg skipped'); return }
   kovo = await createApp({ KOVO_ALLOW_LOCAL_LAB: '1' }, dataDir)
   await kovo.start()
