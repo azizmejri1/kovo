@@ -1,0 +1,316 @@
+/**
+ * Host-side helpers for V10 live tenancy-baseline & intra-tenant RBAC verification (layer `verify`).
+ *
+ * Keeps `live-tenancy-verifier.ts` compact (<= 800 LOC) while providing strict, pure host-side
+ * extraction of `victim_baseline_id` records, matching `attackerBaselineExchange` collection GETs,
+ * benign field-only `PATCH` readback detection, and privileged sibling capability-unlock pairing.
+ */
+import type { z } from 'zod'
+import { personaHandle, type HttpMethod } from '../../../domain.ts'
+import { httpChainReplaySpecSchema } from '../../../replay-spec.ts'
+import type { HostCanaryMintRecord, IntraTenantRbacExchange, TenancyCanaryExchange } from '../../kernel/index.ts'
+import { decodeProtocolRequest, decodeProtocolResponse } from '../../protocol/operation-ir.ts'
+
+const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
+const BASELINE_ID_RE = /^[A-Za-z0-9_.:-]{8,128}$/
+const GENERIC_BASELINE_RE = /^(?:default|example|sample|public|shared|global|system|template|welcome|onboarding|demo|test|null|undefined|0+)$/i
+const PUBLIC_TENANTS: ReadonlySet<string> = new Set(['', 'anon', 'anonymous', 'public', 'unresolved', 'unknown', 'none', 'null'])
+const ROLE_RANK: Readonly<Record<string, number>> = Object.freeze({
+  guest: 0, readonly: 0, viewer: 0, member: 1, user: 1, editor: 2, manager: 2, billing: 2, admin: 3, owner: 4, superadmin: 5,
+})
+const FORBIDDEN_PATCH_KEY_RE =
+  /(?:role|perm|admin|owner|priv|scope|grant|acl|access|capab|rank|level|authority|staff|super|root|entitl|policy|member_?type|group)/i
+const PRIV_WORD_RE =
+  /(?:^|[^a-z])(?:admin|administrator|owner|super_?admin|org_?admin|root|sys_?admin|sysadmin|staff|operator|privileg\w*|role|perm\w*)(?:$|[^a-z])/i
+const SAFE_REQ_HDRS: ReadonlySet<string> = new Set((
+  'authorization cookie content-type content-length accept accept-encoding accept-language host ' +
+  'user-agent origin referer connection cache-control if-match if-none-match x-request-id x-csrf-token x-xsrf-token'
+).split(' '))
+
+const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
+const isNamedTenant = (t: string | null | undefined): t is string => { const v = norm(t); return v.length > 0 && !PUBLIC_TENANTS.has(v) }
+const hasPeriodicBody = (s: string): boolean => [1, 2, 3, 4].some(p => [...s].every((c, i) => i < p || c === s[i % p]))
+const pathOnly = (raw: string): string => ((raw.split(/[?#]/)[0] ?? '/').replace(/\/+$/, '') || '/')
+
+/** Check whether `token` is a non-numeric, non-generic server-generated ID (`>= 8` chars) eligible for baseline read proofs. */
+export function isValidBaselineId(token: unknown): token is string {
+  if (typeof token !== 'string') return false
+  const trimmed = token.trim()
+  if (trimmed !== token || !BASELINE_ID_RE.test(trimmed) || /^\d+$/.test(trimmed)) return false
+  const lc = trimmed.toLowerCase()
+  if (PUBLIC_TENANTS.has(lc) || GENERIC_BASELINE_RE.test(trimmed) || hasPeriodicBody(trimmed)) return false
+  const distinctChars = new Set(trimmed).size
+  if (distinctChars < 4) return false
+  return /\d/.test(trimmed) || (trimmed.length >= 12 && distinctChars >= 6)
+}
+
+/** Extract unique valid baseline object IDs from a JSON object or collection array. */
+export function extractBaselineObjectIds(node: unknown, limit = 16): string[] {
+  const out: string[] = [], seen = new Set<string>()
+  const walk = (cur: unknown, depth: number): void => {
+    if (depth > 8 || out.length >= limit || !cur || typeof cur !== 'object') return
+    if (Array.isArray(cur)) { for (const item of cur) walk(item, depth + 1); return }
+    for (const [k, v] of Object.entries(cur as Record<string, unknown>)) {
+      if (ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, '')) && typeof v === 'string') {
+        const s = v.trim()
+        if (isValidBaselineId(s) && !seen.has(s)) { seen.add(s); out.push(s); if (out.length >= limit) return }
+      }
+      if (v && typeof v === 'object') walk(v, depth + 1)
+    }
+  }
+  walk(node, 0)
+  return out
+}
+
+export function isCleanEmptyQueryGet(ex: {
+  readonly method: string; readonly path: string; readonly query?: Readonly<Record<string, string>>
+  readonly requestHeaders?: Readonly<Record<string, string>>; readonly requestBody?: unknown
+}): boolean {
+  if (ex.method.toUpperCase() !== 'GET') return false
+  if (ex.query && Object.keys(ex.query).length > 0) return false
+  const qPart = (ex.path.split('#')[0] ?? '').split('?')[1]
+  if (qPart && qPart.trim().length > 0) return false
+  if (ex.requestBody !== undefined && ex.requestBody !== null && !(typeof ex.requestBody === 'string' && !ex.requestBody.trim())) return false
+  return !Object.keys(ex.requestHeaders ?? {}).some(k => k.toLowerCase() === 'range')
+}
+
+/**
+ * Register `victim_baseline_id` entries into `ledger` from an authenticated 2xx empty-query GET response.
+ * Called from `recordV9Exchange` so live authenticated collection reads populate the host mint ledger automatically.
+ */
+export function registerBaselineIdsFromExchange(
+  ledger: HostCanaryMintRecord[] | undefined,
+  params: {
+    readonly exchangeId: string; readonly seq?: number; readonly method: string; readonly status: number
+    readonly pathAndQuery: string; readonly requestHeaders?: Readonly<Record<string, string>>
+    readonly requestBody?: unknown; readonly responseJson?: unknown
+    readonly actorPersona: string | null | undefined; readonly actorTenant: string | null | undefined
+  },
+): void {
+  if (!ledger || params.status < 200 || params.status >= 300 || params.responseJson === undefined) return
+  const persona = params.actorPersona?.trim() ?? ''
+  if (!persona || /^(?:anon|anonymous)$/i.test(persona) || !isNamedTenant(params.actorTenant)) return
+  if (!isCleanEmptyQueryGet({
+    method: params.method, path: params.pathAndQuery,
+    ...(params.requestHeaders ? { requestHeaders: params.requestHeaders } : {}),
+    ...(params.requestBody !== undefined ? { requestBody: params.requestBody } : {}),
+  })) return
+  const tenant = norm(params.actorTenant)
+  const existing = new Set(ledger.map(m => `${m.purpose}|${m.canary}|${norm(m.ownerTenant)}`))
+  for (const id of extractBaselineObjectIds(params.responseJson)) {
+    const key = `victim_baseline_id|${id}|${tenant}`
+    if (existing.has(key)) continue
+    existing.add(key)
+    ledger.push({
+      canary: id, ownerPersona: persona, ownerTenant: tenant, purpose: 'victim_baseline_id',
+      mintedInExchangeId: params.exchangeId, ...(params.seq !== undefined ? { mintedSeq: params.seq } : {}),
+    })
+  }
+}
+
+function exchangeTargetsId(ex: TenancyCanaryExchange, id: string): boolean {
+  return pathOnly(ex.path).split('/').includes(id)
+}
+
+/**
+ * Find the strict attacker-tenant empty-query/empty-body collection GET baseline exchange satisfying
+ * `anchor.seq < baseline.seq < probe.seq` on the anchor's operation or probe's parent collection path.
+ */
+export function findAttackerBaselineExchange(
+  allExchanges: readonly TenancyCanaryExchange[],
+  anchor: TenancyCanaryExchange,
+  probe: TenancyCanaryExchange,
+  attackerTenant: string,
+  victimId: string,
+): TenancyCanaryExchange | undefined {
+  if (typeof anchor.seq !== 'number' || typeof probe.seq !== 'number') return undefined
+  const anchorDec = decodeProtocolRequest({ origin: anchor.origin, method: anchor.method, path: anchor.path, ...(anchor.query ? { query: anchor.query } : {}) })
+  const probeDec = decodeProtocolRequest({ origin: probe.origin, method: probe.method, path: probe.path, ...(probe.query ? { query: probe.query } : {}) })
+  const segs = probeDec.key.pathTemplate.split('/').filter(Boolean)
+  const parentTpl = segs.length >= 2 && (segs[segs.length - 1]!.startsWith('{') || segs[segs.length - 1] === ':id')
+    ? `/${segs.slice(0, -1).join('/')}` : null
+  const probeOrigin = norm(probe.origin)
+
+  for (const ex of [...allExchanges].reverse()) {
+    if (ex.exchangeId === probe.exchangeId || ex.exchangeId === anchor.exchangeId) continue
+    if (ex.actorPersona === null || norm(ex.actorTenant) !== attackerTenant || norm(ex.origin) !== probeOrigin) continue
+    if (typeof ex.seq !== 'number' || !(anchor.seq < ex.seq && ex.seq < probe.seq)) continue
+    if (ex.status < 200 || ex.status >= 300 || !isCleanEmptyQueryGet(ex) || exchangeTargetsId(ex, victimId)) continue
+    const req = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}) })
+    const res = decodeProtocolResponse(req, {
+      status: ex.status, ...(ex.responseHeaders ? { headers: ex.responseHeaders } : {}),
+      ...(typeof ex.responseBody === 'string' ? { body: ex.responseBody } : {}),
+      ...(ex.responseJson !== undefined ? { json: ex.responseJson } : {}),
+    })
+    if (!req.isReadOperation || res.outcome !== 'ok') continue
+    if (req.operationKey === anchorDec.operationKey || (parentTpl !== null && req.key.pathTemplate === parentTpl)) return ex
+  }
+  return undefined
+}
+
+function decodePlainPatchBody(val: unknown): Record<string, unknown> | null {
+  let raw: unknown = val
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null
+    try { raw = JSON.parse(trimmed) } catch { return null }
+  }
+  return raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null
+}
+
+const isPrivText = (v: string): boolean => (ROLE_RANK[norm(v)] ?? -1) >= 3 || PRIV_WORD_RE.test(v)
+function hasForbiddenPatch(node: unknown, d = 0): boolean {
+  if (d > 8) return true
+  if (typeof node === 'string') return isPrivText(node)
+  if (!node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(x => hasForbiddenPatch(x, d + 1))
+  return Object.entries(node as Record<string, unknown>).some(([k, v]) =>
+    FORBIDDEN_PATCH_KEY_RE.test(k) || PRIV_WORD_RE.test(k) || hasForbiddenPatch(v, d + 1))
+}
+
+/** True iff an exchange is a benign field-only `PATCH` carrying zero role/privilege keys or values. */
+export function isBenignFieldOnlyPatchExchange(ex: IntraTenantRbacExchange): boolean {
+  if (ex.method.toUpperCase() !== 'PATCH') return false
+  const body = decodePlainPatchBody(ex.requestBody)
+  if (!body || hasForbiddenPatch(body)) return false
+  const qPart = (ex.path.split('#')[0] ?? '').split('?')[1] ?? ''
+  const qp: Array<[string, string]> = [...Object.entries(ex.query ?? {}), ...(qPart ? [...new URLSearchParams(qPart)] : [])]
+  if (qp.some(([k, v]) => FORBIDDEN_PATCH_KEY_RE.test(k) || PRIV_WORD_RE.test(k) || isPrivText(v))) return false
+  return !Object.entries(ex.requestHeaders ?? {}).some(([k, v]) =>
+    !SAFE_REQ_HDRS.has(k.toLowerCase()) && (FORBIDDEN_PATCH_KEY_RE.test(k) || PRIV_WORD_RE.test(k) || isPrivText(v)))
+}
+
+function sameConcretePathAndQuery(a: IntraTenantRbacExchange, b: IntraTenantRbacExchange): boolean {
+  if (norm(a.origin) !== norm(b.origin) || pathOnly(a.path) !== pathOnly(b.path)) return false
+  const qa = a.query ?? {}, qb = b.query ?? {}
+  const ka = Object.keys(qa).sort(), kb = Object.keys(qb).sort()
+  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && qa[k] === qb[k])
+}
+
+const canonicalReqBody = (body: unknown): string => {
+  if (body === undefined || body === null) return ''
+  try { return typeof body === 'string' ? body.trim() : JSON.stringify(body) } catch { return '' }
+}
+
+/** Detect a sibling `401/403 -> 2xx` capability-unlock pair for `probe.actorPersona` strictly straddling `probe`. */
+export function findCapabilityUnlockPair(
+  allExchanges: readonly IntraTenantRbacExchange[],
+  probe: IntraTenantRbacExchange,
+  probeOperationKey: string,
+  tenant: string,
+  minSeq: number,
+): { readonly before: IntraTenantRbacExchange; readonly after: IntraTenantRbacExchange } | null {
+  const probePersona = norm(probe.actorPersona), probeSeq = probe.seq ?? 0
+  if (!probePersona) return null
+  const decode = (ex: IntraTenantRbacExchange) => {
+    const req = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}), ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}), ...(ex.requestBody !== undefined ? { body: ex.requestBody } : {}) })
+    const res = decodeProtocolResponse(req, { status: ex.status, ...(ex.responseHeaders ? { headers: ex.responseHeaders } : {}), ...(typeof ex.responseBody === 'string' ? { body: ex.responseBody } : {}), ...(ex.responseJson !== undefined ? { json: ex.responseJson } : {}) })
+    return { req, res }
+  }
+  const befores = allExchanges.filter(ex => {
+    if (norm(ex.actorPersona) !== probePersona || norm(ex.actorTenant) !== tenant) return false
+    const seq = ex.seq ?? 0
+    if (seq <= minSeq || seq >= probeSeq) return false
+    const d = decode(ex)
+    return d.req.operationKey !== probeOperationKey && (ex.status === 401 || ex.status === 403 || d.res.outcome === 'denied')
+  })
+  const afters = allExchanges.filter(ex => {
+    if (norm(ex.actorPersona) !== probePersona || norm(ex.actorTenant) !== tenant) return false
+    if ((ex.seq ?? 0) <= probeSeq) return false
+    const d = decode(ex)
+    return d.req.operationKey !== probeOperationKey && ex.status >= 200 && ex.status < 300 && d.res.outcome === 'ok' && d.res.hasSubstantiveData
+  })
+  for (const b of [...befores].reverse()) {
+    const bBody = canonicalReqBody(b.requestBody)
+    const a = afters.find(cand => cand.method.toUpperCase() === b.method.toUpperCase()
+      && sameConcretePathAndQuery(b, cand) && canonicalReqBody(cand.requestBody) === bBody)
+    if (a) return { before: b, after: a }
+  }
+  return null
+}
+
+/** True iff `node` contains a JSON field matching `/role/i`. */
+export function responseHasRoleField(node: unknown, depth = 0): boolean {
+  if (depth > 6 || !node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(item => responseHasRoleField(item, depth + 1))
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (/role/i.test(k) && typeof v === 'string' && v.trim().length > 0) return true
+    if (v && typeof v === 'object' && responseHasRoleField(v, depth + 1)) return true
+  }
+  return false
+}
+
+const safeStr = (v: unknown): string => { try { return typeof v === 'string' ? v : JSON.stringify(v) ?? '' } catch { return '' } }
+
+/** Locate the response JSON field whose value newly carries `marker` in `afterNode` vs `beforeNode`. */
+export function findMarkerField(afterNode: unknown, beforeNode: unknown, marker: string, preferredRe?: RegExp, depth = 0): string | null {
+  if (depth > 8 || !afterNode || typeof afterNode !== 'object') return null
+  if (Array.isArray(afterNode)) {
+    for (const item of afterNode) {
+      const hit = findMarkerField(item, beforeNode, marker, preferredRe, depth + 1)
+      if (hit) return hit
+    }
+    return null
+  }
+  const beforeRec = beforeNode && typeof beforeNode === 'object' && !Array.isArray(beforeNode) ? beforeNode as Record<string, unknown> : null
+  const entries = Object.entries(afterNode as Record<string, unknown>)
+  if (preferredRe) {
+    for (const [k, v] of entries) {
+      if (preferredRe.test(k) && safeStr(v).includes(marker) && !safeStr(beforeRec?.[k]).includes(marker)) return k
+    }
+  }
+  for (const [k, v] of entries) {
+    if (safeStr(v).includes(marker) && !safeStr(beforeRec?.[k]).includes(marker)) {
+      if (typeof v === 'string' || typeof v === 'number') return k
+      const nested = findMarkerField(v, beforeRec?.[k], marker, preferredRe, depth + 1)
+      return nested ?? k
+    }
+  }
+  return null
+}
+
+const SPEC_HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
+const SPEC_FORBIDDEN_HDR_RE = /^(?:authorization|proxy-authorization|cookie)$/i
+
+/** Build a schema-valid minimal `http_chain` ReplaySpec for a kernel-confirmed direct tenancy/RBAC finding. */
+export function buildMinimalTenancyReplaySpec(params: {
+  readonly origin: string; readonly method: string; readonly pathAndQuery: string; readonly persona?: string | null
+  readonly headers?: Readonly<Record<string, string>>; readonly body?: unknown
+  readonly oracle: 'tenancy_canary' | 'intra_tenant_rbac_bfla'; readonly reason: string
+}): z.output<typeof httpChainReplaySpecSchema> {
+  const method = (SPEC_HTTP_METHODS.has(params.method.trim().toUpperCase()) ? params.method.trim().toUpperCase() : 'GET') as HttpMethod
+  const rawPq = params.pathAndQuery.startsWith('/') && !params.pathAndQuery.startsWith('//') ? params.pathAndQuery : `/${params.pathAndQuery.replace(/^\/+/, '')}`
+  const pathAndQuery = rawPq.slice(0, 4096) || '/', headers: Record<string, string> = {}
+  for (const [k, v] of Object.entries(params.headers ?? {})) {
+    const key = k.trim().slice(0, 64)
+    if (key && !SPEC_FORBIDDEN_HDR_RE.test(key)) headers[key] = String(v).slice(0, 1024)
+  }
+  const rawPersona = params.persona?.trim() ?? ''
+  const parsedPersona = rawPersona && !/^(?:anon|anonymous)$/i.test(rawPersona) ? personaHandle.safeParse(rawPersona) : null
+  const persona = parsedPersona?.success ? parsedPersona.data : undefined
+  const bodyFields = params.body === undefined || params.body === null ? {}
+    : typeof params.body === 'string' ? { textBody: params.body.slice(0, 32_768) } : { jsonBody: params.body }
+  const cleanPath = (pathAndQuery.split('?')[0] ?? '/').slice(0, 140), isTenancy = params.oracle === 'tenancy_canary'
+  const baseReq = { origin: params.origin, method, pathAndQuery, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...bodyFields, followRedirects: false }
+  const spec = {
+    version: 1 as const, kind: 'http_chain' as const, origin: params.origin,
+    title: `${isTenancy ? 'Cross-tenant isolation bypass' : 'Intra-tenant RBAC/BFLA bypass'} on ${method} ${cleanPath}`.slice(0, 200),
+    category: 'broken-access-control', cwe: isTenancy ? 'CWE-639' : 'CWE-862', severity: 'high' as const,
+    severityRationale: `Confirmed by confirmation-kernel oracle ${params.oracle}: ${params.reason}`.slice(0, 800),
+    impact: (isTenancy
+      ? `Cross-tenant isolation boundary violated on ${method} ${cleanPath}; a foreign tenant accessed or modified victim-tenant data proven via host-minted canary.`
+      : `Intra-tenant authorization boundary violated on ${method} ${cleanPath}; a lower-privilege tenant member executed a role-restricted operation.`).slice(0, 1200),
+    remediation: (isTenancy
+      ? 'Scope every lookup and foreign-key binding to the authenticated caller tenant/organization derived from the verified server session.'
+      : 'Enforce explicit server-side role checks and strict allowlisted input schemas on privileged tenant operations.').slice(0, 1500),
+    recheckInstructions: `Re-run the differential ${params.oracle} verification on ${method} ${cleanPath} and confirm unauthorized personas receive denial.`.slice(0, 1000),
+    expectControlDenied: true, spaCatchallControl: false,
+    steps: [
+      { id: 'control', role: 'control' as const, description: `Denied control on ${method} ${cleanPath}`.slice(0, 400), expectedStatus: [401, 403, 404], request: baseReq },
+      { id: 'hop_1', role: 'probe' as const, description: `Authenticated ${params.oracle} probe on ${method} ${cleanPath}`.slice(0, 400), expectedStatus: 200, request: { ...baseReq, ...(persona ? { persona } : {}) } },
+    ],
+  }
+  const parsed = httpChainReplaySpecSchema.safeParse(spec)
+  if (!parsed.success) throw new Error(`buildMinimalTenancyReplaySpec failed validation (${parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ').slice(0, 320)})`)
+  return parsed.data
+}

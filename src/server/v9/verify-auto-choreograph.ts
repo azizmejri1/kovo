@@ -21,7 +21,7 @@ export const MAX_AUTO_CHOREOGRAPH_EXCHANGES = 5
 
 export type AutoChoreographRejectKind =
   | 'rbac_missing_privileged_control' | 'rbac_missing_readback' | 'rbac_missing_anon'
-  | 'tenancy_victim_unbound' | 'tenancy_missing_anon' | 'tenancy_missing_after_readback'
+  | 'tenancy_victim_unbound' | 'tenancy_missing_baseline' | 'tenancy_missing_anon' | 'tenancy_missing_after_readback'
 
 export interface AutoChoreographToolContext {
   readonly deps: Option7EngineDeps
@@ -60,6 +60,9 @@ const ROLE_ORDER: readonly string[] = ['superadmin', 'owner', 'admin', 'billing'
 const PUBLIC_TENANTS: ReadonlySet<string> = new Set(['', 'anon', 'anonymous', 'public', 'unauthenticated', 'unresolved', 'unknown', 'none', 'null'])
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const FORBIDDEN_REPLAY_HEADERS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie', 'content-length'])
+const PRIVILEGED_ENUM_ROLES: ReadonlySet<string> = new Set(['owner', 'admin', 'superadmin', 'manager', 'editor', 'billing'])
+const SELF_PROFILE_PATH_RE = /(?:^|\/)(?:me|self|profile|account|session|membership|settings|viewer)(?:\/|$)/i
+const PRIV_SIBLING_ROUTE_RE = /(?:admin|owner|audit|billing|settings|secrets?|keys?|logs?|roles?|invites?)/i
 const ACTION_LEAF_SEGMENTS: ReadonlySet<string> = new Set([
   'rotate', 'update', 'create', 'delete', 'remove', 'invite', 'revoke', 'enable', 'disable', 'reset',
   'set', 'change', 'assign', 'promote', 'approve', 'cancel', 'archive', 'suspend', 'activate', 'trigger', 'sync', 'import', 'export',
@@ -104,10 +107,14 @@ function classifyRecoverableReject(oracle: LiveTenancyOracleId, reason: string):
       || r.includes('readback_sequence_invalid') || r.includes('before < probe < after')
       || r.includes('readback_marker_missing_or_weak') || r.includes('host-minted readbackmarker')
       || r.includes('readback_marker_not_submitted') || r.includes('readback_marker_provenance_tainted')
-      || r.includes('also submitted the readbackmarker') || r.includes('missing_readback_field') || r.includes('readbackfield is required')) return 'rbac_missing_readback'
+      || r.includes('also submitted the readbackmarker') || r.includes('missing_readback_field') || r.includes('readbackfield is required')
+      || r.includes('readback_persona_mismatch') || r.includes('readback_operation_mismatch')
+      || r.includes('enum_role_not_observed') || r.includes('missing_capability_unlock_pair')) return 'rbac_missing_readback'
     if (r.includes('missing_anon_denied_control') || r.includes('no denied anonymous control') || r.includes('no_denied_anonymous_control')) return 'rbac_missing_anon'
     return null
   }
+  if (r.includes('missing_attacker_baseline_control') || r.includes('attacker collection get baseline required')
+    || r.includes('missing_victim_seed_canary') || r.includes('no host-minted victim_seed canary')) return 'tenancy_missing_baseline'
   if (r.includes('victim_mint_unbound') || r.includes('victim_seed mint must name its anchor')
     || r.includes('victim seed mint exchange must appear') || r.includes('missing_victim_setup_exchange')
     || r.includes('missing_victim_before_readback') || r.includes('victim anchor required')
@@ -145,33 +152,98 @@ function findCrossTenantVictim(ctx: AutoChoreographToolContext, probePersona: st
     .sort((a, b) => principalRoleRank(b) - principalRoleRank(a))[0] ?? null
 }
 
-function resolveReadbackPaths(ctx: AutoChoreographToolContext, asset: CrownJewelAsset, termEx: BrokerExchangeRecord, isRest: boolean): { primary: string; alt: string | null } | null {
+function resolveReadbackPaths(ctx: AutoChoreographToolContext, asset: CrownJewelAsset, termEx: BrokerExchangeRecord, isRest: boolean): { primary: string; alt: string | null; knownGet: boolean } | null {
   const originLc = norm(termEx.origin), exact = basePathOf(termEx.path), parent = parentPathOf(exact)
   const leaf = exact.split('/').filter(Boolean).at(-1)?.toLowerCase() ?? ''
   const isOkGet = (ex: BrokerExchangeRecord): boolean => norm(ex.origin) === originLc && ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300
   const exactGet = [...ctx.exchanges].reverse().find(ex => isOkGet(ex) && basePathOf(ex.path) === exact)
-  if (exactGet) return { primary: exactGet.path, alt: parent }
+  if (exactGet) return { primary: exactGet.path, alt: parent, knownGet: true }
   const parentGet = parent ? [...ctx.exchanges].reverse().find(ex => isOkGet(ex) && basePathOf(ex.path) === parent) : undefined
-  if (parentGet) return { primary: parentGet.path, alt: exact }
+  if (parentGet) return { primary: parentGet.path, alt: exact, knownGet: true }
   if (!isRest) return null
   const routes = [...asset.routes, ...ctx.deps.routes], exactTpl = normalizePathTemplate(exact), parentTpl = parent ? normalizePathTemplate(parent) : null
   const hasExact = routes.some(r => norm(r.origin) === originLc && r.method.toUpperCase() === 'GET' && r.pathTemplate === exactTpl)
   const hasParent = parentTpl !== null && routes.some(r => norm(r.origin) === originLc && r.method.toUpperCase() === 'GET' && r.pathTemplate === parentTpl)
-  if (ACTION_LEAF_SEGMENTS.has(leaf) && parent) return { primary: parent, alt: exact }
-  if (hasExact) return { primary: exact, alt: parent }
-  if (hasParent && parent) return { primary: parent, alt: exact }
-  return { primary: exact, alt: parent }
+  if (ACTION_LEAF_SEGMENTS.has(leaf) && parent) return { primary: parent, alt: exact, knownGet: hasParent }
+  if (hasExact) return { primary: exact, alt: parent, knownGet: true }
+  if (hasParent && parent) return { primary: parent, alt: exact, knownGet: true }
+  return { primary: exact, alt: parent, knownGet: false }
 }
 
 function sanitizeHeaders(raw: Readonly<Record<string, string>> | undefined, isGet: boolean, hasJsonBody: boolean): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(raw ?? {})) {
     const kl = k.trim().toLowerCase()
-    if (!kl || FORBIDDEN_REPLAY_HEADERS.has(kl) || (isGet && kl === 'content-type')) continue
+    if (!kl || FORBIDDEN_REPLAY_HEADERS.has(kl) || (isGet && (kl === 'content-type' || kl === 'range'))) continue
     out[k] = v
   }
   if (!isGet && hasJsonBody && !Object.keys(out).some(k => k.toLowerCase() === 'content-type')) out['content-type'] = 'application/json'
   return out
+}
+
+function parseJsonRecord(raw: string | undefined): Record<string, unknown> | null {
+  if (!raw || !raw.trim().startsWith('{')) return null
+  try {
+    const p = JSON.parse(raw) as unknown
+    return p && typeof p === 'object' && !Array.isArray(p) ? p as Record<string, unknown> : null
+  } catch { return null }
+}
+
+function isEnumRoleBody(raw: string | undefined): boolean {
+  const walk = (n: unknown, d = 0): boolean => {
+    if (d > 4 || !n || typeof n !== 'object') return false
+    if (Array.isArray(n)) return n.some(x => walk(x, d + 1))
+    return Object.entries(n as Record<string, unknown>).some(([k, v]) =>
+      (/role/i.test(k) && typeof v === 'string' && PRIVILEGED_ENUM_ROLES.has(norm(v))) || (v && typeof v === 'object' && walk(v, d + 1)))
+  }
+  return walk(parseJsonRecord(raw))
+}
+
+function isRoleMutationSurface(path: string, raw: string | undefined): boolean {
+  if (/role|permission|promote|membership/i.test(path)) return true
+  const rec = parseJsonRecord(raw)
+  return Boolean(rec && Object.keys(rec).some(k => /role/i.test(k)))
+}
+
+function buildEnumRoleBody(raw: string | undefined, roleVal: string): string {
+  const rec = parseJsonRecord(raw)
+  if (!rec) return JSON.stringify({ role: roleVal })
+  const clone = structuredClone(rec) as Record<string, unknown>
+  let replaced = false
+  const walk = (n: Record<string, unknown>, d = 0): void => {
+    if (d > 4) return
+    for (const [k, v] of Object.entries(n)) {
+      if (/role/i.test(k) && typeof v === 'string') { n[k] = roleVal; replaced = true }
+      else if (v && typeof v === 'object' && !Array.isArray(v)) walk(v as Record<string, unknown>, d + 1)
+    }
+  }
+  walk(clone)
+  if (!replaced) clone.role = roleVal
+  return JSON.stringify(clone)
+}
+
+function buildBenignPatchBody(path: string, raw: string | undefined): string {
+  const benign = { displayName: 'kovo_qa_readback', display_name: 'kovo_qa_readback' }
+  const rec = parseJsonRecord(raw)
+  if ((rec && 'membership' in rec) || /membership/i.test(path)) return JSON.stringify({ membership: benign, ...benign })
+  return JSON.stringify(benign)
+}
+
+function findPrivilegedSiblingGetPath(
+  ctx: AutoChoreographToolContext, asset: CrownJewelAsset, termEx: BrokerExchangeRecord, probePersona: string, probeOpKey: string,
+): string | null {
+  const originLc = norm(termEx.origin)
+  const deniedBefore = [...ctx.exchanges].reverse().find(ex =>
+    norm(ex.origin) === originLc && norm(ex.personaId) === norm(probePersona) && ex.method.toUpperCase() === 'GET'
+    && (ex.status === 401 || ex.status === 403)
+    && decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path }).operationKey !== probeOpKey)
+  if (deniedBefore) return deniedBefore.path
+  const routes = [...asset.routes, ...ctx.deps.routes]
+  const sib = routes.find(r => norm(r.origin) === originLc && r.method.toUpperCase() === 'GET'
+    && !r.pathTemplate.includes(':') && !r.pathTemplate.includes('{') && !r.pathTemplate.includes('*')
+    && PRIV_SIBLING_ROUTE_RE.test(r.pathTemplate)
+    && decodeProtocolRequest({ origin: r.origin, method: 'GET', path: r.pathTemplate }).operationKey !== probeOpKey)
+  return sib?.pathTemplate ?? null
 }
 
 const serializeBody = (body: unknown): string | undefined =>
@@ -286,10 +358,16 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
   if (effectiveKind === 'rbac_missing_privileged_control' || effectiveKind === 'rbac_missing_readback') {
     const priv = findSameTenantHigherRole(ctx, probePersona, termEx.origin)
     if (effectiveKind === 'rbac_missing_privileged_control' && !priv) return noOp
+    const hasEnumRole = isEnumRoleBody(rawBody), isRoleOp = isRoleMutationSurface(termEx.path, rawBody)
     const rbPaths = isReadOp ? null : resolveReadbackPaths(ctx, asset, termEx, isRest)
-    if (!isReadOp && !rbPaths) return noOp
+    const sibUnlockPath = !isReadOp && isRoleOp ? findPrivilegedSiblingGetPath(ctx, asset, termEx, probePersona, decoded.operationKey) : null
+    if (!isReadOp && !rbPaths && !sibUnlockPath) return noOp
     if (effectiveKind === 'rbac_missing_privileged_control' && priv) {
-      const privRes = await sendBaseline('priv_control', priv.id)
+      const privInitBody = hasEnumRole && !SELF_PROFILE_PATH_RE.test(termEx.path) ? buildEnumRoleBody(rawBody, 'member') : baselineBody
+      let privRes = await sendStep('priv_control', { principalId: priv.id, method, path: termEx.path, ...(baselineQuery ? { query: baselineQuery } : {}), headers: reqHeaders, ...(privInitBody !== undefined ? { body: privInitBody } : {}) })
+      if (privRes && (privRes.status === 400 || privRes.status === 422) && isRoleOp && sentCount + 4 <= MAX_AUTO_CHOREOGRAPH_EXCHANGES) {
+        privRes = await sendStep('priv_control_enum', { principalId: priv.id, method, path: termEx.path, ...(baselineQuery ? { query: baselineQuery } : {}), headers: reqHeaders, body: buildEnumRoleBody(rawBody, 'owner') })
+      }
       if (!isOkStatus(privRes)) abortedEarly = true
       else nextOwnerHostId = privRes.hostExchangeId
     }
@@ -301,23 +379,55 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
         const anonRes = await sendBaseline('anon_control', 'anon')
         if (anonRes) nextControlHostId = anonRes.hostExchangeId
       }
-    } else if (!abortedEarly && rbPaths) {
-      const rbActor = priv?.id ?? probePersona, { primary, alt } = rbPaths
-      let beforeRes = await sendStep('before_readback', { principalId: rbActor, method: 'GET', path: primary, headers: getHeaders })
-      if (!isOkStatus(beforeRes) && alt && alt !== primary && sentCount + 4 <= MAX_AUTO_CHOREOGRAPH_EXCHANGES) {
-        beforeRes = await sendStep('before_readback_parent', { principalId: rbActor, method: 'GET', path: alt, headers: getHeaders })
+    } else if (!abortedEarly) {
+      const useSelfActor = hasEnumRole || (isRoleOp && SELF_PROFILE_PATH_RE.test(termEx.path))
+      const rbActor = useSelfActor ? probePersona : (priv?.id ?? probePersona)
+      let rbReq: { readonly method: string; readonly path: string; readonly headers: Record<string, string>; readonly body?: string } | null = null
+      let beforeRes: SentStep | null = null
+      let isUnlockFlow = false
+      const canBenignPatch = method === 'PATCH' && (hasEnumRole || isRoleOp) && !/\/(?:role|promote)\b/i.test(basePathOf(termEx.path))
+      const skipUnknownGet = Boolean(rbPaths && !rbPaths.knownGet && (canBenignPatch || sibUnlockPath))
+      // When Turn 1 already promoted `probePersona` on a self-profile enum PATCH and `priv_control` already exists, reset to `member` before `before_readback`.
+      if (hasEnumRole && SELF_PROFILE_PATH_RE.test(termEx.path) && effectiveKind === 'rbac_missing_readback' && sentCount === 0) {
+        await sendStep('reset_role', { principalId: probePersona, method, path: termEx.path, headers: reqHeaders, body: buildEnumRoleBody(rawBody, 'member') })
       }
-      if (!isOkStatus(beforeRes)) abortedEarly = true
+      if (rbPaths && !skipUnknownGet) {
+        beforeRes = await sendStep('before_readback', { principalId: rbActor, method: 'GET', path: rbPaths.primary, headers: getHeaders })
+        if (isOkStatus(beforeRes)) rbReq = { method: 'GET', path: beforeRes.record.path, headers: getHeaders }
+        else if (rbPaths.alt && rbPaths.alt !== rbPaths.primary && sentCount + 4 <= MAX_AUTO_CHOREOGRAPH_EXCHANGES) {
+          beforeRes = await sendStep('before_readback_parent', { principalId: rbActor, method: 'GET', path: rbPaths.alt, headers: getHeaders })
+          if (isOkStatus(beforeRes)) rbReq = { method: 'GET', path: beforeRes.record.path, headers: getHeaders }
+        }
+      }
+      if (!rbReq && canBenignPatch && sentCount + 3 <= MAX_AUTO_CHOREOGRAPH_EXCHANGES) {
+        const benignBody = buildBenignPatchBody(termEx.path, rawBody)
+        const patchHdrs = sanitizeHeaders(termEx.headers, false, true)
+        beforeRes = await sendStep('before_readback_patch', { principalId: probePersona, method: 'PATCH', path: termEx.path, headers: patchHdrs, body: benignBody })
+        if (isOkStatus(beforeRes)) rbReq = { method: 'PATCH', path: termEx.path, headers: patchHdrs, body: benignBody }
+      }
+      if (!rbReq && sibUnlockPath && sentCount + 3 <= MAX_AUTO_CHOREOGRAPH_EXCHANGES) {
+        beforeRes = await sendStep('before_unlock', { principalId: probePersona, method: 'GET', path: sibUnlockPath, headers: getHeaders })
+        if (beforeRes && (beforeRes.status === 401 || beforeRes.status === 403)) {
+          rbReq = { method: 'GET', path: sibUnlockPath, headers: getHeaders }
+          isUnlockFlow = true
+        }
+      }
+      if (!rbReq || !beforeRes) abortedEarly = true
       else {
-        const freshMarker = isDeleteEffect ? null : await mintFreshRbacMarker(ctx, probePersona, isRunStop)
-        const probeBody = freshMarker ? bindFreshMarkerToBody(rawBody, freshMarker, termEx.path) : rawBody
-        const anonBeforeProbe = isDeleteEffect || (!isReadOp && OWNER_REMOVE_OR_DELETE_RE.test(`${termEx.path} ${probeBody ?? ''}`))
+        const freshMarker = isDeleteEffect || hasEnumRole || isUnlockFlow ? null : await mintFreshRbacMarker(ctx, probePersona, isRunStop)
+        let probeBody = freshMarker ? bindFreshMarkerToBody(rawBody, freshMarker, termEx.path) : rawBody
+        const anonBeforeProbe = isDeleteEffect || (!isReadOp && !hasEnumRole && !isUnlockFlow && OWNER_REMOVE_OR_DELETE_RE.test(`${termEx.path} ${probeBody ?? ''}`))
         if (anonBeforeProbe) { const anonRes = await sendBaseline('anon_control', 'anon'); if (anonRes) nextControlHostId = anonRes.hostExchangeId }
-        const probeRes = await sendProbe(probeBody)
+        let probeRes = await sendProbe(probeBody)
+        if (probeRes && (probeRes.status === 400 || probeRes.status === 422) && isRoleOp && !hasEnumRole && sentCount + 2 <= MAX_AUTO_CHOREOGRAPH_EXCHANGES) {
+          probeBody = buildEnumRoleBody(rawBody, 'owner')
+          probeRes = await sendProbe(probeBody)
+        }
         if (!isOkStatus(probeRes)) abortedEarly = true
         else {
           nextTermEx = probeRes.record
-          await sendStep('after_readback', { principalId: rbActor, method: 'GET', path: beforeRes.record.path, headers: getHeaders })
+          const afterActor = isUnlockFlow || rbReq.method === 'PATCH' ? probePersona : rbActor
+          await sendStep(isUnlockFlow ? 'after_unlock' : 'after_readback', { principalId: afterActor, method: rbReq.method, path: rbReq.path, headers: rbReq.headers, ...(rbReq.body !== undefined ? { body: rbReq.body } : {}) })
           if (!anonBeforeProbe) { const anonRes = await sendBaseline('anon_control', 'anon'); if (anonRes) nextControlHostId = anonRes.hostExchangeId }
         }
       }
@@ -325,6 +435,27 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
   } else if (effectiveKind === 'rbac_missing_anon' || effectiveKind === 'tenancy_missing_anon') {
     const anonRes = await sendBaseline('anon_control', 'anon')
     if (anonRes) nextControlHostId = anonRes.hostExchangeId
+  } else if (effectiveKind === 'tenancy_missing_baseline') {
+    const victim = findCrossTenantVictim(ctx, probePersona, termEx.origin, oracleHints.ownerExchangeId)
+    const parentPath = isReadOp && isRest ? parentPathOf(termEx.path) : null
+    if (!victim || !parentPath) return noOp
+    // Strict kernel chronological order: anchor.seq < baseline.seq < probe.seq < anon.seq (empty query, no Range, no body).
+    const victimRes = await sendStep('victim_baseline_anchor', { principalId: victim.id, method: 'GET', path: parentPath, headers: getHeaders })
+    if (!isOkStatus(victimRes)) abortedEarly = true
+    else {
+      nextOwnerHostId = victimRes.hostExchangeId
+      const attBaseRes = await sendStep('attacker_baseline_get', { principalId: probePersona, method: 'GET', path: parentPath, headers: getHeaders })
+      if (!isOkStatus(attBaseRes)) abortedEarly = true
+      else {
+        const probeRes = await sendProbe()
+        if (!isOkStatus(probeRes)) abortedEarly = true
+        else {
+          nextTermEx = probeRes.record
+          const anonRes = await sendBaseline('anon_control', 'anon')
+          if (anonRes) nextControlHostId = anonRes.hostExchangeId
+        }
+      }
+    }
   } else if (effectiveKind === 'tenancy_victim_unbound') {
     const victim = findCrossTenantVictim(ctx, probePersona, termEx.origin, oracleHints.ownerExchangeId)
     if (!victim) return noOp

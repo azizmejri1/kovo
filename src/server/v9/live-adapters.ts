@@ -30,11 +30,11 @@ import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '..
 import { agentProofAttribution, serializeCompositeProofReceiptRow } from '../verify/inline/exec-verify.ts'
 import { collectDataAccessObligations, type GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import { extractPolicyModel, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
-import { buildHostRolePremisesFromPolicy, buildMinimalTenancyReplaySpec, evaluateLiveTenancyOrRbac, mintTenancyCanaryIntoLedger, seedHostMintLedgerFromGrant, selectSecondaryTenancyOracle, type HostCanaryMintRecord, type IntraTenantRolePremise, type LiveTenancyOracleId, type VerifyChainOracleHints, type VerifyChainPreflightRejectEvent, type VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
+import { buildHostRolePremisesFromPolicy, buildMinimalTenancyReplaySpec, evaluateLiveTenancyOrRbac, mintTenancyCanaryIntoLedger, registerBaselineIdsFromExchange, seedHostMintLedgerFromGrant, selectSecondaryTenancyOracle, type HostCanaryMintRecord, type IntraTenantRolePremise, type LiveTenancyOracleId, type VerifyChainOracleHints, type VerifyChainPreflightRejectEvent, type VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
 import { persistMatrixTenancyFinding, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import { loadRuntimeServerActionsFromStorage } from './probing-helpers.ts'
 import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../verify/rpc/verify-rpc.ts'
-import { allowedPersonasForV9Verify, buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
+import { allowedPersonasForV9Verify, buildCompositeVerifyOptionsFromGrant, extractTargetTenantFromExchange, isCrossTenantOwnerAuthzClass, resolvePersonaCrossTenant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
@@ -367,7 +367,7 @@ export interface V9EgressCtx {
   readonly host: V9LiveSeamHost; readonly run: Run; readonly assignmentId: string; readonly grant: Grant; readonly secrets: readonly NamedSecret[]
   readonly metrics: V9LiveMetrics; readonly recordedExchanges: RecordedRequestExchange[]; readonly exchangeMeta: Map<string, HostExchangeCustodyMeta>
   readonly principalTiers: ReadonlyMap<string, GridPrincipal['privilegeTier']>; readonly deadlineMs: number; readonly breaker: HostTimeoutBreaker
-  readonly personaLedger?: PersonaObjectLedger; readonly wireCatalog?: WireTemplateCatalog
+  readonly personaLedger?: PersonaObjectLedger; readonly wireCatalog?: WireTemplateCatalog; readonly hostMintLedger?: HostCanaryMintRecord[]
 }
 
 const isCookieAuthPersona = (p: ResolvedPersona | undefined): boolean => Boolean(
@@ -444,9 +444,10 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
   e.exchangeMeta.set(saved.id, meta)
   e.recordedExchanges.push(recorded)
   if (res.status >= 200 && res.status < 300) {
-    const ownerPersona = res.personaHandle ?? req.principalId ?? 'anon'
+    const ownerPersona = res.personaHandle ?? req.principalId ?? 'anon', pRec = e.grant.personas?.get(ownerPersona)
     e.personaLedger?.ingestLiveResponse({ origin: res.origin, method: res.method, path: res.pathAndQuery, status: res.status, ownerPersona, ...(respJson !== undefined ? { responseJson: respJson } : { bodyText: res.body }), secrets })
     e.wireCatalog?.record({ origin: res.origin, method: res.method, path: res.pathAndQuery, requestHeaders: sent.headers ?? {}, ...(req.body !== undefined ? { requestBody: req.body } : {}), responseStatus: res.status, responseHeaders: res.respHeaders, responseBody: res.body, personaLabel: ownerPersona, secrets })
+    registerBaselineIdsFromExchange(e.hostMintLedger, { exchangeId: saved.id, seq: e.recordedExchanges.length, method: res.method, status: res.status, pathAndQuery: res.pathAndQuery, requestHeaders: sent.headers, requestBody: req.body, responseJson: respJson, actorPersona: ownerPersona, actorTenant: pRec?.tenantRef ?? (pRec ? classifyPersonaMetadata(pRec).tenants[0] : null) })
   }
   return attachRawCapture({ status: res.status, exchangeId: saved.id, headers: res.respHeaders, bodyText: stripNamedSecrets(res.body, secrets), durationMs: res.durationMs,
     stateMutated: MUTATION_METHODS.has(res.method.toUpperCase()) && res.status >= 200 && res.status < 300 }, raw)
@@ -610,7 +611,8 @@ export function createV9KernelVerifier(
     if (isDirectTenancy && hints?.oracle) return runTenancyOracle(hints.oracle) ?? finish(false, scriptReason ?? 'no confirmed receipt')
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
       const setupOwner = isVictimSetupDraft(draft) ? draft.hops.slice(0, -1).find(h => isNamedPersona(h.personaId) && h.personaId !== actorHandle)?.personaId : undefined
-      const effAllowed = allowedPersonasForV9Verify({ baseAllowedPersonas: allowedPersonas, grant, vulnClass, ownerPersonaHandle: setupOwner, terminalPath: draft.terminal.path, terminalResponseJson: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.responseJson })
+      const termRec = recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)
+      const effAllowed = allowedPersonasForV9Verify({ baseAllowedPersonas: allowedPersonas, grant, vulnClass, ownerPersonaHandle: setupOwner, terminalPath: draft.terminal.path, terminalResponseJson: termRec?.responseJson })
       const termAllowedPersonas = effAllowed.filter(h => v9PersonaAdmitsOrigin(personaOriginScopes, h, draft.terminal.origin))
       const derivedRaw = buildDerivedCryptoVerifyScript({ draft, recordedExchanges, matchedExchangeIds: matched.exchangeIds, controlExchangeId: matched.controlExchangeId, vulnClass, allowedPersonas: termAllowedPersonas })
       const derivedScript = derivedRaw ? scopeV9ScriptPersonas(derivedRaw, draft.terminal.origin, personaOriginScopes).script : null
@@ -632,7 +634,10 @@ export function createV9KernelVerifier(
         try {
           const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
           const orderedOrigins = [draft.terminal.origin, ...targetOrigins.filter(o => o.toLowerCase() !== draft.terminal.origin.toLowerCase())]
-          const proof = await runAgentScriptProof({ script, runtime: 'ts', title: `v9 ${vulnClass}`, broker: host.broker, grant, backend: verifyBackend, runId: run.id, assignmentId: assignment.id, targetOrigins: orderedOrigins, signal: host.signal, canaryBroker: host.canaryBroker, capabilityVault: custody.vault, ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}) })
+          const ownerEntry = setupOwner ? grant.personas?.get(setupOwner) : undefined
+          const targetTenant = isCrossTenantOwnerAuthzClass(vulnClass) ? ((ownerEntry ? resolvePersonaCrossTenant(ownerEntry) : (setupOwner ? resolvePersonaCrossTenant({ handle: setupOwner }) : null)) ?? extractTargetTenantFromExchange({ pathAndQuery: draft.terminal.path, responseJson: termRec?.responseJson })) : null
+          const callCompositeOpts = targetTenant ? buildCompositeVerifyOptionsFromGrant(grant, { vulnClass, targetTenant }) : compositeOpts
+          const proof = await runAgentScriptProof({ script, runtime: 'ts', title: `v9 ${vulnClass}`, broker: host.broker, grant, backend: verifyBackend, runId: run.id, assignmentId: assignment.id, targetOrigins: orderedOrigins, signal: host.signal, canaryBroker: host.canaryBroker, capabilityVault: custody.vault, ...(callCompositeOpts ? { compositeVerifyOptions: callCompositeOpts } : {}) })
           kernelRan = true
           const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
           const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
@@ -700,9 +705,9 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   try { priorQuarantine = host.priorQuarantine?.(run) ?? [] } catch { /* advisory */ }
   try { seedV9BreakerFromPriorQuarantine(breaker, priorQuarantine, approvedOrigins, (msg, detail) => host.storage.event(run.id, 'host.quarantined', msg, { assignmentId: assignment.id, ...detail })) } catch { /* advisory */ }
   const edgeProtectedOrigins = v9EdgeProtectedOrigins(priorQuarantine, approvedOrigins)
-  const personaLedger = new PersonaObjectLedger({ principals }), wireCatalog = adoptV9RunWorldState({ runId: run.id, storage: host.storage, approvedOrigins, secrets, personaLedger }) // pre-Phase-0 catalog, backfilled from stored Phase-0 exchanges
+  const personaLedger = new PersonaObjectLedger({ principals }), wireCatalog = adoptV9RunWorldState({ runId: run.id, storage: host.storage, approvedOrigins, secrets, personaLedger }), hostMintLedger = seedHostMintLedgerFromGrant(grant.personas) // pre-Phase-0 catalog, backfilled from stored Phase-0 exchanges
   hydratePersonaLedgerFromStorage(personaLedger, host.storage, run.id, secrets)
-  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, principalTiers, deadlineMs, breaker, personaLedger, wireCatalog }
+  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, principalTiers, deadlineMs, breaker, personaLedger, wireCatalog, hostMintLedger }
   const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress), v9WebSocketTransport = createV9BrokerWebSocketTransport(egress)
   const specialistPool = resolveSpecialistModelPool(host.profiles)
   const baseTurnDriver = createV9TurnDriver({
@@ -713,7 +718,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   })
   const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
-  const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostMintLedger = seedHostMintLedgerFromGrant(grant.personas), hostRolePremises: IntraTenantRolePremise[] = [], runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
+  const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostRolePremises: IntraTenantRolePremise[] = [], runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
   let policyLeads: readonly MissingRoleGuardLead[] = [], sdlOperations: readonly GraphqlSdlOperation[] = []
   if (v9RepoDir && !host.signal.aborted) {
     try { const pm = extractPolicyModel({ repoRoot: v9RepoDir, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) }); policyLeads = pm.missingGuardLeads; hostRolePremises.push(...buildHostRolePremisesFromPolicy(pm.rolePremises)) } catch { /* advisory */ }
