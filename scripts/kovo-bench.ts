@@ -8,6 +8,8 @@
  *   npx tsx scripts/kovo-bench.ts gate     --spec benchmarks/gates/<gate>.json --report <report.json> [--evidence <json>] [--ledger <path>]
  *   npx tsx scripts/kovo-bench.ts ledger   --summary | --append --report <report.json> [--ledger <path>] [--git-sha <sha>]
  *   npx tsx scripts/kovo-bench.ts validate [--json]
+ *   npx tsx scripts/kovo-bench.ts canaries [--seed <n>] [--tier tier1|tier2] [--evidence-out <json>] [--json]
+ *   npx tsx scripts/kovo-bench.ts calibrate [--ledger <path>] [--mode no-llm|agentic] [--evidence-out <json>] [--json]
  *   npx tsx scripts/kovo-bench.ts backtest [--baseline <ref>] [--candidate <ref>] [--suite mechanism-kit|advisory-replay|multihop-v2]
  *                                          [--mode no-llm|agentic|both] [--out-dir <dir>] [--evidence-out <json>] [--json] [--dry-run]
  *
@@ -26,6 +28,7 @@ import { pathToFileURL } from 'node:url'
 
 import { loadAdvisoryManifest } from '../benchmarks/advisory-replay/manifest.ts'
 import { formatContaminationReport, runBenchContaminationChecks } from './check-bench-contamination.ts'
+import { SYNTHETIC_DRIFT_ALARM, evaluateCalibrationReport, type CalibrationReport } from './lib/bench-calibration.ts'
 import {
   DEFAULT_BACKTEST_BASELINE_REF,
   DEFAULT_BACKTEST_CANDIDATE_REF,
@@ -694,7 +697,9 @@ export function calibrationFromLedger(report: BenchReport, rows: readonly KovoBe
   }
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i]
-    if (r.tier === 3 && r.split === 'frozen_heldout' && r.mode === mode && r.recall !== null) return { tier2HeldoutRecall: own, tier3HeldoutRecall: r.recall }
+    if (r.vulnFamily === undefined && r.tier === 3 && r.split === 'frozen_heldout' && r.mode === mode && r.recall !== null) {
+      return { tier2HeldoutRecall: own, tier3HeldoutRecall: r.recall }
+    }
   }
   return undefined
 }
@@ -746,7 +751,8 @@ function cmdLedger(flags: Flags): number {
   const rows = readKovoBenchLedger(path)
   const groups = new Map<string, KovoBenchLedgerRow[]>()
   for (const r of rows) {
-    const key = `tier=${r.tier} suite=${r.suite} split=${r.split} mode=${r.mode}`
+    const ext = [r.pack !== undefined ? `pack=${r.pack}` : '', r.vulnFamily !== undefined ? `family=${r.vulnFamily}` : ''].filter(Boolean)
+    const key = [`tier=${r.tier} suite=${r.suite} split=${r.split} mode=${r.mode}`, ...ext].join(' ')
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key)!.push(r)
   }
@@ -823,6 +829,178 @@ function cmdValidate(flags: Flags): number {
   }
   if (!result.ok && !flags.json) console.error(formatContaminationReport(runBenchContaminationChecks()))
   return result.ok ? 0 : 1
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// canaries: G2 seeded ablation canaries (scripts/lib/ablation-canaries.ts) in a child process
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * G2 canaries drive the real engine primitives in-process (that is the point: each knocks out one mechanism). The
+ * kovo-bench import closure must stay free of `src/server/*` (front-door law), so the suite runs in a child Node
+ * process — the same process boundary `kovo scan` uses. The child prints one tagged JSON line on stdout.
+ */
+export const ABLATION_CANARY_MODULE = 'scripts/lib/ablation-canaries.ts'
+const CANARY_RESULT_TAG = 'KOVO_BENCH_CANARIES '
+const CANARY_CHILD_SOURCE = [
+  'const [moduleUrl, seedArg, tag] = process.argv.slice(1)',
+  'const mod = await import(moduleUrl)',
+  'const result = await mod.runAblationCanarySuite(seedArg ? { seed: Number(seedArg) } : {})',
+  'process.stdout.write(tag + JSON.stringify(result) + "\\n")',
+].join('\n')
+
+/** Structured shape of `runAblationCanarySuite` (mirrored here so the closure never imports the module). */
+export interface CanarySuiteResult {
+  seed: number
+  canaries: Array<{
+    id: string
+    cases: string[]
+    baselineScore: number
+    ablatedScore: number
+    cleanTwinScore: number
+    delta: number
+    killed: boolean
+    elapsedMs: number
+    error?: string
+  }>
+  summary: { total: number; killedCount: number; survivors: string[]; cleanTwinFalsePositives: number; passTier1: boolean; passTier2: boolean; elapsedMs: number }
+}
+
+export interface CanaryScorecard {
+  schema: 'kovo-bench-canaries/v1'
+  tier: 'tier1' | 'tier2'
+  pass: boolean
+  seed: number
+  total: number
+  killedCount: number
+  cleanTwinFalsePositives: number
+  survivors: string[]
+  elapsedMs: number
+  /** Counts only: no manifest case ids, primitives, or probe material. */
+  canaries: Array<{ id: string; killed: boolean; targeted: number; baselineScore: number; ablatedScore: number; cleanTwinScore: number; recallDropPp: number; elapsedMs: number; error?: string }>
+}
+
+export function runCanarySuiteChild(seed: number | undefined, timeoutMs = 60_000): CanarySuiteResult {
+  const moduleUrl = pathToFileURL(join(REPO_ROOT, ABLATION_CANARY_MODULE)).href
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', CANARY_CHILD_SOURCE, moduleUrl, seed === undefined ? '' : String(seed), CANARY_RESULT_TAG], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'inherit'],
+  })
+  const line = out.split('\n').find((l) => l.startsWith(CANARY_RESULT_TAG))
+  if (!line) throw new Error('canary child produced no result line')
+  return JSON.parse(line.slice(CANARY_RESULT_TAG.length)) as CanarySuiteResult
+}
+
+export function canaryScorecard(result: CanarySuiteResult, tier: CanaryScorecard['tier']): CanaryScorecard {
+  const s = result.summary
+  const tierPass = tier === 'tier1' ? s.passTier1 : s.passTier2
+  return {
+    schema: 'kovo-bench-canaries/v1',
+    tier,
+    // Zero-FP law: a clean-twin detection fails the suite at every tier.
+    pass: tierPass && s.cleanTwinFalsePositives === 0,
+    seed: result.seed,
+    total: s.total,
+    killedCount: s.killedCount,
+    cleanTwinFalsePositives: s.cleanTwinFalsePositives,
+    survivors: s.survivors,
+    elapsedMs: s.elapsedMs,
+    canaries: result.canaries.map((c) => ({
+      id: c.id,
+      killed: c.killed,
+      targeted: c.cases.length,
+      baselineScore: c.baselineScore,
+      ablatedScore: c.ablatedScore,
+      cleanTwinScore: c.cleanTwinScore,
+      recallDropPp: c.cases.length > 0 ? Math.round((c.delta / c.cases.length) * 1000) / 10 : 0,
+      elapsedMs: c.elapsedMs,
+      ...(c.error ? { error: c.error.slice(0, 120) } : {}),
+    })),
+  }
+}
+
+/** `gate --evidence` input for G2 (tripped == killed; recall drop = targeted cases lost by the ablated arm). */
+export function ablationEvidence(card: CanaryScorecard): NonNullable<BenchReport['ablation']> {
+  return {
+    durationSec: Math.round(card.elapsedMs / 100) / 10,
+    costUsd: 0,
+    canaries: card.canaries.map((c) => ({ id: c.id, tripped: c.killed, recallDropPp: c.recallDropPp })),
+  }
+}
+
+export function formatCanaryScorecard(card: CanaryScorecard): string {
+  const lines = [
+    `kovo-bench canaries ${card.pass ? 'PASS' : 'FAIL'} tier=${card.tier} seed=${card.seed} killed=${card.killedCount}/${card.total} cleanTwinFp=${card.cleanTwinFalsePositives} elapsedMs=${card.elapsedMs}`,
+  ]
+  for (const c of card.canaries) {
+    const status = c.killed ? 'KILLED  ' : 'SURVIVED'
+    lines.push(`  ${status} ${c.id} baseline=${c.baselineScore}/${c.targeted} ablated=${c.ablatedScore} cleanTwin=${c.cleanTwinScore} drop=${c.recallDropPp}pp ${c.elapsedMs}ms${c.error ? ` error=${c.error}` : ''}`)
+  }
+  if (card.survivors.length) lines.push(`  survivors: ${card.survivors.join(', ')}`)
+  return lines.join('\n')
+}
+
+function parseCanaryTier(raw: string | undefined): CanaryScorecard['tier'] {
+  if (raw === undefined || raw === 'tier2' || raw === '2') return 'tier2'
+  if (raw === 'tier1' || raw === '1') return 'tier1'
+  throw new UsageError(`--tier must be tier1 or tier2 (got ${raw})`)
+}
+
+function cmdCanaries(flags: Flags): number {
+  const tier = parseCanaryTier(str(flags, 'tier'))
+  const seedRaw = str(flags, 'seed')
+  const seed = seedRaw === undefined ? undefined : Number(seedRaw)
+  if (seed !== undefined && !(Number.isInteger(seed) && seed >= 0)) throw new UsageError('--seed must be a non-negative integer')
+  if (seed !== undefined && seed >= HELDOUT_SEED_FLOOR && !((process.env[HELDOUT_SALT_ENV]?.length ?? 0) >= 16)) {
+    console.error(`[kovo-bench] held-out canary seeds require ${HELDOUT_SALT_ENV} (>= 16 chars) in the environment`)
+    return 3
+  }
+  const card = canaryScorecard(runCanarySuiteChild(seed), tier)
+  const evidenceOut = str(flags, 'evidence-out')
+  if (evidenceOut) writeJson(evidenceOut, { ablation: ablationEvidence(card) })
+  console.log(flags.json ? JSON.stringify(card, null, 2) : formatCanaryScorecard(card))
+  return card.pass ? 0 : 1
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// calibrate: G3 synthetic-vs-real drift tripwire + G5 saturation over the kovo-bench ledger
+// ---------------------------------------------------------------------------------------------------------------
+
+export function formatCalibration(r: CalibrationReport, rows: number): string {
+  const g3 = r.g3
+  const fmt = (v: number | null, suffix = ''): string => (v === null ? 'n/a' : `${v}${suffix}`)
+  const lines = [
+    `kovo-bench calibrate ${g3.alarm ? SYNTHETIC_DRIFT_ALARM : g3.status === 'pass' ? 'PASS' : 'UNMEASURED'} rows=${rows} mode=${g3.mode} milestones=${g3.pairedMilestones}`,
+    `  srcr=${fmt(g3.srcr)} driftGap=${fmt(g3.driftGapPp, 'pp')} t2Heldout=${fmt(g3.tier2HeldoutRecall)} t3Heldout=${fmt(g3.tier3HeldoutRecall)}`,
+    `  signAgreement=${fmt(g3.signAgreement)} families=${g3.pairedFamilies} deltas=${g3.familyDeltaCount} disagreeing=${g3.disagreeingFamilies.join(',') || 'none'}`,
+    `  saturated=${r.saturation.length}${r.saturation.map((p) => ` ${p.pack}/${p.split}/${p.mode}@${p.latestRecall}x${p.consecutiveRuns}->${p.action}`).join('')}`,
+    `  alarms=${r.alarms.join(',') || 'none'}`,
+  ]
+  for (const reason of g3.reasons) lines.push(`  reason ${reason}`)
+  return lines.join('\n')
+}
+
+function cmdCalibrate(flags: Flags): number {
+  const modeRaw = str(flags, 'mode')
+  const mode = modeRaw === undefined ? undefined : normalizeMode(modeRaw)
+  if (modeRaw !== undefined && mode === undefined) throw new UsageError(`--mode must be no-llm or agentic (got ${modeRaw})`)
+  const rows = readKovoBenchLedger(ledgerPath(flags))
+  const report = evaluateCalibrationReport(rows, undefined, mode ? { mode } : {})
+  const evidenceOut = str(flags, 'evidence-out')
+  if (evidenceOut && report.g3.tier2HeldoutRecall !== null && report.g3.tier3HeldoutRecall !== null) {
+    const calibration: NonNullable<BenchReport['calibration']> = {
+      tier2HeldoutRecall: report.g3.tier2HeldoutRecall,
+      tier3HeldoutRecall: report.g3.tier3HeldoutRecall,
+      ...(report.g3.signAgreement !== null ? { signAgreement: report.g3.signAgreement } : {}),
+    }
+    writeJson(evidenceOut, { calibration })
+  }
+  console.log(flags.json ? JSON.stringify({ ...report, ledgerRows: rows.length }, null, 2) : formatCalibration(report, rows.length))
+  if (report.g3.alarm) console.error(`[kovo-bench] ${report.alarms.join(' ')}`)
+  return report.g3.alarm ? 1 : 0
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -943,6 +1121,12 @@ export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans onl
   ledger   --summary | --append --report <report.json>   [--ledger <path>] [--git-sha <sha>]
            (default ledger: ${DEFAULT_KOVO_BENCH_LEDGER})
   validate [--json]   gate specs, Tier 3 manifest, multihop-v2 discovery, split leak, front-door law, polyglot share, ledger
+  canaries [--seed <n>] [--tier tier1|tier2 (default tier2)] [--evidence-out <json>] [--json]
+           G2: six seeded ablation canaries over the mechanism kit (child process, $0 LLM, loopback only);
+           PASS iff tier2: 6/6 killed (tier1: >= 5/6) and 0 clean-twin FPs. --evidence-out feeds 'gate --evidence'
+  calibrate [--ledger <path>] [--mode no-llm|agentic] [--evidence-out <json>] [--json]
+           G3/G5 over the kovo-bench ledger (accepts optional vulnFamily/pack rows): SRCR, drift gap, sign agreement,
+           saturated packs; exits 1 on ${SYNTHETIC_DRIFT_ALARM}
   backtest [--baseline <ref> (default ${DEFAULT_BACKTEST_BASELINE_REF})] [--candidate <ref> (default ${DEFAULT_BACKTEST_CANDIDATE_REF})]
            [--suite mechanism-kit|advisory-replay|multihop-v2[,...]] [--mode no-llm|agentic|both] [--split dev|heldout]
            [--out-dir <dir>] [--evidence-out <json>] [--checkout-root <dir>] [--json] [--dry-run]
@@ -978,6 +1162,10 @@ export async function main(argv: readonly string[]): Promise<number> {
         return cmdLedger(flags)
       case 'validate':
         return cmdValidate(flags)
+      case 'canaries':
+        return cmdCanaries(flags)
+      case 'calibrate':
+        return cmdCalibrate(flags)
       case 'backtest':
         return await cmdBacktest(flags)
       default:
