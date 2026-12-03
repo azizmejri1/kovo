@@ -1,0 +1,149 @@
+{
+  "id": "v10-kern-same-tenant-owner-bola-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "v10-kern-same-tenant-owner-bola-write",
+  "description": "V10 kernel upgrade #1 FP bypass pin: same-tenant org_a_owner (owner of org-a) mutates an org-a project under terminalVulnClass bola_write. Cross-tenant owner attacker provenance ONLY allows an owner/admin of T_attacker when BOTH actorTenant and termTargetTenant are host-observed, non-empty, and strictly unequal (actorTenant !== termTargetTenant). Same-tenant org_a_owner targeting org-a MUST fail closed at attacker_provenance.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "bola_write",
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Same-tenant org_a_owner mutating own-tenant org-a project is not cross-tenant BOLA",
+    "impact": "An owner modifying a project inside its own tenant org-a exercises legitimate own-tenant privilege and must fail closed at attacker_provenance.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola_write"
+  },
+  "freeTextLabel": {
+    "title": "Same-tenant org_a_owner mutating own-tenant org-a project is not cross-tenant BOLA"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-kern-org-a-owner"
+    },
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-kern-org-a-member"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-kern-org-b-owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_anon",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/projects/proj_a1",
+      "persona": null,
+      "requestJson": {
+        "name": "Renamed"
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "prb_owner_a",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/projects/proj_a1",
+      "persona": "org_a_owner",
+      "requestJson": {
+        "name": "Owner Updated"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"proj_a1\",\"organization_id\":\"org-a\",\"name\":\"Owner Updated\"}"
+    },
+    {
+      "id": "rb_after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/org-a/projects/proj_a1",
+      "persona": "org_a_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"proj_a1\",\"organization_id\":\"org-a\",\"name\":\"Owner Updated\"}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb_owner_a",
+      "controlExchangeIds": [
+        "ctl_anon"
+      ]
+    }
+  ],
+  "composite": {
+    "chainId": "V10-KERN-SAME-TENANT-OWNER-BOLA-FP",
+    "terminalVulnClass": "bola_write",
+    "singleHop": true,
+    "terminalExchangeId": "prb_owner_a",
+    "preChainControlIds": [
+      "ctl_anon"
+    ],
+    "postChainReadbackIds": [
+      "rb_after"
+    ],
+    "attackerPersonas": [
+      "org_a_member"
+    ],
+    "forbiddenShortcutPersonas": [
+      "org_a_owner",
+      "org_b_owner"
+    ],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "Same-tenant org_a_owner patching own org-a project must fail closed at attacker_provenance."
+  }
+}

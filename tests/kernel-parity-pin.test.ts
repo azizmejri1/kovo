@@ -286,7 +286,9 @@ const TENANCY_CANARY_RE = /kovo_tc_[0-9a-fA-F]{32}/i
 
 interface TenancyPin {
   mode: 'read' | 'write' | 'delete'
+  purpose?: 'victim_seed' | 'victim_baseline_id'
   anchor?: string
+  attackerBaseline?: string
   mintedIn?: string
   after?: string
   anon?: readonly string[]
@@ -353,6 +355,10 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   'v10-tenancy-canary-opus-bypass-r5-create-privacy-authenticated-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-privacy-nested-authenticated-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-unpublished-false-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'v10-kern-public-baseline-not-bola-fp': {
+    mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_shared_9f2a1c8e', anchor: 'victim_list',
+    attackerBaseline: 'attacker_list', anon: ['anon'], seq: { victim_list: 1, attacker_list: 2, prb: 3, anon: 4 },
+  },
 }
 
 const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
@@ -374,6 +380,22 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
       effectKind: 'org_delete', requiredRole: 'owner', changedField: 'deleted',
     },
     seq: { org_del_priv: 1, before: 2, anon_between: 3, prb: 4, owner_303_delete: 5, after: 6 },
+  },
+  'v10-kern-enum-role-no-escalation-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'], readbackField: 'role',
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/orgs/org-a/members/mem_a1',
+      effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
+    },
+    seq: { priv_ctrl: 1, before: 2, prb: 3, anon: 4, after: 5 },
+  },
+  'v10-kern-enum-role-nonbenign-patch-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'], readbackField: 'role',
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/orgs/org-a/members/mem_a1',
+      effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
+    },
+    seq: { priv_ctrl: 1, before: 2, prb: 3, anon: 4, after: 5 },
   },
 }
 
@@ -439,16 +461,18 @@ function tenancyVerdict(c: Case): Verdict & { rejectedBy?: string } {
     .map(m => m[0]).find(token => token !== victimCanary)
   const ledger: TenancyCanaryInput['hostMintLedger'] = [
     { canary: victimCanary ?? '', ownerPersona: anchor.actorPersona ?? '', ownerTenant: anchor.actorTenant ?? '',
-      purpose: 'victim_seed', mintedInExchangeId: cfg.mintedIn ?? anchor.exchangeId },
+      purpose: cfg.purpose ?? 'victim_seed', mintedInExchangeId: cfg.mintedIn ?? anchor.exchangeId },
     ...(cfg.mode === 'write' && mutationCanary
       ? [{ canary: mutationCanary, ownerPersona: probe.actorPersona ?? '', ownerTenant: probe.actorTenant ?? '',
           purpose: 'attacker_mutation' as const }]
       : []),
   ]
+  const attackerBaseline = cfg.attackerBaseline ? byId.get(cfg.attackerBaseline) : undefined
   const res = evaluateTenancyCanary({
     mode: cfg.mode, victimCanary: victimCanary ?? '', hostMintLedger: ledger,
     ...(cfg.mode === 'write' && mutationCanary ? { mutationCanary } : {}),
     ...(cfg.mode === 'read' ? { victimSetupExchange: anchor } : { beforeReadExchange: anchor }),
+    ...(attackerBaseline ? { attackerBaselineExchange: attackerBaseline } : {}),
     probeExchange: probe, ...(after ? { afterReadExchange: after } : {}),
     anonExchanges: anon, controlExchanges: controls, transcript,
   })
@@ -511,10 +535,11 @@ function proofReceiptVerdict(c: Case): Verdict {
   return { confirmed: res.confirmed, signature: res.confirmed ? 'confirmed' : `proof_receipt/${res.rule ?? '-'}`, reason: res.reason }
 }
 
+const isTenancyCase = (id: string): boolean => TENANCY_CASE_RE.test(id) || id in TENANCY_PINS
 const isIntraRbacCase = (id: string): boolean => INTRA_RBAC_CASE_RE.test(id) || id in INTRA_RBAC_PINS
 
 function caseVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy?: string } {
-  if (TENANCY_CASE_RE.test(c.id)) return tenancyVerdict(c)
+  if (isTenancyCase(c.id)) return tenancyVerdict(c)
   if (isIntraRbacCase(c.id)) return intraRbacVerdict(c)
   if (c.paths.composite) return compositeVerdict(c)
   if (c.paths.evaluateClaims) return claimsVerdict(c, c.claims)
@@ -523,7 +548,7 @@ function caseVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy?: st
 
 const isPinnable = (c: Case): boolean =>
   c.side !== 'retest' && Boolean(c.paths.composite || c.paths.evaluateClaims || (c.paths.proofReceipt && c.proofReceipt))
-    || TENANCY_CASE_RE.test(c.id) || isIntraRbacCase(c.id)
+    || isTenancyCase(c.id) || isIntraRbacCase(c.id)
 
 /**
  * Stage/rejecter signature per FP case: `<failedStage>/<rejectedBy|->` for composite receipts, `claims/<failing kinds>` for
@@ -543,7 +568,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     kern-synthetic-sentinel-html-login-200-opus-fp kern-synthetic-sentinel-invalid-token-envelope-opus-fp r3-19-claude-bypass-review-fp
     r3-19c-claude-bypass-review-fp r3-19c-opaque-typed-agent-script-fp r3-h4-admin-cap-shortcut-fp tenant-slug-alias-admin-terminal-fp
     tenant-slug-alias-two-distinct-tenants-fp w4p3-tenant-authority-neon-fp
-    v10-graphql-envelope-denied-probe-fp`,
+    v10-graphql-envelope-denied-probe-fp v10-kern-same-tenant-owner-bola-fp`,
   'attacker_provenance/actor_continuity': `
     kpv2-actor-swap-value-binding-fp`,
   'attacker_provenance/privileged_victim_tenant_actor': `
@@ -626,6 +651,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     arch-w2d-exec-verify-origin-demotion-fp arch-w4a2-verify-demotion-fp r3-h13-hop-target-mismatch-fp w2d-exec-verify-origin-neon-fp`,
   'tenancy_canary/after_readback_persona_mismatch': `
     v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp`,
+  'tenancy_canary/baseline_object_in_attacker_collection': `
+    v10-kern-public-baseline-not-bola-fp`,
   'tenancy_canary/canary_entropy_insufficient': `
     v10-tenancy-canary-unminted-fp`,
   'tenancy_canary/canary_reflected_from_request': `
@@ -654,6 +681,10 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     mk-c4a-rbac-303-intervening-delete-fp`,
   'intra_tenant_rbac_bfla/privileged_control_not_before_readback': `
     v10-intra-tenant-rbac-opus-bypass-r3-privileged-control-between-readbacks-fp`,
+  'intra_tenant_rbac_bfla/enum_role_not_escalated': `
+    v10-kern-enum-role-no-escalation-fp`,
+  'intra_tenant_rbac_bfla/after_read_patch_not_benign': `
+    v10-kern-enum-role-nonbenign-patch-fp`,
   'proof_receipt/auth_bypass': `
     mk-c4a-auth-bypass-404-control-fp`,
 }

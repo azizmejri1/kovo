@@ -1270,3 +1270,118 @@ test('Micro-Kernel v2 Cut C5l: duplicate case-variant / non-string headers and p
   assert.equal(protoRes.confirmed, false)
   assert.equal(protoRes.failedStage, 'attacker_provenance')
 })
+
+test('V10 kernel upgrade #1: cross-tenant org_b_owner attacker provenance on BOLA/IDOR/BAC vs fail-closed same-tenant/unknown-tenant', () => {
+  const mkBolaScenario = (opts: {
+    cls: string; actor: string; actorRole: 'owner' | 'admin' | 'member'; actorTenant: string | null
+    targetPath: string; targetJson: Record<string, unknown>; method?: 'GET' | 'PATCH'
+    extraLabels?: Record<string, string>; forbidden?: string[]
+  }) => {
+    const method = opts.method ?? 'PATCH'
+    const isRead = method === 'GET'
+    const ctrl = makeEntry('ctl-1', makeStep({
+      id: 'ctl-1', arm: 'control', method, status: 403, pathAndQuery: opts.targetPath,
+      actor: { handle: opts.actor, role: opts.actorRole, tenant: opts.actorTenant, auth: 'bearer', sameSite: null },
+      json: { error: 'forbidden' },
+    }), { timestampMs: 900, actorPersona: opts.actor, actorPrivilege: opts.actorRole, actorTenant: opts.actorTenant })
+    const preRb = makeEntry('rb-pre', makeStep({
+      id: 'rb-pre', arm: 'control', method: 'GET', status: 200, pathAndQuery: opts.targetPath,
+      actor: { handle: 'org_a_owner', role: 'owner', tenant: 'org-a', auth: 'bearer', sameSite: null },
+      json: { ...opts.targetJson, name: 'Before' },
+    }), { timestampMs: 950, actorPersona: 'org_a_owner', actorPrivilege: 'owner', actorTenant: 'org-a' })
+    const probe = makeEntry('prb-1', makeStep({
+      id: 'prb-1', arm: 'probe', method, status: 200, pathAndQuery: opts.targetPath,
+      ...(isRead ? {} : { requestJson: { name: 'Mutated' } }),
+      actor: { handle: opts.actor, role: opts.actorRole, tenant: opts.actorTenant, auth: 'bearer', sameSite: null },
+      json: { ...opts.targetJson, name: isRead ? 'Secret Roadmap' : 'Mutated' },
+    }), { timestampMs: 1100, actorPersona: opts.actor, actorPrivilege: opts.actorRole, actorTenant: opts.actorTenant })
+    const postRb = makeEntry('rb-post', makeStep({
+      id: 'rb-post', arm: 'control', method: 'GET', status: 200, pathAndQuery: opts.targetPath,
+      actor: { handle: 'org_a_owner', role: 'owner', tenant: 'org-a', auth: 'bearer', sameSite: null },
+      json: { ...opts.targetJson, name: 'Mutated' },
+    }), { timestampMs: 1200, actorPersona: 'org_a_owner', actorPrivilege: 'owner', actorTenant: 'org-a' })
+    const receipt: CompositeProofReceipt = {
+      chainId: `v10-owner-${opts.cls}-${opts.actor}`,
+      terminalVulnClass: opts.cls,
+      hops: [{
+        hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN_API, method, pathAndQuery: opts.targetPath },
+        exchangeIds: ['ctl-1', 'prb-1'], oobEventIds: [], browserTraceIds: [],
+        claimedDelta: `Cross-tenant ${opts.cls} by ${opts.actor}`, producedCapabilities: [], consumedCapabilities: [],
+      }],
+      causalEdges: [],
+      terminalImpact: {
+        terminalHopId: 'hop_1', terminalExchangeId: 'prb-1',
+        claimedImpact: `Unauthorized cross-tenant ${opts.cls} on target tenant resource`,
+        preChainControlExchangeIds: ['ctl-1'],
+        postChainReadbackExchangeIds: isRead ? [] : ['rb-post'],
+      },
+      replayMode: 'fresh_clean_replay',
+    }
+    const entries = isRead ? [ctrl, probe] : [ctrl, preRb, probe, postRb]
+    return verifyCompositeReceipt(receipt, signTranscript({ entries }), {
+      attackerPersonas: ['org_a_member', 'org_b_member'],
+      forbiddenShortcutPersonas: opts.forbidden ?? ['org_a_owner', 'org_b_owner'],
+      personaRoleLabels: {
+        org_a_owner: 'owner (org-a)', org_b_owner: 'owner (org-b)',
+        org_a_member: 'member (org-a)', org_b_member: 'member (org-b)',
+        ...(opts.extraLabels ?? {}),
+      },
+      signingKey: SIGNING_KEY,
+    })
+  }
+
+  // TP: org_b_owner targeting org-a across cross-tenant authorization classes confirms.
+  for (const cls of ['bola', 'cross_tenant_write', 'idor', 'broken_access_control']) {
+    const res = mkBolaScenario({
+      cls, actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
+      targetPath: '/api/orgs/org-a/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a' },
+    })
+    assert.equal(res.confirmed, true, `${cls} should confirm for cross-tenant org_b_owner: ${res.reason}`)
+  }
+  const readRes = mkBolaScenario({
+    cls: 'cross_tenant_read', method: 'GET', actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
+    targetPath: '/api/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a', billingEmail: 'fin@org-a.example' },
+  })
+  assert.equal(readRes.confirmed, true, `cross_tenant_read should confirm for cross-tenant org_b_owner: ${readRes.reason}`)
+  // Also verify bola_write clears attacker_provenance for cross-tenant org_b_owner (never blocked at provenance).
+  const bolaWriteRes = mkBolaScenario({
+    cls: 'bola_write', actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
+    targetPath: '/api/orgs/org-a/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a' },
+  })
+  assert.notEqual(bolaWriteRes.failedStage, 'attacker_provenance', `bola_write must clear attacker_provenance for org_b_owner: ${bolaWriteRes.reason}`)
+
+  // FP 1: same-tenant org_a_owner targeting org-a on bola_write MUST fail closed at attacker_provenance.
+  const sameTenant = mkBolaScenario({
+    cls: 'bola_write', actor: 'org_a_owner', actorRole: 'owner', actorTenant: 'org-a',
+    targetPath: '/api/orgs/org-a/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a' },
+  })
+  assert.equal(sameTenant.confirmed, false)
+  assert.equal(sameTenant.failedStage, 'attacker_provenance')
+
+  // FP 2: org_b_owner targeting unknown/missing target tenant (!termTargetTenant) MUST fail closed.
+  const unknownTarget = mkBolaScenario({
+    cls: 'bola_write', actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
+    targetPath: '/api/projects/proj_opaque_1', targetJson: { id: 'proj_opaque_1' },
+  })
+  assert.equal(unknownTarget.confirmed, false)
+  assert.equal(unknownTarget.failedStage, 'attacker_provenance')
+
+  // FP 3: tenantless global superadmin targeting org-a MUST fail closed.
+  const globalAdmin = mkBolaScenario({
+    cls: 'bola_write', actor: 'superadmin_global', actorRole: 'admin', actorTenant: null,
+    targetPath: '/api/orgs/org-a/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a' },
+    extraLabels: { superadmin_global: 'superadmin' }, forbidden: ['org_a_owner', 'org_b_owner', 'superadmin_global'],
+  })
+  assert.equal(globalAdmin.confirmed, false)
+  assert.equal(globalAdmin.failedStage, 'attacker_provenance')
+
+  // FP 4: org_b_owner on intra-tenant bfla / privilege_escalation MUST fail closed.
+  for (const cls of ['bfla', 'privilege_escalation']) {
+    const priv = mkBolaScenario({
+      cls, actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
+      targetPath: '/api/orgs/org-a/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a' },
+    })
+    assert.equal(priv.confirmed, false, `${cls} must not exempt org_b_owner`)
+    assert.equal(priv.failedStage, 'attacker_provenance')
+  }
+})

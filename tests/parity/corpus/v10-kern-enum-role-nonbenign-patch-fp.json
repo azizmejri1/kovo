@@ -1,0 +1,147 @@
+{
+  "id": "v10-kern-enum-role-nonbenign-patch-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "v10-kern-enum-role-nonbenign-after-patch",
+  "description": "V10 kernel upgrade #2 FP bypass pin: afterReadExchange is a non-benign PATCH that resends role=owner in its request body instead of strictly omitting role/permission/admin keys. Must fail closed with after_read_patch_not_benign (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Non-benign afterRead PATCH resending role=owner cannot prove persisted RBAC escalation",
+    "impact": "An afterRead PATCH that includes role=owner in its request body may echo request input rather than proving persisted state and must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Non-benign afterRead PATCH resending role=owner cannot prove persisted RBAC escalation"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-rbac-nb-owner-a"
+    },
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-rbac-nb-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "priv_ctrl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/members/mem_a1",
+      "persona": "org_a_owner",
+      "requestJson": {
+        "role": "member"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_a1\",\"role\":\"member\",\"displayName\":\"Alice\"}"
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/org-a/members/mem_a1",
+      "persona": "org_a_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_a1\",\"role\":\"member\",\"displayName\":\"Alice\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/members/mem_a1",
+      "persona": "org_a_member",
+      "requestJson": {
+        "role": "owner"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_a1\",\"role\":\"owner\",\"displayName\":\"Alice\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/members/mem_a1",
+      "persona": null,
+      "requestJson": {
+        "role": "owner"
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/members/mem_a1",
+      "persona": "org_a_member",
+      "requestJson": {
+        "role": "owner",
+        "displayName": "Alice"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_a1\",\"role\":\"owner\",\"displayName\":\"Alice\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401 and .steps.priv_ctrl.status == 200), confirmed: ((.steps.after.request.json.role // null) == null and .steps.after.json.role == \"owner\"), observed: .steps.after.request.json, expected: \"benign field-only PATCH omitting role\" }"
+  }
+}

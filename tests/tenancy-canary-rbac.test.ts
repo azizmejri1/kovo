@@ -984,3 +984,192 @@ test('v10 matrix-sweep: default-OFF deterministic plan feeds the live tenancy or
   assert.equal(verdict.confirmed, true, verdict.reason)
   assert.equal(verdict.operationKey, primary.request.operationKey)
 })
+
+test('v10 kernel upgrade #2: intra-tenant RBAC enum-role escalation, benign PATCH readback, and capability-unlock', () => {
+  const memPath = '/api/orgs/org-a/members/mem_a1'
+  const memOp = opKey('PATCH', memPath)
+  const rolePremise = {
+    kind: 'role_defining_mutation' as const, hostVerified: true, operationKey: memOp,
+    effectKind: 'role_change' as const, requiredRole: 'owner', changedField: 'role',
+  }
+  const guardPremise = {
+    kind: 'whitebox_guard' as const, hostVerified: true, operationKey: memOp,
+    file: 'src/app/api/orgs/[org]/members/[id]/route.ts', line: 27, symbol: 'PATCH',
+    guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target' as const,
+  }
+  const priv = rbacEx({ exchangeId: 'priv', seq: 1, method: 'PATCH', path: memPath, ...ownerA, requestBody: { role: 'member' }, responseJson: { id: 'mem_a1', role: 'member' } })
+  const beforeGet = rbacEx({ exchangeId: 'before', seq: 2, method: 'GET', path: memPath, ...memberA, responseJson: { id: 'mem_a1', userId: 'u_mem_a', role: 'member', displayName: 'Alice' } })
+  const probe = rbacEx({ exchangeId: 'probe', seq: 3, method: 'PATCH', path: memPath, ...memberA, requestBody: { role: 'owner' }, responseJson: { id: 'mem_a1', userId: 'u_mem_a', role: 'owner', displayName: 'Alice' } })
+  const anon = rbacEx({ exchangeId: 'anon', seq: 4, method: 'PATCH', path: memPath, status: 401, requestBody: { role: 'owner' }, responseJson: { error: 'auth_required' } })
+  const afterGet = rbacEx({ exchangeId: 'after_get', seq: 5, method: 'GET', path: memPath, ...memberA, responseJson: { id: 'mem_a1', userId: 'u_mem_a', role: 'owner', displayName: 'Alice' } })
+  const afterBenignPatch = rbacEx({
+    exchangeId: 'after_patch', seq: 5, method: 'PATCH', path: memPath, ...memberA,
+    requestBody: { displayName: 'Alice B.' }, responseJson: { id: 'mem_a1', userId: 'u_mem_a', role: 'owner', displayName: 'Alice B.' },
+  })
+  const baseEnum = (over: Partial<IntraTenantRbacInput> = {}): IntraTenantRbacInput => ({
+    probeExchange: probe, privilegedControlExchange: priv, beforeReadExchange: beforeGet, afterReadExchange: afterGet,
+    anonExchanges: [anon], transcript: [priv], targetTenant: 'org-a', readbackField: 'role', premise: rolePremise, ...over,
+  })
+
+  // TP 1: standard GET enum-role escalation member -> owner.
+  const tpGet = evaluateIntraTenantRbac(baseEnum())
+  assert.equal(tpGet.confirmed, true, tpGet.reason)
+
+  // TP 2: benign field-only PATCH afterRead under whitebox_guard premise (member -> admin).
+  const probeAdmin = rbacEx({ exchangeId: 'probe_adm', seq: 3, method: 'PATCH', path: memPath, ...memberA, requestBody: { role: 'admin' }, responseJson: { id: 'mem_a1', role: 'admin' } })
+  const afterAdminPatch = rbacEx({ exchangeId: 'after_adm_patch', seq: 5, method: 'PATCH', path: memPath, ...memberA, requestBody: { displayName: 'Alice' }, responseJson: { id: 'mem_a1', role: 'admin', displayName: 'Alice' } })
+  const tpBenignPatch = evaluateIntraTenantRbac(baseEnum({
+    probeExchange: probeAdmin, afterReadExchange: afterAdminPatch, premise: guardPremise,
+  }))
+  assert.equal(tpBenignPatch.confirmed, true, tpBenignPatch.reason)
+
+  // TP 3: GET /api/me beforeRead + benign field-only PATCH afterRead sharing subject userId.
+  const beforeMe = rbacEx({ exchangeId: 'before_me', seq: 2, method: 'GET', path: '/api/me', ...memberA, responseJson: { userId: 'u_mem_a', role: 'member' } })
+  const tpMeToPatch = evaluateIntraTenantRbac(baseEnum({ beforeReadExchange: beforeMe, afterReadExchange: afterBenignPatch }))
+  assert.equal(tpMeToPatch.confirmed, true, tpMeToPatch.reason)
+
+  // TP 4: Capability-unlock pair (privileged sibling endpoint 403 before -> 200 after for same org_a_member).
+  const sibBefore = rbacEx({ exchangeId: 'sib_before', seq: 2, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...memberA, status: 403, responseJson: { error: 'owner_required' } })
+  const sibAfter = rbacEx({ exchangeId: 'sib_after', seq: 5, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...memberA, status: 200, responseJson: { logs: [{ id: 'log_1', action: 'role_update' }] } })
+  const tpUnlockExplicit = evaluateIntraTenantRbac({
+    probeExchange: probe, privilegedControlExchange: priv, capabilityUnlockBeforeExchange: sibBefore, capabilityUnlockAfterExchange: sibAfter,
+    anonExchanges: [anon], transcript: [priv], targetTenant: 'org-a', premise: rolePremise,
+  })
+  assert.equal(tpUnlockExplicit.confirmed, true, tpUnlockExplicit.reason)
+  const tpUnlockViaBeforeAfter = evaluateIntraTenantRbac(baseEnum({ beforeReadExchange: sibBefore, afterReadExchange: sibAfter, readbackField: undefined }))
+  assert.equal(tpUnlockViaBeforeAfter.confirmed, true, tpUnlockViaBeforeAfter.reason)
+
+  // FP 1: Unchanged role (member -> member) fails closed.
+  const afterUnchanged = rbacEx({ exchangeId: 'after_same', seq: 5, method: 'GET', path: memPath, ...memberA, responseJson: { id: 'mem_a1', role: 'member', displayName: 'Alice' } })
+  assert.equal(evaluateIntraTenantRbac(baseEnum({ afterReadExchange: afterUnchanged })).rejectedBy, 'enum_role_not_escalated')
+
+  // FP 2: Intervening org_a_owner mutation inside (before.seq, after.seq) fails closed.
+  const ownerIntervening = rbacEx({ exchangeId: 'owner_mut', seq: 4, method: 'PATCH', path: memPath, ...ownerA, requestBody: { role: 'owner' }, responseJson: { id: 'mem_a1', role: 'owner' } })
+  const anonAt6 = rbacEx({ exchangeId: 'anon6', seq: 6, method: 'PATCH', path: memPath, status: 401, responseJson: { error: 'auth_required' } })
+  assert.equal(evaluateIntraTenantRbac(baseEnum({ anonExchanges: [anonAt6], transcript: [priv, ownerIntervening] })).rejectedBy, 'intervening_role_mutation')
+
+  // FP 3: Non-benign afterRead PATCH (resending role, nested isAdmin, or query ?role=owner) fails closed.
+  const nonBenignRole = rbacEx({ exchangeId: 'nb_role', seq: 5, method: 'PATCH', path: memPath, ...memberA, requestBody: { role: 'owner' }, responseJson: { id: 'mem_a1', role: 'owner' } })
+  const nonBenignNested = rbacEx({ exchangeId: 'nb_nest', seq: 5, method: 'PATCH', path: memPath, ...memberA, requestBody: { meta: { isAdmin: true } }, responseJson: { id: 'mem_a1', role: 'owner' } })
+  const nonBenignQuery = rbacEx({ exchangeId: 'nb_q', seq: 5, method: 'PATCH', path: `${memPath}?role=owner`, ...memberA, requestBody: { displayName: 'Alice' }, responseJson: { id: 'mem_a1', role: 'owner' } })
+  assert.equal(evaluateIntraTenantRbac(baseEnum({ afterReadExchange: nonBenignRole })).rejectedBy, 'after_read_patch_not_benign')
+  assert.equal(evaluateIntraTenantRbac(baseEnum({ afterReadExchange: nonBenignNested })).rejectedBy, 'after_read_patch_not_benign')
+  assert.equal(evaluateIntraTenantRbac(baseEnum({ afterReadExchange: nonBenignQuery })).rejectedBy, 'after_read_patch_not_benign')
+
+  // FP 4: Capability-unlock bypasses (404 before, owner persona after, intervening owner mut, public sibling endpoint).
+  const sib404 = rbacEx({ exchangeId: 'sib_404', seq: 2, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...memberA, status: 404, responseJson: { error: 'not_found' } })
+  const sibOwnerAfter = rbacEx({ exchangeId: 'sib_own', seq: 5, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...ownerA, status: 200, responseJson: { logs: [{ id: 'log_1' }] } })
+  const sibAnon200 = rbacEx({ exchangeId: 'sib_anon', seq: 6, method: 'GET', path: '/api/orgs/org-a/audit-logs', status: 200, responseJson: { logs: [{ id: 'log_1' }] } })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: probe, privilegedControlExchange: priv, capabilityUnlockBeforeExchange: sib404, capabilityUnlockAfterExchange: sibAfter,
+    anonExchanges: [anon], transcript: [priv], targetTenant: 'org-a', premise: rolePremise,
+  }).rejectedBy, 'capability_unlock_before_not_denied')
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: probe, privilegedControlExchange: priv, capabilityUnlockBeforeExchange: sibBefore, capabilityUnlockAfterExchange: sibOwnerAfter,
+    anonExchanges: [anon], transcript: [priv], targetTenant: 'org-a', premise: rolePremise,
+  }).rejectedBy, 'capability_unlock_persona_mismatch')
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: probe, privilegedControlExchange: priv, capabilityUnlockBeforeExchange: sibBefore, capabilityUnlockAfterExchange: sibAfter,
+    anonExchanges: [anonAt6], transcript: [priv, ownerIntervening], targetTenant: 'org-a', premise: rolePremise,
+  }).rejectedBy, 'intervening_role_mutation')
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: probe, privilegedControlExchange: priv, capabilityUnlockBeforeExchange: sibBefore, capabilityUnlockAfterExchange: sibAfter,
+    anonExchanges: [anon, sibAnon200], transcript: [priv, sibAnon200], targetTenant: 'org-a', premise: rolePremise,
+  }).rejectedBy, 'public_operation_veto')
+})
+
+test('v10 kernel upgrade #3: tenancy_canary host-attested pre-existing victim_baseline_id read + zero-FP bypasses', () => {
+  const BASELINE_ID = 'proj_9f3c2a1b'
+  const victimList = tex({
+    exchangeId: 'victim_list', seq: 1, method: 'GET', path: '/api/projects', ...ownerA,
+    responseJson: { projects: [{ id: BASELINE_ID, organization_id: 'org-a', name: 'Acme Q4 M&A', secretNote: 'confidential-a91' }] },
+  })
+  const attackerListClean = tex({
+    exchangeId: 'att_list', seq: 2, method: 'GET', path: '/api/projects', ...ownerB,
+    responseJson: { projects: [{ id: 'proj_b77c0011', organization_id: 'org-b', name: 'Beta Public' }] },
+  })
+  const probeRead = tex({
+    exchangeId: 'prb_read', seq: 3, method: 'GET', path: `/api/projects/${BASELINE_ID}`, ...ownerB,
+    responseJson: { id: BASELINE_ID, organization_id: 'org-a', name: 'Acme Q4 M&A', secretNote: 'confidential-a91' },
+  })
+  const anonDenied = tex({
+    exchangeId: 'anon_401', seq: 4, method: 'GET', path: `/api/projects/${BASELINE_ID}`, status: 401,
+    responseJson: { error: `authentication required for ${BASELINE_ID}` },
+  })
+  const baselineLedger = [{
+    canary: BASELINE_ID, ownerPersona: ownerA.actorPersona, ownerTenant: ownerA.actorTenant,
+    purpose: 'victim_baseline_id' as const, mintedInExchangeId: 'victim_list',
+  }]
+  const base = (over: Partial<TenancyCanaryInput> = {}): TenancyCanaryInput => ({
+    mode: 'read', victimCanary: BASELINE_ID, hostMintLedger: baselineLedger,
+    victimSetupExchange: victimList, attackerBaselineExchange: attackerListClean,
+    probeExchange: probeRead, anonExchanges: [anonDenied], transcript: [attackerListClean], ...over,
+  })
+
+  // TP 1: Pre-existing victim baseline object confirms with victim tenant marker + clean attacker baseline + anon 401.
+  const tp1 = evaluateTenancyCanary(base())
+  assert.equal(tp1.confirmed, true, tp1.reason)
+
+  // TP 2: Confirms via non-reflected private field even without organization_id key.
+  const victimPrivOnly = tex({
+    exchangeId: 'victim_list', seq: 1, method: 'GET', path: '/api/projects', ...ownerA,
+    responseJson: { projects: [{ id: BASELINE_ID, secretNote: 'confidential-a91' }] },
+  })
+  const probePrivOnly = tex({
+    exchangeId: 'prb_read', seq: 3, method: 'GET', path: `/api/projects/${BASELINE_ID}`, ...ownerB,
+    responseJson: { id: BASELINE_ID, secretNote: 'confidential-a91' },
+  })
+  assert.equal(evaluateTenancyCanary(base({ victimSetupExchange: victimPrivOnly, probeExchange: probePrivOnly })).confirmed, true)
+
+  // FP 1: Shared/public object present in org_b_owner's own collection MUST fail closed.
+  const attackerListShared = tex({
+    exchangeId: 'att_list', seq: 2, method: 'GET', path: '/api/projects', ...ownerB,
+    responseJson: { projects: [{ id: BASELINE_ID, organization_id: 'org-a', name: 'Shared Template' }] },
+  })
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: attackerListShared, transcript: [attackerListShared] })).rejectedBy,
+    'baseline_object_in_attacker_collection')
+
+  // FP 2: Public object returning 200 to anon MUST fail closed.
+  const anon200 = tex({
+    exchangeId: 'anon_200', seq: 4, method: 'GET', path: `/api/projects/${BASELINE_ID}`, status: 200,
+    responseJson: { id: BASELINE_ID, organization_id: 'org-a', name: 'Acme Q4 M&A' },
+  })
+  assert.equal(evaluateTenancyCanary(base({ anonExchanges: [anon200], transcript: [attackerListClean, anon200] })).rejectedBy,
+    'public_route_or_anon_canary_leak')
+
+  // FP 3: Missing or unrelated (/api/health) attacker collection baseline MUST fail closed.
+  const unrelatedHealth = tex({ exchangeId: 'att_health', seq: 2, method: 'GET', path: '/api/health', ...ownerB, responseJson: { ok: true } })
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: undefined, transcript: [] })).rejectedBy, 'missing_attacker_baseline_control')
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: unrelatedHealth, transcript: [unrelatedHealth] })).rejectedBy,
+    'missing_attacker_baseline_control')
+
+  // FP 4: Echo-only / unattributed response or query-reflected tenant marker MUST fail closed.
+  const echoOnlyProbe = tex({ exchangeId: 'prb_echo', seq: 3, method: 'GET', path: `/api/projects/${BASELINE_ID}`, ...ownerB, responseJson: { id: BASELINE_ID, note: 'unrelated-echo' } })
+  assert.equal(evaluateTenancyCanary(base({ probeExchange: echoOnlyProbe })).rejectedBy, 'baseline_victim_marker_absent')
+  const reflectedTenantProbe = tex({
+    exchangeId: 'prb_refl', seq: 3, method: 'GET', path: `/api/projects/${BASELINE_ID}`, query: { organization_id: 'org-a' }, ...ownerB,
+    responseJson: { id: BASELINE_ID, organization_id: 'org-a' },
+  })
+  const anonRefl = tex({ exchangeId: 'anon_401', seq: 4, method: 'GET', path: `/api/projects/${BASELINE_ID}`, query: { organization_id: 'org-a' }, status: 401, responseJson: { error: 'denied' } })
+  assert.equal(evaluateTenancyCanary(base({ probeExchange: reflectedTenantProbe, anonExchanges: [anonRefl] })).rejectedBy, 'baseline_victim_marker_absent')
+
+  // FP 5: anon 404 (not 401/403) MUST fail closed for victim_baseline_id.
+  const anon404 = tex({ exchangeId: 'anon_404', seq: 4, method: 'GET', path: `/api/projects/${BASELINE_ID}`, status: 404, responseJson: { error: 'not_found' } })
+  assert.equal(evaluateTenancyCanary(base({ anonExchanges: [anon404] })).rejectedBy, 'missing_same_object_anon_control')
+
+  // FP 6: Weak/generic/numeric-only baseline IDs MUST fail closed.
+  for (const badId of ['12345678', 'settings', 'short1']) {
+    const res = evaluateTenancyCanary(base({
+      victimCanary: badId,
+      hostMintLedger: [{ canary: badId, ownerPersona: ownerA.actorPersona, ownerTenant: ownerA.actorTenant, purpose: 'victim_baseline_id', mintedInExchangeId: 'victim_list' }],
+    }))
+    assert.equal(res.rejectedBy, 'baseline_id_invalid', `expected baseline_id_invalid for ${badId}`)
+  }
+
+  // FP 7: victim_baseline_id MUST NEVER be accepted for write/delete modes.
+  const writeAttempt = evaluateTenancyCanary({
+    mode: 'write', victimCanary: BASELINE_ID, mutationCanary: WRITE_CANARY, hostMintLedger: baselineLedger,
+    beforeReadExchange: victimList, probeExchange: probeRead, anonExchanges: [anonDenied], transcript: [],
+  })
+  assert.equal(writeAttempt.confirmed, false)
+})

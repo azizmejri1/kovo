@@ -182,6 +182,9 @@ const AUTH_LOGIC_CLS_RES: readonly RegExp[] = Object.freeze([
 const matchesAny = (res: readonly RegExp[], s: string): boolean => res.some(r => r.test(s))
 const ABL_DENIED: ReadonlySet<number> = new Set([401, 403, 404, 409, 412, 422]), SHA256_RE = /^[0-9a-f]{64}$/
 const PRIV_ESC_RE = /^(?:privilege_escalation|bfla|authz_escalation)$/i, ANON_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i
+const CROSS_OWNER_EXCL_RE = /(?:^|_)(?:bfla|privilege_escalation|authz_escalation|stale|temporal_revocation|dual_tenant_abac)(?:_|$)/i
+const GLOBAL_PRIV_RE = /(?:^|[^a-z])(?:super[\s_-]?admin|root|superuser|(?:platform|system|global|site)[\s_-]?admin)(?:$|[^a-z])/i
+const NON_TENANT_RE = /^(?:anon(?:ymous)?|public|unauth(?:enticated)?|unknown|unresolved|none|null|global|system|all)$/i
 const PROTO_KEY_RE = /^(?:__proto__|constructor|prototype)$/i
 const TOK_KEY_RE = /^(?:token|access_?token|share_?token|invite_?token|auth_?token|ticket|grant|invite|code|key|api_?key|secret|sig|signature)$/i
 const SETTLE_TAIL = ", or settle with record_coverage(status='ruled_out', proofGapReason='invariant_enforced_hardened') if blocked"
@@ -766,10 +769,14 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
   const inferredFam = c.famRes.ok && c.famRes.inferred ? c.famRes.family : null
   const allowDualCrossTenant = c.ti.oracleFamily === 'dual_tenant_abac' || c.cls === 'dual_tenant_abac' || inferredFam === 'dual_tenant_abac'
     || (c.isCross && !/(?:^|_)(?:bola|idor)(?:_|$)/i.test(c.cls))
+  const isCrossAuthzCls = (c.isCross || c.cls === 'broken_access_control') && !c.isPrivEsc && !CROSS_OWNER_EXCL_RE.test(c.cls)
+    && c.ti.oracleFamily !== 'dual_tenant_abac' && inferredFam !== 'dual_tenant_abac'
   const structMemb = new Map<string, Array<{ role: string; tenant: string }>>()
+  const hostActorTenants = new Map<string, Set<string>>()
   for (const e of c.exMap.values()) if (isNamedActor(actorOf(e))) {
     const er = lc(e.actorPrivilege ?? e.step.actor.role), et = canonicalTenantOf(lc(e.actorTenant ?? e.step.actor.tenant), tenantAliases)
     const k = canonKey(actorOf(e))
+    if (k && et) { const ts = hostActorTenants.get(k) ?? new Set<string>(); ts.add(et); hostActorTenants.set(k, ts) }
     if (k && er && et) {
       const list = structMemb.get(k) ?? []
       if (!list.some(x => x.role === er && x.tenant === et)) list.push({ role: er, tenant: et })
@@ -833,21 +840,40 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
   }
   const allowDualFor = (a: StrOpt): boolean => allowDualCrossTenant || dualThirdTenantGap(a) || hostDualBleed(a)
   const dualAbacExempt = (a: StrOpt): boolean => Boolean(a && inSet(dualAbacSet, a) && allowDualFor(a))
-  const isBlockedByList = (a: StrOpt): boolean =>
-    Boolean(a !== null && ((inSet(forbiddenSet, a) && !dualAbacExempt(a)) || (allowedSet && !inSet(allowedSet, a) && !dualAbacExempt(a))))
-  const isForbiddenStatic = (a: StrOpt, r: StrOpt = null, rl?: StrOpt) => isBlockedByList(a) || authIn(a, r, rl, termTargetTenant)
+  const crossOwnerOk = (a: StrOpt, r: StrOpt = null, rl?: StrOpt, t: StrOpt = termTargetTenant): boolean => {
+    if (!isCrossAuthzCls || !a || !t) return false
+    const k = canonKey(a), tg = canonicalTenantOf(lc(t), tenantAliases)
+    if (!k || !tg || NON_TENANT_RE.test(tg) || inSet(dualAbacSet, a)) return false
+    const pr = profOf(a, r, rl), ef = labelFor(a, rl), hs = handlesOf(a)
+    if (pr.isMixedDual || [a, r, ef, ...hs].some(s => Boolean(s && GLOBAL_PRIV_RE.test(s))) || hs.some(h => inSet(dualAbacSet, h))) return false
+    const ht = hostActorTenants.get(k); if (!ht || ht.size !== 1) return false
+    const at = [...ht][0]!; if (!at || NON_TENANT_RE.test(at) || at === tg) return false
+    const rs = new Set([...(structMemb.get(k) ?? []).map(x => x.role), ...(r ? [lc(r)] : [])])
+    if (!rs.has('owner') && !rs.has('admin') && !pr.adminTenants.has(at)) return false
+    const ak = new Set([at, ...[...pr.allTenants, ...collectElevatedTenants(ef)].map(x => canonicalTenantOf(lc(x), tenantAliases))])
+    return ak.size === 1 && ak.has(at) && !ak.has(tg)
+  }
+  const isBlockedByList = (a: StrOpt, r: StrOpt = null, rl?: StrOpt, t: StrOpt = termTargetTenant): boolean => {
+    const ex = dualAbacExempt(a) || crossOwnerOk(a, r, rl, t)
+    return Boolean(a !== null && ((inSet(forbiddenSet, a) && !ex) || (allowedSet && !inSet(allowedSet, a) && !ex)))
+  }
+  const isForbiddenStatic = (a: StrOpt, r: StrOpt = null, rl?: StrOpt) =>
+    isBlockedByList(a, r, rl) || (!crossOwnerOk(a, r, rl) && authIn(a, r, rl, termTargetTenant))
   const privForb = (ex: Ex, prof: ReturnType<typeof profOf>, isTermHop: boolean, isDual: boolean, allowPrime: boolean) =>
     evaluateExchangeTenantPrivilege(ex, prof, c.capIdx,
       { isTermHop, isDualTenantAbac: isDual, allowDualAbacPrimeHop: allowPrime, mintedEntityIds: c.mintedIds, tenantAliases }).forbidden
   const isForbiddenOnEntry = (a: StrOpt, r: StrOpt, rl: StrMaybe, e: Ex, isTermHop: boolean): boolean => {
-    if (isBlockedByList(a)) return true
+    const tg = isTermHop ? (e === c.termEx ? termTargetTenant : resolveHostTargetTenant([[e]], markersOf)) : termTargetTenant
+    if (isBlockedByList(a, r, rl, tg)) return true
+    if (crossOwnerOk(a, r, rl, tg)) return false
     const prof = profOf(a, r, rl)
-    if (prof.alwaysForbidden || (isTermHop && authIn(a, r, rl, e === c.termEx ? termTargetTenant : resolveHostTargetTenant([[e]], markersOf)))) return true
+    if (prof.alwaysForbidden || (isTermHop && authIn(a, r, rl, tg))) return true
     if (!prof.isMixedDual) return false
     const allowPrime = Boolean(allowDualFor(a) && c.termEx && !authIn(a, r, rl, termTargetTenant) && !privForb(c.termEx, prof, true, true, false))
     return privForb(e, prof, isTermHop, allowDualFor(a), allowPrime)
   }
-  const isAllowed = (a: StrOpt, r: StrOpt = null, rl?: StrOpt): boolean => allowedSet ? (a !== null && !isBlockedByList(a)) : !isForbiddenStatic(a, r, rl)
+  const isAllowed = (a: StrOpt, r: StrOpt = null, rl?: StrOpt): boolean =>
+    allowedSet ? (a !== null && !isBlockedByList(a, r, rl)) : !isForbiddenStatic(a, r, rl)
   const victimSetupHelpers: VictimSetupActorHelpers = {
     canonKey, sameAccount: c.sameAcct, sameCredIdentity: c.sameCredAl, tenantOf: c.tenantOf, isLoginCap: c.isLogin,
     isAllowedAttacker: a => !allowedSet || inSet(allowedSet, a), isForbiddenShortcut: a => inSet(forbiddenSet, a),
@@ -912,7 +938,9 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
       if (badTraceCaps.has(a)) return { err: provFail(label, e.exchangeId, badTraceMsg(a)) }
       const effCapLabel = rl ?? (em?.role === r ? labelFor(em?.actor ?? null, em?.roleLabel) : null)
       if (hasAuthorityInTenant({ actor: null, role: r, roleLabel: effCapLabel }, termTargetTenant).authorized
-        && (!allowedSet || !(em?.actor && inSet(allowedSet, em.actor) && em.role === r && em.roleLabel === rl))) {
+        && (!allowedSet || !(em?.actor && inSet(allowedSet, em.actor) && em.role === r && em.roleLabel === rl))
+        && !(em?.actor && em.role === r && crossOwnerOk(em.actor, em.role, em.roleLabel,
+          isTermHop ? (e === c.termEx ? termTargetTenant : resolveHostTargetTenant([[e]], markersOf)) : termTargetTenant))) {
         return { err: provFail(label, e.exchangeId, `privileged role "${rl ?? r}" on capability "${a}" is forbidden.`) }
       }
       if (!em && !fromDag) return { err: provFail(label, e.exchangeId, `capability "${a}" has unknown origin.`) }
