@@ -10,6 +10,7 @@
  *      segments against `PersonaObjectLedger`, returning `null` if any intermediate param lacks a real ledger ID.
  */
 import type { GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
+import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
 import type { MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
 import type { PersonaObjectEntry } from './persona-object-ledger.ts'
@@ -17,6 +18,18 @@ import type { GridRoute } from './proxy-grid.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
 
 export const PRIVILEGED_ROLE_OP_RE = /(?:api[-_]?keys?|rotate|roles?|promote|demote|permissions?|billing|invoices?|subscription|admin|owner|sso|saml|oidc|scim|webhooks?|tokens?|secrets?|audit|transfer|memberships?|member|invite|settings?|delete|remove|destroy)/i
+export const POLICY_DOMAIN_MUTATION_RE = /(?:environments?|organizations?|organisations?|teams?|projects?|documents?|surveys?|workspaces?|members?|roles?|billing|settings?|webhooks?|api[-_]?keys?)/i
+
+const PLAUSIBLE_EMAIL_OP_RE = /(?:invite|member|user|collaborator|recipient|signer|account)/i
+const PLAUSIBLE_ROLE_OP_RE = /(?:role|permission|promote|demote|member|invite)/i
+const PLAUSIBLE_WEBHOOK_OP_RE = /webhook/i
+const PLAUSIBLE_KEY_OP_RE = /(?:api[-_]?key|token|secret)/i
+const PLAUSIBLE_TITLE_OP_RE = /(?:survey|document|template|folder|task|note|ticket|item|post|issue|card)/i
+const PLAUSIBLE_LEDGER_FK_ENTITIES: ReadonlyArray<readonly [RegExp, string, string]> = [
+  [/environment/i, 'environment', 'environmentId'], [/organi[sz]ation|\borgs?\b/i, 'organization', 'organizationId'],
+  [/workspace/i, 'workspace', 'workspaceId'], [/project/i, 'project', 'projectId'], [/team/i, 'team', 'teamId'],
+  [/survey/i, 'survey', 'surveyId'], [/document/i, 'document', 'documentId'], [/member/i, 'member', 'memberId'], [/folder/i, 'folder', 'folderId'],
+]
 
 const LEADING_METHOD_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/.*)$/i
 const PARAM_TOKEN_RE = /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[(?:\.\.\.)?[A-Za-z_][A-Za-z0-9_]*\])/
@@ -321,8 +334,9 @@ export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): vo
       })
       trpcReads += 1
     } else if (isMut && intraActor && trpcMuts < MAX_TRPC_MUT && PRIVILEGED_ROLE_OP_RE.test(parsed.procedure)) {
-      const entry = pickVictimEntry(entity, victimEntries, true)
-      const payload: Record<string, unknown> = entry ? { id: entry.resourceId, ...(!PRIMARY_ID_KEYS.has(normKey(entry.fieldName)) ? { [entry.fieldName]: entry.resourceId } : {}) } : {}
+      const payload = buildPlausibleMutationFields(`${parsed.prefix}/${parsed.procedure}`, `POST ${parsed.prefix}/${parsed.procedure}`, victimEntries, {
+        requiredRole: 'owner', leafEntity: entity, includeId: true, includeFallbackId: true,
+      })
       const bodyObj = { json: payload }, wirePath = `${parsed.prefix}/${parsed.procedure}`
       const dec = decodeProtocolRequest({ method: 'POST', path: wirePath, headers: { 'content-type': 'application/json' }, body: bodyObj })
       slots.push({
@@ -337,7 +351,86 @@ export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): vo
   }
 }
 
-/** Synthesize protocol wire path/body for GraphQL or tRPC slots when no `WireExemplar` exists. */
+function leafEntityOfPath(pathTemplate: string): string {
+  const parsedTrpc = parseTrpcRoute(pathTemplate)
+  if (parsedTrpc) return canonicalEntity(parsedTrpc.router || graphqlEntityFromField(parsedTrpc.action))
+  const segs = (stripLeadingMethod(pathTemplate).split('?')[0] ?? '').split('/').filter(Boolean)
+  for (let i = segs.length - 1; i >= 0; i -= 1) {
+    const seg = segs[i]!
+    if (PARAM_TOKEN_RE.test(seg) || GENERIC_SEG_RE.test(seg)) continue
+    if (/^[0-9]+$|^[0-9a-f]{8,}|(?:_|-)org(?:_|-)/i.test(seg)) continue
+    return canonicalEntity(seg)
+  }
+  return ''
+}
+
+function buildPlausibleMutationFields(
+  path: string, hint: string, victimEntries: readonly PersonaObjectEntry[],
+  opts: { readonly requiredRole?: string | null; readonly mutationFields?: readonly string[]; readonly leafEntity?: string; readonly includeId?: boolean; readonly includeFallbackId?: boolean } = {},
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {}
+  const leafEntity = opts.leafEntity ?? leafEntityOfPath(path)
+  if (opts.includeId && victimEntries.length > 0) {
+    const hit = pickVictimEntry(leafEntity, victimEntries, opts.includeFallbackId === true)
+    if (hit) { body.id = hit.resourceId; if (!PRIMARY_ID_KEYS.has(normKey(hit.fieldName))) body[hit.fieldName] = hit.resourceId }
+  }
+  for (const [re, entity, field] of PLAUSIBLE_LEDGER_FK_ENTITIES) {
+    if (!re.test(hint) || field in body) continue
+    const hit = victimEntries.find(e => normKey(e.fieldName) === normKey(field)) ?? pickVictimEntry(entity, victimEntries, false)
+    if (hit) body[field] = hit.resourceId
+  }
+  for (const f of opts.mutationFields ?? []) {
+    if (f in body) continue
+    const hit = victimEntries.find(e => normKey(e.fieldName) === normKey(f)) ?? pickVictimEntry(canonicalEntity(f.replace(/id$/i, '')), victimEntries, false)
+    if (hit) body[f] = hit.resourceId
+  }
+  body.name = 'kovo_qa_probe'
+  let addedSpecific = false
+  if (PLAUSIBLE_TITLE_OP_RE.test(hint)) { body.title = 'kovo_qa_probe'; addedSpecific = true }
+  if (PLAUSIBLE_EMAIL_OP_RE.test(hint)) { body.email = 'kovo-qa-probe@example.test'; addedSpecific = true }
+  if (PLAUSIBLE_ROLE_OP_RE.test(hint)) { body.role = opts.requiredRole || 'member'; addedSpecific = true }
+  if (PLAUSIBLE_WEBHOOK_OP_RE.test(hint)) { body.url = 'https://kovo-qa.example.test/webhook'; addedSpecific = true }
+  if (PLAUSIBLE_KEY_OP_RE.test(hint)) { body.label = 'kovo_qa_key'; addedSpecific = true }
+  if (!addedSpecific) body.title = 'kovo_qa_probe'
+  return body
+}
+
+/** Synthesize minimal schema-plausible JSON fields from route/obligation/entity/ledger hints when no `WireExemplar` exists. */
+export function buildPlausibleMutationBody(slot: MatrixSweepSlot, entries: readonly PersonaObjectEntry[]): Record<string, unknown> {
+  const victimTenant = (slot.victimTenant ?? '').trim().toLowerCase().replace(/_/g, '-')
+  const victimEntries = victimTenant ? entries.filter(e => e.tenant.trim().toLowerCase().replace(/_/g, '-') === victimTenant) : entries
+  const method = slot.request.method.toUpperCase(), isTrpc = slot.request.transport === 'trpc' || isTrpcPath(slot.request.path)
+  const hint = `${slot.request.pathTemplate} ${slot.request.operationKey} ${slot.reason}`
+  const leafEntity = leafEntityOfPath(slot.request.pathTemplate)
+  const leafHit = leafEntity ? pickVictimEntry(leafEntity, victimEntries, false) : undefined
+  const includeId = isTrpc || method === 'PATCH' || method === 'PUT' || Boolean(leafHit && slot.request.path.includes(leafHit.resourceId))
+  return buildPlausibleMutationFields(slot.request.pathTemplate, hint, victimEntries, {
+    requiredRole: slot.requiredRole, ...(slot.request.mutationFields ? { mutationFields: slot.request.mutationFields } : {}),
+    leafEntity, includeId, includeFallbackId: isTrpc,
+  })
+}
+
+function routeHintMatchesSlot(routeHint: string, slot: MatrixSweepSlot): boolean {
+  const trimmed = routeHint.trim(), m = LEADING_METHOD_RE.exec(trimmed)
+  if (m && m[1]!.toUpperCase() !== slot.request.method.toUpperCase()) return false
+  const hintSegs = ((m ? m[2]!.trim() : trimmed).split('?')[0] ?? '').split('/').filter(Boolean)
+  const slotSegs = (slot.request.pathTemplate.split('?')[0] ?? '').trim().split('/').filter(Boolean)
+  return hintSegs.length > 0 && hintSegs.length === slotSegs.length
+    && hintSegs.every((seg, i) => PARAM_TOKEN_RE.test(seg) || PARAM_TOKEN_RE.test(slotSegs[i]!) || seg.toLowerCase() === slotSegs[i]!.toLowerCase())
+}
+
+/** True when an `intra_tenant_role_premise` slot is backed by a white-box policy lead on a domain mutation. */
+export function isPolicyBackedDomainMutationSlot(slot: MatrixSweepSlot, policyLeads: readonly MissingRoleGuardLead[] | undefined): boolean {
+  if (!POLICY_DOMAIN_MUTATION_RE.test(slot.request.operationKey)) return false
+  if (slot.reason.startsWith('white-box policy lead ')) return true
+  if (!policyLeads || policyLeads.length === 0) return false
+  const slotSegs = (slot.request.pathTemplate.split('?')[0] ?? '').split('/').filter(Boolean)
+  return policyLeads.some(lead => lead.routeHint
+    ? routeHintMatchesSlot(lead.routeHint, slot)
+    : canonicalEntity(lead.resource).length >= 3 && slotSegs.some(seg => canonicalEntity(seg) === canonicalEntity(lead.resource)))
+}
+
+/** Synthesize protocol wire path/body for GraphQL, tRPC, or REST mutations when no `WireExemplar` exists. */
 export function buildProtocolSlotWireFallback(slot: MatrixSweepSlot, entries: readonly PersonaObjectEntry[]): { path: string; bodyObj?: unknown } {
   const method = slot.request.method.toUpperCase()
   let path = slot.request.path
@@ -348,12 +441,12 @@ export function buildProtocolSlotWireFallback(slot: MatrixSweepSlot, entries: re
   const victimEntries = victimTenant ? entries.filter(e => e.tenant.trim().toLowerCase().replace(/_/g, '-') === victimTenant) : entries
   const firstId = victimEntries.find(e => PRIMARY_ID_KEYS.has(normKey(e.fieldName)))?.resourceId ?? victimEntries[0]?.resourceId
   if (slot.request.transport === 'trpc' || isTrpcPath(path)) {
-    const payload: Record<string, unknown> = firstId ? { id: firstId } : {}
     if (method === 'GET') {
+      const payload: Record<string, unknown> = firstId ? { id: firstId } : {}
       if (!path.includes('input=')) path = `${path}${path.includes('?') ? '&' : '?'}input=${encodeURIComponent(JSON.stringify({ json: payload }))}`
       return { path }
     }
-    return { path, bodyObj: { json: payload } }
+    return { path, bodyObj: { json: buildPlausibleMutationBody(slot, entries) } }
   }
   if (slot.request.transport === 'graphql') {
     const hashIdx = slot.request.operationKey.indexOf('#gql:')
@@ -362,6 +455,9 @@ export function buildProtocolSlotWireFallback(slot: MatrixSweepSlot, entries: re
     if (GQL_IDENT_RE.test(field)) {
       return { path, bodyObj: parts[0] === 'mutation' ? buildGraphqlMutationBody(field, firstId) : buildGraphqlReadBody(field, firstId ?? 'kovo_gql_id') }
     }
+  }
+  if (MUTATING_METHODS.has(method) && method !== 'DELETE') {
+    return { path, bodyObj: buildPlausibleMutationBody(slot, entries) }
   }
   return { path }
 }

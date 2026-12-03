@@ -1201,3 +1201,67 @@ export function resolveV9GlobalTurnBudget(input: { readonly maxDurationMs?: numb
   const maxTurns = Math.max(durationScaled, Math.min(bound, requested))
   return { maxTurns, source: maxTurns > durationScaled ? 'budget_scaled' : 'duration', durationScaled, truncated: requested > bound && requested > durationScaled }
 }
+
+// ---------------------------------------------------------------------------
+// v10 Wave 5: Budget-scaled Tier-2 `submit_verify_script` per-run submission cap
+// ---------------------------------------------------------------------------
+
+export const VERIFY_SCRIPT_CAP_DEFAULTS = {
+  base: 16,
+  perUsd: 8,
+  maxScaled: 64,
+  minOverride: 4,
+} as const
+
+export const VERIFY_SCRIPT_CAP_HARD_CEILINGS = {
+  maxSubmissions: 128,
+} as const
+
+export const VERIFY_SCRIPT_CAP_ENV_KEYS = {
+  maxSubmissions: 'KOVO_VERIFY_SCRIPT_CAP',
+} as const
+
+export type VerifyScriptCapSource = 'explicit' | 'env' | 'budget_scaled' | 'default'
+
+export interface ResolvedVerifyScriptSubmissionCap {
+  readonly cap: number
+  readonly source: VerifyScriptCapSource
+  readonly hardMax: number
+  readonly minOverride: number
+  /** Budget-scaled cap (always computed for telemetry, even when an override wins). */
+  readonly scaled: number
+  readonly clamped: boolean
+}
+
+/**
+ * Resolve the per-run `submit_verify_script` submission cap:
+ *   - Default: `16`
+ *   - Budget-scaled (`budgetUsd > 0`): `Math.round(budgetUsd * 8)` clamped to `[16, 64]`
+ *   - Override (`explicit` or `KOVO_VERIFY_SCRIPT_CAP`): clamped to `[4, 128]`
+ */
+export function resolveVerifyScriptSubmissionCap(input: {
+  readonly budgetUsd?: number
+  readonly explicit?: number
+  readonly env?: Readonly<Record<string, string | undefined>>
+} = {}): ResolvedVerifyScriptSubmissionCap {
+  const d = VERIFY_SCRIPT_CAP_DEFAULTS
+  const hardMax = VERIFY_SCRIPT_CAP_HARD_CEILINGS.maxSubmissions
+  const env = input.env ?? process.env
+  const usd = finiteNonNegative(input.budgetUsd)
+  const rawScaled = usd > 0 ? Math.round(usd * d.perUsd) : d.base
+  const scaled = Math.max(d.base, Math.min(d.maxScaled, rawScaled))
+  const explicit = input.explicit !== undefined && Number.isFinite(input.explicit) && input.explicit > 0
+    ? Math.floor(input.explicit)
+    : undefined
+  const fromEnv = explicit === undefined ? parseBoundedBudgetEnv(VERIFY_SCRIPT_CAP_ENV_KEYS.maxSubmissions, env) : undefined
+  if (explicit !== undefined) {
+    const cap = Math.max(d.minOverride, Math.min(hardMax, explicit))
+    return { cap, source: 'explicit', hardMax, minOverride: d.minOverride, scaled, clamped: cap !== explicit }
+  }
+  if (fromEnv !== undefined) {
+    const cap = Math.max(d.minOverride, Math.min(hardMax, fromEnv))
+    return { cap, source: 'env', hardMax, minOverride: d.minOverride, scaled, clamped: cap !== fromEnv }
+  }
+  const source: VerifyScriptCapSource = usd > 0 && scaled > d.base ? 'budget_scaled' : 'default'
+  return { cap: scaled, source, hardMax, minOverride: d.minOverride, scaled, clamped: usd > 0 && rawScaled !== scaled }
+}

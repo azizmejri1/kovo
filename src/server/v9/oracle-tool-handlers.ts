@@ -15,6 +15,7 @@ import type { DeclarativeReplaySpec } from '../../replay-spec.ts'
 import type { Grant } from '../boundary/transport/broker.ts'
 import { getOrCreatePrincipalCustodyStore } from '../boundary/custody/principal.ts'
 import { redact, type NamedSecret } from '../redact.ts'
+import { resolveVerifyScriptSubmissionCap, type VerifyScriptCapSource } from '../run-safety-budgets.ts'
 import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
@@ -278,11 +279,23 @@ function persistConfirmedScriptProofFinding(input: {
   return persisted?.id ?? findingId
 }
 
+export interface VerifyScriptSubmissionBudget {
+  readonly cap: number
+  readonly used: number
+  readonly remaining: number
+  readonly source: VerifyScriptCapSource
+}
+
+export type SubmitVerifyScriptHandler = ((args: SubmitVerifyScriptArgs) => Promise<SubmitVerifyScriptOutcome>) & {
+  readonly getScriptBudget?: () => VerifyScriptSubmissionBudget
+}
+
 export interface Option7OracleHandlers {
   readonly mintCanary?: (args: MintCanaryArgs) => Promise<MintCanaryOutcome>
   readonly checkCanary?: (args: CheckCanaryArgs) => Promise<CheckCanaryOutcome>
   readonly browserVerify?: (args: BrowserVerifyArgs) => Promise<BrowserVerifyOutcome>
-  readonly submitVerifyScript?: (args: SubmitVerifyScriptArgs) => Promise<SubmitVerifyScriptOutcome>
+  readonly submitVerifyScript?: SubmitVerifyScriptHandler
+  readonly getVerifyScriptBudget?: () => VerifyScriptSubmissionBudget
   /** Run-scoped `code_graph` session (bound to the run's repo root; `dispose()` releases its cached index). */
   readonly codeGraph?: CodeGraphToolSession
 }
@@ -350,14 +363,145 @@ export function createV9LiveOracleHandlers(deps: {
   readonly verifyBackend: WorkerBackend | null
   /** Jailed white-box repo root for `code_graph`; absent/null makes `code_graph` fail closed with `REPO_ROOT_UNAVAILABLE`. */
   readonly repoRoot?: string | null
+  /** Optional explicit USD budget override for verify-script cap scaling (defaults to `run.budgetUsd`). */
+  readonly budgetUsd?: number
+  /** Optional env map for `KOVO_VERIFY_SCRIPT_CAP` resolution (defaults to `process.env`). */
+  readonly env?: Readonly<Record<string, string | undefined>>
 }): Option7OracleHandlers {
   const { host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend } = deps
   const compositeOpts = buildCompositeVerifyOptionsFromGrant(grant)
   const personaOriginScopes = v9PersonaOriginScopesFromGrant(grant)
+  const resolvedScriptCap = resolveVerifyScriptSubmissionCap({
+    ...(deps.budgetUsd !== undefined ? { budgetUsd: deps.budgetUsd } : typeof run.budgetUsd === 'number' ? { budgetUsd: run.budgetUsd } : {}),
+    ...(deps.env ? { env: deps.env } : {}),
+  })
+  const scriptCap = Number.isFinite(resolvedScriptCap.cap) && resolvedScriptCap.cap > 0
+    ? resolvedScriptCap.cap
+    : MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN
   let scriptSubmissions = 0
+  let scriptCapRejectedCount = 0
+  const getScriptBudget = (): VerifyScriptSubmissionBudget => ({
+    cap: scriptCap,
+    used: scriptSubmissions,
+    remaining: Math.max(0, scriptCap - scriptSubmissions),
+    source: resolvedScriptCap.source,
+  })
+
+  const submitVerifyScript: SubmitVerifyScriptHandler = Object.assign(
+    async (args: SubmitVerifyScriptArgs): Promise<SubmitVerifyScriptOutcome> => {
+      // Every rejection carries enum-only `failedStage` / `rejectedBy` codes; reason text stays redacted and is never a code source.
+      const emit = (
+        confirmed: boolean,
+        reason: string,
+        composite: boolean,
+        codes: V9VerifyRejectCodes | null,
+        errorCode: string | null = null,
+        findingId: string | null = null,
+        extraDetail?: Record<string, unknown>,
+      ): void => {
+        try {
+          host.storage.event(run.id, 'v9.option7.submit_verify_script', `submit_verify_script ${confirmed ? 'confirmed' : 'rejected'}: ${reason}`, {
+            assignmentId: assignment.id, leadId: args.leadId ?? null, vulnClass: args.vulnClass ?? null, confirmed, composite, reason,
+            ...(findingId ? { findingId } : {}), ...(codes ?? {}), ...(errorCode ? { errorCode } : {}), ...(extraDetail ?? {}),
+          })
+        } catch { /* ignore if closed */ }
+      }
+      const reject = (
+        errorCode: string | null,
+        rawReason: string,
+        codes: V9VerifyRejectCodes,
+        diag?: { readonly stderrPreview?: string; readonly usageHint?: string },
+        extraDetail?: Record<string, unknown>,
+      ): SubmitVerifyScriptOutcome => {
+        const reason = redact(rawReason, secrets).slice(0, 240)
+        emit(false, reason, false, codes, errorCode, null, extraDetail)
+        return {
+          confirmed: false, reason, ...(errorCode ? { errorCode } : {}), ...codes,
+          ...(diag?.stderrPreview ? { stderrPreview: diag.stderrPreview } : {}),
+          ...(diag?.usageHint ? { usageHint: diag.usageHint } : {}),
+        }
+      }
+      const check = validateSynthesizedVerifyScript(args.script)
+      if (!check.ok) {
+        return reject('INVALID_VERIFY_SCRIPT', check.reason ?? 'invalid script', SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT, { usageHint: SUBMIT_SCRIPT_USAGE_HINT })
+      }
+      if (scriptSubmissions >= scriptCap) {
+        scriptCapRejectedCount += 1
+        return reject(
+          'VERIFY_SCRIPT_CAP_REACHED',
+          `Per-run submit_verify_script cap (${scriptCap}, source=${resolvedScriptCap.source}) reached.`,
+          SUBMIT_PREFLIGHT_REJECT_CODES.VERIFY_SCRIPT_CAP_REACHED,
+          undefined,
+          {
+            scriptCap,
+            scriptSubmissionsUsed: scriptSubmissions,
+            scriptSubmissionsRemaining: 0,
+            scriptCapSource: resolvedScriptCap.source,
+            scriptCapTruncated: true,
+            scriptCapRejectedCount,
+          },
+        )
+      }
+      if (!verifyBackend) {
+        return reject('VERIFY_BACKEND_UNAVAILABLE', 'Confirmation kernel worker backend is unavailable for script execution.', classifyV9VerifyRejection({ gap: 'v9_no_verify_backend' }))
+      }
+      scriptSubmissions += 1
+      const trimmedScript = args.script.trim()
+      const title = (args.title ?? 'v10 synthesized verification script').trim().slice(0, 160)
+      try {
+        const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
+        const proof = await runAgentScriptProof({
+          script: trimmedScript,
+          runtime: 'ts',
+          title,
+          broker: host.broker,
+          grant,
+          backend: verifyBackend,
+          runId: run.id,
+          assignmentId: assignment.id,
+          targetOrigins: approvedOrigins,
+          signal: host.signal,
+          canaryBroker: host.canaryBroker,
+          capabilityVault: custody.vault,
+          ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
+        })
+        const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
+        const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
+        const confirmed = Boolean(proof.verdict.confirmed && (comp || single))
+        const rawReason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason ?? 'kernel rejected script'
+        if (!confirmed) {
+          return reject(
+            null,
+            rawReason,
+            classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy }),
+            extractRedactedScriptDiagnostics(proof, secrets),
+          )
+        }
+        const reason = redact(rawReason, secrets).slice(0, 240)
+        const findingId = persistConfirmedScriptProofFinding({
+          host, run, assignment, proof, script: trimmedScript,
+          ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
+          reason, approvedOrigins, secrets,
+        })
+        metrics.confirmedPersisted += 1
+        emit(true, reason, Boolean(comp), null, null, findingId)
+        return { confirmed, reason, composite: Boolean(comp), findingId }
+      } catch (err) {
+        if (err instanceof BudgetExceededError || host.signal.aborted) throw err
+        const rawMsg = err instanceof Error ? err.message : String(err)
+        return reject('VERIFY_SCRIPT_ERROR', rawMsg, classifyV9VerifyRejection({ gap: 'v9_kernel_script_error' }), {
+          stderrPreview: redact(rawMsg, secrets).slice(0, 400),
+          usageHint: SUBMIT_SCRIPT_USAGE_HINT,
+        })
+      }
+    },
+    { getScriptBudget },
+  )
 
   return {
     codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null }),
+    getVerifyScriptBudget: getScriptBudget,
+    submitVerifyScript,
 
     async mintCanary(args) {
       const label = (args.label ?? args.purpose ?? 'v10-oob-ssrf').trim().slice(0, 120) || 'v10-oob-ssrf'
@@ -455,90 +599,6 @@ export function createV9LiveOracleHandlers(deps: {
         expectedSentinelMatched,
         redirectedOffOrigin: finalOrigin !== resolved.origin,
         domPreview: redact(visit.html, secrets).slice(0, 600),
-      }
-    },
-
-    async submitVerifyScript(args) {
-      // Every rejection carries enum-only `failedStage` / `rejectedBy` codes; reason text stays redacted and is never a code source.
-      const emit = (confirmed: boolean, reason: string, composite: boolean, codes: V9VerifyRejectCodes | null, errorCode: string | null = null, findingId: string | null = null): void => {
-        try {
-          host.storage.event(run.id, 'v9.option7.submit_verify_script', `submit_verify_script ${confirmed ? 'confirmed' : 'rejected'}: ${reason}`, {
-            assignmentId: assignment.id, leadId: args.leadId ?? null, vulnClass: args.vulnClass ?? null, confirmed, composite, reason, ...(findingId ? { findingId } : {}), ...(codes ?? {}), ...(errorCode ? { errorCode } : {}),
-          })
-        } catch { /* ignore if closed */ }
-      }
-      const reject = (
-        errorCode: string | null,
-        rawReason: string,
-        codes: V9VerifyRejectCodes,
-        diag?: { readonly stderrPreview?: string; readonly usageHint?: string },
-      ): SubmitVerifyScriptOutcome => {
-        const reason = redact(rawReason, secrets).slice(0, 240)
-        emit(false, reason, false, codes, errorCode)
-        return {
-          confirmed: false, reason, ...(errorCode ? { errorCode } : {}), ...codes,
-          ...(diag?.stderrPreview ? { stderrPreview: diag.stderrPreview } : {}),
-          ...(diag?.usageHint ? { usageHint: diag.usageHint } : {}),
-        }
-      }
-      const check = validateSynthesizedVerifyScript(args.script)
-      if (!check.ok) {
-        return reject('INVALID_VERIFY_SCRIPT', check.reason ?? 'invalid script', SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT, { usageHint: SUBMIT_SCRIPT_USAGE_HINT })
-      }
-      if (scriptSubmissions >= MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN) {
-        return reject('VERIFY_SCRIPT_CAP_REACHED', `Per-run submit_verify_script cap (${MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN}) reached.`, SUBMIT_PREFLIGHT_REJECT_CODES.VERIFY_SCRIPT_CAP_REACHED)
-      }
-      if (!verifyBackend) {
-        return reject('VERIFY_BACKEND_UNAVAILABLE', 'Confirmation kernel worker backend is unavailable for script execution.', classifyV9VerifyRejection({ gap: 'v9_no_verify_backend' }))
-      }
-      scriptSubmissions += 1
-      const trimmedScript = args.script.trim()
-      const title = (args.title ?? 'v10 synthesized verification script').trim().slice(0, 160)
-      try {
-        const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
-        const proof = await runAgentScriptProof({
-          script: trimmedScript,
-          runtime: 'ts',
-          title,
-          broker: host.broker,
-          grant,
-          backend: verifyBackend,
-          runId: run.id,
-          assignmentId: assignment.id,
-          targetOrigins: approvedOrigins,
-          signal: host.signal,
-          canaryBroker: host.canaryBroker,
-          capabilityVault: custody.vault,
-          ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
-        })
-        const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
-        const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
-        const confirmed = Boolean(proof.verdict.confirmed && (comp || single))
-        const rawReason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason ?? 'kernel rejected script'
-        if (!confirmed) {
-          return reject(
-            null,
-            rawReason,
-            classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy }),
-            extractRedactedScriptDiagnostics(proof, secrets),
-          )
-        }
-        const reason = redact(rawReason, secrets).slice(0, 240)
-        const findingId = persistConfirmedScriptProofFinding({
-          host, run, assignment, proof, script: trimmedScript,
-          ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
-          reason, approvedOrigins, secrets,
-        })
-        metrics.confirmedPersisted += 1
-        emit(true, reason, Boolean(comp), null, null, findingId)
-        return { confirmed, reason, composite: Boolean(comp), findingId }
-      } catch (err) {
-        if (err instanceof BudgetExceededError || host.signal.aborted) throw err
-        const rawMsg = err instanceof Error ? err.message : String(err)
-        return reject('VERIFY_SCRIPT_ERROR', rawMsg, classifyV9VerifyRejection({ gap: 'v9_kernel_script_error' }), {
-          stderrPreview: redact(rawMsg, secrets).slice(0, 400),
-          usageHint: SUBMIT_SCRIPT_USAGE_HINT,
-        })
       }
     },
   }

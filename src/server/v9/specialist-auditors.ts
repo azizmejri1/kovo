@@ -512,9 +512,12 @@ export interface LeadMarketSweepInput {
     readonly driverExhausted?: boolean
   }>
   readonly resolveHandlerSlice?: (lead: ExecutableLead) => string | undefined
-  readonly submitVerifyScript?: (req: {
+  readonly submitVerifyScript?: ((req: {
     readonly script: string; readonly title: string; readonly vulnClass: string; readonly leadId: string
-  }) => Promise<ProofSynthesisSubmitVerdict>
+  }) => Promise<ProofSynthesisSubmitVerdict>) & {
+    readonly getScriptBudget?: () => { readonly cap: number; readonly used: number; readonly remaining: number; readonly source?: string }
+  }
+  readonly getRemainingVerifyScriptBudget?: () => number
   readonly onNote?: (note: string) => void
 }
 
@@ -631,7 +634,14 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
 
   const executedAssets: CrownJewelAsset[] = []
   // Run-wide halt latch: once the turn driver is provably exhausted no worker pops another lead (no zombie empty turns).
-  let haltReason: string | null = null, zeroTurnStreak = 0
+  let haltReason: string | null = null, zeroTurnStreak = 0, verifyScriptCapExhausted = false, inFlightEscalations = 0
+  const wrappedSubmitVerifyScript = input.submitVerifyScript
+    ? async (req: { readonly script: string; readonly title: string; readonly vulnClass: string; readonly leadId: string }): Promise<ProofSynthesisSubmitVerdict> => {
+        const verdict = await input.submitVerifyScript!(req)
+        if (verdict.errorCode === 'VERIFY_SCRIPT_CAP_REACHED') verifyScriptCapExhausted = true
+        return verdict
+      }
+    : undefined
   const activeStopReason = (): string | null => {
     if (haltReason !== null) return haltReason
     if (input.signal?.aborted) return 'aborted'
@@ -698,25 +708,31 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
           if (!escalateNow && hitSetupWall && isLeadEligibleForEscalation(lead, { hitSetupWall: true })) {
             escalateNow = true
           }
-          if (escalateNow && input.turnDriver && input.submitVerifyScript) {
-            market.markEscalated(lead.id)
-            const targetOrigin = lead.origin ?? asset.origins[0] ?? input.allowedOrigins[0]
-            const handlerSlice = resolveLeadHandlerSlice(lead, asset, outcome, input)
-            const synth = await escalateStuckLead({
-              lead,
-              asset,
-              failedTrace: outcome.failedTrace,
-              ...(targetOrigin ? { targetOrigin } : {}),
-              availablePersonas: input.principals,
-              ...(handlerSlice ? { handlerSlice } : {}),
-              turnDriver: input.turnDriver,
-              submitVerifyScript: input.submitVerifyScript,
-              spendController: spend,
-              shouldStop: activeStopReason,
-              ...(input.signal ? { signal: input.signal } : {}),
-            })
-            market.resolveEscalation(lead.id, synth.confirmed)
-            input.onNote?.(`tier-2 proof-synthesizer on ${lead.id}: confirmed=${synth.confirmed} (${synth.reason})`)
+          if (escalateNow && input.turnDriver && wrappedSubmitVerifyScript) {
+            const budgetSnap = input.submitVerifyScript?.getScriptBudget?.()
+            const remainingScripts = input.getRemainingVerifyScriptBudget
+              ? input.getRemainingVerifyScriptBudget()
+              : (budgetSnap ? budgetSnap.remaining : Number.POSITIVE_INFINITY)
+            if (verifyScriptCapExhausted || (Number.isFinite(remainingScripts) && remainingScripts - inFlightEscalations <= 0)) {
+              market.recordRefute(lead.id)
+              const capInfo = budgetSnap ? `used=${budgetSnap.used}/${budgetSnap.cap}` : `remaining=${Math.max(0, remainingScripts)}`
+              input.onNote?.(`tier-2 proof-synthesizer skipped on ${lead.id}: verify_script_cap_reached (${capInfo})`)
+            } else {
+              market.markEscalated(lead.id)
+              inFlightEscalations += 1
+              try {
+                const targetOrigin = lead.origin ?? asset.origins[0] ?? input.allowedOrigins[0]
+                const handlerSlice = resolveLeadHandlerSlice(lead, asset, outcome, input)
+                const synth = await escalateStuckLead({
+                  lead, asset, failedTrace: outcome.failedTrace, ...(targetOrigin ? { targetOrigin } : {}),
+                  availablePersonas: input.principals, ...(handlerSlice ? { handlerSlice } : {}),
+                  turnDriver: input.turnDriver, submitVerifyScript: wrappedSubmitVerifyScript,
+                  spendController: spend, shouldStop: activeStopReason, ...(input.signal ? { signal: input.signal } : {}),
+                })
+                market.resolveEscalation(lead.id, synth.confirmed)
+                input.onNote?.(`tier-2 proof-synthesizer on ${lead.id}: confirmed=${synth.confirmed} (${synth.reason})`)
+              } finally { inFlightEscalations -= 1 }
+            }
           } else {
             market.recordRefute(lead.id)
           }

@@ -28,6 +28,7 @@ import { test } from 'node:test'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { resolveVerifyScriptSubmissionCap, VERIFY_SCRIPT_CAP_ENV_KEYS } from '../src/server/run-safety-budgets.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { Store } from '../src/server/store.ts'
 import type { CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
@@ -516,4 +517,144 @@ test('5: executeLeadMarketSweep forwards targetOrigin, availablePersonas, and bo
   assert.equal(sweep.market.totalConfirmed, 1)
   // Silence unused SpendController import lint if any — verify SpendController works cleanly alongside sweep
   assert.ok(new SpendController({ budgetUsd: 5 }).canSpendFromPool('reasoning', 0.02))
+})
+
+test('6: resolveVerifyScriptSubmissionCap scales with budgetUsd, clamps [16,64], and honors KOVO_VERIFY_SCRIPT_CAP [4,128]', () => {
+  const def = resolveVerifyScriptSubmissionCap({ env: {} })
+  assert.equal(def.cap, 16)
+  assert.equal(def.source, 'default')
+  assert.equal(def.clamped, false)
+
+  const usd1 = resolveVerifyScriptSubmissionCap({ budgetUsd: 1, env: {} })
+  assert.equal(usd1.cap, 16)
+  assert.equal(usd1.source, 'default')
+  assert.equal(usd1.clamped, true)
+
+  const usd3 = resolveVerifyScriptSubmissionCap({ budgetUsd: 3, env: {} })
+  assert.equal(usd3.cap, 24)
+  assert.equal(usd3.source, 'budget_scaled')
+  assert.equal(usd3.clamped, false)
+
+  const usd8 = resolveVerifyScriptSubmissionCap({ budgetUsd: 8, env: {} })
+  assert.equal(usd8.cap, 64)
+  assert.equal(usd8.source, 'budget_scaled')
+  assert.equal(usd8.clamped, false)
+
+  const usd20 = resolveVerifyScriptSubmissionCap({ budgetUsd: 20, env: {} })
+  assert.equal(usd20.cap, 64)
+  assert.equal(usd20.source, 'budget_scaled')
+  assert.equal(usd20.clamped, true)
+
+  const envLow = resolveVerifyScriptSubmissionCap({ budgetUsd: 8, env: { [VERIFY_SCRIPT_CAP_ENV_KEYS.maxSubmissions]: '1' } })
+  assert.equal(envLow.cap, 4)
+  assert.equal(envLow.source, 'env')
+  assert.equal(envLow.clamped, true)
+
+  const envMid = resolveVerifyScriptSubmissionCap({ budgetUsd: 1, env: { [VERIFY_SCRIPT_CAP_ENV_KEYS.maxSubmissions]: '40' } })
+  assert.equal(envMid.cap, 40)
+  assert.equal(envMid.source, 'env')
+  assert.equal(envMid.clamped, false)
+
+  const envHigh = resolveVerifyScriptSubmissionCap({ budgetUsd: 1, env: { [VERIFY_SCRIPT_CAP_ENV_KEYS.maxSubmissions]: '500' } })
+  assert.equal(envHigh.cap, 128)
+  assert.equal(envHigh.source, 'env')
+  assert.equal(envHigh.clamped, true)
+
+  const envBad = resolveVerifyScriptSubmissionCap({ budgetUsd: 8, env: { [VERIFY_SCRIPT_CAP_ENV_KEYS.maxSubmissions]: 'not-a-number' } })
+  assert.equal(envBad.cap, 64)
+  assert.equal(envBad.source, 'budget_scaled')
+})
+
+test('7: createV9LiveOracleHandlers scales cap via budgetUsd/env, emits structured cap telemetry, and executeLeadMarketSweep skips Tier-2 LLM turns when exhausted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-v10-script-cap-'))
+  const events: Array<{ kind: string; detail: Record<string, unknown> }> = []
+  try {
+    const host = {
+      storage: {
+        directory: dir,
+        event: (_runId: string, kind: string, _msg: string, detail: Record<string, unknown>) => { events.push({ kind, detail }) },
+      },
+      broker: {},
+      canaryBroker: {},
+      signal: new AbortController().signal,
+    } as unknown as V9LiveSeamHost
+    const failingBackend = {
+      openSession: async () => { throw new Error('offline') },
+    } as unknown as WorkerBackend
+
+    const handlers = createV9LiveOracleHandlers({
+      host,
+      run: { id: 'run_cap_test', budgetUsd: 8 } as unknown as Parameters<typeof createV9LiveOracleHandlers>[0]['run'],
+      assignment: { id: 'asg_cap_test' } as unknown as Parameters<typeof createV9LiveOracleHandlers>[0]['assignment'],
+      grant: { canRead: () => true, secrets: [] } as unknown as Parameters<typeof createV9LiveOracleHandlers>[0]['grant'],
+      secrets: [],
+      metrics: { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' },
+      approvedOrigins: [ORIGIN],
+      verifyBackend: failingBackend,
+      env: { [VERIFY_SCRIPT_CAP_ENV_KEYS.maxSubmissions]: '4' },
+    })
+
+    assert.equal(handlers.getVerifyScriptBudget?.().cap, 4)
+    assert.equal(handlers.submitVerifyScript?.getScriptBudget?.().remaining, 4)
+    for (let i = 0; i < 4; i += 1) {
+      await handlers.submitVerifyScript!({ script: VALID_CHAIN_SCRIPT, leadId: `lead_${i}` })
+    }
+    assert.equal(handlers.submitVerifyScript?.getScriptBudget?.().remaining, 0)
+    assert.equal(handlers.submitVerifyScript?.getScriptBudget?.().used, 4)
+
+    const capHit = await handlers.submitVerifyScript!({ script: VALID_CHAIN_SCRIPT, leadId: 'lead_cap_5' })
+    assert.equal(capHit.confirmed, false)
+    assert.equal(capHit.errorCode, 'VERIFY_SCRIPT_CAP_REACHED')
+    assert.equal(capHit.failedStage, 'script_submission_cap_reached')
+    assert.equal(capHit.rejectedBy, 'host_budget')
+    const lastEv = events.at(-1)
+    assert.equal(lastEv?.kind, 'v9.option7.submit_verify_script')
+    assert.equal(lastEv?.detail.scriptCap, 4)
+    assert.equal(lastEv?.detail.scriptSubmissionsUsed, 4)
+    assert.equal(lastEv?.detail.scriptSubmissionsRemaining, 0)
+    assert.equal(lastEv?.detail.scriptCapSource, 'env')
+    assert.equal(lastEv?.detail.scriptCapTruncated, true)
+    assert.equal(lastEv?.detail.scriptCapRejectedCount, 1)
+
+    // Pre-escalation gate in executeLeadMarketSweep: 0 Tier-2 LLM turns burned once script budget is exhausted!
+    let tier2TurnsBurned = 0
+    const notes: string[] = []
+    const sweep = await executeLeadMarketSweep({
+      routes: SAMPLE_ROUTES,
+      principals: SAMPLE_PRINCIPALS,
+      allowedOrigins: [ORIGIN],
+      seedLeads: [
+        {
+          id: 'lead_exhausted_1', operationKey: 'GET /api/items/:id', origin: ORIGIN, method: 'GET',
+          pathTemplate: '/api/items/:id', vulnClass: 'cross_tenant_data_access', targetOracle: 'authz',
+          requiredPersonas: ['org_a_owner', 'org_b_owner'], evidenceStrength: 0.92,
+        },
+        {
+          id: 'lead_exhausted_2', operationKey: 'GET /api/items/:id', origin: ORIGIN, method: 'GET',
+          pathTemplate: '/api/items/:id', vulnClass: 'bfla', targetOracle: 'authz',
+          requiredPersonas: ['org_a_owner', 'org_a_member'], evidenceStrength: 0.91,
+        },
+      ],
+      budgetUsd: 8,
+      hasReasoningPool: false,
+      turnDriver: async req => {
+        if (req.branchId.startsWith('tier2_synth_')) tier2TurnsBurned += 1
+        return [{ tool: 'complete', summary: 'done' }]
+      },
+      runFocusedAsset: async () => ({
+        confirmedDelta: 0,
+        kernelRejectReasons: ['missing_denied_control'],
+        failedTrace: [{ exchangeId: 'ex_cap_1', method: 'GET', origin: ORIGIN, path: '/api/items/101', status: 200, principalId: 'org_b_owner' }],
+        turnsUsed: 2,
+      }),
+      submitVerifyScript: handlers.submitVerifyScript!,
+      onNote: n => notes.push(n),
+    })
+
+    assert.equal(tier2TurnsBurned, 0, 'exhausted script cap must skip Tier-2 ProofSynthesizer with 0 LLM turns burned')
+    assert.equal(sweep.market.totalEscalated, 0, 'skipped leads must not be marked escalated')
+    assert.ok(notes.some(n => n.includes('verify_script_cap_reached') && n.includes('used=4/4')), `expected cap-skip note, got ${JSON.stringify(notes)}`)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
