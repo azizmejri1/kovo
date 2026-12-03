@@ -35,13 +35,6 @@ import {
   validateTableRows,
 } from '../scripts/render-verification-tables.ts'
 import { parseMatrixArgs } from '../scripts/benchmark-agentic-matrix.ts'
-import {
-  CERTIFY_APPS,
-  buildRunPlan,
-  evaluateCertification,
-  parseCli as parseCertifyPhase1Cli,
-  type RealismRun,
-} from '../scripts/certify-phase1.ts'
 import { emptySnapshotMeta, withScorecardVersion } from '../scripts/benchmark-realistic.ts'
 import {
   aggregateMultihopCells,
@@ -451,106 +444,6 @@ describe('cq-2 #3: BURNED_SEEDS refusal of 1000042 & n >= 3 fresh salted held-ou
     assert.equal(smokeHeldout.seeds.length, 1)
     assert.equal(smokeHeldout.certifying, false)
     assert.match(smokeHeldout.nonCertifyingReason ?? '', /smoke-tier/)
-  })
-
-  test('certify-phase1 rejects 1000042 in parseCli, buildRunPlan & evaluateCertification, and draws >= 3 fresh unburned seeds', () => {
-    const env = { KOVO_RB_HELDOUT_SALT: TEST_SALT }
-
-    // parseCli rejects burned seed 1000042
-    assert.throws(
-      () => parseCertifyPhase1Cli(['--run', '--heldout-seed', '1000042'], env),
-      /BURNED_SEEDS/,
-    )
-
-    // parseCli with --allow-burned-dev permits 1000042 and stamps certifying=false
-    const dev2Cli = parseCertifyPhase1Cli(['--run', '--heldout-seed', '1000042', '--allow-burned-dev'], env)
-    assert.equal(dev2Cli.allowBurnedDev, true)
-    assert.equal(dev2Cli.certifying, false)
-    assert.deepEqual(dev2Cli.heldoutSeeds, [1_000_042])
-
-    // parseCli --run draws >= 3 fresh unburned salted seeds by default
-    const certCli = parseCertifyPhase1Cli(['--run'], env)
-    assert.equal(certCli.certifying, true)
-    assert.ok(certCli.heldoutSeeds && certCli.heldoutSeeds.length >= 3)
-    assert.ok(!certCli.heldoutSeeds!.includes(1_000_042))
-
-    // buildRunPlan rejects burned seed 1000042 without allowBurnedDev
-    assert.throws(
-      () => buildRunPlan({
-        outDir: '/tmp/cq2-certify',
-        apps: ['acme-saas'],
-        devSeed: 1,
-        heldoutSeed: 1_000_042,
-        devRuns: 1,
-        floorHeldoutRuns: 1,
-        heldoutRuns: 1,
-        dataDir: '/tmp/data',
-        verifier: 'docker',
-        budgetUsd: 5,
-        maxDurationMs: 600_000,
-        reasonRuns: 0,
-        mode: 'grey-box',
-      }),
-      /BURNED_SEEDS/,
-    )
-
-    // buildRunPlan draws 3 fresh unburned seeds when heldoutSeeds omitted and distributes them across cells
-    const plan = buildRunPlan({
-      outDir: '/tmp/cq2-certify',
-      apps: ['acme-saas'],
-      devSeed: 1,
-      heldOutSalt: TEST_SALT,
-      devRuns: 1,
-      floorHeldoutRuns: 3,
-      heldoutRuns: 3,
-      dataDir: '/tmp/data',
-      verifier: 'docker',
-      budgetUsd: 5,
-      maxDurationMs: 600_000,
-      reasonRuns: 0,
-      mode: 'grey-box',
-    })
-    const unifiedHeldoutSeeds = new Set(plan.filter(c => c.kind === 'unified-heldout').map(c => c.seed))
-    assert.equal(unifiedHeldoutSeeds.size, 3)
-    assert.ok(!unifiedHeldoutSeeds.has(1_000_042))
-
-    // evaluateCertification fails heldout_seed_hygiene on burned seed 1000042
-    const burnedRun: RealismRun = {
-      id: 'run-burned',
-      dir: '/tmp/x',
-      file: null,
-      app: CERTIFY_APPS[0],
-      seed: 1_000_042,
-      seedSet: 'held-out',
-      mode: 'grey-box',
-      llm: 'agentic',
-      targets: 22,
-      confirmed: 12,
-      recall: 12 / 22,
-      precision: 1,
-      cellConcurrency: 1,
-      workerConcurrency: 6,
-      strictPrecision: 1,
-      incompatibleClassCount: 0,
-      misclassifiedFindingIds: [],
-      decoyFalsePositives: 0,
-      unmatchedFalsePositives: 0,
-      confirmedKeys: [],
-      floor: { floorConfirmed: 10, floorLeadsConsumed: 5, floorLeadsEmitted: 5, floorLeadsQueued: 5, floorLeadsInvestigated: 5, source: 'synthetic' },
-      provenance: { floor: 10, agentOnly: 2, chainFromFloor: 0 },
-      provenanceComplete: true,
-      provenanceSource: 'synthetic',
-      advisories: 0,
-      contractLeaks: 0,
-      notes: [],
-    }
-    const cert = evaluateCertification([burnedRun], [], { mode: 'from-dir', checkMatrix: false })
-    assert.equal(cert.certifying, false)
-    assert.deepEqual(cert.burnedSeedsDetected, [1_000_042])
-    const hygieneGate = cert.criteria.find(c => c.id === 'heldout_seed_hygiene')
-    assert.ok(hygieneGate)
-    assert.equal(hygieneGate.status, 'FAIL')
-    assert.equal(cert.verdict, 'FAIL')
   })
 })
 

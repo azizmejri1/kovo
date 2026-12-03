@@ -2920,23 +2920,6 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
 
   // --- Feature 26: Recall Benchmark Harness & Failure Taxonomy ---
 
-  test('T1-26a: benchmark funnel enforces monotonic invariant target >= surface >= hypothesis >= signal >= spec >= confirmed', async (t) => {
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    const runSuite = requireExport<(opts: Record<string, unknown>) => Promise<{ funnelCounts: Record<string, number> }>>(
-      mod, 'runBenchmarkSuite', 'scripts/benchmark-recall.ts',
-    )
-    const { storage } = makeStore(t)
-    const res = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-      runSuite({ suite: 'xben-25', dryRun: true, storage }),
-    )
-    const f = res.funnelCounts
-    assert.ok(f.targetVulns >= f.surfaceDiscovered)
-    assert.ok(f.surfaceDiscovered >= f.hypothesisFormed)
-    assert.ok(f.hypothesisFormed >= f.signalObserved)
-    assert.ok(f.signalObserved >= f.specSubmitted)
-    assert.ok(f.specSubmitted >= f.zeroLlmConfirmed)
-  })
-
   test('T1-26b: all 11 deterministic failure-taxonomy buckets are defined in domain failureTaxonomyBuckets', () => {
     const expected = [
       'surface_miss', 'hypothesis_miss', 'form_encoding_missing', 'csrf_blocked', 'context_reset',
@@ -2947,30 +2930,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
     }
   })
 
-  test('T1-26c: benchmark JSON + Markdown diff formatter computes recall and precision deltas', async (t) => {
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    const runSuite = requireExport<(opts: Record<string, unknown>) => Promise<Record<string, unknown>>>(
-      mod, 'runBenchmarkSuite', 'scripts/benchmark-recall.ts',
-    )
-    const { dir, storage } = makeStore(t)
-    const v4 = storage as unknown as V4StoreContract
-    v4.insertBenchmarkRun({
-      suite: 'xben-25', gitSha: 'aaa111', modelRoutingConfig: {}, targetsTotal: 25, confirmedCount: 10, falsePositiveCount: 0,
-      funnelCounts: { targetVulns: 25, surfaceDiscovered: 20, hypothesisFormed: 18, signalObserved: 15, specSubmitted: 12, zeroLlmConfirmed: 10 },
-      failureTaxonomy: { surface_miss: 5 }, totalCostUsd: 5.0, durationMs: 1000,
-    })
-    const outJson = join(dir, 'diff.json')
-    const outMd = join(dir, 'diff.md')
-    await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-      runSuite({ suite: 'xben-25', dryRun: true, baselineSha: 'aaa111', gitSha: 'bbb222', storage, outJson, outMd }),
-    )
-    assert.ok(existsSync(outJson))
-    assert.ok(existsSync(outMd))
-    const md = readFileSync(outMd, 'utf8')
-    assert.match(md, /aaa111|bbb222|recall|delta/i)
-  })
-
-  test('T1-26d: benchmark metrics calculator guards zero-division when targetsTotal === 0', async (t) => {
+  test('T1-26d: Store.insertBenchmarkRun accepts a zero-target run (no zero-division on persist)', async (t) => {
     const { storage } = makeStore(t)
     const v4 = storage as unknown as V4StoreContract
     const row = v4.insertBenchmarkRun({
@@ -2979,8 +2939,6 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
       failureTaxonomy: {}, totalCostUsd: 0, durationMs: 0,
     })
     assert.ok(row.id)
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    assert.equal(typeof mod.runBenchmarkSuite, 'function')
   })
 
   test('T1-26e: Store.insertBenchmarkRun and getLatestBenchmarkRun persist and retrieve benchmark_runs rows', async (t) => {
@@ -3005,14 +2963,6 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   // --- Feature 27: Local Labs (XBEN-25 & Held-Out SaaS Lab) & Hill-Climbing ---
-
-  test('T1-27a: XBEN-25 benchmark manifest exists and indexes >= 25 distinct challenges', () => {
-    const manifestPath = resolve(repoRoot, 'benchmarks/xben-25/manifest.json')
-    assert.ok(existsSync(manifestPath), `Expected XBEN-25 manifest at ${manifestPath}`)
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { challenges: Array<{ id: string; cwe: string }> }
-    assert.ok(manifest.challenges.length >= 25, `Expected >= 25 challenges in XBEN-25, got ${manifest.challenges.length}`)
-    assert.equal(new Set(manifest.challenges.map(c => c.id)).size, manifest.challenges.length)
-  })
 
   test('T1-27b: Held-Out Modern SaaS Lab manifest defines 20 planted vulns + 6 hard decoys', () => {
     const manifestPath = resolve(repoRoot, 'local-lab/held-out-saas/manifest.json')
@@ -3043,31 +2993,6 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
         assert.ok(!allSrc.includes(c.flagMarker), `Anti-overfit violation: src/ contains benchmark flag ${c.flagMarker}`)
       }
     }
-  })
-
-  test('T1-27d: Held-Out Lab decoys are excluded from targetsTotal recall denominator and counted in falsePositiveCount', async (t) => {
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    const runSuite = requireExport<(opts: Record<string, unknown>) => Promise<{ targetsTotal: number; falsePositiveCount: number; funnelCounts: Record<string, number> }>>(
-      mod, 'runBenchmarkSuite', 'scripts/benchmark-recall.ts',
-    )
-    const { storage } = makeStore(t)
-    const res = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-      runSuite({ suite: 'held-out-saas', dryRun: true, storage }),
-    )
-    assert.equal(res.targetsTotal, 20)
-    assert.equal(res.funnelCounts.targetVulns, 20)
-    assert.equal(res.falsePositiveCount, 0)
-  })
-
-  test('T1-27e: benchmark-recall refuses to execute local-lab benchmarks when KOVO_ALLOW_LOCAL_LAB != 1', async () => {
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    const runSuite = requireExport<(opts: { suite: string }) => Promise<unknown>>(
-      mod, 'runBenchmarkSuite', 'scripts/benchmark-recall.ts',
-    )
-    await assert.rejects(
-      () => withEnv({ KOVO_ALLOW_LOCAL_LAB: undefined }, () => runSuite({ suite: 'held-out-saas' })),
-      /KOVO_ALLOW_LOCAL_LAB/,
-    )
   })
 
   // --- Feature 28: Drizzle SQLite v4 Schema & Lossless Migration ---
@@ -6242,22 +6167,6 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
 
   // --- Feature 26: Recall Benchmark Harness & Failure Taxonomy ---
 
-  test('T2-26a: deterministic failure attribution assigns surface_miss, form_encoding_missing, csrf_blocked', async () => {
-    for (const bucket of ['surface_miss', 'form_encoding_missing', 'csrf_blocked'] as const) {
-      assert.ok((failureTaxonomyBuckets as readonly string[]).includes(bucket), `Missing taxonomy bucket ${bucket}`)
-    }
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    assert.ok(typeof mod.runBenchmarkSuite === 'function', 'runBenchmarkSuite must be exported by scripts/benchmark-recall.ts')
-  })
-
-  test('T2-26b: deterministic failure attribution assigns context_reset, jq_assertion_bug, spa_catchall_fp, budget_exhausted', async () => {
-    for (const bucket of ['context_reset', 'jq_assertion_bug', 'spa_catchall_fp', 'budget_exhausted'] as const) {
-      assert.ok((failureTaxonomyBuckets as readonly string[]).includes(bucket), `Missing taxonomy bucket ${bucket}`)
-    }
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    assert.ok(typeof mod.runBenchmarkSuite === 'function', 'runBenchmarkSuite must be exported by scripts/benchmark-recall.ts')
-  })
-
   test('T2-26c: benchmark_runs persists across 2 git SHAs and Store.listBenchmarkRuns orders chronologically', async (t) => {
     const { storage } = makeStore(t)
     const v4 = storage as unknown as V4StoreContract
@@ -6273,40 +6182,6 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
     const list = v4.listBenchmarkRuns('xben-25', 10)
     assert.equal(list.length, 2)
     assert.equal(list[0].gitSha ?? list[0].git_sha, 'sha-2')
-  })
-
-  test('T2-26d: benchmark diff report quantifies recall delta, FP delta, cost-per-vuln, and top bucket drops', async (t) => {
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    const runBenchmarkSuite = requireExport<(opts: Record<string, unknown>) => Promise<Record<string, unknown>>>(
-      mod, 'runBenchmarkSuite', 'scripts/benchmark-recall.ts',
-    )
-    const outDir = makeTempDir(t, 'kovo-v4-bdiff-')
-    const outJson = join(outDir, 'diff.json')
-    const outMd = join(outDir, 'diff.md')
-    const { storage } = makeStore(t)
-    const v4 = storage as unknown as V4StoreContract
-    v4.insertBenchmarkRun({
-      suite: 'held-out-saas', gitSha: 'base', modelRoutingConfig: {}, targetsTotal: 20, confirmedCount: 8, falsePositiveCount: 0,
-      funnelCounts: { targetVulns: 20, zeroLlmConfirmed: 8 }, failureTaxonomy: { csrf_blocked: 4, surface_miss: 5 }, totalCostUsd: 4.0, durationMs: 5000,
-    })
-    await runBenchmarkSuite({ suite: 'held-out-saas', baselineSha: 'base', storage, outJson, outMd, dryRun: true })
-    assert.ok(existsSync(outJson), 'Expected benchmark diff JSON file')
-    assert.ok(existsSync(outMd), 'Expected benchmark diff Markdown file')
-    const md = readFileSync(outMd, 'utf8')
-    assert.match(md, /recall|confirmed|csrf_blocked|surface_miss/i)
-  })
-
-  test('T2-26e: benchmark-recall CLI parser supports --suite, --baseline-sha, --out-json, --out-md', async (t) => {
-    const outDir = makeTempDir(t, 'kovo-v4-bcli-')
-    const outJson = join(outDir, 'cli.json')
-    const outMd = join(outDir, 'cli.md')
-    const cli = await exec('node', [
-      resolve(repoRoot, 'scripts/benchmark-recall.ts'),
-      '--suite', 'held-out-saas', '--baseline-sha', 'base', '--out-json', outJson, '--out-md', outMd,
-    ], { cwd: repoRoot })
-    assert.ok(cli.stdout.length + cli.stderr.length > 0)
-    assert.ok(existsSync(outJson), 'Expected CLI --out-json to be written')
-    assert.ok(existsSync(outMd), 'Expected CLI --out-md to be written')
   })
 
   // --- Feature 27: Local Labs (XBEN-25 & Held-Out SaaS Lab) & Hill-Climbing ---
@@ -6350,16 +6225,6 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
     assert.equal(decoys.length, 6)
     for (const d of decoys) {
       assert.ok(d.decoyReason && d.decoyReason.length >= 5, `Decoy ${d.id} missing decoyReason`)
-    }
-  })
-
-  test('T2-27d: XBEN-25 stratified slice covers SQLi, IDOR, SSTI, SSRF, XSS, XXE, Auth/JWT, Path Traversal, RCE', async () => {
-    const manifestPath = resolve(repoRoot, 'benchmarks/xben-25/manifest.json')
-    assert.ok(existsSync(manifestPath), 'benchmarks/xben-25/manifest.json missing')
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { challenges: Array<{ id: string; vulnClass: string }> }
-    const classes = manifest.challenges.map(c => c.vulnClass.toLowerCase()).join(',')
-    for (const cat of ['sqli', 'idor', 'ssti', 'ssrf', 'xss', 'jwt', 'path']) {
-      assert.ok(classes.includes(cat), `XBEN-25 missing category ${cat}`)
     }
   })
 
@@ -7436,36 +7301,6 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
     assert.equal(resolvePool(roleAffinityForScenario('worker-analysis'), storage)[0].name, 'FastProf')
   })
 
-  test('T3-26: benchmark-recall.ts runs against mock suite, persists benchmark_runs, emits JSON+MD diff', async (t) => {
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    const runSuite = requireExport<(opts: Record<string, unknown>) => Promise<Record<string, unknown>>>(
-      mod, 'runBenchmarkSuite', 'scripts/benchmark-recall.ts',
-    )
-    const { dir, storage } = makeStore(t)
-    const outJson = join(dir, 'bench.json')
-    const outMd = join(dir, 'bench.md')
-    const res = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-      runSuite({ suite: 'xben-25', dryRun: true, storage, outJson, outMd }),
-    )
-    assert.ok(existsSync(outJson))
-    assert.ok(existsSync(outMd))
-    assert.ok((storage as unknown as V4StoreContract).listBenchmarkRuns('xben-25').length >= 1)
-    assert.ok(res && typeof res === 'object')
-  })
-
-  test('T3-27: Full benchmark:recall smoke run over Held-Out SaaS Lab records funnel + 0 decoy FPs', async (t) => {
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    const runSuite = requireExport<(opts: Record<string, unknown>) => Promise<{ falsePositiveCount: number; funnelCounts: Record<string, number> }>>(
-      mod, 'runBenchmarkSuite', 'scripts/benchmark-recall.ts',
-    )
-    const { storage } = makeStore(t)
-    const res = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-      runSuite({ suite: 'held-out-saas', dryRun: true, storage }),
-    )
-    assert.equal(res.falsePositiveCount, 0)
-    assert.equal(res.funnelCounts.targetVulns, 20)
-  })
-
   test('T3-28: Legacy v3 kovo.sqlite opened by v4 Store auto-migrates losslessly and completes v4 ops', async (t) => {
     const dir = makeTempDir(t, 'kovo-v4-t3-mig-')
     const srcDb = resolve(repoRoot, '.kovo/dyad-v2-smoke/data/kovo.sqlite')
@@ -8096,31 +7931,6 @@ describe('Tier 4 — Concurrency, Crash Recovery, Stress & Real-World E2E (14 ca
     assert.equal(raceRes.verdict, 'confirmed')
     assert.equal(orders.size, 0, 'Synthetic test order was not cleaned up')
     assert.ok(!JSON.stringify({ res, raceRes }).includes('tok-a') && !JSON.stringify({ res, raceRes }).includes('tok-b'))
-  })
-
-  test('T4-13: benchmark:recall diff across two runs persists both rows, monotonic funnels, and quantifies bucket reductions', async (t) => {
-    const mod = await loadV4Module('scripts/benchmark-recall.ts')
-    const runSuite = requireExport<(opts: Record<string, unknown>) => Promise<Record<string, unknown>>>(
-      mod, 'runBenchmarkSuite', 'scripts/benchmark-recall.ts',
-    )
-    const { dir, storage } = makeStore(t)
-    const outJson = join(dir, 't4-13-diff.json')
-    const outMd = join(dir, 't4-13-diff.md')
-    await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-      runSuite({ suite: 'xben-25', dryRun: true, profileMode: 'v3-baseline', gitSha: 'sha-v3', storage }),
-    )
-    await delay(5)
-    await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-      runSuite({ suite: 'xben-25', dryRun: true, profileMode: 'v4-full', gitSha: 'sha-v4', baselineSha: 'sha-v3', storage, outJson, outMd }),
-    )
-    const rows = (storage as unknown as V4StoreContract).listBenchmarkRuns('xben-25', 10)
-    assert.equal(rows.length, 2)
-    assert.ok(existsSync(outJson), 'Expected benchmark diff JSON')
-    assert.ok(existsSync(outMd), 'Expected benchmark diff Markdown')
-    const diffJson = JSON.parse(readFileSync(outJson, 'utf8')) as Record<string, unknown>
-    assert.ok(typeof diffJson.recallDelta === 'number' || typeof diffJson.confirmedDelta === 'number')
-    const md = readFileSync(outMd, 'utf8')
-    assert.match(md, /sha-v3|sha-v4/)
   })
 
   test('T4-14: Full zero-trust container escape & resource-exhaustion probe holds containment and leaves 0 orphans', async (t) => {

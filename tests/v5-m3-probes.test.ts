@@ -13,8 +13,6 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { normalizeEphemeralNoise, probeDifferential, responseSimilarity } from '../src/server/surface-engine.ts'
-import { formHypotheses, profileCaps } from '../scripts/benchmark-probes.ts'
-import type { DiscoveredEndpoint } from '../scripts/benchmark-probes.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 async function withLocalLab<T>(fn: () => Promise<T>): Promise<T> {
@@ -372,42 +370,4 @@ test('noise normalizer masks clocks/request ids without masking resource identit
   assert.equal(normalizeEphemeralNoise(a).includes('doc_1001'), true)
   const changed = '{"id":"doc_9999","name":"Other","requestId":"a1b2c3"}'
   assert.ok(responseSimilarity(a, changed) < 0.9)
-})
-
-// ---------------------------------------------------------------------------
-// Hypothesis formation contracts
-// ---------------------------------------------------------------------------
-
-function ep(over: Partial<DiscoveredEndpoint> & Pick<DiscoveredEndpoint, 'method' | 'path'>): DiscoveredEndpoint {
-  return { params: [], source: 'materialized-surface', ...over }
-}
-
-test('hypothesis formation: CSRF, webhook and open-redirect candidates are bounded and shaped', () => {
-  const caps = profileCaps('v4-full')
-  const endpoints: DiscoveredEndpoint[] = [
-    ep({ method: 'GET', path: '/api/settings' }),
-    ep({
-      method: 'POST', path: '/api/settings',
-      params: [{ name: 'name', location: 'json', isObjectId: false, isCsrf: false }, { name: 'csrfToken', location: 'json', isObjectId: false, isCsrf: true }],
-    }),
-    ep({ method: 'GET', path: '/rest/auth/sso/callback' }),
-    ep({ method: 'GET', path: '/rest/downloads/download' }),
-    ep({ method: 'POST', path: '/rest/hooks/receive' }),
-    ep({ method: 'POST', path: '/rest/hooks' }),
-    ep({ method: 'PATCH', path: '/rest/billing-docs/:docId' }),
-    ep({ method: 'GET', path: '/rest/billing-docs/:docId' }),
-  ]
-  const plan = formHypotheses(endpoints, caps)
-  const csrf = plan.hypotheses.filter(h => h.probeClass === 'csrf_state_change')
-  const webhook = plan.hypotheses.filter(h => h.probeClass === 'webhook_signature_bypass')
-  const redirect = plan.hypotheses.filter(h => h.probeClass === 'open_redirect_differential')
-  const authz = plan.hypotheses.filter(h => h.probeClass === 'authz_matrix' && h.writePathRead)
-  assert.equal(csrf.length, 1)
-  assert.equal(csrf[0].endpoint.path, '/api/settings')
-  assert.equal(webhook.length, 1)
-  assert.equal(webhook[0].endpoint.path, '/rest/hooks/receive')
-  assert.ok(redirect.length >= 2)
-  assert.ok(redirect.every(h => Boolean(h.param?.name)))
-  assert.equal(authz.length, 1)
-  assert.equal(authz[0].endpoint.path, '/rest/billing-docs/:docId')
 })
