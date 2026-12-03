@@ -236,12 +236,13 @@ test('PTC HTTP + race-burst wire types and WorkerRpcAction union are shape-corre
 })
 
 test('wire op map is pinned to real SDK call sites and host dispatchers', () => {
-  const sdk = read(SDK_TS), ptc = read(PTC_CLIENT), verifyRpc = read(join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts')), ptcRpc = read(join(REPO_ROOT, 'src/server/runtime/tools/ptc-rpc.ts'))
-  const ptcAllowed = /DEFAULT_PTC_ALLOWED_OPS[^=]*=\s*new Set\(\[([^\]]*)\]/.exec(ptcRpc)?.[1] ?? ''
+  // The host-side `PtcRpcServer` (and its `DEFAULT_PTC_ALLOWED_OPS`) was only ever instantiated by the dead
+  // v5-v8 `ptc-exploiter` path and was deleted in kill-dead-tier-a (now banned by check-v8-contamination).
+  // `ptc.*` wire ops are therefore pinned to the worker SDK call sites only; live v9 dispatch is VerifyRpcServer.
+  const sdk = read(SDK_TS), ptc = read(PTC_CLIENT), verifyRpc = read(join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts'))
   for (const [op, wire] of Object.entries(sharedContract.WORKER_RPC_WIRE_OPS)) {
     if (op.startsWith('ptc.')) {
       assert.ok(ptc.includes(`rpc('${wire}'`), `ptc_client.ts must call rpc('${wire}') for ${op}`)
-      assert.ok(ptcAllowed.includes(`'${wire}'`), `PtcRpcServer must allow '${wire}' for ${op}`)
     } else {
       assert.ok(sdk.includes(`'${wire}'`), `kovo_verify.ts must send '${wire}' for ${op}`)
       assert.ok(verifyRpc.includes(`'${wire}'`), `verify-rpc.ts must dispatch '${wire}' for ${op}`)
