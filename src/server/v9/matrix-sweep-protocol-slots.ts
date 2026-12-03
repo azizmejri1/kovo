@@ -13,6 +13,10 @@ import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/aud
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
 import type { MatrixSweepHttpResponse, MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
+import {
+  getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, isMutatingActionName,
+  mergeServerActions, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type ServerActionParamShape,
+} from './next-action-hydrate.ts'
 import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
@@ -62,7 +66,7 @@ const ENTITY_ALIASES: Readonly<Record<string, string>> = {
   doc: 'document', ws: 'workspace', usr: 'user', acct: 'account', seg: 'segment', srv: 'survey', surv: 'survey',
   cmp: 'company', tm: 'team', fld: 'folder', tpl: 'template', wh: 'webhook',
 }
-const MAX_GQL_READ = 12, MAX_GQL_MUT = 8, MAX_TRPC_READ = 12, MAX_TRPC_MUT = 8, MAX_GQL_SEEDS = 8, MAX_NEXT_ACTION_MUT = 8, MAX_FK_CREATE = 10
+const MAX_GQL_READ = 12, MAX_GQL_MUT = 8, MAX_TRPC_READ = 12, MAX_TRPC_MUT = 8, MAX_GQL_SEEDS = 8, MAX_NEXT_ACTION_MUT = 16, MAX_FK_CREATE = 10
 const CREATE_ROUTE_ACTION_RE = /^(?:create|new|add|insert)[A-Z0-9_]*$/i
 const REST_CREATE_SKIP_RE = /(?:^|\/)(?:auth|login|logout|signin|signout|signup|register|oauth|callback|graphql|metadata|trpc|rpc|webhook|health|ping|rotate|promote|demote|invite|share|unshare|publish|unpublish|verify|reset|refresh|session|delete|remove|destroy|revoke|transfer|ban|suspend)(?:\/|$)/i
 const NEXT_ACTION_HINT_RE = /^(?:(?:GET|POST|PUT|PATCH|DELETE|ANY)\s+)?(\/[^\s#?]*)#next-action:([^\s#?]+)$/i
@@ -336,6 +340,9 @@ export interface PlanProtocolMatrixSlotsInput {
   readonly crossAttacker: MatrixSweepPersona | undefined; readonly intraActor: MatrixSweepPersona | undefined
   readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly obligations?: readonly DataAccessObligation[]
   readonly exemplars?: readonly WireExemplar[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
+  readonly discoveredServerActions?: readonly RuntimeServerAction[]
+  readonly serverActionShapes?: readonly ServerActionParamShape[]
+  readonly attackerEntries?: readonly PersonaObjectEntry[]
   readonly slots: MatrixSweepSlot[]
 }
 
@@ -403,22 +410,57 @@ export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): vo
   }
 
   // Next.js Server Actions (`POST <pageRoute>` with `Next-Action: <id>` and `Accept: text/x-component`).
+  const mergedServerActions = mergeServerActions(input.runtimeServerActions, input.discoveredServerActions, getDiscoveredServerActions(routes))
+  const shapeByName = new Map<string, ServerActionParamShape>((input.serverActionShapes ?? getServerActionShapes(routes)).map(s => [s.actionName.toLowerCase(), s]))
+  const attackerEntries = input.attackerEntries ?? []
+  const actionNameById = new Map<string, string>(mergedServerActions.filter(a => a.exportName?.trim()).map(a => [a.actionId.trim().toLowerCase(), a.exportName!.trim()]))
+  const leadByActionKey = new Map<string, MissingRoleGuardLead>()
+  for (const lead of input.policyLeads ?? []) {
+    if (lead.nextActionId?.trim()) leadByActionKey.set(lead.nextActionId.trim().toLowerCase(), lead)
+    if (lead.enclosingSymbol?.trim()) leadByActionKey.set(lead.enclosingSymbol.trim().toLowerCase(), lead)
+  }
   if (intraActor) {
     const seenNa = new Set<string>()
-    const addNextAction = (pagePath: string, actionId: string, label: string, requiredRole: string, reason: string): void => {
-      const k = `${pagePath}|${actionId.toLowerCase()}`; if (seenNa.has(k) || seenNa.size >= MAX_NEXT_ACTION_MUT) return
-      seenNa.add(k)
-      const headers = buildNextActionHeaders(actionId), body = '[]', dec = decodeProtocolRequest({ method: 'POST', path: pagePath, headers, body })
+    const addNextAction = (pagePath: string, actionId: string, label: string, requiredRole: string, reason: string, shape?: ServerActionParamShape): void => {
+      const k = `${pagePath}|${actionId.toLowerCase()}`; if (seenNa.has(k) || seenNa.size >= MAX_NEXT_ACTION_MUT) return; seenNa.add(k)
+      const headers = buildNextActionHeaders(actionId), body = hydrateServerActionBody(shape, victimEntries, attackerEntries, { mode: 'intra_rbac' }).body
+      const dec = decodeProtocolRequest({ method: 'POST', path: pagePath, headers, body })
       pushIntra(`intra_tenant_role_premise:next-action:${label}:${actionId.slice(0, 12).toLowerCase()}`, { transport: dec.transport, method: 'POST', path: pagePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, headers, body }, requiredRole, reason)
     }
     for (const lead of [...(input.policyLeads ?? [])].sort((a, b) => a.id.localeCompare(b.id))) {
-      const parsed = parseNextActionRouteHint(lead.routeHint, lead.nextActionId)
-      if (parsed) addNextAction(parsed.pagePath, parsed.actionId, lead.enclosingSymbol, lead.requiredRoles[0] ?? 'owner', `white-box policy lead ${lead.id} (${lead.file}:${lead.line})`)
+      const parsed = parseNextActionRouteHint(lead.routeHint, lead.nextActionId); if (!parsed) continue
+      const actionLabel = actionNameById.get(parsed.actionId.toLowerCase()) ?? lead.enclosingSymbol
+      addNextAction(parsed.pagePath, parsed.actionId, lead.enclosingSymbol, lead.requiredRoles[0] ?? 'owner', `white-box policy lead ${lead.id} (${lead.file}:${lead.line})`, shapeByName.get(actionLabel.toLowerCase()) ?? shapeByName.get(lead.enclosingSymbol.toLowerCase()))
     }
-    for (const a of [...(input.runtimeServerActions ?? [])].sort((a, b) => a.actionId.localeCompare(b.actionId))) {
-      const name = a.exportName?.trim() ?? ''; if (!name || !PRIVILEGED_ROLE_OP_RE.test(name)) continue
-      const raw = (a.pagePath ?? a.pageRoute ?? '/').trim()
-      addNextAction(raw.startsWith('/') ? raw : `/${raw || ''}`, a.actionId.trim(), name, 'owner', `Next.js Server Action ${name} (${raw || '/'})`)
+    for (const a of [...mergedServerActions].sort((a, b) => a.actionId.localeCompare(b.actionId))) {
+      const name = a.exportName?.trim() ?? '', id = a.actionId.trim(); if (!name || !id) continue
+      const matchedLead = leadByActionKey.get(id.toLowerCase()) ?? leadByActionKey.get(name.toLowerCase())
+      if (!matchedLead && !PRIVILEGED_ROLE_OP_RE.test(name)) continue
+      const shape = shapeByName.get(name.toLowerCase()), pagePath = resolveNextActionPagePath(a, shape, routes)
+      addNextAction(pagePath, id, name, matchedLead?.requiredRoles[0] ?? 'owner', matchedLead ? `white-box policy lead ${matchedLead.id} (${matchedLead.file}:${matchedLead.line})` : `Next.js Server Action ${name} (${pagePath})`, shape)
+    }
+  }
+  if (crossAttacker && victimEntries.length > 0 && mergedServerActions.length > 0) {
+    const seenNaFk = new Set<string>()
+    for (const a of [...mergedServerActions].sort((a, b) => a.actionId.localeCompare(b.actionId))) {
+      if (seenNaFk.size >= MAX_NEXT_ACTION_MUT) break
+      const name = a.exportName?.trim() ?? '', id = a.actionId.trim(); if (!name || !id) continue
+      const repoShape = shapeByName.get(name.toLowerCase())
+      if (!(repoShape ? repoShape.isMutating : isMutatingActionName(name))) continue
+      const effectiveShape = repoShape ?? synthesizeBlackBoxActionShape(name, victimEntries); if (!effectiveShape || effectiveShape.fkFields.length === 0) continue
+      const hydrated = hydrateServerActionBody(effectiveShape, victimEntries, attackerEntries, { mode: 'secondary_fk' })
+      if (!hydrated.secondaryFkField || !hydrated.victimFkId) continue
+      const fkEntry = resolveSecondaryFkValue(hydrated.secondaryFkField, victimEntries), pagePath = resolveNextActionPagePath(a, repoShape, routes)
+      const dedupKey = `${pagePath}|${id.toLowerCase()}|${hydrated.secondaryFkField.toLowerCase()}`; if (seenNaFk.has(dedupKey)) continue; seenNaFk.add(dedupKey)
+      const headers = buildNextActionHeaders(id), dec = decodeProtocolRequest({ method: 'POST', path: pagePath, headers, body: hydrated.body })
+      slots.push({
+        slotId: `cross_tenant_secondary_fk:next-action:${crossAttacker.persona}:${name}:${hydrated.secondaryFkField}:${hydrated.victimFkId}`,
+        kind: 'cross_tenant_secondary_fk', oracleId: 'tenancy_canary', mode: 'secondary_fk_write',
+        attackerPersona: crossAttacker.persona, victimPersona: fkEntry?.ownerPersona.trim() || null, attackerTenant: crossAttacker.tenant, victimTenant,
+        request: { transport: dec.transport, method: 'POST', path: pagePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, headers, body: hydrated.body },
+        canaryRole: 'attacker_mutation', requiresExplicitPremise: false, requiredRole: null,
+        reason: `cross-tenant secondary-FK Next.js Server Action ${name} (secondaryFkField=${hydrated.secondaryFkField}, victimEntityKind=${hydrated.victimEntityKind ?? fkEntry?.entityKind ?? 'entity'}, victimFkId=${hydrated.victimFkId}) on POST ${pagePath}`,
+      })
     }
   }
 
