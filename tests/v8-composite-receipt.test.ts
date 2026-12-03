@@ -94,10 +94,11 @@ function signTranscript(transcript: HostSignedTranscript, key = SIGNING_KEY): Ho
 // 0. LOC Budget & Anti-Contamination Lint
 // ============================================================================
 
-test('composite-receipt.ts meets <= 750 LOC budget and zero benchmark literals', () => {
+test('composite-receipt.ts meets <= 1650 LOC budget and zero benchmark literals', () => {
   const src = readFileSync(join(repoRoot, 'src/server/composite-receipt.ts'), 'utf8')
   const lineCount = src.split('\n').length
-  assert.ok(lineCount <= 750, `Expected <= 750 LOC, got ${lineCount}`)
+  // Cut C5l unwrapped all 278 >160-char lines (up to 4,408 chars) to <= 160 chars while cutting 15 KB.
+  assert.ok(lineCount <= 1650, `Expected <= 1650 LOC, got ${lineCount}`)
 
   const forbidden = [
     /\bpaygrid\b/i,
@@ -1121,4 +1122,151 @@ test('R3-05 xhigh s08-02 & x05-03: value_binding rejects trivial boolean leaf an
     assert.equal(verifyCompositeReceipt(r, expTx, { attackerPersonas: ['member_a'] }).confirmed, false, `${cls} unsigned must reject`)
     assert.equal(verifyCompositeReceipt(r, signedExpTx, { attackerPersonas: ['member_a'], signingKey: SIGNING_KEY }).confirmed, false, `${cls} signed must reject`)
   }
+})
+
+test('Micro-Kernel v2 Cut C5l: duplicate case-variant / non-string headers and prototype-key maps fail closed', () => {
+  const grantTok = 'grnt_9f4b2c8e1d7a6f30b5c2'
+  const decoyTok = 'grnt_0000000000000000dead'
+  const digest = sha256Hex(grantTok)
+  const ctrl = makeEntry(
+    'c5l-ctrl',
+    makeStep({ id: 'c5l-ctrl', arm: 'control', method: 'GET', status: 403, pathAndQuery: '/api/v1/org-b/records', json: { error: 'forbidden' } }),
+    { timestampMs: 900, actorPersona: 'member_a' },
+  )
+  const buildChain = (respHeaders: Record<string, string>, reqHeaders: Record<string, string>) => {
+    const hop1 = makeEntry(
+      'c5l-h1',
+      makeStep({ id: 'c5l-h1', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/api/v1/delegate', json: { ok: true }, responseHeaders: respHeaders }),
+      { timestampMs: 1000, actorPersona: 'member_a' },
+    )
+    const hop2 = makeEntry(
+      'c5l-h2',
+      makeStep({
+        id: 'c5l-h2', arm: 'probe', method: 'GET', status: 200, pathAndQuery: '/api/v1/org-b/records',
+        requestHeaders: reqHeaders, json: { tenantId: 'org-b', items: [{ id: 'rec_881', title: 'quarterly-ledger' }] },
+      }),
+      { timestampMs: 1500, actorPersona: 'member_a' },
+    )
+    const receipt: CompositeProofReceipt = {
+      chainId: 'mk-c5l-dup-hdr-unit',
+      terminalVulnClass: 'cross_tenant_read',
+      hops: [
+        { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN_API, method: 'POST', pathAndQuery: '/api/v1/delegate' }, exchangeIds: ['c5l-h1'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Obtained delegated grant header', producedCapabilities: [], consumedCapabilities: [] },
+        { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN_API, method: 'GET', pathAndQuery: '/api/v1/org-b/records' }, exchangeIds: ['c5l-h2'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Read cross-tenant records using grant header', producedCapabilities: [], consumedCapabilities: [] },
+      ],
+      causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', valueDigest: digest }],
+      terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: 'c5l-h2', claimedImpact: 'Read foreign tenant records via delegated header', preChainControlExchangeIds: ['c5l-ctrl'], postChainReadbackExchangeIds: [] },
+      replayMode: 'fresh_clean_replay',
+    }
+    return verifyCompositeReceipt(receipt, signTranscript({ entries: [ctrl, hop1, hop2] }), {
+      attackerPersonas: ['member_a'],
+      signingKey: SIGNING_KEY,
+    })
+  }
+
+  // Positive control: single unambiguous header on both hops confirms.
+  const cleanRes = buildChain({ 'x-delegated-grant': grantTok }, { 'x-delegated-grant': grantTok })
+  assert.equal(cleanRes.confirmed, true, cleanRes.reason)
+
+  // Duplicate case-variant response header fails closed at edge_binding.
+  const dupRespRes = buildChain(
+    { 'X-Delegated-Grant': decoyTok, 'x-delegated-grant': grantTok },
+    { 'x-delegated-grant': grantTok },
+  )
+  assert.equal(dupRespRes.confirmed, false)
+  assert.equal(dupRespRes.failedStage, 'edge_binding')
+
+  // Duplicate case-variant request header fails closed at edge_binding.
+  const dupReqRes = buildChain(
+    { 'x-delegated-grant': grantTok },
+    { 'X-Delegated-Grant': grantTok, 'x-delegated-grant': decoyTok },
+  )
+  assert.equal(dupReqRes.confirmed, false)
+  assert.equal(dupReqRes.failedStage, 'edge_binding')
+
+  // Non-string runtime header value fails closed without throwing.
+  const nonStrHdr = { 'x-delegated-grant': [grantTok] as unknown as string }
+  const nonStrRes = buildChain(nonStrHdr, { 'x-delegated-grant': grantTok })
+  assert.equal(nonStrRes.confirmed, false)
+  assert.equal(nonStrRes.failedStage, 'edge_binding')
+
+  // Opus R1: duplicate case-variant (or array) request headers on hop 1 echoed in hop 1 response JSON
+  // MUST still be excluded by ownReq so an attacker-chosen value never verifies value_binding.
+  for (const hop1ReqHeaders of [
+    { 'X-Echo-Tok': grantTok, 'x-echo-tok': grantTok } as Record<string, string>,
+    { 'X-Echo-Tok': decoyTok, 'x-echo-tok': grantTok } as Record<string, string>,
+    { 'x-echo-tok': [decoyTok, grantTok] as unknown as string },
+  ]) {
+    const echoHop1 = makeEntry(
+      'c5l-echo-h1',
+      makeStep({
+        id: 'c5l-echo-h1', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/api/v1/echo',
+        requestHeaders: hop1ReqHeaders, json: { echoed: grantTok },
+      }),
+      { timestampMs: 1000, actorPersona: 'member_a' },
+    )
+    const echoHop2 = makeEntry(
+      'c5l-echo-h2',
+      makeStep({
+        id: 'c5l-echo-h2', arm: 'probe', method: 'GET', status: 200, pathAndQuery: '/api/v1/org-b/records',
+        requestHeaders: { 'x-delegated-grant': grantTok }, json: { tenantId: 'org-b', items: [{ id: 'rec_881', title: 'quarterly-ledger' }] },
+      }),
+      { timestampMs: 1500, actorPersona: 'member_a' },
+    )
+    const echoRes = verifyCompositeReceipt({
+      chainId: 'mk-c5l-opus-r1-dup-header-echo',
+      terminalVulnClass: 'cross_tenant_read',
+      hops: [
+        { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN_API, method: 'POST', pathAndQuery: '/api/v1/echo' }, exchangeIds: ['c5l-echo-h1'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Echoed attacker-supplied header', producedCapabilities: [], consumedCapabilities: [] },
+        { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN_API, method: 'GET', pathAndQuery: '/api/v1/org-b/records' }, exchangeIds: ['c5l-echo-h2'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Reused echoed token', producedCapabilities: [], consumedCapabilities: [] },
+      ],
+      causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', valueDigest: digest }],
+      terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: 'c5l-echo-h2', claimedImpact: 'Read foreign records', preChainControlExchangeIds: ['c5l-ctrl'], postChainReadbackExchangeIds: [] },
+      replayMode: 'fresh_clean_replay',
+    }, signTranscript({ entries: [ctrl, echoHop1, echoHop2] }), {
+      attackerPersonas: ['member_a'],
+      signingKey: SIGNING_KEY,
+    })
+    assert.equal(echoRes.confirmed, false, 'Echoed token from duplicate/array request header must not verify value_binding')
+    assert.equal(echoRes.failedStage, 'edge_binding')
+  }
+
+  // Object.hasOwn guard on schema-error fallback ignores prototype-inherited `hops`.
+  const protoReceipt = Object.create({ hops: [{ target: { pathAndQuery: '/api/proto/inherited' } }] }) as Record<string, unknown>
+  const schemaRes = verifyCompositeReceipt(protoReceipt, { entries: [] })
+  assert.equal(schemaRes.confirmed, false)
+  assert.equal(schemaRes.failedStage, 'schema')
+  assert.equal(schemaRes.reason.includes('/api/proto/inherited'), false)
+
+  // Prototype-key entries in accountAliases / personaRoleLabels are ignored safely.
+  const protoAliases = JSON.parse('{"__proto__":"member_a","constructor":"member_a","prototype":"member_a"}') as Record<string, string>
+  const protoLabels = JSON.parse('{"__proto__":"member@org-a","member_a":"member@org-a","admin_b":"admin@org-b"}') as Record<string, string>
+  const forbHop1 = makeEntry(
+    'c5l-forb-1',
+    makeStep({ id: 'c5l-forb-1', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/api/v1/delegate', json: { ok: true }, responseHeaders: { 'x-delegated-grant': grantTok } }),
+    { timestampMs: 1000, actorPersona: 'constructor' },
+  )
+  const forbHop2 = makeEntry(
+    'c5l-forb-2',
+    makeStep({ id: 'c5l-forb-2', arm: 'probe', method: 'GET', status: 200, pathAndQuery: '/api/v1/org-b/records', requestHeaders: { 'x-delegated-grant': grantTok }, json: { tenantId: 'org-b', items: [{ id: 'rec_881' }] } }),
+    { timestampMs: 1500, actorPersona: 'member_a' },
+  )
+  const protoRes = verifyCompositeReceipt({
+    chainId: 'mk-c5l-proto-alias',
+    terminalVulnClass: 'cross_tenant_read',
+    hops: [
+      { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN_API, method: 'POST', pathAndQuery: '/api/v1/delegate' }, exchangeIds: ['c5l-forb-1'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Attempted constructor persona', producedCapabilities: [], consumedCapabilities: [] },
+      { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN_API, method: 'GET', pathAndQuery: '/api/v1/org-b/records' }, exchangeIds: ['c5l-forb-2'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Read records', producedCapabilities: [], consumedCapabilities: [] },
+    ],
+    causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', valueDigest: digest }],
+    terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: 'c5l-forb-2', claimedImpact: 'Read foreign records', preChainControlExchangeIds: ['c5l-ctrl'], postChainReadbackExchangeIds: [] },
+    replayMode: 'fresh_clean_replay',
+  }, signTranscript({ entries: [ctrl, forbHop1, forbHop2] }), {
+    attackerPersonas: ['member_a'],
+    accountAliases: protoAliases,
+    personaRoleLabels: protoLabels,
+    signingKey: SIGNING_KEY,
+  })
+  assert.equal(protoRes.confirmed, false)
+  assert.equal(protoRes.failedStage, 'attacker_provenance')
 })
