@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "tier3-milestone",
+  "tier": 3,
+  "description": "Tier 3 milestone real-OSS (advisory-replay unified with oss-multihop Compose labs, locked SHAs/digests, patched clean twins, look-count burn): SRCR >= 0.50 and <= 25pp synthetic-vs-real gap or SYNTHETIC_DRIFT_ALARM, plus the mandatory zero-FP clean-twin + polyglot + generalization bounds with dual --no-llm/agentic reporting.",
+  "suites": ["advisory-replay"],
+  "gates": {
+    "G3": {
+      "enabled": true,
+      "onMissing": "fail",
+      "minSrcr": 0.5,
+      "maxGapPp": 25,
+      "minSignAgreement": 0.8,
+      "alarm": "SYNTHETIC_DRIFT_ALARM"
+    },
+    "G4": {
+      "enabled": true,
+      "fpCount": 0,
+      "cleanTwinFpCount": 0,
+      "unmeasuredCleanTwinRuns": 0,
+      "minNonTsShare": 0.4,
+      "maxPolyglotDeltaPp": 15,
+      "maxGeneralizationGapPp": 15,
+      "requireDualMode": true,
+      "requireSplits": ["dev", "frozen_heldout"]
+    }
+  }
+}

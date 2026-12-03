@@ -14,6 +14,8 @@ Binding specification: [`CONTRACTS.md`](./CONTRACTS.md).
 | **Sealed Anchors (M4)** | 4 sealed OSS multi-hop anchors (kept outside dev hill-climbing; schema in `manifests/sealed-manifest.example.json`) | Blind M4 generalization certification |
 | **Clean Negative Controls (M4)** | 2 pinned clean patched OSS targets (`vikunja`, `outline`) | Hard 0-FP precision gate (`maxAllowedFindings: 0`) |
 
+**Tier 3 unification (Benchmarks v2):** this corpus and [`../advisory-replay/`](../advisory-replay/) form one Tier 3 suite. They share one split discipline: an app exposed here as a dev anchor or clean control must be `dev` in `advisory-replay`, and a sealed anchor here can never be a `dev` case there. Advisory cases reuse the `anchors/<anchor>/docker-compose.lab.yml` templates through `composeTemplate`. `scripts/check-bench-contamination.ts` (also run by `npx tsx scripts/kovo-bench.ts validate`) enforces both rules.
+
 ---
 
 ## Safety & Isolation Guarantees
