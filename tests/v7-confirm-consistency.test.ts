@@ -249,8 +249,6 @@ test('confirm-consistency: engine wiring routes every evidence write through the
   // Phase-3 retest writes the diff through the store so a downgrade demotes the claim.
   assert.match(executionSource, /recordReplaySpecVerification\(/)
   assert.ok(!/update\(replaySpecs\)\.set\(\{\s*lastVerificationDiff/.test(executionSource))
-  // Floor confirmations persist their own confirming diff on the spec.
-  assert.match(executionSource, /lastVerificationDiff: buildInlineVerifyFeedback\(/)
   // The inline path reports the persisted status after the evidence write, never the stale row.
   assert.match(executionSource, /const verdictRow = findingRow/)
 })

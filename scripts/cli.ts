@@ -42,8 +42,8 @@ export interface CliOptions {
   timeoutSec: number
   /** True when the operator passed `--timeout-sec` explicitly (makes it the engine's explicit run budget). */
   timeoutExplicit?: boolean
-  /** `--no-llm`: run `Execution` with zero LLM (no model profile required): the default-ON deterministic Recall v10
-   *  matrix sweep, or the legacy deterministic floor when `KOVO_V10_MATRIX_SWEEP=0`. */
+  /** `--no-llm`: run `Execution` with zero LLM (no model profile required): the deterministic Recall v10 matrix sweep
+   *  (the sole `--no-llm` path; `KOVO_V10_MATRIX_SWEEP` only gates the agentic sweep). */
   noLlm: boolean
   help: boolean
 }
@@ -96,7 +96,7 @@ export function formatCliHelp(): string {
     '  --goal <text>              Custom assessment goal prompt',
     '  --timeout-sec <n>          Maximum run duration in seconds (default: 900)',
     '  --no-llm                   Zero-LLM scan (no model profile needed): runs the deterministic Recall v10 matrix',
-    '                             sweep by default (KOVO_V10_MATRIX_SWEEP=0 opts out to the legacy deterministic floor).',
+    '                             sweep (the sole --no-llm path).',
     '                             Without it a live scan requires an enabled model profile and fails fast with',
     '                             V9_MODEL_REQUIRED',
     '  -h, --help                 Show this help message',

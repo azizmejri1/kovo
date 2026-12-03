@@ -124,7 +124,7 @@ flowchart TD
   P0["Phase 0 Recon<br/>phase0-recon.ts, exec-recon-planner.ts"] --> PA
   subgraph PA["Phase A (blocking, budget-capped)"]
     SNAP["StaticWorkspaceSnapshot<br/>(one walk, zero model turns)"] --> CA["code_audit<br/>semantic-audit, program-graph,<br/>invariant-synthesizer"]
-    SNAP --> FL["Deterministic floor<br/>exec-floor-lane.ts + deterministic-engine.ts"]
+    SNAP --> FL["--no-llm: Recall v10 matrix sweep<br/>v9-cutover-helper.ts + v9/matrix-sweep.ts"]
   end
   PA --> PB
   subgraph PB["Phase B (dynamic scheduler)"]
@@ -151,9 +151,10 @@ patterns, JS request shapes, tRPC procedures, OpenAPI/GraphQL specs and manifest
   The model spends zero turns on enumerating files.
 - The v8 Source-First Code Audit lane (`code_audit` suspects promoted into dispatchable leads) was deleted
   in Kill-v8 Stage 2; white-box source reasoning now happens inside the pure-v9 Option 7 engine.
-- `ExecFloorLane` runs the deterministic floor (`deterministic-engine.ts`, `floor-recipe-engine.ts`)
-  with no model. This is the `Execution --no-llm` product floor, and every agentic claim is
-  reported as an increment over it.
+- `--no-llm` (`Execution` `deterministicOnly`) runs the `$0`-LLM Recall v10 matrix sweep
+  (`runV10MatrixNoLlmCutover` in `v9-cutover-helper.ts`) with no model; it is the sole `--no-llm` path and the
+  product floor every agentic claim is reported against. The legacy `ExecFloorLane` / `runThreatModel` floor lane
+  was deleted in Tier-B PR-N3; `verify/floor/*` stays only to retest already-stored floor findings.
 
 **Phase B: dynamic multi-hop scheduler.** `FrontierWaveController` (`exec-dispatch.ts`) drives the
 pure primitives in `frontier-scheduler.ts`:
@@ -210,8 +211,7 @@ slices only (see `AGENTS.md`).
 | File | LOC | Role | Key symbols |
 |---|---:|---|---|
 | `src/server/execution.ts` | 4363 | Run lifecycle, phase sequencing, budgets, finalize | `Execution`, `execution`, `ExecutionCheckpoint`, `resolvePhaseAFloorWallClockMs` |
-| `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `planMultiTrialExpansion`, `selectProbeCandidates`, `resolvePhaseRequestBudgets`, `formatHopCheckpointForAssignment` |
-| `src/server/exec-floor-lane.ts` | 1383 | Phase A deterministic floor lane | `ExecFloorLane`, `ExecFloorLaneHost` |
+| `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `planMultiTrialExpansion`, `resolvePhaseRequestBudgets`, `formatHopCheckpointForAssignment` |
 | `src/server/exec-worker-runner.ts` | 50 | Terminal assignment handoff + persona-clone disposal (v5–v8 worker plumbing deleted in KILL-DEAD-ENGINE Tier A) | `ExecWorkerRunner`, `ExecWorkerHost` |
 | `src/server/exec-verify.ts` | 2769 | Bridges agent submissions to the proof kernel | `ExecVerifier`, `runAgentScriptProof`, `syncVerifyArtifactsToLedger`, `extractAgentProofTarget` |
 | `src/server/exec-recon-planner.ts` | 3730 | Phase 0 → lane/step planning, hop-checkpoint parsing | — |
@@ -225,11 +225,9 @@ slices only (see `AGENTS.md`).
 ```mermaid
 flowchart TD
   execution --> exec-worker-runner
-  execution --> exec-floor-lane
   execution --> exec-verify
   execution --> exec-dispatch
   execution --> exec-recon-planner
-  exec-floor-lane --> exec-dispatch
   exec-dispatch --> agent-session
   exec-dispatch --> frontier-scheduler
   exec-dispatch --> graph-coordinator
@@ -245,7 +243,7 @@ flowchart TD
 ```
 
 **Opinion.** `execution.ts` should own *sequencing and budgets* only. The `exec-*` split exists so that
-policy (`exec-dispatch`), lanes (`exec-floor-lane`), worker plumbing (`exec-worker-runner`) and the proof bridge
+policy (`exec-dispatch`), worker plumbing (`exec-worker-runner`) and the proof bridge
 (`exec-verify`) can be tested and owned separately. `frontier-scheduler.ts` is deliberately pure
 (it imports only `capability-ledger` types), so the scheduling math can be unit-tested deterministically.
 

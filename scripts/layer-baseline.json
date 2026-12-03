@@ -41,7 +41,6 @@
     {"from":"src/server/floor-heuristics.ts","to":"src/server/surface-engine.ts","kind":"typeOnly","fromLayer":"core","toLayer":"discovery"},
     {"from":"src/server/host-fact-log.ts","to":"src/server/boundary/egress/sanitizer.ts","kind":"typeOnly","fromLayer":"kernel","toLayer":"boundary"},
     {"from":"src/server/host-fact-log.ts","to":"src/server/boundary/transport/broker.ts","kind":"typeOnly","fromLayer":"kernel","toLayer":"boundary"},
-    {"from":"src/server/orchestration/assignments/exec-floor-lane.ts","to":"src/server/oracle-invariants.ts","kind":"value","fromLayer":"orchestration","toLayer":"kernel"},
     {"from":"src/server/parser-worker-entry.ts","to":"src/server/discovery/graph/program-graph.ts","kind":"value","fromLayer":"runtime","toLayer":"discovery"},
     {"from":"src/server/parser-worker-entry.ts","to":"src/server/static-workspace-snapshot.ts","kind":"typeOnly","fromLayer":"runtime","toLayer":"discovery"},
     {"from":"src/server/parser-worker-entry.ts","to":"worker/analyzers.ts","kind":"value","fromLayer":"runtime","toLayer":"worker"},

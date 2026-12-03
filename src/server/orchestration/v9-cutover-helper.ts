@@ -27,7 +27,7 @@ import { stripNamedSecrets } from '../v9/corroborated-verify-helpers.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker } from '../v9/host-timeout-breaker.ts'
 import {
   buildV9LiveSeam, confirmMatrixSweepAnomalies, enrichMatrixSweepRoutes, executeMatrixSweep,
-  formatMatrixSweepSummary, isV10MatrixSweepEnabled, maybeRunV9Option7Engine,
+  formatMatrixSweepSummary, maybeRunV9Option7Engine,
   type MatrixSweepConfirmResult, type MatrixSweepResult, type MatrixSweepTransport, type V9CoverageRecorder, type V9LiveSeamHost,
 } from '../v9/index.ts'
 import { confirmPreSweepSecondaryFkObligations, seedAuthenticatedBaselines } from '../v9/matrix-sweep-confirm.ts'
@@ -43,7 +43,7 @@ import type { WireTemplateCatalog } from '../v9/wire-template-catalog.ts'
 import { parseEnvPhaseBConcurrencyOverride } from './assignments/exec-dispatch.ts'
 import { scaleRunWorkerConcurrency, type ScaleRunWorkerConcurrencyInput } from './startup-parallel.ts'
 
-export { assertV9ModelConfigured, isV10MatrixSweepEnabled } from '../v9/index.ts'
+export { assertV9ModelConfigured } from '../v9/index.ts'
 
 export interface MatrixNoLlmRunSummary {
   readonly sweep: MatrixSweepResult; readonly confirm: MatrixSweepConfirmResult; readonly probesSent: number; readonly confirmedPersisted: number
@@ -145,9 +145,12 @@ function closeMatrixNoLlmRun(host: V9LiveSeamHost, run: Run, assignmentId: strin
   try { host.storage.transaction(() => { const fresh = host.storage.run(run.id); if (fresh.status !== 'running') return; host.storage.updateRun(run.id, { phase: 'complete' }); host.storage.setStatus(host.storage.run(run.id), 'complete'); host.storage.writeReport(host.storage.run(run.id), false) }) } catch { /* ignore */ }
 }
 
-/** Full `$0`-LLM runner for `--no-llm` (`deterministicOnly`) when `KOVO_V10_MATRIX_SWEEP=1` (zero LLM profiles required). */
+/**
+ * Full `$0`-LLM runner for `--no-llm` (`deterministicOnly`; zero LLM profiles required). The Recall v10 matrix sweep is
+ * the sole `--no-llm` path (the legacy deterministic floor lane is retired), so `KOVO_V10_MATRIX_SWEEP` does not gate it;
+ * that flag only controls the agentic Option-7 matrix sweep.
+ */
 export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env: Readonly<Record<string, string | undefined>> = process.env): Promise<MatrixNoLlmRunSummary> {
-  if (!isV10MatrixSweepEnabled(env)) throw new Error('runV10MatrixSweepNoLlm requires KOVO_V10_MATRIX_SWEEP=1.')
   const startedAt = Date.now(), deadlineMs = computeV9DeadlineMs(startedAt, host.maxDurationMs)
   markV9InvestigationPhase(host, run)
   const approvedOrigins = [...new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin.toLowerCase()))]
@@ -206,11 +209,10 @@ export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env
 }
 
 /**
- * Run the `$0`-LLM deterministic V10 matrix sweep + host confirmation kernel for a `--no-llm`
- * (`deterministicOnly`) run when `KOVO_V10_MATRIX_SWEEP=1` (default-OFF; never requires an LLM profile).
+ * Run the `$0`-LLM deterministic V10 matrix sweep + host confirmation kernel for every `--no-llm`
+ * (`deterministicOnly`) run (the sole `--no-llm` path; never requires an LLM profile).
  */
 export async function runV10MatrixNoLlmCutover(host: V9LiveSeamHost, preparedRun: Run, _concurrency?: ScaleRunWorkerConcurrencyInput): Promise<void> {
-  if (!isV10MatrixSweepEnabled()) return
   const seamHost: V9LiveSeamHost = host.recordCoverage ? host : { ...host, recordCoverage: createV9CoverageRecorder(host.storage, host.permitted) }
   await runV10MatrixSweepNoLlm(seamHost, preparedRun)
 }

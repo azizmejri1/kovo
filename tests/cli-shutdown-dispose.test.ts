@@ -25,9 +25,7 @@ process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 type ExecutionInternals = {
   runtime: AppRuntime
   storage: Store
-  driveNoLlmInvestigation: (run: Run) => void
-  prePhase0SeededSteps: Map<string, boolean>
-  floorLane: { runEngineInvestigation: (run: Run, opts?: { signal?: AbortSignal }) => Promise<void> }
+  reconPlanner: { prepareRunForV9: (run: Run, task: { controller: AbortController }) => Promise<Run> }
 }
 
 function registeredRuntime(dataDir: string): AppRuntime | undefined {
@@ -96,37 +94,37 @@ test('runCli: the CLI AppRuntime is disposed when the scan throws', async (t) =>
   assertRuntimeDisposed(runtimes, outputDir)
 })
 
-test('Execution.stop() aborts an in-flight --no-llm engine pass promptly (no 5s drain wait)', async (t) => {
+test('Execution.stop() aborts an in-flight --no-llm matrix-sweep pass promptly (no 5s drain wait)', async (t) => {
   const { storage } = makeStore(t)
   const { runId } = await setupApprovedRun(storage, { budgetRequests: 500 })
   storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-  const run = storage.run(runId)
   const execution = new Execution(storage, { deterministicOnly: true })
   t.after(() => execution.stop())
   const internals = execution as unknown as ExecutionInternals
-  internals.prePhase0SeededSteps.set(`${run.id}:${run.goalRevision}:${run.scopeRevision}`, false)
 
   let received: AbortSignal | undefined
   let entered!: () => void
   const started = new Promise<void>(r => { entered = r })
-  // A long engine pass that only settles when its lane signal aborts (bounded so a regression fails, not hangs).
-  internals.floorLane.runEngineInvestigation = async (_run, opts = {}) => {
-    received = opts.signal
+  // A long `--no-llm` pass (the v10 matrix sweep's Phase-0 prep) that only settles when its supervised-task signal
+  // aborts (bounded so a regression fails, not hangs).
+  internals.reconPlanner.prepareRunForV9 = async (run, task) => {
+    received = task.controller.signal
     entered()
     await new Promise<void>(done => {
       const fallback = setTimeout(done, 10_000)
-      opts.signal?.addEventListener('abort', () => { clearTimeout(fallback); done() }, { once: true })
+      task.controller.signal.addEventListener('abort', () => { clearTimeout(fallback); done() }, { once: true })
     })
+    return storage.run(run.id)
   }
 
-  internals.driveNoLlmInvestigation(storage.run(runId))
+  execution.wake()
   await started
-  assert.ok(received, 'the deterministic engine pass receives the supervised-task abort signal')
+  assert.ok(received, 'the --no-llm matrix-sweep pass receives the supervised-task abort signal')
   assert.equal(received.aborted, false)
 
   const t0 = Date.now()
   await execution.stop()
   const elapsed = Date.now() - t0
-  assert.equal(received.aborted, true, 'stop() aborts the in-flight engine pass')
+  assert.equal(received.aborted, true, 'stop() aborts the in-flight --no-llm pass')
   assert.ok(elapsed < 2_000, `stop() returned in ${elapsed}ms; must not wait out the 5s drain timeout`)
 })

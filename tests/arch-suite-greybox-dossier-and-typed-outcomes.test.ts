@@ -38,7 +38,6 @@ import {
   isTerminalChainStepStatus,
   permanentlyBlockedStepIds,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import type { ExecFloorLane } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
 import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution } from '../src/server/execution.ts'
 import { chainStepRetryableStatuses, chainStepTerminalStatuses } from '../src/server/storage/schema.ts'
@@ -703,7 +702,6 @@ describe('CQ-5 typed terminal outcomes and frontier dead-end suppression', () =>
   function internals(engine: Execution) {
     return engine as unknown as {
       reconPlanner: ExecReconPlanner
-      floorLane: ExecFloorLane
     }
   }
   // ============================================================================
@@ -769,7 +767,7 @@ describe('CQ-5 typed terminal outcomes and frontier dead-end suppression', () =>
   // ============================================================================
   // 6. Unified floor quota table, sqli-last ordering, byClassUnprobed & det_lead tail
   // ============================================================================
-  test('CQ-5.4: floor quotas use single unified table (sqli last), emit byClassUnprobed + cappedOut, and persist det_lead tail', async t => {
+  test('CQ-5.4: floor quotas use single unified table (sqli last) and emit byClassUnprobed + cappedOut', async () => {
     // Verify SQLi stays strictly last for 5xx circuit-breaker safety
     const sqliPriority = FLOOR_INTENT_PRIORITY.sqli
     assert.ok(typeof sqliPriority === 'number')
@@ -828,24 +826,6 @@ describe('CQ-5 typed terminal outcomes and frontier dead-end suppression', () =>
       report.cappedOut.some(rec => rec.stage === 'budget' && rec.dropped > 0),
       'cappedOut must emit structured { cap, stage, class, kept, dropped } records',
     )
-    // Persist unprobed tail into Store as det_lead facts via ExecFloorLane
-    const { storage } = makeStore(t, 'kovo-cq5-tail-leads-')
-    const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
-    const asset = run.candidates.find(c => run.approved.includes(c.id))!
-    const worker = storage.makeWorker(run, 'investigation', asset, 'Floor', 'Floor pass', { sourceOrigins: [ORIGIN] })
-    const engine = new Execution(storage, { backend: stubBackend() })
-    t.after(() => engine.stop())
-    const { floorLane } = internals(engine)
-    const persisted = floorLane.persistUnprobedTailLeads({
-      run,
-      assignment: worker,
-      unprobedTail: report.unprobedTail,
-      secrets: [],
-    })
-    assert.ok(persisted > 0, 'persistUnprobedTailLeads must persist det_lead facts')
-    const tailFacts = storage.listFacts(runId, { includeTainted: false, limit: 100 })
-      .filter(f => f.data?.subkind === 'deterministic_engine_unprobed_tail' && f.data?.kind === 'det_lead')
-    assert.equal(tailFacts.length, persisted)
   })
   // ============================================================================
   // 7. Attribution funnel buckets (never_dispatched, route_hit_no_verify, verify_rejected, capped_out)

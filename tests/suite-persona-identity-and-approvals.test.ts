@@ -441,13 +441,7 @@ describe('R2-17 typed persona identity', () => {
     assert.equal(countLabelFallbacks(enginePersonas.map(p => ({ roleLabel: p.roleLabel, privilege: p.privilege ?? null, tenantRef: p.tenant ?? null }))), 0)
   })
 
-  test('R2-17: static & CLI guards confirm single resolver wiring across floor lane, patch workflow, UI, and bench writers', t => {
-    // exec-floor-lane uses resolvePersonaIdentity and has no local owner->member privilegeOf bug.
-    const floorLaneSrc = readRepo(resolveCanonicalPath('src/server/exec-floor-lane.ts', loadRepoMoveLedger(REPO_ROOT)))
-    assert.match(floorLaneSrc, /\bresolvePersonaIdentity\s*\(/)
-    assert.doesNotMatch(floorLaneSrc, /const\s+privilegeOf\s*=\s*\(roleLabel:\s*string\)/)
-    assert.doesNotMatch(floorLaneSrc, /owner\[-_ \]\?admin/)
-
+  test('R2-17: static & CLI guards confirm single resolver wiring across patch workflow, UI, and bench writers', t => {
     // patch-workflow uses resolvePersonaIdentity and never defaults unparsed roles to 'member'.
     const patchSrc = readRepo('src/server/remediation/patch-workflow.ts')
     assert.match(patchSrc, /\bresolvePersonaIdentity\s*\(/)
