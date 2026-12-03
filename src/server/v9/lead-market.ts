@@ -189,7 +189,9 @@ function operationKeyFromHypothesis(h: CodeAuditHypothesis): string {
 }
 
 export class LeadMarket {
+  /** Active cap (`queued` + `in_flight`); resolved leads stop counting so closed-loop passes keep enqueuing up to `hardCapacity` (finite OOM bound). */
   readonly capacity: number
+  readonly hardCapacity: number
   private readonly leads = new Map<string, ExecutableLead>()
   private readonly dedupIndex = new Map<string, string>()
   private readonly observations: CodeObservation[] = []
@@ -208,6 +210,7 @@ export class LeadMarket {
       ? Math.floor(options.capacity)
       : MAX_LEAD_MARKET_CAPACITY
     this.capacity = Math.min(MAX_LEAD_MARKET_CAPACITY, Math.max(1, raw))
+    this.hardCapacity = Math.max(this.capacity * 4, 1000)
   }
 
   /** Current Beta(alpha, beta) posterior parameters for a vulnerability class. */
@@ -331,7 +334,7 @@ export class LeadMarket {
     lead.priorityScore = this.scoreLead(lead)
 
     let evictedId: string | undefined
-    if (this.leads.size >= this.capacity) {
+    if (this.atCapacity()) {
       const lowest = this.lowestPriorityQueued()
       if (!lowest || lowest.priorityScore >= lead.priorityScore) {
         this.truncatedCount += 1
@@ -477,6 +480,7 @@ export class LeadMarket {
   listObservations(): readonly CodeObservation[] { return this.observations }
 
   size(): number { return this.leads.size }
+  private atCapacity(): boolean { return this.leads.size >= this.hardCapacity || [...this.leads.values()].filter(l => l.status === 'queued' || l.status === 'in_flight').length >= this.capacity }
 
   frontierState(): SpendFrontierSnapshot {
     let queuedLeads = 0
@@ -546,7 +550,7 @@ export class LeadMarket {
     let seededFromFallback = 0
     if (seededFromSource === 0) {
       for (const fallbackLead of buildUnmappedEndpointSweepLeads(input.routes, input.principals, this.capacity)) {
-        if (this.leads.size >= this.capacity) break
+        if (this.atCapacity()) break
         const res = this.enqueue(fallbackLead)
         if (res.accepted && !res.deduplicated) seededFromFallback += 1
       }

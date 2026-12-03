@@ -181,6 +181,33 @@ test('2: LeadMarket orders leads by Beta-posterior value/dollar, scales to 250 c
   assert.equal(bulk.snapshot().truncatedCount, 15)
 })
 
+test('2b: LeadMarket caps ACTIVE (queued + in_flight) leads, so resolved leads never starve closed-loop route coverage, bounded by a finite hard ceiling', () => {
+  const market = new LeadMarket({ capacity: 3 })
+  assert.equal(market.hardCapacity, 1000)
+  const enqueueRoute = (i: number) => market.enqueue({ operationKey: `GET /api/route/${i}`, vulnClass: 'broken_access_control', targetOracle: 'authz' })
+  for (let i = 0; i < 3; i += 1) assert.equal(enqueueRoute(i).accepted, true)
+  assert.equal(enqueueRoute(3).accepted, false, 'active cap holds while leads are still queued')
+  // Resolve all active leads (mix of confirmed/refuted/in_flight) and keep enqueueing uncovered routes.
+  let next = 4
+  while (market.size() < market.hardCapacity) {
+    for (let k = 0; k < 3; k += 1) {
+      const lead = market.popNext()!
+      if (k === 0) market.recordConfirm(lead.id)
+      else market.recordRefute(lead.id)
+    }
+    for (let k = 0; k < 3 && market.size() < market.hardCapacity; k += 1) assert.equal(enqueueRoute(next++).accepted, true)
+    const snap = market.snapshot()
+    assert.ok(snap.totalQueued + snap.totalInFlight <= 3)
+  }
+  assert.equal(market.size(), 1000)
+  // Hard memory ceiling: free active slots but no queued lead to evict -> rejected cleanly, never grows past the ceiling.
+  for (let lead = market.popNext(); lead; lead = market.popNext()) market.recordRefute(lead.id)
+  assert.equal(enqueueRoute(next++).accepted, false)
+  assert.equal(market.size(), 1000)
+  // Default market: 250 active, hard ceiling 1000.
+  assert.equal(new LeadMarket().hardCapacity, 1000)
+})
+
 test('3: SpecialistAuditors route to reasoning pool with tactical fallback, run 4 parallel specialists, and ProofSynthesizer escalates stuck leads', async () => {
   assert.equal(SPECIALIST_AUDITORS.length, 4)
   const reasoningProfile = makeProfile({ id: 'p-reason', name: 'Reasoner', roleAffinity: 'reasoning', priority: 90 })
