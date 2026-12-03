@@ -728,12 +728,12 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   })
   const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
-  const v9OracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab') })
+  const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId)
+  const v9OracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab') })
   const v9Verifier = serializeVerifierByOrigin(createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage), {
     signal: host.signal,
     onQueued: ({ origins, waitedMs }) => { try { host.storage.event(run.id, 'v9.verify.origin_queued', `v9 verify_chain waited ${waitedMs}ms for an in-flight verify on ${origins.join(', ')}`, { assignmentId: assignment.id, origins: [...origins], waitedMs }) } catch { /* ignore if closed */ } },
   })
-  const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId)
   const v9CorroboratedVerifier = createV9CorroboratedVerifier({
     storage: host.storage, run, assignment, secrets, coverage, inScopeOrigins: approvedOrigins,
     recordedExchanges, exchangeMeta, repoDir: v9RepoDir, onConfirmed: () => { metrics.confirmedPersisted += 1 },
