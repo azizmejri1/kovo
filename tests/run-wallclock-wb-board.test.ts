@@ -28,6 +28,7 @@ import {
 import { Store } from '../src/server/store.ts'
 import type { InvestigatorAction, Option7TurnDriver } from '../src/server/v9/option7-coordinator.ts'
 import { planWhiteBoxHypothesesDetailed } from '../src/server/v9/whitebox-planner.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const MIN = 60_000
 const NO_ENV: Readonly<Record<string, string | undefined>> = {}
@@ -103,9 +104,8 @@ function wallClockEvents(store: Store, runId: string): Array<{ maxDurationMs?: n
 type WallClockProbe = { runMaxDurationMs(run: { id: string; maxDurationMs?: number }): number }
 
 test('wall-clock: Execution resolves the per-run budget once, persists it, and restores it after restart', async t => {
-  const saved = process.env.KOVO_MAX_DURATION_MS
-  delete process.env.KOVO_MAX_DURATION_MS
-  t.after(() => { if (saved === undefined) delete process.env.KOVO_MAX_DURATION_MS; else process.env.KOVO_MAX_DURATION_MS = saved })
+  const env = withEnv({ KOVO_MAX_DURATION_MS: undefined })
+  t.after(() => env[Symbol.dispose]())
   const { store, runId } = makeApprovedRun(t)
   const run = store.run(runId)
   const approvedHosts = new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin)).size

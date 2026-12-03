@@ -13,6 +13,7 @@ import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
 import { buildPersonaHeader, createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const targetOrigin = 'https://app.iso-ctrl.example'
 const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }
@@ -440,12 +441,8 @@ test('401 on an isolated control session re-mints the isolated credential withou
 })
 
 test('RequestBroker.executeHttp2Exchange (H2) isolates control sessions, caches per sessionKey, and preserves persona_vault provenance', async t => {
-  const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  t.after(() => {
-    if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+  t.after(() => env[Symbol.dispose]())
 
   const sessions = new Set<ServerHttp2Session>()
   const seenAuth: string[] = []

@@ -16,6 +16,7 @@ import {
   hasCorroboratedModernSaasLead,
 } from '../src/server/v9/probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN_A = 'http://127.0.0.1:43201'
 const ORIGIN_B = 'http://127.0.0.1:43202'
@@ -30,12 +31,7 @@ const makeRoute = (origin: string, method: string, pathTemplate: string): GridRo
 })
 
 async function withLocalLab<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  try { return await fn() } finally {
-    if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prev
-  }
+  return withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, fn)
 }
 
 describe('1: RateLimit and Retry-After header visibility in http_send', () => {

@@ -38,6 +38,7 @@ import type {
   PlaywrightCdpSession,
 } from '../src/server/boundary/browser/scoped-browser.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 // ---------------------------------------------------------------------------
 // Helpers & Fakes
@@ -776,12 +777,8 @@ describe('WS-17 H-8: SPA-compatible HttpOnly cookie and Authorization wire place
   })
 
   test('loopback proxy swaps HttpOnly cookie & Authorization placeholders strictly for allowlisted origins end-to-end', async (t: TestContext) => {
-    const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    t.after(() => {
-      if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
-    })
+    const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+    t.after(() => env[Symbol.dispose]())
 
     const allowedSrv = await startEchoServer(t)
     const offSrv = await startEchoServer(t)

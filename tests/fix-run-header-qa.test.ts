@@ -11,6 +11,7 @@ import { BrowserCaptureManager } from '../src/server/boundary/auth/browser-sessi
 import type { CaptureStreamEvent, InteractiveLoginCaptureSession } from '../src/server/boundary/auth/browser-session-auth.ts'
 import { clearQaAnomalies, listQaAnomalies } from '../src/server/qa-anomalies.ts'
 import type { QaAnomalyRecord } from '../src/server/qa-anomalies.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 
@@ -147,17 +148,17 @@ describe('RunHeader QA fixes (src/components/run/header.tsx)', () => {
 })
 
 describe('Move-4 Opt-In QA Anomaly Endpoint & Recording (scripts/serve.ts)', () => {
-  const prevEnv = process.env.KOVO_QA_ANOMALIES
+  let envStack: DisposableStack
 
   beforeEach(() => {
-    delete process.env.KOVO_QA_ANOMALIES
+    envStack = new DisposableStack()
+    envStack.use(withEnv({ KOVO_QA_ANOMALIES: undefined }))
     clearQaAnomalies()
   })
 
   afterEach(() => {
     clearQaAnomalies()
-    if (prevEnv === undefined) delete process.env.KOVO_QA_ANOMALIES
-    else process.env.KOVO_QA_ANOMALIES = prevEnv
+    envStack.dispose()
   })
 
   it('returns 404 when KOVO_QA_ANOMALIES is not "1" (and 401 when unauthenticated), with zero-overhead no-op recording', async () => {
@@ -196,7 +197,7 @@ describe('Move-4 Opt-In QA Anomaly Endpoint & Recording (scripts/serve.ts)', () 
   })
 
   it('enforces local-session auth, Origin/Sec-Fetch-Site guards, method checks, and query validation when enabled', async () => {
-    process.env.KOVO_QA_ANOMALIES = '1'
+    envStack.use(withEnv({ KOVO_QA_ANOMALIES: '1' }))
     const srv = await startLocalServer({
       fetch: () => new Response('ok', { status: 200 }),
     })
@@ -259,7 +260,7 @@ describe('Move-4 Opt-In QA Anomaly Endpoint & Recording (scripts/serve.ts)', () 
   })
 
   it('records sanitized server-side 5xx errors and unhandled throws, supports GET filters and DELETE clear', async () => {
-    process.env.KOVO_QA_ANOMALIES = '1'
+    envStack.use(withEnv({ KOVO_QA_ANOMALIES: '1' }))
     const syntheticApiKey = 'sk-or-v1-abcdefghijklmnopqrstuvwxyz0123456789'
     const srv = await startLocalServer({
       fetch(req) {
@@ -352,7 +353,7 @@ describe('Move-4 Opt-In QA Anomaly Endpoint & Recording (scripts/serve.ts)', () 
   })
 
   it('records sanitized interactive auth-capture nav_error events and ignores empty clearing error events', async () => {
-    process.env.KOVO_QA_ANOMALIES = '1'
+    envStack.use(withEnv({ KOVO_QA_ANOMALIES: '1' }))
     const fake = makeFakeCapture({
       id: 'cap_qa_test_1234',
       projectId: 'proj_qa_1',

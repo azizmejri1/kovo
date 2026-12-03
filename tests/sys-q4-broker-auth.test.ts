@@ -46,6 +46,7 @@ import type { BrowserStorageBundle, MintedPersonaSession, ResolvedPersona } from
 import { redact } from '../src/server/redact.ts'
 import { extractBearerTokenDigest, validateCallerHeaders } from '../src/server/boundary/transport/request-admission.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const APP_ORIGIN = 'https://app.q4test.example'
 const API_ORIGIN = 'https://api.q4test.example'
@@ -68,23 +69,6 @@ function makeGrant(origins: string[], overrides: Partial<Grant> = {}): Grant {
     canRead: o => allowed.has(o),
     audit: () => {},
     ...overrides,
-  }
-}
-
-async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
-  const prev: Record<string, string | undefined> = {}
-  for (const [k, v] of Object.entries(vars)) {
-    prev[k] = process.env[k]
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
   }
 }
 

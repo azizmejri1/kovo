@@ -2174,7 +2174,7 @@ async function attachWebSocketCapture(
   return session
 }
 
-export class ScopedBrowser {
+export class ScopedBrowser implements AsyncDisposable {
   private readonly broker: RequestBroker
   private readonly options: ScopedBrowserOptions
   private poolBrowser: PlaywrightBrowserLike | null = null
@@ -2187,6 +2187,7 @@ export class ScopedBrowser {
   private pooledCreating = 0
   private readonly poolSlotWaiters: PoolSlotWaiter[] = []
   private readonly runActiveLeases = new Map<string, number>()
+  private disposal: Promise<void> | null = null
   private readonly poolStats: BrowserPoolStats = {
     launches: 0, contextsCreated: 0, contextsClosed: 0, pagesCreated: 0, activeContexts: 0,
   }
@@ -3282,6 +3283,15 @@ export class ScopedBrowser {
     }
   }
 
+  /**
+   * `RunScope` / `await using` teardown: delegates to {@link close} exactly once (concurrent and repeated
+   * disposals share one promise), so pooled pages/contexts, Chromium, and the loopback proxy close in LIFO
+   * order with the rest of the run's resources and never hang a completed run.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    this.disposal ??= this.close()
+    return this.disposal
+  }
 
   async visitPage(req: BrowserVisitRequest, grant: Grant, signal: AbortSignal): Promise<BrowserVisitResult> {
     const tier = grant.tier ?? 1

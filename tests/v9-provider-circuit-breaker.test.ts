@@ -15,6 +15,7 @@ import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-setti
 import { providerPool } from '../src/server/runtime/llm/provider.ts'
 import { ProviderCircuitBreakerRouter } from '../src/server/v9/provider-circuit-breaker.ts'
 import type { ProviderCircuitFailureInput } from '../src/server/v9/provider-circuit-breaker.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const T0 = 1_000_000
 
@@ -369,15 +370,13 @@ async function startUpstream(name: string, mode: { rateLimited: boolean }) {
 
 describe('V9-A5 providerPool integration (loopback)', () => {
   test('shared router pins sessions across turns, trips OPEN on a 429 burst, and fails over to the backup', async t => {
-    const prevLocal = process.env.KOVO_ALLOW_LOCAL_MODEL
-    process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
+    const env = withEnv({ KOVO_ALLOW_LOCAL_MODEL: '1' })
     const primaryMode = { rateLimited: false }
     const primary = await startUpstream('primary', primaryMode)
     const backup = await startUpstream('backup', { rateLimited: false })
     t.after(async () => {
       await Promise.all([primary.close(), backup.close()])
-      if (prevLocal === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-      else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocal
+      env[Symbol.dispose]()
     })
     const profiles = [makeProfile('lb-primary', primary.port, 300), makeProfile('lb-backup', backup.port, 100)]
     const { clock, router } = clockedRouter()

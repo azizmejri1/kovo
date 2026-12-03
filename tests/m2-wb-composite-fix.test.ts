@@ -44,6 +44,7 @@ import {
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -114,24 +115,12 @@ function makeGrant(origin: string, personas: ResolvedPersona[] = [], secrets: Ar
 }
 
 async function withSdkContext<T>(rpc: VerifyRpcServer, fn: (ctx: VerifyContext) => Promise<T>): Promise<T> {
-  const prev = {
-    sock: process.env[VERIFY_RPC_SOCKET_ENV],
-    tok: process.env[VERIFY_RPC_TOKEN_ENV],
-    ctx: process.env[VERIFY_RPC_CONTEXT_ENV],
-    nonce: process.env[VERIFY_NONCE_ENV],
-  }
-  process.env[VERIFY_RPC_SOCKET_ENV] = rpc.socketPath
-  process.env[VERIFY_RPC_TOKEN_ENV] = join(rpc.hostDir, 'token')
-  process.env[VERIFY_RPC_CONTEXT_ENV] = join(rpc.hostDir, 'context.json')
-  process.env[VERIFY_NONCE_ENV] = rpc.nonce
-  try {
-    return await fn(new VerifyContext())
-  } finally {
-    if (prev.sock === undefined) delete process.env[VERIFY_RPC_SOCKET_ENV]; else process.env[VERIFY_RPC_SOCKET_ENV] = prev.sock
-    if (prev.tok === undefined) delete process.env[VERIFY_RPC_TOKEN_ENV]; else process.env[VERIFY_RPC_TOKEN_ENV] = prev.tok
-    if (prev.ctx === undefined) delete process.env[VERIFY_RPC_CONTEXT_ENV]; else process.env[VERIFY_RPC_CONTEXT_ENV] = prev.ctx
-    if (prev.nonce === undefined) delete process.env[VERIFY_NONCE_ENV]; else process.env[VERIFY_NONCE_ENV] = prev.nonce
-  }
+  return await withEnv({
+    [VERIFY_RPC_SOCKET_ENV]: rpc.socketPath,
+    [VERIFY_RPC_TOKEN_ENV]: join(rpc.hostDir, 'token'),
+    [VERIFY_RPC_CONTEXT_ENV]: join(rpc.hostDir, 'context.json'),
+    [VERIFY_NONCE_ENV]: rpc.nonce,
+  }, () => fn(new VerifyContext()))
 }
 
 // ============================================================================

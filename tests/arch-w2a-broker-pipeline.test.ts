@@ -51,6 +51,7 @@ import type {
   Transport,
 } from '../src/server/boundary/transport/spi.ts'
 import { GlobalKillSwitch, KillSwitchTrippedError } from '../src/server/kill-switch.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }
@@ -488,12 +489,8 @@ test('W2-A RequestBroker WS: probeWebsocket runs the ws pipeline with redaction 
 })
 
 test('W2-A RequestBroker H2: executeHttp2Exchange dials the pinned loopback HTTP/2 fixture through the h2 transport', async t => {
-  const previousLocalLab = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  t.after(() => {
-    if (previousLocalLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = previousLocalLab
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+  t.after(() => env[Symbol.dispose]())
   const sessions = new Set<ServerHttp2Session>()
   const server = createH2Server()
   server.on('session', s => { sessions.add(s); s.once('close', () => sessions.delete(s)) })

@@ -24,6 +24,7 @@ import {
   provider,
   type ProviderConfig,
 } from '../src/server/runtime/llm/provider.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function makeProviderConfig(endpoint: string, overrides: Partial<ProviderConfig> = {}): ProviderConfig {
   return {
@@ -47,18 +48,9 @@ describe('R10 Move 4: Provider stream stall defaults and overrides', () => {
   })
 
   test('honors explicit option overrides and env overrides for first-event and idle timeouts', async t => {
-    const prevLocal = process.env.KOVO_ALLOW_LOCAL_MODEL
-    const prevFirst = process.env.KOVO_PROVIDER_FIRST_EVENT_TIMEOUT_MS
-    const prevIdle = process.env.KOVO_PROVIDER_IDLE_TIMEOUT_MS
-    process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-    t.after(() => {
-      if (prevLocal === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-      else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocal
-      if (prevFirst === undefined) delete process.env.KOVO_PROVIDER_FIRST_EVENT_TIMEOUT_MS
-      else process.env.KOVO_PROVIDER_FIRST_EVENT_TIMEOUT_MS = prevFirst
-      if (prevIdle === undefined) delete process.env.KOVO_PROVIDER_IDLE_TIMEOUT_MS
-      else process.env.KOVO_PROVIDER_IDLE_TIMEOUT_MS = prevIdle
-    })
+    const envStack = new DisposableStack()
+    envStack.use(withEnv({ KOVO_ALLOW_LOCAL_MODEL: '1' }))
+    t.after(() => envStack.dispose())
 
     // Hang before response headers so firstEventTimeoutMs fires predictably.
     const hangServer = createServer((req) => {
@@ -73,8 +65,7 @@ describe('R10 Move 4: Provider stream stall defaults and overrides', () => {
     const cfg = makeProviderConfig(`http://127.0.0.1:${port}`)
 
     // (a) Env override works when option is omitted.
-    process.env.KOVO_PROVIDER_FIRST_EVENT_TIMEOUT_MS = '120'
-    process.env.KOVO_PROVIDER_IDLE_TIMEOUT_MS = '250'
+    envStack.use(withEnv({ KOVO_PROVIDER_FIRST_EVENT_TIMEOUT_MS: '120', KOVO_PROVIDER_IDLE_TIMEOUT_MS: '250' }))
     const envProv = provider(cfg, 'worker-investigation', { maxTransportRetries: 0 })
     const t0 = Date.now()
     const envStream = envProv.models.stream(
@@ -88,7 +79,7 @@ describe('R10 Move 4: Provider stream stall defaults and overrides', () => {
     assert.ok(envElapsed < 1_500, `expected env firstEventTimeoutMs (~120ms) abort, took ${envElapsed}ms`)
 
     // (b) Explicit option override takes precedence over a long env value.
-    process.env.KOVO_PROVIDER_FIRST_EVENT_TIMEOUT_MS = '30000'
+    envStack.use(withEnv({ KOVO_PROVIDER_FIRST_EVENT_TIMEOUT_MS: '30000' }))
     const optProv = provider(cfg, 'worker-investigation', {
       firstEventTimeoutMs: 110,
       idleTimeoutMs: 250,

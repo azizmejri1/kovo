@@ -35,6 +35,7 @@ import {
   resolveRunPersonas,
 } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const localRequire = createRequire(import.meta.url)
@@ -439,12 +440,8 @@ test('actions-auth-capture.ts has zero top-level ./server/* imports and PersonaF
 // ---------------------------------------------------------------------------
 
 test('/_kovo/auth-capture/start blocks loopback/private/HTTP origins on public projects even if KOVO_ALLOW_LOCAL_LAB=1', async t => {
-  const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  t.after(() => {
-    if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+  t.after(() => env[Symbol.dispose]())
 
   const dir = mkdtempSync(join(tmpdir(), 'kovo-u2-ssrf-scope-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))

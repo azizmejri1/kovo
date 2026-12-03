@@ -12,25 +12,9 @@ import type { Grant, PublicAddress, RawHttpResponse, Transport } from '../src/se
 import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
 import { createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }
-
-async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
-  const prev: Record<string, string | undefined> = {}
-  for (const [k, v] of Object.entries(vars)) {
-    prev[k] = process.env[k]
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
-}
 
 async function loopbackFixture(
   handler: (req: IncomingMessage, body: string, res: ServerResponse) => void | Promise<void>,

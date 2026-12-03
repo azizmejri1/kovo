@@ -33,19 +33,15 @@ import { V9_MODEL_REQUIRED_CODE } from '../src/server/v9/index.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer, type MockReply } from './sim/mock-provider.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const V8_LEAK_EVENTS = ['planner.round', 'scheduler.dispatch', 'invariants.wave1_chains_seeded', 'deterministic_lane.tier_a_seeded'] as const
 const V9_WORKER_TITLE_RE = /^(?:Phase-0 Surface Discovery|Option 7 v9 Engine|Option 7 v9 · .+)$/
 const OPEN_STEP = new Set(['pending', 'ready', 'blocked', 'running'])
 
 function applyEnv(vars: Readonly<Record<string, string | undefined>>): () => void {
-  const prev = new Map<string, string | undefined>()
-  for (const [k, v] of Object.entries(vars)) {
-    prev.set(k, process.env[k])
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  return () => { for (const [k, v] of prev) { if (v === undefined) delete process.env[k]; else process.env[k] = v } }
+  const env = withEnv(vars)
+  return () => env[Symbol.dispose]()
 }
 
 type EventRow = { id: number; kind: string; message: string; detail: Record<string, unknown> | null }

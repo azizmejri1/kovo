@@ -17,6 +17,7 @@ import {
   startGithubDeviceFlow,
   syncGithubRepos,
 } from '../src/server/remediation/github-connector.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function tempDataDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix))
@@ -48,8 +49,7 @@ async function startMockGithubServer(handler: (
 
 test('GitHub App Device Flow end-to-end: start -> pending -> slow_down -> authorized -> 0600 vault -> repo discovery', async () => {
   const dataDir = tempDataDir('kovo-gh-device-')
-  const prevEnvClientId = process.env.KOVO_GITHUB_CLIENT_ID
-  delete process.env.KOVO_GITHUB_CLIENT_ID
+  const clientIdEnv = withEnv({ KOVO_GITHUB_CLIENT_ID: undefined })
 
   const testClientId = 'Iv23liTESTCLIENTID001'
   const secretDeviceCode = 'dc_super_secret_device_code_never_expose_998877'
@@ -274,8 +274,7 @@ test('GitHub App Device Flow end-to-end: start -> pending -> slow_down -> author
     assert.equal(afterClear.clientIdSource, 'vault')
   } finally {
     await server.close()
-    if (prevEnvClientId === undefined) delete process.env.KOVO_GITHUB_CLIENT_ID
-    else process.env.KOVO_GITHUB_CLIENT_ID = prevEnvClientId
+    clientIdEnv[Symbol.dispose]()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
@@ -395,8 +394,7 @@ test('automatic silent refresh rotates near-expiry token via grant_type=refresh_
 
 test('device flow handles expired_token, access_denied, cancellation, and KOVO_GITHUB_CLIENT_ID env var', async () => {
   const dataDir = tempDataDir('kovo-gh-edge-')
-  const prevEnvClientId = process.env.KOVO_GITHUB_CLIENT_ID
-  process.env.KOVO_GITHUB_CLIENT_ID = 'Iv23liENVCLIENTID99'
+  const clientIdEnv = withEnv({ KOVO_GITHUB_CLIENT_ID: 'Iv23liENVCLIENTID99' })
 
   let mode: 'expired' | 'denied' = 'expired'
   const server = await startMockGithubServer((req, body, res) => {
@@ -451,8 +449,7 @@ test('device flow handles expired_token, access_denied, cancellation, and KOVO_G
     assert.equal(res3.status, 'expired')
   } finally {
     await server.close()
-    if (prevEnvClientId === undefined) delete process.env.KOVO_GITHUB_CLIENT_ID
-    else process.env.KOVO_GITHUB_CLIENT_ID = prevEnvClientId
+    clientIdEnv[Symbol.dispose]()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })

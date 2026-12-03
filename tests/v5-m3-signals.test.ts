@@ -19,14 +19,10 @@ import {
   profileCaps,
 } from '../scripts/benchmark-probes.ts'
 import type { DiscoveredEndpoint } from '../scripts/benchmark-probes.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 async function withLocalLab<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  try { return await fn() } finally {
-    if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prev
-  }
+  return await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, fn)
 }
 
 async function fixture(handler: (req: IncomingMessage, res: ServerResponse) => void) {

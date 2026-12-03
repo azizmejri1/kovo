@@ -34,6 +34,7 @@ import {
   parseComposeInWorker,
   runUntrustedTask,
 } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 test('parseComposeInWorker parses valid compose YAML in worker_threads and preserves ComposeParseError', async t => {
   t.after(async () => {
@@ -66,8 +67,7 @@ test('parseComposeInWorker parses valid compose YAML in worker_threads and prese
   assert.equal(workerDoc.services[1].normalized.environment?.LOG_LEVEL, 'info')
 
   // Host process.env must never leak into the worker even if passed directly.
-  const prevLeakTest = process.env.KOVO_TEST_HOST_SECRET
-  process.env.KOVO_TEST_HOST_SECRET = 'do-not-leak'
+  const leakEnv = withEnv({ KOVO_TEST_HOST_SECRET: 'do-not-leak' })
   try {
     await assert.rejects(
       () => parseComposeInWorker(
@@ -77,8 +77,7 @@ test('parseComposeInWorker parses valid compose YAML in worker_threads and prese
       err => err instanceof ComposeParseError && /KOVO_TEST_HOST_SECRET/.test(err.message),
     )
   } finally {
-    if (prevLeakTest === undefined) delete process.env.KOVO_TEST_HOST_SECRET
-    else process.env.KOVO_TEST_HOST_SECRET = prevLeakTest
+    leakEnv[Symbol.dispose]()
   }
 
   // Verify ComposeParseError lineNumber is preserved across worker IPC.
@@ -315,8 +314,7 @@ test('ContainerSupervisor tracks owner-PID labels, skips live sibling PIDs, and 
   assert.equal(store.listLabContainers('run-store-orphan').length, 0)
 
   // LabRunner started with the supervisor stamps dev.kovo.owner-pid onto launched containers.
-  const prevAllow = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
   try {
     const runner = new LabRunner({ supervisor })
     const handle = await runner.startLabTarget({
@@ -340,8 +338,7 @@ test('ContainerSupervisor tracks owner-PID labels, skips live sibling PIDs, and 
     assert.equal(supervisor.hasActiveRun('run-supervised-1'), false)
     assert.ok(removedContainers.includes(handle.containerName))
   } finally {
-    if (prevAllow === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevAllow
+    labEnv[Symbol.dispose]()
   }
 })
 

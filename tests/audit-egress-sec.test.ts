@@ -85,6 +85,7 @@ import {
 } from '../src/server/boundary/browser/scoped-browser.ts'
 import type { PlaywrightBrowserLike } from '../src/server/boundary/browser/scoped-browser.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -306,15 +307,11 @@ describe('C3: provider.ts SSRF, DNS rebinding, and domain.ts endpoint hardening'
   })
 
   test('provider.ts blocks 127.0.0.1 by default, allows only with KOVO_ALLOW_LOCAL_MODEL=1 or mock fetch, and blocks RFC1918/ULA/metadata/DNS-rebinding', async t => {
-    const prevLocal = process.env.KOVO_ALLOW_LOCAL_MODEL
-    const prevOffline = process.env.KOVO_OFFLINE
-    delete process.env.KOVO_ALLOW_LOCAL_MODEL
-    delete process.env.KOVO_OFFLINE
+    const env = withEnv({ KOVO_ALLOW_LOCAL_MODEL: undefined, KOVO_OFFLINE: undefined })
+    let localModelEnv: Disposable | undefined
     t.after(() => {
-      if (prevLocal === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-      else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocal
-      if (prevOffline === undefined) delete process.env.KOVO_OFFLINE
-      else process.env.KOVO_OFFLINE = prevOffline
+      localModelEnv?.[Symbol.dispose]()
+      env[Symbol.dispose]()
     })
 
     let hits = 0
@@ -361,7 +358,7 @@ describe('C3: provider.ts SSRF, DNS rebinding, and domain.ts endpoint hardening'
     assert.deepEqual(mockFetchRes, { ok: true })
 
     // 3) With KOVO_ALLOW_LOCAL_MODEL=1, 127.0.0.1 loopback streams cleanly via EgressGateway.egressFetchStream
-    process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
+    localModelEnv = withEnv({ KOVO_ALLOW_LOCAL_MODEL: '1' })
     const localOk = await testProvider({
       endpoint: `${mockServer.origin}/v1`,
       model: 'local-mock',
@@ -602,12 +599,8 @@ describe('C5, H9, H10-egress: EgressGateway proxy auth, limits, HTTP/2 decompres
 
 describe('C5 & H9: ScopedBrowser isolation, cookie filtering, ScopePolicy, WS guard & persona-auth form proxy', () => {
   test('C5: ScopedBrowser pooled contexts isolate per-context proxy credentials (Context A never inherits Context B allowLocalLab/origins)', async t => {
-    const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    t.after(() => {
-      if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
-    })
+    const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+    t.after(() => env[Symbol.dispose]())
 
     const proxyConfigs: Array<{ server: string; username: string; password: string }> = []
     let releaseContextB!: () => void

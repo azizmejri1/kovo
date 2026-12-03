@@ -37,6 +37,7 @@ import { RUN_WORKER_CONCURRENCY_HARD_CEILINGS, STARTUP_CONCURRENCY_DEFAULTS } fr
 const DEFAULT_AUTH_CONCURRENCY = STARTUP_CONCURRENCY_DEFAULTS.authConcurrency
 const DEFAULT_REPO_SYNC_CONCURRENCY = STARTUP_CONCURRENCY_DEFAULTS.repoSyncConcurrency
 import { Store, type Run } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
@@ -335,9 +336,8 @@ test('joinScanStartRepoSync consumes an in-flight prefetch; a failed/aborted pre
 
   // A supervised prefetch that aborted resolves `undefined`: join falls back to its own sync.
   prefetchScanStartRepoSync(store, run, () => Promise.resolve(undefined))
-  const previous = process.env.KOVO_SKIP_SCAN_REPO_SYNC
-  process.env.KOVO_SKIP_SCAN_REPO_SYNC = '1'
-  t.after(() => { if (previous === undefined) delete process.env.KOVO_SKIP_SCAN_REPO_SYNC; else process.env.KOVO_SKIP_SCAN_REPO_SYNC = previous })
+  const env = withEnv({ KOVO_SKIP_SCAN_REPO_SYNC: '1' })
+  t.after(() => env[Symbol.dispose]())
   assert.equal((await joinScanStartRepoSync(store, run, new AbortController().signal)).status, 'skipped_opt_out')
 })
 

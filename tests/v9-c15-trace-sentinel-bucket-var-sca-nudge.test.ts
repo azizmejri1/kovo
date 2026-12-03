@@ -24,6 +24,7 @@ import { renderVerifyCorroboratedReminder } from '../src/server/v9/probing-helpe
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { keepReplayHeader } from '../src/server/v9/replay-header-policy.ts'
 import { parseCodeGuidedFields, promoteDeterministicHypotheses } from '../src/server/v9/whitebox-app-auditor.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN = 'https://app.example.com'
 const SENTINEL = `Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL}`
@@ -181,9 +182,8 @@ describe('C15-A 3: SCA metadata, concrete SCA routes, and verify_corroborated re
     const principals: GridPrincipal[] = [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false } as GridPrincipal]
     const lead = { id: 'wb_det_sca_1', origin, method: 'GET', pathTemplate: '/api/users/profile', routeOrAction: 'GET /api/users/profile', assetKey: 'identity_access', category: 'identity_access', priority: 94, summary: 'confirmed config match', evidenceSource: 'sca_config', packageName: 'example-auth-lib', advisoryId: 'GHSA-xxxx-yyyy-zzzz', file: 'svc/package.json' }
     const hints: string[] = [], nudges: string[] = []
-    const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    try {
+    {
+      using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
       await runOption7V9Engine({
         runId: 'run_c15_corroborated_nudge', routes, principals, maxTurnsPerBranch: 12, assetConcurrency: 1,
         codeAuditHypotheses: [lead as unknown as CodeAuditHypothesis],
@@ -196,9 +196,6 @@ describe('C15-A 3: SCA metadata, concrete SCA routes, and verify_corroborated re
           return req.turn <= 11 ? [{ tool: 'http_send', principalId: 'anon', origin, method: 'GET', path: `/api/users/profile?n=${req.turn}` }] : [{ tool: 'complete', summary: 'done' }]
         },
       })
-    } finally {
-      if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prev
     }
     assert.ok(hints.some(h => h.includes('verify_corroborated') && h.includes('sca_corroborated_cve')), JSON.stringify(hints.slice(0, 3)))
     assert.ok(nudges.length > 0 && nudges.every(n => n.includes('verify_corroborated') && n.includes('sca_corroborated_cve')), JSON.stringify(nudges))

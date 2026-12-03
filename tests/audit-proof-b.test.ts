@@ -62,6 +62,7 @@ import type {
   WorkerSessionOptions,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -983,14 +984,9 @@ test('M-2: signed bundle binds algorithm & keyId, enforces receiptCount, validat
   // Non-Ed25519 PEM in KOVO_RECEIPT_SIGNING_KEY must throw!
   const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 })
   const rsaPem = rsa.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
-  const prevEnv = process.env.KOVO_RECEIPT_SIGNING_KEY
-  process.env.KOVO_RECEIPT_SIGNING_KEY = rsaPem
-  try {
+  withEnv({ KOVO_RECEIPT_SIGNING_KEY: rsaPem }, () => {
     assert.throws(() => exportRunReceiptBundle(storage, runId), /Ed25519/i)
-  } finally {
-    if (prevEnv !== undefined) process.env.KOVO_RECEIPT_SIGNING_KEY = prevEnv
-    else delete process.env.KOVO_RECEIPT_SIGNING_KEY
-  }
+  })
 
   // buildPortableCompositeReceiptRecord without verification defaults confirmed to false.
   const dummyComposite: CompositeProofReceipt = {
@@ -1029,12 +1025,8 @@ test('M-2: signed bundle binds algorithm & keyId, enforces receiptCount, validat
 test('M-3b: agent-script-proof checks terminalEndpoint & terminalOracleFamily agreement, enforces hasConfirmedProof when vulnClass is empty, and aligns staging root with KOVO_CONTAINER_SCRATCH_DIR', async (t) => {
   const origin = 'http://127.0.0.1:4304'
   const scratchRoot = makeTempDir('m3b-scratch', t)
-  const prevScratch = process.env.KOVO_CONTAINER_SCRATCH_DIR
-  process.env.KOVO_CONTAINER_SCRATCH_DIR = scratchRoot
-  t.after(() => {
-    if (prevScratch !== undefined) process.env.KOVO_CONTAINER_SCRATCH_DIR = prevScratch
-    else delete process.env.KOVO_CONTAINER_SCRATCH_DIR
-  })
+  const env = withEnv({ KOVO_CONTAINER_SCRATCH_DIR: scratchRoot })
+  t.after(() => env[Symbol.dispose]())
 
   const observedRpcDirs: string[] = []
   let attemptCounter = 0

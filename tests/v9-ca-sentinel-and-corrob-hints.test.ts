@@ -26,6 +26,7 @@ import {
 } from '../src/server/v9/probing-helpers.ts'
 import { renderAssetOwnerSystemPrompt, renderWritePersonaRetryHint } from '../src/server/v9/prompt-views.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN_A = 'https://alpha.example.test'
 const ORIGIN_B = 'https://beta.example.test'
@@ -122,9 +123,8 @@ describe('CA-W1 2: proactive anon 401/403 sentinel nudge', () => {
       category: 'documents_storage', priority: 95, summary: 'header_presence_only guard', anomalyKind: 'missing_gateway_vs_siblings', authStrength: 'header_presence_only',
     } as unknown as CodeAuditHypothesis
     const results: Array<{ turn: number; status?: number; retryHint?: string }> = []
-    const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    try {
+    {
+      using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
       await runOption7V9Engine({
         runId: 'run_ca_w1_sentinel_hint',
         allowedOrigins: [originTarget],
@@ -155,9 +155,6 @@ describe('CA-W1 2: proactive anon 401/403 sentinel nudge', () => {
           return [{ tool: 'complete', summary: 'done' }]
         },
       })
-    } finally {
-      if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prev
     }
     const t1 = results.find(r => r.turn === 1)
     assert.equal(t1?.status, 401)
@@ -200,9 +197,8 @@ describe('CA-W1 3: renderVerifyCorroboratedReminder concrete SCA, signed-URL, an
     } as unknown as CodeAuditHypothesis
     const verifyHints: string[] = []
     const nudges: string[] = []
-    const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    try {
+    {
+      using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
       await runOption7V9Engine({
         runId: 'run_ca_w1_sca_exact',
         allowedOrigins: [origin],
@@ -227,9 +223,6 @@ describe('CA-W1 3: renderVerifyCorroboratedReminder concrete SCA, signed-URL, an
           return req.turn <= 11 ? [{ tool: 'http_send', principalId: 'anon', origin, method: 'GET', path: `/api/health?n=${req.turn}` }] : [{ tool: 'complete', summary: 'done' }]
         },
       })
-    } finally {
-      if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prev
     }
     assert.ok(verifyHints.some(h => h.includes('CVE-2026-99999') && h.includes('acme-pkg')), JSON.stringify(verifyHints.slice(0, 2)))
     assert.ok(nudges.length > 0 && nudges.every(n => n.includes('CVE-2026-99999') && n.includes('acme-pkg')), JSON.stringify(nudges))

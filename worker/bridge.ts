@@ -3,10 +3,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, extname, join, relative } from 'node:path'
+import { dirname, extname, join, posix as posixPath, relative } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { Bash, InMemoryFs, MountableFs, OverlayFs } from 'just-bash'
+import { Bash, defineCommand, InMemoryFs, MountableFs, OverlayFs, type Command } from 'just-bash'
 import { buildCallGraphFromFiles, runAnalyzer } from './analyzers.ts'
 import type {
   AstVerifyRequest,
@@ -249,7 +249,7 @@ function ensureRuntimeDirs() {
 function execTool(
   cmd: string,
   args: string[],
-  opts: { cwd?: string; timeoutMs: number; maxBytes?: number; env?: Record<string, string> },
+  opts: { cwd?: string; timeoutMs: number; maxBytes?: number; env?: Record<string, string>; signal?: AbortSignal },
 ): Promise<ToolExecResult> {
   ensureRuntimeDirs()
   const startedAt = Date.now()
@@ -268,9 +268,11 @@ function execTool(
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
+    const onAbort = () => { try { child.kill('SIGKILL') } catch { /* ignore */ } }
     const finish = (exitCode: number) => {
       if (settled) return
       settled = true
+      opts.signal?.removeEventListener('abort', onAbort)
       clearTimeout(timer)
       if (killTimer) clearTimeout(killTimer)
       resolve({
@@ -292,6 +294,8 @@ function execTool(
       killTimer.unref()
     }, opts.timeoutMs)
     timer.unref()
+    if (opts.signal?.aborted) onAbort()
+    else opts.signal?.addEventListener('abort', onAbort, { once: true })
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (stdoutLen >= maxBytes) return
@@ -315,6 +319,99 @@ function execTool(
       finish(timedOut ? 124 : (code ?? 1))
     })
   })
+}
+
+// ============================================================================
+// repo_bash structural search: read-only `ast-grep` / `sg` inside the just-bash sandbox
+// ============================================================================
+
+/** Names registered as just-bash commands; mirrors the host `REPO_BASH_READONLY_COMMANDS` ast-grep entries. */
+export const WORKER_AST_GREP_COMMANDS: readonly string[] = Object.freeze(['ast-grep', 'sg'])
+/** Rewrite / interactive flags refused defense-in-depth (the `/repos` overlay and container rootfs are read-only anyway). */
+const AST_GREP_WRITE_FLAGS: ReadonlySet<string> = new Set(['-U', '--update-all', '-i', '--interactive', '-r', '--rewrite', '--fix'])
+/** Subcommands that write files, start servers, or run rule tests; only `run` (default) / `scan` / help are useful here. */
+const AST_GREP_DENIED_SUBCOMMANDS: ReadonlySet<string> = new Set(['new', 'lsp', 'test', 'completions'])
+/** Flags whose next argument is a value (not a search path). Unknown flags fall through and any trailing path is confined. */
+const AST_GREP_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-p', '--pattern', '-l', '--lang', '--selector', '--strictness', '--globs', '-j', '--threads', '--color', '-A', '--after',
+  '-B', '--before', '-C', '--context', '--no-ignore', '--heading', '--inline-rules', '--filter', '--format', '--report-style',
+  '--max-results',
+])
+/** Flags whose value is a file read by ast-grep; the value must stay inside `/repos` like any search path. */
+const AST_GREP_PATH_VALUE_FLAGS: ReadonlySet<string> = new Set(['-c', '--config', '--rule'])
+const AST_GREP_SHORT_VALUE_CHARS = new Set(['p', 'l', 'j', 'A', 'B', 'C', 'c'])
+const AST_GREP_MAX_TIMEOUT_MS = 60_000
+
+/**
+ * Validate an `ast-grep` / `sg` argv for read-only structural search: refuses rewrite / interactive flags (including
+ * clustered short flags), file-writing / server subcommands, and any search path or rule/config file outside `/repos`.
+ * Returns the error message, or `undefined` when the invocation is read-only and confined. `cwd` is the virtual cwd.
+ */
+export function astGrepInvocationViolation(name: string, args: readonly string[], cwd: string): string | undefined {
+  const confined = (raw: string): boolean => {
+    const abs = posixPath.normalize(posixPath.isAbsolute(raw) ? raw : posixPath.join(cwd, raw))
+    return abs === REPOS_ROOT || abs.startsWith(`${REPOS_ROOT}/`)
+  }
+  if (!confined(cwd)) return `${name}: structural search runs only inside ${REPOS_ROOT} (cd ${REPOS_ROOT}/<repo> first)`
+  let positionalOnly = false
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!
+    if (!positionalOnly && arg === '--') { positionalOnly = true; continue }
+    if (!positionalOnly && arg.startsWith('--')) {
+      const eq = arg.indexOf('=')
+      const flag = eq >= 0 ? arg.slice(0, eq) : arg
+      if (AST_GREP_WRITE_FLAGS.has(flag)) return `readonly_violation: ${name} ${flag} rewrites source; use ${name} run --pattern / scan --json for read-only matches`
+      if (AST_GREP_PATH_VALUE_FLAGS.has(flag)) {
+        const value = eq >= 0 ? arg.slice(eq + 1) : args[++i]
+        if (value === undefined || !confined(value)) return `${name}: ${flag} must name a file inside ${REPOS_ROOT}`
+      } else if (eq < 0 && AST_GREP_VALUE_FLAGS.has(flag)) i += 1
+      continue
+    }
+    if (!positionalOnly && arg.startsWith('-') && arg.length > 1) {
+      if (AST_GREP_WRITE_FLAGS.has(arg)) return `readonly_violation: ${name} ${arg} rewrites source; use ${name} run --pattern / scan --json for read-only matches`
+      const head = arg[1]!
+      if (AST_GREP_SHORT_VALUE_CHARS.has(head)) {
+        const value = arg.length > 2 ? arg.slice(2) : args[++i]
+        if (head === 'c' && (value === undefined || !confined(value))) return `${name}: -c must name a file inside ${REPOS_ROOT}`
+        continue
+      }
+      // Clustered boolean short flags (`-Ui`): refuse when any member is a rewrite / interactive flag.
+      for (const ch of arg.slice(1)) {
+        if (AST_GREP_WRITE_FLAGS.has(`-${ch}`)) return `readonly_violation: ${name} -${ch} rewrites source; use ${name} run --pattern / scan --json for read-only matches`
+      }
+      continue
+    }
+    if (i === 0 && AST_GREP_DENIED_SUBCOMMANDS.has(arg)) return `${name}: subcommand '${arg}' is not available in read-only repo_bash (use run / scan)`
+    if (i === 0 && (arg === 'run' || arg === 'scan' || arg === 'help')) continue
+    if (!confined(arg)) return `${name}: search path '${arg.slice(0, 120)}' is outside ${REPOS_ROOT}`
+  }
+  return undefined
+}
+
+export interface AstGrepCommandOptions {
+  /** Real directory backing the virtual `/repos` mount (the container's read-only `/repos` by default). */
+  readonly reposRoot?: string
+  /** Process runner seam (tests); defaults to spawning the worker image's `/usr/local/bin/<name>`. */
+  readonly run?: (name: string, args: string[], opts: { cwd: string; timeoutMs: number; signal?: AbortSignal }) => Promise<ToolExecResult>
+}
+
+/**
+ * just-bash commands for read-only structural search: `ast-grep` / `sg` spawn the real binary (no network: the container
+ * runs `--network none --read-only`) with the virtual `/repos/...` cwd mapped onto the read-only repos mount. Arguments are
+ * validated by {@link astGrepInvocationViolation} first; exit codes (1 = no match) pass through unchanged.
+ */
+export function createAstGrepCommands(options: AstGrepCommandOptions = {}): Command[] {
+  const reposRoot = options.reposRoot ?? REPOS_ROOT
+  const run = options.run ?? ((name, args, opts) => execTool(name, args, opts))
+  return WORKER_AST_GREP_COMMANDS.map(name => defineCommand(name, async (args, ctx) => {
+    const violation = astGrepInvocationViolation(name, args, ctx.cwd)
+    if (violation) return { stdout: '', stderr: `${violation}\n`, exitCode: 2 }
+    const rel = posixPath.relative(REPOS_ROOT, posixPath.normalize(ctx.cwd))
+    const timeoutMs = Math.max(1_000, Math.min(AST_GREP_MAX_TIMEOUT_MS, ctx.limits?.maxExecutionTimeMs ?? AST_GREP_MAX_TIMEOUT_MS))
+    const res = await run(name, [...args], { cwd: rel ? join(reposRoot, rel) : reposRoot, timeoutMs, ...(ctx.signal ? { signal: ctx.signal } : {}) })
+    const stderr = res.timedOut ? `${res.stderr}${name}: timed out after ${timeoutMs}ms\n` : res.stderr
+    return { stdout: res.stdout, stderr, exitCode: res.exitCode }
+  }))
 }
 
 // ============================================================================
@@ -1719,6 +1816,7 @@ async function createSandbox(maxExecutionTimeMs = MAX_EXEC_TIMEOUT_MS) {
     },
     python: false,
     javascript: false,
+    customCommands: createAstGrepCommands(),
   })
   return { inputDirectory, scratch, shell }
 }

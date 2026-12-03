@@ -15,6 +15,7 @@ import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
 import type { TrivyRunner } from '../src/server/v9/sca-lockfile-scanner.ts'
 import { executeReadSource } from '../src/server/v9/source-tools.ts'
 import { runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT, type WhiteBoxStaticMatrixStats } from '../src/server/v9/whitebox-pipeline.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const WEB = 'https://web.example.test', API = 'https://api.example.test'
 const PLANNER_TOOL = 'submit_whitebox_hypotheses'
@@ -220,8 +221,7 @@ test('WB-4 pipeline: Turborepo split -> static matrix + sibling diff + SCA x con
 
 test('WB-4 live hook: maybeRunV9Option7Engine runs the pipeline, emits wb_static_matrix (counts only), feeds Wave-1 host briefs', async () => {
   const root = buildTurborepo()
-  const prevTrivy = process.env.KOVO_SCA_TRIVY
-  process.env.KOVO_SCA_TRIVY = '0'
+  using _env = withEnv({ KOVO_SCA_TRIVY: '0' })
   try {
     const events: Array<{ kind: string; message: string; detail?: Record<string, unknown> }> = []
     const log: DriverLog = { plannerBranches: [], plannerPrompts: [], investigatorSystems: [] }
@@ -261,8 +261,6 @@ test('WB-4 live hook: maybeRunV9Option7Engine runs the pipeline, emits wb_static
     assert.ok(log.investigatorSystems.some(s => s.includes('source=sibling_diff') && s.includes('/api/invoices/export')),
       'Wave-1 host worker brief carries the sibling-diff dossier')
   } finally {
-    if (prevTrivy === undefined) delete process.env.KOVO_SCA_TRIVY
-    else process.env.KOVO_SCA_TRIVY = prevTrivy
     rmSync(root, { recursive: true, force: true })
   }
 })

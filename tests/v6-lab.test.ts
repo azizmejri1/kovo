@@ -56,6 +56,7 @@ import {
 } from '../src/server/lab-runner.ts'
 import type { DockerRunner, LabContainerStore, LabRunRecord } from '../src/server/lab-runner.ts'
 import type { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -851,8 +852,7 @@ test('v6 store wiring: a launched container and the proxy are recorded, then del
   const runner = new LabRunner({ docker: fake.runner, stateDir })
   const runId = 'run-lifecycle-1'
 
-  const previous = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
   try {
     const handle = await runner.startLabTarget({
       runId,
@@ -882,8 +882,7 @@ test('v6 store wiring: a launched container and the proxy are recorded, then del
     assert.equal(fake.live.size, 0, 'normal stop removes every container')
     assert.equal(existsSync(handle.sanitizedRepoDir), false)
   } finally {
-    if (previous === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = previous
+    labEnv[Symbol.dispose]()
   }
 })
 
@@ -898,8 +897,7 @@ test('v6 store wiring: an unexpected start failure keeps row orphaned if rm fail
   const runnerFailingRm = new LabRunner({ docker: fakeFailingRm.runner, stateDir: join(workspace, 'state-fail') })
   const runId = 'run-lifecycle-orphan'
 
-  const previous = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
   try {
     await assert.rejects(
       runnerFailingRm.startLabTarget({
@@ -950,8 +948,7 @@ test('v6 store wiring: an unexpected start failure keeps row orphaned if rm fail
     assert.equal(fakeClean.live.size, 0, 'failure cleanup removes the container process')
     assert.equal(cleanStore.listLabContainers('run-lifecycle-orphan-clean').length, 0, 'row is deleted once container removal succeeds')
   } finally {
-    if (previous === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = previous
+    labEnv[Symbol.dispose]()
   }
 })
 

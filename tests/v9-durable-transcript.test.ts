@@ -23,25 +23,11 @@ import { extractActionsFromContent } from '../src/server/v9/live-turn-driver.ts'
 import { assistantOutputOf, attachAssistantOutput, MAX_TRANSCRIPT_STRING_CHARS } from '../src/server/v9/live-transcript-writer.ts'
 import { readWorkerSession } from '../src/server/worker-session-reader.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN = 'http://127.0.0.1:49997'
 const BEARER = 'Bearer secret-123'
 const NAMED_SECRET = 'persona-session-tok-9f3c2a7b'
-
-function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
-  const prev = new Map<string, string | undefined>()
-  for (const [k, v] of Object.entries(vars)) {
-    prev.set(k, process.env[k])
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  return fn().finally(() => {
-    for (const [k, v] of prev) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  })
-}
 
 function readAllSessionBytes(dir: string): string {
   return readdirSync(dir).map(f => readFileSync(join(dir, f)).toString('latin1')).join('\n')

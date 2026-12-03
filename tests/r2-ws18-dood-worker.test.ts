@@ -50,26 +50,12 @@ import {
   type DockerRunner,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function withTempDir(t: test.TestContext, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   return dir
-}
-
-function withEnv(t: test.TestContext, overrides: Record<string, string | undefined>): void {
-  const prev = new Map<string, string | undefined>()
-  for (const [k, v] of Object.entries(overrides)) {
-    prev.set(k, process.env[k])
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  t.after(() => {
-    for (const [k, v] of prev) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  })
 }
 
 function extractMounts(args: string[]): string[] {
@@ -157,7 +143,9 @@ test('R2-H-21 addendum: WarmWorkerPool cleans preparedRepos on prewarm failure a
 
   // 1. WarmWorkerPool prewarm failure cleans staged preparedRepos.
   let observedStagedDir = ''
-  withEnv(t, { KOVO_CONTAINER_SCRATCH_DIR: stagedScratch })
+  const envStack = new DisposableStack()
+  t.after(() => envStack.dispose())
+  envStack.use(withEnv({ KOVO_CONTAINER_SCRATCH_DIR: stagedScratch }))
   const pool = new WarmWorkerPool({
     cell: 'cell-fail-clean',
     image: 'kovo-worker:v4',
@@ -176,11 +164,11 @@ test('R2-H-21 addendum: WarmWorkerPool cleans preparedRepos on prewarm failure a
   await pool.close()
 
   // 2. LinuxWorkerBackend.run() cleans kovo-ipc-* even when prepareReposMount throws.
-  withEnv(t, {
+  envStack.use(withEnv({
     KOVO_CONTAINER_SCRATCH_DIR: scratchRoot,
     KOVO_WORKER_SCRATCH_VOLUME: 'kovo_scratch',
     KOVO_WARM_WORKERS: '0',
-  })
+  }))
   const badRepoFile = join(reposRoot, 'not-a-dir')
   writeFileSync(badRepoFile, 'file-not-dir')
   const backend = new LinuxWorkerBackend({ dockerRunner: async () => '' })
