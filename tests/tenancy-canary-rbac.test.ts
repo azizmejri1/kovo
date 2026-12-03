@@ -496,6 +496,29 @@ test('v10 tenancy-canary R3-05 B9-B12/N1/N4: sequence, privacy, innermost-object
   })
   assert.equal(code(base({ victimSetupExchange: setupInvisibleTrue })), null, 'invisible:true stays private and must not veto')
 
+  // R5-1: polarity is decided per token, so qualified affirmative keys never flip direction.
+  const setupKeyValue = (key: string, value: unknown): TenancyCanaryExchange => tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    requestBody: { name: 'x', secret: READ_CANARY },
+    responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY, [key]: value },
+  })
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('signedInVisible', true) })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('loggedInVisible', true) })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('profileInvisible', false) })), 'victim_anchor_public_or_shared')
+  // R5 N-a: double negation on a negated stem means true = public.
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('notHidden', true) })), 'victim_anchor_public_or_shared')
+  // R5 N-b: `privacy: "none"` (no privacy) is public.
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('privacy', 'none') })), 'victim_anchor_public_or_shared')
+  // R5 N-d: string/number boolean spellings and the remaining negated affirmative stems.
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('invisible', 'false') })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('invisible', 0) })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('delisted', false) })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('nonindexable', false) })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('unsearchable', false) })), 'victim_anchor_public_or_shared')
+  // R5 N-a: `unhidden` (single boundary-free token) also reads true = public.
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('unhidden', true) })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupKeyValue('invisible', true) })), null, 'invisible:true stays private and must not veto')
+
   // F1-c: non-boolean values on false-means-public keys are still share intent via the fail-closed scalar policy.
   const setupPrivacy = (value: unknown): TenancyCanaryExchange => tex({
     exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
