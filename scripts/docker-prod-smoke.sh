@@ -878,8 +878,8 @@ http.createServer((req, res) => {
   fi
   say "kovo scan without --no-llm on 0 model profiles -> V9_MODEL_REQUIRED fail-fast (exit 1, run failed)"
 
-  # --no-llm runs Execution's zero-LLM path (no model profile in this fresh store): the v10 matrix sweep, which is
-  # default-ON since cf62a8cf (KOVO_V10_MATRIX_SWEEP=0 opts out back to the legacy deterministic floor).
+  # --no-llm runs Execution's zero-LLM path (no model profile in this fresh store): the v10 matrix sweep, the sole
+  # --no-llm path since the legacy deterministic floor lane was retired (Tier-B PR-N3).
   # KOVO_ALLOW_LOCAL_LAB=1 is scoped to this CLI process only (http/port origin on a private bridge).
   say "running 0-LLM kovo scan --local-lab --no-llm --origin http://${FIXTURE_ALIAS}:${FIXTURE_PORT} inside the production container..."
   SCAN_LOG="$WORKDIR/scan.log"

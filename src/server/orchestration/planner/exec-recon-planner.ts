@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path'
 import { and, asc, eq } from 'drizzle-orm'
 import {
-  endpointSources, isLocalLabEnvEnabled, responseCheckIds, workerHistory,
+  endpointSources, workerHistory,
   type AssessmentCheckId, type Candidate, type CheckCoverage, type Finding, type ResponseCheckId,
 } from '../../../domain.ts'
 import { suppliedResponseLabel } from '../../../report-summary.ts'
@@ -41,21 +41,19 @@ import {
 } from '../../capability-ledger.ts'
 import { extractSpecDedupeFields, normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
-import { buildWave1UncoveredOriginFallbackSteps, canonicalPlannerDedupeFamily, classifyRepoDirTier, resolveWave1MultiOriginFallback, selectBalancedRepoSourceCandidates } from './exec-recon-multiorigin.ts'
+import { canonicalPlannerDedupeFamily, classifyRepoDirTier, resolveWave1MultiOriginFallback, selectBalancedRepoSourceCandidates } from './exec-recon-multiorigin.ts'
 import { meetsBaseline, type EvidenceReview } from '../../evidence-checks.ts'
 import {
   DEFAULT_MAX_ORIGIN_SHARE, 
   FrontierDispatcher, FrontierWaveController, 
   RunOrchestrationStateStore, 
-  WHITEBOX_BLACKBOX_CAP_PRIORITY, applyCrownJewelStepBudget,
-  classifyHostHeuristic, collectAllPages, 
-  computeDynamicStepBudget, computeHostTiers, confirmedCategoryFamily, 
+  collectAllPages, 
+  computeDynamicStepBudget, confirmedCategoryFamily, 
   detectQuarantinedOrigins,
   enforcePerOriginFairness, 
   hasAuthenticatedPersonaForOrigin, 
-  formatHopCheckpointForAssignment, hostTierOrder, 
+  formatHopCheckpointForAssignment, 
   isLiveNon401HttpStatus, isMultiHopChainStep, 
-  prioritizeMountedSourceInitialSteps,
   readChainHopsFromFacts, reconcileUnavailableOriginSteps, 
   structuredCoverageKey, 
   templatesMentionedInText, 
@@ -72,9 +70,8 @@ import {
   type ExecCoordinatorTask,
   type ExecCoreServices,
 } from '../exec-exchange.ts'
-import { buildGreyBoxMultiHopProofObligation, prepareMultiHopChainStepForPersistence, selectGreyBoxChainPersonas, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
+import { buildGreyBoxMultiHopProofObligation, selectGreyBoxChainPersonas } from './greybox-multihop.ts'
 import { MAX_CHECKPOINT_BRIEF_BYTES } from '../../frontier-scheduler.ts'
-import { normalizeSearchHop1PlannedSteps } from './greybox-fanout-archetypes.ts'
 import {
   formatChainHopsBrief,
   type ChainHop,
@@ -87,7 +84,6 @@ import {
   type SynthesizeInvariantsResult,
   type SynthesizerMode,
 } from '../../invariant-synthesizer.ts'
-import type { LabRunner, LabTargetHandle } from '../../lab-runner.ts'
 import {
   privateModelProfiles,
   resolveProfilePoolForRole,
@@ -113,13 +109,11 @@ import type {
 import type { NamedSecret } from '../../redact.ts'
 import { responseReview } from '../../response-checks.ts'
 import { resolveTargetLoadPolicy, TARGET_LOAD_POLICY_DEFAULTS, TARGET_LOAD_POLICY_HARD_CEILINGS } from '../../target-load-policy.ts'
-import { availableReviewChecks, standardChecks } from '../../review-plan.ts'
 import {
   isTrustedHostControlFact,
   type SpawnTaskOptions,
   type SupervisedTask,
 } from '../../run-actor.ts'
-import { BoundedSeedRetry } from '../run-wallclock-helper.ts'
 import { findings, messages } from '../../storage/schema.ts'
 import { runVariantSweepForFinding } from '../../discovery/audit/semantic-audit.ts'
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
@@ -128,7 +122,7 @@ import { extractProgramGraphInWorker, synthesizeInvariantsInWorker } from '../..
 
 type Active = ExecActiveJob
 type Phase0Grant = Pick<ReturnType<ExecReconPlannerHost['buildGrant']>, 'grant' | 'secrets'>
-/** Assignment/grant context `runThreatModel` lends Phase-0 so it runs inside the threat-model worker. */
+/** Assignment/grant context `runStandalonePhase0` lends Phase-0 so it runs inside its threat-model worker. */
 type Phase0Context = Phase0Grant & { job: Active; claimed: Assignment; approvedOrigins: Set<string>; approvedAssets: Run['candidates']; reposDir: string | undefined }
 /** `phase0RootExchanges`: root `GET /` exchanges recorded by Phase-0, reused by the baseline capture. */
 type Phase0Outcome = Phase0Grant & { freshRun: ReturnType<Store['run']>; phase0RootExchanges: Map<string, BrokerExchangeResult> }
@@ -463,42 +457,25 @@ function parseTerminalEndpointCandidate(raw: unknown): { method: string | null; 
 export interface ExecReconPlannerHost extends ExecCoreServices {
   /** Shared unified per-run orchestration state store (Move O5). */
   runState?: RunOrchestrationStateStore
-  labRunner: LabRunner
   maxDurationMs: number
   /** C2-B: authoritative per-run workload-scaled wall-clock budget (persisted once per run by `Execution`); `maxDurationMs` is the host default. */
   runMaxDurationMs?: (run: { id: string; maxDurationMs?: number }) => number
   active: Map<string, Active>
   coordinator: Map<string, CoordinatorTask>
   probePlans: ProbePlanRegistry
-  startedLabRuns: Set<string>
-  startedLabHandles: Map<string, LabTargetHandle>
-  prePhase0SeededSteps: Map<string, boolean>
   plannerDoneRound: Map<string, number>
   dispatchFunnels: Map<string, DispatchFunnelCounts>
   detLeadConsumed: Set<string>
   tierAStepIds: Set<string>
-  tierAFactIds: Set<string>
   approvedOriginsSet: (run: Run) => Set<string>
   authorize: (job: Active) => boolean
   currentCoordinator: (runId: string, task: CoordinatorTask) => boolean
   buildGrant: (job: Active, run: Run, permittedAtAdmission: ReadonlySet<string>) => { grant: Grant; secrets: NamedSecret[]; currentSecrets: () => NamedSecret[] }
   projectReposMount: (projectId: string) => { reposDir?: string; mountedRepos: string[] }
-  deterministicLaneKey: (run: Run) => string
-  notifyCheckpoint: (runId: string, checkpoint: "phase0" | "post-floor" | "deterministic-lane") => void
   seedCodeToRuntimeLeads: (run: Run, assignment: Assignment, hypotheses: readonly CodeToRuntimeHypothesis[]) => number
-  correlateSpecDependencies: (
-    freshRun: Run,
-    claimed: Assignment,
-    specs: ReturnType<Store["listProjectSpecsFull"]>,
-    approvedOrigins: ReadonlySet<string>,
-    defaultOrigin: string | undefined,
-    signal: AbortSignal,
-    secrets: readonly NamedSecret[],
-  ) => Promise<void>
   baselineFinding: (run: Run, asset: Candidate, review: EvidenceReview) => typeof findings.$inferSelect | undefined
   saveBaselineFinding: (run: Run, asset: Candidate, review: EvidenceReview, status: Finding["status"], reason: string, evidenceIds: string[], existingId?: string) => void
   completeWorker: (worker: Assignment, run: Run, outcome: string, evidenceIds: string[], checks?: CheckCoverage[], secrets?: readonly NamedSecret[]) => void
-  expandEligibleMultiTrialSteps: (run: Run) => void
   endpointGraphCatalog: (runId: string) => { endpointParams: unknown[]; apiDependencies: unknown[] }
   noteDryStreak: (run: Run) => unknown
   reinvestigationGuardFor: (runId: string) => ReinvestigationGuard
@@ -1484,11 +1461,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
   private readonly persistedStepCheckpoints = new Map<string, { checkpointCapId?: string; checkpointJson?: string }>()
   private readonly structuredStepTargets = new Map<string, StructuredStepTarget[]>()
   private readonly invariantsSeedingInFlight = new Map<string, Promise<void>>()
-  /** C2-B: single bounded `seedInvariants` entry point (attempt cap + backoff; no per-round retry spam). */
-  private readonly invariantsSeeder = new BoundedSeedRetry<Run, SeedCapabilityLedgerInvariantsOptions>({
-    seeded: runId => this.invariantsSeededRuns.has(runId), seed: (run, options) => this.seedCapabilityLedgerInvariants(run, options),
-    warn: (runId, hook, err, detail) => this.noteLifecycleWarning(runId, hook, err, detail), event: (runId, kind, message, detail) => this.storage.event(runId, kind, message, detail),
-  })
   private get frontierControllers() { return this.runState.mapView('frontierController') }
   private get invariantsSeededRuns() { return this.runState.setView('invariantsSeeded') }
   private get wave1InvariantChainsPromoted() { return this.runState.setView('wave1InvariantChainsPromoted') }
@@ -1496,7 +1468,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
   private get repoOriginMappingsByRun() { return this.runState.mapView('repoOriginMappings') }
   private get stepIdsByRun() { return this.runState.mapView('stepIds') }
   private get runLifecycleUnsubs() { return this.runState.mapView('runLifecycleUnsub') }
-  private get labRunner() { return this.host.labRunner }
   private readonly emittedPreconditionUnmetByRun = new Map<string, Set<string>>()
 
   private emitPreconditionUnmet(
@@ -1564,7 +1535,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     }
     defaultRetryGovernor.clearRun(runId)
     this.invariantsSeedingInFlight.delete(runId)
-    this.invariantsSeeder.dispose(runId)
     this.emittedPreconditionUnmetByRun.delete(runId)
     if (this.ownRunState) {
       this.ownRunState.disposeRun(runId)
@@ -1985,7 +1955,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     }
 
     // Detect any newly observed per-origin dead/401-wall hosts from host-originated probes
-    // (covers resumed runs or direct planner invocations without a preceding runThreatModel call).
+    // (covers resumed runs or direct planner invocations without a preceding Phase-0 baseline capture).
     const sampleableUnexamined = unexamined.filter(origin => !evidence.everLiveOrigins.has(origin))
     if (sampleableUnexamined.length > 0 && evidence.perOriginProbes.length > 0) {
       const detected = detectQuarantinedOrigins({
@@ -2027,14 +1997,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       if (this.broker.isCircuitOpen(origin)) unavailable.add(origin)
     }
     return unavailable
-  }
-
-  /** Approved origins minus any currently quarantined (`edge_protected` / `unreachable`) hosts. */
-  activeApprovedOrigins(run: Run, approvedOrigins?: ReadonlySet<string>): Set<string> {
-    const scope = approvedOrigins ?? this.host.approvedOriginsSet(run)
-    const quarantined = this.getQuarantinedOriginSet(run, scope)
-    if (!quarantined.size) return new Set(scope)
-    return new Set([...scope].filter(origin => !quarantined.has(origin)))
   }
 
   /**
@@ -2991,8 +2953,8 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
 
   /**
    * Phase-0 deterministic surface discovery (CT/DNS subdomain admission, `runPhase0Recon` crawl,
-   * graphwire bookkeeping). Idempotent on `phase0CompletedAt`, so the pre-v9 call and the v8
-   * `runThreatModel` fallback never map twice. Without `ctx` it claims its own `threat_model` worker.
+   * graphwire bookkeeping). Idempotent on `phase0CompletedAt`, so a resumed run never maps twice.
+   * Without `ctx` it claims its own `threat_model` worker.
    */
   async runPhase0IfNeeded(run: Run, task: CoordinatorTask): Promise<void>
   async runPhase0IfNeeded(run: Run, task: CoordinatorTask, ctx: Phase0Context): Promise<Phase0Outcome>
@@ -3154,324 +3116,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       this.host.completeWorker(claimed, latest, latest.phase0CompletedAt
         ? `Phase-0 surface discovery mapped ${endpoints}${endpoints >= 250 ? '+' : ''} endpoints across ${approvedOrigins.size} approved hosts.`
         : 'Phase-0 surface discovery did not complete; planning continues from the approved roots.', [], undefined, outcome.secrets)
-    } finally {
-      this.host.active.delete(claimed.id)
-    }
-  }
-
-  /**
-   * `--no-llm` Round-0 threat model: Phase-0 recon, baseline captures, the heuristic host ranking and
-   * initial deterministic steps. Pure v9 owns every live run, so this path never calls a model.
-   */
-  async runThreatModel(run: Run, task: CoordinatorTask) {
-    const approvedAssets = run.candidates.filter(c => run.approved.includes(c.id))
-    const approvedOrigins = new Set(approvedAssets.map(a => a.origin))
-
-    // Resolve baseline review plan if pending
-    if (run.reviewPlan?.status === 'pending') {
-      const available = availableReviewChecks(approvedAssets, run.sourceMode)
-      const selection = standardChecks(available)
-      if (!this.host.currentCoordinator(run.id, task)) return
-      this.storage.commitReviewPlan(run, selection)
-    }
-
-    let freshRun = this.storage.run(run.id)
-    // Slice 3 guard input: remember whether any investigation step was already seeded BEFORE the
-    // Phase-0 recon / threat-model seeding ran. A resumed or operator-seeded run skips the
-    // concurrent lane (unless deterministicSweep === 'always').
-    try {
-      this.host.prePhase0SeededSteps.set(
-        this.host.deterministicLaneKey(freshRun),
-        this.storage.listChainSteps(freshRun.id, freshRun.goalRevision).length > 0,
-      )
-    } catch { /* guard is advisory only */ }
-    const { claimed, job } = this.claimThreatModelWorker(freshRun, approvedAssets, task, 'Round-0 Threat Model & Surface Ranking',
-      `Rank ${approvedAssets.length} approved hosts by attack-surface richness and seed prioritized chain investigation steps.`)
-
-    try {
-      let { grant, secrets } = this.host.buildGrant(job, freshRun, approvedOrigins)
-      const specs = this.storage.listProjectSpecsFull(freshRun.projectId)
-      const { reposDir, mountedRepos } = this.host.projectReposMount(freshRun.projectId)
-
-      // 0a. Optional LabRunner boot when local-lab project has labConfig.enabled
-      try {
-        const project = this.storage.project(freshRun.projectId)
-        if (
-          project.environment === 'local-lab' &&
-          project.labConfig?.enabled &&
-          isLocalLabEnvEnabled() &&
-          !this.host.startedLabRuns.has(freshRun.id) &&
-          reposDir
-        ) {
-          const primaryRepoRel = mountedRepos[0] ? mountedRepos[0].replace(/^\/repos\//, '') : ''
-          const primaryRepoDir = primaryRepoRel ? join(reposDir, primaryRepoRel) : reposDir
-          const hasLabLaunchSpec = Boolean(
-            project.labConfig.dockerComposeFile ||
-            project.labConfig.dockerfile ||
-            project.labConfig.image ||
-            project.labConfig.startCommand ||
-            (Array.isArray(project.labConfig.services) && project.labConfig.services.length > 0) ||
-            (existsSync(primaryRepoDir) && existsSync(join(primaryRepoDir, 'Dockerfile'))),
-          )
-          if (existsSync(primaryRepoDir) && hasLabLaunchSpec) {
-            const handle = await this.labRunner.startLabTarget({
-              runId: freshRun.id,
-              environment: project.environment,
-              repoDir: primaryRepoDir,
-              labConfig: project.labConfig,
-              storage: this.storage,
-              projectId: project.id,
-              ...(project.labConfig.iastEnabled ? { telemetryDir: join(this.storage.directory, 'evidence', 'lab-telemetry') } : {}),
-              signal: task.controller.signal,
-            })
-            this.host.startedLabRuns.add(freshRun.id)
-            this.host.startedLabHandles.set(freshRun.id, handle)
-            this.storage.event(
-              freshRun.id,
-              'lab.started',
-              `Local lab target booted at ${handle.origin}.`,
-              {
-                origin: handle.origin,
-                baseUrls: handle.baseUrls,
-                containerName: handle.containerName,
-                seededPersonas: handle.seededPersonas.map(p => p.handle),
-              },
-            )
-            // Expose the booted local-lab origin & any seeded personas into the run scope via canonical admission
-            let scopeChanged = false
-            if (!approvedOrigins.has(handle.origin)) {
-              const admitRes = this.storage.runsRepo.admitDynamicOrigin({
-                runId: freshRun.id,
-                origin: handle.origin,
-                source: 'lab_runner',
-                thirdParty: false,
-                reason: 'lab_runner_boot',
-              })
-              if (admitRes.admitted) {
-                approvedOrigins.add(handle.origin)
-                job.origins.add(handle.origin)
-                scopeChanged = true
-              }
-            }
-            const seededPersonaIds = handle.seededPersonas
-              .map(p => p.personaId)
-              .filter((id): id is string => typeof id === 'string' && id.length > 0)
-            if (seededPersonaIds.length > 0) {
-              const latestForPersonas = this.storage.run(freshRun.id)
-              const mergedPersonas = [...new Set([...latestForPersonas.approvedPersonaIds, ...seededPersonaIds])]
-              if (mergedPersonas.length !== latestForPersonas.approvedPersonaIds.length) {
-                this.storage.updateRun(freshRun.id, { approvedPersonaIds: mergedPersonas })
-                scopeChanged = true
-              }
-            }
-            if (scopeChanged) {
-              freshRun = this.storage.run(freshRun.id)
-              const refreshed = this.host.buildGrant(job, freshRun, approvedOrigins)
-              grant = refreshed.grant
-              secrets = refreshed.secrets
-            }
-          }
-        }
-      } catch {
-        // Best-effort lab boot; proceed cleanly if target is externally managed
-      }
-
-      // 0b/0c. Phase-0 deterministic surface mapping (shared with the pre-v9 path in Execution.startThreatModel;
-      //        a no-op when that already persisted phase0CompletedAt, so a v9 -> v8 fallback never re-maps).
-      const phase0 = await this.runPhase0IfNeeded(freshRun, task, { job, claimed, approvedOrigins, approvedAssets, reposDir, grant, secrets })
-      ;({ freshRun, grant, secrets } = phase0)
-      const { phase0RootExchanges } = phase0
-
-      // Phase-0 boundary: capture the deterministic surface before the LLM threat model. Resuming
-      // here is valid (the threat model simply re-runs from the saved discovery state).
-      if (this.storage.run(freshRun.id).phase0CompletedAt) {
-        this.host.notifyCheckpoint(freshRun.id, 'phase0')
-      }
-
-      // 1. Correlate dependencies from uploaded/synced specs via CVE broker
-      await this.host.correlateSpecDependencies(freshRun, claimed, specs, approvedOrigins, approvedAssets[0]?.origin, task.controller.signal, secrets)
-
-      // 1b. v8 M2 General Invariant Synthesis (white-box mounted source OR grey-box/black-box runtime parity)
-      //     Seeds SQLite WAL CapabilityLedger with strictly quarantined `capability_only` hypotheses
-      //     and promotes high-signal cross-surface / cross-service / lifecycle hypotheses into ready Wave-1 chain steps.
-      try { // Additive Layer-2 synthesis must never block threat model progression (failures are bounded + reported).
-        await this.invariantsSeeder.seed(this.storage.run(freshRun.id), {
-          reposDir,
-          mountedRepos,
-          specs,
-          approvedOrigins,
-          promoteWave1Chains: false,
-          signal: task.controller.signal,
-        }, 'threatModel.seedInvariants')
-      } catch (err) { this.noteLifecycleWarning(freshRun.id, 'threatModel.seedInvariants', err) }
-
-      // 2. Capture initial lightweight baseline observations for approved hosts (bounded concurrent pool)
-      const selectedChecks: readonly AssessmentCheckId[] = freshRun.reviewPlan?.status === 'ready'
-        ? freshRun.reviewPlan.checks : responseCheckIds
-      const observations = await this.captureBaselineObservations({
-        run: freshRun,
-        approvedAssets,
-        claimed,
-        job,
-        grant,
-        secrets,
-        phase0RootExchanges,
-        signal: task.controller.signal,
-        selectedChecks,
-      })
-      const baselineTelemetry = observations
-        .map(obs => {
-          const origin = typeof obs.origin === 'string' ? obs.origin : ''
-          if (!origin) return null
-          const status = typeof obs.status === 'number' ? obs.status : null
-          const error = typeof obs.error === 'string' ? obs.error : null
-          return { origin, status, error, pathAndQuery: '/' }
-        })
-        .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
-      this.refreshQuarantinedOriginsFromPhase0(freshRun, {
-        approvedOrigins,
-        extraExchanges: baselineTelemetry,
-        assignmentId: claimed.id,
-      })
-      const quarantinedOrigins = this.getQuarantinedOriginSet(freshRun, approvedOrigins)
-      const activeOrigins = this.activeApprovedOrigins(freshRun, approvedOrigins)
-
-      // 3. Build the prioritized heuristic Threat Model (deterministic; no model on the `--no-llm` path)
-      const heuristicEntries = approvedAssets.map(classifyHostHeuristic)
-      const riskOrder = { critical: 0, high: 1, medium: 2, low: 3 }
-      heuristicEntries.sort((a, b) =>
-        hostTierOrder[classifyHostTier(a.origin, a.surfaceTags)] - hostTierOrder[classifyHostTier(b.origin, b.surfaceTags)] ||
-        riskOrder[a.riskTier] - riskOrder[b.riskTier],
-      )
-
-      const finalEntries = heuristicEntries
-      const tmSummary = `Ranked ${heuristicEntries.length} approved hosts by attack surface.`
-      let seededSteps: Array<{
-        title: string
-        hypothesis: string
-        category: string
-        priority: number
-        origins: string[]
-        skills: string[]
-      } & StructuredMultiHopStepFields> = []
-
-      if (!this.host.authorize(job)) return
-
-      const finalHostTiers = computeHostTiers([...approvedOrigins], finalEntries)
-
-      // Save Threat Model before Source-First Code Audit so audit & planner see ranked hosts
-      const savedTm = this.storage.transaction(() => {
-        const current = this.storage.run(freshRun.id)
-        if (current.status !== 'running' || current.phase !== 'threat_model') return null
-        const tm = this.storage.saveThreatModel(current, finalEntries, tmSummary)
-        const tmArtifact = this.storage.addArtifact(current, claimed, 'threat-model', 'Round-0 Threat Model',
-          JSON.stringify({ threatModelId: tm.id, summary: tmSummary, entries: finalEntries, hostTiers: finalHostTiers }, null, 2), 'threat-model', secrets)
-        return { tm, tmArtifact }
-      }, { behavior: 'immediate' })
-      if (!savedTm) return
-
-      const sourceMounted = mountedRepos.length > 0
-      const codeAuditStepsCreated = 0
-      if (!this.host.authorize(job)) return
-
-      // Ensure every reachable approved origin with discovered endpoints gets Wave-1 coverage
-      // even when codeAuditStepsCreated > 0 or LLM threat model only seeded a subset of origins.
-      // Fallback steps include reachable sibling origins and stay capped below white-box leads.
-      const reachableFinalEntries = finalEntries.filter(entry => activeOrigins.has(entry.origin))
-      const preFallbackSteps = this.storage.listChainSteps(freshRun.id, freshRun.goalRevision)
-      const discoveredEndpointOrigins = new Set(this.storage.listEndpoints(freshRun.id, { limit: 250 })
-        .filter(ep => activeOrigins.has(ep.origin)).map(ep => ep.origin))
-      const fallbackResult = buildWave1UncoveredOriginFallbackSteps({
-        reachableFinalEntries,
-        seededSteps,
-        existingSteps: preFallbackSteps,
-        discoveredEndpointOrigins,
-        finalHostTiers,
-        sourceMounted,
-        codeAuditStepsCreated,
-        capabilityTier: freshRun.capabilityTier,
-        whiteBoxCapPriority: WHITEBOX_BLACKBOX_CAP_PRIORITY,
-        classifyTier: classifyHostTier,
-        storage: this.storage,
-        run: freshRun,
-      })
-      seededSteps = fallbackResult.seededSteps
-      const uncoveredFallbackSlots = fallbackResult.uncoveredAddedCount
-
-      const prioritizedInitialSteps = prioritizeMountedSourceInitialSteps(
-        seededSteps
-          .map(step => ({ ...step, origins: step.origins.filter(o => activeOrigins.has(o)) }))
-          .filter(step => step.origins.length > 0),
-        { sourceMounted, hasWhiteBoxSteps: codeAuditStepsCreated > 0, whiteBoxFactIds: this.host.tierAFactIds },
-      )
-
-      this.storage.transaction(() => {
-        const current = this.storage.run(freshRun.id)
-        if (current.status !== 'running' || current.phase !== 'threat_model') return
-
-        const existingSteps = this.storage.listChainSteps(current.id, current.goalRevision)
-        const remainingInitialSlots = Math.max(uncoveredFallbackSlots, 12 - existingSteps.length)
-        const budgetedSteps = applyCrownJewelStepBudget(
-          prioritizedInitialSteps,
-          finalHostTiers,
-          existingSteps,
-          remainingInitialSlots,
-          { quarantinedOrigins },
-        )
-
-        let addedInitial = 0
-        for (const step of normalizeSearchHop1PlannedSteps(this.storage, current, budgetedSteps)) {
-          const validOrigins = step.origins.filter(o => activeOrigins.has(o))
-          const assetIds = current.candidates.filter(c => validOrigins.includes(c.origin) && current.approved.includes(c.id)).map(c => c.id)
-          if (!assetIds.length) continue
-          const mh = prepareMultiHopChainStepForPersistence({ storage: this.storage, run: current, anchorWorker: claimed, step, validOrigins })
-          const specialistProfile = routeStepToSpecialist({ title: step.title, hypothesis: mh.hypothesis, category: step.category, skills: mh.skills })
-          const createdInitial = this.storage.addChainStep(current, {
-            title: step.title,
-            hypothesis: mh.hypothesis,
-            category: step.category,
-            priority: step.priority,
-            targetAssetIds: assetIds,
-            skills: mh.skills,
-            dependsOnFactIds: mh.dependsOnFactIds,
-            sourceOrigins: validOrigins,
-            specialistProfile,
-          })
-          if (mh.isMultiHop) {
-            this.frontierDispatcherFor(current.id).registerStepMeta(createdInitial.id, { lane: 'chain', budgetClass: 'multi_hop_chain', multiHop: true, hopDepth: mh.hopDepth })
-          }
-          addedInitial += 1
-        }
-        this.host.expandEligibleMultiTrialSteps(current)
-        this.storage.updateRunDynamicStepBudget(current.id, computeDynamicStepBudget(this.storage, current.id))
-
-        const totalQueued = codeAuditStepsCreated + addedInitial
-        this.host.completeWorker(claimed, current, tmSummary, [savedTm.tmArtifact.id], undefined, secrets)
-        const deterministicMode = current.capabilityTier > 0
-        const nextPhase = current.capabilityTier === 0 ? 'verification' : 'investigation'
-        this.storage.updateRun(current.id, { phase: nextPhase })
-        this.storage.event(current.id, `${nextPhase}.started`,
-          nextPhase === 'investigation'
-            ? deterministicMode
-              ? 'Threat model complete (no model profile configured). Starting bounded deterministic differential probing.'
-              : `Threat model complete${codeAuditStepsCreated ? ` (${codeAuditStepsCreated} source-audit steps + ${addedInitial} initial steps)` : ` (${totalQueued} initial steps)`}. Starting closed-loop chain investigation.`
-            : 'Baseline captures complete. Starting deterministic Zero-LLM verification.')
-        this.storage.message(current.id, current.coordinatorId, 'kovo',
-          nextPhase === 'investigation'
-            ? deterministicMode
-              ? `Threat model ranked ${finalEntries.length} hosts. No model profile is configured, so Kovo will run a bounded deterministic probe pass over discovered endpoints instead of agentic investigation.`
-              : `Threat model ranked ${finalEntries.length} hosts and queued ${totalQueued} initial investigation steps${codeAuditStepsCreated ? ` (including ${codeAuditStepsCreated} from Source-First Code Audit)` : ''}.`
-            : 'Baseline capture complete. Deterministic verification is checking the recorded evidence.')
-      }, { behavior: 'immediate' })
-
-      // Post-floor boundary: Phase-0 + threat model + deterministic lane are complete and the
-      // first agentic assignment has not started yet. This is the primary resume checkpoint.
-      const afterFloor = this.storage.run(freshRun.id)
-      if (afterFloor.status === 'running' && afterFloor.phase === 'investigation') {
-        this.host.notifyCheckpoint(afterFloor.id, 'post-floor')
-      } else if (afterFloor.status === 'running' && afterFloor.phase === 'verification') {
-        this.host.notifyCheckpoint(afterFloor.id, 'deterministic-lane')
-      }
     } finally {
       this.host.active.delete(claimed.id)
     }

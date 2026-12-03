@@ -1,16 +1,15 @@
 /**
  * Phase-0 floor-clean behavioral suite.
  *
- * Proves the `$0` deterministic lane is driven strictly by the discovered surface:
- *  1. Surface derivation only consumes observed/imported documents and never issues speculative
- *     requests to a hardcoded route catalog.
- *  2. The deterministic engine probes only the discovered endpoints it was given (a route flagged
+ * Proves the `$0` deterministic engine is driven strictly by the discovered surface:
+ *  1. The deterministic engine probes only the discovered endpoints it was given (a route flagged
  *     as a conventional-wordlist entry is ignored by default).
- *  3. The cleaned probe families (authz, xxe, traversal, jwt, mass-assignment) still detect generic
+ *  2. The cleaned probe families (authz, xxe, traversal, jwt, mass-assignment) still detect generic
  *     issues on generic discovered endpoints, with generic OS / vendor-format oracles instead of
  *     fixture-specific paths, canary grammars or env toggles.
  *
- * Everything runs against an in-process `node:http` server on loopback.
+ * Everything runs against an in-process `node:http` server on loopback. (The `ExecFloorLane` surface-derivation
+ * case was retired with the legacy `--no-llm` floor lane in Tier-B PR-N3.)
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -21,9 +20,6 @@ import { describe, test } from 'node:test'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
-import type { Store } from '../src/server/store.ts'
-import { ExecFloorLane } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
-import type { ExecFloorLaneHost } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
 import {
   conventionalWordlistEnabled,
   engineWordlistSurface,
@@ -215,71 +211,6 @@ function persona(handle: string, origin: string, privilege: 'admin' | 'viewer' |
     canaryMarkers: [],
   }
 }
-
-describe('floor lane surface derivation is discovered-only', () => {
-  test('route maps and imported specs derive targets without speculative catalog requests', async t => {
-    const server = await startTestServer()
-    t.after(() => server.close())
-
-    const observedRouteMapPath = '/svc/routes.json'
-    const specPaths = {
-      [`${DISCOVERED_SEARCH}`]: {
-        get: { parameters: [{ name: 'q', in: 'query' }] },
-      },
-      '/svc/widgets/{widgetId}': {
-        get: { parameters: [{ name: 'widgetId', in: 'path' }] },
-      },
-    }
-    const storage = {
-      runDetail: () => ({
-        exchangesSummary: [{
-          id: 'ex-route-map',
-          origin: server.origin,
-          method: 'GET',
-          pathAndQuery: observedRouteMapPath,
-          status: 200,
-          mediaType: 'application/json',
-        }],
-      }),
-      getExchange: () => ({
-        body: JSON.stringify({ routes: [{ path: DISCOVERED_ROUTE, method: 'GET' }] }),
-      }),
-      listProjectSpecsFull: () => [{
-        name: 'custom-api.json',
-        kind: 'openapi',
-        content: JSON.stringify({ openapi: '3.0.0', servers: [{ url: server.origin }], paths: specPaths }),
-      }],
-    } as unknown as Store
-    const lane = new ExecFloorLane({ storage } as unknown as ExecFloorLaneHost)
-    const approvedOrigins = new Set([server.origin])
-    const run = { id: 'run-floor-clean', projectId: 'project-floor-clean' }
-
-    const runtimeTargets = await lane.deriveRuntimeRouteMapTargets(
-      run as never,
-      approvedOrigins,
-      {} as never,
-      {} as never,
-      new AbortController().signal,
-      () => 'recorded',
-    )
-    const specTargets = lane.deriveDeterministicRouteTargets(run as never, approvedOrigins, [])
-
-    assert.deepEqual(
-      [...new Set(runtimeTargets.map(target => target.pathTemplate))].sort(),
-      [DISCOVERED_ROUTE],
-      'runtime route maps must only contribute routes present in the observed document',
-    )
-    assert.ok(
-      specTargets.some(target => target.pathTemplate === DISCOVERED_SEARCH && target.params.some(p => p.name === 'q')),
-      `imported OpenAPI spec should yield the discovered search route, got ${JSON.stringify(specTargets.map(target => target.pathTemplate))}`,
-    )
-    // Every derived target belongs to the custom discovered namespace; no catalog route was added.
-    for (const target of [...runtimeTargets, ...specTargets]) {
-      assert.ok(target.pathTemplate.startsWith('/svc/'), `unexpected derived route ${target.pathTemplate}`)
-    }
-    assert.equal(server.requests.length, 0, 'surface derivation must not issue speculative HTTP requests')
-  })
-})
 
 describe('deterministic engine probes only the discovered surface', () => {
   test('conventional-wordlist entries are inert by default and requests stay on discovered routes', async t => {

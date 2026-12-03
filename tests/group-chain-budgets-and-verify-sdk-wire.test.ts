@@ -28,7 +28,6 @@ import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { type Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
@@ -62,7 +61,6 @@ import {
   workerContainerCreateArgs,
   type WorkerSession,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
-import type { Run } from '../src/server/store.ts'
 import {
   VERIFY_NONCE_ENV,
   VERIFY_RPC_CONTEXT_ENV,
@@ -262,8 +260,7 @@ describe('Phase A fast path and Wave-1 invariant chain promotion (formerly v8-ph
    *     `CapabilityLedger` node IDs, concrete endpoints, and personas) BEFORE Phase B's first
    *     dispatch tick, and are idempotent on repeat calls.
    *  2. `resolvePhaseAFloorWallClockMs` scales proportionally for agentic runs
-   *     (`min(75s, 12% * maxDurationMs)`), and the `--no-llm` deterministic engine path keeps the
-   *     full unrestricted floor budget.
+   *     (`min(75s, 12% * maxDurationMs)`) and leaves `--no-llm` (no model profiles) unrestricted.
    */
 
   const ORIGIN_EDGE = 'http://edge.synth.test:8080'
@@ -339,8 +336,6 @@ describe('Phase A fast path and Wave-1 invariant chain promotion (formerly v8-ph
 
   type ExecInternals = {
     reconPlanner: ExecReconPlanner
-    driveNoLlmInvestigation: (run: Run) => void
-    runEngineInvestigation: (run: Run, opts?: { signal?: AbortSignal; maxDurationMs?: number; onAssignment?: (id: string) => void }) => Promise<void>
   }
 
   function internals(execution: Execution): ExecInternals {
@@ -457,29 +452,6 @@ describe('Phase A fast path and Wave-1 invariant chain promotion (formerly v8-ph
     assert.equal(resolvePhaseAFloorWallClockMs(240_000, { hasProfiles: true }), 28_800)
     assert.equal(resolvePhaseAFloorWallClockMs(60_000, { hasProfiles: true }), 15_000)
     assert.equal(resolvePhaseAFloorWallClockMs(undefined, { hasProfiles: true }), 75_000)
-  })
-
-  test('--no-llm (deterministicOnly) retains full unrestricted deterministic floor budget', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId } = await setupApprovedRun(storage, { seeds: [ORIGIN_API], budgetRequests: 2_000 })
-    storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-    const execution = new Execution(storage, {
-      deterministicOnly: true,
-      maxDurationMs: 600_000,
-      backend: stubBackend(),
-    })
-    t.after(() => execution.stop())
-
-    const calls: Array<{ maxDurationMs?: number }> = []
-    internals(execution).runEngineInvestigation = async (_run, opts) => {
-      calls.push({ maxDurationMs: opts?.maxDurationMs })
-    }
-
-    internals(execution).driveNoLlmInvestigation(storage.run(runId))
-    await delay(25)
-
-    assert.equal(calls.length, 1, '--no-llm must run deterministic engine investigation')
-    assert.equal(calls[0]!.maxDurationMs, undefined, '--no-llm must NOT receive the agentic 72s/75s Phase-A cap')
   })
 })
 

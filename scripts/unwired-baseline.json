@@ -39,7 +39,9 @@
     "src/server/core/dedup/finding-codec.ts::PROMOTED_FINDING_COLUMNS",
     "src/server/core/scope/policy.ts::isBenignInfrastructureOrigin",
     "src/server/core/scope/policy.ts::resolveEffectiveHttpMethod",
+    "src/server/cve-broker.ts::hasCuratedAdvisory",
     "src/server/cve-broker.ts::parseDependencyManifests",
+    "src/server/cve-broker.ts::queryCves",
     "src/server/discovery/audit/semantic-audit.ts::DEFAULT_AUDIT_SUSPECTS_BUDGET",
     "src/server/discovery/audit/semantic-audit.ts::MAX_AUDIT_SUSPECTS_CEILING",
     "src/server/discovery/audit/semantic-audit.ts::analyzeSinkBackwardPaths",
@@ -49,6 +51,7 @@
     "src/server/discovery/audit/semantic-audit.ts::scoreAndBuildSuspects",
     "src/server/discovery/audit/semantic-audit.ts::validateRawRuleYaml",
     "src/server/discovery/detectors/deterministic-engine.ts::endpointClassPairKey",
+    "src/server/discovery/detectors/deterministic-engine.ts::runDeterministicEngine",
     "src/server/discovery/detectors/deterministic-engine.ts::stepCoveredByConfirmedPairs",
     "src/server/discovery/graph/program-graph.ts::CODE_DATAFLOW_SLICE_EXPANDED_BYTES",
     "src/server/discovery/graph/program-graph.ts::attachCodeSlicesToHypotheses",
@@ -72,6 +75,7 @@
     "src/server/graph-coordinator.ts::decideNext",
     "src/server/graph-leads.ts::detLeadEvidenceFactFields",
     "src/server/graph-leads.ts::detLeadEvidenceFieldKeys",
+    "src/server/graph-leads.ts::graphLeadTargets",
     "src/server/kernel/floor/engine-verdicts.ts::assessBflaImpact",
     "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
     "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
@@ -80,25 +84,46 @@
     "src/server/oracle-invariants.ts::booleanPredicateTruth",
     "src/server/oracle-invariants.ts::clearRegisteredCanaryMarkers",
     "src/server/oracle-invariants.ts::registerCanaryMarkers",
+    "src/server/orchestration/assignments/exec-dispatch.ts::ENGINE_PROBE_CAP",
     "src/server/orchestration/assignments/exec-dispatch.ts::MAX_CODE_AUDIT_SIBLING_LEADS",
     "src/server/orchestration/assignments/exec-dispatch.ts::MULTI_HOP_CHAIN_SETTLEMENT_BUFFER_MS",
     "src/server/orchestration/assignments/exec-dispatch.ts::MULTI_HOP_CHAIN_SETTLEMENT_SHARE",
     "src/server/orchestration/assignments/exec-dispatch.ts::RETRYABLE_CHAIN_STEP_STATUSES",
     "src/server/orchestration/assignments/exec-dispatch.ts::TERMINAL_CHAIN_STEP_STATUSES",
+    "src/server/orchestration/assignments/exec-dispatch.ts::applyCrownJewelStepBudget",
+    "src/server/orchestration/assignments/exec-dispatch.ts::classifyHostHeuristic",
     "src/server/orchestration/assignments/exec-dispatch.ts::compactText",
+    "src/server/orchestration/assignments/exec-dispatch.ts::computeHostTiers",
+    "src/server/orchestration/assignments/exec-dispatch.ts::deriveCodeLeadIdentifierTargets",
     "src/server/orchestration/assignments/exec-dispatch.ts::deterministicFloorMaxWallClockMs",
     "src/server/orchestration/assignments/exec-dispatch.ts::deterministicFloorWallClockShare",
+    "src/server/orchestration/assignments/exec-dispatch.ts::hostTierOrder",
     "src/server/orchestration/assignments/exec-dispatch.ts::isTerminalChainStepStatus",
     "src/server/orchestration/assignments/exec-dispatch.ts::planAssignmentBudget",
     "src/server/orchestration/assignments/exec-dispatch.ts::planRoundRobinDispatch",
+    "src/server/orchestration/assignments/exec-dispatch.ts::prioritizeCodeLeadTargets",
+    "src/server/orchestration/assignments/exec-dispatch.ts::prioritizeMountedSourceInitialSteps",
+    "src/server/orchestration/assignments/exec-dispatch.ts::probeSelectionMetrics",
     "src/server/orchestration/assignments/exec-dispatch.ts::resolveDeterministicSweepMode",
     "src/server/orchestration/assignments/exec-dispatch.ts::resolveWorkerWallClockMs",
     "src/server/orchestration/assignments/exec-dispatch.ts::secretGenerationFingerprint",
+    "src/server/orchestration/assignments/exec-dispatch.ts::selectProbeCandidates",
     "src/server/orchestration/assignments/exec-dispatch.ts::structuredCoverageRouteMethodKey",
+    "src/server/orchestration/assignments/exec-dispatch.ts::tenantLabelsFromRoleLabels",
+    "src/server/orchestration/exec-exchange.ts::buildChainFindingBase",
+    "src/server/orchestration/exec-exchange.ts::buildExistingFindingRefs",
+    "src/server/orchestration/planner/exec-recon-multiorigin.ts::buildWave1UncoveredOriginFallbackSteps",
     "src/server/orchestration/planner/exec-recon-planner.ts::plannerDedupeTupleKey",
     "src/server/orchestration/planner/greybox-coverage.ts::buildGreyBoxOperationPersonaCoverage",
+    "src/server/orchestration/planner/greybox-fanout-archetypes.ts::classifyRouteArchetypes",
+    "src/server/orchestration/planner/greybox-fanout-archetypes.ts::isSearchDiscoveryHop1Route",
+    "src/server/orchestration/planner/greybox-fanout-archetypes.ts::normalizeSearchHop1PlannedSteps",
+    "src/server/orchestration/planner/greybox-fanout-archetypes.ts::normalizeSearchHop1StepPersona",
     "src/server/orchestration/planner/greybox-fanout-archetypes.ts::summarizeGreyBoxArchetypes",
+    "src/server/orchestration/planner/greybox-multihop.ts::prepareMultiHopChainStepForPersistence",
+    "src/server/orchestration/run-wallclock-helper.ts::BoundedSeedRetry",
     "src/server/orchestration/scope/active-clock.ts::getAssignmentClock",
+    "src/server/persona-privilege.ts::sortPersonasLowestPrivFirst",
     "src/server/probes/context.ts::surfaceParamLocations",
     "src/server/probes/injection.ts::pickGroundTerm",
     "src/server/proof-receipt.ts::safeRegexTest",
@@ -110,6 +135,7 @@
     "src/server/remediation/github-repo-sync.ts::measureDirectoryBytes",
     "src/server/remediation/patch-workflow.ts::summarizeCompositePatchClosure",
     "src/server/remediation/patch-workflow.ts::verifyCompositePatchRetestProofIntegrity",
+    "src/server/review-plan.ts::standardChecks",
     "src/server/run-snapshot.ts::readSnapshotDatabase",
     "src/server/run-snapshot.ts::snapshotFileModes",
     "src/server/runtime/agent/agent-trace.ts::clearRegisteredSecrets",
@@ -177,6 +203,18 @@
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/cve-broker.ts::hasCuratedAdvisory",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/cve-broker.ts::queryCves",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/discovery/audit/semantic-audit.ts::analyzeSinkBackwardPaths",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
@@ -217,6 +255,12 @@
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/detectors/deterministic-engine.ts::runDeterministicEngine",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
     },
     {
       "key": "src/server/discovery/graph/world-graph.ts::buildWorldGraphSnapshot",
@@ -261,6 +305,12 @@
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/graph-leads.ts::graphLeadTargets",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/kernel/floor/engine-verdicts.ts::assessBflaImpact",
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
@@ -279,16 +329,100 @@
       "expires": "2026-12-12"
     },
     {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::applyCrownJewelStepBudget",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::classifyHostHeuristic",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/orchestration/assignments/exec-dispatch.ts::compactText",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::computeHostTiers",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::deriveCodeLeadIdentifierTargets",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::ENGINE_PROBE_CAP",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::hostTierOrder",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/orchestration/assignments/exec-dispatch.ts::MAX_CODE_AUDIT_SIBLING_LEADS",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::prioritizeCodeLeadTargets",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::prioritizeMountedSourceInitialSteps",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::probeSelectionMetrics",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::selectProbeCandidates",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::tenantLabelsFromRoleLabels",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/exec-exchange.ts::buildChainFindingBase",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/exec-exchange.ts::buildExistingFindingRefs",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/planner/exec-recon-multiorigin.ts::buildWave1UncoveredOriginFallbackSteps",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
     },
     {
       "key": "src/server/orchestration/planner/exec-recon-planner.ts::plannerDedupeTupleKey",
@@ -303,16 +437,64 @@
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/orchestration/planner/greybox-fanout-archetypes.ts::classifyRouteArchetypes",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/planner/greybox-fanout-archetypes.ts::isSearchDiscoveryHop1Route",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/planner/greybox-fanout-archetypes.ts::normalizeSearchHop1PlannedSteps",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/planner/greybox-fanout-archetypes.ts::normalizeSearchHop1StepPersona",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/orchestration/planner/greybox-fanout-archetypes.ts::summarizeGreyBoxArchetypes",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/orchestration/planner/greybox-multihop.ts::prepareMultiHopChainStepForPersistence",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/orchestration/run-wallclock-helper.ts::BoundedSeedRetry",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/persona-privilege.ts::sortPersonasLowestPrivFirst",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/proof-receipt.ts::safeRegexTest",
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
       "expires": "2026-12-12"
+    },
+    {
+      "key": "src/server/review-plan.ts::standardChecks",
+      "owner": "tierb-delete-floor-lane",
+      "ticket": "TIERB-N3B-FLOOR-LANE-ORPHANS",
+      "expires": "2026-12-17"
     },
     {
       "key": "src/server/runtime/agent/agent-trace.ts::createAgentTrace",

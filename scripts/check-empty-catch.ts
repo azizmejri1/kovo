@@ -53,7 +53,6 @@ export const BASELINE_EMPTY_CATCH_BY_FILE: Readonly<Record<string, number>> = Ob
   'src/server/assignment-claim.ts': 0,
   'src/server/execution.ts': 63,
   'src/server/orchestration/assignments/exec-dispatch.ts': 10,
-  'src/server/orchestration/assignments/exec-floor-lane.ts': 10,
   'src/server/orchestration/assignments/exec-worker-runner.ts': 0,
   'src/server/orchestration/exec-exchange.ts': 0,
   'src/server/orchestration/frontier/exec-board.ts': 10,

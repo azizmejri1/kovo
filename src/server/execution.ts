@@ -4,7 +4,6 @@ import { and, eq } from 'drizzle-orm'
 import { getAppRuntime, type AppRuntime, type KillSwitchState } from './app-runtime.ts'
 import {
   defaultWorkerConcurrency,
-  maxInlineVerifyRetries,
   maxWorkerConcurrency,
   type CheckCoverage,
   type Finding,
@@ -24,8 +23,7 @@ import {
   type BrokerOptions,
   type Grant,
 } from './boundary/transport/broker.ts'
-import { CanaryBroker, scanSecondOrderMarkers, type SecondOrderStore } from './boundary/transport/canary-broker.ts'
-import { hasCuratedAdvisory, queryCves } from './cve-broker.ts'
+import { CanaryBroker, type SecondOrderStore } from './boundary/transport/canary-broker.ts'
 import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/custody/derived.ts'
 import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
 import { deferRunCleanup, disposeRunScope, settleOrReport, settleOrReportAsync, type RunScopeDisposeResult } from './run-disposers.ts'
@@ -48,18 +46,17 @@ import { VERIFY_RPC_SDK_VERSION } from './verify/rpc/verify-rpc.ts'
   type ExecCoordinatorTask,
   type ExecCoreServices,
 } from './orchestration/exec-exchange.ts'
-import { ExecFloorLane } from './orchestration/assignments/exec-floor-lane.ts'
 import {
   ExecReconPlanner,
 } from './orchestration/planner/exec-recon-planner.ts'
 import { ExecVerifier } from './verify/inline/exec-verify.ts'
 import { ExecWorkerRunner } from './orchestration/assignments/exec-worker-runner.ts'
 export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from './verify/inline/exec-verify.ts'
-import { listMountedRepos, parseDependenciesFromFile, projectReposDir } from './remediation/github-connector.ts'
+import { listMountedRepos, projectReposDir } from './remediation/github-connector.ts'
 import { joinScanStartRepoSync, prefetchScanStartRepoSync } from './orchestration/startup-parallel.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
-import { assertV9ModelConfigured, closeUnsettledV9Run, isV10MatrixSweepEnabled, runV10MatrixNoLlmCutover, runV9Cutover } from './orchestration/v9-cutover-helper.ts'
+import { assertV9ModelConfigured, closeUnsettledV9Run, runV10MatrixNoLlmCutover, runV9Cutover } from './orchestration/v9-cutover-helper.ts'
 import { openV9RunWorldState, releaseV9RunWorldState } from './v9/run-world-state.ts'
 import { privateModelProfiles, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
 import { drainPendingOob, scheduleFinalReport, type OobDrainOptions, type OobDrainResult } from './orchestration/assignments/oob-drain.ts'
@@ -69,7 +66,6 @@ import { personaSecrets, resolveRunPersonas } from './boundary/custody/vault.ts'
 import { ProbePlanRegistry } from './orchestration/frontier/probe-plan.ts'
 import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from './discovery/graph/program-graph.ts'
 import { redact, type NamedSecret } from './redact.ts'
-import { buildInlineVerifyFeedback } from './verify/replay/replay-verifier.ts'
 import {
   HOST_PLANNER_PRODUCER,
   PHASE_A_FLOOR_MAX_WALL_CLOCK_MS,
@@ -292,19 +288,15 @@ export class Execution {
   /** Exact, single-use Tier-3 approvals consumed by the broker fast path (see authorizeStateChange). */
   private readonly stateChangeApprovals = new StateChangeApprovalLedger()
   private readonly burstApprovalInstances = new Map<string, { remaining: number; expiresAt: number }>()
-  private readonly deterministicInFlight = this.runState.prefixedSetView('deterministicInFlight', ':')
-  private readonly deterministicCompleted = this.runState.prefixedSetView('deterministicCompleted', ':')
   private readonly deterministicOnly: boolean
   /** Host-level default wall-clock (explicit option > `KOVO_MAX_DURATION_MS` > base); per-run readers use `runMaxDurationMs(run)`. */
   private readonly maxDurationMs: number
   /** C2-B: per-run workload-scaled wall-clock budget, resolved + persisted once (`run.wall_clock_budget`). */
   private readonly wallClock: RunWallClockBudgets
-  private readonly prePhase0SeededSteps = this.runState.prefixedMapView<boolean, 'prePhase0SeededSteps'>('prePhase0SeededSteps', ':')
   private readonly agenticLaneJobs = this.runState.mapView('agenticLaneJob')
   private readonly agenticLaneStopping = this.runState.setView('agenticLaneStopping')
   private readonly agenticLaneAssignmentIds = new Set<string>()
   /** Floor assignment IDs explicitly launched to overlap Phase A (`threat_model` -> `investigation`). */
-  private readonly overlappedFloorAssignmentIds = new Set<string>()
   private readonly verificationDraining = this.runState.setView('verificationDraining')
   /** Post-completion drain/throughput summaries (retained after disposeRun, cleared on deleteRun). */
   private readonly lastOobDrain = new Map<string, RunOobDrainSummary>()
@@ -346,7 +338,6 @@ export class Execution {
   private readonly detLeadConsumed = new Set<string>()
   private readonly detLeadConsumedByRun = this.runState.mapView('detLeadConsumedIds')
   /** Tier-A Program-Graph facts/steps: seeded first, exempt from the generic lead cap. */
-  private readonly tierAFactIds = new Set<string>()
   private readonly tierAStepIds = new Set<string>()
   private readonly runTraces = this.runState.mapView('runTrace')
   private readonly onCheckpoint?: (event: { runId: string; checkpoint: ExecutionCheckpoint }) => void
@@ -361,7 +352,6 @@ export class Execution {
   private readonly boardHandleByAssignment = new Map<string, string>()
   private readonly claimRegistry = new AssignmentClaimRegistry()
   private readonly board: ExecBoardManager
-  private readonly floorLane: ExecFloorLane
   private readonly verifier: ExecVerifier
   private readonly reconPlanner: ExecReconPlanner
   private readonly workerRunner: ExecWorkerRunner
@@ -466,30 +456,6 @@ export class Execution {
       storage: this.storage, warm: this.warm, boardHandleByAssignment: this.boardHandleByAssignment,
       approvedOriginsSet, scheduleWake: () => this.scheduleWake(),
     })
-    this.floorLane = new ExecFloorLane({
-      ...core, probePlans: this.probePlans,
-      stagingTaggedMutations: this.stagingTaggedMutations, stagingUntaggedSkipped: this.stagingUntaggedSkipped,
-      stagingCleaned: this.stagingCleaned, stagingCreatedEntities: this.stagingCreatedEntities,
-      approvedOriginsSet, permitted,
-      buildGrant: (job, run, allowed) => {
-        // ExecFloorLane only reaches buildGrant during `threat_model` when `allowThreatModelPhase`
-        // was explicitly enabled; authorize its `investigation` worker across the Phase-A overlap.
-        if (run.phase === 'threat_model' && job.assignment.phase === 'investigation') {
-          this.overlappedFloorAssignmentIds.add(job.assignment.id)
-        }
-        return this.buildGrant(job, run, allowed)
-      },
-      beginFloorRequestPhase: run => this.beginFloorRequestPhase(run),
-      phaseRequestRemaining: run => this.phaseRequestRemaining(run),
-      markEndpointCoverage: (run, o, m, p, c) => this.markEndpointCoverage(run, o, m, p, c),
-      scanSecondOrderExchange: (run, assignmentId, ex, id) => this.scanSecondOrderExchange(run, assignmentId, ex, id),
-      createConfirmedReplaySpec: (run, assignment, findingId, spec, origins, result, secrets) =>
-        this.storage.createReplaySpec(run, assignment, findingId, spec, origins, {
-          verifiedInline: true,
-          backingKind: 'floor_engine',
-          lastVerificationDiff: buildInlineVerifyFeedback(spec, result, 1, maxInlineVerifyRetries, secrets),
-        }),
-    })
     this.verifier = new ExecVerifier({
       ...core, approvedOriginsSet, permitted, buildGrant, projectReposMount, completeWorker,
       check: job => this.check(job),
@@ -510,23 +476,18 @@ export class Execution {
       capabilityVaultFor: runId => this.capabilityVaultFor(runId),
     })
     this.reconPlanner = new ExecReconPlanner({
-      ...core, runState: this.runState, labRunner: this.labRunner, maxDurationMs: this.maxDurationMs,
+      ...core, runState: this.runState, maxDurationMs: this.maxDurationMs,
       runMaxDurationMs: run => this.runMaxDurationMs(run),
       active: this.active, coordinator: this.coordinator, probePlans: this.probePlans,
-      startedLabRuns: this.startedLabRuns, startedLabHandles: this.startedLabHandles,
-      prePhase0SeededSteps: this.prePhase0SeededSteps, plannerDoneRound: this.plannerDoneRound,
+      plannerDoneRound: this.plannerDoneRound,
       dispatchFunnels: this.dispatchFunnels, detLeadConsumed: this.detLeadConsumed,
-      tierAStepIds: this.tierAStepIds, tierAFactIds: this.tierAFactIds,
+      tierAStepIds: this.tierAStepIds,
       approvedOriginsSet, buildGrant, projectReposMount, completeWorker,
       authorize: job => this.authorize(job),
       currentCoordinator: (runId, task) => this.currentCoordinator(runId, task),
-      deterministicLaneKey: run => this.deterministicLaneKey(run),
-      notifyCheckpoint: (runId, cp) => this.notifyCheckpoint(runId, cp),
       seedCodeToRuntimeLeads: (run, assignment, hyps) => this.seedCodeToRuntimeLeads(run, assignment, hyps),
-      correlateSpecDependencies: (r, c, s, o, d, sig, sec) => this.correlateSpecDependencies(r, c, s, o, d, sig, sec),
       baselineFinding: (r, a, rev) => this.baselineFinding(r, a, rev),
       saveBaselineFinding: (r, a, rev, st, reason, eIds, exId) => this.verifier.saveBaselineFinding(r, a, rev, st, reason, eIds, exId),
-      expandEligibleMultiTrialSteps: run => this.expandEligibleMultiTrialSteps(run),
       endpointGraphCatalog: runId => this.endpointGraphCatalog(runId),
       noteDryStreak: run => this.noteDryStreak(run),
       reinvestigationGuardFor: runId => this.reinvestigationGuardFor(runId),
@@ -927,7 +888,6 @@ export class Execution {
     })
     this.detLeadConsumed.clear()
     this.warm.clear()
-    this.overlappedFloorAssignmentIds.clear()
     this.personaAuth.stopAll()
     if (this.ownsLabRunner) {
       await this.labRunner.stopAll().catch(() => undefined)
@@ -1028,7 +988,6 @@ export class Execution {
   private runMaxDurationMs(run?: { id: string; maxDurationMs?: number } | null): number { return this.wallClock.resolve(run) }
 
   private isOverlappedFloorAssignment(runId: string, assignmentId: string): boolean {
-    if (this.overlappedFloorAssignmentIds.has(assignmentId)) return true
     const lane = this.agenticLaneJobs.get(runId)
     return Boolean(lane?.allowThreatModelPhase && lane.assignmentId === assignmentId)
   }
@@ -1337,8 +1296,6 @@ export class Execution {
   private postCanaryLead(run: Run, input: Parameters<ExecBoardManager['postCanaryLead']>[1]): BoardMessageRow | null { return this.board.postCanaryLead(run, input) }
   private routeOperatorBoardMessages(run: Run): void { this.board.routeOperatorBoardMessages(run) }
 
-  private runEngineInvestigation(...a: Parameters<ExecFloorLane['runEngineInvestigation']>) { return this.floorLane.runEngineInvestigation(...a) }
-
   private verifyReplaySpecJob(...a: Parameters<ExecVerifier['verifyReplaySpecJob']>) { return this.verifier.verifyReplaySpecJob(...a) }
   private baselineFinding(...a: Parameters<ExecVerifier['baselineFinding']>) { return this.verifier.baselineFinding(...a) }
 
@@ -1422,41 +1379,6 @@ export class Execution {
     }
     walk(spec, 0)
   }
-
-  private scanSecondOrderExchange(
-    run: Run,
-    assignmentId: string,
-    res: Pick<BrokerExchangeResult, 'origin' | 'pathAndQuery' | 'personaHandle' | 'mediaType' | 'respHeaders' | 'body'>,
-    exchangeId: string | null,
-    mediaTypeOverride?: string,
-  ) {
-    const headerText = Object.entries(res.respHeaders ?? {}).map(([k, v]) => `${k}: ${v}`).join('\n')
-    const body = typeof res.body === 'string' ? res.body : ''
-    if (!body.includes('gn2o_') && !headerText.includes('gn2o_')) return
-    const surfaced = scanSecondOrderMarkers({
-      text: `${headerText}\n${body}`,
-      runId: run.id,
-      assignmentId,
-      origin: res.origin,
-      endpoint: res.pathAndQuery,
-      persona: res.personaHandle,
-      mediaType: mediaTypeOverride ?? res.mediaType,
-      exchangeId,
-      storage: this.storage,
-    })
-    for (const record of surfaced) {
-      this.postCanaryLead(run, {
-        marker: record.marker,
-        origin: res.origin,
-        endpoint: res.pathAndQuery,
-        persona: res.personaHandle,
-        exchangeId,
-        mediaType: mediaTypeOverride ?? res.mediaType,
-      })
-    }
-  }
-
-
 
   private waitForTier3Approval(...a: Parameters<RunTier3ApprovalCoordinator['waitForTier3Approval']>) {
     return this.tier3Approvals.waitForTier3Approval(...a)
@@ -1664,13 +1586,8 @@ export class Execution {
         continue
       }
 
-      if (run.phase === 'threat_model' || (run.phase === 'investigation' && (!this.deterministicOnly || isV10MatrixSweepEnabled()))) { // pure v9 owns live runs; the v10 matrix sweep (default-ON, KOVO_V10_MATRIX_SWEEP=0 opts out) owns `--no-llm`
+      if (run.phase === 'threat_model' || run.phase === 'investigation') { // pure v9 owns live runs; the Recall v10 matrix sweep is the sole `--no-llm` path
         if (!this.threatModeling.has(run.id)) this.startThreatModel(run, profiles)
-        continue
-      }
-
-      if (run.phase === 'investigation') {
-        this.driveNoLlmInvestigation(run)
         continue
       }
 
@@ -1836,13 +1753,13 @@ export class Execution {
   // --- Phase 1: Round-0 Threat Model & Initial Baseline Checks ---
 
   private startThreatModel(run: Run, profiles: readonly ResolvedModelProfile[]) {
-    const useMatrixNoLlm = this.deterministicOnly && isV10MatrixSweepEnabled(), useV9 = !this.deterministicOnly, useV9Host = useV9 || useMatrixNoLlm, controller = new AbortController() // pure v9 owns live runs; `--no-llm` uses the default-ON v10 matrix sweep (KOVO_V10_MATRIX_SWEEP=0 -> deterministic floor)
+    const useV9 = !this.deterministicOnly, controller = new AbortController() // pure v9 owns live runs; `--no-llm` always runs the Recall v10 matrix sweep (the sole `--no-llm` path)
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
-    const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : useMatrixNoLlm ? 'v10-matrix-nollm' : 'threat-model', async signal => {
-      const worldState = useV9Host ? openV9RunWorldState(run.id) : null // run's WireTemplateCatalog registered BEFORE Phase-0 (prepareRunForV9) and adopted by the v9 seam; released on every exit path below
+    const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'v10-matrix-nollm', async signal => {
+      const worldState = openV9RunWorldState(run.id) // run's WireTemplateCatalog registered BEFORE Phase-0 (prepareRunForV9) and adopted by the v9 seam; released on every exit path below
       try { if (useV9) assertV9ModelConfigured(this.storage, run, profiles); await joinScanStartRepoSync(this.storage, run, signal) // fail fast without a model on live runs; REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery
-        await (useV9Host ? (useV9 ? runV9Cutover : runV10MatrixNoLlmCutover)({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, await this.reconPlanner.prepareRunForV9(run, task), { approvedHosts: () => this.approvedOriginsSet(run).size, mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length, explicitOverride: this.workerConcurrencyOverride }) : this.reconPlanner.runThreatModel(run, task))
+        await (useV9 ? runV9Cutover : runV10MatrixNoLlmCutover)({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, await this.reconPlanner.prepareRunForV9(run, task), { approvedHosts: () => this.approvedOriginsSet(run).size, mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length, explicitOverride: this.workerConcurrencyOverride })
       } catch (error) {
         if (!this.currentCoordinator(run.id, task)) return
         const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 300)
@@ -1854,60 +1771,12 @@ export class Execution {
         })
       } finally {
         this.threatModeling.delete(run.id)
-        if (worldState) releaseV9RunWorldState(run.id, worldState)
-        if (useV9Host) closeUnsettledV9Run(this.storage, run.id, controller.signal.aborted || signal.aborted)
+        releaseV9RunWorldState(run.id, worldState)
+        closeUnsettledV9Run(this.storage, run.id, controller.signal.aborted || signal.aborted)
         this.scheduleWake()
       }
     }, { controller })
     if (!spawned.started) this.threatModeling.delete(run.id)
-  }
-
-  /** Correlate dependencies from uploaded/synced specs via the CVE broker (curated + remote). */
-  private async correlateSpecDependencies(
-    freshRun: Run,
-    claimed: Assignment,
-    specs: ReturnType<Store['listProjectSpecsFull']>,
-    approvedOrigins: ReadonlySet<string>,
-    defaultOrigin: string | undefined,
-    signal: AbortSignal,
-    secrets: readonly NamedSecret[],
-  ): Promise<void> {
-    const seenDeps = new Set<string>()
-    let advisoryLookups = 0
-    for (const spec of specs) {
-      const deps = parseDependenciesFromFile(spec.name.split(':').pop() ?? spec.name, spec.content)
-      for (const match of spec.content.matchAll(/^([a-zA-Z0-9_.-]+):([@a-zA-Z0-9_./-]+)@([0-9][0-9A-Za-z.+-]*)/gm)) {
-        deps.push({ ecosystem: match[1], package: match[2], version: match[3], sourceFile: spec.name })
-      }
-      for (const dep of deps) {
-        if (!dep.package || !dep.version) continue
-        const key = `${dep.ecosystem}:${dep.package}:${dep.version}`
-        if (seenDeps.has(key)) continue
-        seenDeps.add(key)
-        if (advisoryLookups >= 120) break
-        advisoryLookups += 1
-        try {
-          const advisories = await queryCves({ ecosystem: dep.ecosystem, package: dep.package, version: dep.version }, signal)
-          const curated = hasCuratedAdvisory(dep.ecosystem, dep.package)
-          for (const adv of advisories.slice(0, 3)) {
-            const targetOrigin = spec.origin && approvedOrigins.has(spec.origin) ? spec.origin : defaultOrigin
-            if (!targetOrigin) continue
-            this.storage.addFact(freshRun, claimed, {
-              kind: 'cve_hypothesis',
-              origin: targetOrigin,
-              summary: `${adv.id} (${adv.severity}) hypothesis for ${dep.package}@${dep.version} from ${spec.name}: ${adv.summary}`,
-              data: {
-                cveId: adv.id, package: dep.package, version: dep.version, ecosystem: dep.ecosystem,
-                severity: adv.severity, safeVerificationHint: adv.safeVerificationHint,
-                sourceSpec: spec.name, curatedAdvisory: curated, confidence: 'low',
-              },
-              sourceOrigins: [targetOrigin],
-              secrets,
-            })
-          }
-        } catch { /* advisory lookup is best-effort */ }
-      }
-    }
   }
 
   // --- Phase 2: Closed-Loop Investigation & Debounced Stateless Planner ---
@@ -2074,10 +1943,6 @@ export class Execution {
     }
   }
 
-  private deterministicLaneKey(run: Pick<Run, 'id' | 'goalRevision' | 'scopeRevision'>): string {
-    return `${run.id}:${run.goalRevision}:${run.scopeRevision}`
-  }
-
   /** `min(75 s, 12% × maxDurationMs)` on agentic runs; `--no-llm` / deterministicOnly stays unrestricted. */
   private deterministicLaneDeadlineMs(run?: Pick<Run, 'id'>): number {
     const effectiveMaxDurationMs = this.runMaxDurationMs(run)
@@ -2111,7 +1976,6 @@ export class Execution {
 
   private beginFloorRequestPhase(run: Run) { return this.budgetTracker.beginPhase(run, 'floor') }
   private settleFloorRequestPhase(runId: string, reason: string): void { this.budgetTracker.settleFloor(runId, reason) }
-  private settleAgentRequestPhase(runId: string, reason: string): void { this.budgetTracker.settleAgent(runId, reason) }
   private phaseRequestRemaining(run: Run): number | null { return this.budgetTracker.remaining(run) }
 
   private recordFloorMetrics(runId: string, reason: string): void {
@@ -2377,71 +2241,6 @@ export class Execution {
     )
   }
 
-  /** `--no-llm` deterministic floor: the only non-v9 investigation path (pure v9 owns every live run). */
-  private driveNoLlmInvestigation(run: Run) {
-    settleOrReport(run.id, 'approval.reconcile', () => this.reconcileSettledApprovalWorkers(run), (id, k, m, d) => this.safeEvent(id, k, m, d))
-    this.driveEngineInvestigation(run)
-  }
-
-  // --- Phase 1 (deterministic fallback): bounded zero-LLM probe pass when no model profile exists ---
-
-  private launchDeterministicPass(
-    run: Run,
-    key: string,
-    eventPrefix: 'deterministic_probes' | 'deterministic_engine',
-    label: string,
-    execPass: (signal: AbortSignal) => Promise<void>, // supervised-task signal so `stop()` aborts the pass promptly
-    onFinallyBeforeAdvance?: () => void,
-  ) {
-    if (this.deterministicCompleted.has(key) || this.deterministicInFlight.has(key)) return
-    this.deterministicInFlight.add(key)
-    const spawned = this.spawnRunTask(run.id, `deterministic:${eventPrefix}`, async signal => {
-      try {
-        await execPass(signal)
-      } catch (error) {
-        try {
-          const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 300)
-          this.storage.event(run.id, `${eventPrefix}.failed`, `${label} failed: ${msg}`)
-        } catch { /* store closed or run removed */ }
-      } finally {
-        this.deterministicInFlight.delete(key)
-        this.deterministicCompleted.add(key)
-        onFinallyBeforeAdvance?.()
-        // The store may already be closed (test teardown / run deletion); never let cleanup throw.
-        try {
-          const latest = this.storage.run(run.id)
-          if (latest.status === 'running' && latest.phase === 'investigation') {
-            this.storage.event(
-              latest.id,
-              `${eventPrefix}.complete`,
-              `${label} complete. Advancing to Zero-LLM verification.`,
-              { reuse: key },
-            )
-            this.advanceToVerification(latest)
-          }
-        } catch { /* store closed or run removed */ }
-        try { this.notifyCheckpoint(run.id, 'deterministic-lane') } catch { /* best-effort */ }
-        try { this.scheduleWake() } catch { /* scheduler already stopped */ }
-      }
-    })
-    if (!spawned.started) {
-      this.deterministicInFlight.delete(key)
-    }
-  }
-
-  // --- Explicit --no-llm deterministic engine (Slice 2; separate from the M1 fallback above) ---
-
-  private driveEngineInvestigation(run: Run) {
-    const key = `${run.id}:${run.goalRevision}:${run.scopeRevision}:engine`
-    this.launchDeterministicPass(
-      run, key, 'deterministic_engine', 'Deterministic engine',
-      signal => this.runEngineInvestigation(run, { signal }),
-      () => { try { this.settleFloorRequestPhase(run.id, 'no_llm_complete') } catch { /* metrics only */ } },
-    )
-  }
-
-
-
   async drainPendingOob(
     runOrId: Pick<Run, 'id'> | string,
     options: OobDrainOptions = {},
@@ -2507,69 +2306,10 @@ export class Execution {
     }, run)
   }
 
-  private advanceToVerification(run: Run) {
-    // Never let Phase 3 start while the concurrent deterministic lane is still in flight: abort
-    // and fast-settle first, then commit the phase transition exactly once.
-    if (this.agenticLaneStopping.has(run.id)) return
-    if (this.agenticLaneJobs.has(run.id)) {
-      this.spawnRunTask(run.id, 'advance-to-verification', async () => {
-        try {
-          await this.abortAgenticLane(run, 'phase-2 complete')
-        } finally {
-          this.commitVerificationPhase(run)
-        }
-      })
-      return
-    }
-    this.commitVerificationPhase(run)
-  }
-
-  private commitVerificationPhase(run: Run) {
-    this.storage.transaction(() => {
-      const current = this.storage.run(run.id)
-      if (current.status !== 'running' || current.phase !== 'investigation') return
-      const approvedOrigins = this.approvedOriginsSet(current)
-      const openProofGaps = this.storage.listOpenProofGaps(current.id, current.goalRevision)
-        .filter(g => approvedOrigins.has(g.origin))
-      if (openProofGaps.length > 0) {
-        this.storage.event(current.id, 'proof_gaps.surfaced',
-          `${openProofGaps.length} open proof ${openProofGaps.length === 1 ? 'gap remains' : 'gaps remain'} after investigation and will be reported transparently.`, {
-            count: openProofGaps.length,
-            gaps: openProofGaps.map(g => ({
-              origin: g.origin,
-              category: g.category,
-              proofGapReason: g.proofGapReason || g.summary,
-            })),
-          })
-      }
-      this.storage.updateRun(current.id, { phase: 'verification' })
-      this.storage.event(current.id, 'verification.started', 'Investigation complete. Starting Zero-LLM Replay Verification.')
-      this.storage.message(current.id, current.coordinatorId, 'kovo',
-        `Investigation complete${openProofGaps.length ? ` (${openProofGaps.length} open proof ${openProofGaps.length === 1 ? 'gap' : 'gaps'} surfaced)` : ''}. Deterministic Zero-LLM verification is replaying every proposed finding and checking baselines.`)
-    }, { behavior: 'immediate' })
-    try {
-      const actor = this.actors.get(run.id)
-      if (actor && !actor.isTerminal && actor.canTransitionTo('verifying')) {
-        actor.syncState('verifying', 'investigation complete')
-      }
-    } catch { /* actor state sync is best-effort */ }
-    try {
-      this.settleAgentRequestPhase(
-        run.id,
-        this.budgetTracker.terminationReasonByRun.get(run.id) === 'agent_budget_exhausted'
-          ? 'agent_budget_exhausted'
-          : 'investigation_complete',
-      )
-    } catch { /* metrics are best-effort */ }
-    try { this.recordFloorMetrics(run.id, 'phase3') } catch { /* metrics are best-effort */ }
-    try { this.recordAssignmentMetrics(run.id, 'phase3') } catch { /* metrics are best-effort */ }
-    this.scheduleWake()
-  }
-
   private reapOrphanedAssignments(run: Run): number {
     const activeLeases = new Set<string>(this.claimRegistry.activeLeases())
     for (const j of this.active.values()) if (j.assignment.lease) activeLeases.add(j.assignment.lease)
-    const hasActiveDet = this.agenticLaneJobs.has(run.id) || [...this.deterministicInFlight].some(k => k.startsWith(`${run.id}:`))
+    const hasActiveDet = this.agenticLaneJobs.has(run.id)
     return reapOrphanedRunningAssignments(this.storage, run, {
       activeAssignmentIds: new Set(this.active.keys()),
       activeLeases, claimRegistry: this.claimRegistry, hasActiveDeterministicPass: hasActiveDet,

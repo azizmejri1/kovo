@@ -2,10 +2,9 @@
  * Local-lab deterministic lane, recon cache, run snapshot/resume, and credential-scope suite.
  *
  * Consolidates former per-ticket v5 files that share the module-scope `KOVO_ALLOW_LOCAL_LAB=1` env
- * profile (integrate-port slice 2 `--no-llm` invariants, surface-filter write-route retention,
- * recon-cache reuse/invalidation, snapshot/resume checkpoints, PSL-scoped credential and form-login
- * guards). Each former file lives in its own `describe` block with its original cases and assertions
- * unchanged.
+ * profile (integrate-port slice 2 dry-streak telemetry, recon-cache reuse/invalidation, snapshot/resume
+ * checkpoints, PSL-scoped credential and form-login guards). Each former file lives in its own `describe`
+ * block; the legacy `--no-llm` floor-lane cases were retired with `ExecFloorLane` (Tier-B PR-N3).
  */
 
 import assert from 'node:assert/strict'
@@ -33,8 +32,6 @@ import {
 } from '../scripts/benchmark-realistic.ts'
 import type { CachedPersonaSessionHandle, ReconCacheFile, ReconCacheKeyInputs } from '../scripts/benchmark-realistic.ts'
 import type { Candidate } from '../src/domain.ts'
-import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
-import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import {
   buildFormChromiumLaunchOptions,
   classifyAddress,
@@ -52,9 +49,7 @@ import type {
   PlaywrightFormBrowserLike,
 } from '../src/server/boundary/auth/persona-auth.ts'
 import { createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
-import type { EngineLead } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import {
-  computeDynamicStepBudget,
   countConsecutiveDrySteps,
   diminishingReturnsDryThreshold,
   Execution,
@@ -74,96 +69,25 @@ import {
 } from '../src/server/run-snapshot.ts'
 import { Store } from '../src/server/store.ts'
 import type { Run } from '../src/server/store.ts'
-import { makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'
+import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
 // Consolidated from tests/v5-integrate-port-slice2.test.ts.
-describe('deterministic --no-llm lane invariants', () => {
+describe('dry-streak telemetry invariants', () => {
   /**
-   * v5 integrate-port Slice 2 invariants for the explicit --no-llm deterministic path.
-   *
-   * The deterministic engine runs when Execution is constructed with `deterministicOnly: true`.
-   * The dynamic step budget must remain intact and the retired K=6 diminishing-returns stop is
-   * telemetry only. Runtime findings are verified-only; unproven signals persist as det_lead facts.
+   * v5 integrate-port Slice 2: the retired K=6 diminishing-returns stop is telemetry only. (The legacy
+   * `--no-llm` floor-lane invariants were retired with `ExecFloorLane` in Tier-B PR-N3; the Recall v10
+   * matrix sweep is the sole `--no-llm` path.)
    */
 
-  // scopedAssetOrigin accepts loopback origins only when local-lab mode is enabled.
-
   type EngineInternals = {
-    driveNoLlmInvestigation: (run: Run) => void
-    driveEngineInvestigation: (run: Run) => void
     noteDryStreak: (run: Run) => void
-  }
-
-  type FloorLaneInternals = {
-    persistDeterministicConfirmed: (input: unknown) => string | null
-    persistDeterministicLead: (input: unknown) => void
   }
 
   function internals(execution: Execution): EngineInternals {
     return execution as unknown as EngineInternals
   }
-
-  function floorLane(execution: Execution): FloorLaneInternals {
-    return (execution as unknown as { floorLane: FloorLaneInternals }).floorLane
-  }
-
-  function defensiveSpec(origin: string): DeclarativeReplaySpec {
-    const parsed = declarativeReplaySpecSchema.parse({
-      version: 1,
-      origin,
-      title: 'Cross-tenant object read',
-      category: 'broken-access-control',
-      cwe: 'CWE-639',
-      severity: 'high',
-      severityRationale: 'The probe read an object owned by another persona.',
-      impact: 'A tenant can read another tenant object by id.',
-      remediation: 'Enforce an ownership predicate on the object lookup.',
-      recheckInstructions: 'Replay owner control and cross-persona probe after the fix.',
-      kind: 'http_chain',
-      assertionsJq: '{ controlPassed: (.steps.c1.status == 200), confirmed: (.steps.p1.status == 200), observed: "probe 200", expected: "probe denied" }',
-      steps: [
-        { id: 'c1', role: 'control', description: 'Owner reads own object', request: { origin, method: 'GET', pathAndQuery: '/api/invoices/1', persona: 'owner' } },
-        { id: 'p1', role: 'probe', description: 'Other persona reads the object', request: { origin, method: 'GET', pathAndQuery: '/api/invoices/1', persona: 'other' } },
-      ],
-    })
-    return parsed
-  }
-
-  test('deterministicOnly --no-llm investigation drives the engine path', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId } = await setupApprovedRun(storage, { budgetRequests: 100 })
-    storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-    const run = storage.run(runId)
-
-    const explicit = new Execution(storage, { deterministicOnly: true })
-    let engine = 0
-    internals(explicit).driveEngineInvestigation = () => { engine += 1 }
-    internals(explicit).driveNoLlmInvestigation(run)
-    assert.equal(engine, 1, 'deterministicOnly must use the engine path')
-  })
-
-  test('dynamicStepBudget stays correct and is never cleared by the engine path', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId, run } = await setupApprovedRun(storage, { budgetRequests: 100 })
-    const origin = 'http://127.0.0.1:9'
-    for (let i = 0; i < 25; i += 1) {
-      storage.upsertEndpoint({
-        runId, origin, method: 'GET', pathTemplate: `/api/resource-${i}`, source: 'openapi', riskScore: 90,
-      })
-    }
-    assert.equal(computeDynamicStepBudget(storage, runId), 50, 'budget = clamp(24, crownJewels*2 + suspects, 200)')
-    storage.updateRunDynamicStepBudget(runId, 77)
-    const execution = new Execution(storage, { deterministicOnly: true })
-    let engineStarted = 0
-    internals(execution).driveEngineInvestigation = () => { engineStarted += 1 }
-    internals(execution).driveNoLlmInvestigation(storage.run(runId))
-    assert.equal(engineStarted, 1)
-    assert.equal(storage.run(runId).dynamicStepBudget, 77, 'engine path must not reset dynamicStepBudget')
-    assert.equal(computeDynamicStepBudget(storage, runId), 50)
-    assert.equal(run.dynamicStepBudget, null, 'the seeded run started with no budget')
-  })
 
   test('v6: K=6 consecutive dry steps no longer halt while budget and work remain', async (t) => {
     const { storage } = makeStore(t)
@@ -191,282 +115,8 @@ describe('deterministic --no-llm lane invariants', () => {
     assert.ok(!kinds.includes('planner.diminishing_returns'), 'the retired K=6 kill must not fire')
   })
 
-  test('runtime findings persist only when replay-confirmed', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId, run } = await setupApprovedRun(storage, { budgetRequests: 100 })
-    storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-    const latest = storage.run(runId)
-    const execution = new Execution(storage, { deterministicOnly: true })
-    const asset = latest.candidates[0]
-    const assignment = storage.makeWorker(latest, 'investigation', asset, 'engine', 'engine')
-    const origin = asset.origin
-    const spec = defensiveSpec(origin)
-
-    const dismissed = floorLane(execution).persistDeterministicConfirmed({
-      run: latest,
-      assignment,
-      asset,
-      secrets: [],
-      confirmed: {
-        hypothesis: { probeClass: 'authz_matrix', intent: 'authz', method: 'GET', endpoint: { pathTemplate: '/api/invoices/:id', origin } },
-        spec,
-        specRecord: {},
-        vulnClass: 'bola',
-        endpoint: '/api/invoices/:id',
-        result: { verdict: 'dismissed', verificationTier: 'runtime_confirmed', outcome: { controlPassed: true, observed: 'denied', reason: 'denied' }, exchangeIds: [] },
-        exchangeIds: [],
-      },
-    })
-    assert.equal(dismissed, null, 'a non-confirmed replay must never persist a finding')
-    assert.equal(storage.runDetail(runId).findings.length, 0)
-
-    const confirmed = floorLane(execution).persistDeterministicConfirmed({
-      run: storage.run(runId),
-      assignment,
-      asset,
-      secrets: [],
-      confirmed: {
-        hypothesis: { probeClass: 'authz_matrix', intent: 'authz', method: 'GET', endpoint: { pathTemplate: '/api/invoices/:id', origin } },
-        spec,
-        specRecord: {},
-        vulnClass: 'bola',
-        endpoint: '/api/invoices/:id',
-        result: {
-          verdict: 'confirmed',
-          verificationTier: 'runtime_confirmed',
-          outcome: { controlPassed: true, observed: 'probe 200', reason: 'cross-persona read', expected: 'probe denied' },
-          exchangeIds: ['ex-confirmed'],
-        },
-        exchangeIds: ['ex-confirmed'],
-      },
-    })
-    assert.ok(confirmed)
-    const finding = storage.runDetail(runId).findings.find(f => f.id === confirmed)
-    assert.ok(finding)
-    assert.equal(finding!.status, 'confirmed')
-    assert.equal(finding!.verificationTier, 'runtime_confirmed')
-    assert.equal(finding!.cwe, 'CWE-639')
-    assert.ok(finding!.fingerprintHash)
-  })
-
-  test('high-signal unconfirmed observations persist as det_lead facts only', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId } = await setupApprovedRun(storage, { budgetRequests: 100 })
-    storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-    const latest = storage.run(runId)
-    const execution = new Execution(storage, { deterministicOnly: true })
-    const asset = latest.candidates[0]
-    const assignment = storage.makeWorker(latest, 'investigation', asset, 'engine', 'engine')
-    const lead: EngineLead = {
-      hypothesis: {
-        key: 'x', endpoint: { id: 'e', origin: asset.origin, method: 'GET', pathTemplate: '/api/invoices/:id', params: [] },
-        probeClass: 'authz_matrix', intent: 'authz', method: 'GET', pathAndQuery: '/api/invoices/{{id}}',
-        param: { name: 'id', location: 'path' },
-      } as unknown as EngineLead['hypothesis'],
-      probe: {
-        probeClass: 'authz_matrix', origin: asset.origin, pathAndQuery: '/api/invoices/{{id}}', verdict: 'inconclusive',
-        summary: 'similar responses, no replayable proof', anomalies: [{ type: 'unauthorized_access', canaryId: 'canary-1' }],
-        details: {}, requestsSent: 4, exchangeIds: ['ex-lead-1'], stoppedReason: null, notes: [], durationMs: 10,
-      },
-      summary: 'similar responses, no replayable proof',
-    }
-    floorLane(execution).persistDeterministicLead({ run: latest, assignment, lead, secrets: [] })
-    const fact = storage.listFacts(runId, { includeTainted: false, limit: 20 }).find(f => f.data?.kind === 'det_lead')
-    assert.ok(fact, 'unconfirmed signal must persist as a det_lead fact')
-    assert.equal(fact!.data?.subkind, 'deterministic_engine_lead')
-    assert.equal(fact!.data?.endpoint, '/api/invoices/:id')
-    assert.equal(fact!.data?.method, 'GET')
-    assert.equal(fact!.data?.param, 'id')
-    assert.equal(fact!.data?.exchangeId, 'ex-lead-1')
-    assert.equal(fact!.data?.canaryId, 'canary-1')
-    assert.equal(fact!.data?.reason, 'similar responses, no replayable proof')
-    assert.equal(storage.runDetail(runId).findings.length, 0, 'a lead must never create a finding')
-  })
 })
 
-// Consolidated from tests/v5-surface-filter.test.ts.
-describe('deterministic surface-filter write-route retention', () => {
-  /**
-   * v5 surface-filter invariants (parity fix #1, execution.ts half).
-   *
-   * The deterministic `--no-llm` lane must not discard real write endpoints that the
-   * briefing/OpenAPI reference declares without a path parameter:
-   *   - body-only write routes (`POST /api/refunds/lines`) keep their declared method;
-   *   - DELETE/PUT/PATCH routes are derived when the reference declares them;
-   *   - paramless GET routes still need an injectable/id to be worth a probe;
-   *   - routes that already exist in the stored surface are not duplicated.
-   *
-   * Nothing here is app-specific: the fixtures are generic route shapes.
-   */
-
-  const origin = 'http://127.0.0.1:9'
-
-  interface DerivedTarget {
-    origin: string
-    method: string
-    pathTemplate: string
-    riskScore: number
-    params: Array<{ name: string; location: string }>
-  }
-
-  type SurfaceInternals = {
-    runEngineInvestigation: (run: Run) => Promise<void>
-  }
-
-  type FloorLaneInternals = {
-    deriveDeterministicRouteTargets: (
-      run: Run,
-      approvedOrigins: ReadonlySet<string>,
-      existing: ReadonlyArray<{ origin: string; method: string; pathTemplate: string }>,
-    ) => DerivedTarget[]
-  }
-
-  function internals(execution: Execution): SurfaceInternals {
-    return execution as unknown as SurfaceInternals
-  }
-
-  function floorLane(execution: Execution): FloorLaneInternals {
-    return (execution as unknown as { floorLane: FloorLaneInternals }).floorLane
-  }
-
-  function importSpec(storage: Store, projectId: string, content: string) {
-    storage.importProjectSpec({
-      requestId: randomUUID(),
-      projectId,
-      name: 'surface-filter-api.json',
-      kind: 'openapi',
-      origin,
-      content,
-    })
-  }
-
-  function derive(
-    execution: Execution,
-    run: Run,
-    existing: Array<{ origin: string; method: string; pathTemplate: string }> = [],
-  ): DerivedTarget[] {
-    return floorLane(execution).deriveDeterministicRouteTargets(run, new Set([origin]), existing)
-  }
-
-  const methodPath = (target: DerivedTarget) => `${target.method} ${target.pathTemplate}`
-
-  test('derives body-only write routes with their declared method instead of dropping them', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId, projectId } = await setupApprovedRun(storage, { budgetRequests: 100 })
-    importSpec(storage, projectId, JSON.stringify({
-      openapi: '3.1.0',
-      paths: {
-        '/api/admin/impersonate': { post: { parameters: [] } },
-        '/api/refunds/lines': { post: { parameters: [] } },
-        '/api/reports/export': { put: { parameters: [] }, patch: { parameters: [] } },
-        '/api/admin/people/{personId}': { delete: { parameters: [] } },
-        '/api/health': { get: { parameters: [] } },
-      },
-    }))
-
-    const execution = new Execution(storage, { deterministicOnly: true })
-    const targets = derive(execution, storage.run(runId))
-    const keys = new Set(targets.map(methodPath))
-
-    assert.ok(keys.has('POST /api/admin/impersonate'), 'body-only privileged write must reach the engine')
-    assert.ok(keys.has('POST /api/refunds/lines'), 'body-only collection write must reach the engine')
-    assert.ok(keys.has('PUT /api/reports/export'), 'declared PUT without params must be derived')
-    assert.ok(keys.has('PATCH /api/reports/export'), 'declared PATCH without params must be derived')
-    assert.ok(keys.has('DELETE /api/admin/people/{personId}'), 'declared DELETE must be derived')
-    assert.equal(keys.has('GET /api/health'), false, 'a paramless GET is still not worth a probe')
-
-    const post = targets.find(target => methodPath(target) === 'POST /api/refunds/lines')
-    assert.equal(post?.method, 'POST', 'the declared method is preserved (never coerced to GET)')
-  })
-
-  test('keeps write routes without a trailing id but drops paramless reads', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId, projectId } = await setupApprovedRun(storage, { budgetRequests: 100 })
-    importSpec(storage, projectId, JSON.stringify({
-      openapi: '3.1.0',
-      paths: {
-        '/api/jobs/run': { post: { parameters: [] } },
-        '/api/status': { get: { parameters: [] } },
-        '/api/search': { get: { parameters: [{ name: 'q', in: 'query' }] } },
-      },
-    }))
-
-    const execution = new Execution(storage, { deterministicOnly: true })
-    const targets = derive(execution, storage.run(runId))
-    const keys = new Set(targets.map(methodPath))
-
-    assert.ok(keys.has('POST /api/jobs/run'))
-    assert.ok(keys.has('GET /api/search'), 'an injectable GET keeps working')
-    assert.equal(keys.has('GET /api/status'), false)
-  })
-
-  test('does not duplicate endpoints that already exist in the stored surface', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId, projectId } = await setupApprovedRun(storage, { budgetRequests: 100 })
-    importSpec(storage, projectId, JSON.stringify({
-      openapi: '3.1.0',
-      paths: {
-        '/api/admin/impersonate': { post: { parameters: [] } },
-        '/api/admin/people/{personId}': { delete: { parameters: [] } },
-      },
-    }))
-
-    const execution = new Execution(storage, { deterministicOnly: true })
-    const targets = derive(execution, storage.run(runId), [
-      { origin, method: 'POST', pathTemplate: '/api/admin/impersonate' },
-      { origin, method: 'DELETE', pathTemplate: '/api/admin/people/{personId}' },
-    ])
-
-    assert.equal(targets.filter(target => methodPath(target) === 'POST /api/admin/impersonate').length, 0)
-    assert.equal(targets.filter(target => methodPath(target) === 'DELETE /api/admin/people/{personId}').length, 0)
-  })
-
-  test('tolerant parser accepts method + path without params or a trailing id', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId, projectId } = await setupApprovedRun(storage, { budgetRequests: 100 })
-    // Truncated/redacted reference: JSON.parse fails, so the textual fallback handles it.
-    importSpec(storage, projectId, [
-      '{"openapi":"3.1.0","paths":{',
-      '"/api/admin/impersonate":{"post":{"parameters":[]}},',
-      '"/api/refunds/lines":{"post":{"parameters":[]}},',
-      '"/api/admin/people/{personId}":{"delete":{"parameters":[]}},',
-      '"/api/health":{"get":{"parameters":[]}}',
-      '}}<truncated',
-    ].join(''))
-
-    const execution = new Execution(storage, { deterministicOnly: true })
-    const targets = derive(execution, storage.run(runId))
-    const keys = new Set(targets.map(methodPath))
-
-    assert.ok(keys.has('POST /api/admin/impersonate'))
-    assert.ok(keys.has('POST /api/refunds/lines'))
-    assert.ok(keys.has('DELETE /api/admin/people/{personId}'))
-    assert.equal(keys.has('GET /api/health'), false)
-  })
-
-  test('stored DELETE routes reach the engine surface instead of being filtered out', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId } = await setupApprovedRun(storage, { budgetRequests: 100 })
-    storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-    storage.upsertEndpoint({
-      runId, origin, method: 'DELETE', pathTemplate: '/api/admin/people/:personId', source: 'surface_probe', riskScore: 90,
-    })
-    storage.upsertEndpoint({
-      runId, origin, method: 'GET', pathTemplate: '/api/invoices', source: 'surface_probe', riskScore: 70,
-    })
-
-    const execution = new Execution(storage, { deterministicOnly: true })
-    await withEnv({ KOVO_DETERMINISTIC_ENGINE: '0' }, () =>
-      internals(execution).runEngineInvestigation(storage.run(runId)),
-    )
-
-    const started = storage.eventsAfter(runId, 0).find(event => event.kind === 'deterministic_engine.started')
-    assert.ok(started, 'the engine surface must be assembled before the disabled engine returns')
-    assert.equal(started!.detail?.stored, 2, 'the DELETE route is part of the stored write surface')
-  })
-})
-
-// Consolidated from tests/v5-recon-cache.test.ts.
 describe('recon cache reuse and invalidation', () => {
   // v5.1 recon-cache acceptance: hill-climb iterations may reuse Phase-0 discovery, but never
   // probe/verification results. Covers key invalidation, the hit path (discovery skipped only),
