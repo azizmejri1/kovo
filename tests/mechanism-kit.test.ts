@@ -6,7 +6,8 @@
  *   - edgekit vulnerable vs clean twin over live HTTP for GraphQL `200 + errors[]`, tRPC batch, `Next-Action`, and
  *     permissive-schema mass assignment across anon / org_a_owner / org_a_member / org_b_owner, plus CSRF / Origin;
  *   - railforge (real Ruby, when `ruby` is installed) vulnerable vs clean twin through the same oracle;
- *   - the polyglot white-box obligation auditor flags each vulnerable twin and stays silent on each clean twin.
+ *   - the polyglot white-box obligation auditor (TS, Python, Ruby/Go/Java, PHP/Laravel Eloquent) flags each vulnerable
+ *     twin and stays silent on each clean twin.
  */
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
@@ -210,6 +211,19 @@ test('railforge: persona gating and honest owner guard on destroy hold in both t
 
 const ADAPTERS = [tsPrismaTypeormAdapter, pythonDjangoSqlaAdapter, ...POLYGLOT_ORM_ADAPTERS]
 const audit = (root: string) => collectDataAccessObligations(root, { adapters: ADAPTERS, scopingDiff: diffOrmQueryScoping, env: {} })
+/**
+ * Obligations on a vulnerable twin beyond its manifest cases (each is real, just not a separate oracle case):
+ * edgekit node() also reads Task by id; laradesk's Membership model declares `$guarded = []` (the model-level half of
+ * `laradesk.membership_request_all`, reported at the model file).
+ */
+const EXTRA_VULN_OBLIGATIONS: Readonly<Record<string, readonly string[]>> = {
+  edgekit: ['unscoped_entity_lookup@server/graphql.ts'],
+  laradesk: ['permissive_schema_mass_assignment@app/Models/Membership.php'],
+}
+
+test('manifest: every app is white-box supported (no PHP / polyglot coverage gap left behind)', () => {
+  assert.deepEqual(manifest.apps.filter(a => a.whiteboxAuditor.status !== 'supported').map(a => a.id), [])
+})
 
 for (const app of manifest.apps) {
   test(`white-box auditor on ${app.id} (${app.language}): vulnerable twin obligations match the manifest; clean twin is silent`, () => {
@@ -219,13 +233,15 @@ for (const app of manifest.apps) {
     assert.deepEqual(clean.obligations.map(o => `${o.kind}@${o.file}:${o.line}`), [], `${app.id} clean twin must carry zero obligations`)
     const expected = manifest.cases.filter(c => c.app === app.id && c.auditorObligation)
     if (app.whiteboxAuditor.status === 'unsupported') {
-      // Ratchet: when a PHP adapter lands this fails, forcing the manifest to flip to `supported` with real expectations.
+      // Ratchet: when an adapter for this language lands this fails, forcing the manifest to flip to `supported`.
       assert.equal(vuln.obligations.length, 0, `${app.id} auditor coverage changed; flip manifest whiteboxAuditor.status to supported`)
       return
     }
     for (const c of expected) {
       assert.ok(vuln.obligations.some(o => o.kind === c.auditorObligation && o.file === c.file), `${c.id}: expected ${c.auditorObligation} in ${c.file}; got ${vuln.obligations.map(o => `${o.kind}@${o.file}`).join(', ')}`)
     }
-    assert.equal(vuln.obligations.length, expected.length + (app.id === 'edgekit' ? 1 : 0), 'no unexpected obligations (edgekit node() also reads Task by id)')
+    const extra = EXTRA_VULN_OBLIGATIONS[app.id] ?? []
+    for (const e of extra) assert.ok(vuln.obligations.some(o => `${o.kind}@${o.file}` === e), `${app.id}: expected extra obligation ${e}`)
+    assert.equal(vuln.obligations.length, expected.length + extra.length, `no unexpected obligations: ${vuln.obligations.map(o => `${o.kind}@${o.file}:${o.line}`).join(', ')}`)
   })
 }

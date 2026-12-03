@@ -15,6 +15,7 @@ import {
   type DataAccessObligation, type ObligationLanguage, type OrmAccessSite, type OrmObligationAdapter, type RepoSourceFile,
   type RepoSourceIndex, type SchemaTenantKeys, type SymbolStyle, type TenantModelInfo
 } from '../data-access-obligations.ts'
+import { phpLaravelEloquentAdapter } from './php-laravel-eloquent.ts'
 
 type Op = OrmAccessSite['op']
 
@@ -254,5 +255,5 @@ export const javaJpaAdapter: OrmObligationAdapter = {
   },
 }
 
-/** Every polyglot adapter in this module (Ruby, Go, Java), in registration order. */
-export const POLYGLOT_ORM_ADAPTERS: readonly OrmObligationAdapter[] = [rubyActiveRecordAdapter, goGormAdapter, javaJpaAdapter]
+/** Every non-TS / non-Python polyglot adapter (Ruby, Go, Java, plus PHP / Laravel Eloquent from its own module), in registration order. */
+export const POLYGLOT_ORM_ADAPTERS: readonly OrmObligationAdapter[] = [rubyActiveRecordAdapter, goGormAdapter, javaJpaAdapter, phpLaravelEloquentAdapter]
