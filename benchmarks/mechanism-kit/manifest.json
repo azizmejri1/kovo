@@ -75,8 +75,7 @@
         "note": "white-box obligation cell; Laravel runtime deferred to the Tier-2 Compose stack"
       },
       "whiteboxAuditor": {
-        "status": "unsupported",
-        "reason": "no PHP/Eloquent adapter in src/server/discovery/audit/orm-adapters and .php is outside the repo-walk SOURCE_EXTS; flip to supported when one lands"
+        "status": "supported"
       },
       "twins": {
         "vulnerable": "apps/laradesk/vulnerable",
