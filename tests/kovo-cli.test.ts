@@ -135,7 +135,8 @@ test('package.json: @kovo-sh/cli, ESM, Node >=20.11, zero deps, no lifecycle scr
   assert.equal(pkg.type, 'module')
   assert.equal(pkg.license, 'Apache-2.0')
   assert.match(readFileSync(join(ROOT, 'LICENSE'), 'utf8'), /Apache License\s+Version 2\.0/)
-  assert.deepEqual(pkg.bin, { kovo: './bin/kovo.mjs' })
+  // No leading `./`: npm 11 otherwise auto-corrects bin[kovo] and emits `npm warn publish`.
+  assert.deepEqual(pkg.bin, { kovo: 'bin/kovo.mjs' })
   assert.equal(pkg.engines?.node, '>=20.11.0')
   assert.equal(version.compareVersions(pkg.engines.node.replace('>=', ''), '20.11.0'), 0)
   assert.deepEqual(pkg.dependencies, {})
@@ -145,10 +146,21 @@ test('package.json: @kovo-sh/cli, ESM, Node >=20.11, zero deps, no lifecycle scr
   for (const hook of ['preinstall', 'install', 'postinstall', 'prepare', 'prepack', 'prepublishOnly']) {
     assert.equal(pkg.scripts?.[hook], undefined, `lifecycle script ${hook} must be absent`)
   }
+  // release.yml enforces { access: public, provenance: true } before the OIDC publish.
   assert.deepEqual(pkg.publishConfig, { access: 'public', provenance: true })
   assert.deepEqual(pkg.files, ['bin/', 'src/', 'assets/', 'README.md', 'LICENSE'])
   assert.equal(pkg.repository?.directory, 'packages/cli')
   for (const f of pkg.files) assert.ok(existsSync(join(PKG_DIR, f)), `published path ${f} must exist`)
+})
+
+test('npm publish --dry-run --offline: exits 0 with zero `npm warn publish` (nothing for npm to auto-correct)', () => {
+  // --offline keeps this hermetic (no registry auth/version lookups) while still running npm's manifest fixer.
+  const res = spawnSync('npm', ['publish', '--dry-run', '--offline', '--ignore-scripts'], { cwd: PKG_DIR, encoding: 'utf8', timeout: 60_000 })
+  const out = `${res.stdout ?? ''}\n${res.stderr ?? ''}`
+  assert.equal(res.error, undefined, `npm publish --dry-run could not run: ${res.error?.message}`)
+  assert.equal(res.status, 0, `npm publish --dry-run --offline failed:\n${out}`)
+  const warnings = out.split('\n').filter(line => /npm warn publish/i.test(line))
+  assert.deepEqual(warnings, [], `unexpected npm publish warnings:\n${warnings.join('\n')}`)
 })
 
 test('bundled assets + LICENSE are byte-identical to the repo copies', () => {
