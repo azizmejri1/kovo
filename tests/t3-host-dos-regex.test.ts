@@ -15,9 +15,13 @@ import {
 } from '../src/server/probes/context.ts'
 import { jsHarvest } from '../worker/analyzers.ts'
 
-const CI_MULT = process.env.CI ? 6 : 1
-const MAX_50MS = 50 * CI_MULT
-const MAX_100MS = 100 * CI_MULT
+// Unloaded targets are 50ms / 100ms (test titles). Asserted ceilings carry a fixed 6x CPU-contention margin everywhere,
+// not just on CI: local `run-fast-tests.sh` runs 24-way in parallel and stretched ~29ms cases past a bare 50ms ceiling.
+// The guarded failure modes stay orders of magnitude above 300ms / 600ms on these 50K-line / 60-100 KB inputs:
+// catastrophic backtracking is exponential, quadratic rescans are billions of char ops, router cycles never terminate.
+const CONTENTION_MULT = 6
+const MAX_50MS = 50 * CONTENTION_MULT
+const MAX_100MS = 100 * CONTENTION_MULT
 
 function measureMs(fn: () => void): number {
   const start = performance.now()

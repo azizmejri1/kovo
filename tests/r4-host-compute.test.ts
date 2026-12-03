@@ -5,8 +5,8 @@
  *    was deleted with the v5–v8 worker loop (KILL-DEAD-ENGINE Tier A); its stress cases were retired.
  * 2. R4-H-16: Shared O(n) `buildLineIndex` / `lineAtOffset` / `extractLineRange` helper; linear
  *    `< 250ms` adversarial scaling across `buildGuardAsymmetryMatrix`, `buildTrustBoundaryGraph`,
- *    `synthesizeInvariants`, Dockerfile `EXPOSE` (`mapServicesToOrigins`), and
- *    `inferServerActionPageRoute` (`extractStaticFrameworkRoutes`); plus off-host worker APIs
+ *    `synthesizeInvariants`, and Dockerfile `EXPOSE` (`mapServicesToOrigins`); a load-robust 1x-vs-4x scaling
+ *    ratio for `inferServerActionPageRoute` (`extractStaticFrameworkRoutes`); plus off-host worker APIs
  *    (`synthesizeInvariantsInWorker`, `mapServicesToOriginsInWorker`, `extractStaticFrameworkRoutesInWorker`).
  * 3. Static lint extending R3-H-12: bans `.slice(0, ...).split('\n')` on repo content across
  *    `src/server/{invariant-synthesizer,program-graph,phase0-recon}.ts`, bans multiline `/^\s*EXPOSE/`,
@@ -42,6 +42,11 @@ import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-al
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const SERVER_DIR = join(REPO_ROOT, 'src', 'server')
+
+/** Catastrophic-only backstop for the 1x many-action fixture; super-linear regressions are caught by the scaling ratio. */
+const MANY_ACTION_CATASTROPHIC_CEILING_MS = 1_500
+/** 4x-input / 1x-input cost ceiling: linear ~4x, per-action x per-page rescans ~16x. */
+const MANY_ACTION_MAX_SCALING_RATIO = 8
 
 function measureMs(fn: () => void): number {
   const start = performance.now()
@@ -224,40 +229,70 @@ describe('R4-H-16: linear O(n) post-graph repo-content scanners & off-host worke
     assert.deepEqual(workerMappings, mappings)
   })
 
-  test('many-action adversarial Next.js page through inferServerActionPageRoute finishes < 250ms synchronously and in worker', async t => {
+  test('many-action adversarial Next.js page through inferServerActionPageRoute scales linearly synchronously and in worker', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'kovo-r4-h16-next-'))
+    const dir4x = mkdtempSync(join(tmpdir(), 'kovo-r4-h16-next4x-'))
     t.after(async () => {
       await closeSharedUntrustedComputePool()
       rmSync(dir, { recursive: true, force: true })
+      rmSync(dir4x, { recursive: true, force: true })
     })
 
-    // Create 6 large 128 KB Next.js pages + a server-actions module with 1,200 exported actions
-    const appBase = join(dir, 'acme', 'web', 'src', 'app')
-    const pageNames = ['overview', 'reports', 'settings', 'invoices', 'members', 'payouts'] as const
-    for (let p = 0; p < pageNames.length; p += 1) {
-      const pageDir = join(appBase, pageNames[p]!)
-      mkdirSync(pageDir, { recursive: true })
-      const filler = 'export const noise = "lorem ipsum dolor sit amet consectetur adipiscing elit";\n'.repeat(1_700)
-      const importLine = pageNames[p] === 'payouts'
-        ? "import { approvePayoutAction } from '../billing/order-actions'\nexport default function Page() { return approvePayoutAction }\n"
-        : `export default function Page${p}() { return null }\n`
-      writeFileSync(join(pageDir, 'page.tsx'), `${filler}${importLine}`, 'utf8')
+    // `scale` x (6 large 128 KB Next.js pages + a server-actions module with 1,200 exported actions)
+    const writeNextFixture = (root: string, scale: number) => {
+      const appBase = join(root, 'acme', 'web', 'src', 'app')
+      const basePageNames = ['overview', 'reports', 'settings', 'invoices', 'members', 'payouts'] as const
+      const pageNames: string[] = [...basePageNames]
+      for (let k = 1; k < scale; k += 1) pageNames.push(...basePageNames.filter(n => n !== 'payouts').map(n => `${n}-${k}`), `archive-${k}`)
+      for (let p = 0; p < pageNames.length; p += 1) {
+        const pageDir = join(appBase, pageNames[p]!)
+        mkdirSync(pageDir, { recursive: true })
+        const filler = 'export const noise = "lorem ipsum dolor sit amet consectetur adipiscing elit";\n'.repeat(1_700)
+        const importLine = pageNames[p] === 'payouts'
+          ? "import { approvePayoutAction } from '../billing/order-actions'\nexport default function Page() { return approvePayoutAction }\n"
+          : `export default function Page${p}() { return null }\n`
+        writeFileSync(join(pageDir, 'page.tsx'), `${filler}${importLine}`, 'utf8')
+      }
+
+      // One 1,200-action module per scale unit (each stays under the 256 KB per-file read cap)
+      const actionsDir = join(appBase, 'billing')
+      mkdirSync(actionsDir, { recursive: true })
+      for (let k = 0; k < scale; k += 1) {
+        const actionDecls = [
+          "'use server'",
+          ...Array.from({ length: 1_200 }, (_, i) => `export async function generatedAction_${k * 1_200 + i}(formData: FormData) { return ${i} }`),
+          ...(k === 0 ? ['export async function approvePayoutAction(formData: FormData) { return formData }'] : []),
+        ].join('\n')
+        writeFileSync(join(actionsDir, k === 0 ? 'order-actions.ts' : `order-actions-${k}.ts`), actionDecls, 'utf8')
+      }
+      return pageNames.length
     }
+    assert.equal(writeNextFixture(dir, 1), 6)
+    assert.equal(writeNextFixture(dir4x, 4), 24)
 
-    const actionsDir = join(appBase, 'billing')
-    mkdirSync(actionsDir, { recursive: true })
-    const actionDecls = [
-      "'use server'",
-      ...Array.from({ length: 1_200 }, (_, i) => `export async function generatedAction_${i}(formData: FormData) { return ${i} }`),
-      'export async function approvePayoutAction(formData: FormData) { return formData }',
-    ].join('\n')
-    writeFileSync(join(actionsDir, 'order-actions.ts'), actionDecls, 'utf8')
-
+    // Load-robust scaling-ratio check instead of an absolute ms ceiling: the inference already takes ~130-280ms unloaded,
+    // so a `< 250ms` ceiling flaked at ~272ms under 24-way CPU contention, while a per-action x per-page rescan regression
+    // (O(actions x pages x pageBytes)) only adds ~250ms at 1x, so a generous absolute ceiling would stop catching it.
+    // Growing actions AND pages 4x costs ~4x for the linear indexed lookup but ~16x for that regression. Samples
+    // interleave 1x/4x (sustained contention slows both alike) and keep the minimum (drops transient preemption spikes).
     let extracted!: ReturnType<typeof extractStaticFrameworkRoutes>
-    const elapsed = measureMs(() => {
-      extracted = extractStaticFrameworkRoutes(dir)
-    })
-    assert.ok(elapsed < 250, `Adversarial many-action Next.js page route inference took ${elapsed.toFixed(1)}ms (expected < 250ms)`)
+    let extracted4x!: ReturnType<typeof extractStaticFrameworkRoutes>
+    const samples1x: number[] = []
+    const samples4x: number[] = []
+    for (let i = 0; i < 3; i += 1) {
+      samples1x.push(measureMs(() => { extracted = extractStaticFrameworkRoutes(dir) }))
+      samples4x.push(measureMs(() => { extracted4x = extractStaticFrameworkRoutes(dir4x) }))
+    }
+    const best1x = Math.min(...samples1x)
+    const best4x = Math.min(...samples4x)
+    const scalingRatio = best4x / best1x
+    t.diagnostic(`route inference best-of-3: 1x=${best1x.toFixed(1)}ms 4x=${best4x.toFixed(1)}ms ratio=${scalingRatio.toFixed(2)}`)
+    // Catastrophic (ReDoS / O(2^n)) backstop on the 1x fixture: seconds-to-forever when broken, ~130-280ms when healthy.
+    assert.ok(best1x < MANY_ACTION_CATASTROPHIC_CEILING_MS, `Adversarial many-action Next.js page route inference took ${best1x.toFixed(1)}ms (expected < ${MANY_ACTION_CATASTROPHIC_CEILING_MS}ms)`)
+    // Linear scaling: 4x input must cost < 8x (geometric midpoint of linear 4x and per-action x per-page 16x).
+    assert.ok(scalingRatio < MANY_ACTION_MAX_SCALING_RATIO, `4x actions x 4x pages must scale ~linearly (ratio < ${MANY_ACTION_MAX_SCALING_RATIO}), got ${scalingRatio.toFixed(2)} (1x=${best1x.toFixed(1)}ms, 4x=${best4x.toFixed(1)}ms)`)
+    assert.equal(extracted4x.serverActions.length, 1_200 * 4 + 1)
+    assert.equal(extracted4x.serverActions.find(a => a.actionName === 'approvePayoutAction')?.pageRoute, '/payouts')
     const matchedAction = extracted.serverActions.find(a => a.actionName === 'approvePayoutAction')
     assert.ok(matchedAction, 'approvePayoutAction server action must be extracted')
     assert.equal(matchedAction.pageRoute, '/payouts', 'indexed token lookup must link action to importing /payouts page')
