@@ -21,7 +21,7 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/boundary/transport/broker.ts'
 import { verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
-import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
+import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import type { ApprovedEndpointPattern } from '../src/domain.ts'
 
 const RUN_ID = 'run-approvals'

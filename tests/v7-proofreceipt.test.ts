@@ -37,7 +37,7 @@ import {
 } from '../src/server/proof-receipt.ts'
 import type { ImpactStep, ReceiptTranscript, ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
 import { Store } from '../src/server/store.ts'
-import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
+import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')

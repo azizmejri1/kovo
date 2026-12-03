@@ -22,7 +22,7 @@ import type { BooleanOrTimingArgs } from '../src/server/verify/floor/floor-recip
 import type { FloorRecipePlan } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { recipeSpecRecord, retestPersistedRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { retestReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
-import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
+import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

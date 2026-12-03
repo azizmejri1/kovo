@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { performance } from 'node:perf_hooks'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
+import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { floorRecipe, runFloorRecipe } from '../src/server/verify/floor/floor-recipes.ts'
 import type { AccessBoundaryArgs, FloorRecipeExecution } from '../src/server/verify/floor/floor-recipes.ts'
 import {

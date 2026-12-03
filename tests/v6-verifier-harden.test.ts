@@ -21,7 +21,7 @@ import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
-import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
+import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import {
   ROLE_RANK,
   alignClaimClass,

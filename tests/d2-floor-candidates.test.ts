@@ -23,7 +23,7 @@ import type { EngineHypothesis } from '../src/server/floor-heuristics.ts'
 import { retestReplaySpec, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import type { DifferentialProbeClass } from '../src/server/surface-engine.ts'
 import type { DifferentialResult } from '../src/server/probes/context.ts'
-import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
+import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

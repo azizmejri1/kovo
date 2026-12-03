@@ -25,7 +25,7 @@ import {
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import { createLocalAttemptFactory, verifyScript } from '../src/server/verify/rpc/verify-rpc.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
+import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
