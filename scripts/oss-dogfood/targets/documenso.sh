@@ -134,15 +134,22 @@ _ds_post_json() {
 # _ds_mail_token <email> <link-path>: token of the newest `/<link-path>/<token>` link in <email>'s VM-local Mailpit
 # inbox. Scans the newest few messages so an earlier mail (e.g. an organisation invite) never shadows the one
 # wanted (e.g. verify-email). Prints the token only (stdout; the caller captures it, never logs it).
+# The token is read from a quote-bounded HTML `href` first: react-email renders adjacent buttons as sibling `<a>`
+# tags with no whitespace between them, so the plain-text part glues the next button label onto the URL (the
+# v2.22.0 organisation invite reads `.../organisation/invite/<token>Decline ...`, and that over-long token is
+# rejected with NOT_FOUND/404). The plain-text part is only a last resort; callers verify the result server-side.
 _ds_mail_token() {
-  local email="$1" link="$2" ids id token="" i
+  local email="$1" link="$2" ids id msg token="" i
   for i in $(seq 1 30); do
     ids="$(curl -s --max-time 10 "http://127.0.0.1:${TARGET_MAILPIT_API_PORT}/api/v1/search?query=to:${email}" \
       | jq -r '.messages[0:5][]?.ID // empty' 2>/dev/null || true)"
     for id in $ids; do
       [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || continue
-      token="$(curl -s --max-time 10 "http://127.0.0.1:${TARGET_MAILPIT_API_PORT}/api/v1/message/${id}" \
-        | jq -r '(.Text // "") + " " + (.HTML // "")' 2>/dev/null | grep -oE "/${link}/[A-Za-z0-9_-]{8,}" | head -n 1 | sed 's#.*/##' || true)"
+      msg="$(curl -s --max-time 10 "http://127.0.0.1:${TARGET_MAILPIT_API_PORT}/api/v1/message/${id}" || true)"
+      token="$(jq -r '.HTML // ""' <<<"$msg" 2>/dev/null \
+        | grep -oE "href=[\"'][^\"' ]*/${link}/[A-Za-z0-9_-]{8,}[\"'?#]" | head -n 1 | sed -E 's#.*/##; s#.$##' || true)"
+      [[ -n "$token" ]] || token="$(jq -r '.Text // ""' <<<"$msg" 2>/dev/null \
+        | grep -oE "/${link}/[A-Za-z0-9_-]{8,}" | head -n 1 | sed 's#.*/##' || true)"
       [[ -n "$token" ]] && { printf '%s\n' "$token"; return 0; }
     done
     sleep 2
@@ -177,21 +184,36 @@ _ds_invite_member() {
   _DS_ORG_A_ID="$org_id"
 }
 
-# _ds_accept_member_invite <member-email>: redeem the Org A invite (Mailpit link, DB token fallback) through the app's
-# own accept route, then require a real OrganisationMember row in Org A. Prints how the token was obtained.
+# _ds_accept_member_invite <member-email>: redeem the Org A invite through the app's own (maybe-authenticated) tRPC
+# accept route, then require a real OrganisationMember row in Org A. The Mailpit link token is tried first; if it is
+# missing or does not produce a membership, the PENDING invite's token is read from the app DB and redeemed through
+# the same route (so a mail-template change can never silently drop the member persona). Prints how the token was
+# obtained. Tokens stay in locals/env (never argv, never logged); only the tRPC error code is surfaced on failure.
 _ds_accept_member_invite() {
-  local email="$1" token="" via=mailpit-invite code joined
+  local email="$1" mail_token="" db_token="" token via code="" joined="" err=""
   [[ "${_DS_ORG_A_ID-}" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
-  token="$(_ds_mail_token "$email" organisation/invite || true)"
-  if [[ -z "$token" ]]; then
-    via=db-invite-token-fallback
-    token="$(oss_psql database documenso documenso "SELECT token FROM \"OrganisationMemberInvite\" WHERE email = '${email}' AND \"organisationId\" = '${_DS_ORG_A_ID}' AND status = 'PENDING' ORDER BY \"createdAt\" DESC LIMIT 1;" 2>/dev/null | tr -d '[:space:]' || true)"
-  fi
-  [[ "$token" =~ ^[A-Za-z0-9_-]{8,}$ ]] || return 1
-  code="$(OSS_TOKEN="$token" _ds_post_json /api/trpc/organisation.member.invite.accept '{json: {token: env.OSS_TOKEN}}')"
-  joined="$(oss_psql database documenso documenso "SELECT count(*) FROM \"OrganisationMember\" m JOIN \"User\" u ON u.id = m.\"userId\" WHERE u.email = '${email}' AND m.\"organisationId\" = '${_DS_ORG_A_ID}';" 2>/dev/null | tr -d '[:space:]' || true)"
-  [[ "$joined" =~ ^[1-9][0-9]*$ ]] || { oss_say "documenso: org_a member invite not accepted (HTTP ${code:-000})"; return 1; }
-  printf '%s\n' "$via"
+  mail_token="$(_ds_mail_token "$email" organisation/invite || true)"
+  for via in mailpit-invite db-invite-token-fallback; do
+    if [[ "$via" == mailpit-invite ]]; then
+      token="$mail_token"
+    else
+      db_token="$(oss_psql database documenso documenso "SELECT token FROM \"OrganisationMemberInvite\" WHERE email = '${email}' AND \"organisationId\" = '${_DS_ORG_A_ID}' AND status = 'PENDING' ORDER BY \"createdAt\" DESC LIMIT 1;" 2>/dev/null | tr -d '[:space:]' || true)"
+      # Already redeemed (or same token as the mail link): nothing new to try.
+      [[ -n "$db_token" && "$db_token" != "$mail_token" ]] || continue
+      token="$db_token"
+    fi
+    [[ "$token" =~ ^[A-Za-z0-9_-]{8,}$ ]] || continue
+    code="$(OSS_TOKEN="$token" _ds_post_json /api/trpc/organisation.member.invite.accept '{json: {token: env.OSS_TOKEN}}')"
+    joined="$(oss_psql database documenso documenso "SELECT count(*) FROM \"OrganisationMember\" m JOIN \"User\" u ON u.id = m.\"userId\" WHERE u.email = '${email}' AND m.\"organisationId\" = '${_DS_ORG_A_ID}';" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$joined" =~ ^[1-9][0-9]*$ ]]; then
+      printf '%s\n' "$via"
+      return 0
+    fi
+    err="$(jq -r '.error.json.data.code // .error.data.code // empty' "$OSS_PERSONA_DIR/.resp" 2>/dev/null | tr -cd 'A-Z_' | cut -c1-40 || true)"
+    oss_say "documenso: org_a member invite not accepted via ${via} (HTTP ${code:-000}${err:+ ${err}})"
+  done
+  [[ -n "$code" ]] || oss_say "documenso: org_a member invite token unavailable (mail and DB)"
+  return 1
 }
 
 # _ds_seed_tenant <handle> <org-label> <seed-object 0|1> [role owner|member] [email] [invite-member-email]
