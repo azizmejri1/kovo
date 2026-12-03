@@ -755,6 +755,7 @@ export async function executeVerifyCorroborated(
     verifierReason: verdict.reason,
   }
   ctx.confirmed.push(finding)
+  ctx.confirmedEndpoints?.record({ findingId: finding.findingId, origin: finding.terminal.origin, method: finding.terminal.method, path: finding.terminal.path, oracleId: verdict.oracleId, vulnClass: verdict.oracleId, invariantKind: finding.invariantKind, source: 'verify_corroborated' })
   ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: finding.invariantKind, principalId: finding.principalId, findingId: finding.findingId, draftId: finding.draftId, summary: verdict.reason })
   return JSON.stringify({ verified: true, oracleId: verdict.oracleId, findingId: finding.findingId, reason: verdict.reason })
 }

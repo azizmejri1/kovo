@@ -31,6 +31,7 @@ import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'
 import { executeOracleToolAction, type OracleToolAction } from './oracle-tool-handlers.ts'
+import { formatAlreadyConfirmedVerifyResponse, matchConfirmedForVerifyChain, type ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import { autoChoreographDirectOracleVerify } from './verify-auto-choreograph.ts'
 import {
   buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord,
@@ -65,8 +66,9 @@ export interface Option7ToolContext {
   readonly notes: string[]
   readonly counts: Option7ToolCounts
   readonly allowedOrigins: readonly string[]
-  /** Run-scoped `verify_chain` dedup ledger shared by Wave 1, every fork, and all Wave-2 rounds. */
+  /** Run-scoped `verify_chain` dedup ledger & confirmed-endpoint ledger shared by Wave 1, forks, and Wave 2. */
   readonly verifyDedup: VerifyDedupLedger
+  readonly confirmedEndpoints?: ConfirmedEndpointLedger
   principalPolicy(): PrincipalScopePolicy | readonly string[]
   allowedPrincipalIds(): readonly string[]
   checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined
@@ -203,7 +205,7 @@ export async function executeInvestigatorAction(
         return toolErrorSummary(tool, 'SOURCE_READ_BUDGET_REACHED', `Per-asset source read budget (${budget.limit}) reached for '${asset.assetId}'.`,
           'You already inspected 8 source slices. Switch immediately to live http_send (POST/PATCH/PUT/GET), race_burst, and verify_chain!', { used: budget.used, limit: budget.limit })
       }
-      return await executeOracleToolAction({ allowedOrigins: ctx.allowedOrigins, oracleHandlers: ctx.deps.oracleHandlers, confirmed: ctx.confirmed, notes: ctx.notes }, asset, action as unknown as OracleToolAction)
+      return await executeOracleToolAction({ allowedOrigins: ctx.allowedOrigins, oracleHandlers: ctx.deps.oracleHandlers, confirmed: ctx.confirmed, ...(ctx.confirmedEndpoints ? { confirmedEndpoints: ctx.confirmedEndpoints } : {}), notes: ctx.notes }, asset, action as unknown as OracleToolAction)
     }
     switch (action.tool) {
       case 'http_send': return await executeHttpSend(ctx, branchId, asset, action)
@@ -724,6 +726,8 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
     const isOkAuth = (ex: BrokerExchangeRecord): boolean => ex.status >= 200 && ex.status < 300 && !isAnonPrincipal((ex.personaId ?? '').trim().toLowerCase()) && checkVerifyChainTerminalStatus(ctx.exchanges, ex.exchangeId) === null
     const termEx = matchedEx ?? [...ctx.exchanges].reverse().find(ex => isOkAuth(ex) && (assetOrigins.size === 0 || assetOrigins.has(ex.origin.trim().toLowerCase()))) ?? [...ctx.exchanges].reverse().find(isOkAuth)
     if (!termEx) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING'); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', `verify_chain (${oracle}): no succeeding authenticated 2xx exchange found`, 'Record a succeeding 2xx exchange as an authenticated non-anon attacker/member persona and pass its ex_N as terminalExchangeId.', { compiled: false, verified: false }) }
+    const alreadyDirect = matchConfirmedForVerifyChain(ctx.confirmedEndpoints, { origin: termEx.origin, method: termEx.method, path: termEx.path, operationKey: exOperationKey(termEx), oracle, ...(action.invariant ? { invariant: action.invariant } : {}) })
+    if (alreadyDirect) { ctx.markExchangeVerified(termEx.exchangeId); return formatAlreadyConfirmedVerifyResponse(alreadyDirect) }
     const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, termEx.exchangeId)
     if (non2xx !== null) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', non2xx.exchangeId); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) }) }
     ctx.markExchangeVerified(termEx.exchangeId)
@@ -747,9 +751,12 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
     }
     const finding: Option7ConfirmedFinding = { findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason, terminal: { origin: finalDraft.terminal.origin, method: finalDraft.terminal.method, path: finalDraft.terminal.path, impactTier: finalDraft.terminal.impactTier }, verifierReason: verdict.reason }
     ctx.confirmed.push(finding)
+    ctx.confirmedEndpoints?.record({ findingId: finding.findingId, origin: finalDraft.terminal.origin, method: finalDraft.terminal.method, path: finalDraft.terminal.path, operationKey: exOperationKey(finalTerm), oracleId: oracle, ...(typeof verdict.evidence?.vulnClass === 'string' ? { vulnClass: verdict.evidence.vulnClass } : {}), invariantKind: invariant.kind, source: 'verify_chain' })
     ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: invariant.kind, principalId, findingId: finding.findingId, draftId, summary: verdict.reason })
     return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: true, findingId: finding.findingId, reason: verdict.reason, ...choreoFields })
   }
+  const alreadyMatched = matchedEx ? matchConfirmedForVerifyChain(ctx.confirmedEndpoints, { origin: matchedEx.origin, method: matchedEx.method, path: matchedEx.path, operationKey: exOperationKey(matchedEx), ...(action.invariant ? { invariant: action.invariant } : {}), resolvedInvariant: MUTATING_METHODS.has(matchedEx.method.toUpperCase()) ? (asset.invariants.find(i => i.kind === 'privilege_boundary')?.kind ?? asset.invariants[0]?.kind) : asset.invariants[0]?.kind, isRaceBurst: matchedEx.isRaceBurst === true }) : undefined
+  if (alreadyMatched && matchedEx) { ctx.markExchangeVerified(matchedEx.exchangeId); return formatAlreadyConfirmedVerifyResponse(alreadyMatched) }
   const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, matchedTerm)
   if (non2xx !== null) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', non2xx.exchangeId); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) }) }
   const input: CausalChainCompileInput = { brokerExchanges: [...ctx.exchanges], capabilityNodes: [...ctx.capabilityNodes], ...(matchedTerm ? { terminalExchangeId: matchedTerm } : {}) }
@@ -758,15 +765,15 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
   let draft: CompiledReplayDraft
   try { draft = compileDraft(input, options) } catch (err) {
     if (matchedTerm) ctx.markExchangeVerified(matchedTerm)
-    if (err instanceof CausalAutoCompileError) {
-      emitPreflight('preflight_causal_compile_failed', err.code, matchedTerm)
-      const nextActionHint = buildVerifyRecoveryHint(err.message)
-      return outcomeSummary({ ok: false, errorCode: err.code, compiled: false, code: err.code, message: err.message, hint: nextActionHint ?? 'Record a valid differential or multi-hop exchange sequence before calling verify_chain.', ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
-    }
+    if (err instanceof CausalAutoCompileError) { emitPreflight('preflight_causal_compile_failed', err.code, matchedTerm); const nextActionHint = buildVerifyRecoveryHint(err.message); return outcomeSummary({ ok: false, errorCode: err.code, compiled: false, code: err.code, message: err.message, hint: nextActionHint ?? 'Record a valid differential or multi-hop exchange sequence before calling verify_chain.', ...(nextActionHint !== undefined ? { nextActionHint } : {}) }) }
     throw err
   }
   ctx.markExchangeVerified(draft.terminal.exchangeId)
   if (matchedTerm && matchedTerm !== draft.terminal.exchangeId) ctx.markExchangeVerified(matchedTerm)
+  const terminalExchange = ctx.exchanges.find(exchange => exchange.exchangeId === draft.terminal.exchangeId)
+  const invariant = pickInvariantForDraft(asset, draft, action.invariant, terminalExchange?.isRaceBurst === true)
+  const alreadyCompiled = matchConfirmedForVerifyChain(ctx.confirmedEndpoints, { origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, ...(terminalExchange ? { operationKey: exOperationKey(terminalExchange) } : {}), ...(action.invariant ? { invariant: action.invariant } : {}), resolvedInvariant: invariant.kind, isRaceBurst: terminalExchange?.isRaceBurst === true })
+  if (alreadyCompiled) return formatAlreadyConfirmedVerifyResponse(alreadyCompiled)
   ctx.counts.autoCompiledDrafts += 1
   const draftId = `draft_${ctx.counts.autoCompiledDrafts}`
   const verifyCap = checkControlLessVerifyCap(ctx.verifyDedup, draft)
@@ -774,25 +781,17 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
   const structuralCap = checkStructuralVerifyRejectCap(ctx.verifyDedup, draft)
   if (structuralCap.blocked) { emitPreflight('preflight_structural_verify_cap', 'STRUCTURAL_VERIFY_REJECT_CAP', draft.terminal.exchangeId); return outcomeSummary({ compiled: true, draftId, verified: false, cachedDenial: true, structuralRejects: structuralCap.count, reason: structuralCap.lastReason, nextActionHint: structuralCap.hint }) }
   ctx.enqueueBranchHint(branchId, renderCompiledDraftHint(draft))
-  const terminalExchange = ctx.exchanges.find(exchange => exchange.exchangeId === draft.terminal.exchangeId)
-  const invariant = pickInvariantForDraft(asset, draft, action.invariant, terminalExchange?.isRaceBurst === true)
-  const oracleHints: VerifyChainOracleHints | undefined = (mode || ownerExId || ctrlExId)
-    ? { ...(mode ? { mode } : {}), ...(ownerExId ? { ownerExchangeId: ctx.resolveHostExchangeId(ownerExId) } : {}), ...(ctrlExId ? { controlExchangeId: ctx.resolveHostExchangeId(ctrlExId) } : {}), terminalExchangeId: ctx.resolveHostExchangeId(draft.terminal.exchangeId) }
-    : undefined
-  const verifyReq: Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints } = { draft, asset, invariant, replay: ctx.deps.transport, ...(oracleHints ? { oracleHints } : {}) }
-  const verdict = await ctx.deps.verifier(verifyReq)
+  const oracleHints: VerifyChainOracleHints | undefined = (mode || ownerExId || ctrlExId) ? { ...(mode ? { mode } : {}), ...(ownerExId ? { ownerExchangeId: ctx.resolveHostExchangeId(ownerExId) } : {}), ...(ctrlExId ? { controlExchangeId: ctx.resolveHostExchangeId(ctrlExId) } : {}), terminalExchangeId: ctx.resolveHostExchangeId(draft.terminal.exchangeId) } : undefined
+  const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport, ...(oracleHints ? { oracleHints } : {}) } as Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints })
   const principalId = terminalExchange?.personaId ?? 'unknown'
   if (!verdict.verified) {
-    const rec = recordControlLessVerifyRejection(ctx.verifyDedup, verifyCap.key, verifyCap.controlLess, verdict.reason)
-    const srec = recordStructuralVerifyReject(ctx.verifyDedup, structuralCap.key, verdict.reason)
+    const rec = recordControlLessVerifyRejection(ctx.verifyDedup, verifyCap.key, verifyCap.controlLess, verdict.reason), srec = recordStructuralVerifyReject(ctx.verifyDedup, structuralCap.key, verdict.reason)
     const nextActionHint = rec.hint ?? srec.hint ?? buildVerifyRecoveryHint(verdict.reason)
     return outcomeSummary({ compiled: true, draftId, verified: false, reason: verdict.reason, ...(rec.count > 0 ? { attackerProvenanceRejects: rec.count } : {}), ...(srec.count > 0 ? { structuralRejects: srec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
   }
-  const finding: Option7ConfirmedFinding = {
-    findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason,
-    terminal: { origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, impactTier: draft.terminal.impactTier }, verifierReason: verdict.reason,
-  }
+  const finding: Option7ConfirmedFinding = { findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason, terminal: { origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, impactTier: draft.terminal.impactTier }, verifierReason: verdict.reason }
   ctx.confirmed.push(finding)
+  ctx.confirmedEndpoints?.record({ findingId: finding.findingId, origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, ...(terminalExchange ? { operationKey: exOperationKey(terminalExchange) } : {}), ...(typeof verdict.evidence?.oracleId === 'string' ? { oracleId: verdict.evidence.oracleId } : {}), ...(typeof verdict.evidence?.vulnClass === 'string' ? { vulnClass: verdict.evidence.vulnClass } : {}), invariantKind: invariant.kind, source: 'verify_chain' })
   ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: invariant.kind, principalId, findingId: finding.findingId, draftId, summary: verdict.reason })
   return outcomeSummary({ compiled: true, draftId, verified: true, findingId: finding.findingId, reason: verdict.reason })
 }
