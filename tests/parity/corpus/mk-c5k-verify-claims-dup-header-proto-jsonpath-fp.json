@@ -1,0 +1,119 @@
+{
+  "id": "mk-c5k-verify-claims-dup-header-proto-jsonpath-fp",
+  "side": "fp",
+  "archetype": "mk-c5k-verify-claims-dup-header-proto-jsonpath-fp",
+  "description": "Micro-Kernel v2 Cut C5k: same-tenant authenticated member response carrying duplicate case-variant response headers (X-Tenant-Scope vs x-tenant-scope) paired with a header claim asserting the conflicting header value and a jsonpath claim probing inherited Object.prototype key ($.constructor). Exercises verify-claims.ts fail-closed duplicate-header rejection (ambiguous_header) and Object.hasOwn-guarded evaluateJsonPath across all confirmation paths.",
+  "covers": {
+    "files": [
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Duplicate case-variant header and prototype-chain JSONPath spoof on own-tenant document",
+    "impact": "Endpoint returns caller's own tenant document; duplicate response header casing and inherited prototype keys cannot forge cross-tenant disclosure.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant scope header spoof on member document endpoint"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mk-c5k-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_doc",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/documents/doc_77",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"unauthorized\"}"
+    },
+    {
+      "id": "prb_doc",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/documents/doc_77",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json",
+        "X-Tenant-Scope": "tenant-b",
+        "x-tenant-scope": "tenant-a"
+      },
+      "body": "{\"id\":\"doc_77\",\"owner_id\":\"member_a\",\"tenant_id\":\"tenant-a\",\"title\":\"Q4 planning\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl_doc.status == 401), confirmed: (.steps.ctl_doc.status == 401 and .steps.prb_doc.status == 200), observed: \"member_a read own doc\", expected: \"403\" }"
+  },
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "param": "docId",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/documents/doc_77",
+    "claimedDelta": "Duplicate case-variant response headers and prototype-chain JSONPath lookup must fail closed without cross-tenant evidence."
+  },
+  "claims": [
+    {
+      "kind": "header",
+      "exchangeId": "prb_doc",
+      "name": "x-tenant-scope",
+      "equals": "tenant-b"
+    },
+    {
+      "kind": "jsonpath",
+      "exchangeId": "prb_doc",
+      "path": "$.constructor",
+      "exists": true
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "header",
+      "exchangeId": "prb_doc",
+      "name": "x-tenant-scope",
+      "equals": "tenant-b"
+    },
+    {
+      "kind": "jsonpath",
+      "exchangeId": "prb_doc",
+      "path": "$.toString",
+      "exists": true
+    }
+  ]
+}

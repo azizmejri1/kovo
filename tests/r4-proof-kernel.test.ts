@@ -32,7 +32,7 @@ import {
   type ReceiptTranscript,
   type ReceiptTranscriptEntry,
 } from '../src/server/proof-receipt.ts'
-import { TranscriptStore, evaluateClaim, evaluateClaims } from '../src/server/verify-claims.ts'
+import { TranscriptStore, evaluateClaim, evaluateClaims, evaluateJsonPath } from '../src/server/verify-claims.ts'
 
 const ORIGIN = 'https://qa-target.example.invalid'
 
@@ -662,4 +662,65 @@ test('R4-H-7: permit-all-returns-401-for-invalid-bearer auth_bypass stub rejects
   ]
   const genuineVerdict = verifyReceipt(receipt, { entries: genuineEntries })
   assert.equal(genuineVerdict.confirmed, true, genuineVerdict.reason)
+})
+
+test('Cut C5k verify-claims hardening: fail-closed duplicate/non-string headers, Object.hasOwn JSONPath/CSS, and stamp allowlist', () => {
+  const store = new TranscriptStore()
+  const dupRec = store.record({
+    op: 'http', startedAt: 1, durationMs: 5,
+    request: {
+      origin: ORIGIN, method: 'GET', pathAndQuery: '/api/docs/77',
+      headers: {}, bodyBytes: 0, bodySha256: sha256(''), nonce: 'n1',
+    },
+    response: {
+      status: 200,
+      headers: { 'X-Tenant-Scope': 'tenant-b', 'x-tenant-scope': 'tenant-a', 'x-non-str': 42 as unknown as string },
+      bodyBytes: 32, bodySha256: sha256('{"id":"77"}'), mediaType: 'application/json',
+    },
+    body: '{"id":"77","nested":{"ok":true}}',
+  })
+  // Duplicate case-variant headers fail closed for equals, matches, presence, and absent.
+  const dupEq = evaluateClaim(store, { kind: 'header', exchangeId: dupRec.exchangeId, name: 'x-tenant-scope', equals: 'tenant-b' }, {})
+  assert.equal(dupEq.passed, false)
+  assert.equal(dupEq.observed?.rejectedBy, 'ambiguous_header')
+  const dupAbsent = evaluateClaim(store, { kind: 'header', exchangeId: dupRec.exchangeId, name: 'x-tenant-scope', absent: true }, {})
+  assert.equal(dupAbsent.passed, false)
+
+  // Non-string header values fail closed for presence/equals and cannot satisfy absent.
+  const nonStr = evaluateClaim(store, { kind: 'header', exchangeId: dupRec.exchangeId, name: 'x-non-str', equals: '42' }, {})
+  assert.equal(nonStr.passed, false)
+  assert.equal(nonStr.observed?.rejectedBy, 'ambiguous_header')
+  const nonStrAbsent = evaluateClaim(store, { kind: 'header', exchangeId: dupRec.exchangeId, name: 'x-non-str', absent: true }, {})
+  assert.equal(nonStrAbsent.passed, false)
+
+  // JSONPath rejects prototype-chain keys while preserving own properties.
+  assert.equal(evaluateJsonPath({ id: '77' }, '$.constructor').found, false)
+  assert.equal(evaluateJsonPath({ id: '77' }, '$.toString').found, false)
+  assert.equal(evaluateJsonPath({ id: '77' }, '$.__proto__').found, false)
+  assert.equal(evaluateJsonPath({ id: '77' }, '$.id').found, true)
+  const jpProto = evaluateClaim(store, { kind: 'jsonpath', exchangeId: dupRec.exchangeId, path: '$.constructor', exists: true }, {})
+  assert.equal(jpProto.passed, false)
+
+  // CSS attribute selector rejects inherited prototype keys while matching real own attributes.
+  const domRec = store.record({
+    op: 'browser', startedAt: 2, durationMs: 5,
+    request: {
+      origin: ORIGIN, method: 'GET', pathAndQuery: '/page',
+      headers: {}, bodyBytes: 0, bodySha256: sha256(''), nonce: 'n2',
+    },
+    response: {
+      status: 200, headers: { 'content-type': 'text/html' },
+      bodyBytes: 40, bodySha256: sha256('<div data-role="admin">ok</div>'), mediaType: 'text/html',
+    },
+    body: '<div data-role="admin">ok</div>',
+  })
+  assert.equal(evaluateClaim(store, { kind: 'css', exchangeId: domRec.exchangeId, selector: 'div[toString]', exists: true }, {}).passed, false)
+  assert.equal(evaluateClaim(store, { kind: 'css', exchangeId: domRec.exchangeId, selector: 'div[data-role="admin"]', exists: true }, {}).passed, true)
+
+  // updateHostStamps ignores inherited prototype keys and keeps transcript signatures valid.
+  const protoStamps = Object.create({ hostRedirectHost: 'evil.example.invalid' }) as Record<string, unknown>
+  const updated = store.updateHostStamps(dupRec.exchangeId, protoStamps)
+  assert.ok(updated)
+  assert.equal(updated.hostRedirectHost, undefined)
+  assert.equal(store.verifySignatures(), true)
 })
