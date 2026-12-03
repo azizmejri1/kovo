@@ -193,11 +193,13 @@ test('persisted_mutation rejects a baseline-less chain, naming baseline_read', a
 // ============================================================================
 
 function timingArgs(mode: 'boolean' | 'timing' = 'timing'): BooleanOrTimingArgs {
+  // One shared `{{delayToken}}` template: the host renders the zero-delay control and delay probe.
   return {
     origin: ORIGIN,
     method: 'GET',
-    pathAndQuery: '/search?q=kovo',
+    pathAndQuery: `/search?q=${encodeURIComponent("kovo' AND {{delayToken}}-- -")}`,
     vulnClass: 'blind_sqli',
+    timingDialect: 'mysql',
     mode,
   }
 }
@@ -213,6 +215,11 @@ test('boolean_or_timing confirms a stable >3x timing separation and rejects a no
   assert.equal(confirmed.failure, undefined, confirmed.failure?.message ?? "unexpected failure")
   assert.equal(confirmed.result.verification.rule, 'timing')
   assert.equal(confirmed.result.confirmed, true)
+  // The host rendered the construct: zero-delay control arms, host-minted delay probe arms.
+  const sentValues = (arm: string) => confirmed.result.steps.filter(step => step.arm === arm)
+    .map(step => new URL(step.pathAndQuery, ORIGIN).searchParams.get('q') ?? '')
+  assert.ok(sentValues('control').length >= 5 && sentValues('control').every(v => v.includes('SLEEP(0)')))
+  assert.ok(sentValues('probe').length >= 5 && sentValues('probe').every(v => v.includes('SLEEP(2)') && !v.includes('{{')))
 
   const hardened = await runFloorRecipe(floorRecipe('boolean_or_timing', timingArgs()), timingDeps(40, 500))
   assert.equal(hardened.result.confirmed, false)
@@ -234,14 +241,27 @@ function booleanArgs(overrides: Partial<BooleanOrTimingArgs> = {}): BooleanOrTim
   }
 }
 
-type BooleanRound = { control: FloorExchange; probe: FloorExchange }
+/** One R4-C-1 round: benign baseline (defaults to the control shape), true arm, false arm. */
+type BooleanRound = { baseline?: FloorExchange; control: FloorExchange; probe: FloorExchange }
 
 function booleanDeps(rounds: BooleanRound[]): FloorRecipeDeps {
+  let baselineIndex = 0
   let controlIndex = 0
   let probeIndex = 0
-  return fixtureDeps(spec => spec.role === 'boolean_control'
-    ? rounds[controlIndex++]!.control
-    : rounds[probeIndex++]!.probe)
+  return fixtureDeps(spec => {
+    if (spec.role === 'benign_baseline') {
+      const round = rounds[baselineIndex++]!
+      return round.baseline ?? round.control
+    }
+    if (spec.role === 'boolean_control') return rounds[controlIndex++]!.control
+    assert.equal(spec.role, 'boolean_probe')
+    return rounds[probeIndex++]!.probe
+  })
+}
+
+/** The host-minted value the recipe actually placed in the injected `q` parameter. */
+function sentQueryValue(spec: FloorRequestSpec): string {
+  return new URL(spec.pathAndQuery, ORIGIN).searchParams.get('q') ?? ''
 }
 
 function vulnRounds(rounds = 2): BooleanRound[] {
@@ -256,7 +276,7 @@ test('boolean_or_timing confirms a stable paired boolean differential', async ()
   assert.equal(run.failure, undefined, run.failure?.message ?? 'unexpected failure')
   assert.equal(run.result.confirmed, true, run.result.verification.reason)
   assert.equal(run.result.verification.rule, 'boolean')
-  assert.equal(run.receipt.exchangeIds.length, 4)
+  assert.equal(run.receipt.exchangeIds.length, 6, 'two baseline/true/false rounds make six exchanges')
 })
 
 test('boolean_or_timing rejects hardened, echo-only, nonce-only, unstable and 5xx evidence', async () => {
@@ -269,12 +289,11 @@ test('boolean_or_timing rejects hardened, echo-only, nonce-only, unstable and 5x
   assert.equal(hardened.result.confirmed, false)
   assert.ok(hardened.failure!.missingRoles.includes('structural_delta'), hardened.failure!.missingRoles.join(','))
 
-  const echoed = await runFloorRecipe(floorRecipe('boolean_or_timing', booleanArgs()), booleanDeps(
-    Array.from({ length: 2 }, () => ({
-      control: { status: 200, json: { result: '' } },
-      probe: { status: 200, json: { result: "kovo' AND '1'='2" } },
-    })),
-  ))
+  // Echo-only: the false arm merely reflects the host-minted predicate it was sent.
+  const echoed = await runFloorRecipe(floorRecipe('boolean_or_timing', booleanArgs()), fixtureDeps(spec => ({
+    status: 200,
+    json: { result: spec.role === 'boolean_probe' ? sentQueryValue(spec) : '' },
+  })))
   assert.equal(echoed.result.confirmed, false)
   assert.match(echoed.result.verification.reason, /echoed|nonce/i)
 
@@ -309,6 +328,15 @@ test('boolean_or_timing rejects a request shape that differs beyond the predicat
   )
   assert.equal(run.result.confirmed, false)
   assert.ok(run.failure!.missingRoles.includes('request_shape'), run.failure!.missingRoles.join(','))
+})
+
+test('boolean_or_timing refuses a worker-chosen delay construct without the host template', async () => {
+  const args = { ...timingArgs(), controlPathAndQuery: '/search?q=kovo', probePathAndQuery: '/search?q=kovo%27+AND+SLEEP%282%29--+-' }
+  args.pathAndQuery = '/search?q=kovo'
+  const run = await runFloorRecipe(floorRecipe('boolean_or_timing', args), timingDeps(40, 2_400))
+  assert.equal(run.result.confirmed, false)
+  assert.ok(run.failure!.missingRoles.includes('timing_template'), run.failure!.missingRoles.join(','))
+  assert.equal(run.result.verification.confirmed, false, 'unstamped arms never satisfy the timing receipt')
 })
 
 test('boolean_or_timing names a missing host duration', async () => {

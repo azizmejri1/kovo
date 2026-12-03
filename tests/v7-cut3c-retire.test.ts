@@ -317,7 +317,9 @@ test('Cut 3c-2 floorRecipe precedence: sql_boolean_diff with a boolean_or_timing
     transport: async url => {
       if (url.pathname === '/search') {
         const q = url.searchParams.get('id') ?? ''
-        const isTrue = !fixed && (q === '1' || /1=1|(\d+)=\1/.test(q))
+        // Emulate a numeric WHERE clause: the bare id matches; `id AND a=b` matches only when a === b.
+        const predicate = /^1 AND (\d+)=(\d+)$/.exec(q)
+        const isTrue = !fixed && (q === '1' || (predicate !== null && predicate[1] === predicate[2]))
         const body = isTrue
           ? JSON.stringify({ items: [{ id: 1, name: 'alpha' }, { id: 2, name: 'beta' }] })
           : JSON.stringify({ items: [] })
@@ -367,12 +369,23 @@ test('Cut 3c-2 floorRecipe precedence: sql_boolean_diff with a boolean_or_timing
     recipe,
   }
 
+  // H-5 default-deny: a recipe envelope without host provenance never executes.
+  const untrusted = await verifyReplaySpec({
+    spec,
+    broker,
+    backend,
+    grant: labGrant(3),
+    signal: AbortSignal.timeout(5_000),
+  })
+  assert.notEqual(untrusted.verdict, 'confirmed', 'a model-supplied recipe envelope must not confirm')
+
   const confirmed = await verifyReplaySpec({
     spec,
     broker,
     backend,
     grant: labGrant(3),
     signal: AbortSignal.timeout(5_000),
+    envelopeTrust: 'host_persisted',
   })
   assert.equal(confirmed.verdict, 'confirmed', confirmed.outcome.reason ?? '')
   assert.equal(confirmed.verificationTier, 'runtime_confirmed')
@@ -385,6 +398,7 @@ test('Cut 3c-2 floorRecipe precedence: sql_boolean_diff with a boolean_or_timing
     backend,
     grant: labGrant(3),
     signal: AbortSignal.timeout(5_000),
+    envelopeTrust: 'host_persisted',
   })
   assert.equal(patched.verdict, 'dismissed', patched.outcome.reason ?? '')
 })

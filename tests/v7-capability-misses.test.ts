@@ -300,6 +300,7 @@ describe('capability-misses: minted bearer headers', () => {
 
 import { wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
 import { planFloorRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { floorTimingTokens } from '../src/server/verify/floor/floor-timing-construct.ts'
 
 describe('capability-misses: token-boundary selection', () => {
   test('a cookie-denied read outranks cookie-200 credential routes', () => {
@@ -419,10 +420,14 @@ describe('capability-misses: blind SQLi timing follow-up', () => {
     const plan = planFloorRecipe({ hypothesis: hyp, probe: result, specKind: 'sql_time_diff', vulnClass: 'sqli', personas })
     assert.ok(plan)
     assert.equal(plan!.recipeId, 'boolean_or_timing')
-    const args = plan!.args as { mode?: string; receiptClass?: string; probePathAndQuery?: string }
+    const args = plan!.args as { mode?: string; receiptClass?: string; probePathAndQuery?: string; timingDialect?: string; delayMs?: number }
     assert.equal(args.mode, 'timing')
     assert.equal(args.receiptClass, 'blind_sqli')
-    assert.match(String(args.probePathAndQuery), /BLOB/i)
+    // The planner records the sqlite heavy-query shape around the host-minted `{{delayToken}}`.
+    assert.equal(args.timingDialect, 'sqlite')
+    assert.equal(args.delayMs, 2500)
+    assert.match(decodeURIComponent(String(args.probePathAndQuery)), /HEX\(\{\{delayToken\}\}\)/i)
+    assert.ok(floorTimingTokens('sqlite', 2500)!.delayToken.startsWith('RANDOMBLOB('))
   })
 })
 

@@ -45,9 +45,11 @@ async function startBooleanFixture(): Promise<Fixture> {
     }
     const q = url.searchParams.get('q') ?? ''
     res.setHeader('content-type', 'application/json')
-    // The vulnerable predicate (`AND 1=2`) empties the row set; the patched fixture parameterises
-    // the query so the same injected text is treated as data and returns the baseline rows.
-    const injected = /AND\s+1\s*=\s*2/i.test(q)
+    // A false injected predicate (`AND 1=2`, or the host-minted quoted pair `AND 'a'='b'`) empties
+    // the row set; the patched fixture parameterises the query so the same injected text is treated
+    // as data and returns the baseline rows.
+    const predicate = /\bAND\s+'?(\d+)'?\s*=\s*'?(\d+)'?/i.exec(q)
+    const injected = predicate !== null && predicate[1] !== predicate[2]
     const rows = injected && !state.hardened ? [] : [{ id: 1, title: 'widget' }]
     res.end(JSON.stringify({ rows }))
   })
@@ -122,13 +124,17 @@ test('v7 retest receipts: retest re-runs the recipe and never consults the decla
   // A deliberately false assertion proves retest does not fall back to the legacy replay verdict.
   const spec = { ...record.spec, assertionsJq: '{ controlPassed: false, confirmed: false, observed: "legacy assertion must not run", expected: "never" }' } as unknown as DeclarativeReplaySpec
 
-  const before = await retestReplaySpec({ spec, broker, backend, grant, signal })
+  // H-5 default-deny: without host provenance the persisted envelope never re-runs.
+  const untrusted = await retestReplaySpec({ spec, broker, backend, grant, signal })
+  assert.equal(untrusted.verdict, 'inconclusive', untrusted.replay.outcome.reason ?? 'no reason')
+
+  const before = await retestReplaySpec({ spec, broker, backend, grant, signal, envelopeTrust: 'host_persisted' })
   assert.equal(before.verdict, 'reproduced', before.replay.outcome.reason ?? 'no reason')
   assert.equal(before.replay.receipt?.verification.confirmed, true)
-  assert.equal(before.replay.receipt?.receipt.exchangeIds.length, 4, 'two paired boolean rounds make four exchanges')
+  assert.equal(before.replay.receipt?.receipt.exchangeIds.length, 6, 'two baseline/true/false boolean rounds make six exchanges')
 
   fixture.hardened = true
-  const after = await retestReplaySpec({ spec, broker, backend, grant, signal })
+  const after = await retestReplaySpec({ spec, broker, backend, grant, signal, envelopeTrust: 'host_persisted' })
   assert.equal(after.verdict, 'fixed', after.replay.outcome.reason ?? 'no reason')
   assert.notEqual(after.replay.receipt?.verification.confirmed, true)
 })

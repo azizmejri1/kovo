@@ -50,14 +50,17 @@
  * `floor-recipe-engine.ts::executeFloorRecipeById`); `LEGACY_UNWIRED_SPECKINDS` is empty and
  * `wiredRecipeForSpecKind` is the single source of truth for the guard.
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { matchStrippedInjectionFingerprint } from '../../oracle-invariants.ts'
 import type { AmbientAuth, ImpactStep, InjectionFamily, RoleName } from '../../oracle-invariants.ts'
 import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
 import { buildProofReceipt, defaultHostMintedOracle, exactPathnameOf, verifyReceipt } from '../../proof-receipt.ts'
-import type { BooleanPairStyle, HostMintedRedirectCanary, HostStampedBooleanPair, ProofReceipt, ReceiptBrowserTrace, ReceiptOobEvent, ReceiptTranscript, ReceiptTranscriptEntry, ReceiptVerification } from '../../proof-receipt.ts'
+import type { HostMintedRedirectCanary, HostStampedBooleanPair, ProofReceipt, ReceiptBrowserTrace, ReceiptOobEvent, ReceiptTranscript, ReceiptTranscriptEntry, ReceiptVerification } from '../../proof-receipt.ts'
 import type { UniversalPrimitiveDecision } from '../../v8-oracle-families.ts'
 import { settleFloorRecipeVerdict } from '../../kernel/floor/recipe-verdicts.ts'
+import { FLOOR_DELAY_TOKEN_PLACEHOLDER, mintFloorTimingArms } from './floor-timing-construct.ts'
+import { extractFloorBooleanBaseAndStyle, withReplacedQueryParam, writeFloorBooleanCarrier } from './floor-boolean-carriers.ts'
+import type { FloorTimingDialect } from './floor-timing-construct.ts'
 import type { FloorRecipeFailure, FloorRecipeFailureCode, FloorRecipeRequireFailure, FloorRequireSide } from '../../kernel/floor/recipe-verdicts.ts'
 
 export type { FloorRecipeFailure, FloorRecipeFailureCode, FloorRecipeRequireFailure, FloorRequireSide } from '../../kernel/floor/recipe-verdicts.ts'
@@ -142,6 +145,16 @@ export interface FloorExchange {
   responseHeaders?: Record<string, string> | null
   /** Pre-redaction credential fingerprints observed by the broker (never raw values). */
   secretMatches?: readonly string[]
+}
+
+/** Host-only race-runner stamp `sendBurst` puts on every exchange of one synchronized burst. */
+interface HostRaceBatchStamp {
+  /** Host-minted (`race_<uuid>`), one per burst; never sourced from deps, recipe args, or the target. */
+  raceBatchId: string
+  /** Host clock when the batch was dispatched to the race runner (epoch ms). */
+  startedAt: number
+  /** Host clock when the race runner returned the batch (epoch ms). */
+  endedAt: number
 }
 
 export interface FloorOobQuery {
@@ -338,6 +351,9 @@ export interface BooleanOrTimingArgs extends FloorRecipeBaseArgs {
   csrfBind?: boolean
   /** Same-origin page fetched first so the jar obtains cookies + a CSRF token. */
   primePath?: string
+  /** Timing mode: host dialect construct table and requested delay (minted and clamped by the host). */
+  timingDialect?: FloorTimingDialect
+  delayMs?: number
 }
 
 /** Per-arm request override used by the boolean/status/timing modes. */
@@ -453,6 +469,8 @@ export interface FloorBrowserSessionResult {
   traces: ReceiptBrowserTrace[]
   /** True when a cited probe trace recorded the canary reaching an executable sink. */
   sinkHit: boolean
+  /** Host-observed 2xx loads with no execution effect (`sinks: []`): transcript-only, never cited. */
+  cleanTraces?: ReceiptBrowserTrace[]
 }
 
 export interface BrowserSinkArgs extends FloorRecipeBaseArgs {
@@ -541,7 +559,7 @@ export interface FloorRecipeContext {
   readonly steps: readonly FloorRecipeStep[]
   /** Host exchange ids recorded so far, in order. */
   readonly exchangeIds: readonly string[]
-  bindEntryStamps(exchangeId: string, stamps: Partial<Pick<ReceiptTranscriptEntry, 'hostBooleanPair' | 'hostRedirectCanaryHost' | 'hostRedirectCanary'>>): void
+  bindEntryStamps(exchangeId: string, stamps: Partial<Pick<ReceiptTranscriptEntry, 'hostBooleanPair' | 'hostRedirectCanaryHost' | 'hostRedirectCanary' | 'hostTimingChallenge'>>): void
   send(spec: FloorRequestSpec): Promise<FloorRecipeStep>
   /** Execute 2..8 requests concurrently (via `deps.burst` when wired, else `Promise.all`). */
   sendBurst(specs: readonly FloorRequestSpec[]): Promise<FloorRecipeStep[]>
@@ -658,7 +676,7 @@ class RecipeContext implements FloorRecipeContext {
 
   get exchangeIds(): string[] { return this.steps.map(step => step.exchangeId) }
   get oobEventIds(): string[] { return this.oobEvents.map(event => event.id) }
-  bindEntryStamps(exchangeId: string, stamps: Partial<Pick<ReceiptTranscriptEntry, 'hostBooleanPair' | 'hostRedirectCanaryHost' | 'hostRedirectCanary'>>): void {
+  bindEntryStamps(exchangeId: string, stamps: Partial<Pick<ReceiptTranscriptEntry, 'hostBooleanPair' | 'hostRedirectCanaryHost' | 'hostRedirectCanary' | 'hostTimingChallenge'>>): void {
     const idx = this.entries.findIndex(e => e.exchangeId === exchangeId)
     if (idx >= 0) this.entries[idx] = { ...this.entries[idx]!, ...stamps }
   }
@@ -710,7 +728,12 @@ class RecipeContext implements FloorRecipeContext {
     }
   }
 
-  private recordExchange(spec: FloorRequestSpec, exchange: FloorExchange, index: number, measuredDurationMs?: number): FloorRecipeStep {
+  /**
+   * `race` is stamped only by `sendBurst` (never by the recipe, deps fixture, or target response):
+   * the host-minted batch id plus the host clock's dispatch/completion bounds for the batch, which
+   * mark the entry as one exchange of a host race-runner burst (`op: 'race'`).
+   */
+  private recordExchange(spec: FloorRequestSpec, exchange: FloorExchange, index: number, measuredDurationMs?: number, race?: HostRaceBatchStamp): FloorRecipeStep {
     const rawId = exchange.exchangeId
       ?? this.deps.nextExchangeId?.()
       ?? `fr-${index}`
@@ -726,6 +749,7 @@ class RecipeContext implements FloorRecipeContext {
       evidenceRole: spec.role,
       ...(spec.hostBooleanPair ? { hostBooleanPair: spec.hostBooleanPair } : {}),
       ...(spec.hostRedirectCanary ? { hostRedirectCanaryHost: spec.hostRedirectCanary.host, hostRedirectCanary: spec.hostRedirectCanary } : {}),
+      ...(race ? { op: 'race', raceBatchId: race.raceBatchId, startedAt: race.startedAt, endedAt: race.endedAt } : {}),
     })
     return recorded
   }
@@ -861,10 +885,19 @@ class RecipeContext implements FloorRecipeContext {
     }
     const startIndex = this.exchangeCount + 1
     this.exchangeCount += specs.length
-    const exchanges = this.deps.burst
-      ? await this.deps.burst(specs)
-      : await Promise.all(specs.map(spec => Promise.resolve(this.deps.request(spec))))
-    return specs.map((spec, idx) => this.recordExchange(spec, exchanges[idx]!, startIndex + idx))
+    // C-5: one host-minted batch id per synchronized burst, stamped on every burst entry together
+    // with the host clock's dispatch/completion bounds, so the conserved_balance receipt rule can
+    // prove the mutations ran in ONE host race-runner batch. The unsynchronized `Promise.all`
+    // fallback is not the race runner and stays unstamped (the receipt rule then fails closed).
+    if (!this.deps.burst) {
+      const exchanges = await Promise.all(specs.map(spec => Promise.resolve(this.deps.request(spec))))
+      return specs.map((spec, idx) => this.recordExchange(spec, exchanges[idx]!, startIndex + idx))
+    }
+    const raceBatchId = `race_${randomUUID()}`
+    const startedAt = Date.now()
+    const exchanges = await this.deps.burst(specs)
+    const race: HostRaceBatchStamp = { raceBatchId, startedAt, endedAt: Math.max(startedAt, Date.now()) }
+    return specs.map((spec, idx) => this.recordExchange(spec, exchanges[idx]!, startIndex + idx, undefined, race))
   }
 
   async oob(query: FloorOobQuery): Promise<ReceiptOobEvent | null> {
@@ -886,7 +919,7 @@ class RecipeContext implements FloorRecipeContext {
     actor: FloorActor
   }): Promise<FloorBrowserSessionResult | null> {
     const result = this.deps.browserSession ? await this.deps.browserSession(input) : null
-    if (result) for (const trace of result.traces) {
+    if (result) for (const trace of [...result.traces, ...(result.cleanTraces ?? []).map(clean => ({ ...clean, sinks: [] }))]) {
       if (!this.traces.some(existing => existing.id === trace.id)) this.traces.push(trace)
     }
     return result
@@ -1235,54 +1268,6 @@ function armRequest(
   }
 }
 
-function extractFloorBooleanBaseAndStyle(
-  param: string,
-  controlPath: string,
-  probePath: string,
-  controlJson: unknown,
-  probeJson: unknown,
-): { baseValue: string; style: BooleanPairStyle; carrier: 'query' | 'json' } | null {
-  let rawControl: string | null = null
-  let rawProbe: string | null = null
-  let carrier: 'query' | 'json' = 'query'
-  try {
-    const ctlUrl = new URL(controlPath, 'http://kovo.invalid')
-    if (ctlUrl.searchParams.has(param)) {
-      rawControl = ctlUrl.searchParams.get(param)
-      rawProbe = new URL(probePath, 'http://kovo.invalid').searchParams.get(param)
-    }
-  } catch { /* ignore */ }
-  if (rawControl === null && controlJson && typeof controlJson === 'object' && !Array.isArray(controlJson)) {
-    const ctlObj = controlJson as Record<string, unknown>
-    if (typeof ctlObj[param] === 'string' || typeof ctlObj[param] === 'number') {
-      rawControl = String(ctlObj[param])
-      const prbObj = probeJson && typeof probeJson === 'object' && !Array.isArray(probeJson) ? probeJson as Record<string, unknown> : null
-      rawProbe = prbObj && (typeof prbObj[param] === 'string' || typeof prbObj[param] === 'number') ? String(prbObj[param]) : null
-      carrier = 'json'
-    }
-  }
-  if (!rawControl || !rawControl.trim()) return null
-  const strippedBase = rawControl.replace(/['"]?\s*\b(?:AND|OR)\b[\s\S]*$/i, '').trim()
-  if (!strippedBase) return null
-  const sample = rawProbe ?? rawControl
-  const style: BooleanPairStyle = sample.includes("'")
-    ? 'single_quote'
-    : sample.includes('"')
-      ? 'double_quote'
-      : 'numeric'
-  return { baseValue: strippedBase, style, carrier }
-}
-
-function withReplacedQueryParam(pathAndQuery: string, param: string, value: string): string {
-  try {
-    const parsed = new URL(pathAndQuery, 'http://kovo.invalid')
-    parsed.searchParams.set(param, value)
-    return `${parsed.pathname}${parsed.search}`
-  } catch {
-    return pathAndQuery
-  }
-}
-
 const booleanOrTiming = defineRecipe<BooleanOrTimingArgs>('boolean_or_timing', async (args, ctx) => {
   const actor = args.actor ?? ANONYMOUS
   const controlPath = args.controlPathAndQuery ?? args.pathAndQuery
@@ -1315,10 +1300,14 @@ const booleanOrTiming = defineRecipe<BooleanOrTimingArgs>('boolean_or_timing', a
     const vals = pair ? [pair.baseValue, pair.trueValue, pair.falseValue] as const : null
     const subPath = (p: string, idx: 0 | 1 | 2) => (vals && param && mintSpec?.carrier === 'query' ? withReplacedQueryParam(p, param, vals[idx]) : p)
     const subJson = (b: unknown, idx: 0 | 1 | 2) => (vals && param && mintSpec?.carrier === 'json' && b && typeof b === 'object' ? { ...(b as Record<string, unknown>), [param]: vals[idx] } : b)
+    // Form / XML / header carriers live in the per-arm overrides; write the minted value there.
+    const subArgs = (idx: 0 | 1 | 2): BooleanOrTimingArgs => (vals && param && mintSpec && ['form', 'xml', 'header'].includes(mintSpec.carrier)
+      ? { ...args, controlRequest: writeFloorBooleanCarrier(args.controlRequest, param, mintSpec.carrier, vals[idx]), probeRequest: writeFloorBooleanCarrier(args.probeRequest, param, mintSpec.carrier, vals[idx]) }
+      : args)
     const rp = [subPath(paths[0], 0), subPath(paths[1], 1), subPath(paths[2], 2)] as const
     const steps: FloorRecipeStep[] = []
     for (const i of [0, 1, 2] as const) {
-      const step = await ctx.send(armRequest(args, arms[i], rp[i], subJson(bodies[i], i), actor, roles[i]))
+      const step = await ctx.send(armRequest(subArgs(i), arms[i], rp[i], subJson(bodies[i], i), actor, roles[i]))
       if (pair) ctx.bindEntryStamps(step.exchangeId, { hostBooleanPair: defaultHostMintedOracle.stampBooleanPairArm(pair, (['baseline', 'true', 'false'] as const)[i], { origin: args.origin, method: args.method, route: exactPathnameOf(rp[i]), param: param ?? null, exchangeId: step.exchangeId }) })
       steps.push(step)
     }
@@ -1331,7 +1320,7 @@ const booleanOrTiming = defineRecipe<BooleanOrTimingArgs>('boolean_or_timing', a
     const rounds = Math.max(2, Math.min(4, Math.floor(args.rounds ?? 2)))
     const exchangeIds: string[] = []
     let serverError = false
-    const mintSpec = param ? extractFloorBooleanBaseAndStyle(param, controlPath, probePath, args.controlJsonBody, args.probeJsonBody) : null
+    const mintSpec = param ? extractFloorBooleanBaseAndStyle(param, controlPath, probePath, args.controlJsonBody, args.probeJsonBody, args.controlRequest, args.probeRequest) : null
     for (let round = 0; round < rounds; round += 1) {
       const [benign, control, probe] = await sendBoolTriple(
         'floor:boolean', round, param, mintSpec,
@@ -1355,7 +1344,7 @@ const booleanOrTiming = defineRecipe<BooleanOrTimingArgs>('boolean_or_timing', a
     const rounds = Math.max(2, Math.min(4, Math.floor(args.rounds ?? 2)))
     const contradictionPath = args.contradictionPathAndQuery ?? probePath
     const exchangeIds: string[] = []
-    const mintSpec = param ? extractFloorBooleanBaseAndStyle(param, controlPath, probePath, args.controlJsonBody, args.probeJsonBody) : null
+    const mintSpec = param ? extractFloorBooleanBaseAndStyle(param, controlPath, probePath, args.controlJsonBody, args.probeJsonBody, args.controlRequest, args.probeRequest) : null
     for (let round = 0; round < rounds; round += 1) {
       const [benign, tautology, contradiction] = await sendBoolTriple(
         'floor:status', round, param, mintSpec,
@@ -1376,13 +1365,19 @@ const booleanOrTiming = defineRecipe<BooleanOrTimingArgs>('boolean_or_timing', a
 
   const timingRounds = Math.max(5, Math.min(10, Math.floor(args.rounds ?? 5)))
   const timingIds: string[] = []
+  // R3-16/H-15: one host-minted challenge; control/probe render the zero-delay/delay construct.
+  const timing = mintFloorTimingArms(args, ctx.runId, (c, p) => args.param ?? deriveDifferingParam(c, p))
+  ctx.require(timing !== null, 'timing_template', `A timing proof needs a ${FLOOR_DELAY_TOKEN_PLACEHOLDER} injected-value template so the host mints the delay construct.`, 'harness')
   for (let round = 0; round < timingRounds; round += 1) {
-    const control = await ctx.send(armRequest(args, 'control', controlPath, args.controlJsonBody, actor, 'timing_control'))
-    const probe = await ctx.send(armRequest(args, 'probe', probePath, args.probeJsonBody, actor, 'timing_probe'))
-    timingIds.push(control.exchangeId, probe.exchangeId)
+    for (const [arm, armArgs] of [['control', timing?.control ?? args], ['probe', timing?.probe ?? args]] as const) {
+      const path = (arm === 'control' ? armArgs.controlPathAndQuery : armArgs.probePathAndQuery) ?? armArgs.pathAndQuery
+      const step = await ctx.send(armRequest(armArgs, arm, path, arm === 'control' ? armArgs.controlJsonBody : armArgs.probeJsonBody, actor, `timing_${arm}`))
+      if (timing) ctx.bindEntryStamps(step.exchangeId, { hostTimingChallenge: timing.stamp(arm, step.exchangeId, path) })
+      timingIds.push(step.exchangeId)
+    }
   }
   return buildProofReceipt({
-    vulnClass: args.receiptClass ?? args.vulnClass, target: targetOf(args),
+    vulnClass: args.receiptClass ?? args.vulnClass, target: { ...targetOf(args), ...(timing?.param ? { param: timing.param } : {}) },
     exchangeIds: timingIds, oobEventIds: [], browserTraceIds: [],
     claimedDelta: 'The conditional SQL payload produced a stable >3x response delay against the control arm.',
   })
@@ -1750,7 +1745,7 @@ const browserSink = defineRecipe<BrowserSinkArgs>('browser_sink', async (args, c
     ctx.require(control?.sinkHit !== true, 'browser_control', 'The control session recorded the canary in an executable sink, so the payload is not the cause.', 'control')
   }
   const result = await ctx.browserSession({ origin: args.origin, steps: probeSteps, canaryToken, actor: args.actor })
-  ctx.require(result !== null, 'browser_trace', 'No host-recorded browser session trace was produced for this origin.', 'harness')
+  ctx.require(result !== null && (result.sinkHit || (result.cleanTraces?.length ?? 0) > 0), 'browser_trace', 'No host-recorded browser session trace (sink hit or clean page load) was produced for this origin.', 'harness')
   ctx.require(result?.sinkHit === true, 'browser_sink', 'The probe session did not record the canary reaching an executable DOM sink.', 'probe')
   const sinks = [...new Set((result?.traces ?? []).flatMap(trace => trace.sinks ?? []))]
   requireExpectedSinks(ctx, sinks, args.expectSinks)

@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 20,
-  "maxKernelVerdictQuarantinedCases": 6,
+  "maxQuarantinedCases": 8,
+  "maxKernelVerdictQuarantinedCases": 2,
   "entries": [
     {
       "file": "tests/v3-protocol-browser.test.ts",
@@ -14,102 +14,25 @@
     {
       "file": "tests/v4-m2-broker-browser-probes.test.ts",
       "testName": "M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate",
-      "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:762:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "src-blocked (src/server/verify/floor/floor-recipes.ts boolean_or_timing mode 'boolean'): the floor recipe sends only host-stamped true/false arms per round and never a baseline arm, but the kernel (R4-C-1 assessBooleanDifferential) requires a full baseline/true/false triangle, so floor boolean recipes can never confirm.",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-cut3a.test.ts",
-      "testName": "recipe-wired sql_boolean_diff confirms a vulnerable paired differential through the broker",
-      "assertionLocation": "tests/v7-cut3a.test.ts:170:1",
-      "ownerStream": "v7-triage",
-      "reason": "src-blocked: floor boolean_or_timing recipe never sends a baseline arm (floor-recipes.ts), so the R4-C-1 triangle requirement rejects every floor boolean differential.",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-cut3c-retire.test.ts",
-      "testName": "Cut 3c-2 floorRecipe precedence: sql_boolean_diff with a boolean_or_timing floorRecipe verifies cleanly through ProofReceipt",
-      "assertionLocation": "tests/v7-cut3c-retire.test.ts:306:1",
-      "ownerStream": "v7-triage",
-      "reason": "src-blocked: floor boolean_or_timing recipe never sends a baseline arm, so the R4-C-1 triangle requirement rejects it.",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-cut3cd-recipes.test.ts",
-      "testName": "cut3cd: conserved_balance recipe > confirms a double-spend where four acknowledgements debit the conserved value once",
-      "assertionLocation": "tests/v7-cut3cd-recipes.test.ts:460:3",
-      "ownerStream": "v7-triage",
-      "reason": "src-blocked (src/server/verify/floor/floor-recipes.ts): FloorExchange has no raceBatchId and the conserved_balance recipe never stamps one, but verifyReceipt requires every burst exchange to carry the same host-generated raceBatchId.",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-cut3cd-recipes.test.ts",
-      "testName": "cut3cd: conserved_balance recipe > dismisses a correct service that debits every acknowledged request",
-      "assertionLocation": "tests/v7-cut3cd-recipes.test.ts:468:3",
-      "ownerStream": "v7-triage",
-      "reason": "src-blocked: same missing FloorExchange raceBatchId; the correct-service case is rejected for the missing raceBatchId instead of 'no conservation violation'.",
+      "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:872:1",
+      "ownerStream": "r3-05-kernel-lane",
+      "reason": "src-blocked (kernel, src/server/proof-receipt.ts extractRequestParamValue): the receipt boolean rule re-extracts the injected param from query/form/JSON carriers only, so an XML-element (or header) carrier never byte-matches its host-minted boolean pair ('baseline request param does not equal host-minted baseValue'); proof-kernel/boolean-differential.ts extractBooleanParamValue already reads XML/header. Only the XML leg remains under this name; form/timing/public-gate coverage runs unquarantined in the sibling M2.7 test.",
       "expires": "2026-12-26"
     },
     {
       "file": "tests/v7-cut3e-retire.test.ts",
       "testName": "Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through browser_sink, produces schema-valid recordSpec, retests, and fails closed when patched",
-      "assertionLocation": "tests/v7-cut3e-retire.test.ts:353:1",
+      "assertionLocation": "tests/v7-cut3e-retire.test.ts:358:1",
       "ownerStream": "v7-triage",
-      "reason": "src-blocked: browserSessionSeam (floor-recipe-engine.ts) records a browser trace only on a sink hit, but classifyRetestHealth (src/server/retest-health.ts) requires a host browser trace before a browser_sink retest can be 'fixed', so a patched page always retests 'inconclusive'.",
+      "reason": "Environment-dependent only: the browserSessionSeam clean-trace fix (floor-recipe-engine.ts) makes this pass under plain node --test with real Chromium, but run-fast-tests hides Playwright browsers from backend suites (PLAYWRIGHT_BROWSERS_PATH sentinel) and this case launches Chromium indirectly via src. Needs a UI_TIER_PINNED row in scripts/run-fast-tests.sh (run-fast-tests lease owner), like tests/v3-protocol-browser.test.ts.",
       "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-floor-recipes.test.ts",
-      "testName": "boolean_or_timing confirms a stable >3x timing separation and rejects a noisy one",
-      "assertionLocation": "tests/v7-floor-recipes.test.ts:210:1",
-      "ownerStream": "triage-kernel-v7-floor-recipes",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-floor-recipes.test.ts",
-      "testName": "boolean_or_timing confirms a stable paired boolean differential",
-      "assertionLocation": "tests/v7-floor-recipes.test.ts:253:1",
-      "ownerStream": "triage-kernel-v7-floor-recipes",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-floor-recipes.test.ts",
-      "testName": "boolean_or_timing names a missing host duration",
-      "assertionLocation": "tests/v7-floor-recipes.test.ts:313:1",
-      "ownerStream": "triage-kernel-v7-floor-recipes",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-08",
-      "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/v7-floor-recipes.test.ts",
-      "testName": "boolean_or_timing rejects a request shape that differs beyond the predicate",
-      "assertionLocation": "tests/v7-floor-recipes.test.ts:304:1",
-      "ownerStream": "triage-kernel-v7-floor-recipes",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
-      "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/v7-floor-recipes.test.ts",
-      "testName": "boolean_or_timing rejects hardened, echo-only, nonce-only, unstable and 5xx evidence",
-      "assertionLocation": "tests/v7-floor-recipes.test.ts:261:1",
-      "ownerStream": "triage-kernel-v7-floor-recipes",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
-      "triageClass": "reason_only"
     },
     {
       "file": "tests/v7-floor-recipes.test.ts",
       "testName": "race_burst confirms a repeated terminal transition with divergent outcomes",
       "assertionLocation": "tests/v7-floor-recipes.test.ts:418:1",
       "ownerStream": "triage-kernel-v7-floor-recipes",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "kernel-lane (retire-or-review): legacy race_burst recipe is superseded by conserved_balance (planRaceRecipe never emits it) but stays reachable via retest of persisted envelopes because kernel/support/conversion-guards.ts still allowlists it. The kernel impact rule (oracle-invariants.ts assessBusinessLogicImpact) cannot confirm a concurrent burst by design (no in-between readback; concurrent writer not excluded), so this TP case cannot pass without weakening the kernel. Fix: retire race_burst (drop from FLOOR_RECIPE_IDS/SPEC_KIND_RECIPES + conversion-guards allowlists) under R3-05 review.",
       "expires": "2026-12-08",
       "triageClass": "verdict_tp_loss"
     },
@@ -118,35 +41,9 @@
       "testName": "race_burst rejects a uniform burst even when the receipt oracle would pass",
       "assertionLocation": "tests/v7-floor-recipes.test.ts:437:1",
       "ownerStream": "triage-kernel-v7-floor-recipes",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-08",
+      "reason": "kernel-lane (retire-or-review): legacy race_burst recipe is superseded by conserved_balance (planRaceRecipe never emits it) but stays reachable via retest of persisted envelopes because kernel/support/conversion-guards.ts still allowlists it. The kernel impact rule (oracle-invariants.ts assessBusinessLogicImpact) cannot confirm a concurrent burst by design (no in-between readback; concurrent writer not excluded), so this TP case cannot pass without weakening the kernel. Fix: retire race_burst (drop from FLOOR_RECIPE_IDS/SPEC_KIND_RECIPES + conversion-guards allowlists) under R3-05 review.",
+      "expires": "2026-12-07",
       "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-retest-receipts.test.ts",
-      "testName": "v7 retest receipts: a recipe-confirmed spec persists its recipe envelope",
-      "assertionLocation": "tests/v7-retest-receipts.test.ts:68:1",
-      "ownerStream": "triage-kernel-v7-retest-receipts",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-retest-receipts.test.ts",
-      "testName": "v7 retest receipts: retest re-runs the recipe and never consults the declarative assertion",
-      "assertionLocation": "tests/v7-retest-receipts.test.ts:99:1",
-      "ownerStream": "triage-kernel-v7-retest-receipts",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-sqli-baseline.test.ts",
-      "testName": "sql-baseline: a wired recipe confirms on a catalog lacking the dev literal",
-      "assertionLocation": "tests/v7-sqli-baseline.test.ts:265:1",
-      "ownerStream": "v7-triage",
-      "reason": "src-blocked: floor boolean_or_timing recipe never sends a baseline arm, so the R4-C-1 triangle requirement rejects every floor boolean differential.",
-      "expires": "2026-12-26"
     },
     {
       "file": "tests/v8-q33-econ-and-state.test.ts",

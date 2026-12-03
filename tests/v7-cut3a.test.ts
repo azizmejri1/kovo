@@ -180,7 +180,8 @@ test('recipe-wired sql_boolean_diff confirms a vulnerable paired differential th
   assert.equal(plan.recipeId, 'boolean_or_timing')
   assert.equal(plan.skipReason, undefined)
 
-  const exchangeIds = ['ex-1', 'ex-2', 'ex-3', 'ex-4']
+  // R4-C-1: each of the 2 rounds is a host-minted baseline/true/false triangle (3 exchanges).
+  const exchangeIds = ['ex-1', 'ex-2', 'ex-3', 'ex-4', 'ex-5', 'ex-6']
   let cursor = 0
   const execution = await runPlannedRecipe({
     plan,
@@ -194,11 +195,11 @@ test('recipe-wired sql_boolean_diff confirms a vulnerable paired differential th
   assert.equal(execution.result.confirmed, true, execution.failure?.message ?? 'unexpected rejection')
   assert.equal(execution.result.verification.rule, 'boolean')
   assert.deepEqual(execution.result.exchangeIds, exchangeIds)
-  assert.equal(execution.receipt.exchangeIds.length, 4)
-  // Same instrumentation as a probe: origin, probe class, JSON accept, and a paired round each way.
+  assert.equal(execution.receipt.exchangeIds.length, 6)
+  // Same instrumentation as a probe: origin, probe class, JSON accept, and a full triangle per round.
   assert.ok(fake.broker.requests.every(request => request.origin === ORIGIN))
   assert.ok(fake.broker.requests.every(request => request.probeClass === 'sqli_boolean'))
-  assert.equal(fake.broker.requests.length, 4)
+  assert.equal(fake.broker.requests.length, 6)
 
   const record = recipeSpecRecord(plan, execution)
   const parsed = declarativeReplaySpecSchema.safeParse(record.spec)

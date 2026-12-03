@@ -493,7 +493,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "615dbc50a48288b3aa2c15b46d89827b4d1c3fcd29661a0966a29c77363fa341"
+      "astFingerprint": "9a6a2bdcc1ac5a6837050acb7a229852e74e15ad671f77c9a9adbcd3b9b98f6c"
     },
     {
       "from": "src/server/floor-recipe-engine.ts",
@@ -501,7 +501,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "d247ad8c075371bf988d7d844c6101ee58f98f3387d63f0a880925f93fb5585a"
+      "astFingerprint": "7358ff3b307e9446709134f720eba32d98210e923fb01218cb7e7b1b3dbe55de"
     },
     {
       "from": "src/server/replay-verifier.ts",
