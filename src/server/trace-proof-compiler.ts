@@ -3,6 +3,7 @@
  * Compiles a recorded HTTP trace + `ExploitTraceSubmission` into a Mode-A-compatible
  * TypeScript `kovo_verify` script (`<= 64 KiB`) using `ctx.chain()`. Zero app/route hardcoding.
  */
+import { matchesNormalizedCtrlPath } from './composite-autodag.ts'
 import { isAnonReplayPersona, isAnonSentinelOnlyRequest, isAnonSyntheticSentinelHeader } from './core/auth/replay-sentinel-header.ts'
 import { isStaticRouteLiteral } from './core/url/static-route-literal.ts'
 import { buildTerminalClassContractMap } from './oracle-spec.ts'
@@ -547,11 +548,12 @@ const cleanControlPath = (p?: string): string => {
   const withSlash = raw.startsWith('/') ? raw : `/${raw}`
   return withSlash.replace(/\/+$/, '').toLowerCase() || '/'
 }
-function matchesControlTarget(ctrlEx: RecordedRequestExchange, refEx: RecordedRequestExchange): boolean {
+function matchesControlTarget(ctrlEx: RecordedRequestExchange, refEx: RecordedRequestExchange, allowNormalizedPath = false): boolean {
   const co = normOrigin(ctrlEx.origin), ro = normOrigin(refEx.origin)
   if (co && ro && co !== ro) return false
   if ((ctrlEx.method || 'GET').toUpperCase() !== (refEx.method || 'GET').toUpperCase()) return false
-  if (cleanControlPath(ctrlEx.pathAndQuery) !== cleanControlPath(refEx.pathAndQuery)) return false
+  const exactPath = cleanControlPath(ctrlEx.pathAndQuery) === cleanControlPath(refEx.pathAndQuery)
+  if (!exactPath && !(allowNormalizedPath && matchesNormalizedCtrlPath(ctrlEx.pathAndQuery, refEx.pathAndQuery))) return false
   return canonicalNonAuthQuery(ctrlEx.pathAndQuery) === canonicalNonAuthQuery(refEx.pathAndQuery)
 }
 function sanitizeControlPath(rawPq: string): string {
@@ -1252,7 +1254,7 @@ function formatControlLine(params: {
     ? termPlan.pathExpr
     : (subMap ? substitutePathWithMap(rawCtrlPath, subMap).expr : JSON.stringify(rawCtrlPath))
   const rawCtrlPersona = effectiveControl ? effectiveControl.persona?.trim() : undefined
-  const anonDeniedCtrl = keepAnonDeniedControl && Boolean(effectiveControl) && isAnonReplayPersona(rawCtrlPersona) && [401, 403, 404].includes(effectiveControl!.status)
+  const anonDeniedCtrl = keepAnonDeniedControl && (!effectiveControl || (isAnonReplayPersona(rawCtrlPersona) && [401, 403, 404].includes(effectiveControl.status)))
   const ctrlPersona = anonDeniedCtrl ? undefined : rawCtrlPersona && sameControlAccount(rawCtrlPersona, attackerPersona) ? rawCtrlPersona : (attackerPersona ?? rawCtrlPersona)
   const lhs = assignOnly ? 'ctrl =' : 'const ctrl ='
   const target = formatTarget(srcEx.origin, cPath, runOrigin), headersExpr = sanitizeControlHeaders(srcEx.requestHeaders), method = srcEx.method || 'GET'
@@ -1589,6 +1591,7 @@ export function compileTraceToKovoVerifyScript(input: {
   const isTerminalMutation = !READ_ONLY_METHODS.has((terminalEx.method || 'GET').toUpperCase())
   const explicitControlMatches = Boolean(explicitControl && (
     matchesControlTarget(explicitControl, terminalEx)
+    || (ownerSetupIdx.size > 0 && isAnonReplayPersona(explicitControl.persona) && (explicitControl.status === 401 || explicitControl.status === 403) && matchesControlTarget(explicitControl, terminalEx, true))
     || (isTerminalMutation && readbackPlan && matchesControlTarget(explicitControl, readbackPlan.exchange))
     || (hasTemporalRevocation && (explicitControl.status === 401 || explicitControl.status === 403))
   ))

@@ -549,8 +549,8 @@ export interface DerivedScriptDraftView {
   readonly terminal: {
     readonly origin: string; readonly method: string; readonly path: string; readonly status?: number
     readonly readbacks?: {
-      readonly preMutation?: { readonly source?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string } }
-      readonly postMutation?: { readonly source?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string } }
+      readonly preMutation?: { readonly source?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string; readonly personaId?: string } }
+      readonly postMutation?: { readonly source?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string; readonly personaId?: string } }
     }
   }
   readonly control?: { readonly source: 'observed' | 'synthesized'; readonly observedStatus?: number; readonly request: { readonly origin: string; readonly method: string; readonly path: string; readonly personaId?: string } }
@@ -584,9 +584,10 @@ export function isRevocationExchange(ex: Pick<DerivedScriptRecordedExchange, 'me
 }
 
 export function matchHostExchangeIds(
-  draft: Pick<DerivedScriptDraftView, 'terminal' | 'hops' | 'control'>,
+  draft: Pick<DerivedScriptDraftView, 'terminal' | 'hops' | 'control'> & { readonly causalEdges?: DerivedScriptDraftView['causalEdges'] },
   recorded: readonly DerivedScriptRecordedExchange[],
   vulnClass?: string,
+  opts: { readonly victimSetup?: boolean } = {},
 ): { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string; revocationExchangeId?: string } {
   const used = new Set<string>()
   const pathMatches = (recPath: string, draftPath: string): boolean => {
@@ -631,9 +632,12 @@ export function matchHostExchangeIds(
       if (raceSibs.length >= 2) { readbackExchangeId = termEx.exchangeId; terminalExchangeId = raceRep.exchangeId; termIdx = lastMutIdx; termEx = raceRep; used.add(raceRep.exchangeId) }
     }
   }
+  const termOrigin = draft.terminal.origin.toLowerCase()
+  const edgeHops = new Set((draft.causalEdges ?? []).flatMap(e => [e.fromHopId, e.toHopId]))
   const matchedHops: string[] = []
   for (let i = 0; i < draft.hops.length; i += 1) {
     const hop = draft.hops[i]!
+    if (opts.victimSetup && hop.origin.toLowerCase() !== termOrigin && !edgeHops.has(hop.hopId)) continue
     const id = i === draft.hops.length - 1 && terminalExchangeId && hop.method.toUpperCase() === termEx?.method.toUpperCase()
       ? terminalExchangeId : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1, hop.personaId)
     if (id && id !== readbackExchangeId && !matchedHops.includes(id)) matchedHops.push(id)
@@ -653,12 +657,16 @@ export function matchHostExchangeIds(
   const termUsesCap = (termHop?.consumedCapabilities?.length ?? 0) > 0 || draft.terminal.path.includes('cap:')
   const termPersona = (termEx?.persona ?? termHop?.personaId ?? '').trim().toLowerCase()
   const requireExactCtrlPersona = !termUsesCap && !isAnonId(termPersona)
+  // 2-persona victim-setup: keep the autocompiler's OBSERVED anon 401/403 denial (a clean unauthenticated control the kernel's
+  // victim-setup invariant accepts) instead of dropping it for a synthesized attacker control that 200s on the vulnerable route.
+  const ctrl = draft.control, anonCtrl = opts.victimSetup === true && ctrl?.source === 'observed' && isAnonId((ctrl.request.personaId ?? '').trim().toLowerCase()) && (ctrl.observedStatus === 401 || ctrl.observedStatus === 403)
+  const ctrlPersonaOk = (persona?: string): boolean => { const p = (persona ?? '').trim().toLowerCase(); return anonCtrl ? isAnonId(p) : p === termPersona }
   const pickCtrl = (origin: string, method: string, path: string, status?: number): string | undefined => {
     if (!requireExactCtrlPersona) return pick(origin, method, path, status, recorded.length - 1, draft.control?.request.personaId ?? (isAnonId(termPersona) ? undefined : termPersona))
     const o = origin.toLowerCase(), m = method.toUpperCase(), p = path.split('?')[0] ?? '/'
     for (let i = recorded.length - 1; i >= 0; i -= 1) {
       const ex = recorded[i]!
-      if (!used.has(ex.exchangeId) && ex.origin.toLowerCase() === o && ex.method.toUpperCase() === m && pathMatches(ex.pathAndQuery.split('?')[0] ?? '/', p) && (status === undefined || ex.status === status) && (ex.persona ?? '').trim().toLowerCase() === termPersona) { used.add(ex.exchangeId); return ex.exchangeId }
+      if (!used.has(ex.exchangeId) && ex.origin.toLowerCase() === o && ex.method.toUpperCase() === m && pathMatches(ex.pathAndQuery.split('?')[0] ?? '/', p) && (status === undefined || ex.status === status) && ctrlPersonaOk(ex.persona)) { used.add(ex.exchangeId); return ex.exchangeId }
     }
     return undefined
   }
@@ -672,10 +680,10 @@ export function matchHostExchangeIds(
     const picked = afterRev.find(ex => isDenied(ex) && (ex.origin.toLowerCase() !== termEx.origin.toLowerCase() || ex.pathAndQuery.split('?')[0] !== termPath)) ?? afterRev.find(isDenied)
     if (picked && (revIdx >= 0 || !controlExchangeId)) controlExchangeId = picked.exchangeId
   }
-  if (vulnClass === 'economic_conservation' && termEx && !readbackExchangeId) {
-    const obsRb = draft.terminal.readbacks?.postMutation?.source === 'observed' ? draft.terminal.readbacks.postMutation.request : (draft.terminal.readbacks?.preMutation?.source === 'observed' ? draft.terminal.readbacks.preMutation.request : undefined)
-    if (obsRb) readbackExchangeId = pick(obsRb.origin, obsRb.method, obsRb.path, 200)
-    if (!readbackExchangeId) {
+  if (termEx && !readbackExchangeId && (vulnClass === 'economic_conservation' || MUTATING_METHODS.has(termEx.method.toUpperCase()))) {
+    const obsRb = draft.terminal.readbacks?.postMutation?.source === 'observed' ? draft.terminal.readbacks.postMutation.request : (vulnClass === 'economic_conservation' && draft.terminal.readbacks?.preMutation?.source === 'observed' ? draft.terminal.readbacks.preMutation.request : undefined)
+    if (obsRb) readbackExchangeId = pick(obsRb.origin, obsRb.method, obsRb.path, vulnClass === 'economic_conservation' ? 200 : undefined, recorded.length - 1, obsRb.personaId)
+    if (!readbackExchangeId && vulnClass === 'economic_conservation') {
       readbackExchangeId = recorded.filter(ex => ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300 && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.exchangeId !== terminalExchangeId && sameAccountOrAnon(ex.persona, termEx.persona))
         .map(ex => {
           const json = ex.responseJson ?? (() => { try { return ex.responseBody ? JSON.parse(ex.responseBody) : null } catch { return null } })()
@@ -684,7 +692,7 @@ export function matchHostExchangeIds(
         }).filter(c => c.score >= 3).sort((a, b) => b.score - a.score)[0]?.id
     }
   }
-  const allOk = [...new Set([...(termIdx >= 0 ? recorded.slice(0, termIdx + 1) : recorded).filter(ex => ex.status >= 200 && ex.status < 300 && ex.exchangeId !== readbackExchangeId && sameAccountOrAnon(ex.persona, termEx?.persona)).map(ex => ex.exchangeId), ...matchedHops])]
+  const allOk = [...new Set([...(termIdx >= 0 ? recorded.slice(0, termIdx + 1) : recorded).filter(ex => ex.origin.toLowerCase() === termOrigin && ex.status >= 200 && ex.status < 300 && ex.exchangeId !== readbackExchangeId && sameAccountOrAnon(ex.persona, termEx?.persona)).map(ex => ex.exchangeId), ...matchedHops])]
   return { exchangeIds: matchedHops.length >= 1 ? matchedHops : allOk, ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(controlExchangeId ? { controlExchangeId } : {}), ...(readbackExchangeId ? { readbackExchangeId } : {}), ...(revocationExchangeId ? { revocationExchangeId } : {}) }
 }
 
