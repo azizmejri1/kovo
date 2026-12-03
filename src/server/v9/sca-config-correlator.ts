@@ -569,12 +569,12 @@ function findImport(index: ImportIndex, target: string, sep: string): { spec: st
   return exact ? { spec: target, site: exact } : prefixed ? { spec: prefixed[0], site: prefixed[1] } : null
 }
 
-interface ReachabilityVerdict { readonly tier: ScaReachabilityTier; readonly subpaths: readonly string[]; readonly evidence: ScaConfigEvidence | null }
+interface ScaReachabilityResult { readonly tier: ScaReachabilityTier; readonly subpaths: readonly string[]; readonly evidence: ScaConfigEvidence | null }
 
 /** Classify one advisory's import reachability; an incomplete (truncated) index never yields `not_applicable`. */
 export function classifyScaReachability(
   rec: Pick<ScaVulnerabilityRecord, 'ecosystem' | 'packageName' | 'title' | 'description'>, index: ImportIndex,
-): ReachabilityVerdict {
+): ScaReachabilityResult {
   const rule = REACH_RULES[rec.ecosystem]
   if (!rule) return { tier: 'declared_only', subpaths: [], evidence: null }
   const subpaths = extractVulnerableSubpaths(rec.ecosystem, rec.packageName, `${rec.title} ${rec.description ?? ''}`)
@@ -703,7 +703,7 @@ function requiredAuthStateFor(vulnClass: ScaVulnClass, required: readonly ScaSur
 }
 
 function correlateRecord(
-  rec: ScaVulnerabilityRecord, scan: ScaScanResult, report: AppSurfaceReport, depSignals: DependencySignals, reach: ReachabilityVerdict,
+  rec: ScaVulnerabilityRecord, scan: ScaScanResult, report: AppSurfaceReport, depSignals: DependencySignals, reach: ScaReachabilityResult,
 ): ScaCorrelatedLead {
   const profile = PROFILE_BY_PACKAGE.get(`${rec.ecosystem}\u0000${rec.packageName}`) ?? null
   const surfaces = effectiveSurfaces(report, profile, scan, depSignals)
