@@ -83,12 +83,16 @@ test('t2-ui-tier: no backend fast suite loads Playwright or launches Chromium ou
   }
 })
 
-test('t2-ui-tier: UI_TIER_PINNED entries are live top-level suites', () => {
+test('t2-ui-tier: UI_TIER_PINNED and ui-broken entries are live suites', () => {
   const src = readFileSync(RUN_FAST_TESTS_SH, 'utf8')
   const pinned = [...src.matchAll(/^\s*"ui-pinned\|(tests\/[^|"]+\.test\.ts)\|/gm)].map(m => m[1]!)
   for (const file of pinned) {
     assert.match(file, /^tests\/[^/]+\.test\.ts$/, `UI_TIER_PINNED is for top-level suites only: ${file}`)
     assert.ok(existsSync(join(REPO_ROOT, file)), `stale UI_TIER_PINNED entry (moved into tests/ui/? drop it): ${file}`)
+  }  const broken = [...src.matchAll(/^\s*"ui-broken\|(tests\/[^|"]+\.test\.ts)\|/gm)].map(m => m[1]!)
+  for (const file of broken) {
+    assert.match(file, /^tests\/ui\/[^/]+\.test\.ts$/, `ui-broken is for tests/ui suites only: ${file}`)
+    assert.ok(existsSync(join(REPO_ROOT, file)), `stale ui-broken EXCLUDE_SPECS entry: ${file}`)
   }
 })
 
