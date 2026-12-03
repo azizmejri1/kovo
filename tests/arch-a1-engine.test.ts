@@ -448,7 +448,7 @@ test('A1.2: proof-receipt.ts has zero circular createRequire/loadCompositeModule
 // 3. Deliverable 3: Unified runAgentScriptProof & v8 Composite Patch Retest
 // ============================================================================
 
-test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof (zero monkey-patch) and retestPersistedAgentScript handles v8 CompositeProofReceipt', async (t) => {
+test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof (zero monkey-patch) and retestPersistedAgentScript handles v8 CompositeProofReceipt (reproduced unpatched, fail-closed inconclusive when patched)', async (t) => {
   // Exact same function reference, zero monkey-patching in exec-verify.ts or agent-script-proof.ts!
   assert.equal(runV8AgentScriptProof, runAgentScriptProof)
   const execVerifySrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
@@ -575,7 +575,6 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
           }
           const verified = await rpc('composite.verify', { receipt: compositeReceipt })
           const verObj = verified.result as { confirmed: boolean; verificationId?: string }
-          console.log('DBG', JSON.stringify({ c: verObj.confirmed, r: (verified.result as Record<string, unknown>).reason, d: (verified.result as Record<string, unknown>).detail, fs: (verified.result as Record<string, unknown>).failedStage, e: verified.error }))
           return {
             runtime: req.runtime,
             result: {
@@ -624,7 +623,10 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
   assert.equal(unpatchedRetest.replay.verdict, 'confirmed')
   assert.ok((unpatchedRetest.replay.evidencePayload as Record<string, unknown>).compositeReceipt)
 
-  // (b) Patched target -> retestPersistedAgentScript detects fix cleanly!
+  // (b) Patched target -> the terminal hop is denied, so the host rejects the CompositeProofReceipt
+  //     at 'terminal_impact'. A host-recorded composite rejection is final and NOT fixed-eligible
+  //     (agent-script-proof A1 + retest-health R3-14): the retest is 'inconclusive' — never
+  //     'reproduced', and never a false 'fixed' from a rejected chain.
   patched = true
   const patchedRetest = await retestPersistedAgentScript(envelope, {
     spec: { origin, agentScript: envelope },
@@ -637,6 +639,12 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
     signal: new AbortController().signal,
     compositeVerifyOptions: { attackerPersonas: ['member_a'] },
   })
-  assert.equal(patchedRetest.verdict, 'fixed', patchedRetest.replay.outcome.reason ?? 'expected fixed')
-  assert.equal(patchedRetest.replay.verdict, 'dismissed')
+  assert.equal(patchedRetest.verdict, 'inconclusive', patchedRetest.replay.outcome.reason ?? 'expected inconclusive')
+  assert.equal(patchedRetest.replay.verdict, 'inconclusive')
+  assert.equal(patchedRetest.replay.outcome.confirmed, false)
+  assert.equal(patchedRetest.replay.receipt, undefined)
+  assert.ok(
+    (patchedRetest.replay.outcome.reason ?? '').includes("rejected at stage 'terminal_impact'"),
+    patchedRetest.replay.outcome.reason ?? 'missing retest outcome reason',
+  )
 })

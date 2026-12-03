@@ -15,8 +15,8 @@ import {
   classifyImpactDescriptor,
 } from '../src/server/oracle-invariants.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
-import { receiptRuleFor, verifyReceipt } from '../src/server/proof-receipt.ts'
-import type { ReceiptTranscript } from '../src/server/proof-receipt.ts'
+import { HostMintedOracle, receiptRuleFor, verifyReceipt } from '../src/server/proof-receipt.ts'
+import type { ReceiptTranscript, ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
 import { TranscriptStore } from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
 import { assessHttpChainProofStrength } from '../src/server/kernel/floor/recipe-verdicts.ts'
@@ -219,61 +219,89 @@ test('status-diff guard: verify-rpc rejects a status-only claim set and accepts 
 })
 
 test('status-diff guard: boolean, timing and OOB receipt paths are unchanged', () => {
-  // Boolean: paired rounds with a stable structural delta still confirm.
+  // Boolean (R4-C-1): host-minted baseline/true/false triangles with a stable 200/200 structural delta
+  // (the false predicate empties the result set) still confirm; the status-only guard does not bite.
+  const books = { count: 2, results: [{ id: 1 }, { id: 2 }] }
+  const none = { count: 0, results: [] }
   const rounds = [0, 1].map(() => ({
-    control: {
-      status: 200,
-      method: 'GET',
-      pathAndQuery: '/api/products?category=books',
-      json: { count: 2, results: [{ id: 1 }, { id: 2 }] },
-    },
-    probe: {
-      status: 200,
-      method: 'GET',
-      pathAndQuery: "/api/products?category=books' OR 1=1-- -",
-      json: { count: 4, results: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }] },
-    },
+    baseline: { status: 200, method: 'GET', pathAndQuery: '/api/products?category=books', json: books },
+    control: { status: 200, method: 'GET', pathAndQuery: "/api/products?category=books' AND '1'='1'--", json: books },
+    probe: { status: 200, method: 'GET', pathAndQuery: "/api/products?category=books' AND '1'='2'--", json: none },
   }))
   const boolean = assessBooleanDifferential({ rounds, param: 'category' })
   assert.equal(boolean.satisfied, true, boolean.reason)
 
-  const transcript: ReceiptTranscript = {
-    entries: [
-      entry('b-control', step({ id: 'b-control', arm: 'control', method: 'GET', status: 200, route: '/api/products', pathAndQuery: '/api/products?category=books', json: { count: 2, results: [{ id: 1 }, { id: 2 }] } })),
-      entry('b-probe', step({ id: 'b-probe', arm: 'probe', method: 'GET', status: 200, route: '/api/products', pathAndQuery: "/api/products?category=books' OR 1=1-- -", json: { count: 4, results: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }] } })),
-      entry('b-control-2', step({ id: 'b-control-2', arm: 'control', method: 'GET', status: 200, route: '/api/products', pathAndQuery: '/api/products?category=books', json: { count: 2, results: [{ id: 1 }, { id: 2 }] } })),
-      entry('b-probe-2', step({ id: 'b-probe-2', arm: 'probe', method: 'GET', status: 200, route: '/api/products', pathAndQuery: "/api/products?category=books' OR 1=1-- -", json: { count: 4, results: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }] } })),
-    ],
+  const runId = 'run-v7-status-diff-guard'
+  const oracle = new HostMintedOracle()
+  const booleanEntries: ReceiptTranscriptEntry[] = []
+  const booleanIds: string[] = []
+  for (const round of [1, 2]) {
+    const pair = oracle.mintBooleanPair('books', {
+      style: 'single_quote',
+      param: 'category',
+      binding: { runId, origin, method: 'GET', route: '/api/products' },
+    })
+    for (const arm of [
+      { id: `b-baseline-${round}`, minted: 'baseline', arm: 'control', json: books },
+      { id: `b-true-${round}`, minted: 'true', arm: 'control', json: books },
+      { id: `b-false-${round}`, minted: 'false', arm: 'probe', json: none },
+    ] as const) {
+      const stamp = oracle.stampBooleanPairArm(pair, arm.minted, { exchangeId: arm.id })
+      booleanEntries.push({
+        ...entry(arm.id, step({
+          id: arm.id, arm: arm.arm, method: 'GET', status: 200, route: '/api/products',
+          pathAndQuery: `/api/products?category=${encodeURIComponent(stamp.mintedValue)}`, json: arm.json,
+        })),
+        origin,
+        hostBooleanPair: stamp,
+        ...(arm.minted === 'baseline' ? { evidenceRole: 'benign_baseline' } : {}),
+      })
+      booleanIds.push(arm.id)
+    }
   }
   const booleanVerdict = verifyReceipt({
     vulnClass: 'sqli',
-    target: { origin, method: 'GET', pathAndQuery: '/api/products', param: 'category' },
-    exchangeIds: ['b-control', 'b-probe', 'b-control-2', 'b-probe-2'],
+    target: { origin, method: 'GET', pathAndQuery: '/api/products?category=books', param: 'category' },
+    exchangeIds: booleanIds,
     oobEventIds: [],
     browserTraceIds: [],
     claimedDelta: 'row count separated across paired rounds',
-  }, transcript)
+  }, { runId, entries: booleanEntries }, { hostMintedOracle: oracle, runId })
   assert.equal(booleanVerdict.confirmed, true, booleanVerdict.reason)
   assert.equal(booleanVerdict.rule, 'boolean')
 
-  // Timing: a >3x separation still confirms.
+  // Timing (H-15 / R3-16): >= 5 interleaved control/probe arms stamped with a host-minted challenge
+  // and a >3x separation still confirm.
+  const challenge = oracle.mintTimingChallenge('sqli', 2_000, undefined, { runId, origin, method: 'GET', route: '/api/orders/lookup', param: 'id' })
+  const timingIds: string[] = []
+  const timingEntries: ReceiptTranscriptEntry[] = Array.from({ length: 5 }, (_, i) => {
+    timingIds.push(`t-control-${i}`, `t-probe-${i}`)
+    return [
+      {
+        ...entry(`t-control-${i}`, step({ id: `t-control-${i}`, arm: 'control', method: 'GET', status: 200, route: '/api/orders/lookup', pathAndQuery: `/api/orders/lookup?id=${encodeURIComponent(challenge.controlToken)}` })),
+        seq: i * 2, origin, durationMs: 40,
+        hostTimingChallenge: oracle.stampTimingChallengeArm(challenge, 'control', { exchangeId: `t-control-${i}` }),
+      },
+      {
+        ...entry(`t-probe-${i}`, step({ id: `t-probe-${i}`, arm: 'probe', method: 'GET', status: 200, route: '/api/orders/lookup', pathAndQuery: `/api/orders/lookup?id=${encodeURIComponent(challenge.delayToken)}` })),
+        seq: i * 2 + 1, origin, durationMs: 2_500,
+        hostTimingChallenge: oracle.stampTimingChallengeArm(challenge, 'probe', { exchangeId: `t-probe-${i}` }),
+      },
+    ]
+  }).flat()
   const timingVerdict = verifyReceipt({
     vulnClass: 'blind_sqli',
-    target: { origin, method: 'GET', pathAndQuery: '/api/orders/lookup' },
-    exchangeIds: ['t-control', 't-probe'],
+    target: { origin, method: 'GET', pathAndQuery: '/api/orders/lookup?id=', param: 'id' },
+    exchangeIds: timingIds,
     oobEventIds: [],
     browserTraceIds: [],
     claimedDelta: 'conditional delay',
-  }, {
-    entries: [
-      entry('t-control', step({ id: 't-control', arm: 'control', method: 'GET', status: 200, route: '/api/orders/lookup', durationMs: 40 })),
-      entry('t-probe', step({ id: 't-probe', arm: 'probe', method: 'GET', status: 200, route: '/api/orders/lookup', durationMs: 2_500 })),
-    ],
-  })
+  }, { runId, entries: timingEntries }, { hostMintedOracle: oracle, runId })
   assert.equal(timingVerdict.confirmed, true, timingVerdict.reason)
   assert.equal(timingVerdict.rule, 'timing')
 
-  // OOB: a delivered callback tied to the carrying exchange still confirms.
+  // OOB (R2-H-11): a delivered callback tied to the request-plane carrier of the cited exchange still
+  // confirms.
   const token = 'kovo-canary-0123456789abcdef01234567'
   const oobVerdict = verifyReceipt({
     vulnClass: 'ssrf',
@@ -283,7 +311,7 @@ test('status-diff guard: boolean, timing and OOB receipt paths are unchanged', (
     browserTraceIds: [],
     claimedDelta: 'server fetched the canary',
   }, {
-    entries: [entry('oob-probe', step({ id: 'oob-probe', arm: 'probe', method: 'GET', status: 200, route: '/api/fetch', pathAndQuery: `/api/fetch?url=${token}` }), { carrierText: token })],
+    entries: [entry('oob-probe', step({ id: 'oob-probe', arm: 'probe', method: 'GET', status: 200, route: '/api/fetch', pathAndQuery: `/api/fetch?url=${token}` }), { carrierText: `GET /api/fetch?url=${token}` })],
     oobEvents: [{ id: 'oob-1', token, targetOrigin: origin, delivered: true, receivedAtMs: Date.now() }],
   })
   assert.equal(oobVerdict.confirmed, true, oobVerdict.reason)
