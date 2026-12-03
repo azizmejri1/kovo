@@ -518,7 +518,7 @@ export async function escalateStuckLead(input: ProofSynthesisInput): Promise<Pro
       return {
         escalated: true,
         submitted: true,
-        confirmed: true,
+        confirmed: Boolean(verdict.confirmed),
         turnsUsed,
         reason: verdict.reason,
         script,
