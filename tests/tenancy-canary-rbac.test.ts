@@ -1425,6 +1425,36 @@ test('v10-w7 capability #1: tenancy_canary secondary_fk_write cross-tenant creat
   const midMut = tex({ exchangeId: 'mid_mut', seq: 5, method: 'PATCH', path: '/api/tasks/task_b1', ...ownerB, requestBody: { team_id: VICTIM_FK }, responseJson: { ok: true } })
   const afterAt6 = tex({ ...afterTasks, seq: 6 }), anonAt7 = tex({ ...anon401, seq: 7 })
   assert.equal(evaluateTenancyCanary(base({ afterReadExchange: afterAt6, anonExchanges: [anonAt7], transcript: [attTeams, midMut] })).rejectedBy, 'intervening_mutation')
+
+  // FP 10 (Opus R1 Blocker #1): Single-item GET /api/teams/:id setup & baseline (UUIDs) MUST NOT pass as parent-collection baseline.
+  const UUID_A = '550e8400-e29b-41d4-a716-446655440001', UUID_B = '550e8400-e29b-41d4-a716-446655440002'
+  const itemSetupA = tex({ exchangeId: 'v_item', seq: 1, method: 'GET', path: `/api/teams/${UUID_A}`, ...ownerA, responseJson: { id: UUID_A, organization_id: 'org-a' } })
+  const itemBaseB = tex({ exchangeId: 'a_item', seq: 2, method: 'GET', path: `/api/teams/${UUID_B}`, ...ownerB, responseJson: { id: UUID_B, organization_id: 'org-b' } })
+  const probeUuid = tex({ exchangeId: 'p_uuid', seq: 4, method: 'POST', path: '/api/tasks', ...ownerB, status: 201, requestBody: { title: WRITE_CANARY, team_id: UUID_A }, responseJson: { id: 't_u', title: WRITE_CANARY, team_id: UUID_A } })
+  const afterUuid = tex({ exchangeId: 'a_uuid', seq: 5, method: 'GET', path: '/api/tasks', ...ownerB, responseJson: { tasks: [{ id: 't_u', title: WRITE_CANARY, team_id: UUID_A }] } })
+  const uuidLedger = [
+    { canary: UUID_A, ownerPersona: ownerA.actorPersona, ownerTenant: ownerA.actorTenant, purpose: 'victim_baseline_id' as const, mintedInExchangeId: 'v_item' },
+    { canary: WRITE_CANARY, ownerPersona: ownerB.actorPersona, ownerTenant: ownerB.actorTenant, purpose: 'attacker_mutation' as const },
+  ]
+  assert.equal(evaluateTenancyCanary(base({
+    victimCanary: UUID_A, hostMintLedger: uuidLedger, victimSetupExchange: itemSetupA, attackerBaselineExchange: itemBaseB,
+    probeExchange: probeUuid, afterReadExchange: afterUuid, transcript: [itemBaseB],
+  })).rejectedBy, 'missing_attacker_baseline_control')
+  const nonArraySetup = tex({ exchangeId: 'victim_teams', seq: 1, method: 'GET', path: '/api/teams', ...ownerA, responseJson: { team: { id: VICTIM_FK, organization_id: 'org-a' } } })
+  assert.equal(evaluateTenancyCanary(base({ victimSetupExchange: nonArraySetup })).rejectedBy, 'missing_attacker_baseline_control')
+  const nonArrayBase = tex({ exchangeId: 'att_teams', seq: 2, method: 'GET', path: '/api/teams', ...ownerB, responseJson: { team: { id: ATT_FK, organization_id: 'org-b' } } })
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: nonArrayBase, transcript: [nonArrayBase] })).rejectedBy, 'missing_attacker_baseline_control')
+
+  // FP 11 (Opus R1 Blocker #2): Intervening 303 redirect mutation touching victimFkId between baseline and probe MUST fail closed.
+  const move303 = tex({
+    exchangeId: 'move_303', seq: 3, method: 'POST', path: `/api/teams/${VICTIM_FK}/move`, ...ownerA,
+    status: 303, responseHeaders: { location: '/teams' }, responseBody: '',
+  })
+  assert.equal(evaluateTenancyCanary(base({
+    beforeReadExchange: tex({ ...beforeTasks, seq: 4 }), probeExchange: tex({ ...probeCreate, seq: 5 }),
+    afterReadExchange: tex({ ...afterTasks, seq: 6 }), anonExchanges: [tex({ ...anon401, seq: 7 })],
+    transcript: [attTeams, move303],
+  })).rejectedBy, 'intervening_victim_mutation')
 })
 
 test('v10-w7 capabilities #2 & #3: org_delete peer privControl, GraphQL null deletion, and self-PATCH subject binding', () => {
@@ -1474,17 +1504,72 @@ test('v10-w7 capabilities #2 & #3: org_delete peer privControl, GraphQL null del
     anonExchanges: [gqlAnon], transcript: [globalPriv], targetTenant: 'org-a', premise: orgDelPremise,
   }).rejectedBy, 'invalid_privileged_control')
 
-  // FP 2c: GraphQL afterRead with errors array or different actor MUST fail closed.
+  // FP 2c (Opus R1 Blocker #4): GraphQL null-delete failures MUST emit explicit `graphql_null_delete_unproven`:
+  // error array, different actor, differing GraphQL variables, empty object/data, and differing authorization header.
   const gqlAfterError = rbacEx({ exchangeId: 'gql_after_err', seq: 5, method: 'POST', path: '/graphql', ...ownerA, requestBody: getOrgQuery, responseJson: { data: { organization: null }, errors: [{ message: 'FORBIDDEN' }] } })
   assert.equal(evaluateIntraTenantRbac({
     probeExchange: gqlProbe, privilegedControlExchange: peerPriv, beforeReadExchange: gqlBefore, afterReadExchange: gqlAfterError,
     anonExchanges: [gqlAnon], transcript: [peerPriv], targetTenant: 'org-a', premise: orgDelPremise,
-  }).confirmed, false)
+  }).rejectedBy, 'graphql_null_delete_unproven')
   const gqlAfterDiffActor = rbacEx({ exchangeId: 'gql_after_mem', seq: 5, method: 'POST', path: '/graphql', ...memberA, requestBody: getOrgQuery, responseJson: { data: { organization: null } } })
   assert.equal(evaluateIntraTenantRbac({
     probeExchange: gqlProbe, privilegedControlExchange: peerPriv, beforeReadExchange: gqlBefore, afterReadExchange: gqlAfterDiffActor,
     anonExchanges: [gqlAnon], transcript: [peerPriv], targetTenant: 'org-a', premise: orgDelPremise,
-  }).confirmed, false)
+  }).rejectedBy, 'graphql_null_delete_unproven')
+  const gqlAfterDiffVars = rbacEx({
+    exchangeId: 'gql_after_vars', seq: 5, method: 'POST', path: '/graphql', ...ownerA,
+    requestBody: { query: getOrgQuery.query, variables: { id: 'org-nonexistent' } }, responseJson: { data: { organization: null } },
+  })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: gqlProbe, privilegedControlExchange: peerPriv, beforeReadExchange: gqlBefore, afterReadExchange: gqlAfterDiffVars,
+    anonExchanges: [gqlAnon], transcript: [peerPriv], targetTenant: 'org-a', premise: orgDelPremise,
+  }).rejectedBy, 'graphql_null_delete_unproven')
+  for (const emptyShape of [{ data: { organization: {} } }, { data: {} }]) {
+    const gqlAfterEmpty = rbacEx({ exchangeId: 'gql_after_empty', seq: 5, method: 'POST', path: '/graphql', ...ownerA, requestBody: getOrgQuery, responseJson: emptyShape })
+    assert.equal(evaluateIntraTenantRbac({
+      probeExchange: gqlProbe, privilegedControlExchange: peerPriv, beforeReadExchange: gqlBefore, afterReadExchange: gqlAfterEmpty,
+      anonExchanges: [gqlAnon], transcript: [peerPriv], targetTenant: 'org-a', premise: orgDelPremise,
+    }).rejectedBy, 'graphql_null_delete_unproven')
+  }
+  const gqlBeforeCred = rbacEx({ ...gqlBefore, requestHeaders: { authorization: 'Bearer owner-a-tok-1' } })
+  const gqlAfterDiffCred = rbacEx({ ...gqlAfterNull, requestHeaders: { authorization: 'Bearer owner-a-tok-2' } })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: gqlProbe, privilegedControlExchange: peerPriv, beforeReadExchange: gqlBeforeCred, afterReadExchange: gqlAfterDiffCred,
+    anonExchanges: [gqlAnon], transcript: [peerPriv], targetTenant: 'org-a', premise: orgDelPremise,
+  }).rejectedBy, 'graphql_null_delete_unproven')
+
+  // FP 2d (Opus R1 Blocker #3): Peer-tenant privControl MUST fail closed with `peer_privileged_control_requires_delete_effect`
+  // on explicit capability-unlock, implicit capability-unlock, marker-readback, and whitebox_guard enum-role proofs.
+  const delRestPath = '/api/orgs/delete', delRestOp = opKey('POST', delRestPath)
+  const restPeerPriv = rbacEx({ exchangeId: 'rp_priv', seq: 1, method: 'POST', path: delRestPath, ...ownerB, requestBody: { orgId: 'org-b' }, responseJson: { deleted: true } })
+  const restAnon = rbacEx({ exchangeId: 'rp_anon', seq: 3, method: 'POST', path: delRestPath, status: 401, requestBody: { orgId: 'org-a' }, responseJson: { error: 'auth' } })
+  const restProbe = rbacEx({ exchangeId: 'rp_prb', seq: 4, method: 'POST', path: delRestPath, ...memberA, requestBody: { orgId: 'org-a', note: RBAC_MARKER }, responseJson: { ok: true } })
+  const restOrgDelPremise = { kind: 'role_defining_mutation' as const, hostVerified: true, operationKey: delRestOp, effectKind: 'org_delete' as const, requiredRole: 'owner', changedField: 'deleted' }
+  const capBefore = rbacEx({ exchangeId: 'cap_b', seq: 2, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...memberA, status: 403, responseJson: { error: 'denied' } })
+  const capAfter = rbacEx({ exchangeId: 'cap_a', seq: 5, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...memberA, status: 200, responseJson: { logs: [{ id: 'l1' }] } })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: restProbe, privilegedControlExchange: restPeerPriv, capabilityUnlockBeforeExchange: capBefore, capabilityUnlockAfterExchange: capAfter,
+    anonExchanges: [restAnon], transcript: [restPeerPriv], targetTenant: 'org-a', premise: restOrgDelPremise,
+  }).rejectedBy, 'peer_privileged_control_requires_delete_effect')
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: restProbe, privilegedControlExchange: restPeerPriv, beforeReadExchange: capBefore, afterReadExchange: capAfter,
+    anonExchanges: [restAnon], transcript: [restPeerPriv], targetTenant: 'org-a', premise: restOrgDelPremise,
+  }).rejectedBy, 'peer_privileged_control_requires_delete_effect')
+  const mrkBefore = rbacEx({ exchangeId: 'mrk_b', seq: 2, method: 'GET', path: '/api/orgs/org-a/settings', ...memberA, responseJson: { note: 'old' } })
+  const mrkAfter = rbacEx({ exchangeId: 'mrk_a', seq: 5, method: 'GET', path: '/api/orgs/org-a/settings', ...memberA, responseJson: { note: RBAC_MARKER } })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: restProbe, privilegedControlExchange: restPeerPriv, beforeReadExchange: mrkBefore, afterReadExchange: mrkAfter,
+    anonExchanges: [restAnon], transcript: [restPeerPriv], targetTenant: 'org-a', readbackMarker: RBAC_MARKER, readbackField: 'note', premise: restOrgDelPremise,
+  }).rejectedBy, 'peer_privileged_control_requires_delete_effect')
+  const wbOrgDelRolePremise = {
+    kind: 'whitebox_guard' as const, hostVerified: true, operationKey: roleOp, file: 'src/api/members.ts', line: 12, symbol: 'PATCH',
+    guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target' as const, effectKind: 'org_delete' as const,
+  }
+  const roleAnonBetween = rbacEx({ exchangeId: 'rb_an_mid', seq: 3, method: 'PATCH', path: rolePath, status: 401, requestBody: { role: 'owner' }, responseJson: { error: 'auth' } })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: rbacEx({ ...roleProbe, seq: 4 }), privilegedControlExchange: peerRolePriv, beforeReadExchange: roleBefore, afterReadExchange: roleAfter,
+    anonExchanges: [roleAnonBetween], transcript: [peerRolePriv], targetTenant: 'org-a', readbackField: 'role', premise: wbOrgDelRolePremise,
+  }).rejectedBy, 'peer_privileged_control_requires_delete_effect')
 
   // TP 3: Self-profile benign PATCH /api/membership confirms when probe is PATCH /api/memberships/mem_target_a1/role & both return mem_target_a1.
   const memRolePath = '/api/memberships/mem_target_a1/role'

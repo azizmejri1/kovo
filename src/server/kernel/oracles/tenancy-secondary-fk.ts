@@ -114,6 +114,26 @@ export function hasPublicVeto(
   return veto.ok ? null : `public access veto (${veto.rejectedBy})`
 }
 
+function endsWithDynamicSegment(pathTemplate: string): boolean {
+  const segs = (pathTemplate.split(/[?#]/)[0] ?? '').split('/').filter(Boolean)
+  const last = segs[segs.length - 1] ?? ''
+  return last.startsWith(':') || last.startsWith('{') || last.startsWith('[')
+}
+function hasCollectionArray(node: unknown, d = 0): boolean {
+  if (d > 6 || !node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return true
+  return Object.values(node as Record<string, unknown>).some(v => v && typeof v === 'object' && hasCollectionArray(v, d + 1))
+}
+function findObjectInCollectionArray(node: unknown, id: string, inArray = false, d = 0): Record<string, unknown> | null {
+  if (d > 8 || !node || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const x of node) { const h = findObjectInCollectionArray(x, id, true, d + 1); if (h) return h }
+    return null
+  }
+  const rec = node as Record<string, unknown>
+  for (const v of Object.values(rec)) if (v && typeof v === 'object') { const h = findObjectInCollectionArray(v, id, inArray, d + 1); if (h) return h }
+  return inArray && hasOwnId(rec, id) ? rec : null
+}
 function sameParentCollection(anchorF: FactExchange, baseF: FactExchange, victimT: string, attackerT: string): boolean {
   if (baseF.operationKey === anchorF.operationKey) return true
   if (baseF.transport !== 'rest' || anchorF.transport !== 'rest' || baseF.method !== anchorF.method) return false
@@ -224,7 +244,8 @@ export function evaluateSecondaryFkWrite(
   if (!graph.integrity.ok) return fail('transcript_integrity_failed', 'transcript integrity failed', ev)
   const anchorFact = graph.exchangesById.get(anchorKey)!, probeFact = graph.exchangesById.get(probeKey)!
   const beforeFact = graph.exchangesById.get(beforeKey)!, afterFact = graph.exchangesById.get(afterKey)!
-  const victimObj = findObjectById(stripErrorSubtrees(anchorFact.responseJson), victimFkId)
+  const anchorData = stripErrorSubtrees(anchorFact.responseJson)
+  const victimObj = findObjectById(anchorData, victimFkId)
   const anchorOk = anchor.method.toUpperCase() === 'GET' && anchorFact.isReadOperation && anchorFact.semanticOutcome === 'ok'
     && !anchorFact.hasTypedDenialError && isSubstantiveSuccess(anchorFact) && hasEmptyQuery(anchor, anchorFact.pathAndQuery)
     && hasEmptyReqBody(anchor, anchorFact) && victimObj !== null
@@ -235,33 +256,39 @@ export function evaluateSecondaryFkWrite(
   if (victimObjBelongsToAttacker(victimObj, attackerTenant)) return fail('baseline_object_belongs_to_attacker', 'victim FK carries attacker tenant marker', ev)
   if (!seqOrderValid(anchor, probe)) return fail('probe_precedes_victim_anchor', 'probe precedes victim setup', ev)
 
+  const anchorIsCollection = !targetsExactObject(anchor, victimFkId) && !endsWithDynamicSegment(anchorFact.pathTemplate)
+    && findObjectInCollectionArray(anchorData, victimFkId) !== null
   const attPool = [...(input.attackerBaselineExchange ? [input.attackerBaselineExchange] : []), before, ...(input.controlExchanges ?? []), ...input.transcript]
   const seenAtt = new Set<string>(), baselines: TenancyCanaryExchange[] = []
   for (const ex of attPool) {
     const ek = oracleFactId(ex); if (seenAtt.has(ek) || ek === probeKey || ek === afterKey) continue; seenAtt.add(ek)
     const ef = graph.exchangesById.get(ek); if (!ef) continue
     if (!isAnonExchange(ex) && normStr(ex.actorTenant) === attackerTenant && ef.isReadOperation && isHttp2xx(ef.status)
-      && (ex.seq! < probe.seq! || sameParentCollection(anchorFact, ef, victimTenant, attackerTenant))
+      && (ex.seq! < probe.seq! || (anchorIsCollection && sameParentCollection(anchorFact, ef, victimTenant, attackerTenant)))
       && (rawResponseContainsCanary(ex, victimFkId) || dataPayloadContainsCanary(ex, ef, victimFkId))) {
       return fail('baseline_object_in_attacker_collection', 'victim FK already present in attacker collection', { ...ev, antiReflectionPassed: true })
     }
-    if (!isAnonExchange(ex) && normStr(ex.actorTenant) === attackerTenant && normStr(ex.origin) === normStr(anchorFact.origin)
-      && normStr(ex.origin) === normStr(probeFact.origin) && anchor.seq! < ex.seq! && ex.seq! < probe.seq!
-      && ex.method.toUpperCase() === 'GET' && ef.isReadOperation && isHttp2xx(ef.status) && ef.semanticOutcome === 'ok' && !ef.hasTypedDenialError
+    if (anchorIsCollection && !isAnonExchange(ex) && normStr(ex.actorTenant) === attackerTenant
+      && normStr(ex.origin) === normStr(anchorFact.origin) && normStr(ex.origin) === normStr(probeFact.origin)
+      && anchor.seq! < ex.seq! && ex.seq! < probe.seq! && ex.method.toUpperCase() === 'GET' && ef.isReadOperation
+      && isHttp2xx(ef.status) && ef.semanticOutcome === 'ok' && !ef.hasTypedDenialError
       && hasEmptyQuery(ex, ef.pathAndQuery) && hasEmptyReqBody(ex, ef) && !hasRangeHdr(ex, ef)
+      && !endsWithDynamicSegment(ef.pathTemplate) && hasCollectionArray(stripErrorSubtrees(ef.responseJson))
       && !targetsExactObject(ex, victimFkId) && sameParentCollection(anchorFact, ef, victimTenant, attackerTenant)) {
       baselines.push(ex)
     }
   }
   const explicitBaseOk = !input.attackerBaselineExchange || baselines.some(b => oracleFactId(b) === oracleFactId(input.attackerBaselineExchange!))
-  if (baselines.length === 0 || !explicitBaseOk) {
-    return fail('missing_attacker_baseline_control', 'attacker parent-collection GET baseline required', { ...ev, antiReflectionPassed: true })
+  if (!anchorIsCollection || baselines.length === 0 || !explicitBaseOk) {
+    return fail('missing_attacker_baseline_control', 'collection GET setup and attacker parent-collection baseline required', {
+      ...ev, antiReflectionPassed: true,
+    })
   }
   for (const ex of input.transcript) {
     const ek = oracleFactId(ex); if (ek === anchorKey || ek === probeKey) continue
     if (!(anchor.seq! < ex.seq! && ex.seq! < probe.seq!)) continue
     const ef = graph.exchangesById.get(ek)
-    if (ef && !ef.isReadOperation && isHttp2xx(ef.status)
+    if (ef && !ef.isReadOperation && (isHttp2xx(ef.status) || (ef.semanticOutcome === 'ok' && !ef.hasTypedDenialError))
       && (targetsExactObject(ex, victimFkId) || requestContainsLiteral(ef, victimFkId) || rawResponseContainsCanary(ex, victimFkId))) {
       return fail('intervening_victim_mutation', `mutation ${ex.exchangeId} touched victim FK before probe`, { ...ev, interveningShareFree: false })
     }

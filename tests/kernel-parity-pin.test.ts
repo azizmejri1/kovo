@@ -409,6 +409,16 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
     anchor: 'victim_teams', attackerBaseline: 'attacker_teams', before: 'before_tasks', after: 'after_tasks', anon: ['anon'],
     seq: { victim_teams: 1, attacker_teams: 2, before_tasks: 3, prb: 4, after_tasks: 5, anon: 6 },
   },
+  'v10-w7-secfk-item-get-baseline-fp': {
+    mode: 'secondary_fk_write', purpose: 'victim_baseline_id', secondaryFkField: 'team_id', victimCanary: '550e8400-e29b-41d4-a716-446655440001',
+    anchor: 'victim_team_item', attackerBaseline: 'attacker_team_item', before: 'before_tasks', after: 'after_tasks', anon: ['anon'],
+    seq: { victim_team_item: 1, attacker_team_item: 2, before_tasks: 3, prb: 4, after_tasks: 5, anon: 6 },
+  },
+  'v10-w7-secfk-intervening-303-move-fp': {
+    mode: 'secondary_fk_write', purpose: 'victim_baseline_id', secondaryFkField: 'team_id', victimCanary: 'team_a_9f3c2a1b',
+    anchor: 'victim_teams', attackerBaseline: 'attacker_teams', before: 'before_tasks', after: 'after_tasks', anon: ['anon'],
+    seq: { victim_teams: 1, attacker_teams: 2, move_team_303: 3, before_tasks: 4, prb: 5, after_tasks: 6, anon: 7 },
+  },
 }
 
 const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
@@ -502,6 +512,32 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
       effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
     },
     seq: { priv_ctrl: 1, before: 2, prb: 3, anon: 4, after: 5 },
+  },
+  'v10-w7-org-delete-peer-priv-marker-readback-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'],
+    readbackMarker: 'kovo_rb_9a4f1c8e2b7d0365f1a8c4e9b2d70531', readbackField: 'deletedNote',
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'POST /api/orgs/delete',
+      effectKind: 'org_delete', requiredRole: 'owner', changedField: 'deleted',
+    },
+    seq: { priv_ctrl: 1, before: 2, anon: 3, prb: 4, after: 5 },
+  },
+  'v10-w7-org-delete-peer-priv-capability-unlock-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'],
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'POST /api/orgs/delete',
+      effectKind: 'org_delete', requiredRole: 'owner', changedField: 'deleted',
+    },
+    seq: { priv_ctrl: 1, before: 2, anon: 3, prb: 4, after: 5 },
+  },
+  'v10-w7-org-delete-wb-peer-priv-enum-role-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'], readbackField: 'role',
+    premise: {
+      kind: 'whitebox_guard', hostVerified: true, operationKey: 'PATCH /api/members/mem_a1',
+      file: 'src/app/api/members/[id]/route.ts', line: 19, symbol: 'PATCH',
+      guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target', effectKind: 'org_delete',
+    },
+    seq: { priv_ctrl: 1, before: 2, anon: 3, prb: 4, after: 5 },
   },
 }
 
@@ -767,9 +803,12 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-kern-public-baseline-not-bola-fp v10-w7-secfk-victim-in-attacker-baseline-fp`,
   'tenancy_canary/secondary_fk_not_persisted_in_object': `
     v10-w7-secfk-overwritten-fk-fp v10-w7-secfk-split-object-spoof-fp`,
+  'tenancy_canary/intervening_victim_mutation': `
+    v10-w7-secfk-intervening-303-move-fp`,
   'tenancy_canary/missing_attacker_baseline_control': `
     v10-kern-baseline-narrowed-collection-fp v10-kern-baseline-jsonapi-filter-fp
-    v10-kern-baseline-scope-mine-fp v10-kern-baseline-precedes-anchor-fp v10-kern-baseline-get-body-filter-fp`,
+    v10-kern-baseline-scope-mine-fp v10-kern-baseline-precedes-anchor-fp v10-kern-baseline-get-body-filter-fp
+    v10-w7-secfk-item-get-baseline-fp`,
   'tenancy_canary/baseline_victim_marker_absent': `
     v10-kern-baseline-low-entropy-field-attribution-fp v10-kern-baseline-id-derived-field-fp`,
   'tenancy_canary/canary_entropy_insufficient': `
@@ -806,10 +845,13 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-kern-enum-role-nonbenign-patch-fp v10-kern-enum-role-header-value-patch-fp`,
   'intra_tenant_rbac_bfla/readback_persona_mismatch': `
     v10-kern-enum-role-cross-persona-readback-fp`,
+  'intra_tenant_rbac_bfla/graphql_null_delete_unproven': `
+    v10-w7-org-delete-graphql-error-null-fp`,
   'intra_tenant_rbac_bfla/invalid_privileged_control': `
     v10-w7-org-delete-peer-priv-nondelete-fp`,
-  'intra_tenant_rbac_bfla/missing_readback_field': `
-    v10-w7-org-delete-graphql-error-null-fp`,
+  'intra_tenant_rbac_bfla/peer_privileged_control_requires_delete_effect': `
+    v10-w7-org-delete-peer-priv-marker-readback-fp v10-w7-org-delete-peer-priv-capability-unlock-fp
+    v10-w7-org-delete-wb-peer-priv-enum-role-fp`,
   'intra_tenant_rbac_bfla/readback_operation_mismatch': `
     v10-kern-enum-role-shared-account-id-subject-fp v10-w7-enum-selfpatch-wrong-subject-id-fp`,
   'intra_tenant_rbac_bfla/capability_unlock_credential_mismatch': `

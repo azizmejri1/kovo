@@ -133,20 +133,24 @@ function validatePremise(
 function verifyPrivilegedControl(
   graph: EvidenceFactGraph, priv: IntraTenantRbacExchange | undefined, probe: IntraTenantRbacExchange, before: IntraTenantRbacExchange | undefined,
   pf: FactExchange, tenant: string, requiredRank: number, allowPeerOrgDelete: boolean,
-): string | null {
-  if (!priv) return 'missing_privileged_control'
+): { readonly err: string | null; readonly usedPeerControl: boolean } {
+  const bad = (err: string) => ({ err, usedPeerControl: false })
+  if (!priv) return bad('missing_privileged_control')
   const privTenant = normStr(priv.actorTenant), sameTenant = privTenant === tenant
   const peerOk = allowPeerOrgDelete && !sameTenant && isNamedTenant(privTenant) && !GLOBAL_TENANTS.has(privTenant)
-  if (isAnonExchange(priv) || (!sameTenant && !peerOk)) return 'invalid_privileged_control'
-  if (normStr(priv.actorPersona) === normStr(probe.actorPersona) || intraTenantRoleRank(priv.actorRole) < requiredRank) return 'invalid_privileged_control'
-  if (typeof priv.seq !== 'number' || typeof probe.seq !== 'number' || priv.seq >= probe.seq) return 'invalid_privileged_control'
-  if (before !== undefined && (typeof before.seq !== 'number' || priv.seq >= before.seq)) return 'privileged_control_not_before_readback'
-  const privF = graph.exchangesById.get(oracleFactId(priv))
-  if (!privF) return 'invalid_privileged_control'
-  if (sameTenant ? !sameConcreteTarget(privF, pf) : (privF.origin !== pf.origin || privF.operationKey !== pf.operationKey)) {
-    return 'invalid_privileged_control'
+  if (isAnonExchange(priv) || (!sameTenant && !peerOk)) return bad('invalid_privileged_control')
+  if (normStr(priv.actorPersona) === normStr(probe.actorPersona) || intraTenantRoleRank(priv.actorRole) < requiredRank) {
+    return bad('invalid_privileged_control')
   }
-  return isHttp2xx(privF.status) && privF.semanticOutcome === 'ok' && !privF.hasTypedDenialError ? null : 'invalid_privileged_control'
+  if (typeof priv.seq !== 'number' || typeof probe.seq !== 'number' || priv.seq >= probe.seq) return bad('invalid_privileged_control')
+  if (before !== undefined && (typeof before.seq !== 'number' || priv.seq >= before.seq)) return bad('privileged_control_not_before_readback')
+  const privF = graph.exchangesById.get(oracleFactId(priv))
+  if (!privF) return bad('invalid_privileged_control')
+  if (sameTenant ? !sameConcreteTarget(privF, pf) : (privF.origin !== pf.origin || privF.operationKey !== pf.operationKey)) {
+    return bad('invalid_privileged_control')
+  }
+  return isHttp2xx(privF.status) && privF.semanticOutcome === 'ok' && !privF.hasTypedDenialError
+    ? { err: null, usedPeerControl: !sameTenant } : bad('invalid_privileged_control')
 }
 
 /** Evaluate an intra-tenant RBAC / BFLA proof (`org-a:member` performing an `org-a:owner`-only op). */
@@ -192,8 +196,9 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   const isOrgDelete = (premiseKind === 'role_defining_mutation' || premiseKind === 'whitebox_guard')
     && input.premise!.hostVerified === true && input.premise!.effectKind === 'org_delete' && !probeFact.isReadOperation
   const windowBefore = input.capabilityUnlockBeforeExchange ?? input.beforeReadExchange
-  const privErr = verifyPrivilegedControl(graph, input.privilegedControlExchange, probe, windowBefore, probeFact, tenant, prem.requiredRank, isOrgDelete)
-  if (privErr) return fail(privErr, 'privileged control invalid', evBase)
+  const privRes = verifyPrivilegedControl(graph, input.privilegedControlExchange, probe, windowBefore, probeFact, tenant, prem.requiredRank, isOrgDelete)
+  if (privRes.err) return fail(privRes.err, 'privileged control invalid', evBase)
+  const usedPeerControl = privRes.usedPeerControl
   if (probeFact.semanticOutcome !== 'ok' || probeFact.hasTypedDenialError) return fail('probe_not_ok', `probe "${probeFact.semanticOutcome}"`, evBase)
 
   const allAnon = [...(input.anonExchanges ?? []), ...(input.controlExchanges ?? []).filter(isAnonExchange), ...input.transcript.filter(isAnonExchange)]
@@ -203,7 +208,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   const anonControlSeqOk = (cand: IntraTenantRbacExchange): boolean => {
     if (typeof cand.seq !== 'number' || typeof probe.seq !== 'number') return false
     if (!deleteEffectProbe) return probe.seq < cand.seq
-    const beforeSeq = input.beforeReadExchange?.seq
+    const beforeSeq = windowBefore?.seq
     return typeof beforeSeq === 'number' && beforeSeq < cand.seq && cand.seq < probe.seq
   }
   const pubVeto = hasPublicAccessVeto(graph, { probeExchangeId: probeKey })
@@ -260,6 +265,9 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
       return mid ? fail('intervening_role_mutation', `intervening ${mid}`, evRb) : null
     }
     if (hasExplicitUnlock) {
+      if (usedPeerControl) {
+        return fail('peer_privileged_control_requires_delete_effect', 'peer-tenant privileged control requires deletion proof', evRb)
+      }
       if (!input.capabilityUnlockBeforeExchange || !input.capabilityUnlockAfterExchange) {
         return fail('missing_capability_unlock_pair', 'unlock pair required', evRb)
       }
@@ -274,12 +282,23 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
       if (!seqOrdered(before, probe) || !seqOrdered(probe, after)) return fail('readback_sequence_invalid', 'before < probe < after required', evRb)
       const bKey = oracleFactId(before), aKey = oracleFactId(after), bFact = graph.exchangesById.get(bKey)!, aFact = graph.exchangesById.get(aKey)!
       if (allowEnumOrUnlock && (isHttpAuthDenied(bFact.status) || isAuthDenied(bFact)) && isHttp2xx(aFact.status)) {
+        if (usedPeerControl) {
+          return fail('peer_privileged_control_requires_delete_effect', 'peer-tenant privileged control requires deletion proof', evRb)
+        }
         const err = checkUnlock(before, after); if (err) return err
       } else {
         const delEffect = deleteEffectProbe && bFact.semanticOutcome === 'ok' && !bFact.hasTypedDenialError
           && sameConcreteTarget(bFact, aFact)
           && (isNotFoundOutcome(aFact) || aFact.semanticOutcome === 'not_found' || isGraphqlNullDelete(before, bFact, after, aFact))
         const roleField = (input.readbackField ?? 'role').trim()
+        const isRoleFieldReq = Boolean(input.readbackField && ROLE_FIELD_RE.test(input.readbackField))
+        if (!delEffect && deleteEffectProbe && !input.readbackMarker?.trim() && !(usedPeerControl && isRoleFieldReq)
+          && bFact.transport === 'graphql' && aFact.transport === 'graphql') {
+          return fail('graphql_null_delete_unproven', 'GraphQL substantive-to-null deletion unproven', evRb)
+        }
+        if (usedPeerControl && !delEffect) {
+          return fail('peer_privileged_control_requires_delete_effect', 'peer-tenant privileged control requires deletion proof', evRb)
+        }
         const isEnumRole = !delEffect && input.readbackMarker === undefined && allowEnumOrUnlock && ROLE_FIELD_RE.test(roleField)
           && ((premiseKind === 'role_defining_mutation' && input.premise!.effectKind === 'role_change') || (premiseKind === 'whitebox_guard'
             && (input.readbackField !== undefined || findFieldValue(bFact.responseJson, roleField) !== undefined
