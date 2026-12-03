@@ -480,7 +480,35 @@ export function wrapConfirmedSubmitVerifyScript<
   return Object.assign(wrapped, extra) as ((args: TArgs) => Promise<TRes>) & TExtra
 }
 
-/** Inject stable world-state prefix + changed live world-state and confirmed/remaining digest into one trailing ephemeral user message. */
+/** Count `METHOD <origin><pathTemplate>` keys in `mutation2xx` that are NOT already confirmed in `ledger`. */
+export function countUnconfirmedMutationKeys(ledger: ConfirmedEndpointLedger, mutation2xx: ReadonlySet<string>): number {
+  if (mutation2xx.size === 0 || ledger.size === 0) return mutation2xx.size
+  let unconfirmed = 0
+  for (const key of mutation2xx) {
+    const sp = key.indexOf(' ')
+    if (sp <= 0) { unconfirmed += 1; continue }
+    const method = key.slice(0, sp)
+    const rawUrl = key.slice(sp + 1)
+    try {
+      const u = new URL(rawUrl)
+      if (!ledger.match({ origin: u.origin, method, path: u.pathname, implicitInvariant: true })) unconfirmed += 1
+    } catch {
+      unconfirmed += 1
+    }
+  }
+  return unconfirmed
+}
+
+function upsertDigestBlock(content: string, digest: string): string {
+  if (digest.length === 0) return content
+  const idx = content.indexOf(DIGEST_HEADER)
+  if (idx < 0) return `${content}\n${digest}`
+  const lines = content.slice(idx).split('\n')
+  const blockEnd = lines.length >= 3 ? idx + lines[0]!.length + 1 + lines[1]!.length + 1 + lines[2]!.length : content.length
+  return `${content.slice(0, idx)}${digest}${content.slice(blockEnd)}`
+}
+
+/** Inject stable world-state prefix + changed live world-state and confirmed/remaining digest without disturbing trailing tool turns. */
 export function applyLiveWorldStateAndDigest<T extends { readonly role: string; readonly content: string }>(input: {
   readonly messages: readonly T[]
   readonly into: 'system' | 'user'
@@ -494,19 +522,21 @@ export function applyLiveWorldStateAndDigest<T extends { readonly role: string; 
     block.length === 0 || !list[idx] || list[idx].content.includes(marker)
       ? list
       : list.map((m, i) => (i === idx ? { ...m, content: `${m.content}\n${block}` } : m))
+  const applyDigestToLastUser = (list: readonly T[]): readonly T[] => {
+    if (confirmedDigest.length === 0) return list
+    const idx = list.findLastIndex(m => m.role === 'user')
+    if (idx < 0 || !list[idx]) return list
+    const updated = upsertDigestBlock(list[idx].content, confirmedDigest)
+    return updated === list[idx].content ? list : list.map((m, i) => (i === idx ? { ...m, content: updated } : m))
+  }
   if (into === 'user') {
     const lastUser = messages.findLastIndex(m => m.role === 'user')
-    const withWs = appendAt(messages, lastUser, liveWorldState, worldStateHeader)
-    return appendAt(withWs, withWs.findLastIndex(m => m.role === 'user'), confirmedDigest, DIGEST_HEADER)
+    return applyDigestToLastUser(appendAt(messages, lastUser, liveWorldState, worldStateHeader))
   }
   const sysIdx = messages.findIndex(m => m.role === 'system')
   const withInitial = appendAt(messages, sysIdx, initialWorldState, worldStateHeader)
-  const tailParts = [
-    liveWorldState.length > 0 && liveWorldState !== initialWorldState
-      ? `[host] Live world-state update (supersedes any earlier snapshot):\n${liveWorldState}`
-      : '',
-    confirmedDigest.length > 0 ? `[host] Live scan progress update:\n${confirmedDigest}` : '',
-  ].filter(Boolean)
-  if (tailParts.length === 0) return withInitial
-  return [...withInitial, { role: 'user', content: tailParts.join('\n\n') } as unknown as T]
+  const withLiveTail = liveWorldState.length > 0 && liveWorldState !== initialWorldState
+    ? [...withInitial, { role: 'user', content: `[host] Live world-state update (supersedes any earlier snapshot):\n${liveWorldState}` } as unknown as T]
+    : withInitial
+  return applyDigestToLastUser(withLiveTail)
 }

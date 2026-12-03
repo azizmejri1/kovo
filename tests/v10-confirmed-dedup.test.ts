@@ -301,11 +301,10 @@ test('3: runOption7V9Engine short-circuits duplicate verify_chain after matrix_s
   assert.equal(result.confirmedFindings.filter(f => f.terminal.path.includes('/memberships/')).length, 1, 'must confirm distinct PATCH /memberships/:id/role')
 
   // Turn 5 rolling update reflects BOTH confirmed endpoints and removes PATCH /memberships/:id/role from Remaining!
-  const turn5Tail = turnRequests[4]!.messages.at(-1)?.content ?? ''
-  assert.equal(turnRequests[4]!.messages.at(-1)?.role, 'user')
-  assert.ok(turn5Tail.includes('PATCH /membership') && turn5Tail.includes('PATCH /memberships/:id/role'), `turn 5 rolling digest should list both confirmed endpoints: ${turn5Tail}`)
-  const remIdx = turn5Tail.indexOf('Remaining unconfirmed leads/anomalies')
-  assert.ok(remIdx >= 0 && !turn5Tail.slice(remIdx).includes('/memberships/:id/role'), `confirmed endpoint must be removed from Remaining: ${turn5Tail}`)
+  const turn5LastUser = [...turnRequests[4]!.messages].reverse().find(m => m.role === 'user')?.content ?? ''
+  assert.ok(turn5LastUser.includes('PATCH /membership') && turn5LastUser.includes('PATCH /memberships/:id/role'), `turn 5 rolling digest should list both confirmed endpoints: ${turn5LastUser}`)
+  const remIdx = turn5LastUser.indexOf('Remaining unconfirmed leads/anomalies')
+  assert.ok(remIdx >= 0 && !turn5LastUser.slice(remIdx).includes('/memberships/:id/role'), `confirmed endpoint must be removed from Remaining: ${turn5LastUser}`)
 })
 
 test('4: submit_verify_script sqli allows subsequent bola verify_chain on same endpoint; repeat verify_chain dedups; runs are strictly isolated', async () => {

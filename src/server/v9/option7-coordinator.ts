@@ -10,7 +10,7 @@ import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extra
 import { isV10MatrixSweepEnabled, type MatrixSweepResult } from './matrix-sweep.ts'
 import { resolveMatrixSweepActors, runOption7MatrixSweepPipeline } from './matrix-sweep-confirm.ts'
 import { renderOriginRouteDirectory, type ExecutableLeadInput, type LeadMarketSnapshot } from './lead-market.ts'
-import { applyLiveWorldStateAndDigest, ConfirmedEndpointLedger, renderConfirmedStatusDigest, wrapConfirmedSubmitVerifyScript } from './confirmed-endpoint-ledger.ts'
+import { applyLiveWorldStateAndDigest, ConfirmedEndpointLedger, countUnconfirmedMutationKeys, renderConfirmedStatusDigest, wrapConfirmedSubmitVerifyScript } from './confirmed-endpoint-ledger.ts'
 import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import { executeLeadMarketSweep } from './specialist-auditors.ts'
 import { isV10LeadMarketEnabled, type SpendControllerTelemetry } from './spend-controller.ts'
@@ -415,6 +415,7 @@ class Option7Engine implements Option7ToolContext {
     let out: Record<string, unknown>
     try { const parsed: unknown = JSON.parse(summary); if (!parsed || typeof parsed !== 'object') return; out = parsed as Record<string, unknown> } catch { return }
     if (action.tool === 'verify_chain') {
+      if (out.alreadyConfirmed === true) { act.verifyCalls = Math.max(0, act.verifyCalls - 1); return }
       if (out.compiled === true && out.verified === false) pushBounded(act.verifyRejects, String(out.reason ?? 'rejected').slice(0, 160), 4)
       return
     }
@@ -434,7 +435,7 @@ class Option7Engine implements Option7ToolContext {
   }
 
   private signalScore(act: AssetActivity): number {
-    return act.verifyRejects.length * 3 + act.raceAnomalies * 3 + act.mutation2xx.size * 2 + act.minted.size * 2 + Math.max(0, act.origins.size - 1) * 2 + (act.verifyCalls > 0 ? 1 : 0)
+    return act.verifyRejects.length * 3 + act.raceAnomalies * 3 + countUnconfirmedMutationKeys(this.confirmedEndpoints, act.mutation2xx) * 2 + act.minted.size * 2 + Math.max(0, act.origins.size - 1) * 2 + (act.verifyCalls > 0 ? 1 : 0)
   }
 
   async runBranchLoop(branchId: string, asset: CrownJewelAsset, maxTurns: number): Promise<void> {
