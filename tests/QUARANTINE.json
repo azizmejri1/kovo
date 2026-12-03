@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 123,
-  "maxKernelVerdictQuarantinedCases": 10,
+  "maxQuarantinedCases": 118,
+  "maxKernelVerdictQuarantinedCases": 8,
   "entries": [
     {
       "file": "tests/arch-a1-engine.test.ts",
@@ -664,37 +664,10 @@
     },
     {
       "file": "tests/v8-q25-oracle-soundness.test.ts",
-      "testName": "agent-prompts surfaces compact (<= 12 lines) Multi-Hop Cryptographic & Async Pivot Pattern within budgets and with zero contamination",
-      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:444:1",
-      "ownerStream": "triage-kernel-v8-q25-oracle-soundness",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
-      "triageClass": "environment_or_harness"
-    },
-    {
-      "file": "tests/v8-q25-oracle-soundness.test.ts",
       "testName": "cryptographic_scope_replay rejects missing denied control, missing endpoint, wrong-route control, stub, and own-tenant-only even with derived_crypto_binding",
-      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:105:1",
+      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:304:1",
       "ownerStream": "triage-kernel-v8-q25-oracle-soundness",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
-      "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/v8-q25-oracle-soundness.test.ts",
-      "testName": "dispatchDefaultV8Oracle fails closed on missing evidence for all V8_ORACLE_FAMILIES and records terminalOracleFamily when confirmed",
-      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:282:1",
-      "ownerStream": "triage-kernel-v8-q25-oracle-soundness",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v8-q25-oracle-soundness.test.ts",
-      "testName": "isJobOrHandleStub rejects signed-URL / presigned-download / export-job / token-handle envelopes and accepts real business payloads",
-      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:397:1",
-      "ownerStream": "triage-kernel-v8-q25-oracle-soundness",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src gap (t2-p1 triage): hydrateCryptoScope (src/server/v8-oracle-hydrate.ts) never derives persistedImpact from signed postChainReadbackExchangeIds, so the persisted-mutation TP (i) cannot confirm; all other invariants run un-quarantined under a separate test name",
       "expires": "2026-12-09",
       "triageClass": "reason_only"
     },
@@ -948,28 +921,10 @@
     },
     {
       "file": "tests/v8-seam3-receipt-fuzz.test.ts",
-      "testName": "Baselines: all 4 causal edge kinds, all 6 V8_ORACLE_FAMILIES, and single-hop ProofReceipts PASS cleanly",
-      "assertionLocation": "tests/v8-seam3-receipt-fuzz.test.ts:1030:1",
-      "ownerStream": "triage-kernel-v8-seam3-receipt-fuzz",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v8-seam3-receipt-fuzz.test.ts",
       "testName": "M12–M14: Tampered host signatures, TranscriptStore tamper, and Mode-B (one_shot_transcript) abuse fail closed",
-      "assertionLocation": "tests/v8-seam3-receipt-fuzz.test.ts:1475:1",
+      "assertionLocation": "tests/v8-seam3-receipt-fuzz.test.ts:1728:1",
       "ownerStream": "triage-kernel-v8-seam3-receipt-fuzz",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-07",
-      "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/v8-seam3-receipt-fuzz.test.ts",
-      "testName": "M18 + Live RPC: Dirty post-mutation ablation rejected & zero raw secret leakage in RPC/redaction outputs",
-      "assertionLocation": "tests/v8-seam3-receipt-fuzz.test.ts:1854:1",
-      "ownerStream": "triage-kernel-v8-seam3-receipt-fuzz",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "REAL FP in src (t2-p1 triage): isJobOrHandleStub (src/server/v8-oracle-families.ts) misses a GET 200 job envelope, so verifyReplayMode (src/server/composite-receipt.ts hasRead) confirms a Mode-B receipt with a stub readback; all other invariants run un-quarantined under a separate test name",
       "expires": "2026-12-07",
       "triageClass": "reason_only"
     },
