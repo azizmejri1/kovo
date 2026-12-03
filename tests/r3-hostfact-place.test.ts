@@ -35,10 +35,13 @@ import {
   assertCleanKernelRequestPlane,
   deriveAmbientAuthFromHeaders,
   deriveCredentialPlacement,
+  deriveRecordAuthMeta,
   extractSameSiteFromHeaders,
   hasVaultScrubbedRequestPlane,
   hasVaultScrubbedToken,
+  parseSetCookieSameSiteMap,
 } from '../src/server/host-fact-log.ts'
+import { sha256Hex, verifyHostRecordSignature } from '../src/server/kernel/invariants/crypto-forgery.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
@@ -865,4 +868,149 @@ test('H-14: VerifyRpcServer -> HostFactLog preserves session-jar identity and pr
     ],
   })
   assert.equal(genuineVerdict.confirmed, true, 'genuine caller_self_minted forged JWT auth_bypass must confirm')
+})
+
+// ============================================================================
+// 6. Cut C5j: Object.hasOwn prototype guards, duplicate/non-string headers, crypto-forgery parity
+// ============================================================================
+
+test('Cut C5j: Object.hasOwn guards prototype keys, duplicate/non-string headers fail closed, and host signing matches crypto-forgery', () => {
+  // 1) Prototype keys never leak through parseSetCookieSameSiteMap / extractSameSiteFromHeaders / resolveSameSite
+  const protoSetCookie = '__proto__=bad; SameSite=None, constructor=bad; SameSite=None, sid=ok; SameSite=Strict'
+  const parsedMap = parseSetCookieSameSiteMap({ 'set-cookie': protoSetCookie })
+  assert.equal(Object.hasOwn(parsedMap, '__proto__'), false)
+  assert.equal(Object.hasOwn(parsedMap, 'constructor'), false)
+  assert.equal(parsedMap.sid, 'Strict')
+  assert.equal(extractSameSiteFromHeaders({ 'set-cookie': 'sid=ok; SameSite=None' }, 'constructor'), null)
+  assert.equal(extractSameSiteFromHeaders({ 'set-cookie': 'sid=ok; SameSite=None' }, 'toString'), null)
+
+  const protoLog = new HostFactLog()
+  protoLog.recordExchange({
+    seq: 1,
+    exchangeId: 'proto-cookie',
+    method: 'POST',
+    origin: ORIGIN,
+    pathAndQuery: '/api/profile',
+    status: 200,
+    actor: 'alice',
+    requestHeaders: { cookie: 'constructor=1' },
+    responseHeaders: { 'set-cookie': protoSetCookie },
+    rawResponseBody: '{"ok":true}',
+  })
+  assert.equal(protoLog.resolveSameSite('proto-cookie'), 'Lax')
+
+  // 2) Duplicate case-variant headers & non-string header values fail closed
+  const dupAuthHeaders = { Authorization: 'Basic abc', authorization: 'Bearer tok_123', cookie: 'sid=1' }
+  const dupAuthPlacement = deriveCredentialPlacement(dupAuthHeaders)
+  assert.equal(dupAuthPlacement.mixed, true)
+  assert.equal(dupAuthPlacement.personaAuthKind, 'bearer')
+  assert.equal(deriveAmbientAuthFromHeaders(dupAuthHeaders, undefined, dupAuthPlacement), 'bearer')
+
+  const dupCookieHeaders = { cookie: 'sid=1', Cookie: 'cap_ck=[injected]' }
+  const dupCookiePlacement = deriveCredentialPlacement(dupCookieHeaders)
+  assert.equal(dupCookiePlacement.capabilityAuthInjected, true)
+  assert.equal(dupCookiePlacement.authenticatingCookieName ?? null, null)
+
+  const nonStringHeaders = {
+    authorization: 12345 as unknown as string,
+    'x-custom': ['safe', '[redacted]'] as unknown as string,
+  }
+  assert.equal(hasVaultScrubbedRequestPlane({ requestHeaders: nonStringHeaders }), true)
+  const nonStringPlacement = deriveCredentialPlacement({ authorization: 12345 as unknown as string })
+  assert.equal(nonStringPlacement.personaAuthKind, 'none')
+
+  // 3) HostFactLog signing and observedResponseDigests delegate cleanly to crypto-forgery
+  const signingKey = 'mk-c5j-test-signing-key-64b'
+  const signedLog = new HostFactLog({ signingKey, runId: 'run-mk-c5j' })
+  const rawBody = '{"email":"alice@acme.example"}'
+  const recorded = signedLog.recordExchange({
+    seq: 1,
+    exchangeId: 'c5j-signed-1',
+    method: 'GET',
+    origin: ORIGIN,
+    pathAndQuery: '/api/me',
+    status: 200,
+    actor: 'alice',
+    rawResponseBody: rawBody,
+  })
+  assert.ok(recorded.hostSignature)
+  const signedTranscript = signedLog.toHostSignedTranscript()
+  const entry = signedTranscript.entries![0]!
+  assert.equal(verifyHostRecordSignature(entry, signingKey), true)
+  assert.deepEqual(entry.observedResponseDigests, [sha256Hex(rawBody)])
+
+  // 4) B1: JSON.parse __proto__ payload on side-channel OOB event / async poll MUST NOT set prototype or leak inherited fields
+  const protoOobRaw = JSON.parse(
+    '{"__proto__":{"delivered":true,"correlationIds":["forged"]},"id":"oob-proto-1","receivedAtMs":1000}',
+  )
+  const storedOob = protoLog.recordOobEvent(protoOobRaw)
+  assert.equal(Object.getPrototypeOf(storedOob), Object.prototype)
+  assert.equal(Object.hasOwn(storedOob, '__proto__'), false)
+  assert.equal((storedOob as { delivered?: unknown }).delivered, undefined)
+  assert.equal(storedOob.correlationIds, undefined)
+
+  const protoPollRaw = JSON.parse(
+    '{"__proto__":{"converged":true,"correlationIds":["forged"]},"id":"poll-proto-1","exchangeId":"ex-1","timestampMs":1000}',
+  )
+  const storedPoll = protoLog.recordAsyncPoll(protoPollRaw)
+  assert.equal(Object.getPrototypeOf(storedPoll), Object.prototype)
+  assert.equal(Object.hasOwn(storedPoll, '__proto__'), false)
+  assert.equal((storedPoll as unknown as { converged?: unknown }).converged, undefined)
+  assert.equal(storedPoll.correlationIds, undefined)
+
+  // 5) B2: whitespace-only origin exchange with SameSite=None MUST NEVER override SameSite=Lax in resolveSameSite or deriveRecordAuthMeta
+  const wsLog = new HostFactLog()
+  wsLog.recordExchange({
+    seq: 1,
+    exchangeId: 'ws-none',
+    method: 'GET',
+    origin: '   ',
+    pathAndQuery: '/api/seed',
+    status: 200,
+    actor: 'alice_cookie',
+    requestHeaders: { cookie: 'sid=real_cookie_1' },
+    responseHeaders: { 'set-cookie': 'sid=real_cookie_1; Path=/; SameSite=None; Secure' },
+    rawResponseBody: '{"ok":true}',
+  })
+  wsLog.recordExchange({
+    seq: 2,
+    exchangeId: 'real-probe',
+    method: 'POST',
+    origin: ORIGIN,
+    pathAndQuery: '/api/profile',
+    status: 200,
+    actor: 'alice_cookie',
+    requestHeaders: { cookie: 'sid=real_cookie_1', origin: 'https://evil.example', 'content-type': 'application/x-www-form-urlencoded' },
+    rawRequestBody: 'email=pwned@evil.example',
+    rawResponseBody: '{"email":"pwned@evil.example"}',
+  })
+  assert.equal(wsLog.resolveSameSite('real-probe'), 'Lax')
+
+  const wsStore = new TranscriptStore()
+  const wsSeedRec = wsStore.record({
+    op: 'http',
+    startedAt: 1000,
+    durationMs: 5,
+    request: {
+      origin: '   ', method: 'GET', pathAndQuery: '/api/seed', headers: { cookie: 'sid=real_cookie_1' },
+      bodyBytes: 0, bodySha256: 'a', personaHandle: 'alice_cookie', nonce: 'n1',
+    },
+    response: {
+      status: 200, headers: { 'set-cookie': 'sid=real_cookie_1; Path=/; SameSite=None; Secure' },
+      bodyBytes: 11, bodySha256: 'b', mediaType: 'application/json',
+    },
+    body: '{"ok":true}',
+  })
+  const wsProbeRec = wsStore.record({
+    op: 'http',
+    startedAt: 1010,
+    durationMs: 5,
+    request: {
+      origin: ORIGIN, method: 'POST', pathAndQuery: '/api/profile', headers: { cookie: 'sid=real_cookie_1' },
+      bodyBytes: 0, bodySha256: 'a', personaHandle: 'alice_cookie', nonce: 'n1',
+    },
+    response: { status: 200, headers: {}, bodyBytes: 11, bodySha256: 'b', mediaType: 'application/json' },
+    body: '{"ok":true}',
+  })
+  assert.equal(deriveRecordAuthMeta(wsProbeRec, [wsSeedRec, wsProbeRec]).sameSite, null)
 })

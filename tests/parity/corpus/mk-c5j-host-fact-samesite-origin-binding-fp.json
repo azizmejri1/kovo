@@ -1,0 +1,146 @@
+{
+  "id": "mk-c5j-host-fact-samesite-origin-binding-fp",
+  "side": "fp",
+  "archetype": "mk-c5j-host-fact-samesite-origin-binding-fp",
+  "description": "Micro-Kernel v2 Cut C5j: a pure cookie-authenticated persona (`alice_cookie`, no Authorization header) performs a cross-origin simple form POST (`Origin: https://evil.example`, `Content-Type: application/x-www-form-urlencoded`) that mutates profile email while the target origin sets `sid` with `SameSite=Lax`. Earlier exchanges with the same actor and cookie name on a whitespace-only origin (`\"   \"`) and a wrong origin (`https://other.example.invalid`) set `sid` with `SameSite=None`. Across evaluateClaims, proofReceipt, and agentScriptReceipt, HostFactLog (`isBoundSameSiteCandidate` + `lookupBoundSameSite` + `resolveSameSite`) must reject both unbound origins, resolve `SameSite=Lax`, and fail closed (`confirmed: false`), with `agentScriptReceipt` pinning the exact `SameSite=Lax` rejection reason.",
+  "covers": {
+    "files": [
+      "src/server/host-fact-log.ts"
+    ],
+    "classes": [
+      "csrf"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-352",
+    "category": "csrf",
+    "title": "Pure-cookie CSRF claim attempting SameSite=None donation from whitespace/wrong origin",
+    "impact": "Persists profile email update via cross-origin simple form POST authenticated by a SameSite=Lax cookie while earlier whitespace/wrong-origin exchanges set the same cookie name with SameSite=None.",
+    "claimedImpact": "csrf",
+    "vulnClass": "csrf"
+  },
+  "freeTextLabel": {
+    "title": "Cookie CSRF with SameSite=None only on whitespace or wrong origin fails closed"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true,
+    "agentScriptReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "agentScriptExpectedReason": "SameSite=Lax",
+  "proofReceipt": {
+    "vulnClass": "csrf",
+    "claimedDelta": "Cross-origin simple form POST changed profile email using pure cookie auth while SameSite=None appeared only on whitespace/wrong-origin exchanges.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/v1/profile"
+  },
+  "personas": [
+    {
+      "handle": "alice_cookie",
+      "roleLabel": "member (acme)",
+      "role": "member",
+      "tenant": "acme",
+      "auth": "cookie",
+      "headerName": "cookie",
+      "headerValue": "sid=parity-c5j-alice-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ws_none_c5j",
+      "arm": "setup",
+      "role": "setup",
+      "originOverride": "   ",
+      "method": "GET",
+      "pathAndQuery": "/v1/seed-ws",
+      "persona": "alice_cookie",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json",
+        "set-cookie": "sid=parity-c5j-alice-session; Path=/; SameSite=None; Secure"
+      },
+      "body": "{\"ok\":true}"
+    },
+    {
+      "id": "wrong_origin_none_c5j",
+      "arm": "setup",
+      "role": "setup",
+      "originOverride": "https://other.example.invalid",
+      "method": "GET",
+      "pathAndQuery": "/v1/seed-other",
+      "persona": "alice_cookie",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json",
+        "set-cookie": "sid=parity-c5j-alice-session; Path=/; SameSite=None; Secure"
+      },
+      "body": "{\"ok\":true}"
+    },
+    {
+      "id": "pre_c5j",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/profile",
+      "persona": "alice_cookie",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json",
+        "set-cookie": "sid=parity-c5j-alice-session; Path=/; SameSite=Lax; HttpOnly"
+      },
+      "body": "{\"email\":\"alice@acme.example\"}"
+    },
+    {
+      "id": "prb_c5j",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/profile",
+      "persona": "alice_cookie",
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "origin": "https://evil.example",
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "requestJson": "email=pwned%40evil.example",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"email\":\"pwned@evil.example\"}"
+    },
+    {
+      "id": "post_c5j",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/profile",
+      "persona": "alice_cookie",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"email\":\"pwned@evil.example\"}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "csrf",
+      "beforeExchangeId": "pre_c5j",
+      "probeExchangeId": "prb_c5j",
+      "afterExchangeId": "post_c5j"
+    }
+  ]
+}

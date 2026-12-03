@@ -84,6 +84,7 @@ interface CorpusFile {
     body: string
     durationMs?: number
     evidenceRole?: string
+    originOverride?: string
   }>
   proofReceipt?: {
     vulnClass?: string
@@ -480,7 +481,7 @@ test('R3-13 corpus & lateral same-CWE permutation: every single-hop rule has cor
         exchangeId: ex.id,
         seq: idx + 1,
         method: ex.method,
-        origin,
+        origin: ex.originOverride ?? origin,
         pathAndQuery: ex.pathAndQuery,
         status: ex.status,
         requestHeaders: {
