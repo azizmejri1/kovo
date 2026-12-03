@@ -193,7 +193,7 @@ export function selectStatefulPrerequisites(params: {
     const valueLinked = responseFeedsTarget(prior, target)
     if (!baseActorCompat && !(isMut && (entMatch || valueLinked) && isOwnerProvenancePrior(prior.personaId, target.personaId, terminalPersonaId))) return false
     if (valueLinked) valueLinkedIds.add(prior.exchangeId)
-    if (!sameOrig && !(isMut && (entMatch || collMatch || valueLinked)) && !(isRead && valueLinked)) return false
+    if (!sameOrig && !(isMut && (entMatch || (collMatch && targetIds.size > 0) || valueLinked)) && !(isRead && valueLinked)) return false
     if (walkedParent) {
       if (isMut) return entMatch || valueLinked || (targetIds.size === 0 && sameFam)
       return isRead && valueLinked && !isParentCollectionRead(prior, target)

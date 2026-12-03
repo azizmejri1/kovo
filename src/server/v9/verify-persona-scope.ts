@@ -118,6 +118,9 @@ export function scopeV9TraceInputs(p: {
 }
 
 /** Audit #8 D1: host exchange ids of the draft's `ownerSetup` hops (draft hop ids may differ from host ids; matched by request shape + owner persona). */
+/** 2-persona victim-setup draft: a distinct named owner's 2xx create precedes the attacker's terminal (single authoritative `ownerSetupExchangeIds` classifier). */
+export const isVictimSetupDraft = (draft: Pick<CompiledReplayDraft, 'hops'>): boolean => ownerSetupExchangeIds(draft.hops).length > 0
+
 export function hostOwnerSetupExchangeIds(draft: Pick<CompiledReplayDraft, 'hops'>, matchedIds: readonly string[], exchanges: readonly RecordedRequestExchange[]): string[] {
   const ownerHops = new Set(ownerSetupExchangeIds(draft.hops)), hops = draft.hops.filter(h => ownerHops.has(h.exchangeId))
   if (hops.length === 0) return []

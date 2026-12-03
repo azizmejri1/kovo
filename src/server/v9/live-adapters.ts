@@ -33,7 +33,7 @@ import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { serializeVerifierByOrigin } from './verify-origin-queue.ts'
-import { hostOwnerSetupExchangeIds, isNamedPersona, ownerSetupVulnClass, scopeV9ScriptPersonas, scopeV9TraceInputs, v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant, type V9PersonaOriginScopes } from './verify-persona-scope.ts'
+import { hostOwnerSetupExchangeIds, isNamedPersona, isVictimSetupDraft, ownerSetupVulnClass, scopeV9ScriptPersonas, scopeV9TraceInputs, v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant, type V9PersonaOriginScopes } from './verify-persona-scope.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker, type HostTimeoutBreakerOptions } from './host-timeout-breaker.ts'
 import {
   assertV9BrokerAdmissible, buildV9Grant, createV9CoverageLedger, createV9RoundTracker, markV9InvestigationPhase, persistV9ThreatModel, recordV9OriginCoverage,
@@ -596,7 +596,7 @@ function createV9KernelVerifier(
     const actorMeta = personaMetadata.find(p => p.handle === actorHandle)
     const isMultiTenant = actorMeta ? classifyPersonaMetadata(actorMeta).multiTenant : false
     let vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant, personaMetadata)
-    const matched = matchHostExchangeIds(draft, recordedExchanges, vulnClass)
+    const matched = matchHostExchangeIds(draft, recordedExchanges, vulnClass, { victimSetup: isVictimSetupDraft(draft) })
     if (vulnClass === 'temporal_revocation' && !matched.revocationExchangeId) {
       vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
     }

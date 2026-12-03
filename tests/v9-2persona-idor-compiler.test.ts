@@ -17,6 +17,7 @@ import type { SecurityInvariant } from '../src/server/v9/asset-triage.ts'
 import type { CompiledReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
 import { isOwnerSetupHop, ownerSetupExchangeIds } from '../src/server/v9/causal-autocompiler-emit.ts'
 import { vulnClassForInvariant } from '../src/server/v9/live-adapters.ts'
+import { matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
 import { scopeV9TraceInputs, V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST, V9_PERSONA_STRIPPED_ORIGIN_SCOPE } from '../src/server/v9/verify-persona-scope.ts'
 
 const ORIGIN = 'https://app.example.test'
@@ -153,5 +154,71 @@ describe('Audit #8 D12: persona origin-scope stripping is never silent', () => {
     const r = scopeV9TraceInputs({ draft, matched: { exchangeIds: ['e_hub', 'e_read'] }, compileExchanges: exchanges, allowedPersonas: ['user-a', 'user-b'], scopes, ownerSetupExchangeIds: ['e_hub'] })
     assert.ok('reason' in r)
     if ('reason' in r) assert.ok(r.reason.startsWith(V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST) && r.reason.includes('ownerSetup'))
+  })
+})
+
+describe('Stream 7: normalized sibling anon control, write readback, and origin scoping', () => {
+  test('owner-setup chain preserves an observed anon 401/403 control on a normalized sibling path (GET & PATCH) and rejects mismatched method/route', () => {
+    for (const [method, termPath, ctrlPath, ctrlStatus] of [
+      ['GET', '/api/docs/doc_42', '/api/docs/probe-0', 401],
+      ['PATCH', '/api/docs/doc_42', '/api/docs/probe-0', 403],
+    ] as const) {
+      const exchanges: RecordedRequestExchange[] = [
+        ex({ exchangeId: 'e_ctrl', method, pathAndQuery: ctrlPath, status: ctrlStatus, responseJson: { error: 'denied' }, timestampMs: 1 }),
+        ex({ exchangeId: 'e_create', method: 'POST', pathAndQuery: '/api/docs', status: 201, persona: 'user-a', requestJson: { title: 'private' }, responseJson: { id: 'doc_42', title: 'private' }, timestampMs: 2 }),
+        ex({ exchangeId: 'e_term', method, pathAndQuery: termPath, status: 200, persona: 'user-b', ...(method === 'PATCH' ? { requestJson: { title: 'edited' } } : {}), responseJson: { id: 'doc_42', title: 'edited' }, timestampMs: 3 }),
+      ]
+      const res = compileTraceToKovoVerifyScript({
+        submission: { title: 'doc idor', vulnClass: 'bola', exchangeIds: ['e_create', 'e_term'], terminalExchangeId: 'e_term', controlExchangeId: 'e_ctrl', attackerPersona: 'user-b', ownerSetupExchangeIds: ['e_create'] },
+        exchanges, allowedPersonas: ['user-a', 'user-b'], runOrigin: ORIGIN,
+      })
+      assert.equal(res.ok, true, res.uncompilableReasons.join('; '))
+      assert.equal(res.controlSynthesized, false, `${method} normalized sibling anon ${ctrlStatus} control must be preserved`)
+      const ctrl = lineOf(res.script!, 'const ctrl =')
+      assert.match(ctrl, new RegExp(`ctx\\.http_send\\("${ctrlPath.replace(/\//g, '\\/')}",.*method: "${method}".*arm: "control"`))
+      assert.doesNotMatch(ctrl, /as: "/, 'preserved anon sibling control must stay credential-less')
+    }
+
+    // Wrong method (GET control for PATCH terminal) is rejected and falls back to synthesized anonymous control.
+    const mismatch = compileTraceToKovoVerifyScript({
+      submission: { title: 'doc write idor', vulnClass: 'bola', exchangeIds: ['e_create', 'e_term'], terminalExchangeId: 'e_term', controlExchangeId: 'e_ctrl', attackerPersona: 'user-b', ownerSetupExchangeIds: ['e_create'] },
+      exchanges: [
+        ex({ exchangeId: 'e_ctrl', method: 'GET', pathAndQuery: '/api/docs/probe-0', status: 401, responseJson: { error: 'denied' }, timestampMs: 1 }),
+        ex({ exchangeId: 'e_create', method: 'POST', pathAndQuery: '/api/docs', status: 201, persona: 'user-a', requestJson: { title: 'private' }, responseJson: { id: 'doc_42', title: 'private' }, timestampMs: 2 }),
+        ex({ exchangeId: 'e_term', method: 'PATCH', pathAndQuery: '/api/docs/doc_42', status: 200, persona: 'user-b', requestJson: { title: 'edited' }, responseJson: { id: 'doc_42', title: 'edited' }, timestampMs: 3 }),
+      ],
+      allowedPersonas: ['user-a', 'user-b'], runOrigin: ORIGIN,
+    })
+    assert.equal(mismatch.ok, true)
+    assert.equal(mismatch.controlSynthesized, true)
+    assert.match(lineOf(mismatch.script!, 'const ctrl ='), /ctx\.http_send\(.*method: "PATCH".*arm: "control"/)
+    assert.doesNotMatch(lineOf(mismatch.script!, 'const ctrl ='), /as: "/)
+  })
+
+  test('matchHostExchangeIds scopes victim-setup hops to terminal origin and wires observed post-mutation readback', () => {
+    const OTHER = 'https://other.example.test'
+    const recorded = [
+      { exchangeId: 'h_other_create', origin: OTHER, method: 'POST', pathAndQuery: '/api/notes', persona: 'user-a', status: 201 },
+      { exchangeId: 'h_ctrl', origin: ORIGIN, method: 'PATCH', pathAndQuery: '/api/notes/probe-0', status: 401 },
+      { exchangeId: 'h_create', origin: ORIGIN, method: 'POST', pathAndQuery: '/api/notes', persona: 'user-a', status: 201 },
+      { exchangeId: 'h_patch', origin: ORIGIN, method: 'PATCH', pathAndQuery: '/api/notes/note_1', persona: 'user-b', status: 200 },
+      { exchangeId: 'h_rb', origin: ORIGIN, method: 'GET', pathAndQuery: '/api/notes/note_1', persona: 'user-a', status: 200 },
+    ]
+    const matched = matchHostExchangeIds({
+      terminal: {
+        origin: ORIGIN, method: 'PATCH', path: '/api/notes/note_1', status: 200,
+        readbacks: { postMutation: { source: 'observed', request: { origin: ORIGIN, method: 'GET', path: '/api/notes/note_1', personaId: 'user-a' } } },
+      },
+      control: { source: 'observed', observedStatus: 401, request: { origin: ORIGIN, method: 'PATCH', path: '/api/notes/probe-0' } },
+      hops: [
+        { hopId: 'hop_0', origin: OTHER, method: 'POST', path: '/api/notes', status: 201, personaId: 'user-a', derivations: [] },
+        { hopId: 'hop_1', origin: ORIGIN, method: 'POST', path: '/api/notes', status: 201, personaId: 'user-a', derivations: [] },
+        { hopId: 'hop_2', origin: ORIGIN, method: 'PATCH', path: '/api/notes/note_1', status: 200, personaId: 'user-b', derivations: [] },
+      ],
+      causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2' }],
+    }, recorded, 'bola', { victimSetup: true })
+    assert.deepEqual(matched.exchangeIds, ['h_create', 'h_patch'])
+    assert.equal(matched.controlExchangeId, 'h_ctrl')
+    assert.equal(matched.readbackExchangeId, 'h_rb')
   })
 })
