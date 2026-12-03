@@ -67,7 +67,8 @@ import {
   STRUCTURAL_VERIFY_REJECT_HINT,
 } from '../src/server/v9/probing-helpers.ts'
 import { renderAssetOwnerSystemPrompt, renderWritePersonaRetryHint } from '../src/server/v9/prompt-views.ts'
-import { negativeCacheVariantTag, ProxyGrid } from '../src/server/v9/proxy-grid.ts'
+import { ProxyGrid } from '../src/server/v9/proxy-grid.ts'
+import { negativeCacheHeaderDigest } from '../src/server/v9/negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { buildStaticRouteMatrix } from '../src/server/v9/static-route-matrix.ts'
 import type { StaticRouteMatrix } from '../src/server/v9/static-route-types.ts'
@@ -674,10 +675,10 @@ describe('XFF rate-limit promotion, negative-cache keys, and triage fairness', (
     observe(grid, route, 401, { requestHeaders: { 'X-Forwarded-For': '203.0.113.7' } })
     assert.equal(lookup(grid, route, { 'x-forwarded-for': ' 203.0.113.7 ' }), true, 'same normalized XFF value is the same proof')
     assert.equal(lookup(grid, route, { 'X-Forwarded-For': '198.51.100.9' }), false, 'a fresh XFF value is a new probe')
-    const tag = negativeCacheVariantTag({ 'X-Forwarded-For': '203.0.113.7', 'Stripe-Signature': 't=1,v1=00' })
-    assert.ok(tag.startsWith('|hv:x-forwarded-for=') && tag.includes(';stripe-signature='))
+    const tag = negativeCacheHeaderDigest({ 'X-Forwarded-For': '203.0.113.7', 'Stripe-Signature': 't=1,v1=00' })
+    assert.match(tag, /^[0-9a-f]{16}$/, 'bounded fixed-width digest')
     assert.ok(!tag.includes('203.0.113.7') && !tag.includes('v1=00'), 'header values never enter the key in clear')
-    assert.equal(negativeCacheVariantTag({ Accept: 'application/json' }), '')
+    assert.equal(negativeCacheHeaderDigest({ Accept: 'application/json' }), '')
   })
 
   test('ProxyGrid: webhook signature header variants never short-circuit on a prior unsigned / differently-signed denial', () => {

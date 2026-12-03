@@ -481,7 +481,7 @@ async function executeHttpSend(
     : derived.capabilityIds.length > 0 ? `${principalCred}+hmac:${derived.capabilityIds.join(',')}` : principalCred
   const credentialKey = `${baseCredKey}${callerProbeVariantCredentialTag(sub.headers)}`
   const cacheBypass = shouldBypassProbeCaches(ctx.grid, routeKey, origin, sub.headers, asset.codeAuditHypotheses)
-  const negation = cacheBypass.skipNegativeCache ? { hit: false as const } : ctx.grid.negativeCache.checkNegativeCache({ origin, method, pathTemplate, credentialKey, operationKey: op.operationKey }, ctx.grid.getStateEpoch())
+  const negation = cacheBypass.skipNegativeCache ? { hit: false as const } : ctx.grid.negativeCache.checkNegativeCache({ origin, method, pathTemplate, credentialKey, operationKey: op.operationKey, requestHeaders: sub.headers }, ctx.grid.getStateEpoch())
   if (negation.hit) {
     ctx.counts.negativeCacheHits += 1
     const authHint = buildCap401AuthHint(ctx, origin, op.operationKey, principalId.toLowerCase(), capabilityId, negation.cachedStatus)
@@ -532,7 +532,7 @@ async function executeHttpSend(
   const crossHop = recordCrossHopUnlocks({ ctx, asset, usedCapIds, routeKey, origin, method, pathTemplate, credentialKey, principalId, exchangeId, response, semanticOk })
   ctx.grid.recordObservation({
     routeKey, credentialKey, status: response.status, stateEpoch: ctx.grid.getStateEpoch(), exchangeId, observedAt: ctx.now(), ...(crossHop.diffFromControl !== undefined ? { diffFromControl: crossHop.diffFromControl } : {}),
-    operationKey: op.operationKey, semanticOutcome: semantic.outcome, ...(semantic.denialReason !== undefined ? { denialReason: semantic.denialReason } : {}),
+    operationKey: op.operationKey, semanticOutcome: semantic.outcome, ...(semantic.denialReason !== undefined ? { denialReason: semantic.denialReason } : {}), requestHeaders: sub.headers,
   })
   const minted = ctx.detectMintedCapabilities(response, origin, principalId, exchangeId)
   const { mintedTransports, capabilitiesMinted } = buildMintedCapabilitySummaries(minted, id => ctx.grid.getCapability(id), ctx.vault, ctx.capabilityNodes)
