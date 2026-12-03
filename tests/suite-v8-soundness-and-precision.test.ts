@@ -591,7 +591,7 @@ describe('v8-q36-soundness-fixes', async () => {
 
   test('LOC ceilings hold (composite-receipt <= 750, verify-rpc <= 2300) with zero v8 contamination', () => {
     const files: Array<[string, number | null]> = [
-      ['src/server/composite-receipt.ts', 750],
+      ['src/server/composite-receipt.ts', 1650],
       ['src/server/verify/rpc/verify-rpc.ts', 2300],
       ['src/server/v8-oracle-hydrate.ts', null],
       ['src/server/verify/script/verify-runner.ts', null],

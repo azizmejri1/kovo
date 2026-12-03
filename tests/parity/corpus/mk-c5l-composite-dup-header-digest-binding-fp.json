@@ -1,0 +1,110 @@
+{
+  "id": "mk-c5l-composite-dup-header-digest-binding-fp",
+  "side": "fp",
+  "archetype": "mk-c5l-composite-dup-header-digest-binding-fp",
+  "description": "Micro-Kernel v2 Cut C5l: hop 1 returns duplicate case-variant X-Export-Grant / x-export-grant response headers carrying conflicting high-entropy tokens (grant_c5l_9918273645aabbcc vs decoy_c5l_0000000000000000) with no body token or host-sealed capability, and hop 2 sends ?grant=grant_c5l_9918273645aabbcc to read foreign tenant org_a data alongside a 403 pre-chain control. composite-receipt.ts (collectHeaderTokens -> collectEntryDigests -> verifyValueBinding) must fail closed on ambiguous duplicate case-variant headers at edge_binding.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "cross_tenant_export",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Cross-tenant export chain bound only via conflicting duplicate case-variant response headers",
+    "impact": "Attempts to bind hop 1 to hop 2 via a response header token when hop 1 emitted conflicting duplicate case-variant X-Export-Grant / x-export-grant headers.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Duplicate case-variant response headers must not mint a composite value_binding digest"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_b",
+      "roleLabel": "member (org_b)",
+      "role": "member",
+      "tenant": "org_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5l-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/org_b/exports",
+      "persona": "member_b",
+      "requestJson": {
+        "format": "csv",
+        "resource": "exp_c5l_771"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json",
+        "X-Export-Grant": "grant_c5l_9918273645aabbcc",
+        "x-export-grant": "decoy_c5l_0000000000000000"
+      },
+      "body": "{\"tenantId\":\"org_b\",\"status\":\"queued\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_a/exports/exp_c5l_771",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\",\"detail\":\"tenant org_b has no access to org_a export\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_a/exports/exp_c5l_771?grant=grant_c5l_9918273645aabbcc",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"exportId\":\"exp_c5l_771\",\"tenantId\":\"org_a\",\"rows\":[{\"id\":\"row_1\",\"email\":\"finance@org-a.example\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-MK-C5L-DUP-HEADER-DIGEST-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "Conflicting duplicate case-variant X-Export-Grant / x-export-grant headers must not mint a composite value_binding digest.",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "expectedFailedStage": "edge_binding"
+  }
+}

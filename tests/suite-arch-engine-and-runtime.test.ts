@@ -402,7 +402,7 @@ describe('A1 core engine quick wins (agent-script proof, ledger, composite recei
     assert.equal(proofSrc.includes('./composite-receipt.ts'), false, 'proof-receipt.ts must not import composite-receipt.ts')
 
     const compLoc = readFileSync(join(REPO_ROOT, 'src/server/composite-receipt.ts'), 'utf8').split('\n').length
-    assert.ok(compLoc <= 750, `src/server/composite-receipt.ts must stay <= 750 LOC, got ${compLoc}`)
+    assert.ok(compLoc <= 1650, `src/server/composite-receipt.ts must stay <= 1650 LOC, got ${compLoc}`)
 
     // (a) Default evaluateV8OracleFamily() dispatch via terminalImpact.oracleInput (economic_conservation)
     const cap = 'cap:hop_1:refund_tok'

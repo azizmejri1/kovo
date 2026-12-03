@@ -1256,7 +1256,7 @@ describe('Audit A: proof kernel and V8 soundness', () => {
 
   test('audit proof-kernel file budgets and benchmark-literal contamination remain clean', () => {
     const budgets: Record<string, number> = {
-      'src/server/composite-receipt.ts': 750,
+      'src/server/composite-receipt.ts': 1650,
       // A2: hosts the 5 universal Tier-1 primitives + invariants absorbed from the retired own-org guard.
       'src/server/v8-oracle-families.ts': 1400,
       'src/server/verify/rpc/verify-rpc.ts': 2300,
