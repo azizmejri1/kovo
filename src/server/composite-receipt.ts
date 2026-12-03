@@ -33,7 +33,6 @@ export const hopReceiptSchema = z.object({
   entityId: nonEmpty(256).optional(), canaryToken: nonEmpty(256).optional(), proofReceipt: proofReceiptSchema.optional(),
 })
 export type HopReceipt = z.output<typeof hopReceiptSchema>
-
 export const valueBindingEdgeSchema = z.object({
   kind: z.literal('value_binding'), ...edgeEnds, capabilityHandle: capabilityHandleSchema.optional(), valueDigest: sha256HexSchema.optional(),
   sourceExchangeId: receiptIdSchema.optional(), targetExchangeId: receiptIdSchema.optional(),
@@ -53,7 +52,6 @@ export const asyncPivotBindingEdgeSchema = z.object({
 })
 export const causalEdgeBindingSchema = z.discriminatedUnion('kind', [valueBindingEdgeSchema, derivedCryptoBindingEdgeSchema, stateTransitionBindingEdgeSchema, asyncPivotBindingEdgeSchema])
 export type CausalEdgeBinding = z.output<typeof causalEdgeBindingSchema>
-
 export const terminalImpactSchema = z.object({
   terminalHopId: receiptIdSchema, claimedImpact: z.string().trim().max(1200).optional(), summary: z.string().trim().max(1200).optional(),
   terminalExchangeId: receiptIdSchema.optional(), proofReceipt: proofReceiptSchema.optional(),
@@ -61,14 +59,12 @@ export const terminalImpactSchema = z.object({
   preChainControlExchangeIds: idList(16), postChainReadbackExchangeIds: idList(16), modeAFailureExchangeId: receiptIdSchema.optional(),
 }).transform(ti => { const ci = ti.claimedImpact && ti.claimedImpact.length > 0 ? ti.claimedImpact : (ti.summary ?? ''); return { ...ti, claimedImpact: ci, ...(ti.summary === undefined && ci.length > 0 ? { summary: ci } : {}) } })
 export type TerminalImpact = z.output<typeof terminalImpactSchema>
-
 export const compositeProofReceiptSchema = z.object({
   chainId: receiptIdSchema, terminalVulnClass: nonEmpty(64), hops: z.array(hopReceiptSchema).min(1).max(8),
   causalEdges: z.array(causalEdgeBindingSchema).max(28).default([]), terminalImpact: terminalImpactSchema,
   replayMode: z.enum(INPUT_REPLAY_MODES).default('fresh_clean_replay').transform((m): ReplayMode => (m === 'clean_host_replay' ? 'fresh_clean_replay' : m)), benchmarkMode: z.boolean().optional(),
 })
 export type CompositeProofReceipt = z.output<typeof compositeProofReceiptSchema>
-
 // --- Host-Signed Transcript Types (Superset of ReceiptTranscript) -----------
 export interface HostCryptoAttestation { derivedFromCapabilityId: string; derivedCapabilityId?: string; alg: string; artifactDigest: string; timestampMs: number }
 export interface HostTranscriptEntry extends ReceiptTranscriptEntry {
@@ -175,11 +171,9 @@ function collectEntryDigests(entry: HostTranscriptEntry, side: 'response' | 'req
   return digests
 }
 const serializeBodyText = (e: HostTranscriptEntry): string => { try { return typeof e.step.body === 'string' && e.step.body.length > 0 ? e.step.body : e.step.json !== undefined ? JSON.stringify(e.step.json) : '' } catch { return '' } }
-
 // --- DAG Topology & Transcript Integrity ------------------------------------
 interface DagTopology { hopsById: Map<string, HopReceipt>; topoOrder: string[]; roots: string[]; incomingByHop: Map<string, Array<{ edgeIndex: number; edge: CausalEdgeBinding }>> }
 interface IndexedTranscript { entriesById: Map<string, HostTranscriptEntry>; oobById: Map<string, HostOobEvent>; tracesById: Map<string, HostBrowserTrace>; pollsById: Map<string, HostAsyncPollRecord>; allPolls: readonly HostAsyncPollRecord[] }
-
 function validateDagTopology(receipt: CompositeProofReceipt): { ok: true; dag: DagTopology } | { ok: false; reason: string } {
   const hopsById = new Map<string, HopReceipt>()
   for (const hop of receipt.hops) { if (hopsById.has(hop.hopId)) return { ok: false, reason: `Duplicate hopId "${hop.hopId}".` }; hopsById.set(hop.hopId, hop) }
@@ -210,7 +204,6 @@ function validateDagTopology(receipt: CompositeProofReceipt): { ok: true; dag: D
   }
   return { ok: true, dag: { hopsById, topoOrder, roots, incomingByHop } }
 }
-
 function indexAndVerifyCitations(receipt: CompositeProofReceipt, transcript: HostSignedTranscript, signingKey?: string): { ok: true; idx: IndexedTranscript } | { ok: false; reason: string } {
   const entriesById = new Map((transcript.entries ?? []).map(e => [e.exchangeId, e])), oobById = new Map((transcript.oobEvents ?? []).map(o => [o.id, o])), tracesById = new Map((transcript.browserTraces ?? []).map(t => [t.id, t]))
   const allPolls = transcript.asyncPollRecords ?? [], pollsById = new Map(allPolls.map(p => [p.id, p]))
@@ -233,7 +226,6 @@ function indexAndVerifyCitations(receipt: CompositeProofReceipt, transcript: Hos
     ?? (ti.modeAFailureExchangeId ? checkAll([ti.modeAFailureExchangeId], entriesById, 'Mode-A failure') : null) ?? checkProof(ti.proofReceipt, 'terminal proofReceipt')
   return tErr ? { ok: false, reason: tErr } : { ok: true, idx: { entriesById, oobById, tracesById, pollsById, allPolls } }
 }
-
 export function deriveSignedTerminalOrigin(receipt: CompositeProofReceipt, entries: readonly Pick<HostTranscriptEntry, 'exchangeId' | 'origin' | 'step'>[] | ReadonlyMap<string, Pick<HostTranscriptEntry, 'exchangeId' | 'origin' | 'step'>>): string | null {
   return resolveCompositeTerminalExchange(receipt, entries)?.origin?.trim() || null
 }
@@ -272,7 +264,6 @@ function recordHopCapabilities(hop: HopReceipt, idx: IndexedTranscript, target: 
     for (const a of e.cryptoAttestations ?? []) if (a.derivedCapabilityId) target.add(a.derivedCapabilityId)
   }
 }
-
 // --- Four Causal Edge Verifiers ---------------------------------------------
 interface HopOutputEvent { sourceId: string; timestampMs: number; capabilities: Set<string>; digests: Set<string> }
 type EdgeBase = { edgeIndex: number; kind: CausalEdgeKind; fromHopId: string; toHopId: string; fromEx?: readonly string[]; toEx?: readonly string[] }
@@ -284,7 +275,6 @@ const EDGE_FIX_HINTS: Record<CausalEdgeKind, string> = {
 }
 const edgeFail = ({ fromEx = [], toEx = [], ...pub }: EdgeBase, reason: string): VerifiedEdgeResult => ({ ...pub, verified: false, reason: `Edge #${pub.edgeIndex} (${pub.kind} ${pub.fromHopId}->${pub.toHopId}, from=[${fromEx.join(',') || 'none'}] to=[${toEx.join(',') || 'none'}]): ${reason} Fix: ${EDGE_FIX_HINTS[pub.kind]}` })
 const edgeOk = ({ fromEx: _f, toEx: _t, ...pub }: EdgeBase, reason: string, evidence?: Record<string, unknown>): VerifiedEdgeResult => ({ ...pub, verified: true, reason, ...(evidence ? { evidence } : {}) })
-
 function collectHopOutputs(hop: HopReceipt, idx: IndexedTranscript, allowedEchoDigests?: ReadonlySet<string>): HopOutputEvent[] {
   const out: HopOutputEvent[] = []
   for (const id of hop.exchangeIds) {
@@ -338,17 +328,14 @@ function verifyValueBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { k
   }
   return edgeOk(base, 'Host-signed value_binding verified with monotonic timestamps.', ev)
 }
-
 function verifyDerivedCryptoBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'derived_crypto_binding' }>, fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript): VerifiedEdgeResult {
   const w = verifyDerivedCryptoBindingWitness(edge, fromHop.hopId, toHop.hopId, collectHopOutputs(fromHop, idx).filter(o => o.capabilities.has(edge.sourceCapabilityId)), toHop.exchangeIds.map(id => idx.entriesById.get(id)!))
   return w.ok ? edgeOk(base, w.reason, w.evidence) : edgeFail(base, w.reason)
 }
-
 function verifyStateTransitionBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'state_transition_binding' }>, fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript, dagDerivedCaps: ReadonlySet<string>, capIdx: CapOriginIndex, termHopId: string, alias: CanonicalAliasResolver): VerifiedEdgeResult {
   const w = verifyStateTransitionWitness({ edge, fromHop, toHop, termHopId, entriesById: idx.entriesById, dagDerivedCaps, actorOf, probeTenantOf: e => probeTenantOf(e, capIdx), resolveCapActor: c => capIdx.actorOf(c), isLoginCap: c => isLoginCap(c, capIdx), sameCredIdentity: (a, b) => sameCredIdentity(a, b, capIdx), sameAccount: (a, b) => alias.sameAccount(a, b, capIdx), normRouteFam })
   return w.ok ? edgeOk(base, w.reason, w.evidence) : edgeFail(base, w.reason)
 }
-
 /** `notBeforeMs` is max(poll.tTriggerMs, verified fromHop trigger): a worker-supplied (triggerExchangeId-less) poll tTriggerMs never admits a toHop record that precedes the edge's verified trigger (R3-05 #34). */
 function hasBoundToHopPollRecord(poll: HostAsyncPollRecord, toHop: HopReceipt, correlationId: string, idx: IndexedTranscript, isTermTo: boolean, notBeforeMs: number): boolean {
   const pollDigests = new Set((poll.observedValueDigests ?? []).map(d => d.toLowerCase()))
@@ -410,7 +397,6 @@ function verifyAsyncPivotBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding
   }
   return edgeFail(base, `No converged async record in "${toHop.hopId}" matches "${edge.correlationId}".`)
 }
-
 // --- Attacker-Origin Provenance & Replay Mode Policy ------------------------
 function verifyAttackerProvenance(receipt: CompositeProofReceipt, dag: DagTopology, idx: IndexedTranscript, options: CompositeVerifyOptions, capIdx: CapOriginIndex, verifiedEdges: readonly VerifiedEdgeResult[], alias: CanonicalAliasResolver): { ok: true; derivedCapabilities: string[]; attackerTenants: ReadonlySet<string>; victimSetup: VictimSetupCandidate | null; victimSetupHelpers: VictimSetupActorHelpers } | { ok: false; reason: string; rejectedBy?: string } {
   const grpSet = (l?: readonly string[]) => new Set((l ?? []).map(h => alias.canonKey(h)).filter((x): x is string => Boolean(x))), inSet = (s: ReadonlySet<string>, a: string | null | undefined): boolean => { const k = alias.canonKey(a); return Boolean(k && s.has(k)) }, allowedSet = options.attackerPersonas?.length ? grpSet(options.attackerPersonas) : null, forbiddenSet = grpSet(options.forbiddenShortcutPersonas), dualAbacSet = grpSet(options.dualTenantAbacPersonas) // R4-H-6: sibling session handles of ONE host-attested account share every restriction list, label, handle-privilege and membership; acctSpan requires a verified causal admin-tenant prime
