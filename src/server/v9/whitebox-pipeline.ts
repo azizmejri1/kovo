@@ -64,6 +64,8 @@ export interface WhiteBoxPipelineInput {
   readonly authXRay?: WhiteBoxPlanInput['authXRay']
   readonly budgetUsd?: number
   readonly turnDriver: WhiteBoxPlanInput['turnDriver']
+  /** Optional sandboxed read-only `repo_bash` exposed to sharded per-app auditor follow-up turns. */
+  readonly repoBash?: WhiteBoxPlanInput['repoBash']
   readonly signal?: AbortSignal
   /** Include `desktop_or_cli` / `library` units in SCA + shards (default: web/API/worker units only). */
   readonly includeNonWebApps?: boolean
@@ -386,6 +388,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
     ...(input.authXRay !== undefined ? { authXRay: input.authXRay } : {}), ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}),
     ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}), ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.repoBash ? { repoBash: input.repoBash } : {}),
     // Chunked mode keeps the planner's request shape byte-identical (no WB inputs => no prompt/turn drift).
     ...(withInputs
       ? { shardedAudit: true, appUnits: rawUnits, staticRoutes, guardAnomalies, scaLeads: sca.leads }

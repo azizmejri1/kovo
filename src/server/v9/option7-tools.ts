@@ -27,6 +27,7 @@ import type { ResourceIsolationLedger } from './resource-isolation.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { buildDuplicateKeyJsonBody } from './tcp-race-barrier.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
+import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'
 import {
   buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord,
@@ -203,15 +204,16 @@ export async function executeInvestigatorAction(
       case 'verify_chain': return await executeVerifyChain(ctx, branchId, asset, action)
       case 'verify_corroborated': return await executeVerifyCorroborated(ctx, asset, action)
       case 'read_source':
-      case 'grep_source': {
+      case 'grep_source':
+      case 'repo_bash': {
         const repoDir = typeof ctx.deps.repoDir === 'string' ? ctx.deps.repoDir.trim() : ''
-        if (repoDir.length === 0) return toolErrorSummary(tool, 'SOURCE_TOOLS_UNAVAILABLE', 'Source tools are only available in white-box mode.', 'Use http_send against approved live origins.')
+        if (repoDir.length === 0 || (action.tool === 'repo_bash' && !ctx.deps.repoBash)) return toolErrorSummary(tool, 'SOURCE_TOOLS_UNAVAILABLE', 'Source tools are only available in white-box mode.', 'Use http_send against approved live origins.')
         const budget = ctx.consumeSourceReadBudget(asset.assetId)
         if (!budget.allowed) {
           return toolErrorSummary(tool, 'SOURCE_READ_BUDGET_REACHED', `Per-asset source read budget (${budget.limit}) reached for '${asset.assetId}'.`,
             'You already inspected 8 source slices. Switch immediately to live http_send (POST/PATCH/PUT/GET), race_burst, and verify_chain!', { used: budget.used, limit: budget.limit })
         }
-        return action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action)
+        return action.tool === 'repo_bash' ? await executeRepoBashTool(ctx.deps.repoBash, action) : action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action)
       }
       case 'complete': return outcomeSummary({ tool: 'complete', settled: true, note: action.summary ?? 'settled' })
       default: return toolErrorSummary(tool, 'UNKNOWN_TOOL', `unknown tool '${tool}'`, 'Use an available tool from the tool list.')

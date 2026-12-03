@@ -19,6 +19,7 @@ import { computeV9DeadlineMs } from './live-adapters.ts'
 import { createV9DurableTranscriptWriter, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
 import { runOption7V9Engine } from './option7-coordinator.ts'
 import { createV9CorroboratedVerifier, type CorroboratedVerifyRequest, type HostExchangeCustodyMeta, type Option7CorroboratedResult, type Option7CorroboratedVerifier, type V9CorroboratedVerifierHandle } from './corroborated-verify.ts'
+import type { RepoBashExecutor } from './repo-bash.ts'
 import type { ScaCorrelationResult } from './sca-config-correlator.ts'
 import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT } from './whitebox-pipeline.ts'
@@ -107,6 +108,12 @@ export interface V9Option7ExecutionSeam {
    * to the coordinator's `browser` dep). Omitted / `null` keeps the browserless engine path byte-identical.
    */
   readonly browser?: Option7EngineDeps['browser']
+  /**
+   * Read-only sandboxed `repo_bash` over the white-box repo (`/repos`), forwarded to the white-box auditor shards and the
+   * Option 7 investigators. `closeRepoBash` releases its shared worker session and is ALWAYS awaited when the run ends.
+   */
+  readonly repoBash?: RepoBashExecutor
+  readonly closeRepoBash?: () => Promise<void>
   /** Run wall-clock window (absolute `deadlineMs`, else `maxDurationMs`, else `KOVO_MAX_DURATION_MS`) arming the Wave-2 continuation pass. */
   readonly deadlineMs?: number
   readonly maxDurationMs?: number
@@ -315,6 +322,7 @@ async function runNativeWhiteBoxPlan(
     ...(runtimeServerActions && runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
     ...(budgetUsd !== undefined ? { budgetUsd } : {}),
     turnDriver: seam.v9TurnDriver!,
+    ...(seam.repoBash ? { repoBash: seam.repoBash } : {}),
     ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
     onPlanStats: s => { stats = s },
     onMatrixStats: m => {
@@ -431,65 +439,12 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
         `Option 7 v9 cutover hook failed to inventory the run: ${err instanceof Error ? err.message : String(err)}`,
       )
     }
+    void closeV9RepoBash(seam, runRef.id) // lazily opened, so normally a no-op; never leave a handle dangling
     return null
   }
   const startedAt = Date.now()
   const execution = (async () => {
-    const routes = seam.routes ?? routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 }))
-    const principals = seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? [])
-    const repoDir = typeof seam.v9RepoDir === 'string' && seam.v9RepoDir.trim().length > 0 ? seam.v9RepoDir.trim() : null
-    let precomputedAuthXRay: AuthXRayReport | null = null
-    if (repoDir && !seam.signal?.aborted) {
-      try {
-        const knownLivePaths = routes.map(r => r.pathTemplate)
-        precomputedAuthXRay = analyzeRepoAuthXRay(repoDir, knownLivePaths.length > 0 ? { knownLivePaths } : {})
-      } catch { precomputedAuthXRay = null }
-    }
-    const runtimeServerActions = seam.runtimeServerActions ?? loadRuntimeServerActionsFromStorage(seam.storage, runRef.id)
-    let plannedHypotheses: readonly CodeAuditHypothesis[] = []
-    if (repoDir && seam.v9RunCodeAudit) {
-      await runCappedV9CodeAudit(seam, runRef.id)
-    } else if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {
-      plannedHypotheses = await runNativeWhiteBoxPlan(
-        seam, runRef.id, repoDir, precomputedAuthXRay,
-        resolveAllowedOriginsForPlan(seam, routes), resolveAllowedPersonasForPlan(seam, principals), routes,
-        runtimeServerActions,
-      )
-    }
-    const storedHypotheses = seam.codeAuditHypotheses === undefined ? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id) : []
-    const codeAuditHypotheses = seam.codeAuditHypotheses ?? [...plannedHypotheses, ...storedHypotheses]
-    const transcript = openV9Transcript(seam, runRef.id)
-    const onTurn = composeOnTurn(transcript, seam.onTurn)
-    try {
-      const result = await runOption7V9Engine({
-        runId: runRef.id,
-        routes,
-        ...resolveV9RunBudget(seam, runRef.id, startedAt),
-        ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
-        ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
-        ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
-        principals,
-        ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
-        ...(seam.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: seam.edgeProtectedOrigins } : {}),
-        ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
-        ...(codeAuditHypotheses.length > 0 ? { codeAuditHypotheses } : {}),
-        ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
-        transport: seam.v9Transport!,
-        ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
-        verifier: seam.v9Verifier!,
-        ...(seam.v9CorroboratedVerifier ? { corroboratedVerifier: seam.v9CorroboratedVerifier } : {}),
-        turnDriver: seam.v9TurnDriver!,
-        ...(repoDir !== null ? { repoDir } : {}),
-        ...(seam.browser ? { browser: seam.browser } : {}),
-        ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
-        ...(seam.shouldStop !== undefined ? { shouldStop: seam.shouldStop } : {}),
-        ...(seam.onFact !== undefined ? { onFact: seam.onFact } : {}),
-        ...(onTurn ? { onTurn } : {}),
-      })
-      return { result, codeAuditHypothesesCount: codeAuditHypotheses.length }
-    } finally {
-      await transcript?.close()
-    }
+    try { return await runV9EngineBody(seam, runRef, startedAt) } finally { await closeV9RepoBash(seam, runRef.id) }
   })()
   return execution
     .then(({ result, codeAuditHypothesesCount }) => {
@@ -543,4 +498,72 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
       seam.onError?.(err)
       return false
     })
+}
+
+/** Release the run-shared `repo_bash` worker session (never throws; a failed close becomes one run event). */
+async function closeV9RepoBash(seam: V9Option7ExecutionSeam, runId: string): Promise<void> {
+  if (!seam.closeRepoBash) return
+  try { await seam.closeRepoBash() } catch (err) {
+    try { seam.storage.event(runId, 'v9.repo_bash.error', `repo_bash session close failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300), {}) } catch { /* ignore if closed */ }
+  }
+}
+
+/** White-box pre-pass + full Option 7 engine run for `maybeRunV9Option7Engine` (the caller owns `repo_bash` teardown). */
+async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7RunRef, startedAt: number): Promise<{ result: Option7RunResult; codeAuditHypothesesCount: number }> {
+  const routes = seam.routes ?? routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 }))
+  const principals = seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? [])
+  const repoDir = typeof seam.v9RepoDir === 'string' && seam.v9RepoDir.trim().length > 0 ? seam.v9RepoDir.trim() : null
+  let precomputedAuthXRay: AuthXRayReport | null = null
+  if (repoDir && !seam.signal?.aborted) {
+    try {
+      const knownLivePaths = routes.map(r => r.pathTemplate)
+      precomputedAuthXRay = analyzeRepoAuthXRay(repoDir, knownLivePaths.length > 0 ? { knownLivePaths } : {})
+    } catch { precomputedAuthXRay = null }
+  }
+  const runtimeServerActions = seam.runtimeServerActions ?? loadRuntimeServerActionsFromStorage(seam.storage, runRef.id)
+  let plannedHypotheses: readonly CodeAuditHypothesis[] = []
+  if (repoDir && seam.v9RunCodeAudit) {
+    await runCappedV9CodeAudit(seam, runRef.id)
+  } else if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {
+    plannedHypotheses = await runNativeWhiteBoxPlan(
+      seam, runRef.id, repoDir, precomputedAuthXRay,
+      resolveAllowedOriginsForPlan(seam, routes), resolveAllowedPersonasForPlan(seam, principals), routes,
+      runtimeServerActions,
+    )
+  }
+  const storedHypotheses = seam.codeAuditHypotheses === undefined ? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id) : []
+  const codeAuditHypotheses = seam.codeAuditHypotheses ?? [...plannedHypotheses, ...storedHypotheses]
+  const transcript = openV9Transcript(seam, runRef.id)
+  const onTurn = composeOnTurn(transcript, seam.onTurn)
+  try {
+    const result = await runOption7V9Engine({
+      runId: runRef.id,
+      routes,
+      ...resolveV9RunBudget(seam, runRef.id, startedAt),
+      ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
+      ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
+      ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
+      principals,
+      ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
+      ...(seam.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: seam.edgeProtectedOrigins } : {}),
+      ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
+      ...(codeAuditHypotheses.length > 0 ? { codeAuditHypotheses } : {}),
+      ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
+      transport: seam.v9Transport!,
+      ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
+      verifier: seam.v9Verifier!,
+      ...(seam.v9CorroboratedVerifier ? { corroboratedVerifier: seam.v9CorroboratedVerifier } : {}),
+      turnDriver: seam.v9TurnDriver!,
+      ...(repoDir !== null ? { repoDir } : {}),
+      ...(repoDir !== null && seam.repoBash ? { repoBash: seam.repoBash } : {}),
+      ...(seam.browser ? { browser: seam.browser } : {}),
+      ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
+      ...(seam.shouldStop !== undefined ? { shouldStop: seam.shouldStop } : {}),
+      ...(seam.onFact !== undefined ? { onFact: seam.onFact } : {}),
+      ...(onTurn ? { onTurn } : {}),
+    })
+    return { result, codeAuditHypothesesCount: codeAuditHypotheses.length }
+  } finally {
+    await transcript?.close()
+  }
 }

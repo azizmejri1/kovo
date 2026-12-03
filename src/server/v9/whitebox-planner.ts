@@ -27,6 +27,7 @@ import {
 } from './whitebox-app-auditor.ts'
 import { resolveWhiteBoxHypothesisCap, runBoundedParallel, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
 import { driveTurnWithRetry } from './whitebox-hypothesis-selection.ts'
+import type { RepoBashExecutor } from './repo-bash.ts'
 
 export type WhiteBoxPlanChunkStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted'
 export type {
@@ -73,6 +74,8 @@ export interface WhiteBoxPlanInput {
   /** Live discovered routes (used to correlate multi-repo `<owner>/<repo>` roots with their live origin). */
   readonly liveRoutes?: ReadonlyArray<{ readonly origin: string; readonly pathTemplate: string }>
   readonly turnDriver: Option7TurnDriver; readonly signal?: AbortSignal
+  /** Sandboxed read-only `repo_bash` for sharded per-app auditor follow-ups (the chunked planner never uses it). */
+  readonly repoBash?: RepoBashExecutor
   readonly maxSourceChars?: number; readonly maxChunkChars?: number; readonly maxParallelChunks?: number
   readonly onStats?: (stats: WhiteBoxPlanStats) => void
   /** Explicit hypothesis cap / run USD budget bounding the repo-scaled cap (`resolveWhiteBoxHypothesisCap`). */
@@ -576,7 +579,7 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
       appUnits: input.appUnits, staticRoutes: input.staticRoutes, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads,
       maxParallelShards: input.maxParallelChunks, maxFollowUpTurns: input.maxFollowUpTurns,
       maxFilesPerApp: input.maxFilesPerApp, maxCharsPerApp: input.maxCharsPerApp, maxAppShards: input.maxAppShards,
-      maxHypotheses: input.maxHypotheses, budgetUsd: input.budgetUsd,
+      maxHypotheses: input.maxHypotheses, budgetUsd: input.budgetUsd, ...(input.repoBash ? { repoBash: input.repoBash } : {}),
     })
     const chunkResults: WhiteBoxPlanChunkResult[] = sharded.shardResults.map(s => ({
       // Chunk telemetry is workspace-relative (as in chunked mode); shard packs are app-relative.

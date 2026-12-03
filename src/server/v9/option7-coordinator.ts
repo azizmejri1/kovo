@@ -57,6 +57,7 @@ export type InvestigatorAction =
   | { readonly tool: 'verify_corroborated'; readonly callId?: string; readonly kind: 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass'; readonly advisoryId?: string; readonly packageName?: string; readonly expectedRoutePattern?: string; readonly handlerFile?: string; readonly handlerSymbol?: string; readonly liveExchangeId?: string; readonly negativeControlExchangeId?: string; readonly baselineExchangeIds?: readonly string[]; readonly spoofedExchangeId?: string; readonly spoofedFollowUpExchangeId?: string; readonly postSpoofControlExchangeId?: string }
   | { readonly tool: 'read_source'; readonly callId?: string; readonly path: string; readonly startLine?: number; readonly endLine?: number }
   | { readonly tool: 'grep_source'; readonly callId?: string; readonly query: string; readonly pathPrefix?: string; readonly maxMatches?: number }
+  | { readonly tool: 'repo_bash'; readonly callId?: string; readonly command: string; readonly cwd?: string; readonly timeoutMs?: number }
   | { readonly tool: 'complete'; readonly callId?: string; readonly summary?: string }
 
 interface HttpSendArgs {
@@ -92,7 +93,7 @@ export interface Option7EngineDeps {
   readonly transport: Option7HttpTransport; readonly verifier: Option7Verifier; readonly corroboratedVerifier?: import('./corroborated-verify.ts').Option7CorroboratedVerifier | null; readonly allowedOrigins?: readonly string[]
   readonly turnDriver?: Option7TurnDriver | null; readonly modelEndpoint?: string | null; readonly modelName?: string
   readonly modelTransport?: Option7HttpTransport | null; readonly modelProviderIds?: readonly string[]
-  readonly repoDir?: string | null; readonly browser?: Option7BrowserLaunch | null
+  readonly repoDir?: string | null; readonly repoBash?: import('./repo-bash.ts').RepoBashExecutor | null; readonly browser?: Option7BrowserLaunch | null
   readonly precomputedAuthXRay?: AuthXRayReport | null
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly negativeCache?: NegativeKnowledgeCache | null; readonly principalScopePolicy?: PrincipalScopePolicy | readonly string[]
@@ -117,7 +118,7 @@ export interface Option7ConfirmedFinding {
 }
 
 export interface Option7ToolMixCounts {
-  readonly http_send: number; readonly hmac_sign: number; readonly read_source: number; readonly grep_source: number
+  readonly http_send: number; readonly hmac_sign: number; readonly read_source: number; readonly grep_source: number; readonly repo_bash: number
   readonly verify_chain: number; readonly fork_branch: number; readonly race_burst: number
 }
 
@@ -138,7 +139,8 @@ export interface Option7RunResult {
 }
 
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
-const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source']
+const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source'], REPO_BASH_TOOL_NAMES: readonly string[] = [...WHITEBOX_TOOL_NAMES, 'repo_bash']
+const SOURCE_TOOLS: ReadonlySet<string> = new Set(['read_source', 'grep_source', 'repo_bash'])
 const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
 /** Wave-2 continuation gates & caps: remaining wall-clock / USD fractions, branch fan-in, slice turns, rounds, global turn scaling. */
 const WAVE2_MIN_WALL_FRACTION = 0.25, WAVE2_MIN_USD_FRACTION = 0.2, WAVE2_MAX_BRANCHES = 4, WAVE2_MAX_SLICE_TURNS = 20, WAVE2_MAX_ROUNDS = 3
@@ -179,7 +181,7 @@ class Option7Engine implements Option7ToolContext {
     forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0,
     raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0,
   }
-  private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 }
+  private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, repo_bash: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 }
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, AssetActivity>(); private readonly policyBlockedCaps = new Set<string>()
@@ -201,7 +203,7 @@ class Option7Engine implements Option7ToolContext {
     }
     this.allowedOrigins = normalizeApprovedOrigins(deps)
     this.hasSourceTools = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
-    this.activeToolNames = this.hasSourceTools ? WHITEBOX_TOOL_NAMES : BASE_TOOL_NAMES
+    this.activeToolNames = !this.hasSourceTools ? BASE_TOOL_NAMES : deps.repoBash ? REPO_BASH_TOOL_NAMES : WHITEBOX_TOOL_NAMES
     this.bus = new EvidenceBus({ runId: deps.runId })
     this.grid = new ProxyGrid({ runId: deps.runId })
     this.forks = new ContextForkManager({
@@ -355,7 +357,7 @@ class Option7Engine implements Option7ToolContext {
       ? extractAuthXRayCodeSlices(this.deps.repoDir!, asset, this.authXRayState.report) : undefined
     const systemPrompt = renderAssetOwnerSystemPrompt({
       asset, principals: this.deps.principals, allowedPrincipalIds, allowedOrigins: this.allowedOrigins,
-      serviceOriginMap: this.serviceOriginMap, hasSourceTools: this.hasSourceTools,
+      serviceOriginMap: this.serviceOriginMap, hasSourceTools: this.hasSourceTools, hasRepoBash: this.activeToolNames.includes('repo_bash'),
       authXRayBrief: this.authXRayState.brief,
       ...(asset.codeAuditHypotheses?.length ? { codeAuditHypotheses: asset.codeAuditHypotheses } : {}),
       ...(this.deps.runtimeServerActions?.length ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
@@ -365,7 +367,7 @@ class Option7Engine implements Option7ToolContext {
     const whiteboxPrimed = this.hasSourceTools && ((asset.codeAuditHypotheses?.length ?? 0) > 0 || (preInlinedCodeSlices?.length ?? 0) > 0)
     act.sourceLimit = whiteboxPrimed ? WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET : MAX_SOURCE_CALLS_PER_ASSET
     const kickoffLines = [`Begin the defensive verification sweep for asset '${asset.assetId}'. Falsify or refute each listed invariant with differential probes, then settle.`]
-    if (whiteboxPrimed) kickoffLines.push(`Source-read budget: ${act.sourceLimit} combined read_source/grep_source call(s) for this asset — the white-box hypotheses and code slices above are already inlined, so spend turns on live http_send / hmac_sign / race_burst / verify_chain.`)
+    if (whiteboxPrimed) kickoffLines.push(`Source-read budget: ${act.sourceLimit} combined ${this.activeToolNames.includes('repo_bash') ? 'read_source/grep_source/repo_bash' : 'read_source/grep_source'} call(s) for this asset — the white-box hypotheses and code slices above are already inlined, so spend turns on live http_send / hmac_sign / race_burst / verify_chain.`)
     const directory = this.renderRouteDirectory(asset); if (directory.length > 0) kickoffLines.push(directory)
     const prefix: ContextMessage[] = [{ role: 'system', content: systemPrompt }, { role: 'user', content: kickoffLines.join('\n') }]
     this.assetPrefixes.set(asset.assetId, prefix)
@@ -448,7 +450,7 @@ class Option7Engine implements Option7ToolContext {
         if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
         if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
         if (action.tool === 'verify_chain' || action.tool === 'verify_corroborated') act.verifyCalls += 1
-        const sourceCapped = this.hasSourceTools && (action.tool === 'read_source' || action.tool === 'grep_source') && act.sourceCalls >= act.sourceLimit
+        const sourceCapped = this.hasSourceTools && SOURCE_TOOLS.has(action.tool) && act.sourceCalls >= act.sourceLimit
         const summary = sourceCapped ? this.sourceCapSummary(action.tool, act) : await executeInvestigatorAction(this, branchId, asset, action)
         this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
         const { tool: _t, callId: _c, ...cleanArgs } = action as Record<string, unknown>

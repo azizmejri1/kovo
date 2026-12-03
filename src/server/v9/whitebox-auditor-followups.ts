@@ -8,6 +8,7 @@
  */
 import type { ContextMessage } from './context-fork.ts'
 import type { InvestigatorAction } from './option7-coordinator.ts'
+import { formatRepoBashToolResult, REPO_BASH_TOOL_NAME, repoBashPromptRule, toRepoBashRequest, type RepoBashExecutor, type RepoBashRequest } from './repo-bash.ts'
 import { executeGrepSource, readJailedSourceWindow } from './source-tools.ts'
 import { parseJsonTolerant, PLANNER_TOOL_NAME } from './whitebox-plan-json.ts'
 
@@ -17,6 +18,7 @@ export const GREP_SOURCE_TOOL_NAME = 'grep_source'
 export const AUDITOR_FOLLOWUP_TOOL_NAMES: readonly string[] = [READ_APP_FILES_TOOL_NAME, 'read_source', GREP_SOURCE_TOOL_NAME]
 export const MAX_FILES_PER_FOLLOWUP = 6
 export const MAX_GREPS_PER_FOLLOWUP = 4
+export const MAX_REPO_BASH_PER_FOLLOWUP = 4
 /** Static routes at or below this count are only a seed hint: the LLM must map real entrypoints from source. */
 export const SPARSE_STATIC_ROUTE_THRESHOLD = 5
 const MAX_FOLLOWUP_RESPONSE_CHARS = 24_000, MAX_GREP_RESPONSE_CHARS = 6_000
@@ -24,7 +26,11 @@ const JAIL_ERROR_CODES: ReadonlySet<string> = new Set(['INVALID_PATH', 'PATH_NOT
 
 export interface FollowUpFileRequest { readonly path: string; readonly startLine?: number; readonly endLine?: number; readonly maxLines?: number }
 export interface FollowUpGrepRequest { readonly query: string; readonly pathPrefix?: string; readonly maxMatches?: number }
-export interface FollowUpRequests { readonly reads: readonly FollowUpFileRequest[]; readonly greps: readonly FollowUpGrepRequest[] }
+export interface FollowUpRequests {
+  readonly reads: readonly FollowUpFileRequest[]; readonly greps: readonly FollowUpGrepRequest[]
+  /** Native `repo_bash` calls (only fulfilled when the shard was given a `repo_bash` executor). */
+  readonly bashes?: readonly RepoBashRequest[]
+}
 export interface FulfilledFollowUps {
   /** Paired assistant tool call + tool result messages to append to the shard history. */
   readonly messages: readonly ContextMessage[]
@@ -64,7 +70,7 @@ function parseGrepItem(raw: unknown): FollowUpGrepRequest | null {
 
 /** Collect bounded, de-duplicated read + grep follow-up requests from native tool calls or JSON-in-text fallbacks. */
 export function extractFollowUpRequests(actions: readonly InvestigatorAction[]): FollowUpRequests {
-  const reads: FollowUpFileRequest[] = [], greps: FollowUpGrepRequest[] = [], seen = new Set<string>()
+  const reads: FollowUpFileRequest[] = [], greps: FollowUpGrepRequest[] = [], bashes: RepoBashRequest[] = [], seen = new Set<string>()
   const pushRead = (req: FollowUpFileRequest | null): void => {
     if (!req || reads.length >= MAX_FILES_PER_FOLLOWUP) return
     const key = `r|${req.path}|${req.startLine ?? ''}|${req.endLine ?? ''}`
@@ -91,6 +97,11 @@ export function extractFollowUpRequests(actions: readonly InvestigatorAction[]):
     }
     if (rec.tool === 'read_source') { pushRead(parseFollowUpItem(rec)); continue }
     if (rec.tool === GREP_SOURCE_TOOL_NAME) { pushGrep(parseGrepItem(rec)); continue }
+    if (rec.tool === REPO_BASH_TOOL_NAME) {
+      const req = toRepoBashRequest(rec), key = req ? `b|${req.cwd ?? ''}|${req.command}` : ''
+      if (req && bashes.length < MAX_REPO_BASH_PER_FOLLOWUP && !seen.has(key)) { seen.add(key); bashes.push(req) }
+      continue
+    }
     for (const field of [rec.summary, rec.text, rec.content]) {
       if (typeof field !== 'string' || field.trim().length === 0) continue
       const parsed = parseJsonTolerant(field)
@@ -101,7 +112,7 @@ export function extractFollowUpRequests(actions: readonly InvestigatorAction[]):
       for (const entry of Array.isArray(grepRaw) ? grepRaw : [grepRaw]) pushGrep(parseGrepItem(entry))
     }
   }
-  return { reads, greps }
+  return { reads, greps, ...(bashes.length > 0 ? { bashes } : {}) }
 }
 
 function runJailedGrep(appAbsRoot: string, unitRelRoot: string, req: FollowUpGrepRequest): { text: string; denied: boolean } {
@@ -145,6 +156,26 @@ export function fulfillFollowUps(appAbsRoot: string, unitRelRoot: string, reqs: 
     pair(`call_${turnTag}_grep${i + 1}`, GREP_SOURCE_TOOL_NAME, { query: req.query, ...(req.pathPrefix ? { pathPrefix: req.pathPrefix } : {}) }, res.text)
   })
   return { messages, filesRead, deniedPaths, grepQueries: Math.min(reqs.greps.length, MAX_GREPS_PER_FOLLOWUP) }
+}
+
+/**
+ * Run a turn's `repo_bash` calls sequentially (the shared worker session serializes anyway) in the app root by default
+ * (`/repos/<unitRelRoot>`), replayed as paired tool call + tool result messages.
+ */
+export async function fulfillRepoBashFollowUps(executor: RepoBashExecutor, unitRelRoot: string, bashes: readonly RepoBashRequest[], turnTag: string): Promise<{ readonly messages: readonly ContextMessage[]; readonly calls: number }> {
+  const messages: ContextMessage[] = [], selected = bashes.slice(0, MAX_REPO_BASH_PER_FOLLOWUP)
+  for (const [i, req] of selected.entries()) {
+    const effective: RepoBashRequest = req.cwd === undefined && unitRelRoot ? { ...req, cwd: unitRelRoot } : req
+    const callId = `call_${turnTag}_bash${i + 1}`
+    messages.push({ role: 'assistant', name: callId, content: JSON.stringify({ tool: REPO_BASH_TOOL_NAME, arguments: effective }) })
+    messages.push({ role: 'tool', name: callId, content: formatRepoBashToolResult(await executor(effective)) })
+  }
+  return { messages, calls: selected.length }
+}
+
+/** Auditor system-prompt rule for `repo_bash` (cwd defaults to the app root). */
+export function buildRepoBashAuditorRule(unitRelRoot: string): string {
+  return `${repoBashPromptRule(unitRelRoot || undefined)} "cwd" is relative to the /repos workspace root (max ${MAX_REPO_BASH_PER_FOLLOWUP} calls/turn).`
 }
 
 /** System-prompt rule describing the bounded follow-up source tools (or the single-turn instruction). */

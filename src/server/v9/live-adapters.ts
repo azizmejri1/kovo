@@ -2,7 +2,7 @@
  * V9-B2 Live Host Adapters — connects the Option 7 v9 engine to Kovo's real production services:
  * `providerPool` (LLM fallback ladder + prompt_cache_key + spend/budget/timeout caps),
  * `RequestBroker` (scoped HTTP egress + live persona credential injection, zero raw `fetch()`),
- * white-box mounted repo resolution (`projectReposDir` + `listMountedRepos`),
+ * white-box mounted repo resolution + sandboxed `repo_bash` (`repo-bash.ts`),
  * real confirmation-kernel verification (`compileTraceToKovoVerifyScript` + `runAgentScriptProof`),
  * and native `Store` persistence + terminal run closure.
  */
@@ -18,7 +18,6 @@ import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from '../persona-privilege.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { resolveAppAsset } from '../runtime/app-paths.ts'
-import { listMountedRepos, projectReposDir } from '../remediation/github-connector.ts'
 import { resolveProfilePoolForRole, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
@@ -32,6 +31,7 @@ import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../ve
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
+import { buildV9LiveRepoBashAndBrowserSeam, resolveV9RepoDir } from './repo-bash.ts'
 import { serializeVerifierByOrigin } from './verify-origin-queue.ts'
 import { hostOwnerSetupExchangeIds, isNamedPersona, isVictimSetupDraft, ownerSetupVulnClass, scopeV9ScriptPersonas, scopeV9TraceInputs, v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant, type V9PersonaOriginScopes } from './verify-persona-scope.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker, type HostTimeoutBreakerOptions } from './host-timeout-breaker.ts'
@@ -52,6 +52,7 @@ import type {
 import type { GridPersonaPrincipal, GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
 
+export { resolveV9RepoDir }
 export { buildV9Grant, V9_STATE_CHANGE_DENIAL_CODE, type V9CoverageEntry, type V9CoverageRecorder, type V9PriorQuarantine } from './live-seam-helpers.ts'
 
 export type V9TerminationReason = 'completed' | 'budget_exhausted' | 'timed_out' | 'aborted'
@@ -76,6 +77,8 @@ export interface V9LiveSeamHost {
   readonly claimLiveAssignment?: (assignment: Assignment) => (() => void) | null
   /** Planner quarantine verdicts known before v9 starts (Phase-0 dead hosts): timeout-class ones pre-trip the breaker. */
   readonly priorQuarantine?: (run: Run) => readonly V9PriorQuarantine[]
+  /** Opt-in Option 7 browser SPA discovery (default: `KOVO_V9_BROWSER_DISCOVERY`, OFF). */
+  readonly browserDiscovery?: boolean
 }
 
 const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
@@ -322,19 +325,6 @@ function assertRunLimit(host: V9LiveSeamHost, runId: string, metrics: V9LiveMetr
 }
 
 /** Resolve the mounted white-box repository directory for a project, if present. */
-export function resolveV9RepoDir(storage: Store, projectId: string): string | null {
-  try {
-    const dir = projectReposDir(storage.directory, projectId)
-    const mounted = listMountedRepos(dir)
-    if (mounted.length === 0) return null
-    if (mounted.length === 1) {
-      const rel = mounted[0]!.startsWith('/repos/') ? mounted[0]!.slice('/repos/'.length) : mounted[0]!
-      return join(dir, rel)
-    }
-    return dir
-  } catch { return null }
-}
-
 function extractOpenApiSpecRoutes(storage: Store, run: Run, approvedOrigins: readonly string[]): GridRoute[] {
   const out: GridRoute[] = []
   let specs: ReturnType<Store['listProjectSpecsFull']> = []
@@ -788,6 +778,9 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     // Late-bound white-box (Trivy + catalog) SCA results: `maybeRunV9Option7Engine` injects them after `runWhiteBoxPipeline`.
     v9SetPrecomputedScaResults: v9CorroboratedVerifier.setPrecomputedScaResults,
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
+    // Read-only `repo_bash` worker session (closed by `maybeRunV9Option7Engine`) + opt-in browser discovery.
+    ...buildV9LiveRepoBashAndBrowserSeam({ backend: host.backend, repoDir: v9RepoDir, runId: run.id, signal: host.signal, allowedOrigins: approvedOrigins, ...(host.browserDiscovery !== undefined ? { browserDiscovery: host.browserDiscovery } : {}),
+      onError: message => { try { host.storage.event(run.id, 'v9.repo_bash.error', message, { assignmentId: assignment.id }) } catch { /* ignore if closed */ } } }),
     deadlineMs, ...(edgeProtectedOrigins.length > 0 ? { edgeProtectedOrigins } : {}),
     shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact, getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
     // Durable per-turn transcript in the worker's `agent-sessions/<sessionId>.sqlite` (opened/closed by `maybeRunV9Option7Engine`)

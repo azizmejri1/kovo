@@ -1010,7 +1010,7 @@ test('9: computeV9DeadlineMs reserves 15s shutdown margin when maxDurationMs >= 
     seam.onComplete?.({
       runId: setup.runId, assets: [], forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0,
       capabilityUnlocks: 0, raceBurstsExecuted: 0, autoCompiledDrafts: 0, confirmedFindings: [], policyDenials: 0,
-      toolCounts: { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 },
+      toolCounts: { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, repo_bash: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 },
       authXRaySummary: null, browserEndpointsDiscovered: 0,
       circuitBreakerSnapshot: { providers: {}, totals: { stickyHits: 0, trips: 0, probeAttempts: 0, probeSuccesses: 0 } } as never,
       busStats: { published: 0, byKind: { capability_minted: 0, access_unlocked: 0, auth_asymmetry: 0, browser_endpoint: 0, race_anomaly: 0, invariant_falsified: 0 }, activeAssets: 0 } as never,
