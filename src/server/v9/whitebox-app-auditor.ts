@@ -13,6 +13,7 @@ import { renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { backfillScaLeadMetadata, correlateRepoOrigins, detectRepoLayout, discriminatingOrigin, matchAppToOrigins, sharedNameTokens, type RepoLayout, type RepoOriginBinding } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
+import { obligationRouteFields } from './obligation-route-binding.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { AUDITOR_FOLLOWUP_TOOL_NAMES, buildFollowUpRule, buildRepoBashAuditorRule, extractFollowUpRequests, followUpTurnGuidance, fulfillFollowUps, fulfillRepoBashFollowUps, mustTraceBeforeFinalize, READ_APP_FILES_TOOL_NAME, sparseRouteHint, type PendingTraceWork } from './whitebox-auditor-followups.ts'
 import { REPO_BASH_TOOL_NAME, type RepoBashExecutor } from './repo-bash.ts'
@@ -439,10 +440,11 @@ function inferAnomalyAuthState(anomaly: GuardAnomalySummary): CodeGuidedAuthStat
   return text.includes('auth') || text.includes('session') || text.includes('login') || text.includes('jwt') ? 'anon' : 'user'
 }
 
-/** Deterministically promote high-confidence `sibling_diff` and `confirmed_config_match` SCA leads. */
+/** Deterministically promote `sibling_diff` / `confirmed_config_match` SCA leads, plus v10 obligations (route-bound when the static matrix knows the handler). */
 export function promoteDeterministicHypotheses(input: {
   readonly units: readonly AppAuditUnit[]; readonly guardAnomalies?: readonly GuardAnomalySummary[]
   readonly scaLeads?: readonly ScaLeadSummary[]; readonly obligations?: readonly ObligationLeadSummary[]; readonly allowedOrigins: readonly string[]
+  readonly staticRoutes?: readonly StaticRouteSummary[]
 }): CodeGuidedHypothesis[] {
   const normOrigins = normalizeOrigins(input.allowedOrigins), unitRoots = input.units.map(u => u.relRoot)
   const unitFor = (appId: string | undefined, file: string) => input.units.find(u => belongsToApp(appId, file, u, unitRoots))
@@ -489,15 +491,18 @@ export function promoteDeterministicHypotheses(input: {
   }
   for (const o of input.obligations ?? []) {
     const unit = unitFor(o.appId, o.file), origin = discriminatingOrigin(unit?.origins, normOrigins), missing = o.missingPredicates.join(', ') || o.secondaryFkFields.join(', ') || 'tenant scope'
+    const { entry, bindingNote, bindingKind, actionId, ...bound } = obligationRouteFields(unit && !o.appId ? { ...o, appId: unit.appId } : o, unit ? (input.staticRoutes ?? []).filter(r => belongsToApp(r.appId, r.file, unit, unitRoots)) : input.staticRoutes ?? [])
+    const fkVariant = `tenant A's own ${o.model} (control) vs tenant B's ${o.model} id${o.secondaryFkFields.length ? ` / ${o.secondaryFkFields.join(', ')}` : ''} under tenant A's session (variant).`
     const verificationHint: VerificationHint = {
-      controlVsVariant: `Map ${o.enclosingSymbol} (${normRel(o.file)}:${o.line}) to its live entrypoint, then run a cross-tenant differential: tenant A's own ${o.model} (control) vs tenant B's ${o.model} id${o.secondaryFkFields.length ? ` / ${o.secondaryFkFields.join(', ')}` : ''} under tenant A's session (variant).`,
-      inspectSignal: `Variant returns or mutates tenant B's ${o.model} (2xx + foreign tenant data / persisted cross-tenant binding) where a ${missing} check should deny.`,
+      controlVsVariant: entry ? `Entrypoint pre-bound from the static route matrix (${bindingKind}): ${entry} reaches ${o.enclosingSymbol} (${normRel(o.file)}:${o.line}). Run a cross-tenant differential on it: ${fkVariant}`
+        : `Map ${o.enclosingSymbol} (${normRel(o.file)}:${o.line}) to its live entrypoint, then run a cross-tenant differential: ${fkVariant}`,
+      inspectSignal: `Variant returns or mutates tenant B's ${o.model} (2xx + foreign tenant data / persisted cross-tenant binding) where a ${missing} check should deny.`, ...(actionId ? { actionId } : {}),
     }
     out.push({
-      id: `wb_det_dao_${out.length + 1}`, ...(unit ? { appId: unit.appId } : o.appId ? { appId: o.appId } : {}), ...(origin ? { origin } : {}),
+      id: `wb_det_dao_${out.length + 1}`, ...(unit ? { appId: unit.appId } : o.appId ? { appId: o.appId } : {}), ...(origin ? { origin } : {}), ...bound,
       file: normRel(o.file), line: o.line, sinkKind: 'db_query_or_orm', ownershipCheck: `missing:${missing}`, assetKey: 'tenant_isolation', category: 'tenant_isolation',
       priority: OBLIGATION_PRIORITY[o.severity], evidenceSource: 'data_access_obligation', anomalyKind: o.kind, authState: 'cross_tenant', verificationHint,
-      summary: `${o.kind}: ${o.summary}`.slice(0, 200), detail: [o.summary, `[${o.language} ${o.model} in ${o.enclosingSymbol}]`, o.siblingScoped ?? '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600),
+      summary: `${o.kind}: ${o.summary}`.slice(0, 200), detail: [o.summary, `[${o.language} ${o.model} in ${o.enclosingSymbol}]`, bindingNote ?? '', o.siblingScoped ?? '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600),
     })
   }
   return out
@@ -699,7 +704,7 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   }
   const rankedUnits = [...allUnits].sort((a, b) => unitSignalScore(b) - unitSignalScore(a) || (a.appId < b.appId ? -1 : a.appId > b.appId ? 1 : 0))
   const selectedUnits = rankedUnits.slice(0, budgets.maxAppShards), droppedAppIds = rankedUnits.slice(budgets.maxAppShards).map(u => u.appId)
-  const deterministicHypotheses = promoteDeterministicHypotheses({ units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, obligations: input.obligations, allowedOrigins: normOrigins })
+  const deterministicHypotheses = promoteDeterministicHypotheses({ units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, obligations: input.obligations, staticRoutes: input.staticRoutes, allowedOrigins: normOrigins })
   // v10 repo-root jail: other units / repos are readable only through a shard's workspace dependency closure.
   const workspaceUnitRoots = [...new Set([
     ...allUnits.map(u => u.relRoot), ...listWorkspaceSubApps(repoRoot, '').map(x => x.relRoot),
