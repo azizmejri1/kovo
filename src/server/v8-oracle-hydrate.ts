@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto'
 import { parseBodyFromCarrierText, type WireCredentialProvenance } from './host-fact-log.ts'
-import { isHttp2xx as is2xx } from './kernel/fact-graph/predicates.ts'
+import { isHttp2xx as is2xx, isHttpAuthDenied, isHttpDeniedOrNotFound } from './kernel/fact-graph/predicates.ts'
 import { ROLE_RANK, normalizeRole, parseRoleMemberships, resolvePersonaIdentity, routeFamily, stepReadsState, type RoleName } from './oracle-invariants.ts'
 import type { ProofReceipt } from './proof-receipt.ts'
 import {
@@ -1014,7 +1014,7 @@ export function isControlDeniedAction(entry: HydratableEntry, preChainControlIds
   if (!fam || !actor) return false
   return preChainControlIds.some(cid => {
     const c = entriesById.get(cid)
-    return Boolean(c && c.exchangeId !== entry.exchangeId && c.step.arm === 'control' && (c.step.status === 403 || (c.step.status === 401 && sig)) && c.step.method.toUpperCase() === entry.step.method.toUpperCase() && routeFamily(c.step.route ?? c.step.pathAndQuery) === fam && (actorOfEntry(c) ?? '').trim().toLowerCase() === actor)
+    return Boolean(c && c.exchangeId !== entry.exchangeId && c.step.arm === 'control' && isHttpAuthDenied(c.step.status) && (sig || c.step.status === 403) && c.step.method.toUpperCase() === entry.step.method.toUpperCase() && routeFamily(c.step.route ?? c.step.pathAndQuery) === fam && (actorOfEntry(c) ?? '').trim().toLowerCase() === actor)
   })
 }
 const CREDIT_KEYS = ['credited', 'deposited', 'depositamount', 'deposit_amount', 'deposit', 'credit', 'amount', 'amountcents', 'amount_cents', 'delta'] as const
@@ -1234,7 +1234,6 @@ const V8_VALID_FAMILIES: readonly V8OracleFamily[] = [
   'cryptographic_scope_replay', 'parser_cache_differential', 'cross_surface_pivot',
 ]
 const V8_VALID_FAMILY_SET: ReadonlySet<string> = new Set(V8_VALID_FAMILIES)
-const DAG_DENIED_CTRL_STATUSES: ReadonlySet<number> = new Set([401, 403, 404])
 const DAG_ABLATION_DENIED_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 409, 412, 422])
 const DAG_CAP_RE = /^cap:[A-Za-z0-9._:-]{1,180}$/
 const DAG_SHA256_RE = /^[0-9a-f]{64}$/
@@ -1354,7 +1353,7 @@ export function partitionNonCausalControlHops<H extends DagHopLike, E extends Da
     const isRb = !isCtrl && entries.every(e => postRbSet.has(e.exchangeId) && stepReadsState(e.step) && (e.step.arm === 'control' || e.step.evidenceRole === 'post_chain_readback' || e.evidenceRole === 'post_chain_readback' || (isFiniteTs(e.timestampMs) && termMaxTs !== null && e.timestampMs >= termMaxTs)))
     if (!isCtrl && !isRb) continue
     excluded.add(hop.hopId)
-    if (isCtrl) for (const e of entries) if (typeof e.step.status === 'number' && DAG_DENIED_CTRL_STATUSES.has(e.step.status)) demotedCtrls.push(e.exchangeId)
+    if (isCtrl) for (const e of entries) if (isHttpDeniedOrNotFound(e.step.status)) demotedCtrls.push(e.exchangeId)
   }
   if (excluded.size === 0) return { causalReceipt: receipt, excludedControlHopIds: [], explicitEdgeCount }
   const keep = (e: E) => !excluded.has(e.fromHopId) && !excluded.has(e.toHopId)
@@ -1545,7 +1544,7 @@ export function diagnoseRejectedTerminalControls<T extends DagEntryLike>(
     const reasons: string[] = [], st = c.step.status, cRaw = actorOfEntry(c), isCap = Boolean(cRaw?.startsWith('cap:')), anon401 = !cRaw || ANON_HANDLE_RE.test(cRaw) || (isCap && cRaw !== termRawActor)
     if (nonTermExSet.has(c.exchangeId)) reasons.push('in_non_terminal_hop')
     if (c.step.arm !== 'control' && c.replayAttempt !== 'ablation_control') reasons.push(`arm=${c.step.arm} (pass arm:'control')`)
-    if (!(typeof st === 'number' && (DAG_DENIED_CTRL_STATUSES.has(st) || (termAblationIds.has(c.exchangeId) && DAG_ABLATION_DENIED_STATUSES.has(st))))) reasons.push(`status=${st ?? 'null'} (need 401/403/404)`)
+    if (!(isHttpDeniedOrNotFound(st) || (typeof st === 'number' && termAblationIds.has(c.exchangeId) && DAG_ABLATION_DENIED_STATUSES.has(st)))) reasons.push(`status=${st ?? 'null'} (need 401/403/404)`)
     const peer = Boolean(hopCount >= 2 && hasExplicitVerifiedTermEdge && st === 403 && termEx && hasForeignTenantData && !hasAuthorityInTenant({ actor: cRaw, role: resolveEntryIdentity(c).role, roleLabel: c.actorRoleLabel }, termTargetTenant).authorized && h.probeTenantOf(c, capIdx) && h.probeTenantOf(c, capIdx) === h.probeTenantOf(termEx, capIdx) && cleanExactPath(cp) === cleanExactPath(termEx.step.pathAndQuery ?? termEx.step.route ?? ''))
     if ((isCap && cRaw !== termRawActor && !h.isLoginCap(cRaw!, capIdx)) || (termAuthd && !(st === 401 && anon401) && (!termEx || (!h.sameCredIdentity(c, termEx, capIdx) && !peer)))) reasons.push('cred_identity_mismatch')
     else if (st === 401 && termAuthd && anon401) reasons.push('anon_401_for_authd_terminal')

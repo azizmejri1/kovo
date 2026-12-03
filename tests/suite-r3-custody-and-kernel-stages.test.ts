@@ -2137,5 +2137,53 @@ describe('proof-kernel carrier normalizer, control, publicness, and differential
         `exchange carrying ${param} must not be classified as a bare anonymous ablation`,
       )
     }
+
+    // Cut C5e fail-closed hardening: case-variant duplicate header with trailing empty value must never mask an auth/bypass/synth header.
+    const dupHeaderControl = {
+      id: 'ctl-dup-case-empty',
+      method: 'GET',
+      route: '/admin',
+      pathAndQuery: '/admin',
+      status: 401,
+      actorHandle: null,
+      actorRole: null,
+      actorAuth: 'unknown',
+      requestHeaders: { 'X-Middleware-Subrequest': 'sabotage-marker', 'x-middleware-subrequest': '' },
+    }
+    const bareAnonProbe = {
+      id: 'prb-bare-anon',
+      method: 'GET',
+      route: '/admin',
+      pathAndQuery: '/admin',
+      status: 200,
+      actorHandle: null,
+      actorRole: null,
+      actorAuth: 'unknown',
+      requestHeaders: {},
+    }
+    assert.equal(isBareAnonymousAblationExchange(dupHeaderControl, 'GET', '/admin'), false)
+    const dupRes = assertLegitimateControl({
+      spec: authBypassSpec,
+      control: dupHeaderControl,
+      probe: bareAnonProbe,
+      allEntries: [dupHeaderControl, bareAnonProbe],
+      requireAnonymousAblation: true,
+    })
+    assert.equal(dupRes.ok, false)
+    assert.equal(dupRes.rejectedBy, 'self_sabotaged_control')
+
+    const dupSynthControl = {
+      ...dupHeaderControl,
+      id: 'ctl-dup-synth-empty',
+      requestHeaders: { Authorization: 'Bearer kovo-synth-invalid-1', authorization: '' },
+    }
+    const dupSynthRes = assertLegitimateControl({
+      spec: authBypassSpec,
+      control: dupSynthControl,
+      probe: bareAnonProbe,
+      allEntries: [dupSynthControl, bareAnonProbe],
+    })
+    assert.equal(dupSynthRes.ok, false)
+    assert.equal(dupSynthRes.rejectedBy, 'self_sabotaged_control')
   })
 })
