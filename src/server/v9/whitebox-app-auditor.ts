@@ -23,7 +23,7 @@ import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './p
 import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap } from './whitebox-hypothesis-selection.ts'
 
 import { belongsToApp, normalizeOrigins, parseRouteToken, policyLeadsEnabled, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
-import { extractPolicyModel, type ExtractedRolePremise } from '../discovery/audit/policy-model-extractor.ts'
+import { extractPolicyModel, type ExtractedRolePremise, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 
 export { READ_APP_FILES_TOOL_NAME }
 export { parseRouteToken, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
@@ -113,6 +113,8 @@ export interface ShardedAppAuditResult {
   readonly droppedItems?: number // C11-A: malformed items dropped across all shards (count only)
   /** v10: obligation dossiers promoted / dropped by the (obligation-scaled) hypothesis cap (truncation telemetry). */
   readonly obligationsPromoted?: number; readonly obligationsDropped?: number
+  /** v10 P3: structured diagnostic when the static policy-model pass faulted (audit continued with zero policy leads). */
+  readonly policyModelError?: string
 }
 export interface ResolvedShardedBudgets {
   readonly maxFilesPerApp: number; readonly maxCharsPerApp: number; readonly orgMaxFiles: number; readonly orgMaxChars: number
@@ -601,7 +603,8 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   const rankedUnits = [...allUnits].sort((a, b) => unitSignalScore(b) - unitSignalScore(a) || (a.appId < b.appId ? -1 : a.appId > b.appId ? 1 : 0))
   const selectedUnits = rankedUnits.slice(0, budgets.maxAppShards), droppedAppIds = rankedUnits.slice(budgets.maxAppShards).map(u => u.appId)
   // v10 P3 (default OFF behind KOVO_V10_POLICY_LEADS): whole-app policy model -> sibling RBAC divergence leads with explicit role premises.
-  const policyLeads = policyLeadsEnabled(input.env ?? process.env) ? extractPolicyModel({ repoRoot, env: input.env ?? process.env }).missingGuardLeads : []
+  const policy = policyLeadsEnabled(input.env ?? process.env) ? extractPolicyLeadsFailSafe(repoRoot, input.env ?? process.env) : { leads: [] }
+  const policyLeads = policy.leads
   const deterministicHypotheses = promoteDeterministicHypotheses({
     units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, obligations: input.obligations, staticRoutes: input.staticRoutes, allowedOrigins: normOrigins, policyLeads,
   })
@@ -668,7 +671,8 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   const appShardsSucceeded = shardResults.filter(r => r.status === 'ok' || r.status === 'recovered_truncated').length
   const parseFailures = shardResults.filter(r => r.status === 'parse_error').length
   const failed = shardResults.filter(r => r.status === 'parse_error' || r.status === 'driver_error' || r.status === 'aborted')
-  const error = failed.length > 0 ? `${failed.length}/${shardResults.length} app shard(s) failed: ${failed.map(r => `${r.appId} (${r.status}${r.error ? `: ${r.error}` : ''})`).join('; ')}`.slice(0, 400) : undefined
+  const shardError = failed.length > 0 ? `${failed.length}/${shardResults.length} app shard(s) failed: ${failed.map(r => `${r.appId} (${r.status}${r.error ? `: ${r.error}` : ''})`).join('; ')}`.slice(0, 400) : undefined
+  const error = [shardError, policy.error ? `policy_model: ${policy.error}` : undefined].filter(Boolean).join('; ') || undefined
   const obligationDossiers = deterministicHypotheses.filter(h => h.evidenceSource === 'data_access_obligation').length
   const hypothesisCap = resolveShardedHypothesisCap({ appCount: allUnits.length, budgetUsd: input.budgetUsd, explicit: input.maxHypotheses, env: input.env, obligationCount: obligationDossiers })
   const merged = deduplicateAndSelectDossiers([...deterministicHypotheses, ...outcomes.flatMap(o => o.hypotheses)], hypothesisCap, allUnits.length > 1, deterministicHypotheses.length)
@@ -689,5 +693,18 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
     ...(error ? { error } : {}),
     ...(shardResults.some(r => (r.droppedItems ?? 0) > 0) ? { droppedItems: shardResults.reduce((acc, r) => acc + (r.droppedItems ?? 0), 0) } : {}),
     ...(obligationDossiers > 0 ? { obligationsPromoted, obligationsDropped: Math.max(0, obligationDossiers - obligationsPromoted) } : {}),
+    ...(policy.error ? { policyModelError: policy.error } : {}),
+  }
+}
+
+/**
+ * v10 P3: the policy model is a static-analysis pass, so it must never abort the sharded audit. A fault degrades to
+ * zero policy leads plus a structured `policy_model:` diagnostic (same shape as the chunked pipeline), never a throw.
+ */
+function extractPolicyLeadsFailSafe(repoRoot: string, env: Readonly<Record<string, string | undefined>>): { readonly leads: readonly MissingRoleGuardLead[]; readonly error?: string } {
+  try {
+    return { leads: extractPolicyModel({ repoRoot, env }).missingGuardLeads }
+  } catch (err) {
+    return { leads: [], error: (err instanceof Error ? err.message : String(err)).slice(0, 220) }
   }
 }
