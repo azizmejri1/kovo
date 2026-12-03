@@ -9,6 +9,22 @@
  * Strict privacy invariant: NEVER stores raw cookies, Authorization headers, API keys, CSRF token
  * values, or secrets (reuses `redact` / `redactJsonValue` / `redactSignedUrlQueryParams`).
  */
+import {
+  boundaryError,
+  defaultRuntimeEnv,
+  err,
+  flatMapResult,
+  isErr,
+  mapResult,
+  ok,
+  RunScope,
+  tryResult,
+  tryResultAsync,
+  unwrapOr,
+  type KovoBoundaryError,
+  type Result,
+  type RuntimeEnv,
+} from '../core/fx/index.ts'
 import { normalizeRouteTemplate } from '../core/url/route-template.ts'
 import { redact, redactJsonValue, redactSignedUrlQueryParams, SENSITIVE_HTTP_HEADER_RE, type NamedSecret } from '../redact.ts'
 import { registerRunDisposer } from '../run-disposers.ts'
@@ -160,10 +176,23 @@ function buildJsonShape(node: unknown, depth: number, secrets: readonly NamedSec
   return '<unknown>'
 }
 
-function tryParseJson(raw: string): unknown {
+function jsonEnvelope(raw: string): Result<string, KovoBoundaryError> {
   const trimmed = raw.trim()
-  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return undefined
-  try { return JSON.parse(trimmed.slice(0, MAX_PARSE_BYTES)) } catch { return undefined }
+  return trimmed && (trimmed[0] === '{' || trimmed[0] === '[')
+    ? ok(trimmed)
+    : err(boundaryError('invalid_envelope', 'body is not a JSON object or array'))
+}
+
+/** Result-typed JSON capture parse. The parser error is deliberately not retained (it can echo body bytes). */
+function parseWireJson(raw: string): Result<unknown, KovoBoundaryError> {
+  return flatMapResult(jsonEnvelope(raw), trimmed => tryResult(
+    (): unknown => JSON.parse(trimmed.slice(0, MAX_PARSE_BYTES)),
+    () => boundaryError('invalid_envelope', 'malformed JSON body'),
+  ))
+}
+
+function tryParseJson(raw: string): unknown {
+  return unwrapOr(parseWireJson(raw), undefined)
 }
 
 function isTrpcShape(path: string, headers: WireProtocolHeaders, parsed: unknown): boolean {
@@ -291,21 +320,44 @@ export class WireTemplateCatalog {
   private readonly exemplars = new Map<string, WireExemplar>()
   private readonly maxExemplars: number
   private readonly listeners = new Set<(exemplar: WireExemplar) => void>()
+  private readonly runtime: RuntimeEnv
+  private readonly scope = new RunScope()
+  private lastRecordedAt: number | null = null
 
-  constructor(opts: { readonly maxExemplars?: number } = {}) {
+  constructor(opts: { readonly maxExemplars?: number; readonly runtime?: RuntimeEnv } = {}) {
     this.maxExemplars = Math.max(16, opts.maxExemplars ?? DEFAULT_MAX_EXEMPLARS)
+    this.runtime = opts.runtime ?? defaultRuntimeEnv()
+    // Run teardown drops subscribers so run-scoped listeners never outlive the run.
+    this.scope.defer(() => { this.listeners.clear() })
   }
 
   get size(): number {
     return this.exemplars.size
   }
 
+  /** Clock time (from the injected `RuntimeEnv`) of the last stored or upgraded exemplar. */
+  get lastRecordedAtMs(): number | null {
+    return this.lastRecordedAt
+  }
+
+  /** True once the catalog was disposed; captured exemplars stay readable but recording stops. */
+  get disposed(): boolean {
+    return this.scope.disposed
+  }
+
+  /** Idempotent run teardown: clears listeners and refuses further captures (fail-closed). */
+  dispose(): Promise<void> {
+    return this.scope.dispose()
+  }
+
   onRecord(listener: (exemplar: WireExemplar) => void): () => void {
+    if (this.scope.disposed) return () => {}
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
 
   record(input: WireExemplarCaptureInput): WireExemplar | null {
+    if (this.scope.disposed) return null
     const origin = input.origin.trim().toLowerCase()
     if (!origin.startsWith('http://') && !origin.startsWith('https://')) return null
     const method = input.method.trim().toUpperCase() || 'GET'
@@ -313,9 +365,8 @@ export class WireTemplateCatalog {
     const { path, pathTemplate } = sanitizePath(input.path, secrets)
     const protocolHeaders = extractSafeProtocolHeaders(input.requestHeaders, secrets)
     const redactedBodySkeleton = buildRedactedBodySkeleton(input.requestBody, path, protocolHeaders, secrets)
-    const respJson = typeof input.responseBody === 'string' ? tryParseJson(input.responseBody) : undefined
-    const extractedEntityIds = respJson !== undefined
-      ? extractDeepEntityIds(respJson, { path: pathTemplate, secrets })
+    const extractedEntityIds = typeof input.responseBody === 'string'
+      ? unwrapOr(mapResult(parseWireJson(input.responseBody), json => extractDeepEntityIds(json, { path: pathTemplate, secrets })), [])
       : []
     const personaLabel = input.personaLabel?.trim() || 'browser'
     const exemplar: WireExemplar = {
@@ -341,12 +392,14 @@ export class WireTemplateCatalog {
     if (prev) {
       if (exemplarRichness(exemplar) > exemplarRichness(prev)) {
         this.exemplars.set(key, exemplar)
+        this.lastRecordedAt = this.runtime.now()
         for (const fn of this.listeners) fn(exemplar)
       }
       return this.exemplars.get(key)!
     }
     if (this.exemplars.size >= this.maxExemplars) return null
     this.exemplars.set(key, exemplar)
+    this.lastRecordedAt = this.runtime.now()
     for (const fn of this.listeners) fn(exemplar)
     return exemplar
   }
@@ -390,9 +443,18 @@ export class WireTemplateCatalog {
 
 /** Run-scoped catalog registry so browser discovery feeds the live run's catalog without extra coordinator coupling. */
 const runWireCatalogs = new Map<string, WireTemplateCatalog>()
-registerRunDisposer('v9-wire-template-catalog', runId => {
+
+function releaseRunWireCatalog(runId: string): void {
+  const catalog = runWireCatalogs.get(runId)
   runWireCatalogs.delete(runId)
-})
+  if (!catalog) return
+  void tryResultAsync(() => catalog.dispose(), cause => boundaryError('internal_error', 'wire catalog disposal failed', { cause }))
+    .then(result => {
+      if (isErr(result)) console.warn(`[v9-wire-template-catalog] run ${runId}: ${result.error.message}`)
+    })
+}
+
+registerRunDisposer('v9-wire-template-catalog', releaseRunWireCatalog)
 
 export function registerRunWireCatalog(runId: string, catalog: WireTemplateCatalog): void {
   const key = runId.trim()
@@ -406,5 +468,5 @@ export function getRunWireCatalog(runId: string | null | undefined): WireTemplat
 
 export function unregisterRunWireCatalog(runId: string | null | undefined): void {
   const key = runId?.trim()
-  if (key) runWireCatalogs.delete(key)
+  if (key) releaseRunWireCatalog(key)
 }
