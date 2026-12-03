@@ -273,7 +273,7 @@ test('3: SpecialistAuditors route to reasoning pool with tactical fallback, run 
   // ProofSynthesizer structural fail-closed validation + Tier-2 escalation
   assert.equal(validateSynthesizedVerifyScript('').ok, false)
   assert.equal(validateSynthesizedVerifyScript('console.log(1)').ok, false)
-  const validScript = 'export default async function (ctx) { const ch = ctx.chain("c1", "ssrf"); return ctx.result({ title: "t", severity: "high", description: "d" }) }'
+  const validScript = 'export default async function (ctx) { const ch = ctx.chain("c1", "ssrf"); const s = await ch.step("/api/webhooks/test", { method: "POST" }); await ch.prove({ terminalExchange: s, claimedImpact: "SSRF verified" }); return ctx.result({ title: "t", severity: "high", description: "d" }) }'
   assert.equal(validateSynthesizedVerifyScript(validScript).ok, true)
 
   const market = new LeadMarket()
@@ -352,7 +352,7 @@ test('4: OPTION7_PI_TOOLS exposes mint_canary, check_canary, browser_verify, and
       if (req.turn === 2) return [{ tool: 'check_canary', token: mintedToken }]
       if (req.turn === 3) return [{ tool: 'browser_verify', url: `${ORIGIN}/preview`, expectedSentinel: 'kovo_xss_sentinel_1' }]
       if (req.turn === 4) {
-        return [{ tool: 'submit_verify_script', vulnClass: 'ssrf', script: 'export default async function (ctx) { const h = await ctx.oob.mint("ssrf"); return ctx.result({ title: "ssrf", severity: "high", description: h.token }) }' }]
+        return [{ tool: 'submit_verify_script', vulnClass: 'ssrf', script: 'export default async function (ctx) { const h = await ctx.oob.mint("ssrf"); ctx.expect.oob(h, true); return ctx.result({ title: "ssrf", severity: "high", description: h.token }) }' }]
       }
       return [{ tool: 'complete', summary: 'done' }]
     },
@@ -458,7 +458,7 @@ const W3_ROUTE = (method: string, pathTemplate: string): GridRoute => ({
   isMutation: method !== 'GET', isAuthInfra: false, authoritative: true,
 })
 const W3_ROUTES: GridRoute[] = Array.from({ length: 24 }, (_, i) => W3_ROUTE(i % 2 === 0 ? 'GET' : 'POST', `/api/w3res${i}/:id`))
-const W3_VALID_SCRIPT = 'export default async function (ctx) { const ch = ctx.chain("c1", "authz"); return ctx.result({ title: "t", severity: "high", description: "d" }) }'
+const W3_VALID_SCRIPT = 'export default async function (ctx) { const ch = ctx.chain("c1", "authz"); const s = await ch.step("/x", { method: "POST" }); await ch.prove({ terminalExchange: s, claimedImpact: "verified" }); return ctx.result({ title: "t", severity: "high", description: "d" }) }'
 
 test('W3-4: high-confidence leads escalate to Tier-2 after ONE kernel reject; low-confidence leads keep the 2-reject threshold', () => {
   assert.equal(HIGH_CONFIDENCE_LEAD_EVIDENCE, 0.7)

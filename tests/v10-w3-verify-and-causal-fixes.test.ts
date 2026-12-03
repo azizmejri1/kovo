@@ -435,7 +435,8 @@ test('OSS dogfood target plugins emit 128-bit kovo_tc_ canaries, oss-dogfood-vm 
     } as never,
     failedTrace: [],
   })
-  assert.ok(brief.includes('REQUIRED `terminalExchangeId`') && brief.includes('never `anon`'))
+  assert.ok(brief.includes('ctx.prove_access_boundary') && brief.includes('never `anon`'))
+  assert.ok(!brief.includes('verify_chain') && !brief.includes('code_graph'))
 
   // 4) isLeadEligibleForEscalation: >=0.7 escalates at 1 reject; <0.7 still requires >=2
   assert.equal(isLeadEligibleForEscalation({ escalated: false, kernelRejects: 1, missingEvidenceHistory: ['r1'], evidenceStrength: 0.7 }), true)

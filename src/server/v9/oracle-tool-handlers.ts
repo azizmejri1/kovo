@@ -9,16 +9,22 @@
  *     strictly evaluated fail-closed through `runAgentScriptProof` (`HostFactLog` + `TerminalOracleRegistry`)
  *   - `code_graph`: run-scoped, zero-shell `CodeGraphPort` queries over the jailed repo root (`code-graph-tool.ts`)
  */
+import { createHash, randomUUID } from 'node:crypto'
+import { findingSeverities, httpMethods, type Finding } from '../../domain.ts'
+import type { DeclarativeReplaySpec } from '../../replay-spec.ts'
 import type { Grant } from '../boundary/transport/broker.ts'
 import { getOrCreatePrincipalCustodyStore } from '../boundary/custody/principal.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
-import type { Assignment, Run } from '../store.ts'
-import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
+import type { ReplayProofReceiptRow } from '../storage/schema.ts'
+import type { AgentScriptProofRecord, Assignment, Run } from '../store.ts'
+import { agentProofAttribution, serializeCompositeProofReceiptRow } from '../verify/inline/exec-verify.ts'
+import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof, type AgentScriptProofResult } from '../verify/script/agent-script-proof.ts'
 import { resolveScopedBrowserDriverForVerify } from '../verify/script/verify-support.ts'
 import type { CrownJewelAsset } from './asset-triage.ts'
 import { createCodeGraphToolSession, type CodeGraphToolAction, type CodeGraphToolSession } from './code-graph-tool.ts'
+import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf } from './finding-narrative.ts'
 import type { V9LiveMetrics, V9LiveSeamHost } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import { validateSynthesizedVerifyScript } from './proof-synthesizer.ts'
@@ -106,13 +112,171 @@ export interface SubmitVerifyScriptOutcome {
   readonly failedStage?: string
   /** Enum-safe rejecting component; absent when confirmed. */
   readonly rejectedBy?: string
+  /** Bounded, redacted stderr snippet from the failed script attempt (never contains raw secrets). */
+  readonly stderrPreview?: string
+  /** Concise SDK usage hint surfaced on preflight / claims_missing / script execution rejections. */
+  readonly usageHint?: string
 }
+
+const SUBMIT_SCRIPT_USAGE_HINT =
+  "Use `const ch = ctx.chain('id', '<vuln_class>')` (BOTH args required), `ch.control(...)`, `ch.step(...)`, `await ch.prove({ control, terminalExchange, claimedImpact })` (or `ctx.prove_access_boundary` / `ctx.prove_persisted_mutation` / `ctx.expect.*`), and `return ctx.result({ title })`."
 
 /** Host-preflight rejections that never reach the kernel (fixed codes, never derived from script or reason text). */
 const SUBMIT_PREFLIGHT_REJECT_CODES = {
   INVALID_VERIFY_SCRIPT: { failedStage: 'script_validation_failed', rejectedBy: 'host_preflight' },
   VERIFY_SCRIPT_CAP_REACHED: { failedStage: 'script_submission_cap_reached', rejectedBy: 'host_budget' },
 } as const satisfies Record<string, V9VerifyRejectCodes>
+
+const VALID_PERSONA_HANDLE_RE = /^[a-zA-Z0-9._:-]{1,64}$/
+const SCRIPT_DIAG_HINT_REASONS: ReadonlySet<string> = new Set(['claims_missing', 'script_failed', 'invalid_result', 'receipt_unbuildable'])
+
+function extractRedactedScriptDiagnostics(
+  proof: AgentScriptProofResult,
+  secrets: readonly NamedSecret[],
+): { readonly stderrPreview?: string; readonly usageHint?: string } {
+  const rawStderr = proof.verdict.stderrPreview?.trim()
+    || proof.verdict.attempts.map(a => (typeof a.stderr === 'string' ? a.stderr.trim() : '')).filter(Boolean).join('\n')
+  const stderrPreview = rawStderr ? redact(rawStderr, secrets).trim().slice(0, 400) : ''
+  const rawHint = proof.verdict.usageHint?.trim()
+    || (SCRIPT_DIAG_HINT_REASONS.has(proof.verdict.reason) ? SUBMIT_SCRIPT_USAGE_HINT : '')
+  const usageHint = rawHint ? redact(rawHint, secrets).trim().slice(0, 320) : ''
+  return { ...(stderrPreview ? { stderrPreview } : {}), ...(usageHint ? { usageHint } : {}) }
+}
+
+const toSingleScriptReceiptRow = (
+  single: NonNullable<AgentScriptProofResult['receipt']>,
+): ReplayProofReceiptRow => ({
+  receipt: {
+    vulnClass: single.receipt.vulnClass, target: single.receipt.target, exchangeIds: single.receipt.exchangeIds,
+    oobEventIds: single.receipt.oobEventIds, browserTraceIds: single.receipt.browserTraceIds, claimedDelta: single.receipt.claimedDelta,
+  },
+  verification: {
+    confirmed: single.verification.confirmed, vulnClass: single.verification.vulnClass, rule: single.verification.rule,
+    reason: single.verification.reason, observed: single.verification.observed, expected: single.verification.expected,
+  },
+})
+
+function buildScriptProofReplaySpec(input: {
+  readonly origin: string; readonly title: string; readonly vulnClass: string; readonly severity: Finding['severity']
+  readonly attribution: ReturnType<typeof agentProofAttribution>; readonly story: ReturnType<typeof composeKernelFindingNarrative>
+  readonly method: string; readonly pathAndQuery: string; readonly script: string; readonly scriptSha256: string
+  readonly exchangeIds: readonly string[]; readonly transcriptDigests: readonly string[]; readonly artifactId: string
+  readonly transcript: ReturnType<typeof replayTranscriptExchangesOf>; readonly secrets: readonly NamedSecret[]
+}): DeclarativeReplaySpec {
+  const normMethod = (raw: string): typeof httpMethods[number] => {
+    const up = raw.trim().toUpperCase()
+    return (httpMethods as readonly string[]).includes(up) ? (up as typeof httpMethods[number]) : 'GET'
+  }
+  const normPath = (raw: string): string => {
+    const cleaned = raw.trim()
+    if (!cleaned || cleaned.startsWith('//')) return '/'
+    return cleaned.startsWith('/') ? cleaned.slice(0, 2048) : `/${cleaned}`.slice(0, 2048)
+  }
+  const baseList = input.transcript.length > 0
+    ? input.transcript.slice(0, 8)
+    : [{ origin: input.origin, method: input.method, pathAndQuery: input.pathAndQuery, status: 200, personaHandle: null, sessionRole: null }]
+  const paired = baseList.length >= 2 ? baseList : [baseList[0]!, baseList[0]!]
+  const hasExplicitControl = paired.some(ex => ex.sessionRole === 'control')
+  const hasExplicitProbe = paired.some(ex => ex.sessionRole !== 'control')
+  const steps = paired.map((ex, idx) => {
+    const role: 'control' | 'probe' = hasExplicitControl && hasExplicitProbe
+      ? (ex.sessionRole === 'control' ? 'control' : 'probe')
+      : (idx === 0 ? 'control' : 'probe')
+    const pHandle = typeof ex.personaHandle === 'string' ? ex.personaHandle.trim() : ''
+    const validPersona = pHandle && pHandle.toLowerCase() !== 'anon' && pHandle.toLowerCase() !== 'anonymous' && VALID_PERSONA_HANDLE_RE.test(pHandle) ? pHandle : undefined
+    return {
+      id: `proof_${idx + 1}`,
+      role,
+      description: `${normMethod(ex.method)} ${normPath(ex.pathAndQuery)} (agent script proof)`.slice(0, 400),
+      ...(typeof ex.status === 'number' && ex.status >= 100 && ex.status <= 599 ? { expectedStatus: ex.status } : {}),
+      request: {
+        origin: ex.origin || input.origin, method: normMethod(ex.method), pathAndQuery: normPath(ex.pathAndQuery),
+        followRedirects: false, ...(validPersona ? { persona: validPersona } : {}),
+      },
+    }
+  })
+  return {
+    version: 1, kind: 'http_chain', spaCatchallControl: false, origin: input.origin,
+    title: redact(input.title, input.secrets).slice(0, 200),
+    category: input.attribution.category, cwe: input.attribution.cwe, severity: input.severity,
+    severityRationale: `Confirmed by a Layer-3 kovo_verify script evaluated fail-closed by the confirmation kernel (${input.attribution.label}).`.slice(0, 800),
+    impact: redact(input.story.impact, input.secrets).slice(0, 1200),
+    remediation: redact(input.story.remediation, input.secrets).slice(0, 1500),
+    recheckInstructions: redact(input.story.recheck, input.secrets).slice(0, 1000),
+    agentScript: {
+      kind: 'agent_script', runtime: 'ts', script: redact(input.script, input.secrets).slice(0, 64 * 1024),
+      scriptSha256: input.scriptSha256, verdict: 'confirmed', vulnClass: input.vulnClass.slice(0, 64),
+      exchangeIds: [...input.exchangeIds].slice(0, 64), transcriptDigests: input.transcriptDigests.slice(0, 4),
+      receiptArtifactId: input.artifactId, confirmedAt: Date.now(),
+    },
+    steps,
+  }
+}
+
+function persistConfirmedScriptProofFinding(input: {
+  readonly host: V9LiveSeamHost; readonly run: Run; readonly assignment: Assignment
+  readonly proof: AgentScriptProofResult; readonly script: string; readonly vulnClassHint?: string
+  readonly reason: string; readonly approvedOrigins: readonly string[]; readonly secrets: readonly NamedSecret[]
+}): string {
+  const { host, run, assignment, proof, script, approvedOrigins, secrets } = input
+  const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
+  const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
+  const rawReceiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : toSingleScriptReceiptRow(single!)
+  const transcript = replayTranscriptExchangesOf(proof)
+  const termHop = comp ? (comp.receipt.hops.find(h => h.hopId === comp.receipt.terminalImpact.terminalHopId) ?? comp.receipt.hops[comp.receipt.hops.length - 1]) : null
+  const termOrigin = termHop?.target.origin ?? single?.receipt.target.origin ?? transcript.at(-1)?.origin ?? approvedOrigins[0] ?? run.candidates?.[0]?.origin ?? 'http://127.0.0.1'
+  const termMethod = termHop?.target.method ?? single?.receipt.target.method ?? transcript.at(-1)?.method ?? 'POST'
+  const termPath = comp?.verification.terminalEndpoint ?? termHop?.target.pathAndQuery ?? single?.receipt.target.pathAndQuery ?? transcript.at(-1)?.pathAndQuery ?? '/'
+  const rawVulnClass = comp?.receipt.terminalVulnClass ?? single?.receipt.vulnClass ?? input.vulnClassHint?.trim() ?? proof.vulnClass ?? 'broken_access_control'
+  const shape = kernelReceiptShape(rawReceiptRow, transcript.map(ex => ex.personaHandle))
+  const vulnClass = kernelFindingVulnClass({ vulnClass: rawVulnClass, hopActors: shape.hopActors, method: termMethod, path: termPath, exchanges: transcript })
+  const attribution = agentProofAttribution(vulnClass)
+  const findingId = randomUUID()
+  const linked = linkReceiptExchangeIds(rawReceiptRow, transcript, ex =>
+    host.storage.recordExchange({ runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision, ...brokerExchangeRowInput(ex), secrets }).id,
+  )
+  const receiptRow = linked.row
+  const exchangeIds = [...new Set([...receiptRow.receipt.exchangeIds.filter(id => linked.persistedIds.includes(id)), ...linked.persistedIds])].slice(0, 16)
+  const story = composeKernelFindingNarrative({ vulnClass, attribution, method: termMethod, path: termPath, ...shape, exchanges: transcript })
+  const artifact = host.storage.addArtifact(
+    run, assignment, 'replay', `v10 script-verified · ${termMethod.toUpperCase()} ${termPath}`,
+    JSON.stringify({ vulnClass, origin: termOrigin, method: termMethod, path: termPath, receipt: receiptRow, exchangeIds, kernelReason: input.reason }, null, 2),
+    `v10-script-verify:${findingId}`, secrets,
+  )
+  const scriptSha256 = createHash('sha256').update(script).digest('hex')
+  const proofRecord: AgentScriptProofRecord = {
+    replaySpecId: '', findingId, verdict: 'confirmed', runtime: 'ts', scriptSha256,
+    artifactId: artifact.id, receipt: receiptRow, createdAt: Date.now(),
+  }
+  const origins = [...new Set([termOrigin, ...(comp?.receipt.hops.map(h => h.target.origin).filter(Boolean) ?? [])])]
+  const rawSev = (proof.severity ?? '').trim().toLowerCase()
+  const severity: Finding['severity'] = (findingSeverities as readonly string[]).includes(rawSev)
+    ? (rawSev as Finding['severity'])
+    : (comp || ['POST', 'PUT', 'PATCH', 'DELETE'].includes(termMethod.toUpperCase()) ? 'high' : 'medium')
+  const replaySpec = buildScriptProofReplaySpec({
+    origin: termOrigin, title: story.title, vulnClass, severity, attribution, story, method: termMethod,
+    pathAndQuery: termPath, script, scriptSha256, exchangeIds, transcriptDigests: proof.transcriptDigests,
+    artifactId: artifact.id, transcript, secrets,
+  })
+  const specRow = host.storage.createReplaySpec(run, assignment, findingId, replaySpec, origins, {
+    initialAttemptCount: 1, verifiedInline: true, proof: proofRecord,
+  })
+  const asset = run.candidates?.find(c => c.origin.toLowerCase() === termOrigin.toLowerCase())
+    ?? run.candidates?.find(c => run.approved?.includes(c.id))
+    ?? run.candidates?.[0]
+  const assetId = asset?.id ?? assignment.assetId ?? run.approved?.[0] ?? 'asset_script_proof'
+  const finding: Finding = {
+    id: findingId, origin: termOrigin, title: story.title, status: 'confirmed', severity,
+    reason: redact(story.reason, secrets), remediation: redact(story.remediation, secrets),
+    impact: redact(story.impact, secrets), recheck: redact(story.recheck, secrets),
+    category: attribution.category, cwe: attribution.cwe, confidence: 'high',
+    verification: story.verification, verificationTier: 'runtime_confirmed',
+    findingKind: comp && comp.receipt.hops.length >= 2 ? 'multi_step_chain' : undefined,
+    replaySpecId: specRow.id, exchangeIds, evidenceIds: [artifact.id], scopeRevision: run.scopeRevision,
+  }
+  const persisted = host.storage.upsertChainFinding(run, assetId, finding, specRow.id, origins)
+  return persisted?.id ?? findingId
+}
 
 export interface Option7OracleHandlers {
   readonly mintCanary?: (args: MintCanaryArgs) => Promise<MintCanaryOutcome>
@@ -296,20 +460,31 @@ export function createV9LiveOracleHandlers(deps: {
 
     async submitVerifyScript(args) {
       // Every rejection carries enum-only `failedStage` / `rejectedBy` codes; reason text stays redacted and is never a code source.
-      const emit = (confirmed: boolean, reason: string, composite: boolean, codes: V9VerifyRejectCodes | null, errorCode: string | null = null): void => {
+      const emit = (confirmed: boolean, reason: string, composite: boolean, codes: V9VerifyRejectCodes | null, errorCode: string | null = null, findingId: string | null = null): void => {
         try {
           host.storage.event(run.id, 'v9.option7.submit_verify_script', `submit_verify_script ${confirmed ? 'confirmed' : 'rejected'}: ${reason}`, {
-            assignmentId: assignment.id, leadId: args.leadId ?? null, vulnClass: args.vulnClass ?? null, confirmed, composite, reason, ...(codes ?? {}), ...(errorCode ? { errorCode } : {}),
+            assignmentId: assignment.id, leadId: args.leadId ?? null, vulnClass: args.vulnClass ?? null, confirmed, composite, reason, ...(findingId ? { findingId } : {}), ...(codes ?? {}), ...(errorCode ? { errorCode } : {}),
           })
         } catch { /* ignore if closed */ }
       }
-      const reject = (errorCode: string | null, rawReason: string, codes: V9VerifyRejectCodes): SubmitVerifyScriptOutcome => {
+      const reject = (
+        errorCode: string | null,
+        rawReason: string,
+        codes: V9VerifyRejectCodes,
+        diag?: { readonly stderrPreview?: string; readonly usageHint?: string },
+      ): SubmitVerifyScriptOutcome => {
         const reason = redact(rawReason, secrets).slice(0, 240)
         emit(false, reason, false, codes, errorCode)
-        return { confirmed: false, reason, ...(errorCode ? { errorCode } : {}), ...codes }
+        return {
+          confirmed: false, reason, ...(errorCode ? { errorCode } : {}), ...codes,
+          ...(diag?.stderrPreview ? { stderrPreview: diag.stderrPreview } : {}),
+          ...(diag?.usageHint ? { usageHint: diag.usageHint } : {}),
+        }
       }
       const check = validateSynthesizedVerifyScript(args.script)
-      if (!check.ok) return reject('INVALID_VERIFY_SCRIPT', check.reason ?? 'invalid script', SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT)
+      if (!check.ok) {
+        return reject('INVALID_VERIFY_SCRIPT', check.reason ?? 'invalid script', SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT, { usageHint: SUBMIT_SCRIPT_USAGE_HINT })
+      }
       if (scriptSubmissions >= MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN) {
         return reject('VERIFY_SCRIPT_CAP_REACHED', `Per-run submit_verify_script cap (${MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN}) reached.`, SUBMIT_PREFLIGHT_REJECT_CODES.VERIFY_SCRIPT_CAP_REACHED)
       }
@@ -317,11 +492,12 @@ export function createV9LiveOracleHandlers(deps: {
         return reject('VERIFY_BACKEND_UNAVAILABLE', 'Confirmation kernel worker backend is unavailable for script execution.', classifyV9VerifyRejection({ gap: 'v9_no_verify_backend' }))
       }
       scriptSubmissions += 1
+      const trimmedScript = args.script.trim()
       const title = (args.title ?? 'v10 synthesized verification script').trim().slice(0, 160)
       try {
         const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
         const proof = await runAgentScriptProof({
-          script: args.script.trim(),
+          script: trimmedScript,
           runtime: 'ts',
           title,
           broker: host.broker,
@@ -340,15 +516,29 @@ export function createV9LiveOracleHandlers(deps: {
         const confirmed = Boolean(proof.verdict.confirmed && (comp || single))
         const rawReason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason ?? 'kernel rejected script'
         if (!confirmed) {
-          return reject(null, rawReason, classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy }))
+          return reject(
+            null,
+            rawReason,
+            classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy }),
+            extractRedactedScriptDiagnostics(proof, secrets),
+          )
         }
         const reason = redact(rawReason, secrets).slice(0, 240)
+        const findingId = persistConfirmedScriptProofFinding({
+          host, run, assignment, proof, script: trimmedScript,
+          ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
+          reason, approvedOrigins, secrets,
+        })
         metrics.confirmedPersisted += 1
-        emit(true, reason, Boolean(comp), null)
-        return { confirmed, reason, composite: Boolean(comp) }
+        emit(true, reason, Boolean(comp), null, null, findingId)
+        return { confirmed, reason, composite: Boolean(comp), findingId }
       } catch (err) {
         if (err instanceof BudgetExceededError || host.signal.aborted) throw err
-        return reject('VERIFY_SCRIPT_ERROR', err instanceof Error ? err.message : String(err), classifyV9VerifyRejection({ gap: 'v9_kernel_script_error' }))
+        const rawMsg = err instanceof Error ? err.message : String(err)
+        return reject('VERIFY_SCRIPT_ERROR', rawMsg, classifyV9VerifyRejection({ gap: 'v9_kernel_script_error' }), {
+          stderrPreview: redact(rawMsg, secrets).slice(0, 400),
+          usageHint: SUBMIT_SCRIPT_USAGE_HINT,
+        })
       }
     },
   }
@@ -424,7 +614,7 @@ export async function executeOracleToolAction(
       }
       const check = validateSynthesizedVerifyScript(action.script)
       if (!check.ok) {
-        return JSON.stringify({ ok: false, tool: 'submit_verify_script', confirmed: false, errorCode: 'INVALID_VERIFY_SCRIPT', ...SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT, wireSent: false, message: check.reason })
+        return JSON.stringify({ ok: false, tool: 'submit_verify_script', confirmed: false, errorCode: 'INVALID_VERIFY_SCRIPT', ...SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT, usageHint: SUBMIT_SCRIPT_USAGE_HINT, wireSent: false, message: check.reason })
       }
       const res = await handlers.submitVerifyScript({
         script: action.script,
