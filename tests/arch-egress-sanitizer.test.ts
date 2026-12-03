@@ -24,7 +24,7 @@ import type { AddressInfo } from 'node:net'
 import test from 'node:test'
 
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
-import { DerivedCapabilityVault, DerivedCustodyError } from '../src/server/boundary/custody/derived.ts'
+import { DerivedCapabilityVault, DerivedCustodyError, SEAL_FIELD_NOT_FOUND_ERROR, SEAL_REGEX_RETIRED_ERROR } from '../src/server/boundary/custody/derived.ts'
 import {
   EgressSanitizer,
   createEgressSanitizer,
@@ -120,7 +120,9 @@ test('C-3: capability.seal rejects 1-char/short regex & value oracles, enforces 
     runId: 'run-c3-oracle',
     assignmentId: 'assign-c3',
     targetOrigins: [origin],
-    maxSealsPerExchange: 8,
+    // Retired regex seals fail closed before the per-exchange budget; the 7 budgeted attempts below
+    // (jsonPath 1-char, 3 value oracles, repeated-char, 2 legitimate seals) exhaust it.
+    maxSealsPerExchange: 7,
   })
   await rpcServer.start()
   t.after(() => rpcServer.close())
@@ -129,19 +131,28 @@ test('C-3: capability.seal rejects 1-char/short regex & value oracles, enforces 
   assert.equal(ex.ok, true)
   const exchangeId = (ex.result as { exchangeId: string }).exchangeId
 
-  // 1) 1-char regex byte oracle MUST be rejected
+  // 1) The free-form regex selector (the byte-oracle surface) is retired outright: ANY regex
+  //    seal — 1-char capture or short prefix capture — fails closed with SEAL_REGEX_RETIRED_ERROR
+  //    before touching exchange bytes or the per-exchange budget (contract: boundary/custody/derived.ts).
   const regex1Char = await rpcCall(rpcServer, 'capability.seal', {
     exchangeId, hopReceiptId: '1', slot: 'oracle_r1', regex: '"token":"(.)',
   })
   assert.equal(regex1Char.ok, false)
-  assert.match(regex1Char.error ?? '', /minimum length/i)
+  assert.equal(regex1Char.error, SEAL_REGEX_RETIRED_ERROR)
 
-  // 2) Short (< 8 char) regex prefix oracle MUST be rejected
+  // 2) Short (< 8 char) regex prefix oracle MUST be rejected (retired selector)
   const regexShort = await rpcCall(rpcServer, 'capability.seal', {
     exchangeId, hopReceiptId: '1', slot: 'oracle_r5', regex: '"token":"(.{5})',
   })
   assert.equal(regexShort.ok, false)
-  assert.match(regexShort.error ?? '', /minimum length/i)
+  assert.equal(regexShort.error, SEAL_REGEX_RETIRED_ERROR)
+
+  // 2b) The same 1-char byte oracle through the structured jsonPath selector MUST also be rejected.
+  const jsonPath1Char = await rpcCall(rpcServer, 'capability.seal', {
+    exchangeId, hopReceiptId: '1', slot: 'oracle_j1', jsonPath: '$.tiny',
+  })
+  assert.equal(jsonPath1Char.ok, false)
+  assert.equal(jsonPath1Char.error, SEAL_FIELD_NOT_FOUND_ERROR)
 
   // 3) 1-char value oracle AND hidden-secret value membership oracle MUST be rejected
   const value1Char = await rpcCall(rpcServer, 'capability.seal', {
@@ -162,7 +173,9 @@ test('C-3: capability.seal rejects 1-char/short regex & value oracles, enforces 
     exchangeId, hopReceiptId: '1', slot: 'oracle_rep', jsonPath: '$.repeat',
   })
   assert.equal(repeated.ok, false)
-  assert.match(repeated.error ?? '', /repeated-character/i)
+  // Current contract: value-validation failures (repeated-character, too short) collapse into the
+  // single uniform SEAL_FIELD_NOT_FOUND_ERROR so the rejection reason itself is not a byte oracle.
+  assert.equal(repeated.error, SEAL_FIELD_NOT_FOUND_ERROR)
 
   // 5) Legitimate seals (hidden token via jsonPath, short 6-char token via jsonPath) SUCCEED
   //    AND MUST return NO sha256 / sha256Prefix of the raw secret!
@@ -201,7 +214,7 @@ test('C-3: capability.seal rejects 1-char/short regex & value oracles, enforces 
   })
   assert.equal(shortLegit.ok, true, shortLegit.error ?? '6-char structured token should pass')
 
-  // 6) Per-exchange rate limit (maxSealsPerExchange: 8 already reached) blocks the 9th attempt
+  // 6) Per-exchange rate limit (maxSealsPerExchange: 7 already reached) blocks the 8th budgeted attempt
   const rateLimited = await rpcCall(rpcServer, 'capability.seal', {
     exchangeId, hopReceiptId: '1', slot: 'over_cap', value: VISIBLE_ORDER,
   })

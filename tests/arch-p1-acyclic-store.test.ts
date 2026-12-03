@@ -23,6 +23,15 @@ const PROTECTED_STORE_MODULES = [
   'server/model-settings.ts',
   'server/dedupe.ts',
   'server/approval-judge.ts',
+  // Current (post W2-D/W4-D storage split) locations of the same modules.
+  'server/storage/store-session.ts',
+  'server/storage/store-projects.ts',
+  'server/storage/store-reports.ts',
+  'server/storage/repos/runs.ts',
+  'server/storage/repos/findings.ts',
+  'server/core/dedup/finding-fingerprint.ts',
+  'server/core/dedup/dedupe.ts',
+  'server/boundary/transport/approval-judge.ts',
 ] as const
 
 function walkTsFiles(dir: string): string[] {
@@ -148,28 +157,62 @@ test('arch-p1 acyclic store graph: zero runtime import cycles touching store*.ts
   )
 })
 
-test('arch-p1 leaf module isolation: finding-fingerprint.ts and approval-pattern.ts have zero local runtime deps', () => {
+test('arch-p1 leaf module isolation: finding-fingerprint.ts and approval-pattern.ts runtime closures stay pinned to pure shared modules', () => {
+  // Contract drift (W2-D/W4-D storage split + R4-H-1 unified lease predicate): the leaf helpers
+  // now live at `server/core/dedup/finding-fingerprint.ts` and `server/approval-pattern.ts`, and
+  // the store callers at `server/storage/repos/{findings,runs}.ts`. finding-fingerprint.ts
+  // depends only on the pure shared `finding-keys.ts`; approval-pattern.ts depends only on the
+  // shared lease-eligibility primitives in `domain.ts` and the pure scope helpers in
+  // `core/scope/policy.ts`. The invariant is unchanged: the leaf's full transitive runtime
+  // closure is pinned to those pure modules, so it can never reach back into storage/store,
+  // dedupe.ts, or approval-judge.ts and form a cycle.
   const allFiles = walkTsFiles(SRC_DIR)
   const fileSet = new Set(allFiles)
 
-  for (const leaf of ['finding-fingerprint.ts', 'approval-pattern.ts'] as const) {
-    const leafPath = join(SERVER_DIR, leaf)
-    const runtimeDeps = extractRuntimeRelativeDeps(leafPath, fileSet)
-      .map(dep => relative(SRC_DIR, dep).replaceAll('\\', '/'))
-    assert.deepEqual(runtimeDeps, [], `${leaf} must have zero local runtime dependencies, found: ${runtimeDeps.join(', ')}`)
+  const transitiveRuntimeDeps = (entry: string): string[] => {
+    const seen = new Set<string>()
+    const queue = [entry]
+    while (queue.length > 0) {
+      const file = queue.shift()!
+      for (const dep of extractRuntimeRelativeDeps(file, fileSet)) {
+        if (dep === entry || seen.has(dep)) continue
+        seen.add(dep)
+        queue.push(dep)
+      }
+    }
+    return [...seen].map(dep => relative(SRC_DIR, dep).replaceAll('\\', '/')).sort()
   }
 
-  // store-findings.ts must import pure fingerprinting helpers from finding-fingerprint.ts, never dedupe.ts.
-  const findingsDeps = extractRuntimeRelativeDeps(join(SERVER_DIR, 'store-findings.ts'), fileSet)
-    .map(dep => relative(SRC_DIR, dep).replaceAll('\\', '/'))
-  assert.ok(findingsDeps.includes('server/finding-fingerprint.ts'), 'store-findings.ts must import finding-fingerprint.ts')
-  assert.equal(findingsDeps.includes('server/dedupe.ts'), false, 'store-findings.ts must not runtime-import dedupe.ts')
+  const LEAF_ALLOWED_CLOSURE: Record<string, readonly string[]> = {
+    'server/core/dedup/finding-fingerprint.ts': ['finding-keys.ts'],
+    'server/approval-pattern.ts': ['domain.ts', 'server/core/scope/policy.ts'],
+  }
+  for (const [leaf, allowed] of Object.entries(LEAF_ALLOWED_CLOSURE)) {
+    const leafPath = join(SRC_DIR, leaf)
+    assert.ok(fileSet.has(leafPath), `${leaf} must exist`)
+    const closure = transitiveRuntimeDeps(leafPath)
+    assert.deepEqual(
+      closure,
+      [...allowed].sort(),
+      `${leaf} runtime closure must stay pinned to pure shared modules, found: ${closure.join(', ')}`,
+    )
+    for (const dep of closure) {
+      assert.equal(dep.startsWith('server/storage/'), false, `${leaf} must not reach storage (${dep})`)
+      assert.notEqual(dep, 'server/store.ts', `${leaf} must not reach store.ts`)
+    }
+  }
 
-  // store-runs.ts must import pure pattern helpers from approval-pattern.ts, never runtime-import approval-judge.ts.
-  const runsDeps = extractRuntimeRelativeDeps(join(SERVER_DIR, 'store-runs.ts'), fileSet)
+  // The findings repo must import pure fingerprinting helpers from finding-fingerprint.ts, never dedupe.ts.
+  const findingsDeps = extractRuntimeRelativeDeps(join(SERVER_DIR, 'storage', 'repos', 'findings.ts'), fileSet)
     .map(dep => relative(SRC_DIR, dep).replaceAll('\\', '/'))
-  assert.ok(runsDeps.includes('server/approval-pattern.ts'), 'store-runs.ts must import approval-pattern.ts')
-  assert.equal(runsDeps.includes('server/approval-judge.ts'), false, 'store-runs.ts must not runtime-import approval-judge.ts')
+  assert.ok(findingsDeps.includes('server/core/dedup/finding-fingerprint.ts'), 'storage/repos/findings.ts must import finding-fingerprint.ts')
+  assert.equal(findingsDeps.includes('server/core/dedup/dedupe.ts'), false, 'storage/repos/findings.ts must not runtime-import dedupe.ts')
+
+  // The runs repo must import pure pattern helpers from approval-pattern.ts, never runtime-import approval-judge.ts.
+  const runsDeps = extractRuntimeRelativeDeps(join(SERVER_DIR, 'storage', 'repos', 'runs.ts'), fileSet)
+    .map(dep => relative(SRC_DIR, dep).replaceAll('\\', '/'))
+  assert.ok(runsDeps.includes('server/approval-pattern.ts'), 'storage/repos/runs.ts must import approval-pattern.ts')
+  assert.equal(runsDeps.includes('server/boundary/transport/approval-judge.ts'), false, 'storage/repos/runs.ts must not runtime-import approval-judge.ts')
 })
 
 test('arch-p1 caller compatibility: dedupe.ts and approval-judge.ts re-export leaf helpers with identical references', () => {

@@ -396,7 +396,9 @@ const artifactServer = createServer(async (req, res) => {
     body: rawBody,
   })
 
-  if (url.pathname === '/v1/vault/org_target/ledger' && req.method === 'GET') {
+  // Opaque vault ID in the route: tenant markers echoed from the request URL are stripped by the host
+  // (reflection is not foreign-data evidence), so the org_target marker must come from the response body.
+  if (url.pathname === '/v1/vault/vlt_7f3a91c2/ledger' && req.method === 'GET') {
     if (auth === `Bearer ${MINTED_VAULT_BEARER}`) {
       return jsonRes(res, 200, {
         tenant: 'org_target',
@@ -458,7 +460,10 @@ function makeGrant(): Grant {
   const dualMember: ResolvedPersona = {
     id: 'persona-dual-member',
     handle: 'dual_member',
-    roleLabel: 'member (org_prime)',
+    // Host-attested dual membership: dual_tenant_abac derives the actor's per-tenant roles from the
+    // grant persona roleLabel (worker-supplied oracleInput.actor is ignored), so the fixture must
+    // attest admin in the prime tenant and a lower role in the target tenant.
+    roleLabel: 'admin (org_prime), member (org_target)',
     originAllowlist: [apiOrigin, artifactOrigin],
     authKind: 'bearer',
     headerName: null,
@@ -570,7 +575,7 @@ test('E2E Positive 1: dual_tenant_abac + state_transition_binding + value_bindin
         as: 'dual_member', role: 'control', entityId: 'org_target',
       })
       if (preDenied.status !== 403) throw new Error('Expected pre-chain records control 403, got ' + preDenied.status)
-      const preVaultDenied = await ctx.http_send(artifactOrigin + '/v1/vault/org_target/ledger', {
+      const preVaultDenied = await ctx.http_send(artifactOrigin + '/v1/vault/vlt_7f3a91c2/ledger', {
         as: 'dual_member', role: 'control',
       })
       if (preVaultDenied.status !== 403) throw new Error('Expected pre-chain vault control 403, got ' + preVaultDenied.status)
@@ -611,13 +616,13 @@ test('E2E Positive 1: dual_tenant_abac + state_transition_binding + value_bindin
       })
 
       // Also exercise derived bearer with a cookie-based persona (must strip base cookie to prevent shadowing)
-      const shadowCheck = await ctx.http_send(artifactOrigin + '/v1/vault/org_target/ledger', {
+      const shadowCheck = await ctx.http_send(artifactOrigin + '/v1/vault/vlt_7f3a91c2/ledger', {
         as: 'cookie_member', capability: { handle: prefixedCap.handle, target: 'bearer' }, role: 'control',
       })
       if (shadowCheck.status !== 200) throw new Error('Derived bearer with cookie persona failed: ' + shadowCheck.status)
 
       // Hop 3: Cross-origin vault ledger read on Port 2 using derived bearer from Hop 2 (OMIT as)
-      const h3 = await ctx.http_send(artifactOrigin + '/v1/vault/org_target/ledger', {
+      const h3 = await ctx.http_send(artifactOrigin + '/v1/vault/vlt_7f3a91c2/ledger', {
         capability: { handle: ticketCap.handle, target: 'bearer' }, role: 'probe',
       })
       if (h3.status !== 200) throw new Error('Vault ledger read failed: ' + h3.status)
@@ -645,7 +650,7 @@ test('E2E Positive 1: dual_tenant_abac + state_transition_binding + value_bindin
           },
           {
             hopId: 'hop_3', surface: 'http',
-            target: { origin: artifactOrigin, method: 'GET', pathAndQuery: '/v1/vault/org_target/ledger' },
+            target: { origin: artifactOrigin, method: 'GET', pathAndQuery: '/v1/vault/vlt_7f3a91c2/ledger' },
             exchangeIds: [h3.exchangeId],
             claimedDelta: 'Retrieved foreign org_target vault ledger via derived bearer token.',
             producedCapabilities: [], consumedCapabilities: [ticketCap.handle],
@@ -685,7 +690,7 @@ test('E2E Positive 1: dual_tenant_abac + state_transition_binding + value_bindin
   // Wire-level assertions across BOTH attempts: single "Bearer <raw>" (no "Bearer Bearer"),
   // no cookie shadowing when derived bearer overrides cookie_member, and clean derived cookie
   const ledgerCalls = wireCaptures.filter(
-    c => c.origin === 'artifact' && c.pathAndQuery === '/v1/vault/org_target/ledger' && c.authorization === `Bearer ${MINTED_VAULT_BEARER}`,
+    c => c.origin === 'artifact' && c.pathAndQuery === '/v1/vault/vlt_7f3a91c2/ledger' && c.authorization === `Bearer ${MINTED_VAULT_BEARER}`,
   )
   assert.equal(ledgerCalls.length, 4, 'Expected 4 derived-bearer vault ledger calls across dual replay (2 shadow checks + 2 terminal hops)')
   for (const call of ledgerCalls) {
@@ -1125,7 +1130,12 @@ test('E2E Negative (a): intermediate job/export & signed-URL stubs claiming term
   )
   assert.equal(signedUrlVerdict.confirmed, false, 'Signed-URL stub must NOT confirm')
   assert.equal(signedUrlVerdict.reason, 'oracle_failed')
-  assert.equal(signedUrlVerdict.rejectedBy, 'terminal_impact_unproven')
+  // Contract: with terminalVulnClass=dual_tenant_abac the family oracle now rejects first
+  // (multi_hop_causal_chain_required), while the host still classifies the signed-URL stub as
+  // terminal_impact_unproven in missingEvidence.
+  assert.equal(signedUrlVerdict.rejectedBy, 'v8_oracle_dual_tenant_abac')
+  assert.ok(signedUrlVerdict.missingEvidence?.includes('terminal_impact_unproven'), `Signed-URL stub must still be flagged terminal_impact_unproven: ${JSON.stringify(signedUrlVerdict.missingEvidence)}`)
+  assert.ok(signedUrlVerdict.detail.includes('multi_hop_causal_chain_required'), signedUrlVerdict.detail)
 })
 
 test('E2E Negative (b): missing or passing (200) / post-mutation ablation control on state_transition_binding fails closed', async () => {

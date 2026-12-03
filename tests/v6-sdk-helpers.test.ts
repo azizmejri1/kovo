@@ -46,8 +46,25 @@ const fixtureState = {
   stateHardened: false,
   diffHardened: false,
   timingHardened: false,
-  raceCounter: 0,
+  raceWallet: 100,
+  raceInFlight: 0,
+  raceSeq: 0,
   raceHardened: false,
+}
+
+// Race fixture (conserved-balance contract): prove.race needs a host-executed `readRoute` and a
+// mutating (non-GET) burst. Vulnerable: concurrent writers debit from a stale snapshot (lost update).
+// Hardened: an idempotent redeem — identical bodies and statuses must not look like a race.
+async function raceRedeem(amount: number): Promise<Record<string, unknown>> {
+  if (fixtureState.raceHardened) return { ok: true }
+  fixtureState.raceInFlight += 1
+  const snapshot = fixtureState.raceWallet
+  const concurrent = fixtureState.raceInFlight >= 2
+  await new Promise(resolve => setTimeout(resolve, 25))
+  fixtureState.raceInFlight -= 1
+  fixtureState.raceSeq += 1
+  fixtureState.raceWallet = concurrent ? snapshot - amount : fixtureState.raceWallet - amount
+  return { ok: true, tx: `tx-${fixtureState.raceSeq}`, debited: amount, remaining: fixtureState.raceWallet }
 }
 
 function resetFixture(): void {
@@ -56,7 +73,9 @@ function resetFixture(): void {
   fixtureState.stateHardened = false
   fixtureState.diffHardened = false
   fixtureState.timingHardened = false
-  fixtureState.raceCounter = 0
+  fixtureState.raceWallet = 100
+  fixtureState.raceInFlight = 0
+  fixtureState.raceSeq = 0
   fixtureState.raceHardened = false
 }
 
@@ -109,10 +128,10 @@ const fixture = createHttpServer(async (req, res) => {
     await new Promise(resolve => setTimeout(resolve, ms + Math.random() * 2))
     return json(res, 200, { ms })
   }
-  if (url.pathname === '/race/redeem') {
-    if (fixtureState.raceHardened) return json(res, 200, { ok: true })
-    fixtureState.raceCounter += 1
-    return json(res, 200, { ok: true, slot: fixtureState.raceCounter })
+  if (url.pathname === '/race/wallet') return json(res, 200, { balance: fixtureState.raceWallet })
+  if (url.pathname === '/race/redeem' && req.method === 'POST') {
+    const parsed = JSON.parse(await readBody(req) || '{}') as { amount?: number }
+    return json(res, 200, await raceRedeem(typeof parsed.amount === 'number' ? parsed.amount : 10))
   }
   if (url.pathname === '/oob/fetch') return json(res, 200, { ok: true })
   return json(res, 404, { error: 'not found' })
@@ -121,15 +140,21 @@ const fixture = createHttpServer(async (req, res) => {
 // A separate HTTP/2 fixture for the single-packet barrier leg.
 const h2Fixture = createH2Server()
 h2Fixture.on('stream', (stream: ServerHttp2Stream, headers) => {
-  if (headers[':path'] === '/race/redeem') {
-    if (fixtureState.raceHardened) {
-      stream.respond({ ':status': 200, 'content-type': 'application/json' })
-      stream.end(JSON.stringify({ ok: true }))
-      return
-    }
-    fixtureState.raceCounter += 1
+  if (headers[':path'] === '/race/wallet') {
     stream.respond({ ':status': 200, 'content-type': 'application/json' })
-    stream.end(JSON.stringify({ ok: true, slot: fixtureState.raceCounter }))
+    stream.end(JSON.stringify({ balance: fixtureState.raceWallet }))
+    return
+  }
+  if (headers[':path'] === '/race/redeem' && headers[':method'] === 'POST') {
+    const chunks: Buffer[] = []
+    stream.on('data', chunk => chunks.push(Buffer.from(chunk)))
+    stream.on('end', () => {
+      const parsed = (() => { try { return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { amount?: number } } catch { return {} } })()
+      void raceRedeem(typeof parsed.amount === 'number' ? parsed.amount : 10).then(body => {
+        stream.respond({ ':status': 200, 'content-type': 'application/json' })
+        stream.end(JSON.stringify(body))
+      })
+    })
     return
   }
   stream.respond({ ':status': 404, 'content-type': 'application/json' })
@@ -422,8 +447,15 @@ test('proveBooleanOrTimingDiff strips rotating tokens and records both arms', as
     })
     assert.equal(booleanProof.ok, true, booleanProof.missingEvidence.join(','))
     assert.equal(booleanProof.claim.kind, 'structural_diff')
-    const stableDelta = booleanProof.stats.stableDelta as string[]
-    assert.ok(stableDelta.includes('welcome') || stableDelta.includes('administrator'))
+    // R3-H-2: the stable delta is reported as a count + keyed HMAC digests only; raw lowercased
+    // body fragments (rotating `data-request-id` nonces stripped) must never reach the worker.
+    assert.equal(booleanProof.stats.stableDelta, undefined, 'raw stableDelta plaintext is retired')
+    assert.ok(Number(booleanProof.stats.stableDeltaCount) > 0)
+    const stableDeltaDigests = booleanProof.stats.stableDeltaDigests as string[]
+    assert.equal(stableDeltaDigests.length, Number(booleanProof.stats.stableDeltaCount))
+    assert.ok(stableDeltaDigests.every(digest => digest.startsWith('hmac:')))
+    const statsText = JSON.stringify(booleanProof.stats).toLowerCase()
+    assert.ok(!statsText.includes('welcome') && !statsText.includes('administrator') && !statsText.includes('ledger-secret'))
     assert.deepEqual([...new Set(booleanProof.transcriptSummary.map(entry => entry.role))].sort(), ['control', 'probe'])
     const oracle = evaluateClaims(server.transcript, ctx.claims)
     assert.equal(oracle.passed, true, oracle.failures.join('; '))
@@ -442,24 +474,35 @@ test('proveBooleanOrTimingDiff strips rotating tokens and records both arms', as
     assert.equal(hardenedOracle.rejectedBy, 'structural_diff')
 
     fixtureState.timingHardened = false
-    const timing = await ctx.proveBooleanOrTimingDiff({
+    // A worker-chosen delay pair (no host-minted challenge) is refused before any traffic.
+    const workerChosen = await ctx.proveBooleanOrTimingDiff({
       control: '/timing?ms=2',
       variant: '/timing?ms=45',
       mode: 'timing',
       rounds: 5,
     })
+    assert.equal(workerChosen.ok, false)
+    assert.ok(workerChosen.missingEvidence.includes('host_minted_timing_challenge'))
+    assert.equal(evaluateClaims(server.transcript, [workerChosen.claim]).passed, false)
+
+    // Current contract: the host mints the delay (`{{delayMs}}` -> 0 on control, minted delay on the
+    // probe arm) and stamps both arms with the timing challenge.
+    const timingArgs = {
+      control: '/timing?ms={{delayMs}}',
+      variant: '/timing?ms={{delayMs}}',
+      mode: 'timing' as const,
+      timingFamily: 'timing',
+      delayMs: 1_000,
+      rounds: 5,
+    }
+    const timing = await ctx.proveBooleanOrTimingDiff(timingArgs)
     assert.equal(timing.claim.kind, 'timing')
     assert.equal(timing.ok, true, timing.missingEvidence.join(','))
     const timingOracle = evaluateClaims(server.transcript, [timing.claim])
     assert.equal(timingOracle.passed, true, timingOracle.failures.join('; '))
 
     fixtureState.timingHardened = true
-    const flat = await ctx.proveBooleanOrTimingDiff({
-      control: '/timing?ms=2',
-      variant: '/timing?ms=45',
-      mode: 'timing',
-      rounds: 5,
-    })
+    const flat = await ctx.proveBooleanOrTimingDiff(timingArgs)
     assert.equal(flat.ok, false)
     assert.ok(flat.missingEvidence.includes('timing_separation'))
     const flatOracle = evaluateClaims(server.transcript, [flat.claim])
@@ -536,33 +579,38 @@ test('proveOobCallback registers pending_oob before injecting and promotes a lat
 // ---------------------------------------------------------------------------
 
 test('proveRaceBurst reports h2 single-packet vs explicit HTTP/1.1 fallback', async () => {
+  // Current contract: a mutating burst plus a host-executed readRoute (baseline/post/serial conservation reads).
+  const h2Redeem = { path: `${h2Origin}/race/redeem`, method: 'POST', body: { amount: 10 }, as: 'alice' }
+  const h1Redeem = { path: `${origin}/race/redeem`, method: 'POST', body: { amount: 10 }, as: 'alice' }
   resetFixture()
   const h2Server = await startRpc({ transportConfig: { http2: true } })
   const restoreH2 = bindEnv(h2Server)
   try {
     const ctx = new VerifyContext()
     const proof = await ctx.proveRaceBurst({
-      requests: [
-        { path: `${h2Origin}/race/redeem`, method: 'GET', as: 'alice' },
-        { path: `${h2Origin}/race/redeem`, method: 'GET', as: 'alice' },
-      ],
+      requests: [h2Redeem, h2Redeem, h2Redeem],
+      readRoute: `${h2Origin}/race/wallet`,
+      balanceField: 'balance',
+      unitDebit: 10,
       barrier: 'auto',
     })
     assert.equal(proof.mode, 'h2-single-packet')
     assert.equal(proof.fallbackReason, null)
     assert.equal(proof.claim.kind, 'race')
-    assert.equal(proof.transcriptSummary.length, 2)
-    assert.equal(proof.transcriptSummary[0]?.method, 'GET')
+    const burstSummary = proof.transcriptSummary.filter(entry => entry.role === 'race')
+    assert.equal(burstSummary.length, 3)
+    assert.ok(burstSummary.every(entry => entry.method === 'POST'))
+    assert.deepEqual(proof.transcriptSummary.filter(entry => entry.role !== 'race').map(entry => entry.note), ['baseline_read', 'post_read', 'serial_control', 'serial_post_read'])
     const oracle = evaluateClaims(h2Server.transcript, [proof.claim])
     assert.equal(oracle.passed, true, oracle.failures.join('; '))
 
     // Idempotent handler: identical bodies and statuses must not look like a race.
     fixtureState.raceHardened = true
     const hardened = await ctx.proveRaceBurst({
-      requests: [
-        { path: `${h2Origin}/race/redeem`, method: 'GET', as: 'alice' },
-        { path: `${h2Origin}/race/redeem`, method: 'GET', as: 'alice' },
-      ],
+      requests: [h2Redeem, h2Redeem, h2Redeem],
+      readRoute: `${h2Origin}/race/wallet`,
+      balanceField: 'balance',
+      unitDebit: 10,
       barrier: 'h2',
     })
     assert.equal(hardened.ok, false)
@@ -581,10 +629,10 @@ test('proveRaceBurst reports h2 single-packet vs explicit HTTP/1.1 fallback', as
   try {
     const ctx = new VerifyContext()
     const fallback = await ctx.proveRaceBurst({
-      requests: [
-        { path: `${origin}/race/redeem`, method: 'GET', as: 'alice' },
-        { path: `${origin}/race/redeem`, method: 'GET', as: 'alice' },
-      ],
+      requests: [h1Redeem, h1Redeem, h1Redeem],
+      readRoute: `${origin}/race/wallet`,
+      balanceField: 'balance',
+      unitDebit: 10,
       barrier: 'auto',
     })
     assert.equal(fallback.mode, 'http1-fallback')

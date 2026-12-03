@@ -351,8 +351,10 @@ test('state_transition_binding STILL rejects mutated-entity ablation, session-wi
   assert.equal(tr.entries?.find(e => e.exchangeId === dirtyArmOnlyA.exchangeId)?.cleanSession, false)
   assert.equal(tr.entries?.find(e => e.exchangeId === dirtySessionAb.exchangeId)?.cleanSession, false)
 
-  // Mutated Entity A ablation rejects with crystal-clear actionable guidance
-  const rejDirty = await ctx.prove_composite({
+  // Mutated Entity A ablation rejects with crystal-clear actionable guidance.
+  // R2-C-3: the worker only ever sees the coarse `composite_verification_rejected` verdict (never raw stage/edge
+  // oracle feedback); the precise stage + actionable reason are asserted on the host-side verdict.
+  const dirtyReceipt = {
     chainId: 'chain-q28-dirty-ablation',
     terminalVulnClass: 'business_logic',
     hops: [
@@ -364,29 +366,33 @@ test('state_transition_binding STILL rejects mutated-entity ablation, session-wi
     ],
     terminalImpact: { terminalHopId: 'hop_approve', summary: 'Attempted dirty ablation on already-mutated entity.', terminalExchangeId: hop2.exchangeId },
     replayMode: 'fresh_clean_replay',
-  })
+  } as const
+  const rejDirty = await ctx.prove_composite(dirtyReceipt as never)
   assert.equal(rejDirty.confirmed, false)
-  assert.equal(rejDirty.failedStage, 'edge_binding')
-  assert.match(rejDirty.reason, /cleanSession=false/i)
-  assert.match(rejDirty.reason, /BEFORE Hop "hop_prime"/i)
-  assert.match(rejDirty.reason, /fresh untouched sibling entity/i)
+  assert.equal(rejDirty.reason, 'composite_verification_rejected')
+  const hostDirty = server.verifyComposite(dirtyReceipt)
+  assert.equal(hostDirty.confirmed, false)
+  assert.equal(hostDirty.failedStage, 'edge_binding')
+  assert.ok(hostDirty.reason.includes('cleanSession=false'), hostDirty.reason)
+  assert.ok(hostDirty.reason.includes('BEFORE Hop "hop_prime"'), hostDirty.reason)
+  assert.ok(hostDirty.reason.includes('fresh untouched sibling entity'), hostDirty.reason)
 
   // Unrelated route family rejects
-  const rejWrongFam = await ctx.prove_composite({
+  const wrongFamReceipt = {
+    ...dirtyReceipt,
     chainId: 'chain-q28-wrong-fam',
-    terminalVulnClass: 'business_logic',
-    hops: [
-      { hopId: 'hop_prime', surface: 'http', target: { origin, method: 'PATCH', pathAndQuery: `/api/orders/${entityA}` }, exchangeIds: [hop1.exchangeId], entityId: entityA, claimedDelta: 'Primed.' },
-      { hopId: 'hop_approve', surface: 'http', target: { origin, method: 'POST', pathAndQuery: `/api/orders/${entityA}/approve` }, exchangeIds: [hop2.exchangeId], entityId: entityA, claimedDelta: 'Approved.' },
-    ],
     causalEdges: [
       { kind: 'state_transition_binding', fromHopId: 'hop_prime', toHopId: 'hop_approve', entityId: entityA, ablationExchangeIds: [wrongFamCtrl.exchangeId] },
     ],
     terminalImpact: { terminalHopId: 'hop_approve', summary: 'Attempted ablation on unrelated route family.', terminalExchangeId: hop2.exchangeId },
-    replayMode: 'fresh_clean_replay',
-  })
+  } as const
+  const rejWrongFam = await ctx.prove_composite(wrongFamReceipt as never)
   assert.equal(rejWrongFam.confirmed, false)
-  assert.equal(rejWrongFam.failedStage, 'edge_binding')
+  assert.equal(rejWrongFam.reason, 'composite_verification_rejected')
+  const hostWrongFam = server.verifyComposite(wrongFamReceipt)
+  assert.equal(hostWrongFam.confirmed, false)
+  assert.equal(hostWrongFam.failedStage, 'edge_binding')
+  assert.ok(hostWrongFam.reason.includes('route_family_mismatch'), hostWrongFam.reason)
 })
 
 // ============================================================================
@@ -419,26 +425,30 @@ test('capability.seal supports bare, dot, $., bracket array, root array, and quo
   const arrSealed = await ctx.seal_capability({ exchange: arrSample, hopReceiptId: '2', slot: 's_root_arr', jsonPath: '$[0].authRef' })
   assert.equal(server.capabilityVault.getMeta(arrSealed.handle)?.sha256, sha256('arr-tok-888'))
 
-  // Mismatch on object: lists top-level key names ONLY, NEVER secret values!
+  // Mismatch on object: lists top-level key names ONLY, NEVER secret values! (current diagnostic format:
+  // `jsonPath "<p>" not found (HTTP <s>, topKeys=[...])`)
   await assert.rejects(
     () => ctx.seal_capability({ exchange: sample, hopReceiptId: '1', slot: 's_miss', jsonPath: 'foo.bar' }),
     (err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err)
-      assert.match(msg, /jsonPath "foo\.bar" did not match exchange/)
-      assert.match(msg, /top-level keys:.*authRef.*status.*privateVal.*data.*items/)
+      assert.ok(msg.includes('jsonPath "foo.bar" not found'), msg)
+      assert.ok(msg.includes('topKeys=[authRef, status, privateVal, data, items, meta-info]'), msg)
       assert.equal(msg.includes('SUPER_PRIVATE_NEVER_LEAK_999'), false, 'must never leak JSON values')
       assert.equal(msg.includes('bare-tok-111'), false, 'must never leak JSON values')
+      assert.equal(msg.includes('nested-tok-222'), false, 'must never leak nested JSON values')
       return true
     },
   )
 
-  // Mismatch on root array: lists array length + [0] keys ONLY, NEVER values!
+  // Mismatch on root array: lists [0] keys ONLY (as `0.<key>`), NEVER element values!
   await assert.rejects(
     () => ctx.seal_capability({ exchange: arrSample, hopReceiptId: '2', slot: 's_arr_miss', jsonPath: '$[0].missing' }),
     (err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err)
-      assert.match(msg, /top-level array length=1, \[0\] keys: authRef, privateVal/)
+      assert.ok(msg.includes('jsonPath "$[0].missing" not found'), msg)
+      assert.ok(msg.includes('topKeys=[0.authRef, 0.privateVal]'), msg)
       assert.equal(msg.includes('NEVER_LEAK_ARR_VAL_888'), false, 'must never leak array element values')
+      assert.equal(msg.includes('arr-tok-888'), false, 'must never leak array element values')
       return true
     },
   )

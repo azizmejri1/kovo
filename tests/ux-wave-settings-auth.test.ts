@@ -93,6 +93,15 @@ async function startMockResponsesProvider() {
 // ---------------------------------------------------------------------------
 
 test('A7: creating a second OpenRouter profile without id never overwrites or unlinks the first profile key, and Test clears open cooldown', async t => {
+  // Contract: plaintext loopback model endpoints are only reachable through the provider egress
+  // gateway when the operator opts in with KOVO_ALLOW_LOCAL_MODEL=1 (default-deny is covered by
+  // tests/audit-egress-sec.test.ts). Scope the opt-in to this test only.
+  const prevLocalModel = process.env.KOVO_ALLOW_LOCAL_MODEL
+  process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
+  t.after(() => {
+    if (prevLocalModel === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
+    else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocalModel
+  })
   const dir = mkdtempSync(join(tmpdir(), 'kovo-a7-models-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const storage = new Store(dir)

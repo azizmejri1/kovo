@@ -231,13 +231,16 @@ test('C-2: explicit oracleFamily requires oracleInput and dual_tenant_abac rejec
   assert.equal(missing.confirmed, false)
   assert.match(missing.reason, /oracleFamily requires terminalImpact\.oracleInput/)
 
+  // Fixture: the attacker is a plain tenant-a member (an elevated tenant-b admin is already refused
+  // upstream by the attacker-provenance gate), so the one-hop chain reaches the dual_tenant_abac
+  // multi-hop requirement itself.
   const dualEntries = [
     signedEntry('one-ctl', makeStep({ id: 'one-ctl', arm: 'control', method: 'GET', route: '/api/assets/ent-9', pathAndQuery: '/api/assets/ent-9', status: 403,
       actor: { handle: 'bob', role: 'member', tenant: 'tenant-a', auth: 'bearer', sameSite: null }, body: '{"error":"forbidden"}' }), { seq: 1, timestampMs: 1000, actorRoleLabel: 'member (tenant-a)' }),
     signedEntry('one-xfer', makeStep({ id: 'one-xfer', arm: 'probe', method: 'POST', route: '/api/assets/ent-9/transfer', pathAndQuery: '/api/assets/ent-9/transfer', status: 200,
-      actor: { handle: 'bob', role: 'admin', tenant: 'tenant-b', auth: 'bearer', sameSite: null }, requestJson: { entityId: 'ent-9' }, body: '{"transferred":true}' }), { seq: 2, timestampMs: 1100, actorRoleLabel: 'admin (tenant-b)' }),
+      actor: { handle: 'bob', role: 'member', tenant: 'tenant-a', auth: 'bearer', sameSite: null }, requestJson: { entityId: 'ent-9' }, body: '{"transferred":true}' }), { seq: 2, timestampMs: 1100, actorRoleLabel: 'member (tenant-a)' }),
     signedEntry('one-rb', makeStep({ id: 'one-rb', arm: 'probe', method: 'GET', route: '/api/assets/ent-9', pathAndQuery: '/api/assets/ent-9', status: 200,
-      actor: { handle: 'bob', role: 'admin', tenant: 'tenant-b', auth: 'bearer', sameSite: null }, json: { id: 'ent-9', ownerTenantId: 'tenant-b' }, body: '{"id":"ent-9","ownerTenantId":"tenant-b"}' }), { seq: 3, timestampMs: 1200, actorRoleLabel: 'admin (tenant-b)' }),
+      actor: { handle: 'bob', role: 'member', tenant: 'tenant-a', auth: 'bearer', sameSite: null }, json: { id: 'ent-9', ownerTenantId: 'tenant-b' }, body: '{"id":"ent-9","ownerTenantId":"tenant-b"}' }), { seq: 3, timestampMs: 1200, actorRoleLabel: 'member (tenant-a)' }),
   ]
   const oneHop = verifyCompositeReceipt({
     chainId: 'audit-dual-one-hop', terminalVulnClass: 'dual_tenant_abac',
@@ -250,16 +253,18 @@ test('C-2: explicit oracleFamily requires oracleInput and dual_tenant_abac rejec
     },
   }, { entries: dualEntries }, { signingKey: SIGNING_KEY, attackerPersonas: ['bob'] })
   assert.equal(oneHop.confirmed, false)
-  assert.match(oneHop.reason, /multi_hop_causal_chain_required/)
+  assert.ok(oneHop.reason.includes('multi_hop_causal_chain_required'), oneHop.reason)
 
+  // Fixture: non-elevated prime actor and an authenticated bled read, so the chain reaches the
+  // baseline-control check instead of attacker-provenance / publicness dismissals.
   const cap = 'cap:hop_1:prime_session'
   const bareEntries = [
     signedEntry('bare-ctl', makeStep({ id: 'bare-ctl', arm: 'control', method: 'GET', route: '/api/reports/latest', pathAndQuery: '/api/reports/latest', status: 401,
       actor: { handle: null, role: null, tenant: null, auth: 'unknown', sameSite: null }, body: '{"error":"unauthorized"}' }), { seq: 1, timestampMs: 900 }),
     signedEntry('bare-prime', makeStep({ id: 'bare-prime', arm: 'probe', method: 'POST', route: '/api/reports/prime', pathAndQuery: '/api/reports/prime', status: 200,
-      actor: { handle: 'alice', role: 'admin', tenant: 'tenant-a', auth: 'bearer', sameSite: null }, json: { primed: true }, body: '{"primed":true}' }), { seq: 2, timestampMs: 1000, actorRoleLabel: 'admin (tenant-a)', emittedCapabilities: [cap] }),
+      actor: { handle: 'alice', role: 'member', tenant: 'tenant-a', auth: 'bearer', sameSite: null }, json: { primed: true }, body: '{"primed":true}' }), { seq: 2, timestampMs: 1000, actorRoleLabel: 'member (tenant-a)', emittedCapabilities: [cap] }),
     signedEntry('bare-bled', makeStep({ id: 'bare-bled', arm: 'probe', method: 'GET', route: '/api/reports/latest', pathAndQuery: '/api/reports/latest', status: 200,
-      actor: { handle: null, role: null, tenant: null, auth: 'unknown', sameSite: null }, json: { tenantId: 'tenant-b', report: 'foreign data' }, body: '{"tenantId":"tenant-b","report":"foreign data"}' }), { seq: 3, timestampMs: 1100, consumedCapabilities: [cap] }),
+      actor: { handle: 'alice', role: 'member', tenant: 'tenant-a', auth: 'bearer', sameSite: null }, json: { tenantId: 'tenant-b', report: 'foreign data' }, body: '{"tenantId":"tenant-b","report":"foreign data"}' }), { seq: 3, timestampMs: 1100, actorRoleLabel: 'member (tenant-a)', consumedCapabilities: [cap] }),
   ]
   const bare = verifyCompositeReceipt({
     chainId: 'audit-dual-bare-401', terminalVulnClass: 'dual_tenant_abac',
@@ -274,7 +279,10 @@ test('C-2: explicit oracleFamily requires oracleInput and dual_tenant_abac rejec
     },
   }, { entries: bareEntries }, { signingKey: SIGNING_KEY, attackerPersonas: ['alice'] })
   assert.equal(bare.confirmed, false)
-  assert.match(bare.reason, /unauthenticated_baseline_control/)
+  // Current contract: the bare anonymous 401 is rejected as a baseline for an authenticated terminal
+  // (`anon_401_for_authd_terminal`), so no denied control exists on the terminal route.
+  assert.ok(bare.reason.includes('anon_401_for_authd_terminal'), bare.reason)
+  assert.ok(bare.reason.includes('missing_denied_control_on_terminal_route'), bare.reason)
 })
 
 test('C-2: parser differentials inspect real request bodies and ignore forged canonical/variant values', () => {
@@ -485,7 +493,17 @@ test('H-6: setup/cleanup capabilities cannot launders DAG provenance and async_j
       terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: target.exchangeId, summary: 'Claimed impact through a non-probe capability source.' }, replayMode: 'fresh_clean_replay',
     }, { entries: [source, target] }, { attackerPersonas: ['alice'] })
     assert.equal(result.confirmed, false)
-    assert.equal(result.failedStage, 'edge_binding')
+    if (arm === 'cleanup') {
+      // cleanup-arm exchanges are never executed hops, so their capabilities cannot bind a DAG edge.
+      assert.equal(result.failedStage, 'edge_binding')
+    } else {
+      // Contract (d2400120, covered by tests/fix-m2-edge-binding.test.ts): an UPSTREAM setup-arm hop is a
+      // legitimate executed hop for edge_binding; its security invariants are enforced downstream
+      // (attacker_provenance / replay_mode / terminal gate). The laundered chain still cannot confirm:
+      // the terminal gate refuses it for lacking a clean denied control on the terminal route.
+      assert.equal(result.failedStage, 'terminal_impact')
+      assert.ok(result.reason.includes('terminal_control_missing'), result.reason)
+    }
   }
 
   const correlationId = 'corr-audit-12345'

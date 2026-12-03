@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 109,
+  "maxQuarantinedCases": 44,
   "maxKernelVerdictQuarantinedCases": 8,
   "entries": [
     {
@@ -12,106 +12,10 @@
       "expires": "2026-12-26"
     },
     {
-      "file": "tests/arch-c2-thin-sdk.test.ts",
-      "testName": "every prove_* helper verdict matches the host transcript oracle on vulnerable and hardened fixtures",
-      "assertionLocation": "tests/arch-c2-thin-sdk.test.ts:173:1",
-      "ownerStream": "arch-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/arch-c2-thin-sdk.test.ts",
-      "testName": "TS SDK prove_access_boundary / prove_persisted_mutation / prove_boolean_or_timing_diff / prove_race_burst confirm through verifyScript()",
-      "assertionLocation": "tests/arch-c2-thin-sdk.test.ts:250:1",
-      "ownerStream": "arch-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/arch-c3-store-repos.test.ts",
-      "testName": "arch-c3 store export parity: store.ts preserves 100% of public runtime exports and identity",
-      "assertionLocation": "tests/arch-c3-store-repos.test.ts:80:1",
-      "ownerStream": "arch-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/arch-egress-sanitizer.test.ts",
-      "testName": "C-3: capability.seal rejects 1-char/short regex & value oracles, enforces per-exchange rate limit, and hides sha256/sha256Prefix",
-      "assertionLocation": "tests/arch-egress-sanitizer.test.ts:88:1",
-      "ownerStream": "arch-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/arch-p1-acyclic-store.test.ts",
-      "testName": "arch-p1 leaf module isolation: finding-fingerprint.ts and approval-pattern.ts have zero local runtime deps",
-      "assertionLocation": "tests/arch-p1-acyclic-store.test.ts:151:1",
-      "ownerStream": "arch-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/audit-proof-a.test.ts",
-      "testName": "C-2: explicit oracleFamily requires oracleInput and dual_tenant_abac rejects one-hop and bare-401 chains",
-      "assertionLocation": "tests/audit-proof-a.test.ts:222:1",
-      "ownerStream": "cq-4-parity-corpus",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/audit-proof-a.test.ts",
-      "testName": "H-6: setup/cleanup capabilities cannot launders DAG provenance and async_job requires a real probe observation",
-      "assertionLocation": "tests/audit-proof-a.test.ts:465:1",
-      "ownerStream": "cq-4-parity-corpus",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
       "file": "tests/movea-retest-norm.test.ts",
       "testName": "H-5: verifyReplaySpec and retestReplaySpec default-deny recipe and agentScript envelopes when envelopeTrust is omitted",
       "assertionLocation": "tests/movea-retest-norm.test.ts:399:1",
       "ownerStream": "cq-4-parity-corpus",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/t2-composite-hydrate.test.ts",
-      "testName": "C-4: hydrateV8OracleInput strips forged model operands/booleans and cannot spoof any v8 oracle family",
-      "assertionLocation": "tests/t2-composite-hydrate.test.ts:74:1",
-      "ownerStream": "cq-4-parity-corpus",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/t2-composite-hydrate.test.ts",
-      "testName": "H-11: I6 rejects pre-seeded admin/owner personas when attackerPersonas omitted and blocks control-arm capability smuggling",
-      "assertionLocation": "tests/t2-composite-hydrate.test.ts:404:1",
-      "ownerStream": "cq-4-parity-corpus",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/t2-composite-hydrate.test.ts",
-      "testName": "H-12: composite receipt without oracleFamily CANNOT confirm on a bare 2xx or a 404 for a nonexistent entity",
-      "assertionLocation": "tests/t2-composite-hydrate.test.ts:493:1",
-      "ownerStream": "cq-4-parity-corpus",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/ux-wave-settings-auth.test.ts",
-      "testName": "A7: creating a second OpenRouter profile without id never overwrites or unlinks the first profile key, and Test clears open cooldown",
-      "assertionLocation": "tests/ux-wave-settings-auth.test.ts:95:1",
-      "ownerStream": "ux-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v3-protocol-browser.test.ts",
-      "testName": "v3 ReplayVerifier requireControlNonError: unexpected 404/503 yields inconclusive; explicit expectedStatus allows check",
-      "assertionLocation": "tests/v3-protocol-browser.test.ts:751:1",
-      "ownerStream": "v4-v5-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
     },
@@ -133,145 +37,9 @@
     },
     {
       "file": "tests/v4-m2-broker-browser-probes.test.ts",
-      "testName": "M2.1 session jar isolation: regex BVA, LRU caps, origin/path/secure scoping, setup->probe vs control isolation, vault precedence, and scope purge",
-      "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:215:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v4-m2-broker-browser-probes.test.ts",
       "testName": "M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate",
       "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:762:1",
       "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-board-store.test.ts",
-      "testName": "v5 board schema auto-migrates a v4 database without losing rows and re-creates board tables",
-      "assertionLocation": "tests/v5-board-store.test.ts:37:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m3-specs3.test.ts",
-      "testName": "business logic: concurrent out-of-bounds seat allocation confirms via read-back",
-      "assertionLocation": "tests/v5-m3-specs3.test.ts:168:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m3-specs3.test.ts",
-      "testName": "info disclosure: viewer receives the tenant secret while the masked control does not",
-      "assertionLocation": "tests/v5-m3-specs3.test.ts:238:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m3-specs3.test.ts",
-      "testName": "race: setup mint + burst + restore proves double-spend and restores state",
-      "assertionLocation": "tests/v5-m3-specs3.test.ts:535:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m3-specs3.test.ts",
-      "testName": "workflow: form-encoded creator whose body returns the id is replayed through to the skipped state",
-      "assertionLocation": "tests/v5-m3-specs3.test.ts:364:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-tier3-safety.test.ts",
-      "testName": "execution Tier-3 gate: local-lab approval is origin-bound, strict-aware, and persisted",
-      "assertionLocation": "tests/v5-tier3-safety.test.ts:341:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-graph.test.ts",
-      "testName": "github connector: preserved history and diff mining > clones with bounded depth, keeps sanitized .git, and mines security-relevant commits",
-      "assertionLocation": "tests/v6-graph.test.ts:429:3",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-phaseb-latency.test.ts",
-      "testName": "warm pool: a container that is still running is removed, never parked",
-      "assertionLocation": "tests/v6-phaseb-latency.test.ts:228:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-sdk-helpers.test.ts",
-      "testName": "proveBooleanOrTimingDiff strips rotating tokens and records both arms",
-      "assertionLocation": "tests/v6-sdk-helpers.test.ts:411:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-sdk-helpers.test.ts",
-      "testName": "proveRaceBurst reports h2 single-packet vs explicit HTTP/1.1 fallback",
-      "assertionLocation": "tests/v6-sdk-helpers.test.ts:538:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-verifier-harden.test.ts",
-      "testName": "parity: executable markup still backs a markup claim",
-      "assertionLocation": "tests/v6-verifier-harden.test.ts:1375:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-verifier-harden.test.ts",
-      "testName": "parity: kovo_verify dismisses the SameSite=Lax CSRF claim",
-      "assertionLocation": "tests/v6-verifier-harden.test.ts:1046:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-verifier-harden.test.ts",
-      "testName": "units: a self-service workflow transition is not business-logic impact (K=6 FP)",
-      "assertionLocation": "tests/v6-verifier-harden.test.ts:1254:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-verifier-harden.test.ts",
-      "testName": "units: anonymous public-route reads need owner-scoped or credential evidence (K=6 FP)",
-      "assertionLocation": "tests/v6-verifier-harden.test.ts:1306:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-verifier-harden.test.ts",
-      "testName": "units: impact classification and role hierarchy are mechanical",
-      "assertionLocation": "tests/v6-verifier-harden.test.ts:842:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-verifier-harden.test.ts",
-      "testName": "units: markup needs executable content (K=6 FP)",
-      "assertionLocation": "tests/v6-verifier-harden.test.ts:1291:1",
-      "ownerStream": "v6-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
     },
@@ -535,78 +303,6 @@
       "expires": "2026-12-26"
     },
     {
-      "file": "tests/v8-composite-fix.test.ts",
-      "testName": "composite.verify & v8-oracle-families REJECT benign cache-prime + export-job-creation stubs with terminal_impact_unproven hint",
-      "assertionLocation": "tests/v8-composite-fix.test.ts:296:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-d3-h3-fix.test.ts",
-      "testName": "composite.verify enforces exact terminal denied control, blocks unauth 401 / forged oracleInput / own-tenant-only, and confirms genuine foreign-tenant data download",
-      "assertionLocation": "tests/v8-d3-h3-fix.test.ts:233:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-d3-h3-fix.test.ts",
-      "testName": "nested { data: { export: { id, signedUrl, status } } } stub is REJECTED across ALL oracle paths including cross_surface_pivot, dual_tenant_abac, parser_cache_differential, and generic classes",
-      "assertionLocation": "tests/v8-d3-h3-fix.test.ts:115:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-dag-export.test.ts",
-      "testName": "v8 Stream D: formatCompositeChainMarkdown renders 4-hop DAG chain, bindings, Mode-A badge, patchBrokeHopId, and integrates with exportReportMarkdown",
-      "assertionLocation": "tests/v8-dag-export.test.ts:499:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-exec-wire.test.ts",
-      "testName": "1. Run-scoped DerivedCapabilityVault persists sealed handles across two VerifyRpcServer worker sessions without raw secret exposure",
-      "assertionLocation": "tests/v8-exec-wire.test.ts:269:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-exec-wire.test.ts",
-      "testName": "2. Verified CompositeProofReceipt persists cleanly to Store, satisfies audit-confirmation-consistency, benchmark-multihop & receipt-export, while intermediates stay capability_only",
-      "assertionLocation": "tests/v8-exec-wire.test.ts:486:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-fix-rpc-e2e-bugs.test.ts",
-      "testName": "Bug 3: redact(), redactJsonValue(), scanSecrets(), and live broker scrub camelCase secret keys while preserving valid JSON and benign fields",
-      "assertionLocation": "tests/v8-fix-rpc-e2e-bugs.test.ts:464:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-prop-rpc-e2e.test.ts",
-      "testName": "E2E Negative (a): intermediate job/export & signed-URL stubs claiming terminal impact fail closed as terminal_impact_unproven",
-      "assertionLocation": "tests/v8-prop-rpc-e2e.test.ts:1057:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-prop-rpc-e2e.test.ts",
-      "testName": "E2E Positive 1: dual_tenant_abac + state_transition_binding + value_binding (JSON redaction, Bearer dedup, derived cookie, multi-port)",
-      "assertionLocation": "tests/v8-prop-rpc-e2e.test.ts:559:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
       "file": "tests/v8-q25-oracle-soundness.test.ts",
       "testName": "cryptographic_scope_replay rejects missing denied control, missing endpoint, wrong-route control, stub, and own-tenant-only even with derived_crypto_binding",
       "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:288:1",
@@ -614,134 +310,6 @@
       "reason": "src gap (t2-p1 triage): hydrateCryptoScope (src/server/v8-oracle-hydrate.ts) never derives persistedImpact from signed postChainReadbackExchangeIds, so the persisted-mutation TP (i) cannot confirm; all other invariants run un-quarantined under a separate test name",
       "expires": "2026-12-09",
       "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/v8-q26-multihop-synthesis.test.ts",
-      "testName": "Fix C: workerInvestigationPrompt, KOVO_VERIFY guidance, and multihop-chains.md enforce no-premature-filing, single-origin probe arm, and crypto/async recipe",
-      "assertionLocation": "tests/v8-q26-multihop-synthesis.test.ts:306:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q26-provenance-soundness.test.ts",
-      "testName": "end-to-end: VerifyRpcServer rejects cross-tenant collusion and persists non-empty compositeVerification, terminalOracleFamily, terminalEndpoint, and terminalImpact.summary",
-      "assertionLocation": "tests/v8-q26-provenance-soundness.test.ts:499:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q26-provenance-soundness.test.ts",
-      "testName": "verifyAttackerProvenance allows anonymous + single-tenant, DAG-minted credentials, same-tenant peers, and target-tenant control/readback arms",
-      "assertionLocation": "tests/v8-q26-provenance-soundness.test.ts:252:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q27-fix-binding.test.ts",
-      "testName": "inline cap:... handles resolve across path, query, Authorization, Cookie, custom headers, and JSON body with full attestation & redaction",
-      "assertionLocation": "tests/v8-q27-fix-binding.test.ts:158:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q27-fix-sdk-ergo.test.ts",
-      "testName": "TS SDK hmac_sign, jwt_sign, and await_async support options objects, positional args, flat calls, and result aliases",
-      "assertionLocation": "tests/v8-q27-fix-sdk-ergo.test.ts:141:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q28-ablation-seal.test.ts",
-      "testName": "capability.seal supports bare, dot, $., bracket array, root array, and quoted jsonPaths + lists top-level keys only on mismatch",
-      "assertionLocation": "tests/v8-q28-ablation-seal.test.ts:391:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q28-ablation-seal.test.ts",
-      "testName": "state_transition_binding STILL rejects mutated-entity ablation, session-wide dirty ablation, and wrong route family",
-      "assertionLocation": "tests/v8-q28-ablation-seal.test.ts:306:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q29-vault-autobind.test.ts",
-      "testName": "literal derived JWT and HMAC signature in headers attest derived_crypto_binding via the merged consumed list",
-      "assertionLocation": "tests/v8-q29-vault-autobind.test.ts:269:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q29-vault-autobind.test.ts",
-      "testName": "literal sealed order_id auto-binds on http.send, race (every burst exchange) and async.awaitResult; value_binding verifies",
-      "assertionLocation": "tests/v8-q29-vault-autobind.test.ts:156:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q30-workflow-push.test.ts",
-      "testName": "Q30.1: prompts, tool guidance, and multihop-chains.md enforce single-script 3-5 stage workflows and clean-control ordering within strict budgets",
-      "assertionLocation": "tests/v8-q30-workflow-push.test.ts:53:1",
-      "ownerStream": "cq-6-agent-contract",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q32-stub-telemetry.test.ts",
-      "testName": "singleReceiptToComposite on a stub-only ProofReceipt fails closed with terminal_impact_unproven",
-      "assertionLocation": "tests/v8-q32-stub-telemetry.test.ts:207:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q32-stub-telemetry.test.ts",
-      "testName": "ti.proofReceipt CANNOT bypass isJobOrHandleStub on async export creation + job-status poll",
-      "assertionLocation": "tests/v8-q32-stub-telemetry.test.ts:44:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q32-stub-telemetry.test.ts",
-      "testName": "ti.proofReceipt PASSES when accompanied by a real non-stub postMutRb, delivered OOB sink, or custom verifyTerminalImpact",
-      "assertionLocation": "tests/v8-q32-stub-telemetry.test.ts:139:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q32-stub-telemetry.test.ts",
-      "testName": "ti.proofReceipt rejects when stub probe is cited ONLY in ti.proofReceipt.exchangeIds (not termEx)",
-      "assertionLocation": "tests/v8-q32-stub-telemetry.test.ts:95:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q33-auth-and-json.test.ts",
-      "testName": "capability.seal falls back to regex on non-JSON when both jsonPath and regex are provided, else throws scrubbed status/content-type/preview diagnostic",
-      "assertionLocation": "tests/v8-q33-auth-and-json.test.ts:352:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q33-auth-and-json.test.ts",
-      "testName": "derived session token injects Authorization: Bearer <rawToken> on wire across all 4 call patterns + cookie/override edge cases",
-      "assertionLocation": "tests/v8-q33-auth-and-json.test.ts:186:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
     },
     {
       "file": "tests/v8-q33-econ-and-state.test.ts",
@@ -785,64 +353,8 @@
     },
     {
       "file": "tests/v8-q35-cap-only-gate.test.ts",
-      "testName": "end-to-end VerifyRpcServer + VerifyContext rejects 201 draft parser-differential and surfaces endpoint",
-      "assertionLocation": "tests/v8-q35-cap-only-gate.test.ts:379:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q35-cap-only-gate.test.ts",
       "testName": "preserves legitimate single-hop BOLA read (even of a victim draft), BFLA finalized mutation, mass assignment, SQLi boolean diff, and SSTI evaluated diff",
       "assertionLocation": "tests/v8-q35-cap-only-gate.test.ts:272:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q35-cap-only-gate.test.ts",
-      "testName": "rejects standalone parser-differential draft creation via boundary, structural_diff, persisted_mutation, and raw claims",
-      "assertionLocation": "tests/v8-q35-cap-only-gate.test.ts:139:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q36-soundness-fixes.test.ts",
-      "testName": "Bug 1: forged inline oracleInput record with valid hostSignature cannot spoof status/json/fields",
-      "assertionLocation": "tests/v8-q36-soundness-fixes.test.ts:87:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q36-soundness-fixes.test.ts",
-      "testName": "Bug 3: VerifyRpcServer scrubs handle()/handleBrowser() errors and generic secrets in chainId and headers",
-      "assertionLocation": "tests/v8-q36-soundness-fixes.test.ts:331:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-sdk-strict-camel.test.ts",
-      "testName": "canonical strict camelCase options work end-to-end and legacy snake_case options fail closed",
-      "assertionLocation": "tests/v8-sdk-strict-camel.test.ts:113:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-sdk-strict-camel.test.ts",
-      "testName": "kovo_verify.ts drops dead v6/v7 shims and all redundant snake_case option aliases",
-      "assertionLocation": "tests/v8-sdk-strict-camel.test.ts:65:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-seam2-docs-mock-exec.test.ts",
-      "testName": "Part A.1: DerivedSecretKind enum stays in exact 3-way parity across SDK, derived-custody.ts, and verify-rpc.ts",
-      "assertionLocation": "tests/v8-seam2-docs-mock-exec.test.ts:291:1",
       "ownerStream": "v8-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
@@ -855,38 +367,6 @@
       "reason": "REAL FP in src (t2-p1 triage): isJobOrHandleStub (src/server/v8-oracle-families.ts) misses a GET 200 job envelope, so verifyReplayMode (src/server/composite-receipt.ts hasRead) confirms a Mode-B receipt with a stub readback; all other invariants run un-quarantined under a separate test name",
       "expires": "2026-12-07",
       "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/v8-wire-l1.test.ts",
-      "testName": "async.awaitResult poll-convergence over loopback VerifyRpcServer verifies async_pivot_binding",
-      "assertionLocation": "tests/v8-wire-l1.test.ts:498:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-wire-l1.test.ts",
-      "testName": "End-to-end loopback VerifyRpcServer: Hop 1 seal -> Hop 2 hmacSign + jwtSign -> Hop 3 capability inject -> composite.verify with zero secret leakage",
-      "assertionLocation": "tests/v8-wire-l1.test.ts:248:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-wire-l1.test.ts",
-      "testName": "oracle-invariants.ts re-exports evaluateV8OracleFamily for all 6 v8 families",
-      "assertionLocation": "tests/v8-wire-l1.test.ts:665:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-wire-l1.test.ts",
-      "testName": "proof-receipt.ts unified re-exports preserve 1-hop backward compatibility & zero TDZ",
-      "assertionLocation": "tests/v8-wire-l1.test.ts:600:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
     }
   ]
 }

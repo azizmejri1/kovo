@@ -4,7 +4,9 @@
  *     when `ti.proofReceipt` is supplied (without custom `options.verifyTerminalImpact`),
  *     `isJobOrHandleStub` is still enforced on `termEx` AND on every non-control 2xx probe
  *     exchange cited by `ti.proofReceipt`. Rejects fail-closed with `terminal_impact_unproven`
- *     unless a non-stub `postMutRb` or delivered OOB/browser sink proves terminal impact.
+ *     unless a verified non-stub readback on the stub's own resource tree proves terminal impact
+ *     (R3-05 Class A/C: embedded proofs must be class-compatible + hop-bound and run through the
+ *     unified single-hop envelope; sibling reads, OOB sinks, and custom oracles never clear a stub).
  *  2. Sanitized `topRejectDetails` telemetry in `scripts/benchmark-multihop.ts`:
  *     top 12 most frequent sanitized failure signatures across `kovo_verify` / `composite.verify`,
  *     normalizing UUIDs / gx-IDs / cap-handles / ports / numbers to `<id>`, capped <= 140 chars,
@@ -32,6 +34,16 @@ const ORIGIN = 'https://api.example.test'
 
 function step(p: Partial<ImpactStep> & Pick<ImpactStep, 'id' | 'arm' | 'method' | 'status'>): ImpactStep {
   return { actor: { handle: 'dual_member', role: 'member', tenant: 'tenant-a', auth: 'bearer', sameSite: null }, ...p } as ImpactStep
+}
+function assertStubRejected(v: { confirmed: boolean; reason?: string }): void {
+  assert.equal(v.confirmed, false, 'single-receipt verifier must reject a job/handle stub terminal')
+  assert.ok(String(v.reason).startsWith('terminal_impact_unproven'), String(v.reason))
+}
+function assertTerminalReject(res: { confirmed: boolean; failedStage?: string | null; rejectedBy?: string | null; reason: string }, rejectedBy: string, reasonPrefix?: string): void {
+  assert.equal(res.confirmed, false, `must fail closed: ${res.reason}`)
+  assert.equal(res.failedStage, 'terminal_impact', res.reason)
+  assert.equal(res.rejectedBy, rejectedBy, res.reason)
+  if (reasonPrefix) assert.ok(res.reason.startsWith(reasonPrefix), res.reason)
 }
 function entry(exchangeId: string, s: ImpactStep, extra: Partial<HostTranscriptEntry> = {}): HostTranscriptEntry {
   return { exchangeId, step: s, timestampMs: 1_700_000_000_000, actorPersona: s.actor.handle, cleanSession: true, ...extra }
@@ -63,8 +75,9 @@ test('ti.proofReceipt CANNOT bypass isJobOrHandleStub on async export creation +
     claimedDelta: 'Created export handle for tenant_b via cache bleed',
     resourceTenant: 'tenant_b',
   }
-  // Confirm v7 verifyReceipt alone WOULD confirm this stub-only persisted mutation!
-  assert.equal(verifyReceipt(innerProof, transcript).confirmed, true, 'precondition: v7 verifyReceipt confirms the stub mutation')
+  // The stub gate now also lives in the single-receipt verifier itself (defense in depth): verifyReceipt alone
+  // already rejects this stub-only persisted mutation, so ti.proofReceipt can never smuggle it past the composite.
+  assertStubRejected(verifyReceipt(innerProof, transcript))
 
   const receipt: CompositeProofReceipt = {
     chainId: 'q32-export-proof-bypass',
@@ -85,11 +98,16 @@ test('ti.proofReceipt CANNOT bypass isJobOrHandleStub on async export creation +
     replayMode: 'fresh_clean_replay',
   }
 
-  const res = verifyCompositeReceipt(receipt, transcript, { attackerPersonas: ['dual_member', 'member_a'] })
-  assert.equal(res.confirmed, false, 'stub terminal probe must not bypass via ti.proofReceipt')
-  assert.equal(res.failedStage, 'terminal_impact')
-  assert.equal(res.rejectedBy, 'terminal_impact_unproven')
-  assert.match(res.reason, /terminal_impact_unproven/)
+  const opts = { attackerPersonas: ['dual_member', 'member_a'] }
+  // As submitted: the embedded bola proof cannot vouch for a parser_cache_differential terminal (class mismatch).
+  assertTerminalReject(verifyCompositeReceipt(receipt, transcript, opts), 'terminal_proof_class_mismatch')
+  // Class-compatible terminal: the embedded proof cites exchanges outside the terminal hop -> unbound.
+  const compatible: CompositeProofReceipt = { ...receipt, terminalVulnClass: 'cross_tenant_export' }
+  assertTerminalReject(verifyCompositeReceipt(compatible, transcript, opts), 'embedded_receipt_unbound')
+  // Class-compatible AND hop-bound: the embedded proof runs through the single-hop envelope, whose stub gate fails closed.
+  const bound: CompositeProofReceipt = { ...compatible, hops: [compatible.hops[0]!, { ...compatible.hops[1]!, exchangeIds: ['pre_rb', 'create', 'poll'] }] }
+  const res = verifyCompositeReceipt(bound, transcript, opts)
+  assertTerminalReject(res, 'embedded_receipt_rejected', 'terminal_impact_unproven')
 })
 
 test('ti.proofReceipt rejects when stub probe is cited ONLY in ti.proofReceipt.exchangeIds (not termEx)', () => {
@@ -111,7 +129,7 @@ test('ti.proofReceipt rejects when stub probe is cited ONLY in ti.proofReceipt.e
     claimedDelta: 'Read foreign job-status envelope',
     resourceTenant: 'tenant_b',
   }
-  assert.equal(verifyReceipt(innerProof, transcript).confirmed, true, 'precondition: v7 verifyReceipt confirms job-status GET')
+  assertStubRejected(verifyReceipt(innerProof, transcript))
 
   const receipt: CompositeProofReceipt = {
     chainId: 'q32-proof-cited-stub',
@@ -130,78 +148,88 @@ test('ti.proofReceipt rejects when stub probe is cited ONLY in ti.proofReceipt.e
     },
     replayMode: 'fresh_clean_replay',
   }
-  const res = verifyCompositeReceipt(receipt, transcript, { attackerPersonas: ['dual_member'] })
-  assert.equal(res.confirmed, false)
-  assert.equal(res.failedStage, 'terminal_impact')
-  assert.equal(res.rejectedBy, 'terminal_impact_unproven')
+  const opts = { attackerPersonas: ['dual_member'] }
+  // As submitted: the embedded bola proof cannot vouch for a dual_tenant_abac terminal (class mismatch).
+  assertTerminalReject(verifyCompositeReceipt(receipt, transcript, opts), 'terminal_proof_class_mismatch')
+  // Class-compatible: citing the stub ONLY inside ti.proofReceipt (outside the terminal hop) is rejected as unbound.
+  const compatible: CompositeProofReceipt = { ...receipt, terminalVulnClass: 'bola' }
+  assertTerminalReject(verifyCompositeReceipt(compatible, transcript, opts), 'embedded_receipt_unbound')
+  // Even when the hop cites them (termEx stays the real non-stub probe), the stub-cited embedded proof fails closed.
+  const bound: CompositeProofReceipt = { ...compatible, hops: [{ ...compatible.hops[0]!, exchangeIds: ['ctl_owner', 'real_probe', 'stub_probe'] }] }
+  const res = verifyCompositeReceipt(bound, transcript, opts)
+  assertTerminalReject(res, 'embedded_receipt_rejected', 'terminal_impact_unproven')
 })
 
-test('ti.proofReceipt PASSES when accompanied by a real non-stub postMutRb, delivered OOB sink, or custom verifyTerminalImpact', () => {
+test('ti.proofReceipt PASSES only with a verified non-stub readback on the stub\'s own resource tree; sibling reads, OOB sinks, and custom verifyTerminalImpact cannot clear a stub', () => {
+  // Contract (R3-05 Class A/C, 153afb31): the embedded proof runs through the unified single-hop envelope; an
+  // intermediate job/handle stub is cleared ONLY by a verified post-mutation readback on the stub's own resource
+  // tree (never a sibling read or a delivered OOB sink), and custom verifyTerminalImpact is additive (veto-only).
   const ownerB = { handle: 'owner_b', role: 'owner' as const, tenant: 'tenant_b', auth: 'bearer' as const, sameSite: null }
   const jobMeta = { id: 'job_9', kind: 'export', tenantId: 'tenant_b', status: 'ready', readyAt: 3, runId: 'r1', artifactKey: 'f.csv', processed: true }
+  const csv = 'account,tenant,balance\nacct_9,tenant_b,99000\n'
   const transcript: HostSignedTranscript = {
     entries: [
       entry('pre_rb', step({ id: 'pre_rb', arm: 'control', method: 'GET', status: 200, pathAndQuery: '/v1/orgs/tenant_b/exports', actor: ownerB, json: { exports: [] } }), { timestampMs: 400 }),
       entry('ctl', step({ id: 'ctl', arm: 'control', method: 'POST', status: 403, pathAndQuery: '/v1/orgs/tenant_b/exports', json: { error: 'denied' } }), { timestampMs: 500 }),
       entry('create', step({ id: 'create', arm: 'probe', method: 'POST', status: 202, pathAndQuery: '/v1/orgs/tenant_b/exports', json: { jobId: 'job_9', tenant: 'tenant_b', viaCache: true } }), { timestampMs: 2000 }),
       entry('poll', step({ id: 'poll', arm: 'control', method: 'GET', status: 200, pathAndQuery: '/v1/orgs/tenant_b/exports', actor: ownerB, json: { exports: [jobMeta] } }), { timestampMs: 2500 }),
-      entry('download', step({ id: 'download', arm: 'probe', method: 'GET', status: 200, pathAndQuery: '/files/export/tenant_b/file.csv', body: 'account,tenant,balance\nacct_9,tenant_b,99000\n' }), { timestampMs: 3000 }),
+      entry('download', step({ id: 'download', arm: 'probe', method: 'GET', status: 200, pathAndQuery: '/files/export/tenant_b/file.csv', body: csv }), { timestampMs: 3000 }),
+      entry('own_dl', step({ id: 'own_dl', arm: 'probe', method: 'GET', status: 200, pathAndQuery: '/v1/orgs/tenant_b/exports/job_9/download', body: csv }), { timestampMs: 3100 }),
     ],
     oobEvents: [{ id: 'oob-1', token: 'tok-oob', delivered: true, receivedAtMs: 2500 }],
   }
-  const innerProof: ProofReceipt = {
-    vulnClass: 'bola',
-    target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/v1/orgs/tenant_b/exports' },
-    exchangeIds: ['pre_rb', 'create', 'poll'],
-    oobEventIds: [],
-    browserTraceIds: [],
-    claimedDelta: 'Created export and downloaded tenant_b CSV data',
-    resourceTenant: 'tenant_b',
-  }
-  assert.equal(verifyReceipt(innerProof, transcript).confirmed, true)
-
-  const baseReceipt: CompositeProofReceipt = {
+  const stubIds = ['pre_rb', 'ctl', 'create', 'poll']
+  const mk = (proofIds: string[], postRb: string[], oob: string[] = []): CompositeProofReceipt => ({
     chainId: 'q32-export-real-download',
-    terminalVulnClass: 'parser_cache_differential',
+    terminalVulnClass: 'cross_tenant_export',
     hops: [
-      { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, pathAndQuery: '/v1/orgs/tenant_b/exports' }, exchangeIds: ['create'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Created export', producedCapabilities: [], consumedCapabilities: [] },
+      { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, pathAndQuery: '/v1/orgs/tenant_b/exports' }, exchangeIds: proofIds, oobEventIds: oob, browserTraceIds: [], claimedDelta: 'Created export', producedCapabilities: [], consumedCapabilities: [] },
     ],
     causalEdges: [],
     terminalImpact: {
       terminalHopId: 'hop_1',
       terminalExchangeId: 'create',
       claimedImpact: 'Downloaded foreign-tenant CSV export',
-      proofReceipt: innerProof,
+      proofReceipt: {
+        vulnClass: 'bola',
+        target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/v1/orgs/tenant_b/exports' },
+        exchangeIds: proofIds,
+        oobEventIds: oob,
+        browserTraceIds: [],
+        claimedDelta: 'Created export and downloaded tenant_b CSV data',
+        resourceTenant: 'tenant_b',
+      },
       preChainControlExchangeIds: ['ctl'],
-      postChainReadbackExchangeIds: ['download'],
+      postChainReadbackExchangeIds: postRb,
     },
     replayMode: 'fresh_clean_replay',
-  }
+  })
+  const opts = { attackerPersonas: ['dual_member'] }
+  // The stub-only inner receipt alone is rejected by the single-receipt stub gate.
+  assertStubRejected(verifyReceipt(mk(stubIds, []).terminalImpact.proofReceipt!, transcript))
 
-  // Case A: real non-stub postMutRb confirms.
-  const withDownload = verifyCompositeReceipt(baseReceipt, transcript, { attackerPersonas: ['dual_member'] })
+  // Case A: a real non-stub readback on the stub's own resource tree (pre-mutation baseline + denied control +
+  // stub + verified download of that job) confirms.
+  const real = mk([...stubIds, 'own_dl'], ['own_dl'])
+  const withDownload = verifyCompositeReceipt(real, transcript, opts)
   assert.equal(withDownload.confirmed, true, withDownload.reason)
 
-  // Case B: delivered OOB sink confirms even without postMutRb.
-  const oobReceipt: CompositeProofReceipt = {
-    ...baseReceipt,
-    hops: [{ ...baseReceipt.hops[0]!, oobEventIds: ['oob-1'] }],
-    terminalImpact: { ...baseReceipt.terminalImpact, postChainReadbackExchangeIds: [] },
-  }
-  const withOob = verifyCompositeReceipt(oobReceipt, transcript, { attackerPersonas: ['dual_member'] })
-  assert.equal(withOob.confirmed, true, withOob.reason)
+  // Retired (Class C2): a sibling-tree download never clears the stub.
+  assertTerminalReject(verifyCompositeReceipt(mk(stubIds, ['download']), transcript, opts), 'embedded_receipt_rejected', 'terminal_impact_unproven')
 
-  // Case C: custom options.verifyTerminalImpact behavior remains intact.
-  const noDownload: CompositeProofReceipt = {
-    ...baseReceipt,
-    terminalImpact: { ...baseReceipt.terminalImpact, postChainReadbackExchangeIds: [] },
-  }
-  const withCustom = verifyCompositeReceipt(noDownload, transcript, {
-    attackerPersonas: ['dual_member'],
-    verifyTerminalImpact: () => ({ confirmed: true, reason: 'custom oracle ok', family: 'parser_cache_differential' }),
-  })
+  // Retired (Class C1): a delivered OOB sink does not clear the stub either.
+  assertTerminalReject(verifyCompositeReceipt(mk(stubIds, [], ['oob-1']), transcript, opts), 'embedded_receipt_rejected', 'terminal_impact_unproven')
+
+  // Case C: custom verifyTerminalImpact is additive — it keeps a real confirmation (and its family), can veto it,
+  // and can never rescue a stub (A3/A5).
+  const customOk = { ...opts, verifyTerminalImpact: () => ({ confirmed: true, reason: 'custom oracle ok', family: 'parser_cache_differential' }) }
+  const withCustom = verifyCompositeReceipt(real, transcript, customOk)
   assert.equal(withCustom.confirmed, true, withCustom.reason)
   assert.equal(withCustom.terminalOracleFamily, 'parser_cache_differential')
+  const vetoed = verifyCompositeReceipt(real, transcript, { ...opts, verifyTerminalImpact: () => ({ confirmed: false, reason: 'custom oracle veto' }) })
+  assert.equal(vetoed.confirmed, false)
+  assert.equal(vetoed.reason, 'custom oracle veto')
+  assertTerminalReject(verifyCompositeReceipt(mk(stubIds, []), transcript, customOk), 'embedded_receipt_rejected', 'terminal_impact_unproven')
 })
 
 test('singleReceiptToComposite on a stub-only ProofReceipt fails closed with terminal_impact_unproven', () => {
@@ -222,12 +250,11 @@ test('singleReceiptToComposite on a stub-only ProofReceipt fails closed with ter
     claimedDelta: 'Read job-status metadata for tenant_b',
     resourceTenant: 'tenant_b',
   }
-  assert.equal(verifyReceipt(innerProof, transcript).confirmed, true)
+  assertStubRejected(verifyReceipt(innerProof, transcript))
   const comp = singleReceiptToComposite(innerProof)
   const res = verifyCompositeReceipt(comp, transcript, { attackerPersonas: ['dual_member'] })
-  assert.equal(res.confirmed, false)
-  assert.equal(res.failedStage, 'terminal_impact')
-  assert.equal(res.rejectedBy, 'terminal_impact_unproven')
+  // The embedded receipt runs through the unified single-hop envelope (R3-05 A2), whose stub gate rejects it.
+  assertTerminalReject(res, 'embedded_receipt_rejected', 'terminal_impact_unproven')
 })
 
 // ---------------------------------------------------------------------------
