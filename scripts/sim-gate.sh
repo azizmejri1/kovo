@@ -6,7 +6,10 @@
 # deterministic loopback simulator / property fuzzer that never calls a model):
 #   1. fast static AST boundary checks (WS-20 + egress/loopback allowlists);
 #   2. every zero-LLM simulator, state-machine, kernel property-fuzz, and chaos
-#      suite discovered under tests/sim, tests/kernel-prop, and tests/chaos.
+#      suite discovered under tests/sim, tests/kernel-prop, and tests/chaos —
+#      including the REQUIRED default-ON Recall v10 replay suite
+#      (tests/sim/recall-default-on-replay.test.ts: all 4 Recall v10 flags UNSET), which
+#      the gate refuses to run without so the production default path stays guarded.
 #
 # Exits non-zero on any failure. Absent or empty suites directories are fine
 # (the gate runs cleanly both on an isolated stream and once all streams merge).
@@ -46,6 +49,17 @@ if [ "${#SIM_TESTS[@]}" -eq 0 ]; then
   echo 'sim-gate: FAIL — no zero-LLM test files discovered under tests/sim, tests/kernel-prop, or tests/chaos.' >&2
   exit 1
 fi
+
+# Required suites: fail closed if a rename/delete would silently drop the default-ON Recall v10 guard.
+REQUIRED_SIM_TESTS=(tests/sim/recall-default-on-replay.test.ts)
+for required in "${REQUIRED_SIM_TESTS[@]}"; do
+  found=0
+  for candidate in "${SIM_TESTS[@]}"; do [ "$candidate" = "$required" ] && found=1 && break; done
+  if [ "$found" -ne 1 ]; then
+    echo "sim-gate: FAIL — required zero-LLM suite missing: $required (default-ON Recall v10 replay guard)." >&2
+    exit 1
+  fi
+done
 
 printf '==> sim-gate: running %d zero-LLM suite(s) via node --test\n' "${#SIM_TESTS[@]}"
 node --test "${SIM_TESTS[@]}"
