@@ -23,6 +23,7 @@
     "src/server/kernel/oracles/sca-corroborated-cve.ts",
     "src/server/kernel/oracles/signed-url-upload-policy.ts",
     "src/server/kernel/oracles/tenancy-canary.ts",
+    "src/server/kernel/oracles/tenancy-visibility.ts",
     "src/server/kernel/oracles/xff-ratelimit-bypass.ts",
     "src/server/kernel/receipts/composite-host.ts",
     "src/server/kernel/receipts/composite-script.ts",
@@ -298,6 +299,17 @@
         "evaluateTenancyCanary"
       ],
       "reachableFrom": []
+    },
+    {
+      "file": "src/server/kernel/oracles/tenancy-visibility.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
+        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
+      ]
     },
     {
       "file": "src/server/kernel/oracles/xff-ratelimit-bypass.ts",

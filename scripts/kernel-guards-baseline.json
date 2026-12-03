@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 54,
-    "totalBytes": 2249727,
+    "manifestFiles": 57,
+    "totalBytes": 2325051,
     "over35KB": 18,
     "over160CharLines": 1846,
     "is2xxCopies": 15,
@@ -78,7 +78,7 @@
       "deniedStatusCopies": 1
     },
     "src/server/kernel/index.ts": {
-      "bytes": 9496,
+      "bytes": 10222,
       "longLines": 8,
       "maxLineLength": 211,
       "is2xxCopies": 0,
@@ -133,6 +133,13 @@
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
+    "src/server/kernel/oracles/intra-tenant-rbac.ts": {
+      "bytes": 25366,
+      "longLines": 0,
+      "maxLineLength": 158,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
     "src/server/kernel/oracles/sca-corroborated-cve.ts": {
       "bytes": 43030,
       "longLines": 54,
@@ -144,6 +151,20 @@
       "bytes": 38731,
       "longLines": 80,
       "maxLineLength": 384,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/oracles/tenancy-canary.ts": {
+      "bytes": 32483,
+      "longLines": 0,
+      "maxLineLength": 159,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/oracles/tenancy-visibility.ts": {
+      "bytes": 16749,
+      "longLines": 0,
+      "maxLineLength": 146,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },

@@ -154,8 +154,10 @@ export function createKernel(opts: CreateKernelOptions = {}): BoundKernel {
     evaluateScaCorroboratedCve: (...args: Parameters<typeof evaluateScaCorroboratedCve>) => assertSynchronousVerdict(evaluateScaCorroboratedCve(...args), 'kernel.evaluateScaCorroboratedCve'),
     evaluateSignedUrlUploadPolicy: (...args: Parameters<typeof evaluateSignedUrlUploadPolicy>) => assertSynchronousVerdict(evaluateSignedUrlUploadPolicy(...args), 'kernel.evaluateSignedUrlUploadPolicy'),
     evaluateXffRateLimitBypass: (...args: Parameters<typeof evaluateXffRateLimitBypass>) => assertSynchronousVerdict(evaluateXffRateLimitBypass(...args), 'kernel.evaluateXffRateLimitBypass'),
-    evaluateTenancyCanary: (...args: Parameters<typeof evaluateTenancyCanary>) => assertSynchronousVerdict(evaluateTenancyCanary(...args), 'kernel.evaluateTenancyCanary'),
-    evaluateIntraTenantRbac: (...args: Parameters<typeof evaluateIntraTenantRbac>) => assertSynchronousVerdict(evaluateIntraTenantRbac(...args), 'kernel.evaluateIntraTenantRbac'),
+    evaluateTenancyCanary: (...args: Parameters<typeof evaluateTenancyCanary>) =>
+      assertSynchronousVerdict(evaluateTenancyCanary(...args), 'kernel.evaluateTenancyCanary'),
+    evaluateIntraTenantRbac: (...args: Parameters<typeof evaluateIntraTenantRbac>) =>
+      assertSynchronousVerdict(evaluateIntraTenantRbac(...args), 'kernel.evaluateIntraTenantRbac'),
     hasAuthorityInTenant: (...args: Parameters<typeof hasAuthorityInTenant>) => assertSynchronousVerdict(hasAuthorityInTenant(...args), 'kernel.hasAuthorityInTenant'),
     resolveTerminalOracle: (id: string): TerminalOracleDescriptor | null => catalog.descriptors.get(id) ?? null,
     listTerminalOracleClasses: (): readonly string[] => catalog.classes,

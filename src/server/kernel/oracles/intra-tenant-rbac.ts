@@ -9,6 +9,7 @@ import {
   decodeProtocolRequest, decodeProtocolResponse, protocolOperationsOverlapForPublicVeto,
   type DecodedRequest, type DecodedResponse, type ProtocolRequestInput, type ProtocolResponseInput, type ProtocolTransport,
 } from '../../protocol/operation-ir.ts'
+import { stableJson } from './tenancy-visibility.ts'
 
 export type RoleDefiningEffectKind =
   | 'role_change' | 'owner_invite_or_remove' | 'billing_change'
@@ -98,12 +99,6 @@ function containsToken(hay: string, token: string): boolean {
     from = i + 1
   }
 }
-function stableJson(val: unknown, depth = 0): string {
-  if (depth > 8 || val === null || val === undefined || typeof val !== 'object') return JSON.stringify(val) ?? 'undefined'
-  if (Array.isArray(val)) return `[${val.map(v => stableJson(v, depth + 1)).join(',')}]`
-  const rec = val as Record<string, unknown>
-  return `{${Object.keys(rec).sort().map(k => `${JSON.stringify(k)}:${stableJson(rec[k], depth + 1)}`).join(',')}}`
-}
 function queryKey(ex: IntraTenantRbacExchange): string {
   const raw = ex.path.split('#')[0] ?? '', i = raw.indexOf('?'), out: Record<string, string> = {}
   if (i >= 0) for (const [k, v] of new URLSearchParams(raw.slice(i + 1))) out[k] = v
@@ -178,7 +173,8 @@ function validatePremise(
     // N2: the annotation must name the required role (same bar as `whitebox_guard`).
     if (!premise.schemaRef.trim() || !premise.annotation.trim() || !containsToken(premise.annotation, reqRole)
       || (premise.operationRef !== probeReq.opId && premise.operationRef !== probeReq.operationKey)) {
-      return { ok: false, code: 'invalid_schema_role_premise', reason: 'schema annotation must name the required role and reference the exact probed operation' }
+      return { ok: false, code: 'invalid_schema_role_premise',
+        reason: 'schema annotation must name the required role and reference the exact probed operation' }
     }
   } else if (premise.kind === 'role_defining_mutation') {
     if (!ROLE_DEFINING_KINDS.has(premise.effectKind) || probeReq.isReadOperation || !premise.changedField.trim()

@@ -6,6 +6,7 @@
   "covers": {
     "files": [
       "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts",
       "src/server/protocol/operation-ir.ts",
       "src/server/core/url/path-shape.ts"
     ],
