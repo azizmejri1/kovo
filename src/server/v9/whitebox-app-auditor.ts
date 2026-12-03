@@ -12,8 +12,6 @@ import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import { renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { backfillScaLeadMetadata, correlateRepoOrigins, detectRepoLayout, discriminatingOrigin, matchAppToOrigins, sharedNameTokens, type RepoLayout, type RepoOriginBinding } from './multirepo-layout.ts'
-import { normalizePathTemplate } from './negative-knowledge.ts'
-import { obligationRouteFields } from './obligation-route-binding.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { AUDITOR_FOLLOWUP_TOOL_NAMES, buildFollowUpRule, buildRepoBashAuditorRule, extractFollowUpRequests, followUpTurnGuidance, fulfillFollowUps, fulfillRepoBashFollowUps, mustTraceBeforeFinalize, READ_APP_FILES_TOOL_NAME, sparseRouteHint, type PendingTraceWork } from './whitebox-auditor-followups.ts'
 import { REPO_BASH_TOOL_NAME, type RepoBashExecutor } from './repo-bash.ts'
@@ -21,11 +19,14 @@ import { buildChunkRepairMessages, extractHypothesesFromActions, PLANNER_TOOL_NA
 import { normWorkspaceRel, rerootRelatedFiles, resolveShardFilePath, type ShardPathContext } from './whitebox-shard-paths.ts'
 import { collectAppUnitSourceFiles, type CandidateFile, type LeadFilePriority } from './whitebox-source-walk.ts'
 import { parseBoundedBudgetEnv, runBoundedParallel } from '../run-safety-budgets.ts'
-import { SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './probing-helpers.ts'
-import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap, XFF_RATE_LIMIT_ANOMALY_KIND, xffRateLimitVerificationHint } from './whitebox-hypothesis-selection.ts'
+import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap } from './whitebox-hypothesis-selection.ts'
+
+import { belongsToApp, normalizeOrigins, parseRouteToken, policyLeadsEnabled, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
+import { extractPolicyModel, type ExtractedRolePremise } from '../discovery/audit/policy-model-extractor.ts'
 
 export { READ_APP_FILES_TOOL_NAME }
+export { parseRouteToken, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
 export type HypothesisEvidenceSource = 'static_matrix' | 'sibling_diff' | 'sca_config' | 'llm_audit' | 'data_access_obligation'
 export type CodeGuidedAuthState = 'anon' | 'self_register' | 'user' | 'cross_tenant' | 'admin'
 export type AppShardAuditStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted' | 'empty'
@@ -39,6 +40,7 @@ export interface CodeGuidedHypothesis extends CodeAuditHypothesis {
   readonly appId?: string; readonly basePath?: string; readonly anomalyKind?: string; readonly authStrength?: string
   readonly relatedFiles?: readonly string[]; readonly evidenceSource: HypothesisEvidenceSource
   readonly authState?: CodeGuidedAuthState; readonly verificationHint?: VerificationHint; /** sca_config only (exact `verify_corroborated` args). */ readonly packageName?: string; readonly advisoryId?: string
+  /** v10 P3: explicit role-restriction premise (`intra_tenant_rbac_bfla` sibling RBAC divergence dossiers only). */ readonly rolePremise?: ExtractedRolePremise
 }
 /** One independently deployable or auditable application/package unit within a workspace. */
 export interface AppAuditUnit {
@@ -124,18 +126,12 @@ const DEFAULT_MAX_APP_SHARDS = 24, HARD_MAX_APP_SHARDS = 48, HARD_ORG_MAX_FILES 
 const DEFAULT_SHARD_CONCURRENCY = 4, SHARD_CONCURRENCY_CEILING = 8
 /** Bounded follow-up source turns per app shard (enough to grep entrypoints, then read guards + sinks). */
 const DEFAULT_MAX_FOLLOWUP_TURNS = 4, HARD_MAX_FOLLOWUP_TURNS = 6
-/** Sibling-diff anomaly kinds always promoted deterministically (even at medium severity / no LLM corroboration). */
-const ALWAYS_PROMOTE_ANOMALY_KINDS: ReadonlySet<string> = new Set([
-  'missing_auth_vs_siblings', 'missing_gateway_vs_siblings', 'unbounded_upload', 'public_cms_self_registration', 'missing_webhook_signature', XFF_RATE_LIMIT_ANOMALY_KIND,
-])
 const MAX_UNREAD_INDEX_FILES = 40, MAX_LINE_CHARS = 240, MAX_STATIC_CONTEXT_CHARS = 6_000
 
 const APP_CONTAINER_DIRS: readonly string[] = ['apps', 'services']
 const APP_MANIFEST_FILES: readonly string[] = ['package.json', 'go.mod', 'pyproject.toml', 'requirements.txt', 'Cargo.toml', 'Gemfile', 'composer.json', 'deno.json']
 const VALID_EVIDENCE_SOURCES: ReadonlySet<HypothesisEvidenceSource> = new Set(['static_matrix', 'sibling_diff', 'sca_config', 'llm_audit', 'data_access_obligation'])
-const OBLIGATION_PRIORITY: Readonly<Record<ObligationLeadSummary['severity'], number>> = { high: 94, medium: 88, low: 80 }
 const VALID_AUTH_STATES: ReadonlySet<CodeGuidedAuthState> = new Set(['anon', 'self_register', 'user', 'cross_tenant', 'admin'])
-const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const INVARIANT_TO_SINK: Readonly<Record<string, string>> = {
   trust_boundary_forgery: 'webhook', credential_revocation: 'auth_config', documents_storage: 'upload_storage', compute_deploy: 'outbound_fetch', rate_limit_bypass: 'rate_limit_xff',
 }
@@ -145,20 +141,6 @@ const nonEmptyStr = (v: unknown): string | undefined => (typeof v === 'string' &
 const normRel = normWorkspaceRel
 const clampInt = (raw: number | undefined, lo: number, hi: number, fallback: number): number => typeof raw === 'number' && Number.isFinite(raw) ? Math.max(lo, Math.min(hi, Math.floor(raw))) : fallback
 const isLikelyBinary = (buf: Buffer): boolean => { for (let i = 0, limit = Math.min(buf.length, 4096); i < limit; i += 1) if (buf[i] === 0) return true; return false }
-
-/** Shared parser for `METHOD /path` or `METHOD https://origin/path` tokens (used by auditor & planner). */
-export function parseRouteToken(rawRoute: string): { method?: string; pathTemplate?: string; origin?: string } {
-  let method: string | undefined, pathTemplate: string | undefined, origin: string | undefined
-  for (const part of rawRoute.trim().split(' ').map(s => s.trim()).filter(Boolean)) {
-    const upper = part.toUpperCase()
-    if (!method && HTTP_METHODS.has(upper)) { method = upper; continue }
-    if (part.startsWith('/')) { pathTemplate = normalizePathTemplate(part); break }
-    if (part.startsWith('http://') || part.startsWith('https://')) {
-      try { const u = new URL(part); origin = u.origin.toLowerCase(); pathTemplate = normalizePathTemplate(u.pathname); break } catch { /* ignore */ }
-    }
-  }
-  return { ...(method ? { method } : {}), ...(pathTemplate ? { pathTemplate } : {}), ...(origin ? { origin } : {}) }
-}
 
 /** Shared parser for `path/to/file.ts:42` source citations (used by auditor & planner). */
 export function parseSourceFileRef(raw: string): { file?: string; line?: number } {
@@ -212,8 +194,6 @@ export function hasWorkspaceMonorepoApps(repoDir: string, layout?: RepoLayout): 
   const resolved = layout ?? detectRepoLayout(root)
   return resolved.kind === 'repo_parent' && resolved.repos.some(repo => listWorkspaceSubApps(join(root, repo.relRoot), repo.relRoot).length >= 2)
 }
-
-const normalizeOrigins = (origins: readonly string[]): string[] => [...new Set(origins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))]
 
 type LiveRouteRef = { readonly origin: string; readonly pathTemplate: string }
 type UnitOriginSeed = { appId: string; relRoot: string; name?: string; origins?: readonly string[]; hostHints?: readonly string[]; basePaths?: readonly string[]; envOrigins?: readonly string[] }
@@ -320,14 +300,6 @@ export function resolveShardedAuditBudgets(input: {
   }
 }
 
-function belongsToApp(itemAppId: string | undefined, itemFile: string, unit: AppAuditUnit, otherRoots: readonly string[]): boolean {
-  if (itemAppId && itemAppId.trim().toLowerCase() === unit.appId.toLowerCase()) return true
-  const clean = normRel(itemFile)
-  if (!clean) return false
-  if (!unit.relRoot) return !otherRoots.some(r => r.length > 0 && (clean === r || clean.startsWith(`${r}/`)))
-  return clean === unit.relRoot || clean.startsWith(`${unit.relRoot}/`)
-}
-
 function buildAppLeadPriority(
   unit: AppAuditUnit, routes: readonly StaticRouteSummary[], anomalies: readonly GuardAnomalySummary[], scaLeads: readonly ScaLeadSummary[], obligations: readonly ObligationLeadSummary[] = [],
 ): Map<string, LeadFilePriority> {
@@ -430,82 +402,6 @@ export function parseCodeGuidedFields(
   const related = [...new Set([...extraFiles, ...sourceFiles.slice(1).map(s => normRel(s.split(':')[0] ?? ''))])].filter(f => f.length > 0 && f !== primaryFile).slice(0, 8)
   const verificationHint = parseVerificationHint(item.verificationHint), packageName = nonEmptyStr(item.packageName)?.slice(0, 214), advisoryId = nonEmptyStr(item.advisoryId)?.slice(0, 80)
   return { ...(appId ? { appId } : {}), ...(related.length > 0 ? { relatedFiles: related } : {}), evidenceSource, ...(authState ? { authState } : {}), ...(verificationHint ? { verificationHint } : {}), ...(packageName ? { packageName } : {}), ...(advisoryId ? { advisoryId } : {}) }
-}
-
-function inferAnomalyAuthState(anomaly: GuardAnomalySummary): CodeGuidedAuthState {
-  if (anomaly.authState) return anomaly.authState
-  const text = `${anomaly.kind} ${anomaly.missingGuards.join(' ')}`.toLowerCase()
-  if (text.includes('admin') || text.includes('role') || text.includes('privilege')) return 'admin'
-  if (text.includes('tenant') || text.includes('owner') || text.includes('org') || text.includes('workspace')) return 'cross_tenant'
-  return text.includes('auth') || text.includes('session') || text.includes('login') || text.includes('jwt') ? 'anon' : 'user'
-}
-
-/** Deterministically promote `sibling_diff` / `confirmed_config_match` SCA leads, plus v10 obligations (route-bound when the static matrix knows the handler). */
-export function promoteDeterministicHypotheses(input: {
-  readonly units: readonly AppAuditUnit[]; readonly guardAnomalies?: readonly GuardAnomalySummary[]
-  readonly scaLeads?: readonly ScaLeadSummary[]; readonly obligations?: readonly ObligationLeadSummary[]; readonly allowedOrigins: readonly string[]
-  readonly staticRoutes?: readonly StaticRouteSummary[]
-}): CodeGuidedHypothesis[] {
-  const normOrigins = normalizeOrigins(input.allowedOrigins), unitRoots = input.units.map(u => u.relRoot)
-  const unitFor = (appId: string | undefined, file: string) => input.units.find(u => belongsToApp(appId, file, u, unitRoots))
-  const out: CodeGuidedHypothesis[] = []
-  for (const a of input.guardAnomalies ?? []) {
-    if (a.severity !== 'high' && a.confidence !== 'high' && !ALWAYS_PROMOTE_ANOMALY_KINDS.has(a.kind)) continue
-    const unit = unitFor(a.appId, a.file), origin = discriminatingOrigin(unit?.origins, normOrigins), bp = normalizeBasePath(unit?.basePaths?.[0])
-    const method = a.method.trim().toUpperCase() || 'POST', pathTemplate = bp ? applyBasePath(bp, normalizePathTemplate(a.path)) : normalizePathTemplate(a.path)
-    const authState = inferAnomalyAuthState(a), missing = a.missingGuards.join(', ') || 'sibling_guard', peers = a.peerRoutes?.slice(0, 3).map(r => (bp ? applyBasePathToRouteToken(bp, r) : r)).join(', ')
-    const isHeaderOnly = a.kind === 'missing_gateway_vs_siblings' || a.authStrength === 'header_presence_only'
-    const verificationHint: VerificationHint = a.verificationHint ?? (a.kind === XFF_RATE_LIMIT_ANOMALY_KIND ? xffRateLimitVerificationHint(method, pathTemplate) : {
-      controlVsVariant: isHeaderOnly
-        ? `Run anon differential on ${method} ${pathTemplate}: control with no Authorization header (401/403) vs variant with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (200).`
-        : `Compare denied baseline on sibling guarded route${peers ? ` (${peers})` : ''} against ${method} ${pathTemplate} missing guard(s) [${missing}] using ${authState} context.`,
-      inspectSignal: 'Check HTTP 2xx vs 401/403 status and protected response body or persisted state change.',
-    })
-    const summary = (a.summary?.trim() || `${a.kind}: ${method} ${pathTemplate} omits sibling guard(s) ${missing}`).slice(0, 200)
-    const detail = [summary, unit ? `[app ${unit.appId}${origin ? ` -> ${origin}` : ''}${bp ? ` basePath=${bp}` : ''}]` : '', `missingGuards=${missing}`, peers ? `peers=${peers}` : '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600)
-    out.push({
-      id: `wb_det_diff_${out.length + 1}`, ...(unit ? { appId: unit.appId } : a.appId ? { appId: a.appId } : {}), ...(bp ? { basePath: bp } : {}), ...(origin ? { origin } : {}),
-      method, pathTemplate, routeOrAction: `${method} ${pathTemplate}`, file: normRel(a.file), anomalyKind: a.kind, ...(a.authStrength ? { authStrength: a.authStrength } : {}),
-      ...(typeof a.line === 'number' && a.line > 0 ? { line: Math.floor(a.line) } : {}), ...(a.relatedFiles?.length ? { relatedFiles: a.relatedFiles.map(normRel).filter(Boolean).slice(0, 8) } : {}),
-      authCheck: `missing:${missing}`, assetKey: 'identity_access', category: 'identity_access', priority: a.severity === 'high' ? 96 : 90, evidenceSource: 'sibling_diff', ...(a.severity === 'high' ? { leadSignal: 'high_sibling_diff' as const } : {}), authState, verificationHint, summary, detail,
-    })
-  }
-  for (const s of input.scaLeads ?? []) {
-    if (s.matchKind !== 'confirmed_config_match') continue
-    const unit = unitFor(s.appId, s.file), bp = normalizeBasePath(s.basePath ?? unit?.basePaths?.[0]), route0 = s.routes?.find(r => !/\{[^}]*\}/.test(r)) ?? s.routes?.[0], parsedRoute = route0 ? parseRouteToken(route0) : {}
-    const pathTemplate = parsedRoute.pathTemplate ? (bp ? applyBasePath(bp, parsedRoute.pathTemplate) : parsedRoute.pathTemplate) : undefined, origin = parsedRoute.origin ?? discriminatingOrigin(unit?.origins, normOrigins)
-    const routeOrAction = pathTemplate ? `${parsedRoute.method ?? 'GET'} ${pathTemplate}` : (route0 ? (bp ? applyBasePathToRouteToken(bp, route0) : route0) : undefined)
-    const baseHint: VerificationHint = s.verificationHint ?? {
-      controlVsVariant: `Verify configured ${s.packageName}${s.version ? `@${s.version}` : ''} behavior at ${normRel(s.file)} with a benign control request vs protocol/header variant.`,
-      inspectSignal: 'Inspect status divergence, security headers, or unexpected access under the matched configuration.',
-    }
-    const verificationHint: VerificationHint = bp && baseHint.selfRegisterEndpoint ? { ...baseHint, selfRegisterEndpoint: applyBasePathToRouteToken(bp, baseHint.selfRegisterEndpoint) } : baseHint
-    const summary = (s.summary.trim() || `${s.packageName}${s.advisoryId ? ` (${s.advisoryId})` : ''} confirmed config match`).slice(0, 200)
-    const detail = [summary, unit ? `[app ${unit.appId}${origin ? ` -> ${origin}` : ''}${bp ? ` basePath=${bp}` : ''}]` : '', `package=${s.packageName}${s.version ? `@${s.version}` : ''}`, s.advisoryId ? `advisory=${s.advisoryId}` : '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600)
-    out.push({
-      id: `wb_det_sca_${out.length + 1}`, ...(unit ? { appId: unit.appId } : s.appId ? { appId: s.appId } : {}), ...(bp ? { basePath: bp } : {}), ...(origin ? { origin } : {}),
-      ...(parsedRoute.method ? { method: parsedRoute.method } : {}), ...(pathTemplate ? { pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
-      file: normRel(s.file), ...(typeof s.line === 'number' && s.line > 0 ? { line: Math.floor(s.line) } : {}), ...(s.relatedFiles?.length ? { relatedFiles: s.relatedFiles.map(normRel).filter(Boolean).slice(0, 8) } : {}),
-      assetKey: 'identity_access', category: 'identity_access', priority: s.severity === 'critical' ? 98 : s.severity === 'high' ? 94 : 88, evidenceSource: 'sca_config', leadSignal: 'confirmed_config_match', ...(s.authState ? { authState: s.authState } : {}), verificationHint, summary, detail, packageName: s.packageName, ...(s.advisoryId ? { advisoryId: s.advisoryId } : {}),
-    })
-  }
-  for (const o of input.obligations ?? []) {
-    const unit = unitFor(o.appId, o.file), origin = discriminatingOrigin(unit?.origins, normOrigins), missing = o.missingPredicates.join(', ') || o.secondaryFkFields.join(', ') || 'tenant scope'
-    const { entry, bindingNote, bindingKind, actionId, ...bound } = obligationRouteFields(unit && !o.appId ? { ...o, appId: unit.appId } : o, unit ? (input.staticRoutes ?? []).filter(r => belongsToApp(r.appId, r.file, unit, unitRoots)) : input.staticRoutes ?? [])
-    const fkVariant = `tenant A's own ${o.model} (control) vs tenant B's ${o.model} id${o.secondaryFkFields.length ? ` / ${o.secondaryFkFields.join(', ')}` : ''} under tenant A's session (variant).`
-    const verificationHint: VerificationHint = {
-      controlVsVariant: entry ? `Entrypoint pre-bound from the static route matrix (${bindingKind}): ${entry} reaches ${o.enclosingSymbol} (${normRel(o.file)}:${o.line}). Run a cross-tenant differential on it: ${fkVariant}`
-        : `Map ${o.enclosingSymbol} (${normRel(o.file)}:${o.line}) to its live entrypoint, then run a cross-tenant differential: ${fkVariant}`,
-      inspectSignal: `Variant returns or mutates tenant B's ${o.model} (2xx + foreign tenant data / persisted cross-tenant binding) where a ${missing} check should deny.`, ...(actionId ? { actionId } : {}),
-    }
-    out.push({
-      id: `wb_det_dao_${out.length + 1}`, ...(unit ? { appId: unit.appId } : o.appId ? { appId: o.appId } : {}), ...(origin ? { origin } : {}), ...bound,
-      file: normRel(o.file), line: o.line, sinkKind: 'db_query_or_orm', ownershipCheck: `missing:${missing}`, assetKey: 'tenant_isolation', category: 'tenant_isolation',
-      priority: OBLIGATION_PRIORITY[o.severity], evidenceSource: 'data_access_obligation', anomalyKind: o.kind, authState: 'cross_tenant', verificationHint,
-      summary: `${o.kind}: ${o.summary}`.slice(0, 200), detail: [o.summary, `[${o.language} ${o.model} in ${o.enclosingSymbol}]`, bindingNote ?? '', o.siblingScoped ?? '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600),
-    })
-  }
-  return out
 }
 
 function buildStaticContextBlock(
@@ -704,7 +600,11 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   }
   const rankedUnits = [...allUnits].sort((a, b) => unitSignalScore(b) - unitSignalScore(a) || (a.appId < b.appId ? -1 : a.appId > b.appId ? 1 : 0))
   const selectedUnits = rankedUnits.slice(0, budgets.maxAppShards), droppedAppIds = rankedUnits.slice(budgets.maxAppShards).map(u => u.appId)
-  const deterministicHypotheses = promoteDeterministicHypotheses({ units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, obligations: input.obligations, staticRoutes: input.staticRoutes, allowedOrigins: normOrigins })
+  // v10 P3 (default OFF behind KOVO_V10_POLICY_LEADS): whole-app policy model -> sibling RBAC divergence leads with explicit role premises.
+  const policyLeads = policyLeadsEnabled(input.env ?? process.env) ? extractPolicyModel({ repoRoot, env: input.env ?? process.env }).missingGuardLeads : []
+  const deterministicHypotheses = promoteDeterministicHypotheses({
+    units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, obligations: input.obligations, staticRoutes: input.staticRoutes, allowedOrigins: normOrigins, policyLeads,
+  })
   // v10 repo-root jail: other units / repos are readable only through a shard's workspace dependency closure.
   const workspaceUnitRoots = [...new Set([
     ...allUnits.map(u => u.relRoot), ...listWorkspaceSubApps(repoRoot, '').map(x => x.relRoot),

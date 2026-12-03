@@ -1,0 +1,379 @@
+/**
+ * v10 Phase 3a: polyglot Policy Model & Role-Restriction Premise Extractor.
+ *
+ * Every language fixture comes as a vulnerable / clean twin. The vulnerable twin has one privileged sibling handler
+ * that lacks the role guard its siblings enforce; the clean twin adds that guard. The extractor must report a lead
+ * on the vulnerable twin and ZERO leads on the clean twin.
+ */
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import test from 'node:test'
+import { extractPolicyModel, type PolicyModel } from '../src/server/discovery/audit/policy-model-extractor.ts'
+import type { InvestigatorAction, Option7TurnDriver } from '../src/server/v9/option7-coordinator.ts'
+import { promoteDeterministicHypotheses, runShardedAppAudit } from '../src/server/v9/whitebox-app-auditor.ts'
+import { POLICY_LEADS_ENV } from '../src/server/v9/whitebox-deterministic-promotion.ts'
+
+type Twin = 'vulnerable' | 'clean'
+type Files = Readonly<Record<string, string>>
+
+function modelOf(files: Files): PolicyModel {
+  const root = mkdtempSync(join(tmpdir(), 'kovo-policy-model-'))
+  try {
+    for (const [rel, text] of Object.entries(files)) { mkdirSync(dirname(join(root, rel)), { recursive: true }); writeFileSync(join(root, rel), text, 'utf8') }
+    return extractPolicyModel({ repoRoot: root, env: {} })
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+
+function assertTwin(name: string, build: (twin: Twin) => Files, expect: { symbol: string; roles: readonly string[]; language: string }): PolicyModel {
+  const vuln = modelOf(build('vulnerable')), clean = modelOf(build('clean'))
+  const leads = vuln.missingGuardLeads.filter(l => l.confidence === 'high')
+  assert.equal(leads.length, 1, `${name}: exactly one high-confidence lead on the vulnerable twin (got ${JSON.stringify(vuln.missingGuardLeads.map(l => l.enclosingSymbol))})`)
+  const lead = leads[0]!
+  assert.equal(lead.enclosingSymbol, expect.symbol, `${name}: lead names the unguarded privileged sibling`)
+  assert.equal(lead.language, expect.language)
+  assert.deepEqual([...lead.requiredRoles], [...expect.roles], `${name}: required roles come from the guarded siblings`)
+  assert.ok(lead.guardedSiblings.length >= 1)
+  assert.equal(lead.rolePremise.kind, 'sibling_handler_premise')
+  assert.deepEqual([...lead.rolePremise.requiredRoles], [...expect.roles])
+  assert.ok(vuln.rolePremises.some(p => p.kind === 'whitebox_guard_premise'), `${name}: guarded siblings emit white-box guard premises`)
+  assert.equal(clean.missingGuardLeads.length, 0, `${name}: clean twin has zero leads (got ${JSON.stringify(clean.missingGuardLeads.map(l => l.enclosingSymbol))})`)
+  assert.ok(clean.rules.length > vuln.rules.length - 1, `${name}: clean twin extracts the added guard rule`)
+  return vuln
+}
+
+// ---- TypeScript: NestJS decorators, tRPC procedures, Express route middleware --------------------------------
+
+const nestController = (twin: Twin): string => [
+  `import { Controller, Delete, Get, Param, Post } from '@nestjs/common'`,
+  `@Controller('projects')`,
+  `export class ProjectsController {`,
+  `  @Get()`,
+  `  list() {`,
+  `    return []`,
+  `  }`,
+  ...['remove', 'archive', 'transferOwnership'].flatMap(m => [
+    `  @Post(':id/${m}')`, `  @Roles(Role.OWNER, Role.ADMIN)`, `  async ${m}(@Param('id') id: string) {`, `    return this.svc.${m}(id)`, `  }`]),
+  `  @Delete(':id/keys')`,
+  ...(twin === 'clean' ? [`  @Roles(Role.OWNER, Role.ADMIN)`] : []),
+  `  async revokeApiKeys(@Param('id') id: string) {`,
+  `    return this.svc.revokeApiKeys(id)`,
+  `  }`,
+  `}`,
+].join('\n')
+
+test('TS NestJS: @Roles sibling divergence on the same controller', () => {
+  const m = assertTwin('nest', twin => ({ 'src/projects/projects.controller.ts': nestController(twin) }), { symbol: 'revokeApiKeys', roles: ['owner', 'admin'], language: 'typescript' })
+  const lead = m.missingGuardLeads[0]!
+  assert.equal(lead.reason, 'privileged_sibling_divergence')
+  assert.equal(lead.routeHint, 'DELETE /projects/:id/keys', 'route hint joins @Controller prefix and method decorator')
+  assert.ok(m.rules.some(r => r.guardKind === 'role_decorator' && r.role === 'owner' && r.enclosingSymbol === 'archive'))
+  assert.deepEqual([...m.roleHierarchy], ['owner', 'admin'])
+})
+
+const trpcRouter = (twin: Twin): string => [
+  `export const teamRouter = createTRPCRouter({`,
+  `  getTeam: protectedProcedure.input(z.object({ id: z.string() })).query(async ({ ctx, input }) => {`,
+  `    return ctx.db.team.findUnique({ where: { id: input.id } })`,
+  `  }),`,
+  `  deleteTeam: adminProcedure.input(z.object({ id: z.string() })).mutation(async ({ ctx, input }) => {`,
+  `    return ctx.db.team.delete({ where: { id: input.id } })`,
+  `  }),`,
+  `  updateMemberRole: ${twin === 'clean' ? 'adminProcedure' : 'protectedProcedure'}`,
+  `    .input(z.object({ memberId: z.string(), role: z.enum(['ADMIN', 'MEMBER']) }))`,
+  `    .mutation(async ({ ctx, input }) => {`,
+  `      return ctx.db.member.update({ where: { id: input.memberId }, data: { role: input.role } })`,
+  `    }),`,
+  `  leaveTeam: protectedProcedure.mutation(async ({ ctx }) => {`,
+  `    return ctx.db.member.delete({ where: { userId: ctx.user.id } })`,
+  `  }),`,
+  `})`,
+].join('\n')
+
+test('TS tRPC: role-defining mutation on protectedProcedure beside adminProcedure siblings', () => {
+  const m = assertTwin('trpc', twin => ({ 'src/server/routers/team.router.ts': trpcRouter(twin) }), { symbol: 'updateMemberRole', roles: ['admin'], language: 'typescript' })
+  assert.equal(m.missingGuardLeads[0]!.reason, 'role_defining_mutation')
+  assert.equal(m.missingGuardLeads[0]!.resource, 'team')
+  assert.ok(m.rules.some(r => r.guardKind === 'role_procedure' && r.enclosingSymbol === 'deleteTeam'))
+})
+
+test('TS Express: route-level requireRole middleware binds to controller handlers', () => {
+  const build = (twin: Twin): Files => ({
+    'src/routes/billing.ts': [
+      `import { Router } from 'express'`,
+      `export const router = Router()`,
+      `router.get('/billing', showBilling)`,
+      `router.post('/billing/plan', requireRole('owner'), changePlan)`,
+      `router.delete('/billing/card', requireRole('owner'), removeCard)`,
+      `router.delete('/billing/invoices/:id', requireRole('owner'), deleteInvoice)`,
+      `router.post('/billing/transfer', ${twin === 'clean' ? "requireRole('owner'), " : ''}transferBilling)`,
+    ].join('\n'),
+    'src/controllers/billing.ts': ['showBilling', 'changePlan', 'removeCard', 'deleteInvoice', 'transferBilling']
+      .map(h => `export async function ${h}(req, res) {\n  res.json(await svc.${h}(req.params))\n}`).join('\n'),
+  })
+  const m = assertTwin('express', build, { symbol: 'transferBilling', roles: ['owner'], language: 'typescript' })
+  assert.equal(m.missingGuardLeads[0]!.routeHint, 'POST /billing/transfer')
+})
+
+// ---- Python: Django REST Framework permission classes + FastAPI dependencies ---------------------------------
+
+const drfViews = (twin: Twin): string => [
+  `from rest_framework import viewsets`,
+  `from rest_framework.decorators import action`,
+  `from rest_framework.permissions import BasePermission, IsAuthenticated`,
+  ``,
+  `class IsOrgAdmin(BasePermission):`,
+  `    def has_permission(self, request, view):`,
+  `        return request.user.membership.role in ('owner', 'admin')`,
+  ``,
+  `class ProjectViewSet(viewsets.ModelViewSet):`,
+  `    permission_classes = [IsAuthenticated]`,
+  ``,
+  `    def list(self, request):`,
+  `        return Response([])`,
+  ...['archive', 'transfer_ownership', 'delete_environment'].flatMap(a => [
+    ``, `    @action(detail=True, methods=['post'], permission_classes=[IsOrgAdmin])`, `    def ${a}(self, request, pk=None):`, `        return Response(status=204)`]),
+  ``,
+  `    @action(detail=True, methods=['post'], permission_classes=[${twin === 'clean' ? 'IsOrgAdmin' : 'IsAuthenticated'}])`,
+  `    def revoke_access(self, request, pk=None):`,
+  `        return Response(status=204)`,
+].join('\n')
+
+test('Python DRF: BasePermission subclass resolves to roles; IsAuthenticated-only sibling is the lead', () => {
+  const m = assertTwin('drf', twin => ({ 'app/projects/views.py': drfViews(twin) }), { symbol: 'revoke_access', roles: ['owner', 'admin'], language: 'python' })
+  assert.ok(m.rules.some(r => r.guardKind === 'permission_class' && r.role === 'admin' && r.enclosingSymbol === 'archive'))
+})
+
+test('Python FastAPI: Depends(require_admin) and @user_passes_test are role guards', () => {
+  const build = (twin: Twin): Files => ({
+    'app/routers/workspaces.py': [
+      `from fastapi import APIRouter, Depends`,
+      `router = APIRouter()`,
+      ``,
+      `@router.get("/workspaces/{wid}")`,
+      `def get_workspace(wid: int, user=Depends(get_current_user)):`,
+      `    return {}`,
+      ...['delete_workspace', 'archive_workspace', 'ban_member'].flatMap(f => [
+        ``, `@router.post("/workspaces/{wid}/${f}")`, `def ${f}(wid: int, user=Depends(require_admin)):`, `    return {}`]),
+      ``,
+      `@router.post("/workspaces/{wid}/suspend")`,
+      `def suspend_workspace(wid: int, user=Depends(${twin === 'clean' ? 'require_admin' : 'get_current_user'})):`,
+      `    return {}`,
+    ].join('\n'),
+  })
+  const m = assertTwin('fastapi', build, { symbol: 'suspend_workspace', roles: ['admin'], language: 'python' })
+  assert.equal(m.missingGuardLeads[0]!.routeHint, 'POST /workspaces/{wid}/suspend')
+  const django = modelOf({ 'app/admin_views.py': `@user_passes_test(lambda u: u.is_superuser)\ndef purge_all(request):\n    return None\n` })
+  assert.ok(django.rules.some(r => r.role === 'superadmin' && r.scope === 'global' && r.enclosingSymbol === 'purge_all'))
+})
+
+// ---- Ruby / Rails: Pundit policies, CanCanCan abilities, before_action ----------------------------------------
+
+const railsFiles = (twin: Twin): Files => ({
+  'app/controllers/projects_controller.rb': [
+    `class ProjectsController < ApplicationController`,
+    `  def index`,
+    `    render json: policy_scope(Project)`,
+    `  end`,
+    ...['destroy', 'archive', 'transfer'].flatMap(a => [
+      ``, `  def ${a}`, `    project = Project.find(params[:id])`, `    authorize project`, `    project.public_send(:${a})`, `    head :no_content`, `  end`]),
+    ``,
+    `  def purge`,
+    `    project = Project.find(params[:id])`,
+    ...(twin === 'clean' ? [`    authorize project`] : []),
+    `    project.purge!`,
+    `    head :no_content`,
+    `  end`,
+    `end`,
+  ].join('\n'),
+  'app/policies/project_policy.rb': [
+    `class ProjectPolicy < ApplicationPolicy`,
+    ...['destroy', 'archive', 'transfer', 'purge'].flatMap(a => [`  def ${a}?`, `    user.${a === 'transfer' ? 'owner' : 'admin'}?`, `  end`]),
+    `end`,
+  ].join('\n'),
+  'app/models/ability.rb': [
+    `class Ability`,
+    `  include CanCan::Ability`,
+    `  def initialize(user)`,
+    `    can :read, Project`,
+    `    if user.admin?`,
+    `      can :manage, Project`,
+    `    end`,
+    `  end`,
+    `end`,
+  ].join('\n'),
+})
+
+test('Ruby Rails: Pundit authorize resolves through *Policy methods; CanCanCan rows become rules', () => {
+  const m = assertTwin('rails', railsFiles, { symbol: 'purge', roles: ['admin'], language: 'ruby' })
+  assert.ok(m.rules.some(r => r.guardKind === 'policy_authorize' && r.role === 'owner' && r.enclosingSymbol === 'transfer'))
+  assert.ok(m.rules.some(r => r.guardKind === 'ability_check' && r.role === 'admin' && r.action === 'manage' && r.objectType === 'Project'))
+  assert.ok(m.rules.some(r => r.guardKind === 'ability_check' && r.role === 'user' && r.action === 'read'))
+})
+
+// ---- Go: chi route middleware + in-handler claims.Role checks ------------------------------------------------
+
+test('Go: RequireRole route middleware + claims.Role comparison', () => {
+  const handler = (n: string, body = '\tw.WriteHeader(http.StatusNoContent)'): string =>
+    `func (h *ProjectHandler) ${n}(w http.ResponseWriter, r *http.Request) {\n${body}\n}`
+  const build = (twin: Twin): Files => ({
+    'internal/handlers/project.go': [
+      `package handlers`, `type ProjectHandler struct{}`, handler('List'), handler('DeleteProject'), handler('ArchiveProject'), handler('TransferProject'),
+      handler('RevokeTokens', twin === 'clean'
+        ? `\tif claims(r).Role != "admin" {\n\t\thttp.Error(w, "denied", http.StatusForbidden)\n\t\treturn\n\t}\n\tw.WriteHeader(http.StatusNoContent)`
+        : '\tw.WriteHeader(http.StatusNoContent)'),
+    ].join('\n'),
+    'internal/server/routes.go': [
+      `package server`,
+      `func Routes(r chi.Router, h *handlers.ProjectHandler) {`,
+      `\tr.Get("/projects", h.List)`,
+      `\tr.With(RequireRole("admin")).Delete("/projects/{id}", h.DeleteProject)`,
+      `\tr.With(RequireRole("admin")).Post("/projects/{id}/archive", h.ArchiveProject)`,
+      `\tr.With(RequireRole("admin")).Post("/projects/{id}/transfer", h.TransferProject)`,
+      `\tr.Post("/projects/{id}/tokens/revoke", h.RevokeTokens)`,
+      `}`,
+    ].join('\n'),
+  })
+  const m = assertTwin('go', build, { symbol: 'RevokeTokens', roles: ['admin'], language: 'go' })
+  assert.equal(m.missingGuardLeads[0]!.resource, 'project')
+  assert.equal(m.missingGuardLeads[0]!.routeHint, 'POST /projects/{id}/tokens/revoke')
+})
+
+// ---- PHP / Laravel: $this->authorize + Policy, Gate::define, route middleware ----------------------------------
+
+test('PHP Laravel: Policy methods, Gate::define abilities, and role: route middleware', () => {
+  const method = (n: string, guard = ''): string =>
+    `    public function ${n}(Request $request, Workspace $workspace)\n    {\n${guard ? `        ${guard}\n` : ''}        return $workspace;\n    }`
+  const build = (twin: Twin): Files => ({
+    'app/Http/Controllers/WorkspaceController.php': [
+      `<?php`, `namespace App\\Http\\Controllers;`, `class WorkspaceController extends Controller`, `{`,
+      method('show'), method('destroy', `$this->authorize('delete', $workspace);`), method('archive', `Gate::authorize('archive-workspace', $workspace);`),
+      method('transfer'), method('revokeInvites', twin === 'clean' ? `$this->authorize('delete', $workspace);` : ''), `}`,
+    ].join('\n'),
+    'routes/api.php': [
+      `<?php`,
+      `Route::get('/workspaces/{workspace}', [WorkspaceController::class, 'show']);`,
+      `Route::post('/workspaces/{workspace}/transfer', [WorkspaceController::class, 'transfer'])->middleware('role:owner');`,
+      `Route::delete('/workspaces/{workspace}/invites', [WorkspaceController::class, 'revokeInvites']);`,
+    ].join('\n'),
+    'app/Policies/WorkspacePolicy.php': [
+      `<?php`, `class WorkspacePolicy`, `{`, `    public function delete(User $user, Workspace $workspace): bool`, `    {`,
+      `        return $user->membership->role === 'admin';`, `    }`, `}`,
+    ].join('\n'),
+    'app/Providers/AuthServiceProvider.php': [
+      `<?php`, `class AuthServiceProvider extends ServiceProvider`, `{`, `    public function boot(): void`, `    {`,
+      `        Gate::define('archive-workspace', function (User $user) {`, `            return $user->membership->role === 'owner';`, `        });`, `    }`, `}`,
+    ].join('\n'),
+  })
+  // Required roles are the majority among guarded siblings (owner x2: Gate + middleware; admin x1: Policy).
+  const m = assertTwin('laravel', build, { symbol: 'revokeInvites', roles: ['owner'], language: 'php' })
+  assert.equal(m.missingGuardLeads[0]!.routeHint, 'DELETE /workspaces/{workspace}/invites')
+  assert.ok(m.rules.some(r => r.guardKind === 'middleware' && r.role === 'owner' && r.enclosingSymbol === 'transfer'))
+  assert.ok(m.rules.some(r => r.guardKind === 'policy_method' && r.role === 'admin' && r.enclosingSymbol === 'delete'))
+})
+
+// ---- Java / Spring: @PreAuthorize, @Secured, @RolesAllowed ---------------------------------------------------
+
+test('Java Spring: method security annotations', () => {
+  const method = (verb: string, path: string, name: string, ann?: string): string =>
+    [`    @${verb}Mapping("${path}")`, ...(ann ? [`    ${ann}`] : []), `    public void ${name}(@PathVariable Long id) {`, `        service.${name}(id);`, `    }`].join('\n')
+  const build = (twin: Twin): Files => ({
+    'src/main/java/com/acme/web/ProjectController.java': [
+      `package com.acme.web;`, `@RestController`, `@RequestMapping("/api/projects")`, `public class ProjectController {`,
+      method('Get', '/{id}', 'show'),
+      method('Delete', '/{id}', 'delete', `@PreAuthorize("hasRole('ADMIN')")`),
+      method('Post', '/{id}/archive', 'archive', `@Secured({"ROLE_ADMIN"})`),
+      method('Post', '/{id}/transfer', 'transfer', `@RolesAllowed("ADMIN")`),
+      method('Post', '/{id}/revoke', 'revokeAccess', twin === 'clean' ? `@PreAuthorize("hasAnyRole('ADMIN', 'OWNER')")` : undefined),
+      `}`,
+    ].join('\n'),
+  })
+  const m = assertTwin('spring', build, { symbol: 'revokeAccess', roles: ['admin'], language: 'java' })
+  assert.equal(m.missingGuardLeads[0]!.routeHint, 'POST /api/projects/{id}/revoke')
+})
+
+// ---- conservative (0-FP) behavior ----------------------------------------------------------------------------
+
+test('no lead without a role-guarded sibling, for self-service / read handlers, or when a deny signal is present', () => {
+  const m = modelOf({
+    'src/members/members.controller.ts': [
+      `@Controller('members')`, `export class MembersController {`,
+      ...['remove', 'promote', 'banMember'].flatMap(n => [`  @Post('${n}')`, `  @Roles('OWNER')`, `  async ${n}() {`, `    return 1`, `  }`]),
+      `  @Get()`, `  async listMembers() {`, `    return []`, `  }`,
+      `  @Post('accept-invite')`, `  async acceptInvite() {`, `    return 1`, `  }`,
+      `  @Post('archive')`, `  async archiveMember() {`, `    if (!(await this.policy.check(user))) throw new ForbiddenException()`, `    return 1`, `  }`,
+      `}`,
+    ].join('\n'),
+    'src/projects/projects.controller.ts': [
+      `@Controller('projects')`, `export class ProjectsController {`, `  @Delete(':id')`, `  async remove() {`, `    return 1`, `  }`, `}`,
+    ].join('\n'),
+  })
+  assert.deepEqual(m.missingGuardLeads.map(l => l.enclosingSymbol), [], 'read, self-service, deny-signal, and unguarded-resource handlers are never leads')
+  assert.ok(m.resourcePolicies.some(r => r.resource === 'members' && r.guardedHandlers === 3))
+})
+
+test('empty / missing repo roots yield an empty, untruncated model', () => {
+  const m = extractPolicyModel({ repoRoot: join(tmpdir(), 'kovo-policy-model-does-not-exist'), env: {} })
+  assert.deepEqual({ rules: m.rules.length, leads: m.missingGuardLeads.length, truncated: m.truncated, files: m.filesScanned }, { rules: 0, leads: 0, truncated: false, files: 0 })
+})
+
+test('lead cap is enforced with structured truncation telemetry', () => {
+  const files: Record<string, string> = {}
+  for (let i = 0; i < 4; i += 1) files[`src/r${i}/r${i}.controller.ts`] = nestController('vulnerable')
+  const root = mkdtempSync(join(tmpdir(), 'kovo-policy-model-cap-'))
+  try {
+    for (const [rel, text] of Object.entries(files)) { mkdirSync(dirname(join(root, rel)), { recursive: true }); writeFileSync(join(root, rel), text, 'utf8') }
+    const capped = extractPolicyModel({ repoRoot: root, env: {}, limits: { maxLeads: 2 } })
+    assert.equal(capped.missingGuardLeads.length, 2)
+    assert.equal(capped.truncated, true)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+// ---- mechanism kit (real twin apps) --------------------------------------------------------------------------
+
+const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
+
+test('mechanism kit: railforge (Rails before_action) and laradesk (Laravel Policy) twins', { skip: !existsSync(KIT) }, () => {
+  for (const [app, symbol, route] of [['railforge', 'update_role', 'PATCH /memberships/:id/role'], ['laradesk', 'promote', 'POST /members/{member}/promote']] as const) {
+    const vuln = extractPolicyModel({ repoRoot: join(KIT, app, 'vulnerable'), env: {} }), clean = extractPolicyModel({ repoRoot: join(KIT, app, 'clean'), env: {} })
+    assert.ok(vuln.rules.length > 0 && clean.rules.length > 0, `${app}: policy rules extracted`)
+    assert.deepEqual([...vuln.roleHierarchy], ['owner'])
+    assert.deepEqual(vuln.missingGuardLeads.map(l => [l.enclosingSymbol, l.reason, l.confidence, l.routeHint]), [[symbol, 'role_defining_mutation', 'high', route]])
+    assert.equal(clean.missingGuardLeads.length, 0, `${app}: clean twin has zero leads`)
+  }
+})
+
+// ---- white-box auditor wiring --------------------------------------------------------------------------------
+
+test('promoteDeterministicHypotheses surfaces high-confidence leads as intra_tenant_rbac_bfla dossiers with the role premise', () => {
+  const model = extractPolicyModel({ repoRoot: join(KIT, 'railforge', 'vulnerable'), env: {} })
+  const medium = { ...model.missingGuardLeads[0]!, id: 'rbac_medium', confidence: 'medium' as const }
+  const hyps = promoteDeterministicHypotheses({
+    units: [{ appId: 'railforge', relRoot: '', origins: ['http://127.0.0.1:4100'] }], allowedOrigins: ['http://127.0.0.1:4100'],
+    policyLeads: [...model.missingGuardLeads, medium],
+  })
+  assert.equal(hyps.length, 1, 'medium-confidence leads are not promoted')
+  const h = hyps[0]!
+  assert.equal(h.anomalyKind, 'intra_tenant_rbac_bfla')
+  assert.equal(h.evidenceSource, 'sibling_diff')
+  assert.equal(h.authState, 'user')
+  assert.equal(h.method, 'PATCH')
+  assert.equal(h.pathTemplate, '/memberships/:id/role')
+  assert.equal(h.origin, 'http://127.0.0.1:4100')
+  assert.equal(h.rolePremise?.kind, 'sibling_handler_premise')
+  assert.deepEqual([...(h.rolePremise?.requiredRoles ?? [])], ['owner'])
+  assert.ok(h.verificationHint?.controlVsVariant?.includes('SAME tenant'))
+})
+
+test('runShardedAppAudit runs the policy extractor only behind KOVO_V10_POLICY_LEADS (default OFF)', async () => {
+  const turnDriver: Option7TurnDriver = async () => [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] } as unknown as InvestigatorAction]
+  const run = (env: Record<string, string>) => runShardedAppAudit({
+    repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'], turnDriver, env, maxFollowUpTurns: 0,
+  })
+  const rbac = (hs: readonly { anomalyKind?: string }[]) => hs.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla')
+  assert.equal(rbac((await run({})).hypotheses).length, 0, 'flag OFF: no policy-derived dossiers')
+  const on = rbac((await run({ [POLICY_LEADS_ENV]: '1' })).hypotheses)
+  assert.equal(on.length, 1)
+  assert.equal((on[0] as { routeOrAction?: string }).routeOrAction, 'POST /members/{member}/promote')
+})
