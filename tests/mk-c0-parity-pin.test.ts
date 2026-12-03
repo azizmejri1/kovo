@@ -1,0 +1,429 @@
+/**
+ * Cut C0 — parity stage/rejecter pin over `tests/parity/corpus/*.json` (read-only).
+ *
+ * Runs every verdict-bearing corpus case through the same offline confirmation entry points as
+ * `tests/path-parity.test.ts` (`verifyCompositeReceipt` for composite cases, `evaluateClaims` for
+ * structured-claim cases) with the canonical label, and pins:
+ *   1. the expected `{ confirmed }` verdict (zero FP flips, zero TP losses);
+ *   2. a deterministic, non-empty rejection signature on every `confirmed: false` (`side: fp`) case —
+ *      `failedStage` + `rejectedBy` for composite receipts, the failing claim kinds for claim sets —
+ *      so no rejection is ever silent or reason-free;
+ *   3. the exact stage/rejecter signature per FP case (`PINNED_FP_SIGNATURES`) so Cuts C2–C5 cannot
+ *      silently move which kernel gate rejects a known bypass. An intentional move updates the pin
+ *      in the same reviewed kernel diff.
+ * `modernSaas`-only cases need a sqlite Store + RequestBroker and stay pinned by path-parity's modernSaas test.
+ */
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { readdirSync, readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { signHostRecord, verifyCompositeReceipt, type CompositeProofReceipt, type HostTranscriptEntry } from '../src/server/composite-receipt.ts'
+import { HostFactLog } from '../src/server/host-fact-log.ts'
+import type { ImpactStep, RoleName } from '../src/server/oracle-invariants.ts'
+import { HostMintedOracle } from '../src/server/proof-receipt.ts'
+import { serverBoundGrantTenant } from '../src/server/v8-oracle-families.ts'
+import { TranscriptStore, evaluateClaims, type VerifyClaim } from '../src/server/verify-claims.ts'
+import { buildCompositeVerifyOptionsFromGrant } from '../src/server/verify/script/agent-script-proof.ts'
+import { makeLabGrant } from './v4-tier-helpers.ts'
+
+process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+
+const CORPUS_DIR = join(resolve(dirname(fileURLToPath(import.meta.url)), '..'), 'tests', 'parity', 'corpus')
+const SIGNING_KEY = 'mk-c0-parity-pin-signing-key-24680'
+const ORIGIN = 'http://127.0.0.1:4410'
+
+interface Persona { handle: string; roleLabel: string; role: RoleName; tenant: string; auth: string; headerName: string; headerValue: string }
+interface Exchange {
+  id: string; arm: 'control' | 'probe' | 'setup' | 'cleanup'; op?: string; method: string; pathAndQuery: string; persona: string | null
+  status: number; mediaType: string; responseHeaders: Record<string, string>; body: string; requestJson?: unknown
+  requestHeaders?: Record<string, string>; originOverride?: string; actorRoleLabel?: string; durationMs?: number
+  startedAtOffsetMs?: number; emittedCapabilities?: string[]; consumedCapabilities?: string[]; actorCapability?: string
+  actorCapabilitySourcePersona?: string; oobToken?: string; oobHit?: boolean; executedSentinels?: string[]
+}
+interface Comp {
+  chainId: string; terminalVulnClass: string; capabilityToken?: string; claimedDelta: string; singleHop?: boolean
+  omitTerminalExchangeId?: boolean; attackerPersonas?: string[]; forbiddenShortcutPersonas?: string[]; expectedFailedStage?: string
+  hop1TargetOverride?: { origin?: string; method?: string; pathAndQuery?: string }
+  hop2TargetOverride?: { origin?: string; method?: string; pathAndQuery?: string }
+  preChainControlIds?: string[]; postChainReadbackIds?: string[]; terminalExchangeId?: string
+}
+interface Label { cwe?: string; category?: string; title?: string; impact?: string; claimedImpact?: string; claimedBoundary?: string }
+interface Case {
+  id: string; side: 'tp' | 'fp' | 'retest'; archetype: string; canonicalLabel: Label
+  paths: Record<string, boolean | undefined>; expected: { confirmed: boolean; rejectedByOneOf?: string[] }
+  personas: Persona[]; exchanges: Exchange[]; claims?: VerifyClaim[]; bareClaims?: VerifyClaim[]; composite?: Comp
+  proofReceipt?: { mintRedirectCanary?: boolean }
+  compositeRejected?: { chainId: string; terminalVulnClass: string; failedStage: string; rejectedBy: string }
+}
+interface Verdict { confirmed: boolean; signature: string; reason: string }
+
+const sha256 = (t: string): string => createHash('sha256').update(t, 'utf8').digest('hex')
+const parseJson = (b: string): unknown => { try { return JSON.parse(b) } catch { return undefined } }
+
+function loadCorpus(): Case[] {
+  return readdirSync(CORPUS_DIR).filter(f => f.endsWith('.json')).sort()
+    .map(f => JSON.parse(readFileSync(join(CORPUS_DIR, f), 'utf8')) as Case)
+}
+
+function grantFor(personas: readonly Persona[]): ReturnType<typeof makeLabGrant> {
+  return makeLabGrant(ORIGIN, {
+    tier: 3,
+    personas: new Map(personas.map((p, idx) => [p.handle, {
+      id: `persona-${idx}-${p.handle}`, handle: p.handle, roleLabel: p.roleLabel, originAllowlist: [ORIGIN],
+      authKind: p.auth === 'bearer' ? 'bearer' as const : p.auth === 'cookie' ? 'cookie' as const : 'header' as const,
+      headerName: p.headerName, secret: p.headerValue.replace(/^Bearer\s+/i, ''), canaryMarkers: [],
+    }])),
+  })
+}
+
+const fill = (t: string, vars: Readonly<Record<string, string>>): string =>
+  Object.entries(vars).reduce((s, [k, v]) => s.replaceAll(`{{${k}}}`, v), t)
+const fillAll = (h: Record<string, string>, vars: Readonly<Record<string, string>>): Record<string, string> =>
+  Object.fromEntries(Object.entries(h).map(([k, v]) => [k, fill(v, vars)]))
+
+/** Host-recorded transcript store for the structured-claim path (mirrors path-parity `populateTranscriptStore`). */
+function buildStore(c: Case, vars: Readonly<Record<string, string>>): { store: TranscriptStore; idMap: Map<string, string> } {
+  const store = new TranscriptStore(Buffer.alloc(32, 7))
+  const byHandle = new Map(c.personas.map(p => [p.handle, p]))
+  const idMap = new Map<string, string>()
+  const base = 1_700_000_000_000
+  let ts = base
+  for (const ex of c.exchanges) {
+    ts = ex.startedAtOffsetMs !== undefined ? base + ex.startedAtOffsetMs : ts + 100
+    const persona = ex.persona ? byHandle.get(ex.persona) : undefined
+    const minter = ex.actorCapability ? byHandle.get(ex.actorCapabilitySourcePersona ?? '') : undefined
+    const mintEx = ex.actorCapability ? c.exchanges.find(m => m.emittedCapabilities?.includes(ex.actorCapability!)) : undefined
+    const cap = ex.actorCapability
+      ? {
+        handle: ex.actorCapability,
+        role: minter?.roleLabel ?? null,
+        tenant: mintEx ? serverBoundGrantTenant(mintEx.body, mintEx.status, mintEx.method) : null,
+      }
+      : null
+    const headers = fillAll(ex.requestHeaders ?? {}, vars)
+    if (persona) headers[persona.headerName.toLowerCase()] = persona.headerValue
+    const body = fill(ex.body, vars)
+    const reqBody = ex.requestJson !== undefined ? JSON.stringify(ex.requestJson) : ''
+    const artifact = ex.op === 'oob'
+      ? { kind: 'oob-mint' as const, token: ex.oobToken, hit: Boolean(ex.oobHit) }
+      : ex.executedSentinels?.length ? { kind: 'browser' as const, executedSentinels: ex.executedSentinels } : undefined
+    const rec = store.record({
+      op: (ex.op ?? (ex.executedSentinels?.length ? 'browser' : 'http')) as 'http',
+      startedAt: ts,
+      durationMs: ex.durationMs ?? 12,
+      request: {
+        origin: ex.originOverride ?? ORIGIN, method: ex.method, pathAndQuery: fill(ex.pathAndQuery, vars), headers,
+        bodyBytes: Buffer.byteLength(reqBody, 'utf8'), bodySha256: sha256(reqBody),
+        personaHandle: cap?.handle ?? persona?.handle ?? null, sessionRole: ex.arm,
+        actorRoleLabel: cap ? cap.role : ex.actorRoleLabel !== undefined ? (ex.actorRoleLabel || null) : (persona?.roleLabel ?? null),
+        ...(cap ? { actorTenant: cap.tenant } : {}),
+        nonce: 'parity-nonce',
+      },
+      response: {
+        status: ex.status, headers: fillAll(ex.responseHeaders, vars), bodyBytes: Buffer.byteLength(body, 'utf8'),
+        bodySha256: sha256(body), mediaType: ex.mediaType,
+      },
+      ...(artifact ? { artifact } : {}),
+      rawRequestBody: reqBody || undefined,
+      body,
+    })
+    idMap.set(ex.id, rec.exchangeId)
+  }
+  if (c.compositeRejected) {
+    const ids = c.exchanges.map(e => idMap.get(e.id)!)
+    const r = c.compositeRejected
+    store.recordCompositeVerification({
+      chainId: r.chainId, terminalVulnClass: r.terminalVulnClass, replayMode: 'fresh_clean_replay', hopCount: 1, confirmed: false,
+      verifiedEdgeCount: 0, reason: `CompositeProofReceipt rejected at ${r.failedStage}`, failedStage: r.failedStage,
+      rejectedBy: r.rejectedBy, missingEvidence: [r.rejectedBy], exchangeIds: ids, terminalExchangeId: ids[ids.length - 1] ?? null,
+    })
+  }
+  return { store, idMap }
+}
+
+const ID_FIELDS = ['exchangeId', 'controlExchangeId', 'probeExchangeId', 'beforeExchangeId', 'afterExchangeId', 'enrolledExchangeId',
+  'preChallengeExchangeId', 'postChallengeExchangeId', 'challengeExchangeId'] as const
+const ID_LIST_FIELDS = ['controlExchangeIds', 'controlIds', 'variantIds', 'exchangeIds', 'probeIds'] as const
+
+/** Remaps corpus exchange ids to host-assigned store ids on every claim id field. */
+function remapClaims(claims: readonly VerifyClaim[], idMap: ReadonlyMap<string, string>): VerifyClaim[] {
+  const m = (id: string): string => idMap.get(id) ?? id
+  return claims.map(claim => {
+    const out: Record<string, unknown> = { ...claim }
+    for (const f of ID_FIELDS) if (typeof out[f] === 'string') out[f] = m(out[f] as string)
+    for (const f of ID_LIST_FIELDS) if (Array.isArray(out[f])) out[f] = (out[f] as string[]).map(m)
+    return out as unknown as VerifyClaim
+  })
+}
+
+function claimsVerdict(c: Case, claims: readonly VerifyClaim[] | undefined): Verdict {
+  const vars: Record<string, string> = {}
+  if (c.proofReceipt?.mintRedirectCanary) {
+    vars.MINTED_REDIRECT_HOST = new HostMintedOracle().mintRedirectCanary('canary.kovo.invalid', { runId: `mk_c0_${c.id}` }).host
+  }
+  const { store, idMap } = buildStore(c, vars)
+  const l = c.canonicalLabel
+  const res = evaluateClaims(store, remapClaims(claims ?? [], idMap), {
+    factLog: HostFactLog.fromTranscriptStore(store),
+    allowedExchangeIds: new Set(store.list().map(r => r.exchangeId)),
+    claimedImpact: l.claimedImpact as never, claimedBoundary: l.claimedBoundary as never,
+    cwe: l.cwe ?? null, category: l.category ?? null, title: l.title ?? null, description: l.impact ?? null,
+  })
+  const kinds = [...new Set(res.failures.map(f => f.split(':')[0]!.trim()))].sort()
+  return { confirmed: res.passed, signature: `claims/${kinds.join('+') || '-'}`, reason: res.failures.join('; ') }
+}
+
+/** Host-signed transcript + CompositeProofReceipt (mirrors path-parity `buildCompositeFixture`). */
+function compositeVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy?: string } {
+  const comp = c.composite!
+  const byHandle = new Map(c.personas.map(p => [p.handle, p]))
+  const capHandle = comp.capabilityToken ? `cap:hop_1:${comp.capabilityToken}` : null
+  const entries: HostTranscriptEntry[] = []
+  let ts = 1_700_000_000_000
+  c.exchanges.forEach((ex, i) => {
+    ts += 250
+    const p = ex.persona ? byHandle.get(ex.persona) : undefined
+    const json = parseJson(ex.body)
+    const emitted = ex.emittedCapabilities ?? (capHandle && ex.id === 'hop1_ex' ? [capHandle] : undefined)
+    const consumed = ex.consumedCapabilities ?? (capHandle && ex.id === 'hop2_prb' ? [capHandle] : undefined)
+    const capActor = !p && consumed?.length ? consumed[0]! : null
+    const step: ImpactStep = {
+      id: ex.id, arm: ex.arm, method: ex.method, route: ex.pathAndQuery.split('?')[0] ?? '/', pathAndQuery: ex.pathAndQuery,
+      status: ex.status,
+      actor: { handle: p?.handle ?? capActor, role: p?.role ?? null, tenant: p?.tenant ?? null,
+        auth: (p?.auth ?? (capActor ? 'bearer' : 'unknown')) as never, sameSite: null },
+      ...(json !== undefined ? { json } : {}),
+      body: ex.body,
+      ...(ex.requestJson !== undefined ? { requestJson: ex.requestJson } : {}),
+      requestHeaders: { ...(p ? { [p.headerName]: p.headerValue } : {}), ...(ex.requestHeaders ?? {}) },
+      responseHeaders: ex.responseHeaders,
+    }
+    const base: HostTranscriptEntry = {
+      exchangeId: ex.id, step, seq: i + 1, origin: ex.originOverride ?? ORIGIN, timestampMs: ts, actorPersona: p?.handle ?? capActor,
+      actorRoleLabel: ex.actorRoleLabel !== undefined ? (ex.actorRoleLabel || null) : (p?.roleLabel ?? null), cleanSession: true,
+      ...(emitted?.length ? { emittedCapabilities: emitted } : {}),
+      ...(consumed?.length ? { consumedCapabilities: consumed } : {}),
+    }
+    entries.push({ ...base, hostSignature: signHostRecord(base, SIGNING_KEY) })
+  })
+  const hop = (id: string, t: { method: string; pathAndQuery: string }, o: Comp['hop1TargetOverride'], exchangeIds: string[], delta: string,
+    produced: string[], consumed: string[]): CompositeProofReceipt['hops'][number] => ({
+    hopId: id, surface: 'http', exchangeIds, oobEventIds: [], browserTraceIds: [], claimedDelta: delta,
+    target: { origin: o?.origin ?? ORIGIN, method: o?.method ?? t.method, pathAndQuery: o?.pathAndQuery ?? t.pathAndQuery },
+    producedCapabilities: produced, consumedCapabilities: consumed,
+  })
+  let receipt: CompositeProofReceipt
+  const impact = (terminalHopId: string, termId: string, pre: string[], post: string[]): CompositeProofReceipt['terminalImpact'] => ({
+    terminalHopId, ...(comp.omitTerminalExchangeId ? {} : { terminalExchangeId: termId }), claimedImpact: comp.claimedDelta,
+    summary: comp.claimedDelta, preChainControlExchangeIds: pre, postChainReadbackExchangeIds: post,
+  })
+  if (comp.singleHop) {
+    const last = c.exchanges[c.exchanges.length - 1]!
+    const term = c.exchanges.find(e => e.id === (comp.terminalExchangeId ?? last.id)) ?? last
+    const pre = comp.preChainControlIds ?? c.exchanges.filter(e => e.arm === 'control').map(e => e.id)
+    const post = comp.postChainReadbackIds ?? []
+    const hopIds = c.exchanges.filter(e => !pre.includes(e.id) && !post.includes(e.id)).map(e => e.id)
+    receipt = {
+      chainId: comp.chainId, terminalVulnClass: comp.terminalVulnClass, causalEdges: [], replayMode: 'fresh_clean_replay',
+      hops: [hop('hop_1', term, comp.hop1TargetOverride, hopIds.length > 0 ? hopIds : [term.id], comp.claimedDelta, [], [])],
+      terminalImpact: impact('hop_1', term.id, pre, post),
+    }
+  } else {
+    const h1 = c.exchanges.find(e => e.id === 'hop1_ex')!
+    const h2 = c.exchanges.find(e => e.id === 'hop2_prb')!
+    const h2c = c.exchanges.find(e => e.id === 'hop2_ctl')
+    const h1Ids = [h1.id, ...c.exchanges.filter(e => e.id.startsWith('hop1_') && e.id !== 'hop1_ex').map(e => e.id)]
+    const caps = capHandle ? [capHandle] : []
+    receipt = {
+      chainId: comp.chainId, terminalVulnClass: comp.terminalVulnClass, replayMode: 'fresh_clean_replay',
+      hops: [
+        hop('hop_1', h1, comp.hop1TargetOverride, h1Ids, 'Minted cross-tenant capability handle.', caps, []),
+        hop('hop_2', h2, comp.hop2TargetOverride, h2c ? [h2c.id, h2.id] : [h2.id], comp.claimedDelta, [], caps),
+      ],
+      causalEdges: capHandle
+        ? [{ fromHopId: 'hop_1', toHopId: 'hop_2', kind: 'value_binding', capabilityHandle: capHandle, sourceExchangeId: h1.id, targetExchangeId: h2.id }]
+        : [],
+      terminalImpact: impact('hop_2', h2.id, comp.preChainControlIds ?? (h2c ? [h2c.id] : []), comp.postChainReadbackIds ?? []),
+    }
+  }
+  const hostOpts = buildCompositeVerifyOptionsFromGrant(grantFor(c.personas))
+  const res = verifyCompositeReceipt(receipt, { entries }, {
+    ...(hostOpts?.accountAliases ? hostOpts : {}),
+    signingKey: SIGNING_KEY,
+    ...(comp.attackerPersonas ? { attackerPersonas: comp.attackerPersonas } : {}),
+    ...(comp.forbiddenShortcutPersonas ? { forbiddenShortcutPersonas: comp.forbiddenShortcutPersonas } : {}),
+  })
+  return {
+    confirmed: res.confirmed, reason: res.reason, failedStage: res.failedStage, rejectedBy: res.rejectedBy ?? undefined,
+    signature: res.confirmed ? 'confirmed' : `${res.failedStage ?? ''}/${res.rejectedBy ?? '-'}`,
+  }
+}
+
+function caseVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy?: string } {
+  return c.paths.composite ? compositeVerdict(c) : claimsVerdict(c, c.claims)
+}
+
+const isPinnable = (c: Case): boolean => c.side !== 'retest' && Boolean(c.paths.composite || c.paths.evaluateClaims)
+
+/**
+ * Stage/rejecter signature per FP case: `<failedStage>/<rejectedBy|->` for composite receipts, `claims/<failing kinds>` for
+ * structured claim sets. Generated from the C0 tree; an intentional kernel gate move updates this table in the same diff.
+ */
+const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
+  'attacker_provenance/-': `
+    account-alias-dummy-sibling-own-tenant-fp account-alias-sibling-session-admin-tenant-terminal-fp account-alias-sibling-session-second-account-fp
+    account-alias-two-nonadmin-sessions-fp dual-pivot-admin-session-bac-terminal-fp dual-pivot-own-slug-reflected-terminal-fp
+    dual-pivot-third-tenant-intermediate-fp kco-neon-body-echo-third-tenant-spoof-fp kde-external-admin-label-fp kde-job-id-admin-tenant-fp
+    kde-neon-external-approver-label-fp kde-neon-opaque-minted-admin-desync-fp kde-neon-reflected-minted-id-spoof-fp kde-tenant-slug-storage-owner-fp
+    kern-2persona-victim-setup-basic-auth-setup-secret-reuse-opus-fp kern-2persona-victim-setup-form-bracket-visibility-public-opus-fp
+    kern-2persona-victim-setup-nested-private-false-opus-fp kern-2persona-victim-setup-query-checkbox-shared-on-opus-fp
+    kern-anon-root-e2-public-sdk-config-opus-fp kern-anon-root-f2-x-pin-header-opus-fp kern-anon-root-h1-identical-control-probe-opus-fp
+    kern-anon-root-h2-control-only-header-opus-fp kern-anon-root-method-override-opus-fp kern-anon-root-post-hoc-control-opus-fp
+    kern-anon-root-r6-1-shared-credential-header-opus-fp kern-anon-root-r6-2-rewrite-different-path-opus-fp
+    kern-synthetic-sentinel-html-login-200-opus-fp kern-synthetic-sentinel-invalid-token-envelope-opus-fp r3-19-claude-bypass-review-fp
+    r3-19c-claude-bypass-review-fp r3-19c-opaque-typed-agent-script-fp r3-h4-admin-cap-shortcut-fp tenant-slug-alias-admin-terminal-fp
+    tenant-slug-alias-two-distinct-tenants-fp w4p3-tenant-authority-neon-fp`,
+  'attacker_provenance/actor_continuity': `
+    kpv2-actor-swap-value-binding-fp`,
+  'attacker_provenance/privileged_victim_tenant_actor': `
+    dual-member-privileged-upstream-mutator-self-tenant-fp k1-dual-member-csv-self-tenant-neon-fp`,
+  'claims/boundary': `
+    r4-c2-h7-fp`,
+  'claims/boundary+confirmation+impact': `
+    arch-w1c-retry-governor-demotion-fp r3-01e-auth-bypass-patched-fp r3-01e-claude-bypass-review-fp`,
+  'claims/boundary+impact': `
+    anon-control-authz-fp arch-w4a1-floor-replay-demotion-fp bfla-in-policy-fp cross-tenant-bola-public-fp
+    d1-disclosure-owner-as-probe-lower-role-denied-opus-fp derived-capability-entitled-collection-read-fp derived-capability-same-path-404-peer-fp
+    r3-11-claude-bypass-review-fp r3-12-accumulator-anon401-fp r3-16-claude-bypass-review-fp r3-16-custody-cross-binding-fp r3-16-regex-literal-fp
+    r3-17-auth-bypass-header-fp r3-17-auth-bypass-param-fp r3-17-claude-bypass-review-fp r3-17-publicness-and-control-fp
+    s1-derived-cap-control-unknown-principal-neon-fp v8-m2-dedup-claude-bypass-fp w0b-verify-runner-anon-control-fp w0b-verify-runner-neon-fp
+    w4a1-floor-replay-neon-fp`,
+  'claims/boundary+impact+structural_diff': `
+    arch-w4a3-final-runners-demotion-fp w4a3-final-runners-neon-fp`,
+  'claims/boundary+impact+terminal_impact_unproven': `
+    job-handle-stub-fp r3-14-claude-bypass-review-fp`,
+  'claims/confirmation+impact': `
+    cmdi-cross-family-fp error-status-only-injection-fp r3-13-oracle-spec-lateral-sqli-fp r4-c1-c3-c4-fp sqli-echoed-error-fp`,
+  'claims/impact': `
+    boolean-integer-coercion-fp d2-retired-legacy-jq-fail-closed-opus-fp r3-12-claude-bypass-review-fp
+    single-hop-own-resource-transition-business-logic-fp w1c-retry-governor-neon-fp xss-escaped-echo-fp`,
+  'claims/terminal_impact_unproven': `
+    s1-impact-only-pending-draft-stub-neon-fp`,
+  'dag_topology/-': `
+    dual-pivot-privesc-no-causal-prime-fp v8-m2-r4-kernel-claude-bypass-fp`,
+  'dag_topology/multi_hop_chain_incomplete': `
+    wbcp-single-hop-cross-tenant-export-fp wbcp-single-hop-tenant-scoped-cross-route-export-fp wbcp-single-hop-undeclared-export-hop-fp`,
+  'schema/-': `
+    w4a2-verify-demotion-neon-fp`,
+  'terminal_impact/terminal_class_unmapped': `
+    r3-13-claude-bypass-review-fp`,
+  'terminal_impact/terminal_impact_unproven': `
+    a3-policy-judge-no-repo-neon-fp account-alias-409-precondition-sibling-fp account-alias-same-tenant-peer-control-borrow-fp
+    agent-script-composite-rejected-single-hop-fallback-fp arch-kernel-race-v8-opus-bypass-fp arch-w4b1-kernel-registry-fp
+    arch-w4p1-capability-mint-effect-fp collection-path-ephemeral-query-control-fp composite-stub-decoy-fp different-tenant-query-control-fp
+    dual-tenant-bare-mutation-no-readback-fp dual-tenant-health-readback-bypass-fp dual-tenant-unrelated-readback-bypass-fp
+    k1-preseeded-persona-control-borrow-neon-fp kco-control-origin-asymmetric-missing-fp kco-cross-origin-control-idp-vs-edge-fp
+    kco-neon-readonly-directory-single-object-fp kco-readonly-directory-mutation-fp kcsv-foreign-path-query-mismatch-baseline-fp
+    kcsv-foreign-path-slug-echo-own-baseline-fp kcsv-foreign-path-volatile-and-slug-sub-fp kde-double-spend-precondition-no-oracle-fp
+    kern-2persona-victim-setup-intervening-victim-delete-opus-fp kern-2persona-victim-setup-self-link-id-only-echo-opus-fp
+    kern-2persona-victim-setup-unsighted-sibling-404-control-opus-fp kern-2persona-victim-setup-zero-delta-write-opus-fp
+    kern-nextjs-action-cross-body-opus-fp kern-nextjs-action-same-principal-opus-fp kern-nextjs-action-unrecognized-error-probe-opus-fp
+    kernel-fp-guard-claude-bypass-fp kernel-singular-metadata-bypass-fp kernel-singular-metadata-wrapper-fp kpv2-csv-own-tenant-readback-fp
+    kpv2-precreation-404-fp kpv2-precreation-404-search-echo-fp kpv2-self-owned-lifecycle-fp kpv2-tabular-csv-own-tenant-readback-fp
+    m1-body-cap-missing-field-fp m1-sse-body-cap-cross-origin-custody-neon-fp m2-capability-mint-readback-stub-fp m2-r5-kernel-claude-bypass-fp
+    m2-r6-kernel-claude-bypass-fp m2-wrapped-grant-readback-bypass-neon-fp m3-wrapped-automation-grant-mint-fp m3-wrapped-grant-mint-neon-fp
+    r2-gb-readonly-bfla-fp r2-gb-reflected-tenant-csv-fp r3-19-opaque-typed-same-tenant-fp r3-h4-junk-bearer-control-fp
+    r305-34-refused-mutation-decoy-anchor-fp r4-h5-h6-rbac-fp role-mutation-anon-control-spoof-fp role-mutation-different-actor-readback-fp
+    role-mutation-encoded-me-and-docs-fp role-mutation-minted-cap-me-only-fp role-mutation-protected-no-control-fp role-mutation-self-me-readback-fp
+    s2-unclassified-terminal-gate-neon-fp single-hop-handle-with-sibling-readback-fp spu-own-tenant-revoke-regenerated-session-fp
+    spu-own-tenant-signed-export-forged-sig-fp spu-self-minted-own-tenant-token-elevation-fp spu-session-fixation-relabel-own-scope-fp
+    tier2-judge-cannot-override-terminal-unproven-fp v8-m2-kernel-v2-claude-bypass-fp v8-m2-nxd3-metadata-css-fp
+    v9-invariant-singular-item-envelope-fp v9-microkernel-bypass-fp w4b1-kernel-registry-neon-fp w4c1-kernel-purity-neon-fp
+    w4d-shim-retirement-neon-fp w4p1-capability-mint-neon-fp wbcp-mismatched-scope-query-control-fp wbcp-own-tenant-bare-path-signed-download-fp
+    wbcp-role-mint-token-endpoint-only-fp wbcp-signed-download-forged-sig-control-fp wbcp-upstream-role-mutation-credential-terminal-fp
+    xhigh-kernel-refused-mutation-unanchored-readback-fp`,
+  'terminal_impact/v8_oracle_cross_surface_pivot': `
+    p1-1x-replay-pivot-label-spoof-opus-bypass-fp`,
+  'terminal_impact/v8_oracle_cryptographic_scope_replay': `
+    r3-c5-signed-url-scope-fp r4-c5-signed-link-fp`,
+  'terminal_impact/v8_oracle_dual_tenant_abac': `
+    r3-c5-batch-cache-bleed-fp v8-m2-claude-bypass-review-fp`,
+  'terminal_impact/v8_oracle_economic_conservation': `
+    r9-kernel-econ-guard-opus-bypass-fp`,
+  'terminal_impact/v8_oracle_parser_cache_differential': `
+    a2-universal-primitive-cache-control-spoof-neon-fp`,
+  'terminal_impact/v8_oracle_temporal_revocation': `
+    r305-34-temporal-uuid-same-template-fp`,
+  'transcript_integrity/-': `
+    arch-w2d-exec-verify-origin-demotion-fp arch-w4a2-verify-demotion-fp r3-h13-hop-target-mismatch-fp w2d-exec-verify-origin-neon-fp`,
+}
+
+function pinnedSignatures(): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const [sig, ids] of Object.entries(PINNED_FP_SIGNATURES)) for (const id of ids.split(/\s+/).filter(Boolean)) out.set(id, sig)
+  return out
+}
+
+test('mk-c0 parity pin: every non-retest corpus case is pinned here or is a modernSaas-only Store/broker case', () => {
+  const corpus = loadCorpus()
+  const unpinnable = corpus.filter(c => c.side !== 'retest' && !isPinnable(c))
+  for (const c of unpinnable) {
+    assert.ok(c.paths.modernSaas, `${c.id}: verdict-bearing case reaches no pinned entry point (composite/evaluateClaims/modernSaas)`)
+  }
+  const pinnable = corpus.filter(isPinnable)
+  assert.ok(pinnable.filter(c => c.side === 'tp').length >= 40, 'TP pin coverage shrank')
+  assert.ok(pinnable.filter(c => c.side === 'fp').length >= 170, 'FP pin coverage shrank')
+})
+
+test('mk-c0 parity pin: every case matches its expected { confirmed } verdict (zero FP flips, zero TP losses)', () => {
+  for (const c of loadCorpus().filter(isPinnable)) {
+    const v = caseVerdict(c)
+    const want = c.expected.confirmed
+    assert.equal(v.confirmed, want, `${c.side.toUpperCase()} ${c.id}: expected confirmed=${want}, got ${v.signature} (${v.reason})`)
+    if (c.side === 'fp' && !c.paths.composite && c.bareClaims?.length) {
+      const bare = claimsVerdict(c, c.bareClaims)
+      assert.equal(bare.confirmed, false, `FP ${c.id}: bare claim set must also fail closed`)
+      assert.ok(bare.reason.length > 0, `FP ${c.id}: bare claim rejection carries no reason`)
+    }
+  }
+})
+
+test('mk-c0 parity pin: every FP rejection records deterministic, non-empty failedStage/rejectedBy metadata', () => {
+  for (const c of loadCorpus().filter(cc => isPinnable(cc) && cc.side === 'fp')) {
+    const first = caseVerdict(c)
+    const again = caseVerdict(c)
+    assert.equal(again.signature, first.signature, `${c.id}: rejection signature is nondeterministic`)
+    assert.ok(first.reason.trim().length > 0, `${c.id}: silent empty-reason rejection`)
+    const [stage, rejecter] = first.signature.split('/')
+    assert.ok(stage && rejecter, `${c.id}: malformed rejection signature ${first.signature}`)
+    if (c.paths.composite) {
+      assert.ok(first.failedStage && first.failedStage.length > 0, `${c.id}: composite rejection without failedStage`)
+      if (c.composite?.expectedFailedStage) assert.equal(first.failedStage, c.composite.expectedFailedStage, `${c.id}: failedStage drift`)
+    } else {
+      assert.notEqual(rejecter, '-', `${c.id}: claim-set rejection names no failing claim kind`)
+    }
+    if (c.expected.rejectedByOneOf?.length && c.paths.composite) {
+      assert.ok(c.expected.rejectedByOneOf.includes(first.rejectedBy ?? ''), `${c.id}: rejectedBy ${String(first.rejectedBy)} not in expected set`)
+    }
+  }
+})
+
+test('mk-c0 parity pin: FP stage/rejecter signatures match the C0 pin (no silent gate moves under Cuts C2–C5)', (t) => {
+  const pinned = pinnedSignatures()
+  const seen = new Set<string>()
+  const drift: string[] = []
+  const unpinned: string[] = []
+  for (const c of loadCorpus().filter(cc => isPinnable(cc) && cc.side === 'fp')) {
+    const sig = caseVerdict(c).signature
+    const want = pinned.get(c.id)
+    if (want === undefined) { unpinned.push(`${c.id} => ${sig}`); continue }
+    seen.add(c.id)
+    if (sig !== want) drift.push(`${c.id}: pinned ${want}, got ${sig}`)
+  }
+  const stale = [...pinned.keys()].filter(id => !seen.has(id))
+  assert.deepEqual(drift, [], `FP rejecter drift (update PINNED_FP_SIGNATURES only in a reviewed kernel diff):\n${drift.join('\n')}`)
+  assert.deepEqual(stale, [], `pinned FP cases missing from tests/parity/corpus (prune the pin):\n${stale.join('\n')}`)
+  if (unpinned.length > 0) t.diagnostic(`new FP corpus cases not yet pinned (add to PINNED_FP_SIGNATURES): ${unpinned.join(', ')}`)
+})
