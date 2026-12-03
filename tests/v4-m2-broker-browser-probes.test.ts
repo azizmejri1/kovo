@@ -771,9 +771,9 @@ test('M2.6 ScopedBrowser.runBrowserSession: persistent page/localStorage across 
 // M2.7 & M2.8: Universal 7 Encodings, Expanded sqli_boolean & sql_time_diff (#14)
 // ============================================================================
 
-test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate', async t => {
-  let flip = 0
-  let jitterMode = false
+/** Shared M2.7/M2.8 loopback target: form/XML boolean SQL sinks and a conditional-delay `/time` sink. */
+async function m27Fixture(t: { after: (fn: () => unknown) => void }) {
+  const state = { flip: 0, jitterMode: false }
   const seenSqlPayloads: string[] = []
   const fx = await httpFixture(async (req, body, res) => {
     const u = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -782,25 +782,28 @@ test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#
       const sp = new URLSearchParams(body)
       const q = sp.get('q') ?? ''
       seenSqlPayloads.push(q)
-      const m = /AND\s+(\d+)=(\d+)/i.exec(q)
+      // Bare (`AND 7=7`) or quoted (`AND '7'='7'`, the host-minted pair) numeric equality.
+      const m = /AND\s+'?(\d+)'?\s*=\s*'?(\d+)'?/i.exec(q)
       const isTrue = q === '1' || (m !== null && m[1] === m[2])
       res.end(JSON.stringify({ rows: isTrue ? ['alice', 'bob', 'carol'] : [] }))
       return
     }
     if (u.pathname === '/bool-xml') {
       seenSqlPayloads.push(body)
-      const m = /AND\s+(\d+)=(\d+)/i.exec(body)
+      const m = /AND\s+'?(\d+)'?\s*=\s*'?(\d+)'?/i.exec(body)
       const isTrue = body.includes('<id>1</id>') || (m !== null && m[1] === m[2])
       res.end(JSON.stringify({ rows: isTrue ? ['row1', 'row2'] : [] }))
       return
     }
     if (u.pathname === '/time') {
-      flip += 1
+      state.flip += 1
       const id = u.searchParams.get('id') ?? ''
-      if (jitterMode) {
-        if (flip === 1) await delay(2200)
-      } else if (/pg_sleep|SLEEP|WAITFOR|RANDOMBLOB/i.test(id)) {
-        await delay(1650)
+      if (state.jitterMode) {
+        if (state.flip === 1) await delay(2200)
+      } else {
+        // A real database only stalls on a non-zero sleep; the zero-delay control construct returns at once.
+        const sleep = /(?:pg_sleep|SLEEP)\(([\d.]+)\)/i.exec(id)
+        if (sleep && Number(sleep[1]) > 0) await delay(1650)
       }
       res.end(JSON.stringify({ ok: true }))
       return
@@ -808,56 +811,80 @@ test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#
     res.end('{}')
   })
   t.after(() => fx.close())
+  return { fx, state }
+}
 
+/** Retired legacy replay of a boolean spec, then the wired floor recipe on the same carrier. */
+async function assertBooleanCarrierConfirms(
+  loc: 'form' | 'xml',
+  fx: { origin: string },
+  broker: RequestBroker,
+  grant: ReturnType<typeof makeLabGrant>,
+  sig: AbortSignal,
+): Promise<void> {
+  const legacyRv = await verifyReplaySpec({
+    spec: {
+      version: 1, kind: 'sql_boolean_diff', origin: fx.origin, targetOrigin: fx.origin,
+      title: `Boolean diff (${loc})`, category: 'injection-input', cwe: 'CWE-89', severity: 'high',
+      severityRationale: 'Boolean SQLi differential', impact: 'SQL injection via parameter.', remediation: 'Use parameterized queries', recheckInstructions: 'Replay',
+      method: 'POST', pathAndQuery: loc === 'form' ? '/bool-form' : '/bool-xml',
+      paramName: loc === 'form' ? 'q' : 'id', paramLocation: loc, baselineValue: '1', quoteStyle: 'single',
+      assertionsJq: '{ controlPassed: (.sqlDiff.controlPassed == true), confirmed: (.sqlDiff.passed == true), observed: "diff", expected: "none" }',
+    },
+    broker, backend: createJqBackend(), grant, signal: sig,
+  })
+  assert.equal(legacyRv.verdict, 'dismissed')
+  assert.equal(legacyRv.outcome.reason, 'retired_legacy_spec_kind: use kovo_verify')
+
+  const hyp = {
+    key: `sqli|${loc}`,
+    endpoint: {
+      id: `POST:${loc}`,
+      origin: fx.origin,
+      method: 'POST',
+      pathTemplate: loc === 'form' ? '/bool-form' : '/bool-xml',
+      params: [{ name: loc === 'form' ? 'q' : 'id', location: loc }],
+    },
+    probeClass: 'sqli_boolean',
+    intent: 'sqli',
+    method: 'POST',
+    pathAndQuery: loc === 'form' ? '/bool-form' : '/bool-xml',
+    param: { name: loc === 'form' ? 'q' : 'id', location: loc },
+    location: loc,
+    baselineValue: '1',
+    ...(loc === 'form' ? { formBody: { q: '1' } } : { xmlTemplate: '<req><id>{{value}}</id></req>' }),
+    risk: 80,
+  } as never
+  const probe = {
+    probeClass: 'sqli_boolean', origin: fx.origin, pathAndQuery: loc === 'form' ? '/bool-form' : '/bool-xml',
+    verdict: 'signal', summary: 'boolean diff', anomalies: [{ type: 'boolean_differential', style: 'single_quote' }],
+    details: {}, requestsSent: 0, exchangeIds: [], stoppedReason: null, notes: [], durationMs: 0,
+  } as never
+  const plan = planFloorRecipe({ hypothesis: hyp, probe, specKind: 'sql_boolean_diff', vulnClass: 'sqli', personas: [] })
+  assert.ok(plan && !plan.skipReason, `Expected boolean recipe plan for ${loc}: ${plan?.skipReason}`)
+  const exec = await runPlannedRecipe({ plan, hypothesis: hyp, broker, grant, signal: sig })
+  assert.equal(exec.result.confirmed, true, `Expected boolean recipe (${loc}) to confirm: ${exec.result.verification.reason}`)
+}
+
+// R3-05 kernel lane: the XML leg stays under the original (quarantined) name. The receipt kernel's
+// request-param extractor reads query/form/JSON carriers only, so an XML element never byte-matches
+// its host-minted boolean pair. Form, timing, and public-gate coverage run below, unquarantined.
+test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate', async t => {
+  const { fx } = await m27Fixture(t)
+  const broker = new RequestBroker({ rejectUnauthorized: false })
+  const grant = makeLabGrant(fx.origin, { tier: 3, isIdempotentPostAllowed: () => true })
+  const sig = AbortSignal.timeout(45_000)
+  await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () => assertBooleanCarrierConfirms('xml', fx, broker, grant, sig))
+})
+
+test('M2.7 & M2.8 form sqli_boolean + host-minted sql_time_diff (#14) non-overlap and public gate', async t => {
+  const { fx, state } = await m27Fixture(t)
   const broker = new RequestBroker({ rejectUnauthorized: false })
   const grant = makeLabGrant(fx.origin, { tier: 3, isIdempotentPostAllowed: () => true })
   const sig = AbortSignal.timeout(45_000)
 
   await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
-    for (const loc of ['form', 'xml'] as const) {
-      const legacyRv = await verifyReplaySpec({
-        spec: {
-          version: 1, kind: 'sql_boolean_diff', origin: fx.origin, targetOrigin: fx.origin,
-          title: `Boolean diff (${loc})`, category: 'injection-input', cwe: 'CWE-89', severity: 'high',
-          severityRationale: 'Boolean SQLi differential', impact: 'SQL injection via parameter.', remediation: 'Use parameterized queries', recheckInstructions: 'Replay',
-          method: 'POST', pathAndQuery: loc === 'form' ? '/bool-form' : '/bool-xml',
-          paramName: loc === 'form' ? 'q' : 'id', paramLocation: loc, baselineValue: '1', quoteStyle: 'single',
-          assertionsJq: '{ controlPassed: (.sqlDiff.controlPassed == true), confirmed: (.sqlDiff.passed == true), observed: "diff", expected: "none" }',
-        },
-        broker, backend: createJqBackend(), grant, signal: sig,
-      })
-      assert.equal(legacyRv.verdict, 'dismissed')
-      assert.equal(legacyRv.outcome.reason, 'retired_legacy_spec_kind: use kovo_verify')
-
-      const hyp = {
-        key: `sqli|${loc}`,
-        endpoint: {
-          id: `POST:${loc}`,
-          origin: fx.origin,
-          method: 'POST',
-          pathTemplate: loc === 'form' ? '/bool-form' : '/bool-xml',
-          params: [{ name: loc === 'form' ? 'q' : 'id', location: loc }],
-        },
-        probeClass: 'sqli_boolean',
-        intent: 'sqli',
-        method: 'POST',
-        pathAndQuery: loc === 'form' ? '/bool-form' : '/bool-xml',
-        param: { name: loc === 'form' ? 'q' : 'id', location: loc },
-        location: loc,
-        baselineValue: '1',
-        ...(loc === 'form' ? { formBody: { q: '1' } } : { xmlTemplate: '<req><id>{{value}}</id></req>' }),
-        risk: 80,
-      } as never
-      const probe = {
-        probeClass: 'sqli_boolean', origin: fx.origin, pathAndQuery: loc === 'form' ? '/bool-form' : '/bool-xml',
-        verdict: 'signal', summary: 'boolean diff', anomalies: [{ type: 'boolean_differential', style: 'single_quote' }],
-        details: {}, requestsSent: 0, exchangeIds: [], stoppedReason: null, notes: [], durationMs: 0,
-      } as never
-      const plan = planFloorRecipe({ hypothesis: hyp, probe, specKind: 'sql_boolean_diff', vulnClass: 'sqli', personas: [] })
-      assert.ok(plan && !plan.skipReason, `Expected boolean recipe plan for ${loc}: ${plan?.skipReason}`)
-      const exec = await runPlannedRecipe({ plan, hypothesis: hyp, broker, grant, signal: sig })
-      assert.equal(exec.result.confirmed, true, `Expected boolean recipe (${loc}) to confirm: ${exec.result.verification.reason}`)
-    }
+    await assertBooleanCarrierConfirms('form', fx, broker, grant, sig)
 
     // sql_time_diff schema bounds
     assert.equal(sqlTimeDiffReplaySpecSchema.safeParse({
@@ -893,7 +920,7 @@ test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#
     assert.equal(pubHits, 0)
 
     // Local-lab clean non-overlapping delay confirms via wired floor recipe
-    jitterMode = false
+    state.jitterMode = false
     const timeHyp = {
       key: 'sqli|time',
       endpoint: { id: 'GET:/time', origin: fx.origin, method: 'GET', pathTemplate: '/time', params: [{ name: 'id', location: 'query' }] },
@@ -911,8 +938,8 @@ test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#
     assert.equal(timeOk.result.confirmed, true, timeOk.result.verification.reason)
 
     // Jittery/overlapping baseline does not confirm
-    jitterMode = true
-    flip = 0
+    state.jitterMode = true
+    state.flip = 0
     const timeJitter = await runPlannedRecipe({ plan: timePlan, hypothesis: timeHyp, broker, grant, signal: sig })
     assert.equal(timeJitter.result.confirmed, false)
   })

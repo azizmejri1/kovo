@@ -320,6 +320,51 @@ describe('cut3cd: browser session seam evidence channels', () => {
     assert.equal(executed?.sinkHit, true)
     assert.deepEqual(executed?.traces[0]?.sinks, ['dom_xss:innerHTML', 'canary:executed'])
   })
+
+  test('a 2xx page with no execution effect is a sink-free, uncited clean trace; non-2xx pages record none', async () => {
+    const step = { role: 'probe' as const, action: 'navigate' as const, pathAndQuery: '/' }
+    const twoSessions = seam([visit({})])
+    const clean = await twoSessions({ origin, steps: [step], canaryToken: 'kovo-dom-abc123', actor })
+    assert.equal(clean?.sinkHit, false)
+    assert.deepEqual(clean?.traces, [])
+    assert.deepEqual(clean?.cleanTraces, [{ id: 'browser-clean-1-1', origin, sinks: [] }])
+    const again = await twoSessions({ origin, steps: [step], canaryToken: 'kovo-dom-abc123', actor })
+    assert.deepEqual(again?.cleanTraces?.map(trace => trace.id), ['browser-clean-2-1'], 'each session gets distinct clean ids')
+    for (const status of [401, 403, 500, null]) {
+      const denied = await seam([visit({ status })])({ origin, steps: [step], canaryToken: 'kovo-dom-abc123', actor })
+      assert.deepEqual(denied?.cleanTraces, [], `status ${status} is not a host-observed clean load`)
+    }
+    // An executed canary is never downgraded to a clean trace.
+    const executed = await seam([visit({ title: 'kovo-dom-abc123' })])({ origin, steps: [step], canaryToken: 'kovo-dom-abc123', actor })
+    assert.deepEqual(executed?.cleanTraces, [])
+  })
+
+  test('browser_sink records clean traces as transcript-only evidence and never confirms or cites them', async () => {
+    const steps = [
+      { id: 'c1', role: 'control', description: 'control', origin, pathAndQuery: '/portal?q=kovo', action: 'navigate' },
+      { id: 'p1', role: 'probe', description: 'probe', origin, pathAndQuery: '/portal?q={{canary_token}}', action: 'navigate' },
+    ]
+    const envelope = browserSinkEnvelopeFromSteps({ origin, vulnClass: 'dom_xss', steps })!
+    const clean = await runCut3Recipe(cut3FloorRecipe('browser_sink', envelope.args), depsFor(() => ({ status: 200 }), { browserSession: seam([visit({})]) }))
+    assert.equal(clean.result.confirmed, false)
+    assert.deepEqual(clean.receipt.browserTraceIds, [])
+    assert.deepEqual(clean.result.transcript.browserTraces?.map(trace => [trace.id, trace.sinks]), [['browser-clean-1-1', []], ['browser-clean-2-1', []]])
+    assert.ok(clean.failure?.missingRoles.includes('browser_sink'), JSON.stringify(clean.failure))
+    assert.ok(!clean.failure?.missingRoles.includes('browser_trace'), JSON.stringify(clean.failure))
+
+    // A host seam that smuggles sinks onto a clean trace is still recorded sink-free and cannot confirm.
+    const spoofed = await runCut3Recipe(cut3FloorRecipe('browser_sink', envelope.args), depsFor(() => ({ status: 200 }), {
+      browserSession: () => ({ traces: [], sinkHit: false, cleanTraces: [{ id: 'browser-clean-x', origin, sinks: ['canary:executed'] }] }),
+    }))
+    assert.equal(spoofed.result.confirmed, false)
+    assert.deepEqual(spoofed.result.transcript.browserTraces?.map(trace => [trace.id, trace.sinks]), [['browser-clean-x', []]])
+    assert.deepEqual(spoofed.receipt.browserTraceIds, [])
+
+    // A probe page the host never observed loading (non-2xx) is a harness gap, not evidence of absence.
+    const denied = await runCut3Recipe(cut3FloorRecipe('browser_sink', envelope.args), depsFor(() => ({ status: 200 }), { browserSession: seam([visit({ status: 401 })]) }))
+    assert.equal(denied.result.confirmed, false)
+    assert.ok(denied.failure?.missingRoles.includes('browser_trace'), JSON.stringify(denied.failure))
+  })
 })
 
 // ---------------------------------------------------------------------------

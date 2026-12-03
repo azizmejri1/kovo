@@ -37,6 +37,7 @@ import type { BrowserSessionStep } from '../../boundary/browser/scoped-browser.t
 import type { EnginePersona } from '../../discovery/detectors/deterministic-engine.ts'
 import type { DifferentialResult } from '../../surface-engine.ts'
 import { anomalyCandidatePairs, buildTypedRunnerCandidate, probeClassCandidatePairs, requestFromInjection } from '../../floor-candidate-planner.ts'
+import { floorTimingValueTemplate, isFloorTimingDialect } from './floor-timing-construct.ts'
 import { CUT3_FLOOR_RECIPE_IDS, brokerFloorRecipeDeps, browserSinkEnvelopeFromSteps, cut3FloorRecipe, floorRecipe, isProtocolBrowserSpec, runCut3Recipe, runFloorRecipe, wiredRecipeForSpecKind } from './floor-recipes.ts'
 import type {
   AccessBoundaryArgs,
@@ -395,21 +396,12 @@ function planBooleanRecipe(input: FloorRecipePlanInput): FloorRecipePlan {
   const timingHit = input.probe.anomalies.find(anomaly => anomaly.type === 'sql_time_differential')
   if (timingHit) {
     const baseline = hyp.baselineValue ?? (typeof timingHit.baselineValue === 'string' ? timingHit.baselineValue : '1')
-    const dialectRaw = String(timingHit.dialect ?? '')
-    const dialect = ['mysql', 'postgres', 'sqlite', 'mssql'].includes(dialectRaw) ? dialectRaw : 'postgres'
+    const timingDialect = isFloorTimingDialect(timingHit.dialect) ? timingHit.dialect : 'postgres'
     const delayMs = Math.max(1500, Math.min(3000, Number(timingHit.delayMs) || 2500))
-    const seconds = (delayMs / 1000).toFixed(2)
-    const probeValue = dialect === 'mysql'
-      ? `${baseline}' AND SLEEP(${seconds})-- -`
-      : dialect === 'postgres'
-        ? `${baseline}' AND (SELECT 1 FROM pg_sleep(${seconds})) IS NULL-- -`
-        : dialect === 'mssql'
-          ? `${baseline}'; WAITFOR DELAY '0:0:${Math.max(1, Math.round(delayMs / 1000))}'-- -`
-          : `${baseline}' AND 1=LIKE('ABCDEFG',UPPER(HEX(RANDOMBLOB(${delayMs * 25_000}))))-- -`
-    const control = requestFromInjection({ hyp, value: baseline })
-    const probe = requestFromInjection({ hyp, value: probeValue })
-    if (!control || !probe) return { ...sketch, skipReason: 'sqli timing injection point could not be expressed as a recipe request' }
-    return buildArgs('timing', control, probe, { receiptClass: 'blind_sqli', baselineValue: baseline, quoteStyle: 'single' })
+    // One shared `{{delayToken}}` template: the recipe renders the host-minted zero-delay/delay arms.
+    const template = requestFromInjection({ hyp, value: floorTimingValueTemplate(baseline, timingDialect) })
+    if (!template) return { ...sketch, skipReason: 'sqli timing injection point could not be expressed as a recipe request' }
+    return buildArgs('timing', template, template, { receiptClass: 'blind_sqli', baselineValue: baseline, quoteStyle: 'single', timingDialect, delayMs })
   }
   const hit = input.probe.anomalies.find(anomaly => anomaly.type === 'boolean_differential')
   const baseline = (typeof hit?.baselineValue === 'string' ? hit.baselineValue : null) ?? hyp.baselineValue ?? '1'
@@ -902,9 +894,10 @@ export function planFloorCandidates(input: FloorCandidatePlanInput): FloorCandid
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Host seam for browser recipes: run an ordered navigate/fill/click session through the same
- * `ScopedBrowser` the framework verifier uses and return only the traces whose canary reached an
- * executable sink. The recipe still owns the confirmation rule; this only records evidence.
+ * Host seam for browser recipes: run an ordered navigate/fill/click session through `ScopedBrowser`;
+ * `traces` holds only visits whose canary executed (citable). A 2xx visit with no execution effect is
+ * a `cleanTraces` entry (`sinks: []`, disjoint `browser-clean-*` ids, never cited) proving the host
+ * drove the page for retest health. The recipe still owns the confirmation rule; this records evidence.
  */
 export function browserSessionSeam(input: {
   browser: ScopedBrowser
@@ -915,6 +908,7 @@ export function browserSessionSeam(input: {
   assignmentId?: string
   recordExchange?: (exchange: BrokerExchangeResult) => string | void
 }): NonNullable<FloorRecipeDeps['browserSession']> {
+  let sessionSeq = 0
   return async session => {
     if (typeof input.browser.runBrowserSession !== 'function') return null
     const defaultPersona = session.actor?.handle &&
@@ -944,7 +938,7 @@ export function browserSessionSeam(input: {
       }
     })
     const visits = await input.browser.runBrowserSession(sessionSteps, input.grant, input.signal)
-    const traces: Array<{ id: string; origin: string; sinks: string[] }> = []
+    const traces: Array<{ id: string; origin: string; sinks: string[] }> = [], cleanTraces: typeof traces = [], seq = ++sessionSeq
     let sinkHit = false
     visits.forEach((visit, index) => {
       if (!visit) return
@@ -952,7 +946,7 @@ export function browserSessionSeam(input: {
       // A sink trace proves only that a canary-bearing value reached a setter; the value itself may
       // be inert. Likewise, the driver's generic canary flag also fires for a surviving marker
       // attribute. Require an execution effect: the verifier-owned window flag, or a title change
-      // that was not already rendered by the server.
+      // that was not already rendered by the server. Else a 2xx visit is only a clean, uncited load.
       const globalFlag = visit.canaryCheck.triggered === true &&
         visit.canaryCheck.token === session.canaryToken &&
         visit.canaryCheck.detail === 'DOM execution canary flag observed on window.'
@@ -960,20 +954,19 @@ export function browserSessionSeam(input: {
         [...String(exchange.body ?? '').matchAll(/<title\b[^>]*>([\s\S]*?)<\/title>/gi)]
           .some(match => match[1]!.trim() === session.canaryToken))
       const titleHit = visit.title === session.canaryToken && !serverRenderedTitle
-      if (!globalFlag && !titleHit) return
+      if (!globalFlag && !titleHit) {
+        if (typeof visit.status === 'number' && visit.status >= 200 && visit.status < 300) cleanTraces.push({ id: `browser-clean-${seq}-${index + 1}`, origin: input.origin, sinks: [] })
+        return
+      }
       sinkHit = true
       const sinks = [
         ...new Set(hits.map(trace => `dom_xss:${trace.sink}`)),
         ...(titleHit ? ['canary:title'] : []),
         ...(globalFlag ? ['canary:executed'] : []),
       ]
-      traces.push({
-        id: `browser-${index + 1}`,
-        origin: input.origin,
-        sinks,
-      })
+      traces.push({ id: `browser-${index + 1}`, origin: input.origin, sinks })
     })
-    return { traces, sinkHit }
+    return { traces, sinkHit, cleanTraces }
   }
 }
 

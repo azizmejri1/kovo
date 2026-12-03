@@ -89,7 +89,7 @@ const like = (pattern: string, value: string) =>
   new RegExp(`^${pattern.split('%').map(escape).join('.*')}$`, 'i').test(value)
 
 /**
- * Emulate `title LIKE '%${q}%'` with the `-- -` comment eating the trailing `%'`, and evaluate the
+ * Emulate `title LIKE '%${q}%'` with a `--` comment eating the trailing `%'`, and evaluate the
  * appended AND/OR equality predicate. `hardened` binds the term as a literal LIKE value instead.
  */
 function searchable(options: {
@@ -104,7 +104,8 @@ function searchable(options: {
       return { query: q, results: catalog.filter(title => title.includes(q)).map(title => ({ title })) }
     }
     if (q === '') return { query: q, results: catalog.map(title => ({ title })) }
-    const comment = q.indexOf('-- -')
+    // Any `--` starts a SQL line comment (the proven `-- -` form and the host-minted `--` pair).
+    const comment = q.indexOf('--')
     const before = comment >= 0 ? q.slice(0, comment) : q
     const quote = before.indexOf("'")
     let pattern: string
@@ -117,7 +118,8 @@ function searchable(options: {
       pattern = `%${before}${comment < 0 ? '%' : ''}`
       predicate = ''
     }
-    const equality = /(?:AND|OR)\s+(\d+)\s*=\s*(\d+)/i.exec(predicate)
+    // Bare (`AND 7=7`) or quoted (`AND '788'='788'`) numeric equality, as host-minted pairs emit.
+    const equality = /(?:AND|OR)\s+'?(\d+)'?\s*=\s*'?(\d+)'?/i.exec(predicate)
     const tautologyTrue = /\bOR\b\s*'1'\s*=\s*'1/i.test(predicate)
     const tautologyFalse = /\bAND\b\s*'1'\s*=\s*'2/i.test(predicate)
     const holds = tautologyTrue ? true : tautologyFalse ? false : equality ? equality[1] === equality[2] : true

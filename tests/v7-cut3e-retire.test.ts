@@ -436,6 +436,8 @@ test('Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through 
   })
   assert.equal(exec.result.confirmed, true, `expected authenticated reflected XSS to confirm: ${exec.failure?.message ?? exec.result.verification.reason}`)
   assert.equal(exec.result.verification.rule, 'browser')
+  assert.ok((exec.receipt?.browserTraceIds ?? []).length > 0, 'the confirmation cites the sink-hit trace')
+  assert.ok(exec.receipt?.browserTraceIds.every(id => !id.startsWith('browser-clean-')), 'clean (sink-free) traces are never cited')
 
   // 2. Persisted record spec MUST pass declarativeReplaySpecSchema.safeParse (regression from 4375eb8!)
   const record = recipeSpecRecord(plan, exec)
@@ -462,4 +464,10 @@ test('Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through 
     }),
   })
   assert.equal(fixedRetest.verdict, 'fixed')
+  // `fixed` rests on host evidence of a clean page load, never on an absent trace or a cited one.
+  const fixedTraces = fixedRetest.execution?.result.transcript.browserTraces ?? []
+  assert.ok(fixedTraces.length > 0, 'the patched retest recorded a host browser trace')
+  assert.ok(fixedTraces.every(trace => trace.id.startsWith('browser-clean-') && (trace.sinks ?? []).length === 0), JSON.stringify(fixedTraces))
+  assert.equal(fixedRetest.execution?.result.confirmed, false)
+  assert.deepEqual(fixedRetest.execution?.receipt?.browserTraceIds ?? [], [])
 })
