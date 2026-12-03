@@ -641,8 +641,16 @@ try {
     return t.length <= 64 && CODE_RE.test(t) && !/[0-9a-f]{16,}/.test(t) ? t : null
   }
   const rejectCodeOf = d => {
-    const structured = enumCode(d.failedStage) ?? enumCode(d.rejectedBy)
-    if (structured) return structured
+    const stage = enumCode(d.failedStage)
+    if (stage) {
+      if (stage.startsWith('preflight_')) {
+        const sub = enumCode(d.errorCode)
+        if (sub) return stage + ':' + sub
+      }
+      return stage
+    }
+    const by = enumCode(d.rejectedBy)
+    if (by) return by
     const m = typeof d.reason === 'string' ? REASON_CODE_RE.exec(d.reason.trim()) : null
     const lead = m ? enumCode(m[1]) : null
     if (lead) { const sub = enumCode(m[3]); return sub ? lead + ':' + sub : lead }

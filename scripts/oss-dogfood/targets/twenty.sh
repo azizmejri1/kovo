@@ -142,7 +142,7 @@ _tw_gql() {
 _tw_seed_tenant() {
   local handle="$1" org="$2" want_object="$3" capture_invite="${4:-0}" email resp canary object_created=false code ws_id hdr="$OSS_PERSONA_DIR/.hdr"
   email="${handle}-$(oss_rand_hex 4)@${org}.example.com"
-  canary="kovo-canary-${handle}-$(oss_rand_hex 6)"
+  canary="kovo_tc_$(oss_rand_hex 16)"
   local OSS_EMAIL="$email" OSS_PW OSS_AGNOSTIC OSS_LOGIN OSS_ORIGIN OSS_ACCESS
   OSS_PW="Kv1!$(oss_rand_hex 12)Zq"
   export OSS_EMAIL OSS_PW

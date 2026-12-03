@@ -194,15 +194,24 @@ function scrubValue(value: unknown, secretTable: Map<string, string>, counter: {
   return value
 }
 
-function validateExchangeRecords(exchanges: readonly BrokerExchangeRecord[]): void {
-  const seen = new Set<string>()
+function filterValidExchangeRecords(exchanges: readonly BrokerExchangeRecord[], terminalExchangeId?: string): BrokerExchangeRecord[] {
+  const seen = new Set<string>(), valid: BrokerExchangeRecord[] = []
   for (const ex of exchanges) {
-    if (typeof ex.exchangeId !== 'string' || ex.exchangeId.length === 0 || ex.exchangeId.length > 128 || seen.has(ex.exchangeId)) throw new CausalAutoCompileError('invalid_input', `Exchange id must be a unique 1..128 char string (got "${String(ex.exchangeId)}").`)
+    const idOk = typeof ex.exchangeId === 'string' && ex.exchangeId.length > 0 && ex.exchangeId.length <= 128
+    if (!idOk) continue
+    if (seen.has(ex.exchangeId)) throw new CausalAutoCompileError('invalid_input', `Exchange id must be a unique 1..128 char string (got "${String(ex.exchangeId)}").`)
     seen.add(ex.exchangeId)
-    if (typeof ex.origin !== 'string' || ex.origin.length === 0 || !HTTP_METHODS.has(ex.method)) throw new CausalAutoCompileError('invalid_input', `Exchange "${ex.exchangeId}" requires a valid origin and a supported HTTP method.`)
-    if (typeof ex.path !== 'string' || !ex.path.startsWith('/') || ex.path.startsWith('//')) throw new CausalAutoCompileError('invalid_input', `Exchange "${ex.exchangeId}" path must start with a single "/".`)
-    if (!Number.isInteger(ex.status) || ex.status < 100 || ex.status > 599 || !Number.isFinite(ex.seq)) throw new CausalAutoCompileError('invalid_input', `Exchange "${ex.exchangeId}" requires an integer status 100..599 and a finite seq.`)
+    const ok = typeof ex.origin === 'string' && ex.origin.length > 0 && HTTP_METHODS.has(ex.method)
+      && typeof ex.path === 'string' && ex.path.startsWith('/') && !ex.path.startsWith('//')
+      && Number.isInteger(ex.status) && ex.status >= 100 && ex.status <= 599 && Number.isFinite(ex.seq)
+    if (!ok) {
+      if (terminalExchangeId !== undefined && ex.exchangeId === terminalExchangeId) throw new CausalAutoCompileError('invalid_input', `Exchange "${ex.exchangeId}" has an invalid origin, HTTP method, path, or status.`)
+      continue
+    }
+    valid.push(ex)
   }
+  if (exchanges.length > 0 && valid.length === 0) throw new CausalAutoCompileError('invalid_input', 'All recorded exchanges were malformed (invalid origin, HTTP method, path, or status).')
+  return valid
 }
 
 function buildSecretTable(nodes: readonly CapabilityNodeRecord[]): Map<string, string> {
@@ -252,8 +261,8 @@ function buildConsumptionIndex(exchanges: readonly BrokerExchangeRecord[], capsB
 }
 
 function normalizeRun(input: CausalChainCompileInput): NormalizedRun {
-  validateExchangeRecords(input.brokerExchanges ?? [])
-  const exchanges = [...(input.brokerExchanges ?? [])].sort((a, b) => compareStr(chronologicalKey(a), chronologicalKey(b)))
+  const validExchanges = filterValidExchangeRecords(input.brokerExchanges ?? [], input.terminalExchangeId)
+  const exchanges = [...validExchanges].sort((a, b) => compareStr(chronologicalKey(a), chronologicalKey(b)))
   const nodes = input.capabilityNodes ?? [], secretTable = buildSecretTable(nodes), counter = { n: 0 }
   const scrubbed = exchanges.map(ex => {
     const pathRes = scrubString(ex.path, secretTable); counter.n += pathRes.count
@@ -408,9 +417,22 @@ function rankTerminalCandidates(run: NormalizedRun): TerminalCandidateRank[] {
     if (cls.mutating && familyReadCompetition(ex)) { score += 6; signals.push('same_family_read_competition') }
     ranks.push({ exchangeId: ex.exchangeId, score, impactTier: cls.tier, provenanceDepth: depth, signals })
   }
-  ranks.sort((a, b) => b.score - a.score || b.provenanceDepth - a.provenanceDepth ||
-    compareStr(chronologicalKey(run.byId.get(a.exchangeId)!), chronologicalKey(run.byId.get(b.exchangeId)!)))
-  return ranks
+  if (ranks.length === 0) {
+    const multi = new Set(run.exchanges.map(e => validPersona(e.personaId)).filter((p): p is string => p !== undefined && !isAnonHandle(p))).size >= 2
+    for (const ex of run.exchanges) {
+      const p = validPersona(ex.personaId)
+      if (!p || isAnonHandle(p) || !isBrokerSuccess(ex)) continue
+      const cls = classifyExchange(ex), signals: string[] = ['success_2xx', 'authenticated_persona_fallback']
+      let score = cls.tier === 'privileged_state_mutation' ? 20 : cls.tier === 'resource_mutation' ? 12 : cls.tier === 'read_disclosure' ? 3 : 1
+      if (cls.privilegedSegment) { score += 8; signals.push('privileged_action_segment') }
+      if (cls.scimRoute) { score += 8; signals.push('scim_route') }
+      if (familyDeniedControl(ex)) { score += 10; signals.push('observed_denied_control') }
+      if (multi) { score += 6; signals.push('multi_persona_transcript') }
+      ranks.push({ exchangeId: ex.exchangeId, score, impactTier: cls.tier, provenanceDepth: 0, signals })
+    }
+    return ranks.sort((a, b) => b.score - a.score || compareStr(chronologicalKey(run.byId.get(b.exchangeId)!), chronologicalKey(run.byId.get(a.exchangeId)!)))
+  }
+  return ranks.sort((a, b) => b.score - a.score || b.provenanceDepth - a.provenanceDepth || compareStr(chronologicalKey(run.byId.get(a.exchangeId)!), chronologicalKey(run.byId.get(b.exchangeId)!)))
 }
 
 /**
@@ -764,23 +786,12 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
   }
 }
 
-/**
- * Host causal chain auto-compiler: synthesizes an executable `ReplaySpec` draft, typed causal
- * edges, hop descriptors, paired denied control, readbacks, and a sealed-handle-only
- * `kovo_verify` snippet from a run's recorded broker exchanges and capability nodes.
- */
 export class CausalChainAutoCompiler {
   readonly maxDepth: number
   constructor(options: CausalAutoCompilerOptions = {}) {
     const requested = options.maxDepth
     this.maxDepth = typeof requested === 'number' && Number.isFinite(requested) ? Math.min(MAX_WALK_DEPTH, Math.max(1, Math.floor(requested))) : DEFAULT_MAX_DEPTH
   }
-  compile(input: CausalChainCompileInput): CompiledReplayDraft {
-    return compileCausalDraft(input, this.maxDepth)
-  }
+  compile(input: CausalChainCompileInput): CompiledReplayDraft { return compileCausalDraft(input, this.maxDepth) }
 }
-
-/** Convenience wrapper: compile a causal replay draft with default options. */
-export function compileCausalReplayDraft(input: CausalChainCompileInput, options: CausalAutoCompilerOptions = {}): CompiledReplayDraft {
-  return new CausalChainAutoCompiler(options).compile(input)
-}
+export function compileCausalReplayDraft(input: CausalChainCompileInput, options: CausalAutoCompilerOptions = {}): CompiledReplayDraft { return new CausalChainAutoCompiler(options).compile(input) }

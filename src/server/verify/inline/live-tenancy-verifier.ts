@@ -7,6 +7,9 @@
  * NEVER trusting LLM-supplied statuses, tenants, roles, or canary tokens — and evaluates them synchronously
  * and fail-closed through `createKernel().evaluateTenancyCanary` / `createKernel().evaluateIntraTenantRbac`.
  */
+import type { z } from 'zod'
+import { personaHandle, type HttpMethod } from '../../../domain.ts'
+import { httpChainReplaySpecSchema } from '../../../replay-spec.ts'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import {
   createKernel,
@@ -638,4 +641,97 @@ export function evaluateLiveTenancyOrRbac(input: LiveTenancyVerifierInput): Live
   return input.oracle === 'tenancy_canary'
     ? evaluateLiveTenancyCanary(input, allExchanges, dir, probe)
     : evaluateLiveIntraTenantRbac(input, allExchanges, dir, probe)
+}
+
+/** Extract host-minted high-entropy tenancy/RBAC canary records from grant personas. */
+export function seedHostMintLedgerFromGrant(personas?: ReadonlyMap<string, ResolvedPersona>): HostCanaryMintRecord[] {
+  const out: HostCanaryMintRecord[] = [], seen = new Set<string>()
+  if (!personas) return out
+  for (const ident of buildPersonaDirectory(personas).values()) {
+    if (!ident.tenant) continue
+    for (const canary of ident.canaryMarkers) {
+      if (!TENANCY_CANARY_RE.test(canary) && !HOST_MARKER_RE.test(canary)) continue
+      const key = `${canary}|${ident.tenant}`
+      if (seen.has(key)) continue
+      seen.add(key); out.push({ canary, ownerPersona: ident.handle, ownerTenant: ident.tenant, purpose: 'victim_seed' })
+    }
+  }
+  return out
+}
+
+const SPEC_HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
+const SPEC_FORBIDDEN_HDR_RE = /^(?:authorization|proxy-authorization|cookie)$/i
+
+/** Build a schema-valid minimal `http_chain` ReplaySpec for a kernel-confirmed direct tenancy/RBAC finding. */
+export function buildMinimalTenancyReplaySpec(params: {
+  readonly origin: string
+  readonly method: string
+  readonly pathAndQuery: string
+  readonly persona?: string | null
+  readonly headers?: Readonly<Record<string, string>>
+  readonly body?: unknown
+  readonly oracle: LiveTenancyOracleId
+  readonly reason: string
+}): z.output<typeof httpChainReplaySpecSchema> {
+  const method = (SPEC_HTTP_METHODS.has(params.method.trim().toUpperCase()) ? params.method.trim().toUpperCase() : 'GET') as HttpMethod
+  const rawPq = params.pathAndQuery.startsWith('/') && !params.pathAndQuery.startsWith('//')
+    ? params.pathAndQuery
+    : `/${params.pathAndQuery.replace(/^\/+/, '')}`
+  const pathAndQuery = rawPq.slice(0, 4096) || '/'
+  const headers: Record<string, string> = {}
+  for (const [k, v] of Object.entries(params.headers ?? {})) {
+    const key = k.trim().slice(0, 64)
+    if (!key || SPEC_FORBIDDEN_HDR_RE.test(key)) continue
+    headers[key] = String(v).slice(0, 1024)
+  }
+  const rawPersona = params.persona?.trim() ?? ''
+  const parsedPersona = rawPersona && !/^(?:anon|anonymous)$/i.test(rawPersona) ? personaHandle.safeParse(rawPersona) : null
+  const persona = parsedPersona?.success ? parsedPersona.data : undefined
+  const bodyFields = params.body === undefined || params.body === null
+    ? {}
+    : typeof params.body === 'string'
+      ? { textBody: params.body.slice(0, 32_768) }
+      : { jsonBody: params.body }
+  const cleanPath = (pathAndQuery.split('?')[0] ?? '/').slice(0, 140)
+  const isTenancy = params.oracle === 'tenancy_canary'
+  const spec = {
+    version: 1 as const,
+    kind: 'http_chain' as const,
+    origin: params.origin,
+    title: `${isTenancy ? 'Cross-tenant isolation bypass' : 'Intra-tenant RBAC/BFLA bypass'} on ${method} ${cleanPath}`.slice(0, 200),
+    category: 'broken-access-control',
+    cwe: isTenancy ? 'CWE-639' : 'CWE-862',
+    severity: 'high' as const,
+    severityRationale: `Confirmed by confirmation-kernel oracle ${params.oracle}: ${params.reason}`.slice(0, 800),
+    impact: (isTenancy
+      ? `Cross-tenant isolation boundary violated on ${method} ${cleanPath}; a foreign tenant accessed or modified victim-tenant data proven via host-minted canary.`
+      : `Intra-tenant authorization boundary violated on ${method} ${cleanPath}; a lower-privilege tenant member executed a role-restricted operation.`).slice(0, 1200),
+    remediation: (isTenancy
+      ? 'Scope every lookup and foreign-key binding to the authenticated caller tenant/organization derived from the verified server session.'
+      : 'Enforce explicit server-side role checks and strict allowlisted input schemas on privileged tenant operations.').slice(0, 1500),
+    recheckInstructions: `Re-run the differential ${params.oracle} verification on ${method} ${cleanPath} and confirm unauthorized personas receive denial.`.slice(0, 1000),
+    expectControlDenied: true,
+    spaCatchallControl: false,
+    steps: [
+      {
+        id: 'control',
+        role: 'control' as const,
+        description: `Denied control on ${method} ${cleanPath}`.slice(0, 400),
+        expectedStatus: [401, 403, 404],
+        request: { origin: params.origin, method, pathAndQuery, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...bodyFields, followRedirects: false },
+      },
+      {
+        id: 'hop_1',
+        role: 'probe' as const,
+        description: `Authenticated ${params.oracle} probe on ${method} ${cleanPath}`.slice(0, 400),
+        expectedStatus: 200,
+        request: { origin: params.origin, method, pathAndQuery, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(persona ? { persona } : {}), ...bodyFields, followRedirects: false },
+      },
+    ],
+  }
+  const parsed = httpChainReplaySpecSchema.safeParse(spec)
+  if (!parsed.success) {
+    throw new Error(`buildMinimalTenancyReplaySpec failed validation (${parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ').slice(0, 320)})`)
+  }
+  return parsed.data
 }
