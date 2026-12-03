@@ -105,6 +105,10 @@ export const CONFIRMATION_ENTRY_ROOTS: ReadonlyArray<{
   // `src/server/verify/script/agent-script-proof.ts::runAgentScriptProof` relays it. (`VerifyRpcServer`,
   // now `src/server/verify/rpc/verify-rpc.ts`, relays `evaluateClaims` / `handleProve*` kernel verdicts.)
   { file: 'src/server/kernel/receipts/composite-script.ts', symbols: ['evaluateCompositeScriptVerdict', 'selectDeepestConfirmedComposite'] },
+  // V10-P2: pure host-minted tenancy-canary and intra-tenant RBAC verdict oracles, bound on the `createKernel()`
+  // facade (not dispatched through `terminal-oracle-registry.ts`, so the call-graph walk cannot discover them).
+  { file: 'src/server/kernel/oracles/tenancy-canary.ts', symbols: ['evaluateTenancyCanary'] },
+  { file: 'src/server/kernel/oracles/intra-tenant-rbac.ts', symbols: ['evaluateIntraTenantRbac'] },
 ])
 
 /**

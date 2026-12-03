@@ -21,8 +21,10 @@
     "src/server/kernel/invariants/state-witness.ts",
     "src/server/kernel/invariants/victim-setup-idor.ts",
     "src/server/kernel/oracles/effect-typing.ts",
+    "src/server/kernel/oracles/intra-tenant-rbac.ts",
     "src/server/kernel/oracles/sca-corroborated-cve.ts",
     "src/server/kernel/oracles/signed-url-upload-policy.ts",
+    "src/server/kernel/oracles/tenancy-canary.ts",
     "src/server/kernel/oracles/xff-ratelimit-bypass.ts",
     "src/server/kernel/receipts/composite-host.ts",
     "src/server/kernel/receipts/composite-script.ts",
@@ -199,8 +201,10 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/kernel/oracles/effect-typing.ts::re-export",
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::re-export",
         "src/server/kernel/oracles/sca-corroborated-cve.ts::re-export",
         "src/server/kernel/oracles/signed-url-upload-policy.ts::re-export",
+        "src/server/kernel/oracles/tenancy-canary.ts::re-export",
         "src/server/kernel/oracles/xff-ratelimit-bypass.ts::re-export",
         "src/server/kernel/spi.ts::re-export"
       ]
@@ -279,6 +283,16 @@
       ]
     },
     {
+      "file": "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "reasons": [
+        "confirmation_entrypoint"
+      ],
+      "matchedExports": [
+        "evaluateIntraTenantRbac"
+      ],
+      "reachableFrom": []
+    },
+    {
       "file": "src/server/kernel/oracles/sca-corroborated-cve.ts",
       "reasons": [
         "call_graph_reachable"
@@ -297,6 +311,16 @@
       "reachableFrom": [
         "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
       ]
+    },
+    {
+      "file": "src/server/kernel/oracles/tenancy-canary.ts",
+      "reasons": [
+        "confirmation_entrypoint"
+      ],
+      "matchedExports": [
+        "evaluateTenancyCanary"
+      ],
+      "reachableFrom": []
     },
     {
       "file": "src/server/kernel/oracles/xff-ratelimit-bypass.ts",
