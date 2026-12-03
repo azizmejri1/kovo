@@ -12,19 +12,17 @@ import { bindServerActionsToPolicyLeads, type MissingRoleGuardLead } from '../di
 import type { HostCanaryMintRecord, IntraTenantRolePremise, TenancyCanaryExchange } from '../kernel/index.ts'
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
+import { extractBaselineObjectIds } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './lead-market.ts'
-import {
-  executeMatrixSweep, formatMatrixSweepSummary, normalizeCanonicalRole, personasFromGridPrincipals,
-  type MatrixSweepAnomaly, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse, type MatrixSweepResult,
-  type MatrixSweepTelemetry, type MatrixSweepTransport,
-} from './matrix-sweep.ts'
+import { executeMatrixSweep, formatMatrixSweepSummary, normalizeCanonicalRole, personasFromGridPrincipals, type MatrixSweepAnomaly, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse, type MatrixSweepResult, type MatrixSweepTelemetry, type MatrixSweepTransport } from './matrix-sweep.ts'
 import { buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, collectBaselineSeedCandidates, extractNestedCollectionTemplates, harvestSeedRedirectIds, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint, seedDeniedPrefixOf } from './matrix-sweep-protocol-slots.ts'
 import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, effectKindForOp, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
 export { extractRouteHintsFromObligationFile }
 import { buildWorkspaceAuditMatrix } from './multirepo-layout.ts'
-import { parsePersonaIdentity, type PersonaObjectLedger } from './persona-object-ledger.ts'
+import { attachDiscoveredServerActions, attachServerActionShapes, extractNextChunkUrlsFromHtml, extractServerActionParamShapesFromRepo, extractServerActionRefsFromJs, getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, inferActionChildResource, inferPagePathFromChunkUrl, isMutatingActionName, MAX_NEXT_CHUNK_FETCHES, mergeServerActions, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type ServerActionParamShape } from './next-action-hydrate.ts'
+import { parsePersonaIdentity, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { buildStaticRouteMatrix } from './static-route-matrix.ts'
@@ -62,34 +60,20 @@ const SEED_SESSION_FALLBACK_PATHS: readonly string[] = ['/api/auth/session', '/a
 const SEED_PARAM_SEG_RE = /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[[A-Za-z_][A-Za-z0-9_]*\])/
 const MAX_CONFIRM_DURATION_MS = 25_000, PER_REQ_TIMEOUT_MS = 5_000, DEFAULT_SEED_MAX_ROUTES = 32, DEFAULT_SEED_DURATION_MS = 8_000, MAX_CONSECUTIVE_SEED_DENIALS_PER_PREFIX = 2
 
-const mintTenancyCanary = (): string => `kovo_tc_${randomBytes(16).toString('hex')}`
-const mintReadbackMarker = (): string => `kovo_rb_${randomBytes(12).toString('hex')}`
-const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim().toLowerCase() : '')
-const normTenant = (v: string | null | undefined): string => normStr(v).replace(/_/g, '-')
-const normKey = (v: string): string => v.trim().toLowerCase().replace(/[_-]/g, '')
-
+const mintTenancyCanary = (): string => `kovo_tc_${randomBytes(16).toString('hex')}`, mintReadbackMarker = (): string => `kovo_rb_${randomBytes(12).toString('hex')}`
+const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim().toLowerCase() : ''), normTenant = (v: string | null | undefined): string => normStr(v).replace(/_/g, '-'), normKey = (v: string): string => v.trim().toLowerCase().replace(/[_-]/g, '')
 function tryParseJson(raw: string | undefined): unknown {
-  if (!raw) return undefined
-  const t = raw.trim()
-  if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
+  const t = raw?.trim(); if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
   try { return JSON.parse(t) } catch { return undefined }
 }
-
 export function resolveMatrixSweepActors(principals: readonly GridPrincipal[]) {
-  const list: ActorProfile[] = personasFromGridPrincipals(principals).map(p => ({
-    id: p.persona, tenant: p.tenant, role: p.role,
-    rank: p.anonymous ? -1 : (ROLE_RANK[normalizeCanonicalRole(p.role)] ?? 1),
-    anonymous: p.anonymous,
-  }))
+  const list: ActorProfile[] = personasFromGridPrincipals(principals).map(p => ({ id: p.persona, tenant: p.tenant, role: p.role, rank: p.anonymous ? -1 : (ROLE_RANK[normalizeCanonicalRole(p.role)] ?? 1), anonymous: p.anonymous }))
   const byId = new Map<string, ActorProfile>(list.map(a => [a.id, a]))
   const anon = list.find(a => a.anonymous) ?? { id: 'anon', tenant: 'public', role: 'anon', rank: -1, anonymous: true }
   const authed = list.filter(a => !a.anonymous && a.tenant && a.tenant !== 'public' && a.tenant !== 'unresolved')
-  const victimTenant = authed.some(a => a.tenant === 'org-a') ? 'org-a' : (authed[0]?.tenant ?? '')
-  const sameTenant = authed.filter(a => a.tenant === victimTenant).sort((a, b) => b.rank - a.rank)
-  const victimOwner = sameTenant[0] ?? null
-  const intraActor = sameTenant.find(a => victimOwner && a.rank < victimOwner.rank && a.id !== victimOwner.id) ?? null
-  const crossAttacker = authed.filter(a => a.tenant !== victimTenant).sort((a, b) => b.rank - a.rank)[0] ?? null
-  return { byId, victimOwner, intraActor, crossAttacker, anon }
+  const victimTenant = authed.some(a => a.tenant === 'org-a') ? 'org-a' : (authed[0]?.tenant ?? ''), sameTenant = authed.filter(a => a.tenant === victimTenant).sort((a, b) => b.rank - a.rank)
+  const victimOwner = sameTenant[0] ?? null, intraActor = sameTenant.find(a => victimOwner && a.rank < victimOwner.rank && a.id !== victimOwner.id) ?? null
+  return { byId, victimOwner, intraActor, crossAttacker: authed.filter(a => a.tenant !== victimTenant).sort((a, b) => b.rank - a.rank)[0] ?? null, anon }
 }
 
 export interface SeedAuthenticatedBaselinesInput {
@@ -101,6 +85,7 @@ export interface SeedAuthenticatedBaselinesInput {
 }
 export interface SeedAuthenticatedBaselinesResult {
   readonly victimOwnerId: string | null; readonly attempted: number; readonly succeeded: number
+  readonly discoveredServerActions?: readonly RuntimeServerAction[]
 }
 
 /** Shared bounded authenticated baseline seeder (used by BOTH `--no-llm` and live agentic `Option7Engine.runMatrixSweep()`). */
@@ -141,7 +126,7 @@ export async function seedAuthenticatedBaselines(input: SeedAuthenticatedBaselin
   const canContinue = (limit = maxRoutes): boolean => attempted < limit && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null && (now() - startedAt) < maxDurationMs
   const runSeedReq = async (
     origin: string, method: string, path: string, body?: string, opts?: { readonly limit?: number; readonly accept?: string },
-  ): Promise<{ ok: boolean; bodyText?: string }> => {
+  ): Promise<{ ok: boolean; status?: number; headers?: Readonly<Record<string, string>>; bodyText?: string; finalUrl?: string }> => {
     if (!canContinue(opts?.limit ?? maxRoutes) || input.hostBreaker?.check(origin).quarantined) return { ok: false }
     const deniedPrefix = method.toUpperCase() === 'GET' ? seedDeniedPrefixOf(origin, path) : null
     if (deniedPrefix && (consecutiveDeniedByPrefix.get(deniedPrefix) ?? 0) >= MAX_CONSECUTIVE_SEED_DENIALS_PER_PREFIX) return { ok: false }
@@ -149,75 +134,79 @@ export async function seedAuthenticatedBaselines(input: SeedAuthenticatedBaselin
     const headers: Record<string, string> = { accept: opts?.accept ?? 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }
     try {
       const send = () => input.transport({ origin, method, path, headers, ...(body !== undefined ? { body } : {}), principalId: victimOwner.id })
-      const res = input.hostBreaker
-        ? await sendThroughHostBreaker(input.hostBreaker, origin, { aborted: () => Boolean(input.signal?.aborted), emitQuarantined: () => undefined }, send)
-        : await send()
+      const res = input.hostBreaker ? await sendThroughHostBreaker(input.hostBreaker, origin, { aborted: () => Boolean(input.signal?.aborted), emitQuarantined: () => undefined }, send) : await send()
       if (deniedPrefix) consecutiveDeniedByPrefix.set(deniedPrefix, res.status === 401 || res.status === 403 ? (consecutiveDeniedByPrefix.get(deniedPrefix) ?? 0) + 1 : 0)
       const harvested = harvestSeedRedirectIds(input.personaLedger, origin, victimOwner.id, res)
-      if (res.status >= 300 && res.status < 400) {
-        if (harvested > 0) { succeeded += 1; return { ok: true, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) } }
-        return { ok: false, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) }
-      }
-      if (res.status < 200 || res.status >= 300) return { ok: false, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) }
-      const decoded = decodeProtocolResponse(
-        decodeProtocolRequest({ origin, method, path, headers, ...(body !== undefined ? { body } : {}) }),
-        { status: res.status, ...(res.headers ? { headers: res.headers } : {}), ...(res.bodyText !== undefined ? { body: res.bodyText } : {}) },
-      )
-      if (decoded.outcome !== 'ok') {
-        if (harvested > 0) { succeeded += 1; return { ok: true, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) } }
-        return { ok: false, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) }
-      }
+      const resMeta = { status: res.status, ...(res.headers ? { headers: res.headers } : {}), ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}), ...(res.finalUrl ? { finalUrl: res.finalUrl } : {}) }
+      if (res.status >= 300 && res.status < 400) return harvested > 0 ? (succeeded += 1, { ok: true, ...resMeta }) : { ok: false, ...resMeta }
+      if (res.status < 200 || res.status >= 300) return { ok: false, ...resMeta }
+      const decoded = decodeProtocolResponse(decodeProtocolRequest({ origin, method, path, headers, ...(body !== undefined ? { body } : {}) }), { status: res.status, ...(res.headers ? { headers: res.headers } : {}), ...(res.bodyText !== undefined ? { body: res.bodyText } : {}) })
+      if (decoded.outcome !== 'ok') return harvested > 0 ? (succeeded += 1, { ok: true, ...resMeta }) : { ok: false, ...resMeta }
       succeeded += 1
       input.personaLedger?.ingestLiveResponse({ origin, method, path, status: res.status, ownerPersona: victimOwner.id, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) })
       input.wireCatalog?.record({ origin, method, path, requestHeaders: headers, ...(body !== undefined ? { requestBody: body } : {}), responseStatus: res.status, ...(res.headers ? { responseHeaders: res.headers } : {}), ...(res.bodyText !== undefined ? { responseBody: res.bodyText } : {}), personaLabel: victimOwner.id })
-      return { ok: true, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) }
+      return { ok: true, ...resMeta }
     } catch { return { ok: false } }
   }
-
-  for (const cand of candidates.filter(c => c.prio <= 2)) {
-    if (!canContinue(pass1Limit)) break
-    await runSeedReq(cand.origin, 'GET', cand.path, undefined, { limit: pass1Limit })
-  }
+  for (const cand of candidates.filter(c => c.prio <= 2)) { if (!canContinue(pass1Limit)) break; await runSeedReq(cand.origin, 'GET', cand.path, undefined, { limit: pass1Limit }) }
   for (const spec of buildGraphqlBaselineSeedSpecs(input.sdlOperations ?? [], input.routes, allowed)) {
     if (!canContinue(pass1Limit)) break
     if (seededGqlOps.has(`${spec.origin} ${spec.operationKey}`)) continue
     const first = await runSeedReq(spec.origin, 'POST', spec.path, spec.body, { limit: pass1Limit })
-    if (!first.ok && spec.connectionRetryBody && first.bodyText && GQL_CONNECTION_RETRY_RE.test(first.bodyText)) {
-      await runSeedReq(spec.origin, 'POST', spec.path, spec.connectionRetryBody, { limit: pass1Limit })
-    }
+    if (!first.ok && spec.connectionRetryBody && first.bodyText && GQL_CONNECTION_RETRY_RE.test(first.bodyText)) await runSeedReq(spec.origin, 'POST', spec.path, spec.connectionRetryBody, { limit: pass1Limit })
+  }
+  const nextHtmlPages: Array<{ origin: string; pagePath: string; html: string }> = []
+  const recordHtmlPage = (origin: string, pagePath: string, bodyText?: string): void => { if (bodyText?.includes('/_next/static/chunks/')) nextHtmlPages.push({ origin, pagePath, html: bodyText }) }
+  const sameOriginRedirectPath = (origin: string, hdrs?: Readonly<Record<string, string>>): string | null => {
+    const loc = hdrs ? Object.entries(hdrs).find(([k]) => k.toLowerCase() === 'location')?.[1]?.trim() : undefined
+    if (!loc || /(?:^|\/)(?:login|signin|sign-in|signup|sign-up|logout|auth\/|api\/auth)/i.test(loc)) return null
+    if (loc.startsWith('/')) return loc.split('#')[0] ?? loc
+    try { const u = new URL(loc); return u.origin.toLowerCase() === origin ? `${u.pathname}${u.search}` : null } catch { return null }
   }
   if (canContinue() && input.personaLedger) {
     for (const origin of allowed) {
-      if (!canContinue()) break
-      const rootKey = `${origin} /`; if (seen.has(rootKey)) continue
-      seen.add(rootKey); await runSeedReq(origin, 'GET', '/', undefined, { accept: 'text/html,application/json' })
+      if (!canContinue()) break; const rootKey = `${origin} /`; if (seen.has(rootKey)) continue; seen.add(rootKey)
+      const rootRes = await runSeedReq(origin, 'GET', '/', undefined, { accept: 'text/html,application/json' })
+      let landedPath = '/'
+      if (rootRes.finalUrl) { try { const u = new URL(rootRes.finalUrl); if (u.origin.toLowerCase() === origin && u.pathname) landedPath = u.pathname } catch { /* ignore */ } }
+      recordHtmlPage(origin, landedPath, rootRes.bodyText)
+      if (rootRes.status && rootRes.status >= 300 && rootRes.status < 400 && canContinue()) {
+        const redir = sameOriginRedirectPath(origin, rootRes.headers), redirClean = redir?.split('?')[0] ?? ''
+        if (redir && !seen.has(`${origin} ${redirClean}`)) { seen.add(`${origin} ${redirClean}`); recordHtmlPage(origin, redirClean || '/', (await runSeedReq(origin, 'GET', redir, undefined, { accept: 'text/html,application/json' })).bodyText) }
+      }
     }
     let victimEntries = input.personaLedger.list().filter(e => normTenant(e.tenant) === victimOwner.tenant)
     if (nestedTemplates.length > 0 && !nestedTemplates.some(n => materializeMultiParamPath(n.template, null, victimEntries))) {
-      for (const origin of new Set(nestedTemplates.map(n => n.origin))) {
-        for (const p of SEED_SESSION_FALLBACK_PATHS) {
-          if (!canContinue()) break
-          const key = `${origin} ${p}`; if (seen.has(key) || alreadySeeded.has(key)) continue
-          seen.add(key); await runSeedReq(origin, 'GET', p)
-        }
+      for (const origin of new Set(nestedTemplates.map(n => n.origin))) for (const p of SEED_SESSION_FALLBACK_PATHS) {
+        if (!canContinue()) break; const key = `${origin} ${p}`; if (!seen.has(key) && !alreadySeeded.has(key)) { seen.add(key); await runSeedReq(origin, 'GET', p) }
       }
       victimEntries = input.personaLedger.list().filter(e => normTenant(e.tenant) === victimOwner.tenant)
     }
-    if (victimEntries.length > 0) {
-      for (const nested of nestedTemplates) {
-        if (!canContinue()) break
-        const materialized = materializeMultiParamPath(nested.template, null, victimEntries)
-        if (!materialized) continue
-        const key = `${nested.origin} ${materialized}`; if (seen.has(key) || alreadySeeded.has(key)) continue
-        seen.add(key); await runSeedReq(nested.origin, 'GET', materialized)
-      }
+    if (victimEntries.length > 0) for (const nested of nestedTemplates) {
+      if (!canContinue()) break; const mat = materializeMultiParamPath(nested.template, null, victimEntries); if (!mat) continue
+      const key = `${nested.origin} ${mat}`; if (!seen.has(key) && !alreadySeeded.has(key)) { seen.add(key); await runSeedReq(nested.origin, 'GET', mat) }
     }
   }
-  for (const cand of candidates.filter(c => c.prio >= 3)) {
-    if (!canContinue()) break
-    await runSeedReq(cand.origin, 'GET', cand.path)
+  const discoveredServerActions: RuntimeServerAction[] = []
+  if (nextHtmlPages.length > 0 && canContinue()) {
+    let chunksFetched = 0; const seenChunks = new Set<string>()
+    for (const page of nextHtmlPages) for (const chunkPath of extractNextChunkUrlsFromHtml(page.html, page.origin)) {
+      if (chunksFetched >= MAX_NEXT_CHUNK_FETCHES || !canContinue() || input.hostBreaker?.check(page.origin).quarantined) break
+      const ck = `${page.origin} ${chunkPath}`; if (seenChunks.has(ck)) continue; seenChunks.add(ck); chunksFetched += 1; attempted += 1
+      try {
+        const send = () => input.transport({ origin: page.origin, method: 'GET', path: chunkPath, headers: { accept: 'application/javascript,text/javascript,*/*' }, principalId: victimOwner.id })
+        const res = input.hostBreaker ? await sendThroughHostBreaker(input.hostBreaker, page.origin, { aborted: () => Boolean(input.signal?.aborted), emitQuarantined: () => undefined }, send) : await send()
+        if (res.status >= 200 && res.status < 300 && res.bodyText) {
+          const inferredPage = inferPagePathFromChunkUrl(chunkPath) ?? page.pagePath
+          for (const ref of extractServerActionRefsFromJs(res.bodyText)) discoveredServerActions.push({ origin: page.origin, actionId: ref.actionId, exportName: ref.actionName, pagePath: inferredPage })
+        }
+      } catch { /* advisory */ }
+    }
   }
-  return { victimOwnerId: victimOwner.id, attempted, succeeded }
+  const mergedDiscovered = mergeServerActions(discoveredServerActions)
+  if (mergedDiscovered.length > 0) attachDiscoveredServerActions(input.routes, mergedDiscovered)
+  for (const cand of candidates.filter(c => c.prio >= 3)) { if (!canContinue()) break; await runSeedReq(cand.origin, 'GET', cand.path) }
+  return { victimOwnerId: victimOwner.id, attempted, succeeded, ...(mergedDiscovered.length > 0 ? { discoveredServerActions: mergedDiscovered } : {}) }
 }
 
 function extractCanaryObject(node: unknown, canary: string, depth = 0): { id: string; obj: Record<string, unknown> } | null {
@@ -226,34 +215,20 @@ function extractCanaryObject(node: unknown, canary: string, depth = 0): { id: st
   const rec = node as Record<string, unknown>
   for (const v of Object.values(rec)) if (v && typeof v === 'object') { const hit = extractCanaryObject(v, canary, depth + 1); if (hit) return hit }
   if (!Object.values(rec).some(v => (typeof v === 'string' && v.includes(canary)) || (typeof v === 'number' && String(v).includes(canary)))) return null
-  for (const [k, v] of Object.entries(rec)) {
-    if (ID_KEY_RE.test(normKey(k)) && (typeof v === 'string' || typeof v === 'number')) {
-      const id = String(v).trim(); if (id.length > 0 && id.length <= 128) return { id, obj: rec }
-    }
-  }
+  for (const [k, v] of Object.entries(rec)) if (ID_KEY_RE.test(normKey(k)) && (typeof v === 'string' || typeof v === 'number')) { const id = String(v).trim(); if (id.length > 0 && id.length <= 128) return { id, obj: rec } }
   return null
 }
-
 function hasFieldKey(node: unknown, field: string, depth = 0): { found: boolean; value?: unknown } {
   if (depth > 6 || !node || typeof node !== 'object') return { found: false }
   if (Array.isArray(node)) { for (const item of node) { const hit = hasFieldKey(item, field, depth + 1); if (hit.found) return hit } return { found: false } }
   const target = field.toLowerCase()
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if (k.toLowerCase() === target) return { found: true, value: v }
-    const hit = hasFieldKey(v, field, depth + 1); if (hit.found) return hit
-  }
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) { if (k.toLowerCase() === target) return { found: true, value: v }; const hit = hasFieldKey(v, field, depth + 1); if (hit.found) return hit }
   return { found: false }
 }
-
 function inferEntityTypeFromPath(path: string): string | null {
-  const segs = path.split('?')[0]!.split('/').filter(Boolean)
-  if (segs.length >= 2) {
-    const noun = segs[segs.length - 2]!.toLowerCase()
-    if (noun && !/^(?:api|v\d+|trpc|graphql)$/i.test(noun)) return noun.replace(/s$/, '')
-  }
-  return null
+  const segs = path.split('?')[0]!.split('/').filter(Boolean), noun = segs.length >= 2 ? segs[segs.length - 2]!.toLowerCase() : ''
+  return noun && !/^(?:api|v\d+|trpc|graphql)$/i.test(noun) ? noun.replace(/s$/, '') : null
 }
-
 class SweepRecorder {
   readonly transcript: RecordedExchange[] = []
   readonly hostMintLedger: HostCanaryMintRecord[] = []
@@ -261,7 +236,6 @@ class SweepRecorder {
   private readonly deps: MatrixSweepConfirmDeps
   private readonly actors: ReadonlyMap<string, ActorProfile>
   private readonly breaker: HostTimeoutBreaker
-
   constructor(deps: MatrixSweepConfirmDeps, actors: ReadonlyMap<string, ActorProfile>) {
     this.deps = deps; this.actors = actors
     this.breaker = deps.hostBreaker ?? new HostTimeoutBreaker({ requestTimeoutMs: PER_REQ_TIMEOUT_MS, maxConsecutiveTimeouts: 2 }, {})
@@ -416,14 +390,100 @@ async function discoverBenignPatchReadbacks(
   return []
 }
 
+const NEXT_ACTION_REASON_FK_RE = /secondaryFkField=([A-Za-z_][A-Za-z0-9_-]*)/, NEXT_ACTION_REASON_ID_RE = /victimFkId=([^\s,)]+)/, NEXT_ACTION_REASON_NAME_RE = /Server Action ([A-Za-z_$][\w$]*)/
+const pluralizeSimple = (s: string): string => (s.endsWith('y') && s.length > 2 ? `${s.slice(0, -1)}ies` : s.endsWith('s') ? s : `${s}s`)
+function extractDirectArrayBaselineIds(node: unknown, depth = 0, out: string[] = []): string[] {
+  if (depth > 8 || !node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (Array.isArray(item)) extractDirectArrayBaselineIds(item, depth + 1, out)
+      else if (item && typeof item === 'object') for (const [k, v] of Object.entries(item as Record<string, unknown>)) if (ID_KEY_RE.test(normKey(k)) && typeof v === 'string') { const id = v.trim(); if (id && !out.includes(id) && extractBaselineObjectIds({ id }).includes(id)) out.push(id) }
+    }
+    return out
+  }
+  for (const v of Object.values(node as Record<string, unknown>)) if (v && typeof v === 'object') extractDirectArrayBaselineIds(v, depth + 1, out)
+  return out
+}
+const hasJsonArray = (node: unknown, d = 0): boolean => d <= 6 && Boolean(node && typeof node === 'object') && (Array.isArray(node) || Object.values(node as Record<string, unknown>).some(v => hasJsonArray(v, d + 1)))
+const exchangeContainsLiteral = (ex: RecordedExchange, lit: string): boolean => (typeof ex.responseBody === 'string' && ex.responseBody.includes(lit)) || (ex.responseJson !== undefined && (() => { try { return JSON.stringify(ex.responseJson).includes(lit) } catch { return false } })())
+const resolveActionShapesMap = (routes: readonly GridRoute[], repoDir?: string | null): Map<string, ServerActionParamShape> => {
+  const cached = getServerActionShapes(routes), shapes = cached.length > 0 ? cached : (repoDir ? extractServerActionParamShapesFromRepo(repoDir) : [])
+  return new Map(shapes.map(s => [s.actionName.toLowerCase(), s]))
+}
+async function confirmNextActionSecondaryFkTarget(params: {
+  readonly rec: SweepRecorder; readonly origin: string; readonly pagePath: string; readonly actionId: string; readonly actionName: string
+  readonly fkField: string; readonly preferredFkVal?: string; readonly shape?: ServerActionParamShape; readonly routes: readonly GridRoute[]
+  readonly victimEntries: readonly PersonaObjectEntry[]; readonly attackerEntries: readonly PersonaObjectEntry[]
+  readonly victimOwner: ActorProfile; readonly crossAttacker: ActorProfile; readonly anon: ActorProfile
+  readonly recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void
+}): Promise<boolean> {
+  const { rec, origin, pagePath, actionId, actionName, fkField, shape, routes, victimEntries, attackerEntries, victimOwner, crossAttacker, anon } = params
+  const fkEnt = normKey(fkField).replace(/id$/, '').replace(/s$/, ''); if (!fkEnt) return false
+  const originL = origin.toLowerCase(), getHdrs = { accept: 'application/json' }, naHdrs = buildNextActionHeaders(actionId)
+  const parentCands: string[] = [], addParent = (p: string) => { const c = p.split('?')[0] ?? p; if (c.startsWith('/') && !parentCands.includes(c)) parentCands.push(c) }
+  for (const r of routes) if (r.origin.toLowerCase() === originL && r.method.toUpperCase() === 'GET' && !SEED_PARAM_SEG_RE.test(r.pathTemplate) && normKey(r.pathTemplate.split('?')[0]!.split('/').filter(Boolean).pop() ?? '').replace(/s$/, '') === fkEnt) addParent(r.pathTemplate)
+  const fkPlural = pluralizeSimple(fkEnt); addParent(`/api/${fkPlural}`); addParent(`/api/v1/${fkPlural}`); addParent(`/${fkPlural}`)
+  let anchorSent: { res: MatrixSweepHttpResponse; ex: RecordedExchange } | null = null, parentPath = '', victimFkId = ''
+  for (const cand of parentCands.slice(0, 5)) {
+    const sent = await rec.send({ origin, method: 'GET', path: cand, headers: getHdrs, principalId: victimOwner.id }); if (!sent || sent.ex.status < 200 || sent.ex.status >= 300) continue
+    const dec = decodeProtocolRequest({ origin, method: 'GET', path: cand, headers: getHdrs })
+    if (!dec.isReadOperation || decodeProtocolResponse(dec, { status: sent.ex.status, ...(sent.res.headers ? { headers: sent.res.headers } : {}), ...(sent.res.bodyText !== undefined ? { body: sent.res.bodyText } : {}) }).outcome !== 'ok') continue
+    const ids = extractDirectArrayBaselineIds(sent.ex.responseJson); if (ids.length === 0) continue
+    anchorSent = sent; parentPath = cand; victimFkId = (params.preferredFkVal && ids.includes(params.preferredFkVal)) ? params.preferredFkVal : ids[0]!; break
+  }
+  if (!anchorSent || !victimFkId) return false
+  rec.hostMintLedger.push({ canary: victimFkId, ownerPersona: victimOwner.id, ownerTenant: victimOwner.tenant, purpose: 'victim_baseline_id', mintedInExchangeId: anchorSent.ex.exchangeId, mintedSeq: anchorSent.ex.seq })
+  const attBaseSent = await rec.send({ origin, method: 'GET', path: parentPath, headers: getHdrs, principalId: crossAttacker.id })
+  if (!attBaseSent || attBaseSent.ex.status < 200 || attBaseSent.ex.status >= 300 || !hasJsonArray(attBaseSent.ex.responseJson) || exchangeContainsLiteral(attBaseSent.ex, victimFkId)) return false
+  const childEnt = inferActionChildResource(actionName), childCands: string[] = [], addChild = (p: string) => { if (p.startsWith('/') && !childCands.includes(p)) childCands.push(p) }
+  for (const r of routes) {
+    if (r.origin.toLowerCase() !== originL || r.method.toUpperCase() !== 'GET' || SEED_PARAM_SEG_RE.test(r.pathTemplate) || r.isAuthInfra) continue
+    const clean = r.pathTemplate.split('?')[0] ?? r.pathTemplate; if (clean === '/' || clean === parentPath) continue
+    const leafNorm = normKey(clean.split('/').filter(Boolean).pop() ?? '').replace(/s$/, '')
+    if (childEnt && leafNorm.length >= 2 && (leafNorm === childEnt || leafNorm.includes(childEnt) || childEnt.includes(leafNorm))) addChild(clean)
+  }
+  const kebabNoun = actionName.replace(/^(?:create|new|add|insert|update|edit|patch|set|upsert|delete|remove)/i, '').replace(/(?:ServerAction|Action|Mutation)$/i, '').replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()
+  if (kebabNoun) { addChild(`/api/${pluralizeSimple(kebabNoun)}`); addChild(`/api/v1/${pluralizeSimple(kebabNoun)}`); addChild(`/${pluralizeSimple(kebabNoun)}`) }
+  if (childEnt) { addChild(`/api/${pluralizeSimple(childEnt)}`); addChild(`/${pluralizeSimple(childEnt)}`) }
+  for (const r of routes) { const clean = r.pathTemplate.split('?')[0] ?? r.pathTemplate; if (r.origin.toLowerCase() === originL && r.method.toUpperCase() === 'GET' && !SEED_PARAM_SEG_RE.test(r.pathTemplate) && !r.isAuthInfra && clean !== '/' && clean !== parentPath && /^\/api\//i.test(clean) && !PROFILE_PATH_RE.test(clean)) addChild(clean) }
+  let beforeSent: { res: MatrixSweepHttpResponse; ex: RecordedExchange } | null = null, beforePath = ''
+  for (const cand of childCands.slice(0, 6)) {
+    const sent = await rec.send({ origin, method: 'GET', path: cand, headers: getHdrs, principalId: crossAttacker.id }); if (!sent || sent.ex.status < 200 || sent.ex.status >= 300 || sent.ex.responseJson === undefined) continue
+    const dec = decodeProtocolRequest({ origin, method: 'GET', path: cand, headers: getHdrs })
+    if (!dec.isReadOperation || decodeProtocolResponse(dec, { status: sent.ex.status, ...(sent.res.headers ? { headers: sent.res.headers } : {}), ...(sent.res.bodyText !== undefined ? { body: sent.res.bodyText } : {}) }).outcome !== 'ok' || exchangeContainsLiteral(sent.ex, victimFkId)) continue
+    beforeSent = sent; beforePath = cand; break
+  }
+  if (!beforeSent || !beforePath) return false
+  const mutCanary = mintTenancyCanary()
+  rec.hostMintLedger.push({ canary: mutCanary, ownerPersona: crossAttacker.id, ownerTenant: crossAttacker.tenant, purpose: 'attacker_mutation' })
+  const probeBody = hydrateServerActionBody(shape, victimEntries, attackerEntries, { canary: mutCanary, overrideFk: { field: fkField, value: victimFkId }, mode: 'secondary_fk' }).body
+  const probeSent = await rec.send({ origin, method: 'POST', path: pagePath, headers: naHdrs, body: probeBody, principalId: crossAttacker.id }); if (!probeSent || probeSent.ex.status < 200 || probeSent.ex.status >= 300) return false
+  const probeDec = decodeProtocolRequest({ origin, method: 'POST', path: pagePath, headers: naHdrs, body: probeBody })
+  if (decodeProtocolResponse(probeDec, { status: probeSent.ex.status, ...(probeSent.res.headers ? { headers: probeSent.res.headers } : {}), ...(probeSent.res.bodyText !== undefined ? { body: probeSent.res.bodyText } : {}) }).outcome !== 'ok') return false
+  const afterSent = await rec.send({ origin, method: 'GET', path: beforePath, headers: getHdrs, principalId: crossAttacker.id }); if (!afterSent) return false
+  const anonBody = hydrateServerActionBody(shape, victimEntries, attackerEntries, { canary: 'kovo_anon_ctrl', overrideFk: { field: fkField, value: victimFkId }, mode: 'secondary_fk' }).body
+  const anonSent = await rec.send({ origin, method: 'POST', path: pagePath, headers: naHdrs, body: anonBody, principalId: anon.id }); if (!anonSent) return false
+  const outcome = evaluateMatrixTenancyCorroboration({
+    kind: 'tenancy_canary', vulnClass: 'cross_tenant_write',
+    input: { mode: 'secondary_fk_write', victimCanary: victimFkId, mutationCanary: mutCanary, secondaryFkField: fkField, hostMintLedger: [...rec.hostMintLedger], victimSetupExchange: anchorSent.ex, attackerBaselineExchange: attBaseSent.ex, beforeReadExchange: beforeSent.ex, probeExchange: probeSent.ex, afterReadExchange: afterSent.ex, anonExchanges: [anonSent.ex], transcript: [...rec.transcript] },
+  })
+  params.recordOutcome(outcome, probeDec.operationKey); return outcome.confirmed
+}
 async function confirmCrossTenantWrites(
-  rec: SweepRecorder, deps: MatrixSweepConfirmDeps,
-  victimOwner: ActorProfile, crossAttacker: ActorProfile, anon: ActorProfile,
+  rec: SweepRecorder, deps: MatrixSweepConfirmDeps, victimOwner: ActorProfile, crossAttacker: ActorProfile, anon: ActorProfile,
   stopped: () => boolean, recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void,
 ): Promise<void> {
+  const allEntries = deps.personaLedger?.list() ?? [], victimEntries = allEntries.filter(e => normTenant(e.tenant) === victimOwner.tenant), attackerEntries = allEntries.filter(e => normTenant(e.tenant) === crossAttacker.tenant), shapeByName = resolveActionShapesMap(deps.routes, deps.repoDir)
   for (const a of deps.anomalies ?? []) {
-    if (stopped() || a.slot.kind !== 'cross_tenant_secondary_fk') continue
-    if (deps.preConfirmedOpKeys?.has(a.slot.request.operationKey) || deps.preConfirmedOpKeys?.has(`${a.method.toUpperCase()} ${a.path}`)) continue
+    if (stopped() || a.slot.kind !== 'cross_tenant_secondary_fk' || deps.preConfirmedOpKeys?.has(a.slot.request.operationKey) || deps.preConfirmedOpKeys?.has(`${a.method.toUpperCase()} ${a.path}`)) continue
+    if (a.slot.request.transport === 'next-action') {
+      const actionId = Object.entries(a.headers).find(([k]) => k.toLowerCase() === 'next-action')?.[1]?.trim() ?? '', fkField = NEXT_ACTION_REASON_FK_RE.exec(a.slot.reason)?.[1] ?? a.slot.request.mutationFields?.[0], fkVal = NEXT_ACTION_REASON_ID_RE.exec(a.slot.reason)?.[1], actionName = NEXT_ACTION_REASON_NAME_RE.exec(a.slot.reason)?.[1] ?? ''
+      if (actionId && fkField) {
+        const shape = (actionName ? shapeByName.get(actionName.toLowerCase()) : undefined) ?? (actionName ? synthesizeBlackBoxActionShape(actionName, victimEntries) ?? undefined : undefined)
+        await confirmNextActionSecondaryFkTarget({ rec, origin: a.origin, pagePath: a.path, actionId, actionName, fkField, ...(fkVal ? { preferredFkVal: fkVal } : {}), ...(shape ? { shape } : {}), routes: deps.routes, victimEntries, attackerEntries, victimOwner, crossAttacker, anon, recordOutcome })
+      }
+      continue
+    }
     const seedCanary = mintTenancyCanary(), seedBodyObj = (tryParseJson(a.body) ?? {}) as Record<string, unknown>
     const inner = seedBodyObj.json && typeof seedBodyObj.json === 'object' && !Array.isArray(seedBodyObj.json) ? (seedBodyObj.json as Record<string, unknown>) : seedBodyObj
     const fkField = a.slot.request.mutationFields?.[0], fkVal = fkField && typeof inner[fkField] === 'string' ? String(inner[fkField]) : undefined
@@ -659,6 +719,7 @@ export function enrichMatrixSweepRoutes(input: EnrichMatrixSweepRoutesInput): Gr
     const hasApiTrpc = out.some(r => API_TRPC_PREFIX_RE.test(r.pathTemplate)), hasPlainTrpc = out.some(r => PLAIN_TRPC_PREFIX_RE.test(r.pathTemplate))
     for (const t of trpcProcs) { if (hasApiTrpc) add(t.method, `/api/trpc/${t.proc}`); if (!hasApiTrpc || hasPlainTrpc) add(t.method, `/trpc/${t.proc}`) }
     for (const obl of input.obligations ?? []) for (const h of extractRouteHintsFromObligationFile(input.repoDir, obl.file)) add(h.method, h.path)
+    try { const shapes = extractServerActionParamShapesFromRepo(input.repoDir); if (shapes.length > 0) attachServerActionShapes(out, shapes) } catch { /* advisory */ }
   }
   if ((input.sdlOperations?.length ?? 0) > 0) add('POST', '/graphql')
   return out
@@ -678,31 +739,33 @@ export interface Option7MatrixSweepPipelineDeps {
 /** Shared pre-sweep `secondary_fk_write` confirmation for both `--no-llm` and agentic pipelines (runs before Pass-1 mutations). */
 export async function confirmPreSweepSecondaryFkObligations(deps: Pick<
   MatrixSweepConfirmDeps,
-  'transport' | 'principals' | 'allowedOrigins' | 'routes' | 'wireCatalog' | 'personaLedger' | 'obligations' | 'repoDir' | 'hostBreaker' | 'signal' | 'shouldStop' | 'now' | 'onConfirmed' | 'onEvent'
+  'transport' | 'principals' | 'allowedOrigins' | 'routes' | 'wireCatalog' | 'personaLedger' | 'obligations' | 'runtimeServerActions' | 'repoDir' | 'hostBreaker' | 'signal' | 'shouldStop' | 'now' | 'onConfirmed' | 'onEvent'
 >): Promise<{ readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]; readonly confirmedOpKeys: ReadonlySet<string>; readonly attempted: number; readonly rejected: number }> {
-  const actors = resolveMatrixSweepActors(deps.principals)
-  const defaultOrigin = (deps.allowedOrigins[0] ?? deps.routes[0]?.origin ?? '').trim().toLowerCase()
-  const confirmed: MatrixTenancyCorroborationOutcome[] = []
-  let attempted = 0, rejected = 0
-  if (!defaultOrigin || !actors.victimOwner || !actors.crossAttacker || !(deps.obligations ?? []).some(o => o.kind === 'unverified_secondary_fk_binding')) {
-    return { confirmed, confirmedOpKeys: new Set<string>(), attempted, rejected }
-  }
-  const now = deps.now ?? (() => Date.now()), startedAt = now()
-  const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= MAX_CONFIRM_DURATION_MS)
+  const actors = resolveMatrixSweepActors(deps.principals), defaultOrigin = (deps.allowedOrigins[0] ?? deps.routes[0]?.origin ?? '').trim().toLowerCase()
+  const confirmed: MatrixTenancyCorroborationOutcome[] = []; let attempted = 0, rejected = 0
+  const hasSecFkObl = (deps.obligations ?? []).some(o => o.kind === 'unverified_secondary_fk_binding'), mergedActions = mergeServerActions(deps.runtimeServerActions, getDiscoveredServerActions(deps.routes))
+  if (!defaultOrigin || !actors.victimOwner || !actors.crossAttacker || (!hasSecFkObl && mergedActions.length === 0)) return { confirmed, confirmedOpKeys: new Set<string>(), attempted, rejected }
+  const now = deps.now ?? (() => Date.now()), startedAt = now(), stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= MAX_CONFIRM_DURATION_MS)
   const rec = new SweepRecorder(deps, actors.byId)
-  const confirmedOpKeys = await runPreSweepSecondaryFkConfirm({
-    rec, defaultOrigin, routes: deps.routes, obligations: deps.obligations, repoDir: deps.repoDir, personaLedger: deps.personaLedger,
-    victimOwner: actors.victimOwner, crossAttacker: actors.crossAttacker, anon: actors.anon,
-    mintCanary: mintTenancyCanary, encodeWriteBody: writeCanaryBody, stopped,
-    recordOutcome: o => {
-      attempted += 1
-      if (o.confirmed) {
-        confirmed.push(o)
-        const p = deps.onConfirmed?.(o)
-        deps.onEvent?.('v10.matrix_sweep.confirmed', `Matrix sweep confirmed ${o.oracleId} on ${o.method} ${o.path}`, { oracleId: o.oracleId, vulnClass: o.vulnClass, origin: o.origin, method: o.method, path: o.path, exchangeIds: [...o.exchangeIds], ...(p?.findingId ? { findingId: p.findingId } : {}) })
-      } else rejected += 1
-    },
-  })
+  const recordOutcome = (o: MatrixTenancyCorroborationOutcome): void => {
+    attempted += 1
+    if (o.confirmed) { confirmed.push(o); const p = deps.onConfirmed?.(o); deps.onEvent?.('v10.matrix_sweep.confirmed', `Matrix sweep confirmed ${o.oracleId} on ${o.method} ${o.path}`, { oracleId: o.oracleId, vulnClass: o.vulnClass, origin: o.origin, method: o.method, path: o.path, exchangeIds: [...o.exchangeIds], ...(p?.findingId ? { findingId: p.findingId } : {}) }) }
+    else rejected += 1
+  }
+  const confirmedOpKeys = hasSecFkObl ? await runPreSweepSecondaryFkConfirm({ rec, defaultOrigin, routes: deps.routes, obligations: deps.obligations, repoDir: deps.repoDir, personaLedger: deps.personaLedger, victimOwner: actors.victimOwner, crossAttacker: actors.crossAttacker, anon: actors.anon, mintCanary: mintTenancyCanary, encodeWriteBody: writeCanaryBody, stopped, recordOutcome }) : new Set<string>()
+  if (mergedActions.length > 0 && !stopped()) {
+    const allEntries = deps.personaLedger?.list() ?? [], victimEntries = allEntries.filter(e => normTenant(e.tenant) === actors.victimOwner!.tenant), attackerEntries = allEntries.filter(e => normTenant(e.tenant) === actors.crossAttacker!.tenant), shapeByName = resolveActionShapesMap(deps.routes, deps.repoDir)
+    let naChecked = 0
+    for (const a of [...mergedActions].sort((x, y) => x.actionId.localeCompare(y.actionId))) {
+      if (stopped() || naChecked >= 16) break
+      const name = a.exportName?.trim() ?? '', actionId = a.actionId.trim(); if (!name || !actionId) continue
+      const repoShape = shapeByName.get(name.toLowerCase()); if (!(repoShape ? repoShape.isMutating : isMutatingActionName(name))) continue
+      const effectiveShape = repoShape ?? synthesizeBlackBoxActionShape(name, victimEntries); if (!effectiveShape || effectiveShape.fkFields.length === 0) continue
+      const hydrated = hydrateServerActionBody(effectiveShape, victimEntries, attackerEntries, { mode: 'secondary_fk' }), fkField = hydrated.secondaryFkField ?? effectiveShape.fkFields[0]; if (!fkField) continue
+      const pagePath = resolveNextActionPagePath(a, repoShape, deps.routes), origin = a.origin?.trim().toLowerCase() || defaultOrigin; naChecked += 1
+      if (await confirmNextActionSecondaryFkTarget({ rec, origin, pagePath, actionId, actionName: name, fkField, ...(hydrated.victimFkId ? { preferredFkVal: hydrated.victimFkId } : {}), shape: effectiveShape, routes: deps.routes, victimEntries, attackerEntries, victimOwner: actors.victimOwner, crossAttacker: actors.crossAttacker, anon: actors.anon, recordOutcome })) confirmedOpKeys.add(`POST ${pagePath}#next-action:${actionId.toLowerCase()}`)
+    }
+  }
   return { confirmed, confirmedOpKeys, attempted, rejected }
 }
 
@@ -710,51 +773,17 @@ export async function confirmPreSweepSecondaryFkObligations(deps: Pick<
 export async function runOption7MatrixSweepPipeline(deps: Option7MatrixSweepPipelineDeps): Promise<{
   readonly result: MatrixSweepResult; readonly remainingLeads: readonly ExecutableLeadInput[]; readonly telemetry: MatrixSweepTelemetry
 }> {
-  const boundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, deps.runtimeServerActions) : undefined
-  const routes = enrichMatrixSweepRoutes({
-    baseRoutes: deps.routes, primaryOrigin: deps.allowedOrigins[0] ?? deps.routes[0]?.origin,
-    ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}),
-    ...(boundLeads ? { policyLeads: boundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}),
-    ...(deps.precomputedAuthXRay !== undefined ? { precomputedAuthXRay: deps.precomputedAuthXRay } : {}),
-  })
-  const seedRes = await seedAuthenticatedBaselines({
-    transport: deps.transport, routes, principals: deps.principals, allowedOrigins: deps.allowedOrigins,
-    wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}),
-    ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}),
-  })
-  const preConf = await confirmPreSweepSecondaryFkObligations({
-    transport: deps.transport, principals: deps.principals, allowedOrigins: deps.allowedOrigins, routes,
-    wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.obligations ? { obligations: deps.obligations } : {}),
-    ...(deps.repoDir ? { repoDir: deps.repoDir } : {}), ...(deps.signal ? { signal: deps.signal } : {}),
-    ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}),
-    ...(deps.onConfirmed ? { onConfirmed: deps.onConfirmed } : {}), ...(deps.onEvent ? { onEvent: deps.onEvent } : {}),
-  })
-  const res = await executeMatrixSweep({
-    enabled: true, allowedOrigins: deps.allowedOrigins, routes, principals: deps.principals, transport: deps.transport,
-    wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}),
-    ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(boundLeads ? { policyLeads: boundLeads } : {}),
-    ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(deps.runtimeServerActions ? { runtimeServerActions: deps.runtimeServerActions } : {}),
-    ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}),
-  })
-  const hasConfirmInputs = Boolean(res.anomalies?.length || deps.obligations?.length || boundLeads?.length || deps.sdlOperations?.length || deps.runtimeServerActions?.length)
-  const conf = hasConfirmInputs ? await confirmMatrixSweepAnomalies({
-    anomalies: res.anomalies ?? [], leadsProduced: res.leadsProduced, transport: deps.transport, principals: deps.principals,
-    allowedOrigins: deps.allowedOrigins, routes, wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger,
-    ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(boundLeads ? { policyLeads: boundLeads } : {}),
-    ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(deps.runtimeServerActions ? { runtimeServerActions: deps.runtimeServerActions } : {}),
-    ...(deps.repoDir ? { repoDir: deps.repoDir } : {}), ...(deps.signal ? { signal: deps.signal } : {}),
-    ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}),
-    ...(deps.onConfirmed ? { onConfirmed: deps.onConfirmed } : {}), ...(deps.onEvent ? { onEvent: deps.onEvent } : {}),
-    ...(preConf.confirmedOpKeys.size > 0 ? { preConfirmedOpKeys: preConf.confirmedOpKeys } : {}),
-  }) : null
-  const seededObjectsCount = deps.personaLedger?.list().length ?? seedRes.succeeded
-  const enrichedRoutesCount = routes.length
-  const merged: MatrixSweepResult = {
-    ...res,
-    ...((conf || preConf.confirmed.length > 0) ? { confirmedCount: preConf.confirmed.length + (conf?.confirmed.length ?? 0) } : {}),
-    seededObjectsCount,
-    enrichedRoutesCount,
-  }
-  const telemetry = formatMatrixSweepSummary(merged, deps.allowedOrigins[0] ?? 'http://127.0.0.1')
-  return { result: merged, remainingLeads: conf ? conf.remainingLeads : res.leadsProduced, telemetry }
+  const initialBoundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, deps.runtimeServerActions) : undefined
+  const routes = enrichMatrixSweepRoutes({ baseRoutes: deps.routes, primaryOrigin: deps.allowedOrigins[0] ?? deps.routes[0]?.origin, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(initialBoundLeads ? { policyLeads: initialBoundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(deps.precomputedAuthXRay !== undefined ? { precomputedAuthXRay: deps.precomputedAuthXRay } : {}) })
+  const shared = { transport: deps.transport, principals: deps.principals, allowedOrigins: deps.allowedOrigins, routes, wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}) }
+  const seedRes = await seedAuthenticatedBaselines({ ...shared, ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}) })
+  const mergedServerActions = mergeServerActions(deps.runtimeServerActions, seedRes.discoveredServerActions)
+  const boundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, mergedServerActions) : undefined
+  const commonOpt = { ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(mergedServerActions.length > 0 ? { runtimeServerActions: mergedServerActions } : {}), ...(deps.repoDir ? { repoDir: deps.repoDir } : {}), ...(deps.onConfirmed ? { onConfirmed: deps.onConfirmed } : {}), ...(deps.onEvent ? { onEvent: deps.onEvent } : {}) }
+  const preConf = await confirmPreSweepSecondaryFkObligations({ ...shared, ...commonOpt })
+  const res = await executeMatrixSweep({ enabled: true, ...shared, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(boundLeads ? { policyLeads: boundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(mergedServerActions.length > 0 ? { runtimeServerActions: mergedServerActions } : {}) })
+  const hasConfirmInputs = Boolean(res.anomalies?.length || deps.obligations?.length || boundLeads?.length || deps.sdlOperations?.length || mergedServerActions.length)
+  const conf = hasConfirmInputs ? await confirmMatrixSweepAnomalies({ ...shared, ...commonOpt, anomalies: res.anomalies ?? [], leadsProduced: res.leadsProduced, ...(boundLeads ? { policyLeads: boundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(preConf.confirmedOpKeys.size > 0 ? { preConfirmedOpKeys: preConf.confirmedOpKeys } : {}) }) : null
+  const merged: MatrixSweepResult = { ...res, ...((conf || preConf.confirmed.length > 0) ? { confirmedCount: preConf.confirmed.length + (conf?.confirmed.length ?? 0) } : {}), seededObjectsCount: deps.personaLedger?.list().length ?? seedRes.succeeded, enrichedRoutesCount: routes.length }
+  return { result: merged, remainingLeads: conf ? conf.remainingLeads : res.leadsProduced, telemetry: formatMatrixSweepSummary(merged, deps.allowedOrigins[0] ?? 'http://127.0.0.1') }
 }
