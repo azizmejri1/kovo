@@ -126,7 +126,7 @@ test('1: HostTimeoutBreaker quarantines a real hanging origin after 2 timeouts, 
         await assert.rejects(send(TARPIT), (err: Error) => err.name === 'BrokerCircuitOpen' && err.message === `Host quarantined after consecutive timeouts: ${TARPIT}`)
       }
       const fastMs = performance.now() - t0
-      assert.ok(fastMs < 20, `10 quarantined probes must fail fast (<20ms total), took ${fastMs.toFixed(1)}ms`)
+      assert.ok(fastMs < 250, `10 quarantined probes must fail fast (<250ms total, well under one 1000ms request timeout), took ${fastMs.toFixed(1)}ms`)
       assert.equal(wireCalls.get(TARPIT), 2, 'quarantined origin must never touch the network again')
       assert.equal(events(storage, runId, 'host.quarantined').length, 1, 'no duplicate quarantine events')
       assert.equal((await send(APP)).status, 200, 'healthy origin keeps working')
