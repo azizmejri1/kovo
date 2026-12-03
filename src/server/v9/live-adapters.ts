@@ -13,7 +13,7 @@ import { preserveAnonSentinelOnProbeSteps } from '../../replay-spec.ts'
 import type { PersonaAuthManager, PersonaSessionClone } from '../boundary/auth/persona-auth.ts'
 import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from '../boundary/custody/principal.ts'
 import { personaSecrets, resolveRunPersonas, type ResolvedPersona } from '../boundary/custody/vault.ts'
-import { BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest, type Grant, type RequestBroker } from '../boundary/transport/broker.ts'
+import { BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest, type BrokerWebsocketRequest, type BrokerWebsocketResult, type Grant, type RequestBroker } from '../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from '../persona-privilege.ts'
 import { redact, type NamedSecret } from '../redact.ts'
@@ -45,6 +45,8 @@ import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVul
 import { stripNamedSecrets } from './corroborated-verify-helpers.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
+import { hydratePersonaLedgerFromStorage, PersonaObjectLedger } from './persona-object-ledger.ts'
+import { registerRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog } from './wire-template-catalog.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
   Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture,
@@ -132,24 +134,13 @@ function buildSameActorStateTransitionScript(params: {
   vulnClass: string; persona: string; runOrigin: string; title: string
 }): string {
   const { mutEx, termEx, ctrlEx, vulnClass, persona, runOrigin, title } = params
-  const cleanHdrs = (h?: Readonly<Record<string, string>>): Record<string, string> =>
-    Object.fromEntries(Object.entries(h ?? {}).filter(([k]) => !STRIPPED_STATE_HDRS.has(k.toLowerCase())))
-  const tgt = (ex: RecordedRequestExchange): string => {
-    const pq = ex.pathAndQuery?.startsWith('/') ? ex.pathAndQuery : `/${ex.pathAndQuery ?? ''}`
-    return ex.origin.toLowerCase() === runOrigin.toLowerCase() ? JSON.stringify(pq) : `{ origin: ${JSON.stringify(ex.origin)}, path: ${JSON.stringify(pq)} }`
-  }
-  const bodyOf = (ex: RecordedRequestExchange): string | undefined => ex.requestBody ?? (ex.requestJson !== undefined ? JSON.stringify(ex.requestJson) : undefined)
+  const cleanHdrs = (h?: Readonly<Record<string, string>>): Record<string, string> => Object.fromEntries(Object.entries(h ?? {}).filter(([k]) => !STRIPPED_STATE_HDRS.has(k.toLowerCase())))
+  const tgt = (ex: RecordedRequestExchange): string => { const pq = ex.pathAndQuery?.startsWith('/') ? ex.pathAndQuery : `/${ex.pathAndQuery ?? ''}`; return ex.origin.toLowerCase() === runOrigin.toLowerCase() ? JSON.stringify(pq) : `{ origin: ${JSON.stringify(ex.origin)}, path: ${JSON.stringify(pq)} }` }
   const optsOf = (ex: RecordedRequestExchange, extra: string[]): string => {
-    const hdrs = cleanHdrs(ex.requestHeaders), body = bodyOf(ex)
-    return `{ ${[
-      `method: ${JSON.stringify(ex.method.toUpperCase())}`, `as: ${JSON.stringify(persona)}`,
-      ...(Object.keys(hdrs).length ? [`headers: ${JSON.stringify(hdrs)}`] : []),
-      ...(body !== undefined ? [`body: ${JSON.stringify(body)}`] : []),
-      ...extra,
-    ].join(', ')} }`
+    const hdrs = cleanHdrs(ex.requestHeaders), body = ex.requestBody ?? (ex.requestJson !== undefined ? JSON.stringify(ex.requestJson) : undefined)
+    return `{ ${[`method: ${JSON.stringify(ex.method.toUpperCase())}`, `as: ${JSON.stringify(persona)}`, ...(Object.keys(hdrs).length ? [`headers: ${JSON.stringify(hdrs)}`] : []), ...(body !== undefined ? [`body: ${JSON.stringify(body)}`] : []), ...extra].join(', ')} }`
   }
-  const ctrlSrc = ctrlEx ?? termEx
-  const entityId = extractPathLiteralEntity(mutEx.pathAndQuery) ?? extractPathLiteralEntity(termEx.pathAndQuery) ?? persona
+  const ctrlSrc = ctrlEx ?? termEx, entityId = extractPathLiteralEntity(mutEx.pathAndQuery) ?? extractPathLiteralEntity(termEx.pathAndQuery) ?? persona
   const impact = `Verified ${vulnClass} state transition (${mutEx.method.toUpperCase()} ${mutEx.pathAndQuery.split('?')[0]} -> ${termEx.method.toUpperCase()} ${termEx.pathAndQuery.split('?')[0]}).`
   return [
     'export default async function (ctx) {',
@@ -326,20 +317,15 @@ function assertRunLimit(host: V9LiveSeamHost, runId: string, metrics: V9LiveMetr
 
 /** Resolve the mounted white-box repository directory for a project, if present. */
 function extractOpenApiSpecRoutes(storage: Store, run: Run, approvedOrigins: readonly string[]): GridRoute[] {
-  const out: GridRoute[] = []
-  let specs: ReturnType<Store['listProjectSpecsFull']> = []
+  const out: GridRoute[] = []; let specs: ReturnType<Store['listProjectSpecsFull']> = []
   try { specs = storage.listProjectSpecsFull(run.projectId) } catch { return out }
   for (const spec of specs) {
-    const parsed = tryJson(spec.content)
-    const paths = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as { paths?: unknown }).paths : null
+    const parsed = tryJson(spec.content), paths = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as { paths?: unknown }).paths : null
     const origin = (spec.origin && approvedOrigins.includes(spec.origin) ? spec.origin : approvedOrigins[0])?.toLowerCase()
     if (!origin || !paths || typeof paths !== 'object' || Array.isArray(paths)) continue
     for (const [pathTemplate, ops] of Object.entries(paths as Record<string, unknown>)) {
       if (!pathTemplate.startsWith('/') || !ops || typeof ops !== 'object' || Array.isArray(ops)) continue
-      for (const verb of Object.keys(ops as Record<string, unknown>)) {
-        const method = verb.toUpperCase()
-        if (VALID_METHODS.has(method)) out.push({ routeKey: `${origin} ${method} ${pathTemplate}`, origin, method, pathTemplate, authSchemes: [], isMutation: MUTATION_METHODS.has(method), isAuthInfra: false, authoritative: true })
-      }
+      for (const verb of Object.keys(ops as Record<string, unknown>)) { const method = verb.toUpperCase(); if (VALID_METHODS.has(method)) out.push({ routeKey: `${origin} ${method} ${pathTemplate}`, origin, method, pathTemplate, authSchemes: [], isMutation: MUTATION_METHODS.has(method), isAuthInfra: false, authoritative: true }) }
     }
   }
   return out
@@ -347,20 +333,12 @@ function extractOpenApiSpecRoutes(storage: Store, run: Run, approvedOrigins: rea
 
 /** Seed ProxyGrid routes from discovered storage endpoints, OpenAPI specs, and approved origins. */
 export function bootstrapV9Routes(storage: Store, run: Run): GridRoute[] {
-  const approvedOrigins = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin)
-  const seen = new Set<string>()
-  const routes: GridRoute[] = []
+  const approvedOrigins = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin), seen = new Set<string>(), routes: GridRoute[] = []
   const add = (r: GridRoute): void => { if (!seen.has(r.routeKey)) { seen.add(r.routeKey); routes.push(r) } }
-  for (const ep of storage.listEndpoints(run.id, { limit: 400 })) {
-    const origin = ep.origin.toLowerCase(), method = ep.method.toUpperCase()
-    add({ routeKey: `${origin} ${method} ${ep.pathTemplate}`, origin, method, pathTemplate: ep.pathTemplate, authSchemes: [], isMutation: MUTATION_METHODS.has(method), isAuthInfra: false, authoritative: true })
-  }
+  for (const ep of storage.listEndpoints(run.id, { limit: 400 })) { const origin = ep.origin.toLowerCase(), method = ep.method.toUpperCase(); add({ routeKey: `${origin} ${method} ${ep.pathTemplate}`, origin, method, pathTemplate: ep.pathTemplate, authSchemes: [], isMutation: MUTATION_METHODS.has(method), isAuthInfra: false, authoritative: true }) }
   for (const r of extractOpenApiSpecRoutes(storage, run, approvedOrigins)) add(r)
   const covered = new Set(routes.map(r => r.origin))
-  for (const rawOrigin of approvedOrigins) {
-    const origin = rawOrigin.toLowerCase()
-    if (!covered.has(origin)) add({ routeKey: `${origin} GET /`, origin, method: 'GET', pathTemplate: '/', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true })
-  }
+  for (const rawOrigin of approvedOrigins) { const origin = rawOrigin.toLowerCase(); if (!covered.has(origin)) add({ routeKey: `${origin} GET /`, origin, method: 'GET', pathTemplate: '/', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true }) }
   return routes
 }
 
@@ -372,33 +350,21 @@ function mapPrivilegeTier(p: ResolvedPersona, elevated: boolean, multiTenant: bo
 }
 
 function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: string): {
-  personas: Map<string, ResolvedPersona>; principals: GridPrincipal[]; scopePolicy: PrincipalScopePolicy
-  secrets: NamedSecret[]; disposeClones: () => void
+  personas: Map<string, ResolvedPersona>; principals: GridPrincipal[]; scopePolicy: PrincipalScopePolicy; secrets: NamedSecret[]; disposeClones: () => void
 } {
   const resolved = resolveRunPersonas(host.storage, run.projectId, run.approvedPersonaIds)
-  const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
-  custody.registerPersonas(resolved)
+  const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory }); custody.registerPersonas(resolved)
   const clones: PersonaSessionClone[] = []
-  const personas = new Map<string, ResolvedPersona>(
-    [...resolved.entries()].map(([handle, persona]) => {
-      let usedUnscoped = false
-      const cloned = cloneWorkerPersona(
-        persona, assignmentId,
-        (h, wid) => {
-          const scoped = host.personaAuth.cloneSession(h, wid, run.id)
-          if (scoped) return scoped
-          const fb = host.personaAuth.cloneSession(h, wid)
-          if (fb && !fb.runId) { usedUnscoped = true; return fb }
-          fb?.dispose(); return null
-        },
-        h => host.personaAuth.sessions.session(h, run.id) ?? (usedUnscoped ? host.personaAuth.sessions.session(h) : null),
-        run.id,
-      )
-      if (!cloned) return [handle, persona] as const
-      clones.push(cloned.clone)
-      return [handle, cloned.persona] as const
-    }),
-  )
+  const personas = new Map<string, ResolvedPersona>([...resolved.entries()].map(([handle, persona]) => {
+    let usedUnscoped = false
+    const cloned = cloneWorkerPersona(persona, assignmentId, (h, wid) => {
+      const scoped = host.personaAuth.cloneSession(h, wid, run.id); if (scoped) return scoped
+      const fb = host.personaAuth.cloneSession(h, wid); if (fb && !fb.runId) { usedUnscoped = true; return fb }
+      fb?.dispose(); return null
+    }, h => host.personaAuth.sessions.session(h, run.id) ?? (usedUnscoped ? host.personaAuth.sessions.session(h) : null), run.id)
+    if (!cloned) return [handle, persona] as const
+    clones.push(cloned.clone); return [handle, cloned.persona] as const
+  }))
   const authPrincipals: GridPersonaPrincipal[] = [...personas.values()].map(p => {
     const cls = classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef })
     return { id: p.handle, tenantId: p.tenantRef?.trim() || cls.tenants[0] || 'unresolved', role: p.roleLabel?.trim() || p.privilege || 'member', privilegeTier: mapPrivilegeTier(p, cls.elevated, cls.multiTenant), authState: cls.revokedStale ? 'revoked' : 'active', multiTenant: cls.multiTenant, ...v9PersonaOriginScope(p) }
@@ -407,29 +373,81 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
   const principals: GridPrincipal[] = hasAnon ? authPrincipals : [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }, ...authPrincipals]
   const nonAdminAuthIds = authPrincipals.filter(p => p.authState === 'revoked' || p.multiTenant || p.privilegeTier !== 'high').map(p => p.id)
   const allowedPrincipalIds = [...new Set(['anon', 'anonymous', ...(nonAdminAuthIds.length > 0 ? nonAdminAuthIds : authPrincipals.map(p => p.id))])]
-  return {
-    personas, principals,
-    scopePolicy: { allowedPrincipalIds, policyName: 'v9-live-run-scope', stage: 'option7' },
-    secrets: mergeRunSecretsWithCustody([], personaSecrets(personas), custody),
-    disposeClones: () => { for (const c of clones) c.dispose() },
-  }
+  return { personas, principals, scopePolicy: { allowedPrincipalIds, policyName: 'v9-live-run-scope', stage: 'option7' }, secrets: mergeRunSecretsWithCustody([], personaSecrets(personas), custody), disposeClones: () => { for (const c of clones) c.dispose() } }
 }
 
-interface V9EgressCtx {
+export type V9CsrfMode = 'auto' | 'omit'
+export type V9EngineHttpRequest = EngineHttpRequest & { readonly csrfMode?: V9CsrfMode }
+export interface V9WebSocketRequest {
+  readonly origin: string; readonly path: string; readonly query?: Readonly<Record<string, string>>
+  readonly headers?: Readonly<Record<string, string>>; readonly originHeader?: string; readonly principalId?: string
+  readonly subprotocols?: readonly string[]; readonly sendMessages?: readonly string[]
+  readonly maxFrames?: number; readonly maxBytes?: number; readonly timeoutMs?: number
+}
+export type V9WebSocketTransport = (req: V9WebSocketRequest) => Promise<BrokerWebsocketResult>
+export interface V9WebSocketCapableBroker {
+  executeWebSocket?(req: BrokerWebsocketRequest, grant: Grant, signal: AbortSignal): Promise<BrokerWebsocketResult>
+  probeWebsocket?(req: BrokerWebsocketRequest, grant: Grant, signal: AbortSignal): Promise<BrokerWebsocketResult>
+}
+
+export interface V9EgressCtx {
   readonly host: V9LiveSeamHost; readonly run: Run; readonly assignmentId: string; readonly grant: Grant; readonly secrets: readonly NamedSecret[]
   readonly metrics: V9LiveMetrics; readonly recordedExchanges: RecordedRequestExchange[]; readonly exchangeMeta: Map<string, HostExchangeCustodyMeta>
-  readonly principalTiers: ReadonlyMap<string, GridPrincipal['privilegeTier']>; readonly deadlineMs: number; readonly breaker: HostTimeoutBreaker }
+  readonly principalTiers: ReadonlyMap<string, GridPrincipal['privilegeTier']>; readonly deadlineMs: number; readonly breaker: HostTimeoutBreaker
+  readonly personaLedger?: PersonaObjectLedger; readonly wireCatalog?: WireTemplateCatalog
+}
 
-/** Engine request -> broker request (persona injection by the broker; raw bytes only via the host-only hook). */
-function toBrokerRequest(e: V9EgressCtx, req: EngineHttpRequest, onRaw: (raw: RawResponseCapture) => void, timeoutMs?: number): { brokerReq: BrokerHttpRequest; usePersona: boolean } {
-  const usePersona = Boolean(req.principalId && !req.capabilityId && e.grant.personas?.has(req.principalId))
-  const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !usePersona || !PERSONA_OWNED_HEADERS.has(k.toLowerCase())))
+const isCookieAuthPersona = (p: ResolvedPersona | undefined): boolean => Boolean(
+  p && (p.authKind === 'cookie' || p.authKind === 'login' || p.headerName?.trim().toLowerCase() === 'cookie'
+    || p.session?.headerType === 'cookie' || p.session?.headerName?.trim().toLowerCase() === 'cookie' || (p.session?.bundle?.cookies?.length ?? 0) > 0),
+)
+const hasHeaderCI = (h: Readonly<Record<string, string>>, targetLower: string): boolean => Object.keys(h).some(k => k.toLowerCase() === targetLower)
+
+/** Engine request -> broker request (persona injection, default auto-CSRF + same-origin Origin/Referer on auth mutations unless `csrfMode: 'omit'`). */
+export function toBrokerRequest(
+  e: Pick<V9EgressCtx, 'run' | 'assignmentId' | 'grant' | 'secrets'>, req: V9EngineHttpRequest, onRaw: (raw: RawResponseCapture) => void, timeoutMs?: number,
+): { brokerReq: BrokerHttpRequest; usePersona: boolean } {
+  const persona = req.principalId ? e.grant.personas?.get(req.principalId) : undefined
+  const usePersona = Boolean(req.principalId && !req.capabilityId && persona), method = normalizeMethod(req.method)
+  const headers: Record<string, string> = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !usePersona || !PERSONA_OWNED_HEADERS.has(k.toLowerCase())))
   assertV9BrokerAdmissible(e.grant.personas, req.origin, usePersona ? req.principalId : undefined, headers)
+  const omitCsrf = req.csrfMode === 'omit', isAuthMutation = usePersona && MUTATION_METHODS.has(method)
+  if (isAuthMutation && !omitCsrf) {
+    const sameOrigin = URL.canParse(req.origin) ? new URL(req.origin).origin : req.origin.trim().replace(/\/+$/, '')
+    if (!hasHeaderCI(headers, 'origin')) headers.Origin = sameOrigin
+    if (!hasHeaderCI(headers, 'referer')) headers.Referer = `${sameOrigin}/`
+  }
+  const enableCsrfBind = isAuthMutation && !omitCsrf && isCookieAuthPersona(persona)
   return { usePersona, brokerReq: {
-    origin: req.origin, method: normalizeMethod(req.method), pathAndQuery: buildPathAndQuery(req.path, req.query), headers, ...(req.body !== undefined ? { body: req.body } : {}),
-    ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(timeoutMs !== undefined && timeoutMs > 0 ? { timeoutMs } : {}),
+    origin: req.origin, method, pathAndQuery: buildPathAndQuery(req.path, req.query), headers, ...(req.body !== undefined ? { body: req.body } : {}),
+    ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(enableCsrfBind ? { csrfBind: true } : {}),
+    ...(timeoutMs !== undefined && timeoutMs > 0 ? { timeoutMs } : {}),
     runId: e.run.id, assignmentId: e.assignmentId, scopeRevision: e.run.scopeRevision, secrets: e.secrets, onRawResponse: onRaw,
   } }
+}
+
+/** Execute a scoped WebSocket request through `broker.executeWebSocket` (or `broker.probeWebsocket`) with persona admission + default same-origin `Origin`. */
+export async function executeV9BrokerWebSocket(
+  broker: V9WebSocketCapableBroker, grant: Grant, signal: AbortSignal, secrets: readonly NamedSecret[], req: V9WebSocketRequest,
+): Promise<BrokerWebsocketResult> {
+  const wsFn = typeof broker.executeWebSocket === 'function' ? broker.executeWebSocket.bind(broker)
+    : typeof broker.probeWebsocket === 'function' ? broker.probeWebsocket.bind(broker) : null
+  if (!wsFn) throw new Error('RequestBroker does not expose executeWebSocket or probeWebsocket.')
+  const usePersona = Boolean(req.principalId && grant.personas?.has(req.principalId))
+  const headers = Object.fromEntries(Object.entries(req.headers ?? {}).filter(([k]) => !usePersona || !PERSONA_OWNED_HEADERS.has(k.toLowerCase())))
+  assertV9BrokerAdmissible(grant.personas, req.origin, usePersona ? req.principalId : undefined, headers)
+  return wsFn({
+    origin: req.origin, pathAndQuery: buildPathAndQuery(req.path, req.query), originHeader: req.originHeader ?? req.origin, headers,
+    ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(req.subprotocols ? { subprotocols: [...req.subprotocols] } : {}),
+    ...(req.sendMessages ? { sendMessages: [...req.sendMessages] } : {}), ...(req.maxFrames !== undefined ? { maxFrames: req.maxFrames } : {}),
+    ...(req.maxBytes !== undefined ? { maxBytes: req.maxBytes } : {}), ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}), secrets,
+  }, grant, signal)
+}
+
+function createV9BrokerWebSocketTransport(e: V9EgressCtx): V9WebSocketTransport | null {
+  const broker = e.host.broker as unknown as V9WebSocketCapableBroker
+  if (typeof broker.executeWebSocket !== 'function' && typeof broker.probeWebsocket !== 'function') return null
+  return async req => { assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs); return viaHostBreaker(e, req.origin, () => executeV9BrokerWebSocket(broker, e.grant, e.host.signal, e.secrets, { ...req, timeoutMs: req.timeoutMs ?? e.breaker.requestTimeoutMs })) }
 }
 
 /** Persist one broker exchange; the engine-visible response carries ONLY broker-redacted body/headers. */
@@ -452,6 +470,11 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
   })
   e.exchangeMeta.set(saved.id, meta)
   e.recordedExchanges.push(recorded)
+  if (res.status >= 200 && res.status < 300) {
+    const ownerPersona = res.personaHandle ?? req.principalId ?? 'anon'
+    e.personaLedger?.ingestLiveResponse({ origin: res.origin, method: res.method, path: res.pathAndQuery, status: res.status, ownerPersona, ...(respJson !== undefined ? { responseJson: respJson } : { bodyText: res.body }), secrets })
+    e.wireCatalog?.record({ origin: res.origin, method: res.method, path: res.pathAndQuery, requestHeaders: sent.headers ?? {}, ...(req.body !== undefined ? { requestBody: req.body } : {}), responseStatus: res.status, responseHeaders: res.respHeaders, responseBody: res.body, personaLabel: ownerPersona, secrets })
+  }
   return attachRawCapture({ status: res.status, exchangeId: saved.id, headers: res.respHeaders, bodyText: stripNamedSecrets(res.body, secrets), durationMs: res.durationMs,
     stateMutated: MUTATION_METHODS.has(res.method.toUpperCase()) && res.status >= 200 && res.status < 300 }, raw)
 }
@@ -490,22 +513,14 @@ function makeLocalVerifyBackend(base: WorkerBackend | undefined, allowLocalLab: 
       if (inner?.verifyScript) return inner
       const mountDir = opts?.rpcMountDir?.trim()
       return {
-        stage: inner ? inner.stage.bind(inner) : (async n => `/evidence/${n}`),
-        exec: inner ? inner.exec.bind(inner) : (async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} })),
-        analyze: inner ? inner.analyze.bind(inner) : (async () => ({ ok: true })),
-        sast: inner ? inner.sast.bind(inner) : (async r => ({ repo: r.repo, enginesRun: [], engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 })),
+        stage: inner ? inner.stage.bind(inner) : (async n => `/evidence/${n}`), exec: inner ? inner.exec.bind(inner) : (async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} })),
+        analyze: inner ? inner.analyze.bind(inner) : (async () => ({ ok: true })), sast: inner ? inner.sast.bind(inner) : (async r => ({ repo: r.repo, enginesRun: [], engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 })),
         runScript: inner ? inner.runScript.bind(inner) : (async r => ({ runtime: r.runtime, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false })),
-        verifyStaticAst: inner ? inner.verifyStaticAst.bind(inner) : (async r => emptyAst(r)),
-        ...(mountDir ? {
-          verifyScript: async (req: VerifyScriptRequest, opSignal: AbortSignal): Promise<VerifyScriptResult> => {
-            const exec = await runCandidateLocally(
-              { name: `${assignmentId}-v9.ts`, runtime: 'ts', code: req.code, ...(req.title ? { title: req.title } : {}) },
-              { socketPath: join(mountDir, VERIFY_RPC_SOCKET_NAME), tokenPath: join(mountDir, VERIFY_RPC_TOKEN_NAME), contextPath: join(mountDir, VERIFY_RPC_CONTEXT_NAME), nonce: req.nonce, sdkDir: SDK_DIR, timeoutMs: req.timeoutMs ?? 60_000, signal: opSignal },
-            )
-            return { runtime: 'ts', exitCode: exec.exitCode, result: exec.result, stdout: exec.stdout, stderr: exec.stderr, durationMs: exec.durationMs, timedOut: exec.timedOut === true }
-          },
-        } : {}),
-        close: inner ? inner.close.bind(inner) : (async () => undefined),
+        verifyStaticAst: inner ? inner.verifyStaticAst.bind(inner) : (async r => emptyAst(r)), close: inner ? inner.close.bind(inner) : (async () => undefined),
+        ...(mountDir ? { verifyScript: async (req: VerifyScriptRequest, opSignal: AbortSignal): Promise<VerifyScriptResult> => {
+          const exec = await runCandidateLocally({ name: `${assignmentId}-v9.ts`, runtime: 'ts', code: req.code, ...(req.title ? { title: req.title } : {}) }, { socketPath: join(mountDir, VERIFY_RPC_SOCKET_NAME), tokenPath: join(mountDir, VERIFY_RPC_TOKEN_NAME), contextPath: join(mountDir, VERIFY_RPC_CONTEXT_NAME), nonce: req.nonce, sdkDir: SDK_DIR, timeoutMs: req.timeoutMs ?? 60_000, signal: opSignal })
+          return { runtime: 'ts', exitCode: exec.exitCode, result: exec.result, stdout: exec.stdout, stderr: exec.stderr, durationMs: exec.durationMs, timedOut: exec.timedOut === true }
+        } } : {}),
       }
     },
     verifyStaticAst: (id, req, sig) => base ? base.verifyStaticAst(id, req, sig) : Promise.resolve(emptyAst(req)),
@@ -520,6 +535,7 @@ export function vulnClassForInvariant(invariant: SecurityInvariant, draft: Compi
   if (invariant.kind === 'state_conservation') return 'economic_conservation'
   if (invariant.kind === 'credential_revocation') return 'temporal_revocation'
   if (invariant.kind === 'trust_boundary_forgery') return 'cryptographic_scope_replay'
+  if (invariant.kind === 'input_execution_safety') return 'injection'
   return draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
 }
 
@@ -594,25 +610,11 @@ function createV9KernelVerifier(
     let scriptReason: string | undefined, kernelRan = false, gap = 'v9_kernel_rejected', scopeWarnings: string[] = []
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
-      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean([scriptReason, ...(verified ? [] : scopeWarnings)].filter(Boolean).join(' | '))
-      const terminalExchangeId = matched.terminalExchangeId ?? draft.terminal.exchangeId
-      try {
-        host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, {
-          assetId: asset.assetId, terminalExchangeId, verified, reason: cleanReason,
-          ...(sReason ? { scriptReason: sReason } : {}),
-          ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}),
-          invariant: invariant.kind, hopCount: draft.hops.length,
-        })
-      } catch { /* ignore */ }
+      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean([scriptReason, ...(verified ? [] : scopeWarnings)].filter(Boolean).join(' | ')), terminalExchangeId = matched.terminalExchangeId ?? draft.terminal.exchangeId
+      try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, { assetId: asset.assetId, terminalExchangeId, verified, reason: cleanReason, ...(sReason ? { scriptReason: sReason } : {}), ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}), invariant: invariant.kind, hopCount: draft.hops.length }) } catch { /* ignore */ }
       const termEx = kernelRan ? recordedExchanges.find(ex => ex.exchangeId === terminalExchangeId && ex.origin.toLowerCase() === draft.terminal.origin.toLowerCase()) : undefined
-      if (!verified) coverage.report({ origin: draft.terminal.origin, category: agentProofAttribution(vulnClass).category, route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`,
-        summary: `Option 7 v9 verify_chain rejected a ${vulnClass} candidate: ${cleanReason}`, ...(termEx ? { status: 'no_issue_found', exchangeIds: [termEx.exchangeId] } : { status: 'needs_follow_up', proofGapReason: gap }) })
-      return {
-        verified,
-        reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`,
-        ...(sReason ? { scriptReason: sReason } : {}),
-        ...(evidence ? { evidence } : {}),
-      }
+      if (!verified) coverage.report({ origin: draft.terminal.origin, category: agentProofAttribution(vulnClass).category, route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`, summary: `Option 7 v9 verify_chain rejected a ${vulnClass} candidate: ${cleanReason}`, ...(termEx ? { status: 'no_issue_found', exchangeIds: [termEx.exchangeId] } : { status: 'needs_follow_up', proofGapReason: gap }) })
+      return { verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`, ...(sReason ? { scriptReason: sReason } : {}), ...(evidence ? { evidence } : {}) }
     }
 
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
@@ -626,19 +628,11 @@ function createV9KernelVerifier(
         const rbReq = draft.terminal.readbacks.postMutation?.request ?? draft.terminal.readbacks.preMutation?.request
         if (rbReq) {
           const existingRb = recordedExchanges.find(ex => ex.origin.toLowerCase() === rbReq.origin.toLowerCase() && ex.method.toUpperCase() === rbReq.method.toUpperCase() && ex.pathAndQuery.split('?')[0] === rbReq.path.split('?')[0] && ex.status >= 200 && ex.status < 300)
-          if (existingRb) {
-            readbackExchangeId = existingRb.exchangeId
-          } else {
-            readbackExchangeId = `v9-synth-rb-${randomUUID().slice(0, 8)}`
-            compileExchanges = [...recordedExchanges, { exchangeId: readbackExchangeId, origin: rbReq.origin, method: rbReq.method, pathAndQuery: rbReq.path, ...(rbReq.personaId ?? attackerPersona ? { persona: rbReq.personaId ?? attackerPersona } : {}), status: 200, timestampMs: Date.now() }]
-          }
+          if (existingRb) readbackExchangeId = existingRb.exchangeId
+          else { readbackExchangeId = `v9-synth-rb-${randomUUID().slice(0, 8)}`; compileExchanges = [...recordedExchanges, { exchangeId: readbackExchangeId, origin: rbReq.origin, method: rbReq.method, pathAndQuery: rbReq.path, ...(rbReq.personaId ?? attackerPersona ? { persona: rbReq.personaId ?? attackerPersona } : {}), status: 200, timestampMs: Date.now() }] }
         }
       }
-      const compiled = derivedScript ? null : compileV9TraceScript({
-        draft, matched, vulnClass, compileExchanges,
-        ...(readbackExchangeId ? { readbackExchangeId } : {}),
-        allowedPersonas, personaMetadata, personaOriginScopes,
-      })
+      const compiled = derivedScript ? null : compileV9TraceScript({ draft, matched, vulnClass, compileExchanges, ...(readbackExchangeId ? { readbackExchangeId } : {}), allowedPersonas, personaMetadata, personaOriginScopes })
       const script = derivedScript ?? compiled?.script; scopeWarnings = compiled?.warnings ?? []
       if (!script) { scriptReason = compiled?.reason ?? 'compile: failed'; gap = 'v9_kernel_compile_failed' }
       else {
@@ -713,8 +707,12 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   try { priorQuarantine = host.priorQuarantine?.(run) ?? [] } catch { /* advisory */ }
   try { seedV9BreakerFromPriorQuarantine(breaker, priorQuarantine, approvedOrigins, (msg, detail) => host.storage.event(run.id, 'host.quarantined', msg, { assignmentId: assignment.id, ...detail })) } catch { /* advisory */ }
   const edgeProtectedOrigins = v9EdgeProtectedOrigins(priorQuarantine, approvedOrigins)
-  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, principalTiers, deadlineMs, breaker }
-  const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress)
+  const personaLedger = new PersonaObjectLedger({ principals }), wireCatalog = new WireTemplateCatalog()
+  registerRunWireCatalog(run.id, wireCatalog)
+  wireCatalog.onRecord(ex => { personaLedger.hydrateFromWireExemplars([ex], secrets) })
+  hydratePersonaLedgerFromStorage(personaLedger, host.storage, run.id, secrets)
+  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, principalTiers, deadlineMs, breaker, personaLedger, wireCatalog }
+  const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress), v9WebSocketTransport = createV9BrokerWebSocketTransport(egress)
   const baseTurnDriver = createV9TurnDriver({
     storage: host.storage, signal: host.signal, run, pool, secrets, metrics, deadlineMs, maxDurationMs,
     ...(host.turnTimeouts ? { turnTimeouts: host.turnTimeouts } : {}),
@@ -741,6 +739,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   }
 
   const finalizeRun = (result: Option7RunResult | null, failedError?: string): void => {
+    unregisterRunWireCatalog(run.id)
     try { disposeClones() } catch { /* ignore */ }
     try { host.personaAuth.stopRunRefreshers(run.id) } catch { /* ignore */ }
     const turns = result?.turnsExecuted ?? 0, hasProgress = metrics.probesSent > 0 || metrics.tokens > 0 || turns > 0
@@ -774,7 +773,8 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     } catch { /* ignore if closed */ }
   }
   return {
-    storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport, v9Verifier, v9CorroboratedVerifier, v9RepoDir, routes, allowedOrigins: approvedOrigins,
+    storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport, ...(v9WebSocketTransport ? { v9WebSocketTransport } : {}), v9Verifier, v9CorroboratedVerifier, v9RepoDir, routes, allowedOrigins: approvedOrigins,
+    personaLedger, wireCatalog,
     // Late-bound white-box (Trivy + catalog) SCA results: `maybeRunV9Option7Engine` injects them after `runWhiteBoxPipeline`.
     v9SetPrecomputedScaResults: v9CorroboratedVerifier.setPrecomputedScaResults,
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,

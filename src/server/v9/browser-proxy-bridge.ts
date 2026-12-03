@@ -16,8 +16,9 @@ import {
   buildPlaywrightChromiumLaunchOptions, launchPlaywrightChromium,
 } from '../boundary/browser/launch.ts'
 import { normalizeRouteTemplate } from '../core/url/route-template.ts'
-import { redact } from '../redact.ts'
+import { redact, type NamedSecret } from '../redact.ts'
 import { registerRunDisposer } from '../run-disposers.ts'
+import { getRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog, type WireExemplar } from './wire-template-catalog.ts'
 
 export interface ProxyWiredBrowserOptions {
   /** Required, non-empty explicit scope allowlist (normalized to `URL.origin`). */
@@ -33,6 +34,12 @@ export interface ProxyWiredBrowserOptions {
   maxCapturedEndpoints?: number; maxCapturedRoutes?: number; maxConsoleEvents?: number
   /** Informational: loopback targets are permitted exactly when listed in `allowedOrigins`. */
   allowLocalTargets?: boolean
+  /** Optional persona label attached to captured Wire Exemplars (defaults to `'browser'`). */
+  personaLabel?: string
+  /** Optional shared WireTemplateCatalog to populate in addition to `snapshot().wireExemplars`. */
+  wireCatalog?: WireTemplateCatalog
+  /** Optional named secrets scrubbed from captured Wire Exemplars. */
+  secrets?: readonly NamedSecret[]
 }
 
 export interface DiscoveredBrowserEndpoint {
@@ -65,6 +72,8 @@ export interface BrowserCaptureSnapshot {
   consoleEvents: BrowserConsoleObservation[]
   blockedRequests: BlockedProxyRequest[]
   challengeDetected: ChallengeDetection | null
+  /** Secret-redacted live Wire Exemplars (protocol headers, body skeletons, extracted entity IDs). */
+  wireExemplars: WireExemplar[]
 }
 export interface BrowserNavigationResult {
   url: string; status: number | null; challengeDetected: ChallengeDetection | null
@@ -108,6 +117,7 @@ const errorMessage = (err: unknown): string => (err instanceof Error ? err.messa
 /** Active sessions per run; the run disposer closes them when `Execution.cleanupRunState(runId)` drains. */
 const activeSessionsByRunId = new Map<string, Set<ProxyWiredBrowserSession>>()
 registerRunDisposer('v9-browser-proxy-bridge', runId => {
+  unregisterRunWireCatalog(runId)
   const sessions = activeSessionsByRunId.get(runId)
   activeSessionsByRunId.delete(runId)
   for (const session of sessions ?? []) {
@@ -218,9 +228,20 @@ class CaptureStore {
   readonly securityHeaders = new Map<string, SecurityHeaderObservation>()
   readonly consoleEvents: BrowserConsoleObservation[] = []
   readonly blocked: BlockedProxyRequest[] = []
+  readonly wireCatalog = new WireTemplateCatalog()
   challenge: ChallengeDetection | null = null
   readonly allowed: ReadonlySet<string>; readonly limits: { endpoints: number; routes: number; console: number }
-  constructor(allowed: ReadonlySet<string>, limits: CaptureStore['limits']) { this.allowed = allowed; this.limits = limits }
+  readonly personaLabel: string; readonly externalCatalog?: WireTemplateCatalog; readonly secrets: readonly NamedSecret[]
+  constructor(
+    allowed: ReadonlySet<string>,
+    limits: CaptureStore['limits'],
+    wireOpts: { personaLabel?: string; externalCatalog?: WireTemplateCatalog; secrets?: readonly NamedSecret[] } = {},
+  ) {
+    this.allowed = allowed; this.limits = limits
+    this.personaLabel = wireOpts.personaLabel?.trim() || 'browser'
+    this.externalCatalog = wireOpts.externalCatalog
+    this.secrets = wireOpts.secrets ?? []
+  }
   isAllowed(origin: string | null): origin is string {
     return origin !== null && this.allowed.has(origin)
   }
@@ -229,7 +250,41 @@ class CaptureStore {
     if (this.blocked.length < MAX_BLOCKED_RECORDS) this.blocked.push(rec)
     return rec
   }
-  recordExchange(method: string, url: string, status: number, headers: Record<string, string>, body: string): void {
+  recordWireExemplar(
+    method: string,
+    url: string,
+    status: number,
+    reqHeaders: Readonly<Record<string, string>>,
+    reqBody: string,
+    resHeaders: Readonly<Record<string, string>>,
+    resBody: string,
+  ): void {
+    const parsed = URL.canParse(url) ? new URL(url) : null
+    if (!parsed || !this.isAllowed(parsed.origin)) return
+    const input = {
+      origin: parsed.origin,
+      method,
+      path: `${parsed.pathname}${parsed.search}`,
+      requestHeaders: reqHeaders,
+      requestBody: reqBody,
+      responseStatus: status,
+      responseHeaders: resHeaders,
+      responseBody: resBody,
+      personaLabel: this.personaLabel,
+      secrets: this.secrets,
+    }
+    this.wireCatalog.record(input)
+    this.externalCatalog?.record(input)
+  }
+  recordExchange(
+    method: string,
+    url: string,
+    status: number,
+    headers: Record<string, string>,
+    body: string,
+    reqHeaders: Readonly<Record<string, string>> = {},
+    responseBody = '',
+  ): void {
     const parsed = new URL(url)
     const pathTemplate = normalizeRouteTemplate(parsed.pathname)
     const graphqlOperationName = graphqlOperationNameOf(body, url)
@@ -246,6 +301,7 @@ class CaptureStore {
     }
     if (headers['set-cookie']) this.addCookies(parseSetCookieMetadata([headers['set-cookie']], parsed.hostname))
     this.challenge ??= detectChallenge(url, status, headers)
+    this.recordWireExemplar(method, url, status, reqHeaders, body, headers, responseBody)
   }
   addCookies(records: readonly RedactedCookieRecord[]): void {
     for (const r of records) this.cookies.set(`${r.name}|${r.domain.replace(/^\./, '')}|${r.path}`, r)
@@ -304,11 +360,29 @@ async function startLoopbackCaptureProxy(
     req.pipe(upstream)
     upstream.on('response', upRes => {
       const resHeaders = headerRecord(upRes.headers)
+      const reqHeaders = headerRecord(req.headers)
       const dest = String(req.headers['sec-fetch-dest'] ?? 'empty')
+      const reqBodyText = Buffer.concat(bodyChunks).toString('utf8')
+      const statusCode = upRes.statusCode ?? 0
+      const resContentType = (resHeaders['content-type'] ?? '').toLowerCase()
+      const inspectResBody = (dest === 'empty' || dest === 'document') && (resContentType.includes('json') || resContentType.includes('x-component'))
       if (dest === 'empty' || dest === 'document') {
-        store.recordExchange(method, target.href, upRes.statusCode ?? 0, resHeaders, Buffer.concat(bodyChunks).toString('utf8'))
+        store.recordExchange(method, target.href, statusCode, resHeaders, reqBodyText, reqHeaders)
       } else if (resHeaders['set-cookie']) {
         store.addCookies(parseSetCookieMetadata([resHeaders['set-cookie']], target.hostname))
+      }
+      if (inspectResBody) {
+        const resChunks: Buffer[] = []
+        let resInspected = 0
+        upRes.on('data', (chunk: Buffer) => {
+          if (resInspected < MAX_INSPECTED_BODY_BYTES) {
+            resChunks.push(chunk.subarray(0, MAX_INSPECTED_BODY_BYTES - resInspected))
+            resInspected += chunk.length
+          }
+        })
+        upRes.on('end', () => {
+          store.recordWireExemplar(method, target.href, statusCode, reqHeaders, reqBodyText, resHeaders, Buffer.concat(resChunks).toString('utf8'))
+        })
       }
       const outHeaders: http.OutgoingHttpHeaders = {}
       for (const [k, v] of Object.entries(upRes.headers)) if (!HOP_BY_HOP.has(k) && v !== undefined) outHeaders[k] = v
@@ -361,7 +435,7 @@ async function startLoopbackCaptureProxy(
 }
 
 // Minimal structural Playwright typings (playwright-core is loaded dynamically by launch.ts).
-interface PwRequest { method(): string; url(): string; resourceType(): string; postData(): string | null }
+interface PwRequest { method(): string; url(): string; resourceType(): string; postData(): string | null; headers?(): Record<string, string> }
 interface PwResponse {
   url(): string; status(): number; headers(): Record<string, string>; request(): PwRequest
   headerValues(name: string): Promise<string[]>; text(): Promise<string>
@@ -414,8 +488,13 @@ export async function createProxyWiredBrowserSession(opts: ProxyWiredBrowserOpti
   const navigationTimeoutMs = opts.navigationTimeoutMs ?? 15_000
   const defaultIdleWaitMs = opts.idleWaitMs ?? 400
   const extraHeaders = { ...(opts.extraHTTPHeaders ?? {}) }
+  const externalCatalog = opts.wireCatalog ?? getRunWireCatalog(opts.runId)
   const store = new CaptureStore(new Set(allowedOrigins), {
     endpoints: opts.maxCapturedEndpoints ?? 500, routes: opts.maxCapturedRoutes ?? 500, console: opts.maxConsoleEvents ?? 200,
+  }, {
+    ...(opts.personaLabel ? { personaLabel: opts.personaLabel } : {}),
+    ...(externalCatalog ? { externalCatalog } : {}),
+    ...(opts.secrets ? { secrets: opts.secrets } : {}),
   })
   if (opts.proxyUrl !== undefined && originOf(opts.proxyUrl) === null) throw new Error(`Invalid proxyUrl: ${opts.proxyUrl}`)
   const proxy = opts.proxyUrl === undefined ? await startLoopbackCaptureProxy(store, extraHeaders) : null
@@ -457,7 +536,12 @@ export async function createProxyWiredBrowserSession(opts: ProxyWiredBrowserOpti
       const headers = { ...response.headers() }
       const setCookies = await response.headerValues('set-cookie')
       if (setCookies.length > 0) headers['set-cookie'] = setCookies.join('\n')
-      store.recordExchange(request.method().toUpperCase(), response.url(), response.status(), headers, (request.postData() ?? '').slice(0, MAX_INSPECTED_BODY_BYTES))
+      const reqHeaders = typeof request.headers === 'function' ? request.headers() : {}
+      const ct = (headers['content-type'] ?? '').toLowerCase()
+      const resBody = (ct.includes('json') || ct.includes('x-component'))
+        ? (await response.text().catch(() => '')).slice(0, MAX_INSPECTED_BODY_BYTES)
+        : ''
+      store.recordExchange(request.method().toUpperCase(), response.url(), response.status(), headers, (request.postData() ?? '').slice(0, MAX_INSPECTED_BODY_BYTES), reqHeaders, resBody)
     })())
   })
   page.on('framenavigated', (frame: PwFrame) => { if (frame === page.mainFrame()) store.addRoute(frame.url()) })
@@ -526,6 +610,7 @@ export async function createProxyWiredBrowserSession(opts: ProxyWiredBrowserOpti
         securityHeaders: [...store.securityHeaders.values()].map(s => ({ ...s, headers: { ...s.headers } })),
         consoleEvents: store.consoleEvents.map(c => ({ ...c })), blockedRequests: store.blocked.map(b => ({ ...b })),
         challengeDetected: store.challenge ? { ...store.challenge } : null,
+        wireExemplars: store.wireCatalog.snapshot(),
       }
     },
     isClosed: () => closed,

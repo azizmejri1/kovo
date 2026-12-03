@@ -365,15 +365,18 @@ export interface CreatedResourceIdCandidate {
 const CREATED_ID_KEY_RE = /^(?:id|.*_id|.*Id|slug|ref|handle|code)$/i
 const SAFE_JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/
 
-/** Extract string values (`length >= 4`) from a POST 200/201 response JSON that literally occur in downstream request path/query/body values. */
+/** Extract string/integer values from a POST 200/201 response JSON (across deep GraphQL/tRPC/REST nesting) that literally occur in downstream request path/query/body values. */
 export function extractCreatedResourceIds(responseJson: unknown, downstreamTokens: ReadonlySet<string>): CreatedResourceIdCandidate[] {
   if (!responseJson || typeof responseJson !== 'object' || downstreamTokens.size === 0) return []
   const byValue = new Map<string, CreatedResourceIdCandidate>()
+  let visited = 0
   const walk = (node: unknown, jsPath: string, depth: number, lastKey: string): void => {
-    if (depth > 4 || node === null || node === undefined) return
-    if (typeof node === 'string') {
-      const val = node.trim()
-      if (val.length < 4 || val.length > 128 || val.startsWith('cap:') || val.toLowerCase().includes('[redacted')) return
+    if (depth > 12 || visited >= 512 || node === null || node === undefined) return
+    visited += 1
+    if (typeof node === 'string' || (typeof node === 'number' && Number.isSafeInteger(node) && CREATED_ID_KEY_RE.test(lastKey))) {
+      const val = String(node).trim()
+      const minLen = typeof node === 'number' ? 1 : 4
+      if (val.length < minLen || val.length > 128 || val.startsWith('cap:') || val.toLowerCase().includes('[redacted')) return
       if (!downstreamTokens.has(val) || TOKEN_FIELD_SPECS.has(normalizeFieldKey(lastKey))) return
       const isIdKey = CREATED_ID_KEY_RE.test(lastKey)
       const prev = byValue.get(val)
@@ -381,7 +384,7 @@ export function extractCreatedResourceIds(responseJson: unknown, downstreamToken
       return
     }
     if (Array.isArray(node)) {
-      for (let i = 0; i < Math.min(node.length, 12); i += 1) walk(node[i], `${jsPath}?.[${i}]`, depth + 1, lastKey)
+      for (let i = 0; i < Math.min(node.length, 24); i += 1) walk(node[i], `${jsPath}?.[${i}]`, depth + 1, lastKey)
       return
     }
     if (typeof node === 'object') {

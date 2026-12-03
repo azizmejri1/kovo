@@ -16,9 +16,13 @@ import type { CodeAuditHypothesis } from './asset-triage.ts'
 import { resolveDeepRunMaxAssets } from './deep-run-breadth.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
 import type { NamedSecret } from '../redact.ts'
-import { computeV9DeadlineMs } from './live-adapters.ts'
+import type { ResourceSampleRow } from '../resource-harvest.ts'
+import { computeV9DeadlineMs, type V9WebSocketTransport } from './live-adapters.ts'
 import { createV9DurableTranscriptWriter, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
 import { runOption7V9Engine } from './option7-coordinator.ts'
+import { hydratePersonaLedgerFromStorage, PersonaObjectLedger } from './persona-object-ledger.ts'
+import { renderPersonaWorldState } from './prompt-views.ts'
+import { registerRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog } from './wire-template-catalog.ts'
 import { createV9CorroboratedVerifier, type CorroboratedVerifyRequest, type HostExchangeCustodyMeta, type Option7CorroboratedResult, type Option7CorroboratedVerifier, type V9CorroboratedVerifierHandle } from './corroborated-verify.ts'
 import type { RepoBashExecutor } from './repo-bash.ts'
 import type { ScaCorrelationResult } from './sca-config-correlator.ts'
@@ -49,11 +53,16 @@ export { EvidenceBus } from './evidence-bus.ts'
 export type { EvidenceBusEvent, EvidenceBusStats } from './evidence-bus.ts'
 export { ContextForkManager, hashContextPrefix } from './context-fork.ts'
 export type { ContextMessage, ContextMessageRole, ForkBranch, ForkBranchResult } from './context-fork.ts'
-export { assertV9ModelConfigured, buildV9LiveSeam, bootstrapV9Routes, computeV9DeadlineMs, resolveV9RepoDir, V9_MODEL_REQUIRED_CODE } from './live-adapters.ts'
-export type { V9CoverageEntry, V9CoverageRecorder, V9LiveMetrics, V9LiveSeamHost, V9TerminationReason } from './live-adapters.ts'
+export { assertV9ModelConfigured, buildV9LiveSeam, bootstrapV9Routes, computeV9DeadlineMs, executeV9BrokerWebSocket, resolveV9RepoDir, toBrokerRequest, V9_MODEL_REQUIRED_CODE, vulnClassForInvariant } from './live-adapters.ts'
+export type { V9CoverageEntry, V9CoverageRecorder, V9CsrfMode, V9EgressCtx, V9EngineHttpRequest, V9LiveMetrics, V9LiveSeamHost, V9TerminationReason, V9WebSocketCapableBroker, V9WebSocketRequest, V9WebSocketTransport } from './live-adapters.ts'
 export { executeGrepSource, executeReadSource } from './source-tools.ts'
 export type { GrepSourceArgs, ReadSourceArgs } from './source-tools.ts'
-export { correlateServiceOrigins } from './prompt-views.ts'
+export { correlateServiceOrigins, renderPersonaWorldState } from './prompt-views.ts'
+export type { PersonaWorldStateInput } from './prompt-views.ts'
+export { extractDeepEntityIds, hydratePersonaLedgerFromStorage, parsePersonaIdentity, PersonaObjectLedger, SECONDARY_FK_SLOTS } from './persona-object-ledger.ts'
+export type { DeepExtractedEntityId, LiveResponseIngestInput, PersonaHint, PersonaObjectEntry, PersonaObjectMintSource, PersonaObjectQuery, PersonaRoleKind } from './persona-object-ledger.ts'
+export { buildRedactedBodySkeleton, extractSafeProtocolHeaders, getRunWireCatalog, registerRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog } from './wire-template-catalog.ts'
+export type { RedactedBodySkeleton, WireBodyKind, WireExemplar, WireExemplarCaptureInput, WireProtocolHeaders } from './wire-template-catalog.ts'
 export { planWhiteBoxHypothesesDetailed }
 export type { WhiteBoxPlanInput, WhiteBoxPlanStats }
 
@@ -74,6 +83,7 @@ export interface V9Option7StorageSeam {
     id: string; title: string; hypothesis: string; priority?: number; category?: string | null
     sourceOrigins?: readonly string[] | null; status?: string; dependsOnFactIds?: readonly string[] | null
   }>
+  listResourceSamples?(runId: string): ReadonlyArray<ResourceSampleRow>
 }
 
 /** Structural execution seam satisfied by `Execution` plus optional v9 execution callbacks. */
@@ -83,6 +93,12 @@ export interface V9Option7ExecutionSeam {
   readonly v9Transport?: Option7HttpTransport | null
   /** Broker-mediated synchronized race seam (absent: race_burst fans out through `v9Transport`, never raw sockets). */
   readonly v9RaceTransport?: Option7RaceTransport | null
+  /** Broker-mediated WebSocket transport seam (wired to `broker.executeWebSocket` / `broker.probeWebsocket` when available). */
+  readonly v9WebSocketTransport?: V9WebSocketTransport | null
+  /** Run-wide non-secret entity ID ledger hydrated from resource samples, browser captures, and live 2xx responses. */
+  readonly personaLedger?: PersonaObjectLedger | null
+  /** Run-wide secret-redacted WireTemplateCatalog populated from browser discovery and live 2xx responses. */
+  readonly wireCatalog?: WireTemplateCatalog | null
   readonly v9Verifier?: Option7Verifier | null
   readonly v9CorroboratedVerifier?: Option7CorroboratedVerifier | null
   /**
@@ -551,6 +567,30 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
   const transcript = openV9Transcript(seam, runRef.id)
   const onTurn = composeOnTurn(transcript, seam.onTurn)
   const runBudget = resolveV9RunBudget(seam, runRef.id, startedAt)
+  const ownsCatalog = !seam.wireCatalog
+  const personaLedger = seam.personaLedger ?? new PersonaObjectLedger({ principals })
+  const wireCatalog = seam.wireCatalog ?? new WireTemplateCatalog()
+  if (!seam.personaLedger) hydratePersonaLedgerFromStorage(personaLedger, seam.storage, runRef.id)
+  if (ownsCatalog) {
+    registerRunWireCatalog(runRef.id, wireCatalog)
+    wireCatalog.onRecord(ex => { personaLedger.hydrateFromWireExemplars([ex]) })
+  }
+  const initialWorldState = renderPersonaWorldState({
+    personaLedger,
+    wireCatalog,
+    allowedOrigins: resolveAllowedOriginsForPlan(seam, routes),
+  })
+  const baseDriver = seam.v9TurnDriver!
+  const turnDriver: Option7TurnDriver = initialWorldState.length === 0
+    ? baseDriver
+    : req => {
+        const first = req.messages[0]
+        if (!first || first.role !== 'system' || first.content.includes('## Persona World State')) return baseDriver(req)
+        return baseDriver({
+          ...req,
+          messages: [{ ...first, content: `${first.content}\n${initialWorldState}` }, ...req.messages.slice(1)],
+        })
+      }
   try {
     const result = await runOption7V9Engine({
       runId: runRef.id,
@@ -570,7 +610,7 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
       ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
       verifier: seam.v9Verifier!,
       ...(seam.v9CorroboratedVerifier ? { corroboratedVerifier: seam.v9CorroboratedVerifier } : {}),
-      turnDriver: seam.v9TurnDriver!,
+      turnDriver,
       ...(repoDir !== null ? { repoDir } : {}),
       ...(repoDir !== null && seam.repoBash ? { repoBash: seam.repoBash } : {}),
       ...(seam.browser ? { browser: seam.browser } : {}),
@@ -581,6 +621,7 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
     })
     return { result, codeAuditHypothesesCount: codeAuditHypotheses.length }
   } finally {
+    if (ownsCatalog) unregisterRunWireCatalog(runRef.id)
     await transcript?.close()
   }
 }
