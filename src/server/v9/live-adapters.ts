@@ -673,7 +673,7 @@ export function assertV9ModelConfigured(storage: Pick<Store, 'event'>, run: Pick
 }
 
 /** Build the complete live Option 7 v9 execution seam for an authorized `Execution` run (throws `V9_MODEL_REQUIRED` without a model). */
-export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7ExecutionSeam & { readonly onMatrixConfirmed?: Option7EngineDeps['onMatrixConfirmed']; readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly sdlOperations?: readonly GraphqlSdlOperation[] } {
+export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7ExecutionSeam {
   const startedAt = Date.now(), maxDurationMs = effectiveDurationMs(run, host.maxDurationMs), deadlineMs = computeV9DeadlineMs(startedAt, maxDurationMs)
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt, terminationReason: 'completed' }
   assertV9ModelConfigured(host.storage, run, host.profiles)
@@ -782,7 +782,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     ...buildV9LiveRepoBashAndBrowserSeam({ backend: host.backend, repoDir: v9RepoDir, runId: run.id, signal: host.signal, scope: liveRunScope(run.id, host.signal), allowedOrigins: approvedOrigins, ...(host.browserDiscovery !== undefined ? { browserDiscovery: host.browserDiscovery } : {}),
       hostBreaker: { breaker, hooks: hostBreakerHooks(egress) }, onError: message => { try { host.storage.event(run.id, 'v9.repo_bash.error', message, { assignmentId: assignment.id }) } catch { /* ignore if closed */ } } }),
     deadlineMs, ...(edgeProtectedOrigins.length > 0 ? { edgeProtectedOrigins } : {}),
-    shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact, getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
+    shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact, onEvent: (kind, message, detail) => { try { host.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail }) } catch { /* ignore if closed */ } }, getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
     transcript: { directory: host.storage.directory, sessionId: assignment.sessionId, secrets },
     onTurn: record => { try { host.storage.updateWorker(assignment.id, { turnsUsed: record.turnsExecuted }) } catch { /* ignore if closed */ } },
     onComplete: result => finalizeRun(result), onError: err => finalizeRun(null, err instanceof Error ? err.message : String(err)),

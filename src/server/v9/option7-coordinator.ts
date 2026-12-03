@@ -113,7 +113,7 @@ export interface Option7EngineDeps {
   readonly draftCompiler?: (input: CausalChainCompileInput, options?: CausalAutoCompilerOptions) => CompiledReplayDraft
   readonly raceBurstCount?: number; readonly raceTimeoutMs?: number; readonly raceTransport?: Option7RaceTransport | null
   readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
-  readonly onFact?: (fact: Option7FactRecord) => void; readonly onTurn?: (record: Option7TurnRecord) => void
+  readonly onFact?: (fact: Option7FactRecord) => void; readonly onTurn?: (record: Option7TurnRecord) => void; readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
   readonly deadlineMs?: number; readonly runStartedAtMs?: number; readonly budgetUsd?: number; readonly spentUsd?: () => number; readonly maxTotalTurns?: number
   readonly edgeProtectedOrigins?: readonly string[]; readonly oracleHandlers?: Option7OracleHandlers | null
   readonly dataAccessObligations?: readonly DataAccessObligation[]; readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly leadMarketEnabled?: boolean; readonly hasReasoningPool?: boolean; readonly requestBudget?: number
@@ -741,7 +741,9 @@ class Option7Engine implements Option7ToolContext {
       allowedOrigins: this.allowedOrigins, routes: this.liveRoutes, principals: this.deps.principals, transport: this.deps.transport, wireCatalog: this.deps.wireCatalog, personaLedger: this.deps.personaLedger,
       ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.policyLeads ? { policyLeads: this.deps.policyLeads } : {}),
       ...(this.deps.sdlOperations ? { sdlOperations: this.deps.sdlOperations } : {}), ...(this.deps.runtimeServerActions ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
+      ...(this.authXRayState.report ? { precomputedAuthXRay: this.authXRayState.report } : this.deps.precomputedAuthXRay ? { precomputedAuthXRay: this.deps.precomputedAuthXRay } : {}),
       ...(this.deps.repoDir ? { repoDir: this.deps.repoDir } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), now: this.now,
+      ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}),
       onConfirmed: outcome => { const persisted = this.deps.onMatrixConfirmed?.(outcome); const fid = persisted?.findingId ?? `mxs_${this.confirmed.length + 1}`; if (!this.confirmed.some(f => f.findingId === fid)) { const inv: SecurityInvariantKind = outcome.oracleId === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary'; this.confirmed.push({ findingId: fid, assetId: 'asset_matrix_sweep', invariantKind: inv, principalId: 'host_verified', draftId: `matrix_${outcome.oracleId}`, summary: outcome.title, terminal: { origin: outcome.origin, method: outcome.method, path: outcome.path, impactTier: 'matrix_kernel_confirmed' }, verifierReason: outcome.reason }); this.bus.publish({ kind: 'invariant_falsified', assetId: 'asset_matrix_sweep', invariantKind: inv, principalId: 'host_verified', findingId: fid, draftId: `matrix_${outcome.oracleId}`, summary: outcome.reason }) } return persisted },
     })
     this.matrixSweepResult = out.result; this.notes.push(out.telemetry.note); this.emitFact(out.telemetry.fact); return out.remainingLeads
