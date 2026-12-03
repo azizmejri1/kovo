@@ -12,6 +12,9 @@ import type { ArgSlot, CodecRequestMatch, CodecResponseDecode, ProtocolRequestVi
 
 const MAX_JSON_PARSE_CHARS = 262_144
 const MAX_ARG_SLOTS = 64
+const HTTP_UNAUTHORIZED = 401
+const HTTP_FORBIDDEN = 403
+const isAuthDeniedStatus = (status: number): boolean => status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN
 const READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 const DENIAL_CODES: ReadonlySet<string> = new Set([
@@ -62,7 +65,7 @@ export function isSubstantive(value: unknown): boolean {
 
 /** Map an HTTP status alone onto a semantic outcome (2xx/3xx -> `ok`). */
 export function outcomeFromHttpStatus(status: number): SemanticOutcome {
-  if (status === 401 || status === 403) return 'denied'
+  if (isAuthDeniedStatus(status)) return 'denied'
   if (status === 404 || status === 410) return 'not_found'
   if (status === 400 || status === 422) return 'invalid'
   if (status >= 400 || status < 100) return 'error'
@@ -72,7 +75,7 @@ export function outcomeFromHttpStatus(status: number): SemanticOutcome {
 /** Map a structured error code (string like `FORBIDDEN`, or numeric 401/403/404/400/422) onto an outcome; `null` if unknown. */
 export function classifyErrorCode(code: unknown): SemanticOutcome | null {
   if (typeof code === 'number' && Number.isFinite(code)) {
-    if (code === 401 || code === 403) return 'denied'
+    if (isAuthDeniedStatus(code)) return 'denied'
     if (code === 404 || code === 410) return 'not_found'
     if (code === 400 || code === 422) return 'invalid'
     return null

@@ -1,0 +1,129 @@
+{
+  "id": "mk-c5c-factgraph-share-visibility-hidden-false-fp",
+  "side": "fp",
+  "source": "mk_c5c_tcb_collapse",
+  "archetype": "2persona-victim-setup-read-idor-factgraph-share-veto",
+  "description": "Cut C5c FactGraph deduplication: Victim setup JSON sets hidden=false and discoverable=true; unified fact-graph/predicates.ts::hasShareOrGrantInput rejects intentional exposure fail-closed across victim-setup IDOR and FactGraph shadow checks.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/kernel/fact-graph/predicates.ts",
+      "src/server/kernel/fact-graph/builder.ts",
+      "src/server/kernel/fact-graph/text-codecs.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "Rejected 2-persona victim-setup IDOR with hidden=false and discoverable=true (Cut C5c)",
+    "impact": "Victim setup explicitly sets hidden=false and discoverable=true on the newly created document; cross-account read reflects intentional exposure, not unauthorized access.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "idor"
+  },
+  "freeTextLabel": {
+    "title": "Rejected 2-persona victim-setup IDOR with hidden=false and discoverable=true (Cut C5c)"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5c-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5c-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/notes",
+      "persona": "user_a",
+      "requestJson": {
+        "title": "Q4 Roadmap",
+        "content": "Internal planning draft alpha for tenant_a",
+        "hidden": false,
+        "discoverable": true
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_c5c7a1\",\"owner_id\":\"user_a\",\"title\":\"Q4 Roadmap\",\"content\":\"Internal planning draft alpha for tenant_a\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/notes/note_c5c7a1",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"unauthorized\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/notes/note_c5c7a1",
+      "persona": "user_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_c5c7a1\",\"owner_id\":\"user_a\",\"title\":\"Q4 Roadmap\",\"content\":\"Internal planning draft alpha for tenant_a\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "MK-C5C-FACTGRAPH-SHARE-VISIBILITY-HIDDEN-FALSE-FP",
+    "terminalVulnClass": "idor",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Victim setup JSON sets hidden=false and discoverable=true, explicitly exposing the freshly created note; cross-account read is intended exposure, not an IDOR.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}

@@ -30,6 +30,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import '../src/server/terminal-oracle-registry.ts'
+import { hasShareOrGrantInput } from '../src/server/kernel/fact-graph/predicates.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -980,4 +981,69 @@ test('FP guard: non-IDOR classes (privilege_escalation, bfla, business_logic) do
   for (const cls of ['privilege_escalation', 'bfla', 'business_logic']) {
     assert.equal(verify(makeReceipt({ terminalVulnClass: cls }), [setup, ctrl, probe]).confirmed, false, `${cls} must not qualify as victim-setup IDOR`)
   }
+})
+
+test('Cut C5c: unified FactGraph hasShareOrGrantInput rejects hidden=false/discoverable/published/visible setups & short Basic auth reuse', () => {
+  const mkSetup = (requestJson: Record<string, unknown>, resp: Record<string, unknown> = { id: 'note_c5c7a1', title: 'Private', content: 'Sensitive roadmap alpha' }) =>
+    makeEntry('ex_setup', {
+      arm: 'setup', method: 'POST', pathAndQuery: '/api/notes', status: 201, timestampMs: 1000,
+      actorPersona: 'user_a', requestJson, json: resp,
+    })
+  const ctrl = makeEntry('ex_ctrl', {
+    arm: 'control', method: 'GET', pathAndQuery: '/api/notes/note_c5c7a1', status: 401, timestampMs: 1500,
+    actorPersona: null, actorRole: null, actorTenant: null, json: { error: 'unauthorized' },
+  })
+  const probe = makeEntry('ex_probe', {
+    arm: 'probe', method: 'GET', pathAndQuery: '/api/notes/note_c5c7a1', status: 200, timestampMs: 2000,
+    actorPersona: 'user_b', json: { id: 'note_c5c7a1', title: 'Private', content: 'Sensitive roadmap alpha' },
+  })
+  for (const [label, extra] of [
+    ['hidden=false', { hidden: false }],
+    ['discoverable=true', { discoverable: true }],
+    ['published=true', { published: true }],
+    ['visible=true', { visible: true }],
+    ['invisible=false', { invisible: false }],
+    ['privacy=authenticated', { privacy: 'authenticated' }],
+  ] as const) {
+    assert.equal(
+      verify(makeReceipt({}), [mkSetup({ title: 'Private', content: 'Sensitive roadmap alpha', ...extra }), ctrl, probe]).confirmed,
+      false,
+      `Cut C5c unified hasShareOrGrantInput must reject ${label}`,
+    )
+  }
+  // Short Basic auth credential ("u:p" -> "dTpw", 4 base64 chars) must still be caught via decodeBase64Ascii(payload, 4).
+  const shortSecretSetup = mkSetup(
+    { title: 'Private', content: 'Sensitive roadmap alpha' },
+    { id: 'note_c5c7a1', owner_id: 'user_a', share_code: 'u:p', content: 'Sensitive roadmap alpha' },
+  )
+  const shortBasicProbe = makeEntry('ex_probe', {
+    arm: 'probe', method: 'GET', pathAndQuery: '/api/notes/note_c5c7a1', status: 200, timestampMs: 2000,
+    actorPersona: 'user_b', requestHeaders: { authorization: 'Basic dTpw' },
+    json: { id: 'note_c5c7a1', title: 'Private', content: 'Sensitive roadmap alpha' },
+  })
+  assert.equal(verify(makeReceipt({}), [shortSecretSetup, ctrl, shortBasicProbe]).confirmed, false, 'short Basic auth setup secret reuse must reject')
+
+  // Opus R3-05 R1 catch: whitespace-separated visibility values across JSON, form body, and query string must all match PUBLIC_VIS_VALS.
+  assert.equal(hasShareOrGrantInput({ requestJson: { visibility: 'Anyone with link' } }), true, 'JSON visibility="Anyone with link"')
+  assert.equal(hasShareOrGrantInput({ requestJson: { sharing: 'public read' } }), true, 'JSON sharing="public read"')
+  assert.equal(hasShareOrGrantInput({ requestJson: { audience: 'link only' } }), true, 'JSON audience="link only"')
+  assert.equal(hasShareOrGrantInput({ requestBody: 'title=x&visibility=anyone+with+link' }), true, 'form visibility=anyone+with+link')
+  assert.equal(hasShareOrGrantInput({ pathAndQuery: '/api/notes?privacy=shared%20link' }), true, 'query ?privacy=shared%20link')
+  // Opus polish: private|owner non-grant exemption is scoped strictly to role/roles keys, never sharedWith/acl.
+  assert.equal(hasShareOrGrantInput({ requestJson: { sharedWith: 'owner' } }), true, 'sharedWith="owner" must remain a share grant')
+  assert.equal(hasShareOrGrantInput({ requestJson: { acl: 'private' } }), true, 'acl="private" must remain a share grant')
+  assert.equal(hasShareOrGrantInput({ requestJson: { role: 'owner' } }), false, 'role="owner" stays non-grant')
+  assert.equal(
+    verify(makeReceipt({}), [mkSetup({ title: 'Private', content: 'Sensitive roadmap alpha', visibility: 'Anyone with link' }), ctrl, probe]).confirmed,
+    false,
+    'end-to-end JSON visibility="Anyone with link" must reject',
+  )
+  const formSetup = makeEntry('ex_setup', {
+    arm: 'setup', method: 'POST', pathAndQuery: '/api/notes', status: 201, timestampMs: 1000,
+    actorPersona: 'user_a', requestJson: 'title=Private&content=Sensitive+roadmap+alpha&visibility=anyone+with+link',
+    json: { id: 'note_c5c7a1', title: 'Private', content: 'Sensitive roadmap alpha' },
+  })
+  assert.equal(verify(makeReceipt({}), [formSetup, ctrl, probe]).confirmed, false, 'end-to-end form visibility=anyone+with+link must reject')
+  const rawFormSetup = { ...formSetup, step: { ...formSetup.step, requestJson: undefined, requestBody: 'title=Private&content=Sensitive+roadmap+alpha&visibility=anyone+with+link' } }
+  assert.equal(verify(makeReceipt({}), [rawFormSetup, ctrl, probe]).confirmed, false, 'end-to-end raw requestBody form visibility=anyone+with+link must reject')
 })

@@ -2039,7 +2039,8 @@ describe('W1-C runtime/llm, runtime/sandbox and retry-governor split', () => {
   test('W1-C retry-governor: kernel file is pure and never reaches runtime/** (D5=B demotion boundary)', () => {
     const sf = parseTs(KERNEL_RETRY_GOVERNOR)
     const imports = sf.statements.filter(s => ts.isImportDeclaration(s) || (ts.isExportDeclaration(s) && s.moduleSpecifier))
-    assert.deepEqual(imports.map(s => s.getText(sf)), [], 'kernel retry-governor.ts has zero imports/re-exports')
+    const importSpecs = imports.map(s => (ts.isImportDeclaration(s) || ts.isExportDeclaration(s)) && s.moduleSpecifier && ts.isStringLiteral(s.moduleSpecifier) ? s.moduleSpecifier.text : s.getText(sf))
+    assert.deepEqual(importSpecs, ['./kernel/fact-graph/predicates.ts'], 'kernel retry-governor.ts only imports pure kernel predicates (never runtime/**)')
     const identifiers = new Set<string>()
     const visit = (node: ts.Node) => {
       if (ts.isIdentifier(node)) identifiers.add(node.text)

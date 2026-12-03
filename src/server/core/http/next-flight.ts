@@ -62,6 +62,9 @@ const IGNORED_DIFF_HEADERS: ReadonlySet<string> = new Set([
 const REDIRECT_PAYLOAD_KEYS: readonly string[] = Object.freeze([
   'redirect', 'redirectTo', 'redirect_to', 'redirectUrl', 'redirect_url', 'location',
 ])
+const HTTP_UNAUTHORIZED = 401
+const HTTP_FORBIDDEN = 403
+const isHttpAuthDeniedStatus = (status: number | null): boolean => status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN
 const FLIGHT_AUTH_FALLBACK_DIGEST_RE = /^NEXT_HTTP_ERROR_FALLBACK;(?:401|403)(?:;|$)/
 const FLIGHT_NOT_FOUND_DIGEST_RE = /^(?:NEXT_NOT_FOUND|NEXT_HTTP_ERROR_FALLBACK;404)(?:;|$)/
 const AUTH_LOGIN_SEG_RE =
@@ -267,7 +270,7 @@ function classifyFlightObjectRow(
     obj.unauthorized === true || obj.unauthenticated === true || obj.forbidden === true
   const rawStatus = obj.status ?? obj.statusCode ?? obj.httpStatus
   const httpErrStatus = parseHttpErrorStatusValue(rawStatus)
-  const isHttpAuthStatus = httpErrStatus === 401 || httpErrStatus === 403
+  const isHttpAuthStatus = isHttpAuthDeniedStatus(httpErrStatus)
   const statusStr = typeof rawStatus === 'string' ? rawStatus.trim() : ''
   const isAuthStatusText = statusStr.length > 0 && isExplicitAuthDenialText(statusStr)
   const isGenericStatusErr =
@@ -306,8 +309,7 @@ function classifyFlightObjectRow(
       const errObj = errVal as Record<string, unknown>
       const errSt = parseHttpErrorStatusValue(errObj.status ?? errObj.statusCode)
       if (
-        errSt === 401
-        || errSt === 403
+        isHttpAuthDeniedStatus(errSt)
         || (typeof errObj.code === 'string' && EXPLICIT_AUTH_DENIAL_CODE_RE.test(errObj.code.trim()))
         || isExplicitAuthDenialText(errObj.message)
         || isExplicitAuthDenialText(errObj.error)
@@ -324,7 +326,7 @@ function classifyFlightObjectRow(
       if (item && typeof item === 'object' && !Array.isArray(item)) {
         const eo = item as Record<string, unknown>
         const eoSt = parseHttpErrorStatusValue(eo.status ?? eo.statusCode)
-        return eoSt === 401 || eoSt === 403 || isExplicitAuthDenialText(eo.message)
+        return isHttpAuthDeniedStatus(eoSt) || isExplicitAuthDenialText(eo.message)
           || (typeof eo.code === 'string' && EXPLICIT_AUTH_DENIAL_CODE_RE.test(eo.code.trim()))
       }
       return false
