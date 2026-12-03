@@ -1405,4 +1405,24 @@ test('V10 kernel upgrade #1: cross-tenant org_b_owner attacker provenance on BOL
     assert.equal(res.confirmed, false, `${globalLbl} must fail closed`)
     assert.equal(res.failedStage, 'attacker_provenance')
   }
+
+  // FP 6 (Opus R2 N1): wildcard (*) or unscoped elevated memberships in persona/exchange role labels MUST fail closed.
+  for (const wildLbl of [
+    'owner@*', 'owner:*', 'owner (org-b); admin', 'owner (org-b) admin', 'org_b_owner (admin)', 'owner [memberships=owner:org-b,admin]',
+  ]) {
+    const res = mkBolaScenario({
+      cls: 'bola', method: 'GET', actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
+      extraLabels: { org_b_owner: wildLbl },
+      targetPath: '/api/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a', billingEmail: 'fin@org-a.example' },
+    })
+    assert.equal(res.confirmed, false, `${wildLbl} must fail closed`)
+    assert.equal(res.failedStage, 'attacker_provenance')
+  }
+  // Plain single-clause "owner" with explicit host actorTenant="org-b" still confirms.
+  const plainOwnerScoped = mkBolaScenario({
+    cls: 'bola', method: 'GET', actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
+    extraLabels: { org_b_owner: 'owner' },
+    targetPath: '/api/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a', billingEmail: 'fin@org-a.example' },
+  })
+  assert.equal(plainOwnerScoped.confirmed, true, `plain owner scoped by host actorTenant should confirm: ${plainOwnerScoped.reason}`)
 })

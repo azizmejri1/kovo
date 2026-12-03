@@ -1,0 +1,120 @@
+{
+  "id": "v10-kern-baseline-id-derived-field-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "v10-kern-baseline-id-derived-field-attribution",
+  "description": "Opus R3-05 R2 N4 FP bypass pin: victim baseline object and probe response omit victim tenant markers and only echo ID-derived / probe-segment-derived fields (permalink:'/p/proj_idder_9f2a1c8e', slug:'proj_idder_9f2a1c8e-roadmap'). verifyBaselineAttribution skips candidate values containing victimId or any >=4-char probe URL path segment and fails closed with baseline_victim_marker_absent.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "ID-derived permalink/slug fields cannot attribute a baseline object to victim tenant",
+    "impact": "Template-echo fields derived from the probed object ID or probe URL path segments must not satisfy private victim-marker attribution.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "ID-derived permalink/slug fields cannot attribute a baseline object to victim tenant"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-n4-owner-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-n4-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "victim_list",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/projects",
+      "persona": "org_a_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projects\":[{\"id\":\"proj_idder_9f2a1c8e\",\"permalink\":\"/p/proj_idder_9f2a1c8e\",\"slug\":\"proj_idder_9f2a1c8e-roadmap\",\"canonical\":\"/projects/view\"}]}"
+    },
+    {
+      "id": "attacker_list",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projects\":[{\"id\":\"proj_b_other_8822\",\"permalink\":\"/p/proj_b_other_8822\"}]}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_idder_9f2a1c8e",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"proj_idder_9f2a1c8e\",\"permalink\":\"/p/proj_idder_9f2a1c8e\",\"slug\":\"proj_idder_9f2a1c8e-roadmap\",\"canonical\":\"/projects/view\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_idder_9f2a1c8e",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: ((.steps.prb.json.organization_id // \"\") == \"org-a\"), observed: .steps.prb.json, expected: \"non-reflected, non-ID-derived victim marker\" }"
+  }
+}

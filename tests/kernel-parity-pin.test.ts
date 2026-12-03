@@ -372,6 +372,22 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
     mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_lowent_9f2a1c8e', anchor: 'victim_list',
     attackerBaseline: 'attacker_list', anon: ['anon'], seq: { victim_list: 1, attacker_list: 2, prb: 3, anon: 4 },
   },
+  'v10-kern-baseline-jsonapi-filter-fp': {
+    mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_jsonapi_9f2a1c8e', anchor: 'victim_list',
+    attackerBaseline: 'attacker_list', anon: ['anon'], seq: { victim_list: 1, attacker_list: 2, prb: 3, anon: 4 },
+  },
+  'v10-kern-baseline-scope-mine-fp': {
+    mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_scope_9f2a1c8e', anchor: 'victim_list',
+    attackerBaseline: 'attacker_list', anon: ['anon'], seq: { victim_list: 1, attacker_list: 2, prb: 3, anon: 4 },
+  },
+  'v10-kern-baseline-precedes-anchor-fp': {
+    mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_preseq_9f2a1c8e', anchor: 'victim_list',
+    attackerBaseline: 'attacker_list', anon: ['anon'], seq: { attacker_list: 1, create_proj: 2, victim_list: 3, prb: 4, anon: 5 },
+  },
+  'v10-kern-baseline-id-derived-field-fp': {
+    mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_idder_9f2a1c8e', anchor: 'victim_list',
+    attackerBaseline: 'attacker_list', anon: ['anon'], seq: { victim_list: 1, attacker_list: 2, prb: 3, anon: 4 },
+  },
 }
 
 const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
@@ -614,7 +630,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     r3-19c-claude-bypass-review-fp r3-19c-opaque-typed-agent-script-fp r3-h4-admin-cap-shortcut-fp tenant-slug-alias-admin-terminal-fp
     tenant-slug-alias-two-distinct-tenants-fp w4p3-tenant-authority-neon-fp
     v10-graphql-envelope-denied-probe-fp v10-kern-same-tenant-owner-bola-fp
-    v10-kern-owner-abac-class-fp v10-kern-owner-temporal-family-bola-fp v10-kern-owner-observed-superadmin-fp`,
+    v10-kern-owner-abac-class-fp v10-kern-owner-temporal-family-bola-fp v10-kern-owner-observed-superadmin-fp
+    v10-kern-owner-wildcard-membership-fp`,
   'attacker_provenance/actor_continuity': `
     kpv2-actor-swap-value-binding-fp`,
   'attacker_provenance/privileged_victim_tenant_actor': `
@@ -700,9 +717,10 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'tenancy_canary/baseline_object_in_attacker_collection': `
     v10-kern-public-baseline-not-bola-fp`,
   'tenancy_canary/missing_attacker_baseline_control': `
-    v10-kern-baseline-narrowed-collection-fp`,
+    v10-kern-baseline-narrowed-collection-fp v10-kern-baseline-jsonapi-filter-fp
+    v10-kern-baseline-scope-mine-fp v10-kern-baseline-precedes-anchor-fp`,
   'tenancy_canary/baseline_victim_marker_absent': `
-    v10-kern-baseline-low-entropy-field-attribution-fp`,
+    v10-kern-baseline-low-entropy-field-attribution-fp v10-kern-baseline-id-derived-field-fp`,
   'tenancy_canary/canary_entropy_insufficient': `
     v10-tenancy-canary-unminted-fp`,
   'tenancy_canary/canary_reflected_from_request': `

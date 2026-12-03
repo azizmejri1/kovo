@@ -1213,4 +1213,53 @@ test('v10 kernel upgrade #3: tenancy_canary host-attested pre-existing victim_ba
     responseJson: { id: BASELINE_ID, nested: { organization_id: 'org-b' }, organization_id: 'org-a' },
   })
   assert.equal(evaluateTenancyCanary(base({ probeExchange: probeNestedAtt })).rejectedBy, 'baseline_object_belongs_to_attacker')
+
+  // FP 11 (Opus R2 N2): JSON:API filter params OR matching ?scope=mine on both anchor & baseline MUST fail closed.
+  const jsonApiAttList = tex({ exchangeId: 'att_jsonapi', seq: 2, method: 'GET', path: '/api/projects?page[size]=1&filter[name]=zzz', ...ownerB, responseJson: { projects: [] } })
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: jsonApiAttList, transcript: [jsonApiAttList] })).rejectedBy,
+    'missing_attacker_baseline_control')
+  const victimScopeMine = tex({
+    exchangeId: 'victim_list', seq: 1, method: 'GET', path: '/api/projects?scope=mine', ...ownerA,
+    responseJson: { projects: [{ id: BASELINE_ID, organization_id: 'org-a', name: 'Acme Q4 M&A' }] },
+  })
+  const attScopeMine = tex({ exchangeId: 'att_scope', seq: 2, method: 'GET', path: '/api/projects?scope=mine', ...ownerB, responseJson: { projects: [] } })
+  assert.equal(evaluateTenancyCanary(base({
+    victimSetupExchange: victimScopeMine, attackerBaselineExchange: attScopeMine, transcript: [attScopeMine],
+  })).rejectedBy, 'missing_attacker_baseline_control')
+
+  // FP 12 (Opus R2 N3): baseline preceding anchor OR intervening mutation after baseline MUST fail closed.
+  const earlyAttList = tex({ exchangeId: 'att_early', seq: 1, method: 'GET', path: '/api/projects', ...ownerB, responseJson: { projects: [] } })
+  const createMid = tex({
+    exchangeId: 'create_mid', seq: 2, method: 'POST', path: '/api/projects', ...ownerA,
+    requestBody: { name: 'Shared Hub' }, responseJson: { id: BASELINE_ID, organization_id: 'org-a' },
+  })
+  const lateVictimList = tex({
+    exchangeId: 'victim_list', seq: 3, method: 'GET', path: '/api/projects', ...ownerA,
+    responseJson: { projects: [{ id: BASELINE_ID, organization_id: 'org-a', name: 'Shared Hub' }] },
+  })
+  const lateProbe = tex({ exchangeId: 'prb_read', seq: 4, method: 'GET', path: `/api/projects/${BASELINE_ID}`, ...ownerB, responseJson: { id: BASELINE_ID, organization_id: 'org-a' } })
+  const lateAnon = tex({ exchangeId: 'anon_401', seq: 5, method: 'GET', path: `/api/projects/${BASELINE_ID}`, status: 401, responseJson: { error: 'denied' } })
+  assert.equal(evaluateTenancyCanary(base({
+    victimSetupExchange: lateVictimList, attackerBaselineExchange: earlyAttList, probeExchange: lateProbe, anonExchanges: [lateAnon],
+    transcript: [earlyAttList, createMid, lateVictimList],
+  })).rejectedBy, 'missing_attacker_baseline_control')
+  const postBaseMut = tex({
+    exchangeId: 'post_base_mut', seq: 3, method: 'PATCH', path: `/api/projects/${BASELINE_ID}`, ...ownerA,
+    requestBody: { title: 'Updated' }, responseJson: { id: BASELINE_ID, organization_id: 'org-a' },
+  })
+  assert.equal(evaluateTenancyCanary(base({
+    probeExchange: lateProbe, anonExchanges: [lateAnon], transcript: [attackerListClean, postBaseMut],
+  })).rejectedBy, 'intervening_victim_mutation')
+
+  // FP 13 (Opus R2 N4): ID-derived / probe-segment-derived fields cannot satisfy private victim-marker attribution.
+  const victimIdDerived = tex({
+    exchangeId: 'victim_list', seq: 1, method: 'GET', path: '/api/projects', ...ownerA,
+    responseJson: { projects: [{ id: BASELINE_ID, permalink: `/p/${BASELINE_ID}`, slug: `${BASELINE_ID}-roadmap`, canonical: '/projects/view' }] },
+  })
+  const probeIdDerived = tex({
+    exchangeId: 'prb_read', seq: 3, method: 'GET', path: `/api/projects/${BASELINE_ID}`, ...ownerB,
+    responseJson: { id: BASELINE_ID, permalink: `/p/${BASELINE_ID}`, slug: `${BASELINE_ID}-roadmap`, canonical: '/projects/view' },
+  })
+  assert.equal(evaluateTenancyCanary(base({ victimSetupExchange: victimIdDerived, probeExchange: probeIdDerived })).rejectedBy,
+    'baseline_victim_marker_absent')
 })

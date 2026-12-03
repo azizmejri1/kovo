@@ -1,0 +1,137 @@
+{
+  "id": "v10-kern-baseline-precedes-anchor-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "v10-kern-baseline-precedes-victim-anchor",
+  "description": "Opus R3-05 R2 N3 FP bypass pin: org_b_owner's collection GET baseline (seq 1) ran BEFORE the object was created (seq 2) and observed in victim anchor (seq 3), so its absence from seq 1 proves nothing about visibility at probe time (seq 4). Strict anchor.seq < baseline.seq < probe.seq fails closed with missing_attacker_baseline_control.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Pre-anchor attacker collection GET baseline cannot prove non-publicness of a later-created object",
+    "impact": "An attacker collection baseline recorded before victim anchor observation (baseline.seq < anchor.seq) must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Pre-anchor attacker collection GET baseline cannot prove non-publicness of a later-created object"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-n3-owner-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-n3-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "attacker_list",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projects\":[]}"
+    },
+    {
+      "id": "create_proj",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/projects",
+      "persona": "org_a_owner",
+      "requestJson": {
+        "name": "Shared Hub"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"proj_preseq_9f2a1c8e\",\"organization_id\":\"org-a\",\"name\":\"Shared Hub\"}"
+    },
+    {
+      "id": "victim_list",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/projects",
+      "persona": "org_a_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projects\":[{\"id\":\"proj_preseq_9f2a1c8e\",\"organization_id\":\"org-a\",\"name\":\"Shared Hub\"}]}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_preseq_9f2a1c8e",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"proj_preseq_9f2a1c8e\",\"organization_id\":\"org-a\",\"name\":\"Shared Hub\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_preseq_9f2a1c8e",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: false, observed: \"baseline preceded anchor\", expected: \"anchor.seq < baseline.seq < probe.seq\" }"
+  }
+}

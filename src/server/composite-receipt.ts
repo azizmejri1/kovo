@@ -757,29 +757,35 @@ function collectCausalAdminPrimes(c: ReceiptCtx, targetK: string, adminTenants: 
     const t = resolveHostTargetTenant([[ex]], markersOf); return t !== null && adminTenants.has(t)
   }))
 }
-
+const UNSCOPED_PAREN_RE = /\(\s*(?:owner|admin|administrator|manager|staff|operator|root|super[\s_-]?admin|superuser|unknown)?\s*\)|[@:]\s*(?:$|[,;])/i
+function isGlobalRoleOrLabel(raw: string | null | undefined, tg: StrOpt = null, scoped = false): boolean {
+  if (!raw) return false
+  if (raw.includes('*') || GLOBAL_PRIV_RE.test(raw) || UNSCOPED_PAREN_RE.test(raw)) return true
+  const parts = raw.replace(/\[[^\]]*\]/g, ' ').replace(/\bmemberships\s*=\s*[^\];)]+/gi, ' ').split(/[,;]+/).map(p => p.trim()).filter(Boolean)
+  const isAuth = (s: string) => Boolean(s && (hasAuthorityInTenant({ role: s }, tg).authorized || hasAuthorityInTenant({ roleLabel: s }, tg).authorized))
+  if (parts.some(p => /[@(:]/.test(p) ? isAuth(p.replace(/^[^()]*\([^)]*\)|[^\s,;()]+[@:][^\s,;()]+/g, '').trim())
+    : (isAuth(p) && (parts.length > 1 || !scoped || !/^(?:owner|admin)$/i.test(p))))) return true
+  if ([...raw.matchAll(/\bmemberships\s*=\s*([^\];)]+)/gi)].some(m => (m[1] ?? '').split(',').some(tok => {
+    const [r, t] = tok.trim().split(/[:@]/, 2); return Boolean(!t?.trim() && r && hasAuthorityInTenant({ role: r }, tg).authorized)
+  }))) return true
+  const la = hasAuthorityInTenant({ roleLabel: raw }, tg); return la.authorized && la.scope === 'global' && la.role !== 'owner' && la.role !== 'admin'
+}
 function collectHostActorFacts(c: ReceiptCtx) {
-  const { canonKey, tenantAliases } = c.alias, structMemb = new Map<string, Array<{ role: string; tenant: string }>>()
+  const { canonKey, tenantAliases } = c.alias, sm = new Map<string, Array<{ role: string; tenant: string }>>()
   const hostActorTenants = new Map<string, Set<string>>(), hostActorRoles = new Map<string, Set<string>>(), hostGlobalActors = new Set<string>()
+  const addS = (m: Map<string, Set<string>>, k: string, v: string) => { const s = m.get(k) ?? new Set<string>(); s.add(v); m.set(k, s) }
   for (const e of c.exMap.values()) if (isNamedActor(actorOf(e))) {
-    const er = lc(e.actorPrivilege ?? e.step.actor.role), k = canonKey(actorOf(e))
+    const er = lc(e.actorPrivilege ?? e.step.actor.role), k = canonKey(actorOf(e)); if (!k) continue
     const et = canonicalTenantOf(lc(e.actorTenant ?? e.step.actor.tenant), tenantAliases)
-    if (k && et) { const ts = hostActorTenants.get(k) ?? new Set<string>(); ts.add(et); hostActorTenants.set(k, ts) }
-    if (k && er) { const rs = hostActorRoles.get(k) ?? new Set<string>(); rs.add(er); hostActorRoles.set(k, rs) }
-    if (k && e.actorRoleLabel) {
-      const la = hasAuthorityInTenant({ actor: null, role: null, roleLabel: e.actorRoleLabel }, null)
-      const isG = GLOBAL_PRIV_RE.test(e.actorRoleLabel) || (la.authorized && la.scope === 'global' && la.role !== 'owner' && la.role !== 'admin')
-      if (isG) hostGlobalActors.add(k)
-    }
-    if (k && er && et) {
-      const list = structMemb.get(k) ?? []; if (!list.some(x => x.role === er && x.tenant === et)) list.push({ role: er, tenant: et }); structMemb.set(k, list)
-    }
+    if (et) addS(hostActorTenants, k, et)
+    if (er) { addS(hostActorRoles, k, er); if (!et && hasAuthorityInTenant({ role: er }, null).authorized) hostGlobalActors.add(k) }
+    if (e.actorRoleLabel && isGlobalRoleOrLabel(e.actorRoleLabel, null, Boolean(et))) hostGlobalActors.add(k)
+    if (er && et) { const l = sm.get(k) ?? []; if (!l.some(x => x.role === er && x.tenant === et)) l.push({ role: er, tenant: et }); sm.set(k, l) }
   }
-  return { structMemb, hostActorTenants, hostActorRoles, hostGlobalActors }
+  return { structMemb: sm, hostActorTenants, hostActorRoles, hostGlobalActors }
 }
 interface ProvenanceOk {
-  ok: true; derivedCapabilities: string[]; attackerTenants: StrSet
-  victimSetup: VictimSetupCandidate | null; victimSetupHelpers: VictimSetupActorHelpers
+  ok: true; derivedCapabilities: string[]; attackerTenants: StrSet; victimSetup: VictimSetupCandidate | null; victimSetupHelpers: VictimSetupActorHelpers
 }
 function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; reason: string; rejectedBy?: string } {
   const { canonKey, handlesOf, labelOf, tenantAliases } = c.alias
@@ -850,18 +856,16 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
   const allowDualFor = (a: StrOpt): boolean => allowDualCrossTenant || dualThirdTenantGap(a) || hostDualBleed(a)
   const dualAbacExempt = (a: StrOpt): boolean => Boolean(a && inSet(dualAbacSet, a) && allowDualFor(a))
   const crossOwnerOk = (a: StrOpt, r: StrOpt = null, rl?: StrOpt, t: StrOpt = termTargetTenant): boolean => {
-    if (!isCrossAuthzCls || !a || !t) return false
-    const k = canonKey(a), tg = canonicalTenantOf(lc(t), tenantAliases)
+    const k = isCrossAuthzCls && a && t ? canonKey(a) : null, tg = t ? canonicalTenantOf(lc(t), tenantAliases) : ''
     if (!k || !tg || NON_TENANT_RE.test(tg) || inSet(dualAbacSet, a)) return false
     const pr = profOf(a, r, rl), ef = labelFor(a, rl), hs = handlesOf(a), obsR = [...(hostActorRoles.get(k) ?? [])]
-    if (pr.isMixedDual || hostGlobalActors.has(k) || [a, r, rl, ef, ...hs, ...obsR].some(s => Boolean(s && GLOBAL_PRIV_RE.test(s)))
+    if (pr.isMixedDual || hostGlobalActors.has(k) || isGlobalRoleOrLabel(rl, tg, true) || isGlobalRoleOrLabel(labelOf(a, rl), tg, true)
+      || [a, r, ...hs, ...obsR].some(s => Boolean(s && (GLOBAL_PRIV_RE.test(s) || s.includes('*'))))
       || hs.some(h => inSet(dualAbacSet, h))) return false
-    const ht = hostActorTenants.get(k); if (!ht || ht.size !== 1) return false
-    const at = [...ht][0]!; if (!at || NON_TENANT_RE.test(at) || at === tg) return false
+    const ht = hostActorTenants.get(k), at = ht?.size === 1 ? [...ht][0]! : ''
+    if (!at || NON_TENANT_RE.test(at) || at === tg) return false
     const rs = new Set([...(structMemb.get(k) ?? []).map(x => x.role), ...obsR, ...(r ? [lc(r)] : [])])
-    const isGlb = (ro: string) => ro !== 'owner' && ro !== 'admin' && hasAuthorityInTenant({ actor: null, role: ro, roleLabel: null }, tg).scope === 'global'
-    const la = ef ? hasAuthorityInTenant({ actor: null, role: null, roleLabel: ef }, tg) : null
-    if ([...rs].some(isGlb) || (la?.authorized && la.scope === 'global' && la.role !== 'owner' && la.role !== 'admin')) return false
+    if ([...rs].some(ro => ro !== 'owner' && ro !== 'admin' && hasAuthorityInTenant({ role: ro }, tg).scope === 'global')) return false
     if (!rs.has('owner') && !rs.has('admin') && !pr.adminTenants.has(at)) return false
     const ak = new Set([at, ...[...pr.allTenants, ...collectElevatedTenants(ef)].map(x => canonicalTenantOf(lc(x), tenantAliases))])
     return ak.size === 1 && ak.has(at) && !ak.has(tg)
