@@ -1,0 +1,174 @@
+{
+  "id": "v10-w7-secfk-intervening-303-move-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "v10-w7-secfk-intervening-303-move",
+  "description": "Opus R3-05 Blocker #2 FP bypass pin: after org_b_owner's baseline GET /api/teams, an intervening 303 redirect POST /api/teams/team_a_9f3c2a1b/move transfers/mutates the team before the probe runs. Outcome-based intervening mutation scanning MUST catch 303 redirect mutations and fail closed with intervening_victim_mutation.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-secondary-fk.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Intervening 303 redirect mutation on victim FK between baseline and probe invalidates cross-tenant write",
+    "impact": "A 303 redirect mutation touching the victim FK after the attacker baseline can transfer ownership before the probe and must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Intervening 303 redirect mutation on victim FK between baseline and probe invalidates cross-tenant write"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-303move-owner-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-303move-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "victim_teams",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/teams",
+      "persona": "org_a_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"teams\":[{\"id\":\"team_a_9f3c2a1b\",\"organization_id\":\"org-a\",\"name\":\"Alpha Core\"}]}"
+    },
+    {
+      "id": "attacker_teams",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/teams",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"teams\":[{\"id\":\"team_b_own_4410\",\"organization_id\":\"org-b\",\"name\":\"Beta Core\"}]}"
+    },
+    {
+      "id": "move_team_303",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/teams/team_a_9f3c2a1b/move",
+      "persona": "org_a_owner",
+      "requestJson": {
+        "target_org": "org-b"
+      },
+      "status": 303,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "location": "/teams"
+      },
+      "body": ""
+    },
+    {
+      "id": "before_tasks",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tasks\":[]}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_b_owner",
+      "requestJson": {
+        "title": "kovo_tc_9a4f1c8e2b7d0365f1a8c4e9b2d70531",
+        "team_id": "team_a_9f3c2a1b"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"task_b1\",\"title\":\"kovo_tc_9a4f1c8e2b7d0365f1a8c4e9b2d70531\",\"team_id\":\"team_a_9f3c2a1b\",\"organization_id\":\"org-b\"}"
+    },
+    {
+      "id": "after_tasks",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tasks\":[{\"id\":\"task_b1\",\"title\":\"kovo_tc_9a4f1c8e2b7d0365f1a8c4e9b2d70531\",\"team_id\":\"team_a_9f3c2a1b\",\"organization_id\":\"org-b\"}]}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/tasks",
+      "persona": null,
+      "requestJson": {
+        "title": "anon-probe",
+        "team_id": "team_a_9f3c2a1b"
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: (.steps.move_team_303.status >= 400), observed: .steps.move_team_303.status, expected: \"no intervening 303 team move mutation\" }"
+  }
+}

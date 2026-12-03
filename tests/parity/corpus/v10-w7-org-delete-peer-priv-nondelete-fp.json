@@ -1,0 +1,149 @@
+{
+  "id": "v10-w7-org-delete-peer-priv-nondelete-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "v10-w7-org-delete-peer-priv-nondelete",
+  "description": "V10-W7 org_delete peer-tenant privControl FP bypass pin: peer-tenant owner (org_b_owner) is supplied as privilegedControlExchange for a non-org_delete mutation (role_change on org-a). Peer-tenant privControl is strictly restricted to org_delete and MUST fail closed with invalid_privileged_control (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Peer-tenant privileged control cannot substitute for same-tenant control on non-org_delete mutations",
+    "impact": "Allowing a peer-tenant owner control on non-destructive mutations like role_change would weaken intra-tenant verification and must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Peer-tenant privileged control cannot substitute for same-tenant control on non-org_delete mutations"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-peer-owner-b"
+    },
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-peer-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "priv_ctrl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/members/mem_a1",
+      "persona": "org_b_owner",
+      "requestJson": {
+        "role": "member"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_a1\",\"role\":\"member\"}"
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/members/mem_a1",
+      "persona": "org_a_member",
+      "requestJson": {
+        "displayName": "Alice"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_a1\",\"role\":\"member\",\"displayName\":\"Alice\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/members/mem_a1",
+      "persona": "org_a_member",
+      "requestJson": {
+        "role": "owner"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_a1\",\"role\":\"owner\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/members/mem_a1",
+      "persona": null,
+      "requestJson": {
+        "role": "owner"
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/members/mem_a1",
+      "persona": "org_a_member",
+      "requestJson": {
+        "displayName": "Alice 2"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_a1\",\"role\":\"owner\",\"displayName\":\"Alice 2\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: false, observed: \"peer_tenant_priv_on_role_change\", expected: \"same-tenant owner control required for role_change\" }"
+  }
+}

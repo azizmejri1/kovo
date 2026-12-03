@@ -1,0 +1,143 @@
+{
+  "id": "v10-w7-org-delete-peer-priv-capability-unlock-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "v10-w7-org-delete-peer-priv-capability-unlock",
+  "description": "Opus R3-05 Blocker #3 FP bypass pin: peer-tenant owner (org_b_owner) supplies privilegedControlExchange under an org_delete premise, while the proof attempts a sibling capability-unlock (403 -> 200) instead of deletion (delEffect === false). Must fail closed with peer_privileged_control_requires_delete_effect.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Peer-tenant privileged control cannot confirm a capability-unlock proof",
+    "impact": "When a peer-tenant owner control is used under org_delete, capability-unlock proofs must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Peer-tenant privileged control cannot confirm a capability-unlock proof"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-pcap-owner-b"
+    },
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-pcap-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "priv_ctrl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/delete",
+      "persona": "org_b_owner",
+      "requestJson": {
+        "orgId": "org-b"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"deleted\":true}"
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/org-a/audit-logs",
+      "persona": "org_a_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"owner_required\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/delete",
+      "persona": null,
+      "requestJson": {
+        "orgId": "org-a"
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/delete",
+      "persona": "org_a_member",
+      "requestJson": {
+        "orgId": "org-a"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"deleted\":true}"
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/org-a/audit-logs",
+      "persona": "org_a_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"logs\":[{\"id\":\"log_1\",\"action\":\"org_delete\"}]}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: (.steps.after.status == 404), observed: .steps.after.status, expected: \"deletion effect required with peer-tenant control\" }"
+  }
+}

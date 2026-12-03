@@ -1,17 +1,22 @@
 /** V10-P2 Cross-Tenant Canary-Taint Oracle (`tenancy-canary`): pure fail-closed cross-tenant proof verifier. */
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import {
-  hasPublicAccessVeto, hasReflectionInRequest, hasSubstantiveJson, isAuthDenied, isHttp2xx, isHttpAuthDenied,
+  hasReflectionInRequest, hasSubstantiveJson, isAuthDenied, isHttp2xx, isHttpAuthDenied,
   isNotFoundOutcome, isSubstantiveSuccess,
 } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import {
+  ID_KEY_RE, TENANT_MARKER_RE, dataPayloadContainsCanary, emptyEvidence, evaluateSecondaryFkWrite, findObjectById,
+  hasEmptyQuery, hasEmptyReqBody, hasOwnId, hasPeriodicBody, hasPublicVeto, hasRangeHdr, isBetweenSeq,
+  isHighEntropyTenancyCanary, isValidBaselineObjectId, rawResponseContainsCanary, seqOrderValid, stripErrorSubtrees,
+  targetsExactObject,
+} from './tenancy-secondary-fk.ts'
+import {
   PUBLIC_TENANTS, boundedContains, buildOracleFactGraph, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
-  isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, safeSerialize, sameConcreteTarget,
+  isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, sameConcreteTarget,
 } from './tenancy-visibility.ts'
 
-const TENANCY_CANARY_PREFIX = 'kovo_tc_', LEGACY_CANARY_PREFIX = 'kovo_canary_'
-export type TenancyCanaryMode = 'read' | 'write' | 'delete'
+export type TenancyCanaryMode = 'read' | 'write' | 'delete' | 'secondary_fk_write'
 
 export interface HostCanaryMintRecord {
   readonly canary: string; readonly ownerPersona: string; readonly ownerTenant: string
@@ -33,6 +38,7 @@ export interface TenancyCanaryExchange {
 export interface TenancyCanaryInput {
   readonly mode: TenancyCanaryMode
   readonly victimCanary: string; readonly mutationCanary?: string
+  readonly secondaryFkField?: string
   readonly hostMintLedger: readonly HostCanaryMintRecord[]
   readonly victimSetupExchange?: TenancyCanaryExchange
   readonly attackerBaselineExchange?: TenancyCanaryExchange
@@ -55,11 +61,6 @@ export interface TenancyCanaryVerdict {
   readonly operationKey: string | null; readonly rejectedBy: string | null; readonly reason: string
   readonly evidence: TenancyCanaryEvidence
 }
-const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
-const VALID_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
-const BASELINE_ID_RE = /^[A-Za-z0-9_.:-]{8,128}$/
-const GENERIC_BASELINE_RE = /^(?:default|example|sample|public|shared|global|system|template|welcome|onboarding|demo|test|null|undefined|0+)$/i
-const TENANT_MARKER_RE = /^(?:org|org_?id|organization|organization_?id|tenant|tenant_?id|workspace|workspace_?id|account_?id|owner_?tenant)$/i
 const NON_PRIV_META_RE =
   /^(?:id|uuid|(?:resource|object|record|entity|item)_?id|ok|status|type|kind|version|(?:created|updated)_?at|ts|timestamp|etag|href|url|path|link)$/i
 const LOW_ENTROPY_VALS: ReadonlySet<string> = new Set((
@@ -68,41 +69,6 @@ const LOW_ENTROPY_VALS: ReadonlySet<string> = new Set((
   'en en-us en_us fr de es utc usd eur gbp member owner admin viewer user guest project workspace ' +
   'organization account item record public private internal external'
 ).split(' '))
-const HEX_ONLY_RE = /^[0-9a-fA-F]+$/
-const CANARY_PREFIXES: readonly string[] = Object.freeze([TENANCY_CANARY_PREFIX, LEGACY_CANARY_PREFIX])
-const hasPeriodicBody = (s: string): boolean => [1, 2, 3, 4].some(p => [...s].every((c, i) => i < p || c === s[i % p]))
-const hasOwnId = (rec: Record<string, unknown>, id: string): boolean =>
-  Object.entries(rec).some(([k, v]) => ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, ''))
-    && (typeof v === 'string' || typeof v === 'number') && String(v).trim() === id)
-
-function isHighEntropyTenancyCanary(token: unknown): token is string {
-  if (typeof token !== 'string' || !VALID_CANARY_RE.test(token)) return false
-  const pfx = CANARY_PREFIXES.find(p => token.startsWith(p)); if (!pfx) return false
-  const body = token.slice(pfx.length); if (body.length < (HEX_ONLY_RE.test(body) ? 32 : 22)) return false
-  const counts = new Map<string, number>(); for (const ch of body) counts.set(ch, (counts.get(ch) ?? 0) + 1)
-  if (counts.size < 8) return false
-  for (const c of counts.values()) if (c > Math.floor(body.length * 0.45)) return false
-  return !hasPeriodicBody(body)
-}
-function isValidBaselineObjectId(token: unknown): token is string {
-  if (typeof token !== 'string' || token.trim() !== token || !BASELINE_ID_RE.test(token)) return false
-  if (PUBLIC_TENANTS.has(token.toLowerCase()) || GENERIC_BASELINE_RE.test(token) || /^\d+$/.test(token)) return false
-  const u = new Set(token).size
-  return u >= 4 && !hasPeriodicBody(token) && (/\d/.test(token) || (token.length >= 12 && u >= 6))
-}
-function findObjectById(node: unknown, id: string, d = 0): Record<string, unknown> | null {
-  if (d > 8 || !node || typeof node !== 'object') return null
-  if (Array.isArray(node)) { for (const x of node) { const h = findObjectById(x, id, d + 1); if (h) return h } return null }
-  const rec = node as Record<string, unknown>
-  for (const v of Object.values(rec)) if (v && typeof v === 'object') { const h = findObjectById(v, id, d + 1); if (h) return h }
-  return hasOwnId(rec, id) ? rec : null
-}
-const hasEmptyQuery = (ex: TenancyCanaryExchange, pq: string): boolean =>
-  Object.keys(ex.query ?? {}).length === 0 && [ex.path, pq].every(s => { const q = (s.split('#')[0] ?? '').split('?')[1]; return !q?.trim() })
-const hasEmptyReqBody = (ex: TenancyCanaryExchange, f: FactExchange): boolean =>
-  (ex.requestBody == null || (typeof ex.requestBody === 'string' && !ex.requestBody.trim())) && !f.requestBody?.trim() && f.requestJson == null
-const hasRangeHdr = (ex: TenancyCanaryExchange, f: FactExchange): boolean =>
-  Object.keys(ex.requestHeaders ?? {}).some(k => k.toLowerCase() === 'range') || Object.hasOwn(f.requestHeaders, 'range')
 function isBoundAttackerBaseline(
   ex: TenancyCanaryExchange, f: FactExchange, anchor: TenancyCanaryExchange, anchorF: FactExchange,
   probe: TenancyCanaryExchange, probeF: FactExchange, attackerT: string, victimId: string,
@@ -160,25 +126,6 @@ function verifyBaselineAttribution(
   return okT || okP ? null : 'baseline_victim_marker_absent'
 }
 
-function stripErrorSubtrees(node: unknown, depth = 0): unknown {
-  if (depth > 8 || !node || typeof node !== 'object') return node
-  if (Array.isArray(node)) return node.map(item => stripErrorSubtrees(item, depth + 1))
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) if (k !== 'errors' && k !== 'error') out[k] = stripErrorSubtrees(v, depth + 1)
-  return out
-}
-const rawResponseContainsCanary = (ex: TenancyCanaryExchange, canary: string): boolean =>
-  (typeof ex.responseBody === 'string' && ex.responseBody.includes(canary))
-  || (ex.responseJson !== undefined && safeSerialize(ex.responseJson).includes(canary))
-function dataPayloadContainsCanary(ex: TenancyCanaryExchange, fact: FactExchange, canary: string): boolean {
-  if (fact.responseJson !== undefined) return safeSerialize(stripErrorSubtrees(fact.responseJson)).includes(canary)
-  return rawResponseContainsCanary(ex, canary)
-}
-
-const seqOrderValid = (a: TenancyCanaryExchange, b: TenancyCanaryExchange): boolean =>
-  typeof a.seq !== 'number' || typeof b.seq !== 'number' || a.seq < b.seq
-const isBetweenSeq = (cand: TenancyCanaryExchange, start: TenancyCanaryExchange, end: TenancyCanaryExchange): boolean =>
-  typeof cand.seq !== 'number' || !((typeof start.seq === 'number' && cand.seq <= start.seq) || (typeof end.seq === 'number' && cand.seq >= end.seq))
 function subtreeContainsCanary(node: unknown, canary: string, depth = 0): boolean {
   if (depth > 8 || node === null || node === undefined) return false
   if (typeof node === 'string') return node.includes(canary)
@@ -200,43 +147,12 @@ function innermostCanaryObjectId(node: unknown, canary: string, d = 0): string |
   }
   return null
 }
-function valueMatchesId(node: unknown, id: string, d = 0): boolean {
-  if (d > 6) return false
-  if (typeof node === 'string' || typeof node === 'number') return String(node) === id || boundedContains(String(node), id)
-  if (!node || typeof node !== 'object') return false
-  return (Array.isArray(node) ? node : Object.values(node as Record<string, unknown>)).some(x => valueMatchesId(x, id, d + 1))
-}
-function targetsExactObject(ex: TenancyCanaryExchange, id: string): boolean {
-  return (ex.path.split('?')[0] ?? '').split('/').includes(id) || valueMatchesId({ query: ex.query ?? {}, body: ex.requestBody ?? null }, id)
-}
 function objectBoundCanary(node: unknown, id: string, canary: string, d = 0): boolean {
   if (d > 8 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.some(x => objectBoundCanary(x, id, canary, d + 1))
   const rec = node as Record<string, unknown>
   if (hasOwnId(rec, id)) return subtreeContainsCanary(rec, canary, d)
   return Object.values(rec).some(v => v && typeof v === 'object' && objectBoundCanary(v, id, canary, d + 1))
-}
-
-const emptyEvidence = (p: Partial<TenancyCanaryEvidence> = {}): TenancyCanaryEvidence => ({
-  victimTenant: p.victimTenant ?? null, attackerTenant: p.attackerTenant ?? null, victimCanaryVerified: p.victimCanaryVerified ?? false,
-  mutationCanaryVerified: p.mutationCanaryVerified ?? false, antiReflectionPassed: p.antiReflectionPassed ?? false,
-  publicVetoPassed: p.publicVetoPassed ?? false, controlExchangeId: p.controlExchangeId ?? null, interveningShareFree: p.interveningShareFree ?? false,
-})
-function hasPublicVeto(
-  graph: EvidenceFactGraph, mode: TenancyCanaryMode, allAnon: readonly TenancyCanaryExchange[],
-  pf: FactExchange, victimCanary: string, victimId: string,
-): string | null {
-  const seen = new Set<string>()
-  for (const anon of allAnon) {
-    const ak = oracleFactId(anon); if (seen.has(ak)) continue; seen.add(ak)
-    const af = graph.exchangesById.get(ak); if (!af) continue
-    if (mode === 'read' && isHttp2xx(af.status) && rawResponseContainsCanary(anon, victimCanary)) return `anon 2xx ${anon.exchangeId} leaked canary`
-    if (mode !== 'read' && isHttp2xx(af.status) && af.semanticOutcome === 'ok' && !af.hasTypedDenialError && af.operationKey === pf.operationKey) {
-      return `anon ${anon.exchangeId} succeeded on overlapping op`
-    }
-  }
-  const veto = hasPublicAccessVeto(graph, { probeExchangeId: pf.exchangeId, targetObjectId: victimId })
-  return veto.ok ? null : `public access veto (${veto.rejectedBy})`
 }
 function findSameObjectAnonControl(
   graph: EvidenceFactGraph, allAnon: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange,
@@ -282,10 +198,13 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
 
   if (!input || typeof input !== 'object') return reject('unknown', 'invalid_input', 'structured input required')
   const mode = input.mode
-  if (mode !== 'read' && mode !== 'write' && mode !== 'delete') return reject('unknown', 'invalid_mode', `bad mode "${String(mode)}"`)
+  if (mode !== 'read' && mode !== 'write' && mode !== 'delete' && mode !== 'secondary_fk_write') {
+    return reject('unknown', 'invalid_mode', `bad mode "${String(mode)}"`)
+  }
   if (!input.probeExchange || !Array.isArray(input.hostMintLedger)) return reject(mode, 'missing_required_evidence', 'probe and ledger required')
   const probe = input.probeExchange
   const probeFact0 = buildOracleFactGraph([probe]).exchangesById.get(oracleFactId(probe))!
+  if (mode === 'secondary_fk_write') return evaluateSecondaryFkWrite(input, probeFact0)
   const fail = (code: string, msg: string, ev?: Partial<TenancyCanaryEvidence>): TenancyCanaryVerdict =>
     reject(mode, code, msg, probeFact0.transport, probeFact0.operationKey, ev)
 
