@@ -23,7 +23,7 @@ import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './p
 import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap } from './whitebox-hypothesis-selection.ts'
 
 import { belongsToApp, normalizeOrigins, parseRouteToken, policyLeadsEnabled, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
-import { extractPolicyModel, type ExtractedRolePremise, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import { extractPolicyModel, type ExtractedRolePremise, type MissingRoleGuardLead, type NextServerActionBinding } from '../discovery/audit/policy-model-extractor.ts'
 
 export { READ_APP_FILES_TOOL_NAME }
 export { parseRouteToken, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
@@ -100,6 +100,8 @@ export interface ShardedAppAuditInput {
   readonly turnDriver: Option7TurnDriver; readonly signal?: AbortSignal; /** Sandboxed read-only `repo_bash` over `/repos` (follow-up turns only). */ readonly repoBash?: RepoBashExecutor
   readonly appUnits?: readonly AppAuditUnit[]; readonly staticRoutes?: readonly StaticRouteSummary[]
   readonly guardAnomalies?: readonly GuardAnomalySummary[]; readonly scaLeads?: readonly ScaLeadSummary[]; readonly obligations?: readonly ObligationLeadSummary[]
+  /** Optional Phase-0 Next.js Server Actions forwarded into `extractPolicyModel` so `'use server'` leads bind to canonical action routes. */
+  readonly runtimeServerActions?: readonly NextServerActionBinding[]
   readonly maxParallelShards?: number; readonly maxFollowUpTurns?: number; readonly maxFilesPerApp?: number; readonly maxCharsPerApp?: number
   readonly maxAppShards?: number; readonly maxHypotheses?: number; readonly budgetUsd?: number; readonly env?: Readonly<Record<string, string | undefined>>
 }
@@ -603,7 +605,7 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   const rankedUnits = [...allUnits].sort((a, b) => unitSignalScore(b) - unitSignalScore(a) || (a.appId < b.appId ? -1 : a.appId > b.appId ? 1 : 0))
   const selectedUnits = rankedUnits.slice(0, budgets.maxAppShards), droppedAppIds = rankedUnits.slice(budgets.maxAppShards).map(u => u.appId)
   // v10 P3 (default OFF behind KOVO_V10_POLICY_LEADS): whole-app policy model -> sibling RBAC divergence leads with explicit role premises.
-  const policy = policyLeadsEnabled(input.env ?? process.env) ? extractPolicyLeadsFailSafe(repoRoot, input.env ?? process.env) : { leads: [] }
+  const policy = policyLeadsEnabled(input.env ?? process.env) ? extractPolicyLeadsFailSafe(repoRoot, input.env ?? process.env, input.runtimeServerActions) : { leads: [] }
   const policyLeads = policy.leads
   const deterministicHypotheses = promoteDeterministicHypotheses({
     units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, obligations: input.obligations, staticRoutes: input.staticRoutes, allowedOrigins: normOrigins, policyLeads,
@@ -701,9 +703,13 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
  * v10 P3: the policy model is a static-analysis pass, so it must never abort the sharded audit. A fault degrades to
  * zero policy leads plus a structured `policy_model:` diagnostic (same shape as the chunked pipeline), never a throw.
  */
-function extractPolicyLeadsFailSafe(repoRoot: string, env: Readonly<Record<string, string | undefined>>): { readonly leads: readonly MissingRoleGuardLead[]; readonly error?: string } {
+function extractPolicyLeadsFailSafe(
+  repoRoot: string,
+  env: Readonly<Record<string, string | undefined>>,
+  runtimeServerActions?: readonly NextServerActionBinding[],
+): { readonly leads: readonly MissingRoleGuardLead[]; readonly error?: string } {
   try {
-    return { leads: extractPolicyModel({ repoRoot, env }).missingGuardLeads }
+    return { leads: extractPolicyModel({ repoRoot, env, ...(runtimeServerActions?.length ? { runtimeServerActions } : {}) }).missingGuardLeads }
   } catch (err) {
     return { leads: [], error: (err instanceof Error ? err.message : String(err)).slice(0, 220) }
   }

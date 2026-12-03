@@ -71,7 +71,7 @@ export function promoteDeterministicHypotheses(input: {
   readonly units: readonly AppAuditUnit[]; readonly guardAnomalies?: readonly GuardAnomalySummary[]
   readonly scaLeads?: readonly ScaLeadSummary[]; readonly obligations?: readonly ObligationLeadSummary[]; readonly allowedOrigins: readonly string[]
   readonly staticRoutes?: readonly StaticRouteSummary[]
-  /** v10 P3 sibling RBAC divergence leads (`discovery/audit/policy-model-extractor.ts`); only `high` confidence is promoted. */
+  /** v10 P3 sibling RBAC divergence leads (`discovery/audit/policy-model-extractor.ts`); promotes `high` confidence and `medium` `privileged_sibling_divergence` leads with an explicit `sibling_handler_premise`. */
   readonly policyLeads?: readonly MissingRoleGuardLead[]
 }): CodeGuidedHypothesis[] {
   const normOrigins = normalizeOrigins(input.allowedOrigins), unitRoots = input.units.map(u => u.relRoot)
@@ -134,7 +134,10 @@ export function promoteDeterministicHypotheses(input: {
     })
   }
   for (const l of input.policyLeads ?? []) {
-    if (l.confidence !== 'high') continue
+    const promotableMedium = l.confidence === 'medium'
+      && l.reason === 'privileged_sibling_divergence'
+      && l.rolePremise?.kind === 'sibling_handler_premise'
+    if (l.confidence !== 'high' && !promotableMedium) continue
     const unit = unitFor(undefined, l.file), origin = discriminatingOrigin(unit?.origins, normOrigins), bp = normalizeBasePath(unit?.basePaths?.[0])
     out.push({
       id: `wb_det_rbac_${out.length + 1}`, ...(unit ? { appId: unit.appId } : {}), ...(bp ? { basePath: bp } : {}), ...(origin ? { origin } : {}), ...rbacLeadFields(l, bp),
@@ -147,16 +150,18 @@ export function promoteDeterministicHypotheses(input: {
 function rbacLeadFields(l: MissingRoleGuardLead, bp: string | undefined): Omit<CodeGuidedHypothesis, 'id'> {
   const route = l.routeHint ? parseRouteToken(l.routeHint) : {}, roles = l.requiredRoles.join('|') || 'privileged'
   const pathTemplate = route.pathTemplate ? (bp ? applyBasePath(bp, route.pathTemplate) : route.pathTemplate) : undefined
-  const target = pathTemplate ? `${route.method ?? 'POST'} ${pathTemplate}`
-    : `${l.enclosingSymbol} (${normRel(l.file)}:${l.line}; map it to its live entrypoint first)`
+  const actionId = l.nextActionId?.trim().toLowerCase() || undefined
+  const routeOrAction = pathTemplate ? `${route.method ?? 'POST'} ${pathTemplate}${actionId ? `#next-action:${actionId}` : ''}` : undefined
+  const target = routeOrAction ?? `${l.enclosingSymbol} (${normRel(l.file)}:${l.line}; map it to its live entrypoint first)`
   const verificationHint: VerificationHint = {
     controlVsVariant: `Intra-tenant role differential on ${target}: a ${roles} session of tenant A (control) vs a lower-role member session `
       + `of the SAME tenant A (variant). Sibling handlers on ${l.resource} (${l.guardedSiblings.join(', ')}) deny that member.`,
     inspectSignal: `Variant returns 2xx AND the privileged state change persists on read-back, where the ${roles} role premise should deny it.`,
+    ...(actionId ? { actionId } : {}),
   }
   const summary = `intra_tenant_rbac_bfla: ${l.enclosingSymbol} on ${l.resource} enforces no ${roles} role guard while its siblings do`.slice(0, 200)
   return {
-    ...(route.method ? { method: route.method } : {}), ...(pathTemplate ? { pathTemplate, routeOrAction: `${route.method ?? 'POST'} ${pathTemplate}` } : {}),
+    ...(route.method ? { method: route.method } : {}), ...(pathTemplate ? { pathTemplate, routeOrAction } : {}),
     file: normRel(l.file), line: l.line, authCheck: `missing_role:${roles}`, assetKey: 'identity_access', category: 'identity_access', priority: 93,
     evidenceSource: 'sibling_diff', leadSignal: 'high_sibling_diff', anomalyKind: 'intra_tenant_rbac_bfla', authState: 'user', verificationHint,
     rolePremise: l.rolePremise,

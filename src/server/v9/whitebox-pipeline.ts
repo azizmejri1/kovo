@@ -33,9 +33,10 @@ import { diffOrmQueryScoping, type SiblingGuardAnomaly, type SuggestedAuthState 
 import type { StaticRouteEntry } from './static-route-types.ts'
 import {
   discoverAppAuditUnits, hasWorkspaceMonorepoApps, parseRouteToken, promoteDeterministicHypotheses, runShardedAppAudit,
-  type AppAuditUnit, type ObligationLeadSummary, type ShardedAppAuditResult, type CodeGuidedAuthState, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary,
+  type AppAuditUnit, type ObligationLeadSummary, type ShardedAppAuditResult, type CodeGuidedAuthState, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary, type VerificationHint,
 } from './whitebox-app-auditor.ts'
 import { policyLeadsEnabled } from './whitebox-deterministic-promotion.ts'
+import { dossierEvidenceTier } from './whitebox-hypothesis-selection.ts'
 import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
 import { DEFAULT_MAX_WORKFLOW_PLANS, synthesizeWorkflowPlans, type RoleRestrictionPremise, type WorkflowPlan } from './workflow-synthesizer.ts'
@@ -351,8 +352,45 @@ export function shouldShard(repoDir: string, layout: RepoLayout, matrix: Workspa
   return web.length >= 2 || web.some(x => x.a.unit.relRoot !== '' || x.files > MIN_SINGLE_UNIT_SHARD_FILES)
 }
 
-const hypKey = (h: CodeGuidedHypothesis): string =>
-  `${(h.origin ?? '').toLowerCase()} ${(h.method ?? '').toUpperCase()} ${h.pathTemplate ? normalizePathTemplate(h.pathTemplate) : (h.file ?? h.id)}`
+const hypActionId = (h: CodeGuidedHypothesis): string | undefined => {
+  const fromHint = h.verificationHint?.actionId?.trim().toLowerCase()
+  if (fromHint) return fromHint
+  return /#next-action:([^\s#?]+)/i.exec(h.rolePremise?.operationHint ?? h.routeOrAction ?? '')?.[1]?.toLowerCase()
+}
+const canonicalKeyPath = (rawPath: string): string =>
+  normalizePathTemplate(rawPath).replace(/\/(?::[A-Za-z0-9_]+|\{[^/}]+\})/g, '/:id')
+const hypKey = (h: CodeGuidedHypothesis): string => {
+  const pathPart = h.pathTemplate ? canonicalKeyPath(h.pathTemplate) : (h.file ?? h.id)
+  const actionId = h.pathTemplate ? hypActionId(h) : undefined
+  return `${(h.origin ?? '').toLowerCase()} ${(h.method ?? '').toUpperCase()} ${actionId ? `${pathPart}#next-action:${actionId}` : pathPart}`
+}
+
+/** Merge a host-verified sibling RBAC `rolePremise` dossier onto a colliding chunked-mode hypothesis without dropping provenance. */
+function mergeRolePremiseDossier(existing: CodeGuidedHypothesis, rbac: CodeGuidedHypothesis): CodeGuidedHypothesis {
+  const related = uniq([...(existing.relatedFiles ?? []), ...(rbac.relatedFiles ?? []), ...(existing.file && rbac.file && existing.file !== rbac.file ? [rbac.file] : [])]).slice(0, 8)
+  const mergedHint: VerificationHint | undefined = existing.verificationHint || rbac.verificationHint
+    ? { ...existing.verificationHint, ...rbac.verificationHint }
+    : undefined
+  const sameFile = !existing.file || existing.file === rbac.file
+  return {
+    ...existing,
+    ...(rbac.appId && !existing.appId ? { appId: rbac.appId } : {}),
+    ...(rbac.basePath && !existing.basePath ? { basePath: rbac.basePath } : {}),
+    ...(rbac.origin && !existing.origin ? { origin: rbac.origin } : {}),
+    ...(rbac.file && !existing.file ? { file: rbac.file } : {}),
+    ...(sameFile && rbac.line !== undefined && existing.line === undefined ? { line: rbac.line } : {}),
+    ...(rbac.authCheck && !existing.authCheck ? { authCheck: rbac.authCheck } : {}),
+    ...(rbac.authState && !existing.authState ? { authState: rbac.authState } : {}),
+    ...(rbac.anomalyKind && !existing.anomalyKind ? { anomalyKind: rbac.anomalyKind } : {}),
+    ...(rbac.leadSignal && !existing.leadSignal ? { leadSignal: rbac.leadSignal } : {}),
+    evidenceSource: dossierEvidenceTier(existing) >= dossierEvidenceTier(rbac) ? existing.evidenceSource : rbac.evidenceSource,
+    priority: Math.max(existing.priority ?? 0, rbac.priority ?? 0),
+    rolePremise: rbac.rolePremise!,
+    ...(related.length > 0 ? { relatedFiles: related } : {}),
+    ...(mergedHint ? { verificationHint: mergedHint } : {}),
+    detail: (rbac.detail?.length ?? 0) > (existing.detail?.length ?? 0) ? rbac.detail : existing.detail,
+  }
+}
 
 const lowerOrigins = (xs: readonly string[]): string[] => uniq(xs.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))
 
@@ -414,12 +452,12 @@ const WB_WORKFLOW_ARCHETYPES: ReadonlySet<WorkflowPlan['archetype']> = new Set([
 const entityStem = (raw: string): string => raw.trim().replace(/(?:_id|Id)$/, '').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/ies$/, 'y').replace(/s$/, '')
 
 /** Static (never observed) exemplar: no status, no entity ids, a redacted body skeleton naming only the FK slots. */
-function staticExemplar(origin: string, method: string, path: string, jsonShape?: Record<string, unknown>): WireExemplar {
+function staticExemplar(origin: string, method: string, path: string, jsonShape?: Record<string, unknown>, nextAction?: string): WireExemplar {
   const pathTemplate = normalizePathTemplate(path)
   return {
     origin, method: method.trim().toUpperCase(), path: pathTemplate, pathTemplate, responseStatus: 0, extractedEntityIds: [], personaLabel: 'browser',
-    protocolHeaders: jsonShape ? { contentType: 'application/json' } : {},
-    redactedBodySkeleton: jsonShape ? { kind: pathTemplate.includes('/trpc/') ? 'trpc' : 'json', jsonShape } : null,
+    protocolHeaders: { ...(jsonShape ? { contentType: 'application/json' } : {}), ...(nextAction ? { nextAction } : {}) },
+    redactedBodySkeleton: jsonShape ? { kind: pathTemplate.includes('/trpc/') ? 'trpc' : 'json', jsonShape } : (nextAction ? { kind: 'next_action' } : null),
   }
 }
 
@@ -457,8 +495,16 @@ function synthesizeWhiteBoxWorkflows(input: {
   for (const h of input.hypotheses) {
     const origin = h.origin ?? soleOrigin
     if (!h.rolePremise || !h.method || !h.pathTemplate?.startsWith('/') || !origin) continue
-    catalog.push(staticExemplar(origin, h.method, h.pathTemplate))
-    premises.push({ method: h.method, pathTemplate: h.pathTemplate, allowedRoles: h.rolePremise.requiredRoles, entityKind: h.rolePremise.resource, sourceRef: `${h.file ?? h.rolePremise.file}:${h.line ?? h.rolePremise.line}` })
+    const nextAction = /#next-action:([^\s#?]+)/i.exec(h.rolePremise.operationHint)?.[1]?.toLowerCase()
+      ?? (h.verificationHint?.actionId?.trim().toLowerCase() || undefined)
+    const normPath = normalizePathTemplate(h.pathTemplate)
+    catalog.push(staticExemplar(origin, h.method, normPath, undefined, nextAction))
+    premises.push({
+      method: h.method, pathTemplate: normPath,
+      ...(nextAction ? { operationKey: `${h.method.trim().toUpperCase()} ${normPath}#next-action:${nextAction}` } : {}),
+      allowedRoles: h.rolePremise.requiredRoles, entityKind: h.rolePremise.resource,
+      sourceRef: `${h.rolePremise.file}:${h.rolePremise.line}`,
+    })
   }
   for (const o of input.obligations) {
     if (o.kind !== 'unverified_secondary_fk_binding' || o.secondaryFkFields.length === 0) continue
@@ -571,7 +617,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     ? await runShardedAppAudit({
       repoDir: input.repoDir, authXRay: input.authXRay, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
       ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}), ...(input.signal ? { signal: input.signal } : {}), ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}),
-      ...(input.repoBash ? { repoBash: input.repoBash } : {}), env,
+      ...(input.repoBash ? { repoBash: input.repoBash } : {}), ...(input.runtimeServerActions?.length ? { runtimeServerActions: input.runtimeServerActions } : {}), env,
       appUnits: rawUnits, staticRoutes, guardAnomalies, scaLeads: sca.leads, obligations: obligationLeads,
     }).then(sharded => { planStats = shardedPlanStats(sharded); return { hypotheses: sharded.hypotheses, auditMode: 'sharded_app' as const } })
     : await planWhiteBoxHypothesesDetailed({
@@ -598,24 +644,38 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   const policyOn = !withInputs && policyLeadsEnabled(env)
   if (policyOn && !input.signal?.aborted) {
     try {
-      const model = extractPolicyModel({ repoRoot: input.repoDir, env })
+      const model = extractPolicyModel({ repoRoot: input.repoDir, env, ...(input.runtimeServerActions?.length ? { runtimeServerActions: input.runtimeServerActions } : {}) })
       policyLeads = model.missingGuardLeads; policyModelTruncated = model.truncated
     } catch (err) { error = [error, `policy_model: ${errText(err)}`].filter(Boolean).join('; ') }
   }
   if (!withInputs && (guardAnomalies.length > 0 || sca.leads.length > 0 || obligationLeads.length > 0 || policyLeads.length > 0)) {
     // With WB inputs the sharded auditor promotes these itself; otherwise the planner never sees them, so promote here (same primitive).
-    const seen = new Set(hypotheses.map(hypKey))
+    const existingByKey = new Map<string, number>()
+    hypotheses.forEach((h, idx) => { const k = hypKey(h); if (!existingByKey.has(k)) existingByKey.set(k, idx) })
+    const seen = new Set(existingByKey.keys())
     const dedupe = (h: CodeGuidedHypothesis): boolean => { const k = hypKey(h); if (seen.has(k)) return false; seen.add(k); return true }
     // Highest-priority leads (critical SCA, high-severity sibling diffs) survive the append cap first.
     const all = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads: sca.leads, obligations: obligationLeads, allowedOrigins: input.allowedOrigins, policyLeads })
     // Role-premise (sibling RBAC) dossiers are bounded by the policy `maxLeads` budget and, like the sharded auditor's
     // protected deterministic set, never displaced by the generic append cap (sharded / chunked parity).
-    const rbac = all.filter(h => h.rolePremise !== undefined).filter(dedupe)
+    // When an LLM hypothesis already targets the same route, merge `rolePremise` + deterministic policy provenance onto it
+    // instead of dropping the host-verified premise.
+    const rbac: CodeGuidedHypothesis[] = []
+    let rbacMerged = 0
+    for (const h of all.filter(x => x.rolePremise !== undefined)) {
+      const k = hypKey(h), hitIdx = existingByKey.get(k)
+      if (hitIdx !== undefined) {
+        if (!hypotheses[hitIdx]!.rolePremise) rbacMerged += 1
+        hypotheses[hitIdx] = mergeRolePremiseDossier(hypotheses[hitIdx]!, h)
+      } else if (!seen.has(k)) {
+        seen.add(k); rbac.push(h)
+      }
+    }
     const promoted = all.filter(h => h.rolePremise === undefined)
       .map((h, i) => ({ h, i })).sort((a, b) => (b.h.priority ?? 0) - (a.h.priority ?? 0) || a.i - b.i).map(x => x.h)
       .filter(dedupe)
       .slice(0, MAX_DETERMINISTIC_APPENDED)
-    deterministicAppended = promoted.length + rbac.length
+    deterministicAppended = promoted.length + rbac.length + rbacMerged
     hypotheses = [...promoted, ...rbac, ...hypotheses]
   }
   if (basePathOf.size > 0) {
