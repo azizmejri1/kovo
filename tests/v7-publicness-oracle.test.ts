@@ -11,8 +11,9 @@
  *  3. Collection-only control (`persona_a` list) -> cross-tenant item read (`persona_b` item)
  *     with no same-route owner reference, no denied control, and no principal/canary evidence.
  *  4. Anonymous 200 read alongside cross-tenant reads (`variantBody === anonBody`).
- *  5. Positive preservation: genuine private cross-tenant reads (owner_id, email, canary,
- *     principal-bound author, or denied control) still confirm cleanly.
+ *  5. Positive preservation: genuine private cross-tenant reads (owner_id, email, registered
+ *     canary, principal-bound author, or denied same-tenant peer control) still confirm cleanly;
+ *     an anonymous 401 login wall alone does not (R3-12).
  */
 import assert from 'node:assert/strict'
 import { dirname, join } from 'node:path'
@@ -114,9 +115,11 @@ test('positive: genuine private cross-tenant reads still confirm (owner_id, emai
   })
   assert.equal(byEmail.satisfied, true, byEmail.reason)
 
-  // 3. Tenant canary in a ticket/record with `subject`
+  // 3. Tenant canary in a ticket/record with `subject`. R3-17: canaries are matched only through
+  // runtime-registered markers (no hardcoded prefix), so the seeded tenant canary is passed here.
   const byCanary = assessAuthorizationImpact({
     impactClass: 'authorization',
+    canaryMarkers: [{ value: 'rbc_tenanta_0123456789ab', tenant: 'tenant-a' }],
     steps: [
       { id: 'c1', arm: 'control', method: 'GET', route: '/api/v1/tickets/:id', pathAndQuery: '/api/v1/tickets/5', status: 200, actor: ownerA, json: { ext_id: '5', subject: 'Billing', body: 'ref rbc_tenanta_0123456789ab' } },
       { id: 'p1', arm: 'probe', method: 'GET', route: '/api/v1/tickets/:id', pathAndQuery: '/api/v1/tickets/5', status: 200, actor: ownerB, json: { ext_id: '5', subject: 'Billing', body: 'ref rbc_tenanta_0123456789ab' } },
@@ -134,8 +137,23 @@ test('positive: genuine private cross-tenant reads still confirm (owner_id, emai
   })
   assert.equal(byEmailAuthor.satisfied, true, byEmailAuthor.reason)
 
-  // 5. Parent-collection control + denied anonymous control (401) proves the route is gated
+  // 5. Parent-collection control + denied same-tenant peer control (403) proves the route is gated.
+  // R3-12: the denied control must be a peer of the probe actor (same tenant, same-or-higher role);
+  // an unauthenticated 401 login wall only proves authentication, never per-object authorization.
+  const peerB = { handle: 'persona_b2', role: 'owner' as const, tenant: 'tenant-b', auth: 'cookie' as const, sameSite: 'lax' as const }
   const byDeniedControl = assessAuthorizationImpact({
+    impactClass: 'authorization',
+    steps: [
+      { id: 'c_list', arm: 'control', method: 'GET', route: '/api/v1/records', pathAndQuery: '/api/v1/records', status: 200, actor: ownerA, json: { items: [{ id: '1' }] } },
+      { id: 'c_peer', arm: 'control', method: 'GET', route: '/api/v1/records/:id', pathAndQuery: '/api/v1/records/1', status: 403, actor: peerB, json: { error: 'forbidden' } },
+      { id: 'p_item', arm: 'probe', method: 'GET', route: '/api/v1/records/:id', pathAndQuery: '/api/v1/records/1', status: 200, actor: ownerB, json: { id: '1', summary: 'gated record' } },
+    ],
+  })
+  assert.equal(byDeniedControl.satisfied, true, byDeniedControl.reason)
+
+  // 5b. Fail-closed guard (R3-12): the same parent-collection read backed only by an anonymous 401
+  // login wall carries no owner-scoped evidence and must stay dismissed as publicness.
+  const byLoginWallOnly = assessAuthorizationImpact({
     impactClass: 'authorization',
     steps: [
       { id: 'c_list', arm: 'control', method: 'GET', route: '/api/v1/records', pathAndQuery: '/api/v1/records', status: 200, actor: ownerA, json: { items: [{ id: '1' }] } },
@@ -143,7 +161,8 @@ test('positive: genuine private cross-tenant reads still confirm (owner_id, emai
       { id: 'p_item', arm: 'probe', method: 'GET', route: '/api/v1/records/:id', pathAndQuery: '/api/v1/records/1', status: 200, actor: ownerB, json: { id: '1', summary: 'gated record' } },
     ],
   })
-  assert.equal(byDeniedControl.satisfied, true, byDeniedControl.reason)
+  assert.equal(byLoginWallOnly.satisfied, false, byLoginWallOnly.reason)
+  assert.match(byLoginWallOnly.reason, /publicness/i)
 })
 
 test('tier0 corpus includes and dismisses public-item-attribution-read', () => {

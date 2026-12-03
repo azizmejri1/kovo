@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 129,
-  "maxKernelVerdictQuarantinedCases": 22,
+  "maxQuarantinedCases": 109,
+  "maxKernelVerdictQuarantinedCases": 8,
   "entries": [
     {
       "file": "tests/arch-a1-engine.test.ts",
@@ -310,92 +310,20 @@
     {
       "file": "tests/v7-agentic-lift-oracles.test.ts",
       "testName": "Seam 1 end-to-end: ctx.prove_access_boundary (TS) confirms forged-JWT auth bypass through verifyScript + ProofReceipt",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:378:1",
+      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:386:1",
       "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-agentic-lift-oracles.test.ts",
-      "testName": "Seam 1: auth_bypass & jwt_forgery ProofReceipts confirm valid bypasses and fail closed on normal login / status-only / public routes",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:157:1",
-      "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-agentic-lift-oracles.test.ts",
-      "testName": "Seam 2 end-to-end: ctx.prove_race_burst with readRoute emits conserved_balance ProofReceipt in TS (and fails closed when conserved)",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:476:1",
-      "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-agentic-lift-oracles.test.ts",
-      "testName": "Seam 2: single-use coupon over-credit race confirms with 4xx serial rejection control",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:613:1",
-      "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src gap (t2-p1 triage): verify-prove-handlers.ts default control/probe sessions differ so control-legitimacy rejects the probe jar, and verify-claims.ts anon_control_authz counts a caller_self_minted forged bearer as authenticated; needs a src/server/verify stream",
       "expires": "2026-12-07",
       "triageClass": "verdict_tp_loss"
     },
     {
       "file": "tests/v7-agentic-lift-oracles.test.ts",
       "testName": "Seam 3 end-to-end: POST & GET ctx.prove_injection_differential confirms evaluated SSTI/CMDi & SQL error fingerprints, and fails closed on reflection/bare-500",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:646:1",
+      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:918:1",
       "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src gap (t2-p1 triage): verify-runner.ts builds the verifyScript HostFactLog without a host runId so host_evaluated_expression claims always fail; passing sub-cases moved to a separate un-quarantined test",
       "expires": "2026-12-07",
       "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-conserved-balance-receipt.test.ts",
-      "testName": "buildAgentScriptReceipt builds and verifies a conserved_balance receipt from Layer-3 race claim",
-      "assertionLocation": "tests/v7-conserved-balance-receipt.test.ts:192:1",
-      "ownerStream": "triage-kernel-v7-conserved-balance-receipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-conserved-balance-receipt.test.ts",
-      "testName": "conserved_balance confirms cap/quota overshoot backed by 4xx serial rejection control",
-      "assertionLocation": "tests/v7-conserved-balance-receipt.test.ts:100:1",
-      "ownerStream": "triage-kernel-v7-conserved-balance-receipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-conserved-balance-receipt.test.ts",
-      "testName": "conserved_balance confirms negative balance / inventory oversell backed by 4xx serial rejection control",
-      "assertionLocation": "tests/v7-conserved-balance-receipt.test.ts:77:1",
-      "ownerStream": "triage-kernel-v7-conserved-balance-receipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-conserved-balance-receipt.test.ts",
-      "testName": "conserved_balance confirms under-debit double-spend backed by exact serial debit control",
-      "assertionLocation": "tests/v7-conserved-balance-receipt.test.ts:50:1",
-      "ownerStream": "triage-kernel-v7-conserved-balance-receipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-conserved-balance-receipt.test.ts",
-      "testName": "conserved_balance fails closed on missing control, missing readbacks, 5xx burst, status-only diff, conserved debit, and unverified IDs",
-      "assertionLocation": "tests/v7-conserved-balance-receipt.test.ts:122:1",
-      "ownerStream": "triage-kernel-v7-conserved-balance-receipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
-      "triageClass": "reason_only"
     },
     {
       "file": "tests/v7-cut3a.test.ts",
@@ -509,7 +437,7 @@
       "assertionLocation": "tests/v7-floor-recipes.test.ts:313:1",
       "ownerStream": "triage-kernel-v7-floor-recipes",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
+      "expires": "2026-12-08",
       "triageClass": "reason_only"
     },
     {
@@ -536,7 +464,7 @@
       "assertionLocation": "tests/v7-floor-recipes.test.ts:418:1",
       "ownerStream": "triage-kernel-v7-floor-recipes",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
+      "expires": "2026-12-08",
       "triageClass": "verdict_tp_loss"
     },
     {
@@ -545,79 +473,7 @@
       "assertionLocation": "tests/v7-floor-recipes.test.ts:437:1",
       "ownerStream": "triage-kernel-v7-floor-recipes",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0 receipt: an OOB callback confirms only when a cited exchange carried the delivered token",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:155:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0 receipt: boolean differential confirms a stable paired structural change",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:233:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0 receipt: boolean differential rejects one round, echo-only, nonce-only and 5xx",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:260:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0 receipt: mode env is off/shadow/strict and defaults to strict",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:331:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "environment_or_harness"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0 receipt: timing confirms only a stable >3x probe separation",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:199:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0: a late pending_oob callback for an SSRF canary becomes a runtime_confirmed finding",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:508:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0: verifyReplaySpec and retestReplaySpec confirm through the receipt on a real replay",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:420:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "environment_or_harness"
-    },
-    {
-      "file": "tests/v7-publicness-oracle.test.ts",
-      "testName": "positive: genuine private cross-tenant reads still confirm (owner_id, email, canary, principal-bound author)",
-      "assertionLocation": "tests/v7-publicness-oracle.test.ts:96:1",
-      "ownerStream": "triage-kernel-v7-publicness-oracle",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
+      "expires": "2026-12-08",
       "triageClass": "verdict_tp_loss"
     },
     {
@@ -753,27 +609,9 @@
     {
       "file": "tests/v8-q25-oracle-soundness.test.ts",
       "testName": "cryptographic_scope_replay rejects missing denied control, missing endpoint, wrong-route control, stub, and own-tenant-only even with derived_crypto_binding",
-      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:90:1",
+      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:288:1",
       "ownerStream": "triage-kernel-v8-q25-oracle-soundness",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
-      "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/v8-q25-oracle-soundness.test.ts",
-      "testName": "dispatchDefaultV8Oracle fails closed on missing evidence for all V8_ORACLE_FAMILIES and records terminalOracleFamily when confirmed",
-      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:267:1",
-      "ownerStream": "triage-kernel-v8-q25-oracle-soundness",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v8-q25-oracle-soundness.test.ts",
-      "testName": "isJobOrHandleStub rejects signed-URL / presigned-download / export-job / token-handle envelopes and accepts real business payloads",
-      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:382:1",
-      "ownerStream": "triage-kernel-v8-q25-oracle-soundness",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src gap (t2-p1 triage): hydrateCryptoScope (src/server/v8-oracle-hydrate.ts) never derives persistedImpact from signed postChainReadbackExchangeIds, so the persisted-mutation TP (i) cannot confirm; all other invariants run un-quarantined under a separate test name",
       "expires": "2026-12-09",
       "triageClass": "reason_only"
     },
@@ -1011,28 +849,10 @@
     },
     {
       "file": "tests/v8-seam3-receipt-fuzz.test.ts",
-      "testName": "Baselines: all 4 causal edge kinds, all 6 V8_ORACLE_FAMILIES, and single-hop ProofReceipts PASS cleanly",
-      "assertionLocation": "tests/v8-seam3-receipt-fuzz.test.ts:1030:1",
-      "ownerStream": "triage-kernel-v8-seam3-receipt-fuzz",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v8-seam3-receipt-fuzz.test.ts",
       "testName": "M12–M14: Tampered host signatures, TranscriptStore tamper, and Mode-B (one_shot_transcript) abuse fail closed",
-      "assertionLocation": "tests/v8-seam3-receipt-fuzz.test.ts:1475:1",
+      "assertionLocation": "tests/v8-seam3-receipt-fuzz.test.ts:1728:1",
       "ownerStream": "triage-kernel-v8-seam3-receipt-fuzz",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-07",
-      "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/v8-seam3-receipt-fuzz.test.ts",
-      "testName": "M18 + Live RPC: Dirty post-mutation ablation rejected & zero raw secret leakage in RPC/redaction outputs",
-      "assertionLocation": "tests/v8-seam3-receipt-fuzz.test.ts:1854:1",
-      "ownerStream": "triage-kernel-v8-seam3-receipt-fuzz",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "REAL FP in src (t2-p1 triage): isJobOrHandleStub (src/server/v8-oracle-families.ts) misses a GET 200 job envelope, so verifyReplayMode (src/server/composite-receipt.ts hasRead) confirms a Mode-B receipt with a stub readback; all other invariants run un-quarantined under a separate test name",
       "expires": "2026-12-07",
       "triageClass": "reason_only"
     },

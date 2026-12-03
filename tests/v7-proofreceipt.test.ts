@@ -18,14 +18,19 @@ import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { Execution, probeCanaryClass } from '../src/server/execution.ts'
-import { buildReplayReceipt } from '../src/server/verify/floor/floor-recipe-engine.ts'
+import type { ExecVerifier } from '../src/server/verify/inline/exec-verify.ts'
+import { buildReplayReceipt, recipeSpecRecord } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { applyReceiptGate } from '../src/server/kernel/floor/engine-verdicts.ts'
 import {
+  RETIRED_LEGACY_SPEC_REASON,
   proofReceiptMode,
   retestReplaySpec,
   verifyReplaySpec,
 } from '../src/server/verify/replay/replay-verifier.ts'
+import { brokerFloorRecipeDeps, floorRecipe, runFloorRecipe } from '../src/server/verify/floor/floor-recipes.ts'
+import type { PersistedMutationArgs } from '../src/server/verify/floor/floor-recipes.ts'
 import {
+  HostMintedOracle,
   proofReceiptSchema,
   receiptRuleFor,
   verifyReceipt,
@@ -162,11 +167,14 @@ test('M0 receipt: an OOB callback confirms only when a cited exchange carried th
     browserTraceIds: [],
     claimedDelta: 'The stored URL was fetched after the 202 response.',
   }
+  // R2-H-11: the canary must ride the request plane (`requestJson` / carrier request body); `body`
+  // is the response plane, so the target's 202 acknowledgement is recorded there.
   const transcript: ReceiptTranscript = {
     entries: [entry('ex-inject', step({
       id: 'p1', arm: 'probe', method: 'POST', status: 202,
       pathAndQuery: '/v1/integrations/webhook-test',
-      body: JSON.stringify({ url: `http://relay.invalid/c/${token}` }),
+      requestJson: { url: `http://relay.invalid/c/${token}` },
+      json: { status: 'queued' },
     }), { carrierText: `POST /v1/integrations/webhook-test\n{"url":"http://relay.invalid/c/${token}"}` })],
     oobEvents: [{ id: 'sub-1', canaryId: 'c-1', token, targetOrigin: 'http://127.0.0.1:7777', delivered: true, stage: 'late', receivedAtMs: 30_000, latencyMs: 30_000 }],
   }
@@ -178,10 +186,25 @@ test('M0 receipt: an OOB callback confirms only when a cited exchange carried th
     entries: [entry('ex-inject', step({
       id: 'p1', arm: 'probe', method: 'POST', status: 202,
       pathAndQuery: '/v1/integrations/webhook-test',
-      body: JSON.stringify({ url: 'http://safe.invalid/' }),
+      requestJson: { url: 'http://safe.invalid/' },
+      json: { status: 'queued' },
     }), { carrierText: 'POST /v1/integrations/webhook-test\n{"url":"http://safe.invalid/"}' })],
   }
   assert.equal(verifyReceipt(receipt, wrongToken).confirmed, false)
+
+  // A token seen only on the response plane (the carrier text is just the response echoed back)
+  // is never a valid request-side carrier.
+  const responseOnlyEcho: ReceiptTranscript = {
+    ...transcript,
+    entries: [entry('ex-inject', step({
+      id: 'p1', arm: 'probe', method: 'POST', status: 202,
+      pathAndQuery: '/v1/integrations/webhook-test',
+      body: JSON.stringify({ url: `http://relay.invalid/c/${token}` }),
+    }), { carrierText: `POST /v1/integrations/webhook-test\n{"url":"http://relay.invalid/c/${token}"}` })],
+  }
+  const echoVerdict = verifyReceipt(receipt, responseOnlyEcho)
+  assert.equal(echoVerdict.confirmed, false)
+  assert.ok(echoVerdict.reason.includes('response-only echoes are never valid carriers'), echoVerdict.reason)
 
   const notDelivered: ReceiptTranscript = {
     ...transcript,
@@ -197,23 +220,42 @@ test('M0 receipt: an OOB callback confirms only when a cited exchange carried th
 })
 
 test('M0 receipt: timing confirms only a stable >3x probe separation', () => {
-  const receipt = {
+  // H-15 / R3-16: >= 5 interleaved control/probe arms, one differing parameter, and a host-minted
+  // timing challenge stamped on every arm and verified against the per-run nonce ledger.
+  const origin = 'https://app.example.invalid'
+  const runId = 'run-v7-proofreceipt-timing'
+  const oracle = new HostMintedOracle()
+  const challenge = oracle.mintTimingChallenge('sqli', 2_000, undefined, { runId, origin, method: 'GET', route: '/search', param: 'q' })
+  const receiptFor = (count: number) => ({
     vulnClass: 'blind_sqli',
-    target: { origin: 'https://app.example.invalid', method: 'GET', pathAndQuery: '/search?q=' },
-    exchangeIds: ['ctl', 'prb'],
+    target: { origin, method: 'GET', pathAndQuery: '/search?q=', param: 'q' },
+    exchangeIds: Array.from({ length: count }, (_, i) => [`ctl${i}`, `prb${i}`]).flat(),
     oobEventIds: [],
     browserTraceIds: [],
     claimedDelta: 'The injected comparison adds a measurable delay.',
-  }
-  const make = (controlMs: number, probeMs: number): ReceiptTranscript => ({
-    entries: [
-      entry('ctl', step({ id: 'c1', arm: 'control', method: 'GET', status: 200 }), { durationMs: controlMs }),
-      entry('prb', step({ id: 'p1', arm: 'probe', method: 'GET', status: 200 }), { durationMs: probeMs }),
-    ],
   })
-  assert.equal(verifyReceipt(receipt, make(40, 2_400)).confirmed, true)
-  assert.equal(verifyReceipt(receipt, make(40, 500)).confirmed, false)
-  assert.equal(verifyReceipt(receipt, make(1_500, 3_000)).confirmed, false)
+  const make = (controlMs: number, probeMs: number, count = 5): ReceiptTranscript => ({
+    runId,
+    entries: Array.from({ length: count }, (_, i) => [
+      entry(`ctl${i}`, step({ id: `c${i}`, arm: 'control', method: 'GET', status: 200, route: '/search', pathAndQuery: `/search?q=${encodeURIComponent(challenge.controlToken)}` }), {
+        seq: i * 2, origin, durationMs: controlMs, hostTimingChallenge: oracle.stampTimingChallengeArm(challenge, 'control', { exchangeId: `ctl${i}` }),
+      }),
+      entry(`prb${i}`, step({ id: `p${i}`, arm: 'probe', method: 'GET', status: 200, route: '/search', pathAndQuery: `/search?q=${encodeURIComponent(challenge.delayToken)}` }), {
+        seq: i * 2 + 1, origin, durationMs: probeMs, hostTimingChallenge: oracle.stampTimingChallengeArm(challenge, 'probe', { exchangeId: `prb${i}` }),
+      }),
+    ]).flat(),
+  })
+  const verify = (controlMs: number, probeMs: number, count = 5) =>
+    verifyReceipt(receiptFor(count), make(controlMs, probeMs, count), { hostMintedOracle: oracle, runId })
+  const separated = verify(40, 2_400)
+  assert.equal(separated.confirmed, true, separated.reason)
+  assert.equal(separated.rule, 'timing')
+  assert.equal(verify(40, 500).confirmed, false)
+  assert.equal(verify(1_500, 3_000).confirmed, false)
+  // A single control/probe pair is never a stable separation, however large the gap.
+  const singlePair = verify(40, 2_400, 1)
+  assert.equal(singlePair.confirmed, false)
+  assert.ok(singlePair.reason.includes('>= 5 control arms'), singlePair.reason)
 })
 
 test('M0 receipt: a static/unknown class never becomes runtime_confirmed', () => {
@@ -230,96 +272,125 @@ test('M0 receipt: a static/unknown class never becomes runtime_confirmed', () =>
   assert.match(verdict.reason, /No confirmation rule/)
 })
 
-test('M0 receipt: boolean differential confirms a stable paired structural change', () => {
+// R4-C-1: boolean differentials confirm only over host-minted baseline/true/false triangles. Each
+// round mints a fresh pair bound to the run, target, and parameter; every arm carries its stamp.
+const BOOLEAN_ORIGIN = 'https://app.example.invalid'
+const BOOLEAN_RUN_ID = 'run-v7-proofreceipt-boolean'
+const booleanOracle = new HostMintedOracle()
+type BooleanBody = unknown | ((mintedValue: string) => unknown)
+interface BooleanRound { baseline: BooleanBody; true: BooleanBody; false: BooleanBody; status?: { baseline?: number; true?: number; false?: number }; falseQuerySuffix?: string }
+
+function booleanTriangles(rounds: readonly BooleanRound[]): { exchangeIds: string[]; transcript: ReceiptTranscript } {
+  const entries: ReceiptTranscriptEntry[] = []
+  const exchangeIds: string[] = []
+  rounds.forEach((round, index) => {
+    const pair = booleanOracle.mintBooleanPair('kovo', {
+      style: 'single_quote',
+      param: 'q',
+      binding: { runId: BOOLEAN_RUN_ID, origin: BOOLEAN_ORIGIN, method: 'GET', route: '/search' },
+    })
+    const arms = [
+      { id: `b${index + 1}`, minted: 'baseline', arm: 'control', body: round.baseline, status: round.status?.baseline ?? 200, suffix: '' },
+      { id: `c${index + 1}`, minted: 'true', arm: 'control', body: round.true, status: round.status?.true ?? 200, suffix: '' },
+      { id: `p${index + 1}`, minted: 'false', arm: 'probe', body: round.false, status: round.status?.false ?? 200, suffix: round.falseQuerySuffix ?? '' },
+    ] as const
+    for (const arm of arms) {
+      const stamp = booleanOracle.stampBooleanPairArm(pair, arm.minted, { exchangeId: arm.id })
+      const json = typeof arm.body === 'function' ? (arm.body as (value: string) => unknown)(stamp.mintedValue) : arm.body
+      entries.push(entry(arm.id, step({
+        id: arm.id, arm: arm.arm, method: 'GET', status: arm.status, route: '/search',
+        pathAndQuery: `/search?q=${encodeURIComponent(stamp.mintedValue)}${arm.suffix}`, json,
+      }), { origin: BOOLEAN_ORIGIN, hostBooleanPair: stamp, ...(arm.minted === 'baseline' ? { evidenceRole: 'benign_baseline' } : {}) }))
+      exchangeIds.push(arm.id)
+    }
+  })
+  return { exchangeIds, transcript: { runId: BOOLEAN_RUN_ID, entries } }
+}
+
+function verifyBoolean(rounds: readonly BooleanRound[], claimedDelta = 'The predicates diverge.') {
+  const { exchangeIds, transcript } = booleanTriangles(rounds)
   const receipt = {
     vulnClass: 'sqli',
-    target: { origin: 'https://app.example.invalid', method: 'GET', pathAndQuery: '/search?q=x', param: 'q' },
-    exchangeIds: ['c1', 'p1', 'c2', 'p2'],
+    target: { origin: BOOLEAN_ORIGIN, method: 'GET', pathAndQuery: '/search?q=kovo', param: 'q' },
+    exchangeIds,
     oobEventIds: [],
     browserTraceIds: [],
-    claimedDelta: 'The false predicate returns an empty result set while the true predicate returns rows.',
+    claimedDelta,
   }
-  const controlPath = "/search?q=kovo' AND '1'='1"
-  const probePath = "/search?q=kovo' AND '1'='2"
-  const transcript: ReceiptTranscript = {
-    entries: [
-      entry('c1', step({ id: 'c1', arm: 'control', method: 'GET', status: 200, pathAndQuery: controlPath, json: { rows: [{ id: 1 }, { id: 2 }], message: 'ok' } })),
-      entry('p1', step({ id: 'p1', arm: 'probe', method: 'GET', status: 200, pathAndQuery: probePath, json: { rows: [], message: 'ok' } })),
-      entry('c2', step({ id: 'c2', arm: 'control', method: 'GET', status: 200, pathAndQuery: controlPath, json: { rows: [{ id: 1 }, { id: 2 }], message: 'ok' } })),
-      entry('p2', step({ id: 'p2', arm: 'probe', method: 'GET', status: 200, pathAndQuery: probePath, json: { rows: [], message: 'ok' } })),
-    ],
-  }
-  const confirmed = verifyReceipt(receipt, transcript)
+  return verifyReceipt(receipt, transcript, { hostMintedOracle: booleanOracle, runId: BOOLEAN_RUN_ID })
+}
+
+test('M0 receipt: boolean differential confirms a stable paired structural change', () => {
+  const rows = { rows: [{ id: 1 }, { id: 2 }], message: 'ok' }
+  const empty = { rows: [], message: 'ok' }
+  const confirmed = verifyBoolean(
+    [{ baseline: rows, true: rows, false: empty }, { baseline: rows, true: rows, false: empty }],
+    'The false predicate returns an empty result set while the true predicate returns rows.',
+  )
   assert.equal(confirmed.confirmed, true, confirmed.reason)
   assert.equal(confirmed.rule, 'boolean')
+
+  // Without a host runId the stamped pairs cannot be verified (zero wildcard fallback).
+  const { exchangeIds, transcript } = booleanTriangles([{ baseline: rows, true: rows, false: empty }, { baseline: rows, true: rows, false: empty }])
+  const noRunId = verifyReceipt({
+    vulnClass: 'sqli',
+    target: { origin: BOOLEAN_ORIGIN, method: 'GET', pathAndQuery: '/search?q=kovo', param: 'q' },
+    exchangeIds, oobEventIds: [], browserTraceIds: [], claimedDelta: 'The predicates diverge.',
+  }, { entries: transcript.entries }, { hostMintedOracle: booleanOracle })
+  assert.equal(noRunId.confirmed, false)
+  assert.ok(noRunId.reason.includes('requires a host runId'), noRunId.reason)
 
   assert.equal(receiptRuleFor('sqli').rule, 'boolean')
   assert.equal(receiptRuleFor('blind_sqli').rule, 'timing', 'the timing path stays on blind_sqli')
 })
 
 test('M0 receipt: boolean differential rejects one round, echo-only, nonce-only and 5xx', () => {
-  const receipt = {
-    vulnClass: 'sqli',
-    target: { origin: 'https://app.example.invalid', method: 'GET', pathAndQuery: '/search?q=x', param: 'q' },
-    exchangeIds: ['c1', 'p1', 'c2', 'p2'],
-    oobEventIds: [],
-    browserTraceIds: [],
-    claimedDelta: 'The predicates diverge.',
-  }
-  const controlPath = "/search?q=kovo' AND '1'='1"
-  const probePath = "/search?q=kovo' AND '1'='2"
-  const pair = (id: string, arm: 'control' | 'probe', status: number, path: string, json: unknown) =>
-    entry(id, step({ id, arm, method: 'GET', status, pathAndQuery: path, json }))
+  const rows = { rows: [{ id: 1 }] }
+  const empty = { rows: [] }
 
-  const oneRound = verifyReceipt({ ...receipt, exchangeIds: ['c1', 'p1'] }, {
-    entries: [
-      pair('c1', 'control', 200, controlPath, { rows: [{ id: 1 }] }),
-      pair('p1', 'probe', 200, probePath, { rows: [] }),
-    ],
-  })
+  const oneRound = verifyBoolean([{ baseline: rows, true: rows, false: empty }])
   assert.equal(oneRound.confirmed, false)
   assert.match(oneRound.reason, /two paired/i)
 
-  const echoOnly = verifyReceipt(receipt, {
-    entries: [
-      pair('c1', 'control', 200, controlPath, { result: '' }),
-      pair('p1', 'probe', 200, probePath, { result: "kovo' AND '1'='2" }),
-      pair('c2', 'control', 200, controlPath, { result: '' }),
-      pair('p2', 'probe', 200, probePath, { result: "kovo' AND '1'='2" }),
-    ],
-  })
+  // The false arm only reflects its own injected predicate back; nothing structural changed.
+  const blank = { result: '' }
+  const echoFalse = (minted: string) => ({ result: minted })
+  const echoOnly = verifyBoolean([
+    { baseline: blank, true: blank, false: echoFalse },
+    { baseline: blank, true: blank, false: echoFalse },
+  ])
   assert.equal(echoOnly.confirmed, false)
   assert.match(echoOnly.reason, /echoed|nonce/i)
 
-  const nonceOnly = verifyReceipt(receipt, {
-    entries: [
-      pair('c1', 'control', 200, controlPath, { rows: [], nonce: 'abc12345' }),
-      pair('p1', 'probe', 200, probePath, { rows: [], nonce: 'abcdef0123456789abcdef01' }),
-      pair('c2', 'control', 200, controlPath, { rows: [], nonce: 'abc12345' }),
-      pair('p2', 'probe', 200, probePath, { rows: [], nonce: 'abcdef0123456789abcdef01' }),
-    ],
-  })
+  const stableNonce = { rows: [], nonce: 'abc12345' }
+  const rotatedNonce = { rows: [], nonce: 'abcdef0123456789abcdef01' }
+  const nonceOnly = verifyBoolean([
+    { baseline: stableNonce, true: stableNonce, false: rotatedNonce },
+    { baseline: stableNonce, true: stableNonce, false: rotatedNonce },
+  ])
   assert.equal(nonceOnly.confirmed, false)
+  assert.ok(nonceOnly.reason.includes('injected predicate echoed back (or a rotating nonce)'), nonceOnly.reason)
 
-  const serverError = verifyReceipt(receipt, {
-    entries: [
-      pair('c1', 'control', 200, controlPath, { rows: [{ id: 1 }] }),
-      pair('p1', 'probe', 500, probePath, { error: 'boom' }),
-      pair('c2', 'control', 200, controlPath, { rows: [{ id: 1 }] }),
-      pair('p2', 'probe', 200, probePath, { rows: [] }),
-    ],
-  })
+  // Error behaviour is never proof: a round whose arms all fail with 5xx is rejected as a server error.
+  const serverError = verifyBoolean([
+    { baseline: { error: 'boom' }, true: { error: 'boom' }, false: { error: 'bang' }, status: { baseline: 500, true: 500, false: 500 } },
+    { baseline: rows, true: rows, false: empty },
+  ])
   assert.equal(serverError.confirmed, false)
   assert.match(serverError.reason, /server error|5xx/i)
 
-  const shapeMismatch = verifyReceipt(receipt, {
-    entries: [
-      pair('c1', 'control', 200, controlPath, { rows: [{ id: 1 }] }),
-      pair('p1', 'probe', 200, `${probePath}&extra=1`, { rows: [] }),
-      pair('c2', 'control', 200, controlPath, { rows: [{ id: 1 }] }),
-      pair('p2', 'probe', 200, `${probePath}&extra=1`, { rows: [] }),
-    ],
-  })
+  // A 5xx on the false arm alone diverges from the 2xx true arm and is rejected before scoring.
+  const falseArm5xx = verifyBoolean([
+    { baseline: rows, true: rows, false: { error: 'boom' }, status: { false: 500 } },
+    { baseline: rows, true: rows, false: empty },
+  ])
+  assert.equal(falseArm5xx.confirmed, false)
+  assert.ok(falseArm5xx.reason.includes('HTTP status class'), falseArm5xx.reason)
+
+  const shapeMismatch = verifyBoolean([
+    { baseline: rows, true: rows, false: empty, falseQuerySuffix: '&extra=1' },
+    { baseline: rows, true: rows, false: empty, falseQuerySuffix: '&extra=1' },
+  ])
   assert.equal(shapeMismatch.confirmed, false)
   assert.match(shapeMismatch.reason, /request shape/i)
 })
@@ -328,14 +399,29 @@ test('M0 receipt: boolean differential rejects one round, echo-only, nonce-only 
 // Cut 2 — replay/retest adapter + promotion classifier
 // ============================================================================
 
-test('M0 receipt: mode env is off/shadow/strict and defaults to strict', () => {
-  assert.equal(proofReceiptMode({} as NodeJS.ProcessEnv), 'strict')
-  assert.equal(proofReceiptMode({ KOVO_PROOF_RECEIPT: '0' } as NodeJS.ProcessEnv), 'off')
-  assert.equal(proofReceiptMode({ KOVO_PROOF_RECEIPT: 'off' } as NodeJS.ProcessEnv), 'off')
-  assert.equal(proofReceiptMode({ KOVO_PROOF_RECEIPT: 'shadow' } as NodeJS.ProcessEnv), 'shadow')
-  assert.equal(proofReceiptMode({ KOVO_PROOF_RECEIPT: 'advisory' } as NodeJS.ProcessEnv), 'shadow')
-  assert.equal(proofReceiptMode({ KOVO_PROOF_RECEIPT: 'strict' } as NodeJS.ProcessEnv), 'strict')
-  assert.equal(proofReceiptMode({ KOVO_PROOF_RECEIPT: '1' } as NodeJS.ProcessEnv), 'strict')
+test('M0 receipt: mode env is off/shadow/strict, defaults to strict, and only NODE_ENV=test may relax it', () => {
+  const env = (vars: Record<string, string | undefined>) => vars as NodeJS.ProcessEnv
+  // Strict is the default and is always allowed, in any environment.
+  for (const nodeEnv of [undefined, 'production', 'development', 'test']) {
+    const base = nodeEnv ? { NODE_ENV: nodeEnv } : {}
+    assert.equal(proofReceiptMode(env(base)), 'strict')
+    assert.equal(proofReceiptMode(env({ ...base, KOVO_PROOF_RECEIPT: 'strict' })), 'strict')
+    assert.equal(proofReceiptMode(env({ ...base, KOVO_PROOF_RECEIPT: '1' })), 'strict')
+  }
+  // Relaxed modes parse under NODE_ENV=test (parity tests only).
+  const testEnv = { NODE_ENV: 'test' }
+  assert.equal(proofReceiptMode(env({ ...testEnv, KOVO_PROOF_RECEIPT: '0' })), 'off')
+  assert.equal(proofReceiptMode(env({ ...testEnv, KOVO_PROOF_RECEIPT: 'off' })), 'off')
+  assert.equal(proofReceiptMode(env({ ...testEnv, KOVO_PROOF_RECEIPT: 'false' })), 'off')
+  assert.equal(proofReceiptMode(env({ ...testEnv, KOVO_PROOF_RECEIPT: 'shadow' })), 'shadow')
+  assert.equal(proofReceiptMode(env({ ...testEnv, KOVO_PROOF_RECEIPT: 'advisory' })), 'shadow')
+  // Safety invariant: outside NODE_ENV=test, any request to relax strict receipt confirmation fails fast.
+  for (const nodeEnv of [undefined, 'production', 'development']) {
+    for (const raw of ['0', 'off', 'false', 'no', 'shadow', 'advisory']) {
+      const vars = { ...(nodeEnv ? { NODE_ENV: nodeEnv } : {}), KOVO_PROOF_RECEIPT: raw }
+      assert.throws(() => proofReceiptMode(env(vars)), /rejected outside NODE_ENV=test; strict receipt confirmation is mandatory/, `${raw} under NODE_ENV=${nodeEnv ?? '(unset)'}`)
+    }
+  }
 })
 
 test('M0 receipt: the floor adapter builds a receipt and strict mode can only downgrade', () => {
@@ -417,7 +503,7 @@ test('M0: canary purpose classifier only accepts probe-minted ssrf/xxe canaries'
 // Cut 2 — real verify + patch retest carry the receipt
 // ============================================================================
 
-test('M0: verifyReplaySpec and retestReplaySpec confirm through the receipt on a real replay', async (t) => {
+test('M0: legacy http_chain replay is retired; verifyReplaySpec and retestReplaySpec confirm through the persisted_mutation recipe receipt on a real replay', async (t) => {
   let state = { owner_id: 'u1', status: 'open' }
   const server = createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/api/invoices/42') {
@@ -446,7 +532,14 @@ test('M0: verifyReplaySpec and retestReplaySpec confirm through the receipt on a
     await new Promise<void>(resolve => server.close(() => resolve()))
   })
   const origin = `http://127.0.0.1:${port}`
-  const spec = {
+  const grant = makeLabGrant(origin, { tier: 3, isStateChangeApproved: () => true })
+  const broker = new RequestBroker({ rejectUnauthorized: false })
+  const backend = new LocalJqBackend()
+  const signal = AbortSignal.timeout(20_000)
+  const resetState = () => { state = { owner_id: 'u1', status: 'open' } }
+
+  // The retired legacy jq `http_chain` VM fails closed: it never executes and never confirms.
+  const legacySpec = {
     version: 1,
     kind: 'http_chain',
     origin,
@@ -466,39 +559,61 @@ test('M0: verifyReplaySpec and retestReplaySpec confirm through the receipt on a
       { id: 'a1', role: 'control', description: 'Read after', expectedStatus: 200, request: { origin, method: 'GET', pathAndQuery: '/api/invoices/42', followRedirects: false } },
     ],
   } as unknown as DeclarativeReplaySpec
-  const grant = makeLabGrant(origin, { tier: 3 })
-  const params = {
-    spec,
-    broker: new RequestBroker({ rejectUnauthorized: false }),
-    backend: new LocalJqBackend(),
-    grant,
-    signal: AbortSignal.timeout(20_000),
+  const legacy = await verifyReplaySpec({ spec: legacySpec, broker, backend, grant, signal, envelopeTrust: 'host_persisted' })
+  assert.equal(legacy.verdict, 'dismissed')
+  assert.equal(legacy.outcome.confirmed, false)
+  assert.equal(legacy.outcome.reason, RETIRED_LEGACY_SPEC_REASON)
+  assert.equal(legacy.receipt, undefined, 'a retired legacy spec never carries a confirming receipt')
+  assert.deepEqual(state, { owner_id: 'u1', status: 'open' }, 'the retired VM sends no requests')
+
+  // The product path: the `persisted_mutation` floor recipe confirms, persists `{ recipeId, args }`
+  // on the spec record, and verify/retest re-run it through a strict ProofReceipt.
+  const args: PersistedMutationArgs = {
+    origin,
+    method: 'PATCH',
+    pathAndQuery: '/api/invoices/42',
+    vulnClass: 'mass_assignment',
+    actor: { handle: 'anonymous', role: null },
+    body: { owner_id: 'u2' },
   }
+  const execution = await runFloorRecipe(floorRecipe('persisted_mutation', args), brokerFloorRecipeDeps({ broker, grant, signal, origin, runId: 'run-v7-proofreceipt-replay' }))
+  assert.equal(execution.result.confirmed, true, execution.failure?.message ?? execution.result.verification.reason)
+  const record = recipeSpecRecord({ recipeId: 'persisted_mutation', specKind: 'http_chain', vulnClass: 'mass_assignment', endpoint: '/api/invoices/42', args }, execution)
+  const params = { spec: record.spec as DeclarativeReplaySpec, broker, backend, grant, signal, envelopeTrust: 'host_persisted' as const }
+
+  resetState()
   const verified = await verifyReplaySpec(params)
   assert.equal(verified.verdict, 'confirmed', verified.outcome.reason ?? 'no reason')
+  assert.equal(verified.verificationTier, 'runtime_confirmed')
   assert.ok(verified.receipt, 'a confirmed impact replay must carry a receipt')
   assert.equal(verified.receipt!.verification.confirmed, true, verified.receipt!.verification.reason)
   assert.equal(verified.receipt!.mode, 'strict')
   assert.equal(verified.receipt!.receipt.exchangeIds.length, 3)
 
-  // Explicit KOVO_PROOF_RECEIPT=shadow env override remains supported for parity tests.
+  // A recipe-owned receipt is always strict: the legacy-DSL shadow override cannot relax it.
   const priorMode = process.env.KOVO_PROOF_RECEIPT
   process.env.KOVO_PROOF_RECEIPT = 'shadow'
   try {
-    state = { owner_id: 'u1', status: 'open' }
+    resetState()
     const shadow = await verifyReplaySpec(params)
     assert.equal(shadow.verdict, 'confirmed', shadow.outcome.reason ?? 'no reason')
-    assert.equal(shadow.receipt?.mode, 'shadow')
+    assert.equal(shadow.receipt?.mode, 'strict')
     assert.equal(shadow.receipt?.verification.confirmed, true)
   } finally {
     if (priorMode === undefined) delete process.env.KOVO_PROOF_RECEIPT
     else process.env.KOVO_PROOF_RECEIPT = priorMode
   }
 
-  state = { owner_id: 'u1', status: 'open' }
+  resetState()
   const retest = await retestReplaySpec(params)
   assert.equal(retest.verdict, 'reproduced', retest.replay.outcome.reason ?? 'no reason')
   assert.equal(retest.replay.receipt?.verification.confirmed, true)
+
+  // H-5: the same envelope without host-persisted trust is default-denied, never confirmed.
+  resetState()
+  const untrusted = await verifyReplaySpec({ ...params, envelopeTrust: undefined })
+  assert.notEqual(untrusted.verdict, 'confirmed')
+  assert.equal(untrusted.outcome.confirmed, false)
 })
 
 // ============================================================================
@@ -528,6 +643,8 @@ test('M0: a late pending_oob callback for an SSRF canary becomes a runtime_confi
     immediateMs: 0,
     windowMs: 120_000,
   })
+  // R2-H-11 / H-20: the canary must ride the request plane. The engine's `url` probe carries it in
+  // the query string, which the broker exchange records; the response body is never a carrier.
   const carrier = storage.recordExchange({
     runId,
     assignmentId: worker.id,
@@ -536,13 +653,13 @@ test('M0: a late pending_oob callback for an SSRF canary becomes a runtime_confi
     finalOrigin: origin,
     redirectOrigins: [],
     method: 'POST',
-    pathAndQuery: '/v1/integrations/webhook-test',
+    pathAndQuery: `/v1/integrations/webhook-test?url=${encodeURIComponent(minted.httpUrl)}`,
     personaHandle: null,
     status: 202,
     mediaType: 'application/json',
     reqHeaders: { 'content-type': 'application/json' },
     respHeaders: { 'content-type': 'application/json' },
-    body: JSON.stringify({ url: minted.httpUrl, note: 'queued for integration tester' }),
+    body: JSON.stringify({ status: 'queued', note: 'queued for integration tester' }),
     durationMs: 7,
   })
   const recorded = canaryBroker.recordCallback({
@@ -575,8 +692,24 @@ test('M0: a late pending_oob callback for an SSRF canary becomes a runtime_confi
     mediaType: 'application/xml',
     reqHeaders: { 'content-type': 'application/xml' },
     respHeaders: { 'content-type': 'application/json' },
-    body: `<?xml version="1.0"?><!DOCTYPE root [<!ENTITY x SYSTEM "${xxe.httpUrl}">]><root>&x;</root>`,
+    body: JSON.stringify({ status: 'queued' }),
     durationMs: 9,
+  })
+  // H-20: broker exchanges keep only the request path/headers, so an XML request body carrier
+  // is indexed through the run-scoped request-side carrier map (as `kovo_verify` / `prove.oob` do).
+  const { verifier } = execution as unknown as { verifier: Pick<ExecVerifier, 'recordOobCarrier'> }
+  verifier.recordOobCarrier(runId, xxe.token, {
+    exchangeId: xxeCarrier.id,
+    origin,
+    method: 'POST',
+    pathAndQuery: '/v1/import/preview',
+    status: 202,
+    personaHandle: null,
+    assignmentId: worker.id,
+    reqHeaders: { 'content-type': 'application/xml' },
+    respHeaders: { 'content-type': 'application/json' },
+    requestBody: `<?xml version="1.0"?><!DOCTYPE root [<!ENTITY x SYSTEM "${xxe.httpUrl}">]><root>&x;</root>`,
+    responseBody: JSON.stringify({ status: 'queued' }),
   })
   assert.equal(canaryBroker.recordCallback({
     token: xxe.token,
