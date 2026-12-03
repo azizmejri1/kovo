@@ -11,6 +11,11 @@
 #     local shell variable.
 #   * Remote scripts travel as base64 in the SSH command (no secrets in them); values are `printf %q`-quoted and
 #     the host alias is validated strictly (`ssh ... -- <host>`), so no ssh option / shell injection is possible.
+#   * Model profiles (multi-profile mode, the default when $KOVO_DATA_DIR holds >= 1 enabled profile with an owner-only
+#     credential and no --key-file / --single-openrouter / --model is given): every enabled profile + its secret is
+#     serialized in memory by a local node:sqlite reader and piped straight into SSH stdin, landing in a remote 0600
+#     bundle file in the same trap-removed 0700 dir; --run-oss hands it to oss-dogfood-vm.sh --profiles-bundle and
+#     --run-bench seeds it into the ephemeral data dir. Only profile names/priorities are ever printed.
 #   * Only secret-free result files come back: scorecard.json (--run-oss) or report.json + findings.json
 #     (--run-bench), written 0600 into a 0700 local --out-dir outside any git working tree.
 #
@@ -43,6 +48,7 @@ readonly LAB_SEGMENT_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
 readonly LAB_SSH_BIN_RE='^[A-Za-z0-9._/-]+$'
 readonly LAB_KEY_TRANSFER="ssh-stdin-0600-ephemeral"
 readonly LAB_KEY_MAX_BYTES=8192
+readonly LAB_BUNDLE_MAX_BYTES=262144
 readonly LAB_PULL_MAX_BYTES=67108864
 readonly LAB_MIN_MEM_GIB=13
 readonly LAB_MIN_DISK_GIB=60
@@ -64,6 +70,10 @@ LAB_OUT_DIR=""
 LAB_FWD=()
 LAB_NEEDS_KEY=0
 LAB_KEY_SOURCE=""
+LAB_PROFILE_MODE="none"
+LAB_SINGLE_OPENROUTER=0
+LAB_PROFILES_DIR=""
+LAB_PROFILE_MANIFEST=""
 LAB_BENCH_MODE="no-llm"
 LAB_CASSETTE=""
 LAB_SHA=""
@@ -107,6 +117,12 @@ Options:
                            created 0700; must be OUTSIDE any git working tree.
   --key-file <path>        Local owner-only (0600) OpenRouter key file. Default: $KOVO_OPENROUTER_KEY_FILE, else the
                            enabled OpenRouter profile credential in $KOVO_DATA_DIR (~/guardian-data)/credentials/.
+                           Passing it selects single-openrouter seeding.
+  --profiles-from-data-dir <dir>
+                           Force multi-profile seeding from <dir>/kovo.sqlite (default when $KOVO_DATA_DIR holds >= 1
+                           enabled profile with an owner-only credential): every enabled profile, priority DESC, is
+                           streamed as one bundle over SSH stdin into a remote 0600 ephemeral file (trap-removed).
+  --single-openrouter      Force the legacy single OpenRouter key (also implied by --key-file and --run-oss --model).
   --no-sync                Skip the repo sync (run whatever is checked out on the lab box).
   --dry-run                Print the JSON plan (host, mode, remoteDir, commands, keyTransfer, ...) and exit:
                            no SSH, no key read, no local or remote disk writes.
@@ -159,6 +175,9 @@ lab_parse_args() {
       --remote-dir) need_value "$1" "${2-}"; LAB_REMOTE_DIR="$2"; shift 2 ;;
       --out-dir) need_value "$1" "${2-}"; LAB_OUT_DIR="$2"; shift 2 ;;
       --key-file) need_value "$1" "${2-}"; KEY_FILE="$2"; shift 2 ;;
+      --profiles-from-data-dir) need_value "$1" "${2-}"; LAB_PROFILES_DIR="$2"; shift 2 ;;
+      --single-openrouter) LAB_SINGLE_OPENROUTER=1; shift ;;
+      --profiles-bundle) usage_error "--profiles-bundle is managed by remote-lab-exec on the lab box and cannot be forwarded." ;;
       --no-sync) LAB_NO_SYNC=1; shift ;;
       --dry-run) LAB_DRY_RUN=1; shift ;;
       *)
@@ -191,6 +210,42 @@ lab_parse_args() {
   done
 }
 
+# Mirrors oss-dogfood-vm.sh oss_resolve_profile_seed_mode on the LOCAL side (the lab box never sees $KOVO_DATA_DIR):
+# explicit single-profile signals keep the legacy key path; otherwise the local data dir's enabled profiles win.
+lab_resolve_profile_mode() {
+  local explicit_single=0 count=0
+  if [[ -n "$KEY_FILE" || -n "${KOVO_OPENROUTER_KEY_FILE:-}" || "$LAB_SINGLE_OPENROUTER" -eq 1 ]]; then explicit_single=1; fi
+  if [[ "$LAB_MODE" == run-oss ]] && lab_in_list --model "${LAB_FWD[@]}"; then explicit_single=1; fi
+  if [[ -n "$LAB_PROFILES_DIR" ]]; then
+    [[ "$explicit_single" -eq 0 ]] \
+      || usage_error "--profiles-from-data-dir cannot be combined with --key-file / \$KOVO_OPENROUTER_KEY_FILE / --single-openrouter / --model."
+    [[ "$LAB_PROFILES_DIR" != *$'\n'* ]] || usage_error "Invalid --profiles-from-data-dir path."
+    command -v node >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 \
+      || { log "--profiles-from-data-dir needs node (node:sqlite) and jq locally."; exit 3; }
+    LAB_PROFILE_MANIFEST="$(oss_profile_manifest "$LAB_PROFILES_DIR")"
+    count="$(jq -r '.profiles | length' <<<"${LAB_PROFILE_MANIFEST:-"{}"}" 2>/dev/null || echo 0)"
+    if [[ ! "$count" =~ ^[0-9]+$ ]] || (( count < 1 )); then
+      log "--profiles-from-data-dir $LAB_PROFILES_DIR: no enabled model profile with a readable owner-only credential."
+      exit 3
+    fi
+    LAB_PROFILE_MODE="multi-profile"
+    LAB_KEY_SOURCE="--profiles-from-data-dir enabled model profiles (multi-profile bundle, priority DESC)"
+    return 0
+  fi
+  if [[ "$explicit_single" -eq 0 ]]; then
+    LAB_PROFILE_MANIFEST="$(oss_profile_manifest "$KOVO_HOST_DATA_DIR")"
+    count="$(jq -r '.profiles | length' <<<"${LAB_PROFILE_MANIFEST:-"{}"}" 2>/dev/null || echo 0)"
+    if [[ "$count" =~ ^[0-9]+$ ]] && (( count >= 1 )); then
+      LAB_PROFILES_DIR="$KOVO_HOST_DATA_DIR"
+      LAB_PROFILE_MODE="multi-profile"
+      LAB_KEY_SOURCE="KOVO_DATA_DIR enabled model profiles (multi-profile bundle, priority DESC)"
+      return 0
+    fi
+  fi
+  LAB_PROFILE_MANIFEST=""
+  LAB_PROFILE_MODE="single-openrouter"
+}
+
 lab_validate_args() {
   [[ -n "$LAB_HOST" ]] || usage_error "--host <alias> is required."
   [[ "$LAB_HOST" =~ $LAB_HOST_RE && "$LAB_HOST" != *..* ]] \
@@ -213,13 +268,19 @@ lab_validate_args() {
       if [[ -n "$LAB_CASSETTE" && "$LAB_NEEDS_KEY" -eq 0 ]]; then usage_error "--record-cassettes needs --mode agentic|both."; fi
       ;;
     *)
-      [[ "$LAB_NO_SYNC" -eq 0 && -z "$LAB_OUT_DIR" && -z "$KEY_FILE" ]] \
-        || usage_error "--no-sync / --out-dir / --key-file only apply to --run-oss / --run-bench."
+      [[ "$LAB_NO_SYNC" -eq 0 && -z "$LAB_OUT_DIR" && -z "$KEY_FILE" && -z "$LAB_PROFILES_DIR" && "$LAB_SINGLE_OPENROUTER" -eq 0 ]] \
+        || usage_error "--no-sync / --out-dir / --key-file / --profiles-from-data-dir / --single-openrouter only apply to --run-oss / --run-bench."
       ;;
   esac
 
+  if [[ "$LAB_NEEDS_KEY" -eq 0 && ( -n "$LAB_PROFILES_DIR" || "$LAB_SINGLE_OPENROUTER" -eq 1 ) ]]; then
+    usage_error "--profiles-from-data-dir / --single-openrouter need --run-oss or --run-bench --mode agentic|both."
+  fi
   if [[ "$LAB_NEEDS_KEY" -eq 1 ]]; then
     [[ "$KEY_FILE" != *$'\n'* ]] || usage_error "Invalid --key-file path."
+    lab_resolve_profile_mode
+  fi
+  if [[ "$LAB_NEEDS_KEY" -eq 1 && "$LAB_PROFILE_MODE" == single-openrouter ]]; then
     if [[ -n "$KEY_FILE" ]]; then
       LAB_KEY_SOURCE="--key-file"
     elif [[ -n "${KOVO_OPENROUTER_KEY_FILE:-}" ]]; then
@@ -369,6 +430,7 @@ lab_probe_script() {
 lab_run_preamble() {
   lab_remote_prelude
   printf 'LAB_NEEDS_KEY=%q\nLAB_NO_SYNC=%q\nLAB_KEY_MAX_BYTES=%q\n' "$LAB_NEEDS_KEY" "$LAB_NO_SYNC" "$LAB_KEY_MAX_BYTES"
+  printf 'LAB_PROFILE_MODE=%q\nLAB_BUNDLE_MAX_BYTES=%q\n' "$LAB_PROFILE_MODE" "$LAB_BUNDLE_MAX_BYTES"
   printf 'LAB_FWD=('
   [[ ${#LAB_FWD[@]} -eq 0 ]] || printf ' %q' "${LAB_FWD[@]}"
   printf ' )\n'
@@ -380,7 +442,14 @@ LAB_KEY_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/kovo-lab-key.XXXXXXXX")"
 trap 'rm -rf -- "$LAB_KEY_DIR"' EXIT
 trap 'exit 130' INT TERM HUP
 REMOTE_KEY_FILE=""
-if [[ "$LAB_NEEDS_KEY" == 1 ]]; then
+REMOTE_PROFILES_BUNDLE=""
+if [[ "$LAB_NEEDS_KEY" == 1 && "$LAB_PROFILE_MODE" == multi-profile ]]; then
+  # Multi-profile failover chain: the JSON bundle (secrets inside) lands only in this 0600 file (trap-removed dir).
+  REMOTE_PROFILES_BUNDLE="$LAB_KEY_DIR/profiles.bundle.json"
+  ( umask 077 && head -c "$LAB_BUNDLE_MAX_BYTES" > "$REMOTE_PROFILES_BUNDLE" )
+  chmod 600 -- "$REMOTE_PROFILES_BUNDLE"
+  [[ -s "$REMOTE_PROFILES_BUNDLE" ]] || { lab_say "empty model-profile bundle on stdin"; exit 3; }
+elif [[ "$LAB_NEEDS_KEY" == 1 ]]; then
   REMOTE_KEY_FILE="$LAB_KEY_DIR/openrouter.key"
   ( umask 077 && head -c "$LAB_KEY_MAX_BYTES" > "$REMOTE_KEY_FILE" )
   chmod 600 -- "$REMOTE_KEY_FILE"
@@ -398,7 +467,8 @@ lab_run_oss_script() {
 LAB_VM_TMP="$HOME/.cache/kovo/vm-tmp"
 mkdir -p -- "$LAB_VM_TMP" && chmod 700 -- "$LAB_VM_TMP"
 rc=0
-TMPDIR="$LAB_VM_TMP" bash scripts/oss-dogfood-vm.sh "${LAB_FWD[@]}" --out-dir "$LAB_RUN_DIR" --key-file "$REMOTE_KEY_FILE" || rc=$?
+if [[ -n "$REMOTE_PROFILES_BUNDLE" ]]; then LAB_SEED_ARGS=(--profiles-bundle "$REMOTE_PROFILES_BUNDLE"); else LAB_SEED_ARGS=(--key-file "$REMOTE_KEY_FILE"); fi
+TMPDIR="$LAB_VM_TMP" bash scripts/oss-dogfood-vm.sh "${LAB_FWD[@]}" --out-dir "$LAB_RUN_DIR" "${LAB_SEED_ARGS[@]}" || rc=$?
 exit "$rc"
 EOF
 }
@@ -407,6 +477,7 @@ lab_run_bench_script() {
   lab_run_preamble
   printf 'LAB_CASSETTE=%q\nLAB_MODEL_NAME=%q\nLAB_MODEL_ENDPOINT=%q\nLAB_MODEL_ID=%q\nLAB_MODEL_PROTOCOL=%q\n' \
     "$LAB_CASSETTE" "$MODEL_NAME" "$MODEL_ENDPOINT" "$MODEL_ID" "$MODEL_PROTOCOL"
+  if [[ "$LAB_PROFILE_MODE" == multi-profile ]]; then printf 'LAB_SEED_PROFILES_JS=%q\n' "$(oss_seed_profiles_js)"; fi
   cat <<'EOF'
 want="$(sha256sum package-lock.json | cut -d' ' -f1)"
 stamp="node_modules/.kovo-lab-lock.sha256"
@@ -416,7 +487,23 @@ if [[ ! -f "$stamp" || "$(cat -- "$stamp")" != "$want" ]]; then
   printf '%s\n' "$want" > "$stamp"
 fi
 LAB_BENCH_ARGS=(run "${LAB_FWD[@]}" --out-dir "$LAB_RUN_DIR/out")
-if [[ "$LAB_NEEDS_KEY" == 1 ]]; then
+if [[ -n "$REMOTE_PROFILES_BUNDLE" ]]; then
+  # Ephemeral data dir holding the whole failover chain (priority DESC): bundle via stdin only, then removed.
+  LAB_DATA_DIR="$LAB_KEY_DIR/data"
+  seed_out="$(SMOKE_DATA_DIR="$LAB_DATA_DIR" KOVO_SEED_APP_ROOT="$LAB_REPO" \
+    node --input-type=module -e "$LAB_SEED_PROFILES_JS" < "$REMOTE_PROFILES_BUNDLE" | tail -n 1)" || true
+  rm -f -- "$REMOTE_PROFILES_BUNDLE"
+  if ! jq -e '.ok == true' >/dev/null 2>&1 <<<"$seed_out"; then
+    lab_say "model profile seeding failed: $(jq -r '.error // ([.failed[]? | .name] | join(", ") | "no profile seeded: " + .)' <<<"$seed_out" 2>/dev/null | cut -c1-240)"
+    exit 1
+  fi
+  lab_say "seeded $(jq -r '.seeded | length' <<<"$seed_out") model profile(s) (priority DESC): $(jq -r '[.seeded[] | "\(.name) (\(.priority))"] | join(", ")' <<<"$seed_out")"
+  if [[ "$(jq -r '(.failed // []) | length' <<<"$seed_out")" != 0 ]]; then
+    lab_say "model profiles NOT seeded: $(jq -r '[.failed[] | "\(.name) (\(.priority))"] | join(", ")' <<<"$seed_out")"
+  fi
+  LAB_BENCH_ARGS+=(--data-dir "$LAB_DATA_DIR")
+  [[ -z "$LAB_CASSETTE" ]] || LAB_BENCH_ARGS+=(--record-cassettes "$LAB_RUN_DIR/$LAB_CASSETTE")
+elif [[ "$LAB_NEEDS_KEY" == 1 ]]; then
   # Ephemeral data dir holding ONE OpenRouter profile; the key is read from the 0600 file via stdin, then removed.
   LAB_DATA_DIR="$LAB_KEY_DIR/data"
   seed_out="$(LAB_DATA_DIR="$LAB_DATA_DIR" LAB_REPO="$LAB_REPO" SMOKE_MODEL_NAME="$LAB_MODEL_NAME" \
@@ -490,16 +577,25 @@ lab_plan_commands() {
   fi
   case "$LAB_MODE" in
     run-oss)
-      printf '%s\n' "$s 'REMOTE_KEY_FILE=\$(mktemp 0600 in mktemp -d 0700; trap rm EXIT) <- ssh stdin; cd $LAB_REMOTE_DIR/repo && TMPDIR=\"\$HOME/.cache/kovo/vm-tmp\" bash scripts/oss-dogfood-vm.sh $fwd --out-dir $LAB_REMOTE_DIR/runs/$LAB_RUN_ID --key-file \"\$REMOTE_KEY_FILE\"' < <local key file>"
+      if [[ "$LAB_PROFILE_MODE" == multi-profile ]]; then
+        printf '%s\n' "$s 'REMOTE_PROFILES_BUNDLE=\$(0600 file in mktemp -d 0700; trap rm EXIT) <- ssh stdin; cd $LAB_REMOTE_DIR/repo && TMPDIR=\"\$HOME/.cache/kovo/vm-tmp\" bash scripts/oss-dogfood-vm.sh $fwd --out-dir $LAB_REMOTE_DIR/runs/$LAB_RUN_ID --profiles-bundle \"\$REMOTE_PROFILES_BUNDLE\"' < <in-memory model-profile bundle (priority DESC)>"
+      else
+        printf '%s\n' "$s 'REMOTE_KEY_FILE=\$(mktemp 0600 in mktemp -d 0700; trap rm EXIT) <- ssh stdin; cd $LAB_REMOTE_DIR/repo && TMPDIR=\"\$HOME/.cache/kovo/vm-tmp\" bash scripts/oss-dogfood-vm.sh $fwd --out-dir $LAB_REMOTE_DIR/runs/$LAB_RUN_ID --key-file \"\$REMOTE_KEY_FILE\"' < <local key file>"
+      fi
       ;;
     run-bench)
-      local key_part="" data_part=""
-      if [[ "$LAB_NEEDS_KEY" -eq 1 ]]; then
+      local key_part="" data_part="" stdin_part="< <local key file>"
+      if [[ "$LAB_NEEDS_KEY" -eq 1 && "$LAB_PROFILE_MODE" == multi-profile ]]; then
+        key_part="REMOTE_PROFILES_BUNDLE=\$(0600 file in mktemp -d 0700; trap rm EXIT) <- ssh stdin; seed every profile (priority DESC) into an ephemeral data dir; "
+        stdin_part="< <in-memory model-profile bundle (priority DESC)>"
+      elif [[ "$LAB_NEEDS_KEY" -eq 1 ]]; then
         key_part="REMOTE_KEY_FILE=\$(mktemp 0600 in mktemp -d 0700; trap rm EXIT) <- ssh stdin; seed ephemeral data dir from it; "
+      fi
+      if [[ "$LAB_NEEDS_KEY" -eq 1 ]]; then
         data_part=" --data-dir <ephemeral data dir>"
         [[ -z "$LAB_CASSETTE" ]] || data_part+=" --record-cassettes $LAB_REMOTE_DIR/runs/$LAB_RUN_ID/$LAB_CASSETTE"
       fi
-      printf '%s\n' "$s '${key_part}cd $LAB_REMOTE_DIR/repo && npm ci --ignore-scripts (only when package-lock.json changed) && node scripts/kovo-bench.ts run $fwd --out-dir $LAB_REMOTE_DIR/runs/$LAB_RUN_ID/out$data_part'${key_part:+ < <local key file>}"
+      printf '%s\n' "$s '${key_part}cd $LAB_REMOTE_DIR/repo && npm ci --ignore-scripts (only when package-lock.json changed) && node scripts/kovo-bench.ts run $fwd --out-dir $LAB_REMOTE_DIR/runs/$LAB_RUN_ID/out$data_part'${key_part:+ $stdin_part}"
       ;;
   esac
   if [[ "$LAB_MODE" == run-* ]]; then
@@ -516,14 +612,21 @@ lab_print_plan() {
   if [[ "$LAB_MODE" == sync-repo || ( "$LAB_MODE" == run-* && "$LAB_NO_SYNC" -eq 0 ) ]]; then sync="git-bundle-stdin"; fi
   pulls_json="$(lab_pull_list | jq -R . | jq -sc .)"
   commands_json="$(lab_plan_commands | jq -R . | jq -sc .)"
+  local profiles_json='[]' skipped_json='[]'
+  if [[ -n "$LAB_PROFILE_MANIFEST" ]]; then
+    profiles_json="$(jq -c '[.profiles[] | {name, priority}]' <<<"$LAB_PROFILE_MANIFEST")"
+    skipped_json="$(jq -c '[.skipped[] | {name, priority, reason}]' <<<"$LAB_PROFILE_MANIFEST")"
+  fi
   if [[ ${#LAB_FWD[@]} -gt 0 ]]; then fwd_json="$(printf '%s\n' "${LAB_FWD[@]}" | jq -R . | jq -sc .)"; else fwd_json='[]'; fi
   jq -n \
     --arg host "$LAB_HOST" --arg mode "$LAB_MODE" --arg remoteDir "$LAB_REMOTE_DIR" --arg commit "$LAB_SHA" \
     --argjson dirty "$LAB_DIRTY" --arg sync "$sync" --arg keyTransfer "$key_transfer" --arg keySource "$LAB_KEY_SOURCE" \
-    --arg runId "$LAB_RUN_ID" --arg outDir "$LAB_OUT_DIR" \
+    --arg runId "$LAB_RUN_ID" --arg outDir "$LAB_OUT_DIR" --arg profileSeedMode "$LAB_PROFILE_MODE" \
+    --argjson profiles "$profiles_json" --argjson profilesSkipped "$skipped_json" \
     --argjson forwardedArgs "$fwd_json" --argjson pull "$pulls_json" --argjson commands "$commands_json" \
     '{dryRun: true, host: $host, mode: $mode, remoteDir: $remoteDir, commit: $commit, uncommittedChangesNotSynced: $dirty,
       sync: $sync, keyTransfer: $keyTransfer, keySource: (if $keySource == "" then null else $keySource end),
+      profileSeedMode: $profileSeedMode, profiles: $profiles, profilesSkipped: $profilesSkipped,
       forwardedArgs: $forwardedArgs,
       remoteRunDir: (if ($mode | startswith("run-")) then ($remoteDir + "/runs/" + $runId) else null end),
       outDir: (if $outDir == "" then null else $outDir end), pull: $pull, commands: $commands}'
@@ -596,7 +699,9 @@ lab_pull() {
 
 lab_run() {
   local rc=0 pulled=0 rel script
-  if [[ "$LAB_NEEDS_KEY" -eq 1 ]]; then
+  if [[ "$LAB_NEEDS_KEY" -eq 1 && "$LAB_PROFILE_MODE" == multi-profile ]]; then
+    log "model profiles: multi-profile seeding from $LAB_PROFILES_DIR, $(jq -r '.profiles | length' <<<"$LAB_PROFILE_MANIFEST") enabled (priority DESC): $(oss_profile_summary <<<"$LAB_PROFILE_MANIFEST") (values redacted; one bundle streamed over SSH stdin)"
+  elif [[ "$LAB_NEEDS_KEY" -eq 1 ]]; then
     discover_key_file
     log "openrouter key: $KEY_FILE (value redacted; streamed over SSH stdin)"
   fi
@@ -604,7 +709,10 @@ lab_run() {
   [[ "$LAB_NO_SYNC" -eq 1 ]] || lab_sync_repo
   if [[ "$LAB_MODE" == run-oss ]]; then script="$(lab_run_oss_script)"; else script="$(lab_run_bench_script)"; fi
   log "running $LAB_MODE on $LAB_HOST (run id $LAB_RUN_ID)"
-  if [[ "$LAB_NEEDS_KEY" -eq 1 ]]; then
+  if [[ "$LAB_NEEDS_KEY" -eq 1 && "$LAB_PROFILE_MODE" == multi-profile ]]; then
+    # Secrets exist only inside this pipe: node:sqlite reader stdout -> SSH stdin (never a variable, file, or argv).
+    oss_profiles_node bundle "$LAB_PROFILES_DIR" | lab_ssh "$script" || rc=$?
+  elif [[ "$LAB_NEEDS_KEY" -eq 1 ]]; then
     lab_ssh "$script" < "$KEY_FILE" || rc=$?
   else
     lab_ssh "$script" </dev/null || rc=$?

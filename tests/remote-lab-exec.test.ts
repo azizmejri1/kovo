@@ -4,6 +4,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { FAILOVER_ENABLED_ORDER, FAILOVER_SECRETS, seedFailoverDataDir } from './helpers/failover-profiles-data-dir.ts'
 
 // Hermetic: zero network. Remote execution goes through a fake `ssh` (KOVO_LAB_SSH) that runs the remote command
 // locally under a separate fake remote $HOME, so the git-bundle sync and the key-over-stdin path run end to end.
@@ -447,4 +448,164 @@ test('new remote-lab files carry no secrets, private hostnames, tailnet URLs, or
   }
   const doc = readFileSync(DOC, 'utf8')
   for (const needle of ['tailscale', 'kvm', 'docker', 'qemu-system-x86_64', 'xorriso', '0444', '--check', '--host']) assert.ok(doc.toLowerCase().includes(needle.toLowerCase()), needle)
+})
+
+// ---------------------------------------------------------------------------------------------
+// Multi-profile failover seeding over SSH stdin
+// ---------------------------------------------------------------------------------------------
+
+const CHAIN = ['OpenScale (350)', 'Azure (250)', 'OpenRouter (100)']
+
+function assertNoFixtureSecrets(texts: string[], what: string): void {
+  for (const text of texts) {
+    for (const secret of FAILOVER_SECRETS) assert.ok(!text.includes(secret), `${what}: dummy secret leaked`)
+    assert.doesNotMatch(text, /kovo-dummy-[a-z]+-q{12}/, `${what}: dummy secret prefix leaked`)
+  }
+}
+
+/** Local PATH shim logging every `node` argv, so secrets provably never ride on argv. */
+function nodeShim(lab: Lab): string {
+  const dir = join(lab.local, 'shim-bin')
+  mkdirSync(dir, { recursive: true })
+  const log = join(lab.local, 'node-argv.log')
+  writeFileSync(join(dir, 'node'), `#!/usr/bin/env bash\nprintf '%s\\0' "$@" >> ${JSON.stringify(log)}\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 })
+  lab.env.PATH = `${dir}:${lab.env.PATH}`
+  return log
+}
+
+async function failoverLab(): Promise<{ lab: Lab; dataDir: string }> {
+  const lab = fakeLab()
+  const dataDir = join(lab.local, 'kovo-data')
+  await seedFailoverDataDir(dataDir)
+  lab.env.KOVO_DATA_DIR = dataDir
+  return { lab, dataDir }
+}
+
+test('multi-profile --dry-run plans the $KOVO_DATA_DIR failover chain (priority DESC, disabled excluded) with zero secrets', async () => {
+  const { lab, dataDir } = await failoverLab()
+  for (const mode of [['--run-oss', '--target', 'formbricks'], ['--run-bench', '--suite', 'mechanism-kit', '--mode', 'agentic']]) {
+    const res = run(LAB_SCRIPT, ['--host', HOST, ...mode, '--dry-run'], lab.env)
+    assert.equal(res.status, 0, res.stderr)
+    const plan = JSON.parse(res.stdout)
+    assert.equal(plan.profileSeedMode, 'multi-profile')
+    assert.equal(plan.keyTransfer, 'ssh-stdin-0600-ephemeral')
+    assert.match(plan.keySource, /multi-profile bundle, priority DESC/)
+    assert.deepEqual(plan.profiles.map((p: { name: string; priority: number }) => `${p.name} (${p.priority})`), CHAIN)
+    assert.deepEqual(plan.profilesSkipped, [])
+    const cmds = (plan.commands as string[]).join('\n')
+    assert.ok(cmds.includes('< <in-memory model-profile bundle (priority DESC)>'))
+    if (mode[0] === '--run-oss') assert.ok(cmds.includes('--profiles-bundle "$REMOTE_PROFILES_BUNDLE"') && !cmds.includes('--key-file'))
+    assertNoFixtureSecrets([res.stdout, res.stderr], mode[0])
+    assert.ok(!res.stdout.includes('Disabled'))
+  }
+  // Explicit single-profile signals keep the legacy key path; --profiles-from-data-dir forces multi-profile.
+  const key = keyFile(lab.local)
+  const single = dryRunPlan(['--run-oss', '--target', 'formbricks', '--key-file', key], lab.env)
+  assert.equal(single.profileSeedMode, 'single-openrouter')
+  assert.equal(single.keySource, '--key-file')
+  assert.ok((single.commands as string[]).some(c => c.includes('--key-file "$REMOTE_KEY_FILE"')))
+  for (const extra of [['--single-openrouter'], ['--model', 'example/model-1']]) {
+    assert.equal(dryRunPlan(['--run-oss', '--target', 'formbricks', ...extra], lab.env).profileSeedMode, 'single-openrouter', extra.join(' '))
+  }
+  const forced = dryRunPlan(['--run-bench', '--suite', 'mechanism-kit', '--mode', 'agentic', '--profiles-from-data-dir', dataDir],
+    { ...lab.env, KOVO_DATA_DIR: join(lab.local, 'none') })
+  assert.equal(forced.profileSeedMode, 'multi-profile')
+  assert.equal(dryRunPlan(['--run-bench', '--suite', 'mechanism-kit'], lab.env).profileSeedMode, 'none', 'no-llm never seeds profiles')
+  for (const args of [
+    ['--run-oss', '--target', 'formbricks', '--profiles-bundle', key],
+    ['--run-oss', '--target', 'formbricks', '--profiles-from-data-dir', dataDir, '--key-file', key],
+    ['--check', '--single-openrouter'],
+    ['--run-bench', '--suite', 'mechanism-kit', '--profiles-from-data-dir', dataDir],
+  ]) {
+    const bad = run(LAB_SCRIPT, ['--host', HOST, ...args, '--dry-run'], lab.env)
+    assert.equal(bad.status, 2, `${args.join(' ')}: ${bad.stderr}`)
+  }
+  assert.equal(existsSync(lab.sshLog), false)
+})
+
+test('multi-profile --run-oss streams the bundle over SSH stdin into a remote 0600 file, forwards --profiles-bundle, and the trap removes it', async () => {
+  const { lab, dataDir } = await failoverLab()
+  const nodeLog = nodeShim(lab)
+  const repo = miniRepo()
+  const script = join(repo, 'scripts', 'remote-lab-exec.sh')
+  assert.equal(run(script, ['--host', HOST, '--sync-repo'], lab.env).status, 0)
+  const remoteRepo = join(lab.remoteHome, 'guardian-lab', 'repo')
+  writeFileSync(join(remoteRepo, 'scripts', 'oss-dogfood-vm.sh'), `#!/usr/bin/env bash
+set -euo pipefail
+args=("$@"); out=""; bundle=""
+while [[ $# -gt 0 ]]; do case "$1" in --out-dir) out="$2"; shift 2 ;; --profiles-bundle) bundle="$2"; shift 2 ;; *) shift ;; esac; done
+mkdir -p "$out"
+jq -n --arg mode "$(stat -c %a "$bundle")" --arg dirmode "$(stat -c %a "$(dirname "$bundle")")" --arg bundlePath "$bundle" \\
+  --argjson names "$(jq -c '[.profiles[] | "\\(.name) (\\(.priority))"]' "$bundle")" \\
+  --arg keysSha "$(jq -j '[.profiles[].key] | join(",")' "$bundle" | sha256sum | cut -d' ' -f1)" \\
+  --argjson argv "$(printf '%s\\n' "\${args[@]}" | jq -R . | jq -sc .)" \\
+  '{status: "completed", bundleMode: $mode, bundleDirMode: $dirmode, bundlePath: $bundlePath, names: $names, keysSha: $keysSha, argv: $argv}' > "$out/scorecard.json"
+`)
+  const outDir = join(lab.local, 'results')
+  const res = run(script, ['--host', HOST, '--run-oss', '--no-sync', '--target', 'formbricks', '--budget-usd', '2', '--out-dir', outDir], lab.env)
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  assert.match(res.stdout, /REMOTE RUN: COMPLETE/)
+  assert.ok(res.stderr.includes(`model profiles: multi-profile seeding from ${dataDir}, 3 enabled (priority DESC): ${CHAIN.join(', ')}`))
+  const card = JSON.parse(readFileSync(join(outDir, 'scorecard.json'), 'utf8'))
+  assert.deepEqual(card.names, CHAIN, 'enabled profiles only, priority DESC')
+  assert.equal(card.keysSha, createSha(FAILOVER_ENABLED_ORDER.map(p => p.secret).join(',')), 'trimmed secrets arrive intact over stdin')
+  assert.equal(card.bundleMode, '600')
+  assert.equal(card.bundleDirMode, '700')
+  assert.ok(String(card.bundlePath).startsWith(join(lab.runtime, 'kovo-lab-key.')))
+  assert.deepEqual(card.argv.slice(0, 4), ['--target', 'formbricks', '--budget-usd', '2'])
+  assert.deepEqual(card.argv.slice(-2), ['--profiles-bundle', card.bundlePath])
+  assert.ok(!card.argv.includes('--key-file'))
+  assert.deepEqual(readdirSync(lab.runtime), [], 'remote trap removed the ephemeral bundle dir')
+  assertNoFixtureSecrets([res.stdout, res.stderr, sshArgv(lab), decodedRemoteScripts(lab), readFileSync(nodeLog, 'utf8')], 'run-oss')
+})
+
+test('multi-profile --run-bench --mode agentic seeds every profile into the ephemeral data dir and removes the bundle', async () => {
+  const { lab } = await failoverLab()
+  const repo = miniRepo()
+  const script = join(repo, 'scripts', 'remote-lab-exec.sh')
+  assert.equal(run(script, ['--host', HOST, '--sync-repo'], lab.env).status, 0)
+  const remoteRepo = join(lab.remoteHome, 'guardian-lab', 'repo')
+  mkdirSync(join(remoteRepo, 'node_modules'), { recursive: true })
+  const lockSha = spawnSync('sha256sum', [join(remoteRepo, 'package-lock.json')], { encoding: 'utf8' }).stdout.split(' ')[0]
+  writeFileSync(join(remoteRepo, 'node_modules', '.kovo-lab-lock.sha256'), lockSha + '\n')
+  mkdirSync(join(remoteRepo, 'src', 'server', 'runtime', 'llm'), { recursive: true })
+  writeFileSync(join(remoteRepo, 'src', 'server', 'store.ts'), 'export class Store { constructor(dir, _o) { this.dir = dir } close() {} }\n')
+  writeFileSync(join(remoteRepo, 'src', 'server', 'runtime', 'llm', 'model-settings.ts'), `import { appendFileSync, mkdirSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+export async function saveModelProfile(input, storage, options) {
+  mkdirSync(storage.dir, { recursive: true, mode: 0o700 })
+  const { key, ...rest } = input
+  appendFileSync(storage.dir + '/saved.jsonl', JSON.stringify({ ...rest, keySha: createHash('sha256').update(key).digest('hex'), options }) + '\\n')
+  return { ok: true, id: 'id-' + input.name }
+}
+`)
+  writeFileSync(join(remoteRepo, 'scripts', 'kovo-bench.ts'), `import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+const argv = process.argv.slice(2)
+const at = (f) => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined }
+const out = at('--out-dir'); const data = at('--data-dir')
+mkdirSync(out, { recursive: true })
+writeFileSync(join(out, 'report.json'), JSON.stringify({ argv,
+  saved: readFileSync(join(data, 'saved.jsonl'), 'utf8').trim().split('\\n').map(l => JSON.parse(l)),
+  bundleLeft: existsSync(join(dirname(data), 'profiles.bundle.json')), keyFileLeft: existsSync(join(dirname(data), 'openrouter.key')) }))
+writeFileSync(join(out, 'findings.json'), JSON.stringify({ runs: [] }))
+`)
+  const outDir = join(lab.local, 'bench-results')
+  const res = run(script, ['--host', HOST, '--run-bench', '--no-sync', '--suite', 'mechanism-kit', '--mode', 'agentic', '--out-dir', outDir], lab.env)
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  assert.ok(res.stderr.includes(`[lab] seeded 3 model profile(s) (priority DESC): ${CHAIN.join(', ')}`))
+  const report = JSON.parse(readFileSync(join(outDir, 'report.json'), 'utf8'))
+  assert.deepEqual(report.saved.map((p: { name: string; priority: number }) => `${p.name} (${p.priority})`), CHAIN)
+  for (const [i, want] of FAILOVER_ENABLED_ORDER.entries()) {
+    const { secret, ...fields } = want
+    const { keySha, options, ...got } = report.saved[i]
+    assert.deepEqual(got, fields, `${want.name}: every field forwarded to saveModelProfile`)
+    assert.equal(keySha, createSha(secret), `${want.name}: trimmed secret`)
+    assert.deepEqual(options, { skipConnectionCheck: true })
+  }
+  assert.equal(report.bundleLeft, false, 'the bundle is removed right after seeding')
+  assert.equal(report.keyFileLeft, false)
+  assert.ok(report.argv.includes('--data-dir'))
+  assert.deepEqual(readdirSync(lab.runtime), [], 'ephemeral bundle + data dir removed')
+  assertNoFixtureSecrets([res.stdout, res.stderr, sshArgv(lab), decodedRemoteScripts(lab)], 'run-bench')
 })
