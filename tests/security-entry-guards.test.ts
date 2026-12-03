@@ -67,7 +67,6 @@ import {
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   scanSecurityOptional,
-  scanSourceForTestHelperImports,
   writeRemovalOnlyBaseline,
 } from '../scripts/check-security-optional.ts'
 import { buildTestBrowserRefreshScopePolicy } from './helpers/browser-session-test-factory.ts'
@@ -622,10 +621,14 @@ describe('R3-08 entry guard: host-minted-oracle-stamps', () => {
 // ============================================================================
 describe('R3-08 static gate: check-security-optional.ts & test-factory isolation', () => {
   test('live repository passes check-security-optional with 0 forbidden test seams, 0 fail-open early returns, and 0 src->tests imports', () => {
-    const importScan = scanSourceForTestHelperImports(REPO_ROOT)
-    assert.deepEqual(importScan.hits, [], 'No file under src/** may import tests/helpers/browser-session-test-factory.ts or any tests/** module')
-
     const audit = scanSecurityOptional(REPO_ROOT)
+    // `scanSecurityOptional` runs `scanSourceForTestHelperImports(rootDir)` over all of src/** and
+    // appends its hits verbatim as `test_helper_import_in_src`, so assert on that single live walk
+    // instead of re-walking src/** a second time.
+    assert.ok(audit.srcFilesScannedForTestImports > 0, 'the src/** -> tests/** import-boundary scan must have run')
+    const importScanHits = audit.hits.filter(h => h.kind === 'test_helper_import_in_src')
+    assert.deepEqual(importScanHits, [], 'No file under src/** may import tests/helpers/browser-session-test-factory.ts or any tests/** module')
+
     assert.equal(audit.ok, true, `check-security-optional failed:\n${audit.regressions.join('\n')}`)
     assert.equal(audit.hits.some(h => h.name === 'allowUnscopedRefreshForTest'), false, 'allowUnscopedRefreshForTest MUST be absent from src/server/**')
     assert.equal(audit.zeroToleranceHits.length, 0)

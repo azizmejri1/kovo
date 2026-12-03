@@ -11,7 +11,7 @@
  * Hermetic: no Docker, network, or database.
  */
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
@@ -30,6 +30,22 @@ interface LayerMapShape {
   fileCaps: { default: number; data: string[] }
   maxFlatServerFiles: number
 }
+
+/**
+ * The strict verdict-core purity CLI is independent of every other case, so its child process is
+ * started at module load and overlaps the main-thread codemod/ledger scans; its test awaits it.
+ */
+const strictPurityCli = new Promise<{ status: number; stdout: string; stderr: string }>(resolvePromise => {
+  execFile(
+    process.execPath,
+    ['scripts/check-kernel-purity.ts', '--strict-verdict-core', '--json'],
+    { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    (err, stdout, stderr) => {
+      const code = (err as { code?: unknown } | null)?.code
+      resolvePromise({ status: err ? (typeof code === 'number' ? code : 1) : 0, stdout, stderr })
+    },
+  ).stdin?.end()
+})
 
 function readLayerMap(): LayerMapShape {
   return JSON.parse(readFileSync(join(REPO_ROOT, 'scripts', 'layer-map.json'), 'utf8')) as LayerMapShape
@@ -69,11 +85,8 @@ describe('W4-D shim retirement', () => {
 })
 
 describe('W4-D permanent architecture ratchets', () => {
-  test('check-kernel-purity --strict-verdict-core --json passes with zero async/disallowed-node debt', () => {
-    const r = spawnSync(process.execPath, ['scripts/check-kernel-purity.ts', '--strict-verdict-core', '--json'], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-    })
+  test('check-kernel-purity --strict-verdict-core --json passes with zero async/disallowed-node debt', async () => {
+    const r = await strictPurityCli
     assert.equal(r.status, 0, r.stderr)
     const report = JSON.parse(r.stdout) as { ok: boolean; mode: string; totals: Record<string, number>; total: number; error: string | null }
     assert.equal(report.error, null)

@@ -214,5 +214,14 @@ describe('R3-09 #5: production-entrypoint reachability walker & dead export remo
       res.reachability.reachable + res.reachability.testOnly + res.reachability.unreachable,
       res.totalServerValueExports,
     )
+
+    // Unwired-export, runtime import-cycle, and ARCHITECTURE.md citation ratchet with zero proof-kernel
+    // cycle (formerly a second full live-repo walk in tests/capability-manifest.test.ts; asserted here
+    // on the same report so the repo is walked once).
+    assert.equal(res.proofKernelCyclePresent, false, 'composite-receipt <-> terminal-oracle-registry must be acyclic')
+    assert.deepEqual(res.newCycles, [], `Unexpected new runtime cycles: ${res.newCycles.join('; ')}`)
+    assert.deepEqual(res.newUnwiredExports, [], `Unexpected new unwired exports: ${res.newUnwiredExports.map(e => e.key).join(', ')}`)
+    assert.deepEqual(res.invalidKeepUnwired, [], `Invalid keep-unwired entries: ${res.invalidKeepUnwired.join(', ')}`)
+    assert.deepEqual(res.staleDocCitations, [], `Stale ARCHITECTURE.md citations: ${res.staleDocCitations.map(c => `${c.line}:${c.symbol}`).join(', ')}`)
   })
 })

@@ -19,7 +19,7 @@
  *     recovers cleanly from a corrupt seed, and fails closed on a real TypeScript type error.
  */
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import {
   copyFileSync,
   cpSync,
@@ -85,8 +85,8 @@ function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): st
  * Immutable fixture template, built ONCE per file and copied per test (each test still gets its
  * own private repo copy). The stub static/trailer check scripts live in a shared read-only dir and
  * are committed into the template as symlinks: `node` resolves the main module to that stable
- * realpath, so the ~300 stub invocations across all gate runs hit the shared compile/type-strip
- * cache instead of re-stripping a fresh per-repo copy every time.
+ * realpath. The realpath is a plain `.mjs` file, so the gate's `node scripts/check-*.ts`
+ * invocations (~300 per file) load it as plain ESM with no TypeScript type-strip startup cost.
  */
 interface GateRepoTemplate {
   repo: string
@@ -133,7 +133,10 @@ function buildGateRepoTemplate(templateRoot: string): GateRepoTemplate {
           allowImportingTsExtensions: true,
           verbatimModuleSyntax: true,
           lib: ['ES2024'],
-          types: ['node'],
+          // Minimal ambient `node:*` declarations (src/node-ambient.d.ts below) instead of the full
+          // @types/node graph: every gate run's tsc (~11 per file) stays ~0.4s CPU instead of ~1.2s,
+          // while still exercising the same seeded incremental tsc + TS diagnostics behavior.
+          types: [],
           strict: true,
           skipLibCheck: true,
           noEmit: true,
@@ -161,14 +164,15 @@ function buildGateRepoTemplate(templateRoot: string): GateRepoTemplate {
   // Same ESM `type: module` package scope as the mini repo; committed as symlinks (see above).
   writeFileSync(join(stubDir, 'package.json'), JSON.stringify({ private: true, type: 'module' }) + '\n')
   for (const name of STATIC_CHECK_STUBS) {
+    const stubTarget = join(stubDir, name.replace(/\.ts$/, '.mjs'))
     writeFileSync(
-      join(stubDir, name),
+      stubTarget,
       `import { appendFileSync } from 'node:fs'\n` +
         `const log = process.env.GATE_CHECK_LOG\n` +
         `if (log) appendFileSync(log, ${JSON.stringify(name)} + '\\n')\n` +
         `console.log(${JSON.stringify(`PASS: ${name}`)})\n`,
     )
-    symlinkSync(join(stubDir, name), join(repo, 'scripts', name))
+    symlinkSync(stubTarget, join(repo, 'scripts', name))
   }
 
   // Minimal wiring-invariant anchor files + typed source module.
@@ -186,6 +190,20 @@ function buildGateRepoTemplate(templateRoot: string): GateRepoTemplate {
   writeFileSync(
     join(repo, 'src/mod.ts'),
     `export function addNumbers(a: number, b: number): number { return a + b }\n`,
+  )
+  // Ambient declarations for the only `node:*` APIs the fixture tests use (see tsconfig `types: []`).
+  writeFileSync(
+    join(repo, 'src/node-ambient.d.ts'),
+    `declare module 'node:assert/strict' {\n` +
+      `  const assert: { equal(actual: unknown, expected: unknown): void; fail(message?: string): never }\n` +
+      `  export default assert\n` +
+      `}\n` +
+      `declare module 'node:test' {\n` +
+      `  export function test(name: string, fn: () => void | Promise<void>): void\n` +
+      `}\n` +
+      `declare module 'node:fs' {\n` +
+      `  export function existsSync(path: string): boolean\n` +
+      `}\n`,
   )
 
   writeFileSync(join(repo, 'plans/STREAM-BACKLOG.md'), '# Backlog\n\n| Stream | Status |\n| --- | --- |\n')
@@ -275,7 +293,33 @@ function createMiniGateRepo(t: { after: (fn: () => void) => void }): {
   return { repo, git, baseSha: gateRepoTemplate.baseSha }
 }
 
-function readPlan(repo: string, extraArgs: string[] = [], envOverrides: Record<string, string | undefined> = {}): ScopePlan {
+interface SpawnResult {
+  status: number | null
+  stdout: string
+  stderr: string
+}
+
+/**
+ * Async twin of `spawnSync` (same status/stdout/stderr contract). Gate runs are long-lived child
+ * processes; awaiting them instead of blocking lets the `concurrency: true` tests below overlap.
+ */
+function spawnAsync(cmd: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }): Promise<SpawnResult> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', (d: string) => {
+      stdout += d
+    })
+    child.stderr.setEncoding('utf8').on('data', (d: string) => {
+      stderr += d
+    })
+    child.on('error', reject)
+    child.on('close', status => resolvePromise({ status, stdout, stderr }))
+  })
+}
+
+async function readPlan(repo: string, extraArgs: string[] = [], envOverrides: Record<string, string | undefined> = {}): Promise<ScopePlan> {
   const env: NodeJS.ProcessEnv = { ...process.env }
   delete env.KOVO_GATE_FULL
   delete env.KOVO_GATE_BASE_REF
@@ -284,11 +328,7 @@ function readPlan(repo: string, extraArgs: string[] = [], envOverrides: Record<s
     if (v === undefined) delete env[k]
     else env[k] = v
   }
-  const res = spawnSync('bash', ['scripts/worker-gate.sh', '--print-plan', ...extraArgs], {
-    cwd: repo,
-    env,
-    encoding: 'utf8',
-  })
+  const res = await spawnAsync('bash', ['scripts/worker-gate.sh', '--print-plan', ...extraArgs], { cwd: repo, env })
   assert.equal(res.status, 0, `--print-plan failed: ${res.stderr}`)
   return JSON.parse(res.stdout) as ScopePlan
 }
@@ -297,7 +337,7 @@ function runWorkerGate(
   cwd: string,
   extraArgs: string[] = [],
   envOverrides: Record<string, string | undefined> = {},
-) {
+): Promise<SpawnResult> {
   const env: NodeJS.ProcessEnv = { ...process.env }
   delete env.KOVO_GATE_FULL
   delete env.KOVO_GATE_BASE_REF
@@ -308,11 +348,7 @@ function runWorkerGate(
     if (v === undefined) delete env[k]
     else env[k] = v
   }
-  return spawnSync('bash', ['scripts/worker-gate.sh', ...extraArgs], {
-    cwd,
-    env,
-    encoding: 'utf8',
-  })
+  return spawnAsync('bash', ['scripts/worker-gate.sh', ...extraArgs], { cwd, env })
 }
 
 describe('R3 gate speedups: narrow-diff scoping and seeded incremental tsc', { concurrency: true }, () => {
@@ -326,7 +362,7 @@ after(() => {
   if (templateRoot) rmSync(templateRoot, { recursive: true, force: true })
 })
 
-test('1. Narrow non-code diff (.github/workflows/release.yml + docs/foo.md) skips tsc, check-unwired, and fast suites while running static/trailer guards', (t) => {
+test('1. Narrow non-code diff (.github/workflows/release.yml + docs/foo.md) skips tsc, check-unwired, and fast suites while running static/trailer guards', async (t) => {
   const { repo, git, baseSha } = createMiniGateRepo(t)
   const logDir = makeTempDir(t, 'kovo-checklog-')
   const checkLog = join(logDir, 'checks.log')
@@ -340,7 +376,7 @@ test('1. Narrow non-code diff (.github/workflows/release.yml + docs/foo.md) skip
   git('commit', '-m', 'docs(ci): tweak release workflow and add docs/foo.md')
 
   // Verify sentinel does not break narrow non-code diff (even if build/ is a symlink like in merge-stream).
-  const res = runWorkerGate(repo, [], {
+  const res = await runWorkerGate(repo, [], {
     KOVO_GATE_BASE_REF: baseSha,
     GATE_CHECK_LOG: checkLog,
     KOVO_TSC_CACHE_FILE: cacheFile,
@@ -362,7 +398,7 @@ test('1. Narrow non-code diff (.github/workflows/release.yml + docs/foo.md) skip
   // Touching ARCHITECTURE.md MUST still run check-unwired.ts (since it checks ARCHITECTURE.md citations) while skipping tsc + fast-tests.
   writeFileSync(checkLog, '')
   writeFileSync(join(repo, 'ARCHITECTURE.md'), '# Architecture\nUpdated section.\n')
-  const archRes = runWorkerGate(repo, [], {
+  const archRes = await runWorkerGate(repo, [], {
     KOVO_GATE_BASE_REF: baseSha,
     GATE_CHECK_LOG: checkLog,
     KOVO_TSC_CACHE_FILE: cacheFile,
@@ -374,7 +410,7 @@ test('1. Narrow non-code diff (.github/workflows/release.yml + docs/foo.md) skip
   assert.ok(archChecks.includes('check-unwired.ts'), 'ARCHITECTURE.md change MUST run check-unwired.ts')
 })
 
-test('2. Narrow test-only diff (tests/some-fast.test.ts) runs incremental tsc + ONLY the touched test file', (t) => {
+test('2. Narrow test-only diff (tests/some-fast.test.ts) runs incremental tsc + ONLY the touched test file', async (t) => {
   const { repo, git, baseSha } = createMiniGateRepo(t)
   const logDir = makeTempDir(t, 'kovo-testonly-')
   const cacheFile = join(logDir, 'main.tsbuildinfo')
@@ -407,7 +443,7 @@ test('2. Narrow test-only diff (tests/some-fast.test.ts) runs incremental tsc + 
   git('add', 'tests/some-fast.test.ts')
   git('commit', '-m', 'test: update some-fast assertion')
 
-  const res = runWorkerGate(repo, [], {
+  const res = await runWorkerGate(repo, [], {
     KOVO_GATE_BASE_REF: armedBase,
     KOVO_TSC_CACHE_FILE: cacheFile,
   })
@@ -428,7 +464,7 @@ test('2. Narrow test-only diff (tests/some-fast.test.ts) runs incremental tsc + 
       `  assert.equal(addNumbers('bad', 6), 10)\n` +
       `})\n`,
   )
-  const badRes = runWorkerGate(repo, [], {
+  const badRes = await runWorkerGate(repo, [], {
     KOVO_GATE_BASE_REF: armedBase,
     KOVO_TSC_CACHE_FILE: cacheFile,
   })
@@ -436,7 +472,7 @@ test('2. Narrow test-only diff (tests/some-fast.test.ts) runs incremental tsc + 
   assert.ok(badRes.stdout.includes('TS2345'), `expected TS2345 diagnostic:\n${badRes.stdout}`)
 })
 
-test('3. Code, config, test-helper, kernel, and empty/invalid-base diffs fail closed to FULL gate', (t) => {
+test('3. Code, config, test-helper, kernel, and empty/invalid-base diffs fail closed to FULL gate', async (t) => {
   const { repo, git } = createMiniGateRepo(t)
   const logDir = makeTempDir(t, 'kovo-full-')
   const cacheFile = join(logDir, 'main.tsbuildinfo')
@@ -455,13 +491,13 @@ test('3. Code, config, test-helper, kernel, and empty/invalid-base diffs fail cl
   const armedBase = git('rev-parse', 'HEAD')
 
   // 3a. Empty diff on clean main -> fail closed to full!
-  const emptyPlan = readPlan(repo, [], { KOVO_GATE_BASE_REF: armedBase })
+  const emptyPlan = await readPlan(repo, [], { KOVO_GATE_BASE_REF: armedBase })
   assert.equal(emptyPlan.mode, 'full')
   assert.equal(emptyPlan.runTsc, true)
   assert.equal(emptyPlan.fastTestMode, 'full')
 
   // 3b. Invalid base ref -> fail closed to full!
-  const badBasePlan = readPlan(repo, [], { KOVO_GATE_BASE_REF: 'nonexistent-ref-xyz' })
+  const badBasePlan = await readPlan(repo, [], { KOVO_GATE_BASE_REF: 'nonexistent-ref-xyz' })
   assert.equal(badBasePlan.mode, 'full')
   assert.equal(badBasePlan.runTsc, true)
   assert.equal(badBasePlan.fastTestMode, 'full')
@@ -490,7 +526,7 @@ test('3. Code, config, test-helper, kernel, and empty/invalid-base diffs fail cl
     const abs = join(repo, item.rel)
     mkdirSync(resolve(abs, '..'), { recursive: true })
     writeFileSync(abs, item.content)
-    const plan = readPlan(repo, [], { KOVO_GATE_BASE_REF: armedBase })
+    const plan = await readPlan(repo, [], { KOVO_GATE_BASE_REF: armedBase })
     assert.equal(plan.mode, 'full', `expected FULL gate for ${item.rel}, got: ${JSON.stringify(plan)}`)
     assert.equal(plan.runTsc, true, `expected tsc for ${item.rel}`)
     assert.equal(plan.runUnwired, true, `expected check-unwired for ${item.rel}`)
@@ -505,7 +541,7 @@ test('3. Code, config, test-helper, kernel, and empty/invalid-base diffs fail cl
   git('add', 'src/mod.ts')
   git('commit', '-m', 'refactor: touch src/mod.ts')
 
-  const srcRes = runWorkerGate(repo, [], {
+  const srcRes = await runWorkerGate(repo, [], {
     KOVO_GATE_BASE_REF: armedBase,
     KOVO_TSC_CACHE_FILE: cacheFile,
   })
@@ -514,7 +550,7 @@ test('3. Code, config, test-helper, kernel, and empty/invalid-base diffs fail cl
   assert.ok(srcRes.stdout.includes('FULL_CORPUS_RAN_SENTINEL'), `expected unrelated sentinel to execute:\n${srcRes.stdout}`)
 })
 
-test('4. KOVO_GATE_FULL=1 and --full override narrow scoping in worker-gate.sh and merge-stream.sh', (t) => {
+test('4. KOVO_GATE_FULL=1 and --full override narrow scoping in worker-gate.sh and merge-stream.sh', async (t) => {
   const { repo, git } = createMiniGateRepo(t)
   const logDir = makeTempDir(t, 'kovo-override-')
   const stateDir = join(logDir, 'state')
@@ -541,7 +577,7 @@ test('4. KOVO_GATE_FULL=1 and --full override narrow scoping in worker-gate.sh a
   git('commit', '-m', 'docs: add foo.md')
 
   // Sanity check: without override, narrow diff PASSES (sentinel skipped).
-  const narrowRes = runWorkerGate(repo, [], {
+  const narrowRes = await runWorkerGate(repo, [], {
     KOVO_GATE_BASE_REF: armedBase,
     GATE_CHECK_LOG: checkLog,
     KOVO_TSC_CACHE_FILE: cacheFile,
@@ -549,14 +585,14 @@ test('4. KOVO_GATE_FULL=1 and --full override narrow scoping in worker-gate.sh a
   assert.equal(narrowRes.status, 0, `expected narrow pass without override:\n${narrowRes.stdout}\n${narrowRes.stderr}`)
 
   // `--full --print-plan` on worker-gate.sh forces mode=full.
-  const fullFlagPlan = readPlan(repo, ['--full'], { KOVO_GATE_BASE_REF: armedBase })
+  const fullFlagPlan = await readPlan(repo, ['--full'], { KOVO_GATE_BASE_REF: armedBase })
   assert.equal(fullFlagPlan.mode, 'full')
   assert.equal(fullFlagPlan.runTsc, true)
   assert.equal(fullFlagPlan.fastTestMode, 'full')
 
   // `KOVO_GATE_FULL=1` forces FULL execution -> runs tsc + check-unwired + sentinel -> FAILS on sentinel!
   writeFileSync(checkLog, '')
-  const envFullRes = runWorkerGate(repo, [], {
+  const envFullRes = await runWorkerGate(repo, [], {
     KOVO_GATE_BASE_REF: armedBase,
     KOVO_GATE_FULL: '1',
     GATE_CHECK_LOG: checkLog,
@@ -569,26 +605,24 @@ test('4. KOVO_GATE_FULL=1 and --full override narrow scoping in worker-gate.sh a
 
   // `merge-stream.sh` without `--full` on pure docs branch -> narrow-scoped -> PASSES (dry-run)!
   git('checkout', 'main')
-  const msNarrow = spawnSync(
+  const msNarrow = await spawnAsync(
     'bash',
     ['scripts/merge-stream.sh', 'feat/docs-only', '--base', 'main', '--dry-run', '--skip-ci-check', '--skip-kernel-review', '--json'],
     {
       cwd: repo,
-      env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_TSC_CACHE_FILE: cacheFile },
-      encoding: 'utf8',
+      env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_TSC_CACHE_FILE: cacheFile, KOVO_MERGE_SLOTS_DIR: join(stateDir, 'merge-slots') },
     },
   )
   assert.equal(msNarrow.status, 0, `merge-stream narrow dry-run should pass:\n${msNarrow.stdout}\n${msNarrow.stderr}`)
   assert.ok(msNarrow.stderr.includes('mode=narrow'), `expected narrow mode inside merge-stream:\n${msNarrow.stderr}`)
 
   // `merge-stream.sh --full` on the SAME pure docs branch -> forces KOVO_GATE_FULL=1 -> hits sentinel -> FAILS!
-  const msFull = spawnSync(
+  const msFull = await spawnAsync(
     'bash',
     ['scripts/merge-stream.sh', 'feat/docs-only', '--base', 'main', '--dry-run', '--full', '--skip-ci-check', '--skip-kernel-review', '--json'],
     {
       cwd: repo,
-      env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_TSC_CACHE_FILE: cacheFile },
-      encoding: 'utf8',
+      env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_TSC_CACHE_FILE: cacheFile, KOVO_MERGE_SLOTS_DIR: join(stateDir, 'merge-slots') },
     },
   )
   assert.notEqual(msFull.status, 0, 'merge-stream --full must force full gate and hit sentinel')
@@ -596,7 +630,7 @@ test('4. KOVO_GATE_FULL=1 and --full override narrow scoping in worker-gate.sh a
   assert.ok(msFull.stderr.includes('FORCED_FULL_HIT_SENTINEL'), `expected sentinel hit under merge-stream --full:\n${msFull.stderr}`)
 })
 
-test('5. Seeded tsc --incremental caches cleanly across worktrees, stays invisible to git status, catches type errors, and refreshes atomically on main/merge-stream PASS', (t) => {
+test('5. Seeded tsc --incremental caches cleanly across worktrees, stays invisible to git status, catches type errors, and refreshes atomically on main/merge-stream PASS', async (t) => {
   const { repo, git } = createMiniGateRepo(t)
   const cacheDir = makeTempDir(t, 'kovo-tsc-cache-')
   const cacheFile = join(cacheDir, 'main.tsbuildinfo')
@@ -604,7 +638,7 @@ test('5. Seeded tsc --incremental caches cleanly across worktrees, stays invisib
 
   // 5a. Run worker-gate.sh on clean `main` -> produces local `.kovo/tsc.tsbuildinfo`,
   //     atomically populates `KOVO_TSC_CACHE_FILE`, and keeps `git status --porcelain` clean!
-  const mainRes = runWorkerGate(repo, [], {
+  const mainRes = await runWorkerGate(repo, [], {
     KOVO_GATE_FULL: '1',
     KOVO_TSC_CACHE_FILE: cacheFile,
   })
@@ -640,7 +674,7 @@ test('5. Seeded tsc --incremental caches cleanly across worktrees, stays invisib
       `  assert.equal(addNumbers(7, 8), 15)\n` +
       `})\n`,
   )
-  const wt2Res = runWorkerGate(wt2, [], {
+  const wt2Res = await runWorkerGate(wt2, [], {
     KOVO_GATE_BASE_REF: git('rev-parse', 'main'),
     KOVO_TSC_CACHE_FILE: cacheFile,
   })
@@ -659,7 +693,7 @@ test('5. Seeded tsc --incremental caches cleanly across worktrees, stays invisib
     join(wt2, 'tests/some-fast.test.ts'),
     `import { addNumbers } from '../src/mod.ts'\nexport const broken: string = addNumbers(1, 2)\n`,
   )
-  const errRes = runWorkerGate(wt2, [], {
+  const errRes = await runWorkerGate(wt2, [], {
     KOVO_GATE_BASE_REF: git('rev-parse', 'main'),
     KOVO_TSC_CACHE_FILE: cacheFile,
   })
@@ -670,7 +704,7 @@ test('5. Seeded tsc --incremental caches cleanly across worktrees, stays invisib
   const corruptCache = join(cacheDir, 'corrupt.tsbuildinfo')
   writeFileSync(corruptCache, '{not valid json!!!')
   rmSync(join(repo, '.kovo/tsc.tsbuildinfo'), { force: true })
-  const recoverRes = runWorkerGate(repo, [], {
+  const recoverRes = await runWorkerGate(repo, [], {
     KOVO_GATE_FULL: '1',
     KOVO_TSC_CACHE_FILE: corruptCache,
   })
@@ -697,25 +731,23 @@ test('5. Seeded tsc --incremental caches cleanly across worktrees, stays invisib
   utimesSync(cacheFile, oldTime, oldTime)
   const beforeDryMtime = statSync(cacheFile).mtimeMs
 
-  const dryMs = spawnSync(
+  const dryMs = await spawnAsync(
     'bash',
     ['scripts/merge-stream.sh', 'feat/add-helper', '--base', 'main', '--dry-run', '--skip-ci-check', '--skip-kernel-review', '--json'],
     {
       cwd: repo,
-      env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_TSC_CACHE_FILE: cacheFile },
-      encoding: 'utf8',
+      env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_TSC_CACHE_FILE: cacheFile, KOVO_MERGE_SLOTS_DIR: join(stateDir, 'merge-slots') },
     },
   )
   assert.equal(dryMs.status, 0, `merge-stream dry-run failed:\n${dryMs.stdout}\n${dryMs.stderr}`)
   assert.equal(statSync(cacheFile).mtimeMs, beforeDryMtime, '--dry-run must NOT overwrite host seed cache')
 
-  const realMs = spawnSync(
+  const realMs = await spawnAsync(
     'bash',
     ['scripts/merge-stream.sh', 'feat/add-helper', '--base', 'main', '--skip-ci-check', '--skip-kernel-review', '--json'],
     {
       cwd: repo,
-      env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_TSC_CACHE_FILE: cacheFile },
-      encoding: 'utf8',
+      env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_TSC_CACHE_FILE: cacheFile, KOVO_MERGE_SLOTS_DIR: join(stateDir, 'merge-slots') },
     },
   )
   assert.equal(realMs.status, 0, `merge-stream real merge failed:\n${realMs.stdout}\n${realMs.stderr}`)
