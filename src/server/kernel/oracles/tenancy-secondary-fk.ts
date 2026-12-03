@@ -124,15 +124,19 @@ function hasCollectionArray(node: unknown, d = 0): boolean {
   if (Array.isArray(node)) return true
   return Object.values(node as Record<string, unknown>).some(v => v && typeof v === 'object' && hasCollectionArray(v, d + 1))
 }
-function findObjectInCollectionArray(node: unknown, id: string, inArray = false, d = 0): Record<string, unknown> | null {
+function findObjectInCollectionArray(node: unknown, id: string, d = 0): Record<string, unknown> | null {
   if (d > 8 || !node || typeof node !== 'object') return null
   if (Array.isArray(node)) {
-    for (const x of node) { const h = findObjectInCollectionArray(x, id, true, d + 1); if (h) return h }
+    for (const x of node) {
+      if (Array.isArray(x)) { const h = findObjectInCollectionArray(x, id, d + 1); if (h) return h }
+      else if (x && typeof x === 'object' && hasOwnId(x as Record<string, unknown>, id)) return x as Record<string, unknown>
+    }
     return null
   }
-  const rec = node as Record<string, unknown>
-  for (const v of Object.values(rec)) if (v && typeof v === 'object') { const h = findObjectInCollectionArray(v, id, false, d + 1); if (h) return h }
-  return inArray && hasOwnId(rec, id) ? rec : null
+  for (const v of Object.values(node as Record<string, unknown>)) {
+    if (v && typeof v === 'object') { const h = findObjectInCollectionArray(v, id, d + 1); if (h) return h }
+  }
+  return null
 }
 function sameParentCollection(anchorF: FactExchange, baseF: FactExchange, victimT: string, attackerT: string): boolean {
   if (baseF.operationKey === anchorF.operationKey) return true

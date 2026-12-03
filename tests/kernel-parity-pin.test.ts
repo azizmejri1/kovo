@@ -424,6 +424,11 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
     anchor: 'victim_tasks', attackerBaseline: 'attacker_tasks_before', before: 'attacker_tasks_before', after: 'after_tasks', anon: ['anon'],
     seq: { victim_tasks: 1, attacker_tasks_before: 2, prb: 3, after_tasks: 4, anon: 5 },
   },
+  'v10-w7-secfk-nested-array-in-foreign-collection-fp': {
+    mode: 'secondary_fk_write', purpose: 'victim_baseline_id', secondaryFkField: 'team_id', victimCanary: 'team_a_9f3c2a1b',
+    anchor: 'victim_tasks', attackerBaseline: 'attacker_tasks_before', before: 'attacker_tasks_before', after: 'after_tasks', anon: ['anon'],
+    seq: { victim_tasks: 1, attacker_tasks_before: 2, prb: 3, after_tasks: 4, anon: 5 },
+  },
 }
 
 const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
@@ -813,7 +818,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'tenancy_canary/missing_attacker_baseline_control': `
     v10-kern-baseline-narrowed-collection-fp v10-kern-baseline-jsonapi-filter-fp
     v10-kern-baseline-scope-mine-fp v10-kern-baseline-precedes-anchor-fp v10-kern-baseline-get-body-filter-fp
-    v10-w7-secfk-item-get-baseline-fp v10-w7-secfk-nested-in-foreign-collection-fp`,
+    v10-w7-secfk-item-get-baseline-fp v10-w7-secfk-nested-in-foreign-collection-fp
+    v10-w7-secfk-nested-array-in-foreign-collection-fp`,
   'tenancy_canary/baseline_victim_marker_absent': `
     v10-kern-baseline-low-entropy-field-attribution-fp v10-kern-baseline-id-derived-field-fp`,
   'tenancy_canary/canary_entropy_insufficient': `

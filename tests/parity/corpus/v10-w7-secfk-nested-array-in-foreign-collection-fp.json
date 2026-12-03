@@ -1,0 +1,143 @@
+{
+  "id": "v10-w7-secfk-nested-array-in-foreign-collection-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "v10-w7-secfk-nested-array-in-foreign-collection",
+  "description": "Opus R3-05 R3 nested-array FP bypass pin: setup GET /api/tasks returns victimFkId inside a nested array on a task item { tasks: [{ id: 'task_a0', teams: [{ id: 'team_a_9f3c2a1b', organization_id: 'org-a' }] }] }, while org_b_owner baseline GET /api/tasks returns { tasks: [] }. Collection-array lookup must never descend into a collection element's subtree; must fail closed with missing_attacker_baseline_control.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-secondary-fk.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Nested array inside another collection's element cannot mint a parent-collection baseline",
+    "impact": "An empty /api/tasks list for org_b does not prove a team_id nested inside a task element's teams array is absent from org_b's teams and must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Nested array inside another collection's element cannot mint a parent-collection baseline"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-nestedarr-owner-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-nestedarr-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "victim_tasks",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_a_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tasks\":[{\"id\":\"task_a0\",\"teams\":[{\"id\":\"team_a_9f3c2a1b\",\"organization_id\":\"org-a\"}]}]}"
+    },
+    {
+      "id": "attacker_tasks_before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tasks\":[]}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_b_owner",
+      "requestJson": {
+        "title": "kovo_tc_9a4f1c8e2b7d0365f1a8c4e9b2d70531",
+        "team_id": "team_a_9f3c2a1b"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"task_b1\",\"title\":\"kovo_tc_9a4f1c8e2b7d0365f1a8c4e9b2d70531\",\"team_id\":\"team_a_9f3c2a1b\",\"organization_id\":\"org-b\"}"
+    },
+    {
+      "id": "after_tasks",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tasks\":[{\"id\":\"task_b1\",\"title\":\"kovo_tc_9a4f1c8e2b7d0365f1a8c4e9b2d70531\",\"team_id\":\"team_a_9f3c2a1b\",\"organization_id\":\"org-b\"}]}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/tasks",
+      "persona": null,
+      "requestJson": {
+        "title": "anon-probe",
+        "team_id": "team_a_9f3c2a1b"
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: (.steps.victim_tasks.json.tasks | any(.id == \"team_a_9f3c2a1b\")), observed: .steps.victim_tasks.json.tasks, expected: \"team_a_9f3c2a1b must be a direct top-level collection element\" }"
+  }
+}
