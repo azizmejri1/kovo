@@ -1,30 +1,14 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 44,
+  "maxQuarantinedCases": 27,
   "maxKernelVerdictQuarantinedCases": 8,
   "entries": [
-    {
-      "file": "tests/arch-a1-engine.test.ts",
-      "testName": "A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof (zero monkey-patch) and retestPersistedAgentScript handles v8 CompositeProofReceipt",
-      "assertionLocation": "tests/arch-a1-engine.test.ts:463:1",
-      "ownerStream": "arch-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/movea-retest-norm.test.ts",
-      "testName": "H-5: verifyReplaySpec and retestReplaySpec default-deny recipe and agentScript envelopes when envelopeTrust is omitted",
-      "assertionLocation": "tests/movea-retest-norm.test.ts:399:1",
-      "ownerStream": "cq-4-parity-corpus",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
     {
       "file": "tests/v3-protocol-browser.test.ts",
       "testName": "v3 ScopedBrowser & browser_chain: 100% broker-proxied, out-of-scope abort, fill/click/wait_for_selector/dom_xss_sink_hook",
       "assertionLocation": "tests/v3-protocol-browser.test.ts:556:1",
       "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "Environment-dependent: passes with real Chromium (node --test), but run-fast-tests hides Playwright browsers from backend suites (PLAYWRIGHT_BROWSERS_PATH=/nonexistent); needs UI-tier pinning by the run-fast-tests lease owner.",
       "expires": "2026-12-26"
     },
     {
@@ -32,7 +16,7 @@
       "testName": "v3 WebSocket: probeWebsocket origin/scope/bounds/redaction & ws_chain replay confirmation/dismissal",
       "assertionLocation": "tests/v3-protocol-browser.test.ts:124:1",
       "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked (src/server/boundary/transport/broker.ts wsExchangeHooks): persona-injected headers are run through canonicalizeCallerHeaders/validateCallerHeaders, so any real persona Authorization/Cookie credential is rejected as a forbidden caller header (only alg-JWT-shaped self-minted bearers pass); the HTTP path does not do this. Persona-authenticated WS probes cannot run.",
       "expires": "2026-12-26"
     },
     {
@@ -40,39 +24,7 @@
       "testName": "M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate",
       "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:762:1",
       "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-agent-script-proofs.test.ts",
-      "testName": "v7 agent-script-proofs: buildAgentScriptReceipt + verifyReceipt pass on impact, boolean, and timing",
-      "assertionLocation": "tests/v7-agent-script-proofs.test.ts:494:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-agent-script-proofs.test.ts",
-      "testName": "v7 agent-script-proofs: mutating POST boundary claim without readback fails closed and refuses receiptless persistence",
-      "assertionLocation": "tests/v7-agent-script-proofs.test.ts:1094:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-agent-script-proofs.test.ts",
-      "testName": "v7 agent-script-proofs: retestReplaySpec runs persisted agent script (reproduced vs fixed vs inconclusive) and bypasses legacy assertionsJq",
-      "assertionLocation": "tests/v7-agent-script-proofs.test.ts:980:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-agent-script-proofs.test.ts",
-      "testName": "v7 agent-script-proofs: runAgentScriptProof + persistAgentScriptProof satisfy assertConfirmationEvidence and reject non-confirming verdicts",
-      "assertionLocation": "tests/v7-agent-script-proofs.test.ts:700:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked (src/server/verify/floor/floor-recipes.ts boolean_or_timing mode 'boolean'): the floor recipe sends only host-stamped true/false arms per round and never a baseline arm, but the kernel (R4-C-1 assessBooleanDifferential) requires a full baseline/true/false triangle, so floor boolean recipes can never confirm.",
       "expires": "2026-12-26"
     },
     {
@@ -98,7 +50,7 @@
       "testName": "recipe-wired sql_boolean_diff confirms a vulnerable paired differential through the broker",
       "assertionLocation": "tests/v7-cut3a.test.ts:170:1",
       "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked: floor boolean_or_timing recipe never sends a baseline arm (floor-recipes.ts), so the R4-C-1 triangle requirement rejects every floor boolean differential.",
       "expires": "2026-12-26"
     },
     {
@@ -106,7 +58,7 @@
       "testName": "recipe-wired sql_boolean_diff rejects the hardened fixture with a named missing role",
       "assertionLocation": "tests/v7-cut3a.test.ts:216:1",
       "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked: same floor boolean missing-baseline gap; the hardened fixture is currently rejected for the missing triangle (boolean_arm) before the structural_delta comparison, so this negative test is vacuous until the floor recipe sends baseline arms.",
       "expires": "2026-12-26"
     },
     {
@@ -114,7 +66,7 @@
       "testName": "Cut 3c recipe wiring: redirect, browser_sink, and injection_fingerprint persist and retest cleanly through floor-recipe-engine",
       "assertionLocation": "tests/v7-cut3c-retire.test.ts:28:1",
       "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked (src/server/verify/floor/floor-recipe-engine.ts executeFloorRecipeById): after the floor redirect recipe confirms with its host-minted canary, the defaultTerminalOracleRegistry single-hop re-evaluation rejects it with 'Redirect receipt requires a host runId' (runId not propagated), so redirect retests are inconclusive. Fixture already updated to {{redirectHost}} + runId.",
       "expires": "2026-12-26"
     },
     {
@@ -122,15 +74,7 @@
       "testName": "Cut 3c-2 floorRecipe precedence: sql_boolean_diff with a boolean_or_timing floorRecipe verifies cleanly through ProofReceipt",
       "assertionLocation": "tests/v7-cut3c-retire.test.ts:306:1",
       "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-cut3cd-recipes.test.ts",
-      "testName": "cut3cd: browser session seam evidence channels > cites a DOM sink trace with the canary",
-      "assertionLocation": "tests/v7-cut3cd-recipes.test.ts:283:3",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked: floor boolean_or_timing recipe never sends a baseline arm, so the R4-C-1 triangle requirement rejects it.",
       "expires": "2026-12-26"
     },
     {
@@ -138,7 +82,7 @@
       "testName": "cut3cd: conserved_balance recipe > confirms a double-spend where four acknowledgements debit the conserved value once",
       "assertionLocation": "tests/v7-cut3cd-recipes.test.ts:460:3",
       "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked (src/server/verify/floor/floor-recipes.ts): FloorExchange has no raceBatchId and the conserved_balance recipe never stamps one, but verifyReceipt requires every burst exchange to carry the same host-generated raceBatchId.",
       "expires": "2026-12-26"
     },
     {
@@ -146,15 +90,7 @@
       "testName": "cut3cd: conserved_balance recipe > dismisses a correct service that debits every acknowledged request",
       "assertionLocation": "tests/v7-cut3cd-recipes.test.ts:468:3",
       "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-cut3cd-recipes.test.ts",
-      "testName": "cut3cd: redirect recipe > confirms an off-origin Location that no control reaches",
-      "assertionLocation": "tests/v7-cut3cd-recipes.test.ts:70:3",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked: same missing FloorExchange raceBatchId; the correct-service case is rejected for the missing raceBatchId instead of 'no conservation violation'.",
       "expires": "2026-12-26"
     },
     {
@@ -162,23 +98,7 @@
       "testName": "Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through browser_sink, produces schema-valid recordSpec, retests, and fails closed when patched",
       "assertionLocation": "tests/v7-cut3e-retire.test.ts:353:1",
       "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-cut3e-retire.test.ts",
-      "testName": "Cut 3e: bare browser_chain is retired while browser_sink recipe envelope confirms via ProofReceipt",
-      "assertionLocation": "tests/v7-cut3e-retire.test.ts:56:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-exec-prep.test.ts",
-      "testName": "provider resets idle timeout and forwards onStreamActivity during slow multi-chunk SSE streams",
-      "assertionLocation": "tests/v7-exec-prep.test.ts:64:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked: browserSessionSeam (floor-recipe-engine.ts) records a browser trace only on a sink hit, but classifyRetestHealth (src/server/retest-health.ts) requires a host browser trace before a browser_sink retest can be 'fixed', so a patched page always retests 'inconclusive'.",
       "expires": "2026-12-26"
     },
     {
@@ -263,43 +183,11 @@
       "triageClass": "verdict_tp_loss"
     },
     {
-      "file": "tests/v7-shopflow-fp.test.ts",
-      "testName": "legitimate workflow confirmation survives the tightened taxonomy",
-      "assertionLocation": "tests/v7-shopflow-fp.test.ts:119:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
       "file": "tests/v7-sqli-baseline.test.ts",
       "testName": "sql-baseline: a wired recipe confirms on a catalog lacking the dev literal",
       "assertionLocation": "tests/v7-sqli-baseline.test.ts:265:1",
       "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-status-diff-guard.test.ts",
-      "testName": "status-diff guard: boolean, timing and OOB receipt paths are unchanged",
-      "assertionLocation": "tests/v7-status-diff-guard.test.ts:220:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-subdomain-discovery.test.ts",
-      "testName": "local-lab, localhost, IP literals, internal suffixes, HTTP, and non-standard ports skip with zero network calls",
-      "assertionLocation": "tests/v7-subdomain-discovery.test.ts:24:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-tier1-throughput.test.ts",
-      "testName": "resumed --resume-snapshot conversion counts preserved floor findings from snapshot DB without weakening drop gate",
-      "assertionLocation": "tests/v7-tier1-throughput.test.ts:101:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked: floor boolean_or_timing recipe never sends a baseline arm, so the R4-C-1 triangle requirement rejects every floor boolean differential.",
       "expires": "2026-12-26"
     },
     {
@@ -313,26 +201,10 @@
     },
     {
       "file": "tests/v8-q33-econ-and-state.test.ts",
-      "testName": "economic_conservation auto-hydrates omitted baseline/actions/finalReadback from transcript and fails closed when any is missing",
-      "assertionLocation": "tests/v8-q33-econ-and-state.test.ts:170:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q33-econ-and-state.test.ts",
-      "testName": "economic_conservation hydrates string exchange IDs, {id}/{exchangeId} stubs, and *ExchangeId aliases under signingKey",
-      "assertionLocation": "tests/v8-q33-econ-and-state.test.ts:89:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q33-econ-and-state.test.ts",
       "testName": "host hydration works across dual_tenant_abac, temporal_revocation, cryptographic_scope_replay, parser_cache_differential, and cross_surface_pivot",
       "assertionLocation": "tests/v8-q33-econ-and-state.test.ts:312:1",
       "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "Test-fixable but deferred: 4/5 family fixtures predate host-derived oracle contracts (dual_tenant_abac actor tenancy actor_not_dual_tenant, temporal_revocation terminal control, cryptographic_scope_replay missing_signature_digest_binding, parser_cache_differential no_request_differential); cross_surface_pivot passes. crypto family overlaps kernel-quarantined v8-q25.",
       "expires": "2026-12-26"
     },
     {
@@ -340,15 +212,7 @@
       "testName": "hydration NEVER forges missing/tampered records or trusts client-spoofed stub fields",
       "assertionLocation": "tests/v8-q33-econ-and-state.test.ts:257:1",
       "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q34-verify-binding.test.ts",
-      "testName": "VerifyRpcServer backfills late capability.seal onto subsequent 6-request race burst and verifies hmac_sign value_binding end-to-end",
-      "assertionLocation": "tests/v8-q34-verify-binding.test.ts:467:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked (kernel, src/server/v8-oracle-hydrate.ts hydrateEconomic): an unresolvable cited action ID (actions: ['gx-act-200','gx-ghost']) is now silently dropped (hydrateRecordArrayField -> undefined, filtered by isRecObj) instead of failing closed with missing_action_N_record; the receipt confirms. Regressed in 5d5dd3e0 (Track A2 primitive collapse). Other negative cases in this test still pass.",
       "expires": "2026-12-26"
     },
     {
@@ -356,7 +220,7 @@
       "testName": "preserves legitimate single-hop BOLA read (even of a victim draft), BFLA finalized mutation, mass assignment, SQLi boolean diff, and SSTI evaluated diff",
       "assertionLocation": "tests/v8-q35-cap-only-gate.test.ts:272:1",
       "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
+      "reason": "src-blocked (kernel claim path, verify-claims.ts): a single-hop BFLA 'boundary' claim on a finalized POST approve (403 peer control, 200 approved) is dismissed as 'a write needs a persisted-impact claim'; precision-preservation expectation conflicts with current kernel policy and needs kernel-owner decision.",
       "expires": "2026-12-26"
     },
     {

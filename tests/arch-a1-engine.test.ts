@@ -645,6 +645,6 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
   assert.equal(patchedRetest.replay.receipt, undefined)
   assert.ok(
     (patchedRetest.replay.outcome.reason ?? '').includes("rejected at stage 'terminal_impact'"),
-    patchedRetest.replay.outcome.reason,
+    patchedRetest.replay.outcome.reason ?? 'missing retest outcome reason',
   )
 })
