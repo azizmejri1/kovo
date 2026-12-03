@@ -170,11 +170,11 @@ function withSqlite<T>(dataDir: string, fn: (db: DatabaseSync) => T): T {
 }
 
 /**
- * The inventory success notice is NOT a settle signal for loader-derived UI: `useAction` sets the
- * notice after `router.invalidate()`, yet the router commits fresh loader data in a React transition
- * that paints ~10–20ms AFTER the notice (observed: notice "Unapproved 2 hosts…" with pill still
- * "Approved 23" for one frame). Poll the loader-derived element until it settles on the expected
- * value, then return its final text so callers keep their exact `assert.match`/`assert.equal`.
+ * Poll a loader-derived element until it settles on the expected value, then return its final text so
+ * callers keep their exact `assert.match`/`assert.equal`. Historically a plain `router.invalidate()`
+ * revalidated in the background and the success notice painted ~10–20ms before fresh loader data;
+ * `useAction` now uses `invalidate({ sync: true })` and `assertNoticeSynced` pins that per-commit
+ * invariant, so this poll is only a defensive settle for loader UI that has no paired notice.
  */
 async function settledText(page: Page, testId: string, expected: RegExp | string, timeoutMs = 10_000): Promise<string> {
   const matches = (text: string) => (typeof expected === 'string' ? text.trim() === expected : expected.test(text))
@@ -185,6 +185,41 @@ async function settledText(page: Page, testId: string, expected: RegExp | string
     text = await page.getByTestId(testId).innerText()
   }
   return text
+}
+
+/**
+ * Records a snapshot of every role="status" notice plus the inventory filter-pill counts after each
+ * DOM mutation batch (MutationObserver fires once per React commit), so a single-frame tear — a success
+ * notice committed beside stale loader-derived counts — is caught deterministically instead of by luck.
+ */
+async function installNoticeSyncRecorder(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const w = window as unknown as { __noticeSamples?: { notices: string[]; pills: Record<string, string> }[] }
+    w.__noticeSamples = []
+    const snapshot = () => {
+      const notices = [...document.querySelectorAll('[role="status"]')].map(el => (el.textContent ?? '').trim()).filter(Boolean)
+      if (notices.length === 0) return
+      const pills: Record<string, string> = {}
+      for (const el of document.querySelectorAll('[data-testid^="inventory-filter-"]')) {
+        pills[el.getAttribute('data-testid') ?? ''] = (el.textContent ?? '').replace(/\s+/g, ' ').trim()
+      }
+      w.__noticeSamples!.push({ notices, pills })
+    }
+    new MutationObserver(snapshot).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true })
+  })
+}
+
+/** Every committed frame that shows `notice` must already show the refreshed pill text (`expected`). */
+async function assertNoticeSynced(page: Page, notice: string, pillTestId: string, expected: RegExp): Promise<void> {
+  const samples = await page.evaluate(() => (window as unknown as { __noticeSamples?: { notices: string[]; pills: Record<string, string> }[] }).__noticeSamples ?? [])
+  const withNotice = samples.filter(sample => sample.notices.includes(notice))
+  assert.ok(withNotice.length > 0, `Recorder never observed notice "${notice}"`)
+  const torn = withNotice.filter(sample => !expected.test(sample.pills[pillTestId] ?? ''))
+  assert.deepEqual(
+    torn.map(sample => sample.pills[pillTestId]),
+    [],
+    `Notice "${notice}" committed beside stale ${pillTestId} (expected ${expected})`,
+  )
 }
 
 /** Same as `settledText` but for element presence counts (e.g. a CTA that hides once loader data updates). */
@@ -618,6 +653,8 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
       await page.getByTestId('inventory-filter-all').click()
       assert.equal(await page.locator('[data-testid^="inventory-row-"]').count(), 28)
 
+      await installNoticeSyncRecorder(page)
+
       // 2. Multi-select 4 unapproved hosts & click Approve selected (4)
       for (const id of firstPartyIds.slice(0, 4)) {
         await page.getByTestId(`select-asset-${id}`).click()
@@ -626,12 +663,14 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
       await page.getByText('Approved 4 hosts in project scope.').waitFor({ state: 'visible', timeout: 10_000 })
       assert.equal(await page.getByTestId('inventory-batch-bar').count(), 0, 'Batch bar clears after approval')
       assert.match(await settledText(page, 'inventory-filter-approved', /Approved\s*7/), /Approved\s*7/)
+      await assertNoticeSynced(page, 'Approved 4 hosts in project scope.', 'inventory-filter-approved', /Approved\s*7/)
       assert.equal((await settledText(page, 'approve-all-first-party', 'Approve all first-party (16)')).trim(), 'Approve all first-party (16)')
 
       // 3. Click Approve all first-party (16) -> 1 transaction approves all remaining first-party hosts
       await page.getByTestId('approve-all-first-party').click()
       await page.getByText('Approved 16 first-party hosts in project scope.').waitFor({ state: 'visible', timeout: 10_000 })
       assert.match(await settledText(page, 'inventory-filter-approved', /Approved\s*23/), /Approved\s*23/)
+      await assertNoticeSynced(page, 'Approved 16 first-party hosts in project scope.', 'inventory-filter-approved', /Approved\s*23/)
       assert.match(await settledText(page, 'inventory-filter-needs_approval', /Needs approval\s*5/), /Needs approval\s*5/)
       assert.equal(await settledCount(page, 'approve-all-first-party', 0), 0, 'Approve all first-party hides when 0 unapproved 1P remain')
 
@@ -642,7 +681,36 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
       await page.getByTestId('batch-unapprove-selected').click()
       await page.getByText('Unapproved 2 hosts from project scope.').waitFor({ state: 'visible', timeout: 10_000 })
       assert.match(await settledText(page, 'inventory-filter-approved', /Approved\s*21/), /Approved\s*21/)
+      await assertNoticeSynced(page, 'Unapproved 2 hosts from project scope.', 'inventory-filter-approved', /Approved\s*21/)
       assert.match(await settledText(page, 'inventory-filter-needs_approval', /Needs approval\s*7/), /Needs approval\s*7/)
+
+      // Post-action notice geometry (and optional light/dark captures) at 1280x720 and 1440x900.
+      for (const width of [1280, 1440] as const) {
+        await page.setViewportSize(width === 1280 ? { width: 1280, height: 720 } : { width: 1440, height: 900 })
+        const noticeEl = page.getByRole('status').filter({ hasText: 'Unapproved 2 hosts from project scope.' })
+        await noticeEl.evaluate(el => el.scrollIntoView({ block: 'center' }))
+        const noticeGeometry = await noticeEl.evaluate(el => ({
+          overflowX: el.scrollWidth > el.clientWidth,
+          clipped: el.scrollHeight > el.clientHeight + 2,
+          docOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+        }))
+        assert.deepEqual(noticeGeometry, { overflowX: false, clipped: false, docOverflowX: false }, `Notice geometry at ${width}`)
+        if (captureDir) {
+          for (const theme of ['light', 'dark'] as const) {
+            await page.evaluate(mode => {
+              document.documentElement.setAttribute('data-appearance', mode)
+              document.documentElement.setAttribute('data-theme', mode)
+            }, theme)
+            await delay(100)
+            await page.screenshot({ path: join(captureDir, `ui-action-notice-${width}-${theme}.png`), fullPage: false })
+          }
+          await page.evaluate(() => {
+            document.documentElement.setAttribute('data-appearance', 'light')
+            document.documentElement.setAttribute('data-theme', 'light')
+          })
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 720 })
 
       // 4. Filter to Third-party, Select all visible (5), Remove selected via confirm dialog
       await page.getByTestId('inventory-filter-third_party').click()
@@ -654,6 +722,7 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
       await page.getByTestId('confirm-bulk-remove').click()
       await page.getByText('Removed 5 hosts from project inventory.').waitFor({ state: 'visible', timeout: 10_000 })
       assert.match(await settledText(page, 'inventory-filter-all', /All\s*23/), /All\s*23/)
+      await assertNoticeSynced(page, 'Removed 5 hosts from project inventory.', 'inventory-filter-all', /All\s*23/)
       assert.match(await settledText(page, 'inventory-filter-third_party', /Third-party\s*0/), /Third-party\s*0/)
 
       assert.deepEqual(pageErrors, [], `Unexpected browser pageerror(s): ${pageErrors.join('; ')}`)
