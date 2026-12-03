@@ -1,11 +1,23 @@
 /**
- * V10-P2 tenancy visibility helpers (`tenancy_canary` + `intra_tenant_rbac_bfla`). Pure, synchronous,
- * fail-closed (zero I/O, wall clock, or mutable state): public-tenant normalization, share/grant path
- * segments, visibility key polarity, share-intent scanning, bounded token containment, and stable JSON
- * canonicalization. Moved verbatim out of `tenancy-canary.ts` (R3-05 mechanical split, zero logic change).
+ * V10-P2 tenancy visibility & FactGraph bridge (`tenancy_canary` + `intra_tenant_rbac_bfla`). Pure,
+ * synchronous, fail-closed (zero I/O, wall clock, or mutable state): EvidenceFactGraph construction,
+ * public-tenant normalization, share/grant path segments, visibility key polarity, share-intent
+ * scanning, bounded token containment, and stable JSON canonicalization.
  */
-import type { DecodedRequest } from '../../protocol/operation-ir.ts'
-import type { TenancyCanaryExchange } from './tenancy-canary.ts'
+import { buildEvidenceFactGraph } from '../fact-graph/builder.ts'
+import {
+  detectShareOrGrantSignals, isAuthDenied, isHttpDeniedOrNotFound, isNotFoundOutcome,
+} from '../fact-graph/predicates.ts'
+import type { EvidenceFactGraph, FactExchange, MintedCanaryInput, RawFactExchangeInput } from '../fact-graph/types.ts'
+
+export interface OracleExchangeLike {
+  readonly exchangeId: string; readonly seq?: number; readonly origin: string; readonly method: string; readonly path: string
+  readonly query?: Readonly<Record<string, string>>; readonly requestHeaders?: Readonly<Record<string, string>>
+  readonly requestBody?: unknown; readonly status: number; readonly responseHeaders?: Readonly<Record<string, string>>
+  readonly responseBody?: string; readonly responseJson?: unknown
+  readonly actorPersona: string | null; readonly actorTenant: string | null; readonly actorRole?: string | null
+  readonly isShareOrGrantMutation?: boolean
+}
 
 export const PUBLIC_TENANTS: ReadonlySet<string> = new Set([
   '', 'anon', 'anonymous', 'public', 'unauthenticated', 'unresolved', 'unknown', 'none', 'null',
@@ -162,13 +174,10 @@ export function boundedContains(hay: string, needle: string): boolean {
     from = i + 1
   }
 }
-const containsToken = (hay: string, token: string): boolean => boundedContains(hay.toLowerCase(), token.toLowerCase())
-
-export const isAnonExchange = (ex: TenancyCanaryExchange): boolean => {
+export const isAnonExchange = (ex: Pick<OracleExchangeLike, 'actorPersona' | 'actorTenant' | 'actorRole'>): boolean => {
   const p = normStr(ex.actorPersona), t = normStr(ex.actorTenant)
   return !p || PUBLIC_TENANTS.has(p) || !t || PUBLIC_TENANTS.has(t) || normStr(ex.actorRole) === 'anon'
 }
-
 
 export const safeSerialize = (val: unknown): string => {
   if (typeof val === 'string') return val
@@ -186,16 +195,88 @@ export function stableJson(val: unknown, depth = 0): string {
   return `{${Object.keys(rec).sort().map(k => `${JSON.stringify(k)}:${stableJson(rec[k], depth + 1)}`).join(',')}}`
 }
 
-function queryKey(ex: TenancyCanaryExchange): string {
-  const out: Record<string, string> = {}, raw = ex.path.split('#')[0] ?? '', i = raw.indexOf('?')
+function mergePathAndQuery(path: string, query?: Readonly<Record<string, string>>): string {
+  const entries = query ? Object.entries(query) : []
+  if (entries.length === 0) return path
+  const qIdx = path.indexOf('?')
+  const base = qIdx >= 0 ? path.slice(0, qIdx) : path
+  const params = new URLSearchParams(qIdx >= 0 ? path.slice(qIdx + 1) : '')
+  for (const [k, v] of entries) params.set(k, v)
+  const qs = params.toString()
+  return qs ? `${base}?${qs}` : base
+}
+
+/** Canonical FactGraph key for an oracle exchange: disambiguates identical `exchangeId`s at distinct `seq`s. */
+export const oracleFactId = (ex: Pick<OracleExchangeLike, 'exchangeId' | 'seq'>): string =>
+  typeof ex.seq === 'number' && Number.isFinite(ex.seq) ? `${ex.exchangeId}#${ex.seq}` : ex.exchangeId
+
+function normHeaders(h?: Readonly<Record<string, string>>): Record<string, string> | null {
+  if (!h) return null
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(h)) out[k.trim().toLowerCase()] = v
+  return out
+}
+const optMark = (v: unknown): unknown => (v === undefined ? '__undef__' : v)
+
+/** Build a seq-sorted `EvidenceFactGraph` from oracle exchanges; byte-identical repeats dedup, conflicts stay fail-closed. */
+export function buildOracleFactGraph(
+  exchanges: readonly OracleExchangeLike[], mintedCanaries?: readonly MintedCanaryInput[],
+): EvidenceFactGraph {
+  const seen = new Map<string, string>()
+  const kept: OracleExchangeLike[] = []
+  for (const ex of exchanges) {
+    const id = oracleFactId(ex)
+    const fp = stableJson([
+      ex.origin, ex.method, ex.path, ex.query ?? null, normHeaders(ex.requestHeaders), ex.status,
+      normHeaders(ex.responseHeaders), ex.actorPersona, ex.actorTenant, ex.actorRole ?? null,
+      ex.isShareOrGrantMutation === true, optMark(ex.requestBody), optMark(ex.responseBody), optMark(ex.responseJson),
+    ])
+    const prev = seen.get(id)
+    if (prev !== undefined && prev === fp) continue
+    if (prev === undefined) seen.set(id, fp)
+    kept.push(ex)
+  }
+  const sorted = kept.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+  const raw: RawFactExchangeInput[] = sorted.map((ex, idx) => {
+    const anon = isAnonExchange(ex)
+    const reqIsObj = ex.requestBody !== undefined && ex.requestBody !== null && typeof ex.requestBody !== 'string'
+    const reqBodyStr = typeof ex.requestBody === 'string' ? ex.requestBody : reqIsObj ? canonicalBodyText(ex.requestBody) : null
+    return {
+      exchangeId: oracleFactId(ex), seq: typeof ex.seq === 'number' && Number.isFinite(ex.seq) ? ex.seq : idx,
+      origin: ex.origin, method: ex.method, pathAndQuery: mergePathAndQuery(ex.path, ex.query),
+      actorPersona: anon ? null : ex.actorPersona, tenant: anon ? null : ex.actorTenant, role: ex.actorRole ?? null,
+      cleanSession: true, status: ex.status, requestHeaders: ex.requestHeaders ?? null,
+      requestBody: reqBodyStr, ...(reqIsObj ? { requestJson: ex.requestBody } : {}),
+      responseHeaders: ex.responseHeaders ?? null, responseBody: typeof ex.responseBody === 'string' ? ex.responseBody : null,
+      ...(ex.responseJson !== undefined ? { responseJson: ex.responseJson } : {}),
+    }
+  })
+  return buildEvidenceFactGraph({ exchanges: raw, ...(mintedCanaries?.length ? { mintedCanaries } : {}) })
+}
+
+/** True when a `FactExchange` was denied or not found across HTTP or structured protocol envelopes. */
+export const isDeniedOrNotFoundFact = (fact: FactExchange): boolean =>
+  isHttpDeniedOrNotFound(fact.status) || isAuthDenied(fact) || isNotFoundOutcome(fact)
+  || fact.semanticOutcome === 'denied' || fact.semanticOutcome === 'not_found'
+
+/** Literal containment check for positive marker/canary submission assertions on a `FactExchange`. */
+export function requestContainsLiteral(fact: FactExchange, token: string): boolean {
+  if (fact.pathAndQuery.includes(token) || (fact.requestBody !== null && fact.requestBody.includes(token))) return true
+  if (fact.requestJson !== undefined && safeSerialize(fact.requestJson).includes(token)) return true
+  return Object.entries(fact.requestHeaders).some(([k, v]) => k.includes(token) || v.includes(token))
+}
+
+function queryKey(pathAndQuery: string): string {
+  const out: Record<string, string> = {}, raw = pathAndQuery.split('#')[0] ?? '', i = raw.indexOf('?')
   if (i >= 0) for (const [k, v] of new URLSearchParams(raw.slice(i + 1))) out[k] = v
-  for (const [k, v] of Object.entries(ex.query ?? {})) out[k] = v
   return stableJson(out)
 }
 /** Same operation AND same concrete object (path/query, plus body for multiplexed transports). */
-export function sameConcreteTarget(a: TenancyCanaryExchange, aReq: DecodedRequest, b: TenancyCanaryExchange, bReq: DecodedRequest): boolean {
-  if (aReq.operationKey !== bReq.operationKey || !sameBasePath(a.path, b.path) || queryKey(a) !== queryKey(b)) return false
-  return aReq.transport === 'rest' || safeSerialize(a.requestBody ?? null) === safeSerialize(b.requestBody ?? null)
+export function sameConcreteTarget(a: FactExchange, b: FactExchange): boolean {
+  if (a.operationKey !== b.operationKey || !sameBasePath(a.pathAndQuery, b.pathAndQuery) || queryKey(a.pathAndQuery) !== queryKey(b.pathAndQuery)) {
+    return false
+  }
+  return a.transport === 'rest' || safeSerialize(a.requestJson ?? a.requestBody ?? null) === safeSerialize(b.requestJson ?? b.requestBody ?? null)
 }
 
 export function objectHasShareKey(node: unknown, depth = 0): boolean {
@@ -269,12 +350,11 @@ export function objectHasPublicShareIntent(node: unknown, depth = 0): boolean {
   }
   return false
 }
-export function isShareOrGrantExchange(ex: TenancyCanaryExchange, decodedReq: DecodedRequest): boolean {
-  if (ex.isShareOrGrantMutation === true || isShareSegment(ex.path) || isShareSegment(decodedReq.opId)) return true
-  if (ex.requestBody === undefined) return false
-  const parsed = typeof ex.requestBody === 'string'
-    ? (() => { try { return JSON.parse(ex.requestBody) as unknown } catch { return undefined } })()
-    : ex.requestBody
-  // Visibility-family mutations (e.g. `PATCH /<id>/privacy`) are share/grant mutations too (R3-05 B10c).
-  return objectHasShareKey(parsed) || objectHasPublicShareIntent(parsed)
+/** Native `FactExchange` share/grant/visibility check combining `detectShareOrGrantSignals` + RC-1 token polarity. */
+export function isShareOrGrantFact(fact: FactExchange, explicitFlag = false, includeResponse = false): boolean {
+  const pathPart = fact.pathAndQuery.split('?', 1)[0] ?? ''
+  if (explicitFlag || isShareSegment(pathPart) || isShareSegment(fact.opId)) return true
+  if (detectShareOrGrantSignals(fact, includeResponse).some(s => s !== 'path_share_grant')) return true
+  if (objectHasShareKey(fact.requestJson) || objectHasPublicShareIntent(fact.requestJson)) return true
+  return includeResponse && (objectHasShareKey(fact.responseJson) || objectHasPublicShareIntent(fact.responseJson))
 }

@@ -11,13 +11,13 @@
  */
 import { decodeProtocolRequest, decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import {
-  detectShareOrGrantSignals, hasReflectionInRequest, isAuthDenied,
-  isHttp2xx, isNotFoundOutcome, isObjectIdKey, isSubstantiveSuccess,
+  detectShareOrGrantSignals, hasReflectionInRequest, hasSubstantiveJson, isAuthDenied,
+  isHttp2xx, isNotFoundOutcome, isObjectIdKey, isSubstantiveMetaKey, isSubstantiveSuccess,
 } from './predicates.ts'
 import {
   isFactExchangeArm,
   type BuildEvidenceFactGraphInput, type ControlFact, type EvidenceFactGraph, type FactExchange, type FactGraphIntegrity,
-  type InterveningMutationFact, type MintedCanaryFact, type PublicVetoFact, type RawFactExchangeInput, type ReadbackFact,
+  type FrozenReadonlyMap, type InterveningMutationFact, type MintedCanaryFact, type PublicVetoFact, type RawFactExchangeInput, type ReadbackFact,
 } from './types.ts'
 
 const HTTP_ACCEPTED = 202
@@ -36,14 +36,6 @@ const JOB_STUB_STATUSES: ReadonlySet<string> = new Set([
   'queued', 'pending', 'accepted', 'scheduled', 'processing', 'enqueued', 'submitted', 'running',
 ])
 const MASKED_VAL_RE = /^(?:[*•xX#]{3,}|\[?(?:redacted|masked|hidden|censored)\]?|<redacted>|\*{2,}[^*]{0,4}|[^*]{0,4}\*{3,})$/i
-const META_KEYS: ReadonlySet<string> = new Set([
-  'id', 'ok', 'success', 'status', 'statuscode', 'code', 'state', 'error', 'errors',
-  'message', 'detail', 'reason', 'type', 'kind', 'version', 'ts', 'timestamp', 'createdat', 'updatedat',
-])
-const DENIAL_STRS: ReadonlySet<string> = new Set([
-  'denied', 'forbidden', 'unauthorized', 'unauthorised', 'unauthenticated', 'rejected',
-  'refused', 'failed', 'error', 'notfound', 'accessdenied', 'loginrequired',
-])
 const LOGIN_HTML_RE = /<input\b[^>]*type\s*=\s*["']?password["']?|<form\b[^>]*action\s*=\s*["'][^"']*(?:login|signin|sign-in|auth)/i
 const PLAIN_DENIAL_RE = /^\s*(?:unauthorized|unauthenticated|forbidden|access\s+denied|permission\s+denied|not\s+found|login\s+required)\b/i
 const TYPED_DENIAL_CODES: ReadonlySet<string> = new Set([
@@ -115,11 +107,11 @@ function detectMaskedPayload(json: unknown, body: string | null, explicit: boole
     const walk = (node: unknown, key: string, depth: number): void => {
       if (depth > 5 || node === null || node === undefined) return
       if (typeof node === 'string') {
-        if (key && META_KEYS.has(normKey(key))) return
+        if (key && isSubstantiveMetaKey(key)) return
         const t = node.trim(); if (!t) return
         total += 1; if (MASKED_VAL_RE.test(t)) masked += 1; return
       }
-      if (typeof node === 'number' || typeof node === 'boolean') { if (!key || !META_KEYS.has(normKey(key))) total += 1; return }
+      if (typeof node === 'number' || typeof node === 'boolean') { if (!key || !isSubstantiveMetaKey(key)) total += 1; return }
       if (Array.isArray(node)) { for (const x of node.slice(0, 32)) walk(x, key, depth + 1); return }
       if (typeof node === 'object') for (const [k, v] of Object.entries(node as Record<string, unknown>)) walk(v, k, depth + 1)
     }
@@ -130,17 +122,18 @@ function detectMaskedPayload(json: unknown, body: string | null, explicit: boole
   return text.length > 0 && MASKED_VAL_RE.test(text)
 }
 
-function hasSubstantiveJson(node: unknown, depth = 0): boolean {
-  if (depth > 5 || node === null || node === undefined) return false
-  if (typeof node === 'string') { const t = node.trim(); return t.length > 0 && !DENIAL_STRS.has(normKey(t)) }
-  if (typeof node === 'number' || typeof node === 'boolean') return true
-  if (Array.isArray(node)) return node.slice(0, 32).some(x => hasSubstantiveJson(x, depth + 1))
-  if (typeof node === 'object') {
-    const rec = node as Record<string, unknown>
-    if (rec.ok === false || rec.success === false || rec.denied === true || rec.error || (Array.isArray(rec.errors) && rec.errors.length > 0)) return false
-    return Object.entries(rec).some(([k, v]) => !META_KEYS.has(normKey(k)) && hasSubstantiveJson(v, depth + 1))
+function freezeReadonlyMap<K, V>(source: Map<K, V>): FrozenReadonlyMap<K, V> {
+  const view: ReadonlyMap<K, V> = {
+    get size() { return source.size },
+    has: k => source.has(k),
+    get: k => source.get(k),
+    entries: () => source.entries(),
+    keys: () => source.keys(),
+    values: () => source.values(),
+    forEach: (cb, thisArg) => { for (const [k, v] of source) cb.call(thisArg, v, k, view) },
+    [Symbol.iterator]: () => source[Symbol.iterator](),
   }
-  return false
+  return Object.freeze(view)
 }
 
 function extractObjectIds(raw: RawFactExchangeInput, pathAndQuery: string, reqJson: unknown, resJson: unknown): readonly string[] {
@@ -248,7 +241,7 @@ export function buildEvidenceFactGraph(input: BuildEvidenceFactGraphInput): Evid
       }))
     }
     const cleanRefusal = (ex.semanticOutcome === 'denied' || ex.semanticOutcome === 'not_found' || ex.semanticOutcome === 'invalid') && !ex.isSubstantive
-    if (!ex.isReadOperation && ok2xx && !cleanRefusal) {
+    if (!ex.isReadOperation && (ok2xx || (ex.semanticOutcome === 'ok' && !ex.hasTypedDenialError)) && !cleanRefusal) {
       const grantSignals = Object.freeze(detectShareOrGrantSignals(ex, false))
       interveningMutations.push(Object.freeze({
         exchangeId: ex.exchangeId, seq: ex.seq, origin: ex.origin, operationKey: ex.operationKey, actorPersona: ex.actorPersona,
@@ -269,8 +262,8 @@ export function buildEvidenceFactGraph(input: BuildEvidenceFactGraphInput): Evid
     duplicateExchangeIds: Object.freeze(dupIds), nonMonotonicSeqIds: Object.freeze(nonMonoIds), missingSeqIds: Object.freeze(missingSeqIds),
   })
   return Object.freeze({
-    exchanges, exchangesById, mintedCanaries, objectIds, controls: Object.freeze(controls),
-    readbacks: Object.freeze(readbacks), publicVetoes: Object.freeze(publicVetoes),
-    interveningMutations: Object.freeze(interveningMutations), reflectedCanaries, integrity,
+    exchanges, exchangesById: freezeReadonlyMap(exchangesById), mintedCanaries, objectIds: freezeReadonlyMap(objectIds),
+    controls: Object.freeze(controls), readbacks: Object.freeze(readbacks), publicVetoes: Object.freeze(publicVetoes),
+    interveningMutations: Object.freeze(interveningMutations), reflectedCanaries: freezeReadonlyMap(reflectedCanaries), integrity,
   })
 }

@@ -368,7 +368,15 @@ test('v10 tenancy-canary R3-05 B1-B5: object-bound controls and provenance rejec
   // B2: second-order reflection introduced the canary outside the minting anchor.
   const seeded = tex({ exchangeId: 'attacker_seed', seq: 2, method: 'POST', path: '/api/notes', ...ownerB, requestBody: { note: READ_CANARY }, responseJson: { id: 'n1' } })
   const probeAfterSeed = tex({ exchangeId: 'prb', seq: 3, method: 'GET', path: '/api/items/1042', ...ownerB, responseJson: { id: 1042, secret: READ_CANARY } })
-  assert.equal(rejectCode(base({ probeExchange: probeAfterSeed, anonExchanges: [anonSame], transcript: [seeded] })), 'canary_provenance_tainted')
+  const anonAfterSeed = tex({ exchangeId: 'anon_same', seq: 4, method: 'GET', path: '/api/items/1042', status: 403, responseJson: { error: 'forbidden' } })
+  assert.equal(rejectCode(base({ probeExchange: probeAfterSeed, anonExchanges: [anonAfterSeed], transcript: [seeded] })), 'canary_provenance_tainted')
+  // Cut C4a R2 B3: a transcript exchange reusing `prb`'s exchangeId at a different seq must NEVER be skipped by provenance/exclusion checks.
+  const reusedProbeIdShare = tex({ exchangeId: 'prb', seq: 2, method: 'POST', path: '/api/items/1042/share', ...ownerA,
+    requestBody: { shareWith: 'org-b:owner' }, responseJson: { isPublic: true } })
+  assert.equal(rejectCode(base({ probeExchange: probeAfterSeed, anonExchanges: [anonAfterSeed], transcript: [reusedProbeIdShare] })), 'intervening_share_or_grant')
+  // Cut C4a R2 B2: tied seq between distinct exchanges fails closed with transcript_integrity_failed.
+  const tiedSeqMut = tex({ exchangeId: 'tied_mut', seq: 3, method: 'PATCH', path: '/api/items/1042', ...ownerA, requestBody: { name: 'x' }, responseJson: { id: 1042 } })
+  assert.equal(rejectCode(base({ probeExchange: probeAfterSeed, anonExchanges: [anonAfterSeed], transcript: [tiedSeqMut] })), 'transcript_integrity_failed')
   // B2: probe targets a different object than the victim anchor proved.
   const probeOther = tex({ exchangeId: 'prb', seq: 2, method: 'GET', path: '/api/items/1041', ...ownerB, responseJson: { id: 1041, secret: READ_CANARY } })
   assert.equal(rejectCode(base({ probeExchange: probeOther })), 'probe_target_object_mismatch')
@@ -725,7 +733,7 @@ test('v10 intra-tenant RBAC R3-05 B6-B8: operation binding, privileged control, 
   }
   const good: IntraTenantRbacInput = {
     probeExchange: toRbac(probe, 3), privilegedControlExchange: toRbac(priv, 1), beforeReadExchange: toRbac(before, 2),
-    afterReadExchange: toRbac(after, 4), anonExchanges: [toRbac(anon, 5)], transcript: [], targetTenant: 'org-a',
+    afterReadExchange: toRbac(after, 5), anonExchanges: [toRbac(anon, 6)], transcript: [], targetTenant: 'org-a',
     readbackMarker: RBAC_MARKER, readbackField: 'keys', premise: guardPremise,
   }
   const code = (input: IntraTenantRbacInput): string | null => {
@@ -755,7 +763,7 @@ test('v10 intra-tenant RBAC R3-05 B6-B8: operation binding, privileged control, 
   const noTranscript = { ...good } as Record<string, unknown>
   delete noTranscript.transcript
   assert.equal(code(noTranscript as unknown as IntraTenantRbacInput), 'missing_host_transcript')
-  const lowerRankMutation = rbacEx({ exchangeId: 'member_mutation', seq: 3, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', ...memberA, requestBody: { marker: 'other' }, responseJson: { ok: true } })
+  const lowerRankMutation = rbacEx({ exchangeId: 'member_mutation', seq: 4, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', ...memberA, requestBody: { marker: 'other' }, responseJson: { ok: true } })
   assert.equal(code({ ...good, transcript: [lowerRankMutation] }), 'intervening_role_mutation')
 
   // S6: GraphQL partial `data` + `errors[]` where the privileged root field is null but a sibling has data.
@@ -808,8 +816,8 @@ test('v10 intra-tenant RBAC R3-05 B13/N2/N3: control ordering, marker provenance
     responseJson: { error: 'authentication_required' },
   })
   const base = (over: Partial<IntraTenantRbacInput>): IntraTenantRbacInput => ({
-    probeExchange: probeAt(3, RBAC_MARKER), privilegedControlExchange: privAt(1, RBAC_MARKER_2), beforeReadExchange: beforeAt(2),
-    afterReadExchange: afterAt(4, RBAC_MARKER), anonExchanges: [anonAt(5)], transcript: [privAt(1, RBAC_MARKER_2)],
+    probeExchange: probeAt(4, RBAC_MARKER), privilegedControlExchange: privAt(1, RBAC_MARKER_2), beforeReadExchange: beforeAt(2),
+    afterReadExchange: afterAt(5, RBAC_MARKER), anonExchanges: [anonAt(6)], transcript: [privAt(1, RBAC_MARKER_2)],
     targetTenant: 'org-a', readbackMarker: RBAC_MARKER, readbackField: 'keys', premise: guard, ...over,
   })
   const code = (input: IntraTenantRbacInput): string | null => {
@@ -825,7 +833,7 @@ test('v10 intra-tenant RBAC R3-05 B13/N2/N3: control ordering, marker provenance
   assert.equal(code(base({ privilegedControlExchange: privAt(1, RBAC_MARKER), transcript: [privAt(1, RBAC_MARKER)] })),
     'readback_marker_provenance_tainted')
   // N7: an anonymous denial ordered BEFORE the probe does not describe the probed state.
-  assert.equal(code(base({ anonExchanges: [anonAt(2)] })), 'missing_anon_denied_control')
+  assert.equal(code(base({ anonExchanges: [anonAt(3)] })), 'missing_anon_denied_control')
 
   // N2: a schema role annotation must name the required role, exactly like a white-box guard.
   assert.equal(code({
@@ -843,17 +851,17 @@ test('v10 intra-tenant RBAC R3-05 B13/N2/N3: control ordering, marker provenance
   const readPremise = { ...guard, operationKey: readKey, symbol: 'GET' }
   const readPriv = rbacEx({ exchangeId: 'read_priv', seq: 1, method: 'GET', path: '/api/orgs/org-a/api-keys', ...ownerA,
     responseJson: { keys: [{ id: 'key_1', label: 'primary' }] } })
-  const readAnon = rbacEx({ exchangeId: 'read_anon', seq: 3, method: 'GET', path: '/api/orgs/org-a/api-keys', status: 401,
+  const readAnon = rbacEx({ exchangeId: 'read_anon', seq: 4, method: 'GET', path: '/api/orgs/org-a/api-keys', status: 401,
     responseJson: { error: 'authentication_required' } })
-  const readRedacted = rbacEx({ exchangeId: 'read_probe', seq: 2, method: 'GET', path: '/api/orgs/org-a/api-keys', ...memberA,
+  const readRedacted = rbacEx({ exchangeId: 'read_probe', seq: 3, method: 'GET', path: '/api/orgs/org-a/api-keys', ...memberA,
     responseJson: { keys: [{ id: 'key_1', label: 'redacted' }] } })
-  const readParity = rbacEx({ exchangeId: 'read_probe_parity', seq: 2, method: 'GET', path: '/api/orgs/org-a/api-keys', ...memberA,
+  const readParity = rbacEx({ exchangeId: 'read_probe_parity', seq: 3, method: 'GET', path: '/api/orgs/org-a/api-keys', ...memberA,
     responseJson: { keys: [{ id: 'key_1', label: 'primary' }] } })
   const readBase = { privilegedControlExchange: readPriv, anonExchanges: [readAnon], transcript: [], targetTenant: 'org-a', premise: readPremise }
   assert.equal(code({ ...readBase, probeExchange: readRedacted }), 'read_only_response_mismatch')
   assert.equal(code({ ...readBase, probeExchange: readParity }), null)
   // N7: read-mode ordering applies too — a pre-probe anonymous denial is not the probed state.
-  assert.equal(code({ ...readBase, probeExchange: readParity, anonExchanges: [anonAt(1)] }), 'missing_anon_denied_control')
+  assert.equal(code({ ...readBase, probeExchange: readParity, anonExchanges: [anonAt(2)] }), 'missing_anon_denied_control')
 
   // N7 delete-effect probes (`org_delete` / `owner_invite_or_remove`): the object is destroyed by the probe, so
   // the anonymous denial must fall BETWEEN the before-readback and the probe, never after it.
@@ -882,6 +890,40 @@ test('v10 intra-tenant RBAC R3-05 B13/N2/N3: control ordering, marker provenance
   const delAnonAfter = rbacEx({ exchangeId: 'org_del_anon_after', seq: 6, method: 'POST', path: orgDeletePath,
     status: 404, responseJson: { error: 'not_found' } })
   assert.equal(code(delBase(delAnonAfter)), 'missing_anon_denied_control')
+  // (3) Cut C4a R3-05: intervening 303 redirect DELETE or cross-tenant/anon mutation in (before, after) must reject.
+  const owner303Delete = rbacEx({ exchangeId: 'owner_303_del', seq: 5, method: 'DELETE', path: '/api/orgs/org-a', ...ownerA,
+    status: 303, responseHeaders: { location: '/orgs' }, responseBody: '' })
+  const delAfterAt6 = rbacEx({ exchangeId: 'org_del_after', seq: 6, method: 'GET', path: '/api/orgs/org-a', ...ownerA,
+    status: 404, responseJson: { error: 'not_found' } })
+  assert.equal(code({ ...delBase(delAnonBetween), afterReadExchange: delAfterAt6, transcript: [delPriv, owner303Delete] }),
+    'intervening_role_mutation')
+  const anonMutation = rbacEx({ exchangeId: 'anon_mut_del', seq: 5, method: 'DELETE', path: '/api/orgs/org-a',
+    status: 200, responseJson: { deleted: true } })
+  assert.equal(code({ ...delBase(delAnonBetween), afterReadExchange: delAfterAt6, transcript: [delPriv, anonMutation] }),
+    'intervening_role_mutation')
+  // (4) Cut C4a R3-05: conflicting duplicate exchangeId#seq (status, headers, or responseJson undefined vs null) fails closed.
+  const conflictingPriv = rbacEx({ exchangeId: 'org_del_priv', seq: 1, method: 'POST', path: orgDeletePath, ...ownerA,
+    requestBody: { confirm: 'org-a' }, status: 403, responseJson: { error: 'forbidden' } })
+  assert.equal(code({ ...delBase(delAnonBetween), transcript: [conflictingPriv] }), 'transcript_integrity_failed')
+  // B1: header-only conflict (control shadow with Location: /login vs transcript Location: /orgs on same exchangeId#seq) fails closed!
+  const decoyLogin303 = rbacEx({ exchangeId: 'owner_303_del', seq: 5, method: 'DELETE', path: '/api/orgs/org-a', ...ownerA,
+    status: 303, responseHeaders: { location: '/login' }, responseBody: '' })
+  assert.equal(code({ ...delBase(delAnonBetween), afterReadExchange: delAfterAt6, controlExchanges: [decoyLogin303],
+    transcript: [delPriv, owner303Delete] }), 'transcript_integrity_failed')
+  // B1: responseJson undefined vs null conflict fails closed!
+  const nullJson303 = rbacEx({ exchangeId: 'owner_303_del', seq: 5, method: 'DELETE', path: '/api/orgs/org-a', ...ownerA,
+    status: 303, responseHeaders: { location: '/orgs' }, responseBody: '', responseJson: null })
+  assert.equal(code({ ...delBase(delAnonBetween), afterReadExchange: delAfterAt6, controlExchanges: [nullJson303],
+    transcript: [delPriv, owner303Delete] }), 'transcript_integrity_failed')
+  // B2: tied seq === after.seq intervening mutation fails closed with transcript_integrity_failed (never evades window)!
+  const tiedAfterDelete = rbacEx({ exchangeId: 'owner_tied_del', seq: 5, method: 'DELETE', path: '/api/orgs/org-a', ...ownerA,
+    status: 303, responseHeaders: { location: '/orgs' }, responseBody: '' })
+  assert.equal(code({ ...delBase(delAnonBetween), transcript: [delPriv, tiedAfterDelete] }), 'transcript_integrity_failed')
+  // B3: transcript mutation reusing `org_del_probe`'s exchangeId at a distinct seq (5) is NOT silently excluded!
+  const reusedProbeIdDelete = rbacEx({ exchangeId: 'org_del_probe', seq: 5, method: 'DELETE', path: '/api/orgs/org-a', ...ownerA,
+    status: 303, responseHeaders: { location: '/orgs' }, responseBody: '' })
+  assert.equal(code({ ...delBase(delAnonBetween), afterReadExchange: delAfterAt6, transcript: [delPriv, reusedProbeIdDelete] }),
+    'intervening_role_mutation')
 })
 
 function ledgerEntry(entry: Omit<PersonaObjectEntry, 'mintSource'>): PersonaObjectEntry {

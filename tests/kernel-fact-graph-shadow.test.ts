@@ -11,8 +11,8 @@
  *      control-precedes-anchor, readback persona mismatch, innermost object binding, job stubs);
  *   4. Exact boundary semantics of consolidated pure helpers (`isHttp2xx`, `isHttpAuthDenied`,
  *      `isHttpDeniedOrNotFound`) exported from `src/server/kernel/index.ts`;
- *   5. Manifest registration and structural guard tightening (`is2xxCopies <= 5`,
- *      `deniedStatusCopies <= 13`, `over35KB <= 18`, `over160CharLines <= 1846`).
+ *   5. Manifest registration and structural guard tightening (`is2xxCopies <= 2`,
+ *      `deniedStatusCopies <= 7`, `over35KB <= 18`, `over160CharLines <= 1845`).
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -44,7 +44,7 @@ import {
   type TenancyCanaryInput,
 } from '../src/server/kernel/index.ts'
 import type { ImpactStep, RoleName } from '../src/server/oracle-invariants.ts'
-import { HostMintedOracle } from '../src/server/proof-receipt.ts'
+import { HostMintedOracle, verifyReceipt, type ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
 import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { serverBoundGrantTenant } from '../src/server/v8-oracle-families.ts'
 import { TranscriptStore, evaluateClaims, type VerifyClaim } from '../src/server/verify-claims.ts'
@@ -615,6 +615,30 @@ test('C3b AND-shadowing: full composite & evaluateClaims parity corpus (0 FP fli
   assert.equal(isHttp2xx(c3bProbe.status), true)
   assert.equal(isSubstantiveSuccess(c3bProbe), false, 'queued job stub 200 must be rejected by isSubstantiveSuccess')
   assert.equal(legacyCompositeConfirmed(c3bCase), false)
+
+  // Dedicated Cut C4a N2 FP bypass case: auth_bypass with 404 control + 200 probe must never pass isHttpAuthDenied or verifyReceipt
+  const c4aCase = loadCorpus().find(c => c.id === 'mk-c4a-auth-bypass-404-control-fp')
+  assert.ok(c4aCase, 'mk-c4a-auth-bypass-404-control-fp corpus case must exist')
+  const c4aGraph = buildFactGraphForCase(c4aCase)
+  const c4aCtrl = c4aGraph.exchangesById.get('ctl')!
+  const c4aProbe = c4aGraph.exchangesById.get('prb')!
+  assert.equal(isHttpAuthDenied(c4aCtrl.status), false, '404 control must NEVER satisfy isHttpAuthDenied')
+  assert.equal(isAuthDenied(c4aCtrl), false, '404 control must NEVER satisfy isAuthDenied')
+  assert.equal(isHttpDeniedOrNotFound(c4aCtrl.status), true, '404 control satisfies isHttpDeniedOrNotFound')
+  assert.equal(isHttp2xx(c4aProbe.status), true)
+  const c4aEntries: ReceiptTranscriptEntry[] = c4aCase.exchanges.map((ex, idx) => ({
+    exchangeId: ex.id, seq: idx + 1, origin: ORIGIN, timestampMs: 1_700_000_000_000 + idx * 100,
+    step: {
+      id: ex.id, arm: ex.arm, method: ex.method, route: ex.pathAndQuery.split('?')[0] ?? '/', pathAndQuery: ex.pathAndQuery,
+      status: ex.status, actor: { handle: null, role: null, tenant: null, auth: 'unknown', sameSite: null },
+      json: parseJson(ex.body), body: ex.body, requestHeaders: ex.requestHeaders ?? {}, responseHeaders: ex.responseHeaders,
+    },
+  }))
+  const c4aVerdict = verifyReceipt({
+    vulnClass: 'auth_bypass', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/api/admin/audit-log' },
+    exchangeIds: ['ctl', 'prb'], oobEventIds: [], browserTraceIds: [], claimedDelta: '404 control paired with 200 probe',
+  }, { entries: c4aEntries })
+  assert.equal(c4aVerdict.confirmed, false, 'auth_bypass with 404 control must fail closed')
 })
 
 test('C3b consolidated pure helpers: exact boundary semantics exported from kernel facade', () => {
@@ -648,9 +672,9 @@ test('C3b manifest registration & structural ratchets: all 5 fact-graph files re
   const guards = runKernelGuards({ repoRoot: REPO_ROOT })
   assert.equal(guards.ok, true, `kernel guards failed: ${guards.violations.join('; ')}`)
   assert.ok(guards.totals.over35KB <= 18, `over35KB grew: ${guards.totals.over35KB}`)
-  assert.ok(guards.totals.over160CharLines <= 1846, `over160CharLines grew: ${guards.totals.over160CharLines}`)
-  assert.ok(guards.totals.is2xxCopies <= 5, `is2xxCopies must be <= 5, got ${guards.totals.is2xxCopies}`)
-  assert.ok(guards.totals.deniedStatusCopies <= 13, `deniedStatusCopies must be <= 13, got ${guards.totals.deniedStatusCopies}`)
+  assert.ok(guards.totals.over160CharLines <= 1845, `over160CharLines grew: ${guards.totals.over160CharLines}`)
+  assert.ok(guards.totals.is2xxCopies <= 2, `is2xxCopies must be <= 2, got ${guards.totals.is2xxCopies}`)
+  assert.ok(guards.totals.deniedStatusCopies <= 7, `deniedStatusCopies must be <= 7, got ${guards.totals.deniedStatusCopies}`)
   for (const rel of expectedFactGraph) {
     const m = guards.files[rel]
     assert.ok(m, `missing metrics for ${rel}`)

@@ -17,7 +17,8 @@ export type FactPredicateOutcome =
   | { readonly ok: true; readonly reasonCode?: string }
   | { readonly ok: false; readonly rejectedBy: string; readonly failedStage: string }
 
-/** Structured predicate verdict type exported for Cut C3b+ AND-shadowing callers. */
+/** Runtime-frozen `ReadonlyMap` view (no mutators) & structured predicate verdict type. */
+export type FrozenReadonlyMap<K, V> = ReadonlyMap<K, V>
 export type FactPredicateVerdict = FactPredicateOutcome
 
 export interface RawFactExchangeInput {
@@ -159,14 +160,14 @@ export interface FactGraphIntegrity {
 
 export interface EvidenceFactGraph {
   readonly exchanges: readonly FactExchange[]
-  readonly exchangesById: ReadonlyMap<string, FactExchange>
+  readonly exchangesById: FrozenReadonlyMap<string, FactExchange>
   readonly mintedCanaries: readonly MintedCanaryFact[]
-  readonly objectIds: ReadonlyMap<string, readonly string[]>
+  readonly objectIds: FrozenReadonlyMap<string, readonly string[]>
   readonly controls: readonly ControlFact[]
   readonly readbacks: readonly ReadbackFact[]
   readonly publicVetoes: readonly PublicVetoFact[]
   readonly interveningMutations: readonly InterveningMutationFact[]
-  readonly reflectedCanaries: ReadonlyMap<string, readonly string[]>
+  readonly reflectedCanaries: FrozenReadonlyMap<string, readonly string[]>
   readonly integrity: FactGraphIntegrity
 }
 

@@ -9,6 +9,7 @@ import {
   hasInterveningStateGrant,
   hasPublicAccessVeto,
   hasReflectionInRequest,
+  hasSubstantiveJson,
   isAuthDenied,
   isNotFoundOutcome,
   isSubstantiveSuccess,
@@ -121,6 +122,17 @@ test('buildEvidenceFactGraph normalizes protocols, indexes innermost object IDs,
   assert.equal(graph.integrity.ok, true)
   assert.equal(Object.isFrozen(graph), true)
   assert.equal(Object.isFrozen(graph.exchanges), true)
+  // Cut C4a N3: ReadonlyMap views on graph internals are runtime-frozen with zero mutator surface
+  for (const mapView of [graph.exchangesById, graph.objectIds, graph.reflectedCanaries]) {
+    assert.equal(Object.isFrozen(mapView), true)
+    assert.throws(() => (mapView as unknown as Map<string, unknown>).set('injected', 'bad'), TypeError)
+    assert.throws(() => (mapView as unknown as Map<string, unknown>).delete('ex-1'), TypeError)
+    assert.throws(() => (mapView as unknown as Map<string, unknown>).clear(), TypeError)
+    assert.throws(() => Map.prototype.set.call(mapView, 'injected', 'bad'), TypeError)
+  }
+  assert.equal(hasSubstantiveJson({ id: 'doc-1', body: 'real data' }), true)
+  assert.equal(hasSubstantiveJson({ ok: true, id: 'doc-1' }), false)
+  assert.equal(hasSubstantiveJson({ data: null, errors: [{ message: 'denied' }] }), false)
   assert.equal(graph.exchanges.length, 3)
   assert.equal(graph.exchangesById.get('ex-2')?.transport, 'graphql')
   assert.equal(graph.exchangesById.get('ex-2')?.operationKey, 'POST /graphql#gql:query:doc')
@@ -357,6 +369,15 @@ test('hasInterveningStateGrant catches pre-anchor org grants, cross-tenant share
     targetObjectId: 'doc-42',
     excludeExchangeIds: ['anchor', 'probe'],
   }).ok, true)
+
+  // 4. Cut C4a R3-05: 303 See Other non-login mutation is indexed in interveningMutations; 302 login redirect is denied and excluded
+  const redirGraph = buildEvidenceFactGraph({
+    exchanges: [
+      makeEx({ exchangeId: 'del-303', seq: 1, method: 'DELETE', pathAndQuery: '/api/orgs/org-a', actorPersona: 'org-a:owner', tenant: 'org-a', status: 303, responseHeaders: { location: '/orgs' } }),
+      makeEx({ exchangeId: 'del-login-302', seq: 2, method: 'DELETE', pathAndQuery: '/api/orgs/org-a', actorPersona: null, tenant: null, status: 302, responseHeaders: { location: '/login' } }),
+    ],
+  })
+  assert.deepEqual(redirGraph.interveningMutations.map(m => m.exchangeId), ['del-303'])
 })
 
 test('verifyControlBeforeProbe enforces strict ordering, anchor bound, same operation/object, clean session, and distinct persona', () => {
