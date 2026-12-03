@@ -16,14 +16,18 @@
  * still dispose the handle when the run ends (`close()` / `await using`, see `maybeRunV9Option7Engine`).
  */
 import { join } from 'node:path'
+import { buildPersonaBrowserAttachment, personaSecrets, type ResolvedPersona } from '../boundary/custody/vault.ts'
 import { RunScope } from '../core/fx/run-scope.ts'
+import type { NamedSecret } from '../redact.ts'
 import { listMountedRepos, projectReposDir } from '../remediation/github-connector.ts'
 import { LinuxWorkerBackend, type WorkerBackend, type WorkerSession } from '../runtime/sandbox/worker-backend.ts'
 import { REPO_BASH_POOL_HARD_CEILINGS, resolveRepoBashPoolSize } from '../run-safety-budgets.ts'
 import type { Store } from '../store.ts'
-import { createBreakerBrowserOriginGuard, registerRunBrowserOriginGuard, type BrowserOriginGuard } from './browser-proxy-bridge.ts'
+import { createBreakerBrowserOriginGuard, registerRunBrowserOriginGuard, type BrowserAuthCookie, type BrowserOriginGuard } from './browser-proxy-bridge.ts'
 import type { HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
+import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 import type { Option7BrowserLaunch } from './option7-coordinator.ts'
+import type { GridPrincipal } from './proxy-grid.ts'
 
 export const REPO_BASH_TOOL_NAME = 'repo_bash'
 export const REPO_BASH_MAX_OUTPUT_BYTES = 16 * 1024
@@ -329,12 +333,61 @@ export function resolveV9RepoDir(storage: Store, projectId: string): string | nu
 
 const isTruthyFlag = (raw: string | undefined): boolean => raw === '1' || raw?.trim().toLowerCase() === 'true'
 
+function resolveBrowserPersonaAuth(input: {
+  readonly browsable: readonly string[]; readonly tier?: number
+  readonly personas?: ReadonlyMap<string, ResolvedPersona>; readonly principals?: readonly GridPrincipal[]
+  readonly personaLabel?: string; readonly extraHTTPHeaders?: Readonly<Record<string, string>>
+  readonly cookies?: readonly BrowserAuthCookie[]; readonly initScript?: string; readonly secrets?: readonly NamedSecret[]
+}): Pick<Option7BrowserLaunch, 'extraHTTPHeaders' | 'cookies' | 'initScript' | 'personaLabel' | 'secrets'> {
+  let headers: Record<string, string> = { ...(input.extraHTTPHeaders ?? {}) }
+  let cookies: BrowserAuthCookie[] = [...(input.cookies ?? [])]
+  let initScript = input.initScript
+  let personaLabel = input.personaLabel?.trim() || undefined
+  const secrets: NamedSecret[] = [...(input.secrets ?? [])]
+  if (input.personas && input.personas.size > 0 && (input.tier === undefined || input.tier >= 2)) {
+    const principals: readonly GridPrincipal[] = input.principals && input.principals.length > 0
+      ? input.principals
+      : [...input.personas.values()].map(p => ({
+        id: p.handle, tenantId: p.tenantRef?.trim() || 'unresolved', role: p.privilege || p.roleLabel?.trim() || 'member',
+        privilegeTier: p.privilege === 'owner' || p.privilege === 'admin' ? 'high' : 'low', authState: 'active' as const, multiTenant: false,
+      }))
+    const ownerId = resolveMatrixSweepActors(principals).victimOwner?.id
+    const victimPersona = (ownerId ? input.personas.get(ownerId) : undefined)
+      ?? [...input.personas.values()].find(p => p.handle.toLowerCase() === ownerId?.toLowerCase())
+    if (victimPersona) {
+      for (const origin of input.browsable) {
+        const allowOrigin = victimPersona.originAllowlist.find(o => o.toLowerCase() === origin.toLowerCase())
+        if (!allowOrigin) continue
+        const att = buildPersonaBrowserAttachment(victimPersona, allowOrigin)
+        if (!att) continue
+        headers = { ...att.headers, ...headers }
+        if (att.cookies.length > 0) cookies = [...att.cookies, ...cookies]
+        initScript ??= att.initScript ?? undefined
+        personaLabel ??= victimPersona.handle
+        secrets.push(...personaSecrets(input.personas))
+        break
+      }
+    }
+  }
+  return {
+    ...(Object.keys(headers).length > 0 ? { extraHTTPHeaders: headers } : {}),
+    ...(cookies.length > 0 ? { cookies } : {}),
+    ...(initScript ? { initScript } : {}),
+    ...(personaLabel ? { personaLabel } : {}),
+    ...(secrets.length > 0 ? { secrets } : {}),
+  }
+}
+
 /**
  * Browser discovery launch for the Option 7 seam: `null` unless explicitly enabled and at least one http(s) origin is approved.
  * With the run's `originGuard`, origins already quarantined (e.g. Phase-0 timeout-proven dead hosts) never get an entry URL.
+ * When `tier >= 2` and `personas` includes a `victimOwner` with credentials/cookies/headers, attaches them + `personaLabel`.
  */
 export function buildLiveOption7BrowserLaunch(input: {
   readonly enabled: boolean; readonly allowedOrigins: readonly string[]; readonly originGuard?: BrowserOriginGuard
+  readonly tier?: number; readonly personas?: ReadonlyMap<string, ResolvedPersona>; readonly principals?: readonly GridPrincipal[]
+  readonly personaLabel?: string; readonly extraHTTPHeaders?: Readonly<Record<string, string>>
+  readonly cookies?: readonly BrowserAuthCookie[]; readonly initScript?: string; readonly secrets?: readonly NamedSecret[]
 }): Option7BrowserLaunch | null {
   if (!input.enabled) return null
   const origins: string[] = []
@@ -346,7 +399,8 @@ export function buildLiveOption7BrowserLaunch(input: {
   }
   const browsable = origins.filter(o => !input.originGuard?.isQuarantined(o))
   if (browsable.length === 0) return null
-  return { allowedOrigins: origins, entryUrls: browsable.slice(0, MAX_BROWSER_ENTRY_URLS).map(o => `${o}/`) }
+  const auth = resolveBrowserPersonaAuth({ ...input, browsable })
+  return { allowedOrigins: origins, entryUrls: browsable.slice(0, MAX_BROWSER_ENTRY_URLS).map(o => `${o}/`), ...auth }
 }
 
 /**
@@ -358,6 +412,8 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
   /** Run scope that adopts the `repo_bash` pool for LIFO teardown (in addition to the returned `closeRepoBash`). */
   readonly scope?: RunScope
   readonly browserDiscovery?: boolean; readonly allowedOrigins: readonly string[]; readonly onError?: (message: string) => void
+  readonly tier?: number; readonly personas?: ReadonlyMap<string, ResolvedPersona>; readonly principals?: readonly GridPrincipal[]
+  readonly secrets?: readonly NamedSecret[]
   /** The run's HTTP `HostTimeoutBreaker` (+ its `host.quarantined` hooks): browser navigations share its quarantine + hang budget. */
   readonly hostBreaker?: { readonly breaker: HostTimeoutBreaker; readonly hooks: Parameters<typeof sendThroughHostBreaker>[2] }
   readonly env?: NodeJS.ProcessEnv
@@ -365,7 +421,9 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
   const originGuard = input.hostBreaker ? createBreakerBrowserOriginGuard(input.hostBreaker.breaker, input.hostBreaker.hooks) : undefined
   const browser = buildLiveOption7BrowserLaunch({
     enabled: input.browserDiscovery ?? isTruthyFlag((input.env ?? process.env)[V9_BROWSER_DISCOVERY_ENV]), allowedOrigins: input.allowedOrigins,
-    ...(originGuard ? { originGuard } : {}),
+    ...(originGuard ? { originGuard } : {}), ...(input.tier !== undefined ? { tier: input.tier } : {}),
+    ...(input.personas ? { personas: input.personas } : {}), ...(input.principals ? { principals: input.principals } : {}),
+    ...(input.secrets ? { secrets: input.secrets } : {}),
   })
   if (browser && originGuard) registerRunBrowserOriginGuard(input.runId, originGuard)
   const out: { repoBash?: RepoBashExecutor; closeRepoBash?: () => Promise<void>; browser?: Option7BrowserLaunch } = browser ? { browser } : {}

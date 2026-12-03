@@ -21,6 +21,12 @@ import { registerRunDisposer } from '../run-disposers.ts'
 import { HostQuarantinedError, isTimeoutError, normalizeBreakerOrigin, sendThroughHostBreaker, type HostTimeoutBreaker } from './host-timeout-breaker.ts'
 import { getRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog, type WireExemplar } from './wire-template-catalog.ts'
 
+export interface BrowserAuthCookie {
+  readonly name: string; readonly value: string; readonly domain?: string; readonly path?: string
+  readonly url?: string; readonly httpOnly?: boolean; readonly secure?: boolean
+  readonly sameSite?: 'Strict' | 'Lax' | 'None'; readonly expires?: number
+}
+
 export interface ProxyWiredBrowserOptions {
   /** Required, non-empty explicit scope allowlist (normalized to `URL.origin`). */
   allowedOrigins: readonly string[]
@@ -28,6 +34,10 @@ export interface ProxyWiredBrowserOptions {
   proxyUrl?: string
   /** Operator-configured authorized scan headers forwarded on allowed requests. */
   extraHTTPHeaders?: Readonly<Record<string, string>>
+  /** Optional authenticated persona cookies attached to the browser context (scoped to allowedOrigins). */
+  cookies?: readonly BrowserAuthCookie[]
+  /** Optional init script (e.g. persona localStorage/sessionStorage hydration). */
+  initScript?: string
   /** Run identifier for automatic `registerRunDisposer` cleanup. */
   runId?: string
   /** Bounds (defaults: 15s navigation, 400ms idle settle, 500 endpoints, 500 routes, 200 console events). */
@@ -500,6 +510,8 @@ interface PwPage {
 interface PwContext {
   newPage(): Promise<PwPage>; close(): Promise<void>
   cookies(): Promise<Array<Omit<RedactedCookieRecord, 'valueDigest'> & { value: string }>>
+  addCookies?(cookies: readonly BrowserAuthCookie[]): Promise<void>
+  addInitScript?(script: string): Promise<void>
 }
 interface PwBrowser { newContext(o: Record<string, unknown>): Promise<PwContext>; close(): Promise<void> }
 
@@ -533,6 +545,40 @@ function collectRouteLinksInPage(): string[] {
   return out
 }
 
+export function filterScopedBrowserCookies(cookies: readonly BrowserAuthCookie[] | undefined, allowedOrigins: readonly string[]): BrowserAuthCookie[] {
+  if (!cookies || cookies.length === 0) return []
+  const allowedSet = new Set(allowedOrigins)
+  const hosts = allowedOrigins.map(o => new URL(o).hostname.toLowerCase())
+  return cookies.filter(c => {
+    if (c.url) { const o = originOf(c.url); return o !== null && allowedSet.has(o) }
+    if (!c.domain) return false
+    const dom = c.domain.trim().toLowerCase().replace(/^\.+/, '')
+    return dom.length > 0 && hosts.some(h => h === dom || h.endsWith(`.${dom}`))
+  })
+}
+
+const BROWSER_AUTH_HEADER_RE = /^(?:authorization|cookie|x-api-key)$/i
+
+/** Resolve `ProxyWiredBrowserOptions` for Option 7 discovery: infer `victimOwnerId` when auth headers/cookies are attached. */
+export function buildBrowserDiscoverySessionOptions(input: {
+  readonly runId: string; readonly allowedOrigins: readonly string[]
+  readonly extraHTTPHeaders?: Readonly<Record<string, string>>; readonly cookies?: readonly BrowserAuthCookie[]
+  readonly initScript?: string; readonly personaLabel?: string; readonly secrets?: readonly NamedSecret[]
+  readonly wireCatalog?: WireTemplateCatalog | null; readonly fallbackVictimOwnerId?: string | null
+}): ProxyWiredBrowserOptions {
+  const hasAuth = Boolean(input.cookies?.length || Object.keys(input.extraHTTPHeaders ?? {}).some(k => BROWSER_AUTH_HEADER_RE.test(k)))
+  const personaLabel = input.personaLabel?.trim() || (hasAuth ? (input.fallbackVictimOwnerId?.trim() || undefined) : undefined)
+  return {
+    allowedOrigins: input.allowedOrigins, runId: input.runId,
+    ...(input.extraHTTPHeaders !== undefined ? { extraHTTPHeaders: input.extraHTTPHeaders } : {}),
+    ...(input.cookies?.length ? { cookies: input.cookies } : {}),
+    ...(input.initScript ? { initScript: input.initScript } : {}),
+    ...(personaLabel ? { personaLabel } : {}),
+    ...(input.secrets?.length ? { secrets: input.secrets } : {}),
+    ...(input.wireCatalog ? { wireCatalog: input.wireCatalog } : {}),
+  }
+}
+
 export async function createProxyWiredBrowserSession(opts: ProxyWiredBrowserOptions): Promise<ProxyWiredBrowserSession> {
   const allowedOrigins = normalizeAllowedOrigins(opts.allowedOrigins)
   const guard = opts.originGuard ?? (opts.runId ? runOriginGuards.get(opts.runId.trim()) : undefined)
@@ -559,6 +605,9 @@ export async function createProxyWiredBrowserSession(opts: ProxyWiredBrowserOpti
     const launchOptions = Object.assign(buildPlaywrightChromiumLaunchOptions(), { proxy: { server: effectiveProxyUrl } })
     browser = await launchPlaywrightChromium<PwBrowser>(launchOptions)
     context = await browser.newContext(Object.keys(extraHeaders).length > 0 ? { extraHTTPHeaders: extraHeaders } : {})
+    const scopedCookies = filterScopedBrowserCookies(opts.cookies, allowedOrigins)
+    if (scopedCookies.length > 0 && typeof context.addCookies === 'function') await context.addCookies(scopedCookies)
+    if (opts.initScript && typeof context.addInitScript === 'function') await context.addInitScript(opts.initScript)
     page = await context.newPage()
   } catch (err) {
     await context?.close().catch((e: unknown) => console.warn(`[v9-browser-proxy-bridge] context close: ${errorMessage(e)}`))

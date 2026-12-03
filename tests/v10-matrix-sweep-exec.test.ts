@@ -17,9 +17,13 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import test from 'node:test'
-import type { DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
+import type { DataAccessObligation, GraphqlSdlOperation } from '../src/server/discovery/audit/data-access-obligations.ts'
+import type { MissingRoleGuardLead } from '../src/server/discovery/audit/policy-model-extractor.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import type { MatrixTenancyCorroborationOutcome } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
 import { HostTimeoutBreaker } from '../src/server/v9/host-timeout-breaker.ts'
 import {
+  buildMatrixSweepPlan,
   executeMatrixSweep,
   KOVO_V10_MATRIX_SWEEP_ENV,
   maybeRunV9Option7Engine,
@@ -29,6 +33,9 @@ import {
   type Option7FactRecord,
   type Option7HttpTransport,
 } from '../src/server/v9/index.ts'
+import { buildBrowserDiscoverySessionOptions, filterScopedBrowserCookies } from '../src/server/v9/browser-proxy-bridge.ts'
+import { personasFromGridPrincipals } from '../src/server/v9/matrix-sweep.ts'
+import { buildLiveOption7BrowserLaunch, buildV9LiveRepoBashAndBrowserSeam } from '../src/server/v9/repo-bash.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { executeLeadMarketSweep } from '../src/server/v9/specialist-auditors.ts'
 import type { WorkflowPlan } from '../src/server/v9/workflow-synthesizer.ts'
@@ -505,4 +512,332 @@ test('workflowPlans wire into LeadMarket.ingestWorkflowPlans inside executeLeadM
   }, { id: 'run_wf_e2e' })
   assert.equal(ok, true)
   assert.ok(coordinatorNotes.some(n => n.includes('ingested 1 workflow plan(s)')), `coordinator must forward workflowPlans to LeadMarket, notes=${JSON.stringify(coordinatorNotes)}`)
+})
+
+test('personasFromGridPrincipals & buildMatrixSweepPlan normalize free-text OSS role labels and plan fallback route/obligation slots with 0 exemplars', () => {
+  const ossPrincipals: readonly GridPrincipal[] = [
+    { id: 'org_a_owner', tenantId: 'org-a', role: 'org_a_owner (org-a owner)', privilegeTier: 'low', authState: 'active', multiTenant: true },
+    { id: 'org_a_member', tenantId: 'org-a', role: 'org_a_member (org-a member)', privilegeTier: 'low', authState: 'active', multiTenant: true },
+    { id: 'org_a_viewer', tenantId: 'org-a', role: 'org_a_viewer (non-admin viewer)', privilegeTier: 'low', authState: 'active', multiTenant: true },
+    { id: 'org_b_owner', tenantId: 'org-b', role: 'org_b_owner (org-b owner)', privilegeTier: 'low', authState: 'active', multiTenant: true },
+    { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+  ]
+  const parsed = personasFromGridPrincipals(ossPrincipals)
+  assert.equal(parsed.find(p => p.persona === 'org_a_owner')?.role, 'owner')
+  assert.equal(parsed.find(p => p.persona === 'org_a_member')?.role, 'member')
+  assert.equal(parsed.find(p => p.persona === 'org_a_viewer')?.role, 'viewer')
+  assert.equal(parsed.find(p => p.persona === 'org_b_owner')?.role, 'owner')
+  assert.equal(parsed.find(p => p.persona === 'anon')?.anonymous, true)
+
+  const origin = 'http://127.0.0.1:49995'
+  const emptyCatalog = new WireTemplateCatalog()
+  const ledger = new PersonaObjectLedger({ principals: ossPrincipals })
+  ledger.record({
+    resourceId: 'doc_org_a_7', entityKind: 'document', ownerPersona: 'org_a_owner',
+    tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'resource_harvest', origin,
+  })
+  const routes: GridRoute[] = [
+    { routeKey: `${origin} GET /api/documents/:id`, origin, method: 'GET', pathTemplate: '/api/documents/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} PATCH /api/documents/:id`, origin, method: 'PATCH', pathTemplate: '/api/documents/:id', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} PATCH /api/me/membership`, origin, method: 'PATCH', pathTemplate: '/api/me/membership', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} POST /api/orgs/api-keys/rotate`, origin, method: 'POST', pathTemplate: '/api/orgs/api-keys/rotate', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+  ]
+  const obligations: DataAccessObligation[] = [
+    {
+      id: 'obl_doc_read', language: 'typescript', kind: 'unscoped_entity_lookup',
+      model: 'document', file: 'src/api/documents.ts', line: 12, enclosingSymbol: 'GET',
+      missingPredicates: ['organizationId'], secondaryFkFields: [], severityHint: 'high', summary: 'unscoped doc read',
+    },
+    {
+      id: 'obl_doc_fk', language: 'typescript', kind: 'unverified_secondary_fk_binding',
+      model: 'document', file: 'src/api/documents.ts', line: 28, enclosingSymbol: 'PATCH',
+      missingPredicates: ['organizationId'], secondaryFkFields: ['folderId'], severityHint: 'high', summary: 'unverified folderId',
+    },
+    {
+      id: 'obl_mem_mass', language: 'typescript', kind: 'permissive_schema_mass_assignment',
+      model: 'membership', file: 'src/api/membership.ts', line: 19, enclosingSymbol: 'PATCH',
+      missingPredicates: ['role'], secondaryFkFields: ['role'], severityHint: 'high', summary: 'mass assignment role',
+    },
+  ]
+  const policyLeads: MissingRoleGuardLead[] = [
+    {
+      id: 'pol_rotate_key', language: 'typescript', resource: 'api-keys', file: 'src/api/keys.ts', line: 44,
+      enclosingSymbol: 'rotateApiKey', operationHint: 'rotateApiKey', requiredRoles: ['owner'],
+      guardedSiblings: ['revokeApiKey'], confidence: 'high', reason: 'privileged_sibling_divergence',
+      routeHint: 'POST /api/orgs/api-keys/rotate',
+      rolePremise: { kind: 'sibling_handler_premise', resource: 'api-keys', operationHint: 'rotateApiKey', requiredRoles: ['owner'], file: 'src/api/keys.ts', line: 44, evidenceSummary: 'sibling requires owner' },
+    },
+  ]
+
+  const plan = buildMatrixSweepPlan({ catalog: emptyCatalog, ledger, obligations, policyLeads, routes, personas: parsed })
+  assert.ok(plan.counts.cross_tenant_primary_id >= 1, `expected cross_tenant_primary_id >= 1, got ${JSON.stringify(plan.counts)}`)
+  assert.ok(plan.counts.cross_tenant_secondary_fk >= 1, `expected cross_tenant_secondary_fk >= 1, got ${JSON.stringify(plan.counts)}`)
+  assert.ok(plan.counts.permissive_mass_assignment >= 1, `expected permissive_mass_assignment >= 1, got ${JSON.stringify(plan.counts)}`)
+  assert.ok(plan.counts.intra_tenant_role_premise >= 1, `expected intra_tenant_role_premise >= 1, got ${JSON.stringify(plan.counts)}`)
+  const intraSlots = plan.slots.filter(s => s.oracleId === 'intra_tenant_rbac_bfla')
+  assert.ok(intraSlots.every(s => s.attackerPersona === 'org_a_member'), `expected org_a_member as intraActor, got ${JSON.stringify(intraSlots.map(s => s.attackerPersona))}`)
+})
+
+test('live Option7Engine with empty initial wireCatalog/personaLedger seeds org_a_owner baselines, achieves slotsPlanned>0 & slotsExecuted>0, and fires onMatrixConfirmed (0 FP on clean twin)', async t => {
+  const ossPrincipals: readonly GridPrincipal[] = [
+    { id: 'org_a_owner', tenantId: 'org-a', role: 'org_a_owner (org-a owner)', privilegeTier: 'low', authState: 'active', multiTenant: true },
+    { id: 'org_a_member', tenantId: 'org-a', role: 'org_a_member (org-a member)', privilegeTier: 'low', authState: 'active', multiTenant: true },
+    { id: 'org_b_owner', tenantId: 'org-b', role: 'org_b_owner (org-b owner)', privilegeTier: 'low', authState: 'active', multiTenant: true },
+    { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+  ]
+  const tokMap: Readonly<Record<string, string>> = {
+    org_a_owner: 'tok-cold-a-owner',
+    org_a_member: 'tok-cold-a-member',
+    org_b_owner: 'tok-cold-b-owner',
+  }
+
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const actors: Record<string, { id: string; tenant: string; role: string }> = {
+      'tok-cold-a-owner': { id: 'org_a_owner', tenant: 'org-a', role: 'owner' },
+      'tok-cold-a-member': { id: 'org_a_member', tenant: 'org-a', role: 'member' },
+      'tok-cold-b-owner': { id: 'org_b_owner', tenant: 'org-b', role: 'owner' },
+    }
+    const items = new Map<string, { id: string; title: string; organizationId: string }>([
+      ['itm_9001', { id: 'itm_9001', title: 'org-a seeded item', organizationId: 'org-a' }],
+    ])
+    let seq = 1
+    const server = createServer((req, res) => {
+      void (async () => {
+        const url = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const auth = req.headers.authorization
+        const actor = typeof auth === 'string' && auth.startsWith('Bearer ') ? (actors[auth.slice(7).trim()] ?? null) : null
+        const raw = method === 'GET' || method === 'DELETE' ? '' : await readBody(req)
+        let body: Record<string, unknown> = {}
+        try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+
+        if (url === '/api/items' && method === 'GET') {
+          if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+          return sendJson(res, 200, { items: [...items.values()].filter(i => i.organizationId === actor.tenant) })
+        }
+        if (url === '/api/items' && method === 'POST') {
+          if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+          const id = `itm_new_${++seq}`
+          const row = { id, title: String(body.title ?? 'untitled'), organizationId: actor.tenant }
+          items.set(id, row)
+          return sendJson(res, 201, row)
+        }
+        if (url.startsWith('/api/items/') && method === 'GET') {
+          if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+          const id = decodeURIComponent(url.slice('/api/items/'.length))
+          const found = items.get(id)
+          if (!found) return sendJson(res, 404, { error: 'not_found' })
+          if (mode === 'clean' && found.organizationId !== actor.tenant) return sendJson(res, 403, { error: 'forbidden' })
+          return sendJson(res, 200, found)
+        }
+        if (url === '/api/me' && method === 'GET') {
+          if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+          return sendJson(res, 200, { userId: actor.id, organizationId: actor.tenant, role: actor.role })
+        }
+        if (url === '/api/me/membership' && method === 'PATCH') {
+          if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+          if (mode === 'vulnerable' && typeof body.role === 'string') actor.role = body.role
+          return sendJson(res, 200, { id: `mem_${actor.id}`, role: actor.role })
+        }
+        return sendJson(res, 404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    let exSeq = 0
+    const transport: Option7HttpTransport = async req => {
+      const tok = req.principalId ? tokMap[req.principalId] : undefined
+      const headers: Record<string, string> = { ...req.headers, ...(tok ? { authorization: `Bearer ${tok}` } : {}) }
+      const response = await fetch(`${req.origin}${req.path}`, {
+        method: req.method, headers,
+        ...(req.body !== undefined && req.method !== 'GET' && req.method !== 'HEAD' ? { body: req.body } : {}),
+      })
+      const respHeaders: Record<string, string> = {}
+      response.headers.forEach((v, k) => { respHeaders[k] = v })
+      return { status: response.status, exchangeId: `ex_cold_${++exSeq}`, headers: respHeaders, bodyText: await response.text() }
+    }
+
+    const emptyCatalog = new WireTemplateCatalog()
+    const emptyLedger = new PersonaObjectLedger({ principals: ossPrincipals })
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} GET /api/items/:id`, origin, method: 'GET', pathTemplate: '/api/items/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /api/items`, origin, method: 'POST', pathTemplate: '/api/items', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /api/me`, origin, method: 'GET', pathTemplate: '/api/me', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} PATCH /api/me/membership`, origin, method: 'PATCH', pathTemplate: '/api/me/membership', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const policyLeads: MissingRoleGuardLead[] = [
+      {
+        id: 'pol_mem_role', language: 'typescript', resource: 'membership', file: 'src/api/membership.ts', line: 12,
+        enclosingSymbol: 'updateMembership', operationHint: 'updateMembership', requiredRoles: ['owner'],
+        guardedSiblings: ['deleteMembership'], confidence: 'high', reason: 'role_defining_mutation',
+        routeHint: 'PATCH /api/me/membership',
+        rolePremise: { kind: 'whitebox_guard_premise', resource: 'membership', operationHint: 'updateMembership', requiredRoles: ['owner'], file: 'src/api/membership.ts', line: 12, evidenceSummary: 'role mutation requires owner' },
+      },
+    ]
+    const sdlOperations: GraphqlSdlOperation[] = []
+    const confirmedOutcomes: MatrixTenancyCorroborationOutcome[] = []
+
+    const res = await runOption7V9Engine({
+      runId: `run_cold_seed_${mode}`,
+      routes,
+      principals: ossPrincipals,
+      allowedOrigins: [origin],
+      transport,
+      verifier: async () => ({ verified: false, reason: 'scripted noop' }),
+      wireCatalog: emptyCatalog,
+      personaLedger: emptyLedger,
+      policyLeads,
+      sdlOperations,
+      runtimeServerActions: [],
+      matrixSweepEnabled: true,
+      leadMarketEnabled: true,
+      budgetUsd: 2,
+      maxTurnsPerBranch: 1,
+      onMatrixConfirmed: outcome => {
+        confirmedOutcomes.push(outcome)
+        return { findingId: `persisted_${confirmedOutcomes.length}`, created: true }
+      },
+      turnDriver: async () => [{ tool: 'complete', summary: 'done' }],
+    })
+
+    assert.ok(res.matrixSweep, `${mode}: matrixSweep result must be present`)
+    assert.ok(res.matrixSweep.slotsPlanned > 0, `${mode}: cold live run must seed baselines and achieve slotsPlanned > 0, got ${res.matrixSweep.slotsPlanned}`)
+    assert.ok(res.matrixSweep.slotsExecuted > 0, `${mode}: cold live run must achieve slotsExecuted > 0, got ${res.matrixSweep.slotsExecuted}`)
+    assert.ok(emptyLedger.list().some(e => e.resourceId === 'itm_9001' && e.ownerPersona === 'org_a_owner'), `${mode}: baseline seeder must harvest org_a_owner item ID`)
+    assert.ok(emptyCatalog.list().some(e => e.personaLabel === 'org_a_owner'), `${mode}: baseline seeder must stamp wireCatalog exemplars with org_a_owner`)
+
+    if (mode === 'vulnerable') {
+      assert.ok(confirmedOutcomes.length >= 2, `expected >= 2 onMatrixConfirmed callbacks (read + rbac), got ${confirmedOutcomes.length}`)
+      assert.ok(res.confirmedFindings.some(f => f.findingId === 'persisted_1'), 'onMatrixConfirmed findingId must propagate into engine confirmedFindings')
+      assert.ok((res.matrixSweep.confirmedCount ?? 0) >= 2)
+    } else {
+      assert.equal(res.matrixSweep.anomaliesFound, 0, 'clean twin must produce 0 anomalies')
+      assert.equal(confirmedOutcomes.length, 0, 'clean twin must fire onMatrixConfirmed 0 times')
+      assert.equal(res.confirmedFindings.length, 0, 'clean twin must confirm 0 findings')
+    }
+  }
+})
+
+test('authenticated browser discovery stamps personaLabel=victimOwner.id, scopes cookies, gates credentials on tier>=2, and feeds wireCatalog/personaLedger without launching Chromium', async t => {
+  const secretToken = 'tok_browser_secret_owner_999'
+  const secretCookie = 'sid_browser_cookie_owner_888'
+  const server = createServer((req, res) => {
+    const url = (req.url ?? '/').split('?')[0] ?? '/'
+    if (url === '/api/surveys/srv_browser_77') {
+      if (!req.headers.authorization) return sendJson(res, 401, { error: 'unauthorized' })
+      return sendJson(res, 200, { id: 'srv_browser_77', organizationId: 'org-a', secret: 'org-a-survey-data' })
+    }
+    return sendJson(res, 404, { error: 'not_found' })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(async () => {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  })
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+  const personas = new Map<string, ResolvedPersona>([
+    ['org_a_owner', {
+      id: 'p_owner', handle: 'org_a_owner', roleLabel: 'org_a_owner (org-a owner)', tenantRef: 'org-a',
+      privilege: 'owner', originAllowlist: [origin], authKind: 'bearer', headerName: null,
+      secret: secretToken, canaryMarkers: [],
+    }],
+  ])
+  const ossPrincipals: readonly GridPrincipal[] = [
+    { id: 'org_a_owner', tenantId: 'org-a', role: 'org_a_owner (org-a owner)', privilegeTier: 'high', authState: 'active', multiTenant: true },
+    { id: 'org_b_owner', tenantId: 'org-b', role: 'org_b_owner (org-b owner)', privilegeTier: 'high', authState: 'active', multiTenant: true },
+    { id: 'anon', tenantId: 'public', role: 'anon', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+  ]
+
+  // 1. Tier 1 stays unauthenticated; Tier >= 2 attaches victimOwner credentials + personaLabel + secrets.
+  const tier1Launch = buildLiveOption7BrowserLaunch({ enabled: true, allowedOrigins: [origin], tier: 1, personas, principals: ossPrincipals })
+  assert.ok(tier1Launch)
+  assert.equal(tier1Launch.personaLabel, undefined)
+  assert.equal(tier1Launch.extraHTTPHeaders, undefined)
+
+  const seamTier2 = buildV9LiveRepoBashAndBrowserSeam({
+    repoDir: null, runId: 'run_auth_browser_seam', browserDiscovery: true, allowedOrigins: [origin],
+    tier: 2, personas, principals: ossPrincipals,
+  })
+  assert.ok(seamTier2.browser)
+  assert.equal(seamTier2.browser.personaLabel, 'org_a_owner')
+  assert.equal(seamTier2.browser.extraHTTPHeaders?.Authorization, `Bearer ${secretToken}`)
+
+  // 2. Cookie scope filter keeps allowed-origin cookies and drops out-of-scope cookies.
+  const scopedCookies = filterScopedBrowserCookies([
+    { name: 'sid', value: secretCookie, domain: '127.0.0.1', path: '/', httpOnly: true, secure: false },
+    { name: 'other', value: 'off_scope_val', domain: 'evil.example.test', path: '/', httpOnly: true, secure: true },
+  ], [origin])
+  assert.equal(scopedCookies.length, 1)
+  assert.equal(scopedCookies[0]?.name, 'sid')
+
+  // 3. buildBrowserDiscoverySessionOptions infers victimOwner.id when auth headers/cookies are present, and stays undefined when unauthenticated.
+  const catalog = new WireTemplateCatalog()
+  const authSessionOpts = buildBrowserDiscoverySessionOptions({
+    runId: 'run_auth_browser_opts', allowedOrigins: [origin],
+    extraHTTPHeaders: { Authorization: `Bearer ${secretToken}` }, cookies: scopedCookies,
+    wireCatalog: catalog, fallbackVictimOwnerId: 'org_a_owner',
+  })
+  assert.equal(authSessionOpts.personaLabel, 'org_a_owner', 'authenticated browser discovery must stamp personaLabel=victimOwner.id instead of "browser"')
+  assert.equal(authSessionOpts.cookies?.length, 1)
+  assert.equal(authSessionOpts.wireCatalog, catalog)
+
+  const unauthSessionOpts = buildBrowserDiscoverySessionOptions({
+    runId: 'run_unauth_browser_opts', allowedOrigins: [origin],
+    extraHTTPHeaders: { 'X-Authorized-Scan': 'kovo-qa' }, fallbackVictimOwnerId: 'org_a_owner',
+  })
+  assert.equal(unauthSessionOpts.personaLabel, undefined, 'unauthenticated browser discovery must not falsely stamp victimOwner.id')
+
+  // 4. Browser-stamped exemplar hydrates personaLedger with org_a_owner ID before matrix sweep and drives slotsPlanned > 0 & anomaliesFound >= 1.
+  const ledger = new PersonaObjectLedger({ principals: ossPrincipals })
+  const recorded = catalog.record({
+    origin, method: 'GET', path: '/api/surveys',
+    requestHeaders: { authorization: `Bearer ${secretToken}`, cookie: `sid=${secretCookie}` },
+    responseStatus: 200, responseBody: JSON.stringify({ surveys: [{ id: 'srv_browser_77', organizationId: 'org-a', title: 'NPS' }] }),
+    personaLabel: authSessionOpts.personaLabel!,
+    secrets: [{ value: secretToken, placeholder: '[redacted:owner_tok]' }, { value: secretCookie, placeholder: '[redacted:owner_sid]' }],
+  })
+  assert.ok(recorded)
+  assert.equal(recorded.personaLabel, 'org_a_owner')
+  assert.ok(!JSON.stringify(catalog.snapshot()).includes(secretToken), 'raw bearer secret must never leak into WireTemplateCatalog')
+  assert.ok(!JSON.stringify(catalog.snapshot()).includes(secretCookie), 'raw cookie secret must never leak into WireTemplateCatalog')
+  ledger.hydrateFromWireExemplars(catalog.snapshot())
+  assert.ok(ledger.list().some(e => e.resourceId === 'srv_browser_77' && e.ownerPersona === 'org_a_owner'))
+
+  let exSeq = 0
+  const transport: Option7HttpTransport = async req => {
+    const headers: Record<string, string> = { ...req.headers }
+    if (req.principalId === 'org_a_owner') headers.authorization = `Bearer ${secretToken}`
+    else if (req.principalId === 'org_b_owner') headers.authorization = 'Bearer tok_org_b_owner'
+    const response = await fetch(`${req.origin}${req.path}`, { method: req.method, headers })
+    return { status: response.status, exchangeId: `ex_br_${++exSeq}`, bodyText: await response.text() }
+  }
+
+  const res = await runOption7V9Engine({
+    runId: 'run_auth_browser_matrix',
+    routes: [
+      { routeKey: `${origin} GET /api/surveys/:id`, origin, method: 'GET', pathTemplate: '/api/surveys/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    ],
+    principals: ossPrincipals,
+    allowedOrigins: [origin],
+    transport,
+    verifier: async () => ({ verified: false, reason: 'noop' }),
+    wireCatalog: catalog,
+    personaLedger: ledger,
+    matrixSweepEnabled: true,
+    leadMarketEnabled: false,
+    maxTurnsPerBranch: 1,
+    turnDriver: async () => [{ tool: 'complete', summary: 'done' }],
+  })
+
+  assert.ok((res.matrixSweep?.slotsPlanned ?? 0) > 0, `browser-hydrated ID must yield slotsPlanned > 0, got ${res.matrixSweep?.slotsPlanned}`)
+  assert.ok((res.matrixSweep?.slotsExecuted ?? 0) > 0, `browser-hydrated ID must yield slotsExecuted > 0, got ${res.matrixSweep?.slotsExecuted}`)
+  assert.ok((res.matrixSweep?.anomaliesFound ?? 0) >= 1, 'matrix sweep must detect cross-tenant anomaly on browser-discovered survey ID')
 })
