@@ -7,11 +7,6 @@ import {
   buildWorldGraphSnapshot,
   serializeWorldGraph,
 } from '../src/server/discovery/graph/world-graph.ts'
-import { plannerMessages } from '../src/server/llm-planner.ts'
-import {
-  KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
-  workerInvestigationPrompt,
-} from '../src/server/runtime/agent/agent-prompts.ts'
 import type { GreyBoxBehavioralDossier } from '../src/server/discovery/providers/greybox-behavioral-dossier.ts'
 
 const ORIGIN_A = 'https://app-a.example.invalid'
@@ -104,7 +99,7 @@ test('Fix 1a: collectExchangeSecretMatches preserves exact sanitized JSON/text/h
   assert.equal(badJson.includes(badKeySecret), false)
 })
 
-test('Fix 2: world-graph projects observedHeaders; llm-planner enforces verbatim fidelity & HMAC chain priority', () => {
+test('Fix 2: world-graph projects observedHeaders and keeps them under tight serialization budgets', () => {
   const runId = 'run-fidelity-1'
 
     // Behavioral dossier custom headers are surfaced verbatim in observedHeaders and survive dossier pruning.
@@ -162,47 +157,4 @@ test('Fix 2: world-graph projects observedHeaders; llm-planner enforces verbatim
     const parsedTight = JSON.parse(tightJson) as typeof snapWithDossier
     assert.equal(parsedTight.behavioralDossier, undefined, 'tight budget should prune full behavioralDossier first')
     assert.ok(parsedTight.observedHeaders?.some(h => h.header === 'x-delegation-key' && h.route === 'GET /public/profile/sample.css'))
-
-    // Planner prompt includes verbatim artifact-name fidelity and HMAC signing-material chain instructions.
-    const msg = plannerMessages(
-      {
-        runId: runId,
-        goal: 'Verify multi-hop authorization and webhook signing boundaries',
-        roundNo: 1,
-        remainingStepCap: 4,
-        approvedOrigins: [ORIGIN_A],
-        snapshot: snapWithDossier,
-        profiles: [],
-      },
-      tightJson,
-      4,
-    )
-    assert.match(msg.systemPrompt, /verbatim/i)
-    assert.match(msg.systemPrompt, /NEVER paraphrase or invent synonym header\/field names/i)
-    assert.match(msg.systemPrompt, /signing_material[\s\S]*ctx\.seal_capability[\s\S]*ctx\.hmac_sign/i)
-})
-
-test('Fix 3: agent-prompts preserves verbatim binding fidelity and signed-URL prefix-overlap guidance within byte budgets', () => {
-  assert.ok(KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN.length <= 2000)
-  assert.ok(KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN.split('\n').length <= 6)
-
-  const promptJson = workerInvestigationPrompt({
-    goal: 'Verify tenant export and delegated header bindings',
-    step: {
-      id: 'step-fidelity-1',
-      title: 'Signed export & header binding verification',
-      hypothesis: 'Verify exact producer header reuse and signed export tenant boundary',
-      category: 'broken-access-control',
-      skills: ['multihop-chains'],
-    },
-    origins: [ORIGIN_A],
-    capabilityTier: 2,
-    maxTurns: 10,
-  })
-  const parsed = JSON.parse(promptJson) as { explorationGuardrails?: { bindingFidelity?: string } }
-  const hint = parsed.explorationGuardrails?.bindingFidelity ?? ''
-  assert.ok(hint.includes('exact producer-observed header/field names verbatim'))
-  assert.ok(hint.includes('path_outside_signed_prefix'))
-  assert.ok(hint.includes('job_scope_mismatch'))
-  assert.ok(hint.includes('prefix-overlap sibling tenant slugs'))
 })

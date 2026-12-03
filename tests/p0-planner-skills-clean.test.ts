@@ -20,10 +20,6 @@ import { fileURLToPath } from 'node:url'
 import {
   scanSourceTreeForContamination,
 } from '../scripts/check-v8-contamination.ts'
-import {
-  KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
-  workerInvestigationPrompt,
-} from '../src/server/runtime/agent/agent-prompts.ts'
 import { inferEntityName } from '../src/server/invariant-runtime-parity.ts'
 import { loadSkill } from '../src/server/runtime/tools/skills.ts'
 
@@ -35,7 +31,7 @@ describe('Phase 0 planner, frontier, dataflow, skills & contamination cleanup', 
     assert.equal(inferEntityName('/api/v1/things/:id'), 'thing')
   })
 
-  test('5. multihop-chains.md and agent-prompts.ts are trimmed and domain-general', () => {
+  test('5. multihop-chains.md is trimmed and domain-general', () => {
     const skill = loadSkill('multihop-chains')
     assert.ok(skill, 'multihop-chains skill must load')
     const skillText = skill.content
@@ -45,19 +41,6 @@ describe('Phase 0 planner, frontier, dataflow, skills & contamination cleanup', 
     for (const forbidden of ['service-meta', 'webhooks/trigger', 'hardened-twin', 'fast_lab', 'dual_tenant_abac', 'economic_conservation', 'balance_minting']) {
       assert.equal(skillLower.includes(forbidden), false, `multihop-chains.md must not include ${forbidden}`)
     }
-
-    for (const forbidden of ['dual_tenant_abac', 'economic_conservation', 'N >= 5']) {
-      assert.equal(KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN.includes(forbidden), false, `agent-prompts pattern must not include ${forbidden}`)
-    }
-    const promptJson = workerInvestigationPrompt({
-      goal: 'Verify multi-hop flow',
-      step: { id: 'step-1', title: 'Chain step', hypothesis: '[chain_hops=2] Test flow', category: 'broken-access-control', skills: ['multihop-chains'] },
-      origins: ['https://app.example'],
-      capabilityTier: 2,
-      maxTurns: 10,
-    })
-    assert.equal(promptJson.includes('dual_tenant_abac'), false)
-    assert.equal(promptJson.includes('economic_conservation'), false)
   })
 
   test('6. check-v8-contamination.ts blocks structural lab-artifact regressions', () => {

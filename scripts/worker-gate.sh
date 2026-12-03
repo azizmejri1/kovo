@@ -27,6 +27,7 @@
 #   scripts/worker-gate.sh [--app <app> --class <class> [--seed N] [--split dev|heldout]]
 #   scripts/worker-gate.sh --full        # forces full gate + additionally runs reverify-v5.sh --full
 #   scripts/worker-gate.sh --print-plan  # print resolved narrow/full scope plan JSON and exit 0
+#   scripts/worker-gate.sh --print-static-checks  # print the static-check spec TSV and exit 0
 #   scripts/worker-gate.sh --preflight   # worker pre-handoff mode (<=15s): every static/AST/size/
 #                                        # contract/verdict-flip/fix-provenance/unwired check +
 #                                        # incremental tsc; NO fast suites, NO vite build. Never
@@ -45,6 +46,7 @@ ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 FULL=0
 FORCE_FULL_SCOPE="${KOVO_GATE_FULL:-0}"
 PRINT_PLAN=0
+PRINT_STATIC_CHECKS=0
 PREFLIGHT=0
 SLICE_ARGS=()
 while [[ $# -gt 0 ]]; do
@@ -53,7 +55,8 @@ while [[ $# -gt 0 ]]; do
     --preflight) PREFLIGHT=1; shift;;
     --print-plan) PRINT_PLAN=1; shift;;
     --app|--class|--seed|--split) SLICE_ARGS+=("$1" "${2:?}"); shift 2;;
-    -h|--help) sed -n '2,38p' "$0"; exit 0;;
+    --print-static-checks) PRINT_STATIC_CHECKS=1; shift;;
+    -h|--help) sed -n '2,39p' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -64,6 +67,65 @@ if (( PREFLIGHT == 1 )) && (( FULL == 1 || ${#SLICE_ARGS[@]} > 0 )); then
 fi
 
 cd "$ROOT"
+
+# Static/AST/trailer check registry: the single authoritative list (`label<TAB>node<TAB>script<TAB>args`).
+# `static_check` only declares; `static_checks_launch` (below) executes the whole list in one
+# `scripts/run-static-checks.ts` process. `--print-static-checks` dumps it for the standalone runner.
+STATIC_LABELS=()
+STATIC_SPECS=()
+static_check() {
+  local label="$1"; shift
+  local IFS=$'\t'
+  STATIC_LABELS+=("$label")
+  STATIC_SPECS+=("${label}"$'\t'"$*")
+}
+static_checks_declare() {
+  static_check "v8 anti-contamination lint" node scripts/check-v8-contamination.ts
+  static_check "fixture-contamination ratchet lint" node scripts/check-fixture-contamination.ts
+  static_check "direct DB writes ratchet" node scripts/check-direct-db-writes.ts
+  static_check "run-scoped state ratchet" node scripts/check-run-scoped-state.ts
+  static_check "clone & safety-primitive dedup ratchet" node scripts/check-clones.ts
+  static_check "function growth & file size baseline ratchet" node scripts/check-function-growth.ts --baseline
+  static_check "test-shape source-text regex ratchet" node scripts/check-test-shape.ts
+  static_check "security-optional & test-seam boundary ratchet" node scripts/check-security-optional.ts
+  static_check "empty-catch lifecycle settlement ratchet" node scripts/check-empty-catch.ts
+  static_check "exhaustive union switch lint" node scripts/check-exhaustive.ts
+  static_check "kernel purity ratchet (strict verdict-core)" node scripts/check-kernel-purity.ts --strict-verdict-core
+  static_check "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
+  static_check "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
+  static_check "v9 no prose-regex & RegExp ratchet" node scripts/check-no-prose-regex.ts
+  static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
+  # Bug-museum test-signal canary (~2s): injects each escaped-class fault into a scratch tree and
+  # requires the finding ledger to flag its expected row (kill rate must stay N/N; baseline green).
+  # Exports main() (in-process runner); it spawns ledger children itself. Registered only when the tree
+  # ships the ledger runner (synthetic fixture mini-repos copy worker-gate.sh without tests/scenarios/).
+  if [[ -f scripts/check-test-signal.ts && -f tests/scenarios/run-ledger.ts ]]; then
+    static_check "bug-museum test-signal canary (finding ledger kill rate)" node scripts/check-test-signal.ts
+  fi
+  # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
+  # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
+  # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
+  static_check "production dependency reachability (npm ci --omit=dev)" node scripts/check-prod-deps.ts
+  local contract_base="${KOVO_CONTRACT_BASE:-${KOVO_GATE_BASE_REF:-}}"
+  if [[ -n "$contract_base" ]]; then
+    static_check "contract-change trailer lint" node scripts/check-contract-change.ts --base "$contract_base"
+    static_check "verdict-flip & gate-repair guard" node scripts/check-verdict-flip.ts --base "$contract_base"
+    static_check "fix provenance trailer guard" node scripts/check-fix-provenance.ts --base "$contract_base"
+  else
+    static_check "contract-change trailer lint" node scripts/check-contract-change.ts
+    static_check "verdict-flip & gate-repair guard" node scripts/check-verdict-flip.ts
+    if [[ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)" != "main" ]] && git rev-parse --verify main^{commit} >/dev/null 2>&1; then
+      static_check "fix provenance trailer guard" node scripts/check-fix-provenance.ts --base main
+    else
+      static_check "fix provenance trailer guard" node scripts/check-fix-provenance.ts --head
+    fi
+  fi
+}
+if (( PRINT_STATIC_CHECKS == 1 )); then
+  static_checks_declare
+  printf '%s\n' "${STATIC_SPECS[@]}"
+  exit 0
+fi
 
 # Guard the coordinator's primary checkout on main: a subagent writing here instead of its worktree
 # corrupts production runs (seen: a TS parameter property broke `Execution --no-llm`).
@@ -422,70 +484,65 @@ trap 'gate_kill_all; rm -rf "$GATE_LOG_DIR"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# 1. Fast static lints & structural wiring invariants.
+# 1. Fast static lints & structural wiring invariants (declared above in `static_checks_declare`).
 #    Always run even for narrow diffs so git/trailer/ratchet invariants remain 100% enforced.
 #    They are independent read-only scans (each writes only its own baseline, and only under an
-#    explicit --write-baseline), so they run concurrently with each other and with tsc /
-#    check-unwired / the fast suites below; their logs are replayed in this fixed order afterwards.
-#    Every check still runs unconditionally; a failure in any one still fails the gate.
-STATIC_LABELS=()
-STATIC_PIDS=()
-static_check() {
-  local label="$1"; shift
-  local i="${#STATIC_LABELS[@]}"
-  STATIC_LABELS+=("$label")
-  bg_launch "$GATE_LOG_DIR/static-$i.log" "$GATE_LOG_DIR/static-$i.rc" "$@"
-  STATIC_PIDS+=("$BG_LAST_PID")
-}
+#    explicit --write-baseline). They all run in ONE background process — `scripts/run-static-checks.ts`
+#    (in-process `main()` per check + one shared `ts.createSourceFile` parse cache) — concurrently with
+#    tsc / check-unwired / the fast suites below; per-check logs are replayed in declaration order.
+#    Every check still runs unconditionally; a failure in any one still fails the gate, and the
+#    runner's `static-firstfail` sentinel triggers fail-fast before the runner itself exits.
+#    Trees that do not ship the runner (fixture mini-repos) fall back to one process per check.
+STATIC_RUNNER=0
 static_checks_launch() {
-  static_check "v8 anti-contamination lint" node scripts/check-v8-contamination.ts
-  static_check "fixture-contamination ratchet lint" node scripts/check-fixture-contamination.ts
-  static_check "direct DB writes ratchet" node scripts/check-direct-db-writes.ts
-  static_check "run-scoped state ratchet" node scripts/check-run-scoped-state.ts
-  static_check "clone & safety-primitive dedup ratchet" node scripts/check-clones.ts
-  static_check "function growth & file size baseline ratchet" node scripts/check-function-growth.ts --baseline
-  static_check "test-shape source-text regex ratchet" node scripts/check-test-shape.ts
-  static_check "security-optional & test-seam boundary ratchet" node scripts/check-security-optional.ts
-  static_check "empty-catch lifecycle settlement ratchet" node scripts/check-empty-catch.ts
-  static_check "exhaustive union switch lint" node scripts/check-exhaustive.ts
-  static_check "kernel purity ratchet (strict verdict-core)" node scripts/check-kernel-purity.ts --strict-verdict-core
-  static_check "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
-  static_check "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
-  static_check "v9 no prose-regex & RegExp ratchet" node scripts/check-no-prose-regex.ts
-  static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
-  # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
-  # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
-  # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
-  static_check "production dependency reachability (npm ci --omit=dev)" node scripts/check-prod-deps.ts
-  local contract_base="${KOVO_CONTRACT_BASE:-${KOVO_GATE_BASE_REF:-}}"
-  if [[ -n "$contract_base" ]]; then
-    static_check "contract-change trailer lint" node scripts/check-contract-change.ts --base "$contract_base"
-    static_check "verdict-flip & gate-repair guard" node scripts/check-verdict-flip.ts --base "$contract_base"
-    static_check "fix provenance trailer guard" node scripts/check-fix-provenance.ts --base "$contract_base"
-  else
-    static_check "contract-change trailer lint" node scripts/check-contract-change.ts
-    static_check "verdict-flip & gate-repair guard" node scripts/check-verdict-flip.ts
-    if [[ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)" != "main" ]] && git rev-parse --verify main^{commit} >/dev/null 2>&1; then
-      static_check "fix provenance trailer guard" node scripts/check-fix-provenance.ts --base main
-    else
-      static_check "fix provenance trailer guard" node scripts/check-fix-provenance.ts --head
-    fi
+  STATIC_LABELS=()
+  STATIC_SPECS=()
+  static_checks_declare
+  if [[ -f scripts/run-static-checks.ts ]]; then
+    STATIC_RUNNER=1
+    printf '%s\n' "${STATIC_SPECS[@]}" >"$GATE_LOG_DIR/static-specs.tsv"
+    bg_launch "$GATE_LOG_DIR/static-runner.log" "$GATE_LOG_DIR/static-runner.rc" \
+      node scripts/run-static-checks.ts --specs "$GATE_LOG_DIR/static-specs.tsv" --log-dir "$GATE_LOG_DIR"
+    watch_check "static-runner" "static checks (single-process runner)" "$BG_LAST_PID" "$GATE_LOG_DIR/static-runner.rc"
+    return 0
   fi
+  local i
+  local -a spec
+  for i in "${!STATIC_SPECS[@]}"; do
+    IFS=$'\t' read -r -a spec <<<"${STATIC_SPECS[$i]}"
+    bg_launch "$GATE_LOG_DIR/static-$i.log" "$GATE_LOG_DIR/static-$i.rc" "${spec[@]:1}"
+    watch_check "static-$i" "${STATIC_LABELS[$i]}" "$BG_LAST_PID" "$GATE_LOG_DIR/static-$i.rc"
+  done
 }
 static_checks_report() {
-  local i rc
+  local i rc rcf static_failed=0
   for i in "${!STATIC_LABELS[@]}"; do
-    rc="${CHK_RC[static-$i]:-ABORTED}"
+    rc="${CHK_RC[static-$i]:-}"
+    rcf="$GATE_LOG_DIR/static-$i.rc"
+    if [[ -z "$rc" ]]; then
+      if [[ -s "$rcf" ]]; then rc="$(<"$rcf")"; else rc="ABORTED"; fi
+    fi
     step "${STATIC_LABELS[$i]}"
-    cat "$GATE_LOG_DIR/static-$i.log"
+    [[ -f "$GATE_LOG_DIR/static-$i.log" ]] && cat "$GATE_LOG_DIR/static-$i.log"
     if [[ "$rc" == "ABORTED" ]]; then
       echo "ABORTED (fail-fast): ${STATIC_LABELS[$i]} did not finish within ${FAILFAST_GRACE_S}s of the first failure (${FAILFAST_REASON}); re-run after fixing it" >&2
       fail=1
-    elif (( rc != 0 )); then
+      static_failed=1
+    elif (( $(rc_num "$rc") != 0 )); then
       echo "FAILED: ${STATIC_LABELS[$i]}" >&2
       fail=1
+      static_failed=1
     fi
   done
+  if (( STATIC_RUNNER == 1 )); then
+    local runner_rc="${CHK_RC[static-runner]:-ABORTED}"
+    step "static checks runner (single process, shared parse cache)"
+    cat "$GATE_LOG_DIR/static-runner.log" 2>/dev/null
+    if [[ "$runner_rc" != "0" ]] && (( static_failed == 0 )); then
+      echo "FAILED: scripts/run-static-checks.ts exited ${runner_rc} without a per-check failure (runner error)" >&2
+      fail=1
+    fi
+  fi
 }
 
 # The SSR/client bundle must exist before anything runs in parallel: check-prod-deps scans
@@ -668,9 +725,6 @@ fi
 
 # Static checks start after the fast suites so the longest (LPT-first) suites claim CPUs at t=0.
 static_checks_launch
-for i in "${!STATIC_LABELS[@]}"; do
-  watch_check "static-$i" "${STATIC_LABELS[$i]}" "${STATIC_PIDS[$i]}" "$GATE_LOG_DIR/static-$i.rc"
-done
 
 # Fail-fast supervisor: poll rc files; on the first static/tsc/unwired failure kill the fast-suite
 # process group at once, give sibling checks FAILFAST_GRACE_S to report, then abort stragglers.
@@ -694,6 +748,10 @@ while :; do
       pending=1
     fi
   done
+  if [[ -z "$FAILFAST_REASON" && -s "$GATE_LOG_DIR/static-firstfail" ]]; then
+    FAILFAST_REASON="$(<"$GATE_LOG_DIR/static-firstfail")"
+    failfast_t0="$(now_ms)"
+  fi
 
   fast_alive=0
   if [[ -n "$fast_pid" && ! -s "$GATE_LOG_DIR/fast.rc" ]] && kill -0 "$fast_pid" 2>/dev/null; then

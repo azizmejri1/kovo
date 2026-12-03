@@ -3,7 +3,7 @@
  *
  * Covers:
  *  - M2 PASS & FAIL cases (WB lift < +15 pp, 1 twin FP in 1 of 3 repeats fails worst-run precision,
- *    anti-heuristic --no-llm > 5%, GB/WB recall misses).
+ *    deterministic floor (--no-llm) measured but never capped, GB/WB recall misses).
  *  - M3 PASS & FAIL cases (non-monotonic scaling, < +20 pp scaling lift, 3-4 hop < 60%,
  *    5-6 hop < 35%, dead-end re-probing waste > 5%, < 3 repeats).
  *  - M4 PASS & FAIL cases (dev -> held-out > 10 pp, dev -> sealed > 20 pp overfitting violation,
@@ -501,7 +501,7 @@ test('M2 PASS: Dev $5/30m GB >= 33%, WB >= 50%, WB-GB lift >= +15 pp, 0 twin FPs
   assert.equal(report.verdict, 'PASS', JSON.stringify(report.failedChecks, null, 2))
   assert.equal(report.precision.worstRunPrecision, 1)
   assert.equal(report.precision.totalHardenedTwinDecoyFps, 0)
-  assert.equal(report.antiHeuristic.passed, true)
+  assert.equal(report.deterministicFloor.passed, true)
 })
 
 test('M2 FAIL: WB lift over GB < +15 pp fails m2_whitebox_lift', () => {
@@ -565,9 +565,8 @@ test('M2 FAIL: 1 hardened-twin decoy FP in 1 of 3 repeats fails worst-run precis
   assert.ok(report.failedChecks.some((c) => c.id === 'm2_dev_twin_fps'))
 })
 
-test('M2 FAIL: anti-heuristic --no-llm > 5% (1/12 = 8.3%) fails anti_heuristic_no_llm', () => {
-  const cells: MultihopCellInput[] = [
-    ...makeNoLlmFloorCells(1),
+function makeM2AgenticCells(): MultihopCellInput[] {
+  return [
     ...makeDevSuiteCells({
       mode: 'grey-box',
       budgetUsd: 5,
@@ -583,11 +582,37 @@ test('M2 FAIL: anti-heuristic --no-llm > 5% (1/12 = 8.3%) fails anti_heuristic_n
       confirmedByApp: [2, 2, 2],
     }),
   ]
+}
 
-  const report = evaluateV8Certification({ gate: 'm2', cells })
+test('M2: high --no-llm deterministic floor recall (1/12 and 12/12) is reported, never capped', () => {
+  // The former `antiHeuristicNoLlmMax: 0.05` ceiling penalized real deterministic capability
+  // (Benchmarks v2 Phase 1a Goodhart-trap removal). The floor is measured and reported only.
+  for (const [floorConfirmed, expectedRecall] of [[1, 1 / 12], [12, 1]] as const) {
+    const report = evaluateV8Certification({
+      gate: 'm2',
+      cells: [...makeNoLlmFloorCells(floorConfirmed), ...makeM2AgenticCells()],
+    })
+    const check = report.checks.find((c) => c.id === 'deterministic_floor_measured')
+    assert.equal(check?.status, 'PASS', `floor ${floorConfirmed}/12 must PASS deterministic_floor_measured`)
+    assert.equal(check?.category, 'deterministic-floor')
+    assert.equal(report.failedChecks.some((c) => c.id === 'deterministic_floor_measured'), false)
+    assert.equal(report.checks.some((c) => c.id === 'anti_heuristic_no_llm'), false, 'no anti-heuristic ceiling check')
+    assert.equal(report.deterministicFloor.passed, true)
+    assert.equal(report.deterministicFloor.chainsConfirmed, floorConfirmed)
+    assert.equal(report.deterministicFloor.chainsTotal, 12)
+    assert.ok(Math.abs((report.deterministicFloor.recall ?? -1) - expectedRecall) < 1e-9)
+    assert.equal('ceiling' in report.deterministicFloor, false)
+    assert.equal(report.verdict, 'PASS', JSON.stringify(report.failedChecks, null, 2))
+  }
+})
+
+test('M2 FAIL: missing --no-llm floor cells fails deterministic_floor_measured (both metrics must be reported)', () => {
+  const report = evaluateV8Certification({ gate: 'm2', cells: makeM2AgenticCells() })
   assert.equal(report.verdict, 'FAIL')
-  assert.equal(report.antiHeuristic.passed, false)
-  assert.ok(report.failedChecks.some((c) => c.id === 'anti_heuristic_no_llm'))
+  assert.equal(report.deterministicFloor.passed, false)
+  assert.equal(report.deterministicFloor.cells, 0)
+  assert.equal(report.deterministicFloor.recall, null)
+  assert.ok(report.failedChecks.some((c) => c.id === 'deterministic_floor_measured'))
 })
 
 // ---------------------------------------------------------------------------
@@ -941,7 +966,7 @@ test('M4 FAIL: v7 regression floor misses (xben 24/25, held-out-saas 19/20 patch
   assert.ok(report.failedChecks.some((c) => c.id === 'm4_v7_realistic_spread'))
 })
 
-test('normalizeV7Floor extracts reason-bench and realistic-bench spread from certify-phase1 Certificate shape', () => {
+test('normalizeV7Floor extracts reason-bench and realistic-bench spread from legacy phase-1 Certificate shape', () => {
   const phase1Like = {
     floor: { spread: { appA: 0, appB: 0 } },
     reason: {

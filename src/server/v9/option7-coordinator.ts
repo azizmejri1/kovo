@@ -1,15 +1,15 @@
-/**
- * V9-B Option 7 Coordinator — bounded-concurrency Crown-Jewel Asset Owners over run-scoped
- * `ProxyGrid` / `ResourceIsolationLedger` / `EvidenceBus` / `ContextForkManager` /
- * `CausalChainAutoCompiler` / `ProviderCircuitBreakerRouter`, with white-box Auth X-Ray,
- * jailed source tools, approved-origin service mapping, and clean tool-call turn ordering.
- */
+/** V9-B Option 7 Coordinator — Crown-Jewel / v10 Lead Market engine over ProxyGrid, ContextForkManager, EvidenceBus & confirmation kernel. */
 import { createHash } from 'node:crypto'
 import { countNextActionsByOrigin, normalizeEdgeProtectedOrigins, rankWave2Candidates } from './wave2-priority.ts'
 import { triageCrownJewelAssets, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
-import { computeV9TotalTurnCap, isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
+import { computeBudgetGovernedTurnCap, isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
+import type { DataAccessObligation } from '../discovery/audit/data-access-obligations.ts'
+import { renderOriginRouteDirectory, type LeadMarketSnapshot } from './lead-market.ts'
+import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
+import { executeLeadMarketSweep } from './specialist-auditors.ts'
+import { isV10LeadMarketEnabled, type SpendControllerTelemetry } from './spend-controller.ts'
 import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
 import type { NamedSecret } from '../redact.ts'
@@ -26,7 +26,7 @@ import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBu
 import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices } from './source-tools.ts'
-import { MAX_SOURCE_CALLS_PER_ASSET, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET } from './source-call-budgets.ts'
+import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallBudgetBlocked, MAX_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress, renderSourceCapNudge, setSourceCallBudgetLimit, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET, type SourceCallBudgetState } from './source-call-budgets.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
 import { executeInvestigatorAction, isRunStopError, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
@@ -58,6 +58,11 @@ export type InvestigatorAction =
   | { readonly tool: 'read_source'; readonly callId?: string; readonly path: string; readonly startLine?: number; readonly endLine?: number }
   | { readonly tool: 'grep_source'; readonly callId?: string; readonly query: string; readonly pathPrefix?: string; readonly maxMatches?: number }
   | { readonly tool: 'repo_bash'; readonly callId?: string; readonly command: string; readonly cwd?: string; readonly timeoutMs?: number }
+  | { readonly tool: 'mint_canary'; readonly callId?: string; readonly label?: string; readonly purpose?: string; readonly origin?: string }
+  | { readonly tool: 'check_canary'; readonly callId?: string; readonly token: string }
+  | { readonly tool: 'browser_verify'; readonly callId?: string; readonly url?: string; readonly origin?: string; readonly path?: string; readonly principalId?: string; readonly waitForSelector?: string; readonly expectedSentinel?: string; readonly timeoutMs?: number }
+  | { readonly tool: 'submit_verify_script'; readonly callId?: string; readonly script: string; readonly title?: string; readonly vulnClass?: string; readonly leadId?: string; readonly timeoutMs?: number }
+  | { readonly tool: 'submit_specialist_leads'; readonly callId?: string; readonly leads: ReadonlyArray<Readonly<Record<string, unknown>>> }
   | { readonly tool: 'complete'; readonly callId?: string; readonly summary?: string }
 
 interface HttpSendArgs {
@@ -79,7 +84,7 @@ export interface Option7FactRecord {
 }
 export interface Option7TurnRequest {
   readonly asset: CrownJewelAsset; readonly branchId: string; readonly turn: number
-  readonly messages: readonly ContextMessage[]; readonly toolNames: readonly string[]
+  readonly messages: readonly ContextMessage[]; readonly toolNames: readonly string[]; readonly role?: 'tactical' | 'reasoning'
 }
 export type Option7TurnDriver = (request: Option7TurnRequest) => Promise<readonly InvestigatorAction[]>
 export interface Option7VerifyRequest { readonly draft: CompiledReplayDraft; readonly asset: CrownJewelAsset; readonly invariant: SecurityInvariant; readonly replay: Option7HttpTransport }
@@ -103,9 +108,9 @@ export interface Option7EngineDeps {
   readonly raceBurstCount?: number; readonly raceTimeoutMs?: number; readonly raceTransport?: Option7RaceTransport | null
   readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
   readonly onFact?: (fact: Option7FactRecord) => void; readonly onTurn?: (record: Option7TurnRecord) => void
-  /** Wave-2 arming: absolute deadline + start anchor (epoch ms, `now` clock), USD ceiling + spend probe (absent = unbounded), optional global turn cap. */
   readonly deadlineMs?: number; readonly runStartedAtMs?: number; readonly budgetUsd?: number; readonly spentUsd?: () => number; readonly maxTotalTurns?: number
-  readonly edgeProtectedOrigins?: readonly string[] // C11-A: Phase-0 HTTP 401 deployment-protection walls (never split; Wave-2 excluded/penalized)
+  readonly edgeProtectedOrigins?: readonly string[]; readonly oracleHandlers?: Option7OracleHandlers | null
+  readonly dataAccessObligations?: readonly DataAccessObligation[]; readonly leadMarketEnabled?: boolean; readonly hasReasoningPool?: boolean; readonly requestBudget?: number
 }
 
 export interface Option7Wave2Stats { readonly rounds: number; readonly slices: number; readonly turns: number; readonly turnCap: number | null; readonly skippedReason?: string; readonly policyOnlyTurns?: number }
@@ -134,18 +139,18 @@ export interface Option7RunResult {
     readonly guardConsistencyRatio: number; readonly briefChars: number; readonly error?: string
   } | null
   readonly browserEndpointsDiscovered: number; readonly circuitBreakerSnapshot: ProviderCircuitRouterSnapshot
-  readonly busStats: EvidenceBusStats; readonly turnsExecuted: number; readonly notes: readonly string[]
-  readonly wave2?: Option7Wave2Stats
+  readonly busStats: EvidenceBusStats; readonly turnsExecuted: number; readonly notes: readonly string[]; readonly wave2?: Option7Wave2Stats
+  readonly leadMarket?: LeadMarketSnapshot; readonly spendController?: SpendControllerTelemetry
 }
 
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
+const ORACLE_TOOL_NAMES: readonly string[] = ['mint_canary', 'check_canary', 'browser_verify', 'submit_verify_script']
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source'], REPO_BASH_TOOL_NAMES: readonly string[] = [...WHITEBOX_TOOL_NAMES, 'repo_bash']
 const SOURCE_TOOLS: ReadonlySet<string> = new Set(['read_source', 'grep_source', 'repo_bash'])
 const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
-/** Wave-2 continuation gates & caps: remaining wall-clock / USD fractions, branch fan-in, slice turns, rounds, global turn scaling. */
 const WAVE2_MIN_WALL_FRACTION = 0.25, WAVE2_MIN_USD_FRACTION = 0.2, WAVE2_MAX_BRANCHES = 4, WAVE2_MAX_SLICE_TURNS = 20, WAVE2_MAX_ROUNDS = 3
-const WAVE2_MIN_TURNS_PER_BRANCH = 12, MAX_ROUTE_DIRECTORY_ENTRIES = 24, ROUTE_DIRECTORY_PER_ORIGIN_FLOOR = 4
-type AssetActivity = { sourceCalls: number; sourceLimit: number; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]
+const WAVE2_MIN_TURNS_PER_BRANCH = 12
+type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]
   mutation2xx: Set<string>; minted: Set<string>; origins: Set<string>; raceAnomalies: number; recent: string[]; wave2Slices: number; scoreAtLastSlice: number; authBoundary: Set<string> }
 const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const pushBounded = (list: string[], item: string, max: number): void => { list.push(item); if (list.length > max) list.splice(0, list.length - max) }
@@ -188,6 +193,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly assetPrefixes = new Map<string, readonly ContextMessage[]>()
   private liveRoutes: readonly GridRoute[] = []; private startedAtMs = 0; private turnCeiling = Number.POSITIVE_INFINITY; private policyOnlyTurns = 0
   private wave2: { rounds: number; slices: number; turns: number; turnCap: number | null; skippedReason?: string } = { rounds: 0, slices: 0, turns: 0, turnCap: null }
+  private leadMarketResult?: LeadMarketSnapshot; private spendResult?: SpendControllerTelemetry
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
   private readonly verifiedExchangeIds = new Set<string>(); private readonly hostExchangeIds = new Map<string, string>()
   private readonly mintedValues = new Set<string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
@@ -203,7 +209,8 @@ class Option7Engine implements Option7ToolContext {
     }
     this.allowedOrigins = normalizeApprovedOrigins(deps)
     this.hasSourceTools = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
-    this.activeToolNames = !this.hasSourceTools ? BASE_TOOL_NAMES : deps.repoBash ? REPO_BASH_TOOL_NAMES : WHITEBOX_TOOL_NAMES
+    const baseTools = !this.hasSourceTools ? BASE_TOOL_NAMES : deps.repoBash ? REPO_BASH_TOOL_NAMES : WHITEBOX_TOOL_NAMES
+    this.activeToolNames = deps.oracleHandlers ? [...baseTools, ...ORACLE_TOOL_NAMES] : baseTools
     this.bus = new EvidenceBus({ runId: deps.runId })
     this.grid = new ProxyGrid({ runId: deps.runId })
     this.forks = new ContextForkManager({
@@ -250,6 +257,25 @@ class Option7Engine implements Option7ToolContext {
         principals: this.deps.principals, ...(this.deps.maxAssets !== undefined ? { maxAssets: this.deps.maxAssets } : {}),
         ...(this.deps.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: this.deps.edgeProtectedOrigins } : {}), ...(this.deps.runtimeServerActions?.length ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
       })
+      if (this.deps.leadMarketEnabled ?? isV10LeadMarketEnabled()) {
+        const sweep = await executeLeadMarketSweep({
+          routes: this.liveRoutes, principals: this.deps.principals, allowedOrigins: this.allowedOrigins, authXRay: this.authXRayState.report,
+          ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.codeAuditHypotheses ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
+          ...(this.deps.turnDriver ? { turnDriver: this.deps.turnDriver } : {}), ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}),
+          ...(this.deps.spentUsd ? { spentUsd: this.deps.spentUsd } : {}), ...(this.deps.deadlineMs !== undefined ? { deadlineMs: this.deps.deadlineMs } : {}),
+          startedAtMs: finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs, now: this.now, ...(this.deps.requestBudget !== undefined ? { requestBudget: this.deps.requestBudget } : {}),
+          ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
+          ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), ...(this.deps.oracleHandlers?.submitVerifyScript ? { submitVerifyScript: this.deps.oracleHandlers.submitVerifyScript } : {}),
+          onNote: n => this.notes.push(n),
+          runFocusedAsset: async focusedAsset => {
+            const cBefore = this.confirmed.length, exBefore = this.exchanges.length; await this.runAssetOwner(focusedAsset)
+            const act = this.assetActivity.get(focusedAsset.assetId)
+            return { confirmedDelta: this.confirmed.length - cBefore, kernelRejectReasons: [...(act?.verifyRejects ?? [])], failedTrace: this.exchanges.slice(exBefore).map(ex => ({ exchangeId: ex.exchangeId, method: ex.method, origin: ex.origin, path: ex.path, status: ex.status, ...(ex.personaId ? { principalId: ex.personaId } : {}) })) }
+          },
+        })
+        this.leadMarketResult = sweep.market; this.spendResult = sweep.spend
+        return this.buildResult(sweep.assets.length > 0 ? sweep.assets : assets, browserSnapshot)
+      }
       let assetsSucceeded = 0, nextIdx = 0
       const assetErrors: Array<{ assetId: string; error: unknown }> = []
       const worker = async (): Promise<void> => {
@@ -365,9 +391,9 @@ class Option7Engine implements Option7ToolContext {
     })
     const act = this.activityFor(asset.assetId)
     const whiteboxPrimed = this.hasSourceTools && ((asset.codeAuditHypotheses?.length ?? 0) > 0 || (preInlinedCodeSlices?.length ?? 0) > 0)
-    act.sourceLimit = whiteboxPrimed ? WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET : MAX_SOURCE_CALLS_PER_ASSET
+    setSourceCallBudgetLimit(act.sourceBudget, whiteboxPrimed ? WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET : MAX_SOURCE_CALLS_PER_ASSET)
     const kickoffLines = [`Begin the defensive verification sweep for asset '${asset.assetId}'. Falsify or refute each listed invariant with differential probes, then settle.`]
-    if (whiteboxPrimed) kickoffLines.push(`Source-read budget: ${act.sourceLimit} combined ${this.activeToolNames.includes('repo_bash') ? 'read_source/grep_source/repo_bash' : 'read_source/grep_source'} call(s) for this asset — the white-box hypotheses and code slices above are already inlined, so spend turns on live http_send / hmac_sign / race_burst / verify_chain.`)
+    if (whiteboxPrimed) kickoffLines.push(`Source-read budget: ${act.sourceBudget.limit} combined ${this.activeToolNames.includes('repo_bash') ? 'read_source/grep_source/repo_bash' : 'read_source/grep_source'} call(s) for this asset — the white-box hypotheses and code slices above are already inlined, so spend turns on live http_send / hmac_sign / race_burst / verify_chain.`)
     const directory = this.renderRouteDirectory(asset); if (directory.length > 0) kickoffLines.push(directory)
     const prefix: ContextMessage[] = [{ role: 'system', content: systemPrompt }, { role: 'user', content: kickoffLines.join('\n') }]
     this.assetPrefixes.set(asset.assetId, prefix)
@@ -381,23 +407,14 @@ class Option7Engine implements Option7ToolContext {
 
   private activityFor(assetId: string): AssetActivity {
     let act = this.assetActivity.get(assetId)
-    if (!act) this.assetActivity.set(assetId, act = { sourceCalls: 0, sourceLimit: MAX_SOURCE_CALLS_PER_ASSET, mutations: 0, verifyCalls: 0, nudged: false,
+    if (!act) this.assetActivity.set(assetId, act = { sourceBudget: createSourceCallBudgetState(MAX_SOURCE_CALLS_PER_ASSET), mutations: 0, verifyCalls: 0, nudged: false,
       verifyRejects: [], mutation2xx: new Set(), minted: new Set(), origins: new Set(), raceAnomalies: 0, recent: [], wave2Slices: 0, scoreAtLastSlice: 0, authBoundary: new Set() })
     return act
   }
 
   consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number } {
-    const act = this.activityFor(assetId)
-    if (act.sourceCalls >= act.sourceLimit) return { allowed: false, used: act.sourceCalls, limit: act.sourceLimit }
-    act.sourceCalls += 1
-    return { allowed: true, used: act.sourceCalls, limit: act.sourceLimit }
-  }
-
-  /** Structured nudge returned (without touching the repo) once the combined source-read cap is spent. */
-  private sourceCapSummary(tool: string, act: AssetActivity): string {
-    return JSON.stringify({ ok: false, tool, errorCode: 'SOURCE_READ_BUDGET_REACHED', wireSent: false, used: act.sourceCalls, limit: act.sourceLimit,
-      message: `Source-read cap (${act.sourceLimit}) reached — use the routes/hypotheses already in context and execute live http_send / hmac_sign / race_burst / verify_chain calls now.`,
-      hint: `You already inspected ${act.sourceCalls} source slice(s). Switch immediately to live http_send (POST/PATCH/PUT/GET), race_burst, and verify_chain.` })
+    const res = consumeSourceCallSlot(this.activityFor(assetId).sourceBudget)
+    return { allowed: res.allowed, used: res.used, limit: res.limit }
   }
 
   /** Attribute structured (JSON) tool outcomes to the asset so Wave 2 can rank high-signal, unconfirmed branches. */
@@ -410,6 +427,7 @@ class Option7Engine implements Option7ToolContext {
       return
     }
     if (out.wireSent !== true) return
+    recordSourceBudgetWireProgress(act.sourceBudget)
     const target = action.tool === 'http_send' ? { origin: splitOrigin(String(action.origin ?? '')).origin, path: String(action.path ?? '') } : splitOrigin(String(action.url ?? ''))
     if (target.origin) act.origins.add(target.origin)
     const method = String(action.method ?? (action.tool === 'race_burst' ? 'POST' : 'GET')).trim().toUpperCase()
@@ -450,8 +468,12 @@ class Option7Engine implements Option7ToolContext {
         if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
         if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
         if (action.tool === 'verify_chain' || action.tool === 'verify_corroborated') act.verifyCalls += 1
-        const sourceCapped = this.hasSourceTools && SOURCE_TOOLS.has(action.tool) && act.sourceCalls >= act.sourceLimit
-        const summary = sourceCapped ? this.sourceCapSummary(action.tool, act) : await executeInvestigatorAction(this, branchId, asset, action)
+        const sourceCapped = this.hasSourceTools && SOURCE_TOOLS.has(action.tool) && isSourceCallBudgetBlocked(act.sourceBudget)
+        const summary = sourceCapped
+          ? renderSourceCapNudge(action.tool, act.sourceBudget)
+          : isOracleToolAction(action)
+            ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, notes: this.notes, onWireProgress: () => { recordSourceBudgetWireProgress(act.sourceBudget) } }, asset, action)
+            : await executeInvestigatorAction(this, branchId, asset, action)
         this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
         const { tool: _t, callId: _c, ...cleanArgs } = action as Record<string, unknown>
         this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
@@ -523,11 +545,10 @@ class Option7Engine implements Option7ToolContext {
     try { return Math.max(0, Math.min(1, (budget - (finiteNum(this.deps.spentUsd()) ?? 0)) / budget)) } catch (err) { this.notes.push(`spentUsd probe failed: ${err instanceof Error ? err.message : String(err)}`); return 0 }
   }
 
-  /** Global Wave 1 + Wave 2 turn ceiling scaled to the deadline window AND approved-origin count (`computeV9TotalTurnCap`), or an explicit `maxTotalTurns`. */
   private totalTurnCap(): number | null {
     const explicit = finiteNum(this.deps.maxTotalTurns), deadline = finiteNum(this.deps.deadlineMs)
     if (explicit !== undefined && explicit > 0) return Math.floor(explicit)
-    return deadline === undefined ? null : computeV9TotalTurnCap((deadline - (finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs)) / 60_000, this.allowedOrigins.length)
+    return deadline === undefined ? null : computeBudgetGovernedTurnCap({ minutes: (deadline - (finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs)) / 60_000, originCount: this.allowedOrigins.length, ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}), leadMarketEnabled: this.deps.leadMarketEnabled ?? isV10LeadMarketEnabled() })
   }
   /** Turns charged against the global cap: pure policy-rejection turns are credited back (bounded by `V9_MAX_POLICY_ONLY_TURN_CREDIT`). */
   private chargedTurns(): number { return this.counts.turnsExecuted - this.policyOnlyTurns }
@@ -601,44 +622,8 @@ class Option7Engine implements Option7ToolContext {
     return lines.join('\n')
   }
 
-  /** Compact deduped exact-route directory by approved origin (live/browser + X-Ray routes whose service maps to exactly one
-   *  live origin); every origin gets a per-origin floor before score fill so secondary origins are never starved. */
   private renderRouteDirectory(asset: CrownJewelAsset): string {
-    const primary = this.allowedOrigins[0] ?? ''
-    const methodPath = (method: string, path: string): string => `${method} ${normalizePathTemplate(path)}`
-    const assetKeys = new Set(asset.routes.map(r => methodPath(r.method.toUpperCase(), r.pathTemplate)))
-    const report = this.authXRayState.report, asymKeys = new Set((report?.asymmetries ?? []).map(f => methodPath(f.method.toUpperCase(), f.path)))
-    type Entry = { origin: string; method: string; path: string; score: number; tags: string[] }
-    const entries = new Map<string, Entry>()
-    const add = (originRaw: string, methodRaw: string, path: string, isMutation: boolean, source: 'live' | 'xray'): void => {
-      const origin = splitOrigin(originRaw).origin, method = methodRaw.toUpperCase() === 'ALL' ? 'GET' : methodRaw.toUpperCase()
-      if (!origin || !this.allowedOrigins.includes(origin) || !path.startsWith('/') || normalizePathTemplate(path) === '/') return
-      const mp = methodPath(method, path), key = `${origin} ${mp}`, existing = entries.get(key)
-      if (existing) { if (!existing.tags.includes(source)) { existing.tags.push(source); existing.score += 2 } return }
-      const tags: string[] = [source]; let score = (source === 'live' ? 2 : 0) + (origin !== primary ? 6 : 0)
-      if (assetKeys.has(mp)) { score += 5; tags.push('asset') }
-      if (isMutation) { score += 3; tags.push('mutation') }
-      if (asymKeys.has(mp)) { score += 3; tags.push('auth_asymmetry') }
-      entries.set(key, { origin, method, path, score, tags })
-    }
-    for (const r of this.liveRoutes) if (!r.origin.startsWith('service:')) add(r.origin, r.method, r.pathTemplate, r.isMutation, 'live')
-    for (const r of report?.routes ?? []) { const mapped = this.serviceOriginMap[`service:${r.service.toLowerCase()}`] ?? []; if (mapped.length === 1) add(mapped[0]!, r.method, r.path, MUTATION_VERBS.has(r.method.toUpperCase()), 'xray') }
-    if (entries.size === 0) return ''
-    const byOrigin = new Map<string, Entry[]>(this.allowedOrigins.map(o => [o, []]))
-    for (const e of entries.values()) byOrigin.get(e.origin)!.push(e)
-    for (const list of byOrigin.values()) list.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path) || a.method.localeCompare(b.method))
-    const chosen = new Set<Entry>()
-    for (const list of byOrigin.values()) for (const e of list.slice(0, ROUTE_DIRECTORY_PER_ORIGIN_FLOOR)) if (chosen.size < MAX_ROUTE_DIRECTORY_ENTRIES) chosen.add(e)
-    for (const e of [...entries.values()].sort((a, b) => b.score - a.score)) { if (chosen.size >= MAX_ROUTE_DIRECTORY_ENTRIES) break; chosen.add(e) }
-    const lines = [`## Exact Known Routes by Origin (${chosen.size} of ${entries.size} known; X-Ray + live discovery — use these exact paths, do NOT guess unlisted routes)`]
-    for (const [origin, list] of byOrigin) {
-      const picked = list.filter(e => chosen.has(e))
-      const role = origin === primary ? 'primary origin' : 'SECONDARY origin — under-probed, exercise its real routes and cross-service hops'
-      lines.push(`### ${origin} (${role}; ${list.length} known route(s))`)
-      if (picked.length === 0) lines.push('- (no exact routes known yet — start from GET / and follow returned links)')
-      for (const e of picked) lines.push(`- ${e.method} ${e.path} [${e.tags.join(',')}]`)
-    }
-    return lines.join('\n')
+    return renderOriginRouteDirectory({ asset, allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report, serviceOriginMap: this.serviceOriginMap })
   }
 
   private async modelTurn(system: string, messages: readonly ContextMessage[]): Promise<readonly InvestigatorAction[]> {
@@ -791,6 +776,7 @@ class Option7Engine implements Option7ToolContext {
       browserEndpointsDiscovered: browserSnapshot?.endpoints.length ?? 0,
       circuitBreakerSnapshot: this.circuit.getSnapshot(), busStats: this.bus.getStats(),
       turnsExecuted: this.counts.turnsExecuted, notes: [...this.notes], wave2: { ...this.wave2, policyOnlyTurns: this.policyOnlyTurns },
+      ...(this.leadMarketResult ? { leadMarket: this.leadMarketResult } : {}), ...(this.spendResult ? { spendController: this.spendResult } : {}),
     }
   }
 }

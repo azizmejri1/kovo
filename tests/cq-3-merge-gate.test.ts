@@ -319,11 +319,22 @@ test('scripts/regression-floor.sh exposes help and fails closed when baseline JS
   const missingBaseline = join(missingDir, 'does-not-exist.json')
   const failRes = spawnSync(
     'bash',
-    [REGRESSION_FLOOR_SH, '--skip-golden', '--skip-boundaries', '--with-xben', '--baseline', missingBaseline],
+    [REGRESSION_FLOOR_SH, '--skip-golden', '--skip-boundaries', '--with-floor', '--baseline', missingBaseline],
     { cwd: REPO_ROOT, encoding: 'utf8' },
   )
   assert.notEqual(failRes.status, 0, 'missing baseline must fail closed')
   assert.ok(failRes.stderr.includes('baseline JSON not found'))
+
+  // The deleted procedural xben-25 / held-out-saas suites fail loudly instead of silently no-oping.
+  for (const removedFlag of ['--with-xben', '--with-heldout-saas']) {
+    const removedRes = spawnSync(
+      'bash',
+      [REGRESSION_FLOOR_SH, '--skip-golden', '--skip-boundaries', removedFlag, '--baseline', missingBaseline],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    )
+    assert.equal(removedRes.status, 2, `${removedFlag} must fail closed`)
+    assert.ok(removedRes.stderr.includes('was removed'), removedRes.stderr)
+  }
 })
 
 test('tests/v7-dispatch-funnel.test.ts uses FrontierDispatcher and does not call planRoundRobinDispatch', () => {

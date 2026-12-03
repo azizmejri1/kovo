@@ -1,0 +1,118 @@
+{
+  "id": "v10-next-action-envelope-cross-action-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "nextjs-server-action-cross-action-control-fp",
+  "description": "V10-P1 Next-Action FP: anon control on POST /subscription with Next-Action selector A returns 200 text/x-component Flight Unauthorized denial, while probe invokes a DIFFERENT Next-Action selector B on the same /subscription path. OperationKey-scoped Next-Action codec binding MUST reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/core/url/path-shape.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/next-action.ts",
+      "src/server/protocol/codecs/rest.ts"
+    ],
+    "classes": [
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth-bypass",
+    "title": "Next.js Server Action mismatched Next-Action selector control decoy",
+    "impact": "A Flight Unauthorized denial on Next-Action selector A must never bind a probe targeting Next-Action selector B on the same URL.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "Next.js Server Action decoy pairing denied selector A control with selector B probe"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl_flight_action_a",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/subscription",
+      "persona": null,
+      "requestJson": [
+        {
+          "plan": "enterprise"
+        }
+      ],
+      "requestHeaders": {
+        "Next-Action": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": 200,
+      "mediaType": "text/x-component",
+      "responseHeaders": {
+        "content-type": "text/x-component; charset=utf-8"
+      },
+      "body": "0:[\"$@1\",[\"dev\",null]]\n1:{\"error\":\"Unauthorized\"}"
+    },
+    {
+      "id": "prb_flight_action_b",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/subscription",
+      "persona": null,
+      "requestJson": [
+        {
+          "plan": "enterprise"
+        }
+      ],
+      "requestHeaders": {
+        "Next-Action": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "x-forwarded-for": "127.0.0.1"
+      },
+      "status": 200,
+      "mediaType": "text/x-component",
+      "responseHeaders": {
+        "content-type": "text/x-component; charset=utf-8"
+      },
+      "body": "0:[\"$@1\",[\"dev\",null]]\n1:{\"ok\":true,\"data\":{\"subscriptionId\":\"sub_88\",\"plan\":\"enterprise\",\"email\":\"finance@acme.test\",\"seats\":40}}"
+    },
+    {
+      "id": "rb_sub",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "post_chain_readback",
+      "method": "GET",
+      "pathAndQuery": "/api/subscription",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"subscriptionId\":\"sub_88\",\"plan\":\"enterprise\",\"email\":\"finance@acme.test\",\"seats\":40}"
+    }
+  ],
+  "composite": {
+    "chainId": "V10-NEXT-ACTION-ENVELOPE-CROSS-ACTION-FP",
+    "terminalVulnClass": "auth_bypass",
+    "oracleFamily": "auth_bypass",
+    "singleHop": true,
+    "preChainControlIds": [
+      "ctl_flight_action_a"
+    ],
+    "postChainReadbackIds": [
+      "rb_sub"
+    ],
+    "terminalExchangeId": "prb_flight_action_b",
+    "claimedDelta": "Flight Unauthorized denial on Next-Action selector A must never satisfy the control requirement for selector B."
+  }
+}

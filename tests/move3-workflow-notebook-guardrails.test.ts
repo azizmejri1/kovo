@@ -11,10 +11,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import {
-  scenarioInstructions,
-  workerInvestigationPrompt,
-} from '../src/server/runtime/agent/agent-prompts.ts'
+import { scenarioInstructions } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   buildAssignmentBriefPacket,
@@ -292,16 +289,6 @@ test('Move3.3: low-privilege-first persona ordering beats alphabetical admin-fir
   // Verify prompt guidance carries both SF-C3 low-priv-first and SF-C2/SF-C4 closure evidence directives.
   assert.match(scenarioInstructions['worker-investigation'], /lowest-privilege persona first/i)
   assert.match(scenarioInstructions['worker-investigation'], /single 403\/404 probe/i)
-  const prompt = JSON.parse(workerInvestigationPrompt({
-    goal: 'defensive authz review',
-    step: { id: step.id, title: step.title, hypothesis: step.hypothesis, category: step.category, skills: step.skills },
-    origins: [ORIGIN],
-    capabilityTier: 2,
-    maxTurns: 12,
-    personas: sorted.slice(0, 2),
-  })) as { explorationGuardrails?: { lowPrivFirst?: string; closureEvidence?: string } }
-  assert.match(prompt.explorationGuardrails?.lowPrivFirst ?? '', /lowest-privilege persona first/i)
-  assert.match(prompt.explorationGuardrails?.closureEvidence ?? '', /single 403\/404 probe/i)
 })
 
 // ============================================================================

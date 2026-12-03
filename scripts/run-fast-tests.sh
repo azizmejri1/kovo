@@ -14,12 +14,14 @@
 # longest-expected-first (LPT) ordering from per-file timing history; shared NODE_COMPILE_CACHE for
 # child processes; `--json` reports per-file `files[].ms` and `files[].mode`.
 # Shared-process batching (VELOCITY c, scripts/lib/fast-test-batches.mjs): conservatively classified
-# pure unit files (fast seed timing, not quarantined, no process-global mutation) share one
-# `node --test --test-isolation=none f1 f2 ...` process per batch; TAP is split back into exact
-# per-file segments. Any failing/crashing/mis-attributed batch is re-run file-by-file isolated, so
+# pure unit files (fast seed timing, no process-global mutation, no `// @isolated` header; per-case
+# quarantine entries do NOT isolate a file) share one `node --test --test-isolation=none f1 f2 ...`
+# process per batch, with batch env flags (KOVO_ALLOW_LOCAL_LAB=1) pinned per env profile; TAP is
+# split back into exact per-file segments. A batch whose only failures are quarantined cases is
+# accepted; any other failing/crashing/mis-attributed batch is re-run file-by-file isolated, so
 # per-file attribution and quarantine matching are unchanged. Everything else stays one hermetic
 # process per file. Affected-first: test files matching `git diff main...HEAD` + working-tree
-# changes run at the front of the queue.
+# changes run at the front of the queue. Failures are never silently retried: a failing file fails.
 #
 # Usage:
 #   bash scripts/run-fast-tests.sh
@@ -964,10 +966,11 @@ for (const f of orderedRunFiles) {
   } catch {
     source = null
   }
+  // Case-level quarantine: quarantined cases never isolate the whole file on their own.
   const cls = batchMod.classifyFastTestFile({
     file: f,
     source,
-    quarantined: quarantinedByFile.has(f),
+    quarantinedCases: quarantinedByFile.get(f)?.size ?? 0,
     seedMs: useSeedForBatching ? seedTimings.get(f) : undefined,
   })
   classByFile.set(
@@ -1358,14 +1361,15 @@ async function runOne(file) {
 
 // One shared `--test-isolation=none` child for a batch of pure files, with two reporters: TAP
 // (canonical per-case stream) + the batch helper's JSONL top-level-result→file map.
-function runBatchRaw(files, expectedTotalMs) {
+function runBatchRaw(files, expectedTotalMs, envProfile = '') {
   const sandboxDir = createRunSandboxDir(preferredTmpRoot, 'kb-')
   const tapPath = join(sandboxDir, 'r.tap')
   const eventsPath = join(sandboxDir, 'r.jsonl')
-  const env = buildHermeticTestEnv(
-    sandboxDir,
-    compileCacheDir ? { extraEnv: { NODE_COMPILE_CACHE: compileCacheDir } } : {},
-  )
+  // Batch env flags (e.g. KOVO_ALLOW_LOCAL_LAB=1) are pinned for the whole child so scoped
+  // set/restore writes in any member file are no-ops for its siblings.
+  const extraEnv = { ...batchMod.batchEnvForProfile(envProfile) }
+  if (compileCacheDir) extraEnv.NODE_COMPILE_CACHE = compileCacheDir
+  const env = buildHermeticTestEnv(sandboxDir, { extraEnv })
   const absFiles = files.map(f => resolve(testFileAbs(f)))
   const args = [
     ...buildHermeticNodeTestArgs(absFiles[0], [
@@ -1390,11 +1394,13 @@ function runBatchRaw(files, expectedTotalMs) {
   })
 }
 
-// Evaluate a batch strictly: any non-zero exit, timeout, attribution mismatch, missing file, or
-// unlisted failing case rejects the whole batch (callers re-run every file isolated).
+// Evaluate a batch strictly: any timeout, attribution mismatch, missing file, missing quarantined
+// case, unlisted failing case, or non-zero exit not fully explained by quarantined failing cases
+// rejects the whole batch (callers re-run every file isolated). Case-level quarantine: a batch whose
+// ONLY failures are per-case quarantined cases is accepted (exit 1 is node --test's failed-case code).
 async function runBatch(unit) {
   const { files } = unit
-  const raw = await runBatchRaw(files, unit.expectedMs)
+  const raw = await runBatchRaw(files, unit.expectedMs, unit.envProfile || '')
   // Node reports realpaths in `data.file`; TMPDIR/--tests-dir/worktree paths may go through symlinks
   // (e.g. the short /tmp/kt-* bridge), so match on realpath as well as the resolved path.
   const canon = p => {
@@ -1416,7 +1422,8 @@ async function runBatch(unit) {
   const culprits = relEvents ? [...new Set(relEvents.filter(e => !e.ok && e.file).map(e => e.file))] : []
   const reject = reason => ({ ok: false, reason, culprits, ms: raw.ms })
   if (raw.timedOut) return reject('timeout')
-  if (raw.err) return reject(`exit ${raw.err.code ?? 1}`)
+  const hasQuarantinedCases = files.some(f => quarantinedByFile.has(f))
+  if (raw.err && !(raw.err.code === 1 && hasQuarantinedCases)) return reject(`exit ${raw.err.code ?? 1}`)
   if (!relEvents || relEvents.some(e => !e.file)) return reject('attribution-mismatch')
   const segments = batchMod.splitBatchTapByFile(raw.tapText, relEvents)
   if (!segments) return reject('attribution-mismatch')
@@ -1428,12 +1435,15 @@ async function runBatch(unit) {
     enrichTapFailureErrors(parsed, seg)
     const ms = Math.round(relEvents.filter(e => e.file === f).reduce((n, e) => n + e.durationMs, 0))
     const r = evaluateFileExecution(f, { parsed, err: null, ms, timedOut: false, stderrSnippet: '' })
-    if (!r.ok || r.nowPassingQuarantined.length > 0 || r.missingQuarantined.length > 0) {
+    // A quarantined case that PASSED is accepted here: the stale-entry 2nd verification pass below
+    // re-runs that file isolated before declaring the entry stale.
+    if (!r.ok || r.missingQuarantined.length > 0) {
       return reject(`case-failure:${f}`)
     }
     r.mode = 'batch'
     perFile.push(r)
   }
+  if (raw.err && !perFile.some(r => r.quarantinedFail > 0)) return reject(`exit ${raw.err.code ?? 1}`)
   return { ok: true, results: perFile, ms: raw.ms }
 }
 
@@ -1560,30 +1570,10 @@ for (const r of results) {
   }
 }
 
-// Re-verify timing-sensitive unlisted-failure files sequentially in isolation to separate
-// CPU-contention micro-latency flakes from deterministic regressions.
-const CONTENTION_HINT_RE = /(?:\d|\b)ms\b|\b(?:timeout|timed out|latency|wall.?clock|stall|rps|duration|playwright|chromium|locator)\b/i
-const initialFailures = results.filter(r => !r.ok)
-const recoveredInIsolation = []
-if (jobs > 1 && initialFailures.length > 0) {
-  const retryCandidates =
-    initialFailures.length <= 3
-      ? initialFailures
-      : initialFailures
-          .filter(r =>
-            r.timedOut ||
-            r.unlistedFailures.some(f => CONTENTION_HINT_RE.test(`${f.name} ${f.error}`)),
-          )
-          .slice(0, 8)
-  for (const prev of retryCandidates) {
-    const retry = await runOne(prev.file)
-    if (retry.ok) {
-      const slot = results.findIndex(r => r.file === prev.file)
-      if (slot >= 0) results[slot] = retry
-      recoveredInIsolation.push({ file: prev.file, parallelReason: prev.reason, isolatedMs: retry.ms })
-    }
-  }
-}
+// No silent flake-retry: a failing file is reported as failing. (The former "re-verify up to 3
+// failures in isolation and report green" pass masked real flakes and contention bugs; deleted in
+// Test-Suite v2 Phase 1a. Batch-interference fallbacks above stay: they re-run files that never
+// ran alone, and every recovery is reported and learned for future scheduling.)
 
 // Persist per-file wall times for future LPT scheduling (best effort; atomic rename so concurrent
 // gate runs in sibling worktrees never observe a torn file). Only clean, non-timed-out results are
@@ -1667,7 +1657,6 @@ if (jsonOut) {
     staleEntries,
     ledgerDrift,
     flakyQuarantined,
-    recoveredInIsolation,
     excluded: skippedByExclude.length,
     quarantined: totalQuarantinedCases,
     quarantinedCases: totalQuarantinedCases,
@@ -1711,12 +1700,6 @@ if (jsonOut) {
     console.log(
       `Note: ${batchInterference.length} file(s) failed in a shared batch but passed isolated (cross-file state ` +
         `interference; isolated on later runs): ${batchInterference.map(i => i.file).join(', ')}`,
-    )
-  }
-  if (recoveredInIsolation.length > 0) {
-    console.log(
-      `Note: ${recoveredInIsolation.length} timing-sensitive file(s) passed on isolated re-verify: ` +
-        recoveredInIsolation.map(r => `${r.file} (${r.isolatedMs}ms)`).join(', '),
     )
   }
   if (flakyQuarantined.length > 0) {

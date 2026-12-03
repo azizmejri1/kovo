@@ -5,7 +5,7 @@
  *   1.1 storage/session/csrfBind/authMutation/traceId/runId/assignmentId wiring in Execution
  *   1.2 second-order canary minting + multi-surface tracking + bounded callback capture
  *   1.3 dedupe extractors for all ReplaySpec kinds and `(method, primary param)` fingerprints
- *   1.4 specialist skill resolution, weighted routing, deterministic skill pre-injection
+ *   1.4 weighted specialist routing, deterministic skill pre-injection
  *   1.5 enriched InlineVerifyFeedback + bounded Phase-3 refinement eligibility
  *
  * No benchmark/app/route/param hardcoding: every fixture below is generic and synthetic.
@@ -20,12 +20,7 @@ import { randomUUID } from 'node:crypto'
 import { newProject } from '../src/domain.ts'
 import type { Finding } from '../src/domain.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
-import {
-  SPECIALIST_PROFILES,
-  chainPlannerPrompt,
-  routeStepToSpecialist,
-  workerInvestigationPrompt,
-} from '../src/server/runtime/agent/agent-session.ts'
+import { routeStepToSpecialist } from '../src/server/runtime/agent/agent-session.ts'
 import {
   CanaryBroker,
   resetSecondOrderSurfaceTracking,
@@ -40,9 +35,8 @@ import { Execution } from '../src/server/execution.ts'
 import { assessBflaImpact } from '../src/server/kernel/floor/engine-verdicts.ts'
 import { wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
 import { buildInlineVerifyFeedback } from '../src/server/verify/replay/replay-verifier.ts'
-import { templateIdsForCves } from '../src/server/cve-broker.ts'
 import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
-import { loadSkill, listSkills, selectPreInjectionSkills } from '../src/server/runtime/tools/skills.ts'
+import { loadSkill, selectPreInjectionSkills } from '../src/server/runtime/tools/skills.ts'
 import { Store } from '../src/server/store.ts'
 import { LinuxWorkerBackend, formatWorkerFailure } from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { Assignment, Run } from '../src/server/store.ts'
@@ -50,7 +44,6 @@ import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 const repoRoot = resolve(new URL('..', import.meta.url).pathname)
 const executionSource = readFileSync(join(repoRoot, 'src/server/execution.ts'), 'utf8')
-const transportSource = readFileSync(join(repoRoot, 'src/server/boundary/transport/exec-brokered-transport.ts'), 'utf8')
 const fakeOrigin = 'https://app.example.invalid'
 
 function makeStore(t: { after: (fn: () => void) => void }): Store {
@@ -82,31 +75,6 @@ function baseReplayFields(origin: string) {
 // ============================================================================
 // 1.4 Skill slugs, weighted routing & pre-injection
 // ============================================================================
-
-test('M1.4: every SPECIALIST_PROFILES skill slug resolves to a real src/skills/*.md file', () => {
-  const known = new Set(listSkills().map(s => s.name))
-  const missing: string[] = []
-  for (const [profileId, cfg] of Object.entries(SPECIALIST_PROFILES)) {
-    for (const slug of cfg.skills) {
-      if (!known.has(slug)) missing.push(`${profileId}:${slug}`)
-    }
-  }
-  assert.deepEqual(missing, [], `Unresolved skill slugs: ${missing.join(', ')}`)
-  assert.ok(known.has('cache-smuggling-desync'), 'cache-smuggling-desync skill must exist')
-})
-
-test('M1.4: injection/auth/client/business profiles reference the documented playbooks', () => {
-  assert.ok(SPECIALIST_PROFILES['injection-parser-specialist'].skills.includes('sqli-boolean-differential'))
-  assert.ok(SPECIALIST_PROFILES['injection-parser-specialist'].skills.includes('ssti-non-destructive'))
-  assert.ok(SPECIALIST_PROFILES['injection-parser-specialist'].skills.includes('xxe-canary-proof'))
-  assert.ok(SPECIALIST_PROFILES['injection-parser-specialist'].skills.includes('injection-benign-proof'))
-  assert.ok(SPECIALIST_PROFILES['injection-parser-specialist'].skills.includes('path-traversal-canonicalization'))
-  assert.ok(SPECIALIST_PROFILES['auth-session-oauth-specialist'].skills.includes('jwt-session-security'))
-  assert.ok(SPECIALIST_PROFILES['client-browser-dom-specialist'].skills.includes('client-side-xss-postmessage'))
-  assert.ok(SPECIALIST_PROFILES['client-browser-dom-specialist'].skills.includes('prototype-pollution-dom-server'))
-  assert.ok(SPECIALIST_PROFILES['business-logic-race-specialist'].skills.includes('business-logic-workflows'))
-  assert.ok(SPECIALIST_PROFILES['business-logic-race-specialist'].skills.includes('mass-assignment-overposting'))
-})
 
 test('M1.4: weighted routing sends authorization-header JWT work to auth and SQLi-on-checkout to injection', () => {
   assert.equal(
@@ -147,9 +115,9 @@ test('M1.4: an explicit planner specialistProfile always wins over keyword scori
   )
 })
 
-test('M1.4: pre-injection deterministically selects 1-2 real playbooks by profile + tech + sink', () => {
+test('M1.4: pre-injection deterministically selects 1-2 real playbooks by profile skills + tech + sink', () => {
   const cacheSkills = selectPreInjectionSkills({
-    profileSkills: SPECIALIST_PROFILES['protocol-cache-edge-specialist'].skills,
+    profileSkills: ['cache-smuggling-desync', 'cve-runtime-correlation', 'cors-csrf-cross-origin', 'false-positive-elimination'],
     techTags: ['cdn'],
     sinkKind: 'redirect',
     title: 'Cache deception on authenticated route',
@@ -158,57 +126,7 @@ test('M1.4: pre-injection deterministically selects 1-2 real playbooks by profil
   assert.ok(cacheSkills.every(s => loadSkill(s.name) !== null))
   assert.ok(cacheSkills.some(s => s.name === 'cache-smuggling-desync'))
   assert.ok(cacheSkills[0].excerpt.length > 0 && cacheSkills[0].excerpt.length <= 1200)
-
-  const injected = workerInvestigationPrompt({
-    goal: 'defensive review',
-    step: {
-      id: 'step-1',
-      title: 'Cache deception on authenticated route',
-      hypothesis: 'A private page is stored by the shared cache.',
-      category: 'misconfig-exposure',
-      skills: ['cache-smuggling-desync'],
-      specialistProfile: 'protocol-cache-edge-specialist',
-    },
-    origins: [fakeOrigin],
-    capabilityTier: 2,
-    maxTurns: 12,
-    preInjectedSkills: cacheSkills,
-  })
-  const parsed = JSON.parse(injected) as { preInjectedSkills: Array<{ name: string; excerpt: string }> }
-  assert.ok(parsed.preInjectedSkills.length >= 1)
-  assert.equal(parsed.preInjectedSkills[0].name, cacheSkills[0].name)
 })
-
-test('M1.2: chain planner prompt carries active second-order canaries', () => {
-  const prompt = chainPlannerPrompt({
-    goal: 'defensive review',
-    roundNo: 2,
-    capabilityTier: 2,
-    approvedOrigins: [fakeOrigin],
-    activeFacts: [],
-    coldDigests: [],
-    chainSteps: [],
-    secondOrderCanaries: [{
-      marker: 'gn2o_deadbeef',
-      status: 'surfaced',
-      injectedOrigin: fakeOrigin,
-      injectedEndpoint: '/profile',
-      injectedParam: 'bio',
-      injectedPersona: 'user_a',
-      surfacedOrigin: fakeOrigin,
-      surfacedEndpoint: '/admin/users',
-      surfacedPersona: 'admin',
-    }],
-  })
-  const parsed = JSON.parse(prompt) as { secondOrderCanaries: Array<{ marker: string; surfacedPersona: string | null }> }
-  assert.equal(parsed.secondOrderCanaries.length, 1)
-  assert.equal(parsed.secondOrderCanaries[0].marker, 'gn2o_deadbeef')
-  assert.equal(parsed.secondOrderCanaries[0].surfacedPersona, 'admin')
-})
-
-// ============================================================================
-// 1.3 Dedupe: all ReplaySpec kinds + (method, param) fingerprints
-// ============================================================================
 
 test('M1.3: the three previously-collapsing spec kinds extract their real target route', () => {
   const auth = declarativeReplaySpecSchema.parse({
@@ -537,50 +455,14 @@ test('M1.1: Execution attaches storage to broker, browser and grant, and mints v
   assert.equal(check.found, true, 'grant.mintCanary must register the token with the broker')
 })
 
-test('M1.1: all four brokered tool paths forward session/csrf/authMutation/trace/run/assignment ids', () => {
-  const executeHttpBlock = /const runHttp = \(\) => host\.broker\.executeHttp\(\{[\s\S]{0,900}?\}, grant, signal\)/.exec(transportSource)?.[0] ?? ''
-  assert.ok(executeHttpBlock, 'executeHttp call not found')
-  for (const fragment of [
-    'session: args.session',
-    'csrfBind: args.csrfBind',
-    'authMutation: args.authMutation',
-    'probeClass: args.probeClass',
-    'traceId: args.traceId',
-    'runId: curRun.id',
-    'assignmentId: job.assignment.id',
-  ]) {
-    assert.ok(executeHttpBlock.includes(fragment), `executeHttp must forward ${fragment}`)
-  }
-
-  const raceBlock = /const executeRaceBurstTool = async[\s\S]{0,2600}?host\.broker\.executeRaceBurst/.exec(transportSource)?.[0] ?? ''
-  assert.ok(raceBlock)
-  for (const fragment of ['session: r.session', 'csrfBind: r.csrfBind', 'authMutation: r.authMutation', 'traceId: r.traceId', 'runId: curRun.id', 'assignmentId: job.assignment.id']) {
-    assert.ok(raceBlock.includes(fragment), `executeRaceBurstTool must forward ${fragment}`)
-  }
-
-  const batchBlock = /request_http_batch: async[\s\S]{0,1800}?host\.broker\.executeBatch/.exec(transportSource)?.[0] ?? ''
-  assert.ok(batchBlock)
-  for (const fragment of ['session: r.session', 'csrfBind: r.csrfBind', 'traceId: r.traceId', 'runId: curRun.id', 'assignmentId: job.assignment.id']) {
-    assert.ok(batchBlock.includes(fragment), `request_http_batch must forward ${fragment}`)
-  }
-
-  const visitBlock = /browser_visit: async \(args, signal\) => \{[\s\S]{0,1200}?await host\.browser\.visitPage\(\{[\s\S]{0,4000}?\}, grant, signal\)/.exec(transportSource)?.[0] ?? ''
-  assert.ok(visitBlock)
-  for (const fragment of ['session: args.session', 'runId: curRun.id', 'assignmentId: job.assignment.id', 'traceId:']) {
-    assert.ok(visitBlock.includes(fragment), `browser_visit must forward ${fragment}`)
-  }
-
+test('M1.1: Execution constructs broker/browser with the run store and hydrates grant storage + canary broker', () => {
   // Broker/browser construction and grant hydration.
   assert.ok(/new ScopedBrowser\(this\.broker, \{ storage \}\)/.test(executionSource))
   assert.ok(/createBroker\(\{ storage, canaryBroker: this\.canaryBroker \}\)/.test(executionSource))
   assert.ok(/storage: this\.storage,\s*canaryBroker: this\.canaryBroker,/.test(executionSource))
 })
 
-test('M1.2: second-order scanning covers headers, bodies and WebSocket frames', () => {
-  assert.ok(/host\.scanSecondOrderExchange\(curRun, job\.assignment\.id, res, saved\.id\)/.test(transportSource))
-  assert.ok(/host\.scanSecondOrderExchange\(curRun, job\.assignment\.id, ex, saved\.id\)/.test(transportSource))
-  const wsBlock = /const wsScanText = \[[\s\S]{0,600}?mediaType: 'websocket'/.exec(transportSource)?.[0] ?? ''
-  assert.ok(wsBlock, 'WebSocket frames + upgrade headers must be scanned for gn2o_ markers')
+test('M1.2: second-order scanning covers response headers', () => {
   assert.ok(/const headerText = Object\.entries\(res\.respHeaders \?\? \{\}\)/.test(executionSource), 'response headers must be scanned')
 })
 
@@ -896,21 +778,9 @@ test('M1 worker reliability: docker failures report the real cause and never the
 // M4 hand-off wiring (templates, Stage-1 LLM, SCA CVEs, Patch Gate 6)
 // ============================================================================
 
-test('M4 wiring: safe templates receive CVE hypotheses and recon-discovered dynamic paths', () => {
-  assert.match(transportSource, /const cveIds = \[\.\.\.new Set\(/)
-  assert.match(transportSource, /kind: 'cve_hypothesis'/)
-  assert.match(transportSource, /templateIdsForCves\(cveIds\)/)
-  assert.match(transportSource, /discoveredPaths: \{ protectedPaths, apiPaths \}/)
-  assert.ok(transportSource.includes('(admin|account|billing|settings|invoice|dashboard)'))
-  assert.ok(transportSource.includes('^\\/(api|graphql|trpc)'))
-  assert.ok(templateIdsForCves(['CVE-2025-29927']).includes('nextjs-middleware-subrequest-bypass'), 'curated CVE→template mapping must resolve')
-})
-
 test('M4 wiring: dependency correlation iterates all parsed packages with curated-advisory annotation', () => {
-  assert.ok(!executionSource.includes('highSignalPkgs') && !transportSource.includes('highSignalPkgs'), 'the JS-only high-signal allowlist must be gone')
+  assert.ok(!executionSource.includes('highSignalPkgs'), 'the JS-only high-signal allowlist must be gone')
   assert.match(executionSource, /hasCuratedAdvisory\(dep\.ecosystem, dep\.package\)/)
-  assert.match(transportSource, /trivy-fs flagged \$\{cve\}/)
-  assert.match(transportSource, /templateIds: templateIdsForCves\(\[cve\]\)/)
 })
 
 test('M4 wiring: Patch Gate 6 passes labRetest with an authorized baseline caller', () => {

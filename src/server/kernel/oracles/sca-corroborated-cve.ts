@@ -19,10 +19,12 @@
 import { createHash } from 'node:crypto'
 
 export type ModernSaasOracleId = 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass'
+export type ScaSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info'
 
 export interface ModernSaasOracleVerdict {
   readonly confirmed: boolean
   readonly oracleId: ModernSaasOracleId
+  readonly severity?: ScaSeverity
   readonly reason: string
   readonly rejectedBy: string | null
   readonly missingEvidence: readonly string[]
@@ -103,7 +105,8 @@ export function isHostVerifiedExchangeWitness(value: unknown): value is HostVeri
 }
 
 export interface ScaVulnerableRangeBound { readonly introduced?: string | null; readonly fixed?: string | null; readonly lastAffected?: string | null }
-export type ScaConfigMatchStatus = 'confirmed_config_match' | 'plausible_only' | 'not_applicable' | 'disabled'
+export type ScaConfigMatchStatus = 'confirmed_config_match' | 'plausible_only' | 'not_applicable' | 'declared_only' | 'disabled'
+export type ScaReachabilityStatus = 'imported_and_called' | 'imported_only' | 'declared_only' | 'not_applicable'
 
 export interface ScaLockfileWitness {
   readonly advisoryId: string
@@ -113,6 +116,14 @@ export interface ScaLockfileWitness {
   readonly vulnerableRange?: string | ScaVulnerableRangeBound | null
   readonly lockfilePath: string
   readonly isDevOnly: boolean
+  /** Optional subpath targeted by the advisory (e.g., `hono/css`, `@scope/pkg/subpath`, or bare `css`). */
+  readonly requiredSubpath?: string | null
+  /** Optional symbols targeted by the advisory (e.g., `['css', 'Style']`). */
+  readonly requiredSymbols?: readonly string[] | null
+  /** Authoritative CVSS v3/v4 numeric score (`0.0..10.0`), propagated to verdict severity. */
+  readonly cvssScore?: number | null
+  /** Advisory severity string (`critical|high|medium|low|info`; overridden by numeric `cvssScore` when both exist). */
+  readonly advisorySeverity?: ScaSeverity | string | null
 }
 
 export interface ScaConfigWitness {
@@ -122,6 +133,14 @@ export interface ScaConfigWitness {
   readonly expectedRoutePattern: string
   readonly basePath?: string | null
   readonly expectedMethod?: string | null
+  /** Static import/call-graph reachability status (`declared_only` / `not_applicable` always reject fail-closed). */
+  readonly reachabilityStatus?: ScaReachabilityStatus | string | null
+  /** Repo-verified imported subpaths (mandatory non-empty match when the advisory targets a subpath). */
+  readonly verifiedSubpaths?: readonly string[] | null
+  /** Repo-verified imported/called symbols (mandatory non-empty match when `requiredSymbols` is declared). */
+  readonly verifiedSymbols?: readonly string[] | null
+  /** Optional repo-relative source files where subpath/symbol reachability was verified (scoped to lockfile workspace). */
+  readonly reachabilityEvidenceFiles?: readonly string[] | null
 }
 
 export interface ScaLiveBrokerExchange {
@@ -164,6 +183,60 @@ const HTML_BODY_START_RE = /^(?:<!doctype\s+html\b|<html\b)/i
 const HTML_FRAGMENT_START_RE = /^(?:<!doctype\s+html\b|<(?:html|head|body|script|div)\b)/i
 const LIVE_REACHABLE_STATUSES: ReadonlySet<number> = new Set([200, 201, 400, 422])
 const ZERO_SEMVER: ParsedSemver = Object.freeze({ major: 0, minor: 0, patch: 0, prerelease: Object.freeze([]) })
+const REACHABLE_IMPORT_STATUSES: ReadonlySet<string> = new Set(['imported_and_called', 'imported_only'])
+const SUBPATH_SPEC_RE = /^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._/-]{0,213}$/i
+const SEVERITY_MAP: ReadonlyMap<string, ScaSeverity> = new Map([
+  ['critical', 'critical'], ['high', 'high'], ['medium', 'medium'], ['moderate', 'medium'],
+  ['low', 'low'], ['info', 'info'], ['informational', 'info'], ['none', 'info'],
+])
+
+function splitPackageAndSubpath(pkg: string): { readonly basePkg: string; readonly inlineSubpath: string | null } {
+  const clean = pkg.trim().replace(/\/+$/, '')
+  const segs = clean.split('/').filter(Boolean)
+  if (clean.startsWith('@')) {
+    if (segs.length <= 2) return { basePkg: clean, inlineSubpath: null }
+    return { basePkg: `${segs[0]}/${segs[1]}`, inlineSubpath: clean }
+  }
+  if (segs.length <= 1) return { basePkg: clean, inlineSubpath: null }
+  return { basePkg: segs[0]!, inlineSubpath: clean }
+}
+
+function normalizeSubpathSpec(raw: unknown, basePkg: string): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim().replace(/^\.\//, '').replace(/\/+$/, '')
+  if (!trimmed || CONTROL_OR_SPACE_RE.test(trimmed) || trimmed.includes('\\') || trimmed.includes('..') || !SUBPATH_SPEC_RE.test(trimmed)) return null
+  if (trimmed === basePkg) return trimmed
+  if (trimmed.startsWith(`${basePkg}/`)) return trimmed
+  if (!trimmed.startsWith('@') && !basePkg.startsWith('@') && trimmed.includes('/')) return trimmed
+  if (trimmed.startsWith('@') && trimmed.split('/').length >= 3) return trimmed
+  return `${basePkg}/${trimmed.replace(/^\/+/, '')}`
+}
+
+function resolveScaSeverity(cvssScore: unknown, advisorySeverity: unknown): { readonly ok: true; readonly severity: ScaSeverity; readonly cvssScore: number | null } | { readonly ok: false; readonly rejectedBy: string; readonly reason: string } {
+  let parsedScore: number | null = null
+  let rawScore: number | null = null
+  if (cvssScore !== undefined && cvssScore !== null) {
+    if (typeof cvssScore !== 'number' || !Number.isFinite(cvssScore) || cvssScore < 0 || cvssScore > 10) {
+      return { ok: false, rejectedBy: 'sca_invalid_cvss_score', reason: `Invalid CVSS score "${String(cvssScore)}"; expected a finite number in [0.0, 10.0].` }
+    }
+    rawScore = cvssScore
+    parsedScore = Math.round(cvssScore * 10) / 10
+  }
+  let parsedLabel: ScaSeverity | null = null
+  if (advisorySeverity !== undefined && advisorySeverity !== null && String(advisorySeverity).trim() !== '') {
+    if (typeof advisorySeverity !== 'string') {
+      return { ok: false, rejectedBy: 'sca_invalid_severity', reason: `Invalid advisorySeverity type "${typeof advisorySeverity}".` }
+    }
+    const mapped = SEVERITY_MAP.get(advisorySeverity.trim().toLowerCase())
+    if (!mapped) return { ok: false, rejectedBy: 'sca_invalid_severity', reason: `Unrecognized advisorySeverity "${advisorySeverity.trim()}".` }
+    parsedLabel = mapped
+  }
+  if (parsedScore !== null && rawScore !== null) {
+    const severity: ScaSeverity = rawScore >= 9.0 ? 'critical' : rawScore >= 7.0 ? 'high' : rawScore >= 4.0 ? 'medium' : rawScore > 0 ? 'low' : 'info'
+    return { ok: true, severity, cvssScore: parsedScore }
+  }
+  return { ok: true, severity: parsedLabel ?? 'medium', cvssScore: null }
+}
 
 function fail(rejectedBy: string, missingEvidence: readonly string[], reason: string, evidence: Record<string, unknown> = {}): ModernSaasOracleVerdict {
   return Object.freeze({ confirmed: false, oracleId: 'sca_corroborated_cve', reason, rejectedBy, missingEvidence: Object.freeze([...missingEvidence]), evidence: Object.freeze({ ...evidence }) })
@@ -413,9 +486,72 @@ export function evaluateScaCorroboratedCve(input: ScaCorroboratedCveInput): Mode
     if (!rangeResult.matched) return fail('sca_version_outside_vulnerable_range', ['installed_version_in_vulnerable_range'], `Installed version ${lockfile.installedVersion.trim()} does not match the declared vulnerable range under strict SemVer rules.`, { advisoryId, packageName })
   }
 
-  // Layer 2: AST / Config Corroboration Witness
+  const sev = resolveScaSeverity(lockfile.cvssScore, lockfile.advisorySeverity)
+  if (!sev.ok) return fail(sev.rejectedBy, ['valid_cvss_or_advisory_severity'], sev.reason)
+
+  // Layer 2: AST / Config Corroboration Witness + Subpath/Symbol Reachability
   if (config.configStatus !== 'confirmed_config_match') {
     return fail('sca_config_not_confirmed', ['confirmed_config_match'], `Config corroboration status "${String(config.configStatus ?? '')}" rejected; strict "confirmed_config_match" is required.`)
+  }
+  let normReachStatus: string | null = null
+  if (config.reachabilityStatus !== undefined && config.reachabilityStatus !== null) {
+    if (typeof config.reachabilityStatus !== 'string') return fail('sca_subpath_not_reachable', ['verified_subpath_or_symbol_reachability'], 'Config reachabilityStatus must be a valid string when provided.')
+    normReachStatus = config.reachabilityStatus.trim().toLowerCase()
+    if (!REACHABLE_IMPORT_STATUSES.has(normReachStatus)) {
+      return fail('sca_subpath_not_reachable', ['verified_subpath_or_symbol_reachability'], `SCA reachabilityStatus "${config.reachabilityStatus.trim()}" rejected fail-closed; declared_only/not_applicable leads cannot confirm.`)
+    }
+  }
+  const { basePkg, inlineSubpath } = splitPackageAndSubpath(packageName)
+  let targetSubpath: string | null = inlineSubpath
+  if (lockfile.requiredSubpath !== undefined && lockfile.requiredSubpath !== null && String(lockfile.requiredSubpath).trim() !== '') {
+    const normSub = normalizeSubpathSpec(lockfile.requiredSubpath, basePkg)
+    if (!normSub || normSub === basePkg) return fail('sca_invalid_required_subpath', ['valid_required_subpath'], `Lockfile requiredSubpath "${String(lockfile.requiredSubpath)}" is invalid.`)
+    targetSubpath = normSub
+  }
+  const verifiedSubpaths: string[] = []
+  if (config.verifiedSubpaths !== undefined && config.verifiedSubpaths !== null) {
+    if (!Array.isArray(config.verifiedSubpaths)) return fail('sca_subpath_not_reachable', ['verified_subpath_reachability'], 'Config verifiedSubpaths must be an array when provided.')
+    for (const rawSub of config.verifiedSubpaths) {
+      const normSub = normalizeSubpathSpec(rawSub, basePkg)
+      if (!normSub) return fail('sca_subpath_not_reachable', ['verified_subpath_reachability'], `Invalid verifiedSubpaths entry "${String(rawSub)}".`)
+      if (!verifiedSubpaths.includes(normSub)) verifiedSubpaths.push(normSub)
+    }
+  }
+  if (targetSubpath !== null) {
+    if (verifiedSubpaths.length === 0 || !verifiedSubpaths.includes(targetSubpath)) {
+      return fail('sca_subpath_not_reachable', ['verified_subpath_reachability'], `Advisory ${advisoryId} targets subpath "${targetSubpath}", but verifiedSubpaths [${verifiedSubpaths.join(', ') || 'none'}] does not prove subpath import/reachability.`, { advisoryId, packageName, requiredSubpath: targetSubpath, verifiedSubpaths })
+    }
+  }
+  const requiredSymbols: string[] = []
+  if (lockfile.requiredSymbols !== undefined && lockfile.requiredSymbols !== null) {
+    if (!Array.isArray(lockfile.requiredSymbols)) return fail('sca_symbol_not_reachable', ['verified_symbol_reachability'], 'Lockfile requiredSymbols must be an array when provided.')
+    for (const sym of lockfile.requiredSymbols) {
+      const clean = typeof sym === 'string' ? sym.trim() : ''
+      if (!clean || CONTROL_OR_SPACE_RE.test(clean)) return fail('sca_symbol_not_reachable', ['verified_symbol_reachability'], 'Lockfile requiredSymbols contains an invalid symbol name.')
+      if (!requiredSymbols.includes(clean)) requiredSymbols.push(clean)
+    }
+  }
+  const verifiedSymbols: string[] = []
+  if (config.verifiedSymbols !== undefined && config.verifiedSymbols !== null) {
+    if (!Array.isArray(config.verifiedSymbols)) return fail('sca_symbol_not_reachable', ['verified_symbol_reachability'], 'Config verifiedSymbols must be an array when provided.')
+    for (const sym of config.verifiedSymbols) {
+      const clean = typeof sym === 'string' ? sym.trim() : ''
+      if (!clean || CONTROL_OR_SPACE_RE.test(clean)) return fail('sca_symbol_not_reachable', ['verified_symbol_reachability'], 'Config verifiedSymbols contains an invalid symbol name.')
+      if (!verifiedSymbols.includes(clean)) verifiedSymbols.push(clean)
+    }
+  }
+  if (requiredSymbols.length > 0 && !requiredSymbols.some(s => verifiedSymbols.includes(s))) {
+    return fail('sca_symbol_not_reachable', ['verified_symbol_reachability'], `Advisory ${advisoryId} requires symbol reachability (${requiredSymbols.join(', ')}), but verifiedSymbols [${verifiedSymbols.join(', ') || 'none'}] matched none.`, { advisoryId, packageName, requiredSymbols, verifiedSymbols })
+  }
+  if (config.reachabilityEvidenceFiles !== undefined && config.reachabilityEvidenceFiles !== null) {
+    if (!Array.isArray(config.reachabilityEvidenceFiles) || config.reachabilityEvidenceFiles.length === 0) {
+      return fail('sca_invalid_reachability_evidence', ['valid_reachability_evidence_files'], 'Config reachabilityEvidenceFiles must be a non-empty array of workspace-scoped repo-relative paths when provided.')
+    }
+    for (const file of config.reachabilityEvidenceFiles) {
+      if (!isSafeRepoRelativePath(file) || !isUnderLockfileWorkspace(file, lockfile.lockfilePath)) {
+        return fail('sca_invalid_reachability_evidence', ['valid_reachability_evidence_files'], `Reachability evidence file "${String(file)}" is invalid or outside lockfile workspace "${lockfile.lockfilePath}".`)
+      }
+    }
   }
   if (!isSafeRepoRelativePath(config.configFile)) return fail('sca_invalid_config_file', ['repo_relative_config_file'], 'Config witness file path must be a clean repo-relative path without traversal.')
   if (!isUnderLockfileWorkspace(config.configFile, lockfile.lockfilePath)) {
@@ -505,11 +641,16 @@ export function evaluateScaCorroboratedCve(input: ScaCorroboratedCveInput): Mode
   return Object.freeze({
     confirmed: true,
     oracleId: 'sca_corroborated_cve',
-    reason: `Corroborated ${advisoryId} on ${packageName}@${lockfile.installedVersion.trim()} (${lockfile.lockfilePath}) with config match in ${config.configFile} (${symbol}) and host-verified ${method} ${livePath} -> ${status} vs control ${negPath} -> ${negStatus}.`,
+    severity: sev.severity,
+    reason: `Corroborated ${advisoryId} (${sev.severity}${sev.cvssScore !== null ? `, CVSS ${sev.cvssScore}` : ''}) on ${packageName}@${lockfile.installedVersion.trim()} (${lockfile.lockfilePath}) with config match in ${config.configFile} (${symbol}) and host-verified ${method} ${livePath} -> ${status} vs control ${negPath} -> ${negStatus}.`,
     rejectedBy: null,
     missingEvidence: Object.freeze([]),
     evidence: Object.freeze({
       advisoryId, packageName, installedVersion: lockfile.installedVersion.trim(), fixedVersion: hasFixed ? lockfile.fixedVersion!.trim() : null,
+      severity: sev.severity, ...(sev.cvssScore !== null ? { cvssScore: sev.cvssScore } : {}),
+      ...(targetSubpath !== null ? { requiredSubpath: targetSubpath, verifiedSubpaths: Object.freeze([...verifiedSubpaths]) } : {}),
+      ...(verifiedSymbols.length > 0 ? { verifiedSymbols: Object.freeze([...verifiedSymbols]) } : {}),
+      ...(normReachStatus !== null ? { reachabilityStatus: normReachStatus } : {}),
       lockfilePath: lockfile.lockfilePath, configFile: config.configFile, matchedSymbolOrDirective: symbol, expectedRoutePattern: expectedRoute,
       signedExchangeId: exchangeId, negativeControlExchangeId: negId, origin, method, livePath, status, negativeControlStatus: negStatus, contentType: mime,
     }),

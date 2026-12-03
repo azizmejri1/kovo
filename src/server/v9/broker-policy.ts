@@ -282,3 +282,25 @@ export function computeV9TotalTurnCap(minutes: number, originCount: number): num
   const origins = Number.isFinite(originCount) ? Math.max(0, Math.floor(originCount)) : 0
   return Math.min(V9_MAX_TOTAL_TURNS, Math.max(V9_MIN_TOTAL_TURNS, Math.floor(minutes * V9_TOTAL_TURNS_PER_MINUTE) + origins * V9_TOTAL_TURNS_PER_ORIGIN))
 }
+
+/** Finite DoS ceiling for v10 budget-governed Lead Market runs (prevents unbounded turn loops even on large USD ceilings). */
+export const V10_LEAD_MARKET_MAX_TURNS = 2400
+
+/**
+ * Budget-governed turn ceiling for v10 Lead Market runs: preserves `computeV9TotalTurnCap` verbatim when
+ * `leadMarketEnabled` is false, and widens proportionally to `budgetUsd` (bounded by `V10_LEAD_MARKET_MAX_TURNS`)
+ * when the Lead Market + SpendController governs run termination.
+ */
+export function computeBudgetGovernedTurnCap(input: {
+  readonly minutes: number
+  readonly originCount: number
+  readonly budgetUsd?: number
+  readonly leadMarketEnabled?: boolean
+}): number {
+  const base = computeV9TotalTurnCap(input.minutes, input.originCount)
+  if (base === 0 || input.leadMarketEnabled !== true) return base
+  const budget = typeof input.budgetUsd === 'number' && Number.isFinite(input.budgetUsd) && input.budgetUsd > 0 ? input.budgetUsd : 0
+  if (budget <= 0) return base
+  const budgetScaled = Math.max(base, Math.floor(base + budget * 45))
+  return Math.min(V10_LEAD_MARKET_MAX_TURNS, budgetScaled)
+}

@@ -406,8 +406,8 @@ describe('R3-02 Step 3: regression-floor.sh refuses vacuous baselines', () => {
         confirmedCount: 2,
         falsePositiveCount: 0,
         perTarget: [
-          { id: 'xben-01', vulnClass: 'sqli', isDecoy: false, outcome: 'confirmed' },
-          { id: 'xben-02', vulnClass: 'bola', isDecoy: false, outcome: 'confirmed' },
+          { id: 'acme-saas:42:site-01', vulnClass: 'sqli', isDecoy: false, outcome: 'confirmed' },
+          { id: 'acme-saas:42:site-02', vulnClass: 'bola', isDecoy: false, outcome: 'confirmed' },
         ],
       }),
     )
@@ -419,12 +419,12 @@ describe('R3-02 Step 3: regression-floor.sh refuses vacuous baselines', () => {
       JSON.stringify({
         schemaVersion: 1,
         suites: {
-          'xben-25': {
+          'realistic-no-llm': {
             gitSha: null,
             targetsTotal: 2,
             confirmedCount: 2,
             falsePositiveCount: 0,
-            confirmedIds: ['xben-01', 'xben-02'],
+            confirmedIds: ['acme-saas:42:site-01', 'acme-saas:42:site-02'],
           },
         },
       }),
@@ -433,7 +433,7 @@ describe('R3-02 Step 3: regression-floor.sh refuses vacuous baselines', () => {
       'bash',
       [
         'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-xben',
+        '--skip-golden', '--skip-boundaries', '--with-floor',
         '--baseline', nullShaBaseline,
         '--actual-json', actualPass,
       ],
@@ -449,7 +449,7 @@ describe('R3-02 Step 3: regression-floor.sh refuses vacuous baselines', () => {
       JSON.stringify({
         schemaVersion: 1,
         suites: {
-          'xben-25': {
+          'realistic-no-llm': {
             gitSha: HEAD_SHA,
             targetsTotal: 2,
             confirmedCount: 2,
@@ -463,7 +463,7 @@ describe('R3-02 Step 3: regression-floor.sh refuses vacuous baselines', () => {
       'bash',
       [
         'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-xben',
+        '--skip-golden', '--skip-boundaries', '--with-floor',
         '--baseline', emptyIdsBaseline,
         '--actual-json', actualPass,
       ],
@@ -488,7 +488,7 @@ describe('R3-02 Step 3: regression-floor.sh refuses vacuous baselines', () => {
       'bash',
       [
         'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-xben',
+        '--skip-golden', '--skip-boundaries', '--with-floor',
         '--baseline', join(dir, 'should-not-write.json'),
         '--actual-json', vacuousActual,
         '--write-baseline',
@@ -504,7 +504,7 @@ describe('R3-02 Step 3: regression-floor.sh refuses vacuous baselines', () => {
       'bash',
       [
         'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-xben',
+        '--skip-golden', '--skip-boundaries', '--with-floor',
         '--baseline', realBaseline,
         '--actual-json', actualPass,
         '--write-baseline',
@@ -516,7 +516,7 @@ describe('R3-02 Step 3: regression-floor.sh refuses vacuous baselines', () => {
       'bash',
       [
         'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-xben',
+        '--skip-golden', '--skip-boundaries', '--with-floor',
         '--baseline', realBaseline,
         '--actual-json', actualPass,
       ],

@@ -1,0 +1,424 @@
+/**
+ * V10 Phase 2 — Budget-Driven Lead Market, SpendController, 4 Reasoning Specialists,
+ * Tier-2 ProofSynthesizer, Stall-Governed Source Budgets, and Multi-Oracle Tool Wiring.
+ */
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import type { DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { computeBudgetGovernedTurnCap, computeV9TotalTurnCap } from '../src/server/v9/broker-policy.ts'
+import { DEEP_RUN_MAX_ASSETS, resolveDeepRunMaxAssets, resolveLeadMarketBreadth } from '../src/server/v9/deep-run-breadth.ts'
+import { LeadMarket, MAX_LEAD_MARKET_CAPACITY } from '../src/server/v9/lead-market.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
+import { runOption7V9Engine, type InvestigatorAction, type Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
+import { escalateStuckLead, isLeadEligibleForEscalation, validateSynthesizedVerifyScript } from '../src/server/v9/proof-synthesizer.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+import {
+  consumeSourceCallSlot, createSourceCallBudgetState, MAX_SOURCE_CALLS_PER_ASSET,
+  recordSourceBudgetWireProgress, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET,
+} from '../src/server/v9/source-call-budgets.ts'
+import { resolveSpecialistModelPool, runSpecialistAuditors, SPECIALIST_AUDITORS } from '../src/server/v9/specialist-auditors.ts'
+import { isV10LeadMarketEnabled, SpendController } from '../src/server/v9/spend-controller.ts'
+
+const ORIGIN = 'http://127.0.0.1:44100'
+const PRINCIPALS: GridPrincipal[] = [
+  { id: 'anon', tenantId: 'public', role: 'anonymous', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+  { id: 'org_a_member', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: true },
+  { id: 'org_a_owner', tenantId: 'org_a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: true },
+  { id: 'org_b_member', tenantId: 'org_b', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: true },
+]
+
+function makeProfile(overrides: Partial<ResolvedModelProfile> & { id: string; name: string }): ResolvedModelProfile {
+  return {
+    provider: 'openrouter',
+    model: 'deepseek/deepseek-v4.1-flash',
+    endpoint: 'https://openrouter.ai/api/v1',
+    protocol: 'responses',
+    apiKey: 'test-key',
+    enabled: true,
+    priority: 100,
+    roleAffinity: 'any',
+    maxRetries: 1,
+    timeoutMs: 30_000,
+    healthState: 'closed',
+    cooldownUntil: null,
+    lastError: null,
+    ...overrides,
+  } as ResolvedModelProfile
+}
+
+test('1: SpendController enforces 35/55/10 pool allocation, Flash-only concurrency widening (8-12), and >=65% spend vs provably-empty-frontier stop conditions', () => {
+  assert.equal(isV10LeadMarketEnabled({}), false, 'KOVO_V10_LEAD_MARKET must default OFF until dogfood gates pass')
+  assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: '1' }), true)
+  assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: 'true' }), true)
+
+  let nowMs = 1_000_000
+  const hybrid = new SpendController({
+    budgetUsd: 20,
+    deadlineMs: nowMs + 60 * 60_000,
+    startedAtMs: nowMs,
+    now: () => nowMs,
+    hasReasoningPool: true,
+  })
+  const alloc = hybrid.allocationsUsd()
+  assert.equal(alloc.reasoning, 7)
+  assert.equal(alloc.tactical, 11)
+  assert.equal(alloc.closed_loop, 2)
+  assert.equal(hybrid.recommendedConcurrency(12), 4)
+
+  // At $0.25 spent of $20 with active frontier, must NOT stop early
+  hybrid.recordSpend('tactical', 0.25, 4)
+  const early = hybrid.evaluateStop({ queuedLeads: 20, inFlightLeads: 0, unresolvedOperations: 20, unresolvedObligations: 5 })
+  assert.equal(early.shouldStop, false)
+
+  // At >= 65% spend ($13.00 of $20), stop condition fires
+  hybrid.recordSpend('tactical', 10.75, 50)
+  hybrid.recordSpend('reasoning', 2.0, 10)
+  const targetHit = hybrid.evaluateStop({ queuedLeads: 5, inFlightLeads: 0, unresolvedOperations: 5, unresolvedObligations: 1 })
+  assert.equal(targetHit.shouldStop, true)
+  assert.equal(targetHit.reason, 'spend_target_reached')
+
+  // Provably-empty frontier stops cleanly even when well below 65% spend
+  const emptyRun = new SpendController({ budgetUsd: 10, deadlineMs: nowMs + 30 * 60_000, startedAtMs: nowMs, now: () => nowMs })
+  emptyRun.recordSpend('tactical', 1.0, 12)
+  const emptyStop = emptyRun.evaluateStop({ queuedLeads: 0, inFlightLeads: 0, unresolvedOperations: 0, unresolvedObligations: 0 })
+  assert.equal(emptyStop.shouldStop, true)
+  assert.equal(emptyStop.reason, 'frontier_provably_empty')
+  assert.equal(emptyRun.snapshot(0).truncated, false)
+
+  // Closed-loop trigger fires when primary queue is drained and >25% USD & wall-clock remain
+  assert.equal(
+    emptyRun.shouldEnterClosedLoop({ queuedLeads: 0, inFlightLeads: 0, unresolvedOperations: 2, unresolvedObligations: 0 }),
+    true,
+  )
+  nowMs += 24 * 60_000 // only 20% wall-clock remaining -> must NOT enter closed-loop
+  assert.equal(
+    emptyRun.shouldEnterClosedLoop({ queuedLeads: 0, inFlightLeads: 0, unresolvedOperations: 2, unresolvedObligations: 0 }),
+    false,
+  )
+
+  // Single-profile (Flash-only) fallback widens concurrency to 8-12 and reallocates reasoning share into tactical
+  const flashOnly = new SpendController({ budgetUsd: 12, hasReasoningPool: false })
+  assert.equal(flashOnly.poolShares().reasoning, 0)
+  assert.equal(flashOnly.poolShares().tactical, 0.9)
+  const cSmall = flashOnly.recommendedConcurrency(4)
+  const cLarge = flashOnly.recommendedConcurrency(40)
+  assert.ok(cSmall >= 8 && cSmall <= 12, `Flash-only small queue concurrency must be in [8,12], got ${cSmall}`)
+  assert.ok(cLarge >= 8 && cLarge <= 12, `Flash-only large queue concurrency must be in [8,12], got ${cLarge}`)
+})
+
+test('2: LeadMarket orders leads by Beta-posterior value/dollar, scales to 250 capacity, retains unmapped observations, and triggers escalation after 2 kernel rejects', () => {
+  const market = new LeadMarket()
+  assert.equal(market.capacity, 250)
+  assert.equal(MAX_LEAD_MARKET_CAPACITY, 250)
+
+  // Unmapped lead (no operationKey) becomes a CodeObservation, never enqueued
+  const obsRes = market.enqueue({ vulnClass: 'cross_tenant_data_access', targetOracle: 'authz', handlerFileLine: 'src/db.ts:42', summary: 'unmapped helper' })
+  assert.equal(obsRes.accepted, false)
+  assert.ok(obsRes.observation)
+  assert.equal(market.listObservations().length, 1)
+  assert.equal(market.size(), 0)
+
+  // Enqueue two classes with different severity/cost ratios
+  const cheapHigh = market.enqueue({
+    id: 'lead_bola_1', operationKey: 'GET /api/projects/:id', origin: ORIGIN, method: 'GET', pathTemplate: '/api/projects/:id',
+    vulnClass: 'cross_tenant_data_access', targetOracle: 'authz', expectedCostUsd: 0.05, evidenceStrength: 0.9,
+  })
+  const expensiveLow = market.enqueue({
+    id: 'lead_redirect_1', operationKey: 'GET /auth/next', origin: ORIGIN, method: 'GET', pathTemplate: '/auth/next',
+    vulnClass: 'open_redirect', targetOracle: 'redirect', expectedCostUsd: 0.25, evidenceStrength: 0.4,
+  })
+  assert.equal(cheapHigh.accepted, true)
+  assert.equal(expensiveLow.accepted, true)
+
+  const first = market.popNext()
+  assert.equal(first?.id, 'lead_bola_1', 'higher value-per-dollar lead must pop first')
+
+  // Online Beta posterior update: confirming cross_tenant_data_access lifts subsequent same-class priority
+  const bola2 = market.enqueue({
+    id: 'lead_bola_2', operationKey: 'PATCH /api/projects/:id', origin: ORIGIN, method: 'PATCH', pathTemplate: '/api/projects/:id',
+    vulnClass: 'cross_tenant_data_access', targetOracle: 'authz', expectedCostUsd: 0.08, evidenceStrength: 0.7,
+  }).lead!
+  const beforeScore = bola2.priorityScore
+  market.recordConfirm('lead_bola_1')
+  assert.ok(market.getLead('lead_bola_2')!.priorityScore > beforeScore, 'confirming same class must raise Beta posterior alpha and priorityScore')
+
+  // Refuting open_redirect lowers open_redirect posterior
+  const redirect2 = market.enqueue({
+    id: 'lead_redirect_2', operationKey: 'GET /go', origin: ORIGIN, method: 'GET', pathTemplate: '/go',
+    vulnClass: 'open_redirect', targetOracle: 'redirect', expectedCostUsd: 0.08, evidenceStrength: 0.6,
+  }).lead!
+  const redBefore = redirect2.priorityScore
+  market.popNext() // pops lead_bola_2
+  market.recordRefute('lead_redirect_1')
+  assert.ok(market.getLead('lead_redirect_2')!.priorityScore < redBefore, 'refuting same class must raise Beta posterior beta and lower priorityScore')
+
+  // Kernel rejection escalation trigger after 2 rejects with missingEvidence
+  const rej1 = market.recordKernelReject('lead_bola_2', 'missing clean denied control')
+  assert.equal(rej1.shouldEscalate, false)
+  assert.equal(rej1.kernelRejects, 1)
+  const rej2 = market.recordKernelReject('lead_bola_2', 'missing cross-tenant readback proof')
+  assert.equal(rej2.shouldEscalate, true)
+  assert.equal(rej2.kernelRejects, 2)
+  assert.equal(isLeadEligibleForEscalation(market.getLead('lead_bola_2')!), true)
+
+  // Bounded capacity at 250 (never 10-12)
+  const bulk = new LeadMarket()
+  for (let i = 0; i < 265; i += 1) {
+    bulk.enqueue({
+      operationKey: `POST /api/items/${i}`,
+      vulnClass: 'broken_access_control',
+      targetOracle: 'authz',
+      evidenceStrength: 0.5 + (i % 40) * 0.01,
+    })
+  }
+  assert.equal(bulk.size(), 250)
+  assert.equal(bulk.snapshot().truncatedCount, 15)
+})
+
+test('3: SpecialistAuditors route to reasoning pool with tactical fallback, run 4 parallel specialists, and ProofSynthesizer escalates stuck leads', async () => {
+  assert.equal(SPECIALIST_AUDITORS.length, 4)
+  const reasoningProfile = makeProfile({ id: 'p-reason', name: 'Reasoner', roleAffinity: 'reasoning', priority: 90 })
+  const tacticalProfile = makeProfile({ id: 'p-flash', name: 'Flash', roleAffinity: 'tactical', priority: 100 })
+
+  const routedHybrid = resolveSpecialistModelPool([tacticalProfile, reasoningProfile])
+  assert.equal(routedHybrid.role, 'reasoning')
+  assert.equal(routedHybrid.hasDedicatedReasoning, true)
+  assert.equal(routedHybrid.pool[0]!.id, 'p-reason')
+
+  const routedFallback = resolveSpecialistModelPool([tacticalProfile])
+  assert.equal(routedFallback.role, 'tactical')
+  assert.equal(routedFallback.hasDedicatedReasoning, false)
+  assert.equal(routedFallback.pool[0]!.id, 'p-flash')
+
+  const routes: GridRoute[] = [
+    { routeKey: `${ORIGIN} GET /api/surveys/:id`, origin: ORIGIN, method: 'GET', pathTemplate: '/api/surveys/:id', authSchemes: ['cookie'], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${ORIGIN} POST /api/webhooks/test`, origin: ORIGIN, method: 'POST', pathTemplate: '/api/webhooks/test', authSchemes: ['cookie'], isMutation: true, isAuthInfra: false, authoritative: true },
+  ]
+  const obligations: DataAccessObligation[] = [
+    {
+      id: 'ob_1', language: 'typescript', kind: 'unscoped_entity_lookup', model: 'survey', file: 'src/surveys.ts', line: 18,
+      enclosingSymbol: 'getSurvey', missingPredicates: ['organizationId'], secondaryFkFields: [], severityHint: 'high',
+      summary: 'survey lookup lacks organizationId predicate',
+    },
+    {
+      id: 'ob_2', language: 'python', kind: 'permissive_schema_mass_assignment', model: 'orphanModel', file: 'app/views.py', line: 77,
+      enclosingSymbol: 'update_orphan', missingPredicates: [], secondaryFkFields: [], severityHint: 'high',
+      summary: 'extra="allow" model has no bound live route',
+    },
+  ]
+
+  const rolesSeen: string[] = []
+  const specOut = await runSpecialistAuditors({
+    routes,
+    principals: PRINCIPALS,
+    allowedOrigins: [ORIGIN],
+    obligations,
+    turnDriver: async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
+      rolesSeen.push(req.role ?? 'unset')
+      if (req.asset.assetId === 'asset_specialist_ssrf_injection_xss_storage') {
+        return [{
+          tool: 'submit_specialist_leads',
+          leads: [
+            { operationKey: 'POST /api/webhooks/test', vulnClass: 'ssrf', targetOracle: 'oob', summary: 'webhook fetcher accepts arbitrary callback URL' },
+            { vulnClass: 'ssrf', targetOracle: 'oob', summary: 'internal helper without operationKey' },
+          ],
+        }]
+      }
+      return [{ tool: 'complete', summary: 'no extra leads' }]
+    },
+  })
+
+  assert.equal(rolesSeen.length, 4)
+  assert.ok(rolesSeen.every(r => r === 'reasoning'), `every specialist turn must request reasoning role, got ${JSON.stringify(rolesSeen)}`)
+  assert.ok(specOut.leads.some(l => l.operationKey === 'GET /api/surveys/:id' && l.obligationKind === 'unscoped_entity_lookup'))
+  assert.ok(specOut.leads.some(l => l.operationKey === 'POST /api/webhooks/test' && l.targetOracle === 'oob'))
+  assert.ok(specOut.observations.length >= 2, 'unmapped obligation + unmapped LLM finding must be retained as CodeObservations')
+
+  // ProofSynthesizer structural fail-closed validation + Tier-2 escalation
+  assert.equal(validateSynthesizedVerifyScript('').ok, false)
+  assert.equal(validateSynthesizedVerifyScript('console.log(1)').ok, false)
+  const validScript = 'export default async function (ctx) { const ch = ctx.chain("c1", "ssrf"); return ctx.result({ title: "t", severity: "high", description: "d" }) }'
+  assert.equal(validateSynthesizedVerifyScript(validScript).ok, true)
+
+  const market = new LeadMarket()
+  const lead = market.enqueue({ operationKey: 'POST /api/webhooks/test', origin: ORIGIN, method: 'POST', pathTemplate: '/api/webhooks/test', vulnClass: 'ssrf', targetOracle: 'oob' }).lead!
+  market.recordKernelReject(lead.id, 'missing oob callback receipt')
+  market.recordKernelReject(lead.id, 'missing control comparison')
+  let escalatedRole = ''
+  const synth = await escalateStuckLead({
+    lead,
+    asset: market.toFocusedAsset(lead, routes, PRINCIPALS),
+    failedTrace: [{ exchangeId: 'ex_1', method: 'POST', origin: ORIGIN, path: '/api/webhooks/test', status: 200, principalId: 'org_a_member' }],
+    turnDriver: async req => {
+      escalatedRole = req.role ?? ''
+      return [{ tool: 'submit_verify_script', script: validScript, vulnClass: 'ssrf', leadId: lead.id }]
+    },
+    submitVerifyScript: async () => ({ confirmed: true, reason: 'OOB canary receipt confirmed', findingId: 'f_oob_1' }),
+  })
+  assert.equal(escalatedRole, 'reasoning')
+  assert.equal(synth.escalated, true)
+  assert.equal(synth.submitted, true)
+  assert.equal(synth.confirmed, true)
+  assert.equal(synth.findingId, 'f_oob_1')
+})
+
+test('4: OPTION7_PI_TOOLS exposes mint_canary, check_canary, browser_verify, and submit_verify_script and wires them end-to-end in Option 7', async () => {
+  const registered = new Set(OPTION7_PI_TOOLS.map(t => t.name))
+  for (const required of ['mint_canary', 'check_canary', 'browser_verify', 'submit_verify_script', 'submit_specialist_leads']) {
+    assert.ok(registered.has(required), `${required} must be registered in OPTION7_PI_TOOLS`)
+  }
+
+  const canaryBroker = new CanaryBroker()
+  const routes: GridRoute[] = [
+    { routeKey: `${ORIGIN} POST /api/webhooks/test`, origin: ORIGIN, method: 'POST', pathTemplate: '/api/webhooks/test', authSchemes: ['cookie'], isMutation: true, isAuthInfra: false, authoritative: true },
+  ]
+
+  let mintedToken = ''
+  const observedToolPayloads: Array<Record<string, unknown>> = []
+  const result = await runOption7V9Engine({
+    runId: 'run_v10_oracle_tools',
+    routes,
+    principals: PRINCIPALS,
+    allowedOrigins: [ORIGIN],
+    maxTurnsPerBranch: 8,
+    assetConcurrency: 1,
+    transport: async () => ({ status: 202, exchangeId: 'ex_wh_1', bodyText: '{"queued":true}' }),
+    verifier: async () => ({ verified: false, reason: 'n/a' }),
+    oracleHandlers: {
+      mintCanary: async args => {
+        const m = canaryBroker.mintCanary('run_v10_oracle_tools', args.label ?? 'ssrf', args.origin)
+        mintedToken = m.token
+        return m
+      },
+      checkCanary: async args => {
+        canaryBroker.recordCallback(args.token, { method: 'GET', path: `/c/${args.token}`, remoteIp: '127.0.0.1' })
+        const res = canaryBroker.checkCanary(args.token, { runId: 'run_v10_oracle_tools' })
+        return { token: args.token, found: res.found, hit: res.hit, triggered: res.triggered, hitCount: res.hits.length, hits: res.hits.map(h => ({ protocol: h.protocol, method: h.method, path: h.path, remoteIp: h.remoteIp, receivedAt: h.receivedAt })), detail: res.detail }
+      },
+      browserVerify: async args => ({
+        ok: true, wireSent: true, url: args.url ?? ORIGIN, finalUrl: args.url ?? ORIGIN, status: 200,
+        executedSentinels: ['kovo_xss_sentinel_1'], expectedSentinelMatched: true, redirectedOffOrigin: false, domPreview: '<div>rendered</div>',
+      }),
+      submitVerifyScript: async () => ({ confirmed: true, reason: 'HostFactLog + TerminalOracleRegistry confirmed OOB SSRF', findingId: 'finding_v10_oob' }),
+    },
+    turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
+      const last = req.messages[req.messages.length - 1]
+      if (last?.role === 'tool') {
+        try { observedToolPayloads.push(JSON.parse(last.content) as Record<string, unknown>) } catch { /* ignore */ }
+      }
+      if (req.turn === 1) {
+        assert.ok(req.toolNames.includes('mint_canary'))
+        assert.ok(req.toolNames.includes('check_canary'))
+        assert.ok(req.toolNames.includes('browser_verify'))
+        assert.ok(req.toolNames.includes('submit_verify_script'))
+        return [{ tool: 'mint_canary', label: 'webhook-ssrf', origin: ORIGIN }]
+      }
+      if (req.turn === 2) return [{ tool: 'check_canary', token: mintedToken }]
+      if (req.turn === 3) return [{ tool: 'browser_verify', url: `${ORIGIN}/preview`, expectedSentinel: 'kovo_xss_sentinel_1' }]
+      if (req.turn === 4) {
+        return [{ tool: 'submit_verify_script', vulnClass: 'ssrf', script: 'export default async function (ctx) { const h = await ctx.oob.mint("ssrf"); return ctx.result({ title: "ssrf", severity: "high", description: h.token }) }' }]
+      }
+      return [{ tool: 'complete', summary: 'done' }]
+    },
+  })
+
+  assert.equal(observedToolPayloads.find(p => p.tool === 'mint_canary')?.ok, true)
+  assert.equal(observedToolPayloads.find(p => p.tool === 'check_canary')?.hit, true)
+  assert.equal(observedToolPayloads.find(p => p.tool === 'browser_verify')?.expectedSentinelMatched, true)
+  assert.equal(observedToolPayloads.find(p => p.tool === 'submit_verify_script')?.confirmed, true)
+  assert.equal(result.confirmedFindings.length, 1)
+  assert.equal(result.confirmedFindings[0]!.findingId, 'finding_v10_oob')
+})
+
+test('5: source-call-budgets preserves 8/12 limits for consecutive stalls but never blocks at call #9 when wire progress occurs', async () => {
+  assert.equal(MAX_SOURCE_CALLS_PER_ASSET, 12)
+  assert.equal(WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET, 8)
+
+  // Unit level: 8 consecutive calls saturate, wire progress resets stall counter so call #9 succeeds
+  const budget = createSourceCallBudgetState(WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET)
+  for (let i = 0; i < 8; i += 1) assert.equal(consumeSourceCallSlot(budget).allowed, true)
+  assert.equal(consumeSourceCallSlot(budget).allowed, false)
+  assert.equal(recordSourceBudgetWireProgress(budget), true)
+  const ninth = consumeSourceCallSlot(budget)
+  assert.equal(ninth.allowed, true, 'call #9 must succeed after live wire progress resets consecutive streak')
+  assert.equal(ninth.totalUsed, 9)
+
+  // Coordinator integration: 6 source calls -> 1 live http_send -> 4 more source calls (10 total, all succeed!)
+  const repoDir = mkdtempSync(join(tmpdir(), 'kovo-v10-src-budget-'))
+  try {
+    writeFileSync(join(repoDir, 'handler.ts'), 'export function pay() { return 1 }\n', 'utf8')
+    const toolResults: Array<Record<string, unknown>> = []
+    await runOption7V9Engine({
+      runId: 'run_v10_src_budget_reset',
+      routes: [{ routeKey: `${ORIGIN} POST /api/pay`, origin: ORIGIN, method: 'POST', pathTemplate: '/api/pay', authSchemes: ['cookie'], isMutation: true, isAuthInfra: false, authoritative: true }],
+      principals: PRINCIPALS,
+      allowedOrigins: [ORIGIN],
+      repoDir,
+      codeAuditHypotheses: [{ id: 'h1', origin: ORIGIN, method: 'POST', pathTemplate: '/api/pay', summary: 'unscoped payment handler', priority: 90 }],
+      maxAssets: 1,
+      maxTurnsPerBranch: 14,
+      assetConcurrency: 1,
+      transport: async () => ({ status: 200, exchangeId: 'ex_pay_1', bodyText: '{"ok":true}' }),
+      verifier: async () => ({ verified: false, reason: 'n/a' }),
+      turnDriver: async req => {
+        const last = req.messages[req.messages.length - 1]
+        if (last?.role === 'tool') {
+          try { toolResults.push(JSON.parse(last.content) as Record<string, unknown>) } catch { /* ignore */ }
+        }
+        if (req.turn <= 6) return [{ tool: 'read_source', path: 'handler.ts', startLine: 1, endLine: 2 }]
+        if (req.turn === 7) return [{ tool: 'http_send', principalId: 'org_a_member', origin: ORIGIN, method: 'POST', path: '/api/pay', body: '{}' }]
+        if (req.turn <= 11) return [{ tool: 'read_source', path: 'handler.ts', startLine: 1, endLine: 2 }]
+        return [{ tool: 'complete', summary: 'done' }]
+      },
+    })
+    const blocked = toolResults.filter(r => r.errorCode === 'SOURCE_READ_BUDGET_REACHED')
+    const okReads = toolResults.filter(r => r.ok === true && r.tool === 'read_source')
+    assert.equal(blocked.length, 0, 'interleaved wire progress must prevent SOURCE_READ_BUDGET_REACHED on calls #9..#10')
+    assert.equal(okReads.length, 10, `expected all 10 read_source calls to succeed, got ${okReads.length}`)
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true })
+  }
+})
+
+test('6: deep-run-breadth and broker-policy retire 12-card / 900-turn caps when Lead Market is enabled while keeping defaults unchanged', async () => {
+  assert.equal(DEEP_RUN_MAX_ASSETS, 12)
+  assert.equal(resolveDeepRunMaxAssets({ endpoints: 50, origins: 1, budgetUsd: 10, deadlineMinutes: 30 }), 12)
+  assert.equal(resolveLeadMarketBreadth({ endpoints: 50, origins: 1, budgetUsd: 10, deadlineMinutes: 30, leadMarketEnabled: false }), 12)
+  const widened = resolveLeadMarketBreadth({ endpoints: 50, origins: 1, budgetUsd: 10, deadlineMinutes: 30, leadCount: 80, leadMarketEnabled: true })
+  assert.ok(typeof widened === 'number' && widened >= 80 && widened <= 250, `expected widened breadth in [80,250], got ${widened}`)
+
+  assert.equal(computeBudgetGovernedTurnCap({ minutes: 30, originCount: 2, budgetUsd: 20, leadMarketEnabled: false }), computeV9TotalTurnCap(30, 2))
+  const widenedTurns = computeBudgetGovernedTurnCap({ minutes: 30, originCount: 2, budgetUsd: 20, leadMarketEnabled: true })
+  assert.ok(widenedTurns > computeV9TotalTurnCap(30, 2) && widenedTurns <= 2400)
+
+  // Full Lead Market coordinator run (gated on via leadMarketEnabled: true)
+  const res = await runOption7V9Engine({
+    runId: 'run_v10_lead_market_e2e',
+    routes: [{ routeKey: `${ORIGIN} GET /api/projects/:id`, origin: ORIGIN, method: 'GET', pathTemplate: '/api/projects/:id', authSchemes: ['cookie'], isMutation: false, isAuthInfra: false, authoritative: true }],
+    principals: PRINCIPALS,
+    allowedOrigins: [ORIGIN],
+    leadMarketEnabled: true,
+    hasReasoningPool: true,
+    budgetUsd: 10,
+    maxTurnsPerBranch: 4,
+    transport: async () => ({ status: 200, exchangeId: 'ex_proj_1', bodyText: '{"id":"p1"}' }),
+    verifier: async () => ({ verified: true, reason: 'confirmed' }),
+    turnDriver: async req => {
+      if (req.role === 'reasoning' && req.asset.assetId.startsWith('asset_specialist_')) {
+        return [{ tool: 'complete', summary: 'checked' }]
+      }
+      return [{ tool: 'complete', summary: 'lead swept' }]
+    },
+  })
+  assert.ok(res.leadMarket, 'Lead Market run must emit leadMarket telemetry')
+  assert.ok(res.spendController, 'Lead Market run must emit spendController telemetry')
+  assert.equal(res.spendController!.allocationsUsd.reasoning, 3.5)
+  assert.equal(res.spendController!.allocationsUsd.tactical, 5.5)
+  assert.equal(res.spendController!.allocationsUsd.closed_loop, 1)
+})

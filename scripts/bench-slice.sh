@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Targeted one-app, one-class realistic slice. Prints a compact funnel + per-target
-# statuses for the selected class. Uses the existing procedural driver; no ad-hoc scripts.
+# statuses for the selected class. Runs the real product deterministic floor
+# (`scripts/benchmark-realistic.ts --no-llm`, i.e. `Execution` Zero-LLM); the frozen
+# procedural driver was deleted in Benchmarks v2 Phase 1a. No ad-hoc scripts.
 #
 # Usage:
 #   KOVO_ALLOW_LOCAL_LAB=1 scripts/bench-slice.sh --app shopflow [--class jwt]
@@ -19,18 +21,20 @@ while [[ $# -gt 0 ]]; do
     --split) SPLIT="${2:?}"; shift 2;;
     --mode) MODE="${2:?}"; shift 2;;
     --out-dir) OUT="${2:?}"; shift 2;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
 [[ -n "$APP" ]] || { echo "--app is required" >&2; exit 2; }
 [[ "$SPLIT" == "heldout" && "${KOVO_RB_HELDOUT_SALT:-}" == "" ]] && { echo "heldout requires KOVO_RB_HELDOUT_SALT" >&2; exit 2; }
 mkdir -p "$OUT"
-JSON="$OUT/score.json"
+# Product scorecard path: <out-dir>/<app>-seed<seed>-<mode>.json
+JSON="$OUT/${APP}-seed${SEED}-${MODE}.json"
 LOG="$OUT/run.log"
 
-SLICE_ARGS=(--app "$APP" --seed "$SEED" --split "$SPLIT" --mode "$MODE" --out-json "$JSON" --out-findings "$OUT/findings.json")
-if ! KOVO_ALLOW_LOCAL_LAB=1 node "$ROOT/benchmarks/realistic-bench/benchmark-realistic.ts" "${SLICE_ARGS[@]}" >"$LOG" 2>&1; then
+SLICE_ARGS=(--app "$APP" --seed "$SEED" --mode "$MODE" --no-llm --no-ledger --concurrency 1 --out-dir "$OUT")
+[[ "$SPLIT" == "heldout" ]] && SLICE_ARGS+=(--held-out)
+if ! KOVO_ALLOW_LOCAL_LAB=1 node "$ROOT/scripts/benchmark-realistic.ts" "${SLICE_ARGS[@]}" >"$LOG" 2>&1; then
   echo "slice failed; tail:" >&2; tail -12 "$LOG" >&2; exit 1
 fi
 

@@ -1,8 +1,8 @@
 /**
- * v7 kovo-verify-default — verifies `kovo_verify` is exposed on every specialist bundle
- * when registered (Docker backend) and clearly prioritized ahead of legacy `verify_replay_spec`
- * and `propose_chain_finding` across tool ordering, descriptions, system instructions, and repair
- * feedback.
+ * v7 kovo-verify-default — verifies the live `kovo_verify` proof path: ProofReceipt claims,
+ * inline TS script execution through `verifyScript` (fail-closed diagnostics), VerifyRpcServer
+ * staging modes, and floor-confirmed route handoff into the World Graph snapshot and
+ * assignment brief.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -12,20 +12,6 @@ import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import {
-  KOVO_VERIFY_TOOL_DESCRIPTION,
-  KOVO_VERIFY_USAGE_HINT,
-  SPECIALIST_COMMON_TOOLS,
-  SPECIALIST_PROFILES,
-  buildWorkerTools,
-  filterHandlersForSpecialist,
-  proofToolHandlerNames,
-  summarizeKovoVerifyOutcome,
-  verifierRepairFeedback,
-  withVerifierRepairFeedback,
-  workerSessionInstructions,
-} from '../src/server/runtime/agent/agent-session.ts'
-import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-session.ts'
 import { buildAssignmentBrief } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
@@ -46,210 +32,13 @@ import {
   prepareVerifyScript,
   verifyScript,
 } from '../src/server/verify/rpc/verify-rpc.ts'
+import { KOVO_VERIFY_USAGE_HINT } from '../src/server/verify/script/verify-runner.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 const SDK_DIR = join(dirname(fileURLToPath(import.meta.url)), '../worker/kovo_verify')
 
-function fullHandlers(withKovoVerify: boolean): WorkerToolHandlers {
-  const noop = async () => ({ ok: true })
-  return {
-    ...(withKovoVerify ? { kovo_verify: noop } : {}),
-    verify_replay_spec: noop,
-    propose_chain_finding: noop,
-    update_proposed_finding: noop,
-    prove_authz_read_diff: noop,
-    prove_state_mutation_diff: noop,
-    prove_business_invariant: noop,
-    prove_canary_or_redirect: noop,
-    request_http: noop,
-    complete_intent: noop,
-  }
-}
-
-test('kovo_verify is exposed on every specialist profile and prioritized before verify_replay_spec', () => {
-  const gvIdx = SPECIALIST_COMMON_TOOLS.indexOf('kovo_verify')
-  const vrsIdx = SPECIALIST_COMMON_TOOLS.indexOf('verify_replay_spec')
-  assert.ok(gvIdx >= 0 && vrsIdx >= 0 && gvIdx < vrsIdx, 'kovo_verify must precede verify_replay_spec in SPECIALIST_COMMON_TOOLS')
-
-  const handlers = fullHandlers(true)
-  for (const [id, profile] of Object.entries(SPECIALIST_PROFILES)) {
-    const scoped = filterHandlersForSpecialist(handlers, profile)
-    assert.equal(typeof scoped.kovo_verify, 'function', `${id} must expose kovo_verify`)
-    for (const compiler of proofToolHandlerNames) {
-      assert.equal(scoped[compiler], undefined, `${id} must hide JSON compiler ${compiler} when kovo_verify is active`)
-    }
-    const tools = buildWorkerTools(scoped, v => v, AbortSignal.timeout(5_000), 64 * 1024, () => {})
-    const names = tools.map(t => t.name)
-    const gIdx = names.indexOf('kovo_verify')
-    const pIdx = names.indexOf('propose_chain_finding')
-    const vIdx = names.indexOf('verify_replay_spec')
-    assert.ok(gIdx >= 0, `${id} registers kovo_verify`)
-    assert.ok(gIdx < pIdx, `${id} registers kovo_verify before propose_chain_finding`)
-    assert.equal(vIdx, -1, `${id} hides legacy verify_replay_spec by default when kovo_verify is active`)
-
-    // Explicit opt-in exposes verify_replay_spec after kovo_verify for legacy/static tests.
-    const optedIn = buildWorkerTools(scoped, v => v, AbortSignal.timeout(5_000), 64 * 1024, () => {}, { allowLegacyReplaySpec: true })
-    const optNames = optedIn.map(t => t.name)
-    assert.ok(optNames.indexOf('kovo_verify') < optNames.indexOf('verify_replay_spec'), `${id} registers kovo_verify before opted-in verify_replay_spec`)
-  }
-})
-
-test('tool descriptions mark verify_replay_spec and propose_chain_finding as legacy fallback only when kovo_verify is active', () => {
-  const withTools = buildWorkerTools(fullHandlers(true), v => v, AbortSignal.timeout(5_000), 64 * 1024, () => {})
-  assert.equal(withTools.find(t => t.name === 'verify_replay_spec'), undefined, 'verify_replay_spec is omitted by default while kovo_verify is active')
-  const withPropose = withTools.find(t => t.name === 'propose_chain_finding')!
-  assert.match(withPropose.description, /LEGACY FALLBACK.*kovo_verify/i)
-  assert.match(withPropose.description, /proof_kind="agent_script"/)
-
-  const withOptInTools = buildWorkerTools(fullHandlers(true), v => v, AbortSignal.timeout(5_000), 64 * 1024, () => {}, { allowLegacyReplaySpec: true })
-  const withVrs = withOptInTools.find(t => t.name === 'verify_replay_spec')!
-  assert.match(withVrs.description, /LEGACY FALLBACK.*kovo_verify/i)
-
-  const withoutTools = buildWorkerTools(fullHandlers(false), v => v, AbortSignal.timeout(5_000), 64 * 1024, () => {})
-  const withoutVrs = withoutTools.find(t => t.name === 'verify_replay_spec')!
-  const withoutPropose = withoutTools.find(t => t.name === 'propose_chain_finding')!
-  assert.doesNotMatch(withoutVrs.description, /LEGACY FALLBACK/)
-  assert.doesNotMatch(withoutPropose.description, /LEGACY FALLBACK/)
-})
-
-test('workerSessionInstructions and repair feedback steer active sessions to kovo_verify', () => {
-  const active = workerSessionInstructions('worker-investigation', { hasKovoVerify: true })
-  assert.match(active, /PRIMARY PROOF CONTRACT: `kovo_verify` is active/)
-  assert.match(active, /proof_kind="agent_script"/)
-  assert.match(active, /Do NOT call legacy `verify_replay_spec` or `propose_chain_finding` with `http_chain`/)
-
-  const fallback = workerSessionInstructions('worker-investigation', { hasKovoVerify: false })
-  assert.doesNotMatch(fallback, /PRIMARY PROOF CONTRACT/)
-  assert.match(fallback, /kovo_verify/)
-
-  const wrapped = withVerifierRepairFeedback({ verdict: 'dismissed', controlPassed: false, spaCatchallMatched: true }, true)
-  const repair = verifierRepairFeedback(wrapped, true)
-  assert.ok(repair)
-  assert.match(repair.suggestedFix ?? '', /kovo_verify/)
-  assert.match(KOVO_VERIFY_TOOL_DESCRIPTION, /BOTH proves AND persists the confirmed finding/i)
-})
-
 const ORIGIN = 'https://app.example.invalid'
-
-function httpChainSpec() {
-  return {
-    version: 1,
-    kind: 'http_chain',
-    origin: ORIGIN,
-    title: 'Cross-tenant invoice read',
-    category: 'broken-access-control',
-    cwe: 'CWE-639',
-    severity: 'high',
-    severityRationale: 'Cross-tenant read of another customer record.',
-    impact: 'Unauthorized invoice read.',
-    remediation: 'Enforce tenant ownership check.',
-    recheckInstructions: 'Replay cross-tenant GET.',
-    assertionsJq: '{ controlPassed: true, confirmed: true, observed: "200", expected: "403" }',
-    steps: [
-      { id: 'c', role: 'control', description: 'denied control', request: { origin: ORIGIN, method: 'GET', pathAndQuery: '/api/v1/invoices/0' } },
-      { id: 'p', role: 'probe', description: 'cross-tenant probe', request: { origin: ORIGIN, method: 'GET', pathAndQuery: '/api/v1/invoices/101', persona: 'user_b' } },
-    ],
-  }
-}
-
-function staticAstSpec() {
-  return {
-    version: 1,
-    kind: 'static_ast_proof',
-    origin: ORIGIN,
-    title: 'Static sink trace',
-    category: 'injection-input',
-    cwe: 'CWE-1336',
-    severity: 'high',
-    severityRationale: 'Source-to-sink trace in mounted repo.',
-    impact: 'Template evaluation sink.',
-    remediation: 'Avoid dynamic template compile.',
-    recheckInstructions: 'Re-run AST rule.',
-    repo: 'app',
-    file: 'src/render.ts',
-    startLine: 10,
-    endLine: 15,
-    engine: 'opengrep',
-    ruleOrPattern: 'template.compile',
-    sourceToSinkTrace: 'req.body.tpl -> compile()',
-    runtimeProofGap: 'Tier 0 source-only audit.',
-    assertionsJq: '{ controlPassed: true, confirmed: true, observed: "match", expected: "no match" }',
-  }
-}
-
-test('when kovo_verify is active, propose_chain_finding, update_proposed_finding and verify_replay_spec reject runtime specs and allow static_ast_proof', async () => {
-  let proposeCalls = 0
-  let updateCalls = 0
-  let verifyCalls = 0
-  const activeTools = buildWorkerTools({
-    kovo_verify: async () => ({ confirmed: true, attempts: [] }),
-    propose_chain_finding: async () => { proposeCalls += 1; return { ok: true } },
-    update_proposed_finding: async () => { updateCalls += 1; return { ok: true } },
-    verify_replay_spec: async () => { verifyCalls += 1; return { ok: true } },
-  }, v => v, AbortSignal.timeout(5_000), 64 * 1024, () => {})
-
-  assert.equal(activeTools.find(t => t.name === 'verify_replay_spec'), undefined, 'verify_replay_spec is hidden by default when kovo_verify is active')
-  const proposeTool = activeTools.find(t => t.name === 'propose_chain_finding')!
-  const updateTool = activeTools.find(t => t.name === 'update_proposed_finding')!
-
-  const optedInTools = buildWorkerTools({
-    kovo_verify: async () => ({ confirmed: true, attempts: [] }),
-    verify_replay_spec: async () => { verifyCalls += 1; return { ok: true } },
-  }, v => v, AbortSignal.timeout(5_000), 64 * 1024, () => {}, { allowLegacyReplaySpec: true })
-  const verifyTool = optedInTools.find(t => t.name === 'verify_replay_spec')!
-
-  const rejectedPropose = await proposeTool.execute({
-    replaySpec: httpChainSpec(),
-    counterevidence: 'Could be intentionally public invoice.',
-    confidenceRationale: 'Owner-scoped fields returned across tenants.',
-  } as never, {} as never, { abortSignal: AbortSignal.timeout(5_000) } as never) as { isError?: boolean; output: Array<{ text?: string }> }
-  assert.equal(rejectedPropose.isError, true)
-  assert.match(rejectedPropose.output[0]?.text ?? '', /kovo_verify\(script=/)
-  assert.equal(proposeCalls, 0, 'legacy handler must never execute for runtime specs while kovo_verify is active')
-
-  const rejectedUpdate = await updateTool.execute({
-    findingId: 'finding-1',
-    replaySpec: httpChainSpec(),
-  } as never, {} as never, { abortSignal: AbortSignal.timeout(5_000) } as never) as { isError?: boolean; output: Array<{ text?: string }> }
-  assert.equal(rejectedUpdate.isError, true)
-  assert.match(rejectedUpdate.output[0]?.text ?? '', /kovo_verify\(script=/)
-  assert.equal(updateCalls, 0, 'update_proposed_finding must also reject runtime specs while kovo_verify is active')
-
-  const allowedStaticUpdate = await updateTool.execute({
-    findingId: 'finding-1',
-    replaySpec: staticAstSpec(),
-  } as never, {} as never, { abortSignal: AbortSignal.timeout(5_000) } as never) as { isError?: boolean }
-  assert.notEqual(allowedStaticUpdate.isError, true)
-  assert.equal(updateCalls, 1)
-
-  const rejectedVerify = await verifyTool.execute({
-    spec: httpChainSpec(),
-  } as never, {} as never, { abortSignal: AbortSignal.timeout(5_000) } as never) as { isError?: boolean; output: Array<{ text?: string }> }
-  assert.equal(rejectedVerify.isError, true)
-  assert.match(rejectedVerify.output[0]?.text ?? '', /kovo_verify\(script=/)
-  assert.equal(verifyCalls, 0)
-
-  // static_ast_proof remains allowed even while kovo_verify is active
-  const allowedStatic = await proposeTool.execute({
-    replaySpec: staticAstSpec(),
-    counterevidence: 'Route might be unreachable behind middleware.',
-    confidenceRationale: 'Direct handler invokes template compiler.',
-  } as never, {} as never, { abortSignal: AbortSignal.timeout(5_000) } as never) as { isError?: boolean }
-  assert.notEqual(allowedStatic.isError, true)
-  assert.equal(proposeCalls, 1)
-
-  // When kovo_verify is absent (local-jq / replay-only), runtime http_chain remains allowed
-  let fallbackCalls = 0
-  const fallbackTools = buildWorkerTools({
-    verify_replay_spec: async () => { fallbackCalls += 1; return { ok: true } },
-  }, v => v, AbortSignal.timeout(5_000), 64 * 1024, () => {})
-  const fallbackVerify = await fallbackTools.find(t => t.name === 'verify_replay_spec')!.execute({
-    spec: httpChainSpec(),
-  } as never, {} as never, { abortSignal: AbortSignal.timeout(5_000) } as never) as { isError?: boolean }
-  assert.notEqual(fallbackVerify.isError, true)
-  assert.equal(fallbackCalls, 1)
-})
 
 test('kovo_verify ProofReceipt cleanly supports BOLA (CWE-639) boundary claims and SSTI (CWE-1336) evaluated expressions with anti-reflection', () => {
   // 1. BOLA via ctx.prove_access_boundary (`kind: 'boundary'`)
@@ -419,10 +208,6 @@ test('inline TS kovo_verify scripts execute and confirm for bare ctx body, expor
     },
   })
 
-  // Tool description includes a concise working inline TS example matching the wrapper contract.
-  assert.match(KOVO_VERIFY_TOOL_DESCRIPTION, /ctx\.prove_access_boundary/)
-  assert.match(KOVO_VERIFY_TOOL_DESCRIPTION, /return ctx\.result\(/)
-
   // 1. Bare inline TS body (no imports, no export default, no runVerification)
   const bareVerdict = await verifyScript({
     candidate: {
@@ -551,18 +336,6 @@ throw new Error('custom_probe_boom ${leakedToken} ${noisyTail}')
   assert.match(runtimeFailVerdict.stderrPreview, /\[redacted\]/)
   assert.equal(runtimeFailVerdict.usageHint, KOVO_VERIFY_USAGE_HINT)
 
-  // Summarization preserves exitCode, stderrPreview, and usageHint idempotently across double-summary
-  const summary1 = summarizeKovoVerifyOutcome(runtimeFailVerdict)
-  const summary2 = summarizeKovoVerifyOutcome(summary1)
-  for (const summary of [summary1, summary2]) {
-    assert.equal(summary.confirmed, false)
-    assert.equal(summary.exitCode, 1)
-    assert.ok(summary.stderrPreview && summary.stderrPreview.includes('custom_probe_boom'))
-    assert.equal(summary.stderrPreview.includes('super_secret_inline_token_987654321'), false)
-    assert.ok(summary.stderrPreview.length <= 400)
-    assert.equal(summary.usageHint, KOVO_VERIFY_USAGE_HINT)
-  }
-
   // 2. Zero-claim script (makes an HTTP call but records no claims) still fails closed
   const zeroClaimsVerdict = await verifyScript({
     candidate: {
@@ -579,7 +352,7 @@ console.log('confirmed: true')
   assert.equal(zeroClaimsVerdict.reason, 'claims_missing')
   assert.ok(zeroClaimsVerdict.usageHint, 'zero-claim failure must surface usageHint')
 
-  // 3. Syntax error surfaces non-zero exitCode + stderrPreview through kovo_verify tool output
+  // 3. Syntax error surfaces non-zero exitCode + bounded stderrPreview
   const syntaxFailVerdict = await verifyScript({
     candidate: {
       name: 'syntax-fail.ts',
@@ -592,26 +365,6 @@ console.log('confirmed: true')
   assert.equal(syntaxFailVerdict.reason, 'claims_missing')
   assert.notEqual(syntaxFailVerdict.exitCode, 0)
   assert.ok(syntaxFailVerdict.stderrPreview && syntaxFailVerdict.stderrPreview.length > 0 && syntaxFailVerdict.stderrPreview.length <= 400)
-
-  const tools = buildWorkerTools({
-    kovo_verify: async () => syntaxFailVerdict,
-  }, v => v, AbortSignal.timeout(5_000), 64 * 1024, () => {})
-  const gvTool = tools.find(tool => tool.name === 'kovo_verify')!
-  const toolOut = await gvTool.execute(
-    { script: 'await ctx.prove_access_boundary({ unclosed: ' } as never,
-    {} as never,
-    { abortSignal: AbortSignal.timeout(5_000) } as never,
-  ) as { output: Array<{ text?: string }> }
-  const payload = JSON.parse(toolOut.output[0]?.text ?? '{}') as {
-    confirmed: boolean
-    exitCode?: number
-    stderrPreview?: string
-    usageHint?: string
-  }
-  assert.equal(payload.confirmed, false)
-  assert.notEqual(payload.exitCode, 0)
-  assert.ok(payload.stderrPreview && payload.stderrPreview.length > 0 && payload.stderrPreview.length <= 400)
-  assert.equal(payload.usageHint, KOVO_VERIFY_USAGE_HINT)
 })
 
 test('VerifyRpcServer stages hostDir, token, context.json, and verify.sock with container-UID-accessible modes even under umask 0077', async t => {
@@ -697,48 +450,6 @@ test('TS wrapper edge cases (markdown fences, inline semicolon export default, s
     openAttempt: makeFactory(),
   })
   assert.equal(standaloneFnVerdict.confirmed, true, `${standaloneFnVerdict.reason}: ${standaloneFnVerdict.detail}`)
-})
-
-test('kovo_verify tool accepts code/source aliases, returns 1-line JSON example on missing script, and flags repeated validation loops', async () => {
-  const receivedScripts: string[] = []
-  const handlers: WorkerToolHandlers = {
-    kovo_verify: async args => {
-      receivedScripts.push(args.script ?? '')
-      return { confirmed: false, reason: 'oracle_failed', detail: 'stub' }
-    },
-    record_fact: async () => ({}),
-    record_coverage: async () => ({}),
-    complete_intent: async () => ({}),
-  }
-  const tools = buildWorkerTools(handlers, v => v, AbortSignal.timeout(5_000), 64 * 1024, () => {})
-  const gvTool = tools.find(tool => tool.name === 'kovo_verify')
-  assert.ok(gvTool, 'kovo_verify tool must be built')
-
-  const execCtx = { abortSignal: new AbortController().signal } as Parameters<typeof gvTool.execute>[2]
-  const dummyApi = {} as Parameters<typeof gvTool.execute>[1]
-
-  // 1. `code` alias normalizes to `script`
-  const viaCode = await gvTool.execute({ code: "await ctx.prove_access_boundary({ route: '/api/a' })", runtime: 'ts' }, dummyApi, execCtx)
-  assert.equal(viaCode.isError ?? false, false)
-  assert.equal(receivedScripts[0], "await ctx.prove_access_boundary({ route: '/api/a' })")
-
-  // 2. `source` alias normalizes to `script`
-  const viaSource = await gvTool.execute({ source: "await ctx.prove_access_boundary({ route: '/api/b' })", runtime: 'ts' }, dummyApi, execCtx)
-  assert.equal(viaSource.isError ?? false, false)
-  assert.equal(receivedScripts[1], "await ctx.prove_access_boundary({ route: '/api/b' })")
-
-  // 3. Missing script returns actionable 1-line JSON call example and triggers loop-stop guidance on 3rd failure
-  const err1 = await gvTool.execute({ runtime: 'ts' }, dummyApi, execCtx)
-  assert.equal(err1.isError, true)
-  const text1 = (err1.output ?? []).map(o => ('text' in o ? o.text : '')).join('')
-  assert.match(text1, /Example call: \{"script":/)
-  assert.equal(text1.includes('stop retrying malformed calls'), false)
-
-  await gvTool.execute({ runtime: 'ts' }, dummyApi, execCtx)
-  const err3 = await gvTool.execute({ runtime: 'ts' }, dummyApi, execCtx)
-  assert.equal(err3.isError, true)
-  const text3 = (err3.output ?? []).map(o => ('text' in o ? o.text : '')).join('')
-  assert.match(text3, /stop retrying malformed calls/)
 })
 
 test('World Graph planner snapshot and worker assignment brief mark floor-confirmed routes as DO NOT RE-PROVE without 10-item truncation', () => {

@@ -40,6 +40,8 @@ import {
   seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9EdgeProtectedOrigins, v9PersonaOriginScope, v9Wave2RoundOf, type V9CoverageLedger, type V9CoverageRecorder, type V9PriorQuarantine,
 } from './live-seam-helpers.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
+import { createV9LiveOracleHandlers } from './oracle-tool-handlers.ts'
+import { resolveSpecialistModelPool } from './specialist-auditors.ts'
 import { captureV9ExchangeCustody, createV9CorroboratedVerifier, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
 import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
 import { stripNamedSecrets } from './corroborated-verify-helpers.ts'
@@ -713,14 +715,16 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   hydratePersonaLedgerFromStorage(personaLedger, host.storage, run.id, secrets)
   const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, principalTiers, deadlineMs, breaker, personaLedger, wireCatalog }
   const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress), v9WebSocketTransport = createV9BrokerWebSocketTransport(egress)
+  const specialistPool = resolveSpecialistModelPool(host.profiles)
   const baseTurnDriver = createV9TurnDriver({
-    storage: host.storage, signal: host.signal, run, pool, secrets, metrics, deadlineMs, maxDurationMs,
+    storage: host.storage, signal: host.signal, run, pool, reasoningPool: specialistPool.pool, secrets, metrics, deadlineMs, maxDurationMs,
     ...(host.turnTimeouts ? { turnTimeouts: host.turnTimeouts } : {}),
     checkRunLimit: () => checkRunLimit(host, run.id, metrics, deadlineMs),
     assertRunLimit: () => assertRunLimit(host, run.id, metrics, deadlineMs),
   })
   const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
+  const v9OracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab') })
   const v9Verifier = serializeVerifierByOrigin(createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage), {
     signal: host.signal,
     onQueued: ({ origins, waitedMs }) => { try { host.storage.event(run.id, 'v9.verify.origin_queued', `v9 verify_chain waited ${waitedMs}ms for an in-flight verify on ${origins.join(', ')}`, { assignmentId: assignment.id, origins: [...origins], waitedMs }) } catch { /* ignore if closed */ } },
@@ -773,8 +777,8 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     } catch { /* ignore if closed */ }
   }
   return {
-    storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport, ...(v9WebSocketTransport ? { v9WebSocketTransport } : {}), v9Verifier, v9CorroboratedVerifier, v9RepoDir, routes, allowedOrigins: approvedOrigins,
-    personaLedger, wireCatalog,
+    storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport, ...(v9WebSocketTransport ? { v9WebSocketTransport } : {}), v9Verifier, v9CorroboratedVerifier, v9OracleHandlers, v9RepoDir, routes, allowedOrigins: approvedOrigins,
+    hasReasoningPool: specialistPool.hasDedicatedReasoning, personaLedger, wireCatalog,
     // Late-bound white-box (Trivy + catalog) SCA results: `maybeRunV9Option7Engine` injects them after `runWhiteBoxPipeline`.
     v9SetPrecomputedScaResults: v9CorroboratedVerifier.setPrecomputedScaResults,
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,

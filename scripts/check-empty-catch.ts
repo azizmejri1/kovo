@@ -51,13 +51,12 @@ export const PRE_R3_07_EMPTY_CATCH_TOTAL = 188
  */
 export const BASELINE_EMPTY_CATCH_BY_FILE: Readonly<Record<string, number>> = Object.freeze({
   'src/server/assignment-claim.ts': 0,
-  'src/server/boundary/transport/exec-brokered-transport.ts': 2,
   'src/server/execution.ts': 63,
   'src/server/orchestration/assignments/exec-dispatch.ts': 10,
   'src/server/orchestration/assignments/exec-floor-lane.ts': 10,
-  'src/server/orchestration/assignments/exec-worker-runner.ts': 2,
+  'src/server/orchestration/assignments/exec-worker-runner.ts': 0,
   'src/server/orchestration/exec-exchange.ts': 0,
-  'src/server/orchestration/frontier/exec-board.ts': 11,
+  'src/server/orchestration/frontier/exec-board.ts': 10,
   'src/server/orchestration/planner/exec-recon-planner.ts': 48,
   'src/server/run-actor.ts': 23,
   'src/server/run-disposers.ts': 0,
@@ -333,8 +332,7 @@ function parseArgs(argv: string[]): { rootDir?: string; json: boolean; help: boo
   return out
 }
 
-const isMain = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url
-if (isMain) {
+export function main(): void {
   const args = parseArgs(process.argv.slice(2))
   if (args.help) {
     console.log('Usage: node scripts/check-empty-catch.ts [--root <dir>] [--json]')
@@ -355,4 +353,9 @@ if (isMain) {
     }
   }
   process.exit(result.ok ? 0 : 1)
+}
+
+const isMain = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url
+if (isMain) {
+  main()
 }

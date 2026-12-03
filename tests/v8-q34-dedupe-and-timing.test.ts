@@ -10,21 +10,13 @@
  *  2. Multi-hop wall-clock budget & signal expansion (`exec-dispatch.ts` + `agent-prompts.ts`):
  *     - Edge / prefix / startsWith / proxy / cross-tenant / cross-service / async / signed-URL /
  *       readiness / cache / composite / tenant-boundary steps qualify for `isMultiHopChainStep`,
- *       270s–300s wall-clock cap, `chain` lane, and `multiHopDirectives`.
- *     - Standalone single-route sweeps and `det_lead` upgrades stay at 120s and omit
- *       `multiHopDirectives`.
- *  3. Chain scope discipline (`agent-prompts.ts`):
- *     - `multiHopDirectives.scopeAnchor` emits a crisp 2-line scope-anchor directive keeping
- *       workers anchored to their assigned chain/suspect endpoints and off unrelated confirmed routes.
+ *       the multi-hop wall-clock cap, and the `chain` lane.
+ *     - Standalone single-route sweeps and `det_lead` upgrades stay at 120s.
  */
 import assert from 'node:assert/strict'
-import { resolve } from 'node:path'
 import { test } from 'node:test'
 
-import {
-  matchesMultiHopStepSignal,
-  workerInvestigationPrompt,
-} from '../src/server/runtime/agent/agent-prompts.ts'
+import { matchesMultiHopStepSignal } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   checkStructuralDuplicate,
   computeFindingFingerprint,
@@ -41,7 +33,6 @@ import {
   type DispatchLaneStep,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 
-const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 const ORIGIN = 'https://qa-target.example.invalid'
 
 function makeStep(overrides: Partial<DispatchLaneStep> & { title: string; hypothesis: string }): DispatchLaneStep {
@@ -181,7 +172,7 @@ test('Q34.2: findings on the same parameterized route with redacted vs prefixed 
   assert.notEqual(diffRoute.hash, fingerprints[0]!.hash)
 })
 
-test('Q34.3: edge/prefix/proxy/cross-tenant/async/cache/composite steps get 270s-300s multi-hop wall-clock budget and multiHopDirectives', () => {
+test('Q34.3: edge/prefix/proxy/cross-tenant/async/cache/composite steps get the multi-hop wall-clock budget', () => {
   const multiHopCases: Array<{ label: string; step: DispatchLaneStep }> = [
     {
       label: 'Q33 edge startsWith prefix bypass regression',
@@ -255,24 +246,9 @@ test('Q34.3: edge/prefix/proxy/cross-tenant/async/cache/composite steps get 270s
     assert.equal(budget.kind, 'chain')
     assert.equal(budget.wallClockMs, 210_000)
     assert.equal(budget.wallClockSettlementMs, resolveWorkerSettlementMs(210_000, true))
-
-    const prompt = JSON.parse(workerInvestigationPrompt({
-      goal: 'Verify cross-boundary invariant',
-      step: {
-        id: step.id,
-        title: step.title,
-        hypothesis: step.hypothesis ?? '',
-        category: step.category ?? 'broken-access-control',
-        skills: step.skills ?? [],
-      },
-      origins: [ORIGIN],
-      capabilityTier: 2,
-      maxTurns: 30,
-    })) as { multiHopDirectives?: Record<string, string> }
-    assert.ok(prompt.multiHopDirectives, `${label}: must include multiHopDirectives`)
   }
 
-  // Standalone single-route sweeps and det_lead upgrades must stay at 120s and omit multiHopDirectives.
+  // Standalone single-route sweeps and det_lead upgrades must stay at 120s.
   const singleRouteCases: Array<{ label: string; step: DispatchLaneStep }> = [
     {
       label: 'Single-route access sweep',
@@ -305,45 +281,5 @@ test('Q34.3: edge/prefix/proxy/cross-tenant/async/cache/composite steps get 270s
     assert.equal(matchesMultiHopStepSignal(step), false, `${label}: must stay single-route`)
     assert.equal(isMultiHopChainStep(step), false, `${label}: isMultiHopChainStep must be false`)
     assert.equal(resolveWorkerWallClockMs(step, 900_000), 120_000, `${label}: must keep 120s wall-clock`)
-
-    const prompt = JSON.parse(workerInvestigationPrompt({
-      goal: 'Verify single route',
-      step: {
-        id: step.id,
-        title: step.title,
-        hypothesis: step.hypothesis ?? '',
-        category: step.category ?? 'broken-access-control',
-        skills: step.skills ?? [],
-      },
-      origins: [ORIGIN],
-      capabilityTier: 2,
-      maxTurns: 12,
-    })) as { multiHopDirectives?: Record<string, string> }
-    assert.equal(prompt.multiHopDirectives, undefined, `${label}: must omit multiHopDirectives`)
   }
-})
-
-test('Q34.4: multiHopDirectives includes crisp 2-line scopeAnchor rule and repo passes anti-contamination lint', () => {
-  const prompt = JSON.parse(workerInvestigationPrompt({
-    goal: 'Verify assigned composite chain',
-    step: {
-      id: 'step-q34-scope',
-      title: 'Edge startsWith prefix bypass · GET /files/export/:tenant/:file cross-tenant',
-      hypothesis: 'Test gateway prefix matching and cross-tenant export download.',
-      category: 'broken-access-control',
-      skills: ['bola-idor-race'],
-    },
-    origins: [ORIGIN],
-    capabilityTier: 2,
-    maxTurns: 30,
-  })) as { multiHopDirectives?: { scopeAnchor?: string } }
-
-  const scopeAnchor = prompt.multiHopDirectives?.scopeAnchor
-  assert.ok(scopeAnchor, 'multiHopDirectives.scopeAnchor must be present')
-  const lines = scopeAnchor.split('\n').filter(line => line.trim().length > 0)
-  assert.equal(lines.length, 2, `scopeAnchor must be a crisp 2-line rule, got ${lines.length} lines`)
-  assert.match(scopeAnchor, /anchored to your assigned chain\/suspect endpoints/i)
-  assert.match(scopeAnchor, /pivot across hops of THAT hypothesis/i)
-  assert.match(scopeAnchor, /do not spend turns re-confirming an unrelated endpoint/i)
-  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

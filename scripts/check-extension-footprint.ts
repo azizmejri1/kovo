@@ -447,7 +447,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
   return out
 }
 
-function main(): void {
+export function main(): void {
   let args: CliArgs
   try {
     args = parseArgs(process.argv.slice(2))

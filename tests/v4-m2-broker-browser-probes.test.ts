@@ -17,7 +17,6 @@ import {
   sqlBooleanDiffReplaySpecSchema,
   sqlTimeDiffReplaySpecSchema,
 } from '../src/replay-spec.ts'
-import { differentialProbeClasses, probeParamLocations } from '../src/server/runtime/agent/agent-session.ts'
 import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
@@ -801,10 +800,6 @@ test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#
   const broker = new RequestBroker({ rejectUnauthorized: false })
   const grant = makeLabGrant(fx.origin, { tier: 3, isIdempotentPostAllowed: () => true })
   const sig = AbortSignal.timeout(45_000)
-
-  // Verify agent-session constants include all 7 encodings & 14 probe classes
-  assert.equal(probeParamLocations.length, 7)
-  assert.equal(differentialProbeClasses.length, 14)
 
   await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
     for (const loc of ['form', 'xml'] as const) {

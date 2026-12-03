@@ -1,8 +1,7 @@
 /**
- * Fast hermetic unit tests for the three universal grey-box planning fixes:
+ * Fast hermetic unit tests for the universal grey-box planning fixes:
  *   Fix 1: OpenAPI operation-name preservation & balanced declared-operation quota (per-origin + >=40% read/discovery + prefix spread)
  *   Fix 2: Tenant- & auth-aware grey-box persona selection (auth=none entry hops, primary-tenant standard member preference)
- *   Fix 3: Grey-box planner prompt forbids premature `done: true`
  *
  * Every fix is verified for zero app/route hardcoding and strictly 0% effect under `--no-llm` / `capabilityTier === 0`.
  */
@@ -13,8 +12,6 @@ import {
   selectBalancedDeclaredOperations,
   type WorldGraphDeclaredOperation,
 } from '../src/server/discovery/graph/world-graph-openapi.ts'
-import { buildWorldGraphSnapshot } from '../src/server/discovery/graph/world-graph.ts'
-import { plannerMessages } from '../src/server/llm-planner.ts'
 import { buildGreyBoxMultiHopProofObligation, formatCanonicalChainHops, hasAlnumBoundaryToken, MODE_A_COMPOSITE_PROOF_DIRECTIVE, selectGreyBoxChainPersonas } from '../src/server/orchestration/planner/greybox-multihop.ts'
 import { sortPersonasLowPrivFirst } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { Fact } from '../src/server/store.ts'
@@ -239,40 +236,6 @@ test('Fix 2.2: selectGreyBoxChainPersonas prefers primary-tenant standard member
   const noLlm = selectGreyBoxChainPersonas({ personas: multiTenant, step: internalStep, capabilityTier: 2, noLlm: true })
   assert.equal(noLlm.controlPersona?.handle, 'viewer_a')
   assert.equal(noLlm.variantPersona?.handle, 'member_b')
-})
-
-test('Fix 3: grey-box plannerMessages forbids premature done:true while declaredOperations remain; white-box prompt unaffected', () => {
-  // 1) plannerMessages instructs grey-box LLM not to return done=true while declaredOperations or unprobed origins remain
-  const gbSnapshot = buildWorldGraphSnapshot({
-    runId: 'run-1',
-    approvedOrigins: [ORIGIN_A, ORIGIN_B],
-    endpoints: [{ origin: ORIGIN_A, method: 'GET', pathTemplate: '/v1/search/projects' }],
-    exchanges: [],
-  })
-  const gbMsg = plannerMessages({
-    runId: 'run-1', goal: 'verify chains', roundNo: 1, snapshot: gbSnapshot,
-    approvedOrigins: [ORIGIN_A, ORIGIN_B], profiles: [], remainingStepCap: 4,
-  }, '{}', 4)
-  assert.match(gbMsg.systemPrompt, /Do NOT return done=true in grey-box mode/i)
-  assert.match(gbMsg.user, /unconfirmed declaredOperations/i)
-
-  const wbSnapshot = buildWorldGraphSnapshot({
-    runId: 'run-1',
-    approvedOrigins: [ORIGIN_A],
-    endpoints: [],
-    exchanges: [],
-    programGraph: {
-      routes: [{ id: 'r1', method: 'GET', path: '/api/items/:id', file: 'routes.ts', guards: [] }],
-      nodes: [],
-      edges: [],
-    },
-  })
-  const wbMsg = plannerMessages({
-    runId: 'run-1', goal: 'verify chains', roundNo: 1, snapshot: wbSnapshot,
-    approvedOrigins: [ORIGIN_A], profiles: [], remainingStepCap: 4,
-  }, '{}', 4)
-  assert.doesNotMatch(wbMsg.systemPrompt, /Do NOT return done=true in grey-box mode/i)
-
 })
 
 test('hasAlnumBoundaryToken & inferPrimaryTenant: boundary matching edge cases (alnum non-match, punctuation boundary, case-insensitivity, literal metachars)', () => {

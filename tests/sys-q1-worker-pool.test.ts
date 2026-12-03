@@ -1,29 +1,22 @@
 /**
  * Systemic Quality Move Q1 Regression & Unit Tests:
- *  1. Tool-call malformed/truncated JSON preservation (`SseToolCallArgTracker` + `provider()` /
- *     `providerPool()`): stops silent `'{}'` erasure and returns an explicit repair diagnostic
- *     (`TOOL_CALL_JSON_REPAIR_HINT`) without leaking secrets.
+ *  1. Tool-call malformed/truncated JSON preservation (`SseToolCallArgTracker`): stops silent
+ *     `'{}'` erasure and returns an explicit repair diagnostic (`TOOL_CALL_JSON_REPAIR_HINT`)
+ *     without leaking secrets.
  *  2. Warm-pool keying strictly on container-visible isolation state (`buildWarmPoolPolicy`) AND
  *     concurrent-worker `warmPools` map safety in `LinuxWorkerBackend` during `openSession` / LRU eviction.
- *  3. Wall-clock rotation verify-time cliff (`runAgentSession` bounded verify-grace window
- *     preserving `ActiveClock` pause semantics).
- *  4. Ephemeral `derive_evidence` SQLite write hygiene (`shouldPersistDeriveEvidenceArtifact`
+ *  3. Ephemeral `derive_evidence` SQLite write hygiene (`shouldPersistDeriveEvidenceArtifact`
  *     skips ephemeral shell reads while persisting materialized `/work/*` and >12 KiB spilled outputs).
  */
 import assert from 'node:assert/strict'
 import { type ChildProcess } from 'node:child_process'
-import { EventEmitter, once } from 'node:events'
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, test } from 'node:test'
 
-import { ActiveClock } from '../src/server/orchestration/scope/active-clock.ts'
-import { runAgentSession } from '../src/server/runtime/agent/agent-session.ts'
-import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   SseToolCallArgTracker,
   TOOL_CALL_JSON_REPAIR_HINT,
@@ -38,96 +31,6 @@ function makeTempDir(t: { after(fn: () => void | Promise<void>): void }, prefix 
   const dir = mkdtempSync(join(tmpdir(), prefix))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   return dir
-}
-
-function makeProfile(overrides: Partial<ResolvedModelProfile> & {
-  id: string
-  endpoint: string
-  key: string
-}): ResolvedModelProfile {
-  return {
-    name: overrides.id,
-    model: 'q1-test-model',
-    protocol: 'responses',
-    enabled: true,
-    priority: 100,
-    contextWindow: 128_000,
-    maxTokens: 4096,
-    inputCostPerMtok: 0,
-    cachedInputCostPerMtok: 0,
-    outputCostPerMtok: 0,
-    thinkingLevel: 'off',
-    roleAffinity: 'any',
-    healthState: 'closed',
-    cooldownUntil: null,
-    lastError: null,
-    ...overrides,
-  }
-}
-
-function sse(events: Array<{ type: string } & Record<string, unknown>>, done = true, named = false): string {
-  return events
-    .map(ev => (named ? `event: ${ev.type}\n` : '') + `data: ${JSON.stringify(ev)}\n\n`)
-    .join('') + (done ? 'data: [DONE]\n\n' : '')
-}
-
-function responsesRawToolCallTurn(callId: string, name: string, rawArgs: string, incomplete = false): string {
-  const fcId = `fc_${callId}`
-  const item = {
-    type: 'function_call',
-    id: fcId,
-    call_id: callId,
-    name,
-    arguments: rawArgs,
-    status: incomplete ? 'incomplete' : 'completed',
-  }
-  const events: Array<{ type: string } & Record<string, unknown>> = [
-    { type: 'response.created', response: { id: `resp_${callId}`, status: 'in_progress' } },
-    { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '', status: 'in_progress' } },
-    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: fcId, delta: rawArgs },
-    { type: 'response.function_call_arguments.done', output_index: 0, item_id: fcId, name, arguments: rawArgs },
-    { type: 'response.output_item.done', output_index: 0, item },
-    {
-      type: incomplete ? 'response.incomplete' : 'response.completed',
-      response: {
-        id: `resp_${callId}`,
-        status: incomplete ? 'incomplete' : 'completed',
-        ...(incomplete ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
-        output: [item],
-        usage: { input_tokens: 80, output_tokens: 40 },
-      },
-    },
-  ]
-  return sse(events, true)
-}
-
-function messagesRawToolCallTurn(callId: string, name: string, rawPartialJson: string, stopReason = 'tool_use'): string {
-  return sse([
-    {
-      type: 'message_start',
-      message: {
-        id: `msg_${callId}`,
-        type: 'message',
-        role: 'assistant',
-        model: 'q1-test-model',
-        content: [],
-        usage: { input_tokens: 80, output_tokens: 0 },
-      },
-    },
-    {
-      type: 'content_block_start',
-      index: 0,
-      content_block: { type: 'tool_use', id: callId, name, input: {} },
-    },
-    {
-      type: 'content_block_delta',
-      index: 0,
-      delta: { type: 'input_json_delta', partial_json: rawPartialJson },
-    },
-    { type: 'content_block_stop', index: 0 },
-    { type: 'message_delta', delta: { stop_reason: stopReason }, usage: { output_tokens: 40 } },
-    { type: 'message_stop' },
-  ], false, true)
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3_000, label = 'condition'): Promise<void> {
@@ -207,105 +110,6 @@ describe('Q1.1: Malformed/truncated tool-call JSON diagnostic preservation', () 
     assert.ok(diagMsg.errorMessage.includes(TOOL_CALL_JSON_REPAIR_HINT))
     assert.equal(diagMsg.errorMessage.includes(secret), false)
   })
-
-  for (const protocol of ['responses', 'messages'] as const) {
-    test(`runAgentSession surfaces explicit truncated/malformed JSON repair message instead of silent '{}' erasure (${protocol})`, async t => {
-      const prevLocal = process.env.KOVO_ALLOW_LOCAL_MODEL
-      process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-      t.after(() => {
-        if (prevLocal === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-        else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocal
-      })
-
-      const dir = makeTempDir(t, `kovo-q1-json-${protocol}-`)
-      const seenRequests: string[] = []
-      let kovoVerifyCalls = 0
-      let turn = 0
-
-      const server = createServer(async (req, res) => {
-        const chunks: Buffer[] = []
-        for await (const c of req) chunks.push(Buffer.from(c))
-        seenRequests.push(Buffer.concat(chunks).toString('utf8'))
-        turn += 1
-        res.writeHead(200, { 'content-type': 'text/event-stream' })
-        if (turn === 1) {
-          // Truncated JSON payload (missing closing quotes & brace) that sanitizeProviderStream collapses to '{}'.
-          const brokenJson = '{"script":"await ctx.prove_access_boundary({ controlPersona: \'u2\', probePersona: \'u1\''
-          res.end(
-            protocol === 'responses'
-              ? responsesRawToolCallTurn('call_trunc_1', 'kovo_verify', brokenJson)
-              : messagesRawToolCallTurn('call_trunc_1', 'kovo_verify', brokenJson),
-          )
-          return
-        }
-        if (turn === 2) {
-          const validJson = JSON.stringify({
-            runtime: 'ts',
-            script: 'return ctx.result({ title: "Concise verified proof" })',
-          })
-          res.end(
-            protocol === 'responses'
-              ? responsesRawToolCallTurn('call_ok_2', 'kovo_verify', validJson)
-              : messagesRawToolCallTurn('call_ok_2', 'kovo_verify', validJson),
-          )
-          return
-        }
-        const doneJson = JSON.stringify({
-          status: 'proved',
-          summary: 'Repaired concise verification script succeeded.',
-        })
-        res.end(
-          protocol === 'responses'
-            ? responsesRawToolCallTurn('call_done_3', 'complete_intent', doneJson)
-            : messagesRawToolCallTurn('call_done_3', 'complete_intent', doneJson),
-        )
-      }).listen(0, '127.0.0.1')
-      await once(server, 'listening')
-      t.after(async () => {
-        server.closeAllConnections()
-        await new Promise<void>(resolve => server.close(() => resolve()))
-      })
-      const port = (server.address() as AddressInfo).port
-
-      const result = await runAgentSession({
-        directory: dir,
-        sessionId: `q1-json-${protocol}`,
-        requestId: `req-q1-json-${protocol}`,
-        profiles: [makeProfile({
-          id: `prof-${protocol}`,
-          endpoint: `http://127.0.0.1:${port}`,
-          key: 'sk-q1-test-key-1234',
-          protocol,
-        })],
-        scenario: 'worker-investigation',
-        prompt: 'Verify the candidate finding with kovo_verify.',
-        signal: AbortSignal.timeout(10_000),
-        maxTurns: 6,
-        handlers: {
-          kovo_verify: async args => {
-            kovoVerifyCalls += 1
-            assert.ok(args.script?.includes('Concise verified proof'), 'kovo_verify must only be called once valid JSON arrives')
-            return { confirmed: true, detail: 'ok' }
-          },
-          complete_intent: async c => c,
-        },
-      })
-
-      assert.equal(result.status, 'completed')
-      assert.equal(kovoVerifyCalls, 1, 'truncated tool call must be rejected before kovo_verify executes with {}')
-      assert.ok(seenRequests.length >= 2)
-      const secondTurnRequest = seenRequests[1]!
-      assert.ok(
-        secondTurnRequest.includes(TOOL_CALL_JSON_REPAIR_HINT),
-        `turn 2 tool error must include explicit JSON repair guidance; got: ${secondTurnRequest.slice(0, 600)}`,
-      )
-      assert.equal(
-        secondTurnRequest.includes('`script` is REQUIRED'),
-        false,
-        'must not blame missing `script` field when JSON arguments were truncated/malformed',
-      )
-    })
-  }
 })
 
 // ============================================================================
@@ -446,85 +250,7 @@ describe('Q1.2: Warm-pool decoupling from persona generations & concurrent openS
 })
 
 // ============================================================================
-// 3. Wall-clock rotation verify-time cliff & ActiveClock preservation
-// ============================================================================
-
-describe('Q1.3: Bounded verify-grace window & ActiveClock pause preservation', () => {
-  test('in-flight kovo_verify proof finishes inside bounded verify-grace window and respects ActiveClock pauses', async t => {
-    const prevLocal = process.env.KOVO_ALLOW_LOCAL_MODEL
-    process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-    t.after(() => {
-      if (prevLocal === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-      else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocal
-    })
-
-    const dir = makeTempDir(t, 'kovo-q1-verify-grace-')
-    let turn = 0
-    const server = createServer((req, res) => {
-      req.resume()
-      turn += 1
-      res.writeHead(200, { 'content-type': 'text/event-stream' })
-      if (turn === 1) {
-        res.end(responsesRawToolCallTurn('call_kv_grace', 'kovo_verify', JSON.stringify({
-          runtime: 'ts',
-          script: 'return ctx.result({ title: "Grace verified proof" })',
-        })))
-        return
-      }
-      // Keep turn 2 open so wall-clock rotation triggers cleanly right after proof completes.
-    }).listen(0, '127.0.0.1')
-    await once(server, 'listening')
-    t.after(async () => {
-      server.closeAllConnections()
-      await new Promise<void>(resolve => server.close(() => resolve()))
-    })
-    const port = (server.address() as AddressInfo).port
-
-    const clock = new ActiveClock()
-    t.after(() => clock.dispose())
-    let verifyCompleted = false
-    const rotations: Array<{ elapsedMs: number; graceUsedMs: number }> = []
-
-    const result = await runAgentSession({
-      directory: dir,
-      sessionId: 'q1-verify-grace',
-      requestId: 'req-q1-verify-grace',
-      profiles: [makeProfile({ id: 'p-grace', endpoint: `http://127.0.0.1:${port}`, key: 'sk-q1-grace-1234' })],
-      scenario: 'worker-investigation',
-      prompt: 'Run kovo_verify now.',
-      signal: AbortSignal.timeout(5_000),
-      maxTurns: 6,
-      wallClockMs: 120,
-      wallClockGraceMs: 450,
-      activeClock: clock,
-      onWallClockRotate: info => rotations.push({ elapsedMs: info.elapsedMs, graceUsedMs: info.graceUsedMs }),
-      handlers: {
-        kovo_verify: async (_args, sig) => {
-          // Pause ActiveClock mid-proof (simulating Tier-3 approval or run pause): neither wallClock
-          // nor verifyGrace should expire during the pause!
-          clock.pause('run_paused')
-          await new Promise(r => setTimeout(r, 200))
-          assert.equal(sig.aborted, false, 'proof signal must NOT abort while ActiveClock is paused')
-          clock.resume('run_paused')
-          // Exceed the 120ms wallClockMs budget while still inside the 450ms verify grace window.
-          await new Promise(r => setTimeout(r, 220))
-          assert.equal(sig.aborted, false, 'proof signal must stay alive inside bounded verify-grace window')
-          verifyCompleted = true
-          return { confirmed: true, detail: 'Persisted inside verify grace window.' }
-        },
-        complete_intent: async c => c,
-      },
-    })
-
-    assert.equal(verifyCompleted, true, 'in-flight kovo_verify must complete inside bounded verify grace')
-    assert.equal(result.status, 'wall_clock_rotated')
-    assert.equal(rotations.length, 1)
-    assert.ok(rotations[0]!.graceUsedMs > 0, `expected graceUsedMs > 0, got ${rotations[0]!.graceUsedMs}`)
-  })
-})
-
-// ============================================================================
-// 4. Ephemeral derive_evidence SQLite write hygiene
+// 3. Ephemeral derive_evidence SQLite write hygiene
 // ============================================================================
 
 describe('Q1.4: Ephemeral derive_evidence SQLite artifact write hygiene', () => {
