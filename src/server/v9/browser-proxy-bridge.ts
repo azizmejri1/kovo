@@ -18,6 +18,7 @@ import {
 import { normalizeRouteTemplate } from '../core/url/route-template.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { registerRunDisposer } from '../run-disposers.ts'
+import { HostQuarantinedError, isTimeoutError, normalizeBreakerOrigin, sendThroughHostBreaker, type HostTimeoutBreaker } from './host-timeout-breaker.ts'
 import { getRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog, type WireExemplar } from './wire-template-catalog.ts'
 
 export interface ProxyWiredBrowserOptions {
@@ -40,6 +41,38 @@ export interface ProxyWiredBrowserOptions {
   wireCatalog?: WireTemplateCatalog
   /** Optional named secrets scrubbed from captured Wire Exemplars. */
   secrets?: readonly NamedSecret[]
+  /** Per-origin egress guard; defaults to the one registered for `runId` (`registerRunBrowserOriginGuard`). */
+  originGuard?: BrowserOriginGuard
+}
+
+/**
+ * Run-scoped per-origin egress guard shared with the v9 HTTP transport (one `HostTimeoutBreaker` per run).
+ * Quarantined origins are never dialed (entry navigation or proxied subresource), each main-document
+ * navigation is bounded by the run's per-request hang budget, and a navigation timeout counts toward
+ * quarantine exactly like an `http_send` timeout. With a guard, timeouts/quarantine are soft navigation
+ * results (`blocked`) so one tarpit never discards discovery for the other approved origins.
+ */
+export interface BrowserOriginGuard {
+  readonly navigationTimeoutMs: number
+  isQuarantined(origin: string): boolean
+  /** Run one navigation through the breaker: throws `HostQuarantinedError` when open; timeouts are recorded. */
+  navigate<T>(origin: string, go: () => Promise<T>): Promise<T>
+}
+
+/** Build the browser guard from the run's HTTP `HostTimeoutBreaker` (same quarantine, same `host.quarantined` hook). */
+export function createBreakerBrowserOriginGuard(breaker: HostTimeoutBreaker, hooks: Parameters<typeof sendThroughHostBreaker>[2]): BrowserOriginGuard {
+  return {
+    navigationTimeoutMs: breaker.requestTimeoutMs,
+    isQuarantined: origin => breaker.check(normalizeBreakerOrigin(origin)).quarantined,
+    navigate: (origin, go) => sendThroughHostBreaker(breaker, origin, hooks, go),
+  }
+}
+
+const runOriginGuards = new Map<string, BrowserOriginGuard>()
+/** Register the run's browser egress guard; sessions created with that `runId` adopt it. Cleared by the run disposer. */
+export function registerRunBrowserOriginGuard(runId: string, guard: BrowserOriginGuard): void {
+  const key = runId.trim()
+  if (key) runOriginGuards.set(key, guard)
 }
 
 export interface DiscoveredBrowserEndpoint {
@@ -55,7 +88,8 @@ export interface RedactedStorageTokenRecord {
 export interface SecurityHeaderObservation { origin: string; path: string; status: number; headers: Record<string, string> }
 export interface BrowserConsoleObservation { kind: 'console_warning' | 'console_error' | 'page_error'; text: string; url: string }
 export interface BlockedProxyRequest {
-  method: string; url: string; origin: string; reason: 'out_of_scope_origin' | 'out_of_scope_navigation'; status: 403; timestamp: string
+  method: string; url: string; origin: string; status: 403 | 504; timestamp: string
+  reason: 'out_of_scope_origin' | 'out_of_scope_navigation' | 'quarantined_origin' | 'navigation_timeout'
 }
 export type ChallengeKind =
   | 'cloudflare_challenge' | 'turnstile' | 'recaptcha' | 'hcaptcha' | 'aws_waf_captcha' | 'aws_waf_challenge' | 'datadome'
@@ -118,6 +152,7 @@ const errorMessage = (err: unknown): string => (err instanceof Error ? err.messa
 const activeSessionsByRunId = new Map<string, Set<ProxyWiredBrowserSession>>()
 registerRunDisposer('v9-browser-proxy-bridge', runId => {
   unregisterRunWireCatalog(runId)
+  runOriginGuards.delete(runId.trim())
   const sessions = activeSessionsByRunId.get(runId)
   activeSessionsByRunId.delete(runId)
   for (const session of sessions ?? []) {
@@ -246,7 +281,8 @@ class CaptureStore {
     return origin !== null && this.allowed.has(origin)
   }
   block(method: string, url: string, origin: string, reason: BlockedProxyRequest['reason']): BlockedProxyRequest {
-    const rec: BlockedProxyRequest = { method, url: url.split('#')[0]!.split('?')[0]!, origin, reason, status: 403, timestamp: new Date().toISOString() }
+    const status = reason === 'navigation_timeout' ? 504 : 403
+    const rec: BlockedProxyRequest = { method, url: url.split('#')[0]!.split('?')[0]!, origin, reason, status, timestamp: new Date().toISOString() }
     if (this.blocked.length < MAX_BLOCKED_RECORDS) this.blocked.push(rec)
     return rec
   }
@@ -319,7 +355,7 @@ class CaptureStore {
 
 /** Self-contained `node:http` forward-capture proxy on `127.0.0.1:0`; enforces scope on every hop. */
 async function startLoopbackCaptureProxy(
-  store: CaptureStore, extraHeaders: Readonly<Record<string, string>>,
+  store: CaptureStore, extraHeaders: Readonly<Record<string, string>>, guard?: BrowserOriginGuard,
 ): Promise<{ url: string; close(): Promise<void> }> {
   const sockets = new Set<net.Socket>()
   const httpAgent = new http.Agent({ keepAlive: false })
@@ -329,6 +365,7 @@ async function startLoopbackCaptureProxy(
     res.writeHead(403, { 'content-type': 'application/json', connection: 'close' })
     res.end(JSON.stringify({ error: 'out_of_scope_origin_blocked', origin }))
   }
+  const quarantined = (origin: string) => guard?.isQuarantined(origin) === true
   const server = http.createServer((req, res) => {
     const method = (req.method ?? 'GET').toUpperCase()
     const target = URL.canParse(req.url ?? '') ? new URL(req.url ?? '') : null
@@ -337,6 +374,13 @@ async function startLoopbackCaptureProxy(
       store.block(method, target ? `${target.origin}${target.pathname}` : String(req.url ?? '').slice(0, 200), origin, 'out_of_scope_origin')
       req.resume()
       deny(res, origin)
+      return
+    }
+    if (quarantined(target.origin)) {
+      store.block(method, `${target.origin}${target.pathname}`, target.origin, 'quarantined_origin')
+      req.resume()
+      res.writeHead(503, { 'content-type': 'application/json', connection: 'close' })
+      res.end(JSON.stringify({ error: 'origin_quarantined', origin: target.origin }))
       return
     }
     const headers: http.OutgoingHttpHeaders = {}
@@ -403,6 +447,12 @@ async function startLoopbackCaptureProxy(
       store.block('CONNECT', authority, authority, 'out_of_scope_origin')
       const body = JSON.stringify({ error: 'out_of_scope_origin_blocked', origin: authority })
       client.end(`HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`)
+      return
+    }
+    const tunnelOrigin = `https://${authority.endsWith(':443') ? authority.slice(0, -4) : authority}`
+    if (quarantined(tunnelOrigin)) {
+      store.block('CONNECT', authority, tunnelOrigin, 'quarantined_origin')
+      client.end('HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n')
       return
     }
     const sep = authority.lastIndexOf(':')
@@ -485,7 +535,8 @@ function collectRouteLinksInPage(): string[] {
 
 export async function createProxyWiredBrowserSession(opts: ProxyWiredBrowserOptions): Promise<ProxyWiredBrowserSession> {
   const allowedOrigins = normalizeAllowedOrigins(opts.allowedOrigins)
-  const navigationTimeoutMs = opts.navigationTimeoutMs ?? 15_000
+  const guard = opts.originGuard ?? (opts.runId ? runOriginGuards.get(opts.runId.trim()) : undefined)
+  const navigationTimeoutMs = opts.navigationTimeoutMs ?? guard?.navigationTimeoutMs ?? 15_000
   const defaultIdleWaitMs = opts.idleWaitMs ?? 400
   const extraHeaders = { ...(opts.extraHTTPHeaders ?? {}) }
   const externalCatalog = opts.wireCatalog ?? getRunWireCatalog(opts.runId)
@@ -497,7 +548,7 @@ export async function createProxyWiredBrowserSession(opts: ProxyWiredBrowserOpti
     ...(opts.secrets ? { secrets: opts.secrets } : {}),
   })
   if (opts.proxyUrl !== undefined && originOf(opts.proxyUrl) === null) throw new Error(`Invalid proxyUrl: ${opts.proxyUrl}`)
-  const proxy = opts.proxyUrl === undefined ? await startLoopbackCaptureProxy(store, extraHeaders) : null
+  const proxy = opts.proxyUrl === undefined ? await startLoopbackCaptureProxy(store, extraHeaders, guard) : null
   const effectiveProxyUrl = proxy?.url ?? opts.proxyUrl!
   let browser: PwBrowser | null = null
   let context: PwContext | null = null
@@ -582,7 +633,19 @@ export async function createProxyWiredBrowserSession(opts: ProxyWiredBrowserOpti
       if (!store.isAllowed(origin)) return result(targetUrl, null, store.block('GET', targetUrl, origin ?? '', 'out_of_scope_navigation'))
       // Paused after a gate: never re-dial a challenged target; operator decides next steps.
       if (store.challenge) return result(targetUrl, null)
-      const response = await page.goto(targetUrl, { timeout: navigationTimeoutMs, waitUntil: navOpts.waitUntil ?? 'load' })
+      if (guard?.isQuarantined(origin)) return result(targetUrl, null, store.block('GET', targetUrl, origin, 'quarantined_origin'))
+      const go = () => page.goto(targetUrl, { timeout: navigationTimeoutMs, waitUntil: navOpts.waitUntil ?? 'load' })
+      let response: PwResponse | null
+      try {
+        response = guard ? await guard.navigate(origin, go) : await go()
+      } catch (err) {
+        // Guarded sessions degrade a hung/quarantined origin to a soft per-origin result; unguarded callers keep the throw.
+        if (!guard || !(err instanceof HostQuarantinedError || isTimeoutError(err))) throw err
+        const reason = err instanceof HostQuarantinedError ? 'quarantined_origin' : 'navigation_timeout'
+        store.addConsole('page_error', `navigation ${reason} after ${navigationTimeoutMs}ms budget`, targetUrl)
+        await Promise.allSettled([...pendingTasks])
+        return result(targetUrl, null, store.block('GET', targetUrl, origin, reason))
+      }
       const status = response?.status() ?? null
       if (response) {
         const headers = response.headers()

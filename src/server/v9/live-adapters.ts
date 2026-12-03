@@ -485,9 +485,9 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
     stateMutated: MUTATION_METHODS.has(res.method.toUpperCase()) && res.status >= 200 && res.status < 300 }, raw)
 }
 
-/** Per-host timeout breaker around one live send (fail fast on quarantine; ONE `host.quarantined` event per trip). */
-const viaHostBreaker = <T>(e: V9EgressCtx, origin: string, send: () => Promise<T>): Promise<T> => sendThroughHostBreaker(e.breaker, origin, { aborted: () => e.host.signal.aborted,
-  emitQuarantined: (msg, detail) => { try { e.host.storage.event(e.run.id, 'host.quarantined', msg, { assignmentId: e.assignmentId, ...detail }) } catch { /* ignore if closed */ } } }, send)
+/** Per-host timeout breaker hooks (fail fast on quarantine; ONE `host.quarantined` event per trip), shared by live sends and browser navigations. */
+const hostBreakerHooks = (e: V9EgressCtx): Parameters<typeof sendThroughHostBreaker>[2] => ({ aborted: () => e.host.signal.aborted, emitQuarantined: (msg, detail) => { try { e.host.storage.event(e.run.id, 'host.quarantined', msg, { assignmentId: e.assignmentId, ...detail }) } catch { /* ignore if closed */ } } })
+const viaHostBreaker = <T>(e: V9EgressCtx, origin: string, send: () => Promise<T>): Promise<T> => sendThroughHostBreaker(e.breaker, origin, hostBreakerHooks(e), send)
 
 const createV9BrokerTransport = (e: V9EgressCtx): Option7HttpTransport => async (req: EngineHttpRequest): Promise<EngineHttpResponse> => {
   assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs)
@@ -788,7 +788,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
     // Read-only `repo_bash` worker pool (closed by `maybeRunV9Option7Engine` AND adopted by the run's fx `RunScope` for LIFO teardown) + opt-in browser discovery.
     ...buildV9LiveRepoBashAndBrowserSeam({ backend: host.backend, repoDir: v9RepoDir, runId: run.id, signal: host.signal, scope: liveRunScope(run.id, host.signal), allowedOrigins: approvedOrigins, ...(host.browserDiscovery !== undefined ? { browserDiscovery: host.browserDiscovery } : {}),
-      onError: message => { try { host.storage.event(run.id, 'v9.repo_bash.error', message, { assignmentId: assignment.id }) } catch { /* ignore if closed */ } } }),
+      hostBreaker: { breaker, hooks: hostBreakerHooks(egress) }, onError: message => { try { host.storage.event(run.id, 'v9.repo_bash.error', message, { assignmentId: assignment.id }) } catch { /* ignore if closed */ } } }),
     deadlineMs, ...(edgeProtectedOrigins.length > 0 ? { edgeProtectedOrigins } : {}),
     shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact, getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
     // Durable per-turn transcript in the worker's `agent-sessions/<sessionId>.sqlite` (opened/closed by `maybeRunV9Option7Engine`)

@@ -79,6 +79,10 @@ services:
       KOVO_V9_HTTP_TIMEOUT_MS: "2500"
       KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS: "2"
       KOVO_MAX_DURATION_MS: ${ORG_SIM_MAX_DURATION_MS:-110000}
+      # --- default-OFF flip candidates forwarded from the host so Layer 2 exercises the flipped path ---
+      KOVO_V10_LEAD_MARKET: ${KOVO_V10_LEAD_MARKET:-}
+      KOVO_V10_MATRIX_SWEEP: ${KOVO_V10_MATRIX_SWEEP:-}
+      KOVO_V9_BROWSER_DISCOVERY: ${KOVO_V9_BROWSER_DISCOVERY:-}
     volumes:
       - kovo_data:/data
       - kovo_scratch:/scratch
