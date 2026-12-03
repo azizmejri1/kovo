@@ -19,41 +19,53 @@ const SHARE_OP_RE = /(?:share|grant|invite|collaborator|member|role|permission|a
 const STRUCTURED_TRANSPORTS: ReadonlySet<string> = new Set(['graphql', 'trpc', 'jsonrpc', 'next-action'])
 const OVERLAP_TRANSPORTS: ReadonlySet<string> = new Set(['graphql', 'trpc', 'jsonrpc'])
 const TRANSPORT_HDR_KEYS: ReadonlySet<string> = new Set(
-  'host content-length content-type accept accept-encoding accept-language connection user-agent date cache-control pragma'.split(' '),
-)
+  'host content-length content-type accept accept-encoding accept-language connection user-agent date cache-control pragma'.split(' '))
 const SHARE_PATH_SEGS: ReadonlySet<string> = new Set((
   'share shares grant grants invite invites invitation invitations collaborator collaborators '
-  + 'member members membership memberships role roles permission permissions acl access visibility privacy publish'
-).split(' '))
+  + 'member members membership memberships role roles permission permissions acl access visibility privacy publish').split(' '))
 const VISIBILITY_KEYS: ReadonlySet<string> = new Set(
-  'visibility visibilitylevel privacy sharing sharemode audience accesslevel accessmode exposure listed discoverable scope'.split(' '),
-)
+  'visibility visibilitylevel privacy sharing sharemode audience accesslevel accessmode exposure listed discoverable scope'.split(' '))
 const PUBLIC_VIS_VALS: ReadonlySet<string> = new Set((
   'public publicread publicwrite publiclink shared sharedlink anyone anyonewithlink authenticated loggedin '
-  + 'everyone world open external all team org organization workspace internal unlisted link linkonly read write'
-).split(' '))
+  + 'everyone world open external all team org organization workspace internal unlisted link linkonly read write').split(' '))
 const PUBLIC_BOOL_KEYS: ReadonlySet<string> = new Set(
-  'public ispublic shared isshared listed islisted discoverable published ispublished visible isvisible anyonecanview worldreadable'.split(' '),
-)
+  'public ispublic shared isshared listed islisted discoverable published ispublished visible isvisible anyonecanview worldreadable'.split(' '))
 const PRIVATE_BOOL_KEYS: ReadonlySet<string> = new Set(
-  'private isprivate restricted isrestricted hidden ishidden invisible isinvisible unpublished isunpublished'.split(' '),
-)
+  'private isprivate restricted isrestricted hidden ishidden invisible isinvisible unpublished isunpublished'.split(' '))
 const SHARE_LIST_KEYS: ReadonlySet<string> = new Set((
-  'sharedwith share shares collaborator collaborators member members grantee grantees '
-  + 'viewer viewers editor editors permission permissions acl role roles'
+  'sharedwith share shares collaborator collaborators member members grantee grantees viewer viewers editor editors permission permissions acl role roles'
 ).split(' '))
 const EXCLUDED_ID_KEYS: ReadonlySet<string> = new Set(
-  'userid ownerid tenantid orgid organizationid actorid accountid createdby updatedby'.split(' '),
-)
+  'userid ownerid tenantid orgid organizationid actorid accountid createdby updatedby'.split(' '))
 const OBJECT_ID_KEYS: ReadonlySet<string> = new Set((
-  'id uuid uid slug key objectid recordid docid documentid itemid resourceid '
-  + 'entityid projectid ticketid fileid noteid invoiceid orderid postid messageid'
+  'id uuid uid slug key objectid recordid docid documentid itemid resourceid entityid projectid ticketid fileid noteid invoiceid orderid postid messageid'
 ).split(' '))
+const META_KEYS: ReadonlySet<string> = new Set(
+  'id ok success status statuscode code state error errors message detail reason type kind version ts timestamp createdat updatedat'.split(' '))
+const DENIAL_STRS: ReadonlySet<string> = new Set(
+  'denied forbidden unauthorized unauthorised unauthenticated rejected refused failed error notfound accessdenied loginrequired'.split(' '))
 
 const pass = (reasonCode?: string): FactPredicateOutcome => (reasonCode ? { ok: true, reasonCode } : { ok: true })
 const fail = (rejectedBy: string, failedStage: string): FactPredicateOutcome => ({ ok: false, rejectedBy, failedStage })
 const normToken = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim().toLowerCase() : '')
 const normKey = (k: string): string => k.trim().toLowerCase().replace(/[_-]+/g, '')
+
+/** True iff `key` is a non-substantive metadata/envelope key (e.g. `ok`, `status`, `message`, `id`). */
+export const isSubstantiveMetaKey = (key: string): boolean => META_KEYS.has(normKey(key))
+
+/** Pure recursive check that a JSON payload carries substantive non-denial, non-metadata content. */
+export function hasSubstantiveJson(node: unknown, depth = 0): boolean {
+  if (depth > 5 || node === null || node === undefined) return false
+  if (typeof node === 'string') { const t = node.trim(); return t.length > 0 && !DENIAL_STRS.has(normKey(t)) }
+  if (typeof node === 'number' || typeof node === 'boolean') return true
+  if (Array.isArray(node)) return node.slice(0, 32).some(x => hasSubstantiveJson(x, depth + 1))
+  if (typeof node === 'object') {
+    const rec = node as Record<string, unknown>
+    if (rec.ok === false || rec.success === false || rec.denied === true || rec.error || (Array.isArray(rec.errors) && rec.errors.length > 0)) return false
+    return Object.entries(rec).some(([k, v]) => !META_KEYS.has(normKey(k)) && hasSubstantiveJson(v, depth + 1))
+  }
+  return false
+}
 
 /** True iff `key` names a valid resource/object ID field (excluding user/owner/tenant/org keys). */
 export function isObjectIdKey(key: string): boolean {
@@ -99,7 +111,9 @@ function collectRequestParts(exchange: FactExchange): string[] {
   const parts: string[] = []
   const push = (v: string | null | undefined): void => { if (typeof v === 'string' && v.length > 0) parts.push(v) }
   push(exchange.pathAndQuery)
-  for (const [k, v] of Object.entries(exchange.requestHeaders)) if (!TRANSPORT_HDR_KEYS.has(k)) push(v)
+  const qi = exchange.pathAndQuery.indexOf('?')
+  if (qi >= 0) for (const [k, v] of new URLSearchParams(exchange.pathAndQuery.slice(qi + 1).split('#', 1)[0] ?? '').entries()) { push(k); push(v) }
+  for (const [k, v] of Object.entries(exchange.requestHeaders)) if (!TRANSPORT_HDR_KEYS.has(k)) { push(k); push(v) }
   push(exchange.requestBody)
   const walk = (node: unknown, depth: number): void => {
     if (depth > 6 || parts.length >= 256 || node === null || node === undefined) return
@@ -164,9 +178,7 @@ export function detectShareOrGrantSignals(exchange: FactExchange, includeRespons
       if (VISIBILITY_KEYS.has(seg) && PUBLIC_VIS_VALS.has(nv)) signals.add(`visibility:${seg}=${nv}`)
       if (PUBLIC_BOOL_KEYS.has(seg) && /^(?:true|1|yes|on)$/.test(nv)) signals.add(`public_bool:${seg}`)
       if (PRIVATE_BOOL_KEYS.has(seg) && /^(?:false|0|no|off)$/.test(nv)) signals.add(`negated_private:${seg}`)
-      if (SHARE_LIST_KEYS.has(seg) && nv.length > 0 && !/^(?:false|0|no|off|none|null|private|owner)$/.test(nv)) {
-        signals.add(`share_grant:${seg}`)
-      }
+      if (SHARE_LIST_KEYS.has(seg) && nv.length > 0 && !/^(?:false|0|no|off|none|null|private|owner)$/.test(nv)) signals.add(`share_grant:${seg}`)
     } else if (Array.isArray(node)) {
       if (SHARE_LIST_KEYS.has(seg) && node.length > 0) signals.add(`share_list:${seg}`)
       for (const item of node.slice(0, 32)) walk(item, seg, depth + 1)
@@ -178,11 +190,7 @@ export function detectShareOrGrantSignals(exchange: FactExchange, includeRespons
     }
   }
   const qIdx = exchange.pathAndQuery.indexOf('?')
-  if (qIdx >= 0) {
-    for (const [k, v] of new URLSearchParams(exchange.pathAndQuery.slice(qIdx + 1).split('#', 1)[0] ?? '').entries()) {
-      walk(v, k, 1)
-    }
-  }
+  if (qIdx >= 0) for (const [k, v] of new URLSearchParams(exchange.pathAndQuery.slice(qIdx + 1).split('#', 1)[0] ?? '').entries()) walk(v, k, 1)
   walk(exchange.requestJson, '', 0)
   if (includeResponse) walk(exchange.responseJson, '', 0)
   return [...signals]
@@ -246,12 +254,8 @@ export function verifyControlBeforeProbe(graph: EvidenceFactGraph, query: Contro
   if (!ctrl || !probe || ctrl.exchangeId === probe.exchangeId) return fail('missing_control_or_probe', 'control_before_probe')
   if (!ctrl.cleanSession) return fail('dirty_control_session', 'control_before_probe')
   if (ctrl.seq >= probe.seq) return fail('control_not_before_probe', 'control_before_probe')
-  if (query.anchorSeq !== undefined && query.anchorSeq !== null && ctrl.seq <= query.anchorSeq) {
-    return fail('control_precedes_anchor', 'control_before_probe')
-  }
-  if (ctrl.origin !== probe.origin || ctrl.operationKey !== probe.operationKey) {
-    return fail('control_operation_mismatch', 'control_before_probe')
-  }
+  if (query.anchorSeq !== undefined && query.anchorSeq !== null && ctrl.seq <= query.anchorSeq) return fail('control_precedes_anchor', 'control_before_probe')
+  if (ctrl.origin !== probe.origin || ctrl.operationKey !== probe.operationKey) return fail('control_operation_mismatch', 'control_before_probe')
   const wantObj = normToken(query.targetObjectId)
   if (wantObj && !ctrl.objectIds.includes(wantObj)) return fail('control_object_mismatch', 'control_before_probe')
   if (query.requireNamedPersona && ctrl.isAnonymous) return fail('control_anonymous_disallowed', 'control_before_probe')
@@ -262,13 +266,10 @@ export function verifyControlBeforeProbe(graph: EvidenceFactGraph, query: Contro
     return fail('control_matches_anchor_persona', 'control_before_probe')
   }
   if (query.expectPrivilegedControl) {
-    return isSubstantiveSuccess(ctrl)
-      ? pass('control_before_probe_verified')
-      : fail('privileged_control_not_substantive', 'control_before_probe')
+    return isSubstantiveSuccess(ctrl) ? pass('control_before_probe_verified') : fail('privileged_control_not_substantive', 'control_before_probe')
   }
   return isAuthDenied(ctrl) || (query.allowSightedNotFound === true && isNotFoundOutcome(ctrl))
-    ? pass('control_before_probe_verified')
-    : fail('control_not_denied', 'control_before_probe')
+    ? pass('control_before_probe_verified') : fail('control_not_denied', 'control_before_probe')
 }
 
 function containsMarkerInInnermostObject(node: unknown, markerLow: string, targetId: string, inherited: readonly string[] = [], depth = 0): boolean {
@@ -277,10 +278,8 @@ function containsMarkerInInnermostObject(node: unknown, markerLow: string, targe
   if (typeof node === 'string' || typeof node === 'number') return String(node).toLowerCase().includes(markerLow) && inherited.includes(targetId)
   if (typeof node !== 'object') return false
   const rec = node as Record<string, unknown>
-  const ownIds = Object.entries(rec)
-    .filter(([k, v]) => isObjectIdKey(k) && (typeof v === 'string' || typeof v === 'number'))
-    .map(([, v]) => normToken(String(v)))
-    .filter(Boolean)
+  const ownIds = Object.entries(rec).filter(([k, v]) => isObjectIdKey(k) && (typeof v === 'string' || typeof v === 'number'))
+    .map(([, v]) => normToken(String(v))).filter(Boolean)
   const active = ownIds.length > 0 ? ownIds : inherited
   return Object.values(rec).some(v => containsMarkerInInnermostObject(v, markerLow, targetId, active, depth + 1))
 }
@@ -322,9 +321,7 @@ export function verifyTargetBoundReadback(graph: EvidenceFactGraph, query: Targe
   if (!isSubstantiveSuccess(rb)) return fail('readback_not_substantive', 'target_bound_readback')
   const marker = (query.expectedMarker ?? '').trim()
   if (marker.length < 4) return fail('missing_readback_marker', 'target_bound_readback')
-  if (query.requireMintedMarker && !graph.mintedCanaries.some(c => c.value === marker)) {
-    return fail('unminted_readback_marker', 'target_bound_readback')
-  }
+  if (query.requireMintedMarker && !graph.mintedCanaries.some(c => c.value === marker)) return fail('unminted_readback_marker', 'target_bound_readback')
   const markerLow = marker.toLowerCase()
   const allowed = new Set([probe.exchangeId, rb.exchangeId, ...(query.allowedMarkerExchangeIds ?? [])])
   for (const ex of graph.exchanges) {
@@ -333,8 +330,7 @@ export function verifyTargetBoundReadback(graph: EvidenceFactGraph, query: Targe
     }
   }
   return containsMarkerInInnermostObject(rb.responseJson, markerLow, wantObj)
-    ? pass('target_bound_readback_verified')
-    : fail('readback_innermost_object_mismatch', 'target_bound_readback')
+    ? pass('target_bound_readback_verified') : fail('readback_innermost_object_mismatch', 'target_bound_readback')
 }
 
 /** Exhaustive dispatcher for declarative clause evaluation over an `EvidenceFactGraph`. */

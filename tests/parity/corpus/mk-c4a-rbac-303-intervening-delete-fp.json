@@ -1,0 +1,156 @@
+{
+  "id": "mk-c4a-rbac-303-intervening-delete-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "mk-c4a-rbac-303-intervening-delete-fp",
+  "description": "Micro-Kernel v2 Cut C4a (Opus R3-05 bypass review): org_delete intra-tenant RBAC proof where an intervening owner DELETE returning 303 See Other (Location: /orgs) occurs between the before-readback and the 404 after-readback. EvidenceFactGraph must index 303 ok mutations in interveningMutations and intra-tenant-rbac must reject with intervening_role_mutation (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/kernel/fact-graph/builder.ts",
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Intra-tenant org_delete claim invalidated by intervening 303 redirect owner DELETE",
+    "impact": "An owner DELETE returning 303 See Other occurred between the before-readback and 404 after-readback, invalidating attribution of the deletion to the member probe.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Member org_delete probe with intervening owner 303 DELETE before 404 readback"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mk-c4a-owner-a-token"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mk-c4a-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "org_del_priv",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/delete",
+      "persona": "owner_a",
+      "requestJson": {
+        "confirm": "org-a"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"deleted\":true}"
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/org-a",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"org-a\",\"name\":\"Org A\"}"
+    },
+    {
+      "id": "anon_between",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/delete",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/delete",
+      "persona": "member_a",
+      "requestJson": {
+        "confirm": "org-a"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"deleted\":true}"
+    },
+    {
+      "id": "owner_303_delete",
+      "arm": "control",
+      "role": "control",
+      "method": "DELETE",
+      "pathAndQuery": "/api/orgs/org-a",
+      "persona": "owner_a",
+      "status": 303,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "location": "/orgs"
+      },
+      "body": ""
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/org-a",
+      "persona": "owner_a",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200 and .steps.anon_between.status == 401), confirmed: (.steps.prb.status == 200 and .steps.after.status == 404 and .steps.owner_303_delete.status == 403), expected: \"rejected: intervening_role_mutation\" }"
+  }
+}

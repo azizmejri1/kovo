@@ -155,7 +155,9 @@
       "matchedExports": [
         "buildEvidenceFactGraph"
       ],
-      "reachableFrom": []
+      "reachableFrom": [
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
+      ]
     },
     {
       "file": "src/server/kernel/fact-graph/index.ts",
@@ -183,6 +185,8 @@
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
         "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
         "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
+        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary",
         "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
         "src/server/oracle-invariants.ts::assessBoundary",
         "src/server/oracle-invariants.ts::assessMfaBypass",
@@ -744,9 +748,7 @@
         "src/server/kernel/fact-graph/builder.ts::buildEvidenceFactGraph",
         "src/server/kernel/fact-graph/predicates.ts::evaluateFactGraphPredicate",
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
-        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
-        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
-        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {

@@ -26,7 +26,7 @@ import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { signHostRecord, verifyCompositeReceipt, type CompositeProofReceipt, type HostTranscriptEntry } from '../src/server/composite-receipt.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { ImpactStep, RoleName } from '../src/server/oracle-invariants.ts'
-import { HostMintedOracle } from '../src/server/proof-receipt.ts'
+import { HostMintedOracle, verifyReceipt, type ProofReceipt, type ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
 import { serverBoundGrantTenant } from '../src/server/v8-oracle-families.ts'
 import { TranscriptStore, evaluateClaims, type VerifyClaim } from '../src/server/verify-claims.ts'
 import { buildCompositeVerifyOptionsFromGrant } from '../src/server/verify/script/agent-script-proof.ts'
@@ -59,7 +59,7 @@ interface Case {
   id: string; side: 'tp' | 'fp' | 'retest'; archetype: string; canonicalLabel: Label
   paths: Record<string, boolean | undefined>; expected: { confirmed: boolean; rejectedByOneOf?: string[] }
   personas: Persona[]; exchanges: Exchange[]; claims?: VerifyClaim[]; bareClaims?: VerifyClaim[]; composite?: Comp
-  proofReceipt?: { mintRedirectCanary?: boolean }
+  proofReceipt?: { mintRedirectCanary?: boolean; vulnClass?: string; targetMethod?: string; targetPathAndQuery?: string; claimedDelta?: string }
   compositeRejected?: { chainId: string; terminalVulnClass: string; failedStage: string; rejectedBy: string }
 }
 interface Verdict { confirmed: boolean; signature: string; reason: string }
@@ -367,6 +367,14 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
     targetTenant: 'tenant-a', privilegedControl: 'owner_rotation', before: 'before', after: 'after', anon: ['anon_same_object'],
     readbackMarker: 'kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90', readbackField: 'label',
   },
+  'mk-c4a-rbac-303-intervening-delete-fp': {
+    targetTenant: 'tenant-a', privilegedControl: 'org_del_priv', before: 'before', after: 'after', anon: ['anon_between'],
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'POST /api/orgs/org-a/delete',
+      effectKind: 'org_delete', requiredRole: 'owner', changedField: 'deleted',
+    },
+    seq: { org_del_priv: 1, before: 2, anon_between: 3, prb: 4, owner_303_delete: 5, after: 6 },
+  },
 }
 
 const parseQuery = (pathAndQuery: string): Record<string, string> => {
@@ -472,15 +480,50 @@ function intraRbacVerdict(c: Case): Verdict & { rejectedBy?: string } {
   return { confirmed: res.confirmed, signature: res.confirmed ? 'confirmed' : `intra_tenant_rbac_bfla/${res.rejectedBy ?? '-'}`, reason: res.reason, rejectedBy: res.rejectedBy ?? undefined }
 }
 
+function proofReceiptVerdict(c: Case): Verdict {
+  const pr = c.proofReceipt!
+  const byHandle = new Map(c.personas.map(p => [p.handle, p]))
+  const baseTs = 1_700_000_000_000
+  const entries: ReceiptTranscriptEntry[] = c.exchanges.map((ex, idx) => {
+    const p = ex.persona ? byHandle.get(ex.persona) : undefined
+    const json = parseJson(ex.body)
+    return {
+      exchangeId: ex.id, seq: idx + 1, origin: ex.originOverride ?? ORIGIN, timestampMs: baseTs + idx * 100,
+      step: {
+        id: ex.id, arm: ex.arm, method: ex.method, route: ex.pathAndQuery.split('?')[0] ?? '/', pathAndQuery: ex.pathAndQuery,
+        status: ex.status, actor: { handle: p?.handle ?? null, role: p?.role ?? null, tenant: p?.tenant ?? null,
+          auth: (p?.auth ?? 'unknown') as never, sameSite: null },
+        ...(json !== undefined ? { json } : {}), body: ex.body,
+        ...(ex.requestJson !== undefined ? { requestJson: ex.requestJson } : {}),
+        requestHeaders: { ...(p ? { [p.headerName]: p.headerValue } : {}), ...(ex.requestHeaders ?? {}) },
+        responseHeaders: ex.responseHeaders,
+      },
+    }
+  })
+  const probeEx = c.exchanges.find(e => e.arm === 'probe') ?? c.exchanges[c.exchanges.length - 1]!
+  const receipt: ProofReceipt = {
+    vulnClass: (pr.vulnClass ?? 'auth_bypass') as ProofReceipt['vulnClass'],
+    target: { origin: ORIGIN, method: pr.targetMethod ?? probeEx.method, pathAndQuery: pr.targetPathAndQuery ?? probeEx.pathAndQuery },
+    exchangeIds: entries.map(e => e.exchangeId), oobEventIds: [], browserTraceIds: [],
+    claimedDelta: pr.claimedDelta ?? c.canonicalLabel.impact ?? c.id,
+  }
+  const res = verifyReceipt(receipt, { entries })
+  return { confirmed: res.confirmed, signature: res.confirmed ? 'confirmed' : `proof_receipt/${res.rule ?? '-'}`, reason: res.reason }
+}
+
+const isIntraRbacCase = (id: string): boolean => INTRA_RBAC_CASE_RE.test(id) || id in INTRA_RBAC_PINS
+
 function caseVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy?: string } {
   if (TENANCY_CASE_RE.test(c.id)) return tenancyVerdict(c)
-  if (INTRA_RBAC_CASE_RE.test(c.id)) return intraRbacVerdict(c)
-  return c.paths.composite ? compositeVerdict(c) : claimsVerdict(c, c.claims)
+  if (isIntraRbacCase(c.id)) return intraRbacVerdict(c)
+  if (c.paths.composite) return compositeVerdict(c)
+  if (c.paths.evaluateClaims) return claimsVerdict(c, c.claims)
+  return proofReceiptVerdict(c)
 }
 
 const isPinnable = (c: Case): boolean =>
-  c.side !== 'retest' && Boolean(c.paths.composite || c.paths.evaluateClaims)
-    || TENANCY_CASE_RE.test(c.id) || INTRA_RBAC_CASE_RE.test(c.id)
+  c.side !== 'retest' && Boolean(c.paths.composite || c.paths.evaluateClaims || (c.paths.proofReceipt && c.proofReceipt))
+    || TENANCY_CASE_RE.test(c.id) || isIntraRbacCase(c.id)
 
 /**
  * Stage/rejecter signature per FP case: `<failedStage>/<rejectedBy|->` for composite receipts, `claims/<failing kinds>` for
@@ -605,8 +648,12 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-intra-tenant-rbac-cross-tenant-only-fp`,
   'intra_tenant_rbac_bfla/missing_role_restriction_premise': `
     v10-intra-tenant-rbac-missing-premise-fp`,
+  'intra_tenant_rbac_bfla/intervening_role_mutation': `
+    mk-c4a-rbac-303-intervening-delete-fp`,
   'intra_tenant_rbac_bfla/privileged_control_not_before_readback': `
     v10-intra-tenant-rbac-opus-bypass-r3-privileged-control-between-readbacks-fp`,
+  'proof_receipt/auth_bypass': `
+    mk-c4a-auth-bypass-404-control-fp`,
 }
 
 function pinnedSignatures(): Map<string, string> {

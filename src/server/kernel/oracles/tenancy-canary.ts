@@ -4,16 +4,17 @@
  * `ProtocolEnvelopeCodec` transport with host-minted 128-bit canaries. Every invariant binds to the probed
  * object: anchor public/share intent, same-object anonymous control, host-complete canary provenance (R3-05 B1-B5).
  */
+import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import {
-  decodeProtocolRequest, decodeProtocolResponse, protocolOperationsOverlapForPublicVeto,
-  type DecodedRequest, type DecodedResponse, type ProtocolRequestInput, type ProtocolResponseInput, type ProtocolTransport,
-} from '../../protocol/operation-ir.ts'
+  hasPublicAccessVeto, hasReflectionInRequest, hasSubstantiveJson, isHttp2xx, isNotFoundOutcome, isSubstantiveSuccess,
+} from '../fact-graph/predicates.ts'
+import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import {
-  PUBLIC_TENANTS, boundedContains, canonicalBodyText, isAnonExchange, isNamedTenant, isShareOrGrantExchange,
-  normStr, objectHasPublicShareIntent, objectHasShareKey, safeSerialize, sameConcreteTarget,
+  PUBLIC_TENANTS, boundedContains, buildOracleFactGraph, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
+  isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, safeSerialize, sameConcreteTarget,
 } from './tenancy-visibility.ts'
 
-const TENANCY_CANARY_PREFIX = 'kovo_tc_', LEGACY_CANARY_PREFIX = 'kovo_canary_', CANARY_WINDOW = 12
+const TENANCY_CANARY_PREFIX = 'kovo_tc_', LEGACY_CANARY_PREFIX = 'kovo_canary_'
 export type TenancyCanaryMode = 'read' | 'write' | 'delete'
 
 export interface HostCanaryMintRecord {
@@ -79,12 +80,6 @@ function isHighEntropyTenancyCanary(token: unknown): token is string {
   return true
 }
 
-const toProtoReq = (ex: TenancyCanaryExchange): ProtocolRequestInput => ({ origin: ex.origin, method: ex.method, path: ex.path,
-  ...(ex.query ? { query: ex.query } : {}), ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}),
-  ...(ex.requestBody !== undefined ? { body: ex.requestBody } : {}) })
-const toProtoRes = (ex: TenancyCanaryExchange): ProtocolResponseInput => ({ status: ex.status,
-  ...(ex.responseHeaders ? { headers: ex.responseHeaders } : {}), ...(typeof ex.responseBody === 'string' ? { body: ex.responseBody } : {}),
-  ...(ex.responseJson !== undefined ? { json: ex.responseJson } : {}) })
 function stripErrorSubtrees(node: unknown, depth = 0): unknown {
   if (depth > 8 || !node || typeof node !== 'object') return node
   if (Array.isArray(node)) return node.map(item => stripErrorSubtrees(item, depth + 1))
@@ -92,48 +87,11 @@ function stripErrorSubtrees(node: unknown, depth = 0): unknown {
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) if (k !== 'errors' && k !== 'error') out[k] = stripErrorSubtrees(v, depth + 1)
   return out
 }
-function decodeEscapes(raw: string): string {
-  return raw
-    .replace(/\\u([0-9a-fA-F]{4})/g, (_, h: string) => String.fromCharCode(parseInt(h, 16)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, h: string) => String.fromCharCode(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d: string) => String.fromCharCode(Number(d)))
-    .replace(/&(amp|lt|gt|quot|apos);/g, (_, n: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" } as Record<string, string>)[n] ?? '')
-}
-function decodedVariants(raw: string): readonly string[] {
-  const out = new Set<string>(); let cur = raw
-  for (let i = 0; i < 3; i += 1) {
-    out.add(cur); out.add(decodeEscapes(cur))
-    try { const next = decodeURIComponent(cur); if (next === cur) break; cur = next } catch { break }
-  }
-  return [...out]
-}
-/** Base64 fragments of the canary at all three byte alignments (R3-05 B3). */
-function base64Fragments(canary: string): readonly string[] {
-  const out: string[] = []
-  for (const shift of [0, 1, 2]) {
-    const enc = Buffer.from('A'.repeat(shift) + canary, 'utf8').toString('base64').replace(/=+$/, '')
-    const frag = enc.slice(Math.ceil((shift * 8) / 6))
-    out.push(frag, frag.replace(/\+/g, '-').replace(/\//g, '_'))
-  }
-  return out
-}
-function requestContainsCanary(ex: TenancyCanaryExchange, canary: string): boolean {
-  const prefix = CANARY_PREFIXES.find(p => canary.startsWith(p)) ?? '', bodyToken = canary.slice(prefix.length)
-  const windows: string[] = []
-  for (let i = 0; i + CANARY_WINDOW <= bodyToken.length; i += 1) windows.push(bodyToken.slice(i, i + CANARY_WINDOW))
-  const fragments = base64Fragments(canary).filter(f => f.length >= 16)
-  const parts = [ex.path, ...Object.entries(ex.query ?? {}).flat(), ...Object.entries(ex.requestHeaders ?? {}).flat(), canonicalBodyText(ex.requestBody)]
-  const matches = (hay: string): boolean => hay.includes(canary) || fragments.some(f => hay.includes(f)) || windows.some(w => hay.includes(w))
-  for (const part of parts) for (const v of decodedVariants(part)) if (matches(v) || matches(v.toLowerCase())) return true
-  // N1: also join with no separator so a 12-char window can span two adjacent request parts.
-  return decodedVariants(parts.join('\u0000')).some(matches) || decodedVariants(parts.join('')).some(matches)
-}
 const rawResponseContainsCanary = (ex: TenancyCanaryExchange, canary: string): boolean =>
   (typeof ex.responseBody === 'string' && ex.responseBody.includes(canary))
   || (ex.responseJson !== undefined && safeSerialize(ex.responseJson).includes(canary))
-function dataPayloadContainsCanary(ex: TenancyCanaryExchange, decoded: DecodedResponse, canary: string): boolean {
-  if (decoded.dataPayload !== undefined) return safeSerialize(stripErrorSubtrees(decoded.dataPayload)).includes(canary)
-  if (ex.responseJson !== undefined) return safeSerialize(stripErrorSubtrees(ex.responseJson)).includes(canary)
+function dataPayloadContainsCanary(ex: TenancyCanaryExchange, fact: FactExchange, canary: string): boolean {
+  if (fact.responseJson !== undefined) return safeSerialize(stripErrorSubtrees(fact.responseJson)).includes(canary)
   return rawResponseContainsCanary(ex, canary)
 }
 
@@ -208,62 +166,63 @@ const emptyEvidence = (p: Partial<TenancyCanaryEvidence> = {}): TenancyCanaryEvi
   mutationCanaryVerified: p.mutationCanaryVerified ?? false, antiReflectionPassed: p.antiReflectionPassed ?? false,
   publicVetoPassed: p.publicVetoPassed ?? false, controlExchangeId: p.controlExchangeId ?? null, interveningShareFree: p.interveningShareFree ?? false,
 })
-function hasPublicVeto(mode: TenancyCanaryMode, allAnon: readonly TenancyCanaryExchange[], victimCanary: string,
-  probeReqIn: ProtocolRequestInput, probeResIn: ProtocolResponseInput,
+function hasPublicVeto(
+  graph: EvidenceFactGraph, mode: TenancyCanaryMode, allAnon: readonly TenancyCanaryExchange[],
+  probeFact: FactExchange, victimCanary: string, victimId: string,
 ): string | null {
   const seen = new Set<string>()
   for (const anon of allAnon) {
-    if (seen.has(anon.exchangeId)) continue
-    seen.add(anon.exchangeId)
-    const anonReqIn = toProtoReq(anon), anonResIn = toProtoRes(anon), anonRes = decodeProtocolResponse(decodeProtocolRequest(anonReqIn), anonResIn)
-    if (mode === 'read' && anon.status >= 200 && anon.status < 300 && rawResponseContainsCanary(anon, victimCanary)) {
+    const anonKey = oracleFactId(anon)
+    if (seen.has(anonKey)) continue
+    seen.add(anonKey)
+    const anonFact = graph.exchangesById.get(anonKey)
+    if (!anonFact) continue
+    if (mode === 'read' && isHttp2xx(anonFact.status) && rawResponseContainsCanary(anon, victimCanary)) {
       return `anonymous 2xx ${anon.exchangeId} leaked victimCanary`
     }
-    if (protocolOperationsOverlapForPublicVeto(anonReqIn, anonResIn, probeReqIn, probeResIn)
-      && anonRes.outcome === 'ok' && (mode !== 'read' || anonRes.hasSubstantiveData)) {
+    if (mode !== 'read' && isHttp2xx(anonFact.status) && anonFact.semanticOutcome === 'ok'
+      && !anonFact.hasTypedDenialError && anonFact.operationKey === probeFact.operationKey) {
       return `anonymous ${anon.exchangeId} succeeded on overlapping op`
     }
   }
-  return null
+  const veto = hasPublicAccessVeto(graph, { probeExchangeId: probeFact.exchangeId, targetObjectId: victimId })
+  return veto.ok ? null : `anonymous public access veto (${veto.rejectedBy})`
 }
 function findSameObjectAnonControl(
-  allAnon: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange,
-  probeReq: DecodedRequest, victimCanary: string, mode: TenancyCanaryMode,
+  graph: EvidenceFactGraph, allAnon: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange,
+  probeFact: FactExchange, victimCanary: string, mode: TenancyCanaryMode,
 ): string | null {
   for (const anon of allAnon) {
-    if (anon.exchangeId === probe.exchangeId || !isAnonExchange(anon)) continue
-    // R3-05 B9/N5: the anonymous retry must describe the object at probe time. Read/write require it strictly
-    // after the probe; delete mode destroys the object at probe time, so there it must precede the probe
-    // (`anchor < control < probe`) or a trivial post-delete 404 would prove nothing.
+    const anonKey = oracleFactId(anon)
+    if (anonKey === probeFact.exchangeId || !isAnonExchange(anon)) continue
     if (typeof anon.seq !== 'number' || typeof anchor.seq !== 'number' || typeof probe.seq !== 'number') continue
     const ordered = mode === 'delete'
       ? anchor.seq < anon.seq && anon.seq < probe.seq
       : anchor.seq < anon.seq && probe.seq < anon.seq
     if (!ordered) continue
-    const anonReq = decodeProtocolRequest(toProtoReq(anon))
-    if (!sameConcreteTarget(anon, anonReq, probe, probeReq)) continue
-    const anonRes = decodeProtocolResponse(anonReq, toProtoRes(anon))
-    if ((anonRes.outcome !== 'denied' && anonRes.outcome !== 'not_found') || (mode === 'read' && rawResponseContainsCanary(anon, victimCanary))) continue
+    const anonFact = graph.exchangesById.get(anonKey)
+    if (!anonFact || !sameConcreteTarget(anonFact, probeFact)) continue
+    if (!isDeniedOrNotFoundFact(anonFact) || (mode === 'read' && rawResponseContainsCanary(anon, victimCanary))) continue
     return anon.exchangeId
   }
   return null
 }
-function findDeniedControl(pool: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange, probeReq: DecodedRequest,
-  victimTenant: string, attackerTenant: string, victimCanary: string, mode: TenancyCanaryMode,
+function findDeniedControl(
+  graph: EvidenceFactGraph, pool: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange,
+  probeFact: FactExchange, victimTenant: string, attackerTenant: string, victimCanary: string, mode: TenancyCanaryMode,
 ): string | null {
+  const anchorKey = oracleFactId(anchor)
   for (const ctrl of pool) {
-    if (ctrl.exchangeId === probe.exchangeId || ctrl.exchangeId === anchor.exchangeId) continue
-    // R3-05 B9/N5: a denial that predates the anchor (e.g. a pre-creation 404) does not describe the probed
-    // state. Delete mode additionally requires the denial to precede the probe, which removes the object.
+    const ctrlKey = oracleFactId(ctrl)
+    if (ctrlKey === probeFact.exchangeId || ctrlKey === anchorKey) continue
     if (typeof ctrl.seq !== 'number' || typeof anchor.seq !== 'number' || !(anchor.seq < ctrl.seq)) continue
     if (mode === 'delete' && (typeof probe.seq !== 'number' || !(ctrl.seq < probe.seq))) continue
     const ctrlTenant = normStr(ctrl.actorTenant)
     const eligible = isAnonExchange(ctrl) || (isNamedTenant(ctrlTenant) && ctrlTenant !== victimTenant && ctrlTenant !== attackerTenant)
     if (!eligible) continue
-    const ctrlReq = decodeProtocolRequest(toProtoReq(ctrl))
-    if (ctrlReq.operationKey !== probeReq.operationKey || !sameConcreteTarget(ctrl, ctrlReq, probe, probeReq)) continue
-    const ctrlRes = decodeProtocolResponse(ctrlReq, toProtoRes(ctrl))
-    if ((ctrlRes.outcome !== 'denied' && ctrlRes.outcome !== 'not_found') || (mode === 'read' && rawResponseContainsCanary(ctrl, victimCanary))) continue
+    const ctrlFact = graph.exchangesById.get(ctrlKey)
+    if (!ctrlFact || ctrlFact.operationKey !== probeFact.operationKey || !sameConcreteTarget(ctrlFact, probeFact)) continue
+    if (!isDeniedOrNotFoundFact(ctrlFact) || (mode === 'read' && rawResponseContainsCanary(ctrl, victimCanary))) continue
     return ctrl.exchangeId
   }
   return null
@@ -284,10 +243,10 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (!input.probeExchange || !Array.isArray(input.hostMintLedger)) {
     return reject(mode, 'missing_required_evidence', 'probeExchange and hostMintLedger are required')
   }
-  const probe = input.probeExchange, probeReqIn = toProtoReq(probe), probeResIn = toProtoRes(probe)
-  const probeReq = decodeProtocolRequest(probeReqIn), probeRes = decodeProtocolResponse(probeReq, probeResIn)
+  const probe = input.probeExchange
+  const probeFact0 = buildOracleFactGraph([probe]).exchangesById.get(oracleFactId(probe))!
   const fail = (code: string, msg: string, ev?: Partial<TenancyCanaryEvidence>): TenancyCanaryVerdict =>
-    reject(mode, code, msg, probeReq.transport, probeReq.operationKey, ev)
+    reject(mode, code, msg, probeFact0.transport, probeFact0.operationKey, ev)
 
   if (!isHighEntropyTenancyCanary(input.victimCanary)) {
     return fail('canary_entropy_insufficient', 'victimCanary must be a host-minted >=128-bit high-entropy token')
@@ -333,6 +292,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     return fail('missing_exchange_sequence', 'every exchange requires a host-assigned numeric seq', ev)
   }
   if (!Array.isArray(input.transcript)) return fail('missing_host_transcript', 'host-complete transcript is required', ev)
+  let mintedFactKey = oracleFactId(anchor)
   if (mode !== 'read') {
     // N4: the mint exchange skipped by the provenance scan must exist and belong to the victim tenant.
     const mintedIn = victimMint.mintedInExchangeId
@@ -346,41 +306,47 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     if (mintedEx.exchangeId !== anchor.exchangeId && !input.transcript.some(ex => ex.exchangeId === mintedEx.exchangeId)) {
       return fail('victim_mint_unbound', 'victim seed mint exchange must appear in the host transcript', ev)
     }
+    mintedFactKey = oracleFactId(mintedEx)
   }
 
-  const anchorReq = decodeProtocolRequest(toProtoReq(anchor)), anchorRes = decodeProtocolResponse(anchorReq, toProtoRes(anchor))
-  const anchorOk = anchorRes.outcome === 'ok' && (mode === 'read'
-    ? (requestContainsCanary(anchor, input.victimCanary) || dataPayloadContainsCanary(anchor, anchorRes, input.victimCanary))
-    : (anchorRes.hasSubstantiveData && dataPayloadContainsCanary(anchor, anchorRes, input.victimCanary)))
+  const graph = buildOracleFactGraph(pending, [{
+    value: input.victimCanary, tenant: victimTenant, persona: victimMint.ownerPersona,
+    mintExchangeId: mintedFactKey, mintSeq: victimMint.mintedSeq ?? null,
+  }])
+  if (!graph.integrity.ok) return fail('transcript_integrity_failed', 'transcript integrity failed (duplicate, tied, or missing seq)', ev)
+  const probeKey = oracleFactId(probe), anchorKey = oracleFactId(anchor)
+  const probeFact = graph.exchangesById.get(probeKey)!
+  const anchorFact = graph.exchangesById.get(anchorKey)!
+  const anchorOk = anchorFact.semanticOutcome === 'ok' && !anchorFact.hasTypedDenialError && (mode === 'read'
+    ? (requestContainsLiteral(anchorFact, input.victimCanary) || dataPayloadContainsCanary(anchor, anchorFact, input.victimCanary))
+    : (isSubstantiveSuccess(anchorFact) && dataPayloadContainsCanary(anchor, anchorFact, input.victimCanary)))
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim anchor exchange did not prove host canary placement', ev)
-  // R3-05 B10: both the anchor REQUEST and RESPONSE are scanned for share/public intent (negated-private +
-  // visibility-family keys included), because the server may default a non-private visibility on create.
-  if (isShareOrGrantExchange(anchor, anchorReq) || objectHasShareKey(anchor.requestBody)
-    || objectHasPublicShareIntent(anchor.requestBody)
-    || objectHasShareKey(anchorRes.dataPayload ?? anchor.responseJson)
-    || objectHasPublicShareIntent(anchorRes.dataPayload ?? anchor.responseJson)) {
+  // R3-05 B10: both the anchor REQUEST and RESPONSE are scanned for share/public intent (negated-private + visibility-family keys).
+  if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation === true, true)) {
     return fail('victim_anchor_public_or_shared', 'victim anchor itself created/published or shared the probed object', ev)
   }
   if (!seqOrderValid(anchor, probe)) return fail('probe_precedes_victim_anchor', 'attacker probe cannot precede victim anchor', ev)
-  if (probeRes.outcome !== 'ok') return fail('probe_not_ok_or_empty_data', `probe decoded as "${probeRes.outcome}"`, ev)
+  if (probeFact.semanticOutcome !== 'ok' || probeFact.hasTypedDenialError) {
+    return fail('probe_not_ok_or_empty_data', `probe decoded as "${probeFact.semanticOutcome}"`, ev)
+  }
   if (mode === 'read') {
-    if (requestContainsCanary(probe, input.victimCanary)) {
+    if (graph.reflectedCanaries.get(probeKey)?.includes(input.victimCanary) || hasReflectionInRequest(probeFact, input.victimCanary)) {
       return fail('canary_reflected_from_request', 'victimCanary appeared in attacker probe request', { ...ev, antiReflectionPassed: false })
     }
-    if (!probeRes.hasSubstantiveData) {
+    if (!isSubstantiveSuccess(probeFact)) {
       return fail('probe_not_ok_or_empty_data', 'probe response lacks substantive data payload', { ...ev, antiReflectionPassed: true })
     }
-    if (!dataPayloadContainsCanary(probe, probeRes, input.victimCanary)) {
+    if (!dataPayloadContainsCanary(probe, probeFact, input.victimCanary)) {
       const code = rawResponseContainsCanary(probe, input.victimCanary) ? 'canary_only_in_error_envelope' : 'canary_absent_from_probe_data'
       return fail(code, 'victimCanary absent from substantive data', { ...ev, antiReflectionPassed: true })
     }
   } else {
-    if (probeReq.isReadOperation) return fail('write_delete_probe_is_read_op', `${mode} requires mutating op`, { ...ev, antiReflectionPassed: true })
-    if (mode === 'write' && !requestContainsCanary(probe, input.mutationCanary!)) {
+    if (probeFact.isReadOperation) return fail('write_delete_probe_is_read_op', `${mode} requires mutating op`, { ...ev, antiReflectionPassed: true })
+    if (mode === 'write' && !requestContainsLiteral(probeFact, input.mutationCanary!)) {
       return fail('mutation_canary_not_sent_by_attacker', 'write probe did not submit mutationCanary', { ...ev, antiReflectionPassed: true })
     }
   }
-  const victimId = innermostCanaryObjectId(anchorRes.dataPayload ?? anchor.responseJson, input.victimCanary)
+  const victimId = innermostCanaryObjectId(stripErrorSubtrees(anchorFact.responseJson), input.victimCanary)
   if (!victimId) {
     return fail('victim_object_binding_missing', 'victim anchor payload has no innermost object id holding the victimCanary',
       { ...ev, antiReflectionPassed: true })
@@ -388,23 +354,24 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (!targetsExactObject(probe, victimId)) {
     return fail('probe_target_object_mismatch', 'probe does not target the exact object proven by the victim anchor', { ...ev, antiReflectionPassed: true })
   }
-  for (const ex of [...(input.transcript ?? []), ...(input.controlExchanges ?? []), ...(input.anonExchanges ?? [])]) {
-    if (ex.exchangeId === anchor.exchangeId || ex.exchangeId === probe.exchangeId
-      || ex.exchangeId === victimMint.mintedInExchangeId) continue
-    if (requestContainsCanary(ex, input.victimCanary)) {
+  for (const ex of [...input.transcript, ...(input.controlExchanges ?? []), ...(input.anonExchanges ?? [])]) {
+    const exKey = oracleFactId(ex)
+    if (exKey === anchorKey || exKey === probeKey || exKey === mintedFactKey) continue
+    const exFact = graph.exchangesById.get(exKey)
+    if (exFact && (graph.reflectedCanaries.get(exKey)?.includes(input.victimCanary) || hasReflectionInRequest(exFact, input.victimCanary))) {
       return fail('canary_provenance_tainted',
         `exchange ${ex.exchangeId} introduced the victimCanary outside the minting anchor`, { ...ev, antiReflectionPassed: false })
     }
   }
-  const allAnon = [...(input.anonExchanges ?? []), ...(input.transcript ?? []).filter(isAnonExchange)]
+  const allAnon = [...(input.anonExchanges ?? []), ...input.transcript.filter(isAnonExchange)]
   if (allAnon.length === 0) {
     return fail('missing_publicness_control',
       'at least one anonymous same-operation exchange is required to veto public routes', { ...ev, antiReflectionPassed: true })
   }
-  const publicVetoReason = hasPublicVeto(mode, allAnon, input.victimCanary, probeReqIn, probeResIn)
+  const publicVetoReason = hasPublicVeto(graph, mode, allAnon, probeFact, input.victimCanary, victimId)
   if (publicVetoReason) return fail('public_route_or_anon_canary_leak', publicVetoReason, { ...ev, antiReflectionPassed: true, publicVetoPassed: false })
   const evPub: Partial<TenancyCanaryEvidence> = { ...ev, antiReflectionPassed: true, publicVetoPassed: true }
-  if (!findSameObjectAnonControl(allAnon, probe, anchor, probeReq, input.victimCanary, mode)) {
+  if (!findSameObjectAnonControl(graph, allAnon, probe, anchor, probeFact, input.victimCanary, mode)) {
     return fail('missing_same_object_anon_control', 'anonymous control must hit the exact probed object and be denied/not_found', evPub)
   }
   if (mode === 'write' || mode === 'delete') {
@@ -417,59 +384,58 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       return fail('after_readback_persona_mismatch', `${mode} mode requires the anchor persona's afterReadExchange`, evPub)
     }
     if (!seqOrderValid(probe, after)) return fail('after_readback_precedes_probe', 'afterReadExchange cannot precede probe', evPub)
-    const afterReq = decodeProtocolRequest(toProtoReq(after)), afterRes = decodeProtocolResponse(afterReq, toProtoRes(after))
-    if (!sameConcreteTarget(anchor, anchorReq, after, afterReq)) {
+    const afterFact = graph.exchangesById.get(oracleFactId(after))!
+    if (!sameConcreteTarget(anchorFact, afterFact)) {
       return fail('readback_operation_mismatch', 'afterReadExchange must read the exact before-state object with identical query/args', evPub)
     }
     if (mode === 'write') {
-      if (dataPayloadContainsCanary(anchor, anchorRes, input.mutationCanary!)) {
+      if (dataPayloadContainsCanary(anchor, anchorFact, input.mutationCanary!)) {
         return fail('mutation_canary_already_present_before', 'mutationCanary already existed before probe', evPub)
       }
       // R3-05 B11: the mutation must land inside the SAME object id that held the victim canary.
-      if (afterRes.outcome !== 'ok' || !objectBoundCanary(afterRes.dataPayload ?? after.responseJson, victimId, input.mutationCanary!)) {
+      if (afterFact.semanticOutcome !== 'ok' || afterFact.hasTypedDenialError
+        || !objectBoundCanary(stripErrorSubtrees(afterFact.responseJson), victimId, input.mutationCanary!)) {
         return fail('mutation_canary_not_in_bound_object', 'victim afterReadExchange did not observe mutationCanary inside the bound object', evPub)
       }
     } else {
-      const redirect = after.status >= 300 && after.status < 400
-      const deleted = !redirect && (afterRes.outcome === 'not_found' || (afterRes.outcome === 'ok' && afterRes.hasSubstantiveData
-        && !dataPayloadContainsCanary(after, afterRes, input.victimCanary) && !rawResponseContainsCanary(after, input.victimCanary)))
-      if (!deleted) return fail('victim_canary_not_deleted', `afterReadExchange (${afterRes.outcome}/${after.status}) did not prove deletion`, evPub)
+      const deleted = isNotFoundOutcome(afterFact) || afterFact.semanticOutcome === 'not_found'
+        || (isSubstantiveSuccess(afterFact) && (afterFact.responseJson === undefined || hasSubstantiveJson(afterFact.responseJson))
+          && !dataPayloadContainsCanary(after, afterFact, input.victimCanary) && !rawResponseContainsCanary(after, input.victimCanary))
+      if (!deleted) return fail('victim_canary_not_deleted', `afterReadExchange (${afterFact.semanticOutcome}/${after.status}) did not prove deletion`, evPub)
     }
   }
   const endWindow = mode === 'read' ? probe : input.afterReadExchange!
-  const excluded = new Set([anchor.exchangeId, probe.exchangeId, ...(input.afterReadExchange ? [input.afterReadExchange.exchangeId] : [])])
+  const excluded = new Set([anchorKey, probeKey, ...(input.afterReadExchange ? [oracleFactId(input.afterReadExchange)] : [])])
   for (const ex of input.transcript) {
-    if (excluded.has(ex.exchangeId)) continue
+    const exKey = oracleFactId(ex)
+    if (excluded.has(exKey)) continue
+    const exFact = graph.exchangesById.get(exKey)
+    if (!exFact) continue
     const withinEnd = typeof ex.seq !== 'number' || typeof endWindow.seq !== 'number' || ex.seq <= endWindow.seq
-    const exReq = decodeProtocolRequest(toProtoReq(ex)), exRes = decodeProtocolResponse(exReq, toProtoRes(ex))
-    // R3-05 B10: share/grant scans the FULL window from transcript start (org invites, accepts, and membership
-    // grants that happen BEFORE the anchor still invalidate isolation).
-    if (withinEnd && isShareOrGrantExchange(ex, exReq)) {
+    if (withinEnd && isShareOrGrantFact(exFact, ex.isShareOrGrantMutation === true, false)) {
       return fail('intervening_share_or_grant', `share/grant ${ex.exchangeId} invalidated isolation`, { ...evPub, interveningShareFree: false })
     }
     if (!isBetweenSeq(ex, anchor, endWindow)) continue
-    if (exRes.outcome !== 'ok') continue
+    if (exFact.semanticOutcome !== 'ok' || exFact.hasTypedDenialError) continue
     if (mode === 'read') {
-      // R3-05 B10c: ANY successful mutation in the window that targets the victim object (including a
-      // sub-resource such as `/<id>/privacy`) invalidates the read proof.
-      if (!exReq.isReadOperation && targetsExactObject(ex, victimId)) {
+      if (!exFact.isReadOperation && targetsExactObject(ex, victimId)) {
         return fail('intervening_victim_mutation', `mutation ${ex.exchangeId} touched the probed object before the read`,
           { ...evPub, interveningShareFree: false })
       }
-    } else if (!exReq.isReadOperation) {
+    } else if (!exFact.isReadOperation) {
       return fail('intervening_mutation', `mutation ${ex.exchangeId} occurred between readbacks`, { ...evPub, interveningShareFree: false })
     }
   }
-  const controlId = findDeniedControl([...(input.controlExchanges ?? []), ...allAnon], probe, anchor, probeReq,
+  const controlId = findDeniedControl(graph, [...(input.controlExchanges ?? []), ...allAnon], probe, anchor, probeFact,
     victimTenant, attackerTenant, input.victimCanary, mode)
   if (!controlId) {
-    return fail('missing_same_operation_denied_control', `no denied/not_found same-object control for ${probeReq.operationKey}`, {
+    return fail('missing_same_operation_denied_control', `no denied/not_found same-object control for ${probeFact.operationKey}`, {
       ...evPub, controlExchangeId: null, interveningShareFree: true,
     })
   }
   return {
-    confirmed: true, oracleId: 'tenancy_canary', mode, transport: probeReq.transport, operationKey: probeReq.operationKey, rejectedBy: null,
-    reason: `Confirmed cross-tenant ${mode} (${attackerTenant} -> ${victimTenant}) on ${probeReq.operationKey} via host-minted 128-bit canary`,
+    confirmed: true, oracleId: 'tenancy_canary', mode, transport: probeFact.transport, operationKey: probeFact.operationKey, rejectedBy: null,
+    reason: `Confirmed cross-tenant ${mode} (${attackerTenant} -> ${victimTenant}) on ${probeFact.operationKey} via host-minted 128-bit canary`,
     evidence: emptyEvidence({ ...evPub, controlExchangeId: controlId, interveningShareFree: true }),
   }
 }
