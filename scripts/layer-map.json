@@ -32,7 +32,8 @@
     "core": {
       "rank": 1,
       "globs": [
-        "src/server/core/**"
+        "src/server/core/**",
+        "src/server/protocol/**"
       ],
       "description": "Pure server primitives (scope, dedupe, codecs, PSL, safety predicates)."
     },
