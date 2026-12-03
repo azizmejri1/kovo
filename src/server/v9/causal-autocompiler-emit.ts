@@ -6,7 +6,8 @@
  * zero prose regexes, zero raw secret values in any emitted artifact.
  */
 import { httpChainReplaySpecSchema } from '../../replay-spec.ts'
-import { classifyPersonaMetadata } from '../persona-privilege.ts'
+import { classifyPersonaMetadata, type PersonaMetadataInput } from '../persona-privilege.ts'
+import { isCrossTenantOwnerPair } from '../verify/script/agent-script-proof.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, isProtocolReadOperation, isSemanticDenial, isSemanticSuccess } from '../protocol/index.ts'
 import type {
   BrokerExchangeRecord, CompiledReplaySpec, ControlDescriptor, DerivedCryptoBindingRecord,
@@ -45,7 +46,7 @@ const isForbiddenPrereqPersona = (
   const termCls = !isAnonPersona(terminalPersona) ? classifyPersonaMetadata({ handle: terminalPersona! }) : null
   const baseCls = !isAnonPersona(basePersona) ? classifyPersonaMetadata({ handle: basePersona! }) : null
   const baseMultiTenant = Boolean(baseCls?.multiTenant || (basePersona && MULTI_TENANT_HANDLE_RE.test(basePersona)))
-  if (priorCls.elevated && !targetCls?.elevated && !termCls?.elevated && !baseCls?.elevated) return true
+  if (priorCls.elevated && !targetCls?.elevated && !termCls?.elevated && !baseCls?.elevated && !isCrossTenantOwnerPair({ handle: priorPersona! }, { handle: targetPersona ?? terminalPersona ?? '' })) return true
   if (priorMultiTenant && !sameActorOrAccount(priorPersona, targetPersona) && !sameActorOrAccount(priorPersona, terminalPersona) && !baseMultiTenant) return true
   return false
 }
@@ -134,16 +135,16 @@ function isParentCollectionRead(prior: BrokerExchangeRecord, target: BrokerExcha
   return extractEntityCollectionTargets(target.path).some(t => t.collectionPath.replace(/\/+$/, '').toLowerCase() === priorClean)
 }
 
-/** Audit #8 D1 owner-provenance prior (2-persona IDOR; the caller also requires a 2xx mutation of the very object the target touches): distinct named accounts, a non-elevated non-multi-tenant owner, and an attacker-arm target (same account as the terminal persona when known). */
-const isOwnerProvenancePrior = (owner?: string, attacker?: string, terminal?: string): boolean => !isAnonPersona(owner) && !isAnonPersona(attacker) && !sameActorOrAccount(owner, attacker)
-  && (isAnonPersona(terminal) || sameActorOrAccount(attacker, terminal)) && !MULTI_TENANT_HANDLE_RE.test(owner!) && !isElevatedOrMultiTenantHandle(owner!)
-const isElevatedOrMultiTenantHandle = (handle: string): boolean => { const c = classifyPersonaMetadata({ handle }); return c.elevated || c.multiTenant }
-/** Audit #8 D1 `ownerSetup` tag (single classifier for emit, trace compiler, and class routing): a non-terminal 2xx mutation by a non-elevated, non-multi-tenant named owner preceding a DIFFERENT non-elevated named terminal actor is a victim-provisioning setup hop, replayed `role:'setup'` as the OWNER (never the attacker). */
+/** Audit #8 D1 + v10 cross-tenant owner provenance prior: distinct named accounts where both are non-elevated non-multi-tenant OR form a valid single-tenant cross-tenant owner pair (`actorTenant !== targetTenant`). */
+const metaCand = (handle: string, md?: readonly PersonaMetadataInput[]) => { const m = md?.find(p => p.handle === handle); return m ? { ...m, handle } : { handle } }
+const isElevatedOrMultiTenantHandle = (handle: string, md?: readonly PersonaMetadataInput[]): boolean => { const c = classifyPersonaMetadata(metaCand(handle, md)); return c.elevated || c.multiTenant }
+const isOwnerProvenancePrior = (owner?: string, attacker?: string, terminal?: string, md?: readonly PersonaMetadataInput[]): boolean => !isAnonPersona(owner) && !isAnonPersona(attacker) && !sameActorOrAccount(owner, attacker)
+  && (isAnonPersona(terminal) || sameActorOrAccount(attacker, terminal)) && !MULTI_TENANT_HANDLE_RE.test(owner!) && !MULTI_TENANT_HANDLE_RE.test(attacker!)
+  && ((!isElevatedOrMultiTenantHandle(owner!, md) && !isElevatedOrMultiTenantHandle(attacker!, md)) || isCrossTenantOwnerPair(metaCand(owner!, md), metaCand(attacker!, md)))
 const isProtocolReadEx = (ex: { method: string; path?: string; query?: Record<string, string>; headers?: Record<string, string>; body?: unknown }): boolean =>
   ex.path !== undefined ? isProtocolReadOperation(decodeProtocolRequest({ method: ex.method, path: ex.path, query: ex.query, headers: ex.headers, body: ex.body })) : PREREQ_READ.has(ex.method.toUpperCase())
-export const isOwnerSetupHop = (hop: { method: string; status: number; personaId?: string; path?: string; headers?: Record<string, string>; body?: unknown }, terminalPersonaId?: string): boolean => !isProtocolReadEx(hop) && PREREQ_MUTATING.has(hop.method.toUpperCase()) && hop.status >= 200 && hop.status < 300
-  && !isAnonPersona(terminalPersonaId) && !classifyPersonaMetadata({ handle: terminalPersonaId! }).elevated && isOwnerProvenancePrior(hop.personaId, terminalPersonaId, terminalPersonaId)
-export const ownerSetupExchangeIds = (hops: ReadonlyArray<{ exchangeId: string; method: string; status: number; personaId?: string }>): string[] => hops.slice(0, -1).filter(h => isOwnerSetupHop(h, hops[hops.length - 1]?.personaId)).map(h => h.exchangeId)
+export const isOwnerSetupHop = (hop: { method: string; status: number; personaId?: string; path?: string; headers?: Record<string, string>; body?: unknown }, terminalPersonaId?: string, md?: readonly PersonaMetadataInput[]): boolean => !isProtocolReadEx(hop) && PREREQ_MUTATING.has(hop.method.toUpperCase()) && hop.status >= 200 && hop.status < 300 && !isAnonPersona(terminalPersonaId) && isOwnerProvenancePrior(hop.personaId, terminalPersonaId, terminalPersonaId, md)
+export const ownerSetupExchangeIds = (hops: ReadonlyArray<{ exchangeId: string; method: string; status: number; personaId?: string }>, md?: readonly PersonaMetadataInput[]): string[] => hops.slice(0, -1).filter(h => isOwnerSetupHop(h, hops[hops.length - 1]?.personaId, md)).map(h => h.exchangeId)
 /** Select up to `maxCount` bounded prior stateful prerequisite exchanges (2xx writes, 202 async triggers, cross-origin value-linked reads, or dual-account primes). */
 export function selectStatefulPrerequisites(params: {
   exchanges: readonly BrokerExchangeRecord[]
