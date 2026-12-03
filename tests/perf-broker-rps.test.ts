@@ -282,83 +282,16 @@ test('shared-apex rate limiter caps aggregate RPS across subdomains, bypasses lo
   assert.equal(externalApexBucketKey('http://10.0.0.5:8080'), null)
   assert.equal(externalApexBucketKey('https://svc.lab.local'), null)
 
-  // 1. Aggregate cap across a.example.test, b.example.test, c.example.test sharing registrable apex `example.test`.
-  // Each subdomain allows 10 req/s (30 tokens combined if uncapped), but shared apex cap = 6 req/s (burst = 6),
-  // so 18 requests across the 3 subdomains require (18 - 6) / 6 = ~2.0s.
-  await withEnv({ KOVO_EXTERNAL_APEX_MAX_RPS: '6' }, async () => {
-    const origins = ['https://a.example.test', 'https://b.example.test', 'https://c.example.test']
-    const broker = new RequestBroker({
-      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
-      transport: async () => ({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'ok' }),
-    })
-    const grant = makeExternalGrant(origins, { maxRpsPerOrigin: 10 })
-
-    const start = Date.now()
-    await Promise.all(
-      Array.from({ length: 18 }, (_, i) =>
-        broker.executeHttp(
-          { origin: origins[i % origins.length], method: 'GET', pathAndQuery: `/apex/${i}`, runId: 'run-alpha' },
-          grant,
-          AbortSignal.timeout(10_000),
-        ),
-      ),
-    )
-    const elapsedMs = Date.now() - start
-    assert.ok(
-      elapsedMs >= 1_650,
-      `expected shared apex cap (6 req/s, burst 6) to pace 18 requests across 3 subdomains >= 1650ms, got ${elapsedMs}ms`,
-    )
-    assert.equal(broker.getApexBucketCount(), 1, 'all 3 subdomains must share a single apex bucket')
-
-    // 2. Concurrent run reference counting + clean disposal via disposeRun().
-    await broker.executeHttp(
-      { origin: origins[0], method: 'GET', pathAndQuery: '/run-beta', runId: 'run-beta' },
-      grant,
-      AbortSignal.timeout(5_000),
-    )
-    broker.disposeRun('run-alpha')
-    assert.equal(broker.getApexBucketCount(), 1, 'apex bucket must persist while run-beta still references it')
-    broker.disposeRun('run-beta')
-    assert.equal(broker.getApexBucketCount(), 0, 'disposeRun must release unreferenced apex buckets cleanly')
-  })
-
-  // 3. Loopback origins bypass the external apex cap even when KOVO_EXTERNAL_APEX_MAX_RPS is very low.
-  await withEnv({ KOVO_EXTERNAL_APEX_MAX_RPS: '2', KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
-    const loopbackOrigins = ['http://127.0.0.1:19101', 'http://127.0.0.1:19102', 'http://localhost:19103']
-    const broker = new RequestBroker({
-      resolve: async () => [{ address: '127.0.0.1', family: 4 }],
-      transport: async () => ({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'ok' }),
-    })
-    const grant: Grant = {
-      origin: loopbackOrigins[0],
-      tier: 1,
-      maxRpsPerOrigin: 20,
-      allowLocalLab: true,
-      canRead: o => loopbackOrigins.includes(o),
-      audit: () => undefined,
-    }
-    const start = Date.now()
-    await Promise.all(
-      Array.from({ length: 18 }, (_, i) =>
-        broker.executeHttp(
-          { origin: loopbackOrigins[i % loopbackOrigins.length], method: 'GET', pathAndQuery: `/local/${i}` },
-          grant,
-          AbortSignal.timeout(5_000),
-        ),
-      ),
-    )
-    const elapsedMs = Date.now() - start
-    assert.ok(elapsedMs < 800, `expected loopback origins to bypass external apex cap, took ${elapsedMs}ms`)
-    assert.equal(broker.getApexBucketCount(), 0, 'loopback origins must never create external apex buckets')
-  })
-
-  // 4. Per-origin cap remains enforced independently when below the apex ceiling.
-  await withEnv({ KOVO_EXTERNAL_APEX_MAX_RPS: '45' }, async () => {
+  // 4. Per-origin cap remains enforced independently when below the apex ceiling (45 req/s).
+  // It runs concurrently with parts 1+3 (its pacing window overlaps theirs), so the apex ceiling
+  // is pinned through the broker option rather than the process-wide env those parts mutate.
+  const perOriginPart = (async () => {
     const originA = 'https://per-origin-a.example.test'
     const originB = 'https://per-origin-b.example.test'
     const broker = new RequestBroker({
       resolve: async () => [{ address: '93.184.216.34', family: 4 }],
       transport: async () => ({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'ok' }),
+      externalApexMaxRps: 45,
     })
     const grant = makeExternalGrant([originA, originB], { maxRpsPerOrigin: 3 })
 
@@ -382,5 +315,79 @@ test('shared-apex rate limiter caps aggregate RPS across subdomains, bypasses lo
 
     assert.ok(elapsedB < 500, `sibling originB should use its own independent per-origin bucket, took ${elapsedB}ms`)
     assert.ok(elapsedA >= 1_000, `originA per-origin cap (3 req/s) must still pace 7 requests >= 1000ms, got ${elapsedA}ms`)
-  })
+  })()
+
+  const apexParts = (async () => {
+    // 1. Aggregate cap across a.example.test, b.example.test, c.example.test sharing registrable apex `example.test`.
+    // Each subdomain allows 10 req/s (30 tokens combined if uncapped), but shared apex cap = 6 req/s (burst = 6),
+    // so 18 requests across the 3 subdomains require (18 - 6) / 6 = ~2.0s.
+    await withEnv({ KOVO_EXTERNAL_APEX_MAX_RPS: '6' }, async () => {
+      const origins = ['https://a.example.test', 'https://b.example.test', 'https://c.example.test']
+      const broker = new RequestBroker({
+        resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        transport: async () => ({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'ok' }),
+      })
+      const grant = makeExternalGrant(origins, { maxRpsPerOrigin: 10 })
+
+      const start = Date.now()
+      await Promise.all(
+        Array.from({ length: 18 }, (_, i) =>
+          broker.executeHttp(
+            { origin: origins[i % origins.length], method: 'GET', pathAndQuery: `/apex/${i}`, runId: 'run-alpha' },
+            grant,
+            AbortSignal.timeout(10_000),
+          ),
+        ),
+      )
+      const elapsedMs = Date.now() - start
+      assert.ok(
+        elapsedMs >= 1_650,
+        `expected shared apex cap (6 req/s, burst 6) to pace 18 requests across 3 subdomains >= 1650ms, got ${elapsedMs}ms`,
+      )
+      assert.equal(broker.getApexBucketCount(), 1, 'all 3 subdomains must share a single apex bucket')
+
+      // 2. Concurrent run reference counting + clean disposal via disposeRun().
+      await broker.executeHttp(
+        { origin: origins[0], method: 'GET', pathAndQuery: '/run-beta', runId: 'run-beta' },
+        grant,
+        AbortSignal.timeout(5_000),
+      )
+      broker.disposeRun('run-alpha')
+      assert.equal(broker.getApexBucketCount(), 1, 'apex bucket must persist while run-beta still references it')
+      broker.disposeRun('run-beta')
+      assert.equal(broker.getApexBucketCount(), 0, 'disposeRun must release unreferenced apex buckets cleanly')
+    })
+
+    // 3. Loopback origins bypass the external apex cap even when KOVO_EXTERNAL_APEX_MAX_RPS is very low.
+    await withEnv({ KOVO_EXTERNAL_APEX_MAX_RPS: '2', KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
+      const loopbackOrigins = ['http://127.0.0.1:19101', 'http://127.0.0.1:19102', 'http://localhost:19103']
+      const broker = new RequestBroker({
+        resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+        transport: async () => ({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'ok' }),
+      })
+      const grant: Grant = {
+        origin: loopbackOrigins[0],
+        tier: 1,
+        maxRpsPerOrigin: 20,
+        allowLocalLab: true,
+        canRead: o => loopbackOrigins.includes(o),
+        audit: () => undefined,
+      }
+      const start = Date.now()
+      await Promise.all(
+        Array.from({ length: 18 }, (_, i) =>
+          broker.executeHttp(
+            { origin: loopbackOrigins[i % loopbackOrigins.length], method: 'GET', pathAndQuery: `/local/${i}` },
+            grant,
+            AbortSignal.timeout(5_000),
+          ),
+        ),
+      )
+      const elapsedMs = Date.now() - start
+      assert.ok(elapsedMs < 800, `expected loopback origins to bypass external apex cap, took ${elapsedMs}ms`)
+      assert.equal(broker.getApexBucketCount(), 0, 'loopback origins must never create external apex buckets')
+    })
+  })()
+
+  await Promise.all([apexParts, perOriginPart])
 })

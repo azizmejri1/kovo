@@ -196,17 +196,24 @@ test('ssrf: a server-side fetch of the minted canary signals and an ignoring sin
         if (fetches && /^https?:\/\//.test(url)) await fetch(url).catch(() => undefined)
         json(res, 200, { ok: true })
       })
-      const vuln = await make(true)
-      try {
-        const res = await probe(vuln, { probeClass: 'ssrf_canary', pathAndQuery: '/fetch', method: 'GET', ssrfParams: ['url'], waitMs: 1500 }, { canary })
-        assert.equal(res.verdict, 'signal', res.summary)
-        assert.ok(res.anomalies.some(a => a.type === 'canary_callback'))
-      } finally { await vuln.close() }
-      const decoy = await make(false)
-      try {
-        const res = await probe(decoy, { probeClass: 'ssrf_canary', pathAndQuery: '/fetch', method: 'GET', ssrfParams: ['url'], waitMs: 800 }, { canary })
-        assert.equal(res.verdict, 'no_signal', res.summary)
-      } finally { await decoy.close() }
+      // Vuln and decoy mint distinct canary tokens, so their callback windows run concurrently.
+      await Promise.all([
+        (async () => {
+          const vuln = await make(true)
+          try {
+            const res = await probe(vuln, { probeClass: 'ssrf_canary', pathAndQuery: '/fetch', method: 'GET', ssrfParams: ['url'], waitMs: 500 }, { canary })
+            assert.equal(res.verdict, 'signal', res.summary)
+            assert.ok(res.anomalies.some(a => a.type === 'canary_callback'))
+          } finally { await vuln.close() }
+        })(),
+        (async () => {
+          const decoy = await make(false)
+          try {
+            const res = await probe(decoy, { probeClass: 'ssrf_canary', pathAndQuery: '/fetch', method: 'GET', ssrfParams: ['url'], waitMs: 500 }, { canary })
+            assert.equal(res.verdict, 'no_signal', res.summary)
+          } finally { await decoy.close() }
+        })(),
+      ])
     } finally { await canary.stopListener() }
   }
 })
@@ -224,17 +231,24 @@ test('xxe: a DTD canary entity fetched by the parser signals and a static XML si
         res.setHeader('Content-Type', 'application/xml')
         res.end('<ok/>')
       })
-      const vuln = await make(true)
-      try {
-        const res = await probe(vuln, { probeClass: 'xxe_canary', pathAndQuery: '/api/xml', method: 'POST' }, { canary })
-        assert.equal(res.verdict, 'signal', res.summary)
-        assert.ok(res.anomalies.some(a => a.type === 'xxe_canary_callback'))
-      } finally { await vuln.close() }
-      const decoy = await make(false)
-      try {
-        const res = await probe(decoy, { probeClass: 'xxe_canary', pathAndQuery: '/api/xml', method: 'POST' }, { canary })
-        assert.equal(res.verdict, 'no_signal', res.summary)
-      } finally { await decoy.close() }
+      // Vuln and decoy mint distinct canary tokens, so their callback windows run concurrently.
+      await Promise.all([
+        (async () => {
+          const vuln = await make(true)
+          try {
+            const res = await probe(vuln, { probeClass: 'xxe_canary', pathAndQuery: '/api/xml', method: 'POST' }, { canary })
+            assert.equal(res.verdict, 'signal', res.summary)
+            assert.ok(res.anomalies.some(a => a.type === 'xxe_canary_callback'))
+          } finally { await vuln.close() }
+        })(),
+        (async () => {
+          const decoy = await make(false)
+          try {
+            const res = await probe(decoy, { probeClass: 'xxe_canary', pathAndQuery: '/api/xml', method: 'POST', waitMs: 500 }, { canary })
+            assert.equal(res.verdict, 'no_signal', res.summary)
+          } finally { await decoy.close() }
+        })(),
+      ])
     } finally { await canary.stopListener() }
   }
 })
