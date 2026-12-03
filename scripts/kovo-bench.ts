@@ -2,7 +2,7 @@
 /**
  * kovo-bench — the ONE front-door benchmark CLI (Benchmarks v2 P1).
  *
- *   npx tsx scripts/kovo-bench.ts run      --tier <1|2|3> --suite <multihop-v2|advisory-replay> [--mode no-llm|agentic]
+ *   npx tsx scripts/kovo-bench.ts run      --tier <1|2|3> --suite <multihop-v2|mechanism-kit|advisory-replay> [--mode no-llm|agentic]
  *                                          [--split dev|heldout] [--case <id>] [--seed <n>] [--out-dir <dir>] [--dry-run]
  *   npx tsx scripts/kovo-bench.ts grade    --suite <...> --findings <path.json> --out <report.json> [--split ..] [--mode ..]
  *   npx tsx scripts/kovo-bench.ts gate     --spec benchmarks/gates/<gate>.json --report <report.json> [--evidence <json>] [--ledger <path>]
@@ -51,6 +51,7 @@ import {
 } from './lib/bench-backtest.ts'
 import {
   BENCH_MODES,
+  BENCH_SUITES,
   HELDOUT_SEED_FLOOR,
   REPO_ROOT,
   SUITE_TIER,
@@ -59,10 +60,14 @@ import {
   latestTier2HeldoutRecall,
   ledgerRowsFromReport,
   listMultihopApps,
+  loadMechanismKitManifest,
   loadSuiteCases,
+  mechanismKitBootSpec,
+  mechanismKitRuntimeStatus,
   normalizeMode,
   normalizeSplit,
   parseFindingsFile,
+  probeCommand,
   validateGateSpec,
   validateLedgerRow,
   type BenchFinding,
@@ -71,9 +76,12 @@ import {
   type BenchRun,
   type BenchSplit,
   type BenchSuite,
+  type CommandProbe,
   type EvalCase,
   type GateSpec,
   type KovoBenchLedgerRow,
+  type MechanismKitRuntimeStatus,
+  type MechanismKitTarget,
   type MultihopTarget,
 } from './lib/kovo-bench-grader.ts'
 
@@ -134,10 +142,14 @@ function need(flags: Flags, key: string): string {
   return v
 }
 
-function parseSuite(raw: string): BenchSuite {
-  if (raw !== 'multihop-v2' && raw !== 'advisory-replay') throw new UsageError(`--suite must be multihop-v2 or advisory-replay`)
-  return raw
+/** Suites `run` / `grade` accept: exactly the grader's front-door list (`BENCH_SUITES`), never a local copy. */
+export function parseSuite(raw: string): BenchSuite {
+  if (!(BENCH_SUITES as readonly string[]).includes(raw)) throw new UsageError(`--suite must be one of: ${BENCH_SUITES.join(', ')}`)
+  return raw as BenchSuite
 }
+
+/** Suites whose apps boot from a seed (dev 1..9999; salted held-out >= HELDOUT_SEED_FLOOR). */
+const SEEDED_SUITES: readonly BenchSuite[] = ['multihop-v2', 'mechanism-kit']
 
 function parseModes(raw: string | undefined, fallback: readonly BenchMode[]): BenchMode[] {
   if (!raw) return [...fallback]
@@ -192,6 +204,11 @@ export interface TargetPlan {
   scanArgv: string[]
   outputDir: string
   blocked?: string
+  /**
+   * Mechanism kit: the live twin is not booted on this host (source-only runtime, or its interpreter is missing), so
+   * the cell is a white-box-only `kovo scan --repo` (no `--local-lab`, no origin). Value is the runtime skip reason.
+   */
+  liveSkipped?: string
 }
 
 export interface RunPlan {
@@ -240,8 +257,9 @@ export function multihopBootSpec(t: MultihopTarget, seed: number, workDir: strin
   return { command: ['node', '--input-type=module', '-e', script], cwd: '.', env, ready: 'stdout-json' }
 }
 
-function scanArgv(opts: { origins: string[]; repo?: string; outputDir: string; mode: BenchMode; timeoutSec: number; budgetUsd?: string; compose?: string }): string[] {
-  const argv = [FRONT_DOOR_CLI, 'scan', '--local-lab']
+function scanArgv(opts: { origins: string[]; repo?: string; outputDir: string; mode: BenchMode; timeoutSec: number; budgetUsd?: string; compose?: string; localLab?: boolean }): string[] {
+  // `--local-lab` + `--repo` without an origin makes `kovo scan` boot a lab container; white-box-only cells omit it.
+  const argv = [FRONT_DOOR_CLI, 'scan', ...(opts.localLab === false ? [] : ['--local-lab'])]
   for (const o of opts.origins) argv.push('--origin', o)
   if (opts.repo) argv.push('--repo', opts.repo)
   if (opts.compose) argv.push('--compose', opts.compose)
@@ -260,11 +278,30 @@ function groupTargets(cases: readonly EvalCase[]): Map<string, EvalCase[]> {
   return out
 }
 
-export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env): { plan: RunPlan; cases: EvalCase[] } {
-  const tier = Number(need(flags, 'tier'))
-  if (![1, 2, 3].includes(tier)) throw new UsageError('--tier must be 1, 2, or 3')
+/**
+ * Mechanism-kit cell: boots the twin (`mechanismKitBootSpec` → `KOVO_BENCH_READY`) when its runtime runs on this host,
+ * and always mounts the twin root as `--repo` (white-box). Cells whose live twin cannot boot scan white-box only;
+ * held-out cells refuse that degradation (a source-only scan cannot vary per seed, so it would leak dev exposure).
+ */
+export function mechanismKitTargetPlan(
+  base: Omit<TargetPlan, 'scanArgv'>,
+  t: MechanismKitTarget,
+  opts: { seed: number; split: BenchSplit; timeoutSec: number; budgetUsd?: string; status: MechanismKitRuntimeStatus },
+): TargetPlan {
+  const boot = opts.status.runnable ? mechanismKitBootSpec(t, opts.seed) : undefined
+  const argv = scanArgv({ origins: boot ? ['<origin:booted>'] : [], repo: t.appDir, outputDir: base.outputDir, mode: base.mode, timeoutSec: opts.timeoutSec, budgetUsd: opts.budgetUsd, localLab: Boolean(boot) })
+  if (boot) return { ...base, boot, scanArgv: argv }
+  const plan: TargetPlan = { ...base, scanArgv: argv, liveSkipped: opts.status.skipReason ?? 'runtime_unavailable' }
+  if (opts.split === 'frozen_heldout') plan.blocked = 'heldout_live_runtime_unavailable'
+  return plan
+}
+
+export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env, probe: CommandProbe = probeCommand): { plan: RunPlan; cases: EvalCase[] } {
   const suite = parseSuite(need(flags, 'suite'))
-  if (tier === 1) throw new UsageError('tier 1 (PR inner loop) runs via scripts/sim-gate.sh cassettes; use --tier 2 (multihop-v2) or --tier 3 (advisory-replay)')
+  // `--tier` defaults to the suite's own tier; an explicit one must agree with it.
+  const tier = Number(str(flags, 'tier') ?? SUITE_TIER[suite])
+  if (![1, 2, 3].includes(tier)) throw new UsageError('--tier must be 1, 2, or 3')
+  if (tier === 1) throw new UsageError('tier 1 (PR inner loop) runs via scripts/sim-gate.sh cassettes; use --tier 2 (multihop-v2, mechanism-kit) or --tier 3 (advisory-replay)')
   if (SUITE_TIER[suite] !== tier) throw new UsageError(`suite ${suite} is tier ${SUITE_TIER[suite]}, not tier ${tier}`)
   const split = parseSplitFlag(str(flags, 'split')) ?? 'dev'
   const modes = parseModes(str(flags, 'mode'), ['no_llm'])
@@ -274,7 +311,7 @@ export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env)
   const saltPresent = (env[HELDOUT_SALT_ENV]?.length ?? 0) >= 16
 
   let seed: number | null = null
-  if (suite === 'multihop-v2') {
+  if (SEEDED_SUITES.includes(suite)) {
     seed = Number(str(flags, 'seed') ?? (split === 'dev' ? '42' : 'NaN'))
     if (split === 'dev' && !(Number.isInteger(seed) && seed >= 1 && seed <= 9999)) throw new UsageError('dev seeds must be integers 1..9999')
     if (split === 'frozen_heldout' && !(Number.isInteger(seed) && seed >= HELDOUT_SEED_FLOOR)) {
@@ -288,7 +325,10 @@ export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env)
     cases = cases.filter((c) => c.id === only || c.targetId === only || c.appId === only)
     if (cases.length === 0) throw new UsageError(`--case ${only} matches no ${split} case in ${suite}`)
   }
-  const excludedApps = suite === 'multihop-v2' && split === 'frozen_heldout' ? listMultihopApps().filter((a) => !a.supportsSeed).map((a) => a.app) : []
+  let excludedApps: string[] = []
+  if (split === 'frozen_heldout' && suite === 'multihop-v2') excludedApps = listMultihopApps().filter((a) => !a.supportsSeed).map((a) => a.app)
+  if (split === 'frozen_heldout' && suite === 'mechanism-kit') excludedApps = loadMechanismKitManifest().apps.filter((a) => a.runtime.kind === 'source-only').map((a) => a.id)
+  const runtimeStatus = new Map<string, MechanismKitRuntimeStatus>()
 
   const targets: TargetPlan[] = []
   for (const [targetId, tcases] of groupTargets(cases)) {
@@ -300,6 +340,10 @@ export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env)
       if (first.target.kind === 'multihop-v2-app') {
         const boot = multihopBootSpec(first.target, seed ?? 42, join(outputDir, 'app'))
         targets.push({ ...base, boot, scanArgv: scanArgv({ origins: ['<origin:booted>'], repo: first.target.appDir, outputDir, mode, timeoutSec, budgetUsd: str(flags, 'budget-usd') }) })
+      } else if (first.target.kind === 'mechanism-kit-app') {
+        const t = first.target
+        if (!runtimeStatus.has(t.app)) runtimeStatus.set(t.app, mechanismKitRuntimeStatus(t.app, probe))
+        targets.push(mechanismKitTargetPlan(base, t, { seed: seed ?? 42, split, timeoutSec, budgetUsd: str(flags, 'budget-usd'), status: runtimeStatus.get(t.app)! }))
       } else {
         const t = first.target
         const checkoutRoot = str(flags, 'checkout-root')
@@ -576,7 +620,7 @@ async function cmdRun(flags: Flags): Promise<number> {
     console.error(`[kovo-bench] ${blocked.length}/${plan.targets.length} targets blocked (${reasons}); lock pins (SHA + image digest) and pass --checkout-root before a Tier 3 run`)
     return 3
   }
-  if (plan.split === 'frozen_heldout' && plan.suite === 'multihop-v2' && !plan.heldoutSaltPresent) {
+  if (plan.split === 'frozen_heldout' && SEEDED_SUITES.includes(plan.suite) && !plan.heldoutSaltPresent) {
     console.error(`[kovo-bench] held-out runs require ${HELDOUT_SALT_ENV} (>= 16 chars) in the environment`)
     return 3
   }
@@ -891,7 +935,7 @@ async function cmdBacktest(flags: Flags): Promise<number> {
 
 export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans only via 'kovo scan' / ${FRONT_DOOR_CLI})
 
-  run      --tier <2|3> --suite <multihop-v2|advisory-replay> [--mode no-llm|agentic|both] [--split dev|heldout]
+  run      [--tier <2|3>] --suite <multihop-v2|mechanism-kit|advisory-replay> [--mode no-llm|agentic|both] [--split dev|heldout]
            [--case <id|target|app>] [--seed <n>] [--timeout-sec <n>] [--budget-usd <n>] [--out-dir <dir>]
            [--checkout-root <dir>] [--dry-run]
   grade    --suite <...> --findings <findings.json> --out <report.json> [--split dev|heldout] [--mode no-llm|agentic|both]
@@ -905,10 +949,14 @@ export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans onl
            G1 gate: candidate harness + grader vs. 'kovo scan' at both refs in ephemeral worktrees (always removed);
            PASS iff candidate recall >= baseline recall and candidate FP == 0 (incl. clean twins)
 
+A leading flag implies 'run' ('kovo-bench --suite mechanism-kit --dry-run'); --tier defaults to the suite's tier.
+
 Exit codes: 0 ok/PASS, 1 FAIL, 2 usage error, 3 prerequisites missing (pins unlocked, salt absent).`
 
 export async function main(argv: readonly string[]): Promise<number> {
-  const [verb, ...rest] = argv
+  // A leading flag means the default verb: `kovo-bench --suite mechanism-kit --dry-run` == `kovo-bench run ...`.
+  const implicitRun = argv[0]?.startsWith('--') === true && argv[0] !== '--help'
+  const [verb, ...rest] = implicitRun ? ['run', ...argv] : argv
   try {
     if (!verb || verb === '--help' || verb === 'help') {
       console.log(USAGE)
