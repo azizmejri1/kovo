@@ -6,6 +6,7 @@ import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from '.
 import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { computeBudgetGovernedTurnCap, isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
 import type { DataAccessObligation } from '../discovery/audit/data-access-obligations.ts'
+import { buildMatrixSweepPlan, isV10MatrixSweepEnabled } from './matrix-sweep.ts'
 import { renderOriginRouteDirectory, type LeadMarketSnapshot } from './lead-market.ts'
 import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import { executeLeadMarketSweep } from './specialist-auditors.ts'
@@ -111,6 +112,8 @@ export interface Option7EngineDeps {
   readonly deadlineMs?: number; readonly runStartedAtMs?: number; readonly budgetUsd?: number; readonly spentUsd?: () => number; readonly maxTotalTurns?: number
   readonly edgeProtectedOrigins?: readonly string[]; readonly oracleHandlers?: Option7OracleHandlers | null
   readonly dataAccessObligations?: readonly DataAccessObligation[]; readonly leadMarketEnabled?: boolean; readonly hasReasoningPool?: boolean; readonly requestBudget?: number
+  /** V10-P2 (default-OFF `KOVO_V10_MATRIX_SWEEP`) deterministic path/ID matrix inputs; absent keeps the engine byte-identical. */
+  readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null
 }
 
 export interface Option7Wave2Stats { readonly rounds: number; readonly slices: number; readonly turns: number; readonly turnCap: number | null; readonly skippedReason?: string; readonly policyOnlyTurns?: number }
@@ -251,6 +254,7 @@ class Option7Engine implements Option7ToolContext {
       }))
       this.liveRoutes = [...this.deps.routes, ...browserRoutes]
       this.serviceOriginMap = correlateServiceOrigins({ allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report })
+      this.emitMatrixSweepNote()
       const assets = triageCrownJewelAssets({
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
         ...(this.deps.codeAuditHypotheses?.length ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
@@ -755,6 +759,17 @@ class Option7Engine implements Option7ToolContext {
   private assetConcurrency(): number { const raw = this.deps.assetConcurrency; return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(8, Math.max(1, Math.floor(raw))) : DEFAULT_ASSET_CONCURRENCY }
   private preferredOriginForAsset(asset: CrownJewelAsset): string { return asset.origins.find(o => o.startsWith('http://') || o.startsWith('https://')) ?? this.allowedOrigins[0] ?? 'http://127.0.0.1' }
   private emitFact(fact: Option7FactRecord): void { try { this.deps.onFact?.(fact) } catch { /* ignore */ } }
+  /** V10-P2: default-OFF; plan-only, deterministic, zero probes. Never flips an engine stage on its own. */
+  private emitMatrixSweepNote(): void {
+    if (!isV10MatrixSweepEnabled()) return
+    const plan = buildMatrixSweepPlan({
+      catalog: this.deps.wireCatalog ?? null, ledger: this.deps.personaLedger ?? null,
+      ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}),
+    })
+    const c = plan.counts
+    this.notes.push(`[v10-matrix-sweep] ${plan.sweepId}: ${plan.slots.length} slot(s) primary=${c.cross_tenant_primary_id} secondary=${c.cross_tenant_secondary_fk} intra=${c.intra_tenant_role_premise} mass=${c.permissive_mass_assignment}`)
+    this.emitFact({ kind: 'note', origin: this.allowedOrigins[0] ?? 'http://127.0.0.1', summary: `V10 matrix sweep planned ${plan.slots.length} deterministic slot(s).`, data: { sweepId: plan.sweepId, slots: plan.slots.length, skipped: plan.skipped.length } })
+  }
   private checkStopReason(): string | null {
     if (this.deps.signal?.aborted) { this.notes.push('aborted via signal'); return 'aborted' }
     const reason = this.deps.shouldStop?.() ?? null
