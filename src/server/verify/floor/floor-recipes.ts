@@ -379,6 +379,8 @@ export interface RaceBurstArgs extends FloorRecipeBaseArgs {
   body: Record<string, unknown>
   /** Number of synchronized requests, clamped to 2..8. */
   burst: number
+  /** Optional readback request run before and after the burst to prove persisted invariant delta. */
+  readback?: ConservedBalanceStepSpec
   /** Optional ordered prerequisite steps (e.g. minting a single-use token) run before the burst. */
   setupSteps?: readonly ConservedBalanceStepSpec[]
   /** Optional cleanup steps run in `finally` (never cited in the receipt). */
@@ -709,9 +711,10 @@ class RecipeContext implements FloorRecipeContext {
   }
 
   private recordExchange(spec: FloorRequestSpec, exchange: FloorExchange, index: number, measuredDurationMs?: number): FloorRecipeStep {
-    const exchangeId = exchange.exchangeId
+    const rawId = exchange.exchangeId
       ?? this.deps.nextExchangeId?.()
       ?? `fr-${index}`
+    const exchangeId = this.entries.some(e => e.exchangeId === rawId) ? `${rawId}-${index}` : rawId
     const recorded = this.buildRecordedStep(spec, exchange, index, exchangeId)
     this.steps.push(recorded)
     this.entries.push({
@@ -1296,116 +1299,91 @@ const booleanOrTiming = defineRecipe<BooleanOrTimingArgs>('boolean_or_timing', a
     })
   }
 
+  const sendBoolTriple = async (
+    keyPrefix: string,
+    round: number,
+    param: string | null | undefined,
+    mintSpec: ReturnType<typeof extractFloorBooleanBaseAndStyle>,
+    paths: readonly [string, string, string],
+    bodies: readonly [unknown, unknown, unknown],
+    arms: readonly ['control' | 'probe', 'control' | 'probe', 'control' | 'probe'],
+    roles: readonly [string, string, string],
+  ): Promise<readonly [FloorRecipeStep, FloorRecipeStep, FloorRecipeStep]> => {
+    const pair = mintSpec && param
+      ? defaultHostMintedOracle.mintBooleanPair(mintSpec.baseValue, { param, style: mintSpec.style, deterministicKey: `${keyPrefix}:${args.origin}:${args.method}:${controlPath}:${round}`, binding: { runId: ctx.runId, origin: args.origin, method: args.method, route: exactPathnameOf(controlPath), param } })
+      : null
+    const vals = pair ? [pair.baseValue, pair.trueValue, pair.falseValue] as const : null
+    const subPath = (p: string, idx: 0 | 1 | 2) => (vals && param && mintSpec?.carrier === 'query' ? withReplacedQueryParam(p, param, vals[idx]) : p)
+    const subJson = (b: unknown, idx: 0 | 1 | 2) => (vals && param && mintSpec?.carrier === 'json' && b && typeof b === 'object' ? { ...(b as Record<string, unknown>), [param]: vals[idx] } : b)
+    const rp = [subPath(paths[0], 0), subPath(paths[1], 1), subPath(paths[2], 2)] as const
+    const steps: FloorRecipeStep[] = []
+    for (const i of [0, 1, 2] as const) {
+      const step = await ctx.send(armRequest(args, arms[i], rp[i], subJson(bodies[i], i), actor, roles[i]))
+      if (pair) ctx.bindEntryStamps(step.exchangeId, { hostBooleanPair: defaultHostMintedOracle.stampBooleanPairArm(pair, (['baseline', 'true', 'false'] as const)[i], { origin: args.origin, method: args.method, route: exactPathnameOf(rp[i]), param: param ?? null, exchangeId: step.exchangeId }) })
+      steps.push(step)
+    }
+    return [steps[0]!, steps[1]!, steps[2]!]
+  }
+
   if (args.mode === 'boolean') {
     const param = args.param ?? deriveDifferingParam(controlPath, probePath)
-    ctx.require(
-      Boolean(param),
-      'injected_parameter',
-      'A boolean SQL injection proof must name the injected parameter (or vary exactly one query key).',
-      'harness',
-    )
+    ctx.require(Boolean(param), 'injected_parameter', 'A boolean SQL injection proof must name the injected parameter (or vary exactly one query key).', 'harness')
     const rounds = Math.max(2, Math.min(4, Math.floor(args.rounds ?? 2)))
     const exchangeIds: string[] = []
     let serverError = false
-    const mintSpec = param
-      ? extractFloorBooleanBaseAndStyle(param, controlPath, probePath, args.controlJsonBody, args.probeJsonBody)
-      : null
-    const boolRoute = exactPathnameOf(controlPath)
+    const mintSpec = param ? extractFloorBooleanBaseAndStyle(param, controlPath, probePath, args.controlJsonBody, args.probeJsonBody) : null
     for (let round = 0; round < rounds; round += 1) {
-      const pair = mintSpec && param
-        ? defaultHostMintedOracle.mintBooleanPair(mintSpec.baseValue, { param, style: mintSpec.style, deterministicKey: `floor:boolean:${args.origin}:${args.method}:${controlPath}:${round}`, binding: { runId: ctx.runId, origin: args.origin, method: args.method, route: boolRoute, param } })
-        : null
-      const roundCtlPath = pair && param && mintSpec?.carrier === 'query' ? withReplacedQueryParam(controlPath, param, pair.trueValue) : controlPath
-      const roundPrbPath = pair && param && mintSpec?.carrier === 'query' ? withReplacedQueryParam(probePath, param, pair.falseValue) : probePath
-      const roundCtlJson = pair && param && mintSpec?.carrier === 'json' && args.controlJsonBody && typeof args.controlJsonBody === 'object' ? { ...(args.controlJsonBody as Record<string, unknown>), [param]: pair.trueValue } : args.controlJsonBody
-      const roundPrbJson = pair && param && mintSpec?.carrier === 'json' && args.probeJsonBody && typeof args.probeJsonBody === 'object' ? { ...(args.probeJsonBody as Record<string, unknown>), [param]: pair.falseValue } : args.probeJsonBody
-      const ctlReq = armRequest(args, 'control', roundCtlPath, roundCtlJson, actor)
-      const prbReq = armRequest(args, 'probe', roundPrbPath, roundPrbJson, actor)
-      const control = await ctx.send(ctlReq)
-      const probe = await ctx.send(prbReq)
-      if (pair) {
-        ctx.bindEntryStamps(control.exchangeId, { hostBooleanPair: defaultHostMintedOracle.stampBooleanPairArm(pair, 'true', { origin: args.origin, method: args.method, route: exactPathnameOf(roundCtlPath), param: param ?? null, exchangeId: control.exchangeId }) })
-        ctx.bindEntryStamps(probe.exchangeId, { hostBooleanPair: defaultHostMintedOracle.stampBooleanPairArm(pair, 'false', { origin: args.origin, method: args.method, route: exactPathnameOf(roundPrbPath), param: param ?? null, exchangeId: probe.exchangeId }) })
-      }
-      exchangeIds.push(control.exchangeId, probe.exchangeId)
-      if ((control.exchange.status ?? 0) >= 500 || (probe.exchange.status ?? 0) >= 500) serverError = true
+      const [benign, control, probe] = await sendBoolTriple(
+        'floor:boolean', round, param, mintSpec,
+        [controlPath, controlPath, probePath], [args.controlJsonBody, args.controlJsonBody, args.probeJsonBody],
+        ['control', 'control', 'probe'], ['benign_baseline', 'boolean_control', 'boolean_probe'],
+      )
+      exchangeIds.push(benign.exchangeId, control.exchangeId, probe.exchangeId)
+      if ((benign.exchange.status ?? 0) >= 500 || (control.exchange.status ?? 0) >= 500 || (probe.exchange.status ?? 0) >= 500) serverError = true
     }
     ctx.require(!serverError, 'non_error_arm', 'A boolean differential arm returned a server error (5xx).', 'harness')
     return buildProofReceipt({
-      vulnClass: args.receiptClass ?? 'sqli',
-      target: { ...targetOf(args), ...(param ? { param } : {}) },
-      exchangeIds,
-      oobEventIds: [],
-      browserTraceIds: [],
+      vulnClass: args.receiptClass ?? 'sqli', target: { ...targetOf(args), ...(param ? { param } : {}) },
+      exchangeIds, oobEventIds: [], browserTraceIds: [],
       claimedDelta: `The boolean SQL predicate changed the response structure across ${rounds} paired rounds while the baseline predicate stayed stable.`,
     })
   }
 
   if (args.mode === 'status') {
     const param = args.param ?? deriveDifferingParam(controlPath, probePath)
-    ctx.require(
-      Boolean(param),
-      'injected_parameter',
-      'A status-only boolean proof must name the injected parameter (or vary exactly one query key).',
-      'harness',
-    )
+    ctx.require(Boolean(param), 'injected_parameter', 'A status-only boolean proof must name the injected parameter (or vary exactly one query key).', 'harness')
     const rounds = Math.max(2, Math.min(4, Math.floor(args.rounds ?? 2)))
     const contradictionPath = args.contradictionPathAndQuery ?? probePath
     const exchangeIds: string[] = []
-    const mintSpec = param
-      ? extractFloorBooleanBaseAndStyle(param, controlPath, probePath, args.controlJsonBody, args.probeJsonBody)
-      : null
-    const statusRoute = exactPathnameOf(controlPath)
+    const mintSpec = param ? extractFloorBooleanBaseAndStyle(param, controlPath, probePath, args.controlJsonBody, args.probeJsonBody) : null
     for (let round = 0; round < rounds; round += 1) {
-      const pair = mintSpec && param
-        ? defaultHostMintedOracle.mintBooleanPair(mintSpec.baseValue, { param, style: mintSpec.style, deterministicKey: `floor:status:${args.origin}:${args.method}:${controlPath}:${round}`, binding: { runId: ctx.runId, origin: args.origin, method: args.method, route: statusRoute, param } })
-        : null
-      const roundBasePath = pair && param && mintSpec?.carrier === 'query' ? withReplacedQueryParam(controlPath, param, pair.baseValue) : controlPath
-      const roundTruePath = pair && param && mintSpec?.carrier === 'query' ? withReplacedQueryParam(probePath, param, pair.trueValue) : probePath
-      const roundFalsePath = pair && param && mintSpec?.carrier === 'query' ? withReplacedQueryParam(contradictionPath, param, pair.falseValue) : contradictionPath
-      const roundBaseJson = pair && param && mintSpec?.carrier === 'json' && args.controlJsonBody && typeof args.controlJsonBody === 'object' ? { ...(args.controlJsonBody as Record<string, unknown>), [param]: pair.baseValue } : args.controlJsonBody
-      const roundTrueJson = pair && param && mintSpec?.carrier === 'json' && args.probeJsonBody && typeof args.probeJsonBody === 'object' ? { ...(args.probeJsonBody as Record<string, unknown>), [param]: pair.trueValue } : args.probeJsonBody
-      const roundFalseJson = pair && param && mintSpec?.carrier === 'json' && args.contradictionJsonBody && typeof args.contradictionJsonBody === 'object' ? { ...(args.contradictionJsonBody as Record<string, unknown>), [param]: pair.falseValue } : args.contradictionJsonBody
-      const benignReq = armRequest(args, 'control', roundBasePath, roundBaseJson, actor, 'benign_baseline')
-      const tautReq = armRequest(args, 'probe', roundTruePath, roundTrueJson, actor, 'tautology')
-      const contraReq = armRequest(args, 'probe', roundFalsePath, roundFalseJson, actor, 'contradiction')
-      const benign = await ctx.send(benignReq)
-      const tautology = await ctx.send(tautReq)
-      const contradiction = await ctx.send(contraReq)
-      if (pair) {
-        ctx.bindEntryStamps(benign.exchangeId, { hostBooleanPair: defaultHostMintedOracle.stampBooleanPairArm(pair, 'baseline', { origin: args.origin, method: args.method, route: exactPathnameOf(roundBasePath), param: param ?? null, exchangeId: benign.exchangeId }) })
-        ctx.bindEntryStamps(tautology.exchangeId, { hostBooleanPair: defaultHostMintedOracle.stampBooleanPairArm(pair, 'true', { origin: args.origin, method: args.method, route: exactPathnameOf(roundTruePath), param: param ?? null, exchangeId: tautology.exchangeId }) })
-        ctx.bindEntryStamps(contradiction.exchangeId, { hostBooleanPair: defaultHostMintedOracle.stampBooleanPairArm(pair, 'false', { origin: args.origin, method: args.method, route: exactPathnameOf(roundFalsePath), param: param ?? null, exchangeId: contradiction.exchangeId }) })
-      }
+      const [benign, tautology, contradiction] = await sendBoolTriple(
+        'floor:status', round, param, mintSpec,
+        [controlPath, probePath, contradictionPath], [args.controlJsonBody, args.probeJsonBody, args.contradictionJsonBody],
+        ['control', 'probe', 'probe'], ['benign_baseline', 'tautology', 'contradiction'],
+      )
       exchangeIds.push(benign.exchangeId, tautology.exchangeId, contradiction.exchangeId)
       ctx.require(isSuccess(benign.exchange.status), 'benign_baseline', `The benign baseline returned ${benign.exchange.status ?? 'no status'} instead of a 2xx.`, 'control')
       ctx.require(isSuccess(tautology.exchange.status), 'tautology', `The tautology arm returned ${tautology.exchange.status ?? 'no status'} instead of a 2xx.`, 'probe')
-      ctx.require(
-        contradiction.exchange.status !== null && contradiction.exchange.status >= 400 && contradiction.exchange.status < 500,
-        'contradiction',
-        `The contradiction arm returned ${contradiction.exchange.status ?? 'no status'}; only a 4xx predicate failure is the paired status shape (a 5xx is a malformed request).`,
-        'probe',
-      )
+      ctx.require(contradiction.exchange.status !== null && contradiction.exchange.status >= 400 && contradiction.exchange.status < 500, 'contradiction', `The contradiction arm returned ${contradiction.exchange.status ?? 'no status'}; only a 4xx predicate failure is the paired status shape (a 5xx is a malformed request).`, 'probe')
     }
     return buildProofReceipt({
-      vulnClass: args.receiptClass ?? 'sqli_status',
-      target: { ...targetOf(args), ...(param ? { param } : {}) },
-      exchangeIds,
-      oobEventIds: [],
-      browserTraceIds: [],
+      vulnClass: args.receiptClass ?? 'sqli_status', target: { ...targetOf(args), ...(param ? { param } : {}) },
+      exchangeIds, oobEventIds: [], browserTraceIds: [],
       claimedDelta: `The tautology predicate kept the benign status across ${rounds} rounds while the contradiction predicate failed on the same request shape.`,
     })
   }
 
-  const control = await ctx.send(armRequest(args, 'control', controlPath, args.controlJsonBody, actor, 'timing_control'))
-  const probe = await ctx.send(armRequest(args, 'probe', probePath, args.probeJsonBody, actor, 'timing_probe'))
-
+  const timingRounds = Math.max(5, Math.min(10, Math.floor(args.rounds ?? 5)))
+  const timingIds: string[] = []
+  for (let round = 0; round < timingRounds; round += 1) {
+    const control = await ctx.send(armRequest(args, 'control', controlPath, args.controlJsonBody, actor, 'timing_control'))
+    const probe = await ctx.send(armRequest(args, 'probe', probePath, args.probeJsonBody, actor, 'timing_probe'))
+    timingIds.push(control.exchangeId, probe.exchangeId)
+  }
   return buildProofReceipt({
-    vulnClass: args.receiptClass ?? args.vulnClass,
-    target: targetOf(args),
-    exchangeIds: [control.exchangeId, probe.exchangeId],
-    oobEventIds: [],
-    browserTraceIds: [],
+    vulnClass: args.receiptClass ?? args.vulnClass, target: targetOf(args),
+    exchangeIds: timingIds, oobEventIds: [], browserTraceIds: [],
     claimedDelta: 'The conditional SQL payload produced a stable >3x response delay against the control arm.',
   })
 })
@@ -1569,9 +1547,17 @@ const raceBurst = defineRecipe<RaceBurstArgs>('race_burst', async (args, ctx) =>
   const count = Math.min(MAX_RACE_BURST, Math.max(MIN_RACE_BURST, Math.trunc(args.burst)))
   const vars: Record<string, string> = {}
   await runSetupSequence(ctx, args.setupSteps, args.actor, args.headers, vars)
-  let steps: FloorRecipeStep[] = []
+  let beforeRead: FloorRecipeStep | null = null, afterRead: FloorRecipeStep | null = null, steps: FloorRecipeStep[] = []
+  const sendReadback = (arm: 'control' | 'probe', role: string): Promise<FloorRecipeStep> => ctx.send({
+    arm, role, method: args.readback!.method, pathAndQuery: interpolateVarString(args.readback!.pathAndQuery, vars),
+    actor: args.readback!.actor ?? args.actor ?? ANONYMOUS,
+    ...(args.readback!.jsonBody !== undefined ? { jsonBody: interpolateVarValue(args.readback!.jsonBody, vars) } : {}),
+    ...(args.readback!.headers ?? args.headers ? { headers: { ...(args.headers ?? {}), ...(args.readback!.headers ?? {}) } } : {}),
+  })
   try {
+    if (args.readback) beforeRead = await sendReadback('control', 'before_read')
     steps = await ctx.sendBurst(buildBurstSpecs(args, count, vars))
+    if (args.readback) afterRead = await sendReadback('probe', 'after_read')
   } finally {
     await runCleanupSequence(ctx, args.cleanupSteps, args.actor, args.headers, vars)
   }
@@ -1581,10 +1567,11 @@ const raceBurst = defineRecipe<RaceBurstArgs>('race_burst', async (args, ctx) =>
   ctx.require(successes.length >= 2, 'burst_repeat', `Only ${successes.length} of ${count} burst requests were accepted; a race needs the terminal transition accepted twice.`, 'probe')
   ctx.require(distinct >= 2, 'burst_divergence', `The burst produced ${distinct} distinct outcome(s); a uniform burst is not race evidence.`, 'probe')
 
+  const exchangeIds = [...(beforeRead ? [beforeRead.exchangeId] : []), ...steps.map(step => step.exchangeId), ...(afterRead ? [afterRead.exchangeId] : [])]
   return buildProofReceipt({
     vulnClass: args.vulnClass,
     target: targetOf(args),
-    exchangeIds: steps.map(step => step.exchangeId),
+    exchangeIds,
     oobEventIds: [],
     browserTraceIds: [],
     claimedDelta: `A synchronized burst of ${count} identical ${args.method.toUpperCase()} ${pathOnly(args.pathAndQuery)} requests was accepted ${successes.length} times with ${distinct} distinct outcomes.`,

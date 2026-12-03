@@ -323,6 +323,7 @@ export interface AttemptExecution {
 
 export interface VerifyAttemptSession {
   nonce: string
+  runId?: string
   transcript: TranscriptStore
   execute(candidate: VerificationCandidate, signal: AbortSignal): Promise<AttemptExecution>
   close(): Promise<void>
@@ -332,6 +333,7 @@ export interface VerifyScriptOptions {
   candidate: VerificationCandidate
   /** Must create a genuinely fresh session (new broker jars, new transcript) per attempt. */
   openAttempt: (input: { attempt: 1 | 2; nonce: string }) => Promise<VerifyAttemptSession>
+  runId?: string
   signal?: AbortSignal
   canary?: VerifyCanaryBroker
   timeoutMs?: number
@@ -545,9 +547,11 @@ async function runAttempt(
     }
     const descriptorText = `${safeTitle ?? ''} ${parsed.description ?? ''}`
     const declaredCwe = /\bCWE-\d{1,4}\b/i.exec(descriptorText)?.[0] ?? null
+    const effRunId = session.runId ?? options.runId ?? session.transcript.runId
     const factLog = HostFactLog.fromTranscriptStore(session.transcript)
     const oracle = evaluateClaims(session.transcript, parsed.claims, {
       factLog,
+      ...(effRunId ? { runId: effRunId } : {}),
       ...(options.canary ? { canary: options.canary } : {}),
       allowedExchangeIds: new Set(session.transcript.list().map(record => record.exchangeId)),
       claimedImpact: classifyImpactDescriptor({
@@ -668,6 +672,7 @@ export interface LocalAttemptServer {
   readonly hostDir: string
   readonly socketPath: string
   readonly transcript: TranscriptStore
+  readonly runId?: string
   start(): Promise<unknown>
   close(): Promise<void>
 }
@@ -689,6 +694,7 @@ export function buildLocalAttemptFactory(
     await server.start()
     return {
       nonce: input.nonce,
+      ...(server.runId ?? server.transcript.runId ? { runId: server.runId ?? server.transcript.runId } : {}),
       transcript: server.transcript,
       async execute(candidate, signal) {
         return runCandidateLocally(candidate, {

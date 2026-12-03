@@ -15,6 +15,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
 import { signHostRecord, verifyCompositeReceipt, type CompositeProofReceipt, type HostTranscriptEntry } from '../src/server/composite-receipt.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { ImpactStep, RoleName } from '../src/server/oracle-invariants.ts'
@@ -195,6 +196,7 @@ function compositeConfirmed(c: Case, tamper?: Tamper): boolean {
   return verifyCompositeReceipt(receipt, { entries }, {
     ...(hostOpts?.accountAliases ? hostOpts : {}),
     signingKey: SIGNING_KEY,
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     ...(comp.attackerPersonas ? { attackerPersonas: comp.attackerPersonas } : {}),
     ...(comp.forbiddenShortcutPersonas ? { forbiddenShortcutPersonas: comp.forbiddenShortcutPersonas } : {}),
   }).confirmed

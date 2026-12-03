@@ -1167,10 +1167,13 @@ test('LOC ceilings hold, zero dynamic new RegExp(), zero benchmark literals, and
     }
   }
 
-  // Circular-import guard: composite-autodag must consume composite-receipt types only,
-  // while composite-receipt wires the Auto-DAG augmentation as a runtime import.
+  // Cut C2 de Bruijn boundary: composite-autodag is a non-kernel proposer outside the confirmation kernel.
+  // Neither composite-autodag nor composite-receipt may runtime-import the other; the host verify-rpc shell
+  // injects `autoDagAugmenter: augmentCompositeReceiptWithAutoDag` via CompositeVerifyOptions.
   assert.equal(/^import\s+\{[^}]*\}\s+from\s+'\.\/composite-receipt\.ts'/m.test(src.autodag), false,
     'composite-autodag.ts must import composite-receipt types only (no runtime circular import)')
-  assert.ok(/import \{ augmentCompositeReceiptWithAutoDag[^}]*\} from '\.\/composite-autodag\.ts'/.test(src.compositeReceipt),
-    'composite-receipt.ts must keep the Auto-DAG augmentation wired')
+  assert.equal(/from '\.\/composite-autodag\.ts'/.test(src.compositeReceipt), false,
+    'Cut C2: composite-receipt.ts must not runtime-import non-kernel proposer composite-autodag.ts')
+  assert.ok(/autoDagAugmenter\?:/.test(src.compositeReceipt),
+    'Cut C2: composite-receipt.ts must expose the optional autoDagAugmenter hook for the host verify shell')
 })

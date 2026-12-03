@@ -2,8 +2,6 @@
   "version": 1,
   "generator": "scripts/gen-kernel-manifest.ts",
   "files": [
-    "src/server/causal-proof-compiler.ts",
-    "src/server/composite-autodag.ts",
     "src/server/composite-receipt.ts",
     "src/server/composite-terminal.ts",
     "src/server/core/http/next-flight.ts",
@@ -40,7 +38,6 @@
     "src/server/nonce-ledger.ts",
     "src/server/oracle-invariants.ts",
     "src/server/oracle-spec.ts",
-    "src/server/policy-judge.ts",
     "src/server/proof-kernel/boolean-differential.ts",
     "src/server/proof-kernel/control-legitimacy.ts",
     "src/server/proof-kernel/index.ts",
@@ -53,36 +50,14 @@
     "src/server/protocol/codecs/rest.ts",
     "src/server/protocol/codecs/trpc.ts",
     "src/server/protocol/operation-ir.ts",
-    "src/server/retest-health.ts",
     "src/server/retry-governor.ts",
+    "src/server/safe-regex.ts",
     "src/server/terminal-oracle-registry.ts",
     "src/server/v8-oracle-families.ts",
     "src/server/v8-oracle-hydrate.ts",
-    "src/server/verify-claims.ts",
-    "src/server/verify-fix-predicate.ts",
-    "src/server/verify-prove-handlers.ts"
+    "src/server/verify-claims.ts"
   ],
   "entries": [
-    {
-      "file": "src/server/causal-proof-compiler.ts",
-      "reasons": [
-        "call_graph_reachable"
-      ],
-      "matchedExports": [],
-      "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
-      ]
-    },
-    {
-      "file": "src/server/composite-autodag.ts",
-      "reasons": [
-        "call_graph_reachable"
-      ],
-      "matchedExports": [],
-      "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
-      ]
-    },
     {
       "file": "src/server/composite-receipt.ts",
       "reasons": [
@@ -93,7 +68,7 @@
         "verifyCompositeReceipt"
       ],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -103,7 +78,9 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
+        "src/server/kernel/receipts/composite-script.ts::evaluateCompositeScriptVerdict"
       ]
     },
     {
@@ -113,7 +90,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -123,7 +100,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/verify-prove-handlers.ts::handleProveDifferential"
+        "src/server/kernel/support/structural-diff.ts::structuralDiffNormalized"
       ]
     },
     {
@@ -133,7 +110,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -143,10 +120,8 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
-        "src/server/verify-prove-handlers.ts::handleProveInjection",
-        "src/server/verify-prove-handlers.ts::handleProveRace"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -156,16 +131,15 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
-        "src/server/verify-claims.ts::evaluateClaims",
-        "src/server/verify-prove-handlers.ts::handleProveRace",
-        "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
+        "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
     {
       "file": "src/server/kernel/floor/engine-verdicts.ts",
       "reasons": [
+        "call_graph_reachable",
         "confirmation_entrypoint",
         "export_signature"
       ],
@@ -182,6 +156,7 @@
     {
       "file": "src/server/kernel/floor/recipe-verdicts.ts",
       "reasons": [
+        "call_graph_reachable",
         "confirmation_entrypoint",
         "export_signature"
       ],
@@ -212,7 +187,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -222,7 +197,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -232,7 +207,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -242,7 +217,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -252,8 +227,8 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -263,7 +238,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -273,9 +248,8 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
-        "src/server/verify-claims.ts::evaluateClaims"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -285,7 +259,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -295,7 +269,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -305,12 +279,13 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
       "file": "src/server/kernel/receipts/composite-host.ts",
       "reasons": [
+        "call_graph_reachable",
         "confirmation_entrypoint"
       ],
       "matchedExports": [
@@ -323,6 +298,7 @@
     {
       "file": "src/server/kernel/receipts/composite-script.ts",
       "reasons": [
+        "call_graph_reachable",
         "confirmation_entrypoint"
       ],
       "matchedExports": [
@@ -334,6 +310,7 @@
     {
       "file": "src/server/kernel/receipts/script-replay.ts",
       "reasons": [
+        "call_graph_reachable",
         "confirmation_entrypoint"
       ],
       "matchedExports": [
@@ -355,12 +332,14 @@
     {
       "file": "src/server/kernel/support/boolean-pair.ts",
       "reasons": [
-        "call_graph_reachable"
+        "call_graph_reachable",
+        "confirmation_entrypoint"
       ],
-      "matchedExports": [],
-      "reachableFrom": [
-        "src/server/verify-prove-handlers.ts::handleProveDifferential"
-      ]
+      "matchedExports": [
+        "mintHostBooleanPair",
+        "verifyBooleanArmBaseParity"
+      ],
+      "reachableFrom": []
     },
     {
       "file": "src/server/kernel/support/conversion-guards.ts",
@@ -369,7 +348,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -379,7 +358,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -392,7 +371,7 @@
         "assessSignedUrlMintDifferential"
       ],
       "reachableFrom": [
-        "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -402,8 +381,8 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
-        "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -416,7 +395,7 @@
         "assessKeyTraversalVariant"
       ],
       "reachableFrom": [
-        "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -426,19 +405,20 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
       "file": "src/server/kernel/support/structural-diff.ts",
       "reasons": [
-        "call_graph_reachable"
+        "call_graph_reachable",
+        "confirmation_entrypoint"
       ],
-      "matchedExports": [],
-      "reachableFrom": [
-        "src/server/verify-prove-handlers.ts::handleProveDifferential",
-        "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
-      ]
+      "matchedExports": [
+        "intersectStructuralDeltas",
+        "structuralDiffNormalized"
+      ],
+      "reachableFrom": []
     },
     {
       "file": "src/server/kernel/support/text-export-evidence.ts",
@@ -447,7 +427,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -457,10 +437,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/verify-prove-handlers.ts::handleProveDifferential",
-        "src/server/verify-prove-handlers.ts::handleProveInjection",
-        "src/server/verify-prove-handlers.ts::handleProveRace"
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -486,11 +463,12 @@
         "evaluateV8OracleFamily"
       ],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
+        "src/server/kernel/receipts/composite-script.ts::evaluateCompositeScriptVerdict",
         "src/server/v8-oracle-families.ts::evaluateV8OracleFamily",
-        "src/server/verify-claims.ts::evaluateClaims",
-        "src/server/verify-prove-handlers.ts::handleProveRace"
+        "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
     {
@@ -503,21 +481,11 @@
         "evaluateRegisteredOracleClaim"
       ],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
+        "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
         "src/server/v8-oracle-families.ts::evaluateV8OracleFamily",
-        "src/server/verify-claims.ts::evaluateClaims",
-        "src/server/verify-prove-handlers.ts::handleProveRace"
-      ]
-    },
-    {
-      "file": "src/server/policy-judge.ts",
-      "reasons": [
-        "call_graph_reachable"
-      ],
-      "matchedExports": [],
-      "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
     {
@@ -530,9 +498,8 @@
         "assessBooleanDifferential"
       ],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/verify-claims.ts::evaluateClaims",
-        "src/server/verify-prove-handlers.ts::handleProveDifferential"
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
+        "src/server/kernel/support/boolean-pair.ts::verifyBooleanArmBaseParity"
       ]
     },
     {
@@ -542,7 +509,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt"
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -568,7 +535,7 @@
         "assessPublicness"
       ],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt"
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -578,12 +545,11 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
         "src/server/oracle-invariants.ts::assessMfaBypass",
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
-        "src/server/verify-claims.ts::evaluateClaims",
-        "src/server/verify-prove-handlers.ts::handleProveRace",
-        "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+        "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
     {
@@ -596,11 +562,9 @@
         "verifyReceipt"
       ],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
-        "src/server/verify-prove-handlers.ts::handleProveDifferential",
-        "src/server/verify-prove-handlers.ts::handleProveInjection",
-        "src/server/verify-prove-handlers.ts::handleProveRace",
-        "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
+        "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
     {
@@ -610,7 +574,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -620,7 +584,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -630,7 +594,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -640,7 +604,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -650,7 +614,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -660,20 +624,9 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
-    },
-    {
-      "file": "src/server/retest-health.ts",
-      "reasons": [
-        "export_signature"
-      ],
-      "matchedExports": [
-        "assessDeclarativeRetestHealth",
-        "assessRetestHealth"
-      ],
-      "reachableFrom": []
     },
     {
       "file": "src/server/retry-governor.ts",
@@ -682,7 +635,18 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/proof-receipt.ts::verifyReceipt"
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
+      ]
+    },
+    {
+      "file": "src/server/safe-regex.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
+        "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
     {
@@ -694,7 +658,9 @@
       "matchedExports": [
         "evaluateTerminalOracle"
       ],
-      "reachableFrom": []
+      "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+      ]
     },
     {
       "file": "src/server/v8-oracle-families.ts",
@@ -706,10 +672,11 @@
         "evaluateV8OracleFamily"
       ],
       "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
+        "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",
         "src/server/oracle-invariants.ts::assessBoundary",
         "src/server/oracle-invariants.ts::assessMfaBypass",
-        "src/server/proof-receipt.ts::verifyReceipt",
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
         "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
@@ -720,7 +687,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {
@@ -733,42 +700,10 @@
         "evaluateClaims"
       ],
       "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
-        "src/server/verify-prove-handlers.ts::handleProveAccessBoundary",
-        "src/server/verify-prove-handlers.ts::handleProveDifferential",
-        "src/server/verify-prove-handlers.ts::handleProveInjection",
-        "src/server/verify-prove-handlers.ts::handleProveOob",
-        "src/server/verify-prove-handlers.ts::handleProvePersistedMutation",
-        "src/server/verify-prove-handlers.ts::handleProveRace",
-        "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/receipts/script-replay.ts::evaluateScriptReplayVerdict",
+        "src/server/kernel/receipts/script-replay.ts::findUnhandledServerError5xx"
       ]
-    },
-    {
-      "file": "src/server/verify-fix-predicate.ts",
-      "reasons": [
-        "call_graph_reachable"
-      ],
-      "matchedExports": [],
-      "reachableFrom": [
-        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
-      ]
-    },
-    {
-      "file": "src/server/verify-prove-handlers.ts",
-      "reasons": [
-        "call_graph_reachable",
-        "export_signature"
-      ],
-      "matchedExports": [
-        "handleProveAccessBoundary",
-        "handleProveDifferential",
-        "handleProveInjection",
-        "handleProveOob",
-        "handleProvePersistedMutation",
-        "handleProveRace",
-        "handleProveSignedUrlMint"
-      ],
-      "reachableFrom": []
     }
   ]
 }

@@ -19,6 +19,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
 import { signHostRecord, verifyCompositeReceipt, type CompositeProofReceipt, type HostTranscriptEntry } from '../src/server/composite-receipt.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { ImpactStep, RoleName } from '../src/server/oracle-invariants.ts'
@@ -48,6 +49,7 @@ interface Comp {
   hop1TargetOverride?: { origin?: string; method?: string; pathAndQuery?: string }
   hop2TargetOverride?: { origin?: string; method?: string; pathAndQuery?: string }
   preChainControlIds?: string[]; postChainReadbackIds?: string[]; terminalExchangeId?: string
+  replayMode?: 'fresh_clean_replay' | 'one_shot_transcript'; modeAFailureExchangeId?: string
 }
 interface Label { cwe?: string; category?: string; title?: string; impact?: string; claimedImpact?: string; claimedBoundary?: string }
 interface Case {
@@ -226,7 +228,9 @@ function compositeVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy
     const post = comp.postChainReadbackIds ?? []
     const hopIds = c.exchanges.filter(e => !pre.includes(e.id) && !post.includes(e.id)).map(e => e.id)
     receipt = {
-      chainId: comp.chainId, terminalVulnClass: comp.terminalVulnClass, causalEdges: [], replayMode: 'fresh_clean_replay',
+      chainId: comp.chainId, terminalVulnClass: comp.terminalVulnClass, causalEdges: [],
+      replayMode: comp.replayMode ?? 'fresh_clean_replay',
+      ...(comp.modeAFailureExchangeId ? { modeAFailureExchangeId: comp.modeAFailureExchangeId } : {}),
       hops: [hop('hop_1', term, comp.hop1TargetOverride, hopIds.length > 0 ? hopIds : [term.id], comp.claimedDelta, [], [])],
       terminalImpact: impact('hop_1', term.id, pre, post),
     }
@@ -237,7 +241,9 @@ function compositeVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy
     const h1Ids = [h1.id, ...c.exchanges.filter(e => e.id.startsWith('hop1_') && e.id !== 'hop1_ex').map(e => e.id)]
     const caps = capHandle ? [capHandle] : []
     receipt = {
-      chainId: comp.chainId, terminalVulnClass: comp.terminalVulnClass, replayMode: 'fresh_clean_replay',
+      chainId: comp.chainId, terminalVulnClass: comp.terminalVulnClass,
+      replayMode: comp.replayMode ?? 'fresh_clean_replay',
+      ...(comp.modeAFailureExchangeId ? { modeAFailureExchangeId: comp.modeAFailureExchangeId } : {}),
       hops: [
         hop('hop_1', h1, comp.hop1TargetOverride, h1Ids, 'Minted cross-tenant capability handle.', caps, []),
         hop('hop_2', h2, comp.hop2TargetOverride, h2c ? [h2c.id, h2.id] : [h2.id], comp.claimedDelta, [], caps),
@@ -252,6 +258,7 @@ function compositeVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy
   const res = verifyCompositeReceipt(receipt, { entries }, {
     ...(hostOpts?.accountAliases ? hostOpts : {}),
     signingKey: SIGNING_KEY,
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     ...(comp.attackerPersonas ? { attackerPersonas: comp.attackerPersonas } : {}),
     ...(comp.forbiddenShortcutPersonas ? { forbiddenShortcutPersonas: comp.forbiddenShortcutPersonas } : {}),
   })

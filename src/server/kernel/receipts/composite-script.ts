@@ -13,7 +13,7 @@
  *
  * Synchronous and deterministic: no I/O, no clocks, no module-level mutable state.
  */
-import { normalizeCompositeTerminalEndpoint } from '../../causal-proof-compiler.ts'
+import { normalizeCompositeTerminalEndpoint } from '../../composite-terminal.ts'
 import type { CompositeProofReceipt, CompositeReceiptVerification } from '../../composite-receipt.ts'
 import type { VerifyVerdict } from './script-replay.ts'
 

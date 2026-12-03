@@ -22,6 +22,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
+import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
 import {
   signHostRecord,
   verifyCompositeReceipt,
@@ -76,7 +77,7 @@ function receiptOf(chainId: string, cls: string, hops: HopSpec[], causalEdges: C
     },
   }
 }
-const verify = (r: CompositeProofReceipt, entries: HostTranscriptEntry[], opts: CompositeVerifyOptions = DUAL_OPTS): CompositeReceiptVerification => verifyCompositeReceipt(r, { entries }, opts)
+const verify = (r: CompositeProofReceipt, entries: HostTranscriptEntry[], opts: CompositeVerifyOptions = DUAL_OPTS): CompositeReceiptVerification => verifyCompositeReceipt(r, { entries }, { autoDagAugmenter: augmentCompositeReceiptWithAutoDag, ...opts })
 
 // ---------------------------------------------------------------------------------------------
 // Fix 1a — host-fact dual-tenant bleed

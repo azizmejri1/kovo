@@ -1,14 +1,13 @@
 /** CompositeProofReceipt — unified multi-hop DAG confirmation verifier (v8): 1..8 hop causal chains over host-signed transcripts, provenance, Mode-A/B replay, and terminal-impact oracles. */
 import { z } from 'zod'
-import { scopedAssetOrigin } from '../domain.ts'
 import { routeFamily, stepReadsState, type RoleName } from './oracle-invariants.ts'
-import { augmentCompositeReceiptWithAutoDag, canonicalPathSegments, canonicalTenantOf, deriveHostTenantAliases, evaluateMixedDualMutationReadbackGuard, evaluateRoleMutationProtectedEffectGuard, matchesBoundTerminalControl, matchesNormalizedCtrlPath, summarizeCtrlRejectReasons } from './composite-autodag.ts'
-import { SKIP_HDR_NAMES, collectCitedReceiptExchanges, deriveHostDualTenantRawInput, evaluateExchangeTenantPrivilege, extractEntryTenantMarkers, inferV8OracleFamilyFromInput, isCleanDeniedExactTextTerminalControl, isDynamicResourceIdSegment, isHighEntropyBindingToken, normalizeCompositeTerminalEndpoint, parsePersonaPrivilegeProfile } from './causal-proof-compiler.ts'
-import { resolveCompositeTerminalExchange } from './composite-terminal.ts'; import { evaluateCompositeChainCompletenessGuard, isCredentialIssuanceSegments } from './kernel/support/conversion-guards.ts'
+import { SKIP_HDR_NAMES, canonicalPathSegments, canonicalTenantOf, collectCitedReceiptExchanges, deriveHostDualTenantRawInput, deriveHostTenantAliases, evaluateExchangeTenantPrivilege, evaluateMixedDualMutationReadbackGuard, evaluateRoleMutationProtectedEffectGuard, extractEntryTenantMarkers, inferV8OracleFamilyFromInput, isCleanDeniedExactTextTerminalControl, isDynamicResourceIdSegment, isHighEntropyBindingToken, matchesBoundTerminalControl, matchesNormalizedCtrlPath, normalizeCompositeTerminalEndpoint, parsePersonaPrivilegeProfile, resolveCompositeTerminalExchange, summarizeCtrlRejectReasons } from './composite-terminal.ts'
+import { enforceAutoDagEdgesOnly, evaluateCompositeChainCompletenessGuard, isCredentialIssuanceSegments } from './kernel/support/conversion-guards.ts'
 import { HostFactLog } from './host-fact-log.ts'
 import { extractNextActionFlightData, nextActionHeadersAgree } from './core/http/next-flight.ts'
 import { CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON, canAllowCredentiallessRootWithoutAuthHop, collectMintedCapabilities, evaluateBaselineDisclosureInvariant, evaluateKernelInvariants, evaluateStateWitnessInvariant, hasBracketingBaselineDelta, isCredentiallessEntry, isDagMintedCredential, isReadOnlyDirectoryOrMetadataImpact, isRefusedMutationReadbackUnattributed, isSyntheticSentinelCredentiallessEntry, isZeroDeltaPostMutationReadback, sha256Hex, signHostRecord, verifyDerivedCryptoBindingWitness, verifyHostRecordSignature, verifyStateTransitionWitness } from './kernel/invariants/index.ts'; import { decodeEntryRequest, decodeEntryResponse, effectiveProtocolControlStatus, evaluateVictimSetupIdorQualification, findVictimSetupCandidate, isBoundProtocolSemanticDenial, isEntryReadOperation, isProtocolSucceedingEntry, isStructuredEnvelopeTransport, protocolControlArgsMatch, protocolOperationsAgree, type VictimSetupActorHelpers, type VictimSetupCandidate } from './kernel/invariants/victim-setup-idor.ts'
-import { proofReceiptSchema, receiptIdSchema } from './proof-receipt.ts'
+import { kernelOriginSchema, proofReceiptSchema, receiptIdSchema } from './proof-receipt.ts'
+import { isReadbackBoundToTarget } from './kernel/invariants/crypto-forgery.ts'
 import { distinctSurfaceCount, evaluateOriginParity, evaluateOwnScopeTerminalGuard, extractTenantMarkers, isCapabilityMintReadback, isJobOrHandleStub, isMaskedReadPayload, normalizeExchangeOrigin, normalizeTerminalVulnClass, originsAgree, readbackStateFingerprint, resolveCompositeTerminalContract, type V8OracleFamily } from './v8-oracle-families.ts'
 export { UNIVERSAL_EVIDENCE_PRIMITIVES, resolveUniversalPrimitive, type UniversalEvidencePrimitive } from './v8-oracle-families.ts'
 import { TERMINAL_CLASS_CONTRACT, buildCapOriginIndex, canonicalNonAuthQuery, cleanExactPath, collectElevatedTenants, collectHostKnownTenants, collectServerMintedEntityIds, collectUrlParamTokens, diagnoseRejectedTerminalControls, entryCarriesRequestToken, entryMatchesCorrelation, entryMatchesEntity, extractHostTargetMarkers, hasAuthorityInTenant, inferSupplementalHostCausalEdges, isHydratedStub, isPreCreationNonexistenceControl, matchesNormalizedDotSegmentPath, mergePersonaRoleLabel, normalizeV8OracleInputKeys, partitionNonCausalControlHops, resolveEntryIdentity, resolveHostTargetTenant, resolveTerminalContract, resolveV8OracleFamilyOrDiagnostic, sanitizeEmbeddedProofReceipt, type CapOriginIndex, type EconomicAutoHydrateContext, type TerminalContractKind } from './v8-oracle-hydrate.ts'
@@ -27,7 +26,7 @@ export const sha256HexSchema = z.string().trim().regex(/^[0-9a-fA-F]{64}$/)
 const idList = (max: number) => z.array(receiptIdSchema).max(max).default([]), edgeEnds = { fromHopId: receiptIdSchema, toHopId: receiptIdSchema }, nonEmpty = (max: number) => z.string().trim().min(1).max(max)
 export const hopReceiptSchema = z.object({
   hopId: receiptIdSchema, surface: z.enum(HOP_SURFACES).default('http'),
-  target: z.object({ origin: scopedAssetOrigin, method: z.string().trim().regex(/^[A-Z]{1,10}$/).optional(), pathAndQuery: nonEmpty(4096).optional(), param: nonEmpty(128).optional() }),
+  target: z.object({ origin: kernelOriginSchema, method: z.string().trim().regex(/^[A-Z]{1,10}$/).optional(), pathAndQuery: nonEmpty(4096).optional(), param: nonEmpty(128).optional() }),
   exchangeIds: idList(32), oobEventIds: idList(16), browserTraceIds: idList(16), claimedDelta: nonEmpty(1200),
   producedCapabilities: z.array(capabilityHandleSchema).max(16).default([]), consumedCapabilities: z.array(capabilityHandleSchema).max(16).default([]),
   entityId: nonEmpty(256).optional(), canaryToken: nonEmpty(256).optional(), proofReceipt: proofReceiptSchema.optional(),
@@ -82,7 +81,7 @@ export interface CompositeOracleEvaluator { evaluate: (factLog: HostFactLog, poi
 export interface CompositeVerifyOptions {
   attackerPersonas?: readonly string[]; forbiddenShortcutPersonas?: readonly string[]; dualTenantAbacPersonas?: readonly string[]; benchmarkMode?: boolean; requireCleanSessionFlag?: boolean; signingKey?: string
   personaOriginAllowlists?: Readonly<Record<string, readonly string[]>> /* host-attested persona handle -> broker originAllowlist; absent handle is unrestricted */; grantSecretPrefixes?: readonly string[] /* 12-char SHA-256 prefixes of grant/persona secrets */
-  v8OracleInput?: Record<string, unknown>; strictHostDerivation?: boolean; factLog?: HostFactLog; oracleEvaluator?: CompositeOracleEvaluator; personaRoleLabels?: Readonly<Record<string, string>>; accountAliases?: Readonly<Record<string, string>> /* host-attested session handle -> canonical account */; tenantAliases?: Readonly<Record<string, string>> /* R4-H-5: host-attested tenant slug -> canonical tenant ID (merged with personaRoleLabels `[slug=..] (tenant)`) */; policyJudge?: import('./policy-judge.ts').PolicyJudgeOptions /* A3 Tier-2: applied by TerminalOracleRegistry only when terminal impact is undecided */
+  v8OracleInput?: Record<string, unknown>; strictHostDerivation?: boolean; factLog?: HostFactLog; oracleEvaluator?: CompositeOracleEvaluator; personaRoleLabels?: Readonly<Record<string, string>>; accountAliases?: Readonly<Record<string, string>>; tenantAliases?: Readonly<Record<string, string>>; policyJudge?: import('./policy-judge.ts').PolicyJudgeOptions; autoDagAugmenter?: (receipt: CompositeProofReceipt, factLog: HostFactLog) => { receipt: CompositeProofReceipt; inferredEdges: readonly unknown[]; rewiredEdges: readonly unknown[] }
   verifyTerminalImpact?: (receipt: CompositeProofReceipt, transcript: HostSignedTranscript) => { confirmed: boolean; reason: string; family?: string; evidence?: Record<string, unknown> }
 }
 export interface VerifiedEdgeResult { edgeIndex: number; kind: CausalEdgeKind; fromHopId: string; toHopId: string; verified: boolean; reason: string; evidence?: Record<string, unknown> }
@@ -96,7 +95,9 @@ export interface CompositeReceiptVerification {
 /** Host-stamped replay mode: schema-failed verdicts never parsed a receipt, so they are never stamped Mode A `fresh_clean_replay`. */
 export const resolveTranscriptReplayMode = (v: Pick<CompositeReceiptVerification, 'replayMode' | 'failedStage'> | null | undefined): ReplayMode | undefined => (v && v.failedStage !== 'schema' && (REPLAY_MODES as readonly string[]).includes(v.replayMode) ? v.replayMode : undefined)
 const CONSUMED_STATE_RE = /\b(?:already[_\s-]?(?:consumed|redeemed|used|claimed|applied|settled)|token[_\s-]?(?:consumed|used|redeemed|spent)|one[_\s-]?time|nonce[_\s-]?(?:used|replayed|consumed)|invite[_\s-]?(?:redeemed|consumed|used)|state[_\s-]?(?:consumed|exhausted|finalized))\b/i
-const ABLATION_DENIED_STATUSES = new Set([401, 403, 404, 409, 412, 422]), DENIED_CONTROL_STATUSES = new Set([401, 403, 404]), SHA256_RE = /^[0-9a-f]{64}$/
+const ABLATION_DENIED_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 409, 412, 422])
+const DENIED_CONTROL_STATUSES: ReadonlySet<number> = new Set([401, 403, 404])
+const SHA256_RE = /^[0-9a-f]{64}$/
 const CROSS_TENANT_CLASS_RE = /^(?:dual_tenant_abac|parser_cache_differential)$|dual[_-]?tenant|cross[_-]?tenant|tenant[_-]?(?:isolation|bleed|leak|export)|abac|cache[_-]?(?:bleed|poison|deception|diff|bypass)|export[_-]?(?:bypass|leak|disclosure)|presign|cwe[-_]?(?:444|639)|(?:^|[_-])(?:idor|bola)(?:[_-]|$)/i, PRIV_ESC_CLASS_RE = /^(?:privilege_escalation|bfla|authz_escalation)$/i
 const TERMINAL_IMPACT_UNPROVEN_HINT = "terminal_impact_unproven: obtaining a job/export handle, signed URL, or cache ack is an intermediate capability (seal with ctx.seal_capability), NOT terminal impact — fetch the target resource with the derived URL/handle to prove unauthorized foreign-tenant data exposure or privileged state mutation, or settle with record_coverage(status='ruled_out', proofGapReason='invariant_enforced_hardened') if blocked"
 const STATE_MUTATION_CONTROL_HINT = "terminal_control_missing: for a state-mutation / approval / auth-logic terminal, record a clean pre-mutation denied control (401/403/404, role: 'control') on the SAME terminal route with the SAME credential against an untouched entity BEFORE the enabling upstream mutation, or settle with record_coverage(status='ruled_out', proofGapReason='invariant_enforced_hardened') if blocked"
@@ -484,7 +485,6 @@ function verifyAttackerProvenance(receipt: CompositeProofReceipt, dag: DagTopolo
   const rootProf = rootActor ? profOf(rootActor, null, null) : null, admPT = rootProf ? new Set([...probeTenants].filter(t => rootProf.adminTenants.has(t))) : new Set<string>(), acctSpan = probeTenants.size > 1 && probeAccts.size === 1 && rootActor !== null && probeAccts.has(rootActor) && alias.hasNonTrivialAlias(rootActor) && dualAbacExempt(rootActor) && admPT.size >= 1 && hasCausalAdminPrime(rootActor) && [...probeTenants].every(t => rootProf!.allTenants.has(t)); if (probeTenants.size > 1 && !acctSpan) return { ok: false, reason: `Cross-tenant probe-arm persona mismatch: pre-seeded probe hops mixed distinct tenants (${[...probeTenants].sort().join(', ')}). All pre-seeded probe-arm hops must belong to a single starting tenant (or anonymous/DAG-minted credentials); use target-tenant personas only on control or readback arms.` }
   if (actorContErr) return actorContErr; return { ok: true, derivedCapabilities: [...dagCaps], attackerTenants: acctSpan ? admPT : probeTenants, victimSetup, victimSetupHelpers } // acctSpan: verified causal admin-tenant prime scopes attackerTenants to admPT (never stripping non-admin tenants without one)
 }
-
 function verifyReplayMode(receipt: CompositeProofReceipt, dag: DagTopology, idx: IndexedTranscript, options: CompositeVerifyOptions): { ok: true } | { ok: false; reason: string } {
   if (receipt.replayMode === 'fresh_clean_replay' || (receipt.replayMode as string) === 'clean_host_replay') {
     let earliestDagMutTs = Infinity
@@ -515,20 +515,24 @@ function verifyReplayMode(receipt: CompositeProofReceipt, dag: DagTopology, idx:
     return !cf || cf === termFam || Boolean(termHop.entityId && entryMatchesEntity(e, termHop.entityId))
   })
   if (!hasPre) return { ok: false, reason: 'Mode B requires a pre-chain 401/403 control on the terminal target.' }
+  const modeBAnchor = termProbes[0] ?? idx.entriesById.get(ti.terminalExchangeId ?? termHop.exchangeIds[0] ?? '')
   const hasRead = ti.postChainReadbackExchangeIds.some(id => {
     const e = preSet.has(id) ? undefined : idx.entriesById.get(id)
-    return Boolean(e && isSucceedingProbeEntry(e) && isFiniteTs(e.timestampMs) && (refTs === null || e.timestampMs >= refTs) && (isEntryReadOperation(e) || stepReadsState(e.step) || e.step.arm === 'control' || e.step.evidenceRole === 'post_chain_readback') && (e.step.json !== undefined || (typeof e.step.body === 'string' && e.step.body.trim().length > 0)) && !isJobOrHandleStub(e.step.json, e.step.body, e.step.status, e.step.method, e.step.route ?? e.step.pathAndQuery))
+    if (!e || !isSucceedingProbeEntry(e) || !isFiniteTs(e.timestampMs) || (refTs !== null && e.timestampMs < refTs)) return false
+    if (!(isEntryReadOperation(e) || stepReadsState(e.step) || e.step.arm === 'control' || e.step.evidenceRole === 'post_chain_readback')) return false
+    if (e.step.json === undefined && !(typeof e.step.body === 'string' && e.step.body.trim().length > 0)) return false
+    if (isJobOrHandleStub(e.step.json, e.step.body, e.step.status, e.step.method, e.step.route ?? e.step.pathAndQuery)) return false
+    return Boolean(modeBAnchor && isReadbackBoundToTarget(e, modeBAnchor))
   })
   return hasRead ? { ok: true } : { ok: false, reason: 'Mode B requires a post-chain 2xx readback proving persisted impact.' }
 }
-
 // --- Public Verifier & Single-Hop Bridge ------------------------------------
 type DefaultV8Ctx = { termEndpoint: string; termFam: string; hasOob: boolean; hasBrowser: boolean; hasBody: boolean; isStub: boolean; ownTenantOnly: boolean; hasForeignTenantData: boolean; hasVerifiedTermEdge: boolean; asyncHopIds: ReadonlySet<string>; upstreamEntries: readonly HostTranscriptEntry[]; capIdx: CapOriginIndex; ctrlRejectReasons: readonly string[]; victimSetupIdorOk?: boolean }
-let defaultOracleEvaluator: CompositeOracleEvaluator | null = null
-export function registerDefaultCompositeOracleEvaluator(evaluator: CompositeOracleEvaluator | null): void { defaultOracleEvaluator = evaluator }
+class DefaultCompositeOracleBinding { #active: CompositeOracleEvaluator | null = null; bind(ev: CompositeOracleEvaluator | null): void { this.#active = ev }; get(): CompositeOracleEvaluator | null { return this.#active } }
+const defaultOracleBinding: Readonly<DefaultCompositeOracleBinding> = Object.freeze(new DefaultCompositeOracleBinding())
+export function registerDefaultCompositeOracleEvaluator(evaluator: CompositeOracleEvaluator | null): void { defaultOracleBinding.bind(evaluator) }
 export class UnregisteredOracleEvaluatorError extends Error { constructor(message = 'CompositeProofReceipt verification failed closed: no TerminalOracleRegistry evaluator is registered (unsanitized fallback evaluator removed in R3-16).') { super(message); this.name = 'UnregisteredOracleEvaluatorError' } }
-const resolveOracleEvaluator = (options: CompositeVerifyOptions): CompositeOracleEvaluator => { const evaluator = options.oracleEvaluator ?? defaultOracleEvaluator; if (!evaluator) throw new UnregisteredOracleEvaluatorError(); return evaluator }
-
+const resolveOracleEvaluator = (options: CompositeVerifyOptions): CompositeOracleEvaluator => { const evaluator = options.oracleEvaluator ?? defaultOracleBinding.get(); if (!evaluator) throw new UnregisteredOracleEvaluatorError(); return evaluator }
 function dispatchDefaultV8Oracle(
   receipt: CompositeProofReceipt, dag: DagTopology, idx: IndexedTranscript, factLog: HostFactLog, termEx: HostTranscriptEntry | undefined, options: CompositeVerifyOptions,
   terminalCtrl: HostTranscriptEntry | undefined, postMutRb: HostTranscriptEntry | undefined, ctx: DefaultV8Ctx, alias: CanonicalAliasResolver,
@@ -556,7 +560,7 @@ function dispatchDefaultV8Oracle(
     return rejectFam(`v8_oracle_failed (dual_tenant_abac): missing_denied_control_on_terminal_route (expected=${termEx?.step.method ?? 'ANY'} ${ctx.termFam || ctx.termEndpoint || 'unknown'}, received=[${received}]${rej})`, ['clean_denied_control_401_403_404'])
   }
   const mapFail = (reason: string) => (reason === 'terminal_impact_unproven_intermediate_stub' || reason === 'bled_access_own_tenant_only') ? rejectFam(TERMINAL_IMPACT_UNPROVEN_HINT, [TERMINAL_IMPACT_UNPROVEN_HINT], 'terminal_impact_unproven') : rejectFam(`v8_oracle_failed (${family}): ${reason}`, [reason])
-  const econCtx = { preChainControlExchangeIds: ti.preChainControlExchangeIds, termHopExchangeIds: dag.hopsById.get(ti.terminalHopId)!.exchangeIds, postChainReadbackExchangeIds: ti.postChainReadbackExchangeIds, citedExchangeIds: receipt.hops.flatMap(h => h.exchangeIds), ...(alias.grpLabels ? { personaRoleLabels: alias.grpLabels } : {}) }
+  const econCtx = { preChainControlExchangeIds: ti.preChainControlExchangeIds, termHopExchangeIds: dag.hopsById.get(ti.terminalHopId)!.exchangeIds, postChainReadbackExchangeIds: ti.postChainReadbackExchangeIds, verifiedPostMutationReadbackId: postMutRb?.exchangeId ?? null, citedExchangeIds: receipt.hops.flatMap(h => h.exchangeIds), ...(alias.grpLabels ? { personaRoleLabels: alias.grpLabels } : {}) }
   const freeFormDualFallback = family === 'dual_tenant_abac' && !ti.oracleFamily && !options.v8OracleInput && !inferredFam && Boolean(explicitInput && typeof explicitInput.mode !== 'string')
   if (family === 'dual_tenant_abac' && !postMutRb) {
     if (ctx.isStub || isReadOnlyDirectoryOrMetadataImpact(termEx)) return mapFail('terminal_impact_unproven_intermediate_stub')
@@ -575,7 +579,6 @@ function dispatchDefaultV8Oracle(
   const miss = family === 'economic_conservation' ? 'missing_economic_oracle_input' : 'missing_v8_oracle_input'
   return rejectFam(`v8_oracle_failed (${family}): ${miss} — provide terminalImpact.oracleInput.`, [miss, 'terminalImpact.oracleInput'])
 }
-
 function verifyTerminalImpactGate(
   receipt: CompositeProofReceipt, dag: DagTopology, idx: IndexedTranscript, factLog: HostFactLog, verifiedEdges: VerifiedEdgeResult[],
   hostTranscript: HostSignedTranscript, attackerTenants: ReadonlySet<string>, explicitEdgeCount: number, suppStart: number, capIdx: CapOriginIndex, options: CompositeVerifyOptions, alias: CanonicalAliasResolver, victimSetup: VictimSetupCandidate | null, victimSetupHelpers: VictimSetupActorHelpers,
@@ -703,7 +706,9 @@ export function verifyCompositeReceipt(rawReceipt: unknown, hostTranscript: Host
     const lastT = (rawHops[rawHops.length - 1] as { target?: { pathAndQuery?: unknown } } | undefined)?.target?.pathAndQuery, rawTerm = typeof lastT === 'string' ? normRouteFam(lastT) : ''
     return { confirmed: false, chainId: 'invalid', terminalVulnClass: 'invalid', replayMode: 'fresh_clean_replay', modeBVerified: false, hopCount: 0, verifiedEdges: [], failedStage: 'schema', reason: `Schema validation failed: ${issues}${rawTerm ? ` (terminalRoute=${rawTerm})` : ''}`.slice(0, 400) }
   }
-  const factLog = options.factLog ?? HostFactLog.fromTranscript(hostTranscript), { receipt: autoReceipt, inferredEdges, rewiredEdges } = augmentCompositeReceiptWithAutoDag(parsed.data, factLog)
+  const factLog = options.factLog ?? HostFactLog.fromTranscript(hostTranscript), rawAuto = options.autoDagAugmenter ? options.autoDagAugmenter(parsed.data, factLog) : { receipt: parsed.data, inferredEdges: [], rewiredEdges: [] }
+  const safeAuto = options.autoDagAugmenter ? enforceAutoDagEdgesOnly(parsed.data, rawAuto.receipt) : { ok: true as const, receipt: parsed.data }; if (!safeAuto.ok) return { confirmed: false, chainId: parsed.data.chainId, terminalVulnClass: parsed.data.terminalVulnClass, replayMode: parsed.data.replayMode, modeBVerified: false, hopCount: parsed.data.hops.length, verifiedEdges: [], failedStage: 'dag_topology', reason: safeAuto.reason }
+  const autoReceipt = safeAuto.receipt, inferredEdges = rawAuto.inferredEdges, rewiredEdges = rawAuto.rewiredEdges
   const { causalReceipt, excludedControlHopIds, explicitEdgeCount } = partitionNonCausalControlHops(autoReceipt, hostTranscript, parsed.data.causalEdges.length), { receipt, extraInferredEdges } = inferSupplementalHostCausalEdges(causalReceipt, hostTranscript, { collectDigests: collectEntryDigests, normRouteFam, sameCredIdentity, probeActorOf, isLoginCap }), totalInferredCount = inferredEdges.length + extraInferredEdges.length
   const fail = (failedStage: CompositeFailureStage, reason: string, verifiedEdges: VerifiedEdgeResult[] = [], terminalVerification?: ReceiptVerification, rejectedBy?: string, missingEvidence?: string[]): CompositeReceiptVerification => ({ confirmed: false, chainId: receipt.chainId, terminalVulnClass: receipt.terminalVulnClass, replayMode: receipt.replayMode, modeBVerified: false, hopCount: receipt.hops.length, verifiedEdges, failedStage, reason,
     ...(rejectedBy ? { rejectedBy } : {}), ...(missingEvidence?.length ? { missingEvidence } : {}), ...(terminalVerification ? { terminalVerification } : {}) })

@@ -58,7 +58,7 @@ import {
   RUN_SAFETY_BUDGET_HARD_CEILINGS,
   resolveRunSafetyBudgets,
 } from '../src/server/run-safety-budgets.ts'
-import { runAllRunDisposers } from '../src/server/run-disposers.ts'
+import { registerRunDisposer, runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { TerminalOracleRegistry } from '../src/server/terminal-oracle-registry.ts'
 import { verifyBooleanArmBaseParity } from '../src/server/verify/script/verify-support.ts'
 import { TranscriptStore, evaluateClaim } from '../src/server/verify-claims.ts'
@@ -959,9 +959,14 @@ test('R3-17 review guards (B1/B1b/B2): differsOnlyIn parity, fail-closed registr
   assert.equal(activeGetRes.public, true)
   assert.equal(activeLedger.getRunUsage('run-dispose-1'), 1)
 
-  // Per-run disposer cleanly evicts ledger state so no cross-run leak remains
-  runAllRunDisposers('run-dispose-1')
-  assert.equal(activeLedger.getRunUsage('run-dispose-1'), 0)
+  // Cut C2 pure kernel ledger has zero global disposer side-effects; callers register per-run disposal outside the kernel.
+  const unregisterPublicness = registerRunDisposer('r3-17-test:publicness-ledger', id => activeLedger.delete(id))
+  try {
+    runAllRunDisposers('run-dispose-1')
+    assert.equal(activeLedger.getRunUsage('run-dispose-1'), 0)
+  } finally {
+    unregisterPublicness()
+  }
 })
 
 test('R3-17 auth_bypass header/param single-authority guard: middleware/proxy bypass headers confirm TP while sabotaged control and bare-anon 200 reject FP', () => {

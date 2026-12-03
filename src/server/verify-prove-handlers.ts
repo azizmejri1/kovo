@@ -9,7 +9,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import type { ArmProvenance } from './evidence-provenance.ts'
 import type { NonceBinding } from './nonce-ledger.ts'
 import type { BoundaryClass, ImpactClass } from './oracle-invariants.ts'
-import { isReservedEvidenceRole } from './host-fact-log.ts'
+import { HostFactLog, isReservedEvidenceRole } from './host-fact-log.ts'
 import {
   defaultHostMintedOracle,
   derivedTimingVulnClassForFamily,
@@ -306,8 +306,14 @@ export async function handleProveAccessBoundary(host: ProveHandlerHost, args: Re
   const probeOpts = asRecord(args.probeOptions ?? args.probe_options) ?? {}
   const controlPersona = cleanPersona(args.controlPersona ?? args.control_persona ?? controlOpts.as ?? controlOpts.as_persona ?? controlOpts.persona)
   const probePersona = cleanPersona(args.probePersona ?? args.probe_persona ?? probeOpts.as ?? probeOpts.as_persona ?? probeOpts.persona)
-  const controlSession = String(args.controlSession ?? args.control_session ?? 'access-boundary-control')
-  const probeSession = String(args.probeSession ?? args.probe_session ?? 'access-boundary-probe')
+  const rawControlSession = args.controlSession ?? args.control_session ?? controlOpts.session
+  const rawProbeSession = args.probeSession ?? args.probe_session ?? probeOpts.session
+  const controlSession = typeof rawControlSession === 'string' && rawControlSession.trim()
+    ? rawControlSession.trim()
+    : (controlPersona ? 'access-boundary-control' : undefined)
+  const probeSession = typeof rawProbeSession === 'string' && rawProbeSession.trim()
+    ? rawProbeSession.trim()
+    : (probePersona ? 'access-boundary-probe' : undefined)
 
   const controlArgs = normalizeArmTarget(host.defaultOrigin, route, {
     ...controlOpts,
@@ -316,7 +322,7 @@ export async function handleProveAccessBoundary(host: ProveHandlerHost, args: Re
     as: undefined,
     as_persona: undefined,
     sessionGroupRole: 'control',
-    session: controlSession,
+    ...(controlSession ? { session: controlSession } : {}),
   })
   const probeArgs = normalizeArmTarget(host.defaultOrigin, probeRoute, {
     ...probeOpts,
@@ -325,7 +331,7 @@ export async function handleProveAccessBoundary(host: ProveHandlerHost, args: Re
     as: undefined,
     as_persona: undefined,
     sessionGroupRole: 'probe',
-    session: probeSession,
+    ...(probeSession ? { session: probeSession } : {}),
   })
   const control = await host.runHttpExchange(controlArgs, nonce, hostAssignedStamp('control'))
   const probe = await host.runHttpExchange(probeArgs, nonce, hostAssignedStamp('probe'))
@@ -358,7 +364,7 @@ export async function handleProveAccessBoundary(host: ProveHandlerHost, args: Re
     ...(actorTenants ? { actorTenants } : {}),
     ...(message ? { message } : {}),
   }
-  const check = evaluateClaim(host.transcript, claim, {})
+  const check = evaluateClaim(host.transcript, claim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }) })
   const missingEvidence = check.passed ? [] : describeMissingEvidence(check)
   const obs = check.observed ?? {}
   return host.scrubRecord({
@@ -460,7 +466,7 @@ export async function handleProvePersistedMutation(host: ProveHandlerHost, args:
     ...(typeof args.message === 'string' && args.message ? { message: args.message } : {}),
   }
 
-  const check = evaluateClaim(host.transcript, claim, {})
+  const check = evaluateClaim(host.transcript, claim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }) })
   const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
   if (!(before.status >= 200 && before.status < 300)) missing.add('before_get')
   if (!(mutation.status >= 200 && mutation.status < 300)) missing.add('mutation_success')
@@ -856,7 +862,7 @@ export async function handleProveDifferential(host: ProveHandlerHost, args: Reco
       } : {}),
       ...(message ? { message } : {}),
     }
-    const check = evaluateClaim(host.transcript, claim, {})
+    const check = evaluateClaim(host.transcript, claim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }) })
     const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
     if (!statusParity) missing.add('timing_status_parity')
     if (!timingChallenge) missing.add('host_minted_timing_challenge')
@@ -909,7 +915,7 @@ export async function handleProveDifferential(host: ProveHandlerHost, args: Reco
     const trueMatchesBase = stableBase && structuralDiffNormalized(normBase[0]!, trueBodies[0]!).normalizedEqual
     baselineOk = trueMatchesBase
   }
-  const check = evaluateClaim(host.transcript, claim, {})
+  const check = evaluateClaim(host.transcript, claim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }) })
   const obs = check.observed ?? {}
   const ok = workerDiff.passed && check.passed && baselineOk
   const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
@@ -1062,7 +1068,7 @@ export async function handleProveOob(host: ProveHandlerHost, args: Record<string
     ...(message ? { message } : {}),
   }
   const canary = host.canaryBroker
-  const check = evaluateClaim(host.transcript, claim, canary ? { canary } : {})
+  const check = evaluateClaim(host.transcript, claim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }), ...(canary ? { canary } : {}) })
   const hit = wait.hit === true && check.passed
   const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
   if (!subscription.subscriptionId) missing.add('pending_oob_subscription')
@@ -1321,7 +1327,7 @@ export async function handleProveRace(host: ProveHandlerHost, args: Record<strin
     ...(typeof args.message === 'string' && args.message ? { message: args.message } : {}),
   }
 
-  const check = evaluateClaim(host.transcript, claim, {})
+  const check = evaluateClaim(host.transcript, claim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }) })
   const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
   if (args.barrier === 'h2' && mode !== 'h2-single-packet') missing.add('h2_single_packet_barrier')
   if (ackedCount < 2) missing.add('acked_burst_mutations')
@@ -1566,7 +1572,7 @@ export async function handleProveInjection(host: ProveHandlerHost, args: Record<
     ...(probeReqBody !== undefined ? { requestBody: probeReqBody } : {}),
     ...(message ? { message } : {}),
   }
-  const check = evaluateClaim(host.transcript, impactClaim, {})
+  const check = evaluateClaim(host.transcript, impactClaim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }) })
   const missingEvidence = check.passed ? [] : describeMissingEvidence(check)
   return host.scrubRecord({
     ok: check.passed,

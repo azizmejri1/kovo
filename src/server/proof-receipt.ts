@@ -14,8 +14,6 @@
  */
 import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
-import { scopedAssetOrigin } from '../domain.ts'
-import { isRecipeAllowedForSpecKind } from '../replay-spec.ts'
 import {
   HOST_DISCLOSURE_SECRET_PATTERNS,
   constructHostEvidence,
@@ -84,7 +82,9 @@ import { evaluateMustBeNonPublicStage } from './proof-kernel/publicness.ts'
 export { normalizeRequestCarrier }
 export type { NormalizedRequestCarrier, RequestCarrierInput }
 import { hasBracketingBaselineDelta, selectVerifiedPostMutationReadback } from './kernel/invariants/state-witness.ts'; import { evaluateOriginParity, extractTenantMarkers, intermediateLifecycleState, isCapabilityMintReadback, isJobOrHandleStub, normalizeExchangeOrigin } from './v8-oracle-families.ts'
+import { isKernelRecipeAllowedForSpecKind, kernelOriginSchema } from './kernel/support/conversion-guards.ts'
 import { deriveBooleanRemediationCode, deriveImpactRemediationCode, type OracleFailureCode } from './retry-governor.ts'
+export { kernelOriginSchema }
 import { assessSignedUrlMintDifferential, type SignedUrlMintExchange } from './kernel/support/signed-url-mint.ts'
 import {
   DEFAULT_ORACLE_SPEC_REGISTRY,
@@ -103,7 +103,7 @@ export const proofReceiptSchema = z.object({
   /** Machine-readable class (bola, ssrf, xxe, blind_sqli, xss_stored, ...). */
   vulnClass: z.string().trim().min(1).max(64),
   target: z.object({
-    origin: scopedAssetOrigin,
+    origin: kernelOriginSchema,
     method: z.string().trim().regex(/^[A-Z]{1,10}$/).optional(),
     pathAndQuery: z.string().trim().min(1).max(4096).optional(),
     param: z.string().trim().min(1).max(128).optional(),
@@ -235,7 +235,7 @@ export class HostMintedOracle {
     }
     this.recentExpressionOutputs.add(expectedOutput)
     if (this.recentExpressionOutputs.size > 512) { const oldest = this.recentExpressionOutputs.values().next().value; if (oldest !== undefined) this.recentExpressionOutputs.delete(oldest) }
-    const challengeId = `expr_${randomUUID()}`, mintedAtMs = Date.now()
+    const challengeId = `expr_${randomUUID()}`, mintedAtMs = 0
     const base = { challengeId, family, operandA, operandB, operator, expectedOutput, expressionSyntax: `${operandA}${operator}${operandB}`, mintedAtMs }
     const nonceStamp = this.ledger.mintStamp({ ...binding, runId, oracleId: 'expression' }, base, { stampId: challengeId, mintedAtMs })
     const challenge: HostMintedExpressionChallenge = Object.freeze({ ...base, nonceStamp })
@@ -273,7 +273,7 @@ export class HostMintedOracle {
     const safeDelayMs = Math.max(1_000, Math.min(Math.round(delayMs), 15_000)), delaySec = Math.max(1, Math.round(safeDelayMs / 1000))
     const defaultDelayToken = family === 'sqli' ? `SLEEP(${delaySec})` : family === 'cmdi' ? `sleep ${delaySec}` : family === 'nosqli' ? `sleep(${safeDelayMs})` : `delay=${safeDelayMs}`
     const defaultControlToken = family === 'sqli' ? 'SLEEP(0)' : family === 'cmdi' ? 'sleep 0' : family === 'nosqli' ? 'sleep(0)' : 'delay=0'
-    const challengeId = `time_${randomUUID()}`, mintedAtMs = Date.now()
+    const challengeId = `time_${randomUUID()}`, mintedAtMs = 0
     const base = { challengeId, family, delayMs: safeDelayMs, controlDelayMs: 0 as const, delayToken: tokens?.delayToken?.trim() || defaultDelayToken, controlToken: tokens?.controlToken?.trim() || defaultControlToken, mintedAtMs }
     const nonceStamp = this.ledger.mintStamp({ ...binding, runId, oracleId: 'timing' }, base, { stampId: challengeId, mintedAtMs })
     const challenge: HostMintedTimingChallenge = Object.freeze({ ...base, nonceStamp })
@@ -309,7 +309,7 @@ export class HostMintedOracle {
     const runId = typeof binding?.runId === 'string' ? binding.runId.trim() : ''
     if (!runId) throw new Error('HostMintedOracle.mintRedirectCanary requires a host runId.')
     const cleanBase = baseDomain.trim().toLowerCase().replace(/^\.+|\.+$/g, '') || 'canary.kovo.invalid'
-    const host = `redir-${randomBytes(6).toString('hex')}.${cleanBase}`, canaryId = `redir_${randomUUID()}`, mintedAtMs = Date.now()
+    const host = `redir-${randomBytes(6).toString('hex')}.${cleanBase}`, canaryId = `redir_${randomUUID()}`, mintedAtMs = 0
     const base = { canaryId, host, mintedAtMs }
     const nonceStamp = this.ledger.mintStamp({ ...binding, runId, oracleId: 'redirect' }, base, { stampId: canaryId, mintedAtMs })
     const canary: HostMintedRedirectCanary = Object.freeze({ ...base, nonceStamp })
@@ -357,7 +357,7 @@ export class HostMintedOracle {
       challengeId = `bool_${digest.subarray(0, 16).toString('hex')}`; mintedAtMs = 0
     } else {
       d1 = randomInt(1, 10); d2 = ((d1 + randomInt(0, 8)) % 9) + 1; d3 = randomInt(0, 10)
-      challengeId = `bool_${randomUUID()}`; mintedAtMs = Date.now()
+      challengeId = `bool_${randomUUID()}`; mintedAtMs = 0
     }
     const a = d1 * 100 + d2 * 10 + d3, b = d2 * 100 + d1 * 10 + d3
     const trueSuffix = style === 'single_quote' ? `' AND '${a}'='${a}'--` : style === 'double_quote' ? `" AND "${a}"="${a}"--` : ` AND ${a}=${a}`
@@ -1554,10 +1554,10 @@ const CONSERVED_CAP_FIELD_RE = /(?:limit|max|cap|quota|seat_limit|max_redemption
 const CONSERVED_IGNORE_FIELD_RE = /^(?:id|status|code|version|timestamp|created_at|updated_at|http_status|ok|error)$/i
 const REQUEST_DEBIT_FIELD_RE = /^(?:amount|quantity|qty|debit|delta|value|count|seats|points|credits|transfer_amount|redeem_amount)$/i
 
-const BASELINE_READ_ROLES = new Set(['baseline_read', 'pre_read', 'baseline_balance', 'balance_before', 'pre_burst_read'])
-const POST_READ_ROLES = new Set(['post_read', 'post_burst_read', 'after_read', 'balance_after'])
-const SERIAL_PRE_ROLES = new Set(['serial_pre_read', 'serial_baseline_read', 'serial_before_read'])
-const SERIAL_POST_ROLES = new Set(['serial_post_read', 'serial_after_read', 'serial_read', 'serial_balance_after'])
+const BASELINE_READ_ROLES: ReadonlySet<string> = new Set(['baseline_read', 'pre_read', 'baseline_balance', 'balance_before', 'pre_burst_read'])
+const POST_READ_ROLES: ReadonlySet<string> = new Set(['post_read', 'post_burst_read', 'after_read', 'balance_after'])
+const SERIAL_PRE_ROLES: ReadonlySet<string> = new Set(['serial_pre_read', 'serial_baseline_read', 'serial_before_read'])
+const SERIAL_POST_ROLES: ReadonlySet<string> = new Set(['serial_post_read', 'serial_after_read', 'serial_read', 'serial_balance_after'])
 const BURST_ROLE_RE = /^(?:burst|race_burst|concurrent)(?:[_-].*)?$/i
 const SERIAL_MUTATION_ROLE_RE = /^serial(?:_(?:control|mutation|probe|step|request|debit))?(?:_\d+)?$/i
 
@@ -2407,13 +2407,13 @@ function verifyAuthBypassReceipt(
   }
 }
 
-const SIMPLE_CSRF_CONTENT_TYPES = new Set([
+const SIMPLE_CSRF_CONTENT_TYPES: ReadonlySet<string> = new Set([
   'application/x-www-form-urlencoded',
   'multipart/form-data',
   'text/plain',
 ])
 
-const ALLOWED_SIMPLE_CSRF_HEADERS = new Set([
+const ALLOWED_SIMPLE_CSRF_HEADERS: ReadonlySet<string> = new Set([
   'cookie',
   'origin',
   'referer',
@@ -4167,7 +4167,7 @@ export type ProofReceiptMode = 'off' | 'shadow' | 'strict'
  *  - `off` / `0` / `false` / `no`: disables receipt evaluation on legacy DSL replays (allowed
  *    ONLY when `NODE_ENV === 'test'`).
  */
-export function proofReceiptMode(env: NodeJS.ProcessEnv = process.env): ProofReceiptMode {
+export function proofReceiptMode(env: Readonly<Record<string, string | undefined>> = {}): ProofReceiptMode {
   const raw = (env.KOVO_PROOF_RECEIPT ?? '').trim().toLowerCase()
   const requested: ProofReceiptMode =
     raw === '0' || raw === 'off' || raw === 'false' || raw === 'no'
@@ -4312,7 +4312,7 @@ export function validateReplayRecipeEnvelope(input: {
   if (input.tier === 0) {
     return { ok: false, reason: 'Live recipe execution is disabled in Tier 0.' }
   }
-  if (!isRecipeAllowedForSpecKind(input.specKind, input.recipeId)) {
+  if (!isKernelRecipeAllowedForSpecKind(input.specKind, input.recipeId)) {
     return { ok: false, reason: `Recipe "${input.recipeId}" is not allowlisted for spec kind "${input.specKind}".` }
   }
   if (input.hasDestructive(JSON.stringify({ recipeId: input.recipeId, args: input.recipeArgs }))) {

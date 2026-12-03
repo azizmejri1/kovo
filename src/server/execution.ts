@@ -1708,7 +1708,7 @@ export class Execution {
       }
     })()
     const resolvedReceiptMode = (() => {
-      try { return proofReceiptMode() } catch { return (process.env.KOVO_PROOF_RECEIPT ?? 'strict').trim().toLowerCase() || 'strict' }
+      try { return proofReceiptMode(process.env) } catch { return (process.env.KOVO_PROOF_RECEIPT ?? 'strict').trim().toLowerCase() || 'strict' }
     })()
     const siblings = /^(?:1|true|on|yes)$/i.test((process.env.KOVO_RECON_SIBLINGS ?? '').trim())
     const effectiveMaxDurationMs = this.runMaxDurationMs(run)

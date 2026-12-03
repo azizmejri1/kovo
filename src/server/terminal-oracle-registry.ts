@@ -25,8 +25,8 @@ import {
   type HostSignedTranscript,
   type ReplayMode,
 } from './composite-receipt.ts'
-import { evaluatePolicyJudge, type PolicyJudgeDecision, type PolicyJudgeOptions, type PolicyJudgeVerdict } from './policy-judge.ts'
-import { compileVerifyFixPredicate, type CompiledVerifyFixPredicate } from './verify-fix-predicate.ts'
+import type { PolicyJudgeDecision, PolicyJudgeInput, PolicyJudgeOptions, PolicyJudgeVerdict } from './policy-judge.ts'
+import type { CompiledVerifyFixPredicate, VerifyFixCompileDecision } from './verify-fix-predicate.ts'
 import type { HostFactLog } from './host-fact-log.ts'
 import type { ImpactStep } from './oracle-invariants.ts'
 import {
@@ -156,8 +156,16 @@ export interface TerminalOraclePolicyContext {
   runId?: string
   /** Explicitly host-trusted composite verification options. */
   compositeOptions?: Omit<CompositeVerifyOptions, 'signingKey'>
-  /** Host-configured Tier-2 skeptic policy judge (fail-closed; only consulted when Tier-1 terminal impact is undecided). */
+  /** Host-configured Tier-2 advisory policy judge options (clamped needs_review-only; never confirms). */
   policyJudge?: PolicyJudgeOptions
+  /** Optional non-kernel Tier-2 advisor hook injected by host callers outside the confirmation TCB. */
+  policyJudgeEvaluator?: (input: PolicyJudgeInput) => PolicyJudgeDecision
+  /** Optional non-kernel 0-LLM Verify Fix predicate compiler injected by host callers outside the TCB. */
+  compileFixPredicate?: (
+    receipt: CompositeProofReceipt,
+    transcript: HostSignedTranscript,
+    decision: VerifyFixCompileDecision,
+  ) => CompiledVerifyFixPredicate | null
   /**
    * B2: set ONLY by `verifyCompositeReceipt` when it evaluates a terminal proof embedded in a >= 2-hop DAG whose
    * attacker-provenance stage already validated every derived capability's minting hop. A bare single-hop
@@ -675,22 +683,26 @@ function withTier2PolicyJudge(policy: TerminalOraclePolicyContext, transcript: H
   if (!parsed.success) return composite
   const receipt = parsed.data, signingKey = policy.signingKey
   if (composite.confirmed) {
-    const compiledPredicate = signingKey ? compileVerifyFixPredicate(receipt, transcript, { confirmed: true, signingKey, vulnClass: composite.terminalVulnClass, evidence: composite.terminalVerification?.evidence ?? composite.evidence }) : null
+    const compiledPredicate = signingKey && policy.compileFixPredicate
+      ? policy.compileFixPredicate(receipt, transcript, { confirmed: true, signingKey, vulnClass: composite.terminalVulnClass, evidence: composite.terminalVerification?.evidence ?? composite.evidence })
+      : null
     return compiledPredicate ? { ...composite, compiledPredicate } : composite
   }
   const judge = policy.policyJudge ?? policy.compositeOptions?.policyJudge
-  if (!judge || composite.failedStage !== 'terminal_impact') return composite
-  // A5: Tier-2 adjudicates ONLY undecided terminal impact. A Tier-1 `terminal_impact_unproven` verdict (intermediate
-  // stub/handle, own-scope, own-tenant-only, missing terminal evidence) is a decided rejection the judge can never flip.
+  if (!judge || !policy.policyJudgeEvaluator || composite.failedStage !== 'terminal_impact') return composite
+  // A5 + Cut C2: Tier-2 advisor adjudicates ONLY undecided terminal impact and is structurally clamped
+  // to `needs_review` / `rejected` (`confirmed: false` ALWAYS). It can never upgrade a Tier-1 rejection.
   if (isDecidedTerminalUnprovenRejection(composite)) return composite
   const citedExchangeIds = [...receipt.hops.flatMap(h => h.exchangeIds), ...receipt.terminalImpact.preChainControlExchangeIds, ...receipt.terminalImpact.postChainReadbackExchangeIds]
-  const decision = evaluatePolicyJudge({ ...judge, vulnClass: composite.terminalVulnClass, exchanges: transcript.entries ?? [], citedExchangeIds, ...(signingKey ? { signingKey } : {}) })
-  const compiledPredicate = decision.confirmed && signingKey ? compileVerifyFixPredicate(receipt, transcript, { confirmed: true, signingKey, vulnClass: composite.terminalVulnClass, policyJudgeDecision: decision }) : null
+  const rawDecision = policy.policyJudgeEvaluator({ ...judge, vulnClass: composite.terminalVulnClass, exchanges: transcript.entries ?? [], citedExchangeIds, ...(signingKey ? { signingKey } : {}) })
+  const clampedVerdict = rawDecision.verdict === 'rejected' ? 'rejected' as const : 'needs_review' as const
+  const decision: PolicyJudgeDecision = { ...rawDecision, verdict: clampedVerdict, confirmed: false }
   return {
-    ...composite, confirmed: decision.confirmed, verdict: decision.verdict, policyJudgeDecision: decision,
-    ...(decision.confirmed ? { failedStage: undefined, rejectedBy: null, missingEvidence: [] } : {}),
+    ...composite,
+    confirmed: false,
+    verdict: decision.verdict,
+    policyJudgeDecision: decision,
     reason: `Tier-2 policy judge ${decision.verdict}: ${decision.reason} (Tier-1: ${composite.reason})`.slice(0, 600),
-    ...(compiledPredicate ? { compiledPredicate } : {}),
   }
 }
 

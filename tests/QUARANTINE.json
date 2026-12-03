@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 26,
-  "maxKernelVerdictQuarantinedCases": 8,
+  "maxQuarantinedCases": 20,
+  "maxKernelVerdictQuarantinedCases": 6,
   "entries": [
     {
       "file": "tests/v3-protocol-browser.test.ts",
@@ -20,45 +20,11 @@
       "expires": "2026-12-26"
     },
     {
-      "file": "tests/v7-agentic-lift-oracles.test.ts",
-      "testName": "Seam 1 end-to-end: ctx.prove_access_boundary (TS) confirms forged-JWT auth bypass through verifyScript + ProofReceipt",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:386:1",
-      "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "src gap (t2-p1 triage): verify-prove-handlers.ts default control/probe sessions differ so control-legitimacy rejects the probe jar, and verify-claims.ts anon_control_authz counts a caller_self_minted forged bearer as authenticated; needs a src/server/verify stream",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-agentic-lift-oracles.test.ts",
-      "testName": "Seam 3 end-to-end: POST & GET ctx.prove_injection_differential confirms evaluated SSTI/CMDi & SQL error fingerprints, and fails closed on reflection/bare-500",
-      "assertionLocation": "tests/v7-agentic-lift-oracles.test.ts:918:1",
-      "ownerStream": "triage-kernel-v7-agentic-lift-oracles",
-      "reason": "src gap (t2-p1 triage): verify-runner.ts builds the verifyScript HostFactLog without a host runId so host_evaluated_expression claims always fail; passing sub-cases moved to a separate un-quarantined test",
-      "expires": "2026-12-07",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
       "file": "tests/v7-cut3a.test.ts",
       "testName": "recipe-wired sql_boolean_diff confirms a vulnerable paired differential through the broker",
       "assertionLocation": "tests/v7-cut3a.test.ts:170:1",
       "ownerStream": "v7-triage",
       "reason": "src-blocked: floor boolean_or_timing recipe never sends a baseline arm (floor-recipes.ts), so the R4-C-1 triangle requirement rejects every floor boolean differential.",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-cut3a.test.ts",
-      "testName": "recipe-wired sql_boolean_diff rejects the hardened fixture with a named missing role",
-      "assertionLocation": "tests/v7-cut3a.test.ts:216:1",
-      "ownerStream": "v7-triage",
-      "reason": "src-blocked: same floor boolean missing-baseline gap; the hardened fixture is currently rejected for the missing triangle (boolean_arm) before the structural_delta comparison, so this negative test is vacuous until the floor recipe sends baseline arms.",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-cut3c-retire.test.ts",
-      "testName": "Cut 3c recipe wiring: redirect, browser_sink, and injection_fingerprint persist and retest cleanly through floor-recipe-engine",
-      "assertionLocation": "tests/v7-cut3c-retire.test.ts:28:1",
-      "ownerStream": "v7-triage",
-      "reason": "src-blocked (src/server/verify/floor/floor-recipe-engine.ts executeFloorRecipeById): after the floor redirect recipe confirms with its host-minted canary, the defaultTerminalOracleRegistry single-hop re-evaluation rejects it with 'Redirect receipt requires a host runId' (runId not propagated), so redirect retests are inconclusive. Fixture already updated to {{redirectHost}} + runId.",
       "expires": "2026-12-26"
     },
     {
@@ -183,15 +149,6 @@
       "expires": "2026-12-26"
     },
     {
-      "file": "tests/v8-q25-oracle-soundness.test.ts",
-      "testName": "cryptographic_scope_replay rejects missing denied control, missing endpoint, wrong-route control, stub, and own-tenant-only even with derived_crypto_binding",
-      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:288:1",
-      "ownerStream": "triage-kernel-v8-q25-oracle-soundness",
-      "reason": "src gap (t2-p1 triage): hydrateCryptoScope (src/server/v8-oracle-hydrate.ts) never derives persistedImpact from signed postChainReadbackExchangeIds, so the persisted-mutation TP (i) cannot confirm; all other invariants run un-quarantined under a separate test name",
-      "expires": "2026-12-09",
-      "triageClass": "reason_only"
-    },
-    {
       "file": "tests/v8-q33-econ-and-state.test.ts",
       "testName": "host hydration works across dual_tenant_abac, temporal_revocation, cryptographic_scope_replay, parser_cache_differential, and cross_surface_pivot",
       "assertionLocation": "tests/v8-q33-econ-and-state.test.ts:312:1",
@@ -214,15 +171,6 @@
       "ownerStream": "v8-triage",
       "reason": "src-blocked (kernel claim path, verify-claims.ts): a single-hop BFLA 'boundary' claim on a finalized POST approve (403 peer control, 200 approved) is dismissed as 'a write needs a persisted-impact claim'; precision-preservation expectation conflicts with current kernel policy and needs kernel-owner decision.",
       "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-seam3-receipt-fuzz.test.ts",
-      "testName": "M12–M14: Tampered host signatures, TranscriptStore tamper, and Mode-B (one_shot_transcript) abuse fail closed",
-      "assertionLocation": "tests/v8-seam3-receipt-fuzz.test.ts:1728:1",
-      "ownerStream": "triage-kernel-v8-seam3-receipt-fuzz",
-      "reason": "REAL FP in src (t2-p1 triage): isJobOrHandleStub (src/server/v8-oracle-families.ts) misses a GET 200 job envelope, so verifyReplayMode (src/server/composite-receipt.ts hasRead) confirms a Mode-B receipt with a stub readback; all other invariants run un-quarantined under a separate test name",
-      "expires": "2026-12-07",
-      "triageClass": "reason_only"
     }
   ]
 }

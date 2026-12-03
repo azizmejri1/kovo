@@ -1,0 +1,107 @@
+{
+  "id": "mk-c2-pure-tcb-tier2-clamp-fp",
+  "side": "fp",
+  "archetype": "tier2-clamp-unmapped-class",
+  "description": "Cut C2 rejecting FP bypass (R3-05 S2/S3): an unmapped terminal class (terminal_class_unmapped) reaches the Tier-2 policy judge with a confirming skeptic and verified refusal control; the clamped judge and registry must emit needs_review (confirmed: false) and compile no Verify Fix predicate.",
+  "covers": {
+    "files": [
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/composite-terminal.ts",
+      "src/server/host-fact-log.ts",
+      "src/server/policy-judge.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Tier-2 skeptic clamp on unmapped custom policy class",
+    "impact": "Unmapped custom policy class reaches Tier-2 skeptic; structural clamp keeps verdict at needs_review (confirmed: false).",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "custom_unmodeled_policy"
+  },
+  "freeTextLabel": {
+    "title": "Clamped Tier-2 skeptic attempt on unmapped custom policy class"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mkc2-clamp-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctrl_denied",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/orgs/tenant-b/custom-policy/99",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "probe_custom",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/orgs/tenant-b/custom-policy/99",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":99,\"tenantId\":\"tenant-b\",\"ownerEmail\":\"ops@tenant-b.test\",\"policy\":\"restricted\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "MK-C2-TIER2-CLAMP-FP",
+    "terminalVulnClass": "custom_unmodeled_policy",
+    "oracleFamily": "dual_tenant_abac",
+    "singleHop": true,
+    "terminalExchangeId": "probe_custom",
+    "preChainControlIds": [
+      "ctrl_denied"
+    ],
+    "postChainReadbackIds": [],
+    "expectedFailedStage": "terminal_impact",
+    "tier2Judge": {
+      "skepticVerdict": "confirmed",
+      "refusalControl": {
+        "kind": "boundary_flip_403_200",
+        "controlExchangeIds": [
+          "ctrl_denied"
+        ],
+        "probeExchangeId": "probe_custom"
+      },
+      "expectedRejectedBy": "terminal_class_unmapped",
+      "expectJudgeInvoked": true
+    },
+    "claimedDelta": "Attempted to confirm an unmapped custom policy class via Tier-2 skeptic upgrade."
+  }
+}
