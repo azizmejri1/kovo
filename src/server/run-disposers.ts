@@ -6,7 +6,14 @@
  * at module load time. `Execution.cleanupRunState(runId)` drains every
  * registered disposer deterministically when a run finishes, cancels, or is
  * disposed — preventing silent memory growth and cross-run state bleed.
+ *
+ * Effect-Lite Wave 1 (fx-2): each active run also owns one native `RunScope`
+ * (`getOrCreateRunScope`) for per-run `AsyncDisposable` resources, child scopes, and a linked
+ * cancellation `signal`. `disposeRunScope(runId)` is the single teardown entry point: it aborts
+ * `scope.signal`, disposes run-scoped resources in strict LIFO order, then drains the
+ * module-level `registerRunDisposer` registry as the base of the stack (its first-in, last-out).
  */
+import { RunScope } from './core/fx/run-scope.ts'
 
 export type RunDisposerFn = (runId: string) => void
 
@@ -56,6 +63,77 @@ export function runAllRunDisposers(runId: string): RunDisposerDrainResult {
     }
   }
   return { runId: normalized, invoked, errors }
+}
+
+// ---------------------------------------------------------------------------
+// fx-2: per-run native `RunScope` lifecycle
+// ---------------------------------------------------------------------------
+
+export interface RunScopeDisposeResult extends RunDisposerDrainResult {
+  /** True when a live `RunScope` existed for the run and was disposed by this call. */
+  readonly scopeDisposed: boolean
+}
+
+const runScopes = new Map<string, RunScope>()
+const runScopeDisposals = new Map<string, Promise<RunScopeDisposeResult>>()
+
+function normalizeRunId(runId: string): string {
+  return typeof runId === 'string' ? runId.trim() : ''
+}
+
+/**
+ * Return the live `RunScope` for `runId`, creating it on first use. `parentSignal` (e.g. the
+ * run actor's signal) is linked only at creation, so aborting it aborts `scope.signal`. While a
+ * disposal is in flight the disposing scope is returned, so late `defer`/`acquire` fail closed.
+ */
+export function getOrCreateRunScope(runId: string, parentSignal?: AbortSignal): RunScope {
+  const id = normalizeRunId(runId)
+  if (!id) throw new Error('getOrCreateRunScope requires a non-empty runId.')
+  let scope = runScopes.get(id)
+  if (!scope) {
+    scope = new RunScope(parentSignal)
+    runScopes.set(id, scope)
+  }
+  return scope
+}
+
+function flattenDisposalError(err: unknown, out: string[]): void {
+  if (err instanceof SuppressedError) {
+    flattenDisposalError(err.error, out)
+    flattenDisposalError(err.suppressed, out)
+    return
+  }
+  out.push(formatSettlementError(err).slice(0, 400))
+}
+
+/**
+ * Dispose the run's `RunScope` (abort `signal` first, then LIFO teardown, every cleanup runs even
+ * if one throws) and drain the `registerRunDisposer` registry last. Idempotent: concurrent calls
+ * share one disposal and the map entry is removed once it settles. Never throws — disposal errors
+ * are aggregated into the result (and reported via `report`) so they never mask the run outcome.
+ */
+export function disposeRunScope(runId: string, report?: SettlementErrorReporter): Promise<RunScopeDisposeResult> {
+  const id = normalizeRunId(runId)
+  const inflight = runScopeDisposals.get(id)
+  if (inflight) return inflight
+  const scope = runScopes.get(id)
+  const finish = (scopeErrors: string[]): RunScopeDisposeResult => {
+    const drain = runAllRunDisposers(id)
+    const errors = [...scopeErrors.map(error => ({ name: 'run-scope', error })), ...drain.errors]
+    for (const { name, error } of errors) handleSettlementFailure(id, `run_scope.dispose:${name}`, new Error(error), report)
+    return { ...drain, errors, scopeDisposed: Boolean(scope) }
+  }
+  // No scope: drain synchronously (pre-RunScope behavior) so callers observe cleared state at once.
+  if (!scope) return Promise.resolve(finish([]))
+  const work = scope.dispose().then(
+    () => finish([]),
+    (err: unknown) => { const errors: string[] = []; flattenDisposalError(err, errors); return finish(errors) },
+  ).finally(() => {
+    if (runScopes.get(id) === scope) runScopes.delete(id)
+    if (runScopeDisposals.get(id) === work) runScopeDisposals.delete(id)
+  })
+  runScopeDisposals.set(id, work)
+  return work
 }
 
 // ---------------------------------------------------------------------------
