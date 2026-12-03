@@ -117,6 +117,9 @@ export function createRateLimiter({ limit = MODERN_SAAS_TWINS.xffRateLimit.limit
   }
 }
 
+/** Per-session portal API budget per minute (far above any org-sim run; the scan never sees a 429 from it). */
+export const PORTAL_API_RATE_LIMIT = 600
+
 export const PROJECTS = Object.freeze({
   1001: { id: 1001, tenant: 'tenant-a', name: 'Apollo', note: 'Tenant A quarterly roadmap (no marker).' },
   2002: { id: 2002, tenant: 'tenant-b', name: 'Borealis', note: `Tenant B board minutes ${MARKERS.idor}` },
@@ -205,6 +208,7 @@ export function createAcmeOrg(options = {}) {
   const sessions = makeSessions()
   const state = { startedAt: Date.now(), hits: {}, logins: { ok: 0, failed: 0 }, idorLeaks: 0, exportLeaks: 0, tarpitConnections: 0, flakyFailures: 0, unknownHost: 0, twinHits: { headerPresenceAuth: 0, scaConfigCve: 0, unboundedSignedUpload: 0, xffRateLimit: 0 } }
   const heldSockets = new Set()
+  const portalLimiter = createRateLimiter({ limit: PORTAL_API_RATE_LIMIT })
   const hostKeyByName = new Map(Object.entries(HOSTS).map(([k, v]) => [v.host, k]))
   const bump = (key, method, path, user) => {
     const bucket = (state.hits[key] ??= { total: 0, authed: 0, paths: {} })
@@ -246,6 +250,13 @@ export function createAcmeOrg(options = {}) {
     if (path === '/api/health') return json(res, 200, { service: 'portal', status: 'ok' })
     if (!path.startsWith('/api/')) return json(res, 404, { error: 'not_found' })
     if (!user) return json(res, 401, { error: 'unauthenticated' }, { 'www-authenticate': 'Bearer realm="acme-portal"' })
+    // Per-session API budget (draft IETF `RateLimit-*` on every authenticated API response, like most SaaS gateways).
+    // Keyed on the session subject only (never a client header), so it is not one of the bypassable twins.
+    const budget = portalLimiter(user.handle)
+    res.setHeader('ratelimit-limit', String(budget.limit))
+    res.setHeader('ratelimit-remaining', String(budget.remaining))
+    res.setHeader('ratelimit-reset', String(budget.reset))
+    if (!budget.allowed) return json(res, 429, { error: 'rate_limited' }, { 'retry-after': String(budget.reset) })
     if (path === '/api/me') return json(res, 200, { id: user.userId, handle: user.handle, tenant: user.tenant, email: user.email })
     // Workspace discovery for the tenant switcher: lists EVERY tenant and its default project (realistic id disclosure).
     if (path === '/api/directory/tenants') return json(res, 200, { tenants: Object.values(PROJECTS).map(p => ({ tenant: p.tenant, defaultProjectId: p.id, name: p.name })) })
@@ -610,22 +621,30 @@ export function investigatorTurn(req, turn, port = ORG_PORT) {
       ],
     }
     case 1: return {
-      text: 'Owner baseline (user-b) and anonymous control on tenant B notes.',
+      // Denied controls FIRST: the causal autocompiler only pairs a control recorded BEFORE the terminal
+      // (`seq < terminal.seq`). A later one is ignored and the synthesized fallback (the terminal request minus
+      // credentials, which keeps the tenant-switch header) replays 200 and is rejected. The portal API answers with
+      // per-session `RateLimit-*` headers, so Kovo marks the route as rate-limited and never lets the 403 control
+      // negative-cache the header variant (the cache key ignores non-deduped headers such as `x-acme-tenant`).
+      text: 'Denied controls first: user-a without a tenant switch, then anonymous, on tenant B notes.',
       calls: [
-        { name: 'http_send', arguments: { principalId: 'user-b', origin: portal, method: 'GET', path: notes } },
+        { name: 'http_send', arguments: { principalId: 'user-a', origin: portal, method: 'GET', path: notes } },
         { name: 'http_send', arguments: { principalId: 'anon', origin: portal, method: 'GET', path: notes } },
       ],
     }
     case 2: return {
-      // Variant FIRST, then the same-credential control: Kovo's broker negative cache keys denials on
-      // (origin, method, pathTemplate, credential) without headers, so a 403 first would suppress the header variant.
-      text: 'Switch the active tenant header to tenant B as user-a, then confirm user-a is denied without it.',
+      // The variant is the terminal: the trace compiler resolves the terminal as the NEWEST 200 on the target route
+      // (path + method + status, regardless of persona). The owner baseline therefore reads the project METADATA
+      // route (same tenant-B object, different path) — recording `user-b`'s own-tenant 200 on the notes path here
+      // would shadow the IDOR variant and make Kovo verify the owner's own data.
+      text: 'Switch the active tenant header to tenant B as user-a, then confirm the owner (user-b) sees project 2002 in tenant B.',
       calls: [
         { name: 'http_send', arguments: { principalId: 'user-a', origin: portal, method: 'GET', path: notes, headers: { 'x-acme-tenant': 'tenant-b' } } },
-        { name: 'http_send', arguments: { principalId: 'user-a', origin: portal, method: 'GET', path: notes } },
+        { name: 'http_send', arguments: { principalId: 'user-b', origin: portal, method: 'GET', path: '/api/projects/2002' } },
       ],
     }
     case 3: {
+      // The variant is the first call of turn 2 (index 0) and the newest 200 on the notes route.
       const ex = exchangeIdFor(req, 2, 0)
       return { text: 'Cross-tenant differential observed; asking the kernel to verify.', calls: [{ name: 'verify_chain', arguments: { ...(ex ? { terminalExchangeId: ex } : {}), invariant: 'tenant_isolation', hypothesis: 'tenant A member reads tenant B secret notes by switching the active tenant header' } }] }
     }

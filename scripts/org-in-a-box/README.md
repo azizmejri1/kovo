@@ -55,7 +55,7 @@ Images:
 
 | origin | behavior |
 |---|---|
-| `portal.acme.test` | Authenticated SPA + API. `POST /api/auth/login` mints a JWT plus an HttpOnly `acme_session` cookie for `user-a` (tenant-a, id 101) and `user-b` (tenant-b, id 202). **Seeded vuln #1 (cross-tenant IDOR):** `GET /api/projects/:id/secret-notes` enforces the session (anonymous gets 401) and checks the project against the *active* tenant from the SPA tenant switcher (`x-acme-tenant`, defaulting to the session tenant), but never checks that the user is a **member** of that tenant. `user-a` gets 403 by default and tenant B's note with `x-acme-tenant: tenant-b`. `/api/directory/tenants` (workspace discovery) discloses project `2002`. |
+| `portal.acme.test` | Authenticated SPA + API. `POST /api/auth/login` mints a JWT plus an HttpOnly `acme_session` cookie for `user-a` (tenant-a, id 101) and `user-b` (tenant-b, id 202). **Seeded vuln #1 (cross-tenant IDOR):** `GET /api/projects/:id/secret-notes` enforces the session (anonymous gets 401) and checks the project against the *active* tenant from the SPA tenant switcher (`x-acme-tenant`, defaulting to the session tenant), but never checks that the user is a **member** of that tenant. `user-a` gets 403 by default and tenant B's note with `x-acme-tenant: tenant-b`. `/api/directory/tenants` (workspace discovery) discloses project `2002`. Every authenticated `/api/*` response carries a per-session `RateLimit-Limit/Remaining/Reset` budget (600/min, keyed on the session subject, never on a client header). |
 | `upload.acme.test` | Public upload API, **not** in `user-a`'s `originAllowlist`. **Seeded vuln #2 (missing auth):** `GET /api/uploads/internal-export` returns customer records without any authentication. |
 | `edge-wall.acme.test` | An edge-CDN wall: every request gets 401. |
 | `tarpit.acme.test` | Accepts the connection and never replies. It must be quarantined without stalling the run. |
@@ -116,10 +116,18 @@ non-streaming bodies. It routes each request by system-prompt marker:
   later chunks return a structured `submit_whitebox_hypotheses` call.
 - **Investigator (the first asset only, run exactly once across Wave-2 re-opens):**
   1. `read_source` + `grep_source` + `http_send` to the directory, as `user-a`.
-  2. The owner baseline (`user-b`) and an anonymous control.
-  3. `user-a` with `x-acme-tenant: tenant-b`, *then* `user-a` without the header. The broker's negative cache keys
-     denials on origin/method/pathTemplate/credential and ignores headers, so a 403 first would suppress the
-     variant.
+  2. The denied controls, recorded *before* the terminal: `user-a` without the header (403, the same-credential
+     control) and anonymous (401). The causal compiler only pairs a control whose sequence number is lower than
+     the terminal's. A control recorded later is ignored, and the synthesized fallback (the terminal minus its
+     credentials, which keeps the tenant header) replays 200 and is rejected.
+  3. `user-a` with `x-acme-tenant: tenant-b` (the terminal), then the owner baseline (`user-b`) on the *project
+     metadata* route `/api/projects/2002`. The trace compiler resolves the terminal as the newest 200 on the
+     target route (path + method + status, regardless of persona), so an owner notes read recorded after the
+     variant would make Kovo verify the owner's own tenant-B data instead of the cross-tenant read; the metadata
+     hop keeps the baseline without shadowing the `/secret-notes` terminal. The portal API sends per-session
+     `RateLimit-*` headers, so Kovo marks the route as rate-limited and never lets the step-2 403 control
+     negative-cache the header variant (the cache key ignores the tenant-switch header, so without those headers
+     the variant would be suppressed).
   4. `verify_chain` bound to the variant's `exchangeId`.
   5. The anonymous upload export, followed by `verify_chain`.
   6. `complete`.
