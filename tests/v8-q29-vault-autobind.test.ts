@@ -21,7 +21,6 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import { DerivedCapabilityVault } from '../src/server/boundary/custody/derived.ts'
 import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
@@ -336,6 +335,5 @@ test('LOC ceilings and anti-contamination hold', () => {
     const loc = readFileSync(join(REPO_ROOT, f), 'utf8').trimEnd().split('\n').length
     assert.ok(loc <= 2300, `${f} is ${loc} LOC (ceiling <= 2300)`)
   }
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `Unexpected benchmark contamination: ${JSON.stringify(scan.hits)}`)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

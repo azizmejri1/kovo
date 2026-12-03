@@ -16,7 +16,6 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
@@ -404,7 +403,5 @@ test('LOC ceilings and zero v8 benchmark contamination hold', () => {
   const loc = (rel: string) => readFileSync(join(REPO_ROOT, rel), 'utf8').trimEnd().split('\n').length
   assert.ok(loc('src/server/verify/rpc/verify-rpc.ts') <= 2300, `verify-rpc.ts LOC=${loc('src/server/verify/rpc/verify-rpc.ts')} > 2300`)
   assert.ok(loc('worker/kovo_verify/kovo_verify.ts') <= 900, `kovo_verify.ts LOC=${loc('worker/kovo_verify/kovo_verify.ts')} > 900`)
-
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `Unexpected contamination: ${JSON.stringify(scan.hits)}`)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

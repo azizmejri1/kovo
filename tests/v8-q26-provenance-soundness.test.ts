@@ -29,7 +29,6 @@ import { fileURLToPath } from 'node:url'
 import { eq } from 'drizzle-orm'
 
 import { extractCompositeReceipts } from '../scripts/benchmark-multihop.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import type { Finding } from '../src/domain.ts'
 import { runAgentScriptProof } from '../src/server/verify/script/agent-script-proof.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
@@ -797,8 +796,5 @@ test('composite-receipt.ts <= 750 LOC, verify-rpc.ts <= 2300 LOC, and zero v8 be
   const verifyRpcLoc = readFileSync(join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts'), 'utf8').trimEnd().split('\n').length
   assert.ok(compositeLoc <= 750, `composite-receipt.ts is ${compositeLoc} LOC (ceiling <= 750)`)
   assert.ok(verifyRpcLoc <= 2300, `verify-rpc.ts is ${verifyRpcLoc} LOC (ceiling <= 2300)`)
-
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `Unexpected benchmark contamination: ${JSON.stringify(scan.hits)}`)
-  assert.deepEqual(scan.hits, [])
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

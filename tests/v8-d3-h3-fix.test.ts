@@ -30,7 +30,6 @@ import {
   isJobOrHandleStub,
   type HostSignedRecord,
 } from '../src/server/v8-oracle-families.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SIGNING_KEY = 'unit-test-d3-h3-fix-signing-key-0123456789'
@@ -390,6 +389,5 @@ test('composite-receipt.ts and v8-oracle-families.ts stay <= 750 LOC with zero v
     const loc = readFileSync(join(REPO_ROOT, rel), 'utf8').trimEnd().split('\n').length
     assert.ok(loc <= max, `${rel} is ${loc} LOC (must be <= ${max})`)
   }
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `v8 contamination hits: ${JSON.stringify(scan.hits)}`)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

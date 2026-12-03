@@ -42,7 +42,6 @@ import {
   loadSkill,
   selectPreInjectionSkills,
 } from '../src/server/runtime/tools/skills.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 const ORIGIN = 'https://q33-docs.example.invalid'
@@ -217,7 +216,5 @@ test('Q33.4: prompt byte/line budgets, pre-injection excerpt invariants, single-
   }
 
   // Zero v8 benchmark literals across src/server/** and src/skills/**.
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `v8 contamination detected: ${JSON.stringify(scan.hits)}`)
-  assert.equal(scan.hits.length, 0)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

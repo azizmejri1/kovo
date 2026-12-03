@@ -40,7 +40,6 @@ import {
   resolveWorkerWallClockMs,
   type DispatchLaneStep,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 const ORIGIN = 'https://qa-target.example.invalid'
@@ -346,8 +345,5 @@ test('Q34.4: multiHopDirectives includes crisp 2-line scopeAnchor rule and repo 
   assert.match(scopeAnchor, /anchored to your assigned chain\/suspect endpoints/i)
   assert.match(scopeAnchor, /pivot across hops of THAT hypothesis/i)
   assert.match(scopeAnchor, /do not spend turns re-confirming an unrelated endpoint/i)
-
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `v8 contamination detected: ${JSON.stringify(scan.hits)}`)
-  assert.equal(scan.hits.length, 0)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

@@ -24,7 +24,6 @@ import {
   workerSessionInstructions,
 } from '../src/server/runtime/agent/agent-prompts.ts'
 import { buildWorkerTools } from '../src/server/runtime/agent/agent-session.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -150,7 +149,5 @@ test('3. ctx.chain builder and kovo_verify auto-persistence are promoted without
   assert.match(sysPrompt, /auto-persists confirmed findings/i)
   assert.match(KOVO_VERIFY_TOOL_DESCRIPTION, /auto-persists/i)
   assert.match(proposeDesc, /auto-persists confirmed findings without `assertionsJq`/i)
-
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `v8 contamination detected: ${JSON.stringify(scan.hits)}`)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

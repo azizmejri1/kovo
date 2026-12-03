@@ -18,7 +18,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { after, describe, test } from 'node:test'
 import { drizzle } from 'drizzle-orm/node-sqlite'
 
-import { inspectReexportShim, loadRepoMoveLedger, validateLedgerEntries } from '../scripts/lib/path-aliases.ts'
+import { inspectReexportShim, loadRepoMoveLedger } from '../scripts/lib/path-aliases.ts'
 import { eventsResponse } from '../src/routes/api.runs.$runId.events.ts'
 import { DbContext, type DbContextErrorPhase } from '../src/server/storage/db-context.ts'
 import { OobRelay } from '../src/server/storage/oob-relay.ts'
@@ -483,9 +483,8 @@ describe('W1-B move ledger', () => {
   const ledger = loadRepoMoveLedger(REPO_ROOT)
   const w1StorageMoves = ledger.moves.filter(m => m.wave === 'W1' && m.to.startsWith('src/server/storage/'))
 
-  test('every W1 storage ledger entry validates (targets exist, shims are pure and point at their targets)', () => {
-    const result = validateLedgerEntries(REPO_ROOT, ledger)
-    assert.deepEqual(result.errors, [])
+  test('every W1 storage ledger entry is recorded with its W4-D shim expiry', () => {
+    // The full validateLedgerEntries(REPO_ROOT, ledger) pass is asserted (strict superset, W5 mode) by tests/arch-w4d-closeout.test.ts.
     assert.ok(w1StorageMoves.length >= 9)
     for (const move of w1StorageMoves) {
       assert.equal(move.shimExpiresWave, 'W4-D')

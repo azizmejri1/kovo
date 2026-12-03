@@ -17,7 +17,7 @@ import type { ProgramGraph, ProgramRoute } from '../src/server/discovery/graph/p
 import { createScopedHttpClient } from '../src/server/discovery/surface/http.ts'
 import type { DiscoveryExchange, DiscoveryRequest } from '../src/server/discovery/spi.ts'
 import { parseDnsInventory } from '../src/shared/passive-dns.ts'
-import { loadRepoMoveLedger, validateLedgerEntries } from '../scripts/lib/path-aliases.ts'
+import { loadRepoMoveLedger } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const ORIGIN = 'https://app.fixture.test'
@@ -302,7 +302,7 @@ test('every W1-D shim is retired (W4-D) and its canonical target carries the run
   }
 })
 
-test('scripts/path-moves.json records all W1-D moves and validates against the tree', () => {
+test('scripts/path-moves.json records all W1-D moves with fingerprints', () => {
   const ledger = loadRepoMoveLedger(REPO_ROOT)
   for (const [from, to] of W1D_MOVES) {
     const entry = ledger.moves.find(m => m.from === from)
@@ -313,7 +313,5 @@ test('scripts/path-moves.json records all W1-D moves and validates against the t
     assert.equal(entry.shimExpiresWave, 'W4-D')
     assert.match(entry.astFingerprint ?? '', /^[0-9a-f]{64}$/)
   }
-  const result = validateLedgerEntries(REPO_ROOT, ledger)
-  assert.deepEqual(result.errors, [])
-  assert.equal(result.ok, true)
+  // The full validateLedgerEntries(REPO_ROOT, ledger) pass is asserted (strict superset, W5 mode) by tests/arch-w4d-closeout.test.ts.
 })

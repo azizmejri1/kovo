@@ -16,13 +16,12 @@
  *       chains backed by runtime producer->consumer dependencies, cross-origin transitions, or
  *       multi-persona differential observations (Rank 0), while still demoting bare single-origin
  *       heuristic stubs (Rank 2).
- *  3. Anti-contamination: `scanSourceTreeForContamination` reports 0 hits across `src/server/` & `src/skills/`.
+ *  (The real-repo anti-contamination scan is asserted in tests/v8-contamination.test.ts + scripts/check-v8-contamination.ts.)
  */
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   chainLaneDispatchRank,
@@ -389,14 +388,4 @@ test('isGenericWave1BoundaryChainStep and chainLaneDispatchRank preserve Rank 0 
 
   const plan = planRoundRobinDispatch([bareStub, personaDiffGbWave1, crossOriginGbWave1, depBackedGbWave1], 4)
   assert.equal(plan.ordered[3]!.id, 'bare-stub', 'bare heuristic stub must sort behind all runtime-backed GB Wave-1 chains')
-})
-
-// ============================================================================
-// 3. Anti-Contamination Gate
-// ============================================================================
-
-test('src/server/ and src/skills/ contain zero v8 benchmark contamination tokens', () => {
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `unexpected contamination hits: ${JSON.stringify(scan.hits)}`)
-  assert.equal(scan.hits.length, 0)
 })
