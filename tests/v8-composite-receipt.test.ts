@@ -1275,7 +1275,8 @@ test('V10 kernel upgrade #1: cross-tenant org_b_owner attacker provenance on BOL
   const mkBolaScenario = (opts: {
     cls: string; actor: string; actorRole: 'owner' | 'admin' | 'member'; actorTenant: string | null
     targetPath: string; targetJson: Record<string, unknown>; method?: 'GET' | 'PATCH'
-    extraLabels?: Record<string, string>; forbidden?: string[]
+    extraLabels?: Record<string, string>; forbidden?: string[]; oracleFamily?: CompositeProofReceipt['terminalImpact']['oracleFamily']
+    ctrlRoleLabel?: string
   }) => {
     const method = opts.method ?? 'PATCH'
     const isRead = method === 'GET'
@@ -1283,7 +1284,10 @@ test('V10 kernel upgrade #1: cross-tenant org_b_owner attacker provenance on BOL
       id: 'ctl-1', arm: 'control', method, status: 403, pathAndQuery: opts.targetPath,
       actor: { handle: opts.actor, role: opts.actorRole, tenant: opts.actorTenant, auth: 'bearer', sameSite: null },
       json: { error: 'forbidden' },
-    }), { timestampMs: 900, actorPersona: opts.actor, actorPrivilege: opts.actorRole, actorTenant: opts.actorTenant })
+    }), {
+      timestampMs: 900, actorPersona: opts.actor, actorPrivilege: opts.actorRole, actorTenant: opts.actorTenant,
+      ...(opts.ctrlRoleLabel ? { actorRoleLabel: opts.ctrlRoleLabel } : {}),
+    })
     const preRb = makeEntry('rb-pre', makeStep({
       id: 'rb-pre', arm: 'control', method: 'GET', status: 200, pathAndQuery: opts.targetPath,
       actor: { handle: 'org_a_owner', role: 'owner', tenant: 'org-a', auth: 'bearer', sameSite: null },
@@ -1312,6 +1316,7 @@ test('V10 kernel upgrade #1: cross-tenant org_b_owner attacker provenance on BOL
       terminalImpact: {
         terminalHopId: 'hop_1', terminalExchangeId: 'prb-1',
         claimedImpact: `Unauthorized cross-tenant ${opts.cls} on target tenant resource`,
+        ...(opts.oracleFamily ? { oracleFamily: opts.oracleFamily } : {}),
         preChainControlExchangeIds: ['ctl-1'],
         postChainReadbackExchangeIds: isRead ? [] : ['rb-post'],
       },
@@ -1375,13 +1380,29 @@ test('V10 kernel upgrade #1: cross-tenant org_b_owner attacker provenance on BOL
   assert.equal(globalAdmin.confirmed, false)
   assert.equal(globalAdmin.failedStage, 'attacker_provenance')
 
-  // FP 4: org_b_owner on intra-tenant bfla / privilege_escalation MUST fail closed.
-  for (const cls of ['bfla', 'privilege_escalation']) {
+  // FP 4: org_b_owner on intra-tenant bfla / privilege_escalation / abac / export / temporal_revocation MUST fail closed (Opus B1).
+  for (const cls of ['bfla', 'privilege_escalation', 'abac', 'cross_tenant_export', 'cache_tenant_bleed']) {
     const priv = mkBolaScenario({
       cls, actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
       targetPath: '/api/orgs/org-a/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a' },
     })
     assert.equal(priv.confirmed, false, `${cls} must not exempt org_b_owner`)
     assert.equal(priv.failedStage, 'attacker_provenance')
+  }
+  const temporalOnBola = mkBolaScenario({
+    cls: 'bola', method: 'GET', oracleFamily: 'temporal_revocation', actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
+    targetPath: '/api/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a', billingEmail: 'fin@org-a.example' },
+  })
+  assert.equal(temporalOnBola.confirmed, false)
+  assert.equal(temporalOnBola.failedStage, 'attacker_provenance')
+
+  // FP 5: org_b_owner with host-observed global/sysadmin/staff/operator authority MUST fail closed (Opus B2).
+  for (const globalLbl of ['sysadmin (org-b)', 'staff (org-b)', 'operator (org-b)', 'security_officer (org-b)']) {
+    const res = mkBolaScenario({
+      cls: 'bola', method: 'GET', actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b', ctrlRoleLabel: globalLbl,
+      targetPath: '/api/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a', billingEmail: 'fin@org-a.example' },
+    })
+    assert.equal(res.confirmed, false, `${globalLbl} must fail closed`)
+    assert.equal(res.failedStage, 'attacker_provenance')
   }
 })

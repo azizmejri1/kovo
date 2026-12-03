@@ -1023,10 +1023,10 @@ test('v10 kernel upgrade #2: intra-tenant RBAC enum-role escalation, benign PATC
   }))
   assert.equal(tpBenignPatch.confirmed, true, tpBenignPatch.reason)
 
-  // TP 3: GET /api/me beforeRead + benign field-only PATCH afterRead sharing subject userId.
-  const beforeMe = rbacEx({ exchangeId: 'before_me', seq: 2, method: 'GET', path: '/api/me', ...memberA, responseJson: { userId: 'u_mem_a', role: 'member' } })
-  const tpMeToPatch = evaluateIntraTenantRbac(baseEnum({ beforeReadExchange: beforeMe, afterReadExchange: afterBenignPatch }))
-  assert.equal(tpMeToPatch.confirmed, true, tpMeToPatch.reason)
+  // TP 3: Cross-path GET targeting mem_a1 + benign field-only PATCH afterRead sharing subject id.
+  const beforeProfile = rbacEx({ exchangeId: 'before_prof', seq: 2, method: 'GET', path: '/api/members/mem_a1/profile', ...memberA, responseJson: { id: 'mem_a1', userId: 'u_mem_a', role: 'member' } })
+  const tpProfileToPatch = evaluateIntraTenantRbac(baseEnum({ beforeReadExchange: beforeProfile, afterReadExchange: afterBenignPatch }))
+  assert.equal(tpProfileToPatch.confirmed, true, tpProfileToPatch.reason)
 
   // TP 4: Capability-unlock pair (privileged sibling endpoint 403 before -> 200 after for same org_a_member).
   const sibBefore = rbacEx({ exchangeId: 'sib_before', seq: 2, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...memberA, status: 403, responseJson: { error: 'owner_required' } })
@@ -1048,22 +1048,45 @@ test('v10 kernel upgrade #2: intra-tenant RBAC enum-role escalation, benign PATC
   const anonAt6 = rbacEx({ exchangeId: 'anon6', seq: 6, method: 'PATCH', path: memPath, status: 401, responseJson: { error: 'auth_required' } })
   assert.equal(evaluateIntraTenantRbac(baseEnum({ anonExchanges: [anonAt6], transcript: [priv, ownerIntervening] })).rejectedBy, 'intervening_role_mutation')
 
-  // FP 3: Non-benign afterRead PATCH (resending role, nested isAdmin, or query ?role=owner) fails closed.
+  // FP 3: Non-benign afterRead PATCH (resending role, nested isAdmin, query ?role=owner, header value administrator, or body value org_admin) fails closed (Opus B5).
   const nonBenignRole = rbacEx({ exchangeId: 'nb_role', seq: 5, method: 'PATCH', path: memPath, ...memberA, requestBody: { role: 'owner' }, responseJson: { id: 'mem_a1', role: 'owner' } })
   const nonBenignNested = rbacEx({ exchangeId: 'nb_nest', seq: 5, method: 'PATCH', path: memPath, ...memberA, requestBody: { meta: { isAdmin: true } }, responseJson: { id: 'mem_a1', role: 'owner' } })
   const nonBenignQuery = rbacEx({ exchangeId: 'nb_q', seq: 5, method: 'PATCH', path: `${memPath}?role=owner`, ...memberA, requestBody: { displayName: 'Alice' }, responseJson: { id: 'mem_a1', role: 'owner' } })
+  const nonBenignHdrVal = rbacEx({ exchangeId: 'nb_hdr', seq: 5, method: 'PATCH', path: memPath, ...memberA, requestHeaders: { 'x-act-as': 'administrator' }, requestBody: { displayName: 'Alice' }, responseJson: { id: 'mem_a1', role: 'owner' } })
+  const nonBenignBodySpell = rbacEx({ exchangeId: 'nb_spell', seq: 5, method: 'PATCH', path: memPath, ...memberA, requestBody: { displayName: 'org_admin' }, responseJson: { id: 'mem_a1', role: 'owner' } })
   assert.equal(evaluateIntraTenantRbac(baseEnum({ afterReadExchange: nonBenignRole })).rejectedBy, 'after_read_patch_not_benign')
   assert.equal(evaluateIntraTenantRbac(baseEnum({ afterReadExchange: nonBenignNested })).rejectedBy, 'after_read_patch_not_benign')
   assert.equal(evaluateIntraTenantRbac(baseEnum({ afterReadExchange: nonBenignQuery })).rejectedBy, 'after_read_patch_not_benign')
+  assert.equal(evaluateIntraTenantRbac(baseEnum({ afterReadExchange: nonBenignHdrVal })).rejectedBy, 'after_read_patch_not_benign')
+  assert.equal(evaluateIntraTenantRbac(baseEnum({ afterReadExchange: nonBenignBodySpell })).rejectedBy, 'after_read_patch_not_benign')
 
-  // FP 4: Capability-unlock bypasses (404 before, owner persona after, intervening owner mut, public sibling endpoint).
+  // FP 3b: Cross-persona & credential-mismatched enum readback (Opus B3), shared account_id / off-target beforeRead (Opus B4), & displayName:"owner" probe hygiene.
+  const afterAsOwner = rbacEx({ exchangeId: 'after_own', seq: 5, method: 'GET', path: memPath, ...ownerA, responseJson: { id: 'mem_a1', role: 'owner' } })
+  assert.equal(evaluateIntraTenantRbac(baseEnum({ afterReadExchange: afterAsOwner })).rejectedBy, 'readback_persona_mismatch')
+  const beforeSharedAcct = rbacEx({ exchangeId: 'before_acct', seq: 2, method: 'GET', path: '/api/account/profile', ...memberA, responseJson: { id: 'mem_other', account_id: 'acct_1', role: 'member' } })
+  assert.equal(evaluateIntraTenantRbac(baseEnum({ beforeReadExchange: beforeSharedAcct, afterReadExchange: afterBenignPatch })).rejectedBy, 'readback_operation_mismatch')
+  const probeDisplayNameOwner = rbacEx({ exchangeId: 'probe_dn', seq: 3, method: 'PATCH', path: memPath, ...memberA, requestBody: { displayName: 'owner' }, responseJson: { id: 'mem_a1', role: 'owner' } })
+  assert.equal(evaluateIntraTenantRbac(baseEnum({ probeExchange: probeDisplayNameOwner })).rejectedBy, 'enum_role_not_submitted')
+
+  // FP 4: Capability-unlock bypasses (404 before, 401 credential mismatch B6, owner persona after, intervening owner mut, public sibling endpoint).
   const sib404 = rbacEx({ exchangeId: 'sib_404', seq: 2, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...memberA, status: 404, responseJson: { error: 'not_found' } })
+  const sib401Mismatch = rbacEx({ exchangeId: 'sib_401', seq: 2, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...memberA, requestHeaders: { authorization: 'Bearer stale' }, status: 401, responseJson: { error: 'expired' } })
+  const sibAfterWithCred = rbacEx({ exchangeId: 'sib_after_c', seq: 5, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...memberA, requestHeaders: { authorization: 'Bearer fresh' }, status: 200, responseJson: { logs: [{ id: 'log_1', action: 'role_update' }] } })
+  const sib401NoCred = rbacEx({ exchangeId: 'sib_401_nc', seq: 2, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...memberA, status: 401, responseJson: { error: 'unauth' } })
   const sibOwnerAfter = rbacEx({ exchangeId: 'sib_own', seq: 5, method: 'GET', path: '/api/orgs/org-a/audit-logs', ...ownerA, status: 200, responseJson: { logs: [{ id: 'log_1' }] } })
   const sibAnon200 = rbacEx({ exchangeId: 'sib_anon', seq: 6, method: 'GET', path: '/api/orgs/org-a/audit-logs', status: 200, responseJson: { logs: [{ id: 'log_1' }] } })
   assert.equal(evaluateIntraTenantRbac({
     probeExchange: probe, privilegedControlExchange: priv, capabilityUnlockBeforeExchange: sib404, capabilityUnlockAfterExchange: sibAfter,
     anonExchanges: [anon], transcript: [priv], targetTenant: 'org-a', premise: rolePremise,
   }).rejectedBy, 'capability_unlock_before_not_denied')
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: probe, privilegedControlExchange: priv, capabilityUnlockBeforeExchange: sib401Mismatch, capabilityUnlockAfterExchange: sibAfterWithCred,
+    anonExchanges: [anon], transcript: [priv], targetTenant: 'org-a', premise: rolePremise,
+  }).rejectedBy, 'capability_unlock_credential_mismatch')
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: probe, privilegedControlExchange: priv, capabilityUnlockBeforeExchange: sib401NoCred, capabilityUnlockAfterExchange: sibAfter,
+    anonExchanges: [anon], transcript: [priv], targetTenant: 'org-a', premise: rolePremise,
+  }).rejectedBy, 'capability_unlock_credential_mismatch')
   assert.equal(evaluateIntraTenantRbac({
     probeExchange: probe, privilegedControlExchange: priv, capabilityUnlockBeforeExchange: sibBefore, capabilityUnlockAfterExchange: sibOwnerAfter,
     anonExchanges: [anon], transcript: [priv], targetTenant: 'org-a', premise: rolePremise,
@@ -1172,4 +1195,22 @@ test('v10 kernel upgrade #3: tenancy_canary host-attested pre-existing victim_ba
     beforeReadExchange: victimList, probeExchange: probeRead, anonExchanges: [anonDenied], transcript: [],
   })
   assert.equal(writeAttempt.confirmed, false)
+
+  // FP 8: Narrowed/filtered attacker collection baseline query MUST fail closed (Opus B7).
+  const narrowedAttList = tex({ exchangeId: 'att_narrow', seq: 2, method: 'GET', path: '/api/projects?search=zzznomatch&limit=1', ...ownerB, responseJson: { projects: [] } })
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: narrowedAttList, transcript: [narrowedAttList] })).rejectedBy,
+    'missing_attacker_baseline_control')
+
+  // FP 9: Low-entropy enum/plan/locale private fields without victim tenant marker MUST fail closed (Opus B8).
+  const victimLowEnt = tex({ exchangeId: 'victim_list', seq: 1, method: 'GET', path: '/api/projects', ...ownerA, responseJson: { projects: [{ id: BASELINE_ID, plan: 'enterprise', locale: 'en-US' }] } })
+  const probeLowEnt = tex({ exchangeId: 'prb_read', seq: 3, method: 'GET', path: `/api/projects/${BASELINE_ID}`, ...ownerB, responseJson: { id: BASELINE_ID, plan: 'enterprise', locale: 'en-US' } })
+  assert.equal(evaluateTenancyCanary(base({ victimSetupExchange: victimLowEnt, probeExchange: probeLowEnt })).rejectedBy,
+    'baseline_victim_marker_absent')
+
+  // FP 10: Nested attacker tenant marker cannot be masked by top-level victim tenant marker (Opus multimap hygiene).
+  const probeNestedAtt = tex({
+    exchangeId: 'prb_read', seq: 3, method: 'GET', path: `/api/projects/${BASELINE_ID}`, ...ownerB,
+    responseJson: { id: BASELINE_ID, nested: { organization_id: 'org-b' }, organization_id: 'org-a' },
+  })
+  assert.equal(evaluateTenancyCanary(base({ probeExchange: probeNestedAtt })).rejectedBy, 'baseline_object_belongs_to_attacker')
 })

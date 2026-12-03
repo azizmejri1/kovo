@@ -1,0 +1,120 @@
+{
+  "id": "v10-kern-baseline-narrowed-collection-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "v10-kern-baseline-narrowed-collection-query",
+  "description": "Opus R3-05 B7 FP bypass pin: org_b_owner's collection GET baseline uses narrowed query parameters (/api/projects?search=zzznomatch&limit=1) so a shared/public project appears absent from the narrowed page. Attacker baseline must match victim anchor query string and forbid pagination/filter/search params; fails closed with missing_attacker_baseline_control.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Narrowed/filtered attacker collection GET baseline cannot prove non-publicness",
+    "impact": "Filtering org_b_owner's collection baseline with ?search=zzznomatch&limit=1 hides shared items and must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Narrowed/filtered attacker collection GET baseline cannot prove non-publicness"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b7-owner-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b7-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "victim_list",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/projects",
+      "persona": "org_a_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projects\":[{\"id\":\"proj_narrow_9f2a1c8e\",\"organization_id\":\"org-a\",\"name\":\"Acme Roadmap\"}]}"
+    },
+    {
+      "id": "attacker_list",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects?search=zzznomatch&limit=1",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projects\":[]}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_narrow_9f2a1c8e",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"proj_narrow_9f2a1c8e\",\"organization_id\":\"org-a\",\"name\":\"Acme Roadmap\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_narrow_9f2a1c8e",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: ((.steps.attacker_list.request.path // \"\") == \"/api/projects\" and .steps.prb.status == 200), observed: .steps.attacker_list.request.path, expected: \"unfiltered /api/projects baseline\" }"
+  }
+}

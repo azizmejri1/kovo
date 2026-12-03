@@ -1,0 +1,125 @@
+{
+  "id": "v10-kern-owner-abac-class-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "v10-kern-owner-abac-class-bypass",
+  "description": "Opus R3-05 B1 FP bypass pin: org_b_owner targeting org-a under terminalVulnClass 'abac' (outside the explicit BOLA/IDOR/cross_tenant/broken_access_control allowlist). Must fail closed at attacker_provenance.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-863",
+    "category": "abac",
+    "title": "Cross-tenant owner persona is not exempted on abac class",
+    "impact": "Cross-tenant owner attacker provenance is strictly restricted to the explicit BOLA/IDOR/cross_tenant/broken_access_control allowlist and must fail closed on abac.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "abac"
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant owner persona is not exempted on abac class"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b1-owner-a"
+    },
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b1-member-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b1-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_b",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_a1",
+      "persona": "org_b_owner",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb_b",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_a1",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"proj_a1\",\"organization_id\":\"org-a\",\"billingEmail\":\"fin@org-a.example\"}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb_b",
+      "controlExchangeIds": [
+        "ctl_b"
+      ]
+    }
+  ],
+  "composite": {
+    "chainId": "V10-KERN-OWNER-ABAC-CLASS-FP",
+    "terminalVulnClass": "abac",
+    "singleHop": true,
+    "terminalExchangeId": "prb_b",
+    "preChainControlIds": [
+      "ctl_b"
+    ],
+    "attackerPersonas": [
+      "org_a_member"
+    ],
+    "forbiddenShortcutPersonas": [
+      "org_a_owner",
+      "org_b_owner"
+    ],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "Cross-tenant org_b_owner under abac class must fail closed at attacker_provenance."
+  }
+}

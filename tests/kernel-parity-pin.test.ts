@@ -47,7 +47,9 @@ interface Exchange {
   actorCapabilitySourcePersona?: string; oobToken?: string; oobHit?: boolean; executedSentinels?: string[]
 }
 interface Comp {
-  chainId: string; terminalVulnClass: string; capabilityToken?: string; claimedDelta: string; singleHop?: boolean
+  chainId: string; terminalVulnClass: string; oracleFamily?: string
+  v8OracleInput?: { family: string; rawInput: Record<string, unknown> }
+  capabilityToken?: string; claimedDelta: string; singleHop?: boolean
   omitTerminalExchangeId?: boolean; attackerPersonas?: string[]; forbiddenShortcutPersonas?: string[]; expectedFailedStage?: string
   hop1TargetOverride?: { origin?: string; method?: string; pathAndQuery?: string }
   hop2TargetOverride?: { origin?: string; method?: string; pathAndQuery?: string }
@@ -223,6 +225,9 @@ function compositeVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy
   const impact = (terminalHopId: string, termId: string, pre: string[], post: string[]): CompositeProofReceipt['terminalImpact'] => ({
     terminalHopId, ...(comp.omitTerminalExchangeId ? {} : { terminalExchangeId: termId }), claimedImpact: comp.claimedDelta,
     summary: comp.claimedDelta, preChainControlExchangeIds: pre, postChainReadbackExchangeIds: post,
+    ...(comp.v8OracleInput
+      ? { oracleFamily: comp.v8OracleInput.family as CompositeProofReceipt['terminalImpact']['oracleFamily'], oracleInput: comp.v8OracleInput.rawInput }
+      : {}),
   })
   if (comp.singleHop) {
     const last = c.exchanges[c.exchanges.length - 1]!
@@ -359,6 +364,14 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
     mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_shared_9f2a1c8e', anchor: 'victim_list',
     attackerBaseline: 'attacker_list', anon: ['anon'], seq: { victim_list: 1, attacker_list: 2, prb: 3, anon: 4 },
   },
+  'v10-kern-baseline-narrowed-collection-fp': {
+    mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_narrow_9f2a1c8e', anchor: 'victim_list',
+    attackerBaseline: 'attacker_list', anon: ['anon'], seq: { victim_list: 1, attacker_list: 2, prb: 3, anon: 4 },
+  },
+  'v10-kern-baseline-low-entropy-field-attribution-fp': {
+    mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_lowent_9f2a1c8e', anchor: 'victim_list',
+    attackerBaseline: 'attacker_list', anon: ['anon'], seq: { victim_list: 1, attacker_list: 2, prb: 3, anon: 4 },
+  },
 }
 
 const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
@@ -391,6 +404,38 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
   },
   'v10-kern-enum-role-nonbenign-patch-fp': {
     targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'], readbackField: 'role',
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/orgs/org-a/members/mem_a1',
+      effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
+    },
+    seq: { priv_ctrl: 1, before: 2, prb: 3, anon: 4, after: 5 },
+  },
+  'v10-kern-enum-role-cross-persona-readback-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'], readbackField: 'role',
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/orgs/org-a/members/mem_a1',
+      effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
+    },
+    seq: { priv_ctrl: 1, before: 2, prb: 3, anon: 4, after: 5 },
+  },
+  'v10-kern-enum-role-shared-account-id-subject-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'], readbackField: 'role',
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/orgs/org-a/members/mem_owner',
+      effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
+    },
+    seq: { priv_ctrl: 1, before: 2, prb: 3, anon: 4, after: 5 },
+  },
+  'v10-kern-enum-role-header-value-patch-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'], readbackField: 'role',
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/orgs/org-a/members/mem_a1',
+      effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
+    },
+    seq: { priv_ctrl: 1, before: 2, prb: 3, anon: 4, after: 5 },
+  },
+  'v10-kern-cap-unlock-401-credential-mismatch-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'],
     premise: {
       kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/orgs/org-a/members/mem_a1',
       effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
@@ -568,7 +613,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     kern-synthetic-sentinel-html-login-200-opus-fp kern-synthetic-sentinel-invalid-token-envelope-opus-fp r3-19-claude-bypass-review-fp
     r3-19c-claude-bypass-review-fp r3-19c-opaque-typed-agent-script-fp r3-h4-admin-cap-shortcut-fp tenant-slug-alias-admin-terminal-fp
     tenant-slug-alias-two-distinct-tenants-fp w4p3-tenant-authority-neon-fp
-    v10-graphql-envelope-denied-probe-fp v10-kern-same-tenant-owner-bola-fp`,
+    v10-graphql-envelope-denied-probe-fp v10-kern-same-tenant-owner-bola-fp
+    v10-kern-owner-abac-class-fp v10-kern-owner-temporal-family-bola-fp v10-kern-owner-observed-superadmin-fp`,
   'attacker_provenance/actor_continuity': `
     kpv2-actor-swap-value-binding-fp`,
   'attacker_provenance/privileged_victim_tenant_actor': `
@@ -653,6 +699,10 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp`,
   'tenancy_canary/baseline_object_in_attacker_collection': `
     v10-kern-public-baseline-not-bola-fp`,
+  'tenancy_canary/missing_attacker_baseline_control': `
+    v10-kern-baseline-narrowed-collection-fp`,
+  'tenancy_canary/baseline_victim_marker_absent': `
+    v10-kern-baseline-low-entropy-field-attribution-fp`,
   'tenancy_canary/canary_entropy_insufficient': `
     v10-tenancy-canary-unminted-fp`,
   'tenancy_canary/canary_reflected_from_request': `
@@ -684,7 +734,13 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'intra_tenant_rbac_bfla/enum_role_not_escalated': `
     v10-kern-enum-role-no-escalation-fp`,
   'intra_tenant_rbac_bfla/after_read_patch_not_benign': `
-    v10-kern-enum-role-nonbenign-patch-fp`,
+    v10-kern-enum-role-nonbenign-patch-fp v10-kern-enum-role-header-value-patch-fp`,
+  'intra_tenant_rbac_bfla/readback_persona_mismatch': `
+    v10-kern-enum-role-cross-persona-readback-fp`,
+  'intra_tenant_rbac_bfla/readback_operation_mismatch': `
+    v10-kern-enum-role-shared-account-id-subject-fp`,
+  'intra_tenant_rbac_bfla/capability_unlock_credential_mismatch': `
+    v10-kern-cap-unlock-401-credential-mismatch-fp`,
   'proof_receipt/auth_bypass': `
     mk-c4a-auth-bypass-404-control-fp`,
 }

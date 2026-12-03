@@ -1,0 +1,120 @@
+{
+  "id": "v10-kern-baseline-low-entropy-field-attribution-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "v10-kern-baseline-low-entropy-field-attribution",
+  "description": "Opus R3-05 B8 FP bypass pin: victim baseline object and probe response omit victim tenant markers and share only low-entropy enum/plan/locale values (plan:'enterprise', locale:'en-US', state:'active'). Without a non-reflected victim tenant marker or high-entropy private value absent across all attacker/anon responses, tenancy_canary must fail closed with baseline_victim_marker_absent.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Low-entropy enum fields (enterprise / en-US / active) cannot attribute a baseline object to victim tenant",
+    "impact": "Generic plan/locale/status strings without a victim tenant marker or high-entropy private field must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Low-entropy enum fields (enterprise / en-US / active) cannot attribute a baseline object to victim tenant"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b8-owner-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b8-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "victim_list",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/projects",
+      "persona": "org_a_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projects\":[{\"id\":\"proj_lowent_9f2a1c8e\",\"plan\":\"enterprise\",\"locale\":\"en-US\",\"state\":\"active\"}]}"
+    },
+    {
+      "id": "attacker_list",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projects\":[{\"id\":\"proj_b77c0011\",\"plan\":\"starter\"}]}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_lowent_9f2a1c8e",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"proj_lowent_9f2a1c8e\",\"plan\":\"enterprise\",\"locale\":\"en-US\",\"state\":\"active\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_lowent_9f2a1c8e",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: ((.steps.prb.json.organization_id // \"\") == \"org-a\"), observed: .steps.prb.json, expected: \"non-reflected victim tenant marker or high-entropy private field\" }"
+  }
+}

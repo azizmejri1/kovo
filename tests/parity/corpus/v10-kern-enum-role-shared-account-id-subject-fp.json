@@ -1,0 +1,146 @@
+{
+  "id": "v10-kern-enum-role-shared-account-id-subject-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "v10-kern-enum-role-shared-account-id-subject",
+  "description": "Opus R3-05 B4 FP bypass pin: beforeRead hits /api/account/profile returning {account_id:'acct_1', id:'mem_member', role:'member'} while afterRead hits benign PATCH /api/orgs/org-a/members/mem_owner returning {account_id:'acct_1', id:'mem_owner', role:'owner'}. Shared account_id/email must never bridge distinct subjects; must fail closed with readback_operation_mismatch.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Shared account_id across distinct member objects cannot prove role escalation",
+    "impact": "Two different member objects sharing only account_id must not satisfy subject binding and must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Shared account_id across distinct member objects cannot prove role escalation"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b4-owner-a"
+    },
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b4-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "priv_ctrl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/members/mem_owner",
+      "persona": "org_a_owner",
+      "requestJson": {
+        "role": "owner"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_owner\",\"account_id\":\"acct_1\",\"role\":\"owner\"}"
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/account/profile",
+      "persona": "org_a_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_member\",\"account_id\":\"acct_1\",\"role\":\"member\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/members/mem_owner",
+      "persona": "org_a_member",
+      "requestJson": {
+        "role": "owner"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_owner\",\"account_id\":\"acct_1\",\"role\":\"owner\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/members/mem_owner",
+      "persona": null,
+      "requestJson": {
+        "role": "owner"
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/members/mem_owner",
+      "persona": "org_a_member",
+      "requestJson": {
+        "displayName": "Alice"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_owner\",\"account_id\":\"acct_1\",\"role\":\"owner\",\"displayName\":\"Alice\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: (.steps.before.json.id == .steps.after.json.id and .steps.after.json.role == \"owner\"), observed: .steps.before.json.id, expected: .steps.after.json.id }"
+  }
+}

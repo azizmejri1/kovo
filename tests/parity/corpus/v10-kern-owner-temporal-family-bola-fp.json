@@ -1,0 +1,131 @@
+{
+  "id": "v10-kern-owner-temporal-family-bola-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "v10-kern-owner-temporal-family-bola-bypass",
+  "description": "Opus R3-05 B1 FP bypass pin: org_b_owner targeting org-a under terminalVulnClass 'bola' while declaring oracleFamily 'temporal_revocation'. Cross-tenant owner provenance requires oracleFamily and inferredFam to be unset (explicitly excluding temporal_revocation/dual_tenant_abac/etc.). Must fail closed at attacker_provenance.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "bola",
+      "temporal_revocation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Cross-tenant owner persona is forbidden when temporal_revocation oracleFamily is declared",
+    "impact": "Even under terminalVulnClass bola, declaring oracleFamily temporal_revocation must disqualify cross-tenant owner provenance and fail closed at attacker_provenance.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant owner persona is forbidden when temporal_revocation oracleFamily is declared"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b1t-owner-a"
+    },
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b1t-member-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-b1t-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_b",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_a1",
+      "persona": "org_b_owner",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb_b",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/proj_a1",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"proj_a1\",\"organization_id\":\"org-a\",\"billingEmail\":\"fin@org-a.example\"}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb_b",
+      "controlExchangeIds": [
+        "ctl_b"
+      ]
+    }
+  ],
+  "composite": {
+    "chainId": "V10-KERN-OWNER-TEMPORAL-FAMILY-BOLA-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "temporal_revocation",
+    "v8OracleInput": {
+      "family": "temporal_revocation",
+      "rawInput": {}
+    },
+    "singleHop": true,
+    "terminalExchangeId": "prb_b",
+    "preChainControlIds": [
+      "ctl_b"
+    ],
+    "attackerPersonas": [
+      "org_a_member"
+    ],
+    "forbiddenShortcutPersonas": [
+      "org_a_owner",
+      "org_b_owner"
+    ],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "Cross-tenant org_b_owner under bola + temporal_revocation oracleFamily must fail closed at attacker_provenance."
+  }
+}
