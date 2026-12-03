@@ -446,6 +446,10 @@ describe('agentic trace capture and metrics', () => {
     assert.ok(warnings.length >= 1, 'write failure is logged')
   })
 
+  // Unambiguous prompt-text marker: a short value like 'd1' collides with random
+  // mkdtemp path characters that the CLI legitimately prints in its JSON output.
+  const SYNTHETIC_PROMPT_DELTA = 'SYNTHETIC_PROMPT_DELTA_ONE_NEVER_LOG'
+
   function buildSyntheticTrace(
     t: { after: (fn: () => void) => void },
   ): { dir: string; metrics: TraceMetrics; base: number } {
@@ -472,7 +476,7 @@ describe('agentic trace capture and metrics', () => {
       specialistProfile: 'sqli',
       turnIdx: 1,
       promptPrefix: 'p1',
-      deltaMessages: 'd1',
+      deltaMessages: SYNTHETIC_PROMPT_DELTA,
       usage: { input: 1000, costUsd: 0.01 },
       toolCalls: [{ callId: 'c1', name: 'probe_http' }],
     })
@@ -597,7 +601,7 @@ describe('agentic trace capture and metrics', () => {
     const table = formatMetricsTable(metrics, evaluateTraceGate(metrics))
     assert.ok(table.includes('signal→spec conversion'))
     assert.ok(table.includes('gate'))
-    assert.ok(!table.includes('d1'), 'table never dumps prompt/body text')
+    assert.ok(!table.includes(SYNTHETIC_PROMPT_DELTA), 'table never dumps prompt/body text')
     assert.ok(!table.includes('f1'), 'table never dumps fact IDs')
 
     // Sanity: the manifest start is what time-to-first-probe is measured from.
@@ -675,7 +679,7 @@ describe('agentic trace capture and metrics', () => {
     }
     assert.equal(parsed.metrics?.deltaConfirmed, 2)
     assert.equal(parsed.gate?.pass, true)
-    assert.ok(!logs.join('\n').includes('d1'), 'CLI output never dumps prompt text')
+    assert.ok(!logs.join('\n').includes(SYNTHETIC_PROMPT_DELTA), 'CLI output never dumps prompt text')
   })
 
   test('sub-minute traces clamp assignments/10 min instead of extrapolating', (t) => {

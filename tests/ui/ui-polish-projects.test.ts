@@ -363,6 +363,14 @@ async function dialogTop(page: Page): Promise<number> {
   return page.$eval('[data-slot=dialog-content]', el => Math.round(el.getBoundingClientRect().top))
 }
 
+// Dialog-top anchoring checks (A-063): Math.round on a centered dialog's
+// fractional top can flip by 1px across layout passes, so allow <=1px of
+// subpixel rounding while still failing on any real vertical shift (>=2px).
+async function assertDialogTopStable(page: Page, top0: number, message: string): Promise<void> {
+  const top = await dialogTop(page)
+  assert.ok(Math.abs(top - top0) <= 1, `${message} (top ${top} vs ${top0}, >1px shift)`)
+}
+
 async function activeDescription(page: Page): Promise<string> {
   return page.evaluate(() => {
     const el = document.activeElement as HTMLElement | null
@@ -765,7 +773,7 @@ function defineSuite(): void {
           const top0 = await dialogTop(page)
           await dialog.getByRole('button', { name: /Advanced configuration/ }).click()
           await delay(250)
-          assert.equal(await dialogTop(page), top0, `${ctx}: dialog grows downward`)
+          await assertDialogTopStable(page, top0, `${ctx}: dialog grows downward`)
         }
       }))
 
@@ -856,13 +864,13 @@ function defineSuite(): void {
         for (let i = 0; i < 3; i += 1) {
           await radios.nth(i).click()
           await delay(120)
-          assert.equal(await dialogTop(page), top0, `${ctx}: auth method ${i} keeps top (A-063)`)
+          await assertDialogTopStable(page, top0, `${ctx}: auth method ${i} keeps top (A-063)`)
         }
         await radios.nth(0).click()
         // Step 2 (Method) -> Step 3 (Capture)
         await persona.getByRole('button', { name: /Continue/ }).click()
         await persona.getByRole('button', { name: 'Sign in with browser' }).waitFor({ state: 'visible', timeout: 5_000 })
-        assert.equal(await dialogTop(page), top0, `${ctx}: capture step keeps top (A-063)`)
+        await assertDialogTopStable(page, top0, `${ctx}: capture step keeps top (A-063)`)
         assert.equal(await persona.getByRole('button', { name: 'Sign in with browser' }).evaluate(el => el.getAttribute('data-variant')), 'outline')
         assert.deepEqual(await horizontalOverflow(page, '[data-slot=dialog-content]'), [], ctx)
         await shot(page, 'persona-modal', vp, theme)
