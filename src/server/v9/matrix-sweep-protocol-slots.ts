@@ -1,0 +1,427 @@
+/**
+ * V10-W4 Multi-Protocol Matrix Sweep Slot Planner & Materializer (`layer: v9`).
+ *
+ * Pure, deterministic helpers (zero I/O, static regexes only) extending the matrix sweep across:
+ *   1. GraphQL SDL (`/graphql`, `/metadata`): by-ID `Query` -> `cross_tenant_primary_id`,
+ *      privileged `Mutation` -> `intra_tenant_role_premise`, plus list/viewer baseline seeds.
+ *   2. tRPC (`/api/trpc/` and `/trpc/`): read/get/find -> `cross_tenant_primary_id` (`?input={"json":{"id":...}}`),
+ *      privileged mutations -> `intra_tenant_role_premise` (`{"json":{...}}`), and superjson wire fallbacks.
+ *   3. Multi-param path materialization (`materializeMultiParamPath`): replaces ALL `:param`, `[param]`, `{param}`
+ *      segments against `PersonaObjectLedger`, returning `null` if any intermediate param lacks a real ledger ID.
+ */
+import type { GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
+import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
+import type { MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
+import type { PersonaObjectEntry } from './persona-object-ledger.ts'
+import type { GridRoute } from './proxy-grid.ts'
+import type { WireExemplar } from './wire-template-catalog.ts'
+
+export const PRIVILEGED_ROLE_OP_RE = /(?:api[-_]?keys?|rotate|roles?|promote|demote|permissions?|billing|invoices?|subscription|admin|owner|sso|saml|oidc|scim|webhooks?|tokens?|secrets?|audit|transfer|memberships?|member|invite|settings?|delete|remove|destroy)/i
+
+const LEADING_METHOD_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/.*)$/i
+const PARAM_TOKEN_RE = /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[(?:\.\.\.)?[A-Za-z_][A-Za-z0-9_]*\])/
+const PARAM_TOKEN_GLOBAL_RE = /(?::([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}|\[(?:\.\.\.)?([A-Za-z_][A-Za-z0-9_]*)\])/g
+const TRPC_PREFIX_RE = /^\/(?:api\/)?trpc\//i
+const TRPC_ROUTE_RE = /^(\/(?:api\/)?trpc)\/([A-Za-z_$][\w$-]*(?:\.[A-Za-z_$][\w$-]*)*)$/i
+const GQL_PATH_RE = /^\/(?:api\/)?(?:graphql|gql|graphiql|graphql-api)$/i
+const GQL_METADATA_PATH_RE = /^\/(?:api\/)?metadata$/i
+const GQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const GQL_GENERIC_LOOKUP_RE = /^(?:node|record|entity|object|item)$/i
+const GQL_BY_ID_NAME_RE = /^(?:get|findOne|findBy|fetch|load|read)[A-Z]|(?:ById|ByUuid|BySlug|One)$/
+const GQL_VIEWER_RE = /^(?:me|viewer|self|whoami|currentUser|currentWorkspace|currentWorkspaceMember|myProfile|profile|session|account)$/i
+const GQL_LIST_PREFIX_RE = /^(?:list|findMany|getAll|getMany|all)[A-Z]/
+const GQL_HIGH_VALUE_LIST_RE = /(?:compan|people|person|task|note|opportunit|member|user|apikey|webhook|role|object|workspace|org|team|project|document|survey|environment|item|template)/i
+const GQL_NON_PLURAL_S_RE = /(?:status|address|settings|access|auth|metrics|health|progress|alias|basis|exists|success|anonymous)$/i
+const GQL_DOMAIN_ENTITY_RE = /^(?:company|person|opportunity|note|task|workspaceMember|workspace|organization|organisation|team|project|document|survey|environment|user|member|apiKey|webhook|role|objectMetadata|fieldMetadata|folder|template|invoice|order|customer|item|record|ticket|file)$/i
+const AUTH_OP_SKIP_RE = /(?:^|[._/-])(?:login|logout|signin|signout|signup|register|resetpassword|forgotpassword|verifyemail|refresh|oauth|callback|health|ping|version|csrf|public)(?:$|[._/-])/i
+const TRPC_BY_ID_READ_RE = /^(?:get|find|fetch|load|read|show|detail|details|lookup|view|retrieve|byId|byToken|bySlug)/i
+const TRPC_LIST_ONLY_RE = /^(?:list|listAll|getAll|findAll|all|index|me|viewer|whoami|session|currentUser|profile|health|ping)$/i
+const TRPC_MUTATE_ACTION_RE = /^(?:create|new|add|insert|update|edit|patch|set|upsert|delete|remove|destroy|archive|restore|invite|revoke|rotate|promote|demote|transfer|enable|disable|toggle|send|sign|publish|unpublish|share|unshare|grant|cancel|submit)/i
+const SEED_NESTED_API_RE = /^\/(?:api|v\d+|rest)(?:\/|$)/i
+const SEED_NESTED_SKIP_RE = /(?:^\/(?:_next|assets|static|favicon|login|logout|signin|signout|signup|auth\/)|\.(?:js|mjs|cjs|css|map|png|jpg|jpeg|gif|svg|ico|webp)$)/i
+const GENERIC_SEG_RE = /^(?:api|v\d+|trpc|graphql|rest)$/i
+const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const PRIMARY_ID_KEYS: ReadonlySet<string> = new Set(['id', '_id', 'uuid', 'guid', 'uid', 'cuid', 'ulid'])
+const GENERIC_PARAM_KEYS: ReadonlySet<string> = new Set(['id', 'uuid', 'guid', 'uid', 'itemid', 'resourceid', 'objectid', 'recordid', 'entityid', 'slug', 'key'])
+const ENTITY_ALIASES: Readonly<Record<string, string>> = {
+  org: 'organization', organisation: 'organization', env: 'environment', proj: 'project', prj: 'project',
+  doc: 'document', ws: 'workspace', usr: 'user', acct: 'account', seg: 'segment', srv: 'survey', surv: 'survey',
+  cmp: 'company', tm: 'team', fld: 'folder', tpl: 'template', wh: 'webhook',
+}
+const MAX_GQL_READ = 12, MAX_GQL_MUT = 8, MAX_TRPC_READ = 12, MAX_TRPC_MUT = 8, MAX_GQL_SEEDS = 8
+
+const normKey = (raw: string): string => raw.trim().toLowerCase().replace(/[_-]/g, '')
+const normOrigin = (raw: string): string => raw.trim().toLowerCase()
+
+function singularize(raw: string): string {
+  const s = raw.trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+  if (!s) return ''
+  if (s === 'people') return 'person'
+  if (s.endsWith('ies') && s.length > 4) return `${s.slice(0, -3)}y`
+  if (s.endsWith('ses') && s.length > 4) return s.slice(0, -2)
+  return s.endsWith('s') && !s.endsWith('ss') && s.length > 3 ? s.slice(0, -1) : s
+}
+const canonicalEntity = (raw: string): string => { const b = singularize(raw); return ENTITY_ALIASES[b] ?? b }
+const stripLeadingMethod = (template: string): string => { const t = template.trim(), m = LEADING_METHOD_RE.exec(t); return m ? m[2]!.trim() : (t || '/') }
+
+export function isTrpcPath(path: string): boolean { return TRPC_PREFIX_RE.test(stripLeadingMethod(path).split('?')[0] ?? '') }
+
+/** True when a non-REST exemplar is a zero-arg list/viewer baseline seed (not a target-scoped read). */
+export function isBaselineSeedOnlyExemplar(exemplar: WireExemplar, req?: MatrixSweepRequest): boolean {
+  const path = req?.pathTemplate ?? exemplar.pathTemplate
+  if (req?.transport === 'trpc' || isTrpcPath(path)) {
+    const parsed = parseTrpcRoute(path)
+    return Boolean(parsed && TRPC_LIST_ONLY_RE.test(parsed.action))
+  }
+  const skel = exemplar.redactedBodySkeleton
+  if (skel?.kind === 'graphql') {
+    if (skel.graphqlOperationName?.startsWith('MatrixSeed_')) return true
+    if (skel.graphqlQuery && !skel.graphqlQuery.includes('(')) {
+      const hashIdx = (req?.operationKey ?? '').indexOf('#gql:query:')
+      const field = hashIdx >= 0 ? (req!.operationKey.slice(hashIdx + 11).split(',')[0] ?? '') : ''
+      if (!field || classifyGraphqlQuery(field) === 'viewer' || classifyGraphqlQuery(field) === 'list') return true
+    }
+  }
+  return false
+}
+
+function parseTrpcRoute(pathTemplate: string): { prefix: string; procedure: string; router: string; action: string } | null {
+  const m = TRPC_ROUTE_RE.exec(stripLeadingMethod(pathTemplate).split('?')[0]?.trim() ?? '')
+  if (!m || AUTH_OP_SKIP_RE.test(m[2]!)) return null
+  const parts = m[2]!.split('.').filter(Boolean), action = parts[parts.length - 1] ?? ''
+  return action ? { prefix: m[1]!, procedure: m[2]!, router: parts.length > 1 ? parts[parts.length - 2]! : '', action } : null
+}
+
+function paramTargetEntity(paramName: string, prevStaticSeg: string | null): { paramNorm: string; isGeneric: boolean; targetEntity: string } {
+  const paramNorm = normKey(paramName), isGeneric = GENERIC_PARAM_KEYS.has(paramNorm)
+  if (isGeneric) return { paramNorm, isGeneric, targetEntity: prevStaticSeg && !GENERIC_SEG_RE.test(prevStaticSeg) ? canonicalEntity(prevStaticSeg) : '' }
+  return { paramNorm, isGeneric, targetEntity: canonicalEntity(paramNorm.replace(/(?:id|uuid|guid|slug|key)$/, '') || paramNorm) }
+}
+
+function entryMatchesTarget(entry: PersonaObjectEntry, paramNorm: string, isGeneric: boolean, targetEntity: string): boolean {
+  const fieldNorm = normKey(entry.fieldName)
+  if (!isGeneric && fieldNorm === paramNorm) return true
+  if (!targetEntity) return false
+  if (canonicalEntity(entry.entityKind) === targetEntity) return true
+  const fieldEntity = canonicalEntity(fieldNorm.replace(/id$/, ''))
+  return fieldEntity.length > 1 && fieldEntity === targetEntity
+}
+
+function findLedgerEntryForParam(paramName: string, prevStaticSeg: string | null, entries: readonly PersonaObjectEntry[]): PersonaObjectEntry | undefined {
+  if (entries.length === 0) return undefined
+  const { paramNorm, isGeneric, targetEntity } = paramTargetEntity(paramName, prevStaticSeg)
+  if (!isGeneric) {
+    const exactField = entries.find(e => normKey(e.fieldName) === paramNorm)
+    if (exactField) return exactField
+  }
+  if (!targetEntity) return undefined
+  return entries.find(e => canonicalEntity(e.entityKind) === targetEntity && PRIMARY_ID_KEYS.has(normKey(e.fieldName)))
+    ?? entries.find(e => entryMatchesTarget(e, paramNorm, isGeneric, targetEntity))
+}
+
+/** Pick the victim ledger entry matching the leaf parameter/segment of a parameterized route template. */
+export function findLeafRouteEntry(pathTemplate: string, entries: readonly PersonaObjectEntry[]): PersonaObjectEntry | undefined {
+  if (entries.length === 0) return undefined
+  const segs = (stripLeadingMethod(pathTemplate).split('?')[0] ?? '').split('/').filter(Boolean)
+  for (let i = segs.length - 1; i >= 0; i -= 1) {
+    PARAM_TOKEN_GLOBAL_RE.lastIndex = 0
+    const m = PARAM_TOKEN_GLOBAL_RE.exec(segs[i]!)
+    if (!m) continue
+    const prev = i > 0 && !PARAM_TOKEN_RE.test(segs[i - 1]!) ? segs[i - 1]! : null
+    const hit = findLedgerEntryForParam(m[1] ?? m[2] ?? m[3] ?? '', prev, entries)
+    if (hit) return hit
+  }
+  for (let i = segs.length - 1; i >= 0; i -= 1) {
+    if (PARAM_TOKEN_RE.test(segs[i]!) || GENERIC_SEG_RE.test(segs[i]!)) continue
+    const target = canonicalEntity(segs[i]!)
+    const hit = entries.find(e => canonicalEntity(e.entityKind) === target || canonicalEntity(normKey(e.fieldName).replace(/id$/, '')) === target)
+    if (hit) return hit
+  }
+  return undefined
+}
+
+/**
+ * Replace ALL `:param`, `[param]`, `{param}` segments globally against `PersonaObjectLedger` entries.
+ * Intermediate params MUST resolve from the ledger (returns `null` if missing — never leaks literal `[param]`).
+ */
+export function materializeMultiParamPath(template: string, primaryId: string | null, ledgerEntries: readonly PersonaObjectEntry[]): string | null {
+  const full = stripLeadingMethod(template), qIdx = full.indexOf('?')
+  const pathOnly = qIdx >= 0 ? full.slice(0, qIdx) : full, qs = qIdx >= 0 ? full.slice(qIdx) : ''
+  if (TRPC_PREFIX_RE.test(pathOnly)) {
+    const parsed = parseTrpcRoute(pathOnly)
+    if (!parsed || TRPC_LIST_ONLY_RE.test(parsed.action) || TRPC_MUTATE_ACTION_RE.test(parsed.action)) return null
+    if (qs.includes('input=')) return `${pathOnly}${qs}`
+    return primaryId ? `${pathOnly}?input=${encodeURIComponent(JSON.stringify({ json: { id: primaryId } }))}` : null
+  }
+  PARAM_TOKEN_GLOBAL_RE.lastIndex = 0
+  const matches: Array<{ index: number; raw: string; paramName: string }> = []
+  for (let m = PARAM_TOKEN_GLOBAL_RE.exec(pathOnly); m; m = PARAM_TOKEN_GLOBAL_RE.exec(pathOnly)) {
+    matches.push({ index: m.index, raw: m[0]!, paramName: m[1] ?? m[2] ?? m[3] ?? '' })
+  }
+  if (matches.length === 0) {
+    if (pathOnly.includes('*')) return primaryId ? `${pathOnly.split('*').join(encodeURIComponent(primaryId))}${qs}` : null
+    if (!primaryId) return `${pathOnly}${qs}`
+    return pathOnly.endsWith(`/${primaryId}`) ? `${pathOnly}${qs}` : `${pathOnly.replace(/\/+$/, '')}/${encodeURIComponent(primaryId)}${qs}`
+  }
+
+  const usedIds = new Set<string>()
+  let cursor = 0, out = ''
+  for (let i = 0; i < matches.length; i += 1) {
+    const match = matches[i]!, isLeaf = i === matches.length - 1
+    out += pathOnly.slice(cursor, match.index)
+    cursor = match.index + match.raw.length
+    const beforeSegs = pathOnly.slice(0, match.index).split('/').filter(Boolean)
+    const prevRaw = beforeSegs[beforeSegs.length - 1] ?? null
+    const prevStatic = prevRaw && !PARAM_TOKEN_RE.test(prevRaw) ? prevRaw : null
+    const ledgerHit = findLedgerEntryForParam(match.paramName, prevStatic, ledgerEntries)
+    let resolvedId: string | null = null
+    if (!isLeaf) {
+      if (!ledgerHit) return null
+      resolvedId = ledgerHit.resourceId; usedIds.add(resolvedId)
+    } else if (primaryId !== null) {
+      if (matches.length > 1 && usedIds.has(primaryId)) {
+        resolvedId = ledgerHit && ledgerHit.resourceId !== primaryId ? ledgerHit.resourceId : null
+      } else {
+        const { paramNorm, isGeneric, targetEntity } = paramTargetEntity(match.paramName, prevStatic)
+        const primaryEntry = ledgerEntries.find(e => e.resourceId === primaryId)
+        const primaryFits = !primaryEntry || isGeneric || entryMatchesTarget(primaryEntry, paramNorm, isGeneric, targetEntity)
+        resolvedId = primaryFits ? primaryId : (ledgerHit?.resourceId ?? primaryId)
+      }
+    } else {
+      resolvedId = ledgerHit?.resourceId ?? null
+    }
+    if (!resolvedId) return null
+    out += encodeURIComponent(resolvedId)
+  }
+  out += pathOnly.slice(cursor)
+  return PARAM_TOKEN_RE.test(out) ? null : `${out}${qs}`
+}
+
+function classifyGraphqlQuery(field: string): 'generic_id' | 'explicit_id' | 'viewer' | 'list' | 'singular' | 'skip' {
+  if (!GQL_IDENT_RE.test(field) || field.startsWith('__') || AUTH_OP_SKIP_RE.test(field)) return 'skip'
+  if (GQL_VIEWER_RE.test(field)) return 'viewer'
+  if (GQL_LIST_PREFIX_RE.test(field) || field === 'people' || field === 'children') return 'list'
+  if (GQL_GENERIC_LOOKUP_RE.test(field)) return 'generic_id'
+  if (GQL_BY_ID_NAME_RE.test(field)) return 'explicit_id'
+  return field.endsWith('s') && field.length > 3 && !GQL_NON_PLURAL_S_RE.test(field) ? 'list' : 'singular'
+}
+
+const graphqlEntityFromField = (field: string): string => canonicalEntity(
+  field.replace(/^(?:get|findOne|findMany|findBy|find|fetch|load|read|list|delete|remove|update|create|invite|revoke)/, '')
+    .replace(/(?:ById|ByUuid|BySlug|One|Settings|Role|Member|Members)$/, '') || field,
+)
+
+function resolveGraphqlPath(op: GraphqlSdlOperation, routes: readonly GridRoute[]): string {
+  let primary: string | null = null, metadata: string | null = null
+  for (const r of routes) {
+    if (r.isAuthInfra) continue
+    const clean = r.pathTemplate.split('?')[0]?.trim() ?? ''
+    if (!primary && GQL_PATH_RE.test(clean)) primary = clean
+    if (!metadata && GQL_METADATA_PATH_RE.test(clean)) metadata = clean
+  }
+  return op.file.toLowerCase().includes('metadata') && metadata ? metadata : (primary ?? metadata ?? '/graphql')
+}
+
+const buildGraphqlReadBody = (field: string, victimId: string): Record<string, unknown> => ({
+  query: `query MatrixRead_${field}($id: ID!) { ${field}(id: $id) { ${GQL_GENERIC_LOOKUP_RE.test(field) ? '__typename id' : 'id'} } }`,
+  operationName: `MatrixRead_${field}`, variables: { id: victimId },
+})
+const buildGraphqlMutationBody = (field: string, victimId?: string): Record<string, unknown> => (victimId
+  ? { query: `mutation MatrixMut_${field}($id: ID!) { ${field}(id: $id) { id } }`, operationName: `MatrixMut_${field}`, variables: { id: victimId } }
+  : { query: `mutation MatrixMut_${field} { ${field} { id } }`, operationName: `MatrixMut_${field}`, variables: {} })
+
+function pickVictimEntry(entity: string, entries: readonly PersonaObjectEntry[], allowFallback: boolean): PersonaObjectEntry | undefined {
+  if (entries.length === 0) return undefined
+  if (entity) {
+    const exact = entries.find(e => canonicalEntity(e.entityKind) === entity && PRIMARY_ID_KEYS.has(normKey(e.fieldName)))
+      ?? entries.find(e => canonicalEntity(e.entityKind) === entity || canonicalEntity(normKey(e.fieldName).replace(/id$/, '')) === entity)
+    if (exact) return exact
+  }
+  return allowFallback ? (entries.find(e => PRIMARY_ID_KEYS.has(normKey(e.fieldName))) ?? entries[0]) : undefined
+}
+
+export interface PlanProtocolMatrixSlotsInput {
+  readonly sdlOperations: readonly GraphqlSdlOperation[]; readonly routes: readonly GridRoute[]
+  readonly victimEntries: readonly PersonaObjectEntry[]; readonly victimTenant: string
+  readonly crossAttacker: MatrixSweepPersona | undefined; readonly intraActor: MatrixSweepPersona | undefined
+  readonly slots: MatrixSweepSlot[]
+}
+
+/** Plan deterministic GraphQL SDL and tRPC (`/api/trpc/` + `/trpc/`) matrix-sweep slots. */
+export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): void {
+  const { routes, victimEntries, victimTenant, crossAttacker, intraActor, slots } = input
+  const sdlUnique = new Map<string, GraphqlSdlOperation>()
+  for (const op of input.sdlOperations) { const k = `${op.type}:${op.field}`; if (!sdlUnique.has(k)) sdlUnique.set(k, op) }
+  const sortedSdl = [...sdlUnique.values()].sort((a, b) => a.type.localeCompare(b.type) || a.field.localeCompare(b.field))
+
+  if (crossAttacker && victimEntries.length > 0) {
+    const cands: Array<{ op: GraphqlSdlOperation; entry: PersonaObjectEntry; tier: number }> = []
+    for (const op of sortedSdl) {
+      if (op.type !== 'Query') continue
+      const cls = classifyGraphqlQuery(op.field)
+      if (cls === 'skip' || cls === 'viewer' || cls === 'list') continue
+      const matched = cls === 'generic_id' ? undefined : pickVictimEntry(graphqlEntityFromField(op.field), victimEntries, false)
+      const entry = matched ?? ((cls === 'generic_id' || cls === 'explicit_id' || GQL_DOMAIN_ENTITY_RE.test(op.field)) ? pickVictimEntry('', victimEntries, true) : undefined)
+      if (entry) cands.push({ op, entry, tier: matched ? 0 : (cls === 'generic_id' || cls === 'explicit_id' ? 1 : 2) })
+    }
+    cands.sort((a, b) => a.tier - b.tier || a.op.field.localeCompare(b.op.field))
+    for (const { op, entry } of cands.slice(0, MAX_GQL_READ)) {
+      const gqlPath = resolveGraphqlPath(op, routes), bodyObj = buildGraphqlReadBody(op.field, entry.resourceId)
+      const dec = decodeProtocolRequest({ method: 'POST', path: gqlPath, headers: { 'content-type': 'application/json' }, body: bodyObj })
+      const req: MatrixSweepRequest = { transport: dec.transport, method: 'POST', path: gqlPath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, body: JSON.stringify(bodyObj) }
+      slots.push({
+        slotId: `cross_tenant_primary_id:gql:${crossAttacker.persona}:${op.field}:${entry.resourceId}`, kind: 'cross_tenant_primary_id', oracleId: 'tenancy_canary', mode: 'read',
+        attackerPersona: crossAttacker.persona, victimPersona: entry.ownerPersona.trim() || null, attackerTenant: crossAttacker.tenant, victimTenant,
+        request: req, canaryRole: 'victim_seed', requiresExplicitPremise: false, requiredRole: null,
+        reason: `GraphQL SDL Query ${op.field} on ${gqlPath} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}`,
+      })
+    }
+  }
+
+  if (intraActor) {
+    let added = 0
+    for (const op of sortedSdl) {
+      if (added >= MAX_GQL_MUT) break
+      if (op.type !== 'Mutation' || !GQL_IDENT_RE.test(op.field) || AUTH_OP_SKIP_RE.test(op.field) || !PRIVILEGED_ROLE_OP_RE.test(op.field)) continue
+      const entry = pickVictimEntry(graphqlEntityFromField(op.field), victimEntries, true)
+      const gqlPath = resolveGraphqlPath(op, routes), bodyObj = buildGraphqlMutationBody(op.field, entry?.resourceId)
+      const dec = decodeProtocolRequest({ method: 'POST', path: gqlPath, headers: { 'content-type': 'application/json' }, body: bodyObj })
+      const req: MatrixSweepRequest = { transport: dec.transport, method: 'POST', path: gqlPath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, body: JSON.stringify(bodyObj) }
+      slots.push({
+        slotId: `intra_tenant_role_premise:gql:${op.field}`, kind: 'intra_tenant_role_premise', oracleId: 'intra_tenant_rbac_bfla', mode: 'bfla',
+        attackerPersona: intraActor.persona, victimPersona: null, attackerTenant: victimTenant, victimTenant,
+        request: req, canaryRole: 'none', requiresExplicitPremise: true, requiredRole: 'owner',
+        reason: `GraphQL SDL privileged Mutation ${op.field} on ${gqlPath}`,
+      })
+      added += 1
+    }
+  }
+
+  const sortedRoutes = [...routes].sort((a, b) => a.pathTemplate.localeCompare(b.pathTemplate) || a.method.localeCompare(b.method))
+  let trpcReads = 0, trpcMuts = 0
+  for (const r of sortedRoutes) {
+    if (r.isAuthInfra) continue
+    const parsed = parseTrpcRoute(r.pathTemplate)
+    if (!parsed) continue
+    const isMut = MUTATING_METHODS.has(r.method.toUpperCase()) || TRPC_MUTATE_ACTION_RE.test(parsed.action)
+    const entity = canonicalEntity(parsed.router || graphqlEntityFromField(parsed.action))
+    if (!isMut && crossAttacker && victimEntries.length > 0 && trpcReads < MAX_TRPC_READ) {
+      if (TRPC_LIST_ONLY_RE.test(parsed.action) || !TRPC_BY_ID_READ_RE.test(parsed.action)) continue
+      const entry = pickVictimEntry(entity, victimEntries, true)
+      if (!entry) continue
+      const payload: Record<string, unknown> = { id: entry.resourceId, ...(!PRIMARY_ID_KEYS.has(normKey(entry.fieldName)) ? { [entry.fieldName]: entry.resourceId } : {}) }
+      const wirePath = `${parsed.prefix}/${parsed.procedure}?input=${encodeURIComponent(JSON.stringify({ json: payload }))}`
+      const dec = decodeProtocolRequest({ method: 'GET', path: wirePath })
+      slots.push({
+        slotId: `cross_tenant_primary_id:trpc:${crossAttacker.persona}:${parsed.procedure}:${entry.resourceId}`, kind: 'cross_tenant_primary_id', oracleId: 'tenancy_canary', mode: 'read',
+        attackerPersona: crossAttacker.persona, victimPersona: entry.ownerPersona.trim() || null, attackerTenant: crossAttacker.tenant, victimTenant,
+        request: { transport: dec.transport, method: 'GET', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey },
+        canaryRole: 'victim_seed', requiresExplicitPremise: false, requiredRole: null,
+        reason: `tRPC read procedure ${parsed.procedure} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}`,
+      })
+      trpcReads += 1
+    } else if (isMut && intraActor && trpcMuts < MAX_TRPC_MUT && PRIVILEGED_ROLE_OP_RE.test(parsed.procedure)) {
+      const entry = pickVictimEntry(entity, victimEntries, true)
+      const payload: Record<string, unknown> = entry ? { id: entry.resourceId, ...(!PRIMARY_ID_KEYS.has(normKey(entry.fieldName)) ? { [entry.fieldName]: entry.resourceId } : {}) } : {}
+      const bodyObj = { json: payload }, wirePath = `${parsed.prefix}/${parsed.procedure}`
+      const dec = decodeProtocolRequest({ method: 'POST', path: wirePath, headers: { 'content-type': 'application/json' }, body: bodyObj })
+      slots.push({
+        slotId: `intra_tenant_role_premise:trpc:${parsed.procedure}`, kind: 'intra_tenant_role_premise', oracleId: 'intra_tenant_rbac_bfla', mode: 'bfla',
+        attackerPersona: intraActor.persona, victimPersona: null, attackerTenant: victimTenant, victimTenant,
+        request: { transport: dec.transport, method: 'POST', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, body: JSON.stringify(bodyObj) },
+        canaryRole: 'none', requiresExplicitPremise: true, requiredRole: 'owner',
+        reason: `tRPC privileged mutation ${parsed.procedure}`,
+      })
+      trpcMuts += 1
+    }
+  }
+}
+
+/** Synthesize protocol wire path/body for GraphQL or tRPC slots when no `WireExemplar` exists. */
+export function buildProtocolSlotWireFallback(slot: MatrixSweepSlot, entries: readonly PersonaObjectEntry[]): { path: string; bodyObj?: unknown } {
+  const method = slot.request.method.toUpperCase()
+  let path = slot.request.path
+  if (slot.request.body !== undefined) {
+    try { return { path, bodyObj: JSON.parse(slot.request.body) } } catch { return { path, bodyObj: slot.request.body } }
+  }
+  const victimTenant = (slot.victimTenant ?? '').trim().toLowerCase().replace(/_/g, '-')
+  const victimEntries = victimTenant ? entries.filter(e => e.tenant.trim().toLowerCase().replace(/_/g, '-') === victimTenant) : entries
+  const firstId = victimEntries.find(e => PRIMARY_ID_KEYS.has(normKey(e.fieldName)))?.resourceId ?? victimEntries[0]?.resourceId
+  if (slot.request.transport === 'trpc' || isTrpcPath(path)) {
+    const payload: Record<string, unknown> = firstId ? { id: firstId } : {}
+    if (method === 'GET') {
+      if (!path.includes('input=')) path = `${path}${path.includes('?') ? '&' : '?'}input=${encodeURIComponent(JSON.stringify({ json: payload }))}`
+      return { path }
+    }
+    return { path, bodyObj: { json: payload } }
+  }
+  if (slot.request.transport === 'graphql') {
+    const hashIdx = slot.request.operationKey.indexOf('#gql:')
+    const parts = hashIdx >= 0 ? slot.request.operationKey.slice(hashIdx + 5).split(':') : []
+    const field = parts[1]?.split(',')[0] ?? ''
+    if (GQL_IDENT_RE.test(field)) {
+      return { path, bodyObj: parts[0] === 'mutation' ? buildGraphqlMutationBody(field, firstId) : buildGraphqlReadBody(field, firstId ?? 'kovo_gql_id') }
+    }
+  }
+  return { path }
+}
+
+export interface GraphqlBaselineSeedSpec {
+  readonly origin: string; readonly path: string; readonly field: string
+  readonly operationKey: string; readonly body: string; readonly connectionRetryBody?: string; readonly prio: number
+}
+
+/** Build zero-required-arg GraphQL list & viewer baseline queries to populate `PersonaObjectLedger`. */
+export function buildGraphqlBaselineSeedSpecs(
+  sdlOperations: readonly GraphqlSdlOperation[], routes: readonly GridRoute[], allowedOrigins: ReadonlySet<string>,
+): readonly GraphqlBaselineSeedSpec[] {
+  if (sdlOperations.length === 0 || allowedOrigins.size === 0) return []
+  const primaryByOrigin = new Map<string, string>(), metaByOrigin = new Map<string, string>()
+  for (const r of routes) {
+    const o = normOrigin(r.origin)
+    if (!allowedOrigins.has(o) || r.isAuthInfra) continue
+    const clean = r.pathTemplate.split('?')[0]?.trim() ?? ''
+    if (!primaryByOrigin.has(o) && GQL_PATH_RE.test(clean)) primaryByOrigin.set(o, clean)
+    if (!metaByOrigin.has(o) && GQL_METADATA_PATH_RE.test(clean)) metaByOrigin.set(o, clean)
+  }
+  const origins = primaryByOrigin.size > 0 || metaByOrigin.size > 0 ? [...new Set([...primaryByOrigin.keys(), ...metaByOrigin.keys()])].sort() : [[...allowedOrigins].sort()[0]!]
+  const specs: GraphqlBaselineSeedSpec[] = [], seen = new Set<string>()
+  for (const op of [...sdlOperations].sort((a, b) => a.field.localeCompare(b.field))) {
+    if (op.type !== 'Query') continue
+    const cls = classifyGraphqlQuery(op.field)
+    if (cls !== 'viewer' && cls !== 'list') continue
+    const isMeta = op.file.toLowerCase().includes('metadata')
+    for (const origin of origins) {
+      const path = (isMeta && metaByOrigin.get(origin)) || primaryByOrigin.get(origin) || metaByOrigin.get(origin) || '/graphql'
+      const operationKey = `POST ${path}#gql:query:${op.field}`, dedup = `${origin} ${operationKey}`
+      if (seen.has(dedup)) continue
+      seen.add(dedup)
+      const opName = `MatrixSeed_${op.field}`
+      const body = JSON.stringify({ query: `query ${opName} { ${op.field} { id } }`, operationName: opName, variables: {} })
+      const connectionRetryBody = cls === 'list' ? JSON.stringify({ query: `query ${opName}Conn { ${op.field} { edges { node { id } } } }`, operationName: `${opName}Conn`, variables: {} }) : undefined
+      specs.push({ origin, path, field: op.field, operationKey, body, ...(connectionRetryBody ? { connectionRetryBody } : {}), prio: cls === 'viewer' || GQL_HIGH_VALUE_LIST_RE.test(op.field) ? 0 : 1 })
+    }
+  }
+  return specs.sort((a, b) => a.prio - b.prio || a.field.localeCompare(b.field) || a.origin.localeCompare(b.origin)).slice(0, MAX_GQL_SEEDS)
+}
+
+export interface NestedCollectionTemplate { readonly origin: string; readonly template: string; readonly entityKind: string }
+
+/** Extract 1-to-2 param parent collection templates (e.g. `/api/v1/environments/[environmentId]/surveys`) for pass-2 seeding. */
+export function extractNestedCollectionTemplates(routes: readonly GridRoute[], allowedOrigins: ReadonlySet<string>): readonly NestedCollectionTemplate[] {
+  const out: NestedCollectionTemplate[] = [], seen = new Set<string>()
+  for (const r of routes) {
+    if (r.isAuthInfra || r.method.toUpperCase() !== 'GET') continue
+    const origin = normOrigin(r.origin), clean = r.pathTemplate.split('?')[0]?.trim() ?? ''
+    if (!allowedOrigins.has(origin) || !clean.startsWith('/') || clean.includes('*') || !SEED_NESTED_API_RE.test(clean) || SEED_NESTED_SKIP_RE.test(clean) || !PARAM_TOKEN_RE.test(clean)) continue
+    const segs = clean.split('/').filter(Boolean)
+    if (segs.length < 3) continue
+    const colSegs = PARAM_TOKEN_RE.test(segs[segs.length - 1]!) ? segs.slice(0, -1) : segs
+    const paramCount = colSegs.filter(s => PARAM_TOKEN_RE.test(s)).length
+    const lastCol = colSegs[colSegs.length - 1]!
+    if (paramCount < 1 || paramCount > 2 || PARAM_TOKEN_RE.test(lastCol) || GENERIC_SEG_RE.test(lastCol)) continue
+    const template = `/${colSegs.join('/')}`, key = `${origin} ${template}`
+    if (!seen.has(key)) { seen.add(key); out.push({ origin, template, entityKind: canonicalEntity(lastCol) }) }
+  }
+  return out.sort((a, b) => a.template.localeCompare(b.template) || a.origin.localeCompare(b.origin))
+}

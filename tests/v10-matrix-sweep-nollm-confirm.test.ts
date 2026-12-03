@@ -42,6 +42,7 @@ import {
   WireTemplateCatalog,
   type MatrixSweepTransport,
 } from '../src/server/v9/index.ts'
+import { runOption7MatrixSweepPipeline } from '../src/server/v9/matrix-sweep-confirm.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
@@ -444,4 +445,85 @@ test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, 
     if (prev === undefined) delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
     else process.env[KOVO_V10_MATRIX_SWEEP_ENV] = prev
   }
+})
+
+test('runOption7MatrixSweepPipeline forwards sdlOperations to GraphQL seeder + sweep, seeds /api/trpc/ with superjson, and runs 2-pass nested collection seeding', async t => {
+  const wireSeen: Array<{ method: string; url: string; body: string }> = []
+  const actors: Record<string, Actor> = {
+    [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', role: 'owner' },
+    [TOKENS.org_a_member!]: { id: 'org_a_member', tenant: 'org-a', role: 'member' },
+    [TOKENS.org_b_owner!]: { id: 'org_b_owner', tenant: 'org-b', role: 'owner' },
+  }
+  const server = createServer((req, res) => {
+    void (async () => {
+      const rawUrl = req.url ?? '/'
+      const [pathOnly, queryStr = ''] = rawUrl.split('?')
+      const method = (req.method ?? 'GET').toUpperCase()
+      const auth = req.headers.authorization
+      const actor = typeof auth === 'string' && auth.startsWith('Bearer ') ? (actors[auth.slice(7).trim()] ?? null) : null
+      const bodyStr = method === 'GET' ? '' : await readBody(req)
+      wireSeen.push({ method, url: rawUrl, body: bodyStr })
+      if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+
+      if (pathOnly === '/graphql' && method === 'POST') {
+        const body = JSON.parse(bodyStr || '{}') as { query?: string; variables?: { id?: string } }
+        if (body.query?.includes('tasks')) return sendJson(res, 200, { data: { tasks: [{ id: `tsk_${actor.tenant}_707` }] } })
+        if (body.query?.includes('task(')) return sendJson(res, 200, { data: { task: { id: body.variables?.id ?? '', secret: 'victim-task' } } })
+        if (body.query?.includes('inviteMember')) return sendJson(res, 200, { data: { inviteMember: { id: 'inv_101', ok: true } } })
+      }
+      if (pathOnly === '/api/trpc/folder.list' && method === 'GET') {
+        const inp = new URLSearchParams(queryStr).get('input')
+        if (!inp || !JSON.parse(inp).json) return sendJson(res, 400, { error: { json: { message: 'bad input' } } })
+        return sendJson(res, 200, { result: { data: { json: [{ id: `fld_${actor.tenant}_303` }] } } })
+      }
+      if (pathOnly === '/api/trpc/folder.getFolderById' && method === 'GET') {
+        const inp = new URLSearchParams(queryStr).get('input')
+        const id = inp ? (JSON.parse(inp) as { json?: { id?: string } }).json?.id : ''
+        return sendJson(res, 200, { result: { data: { json: { id, secret: 'victim-folder' } } } })
+      }
+      if (pathOnly === '/api/v1/organizations' && method === 'GET') {
+        return sendJson(res, 200, { organizations: [{ id: `org_${actor.tenant}_505` }] })
+      }
+      if (pathOnly === '/api/v1/organizations/org_org-a_505/projects' && method === 'GET') {
+        return sendJson(res, 200, { projects: [{ id: 'prj_org-a_808', organizationId: 'org_org-a_505' }] })
+      }
+      if (pathOnly === '/api/v1/organizations/org_org-a_505/projects/prj_org-a_808' && method === 'GET') {
+        return sendJson(res, 200, { id: 'prj_org-a_808', organizationId: 'org_org-a_505', secret: 'victim-project' })
+      }
+      return sendJson(res, 404, { error: 'not_found' })
+    })()
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(async () => {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  })
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const routes: GridRoute[] = [
+    { routeKey: `${origin} POST /graphql`, origin, method: 'POST', pathTemplate: '/graphql', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /api/trpc/folder.list`, origin, method: 'GET', pathTemplate: '/api/trpc/folder.list', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /api/trpc/folder.getFolderById`, origin, method: 'GET', pathTemplate: '/api/trpc/folder.getFolderById', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /api/v1/organizations`, origin, method: 'GET', pathTemplate: '/api/v1/organizations', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /api/v1/organizations/[organizationId]/projects/[projectId]`, origin, method: 'GET', pathTemplate: '/api/v1/organizations/[organizationId]/projects/[projectId]', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+  ]
+  const sdlOperations: GraphqlSdlOperation[] = [
+    { type: 'Query', field: 'tasks', file: 'schema.graphql', line: 1 },
+    { type: 'Query', field: 'task', file: 'schema.graphql', line: 2 },
+    { type: 'Mutation', field: 'inviteMember', file: 'schema.graphql', line: 3 },
+  ]
+  const catalog = new WireTemplateCatalog()
+  const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+
+  const { result } = await runOption7MatrixSweepPipeline({
+    allowedOrigins: [origin], routes, principals: PRINCIPALS, transport: makeLoopbackTransport(),
+    wireCatalog: catalog, personaLedger: ledger, sdlOperations,
+  })
+
+  assert.ok(ledger.list().some(e => e.resourceId === 'tsk_org-a_707'), 'GraphQL list baseline must populate task ID')
+  assert.ok(ledger.list().some(e => e.resourceId === 'fld_org-a_303'), 'tRPC /api/trpc/ baseline must populate folder ID')
+  assert.ok(ledger.list().some(e => e.resourceId === 'prj_org-a_808'), 'pass-2 nested seeder must populate nested project ID')
+  assert.ok(wireSeen.every(w => !w.url.includes('[') && !w.url.includes(']')), 'no literal [...] params may ever be sent')
+  assert.ok(result.slotsPlanned >= 4, `expected >= 4 multi-protocol slots (GraphQL + tRPC + nested REST), got ${result.slotsPlanned}`)
+  assert.ok(result.anomaliesFound >= 3, `expected >= 3 anomalies across GraphQL, tRPC, and nested REST, got ${result.anomaliesFound}`)
 })
