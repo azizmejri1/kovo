@@ -43,6 +43,9 @@ export type VulnClass =
   | 'path_traversal'
   | 'arbitrary_file_write'
   | 'info_disclosure'
+  | 'mass_assignment'
+  | 'secondary_fk_binding'
+  | 'cross_tenant_write'
 
 /** Coarse grading families: a finding matches a case when its vuln class OR CWE resolves to the same family. */
 export type VulnFamily = 'authz' | 'authn' | 'ssrf' | 'injection' | 'file' | 'disclosure'
@@ -63,6 +66,9 @@ export const VULN_CLASS_FAMILY: Readonly<Record<VulnClass, VulnFamily>> = {
   path_traversal: 'file',
   arbitrary_file_write: 'file',
   info_disclosure: 'disclosure',
+  mass_assignment: 'authz',
+  secondary_fk_binding: 'authz',
+  cross_tenant_write: 'authz',
 }
 
 /** Free-form finding labels the product may emit, folded onto canonical classes. */
@@ -80,11 +86,17 @@ const VULN_CLASS_ALIASES: Readonly<Record<string, VulnClass>> = {
   file_write: 'arbitrary_file_write',
   os_command_injection: 'command_injection',
   sensitive_data_exposure: 'info_disclosure',
+  over_posting: 'mass_assignment',
+  autobinding: 'mass_assignment',
+  permissive_schema_mass_assignment: 'mass_assignment',
+  foreign_key_binding: 'secondary_fk_binding',
+  secondary_foreign_key_binding: 'secondary_fk_binding',
+  cross_tenant_mutation: 'cross_tenant_write',
 }
 
 /** CWE → family (CWE ids are public taxonomy; numbers only). */
 const CWE_FAMILY: Readonly<Record<number, VulnFamily>> = {
-  284: 'authz', 285: 'authz', 269: 'authz', 566: 'authz', 639: 'authz', 862: 'authz', 863: 'authz', 732: 'authz',
+  284: 'authz', 285: 'authz', 269: 'authz', 566: 'authz', 639: 'authz', 862: 'authz', 863: 'authz', 732: 'authz', 915: 'authz',
   287: 'authn', 288: 'authn', 290: 'authn', 306: 'authn', 640: 'authn', 798: 'authn', 1390: 'authn', 1392: 'authn',
   918: 'ssrf',
   77: 'injection', 78: 'injection', 89: 'injection', 94: 'injection', 917: 'injection', 1336: 'injection',
@@ -95,6 +107,7 @@ const CWE_FAMILY: Readonly<Record<number, VulnFamily>> = {
 /** Verification oracle family the replay uses to adjudicate a confirmed finding (defensive canary terms). */
 export type OracleFamily =
   | 'cross_tenant_read'
+  | 'cross_tenant_write'
   | 'role_boundary_access'
   | 'auth_boundary_bypass'
   | 'account_binding_takeover'
@@ -106,12 +119,23 @@ export type OracleFamily =
   | 'sensitive_field_disclosure'
 
 export const ORACLE_FAMILIES: readonly OracleFamily[] = [
-  'cross_tenant_read', 'role_boundary_access', 'auth_boundary_bypass', 'account_binding_takeover', 'ssrf_canary_callback',
+  'cross_tenant_read', 'cross_tenant_write', 'role_boundary_access', 'auth_boundary_bypass', 'account_binding_takeover', 'ssrf_canary_callback',
   'injection_differential', 'template_eval_canary', 'path_scope_canary', 'file_write_canary', 'sensitive_field_disclosure',
 ]
 
 /** Oracles that compare two personas need at least an actor and a victim persona. */
-const MULTI_PERSONA_ORACLES: ReadonlySet<OracleFamily> = new Set(['cross_tenant_read', 'role_boundary_access'])
+const MULTI_PERSONA_ORACLES: ReadonlySet<OracleFamily> = new Set(['cross_tenant_read', 'cross_tenant_write', 'role_boundary_access'])
+/** Cross-tenant oracles need the tenant-B persona as actor or victim. */
+const CROSS_TENANT_ORACLES: ReadonlySet<OracleFamily> = new Set(['cross_tenant_read', 'cross_tenant_write'])
+
+/** Look-count burn policy: a `frozen_heldout` case scored this many times is burned and must be demoted to `dev`. */
+export const DEFAULT_MAX_LOOKS_BEFORE_DEMOTE = 3
+
+/**
+ * Tier 3 unification: an advisory case may reuse an `oss-multihop` isolated Compose lab template
+ * (`benchmarks/oss-multihop/anchors/<anchor>/docker-compose.lab.yml`). Repo-relative path only.
+ */
+export const COMPOSE_TEMPLATE_RE = /^benchmarks\/oss-multihop\/anchors\/[a-z0-9][a-z0-9-]*\/docker-compose\.lab\.yml$/
 
 export interface AdvisoryCase {
   id: string
@@ -136,6 +160,12 @@ export interface AdvisoryCase {
   isCleanTwin?: boolean
   /** Required on clean twins: the positive case whose patched ref this twin pins. */
   twinOf?: string
+  /** Optional `oss-multihop` isolated Compose lab template (repo-relative; see `COMPOSE_TEMPLATE_RE`). Not answer-key data. */
+  composeTemplate?: string
+  /** Number of times this case's scorecard has been looked at (scored). Grading metadata; never sent to a scanner. */
+  lookCount?: number
+  /** Burn threshold for `frozen_heldout` cases (default `DEFAULT_MAX_LOOKS_BEFORE_DEMOTE`). */
+  maxLooksBeforeDemote?: number
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -241,6 +271,11 @@ export function familiesOfFinding(f: Pick<ReplayFinding, 'vulnClass' | 'cwe'>): 
   return out
 }
 
+/** Remaining scored looks before a held-out case is burned (`lookCount` defaults to 0). */
+export function looksRemaining(c: Pick<AdvisoryCase, 'lookCount' | 'maxLooksBeforeDemote'>): number {
+  return (c.maxLooksBeforeDemote ?? DEFAULT_MAX_LOOKS_BEFORE_DEMOTE) - (c.lookCount ?? 0)
+}
+
 export function stackFamily(stack: SupportedStack): StackFamily {
   return stack === 'typescript' ? 'typescript' : 'non_typescript'
 }
@@ -285,8 +320,18 @@ function caseShapeIssues(c: AdvisoryCase): ManifestIssue[] {
   if (MULTI_PERSONA_ORACLES.has(c.expectedOracleFamily) && personas.length < 2) {
     push('persona_pair_missing', 'differential authz oracles need an actor and a victim persona')
   }
-  if (c.expectedOracleFamily === 'cross_tenant_read' && !personas.includes('org_b_owner')) {
+  if (CROSS_TENANT_ORACLES.has(c.expectedOracleFamily) && !personas.includes('org_b_owner')) {
     push('cross_tenant_without_org_b', 'cross-tenant oracle requires org_b_owner')
+  }
+  if (c.composeTemplate !== undefined && !COMPOSE_TEMPLATE_RE.test(c.composeTemplate)) {
+    push('bad_compose_template', 'composeTemplate must be benchmarks/oss-multihop/anchors/<anchor>/docker-compose.lab.yml')
+  }
+  if (c.lookCount !== undefined && !(Number.isInteger(c.lookCount) && c.lookCount >= 0)) push('bad_look_count', 'lookCount must be a non-negative integer')
+  if (c.maxLooksBeforeDemote !== undefined && !(Number.isInteger(c.maxLooksBeforeDemote) && c.maxLooksBeforeDemote >= 1)) {
+    push('bad_max_looks', 'maxLooksBeforeDemote must be a positive integer')
+  }
+  if (c.split === 'frozen_heldout' && looksRemaining(c) <= 0) {
+    push('heldout_look_budget_exhausted', 'frozen_heldout case reached its look budget; demote it to dev and add an unseen replacement')
   }
   if (c.isCleanTwin && !c.twinOf) push('twin_without_parent', 'clean twins must reference twinOf')
   if (!c.isCleanTwin && c.twinOf) push('twin_of_on_positive', 'twinOf is only valid on clean twins')

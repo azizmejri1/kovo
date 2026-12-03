@@ -13,6 +13,10 @@
  *     finding is adjudicated `false_positive`.
  * `agenticRecall` is scored from the agentic runs alone (the product run includes its deterministic floor);
  * `agenticIncrementPp` = (agentic − noLlm) × 100. Telemetry rates are computed over agentic runs.
+ *
+ * Unified Tier 3 (Benchmarks v2): `classifyFinding` is the single per-finding verdict primitive; the front-door
+ * runner's grader (`scripts/lib/kovo-bench-grader.ts`, driven by `scripts/kovo-bench.ts`) reuses it so the
+ * advisory-replay match semantics never fork. `recordHeldoutLooks` implements the look-count burn policy.
  */
 import {
   REPLAY_MODES,
@@ -24,6 +28,7 @@ import {
   stackFamily,
   type AdvisoryCase,
   type ManifestIssue,
+  looksRemaining,
   type ReplayFinding,
   type ReplayMode,
   type ReplayRunResult,
@@ -132,9 +137,10 @@ function sliceMetrics(outcomes: readonly CaseOutcome[]): ReplaySliceMetrics {
   }
 }
 
-type FindingVerdict = 'hit' | 'fp' | 'twin_fp' | 'unattributed'
+export type FindingVerdict = 'hit' | 'fp' | 'twin_fp' | 'unattributed'
 
-function classifyFinding(c: AdvisoryCase, f: ReplayFinding): FindingVerdict {
+/** Single per-finding verdict primitive (shared with the unified `kovo-bench` grader). */
+export function classifyFinding(c: AdvisoryCase, f: ReplayFinding): FindingVerdict {
   if (f.adjudication === 'false_positive') return c.isCleanTwin ? 'twin_fp' : 'fp'
   const sel = findingSelector(f)
   const onSurface = sel !== undefined && selectorMatches(c.expectedOperationSelector, sel)
@@ -229,6 +235,33 @@ export function scoreReplay(cases: readonly AdvisoryCase[], results: readonly Re
     gatePass: gate.gatePass,
     gateReasons: gate.gateReasons,
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Look-count burn policy
+// ---------------------------------------------------------------------------------------------------------------
+
+export interface HeldoutLookUpdate {
+  caseId: string
+  lookCount: number
+  looksRemaining: number
+  /** True once the case reached its burn threshold: the operator must demote it to `dev`. */
+  mustDemote: boolean
+}
+
+/**
+ * Pure: every `frozen_heldout` case with at least one run in `results` counts as one more look. Returns the
+ * updated counters for the operator to persist (private manifests) or commit (public registry).
+ */
+export function recordHeldoutLooks(cases: readonly AdvisoryCase[], results: readonly Pick<ReplayRunResult, 'caseId'>[]): HeldoutLookUpdate[] {
+  const looked = new Set(results.map((r) => r.caseId))
+  return cases
+    .filter((c) => c.split === 'frozen_heldout' && looked.has(c.id))
+    .map((c) => {
+      const lookCount = (c.lookCount ?? 0) + 1
+      const remaining = looksRemaining({ ...c, lookCount })
+      return { caseId: c.id, lookCount, looksRemaining: Math.max(0, remaining), mustDemote: remaining <= 0 }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------

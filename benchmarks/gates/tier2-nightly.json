@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "id": "tier2-nightly",
+  "tier": 2,
+  "description": "Tier 2 nightly salted polyglot synthetic (dev + held-out seeds >= 1,000,000): G1 backtest adoption ceiling at 013448f3, 6/6 ablation canaries with >= 10pp drop, SYNTHETIC_DRIFT_ALARM when a Tier 3 held-out measurement exists, and the mandatory zero-FP clean-twin + polyglot + generalization bounds with dual --no-llm/agentic reporting.",
+  "suites": ["multihop-v2"],
+  "gates": {
+    "G1": {
+      "enabled": true,
+      "onMissing": "fail",
+      "baselineRef": "013448f3",
+      "maxBacktestRecall": 0.25
+    },
+    "G2": {
+      "enabled": true,
+      "onMissing": "fail",
+      "canaries": [
+        "drop_org_a_member",
+        "disable_graphql_errors_codec",
+        "disable_origin_csrf_binding",
+        "disable_secondary_fk_body_mutation",
+        "disable_mass_assignment_check",
+        "force_ts_only_extractor"
+      ],
+      "minTripped": 6,
+      "minRecallDropPp": 10
+    },
+    "G3": {
+      "enabled": true,
+      "onMissing": "warn",
+      "minSrcr": 0.5,
+      "maxGapPp": 25,
+      "minSignAgreement": 0.8,
+      "alarm": "SYNTHETIC_DRIFT_ALARM"
+    },
+    "G4": {
+      "enabled": true,
+      "fpCount": 0,
+      "cleanTwinFpCount": 0,
+      "unmeasuredCleanTwinRuns": 0,
+      "minNonTsShare": 0.4,
+      "maxPolyglotDeltaPp": 15,
+      "maxGeneralizationGapPp": 15,
+      "requireDualMode": true,
+      "requireSplits": ["dev", "frozen_heldout"]
+    }
+  }
+}
