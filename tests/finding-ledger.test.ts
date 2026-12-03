@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict'
 import { before, describe, test } from 'node:test'
-import { LEDGER_ROWS, runFindingLedger, type LedgerReport, type ScenarioId } from './ledger.ts'
+import { LEDGER_ROWS, runFindingLedger, type LedgerReport, type ScenarioId } from './scenarios/ledger.ts'
 
 const SCENARIOS: readonly ScenarioId[] = ['graphql-multiplexed', 'monorepo-closure', 'orm-obligations', 'sca-subpath', 'trpc-next-action']
 const MAX_LEDGER_MS = 10_000

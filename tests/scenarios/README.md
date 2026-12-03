@@ -18,7 +18,7 @@ Every vulnerable row has a **clean twin** whose `mustNotFind` controls enforce z
 ## Files
 
 - `ledger.ts`: rows (`LEDGER_ROWS`), fixture runners, and `runFindingLedger()` / `evaluateLedgerRow()`.
-- `finding-ledger.test.ts`: one `node:test` case per row, plus checks on the ledger's shape and its runtime budget.
+- `../finding-ledger.test.ts` (top-level so fast discovery runs it): one `node:test` case per row, plus checks on the ledger's shape and its runtime budget.
 - `fixtures/multiplexed-saas-app.ts`: the loopback GraphQL / tRPC / Server Action app. It reads benign canary values
   only.
 - `fixtures/repos.ts`: file maps for the repo fixtures, materialized into temp dirs. They are kept out of `tsc` and
@@ -30,7 +30,7 @@ Every vulnerable row has a **clean twin** whose `mustNotFind` controls enforce z
 ## Running
 
 ```bash
-node --test tests/scenarios/finding-ledger.test.ts   # the ledger
+node --test tests/finding-ledger.test.ts             # the ledger
 node scripts/check-test-signal.ts                    # Bug Museum: injects each historical fault, expects 100% caught
 ```
 
