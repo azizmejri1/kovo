@@ -92,7 +92,7 @@ while [[ $# -gt 0 ]]; do
     --skip-git-cap-check) SKIP_GIT_CAP_CHECK=1; shift;;
     --ui-only) UI_MODE="only"; shift;;
     --include-ui) UI_MODE="include"; shift;;
-    -h|--help) sed -n '2,49p' "$0"; exit 0;;
+    -h|--help) sed -n '2,/^set -uo pipefail$/{/^set -uo pipefail$/!p}' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -1398,6 +1398,8 @@ function runOneRaw(file) {
   const extraEnv = {}
   if (compileCacheDir) extraEnv.NODE_COMPILE_CACHE = compileCacheDir
   if (!uiFile && !allowBackendChromium) extraEnv.PLAYWRIGHT_BROWSERS_PATH = NO_CHROMIUM_SENTINEL
+  // A runner nested inside a backend suite inherits the sentinel; UI suites must still find Chromium.
+  if (uiFile && process.env.PLAYWRIGHT_BROWSERS_PATH === NO_CHROMIUM_SENTINEL) extraEnv.PLAYWRIGHT_BROWSERS_PATH = undefined
   const env = buildHermeticTestEnv(sandboxDir, { extraEnv })
   const args = buildHermeticNodeTestArgs(absFile, [
     `--test-timeout=${uiFile ? UI_TEST_TIMEOUT_MS : 25000}`,
