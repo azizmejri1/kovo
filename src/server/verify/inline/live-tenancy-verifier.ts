@@ -493,7 +493,8 @@ function evaluateLiveTenancyCanary(
       ?? hostMintLedger.find(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant))
     : undefined
 
-  const boundSelected = selectedMint && anchor && (selectedMint.mintedInExchangeId !== anchor.exchangeId || !selectedMint.mintedInExchangeId)
+  const shouldRebindMint = Boolean(selectedMint && anchor && (!selectedMint.mintedInExchangeId || (selectedMint.purpose === 'victim_baseline_id' && selectedMint.mintedInExchangeId !== anchor.exchangeId)))
+  const boundSelected = shouldRebindMint && selectedMint && anchor
     ? { ...selectedMint, mintedInExchangeId: anchor.exchangeId, mintedSeq: anchor.seq }
     : selectedMint
   const effectiveLedger = boundSelected
