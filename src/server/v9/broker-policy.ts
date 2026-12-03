@@ -271,11 +271,12 @@ export function isPolicyOnlySummary(summary: string): boolean {
 export const V9_TOTAL_TURNS_PER_MINUTE = 14
 export const V9_TOTAL_TURNS_PER_ORIGIN = 12
 export const V9_MIN_TOTAL_TURNS = 220
-export const V9_MAX_TOTAL_TURNS = 600
+/** Finite DoS ceiling; 900 so 40-60m deep single-origin audits keep Wave-2 headroom past Wave-1's ~220-turn spend. */
+export const V9_MAX_TOTAL_TURNS = 900
 /** Finite credit for turns whose every tool call was a pure policy rejection (never charged against the turn cap up to this). */
 export const V9_MAX_POLICY_ONLY_TURN_CREDIT = 64
 
-/** `min(600, max(220, floor(minutes * 14) + origins * 12))`; `0` once the window is exhausted. Never below the legacy minutes-only scaling. */
+/** `min(900, max(220, floor(minutes * 14) + origins * 12))`; `0` once the window is exhausted. Never below the legacy minutes-only scaling. */
 export function computeV9TotalTurnCap(minutes: number, originCount: number): number {
   if (!Number.isFinite(minutes) || minutes <= 0) return 0
   const origins = Number.isFinite(originCount) ? Math.max(0, Math.floor(originCount)) : 0

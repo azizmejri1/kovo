@@ -333,7 +333,8 @@ Steps:
        --persona user-a:<0600> --persona user-b:<0600> --budget-usd $OSS_BUDGET_USD
        --budget-requests $OSS_BUDGET_REQUESTS --timeout-sec $(( OSS_DURATION_MIN * 60 ))
   7. Export scorecard.json: target, ref, commit_sha, elapsed_s, spend_usd, status, phase0_completed,
-     endpoints_count, static_routes_count, wb_hypotheses_count, confirmed_findings[id, severity, cwe, title,
+     endpoints_count, static_routes_count, wb_hypotheses_count (v9 wb_plan/completed events, legacy fallback),
+     wb_mode, wave2_turns, v9_tool_counts, confirmed_findings[id, severity, cwe, title,
      endpoint, oracle, has_replay_spec], durable_transcript_turns, errors, teardown (no cookies, no keys).
   8. Destroy the VM.
 EOF
@@ -516,7 +517,13 @@ function endpointOf(specText, origin) {
   }
   return null
 }
-const out = { static_routes_count: 0, wb_hypotheses_count: 0, confirmed_findings: [], findings_total: 0 }
+const out = {
+  static_routes_count: 0, wb_hypotheses_count: 0, wb_hypotheses_source: 'legacy', confirmed_findings: [], findings_total: 0,
+  v9_tool_counts: {}, wave2_turns: 0, wb_mode: null,
+}
+const V9_TOOL_KEYS = ['repo_bash', 'read_source', 'grep_source', 'http_send', 'verify_chain', 'race_burst']
+const WB_MODES = ['sharded_app', 'chunked']
+const num = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null)
 const db = new DatabaseSync(join(dataDir, 'kovo.sqlite'), { readOnly: true })
 try {
   // Counter queries are best-effort across schema versions; failures are surfaced, never silently zeroed.
@@ -526,11 +533,37 @@ try {
       return 0
     }
   }
-  out.static_routes_count = count('static_routes', `SELECT COUNT(*) AS n FROM endpoints WHERE run_id = ? AND (code_location IS NOT NULL
-    OR source IN ('route_map', 'program_graph', 'static', 'static_route', 'code', 'sast', 'whitebox'))`, runId)
-  out.wb_hypotheses_count = count('wb_hypotheses', `SELECT COUNT(*) AS n FROM chain_steps WHERE run_id = ? AND (lower(category) LIKE '%whitebox%'
-    OR lower(skills) LIKE '%whitebox%' OR lower(title) LIKE '%white-box%' OR lower(title) LIKE '%whitebox%')`, runId)
-    + count('wb_hypothesis_facts', `SELECT COUNT(*) AS n FROM facts WHERE run_id = ? AND lower(kind) LIKE '%hypothesis%'`, runId)
+  // v9 Option 7 telemetry events (latest per kind; numeric/enum fields only — never message text or raw detail).
+  const v9Event = kind => {
+    try {
+      const row = db.prepare('SELECT detail FROM events WHERE run_id = ? AND kind = ? ORDER BY id DESC LIMIT 1').get(runId, kind)
+      const detail = row?.detail ? JSON.parse(row.detail) : null
+      return detail && typeof detail === 'object' ? detail : null
+    } catch (err) {
+      (out.counter_errors ??= []).push(kind + ': ' + short(err))
+      return null
+    }
+  }
+  const wbPlan = v9Event('v9.option7.wb_plan')
+  const completed = v9Event('v9.option7.completed')
+  const matrix = v9Event('v9.option7.wb_static_matrix')
+  out.static_routes_count = Math.max(num(matrix?.staticRoutes) ?? 0, count('static_routes', `SELECT COUNT(*) AS n FROM endpoints WHERE run_id = ? AND (code_location IS NOT NULL
+    OR source IN ('route_map', 'program_graph', 'static', 'static_route', 'code', 'sast', 'whitebox'))`, runId))
+  const planHyp = num(wbPlan?.hypothesesCount) ?? 0
+  const completedHyp = num(completed?.codeAuditHypotheses) ?? 0
+  if (planHyp > 0 || completedHyp > 0) {
+    out.wb_hypotheses_count = Math.max(planHyp, completedHyp)
+    out.wb_hypotheses_source = planHyp >= completedHyp ? 'v9_wb_plan' : 'v9_completed'
+  } else {
+    out.wb_hypotheses_count = count('wb_hypotheses', `SELECT COUNT(*) AS n FROM chain_steps WHERE run_id = ? AND (lower(category) LIKE '%whitebox%'
+      OR lower(skills) LIKE '%whitebox%' OR lower(title) LIKE '%white-box%' OR lower(title) LIKE '%whitebox%')`, runId)
+      + count('wb_hypothesis_facts', `SELECT COUNT(*) AS n FROM facts WHERE run_id = ? AND lower(kind) LIKE '%hypothesis%'`, runId)
+  }
+  const toolCounts = completed?.toolCounts && typeof completed.toolCounts === 'object' ? completed.toolCounts : {}
+  for (const key of V9_TOOL_KEYS) out.v9_tool_counts[key] = num(toolCounts[key]) ?? 0
+  out.wave2_turns = num(completed?.wave2Turns) ?? 0
+  const mode = WB_MODES.includes(matrix?.mode) ? matrix.mode : WB_MODES.includes(wbPlan?.auditMode) ? wbPlan.auditMode : null
+  out.wb_mode = mode
   out.findings_total = count('findings_total', 'SELECT COUNT(*) AS n FROM findings WHERE run_id = ?', runId)
   const rows = db.prepare(`SELECT f.id AS id, f.finding AS finding, f.replay_spec_id AS rsid, r.spec AS spec, r.proof_kind AS proofKind
     FROM findings f LEFT JOIN replay_specs r ON r.id = f.replay_spec_id
@@ -644,6 +677,8 @@ emit() {
       spend_usd: ($scan.costUsd // 0), budget_usd: ($budget | tonumber),
       phase0_completed: ($scan.phase0Completed // false), endpoints_count: ($scan.endpointsCount // 0),
       static_routes_count: ($wb.static_routes_count // 0), wb_hypotheses_count: ($wb.wb_hypotheses_count // 0),
+      wb_hypotheses_source: ($wb.wb_hypotheses_source // "legacy"), v9_tool_counts: ($wb.v9_tool_counts // {}),
+      wave2_turns: ($wb.wave2_turns // 0), wb_mode: ($wb.wb_mode // null),
       findings_total: ($wb.findings_total // 0), confirmed_findings: ($wb.confirmed_findings // []),
       counter_errors: (($wb.counter_errors // []) + (if $wb.error then [$wb.error] else [] end)),
       turns_used: ($scan.turnsUsed // 0), durable_transcript_turns: ($scan.durableTranscriptTurns // 0),
@@ -864,7 +899,8 @@ run_vm_dogfood() {
     --argjson ram "$OSS_RAM_MB" --argjson cpus "$OSS_CPUS" '. + {elapsed_s: $elapsed, model: $model, vm: {ram_mb: $ram, cpus: $cpus}}' <<<"$summary")"
   printf '\nOSS Dogfood Scorecard (%s @ %s)\n' "$OSS_TARGET" "$OSS_REF"
   jq '{target, ref, commit_sha, status, spend_usd, phase0_completed, endpoints_count, static_routes_count,
-    wb_hypotheses_count, confirmed: (.confirmed_findings | length), durable_transcript_turns, personas_seeded, errors}' \
+    wb_hypotheses_count, wb_mode, wave2_turns, v9_tool_counts, confirmed: (.confirmed_findings | length),
+    durable_transcript_turns, personas_seeded, errors}' \
     <<<"$OSS_SCORECARD_JSON"
   if [[ "$rc" -ne 0 ]]; then
     printf 'DOGFOOD: FAIL (driver exit %s)\n' "$rc"

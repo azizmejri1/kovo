@@ -493,13 +493,15 @@ export const RUN_WALL_CLOCK_BUDGET_DEFAULTS = {
 /** Hard finite ceiling that neither scaling nor env/caller overrides may exceed (4h). */
 export const RUN_WALL_CLOCK_BUDGET_HARD_CEILINGS = {
   maxDurationMs: 4 * 3_600_000,
+  /** Finite ceiling for an operator-requested duration floor (`requestedMaxDurationMs`, e.g. CLI `--timeout-sec`): 3h. */
+  requestedMaxDurationMs: 180 * 60_000,
 } as const
 
 export const RUN_WALL_CLOCK_BUDGET_ENV_KEYS = {
   maxDurationMs: 'KOVO_MAX_DURATION_MS',
 } as const
 
-export type RunWallClockBudgetSource = 'explicit' | 'env' | 'scaled'
+export type RunWallClockBudgetSource = 'explicit' | 'env' | 'scaled' | 'operator'
 
 export interface RunWallClockBudgetInput {
   /** Run USD ceiling (`run.budgetUsd`). */
@@ -510,6 +512,13 @@ export interface RunWallClockBudgetInput {
   mountedRepos?: number
   /** Explicit caller/run duration; takes precedence over env and scaling (clamped to the hard ceiling). */
   explicitMs?: number
+  /**
+   * Operator-requested run duration (e.g. CLI `--timeout-sec` for a deep single-origin audit). Acts as a floor over
+   * the env/workload-scaled value — `max(computed, requested)` clamped to
+   * `RUN_WALL_CLOCK_BUDGET_HARD_CEILINGS.requestedMaxDurationMs` — so a 40-minute request is never collapsed to the
+   * ~11-minute scaled default. Ignored when `explicitMs` is set (an explicit host override stays authoritative).
+   */
+  requestedMaxDurationMs?: number
   /** Environment map to read `KOVO_MAX_DURATION_MS` from (defaults to `process.env`). */
   env?: Readonly<Record<string, string | undefined>>
 }
@@ -549,10 +558,19 @@ export function resolveRunWallClockBudget(input: RunWallClockBudgetInput = {}): 
     ? Math.floor(input.explicitMs)
     : undefined
   const fromEnv = explicit === undefined ? parseBoundedBudgetEnv(RUN_WALL_CLOCK_BUDGET_ENV_KEYS.maxDurationMs, env) : undefined
+  const operatorFloor = explicit === undefined && input.requestedMaxDurationMs !== undefined
+    && Number.isFinite(input.requestedMaxDurationMs) && input.requestedMaxDurationMs > 0
+    ? Math.floor(input.requestedMaxDurationMs)
+    : undefined
+  const computed = explicit ?? fromEnv ?? scaledMs
+  if (operatorFloor !== undefined) {
+    const floorMs = clampBoundedInt(operatorFloor, RUN_WALL_CLOCK_BUDGET_HARD_CEILINGS.requestedMaxDurationMs)
+    const computedMs = clampBoundedInt(computed, hardMaxMs)
+    if (floorMs > computedMs) return { ms: floorMs, source: 'operator', hardMaxMs, clamped: floorMs !== operatorFloor, scaledMs }
+  }
   const source: RunWallClockBudgetSource = explicit !== undefined ? 'explicit' : fromEnv !== undefined ? 'env' : 'scaled'
-  const requested = explicit ?? fromEnv ?? scaledMs
-  const ms = clampBoundedInt(requested, hardMaxMs)
-  return { ms, source, hardMaxMs, clamped: ms !== requested, scaledMs }
+  const ms = clampBoundedInt(computed, hardMaxMs)
+  return { ms, source, hardMaxMs, clamped: ms !== computed, scaledMs }
 }
 
 // ---------------------------------------------------------------------------

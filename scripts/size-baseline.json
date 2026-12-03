@@ -17,7 +17,7 @@
     "src/server/discovery/detectors/deterministic-engine.ts": 5586,
     "src/server/discovery/graph/program-graph.ts": 4997,
     "src/server/discovery/providers/phase0-recon.ts": 7683,
-    "src/server/execution.ts": 2910,
+    "src/server/execution.ts": 2909,
     "src/server/oracle-invariants.ts": 4806,
     "src/server/orchestration/assignments/exec-dispatch.ts": 3980,
     "src/server/orchestration/planner/exec-recon-planner.ts": 4071,

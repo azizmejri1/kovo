@@ -40,6 +40,8 @@ export interface CliOptions {
   outputDir: string
   goal?: string
   timeoutSec: number
+  /** True when the operator passed `--timeout-sec` explicitly (threads a deep-run duration floor into the engine). */
+  timeoutExplicit?: boolean
   /** `--no-llm`: run `Execution` on its deterministic zero-LLM floor (no model profile required). */
   noLlm: boolean
   help: boolean
@@ -276,6 +278,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
           throw new Error(`Invalid --timeout-sec value "${args[i + 1]}".`)
         }
         opts.timeoutSec = Math.floor(n)
+        opts.timeoutExplicit = true
         i++
         break
       }
@@ -285,6 +288,17 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   }
 
   return opts
+}
+
+/**
+ * Operator-requested engine wall-clock floor for an explicit `--timeout-sec`: the timeout minus a finalize margin
+ * (10%, capped at 2 minutes, never below 1 minute) so the engine winds down and writes its report before the CLI
+ * deadline stops the run. `undefined` without an explicit `--timeout-sec` keeps the workload-scaled default.
+ */
+export function cliRequestedRunDurationMs(opts: Pick<CliOptions, 'timeoutSec' | 'timeoutExplicit'>): number | undefined {
+  if (!opts.timeoutExplicit || !Number.isFinite(opts.timeoutSec) || opts.timeoutSec <= 0) return undefined
+  const totalMs = Math.floor(opts.timeoutSec) * 1000
+  return Math.max(60_000, totalMs - Math.min(120_000, Math.floor(totalMs * 0.1)))
 }
 
 export function computeGitDiffScope(repoPath: string, diffBase: string): { diffBase: string; changedFiles: string[] } {
@@ -426,16 +440,34 @@ function assertNoSymlinksUnder(root: string): void {
   }
 }
 
+/** Owner segment for CLI `--repo` mounts: `listMountedRepos()` expects `<owner>/<repo>` (2 levels deep). */
+export const CLI_LOCAL_REPO_OWNER = 'local'
+
+/** Sanitize a source directory basename into a `listMountedRepos()`-safe segment (`[a-zA-Z0-9._-]{1,128}`, no dot prefix). */
+export function cliLocalRepoName(repoPath: string): string {
+  const name = basename(repoPath).replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120)
+  return name || 'repo'
+}
+
+/**
+ * Stage each `--repo <dir>` as a read-only copy at `<destReposDir>/local/<safeName>` (two levels deep, matching
+ * the `<owner>/<repo>` layout `listMountedRepos()` / `resolveV9RepoDir()` read). Returns `local/<safeName>` per repo.
+ */
 export function mountLocalReposReadOnlyCopy(repos: readonly string[], destReposDir: string): string[] {
-  mkdirSync(destReposDir, { recursive: true, mode: 0o700 })
+  const ownerDir = join(destReposDir, CLI_LOCAL_REPO_OWNER)
+  mkdirSync(ownerDir, { recursive: true, mode: 0o700 })
   const mountedNames: string[] = []
+  const used = new Set<string>()
   for (const repoPath of repos) {
     if (!existsSync(repoPath) || !statSync(repoPath).isDirectory()) {
       throw new Error(`Repository directory does not exist: ${repoPath}`)
     }
     const repoReal = realpathSync(repoPath)
-    const name = basename(repoReal).replace(/[^a-zA-Z0-9._-]/g, '_') || 'repo'
-    const target = join(destReposDir, name)
+    const base = cliLocalRepoName(repoReal)
+    let name = base
+    for (let n = 2; used.has(name.toLowerCase()); n += 1) name = `${base}-${n}`
+    used.add(name.toLowerCase())
+    const target = join(ownerDir, name)
     cpSync(repoReal, target, {
       recursive: true,
       dereference: false,
@@ -452,7 +484,7 @@ export function mountLocalReposReadOnlyCopy(repos: readonly string[], destReposD
       rmSync(target, { recursive: true, force: true })
       throw err
     }
-    mountedNames.push(name)
+    mountedNames.push(`${CLI_LOCAL_REPO_OWNER}/${name}`)
   }
   return mountedNames
 }
@@ -628,7 +660,10 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
   if (opts.localLab) {
     await labRunner.recoverAll(storage).catch(() => [])
   }
-  const engine = new Execution(storage, { labRunner, deterministicOnly: opts.noLlm, runtime: cliRuntime })
+  const requestedMaxDurationMs = cliRequestedRunDurationMs(opts)
+  const engine = new Execution(storage, {
+    labRunner, deterministicOnly: opts.noLlm, runtime: cliRuntime, ...(requestedMaxDurationMs !== undefined ? { requestedMaxDurationMs } : {}),
+  })
 
   try {
     const environment: 'public' | 'local-lab' = opts.localLab ? 'local-lab' : 'public'
@@ -840,4 +875,19 @@ if (isMain) {
       console.error(`[kovo] Fatal CLI error: ${err instanceof Error ? err.message : String(err)}`)
       process.exitCode = 1
     })
+    .finally(() => scheduleCliExitSafetyNet())
+}
+
+/**
+ * Bounded entrypoint-only safety net: every scan resource is closed in `runCli`'s `finally`, so the process should
+ * exit on its own. If a stray handle still holds the event loop after a grace period, name the handle types on
+ * stderr (no values) and exit with the already-computed `process.exitCode` instead of hanging until killed.
+ * The timer is `unref()`ed, so it never delays a clean natural exit.
+ */
+function scheduleCliExitSafetyNet(graceMs = 5_000): void {
+  setTimeout(() => {
+    const handles = process.getActiveResourcesInfo().filter(kind => kind !== 'Timeout')
+    console.error(`[kovo] Open handles kept the CLI alive ${graceMs}ms after the scan finished (${handles.join(', ') || 'unknown'}); exiting.`)
+    process.exit(process.exitCode ?? 1)
+  }, graceMs).unref()
 }

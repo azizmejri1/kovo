@@ -34,7 +34,7 @@ import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRu
 import { runAllRunDisposers, settleOrReport, settleOrReportAsync } from './run-disposers.ts'
 import { recordRunCompletedTelemetry } from './orchestration/telemetry/telemetry-hooks.ts'
 import { clearRunLivenessState, emitRunLivenessViolations } from './lifecycle.ts'
-import { RunWallClockBudgets, settleTerminalBoardMembers } from './orchestration/run-wallclock-helper.ts'
+import { RunWallClockBudgets, settleTerminalBoardMembers, type ExecutionWallClockOptions } from './orchestration/run-wallclock-helper.ts'
 import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, reapOrphanedRunningAssignments, type ClaimHandle } from './assignment-claim.ts'
 import { normalizeEndpointTemplate } from './core/dedup/dedupe.ts'
 import {
@@ -111,7 +111,8 @@ export {
 import type { RunDrainReport } from './run-context.ts'
 import { findings } from './storage/schema.ts'
 import { ScopedBrowser } from './boundary/browser/scoped-browser.ts'
-import { bindScopedBrowserToGrant, registerScopedBrowserForRun, unregisterScopedBrowserForRun } from './verify/script/verify-support.ts'
+import { bindScopedBrowserToGrant, registerScopedBrowserForRun } from './verify/script/verify-support.ts'
+import { closeOwnedScopedBrowser, releaseScopedBrowserForRun } from './orchestration/browser-lifecycle.ts'
 import { cloneWorkerPersona } from './session-isolation.ts'
 import {
   assessmentAssignments,
@@ -213,7 +214,7 @@ function createBroker(options: {
   })
 }
 
-export interface ExecutionOptions {
+export interface ExecutionOptions extends ExecutionWallClockOptions {
   broker?: RequestBroker
   browser?: ScopedBrowser
   canaryBroker?: CanaryBroker
@@ -262,6 +263,8 @@ export class Execution {
   private readonly storage: Store
   readonly broker: RequestBroker
   readonly browser: ScopedBrowser
+  /** True when this engine created `browser` itself, so `stop()` must close its Chromium pool + loopback proxy. */
+  private readonly ownsBrowser: boolean
   readonly canaryBroker: CanaryBroker
   readonly backend: WorkerBackend
   readonly personaAuth: PersonaAuthManager
@@ -382,7 +385,7 @@ export class Execution {
   constructor(storage: Store, options: ExecutionOptions = {}) {
     this.storage = storage
     this.deterministicOnly = options.deterministicOnly === true
-    this.wallClock = new RunWallClockBudgets({ storage, approvedHostCount: run => this.approvedOriginsSet(run).size, mountedRepoCount: projectId => this.projectReposMount(projectId).mountedRepos.length, event: (id, k, m, d) => this.safeEvent(id, k, m, d) }, options.maxDurationMs)
+    this.wallClock = new RunWallClockBudgets({ storage, approvedHostCount: run => this.approvedOriginsSet(run).size, mountedRepoCount: projectId => this.projectReposMount(projectId).mountedRepos.length, event: (id, k, m, d) => this.safeEvent(id, k, m, d) }, options.maxDurationMs, options.requestedMaxDurationMs)
     this.maxDurationMs = this.wallClock.defaultMs
     this.onCheckpoint = options.onCheckpoint
     const concOverride = Number(options.workerConcurrencyOverride)
@@ -446,6 +449,7 @@ export class Execution {
         this.personaAuth.mintIsolatedPersonaSession(personaHandle, runId, { storage: this.storage, origin }))
     }
     // `storage` activates second-order canary scanning inside the browser context too.
+    this.ownsBrowser = !options.browser
     this.browser = options.browser ?? new ScopedBrowser(this.broker, { storage })
     this.backend = options.backend ?? new LinuxWorkerBackend({
       workspace: { id: storage.workspace.id, directory: storage.directory },
@@ -637,7 +641,7 @@ export class Execution {
     this.budgetTracker.deleteRun(runId)
     this.board.cleanupRun(runId)
     this.broker.disposeRun(runId)
-    unregisterScopedBrowserForRun(runId)
+    void releaseScopedBrowserForRun(this.browser, runId) // per-run contexts only; the shared pool stays warm
     resetRunCustodyBudgets(runId)
     runAllRunDisposers(runId)
     clearRunLivenessState(this.livenessEmittedByRun, runId)
@@ -911,14 +915,8 @@ export class Execution {
     // Tear down any remaining staging grants not covered by an actor.
     for (const runId of [...this.stagingGrants.keys()]) {
       await teardownRunStaging({
-        runId,
-        storage: this.storage,
-        broker: this.broker,
-        stagingGrants: this.stagingGrants,
-        stagingTaggedMutations: this.stagingTaggedMutations,
-        stagingUntaggedSkipped: this.stagingUntaggedSkipped,
-        stagingCleaned: this.stagingCleaned,
-        stagingCreatedEntities: this.stagingCreatedEntities,
+        runId, storage: this.storage, broker: this.broker, stagingGrants: this.stagingGrants, stagingTaggedMutations: this.stagingTaggedMutations,
+        stagingUntaggedSkipped: this.stagingUntaggedSkipped, stagingCleaned: this.stagingCleaned, stagingCreatedEntities: this.stagingCreatedEntities,
       })
     }
 
@@ -927,6 +925,7 @@ export class Execution {
     for (const task of this.threatModeling.values()) task.controller.abort()
     for (const task of this.plannerTasks.values()) task.controller.abort()
     try { await this.backend.closeWarmPool?.() } catch { /* teardown is best-effort */ }
+    await closeOwnedScopedBrowser(this.browser, this.ownsBrowser) // terminate pooled Chromium + EgressLoopbackProxy so the process can exit
     for (const [assignmentId, tracked] of this.workerSessionClones) {
       for (const entry of tracked) entry.clone.dispose()
       this.workerSessionClones.delete(assignmentId)

@@ -13,6 +13,7 @@
  * never the reverse).
  */
 import type { CodeAuditHypothesis } from './asset-triage.ts'
+import { resolveDeepRunMaxAssets } from './deep-run-breadth.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
 import type { NamedSecret } from '../redact.ts'
 import { computeV9DeadlineMs } from './live-adapters.ts'
@@ -165,6 +166,20 @@ function resolveV9RunBudget(
     ...(deadlineMs !== undefined ? { deadlineMs, runStartedAtMs } : {}),
     ...(budgetUsd !== undefined ? { budgetUsd, spentUsd } : {}),
   }
+}
+
+/** `{ maxAssets }` only for an explicitly deep single/few-origin audit (`resolveDeepRunMaxAssets`); `{}` keeps the default 8. */
+function deepRunMaxAssets(
+  seam: V9Option7ExecutionSeam, routes: Option7EngineDeps['routes'], budget: Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd'>,
+): { maxAssets?: number } {
+  const origins = new Set(seam.allowedOrigins && seam.allowedOrigins.length > 0 ? seam.allowedOrigins : routes.map(r => r.origin)).size
+  const deadlineMinutes = budget.deadlineMs !== undefined && budget.runStartedAtMs !== undefined
+    ? (budget.deadlineMs - budget.runStartedAtMs) / 60_000 : undefined
+  const maxAssets = resolveDeepRunMaxAssets({
+    endpoints: routes.length, origins, ...(budget.budgetUsd !== undefined ? { budgetUsd: budget.budgetUsd } : {}),
+    ...(deadlineMinutes !== undefined ? { deadlineMinutes } : {}),
+  })
+  return maxAssets !== undefined ? { maxAssets } : {}
 }
 
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
@@ -535,11 +550,13 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
   const codeAuditHypotheses = seam.codeAuditHypotheses ?? [...plannedHypotheses, ...storedHypotheses]
   const transcript = openV9Transcript(seam, runRef.id)
   const onTurn = composeOnTurn(transcript, seam.onTurn)
+  const runBudget = resolveV9RunBudget(seam, runRef.id, startedAt)
   try {
     const result = await runOption7V9Engine({
       runId: runRef.id,
       routes,
-      ...resolveV9RunBudget(seam, runRef.id, startedAt),
+      ...runBudget,
+      ...deepRunMaxAssets(seam, routes, runBudget),
       ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
       ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
       ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),

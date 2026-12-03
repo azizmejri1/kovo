@@ -522,6 +522,57 @@ test('findings_js exports confirmed findings without query strings, cookies, or 
   assert.doesNotMatch(res.stdout, /SECRETQUERY|SECRETCOOKIE|SECRETBODY/)
 })
 
+test('findings_js prefers v9 option7 events for hypotheses, static routes, tool mix, wave-2 turns, and wb mode', () => {
+  const home = tempDir()
+  const dataDir = join(home, 'data')
+  mkdirSync(dataDir)
+  const db = new DatabaseSync(join(dataDir, 'kovo.sqlite'))
+  db.exec(`
+    CREATE TABLE endpoints (run_id TEXT, source TEXT, code_location TEXT);
+    CREATE TABLE chain_steps (run_id TEXT, category TEXT, skills TEXT, title TEXT, hypothesis TEXT);
+    CREATE TABLE facts (run_id TEXT, kind TEXT);
+    CREATE TABLE findings (id TEXT, run_id TEXT, finding TEXT, replay_spec_id TEXT);
+    CREATE TABLE replay_specs (id TEXT, spec TEXT, proof_kind TEXT);
+    CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, kind TEXT, message TEXT, detail TEXT);
+  `)
+  db.prepare('INSERT INTO endpoints VALUES (?, ?, ?)').run('run1', 'route_map', null)
+  const ev = db.prepare('INSERT INTO events (run_id, kind, message, detail) VALUES (?, ?, ?, ?)')
+  // Older plan event is superseded by the latest one; another run's events never leak in.
+  ev.run('run1', 'v9.option7.wb_plan', 'old', JSON.stringify({ hypothesesCount: 3 }))
+  ev.run('run1', 'v9.option7.wb_plan', 'SECRETMESSAGE', JSON.stringify({ hypothesesCount: 14, filesPacked: 90 }))
+  ev.run('run1', 'v9.option7.wb_static_matrix', 'm', JSON.stringify({ staticRoutes: 212, mode: 'sharded_app' }))
+  ev.run('run1', 'v9.option7.completed', 'c', JSON.stringify({
+    codeAuditHypotheses: 9, wave2Turns: 41,
+    toolCounts: { repo_bash: 12, read_source: 30, grep_source: 7, http_send: 150, verify_chain: 4, race_burst: 1, fork_branch: 2 },
+  }))
+  ev.run('run2', 'v9.option7.completed', 'c', JSON.stringify({ codeAuditHypotheses: 999, wave2Turns: 999 }))
+  db.close()
+  const js = sourceAndRun('findings_js', home)
+  assert.equal(js.status, 0, js.stderr)
+  const run = (runId: string) => {
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', js.stdout], {
+      encoding: 'utf8', env: { PATH: process.env.PATH ?? '', OSS_DATA_DIR: dataDir, OSS_RUN_ID: runId },
+    })
+    assert.equal(res.status, 0, res.stderr)
+    assert.doesNotMatch(res.stdout, /SECRETMESSAGE/)
+    return JSON.parse(res.stdout.trim().split('\n').pop() ?? '{}')
+  }
+  const out = run('run1')
+  assert.equal(out.wb_hypotheses_count, 14, 'wb_plan hypothesesCount wins over the legacy chain_steps/facts zero')
+  assert.equal(out.wb_hypotheses_source, 'v9_wb_plan')
+  assert.equal(out.static_routes_count, 212, 'static matrix routes beat the endpoints-table count')
+  assert.deepEqual(out.v9_tool_counts, { repo_bash: 12, read_source: 30, grep_source: 7, http_send: 150, verify_chain: 4, race_burst: 1 })
+  assert.equal(out.wave2_turns, 41)
+  assert.equal(out.wb_mode, 'sharded_app')
+  assert.equal(out.counter_errors, undefined)
+
+  const fallback = run('run2')
+  assert.equal(fallback.wb_hypotheses_count, 999, 'falls back to completed.codeAuditHypotheses without a wb_plan event')
+  assert.equal(fallback.wb_hypotheses_source, 'v9_completed')
+  assert.equal(fallback.wb_mode, null)
+  assert.deepEqual(fallback.v9_tool_counts, { repo_bash: 0, read_source: 0, grep_source: 0, http_send: 0, verify_chain: 0, race_burst: 0 })
+})
+
 test('new dogfood files carry no secrets, private hostnames, or host-specific paths', () => {
   for (const path of [SCRIPT_PATH, ...PLUGIN_PATHS]) {
     const text = readFileSync(path, 'utf8')

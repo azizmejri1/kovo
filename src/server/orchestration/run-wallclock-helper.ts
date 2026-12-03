@@ -16,6 +16,15 @@ function errorSummary(err: unknown, max = 200): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, max)
 }
 
+/** Host-level wall-clock options merged into `ExecutionOptions`. */
+export interface ExecutionWallClockOptions {
+  /**
+   * Operator-requested run duration floor (CLI `--timeout-sec`): `max(scaled, requested)` clamped to a finite 3h
+   * ceiling. Unlike `maxDurationMs` it never shortens a run below the workload-scaled budget.
+   */
+  requestedMaxDurationMs?: number
+}
+
 export interface RunWallClockHost {
   storage: Pick<Store, 'client' | 'run'>
   approvedHostCount(run: Run): number
@@ -35,14 +44,17 @@ export class RunWallClockBudgets {
   /** Host-level default (explicit option > `KOVO_MAX_DURATION_MS` > base). */
   readonly defaultMs: number
   private readonly explicitMs?: number
+  private readonly requestedMs?: number
   private readonly memo = new Map<string, number>()
   private readonly host: RunWallClockHost
 
-  constructor(host: RunWallClockHost, optionMaxDurationMs?: unknown) {
+  constructor(host: RunWallClockHost, optionMaxDurationMs?: unknown, optionRequestedMaxDurationMs?: unknown) {
     this.host = host
     const explicit = Number(optionMaxDurationMs)
     this.explicitMs = Number.isFinite(explicit) && explicit > 0 ? explicit : undefined
-    this.defaultMs = resolveRunWallClockBudget({ explicitMs: this.explicitMs }).ms
+    const requested = Number(optionRequestedMaxDurationMs)
+    this.requestedMs = Number.isFinite(requested) && requested > 0 ? requested : undefined
+    this.defaultMs = resolveRunWallClockBudget({ explicitMs: this.explicitMs, requestedMaxDurationMs: this.requestedMs }).ms
   }
 
   resolve(run?: { id: string; maxDurationMs?: number } | null): number {
@@ -55,7 +67,7 @@ export class RunWallClockBudgets {
     try { full = 'candidates' in run && 'projectId' in run ? run as Run : this.host.storage.run(run.id) } catch { return this.defaultMs }
     const approvedHosts = this.host.approvedHostCount(full)
     const mountedRepos = this.host.mountedRepoCount(full.projectId)
-    const resolved = resolveRunWallClockBudget({ budgetUsd: full.budgetUsd, approvedHosts, mountedRepos, explicitMs: this.explicitMs })
+    const resolved = resolveRunWallClockBudget({ budgetUsd: full.budgetUsd, approvedHosts, mountedRepos, explicitMs: this.explicitMs, requestedMaxDurationMs: this.requestedMs })
     if (approvedHosts === 0) return resolved.ms
     this.memo.set(run.id, resolved.ms)
     this.host.event(
