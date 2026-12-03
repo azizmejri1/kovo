@@ -6,7 +6,8 @@
  *   - Keeps `MAX_SOURCE_CALLS_PER_ASSET === 12` and `WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET === 8` intact.
  *   - Counts *consecutive* source-tool calls without an intervening live wire request (`http_send`, `race_burst`,
  *     `browser_verify`, etc.), resetting the consecutive streak whenever real wire progress occurs while retaining
- *     a finite per-asset total safety ceiling (`MAX_TOTAL_SOURCE_CALLS_PER_ASSET = 64`).
+ *     a finite per-asset total safety ceiling (`MAX_TOTAL_SOURCE_CALLS_PER_ASSET = 24`, i.e. two full consecutive
+ *     windows) so one unmapped asset cannot burn dozens of source turns and starve Wave 2.
  */
 
 /** Combined `read_source` + `grep_source` calls per asset (enough to trace route -> middleware -> guard -> sink). */
@@ -15,8 +16,13 @@ export const MAX_SOURCE_CALLS_PER_ASSET = 12
 /** Tighter combined cap when white-box hypotheses / pre-inlined code slices already ride on Turn 1. */
 export const WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET = 8
 
-/** Finite total source-tool safety ceiling per asset even with continuous wire progress (prevents runaway loops). */
-export const MAX_TOTAL_SOURCE_CALLS_PER_ASSET = 64
+/**
+ * Finite total source-tool safety ceiling per asset even with continuous wire progress (prevents runaway loops).
+ * 24 = 2x `MAX_SOURCE_CALLS_PER_ASSET`: the Phase 1 KVM run showed unmapped `data_access_obligation` assets burning
+ * 64 source turns each on ORM-symbol mapping; obligations now arrive route-bound when the static matrix knows the
+ * handler, so a larger ceiling only starves Wave 2.
+ */
+export const MAX_TOTAL_SOURCE_CALLS_PER_ASSET = 24
 
 export interface SourceCallBudgetState {
   consecutiveCalls: number
