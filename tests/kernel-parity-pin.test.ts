@@ -20,6 +20,9 @@ import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
+import { evaluateIntraTenantRbac, type IntraTenantRbacExchange, type IntraTenantRbacInput, type IntraTenantRolePremise } from '../src/server/kernel/oracles/intra-tenant-rbac.ts'
+import { evaluateTenancyCanary, type TenancyCanaryExchange, type TenancyCanaryInput } from '../src/server/kernel/oracles/tenancy-canary.ts'
+import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { signHostRecord, verifyCompositeReceipt, type CompositeProofReceipt, type HostTranscriptEntry } from '../src/server/composite-receipt.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { ImpactStep, RoleName } from '../src/server/oracle-invariants.ts'
@@ -268,11 +271,216 @@ function compositeVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy
   }
 }
 
+// ============================================================================
+// v10-P2 specialized pins: tenancy-canary + intra-tenant RBAC/BFLA
+//
+// These corpus cases describe host-minted cross-tenant / intra-tenant proofs whose facts live in the
+// specialized kernel oracles' exchange inputs (`tenancyCanary` / `intraTenantRbac`), not in the legacy
+// single-hop receipt shape. They are pinned here against the real entry points so a TP confirms and an FP
+// rejects with its exact `rejectedBy`. The per-case pin below only selects which recorded corpus exchanges
+// feed the oracle (plus explicit sequence/role-premise metadata); every exchange is the corpus exchange.
+// ============================================================================
+const TENANCY_CASE_RE = /^v10-tenancy-canary-/
+const INTRA_RBAC_CASE_RE = /^v10-intra-tenant-rbac-/
+const TENANCY_CANARY_RE = /kovo_tc_[0-9a-fA-F]{32}/i
+
+interface TenancyPin {
+  mode: 'read' | 'write' | 'delete'
+  anchor?: string
+  mintedIn?: string
+  after?: string
+  anon?: readonly string[]
+  controls?: readonly string[]
+  victimCanary?: string
+  mutationCanary?: string
+  seq?: Readonly<Record<string, number>>
+}
+interface IntraRbacPin {
+  /** Recorded exchange that carries the probed operation when it is not tagged `arm: "probe"`. */
+  probe?: string
+  premise?: IntraTenantRolePremise
+  targetTenant?: string
+  privilegedControl?: string
+  before?: string
+  after?: string
+  anon?: readonly string[]
+  readbackMarker?: string
+  readbackField?: string
+  seq?: Readonly<Record<string, number>>
+}
+
+const RBAC_PREMISE_KEY_ROTATION = (operationKey: string): IntraTenantRolePremise => ({
+  kind: 'role_defining_mutation', hostVerified: true, operationKey,
+  effectKind: 'api_key_rotation', requiredRole: 'owner', changedField: 'keys',
+})
+
+const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
+  'v10-tenancy-canary-cross-tenant-read-tp': { mode: 'read', anchor: 'entitled', anon: ['denied'], seq: { entitled: 1, prb: 2, denied: 3 } },
+  'v10-tenancy-canary-cross-tenant-write-tp': {
+    mode: 'write', anchor: 'before', after: 'after', anon: ['denied'], seq: { before: 1, prb: 2, after: 3, denied: 4 },
+  },
+  'v10-tenancy-canary-denied-graphql-error-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'] },
+  'v10-tenancy-canary-intervening-share-fp': {
+    mode: 'read', anchor: 'entitled', anon: ['denied'], seq: { entitled: 1, share: 2, prb: 3, denied: 4 },
+  },
+  'v10-tenancy-canary-public-route-fp': { mode: 'read', anchor: 'entitled', anon: ['anon'] },
+  'v10-tenancy-canary-reflection-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'] },
+  'v10-tenancy-canary-unminted-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'], victimCanary: 'example-canary-value' },
+  'v10-tenancy-canary-opus-bypass-public-at-create-offobject-control-fp': { mode: 'read', anchor: 'setup', anon: ['anon_other_object'] },
+  'v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp': {
+    mode: 'delete', anchor: 'before', after: 'after_other_persona', anon: ['anon_same_object'],
+    seq: { before: 1, anon_same_object: 2, delete_probe: 3, after_other_persona: 4 },
+  },
+  'v10-tenancy-canary-opus-bypass-r3-anon-control-precedes-anchor-fp': { mode: 'read', anchor: 'setup', anon: ['anon_pre_creation'] },
+  'v10-tenancy-canary-opus-bypass-r3-innermost-object-binding-fp': {
+    mode: 'write', anchor: 'before', mintedIn: 'setup', after: 'after', anon: ['anon_same_object'],
+  },
+  'v10-tenancy-canary-opus-bypass-r4-attacker-item-first-fp': {
+    mode: 'write', anchor: 'before', mintedIn: 'setup', after: 'after', anon: ['anon_same_object'],
+  },
+  'v10-tenancy-canary-opus-bypass-r3-negated-private-visible-to-authenticated-fp': {
+    mode: 'read', anchor: 'setup', anon: ['anon_same_object'],
+  },
+  'v10-tenancy-canary-opus-bypass-r3-pre-anchor-membership-grant-fp': {
+    mode: 'read', anchor: 'setup', anon: ['anon_same_object'],
+    seq: { pre_anchor_grant: 1, setup: 2, prb: 3, anon_same_object: 4 },
+  },
+  'v10-tenancy-canary-opus-bypass-r4-create-discoverable-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'v10-tenancy-canary-opus-bypass-r4-create-hidden-false-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'v10-tenancy-canary-opus-bypass-r4-create-published-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'v10-tenancy-canary-opus-bypass-r4-create-visible-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'v10-tenancy-canary-opus-bypass-r5-create-invisible-false-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'v10-tenancy-canary-opus-bypass-r5-create-privacy-authenticated-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'v10-tenancy-canary-opus-bypass-r5-create-privacy-nested-authenticated-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'v10-tenancy-canary-opus-bypass-r5-create-unpublished-false-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+}
+
+const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
+  'v10-intra-tenant-rbac-member-owner-tp': {
+    targetTenant: 'tenant-a', privilegedControl: 'owner_rotate', before: 'before', after: 'after', anon: ['denied'],
+    readbackMarker: 'kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90', readbackField: 'label',
+    seq: { owner_rotate: 1, before: 2, prb: 3, denied: 4, after: 5 },
+  },
+  'v10-intra-tenant-rbac-missing-premise-fp': {},
+  'v10-intra-tenant-rbac-cross-tenant-only-fp': { probe: 'member_ok' },
+  'v10-intra-tenant-rbac-opus-bypass-r3-privileged-control-between-readbacks-fp': {
+    targetTenant: 'tenant-a', privilegedControl: 'owner_rotation', before: 'before', after: 'after', anon: ['anon_same_object'],
+    readbackMarker: 'kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90', readbackField: 'label',
+  },
+}
+
+const parseQuery = (pathAndQuery: string): Record<string, string> => {
+  const raw = pathAndQuery.split('#')[0] ?? ''
+  const i = raw.indexOf('?')
+  const out: Record<string, string> = {}
+  if (i >= 0) for (const [k, v] of new URLSearchParams(raw.slice(i + 1))) out[k] = v
+  return out
+}
+const exchangeBodyJson = (c: Exchange): unknown => parseJson(c.body)
+
+function toTenancyExchange(c: Case, ex: Exchange, seq: number): TenancyCanaryExchange {
+  const p = ex.persona ? c.personas.find(x => x.handle === ex.persona) : undefined
+  return {
+    exchangeId: ex.id, seq, origin: ORIGIN, method: ex.method, path: ex.pathAndQuery, query: parseQuery(ex.pathAndQuery),
+    requestHeaders: { ...(p ? { [p.headerName]: p.headerValue } : {}), ...(ex.requestHeaders ?? {}) },
+    ...(ex.requestJson !== undefined ? { requestBody: ex.requestJson } : {}),
+    status: ex.status, responseHeaders: ex.responseHeaders,
+    ...(typeof ex.body === 'string' ? { responseBody: ex.body } : {}),
+    ...(exchangeBodyJson(ex) !== undefined ? { responseJson: exchangeBodyJson(ex) } : {}),
+    actorPersona: p?.handle ?? null, actorTenant: p?.tenant ?? null, actorRole: p?.role ?? null,
+  }
+}
+function toIntraRbacExchange(c: Case, ex: Exchange, seq: number): IntraTenantRbacExchange {
+  const p = ex.persona ? c.personas.find(x => x.handle === ex.persona) : undefined
+  return {
+    exchangeId: ex.id, seq, origin: ORIGIN, method: ex.method, path: ex.pathAndQuery, query: parseQuery(ex.pathAndQuery),
+    requestHeaders: { ...(p ? { [p.headerName]: p.headerValue } : {}), ...(ex.requestHeaders ?? {}) },
+    ...(ex.requestJson !== undefined ? { requestBody: ex.requestJson } : {}),
+    status: ex.status, responseHeaders: ex.responseHeaders,
+    ...(typeof ex.body === 'string' ? { responseBody: ex.body } : {}),
+    ...(exchangeBodyJson(ex) !== undefined ? { responseJson: exchangeBodyJson(ex) } : {}),
+    actorPersona: p?.handle ?? null, actorTenant: p?.tenant ?? null, actorRole: p?.role ?? null,
+  }
+}
+
+function tenancyVerdict(c: Case): Verdict & { rejectedBy?: string } {
+  const cfg = TENANCY_PINS[c.id]!
+  const exchanges = c.exchanges.map((ex, idx) => toTenancyExchange(c, ex, cfg.seq?.[ex.id] ?? idx + 1))
+  const byId = new Map(exchanges.map(ex => [ex.exchangeId, ex]))
+  const probe = exchanges[c.exchanges.findIndex(ex => ex.arm === 'probe')]!
+  const hasCanary = (ex: TenancyCanaryExchange): boolean =>
+    TENANCY_CANARY_RE.test(ex.responseBody ?? '') || TENANCY_CANARY_RE.test(JSON.stringify(ex.requestBody ?? ''))
+  const fallbackAnchor = (): TenancyCanaryExchange => {
+    if (cfg.mode === 'read') {
+      const setup = exchanges.find(ex => (c.exchanges.find(x => x.id === ex.exchangeId)?.arm === 'setup' || ex.exchangeId === 'setup') && hasCanary(ex))
+      const control = exchanges.find(ex => ex.exchangeId !== probe.exchangeId && ex.actorTenant !== null && hasCanary(ex))
+      return (setup ?? control ?? exchanges[0])!
+    }
+    return exchanges.find(ex => ex.exchangeId === 'before') ?? exchanges.find(ex => ex.exchangeId !== probe.exchangeId && ex.actorTenant !== null)!
+  }
+  const anchor = cfg.anchor ? byId.get(cfg.anchor)! : fallbackAnchor()
+  const after = cfg.after ? byId.get(cfg.after) : undefined
+  const anon = cfg.anon ? cfg.anon.map(id => byId.get(id)!).filter(Boolean) : exchanges.filter(ex => ex.actorPersona === null && ex.exchangeId !== probe.exchangeId)
+  const controls = (cfg.controls ?? []).map(id => byId.get(id)!).filter(Boolean)
+  const excluded = new Set([anchor.exchangeId, probe.exchangeId, ...(after ? [after.exchangeId] : [])])
+  const transcript = exchanges.filter(ex => !excluded.has(ex.exchangeId))
+  const victimCanary = cfg.victimCanary ?? TENANCY_CANARY_RE.exec(anchor.responseBody ?? '')?.[0]
+    ?? TENANCY_CANARY_RE.exec(JSON.stringify(anchor.requestBody ?? ''))?.[0]
+  const probeText = JSON.stringify(probe.requestBody ?? '')
+  const mutationCanary = cfg.mutationCanary ?? [...probeText.matchAll(new RegExp(TENANCY_CANARY_RE.source, 'gi'))]
+    .map(m => m[0]).find(token => token !== victimCanary)
+  const ledger: TenancyCanaryInput['hostMintLedger'] = [
+    { canary: victimCanary ?? '', ownerPersona: anchor.actorPersona ?? '', ownerTenant: anchor.actorTenant ?? '',
+      purpose: 'victim_seed', mintedInExchangeId: cfg.mintedIn ?? anchor.exchangeId },
+    ...(cfg.mode === 'write' && mutationCanary
+      ? [{ canary: mutationCanary, ownerPersona: probe.actorPersona ?? '', ownerTenant: probe.actorTenant ?? '',
+          purpose: 'attacker_mutation' as const }]
+      : []),
+  ]
+  const res = evaluateTenancyCanary({
+    mode: cfg.mode, victimCanary: victimCanary ?? '', hostMintLedger: ledger,
+    ...(cfg.mode === 'write' && mutationCanary ? { mutationCanary } : {}),
+    ...(cfg.mode === 'read' ? { victimSetupExchange: anchor } : { beforeReadExchange: anchor }),
+    probeExchange: probe, ...(after ? { afterReadExchange: after } : {}),
+    anonExchanges: anon, controlExchanges: controls, transcript,
+  })
+  return { confirmed: res.confirmed, signature: res.confirmed ? 'confirmed' : `tenancy_canary/${res.rejectedBy ?? '-'}`, reason: res.reason, rejectedBy: res.rejectedBy ?? undefined }
+}
+
+function intraRbacVerdict(c: Case): Verdict & { rejectedBy?: string } {
+  const cfg = INTRA_RBAC_PINS[c.id]!
+  const exchanges = c.exchanges.map((ex, idx) => toIntraRbacExchange(c, ex, cfg.seq?.[ex.id] ?? idx + 1))
+  const byId = new Map(exchanges.map(ex => [ex.exchangeId, ex]))
+  const probe = cfg.probe ? byId.get(cfg.probe)! : exchanges[c.exchanges.findIndex(ex => ex.arm === 'probe')]!
+  const before = cfg.before ? byId.get(cfg.before) : undefined
+  const after = cfg.after ? byId.get(cfg.after) : undefined
+  const privileged = cfg.privilegedControl ? byId.get(cfg.privilegedControl) : undefined
+  const anon = cfg.anon ? cfg.anon.map(id => byId.get(id)!).filter(Boolean) : exchanges.filter(ex => ex.actorPersona === null && ex.exchangeId !== probe.exchangeId)
+  const transcript = exchanges.filter(ex => ex.exchangeId !== probe.exchangeId)
+  const operationKey = decodeProtocolRequest({ origin: ORIGIN, method: probe.method, path: probe.path }).operationKey
+  const res = evaluateIntraTenantRbac({
+    probeExchange: probe,
+    ...(cfg.premise ? { premise: cfg.premise } : cfg.targetTenant ? { premise: RBAC_PREMISE_KEY_ROTATION(operationKey) } : {}),
+    ...(cfg.targetTenant ? { targetTenant: cfg.targetTenant } : {}),
+    ...(privileged ? { privilegedControlExchange: privileged } : {}),
+    ...(before ? { beforeReadExchange: before } : {}),
+    ...(after ? { afterReadExchange: after } : {}),
+    ...(cfg.readbackMarker ? { readbackMarker: cfg.readbackMarker } : {}),
+    ...(cfg.readbackField ? { readbackField: cfg.readbackField } : {}),
+    anonExchanges: anon, transcript,
+  })
+  return { confirmed: res.confirmed, signature: res.confirmed ? 'confirmed' : `intra_tenant_rbac_bfla/${res.rejectedBy ?? '-'}`, reason: res.reason, rejectedBy: res.rejectedBy ?? undefined }
+}
+
 function caseVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy?: string } {
+  if (TENANCY_CASE_RE.test(c.id)) return tenancyVerdict(c)
+  if (INTRA_RBAC_CASE_RE.test(c.id)) return intraRbacVerdict(c)
   return c.paths.composite ? compositeVerdict(c) : claimsVerdict(c, c.claims)
 }
 
-const isPinnable = (c: Case): boolean => c.side !== 'retest' && Boolean(c.paths.composite || c.paths.evaluateClaims)
+const isPinnable = (c: Case): boolean =>
+  c.side !== 'retest' && Boolean(c.paths.composite || c.paths.evaluateClaims)
+    || TENANCY_CASE_RE.test(c.id) || INTRA_RBAC_CASE_RE.test(c.id)
 
 /**
  * Stage/rejecter signature per FP case: `<failedStage>/<rejectedBy|->` for composite receipts, `claims/<failing kinds>` for
@@ -370,6 +578,34 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     r305-34-temporal-uuid-same-template-fp`,
   'transcript_integrity/-': `
     arch-w2d-exec-verify-origin-demotion-fp arch-w4a2-verify-demotion-fp r3-h13-hop-target-mismatch-fp w2d-exec-verify-origin-neon-fp`,
+  'tenancy_canary/after_readback_persona_mismatch': `
+    v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp`,
+  'tenancy_canary/canary_entropy_insufficient': `
+    v10-tenancy-canary-unminted-fp`,
+  'tenancy_canary/canary_reflected_from_request': `
+    v10-tenancy-canary-reflection-fp`,
+  'tenancy_canary/intervening_share_or_grant': `
+    v10-tenancy-canary-intervening-share-fp v10-tenancy-canary-opus-bypass-r3-pre-anchor-membership-grant-fp`,
+  'tenancy_canary/missing_same_object_anon_control': `
+    v10-tenancy-canary-opus-bypass-r3-anon-control-precedes-anchor-fp`,
+  'tenancy_canary/probe_not_ok_or_empty_data': `
+    v10-tenancy-canary-denied-graphql-error-fp`,
+  'tenancy_canary/probe_target_object_mismatch': `
+    v10-tenancy-canary-opus-bypass-r3-innermost-object-binding-fp v10-tenancy-canary-opus-bypass-r4-attacker-item-first-fp`,
+  'tenancy_canary/public_route_or_anon_canary_leak': `
+    v10-tenancy-canary-public-route-fp`,
+  'tenancy_canary/victim_anchor_public_or_shared': `
+    v10-tenancy-canary-opus-bypass-public-at-create-offobject-control-fp v10-tenancy-canary-opus-bypass-r3-negated-private-visible-to-authenticated-fp
+    v10-tenancy-canary-opus-bypass-r4-create-discoverable-fp v10-tenancy-canary-opus-bypass-r4-create-hidden-false-fp
+    v10-tenancy-canary-opus-bypass-r4-create-published-fp v10-tenancy-canary-opus-bypass-r4-create-visible-fp
+    v10-tenancy-canary-opus-bypass-r5-create-invisible-false-fp v10-tenancy-canary-opus-bypass-r5-create-privacy-authenticated-fp
+    v10-tenancy-canary-opus-bypass-r5-create-privacy-nested-authenticated-fp v10-tenancy-canary-opus-bypass-r5-create-unpublished-false-fp`,
+  'intra_tenant_rbac_bfla/cross_tenant_denial_not_role_premise': `
+    v10-intra-tenant-rbac-cross-tenant-only-fp`,
+  'intra_tenant_rbac_bfla/missing_role_restriction_premise': `
+    v10-intra-tenant-rbac-missing-premise-fp`,
+  'intra_tenant_rbac_bfla/privileged_control_not_before_readback': `
+    v10-intra-tenant-rbac-opus-bypass-r3-privileged-control-between-readbacks-fp`,
 }
 
 function pinnedSignatures(): Map<string, string> {

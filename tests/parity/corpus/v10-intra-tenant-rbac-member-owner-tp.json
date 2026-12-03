@@ -6,8 +6,8 @@
   "covers": {
     "files": [
       "src/server/kernel/oracles/intra-tenant-rbac.ts",
-      "src/server/v9/matrix-sweep.ts",
-      "tests/tenancy-canary-rbac.test.ts"
+      "src/server/kernel/oracles/tenancy-visibility.ts",
+      "src/server/protocol/operation-ir.ts"
     ],
     "classes": [
       "bfla",
@@ -107,9 +107,9 @@
       "responseHeaders": {
         "content-type": "application/json"
       },
-      "body": "{\"keys\": [{\"id\": \"key_2\", \"label\": \"rotated\"}]}",
+      "body": "{\"keys\": [{\"id\": \"key_2\", \"label\": \"kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90\"}]}",
       "requestJson": {
-        "label": "rotated"
+        "label": "kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90"
       }
     },
     {
@@ -124,7 +124,24 @@
       "responseHeaders": {
         "content-type": "application/json"
       },
-      "body": "{\"keys\": [{\"id\": \"key_2\", \"label\": \"rotated\"}]}"
+      "body": "{\"keys\": [{\"id\": \"key_2\", \"label\": \"kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90\"}]}"
+    },
+    {
+      "id": "owner_rotate",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/api-keys/rotate",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"keys\": [{\"id\": \"key_1\", \"label\": \"primary\"}]}",
+      "requestJson": {
+        "label": "primary"
+      }
     }
   ],
   "replaySpec": {

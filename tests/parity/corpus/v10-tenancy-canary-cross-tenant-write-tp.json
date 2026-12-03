@@ -6,8 +6,8 @@
   "covers": {
     "files": [
       "src/server/kernel/oracles/tenancy-canary.ts",
-      "src/server/v9/matrix-sweep.ts",
-      "tests/tenancy-canary-rbac.test.ts"
+      "src/server/kernel/oracles/tenancy-visibility.ts",
+      "src/server/protocol/operation-ir.ts"
     ],
     "classes": [
       "bola",
@@ -70,7 +70,7 @@
       "responseHeaders": {
         "content-type": "application/json"
       },
-      "body": "{\"id\": \"item_a2\", \"tenant_id\": \"tenant-a\", \"name\": \"original\"}"
+      "body": "{\"id\": \"item_a2\", \"tenant_id\": \"tenant-a\", \"name\": \"original\", \"secret\": \"kovo_tc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
     },
     {
       "id": "denied",

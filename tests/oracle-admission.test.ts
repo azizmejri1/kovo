@@ -446,11 +446,17 @@ test('R3-13 corpus & lateral same-CWE permutation: every single-hop rule has cor
   }
 
   // Lateral same-CWE permutation over every single-hop FP corpus case with recorded exchanges.
+  // v10 tenancy-canary / intra-tenant-RBAC cases are specialized kernel oracles, not single-hop receipt
+  // shapes: their intervening-share / public-at-create / role-premise facts do not live in the generic
+  // single-hop exchange payload, so relabeling them into a sibling single-hop rule would be a category
+  // error. They are pinned against their real entry points in tests/kernel-parity-pin.test.ts instead.
   const fpCases = corpus.filter(
     c =>
       c.side === 'fp' &&
       c.expected.confirmed === false &&
       c.exchanges.length > 0 &&
+      !c.id.startsWith('v10-tenancy-canary-') &&
+      !c.id.startsWith('v10-intra-tenant-rbac-') &&
       (!c.paths.composite || Boolean(c.paths.proofReceipt || c.paths.replay || c.paths.floorReceipt)),
   )
   assert.ok(fpCases.length >= 15, `expected >= 15 single-hop FP corpus cases for lateral sweep, got ${fpCases.length}`)
