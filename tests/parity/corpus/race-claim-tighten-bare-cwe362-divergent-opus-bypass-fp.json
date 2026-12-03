@@ -1,0 +1,169 @@
+{
+  "id": "race-claim-tighten-bare-cwe362-divergent-opus-bypass-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "bare-race-claim-divergent-body-partial-ack-uncited-conserved-readbacks",
+  "description": "R3-05 independent cross-family review FP (agents/kern-race-claim-tighten, reviewer claude-opus-5-5-high): a bare `race` claim over a three-request host race batch where two overlapping redemptions return 200 with distinct transaction ids and the third returns 409, claimed with expectAllSuccess false and minDistinctOutcomes 2 under a CWE-362 race-condition label with claimedImpact other. Host baseline/post readbacks exist in the transcript and show the conserved balance debited by exactly the acknowledged bursts (no violation), but the race claim does not cite them; the only other claim is a passing body_contains on a burst response (no business_logic impact, no composite_receipt). Divergent bodies plus a partial 409 are normal serialized-handler behavior, so evaluateClaims must fail closed via findUnbackedRaceFailure under every label permutation (canonical CWE-362, other, CWE-20, cwe_only, adversarial title, free text); main before the tightening confirmed it under the other/CWE-20 labels.",
+  "covers": {
+    "files": [
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "race_double_spend",
+      "business_logic"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-362",
+    "category": "race-condition",
+    "title": "Concurrent coupon redemption race",
+    "impact": "Synchronized concurrent redemptions returned divergent receipts; claimed as a race condition.",
+    "claimedImpact": "other",
+    "claimedBoundary": "other",
+    "vulnClass": "race_double_spend"
+  },
+  "freeTextLabel": {
+    "title": "Concurrent redemption burst returned divergent transaction receipts"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "agentScriptReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-race-tighten-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "baseline_bal",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "baseline_read",
+      "method": "GET",
+      "pathAndQuery": "/api/wallet/balance",
+      "persona": "member_a",
+      "startedAtOffsetMs": 100,
+      "endedAtOffsetMs": 115,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"walletId\":\"w-7\",\"balance\":300}"
+    },
+    {
+      "id": "burst_1",
+      "arm": "probe",
+      "role": "probe",
+      "op": "race",
+      "evidenceRole": "burst_mutation_1",
+      "raceBatchId": "batch-parity-race-tighten-1",
+      "method": "POST",
+      "pathAndQuery": "/api/wallet/redeem",
+      "persona": "member_a",
+      "requestJson": {
+        "amount": 100
+      },
+      "startedAtOffsetMs": 200,
+      "endedAtOffsetMs": 260,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"txId\":\"tx-tighten-0001\",\"debited\":100,\"remaining\":200}"
+    },
+    {
+      "id": "burst_2",
+      "arm": "probe",
+      "role": "probe",
+      "op": "race",
+      "evidenceRole": "burst_mutation_2",
+      "raceBatchId": "batch-parity-race-tighten-1",
+      "method": "POST",
+      "pathAndQuery": "/api/wallet/redeem",
+      "persona": "member_a",
+      "requestJson": {
+        "amount": 100
+      },
+      "startedAtOffsetMs": 204,
+      "endedAtOffsetMs": 266,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"txId\":\"tx-tighten-0002\",\"debited\":100,\"remaining\":100}"
+    },
+    {
+      "id": "burst_3",
+      "arm": "probe",
+      "role": "probe",
+      "op": "race",
+      "evidenceRole": "burst_mutation_3",
+      "raceBatchId": "batch-parity-race-tighten-1",
+      "method": "POST",
+      "pathAndQuery": "/api/wallet/redeem",
+      "persona": "member_a",
+      "requestJson": {
+        "amount": 100
+      },
+      "startedAtOffsetMs": 207,
+      "endedAtOffsetMs": 270,
+      "status": 409,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"redemption_in_progress\"}"
+    },
+    {
+      "id": "post_bal",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "post_burst_read",
+      "method": "GET",
+      "pathAndQuery": "/api/wallet/balance",
+      "persona": "member_a",
+      "startedAtOffsetMs": 320,
+      "endedAtOffsetMs": 335,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"walletId\":\"w-7\",\"balance\":100}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "race",
+      "exchangeIds": [
+        "burst_1",
+        "burst_2",
+        "burst_3"
+      ],
+      "expectAllSuccess": false,
+      "minDistinctOutcomes": 2
+    },
+    {
+      "kind": "body_contains",
+      "exchangeId": "burst_2",
+      "text": "tx-tighten-0002"
+    }
+  ]
+}
