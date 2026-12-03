@@ -88,7 +88,7 @@ export const BUG_MUSEUM_FAULTS: readonly BugMuseumFault[] = [
   {
     id: 'trpc-procedure-key-collapse', bugClass: 'multiplexed-nk-isolation',
     file: 'src/server/protocol/codecs/trpc.ts',
-    find: "const pathTemplate = `/${[...segs.slice(0, idx + 1), sorted.join(',')].join('/')}`",
+    find: "const pathTemplate = `/${[...segs.slice(0, idx + 1), procs.join(',')].join('/')}`",
     replace: "const pathTemplate = `/${segs.slice(0, idx + 1).join('/')}`",
     expectedRows: RPC_ROWS,
   },

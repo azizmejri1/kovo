@@ -95,6 +95,10 @@ static_checks_declare() {
   static_check "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
   static_check "v9 no prose-regex & RegExp ratchet" node scripts/check-no-prose-regex.ts
   static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
+  # Bug-museum test-signal canary (~2s): injects each escaped-class fault into a scratch tree and
+  # requires the finding ledger to flag its expected row (kill rate must stay N/N; baseline green).
+  # Subprocess path (no exported main): it spawns ledger children and owns its own process.exit.
+  static_check "bug-museum test-signal canary (finding ledger kill rate)" node scripts/check-test-signal.ts
   # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
   # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
   # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
