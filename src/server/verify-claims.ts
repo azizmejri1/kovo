@@ -7,6 +7,7 @@
  */
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { isSelfMintedAuthBypassProbe } from './kernel/support/conversion-guards.ts'
+import { isHttp2xx, isHttpAuthDenied } from './kernel/fact-graph/predicates.ts'
 import { intersectStructuralDeltas, normalizeStructuralTokens, structuralDiffNormalized } from './kernel/support/structural-diff.ts'
 import {
   ACTIVE_MARKUP_RE, assessBoundary, assessImpactEvidence, assessMarkupImpact, assessMfaBypass,
@@ -1188,7 +1189,7 @@ function implicitReadDisclosure(store: TranscriptStore, claims: readonly VerifyC
     return { satisfied: false, reason: 'the probe exchange is a state-changing request; a write needs a persisted-impact claim, not a read disclosure' }
   }
   const ctrls = steps.filter(s => s.arm === 'control')
-  if (ctrls.length > 0 && ctrls.every(c => !c.actor.handle && c.actor.auth === 'unknown' && (c.status === 401 || c.status === 403)) &&
+  if (ctrls.length > 0 && ctrls.every(c => !c.actor.handle && c.actor.auth === 'unknown' && isHttpAuthDenied(c.status)) &&
       (Boolean(probe.actor.handle) || probe.actor.auth !== 'unknown') && !hasForeignTenantOrOwnerDisclosure(steps, probe, null) && !probeHasForeignScopeField(probe)) {
     return { satisfied: false, reason: 'an unauthenticated 401/403 control only proves login enforcement, not foreign-tenant or foreign-owner disclosure' }
   }
@@ -1747,7 +1748,7 @@ export function evaluateClaims(store: TranscriptStore, claims: readonly VerifyCl
     const ctrls = statusSteps.filter(s => s.arm === 'control'), prbs = statusSteps.filter(s => s.arm === 'probe')
     const hasAuthzShape = ctrls.length > 0 && prbs.length > 0 && (
       ctrls.some(c => prbs.some(p => (c.actor.handle ?? null) !== (p.actor.handle ?? null) || (c.actor.tenant ?? null) !== (p.actor.tenant ?? null))) ||
-      ctrls.some(c => c.status === 401 || c.status === 403))
+      ctrls.some(c => isHttpAuthDenied(c.status)))
     const hasBaselineFpNoise = ctrls.length > 0 && prbs.some(p => { const fp = matchStrippedInjectionFingerprint(p, null); return Boolean(fp && ctrls.some(c => c.route === p.route && matchStrippedInjectionFingerprint(c, fp.family) !== null)) })
     if (injectionFamily || hasSelfEchoClaim || hasBaselineFpNoise) effectiveClaimed = 'injection'
     else if (hasActiveMarkupClaim) effectiveClaimed = 'markup'
@@ -2078,20 +2079,14 @@ export function causalFingerprints(
         .map(id => store.get(id))
         .filter((rec): rec is VerifyTranscriptRecord => rec !== undefined)
       const probe = raceRecords[0]
-      const winningRecord = raceRecords.find(rec => {
-        const s = rec.response?.status != null ? Number(rec.response.status) : null
-        return s !== null && s >= 200 && s < 300
-      }) ?? probe
+      const winningRecord = raceRecords.find(rec => isHttp2xx(rec.response?.status != null ? Number(rec.response.status) : null)) ?? probe
       const obs = asRecord(check.observed)
       const succeededCount = typeof obs?.succeededCount === 'number'
         ? obs.succeededCount
         : Array.isArray(obs?.statuses)
-          ? obs.statuses.filter(s => typeof s === 'number' && s >= 200 && s < 300).length
+          ? obs.statuses.filter(s => isHttp2xx(typeof s === 'number' ? s : null)).length
           : raceRecords.length > 0
-            ? raceRecords.filter(rec => {
-                const s = rec.response?.status != null ? Number(rec.response.status) : null
-                return s !== null && s >= 200 && s < 300
-              }).length
+            ? raceRecords.filter(rec => isHttp2xx(rec.response?.status != null ? Number(rec.response.status) : null)).length
             : (typeof obs?.distinctOutcomes === 'number' ? obs.distinctOutcomes : 0)
       return {
         kind: claim.kind,
@@ -2130,15 +2125,13 @@ export function causalFingerprints(
         : []
       const termId = claim.terminalExchangeId ?? termHopExIds[termHopExIds.length - 1] ?? claim.exchangeIds[claim.exchangeIds.length - 1]
       const rawTerm = termId ? store.get(termId) : undefined
-      const is2xxRec = (rec: VerifyTranscriptRecord | undefined): boolean => {
-        const s = rec?.response?.status != null ? Number(rec.response.status) : null
-        return s !== null && s >= 200 && s < 300
-      }
+      const recOk2xx = (rec: VerifyTranscriptRecord | undefined): boolean =>
+        isHttp2xx(rec?.response?.status != null ? Number(rec.response.status) : null)
       // For multi-exchange terminal hops (e.g., concurrent race bursts), the last exchange can be a
       // non-deterministic non-2xx loser on one run and a 2xx winner on the other; prefer the winning 2xx record.
-      const term = (rawTerm && is2xxRec(rawTerm))
+      const term = (rawTerm && recOk2xx(rawTerm))
         ? rawTerm
-        : (termHopExIds.map(id => store.get(id)).find(is2xxRec) ?? rawTerm)
+        : (termHopExIds.map(id => store.get(id)).find(recOk2xx) ?? rawTerm)
       const terminalOracleFamily = typeof obs?.terminalOracleFamily === 'string'
         ? obs.terminalOracleFamily
         : (typeof terminalImpact?.oracleFamily === 'string' ? terminalImpact.oracleFamily : null)

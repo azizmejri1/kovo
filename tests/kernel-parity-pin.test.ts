@@ -551,6 +551,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     kpv2-precreation-404-fp kpv2-precreation-404-search-echo-fp kpv2-self-owned-lifecycle-fp kpv2-tabular-csv-own-tenant-readback-fp
     m1-body-cap-missing-field-fp m1-sse-body-cap-cross-origin-custody-neon-fp m2-capability-mint-readback-stub-fp m2-r5-kernel-claude-bypass-fp
     m2-r6-kernel-claude-bypass-fp m2-wrapped-grant-readback-bypass-neon-fp m3-wrapped-automation-grant-mint-fp m3-wrapped-grant-mint-neon-fp
+    mk-c3b-shadow-helper-consolidation-fp
     r2-gb-readonly-bfla-fp r2-gb-reflected-tenant-csv-fp r3-19-opaque-typed-same-tenant-fp r3-h4-junk-bearer-control-fp
     r305-34-refused-mutation-decoy-anchor-fp r4-h5-h6-rbac-fp role-mutation-anon-control-spoof-fp role-mutation-different-actor-readback-fp
     role-mutation-encoded-me-and-docs-fp role-mutation-minted-cap-me-only-fp role-mutation-protected-no-control-fp role-mutation-self-me-readback-fp

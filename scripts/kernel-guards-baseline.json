@@ -6,27 +6,27 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 57,
-    "totalBytes": 2325051,
+    "manifestFiles": 62,
+    "totalBytes": 2377307,
     "over35KB": 18,
-    "over160CharLines": 1846,
-    "is2xxCopies": 15,
-    "deniedStatusCopies": 28
+    "over160CharLines": 1845,
+    "is2xxCopies": 2,
+    "deniedStatusCopies": 7
   },
   "files": {
     "src/server/composite-receipt.ts": {
-      "bytes": 136995,
+      "bytes": 136944,
       "longLines": 278,
       "maxLineLength": 4408,
-      "is2xxCopies": 1,
-      "deniedStatusCopies": 2
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
     },
     "src/server/composite-terminal.ts": {
-      "bytes": 73587,
+      "bytes": 73354,
       "longLines": 56,
-      "maxLineLength": 3171,
-      "is2xxCopies": 2,
-      "deniedStatusCopies": 2
+      "maxLineLength": 3151,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
     },
     "src/server/core/http/next-flight.ts": {
       "bytes": 27527,
@@ -50,16 +50,51 @@
       "deniedStatusCopies": 0
     },
     "src/server/evidence-provenance.ts": {
-      "bytes": 15051,
+      "bytes": 15023,
       "longLines": 2,
       "maxLineLength": 196,
-      "is2xxCopies": 1,
+      "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/host-fact-log.ts": {
       "bytes": 82230,
       "longLines": 11,
       "maxLineLength": 256,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/fact-graph/builder.ts": {
+      "bytes": 17989,
+      "longLines": 0,
+      "maxLineLength": 155,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/fact-graph/index.ts": {
+      "bytes": 276,
+      "longLines": 0,
+      "maxLineLength": 88,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/fact-graph/predicates.ts": {
+      "bytes": 21887,
+      "longLines": 0,
+      "maxLineLength": 158,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/fact-graph/text-codecs.ts": {
+      "bytes": 5003,
+      "longLines": 0,
+      "maxLineLength": 115,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/fact-graph/types.ts": {
+      "bytes": 8042,
+      "longLines": 0,
+      "maxLineLength": 115,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -71,14 +106,14 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/floor/recipe-verdicts.ts": {
-      "bytes": 22416,
+      "bytes": 22466,
       "longLines": 5,
       "maxLineLength": 226,
       "is2xxCopies": 0,
-      "deniedStatusCopies": 1
+      "deniedStatusCopies": 0
     },
     "src/server/kernel/index.ts": {
-      "bytes": 10222,
+      "bytes": 10260,
       "longLines": 8,
       "maxLineLength": 211,
       "is2xxCopies": 0,
@@ -113,18 +148,18 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/invariants/state-witness.ts": {
-      "bytes": 26435,
+      "bytes": 26394,
       "longLines": 41,
       "maxLineLength": 946,
-      "is2xxCopies": 1,
+      "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/invariants/victim-setup-idor.ts": {
-      "bytes": 67880,
+      "bytes": 67853,
       "longLines": 98,
       "maxLineLength": 597,
-      "is2xxCopies": 1,
-      "deniedStatusCopies": 1
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/effect-typing.ts": {
       "bytes": 29120,
@@ -225,11 +260,11 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/support/signed-url-mint.ts": {
-      "bytes": 10663,
+      "bytes": 10652,
       "longLines": 3,
       "maxLineLength": 223,
-      "is2xxCopies": 2,
-      "deniedStatusCopies": 1
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
     },
     "src/server/kernel/support/signed-url-parse.ts": {
       "bytes": 12803,
@@ -246,11 +281,11 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/support/stale-privilege-guard.ts": {
-      "bytes": 21540,
+      "bytes": 21450,
       "longLines": 26,
       "maxLineLength": 522,
-      "is2xxCopies": 1,
-      "deniedStatusCopies": 1
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
     },
     "src/server/kernel/support/structural-diff.ts": {
       "bytes": 10115,
@@ -274,11 +309,11 @@
       "deniedStatusCopies": 0
     },
     "src/server/oracle-invariants.ts": {
-      "bytes": 239065,
+      "bytes": 238962,
       "longLines": 117,
       "maxLineLength": 888,
       "is2xxCopies": 0,
-      "deniedStatusCopies": 3
+      "deniedStatusCopies": 0
     },
     "src/server/oracle-spec.ts": {
       "bytes": 78188,
@@ -295,11 +330,11 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-kernel/control-legitimacy.ts": {
-      "bytes": 43761,
+      "bytes": 43673,
       "longLines": 21,
       "maxLineLength": 230,
-      "is2xxCopies": 1,
-      "deniedStatusCopies": 3
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
     },
     "src/server/proof-kernel/index.ts": {
       "bytes": 678,
@@ -323,11 +358,11 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-receipt.ts": {
-      "bytes": 226775,
+      "bytes": 226746,
       "longLines": 92,
       "maxLineLength": 630,
-      "is2xxCopies": 1,
-      "deniedStatusCopies": 1
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/graphql.ts": {
       "bytes": 21104,
@@ -393,25 +428,25 @@
       "deniedStatusCopies": 0
     },
     "src/server/v8-oracle-families.ts": {
-      "bytes": 151633,
-      "longLines": 250,
+      "bytes": 151497,
+      "longLines": 249,
       "maxLineLength": 2373,
       "is2xxCopies": 0,
-      "deniedStatusCopies": 4
+      "deniedStatusCopies": 0
     },
     "src/server/v8-oracle-hydrate.ts": {
-      "bytes": 158125,
+      "bytes": 158090,
       "longLines": 288,
       "maxLineLength": 1175,
-      "is2xxCopies": 1,
+      "is2xxCopies": 0,
       "deniedStatusCopies": 1
     },
     "src/server/verify-claims.ts": {
-      "bytes": 128272,
+      "bytes": 128115,
       "longLines": 95,
       "maxLineLength": 734,
-      "is2xxCopies": 1,
-      "deniedStatusCopies": 2
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
     }
   }
 }

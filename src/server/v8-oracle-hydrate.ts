@@ -5,6 +5,7 @@
  */
 import { createHash } from 'node:crypto'
 import { parseBodyFromCarrierText, type WireCredentialProvenance } from './host-fact-log.ts'
+import { isHttp2xx as is2xx } from './kernel/fact-graph/predicates.ts'
 import { ROLE_RANK, normalizeRole, parseRoleMemberships, resolvePersonaIdentity, routeFamily, stepReadsState, type RoleName } from './oracle-invariants.ts'
 import type { ProofReceipt } from './proof-receipt.ts'
 import {
@@ -35,7 +36,6 @@ export interface EconomicAutoHydrateContext { preChainControlExchangeIds: readon
 const sha256Hex = (value: string): string => createHash('sha256').update(value, 'utf8').digest('hex')
 const isFiniteTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts >= 0
 const isPosTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts > 0
-const is2xx = (st: number | null | undefined): boolean => typeof st === 'number' && st >= 200 && st < 300
 const actorOfEntry = (e: HydratableEntry): string | null =>
   e.actorPersona !== undefined ? e.actorPersona : (e.step.actor.handle ?? null)
 export const resolveEntryIdentity = (e: HydratableEntry) => resolvePersonaIdentity({ roleLabel: e.actorRoleLabel ?? (e.actorTenant === undefined && !e.step.actor.tenant ? e.actorPersona ?? null : null), tenantRef: e.actorTenant ?? e.step.actor.tenant ?? null, privilege: e.actorPrivilege ?? e.step.actor.role ?? null, handle: e.actorPersona ?? e.step.actor.handle ?? null })

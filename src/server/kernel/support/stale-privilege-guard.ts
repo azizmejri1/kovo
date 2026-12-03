@@ -26,6 +26,7 @@
  * Synchronous and deterministic: no I/O, no clocks, no module-level mutable state.
  */
 import { stepReadsState } from '../../oracle-invariants.ts'
+import { isHttp2xx as is2xx, isHttpAuthDenied as isDeniedStatus } from '../fact-graph/predicates.ts'
 import { normalizeGuardPath } from '../../v8-oracle-families.ts'
 import { isSignatureCarrierKey } from '../invariants/crypto-forgery.ts'
 import { normalizeV8OracleInputKeys, type HydratableEntry } from '../../v8-oracle-hydrate.ts'
@@ -73,8 +74,6 @@ const REVOCATION_SEG_RE = /^(?:revoke|revocation|revoked|logout|log_out|log-out|
 const CREDENTIAL_SEG_RE = /^(?:sessions?|tokens?|api[_-]?keys?|keys|pats?|credentials?|grants?|memberships?|members|invites?|invitations?|refresh[_-]?tokens?|roles?)$/i
 const GRANT_SEG_RE = /^(?:accept|approve|grant|join|redeem|activate|enable|register|signup|sign[_-]?up|login|log[_-]?in|signin|sign[_-]?in|create|enroll|provision|assign|promote|upgrade)$/i
 
-const isDeniedStatus = (s: number | null | undefined): boolean => s === 401 || s === 403
-const is2xx = (s: number | null | undefined): boolean => typeof s === 'number' && s >= 200 && s < 300
 const reads = (e: StalePrivilegeEntry): boolean => stepReadsState(e.step as Parameters<typeof stepReadsState>[0])
 const pathOf = (e: StalePrivilegeEntry): string => e.step.pathAndQuery ?? e.step.route ?? ''
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)

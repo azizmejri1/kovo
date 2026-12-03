@@ -8,6 +8,11 @@ import type { ProtocolTransport, SemanticOutcome } from '../../protocol/operatio
 
 export type FactExchangeArm = 'setup' | 'probe' | 'control' | 'readback' | 'other'
 
+/** Pure runtime guard for valid `FactExchangeArm` values (fail-closed to `'other'` in builder). */
+export function isFactExchangeArm(value: unknown): value is FactExchangeArm {
+  return value === 'setup' || value === 'probe' || value === 'control' || value === 'readback' || value === 'other'
+}
+
 export type FactPredicateOutcome =
   | { readonly ok: true; readonly reasonCode?: string }
   | { readonly ok: false; readonly rejectedBy: string; readonly failedStage: string }

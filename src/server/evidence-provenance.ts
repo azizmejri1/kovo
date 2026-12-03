@@ -7,6 +7,7 @@
  * (`requiredRole`, `resourceTenant`, `expectControlDenied`, `proofPatterns`, `injectedAtMs`,
  * `conservedBalance`, `oracleEvents`) can never leak into oracle bodies.
  */
+import { isHttp2xx as is2xxStep } from './kernel/fact-graph/predicates.ts'
 import type { ImpactClass, ImpactStep, RoleName } from './oracle-invariants.ts'
 import type {
   ProofReceipt,
@@ -240,7 +241,6 @@ export const HOST_DISCLOSURE_SECRET_PATTERNS: readonly string[] = Object.freeze(
 
 const ADMIN_FUNCTION_SURFACE_RE = /\/(?:admin|manage|staff|internal|system|superuser|operator|roles?|permissions?|grants?|impersonat)\b/i
 const HOST_ROLE_RANK: Readonly<Record<string, number>> = { viewer: 1, member: 2, admin: 3, owner: 4 }
-const is2xxStep = (status: number | null): boolean => status !== null && status >= 200 && status < 300
 
 /** Host-derived cross-tenant deletion target tenant from pre-2xx + post-404/410 control readbacks (zero worker scalars). */
 export function deriveHostObservedDeletionTenant(steps: readonly ImpactStep[], mutatingProbe: ImpactStep | undefined): string | null {

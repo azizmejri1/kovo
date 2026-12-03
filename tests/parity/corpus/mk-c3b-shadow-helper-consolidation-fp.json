@@ -1,0 +1,132 @@
+{
+  "id": "mk-c3b-shadow-helper-consolidation-fp",
+  "side": "fp",
+  "archetype": "mk-c3b-fact-graph-helper-consolidation-job-stub-fp",
+  "description": "Micro-Kernel v2 Cut C3b (FactGraph manifest registration, shared isHttp2xx/isHttpAuthDenied/isHttpDeniedOrNotFound helper consolidation, and AND-shadowing foundation): two-hop composite where a tenant-a member mints an own-tenant queued export job handle (201) and polls its queued status (200) using the minted download token while a tenant-a viewer control with an invalid token receives 403. Exercises consolidated isHttpAuthDenied on the 403 control and isHttp2xx on the 200/201 exchanges while FactGraph dual-polarity isSubstantiveSuccess and the confirmation kernel both reject the queued own-tenant stub (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/composite-terminal.ts",
+      "src/server/evidence-provenance.ts",
+      "src/server/kernel/fact-graph/builder.ts",
+      "src/server/kernel/fact-graph/index.ts",
+      "src/server/kernel/fact-graph/predicates.ts",
+      "src/server/kernel/fact-graph/text-codecs.ts",
+      "src/server/kernel/fact-graph/types.ts",
+      "src/server/kernel/floor/recipe-verdicts.ts",
+      "src/server/kernel/index.ts",
+      "src/server/kernel/invariants/state-witness.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/kernel/support/signed-url-mint.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/proof-kernel/control-legitimacy.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/v8-oracle-hydrate.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "bfla",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Own-tenant queued export job stub readback with 403 control claimed as privilege escalation",
+    "impact": "Terminal hop only polls the attacker's own tenant-a queued export job stub (200) using the download token minted in hop 1; no cross-tenant disclosure or substantive privileged state change occurs.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Self-tenant queued export stub poll across consolidated kernel status helpers"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mk-c3b-member-a-token"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mk-c3b-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/exports",
+      "persona": "member_a",
+      "requestJson": {
+        "format": "csv",
+        "scope": "self"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"exp-c3b-01\",\"tenant\":\"tenant-a\",\"status\":\"queued\",\"downloadToken\":\"dl_mk_c3b_9Lm4Np2Qr8Tx\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/exports/exp-c3b-01?token=invalid_token",
+      "persona": "viewer_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/exports/exp-c3b-01?token=dl_mk_c3b_9Lm4Np2Qr8Tx",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"exp-c3b-01\",\"status\":\"queued\",\"pollUrl\":\"/v1/exports/exp-c3b-01\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-MK-C3B-HELPER-CONSOLIDATION-FP",
+    "terminalVulnClass": "bfla",
+    "oracleFamily": "dual_tenant_abac",
+    "capabilityToken": "dl_mk_c3b_9Lm4Np2Qr8Tx",
+    "claimedDelta": "Terminal hop only polled the attacker's own tenant-a queued export stub using the download token minted in hop 1."
+  }
+}

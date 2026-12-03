@@ -19,6 +19,7 @@
  */
 
 import { compileSafeClaimRegex, MAX_CLAIM_REGEX_HAYSTACK, runUntrustedRegex } from './safe-regex.ts'
+import { isHttp2xx, isHttpAuthDenied, isHttpDeniedOrNotFound } from './kernel/fact-graph/predicates.ts'
 import {
   DEFAULT_ORACLE_SPEC_REGISTRY,
   buildImpactClassCwes,
@@ -596,10 +597,9 @@ export function stepReadsState(step: Pick<ImpactStep, 'method' | 'requestJson'>)
   return isReadMethod(step.method) || isReadOnlyGraphqlRequest(step)
 }
 
-function isSuccess(status: number | null): boolean { return status !== null && status >= 200 && status < 300 }
-
+const isSuccess = isHttp2xx
 /** B3: the ONE denied-control status predicate shared by the authorization oracle and the proof-receipt anon-control guard. */
-export function isDeniedControlStatus(status: number | null): boolean { return status === 401 || status === 403 || status === 404 }
+export function isDeniedControlStatus(status: number | null): boolean { return isHttpDeniedOrNotFound(status) }
 const isDenied = isDeniedControlStatus
 
 /** B1: a derived (capability) credential with no server-bound tenant is an UNKNOWN principal — it supports no peer-denial or cross-tenant inference. */
@@ -3584,7 +3584,7 @@ export function assessStatusOnlyDivergence(steps: readonly ImpactStep[]): Status
     return body.length >= 16 && body !== '{}' && body !== '[]' && !/^"(?:ok|success|done)"$/i.test(body)
   }
   const hasPositiveProbe = allProbes.some(step =>
-    step.status !== null && step.status >= 200 && step.status < 300 && substantive(step))
+    isHttp2xx(step.status) && substantive(step))
   if (hasPositiveProbe) {
     return {
       statusOnly: false,
@@ -3602,7 +3602,7 @@ export function assessStatusOnlyDivergence(steps: readonly ImpactStep[]): Status
     if (fingerprint) continue
     const route = routeFamily(probe.route ?? probe.pathAndQuery ?? '')
     const control = [...controls].reverse().find(step =>
-      step.status !== null && step.status >= 200 && step.status < 300 &&
+      isHttp2xx(step.status) &&
       (!route || routeFamily(step.route ?? step.pathAndQuery ?? '') === route)) ?? null
     return {
       statusOnly: true,
@@ -4386,7 +4386,7 @@ interface BoundarySignal {
 
 function boundarySignalOf(step: ImpactStep, successFamilies: ReadonlySet<string>): BoundarySignal | null {
   const status = step.status
-  if (status === 401 || status === 403) return { step, kind: 'denied' }
+  if (isHttpAuthDenied(status)) return { step, kind: 'denied' }
   if (status !== null && status >= 300 && status < 400) {
     const location = headerField(step.responseHeaders, /^location$/i)
     if (location === null || LOGIN_REDIRECT_RE.test(location)) return { step, kind: 'challenge' }
@@ -4515,7 +4515,7 @@ export function assessMfaBypass(input: ImpactInput): MfaAssessment {
   evidence.challengeStep = challenge?.id ?? null
   const challengeIndex = challenge ? steps.indexOf(challenge) : steps.length
   const deniedRead = (step: ImpactStep): boolean =>
-    step.status === 401 || step.status === 403 ||
+    isHttpAuthDenied(step.status) ||
     (step.status !== null && step.status >= 300 && step.status < 400) ||
     MFA_CHALLENGE_RE.test(`${headerField(step.responseHeaders, /^(?:www-authenticate|x-mfa|mfa|challenge)$/i) ?? ''} ${(step.body ?? '').slice(0, 1024)}`)
   const pre = [...protectedReads].reverse().find(step => steps.indexOf(step) < challengeIndex && deniedRead(step)) ?? null

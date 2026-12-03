@@ -14,6 +14,7 @@
  */
 import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
+import { isHttp2xx as is2xxStatus, isHttpAuthDenied } from './kernel/fact-graph/predicates.ts'
 import {
   HOST_DISCLOSURE_SECRET_PATTERNS,
   constructHostEvidence,
@@ -1561,7 +1562,6 @@ const SERIAL_POST_ROLES: ReadonlySet<string> = new Set(['serial_post_read', 'ser
 const BURST_ROLE_RE = /^(?:burst|race_burst|concurrent)(?:[_-].*)?$/i
 const SERIAL_MUTATION_ROLE_RE = /^serial(?:_(?:control|mutation|probe|step|request|debit))?(?:_\d+)?$/i
 
-const is2xxStatus = (status: number | null): boolean => status !== null && status >= 200 && status < 300
 /** C-5: Narrow conservation serial_rejection strictly to 409 / 410 / 422 (never 400 / 403 / 404). */
 export const isConservationConflictStatus = (status: number | null): boolean =>
   status !== null && (status === 409 || status === 410 || status === 422)
@@ -2276,7 +2276,7 @@ function verifyAuthBypassReceipt(
     return reject(receipt, rule, 'An auth_bypass receipt requires at least one control arm and one probe arm.')
   }
 
-  const deniedControls = controls.filter(entry => entry.step.status === 401 || entry.step.status === 403)
+  const deniedControls = controls.filter(entry => isHttpAuthDenied(entry.step.status))
   if (deniedControls.length === 0) {
     return reject(
       receipt,

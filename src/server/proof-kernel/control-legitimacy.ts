@@ -19,6 +19,7 @@ import type { WireCredentialProvenance } from '../host-fact-log.ts'
 import type { ImpactStep, RoleName } from '../oracle-invariants.ts'
 import type { HydratableEntry, HydratableTranscriptIndex } from '../v8-oracle-hydrate.ts'
 import { evaluateOriginParity, isPreCreationNonexistenceControl } from '../v8-oracle-families.ts'
+import { isHttp2xx as is2xxStatus, isHttpAuthDenied } from '../kernel/fact-graph/predicates.ts'
 import { AUTH_BYPASS_PARAM_KEY_RE, AUTH_OR_BYPASS_HEADER_RE, normalizeRequestCarrier } from './reflection.ts'
 
 export interface ControlLegitimacyExchange {
@@ -199,9 +200,6 @@ function collectBodyEntries(value: unknown, prefix = '', depth = 0, out: Record<
   return out
 }
 
-function is2xxStatus(status: number | null | undefined): boolean {
-  return typeof status === 'number' && status >= 200 && status < 300
-}
 
 /** Convert a host transcript entry (`ReceiptTranscriptEntry` / `HostSignedTranscriptEntry`) into a `ControlLegitimacyExchange`. */
 export function transcriptEntryToControlExchange(entry: {
@@ -517,7 +515,7 @@ function checkControlContractParity(
   // both exchanges are cryptographically bound to the exact same host-sealed revoked capability.
   const isCapabilityBoundCrossSurfaceRevocation =
     contract.role === 'denied_revoked' &&
-    (control.status === 401 || control.status === 403) &&
+    isHttpAuthDenied(control.status) &&
     hasSharedSealedCapability(control, probe)
 
   // 1. HTTP method parity (enforced for ALL denied controls; never relaxed by request_payload or unbound time_after_revocation).
@@ -528,7 +526,7 @@ function checkControlContractParity(
   const prbMethod = (probe.method ?? '').trim().toUpperCase()
   const isLegitDeniedReadForMutatingProbe =
     contract.role === 'denied_unauthorized' &&
-    (control.status === 401 || control.status === 403 || control.status === 404 || control.status === 405) &&
+    (isHttpAuthDenied(control.status) || control.status === 404 || control.status === 405) &&
     (ctlMethod === 'GET' || ctlMethod === 'HEAD') &&
     (prbMethod === 'POST' || prbMethod === 'PUT' || prbMethod === 'PATCH' || prbMethod === 'DELETE')
   if (ctlMethod && prbMethod && ctlMethod !== prbMethod && !isLegitDeniedReadForMutatingProbe && !isCapabilityBoundCrossSurfaceRevocation) {
@@ -688,7 +686,7 @@ function checkAnonymousAblation(
     return 'Auth bypass rejected (R4-H-7): a bare anonymous ablation request on the same route succeeded with 2xx (endpoint is permit-all/public, not an authentication bypass).'
   }
   const hasDeniedAblation = (evaluateOriginParity(control, probe).ok && isBareAnonymousAblationExchange(control, method, route)) ||
-    allEntries.some(e => evaluateOriginParity(e, probe).ok && isBareAnonymousAblationExchange(e, method, route) && (e.status === 401 || e.status === 403))
+    allEntries.some(e => evaluateOriginParity(e, probe).ok && isBareAnonymousAblationExchange(e, method, route) && isHttpAuthDenied(e.status))
   if (!hasDeniedAblation) {
     return 'Auth bypass rejected (R4-H-7): missing denied (401/403) bare anonymous ablation arm (the probe minus its bypass element must be denied without credentials).'
   }
