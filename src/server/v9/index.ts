@@ -29,6 +29,7 @@ import { createV9CorroboratedVerifier, type CorroboratedVerifyRequest, type Host
 import type { RepoBashExecutor } from './repo-bash.ts'
 import type { ScaCorrelationResult } from './sca-config-correlator.ts'
 import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
+import type { DataAccessObligation } from '../discovery/audit/data-access-obligations.ts'
 import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT } from './whitebox-pipeline.ts'
 import type { WorkflowPlan } from './workflow-synthesizer.ts'
 import { loadRuntimeServerActionsFromStorage, type RuntimeServerAction } from './probing-helpers.ts'
@@ -67,7 +68,9 @@ export type { DeepExtractedEntityId, LiveResponseIngestInput, PersonaHint, Perso
 export { buildRedactedBodySkeleton, extractSafeProtocolHeaders, getRunWireCatalog, registerRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog } from './wire-template-catalog.ts'
 export type { RedactedBodySkeleton, WireBodyKind, WireExemplar, WireExemplarCaptureInput, WireProtocolHeaders } from './wire-template-catalog.ts'
 export { buildMatrixSweepPlan, executeMatrixSweep, formatMatrixSweepSummary, isV10MatrixSweepEnabled, KOVO_V10_MATRIX_SWEEP_ENV } from './matrix-sweep.ts'
-export type { ExecuteMatrixSweepDeps, MatrixSweepHttpRequest, MatrixSweepHttpResponse, MatrixSweepInput, MatrixSweepOracleId, MatrixSweepPersona, MatrixSweepPlan, MatrixSweepRequest, MatrixSweepResult, MatrixSweepSkip, MatrixSweepSlot, MatrixSweepSlotKind, MatrixSweepTelemetry, MatrixSweepTransport } from './matrix-sweep.ts'
+export type { ExecuteMatrixSweepDeps, MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepHttpResponse, MatrixSweepInput, MatrixSweepOracleId, MatrixSweepPersona, MatrixSweepPlan, MatrixSweepRequest, MatrixSweepResult, MatrixSweepSkip, MatrixSweepSlot, MatrixSweepSlotKind, MatrixSweepTelemetry, MatrixSweepTransport } from './matrix-sweep.ts'
+export { confirmMatrixSweepAnomalies, extractRouteHintsFromObligationFile, resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
+export type { MatrixSweepConfirmDeps, MatrixSweepConfirmResult } from './matrix-sweep-confirm.ts'
 export { planWhiteBoxHypothesesDetailed }
 export type { WhiteBoxPlanInput, WhiteBoxPlanStats }
 export { isV10LeadMarketEnabled, KOVO_V10_LEAD_MARKET_ENV, SpendController } from './spend-controller.ts'
@@ -130,6 +133,7 @@ export interface V9Option7ExecutionSeam {
   readonly v9CodeAuditTimeoutMs?: number
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
   readonly workflowPlans?: readonly WorkflowPlan[]
+  readonly dataAccessObligations?: readonly DataAccessObligation[]
   readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly routes?: Option7EngineDeps['routes']
   readonly allowedOrigins?: Option7EngineDeps['allowedOrigins']
@@ -356,7 +360,7 @@ async function runNativeWhiteBoxPlan(
   allowedPersonas: readonly string[],
   routes: Option7EngineDeps['routes'],
   runtimeServerActions?: readonly RuntimeServerAction[],
-): Promise<{ readonly hypotheses: readonly CodeAuditHypothesis[]; readonly workflowPlans: readonly WorkflowPlan[] }> {
+): Promise<{ readonly hypotheses: readonly CodeAuditHypothesis[]; readonly workflowPlans: readonly WorkflowPlan[]; readonly obligations: readonly DataAccessObligation[] }> {
   let stats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
   // Discovered live routes let multi-repo `<owner>/<repo>` roots bind to their live origin by path overlap.
   const liveRoutes = routes
@@ -421,7 +425,8 @@ async function runNativeWhiteBoxPlan(
       })
     } catch { /* ignore */ }
   }
-  return { hypotheses: planned, workflowPlans: wbResult.workflowPlans ?? [] }
+  const obligations = (wbResult as { readonly obligations?: readonly DataAccessObligation[] }).obligations ?? []
+  return { hypotheses: planned, workflowPlans: wbResult.workflowPlans ?? [], obligations }
 }
 
 /**
@@ -521,6 +526,30 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
           policyDenials: result.policyDenials, toolCounts: result.toolCounts,
           wave2Rounds: result.wave2?.rounds ?? 0, wave2Slices: result.wave2?.slices ?? 0, wave2Turns: result.wave2?.turns ?? 0,
           wave2TurnCap: result.wave2?.turnCap ?? null, ...(result.wave2?.skippedReason ? { wave2SkippedReason: result.wave2.skippedReason } : {}),
+          ...(result.matrixSweep ? {
+            matrixSweep: {
+              slotsPlanned: result.matrixSweep.slotsPlanned, slotsExecuted: result.matrixSweep.slotsExecuted,
+              anomaliesFound: result.matrixSweep.anomaliesFound, leadsProduced: result.matrixSweep.leadsProduced.length,
+              confirmedCount: result.matrixSweep.confirmedCount ?? 0, elapsedMs: result.matrixSweep.elapsedMs,
+              aborted: result.matrixSweep.aborted,
+            },
+          } : {}),
+          ...(result.leadMarket ? {
+            leadMarket: {
+              totalQueued: result.leadMarket.totalQueued, totalInFlight: result.leadMarket.totalInFlight,
+              totalConfirmed: result.leadMarket.totalConfirmed, totalRefuted: result.leadMarket.totalRefuted,
+              totalEscalated: result.leadMarket.totalEscalated, observationsRetained: result.leadMarket.observationsRetained,
+              truncatedCount: result.leadMarket.truncatedCount,
+            },
+          } : {}),
+          ...(result.spendController ? {
+            spendController: {
+              budgetUsd: result.spendController.budgetUsd, spentUsd: result.spendController.spentUsd,
+              requestsUsed: result.spendController.requestsUsed, requestBudget: result.spendController.requestBudget,
+              closedLoopPasses: result.spendController.closedLoopPasses, stopReason: result.spendController.stopReason,
+              truncated: result.spendController.truncated,
+            },
+          } : {}),
         },
       )
       seam.onComplete?.(result)
@@ -574,6 +603,7 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
   const runtimeServerActions = seam.runtimeServerActions ?? loadRuntimeServerActionsFromStorage(seam.storage, runRef.id)
   let plannedHypotheses: readonly CodeAuditHypothesis[] = []
   let plannedWorkflowPlans: readonly WorkflowPlan[] = []
+  let plannedObligations: readonly DataAccessObligation[] = []
   if (repoDir && seam.v9RunCodeAudit) {
     await runCappedV9CodeAudit(seam, runRef.id)
   } else if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {
@@ -584,10 +614,12 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
     )
     plannedHypotheses = wbPlan.hypotheses
     plannedWorkflowPlans = wbPlan.workflowPlans
+    plannedObligations = wbPlan.obligations
   }
   const storedHypotheses = seam.codeAuditHypotheses === undefined ? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id) : []
   const codeAuditHypotheses = seam.codeAuditHypotheses ?? [...plannedHypotheses, ...storedHypotheses]
   const workflowPlans = seam.workflowPlans ?? plannedWorkflowPlans
+  const dataAccessObligations = seam.dataAccessObligations ?? plannedObligations
   const transcript = openV9Transcript(seam, runRef.id)
   const onTurn = composeOnTurn(transcript, seam.onTurn)
   const runBudget = resolveV9RunBudget(seam, runRef.id, startedAt)
@@ -624,6 +656,7 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
       ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
       ...(codeAuditHypotheses.length > 0 ? { codeAuditHypotheses } : {}),
       ...(workflowPlans.length > 0 ? { workflowPlans } : {}),
+      ...(dataAccessObligations.length > 0 ? { dataAccessObligations } : {}),
       ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
       transport: seam.v9Transport!,
       ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),

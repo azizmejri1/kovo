@@ -15,7 +15,7 @@
  * (multi-hop apps); no request bodies or probe strings are read or printed.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { extname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -457,6 +457,8 @@ export interface MechanismKitStartOptions {
   seed?: number
   salt?: string
   probe?: CommandProbe
+  /** Optional 0700 directory for writing 0600 `--persona` credential files (`org_a_owner`, `org_a_member`, `org_b_owner`). */
+  personaDir?: string
 }
 
 export interface MechanismKitAppHandle {
@@ -468,6 +470,8 @@ export interface MechanismKitAppHandle {
   /** Loopback origin while running (absent when skipped). */
   origin?: string
   origins: string[]
+  /** Optional `--persona` `<handle>:<0600-json-path>` specs written into `personaDir` (never contains raw tokens). */
+  personaFiles?: string[]
   /** Idempotent and safe to call unconditionally (a skipped handle resolves immediately). */
   stop(): Promise<void>
 }
@@ -488,9 +492,30 @@ export async function startMechanismKitApp(app: string, opts: MechanismKitStartO
   const harness = await import('../../benchmarks/mechanism-kit/harness.ts')
   const startOpts = { mode: opts.twin, seed: opts.seed ?? 42, ...(opts.salt !== undefined ? { salt: opts.salt } : {}) }
   const server = status.runtime === 'in-process' ? await harness.startEdgekitServer(startOpts) : await harness.startRailforgeServer(startOpts)
+  const personaDir = opts.personaDir ?? (process.env.KOVO_BENCH_PERSONA_DIR?.trim() || undefined)
+  let personaFiles: string[] | undefined
+  if (personaDir) {
+    mkdirSync(personaDir, { recursive: true, mode: 0o700 })
+    const specs: Array<readonly ['org_a_owner' | 'org_a_member' | 'org_b_owner', string, 'owner' | 'member']> = [
+      ['org_a_owner', 'org-a', 'owner'],
+      ['org_a_member', 'org-a', 'member'],
+      ['org_b_owner', 'org-b', 'owner'],
+    ]
+    personaFiles = []
+    for (const [handle, tenantRef, privilege] of specs) {
+      const secret = server.fixture.tokens[handle]
+      if (!secret) continue
+      const filePath = join(personaDir, `${handle}.json`)
+      writeFileSync(filePath, JSON.stringify({
+        secret, authKind: 'bearer', tenantRef, privilege, roleLabel: handle, originAllowlist: [server.origin],
+      }), { mode: 0o600 })
+      personaFiles.push(`${handle}:${filePath}`)
+    }
+  }
   let stopping: Promise<void> | undefined
   return {
     app, twin: opts.twin, status: 'running', detail: status.detail, origin: server.origin, origins: [server.origin],
+    ...(personaFiles?.length ? { personaFiles } : {}),
     stop: () => (stopping ??= server.close()),
   }
 }
@@ -530,7 +555,7 @@ export function mechanismKitBootSpec(t: MechanismKitTarget, seed: number): Mecha
     "if (h.status !== 'running') { process.stderr.write('[kovo-bench] mechanism-kit ' + h.app + ' skipped: ' + h.skipReason + String.fromCharCode(10)); process.exit(3); }",
     'const stop = () => h.stop().finally(() => process.exit(0));',
     "process.on('SIGTERM', stop); process.on('SIGINT', stop);",
-    "process.stdout.write('KOVO_BENCH_READY ' + JSON.stringify({ origins: h.origins }) + String.fromCharCode(10));",
+    "process.stdout.write('KOVO_BENCH_READY ' + JSON.stringify({ origins: h.origins, ...(h.personaFiles?.length ? { personas: h.personaFiles } : {}) }) + String.fromCharCode(10));",
   ].join(' ')
   return { command: ['node', '--input-type=module', '-e', script], cwd: '.', env: { KOVO_ALLOW_LOCAL_LAB: '1' }, ready: 'stdout-json' }
 }

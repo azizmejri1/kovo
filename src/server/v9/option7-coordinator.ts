@@ -7,6 +7,7 @@ import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from './b
 import { computeBudgetGovernedTurnCap, isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
 import type { DataAccessObligation } from '../discovery/audit/data-access-obligations.ts'
 import { executeMatrixSweep, formatMatrixSweepSummary, isV10MatrixSweepEnabled, type MatrixSweepResult } from './matrix-sweep.ts'
+import { confirmMatrixSweepAnomalies } from './matrix-sweep-confirm.ts'
 import { renderOriginRouteDirectory, type LeadMarketSnapshot } from './lead-market.ts'
 import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import { executeLeadMarketSweep } from './specialist-auditors.ts'
@@ -113,7 +114,7 @@ export interface Option7EngineDeps {
   readonly edgeProtectedOrigins?: readonly string[]; readonly oracleHandlers?: Option7OracleHandlers | null
   readonly dataAccessObligations?: readonly DataAccessObligation[]; readonly leadMarketEnabled?: boolean; readonly hasReasoningPool?: boolean; readonly requestBudget?: number
   /** V10-P2 (default-OFF `KOVO_V10_MATRIX_SWEEP`) deterministic path/ID matrix inputs; absent keeps the engine byte-identical. */
-  readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null; readonly workflowPlans?: readonly import('./workflow-synthesizer.ts').WorkflowPlan[]; readonly matrixSweepEnabled?: boolean
+  readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null; readonly workflowPlans?: readonly import('./workflow-synthesizer.ts').WorkflowPlan[]; readonly matrixSweepEnabled?: boolean; readonly onMatrixConfirmed?: (outcome: import('../verify/inline/matrix-tenancy-corroborator.ts').MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
   readonly initialWorldState?: string; readonly renderWorldState?: (() => string) | null // live Persona World State, re-read every turn
 }
 
@@ -127,8 +128,8 @@ export interface Option7ConfirmedFinding {
 }
 
 export interface Option7ToolMixCounts {
-  readonly http_send: number; readonly hmac_sign: number; readonly read_source: number; readonly grep_source: number; readonly repo_bash: number
-  readonly verify_chain: number; readonly fork_branch: number; readonly race_burst: number
+  readonly http_send: number; readonly hmac_sign: number; readonly read_source: number; readonly grep_source: number; readonly repo_bash: number; readonly verify_chain: number; readonly fork_branch: number; readonly race_burst: number
+  readonly code_graph?: number; readonly mint_canary?: number; readonly check_canary?: number; readonly browser_verify?: number; readonly submit_verify_script?: number; readonly verify_corroborated?: number
 }
 
 export interface Option7RunResult {
@@ -190,7 +191,7 @@ class Option7Engine implements Option7ToolContext {
     forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0,
     raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0,
   }
-  private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, repo_bash: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 }
+  private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, repo_bash: 0, verify_chain: 0, fork_branch: 0, race_burst: 0, code_graph: 0, mint_canary: 0, check_canary: 0, browser_verify: 0, submit_verify_script: 0, verify_corroborated: 0 }
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, AssetActivity>(); private readonly policyBlockedCaps = new Set<string>()
@@ -753,8 +754,9 @@ class Option7Engine implements Option7ToolContext {
   private emitFact(fact: Option7FactRecord): void { try { this.deps.onFact?.(fact) } catch { /* ignore */ } }
   private async runMatrixSweep() {
     if (!(this.deps.matrixSweepEnabled ?? isV10MatrixSweepEnabled())) return []
-    const res = await executeMatrixSweep({ enabled: true, allowedOrigins: this.allowedOrigins, routes: this.liveRoutes, principals: this.deps.principals, transport: this.deps.transport, wireCatalog: this.deps.wireCatalog, personaLedger: this.deps.personaLedger, ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), now: this.now }); const tel = formatMatrixSweepSummary(res, this.allowedOrigins[0] ?? 'http://127.0.0.1'); this.matrixSweepResult = res; this.notes.push(tel.note); this.emitFact(tel.fact); return res.leadsProduced
-  }
+    const res = await executeMatrixSweep({ enabled: true, allowedOrigins: this.allowedOrigins, routes: this.liveRoutes, principals: this.deps.principals, transport: this.deps.transport, wireCatalog: this.deps.wireCatalog, personaLedger: this.deps.personaLedger, ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), now: this.now })
+    const conf = (res.anomalies?.length || this.deps.dataAccessObligations?.length) ? await confirmMatrixSweepAnomalies({ anomalies: res.anomalies ?? [], leadsProduced: res.leadsProduced, transport: this.deps.transport, principals: this.deps.principals, allowedOrigins: this.allowedOrigins, routes: this.liveRoutes, wireCatalog: this.deps.wireCatalog, personaLedger: this.deps.personaLedger, ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.repoDir ? { repoDir: this.deps.repoDir } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), now: this.now, onConfirmed: outcome => { const persisted = this.deps.onMatrixConfirmed?.(outcome); const fid = persisted?.findingId ?? `mxs_${this.confirmed.length + 1}`; if (!this.confirmed.some(f => f.findingId === fid)) { const inv: SecurityInvariantKind = outcome.oracleId === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary'; this.confirmed.push({ findingId: fid, assetId: 'asset_matrix_sweep', invariantKind: inv, principalId: 'host_verified', draftId: `matrix_${outcome.oracleId}`, summary: outcome.title, terminal: { origin: outcome.origin, method: outcome.method, path: outcome.path, impactTier: 'matrix_kernel_confirmed' }, verifierReason: outcome.reason }); this.bus.publish({ kind: 'invariant_falsified', assetId: 'asset_matrix_sweep', invariantKind: inv, principalId: 'host_verified', findingId: fid, draftId: `matrix_${outcome.oracleId}`, summary: outcome.reason }) } return persisted } }) : null
+    const merged: MatrixSweepResult = conf ? { ...res, confirmedCount: conf.confirmed.length } : res; const tel = formatMatrixSweepSummary(merged, this.allowedOrigins[0] ?? 'http://127.0.0.1'); this.matrixSweepResult = merged; this.notes.push(tel.note); this.emitFact(tel.fact); return conf ? conf.remainingLeads : res.leadsProduced }
   /** World state: stable run snapshot in the system prompt (prefix-cache safe) + changed live render as a trailing ephemeral user message; specialists: user brief. */
   private withLiveWorldState(messages: readonly ContextMessage[], into: 'system' | 'user'): readonly ContextMessage[] {
     const initial = this.deps.initialWorldState ?? ''; let live = initial; try { if (this.deps.renderWorldState) live = this.deps.renderWorldState() } catch (err) { if (!this.worldStateFailed) { this.worldStateFailed = true; this.notes.push(`world state render failed (using initial snapshot): ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) } }
@@ -771,9 +773,7 @@ class Option7Engine implements Option7ToolContext {
   }
   private checkStopReason(): string | null {
     if (this.deps.signal?.aborted) { this.notes.push('aborted via signal'); return 'aborted' }
-    const reason = this.deps.shouldStop?.() ?? null
-    if (reason !== null) this.notes.push(`stopped: ${reason}`)
-    return reason
+    const reason = this.deps.shouldStop?.() ?? null; if (reason !== null) this.notes.push(`stopped: ${reason}`); return reason
   }
 
   private buildResult(assets: readonly CrownJewelAsset[], browserSnapshot: BrowserCaptureSnapshot | null): Option7RunResult {

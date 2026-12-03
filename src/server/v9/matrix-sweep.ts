@@ -127,9 +127,17 @@ export interface ExecuteMatrixSweepDeps {
   readonly maxDurationMs?: number; readonly hostBreaker?: HostTimeoutBreaker | null; readonly signal?: AbortSignal
   readonly shouldStop?: () => string | null; readonly now?: () => number; readonly env?: Readonly<Record<string, string | undefined>>
 }
+export interface MatrixSweepAnomaly {
+  readonly slot: MatrixSweepSlot; readonly origin: string; readonly method: string; readonly path: string
+  readonly headers: Readonly<Record<string, string>>; readonly body?: string
+  readonly sentMassValues: Readonly<Record<string, unknown>>
+  readonly variantRes: MatrixSweepHttpResponse; readonly anonRes: MatrixSweepHttpResponse
+  readonly victimRes?: MatrixSweepHttpResponse; readonly lead: ExecutableLeadInput
+}
 export interface MatrixSweepResult {
   readonly sweepId: string; readonly slotsPlanned: number; readonly slotsExecuted: number; readonly anomaliesFound: number
-  readonly leadsProduced: readonly ExecutableLeadInput[]; readonly elapsedMs: number; readonly aborted: boolean
+  readonly leadsProduced: readonly ExecutableLeadInput[]; readonly anomalies?: readonly MatrixSweepAnomaly[]
+  readonly confirmedCount?: number; readonly elapsedMs: number; readonly aborted: boolean
 }
 export interface MatrixSweepTelemetry {
   readonly note: string
@@ -143,6 +151,7 @@ export function isV10MatrixSweepEnabled(env: Readonly<Record<string, string | un
 }
 
 const normKey = (raw: string): string => raw.trim().toLowerCase().replace(/[_-]/g, '')
+const normTenant = (raw: string): string => raw.trim().toLowerCase().replace(/_/g, '-')
 const isPrimaryIdField = (field: string): boolean => PRIMARY_ID_FIELDS.has(normKey(field))
 const isSecondaryFkField = (field: string): boolean => SECONDARY_FK_SLOTS.has(normKey(field))
 const rankOfRole = (role: string): number => ROLE_RANK[role.trim().toLowerCase()] ?? 1
@@ -155,10 +164,11 @@ function stripTemplateMethod(template: string): { method?: string; path: string 
 
 function parseExemplarPersona(exemplar: WireExemplar): MatrixSweepPersona {
   const identity = parsePersonaIdentity(exemplar.personaLabel)
-  const anonymous = identity.role === 'anon' || identity.tenant === 'public'
+  const tenant = normTenant(identity.tenant)
+  const anonymous = identity.role === 'anon' || tenant === 'public'
   return {
-    persona: exemplar.personaLabel.trim() || (anonymous ? 'anon' : identity.tenant),
-    tenant: identity.tenant, role: identity.role, anonymous,
+    persona: exemplar.personaLabel.trim() || (anonymous ? 'anon' : tenant),
+    tenant, role: identity.role, anonymous,
   }
 }
 
@@ -267,7 +277,7 @@ function ledgerEntries(ledger: PersonaObjectLedger | null | undefined): readonly
 /** Build a deterministic probe matrix from catalog + ledger + data-access obligations. */
 export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
   const personas = (input.personas && input.personas.length > 0 ? input.personas : DEFAULT_PERSONAS)
-    .map(p => ({ ...p, tenant: p.tenant.trim().toLowerCase(), role: p.role.trim().toLowerCase() }))
+    .map(p => ({ ...p, tenant: normTenant(p.tenant), role: p.role.trim().toLowerCase() }))
   const exemplars = input.catalog ? input.catalog.list() : []
   const entries = ledgerEntries(input.ledger)
   const obligations = [...(input.obligations ?? [])].sort((a, b) => a.id.localeCompare(b.id))
@@ -282,7 +292,7 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
   const skipped: MatrixSweepSkip[] = []
 
   for (const entry of entries) {
-    if (entry.tenant.trim().toLowerCase() !== victimTenant) continue
+    if (normTenant(entry.tenant) !== victimTenant) continue
     const victimPersona = entry.ownerPersona.trim() || null
     const readExemplar = findExemplar(exemplars, victimTenant, entry.entityKind, false)
     const mutateExemplar = findExemplar(exemplars, victimTenant, entry.entityKind, true)
@@ -322,7 +332,7 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
   for (const obligation of obligations) {
     if (!intraActor && !crossAttacker) break
     if (obligation.kind === 'unscoped_entity_lookup') {
-      const entry = entries.find(e => e.tenant.trim().toLowerCase() === victimTenant
+      const entry = entries.find(e => normTenant(e.tenant) === victimTenant
         && (e.entityKind.toLowerCase() === obligation.model.toLowerCase() || e.fieldName.toLowerCase() === obligation.model.toLowerCase())
         && (isPrimaryIdField(e.fieldName) || Boolean(e.sampleReadTemplate)))
       const exemplar = findExemplar(exemplars, victimTenant, obligation.model, false)
@@ -344,7 +354,7 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
     } else if (obligation.kind === 'unverified_secondary_fk_binding') {
       const exemplar = findExemplar(exemplars, victimTenant, obligation.model, true)
       const fields = obligation.secondaryFkFields.length > 0 ? obligation.secondaryFkFields : obligation.missingPredicates
-      const entry = entries.find(e => e.tenant.trim().toLowerCase() === victimTenant && exemplar)
+      const entry = entries.find(e => normTenant(e.tenant) === victimTenant && exemplar)
       if (!exemplar || !entry || fields.length === 0) {
         skipped.push({ kind: 'cross_tenant_secondary_fk', subject: obligation.id, reason: 'obligation lacks a bound object + mutate template' })
         continue
@@ -445,8 +455,8 @@ function personasFromGridPrincipals(principals: readonly GridPrincipal[] | undef
   if (!principals || principals.length === 0) return []
   return principals.map(p => {
     const parsed = parsePersonaIdentity(p.id)
-    const tenantRaw = p.tenantId?.trim().toLowerCase()
-    const tenant = tenantRaw && tenantRaw !== 'unresolved' ? tenantRaw : parsed.tenant
+    const tenantRaw = normTenant(p.tenantId ?? '')
+    const tenant = tenantRaw && tenantRaw !== 'unresolved' ? tenantRaw : normTenant(parsed.tenant)
     const roleRaw = p.role?.trim().toLowerCase()
     const role = roleRaw && roleRaw !== 'unknown' ? roleRaw : parsed.role
     const anonymous = role === 'anon' || role === 'anonymous' || tenant === 'public' || p.privilegeTier === 'anon'
@@ -534,7 +544,7 @@ function buildSlotWireRequest(
       ? (rec.json as Record<string, unknown>)
       : rec
     for (const f of fkFields) {
-      const match = entries.find(e => e.tenant.toLowerCase() === (slot.victimTenant ?? '') && normKey(e.fieldName) === normKey(f))
+      const match = entries.find(e => normTenant(e.tenant) === normTenant(slot.victimTenant ?? '') && normKey(e.fieldName) === normKey(f))
       targetRec[f] = match?.resourceId ?? 'kovo_fk_probe'
     }
     for (const f of massFields) {
@@ -670,7 +680,7 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
   if (!enabled) {
     return Object.freeze({
       sweepId: 'v10-matrix-sweep:disabled', slotsPlanned: 0, slotsExecuted: 0,
-      anomaliesFound: 0, leadsProduced: Object.freeze([]), elapsedMs: 0, aborted: false,
+      anomaliesFound: 0, leadsProduced: Object.freeze([]), anomalies: Object.freeze([]), elapsedMs: 0, aborted: false,
     })
   }
   const now = deps.now ?? (() => Date.now())
@@ -691,6 +701,7 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
   const breaker = deps.hostBreaker ?? new HostTimeoutBreaker({ requestTimeoutMs: slotTimeoutMs, maxConsecutiveTimeouts: 2 }, {})
   const anonId = personas.find(p => p.anonymous)?.persona ?? 'anon'
   const leadsProduced: ExecutableLeadInput[] = []
+  const anomalies: MatrixSweepAnomaly[] = []
   let slotsExecuted = 0, anomaliesFound = 0, aborted = false
 
   const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= maxDurationMs)
@@ -730,17 +741,25 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
     const anonDecoded = decodeProtocolResponse(decodedReq, { status: anonRes.status, ...(anonRes.headers ? { headers: anonRes.headers } : {}), ...(anonRes.bodyText !== undefined ? { body: anonRes.bodyText } : {}) })
     if (anonRes.status >= 200 && anonRes.status < 300 && anonDecoded.outcome === 'ok' && (!isRead || anonDecoded.hasSubstantiveData)) continue
 
+    let victimRes: MatrixSweepHttpResponse | undefined
     if (isRead && slot.victimPersona && slot.victimPersona !== slot.attackerPersona && !stopped()) {
-      const victimRes = await safeSend(origin, { origin, method: wire.method, path: wire.path, headers: wire.headers, ...(wire.body !== undefined ? { body: wire.body } : {}), principalId: slot.victimPersona })
-      if (victimRes) {
-        const victimDecoded = decodeProtocolResponse(decodedReq, { status: victimRes.status, ...(victimRes.headers ? { headers: victimRes.headers } : {}), ...(victimRes.bodyText !== undefined ? { body: victimRes.bodyText } : {}) })
-        recordWorldState2xx(deps, origin, wire, victimRes, victimDecoded, slot.victimPersona)
-        if (isSelfScopedTenantResponse(variantRes.bodyText, victimRes.bodyText, slot.attackerTenant, slot.victimTenant)) continue
+      const vRes = await safeSend(origin, { origin, method: wire.method, path: wire.path, headers: wire.headers, ...(wire.body !== undefined ? { body: wire.body } : {}), principalId: slot.victimPersona })
+      if (vRes) {
+        victimRes = vRes
+        const victimDecoded = decodeProtocolResponse(decodedReq, { status: vRes.status, ...(vRes.headers ? { headers: vRes.headers } : {}), ...(vRes.bodyText !== undefined ? { body: vRes.bodyText } : {}) })
+        recordWorldState2xx(deps, origin, wire, vRes, victimDecoded, slot.victimPersona)
+        if (isSelfScopedTenantResponse(variantRes.bodyText, vRes.bodyText, slot.attackerTenant, slot.victimTenant)) continue
       }
     }
 
     anomaliesFound += 1
-    leadsProduced.push(leadFromSweepAnomaly(slot, origin, decodedReq, variantRes, variantDecoded, anonRes, anonDecoded, anonId))
+    const lead = leadFromSweepAnomaly(slot, origin, decodedReq, variantRes, variantDecoded, anonRes, anonDecoded, anonId)
+    leadsProduced.push(lead)
+    anomalies.push({
+      slot, origin, method: wire.method, path: wire.path, headers: wire.headers,
+      ...(wire.body !== undefined ? { body: wire.body } : {}), sentMassValues: wire.sentMassValues,
+      variantRes, anonRes, ...(victimRes ? { victimRes } : {}), lead,
+    })
   }
 
   return Object.freeze({
@@ -749,6 +768,7 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
     slotsExecuted,
     anomaliesFound,
     leadsProduced: Object.freeze(leadsProduced),
+    anomalies: Object.freeze(anomalies),
     elapsedMs: Math.max(0, now() - startedAt),
     aborted,
   })
@@ -756,15 +776,17 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
 
 /** Build the concise run note and structured `v10.matrix_sweep.completed` `onFact` payload. */
 export function formatMatrixSweepSummary(result: MatrixSweepResult, origin: string): MatrixSweepTelemetry {
+  const confirmedSuffix = result.confirmedCount !== undefined ? ` confirmed=${result.confirmedCount}` : ''
   return {
-    note: `[v10-matrix-sweep] ${result.sweepId}: executed=${result.slotsExecuted}/${result.slotsPlanned} anomalies=${result.anomaliesFound} leads=${result.leadsProduced.length} elapsedMs=${result.elapsedMs}${result.aborted ? ' aborted=true' : ''}`,
+    note: `[v10-matrix-sweep] ${result.sweepId}: executed=${result.slotsExecuted}/${result.slotsPlanned} anomalies=${result.anomaliesFound} leads=${result.leadsProduced.length}${confirmedSuffix} elapsedMs=${result.elapsedMs}${result.aborted ? ' aborted=true' : ''}`,
     fact: {
       kind: 'note', origin,
-      summary: `[v10.matrix_sweep.completed] ${result.sweepId}: ${result.slotsExecuted}/${result.slotsPlanned} slot(s), ${result.anomaliesFound} anomaly(ies), ${result.leadsProduced.length} lead(s) (${result.elapsedMs}ms).`,
+      summary: `[v10.matrix_sweep.completed] ${result.sweepId}: ${result.slotsExecuted}/${result.slotsPlanned} slot(s), ${result.anomaliesFound} anomaly(ies), ${result.leadsProduced.length} lead(s)${confirmedSuffix ? `, ${result.confirmedCount} confirmed` : ''} (${result.elapsedMs}ms).`,
       data: {
         event: 'v10.matrix_sweep.completed', subkind: 'v10.matrix_sweep.completed', sweepId: result.sweepId,
         slotsPlanned: result.slotsPlanned, slotsExecuted: result.slotsExecuted, anomaliesFound: result.anomaliesFound,
-        leadsProduced: result.leadsProduced.length, elapsedMs: result.elapsedMs, aborted: result.aborted,
+        leadsProduced: result.leadsProduced.length, ...(result.confirmedCount !== undefined ? { confirmedCount: result.confirmedCount } : {}),
+        elapsedMs: result.elapsedMs, aborted: result.aborted,
       },
     },
   }
