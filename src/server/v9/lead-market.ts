@@ -16,6 +16,12 @@ import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityI
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { SpendFrontierSnapshot } from './spend-controller.ts'
+import {
+  synthesizeWorkflowPlans,
+  workflowPlanToLeadInput,
+  type WorkflowPlan,
+  type WorkflowSynthesisInput,
+} from './workflow-synthesizer.ts'
 
 export const MAX_LEAD_MARKET_CAPACITY = 250
 export const LEAD_ESCALATION_REJECT_THRESHOLD = 2
@@ -544,6 +550,40 @@ export class LeadMarket {
     }
 
     return { seededFromSource, seededFromFallback, observations: this.observations.length }
+  }
+
+  /** Convert synthesized multi-actor `WorkflowPlan`s into prioritized stateful `ExecutableLead`s. */
+  ingestWorkflowPlans(plans: readonly WorkflowPlan[]): {
+    readonly ingested: number
+    readonly deduplicated: number
+    readonly rejected: number
+    readonly leadIds: readonly string[]
+  } {
+    let ingested = 0, deduplicated = 0, rejected = 0
+    const leadIds: string[] = []
+    for (const plan of plans) {
+      const res = this.enqueue(workflowPlanToLeadInput(plan))
+      if (res.accepted && res.lead) {
+        leadIds.push(res.lead.id)
+        if (res.deduplicated) deduplicated += 1
+        else ingested += 1
+      } else {
+        rejected += 1
+      }
+    }
+    return { ingested, deduplicated, rejected, leadIds }
+  }
+
+  /** Synthesize stateful multi-actor workflow plans from catalog + ledger and ingest them into the market. */
+  seedWorkflowPlans(input: WorkflowSynthesisInput): {
+    readonly synthesized: number
+    readonly ingested: number
+    readonly deduplicated: number
+    readonly rejected: number
+    readonly leadIds: readonly string[]
+  } {
+    const plans = synthesizeWorkflowPlans(input)
+    return { synthesized: plans.length, ...this.ingestWorkflowPlans(plans) }
   }
 
   /** Materialize one popped `ExecutableLead` into a focused single-lead `CrownJewelAsset` for branch execution. */
