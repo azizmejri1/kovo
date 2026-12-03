@@ -583,3 +583,213 @@ test('release smoke VM: durableTranscriptTurns / phase0Completed / endpointsCoun
   assert.equal(missing.phase0Completed, false)
   assert.match(String(missing.transcriptInspectionError), /run row missing/)
 })
+
+// ---------------------------------------------------------------------------------------------------
+// Release DAG skip-propagation regression (run 47045362546, v0.0.7-rc.1).
+//
+// A job `if:` with no status-check function is implicitly `success() && (...)`, and `success()` is
+// false whenever ANY transitive ancestor was skipped. When candidate-smoke was skipped on the
+// reused-green fast path, publish-containers (bare `if:`) was silently skipped, cascading into
+// publish-release and publish-cli. This simulates GitHub's job-level evaluation over the real
+// release.yml `if:` expressions so the whole class (not just one job) stays fixed.
+// ---------------------------------------------------------------------------------------------------
+
+type DagJob = { needs?: string | string[]; if?: string }
+type JobResult = 'success' | 'failure' | 'cancelled' | 'skipped'
+
+function loadReleaseJobs(): Record<string, DagJob> {
+  const py = spawnSync(
+    'python3',
+    ['-c', 'import json, sys, yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))'],
+    { input: readFileSync(RELEASE_YML, 'utf8'), encoding: 'utf8' },
+  )
+  assert.equal(py.status, 0, `release.yml is not valid YAML: ${py.stderr}`)
+  return (JSON.parse(py.stdout) as { jobs: Record<string, DagJob> }).jobs
+}
+
+const needsList = (j: DagJob): string[] => (j.needs === undefined ? [] : Array.isArray(j.needs) ? j.needs : [j.needs])
+
+type EvalCtx = {
+  needs: Record<string, { result: JobResult; outputs: Record<string, string> }>
+  inputs: Record<string, string | boolean>
+  ancestorsOk: boolean
+  workflowCancelled: boolean
+}
+
+/** Minimal evaluator for the expression subset release.yml uses (&&, ||, !, ==, !=, parens, status fns). */
+function evalIf(raw: string, ctx: EvalCtx): boolean {
+  let src = raw.trim()
+  const wrapped = /^\$\{\{([\s\S]*)\}\}$/.exec(src)
+  if (wrapped) src = wrapped[1]!.trim()
+  if (!/\b(always|success|failure|cancelled)\(\)/.test(src)) src = `success() && (${src})`
+  const toks = src.match(/'[^']*'|\|\||&&|==|!=|!|\(\)|[()]|[A-Za-z_][\w.-]*/g) ?? []
+  let i = 0
+  const peek = () => toks[i]
+  const take = (t?: string) => {
+    const tok = toks[i++]
+    if (t !== undefined) assert.equal(tok, t, `expected ${t} in: ${raw}`)
+    return tok
+  }
+  type V = string | boolean | null
+  const truthy = (v: V) => v !== null && v !== false && v !== ''
+  const resolve = (path: string): V => {
+    const parts = path.split('.')
+    if (parts[0] === 'needs') {
+      const n = ctx.needs[parts[1]!]
+      assert.ok(n, `unknown needs.${parts[1]} in: ${raw}`)
+      if (parts[2] === 'result') return n.result
+      if (parts[2] === 'outputs') return n.outputs[parts[3]!] ?? ''
+    }
+    if (parts[0] === 'inputs') return ctx.inputs[parts[1]!] ?? null
+    if (path === 'true') return true
+    if (path === 'false') return false
+    throw new Error(`unsupported reference ${path} in: ${raw}`)
+  }
+  const primary = (): V => {
+    const t = take()!
+    if (t === '!') return !truthy(primary())
+    if (t === '(') { const v = or(); take(')'); return v }
+    if (t.startsWith("'")) return t.slice(1, -1)
+    if (peek() === '()') {
+      take('()')
+      if (t === 'always') return true
+      if (t === 'cancelled') return ctx.workflowCancelled
+      if (t === 'success') return ctx.ancestorsOk && !ctx.workflowCancelled
+      if (t === 'failure') return false
+      throw new Error(`unsupported function ${t}() in: ${raw}`)
+    }
+    return resolve(t)
+  }
+  const cmp = (): V => {
+    const l = primary()
+    if (peek() === '==' || peek() === '!=') {
+      const op = take()
+      const r = primary()
+      const eq = String(l).toLowerCase() === String(r).toLowerCase()
+      return op === '==' ? eq : !eq
+    }
+    return l
+  }
+  const and = (): V => { let v = cmp(); while (peek() === '&&') { take(); const r = cmp(); v = truthy(v) ? r : v } return v }
+  const or = (): V => { let v = and(); while (peek() === '||') { take(); const r = and(); v = truthy(v) ? v : r } return v }
+  const out = or()
+  assert.equal(i, toks.length, `trailing tokens in: ${raw}`)
+  return truthy(out)
+}
+
+type Scenario = {
+  outputs: Record<string, string>
+  inputs?: Record<string, string | boolean>
+  /** Result a job reports when it actually runs (default success). */
+  runResult?: Record<string, JobResult>
+  workflowCancelled?: boolean
+}
+
+function simulate(jobs: Record<string, DagJob>, sc: Scenario): Record<string, JobResult> {
+  const results: Record<string, JobResult> = {}
+  const ancestors = (name: string, acc = new Set<string>()): Set<string> => {
+    for (const n of needsList(jobs[name]!)) if (!acc.has(n)) { acc.add(n); ancestors(n, acc) }
+    return acc
+  }
+  const pending = new Set(Object.keys(jobs))
+  while (pending.size > 0) {
+    const ready = [...pending].find(n => needsList(jobs[n]!).every(d => d in results))
+    assert.ok(ready, 'release.yml job graph must be acyclic')
+    pending.delete(ready)
+    const needs = Object.fromEntries(needsList(jobs[ready]!).map(d => [d, {
+      result: results[d]!,
+      outputs: d === 'prepare' && results[d] === 'success' ? sc.outputs : {},
+    }]))
+    const ctx: EvalCtx = {
+      needs,
+      inputs: { publish_npm: true, ...sc.inputs },
+      ancestorsOk: [...ancestors(ready)].every(a => results[a] === 'success'),
+      workflowCancelled: sc.workflowCancelled ?? false,
+    }
+    const runs = evalIf(jobs[ready]!.if ?? 'success()', ctx)
+    results[ready] = runs ? (sc.runResult?.[ready] ?? 'success') : 'skipped'
+  }
+  return results
+}
+
+const FULL = { promote_mode: 'false', promote_from: '', candidate_smoke_passed: 'false' }
+const REUSED_GREEN = { promote_mode: 'false', promote_from: '', candidate_smoke_passed: 'true' }
+const PROMOTE = { promote_mode: 'true', promote_from: 'v0.0.7-rc.1', candidate_smoke_passed: 'false' }
+const PUBLISH_JOBS = ['publish-containers', 'promote-containers', 'publish-release', 'publish-cli'] as const
+
+test('release DAG: every job downstream of candidate-smoke uses always() && !cancelled() + explicit needs.*.result == success', () => {
+  const jobs = loadReleaseJobs()
+  for (const name of PUBLISH_JOBS) {
+    const job = jobs[name]
+    assert.ok(job, `release.yml must define ${name}`)
+    const expr = (job.if ?? '').replace(/\s+/g, ' ').trim()
+    assert.match(expr, /^always\(\) && !cancelled\(\) && /, `${name} must start with always() && !cancelled() (bare if: is implicitly success())`)
+    for (const dep of needsList(job)) {
+      if (dep === 'publish-containers' || dep === 'promote-containers') continue // mode-exclusive, checked below
+      assert.ok(expr.includes(`needs.${dep}.result == 'success'`), `${name} must require needs.${dep}.result == 'success'`)
+    }
+  }
+  const release = (jobs['publish-release']!.if ?? '').replace(/\s+/g, ' ')
+  assert.ok(release.includes("needs.prepare.outputs.promote_mode != 'true' && needs.publish-containers.result == 'success'"))
+  assert.ok(release.includes("needs.prepare.outputs.promote_mode == 'true' && needs.promote-containers.result == 'success'"))
+})
+
+test('release DAG: reused-green fast path (candidate-smoke skipped) still publishes containers, release, and CLI (run 47045362546)', () => {
+  const r = simulate(loadReleaseJobs(), { outputs: REUSED_GREEN })
+  assert.equal(r['candidate-smoke'], 'skipped')
+  assert.deepEqual(
+    PUBLISH_JOBS.map(j => [j, r[j]]),
+    [['publish-containers', 'success'], ['promote-containers', 'skipped'], ['publish-release', 'success'], ['publish-cli', 'success']],
+  )
+})
+
+test('release DAG: full build and promote-by-digest each publish through exactly one container path', () => {
+  const jobs = loadReleaseJobs()
+  const full = simulate(jobs, { outputs: FULL })
+  assert.equal(full['candidate-smoke'], 'success')
+  assert.deepEqual(PUBLISH_JOBS.map(j => full[j]), ['success', 'skipped', 'success', 'success'])
+
+  const promote = simulate(jobs, { outputs: PROMOTE })
+  assert.equal(promote['candidate-smoke'], 'skipped')
+  assert.deepEqual(PUBLISH_JOBS.map(j => promote[j]), ['skipped', 'success', 'success', 'success'])
+
+  const noNpm = simulate(jobs, { outputs: REUSED_GREEN, inputs: { publish_npm: false } })
+  assert.equal(noNpm['publish-release'], 'success')
+  assert.equal(noNpm['publish-cli'], 'skipped')
+})
+
+test('release DAG: fails closed when a required upstream fails or the run is cancelled', () => {
+  const jobs = loadReleaseJobs()
+  const failures: Array<[string, Scenario]> = [
+    ['candidate-smoke', { outputs: FULL, runResult: { 'candidate-smoke': 'failure' } }],
+    ['candidate-smoke cancelled', { outputs: FULL, runResult: { 'candidate-smoke': 'cancelled' } }],
+    ['approve-and-tag', { outputs: REUSED_GREEN, runResult: { 'approve-and-tag': 'failure' } }],
+  ]
+  for (const [label, sc] of failures) {
+    const r = simulate(jobs, sc)
+    for (const j of PUBLISH_JOBS) assert.equal(r[j], 'skipped', `${label}: ${j} must not run`)
+  }
+
+  const pubFail = simulate(jobs, { outputs: REUSED_GREEN, runResult: { 'publish-containers': 'failure' } })
+  assert.equal(pubFail['publish-release'], 'skipped', 'a failed container publish must not create a GitHub Release')
+  assert.equal(pubFail['publish-cli'], 'skipped')
+
+  const promoteFail = simulate(jobs, { outputs: PROMOTE, runResult: { 'promote-containers': 'failure' } })
+  assert.equal(promoteFail['publish-release'], 'skipped')
+  assert.equal(promoteFail['publish-cli'], 'skipped')
+
+  const relFail = simulate(jobs, { outputs: FULL, runResult: { 'publish-release': 'failure' } })
+  assert.equal(relFail['publish-cli'], 'skipped')
+
+  const cancelled = simulate(jobs, { outputs: REUSED_GREEN, workflowCancelled: true })
+  for (const j of PUBLISH_JOBS) assert.equal(cancelled[j], 'skipped', `cancelled run: ${j} must not run`)
+})
+
+test('release DAG simulator reproduces the original bug for a bare if: (guards the guard)', () => {
+  const jobs = loadReleaseJobs()
+  const buggy = { ...jobs, 'publish-containers': { ...jobs['publish-containers']!, if: "needs.prepare.outputs.promote_mode != 'true'" } }
+  const r = simulate(buggy, { outputs: REUSED_GREEN })
+  assert.equal(r['publish-containers'], 'skipped')
+  assert.equal(r['publish-release'], 'skipped')
+  assert.equal(r['publish-cli'], 'skipped')
+})

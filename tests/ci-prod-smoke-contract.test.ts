@@ -683,7 +683,11 @@ test('release.yml Pillar 2: promote_from promote-by-digest skips rebuilds but ke
 
   // Full builds publish; promotions never rebuild.
   const publish = wf.jobs['publish-containers']!
-  assert.equal(cond(publish.if), "needs.prepare.outputs.promote_mode != 'true'")
+  assert.equal(
+    cond(publish.if),
+    "always() && !cancelled() && needs.prepare.result == 'success' && needs.approve-and-tag.result == 'success' && needs.prepare.outputs.promote_mode != 'true'",
+    'a bare if: is implicitly success() && (...), which is false when candidate-smoke was skipped (run 47045362546)',
+  )
   assert.equal(publish.uses, './.github/workflows/docker-publish.yml')
 
   const promote = wf.jobs['promote-containers']
@@ -691,7 +695,7 @@ test('release.yml Pillar 2: promote_from promote-by-digest skips rebuilds but ke
   assert.deepEqual(needsOf(promote), ['prepare', 'approve-and-tag'])
   assert.equal(
     cond(promote.if),
-    "always() && needs.prepare.result == 'success' && needs.approve-and-tag.result == 'success' && needs.prepare.outputs.promote_mode == 'true'",
+    "always() && !cancelled() && needs.prepare.result == 'success' && needs.approve-and-tag.result == 'success' && needs.prepare.outputs.promote_mode == 'true'",
   )
   assert.equal(promote.environment, undefined, 'promotion runs after (not instead of) the release approval')
   assert.deepEqual(promote.permissions, { contents: 'read', packages: 'write' })
@@ -715,7 +719,7 @@ test('release.yml Pillar 2: promote_from promote-by-digest skips rebuilds but ke
   assert.deepEqual(needsOf(release), ['prepare', 'approve-and-tag', 'publish-containers', 'promote-containers'])
   assert.equal(
     cond(release.if),
-    "always() && needs.approve-and-tag.result == 'success' && (needs.publish-containers.result == 'success' || needs.promote-containers.result == 'success')",
+    "always() && !cancelled() && needs.prepare.result == 'success' && needs.approve-and-tag.result == 'success' && ((needs.prepare.outputs.promote_mode != 'true' && needs.publish-containers.result == 'success') || (needs.prepare.outputs.promote_mode == 'true' && needs.promote-containers.result == 'success'))",
   )
   const releaseStep = release.steps?.find(s => s.name === 'Create GitHub Release')
   assert.equal(releaseStep?.env?.KOVO_DIGEST, '${{ needs.publish-containers.outputs.kovo_digest || needs.promote-containers.outputs.kovo_digest }}')
@@ -735,7 +739,10 @@ test('release.yml publish-cli: @kovo-sh/cli via npm OIDC Trusted Publishing --pr
   const job = wf.jobs['publish-cli']
   assert.ok(job, 'release.yml must define publish-cli')
   assert.deepEqual(needsOf(job), ['prepare', 'approve-and-tag', 'publish-containers', 'promote-containers', 'publish-release'])
-  assert.equal(cond(job.if), "${{ !cancelled() && inputs.publish_npm != false && needs.publish-release.result == 'success' }}")
+  assert.equal(
+    cond(job.if),
+    "always() && !cancelled() && inputs.publish_npm != false && needs.prepare.result == 'success' && needs.approve-and-tag.result == 'success' && needs.publish-release.result == 'success'",
+  )
   assert.equal(job.environment, undefined, 'approve-and-tag already holds the release approval; a second environment would double-pause')
   assert.deepEqual(job.permissions, { contents: 'read', 'id-token': 'write' }, 'OIDC needs id-token: write and nothing broader')
 

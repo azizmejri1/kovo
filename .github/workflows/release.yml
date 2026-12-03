@@ -602,7 +602,15 @@ jobs:
   publish-containers:
     name: Build & publish multi-arch containers
     needs: [prepare, approve-and-tag]
-    if: needs.prepare.outputs.promote_mode != 'true'
+    # Explicit status function: a bare `if:` is implicitly `success() && (...)`, and success() is
+    # false whenever any ancestor was skipped (e.g. candidate-smoke on the reused-green fast path),
+    # which silently skipped publish-containers -> publish-release -> publish-cli (run 47045362546).
+    if: >-
+      always()
+      && !cancelled()
+      && needs.prepare.result == 'success'
+      && needs.approve-and-tag.result == 'success'
+      && needs.prepare.outputs.promote_mode != 'true'
     permissions:
       contents: read
       packages: write
@@ -624,6 +632,7 @@ jobs:
     needs: [prepare, approve-and-tag]
     if: >-
       always()
+      && !cancelled()
       && needs.prepare.result == 'success'
       && needs.approve-and-tag.result == 'success'
       && needs.prepare.outputs.promote_mode == 'true'
@@ -703,8 +712,11 @@ jobs:
     needs: [prepare, approve-and-tag, publish-containers, promote-containers]
     if: >-
       always()
+      && !cancelled()
+      && needs.prepare.result == 'success'
       && needs.approve-and-tag.result == 'success'
-      && (needs.publish-containers.result == 'success' || needs.promote-containers.result == 'success')
+      && ((needs.prepare.outputs.promote_mode != 'true' && needs.publish-containers.result == 'success')
+        || (needs.prepare.outputs.promote_mode == 'true' && needs.promote-containers.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -798,7 +810,13 @@ jobs:
   publish-cli:
     name: Publish @kovo-sh/cli to npm (OIDC provenance)
     needs: [prepare, approve-and-tag, publish-containers, promote-containers, publish-release]
-    if: ${{ !cancelled() && inputs.publish_npm != false && needs.publish-release.result == 'success' }}
+    if: >-
+      always()
+      && !cancelled()
+      && inputs.publish_npm != false
+      && needs.prepare.result == 'success'
+      && needs.approve-and-tag.result == 'success'
+      && needs.publish-release.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
