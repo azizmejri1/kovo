@@ -711,17 +711,17 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   })
   const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
-  const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostMintLedger = seedHostMintLedgerFromGrant(grant.personas), hostRolePremises: IntraTenantRolePremise[] = []
+  const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostMintLedger = seedHostMintLedgerFromGrant(grant.personas), hostRolePremises: IntraTenantRolePremise[] = [], runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
   let policyLeads: readonly MissingRoleGuardLead[] = [], sdlOperations: readonly GraphqlSdlOperation[] = []
   if (v9RepoDir && !host.signal.aborted) {
-    try { const pm = extractPolicyModel({ repoRoot: v9RepoDir }); policyLeads = pm.missingGuardLeads; hostRolePremises.push(...buildHostRolePremisesFromPolicy(pm.rolePremises)) } catch { /* advisory */ }
+    try { const pm = extractPolicyModel({ repoRoot: v9RepoDir, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) }); policyLeads = pm.missingGuardLeads; hostRolePremises.push(...buildHostRolePremisesFromPolicy(pm.rolePremises)) } catch { /* advisory */ }
     try { sdlOperations = collectDataAccessObligations(v9RepoDir, { adapters: [], signal: host.signal }).sdlOperations } catch { /* advisory */ }
   }
   const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab') })
   const v9OracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) =>
     mintTenancyCanaryIntoLedger(args as Parameters<typeof mintTenancyCanaryIntoLedger>[0], grant.personas, hostMintLedger) ?? baseOracleHandlers.mintCanary!(args),
   } : baseOracleHandlers
-  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises }), runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
+  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises })
   const onMatrixConfirmed = (outcome: MatrixTenancyCorroborationOutcome) => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) metrics.confirmedPersisted += 1; return p }
   const v9Verifier = Object.assign(serializeVerifierByOrigin(rawVerifier, {
     signal: host.signal,

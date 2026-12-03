@@ -9,11 +9,12 @@
  *   3. Multi-param path materialization (`materializeMultiParamPath`): replaces ALL `:param`, `[param]`, `{param}`
  *      segments against `PersonaObjectLedger`, returning `null` if any intermediate param lacks a real ledger ID.
  */
-import type { GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
+import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
 import type { MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
 import type { PersonaObjectEntry } from './persona-object-ledger.ts'
+import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
 
@@ -61,7 +62,18 @@ const ENTITY_ALIASES: Readonly<Record<string, string>> = {
   doc: 'document', ws: 'workspace', usr: 'user', acct: 'account', seg: 'segment', srv: 'survey', surv: 'survey',
   cmp: 'company', tm: 'team', fld: 'folder', tpl: 'template', wh: 'webhook',
 }
-const MAX_GQL_READ = 12, MAX_GQL_MUT = 8, MAX_TRPC_READ = 12, MAX_TRPC_MUT = 8, MAX_GQL_SEEDS = 8
+const MAX_GQL_READ = 12, MAX_GQL_MUT = 8, MAX_TRPC_READ = 12, MAX_TRPC_MUT = 8, MAX_GQL_SEEDS = 8, MAX_NEXT_ACTION_MUT = 8, MAX_FK_CREATE = 10
+const CREATE_ROUTE_ACTION_RE = /^(?:create|new|add|insert)[A-Z0-9_]*$/i
+const REST_CREATE_SKIP_RE = /(?:^|\/)(?:auth|login|logout|signin|signout|signup|register|oauth|callback|graphql|metadata|trpc|rpc|webhook|health|ping|rotate|promote|demote|invite|share|unshare|publish|unpublish|verify|reset|refresh|session|delete|remove|destroy|revoke|transfer|ban|suspend)(?:\/|$)/i
+const NEXT_ACTION_HINT_RE = /^(?:(?:GET|POST|PUT|PATCH|DELETE|ANY)\s+)?(\/[^\s#?]*)#next-action:([^\s#?]+)$/i
+const SECONDARY_FK_PARENT_PRIORITY: ReadonlyArray<readonly [string, string]> = [
+  ['project', 'projectId'], ['team', 'teamId'], ['folder', 'folderId'], ['environment', 'environmentId'],
+  ['workspace', 'workspaceId'], ['document', 'documentId'], ['organization', 'organizationId'],
+]
+const SECONDARY_FK_ALLOWED_NORM: ReadonlySet<string> = new Set([
+  'projectid', 'teamid', 'organizationid', 'orgid', 'workspaceid', 'environmentid', 'folderid', 'documentid',
+])
+const TENANT_SCOPE_KEYS: ReadonlySet<string> = new Set(['tenant', 'tenantid', 'org', 'orgid', 'organizationid', 'workspaceid'])
 
 const normKey = (raw: string): string => raw.trim().toLowerCase().replace(/[_-]/g, '')
 const normOrigin = (raw: string): string => raw.trim().toLowerCase()
@@ -128,8 +140,12 @@ function findLedgerEntryForParam(paramName: string, prevStaticSeg: string | null
     if (exactField) return exactField
   }
   if (!targetEntity) return undefined
-  return entries.find(e => canonicalEntity(e.entityKind) === targetEntity && PRIMARY_ID_KEYS.has(normKey(e.fieldName)))
+  const hit = entries.find(e => canonicalEntity(e.entityKind) === targetEntity && PRIMARY_ID_KEYS.has(normKey(e.fieldName)))
     ?? entries.find(e => entryMatchesTarget(e, paramNorm, isGeneric, targetEntity))
+  if (hit || (targetEntity !== 'member' && targetEntity !== 'membership')) return hit
+  const alt = targetEntity === 'member' ? 'membership' : 'member'
+  return entries.find(e => canonicalEntity(e.entityKind) === alt && PRIMARY_ID_KEYS.has(normKey(e.fieldName)))
+    ?? entries.find(e => entryMatchesTarget(e, paramNorm, isGeneric, alt))
 }
 
 /** Pick the victim ledger entry matching the leaf parameter/segment of a parameterized route template. */
@@ -210,6 +226,63 @@ export function materializeMultiParamPath(template: string, primaryId: string | 
   return PARAM_TOKEN_RE.test(out) ? null : `${out}${qs}`
 }
 
+/** Materialize a mutate/create path without appending FK IDs onto param-less collection or tRPC routes. */
+export function materializeMutatePath(template: string, ledgerEntries: readonly PersonaObjectEntry[]): string | null {
+  const pathOnly = (stripLeadingMethod(template).split('?')[0] ?? '').split('#')[0]?.trim() ?? ''
+  if (!pathOnly.startsWith('/')) return null
+  if (TRPC_PREFIX_RE.test(pathOnly)) return pathOnly
+  return PARAM_TOKEN_RE.test(pathOnly) ? materializeMultiParamPath(pathOnly, null, ledgerEntries) : pathOnly
+}
+
+/** Parse a Next.js Server Action `routeHint` (`POST /settings#next-action:<id>`) or explicit `nextActionId`. */
+export function parseNextActionRouteHint(routeHint?: string, nextActionId?: string): { readonly pagePath: string; readonly actionId: string } | null {
+  const raw = routeHint?.trim() ?? '', m = NEXT_ACTION_HINT_RE.exec(raw)
+  if (m) return { pagePath: m[1]! || '/', actionId: (nextActionId?.trim() || m[2]!).trim() }
+  if (nextActionId?.trim()) {
+    const clean = (stripLeadingMethod(raw).split(/[?#]/, 1)[0] ?? '').trim()
+    return { pagePath: clean.startsWith('/') ? clean : '/', actionId: nextActionId.trim() }
+  }
+  return null
+}
+export const buildNextActionHeaders = (actionId: string): Readonly<Record<string, string>> =>
+  ({ 'Next-Action': actionId, Accept: 'text/x-component', 'Content-Type': 'text/plain;charset=UTF-8' })
+
+/** Resolve a victim ledger entry for a secondary-FK field by exact fieldName or parent entityKind. */
+export function resolveSecondaryFkValue(fieldName: string, victimEntries: readonly PersonaObjectEntry[]): PersonaObjectEntry | undefined {
+  if (victimEntries.length === 0) return undefined
+  const fNorm = normKey(fieldName), exact = victimEntries.find(e => normKey(e.fieldName) === fNorm)
+  if (exact) return exact
+  const entity = canonicalEntity(fieldName.replace(/_?id$/i, ''))
+  return entity ? pickVictimEntry(entity, victimEntries, false) : undefined
+}
+export function secondaryFkWasRejected(
+  variantBody: string | undefined, fkFields: readonly string[] | undefined, sentFkValues: Readonly<Record<string, string>>, attackerTenant: string, victimTenant: string | null,
+): boolean {
+  if (!variantBody || !fkFields?.length) return false
+  const t = variantBody.trim(); if (!t.startsWith('{') && !t.startsWith('[')) return false
+  let root: unknown; try { root = JSON.parse(t) } catch { return false }
+  const sentVals = fkFields.map(f => sentFkValues[f]).filter((v): v is string => Boolean(v)), fkNorms = new Set(fkFields.map(normKey))
+  if (sentVals.length === 0) return false
+  let sawFkKey = false, sawMatchedFk = false, sawAttackerTenant = false, sawVictimTenant = false
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 8 || !node || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const x of node) walk(x, depth + 1); return }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      const nk = normKey(k)
+      if (typeof v === 'string' || typeof v === 'number') {
+        const s = String(v).trim()
+        if (fkNorms.has(nk)) { sawFkKey = true; if (sentVals.includes(s)) sawMatchedFk = true }
+        if (TENANT_SCOPE_KEYS.has(nk)) {
+          if (s.toLowerCase() === attackerTenant.toLowerCase()) sawAttackerTenant = true
+          if (victimTenant && s.toLowerCase() === victimTenant.toLowerCase()) sawVictimTenant = true
+        }
+      } else walk(v, depth + 1)
+    }
+  }
+  walk(root, 0)
+  return sawMatchedFk ? false : (sawFkKey || (sawAttackerTenant && !sawVictimTenant && !sentVals.some(v => t.includes(v))))
+}
+
 function classifyGraphqlQuery(field: string): 'generic_id' | 'explicit_id' | 'viewer' | 'list' | 'singular' | 'skip' {
   if (!GQL_IDENT_RE.test(field) || field.startsWith('__') || AUTH_OP_SKIP_RE.test(field)) return 'skip'
   if (GQL_VIEWER_RE.test(field)) return 'viewer'
@@ -257,12 +330,20 @@ export interface PlanProtocolMatrixSlotsInput {
   readonly sdlOperations: readonly GraphqlSdlOperation[]; readonly routes: readonly GridRoute[]
   readonly victimEntries: readonly PersonaObjectEntry[]; readonly victimTenant: string
   readonly crossAttacker: MatrixSweepPersona | undefined; readonly intraActor: MatrixSweepPersona | undefined
+  readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly obligations?: readonly DataAccessObligation[]
+  readonly exemplars?: readonly WireExemplar[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly slots: MatrixSweepSlot[]
 }
 
 /** Plan deterministic GraphQL SDL and tRPC (`/api/trpc/` + `/trpc/`) matrix-sweep slots. */
 export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): void {
   const { routes, victimEntries, victimTenant, crossAttacker, intraActor, slots } = input
+  const pushIntra = (slotId: string, request: MatrixSweepRequest, requiredRole: string, reason: string): void => {
+    slots.push({ slotId, kind: 'intra_tenant_role_premise', oracleId: 'intra_tenant_rbac_bfla', mode: 'bfla', attackerPersona: intraActor!.persona, victimPersona: null, attackerTenant: victimTenant, victimTenant, request, canaryRole: 'none', requiresExplicitPremise: true, requiredRole, reason })
+  }
+  const pushRead = (slotId: string, entry: PersonaObjectEntry, request: MatrixSweepRequest, reason: string): void => {
+    slots.push({ slotId, kind: 'cross_tenant_primary_id', oracleId: 'tenancy_canary', mode: 'read', attackerPersona: crossAttacker!.persona, victimPersona: entry.ownerPersona.trim() || null, attackerTenant: crossAttacker!.tenant, victimTenant, request, canaryRole: 'victim_seed', requiresExplicitPremise: false, requiredRole: null, reason })
+  }
   const sdlUnique = new Map<string, GraphqlSdlOperation>()
   for (const op of input.sdlOperations) { const k = `${op.type}:${op.field}`; if (!sdlUnique.has(k)) sdlUnique.set(k, op) }
   const sortedSdl = [...sdlUnique.values()].sort((a, b) => a.type.localeCompare(b.type) || a.field.localeCompare(b.field))
@@ -277,17 +358,10 @@ export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): vo
       const entry = matched ?? ((cls === 'generic_id' || cls === 'explicit_id' || GQL_DOMAIN_ENTITY_RE.test(op.field)) ? pickVictimEntry('', victimEntries, true) : undefined)
       if (entry) cands.push({ op, entry, tier: matched ? 0 : (cls === 'generic_id' || cls === 'explicit_id' ? 1 : 2) })
     }
-    cands.sort((a, b) => a.tier - b.tier || a.op.field.localeCompare(b.op.field))
-    for (const { op, entry } of cands.slice(0, MAX_GQL_READ)) {
+    for (const { op, entry } of cands.sort((a, b) => a.tier - b.tier || a.op.field.localeCompare(b.op.field)).slice(0, MAX_GQL_READ)) {
       const gqlPath = resolveGraphqlPath(op, routes), bodyObj = buildGraphqlReadBody(op.field, entry.resourceId)
       const dec = decodeProtocolRequest({ method: 'POST', path: gqlPath, headers: { 'content-type': 'application/json' }, body: bodyObj })
-      const req: MatrixSweepRequest = { transport: dec.transport, method: 'POST', path: gqlPath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, body: JSON.stringify(bodyObj) }
-      slots.push({
-        slotId: `cross_tenant_primary_id:gql:${crossAttacker.persona}:${op.field}:${entry.resourceId}`, kind: 'cross_tenant_primary_id', oracleId: 'tenancy_canary', mode: 'read',
-        attackerPersona: crossAttacker.persona, victimPersona: entry.ownerPersona.trim() || null, attackerTenant: crossAttacker.tenant, victimTenant,
-        request: req, canaryRole: 'victim_seed', requiresExplicitPremise: false, requiredRole: null,
-        reason: `GraphQL SDL Query ${op.field} on ${gqlPath} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}`,
-      })
+      pushRead(`cross_tenant_primary_id:gql:${crossAttacker.persona}:${op.field}:${entry.resourceId}`, entry, { transport: dec.transport, method: 'POST', path: gqlPath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, body: JSON.stringify(bodyObj) }, `GraphQL SDL Query ${op.field} on ${gqlPath} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}`)
     }
   }
 
@@ -296,16 +370,9 @@ export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): vo
     for (const op of sortedSdl) {
       if (added >= MAX_GQL_MUT) break
       if (op.type !== 'Mutation' || !GQL_IDENT_RE.test(op.field) || AUTH_OP_SKIP_RE.test(op.field) || !PRIVILEGED_ROLE_OP_RE.test(op.field)) continue
-      const entry = pickVictimEntry(graphqlEntityFromField(op.field), victimEntries, true)
-      const gqlPath = resolveGraphqlPath(op, routes), bodyObj = buildGraphqlMutationBody(op.field, entry?.resourceId)
+      const entry = pickVictimEntry(graphqlEntityFromField(op.field), victimEntries, true), gqlPath = resolveGraphqlPath(op, routes), bodyObj = buildGraphqlMutationBody(op.field, entry?.resourceId)
       const dec = decodeProtocolRequest({ method: 'POST', path: gqlPath, headers: { 'content-type': 'application/json' }, body: bodyObj })
-      const req: MatrixSweepRequest = { transport: dec.transport, method: 'POST', path: gqlPath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, body: JSON.stringify(bodyObj) }
-      slots.push({
-        slotId: `intra_tenant_role_premise:gql:${op.field}`, kind: 'intra_tenant_role_premise', oracleId: 'intra_tenant_rbac_bfla', mode: 'bfla',
-        attackerPersona: intraActor.persona, victimPersona: null, attackerTenant: victimTenant, victimTenant,
-        request: req, canaryRole: 'none', requiresExplicitPremise: true, requiredRole: 'owner',
-        reason: `GraphQL SDL privileged Mutation ${op.field} on ${gqlPath}`,
-      })
+      pushIntra(`intra_tenant_role_premise:gql:${op.field}`, { transport: dec.transport, method: 'POST', path: gqlPath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, body: JSON.stringify(bodyObj) }, 'owner', `GraphQL SDL privileged Mutation ${op.field} on ${gqlPath}`)
       added += 1
     }
   }
@@ -314,39 +381,93 @@ export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): vo
   let trpcReads = 0, trpcMuts = 0
   for (const r of sortedRoutes) {
     if (r.isAuthInfra) continue
-    const parsed = parseTrpcRoute(r.pathTemplate)
-    if (!parsed) continue
-    const isMut = MUTATING_METHODS.has(r.method.toUpperCase()) || TRPC_MUTATE_ACTION_RE.test(parsed.action)
-    const entity = canonicalEntity(parsed.router || graphqlEntityFromField(parsed.action))
+    const parsed = parseTrpcRoute(r.pathTemplate); if (!parsed) continue
+    const isMut = MUTATING_METHODS.has(r.method.toUpperCase()) || TRPC_MUTATE_ACTION_RE.test(parsed.action), entity = canonicalEntity(parsed.router || graphqlEntityFromField(parsed.action))
     if (!isMut && crossAttacker && victimEntries.length > 0 && trpcReads < MAX_TRPC_READ) {
       if (TRPC_LIST_ONLY_RE.test(parsed.action) || !TRPC_BY_ID_READ_RE.test(parsed.action)) continue
-      const entry = pickVictimEntry(entity, victimEntries, true)
-      if (!entry) continue
+      const entry = pickVictimEntry(entity, victimEntries, true); if (!entry) continue
       const payload: Record<string, unknown> = { id: entry.resourceId, ...(!PRIMARY_ID_KEYS.has(normKey(entry.fieldName)) ? { [entry.fieldName]: entry.resourceId } : {}) }
-      const wirePath = `${parsed.prefix}/${parsed.procedure}?input=${encodeURIComponent(JSON.stringify({ json: payload }))}`
-      const dec = decodeProtocolRequest({ method: 'GET', path: wirePath })
-      slots.push({
-        slotId: `cross_tenant_primary_id:trpc:${crossAttacker.persona}:${parsed.procedure}:${entry.resourceId}`, kind: 'cross_tenant_primary_id', oracleId: 'tenancy_canary', mode: 'read',
-        attackerPersona: crossAttacker.persona, victimPersona: entry.ownerPersona.trim() || null, attackerTenant: crossAttacker.tenant, victimTenant,
-        request: { transport: dec.transport, method: 'GET', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey },
-        canaryRole: 'victim_seed', requiresExplicitPremise: false, requiredRole: null,
-        reason: `tRPC read procedure ${parsed.procedure} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}`,
-      })
+      const wirePath = `${parsed.prefix}/${parsed.procedure}?input=${encodeURIComponent(JSON.stringify({ json: payload }))}`, dec = decodeProtocolRequest({ method: 'GET', path: wirePath })
+      pushRead(`cross_tenant_primary_id:trpc:${crossAttacker.persona}:${parsed.procedure}:${entry.resourceId}`, entry, { transport: dec.transport, method: 'GET', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey }, `tRPC read procedure ${parsed.procedure} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}`)
       trpcReads += 1
     } else if (isMut && intraActor && trpcMuts < MAX_TRPC_MUT && PRIVILEGED_ROLE_OP_RE.test(parsed.procedure)) {
-      const payload = buildPlausibleMutationFields(`${parsed.prefix}/${parsed.procedure}`, `POST ${parsed.prefix}/${parsed.procedure}`, victimEntries, {
-        requiredRole: 'owner', leafEntity: entity, includeId: true, includeFallbackId: true,
-      })
-      const bodyObj = { json: payload }, wirePath = `${parsed.prefix}/${parsed.procedure}`
-      const dec = decodeProtocolRequest({ method: 'POST', path: wirePath, headers: { 'content-type': 'application/json' }, body: bodyObj })
-      slots.push({
-        slotId: `intra_tenant_role_premise:trpc:${parsed.procedure}`, kind: 'intra_tenant_role_premise', oracleId: 'intra_tenant_rbac_bfla', mode: 'bfla',
-        attackerPersona: intraActor.persona, victimPersona: null, attackerTenant: victimTenant, victimTenant,
-        request: { transport: dec.transport, method: 'POST', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, body: JSON.stringify(bodyObj) },
-        canaryRole: 'none', requiresExplicitPremise: true, requiredRole: 'owner',
-        reason: `tRPC privileged mutation ${parsed.procedure}`,
-      })
+      const payload = buildPlausibleMutationFields(`${parsed.prefix}/${parsed.procedure}`, `POST ${parsed.prefix}/${parsed.procedure}`, victimEntries, { requiredRole: 'owner', leafEntity: entity, includeId: true, includeFallbackId: true })
+      const bodyObj = { json: payload }, wirePath = `${parsed.prefix}/${parsed.procedure}`, dec = decodeProtocolRequest({ method: 'POST', path: wirePath, headers: { 'content-type': 'application/json' }, body: bodyObj })
+      pushIntra(`intra_tenant_role_premise:trpc:${parsed.procedure}`, { transport: dec.transport, method: 'POST', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, body: JSON.stringify(bodyObj) }, 'owner', `tRPC privileged mutation ${parsed.procedure}`)
       trpcMuts += 1
+    }
+  }
+
+  // Next.js Server Actions (`POST <pageRoute>` with `Next-Action: <id>` and `Accept: text/x-component`).
+  if (intraActor) {
+    const seenNa = new Set<string>()
+    const addNextAction = (pagePath: string, actionId: string, label: string, requiredRole: string, reason: string): void => {
+      const k = `${pagePath}|${actionId.toLowerCase()}`; if (seenNa.has(k) || seenNa.size >= MAX_NEXT_ACTION_MUT) return
+      seenNa.add(k)
+      const headers = buildNextActionHeaders(actionId), body = '[]', dec = decodeProtocolRequest({ method: 'POST', path: pagePath, headers, body })
+      pushIntra(`intra_tenant_role_premise:next-action:${label}:${actionId.slice(0, 12).toLowerCase()}`, { transport: dec.transport, method: 'POST', path: pagePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, headers, body }, requiredRole, reason)
+    }
+    for (const lead of [...(input.policyLeads ?? [])].sort((a, b) => a.id.localeCompare(b.id))) {
+      const parsed = parseNextActionRouteHint(lead.routeHint, lead.nextActionId)
+      if (parsed) addNextAction(parsed.pagePath, parsed.actionId, lead.enclosingSymbol, lead.requiredRoles[0] ?? 'owner', `white-box policy lead ${lead.id} (${lead.file}:${lead.line})`)
+    }
+    for (const a of [...(input.runtimeServerActions ?? [])].sort((a, b) => a.actionId.localeCompare(b.actionId))) {
+      const name = a.exportName?.trim() ?? ''; if (!name || !PRIVILEGED_ROLE_OP_RE.test(name)) continue
+      const raw = (a.pagePath ?? a.pageRoute ?? '/').trim()
+      addNextAction(raw.startsWith('/') ? raw : `/${raw || ''}`, a.actionId.trim(), name, 'owner', `Next.js Server Action ${name} (${raw || '/'})`)
+    }
+  }
+
+  // REST & tRPC create mutations referencing a secondary FK (`projectId`, `team_id`, `teamId`, `organizationId`, etc.).
+  if (crossAttacker && victimEntries.length > 0) {
+    let fkAdded = 0
+    for (const r of sortedRoutes) {
+      if (fkAdded >= MAX_FK_CREATE || r.isAuthInfra) continue
+      const clean = (r.pathTemplate.split('?')[0] ?? '').split('#')[0]?.trim() ?? ''; if (!clean.startsWith('/')) continue
+      const parsedTrpc = parseTrpcRoute(clean)
+      let wirePath: string | null = null, routeEntity = '', isApiTrpc = false, isTrpcCreate = false
+      if (parsedTrpc) {
+        if (!CREATE_ROUTE_ACTION_RE.test(parsedTrpc.action)) continue
+        wirePath = `${parsedTrpc.prefix}/${parsedTrpc.procedure}`; isTrpcCreate = true; isApiTrpc = /^\/api\/trpc\//i.test(wirePath)
+        routeEntity = canonicalEntity(parsedTrpc.router || graphqlEntityFromField(parsedTrpc.action))
+      } else {
+        if (r.method.toUpperCase() !== 'POST' || REST_CREATE_SKIP_RE.test(clean)) continue
+        const segs = clean.split('/').filter(Boolean), last = segs[segs.length - 1] ?? ''
+        if (!last || PARAM_TOKEN_RE.test(last) || GENERIC_SEG_RE.test(last)) continue
+        wirePath = materializeMutatePath(clean, victimEntries); if (!wirePath) continue; routeEntity = canonicalEntity(last)
+      }
+      const fkPairs: Array<{ field: string; entry: PersonaObjectEntry }> = []
+      const pushFk = (field: string): void => { const hit = !fkPairs.some(p => normKey(p.field) === normKey(field)) ? resolveSecondaryFkValue(field, victimEntries) : undefined; if (hit) fkPairs.push({ field, entry: hit }) }
+      for (const o of input.obligations ?? []) if (o.kind === 'unverified_secondary_fk_binding' && (!isTrpcCreate || o.language === 'typescript') && canonicalEntity(o.model) === routeEntity) for (const f of o.secondaryFkFields) pushFk(f)
+      let sawPostEx = false
+      for (const ex of input.exemplars ?? []) {
+        if (ex.method.toUpperCase() !== 'POST' || ex.pathTemplate !== clean) continue
+        sawPostEx = true
+        const s = ex.redactedBodySkeleton?.jsonShape, rec = s && typeof s === 'object' && !Array.isArray(s) ? (s as Record<string, unknown>) : null
+        const inner = rec?.json && typeof rec.json === 'object' && !Array.isArray(rec.json) ? (rec.json as Record<string, unknown>) : rec
+        if (inner) for (const k of Object.keys(inner)) if (SECONDARY_FK_ALLOWED_NORM.has(normKey(k))) pushFk(k)
+      }
+      if (fkPairs.length === 0 && !sawPostEx) {
+        for (const [parentEntity, defaultField] of SECONDARY_FK_PARENT_PRIORITY) {
+          if (parentEntity === routeEntity) continue
+          const fkEntry = victimEntries.find(e => SECONDARY_FK_ALLOWED_NORM.has(normKey(e.fieldName)) && canonicalEntity(e.fieldName.replace(/_?id$/i, '')) === parentEntity)
+          if (fkEntry) { fkPairs.push({ field: fkEntry.fieldName, entry: fkEntry }); break }
+          if (isTrpcCreate) { const pHit = pickVictimEntry(parentEntity, victimEntries, false); if (pHit) { fkPairs.push({ field: defaultField, entry: pHit }); break } }
+        }
+      }
+      const chosen = fkPairs[0]; if (!chosen) continue
+      const payload = buildPlausibleMutationFields(wirePath, `POST ${clean}`, victimEntries, { mutationFields: [chosen.field] })
+      payload[chosen.field] = chosen.entry.resourceId
+      const bodyObj = isApiTrpc ? { json: payload } : payload, dec = decodeProtocolRequest({ method: 'POST', path: wirePath, headers: { 'content-type': 'application/json' }, body: bodyObj })
+      slots.push({
+        slotId: `cross_tenant_secondary_fk:create:${crossAttacker.persona}:${wirePath}:${chosen.field}:${chosen.entry.resourceId}`,
+        kind: 'cross_tenant_secondary_fk', oracleId: 'tenancy_canary', mode: 'write',
+        attackerPersona: crossAttacker.persona, victimPersona: chosen.entry.ownerPersona.trim() || null, attackerTenant: crossAttacker.tenant, victimTenant,
+        request: { transport: dec.transport, method: 'POST', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, mutationFields: [chosen.field], body: JSON.stringify(bodyObj) },
+        canaryRole: 'attacker_mutation', requiresExplicitPremise: false, requiredRole: null,
+        reason: `cross-tenant secondary-FK ${isTrpcCreate ? 'tRPC' : 'REST'} create (${chosen.field}=${chosen.entry.resourceId}) on POST ${wirePath}`,
+      })
+      fkAdded += 1
     }
   }
 }
@@ -421,6 +542,7 @@ function routeHintMatchesSlot(routeHint: string, slot: MatrixSweepSlot): boolean
 
 /** True when an `intra_tenant_role_premise` slot is backed by a white-box policy lead on a domain mutation. */
 export function isPolicyBackedDomainMutationSlot(slot: MatrixSweepSlot, policyLeads: readonly MissingRoleGuardLead[] | undefined): boolean {
+  if (slot.request.transport === 'next-action' && (slot.reason.startsWith('white-box policy lead ') || PRIVILEGED_ROLE_OP_RE.test(slot.reason))) return true
   if (!POLICY_DOMAIN_MUTATION_RE.test(slot.request.operationKey)) return false
   if (slot.reason.startsWith('white-box policy lead ')) return true
   if (!policyLeads || policyLeads.length === 0) return false
@@ -446,7 +568,7 @@ export function buildProtocolSlotWireFallback(slot: MatrixSweepSlot, entries: re
       if (!path.includes('input=')) path = `${path}${path.includes('?') ? '&' : '?'}input=${encodeURIComponent(JSON.stringify({ json: payload }))}`
       return { path }
     }
-    return { path, bodyObj: { json: buildPlausibleMutationBody(slot, entries) } }
+    return { path, bodyObj: /^\/api\/trpc\//i.test(path) ? { json: buildPlausibleMutationBody(slot, entries) } : buildPlausibleMutationBody(slot, entries) }
   }
   if (slot.request.transport === 'graphql') {
     const hashIdx = slot.request.operationKey.indexOf('#gql:')
