@@ -7,6 +7,7 @@
  *   - `browser_verify`: host `resolveScopedBrowserDriverForVerify` -> DOM execution (XSS/CSRF) & redirect oracles
  *   - `submit_verify_script`: bounded escape hatch for Tier-2 `ProofSynthesizer` `ctx.chain` scripts,
  *     strictly evaluated fail-closed through `runAgentScriptProof` (`HostFactLog` + `TerminalOracleRegistry`)
+ *   - `code_graph`: run-scoped, zero-shell `CodeGraphPort` queries over the jailed repo root (`code-graph-tool.ts`)
  */
 import type { Grant } from '../boundary/transport/broker.ts'
 import { getOrCreatePrincipalCustodyStore } from '../boundary/custody/principal.ts'
@@ -17,6 +18,7 @@ import type { Assignment, Run } from '../store.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
 import { resolveScopedBrowserDriverForVerify } from '../verify/script/verify-support.ts'
 import type { CrownJewelAsset } from './asset-triage.ts'
+import { createCodeGraphToolSession, type CodeGraphToolAction, type CodeGraphToolSession } from './code-graph-tool.ts'
 import type { V9LiveMetrics, V9LiveSeamHost } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import { validateSynthesizedVerifyScript } from './proof-synthesizer.ts'
@@ -117,12 +119,13 @@ export interface Option7OracleHandlers {
   readonly checkCanary?: (args: CheckCanaryArgs) => Promise<CheckCanaryOutcome>
   readonly browserVerify?: (args: BrowserVerifyArgs) => Promise<BrowserVerifyOutcome>
   readonly submitVerifyScript?: (args: SubmitVerifyScriptArgs) => Promise<SubmitVerifyScriptOutcome>
+  /** Run-scoped `code_graph` session (bound to the run's repo root; `dispose()` releases its cached index). */
+  readonly codeGraph?: CodeGraphToolSession
 }
 
-export type OracleToolAction = Extract<
-  InvestigatorAction,
-  { tool: 'mint_canary' | 'check_canary' | 'browser_verify' | 'submit_verify_script' }
->
+export type OracleToolAction =
+  | Extract<InvestigatorAction, { tool: 'mint_canary' | 'check_canary' | 'browser_verify' | 'submit_verify_script' }>
+  | CodeGraphToolAction
 
 export interface OracleToolDispatchContext {
   readonly allowedOrigins: readonly string[]
@@ -137,9 +140,10 @@ const ORACLE_TOOLS: ReadonlySet<string> = new Set([
   'check_canary',
   'browser_verify',
   'submit_verify_script',
+  'code_graph',
 ])
 
-export function isOracleToolAction(action: InvestigatorAction): action is OracleToolAction {
+export function isOracleToolAction(action: { readonly tool: string }): action is OracleToolAction {
   return typeof action === 'object' && action !== null && ORACLE_TOOLS.has(action.tool)
 }
 
@@ -180,6 +184,8 @@ export function createV9LiveOracleHandlers(deps: {
   readonly metrics: V9LiveMetrics
   readonly approvedOrigins: readonly string[]
   readonly verifyBackend: WorkerBackend | null
+  /** Jailed white-box repo root for `code_graph`; absent/null makes `code_graph` fail closed with `REPO_ROOT_UNAVAILABLE`. */
+  readonly repoRoot?: string | null
 }): Option7OracleHandlers {
   const { host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend } = deps
   const compositeOpts = buildCompositeVerifyOptionsFromGrant(grant)
@@ -187,6 +193,8 @@ export function createV9LiveOracleHandlers(deps: {
   let scriptSubmissions = 0
 
   return {
+    codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null }),
+
     async mintCanary(args) {
       const label = (args.label ?? args.purpose ?? 'v10-oob-ssrf').trim().slice(0, 120) || 'v10-oob-ssrf'
       const origin = typeof args.origin === 'string' && args.origin.trim() ? args.origin.trim().toLowerCase() : approvedOrigins[0]
@@ -346,7 +354,7 @@ export function createV9LiveOracleHandlers(deps: {
   }
 }
 
-/** Execute one of the 4 multi-oracle tool actions inside the Option 7 coordinator loop. */
+/** Execute one of the multi-oracle tool actions (incl. `code_graph`) inside the Option 7 coordinator loop. */
 export async function executeOracleToolAction(
   ctx: OracleToolDispatchContext,
   asset: CrownJewelAsset,
@@ -354,6 +362,14 @@ export async function executeOracleToolAction(
 ): Promise<string> {
   const handlers = ctx.oracleHandlers
   switch (action.tool) {
+    case 'code_graph': {
+      if (!handlers?.codeGraph) {
+        const message = 'code_graph is not configured for this run.'
+        return JSON.stringify({ ok: false, tool: 'code_graph', errorCode: 'CODE_GRAPH_UNAVAILABLE', wireSent: false, message })
+      }
+      const { tool: _tool, callId: _callId, ...args } = action
+      return JSON.stringify(handlers.codeGraph.query(args))
+    }
     case 'mint_canary': {
       if (!handlers?.mintCanary) {
         return JSON.stringify({ ok: false, tool: 'mint_canary', errorCode: 'CANARY_BROKER_UNAVAILABLE', wireSent: false, message: 'OOB canary broker is not configured for this run.' })
