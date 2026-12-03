@@ -34,6 +34,8 @@ export interface V9TurnDriverDeps {
   readonly signal: AbortSignal
   readonly run: Run
   readonly pool: readonly ResolvedModelProfile[]
+  /** Optional `'reasoning'` model pool for specialist auditors & Tier-2 `ProofSynthesizer` (falls back to `pool` if empty). */
+  readonly reasoningPool?: readonly ResolvedModelProfile[]
   readonly secrets: readonly NamedSecret[]
   readonly metrics: V9TurnDriverMetrics
   readonly deadlineMs: number
@@ -52,11 +54,12 @@ const PLANNER_TOTAL_MS = 75_000
 const MAX_TURN_TOTAL_MS = 180_000
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
 
-/** True for one-shot white-box planner turns (toolless or submit_whitebox_hypotheses) whose prompts must never poison normal exploration turns. */
+/** True for one-shot planner/specialist turns whose prompts must never poison normal exploration turns. */
 export function isOneShotPlannerRequest(req: Pick<Option7TurnRequest, 'asset' | 'toolNames'>): boolean {
   return req.asset.assetId === 'asset_whitebox_planner'
+    || req.asset.assetId.startsWith('asset_specialist_')
     || req.toolNames.length === 0
-    || (req.toolNames.length === 1 && req.toolNames[0] === 'submit_whitebox_hypotheses')
+    || (req.toolNames.length === 1 && (req.toolNames[0] === 'submit_whitebox_hypotheses' || req.toolNames[0] === 'submit_specialist_leads'))
 }
 
 /** Scale the global v9 turn safety ceiling to run duration so USD budget and wall-clock deadline govern the run. */
@@ -72,6 +75,28 @@ export const OPTION7_PI_TOOLS: readonly Tool[] = [
   { name: 'fork_branch', description: 'Fork the current context prefix to explore a focused verification branch.', parameters: obj({ reason: str(), directive: opt(str()) }) },
   { name: 'verify_chain', description: 'Validate a candidate single-hop or multi-hop finding through the confirmation kernel. Pass terminalExchangeId (from http_send) and optional invariant/hypothesis; omitted fields auto-default.', parameters: obj({ terminalExchangeId: opt(str()), invariant: opt(str()), hypothesis: opt(str()) }) },
   { name: 'verify_corroborated', description: 'Verify a modern-SaaS corroborated finding strictly on the host via the confirmation kernel. Kinds: sca_corroborated_cve (advisoryId, packageName, liveExchangeId, negativeControlExchangeId), signed_url_upload_policy (handlerFile, handlerSymbol, liveExchangeId), or xff_ratelimit_bypass (baselineExchangeIds[>=3], spoofedExchangeId, spoofedFollowUpExchangeId, postSpoofControlExchangeId).', parameters: obj({ kind: str(), advisoryId: opt(str()), packageName: opt(str()), expectedRoutePattern: opt(str()), handlerFile: opt(str()), handlerSymbol: opt(str()), liveExchangeId: opt(str()), negativeControlExchangeId: opt(str()), baselineExchangeIds: opt(arr(str())), spoofedExchangeId: opt(str()), spoofedFollowUpExchangeId: opt(str()), postSpoofControlExchangeId: opt(str()) }) },
+  { name: 'mint_canary', description: 'Mint a unique out-of-band (OOB) HTTP + DNS canary URL backed by the host CanaryBroker for webhook, URL-fetcher, or PDF renderer SSRF verification.', parameters: obj({ label: opt(str()), purpose: opt(str()), origin: opt(str()) }) },
+  { name: 'check_canary', description: 'Check the host CanaryBroker for recorded HTTP or DNS callbacks on a token previously returned by mint_canary.', parameters: obj({ token: str() }) },
+  { name: 'browser_verify', description: 'Navigate an approved target URL in the host-scoped Playwright browser to verify DOM execution sentinels (stored/reflected XSS, CSRF) or off-origin redirect behavior.', parameters: obj({ url: opt(str()), origin: opt(str()), path: opt(str()), principalId: opt(str()), waitForSelector: opt(str()), expectedSentinel: opt(str()), timeoutMs: opt(num()) }) },
+  { name: 'submit_verify_script', description: 'Submit a bounded TypeScript `kovo_verify` verification script (`export default async function (ctx) { ... }`) for Tier-2 stuck-lead proof synthesis, evaluated fail-closed by HostFactLog and TerminalOracleRegistry.', parameters: obj({ script: str(), title: opt(str()), vulnClass: opt(str()), leadId: opt(str()), timeoutMs: opt(num()) }) },
+  {
+    name: 'submit_specialist_leads',
+    description: 'Submit structured ExecutableLead items bound to concrete operationKeys discovered by a reasoning specialist auditor.',
+    parameters: obj({
+      leads: arr(obj({
+        operationKey: opt(str()),
+        origin: opt(str()),
+        vulnClass: str(),
+        targetOracle: opt(str()),
+        handlerFileLine: opt(str()),
+        obligationKind: opt(str()),
+        missingCheck: opt(str()),
+        requiredPersonas: opt(arr(str())),
+        confidence: opt(num()),
+        summary: opt(str()),
+      })),
+    }),
+  },
   { name: 'read_source', description: 'Read up to 120 numbered lines of a white-box repository source file (repoDir-jailed).', parameters: obj({ path: str(), startLine: opt(num()), endLine: opt(num()) }) },
   { name: 'grep_source', description: 'Literal case-insensitive substring search across white-box repository source files (up to 25 hits).', parameters: obj({ query: str(), pathPrefix: opt(str()), maxMatches: opt(num()) }) },
   { name: 'repo_bash', description: 'Run one read-only bash command in the sandboxed white-box repository at /repos (cwd is relative to /repos). Builtins: rg, grep, find, jq, awk, sed, head, tail, wc, sort, uniq, cut, tr, xargs, ls, cat, tree, pipes, loops, variables. No network, no repo writes, no python/node; output capped at 16 KiB, timeoutMs clamped to 1000-30000 (default 15000).', parameters: obj({ command: str(), cwd: opt(str()), timeoutMs: opt(num()) }) },
@@ -110,9 +135,9 @@ export function resolveV9TurnTimeouts(
   candidate: ResolvedModelProfile,
   remainingMs: number,
   overrides?: V9TurnTimeoutOverrides,
-  opts?: { readonly isOneShotPlanner?: boolean },
+  opts?: { readonly isOneShotPlanner?: boolean; readonly role?: 'tactical' | 'reasoning' },
 ): { firstEventTimeoutMs: number; idleTimeoutMs: number; totalTimeoutMs: number } {
-  const policy = resolveProviderRuntimePolicy(candidate, { role: 'tactical', purpose: 'worker' })
+  const policy = resolveProviderRuntimePolicy(candidate, { role: opts?.role ?? 'tactical', purpose: 'worker' })
   const isPlanner = opts?.isOneShotPlanner === true
   const baseFirst = isPlanner ? PLANNER_FIRST_EVENT_MS : policy.noTokenWatchdogMs
   const baseIdle = isPlanner
@@ -220,7 +245,8 @@ async function runCandidateAttempt(
 ): Promise<CandidateAttemptOutcome> {
   const attemptStartMs = Date.now()
   const oneShotPlanner = isOneShotPlannerRequest(req)
-  const timeouts = resolveV9TurnTimeouts(candidate, remainingMs, deps.turnTimeouts, { isOneShotPlanner: oneShotPlanner })
+  const effectiveRole = req.role === 'reasoning' ? 'reasoning' : 'tactical'
+  const timeouts = resolveV9TurnTimeouts(candidate, remainingMs, deps.turnTimeouts, { isOneShotPlanner: oneShotPlanner, role: effectiveRole })
   const turnController = new AbortController()
   const hardGuardMs = Math.max(100, Math.min(remainingMs, timeouts.totalTimeoutMs + 500))
   const hardTimer = setTimeout(() => {
@@ -231,7 +257,7 @@ async function runCandidateAttempt(
   let profileFailureRecorded = false
 
   try {
-    const { models, model } = providerPool([candidate], 'v9-option7', providerOptionsFor(deps.run.id, 'tactical', 'worker', {
+    const { models, model } = providerPool([candidate], 'v9-option7', providerOptionsFor(deps.run.id, effectiveRole, 'worker', {
       profile: candidate, signal: attemptSignal, secrets: deps.secrets, maxCalls: 2, maxTransportRetries: 0,
       firstEventTimeoutMs: timeouts.firstEventTimeoutMs, idleTimeoutMs: timeouts.idleTimeoutMs, totalTimeoutMs: timeouts.totalTimeoutMs,
       beforeCall: assertTurnBudget,
@@ -326,10 +352,11 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     logicalTurns += 1
     if (player) return player.nextTurn(req)
     const oneShotPlanner = isOneShotPlannerRequest(req)
+    const activePool = req.role === 'reasoning' && deps.reasoningPool && deps.reasoningPool.length > 0 ? deps.reasoningPool : deps.pool
     const sessionKey = oneShotPlanner
       ? `kovo:${deps.run.id}:v9:${req.asset.assetId}:${req.branchId}`
       : `kovo:${deps.run.id}:v9:${req.asset.assetId}`
-    const { ordered } = circuitRouter.orderCandidates(deps.pool, oneShotPlanner ? undefined : { sessionId: sessionKey })
+    const { ordered } = circuitRouter.orderCandidates(activePool, oneShotPlanner ? undefined : { sessionId: sessionKey })
     const plan = ordered.length === 1 ? [ordered[0]!, ordered[0]!] : ordered
     const failureSummaries: string[] = []
 
