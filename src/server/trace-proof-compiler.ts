@@ -9,6 +9,7 @@ import { isStaticRouteLiteral } from './core/url/static-route-literal.ts'
 import { buildTerminalClassContractMap } from './oracle-spec.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from './persona-privilege.ts'
 import { canonicalNonAuthQuery } from './v8-oracle-hydrate.ts'
+import { TRACE_TERMINAL_CLASS_ALIASES } from '../vuln-taxonomy.ts'
 import { isCreateShapedExchange, UniqueFreshRegistry } from './verify/script/trace-proof-unique-fresh.ts'
 
 export interface RecordedRequestExchange {
@@ -73,18 +74,8 @@ interface BindingState {
 const MAX_SCRIPT_BYTES = 64 * 1024
 const TERMINAL_CONTRACTS = buildTerminalClassContractMap()
 const VALID_ORACLE_FAMILIES = new Set('dual_tenant_abac temporal_revocation economic_conservation cryptographic_scope_replay parser_cache_differential cross_surface_pivot'.split(' '))
-const VULN_ALIASES: Readonly<Record<string, string>> = Object.fromEntries(([
-  ['dual_tenant_abac', 'cross_tenant_data_access cross_tenant_access tenant_isolation tenant_isolation_bypass multi_tenant_bypass abac_bypass'],
-  ['privilege_escalation', 'privesc priv_esc role_escalation vertical_privesc vertical_escalation admin_escalation'],
-  ['bola', 'horizontal_privesc horizontal_escalation broken_object_level_authorization'],
-  ['bfla', 'broken_function_level_authorization'],
-  ['broken_access_control', 'bac access_control_bypass unauthorized_access'],
-  ['temporal_revocation', 'revoked_token revoked_session stale_token token_revocation_bypass session_revocation_bypass'],
-  ['economic_conservation', 'balance_conservation overcredit double_credit negative_balance coupon_reuse over_refund'],
-  ['cryptographic_scope_replay', 'token_replay hmac_forgery signature_forgery scope_replay scope_escalation jwt_confusion'],
-  ['parser_cache_differential', 'cache_bleed web_cache_deception web_cache_poisoning request_smuggling path_confusion'],
-  ['cross_surface_pivot', 'cross_surface internal_pivot ssrf_pivot'],
-] as const).flatMap(([c, list]) => list.split(' ').map(a => [a, c])))
+// Terminal-class routing aliases live in the canonical taxonomy so every spelling also attributes (no private drift).
+const VULN_ALIASES: Readonly<Record<string, string>> = Object.fromEntries(Object.entries(TRACE_TERMINAL_CLASS_ALIASES).flatMap(([c, list]) => list.map(a => [a, c])))
 const HOP_BY_HOP = new Set('host content-length connection keep-alive proxy-connection transfer-encoding te trailer upgrade accept-encoding dnt'.split(' '))
 // Audit #6 D21: framework routing selectors (e.g. a Server Action id baked into a public page/chunk) are public build
 // constants, never capabilities — always replayed literally so they can't fabricate a value_binding hop.

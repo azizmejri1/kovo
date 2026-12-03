@@ -3,7 +3,7 @@ import { and, desc, eq } from 'drizzle-orm'
 import type { Finding, OwaspCategory } from '../domain.ts'
 import { normalizeFindingSeverity, projectRunFindings } from '../findings-view.ts'
 import type { OperatorTriageOverlay } from '../findings-view.ts'
-import { owaspCategoryTitles } from '../report-summary.ts'
+import { OWASP_CATEGORY_LABELS, resolveVulnTaxonomy } from '../vuln-taxonomy.ts'
 import { computeFindingFingerprint } from './core/dedup/dedupe.ts'
 import type { CompositeProofReceipt } from './composite-receipt.ts'
 import { FindingCodec } from './core/dedup/finding-codec.ts'
@@ -275,16 +275,21 @@ function severityToSarifLevel(severity: Finding['severity']): 'error' | 'warning
   return 'note'
 }
 
-function canonicalRuleId(finding: SarifFindingInput): { id: string; name: string; cweNumber?: string } {
+/** SARIF rule id / name / CWE number for a finding (exported for the taxonomy exhaustiveness contract gate). */
+export function canonicalRuleId(finding: SarifFindingInput): { id: string; name: string; cweNumber?: string } {
+  const owaspTitle = finding.category ? OWASP_CATEGORY_LABELS[finding.category as OwaspCategory] : undefined
+  // Class-shaped categories (grader keys such as `unrestricted_upload`) resolve through the canonical taxonomy.
+  const taxonomy = finding.category && !owaspTitle ? resolveVulnTaxonomy(finding.category) : null
   const rawCwe = finding.cwe?.trim().toUpperCase()
   if (rawCwe && /^CWE-\d{1,5}$/.test(rawCwe)) {
     const num = rawCwe.slice(4)
     return {
       id: rawCwe,
-      name: finding.category ? `${rawCwe} (${owaspCategoryTitles[finding.category as OwaspCategory] ?? finding.category})` : rawCwe,
+      name: finding.category ? `${rawCwe} (${owaspTitle ?? taxonomy?.categoryTitle ?? finding.category})` : rawCwe,
       cweNumber: num,
     }
   }
+  if (taxonomy) return { id: taxonomy.cwe, name: `${taxonomy.cwe} (${taxonomy.title})`, cweNumber: taxonomy.cwe.slice(4) }
   if (finding.check?.id && CHECK_ID_TO_CWE[finding.check.id]) {
     const mapped = CHECK_ID_TO_CWE[finding.check.id]
     return { id: mapped.cwe, name: mapped.name, cweNumber: mapped.cwe.slice(4) }
@@ -792,7 +797,7 @@ export function buildSarifLog(input: SarifBuildInput): SarifLog {
     if (!approved.has(cov.origin)) continue
     const cleanCat = String(cov.category).replace(/[^a-zA-Z0-9_-]/g, '-')
     const covRuleId = `KOVO-COVERAGE-${cleanCat}`
-    const catTitle = owaspCategoryTitles[cov.category as OwaspCategory] ?? cov.category
+    const catTitle = OWASP_CATEGORY_LABELS[cov.category as OwaspCategory] ?? cov.category
 
     const ruleIndex = ensureRule(covRuleId, () => ({
       id: covRuleId,

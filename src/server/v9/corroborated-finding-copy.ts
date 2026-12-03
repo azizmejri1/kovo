@@ -7,6 +7,7 @@
  */
 import type { CodeLocation } from '../../domain.ts'
 import { clampAtBoundary } from './finding-narrative.ts'
+import { resolveVulnTaxonomy } from '../../vuln-taxonomy.ts'
 
 export interface CorroboratedCopyInput {
   readonly oracleId: string
@@ -117,7 +118,8 @@ function fallbackCopy(route: string): CorroboratedFindingCopy {
   }
 }
 
-const ORACLE_LABELS: Readonly<Record<string, string>> = {
+/** Check names in the verification sentence; every key is a `src/vuln-taxonomy.ts` class (exhaustiveness gate). */
+export const CORROBORATED_ORACLE_LABELS: Readonly<Record<string, string>> = {
   signed_url_upload_policy: 'signed upload URL policy',
   xff_ratelimit_bypass: 'rate-limit spoofing',
   sca_corroborated_cve: 'vulnerable dependency',
@@ -133,7 +135,7 @@ export function corroboratedFindingCopy(input: CorroboratedCopyInput): Corrobora
       : input.oracleId === 'sca_corroborated_cve' || input.oracleId === 'version_cve' ? scaCopy(route, ev)
         : fallbackCopy(route)
   const impact = base.impact.trim().toLowerCase() === input.title.trim().toLowerCase() ? `${base.impact} ${base.summary}` : base.impact
-  const verification = clampAtBoundary(`Confirmed by Kovo's ${ORACLE_LABELS[input.oracleId] ?? 'corroborated'} check against host-recorded requests: ${base.observed}`, 600)
+  const verification = clampAtBoundary(`Confirmed by Kovo's ${CORROBORATED_ORACLE_LABELS[input.oracleId] ?? resolveVulnTaxonomy(input.oracleId)?.label ?? 'corroborated'} check against host-recorded requests: ${base.observed}`, 600)
   return { ...base, impact, verification }
 }
 

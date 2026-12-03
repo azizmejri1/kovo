@@ -7,6 +7,7 @@
  * `title` / `reason` / `impact` / `recheck` / `verification` describe what was sent, what came back, and why it matters.
  */
 import { isAnonReplayPersona } from '../core/auth/replay-sentinel-header.ts'
+import { isUnauthenticatedActor } from '../core/dedup/root-violation-edge.ts'
 import { lookupVulnTaxonomy } from '../../vuln-taxonomy.ts'
 
 /** Capitalize the first letter only (keeps acronyms such as "SQL" / "XFF" intact). */
@@ -100,16 +101,12 @@ export function linkReceiptExchangeIds<T extends { receipt: { exchangeIds: strin
   }
 }
 
-const AUTHZ_TAXONOMY_IDS: ReadonlySet<string> = new Set(['bola', 'bfla', 'dual_tenant_abac', 'auth_bypass'])
-const AUTHZ_CLASSES: ReadonlySet<string> = new Set(['broken_access_control', 'cross_tenant_data_access', 'privilege_escalation', 'owner_setup_idor', 'idor', 'bola'])
-const OBJECT_LEVEL_TAXONOMY_IDS: ReadonlySet<string> = new Set(['bola', 'dual_tenant_abac'])
-
-/** Display labels for authz classes the taxonomy does not map yet (title copy only; category/CWE are unchanged). */
-const UNCLASSIFIED_AUTHZ_LABELS: Readonly<Record<string, string>> = { cross_tenant_data_access: 'cross-tenant data access', owner_setup_idor: 'broken object-level authorization' }
+/** Taxonomy entries whose findings are about who may reach a resource (every authz spelling resolves through `VULN_TAXONOMY`). */
+const AUTHZ_TAXONOMY_IDS: ReadonlySet<string> = new Set(['bola', 'bfla', 'dual_tenant_abac', 'cross_tenant_data_access', 'auth_bypass', 'missing_authentication'])
+const OBJECT_LEVEL_TAXONOMY_IDS: ReadonlySet<string> = new Set(['bola', 'dual_tenant_abac', 'cross_tenant_data_access'])
 
 export function isAuthzVulnClass(vulnClass: string): boolean {
-  const id = lookupVulnTaxonomy(vulnClass)?.id
-  return AUTHZ_CLASSES.has(vulnClass) || (id !== undefined && AUTHZ_TAXONOMY_IDS.has(id))
+  return AUTHZ_TAXONOMY_IDS.has(lookupVulnTaxonomy(vulnClass)?.id ?? '')
 }
 
 export type KernelActorMode = 'unauthenticated' | 'cross_account' | 'single_actor'
@@ -143,7 +140,7 @@ const statusText = (s: number | null | undefined): string | null => (typeof s ==
 
 /** Classify who performed the terminal request: no credentials at all, one account against another's object, or one actor. */
 export function classifyKernelActors(hopActors: readonly (string | null | undefined)[], terminalExchangePersona?: string | null): { mode: KernelActorMode; attacker: string | null; victim: string | null } {
-  const named = (p: string | null | undefined): p is string => typeof p === 'string' && !isAnonReplayPersona(p)
+  const named = (p: string | null | undefined): p is string => typeof p === 'string' && !isAnonReplayPersona(p) && !isUnauthenticatedActor(p)
   const terminal = hopActors.length > 0 ? hopActors[hopActors.length - 1] : undefined
   const attacker = named(terminal) ? terminal : named(terminalExchangePersona) ? terminalExchangePersona : null
   const others = [...new Set(hopActors.filter(named))].filter(p => p !== attacker)
@@ -152,19 +149,43 @@ export function classifyKernelActors(hopActors: readonly (string | null | undefi
   return { mode: 'single_actor', attacker, victim: null }
 }
 
+/** The replayed terminal (probe) exchange on the finding's route, if the host recorded one. */
+function terminalExchangeOf(exchanges: readonly ReplayTranscriptExchange[], method: string, path: string): ReplayTranscriptExchange | null {
+  const onRoute = exchanges.filter(ex => ex.method.toUpperCase() === method.toUpperCase() && samePath(ex.pathAndQuery, path))
+  return [...onRoute].reverse().find(ex => ex.sessionRole === 'probe') ?? [...onRoute].reverse().find(ex => ex.sessionRole !== 'control') ?? null
+}
+
+/** Generic object-level authz fallbacks that presuppose an authenticated actor (taxonomy `bola`, `CWE-639`). */
+const OBJECT_AUTHZ_FALLBACK_CLASSES: ReadonlySet<string> = new Set(['broken_access_control', 'bola', 'idor'])
+
+/** Reporting class for an all-anonymous proof: taxonomy `missing_authentication` (`CWE-306`, `auth-identity`). */
+export const UNAUTHENTICATED_PROOF_VULN_CLASS = 'missing_authentication'
+
+/**
+ * Reporting class for a kernel-confirmed finding. A generic object-level authz class is only accurate when an
+ * authenticated actor (or another account's object) took part: a proof whose every hop ran with no credentials (or a
+ * missing / synthetic-sentinel credential) and touched no named account's object is missing authentication for a
+ * protected function (`missing_authentication`, `CWE-306`), not BOLA (`CWE-639`). Display/attribution only — never a
+ * verification input.
+ */
+export function kernelFindingVulnClass(input: Pick<KernelFindingNarrativeInput, 'vulnClass' | 'hopActors' | 'method' | 'path' | 'exchanges'>): string {
+  if (!OBJECT_AUTHZ_FALLBACK_CLASSES.has(input.vulnClass.trim().toLowerCase())) return input.vulnClass
+  const { mode, victim } = classifyKernelActors(input.hopActors, terminalExchangeOf(input.exchanges ?? [], input.method, input.path)?.personaHandle)
+  return mode === 'unauthenticated' && victim === null ? UNAUTHENTICATED_PROOF_VULN_CLASS : input.vulnClass
+}
+
 /** Human-readable title / reason / impact / remediation / recheck / verification for a kernel-confirmed finding. */
 export function composeKernelFindingNarrative(input: KernelFindingNarrativeInput): KernelFindingNarrative {
   const route = routeOf(input.method, input.path)
   const exchanges = input.exchanges ?? []
-  const onRoute = exchanges.filter(ex => ex.method.toUpperCase() === input.method.toUpperCase() && samePath(ex.pathAndQuery, input.path))
-  const terminalEx = [...onRoute].reverse().find(ex => ex.sessionRole === 'probe') ?? [...onRoute].reverse().find(ex => ex.sessionRole !== 'control') ?? null
+  const terminalEx = terminalExchangeOf(exchanges, input.method, input.path)
   const controlEx = [...exchanges].reverse().find(ex => ex.sessionRole === 'control') ?? null
   const { mode: rawMode, attacker, victim } = classifyKernelActors(input.hopActors, terminalEx?.personaHandle)
   const authz = isAuthzVulnClass(input.vulnClass)
   const mode: KernelActorMode = rawMode === 'unauthenticated' && !authz ? 'single_actor' : rawMode
-  const objectLevel = OBJECT_LEVEL_TAXONOMY_IDS.has(lookupVulnTaxonomy(input.vulnClass)?.id ?? '') || input.vulnClass === 'cross_tenant_data_access' || input.vulnClass === 'broken_access_control'
+  const objectLevel = OBJECT_LEVEL_TAXONOMY_IDS.has(lookupVulnTaxonomy(input.vulnClass)?.id ?? '')
   const rawLabel = input.attribution.label.trim()
-  const label = rawLabel && rawLabel !== 'unclassified finding' ? rawLabel : (UNCLASSIFIED_AUTHZ_LABELS[input.vulnClass] ?? (authz ? 'broken access control' : rawLabel || 'security boundary violation'))
+  const label = rawLabel && rawLabel !== 'unclassified finding' ? rawLabel : authz ? 'broken access control' : rawLabel || 'security boundary violation'
   const got = statusText(terminalEx?.status) ? `the server answered ${statusText(terminalEx?.status)}` : 'the server returned a successful response'
   const ctrl = statusText(controlEx?.status) ? ` (the control request received ${statusText(controlEx?.status)})` : ''
   const chain = input.hopCount >= 2 ? `As the final step of a ${input.hopCount}-step request chain, ` : ''

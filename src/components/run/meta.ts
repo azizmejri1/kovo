@@ -1,5 +1,6 @@
 // Static vocabulary for the run workspace: views, severities, statuses,
 // coverage categories and phases. Shared by every view; extend additively.
+import { OWASP_CATEGORY_META, type OwaspCategoryMeta } from '../../vuln-taxonomy.ts'
 import { runLifecycleLabel } from '../run-state.ts'
 import type { IconName } from './icons.tsx'
 
@@ -59,19 +60,9 @@ export const stLabel = (s: string) => ST_LABEL[s] ?? (s.charAt(0).toUpperCase() 
 export const runStatusLabel = (s: string) => runLifecycleLabel(s)
 
 /** The 11 coverage categories, in matrix column order: [id, label, letter, short]. */
-export const CATS: [string, string, string, string][] = [
-  ['auth-identity', 'Auth & identity', 'A', 'Auth'],
-  ['broken-access-control', 'Access control', 'B', 'Access'],
-  ['injection-input', 'Injection & input', 'C', 'Injection'],
-  ['cors-client-side', 'CORS & client-side', 'D', 'CORS'],
-  ['misconfig-exposure', 'Misconfig & exposure', 'E', 'Config'],
-  ['crypto-tls-transport', 'TLS & transport', 'F', 'TLS'],
-  ['dns-takeover-infra', 'DNS & infra', 'G', 'DNS'],
-  ['ssrf-redirects', 'SSRF & redirects', 'H', 'SSRF'],
-  ['upload-storage', 'Upload & storage', 'I', 'Upload'],
-  ['business-logic-race', 'Logic & race', 'J', 'Logic'],
-  ['llm-ai-security', 'LLM & AI', 'K', 'LLM'],
-]
+export const CATS: [string, string, string, string][] = (Object.entries(OWASP_CATEGORY_META) as [string, OwaspCategoryMeta][])
+  .map(([id, meta]): [string, string, string, string] => [id, meta.label, meta.letter, meta.short])
+  .sort((a, b) => a[2].localeCompare(b[2]))
 export const CAT_IDX: Record<string, number> = Object.fromEntries(CATS.map((c, i) => [c[0], i]))
 /** Finding category (free text) → coverage category. D's heuristic, extended. */
 export const FCAT: Record<string, string> = {

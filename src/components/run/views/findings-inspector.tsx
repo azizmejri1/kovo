@@ -1057,7 +1057,7 @@ export function FindingInspector({ sel }: InspectorProps) {
   const upload = family === 'upload_policy' ? extractUploadPolicyProof(f, replay?.proofReceipt) : null
   const rateLimit = family === 'xff_ratelimit' ? extractRateLimitProof(f, replay?.proofReceipt) : null
   const cv = decideControlVariant({ family, diff: replay?.lastVerificationDiff, proofReceipt: replay?.proofReceipt, exchangeIds: exIds, statusOf: id => model.exchangeById.get(id)?.status })
-  const view = presentFinding(f, family, { upload, rateLimit, steps: compositeDag?.hops.length, claimedImpact: compositeDag?.claimedImpact })
+  const view = presentFinding(f, family, { upload, rateLimit, steps: compositeDag?.hops.length, claimedImpact: compositeDag?.claimedImpact, proofReceipt: replay?.proofReceipt })
   const reproId = reproExchangeIdFor(family, { upload, rateLimit }, exIds, id => model.exchangeById.has(id))
   const prompt: FixPromptContext = {
     family, view, upload, rateLimit, claimedImpact: compositeDag?.claimedImpact ?? null, reproFallback: reproTargetOf(replay?.proofReceipt),

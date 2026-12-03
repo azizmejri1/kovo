@@ -96,6 +96,12 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
       'gcs_signed_url',
       's3_presigned_url',
       'azure_sas_mint',
+      'horizontal_privesc',
+      'horizontal_escalation',
+      'broken_object_level_authorization',
+      'bac',
+      'access_control_bypass',
+      'unauthorized_access',
     ],
     canonicalCwe: 'CWE-639',
     cweFamily: ['CWE-639', 'CWE-284', 'CWE-285', 'CWE-862', 'CWE-863', 'CWE-566', 'CWE-1220'],
@@ -107,7 +113,7 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
   },
   {
     id: 'dual_tenant_abac',
-    aliases: ['dual_tenant_abac'],
+    aliases: ['dual_tenant_abac', 'abac_bypass'],
     canonicalCwe: 'CWE-639',
     cweFamily: ['CWE-639', 'CWE-284', 'CWE-285', 'CWE-862', 'CWE-863', 'CWE-566', 'CWE-1220'],
     dedupeFamily: 'authorization',
@@ -117,8 +123,38 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
     remediation: 'Enforce tenant and object-level authorization invariants uniformly on every read, batch, and mutation path.',
   },
   {
+    id: 'cross_tenant_data_access',
+    aliases: [
+      'cross_tenant_data_access',
+      'owner_setup_idor',
+      'cross_tenant_access',
+      'tenant_isolation',
+      'tenant_isolation_bypass',
+      'multi_tenant_bypass',
+    ],
+    canonicalCwe: 'CWE-639',
+    cweFamily: ['CWE-639', 'CWE-284', 'CWE-285', 'CWE-862', 'CWE-863', 'CWE-566', 'CWE-1220'],
+    dedupeFamily: 'authorization',
+    owaspCategory: 'broken-access-control',
+    label: 'cross-tenant data access',
+    impact: 'An authenticated actor in one tenant read or changed an object that another tenant’s account created.',
+    remediation: 'Scope every object lookup to the caller’s tenant server-side and return 403/404 for objects owned by another tenant.',
+  },
+  {
     id: 'bfla',
-    aliases: ['bfla', 'privilege_escalation', 'privesc', 'function_level_authz', 'graphql_bfla'],
+    aliases: [
+      'bfla',
+      'privilege_escalation',
+      'privesc',
+      'function_level_authz',
+      'graphql_bfla',
+      'priv_esc',
+      'role_escalation',
+      'vertical_privesc',
+      'vertical_escalation',
+      'admin_escalation',
+      'broken_function_level_authorization',
+    ],
     canonicalCwe: 'CWE-285',
     cweFamily: ['CWE-285', 'CWE-269', 'CWE-862', 'CWE-863', 'CWE-639', 'CWE-284', 'CWE-566', 'CWE-1220'],
     dedupeFamily: 'authorization',
@@ -252,6 +288,10 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
       'request_smuggling',
       'http_request_smuggling',
       'smuggling',
+      'cache_bleed',
+      'web_cache_deception',
+      'web_cache_poisoning',
+      'path_confusion',
     ],
     canonicalCwe: 'CWE-444',
     cweFamily: ['CWE-444', 'CWE-436', 'CWE-525', 'CWE-524'],
@@ -363,7 +403,7 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
   },
   {
     id: 'cross_surface_pivot',
-    aliases: ['cross_surface_pivot'],
+    aliases: ['cross_surface_pivot', 'cross_surface', 'internal_pivot', 'ssrf_pivot'],
     canonicalCwe: 'CWE-918',
     cweFamily: ['CWE-918', 'CWE-284', 'CWE-639'],
     dedupeFamily: 'ssrf',
@@ -407,7 +447,15 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
   },
   {
     id: 'cryptographic_scope_replay',
-    aliases: ['cryptographic_scope_replay'],
+    aliases: [
+      'cryptographic_scope_replay',
+      'token_replay',
+      'hmac_forgery',
+      'signature_forgery',
+      'scope_replay',
+      'scope_escalation',
+      'jwt_confusion',
+    ],
     canonicalCwe: 'CWE-347',
     cweFamily: ['CWE-347', 'CWE-287', 'CWE-345', 'CWE-294'],
     dedupeFamily: 'auth_bypass',
@@ -454,8 +502,52 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
     remediation: 'Enforce server-side session/token verification uniformly and never trust client-supplied identity or bypass headers.',
   },
   {
+    id: 'missing_authentication',
+    aliases: [
+      'missing_authentication',
+      'missing_auth',
+      'missing_authn',
+      'unauthenticated_access',
+      'unauthenticated_endpoint',
+      'missing_authentication_for_critical_function',
+    ],
+    canonicalCwe: 'CWE-306',
+    cweFamily: ['CWE-306', 'CWE-287', 'CWE-288'],
+    dedupeFamily: 'auth_bypass',
+    owaspCategory: 'auth-identity',
+    label: 'missing authentication',
+    impact: 'A protected endpoint returned a successful response to a request carrying no session or valid credential, so anyone who can reach it can use it anonymously.',
+    remediation: 'Require a valid session or token on this endpoint and reject requests without one with 401 before any business logic runs.',
+  },
+  {
+    id: 'password_recovery',
+    aliases: [
+      'password_recovery',
+      'weak_password_recovery',
+      'password_reset',
+      'password_reset_poisoning',
+    ],
+    canonicalCwe: 'CWE-640',
+    cweFamily: ['CWE-640'],
+    dedupeFamily: 'password_recovery',
+    owaspCategory: 'auth-identity',
+    label: 'weak password recovery',
+    impact: 'The password recovery flow let an actor reset or take over another account without proving control of it.',
+    remediation: 'Issue single-use, short-lived, high-entropy reset tokens bound to the account and delivered only to its verified channel.',
+  },
+  {
     id: 'temporal_revocation',
-    aliases: ['temporal_revocation', 'session_revocation', 'session_fixation', 'session_hijacking'],
+    aliases: [
+      'temporal_revocation',
+      'session_revocation',
+      'session_fixation',
+      'session_hijacking',
+      'revoked_token',
+      'revoked_session',
+      'stale_token',
+      'token_revocation_bypass',
+      'session_revocation_bypass',
+    ],
     canonicalCwe: 'CWE-613',
     cweFamily: ['CWE-613', 'CWE-384', 'CWE-287'],
     dedupeFamily: 'session_revocation',
@@ -522,6 +614,12 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
       'internal_token_exfiltration',
       'delegated_billing_rebate',
       'split_refund_ledger_break',
+      'balance_conservation',
+      'overcredit',
+      'double_credit',
+      'negative_balance',
+      'coupon_reuse',
+      'over_refund',
     ],
     canonicalCwe: 'CWE-840',
     cweFamily: ['CWE-840', 'CWE-841', 'CWE-472', 'CWE-1284', 'CWE-362', 'CWE-367'],
@@ -552,6 +650,118 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
     impact: 'The response exposed data the requesting actor was not entitled to read.',
     remediation: 'Filter responses server-side to the fields the caller is authorized to see.',
   },
+  {
+    id: 'xff_ratelimit_bypass',
+    // The bare `rate_limit_bypass` token stays deliberately unmapped (R3-11 N2 broad-alias ratchet).
+    aliases: [
+      'xff_ratelimit_bypass',
+      'xff_rate_limit_bypass',
+      'rate_limit_spoofing',
+    ],
+    canonicalCwe: 'CWE-307',
+    cweFamily: ['CWE-307', 'CWE-770', 'CWE-799'],
+    dedupeFamily: 'rate_limit',
+    owaspCategory: 'business-logic-race',
+    label: 'rate-limit bypass',
+    impact: 'A client reset or evaded a rate limit by spoofing client-controlled identity (such as X-Forwarded-For), defeating brute-force and abuse protections.',
+    remediation: 'Key rate limits on a trusted identity (verified client IP from trusted proxies only, or the authenticated account), never on client-supplied headers.',
+  },
+  {
+    id: 'dos',
+    aliases: [
+      'dos',
+      'denial_of_service',
+      'resource_exhaustion',
+      'uncontrolled_resource_consumption',
+      'redos',
+    ],
+    canonicalCwe: 'CWE-400',
+    cweFamily: ['CWE-400', 'CWE-770', 'CWE-1333'],
+    dedupeFamily: 'resource_exhaustion',
+    owaspCategory: 'business-logic-race',
+    label: 'uncontrolled resource consumption',
+    impact: 'A request consumed unbounded server resources (CPU, memory, storage, or time), degrading availability for other users.',
+    remediation: 'Bound input sizes, work per request, and regex complexity, and apply per-identity quotas server-side.',
+  },
+  {
+    id: 'signed_url_upload_policy',
+    aliases: [
+      'signed_url_upload_policy',
+      'unrestricted_upload',
+      'arbitrary_file_upload',
+      'file_upload',
+      'unbounded_upload',
+    ],
+    canonicalCwe: 'CWE-400',
+    cweFamily: ['CWE-400', 'CWE-434'],
+    dedupeFamily: 'upload_storage',
+    owaspCategory: 'upload-storage',
+    label: 'unrestricted upload policy',
+    impact: 'An actor could upload files without server-enforced size, type, or destination limits, enabling storage abuse and hosting of unwanted content.',
+    remediation: 'Enforce size (content-length-range), content type, and key-prefix conditions on every upload policy and require an authenticated caller to mint upload URLs.',
+  },
+  {
+    id: 'vulnerable_component',
+    aliases: [
+      'vulnerable_component',
+      'sca_corroborated_cve',
+      'version_cve',
+      'dependency_vuln',
+      'vulnerable_dependency',
+      'known_vulnerable_component',
+    ],
+    canonicalCwe: 'CWE-1395',
+    cweFamily: ['CWE-1395', 'CWE-1104'],
+    dedupeFamily: 'vulnerable_component',
+    owaspCategory: 'misconfig-exposure',
+    label: 'vulnerable third-party component',
+    impact: 'A deployed dependency version with a known vulnerability is reachable through a live route.',
+    remediation: 'Upgrade the dependency to a fixed version, or disable the vulnerable feature until the upgrade ships.',
+  },
+  {
+    id: 'prototype_pollution',
+    aliases: ['prototype_pollution', 'proto_pollution'],
+    canonicalCwe: 'CWE-1321',
+    cweFamily: ['CWE-1321'],
+    dedupeFamily: 'prototype_pollution',
+    owaspCategory: 'injection-input',
+    label: 'prototype pollution',
+    impact: 'Untrusted input modified a shared JavaScript object prototype, changing behavior for unrelated code paths.',
+    remediation: 'Reject `__proto__` / `constructor` / `prototype` keys when merging input and use null-prototype objects or Maps for untrusted keys.',
+  },
+  {
+    id: 'deserialization',
+    aliases: ['deserialization', 'insecure_deserialization', 'unsafe_deserialization'],
+    canonicalCwe: 'CWE-502',
+    cweFamily: ['CWE-502'],
+    dedupeFamily: 'deserialization',
+    owaspCategory: 'injection-input',
+    label: 'insecure deserialization',
+    impact: 'The server deserialized untrusted data into live objects, allowing an actor to influence object types or code paths.',
+    remediation: 'Never deserialize untrusted input with type-polymorphic serializers; use a data-only format with a strict schema.',
+  },
+  {
+    id: 'subdomain_takeover',
+    aliases: ['subdomain_takeover', 'dangling_dns', 'dns_takeover'],
+    canonicalCwe: 'CWE-350',
+    cweFamily: ['CWE-350', 'CWE-940'],
+    dedupeFamily: 'dns_takeover',
+    owaspCategory: 'dns-takeover-infra',
+    label: 'subdomain takeover',
+    impact: 'A DNS record points at an unclaimed external resource that an attacker could register to serve content under your domain.',
+    remediation: 'Remove the dangling DNS record or reclaim the referenced cloud resource, and audit DNS records when deprovisioning services.',
+  },
+  {
+    id: 'prompt_injection',
+    aliases: ['prompt_injection', 'llm_prompt_injection', 'indirect_prompt_injection'],
+    canonicalCwe: 'CWE-1427',
+    cweFamily: ['CWE-1427', 'CWE-77'],
+    dedupeFamily: 'prompt_injection',
+    owaspCategory: 'llm-ai-security',
+    label: 'prompt injection',
+    impact: 'Untrusted content steered a model into ignoring its instructions or invoking tools on the attacker’s behalf.',
+    remediation: 'Treat model input and retrieved content as untrusted, constrain tool permissions, and validate model-initiated actions server-side.',
+  },
 ])
 
 /**
@@ -579,6 +789,10 @@ export const DEDUPE_FAMILY_EXCEPTIONS: readonly DedupeFamilyException[] = Object
     entryId: 'cross_surface_pivot',
     cwe: 'CWE-639',
     reason: 'A cross-surface pivot receipt may be attributed to the access-control CWE its oracle confirms, but the pivot (SSRF dedupe family) must stay disjoint from plain BOLA/BFLA findings on the same route.',
+  },  {
+    entryId: 'prompt_injection',
+    cwe: 'CWE-77',
+    reason: 'Prompt injection accepts the generic CWE-77 neutralization parent on receipts, but must never dedupe-merge with OS command injection findings on the same route.',
   },
 ])
 
@@ -764,3 +978,133 @@ export function cweFamiliesConflict(
   }
   return true
 }
+
+// ---------------------------------------------------------------- resolution + display (single source)
+
+/** Resolved canonical taxonomy view of a receipt / finding class (reporting only — never a verification input). */
+export interface ResolvedVulnTaxonomy {
+  readonly id: string
+  readonly cwe: string
+  readonly cweFamily: readonly string[]
+  readonly owaspCategory: OwaspCategory
+  /** Lower-case attribution label (`broken object-level authorization`). */
+  readonly label: string
+  /** Sentence-case label for titles and SARIF rule names (`Broken object-level authorization`). */
+  readonly title: string
+  /** Canonical OWASP coverage-cell title (`Broken Access Control`). */
+  readonly categoryTitle: string
+  readonly impact: string
+  readonly remediation: string
+}
+
+/**
+ * Resolve any class label (snake, kebab, or spaced) to its canonical taxonomy view, or `null` when the class is not
+ * mapped. Consumers that persist a CWE must treat `null` as a visible taxonomy gap, never fabricate `CWE-200`.
+ */
+export function resolveVulnTaxonomy(vulnClass: string | null | undefined): ResolvedVulnTaxonomy | null {
+  const entry = lookupVulnTaxonomy(vulnClass)
+  if (!entry) return null
+  return {
+    id: entry.id,
+    cwe: entry.canonicalCwe,
+    cweFamily: entry.cweFamily,
+    owaspCategory: entry.owaspCategory,
+    label: entry.label,
+    title: entry.label.charAt(0).toUpperCase() + entry.label.slice(1),
+    categoryTitle: OWASP_CATEGORY_LABELS[entry.owaspCategory],
+    impact: entry.impact,
+    remediation: entry.remediation,
+  }
+}
+
+/** Per-cell display vocabulary for the 11 OWASP coverage cells: report title, UI label, matrix letter, short chip. */
+export interface OwaspCategoryMeta {
+  readonly title: string
+  readonly label: string
+  readonly letter: string
+  readonly short: string
+}
+
+/** Canonical OWASP coverage-cell display table, in coverage-matrix column order (letters A–K). */
+export const OWASP_CATEGORY_META: Readonly<Record<OwaspCategory, OwaspCategoryMeta>> = Object.freeze({
+  'auth-identity': { title: 'Auth & Identity', label: 'Auth & identity', letter: 'A', short: 'Auth' },
+  'broken-access-control': { title: 'Broken Access Control', label: 'Access control', letter: 'B', short: 'Access' },
+  'injection-input': { title: 'Injection & Input', label: 'Injection & input', letter: 'C', short: 'Injection' },
+  'cors-client-side': { title: 'CORS & Client-Side', label: 'CORS & client-side', letter: 'D', short: 'CORS' },
+  'misconfig-exposure': { title: 'Misconfiguration & Exposure', label: 'Misconfig & exposure', letter: 'E', short: 'Config' },
+  'crypto-tls-transport': { title: 'Crypto, TLS & Transport', label: 'TLS & transport', letter: 'F', short: 'TLS' },
+  'dns-takeover-infra': { title: 'DNS Takeover & Infra', label: 'DNS & infra', letter: 'G', short: 'DNS' },
+  'ssrf-redirects': { title: 'SSRF & Redirects', label: 'SSRF & redirects', letter: 'H', short: 'SSRF' },
+  'upload-storage': { title: 'Upload & Storage', label: 'Upload & storage', letter: 'I', short: 'Upload' },
+  'business-logic-race': { title: 'Business Logic & Race', label: 'Logic & race', letter: 'J', short: 'Logic' },
+  'llm-ai-security': { title: 'LLM & AI Security', label: 'LLM & AI', letter: 'K', short: 'LLM' },
+})
+
+/** Canonical OWASP coverage-cell titles (reports, SARIF, run summaries). */
+export const OWASP_CATEGORY_LABELS: Readonly<Record<OwaspCategory, string>> = Object.freeze(
+  Object.fromEntries(Object.entries(OWASP_CATEGORY_META).map(([id, meta]) => [id, meta.title])) as Record<OwaspCategory, string>,
+)
+
+const OWASP_SHORT_LABEL_BY_ID: ReadonlyMap<string, string> = new Map(Object.entries(OWASP_CATEGORY_META).map(([id, meta]) => [id, meta.label]))
+
+/** Display labels for legacy grader-key categories and oracle ids persisted on `Finding.category`. */
+export const CATEGORY_DISPLAY_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  rate_limit_bypass: 'Rate-limit bypass',
+  unrestricted_upload: 'Unrestricted upload',
+  vulnerable_component: 'Vulnerable component',
+  cross_tenant_data_access: 'Cross-tenant data access',
+  missing_authentication: 'Missing authentication',
+  broken_object_level_authorization: 'Broken object-level authorization',
+  signed_url_upload_policy: 'Signed-URL upload policy',
+  xff_ratelimit_bypass: 'X-Forwarded-For rate-limit bypass',
+  idor: 'IDOR',
+  bola: 'Broken object-level authorization',
+  xss: 'XSS',
+  sqli: 'SQL injection',
+  ssrf: 'SSRF',
+  csrf: 'CSRF',
+  xxe: 'XXE',
+  ssti: 'Template injection',
+  cors: 'CORS',
+  jwt: 'JWT',
+  oauth: 'OAuth',
+})
+
+/** Lower-case tokens rendered upper-case when humanizing snake/kebab-case labels. */
+export const DISPLAY_ACRONYMS: ReadonlySet<string> = new Set(['api', 'jwt', 'xss', 'sql', 'ssrf', 'csrf', 'cors', 'idor', 'bola', 'xxe', 'ssti', 'url', 'ip', 'xff', 'dns', 'tls', 'llm', 'ai', 'saml', 'oidc', 'gcs', 's3', 'cve', 'rce'])
+
+/**
+ * Human label for a finding category: OWASP cell id → UI label (`broken-access-control` → `Access control`), known
+ * class / grader key → curated label, other snake/kebab-case → sentence-cased words. Free text passes through.
+ */
+export function humanizeCategoryLabel(category: string | null | undefined): string {
+  const c = (category ?? '').trim()
+  if (!c) return '—'
+  const owasp = OWASP_SHORT_LABEL_BY_ID.get(c)
+  if (owasp) return owasp
+  const curated = CATEGORY_DISPLAY_LABELS[c.toLowerCase()]
+  if (curated) return curated
+  if (!/[_-]/.test(c) || /\s/.test(c)) return c
+  const words = c.split(/[_-]+/).filter(Boolean).map(w => (DISPLAY_ACRONYMS.has(w.toLowerCase()) ? w.toUpperCase() : w.toLowerCase()))
+  if (!words.length) return c
+  words[0] = words[0]!.charAt(0).toUpperCase() + words[0]!.slice(1)
+  return words.join(' ')
+}
+
+/**
+ * Trace-compiler terminal-class routing: worker-supplied vulnClass spellings -> the kernel terminal class whose
+ * contract compiles them (`src/server/trace-proof-compiler.ts`). Lives here so every spelling is also a taxonomy
+ * alias whose OWASP cell matches its terminal class (enforced by `tests/taxonomy-exhaustiveness.test.ts`).
+ */
+export const TRACE_TERMINAL_CLASS_ALIASES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  dual_tenant_abac: ['cross_tenant_data_access', 'cross_tenant_access', 'tenant_isolation', 'tenant_isolation_bypass', 'multi_tenant_bypass', 'abac_bypass'],
+  privilege_escalation: ['privesc', 'priv_esc', 'role_escalation', 'vertical_privesc', 'vertical_escalation', 'admin_escalation'],
+  bola: ['horizontal_privesc', 'horizontal_escalation', 'broken_object_level_authorization'],
+  bfla: ['broken_function_level_authorization'],
+  broken_access_control: ['bac', 'access_control_bypass', 'unauthorized_access'],
+  temporal_revocation: ['revoked_token', 'revoked_session', 'stale_token', 'token_revocation_bypass', 'session_revocation_bypass'],
+  economic_conservation: ['balance_conservation', 'overcredit', 'double_credit', 'negative_balance', 'coupon_reuse', 'over_refund'],
+  cryptographic_scope_replay: ['token_replay', 'hmac_forgery', 'signature_forgery', 'scope_replay', 'scope_escalation', 'jwt_confusion'],
+  parser_cache_differential: ['cache_bleed', 'web_cache_deception', 'web_cache_poisoning', 'request_smuggling', 'path_confusion'],
+  cross_surface_pivot: ['cross_surface', 'internal_pivot', 'ssrf_pivot'],
+})
