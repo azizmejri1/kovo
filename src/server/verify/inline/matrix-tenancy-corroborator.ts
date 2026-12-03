@@ -183,7 +183,7 @@ export function evaluateMatrixTenancyCorroboration(
             vulnClass,
             rule: 'tenancy_canary',
             reason: verdict.reason,
-            observed: `Host-minted 128-bit canary crossed tenant boundary (${verdict.evidence.attackerTenant} -> ${verdict.evidence.victimTenant}) on ${verdict.operationKey ?? cleanPath}.`,
+            observed: `Host-minted 128-bit canary crossed tenant boundary (${verdict.evidence.attackerTenant} -> ${verdict.evidence.victimTenant}${req.input.mode === 'secondary_fk_write' && req.input.secondaryFkField ? `, fk=${req.input.secondaryFkField}` : ''}) on ${verdict.operationKey ?? cleanPath}.`,
             expected: `Cross-tenant ${req.input.mode} must be denied with zero canary leakage or mutation.`,
           },
         }

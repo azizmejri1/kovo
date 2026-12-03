@@ -14,8 +14,8 @@ import type { HostCanaryMintRecord, IntraTenantRolePremise, RoleDefiningEffectKi
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import { extractBaselineObjectIds } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
-import type { MatrixSweepHttpRequest, MatrixSweepHttpResponse } from './matrix-sweep.ts'
-import { isTrpcPath, materializeMultiParamPath } from './matrix-sweep-protocol-slots.ts'
+import type { MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepHttpResponse } from './matrix-sweep.ts'
+import { isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField } from './matrix-sweep-protocol-slots.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { GridRoute } from './proxy-grid.ts'
 
@@ -178,6 +178,363 @@ function stripRangeHeaders(raw: Readonly<Record<string, string>>): Record<string
   for (const [k, v] of Object.entries(raw)) if (k.toLowerCase() !== 'range') out[k] = v
   if (!Object.keys(out).some(k => k.toLowerCase() === 'accept')) out.accept = 'application/json'
   return out
+}
+
+export interface SecondaryFkConfirmTarget {
+  readonly origin: string; readonly method: string; readonly path: string
+  readonly headers: Record<string, string>; readonly baseBody: Record<string, unknown>
+  readonly fkField: string; readonly preferredFkVal?: string; readonly wrapKey?: string; readonly opKey?: string
+}
+
+const ROLE_RANK_MAP: Readonly<Record<string, number>> = {
+  superadmin: 5, owner: 4, admin: 3, manager: 2, editor: 2, billing: 2, member: 1, user: 1, viewer: 0, readonly: 0, guest: 0, anon: -1,
+}
+const DIRECT_ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
+const normKeyStr = (v: string): string => v.trim().toLowerCase().replace(/[_-]/g, '')
+const pluralizeEntity = (s: string): string => (s.endsWith('y') && s.length > 2 ? `${s.slice(0, -1)}ies` : s.endsWith('s') ? s : `${s}s`)
+
+function extractDirectArrayObjectIds(node: unknown, depth = 0, out: string[] = []): string[] {
+  if (depth > 8 || !node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (Array.isArray(item)) extractDirectArrayObjectIds(item, depth + 1, out)
+      else if (item && typeof item === 'object') {
+        for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+          if (DIRECT_ID_KEY_RE.test(normKeyStr(k)) && typeof v === 'string') {
+            const id = v.trim()
+            if (id && !out.includes(id) && extractBaselineObjectIds({ id }).includes(id)) out.push(id)
+          }
+        }
+      }
+    }
+    return out
+  }
+  for (const v of Object.values(node as Record<string, unknown>)) if (v && typeof v === 'object') extractDirectArrayObjectIds(v, depth + 1, out)
+  return out
+}
+
+function hasAnyJsonArray(node: unknown, depth = 0): boolean {
+  if (depth > 6 || !node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return true
+  return Object.values(node as Record<string, unknown>).some(v => v && typeof v === 'object' && hasAnyJsonArray(v, depth + 1))
+}
+
+function responseContainsId(ex: SweepRecordedExchange, id: string): boolean {
+  if (typeof ex.responseBody === 'string' && ex.responseBody.includes(id)) return true
+  if (ex.responseJson !== undefined) {
+    try { return JSON.stringify(ex.responseJson).includes(id) } catch { return false }
+  }
+  return false
+}
+
+/** Unwrap Pass-1 nested `wrapKey` body (e.g. `{ membership: { role: 'owner' }, role: 'owner' }`) before RBAC confirmation. */
+export function unwrapRbacAnomalyBody(
+  parsed: unknown,
+  field: string,
+  resolvedWrapKey?: string,
+): { readonly baseBody: Record<string, unknown>; readonly wrapKey?: string } {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { baseBody: {}, ...(resolvedWrapKey ? { wrapKey: resolvedWrapKey } : {}) }
+  }
+  const top = parsed as Record<string, unknown>
+  let wrapKey = resolvedWrapKey
+  if (!wrapKey) {
+    for (const [k, v] of Object.entries(top)) {
+      if (isSafeWrapKey(k) && v && typeof v === 'object' && !Array.isArray(v)
+        && Object.keys(v as Record<string, unknown>).some(ik => ik.toLowerCase() === field.toLowerCase())) {
+        wrapKey = k; break
+      }
+    }
+  }
+  const baseBody: Record<string, unknown> = {}
+  const nested = wrapKey && top[wrapKey] && typeof top[wrapKey] === 'object' && !Array.isArray(top[wrapKey])
+    ? (top[wrapKey] as Record<string, unknown>) : null
+  for (const [k, v] of Object.entries(top)) {
+    if (k === wrapKey || k.toLowerCase() === field.toLowerCase()) continue
+    baseBody[k] = v
+  }
+  if (nested) {
+    for (const [k, v] of Object.entries(nested)) {
+      if (k.toLowerCase() === field.toLowerCase()) continue
+      if (!(k in baseBody)) baseBody[k] = v
+    }
+  }
+  return { baseBody, ...(wrapKey ? { wrapKey } : {}) }
+}
+
+/** Reset an actor whose role was already elevated during Pass-1 back to their baseline role prior to `beforeRead`. */
+export async function resetElevatedActorRole(params: {
+  readonly rec: SweepRecorderLike; readonly target: RbacConfirmTarget
+  readonly readbacks: Array<{ path: string; method: string; body?: string; initialValue: unknown }>
+  readonly isSelfProfile: boolean; readonly victimOwner: SweepActorProfile; readonly intraActor: SweepActorProfile
+  readonly encodeBody: (base: Record<string, unknown>, wrapKey?: string, extra?: Record<string, unknown>, isNa?: boolean) => string
+}): Promise<void> {
+  const { rec, target, readbacks, isSelfProfile, victimOwner, intraActor, encodeBody } = params
+  const elevated = readbacks.some(rb => typeof rb.initialValue === 'string' && (ROLE_RANK_MAP[normStr(rb.initialValue)] ?? -1) > intraActor.rank)
+  if (!elevated) return
+  const attempts: Array<{ principalId: string; method: string; path: string; headers: Record<string, string>; body: string }> = []
+  const resetBody = encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: intraActor.role }, target.isNextAction)
+  if (!isSelfProfile) attempts.push({ principalId: victimOwner.id, method: target.method, path: target.path, headers: target.headers, body: resetBody })
+  attempts.push({ principalId: intraActor.id, method: target.method, path: target.path, headers: target.headers, body: resetBody })
+  for (const rb of readbacks) {
+    if (rb.method.toUpperCase() === 'PATCH' && rb.path !== target.path) {
+      const rbWrap = target.wrapKey ?? (rb.path.toLowerCase().includes('membership') ? 'membership' : undefined)
+      attempts.push({
+        principalId: intraActor.id, method: 'PATCH', path: rb.path,
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: encodeBody({}, rbWrap, { [target.targetField]: intraActor.role }, false),
+      })
+    }
+  }
+  for (const att of attempts) {
+    const sent = await rec.send({ origin: target.origin, method: att.method, path: att.path, headers: att.headers, body: att.body, principalId: att.principalId })
+    if (sent && sent.ex.status >= 200 && sent.ex.status < 300) {
+      for (const rb of readbacks) rb.initialValue = intraActor.role
+      return
+    }
+  }
+}
+
+/** Derive clean pre-sweep `secondary_fk_write` targets from `unverified_secondary_fk_binding` white-box obligations. */
+export function collectObligationSecondaryFkTargets(params: {
+  readonly defaultOrigin: string; readonly routes: readonly GridRoute[]
+  readonly obligations?: readonly DataAccessObligation[]; readonly repoDir?: string | null
+  readonly personaLedger?: PersonaObjectLedger | null
+}): SecondaryFkConfirmTarget[] {
+  const out: SecondaryFkConfirmTarget[] = [], seen = new Set<string>()
+  const existingKeys = (params.personaLedger?.list() ?? []).map(e => e.fieldName)
+  for (const obl of params.obligations ?? []) {
+    if (obl.kind !== 'unverified_secondary_fk_binding' || obl.secondaryFkFields.length === 0) continue
+    const modelNorm = normKeyStr(obl.model).replace(/s$/, ''), isTrpcObl = /\btrpc\b/i.test(obl.file)
+    const candPaths: Array<{ origin: string; path: string; isTrpc: boolean }> = []
+    for (const r of params.routes) {
+      if (r.origin.toLowerCase() !== params.defaultOrigin) continue
+      const p = r.pathTemplate.split('?')[0]?.trim() ?? ''
+      if (isTrpcPath(p)) {
+        const proc = p.replace(/^\/(?:api\/)?trpc\//i, '')
+        const [res, act] = proc.split('.')
+        if (res && act && normKeyStr(res).replace(/s$/, '') === modelNorm && /^(?:create|new|add)$/i.test(act)) {
+          candPaths.push({ origin: r.origin, path: p, isTrpc: true })
+        }
+      } else if (!isTrpcObl && r.method.toUpperCase() === 'POST' && !PARAM_SEG_RE.test(p) && !p.includes('graphql')) {
+        const leaf = normKeyStr(p.split('/').filter(Boolean).pop() ?? '').replace(/s$/, '')
+        if (leaf === modelNorm) candPaths.push({ origin: r.origin, path: p, isTrpc: false })
+      }
+    }
+    if (!isTrpcObl) {
+      for (const h of extractRouteHintsFromObligationFile(params.repoDir, obl.file)) {
+        if (h.method === 'POST' && !PARAM_SEG_RE.test(h.path) && !candPaths.some(c => c.path === h.path)) {
+          candPaths.push({ origin: params.defaultOrigin, path: h.path, isTrpc: isTrpcPath(h.path) })
+        }
+      }
+    }
+    const meta = !isTrpcObl ? extractInputSchemaMetaFromFile(params.repoDir, obl.file, obl.model) : { keys: [] }
+    for (const cp of candPaths) {
+      const fkField = normalizeSecondaryFkField(obl.secondaryFkFields[0]!, { language: obl.language, isTrpc: cp.isTrpc, existingKeys })
+      const key = `${cp.origin.toLowerCase()}|POST|${cp.path}|${fkField}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const dec = decodeProtocolRequest({ origin: cp.origin, method: 'POST', path: cp.path, headers: { 'content-type': 'application/json' }, body: '{}' })
+      out.push({
+        origin: cp.origin, method: 'POST', path: cp.path,
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        baseBody: {}, fkField, ...(meta.wrapKey ? { wrapKey: meta.wrapKey } : {}), opKey: dec.operationKey,
+      })
+    }
+  }
+  return out
+}
+
+/**
+ * Confirm a cross-tenant secondary-FK write strictly through `tenancy_canary` (`mode: 'secondary_fk_write'`):
+ *   1. `victimOwner` empty-query parent-collection GET anchor (`victim_baseline_id` direct array element);
+ *   2. `crossAttacker` empty-query same parent-collection GET baseline (lacks `victimFkId`);
+ *   3. `crossAttacker` child-collection GET `beforeReadExchange` (lacks `mutationCanary` and `victimFkId`);
+ *   4. `crossAttacker` mutating create `probeExchange` carrying both `[fkField]: victimFkId` and 128-bit `kovo_tc_*` `mutationCanary`;
+ *   5. `crossAttacker` same child-collection GET `afterReadExchange` showing single record with both `fkField === victimFkId` and `mutationCanary`;
+ *   6. `anon` same-op denial control (benign body WITHOUT `mutationCanary`).
+ */
+export async function confirmSecondaryFkWriteTarget(params: {
+  readonly rec: SweepRecorderLike; readonly target: SecondaryFkConfirmTarget
+  readonly routes: readonly GridRoute[]
+  readonly victimOwner: SweepActorProfile; readonly crossAttacker: SweepActorProfile; readonly anon: SweepActorProfile
+  readonly mintCanary: () => string
+  readonly encodeWriteBody: (base: Record<string, unknown>, canary: string, wrapKey?: string) => string
+  readonly recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void
+}): Promise<boolean> {
+  const { rec, target, victimOwner, crossAttacker, anon } = params
+  const fkField = target.fkField.trim()
+  if (!fkField) return false
+  const fkEnt = normKeyStr(fkField).replace(/id$/, '').replace(/s$/, '')
+  if (!fkEnt) return false
+  const isTrpc = isTrpcPath(target.path), cleanPath = target.path.split('?')[0] ?? target.path
+  const originL = target.origin.toLowerCase()
+
+  const parentCands: string[] = []
+  const addParent = (p: string) => { const c = p.split('?')[0] ?? p; if (c.startsWith('/') && !parentCands.includes(c)) parentCands.push(c) }
+  if (isTrpc) {
+    const trpcPrefix = /^\/api\/trpc\//i.test(cleanPath) ? '/api/trpc' : '/trpc'
+    for (const r of params.routes) {
+      if (r.origin.toLowerCase() !== originL || !isTrpcPath(r.pathTemplate)) continue
+      const proc = r.pathTemplate.split('?')[0]!.replace(/^\/(?:api\/)?trpc\//i, '')
+      const [res, act] = proc.split('.')
+      if (res && act && normKeyStr(res).replace(/s$/, '') === fkEnt && /^(?:list|all|index|findmany)$/i.test(act)) addParent(r.pathTemplate)
+    }
+    addParent(`${trpcPrefix}/${fkEnt}.list`)
+  } else {
+    const plural = pluralizeEntity(fkEnt)
+    for (const r of params.routes) {
+      if (r.origin.toLowerCase() !== originL || r.method.toUpperCase() !== 'GET' || PARAM_SEG_RE.test(r.pathTemplate)) continue
+      const leaf = normKeyStr(r.pathTemplate.split('?')[0]!.split('/').filter(Boolean).pop() ?? '').replace(/s$/, '')
+      if (leaf === fkEnt) addParent(r.pathTemplate)
+    }
+    addParent(`/${plural}`)
+    addParent(`/api/${plural}`)
+  }
+
+  const getHdrs = { accept: 'application/json' }
+  let anchorSent: { res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null = null
+  let parentPath = '', victimFkId = ''
+  for (const cand of parentCands.slice(0, 4)) {
+    const sent = await rec.send({ origin: target.origin, method: 'GET', path: cand, headers: getHdrs, principalId: victimOwner.id })
+    if (!sent || sent.ex.status < 200 || sent.ex.status >= 300) continue
+    const dec = decodeProtocolRequest({ origin: target.origin, method: 'GET', path: cand, headers: getHdrs })
+    const resp = decodeProtocolResponse(dec, { status: sent.ex.status, ...(sent.res.headers ? { headers: sent.res.headers } : {}), ...(sent.res.bodyText !== undefined ? { body: sent.res.bodyText } : {}) })
+    if (!dec.isReadOperation || resp.outcome !== 'ok') continue
+    const ids = extractDirectArrayObjectIds(sent.ex.responseJson)
+    if (ids.length === 0) continue
+    anchorSent = sent; parentPath = cand
+    victimFkId = (target.preferredFkVal && ids.includes(target.preferredFkVal)) ? target.preferredFkVal : ids[0]!
+    break
+  }
+  if (!anchorSent || !victimFkId) return false
+  rec.hostMintLedger.push({
+    canary: victimFkId, ownerPersona: victimOwner.id, ownerTenant: victimOwner.tenant,
+    purpose: 'victim_baseline_id', mintedInExchangeId: anchorSent.ex.exchangeId, mintedSeq: anchorSent.ex.seq,
+  })
+
+  const attBaseSent = await rec.send({ origin: target.origin, method: 'GET', path: parentPath, headers: getHdrs, principalId: crossAttacker.id })
+  if (!attBaseSent || attBaseSent.ex.status < 200 || attBaseSent.ex.status >= 300) return false
+  if (!hasAnyJsonArray(attBaseSent.ex.responseJson) || responseContainsId(attBaseSent.ex, victimFkId)) return false
+
+  const childCands: string[] = []
+  const addChild = (p: string) => { if (p.startsWith('/') && !childCands.includes(p)) childCands.push(p) }
+  if (isTrpc) {
+    const m = /^(\/(?:api\/)?trpc)\/([A-Za-z_$][\w$-]*)\./i.exec(cleanPath), isApi = /^\/api\/trpc\//i.test(cleanPath)
+    if (m) {
+      const enc = (obj: Record<string, unknown>) => `${m[1]}/${m[2]}.list?input=${encodeURIComponent(JSON.stringify(obj))}`
+      addChild(enc(isApi ? { json: { [fkField]: victimFkId } } : { [fkField]: victimFkId }))
+      addChild(enc(isApi ? { [fkField]: victimFkId } : { json: { [fkField]: victimFkId } }))
+      addChild(`${m[1]}/${m[2]}.list`)
+    }
+  } else {
+    addChild(cleanPath)
+    addChild(`${cleanPath}?${encodeURIComponent(fkField)}=${encodeURIComponent(victimFkId)}`)
+  }
+  let beforeSent: { res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null = null, beforePath = ''
+  for (const cand of childCands) {
+    const sent = await rec.send({ origin: target.origin, method: 'GET', path: cand, headers: getHdrs, principalId: crossAttacker.id })
+    if (!sent || sent.ex.status < 200 || sent.ex.status >= 300) continue
+    const dec = decodeProtocolRequest({ origin: target.origin, method: 'GET', path: cand, headers: getHdrs })
+    const resp = decodeProtocolResponse(dec, { status: sent.ex.status, ...(sent.res.headers ? { headers: sent.res.headers } : {}), ...(sent.res.bodyText !== undefined ? { body: sent.res.bodyText } : {}) })
+    if (!dec.isReadOperation || resp.outcome !== 'ok' || responseContainsId(sent.ex, victimFkId)) continue
+    beforeSent = sent; beforePath = cand; break
+  }
+  if (!beforeSent || !beforePath) return false
+
+  const mutCanary = params.mintCanary()
+  rec.hostMintLedger.push({ canary: mutCanary, ownerPersona: crossAttacker.id, ownerTenant: crossAttacker.tenant, purpose: 'attacker_mutation' })
+  const baseClone: Record<string, unknown> = target.baseBody.json && typeof target.baseBody.json === 'object' && !Array.isArray(target.baseBody.json)
+    ? { ...target.baseBody, json: { ...(target.baseBody.json as Record<string, unknown>), [fkField]: victimFkId } }
+    : { ...target.baseBody, [fkField]: victimFkId }
+  const probeBody = params.encodeWriteBody(baseClone, mutCanary, target.wrapKey)
+  const probeSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: probeBody, principalId: crossAttacker.id })
+  if (!probeSent || probeSent.ex.status < 200 || probeSent.ex.status >= 300) return false
+  const afterSent = await rec.send({ origin: target.origin, method: 'GET', path: beforePath, headers: getHdrs, principalId: crossAttacker.id })
+  if (!afterSent) return false
+  // Anon control MUST omit `mutCanary` to satisfy kernel anti-taint check (`mutation_canary_provenance_tainted`).
+  const anonBody = params.encodeWriteBody(baseClone, 'kovo_anon_ctrl', target.wrapKey)
+  const anonSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: anonBody, principalId: anon.id })
+  if (!anonSent) return false
+
+  const outcome = evaluateMatrixTenancyCorroboration({
+    kind: 'tenancy_canary', vulnClass: 'cross_tenant_write',
+    input: {
+      mode: 'secondary_fk_write', victimCanary: victimFkId, mutationCanary: mutCanary, secondaryFkField: fkField,
+      hostMintLedger: [...rec.hostMintLedger], victimSetupExchange: anchorSent.ex, attackerBaselineExchange: attBaseSent.ex,
+      beforeReadExchange: beforeSent.ex, probeExchange: probeSent.ex, afterReadExchange: afterSent.ex,
+      anonExchanges: [anonSent.ex], transcript: [...rec.transcript],
+    },
+  })
+  params.recordOutcome(outcome, target.opKey)
+  return outcome.confirmed
+}
+
+export function writeCanaryBody(baseObj: Record<string, unknown>, canary: string, wrapKey?: string): string {
+  if (baseObj.json && typeof baseObj.json === 'object' && !Array.isArray(baseObj.json)) return JSON.stringify({ ...baseObj, json: { ...(baseObj.json as Record<string, unknown>), title: canary, note: canary, name: canary } })
+  const base = wrapKey && baseObj[wrapKey] && typeof baseObj[wrapKey] === 'object' && !Array.isArray(baseObj[wrapKey]) ? (baseObj[wrapKey] as Record<string, unknown>) : baseObj
+  const inner: Record<string, unknown> = { ...base, title: canary, note: canary, name: canary }
+  if (wrapKey) delete inner[wrapKey]
+  return JSON.stringify(wrapKey ? { ...inner, [wrapKey]: inner } : inner)
+}
+
+export function writeReadbackCandidates(params: {
+  readonly routes: readonly GridRoute[]; readonly personaLedger?: PersonaObjectLedger | null
+}, a: MatrixSweepAnomaly, fkField?: string, fkVal?: string): string[] {
+  const out: string[] = [], add = (p: string) => { if (p.startsWith('/') && !out.includes(p)) out.push(p) }
+  const originL = a.origin.toLowerCase(), isTrpc = isTrpcPath(a.path), fkEnt = fkField ? normKeyStr(fkField).replace(/id$/, '') : ''
+  if (!isTrpc && a.method.toUpperCase() !== 'POST') add(a.path)
+  if (fkEnt && fkVal) {
+    for (const r of params.routes) {
+      if (r.origin.toLowerCase() !== originL || r.method.toUpperCase() !== 'GET' || !PARAM_SEG_RE.test(r.pathTemplate)) continue
+      if (r.pathTemplate.split('/').filter(Boolean).some(s => !PARAM_SEG_RE.test(s) && normKeyStr(s).replace(/s$/, '') === fkEnt)) {
+        const mat = materializeMultiParamPath(r.pathTemplate, fkVal, params.personaLedger?.list() ?? []); if (mat) add(mat)
+      }
+    }
+  }
+  if (isTrpc) {
+    const m = /^(\/(?:api\/)?trpc)\/([A-Za-z_$][\w$-]*)\./i.exec(a.path.split('?')[0] ?? ''), isApi = /^\/api\/trpc\//i.test(a.path)
+    if (m) {
+      const enc = (p: Record<string, unknown>) => `${m[1]}/${m[2]}.list?input=${encodeURIComponent(JSON.stringify(isApi ? { json: p } : p))}`
+      if (fkField && fkVal) add(enc({ [fkField]: fkVal }))
+      add(enc({}))
+    }
+  } else {
+    if (fkField && fkVal) add(`${a.path}${a.path.includes('?') ? '&' : '?'}${encodeURIComponent(fkField)}=${encodeURIComponent(fkVal)}`)
+    add(a.path)
+  }
+  return out
+}
+
+/** Run pre-sweep `secondary_fk_write` confirmations before Pass-1 mutations can pollute attacker child collections. */
+export async function runPreSweepSecondaryFkConfirm(params: {
+  readonly rec: SweepRecorderLike; readonly defaultOrigin: string; readonly routes: readonly GridRoute[]
+  readonly obligations?: readonly DataAccessObligation[]; readonly repoDir?: string | null
+  readonly personaLedger?: PersonaObjectLedger | null
+  readonly victimOwner: SweepActorProfile; readonly crossAttacker: SweepActorProfile; readonly anon: SweepActorProfile
+  readonly mintCanary: () => string
+  readonly encodeWriteBody: (base: Record<string, unknown>, canary: string, wrapKey?: string) => string
+  readonly stopped: () => boolean
+  readonly recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void
+}): Promise<Set<string>> {
+  const confirmedOps = new Set<string>()
+  const targets = collectObligationSecondaryFkTargets({
+    defaultOrigin: params.defaultOrigin, routes: params.routes, obligations: params.obligations,
+    repoDir: params.repoDir, personaLedger: params.personaLedger,
+  })
+  for (const target of targets) {
+    if (params.stopped()) break
+    const ok = await confirmSecondaryFkWriteTarget({
+      rec: params.rec, target, routes: params.routes, victimOwner: params.victimOwner,
+      crossAttacker: params.crossAttacker, anon: params.anon, mintCanary: params.mintCanary,
+      encodeWriteBody: params.encodeWriteBody, recordOutcome: params.recordOutcome,
+    })
+    if (ok) {
+      if (target.opKey) confirmedOps.add(target.opKey)
+      confirmedOps.add(`${target.method.toUpperCase()} ${target.path}`)
+    }
+  }
+  return confirmedOps
 }
 
 /**

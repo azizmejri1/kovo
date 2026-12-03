@@ -123,7 +123,7 @@ function classifyRecoverableReject(oracle: LiveTenancyOracleId, reason: string):
   if (r.includes('no_denied_anonymous_control') || r.includes('no denied anonymous control')
     || r.includes('missing_publicness_control') || r.includes('at least one anonymous same-operation exchange')
     || r.includes('missing_same_object_anon_control') || r.includes('anonymous control must hit the exact probed object')
-    || r.includes('missing_same_operation_denied_control') || r.includes('no denied/not_found same-object control')) return 'tenancy_missing_anon'
+    || r.includes('missing_same_operation_denied_control') || r.includes('missing_same_operation_anon_control') || r.includes('no denied/not_found same-object control')) return 'tenancy_missing_anon'
   if (r.includes('missing_or_invalid_after_readback') || r.includes('requires victim-tenant afterreadexchange')
     || r.includes('after_readback_precedes_probe') || r.includes('afterreadexchange cannot precede probe')) return 'tenancy_missing_after_readback'
   return null
