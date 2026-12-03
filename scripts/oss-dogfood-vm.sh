@@ -91,6 +91,14 @@ OSS_LEAD_MARKET=0
 OSS_MATRIX_SWEEP=0
 OSS_POLICY_LEADS=0
 OSS_BROWSER_DISCOVERY=0
+# Model-profile seeding: multi-profile (host failover chain) | single-openrouter (legacy). See oss_resolve_profile_seed_mode.
+OSS_PROFILE_SEED_MODE=""
+OSS_PROFILES_DATA_DIR=""
+OSS_PROFILES_BUNDLE=""
+OSS_PROFILE_MANIFEST_JSON=""
+OSS_PROFILE_SOURCE=""
+OSS_SINGLE_OPENROUTER=0
+OSS_MODEL_EXPLICIT=0
 OSS_PLUGIN_DEFINED_FUNCS=()
 OSS_UTC_TS=""
 OSS_COMPOSE_BASE_URL=""
@@ -131,7 +139,8 @@ Scan:
   --budget-usd <n>         Max LLM spend, 0 < n <= 25 (default: 5.00)
   --duration-min <n>       Max scan duration in minutes, 1-180 (default: 25)
   --budget-requests <n>    Max brokered requests, 1-50000 (default: 10000)
-  --model <id>             OpenRouter model id (default: deepseek/deepseek-v4.1-flash-1017)
+  --model <id>             OpenRouter model id (default: deepseek/deepseek-v4.1-flash-1017); single-openrouter mode only
+                           (passing it selects that mode)
 
 v10 Phase 2 engine flags (all default-ON in the product; setting NAME=0 opts out there. These switches
 only pin an explicit NAME=1, forwarded only into the scan's environment):
@@ -141,7 +150,19 @@ only pin an explicit NAME=1, forwarded only into the scan's environment):
   --browser-discovery      KOVO_V9_BROWSER_DISCOVERY=1 (Option 7 browser SPA discovery)
   --key-file <path>        Owner-only (0600) OpenRouter key file. Default: $KOVO_OPENROUTER_KEY_FILE, else the
                            enabled OpenRouter profile credential in $KOVO_DATA_DIR (~/guardian-data)/credentials/.
-                           The value is never printed, never on argv, never in cloud-init.
+                           The value is never printed, never on argv, never in cloud-init. Passing it (or setting
+                           $KOVO_OPENROUTER_KEY_FILE) selects single-openrouter mode.
+
+Model-profile seeding (profileSeedMode):
+  multi-profile            DEFAULT when $KOVO_DATA_DIR/kovo.sqlite holds >= 1 enabled model profile whose credential
+                           ($KOVO_DATA_DIR/credentials/<credential_id>) is a readable owner-only file: every enabled
+                           profile is seeded in the host's failover order (priority DESC, updated_at DESC) through
+                           Kovo's saveModelProfile. The secrets travel as one JSON bundle over SSH stdin into a 0600
+                           VM temp file, piped via docker exec -i stdin, then shredded; only names/priorities are logged.
+  --profiles-from-data-dir <dir>
+                           Force multi-profile seeding from <dir> (fails when it has no usable enabled profile).
+  --single-openrouter      Force the legacy single OpenRouter profile (also implied by --key-file / --model).
+  --profiles-bundle <path> Internal (remote-lab-exec.sh): pre-built owner-only (0600) bundle file.
 
 Output / VM:
   --out-dir <dir>          Scorecard dir (default: ~/.config/kovo/oss-audit/<target>/<utc-ts>), created 0700;
@@ -159,7 +180,8 @@ Remote lab box (docs/remote-lab-box.md):
                            scripts/remote-lab-exec.sh --run-oss: HEAD synced as a git bundle, the key streamed over
                            SSH stdin into a remote 0600 ephemeral file, ONLY scorecard.json pulled back to --out-dir.
                            --dry-run prints its JSON plan; --check-prereqs becomes the remote --check;
-                           --key-file / --out-dir stay local; --local-tarball is not supported.
+                           --key-file / --out-dir stay local; --local-tarball is not supported. Multi-profile
+                           seeding streams the bundle the same way (remote 0600 ephemeral file, trap-removed).
                            Without --host the run is fully local (unchanged).
 EOF
 }
@@ -224,7 +246,10 @@ parse_args() {
       --budget-usd) need_value "$1" "${2-}"; OSS_BUDGET_USD="$2"; shift 2 ;;
       --duration-min) need_value "$1" "${2-}"; OSS_DURATION_MIN="$2"; shift 2 ;;
       --budget-requests) need_value "$1" "${2-}"; OSS_BUDGET_REQUESTS="$2"; shift 2 ;;
-      --model) need_value "$1" "${2-}"; OSS_MODEL_ID="$2"; shift 2 ;;
+      --model) need_value "$1" "${2-}"; OSS_MODEL_ID="$2"; OSS_MODEL_EXPLICIT=1; shift 2 ;;
+      --profiles-from-data-dir) need_value "$1" "${2-}"; OSS_PROFILES_DATA_DIR="$2"; shift 2 ;;
+      --profiles-bundle) need_value "$1" "${2-}"; OSS_PROFILES_BUNDLE="$2"; shift 2 ;;
+      --single-openrouter) OSS_SINGLE_OPENROUTER=1; shift ;;
       --lead-market) OSS_LEAD_MARKET=1; shift ;;
       --matrix-sweep) OSS_MATRIX_SWEEP=1; shift ;;
       --policy-leads) OSS_POLICY_LEADS=1; shift ;;
@@ -320,6 +345,7 @@ validate_args() {
     [[ "$KOVO_OPENROUTER_KEY_FILE" != *$'\n'* ]] || usage_error "Invalid KOVO_OPENROUTER_KEY_FILE path."
     KEY_FILE="$KOVO_OPENROUTER_KEY_FILE"
   fi
+  oss_resolve_profile_seed_mode
   OSS_UTC_TS="$(date -u +%Y%m%dT%H%M%SZ)"
   [[ -n "$OSS_OUT_DIR" ]] || OSS_OUT_DIR="$HOME/.config/kovo/oss-audit/$OSS_TARGET/$OSS_UTC_TS"
   [[ "$OSS_OUT_DIR" != *$'\n'* ]] || usage_error "Invalid --out-dir."
@@ -333,6 +359,7 @@ validate_args() {
 
 print_plan() {
   local key_desc base_desc hash="" images_desc persona_desc persona_args_desc feature_flags feature_desc
+  local model_line key_line secret_invariant profile_step
   feature_flags="$(oss_feature_flags)"
   feature_desc="${feature_flags:-default-ON (KOVO_V10_LEAD_MARKET, KOVO_V10_MATRIX_SWEEP, KOVO_V10_POLICY_LEADS, KOVO_V9_BROWSER_DISCOVERY; set =0 to opt out)}"
   if [[ "$OSS_PERSONAS" == 4 ]] && declare -F seed_four_personas >/dev/null; then
@@ -348,6 +375,26 @@ print_plan() {
     key_desc="$KEY_FILE (value redacted; never read in dry-run)"
   else
     key_desc="auto-discover at run time: enabled OpenRouter profile credential in $KOVO_HOST_DATA_DIR/credentials/ (value redacted)"
+  fi
+  if [[ "$OSS_PROFILE_SEED_MODE" == multi-profile ]]; then
+    model_line="per profile (host failover chain; --model applies to single-openrouter mode only)"
+    if [[ -n "$OSS_PROFILES_BUNDLE" ]]; then
+      key_line="model profiles:   pre-built bundle $OSS_PROFILES_BUNDLE (owner-only; values redacted; never read in dry-run)"
+    else
+      key_line="model profiles:   $(oss_profile_chain_desc)
+  profile source:   $OSS_PROFILE_SOURCE (credentials access-checked only; values redacted; never read in dry-run)"
+    fi
+    secret_invariant="model-profile bundle: every enabled profile + its secret serialized in memory on the host, streamed over
+    SSH stdin into a 0600 VM temp file ($OSS_VM_DIR/profiles.bundle.json), piped via docker exec -i stdin into
+    saveModelProfile (one profile at a time, priority DESC), then shredded (trap) and destroyed with the overlay;
+    never on argv, never in env, never in cloud-init, never logged (names + priorities only)."
+    profile_step="seed every enabled model profile (priority DESC) via stdin, shred the VM bundle file."
+  else
+    model_line="OpenRouter $OSS_MODEL_ID ($MODEL_PROTOCOL @ $MODEL_ENDPOINT)"
+    key_line="openrouter key:   $key_desc"
+    secret_invariant="openrouter key: streamed over SSH stdin into a 0600 VM temp file, piped via docker exec -i stdin into the
+    profile seeder, then shredded; never on argv, never in cloud-init, never logged."
+    profile_step="seed the model profile via stdin, shred the VM key file."
   fi
   hash="$(docker_base_bake_hash "$(base_image_sha256)" 2>/dev/null || true)"
   if [[ -n "$hash" ]]; then
@@ -373,8 +420,9 @@ OSS dogfood plan (redacted):
   kovo image:       $OSS_KOVO_IMAGE
   worker image:     $OSS_WORKER_IMAGE
   images:           $images_desc
-  model:            OpenRouter $OSS_MODEL_ID ($MODEL_PROTOCOL @ $MODEL_ENDPOINT)
-  openrouter key:   $key_desc
+  profileSeedMode:  "$OSS_PROFILE_SEED_MODE"
+  model:            $model_line
+  $key_line
   budget:           \$$OSS_BUDGET_USD USD, $OSS_BUDGET_REQUESTS requests, ${OSS_DURATION_MIN} min
   feature flags:    $feature_desc
   vm:               -enable-kvm -m $OSS_RAM_MB -smp $OSS_CPUS, overlay ${OSS_DISK_GB}G
@@ -385,8 +433,7 @@ Isolation invariants:
   - golden base: read-only (0444), SHA256-verified, shared with release-smoke-vm.sh; every run writes ONLY to a
     disposable CoW overlay (qemu-img create -f qcow2 -F qcow2 -b <0444 base>) in an ephemeral mktemp workdir.
   - cloud-init seed: ephemeral SSH public key ONLY (ZERO API keys, ZERO persona credentials).
-  - openrouter key: streamed over SSH stdin into a 0600 VM temp file, piped via docker exec -i stdin into the
-    profile seeder, then shredded; never on argv, never in cloud-init, never logged.
+  - $secret_invariant
   - target: shallow clone (git clone --depth 1) at the ref, commit_sha recorded, then every .git removed from
     /work/repo (blind white-box: no git history); mounted read-only into Kovo.
   - personas: anon (no credential) + org_a_owner / org_a_member (Org A) + org_b_owner (Org B) credentials only in
@@ -395,14 +442,14 @@ Isolation invariants:
   - scope: Kovo's only origin is http://$OSS_VM_USER_HOST:$TARGET_PORT (local-lab); no target port forwarded to the host.
   - kovo: README compose topology (docker-proxy EXEC: "0", no docker.sock on kovo, chromium-seccomp.json).
   - teardown: trap cleanup EXIT INT TERM -> SIGTERM/SIGKILL QEMU, rm -rf workdir (overlay disk, seed ISO,
-    ephemeral SSH key, VM-side OpenRouter key file) -> scorecard teardown: vm=destroyed workdir=removed.
+    ephemeral SSH key, VM-side OpenRouter key / model-profile bundle file) -> scorecard teardown: vm=destroyed workdir=removed.
 Steps:
   1. Verify/bake the Docker-ready golden base (no host package installs, no host Docker).
   2. Boot the VM from a CoW overlay; wait for SSH, cloud-init, Docker.
   3. Fetch $TARGET_REPO_URL @ $OSS_REF -> /work/repo, record commit_sha, strip .git.
   4. start_target_in_vm (pinned official compose) -> wait_for_target_health -> seed_four_personas
      (fallback: seed_two_org_personas).
-  5. Boot Kovo (docker-proxy EXEC=0), seed the model profile via stdin, shred the VM key file.
+  5. Boot Kovo (docker-proxy EXEC=0), $profile_step
   6. ${feature_flags:+$feature_flags }kovo scan --local-lab --origin http://$OSS_VM_USER_HOST:$TARGET_PORT --repo /work/repo
        $persona_args_desc --budget-usd $OSS_BUDGET_USD
        --budget-requests $OSS_BUDGET_REQUESTS --timeout-sec $(( OSS_DURATION_MIN * 60 ))
@@ -413,7 +460,8 @@ Steps:
      top_rejected_attempts (<= 20 x {tool, oracle, method, pathTemplate, opId, failedStage, reasonCode, count}; structural
      metadata only — :id path templates, no query values, bodies, headers, cookies, or reason text),
      feature_flags, confirmed_findings[id, severity, cwe, title, endpoint, oracle, has_replay_spec],
-     durable_transcript_turns, persona_matrix, errors, teardown (no cookies, no keys, no reason text).
+     durable_transcript_turns, persona_matrix, model_profile_seed (mode + seeded/failed names and priorities only),
+     errors, teardown (no cookies, no keys, no reason text).
   8. Destroy the VM.
 EOF
 }
@@ -591,6 +639,253 @@ transfer_key() {
   # Key bytes travel only over SSH stdin into a 0600 file; never argv, never logged.
   vm_ssh 'umask 077; mkdir -p /tmp/oss-dogfood && cat > /tmp/oss-dogfood/openrouter.key && chmod 600 /tmp/oss-dogfood/openrouter.key' < "$KEY_FILE"
   log "openrouter key: transferred over SSH stdin into a 0600 VM temp file (value not printed)"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Multi-profile failover seeding (host's enabled model_profiles chain, priority DESC)
+# ---------------------------------------------------------------------------------------------
+
+# Host-side reader for $KOVO_DATA_DIR (node:sqlite, read-only). Modes (argv: <mode> <path>):
+#   manifest <dataDir>      -> stdout: secret-free JSON {profiles: [{name, priority, model, protocol}], skipped: [...]}.
+#                              Credential files are only lstat/access-checked (never opened): safe for --dry-run.
+#   bundle <dataDir>        -> stdout: ONE JSON bundle WITH each profile's trimmed secret. Callers must pipe it
+#                              straight into SSH stdin (never a shell variable, file in a repo, argv, or env).
+#   summarize-bundle <file> -> stdout: secret-free manifest of a pre-built bundle (--profiles-bundle).
+# Only `enabled = 1` rows, ordered `priority DESC, updated_at DESC`. Credentials must be regular (non-symlink),
+# owner-only files under <dataDir>/credentials/<credential_id>; anything else is skipped with a reason code.
+oss_profiles_js() {
+  cat <<'EOF'
+import { accessSync, constants, existsSync, lstatSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+const [mode, target] = process.argv.slice(1)
+const MAX_PROFILES = 32
+const CRED_ID_RE = /^[A-Za-z0-9._-]{1,200}$/
+const label = (s, n = 64) => String(s ?? '').replace(/[^\x20-\x7e]/g, '').trim().slice(0, n)
+const fail = (msg) => { process.stderr.write(`[profiles] ${msg}\n`); process.exit(3) }
+const publicView = (p) => ({ name: label(p.name), priority: Number(p.priority), model: label(p.model, 128), protocol: label(p.protocol, 32) })
+function credentialProblem(dir, id) {
+  if (typeof id !== 'string' || !CRED_ID_RE.test(id) || id.startsWith('.')) return 'invalid_credential_id'
+  const path = join(dir, 'credentials', id)
+  let st
+  try { st = lstatSync(path) } catch { return 'credential_missing' }
+  if (!st.isFile()) return 'credential_not_regular_file'
+  if ((st.mode & 0o077) !== 0) return 'credential_not_owner_only'
+  try { accessSync(path, constants.R_OK) } catch { return 'credential_unreadable' }
+  return null
+}
+function readRows(dir) {
+  const dbPath = join(dir, 'kovo.sqlite')
+  if (!existsSync(dbPath)) return { rows: [], reason: 'no_database' }
+  let db
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    const rows = db.prepare(`SELECT name, endpoint, model, protocol, credential_id AS credentialId, priority,
+        context_window AS contextWindow, max_tokens AS maxTokens, thinking_level AS thinkingLevel,
+        role_affinity AS roleAffinity, input_cost_per_mtok AS inputCostPerMtok,
+        cached_input_cost_per_mtok AS cachedInputCostPerMtok, output_cost_per_mtok AS outputCostPerMtok
+      FROM model_profiles WHERE enabled = 1 ORDER BY priority DESC, updated_at DESC`).all()
+    return { rows, reason: null }
+  } catch {
+    return { rows: [], reason: 'database_unreadable' }
+  } finally {
+    try { db?.close() } catch { /* read-only handle */ }
+  }
+}
+function collect(dir, withKeys) {
+  const { rows, reason } = readRows(dir)
+  const profiles = []
+  const skipped = []
+  for (const row of rows) {
+    let problem = credentialProblem(dir, row.credentialId)
+    let key = ''
+    if (!problem && withKeys) {
+      try { key = readFileSync(join(dir, 'credentials', row.credentialId), 'utf8').trim() } catch { problem = 'credential_unreadable' }
+      if (!problem && !key) problem = 'credential_empty'
+      if (!problem && (key.length > 512 || !/^[\x21-\x7e]+$/.test(key))) problem = 'credential_malformed'
+    }
+    if (!problem && profiles.length >= MAX_PROFILES) problem = 'profile_cap_reached'
+    if (problem) { skipped.push({ ...publicView(row), reason: problem }); continue }
+    const profile = {
+      name: row.name, endpoint: row.endpoint, model: row.model, protocol: row.protocol, priority: Number(row.priority), enabled: true,
+      contextWindow: row.contextWindow, maxTokens: row.maxTokens, thinkingLevel: row.thinkingLevel, roleAffinity: row.roleAffinity,
+      inputCostPerMtok: row.inputCostPerMtok, cachedInputCostPerMtok: row.cachedInputCostPerMtok, outputCostPerMtok: row.outputCostPerMtok,
+    }
+    profiles.push(withKeys ? { ...profile, key } : profile)
+  }
+  return { profiles, skipped, reason }
+}
+if (mode === 'manifest') {
+  const { profiles, skipped, reason } = collect(target, false)
+  console.log(JSON.stringify({ profiles: profiles.map(publicView), skipped, reason }))
+} else if (mode === 'bundle') {
+  const { profiles, skipped, reason } = collect(target, true)
+  if (!profiles.length) fail(`no enabled model profiles with readable owner-only credentials (${reason ?? 'none_usable'})`)
+  if (skipped.length) process.stderr.write(`[profiles] skipped ${skipped.length} enabled profile(s): ${skipped.map(s => `${s.name} (${s.reason})`).join(', ')}\n`)
+  process.stdout.write(JSON.stringify({ version: 1, order: 'priority DESC, updated_at DESC', profiles }) + '\n')
+} else if (mode === 'summarize-bundle') {
+  let bundle
+  try { bundle = JSON.parse(readFileSync(target, 'utf8')) } catch { fail('model-profile bundle is not valid JSON') }
+  const list = Array.isArray(bundle?.profiles) ? bundle.profiles : []
+  const valid = list.filter(p => p && typeof p === 'object' && typeof p.name === 'string' && typeof p.key === 'string' && p.key.trim()
+    && typeof p.endpoint === 'string' && typeof p.model === 'string' && typeof p.protocol === 'string' && Number.isInteger(p.priority))
+  if (!valid.length || valid.length !== list.length || list.length > MAX_PROFILES) fail('model-profile bundle is malformed')
+  console.log(JSON.stringify({ profiles: valid.map(publicView), skipped: [], reason: null }))
+} else {
+  fail('unknown mode')
+}
+EOF
+}
+
+# Runs oss_profiles_js. Values on argv are a mode word + a path only (never secrets).
+oss_profiles_node() {
+  node --input-type=module -e "$(oss_profiles_js)" "$1" "$2"
+}
+
+# `Name (priority), ...` from a secret-free manifest on stdin.
+oss_profile_summary() {
+  jq -r '[.profiles[] | "\(.name) (\(.priority))"] | join(", ")'
+}
+
+# Secret-free manifest JSON for a data dir ('' when node is unavailable or the probe fails).
+oss_profile_manifest() {
+  local dir="$1"
+  command -v node >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
+  [[ -d "$dir" && -f "$dir/kovo.sqlite" ]] || return 0
+  oss_profiles_node manifest "$dir" 2>/dev/null || true
+}
+
+# In-container (or lab-box) multi-profile seeder: reads the bundle from stdin ONLY and saves every profile, in bundle
+# (priority DESC) order, through Kovo's real saveModelProfile into $SMOKE_DATA_DIR. The host already validated
+# these profiles when they were saved there, so no live connection probe is repeated per profile; the failover
+# chain handles an unhealthy provider at run time. Prints one secret-free JSON line (names/priorities/models only).
+oss_seed_profiles_js() {
+  cat <<'EOF'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+const root = process.env.KOVO_SEED_APP_ROOT || '/app'
+const dataDir = process.env.SMOKE_DATA_DIR
+const FIELDS = ['name', 'endpoint', 'model', 'protocol', 'priority', 'contextWindow', 'maxTokens', 'thinkingLevel', 'roleAffinity',
+  'inputCostPerMtok', 'cachedInputCostPerMtok', 'outputCostPerMtok']
+const label = (s, n = 64) => String(s ?? '').replace(/[^\x20-\x7e]/g, '').trim().slice(0, n)
+const out = (o, code = 0) => { console.log(JSON.stringify(o)); process.exitCode = code }
+let bundle = null
+try { bundle = JSON.parse(readFileSync(0, 'utf8')) } catch { /* reported below */ }
+const profiles = Array.isArray(bundle?.profiles) ? bundle.profiles : []
+const keys = profiles.map(p => (typeof p?.key === 'string' ? p.key.trim() : '')).filter(k => k.length >= 4)
+const scrub = (s) => {
+  let t = String(s ?? '')
+  for (const k of keys) t = t.split(k).join('[REDACTED]')
+  return t.replace(/sk-[A-Za-z0-9_-]{8,}/g, '[REDACTED]').replace(/[^\x20-\x7e]/g, '').slice(0, 200)
+}
+if (!dataDir) {
+  out({ ok: false, error: 'SMOKE_DATA_DIR unset' }, 3)
+} else if (!profiles.length || profiles.length > 32) {
+  out({ ok: false, error: 'empty or malformed model-profile bundle on stdin' }, 3)
+} else {
+  const { Store } = await import(pathToFileURL(root + '/src/server/store.ts').href)
+  const { saveModelProfile } = await import(pathToFileURL(root + '/src/server/runtime/llm/model-settings.ts').href)
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+  const storage = new Store(dataDir, { autoRecover: false })
+  const seeded = []
+  const failed = []
+  try {
+    for (const p of profiles) {
+      const input = { key: typeof p?.key === 'string' ? p.key : '', enabled: true }
+      for (const f of FIELDS) if (p?.[f] !== undefined && p?.[f] !== null) input[f] = p[f]
+      const view = { name: label(p?.name), priority: Number(p?.priority), model: label(p?.model, 128), protocol: label(p?.protocol, 32) }
+      try {
+        const saved = await saveModelProfile(input, storage, { skipConnectionCheck: true })
+        seeded.push({ ...view, profileId: saved.id })
+      } catch (err) {
+        failed.push({ ...view, error: scrub(err instanceof Error ? err.message : err) })
+      }
+    }
+  } finally {
+    storage.close()
+  }
+  out({ ok: seeded.length > 0, mode: 'multi-profile', seeded, failed }, seeded.length > 0 ? 0 : 4)
+}
+EOF
+}
+
+# Resolves OSS_PROFILE_SEED_MODE (multi-profile | single-openrouter). Explicit single-profile signals (--key-file,
+# $KOVO_OPENROUTER_KEY_FILE, --single-openrouter, --model) keep the legacy single-OpenRouter path byte-for-byte;
+# --profiles-from-data-dir / --profiles-bundle force multi-profile (and fail fast when unusable); otherwise
+# multi-profile auto-enables when $KOVO_DATA_DIR holds >= 1 enabled profile with an owner-only credential.
+oss_resolve_profile_seed_mode() {
+  local explicit_single=0 count=0
+  [[ -n "$KEY_FILE" || "$OSS_SINGLE_OPENROUTER" -eq 1 || "$OSS_MODEL_EXPLICIT" -eq 1 ]] && explicit_single=1
+  if [[ -n "$OSS_PROFILES_BUNDLE" ]]; then
+    [[ "$explicit_single" -eq 0 && -z "$OSS_PROFILES_DATA_DIR" ]] \
+      || usage_error "--profiles-bundle cannot be combined with --key-file / --single-openrouter / --model / --profiles-from-data-dir."
+    [[ "$OSS_PROFILES_BUNDLE" != *$'\n'* ]] || usage_error "Invalid --profiles-bundle path."
+    OSS_PROFILE_SEED_MODE="multi-profile"
+    OSS_PROFILE_SOURCE="--profiles-bundle (pre-built 0600 bundle)"
+    return 0
+  fi
+  if [[ -n "$OSS_PROFILES_DATA_DIR" ]]; then
+    [[ "$explicit_single" -eq 0 ]] \
+      || usage_error "--profiles-from-data-dir cannot be combined with --key-file / --single-openrouter / --model."
+    [[ "$OSS_PROFILES_DATA_DIR" != *$'\n'* ]] || usage_error "Invalid --profiles-from-data-dir path."
+    command -v node >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 \
+      || { log "--profiles-from-data-dir needs node (>= 22.5, node:sqlite) and jq on the host."; exit 3; }
+    OSS_PROFILE_MANIFEST_JSON="$(oss_profile_manifest "$OSS_PROFILES_DATA_DIR")"
+    count="$(jq -r '.profiles | length' <<<"${OSS_PROFILE_MANIFEST_JSON:-"{}"}" 2>/dev/null || echo 0)"
+    if [[ ! "$count" =~ ^[0-9]+$ ]] || (( count < 1 )); then
+      log "--profiles-from-data-dir $OSS_PROFILES_DATA_DIR: no enabled model profile with a readable owner-only credential."
+      exit 3
+    fi
+    OSS_PROFILE_SEED_MODE="multi-profile"
+    OSS_PROFILE_SOURCE="--profiles-from-data-dir $OSS_PROFILES_DATA_DIR"
+    return 0
+  fi
+  if [[ "$explicit_single" -eq 0 ]]; then
+    OSS_PROFILE_MANIFEST_JSON="$(oss_profile_manifest "$KOVO_HOST_DATA_DIR")"
+    count="$(jq -r '.profiles | length' <<<"${OSS_PROFILE_MANIFEST_JSON:-"{}"}" 2>/dev/null || echo 0)"
+    if [[ "$count" =~ ^[0-9]+$ ]] && (( count >= 1 )); then
+      OSS_PROFILES_DATA_DIR="$KOVO_HOST_DATA_DIR"
+      OSS_PROFILE_SEED_MODE="multi-profile"
+      OSS_PROFILE_SOURCE="KOVO_DATA_DIR auto-detect ($KOVO_HOST_DATA_DIR)"
+      return 0
+    fi
+  fi
+  OSS_PROFILE_MANIFEST_JSON=""
+  OSS_PROFILE_SEED_MODE="single-openrouter"
+  OSS_PROFILE_SOURCE=""
+}
+
+# Secret-free one-line description of the resolved multi-profile chain (empty in single-openrouter mode).
+oss_profile_chain_desc() {
+  [[ -n "$OSS_PROFILE_MANIFEST_JSON" ]] || return 0
+  local count summary skipped
+  count="$(jq -r '.profiles | length' <<<"$OSS_PROFILE_MANIFEST_JSON")"
+  summary="$(oss_profile_summary <<<"$OSS_PROFILE_MANIFEST_JSON")"
+  skipped="$(jq -r '[.skipped[] | "\(.name) (\(.reason))"] | join(", ")' <<<"$OSS_PROFILE_MANIFEST_JSON")"
+  printf '%s enabled (priority DESC): %s%s' "$count" "$summary" "${skipped:+; skipped: $skipped}"
+}
+
+# Bundle bytes travel only host -> SSH stdin -> VM-local 0600 file; never argv/env/cloud-init/logs.
+transfer_profiles_bundle() {
+  local remote='umask 077; mkdir -p /tmp/oss-dogfood && cat > /tmp/oss-dogfood/profiles.bundle.json && chmod 600 /tmp/oss-dogfood/profiles.bundle.json'
+  if [[ -n "$OSS_PROFILES_BUNDLE" ]]; then
+    vm_ssh "$remote" < "$OSS_PROFILES_BUNDLE" || die "Could not transfer the model-profile bundle into the VM."
+  else
+    oss_profiles_node bundle "$OSS_PROFILES_DATA_DIR" | vm_ssh "$remote" \
+      || die "Could not build/transfer the model-profile bundle from $OSS_PROFILES_DATA_DIR."
+  fi
+  log "model profiles: $(jq -r '.profiles | length' <<<"$OSS_PROFILE_MANIFEST_JSON")-profile bundle transferred over SSH stdin into a 0600 VM temp file (values not printed)"
+}
+
+# Run-time (non-dry-run) checks for multi-profile mode: the pre-built bundle must be owner-only and well-formed; its
+# secret-free manifest feeds the host log line. Data-dir mode reuses the manifest computed at validation time.
+oss_prepare_profile_seed() {
+  if [[ -n "$OSS_PROFILES_BUNDLE" ]]; then
+    assert_key_file_safe "$OSS_PROFILES_BUNDLE"
+    command -v node >/dev/null 2>&1 || { log "--profiles-bundle needs node on the host."; exit 3; }
+    OSS_PROFILE_MANIFEST_JSON="$(oss_profiles_node summarize-bundle "$OSS_PROFILES_BUNDLE")" || die "Invalid --profiles-bundle."
+  fi
+  log "model profiles: multi-profile seeding, $(oss_profile_chain_desc) (values redacted)"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -948,11 +1243,13 @@ umask 077
 REF="$1"; KOVO_IMAGE="$2"; WORKER_IMAGE="$3"; BUDGET_USD="$4"; DURATION_MIN="$5"; BUDGET_REQUESTS="$6"; COMPOSE_BASE_URL="$7"
 PERSONA_MODE="${8:-4}"
 FEATURE_FLAGS="${9:-none}"
+PROFILE_SEED_MODE="${10:-single-openrouter}"
 feature_env=(); feature_flags_json='[]'
 WORK=/work
 REPO_DIR=/work/repo
 OSS_DIR=/tmp/oss-dogfood
 KEY_PATH="$OSS_DIR/openrouter.key"
+BUNDLE_PATH="$OSS_DIR/profiles.bundle.json"
 export OSS_TARGET_DIR=/work/target
 export OSS_PERSONA_DIR=/work/personas
 export OSS_TARGET_HOST=oss-target
@@ -966,13 +1263,14 @@ SCAN_OUT=/data/oss-dogfood
 NODE_FLAGS=(--disable-proto=delete --enable-experimental-regexp-engine-on-excessive-backtracks --regexp-backtracks-before-fallback=10000)
 step=init; commit_sha=""; target_health=0; personas_ok=false; seed_meta='{}'; seed_ok=false
 persona_matrix='{}'
+profile_seed='{}'
 cli_exit=-1; run_id=""; scan='{}'; wb='{}'; errors='[]'; CONTAINER=""
 add_error() { errors="$(jq -c --arg e "$1" '. + [$e]' <<<"$errors")"; }
 emit() {
   jq -cn --arg target "$TARGET_NAME" --arg ref "$REF" --arg sha "$commit_sha" --arg status "${1}" \
     --arg tenancy "$TARGET_TENANCY_MODEL" --arg runId "$run_id" --arg cliExit "$cli_exit" \
     --arg health "$target_health" --argjson personas "$personas_ok" --argjson seedMeta "$seed_meta" \
-    --argjson personaMatrix "${persona_matrix:-"{}"}" \
+    --argjson personaMatrix "${persona_matrix:-"{}"}" --argjson profileSeed "${profile_seed:-"{}"}" \
     --argjson seeded "$seed_ok" --argjson scan "$scan" --argjson wb "$wb" --argjson errors "$errors" \
     --argjson featureFlags "${feature_flags_json:-[]}" \
     --arg kovoImage "$KOVO_IMAGE" --arg budget "$BUDGET_USD" '{
@@ -992,7 +1290,7 @@ emit() {
       run_id: (if $runId == "" then null else $runId end), cli_exit: (($cliExit | tonumber?) // -1), kovo_image: $kovoImage,
       target_health_http: (($health | tonumber?) // 0), tenancy_model: $tenancy, personas_seeded: $personas, persona_seed: $seedMeta,
       persona_matrix: $personaMatrix,
-      model_profile_seeded: $seeded, errors: $errors
+      model_profile_seeded: $seeded, model_profile_seed: $profileSeed, errors: $errors
     }'
 }
 finish() {
@@ -1000,6 +1298,7 @@ finish() {
   trap - EXIT
   set +e
   [[ -f "$KEY_PATH" ]] && { shred -u "$KEY_PATH" 2>/dev/null || rm -f "$KEY_PATH"; }
+  [[ -f "$BUNDLE_PATH" ]] && { shred -u "$BUNDLE_PATH" 2>/dev/null || rm -f "$BUNDLE_PATH"; }
   if [[ "$rc" -ne 0 ]]; then add_error "harness failed at step $step"; fi
   printf 'KOVO_OSS_SCORECARD=%s\n' "$(emit "$([[ "$rc" -eq 0 ]] && echo complete || echo harness_error)")"
   exit "$rc"
@@ -1156,17 +1455,42 @@ oss_say "kovo -> $OSS_TARGET_ORIGIN reachability: HTTP $reach"
 [[ "$reach" =~ ^[1-5][0-9][0-9]$ ]] || { add_error "kovo_cannot_reach_target"; exit 1; }
 
 step=seed-model-profile
-seed_out="$(docker exec -i -w /app \
-  -e SMOKE_DATA_DIR="$DATA_DIR" -e SMOKE_MODEL_NAME -e SMOKE_MODEL_ENDPOINT -e SMOKE_MODEL_ID -e SMOKE_MODEL_PROTOCOL \
-  "$CONTAINER" node --input-type=module -e "$(cat "$OSS_DIR/seed.mjs")" < "$KEY_PATH" 2>/dev/null | tail -n 1 || true)"
-shred -u "$KEY_PATH" 2>/dev/null || rm -f "$KEY_PATH"
-if jq -e '.ok == true' >/dev/null 2>&1 <<<"$seed_out"; then
-  seed_ok=true
-  oss_say "model profile seeded: $(jq -r '.model + " (" + .protocol + ")"' <<<"$seed_out")"
+if [[ "$PROFILE_SEED_MODE" == multi-profile ]]; then
+  # Host failover chain: the 0600 bundle is piped via stdin into saveModelProfile (priority DESC), then shredded.
+  [[ -s "$BUNDLE_PATH" ]] || { oss_say "model-profile bundle missing"; add_error "model_profile_bundle_missing"; exit 1; }
+  seed_out="$(docker exec -i -w /app -e SMOKE_DATA_DIR="$DATA_DIR" -e KOVO_SEED_APP_ROOT=/app \
+    "$CONTAINER" node --input-type=module -e "$(cat "$OSS_DIR/seed-profiles.mjs")" < "$BUNDLE_PATH" 2>/dev/null | tail -n 1 || true)"
+  shred -u "$BUNDLE_PATH" 2>/dev/null || rm -f "$BUNDLE_PATH"
+  if jq -e '.ok == true and (.seeded | length) > 0' >/dev/null 2>&1 <<<"$seed_out"; then
+    seed_ok=true
+    profile_seed="$(jq -c '{mode: "multi-profile", order: "priority DESC",
+      seeded: [.seeded[] | {name, priority}], failed: [(.failed // [])[] | {name, priority}]}' <<<"$seed_out")"
+    n_seeded="$(jq -r '.seeded | length' <<<"$seed_out")"
+    oss_say "seeded $n_seeded model profile$([[ "$n_seeded" == 1 ]] || echo s) (priority DESC): $(jq -r '[.seeded[] | "\(.name) (\(.priority))"] | join(", ")' <<<"$seed_out")"
+    if [[ "$(jq -r '(.failed // []) | length' <<<"$seed_out")" != 0 ]]; then
+      add_error "model_profile_partial_seed"
+      oss_say "model profiles NOT seeded: $(jq -r '[.failed[] | "\(.name) (\(.priority))"] | join(", ")' <<<"$seed_out")"
+    fi
+  else
+    oss_say "model profile seeding FAILED: $(jq -r '.error // ([.failed[]? | .name] | join(", ") | "no profile seeded: " + .)' <<<"$seed_out" 2>/dev/null || echo 'unparseable output')"
+    add_error "model_profile_seed_failed"
+    exit 1
+  fi
 else
-  oss_say "model profile seeding FAILED: $(jq -r '.error // "unknown error"' <<<"$seed_out" 2>/dev/null || echo 'unparseable output')"
-  add_error "model_profile_seed_failed"
-  exit 1
+  seed_out="$(docker exec -i -w /app \
+    -e SMOKE_DATA_DIR="$DATA_DIR" -e SMOKE_MODEL_NAME -e SMOKE_MODEL_ENDPOINT -e SMOKE_MODEL_ID -e SMOKE_MODEL_PROTOCOL \
+    "$CONTAINER" node --input-type=module -e "$(cat "$OSS_DIR/seed.mjs")" < "$KEY_PATH" 2>/dev/null | tail -n 1 || true)"
+  shred -u "$KEY_PATH" 2>/dev/null || rm -f "$KEY_PATH"
+  if jq -e '.ok == true' >/dev/null 2>&1 <<<"$seed_out"; then
+    seed_ok=true
+    profile_seed="$(jq -cn --arg name "$SMOKE_MODEL_NAME" '{mode: "single-openrouter", order: "priority DESC",
+      seeded: [{name: $name, priority: 100}], failed: []}')"
+    oss_say "model profile seeded: $(jq -r '.model + " (" + .protocol + ")"' <<<"$seed_out")"
+  else
+    oss_say "model profile seeding FAILED: $(jq -r '.error // "unknown error"' <<<"$seed_out" 2>/dev/null || echo 'unparseable output')"
+    add_error "model_profile_seed_failed"
+    exit 1
+  fi
 fi
 
 step=bounded-scan
@@ -1216,6 +1540,7 @@ run_vm_dogfood() {
   OSS_STEP="stage-vm-scripts"
   vm_ssh 'umask 077; mkdir -p /tmp/oss-dogfood && cat > /tmp/oss-dogfood/driver.sh' < <(vm_driver_sh)
   vm_ssh 'cat > /tmp/oss-dogfood/seed.mjs' < <(seed_profile_js)
+  vm_ssh 'cat > /tmp/oss-dogfood/seed-profiles.mjs' < <(oss_seed_profiles_js)
   vm_ssh 'cat > /tmp/oss-dogfood/summary.mjs' < <(summary_js)
   vm_ssh 'cat > /tmp/oss-dogfood/findings.mjs' < <(findings_js)
   if [[ -n "$OSS_LOCAL_TARBALL" ]]; then
@@ -1225,16 +1550,21 @@ run_vm_dogfood() {
     log "loading $OSS_LOCAL_TARBALL into the VM's Docker (streamed over SSH stdin)"
     vm_ssh 'sudo docker load -q >/dev/null' < "$OSS_LOCAL_TARBALL"
   fi
-  OSS_STEP="transfer-key"
-  transfer_key
+  if [[ "$OSS_PROFILE_SEED_MODE" == multi-profile ]]; then
+    OSS_STEP="transfer-profiles-bundle"
+    transfer_profiles_bundle
+  else
+    OSS_STEP="transfer-key"
+    transfer_key
+  fi
 
   OSS_STEP="vm-driver"
   local remote_cmd output rc=0 summary feature_flags
   feature_flags="$(oss_feature_flags)"
-  remote_cmd="$(printf 'sudo env SMOKE_MODEL_NAME=%q SMOKE_MODEL_ENDPOINT=%q SMOKE_MODEL_ID=%q SMOKE_MODEL_PROTOCOL=%q bash /tmp/oss-dogfood/driver.sh %q %q %q %q %q %q %q %q %q' \
+  remote_cmd="$(printf 'sudo env SMOKE_MODEL_NAME=%q SMOKE_MODEL_ENDPOINT=%q SMOKE_MODEL_ID=%q SMOKE_MODEL_PROTOCOL=%q bash /tmp/oss-dogfood/driver.sh %q %q %q %q %q %q %q %q %q %q' \
     "OpenRouter $OSS_MODEL_ID" "$MODEL_ENDPOINT" "$OSS_MODEL_ID" "$MODEL_PROTOCOL" \
     "$OSS_REF" "$OSS_KOVO_IMAGE" "$OSS_WORKER_IMAGE" "$OSS_BUDGET_USD" "$OSS_DURATION_MIN" "$OSS_BUDGET_REQUESTS" "$OSS_COMPOSE_BASE_URL" \
-    "$OSS_PERSONAS" "${feature_flags:-none}")"
+    "$OSS_PERSONAS" "${feature_flags:-none}" "$OSS_PROFILE_SEED_MODE")"
   local overall_timeout=$(( OSS_DURATION_MIN * 60 + 3600 ))
   output="$(timeout --kill-after=30 "$overall_timeout" ssh "${SSH_OPTS[@]}" "$VM_USER@127.0.0.1" "$remote_cmd")" || rc=$?
   summary="$(printf '%s\n' "$output" | sed -n 's/^KOVO_OSS_SCORECARD=//p' | tail -n 1)"
@@ -1247,7 +1577,7 @@ run_vm_dogfood() {
   jq '{target, ref, commit_sha, status, spend_usd, phase0_completed, endpoints_count, static_routes_count,
     wb_hypotheses_count, wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts, matrix_sweep, matrix_sweep_details,
     top_rejected_attempts: ((.top_rejected_attempts // [])[:5]), feature_flags, confirmed: (.confirmed_findings | length),
-    durable_transcript_turns, personas_seeded, persona_matrix, errors}' \
+    durable_transcript_turns, personas_seeded, persona_matrix, model_profile_seed, errors}' \
     <<<"$OSS_SCORECARD_JSON"
   if [[ "$rc" -ne 0 ]]; then
     printf 'DOGFOOD: FAIL (driver exit %s)\n' "$rc"
@@ -1311,8 +1641,12 @@ main() {
   printf 'Prerequisite check:\n' >&2
   check_prereqs >&2 || { log "Missing prerequisites; run with --check-prereqs for install hints."; exit 3; }
   command -v jq >/dev/null 2>&1 || { log "jq is required on the host for the scorecard."; exit 3; }
-  discover_key_file
-  log "openrouter key: using $KEY_FILE (value redacted)"
+  if [[ "$OSS_PROFILE_SEED_MODE" == multi-profile ]]; then
+    oss_prepare_profile_seed
+  else
+    discover_key_file
+    log "openrouter key: using $KEY_FILE (value redacted)"
+  fi
 
   install_traps
   prepare_out_dir
