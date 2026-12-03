@@ -39,6 +39,12 @@ export function unwrapOr<T, E, D = T>(result: Result<T, E>, fallback: D): T | D 
   return isOk(result) ? result.value : fallback
 }
 
+/** Unwrap at a seam whose public signature throws: an `Err` is converted by `toError` and thrown. */
+export function unwrapOrThrow<T, E>(result: Result<T, E>, toError: (error: E) => Error): T {
+  if (isErr(result)) throw toError(result.error)
+  return result.value
+}
+
 /** Run a throwing function, capturing any thrown value through `onError`. */
 export function tryResult<T, E>(fn: () => T, onError: (cause: unknown) => E): Result<T, E> {
   try {
