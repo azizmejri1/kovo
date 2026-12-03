@@ -503,7 +503,7 @@ export function verifyStampedBooleanPairRound(
   const bad = (reason: string) => ({ ok: false as const, reason })
   if (!runId) return bad('hostBooleanPair requires a host runId.')
   const sA = armA.hostBooleanPair, sB = armB.hostBooleanPair
-  if (!sA || !sB) return bad('missing hostBooleanPair stamp on true/false arms.')
+  if (!sA || !sB) return bad('missing host-minted hostBooleanPair stamp.')
   const ver = (e: ReceiptTranscriptEntry, armRole: BooleanPairArm) =>
     oracle.verifyBooleanPair(e.hostBooleanPair!, {
       runId, origin: e.origin ? normalizeOrigin(e.origin) : targetOrigin, method: e.step.method,
