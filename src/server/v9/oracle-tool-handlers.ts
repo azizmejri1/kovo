@@ -20,6 +20,7 @@ import type { CrownJewelAsset } from './asset-triage.ts'
 import type { V9LiveMetrics, V9LiveSeamHost } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import { validateSynthesizedVerifyScript } from './proof-synthesizer.ts'
+import { classifyV9VerifyRejection, type V9VerifyRejectCodes } from './verify-reject-telemetry.ts'
 import { v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant } from './verify-persona-scope.ts'
 
 export const MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN = 16
@@ -99,7 +100,17 @@ export interface SubmitVerifyScriptOutcome {
   readonly composite?: boolean
   readonly findingId?: string
   readonly errorCode?: string
+  /** Enum-safe rejection stage (same leak-free contract as `v9.option7.verify_result`); absent when confirmed. */
+  readonly failedStage?: string
+  /** Enum-safe rejecting component; absent when confirmed. */
+  readonly rejectedBy?: string
 }
+
+/** Host-preflight rejections that never reach the kernel (fixed codes, never derived from script or reason text). */
+const SUBMIT_PREFLIGHT_REJECT_CODES = {
+  INVALID_VERIFY_SCRIPT: { failedStage: 'script_validation_failed', rejectedBy: 'host_preflight' },
+  VERIFY_SCRIPT_CAP_REACHED: { failedStage: 'script_submission_cap_reached', rejectedBy: 'host_budget' },
+} as const satisfies Record<string, V9VerifyRejectCodes>
 
 export interface Option7OracleHandlers {
   readonly mintCanary?: (args: MintCanaryArgs) => Promise<MintCanaryOutcome>
@@ -276,13 +287,26 @@ export function createV9LiveOracleHandlers(deps: {
     },
 
     async submitVerifyScript(args) {
+      // Every rejection carries enum-only `failedStage` / `rejectedBy` codes; reason text stays redacted and is never a code source.
+      const emit = (confirmed: boolean, reason: string, composite: boolean, codes: V9VerifyRejectCodes | null, errorCode: string | null = null): void => {
+        try {
+          host.storage.event(run.id, 'v9.option7.submit_verify_script', `submit_verify_script ${confirmed ? 'confirmed' : 'rejected'}: ${reason}`, {
+            assignmentId: assignment.id, leadId: args.leadId ?? null, vulnClass: args.vulnClass ?? null, confirmed, composite, reason, ...(codes ?? {}), ...(errorCode ? { errorCode } : {}),
+          })
+        } catch { /* ignore if closed */ }
+      }
+      const reject = (errorCode: string | null, rawReason: string, codes: V9VerifyRejectCodes): SubmitVerifyScriptOutcome => {
+        const reason = redact(rawReason, secrets).slice(0, 240)
+        emit(false, reason, false, codes, errorCode)
+        return { confirmed: false, reason, ...(errorCode ? { errorCode } : {}), ...codes }
+      }
       const check = validateSynthesizedVerifyScript(args.script)
-      if (!check.ok) return { confirmed: false, errorCode: 'INVALID_VERIFY_SCRIPT', reason: check.reason ?? 'invalid script' }
+      if (!check.ok) return reject('INVALID_VERIFY_SCRIPT', check.reason ?? 'invalid script', SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT)
       if (scriptSubmissions >= MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN) {
-        return { confirmed: false, errorCode: 'VERIFY_SCRIPT_CAP_REACHED', reason: `Per-run submit_verify_script cap (${MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN}) reached.` }
+        return reject('VERIFY_SCRIPT_CAP_REACHED', `Per-run submit_verify_script cap (${MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN}) reached.`, SUBMIT_PREFLIGHT_REJECT_CODES.VERIFY_SCRIPT_CAP_REACHED)
       }
       if (!verifyBackend) {
-        return { confirmed: false, errorCode: 'VERIFY_BACKEND_UNAVAILABLE', reason: 'Confirmation kernel worker backend is unavailable for script execution.' }
+        return reject('VERIFY_BACKEND_UNAVAILABLE', 'Confirmation kernel worker backend is unavailable for script execution.', classifyV9VerifyRejection({ gap: 'v9_no_verify_backend' }))
       }
       scriptSubmissions += 1
       const title = (args.title ?? 'v10 synthesized verification script').trim().slice(0, 160)
@@ -307,17 +331,16 @@ export function createV9LiveOracleHandlers(deps: {
         const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
         const confirmed = Boolean(proof.verdict.confirmed && (comp || single))
         const rawReason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason ?? 'kernel rejected script'
+        if (!confirmed) {
+          return reject(null, rawReason, classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy }))
+        }
         const reason = redact(rawReason, secrets).slice(0, 240)
-        if (confirmed) metrics.confirmedPersisted += 1
-        try {
-          host.storage.event(run.id, 'v9.option7.submit_verify_script', `submit_verify_script ${confirmed ? 'confirmed' : 'rejected'}: ${reason}`, {
-            assignmentId: assignment.id, leadId: args.leadId ?? null, vulnClass: args.vulnClass ?? null, confirmed, composite: Boolean(comp), reason,
-          })
-        } catch { /* ignore if closed */ }
+        metrics.confirmedPersisted += 1
+        emit(true, reason, Boolean(comp), null)
         return { confirmed, reason, composite: Boolean(comp) }
       } catch (err) {
         if (err instanceof BudgetExceededError || host.signal.aborted) throw err
-        return { confirmed: false, errorCode: 'VERIFY_SCRIPT_ERROR', reason: redact(err instanceof Error ? err.message : String(err), secrets).slice(0, 240) }
+        return reject('VERIFY_SCRIPT_ERROR', err instanceof Error ? err.message : String(err), classifyV9VerifyRejection({ gap: 'v9_kernel_script_error' }))
       }
     },
   }
@@ -381,11 +404,11 @@ export async function executeOracleToolAction(
     }
     case 'submit_verify_script': {
       if (!handlers?.submitVerifyScript) {
-        return JSON.stringify({ ok: false, tool: 'submit_verify_script', confirmed: false, errorCode: 'VERIFY_BACKEND_UNAVAILABLE', wireSent: false, message: 'Script verification oracle is not configured for this run.' })
+        return JSON.stringify({ ok: false, tool: 'submit_verify_script', confirmed: false, errorCode: 'VERIFY_BACKEND_UNAVAILABLE', ...classifyV9VerifyRejection({ gap: 'v9_no_verify_backend' }), wireSent: false, message: 'Script verification oracle is not configured for this run.' })
       }
       const check = validateSynthesizedVerifyScript(action.script)
       if (!check.ok) {
-        return JSON.stringify({ ok: false, tool: 'submit_verify_script', confirmed: false, errorCode: 'INVALID_VERIFY_SCRIPT', wireSent: false, message: check.reason })
+        return JSON.stringify({ ok: false, tool: 'submit_verify_script', confirmed: false, errorCode: 'INVALID_VERIFY_SCRIPT', ...SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT, wireSent: false, message: check.reason })
       }
       const res = await handlers.submitVerifyScript({
         script: action.script,
