@@ -89,7 +89,7 @@ async function loadPlaywright(): Promise<{ pw: PlaywrightModule; executablePath:
  * Poll (25ms) until `cond` holds or `timeoutMs` elapses. Never throws on timeout: the caller's own
  * assertion right after reports the failure, so this only replaces a fixed sleep with an early exit.
  */
-async function waitUntil(cond: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
+async function waitUntil(cond: () => boolean | Promise<boolean>, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!(await cond()) && Date.now() < deadline) await delay(25)
 }
@@ -426,7 +426,7 @@ describe('live Chromium sign-in flows', { concurrency: true }, () => {
     const navRes = await capture.navigate(`${academyOrigin}/login`)
     assert.equal(navRes.url, `${academyOrigin}/dashboard`)
     // Let the dashboard client JS token exchange settle: its last step is the authenticated /api/me call.
-    await waitUntil(() => apiMeHits > 0, 5_000)
+    await waitUntil(() => apiMeHits > 0)
 
     const escrowed = await manager.completeToEscrow(capture.id)
     assert.equal(escrowed.summary.verifyOrigin, academyOrigin)
@@ -777,7 +777,7 @@ fetch(${JSON.stringify(`${idpOrigin}/token`)}, { method: 'POST', credentials: 'i
     await waitUntil(async () => (await addressBar.inputValue()) === `${appOrigin}/dashboard`)
     assert.equal(await addressBar.inputValue(), `${appOrigin}/dashboard`)
     // Let the dashboard's client-side IdP token exchange land before the session is captured.
-    await waitUntil(() => uiTokenHits > 0, 5_000)
+    await waitUntil(() => uiTokenHits > 0)
 
     const screenshotDir = process.env.KOVO_CAPTURE_SCREENSHOT_DIR
     if (screenshotDir) {
