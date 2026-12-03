@@ -41,7 +41,7 @@ import {
 } from './live-seam-helpers.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { captureV9ExchangeCustody, createV9CorroboratedVerifier, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
-import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
+import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
 import { stripNamedSecrets } from './corroborated-verify-helpers.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
@@ -533,7 +533,7 @@ export function vulnClassForInvariant(invariant: SecurityInvariant, draft: Compi
   return draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
 }
 
-function persistConfirmedKernelFinding(input: {
+export function persistConfirmedKernelFinding(input: {
   storage: Store; run: Run; assignment: Assignment; draft: CompiledReplayDraft; vulnClass: string
   reason: string; script: string; receiptRow: ReplayProofReceiptRow; exchangeIds: string[]; secrets: readonly NamedSecret[]; coverage: V9CoverageLedger
   /** D4: host-recorded request headers of the terminal probe hop (restores the exact anon sentinel on the persisted probe step). */
@@ -541,14 +541,15 @@ function persistConfirmedKernelFinding(input: {
   /** Kernel replay transcript: cited `gx-*` exchanges are persisted to `broker_exchanges` and the receipt display IDs remapped. */
   transcript?: readonly ReplayTranscriptExchange[]
 }): string {
-  const { storage, run, assignment, draft, vulnClass, script, secrets } = input
-  const origin = draft.terminal.origin
+  const { storage, run, assignment, draft, script, secrets } = input
+  const origin = draft.terminal.origin, shape = kernelReceiptShape(input.receiptRow, draft.hops.map(h => h.personaId)) // all-anonymous proof → auth_bypass (CWE-287), never BOLA
+  const vulnClass = kernelFindingVulnClass({ vulnClass: input.vulnClass, hopActors: shape.hopActors, method: draft.terminal.method, path: draft.terminal.path, exchanges: input.transcript ?? [] })
   const asset = run.candidates.find(c => c.origin.toLowerCase() === origin.toLowerCase()) ?? run.candidates.find(c => run.approved.includes(c.id)) ?? run.candidates[0]!
   const findingId = randomUUID()
   const attribution = agentProofAttribution(vulnClass)
   const linked = linkReceiptExchangeIds(input.receiptRow, input.transcript ?? [], ex => storage.recordExchange({ runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision, ...brokerExchangeRowInput(ex), secrets }).id)
   const receiptRow = linked.row, exchangeIds = [...new Set([...receiptRow.receipt.exchangeIds.filter(id => linked.persistedIds.includes(id)), ...input.exchangeIds])] // replay pair (control first), then exploration
-  const story = composeKernelFindingNarrative({ vulnClass, attribution, method: draft.terminal.method, path: draft.terminal.path, ...kernelReceiptShape(receiptRow, draft.hops.map(h => h.personaId)), exchanges: input.transcript ?? [] })
+  const story = composeKernelFindingNarrative({ vulnClass, attribution, method: draft.terminal.method, path: draft.terminal.path, ...shape, exchanges: input.transcript ?? [] })
   const artifact = storage.addArtifact(run, assignment, 'replay', `v9 kernel-verified · ${draft.terminal.method} ${draft.terminal.path}`,
     JSON.stringify({ vulnClass, terminal: draft.terminal, causalEdges: draft.causalEdges, receipt: receiptRow, exchangeIds, kernelReason: input.reason }, null, 2), `v9-verify:${findingId}`, secrets)
   const proofRecord: AgentScriptProofRecord = { replaySpecId: '', findingId, verdict: 'confirmed', runtime: 'ts',

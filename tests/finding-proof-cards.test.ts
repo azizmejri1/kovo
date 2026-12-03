@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   buildFindingFixPrompt, classifyProofFamily, decideControlVariant, displayTitle, extractRateLimitProof, extractUploadPolicyProof, fmtTtl,
-  humanActor, humanizeCategory, KOVO_MCP_CONFIG_SNIPPET, parseLooseJson, presentFinding, redactPromptText,
+  humanActor, humanizeCategory, isUnauthenticatedAccessProof, KOVO_MCP_CONFIG_SNIPPET, parseLooseJson, presentFinding, redactPromptText,
 } from '../src/components/run/views/finding-proof-model.ts'
 
 const UP = 'https://upload-logs.dyad.sh'
@@ -220,6 +220,59 @@ describe('[5B] Copy fix prompt (redacted Markdown for coding agents)', () => {
     assert.ok(!md.includes('CompositeProofReceipt'), 'machine verdict copy stays out of the prompt')
     assert.match(md, /refused \(403\/404\)/)
     assert.match(md, /request sequence above/)
+  })
+
+  it('legacy Cycle-16 row: all-anonymous 1-hop proof persisted as BOLA renders as missing authentication (screen + fix prompt)', () => {
+    const path = '/v1/tools/web-search'
+    const legacy = {
+      id: '5510fe31-0000-4000-8000-000000000000', origin: BO, title: `broken object-level authorization on POST ${path}`, category: 'broken-access-control', cwe: 'CWE-639', severity: 'medium',
+      reason: COMPOSITE_REASON, impact: 'An authenticated actor read or changed a resource owned by another tenant or user.', remediation: 'Enforce an object-level authorization check on every request that names a resource id.',
+    }
+    const hop = { hopId: 'step_1', target: { origin: BO, method: 'POST', pathAndQuery: path } }
+    const receipt = { receipt: { target: { origin: BO, method: 'POST', pathAndQuery: path } }, hopActors: { step_1: null }, compositeReceipt: { chainId: 'c16', hops: [hop], causalEdges: [] } }
+    assert.equal(isUnauthenticatedAccessProof(receipt), true)
+    assert.equal(isUnauthenticatedAccessProof({ ...receipt, hopActors: { step_1: 'anon' } }), true)
+    assert.equal(isUnauthenticatedAccessProof({ ...receipt, hopActors: { step_1: 'user_b' } }), false)
+    assert.equal(isUnauthenticatedAccessProof({ ...receipt, hopActors: { step_1: 'user_a', step_2: null }, compositeReceipt: { chainId: 'c', hops: [hop, { hopId: 'step_2' }], causalEdges: [] } }), false)
+    assert.equal(isUnauthenticatedAccessProof({ ...receipt, compositeReceipt: { ...receipt.compositeReceipt, causalEdges: [{ fromHopId: 'a', toHopId: 'step_1' }] } }), false)
+    assert.equal(isUnauthenticatedAccessProof(null, [{ actor: null }]), true, 'step actors are the fallback when no receipt hops exist')
+    assert.equal(isUnauthenticatedAccessProof(null, []), false)
+
+    const family = classifyProofFamily(legacy, receipt, true)
+    assert.equal(family, 'access_chain')
+    const view = presentFinding(legacy, family, { steps: 1, claimedImpact: 'User B received User A’s private search results.', proofReceipt: receipt })
+    assert.equal(view.title, `Missing authentication on POST ${path}`)
+    assert.match(view.summary, /no valid credentials/)
+    assert.doesNotMatch(view.summary, /CompositeProofReceipt|User B/)
+    assert.equal(view.reasonIsMachine, true)
+    assert.match(view.impact ?? '', /without logging in/)
+    assert.match(view.impact ?? '', /missing \/ invalid credential/)
+    assert.doesNotMatch(view.impact ?? '', /authenticated actor read or changed|another user or tenant/)
+    assert.equal(view.remediation, 'Require valid authentication on this endpoint and reject missing or forged credentials with 401.')
+    for (const v of Object.values(view)) if (typeof v === 'string') assert.ok(!/\bundefined\b|\bnull\b/.test(v), v)
+    // Without the receipt (legacy call shape) the copy is unchanged — the rewrite never guesses.
+    assert.equal(presentFinding(legacy, family, { steps: 1 }).title, 'Broken object-level authorization on POST /v1/tools/web-search')
+
+    // Fix prompt: even when handed the receipt-less precomputed view, the receipt / step actors drive the rewrite.
+    const md = buildFindingFixPrompt(legacy, {
+      proofReceipt: receipt, presentation: presentFinding(legacy, family, { steps: 1 }), claimedImpact: 'User B received User A’s private search results.',
+      steps: [{ actor: null, method: 'POST', origin: BO, path, status: 200, claim: 'terminal request accepted' }],
+    })
+    assert.ok(md.startsWith(`# Fix: Missing authentication on POST ${path}\n`), md)
+    assert.ok(md.includes('| Weakness | CWE-287 |'), md)
+    assert.ok(md.includes('| Category | Auth & identity |'), md)
+    assert.ok(!md.includes('CWE-639'))
+    assert.ok(md.includes(`Step 1 · Unauthenticated: \`POST ${path}\` → 200 OK`), md)
+    assert.ok(md.includes('Require valid authentication on this endpoint and reject missing or forged credentials with 401.'))
+    assert.match(md, /no credentials, or with a missing, expired or forged credential, is rejected with 401/)
+    assert.doesNotMatch(md, /authenticated actor read or changed|object-level authorization check|User B|other user’s or tenant’s data/)
+
+    // Authenticated 2-persona IDOR keeps its BOLA copy; a non-authz composite with no actors is never relabelled.
+    const idorReceipt = { ...receipt, hopActors: { step_1: 'user_a', step_2: 'user_b' }, compositeReceipt: { chainId: 'c', hops: [hop, { hopId: 'step_2' }], causalEdges: [{ fromHopId: 'step_1', toHopId: 'step_2' }] } }
+    assert.equal(presentFinding(legacy, family, { steps: 2, proofReceipt: idorReceipt }).title, 'Broken object-level authorization on POST /v1/tools/web-search')
+    const sqli = { title: 'SQL injection on POST /q', category: 'injection', cwe: 'CWE-89', reason: COMPOSITE_REASON, impact: 'Database read.', remediation: 'Use parameterized queries.' }
+    const sv = presentFinding(sqli, 'access_chain', { steps: 1, proofReceipt: receipt })
+    assert.deepEqual([sv.title, sv.impact, sv.remediation], ['SQL injection on POST /q', 'Database read.', 'Use parameterized queries.'])
   })
 
   it('minimal / malformed findings still produce a complete prompt without null/undefined copy', () => {

@@ -7,6 +7,7 @@
  * `title` / `reason` / `impact` / `recheck` / `verification` describe what was sent, what came back, and why it matters.
  */
 import { isAnonReplayPersona } from '../core/auth/replay-sentinel-header.ts'
+import { isUnauthenticatedActor } from '../core/dedup/root-violation-edge.ts'
 import { lookupVulnTaxonomy } from '../../vuln-taxonomy.ts'
 
 /** Capitalize the first letter only (keeps acronyms such as "SQL" / "XFF" intact). */
@@ -143,7 +144,7 @@ const statusText = (s: number | null | undefined): string | null => (typeof s ==
 
 /** Classify who performed the terminal request: no credentials at all, one account against another's object, or one actor. */
 export function classifyKernelActors(hopActors: readonly (string | null | undefined)[], terminalExchangePersona?: string | null): { mode: KernelActorMode; attacker: string | null; victim: string | null } {
-  const named = (p: string | null | undefined): p is string => typeof p === 'string' && !isAnonReplayPersona(p)
+  const named = (p: string | null | undefined): p is string => typeof p === 'string' && !isAnonReplayPersona(p) && !isUnauthenticatedActor(p)
   const terminal = hopActors.length > 0 ? hopActors[hopActors.length - 1] : undefined
   const attacker = named(terminal) ? terminal : named(terminalExchangePersona) ? terminalExchangePersona : null
   const others = [...new Set(hopActors.filter(named))].filter(p => p !== attacker)
@@ -152,12 +153,32 @@ export function classifyKernelActors(hopActors: readonly (string | null | undefi
   return { mode: 'single_actor', attacker, victim: null }
 }
 
+/** The replayed terminal (probe) exchange on the finding's route, if the host recorded one. */
+function terminalExchangeOf(exchanges: readonly ReplayTranscriptExchange[], method: string, path: string): ReplayTranscriptExchange | null {
+  const onRoute = exchanges.filter(ex => ex.method.toUpperCase() === method.toUpperCase() && samePath(ex.pathAndQuery, path))
+  return [...onRoute].reverse().find(ex => ex.sessionRole === 'probe') ?? [...onRoute].reverse().find(ex => ex.sessionRole !== 'control') ?? null
+}
+
+/** Generic object-level authz fallbacks that presuppose an authenticated actor (taxonomy `bola`, `CWE-639`). */
+const OBJECT_AUTHZ_FALLBACK_CLASSES: ReadonlySet<string> = new Set(['broken_access_control', 'bola', 'idor'])
+
+/**
+ * Reporting class for a kernel-confirmed finding. A generic object-level authz class is only accurate when an
+ * authenticated actor (or another account's object) took part: a proof whose every hop ran with no credentials (or a
+ * missing / synthetic-sentinel credential) and touched no named account's object is missing / broken authentication
+ * (`auth_bypass`, `CWE-287`), not BOLA (`CWE-639`). Display/attribution only — never a verification input.
+ */
+export function kernelFindingVulnClass(input: Pick<KernelFindingNarrativeInput, 'vulnClass' | 'hopActors' | 'method' | 'path' | 'exchanges'>): string {
+  if (!OBJECT_AUTHZ_FALLBACK_CLASSES.has(input.vulnClass.trim().toLowerCase())) return input.vulnClass
+  const { mode, victim } = classifyKernelActors(input.hopActors, terminalExchangeOf(input.exchanges ?? [], input.method, input.path)?.personaHandle)
+  return mode === 'unauthenticated' && victim === null ? 'auth_bypass' : input.vulnClass
+}
+
 /** Human-readable title / reason / impact / remediation / recheck / verification for a kernel-confirmed finding. */
 export function composeKernelFindingNarrative(input: KernelFindingNarrativeInput): KernelFindingNarrative {
   const route = routeOf(input.method, input.path)
   const exchanges = input.exchanges ?? []
-  const onRoute = exchanges.filter(ex => ex.method.toUpperCase() === input.method.toUpperCase() && samePath(ex.pathAndQuery, input.path))
-  const terminalEx = [...onRoute].reverse().find(ex => ex.sessionRole === 'probe') ?? [...onRoute].reverse().find(ex => ex.sessionRole !== 'control') ?? null
+  const terminalEx = terminalExchangeOf(exchanges, input.method, input.path)
   const controlEx = [...exchanges].reverse().find(ex => ex.sessionRole === 'control') ?? null
   const { mode: rawMode, attacker, victim } = classifyKernelActors(input.hopActors, terminalEx?.personaHandle)
   const authz = isAuthzVulnClass(input.vulnClass)

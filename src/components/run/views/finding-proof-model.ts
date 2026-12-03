@@ -149,6 +149,7 @@ export const NON_DIFFERENTIAL_ORACLES: ReadonlySet<string> = new Set(['signed_ur
 export interface FindingLike {
   title?: string | null
   category?: string | null
+  cwe?: string | null
   reason?: string | null
   impact?: string | null
   remediation?: string | null
@@ -293,6 +294,56 @@ export function extractRateLimitProof(f: FindingLike, proofReceipt: unknown): Ra
   }
 }
 
+// ---------------------------------------------------------------- unauthenticated access proofs (pure)
+
+/** `anon` / `unauthenticated` / missing actor → the hop carried no (valid) credentials. */
+const isAnonActor = (actor: unknown): boolean => actor == null || (typeof actor === 'string' && (!actor.trim() || humanActor(actor) === 'Unauthenticated'))
+
+/**
+ * True when a composite access proof involved no authenticated actor at all: every hop's host-recorded
+ * actor is null / anonymous and no causal edge ties it to another account's setup. Such a finding is
+ * missing / broken authentication (CWE-287), not broken object-level authorization (CWE-639). Falls
+ * back to the access-step actors when the receipt carries no hops.
+ */
+export function isUnauthenticatedAccessProof(proofReceipt: unknown, steps?: readonly FixPromptStep[] | null): boolean {
+  const env = rec(proofReceipt)
+  const comp = rec(env?.compositeReceipt) ?? (Array.isArray(env?.hops) ? env : null)
+  const hops = Array.isArray(comp?.hops) ? (comp!.hops as unknown[]).map(rec).filter((h): h is Rec => Boolean(h && str(h.hopId))) : []
+  if (hops.length) {
+    const actors = rec(env?.hopActors) ?? {}
+    const edges = Array.isArray(comp?.causalEdges) ? comp!.causalEdges as unknown[] : []
+    return edges.length === 0 && hops.every(h => isAnonActor(actors[str(h.hopId)!]))
+  }
+  return Boolean(steps?.length) && steps!.every(st => isAnonActor(st.actor))
+}
+
+const BOLA_TITLE_RE = /^(?:broken object[- ]level authori[sz]ation|broken access control|insecure direct object reference|idor|bola)\b(?:\s+on\s+(.+))?$/i
+const BOLA_CATEGORY_RE = /^(?:broken[-_]access[-_]control|bola|idor|broken_object_level_authorization|auth[-_]identity|auth_bypass)$/i
+const BOLA_CWE_RE = /^CWE-(?:639|284|285|862|863|566|287|306)$/i
+/** Legacy BOLA / access-chain boilerplate that presupposes an authenticated actor. */
+const BOLA_IMPACT_RE = /^(?:An authenticated actor read or changed a resource owned by another tenant or user|A caller without the right ownership or role can reach data or actions that belong to another user or tenant)\.?$/i
+const BOLA_REMEDIATION_RE = /^(?:Enforce an object-level authorization check on every request that names a resource id|Enforce object-level authorization on the server for every request\b.*)\.?$/i
+const UNAUTH_REMEDIATION = 'Require valid authentication on this endpoint and reject missing or forged credentials with 401.'
+const UNAUTH_CWE = 'CWE-287'
+
+/** Authz-shaped finding (title / category / CWE) whose proof shows no authenticated actor: present it as missing authentication. */
+function isLegacyUnauthenticatedAuthz(f: FindingLike, unauthenticated: boolean | undefined): boolean {
+  if (!unauthenticated) return false
+  const title = (f.title ?? '').trim()
+  return BOLA_TITLE_RE.test(title) || /^Missing authentication\b/i.test(title) || BOLA_CATEGORY_RE.test((f.category ?? '').trim()) || BOLA_CWE_RE.test((f.cwe ?? '').trim())
+}
+
+/** `broken object-level authorization on POST /x` → `Missing authentication on POST /x`; other titles keep their wording. */
+function unauthenticatedTitle(title: string, endpoint: string | null): string {
+  const m = BOLA_TITLE_RE.exec(title)
+  if (!m) return displayTitle(title) || `Missing authentication${endpoint ? ` on ${endpoint}` : ''}`
+  const target = m[1]?.trim() || endpoint
+  return `Missing authentication${target ? ` on ${target}` : ''}`
+}
+
+const unauthenticatedImpact = (endpoint: string | null) =>
+  `Anyone who can reach ${endpoint ? endpoint : 'this endpoint'} can use it without logging in: Kovo sent the request with no session or with a missing / invalid credential, and the server still returned a successful response instead of rejecting it with 401. An attacker can read or change whatever data the endpoint exposes, or abuse its functionality anonymously.`
+
 // ---------------------------------------------------------------- legacy presentation formatter (pure)
 
 const GENERIC_CORROBORATED_REMEDIATION_RE = /^Enforce server-side version\/config hardening, strict size bounds, or trusted-proxy client-IP resolution\.?$/i
@@ -342,8 +393,16 @@ export function endpointLabel(method: string | null, h: string | null, path: str
 export function presentFinding(
   f: FindingLike,
   family: ProofFamily,
-  ctx: { upload?: UploadPolicyProof | null; rateLimit?: RateLimitProof | null; steps?: number; claimedImpact?: string | null } = {},
+  ctx: {
+    upload?: UploadPolicyProof | null; rateLimit?: RateLimitProof | null; steps?: number; claimedImpact?: string | null
+    /** Structured proof receipt: an all-anonymous composite access proof is presented as missing authentication. */
+    proofReceipt?: unknown
+    /** Override the receipt-derived anonymous-actor check (e.g. from the access-step actors). */
+    unauthenticated?: boolean
+  } = {},
 ): FindingPresentation {
+  const unauth = isLegacyUnauthenticatedAuthz(f, ctx.unauthenticated ?? (ctx.proofReceipt !== undefined ? isUnauthenticatedAccessProof(ctx.proofReceipt) : false))
+  if (family === 'access_chain' && unauth) return presentUnauthenticated(f, ctx.proofReceipt, ctx.steps ?? 0)
   const title = displayTitle(f.title)
   const reason = (f.reason ?? '').trim()
   const impactRaw = (f.impact ?? '').trim()
@@ -384,6 +443,29 @@ export function presentFinding(
     impact: impactIsTitle || (!impactRaw && familyCopy) ? (familyCopy?.impact ?? null) : (impactRaw || null),
     remediation: genericRemediation && familyCopy ? familyCopy.remediation : (f.remediation ?? '').trim() || null,
     recheck: genericRecheck ? FAMILY_RECHECK : (f.recheck ?? '').trim() || null,
+  }
+}
+
+/** Missing-authentication copy for an all-anonymous access proof (rewrites legacy BOLA title / impact / remediation). */
+function presentUnauthenticated(f: FindingLike, proofReceipt: unknown, steps: number): FindingPresentation {
+  const t = receiptTarget(proofReceipt)
+  const endpoint = [t.method, t.path?.split('?')[0]].filter(Boolean).join(' ') || null
+  const title = unauthenticatedTitle((f.title ?? '').trim(), endpoint)
+  const impactRaw = (f.impact ?? '').trim()
+  const staleImpact = !impactRaw || BOLA_IMPACT_RE.test(impactRaw) || impactRaw.toLowerCase() === (f.title ?? '').trim().toLowerCase() || /\bauthenticated actor|another (?:tenant|user)|other users'/i.test(impactRaw)
+  const remRaw = (f.remediation ?? '').trim()
+  const staleRemediation = !remRaw || BOLA_REMEDIATION_RE.test(remRaw) || GENERIC_CORROBORATED_REMEDIATION_RE.test(remRaw) || /object-level authori[sz]ation/i.test(remRaw)
+  const reason = (f.reason ?? '').trim()
+  const machine = COMPOSITE_REASON_RE.test(reason) || !reason
+  return {
+    title,
+    summary: machine
+      ? `Confirmed by replaying ${steps > 1 ? `a ${steps}-step request sequence` : 'the request'} from a clean session with no valid credentials — the server returned a successful response instead of rejecting it with 401.`
+      : firstSentence(reason),
+    reasonIsMachine: machine,
+    impact: staleImpact ? unauthenticatedImpact(endpoint) : impactRaw,
+    remediation: staleRemediation ? UNAUTH_REMEDIATION : remRaw,
+    recheck: GENERIC_RECHECK_RE.test(f.recheck ?? '') || !(f.recheck ?? '').trim() ? FAMILY_RECHECK : (f.recheck ?? '').trim(),
   }
 }
 
@@ -594,7 +676,7 @@ function promptEndpoint(f: FixPromptFinding, o: { upload?: UploadPolicyProof | n
 }
 
 /** Family-specific, plain-English proof facts ("what Kovo observed"). */
-function proofFacts(family: ProofFamily, o: { upload?: UploadPolicyProof | null; rateLimit?: RateLimitProof | null; steps?: readonly FixPromptStep[] | null }): string[] {
+function proofFacts(family: ProofFamily, o: { upload?: UploadPolicyProof | null; rateLimit?: RateLimitProof | null; steps?: readonly FixPromptStep[] | null; unauthenticated?: boolean }): string[] {
   const out: string[] = []
   if (family === 'upload_policy' && o.upload) {
     const u = o.upload
@@ -616,7 +698,8 @@ function proofFacts(family: ProofFamily, o: { upload?: UploadPolicyProof | null;
       const req = [s.method?.toUpperCase(), s.path?.split('?')[0]].filter(Boolean).join(' ')
       const status = s.status != null ? ` → ${statusText(s.status)}` : ''
       const claim = s.claim?.trim() ? ` — ${withPeriod(s.claim)}` : ''
-      out.push(`Step ${i + 1}${s.actor ? ` · ${humanActor(s.actor) ?? s.actor}` : ''}: ${req ? code(req) : 'request'}${status}${claim}`)
+      const actor = s.actor ? humanActor(s.actor) ?? s.actor : o.unauthenticated ? 'Unauthenticated' : null
+      out.push(`Step ${i + 1}${actor ? ` · ${actor}` : ''}: ${req ? code(req) : 'request'}${status}${claim}`)
     })
   }
   return out
@@ -639,6 +722,10 @@ const FAMILY_ACCEPTANCE: Record<ProofFamily, string[]> = {
     'The variant request above no longer produces the vulnerable behavior, while the control request still behaves normally.',
   ],
 }
+const UNAUTH_ACCEPTANCE = [
+  'Replaying the request above with no credentials, or with a missing, expired or forged credential, is rejected with 401 and returns no data.',
+  'Callers with a valid session or token can still use the endpoint as before.',
+]
 
 /**
  * Self-contained, secret-redacted Markdown prompt for a coding agent (Claude Code, Cursor,
@@ -651,15 +738,19 @@ export function buildFindingFixPrompt(f: FixPromptFinding, opts: FixPromptOption
   const family = opts.family ?? classifyProofFamily(f, opts.proofReceipt, Boolean(steps))
   const upload = opts.upload ?? (family === 'upload_policy' ? extractUploadPolicyProof(f, opts.proofReceipt) : null)
   const rateLimit = opts.rateLimit ?? (family === 'xff_ratelimit' ? extractRateLimitProof(f, opts.proofReceipt) : null)
-  const view = opts.presentation ?? presentFinding(f, family, { upload, rateLimit, steps: steps?.length, claimedImpact: opts.claimedImpact ?? null })
+  // Legacy rows persisted an all-anonymous access proof as BOLA (CWE-639): describe it as missing authentication.
+  const unauth = family === 'access_chain' && isLegacyUnauthenticatedAuthz(f, isUnauthenticatedAccessProof(opts.proofReceipt, steps))
+  const view = unauth
+    ? presentUnauthenticated(f, opts.proofReceipt, steps?.length ?? 0)
+    : opts.presentation ?? presentFinding(f, family, { upload, rateLimit, steps: steps?.length, claimedImpact: opts.claimedImpact ?? null })
   const { endpoint, origin } = promptEndpoint(f, { upload, rateLimit, steps, proofReceipt: opts.proofReceipt })
   const title = view.title || displayTitle(f.title) || 'Untitled finding'
   const severity = opts.severityLabel?.trim() || SEVERITY_WORD[(f.severity ?? '').toLowerCase()] || (f.severity ?? '').trim() || 'Unrated'
-  const category = humanizeCategory(f.category)
+  const category = humanizeCategory(unauth ? 'auth-identity' : f.category)
 
   const rows: [string, string | null][] = [
     ['Severity', severity],
-    ['Weakness', str(f.cwe)],
+    ['Weakness', unauth ? UNAUTH_CWE : str(f.cwe)],
     ['Category', category !== '—' ? category : null],
     ['Status', str(opts.statusLabel)],
     ['Affected endpoint', endpoint ? code(endpoint) : null],
@@ -683,7 +774,7 @@ export function buildFindingFixPrompt(f: FixPromptFinding, opts: FixPromptOption
   else out.push(`- Not recorded. Locate the server handler for ${endpoint ? code(endpoint) : 'the affected endpoint'}${origin ? ` (served from ${origin})` : ''} in your codebase.`)
 
   out.push('', '## What Kovo confirmed', withPeriod(view.summary || title))
-  const facts = proofFacts(family, { upload, rateLimit, steps })
+  const facts = proofFacts(family, { upload, rateLimit, steps, unauthenticated: unauth })
   if (facts.length) out.push('', ...facts.map(x => `- ${x}`))
 
   if (view.impact) out.push('', '## Why it matters', withPeriod(view.impact))
@@ -696,7 +787,7 @@ export function buildFindingFixPrompt(f: FixPromptFinding, opts: FixPromptOption
   out.push('', '## Required fix', view.remediation ? withPeriod(view.remediation) : 'Remove the root cause described above on the server side; do not rely on client-side checks.')
   out.push('', '## Acceptance criteria')
   const criteria = [
-    ...FAMILY_ACCEPTANCE[family],
+    ...(unauth ? UNAUTH_ACCEPTANCE : FAMILY_ACCEPTANCE[family]),
     `A regression test reproduces the request${steps && steps.length > 1 ? ' sequence' : ''} above and asserts the fixed behavior; it fails before the change and passes after it.`,
     'Existing tests still pass and legitimate callers keep working.',
     `Re-verify with Kovo: click **Verify Fix** on this finding${str(f.id) ? `, or call the \`kovo_verify_fix\` MCP tool with finding id ${code(f.id!)}` : ''}. The fix is done when Kovo reports **Verified fixed**.`,

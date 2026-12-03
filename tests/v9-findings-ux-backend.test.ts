@@ -23,9 +23,11 @@ import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler
 import { corroboratedFindingCopy, corroboratedProofFields, handlerCodeLocation } from '../src/server/v9/corroborated-finding-copy.ts'
 import { captureV9ExchangeCustody, createV9CorroboratedVerifier, resolveSignedUrlHandlerFromRepo, type HostExchangeCustodyMeta } from '../src/server/v9/corroborated-verify.ts'
 import {
-  brokerExchangeRowInput, clampAtBoundary, composeKernelFindingNarrative, kernelReceiptShape, linkReceiptExchangeIds,
+  brokerExchangeRowInput, clampAtBoundary, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds,
   replayTranscriptExchangesOf, sentenceCase, type ReplayTranscriptExchange,
 } from '../src/server/v9/finding-narrative.ts'
+import type { CompiledReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
+import { persistConfirmedKernelFinding } from '../src/server/v9/live-adapters.ts'
 import { createV9CoverageLedger } from '../src/server/v9/live-seam-helpers.ts'
 import type { EngineHttpRequest } from '../src/server/v9/option7-coordinator.ts'
 import { agentProofAttribution } from '../src/server/verify/inline/exec-verify.ts'
@@ -200,6 +202,82 @@ describe('5A composite / BOLA narrative (pure)', () => {
     const n = composeKernelFindingNarrative({ vulnClass: 'sqli', attribution: agentProofAttribution('sqli'), method: 'GET', path: '/q', hopActors: [undefined], hopCount: 1 })
     assert.equal(n.actorMode, 'single_actor')
     assert.equal(n.title, 'SQL injection on GET /q')
+  })
+})
+
+// ---------------------------------------------------------------------------------------------- anon vs. BOLA class
+
+describe('Stream 11: all-anonymous kernel proofs are missing authentication (CWE-287), never BOLA (CWE-639)', () => {
+  const route = { method: 'POST', path: '/v1/tools/web-search' }
+  const cls = (vulnClass: string, hopActors: (string | null | undefined)[], exchanges: ReplayTranscriptExchange[] = []) => kernelFindingVulnClass({ vulnClass, hopActors, exchanges, ...route })
+
+  it('1-hop null / anon / unauthenticated-marker actor on a generic object-level authz class → auth_bypass (CWE-287, auth-identity)', () => {
+    for (const actors of [[null], [undefined], ['anon'], ['unauthenticated'], [null, 'anonymous']]) {
+      for (const vulnClass of ['broken_access_control', 'bola', 'idor']) {
+        const c = cls(vulnClass, actors)
+        assert.equal(c, 'auth_bypass', `${vulnClass} ${JSON.stringify(actors)}`)
+        const a = agentProofAttribution(c)
+        assert.deepEqual([a.cwe, a.category], ['CWE-287', 'auth-identity'])
+      }
+    }
+  })
+
+  it('authenticated actors, owner objects, and non-authz classes keep their class', () => {
+    assert.equal(cls('bola', ['user-a', 'user-b']), 'bola', '2-persona user-a -> user-b stays BOLA')
+    assert.equal(agentProofAttribution(cls('bola', ['user-a', 'user-b'])).cwe, 'CWE-639')
+    assert.equal(cls('bola', ['user-a', null]), 'bola', 'anonymous read of a named owner object stays object-level')
+    assert.equal(cls('broken_access_control', ['user-b']), 'broken_access_control', 'single authenticated actor')
+    assert.equal(cls('cross_tenant_data_access', [null]), 'cross_tenant_data_access')
+    assert.equal(cls('privilege_escalation', [null]), 'privilege_escalation')
+    assert.equal(cls('sqli', [null]), 'sqli')
+    // Host-recorded terminal probe ran as a named persona even though the hop actor was not captured.
+    assert.equal(cls('bola', [null], [ex({ exchangeId: 'gx-p', sessionRole: 'probe', personaHandle: 'user-b' })]), 'bola')
+    assert.equal(cls('bola', [null], [ex({ exchangeId: 'gx-p', sessionRole: 'probe', personaHandle: 'anon' })]), 'auth_bypass')
+  })
+
+  it('persistConfirmedKernelFinding stores 1-hop { step_1: null } as CWE-287 / auth-identity and 2-persona as CWE-639', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'kovo-s11-anon-'))
+    const store = new Store(dataDir)
+    try {
+      const origin = 'http://app.test'
+      const project = store.createProject({ requestId: randomUUID(), name: 's11', seeds: [origin], environment: 'local-lab' })
+      const created = store.createRun(newRun.parse({ requestId: randomUUID(), projectId: project.id, goal: 's11', capabilityTier: 2 }))
+      store.command({ requestId: randomUUID(), runId: created.id, action: 'discover', consent: true })
+      const disc = store.run(created.id)
+      store.command({ requestId: randomUUID(), runId: created.id, action: 'scope', assetIds: disc.candidates.map(c => c.id), expectedScopeRevision: disc.scopeRevision, consent: true, saveProject: false, capabilityTier: 2 })
+      const run = store.run(created.id)
+      const assignment = store.makeWorker(run, 'investigation', run.candidates[0], 's11', 'test')
+      const coverage = createV9CoverageLedger({ storage: store, recordCoverage: undefined } as unknown as Parameters<typeof createV9CoverageLedger>[0], run, assignment.id)
+      const persist = (hops: Array<{ hopId: string; personaId?: string; method: string; path: string }>, hopActors: Record<string, string | null>, vulnClass: string) => {
+        const terminal = hops[hops.length - 1]!
+        const draft = {
+          causalEdges: [], hops: hops.map((h, i) => ({ seq: i + 1, origin, consumedCapabilities: [], mintedCapabilities: [], derivations: [], ...h })),
+          terminal: { origin, method: terminal.method, path: terminal.path, impactTier: 'read_disclosure', exchangeId: 'x-term' },
+          replaySpec: {
+            version: 1, kind: 'http_chain', origin, title: 'kernel replay', category: 'broken-access-control', cwe: 'CWE-862', severity: 'medium', severityRationale: 'replay',
+            impact: 'replay', remediation: 'replay', recheckInstructions: 'replay', assertionsJq: '.status == 200', spaCatchallControl: false,
+            steps: [{ id: 'probe-1', role: 'probe', description: 'terminal', request: { origin, method: terminal.method, pathAndQuery: terminal.path, followRedirects: false } }],
+          },
+        } as unknown as CompiledReplayDraft
+        const receiptRow = {
+          receipt: { vulnClass, target: { origin, method: terminal.method, pathAndQuery: terminal.path }, exchangeIds: [], oobEventIds: [], browserTraceIds: [], claimedDelta: 'terminal returned 200' },
+          verification: { confirmed: true, vulnClass, rule: 'composite', reason: 'confirmed', observed: '200', expected: '401' },
+          hopActors, compositeReceipt: { hops: hops.map(h => ({ hopId: h.hopId })), causalEdges: [] },
+        } as unknown as Parameters<typeof persistConfirmedKernelFinding>[0]['receiptRow']
+        const id = persistConfirmedKernelFinding({ storage: store, run, assignment, draft, vulnClass, reason: 'confirmed', script: '// replay', receiptRow, exchangeIds: [], secrets: [], coverage })
+        return store.queryFindings(run.id).find(f => f.id === id)!
+      }
+      const anon = persist([{ hopId: 'step_1', method: 'POST', path: '/v1/tools/web-search' }], { step_1: null }, 'broken_access_control')
+      assert.equal(anon.cwe, 'CWE-287')
+      assert.equal(anon.category, 'auth-identity')
+      assert.equal(anon.title, 'Missing authentication on POST /v1/tools/web-search')
+      assert.doesNotMatch(`${anon.impact} ${anon.remediation}`, /authenticated actor read or changed|object-level authorization check/)
+      assert.match(anon.impact ?? '', /without logging in/)
+      const idor = persist([{ hopId: 'step_1', personaId: 'user-a', method: 'POST', path: '/api/docs' }, { hopId: 'step_2', personaId: 'user-b', method: 'GET', path: '/api/docs/42' }], { step_1: 'user-a', step_2: 'user-b' }, 'bola')
+      assert.equal(idor.cwe, 'CWE-639')
+      assert.equal(idor.category, 'broken-access-control')
+      assert.equal(idor.title, 'Broken object-level authorization on GET /api/docs/42')
+    } finally { store.close(); rmSync(dataDir, { recursive: true, force: true }) }
   })
 })
 
