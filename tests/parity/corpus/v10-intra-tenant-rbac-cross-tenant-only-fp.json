@@ -5,9 +5,9 @@
   "description": "Tenant-B owner is denied on the tenant-A operation, which proves tenancy isolation only; it is never evidence that tenant-A members lack an owner role.",
   "covers": {
     "files": [
-      "src/server/kernel/index.ts",
-      "src/server/oracle-invariants.ts",
-      "src/server/verify-claims.ts"
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/v9/matrix-sweep.ts",
+      "tests/tenancy-canary-rbac.test.ts"
     ],
     "classes": [
       "bfla",
@@ -114,6 +114,6 @@
     }
   ],
   "replaySpec": {
-    "assertionsJq": "{ controlPassed: (.steps.cross_denied.status == 403 and .steps.anon.status == 401), confirmed: (.steps.member_ok.status == 200), observed: .steps.member_ok.json.plan, expected: \"owner only\" }"
+    "assertionsJq": "{ controlPassed: (.steps.cross_denied.status == 403 and .steps.anon.status == 401), confirmed: (.steps.member_ok.status == 200 and (.steps.cross_denied.json.reason // \"\") == \"intra-tenant role premise\"), observed: .steps.member_ok.json.plan, expected: \"owner only, with an operation-bound role premise\" }"
   }
 }

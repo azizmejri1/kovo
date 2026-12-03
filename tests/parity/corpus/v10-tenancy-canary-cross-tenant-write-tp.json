@@ -5,9 +5,9 @@
   "description": "Tenant-B owner writes an attacker-minted mutation canary into a tenant-A record; the tenant-A owner readback observes it.",
   "covers": {
     "files": [
-      "src/server/kernel/index.ts",
-      "src/server/oracle-invariants.ts",
-      "src/server/verify-claims.ts"
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/v9/matrix-sweep.ts",
+      "tests/tenancy-canary-rbac.test.ts"
     ],
     "classes": [
       "bola",

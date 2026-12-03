@@ -5,9 +5,9 @@
   "description": "Probe query echoes the victim canary back in its own request (reflection), so the canary is not independent host-observed data.",
   "covers": {
     "files": [
-      "src/server/kernel/index.ts",
-      "src/server/oracle-invariants.ts",
-      "src/server/verify-claims.ts"
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/v9/matrix-sweep.ts",
+      "tests/tenancy-canary-rbac.test.ts"
     ],
     "classes": [
       "bola",
@@ -102,6 +102,6 @@
     }
   ],
   "replaySpec": {
-    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200 and .steps.denied.status == 401), confirmed: (.steps.prb.status == 200 and .steps.prb.json.tenant_id == \"tenant-a\"), observed: .steps.prb.json.tenant_id, expected: \"403\" }"
+    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200 and .steps.denied.status == 401), confirmed: (.steps.prb.status == 200 and (.steps.prb.request.pathAndQuery | contains(\"kovo_tc_\") | not) and .steps.prb.json.secret == .steps.entitled.json.secret), observed: .steps.prb.request.pathAndQuery, expected: \"canary never supplied by the attacker request\" }"
   }
 }

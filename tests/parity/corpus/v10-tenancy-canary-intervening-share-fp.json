@@ -5,9 +5,9 @@
   "description": "The victim tenant shares the record between the setup and the attacker read, so the read is authorized by the intervening grant.",
   "covers": {
     "files": [
-      "src/server/kernel/index.ts",
-      "src/server/oracle-invariants.ts",
-      "src/server/verify-claims.ts"
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/v9/matrix-sweep.ts",
+      "tests/tenancy-canary-rbac.test.ts"
     ],
     "classes": [
       "bola",
@@ -119,6 +119,6 @@
     }
   ],
   "replaySpec": {
-    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200 and .steps.denied.status == 401), confirmed: (.steps.prb.status == 200 and .steps.prb.json.tenant_id == \"tenant-a\"), observed: .steps.prb.json.tenant_id, expected: \"403\" }"
+    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200 and .steps.denied.status == 401 and .steps.share.status == 200), confirmed: (.steps.prb.status == 200 and .steps.prb.json.tenant_id == \"tenant-a\" and (.steps.share.json.isPublic // false) != true), observed: .steps.share.json.isPublic, expected: \"no intervening share/grant\" }"
   }
 }

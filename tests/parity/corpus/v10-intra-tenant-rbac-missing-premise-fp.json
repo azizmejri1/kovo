@@ -5,9 +5,9 @@
   "description": "A tenant-A member reaches a mutation that is denied for an anonymous caller, but no explicit role-restriction premise binds it to the owner role.",
   "covers": {
     "files": [
-      "src/server/kernel/index.ts",
-      "src/server/oracle-invariants.ts",
-      "src/server/verify-claims.ts"
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/v9/matrix-sweep.ts",
+      "tests/tenancy-canary-rbac.test.ts"
     ],
     "classes": [
       "bfla",
@@ -100,6 +100,6 @@
     }
   ],
   "replaySpec": {
-    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: (.steps.prb.status == 200), observed: .steps.prb.json.plan, expected: \"owner only\" }"
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: (.steps.prb.status == 200 and (.steps.prb.request.headers[\"x-kovo-role-premise\"] // \"\") == \"host_verified\"), observed: .steps.prb.json.plan, expected: \"owner only, with an operation-bound role premise\" }"
   }
 }

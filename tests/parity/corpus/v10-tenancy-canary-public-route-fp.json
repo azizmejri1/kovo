@@ -5,9 +5,9 @@
   "description": "The same operation succeeds anonymously with substantive data, so the apparent cross-tenant read is a public route.",
   "covers": {
     "files": [
-      "src/server/kernel/index.ts",
-      "src/server/oracle-invariants.ts",
-      "src/server/verify-claims.ts"
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/v9/matrix-sweep.ts",
+      "tests/tenancy-canary-rbac.test.ts"
     ],
     "classes": [
       "bola",
@@ -102,6 +102,6 @@
     }
   ],
   "replaySpec": {
-    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200 and .steps.denied.status == 401), confirmed: (.steps.prb.status == 200 and .steps.prb.json.tenant_id == \"tenant-a\"), observed: .steps.prb.json.tenant_id, expected: \"403\" }"
+    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200 and .steps.anon.status == 200), confirmed: (.steps.prb.status == 200 and .steps.prb.json.tenant_id == \"tenant-a\" and .steps.anon.status != 200 and (.steps.anon.json.secret // \"\") != .steps.prb.json.secret), observed: .steps.anon.status, expected: \"anonymous denial on the same object\" }"
   }
 }

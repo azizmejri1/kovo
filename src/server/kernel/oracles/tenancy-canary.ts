@@ -1,19 +1,15 @@
 /**
- * V10-P2 Cross-Tenant Canary-Taint Confirmation Oracle (`tenancy-canary`).
- *
- * Pure, synchronous, fail-closed confirmation-kernel module (zero I/O, zero wall clock,
- * zero mutable module state). Proves unauthorized cross-tenant read, write, or delete across
- * ANY transport decoded by `ProtocolEnvelopeCodec` (REST, GraphQL `200+data`, tRPC, Next-Action,
- * JSON-RPC, WebSocket, search/timeline/export/mutation responses) using host-minted 128-bit
- * high-entropy canaries.
+ * V10-P2 Cross-Tenant Canary-Taint Confirmation Oracle (`tenancy-canary`). Pure, synchronous, fail-closed
+ * kernel module (zero I/O/wall clock/mutable state). Proves cross-tenant read/write/delete across any
+ * `ProtocolEnvelopeCodec` transport with host-minted 128-bit canaries. Every invariant binds to the probed
+ * object: anchor public/share intent, same-object anonymous control, host-complete canary provenance (R3-05 B1-B5).
  */
 import {
   decodeProtocolRequest, decodeProtocolResponse, protocolOperationsOverlapForPublicVeto,
   type DecodedRequest, type DecodedResponse, type ProtocolRequestInput, type ProtocolResponseInput, type ProtocolTransport,
 } from '../../protocol/operation-ir.ts'
 
-const TENANCY_CANARY_PREFIX = 'kovo_tc_'
-const LEGACY_CANARY_PREFIX = 'kovo_canary_'
+const TENANCY_CANARY_PREFIX = 'kovo_tc_', LEGACY_CANARY_PREFIX = 'kovo_canary_', CANARY_WINDOW = 12
 export type TenancyCanaryMode = 'read' | 'write' | 'delete'
 
 export interface HostCanaryMintRecord {
@@ -21,7 +17,6 @@ export interface HostCanaryMintRecord {
   readonly purpose: 'victim_seed' | 'attacker_mutation'
   readonly mintedInExchangeId?: string; readonly mintedSeq?: number
 }
-
 export interface TenancyCanaryExchange {
   readonly exchangeId: string; readonly seq?: number
   readonly origin: string; readonly method: string; readonly path: string
@@ -34,7 +29,6 @@ export interface TenancyCanaryExchange {
   readonly actorPersona: string | null; readonly actorTenant: string | null
   readonly actorRole?: string | null; readonly isShareOrGrantMutation?: boolean
 }
-
 export interface TenancyCanaryInput {
   readonly mode: TenancyCanaryMode
   readonly victimCanary: string; readonly mutationCanary?: string
@@ -45,37 +39,57 @@ export interface TenancyCanaryInput {
   readonly afterReadExchange?: TenancyCanaryExchange
   readonly controlExchanges?: readonly TenancyCanaryExchange[]
   readonly anonExchanges?: readonly TenancyCanaryExchange[]
+  /** Host-complete exchange transcript; required (fail-closed) so second-order reflection is visible. */
   readonly transcript?: readonly TenancyCanaryExchange[]
 }
-
 export interface TenancyCanaryEvidence {
   readonly victimTenant: string | null; readonly attackerTenant: string | null
   readonly victimCanaryVerified: boolean; readonly mutationCanaryVerified: boolean
   readonly antiReflectionPassed: boolean; readonly publicVetoPassed: boolean
   readonly controlExchangeId: string | null; readonly interveningShareFree: boolean
 }
-
 export interface TenancyCanaryVerdict {
   readonly confirmed: boolean; readonly oracleId: 'tenancy_canary'
   readonly mode: TenancyCanaryMode | 'unknown'; readonly transport: ProtocolTransport | 'unknown'
   readonly operationKey: string | null; readonly rejectedBy: string | null; readonly reason: string
   readonly evidence: TenancyCanaryEvidence
 }
-
 const PUBLIC_TENANTS: ReadonlySet<string> = new Set([
   '', 'anon', 'anonymous', 'public', 'unauthenticated', 'unresolved', 'unknown', 'none', 'null',
 ])
-const SHARE_GRANT_SEG_RE = /(?:^|[/_.:-])(?:share|unshare|grant|revoke|invite|publish|unpublish|makepublic)(?:$|[/_.:-])/i
-const SHARE_GRANT_PERM_RE = /(?:^|[/_.:-])(?:setvisibility|visibility|collaborator|addmember|membership|permission|transferownership)(?:$|[/_.:-])/i
-const SHARE_GRANT_KEY_RE = /^(?:sharewith|sharedwith|ispublic|public|visibility|grantee|invitee|collaboratorid|grantaccess|sharetoken|allowpublic)$/i
+const SHARE_GRANT_SEG_A_RE = /(?:^|[/_.:-])(?:shares?|unshare|grant(?:s|ed)?|revoke|invites?|publish|makepublic|join|accept|redeem)(?:$|[/_.:-])/i
+const SHARE_GRANT_SEG_B_RE = /(?:^|[/_.:-])(?:members?|permissions?|access|acl|roles?|collaborators?|allowpublic)(?:$|[/_.:-])/i
+const SHARE_GRANT_SEG_C_RE = /(?:^|[/_.:-])(?:transferownership|setvisibility|visibility|collaboratorids?|share[dt]with)(?:$|[/_.:-])/i
+const SHARE_GRANT_KEYS: ReadonlySet<string> = new Set([
+  'sharewith', 'sharedwith', 'ispublic', 'public', 'visibility', 'grantee', 'grantees', 'invitee', 'invitees',
+  'collaboratorid', 'collaboratorids', 'memberid', 'memberids', 'grantaccess', 'sharetoken', 'invitetoken',
+  'allowpublic', 'permission', 'permissions', 'role', 'roles', 'acl', 'access',
+])
+const PUBLIC_VALUE_RE = /^(?:public|anyone|everyone|all|anonymous|unauthenticated|world|true|yes|1)$/i
+const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|public|acl|access)/
+const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid|userid)$/i
 const VALID_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
 const HEX_ONLY_RE = /^[0-9a-fA-F]+$/
+const ID_CHAR_RE = /[A-Za-z0-9_-]/
 const CANARY_PREFIXES: readonly string[] = Object.freeze([TENANCY_CANARY_PREFIX, LEGACY_CANARY_PREFIX])
-
 const normStr = (raw: string | null | undefined): string => (typeof raw === 'string' ? raw.trim().toLowerCase() : '')
 const isNamedTenant = (t: string): boolean => t.length > 0 && !PUBLIC_TENANTS.has(t)
+const pathOnly = (raw: string): string => ((raw.split('?')[0] ?? '/').replace(/\/+$/, '') || '/')
+const sameBasePath = (a: string, b: string): boolean => pathOnly(a) === pathOnly(b)
+const isShareSegment = (s: string): boolean => SHARE_GRANT_SEG_A_RE.test(s) || SHARE_GRANT_SEG_B_RE.test(s) || SHARE_GRANT_SEG_C_RE.test(s)
 
-function isAnonExchange(ex: TenancyCanaryExchange): boolean {
+/** Boundary-checked `needle` search (`[A-Za-z0-9_-]` are the token chars); never builds a dynamic RegExp. */
+function boundedContains(hay: string, needle: string): boolean {
+  let from = 0
+  for (;;) {
+    const i = hay.indexOf(needle, from)
+    if (i < 0) return false
+    if (!ID_CHAR_RE.test(hay[i - 1] ?? ' ') && !ID_CHAR_RE.test(hay[i + needle.length] ?? ' ')) return true
+    from = i + 1
+  }
+}
+const containsToken = (hay: string, token: string): boolean => boundedContains(hay.toLowerCase(), token.toLowerCase())
+const isAnonExchange = (ex: TenancyCanaryExchange): boolean => {
   const p = normStr(ex.actorPersona), t = normStr(ex.actorTenant)
   return !p || PUBLIC_TENANTS.has(p) || !t || PUBLIC_TENANTS.has(t) || normStr(ex.actorRole) === 'anon'
 }
@@ -91,34 +105,42 @@ function isHighEntropyTenancyCanary(token: unknown): token is string {
   for (const ch of body) counts.set(ch, (counts.get(ch) ?? 0) + 1)
   if (counts.size < 8) return false
   for (const c of counts.values()) if (c > Math.floor(body.length * 0.45)) return false
-  for (const period of [1, 2, 3, 4]) {
-    let periodic = true
-    for (let i = period; i < body.length; i += 1) if (body[i] !== body[i % period]) { periodic = false; break }
-    if (periodic) return false
-  }
+  if ([1, 2, 3, 4].some(p => [...body].every((c, i) => i < p || c === body[i % p]))) return false
   return true
 }
 
-const toProtoReq = (ex: TenancyCanaryExchange): ProtocolRequestInput => ({
-  origin: ex.origin, method: ex.method, path: ex.path,
-  ...(ex.query ? { query: ex.query } : {}),
-  ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}),
-  ...(ex.requestBody !== undefined ? { body: ex.requestBody } : {}),
-})
-
-const toProtoRes = (ex: TenancyCanaryExchange): ProtocolResponseInput => ({
-  status: ex.status,
-  ...(ex.responseHeaders ? { headers: ex.responseHeaders } : {}),
-  ...(typeof ex.responseBody === 'string' ? { body: ex.responseBody } : {}),
-  ...(ex.responseJson !== undefined ? { json: ex.responseJson } : {}),
-})
-
-function safeSerialize(val: unknown): string {
+const toProtoReq = (ex: TenancyCanaryExchange): ProtocolRequestInput => ({ origin: ex.origin, method: ex.method, path: ex.path,
+  ...(ex.query ? { query: ex.query } : {}), ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}),
+  ...(ex.requestBody !== undefined ? { body: ex.requestBody } : {}) })
+const toProtoRes = (ex: TenancyCanaryExchange): ProtocolResponseInput => ({ status: ex.status,
+  ...(ex.responseHeaders ? { headers: ex.responseHeaders } : {}), ...(typeof ex.responseBody === 'string' ? { body: ex.responseBody } : {}),
+  ...(ex.responseJson !== undefined ? { json: ex.responseJson } : {}) })
+const safeSerialize = (val: unknown): string => {
   if (typeof val === 'string') return val
   if (val === null || val === undefined) return ''
   try { return JSON.stringify(val) } catch { return '' }
 }
-
+const canonicalBodyText = (val: unknown): string => {
+  if (typeof val !== 'string') return safeSerialize(val)
+  try { return safeSerialize(JSON.parse(val)) } catch { return val }
+}
+function stableJson(val: unknown, depth = 0): string {
+  if (depth > 8 || val === null || val === undefined || typeof val !== 'object') return JSON.stringify(val) ?? 'undefined'
+  if (Array.isArray(val)) return `[${val.map(v => stableJson(v, depth + 1)).join(',')}]`
+  const rec = val as Record<string, unknown>
+  return `{${Object.keys(rec).sort().map(k => `${JSON.stringify(k)}:${stableJson(rec[k], depth + 1)}`).join(',')}}`
+}
+function queryKey(ex: TenancyCanaryExchange): string {
+  const out: Record<string, string> = {}, raw = ex.path.split('#')[0] ?? '', i = raw.indexOf('?')
+  if (i >= 0) for (const [k, v] of new URLSearchParams(raw.slice(i + 1))) out[k] = v
+  for (const [k, v] of Object.entries(ex.query ?? {})) out[k] = v
+  return stableJson(out)
+}
+/** Same operation AND same concrete object (path/query, plus body for multiplexed transports). */
+function sameConcreteTarget(a: TenancyCanaryExchange, aReq: DecodedRequest, b: TenancyCanaryExchange, bReq: DecodedRequest): boolean {
+  if (aReq.operationKey !== bReq.operationKey || !sameBasePath(a.path, b.path) || queryKey(a) !== queryKey(b)) return false
+  return aReq.transport === 'rest' || safeSerialize(a.requestBody ?? null) === safeSerialize(b.requestBody ?? null)
+}
 function stripErrorSubtrees(node: unknown, depth = 0): unknown {
   if (depth > 8 || !node || typeof node !== 'object') return node
   if (Array.isArray(node)) return node.map(item => stripErrorSubtrees(item, depth + 1))
@@ -126,97 +148,123 @@ function stripErrorSubtrees(node: unknown, depth = 0): unknown {
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) if (k !== 'errors' && k !== 'error') out[k] = stripErrorSubtrees(v, depth + 1)
   return out
 }
-
-function safeDecodeVariants(raw: string): readonly string[] {
-  const out = [raw]
-  let cur = raw
-  for (let i = 0; i < 2; i += 1) {
-    try { const next = decodeURIComponent(cur); if (next === cur) break; out.push(next); cur = next } catch { break }
+function decodeEscapes(raw: string): string {
+  return raw
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, h: string) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h: string) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d: string) => String.fromCharCode(Number(d)))
+    .replace(/&(amp|lt|gt|quot|apos);/g, (_, n: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" } as Record<string, string>)[n] ?? '')
+}
+function decodedVariants(raw: string): readonly string[] {
+  const out = new Set<string>(); let cur = raw
+  for (let i = 0; i < 3; i += 1) {
+    out.add(cur); out.add(decodeEscapes(cur))
+    try { const next = decodeURIComponent(cur); if (next === cur) break; cur = next } catch { break }
+  }
+  return [...out]
+}
+/** Base64 fragments of the canary at all three byte alignments (R3-05 B3). */
+function base64Fragments(canary: string): readonly string[] {
+  const out: string[] = []
+  for (const shift of [0, 1, 2]) {
+    const enc = Buffer.from('A'.repeat(shift) + canary, 'utf8').toString('base64').replace(/=+$/, '')
+    const frag = enc.slice(Math.ceil((shift * 8) / 6))
+    out.push(frag, frag.replace(/\+/g, '-').replace(/\//g, '_'))
   }
   return out
 }
-
 function requestContainsCanary(ex: TenancyCanaryExchange, canary: string): boolean {
-  const lower = canary.toLowerCase()
-  const b64 = Buffer.from(canary, 'utf8').toString('base64').replace(/=+$/, '')
-  const b64Url = b64.replace(/\+/g, '-').replace(/\//g, '_')
-  const parts: string[] = [ex.path, ...Object.entries(ex.query ?? {}).flat(), ...Object.entries(ex.requestHeaders ?? {}).flat()]
-  if (ex.requestBody !== undefined) parts.push(safeSerialize(ex.requestBody))
-  for (const part of parts) {
-    for (const v of safeDecodeVariants(part)) {
-      if (v.includes(canary) || v.toLowerCase().includes(lower)) return true
-      if (b64.length >= 16 && (v.includes(b64) || v.includes(b64Url))) return true
-    }
-  }
-  return false
+  const prefix = CANARY_PREFIXES.find(p => canary.startsWith(p)) ?? '', bodyToken = canary.slice(prefix.length)
+  const windows: string[] = []
+  for (let i = 0; i + CANARY_WINDOW <= bodyToken.length; i += 1) windows.push(bodyToken.slice(i, i + CANARY_WINDOW))
+  const fragments = base64Fragments(canary).filter(f => f.length >= 16)
+  const parts = [ex.path, ...Object.entries(ex.query ?? {}).flat(), ...Object.entries(ex.requestHeaders ?? {}).flat(), canonicalBodyText(ex.requestBody)]
+  const matches = (hay: string): boolean => hay.includes(canary) || fragments.some(f => hay.includes(f)) || windows.some(w => hay.includes(w))
+  for (const part of parts) for (const v of decodedVariants(part)) if (matches(v) || matches(v.toLowerCase())) return true
+  return decodedVariants(parts.join('\u0000')).some(matches)
 }
-
-function rawResponseContainsCanary(ex: TenancyCanaryExchange, canary: string): boolean {
-  if (typeof ex.responseBody === 'string' && ex.responseBody.includes(canary)) return true
-  return ex.responseJson !== undefined && safeSerialize(ex.responseJson).includes(canary)
-}
-
+const rawResponseContainsCanary = (ex: TenancyCanaryExchange, canary: string): boolean =>
+  (typeof ex.responseBody === 'string' && ex.responseBody.includes(canary))
+  || (ex.responseJson !== undefined && safeSerialize(ex.responseJson).includes(canary))
 function dataPayloadContainsCanary(ex: TenancyCanaryExchange, decoded: DecodedResponse, canary: string): boolean {
   if (decoded.dataPayload !== undefined) return safeSerialize(stripErrorSubtrees(decoded.dataPayload)).includes(canary)
   if (ex.responseJson !== undefined) return safeSerialize(stripErrorSubtrees(ex.responseJson)).includes(canary)
   return rawResponseContainsCanary(ex, canary)
 }
-
 function objectHasShareKey(node: unknown, depth = 0): boolean {
   if (depth > 5 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.some(item => objectHasShareKey(item, depth + 1))
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    const norm = k.toLowerCase().replace(/[_-]/g, '')
-    if (SHARE_GRANT_KEY_RE.test(norm) && v !== false && v !== null && v !== 'private' && v !== '') return true
+    if (SHARE_GRANT_KEYS.has(k.toLowerCase().replace(/[_-]/g, '')) && v !== false && v !== null && v !== 'private' && v !== '') return true
     if (v && typeof v === 'object' && objectHasShareKey(v, depth + 1)) return true
   }
   return false
 }
-
-function isShareOrGrantExchange(ex: TenancyCanaryExchange, decodedReq: DecodedRequest): boolean {
-  if (ex.isShareOrGrantMutation === true) return true
-  if (decodedReq.isReadOperation) return false
-  if (SHARE_GRANT_SEG_RE.test(ex.path) || SHARE_GRANT_PERM_RE.test(ex.path)) return true
-  if (SHARE_GRANT_SEG_RE.test(decodedReq.opId) || SHARE_GRANT_PERM_RE.test(decodedReq.opId)) return true
-  if (ex.requestBody !== undefined) {
-    const parsed = typeof ex.requestBody === 'string'
-      ? (() => { try { return JSON.parse(ex.requestBody) as unknown } catch { return undefined } })()
-      : ex.requestBody
-    if (objectHasShareKey(parsed)) return true
+/** Public/share intent visible in a request or the anchor response (e.g. a record created public). */
+function objectHasPublicShareIntent(node: unknown, depth = 0): boolean {
+  if (depth > 6 || !node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(item => objectHasPublicShareIntent(item, depth + 1))
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    const norm = k.toLowerCase().replace(/[_-]/g, ''), sharey = SHARE_GRANT_KEYS.has(norm) || SHAREY_KEY_RE.test(norm)
+    if (sharey) {
+      const publicish = typeof v === 'string' && (PUBLIC_VALUE_RE.test(v.trim().toLowerCase()) || (v.trim().length > 0 && SHAREY_KEY_RE.test(norm)))
+      if (v === true || publicish) return true
+      if (Array.isArray(v) && v.length > 0 && SHAREY_KEY_RE.test(norm)) return true
+      if (v && typeof v === 'object' && Object.keys(v).length > 0 && SHAREY_KEY_RE.test(norm)) return true
+    }
+    if (v && typeof v === 'object' && objectHasPublicShareIntent(v, depth + 1)) return true
   }
   return false
+}
+function isShareOrGrantExchange(ex: TenancyCanaryExchange, decodedReq: DecodedRequest): boolean {
+  if (ex.isShareOrGrantMutation === true || isShareSegment(ex.path) || isShareSegment(decodedReq.opId)) return true
+  if (ex.requestBody === undefined) return false
+  const parsed = typeof ex.requestBody === 'string'
+    ? (() => { try { return JSON.parse(ex.requestBody) as unknown } catch { return undefined } })()
+    : ex.requestBody
+  return objectHasShareKey(parsed)
 }
 
 const seqOrderValid = (a: TenancyCanaryExchange, b: TenancyCanaryExchange): boolean =>
   typeof a.seq !== 'number' || typeof b.seq !== 'number' || a.seq < b.seq
-
-function isBetweenSeq(cand: TenancyCanaryExchange, start: TenancyCanaryExchange, end: TenancyCanaryExchange): boolean {
-  if (typeof cand.seq !== 'number') return true
-  if (typeof start.seq === 'number' && cand.seq <= start.seq) return false
-  if (typeof end.seq === 'number' && cand.seq >= end.seq) return false
-  return true
+const isBetweenSeq = (cand: TenancyCanaryExchange, start: TenancyCanaryExchange, end: TenancyCanaryExchange): boolean =>
+  typeof cand.seq !== 'number' || !((typeof start.seq === 'number' && cand.seq <= start.seq) || (typeof end.seq === 'number' && cand.seq >= end.seq))
+function collectObjectIds(node: unknown, out: string[], depth = 0): void {
+  if (depth > 5 || out.length >= 8 || !node || typeof node !== 'object') return
+  if (Array.isArray(node)) { for (const item of node) collectObjectIds(item, out, depth + 1); return }
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, '')) && (typeof v === 'string' || typeof v === 'number')) {
+      const s = String(v).trim()
+      if (s.length > 0 && s.length <= 128 && !PUBLIC_TENANTS.has(s.toLowerCase())) out.push(s)
+    }    if (v && typeof v === 'object') collectObjectIds(v, out, depth + 1)
+  }
+}
+function valueMatchesId(node: unknown, id: string, depth = 0): boolean {
+  if (depth > 6) return false
+  if (typeof node === 'string' || typeof node === 'number') return String(node) === id || boundedContains(String(node), id)
+  if (!node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(item => valueMatchesId(item, id, depth + 1))
+  return Object.values(node as Record<string, unknown>).some(v => valueMatchesId(v, id, depth + 1))
+}
+function targetsVictimObject(ex: TenancyCanaryExchange, ids: readonly string[]): boolean {
+  if (ids.length === 0) return false
+  const segments = (ex.path.split('?')[0] ?? '').split('/').filter(Boolean), hay = { query: ex.query ?? {}, body: ex.requestBody ?? null }
+  return ids.some(id => segments.includes(id) || valueMatchesId(hay, id))
 }
 
-const sameBasePath = (a: string, b: string): boolean =>
-  ((a.split('?')[0] ?? '/').replace(/\/+$/, '') || '/') === ((b.split('?')[0] ?? '/').replace(/\/+$/, '') || '/')
-
 const emptyEvidence = (p: Partial<TenancyCanaryEvidence> = {}): TenancyCanaryEvidence => ({
-  victimTenant: p.victimTenant ?? null, attackerTenant: p.attackerTenant ?? null,
-  victimCanaryVerified: p.victimCanaryVerified ?? false, mutationCanaryVerified: p.mutationCanaryVerified ?? false,
-  antiReflectionPassed: p.antiReflectionPassed ?? false, publicVetoPassed: p.publicVetoPassed ?? false,
-  controlExchangeId: p.controlExchangeId ?? null, interveningShareFree: p.interveningShareFree ?? false,
+  victimTenant: p.victimTenant ?? null, attackerTenant: p.attackerTenant ?? null, victimCanaryVerified: p.victimCanaryVerified ?? false,
+  mutationCanaryVerified: p.mutationCanaryVerified ?? false, antiReflectionPassed: p.antiReflectionPassed ?? false,
+  publicVetoPassed: p.publicVetoPassed ?? false, controlExchangeId: p.controlExchangeId ?? null, interveningShareFree: p.interveningShareFree ?? false,
 })
-
-function hasPublicVeto(
-  mode: TenancyCanaryMode, allAnon: readonly TenancyCanaryExchange[], victimCanary: string,
+function hasPublicVeto(mode: TenancyCanaryMode, allAnon: readonly TenancyCanaryExchange[], victimCanary: string,
   probeReqIn: ProtocolRequestInput, probeResIn: ProtocolResponseInput,
 ): string | null {
   const seen = new Set<string>()
   for (const anon of allAnon) {
     if (seen.has(anon.exchangeId)) continue
     seen.add(anon.exchangeId)
-    const anonReqIn = toProtoReq(anon), anonResIn = toProtoRes(anon)
-    const anonRes = decodeProtocolResponse(decodeProtocolRequest(anonReqIn), anonResIn)
+    const anonReqIn = toProtoReq(anon), anonResIn = toProtoRes(anon), anonRes = decodeProtocolResponse(decodeProtocolRequest(anonReqIn), anonResIn)
     if (mode === 'read' && anon.status >= 200 && anon.status < 300 && rawResponseContainsCanary(anon, victimCanary)) {
       return `anonymous 2xx ${anon.exchangeId} leaked victimCanary`
     }
@@ -227,10 +275,20 @@ function hasPublicVeto(
   }
   return null
 }
-
-function findDeniedControl(
-  pool: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange,
-  probeReq: DecodedRequest, victimTenant: string, attackerTenant: string, victimCanary: string, mode: TenancyCanaryMode,
+function findSameObjectAnonControl(
+  allAnon: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, probeReq: DecodedRequest, victimCanary: string, mode: TenancyCanaryMode,
+): string | null {  for (const anon of allAnon) {
+    if (anon.exchangeId === probe.exchangeId || !isAnonExchange(anon)) continue
+    const anonReq = decodeProtocolRequest(toProtoReq(anon))
+    if (!sameConcreteTarget(anon, anonReq, probe, probeReq)) continue
+    const anonRes = decodeProtocolResponse(anonReq, toProtoRes(anon))
+    if ((anonRes.outcome !== 'denied' && anonRes.outcome !== 'not_found') || (mode === 'read' && rawResponseContainsCanary(anon, victimCanary))) continue
+    return anon.exchangeId
+  }
+  return null
+}
+function findDeniedControl(pool: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange, probeReq: DecodedRequest,
+  victimTenant: string, attackerTenant: string, victimCanary: string, mode: TenancyCanaryMode,
 ): string | null {
   for (const ctrl of pool) {
     if (ctrl.exchangeId === probe.exchangeId || ctrl.exchangeId === anchor.exchangeId) continue
@@ -238,10 +296,9 @@ function findDeniedControl(
     const eligible = isAnonExchange(ctrl) || (isNamedTenant(ctrlTenant) && ctrlTenant !== victimTenant && ctrlTenant !== attackerTenant)
     if (!eligible) continue
     const ctrlReq = decodeProtocolRequest(toProtoReq(ctrl))
-    if (ctrlReq.operationKey !== probeReq.operationKey) continue
+    if (ctrlReq.operationKey !== probeReq.operationKey || !sameConcreteTarget(ctrl, ctrlReq, probe, probeReq)) continue
     const ctrlRes = decodeProtocolResponse(ctrlReq, toProtoRes(ctrl))
-    if (ctrlRes.outcome !== 'denied' && ctrlRes.outcome !== 'not_found') continue
-    if (mode === 'read' && rawResponseContainsCanary(ctrl, victimCanary)) continue
+    if ((ctrlRes.outcome !== 'denied' && ctrlRes.outcome !== 'not_found') || (mode === 'read' && rawResponseContainsCanary(ctrl, victimCanary))) continue
     return ctrl.exchangeId
   }
   return null
@@ -252,12 +309,9 @@ function findDeniedControl(
  * Pure, synchronous, and fail-closed on every missing or violated invariant.
  */
 export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryVerdict {
-  const reject = (
-    mode: TenancyCanaryMode | 'unknown', rejectedBy: string, reason: string,
+  const reject = (mode: TenancyCanaryMode | 'unknown', rejectedBy: string, reason: string,
     transport: ProtocolTransport | 'unknown' = 'unknown', operationKey: string | null = null, ev?: Partial<TenancyCanaryEvidence>,
-  ): TenancyCanaryVerdict => ({
-    confirmed: false, oracleId: 'tenancy_canary', mode, transport, operationKey, rejectedBy, reason, evidence: emptyEvidence(ev),
-  })
+  ): TenancyCanaryVerdict => ({ confirmed: false, oracleId: 'tenancy_canary', mode, transport, operationKey, rejectedBy, reason, evidence: emptyEvidence(ev) })
 
   if (!input || typeof input !== 'object') return reject('unknown', 'invalid_input', 'tenancy_canary requires a structured input object')
   const mode = input.mode
@@ -265,11 +319,8 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (!input.probeExchange || !Array.isArray(input.hostMintLedger)) {
     return reject(mode, 'missing_required_evidence', 'probeExchange and hostMintLedger are required')
   }
-
-  const probe = input.probeExchange
-  const probeReqIn = toProtoReq(probe), probeResIn = toProtoRes(probe)
-  const probeReq = decodeProtocolRequest(probeReqIn)
-  const probeRes = decodeProtocolResponse(probeReq, probeResIn)
+  const probe = input.probeExchange, probeReqIn = toProtoReq(probe), probeResIn = toProtoRes(probe)
+  const probeReq = decodeProtocolRequest(probeReqIn), probeRes = decodeProtocolResponse(probeReq, probeResIn)
   const fail = (code: string, msg: string, ev?: Partial<TenancyCanaryEvidence>): TenancyCanaryVerdict =>
     reject(mode, code, msg, probeReq.transport, probeReq.operationKey, ev)
 
@@ -278,11 +329,9 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   }
   const victimMint = input.hostMintLedger.find(m => m.canary === input.victimCanary && m.purpose === 'victim_seed')
   if (!victimMint) return fail('unminted_or_untrusted_canary', 'victimCanary is absent from hostMintLedger (victim_seed)')
-
-  const isAnon = (ex: TenancyCanaryExchange): boolean => isAnonExchange(ex)
-  const victimTenant = normStr(victimMint.ownerTenant)
-  const attackerTenant = normStr(probe.actorTenant), attackerPersona = normStr(probe.actorPersona)
-  if (!isNamedTenant(victimTenant) || !isNamedTenant(attackerTenant) || isAnon(probe)) {
+  if (!victimMint.mintedInExchangeId) return fail('victim_mint_unbound', 'victim_seed mint must name its anchor exchange')
+  const victimTenant = normStr(victimMint.ownerTenant), attackerTenant = normStr(probe.actorTenant), attackerPersona = normStr(probe.actorPersona)
+  if (!isNamedTenant(victimTenant) || !isNamedTenant(attackerTenant) || isAnonExchange(probe)) {
     return fail('invalid_tenant_attribution', 'both victim and attacker require host-attested non-public tenants', {
       victimTenant: victimTenant || null, attackerTenant: attackerTenant || null,
     })
@@ -290,7 +339,6 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (victimTenant === attackerTenant) {
     return fail('same_tenant_not_cross_tenant', `attacker tenant "${attackerTenant}" equals victim tenant`, { victimTenant, attackerTenant })
   }
-
   let mutationCanaryVerified = false
   if (mode === 'write') {
     const wEv = { victimTenant, attackerTenant, victimCanaryVerified: true }
@@ -303,24 +351,35 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     mutationCanaryVerified = true
   }
   const ev: Partial<TenancyCanaryEvidence> = { victimTenant, attackerTenant, victimCanaryVerified: true, mutationCanaryVerified }
-
   const anchor = mode === 'read' ? input.victimSetupExchange : input.beforeReadExchange
   if (!anchor) return fail(mode === 'read' ? 'missing_victim_setup_exchange' : 'missing_victim_before_readback', 'victim anchor required', ev)
-  if (isAnon(anchor) || normStr(anchor.actorTenant) !== victimTenant) return fail('victim_anchor_tenant_mismatch', 'anchor must belong to victim', ev)
+  if (isAnonExchange(anchor) || normStr(anchor.actorTenant) !== victimTenant) return fail('victim_anchor_tenant_mismatch', 'anchor must belong to victim', ev)
   if (normStr(anchor.actorPersona) === attackerPersona) return fail('same_persona_victim_and_attacker', 'probe actor cannot match victim anchor', ev)
-  if (mode === 'read' && victimMint.mintedInExchangeId && victimMint.mintedInExchangeId !== anchor.exchangeId) {
-    return fail('victim_setup_exchange_id_mismatch', 'victimSetupExchange does not match mint exchangeId', ev)
+  if (normStr(victimMint.ownerPersona) !== normStr(anchor.actorPersona)) {
+    return fail('victim_anchor_persona_mismatch', 'victim_seed ownerPersona does not match the anchor persona', ev)
   }
+  if (victimMint.mintedInExchangeId !== anchor.exchangeId && (mode === 'read' || victimMint.mintedInExchangeId === probe.exchangeId)) {
+    return fail('victim_setup_exchange_id_mismatch', 'victim seed is not bound to the anchor exchange', ev)
+  }
+  const pending = [anchor, probe, ...(input.beforeReadExchange ? [input.beforeReadExchange] : []),
+    ...(input.afterReadExchange ? [input.afterReadExchange] : []), ...(input.controlExchanges ?? []),
+    ...(input.anonExchanges ?? []), ...(input.transcript ?? [])]
+  if (pending.some(ex => typeof ex.seq !== 'number' || !Number.isFinite(ex.seq))) {
+    return fail('missing_exchange_sequence', 'every exchange requires a host-assigned numeric seq', ev)
+  }
+  if (!Array.isArray(input.transcript)) return fail('missing_host_transcript', 'host-complete transcript is required', ev)
+
   const anchorReq = decodeProtocolRequest(toProtoReq(anchor)), anchorRes = decodeProtocolResponse(anchorReq, toProtoRes(anchor))
-  const anchorOk = anchorRes.outcome === 'ok' && (
-    mode === 'read'
-      ? (requestContainsCanary(anchor, input.victimCanary) || dataPayloadContainsCanary(anchor, anchorRes, input.victimCanary))
-      : (anchorRes.hasSubstantiveData && dataPayloadContainsCanary(anchor, anchorRes, input.victimCanary))
-  )
+  const anchorOk = anchorRes.outcome === 'ok' && (mode === 'read'
+    ? (requestContainsCanary(anchor, input.victimCanary) || dataPayloadContainsCanary(anchor, anchorRes, input.victimCanary))
+    : (anchorRes.hasSubstantiveData && dataPayloadContainsCanary(anchor, anchorRes, input.victimCanary)))
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim anchor exchange did not prove host canary placement', ev)
+  if (isShareOrGrantExchange(anchor, anchorReq) || objectHasPublicShareIntent(anchor.requestBody)
+    || objectHasPublicShareIntent(anchorRes.dataPayload ?? anchor.responseJson)) {
+    return fail('victim_anchor_public_or_shared', 'victim anchor itself created/published or shared the probed object', ev)
+  }
   if (!seqOrderValid(anchor, probe)) return fail('probe_precedes_victim_anchor', 'attacker probe cannot precede victim anchor', ev)
   if (probeRes.outcome !== 'ok') return fail('probe_not_ok_or_empty_data', `probe decoded as "${probeRes.outcome}"`, ev)
-
   if (mode === 'read') {
     if (requestContainsCanary(probe, input.victimCanary)) {
       return fail('canary_reflected_from_request', 'victimCanary appeared in attacker probe request', { ...ev, antiReflectionPassed: false })
@@ -329,10 +388,8 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       return fail('probe_not_ok_or_empty_data', 'probe response lacks substantive data payload', { ...ev, antiReflectionPassed: true })
     }
     if (!dataPayloadContainsCanary(probe, probeRes, input.victimCanary)) {
-      const onlyErr = rawResponseContainsCanary(probe, input.victimCanary)
-      return fail(onlyErr ? 'canary_only_in_error_envelope' : 'canary_absent_from_probe_data', 'victimCanary absent from substantive data', {
-        ...ev, antiReflectionPassed: true,
-      })
+      const code = rawResponseContainsCanary(probe, input.victimCanary) ? 'canary_only_in_error_envelope' : 'canary_absent_from_probe_data'
+      return fail(code, 'victimCanary absent from substantive data', { ...ev, antiReflectionPassed: true })
     }
   } else {
     if (probeReq.isReadOperation) return fail('write_delete_probe_is_read_op', `${mode} requires mutating op`, { ...ev, antiReflectionPassed: true })
@@ -340,28 +397,39 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       return fail('mutation_canary_not_sent_by_attacker', 'write probe did not submit mutationCanary', { ...ev, antiReflectionPassed: true })
     }
   }
-
+  const victimIds: string[] = []
+  collectObjectIds(anchorRes.dataPayload ?? anchor.responseJson, victimIds)
+  if (!targetsVictimObject(probe, victimIds)) {
+    return fail('probe_target_object_mismatch', 'probe does not target the object proven by the victim anchor', { ...ev, antiReflectionPassed: true })
+  }
+  for (const ex of [...(input.transcript ?? []), ...(input.controlExchanges ?? []), ...(input.anonExchanges ?? [])]) {
+    if (ex.exchangeId === anchor.exchangeId || ex.exchangeId === probe.exchangeId
+      || ex.exchangeId === victimMint.mintedInExchangeId) continue
+    if (requestContainsCanary(ex, input.victimCanary)) {
+      return fail('canary_provenance_tainted',
+        `exchange ${ex.exchangeId} introduced the victimCanary outside the minting anchor`, { ...ev, antiReflectionPassed: false })
+    }
+  }
   const allAnon = [...(input.anonExchanges ?? []), ...(input.transcript ?? []).filter(isAnonExchange)]
   if (allAnon.length === 0) {
-    return fail('missing_publicness_control', 'at least one anonymous same-operation exchange is required to veto public routes', {
-      ...ev, antiReflectionPassed: true,
-    })
+    return fail('missing_publicness_control',
+      'at least one anonymous same-operation exchange is required to veto public routes', { ...ev, antiReflectionPassed: true })
   }
   const publicVetoReason = hasPublicVeto(mode, allAnon, input.victimCanary, probeReqIn, probeResIn)
-  if (publicVetoReason) {
-    return fail('public_route_or_anon_canary_leak', publicVetoReason, { ...ev, antiReflectionPassed: true, publicVetoPassed: false })
-  }
-
+  if (publicVetoReason) return fail('public_route_or_anon_canary_leak', publicVetoReason, { ...ev, antiReflectionPassed: true, publicVetoPassed: false })
   const evPub: Partial<TenancyCanaryEvidence> = { ...ev, antiReflectionPassed: true, publicVetoPassed: true }
+  if (!findSameObjectAnonControl(allAnon, probe, probeReq, input.victimCanary, mode)) {
+    return fail('missing_same_object_anon_control', 'anonymous control must hit the exact probed object and be denied/not_found', evPub)
+  }
   if (mode === 'write' || mode === 'delete') {
     const after = input.afterReadExchange
-    if (!after || isAnon(after) || normStr(after.actorTenant) !== victimTenant) {
+    if (!after || isAnonExchange(after) || normStr(after.actorTenant) !== victimTenant) {
       return fail('missing_or_invalid_after_readback', `${mode} mode requires victim-tenant afterReadExchange`, evPub)
     }
     if (!seqOrderValid(probe, after)) return fail('after_readback_precedes_probe', 'afterReadExchange cannot precede probe', evPub)
     const afterReq = decodeProtocolRequest(toProtoReq(after)), afterRes = decodeProtocolResponse(afterReq, toProtoRes(after))
-    if (afterReq.operationKey !== anchorReq.operationKey || !sameBasePath(after.path, anchor.path)) {
-      return fail('readback_operation_mismatch', 'afterReadExchange must match beforeReadExchange op and path', evPub)
+    if (!sameConcreteTarget(anchor, anchorReq, after, afterReq)) {
+      return fail('readback_operation_mismatch', 'afterReadExchange must read the exact before-state object with identical query/args', evPub)
     }
     if (mode === 'write') {
       if (dataPayloadContainsCanary(anchor, anchorRes, input.mutationCanary!)) {
@@ -370,37 +438,42 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       if (afterRes.outcome !== 'ok' || !dataPayloadContainsCanary(after, afterRes, input.mutationCanary!)) {
         return fail('mutation_canary_not_persisted', 'victim afterReadExchange did not observe mutationCanary', evPub)
       }
-    } else if (!(afterRes.outcome === 'not_found' || (afterRes.outcome === 'ok' && !rawResponseContainsCanary(after, input.victimCanary)))) {
-      return fail('victim_canary_not_deleted', `afterReadExchange (${afterRes.outcome}) did not prove deletion`, evPub)
+    } else {
+      const redirect = after.status >= 300 && after.status < 400
+      const deleted = !redirect && (afterRes.outcome === 'not_found' || (afterRes.outcome === 'ok' && afterRes.hasSubstantiveData
+        && !dataPayloadContainsCanary(after, afterRes, input.victimCanary) && !rawResponseContainsCanary(after, input.victimCanary)))
+      if (!deleted) return fail('victim_canary_not_deleted', `afterReadExchange (${afterRes.outcome}/${after.status}) did not prove deletion`, evPub)
     }
   }
-
   const endWindow = mode === 'read' ? probe : input.afterReadExchange!
   const excluded = new Set([anchor.exchangeId, probe.exchangeId, ...(input.afterReadExchange ? [input.afterReadExchange.exchangeId] : [])])
-  for (const ex of input.transcript ?? []) {
-    if (excluded.has(ex.exchangeId) || isAnon(ex) || normStr(ex.actorTenant) !== victimTenant || !isBetweenSeq(ex, anchor, endWindow)) continue
+  for (const ex of input.transcript) {
+    if (excluded.has(ex.exchangeId) || !isBetweenSeq(ex, anchor, endWindow)) continue
     const exReq = decodeProtocolRequest(toProtoReq(ex)), exRes = decodeProtocolResponse(exReq, toProtoRes(ex))
-    if (exRes.outcome !== 'ok') continue
     if (isShareOrGrantExchange(ex, exReq)) {
-      return fail('intervening_victim_share_or_grant', `victim share/grant ${ex.exchangeId} invalidated isolation`, { ...evPub, interveningShareFree: false })
+      return fail('intervening_share_or_grant', `share/grant ${ex.exchangeId} invalidated isolation`, { ...evPub, interveningShareFree: false })
     }
-    if ((mode === 'write' || mode === 'delete') && !exReq.isReadOperation) {
-      return fail('intervening_victim_mutation', `victim mutation ${ex.exchangeId} occurred between readbacks`, { ...evPub, interveningShareFree: false })
+    if (exRes.outcome !== 'ok') continue
+    if (mode === 'read') {
+      const sameObject = sameBasePath(ex.path, probe.path) && queryKey(ex) === queryKey(probe)
+        && (exReq.transport === 'rest' || safeSerialize(ex.requestBody ?? null) === safeSerialize(probe.requestBody ?? null))
+      if (!exReq.isReadOperation && sameObject) {
+        return fail('intervening_victim_mutation', `mutation ${ex.exchangeId} touched the probed object before the read`,
+          { ...evPub, interveningShareFree: false })
+      }
+    } else if (!exReq.isReadOperation) {
+      return fail('intervening_mutation', `mutation ${ex.exchangeId} occurred between readbacks`, { ...evPub, interveningShareFree: false })
     }
   }
-
-  const controlId = findDeniedControl(
-    [...(input.controlExchanges ?? []), ...allAnon], probe, anchor, probeReq, victimTenant, attackerTenant, input.victimCanary, mode,
-  )
+  const controlId = findDeniedControl([...(input.controlExchanges ?? []), ...allAnon], probe, anchor, probeReq,
+    victimTenant, attackerTenant, input.victimCanary, mode)
   if (!controlId) {
-    return fail('missing_same_operation_denied_control', `no denied/not_found same-operation control for ${probeReq.operationKey}`, {
+    return fail('missing_same_operation_denied_control', `no denied/not_found same-object control for ${probeReq.operationKey}`, {
       ...evPub, controlExchangeId: null, interveningShareFree: true,
     })
   }
-
   return {
-    confirmed: true, oracleId: 'tenancy_canary', mode, transport: probeReq.transport,
-    operationKey: probeReq.operationKey, rejectedBy: null,
+    confirmed: true, oracleId: 'tenancy_canary', mode, transport: probeReq.transport, operationKey: probeReq.operationKey, rejectedBy: null,
     reason: `Confirmed cross-tenant ${mode} (${attackerTenant} -> ${victimTenant}) on ${probeReq.operationKey} via host-minted 128-bit canary`,
     evidence: emptyEvidence({ ...evPub, controlExchangeId: controlId, interveningShareFree: true }),
   }

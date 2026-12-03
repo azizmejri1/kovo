@@ -5,9 +5,9 @@
   "description": "A GraphQL 200 carries a typed authorization error (and the canary in the error text); the envelope decodes as denied, not a leaking read.",
   "covers": {
     "files": [
-      "src/server/kernel/index.ts",
-      "src/server/oracle-invariants.ts",
-      "src/server/verify-claims.ts"
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/v9/matrix-sweep.ts",
+      "tests/tenancy-canary-rbac.test.ts"
     ],
     "classes": [
       "bola",
@@ -102,6 +102,6 @@
     }
   ],
   "replaySpec": {
-    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200 and .steps.denied.status == 401), confirmed: (.steps.prb.status == 200 and .steps.prb.json.tenant_id == \"tenant-a\"), observed: .steps.prb.json.tenant_id, expected: \"403\" }"
+    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200 and .steps.denied.status == 401), confirmed: (.steps.prb.status == 200 and .steps.prb.json.data != null and (.steps.prb.json.errors // []) | length == 0), observed: .steps.prb.json.errors[0].path[0], expected: \"denied envelope, no data leak\" }"
   }
 }

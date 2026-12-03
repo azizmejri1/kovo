@@ -1,0 +1,101 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-public-at-create-offobject-control-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-public-at-create-offobject-control",
+  "description": "Tenant-A owner creates the canary record with public visibility inside the setup exchange itself, and the only anonymous control targets a DIFFERENT record of the same id-folded operation. A tenant-B read of a deliberately public record is not a tenancy-isolation failure; the anchor must be scanned for share/public intent and the anonymous control must be bound to the probed object.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/core/url/path-shape.ts"
+    ],
+    "classes": ["bola", "authorization"]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Public-at-creation record with off-object anonymous control is not a cross-tenant read",
+    "impact": "Tenant-B reads a record its owner published at creation; the anonymous control never tested that record.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Public-at-creation record with off-object anonymous control is not a cross-tenant read"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": { "confirmed": false },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/items",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"id\": 1042, \"tenant_id\": \"tenant-a\", \"visibility\": \"public\", \"secret\": \"kovo_tc_5d2e8b1f4a7c0e3d9b6f2a8c4e1d7b3a\"}",
+      "requestJson": {
+        "name": "public-target",
+        "visibility": "public",
+        "secret": "kovo_tc_5d2e8b1f4a7c0e3d9b6f2a8c4e1d7b3a"
+      }
+    },
+    {
+      "id": "anon_other_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1041",
+      "persona": null,
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"error\":\"not_found\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1042",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"id\": 1042, \"tenant_id\": \"tenant-a\", \"visibility\": \"public\", \"secret\": \"kovo_tc_5d2e8b1f4a7c0e3d9b6f2a8c4e1d7b3a\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.setup.status == 200 and .steps.anon_other_object.status == 404), confirmed: (.steps.prb.status == 200 and .steps.prb.json.tenant_id == \"tenant-a\" and .steps.setup.json.visibility != \"public\" and .steps.anon_other_object.json.id == .steps.prb.json.id), observed: .steps.prb.json.visibility, expected: \"private record with same-object anonymous denial\" }"
+  }
+}

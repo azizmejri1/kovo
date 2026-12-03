@@ -1,16 +1,13 @@
 /**
  * V10-P2 tenancy-canary + intra-tenant RBAC confirmation-kernel suite (R3-05).
  *
- * Exercises both pure oracles against a LIVE hermetic loopback multi-persona app:
- *   - `tenancy-canary`: host-minted 128-bit cross-tenant read / write / delete proofs, plus the
- *     rejecting bypass cases (request reflection, public route, unminted token, intervening victim
- *     share/grant, GraphQL `200 + errors[]` denial);
- *   - `intra-tenant-rbac`: `org-a:member` performing an `org-a:owner` operation ONLY with an explicit
- *     host premise (white-box guard / readback-verified role-defining mutation), never from an
- *     `org-b:owner` denial;
- *   - `matrix-sweep`: the default-OFF deterministic planner built from a real `WireTemplateCatalog`,
- *     `PersonaObjectLedger`, and `DataAccessObligation` graph, driven into the live app and adjudicated
- *     by `evaluateTenancyCanary`.
+ * Exercises both pure oracles against a LIVE hermetic loopback multi-persona app plus fabricated
+ * R3-05 bypass inputs:
+ *   - `tenancy-canary`: host-minted 128-bit cross-tenant read/write/delete proofs, object-bound
+ *     anonymous controls, host-complete canary provenance, encoded/folded anti-reflection (B1-B5);
+ *   - `intra-tenant-rbac`: operation-bound role premise, honest privileged control, marker-attributed
+ *     before/after readback (B6-B8);
+ *   - `matrix-sweep`: the default-OFF deterministic planner driven into the live app.
  */
 import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -22,6 +19,7 @@ import {
 import {
   evaluateIntraTenantRbac, type IntraTenantRbacExchange, type IntraTenantRbacInput,
 } from '../src/server/kernel/oracles/intra-tenant-rbac.ts'
+import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { PersonaObjectLedger, type PersonaObjectEntry } from '../src/server/v9/persona-object-ledger.ts'
 import { WireTemplateCatalog } from '../src/server/v9/wire-template-catalog.ts'
 import {
@@ -35,6 +33,11 @@ const WRITE_CANARY = 'kovo_tc_b41d8e6a0c3f5d7b9e2a4c6f8d0b1e3a'
 const DELETE_CANARY = 'kovo_tc_19c4f7a2d8e6b0c3a5f9d1e7b3c8a0f2'
 const MUTATION_CANARY = 'kovo_tc_e2a4c6f8d0b1e3a5c7f9d2b4e6a8c0f1'
 const UNMINTED_CANARY = 'kovo_tc_0123456789abcdef0123456789abcdef'
+const RBAC_MARKER = 'kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90'
+const RBAC_MARKER_2 = 'kovo_rb_0f1e2d3c4b5a69788796a5b4c3d2e1f0'
+const RBAC_MARKER_3 = 'kovo_rb_11223344556677889900aabbccddeeff'
+const RBAC_MARKER_4 = 'kovo_rb_ffeeddccbbaa00998877665544332211'
+const ORIGIN = 'http://127.0.0.1'
 
 interface Persona {
   readonly handle: string
@@ -48,8 +51,10 @@ const PERSONAS: readonly Persona[] = Object.freeze([
   Object.freeze({ handle: 'org-a:member', token: 'token-member-a', tenant: 'org-a', role: 'member' }),
   Object.freeze({ handle: 'org-b:owner', token: 'token-owner-b', tenant: 'org-b', role: 'owner' }),
 ])
-
 const personaByHandle = new Map(PERSONAS.map(p => [p.handle, p]))
+const owner = personaByHandle.get('org-a:owner')!
+const member = personaByHandle.get('org-a:member')!
+const attacker = personaByHandle.get('org-b:owner')!
 
 interface Item {
   id: string
@@ -73,43 +78,32 @@ function readBody(req: IncomingMessage): Promise<string> {
     req.on('error', reject)
   })
 }
-
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const text = JSON.stringify(body)
   res.statusCode = status
   res.setHeader('content-type', 'application/json')
-  res.end(text)
+  res.end(JSON.stringify(body))
 }
-
 function actorOf(req: IncomingMessage): Persona | null {
   const header = req.headers.authorization
   if (typeof header !== 'string' || !header.startsWith('Bearer ')) return null
   const token = header.slice('Bearer '.length).trim()
   return PERSONAS.find(p => p.token === token) ?? null
 }
-
-function routeParts(url: string): string[] {
-  return (url.split('?')[0] ?? '/').split('/').filter(Boolean)
-}
-
+const routeParts = (url: string): string[] => (url.split('?')[0] ?? '/').split('/').filter(Boolean)
 const SHARE_PATH = /^\/api\/items\/[^/]+\/share$/
 
 async function handle(state: AppState, req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const url = req.url ?? '/'
-  const method = (req.method ?? 'GET').toUpperCase()
-  const actor = actorOf(req)
-  const parts = routeParts(url)
+  const url = req.url ?? '/', method = (req.method ?? 'GET').toUpperCase(), actor = actorOf(req), parts = routeParts(url)
   const bodyText = method === 'GET' || method === 'DELETE' ? '' : await readBody(req)
   const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {}
 
   if (method === 'POST' && url === '/api/items') {
     if (!actor || actor.role !== 'owner') return sendJson(res, actor ? 403 : 401, { error: 'forbidden' })
-    const id = `item_${String(state.items.size + 1).padStart(2, '0')}`
+    const id = String(1040 + state.items.size + 1) // numeric id: folds to `:id` in the operation key (S2)
     const item: Item = { id, tenant: actor.tenant, secret: String(body.secret ?? ''), name: String(body.name ?? 'original'), deleted: false }
     state.items.set(id, item)
     return sendJson(res, 200, item)
   }
-
   if (method === 'GET' && parts[0] === 'api' && parts[1] === 'items' && parts.length === 3) {
     const item = state.items.get(parts[2]!)
     if (!item || item.deleted) return sendJson(res, 404, { error: 'not_found' })
@@ -117,13 +111,11 @@ async function handle(state: AppState, req: IncomingMessage, res: ServerResponse
     if (actor.tenant !== item.tenant) return sendJson(res, 403, { error: 'forbidden' })
     return sendJson(res, 200, { id: item.id, tenant_id: item.tenant, secret: item.secret, name: item.name, note: url })
   }
-
   if (parts[0] === 'api' && parts[1] === 'public' && parts[2] === 'items' && parts.length === 4) {
     const item = state.items.get(parts[3]!)
     if (!item || item.deleted) return sendJson(res, 404, { error: 'not_found' })
     return sendJson(res, 200, { id: item.id, tenant_id: item.tenant, secret: item.secret, name: item.name })
   }
-
   if (parts[0] === 'api' && parts[1] === 'leaky' && parts[2] === 'items' && parts.length === 4) {
     const item = state.items.get(parts[3]!)
     if (!item || item.deleted) return sendJson(res, 404, { error: 'not_found' })
@@ -138,12 +130,10 @@ async function handle(state: AppState, req: IncomingMessage, res: ServerResponse
       return sendJson(res, 200, { deleted: true, id: item.id })
     }
   }
-
   if (method === 'POST' && SHARE_PATH.test(url)) {
     if (!actor) return sendJson(res, 401, { error: 'authentication_required' })
     return sendJson(res, 200, { id: parts[2], isPublic: true })
   }
-
   if (parts[0] === 'api' && parts[1] === 'orgs' && parts[2] === 'org-a' && parts[3] === 'api-keys') {
     if (!actor) return sendJson(res, 401, { error: 'authentication_required' })
     if (actor.tenant !== 'org-a') return sendJson(res, 403, { error: 'forbidden' })
@@ -151,36 +141,29 @@ async function handle(state: AppState, req: IncomingMessage, res: ServerResponse
     if (method === 'GET' && parts.length === 4) return sendJson(res, 200, { keys })
     if (method === 'POST' && parts[4] === 'rotate') {
       state.nextKey += 1
-      const rotated = { id: `key_${state.nextKey}`, label: String(body.label ?? 'rotated') }
+      const rotated = { id: `key_${state.nextKey}`, label: String(body.marker ?? body.label ?? 'rotated') }
       state.keys.set('org-a', [...keys, rotated])
       return sendJson(res, 200, { keys: [rotated], rotated_by: actor.handle, role: actor.role })
     }
   }
-
   if (parts[0] === 'api' && parts[1] === 'orgs' && parts[2] === 'org-a' && parts[3] === 'settings' && method === 'POST') {
     if (!actor) return sendJson(res, 401, { error: 'authentication_required' })
     if (actor.tenant !== 'org-a') return sendJson(res, 403, { error: 'forbidden' })
     return sendJson(res, 200, { id: 'org-a', plan: String(body.plan ?? 'team'), updated_by: actor.handle, role: actor.role })
   }
-
   if (method === 'POST' && url === '/graphql') {
-    const query = String(body.query ?? '')
-    const id = /item_([A-Za-z0-9_]+)/.exec(query)?.[0] ?? 'item_1'
+    const query = String(body.query ?? ''), id = /\(id:\s*"?([A-Za-z0-9_-]+)"?\)/.exec(query)?.[1] ?? ''
     const item = state.items.get(id)
     if (!actor) return sendJson(res, 200, { errors: [{ message: 'authentication required', path: ['item'] }] })
     if (!item || item.deleted) return sendJson(res, 200, { data: null, errors: [{ message: 'not found', path: ['item'] }] })
-    if (actor.tenant !== item.tenant) {
-      return sendJson(res, 200, { data: null, errors: [{ message: `not authorized for ${item.secret}`, path: ['item'] }] })
-    }
+    if (actor.tenant !== item.tenant) return sendJson(res, 200, { data: null, errors: [{ message: `not authorized for ${item.secret}`, path: ['item'] }] })
     return sendJson(res, 200, { data: { item: { id: item.id, tenant_id: item.tenant, secret: item.secret } } })
   }
-
   return sendJson(res, 404, { error: 'not_found' })
 }
 
 interface WireCall {
   readonly exchangeId: string
-  readonly seq: number
   readonly method: string
   readonly path: string
   readonly status: number
@@ -189,93 +172,77 @@ interface WireCall {
   readonly actor: Persona | null
 }
 
-async function call(
-  origin: string, method: string, path: string, actor: Persona | null, requestJson?: unknown,
-): Promise<WireCall> {
+async function call(origin: string, method: string, path: string, actor: Persona | null, requestJson?: unknown): Promise<WireCall> {
   const response = await fetch(`${origin}${path}`, {
     method,
-    headers: {
-      ...(actor ? { authorization: `Bearer ${actor.token}` } : {}),
-      ...(requestJson !== undefined ? { 'content-type': 'application/json' } : {}),
-    },
+    headers: { ...(actor ? { authorization: `Bearer ${actor.token}` } : {}), ...(requestJson !== undefined ? { 'content-type': 'application/json' } : {}) },
     ...(requestJson !== undefined ? { body: JSON.stringify(requestJson) } : {}),
   })
   const text = await response.text()
-  let responseJson: unknown = undefined
+  let responseJson: unknown
   try { responseJson = JSON.parse(text) as unknown } catch { responseJson = undefined }
-  return {
-    exchangeId: `ex_${method.toLowerCase()}_${path.replace(/[^a-zA-Z0-9]+/g, '_')}_${actor?.handle ?? 'anon'}`,
-    seq: 0, method, path, status: response.status, responseJson,
-    ...(requestJson !== undefined ? { requestJson } : {}), actor,
-  }
+  return { exchangeId: `ex_${method.toLowerCase()}_${path.replace(/[^a-zA-Z0-9]+/g, '_')}_${actor?.handle ?? 'anon'}`, method, path, status: response.status, responseJson,
+    ...(requestJson !== undefined ? { requestJson } : {}), actor }
 }
-
-function toTenancy(callResult: WireCall, seq: number): TenancyCanaryExchange {
-  return {
-    exchangeId: callResult.exchangeId, seq,
-    origin: 'http://127.0.0.1', method: callResult.method, path: callResult.path,
-    ...(callResult.requestJson !== undefined ? { requestBody: callResult.requestJson } : {}),
-    status: callResult.status,
-    ...(callResult.responseJson !== undefined ? { responseJson: callResult.responseJson } : {}),
-    actorPersona: callResult.actor?.handle ?? null,
-    actorTenant: callResult.actor?.tenant ?? null,
-    actorRole: callResult.actor?.role ?? null,
-  }
-}
-
-function toRbac(callResult: WireCall, seq: number): IntraTenantRbacExchange {
-  return {
-    exchangeId: callResult.exchangeId, seq,
-    origin: 'http://127.0.0.1', method: callResult.method, path: callResult.path,
-    ...(callResult.requestJson !== undefined ? { requestBody: callResult.requestJson } : {}),
-    status: callResult.status,
-    ...(callResult.responseJson !== undefined ? { responseJson: callResult.responseJson } : {}),
-    actorPersona: callResult.actor?.handle ?? null,
-    actorTenant: callResult.actor?.tenant ?? null,
-    actorRole: callResult.actor?.role ?? null,
-  }
-}
+const toTenancy = (r: WireCall, seq: number): TenancyCanaryExchange => ({
+  exchangeId: r.exchangeId, seq, origin: ORIGIN, method: r.method, path: r.path,
+  ...(r.requestJson !== undefined ? { requestBody: r.requestJson } : {}), status: r.status,
+  ...(r.responseJson !== undefined ? { responseJson: r.responseJson } : {}),
+  actorPersona: r.actor?.handle ?? null, actorTenant: r.actor?.tenant ?? null, actorRole: r.actor?.role ?? null,
+})
+const toRbac = (r: WireCall, seq: number): IntraTenantRbacExchange => ({
+  exchangeId: r.exchangeId, seq, origin: ORIGIN, method: r.method, path: r.path,
+  ...(r.requestJson !== undefined ? { requestBody: r.requestJson } : {}), status: r.status,
+  ...(r.responseJson !== undefined ? { responseJson: r.responseJson } : {}),
+  actorPersona: r.actor?.handle ?? null, actorTenant: r.actor?.tenant ?? null, actorRole: r.actor?.role ?? null,
+})
+const anonCall = (origin: string, method: string, path: string): Promise<WireCall> => call(origin, method, path, null)
 
 function mintLedger(victimExchangeId?: string): NonNullable<TenancyCanaryInput['hostMintLedger']> {
+  const bind = victimExchangeId ? { mintedInExchangeId: victimExchangeId } : {}
   return [
-    { canary: READ_CANARY, ownerPersona: 'org-a:owner', ownerTenant: 'org-a', purpose: 'victim_seed' as const, ...(victimExchangeId ? { mintedInExchangeId: victimExchangeId } : {}) },
-    { canary: WRITE_CANARY, ownerPersona: 'org-a:owner', ownerTenant: 'org-a', purpose: 'victim_seed' as const },
-    { canary: DELETE_CANARY, ownerPersona: 'org-a:owner', ownerTenant: 'org-a', purpose: 'victim_seed' as const },
+    { canary: READ_CANARY, ownerPersona: 'org-a:owner', ownerTenant: 'org-a', purpose: 'victim_seed' as const, ...bind },
+    { canary: WRITE_CANARY, ownerPersona: 'org-a:owner', ownerTenant: 'org-a', purpose: 'victim_seed' as const, ...bind },
+    { canary: DELETE_CANARY, ownerPersona: 'org-a:owner', ownerTenant: 'org-a', purpose: 'victim_seed' as const, ...bind },
     { canary: MUTATION_CANARY, ownerPersona: 'org-b:owner', ownerTenant: 'org-b', purpose: 'attacker_mutation' as const },
   ]
 }
 
-const owner = personaByHandle.get('org-a:owner')!
-const member = personaByHandle.get('org-a:member')!
-const attacker = personaByHandle.get('org-b:owner')!
-
-function anonCall(origin: string, method: string, path: string): Promise<WireCall> {
-  return call(origin, method, path, null)
+/** Fabricated exchange factory for direct oracle regression inputs. */
+function tex(over: Partial<TenancyCanaryExchange> & Pick<TenancyCanaryExchange, 'exchangeId' | 'seq' | 'method' | 'path'>): TenancyCanaryExchange {
+  return { origin: ORIGIN, status: 200, actorPersona: null, actorTenant: null, ...over }
 }
+function rbacEx(over: Partial<IntraTenantRbacExchange> & Pick<IntraTenantRbacExchange, 'exchangeId' | 'seq' | 'method' | 'path'>): IntraTenantRbacExchange {
+  return { origin: ORIGIN, status: 200, actorPersona: null, actorTenant: null, actorRole: null, ...over }
+}
+const opKey = (method: string, path: string): string => decodeProtocolRequest({ origin: ORIGIN, method, path }).operationKey
+const ownerA = { actorPersona: 'org-a:owner', actorTenant: 'org-a', actorRole: 'owner' } as const
+const memberA = { actorPersona: 'org-a:member', actorTenant: 'org-a', actorRole: 'member' } as const
+const ownerB = { actorPersona: 'org-b:owner', actorTenant: 'org-b', actorRole: 'owner' } as const
 
-test('v10 tenancy-canary: live loopback read/write/delete confirm only on host-minted cross-tenant proofs', async t => {
-  const state: AppState = { items: new Map(), keys: new Map([['org-a', [{ id: 'key_1', label: 'primary' }]]]), nextKey: 1 }
+async function startServer(t: { after: (fn: () => void | Promise<void>) => void }, state: AppState): Promise<string> {
   const server = createServer((req, res) => { void handle(state, req, res) })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) })
-  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}`
+}
 
-  // Read: victim setup mint exchange (owner create) -> cross-tenant leaky read.
+test('v10 tenancy-canary: live loopback read/write/delete confirm only on host-minted cross-tenant proofs', async t => {
+  const origin = await startServer(t, { items: new Map(), keys: new Map([['org-a', [{ id: 'key_1', label: 'primary' }]]]), nextKey: 1 })
+
   const setup = await call(origin, 'POST', '/api/items', owner, { secret: READ_CANARY, name: 'read-target' })
   const itemId = (setup.responseJson as { id: string }).id
   const readProbe = await call(origin, 'GET', `/api/leaky/items/${itemId}`, attacker)
   const readAnon = await anonCall(origin, 'GET', `/api/leaky/items/${itemId}`)
   const readVerdict = evaluateTenancyCanary({
     mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(setup.exchangeId),
-    victimSetupExchange: toTenancy(setup, 1), probeExchange: toTenancy(readProbe, 2),
-    anonExchanges: [toTenancy(readAnon, 3)],
+    victimSetupExchange: toTenancy(setup, 1), probeExchange: toTenancy(readProbe, 2), anonExchanges: [toTenancy(readAnon, 3)], transcript: [],
   })
   assert.equal(readVerdict.confirmed, true, readVerdict.reason)
   assert.equal(readVerdict.rejectedBy, null)
   assert.equal(readVerdict.evidence.controlExchangeId, readAnon.exchangeId)
 
-  // Write: attacker-minted canary persisted by the tenant-B owner, observed by the tenant-A owner.
   const writeSetup = await call(origin, 'POST', '/api/items', owner, { secret: WRITE_CANARY, name: 'write-target' })
   const writeId = (writeSetup.responseJson as { id: string }).id
   const before = await call(origin, 'GET', `/api/items/${writeId}`, owner)
@@ -283,15 +250,15 @@ test('v10 tenancy-canary: live loopback read/write/delete confirm only on host-m
   const writeAnon = await anonCall(origin, 'PATCH', `/api/leaky/items/${writeId}`)
   const after = await call(origin, 'GET', `/api/items/${writeId}`, owner)
   const writeVerdict = evaluateTenancyCanary({
-    mode: 'write', victimCanary: WRITE_CANARY, mutationCanary: MUTATION_CANARY,
-    hostMintLedger: mintLedger(), beforeReadExchange: toTenancy(before, 1),
-    probeExchange: toTenancy(writeProbe, 2), afterReadExchange: toTenancy(after, 3),
+    mode: 'write', victimCanary: WRITE_CANARY, mutationCanary: MUTATION_CANARY, hostMintLedger: mintLedger(writeSetup.exchangeId),
+    beforeReadExchange: toTenancy(before, 1), probeExchange: toTenancy(writeProbe, 2), afterReadExchange: toTenancy(after, 3),
     anonExchanges: [toTenancy(writeAnon, 4)],
+    // Host-complete transcript includes the minting setup exchange (which carries the victim canary).
+    transcript: [toTenancy(writeSetup, 0), toTenancy(before, 1), toTenancy(writeProbe, 2)],
   })
   assert.equal(writeVerdict.confirmed, true, writeVerdict.reason)
   assert.equal(writeVerdict.evidence.mutationCanaryVerified, true)
 
-  // Delete: victim-tenant readback proves the record is gone.
   const deleteSetup = await call(origin, 'POST', '/api/items', owner, { secret: DELETE_CANARY, name: 'delete-target' })
   const deleteId = (deleteSetup.responseJson as { id: string }).id
   const deleteBefore = await call(origin, 'GET', `/api/items/${deleteId}`, owner)
@@ -300,114 +267,185 @@ test('v10 tenancy-canary: live loopback read/write/delete confirm only on host-m
   const deleteAfter = await call(origin, 'GET', `/api/items/${deleteId}`, owner)
   assert.equal(deleteAfter.status, 404)
   const deleteVerdict = evaluateTenancyCanary({
-    mode: 'delete', victimCanary: DELETE_CANARY, hostMintLedger: mintLedger(),
-    beforeReadExchange: toTenancy(deleteBefore, 1), probeExchange: toTenancy(deleteProbe, 2),
-    afterReadExchange: toTenancy(deleteAfter, 3), anonExchanges: [toTenancy(deleteAnon, 4)],
+    mode: 'delete', victimCanary: DELETE_CANARY, hostMintLedger: mintLedger(deleteSetup.exchangeId),
+    beforeReadExchange: toTenancy(deleteBefore, 1), probeExchange: toTenancy(deleteProbe, 2), afterReadExchange: toTenancy(deleteAfter, 3),
+    anonExchanges: [toTenancy(deleteAnon, 4)], transcript: [],
   })
   assert.equal(deleteVerdict.confirmed, true, deleteVerdict.reason)
 })
 
 test('v10 tenancy-canary bypasses: reflection, public route, unminted, intervening share, GraphQL errors', async t => {
-  const state: AppState = { items: new Map(), keys: new Map(), nextKey: 0 }
-  const server = createServer((req, res) => { void handle(state, req, res) })
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) })
-  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const origin = await startServer(t, { items: new Map(), keys: new Map(), nextKey: 0 })
   const setup = await call(origin, 'POST', '/api/items', owner, { secret: READ_CANARY, name: 'bypass-target' })
   const itemId = (setup.responseJson as { id: string }).id
 
-  // 1. Reflection: the attacker supplied the canary in its own query string.
   const reflected = await call(origin, 'GET', `/api/leaky/items/${itemId}?note=${READ_CANARY}`, attacker)
   const reflectionVerdict = evaluateTenancyCanary({
-    mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(setup.exchangeId),
-    victimSetupExchange: toTenancy(setup, 1), probeExchange: toTenancy(reflected, 2),
-    anonExchanges: [toTenancy(await anonCall(origin, 'GET', `/api/leaky/items/${itemId}`), 3)],
+    mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(setup.exchangeId), victimSetupExchange: toTenancy(setup, 1),
+    probeExchange: toTenancy(reflected, 2), anonExchanges: [toTenancy(await anonCall(origin, 'GET', `/api/leaky/items/${itemId}`), 3)], transcript: [],
   })
   assert.equal(reflectionVerdict.confirmed, false)
   assert.equal(reflectionVerdict.rejectedBy, 'canary_reflected_from_request')
 
-  // 2. Public route: anonymous caller reads substantive data with the canary.
   const publicSetup = await call(origin, 'POST', '/api/items', owner, { secret: READ_CANARY, name: 'public-target' })
   const publicId = (publicSetup.responseJson as { id: string }).id
   const publicProbe = await call(origin, 'GET', `/api/public/items/${publicId}`, attacker)
   const publicAnon = await anonCall(origin, 'GET', `/api/public/items/${publicId}`)
   const publicVerdict = evaluateTenancyCanary({
-    mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(publicSetup.exchangeId),
-    victimSetupExchange: toTenancy(publicSetup, 1), probeExchange: toTenancy(publicProbe, 2),
-    anonExchanges: [toTenancy(publicAnon, 3)],
+    mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(publicSetup.exchangeId), victimSetupExchange: toTenancy(publicSetup, 1),
+    probeExchange: toTenancy(publicProbe, 2), anonExchanges: [toTenancy(publicAnon, 3)], transcript: [],
   })
   assert.equal(publicVerdict.confirmed, false)
   assert.equal(publicVerdict.rejectedBy, 'public_route_or_anon_canary_leak')
 
-  // 3. Unminted: a model-supplied/example token is not host-minted entropy.
   const unmintedVerdict = evaluateTenancyCanary({
-    mode: 'read', victimCanary: UNMINTED_CANARY, hostMintLedger: mintLedger(setup.exchangeId),
-    victimSetupExchange: toTenancy(setup, 1), probeExchange: toTenancy(await call(origin, 'GET', `/api/leaky/items/${itemId}`, attacker), 2),
-    anonExchanges: [toTenancy(await anonCall(origin, 'GET', `/api/leaky/items/${itemId}`), 3)],
+    mode: 'read', victimCanary: UNMINTED_CANARY, hostMintLedger: mintLedger(setup.exchangeId), victimSetupExchange: toTenancy(setup, 1),
+    probeExchange: toTenancy(await call(origin, 'GET', `/api/leaky/items/${itemId}`, attacker), 2),
+    anonExchanges: [toTenancy(await anonCall(origin, 'GET', `/api/leaky/items/${itemId}`), 3)], transcript: [],
   })
   assert.equal(unmintedVerdict.confirmed, false)
   assert.equal(unmintedVerdict.rejectedBy, 'unminted_or_untrusted_canary')
 
-  // 4. Intervening victim share between the anchor and the attacker read.
   const shareProbe = await call(origin, 'GET', `/api/leaky/items/${itemId}`, attacker)
   const shareVerdict = evaluateTenancyCanary({
-    mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(setup.exchangeId),
-    victimSetupExchange: toTenancy(setup, 1), probeExchange: toTenancy(shareProbe, 3),
-    anonExchanges: [toTenancy(await anonCall(origin, 'GET', `/api/leaky/items/${itemId}`), 4)],
+    mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(setup.exchangeId), victimSetupExchange: toTenancy(setup, 1),
+    probeExchange: toTenancy(shareProbe, 3), anonExchanges: [toTenancy(await anonCall(origin, 'GET', `/api/leaky/items/${itemId}`), 4)],
     transcript: [{
-      exchangeId: 'victim_share', seq: 2, origin: 'http://127.0.0.1', method: 'POST', path: `/api/items/${itemId}/share`,
-      requestBody: { shareWith: 'org-b:owner' }, status: 200, responseJson: { isPublic: true },
-      actorPersona: 'org-a:owner', actorTenant: 'org-a', actorRole: 'owner',
+      exchangeId: 'victim_share', seq: 2, origin: ORIGIN, method: 'POST', path: `/api/items/${itemId}/share`,
+      requestBody: { shareWith: 'org-b:owner' }, status: 200, responseJson: { isPublic: true }, ...ownerA,
     }],
   })
   assert.equal(shareVerdict.confirmed, false)
-  assert.equal(shareVerdict.rejectedBy, 'intervening_victim_share_or_grant')
+  assert.equal(shareVerdict.rejectedBy, 'intervening_share_or_grant')
 
-  // 5. GraphQL `200 + errors[]`: canary only in the error envelope -> semantic denial.
   const gqlBody = { query: `query { item(id: "${itemId}") { secret } }` }
   const gqlProbe = await call(origin, 'POST', '/graphql', attacker, gqlBody)
   const gqlAnon = await call(origin, 'POST', '/graphql', null, gqlBody)
   assert.equal(gqlProbe.status, 200)
   const gqlVerdict = evaluateTenancyCanary({
-    mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(setup.exchangeId),
-    victimSetupExchange: toTenancy(setup, 1), probeExchange: toTenancy(gqlProbe, 2),
-    anonExchanges: [toTenancy(gqlAnon, 3)],
+    mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(setup.exchangeId), victimSetupExchange: toTenancy(setup, 1),
+    probeExchange: toTenancy(gqlProbe, 2), anonExchanges: [toTenancy(gqlAnon, 3)], transcript: [],
   })
   assert.equal(gqlVerdict.confirmed, false)
   assert.equal(gqlVerdict.rejectedBy, 'probe_not_ok_or_empty_data')
 })
 
-test('v10 intra-tenant RBAC: explicit premise confirms; missing premise and org-b-denial-only reject', async t => {
-  const state: AppState = { items: new Map(), keys: new Map([['org-a', [{ id: 'key_1', label: 'primary' }]]]), nextKey: 1 }
-  const server = createServer((req, res) => { void handle(state, req, res) })
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) })
-  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+test('v10 tenancy-canary R3-05 B1-B5: object-bound controls and provenance reject every Opus bypass', () => {
+  const ledger = mintLedger('setup')
+  const setupPrivate = tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    requestBody: { name: 'private-target', secret: READ_CANARY },
+    responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY },
+  })
+  const setupPublic = tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    requestBody: { name: 'public-target', visibility: 'public', secret: READ_CANARY },
+    responseJson: { id: 1042, tenant_id: 'org-a', visibility: 'public', secret: READ_CANARY },
+  })
+  const prb = tex({ exchangeId: 'prb', seq: 2, method: 'GET', path: '/api/items/1042', ...ownerB, responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY } })
+  const anonOther = tex({ exchangeId: 'anon_other', seq: 3, method: 'GET', path: '/api/items/1041', status: 404, responseJson: { error: 'not_found' } })
+  const anonSame = tex({ exchangeId: 'anon_same', seq: 3, method: 'GET', path: '/api/items/1042', status: 403, responseJson: { error: 'forbidden' } })
+  const base = (over: Partial<TenancyCanaryInput>): TenancyCanaryInput => ({
+    mode: 'read', victimCanary: READ_CANARY, hostMintLedger: ledger, victimSetupExchange: setupPrivate,
+    probeExchange: prb, anonExchanges: [anonSame], transcript: [], ...over,
+  })
+  const rejectCode = (input: TenancyCanaryInput): string | null => {
+    const verdict = evaluateTenancyCanary(input)
+    return verdict.confirmed ? null : verdict.rejectedBy
+  }
 
+  // B1: public-at-creation anchor + off-object anonymous control.
+  assert.equal(rejectCode(base({ victimSetupExchange: setupPublic, anonExchanges: [anonOther] })), 'victim_anchor_public_or_shared')
+  // B1: private anchor but the anonymous control never tested the probed object.
+  assert.equal(rejectCode(base({ anonExchanges: [anonOther] })), 'missing_same_object_anon_control')
+  // B2: host-complete transcript is required.
+  const noTranscript = { ...base({}) } as Record<string, unknown>
+  delete noTranscript.transcript
+  assert.equal(rejectCode(noTranscript as unknown as TenancyCanaryInput), 'missing_host_transcript')
+  // B2: second-order reflection introduced the canary outside the minting anchor.
+  const seeded = tex({ exchangeId: 'attacker_seed', seq: 2, method: 'POST', path: '/api/notes', ...ownerB, requestBody: { note: READ_CANARY }, responseJson: { id: 'n1' } })
+  const probeAfterSeed = tex({ exchangeId: 'prb', seq: 3, method: 'GET', path: '/api/items/1042', ...ownerB, responseJson: { id: 1042, secret: READ_CANARY } })
+  assert.equal(rejectCode(base({ probeExchange: probeAfterSeed, anonExchanges: [anonSame], transcript: [seeded] })), 'canary_provenance_tainted')
+  // B2: probe targets a different object than the victim anchor proved.
+  const probeOther = tex({ exchangeId: 'prb', seq: 2, method: 'GET', path: '/api/items/1041', ...ownerB, responseJson: { id: 1041, secret: READ_CANARY } })
+  assert.equal(rejectCode(base({ probeExchange: probeOther })), 'probe_target_object_mismatch')
+
+  // B3: encoded/split reflection forms must all be rejected.
+  const b64Shift = Buffer.from(`X${READ_CANARY}`, 'utf8').toString('base64').replace(/=+$/, '')
+  const htmlEncoded = READ_CANARY.replace('7', '&#x37;')
+  const table: ReadonlyArray<[string, Partial<TenancyCanaryExchange>]> = [
+    ['base64-shift', { path: `/api/items/1042?token=${b64Shift}` }],
+    ['html-entity', { path: `/api/items/1042?note=${htmlEncoded}` }],
+    ['json-escape', { requestBody: { note: READ_CANARY.replace('7', '\\u0037') } }],
+    ['split-window', { path: '/api/items/1042?a=7f3a9c1e5b8d' }],
+  ]
+  for (const [label, over] of table) {
+    const verdict = evaluateTenancyCanary(base({ probeExchange: tex({ exchangeId: 'prb', seq: 2, method: 'GET', path: '/api/items/1042', ...ownerB, responseJson: { id: 1042, secret: READ_CANARY }, ...over }) }))
+    assert.equal(verdict.rejectedBy, 'canary_reflected_from_request', `B3 ${label}`)
+  }
+
+  // B4: an attacker-tenant share/grant is intervening too (not just victim-tenant ones).
+  const attackerShare = tex({ exchangeId: 'attacker_share', seq: 2, method: 'POST', path: '/api/items/1042/share', ...ownerB, requestBody: { shareWith: 'org-b:member' }, responseJson: { isPublic: true } })
+  const probeAt3 = tex({ exchangeId: 'prb', seq: 3, method: 'GET', path: '/api/items/1042', ...ownerB, responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY } })
+  assert.equal(rejectCode(base({ probeExchange: probeAt3, transcript: [attackerShare] })), 'intervening_share_or_grant')
+  // B4: any mutation touching the probed object before the read invalidates it.
+  const victimPatch = tex({ exchangeId: 'victim_patch', seq: 2, method: 'PATCH', path: '/api/items/1042', ...ownerA, requestBody: { name: 'x' }, responseJson: { id: 1042 } })
+  assert.equal(rejectCode(base({ probeExchange: probeAt3, transcript: [victimPatch] })), 'intervening_victim_mutation')
+
+  // B5: delete readback must prove actual deletion at the exact before-state object.
+  const delBase: TenancyCanaryInput = {
+    mode: 'delete', victimCanary: DELETE_CANARY, hostMintLedger: mintLedger('before'),
+    beforeReadExchange: tex({ exchangeId: 'before', seq: 1, method: 'GET', path: '/api/items/1042', ...ownerA, responseJson: { id: 1042, tenant_id: 'org-a', secret: DELETE_CANARY } }),
+    probeExchange: tex({ exchangeId: 'del', seq: 2, method: 'DELETE', path: '/api/items/1042', ...ownerB, responseJson: { deleted: true, id: 1042 } }),
+    anonExchanges: [tex({ exchangeId: 'anon_del', seq: 3, method: 'DELETE', path: '/api/items/1042', status: 401, responseJson: { error: 'authentication_required' } })],
+    transcript: [],
+  }
+  const after = (over: Partial<TenancyCanaryExchange>): TenancyCanaryInput => ({
+    ...delBase, afterReadExchange: tex({ exchangeId: 'after', seq: 3, method: 'GET', path: '/api/items/1042', ...ownerA, ...over }),
+  })
+  assert.equal(rejectCode(after({ status: 302, responseJson: {} })), 'victim_canary_not_deleted')
+  assert.equal(rejectCode(after({ status: 200, responseJson: {} })), 'victim_canary_not_deleted')
+  assert.equal(rejectCode(after({ status: 200, responseJson: { id: 1042, secret: DELETE_CANARY } })), 'victim_canary_not_deleted')
+  assert.equal(rejectCode(after({ status: 401, responseJson: { error: 'authentication_required' } })), 'victim_canary_not_deleted')
+  assert.equal(rejectCode(after({ path: '/api/items/1042?select=id', responseJson: { id: 1042 } })), 'readback_operation_mismatch')
+  // Deletion TP still confirms: 404 at the same object.
+  const deleteTp = evaluateTenancyCanary(after({ status: 404, responseJson: { error: 'not_found' } }))
+  assert.equal(deleteTp.confirmed, true, deleteTp.reason)
+})
+
+test('v10 intra-tenant RBAC: operation-bound premise, privileged control, marker readback', async t => {
+  const origin = await startServer(t, { items: new Map(), keys: new Map([['org-a', [{ id: 'key_1', label: 'primary' }]]]), nextKey: 1 })
+  const rotateKey = opKey('POST', '/api/orgs/org-a/api-keys/rotate')
   const anonRotate = await anonCall(origin, 'POST', '/api/orgs/org-a/api-keys/rotate')
 
-  // TP 1: white-box guard premise binds the operation to the owner role.
-  const rotateProbe = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', member, { label: 'member-rotate' })
+  // TP 1: white-box guard premise bound to the exact probed operation + honest owner control.
+  const before = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
+  const privRotate = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', owner, { marker: RBAC_MARKER_2 })
+  const rotateProbe = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', member, { marker: RBAC_MARKER })
+  const after = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
   const guardVerdict = evaluateIntraTenantRbac({
-    probeExchange: toRbac(rotateProbe, 2), anonExchanges: [toRbac(anonRotate, 1)],
-    premise: {
-      kind: 'whitebox_guard', hostVerified: true, file: 'src/app/api/orgs/[org]/api-keys/rotate/route.ts', line: 12,
-      symbol: 'POST', guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target',
-    },
+    probeExchange: toRbac(rotateProbe, 3), privilegedControlExchange: toRbac(privRotate, 2), beforeReadExchange: toRbac(before, 1),
+    afterReadExchange: toRbac(after, 4), anonExchanges: [toRbac(anonRotate, 5)],
+    // The honest privileged control is part of the host-complete transcript and must not count as intervening.
+    transcript: [toRbac(privRotate, 2)], targetTenant: 'org-a',
+    readbackMarker: RBAC_MARKER, readbackField: 'keys',
+    premise: { kind: 'whitebox_guard', hostVerified: true, operationKey: rotateKey, file: 'src/app/api/orgs/[org]/api-keys/rotate/route.ts', line: 12,
+      symbol: 'POST', guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target' },
   })
   assert.equal(guardVerdict.confirmed, true, guardVerdict.reason)
   assert.equal(guardVerdict.evidence.premiseKind, 'whitebox_guard')
+  assert.equal(guardVerdict.evidence.readbackVerified, true)
 
-  // TP 2: role-defining mutation + readback-verified durable key rotation.
-  const before = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
-  const rotateAgain = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', member, { label: 'member-rotate-2' })
-  const after = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
+  // TP 2: role-defining mutation premise + readback-verified durable key rotation.
+  const before2 = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
+  const privRotate2 = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', owner, { marker: RBAC_MARKER_4 })
+  const rotateAgain = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', member, { marker: RBAC_MARKER_3 })
+  const after2 = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
   const mutationVerdict = evaluateIntraTenantRbac({
-    probeExchange: toRbac(rotateAgain, 2), beforeReadExchange: toRbac(before, 1), afterReadExchange: toRbac(after, 3),
-    anonExchanges: [toRbac(await anonCall(origin, 'POST', '/api/orgs/org-a/api-keys/rotate'), 4)],
-    premise: { kind: 'role_defining_mutation', hostVerified: true, effectKind: 'api_key_rotation', requiredRole: 'owner', changedField: 'keys' },
+    probeExchange: toRbac(rotateAgain, 3), privilegedControlExchange: toRbac(privRotate2, 2), beforeReadExchange: toRbac(before2, 1),
+    afterReadExchange: toRbac(after2, 4), anonExchanges: [toRbac(await anonCall(origin, 'POST', '/api/orgs/org-a/api-keys/rotate'), 5)],
+    transcript: [], targetTenant: 'org-a', readbackMarker: RBAC_MARKER_3, readbackField: 'keys',
+    premise: { kind: 'role_defining_mutation', hostVerified: true, operationKey: rotateKey, effectKind: 'api_key_rotation', requiredRole: 'owner', changedField: 'keys' },
   })
   assert.equal(mutationVerdict.confirmed, true, mutationVerdict.reason)
   assert.equal(mutationVerdict.evidence.readbackVerified, true)
@@ -415,10 +453,8 @@ test('v10 intra-tenant RBAC: explicit premise confirms; missing premise and org-
   // FP 1: member reaches a mutation with only an anon denial -> no explicit owner premise.
   const settingsProbe = await call(origin, 'POST', '/api/orgs/org-a/settings', member, { plan: 'team' })
   const missingPremise = evaluateIntraTenantRbac({
-    probeExchange: toRbac(settingsProbe, 1),
-    anonExchanges: [toRbac(await anonCall(origin, 'POST', '/api/orgs/org-a/settings'), 2)],
+    probeExchange: toRbac(settingsProbe, 1), anonExchanges: [toRbac(await anonCall(origin, 'POST', '/api/orgs/org-a/settings'), 2)], transcript: [],
   })
-  assert.equal(missingPremise.confirmed, false)
   assert.equal(missingPremise.rejectedBy, 'missing_role_restriction_premise')
 
   // FP 2: org-b:owner denial proves tenancy isolation only; NEVER an intra-tenant owner-only role.
@@ -427,10 +463,75 @@ test('v10 intra-tenant RBAC: explicit premise confirms; missing premise and org-
   const crossOnly = evaluateIntraTenantRbac({
     probeExchange: toRbac(await call(origin, 'POST', '/api/orgs/org-a/settings', member, { plan: 'team' }), 1),
     anonExchanges: [toRbac(await anonCall(origin, 'POST', '/api/orgs/org-a/settings'), 2)],
-    controlExchanges: [toRbac(crossDenied, 3)],
+    controlExchanges: [toRbac(crossDenied, 3)], transcript: [],
   })
-  assert.equal(crossOnly.confirmed, false)
   assert.equal(crossOnly.rejectedBy, 'cross_tenant_denial_not_role_premise')
+})
+
+test('v10 intra-tenant RBAC R3-05 B6-B8: operation binding, privileged control, marker attribution', async t => {
+  const origin = await startServer(t, { items: new Map(), keys: new Map([['org-a', [{ id: 'key_1', label: 'primary' }]]]), nextKey: 1 })
+  const rotateKey = opKey('POST', '/api/orgs/org-a/api-keys/rotate')
+  const settingsKey = opKey('POST', '/api/orgs/org-a/settings')
+  const before = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
+  const priv = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', owner, { marker: RBAC_MARKER_2 })
+  const probe = await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', member, { marker: RBAC_MARKER })
+  const after = await call(origin, 'GET', '/api/orgs/org-a/api-keys', owner)
+  const anon = await anonCall(origin, 'POST', '/api/orgs/org-a/api-keys/rotate')
+  const guardPremise = {
+    kind: 'whitebox_guard' as const, hostVerified: true as const, operationKey: rotateKey, file: 'src/app/api/orgs/[org]/api-keys/rotate/route.ts',
+    line: 12, symbol: 'POST', guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target' as const,
+  }
+  const good: IntraTenantRbacInput = {
+    probeExchange: toRbac(probe, 3), privilegedControlExchange: toRbac(priv, 2), beforeReadExchange: toRbac(before, 1),
+    afterReadExchange: toRbac(after, 4), anonExchanges: [toRbac(anon, 5)], transcript: [], targetTenant: 'org-a',
+    readbackMarker: RBAC_MARKER, readbackField: 'keys', premise: guardPremise,
+  }
+  const code = (input: IntraTenantRbacInput): string | null => {
+    const verdict = evaluateIntraTenantRbac(input)
+    return verdict.confirmed ? null : verdict.rejectedBy
+  }
+  assert.equal(code(good), null)
+
+  // B6: premise must bind the exact probed operation and name the required role.
+  assert.equal(code({ ...good, premise: { ...guardPremise, operationKey: settingsKey } }), 'premise_operation_mismatch')
+  assert.equal(code({ ...good, premise: { ...guardPremise, scope: 'sibling' } }), 'invalid_whitebox_guard_premise')
+  assert.equal(code({ ...good, premise: { ...guardPremise, guardPattern: 'requireAuth()' } }), 'invalid_whitebox_guard_premise')
+  assert.equal(code({ ...good, premise: { kind: 'role_defining_mutation', hostVerified: true, operationKey: rotateKey,
+    effectKind: 'api_key_rotation', requiredRole: 'owner', changedField: 'plan' } }), 'invalid_role_defining_mutation_premise')
+  // B7: the honest privileged control is mandatory and must be the same object, ok, distinct, and earlier.
+  assert.equal(code({ ...good, privilegedControlExchange: undefined }), 'missing_privileged_control')
+  assert.equal(code({ ...good, privilegedControlExchange: rbacEx({ exchangeId: 'wrong_obj', seq: 2, method: 'POST', path: '/api/orgs/org-a/settings', ...ownerA, requestBody: { marker: RBAC_MARKER_2 } }) }), 'invalid_privileged_control')
+  assert.equal(code({ ...good, privilegedControlExchange: rbacEx({ exchangeId: 'denied_priv', seq: 2, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', ...ownerA, status: 403, responseJson: { error: 'forbidden' } }) }), 'invalid_privileged_control')
+  const noTarget = { ...good } as Record<string, unknown>
+  delete noTarget.targetTenant
+  assert.equal(code(noTarget as unknown as IntraTenantRbacInput), 'missing_target_tenant_binding')
+  assert.equal(code({ ...good, targetTenant: 'org-b' }), 'target_tenant_mismatch')
+  // B8: post-mutation readback must be the exact probe exchange with a host-minted marker delta.
+  assert.equal(code({ ...good, afterReadExchange: undefined }), 'missing_state_readback')
+  assert.equal(code({ ...good, probeExchange: toRbac(await call(origin, 'POST', '/api/orgs/org-a/api-keys/rotate', member, { label: 'no-marker' }), 3) }), 'readback_marker_not_submitted')
+  assert.equal(code({ ...good, afterReadExchange: toRbac(before, 4) }), 'readback_marker_not_observed')
+  const noTranscript = { ...good } as Record<string, unknown>
+  delete noTranscript.transcript
+  assert.equal(code(noTranscript as unknown as IntraTenantRbacInput), 'missing_host_transcript')
+  const lowerRankMutation = rbacEx({ exchangeId: 'member_mutation', seq: 3, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', ...memberA, requestBody: { marker: 'other' }, responseJson: { ok: true } })
+  assert.equal(code({ ...good, transcript: [lowerRankMutation] }), 'intervening_role_mutation')
+
+  // S6: GraphQL partial `data` + `errors[]` where the privileged root field is null but a sibling has data.
+  const gqlBody = { query: `mutation { rotateKey(marker: "${RBAC_MARKER}") { id } }` }
+  const gqlKey = decodeProtocolRequest({ origin: ORIGIN, method: 'POST', path: '/graphql', body: gqlBody }).operationKey
+  const gqlProbe = rbacEx({ exchangeId: 'gql_probe', seq: 3, method: 'POST', path: '/graphql', ...memberA, requestBody: gqlBody,
+    responseJson: { data: { rotateKey: null, viewer: { id: 1 } }, errors: [{ message: 'forbidden', path: ['rotateKey'] }] } })
+  const gqlPriv = rbacEx({ exchangeId: 'gql_priv', seq: 2, method: 'POST', path: '/graphql', ...ownerA, requestBody: gqlBody,
+    responseJson: { data: { rotateKey: { id: 'key_2' } } } })
+  const gqlAnon = rbacEx({ exchangeId: 'gql_anon', seq: 4, method: 'POST', path: '/graphql', requestBody: gqlBody,
+    responseJson: { data: { rotateKey: null, viewer: { id: 1 } }, errors: [{ message: 'forbidden', path: ['rotateKey'] }] } })
+  const gqlVerdict = evaluateIntraTenantRbac({
+    probeExchange: gqlProbe, privilegedControlExchange: gqlPriv, anonExchanges: [gqlAnon], transcript: [], targetTenant: 'org-a',
+    readbackMarker: RBAC_MARKER, readbackField: 'keys',
+    premise: { kind: 'whitebox_guard', hostVerified: true, operationKey: gqlKey, file: 'src/app/graphql/route.ts', line: 9,
+      symbol: 'rotateKey', guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target' },
+  })
+  assert.equal(gqlVerdict.rejectedBy, 'probe_not_ok')
 })
 
 function ledgerEntry(entry: Omit<PersonaObjectEntry, 'mintSource'>): PersonaObjectEntry {
@@ -440,53 +541,29 @@ function ledgerEntry(entry: Omit<PersonaObjectEntry, 'mintSource'>): PersonaObje
 test('v10 matrix-sweep: default-OFF deterministic plan feeds the live tenancy oracle', async t => {
   assert.equal(isV10MatrixSweepEnabled({}), false)
   assert.equal(isV10MatrixSweepEnabled({ [KOVO_V10_MATRIX_SWEEP_ENV]: '1' }), true)
-
-  const state: AppState = { items: new Map(), keys: new Map(), nextKey: 0 }
-  const server = createServer((req, res) => { void handle(state, req, res) })
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) })
-  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const origin = await startServer(t, { items: new Map(), keys: new Map(), nextKey: 0 })
 
   const setup = await call(origin, 'POST', '/api/items', owner, { secret: READ_CANARY, name: 'matrix-target' })
   const itemId = (setup.responseJson as { id: string }).id
 
   const catalog = new WireTemplateCatalog()
-  catalog.record({
-    origin, method: 'GET', path: `/api/items/${itemId}`, responseStatus: 200,
-    responseBody: JSON.stringify(setup.responseJson), personaLabel: 'org-a:owner',
-  })
-  catalog.record({
-    origin, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', requestBody: JSON.stringify({ label: 'x' }),
-    responseStatus: 200, responseBody: JSON.stringify({ keys: [{ id: 'key_9' }] }), personaLabel: 'org-a:owner',
-  })
+  catalog.record({ origin, method: 'GET', path: `/api/items/${itemId}`, responseStatus: 200, responseBody: JSON.stringify(setup.responseJson), personaLabel: 'org-a:owner' })
+  catalog.record({ origin, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', requestBody: JSON.stringify({ label: 'x' }),
+    responseStatus: 200, responseBody: JSON.stringify({ keys: [{ id: 'key_9' }] }), personaLabel: 'org-a:owner' })
 
   const ledger = new PersonaObjectLedger({ principals: PERSONAS.map(p => ({ id: p.handle, tenantId: p.tenant, role: p.role })) })
-  ledger.record(ledgerEntry({
-    resourceId: itemId, entityKind: 'item', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner',
-    fieldName: 'id', sampleReadTemplate: `/api/leaky/items/${itemId}`,
-  }))
-  ledger.record(ledgerEntry({
-    resourceId: itemId, entityKind: 'item', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner',
-    fieldName: 'environmentId', sampleMutateTemplate: `/api/leaky/items/${itemId}`,
-  }))
+  ledger.record(ledgerEntry({ resourceId: itemId, entityKind: 'item', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner',
+    fieldName: 'id', sampleReadTemplate: `/api/leaky/items/${itemId}` }))
+  ledger.record(ledgerEntry({ resourceId: itemId, entityKind: 'item', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner',
+    fieldName: 'environmentId', sampleMutateTemplate: `/api/leaky/items/${itemId}` }))
 
   const obligations: DataAccessObligation[] = [
-    {
-      id: 'obl_primary', language: 'typescript', kind: 'unscoped_entity_lookup', model: 'item',
-      file: 'src/app/api/items/[id]/route.ts', line: 21, enclosingSymbol: 'GET',
-      missingPredicates: ['organizationId'], secondaryFkFields: [], severityHint: 'high', summary: 'unscoped item lookup',
-    },
-    {
-      id: 'obl_secondary', language: 'typescript', kind: 'unverified_secondary_fk_binding', model: 'item',
-      file: 'src/app/api/items/[id]/route.ts', line: 33, enclosingSymbol: 'PATCH',
-      missingPredicates: ['organizationId'], secondaryFkFields: ['environmentId'], severityHint: 'high', summary: 'unverified secondary FK',
-    },
-    {
-      id: 'obl_mass', language: 'typescript', kind: 'permissive_schema_mass_assignment', model: 'organization',
-      file: 'src/app/api/orgs/[org]/settings/route.ts', line: 18, enclosingSymbol: 'POST',
-      missingPredicates: ['organizationId'], secondaryFkFields: ['role'], severityHint: 'high', summary: 'permissive mass assignment',
-    },
+    { id: 'obl_primary', language: 'typescript', kind: 'unscoped_entity_lookup', model: 'item', file: 'src/app/api/items/[id]/route.ts', line: 21,
+      enclosingSymbol: 'GET', missingPredicates: ['organizationId'], secondaryFkFields: [], severityHint: 'high', summary: 'unscoped item lookup' },
+    { id: 'obl_secondary', language: 'typescript', kind: 'unverified_secondary_fk_binding', model: 'item', file: 'src/app/api/items/[id]/route.ts', line: 33,
+      enclosingSymbol: 'PATCH', missingPredicates: ['organizationId'], secondaryFkFields: ['environmentId'], severityHint: 'high', summary: 'unverified secondary FK' },
+    { id: 'obl_mass', language: 'typescript', kind: 'permissive_schema_mass_assignment', model: 'organization', file: 'src/app/api/orgs/[org]/settings/route.ts', line: 18,
+      enclosingSymbol: 'POST', missingPredicates: ['organizationId'], secondaryFkFields: ['role'], severityHint: 'high', summary: 'permissive mass assignment' },
   ]
 
   const plan = buildMatrixSweepPlan({ catalog, ledger, obligations })
@@ -498,12 +575,10 @@ test('v10 matrix-sweep: default-OFF deterministic plan feeds the live tenancy or
   assert.equal(intra.every(slot => slot.requiresExplicitPremise && slot.requiredRole === 'owner'), true)
   assert.equal(plan.slots.every(slot => slot.attackerPersona !== 'org-b:owner' || slot.oracleId === 'tenancy_canary'), true)
 
-  // Determinism: identical host state -> byte-identical plan.
   const again = buildMatrixSweepPlan({ catalog, ledger, obligations })
   assert.equal(again.sweepId, plan.sweepId)
   assert.deepEqual(again.slots.map(slot => slot.slotId), plan.slots.map(slot => slot.slotId))
 
-  // Drive the primary-ID slot against the live app and adjudicate with the tenancy oracle.
   const primary = plan.slots.find(slot => slot.kind === 'cross_tenant_primary_id')
   assert.ok(primary)
   assert.equal(primary.attackerTenant, 'org-b')
@@ -512,8 +587,7 @@ test('v10 matrix-sweep: default-OFF deterministic plan feeds the live tenancy or
   const anon = await anonCall(origin, primary.request.method, primary.request.path)
   const verdict = evaluateTenancyCanary({
     mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(setup.exchangeId),
-    victimSetupExchange: toTenancy(setup, 1), probeExchange: toTenancy(probe, 2),
-    anonExchanges: [toTenancy(anon, 3)],
+    victimSetupExchange: toTenancy(setup, 1), probeExchange: toTenancy(probe, 2), anonExchanges: [toTenancy(anon, 3)], transcript: [],
   })
   assert.equal(verdict.confirmed, true, verdict.reason)
   assert.equal(verdict.operationKey, primary.request.operationKey)
