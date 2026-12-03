@@ -8,6 +8,7 @@ import type { JsonObject, Message, Tool } from '@earendil-works/pi-ai'
 import { arr, map, num, obj, opt, str, unknown } from '@earendil-works/pi-schema'
 import { providerOptionsFor, resolveProviderRuntimePolicy } from '../provider-runtime-policy.ts'
 import { redact, type NamedSecret } from '../redact.ts'
+import { resolveV9GlobalTurnBudget } from '../run-safety-budgets.ts'
 import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import { BudgetExceededError, classifyProviderFailure, ProviderFailureError, providerPool } from '../runtime/llm/provider.ts'
 import type { Run, Store } from '../store.ts'
@@ -40,13 +41,13 @@ export interface V9TurnDriverDeps {
   readonly metrics: V9TurnDriverMetrics
   readonly deadlineMs: number
   readonly maxDurationMs?: number
+  /** Run USD ceiling scaling the global turn backstop (default: the run row's `budgetUsd`). */
+  readonly budgetUsd?: number
   readonly turnTimeouts?: V9TurnTimeoutOverrides
   readonly checkRunLimit: () => V9TurnDriverMetrics['terminationReason'] | null
   readonly assertRunLimit: () => void
 }
 
-const MIN_V9_LLM_TURNS = 480
-const MAX_V9_LLM_TURNS = 1200
 const MAX_NON_REASONING_IDLE_MS = 30_000
 const PLANNER_FIRST_EVENT_MS = 35_000
 const PLANNER_IDLE_MS = 35_000
@@ -62,10 +63,15 @@ export function isOneShotPlannerRequest(req: Pick<Option7TurnRequest, 'asset' | 
     || (req.toolNames.length === 1 && (req.toolNames[0] === 'submit_whitebox_hypotheses' || req.toolNames[0] === 'submit_specialist_leads'))
 }
 
-/** Scale the global v9 turn safety ceiling to run duration so USD budget and wall-clock deadline govern the run. */
-export function computeV9MaxGlobalTurns(maxDurationMs?: number): number {
-  const effective = typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs > 0 ? maxDurationMs : 30 * 60_000
-  return Math.max(MIN_V9_LLM_TURNS, Math.min(MAX_V9_LLM_TURNS, Math.floor((effective / 1000) * 1.2)))
+/**
+ * Global v9 turn safety ceiling scaled to the run window AND USD budget (`resolveV9GlobalTurnBudget`) so the budget
+ * and wall-clock deadline govern the run; omitting `budgetUsd` keeps the legacy duration-only curve.
+ */
+export function computeV9MaxGlobalTurns(maxDurationMs?: number, budgetUsd?: number): number {
+  return resolveV9GlobalTurnBudget({
+    ...(maxDurationMs !== undefined ? { maxDurationMs } : {}),
+    ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+  }).maxTurns
 }
 
 export const OPTION7_PI_TOOLS: readonly Tool[] = [
@@ -340,8 +346,23 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
   const player = playbackPath ? createCassettePlayer(playbackPath, cassetteOrigins) : null
   const recorder = recordPath ? createCassetteRecorder(recordPath, { knownOrigins: cassetteOrigins, secrets: deps.secrets }) : null
   const circuitRouter = new ProviderCircuitBreakerRouter()
-  const maxGlobalTurns = computeV9MaxGlobalTurns(deps.maxDurationMs ?? Math.max(0, deps.deadlineMs - Date.now()))
-  let logicalTurns = 0
+  const turnWindowMs = deps.maxDurationMs ?? Math.max(0, deps.deadlineMs - Date.now())
+  const turnBudgetUsd = deps.budgetUsd ?? Number(deps.run.budgetUsd)
+  const maxGlobalTurns = computeV9MaxGlobalTurns(turnWindowMs, turnBudgetUsd)
+  let logicalTurns = 0, turnCapReported = false
+  // Structured truncation telemetry, emitted once: the host stop seam reads `terminationReason` to stop popping leads.
+  const onTurnCap = (): readonly InvestigatorAction[] => {
+    deps.metrics.terminationReason = 'budget_exhausted'
+    if (!turnCapReported) {
+      turnCapReported = true
+      try {
+        deps.storage.event(deps.run.id, 'v9.turn_budget.exhausted', `Option 7 v9 global turn ceiling reached (${maxGlobalTurns} turns).`, {
+          maxTurns: maxGlobalTurns, maxDurationMs: turnWindowMs, ...(Number.isFinite(turnBudgetUsd) ? { budgetUsd: turnBudgetUsd } : {}),
+        })
+      } catch { /* telemetry is additive; the stop signal above is authoritative */ }
+    }
+    return []
+  }
   const assertTurnBudget = () => {
     deps.assertRunLimit()
     if (logicalTurns > maxGlobalTurns) throw new BudgetExceededError('The v9 turn budget for this run was reached.')
@@ -349,7 +370,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
 
   return async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
     if (deps.checkRunLimit() !== null) return []
-    if (logicalTurns >= maxGlobalTurns) { deps.metrics.terminationReason = 'budget_exhausted'; return [] }
+    if (logicalTurns >= maxGlobalTurns) return onTurnCap()
     logicalTurns += 1
     if (player) return player.nextTurn(req)
     const oneShotPlanner = isOneShotPlannerRequest(req)

@@ -13,7 +13,7 @@ import { resolveProfilePoolForRole, type ResolvedModelProfile } from '../runtime
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import type { ContextMessage } from './context-fork.ts'
-import { LeadMarket, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
+import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { escalateStuckLead, isLeadEligibleForEscalation, type FailedTraceEntry } from './proof-synthesizer.ts'
@@ -504,11 +504,35 @@ export interface LeadMarketSweepInput {
     readonly kernelRejectReasons: readonly string[]
     readonly failedTrace: readonly FailedTraceEntry[]
     readonly hitSetupWall?: boolean
+    /** Model turns the focused branch actually executed (`0` = the turn driver served nothing for this lead). */
+    readonly turnsUsed?: number
+    /** True when the turn driver reported exhaustion (turn ceiling / budget / deadline) during the branch. */
+    readonly driverExhausted?: boolean
   }>
   readonly submitVerifyScript?: (req: {
     readonly script: string; readonly title: string; readonly vulnClass: string; readonly leadId: string
   }) => Promise<{ readonly confirmed: boolean; readonly reason: string; readonly findingId?: string }>
   readonly onNote?: (note: string) => void
+}
+
+/** Consecutive zero-turn focused branches that prove the turn driver is exhausted (halts the drain, leads stay queued). */
+export const EMPTY_BRANCH_EXHAUSTION_STREAK = 2
+/** Live probes a high-confidence lead must spend without a confirm before its branch counts as a setup wall. */
+export const SETUP_WALL_MIN_LIVE_ATTEMPTS = 2
+
+/**
+ * Setup-wall detector feeding Tier-2 `ProofSynthesizer`: a high-confidence lead (`evidenceStrength >= 0.7`) that made
+ * `>= 2` live attempts with 0 confirms AND either drew a compiled kernel reject or failed every attempt (no 2xx —
+ * the prerequisite state / session the proof needs was never established) needs a multi-step setup + proof script.
+ */
+export function detectLeadSetupWall(
+  lead: Pick<ExecutableLead, 'evidenceStrength'>,
+  outcome: { readonly confirmedDelta: number; readonly kernelRejectReasons: readonly string[]; readonly failedTrace: readonly FailedTraceEntry[] },
+): boolean {
+  if (outcome.confirmedDelta > 0 || !(lead.evidenceStrength >= HIGH_CONFIDENCE_LEAD_EVIDENCE)) return false
+  if (outcome.failedTrace.length < SETUP_WALL_MIN_LIVE_ATTEMPTS) return false
+  if (outcome.kernelRejectReasons.length >= 1) return true
+  return outcome.failedTrace.every(t => !(t.status >= 200 && t.status < 300))
 }
 
 export interface LeadMarketSweepResult {
@@ -523,7 +547,9 @@ export interface LeadMarketSweepResult {
  *   1. Runs the 4 parallel `'reasoning'` Specialist Auditors to emit `operationKey`-bound `ExecutableLead`s.
  *   2. Seeds the `LeadMarket` (250-lead priority queue) with online Beta-posterior value-per-dollar scoring.
  *   3. Drains leads concurrently at `SpendController.recommendedConcurrency()` (8–12 in Flash-only fallback),
- *      escalating stuck leads (`>=2` kernel rejects with `missingEvidence`) to Tier-2 `ProofSynthesizer`.
+ *      escalating stuck leads (`>=2` kernel rejects with `missingEvidence`; `>=1` or a detected setup wall on a
+ *      high-confidence lead) to Tier-2 `ProofSynthesizer`. Stops popping the instant the host / turn driver stops
+ *      (or `EMPTY_BRANCH_EXHAUSTION_STREAK` zero-turn branches); never-run leads go back to the queue, never refuted.
  *   4. Runs bounded multi-round closed-loop passes (Wave-2 deepening + paginated uncovered-route sweeps across
  *      tenancy / RBAC / SSRF / injection / stateful classes) while `>25%` USD & wall-clock remain.
  */
@@ -565,10 +591,32 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
   for (const lead of input.seedLeads ?? []) market.enqueue(lead)
 
   const executedAssets: CrownJewelAsset[] = []
+  // Run-wide halt latch: once the turn driver is provably exhausted no worker pops another lead (no zombie empty turns).
+  let haltReason: string | null = null, zeroTurnStreak = 0
+  const activeStopReason = (): string | null => {
+    if (haltReason !== null) return haltReason
+    if (input.signal?.aborted) return 'aborted'
+    const host = input.shouldStop?.() ?? null
+    if (host !== null) return host
+    const stop = spend.evaluateStop()
+    return stop.shouldStop ? stop.reason : null
+  }
+  const halt = (reason: string): void => {
+    if (haltReason !== null) return
+    haltReason = reason
+    input.onNote?.(`lead-market halted: ${reason} (${market.listQueued().length} lead(s) left queued, not refuted)`)
+  }
+  /** Branch that never ran (driver served nothing): release the lead back to the queue instead of refuting it. */
+  const releaseIdle = (lead: ExecutableLead, asset: CrownJewelAsset): void => {
+    market.releaseUnattempted(lead.id)
+    const idx = executedAssets.lastIndexOf(asset)
+    if (idx >= 0) executedAssets.splice(idx, 1)
+  }
   const runDrainPass = async (): Promise<void> => {
     const concurrency = Math.min(Math.max(1, market.listQueued().length), spend.recommendedConcurrency(market.listQueued().length))
     const worker = async (): Promise<void> => {
       while (true) {
+        if (haltReason !== null) return
         if (input.signal?.aborted) return
         const hostStop = input.shouldStop?.() ?? null
         if (hostStop !== null) {
@@ -587,16 +635,28 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
         try {
           const outcome = await input.runFocusedAsset(asset, lead)
           if (outcome.confirmedDelta > 0) {
+            zeroTurnStreak = 0
             market.recordConfirm(lead.id)
             continue
           }
+          const noEvidence = outcome.failedTrace.length === 0 && outcome.kernelRejectReasons.length === 0
+          if (noEvidence && (outcome.driverExhausted === true || outcome.turnsUsed === 0 || activeStopReason() !== null)) {
+            releaseIdle(lead, asset)
+            if (outcome.turnsUsed === 0) zeroTurnStreak += 1
+            const stopNow = outcome.driverExhausted === true ? 'turn_driver_exhausted' : activeStopReason()
+            if (stopNow !== null) halt(stopNow)
+            else if (zeroTurnStreak >= EMPTY_BRANCH_EXHAUSTION_STREAK) halt(`${zeroTurnStreak} consecutive zero-turn branches (turn driver exhausted)`)
+            continue
+          }
+          zeroTurnStreak = 0
           market.recordProbeSignal(lead.id, outcome.failedTrace.length)
+          const hitSetupWall = outcome.hitSetupWall === true || detectLeadSetupWall(lead, outcome)
           let escalateNow = false
           for (const rej of outcome.kernelRejectReasons) {
-            const r = market.recordKernelReject(lead.id, rej, { ...(outcome.hitSetupWall ? { hitSetupWall: true } : {}) })
+            const r = market.recordKernelReject(lead.id, rej, { ...(hitSetupWall ? { hitSetupWall: true } : {}) })
             if (r.shouldEscalate) escalateNow = true
           }
-          if (!escalateNow && outcome.hitSetupWall && isLeadEligibleForEscalation(lead, { hitSetupWall: true })) {
+          if (!escalateNow && hitSetupWall && isLeadEligibleForEscalation(lead, { hitSetupWall: true })) {
             escalateNow = true
           }
           if (escalateNow && input.turnDriver && input.submitVerifyScript) {
@@ -616,7 +676,13 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
             market.recordRefute(lead.id)
           }
         } catch (err) {
-          market.recordRefute(lead.id)
+          const stopNow = activeStopReason()
+          if (stopNow !== null && market.getLead(lead.id)?.status === 'in_flight') {
+            releaseIdle(lead, asset)
+            halt(stopNow)
+          } else {
+            market.recordRefute(lead.id)
+          }
           input.onNote?.(`lead '${lead.id}' isolated error: ${(err instanceof Error ? err.message : String(err)).slice(0, 180)}`)
         }
       }
@@ -630,7 +696,7 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
   const sweepQueue = buildClosedLoopSweepLeads(input)
   const maxPasses = Math.min(spend.maxClosedLoopPasses, spend.maxDynamicRounds())
   let cursor = 0, closedLoopPass = 0
-  while (closedLoopPass < maxPasses && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null
+  while (closedLoopPass < maxPasses && haltReason === null && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null
     && spend.shouldEnterClosedLoop(market.frontierState())) {
     const batch = Math.max(CLOSED_LOOP_MIN_BATCH, 2 * spend.recommendedConcurrency(market.listQueued().length))
     let deepened = 0, swept = 0

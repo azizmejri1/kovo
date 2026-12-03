@@ -3,7 +3,9 @@
  * runtime cap and the asset-owner prompt copy, so the number the model reads never drifts from the enforced one.
  *
  * Stall-governed consecutive-no-wire-progress enforcement:
- *   - Keeps `MAX_SOURCE_CALLS_PER_ASSET === 12` and `WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET === 8` intact.
+ *   - Keeps `MAX_SOURCE_CALLS_PER_ASSET === 12` and `WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET === 8` intact; Lead Market
+ *     focused branches use the tighter `FOCUSED_LEAD_*` 4 / 8 profile (`resolveSourceCallBudgetLimits`).
+ *   - `SOURCE_CALL_TOOLS` is the canonical source-tool classification (includes `code_graph`).
  *   - Counts *consecutive* source-tool calls without an intervening live wire request (`http_send`, `race_burst`,
  *     `browser_verify`, etc.), resetting the consecutive streak whenever real wire progress occurs while retaining
  *     a finite per-asset total safety ceiling (`MAX_TOTAL_SOURCE_CALLS_PER_ASSET = 24`, i.e. two full consecutive
@@ -23,6 +25,45 @@ export const WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET = 8
  * handler, so a larger ceiling only starves Wave 2.
  */
 export const MAX_TOTAL_SOURCE_CALLS_PER_ASSET = 24
+
+/**
+ * Focused Lead Market branch caps (Formbricks Wave 2: source reads were 61% of all tool calls because every focused
+ * lead got a fresh 8-consecutive / 24-total window). A focused lead already carries its operation, handler citation,
+ * and hypothesis, so it gets 4 consecutive / 8 total source calls and must pivot to live `http_send` + `verify_chain`.
+ */
+export const FOCUSED_LEAD_SOURCE_CALLS_PER_BRANCH = 4
+export const FOCUSED_LEAD_TOTAL_SOURCE_CALLS_PER_BRANCH = 8
+
+/** Asset-ID prefix stamped on Lead Market focused assets (`LeadMarket.toFocusedAsset`). */
+export const FOCUSED_LEAD_ASSET_ID_PREFIX = 'asset_lead_'
+
+/**
+ * Canonical source-call tool classification (single source of truth for every source-budget enforcement site).
+ * `code_graph` answers repo-structure queries over the same white-box source and counts against the same budget.
+ */
+export const SOURCE_CALL_TOOLS: ReadonlySet<string> = new Set(['read_source', 'grep_source', 'repo_bash', 'code_graph'])
+
+/** True when `tool` consumes the per-asset source-call budget. */
+export function isSourceCallTool(tool: string): boolean {
+  return SOURCE_CALL_TOOLS.has(tool)
+}
+
+/** Budget profile for one asset: white-box priming and Lead Market focus (by flag or `asset_lead_*` ID) tighten the caps. */
+export interface SourceCallBudgetProfile {
+  readonly whiteboxPrimed?: boolean
+  readonly focusedLead?: boolean
+  readonly assetId?: string
+}
+
+/** Resolve `{ limit, totalCeiling }` for a profile: focused lead 4/8, white-box primed 8/24, otherwise 12/24. */
+export function resolveSourceCallBudgetLimits(profile: SourceCallBudgetProfile): { readonly limit: number; readonly totalCeiling: number } {
+  const focused = profile.focusedLead === true || (typeof profile.assetId === 'string' && profile.assetId.startsWith(FOCUSED_LEAD_ASSET_ID_PREFIX))
+  if (focused) return { limit: FOCUSED_LEAD_SOURCE_CALLS_PER_BRANCH, totalCeiling: FOCUSED_LEAD_TOTAL_SOURCE_CALLS_PER_BRANCH }
+  return {
+    limit: profile.whiteboxPrimed === true ? WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET : MAX_SOURCE_CALLS_PER_ASSET,
+    totalCeiling: MAX_TOTAL_SOURCE_CALLS_PER_ASSET,
+  }
+}
 
 export interface SourceCallBudgetState {
   consecutiveCalls: number
@@ -57,7 +98,18 @@ export function createSourceCallBudgetState(
   }
 }
 
-export function setSourceCallBudgetLimit(state: SourceCallBudgetState, limit: number): void {
+/**
+ * Set the consecutive-call limit (number form, legacy) or apply a full budget profile (object form). A profile also
+ * sets the total ceiling, so a focused lead branch is bounded at 8 total source calls rather than the per-asset 24.
+ */
+export function setSourceCallBudgetLimit(state: SourceCallBudgetState, limitOrProfile: number | SourceCallBudgetProfile): void {
+  if (typeof limitOrProfile !== 'number') {
+    const { limit, totalCeiling } = resolveSourceCallBudgetLimits(limitOrProfile)
+    state.limit = limit
+    state.totalCeiling = totalCeiling
+    return
+  }
+  const limit = limitOrProfile
   if (!Number.isFinite(limit) || limit <= 0) return
   state.limit = Math.floor(limit)
   if (state.totalCeiling < state.limit) state.totalCeiling = Math.max(state.limit, MAX_TOTAL_SOURCE_CALLS_PER_ASSET)
@@ -76,8 +128,22 @@ export function isSourceCallBudgetBlocked(state: SourceCallBudgetState): boolean
   return state.consecutiveCalls >= state.limit || state.totalCalls >= state.totalCeiling
 }
 
-/** Consume one source-tool call slot under stall-governed consecutive-no-wire-progress enforcement. */
-export function consumeSourceCallSlot(state: SourceCallBudgetState): SourceCallBudgetDecision {
+/**
+ * Consume one source-tool call slot under stall-governed consecutive-no-wire-progress enforcement. When `tool` is
+ * given, non-source tools (per `SOURCE_CALL_TOOLS`) never consume a slot and are always allowed.
+ */
+export function consumeSourceCallSlot(state: SourceCallBudgetState, tool?: string): SourceCallBudgetDecision {
+  if (tool !== undefined && !isSourceCallTool(tool)) {
+    return {
+      allowed: true,
+      used: state.consecutiveCalls,
+      limit: state.limit,
+      totalUsed: state.totalCalls,
+      totalCeiling: state.totalCeiling,
+      resetCount: state.wireProgressResets,
+      cappedBy: 'none',
+    }
+  }
   if (state.totalCalls >= state.totalCeiling) {
     return {
       allowed: false,

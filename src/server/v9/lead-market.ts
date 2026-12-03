@@ -7,7 +7,7 @@
  *     priorityScore = P(confirm | vulnClass, evidence) * severityWeight / expectedCostUsd
  *
  * Updates posteriors online as leads confirm or refute, tracks kernel rejection counts to trigger Tier-2
- * `ProofSynthesizer` escalation after `>= 2` rejections with `missingEvidence` (or a multi-step setup wall),
+ * `ProofSynthesizer` escalation after `>= 2` rejections with `missingEvidence` (`>= 1` on a high-confidence lead, or a setup wall),
  * retains leads without an `operationKey` strictly as `CodeObservation`s (never wasting blind HTTP turns),
  * and provides a thin fallback unmapped-endpoint sweeper for black-box-only targets with zero source/schema leads.
  */
@@ -15,6 +15,7 @@ import type { DataAccessObligation, DataAccessObligationKind } from '../discover
 import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
+import { FOCUSED_LEAD_ASSET_ID_PREFIX } from './source-call-budgets.ts'
 import type { SpendFrontierSnapshot } from './spend-controller.ts'
 import {
   synthesizeWorkflowPlans,
@@ -25,6 +26,9 @@ import {
 
 export const MAX_LEAD_MARKET_CAPACITY = 250
 export const LEAD_ESCALATION_REJECT_THRESHOLD = 2
+/** High-confidence leads (`evidenceStrength >= 0.7`) escalate to Tier-2 after ONE compiled kernel reject (or a setup wall). */
+export const HIGH_CONFIDENCE_LEAD_EVIDENCE = 0.7
+export const leadEscalationRejectThreshold = (evidenceStrength: number): number => (evidenceStrength >= HIGH_CONFIDENCE_LEAD_EVIDENCE ? 1 : LEAD_ESCALATION_REJECT_THRESHOLD)
 /** Per-lead Wave-2 deepening cap: a high-signal unconfirmed lead is re-queued at most once (never loops). */
 export const MAX_LEAD_DEEPENINGS = 1
 const WORKFLOW_SPECIALIST_ID = 'workflow_synthesizer' // stamped by `workflowPlanToLeadInput`
@@ -97,10 +101,7 @@ export interface CodeObservation {
   readonly summary?: string
 }
 
-export interface BetaPosterior {
-  alpha: number
-  beta: number
-}
+export interface BetaPosterior { alpha: number; beta: number }
 
 export interface LeadEnqueueResult {
   readonly accepted: boolean
@@ -116,10 +117,7 @@ export interface WorkflowIngestResult {
 }
 
 export interface LeadKernelRejectResult {
-  readonly lead: ExecutableLead | null
-  readonly kernelRejects: number
-  readonly shouldEscalate: boolean
-  readonly escalationReason?: string
+  readonly lead: ExecutableLead | null; readonly kernelRejects: number; readonly shouldEscalate: boolean; readonly escalationReason?: string
 }
 
 export interface LeadMarketSnapshot {
@@ -389,10 +387,7 @@ export class LeadMarket {
     return lead
   }
 
-  /**
-   * Record a kernel rejection with `missingEvidence` on a lead. Triggers Tier-2 escalation once
-   * `kernelRejects >= 2` (or a multi-step setup wall is hit on a high-confidence lead).
-   */
+  /** Record a `missingEvidence` kernel reject; escalates at `leadEscalationRejectThreshold` (1 if high-confidence, else 2) or a high-confidence setup wall. */
   recordKernelReject(
     leadId: string,
     missingEvidence: string,
@@ -405,14 +400,11 @@ export class LeadMarket {
     if (cleanReason) lead.missingEvidenceHistory.push(cleanReason)
     this.updatePosterior(lead.vulnClass, 0, 0.35)
 
-    const hitRejectThreshold = lead.kernelRejects >= LEAD_ESCALATION_REJECT_THRESHOLD && lead.missingEvidenceHistory.length > 0
-    const hitHighConfSetupWall = opts.hitSetupWall === true && lead.evidenceStrength >= 0.7
+    const hitRejectThreshold = lead.kernelRejects >= leadEscalationRejectThreshold(lead.evidenceStrength) && lead.missingEvidenceHistory.length > 0
+    const hitHighConfSetupWall = opts.hitSetupWall === true && lead.evidenceStrength >= HIGH_CONFIDENCE_LEAD_EVIDENCE
     const shouldEscalate = !lead.escalated && (hitRejectThreshold || hitHighConfSetupWall)
-    const escalationReason = shouldEscalate
-      ? (hitRejectThreshold
-        ? `accumulated ${lead.kernelRejects} kernel rejection(s) with missingEvidence`
-        : 'multi-step setup wall on high-confidence lead')
-      : undefined
+    const escalationReason = !shouldEscalate ? undefined
+      : hitRejectThreshold ? `accumulated ${lead.kernelRejects} kernel rejection(s) with missingEvidence` : 'multi-step setup wall on high-confidence lead'
 
     if (!shouldEscalate && opts.requeue === true && lead.status === 'in_flight') {
       lead.status = 'queued'
@@ -448,6 +440,14 @@ export class LeadMarket {
     reopened.priorityScore = this.scoreLead(reopened)
     this.leads.set(leadId, reopened)
     return reopened
+  }
+
+  /** Return an in-flight lead whose branch never ran (driver exhausted / host stop) to the queue uncharged, never refuted. */
+  releaseUnattempted(leadId: string): ExecutableLead | null {
+    const lead = this.leads.get(leadId)
+    if (!lead || lead.status !== 'in_flight') return null
+    lead.status = 'queued'; lead.attempts = Math.max(0, lead.attempts - 1); lead.priorityScore = this.scoreLead(lead)
+    return lead
   }
 
   markEscalated(leadId: string): ExecutableLead | null {
@@ -632,7 +632,7 @@ export class LeadMarket {
       ...(lead.missingCheck ? { ownershipCheck: lead.missingCheck } : {}),
     }
     return {
-      assetId: `asset_lead_${lead.id}`,
+      assetId: `${FOCUSED_LEAD_ASSET_ID_PREFIX}${lead.id}`,
       category: lead.vulnClass,
       title: `Focused lead ${lead.operationKey} (${lead.vulnClass} / ${lead.targetOracle})`,
       origins: [...new Set(routes.map(r => r.origin))],

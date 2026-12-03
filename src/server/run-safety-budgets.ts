@@ -1156,3 +1156,48 @@ export function resolveRunWorkerConcurrency(input: {
   const source: RunWorkerConcurrencySource = explicit !== undefined ? 'explicit' : fromEnv !== undefined ? 'env' : 'scaled'
   return { concurrency: clampBoundedInt(explicit ?? fromEnv ?? scaled, hardMax), source, scaled, hardMax }
 }
+
+/**
+ * v9 Option 7 global LLM turn safety ceiling (Wave-2 KVM forensics: a flat 1200-turn clamp paused $8.00 / 30m
+ * DeepSeek Flash scans at ~$0.60 with >91% of the USD budget and >18m of wall clock unspent). The logical turn
+ * count is only a finite runaway / OOM backstop — the USD budget and the wall-clock deadline govern termination.
+ *   - Duration-scaled base (unbudgeted / legacy): `turnsPerSecond` per second of run window in `[minTurns, baseMaxTurns]`.
+ *   - Budgeted runs: up to `turnsPerUsd` turns per USD, bounded by `budgetedTurnsPerSecond` of run window (parallel
+ *     lead branches run concurrently) and the `maxTurns` hard ceiling, never below the duration-scaled base.
+ */
+export const V9_GLOBAL_TURN_BUDGET_DEFAULTS = {
+  minTurns: 480,
+  baseMaxTurns: 1_200,
+  turnsPerSecond: 1.2,
+  budgetedTurnsPerSecond: 4,
+  turnsPerUsd: 1_000,
+  defaultDurationMs: 30 * 60_000,
+} as const
+
+export const V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS = {
+  maxTurns: 6_000,
+} as const
+
+export interface ResolvedV9GlobalTurnBudget {
+  readonly maxTurns: number
+  readonly source: 'duration' | 'budget_scaled'
+  /** Duration-only ceiling (the pre-budget-scaling value, always computed for telemetry). */
+  readonly durationScaled: number
+  /** True when the budget-scaled request exceeded a duration bound or the hard ceiling. */
+  readonly truncated: boolean
+}
+
+/** Resolve the v9 global turn ceiling from the run window and (optional) USD budget; omitting `budgetUsd` is the legacy curve. */
+export function resolveV9GlobalTurnBudget(input: { readonly maxDurationMs?: number; readonly budgetUsd?: number } = {}): ResolvedV9GlobalTurnBudget {
+  const d = V9_GLOBAL_TURN_BUDGET_DEFAULTS
+  const hardMax = V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS.maxTurns
+  const durationMs = finiteNonNegative(input.maxDurationMs) > 0 ? finiteNonNegative(input.maxDurationMs) : d.defaultDurationMs
+  const seconds = durationMs / 1000
+  const durationScaled = Math.max(d.minTurns, Math.min(d.baseMaxTurns, Math.floor(seconds * d.turnsPerSecond)))
+  const usd = finiteNonNegative(input.budgetUsd)
+  if (usd <= 0) return { maxTurns: durationScaled, source: 'duration', durationScaled, truncated: false }
+  const requested = Math.floor(usd * d.turnsPerUsd)
+  const bound = Math.min(hardMax, Math.floor(seconds * d.budgetedTurnsPerSecond))
+  const maxTurns = Math.max(durationScaled, Math.min(bound, requested))
+  return { maxTurns, source: maxTurns > durationScaled ? 'budget_scaled' : 'duration', durationScaled, truncated: requested > bound && requested > durationScaled }
+}

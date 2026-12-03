@@ -93,7 +93,7 @@ export interface V9Option7RunRef {
 export interface V9Option7StorageSeam {
   event(runId: string | null, kind: string, message: string, detail?: Record<string, unknown>): unknown
   listEndpoints(runId: string, filter?: { limit?: number }): ReadonlyArray<{ origin: string; method: string; pathTemplate: string }>
-  run(runId: string): { id: string; approvedPersonaIds: readonly string[]; goalRevision?: number; budgetUsd?: number; spentUsd?: number }
+  run(runId: string): { id: string; approvedPersonaIds: readonly string[]; goalRevision?: number; budgetUsd?: number; spentUsd?: number; budgetRequests?: number }
   listFacts?(runId: string, filter?: { includeTainted?: boolean; kind?: string; limit?: number }): ReadonlyArray<{
     id: string; kind: string; origin?: string | null; summary: string; data?: Record<string, unknown> | null; tainted?: boolean
   }>
@@ -193,7 +193,7 @@ const positiveNum = (v: unknown): number | undefined => (typeof v === 'number' &
  */
 function resolveV9RunBudget(
   seam: V9Option7ExecutionSeam, runId: string, fallbackStartedAt: number,
-): Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd' | 'spentUsd'> {
+): Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd' | 'spentUsd' | 'requestBudget'> {
   const elapsed = seam.getMetrics?.().elapsedMs
   const runStartedAtMs = typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0 ? Date.now() - elapsed : fallbackStartedAt
   const durationMs = positiveNum(seam.maxDurationMs) ?? positiveNum(Number(process.env.KOVO_MAX_DURATION_MS))
@@ -201,9 +201,27 @@ function resolveV9RunBudget(
   const readRun = (): ReturnType<V9Option7StorageSeam['run']> | null => { try { return seam.storage.run(runId) } catch { return null } }
   const budgetUsd = positiveNum(seam.budgetUsd) ?? positiveNum(readRun()?.budgetUsd)
   const spentUsd = (): number => Math.max(positiveNum(seam.getMetrics?.().costUsd) ?? 0, positiveNum(readRun()?.spentUsd) ?? 0)
+  // The run row's live-request budget (0 = unlimited) reaches `SpendController` so its stop predicate honors it too.
+  const requestBudget = positiveNum(readRun()?.budgetRequests)
   return {
     ...(deadlineMs !== undefined ? { deadlineMs, runStartedAtMs } : {}),
     ...(budgetUsd !== undefined ? { budgetUsd, spentUsd } : {}),
+    ...(requestBudget !== undefined ? { requestBudget: Math.floor(requestBudget) } : {}),
+  }
+}
+
+/**
+ * Host stop seam composed with the turn driver's terminal signal: once the driver stops serving turns (global turn
+ * ceiling / budget / deadline / abort recorded in `getMetrics().terminationReason`), every engine loop — including the
+ * Lead Market drain — must stop popping work instead of spinning empty turns and refuting still-queued leads.
+ */
+export function composeV9ShouldStop(seam: Pick<V9Option7ExecutionSeam, 'shouldStop' | 'getMetrics'>): (() => string | null) | undefined {
+  if (!seam.shouldStop && !seam.getMetrics) return undefined
+  return () => {
+    const host = seam.shouldStop?.() ?? null
+    if (host !== null) return host
+    const reason = seam.getMetrics?.().terminationReason
+    return typeof reason === 'string' && reason.length > 0 && reason !== 'completed' ? `turn_driver_${reason}` : null
   }
 }
 
@@ -623,6 +641,7 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
   const transcript = openV9Transcript(seam, runRef.id)
   const onTurn = composeOnTurn(transcript, seam.onTurn)
   const runBudget = resolveV9RunBudget(seam, runRef.id, startedAt)
+  const shouldStop = composeV9ShouldStop(seam)
   const ownsCatalog = !seam.wireCatalog
   const personaLedger = seam.personaLedger ?? new PersonaObjectLedger({ principals })
   const wireCatalog = seam.wireCatalog ?? new WireTemplateCatalog()
@@ -669,7 +688,7 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
       ...(repoDir !== null && seam.repoBash ? { repoBash: seam.repoBash } : {}),
       ...(seam.browser ? { browser: seam.browser } : {}),
       ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
-      ...(seam.shouldStop !== undefined ? { shouldStop: seam.shouldStop } : {}),
+      ...(shouldStop !== undefined ? { shouldStop } : {}),
       ...(seam.onFact !== undefined ? { onFact: seam.onFact } : {}),
       ...(onTurn ? { onTurn } : {}),
     })
