@@ -440,11 +440,10 @@ test('R2-17: static & CLI guards confirm single resolver wiring across floor lan
   assert.doesNotMatch(modalSrc, /name=["']handle["']/)
   assert.doesNotMatch(modalSrc, /name=["']canaryMarkers["']/)
 
-  // All 3 benchmark harness writers pass typed tenantRef and privilege fields.
+  // Both benchmark harness writers pass typed tenantRef and privilege fields.
   for (const scriptPath of [
     'scripts/benchmark-realistic.ts',
     'scripts/smoke-agentic.ts',
-    'scripts/benchmark-multihop.ts',
   ]) {
     const src = readRepo(scriptPath)
     assert.match(src, /\btenantRef\b/, `${scriptPath} must write typed tenantRef`)

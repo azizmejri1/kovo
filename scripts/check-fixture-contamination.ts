@@ -6,7 +6,7 @@
  * benchmark blueprints and runtime libraries under:
  *   - `benchmarks/realistic-bench/`
  *   - `benchmarks/reason-bench/`
- *   - `benchmarks/multihop-saas/`
+ *   - `tests/fixtures/multihop-compat/` (relocated `benchmarks/multihop-saas/` live-target apps)
  *
  * Three contamination categories are derived (minus a curated generic HTTP/OS lexicon so
  * ordinary REST nouns like `users`/`orders` and standard OS paths like `/etc/passwd` never
@@ -391,18 +391,21 @@ function expandRouteTemplate(template: string, vocab: Record<string, string[]>):
 
 /**
  * Derive canary grammar rules, VFS paths, and distinctive blueprint routes directly from the
- * benchmark trees under `benchmarksRoot/benchmarks/{realistic-bench,reason-bench,multihop-saas}`.
+ * benchmark trees under `benchmarksRoot/benchmarks/{realistic-bench,reason-bench}` and the relocated
+ * `benchmarksRoot/tests/fixtures/multihop-compat` fixture (formerly `benchmarks/multihop-saas`).
  */
 export function deriveFixtureRules(benchmarksRoot: string): DerivedFixtureRules {
   const resolvedRoot = resolve(benchmarksRoot)
-  const suites = ['realistic-bench', 'reason-bench', 'multihop-saas']
+  // Repo-relative suite roots. The retired `benchmarks/multihop-saas/` apps live on as the relocated
+  // `tests/fixtures/multihop-compat/` live-target fixture, so its routes stay in the contamination vocabulary.
+  const suites = ['benchmarks/realistic-bench', 'benchmarks/reason-bench', 'tests/fixtures/multihop-compat']
 
   // 1. Canary grammar rules derived from canary.ts, vfs.ts, variant.ts, domain-variant.ts
   const canaryFiles: string[] = []
   const canaryKinds = new Set<string>()
   const fakePrefixes = new Set<string>()
   for (const suite of suites) {
-    const suiteDir = join(resolvedRoot, 'benchmarks', suite)
+    const suiteDir = join(resolvedRoot, suite)
     const candidates = [
       join(suiteDir, 'lib', 'canary.ts'),
       join(suiteDir, 'lib', 'vfs.ts'),
@@ -465,7 +468,7 @@ export function deriveFixtureRules(benchmarksRoot: string): DerivedFixtureRules 
   const vfsFiles: string[] = []
   const vfsPathSet = new Set<string>()
   for (const suite of suites) {
-    const suiteDir = join(resolvedRoot, 'benchmarks', suite)
+    const suiteDir = join(resolvedRoot, suite)
     collectBenchmarkFiles(
       suiteDir,
       (abs) => {
@@ -495,7 +498,7 @@ export function deriveFixtureRules(benchmarksRoot: string): DerivedFixtureRules 
   // 3. Distinctive full-route strings derived from all blueprint/routes files
   const blueprintAbsFiles: string[] = []
   for (const suite of suites) {
-    const appsDir = join(resolvedRoot, 'benchmarks', suite, 'apps')
+    const appsDir = join(resolvedRoot, suite, 'apps')
     collectBenchmarkFiles(
       appsDir,
       (abs) => {
@@ -522,7 +525,7 @@ export function deriveFixtureRules(benchmarksRoot: string): DerivedFixtureRules 
     for (const m of txt.matchAll(/\br\s*\(\s*['"][A-Z]+['"]\s*,\s*['"]([^'"]+)['"]\s*\)/g)) {
       rawTemplates.push(m[1]!)
     }
-    // multihop-saas apiCatalog tuples: ['routeKey', 'svc', 'METHOD', `${p}/...` | '/...', ...]
+    // multihop-compat apiCatalog tuples: ['routeKey', 'svc', 'METHOD', `${p}/...` | '/...', ...]
     for (const m of txt.matchAll(/['"](?:GET|POST|PUT|PATCH|DELETE)['"]\s*,\s*(?:`\$\{p\}([^`]+)`|['"]([^'"]+)['"])/g)) {
       const route = m[1] ? `/api${m[1]}` : m[2]!
       rawTemplates.push(route)
@@ -934,7 +937,7 @@ const usage = `Kovo Blueprint-Derived Fixture-Contamination Ratchet Lint (R2-20)
 Usage:
   node scripts/check-fixture-contamination.ts [--root <dir>] [--baseline <path>] [--json] [--write-baseline] [--bootstrap] [--help]
 
-Derives canary grammars, VFS paths, and distinctive blueprint routes from benchmarks/{realistic-bench,reason-bench,multihop-saas}
+Derives canary grammars, VFS paths, and distinctive blueprint routes from benchmarks/{realistic-bench,reason-bench} + tests/fixtures/multihop-compat
 and enforces a monotone-shrinking baseline over src/server/**/*.ts.
 `
 

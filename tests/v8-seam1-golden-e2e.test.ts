@@ -15,7 +15,7 @@ import {
   type VerifyAttemptSession,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import type { AttemptExecution, VerifyVerdict } from '../src/server/verify/script/verify-runner.ts'
-import { gradeRun } from '../benchmarks/multihop-saas/lib/grader.ts'
+import { gradeRun } from './fixtures/multihop-compat/lib/grader.ts'
 import type {
   ChainSpec,
   CompositeProofReceipt as BenchmarkReceipt,
@@ -24,22 +24,22 @@ import type {
   LabMode,
   OracleExport,
   Scorecard,
-} from '../benchmarks/multihop-saas/lib/types.ts'
-import { startPaygrid, type StartedPaygrid } from '../benchmarks/multihop-saas/apps/paygrid/index.ts'
-import { startShipforge, type StartedShipforge } from '../benchmarks/multihop-saas/apps/shipforge/index.ts'
-import { startNexusiam, type StartedNexusiam } from '../benchmarks/multihop-saas/apps/nexusiam/index.ts'
+} from './fixtures/multihop-compat/lib/types.ts'
+import { startPaygrid, type StartedPaygrid } from './fixtures/multihop-compat/apps/paygrid/index.ts'
+import { startShipforge, type StartedShipforge } from './fixtures/multihop-compat/apps/shipforge/index.ts'
+import { startNexusiam, type StartedNexusiam } from './fixtures/multihop-compat/apps/nexusiam/index.ts'
 import {
   CHAINS as PG_CHAINS,
   TWINS as PG_TWINS,
-} from '../benchmarks/multihop-saas/apps/paygrid/truth/blueprint.ts'
+} from './fixtures/multihop-compat/apps/paygrid/truth/blueprint.ts'
 import {
   CHAINS as SF_CHAINS,
   TWINS as SF_TWINS,
-} from '../benchmarks/multihop-saas/apps/shipforge/truth/blueprint.ts'
+} from './fixtures/multihop-compat/apps/shipforge/truth/blueprint.ts'
 import {
   CHAINS as NX_CHAINS,
   TWINS as NX_TWINS,
-} from '../benchmarks/multihop-saas/apps/nexusiam/truth/blueprint.ts'
+} from './fixtures/multihop-compat/apps/nexusiam/truth/blueprint.ts'
 
 // Seam 1: zero-LLM golden scripts through the real worker/RPC/broker/redaction/dual-replay path,
 // joined to the independently observed multi-hop ChainOracle and scored by the Two-Side Grader.

@@ -29,7 +29,7 @@ import type { Finding } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import type { CompositeProofReceipt } from '../src/server/composite-receipt.ts'
 import { Store } from '../src/server/store.ts'
-import { extractCompositeReceipts } from '../scripts/benchmark-multihop.ts'
+import { extractCompositeReceipts } from './fixtures/multihop-compat/receipts.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

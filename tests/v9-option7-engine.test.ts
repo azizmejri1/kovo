@@ -24,7 +24,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { startPaygrid } from '../benchmarks/multihop-saas/apps/paygrid/index.ts'
+import { startPaygrid } from './fixtures/multihop-compat/apps/paygrid/index.ts'
 import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import { runProseRegexCheck } from '../scripts/check-no-prose-regex.ts'
 import { redact } from '../src/server/redact.ts'
@@ -952,7 +952,7 @@ test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure tele
 test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps white-box-primed per-asset source reads at 4, nudges at turn 10, emits verifyHint, and drops paygrid health/metrics', async () => {
   await withLocalLabEnv(async () => {
   // 1. Real paygrid multi-origin + auth-xray (ALL /health, /health/history, /metrics) drops domain_health & domain_metrics
-  const paygridSrc = join(REPO_ROOT, 'benchmarks', 'multihop-saas', 'apps', 'paygrid', 'src')
+  const paygridSrc = join(REPO_ROOT, 'tests', 'fixtures', 'multihop-compat', 'apps', 'paygrid', 'src')
   const xray = analyzeRepoAuthXRay(paygridSrc)
   const principals: GridPrincipal[] = [
     { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },

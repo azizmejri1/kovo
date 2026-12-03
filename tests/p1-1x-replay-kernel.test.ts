@@ -57,7 +57,7 @@ import {
   verifyScript,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import type { WorkerBackend, WorkerSession, WorkerSessionOptions, VerifyScriptRequest, VerifyScriptResult } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { gradeRun, type ProductSubmittedCompositeProof } from '../benchmarks/multihop-saas/run.ts'
+import { gradeRun, type ProductSubmittedCompositeProof } from './fixtures/multihop-compat/grade.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

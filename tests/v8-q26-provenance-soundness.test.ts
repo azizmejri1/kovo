@@ -28,7 +28,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { eq } from 'drizzle-orm'
 
-import { extractCompositeReceipts } from '../scripts/benchmark-multihop.ts'
+import { extractCompositeReceipts } from './fixtures/multihop-compat/receipts.ts'
 import type { Finding } from '../src/domain.ts'
 import { runAgentScriptProof } from '../src/server/verify/script/agent-script-proof.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
