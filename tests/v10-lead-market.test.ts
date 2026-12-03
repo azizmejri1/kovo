@@ -13,16 +13,19 @@ import type { DataAccessObligation } from '../src/server/discovery/audit/data-ac
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { computeBudgetGovernedTurnCap, computeV9TotalTurnCap } from '../src/server/v9/broker-policy.ts'
 import { DEEP_RUN_MAX_ASSETS, resolveDeepRunMaxAssets, resolveLeadMarketBreadth } from '../src/server/v9/deep-run-breadth.ts'
-import { LeadMarket, MAX_LEAD_MARKET_CAPACITY } from '../src/server/v9/lead-market.ts'
+import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, leadEscalationRejectThreshold, MAX_LEAD_MARKET_CAPACITY } from '../src/server/v9/lead-market.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
 import { runOption7V9Engine, type InvestigatorAction, type Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
 import { escalateStuckLead, isLeadEligibleForEscalation, validateSynthesizedVerifyScript } from '../src/server/v9/proof-synthesizer.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import {
-  consumeSourceCallSlot, createSourceCallBudgetState, MAX_SOURCE_CALLS_PER_ASSET,
-  recordSourceBudgetWireProgress, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET,
+  consumeSourceCallSlot, createSourceCallBudgetState, FOCUSED_LEAD_SOURCE_CALLS_PER_BRANCH, FOCUSED_LEAD_TOTAL_SOURCE_CALLS_PER_BRANCH,
+  isSourceCallTool, isSourceCallBudgetBlocked, MAX_SOURCE_CALLS_PER_ASSET, MAX_TOTAL_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress,
+  resolveSourceCallBudgetLimits, setSourceCallBudgetLimit, SOURCE_CALL_TOOLS, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET,
 } from '../src/server/v9/source-call-budgets.ts'
-import { resolveSpecialistModelPool, runSpecialistAuditors, SPECIALIST_AUDITORS } from '../src/server/v9/specialist-auditors.ts'
+import {
+  detectLeadSetupWall, EMPTY_BRANCH_EXHAUSTION_STREAK, executeLeadMarketSweep, resolveSpecialistModelPool, runSpecialistAuditors, SPECIALIST_AUDITORS,
+} from '../src/server/v9/specialist-auditors.ts'
 import { isV10LeadMarketEnabled, SpendController } from '../src/server/v9/spend-controller.ts'
 
 const ORIGIN = 'http://127.0.0.1:44100'
@@ -142,7 +145,7 @@ test('2: LeadMarket orders leads by Beta-posterior value/dollar, scales to 250 c
   // Online Beta posterior update: confirming cross_tenant_data_access lifts subsequent same-class priority
   const bola2 = market.enqueue({
     id: 'lead_bola_2', operationKey: 'PATCH /api/projects/:id', origin: ORIGIN, method: 'PATCH', pathTemplate: '/api/projects/:id',
-    vulnClass: 'cross_tenant_data_access', targetOracle: 'authz', expectedCostUsd: 0.08, evidenceStrength: 0.7,
+    vulnClass: 'cross_tenant_data_access', targetOracle: 'authz', expectedCostUsd: 0.08, evidenceStrength: 0.65,
   }).lead!
   const beforeScore = bola2.priorityScore
   market.recordConfirm('lead_bola_1')
@@ -158,7 +161,7 @@ test('2: LeadMarket orders leads by Beta-posterior value/dollar, scales to 250 c
   market.recordRefute('lead_redirect_1')
   assert.ok(market.getLead('lead_redirect_2')!.priorityScore < redBefore, 'refuting same class must raise Beta posterior beta and lower priorityScore')
 
-  // Kernel rejection escalation trigger after 2 rejects with missingEvidence
+  // Kernel rejection escalation trigger after 2 rejects with missingEvidence (low-confidence lead, evidenceStrength < 0.7)
   const rej1 = market.recordKernelReject('lead_bola_2', 'missing clean denied control')
   assert.equal(rej1.shouldEscalate, false)
   assert.equal(rej1.kernelRejects, 1)
@@ -448,4 +451,151 @@ test('6: deep-run-breadth and broker-policy retire 12-card / 900-turn caps when 
   assert.equal(res.spendController!.allocationsUsd.reasoning, 3.5)
   assert.equal(res.spendController!.allocationsUsd.tactical, 5.5)
   assert.equal(res.spendController!.allocationsUsd.closed_loop, 1)
+})
+
+const W3_ROUTE = (method: string, pathTemplate: string): GridRoute => ({
+  routeKey: `${ORIGIN} ${method} ${pathTemplate}`, origin: ORIGIN, method, pathTemplate, authSchemes: ['cookie'],
+  isMutation: method !== 'GET', isAuthInfra: false, authoritative: true,
+})
+const W3_ROUTES: GridRoute[] = Array.from({ length: 24 }, (_, i) => W3_ROUTE(i % 2 === 0 ? 'GET' : 'POST', `/api/w3res${i}/:id`))
+const W3_VALID_SCRIPT = 'export default async function (ctx) { const ch = ctx.chain("c1", "authz"); return ctx.result({ title: "t", severity: "high", description: "d" }) }'
+
+test('W3-4: high-confidence leads escalate to Tier-2 after ONE kernel reject; low-confidence leads keep the 2-reject threshold', () => {
+  assert.equal(HIGH_CONFIDENCE_LEAD_EVIDENCE, 0.7)
+  assert.equal(leadEscalationRejectThreshold(0.9), 1)
+  assert.equal(leadEscalationRejectThreshold(0.7), 1)
+  assert.equal(leadEscalationRejectThreshold(0.69), 2)
+  const market = new LeadMarket()
+  const high = market.enqueue({ id: 'lead_hi', operationKey: 'POST /api/invites', vulnClass: 'privilege_escalation', targetOracle: 'authz', evidenceStrength: 0.9 }).lead!
+  const low = market.enqueue({ id: 'lead_lo', operationKey: 'GET /api/files/:id', vulnClass: 'bola', targetOracle: 'authz', evidenceStrength: 0.4 }).lead!
+  const hi1 = market.recordKernelReject(high.id, 'missing owner readback control')
+  assert.equal(hi1.shouldEscalate, true, 'a compiled reject on a high-confidence lead must reach ProofSynthesizer')
+  assert.match(hi1.escalationReason ?? '', /1 kernel rejection/)
+  assert.equal(market.recordKernelReject(low.id, 'missing denied control').shouldEscalate, false)
+  assert.equal(market.recordKernelReject(low.id, 'missing cross-tenant proof').shouldEscalate, true)
+  // An empty reject reason never escalates (missingEvidence is required on the reject path).
+  const bare = market.enqueue({ id: 'lead_bare', operationKey: 'PATCH /api/x', vulnClass: 'mass_assignment', targetOracle: 'state_conservation', evidenceStrength: 0.95 }).lead!
+  assert.equal(market.recordKernelReject(bare.id, '   ').shouldEscalate, false)
+})
+
+test('W3-2: releaseUnattempted returns a never-run in-flight lead to the queue uncharged and is a no-op otherwise', () => {
+  const market = new LeadMarket()
+  market.enqueue({ id: 'lead_rel', operationKey: 'GET /api/a/:id', vulnClass: 'bola', targetOracle: 'authz', evidenceStrength: 0.6 })
+  const popped = market.popNext()!
+  assert.equal(popped.status, 'in_flight')
+  assert.equal(popped.attempts, 1)
+  assert.equal(market.releaseUnattempted(popped.id)?.status, 'queued')
+  assert.equal(market.getLead(popped.id)!.attempts, 0)
+  assert.equal(market.releaseUnattempted(popped.id), null, 'queued leads are not released twice')
+  market.popNext(); market.recordRefute(popped.id)
+  assert.equal(market.releaseUnattempted(popped.id), null, 'resolved leads are never reopened by release')
+})
+
+test('W3-3: canonical source-call classification includes code_graph and focused lead branches get the tight 4 / 8 profile', () => {
+  for (const tool of ['read_source', 'grep_source', 'repo_bash', 'code_graph']) assert.equal(isSourceCallTool(tool), true, tool)
+  for (const tool of ['http_send', 'verify_chain', 'race_burst', 'complete']) assert.equal(isSourceCallTool(tool), false, tool)
+  assert.equal(SOURCE_CALL_TOOLS.size, 4)
+  assert.equal(FOCUSED_LEAD_SOURCE_CALLS_PER_BRANCH, 4)
+  assert.equal(FOCUSED_LEAD_TOTAL_SOURCE_CALLS_PER_BRANCH, 8)
+
+  // Focus is recognized from the LeadMarket focused-asset ID (single prefix source of truth).
+  const market = new LeadMarket()
+  const lead = market.enqueue({ operationKey: 'GET /api/projects/:id', vulnClass: 'bola', targetOracle: 'authz' }).lead!
+  const asset = market.toFocusedAsset(lead, [], PRINCIPALS)
+  assert.deepEqual(resolveSourceCallBudgetLimits({ assetId: asset.assetId, whiteboxPrimed: true }), { limit: 4, totalCeiling: 8 })
+  assert.deepEqual(resolveSourceCallBudgetLimits({ whiteboxPrimed: true }), { limit: WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET, totalCeiling: MAX_TOTAL_SOURCE_CALLS_PER_ASSET })
+  assert.deepEqual(resolveSourceCallBudgetLimits({}), { limit: MAX_SOURCE_CALLS_PER_ASSET, totalCeiling: MAX_TOTAL_SOURCE_CALLS_PER_ASSET })
+
+  // Profile form bounds a focused branch at 8 total source calls even with continuous wire progress.
+  const state = createSourceCallBudgetState()
+  setSourceCallBudgetLimit(state, { focusedLead: true })
+  let allowed = 0
+  for (let i = 0; i < 20; i += 1) {
+    if (consumeSourceCallSlot(state, i % 2 === 0 ? 'code_graph' : 'read_source').allowed) allowed += 1
+    if (i % 4 === 3) recordSourceBudgetWireProgress(state)
+  }
+  assert.equal(allowed, 8, 'code_graph + read_source share the focused 8-call total ceiling')
+  assert.equal(isSourceCallBudgetBlocked(state), true)
+  // Non-source tools never consume a slot, even once capped.
+  assert.equal(consumeSourceCallSlot(state, 'http_send').allowed, true)
+  assert.equal(state.totalCalls, 8)
+  // Legacy number form is unchanged.
+  const legacy = createSourceCallBudgetState()
+  setSourceCallBudgetLimit(legacy, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET)
+  assert.deepEqual([legacy.limit, legacy.totalCeiling], [8, 24])
+})
+
+test('W3-4: detectLeadSetupWall fires only for high-confidence, no-confirm leads with >= 2 live attempts and a reject or all-failing probes', () => {
+  const tr = (status: number, i: number) => ({ exchangeId: `ex_${i}`, method: 'POST', origin: ORIGIN, path: '/api/invites', status })
+  const hi = { evidenceStrength: 0.9 }
+  assert.equal(detectLeadSetupWall(hi, { confirmedDelta: 0, kernelRejectReasons: [], failedTrace: [tr(403, 1), tr(422, 2)] }), true)
+  assert.equal(detectLeadSetupWall(hi, { confirmedDelta: 0, kernelRejectReasons: ['missing control'], failedTrace: [tr(200, 1), tr(200, 2)] }), true)
+  assert.equal(detectLeadSetupWall(hi, { confirmedDelta: 0, kernelRejectReasons: [], failedTrace: [tr(403, 1), tr(200, 2)] }), false, 'a 2xx means setup succeeded')
+  assert.equal(detectLeadSetupWall(hi, { confirmedDelta: 0, kernelRejectReasons: ['x'], failedTrace: [tr(403, 1)] }), false, 'one attempt is not a wall')
+  assert.equal(detectLeadSetupWall(hi, { confirmedDelta: 1, kernelRejectReasons: [], failedTrace: [tr(403, 1), tr(403, 2)] }), false)
+  assert.equal(detectLeadSetupWall({ evidenceStrength: 0.5 }, { confirmedDelta: 0, kernelRejectReasons: ['x'], failedTrace: [tr(403, 1), tr(403, 2)] }), false)
+})
+
+test('W3-4: Tier-2 ProofSynthesizer is reachable from the sweep via a detected setup wall AND a single high-confidence reject', async () => {
+  const submitted: string[] = []
+  const notes: string[] = []
+  const sweep = await executeLeadMarketSweep({
+    routes: [W3_ROUTE('POST', '/api/w3/invites'), W3_ROUTE('PATCH', '/api/w3/roles/:id')], principals: PRINCIPALS, allowedOrigins: [ORIGIN],
+    seedLeads: [
+      { operationKey: 'POST /api/w3/invites', vulnClass: 'w3_setup_wall', targetOracle: 'authz', evidenceStrength: 0.9 },
+      { operationKey: 'PATCH /api/w3/roles/:id', vulnClass: 'w3_single_reject', targetOracle: 'authz', evidenceStrength: 0.8 },
+    ],
+    turnDriver: async req => {
+      if (req.toolNames.includes('submit_verify_script')) return [{ tool: 'submit_verify_script', script: W3_VALID_SCRIPT, vulnClass: 'authz', leadId: req.asset.assetId }]
+      return [{ tool: 'complete', summary: 'none' }]
+    },
+    submitVerifyScript: async req => { submitted.push(req.leadId); return { confirmed: false, reason: 'kernel: no differential' } },
+    onNote: n => notes.push(n),
+    runFocusedAsset: async (_asset, lead) => {
+      const trace = (status: number, i: number) => ({ exchangeId: `ex_${lead.id}_${i}`, method: 'POST', origin: ORIGIN, path: '/x', status })
+      if (lead.vulnClass === 'w3_setup_wall') return { confirmedDelta: 0, kernelRejectReasons: [], failedTrace: [trace(403, 1), trace(403, 2)] }
+      if (lead.vulnClass === 'w3_single_reject') return { confirmedDelta: 0, kernelRejectReasons: ['missing owner readback'], failedTrace: [trace(200, 1)] }
+      return { confirmedDelta: 0, kernelRejectReasons: [], failedTrace: [trace(404, 1)] }
+    },
+  })
+  const proofNotes = notes.filter(n => n.startsWith('tier-2 proof-synthesizer'))
+  assert.equal(submitted.length, 2, `both high-confidence leads must reach submit_verify_script, notes=${JSON.stringify(proofNotes)}`)
+  assert.equal(sweep.market.totalEscalated, 2)
+})
+
+test('W3-2: the drain stops popping once the turn driver is exhausted; never-run leads stay queued instead of refuted', async () => {
+  let exhausted = false, calls = 0, callsAfterExhaustion = 0
+  const notes: string[] = []
+  const sweep = await executeLeadMarketSweep({
+    routes: W3_ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN], budgetUsd: 8, hasReasoningPool: false,
+    shouldStop: () => (exhausted ? 'turn_driver_budget_exhausted' : null), onNote: n => notes.push(n),
+    runFocusedAsset: async (_asset, lead) => {
+      calls += 1
+      if (exhausted) { callsAfterExhaustion += 1; return { confirmedDelta: 0, kernelRejectReasons: [], failedTrace: [] } }
+      if (calls >= 6) exhausted = true
+      return { confirmedDelta: 0, kernelRejectReasons: [], failedTrace: [{ exchangeId: `ex_${lead.id}`, method: 'GET', origin: ORIGIN, path: '/x', status: 404 }] }
+    },
+  })
+  assert.ok(callsAfterExhaustion <= 12, `only in-flight branches may finish after exhaustion, got ${callsAfterExhaustion}`)
+  assert.ok(sweep.market.totalRefuted <= 6, `never-run leads must not be refuted, refuted=${sweep.market.totalRefuted}`)
+  assert.ok(sweep.market.totalQueued >= 12, `unpopped + released leads stay cleanly queued, queued=${sweep.market.totalQueued}`)
+  assert.equal(sweep.market.totalInFlight, 0, 'released leads never linger in_flight')
+  assert.equal(sweep.spend.closedLoopPasses, 0, 'no closed-loop pass after the driver stopped')
+  assert.ok(notes.some(n => n.includes('turn_driver_budget_exhausted')), JSON.stringify(notes.slice(-3)))
+})
+
+test('W3-2: consecutive zero-turn branches halt the drain without a host stop (driver exhaustion streak)', async () => {
+  let calls = 0
+  const notes: string[] = []
+  const sweep = await executeLeadMarketSweep({
+    routes: W3_ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN], budgetUsd: 8, hasReasoningPool: false, onNote: n => notes.push(n),
+    runFocusedAsset: async () => { calls += 1; return { confirmedDelta: 0, kernelRejectReasons: [], failedTrace: [], turnsUsed: 0 } },
+  })
+  assert.equal(EMPTY_BRANCH_EXHAUSTION_STREAK, 2)
+  // Flash-only concurrency is 12: every worker pops once, the first zero-turn result re-pops once, the second halts.
+  assert.ok(calls <= 12 + EMPTY_BRANCH_EXHAUSTION_STREAK - 1, `zero-turn streak must stop popping (in-flight only), got ${calls} branch(es)`)
+  assert.equal(sweep.market.totalRefuted, 0, 'zero-turn branches never refute their leads')
+  assert.equal(sweep.assets.length, 0, 'released branches are not reported as executed assets')
+  assert.equal(sweep.spend.closedLoopPasses, 0)
+  assert.ok(notes.some(n => n.includes('consecutive zero-turn branches')), JSON.stringify(notes.slice(-3)))
 })

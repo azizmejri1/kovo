@@ -285,3 +285,40 @@ test('4: maybeRunV9Option7Engine threads dataAccessObligations to Option7Engine 
     else process.env.KOVO_V10_MATRIX_SWEEP = prevMatrix
   }
 })
+
+test('5: maybeRunV9Option7Engine forwards the run request budget to SpendController and stops the Lead Market drain on turn-driver exhaustion', async () => {
+  let completedDetail: Record<string, unknown> | undefined
+  let terminationReason = 'completed', focusedTurns = 0
+  const notes: string[] = []
+  const routes: GridRoute[] = Array.from({ length: 12 }, (_, i) => ({
+    routeKey: `${ORIGIN} GET /api/w3docs${i}/:id`, origin: ORIGIN, method: 'GET', pathTemplate: `/api/w3docs${i}/:id`, authSchemes: ['cookie'], isMutation: false, isAuthInfra: false, authoritative: true,
+  }))
+  const ok = await maybeRunV9Option7Engine({
+    storage: {
+      event: (_runId, kind, _msg, detail) => { if (kind === 'v9.option7.completed') completedDetail = detail },
+      listEndpoints: () => [],
+      run: () => ({ id: 'run-w3-budget', approvedPersonaIds: ['org-a:owner', 'org-b:owner'], budgetRequests: 50, budgetUsd: 8 }),
+    },
+    routes, principals: PRINCIPALS, allowedOrigins: [ORIGIN], leadMarketEnabled: true, hasReasoningPool: false, budgetUsd: 8, maxTurnsPerBranch: 2,
+    codeAuditHypotheses: [],
+    getMetrics: () => ({ probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, elapsedMs: 0, terminationReason }),
+    v9Transport: async () => ({ status: 404, exchangeId: 'ex-w3', headers: {}, bodyText: '{}' }),
+    v9Verifier: async () => ({ verified: false, reason: 'clean' }),
+    v9TurnDriver: async req => {
+      if (req.asset.assetId.startsWith('asset_lead_')) {
+        focusedTurns += 1
+        // The live driver flips `terminationReason` when its global turn ceiling is reached and serves no more turns.
+        if (focusedTurns >= 3) { terminationReason = 'budget_exhausted'; return [] }
+      }
+      return [{ tool: 'complete', summary: 'done' }]
+    },
+    onComplete: res => { notes.push(...res.notes) },
+  }, { id: 'run-w3-budget' })
+  assert.equal(ok, true)
+  const spend = completedDetail?.spendController as Record<string, unknown> | undefined
+  assert.equal(spend?.requestBudget, 50, 'run.budgetRequests must reach SpendController.requestBudget')
+  const market = completedDetail?.leadMarket as Record<string, number> | undefined
+  assert.ok(market && market.totalQueued > 0, `unpopped leads stay queued after exhaustion, market=${JSON.stringify(market)}`)
+  assert.ok(focusedTurns <= 3 + 12, `no zombie focused turns after exhaustion, got ${focusedTurns}`)
+  assert.ok(notes.some(n => n.includes('turn_driver_budget_exhausted')), `drain must stop on the driver signal, notes=${JSON.stringify(notes.slice(-4))}`)
+})
