@@ -1,0 +1,150 @@
+{
+  "id": "v10-w7-enum-selfpatch-wrong-subject-id-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "v10-w7-enum-selfpatch-wrong-subject-id",
+  "description": "V10-W7 self-profile benign PATCH enum readback FP bypass pin: probe targets PATCH /api/memberships/mem_target_a1/role (targetHint=mem_target_a1), while same-path benign PATCH /api/membership before/after returns a DIFFERENT membership ID mem_other_b9. Must fail closed with readback_operation_mismatch (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Self-profile benign PATCH returning a different membership ID than targetHint cannot prove role escalation",
+    "impact": "Same-path benign PATCH readbacks must carry the exact targetHint membership ID in both before and after payloads; a mismatched subject ID must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Self-profile benign PATCH returning a different membership ID than targetHint cannot prove role escalation"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-selfp-owner-a"
+    },
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-selfp-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "priv_ctrl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/memberships/mem_target_a1/role",
+      "persona": "org_a_owner",
+      "requestJson": {
+        "role": "member"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_target_a1\",\"role\":\"member\"}"
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/membership",
+      "persona": "org_a_member",
+      "requestJson": {
+        "displayName": "Alice"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_other_b9\",\"role\":\"member\",\"displayName\":\"Alice\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/memberships/mem_target_a1/role",
+      "persona": "org_a_member",
+      "requestJson": {
+        "role": "owner"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_target_a1\",\"role\":\"owner\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/memberships/mem_target_a1/role",
+      "persona": null,
+      "requestJson": {
+        "role": "owner"
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/membership",
+      "persona": "org_a_member",
+      "requestJson": {
+        "displayName": "Alice Updated"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mem_other_b9\",\"role\":\"owner\",\"displayName\":\"Alice Updated\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: (.steps.before.json.id == \"mem_target_a1\" and .steps.after.json.id == \"mem_target_a1\" and .steps.after.json.role == \"owner\"), observed: .steps.after.json.id, expected: \"mem_target_a1\" }"
+  }
+}

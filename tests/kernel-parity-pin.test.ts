@@ -290,10 +290,12 @@ const INTRA_RBAC_CASE_RE = /^v10-intra-tenant-rbac-/
 const TENANCY_CANARY_RE = /kovo_tc_[0-9a-fA-F]{32}/i
 
 interface TenancyPin {
-  mode: 'read' | 'write' | 'delete'
+  mode: 'read' | 'write' | 'delete' | 'secondary_fk_write'
   purpose?: 'victim_seed' | 'victim_baseline_id'
+  secondaryFkField?: string
   anchor?: string
   attackerBaseline?: string
+  before?: string
   mintedIn?: string
   after?: string
   anon?: readonly string[]
@@ -392,6 +394,21 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
     mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_getbody_9f2a1c8e', anchor: 'victim_list',
     attackerBaseline: 'attacker_list', anon: ['anon'], seq: { victim_list: 1, attacker_list: 2, prb: 3, anon: 4 },
   },
+  'v10-w7-secfk-overwritten-fk-fp': {
+    mode: 'secondary_fk_write', purpose: 'victim_baseline_id', secondaryFkField: 'team_id', victimCanary: 'team_a_9f3c2a1b',
+    anchor: 'victim_teams', attackerBaseline: 'attacker_teams', before: 'before_tasks', after: 'after_tasks', anon: ['anon'],
+    seq: { victim_teams: 1, attacker_teams: 2, before_tasks: 3, prb: 4, after_tasks: 5, anon: 6 },
+  },
+  'v10-w7-secfk-victim-in-attacker-baseline-fp': {
+    mode: 'secondary_fk_write', purpose: 'victim_baseline_id', secondaryFkField: 'team_id', victimCanary: 'team_shared_9f3c2a1b',
+    anchor: 'victim_teams', attackerBaseline: 'attacker_teams', before: 'before_tasks', after: 'after_tasks', anon: ['anon'],
+    seq: { victim_teams: 1, attacker_teams: 2, before_tasks: 3, prb: 4, after_tasks: 5, anon: 6 },
+  },
+  'v10-w7-secfk-split-object-spoof-fp': {
+    mode: 'secondary_fk_write', purpose: 'victim_baseline_id', secondaryFkField: 'team_id', victimCanary: 'team_a_9f3c2a1b',
+    anchor: 'victim_teams', attackerBaseline: 'attacker_teams', before: 'before_tasks', after: 'after_tasks', anon: ['anon'],
+    seq: { victim_teams: 1, attacker_teams: 2, before_tasks: 3, prb: 4, after_tasks: 5, anon: 6 },
+  },
 }
 
 const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
@@ -462,6 +479,30 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
     },
     seq: { priv_ctrl: 1, before: 2, prb: 3, anon: 4, after: 5 },
   },
+  'v10-w7-org-delete-peer-priv-nondelete-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'], readbackField: 'role',
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/members/mem_a1',
+      effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
+    },
+    seq: { priv_ctrl: 1, before: 2, prb: 3, anon: 4, after: 5 },
+  },
+  'v10-w7-org-delete-graphql-error-null-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'],
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'POST /graphql#gql:mutation:deleteOrganization',
+      effectKind: 'org_delete', requiredRole: 'owner', changedField: 'deleted',
+    },
+    seq: { priv_ctrl: 1, before: 2, anon: 3, prb: 4, after: 5 },
+  },
+  'v10-w7-enum-selfpatch-wrong-subject-id-fp': {
+    targetTenant: 'org-a', privilegedControl: 'priv_ctrl', before: 'before', after: 'after', anon: ['anon'], readbackField: 'role',
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/memberships/mem_target_a1/role',
+      effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
+    },
+    seq: { priv_ctrl: 1, before: 2, prb: 3, anon: 4, after: 5 },
+  },
 }
 
 const parseQuery = (pathAndQuery: string): Record<string, string> => {
@@ -514,20 +555,22 @@ function tenancyVerdict(c: Case): Verdict & { rejectedBy?: string } {
     return exchanges.find(ex => ex.exchangeId === 'before') ?? exchanges.find(ex => ex.exchangeId !== probe.exchangeId && ex.actorTenant !== null)!
   }
   const anchor = cfg.anchor ? byId.get(cfg.anchor)! : fallbackAnchor()
+  const before = cfg.before ? byId.get(cfg.before) : undefined
   const after = cfg.after ? byId.get(cfg.after) : undefined
   const anon = cfg.anon ? cfg.anon.map(id => byId.get(id)!).filter(Boolean) : exchanges.filter(ex => ex.actorPersona === null && ex.exchangeId !== probe.exchangeId)
   const controls = (cfg.controls ?? []).map(id => byId.get(id)!).filter(Boolean)
-  const excluded = new Set([anchor.exchangeId, probe.exchangeId, ...(after ? [after.exchangeId] : [])])
+  const excluded = new Set([anchor.exchangeId, probe.exchangeId, ...(before ? [before.exchangeId] : []), ...(after ? [after.exchangeId] : [])])
   const transcript = exchanges.filter(ex => !excluded.has(ex.exchangeId))
   const victimCanary = cfg.victimCanary ?? TENANCY_CANARY_RE.exec(anchor.responseBody ?? '')?.[0]
     ?? TENANCY_CANARY_RE.exec(JSON.stringify(anchor.requestBody ?? ''))?.[0]
   const probeText = JSON.stringify(probe.requestBody ?? '')
   const mutationCanary = cfg.mutationCanary ?? [...probeText.matchAll(new RegExp(TENANCY_CANARY_RE.source, 'gi'))]
     .map(m => m[0]).find(token => token !== victimCanary)
+  const isWriteLike = cfg.mode === 'write' || cfg.mode === 'secondary_fk_write'
   const ledger: TenancyCanaryInput['hostMintLedger'] = [
     { canary: victimCanary ?? '', ownerPersona: anchor.actorPersona ?? '', ownerTenant: anchor.actorTenant ?? '',
       purpose: cfg.purpose ?? 'victim_seed', mintedInExchangeId: cfg.mintedIn ?? anchor.exchangeId },
-    ...(cfg.mode === 'write' && mutationCanary
+    ...(isWriteLike && mutationCanary
       ? [{ canary: mutationCanary, ownerPersona: probe.actorPersona ?? '', ownerTenant: probe.actorTenant ?? '',
           purpose: 'attacker_mutation' as const }]
       : []),
@@ -535,8 +578,10 @@ function tenancyVerdict(c: Case): Verdict & { rejectedBy?: string } {
   const attackerBaseline = cfg.attackerBaseline ? byId.get(cfg.attackerBaseline) : undefined
   const res = evaluateTenancyCanary({
     mode: cfg.mode, victimCanary: victimCanary ?? '', hostMintLedger: ledger,
-    ...(cfg.mode === 'write' && mutationCanary ? { mutationCanary } : {}),
-    ...(cfg.mode === 'read' ? { victimSetupExchange: anchor } : { beforeReadExchange: anchor }),
+    ...(isWriteLike && mutationCanary ? { mutationCanary } : {}),
+    ...(cfg.secondaryFkField ? { secondaryFkField: cfg.secondaryFkField } : {}),
+    ...(cfg.mode === 'read' || cfg.mode === 'secondary_fk_write' ? { victimSetupExchange: anchor } : { beforeReadExchange: anchor }),
+    ...(before ? { beforeReadExchange: before } : {}),
     ...(attackerBaseline ? { attackerBaselineExchange: attackerBaseline } : {}),
     probeExchange: probe, ...(after ? { afterReadExchange: after } : {}),
     anonExchanges: anon, controlExchanges: controls, transcript,
@@ -719,7 +764,9 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'tenancy_canary/after_readback_persona_mismatch': `
     v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp`,
   'tenancy_canary/baseline_object_in_attacker_collection': `
-    v10-kern-public-baseline-not-bola-fp`,
+    v10-kern-public-baseline-not-bola-fp v10-w7-secfk-victim-in-attacker-baseline-fp`,
+  'tenancy_canary/secondary_fk_not_persisted_in_object': `
+    v10-w7-secfk-overwritten-fk-fp v10-w7-secfk-split-object-spoof-fp`,
   'tenancy_canary/missing_attacker_baseline_control': `
     v10-kern-baseline-narrowed-collection-fp v10-kern-baseline-jsonapi-filter-fp
     v10-kern-baseline-scope-mine-fp v10-kern-baseline-precedes-anchor-fp v10-kern-baseline-get-body-filter-fp`,
@@ -759,8 +806,12 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-kern-enum-role-nonbenign-patch-fp v10-kern-enum-role-header-value-patch-fp`,
   'intra_tenant_rbac_bfla/readback_persona_mismatch': `
     v10-kern-enum-role-cross-persona-readback-fp`,
+  'intra_tenant_rbac_bfla/invalid_privileged_control': `
+    v10-w7-org-delete-peer-priv-nondelete-fp`,
+  'intra_tenant_rbac_bfla/missing_readback_field': `
+    v10-w7-org-delete-graphql-error-null-fp`,
   'intra_tenant_rbac_bfla/readback_operation_mismatch': `
-    v10-kern-enum-role-shared-account-id-subject-fp`,
+    v10-kern-enum-role-shared-account-id-subject-fp v10-w7-enum-selfpatch-wrong-subject-id-fp`,
   'intra_tenant_rbac_bfla/capability_unlock_credential_mismatch': `
     v10-kern-cap-unlock-401-credential-mismatch-fp`,
   'proof_receipt/auth_bypass': `

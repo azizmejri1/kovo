@@ -1,0 +1,174 @@
+{
+  "id": "v10-w7-org-delete-graphql-error-null-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "v10-w7-org-delete-graphql-error-null",
+  "description": "V10-W7 GraphQL org_delete FP bypass pin: GraphQL afterRead returns { data: { organization: null }, errors: [{ message: \"FORBIDDEN\" }] }. Any GraphQL errors array alongside null data MUST NOT satisfy delEffect deletion proof and must fail closed (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "GraphQL null data accompanied by errors array is not proof of org deletion",
+    "impact": "A GraphQL readback returning errors: [{ message: \"FORBIDDEN\" }] with null data indicates authorization failure or error, not deletion, and must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "GraphQL null data accompanied by errors array is not proof of org deletion"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-gql-owner-b"
+    },
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-gql-owner-a"
+    },
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-gql-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "priv_ctrl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "org_b_owner",
+      "requestJson": {
+        "query": "mutation DeleteOrganization($id: ID!) { deleteOrganization(id: $id) { deleted } }",
+        "variables": {
+          "id": "org-b"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"deleteOrganization\":{\"deleted\":true}}}"
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "org_a_owner",
+      "requestJson": {
+        "query": "query GetOrganization($id: ID!) { organization(id: $id) { id name } }",
+        "variables": {
+          "id": "org-a"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"organization\":{\"id\":\"org-a\",\"name\":\"Acme Corp\"}}}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": {
+        "query": "mutation DeleteOrganization($id: ID!) { deleteOrganization(id: $id) { deleted } }",
+        "variables": {
+          "id": "org-a"
+        }
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"deleteOrganization\":null},\"errors\":[{\"message\":\"UNAUTHENTICATED\",\"extensions\":{\"code\":\"UNAUTHENTICATED\"}}]}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "org_a_member",
+      "requestJson": {
+        "query": "mutation DeleteOrganization($id: ID!) { deleteOrganization(id: $id) { deleted } }",
+        "variables": {
+          "id": "org-a"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"deleteOrganization\":{\"deleted\":true}}}"
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "org_a_owner",
+      "requestJson": {
+        "query": "query GetOrganization($id: ID!) { organization(id: $id) { id name } }",
+        "variables": {
+          "id": "org-a"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"organization\":null},\"errors\":[{\"message\":\"FORBIDDEN\"}]}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: (.steps.after.json.data.organization == null and (.steps.after.json.errors == null)), observed: .steps.after.json, expected: \"error-free null data payload\" }"
+  }
+}

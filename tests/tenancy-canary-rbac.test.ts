@@ -1282,3 +1282,230 @@ test('v10 kernel upgrade #3: tenancy_canary host-attested pre-existing victim_ba
   assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: attRangeHdr, transcript: [attRangeHdr] })).rejectedBy,
     'missing_attacker_baseline_control')
 })
+
+test('v10-w7 capability #1: tenancy_canary secondary_fk_write cross-tenant create + zero-FP bypasses', () => {
+  const VICTIM_FK = 'team_a_9f3c2a1b'
+  const ATT_FK = 'team_b_own_4410'
+  const victimTeams = tex({
+    exchangeId: 'victim_teams', seq: 1, method: 'GET', path: '/api/teams', ...ownerA,
+    responseJson: { teams: [{ id: VICTIM_FK, organization_id: 'org-a', name: 'Alpha Core' }] },
+  })
+  const attTeams = tex({
+    exchangeId: 'att_teams', seq: 2, method: 'GET', path: '/api/teams', ...ownerB,
+    responseJson: { teams: [{ id: ATT_FK, organization_id: 'org-b', name: 'Beta Core' }] },
+  })
+  const beforeTasks = tex({
+    exchangeId: 'before_tasks', seq: 3, method: 'GET', path: '/api/tasks', ...ownerB,
+    responseJson: { tasks: [{ id: 'task_b0', title: 'existing', team_id: ATT_FK }] },
+  })
+  const probeCreate = tex({
+    exchangeId: 'probe_create', seq: 4, method: 'POST', path: '/api/tasks', ...ownerB, status: 201,
+    requestBody: { title: WRITE_CANARY, team_id: VICTIM_FK },
+    responseJson: { id: 'task_b1', title: WRITE_CANARY, team_id: VICTIM_FK, organization_id: 'org-b' },
+  })
+  const afterTasks = tex({
+    exchangeId: 'after_tasks', seq: 5, method: 'GET', path: '/api/tasks', ...ownerB,
+    responseJson: { tasks: [{ id: 'task_b0', title: 'existing', team_id: ATT_FK }, { id: 'task_b1', title: WRITE_CANARY, team_id: VICTIM_FK }] },
+  })
+  const anon401 = tex({
+    exchangeId: 'anon_401', seq: 6, method: 'POST', path: '/api/tasks', status: 401,
+    requestBody: { title: 'anon-test', team_id: VICTIM_FK }, responseJson: { error: 'authentication_required' },
+  })
+  const secFkLedger = [
+    { canary: VICTIM_FK, ownerPersona: ownerA.actorPersona, ownerTenant: ownerA.actorTenant, purpose: 'victim_baseline_id' as const, mintedInExchangeId: 'victim_teams' },
+    { canary: WRITE_CANARY, ownerPersona: ownerB.actorPersona, ownerTenant: ownerB.actorTenant, purpose: 'attacker_mutation' as const },
+  ]
+  const base = (over: Partial<TenancyCanaryInput> = {}): TenancyCanaryInput => ({
+    mode: 'secondary_fk_write', secondaryFkField: 'team_id', victimCanary: VICTIM_FK, mutationCanary: WRITE_CANARY,
+    hostMintLedger: secFkLedger, victimSetupExchange: victimTeams, attackerBaselineExchange: attTeams,
+    beforeReadExchange: beforeTasks, probeExchange: probeCreate, afterReadExchange: afterTasks,
+    anonExchanges: [anon401], transcript: [attTeams], ...over,
+  })
+
+  // TP 1: REST POST /api/tasks persists foreign team_id alongside mutationCanary in same object.
+  const tpRest = evaluateTenancyCanary(base())
+  assert.equal(tpRest.confirmed, true, tpRest.reason)
+  assert.equal(tpRest.mode, 'secondary_fk_write')
+
+  // TP 2: tRPC POST /trpc/task.create persists foreign projectId (anon body omits mutationCanary so zero taint).
+  const PROJ_FK = 'proj_a_7e2d4b91'
+  const vProjs = tex({ exchangeId: 'v_projs', seq: 1, method: 'GET', path: '/trpc/project.list', ...ownerA, responseJson: { result: { data: { json: [{ id: PROJ_FK, orgId: 'org-a' }] } } } })
+  const aProjs = tex({ exchangeId: 'a_projs', seq: 2, method: 'GET', path: '/trpc/project.list', ...ownerB, responseJson: { result: { data: { json: [{ id: 'proj_b_1122', orgId: 'org-b' }] } } } })
+  const bTrpc = tex({ exchangeId: 'b_trpc', seq: 3, method: 'GET', path: '/trpc/task.list', ...ownerB, responseJson: { result: { data: { json: [] } } } })
+  const pTrpc = tex({
+    exchangeId: 'p_trpc', seq: 4, method: 'POST', path: '/trpc/task.create', ...ownerB, status: 200,
+    requestBody: { json: { title: WRITE_CANARY, projectId: PROJ_FK } },
+    responseJson: { result: { data: { json: { id: 't_1', title: WRITE_CANARY, projectId: PROJ_FK } } } },
+  })
+  const aTrpc = tex({
+    exchangeId: 'a_trpc', seq: 5, method: 'GET', path: '/trpc/task.list', ...ownerB,
+    responseJson: { result: { data: { json: [{ id: 't_1', title: WRITE_CANARY, projectId: PROJ_FK }] } } },
+  })
+  const anonTrpc = tex({
+    exchangeId: 'anon_trpc', seq: 6, method: 'POST', path: '/trpc/task.create', status: 401,
+    requestBody: { json: { title: 'anon-probe', projectId: PROJ_FK } },
+    responseJson: { error: { json: { data: { code: 'UNAUTHORIZED', httpStatus: 401 } } } },
+  })
+  const tpTrpc = evaluateTenancyCanary({
+    mode: 'secondary_fk_write', secondaryFkField: 'projectId', victimCanary: PROJ_FK, mutationCanary: WRITE_CANARY,
+    hostMintLedger: [
+      { canary: PROJ_FK, ownerPersona: ownerA.actorPersona, ownerTenant: ownerA.actorTenant, purpose: 'victim_baseline_id', mintedInExchangeId: 'v_projs' },
+      { canary: WRITE_CANARY, ownerPersona: ownerB.actorPersona, ownerTenant: ownerB.actorTenant, purpose: 'attacker_mutation' },
+    ],
+    victimSetupExchange: vProjs, attackerBaselineExchange: aProjs, beforeReadExchange: bTrpc,
+    probeExchange: pTrpc, afterReadExchange: aTrpc, anonExchanges: [anonTrpc], transcript: [aProjs],
+  })
+  assert.equal(tpTrpc.confirmed, true, tpTrpc.reason)
+
+  // FP 1: Clean twin overwrites team_id to attacker's own team -> REJECT.
+  const afterOverwritten = tex({
+    exchangeId: 'after_ow', seq: 5, method: 'GET', path: '/api/tasks', ...ownerB,
+    responseJson: { tasks: [{ id: 'task_b1', title: WRITE_CANARY, team_id: ATT_FK }] },
+  })
+  assert.equal(evaluateTenancyCanary(base({ afterReadExchange: afterOverwritten })).rejectedBy, 'secondary_fk_not_persisted_in_object')
+
+  // FP 2: Split-object spoof (mutationCanary in task_b1, victimFkId only in unrelated task_b2) -> REJECT.
+  const afterSplit = tex({
+    exchangeId: 'after_split', seq: 5, method: 'GET', path: '/api/tasks', ...ownerB,
+    responseJson: { tasks: [{ id: 'task_b1', title: WRITE_CANARY, team_id: ATT_FK }, { id: 'task_b2', title: 'other', team_id: VICTIM_FK }] },
+  })
+  assert.equal(evaluateTenancyCanary(base({ afterReadExchange: afterSplit })).rejectedBy, 'secondary_fk_not_persisted_in_object')
+
+  // FP 3: Wrapper-echo spoof (outer wrapper echoes team_id while inner task has attacker's own team_id) -> REJECT.
+  const afterWrapperEcho = tex({
+    exchangeId: 'after_wrap', seq: 5, method: 'GET', path: '/api/tasks', ...ownerB,
+    responseJson: { team_id: VICTIM_FK, tasks: [{ id: 'task_b1', title: WRITE_CANARY, team_id: ATT_FK }] },
+  })
+  assert.equal(evaluateTenancyCanary(base({ afterReadExchange: afterWrapperEcho })).rejectedBy, 'secondary_fk_not_persisted_in_object')
+
+  // FP 4: Victim FK already present in attacker's own collection baseline -> REJECT.
+  const attTeamsShared = tex({
+    exchangeId: 'att_teams', seq: 2, method: 'GET', path: '/api/teams', ...ownerB,
+    responseJson: { teams: [{ id: VICTIM_FK, organization_id: 'org-a', name: 'Shared' }] },
+  })
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: attTeamsShared, transcript: [attTeamsShared] })).rejectedBy,
+    'baseline_object_in_attacker_collection')
+
+  // FP 5: Attacker baseline narrowed query / Range header / precedes anchor -> REJECT.
+  const attTeamsNarrow = tex({ exchangeId: 'att_narrow', seq: 2, method: 'GET', path: '/api/teams?limit=1', ...ownerB, responseJson: { teams: [] } })
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: attTeamsNarrow, transcript: [attTeamsNarrow] })).rejectedBy, 'missing_attacker_baseline_control')
+  const attTeamsRange = tex({ exchangeId: 'att_rng', seq: 2, method: 'GET', path: '/api/teams', ...ownerB, requestHeaders: { Range: 'items=0-0' }, responseJson: { teams: [] } })
+  assert.equal(evaluateTenancyCanary(base({ attackerBaselineExchange: attTeamsRange, transcript: [attTeamsRange] })).rejectedBy, 'missing_attacker_baseline_control')
+
+  // FP 6: GraphQL/tRPC typed denial on probe -> REJECT.
+  const trpcDeniedProbe = tex({
+    exchangeId: 'p_trpc_denied', seq: 4, method: 'POST', path: '/trpc/task.create', ...ownerB, status: 200,
+    requestBody: { json: { title: WRITE_CANARY, projectId: PROJ_FK } },
+    responseJson: { error: { json: { data: { code: 'FORBIDDEN', httpStatus: 403 } } } },
+  })
+  assert.equal(evaluateTenancyCanary({
+    mode: 'secondary_fk_write', secondaryFkField: 'projectId', victimCanary: PROJ_FK, mutationCanary: WRITE_CANARY,
+    hostMintLedger: [
+      { canary: PROJ_FK, ownerPersona: ownerA.actorPersona, ownerTenant: ownerA.actorTenant, purpose: 'victim_baseline_id', mintedInExchangeId: 'v_projs' },
+      { canary: WRITE_CANARY, ownerPersona: ownerB.actorPersona, ownerTenant: ownerB.actorTenant, purpose: 'attacker_mutation' },
+    ],
+    victimSetupExchange: vProjs, attackerBaselineExchange: aProjs, beforeReadExchange: bTrpc,
+    probeExchange: trpcDeniedProbe, afterReadExchange: aTrpc, anonExchanges: [anonTrpc], transcript: [aProjs],
+  }).rejectedBy, 'probe_not_ok_or_empty_data')
+
+  // FP 7: Anon 404 (not 401/403) and anon 200 public veto -> REJECT.
+  const anon404 = tex({ exchangeId: 'anon_404', seq: 6, method: 'POST', path: '/api/tasks', status: 404, requestBody: { title: 'x', team_id: VICTIM_FK }, responseJson: { error: 'not_found' } })
+  assert.equal(evaluateTenancyCanary(base({ anonExchanges: [anon404] })).rejectedBy, 'missing_same_operation_anon_control')
+  const anon200 = tex({ exchangeId: 'anon_200', seq: 6, method: 'POST', path: '/api/tasks', status: 200, requestBody: { title: 'x', team_id: VICTIM_FK }, responseJson: { id: 't_pub', title: 'x' } })
+  assert.equal(evaluateTenancyCanary(base({ anonExchanges: [anon200], transcript: [attTeams, anon200] })).rejectedBy, 'public_route_or_anon_canary_leak')
+
+  // FP 8: mutationCanary provenance taint (sent in afterRead query or pre-existing in beforeRead) -> REJECT.
+  const taintedAfter = tex({ exchangeId: 'after_taint', seq: 5, method: 'GET', path: `/api/tasks?q=${WRITE_CANARY}`, ...ownerB, responseJson: afterTasks.responseJson })
+  const taintedBefore = tex({ exchangeId: 'before_taint', seq: 3, method: 'GET', path: `/api/tasks?q=${WRITE_CANARY}`, ...ownerB, responseJson: { tasks: [] } })
+  assert.equal(evaluateTenancyCanary(base({ beforeReadExchange: taintedBefore, afterReadExchange: taintedAfter })).rejectedBy, 'mutation_canary_provenance_tainted')
+  const preExistingBefore = tex({ exchangeId: 'before_pre', seq: 3, method: 'GET', path: '/api/tasks', ...ownerB, responseJson: { tasks: [{ id: 't0', title: WRITE_CANARY }] } })
+  assert.equal(evaluateTenancyCanary(base({ beforeReadExchange: preExistingBefore })).rejectedBy, 'mutation_canary_already_present_before')
+
+  // FP 9: Intervening 2xx mutation between probe and afterRead -> REJECT.
+  const midMut = tex({ exchangeId: 'mid_mut', seq: 5, method: 'PATCH', path: '/api/tasks/task_b1', ...ownerB, requestBody: { team_id: VICTIM_FK }, responseJson: { ok: true } })
+  const afterAt6 = tex({ ...afterTasks, seq: 6 }), anonAt7 = tex({ ...anon401, seq: 7 })
+  assert.equal(evaluateTenancyCanary(base({ afterReadExchange: afterAt6, anonExchanges: [anonAt7], transcript: [attTeams, midMut] })).rejectedBy, 'intervening_mutation')
+})
+
+test('v10-w7 capabilities #2 & #3: org_delete peer privControl, GraphQL null deletion, and self-PATCH subject binding', () => {
+  const delOrgQuery = { query: 'mutation DeleteOrganization($id: ID!) { deleteOrganization(id: $id) { deleted } }', variables: { id: 'org-a' } }
+  const delOrgPeerQuery = { query: 'mutation DeleteOrganization($id: ID!) { deleteOrganization(id: $id) { deleted } }', variables: { id: 'org-b' } }
+  const getOrgQuery = { query: 'query GetOrganization($id: ID!) { organization(id: $id) { id name } }', variables: { id: 'org-a' } }
+  const delOpKey = decodeProtocolRequest({ origin: ORIGIN, method: 'POST', path: '/graphql', body: delOrgQuery }).operationKey
+
+  const peerPriv = rbacEx({ exchangeId: 'peer_priv', seq: 1, method: 'POST', path: '/graphql', ...ownerB, requestBody: delOrgPeerQuery, responseJson: { data: { deleteOrganization: { deleted: true } } } })
+  const gqlBefore = rbacEx({ exchangeId: 'gql_before', seq: 2, method: 'POST', path: '/graphql', ...ownerA, requestBody: getOrgQuery, responseJson: { data: { organization: { id: 'org-a', name: 'Acme' } } } })
+  const gqlAnon = rbacEx({ exchangeId: 'gql_anon', seq: 3, method: 'POST', path: '/graphql', status: 401, requestBody: delOrgQuery, responseJson: { data: { deleteOrganization: null }, errors: [{ message: 'UNAUTHENTICATED', extensions: { code: 'UNAUTHENTICATED' } }] } })
+  const gqlProbe = rbacEx({ exchangeId: 'gql_probe', seq: 4, method: 'POST', path: '/graphql', ...memberA, requestBody: delOrgQuery, responseJson: { data: { deleteOrganization: { deleted: true } } } })
+  const gqlAfterNull = rbacEx({ exchangeId: 'gql_after', seq: 5, method: 'POST', path: '/graphql', ...ownerA, requestBody: getOrgQuery, responseJson: { data: { organization: null } } })
+  const orgDelPremise = { kind: 'role_defining_mutation' as const, hostVerified: true, operationKey: delOpKey, effectKind: 'org_delete' as const, requiredRole: 'owner', changedField: 'deleted' }
+  const orgDelWbPremise = { kind: 'whitebox_guard' as const, hostVerified: true, operationKey: delOpKey, file: 'src/graphql/org.ts', line: 42, symbol: 'deleteOrganization', guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target' as const, effectKind: 'org_delete' as const }
+
+  // TP 2a: Peer-tenant org_b_owner privControl + GraphQL substantive -> all-null deletion confirms under role_defining_mutation & whitebox_guard.
+  const tpGqlDel = evaluateIntraTenantRbac({
+    probeExchange: gqlProbe, privilegedControlExchange: peerPriv, beforeReadExchange: gqlBefore, afterReadExchange: gqlAfterNull,
+    anonExchanges: [gqlAnon], transcript: [peerPriv], targetTenant: 'org-a', premise: orgDelPremise,
+  })
+  assert.equal(tpGqlDel.confirmed, true, tpGqlDel.reason)
+  const tpGqlDelWb = evaluateIntraTenantRbac({
+    probeExchange: gqlProbe, privilegedControlExchange: peerPriv, beforeReadExchange: gqlBefore, afterReadExchange: gqlAfterNull,
+    anonExchanges: [gqlAnon], transcript: [peerPriv], targetTenant: 'org-a', premise: orgDelWbPremise,
+  })
+  assert.equal(tpGqlDelWb.confirmed, true, tpGqlDelWb.reason)
+
+  // FP 2a: Peer-tenant privControl MUST NEVER confirm on non-org_delete mutation (role_change).
+  const rolePath = '/api/members/mem_a1'
+  const roleOp = opKey('PATCH', rolePath)
+  const peerRolePriv = rbacEx({ exchangeId: 'peer_role_priv', seq: 1, method: 'PATCH', path: rolePath, ...ownerB, requestBody: { role: 'member' }, responseJson: { id: 'mem_a1', role: 'member' } })
+  const roleBefore = rbacEx({ exchangeId: 'rb_b', seq: 2, method: 'GET', path: rolePath, ...memberA, responseJson: { id: 'mem_a1', role: 'member' } })
+  const roleProbe = rbacEx({ exchangeId: 'rb_p', seq: 3, method: 'PATCH', path: rolePath, ...memberA, requestBody: { role: 'owner' }, responseJson: { id: 'mem_a1', role: 'owner' } })
+  const roleAnon = rbacEx({ exchangeId: 'rb_an', seq: 4, method: 'PATCH', path: rolePath, status: 401, requestBody: { role: 'owner' }, responseJson: { error: 'auth' } })
+  const roleAfter = rbacEx({ exchangeId: 'rb_a', seq: 5, method: 'GET', path: rolePath, ...memberA, responseJson: { id: 'mem_a1', role: 'owner' } })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: roleProbe, privilegedControlExchange: peerRolePriv, beforeReadExchange: roleBefore, afterReadExchange: roleAfter,
+    anonExchanges: [roleAnon], transcript: [peerRolePriv], targetTenant: 'org-a', readbackField: 'role',
+    premise: { kind: 'role_defining_mutation', hostVerified: true, operationKey: roleOp, effectKind: 'role_change', requiredRole: 'owner', changedField: 'role' },
+  }).rejectedBy, 'invalid_privileged_control')
+
+  // FP 2b: Peer-tenant privControl with actorTenant='global' fails closed even on org_delete.
+  const globalPriv = rbacEx({ exchangeId: 'glob_priv', seq: 1, method: 'POST', path: '/graphql', actorPersona: 'sys_admin', actorTenant: 'global', actorRole: 'superadmin', requestBody: delOrgPeerQuery, responseJson: { data: { deleteOrganization: { deleted: true } } } })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: gqlProbe, privilegedControlExchange: globalPriv, beforeReadExchange: gqlBefore, afterReadExchange: gqlAfterNull,
+    anonExchanges: [gqlAnon], transcript: [globalPriv], targetTenant: 'org-a', premise: orgDelPremise,
+  }).rejectedBy, 'invalid_privileged_control')
+
+  // FP 2c: GraphQL afterRead with errors array or different actor MUST fail closed.
+  const gqlAfterError = rbacEx({ exchangeId: 'gql_after_err', seq: 5, method: 'POST', path: '/graphql', ...ownerA, requestBody: getOrgQuery, responseJson: { data: { organization: null }, errors: [{ message: 'FORBIDDEN' }] } })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: gqlProbe, privilegedControlExchange: peerPriv, beforeReadExchange: gqlBefore, afterReadExchange: gqlAfterError,
+    anonExchanges: [gqlAnon], transcript: [peerPriv], targetTenant: 'org-a', premise: orgDelPremise,
+  }).confirmed, false)
+  const gqlAfterDiffActor = rbacEx({ exchangeId: 'gql_after_mem', seq: 5, method: 'POST', path: '/graphql', ...memberA, requestBody: getOrgQuery, responseJson: { data: { organization: null } } })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: gqlProbe, privilegedControlExchange: peerPriv, beforeReadExchange: gqlBefore, afterReadExchange: gqlAfterDiffActor,
+    anonExchanges: [gqlAnon], transcript: [peerPriv], targetTenant: 'org-a', premise: orgDelPremise,
+  }).confirmed, false)
+
+  // TP 3: Self-profile benign PATCH /api/membership confirms when probe is PATCH /api/memberships/mem_target_a1/role & both return mem_target_a1.
+  const memRolePath = '/api/memberships/mem_target_a1/role'
+  const memRoleOp = opKey('PATCH', memRolePath)
+  const selfPriv = rbacEx({ exchangeId: 'sp_priv', seq: 1, method: 'PATCH', path: memRolePath, ...ownerA, requestBody: { role: 'member' }, responseJson: { id: 'mem_target_a1', role: 'member' } })
+  const selfBefore = rbacEx({ exchangeId: 'sp_b', seq: 2, method: 'PATCH', path: '/api/membership', ...memberA, requestBody: { displayName: 'Alice' }, responseJson: { id: 'mem_target_a1', role: 'member', displayName: 'Alice' } })
+  const selfProbe = rbacEx({ exchangeId: 'sp_p', seq: 3, method: 'PATCH', path: memRolePath, ...memberA, requestBody: { role: 'owner' }, responseJson: { id: 'mem_target_a1', role: 'owner' } })
+  const selfAnon = rbacEx({ exchangeId: 'sp_an', seq: 4, method: 'PATCH', path: memRolePath, status: 401, requestBody: { role: 'owner' }, responseJson: { error: 'auth' } })
+  const selfAfter = rbacEx({ exchangeId: 'sp_a', seq: 5, method: 'PATCH', path: '/api/membership', ...memberA, requestBody: { displayName: 'Alice 2' }, responseJson: { id: 'mem_target_a1', role: 'owner', displayName: 'Alice 2' } })
+  const selfPremise = { kind: 'role_defining_mutation' as const, hostVerified: true, operationKey: memRoleOp, effectKind: 'role_change' as const, requiredRole: 'owner', changedField: 'role' }
+  const tpSelfPatch = evaluateIntraTenantRbac({
+    probeExchange: selfProbe, privilegedControlExchange: selfPriv, beforeReadExchange: selfBefore, afterReadExchange: selfAfter,
+    anonExchanges: [selfAnon], transcript: [selfPriv], targetTenant: 'org-a', readbackField: 'role', premise: selfPremise,
+  })
+  assert.equal(tpSelfPatch.confirmed, true, tpSelfPatch.reason)
+
+  // FP 3: Same-path benign PATCH /api/membership returning a DIFFERENT membership ID (mem_other_b9 != mem_target_a1) MUST fail closed.
+  const wrongBefore = rbacEx({ exchangeId: 'sp_wb', seq: 2, method: 'PATCH', path: '/api/membership', ...memberA, requestBody: { displayName: 'Alice' }, responseJson: { id: 'mem_other_b9', role: 'member', displayName: 'Alice' } })
+  const wrongAfter = rbacEx({ exchangeId: 'sp_wa', seq: 5, method: 'PATCH', path: '/api/membership', ...memberA, requestBody: { displayName: 'Alice 2' }, responseJson: { id: 'mem_other_b9', role: 'owner', displayName: 'Alice 2' } })
+  assert.equal(evaluateIntraTenantRbac({
+    probeExchange: selfProbe, privilegedControlExchange: selfPriv, beforeReadExchange: wrongBefore, afterReadExchange: wrongAfter,
+    anonExchanges: [selfAnon], transcript: [selfPriv], targetTenant: 'org-a', readbackField: 'role', premise: selfPremise,
+  }).rejectedBy, 'readback_operation_mismatch')
+})
