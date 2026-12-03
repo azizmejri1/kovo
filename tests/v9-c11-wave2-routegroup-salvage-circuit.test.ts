@@ -130,7 +130,7 @@ test('C11-A Fix 1a/1c: Wave-2 ranking excludes edge buckets and boosts white-box
     cand(mixed, 3, { score: 8, touchedOrigins: new Set([EDGE, LIVE]) }), // edge-dominated but reached a live origin
   ], { edgeProtected: edge, nextActionsByOrigin: new Map(), maxPicks: 4 })
   assert.deepEqual(picks.map(p => p.asset.assetId), ['asset_financial_ledger_origin_api', 'asset_identity_access'])
-  assert.equal(picks[0]!.boost, 4 + 3, 'confirmed SCA (4) + high sibling diff (3)')
+  assert.equal(picks[0]!.boost, 0 + 3, 'confirmed SCA (WAVE2_BOOST_WEIGHTS.scaConfirmed = 0) + high sibling diff (3)')
   assert.equal(picks[1]!.priority, 8 * WAVE2_EDGE_PENALTY_FACTOR, 'edge-dominated card that reached a live origin is heavily penalized')
 
   // Next-Action routes and Wave-1 401/201 auth-boundary responses boost; later rounds need new dynamic signal.

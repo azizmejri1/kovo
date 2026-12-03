@@ -6,9 +6,10 @@
  *      walls) won slots on Wave-1 noise even though nothing behind the wall is reachable unauthenticated;
  *   2. dedicated high-signal cards (deterministic white-box leads) with little Wave-1 dynamic signal never qualified.
  * This module excludes (or heavily penalizes) predominantly edge-protected cards and boosts cards by deterministic
- * white-box signal density: confirmed SCA x config leads, `high` sibling-guard diffs, CA-W1 corroborated (`signed_url_upload_policy` /
+ * white-box signal density: `high` sibling-guard diffs, CA-W1 corroborated (`signed_url_upload_policy` /
  * `xff_ratelimit_bypass`) and header-presence / missing-gateway leads, live extracted `Next-Action`
- * routes on the card's origins, and Wave-1 `401` / `201` auth-boundary responses.
+ * routes on the card's origins, and Wave-1 `401` / `201` auth-boundary responses. V10: confirmed SCA x config leads are
+ * still counted (telemetry) but weigh zero, so dependency advisories never outrank or starve behavioral / code-audit leads.
  */
 import type { CrownJewelAsset } from './asset-triage.ts'
 import { canonicalOrigin, corroboratedLeadKind, isHeaderPresenceOrGatewayLead } from './asset-origin-split.ts'
@@ -18,8 +19,11 @@ export { countNextActionsByOrigin, normalizeEdgeProtectedOrigins } from './asset
 export const WAVE2_EDGE_PROTECTED_SHARE = 0.5
 /** Priority multiplier for a predominantly edge-protected card that still touched a live (non-edge) origin in Wave 1. */
 export const WAVE2_EDGE_PENALTY_FACTOR = 0.25
-/** Per-signal weights and per-card caps for the white-box density boost (bounded so one noisy card cannot dominate). */
-export const WAVE2_BOOST_WEIGHTS = { scaConfirmed: 4, highSiblingDiff: 3, corroboratedLead: 4, headerPresenceLead: 3, nextActionRoute: 2, authBoundary: 1 } as const
+/**
+ * Per-signal weights and per-card caps for the white-box density boost (bounded so one noisy card cannot dominate).
+ * `scaConfirmed` is 0 by design (V10): a dependency advisory alone never earns or outranks a Wave-2 slot.
+ */
+export const WAVE2_BOOST_WEIGHTS = { scaConfirmed: 0, highSiblingDiff: 3, corroboratedLead: 4, headerPresenceLead: 3, nextActionRoute: 2, authBoundary: 1 } as const
 const MAX_COUNTED_LEADS = 4, MAX_COUNTED_NEXT_ACTIONS = 3, MAX_COUNTED_AUTH_BOUNDARY = 4
 
 /** Share of the card's HTTP surface (routes, else listed origins) living on edge-protected origins; `0` when none are known. */

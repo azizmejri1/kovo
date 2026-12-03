@@ -91,6 +91,8 @@ export interface HostScaLeadRecord {
   readonly basePath?: string | null
   readonly expectedMethod?: string | null
   readonly expectApiResponse?: boolean
+  /** Advisory CVSS-derived severity (`critical` / `high` / `medium` / `moderate` / `low`); absent -> conservative `medium`. */
+  readonly severity?: string | null
 }
 
 export interface HostSignedUrlHandlerRecord {
@@ -132,6 +134,20 @@ export interface ModernSaasCorroboratorHost {
   resolveSignedUrlHandler(handlerFile: string, handlerSymbol: string, liveMethod?: string, livePath?: string): HostSignedUrlHandlerRecord | null
 }
 
+/** Corroborated finding severity: the oracle's fixed class severity, or the advisory's own rating for SCA leads. */
+export type CorroboratedSeverity = 'critical' | 'high' | 'medium' | 'low'
+/** Separation metadata: dependency-advisory corroboration (`sca_inventory`) vs. a behavioral control-vs-variant finding. */
+export type CorroboratedFindingOrigin = 'sca_inventory' | 'behavioral'
+
+/**
+ * Normalize an advisory severity label to the finding scale. Never inflates: unknown / absent labels default to `medium`
+ * (conservative), `moderate` maps to `medium`, and a `low` advisory stays `low`.
+ */
+export function normalizeScaAdvisorySeverity(raw: string | null | undefined): CorroboratedSeverity {
+  const v = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  return v === 'critical' || v === 'high' || v === 'low' ? v : 'medium'
+}
+
 export interface ModernSaasCorroborationOutcome {
   readonly confirmed: boolean
   readonly oracleId: ModernSaasOracleId
@@ -143,7 +159,8 @@ export interface ModernSaasCorroborationOutcome {
   readonly vulnClass: string
   readonly cwe: string
   readonly category: string
-  readonly severity: 'high' | 'medium'
+  readonly severity: CorroboratedSeverity
+  readonly findingOrigin: CorroboratedFindingOrigin
   readonly title: string
   readonly receiptRow?: CorroboratedReceiptRow
   /** Confirmed only: the host-recorded differential pair (control vs. probe) persisted as the replay spec's steps. */
@@ -279,12 +296,14 @@ const CORROBORATED_CWE: Readonly<Record<CorroboratedOracleClass, string>> = Obje
     return [cls, cwe]
   }),
 ) as Record<CorroboratedOracleClass, string>)
-const corroboratedMeta = <S extends 'high' | 'medium'>(vulnClass: CorroboratedOracleClass, severity: S) =>
-  ({ vulnClass, cwe: CORROBORATED_CWE[vulnClass], category: CORROBORATED_GRADER_CATEGORY[vulnClass], severity })
+const corroboratedMeta = (vulnClass: CorroboratedOracleClass, severity: CorroboratedSeverity) => ({
+  vulnClass, cwe: CORROBORATED_CWE[vulnClass], category: CORROBORATED_GRADER_CATEGORY[vulnClass], severity,
+  findingOrigin: (vulnClass === 'sca_corroborated_cve' ? 'sca_inventory' : 'behavioral') as CorroboratedFindingOrigin,
+})
 
 function rejectedOutcome(
   oracleId: ModernSaasOracleId, rejectedBy: string, missing: readonly string[], reason: string,
-  meta: { origin: string; method: string; path: string; exchangeIds: readonly string[]; vulnClass: string; cwe: string; category: string; severity: 'high' | 'medium'; title: string },
+  meta: { origin: string; method: string; path: string; exchangeIds: readonly string[]; vulnClass: string; cwe: string; category: string; severity: CorroboratedSeverity; findingOrigin: CorroboratedFindingOrigin; title: string },
 ): ModernSaasCorroborationOutcome {
   const verdict: ModernSaasOracleVerdict = Object.freeze({
     confirmed: false, oracleId, reason, rejectedBy, missingEvidence: Object.freeze([...missing]), evidence: Object.freeze({}),
@@ -339,8 +358,9 @@ export function evaluateModernSaasCorroboration(
 
   switch (req.kind) {
     case 'sca_corroborated_cve': {
-      const baseMeta = corroboratedMeta('sca_corroborated_cve', 'high')
       const lead = host.resolveScaLead(req.advisoryId, req.packageName, req.expectedRoutePattern)
+      // V10: the advisory's own CVSS-derived severity (never a hardcoded `high`); conservative `medium` only when absent.
+      const baseMeta = corroboratedMeta('sca_corroborated_cve', normalizeScaAdvisorySeverity(lead?.severity))
       const live = host.loadExchange(req.liveExchangeId)
       const neg = host.loadExchange(req.negativeControlExchangeId)
       const exchangeIds = [req.liveExchangeId, req.negativeControlExchangeId].filter(Boolean)
@@ -349,6 +369,8 @@ export function evaluateModernSaasCorroboration(
       const path = live?.pathAndQuery ?? lead?.expectedRoutePattern ?? '/'
       const title = `Corroborated ${req.advisoryId} in ${req.packageName} on ${method} ${path.split('?')[0]}`
       if (!lead) return rejectedOutcome('sca_corroborated_cve', 'host_sca_lead_not_found', ['verified_host_sca_lead'], `No host-verified SCA × config lead matched (${req.advisoryId}, ${req.packageName}).`, { ...baseMeta, origin, method, path, exchangeIds, title })
+      // Low-severity advisories stay inventory-only: no kernel evaluation, never an actionable corroborated finding.
+      if (baseMeta.severity === 'low') return rejectedOutcome('sca_corroborated_cve', 'sca_low_severity_inventory_only', ['actionable_advisory_severity'], `Advisory ${req.advisoryId} is rated low severity; low-severity dependency advisories are tracked as inventory only and are not live-verified.`, { ...baseMeta, origin, method, path, exchangeIds, title })
       if (!live || !neg) return rejectedOutcome('sca_corroborated_cve', 'host_exchange_not_found', ['live_and_negative_control_exchanges'], 'One or both cited broker exchanges were not found in host storage.', { ...baseMeta, origin, method, path, exchangeIds, title })
 
       const factLog = recordExchangesIntoFactLog([live, neg])
@@ -534,7 +556,7 @@ export function buildCorroboratedReplaySpec(
     category: outcome.category,
     cwe: outcome.cwe,
     severity: outcome.severity,
-    severityRationale: `Confirmed by confirmation-kernel oracle ${outcome.oracleId}.`,
+    severityRationale: `Confirmed by confirmation-kernel oracle ${outcome.oracleId}.${outcome.findingOrigin === 'sca_inventory' ? ` Severity follows the dependency advisory's own rating (${outcome.severity}).` : ''}`,
     impact: (binding.copy?.impact ?? fallbackImpact(outcome)).slice(0, 1200),
     remediation: binding.copy?.remediation ?? fallbackRemediation(outcome),
     recheckInstructions: binding.copy?.recheck ?? fallbackRecheck(outcome),
@@ -580,7 +602,7 @@ export function persistCorroboratedModernSaasFinding(input: {
   if (existing) return { findingId: existing.id, created: false }
   const artifact = storage.addArtifact(
     run, assignment, 'replay', `v9 corroborated kernel · ${outcome.oracleId} · ${outcome.method} ${outcome.path.split('?')[0]}`,
-    JSON.stringify({ oracleId: outcome.oracleId, verdict: outcome.verdict, receipt: outcome.receiptRow, exchangeIds: outcome.exchangeIds }, null, 2),
+    JSON.stringify({ oracleId: outcome.oracleId, findingOrigin: outcome.findingOrigin, verdict: outcome.verdict, receipt: outcome.receiptRow, exchangeIds: outcome.exchangeIds }, null, 2),
     `v9-corroborated:${findingId}`, secrets,
   )
   const confirmedAt = Date.now()

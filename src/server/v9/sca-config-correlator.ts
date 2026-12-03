@@ -7,8 +7,11 @@
  *
  *   - `confirmed_config_match`  vulnerable version AND every surface the advisory needs is enabled by config;
  *   - `plausible_surface_match` vulnerable web-facing framework package, surface not (fully) proven by config;
- *   - `dependency_only`         dev/build-only, non-web-facing, or not declared by this app (suppressed from
- *                               noisy live probing).
+ *   - `dependency_only`         dev/build-only, non-web-facing, not declared by this app, low-severity, or
+ *                               subpath-unreachable (inventory-only: suppressed from live probing).
+ *
+ * V10: every lead carries a {@link ScaReachabilityTier}; an advisory naming a vulnerable subpath that no production source
+ * imports is `not_applicable`. Generic HTTP-framework profiles bind only config-proven surfaces (no any-route fallback).
  *
  * Leads carry repo-relative config evidence, framework-default candidate routes (respecting `basePath`),
  * the auth state needed to reach the surface, and a defensive control-vs-variant verification plan.
@@ -31,6 +34,14 @@ export type {
 export type ScaMatchStrength = 'confirmed_config_match' | 'plausible_surface_match' | 'dependency_only'
 export type ScaRequiredAuthState = 'anon' | 'self_register' | 'authenticated'
 export type ScaHttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'ANY'
+/**
+ * Import reachability of the vulnerable package in production source (tests, fixtures, vendored deps excluded):
+ *   - `imported_subpath` the advisory's vulnerable subpath / submodule is imported;
+ *   - `imported_root`    the package is imported (the advisory names no narrower entry point);
+ *   - `declared_only`    pinned but no production import found (framework may still be config/CLI-loaded);
+ *   - `not_applicable`   the advisory names a vulnerable subpath and production code has zero imports of it.
+ */
+export type ScaReachabilityTier = 'declared_only' | 'imported_root' | 'imported_subpath' | 'not_applicable'
 
 export interface ScaConfigEvidence { readonly file: string; readonly line: number; readonly detail: string }
 export interface ScaCandidateRoute { readonly method: ScaHttpMethod; readonly path: string; readonly purpose: string }
@@ -54,6 +65,10 @@ export interface ScaCorrelatedLead {
   readonly candidateRoutes: readonly ScaCandidateRoute[]
   readonly requiredAuthState: ScaRequiredAuthState
   readonly verificationHint: string
+  /** Import reachability tier of the advisory's vulnerable entry point in production source. */
+  readonly reachability?: ScaReachabilityTier
+  /** Vulnerable entry-point subpaths / submodules named by the advisory metadata (empty = whole package). */
+  readonly vulnerableSubpaths?: readonly string[]
   /** Higher = verify first (match strength dominates, then severity). */
   readonly priority: number
 }
@@ -83,6 +98,8 @@ interface FrameworkProfile {
   readonly id: string
   readonly ecosystem: ScaEcosystem
   readonly packages: readonly string[]
+  /** Generic HTTP framework: promoted only when every advisory-required surface is proven by config (no fallback). */
+  readonly generic?: boolean
   readonly authImpliesPasswordRecovery?: boolean
   /** Surfaces every install of the framework exposes (built-in endpoints), unless disabled in config. */
   readonly implicitSurfaces?: readonly ScaSurfaceKind[]
@@ -156,17 +173,17 @@ const FRAMEWORK_PROFILES: readonly FrameworkProfile[] = [
     ],
   },
   {
-    id: 'node-http', ecosystem: 'npm', packages: ['express', 'fastify', 'koa', 'hono', '@hapi/hapi', '@nestjs/core', 'jsonwebtoken'],
+    id: 'node-http', ecosystem: 'npm', generic: true, packages: ['express', 'fastify', 'koa', 'hono', '@hapi/hapi', '@nestjs/core', 'jsonwebtoken'],
     classSurfaces: { open_redirect: ['redirect'], xss: ['redirect'] },
     routes: [{ surface: 'redirect', method: 'GET', path: '{redirectRoute}', purpose: 'route issuing a redirect' }],
   },
   {
-    id: 'python-http', ecosystem: 'pypi', packages: ['django', 'flask', 'fastapi', 'starlette', 'werkzeug', 'pyjwt'],
+    id: 'python-http', ecosystem: 'pypi', generic: true, packages: ['django', 'flask', 'fastapi', 'starlette', 'werkzeug', 'pyjwt'],
     classSurfaces: { open_redirect: ['redirect'] },
     routes: [{ surface: 'redirect', method: 'GET', path: '{redirectRoute}', purpose: 'route issuing a redirect' }],
   },
   {
-    id: 'go-http', ecosystem: 'go',
+    id: 'go-http', ecosystem: 'go', generic: true,
     packages: ['github.com/gin-gonic/gin', 'github.com/labstack/echo/v4', 'github.com/gofiber/fiber/v2', 'github.com/go-chi/chi/v5', 'github.com/golang-jwt/jwt/v5', 'github.com/golang-jwt/jwt/v4'],
     classSurfaces: { open_redirect: ['redirect'] },
     routes: [{ surface: 'redirect', method: 'GET', path: '{redirectRoute}', purpose: 'route issuing a redirect' }],
@@ -198,9 +215,11 @@ const MAX_PLACEHOLDER_VALUES = 4
 const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
   'node_modules', '.git', 'dist', 'build', '.next', 'out', 'coverage', '.cache', 'vendor', '__pycache__', '.venv', 'venv', 'target',
   'tests', 'test', '__tests__', 'spec', 'specs', 'fixtures', 'e2e', 'cypress', 'playwright', 'docs', '.turbo', '.vercel', '.output',
+  '__mocks__', '__fixtures__', 'mocks', 'testdata',
 ])
 const INSPECT_EXTENSIONS: ReadonlySet<string> = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.sql', '.prisma', '.py', '.go'])
-const SKIP_SUFFIXES: readonly string[] = ['.d.ts', '.min.js', '.test.ts', '.test.tsx', '.test.js', '.spec.ts', '.spec.tsx', '.spec.js', '_test.go', '_test.py']
+const SKIP_SUFFIXES: readonly string[] = ['.d.ts', '.min.js', '.test.ts', '.test.tsx', '.test.js', '.spec.ts', '.spec.tsx', '.spec.js', '_test.go', '_test.py', '_spec.rb', '.stories.tsx']
+const isTestFileName = (lower: string): boolean => SKIP_SUFFIXES.some(s => lower.endsWith(s)) || /^test_.*\.py$/.test(lower) || lower === 'conftest.py'
 
 const RE_SLUG = /\bslug\s*:\s*['"`]([A-Za-z0-9_-]+)['"`]/
 const RE_AUTH_ENABLED = /\bauth\s*:\s*(?:true\b|\{)/
@@ -262,7 +281,7 @@ function addEvidence(report: AppSurfaceReport, kind: ScaSurfaceKind, ev: ScaConf
   report.surfaces.set(kind, list)
 }
 
-function listInspectableFiles(appAbs: string): { files: string[]; truncated: boolean } {
+function listInspectableFiles(appAbs: string, extensions: ReadonlySet<string> = INSPECT_EXTENSIONS): { files: string[]; truncated: boolean } {
   const files: string[] = []
   const queue: string[] = [appAbs]
   let truncated = false
@@ -278,7 +297,7 @@ function listInspectableFiles(appAbs: string): { files: string[]; truncated: boo
       if (st.isDirectory()) { if (!EXCLUDED_DIRS.has(name) && !name.startsWith('.')) queue.push(full); continue }
       if (!st.isFile() || st.size > MAX_INSPECT_BYTES) continue
       const lower = name.toLowerCase()
-      if (!INSPECT_EXTENSIONS.has(extname(lower)) || SKIP_SUFFIXES.some(s => lower.endsWith(s))) continue
+      if (!extensions.has(extname(lower)) || isTestFileName(lower)) continue
       if (files.length >= MAX_INSPECT_FILES) { truncated = true; return { files, truncated } }
       files.push(full)
     }
@@ -441,6 +460,132 @@ function inspectAppSurface(appAbs: string, repoRoot: string): AppSurfaceReport {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// V10 polyglot import reachability (production source across the whole repo; data-driven per ecosystem)
+// ---------------------------------------------------------------------------------------------------------
+interface ImportSite { readonly file: string; readonly line: number }
+interface ImportIndex { readonly specs: ReadonlyMap<string, ImportSite>; readonly truncated: boolean }
+interface ReachRule { readonly sep: string; readonly roots: (pkg: string) => readonly string[] }
+/** PyPI distribution -> import module where they differ (default: lower-case, `-`/`.` -> `_`). */
+const PY_MODULE_ALIASES: Readonly<Record<string, string>> = {
+  pyjwt: 'jwt', pillow: 'PIL', pyyaml: 'yaml', beautifulsoup4: 'bs4', 'python-jose': 'jose', 'python-multipart': 'multipart', djangorestframework: 'rest_framework',
+}
+/** Keyed by ecosystem string so the Ruby / Maven / Cargo rules apply as soon as the lockfile scanner emits them. */
+const REACH_RULES: Readonly<Record<string, ReachRule>> = {
+  npm: { sep: '/', roots: p => [p] },
+  go: { sep: '/', roots: p => [p] },
+  pypi: { sep: '.', roots: p => [PY_MODULE_ALIASES[p.toLowerCase()] ?? p.toLowerCase().replace(/[-.]/g, '_')] },
+  rubygems: { sep: '/', roots: p => [...new Set([p, p.replace(/-/g, '/')])] },
+  maven: { sep: '.', roots: p => [p.split(':')[0] ?? p] },
+  cargo: { sep: '::', roots: p => [p.replace(/-/g, '_')] },
+}
+const IMPORT_EXTENSIONS: ReadonlySet<string> = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts', '.vue', '.svelte', '.astro', '.py', '.go', '.rb', '.java', '.kt', '.rs'])
+/** Internal source-tree segments: reachable through the package root, never a distinct import entry point. */
+const INTERNAL_SEGMENTS: ReadonlySet<string> = new Set(['lib', 'src', 'dist', 'build', 'internal', 'cjs', 'esm', 'es', 'umd', 'node_modules', 'test', 'tests'])
+/** Hostname / file-extension tails that make a dotted token prose (`<mod>.io`, `<pkg>.md`), not a module path. */
+const NON_MODULE_SEGMENTS: ReadonlySet<string> = new Set(['io', 'com', 'org', 'net', 'dev', 'html', 'md', 'js', 'ts', 'json', 'py', 'go', 'rb', 'txt', 'yml', 'yaml'])
+const RE_JS_IMPORT = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)(['"`])([^'"`\s]+)\1/g
+const RE_PY_FROM = /^\s*from\s+([A-Za-z_][\w.]*)\s+import\s+\(?\s*([^#]*)/
+const RE_PY_IMPORT = /^\s*import\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*)/
+const RE_PY_DOTTED_STRING = /['"]([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)['"]/g
+const RE_GO_IMPORT_LINE = /^\s*(?:import\s+)?(?:[\w.]+\s+)?"([^"\s]+)"/
+const RE_JVM_IMPORT = /^\s*import\s+(?:static\s+)?([\w.]+)/
+/** One-import-per-line languages: Ruby `require`, Java/Kotlin `import`, Rust `use` / `extern crate`. */
+const LINE_IMPORT_RES: Readonly<Record<string, RegExp>> = {
+  '.rb': /^\s*require\s*\(?\s*['"]([^'"]+)['"]/, '.java': RE_JVM_IMPORT, '.kt': RE_JVM_IMPORT,
+  '.rs': /^\s*(?:pub\s+)?(?:use\s+(?:::)?([\w:]+)|extern\s+crate\s+(\w+))/,
+}
+const RE_MODULE_SEGMENT = /^[A-Za-z_][\w-]*/, RE_TOKEN_CHAR = /[\w@/.:-]/
+
+/** Module specifiers imported by one production source file (static regex over lines; no evaluation). */
+function importSpecifiersOf(ext: string, lines: readonly string[]): Array<{ spec: string; line: number }> {
+  const out: Array<{ spec: string; line: number }> = []
+  let goBlock = false
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!, lineNo = i + 1
+    if (ext === '.py') {
+      const from = RE_PY_FROM.exec(line)
+      if (from) out.push({ spec: from[1]!, line: lineNo })
+      for (const name of from ? from[2]!.split(',') : []) { const n = name.trim().split(/\s+/)[0]?.replace(/[()]/g, ''); if (n && /^\w+$/.test(n)) out.push({ spec: `${from![1]}.${n}`, line: lineNo }) }
+      const imp = RE_PY_IMPORT.exec(line)
+      if (imp) for (const part of imp[1]!.split(',')) out.push({ spec: part.trim().split(/\s+/)[0]!, line: lineNo })
+      for (const m of line.matchAll(RE_PY_DOTTED_STRING)) out.push({ spec: m[1]!, line: lineNo }) // e.g. settings app registries
+    } else if (ext === '.go') {
+      const trimmed = line.trim()
+      if (/^import\s*\($/.test(trimmed)) { goBlock = true; continue }
+      if (goBlock && trimmed.startsWith(')')) { goBlock = false; continue }
+      if (goBlock || trimmed.startsWith('import ')) { const m = RE_GO_IMPORT_LINE.exec(line); if (m) out.push({ spec: m[1]!, line: lineNo }) }
+    } else if (LINE_IMPORT_RES[ext]) {
+      const m = LINE_IMPORT_RES[ext]!.exec(line); if (m) out.push({ spec: (m[1] ?? m[2])!, line: lineNo })
+    } else {
+      for (const m of line.matchAll(RE_JS_IMPORT)) out.push({ spec: m[2]!, line: lineNo })
+    }
+  }
+  return out
+}
+
+/** One pass over the repo's production source: every imported module specifier -> first import site. */
+function buildImportIndex(repoAbs: string): ImportIndex {
+  const { files, truncated } = listInspectableFiles(repoAbs, IMPORT_EXTENSIONS)
+  const specs = new Map<string, ImportSite>()
+  for (const full of files) {
+    let lines: string[]
+    try { lines = readFileSync(full, 'utf8').split('\n') } catch { continue }
+    for (const { spec, line } of importSpecifiersOf(extname(full).toLowerCase(), lines)) if (!specs.has(spec)) specs.set(spec, { file: relTo(repoAbs, full), line })
+  }
+  return { specs, truncated }
+}
+
+/**
+ * Vulnerable entry-point subpaths / submodules named by the advisory title + description (`<pkg>/<sub>`,
+ * `<module>.<sub>`, `<crate>::<sub>`). Callable symbols (`<mod>.<fn>(`), internal source-tree paths, and hostname /
+ * file-name prose are ignored: those stay reachable through the package root.
+ */
+export function extractVulnerableSubpaths(ecosystem: string, packageName: string, text: string): string[] {
+  const rule = REACH_RULES[ecosystem]
+  if (!rule || !text) return []
+  const out = new Set<string>()
+  for (const root of rule.roots(packageName)) {
+    for (let at = text.indexOf(root); at >= 0; at = text.indexOf(root, at + 1)) {
+      if (at > 0 && RE_TOKEN_CHAR.test(text[at - 1]!)) continue // mid-token (URL, scoped name, longer identifier)
+      const segs: string[] = []
+      let pos = at + root.length
+      for (let seg: string | undefined; text.startsWith(rule.sep, pos); pos += rule.sep.length + seg.length) {
+        seg = RE_MODULE_SEGMENT.exec(text.slice(pos + rule.sep.length, pos + rule.sep.length + 128))?.[0]
+        if (!seg) break
+        segs.push(seg)
+      }
+      if (segs.length === 0 || text[pos] === '(') continue
+      if (ecosystem === 'rubygems' && segs[0] === 'lib' && segs.length > 1) out.add(segs.slice(1).join('/'))
+      else if (!INTERNAL_SEGMENTS.has(segs[0]!) && !segs.some(seg => NON_MODULE_SEGMENTS.has(seg.toLowerCase()))) out.add([root, ...segs.slice(0, 4)].join(rule.sep))
+      if (out.size >= 6) return [...out]
+    }
+  }
+  return [...out]
+}
+
+function findImport(index: ImportIndex, target: string, sep: string): { spec: string; site: ImportSite } | null {
+  const exact = index.specs.get(target)
+  const prefixed = exact ? undefined : [...index.specs].find(([spec]) => spec.startsWith(`${target}${sep}`))
+  return exact ? { spec: target, site: exact } : prefixed ? { spec: prefixed[0], site: prefixed[1] } : null
+}
+
+interface ScaReachabilityResult { readonly tier: ScaReachabilityTier; readonly subpaths: readonly string[]; readonly evidence: ScaConfigEvidence | null }
+
+/** Classify one advisory's import reachability; an incomplete (truncated) index never yields `not_applicable`. */
+export function classifyScaReachability(
+  rec: Pick<ScaVulnerabilityRecord, 'ecosystem' | 'packageName' | 'title' | 'description'>, index: ImportIndex,
+): ScaReachabilityResult {
+  const rule = REACH_RULES[rec.ecosystem]
+  if (!rule) return { tier: 'declared_only', subpaths: [], evidence: null }
+  const subpaths = extractVulnerableSubpaths(rec.ecosystem, rec.packageName, `${rec.title} ${rec.description ?? ''}`)
+  const subHit = subpaths.map(sub => findImport(index, sub, rule.sep)).find(h => h !== null)
+  if (subHit) return { tier: 'imported_subpath', subpaths, evidence: { ...subHit.site, detail: `production source imports vulnerable entry point ${subHit.spec}` } }
+  if (subpaths.length > 0 && !index.truncated) return { tier: 'not_applicable', subpaths, evidence: null }
+  const hit = rule.roots(rec.packageName).map(root => findImport(index, root, rule.sep)).find(h => h !== null)
+  return hit ? { tier: 'imported_root', subpaths, evidence: { ...hit.site, detail: `production source imports ${hit.spec}` } } : { tier: 'declared_only', subpaths, evidence: null }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Per-lead correlation
 // ---------------------------------------------------------------------------------------------------------
 const SEVERITY_RANK: Readonly<Record<ScaSeverity, number>> = { critical: 4, high: 3, medium: 2, low: 1, unknown: 0 }
@@ -473,10 +618,8 @@ function placeholderValues(report: AppSurfaceReport, name: string): string[] {
     case 'middlewarePath': return report.middlewarePaths.slice(0, MAX_PLACEHOLDER_VALUES)
     case 'actionPage': return report.actionPages.slice(0, MAX_PLACEHOLDER_VALUES)
     case 'pagePath': return report.pagesRoutes.slice(0, MAX_PLACEHOLDER_VALUES)
-    case 'redirectRoute': {
-      const inRedirectFiles = report.routeMounts.filter(r => report.redirectFiles.has(r.file)).map(r => r.path)
-      return [...new Set(inRedirectFiles.length > 0 ? inRedirectFiles : report.routeMounts.map(r => r.path))].slice(0, MAX_PLACEHOLDER_VALUES)
-    }
+    // Only routes mounted in redirect-issuing handlers; never every mounted route (unrelated-route binding FP class).
+    case 'redirectRoute': return [...new Set(report.routeMounts.filter(r => report.redirectFiles.has(r.file)).map(r => r.path))].slice(0, MAX_PLACEHOLDER_VALUES)
     default: return []
   }
 }
@@ -560,7 +703,7 @@ function requiredAuthStateFor(vulnClass: ScaVulnClass, required: readonly ScaSur
 }
 
 function correlateRecord(
-  rec: ScaVulnerabilityRecord, scan: ScaScanResult, report: AppSurfaceReport, depSignals: DependencySignals,
+  rec: ScaVulnerabilityRecord, scan: ScaScanResult, report: AppSurfaceReport, depSignals: DependencySignals, reach: ScaReachabilityResult,
 ): ScaCorrelatedLead {
   const profile = PROFILE_BY_PACKAGE.get(`${rec.ecosystem}\u0000${rec.packageName}`) ?? null
   const surfaces = effectiveSurfaces(report, profile, scan, depSignals)
@@ -573,21 +716,25 @@ function correlateRecord(
   }
   const evidence: ScaConfigEvidence[] = [lockEvidence]
   const profileDeclaredByApp = profile !== null && scan.dependencies.some(d => d.ecosystem === profile.ecosystem && profile.packages.includes(d.name) && d.direct)
+  const upgrade = `track the upgrade${rec.fixedVersion ? ` to ${rec.fixedVersion}` : ''}`
   let strength: ScaMatchStrength
   let hint: string
-  if (rec.dev) {
+  // Inventory-only tiers: never promoted to live verification, never bound to candidate routes.
+  const inventoryReason = rec.dev ? 'Dependency-only (build/dev-time package): not promoted to live verification'
+    : reach.tier === 'not_applicable' ? `Not applicable: the advisory's vulnerable entry point (${reach.subpaths.join(', ')}) is never imported by production source`
+    : rec.severity === 'low' ? 'Inventory-only (low-severity advisory): not promoted to live verification'
+    : !profile ? `Dependency-only (no web-facing framework surface mapped for ${rec.packageName}): not promoted to live verification`
+    : scan.appManifests.length > 0 && !profileDeclaredByApp ? 'Dependency-only (framework pinned in a shared workspace lockfile but not declared by this app): verify on the owning app instead'
+    : profile.generic && (required.length === 0 || missing.length > 0) ? `Dependency-only (generic ${profile.id} advisory with no config-proven ${missing.join('/') || 'advisory-specific'} surface): never bound to unrelated routes`
+    : null
+  if (inventoryReason) {
     strength = 'dependency_only'
-    hint = `Dependency-only (build/dev-time package): not promoted to live verification; track the upgrade${rec.fixedVersion ? ` to ${rec.fixedVersion}` : ''}.`
-  } else if (!profile) {
-    strength = 'dependency_only'
-    hint = `Dependency-only (no web-facing framework surface mapped for ${rec.packageName}): not promoted to live verification; track the upgrade${rec.fixedVersion ? ` to ${rec.fixedVersion}` : ''}.`
-  } else if (scan.appManifests.length > 0 && !profileDeclaredByApp) {
-    strength = 'dependency_only'
-    hint = 'Dependency-only (framework pinned in a shared workspace lockfile but not declared by this app): verify on the owning app instead.'
+    hint = `${inventoryReason}; ${upgrade}.`
   } else {
     strength = required.length > 0 && missing.length === 0 ? 'confirmed_config_match' : 'plausible_surface_match'
     hint = VERIFICATION_HINTS[rec.vulnClass] ?? DEFAULT_HINT
     for (const s of required) for (const ev of (surfaces.get(s) ?? []).slice(0, 3)) evidence.push(ev)
+    if (reach.evidence) evidence.push(reach.evidence)
   }
   const authState = requiredAuthStateFor(rec.vulnClass, required, surfaces)
   if (strength !== 'dependency_only' && authState === 'self_register') {
@@ -618,6 +765,7 @@ function correlateRecord(
     installedVersion: rec.installedVersion, fixedVersion: rec.fixedVersion, severity: rec.severity, vulnClass: rec.vulnClass,
     advisoryTitle: rec.title, source: rec.source, matchStrength: strength, requiredSurfaces: required, missingSurfaces: missing,
     configEvidence: dedupedEvidence, candidateRoutes: routes, requiredAuthState: authState, verificationHint: `${hint}${fixedHint}`,
+    reachability: reach.tier, vulnerableSubpaths: reach.subpaths,
     priority: STRENGTH_RANK[strength] * 10 + SEVERITY_RANK[rec.severity],
   }
 }
@@ -632,8 +780,9 @@ export async function scanAndCorrelateAppSca(appDir: string, opts: ScaCorrelateO
   const report = inspectAppSurface(appAbs, scan.repoRoot)
   if (!report.basePath && opts.basePath) report.basePath = normalizeBasePath(opts.basePath)
   const depSignals = dependencySignals(scan)
+  const importIndex = scan.vulnerabilities.length > 0 ? buildImportIndex(scan.repoRoot) : { specs: new Map<string, ImportSite>(), truncated: false }
   const leads = scan.vulnerabilities
-    .map(rec => correlateRecord(rec, scan, report, depSignals))
+    .map(rec => correlateRecord(rec, scan, report, depSignals, classifyScaReachability(rec, importIndex)))
     .sort((a, b) => b.priority - a.priority || (a.packageName < b.packageName ? -1 : a.packageName > b.packageName ? 1 : 0) || (a.id < b.id ? -1 : 1))
   const globalSurfaces = effectiveSurfaces(report, null, scan, depSignals)
   return {
