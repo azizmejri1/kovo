@@ -55,9 +55,11 @@ export const originsAgree = (control: OriginBearing | null | undefined, variant:
 
 const MIN_SIG_LEN = 8
 const DEFAULT_TOL = 1e-6
-const FINALIZED_STATES = new Set(['fulfilled', 'completed', 'captured', 'released', 'settled', 'paid', 'shipped', 'delivered', 'disbursed'])
-const ERROR_ONLY_KEYS = new Set(['error', 'errors', 'message', 'detail', 'code', 'status', 'statusCode', 'ok', 'success'])
-const TENANT_MARKER_KEYS = new Set(['tenant', 'tenantid', 'tenant_id', 'org', 'orgid', 'org_id', 'organizationid', 'organization_id', 'workspaceid', 'workspace_id', 'ownertenant', 'ownertenantid', 'owner_tenant_id', 'merchantid', 'merchant_id']), TEXT_TENANT_PAIR_RE = /^\s*["']?([A-Za-z][\w-]{1,40})["']?\s*[,:=\t]\s*["']?([\w.@-]{2,64})["']?\s*$/, TEXT_TENANT_NOISE_RE = /^(?:tenant(?:_?id)?|org(?:_?id)?|organization|workspace|unknown|none|null|n\/a|na|true|false)$/
+const FINALIZED_STATES: ReadonlySet<string> = new Set(['fulfilled', 'completed', 'captured', 'released', 'settled', 'paid', 'shipped', 'delivered', 'disbursed'])
+const ERROR_ONLY_KEYS: ReadonlySet<string> = new Set(['error', 'errors', 'message', 'detail', 'code', 'status', 'statusCode', 'ok', 'success'])
+const TENANT_MARKER_KEYS: ReadonlySet<string> = new Set(['tenant', 'tenantid', 'tenant_id', 'org', 'orgid', 'org_id', 'organizationid', 'organization_id', 'workspaceid', 'workspace_id', 'ownertenant', 'ownertenantid', 'owner_tenant_id', 'merchantid', 'merchant_id'])
+const TEXT_TENANT_PAIR_RE = /^\s*["']?([A-Za-z][\w-]{1,40})["']?\s*[,:=\t]\s*["']?([\w.@-]{2,64})["']?\s*$/
+const TEXT_TENANT_NOISE_RE = /^(?:tenant(?:_?id)?|org(?:_?id)?|organization|workspace|unknown|none|null|n\/a|na|true|false)$/
 const BATCH_DENIAL_KEY_RE = /^(?:error|errors|err|denied|forbidden|unauthorized|unauthorised|rejected|refused|failed|failures|blocked|disallowed|skipped|missing|not_?found|inaccessible|unaccessible|invalid|requested_?ids?|input_?ids?)$/i
 const BATCH_ID_KEY_RE = /^(?:id|record_?id|item_?id|entity_?id|object_?id|secret_?id|resource_?id|doc_?id|document_?id|file_?id|project_?id|key|uid|uuid|slug|ref)$|(?:_id|Id)$/i
 const BATCH_NON_DATA_KEY_RE = /^(?:id|record_?id|item_?id|entity_?id|object_?id|secret_?id|resource_?id|error|errors|err|message|detail|details|reason|code|status|status_?code|http_?status|ok|success|allowed|authorized|permitted|granted|denied|forbidden|unauthorized|unauthorised|rejected|refused|failed|skipped|missing|found|exists|index|idx)$/i
@@ -70,8 +72,16 @@ const META_KEY_RE = /^(?:ok|success|status|status_?code|state|kind|type|format|s
 const HTTP_STATUS_KEY_RE = /^(?:status|status_?code|code|estado|statut)$/i
 const META_NUM_KEY_RE = /^(?:ts|ttl|eta|exp|iat|nbf|age|retries|attempts|progress|priority|count|size|bytes|length|horodatage|timestamp|expires|expiry)$|(?:At|Ms|Sec|In|Ts)$|_(?:at|ms|sec|in|ts|en|am)$/i
 
-type StubScan = { leaves: number; substantive: boolean; urlOrPath: boolean; tokenOrCode: boolean; handleId: boolean; ts: boolean; bool: boolean; httpSt: boolean; statusLog: boolean; actorBy: boolean; atTs: boolean; tenantScope: boolean; wrapped: boolean; domainShort: number }
-const emptyScan = (): StubScan => ({ leaves: 0, substantive: false, urlOrPath: false, tokenOrCode: false, handleId: false, ts: false, bool: false, httpSt: false, statusLog: false, actorBy: false, atTs: false, tenantScope: false, wrapped: false, domainShort: 0 })
+type StubScan = {
+  leaves: number; substantive: boolean; urlOrPath: boolean; tokenOrCode: boolean; handleId: boolean
+  ts: boolean; bool: boolean; httpSt: boolean; statusLog: boolean; actorBy: boolean; atTs: boolean
+  tenantScope: boolean; wrapped: boolean; pendingState: boolean; domainShort: number
+}
+const emptyScan = (): StubScan => ({
+  leaves: 0, substantive: false, urlOrPath: false, tokenOrCode: false, handleId: false,
+  ts: false, bool: false, httpSt: false, statusLog: false, actorBy: false, atTs: false,
+  tenantScope: false, wrapped: false, pendingState: false, domainShort: 0,
+})
 const isHttpSt = (k: string, v: number): boolean => Number.isInteger(v) && v >= 100 && v <= 599 && HTTP_STATUS_KEY_RE.test(k)
 const isMetaNum = (k: string, v: number): boolean => isHttpSt(k, v) || (v >= 1_000_000_000 && v <= 9_999_999_999_999) || META_NUM_KEY_RE.test(k)
 
@@ -114,9 +124,9 @@ function scanStub(node: unknown, depth: number, acc: StubScan): void {
       if (!isPrimArr && (depth >= 1 || entries.length > 1)) {
         const sub = emptyScan(); scanStub(v, depth + 1, sub)
         if (sub.substantive || (sub.leaves > 0 && !sub.handleId && !sub.urlOrPath && !sub.tokenOrCode && !sub.statusLog)) { acc.substantive = true; return }
-        if (sub.leaves > 0 && !(sub.urlOrPath || sub.tokenOrCode || sub.ts || sub.httpSt || sub.statusLog || sub.bool)) { acc.substantive = true; return }
+        if (sub.leaves > 0 && !(sub.urlOrPath || sub.tokenOrCode || sub.ts || sub.httpSt || sub.statusLog || sub.bool || sub.pendingState)) { acc.substantive = true; return }
         acc.leaves += sub.leaves; acc.urlOrPath ||= sub.urlOrPath; acc.tokenOrCode ||= sub.tokenOrCode; acc.handleId ||= sub.handleId
-        acc.ts ||= sub.ts; acc.bool ||= sub.bool; acc.httpSt ||= sub.httpSt; acc.statusLog ||= sub.statusLog; acc.domainShort += sub.domainShort
+        acc.ts ||= sub.ts; acc.bool ||= sub.bool; acc.httpSt ||= sub.httpSt; acc.statusLog ||= sub.statusLog; acc.pendingState ||= sub.pendingState; acc.domainShort += sub.domainShort
       } else scanStub(v, depth + 1, acc)
       continue
     }
@@ -135,6 +145,7 @@ function scanStub(node: unknown, depth: number, acc: StubScan): void {
       if (TENANT_MARKER_KEYS.has(k.toLowerCase())) acc.tenantScope = true
       if (/(?:By|_by)$/.test(k)) { acc.actorBy = true; continue }
       if (ID_KEY_RE.test(k)) { if (!SCOPE_KEY_RE.test(k)) acc.handleId = true; continue }
+      if (LIFECYCLE_STATE_KEY_RE.test(k) && INTERMEDIATE_STATE_VAL_RE.test(s)) { acc.pendingState = true; continue }
       if (HANDLE_KEY_RE.test(k) || URL_OR_PATH_VAL_RE.test(s) || META_KEY_RE.test(k)) continue
       if (SCOPE_KEY_RE.test(k)) { if (/^(?:email|role|roles|origin)$/i.test(k) && !ownHandle) acc.domainShort += 1; continue }
       acc.domainShort += 1
@@ -184,9 +195,9 @@ export function extractTenantMarkers(json: unknown, body?: string, skipDenied = 
   }
   walk(val, 0); if (val === undefined && known?.size && typeof body === 'string') { const kn = new Set([...known].map(normKey)), cand = new Set<string>(), isTKey = (k: string) => TENANT_MARKER_KEYS.has(k.trim().replace(/^["']|["']$/g, '').toLowerCase().replace(/-/g, '_')), cleanV = (s: string) => s.trim().replace(/^["']|["']$/g, '').toLowerCase(), lines = body.slice(0, 65536).split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(0, 256); for (const l of lines) for (const seg of (/[=:]/.test(l) ? l.split(/[;&,]/) : l.split(/[;&]/))) { const m = TEXT_TENANT_PAIR_RE.exec(seg), v = m ? m[2]!.toLowerCase() : ''; if (m && isTKey(m[1]!) && !TEXT_TENANT_NOISE_RE.test(v)) cand.add(v) }; const sep = lines[0]?.includes('\t') ? '\t' : ',', hdr = lines[0] ? lines[0].split(sep).map(cleanV) : [], tCols = !(cand.size > 0 && hdr.length === 2 && isTKey(hdr[0]!)) ? hdr.map((c, i) => (isTKey(c) ? i : -1)).filter(i => i >= 0) : []; if (tCols.length > 0 && lines.length >= 2) for (const row of lines.slice(1, 128)) { const cells = row.split(sep).map(cleanV); for (const i of tCols) { const v = cells[i] ?? ''; if (/^[\w.@-]{2,64}$/.test(v) && !TEXT_TENANT_NOISE_RE.test(v)) cand.add(v) } }; if ([...cand].some(v => kn.has(v))) for (const v of cand) out.add(v) } return out // R4-H-6: structured CSV/TSV/KV tenant markers anchored to host-known tenant namespace (preserves mixed own+unknown-foreign rows; ignores prose/unrelated values)
 }
-const SIGNED_AUTH_QUERY_KEYS = new Set(['sig', 'signature', 'hmac', 'mac', 'token', 'access_token', 'code', 'state', 'nonce', 'ts', 'timestamp', 'expires', 'exp', 'googleaccessid', 'x-amz-signature', 'x-amz-credential', 'x-amz-date', 'x-amz-expires', 'x-amz-signedheaders', 'x-amz-security-token', 'x-amz-algorithm', 'x-goog-signature', 'x-goog-credential', 'x-goog-date', 'x-goog-expires', 'x-goog-signedheaders', 'x-goog-algorithm'])
-const SIGNED_URL_PRIMARY_KEYS = new Set(['signedurl', 'signed_url', 'presignedurl', 'presigned_url', 'downloadurl', 'download_url', 'shareurl', 'share_url', 'exporturl', 'export_url', 'verifyurl', 'verify_url', 'inviteurl', 'invite_url', 'redemptionurl', 'redemption_url'])
-const SIGNED_URL_FALLBACK_KEYS = new Set(['url', 'href', 'link', 'uri', 'location'])
+const SIGNED_AUTH_QUERY_KEYS: ReadonlySet<string> = new Set(['sig', 'signature', 'hmac', 'mac', 'token', 'access_token', 'code', 'state', 'nonce', 'ts', 'timestamp', 'expires', 'exp', 'googleaccessid', 'x-amz-signature', 'x-amz-credential', 'x-amz-date', 'x-amz-expires', 'x-amz-signedheaders', 'x-amz-security-token', 'x-amz-algorithm', 'x-goog-signature', 'x-goog-credential', 'x-goog-date', 'x-goog-expires', 'x-goog-signedheaders', 'x-goog-algorithm'])
+const SIGNED_URL_PRIMARY_KEYS: ReadonlySet<string> = new Set(['signedurl', 'signed_url', 'presignedurl', 'presigned_url', 'downloadurl', 'download_url', 'shareurl', 'share_url', 'exporturl', 'export_url', 'verifyurl', 'verify_url', 'inviteurl', 'invite_url', 'redemptionurl', 'redemption_url'])
+const SIGNED_URL_FALLBACK_KEYS: ReadonlySet<string> = new Set(['url', 'href', 'link', 'uri', 'location'])
 const SIGNED_URL_SIG_QUERY_RE = /[?&](?:sig|signature|hmac|mac|token|x-amz-signature|x-goog-signature)=/i
 export function canonicalSignedResource(rawPathOrUrl: string | null | undefined): string {
   const raw = normStr(rawPathOrUrl); if (!raw) return ''
@@ -269,7 +280,7 @@ export function serverBoundGrantTenant(body: string | undefined, status: number 
   const tenants = extractTenantMarkers(val, body)
   return tenants.size === 1 ? [...tenants][0]! : null
 }
-const LIFECYCLE_STATE_KEY_RE = /^(?:status|state|workflow[_-]?status|workflow[_-]?state|approval[_-]?status|approval[_-]?state|lifecycle[_-]?state|lifecycle[_-]?status|stage|phase)$/i, INTERMEDIATE_STATE_VAL_RE = /^(?:draft|queued|pending(?:[_-](?:approval|review|verification|settlement|execution|processing))?|awaiting[_-](?:approval|review|verification|settlement|confirmation)|unapproved|unverified|scheduled|enqueued|staged|initiated|requested|submitted|processing|in[_-]progress|accepted|primed)$/i, FINALIZED_STATE_VAL_RE = /^(?:approved|settled|paid|disbursed|released|completed|fulfilled|captured|executed|published|active|confirmed|verified|granted|promoted|revoked|deleted|voided|refunded)$/i, UNAPPROVED_BOOL_KEY_RE = /^(?:requires[_-]?approval|needs[_-]?approval|pending[_-]?approval|is[_-]?draft)$/i, TERMINAL_BOOL_KEY_RE = /^(?:approved|settled|disbursed|verified|finalized|published|executed)$/i, COLLECTION_COUNT_KEY_RE = /^(?:count|total_?count|length|size|updated_?at|version)$/i
+const LIFECYCLE_STATE_KEY_RE = /^(?:status|state|(?:workflow|approval|lifecycle|job|task|run|op(?:eration)?|export|delivery)[_-]?(?:status|state)|stage|phase)$/i, INTERMEDIATE_STATE_VAL_RE = /^(?:draft|queued|pending(?:[_-](?:approval|review|verification|settlement|execution|processing))?|awaiting[_-](?:approval|review|verification|settlement|confirmation)|unapproved|unverified|scheduled|enqueued|staged|initiated|requested|submitted|processing|in[_-]progress|accepted|primed|running|started|starting|waiting|delayed|working|executing|initializing)$/i, FINALIZED_STATE_VAL_RE = /^(?:approved|settled|paid|disbursed|released|completed|fulfilled|captured|executed|published|active|confirmed|verified|granted|promoted|revoked|deleted|voided|refunded)$/i, UNAPPROVED_BOOL_KEY_RE = /^(?:requires[_-]?approval|needs[_-]?approval|pending[_-]?approval|is[_-]?draft)$/i, TERMINAL_BOOL_KEY_RE = /^(?:approved|settled|disbursed|verified|finalized|published|executed)$/i, COLLECTION_COUNT_KEY_RE = /^(?:count|total_?count|length|size|updated_?at|version)$/i
 /** Shared intermediate-lifecycle state detector (C1/C2): pending/draft/queued objects without finalized state or pre-existing mutation. */
 export function intermediateLifecycleState(json: unknown, status?: number | null, beforeFlat?: Map<string, string>): { state: string | null; existingMutated: boolean } {
   if (!json || typeof json !== 'object') return { state: null, existingMutated: false }; let state: string | null = null, existingMutated = false
@@ -291,7 +302,12 @@ export function isJobOrHandleStub(json: unknown, body?: string, status?: number 
   if (acc.leaves === 0) return true
   if (Boolean(method) && /^(?:POST|PUT)$/i.test(method!) && status !== 202 && !acc.wrapped && acc.actorBy && acc.atTs && !acc.urlOrPath && !acc.tokenOrCode && !acc.httpSt) return false
   if (acc.domainShort > ((status === 202 || acc.urlOrPath || acc.tokenOrCode || acc.statusLog) ? 2 : 1)) return false
-  return status === 202 || acc.urlOrPath || acc.tokenOrCode || acc.statusLog || (status === 201 && (acc.handleId || acc.bool || acc.httpSt || acc.ts)) || (acc.wrapped && (acc.handleId || acc.ts || acc.bool || acc.httpSt)) || (acc.handleId && (acc.bool || acc.ts || acc.httpSt)) || (acc.leaves <= 2 && acc.bool && !acc.tenantScope && acc.domainShort === 0)
+  const pendingStub = acc.pendingState && acc.domainShort === 0
+  return status === 202 || acc.urlOrPath || acc.tokenOrCode || acc.statusLog
+    || (status === 201 && (acc.handleId || acc.bool || acc.httpSt || acc.ts || pendingStub))
+    || (acc.wrapped && (acc.handleId || acc.ts || acc.bool || acc.httpSt || pendingStub))
+    || (acc.handleId && (acc.bool || acc.ts || acc.httpSt || (pendingStub && !acc.tenantScope)))
+    || (acc.leaves <= 2 && (acc.bool || pendingStub) && !acc.tenantScope && acc.domainShort === 0)
 }
 const stubRec = (r: Pick<HostSignedRecord, 'json' | 'body' | 'status' | 'method' | 'route'>): boolean => isJobOrHandleStub(r.json, r.body, r.status, r.method, r.route)
 
@@ -299,7 +315,7 @@ const normStr = (v: string | null | undefined): string => (typeof v === 'string'
 const normKey = (v: string | null | undefined): string => normStr(v).toLowerCase()
 const normRoute = (r: string | null | undefined): string => (normStr(r).split('?')[0] ?? '').replace(/\/+$/, '').toLowerCase()
 const isDenied = (s: number | null | undefined): boolean => s === 401 || s === 403
-const isOk = (s: number | null | undefined): boolean => typeof s === 'number' && s >= 200 && s < 300
+export const isOk = (s: number | null | undefined): boolean => typeof s === 'number' && s >= 200 && s < 300
 const isRedirect = (s: number | null | undefined): boolean => s === 301 || s === 302 || s === 303 || s === 307 || s === 308
 const allFiniteNonNeg = (...vals: number[]): boolean => vals.every((v) => Number.isFinite(v) && v >= 0)
 
@@ -312,9 +328,8 @@ function checkRecord(record: HostSignedRecord | null | undefined, label: string,
 }
 const checkRecords = (pairs: readonly [HostSignedRecord | null | undefined, string][], verify?: SignatureVerifier): string | null => pairs.reduce<string | null>((err, [rec, label]) => err ?? checkRecord(rec, label, verify), null)
 
-function hasSubstantivePayload(record: HostSignedRecord): boolean {
+export function hasSubstantivePayload(record: HostSignedRecord): boolean {
   if (stubRec(record)) return false
-  if (normStr(record.artifactDigest) || normStr(record.capabilityHandle)) return true
   if (record.json !== undefined && record.json !== null) {
     if (Array.isArray(record.json)) return record.json.length > 0
     if (typeof record.json === 'object') {
@@ -325,7 +340,8 @@ function hasSubstantivePayload(record: HostSignedRecord): boolean {
     return typeof record.json === 'string' ? record.json.trim().length > 0 : true
   }
   const body = normStr(record.body)
-  return Boolean(body) && !/^\s*\{\s*"(?:ok|success)"\s*:\s*(?:true|false)\s*\}\s*$/i.test(body) && !/^\s*\{\s*"(?:error|message)"\s*:/i.test(body)
+  if (body) return !/^\s*\{\s*"(?:ok|success)"\s*:\s*(?:true|false)\s*\}\s*$/i.test(body) && !/^\s*\{\s*"(?:error|message)"\s*:/i.test(body)
+  return Boolean(normStr(record.artifactDigest) || normStr(record.capabilityHandle))
 }
 
 function hasCacheHitHeader(headers: Readonly<Record<string, string>> | null | undefined): boolean {
@@ -946,7 +962,8 @@ export function readbackStateFingerprint(json: unknown, body?: string): string |
 }
 
 /* causal_dag ablation: clean pre-mutation denied control (403 -> mutation -> 2xx) on the dependent route. */
-const ABLATION_DENIED_STATUSES = new Set([401, 403, 404]), GUARD_ANON_ACTOR_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i
+const ABLATION_DENIED_STATUSES: ReadonlySet<number> = new Set([401, 403, 404])
+const GUARD_ANON_ACTOR_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i
 const PRIV_MUTATION_PAYLOAD_KEY_RE = /^(?:role|roles|permission|permissions|privileges?|admin|is_admin|isAdmin|acl|entitlements?|membership|memberships|tier)$/i
 type GuardChronoEntry = HydratableEntry & { origin?: string; cleanSession?: boolean; replayAttempt?: string }
 const finiteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
@@ -955,6 +972,8 @@ export const compareChronoAsc = (a: GuardChronoEntry, b: GuardChronoEntry): numb
 const originsCompatible = (a?: string, b?: string): boolean => evaluateOriginParity({ origin: a }, { origin: b }).ok
 const isCleanDeniedControl = <T extends GuardChronoEntry>(c: T, all: Iterable<T>, eid?: string): boolean => c.cleanSession === true && (c.step.arm === 'control' || c.replayAttempt === 'ablation_control') && ABLATION_DENIED_STATUSES.has(c.step.status ?? 0) && !isPreCreationNonexistenceControl(c, c.entityId ?? eid, all, Boolean(eid && !entityRefs(c, normKey(eid))))
 const isEntityDynSeg = (s: string): boolean => DYNAMIC_SEG_RE.test(s) || /^(?:[a-z0-9_-]*[.:][a-z0-9_.:-]*\d[a-z0-9_.:-]*|[a-z0-9_-]*\d[a-z0-9_-]*[.:][a-z0-9_.:-]+)$/i.test(s), JSON_ECHO_KEY_RE = /^(?:q|query|search|filter|input|requested_?ids?|error|errors|message|detail)$/i, idSegsOf = (e: HydratableEntry): string[] => { const [p = '', q = ''] = (e.step.pathAndQuery ?? e.step.route ?? '').split('#', 1)[0]!.split('?', 2), dec = (x: string): string => { try { return decodeURIComponent(x).trim().toLowerCase() } catch { return x.trim().toLowerCase() } }; return [...p.split('/').filter(Boolean).map(dec), ...(q ? [...new URLSearchParams(q).values()].map(normKey) : [])] }, jsonHasLeaf = (v: unknown, id: string, d = 0): boolean => { if (d > 5 || v == null) return false; if (typeof v !== 'object') return String(v).trim().toLowerCase() === id; if (Array.isArray(v)) return v.slice(0, 64).some(x => jsonHasLeaf(x, id, d + 1)); const obj = v as Record<string, unknown>; if (isErrorOrDeniedBatchObj(obj) || obj.found === false || obj.exists === false) return false; return Object.entries(obj).some(([k, x]) => !JSON_ECHO_KEY_RE.test(k) && jsonHasLeaf(x, id, d + 1)) }, respRefsEntity = (e: HydratableEntry, id: string): boolean => { const parsed = parseJsonOrBody(e.step.json, e.step.body), loc = Object.entries(e.step.responseHeaders ?? {}).find(([k]) => k.toLowerCase() === 'location')?.[1]; return jsonHasLeaf(parsed, id) || Boolean(loc && idSegsOf({ ...e, step: { ...e.step, pathAndQuery: loc.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '') } }).includes(id)) || (parsed === undefined && typeof e.step.body === 'string' && e.step.body.slice(0, 65536).toLowerCase().split(/[^a-z0-9_.:-]+/).includes(id)) }, entityRefs = (e: HydratableEntry, id: string): boolean => normKey(e.entityId) === id || idSegsOf(e).includes(id) || respRefsEntity(e, id), recAsEntry = (r: HostSignedRecord): GuardChronoEntry => ({ exchangeId: r.id, timestampMs: r.timestampMs, ...(r.origin ? { origin: r.origin } : {}), ...(r.entityId ? { entityId: r.entityId } : {}), step: { arm: '', method: r.method ?? 'GET', ...(r.route ? { route: r.route } : {}), ...(r.pathAndQuery ? { pathAndQuery: r.pathAndQuery } : {}), status: r.status ?? null, actor: {}, ...(r.body !== undefined ? { body: r.body } : {}), json: r.json, responseHeaders: (r.responseHeaders ?? null) as Record<string, string> | null } })
+/** Shared pure entity-reference matcher for kernel readback binding helpers. */
+export const entryRefsEntity = (e: HydratableEntry, id: string): boolean => entityRefs(e, id)
 /** R4-H-5 in-chain creation of `id`: earliest same-origin succeeding non-read exchange whose response first surfaces it (or 201 / PUT-upsert); null only when an earlier 2xx response sighting proves it pre-existed (untimestamped creators fail closed). */ export function findEntityCreationExchange<T extends HydratableEntry>(id: string, entries: Iterable<T>, refOrigin?: string): T | null { const nid = normKey(id); if (!nid) return null; const pool = [...entries].filter(e => !refOrigin || originsCompatible((e as GuardChronoEntry).origin, refOrigin)).sort(compareChronoAsc), lastSeg = (e: T) => (e.step.pathAndQuery ?? e.step.route ?? '').split(/[?#]/, 1)[0]!.split('/').filter(Boolean).pop()?.trim().toLowerCase() ?? '', hasCrFlag = (e: T) => { const j = parseJsonOrBody(e.step.json, e.step.body); return Boolean(j && typeof j === 'object' && !Array.isArray(j) && ((j as Record<string, unknown>).created === true || 'createdAt' in j || 'created_at' in j)) }, isCr = (e: T) => !stepReadsState(e.step) && (e.step.status === 201 ? entityRefs(e, nid) : respRefsEntity(e, nid) && (!idSegsOf(e).includes(nid) || (e.step.method.toUpperCase() === 'PUT' && lastSeg(e) === nid && (hasCrFlag(e) || pool.some(o => o.exchangeId !== e.exchangeId && isOk(o.step.status) && !stepReadsState(o.step) && isChronoBefore(e, o) && entityRefs(o, nid)))))); for (const e of pool) { if (!isOk(e.step.status)) continue; if (isCr(e)) return e; if (respRefsEntity(e, nid)) return pool.find(u => isOk(u.step.status) && !finiteNum((u as GuardChronoEntry).timestampMs) && isCr(u)) ?? null } return null }
 /** R4-H-5 `pre_creation_nonexistence_404`: a 404 control not provably AFTER the in-chain creation of its entity (missing timestamps fail closed) proves nonexistence, not authorization denial; `requireSighting` (untouched siblings) also demands a prior same-origin host 2xx response sighting. 401/403 controls are never affected. */
 export function isPreCreationNonexistenceControl<T extends HydratableEntry>(control: T, entityId: string | null | undefined, entries: Iterable<T>, requireSighting = false): boolean {
@@ -1019,6 +1038,8 @@ export interface DualTenantCrossOrgTransferInput extends WithVerifier {
   requiredSourceRole?: RoleName; requiredDestRole?: RoleName; transferRecord: HostSignedRecord; postTransferReadback: HostSignedRecord
   observedOwnerTenantId: string; sourceControlDenied?: HostSignedRecord
 }
+export const DUAL_TENANT_ABAC_MODES: readonly ['cross_org_transfer', 'dual_org_cache_bleed', 'batch_partial_authz'] = ['cross_org_transfer', 'dual_org_cache_bleed', 'batch_partial_authz']
+export const DUAL_TENANT_CACHE_BLEED_MODE = DUAL_TENANT_ABAC_MODES[1]
 export interface DualTenantCacheBleedInput extends WithVerifier {
   mode: 'dual_org_cache_bleed'; actor: DualTenantActor; primeTenantId: string; targetTenantId: string; requiredRole?: RoleName
   baselineDeniedControl: HostSignedRecord; primeAction: HostSignedRecord; bledAccess: HostSignedRecord
@@ -1277,7 +1298,7 @@ export function evaluateCryptographicScopeReplay(input: CryptographicScopeReplay
   const scopeErr = cryptoScopeError(input); if (scopeErr) return deny(f, scopeErr)
   // Persisted replay impact is host-attested; otherwise the access_differential read-impact gate decides.
   const d = evaluateUniversalPrimitive('access_differential', { control: t, variant: r, controlPrincipal: 'any', bindRoute: true, protectedDataObserved: input.persistedImpact === true, verifySignature: input.verifySignature, labels: { control: 'tampered_signature_control', variant: 'replayed_acceptance' } })
-  if (!d.satisfied && !(input.persistedImpact === true && (d.reason === 'terminal_impact_unproven_intermediate_stub' || d.reason === 'masked_read_without_protected_data'))) return denyVia(f, d, CRYPTO_REASONS)
+  if (!d.satisfied && !(input.persistedImpact === true && d.reason === 'terminal_impact_unproven_intermediate_stub')) return denyVia(f, d, CRYPTO_REASONS)
   const srcT = normKey(input.sourceTenant), dstT = normKey(input.targetTenant)
   return ok(f, srcT !== dstT ? 'cross_tenant_scope_replay' : 'cross_scope_replay', 'valid_signature_replayed_across_scope_boundary', { sourceTenant: srcT, sourceScope: normKey(input.sourceScope), targetTenant: dstT, targetScope: normKey(input.targetScope), signatureDigest: normStr(input.signatureDigest), tamperedControlId: t.id, sourceIssuanceId: s.id, replayedAcceptanceId: r.id })
 }

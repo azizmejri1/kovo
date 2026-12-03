@@ -17,6 +17,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -96,7 +97,7 @@ function receiptOf(chainId: string, terminalVulnClass: string, hops: HopSpec[], 
   }
 }
 const verify = (r: CompositeProofReceipt, entries: HostTranscriptEntry[], opts: CompositeVerifyOptions = {}): CompositeReceiptVerification =>
-  verifyCompositeReceipt(r, { entries }, { signingKey: KEY, ...opts })
+  verifyCompositeReceipt(r, { entries }, { signingKey: KEY, autoDagAugmenter: augmentCompositeReceiptWithAutoDag, ...opts })
 
 // ---------------------------------------------------------------------------------------------
 // 1. Privileged upstream mutator in the leaked tenant

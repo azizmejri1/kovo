@@ -19,13 +19,6 @@
  */
 
 import type { OracleSpec } from '../oracle-spec.ts'
-import { registerRunDisposer } from '../run-disposers.ts'
-import {
-  RUN_SAFETY_BUDGET_DEFAULTS,
-  RUN_SAFETY_BUDGET_ENV_KEYS,
-  RUN_SAFETY_BUDGET_HARD_CEILINGS,
-  resolveBoundedBudgetCap,
-} from '../run-safety-budgets.ts'
 import {
   AUTH_OR_BYPASS_HEADER_RE,
   flattenJson,
@@ -112,7 +105,7 @@ export interface PublicnessStageResult {
   readonly replayTelemetry?: PublicnessReplayTelemetry
 }
 
-const SAFE_PUBLICNESS_REPLAY_METHODS = new Set(['GET', 'HEAD'])
+const SAFE_PUBLICNESS_REPLAY_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD'])
 const PRINCIPAL_IDENTITY_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:owner(?:_?id)?|tenant(?:_?id)?|user(?:_?id)?|email|username|created_?by)$/i
 const ATTRIBUTION_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:author|subject)$/i
 const EMAIL_VALUE_RE = /^[^\s@]{1,64}@[^\s@]{1,128}\.[a-z]{2,24}$/i
@@ -374,25 +367,32 @@ export function assessPublicness(args: {
   return { public: false, reason: '' }
 }
 
-const registeredPublicnessBudgetRefs = new Set<WeakRef<PublicnessReplayBudgetLedger>>()
+const PUBLICNESS_RUN_CAP_DEFAULT = 64
+const PUBLICNESS_RUN_CAP_CEILING = 512
+const PUBLICNESS_ROUTE_CAP_DEFAULT = 2
+const PUBLICNESS_ROUTE_CAP_CEILING = 8
+const PUBLICNESS_RUN_CAP_ENV_KEY = 'KOVO_MAX_PUBLICNESS_REPLAYS_PER_RUN'
+const PUBLICNESS_ROUTE_CAP_ENV_KEY = 'KOVO_MAX_PUBLICNESS_REPLAYS_PER_ROUTE'
 
-registerRunDisposer('proof-kernel:publicness-replay-budget', (runId: string) => {
-  for (const ref of [...registeredPublicnessBudgetRefs]) {
-    const ledger = ref.deref()
-    if (!ledger) {
-      registeredPublicnessBudgetRefs.delete(ref)
-    } else {
-      ledger.delete(runId)
-    }
-  }
-})
+function resolvePureBoundedCap(
+  override: number | undefined,
+  envKey: string,
+  defaultVal: number,
+  ceiling: number,
+  env?: Readonly<Record<string, string | undefined>>,
+): number {
+  const fromOverride = typeof override === 'number' && Number.isFinite(override) ? Math.floor(override) : undefined
+  const rawEnv = env?.[envKey]
+  const fromEnv = rawEnv !== undefined && /^\d+$/.test(rawEnv.trim()) ? Number(rawEnv.trim()) : undefined
+  const chosen = fromOverride ?? fromEnv ?? defaultVal
+  return Math.max(0, Math.min(ceiling, chosen))
+}
 
 /**
  * Per-run, per-route finite budget ledger for active publicness replay probes (`R3-17`).
- * Enforces `run-safety-budgets.ts` caps (`maxPublicnessReplaysPerRun`, `maxPublicnessReplaysPerRoute`),
+ * Pure kernel implementation (Cut C2: zero module-level mutable state, zero disposer I/O imports);
  * strictly respects `prod_readonly` (zero mutating/non-read publicness probes; bounded GET/HEAD
- * probes with structured truncation telemetry), and automatically evicts per-run state via
- * `registerRunDisposer()` in `src/server/run-disposers.ts`.
+ * probes with structured truncation telemetry).
  */
 export class PublicnessReplayBudgetLedger {
   private readonly runCounts = new Map<string, number>()
@@ -409,23 +409,22 @@ export class PublicnessReplayBudgetLedger {
     this.maxPerRunOverride = options.maxPerRun
     this.maxPerRouteOverride = options.maxPerRoute
     this.env = options.env
-    registeredPublicnessBudgetRefs.add(new WeakRef(this))
   }
 
   private resolveCaps(): { runCap: number; routeCap: number } {
     return {
-      runCap: resolveBoundedBudgetCap(
+      runCap: resolvePureBoundedCap(
         this.maxPerRunOverride,
-        RUN_SAFETY_BUDGET_ENV_KEYS.maxPublicnessReplaysPerRun,
-        RUN_SAFETY_BUDGET_DEFAULTS.maxPublicnessReplaysPerRun,
-        RUN_SAFETY_BUDGET_HARD_CEILINGS.maxPublicnessReplaysPerRun,
+        PUBLICNESS_RUN_CAP_ENV_KEY,
+        PUBLICNESS_RUN_CAP_DEFAULT,
+        PUBLICNESS_RUN_CAP_CEILING,
         this.env,
       ),
-      routeCap: resolveBoundedBudgetCap(
+      routeCap: resolvePureBoundedCap(
         this.maxPerRouteOverride,
-        RUN_SAFETY_BUDGET_ENV_KEYS.maxPublicnessReplaysPerRoute,
-        RUN_SAFETY_BUDGET_DEFAULTS.maxPublicnessReplaysPerRoute,
-        RUN_SAFETY_BUDGET_HARD_CEILINGS.maxPublicnessReplaysPerRoute,
+        PUBLICNESS_ROUTE_CAP_ENV_KEY,
+        PUBLICNESS_ROUTE_CAP_DEFAULT,
+        PUBLICNESS_ROUTE_CAP_CEILING,
         this.env,
       ),
     }

@@ -15,8 +15,7 @@
       "src/server/kernel/receipts/script-replay.ts",
       "src/server/core/text/response-similarity.ts",
       "src/server/proof-receipt.ts",
-      "src/server/verify-claims.ts",
-      "src/server/verify-prove-handlers.ts"
+      "src/server/verify-claims.ts"
     ],
     "classes": [
       "signed_url_mint",

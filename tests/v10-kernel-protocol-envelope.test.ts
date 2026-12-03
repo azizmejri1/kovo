@@ -15,6 +15,7 @@
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -160,6 +161,7 @@ const VERIFY_OPTS: CompositeVerifyOptions = {
   signingKey: KEY,
   attackerPersonas: ['user_b'],
   personaRoleLabels: { user_a: 'member (tenant_a)', user_b: 'member (tenant_b)' },
+  autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
 }
 
 describe('V10-P1 Confirmation Kernel: GraphQL / tRPC / JSON-RPC ProtocolEnvelopeCodec (@kernel)', () => {

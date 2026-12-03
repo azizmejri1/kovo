@@ -20,6 +20,7 @@
  *
  * Synchronous and deterministic: no I/O, no clocks, no module-level mutable state.
  */
+import { z } from 'zod'
 import { originsAgree } from '../../v8-oracle-families.ts'
 import { canonicalNonAuthQuery } from '../../v8-oracle-hydrate.ts'
 import { isDistinctCrossRouteExportReadback } from '../invariants/state-witness.ts'
@@ -266,4 +267,89 @@ export function bindsSignedDownloadEphemeralControl(p: SignedDownloadBindingInpu
     if (SIGNATURE_QUERY_KEY_RE.test(nk)) return !SIGNED_URL_PROOF_KEY_RE.test(nk) || v.length >= MIN_SIGNED_URL_PROOF_LEN
     return p.mintedIds.has(lv) || (lv.length >= 6 && p.isOpaqueId(lv))
   })
+}
+
+/** Pure kernel origin schema (Cut C2: avoids importing `src/domain.ts` into the confirmation kernel). */
+export const kernelOriginSchema = z.string().trim().min(1).max(253).transform((input, ctx) => {
+  if (/[\s\x00-\x1f]/.test(input)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Origin must not contain whitespace or control characters.' })
+    return z.NEVER
+  }
+  try {
+    const parsed = new URL(input)
+    if (
+      (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+      || parsed.username || parsed.password
+      || (parsed.pathname !== '/' && parsed.pathname !== '')
+      || parsed.search || parsed.hash || !parsed.origin || parsed.origin === 'null'
+    ) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid origin "${input}".` })
+      return z.NEVER
+    }
+    return parsed.origin.toLowerCase()
+  } catch {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid origin "${input}".` })
+    return z.NEVER
+  }
+})
+
+const KERNEL_ALLOWED_RECIPES_BY_SPEC_KIND: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
+  browser_chain: new Set(['browser_sink']),
+  sql_boolean_diff: new Set(['boolean_or_timing']),
+  sql_time_diff: new Set(['boolean_or_timing']),
+  race_burst: new Set(['conserved_balance', 'race_burst']),
+  http_chain: new Set([
+    'access_boundary', 'persisted_mutation', 'boolean_or_timing', 'oob_callback',
+    'race_burst', 'disclosure', 'redirect', 'injection_fingerprint', 'conserved_balance',
+  ]),
+})
+
+export function isKernelRecipeAllowedForSpecKind(specKind: string, recipeId: string): boolean {
+  const allowed = KERNEL_ALLOWED_RECIPES_BY_SPEC_KIND[specKind]
+  return Boolean(allowed && allowed.has(recipeId))
+}
+
+/** True when an auth-boundary probe uses ONLY caller_self_minted credentials (e.g. forged alg=none JWT), never vault/jar/observed sessions. */
+export function isSelfMintedAuthBypassProbe(
+  boundaryClass: string,
+  probeHandle: string | null | undefined,
+  wire: { readonly sources: readonly string[]; readonly vaultHeaderNames: readonly string[]; readonly vaultCookieNames: readonly string[]; readonly jarCookieNames: readonly string[]; readonly session?: string | null } | null | undefined,
+): boolean {
+  if (boundaryClass !== 'auth' || probeHandle || !wire) return false
+  return wire.sources.includes('caller_self_minted')
+    && !wire.sources.some(s => s === 'persona_vault' || s === 'session_jar' || s === 'ephemeral_observed')
+    && wire.vaultHeaderNames.length === 0 && wire.vaultCookieNames.length === 0
+    && wire.jarCookieNames.length === 0 && !wire.session
+}
+
+/**
+ * R3-05 S6: Enforce edges-only boundary on external `autoDagAugmenter` output.
+ * Fails closed if an untrusted proposer mutates `chainId`, `terminalVulnClass`, `replayMode`,
+ * `benchmarkMode`, `hops`, or `terminalImpact`; returns a receipt inheriting immutable base fields.
+ */
+export function enforceAutoDagEdgesOnly<T extends {
+  chainId: string
+  terminalVulnClass: string
+  replayMode: string
+  benchmarkMode?: boolean
+  hops: unknown
+  terminalImpact: unknown
+  causalEdges: unknown
+}>(base: T, augmented: T): { ok: true; receipt: T } | { ok: false; reason: string } {
+  if (
+    !augmented
+    || augmented.chainId !== base.chainId
+    || augmented.terminalVulnClass !== base.terminalVulnClass
+    || augmented.replayMode !== base.replayMode
+    || augmented.benchmarkMode !== base.benchmarkMode
+    || !Array.isArray(augmented.causalEdges)
+    || JSON.stringify(augmented.hops) !== JSON.stringify(base.hops)
+    || JSON.stringify(augmented.terminalImpact) !== JSON.stringify(base.terminalImpact)
+  ) {
+    return {
+      ok: false,
+      reason: 'autodag_mutated_non_edge_field: external autoDagAugmenter may only append/rewire causalEdges.',
+    }
+  }
+  return { ok: true, receipt: { ...base, causalEdges: augmented.causalEdges } }
 }

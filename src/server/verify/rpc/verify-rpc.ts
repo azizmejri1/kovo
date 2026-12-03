@@ -49,7 +49,7 @@ import {
   resolveTranscriptReplayMode, signHostRecord, verifyHostRecordSignature, type CompositeReceiptVerification, type CompositeVerifyOptions, type HostAsyncPollRecord, type HostBrowserTrace,
   type HostCryptoAttestation, type HostOobEvent, type HostSignableRecord, type HostSignedTranscript, type HostTranscriptEntry,
 } from '../../composite-receipt.ts'
-import { HostFactLog, deriveAmbientAuthFromHeaders } from '../../host-fact-log.ts'
+import { augmentCompositeReceiptWithAutoDag } from '../../composite-autodag.ts'; import { evaluatePolicyJudge } from '../../policy-judge.ts'; import { compileVerifyFixPredicate } from '../../verify-fix-predicate.ts'; import { HostFactLog, deriveAmbientAuthFromHeaders } from '../../host-fact-log.ts'
 import { defaultTerminalOracleRegistry, evaluateSingleHopProductionEnvelope, type TerminalOracleResult } from '../../terminal-oracle-registry.ts'
 import { isReadMethod, resolvePersonaIdentity, routeFamily } from '../../oracle-invariants.ts'
 import { extractSealMetadataHeaders } from '../../own-org-terminal-guard.ts'
@@ -357,7 +357,7 @@ export class VerifyRpcServer {
     this.admissionEngine = options.admissionEngine
       ?? (typeof options.broker?.getAdmissionEngine === 'function' ? options.broker.getAdmissionEngine() : defaultRequestAdmissionEngine)
     this.nonce = options.nonce ?? randomBytes(12).toString('hex')
-    this.transcript = new TranscriptStore()
+    this.transcript = new TranscriptStore(undefined, { runId: options.runId })
     this.compositeSigningKey = randomBytes(32).toString('hex')
     const safeRunId = /^[A-Za-z0-9._-]{1,128}$/.test(options.runId)
       ? options.runId
@@ -2196,7 +2196,7 @@ export class VerifyRpcServer {
   verifyComposite(rawReceipt: unknown, options?: Omit<CompositeVerifyOptions, 'signingKey'>): CompositeReceiptVerification {
     const factLog = HostFactLog.fromTranscript(this.buildHostSignedTranscript()), personaRoleLabels = hostPersonaRoleLabels(this.options.grant)
     const res = defaultTerminalOracleRegistry.evaluate(factLog, { kind: 'composite', receipt: rawReceipt },
-      { compositeOptions: { ...(personaRoleLabels ? { personaRoleLabels } : {}), ...this.options.compositeVerifyOptions, ...options }, signingKey: this.compositeSigningKey, strictHostDerivation: true })
+      { compositeOptions: { autoDagAugmenter: augmentCompositeReceiptWithAutoDag, ...(personaRoleLabels ? { personaRoleLabels } : {}), ...this.options.compositeVerifyOptions, ...options }, signingKey: this.compositeSigningKey, strictHostDerivation: true, policyJudgeEvaluator: evaluatePolicyJudge, compileFixPredicate: compileVerifyFixPredicate })
     return res.composite!
   }
 

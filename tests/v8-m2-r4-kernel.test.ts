@@ -662,6 +662,7 @@ test('Fix 4a/4b: pre-supplemental autodag state_transition_binding and async_piv
   assert.ok(autoSt.inferredEdges.some(e => e.kind === 'state_transition_binding'), 'autodag should infer state_transition_binding')
 
   const stRes = verifyCompositeReceipt(stReceipt, stTranscript, {
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     signingKey: SIGNING_KEY,
     attackerPersonas: ['dual_user'],
     personaRoleLabels: { dual_user: dualRoleLabel },
@@ -711,6 +712,7 @@ test('Fix 4a/4b: pre-supplemental autodag state_transition_binding and async_piv
   assert.ok(autoAp.inferredEdges.some(e => e.kind === 'async_pivot_binding'), 'autodag should infer async_pivot_binding')
 
   const apRes = verifyCompositeReceipt(apReceipt, apTranscript, {
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     signingKey: SIGNING_KEY,
     attackerPersonas: ['dual_user'],
     personaRoleLabels: { dual_user: dualRoleLabel },
@@ -757,6 +759,7 @@ test('Fix 4a/4b: pre-supplemental autodag state_transition_binding and async_piv
   const autoSup = augmentCompositeReceiptWithAutoDag(supReceipt, HostFactLog.fromTranscript(supTranscript))
   assert.equal(autoSup.inferredEdges.length, 0, 'autodag must NOT infer supplemental oob_relay edge')
   const supRes = verifyCompositeReceipt(supReceipt, supTranscript, {
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     signingKey: SIGNING_KEY,
     attackerPersonas: ['dual_user'],
     personaRoleLabels: { dual_user: dualRoleLabel },
@@ -799,6 +802,7 @@ test('Fix 4a/4b: pre-supplemental autodag state_transition_binding and async_piv
   const autoPad = augmentCompositeReceiptWithAutoDag(padReceipt, HostFactLog.fromTranscript(padTranscript))
   assert.ok(autoPad.inferredEdges.some(e => e.kind === 'state_transition_binding'), 'autodag synthesizes logical fallback state_transition_binding')
   const padRes = verifyCompositeReceipt(padReceipt, padTranscript, {
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     signingKey: SIGNING_KEY,
     attackerPersonas: ['dual_user'],
     personaRoleLabels: { dual_user: dualRoleLabel },

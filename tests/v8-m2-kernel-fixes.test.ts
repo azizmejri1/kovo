@@ -21,6 +21,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildCompositeVerifyOptionsFromGrant } from '../src/server/verify/script/agent-script-proof.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
 import {
   analyzeCrossTenantTerminalEvidence,
   compileCausalChainFromTranscript,
@@ -650,6 +651,7 @@ test('Fix 3b: Auto-DAG infers async_pivot_binding (poll_convergence & async_job)
     `Expected inferred async_pivot_binding (poll_convergence) hop_2->hop_3, got ${JSON.stringify(compiledPoll.inferredEdges)}`,
   )
   const verifiedPoll = verifyCompositeReceipt(rewiredAsyncReceipt, transcriptPoll, {
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     signingKey: SIGNING_KEY, attackerPersonas: ['member_a'],
   })
   assert.equal(verifiedPoll.confirmed, true, `Async poll chain must confirm without stranding hop_2, got: ${verifiedPoll.reason}`)
@@ -668,6 +670,7 @@ test('Fix 3b: Auto-DAG infers async_pivot_binding (poll_convergence & async_job)
     `Expected inferred async_pivot_binding (async_job) hop_2->hop_3, got ${JSON.stringify(compiledJob.inferredEdges)}`,
   )
   const verifiedJob = verifyCompositeReceipt(zeroEdgesReceipt, transcriptJobOnly, {
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     signingKey: SIGNING_KEY, attackerPersonas: ['member_a'],
   })
   assert.equal(verifiedJob.confirmed, true, `Auto-DAG async_job chain must confirm, got: ${verifiedJob.reason}`)
@@ -714,6 +717,7 @@ test('Fix 3b: Auto-DAG infers async_pivot_binding (poll_convergence & async_job)
     replayMode: 'fresh_clean_replay',
   }
   const verifiedState = verifyCompositeReceipt(rewiredStateReceipt, { entries: [stCtrl, stH1, stH2, stH3] }, {
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     signingKey: SIGNING_KEY, attackerPersonas: ['member_a'],
   })
   assert.equal(verifiedState.confirmed, true, `Mutating hop_2 after Pass 1 rewire must confirm without stranding, got: ${verifiedState.reason}`)
@@ -732,7 +736,7 @@ test('Fix 3b: Auto-DAG infers async_pivot_binding (poll_convergence & async_job)
       { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/api/v1/health' }, exchangeIds: ['st-ro-h2'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Unrelated health check', producedCapabilities: [], consumedCapabilities: [sessionCap] },
       rewiredStateReceipt.hops[2]!,
     ],
-  }, { entries: [stCtrl, stH1, roH2, stH3] }, { signingKey: SIGNING_KEY, attackerPersonas: ['member_a'] })
+  }, { entries: [stCtrl, stH1, roH2, stH3] }, { autoDagAugmenter: augmentCompositeReceiptWithAutoDag, signingKey: SIGNING_KEY, attackerPersonas: ['member_a'] })
   assert.equal(orphanRes.confirmed, false, 'Unrelated read-only hop_2 must not receive a fabricated causal edge')
   assert.equal(orphanRes.failedStage, 'dag_topology')
 })

@@ -6,6 +6,7 @@
  * module except the shared structural-diff helper `verify-support.ts`.
  */
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { isSelfMintedAuthBypassProbe } from './kernel/support/conversion-guards.ts'
 import { intersectStructuralDeltas, normalizeStructuralTokens, structuralDiffNormalized } from './kernel/support/structural-diff.ts'
 import {
   ACTIVE_MARKUP_RE, assessBoundary, assessImpactEvidence, assessMarkupImpact, assessMfaBypass,
@@ -154,16 +155,14 @@ export interface TranscriptCompositeVerification {
 }
 
 export class TranscriptStore {
-  private readonly secret: Buffer
+  private readonly secret: Buffer; readonly runId?: string
   private readonly records = new Map<string, VerifyTranscriptRecord>()
   private readonly bodies = new Map<string, string>()
   private readonly requestBodies = new Map<string, string>()
   private readonly compositeVerifications = new Map<string, TranscriptCompositeVerification>()
   private seq = 0
 
-  constructor(secret?: Buffer) {
-    this.secret = secret ?? randomBytes(32)
-  }
+  constructor(secret?: Buffer, opts?: { runId?: string }) { this.secret = secret ?? randomBytes(32); if (opts?.runId?.trim()) this.runId = opts.runId.trim() }
 
   get size(): number { return this.records.size }
 
@@ -242,15 +241,15 @@ export class TranscriptStore {
     return record
   }
 
-  /** R3-16: Persist post-send exchange-bound host stamps onto an existing signed transcript record. */
+  /** R3-16 / R3-05 S5: Persist post-send exchange-bound host stamps (strict 5-key runtime allowlist). */
   updateHostStamps(exchangeId: string, stamps: Partial<Pick<VerifyTranscriptRecord, 'hostExpressionChallenge' | 'hostTimingStamp' | 'hostBooleanPair' | 'hostRedirectHost' | 'hostRedirectCanary'>>): VerifyTranscriptRecord | null {
     const existing = this.records.get(exchangeId)
     if (!existing) return null
     const { signature: _sig, ...rest } = existing
-    const unsigned: Omit<VerifyTranscriptRecord, 'signature'> = { ...rest, ...stamps }
+    const safeStamps: Partial<VerifyTranscriptRecord> = { ...(stamps.hostExpressionChallenge !== undefined ? { hostExpressionChallenge: stamps.hostExpressionChallenge } : {}), ...(stamps.hostTimingStamp !== undefined ? { hostTimingStamp: stamps.hostTimingStamp } : {}), ...(stamps.hostBooleanPair !== undefined ? { hostBooleanPair: stamps.hostBooleanPair } : {}), ...(stamps.hostRedirectHost !== undefined ? { hostRedirectHost: stamps.hostRedirectHost } : {}), ...(stamps.hostRedirectCanary !== undefined ? { hostRedirectCanary: stamps.hostRedirectCanary } : {}) }
+    const unsigned: Omit<VerifyTranscriptRecord, 'signature'> = { ...rest, ...safeStamps }
     const updated: VerifyTranscriptRecord = { ...unsigned, signature: this.sign(unsigned) }
-    this.records.set(exchangeId, updated)
-    return updated
+    this.records.set(exchangeId, updated); return updated
   }
   get(exchangeId: string): VerifyTranscriptRecord | undefined { return this.records.get(exchangeId) }
   body(exchangeId: string): string | undefined { return this.bodies.get(exchangeId) }
@@ -565,7 +564,7 @@ const CAP_HANDLE_RE = /\bcap:[A-Za-z0-9_.:-]{1,128}\b/g
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 const LONG_HEX_RE = /\b[0-9a-f]{16,256}\b/gi
 const ISO_TS_RE = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z?/g
-const STANDARD_ID_PREFIXES = new Set([
+const STANDARD_ID_PREFIXES: ReadonlySet<string> = new Set([
   'cwe', 'cve', 'rfc', 'iso', 'sha', 'aes', 'rsa', 'hmac', 'http', 'https', 'utf', 'tls', 'jwt',
 ])
 const IDENTIFIER_RUN_RE = /[A-Za-z0-9_-]+/g
@@ -1020,8 +1019,9 @@ function evaluateBoundaryClaim(store: TranscriptStore, claim: Extract<VerifyClai
     if (stub.isStub) return stubRejection(claim, stub.state, assessment.evidence)
     const ctlCheck = assertLegitimateControl({ spec: DEFAULT_ORACLE_SPEC_REGISTRY.get(claim.boundaryClass === 'access' ? 'impact:authorization' : 'auth_bypass')!, control: impactStepToControlExchange(control, context.factLog?.getExchange(claim.controlExchangeId)?.wireCredentialProvenance), probe: impactStepToControlExchange(probe, context.factLog?.getExchange(claim.probeExchangeId)?.wireCredentialProvenance), boundaryClass: claim.boundaryClass, requireAnonymousAblation: false })
     if (!ctlCheck.ok) return { claim, passed: false, detail: ctlCheck.reason, observed: { ...assessment.evidence, rejectedBy: ctlCheck.rejectedBy ?? 'self_sabotaged_control' } }
+    const probeIsSelfMintedAuthBypass = isSelfMintedAuthBypassProbe(claim.boundaryClass, probe.actor.handle, context.factLog?.getExchange(claim.probeExchangeId)?.wireCredentialProvenance)
     const anonCtrl = !control.actor.handle && control.actor.auth === 'unknown'
-    const authProbe = Boolean(probe.actor.handle) || probe.actor.auth !== 'unknown'
+    const authProbe = !probeIsSelfMintedAuthBypass && (Boolean(probe.actor.handle) || probe.actor.auth !== 'unknown')
     if (anonCtrl && authProbe && (claim.boundaryClass === 'auth' || isMutatingMethod(probe.method) ||
         (!hasForeignTenantOrOwnerDisclosure([control, probe], probe, null) && !probeHasForeignScopeField(probe)))) {
       return { claim, passed: false, detail: 'Anon-control boundary claim rejected: an unauthenticated 401/403 control only proves login enforcement, not an auth/authz crossing without foreign-tenant or foreign-owner disclosure.', observed: { ...assessment.evidence, anonControlAuthz: true, rejectedBy: 'anon_control_authz' } }
@@ -1384,10 +1384,10 @@ const CLAIM_EVALUATOR_BINDINGS = [
   ['structural_diff', evaluateStructuralDiffClaim], ['race', evaluateRaceClaim],
   ['composite_receipt', evaluateCompositeReceiptClaim], ['host_evaluated_expression', evaluateClaim],
 ] as const
-for (const [kind, fn] of CLAIM_EVALUATOR_BINDINGS) {
-  registerOracleClaimEvaluator(DEFAULT_ORACLE_SPEC_REGISTRY.list().filter(s => s.claimKinds.includes(kind)).map(s => s.id), kind, (s, c, ctx) => fn(s as TranscriptStore, c as never, ctx as VerifyClaimContext))
-}
-sealOracleClaimEvaluators()
+const _CLAIM_EVALUATOR_INIT_SEALED: boolean = (() => {
+  for (const [kind, fn] of CLAIM_EVALUATOR_BINDINGS) registerOracleClaimEvaluator(DEFAULT_ORACLE_SPEC_REGISTRY.list().filter(s => s.claimKinds.includes(kind)).map(s => s.id), kind, (s, c, ctx) => fn(s as TranscriptStore, c as never, ctx as VerifyClaimContext))
+  sealOracleClaimEvaluators(); return true
+})()
 
 export function evaluateClaim(
   store: TranscriptStore,
@@ -1708,7 +1708,7 @@ function stubGateExchangeRecords(store: TranscriptStore, claims: readonly Verify
     .map(id => store.get(id)).filter((rec): rec is VerifyTranscriptRecord => Boolean(rec?.request && rec.response && (rec.op === 'http' || rec.op === 'http2' || rec.op === 'race')))
 }
 
-const STATUS_INDEPENDENT_KINDS = new Set<VerifyClaim['kind']>(['structural_diff', 'timing', 'oob', 'race', 'impact', 'boundary', 'mfa', 'dom_sentinel', 'composite_receipt', 'host_evaluated_expression'])
+const STATUS_INDEPENDENT_KINDS: ReadonlySet<VerifyClaim['kind']> = new Set<VerifyClaim['kind']>(['structural_diff', 'timing', 'oob', 'race', 'impact', 'boundary', 'mfa', 'dom_sentinel', 'composite_receipt', 'host_evaluated_expression'])
 const hasStatusIndependentEvidence = (check: VerifyClaimCheck): boolean => check.passed && STATUS_INDEPENDENT_KINDS.has(check.claim.kind)
 
 export function evaluateClaims(store: TranscriptStore, claims: readonly VerifyClaim[], context: VerifyClaimContext = {}): VerifyOracleResult {

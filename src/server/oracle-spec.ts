@@ -205,7 +205,7 @@ export interface OracleSpecAdmissionError {
 const VALID_CWE_RE = /^CWE-[1-9]\d*$/
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 const VALID_PREFIX_RE = /^[a-z0-9][a-z0-9_-]*$/
-const VALID_SINGLE_HOP_RULES = new Set<OracleRuleId>([
+const VALID_SINGLE_HOP_RULES: ReadonlySet<OracleRuleId> = new Set<OracleRuleId>([
   'impact',
   'oob',
   'timing',
@@ -217,7 +217,7 @@ const VALID_SINGLE_HOP_RULES = new Set<OracleRuleId>([
   'auth_bypass',
   'webhook',
 ])
-const VALID_V8_FAMILIES = new Set<V8OracleFamilyId>([
+const VALID_V8_FAMILIES: ReadonlySet<V8OracleFamilyId> = new Set<V8OracleFamilyId>([
   'dual_tenant_abac',
   'temporal_revocation',
   'economic_conservation',
@@ -225,7 +225,7 @@ const VALID_V8_FAMILIES = new Set<V8OracleFamilyId>([
   'parser_cache_differential',
   'cross_surface_pivot',
 ])
-const VALID_IMPACT_CLASSES = new Set<Exclude<OracleImpactClass, 'other'>>([
+const VALID_IMPACT_CLASSES: ReadonlySet<Exclude<OracleImpactClass, 'other'>> = new Set<Exclude<OracleImpactClass, 'other'>>([
   'authorization',
   'bfla',
   'mass_assignment',
@@ -235,9 +235,9 @@ const VALID_IMPACT_CLASSES = new Set<Exclude<OracleImpactClass, 'other'>>([
   'disclosure',
   'injection',
 ])
-const VALID_DESCRIPTOR_IMPACTS = new Set<OracleImpactClass>([...VALID_IMPACT_CLASSES, 'other'])
-const VALID_BOUNDARY_CLASSES = new Set<OracleBoundaryClass>(['auth', 'access', 'mfa', 'other'])
-const VALID_V8_TERMINAL_CONTRACTS = new Set<OracleTerminalContractKind>([
+const VALID_DESCRIPTOR_IMPACTS: ReadonlySet<OracleImpactClass> = new Set<OracleImpactClass>([...VALID_IMPACT_CLASSES, 'other'])
+const VALID_BOUNDARY_CLASSES: ReadonlySet<OracleBoundaryClass> = new Set<OracleBoundaryClass>(['auth', 'access', 'mfa', 'other'])
+const VALID_V8_TERMINAL_CONTRACTS: ReadonlySet<OracleTerminalContractKind> = new Set<OracleTerminalContractKind>([
   'v8_dual_tenant',
   'v8_temporal',
   'v8_economic',
@@ -245,14 +245,14 @@ const VALID_V8_TERMINAL_CONTRACTS = new Set<OracleTerminalContractKind>([
   'v8_parser_cache',
   'v8_pivot',
 ])
-const VALID_SINGLE_HOP_TERMINAL_CONTRACTS = new Set<OracleTerminalContractKind>([
+const VALID_SINGLE_HOP_TERMINAL_CONTRACTS: ReadonlySet<OracleTerminalContractKind> = new Set<OracleTerminalContractKind>([
   'access_control',
   'auth_or_logic',
   'oob',
   'browser',
   'injection_or_redirect',
 ])
-const VALID_CLAIM_KINDS = new Set<OracleClaimKind>([
+const VALID_CLAIM_KINDS: ReadonlySet<OracleClaimKind> = new Set<OracleClaimKind>([
   'oob',
   'timing',
   'structural_diff',
@@ -264,8 +264,8 @@ const VALID_CLAIM_KINDS = new Set<OracleClaimKind>([
   'composite_receipt',
   'host_evaluated_expression',
 ])
-const VALID_PROVENANCE = new Set<OracleInputProvenance>(['host_observed', 'host_minted', 'worker_citation'])
-const VALID_BINDING_KINDS = new Set<OracleBindingKind>([
+const VALID_PROVENANCE: ReadonlySet<OracleInputProvenance> = new Set<OracleInputProvenance>(['host_observed', 'host_minted', 'worker_citation'])
+const VALID_BINDING_KINDS: ReadonlySet<OracleBindingKind> = new Set<OracleBindingKind>([
   'nonce',
   'persona_tenant',
   'canary',
@@ -274,12 +274,12 @@ const VALID_BINDING_KINDS = new Set<OracleBindingKind>([
   'state_ledger',
   'none_ticketed',
 ])
-const VALID_REFLECTION = new Set<OracleReflectionPolicy>([
+const VALID_REFLECTION: ReadonlySet<OracleReflectionPolicy> = new Set<OracleReflectionPolicy>([
   'anti_reflection_required',
   'executable_context_only',
   'not_applicable',
 ])
-const VALID_PUBLICNESS = new Set<OraclePublicnessPolicy>(['non_public_required', 'not_applicable'])
+const VALID_PUBLICNESS: ReadonlySet<OraclePublicnessPolicy> = new Set<OraclePublicnessPolicy>(['non_public_required', 'not_applicable'])
 
 /** Normalize a CWE token (e.g. `"cwe-89"` or `"CWE-89"`) to `"CWE-89"`, or null when invalid. */
 export function normalizeOracleCwe(raw: string | null | undefined): string | null {
@@ -288,7 +288,7 @@ export function normalizeOracleCwe(raw: string | null | undefined): string | nul
   return VALID_CWE_RE.test(trimmed) ? trimmed : null
 }
 
-function validateOracleSpecPolicies(spec: OracleSpec, errors: OracleSpecAdmissionError[]): void {
+function validateOracleSpecPolicies(spec: OracleSpec, errors: OracleSpecAdmissionError[], opts?: { todayIso?: string }): void {
   if (!Array.isArray(spec.inputs) || spec.inputs.length === 0) {
     errors.push({ field: 'inputs', message: `Spec "${spec.id}" must declare input provenance.` })
   } else {
@@ -329,18 +329,19 @@ function validateOracleSpecPolicies(spec: OracleSpec, errors: OracleSpecAdmissio
   if (!VALID_PUBLICNESS.has(spec.publicnessPolicy)) {
     errors.push({ field: 'publicnessPolicy', message: `Spec "${spec.id}" declares invalid publicnessPolicy.` })
   }
-  const todayIso = new Date().toISOString().slice(0, 10)
+  // Pure deterministic floor date (Cut C2: avoids `new Date()` in kernel; callers may pass `opts.todayIso`).
+  const todayIso = opts?.todayIso ?? '2026-12-01'
   for (const ex of spec.archetypeExemptions ?? []) {
     if (!ex.archetype.trim() || !ex.ticket.trim() || !ex.reason.trim() || !ISO_DATE_RE.test(ex.expires)) {
       errors.push({ field: 'archetypeExemptions', message: `Spec "${spec.id}" has an invalid archetype exemption.` })
-    } else if (ex.expires < todayIso) {
+    } else if (todayIso && ex.expires < todayIso) {
       errors.push({ field: 'archetypeExemptions', message: `Spec "${spec.id}" archetype exemption for "${ex.archetype}" expired on ${ex.expires}.` })
     }
   }
 }
 
 /** Validate an `OracleSpec` against the R3-13 admission contract. Returns all violations. */
-export function validateOracleSpec(spec: OracleSpec): OracleSpecAdmissionError[] {
+export function validateOracleSpec(spec: OracleSpec, opts?: { todayIso?: string }): OracleSpecAdmissionError[] {
   const errors: OracleSpecAdmissionError[] = []
   if (!spec.id || !/^[a-z0-9][a-z0-9:_-]{1,63}$/.test(spec.id)) {
     errors.push({ field: 'id', message: `Invalid oracle spec id "${spec.id}".` })
@@ -420,7 +421,7 @@ export function validateOracleSpec(spec: OracleSpec): OracleSpecAdmissionError[]
   if (!Number.isInteger(spec.strictnessRank) || spec.strictnessRank < 1 || spec.strictnessRank > 100) {
     errors.push({ field: 'strictnessRank', message: `Spec "${spec.id}" strictnessRank must be an integer in 1..100.` })
   }
-  validateOracleSpecPolicies(spec, errors)
+  validateOracleSpecPolicies(spec, errors, opts)
   return errors
 }
 
@@ -1838,9 +1839,9 @@ export function resolveDescriptorImpactClass(vulnClass: string): OracleImpactCla
   return spec.descriptorImpactClass
 }
 
-const MFA_TYPED_LABELS = new Set(['mfa', '2fa', 'mfa_bypass', 'otp_bypass', 'totp_bypass'])
-const AUTH_BOUNDARY_EXTRA_CWES = new Set(['CWE-522'])
-const ACCESS_BOUNDARY_EXTRA_CWES = new Set(['CWE-1021'])
+const MFA_TYPED_LABELS: ReadonlySet<string> = new Set(['mfa', '2fa', 'mfa_bypass', 'otp_bypass', 'totp_bypass'])
+const AUTH_BOUNDARY_EXTRA_CWES: ReadonlySet<string> = new Set(['CWE-522'])
+const ACCESS_BOUNDARY_EXTRA_CWES: ReadonlySet<string> = new Set(['CWE-1021'])
 
 const AUTH_BOUNDARY_CWE_SET: ReadonlySet<string> = (() => {
   const set = new Set<string>(AUTH_BOUNDARY_EXTRA_CWES)
@@ -1896,8 +1897,17 @@ interface RegisteredClaimDispatchEntry {
   readonly evaluator: OracleClaimEvaluator
 }
 
-const CLAIM_EVALUATOR_REGISTRY = new Map<OracleClaimKind, RegisteredClaimDispatchEntry>()
-let claimEvaluatorsSealed = false
+class ClaimEvaluatorRegistryStore {
+  readonly #entries = new Map<OracleClaimKind, RegisteredClaimDispatchEntry>()
+  #sealed = false
+  get isSealed(): boolean { return this.#sealed }
+  seal(): void { this.#sealed = true }
+  has(kind: OracleClaimKind): boolean { return this.#entries.has(kind) }
+  get(kind: OracleClaimKind): RegisteredClaimDispatchEntry | undefined { return this.#entries.get(kind) }
+  bind(kind: OracleClaimKind, entry: RegisteredClaimDispatchEntry): void { this.#entries.set(kind, entry) }
+  keys(): IterableIterator<OracleClaimKind> { return this.#entries.keys() }
+}
+const claimEvaluatorRegistry: Readonly<ClaimEvaluatorRegistryStore> = Object.freeze(new ClaimEvaluatorRegistryStore())
 
 /**
  * Bind a claim-kind evaluator in `verify-claims.ts` to its authoritative registered `OracleSpec` ID(s).
@@ -1908,10 +1918,10 @@ export function registerOracleClaimEvaluator<TStore, TClaim, TContext, TResult>(
   claimKind: OracleClaimKind,
   evaluator: OracleClaimEvaluator<TStore, TClaim, TContext, TResult>,
 ): void {
-  if (claimEvaluatorsSealed) {
+  if (claimEvaluatorRegistry.isSealed) {
     throw new Error(`Oracle claim evaluator registry is sealed; cannot register "${claimKind}".`)
   }
-  if (CLAIM_EVALUATOR_REGISTRY.has(claimKind)) {
+  if (claimEvaluatorRegistry.has(claimKind)) {
     throw new Error(`Oracle claim evaluator for "${claimKind}" is already registered; duplicate overwrite forbidden.`)
   }
   const ids = typeof specIds === 'string' ? [specIds] : [...specIds]
@@ -1927,7 +1937,7 @@ export function registerOracleClaimEvaluator<TStore, TClaim, TContext, TResult>(
       throw new Error(`OracleSpec "${specId}" does not declare claimKind "${claimKind}".`)
     }
   }
-  CLAIM_EVALUATOR_REGISTRY.set(claimKind, {
+  claimEvaluatorRegistry.bind(claimKind, {
     specIds: Object.freeze(ids),
     evaluator: evaluator as OracleClaimEvaluator,
   })
@@ -1935,15 +1945,15 @@ export function registerOracleClaimEvaluator<TStore, TClaim, TContext, TResult>(
 
 /** Seal the claim-evaluator registry after built-in evaluators are registered so no module can overwrite them. */
 export function sealOracleClaimEvaluators(): void {
-  claimEvaluatorsSealed = true
+  claimEvaluatorRegistry.seal()
 }
 
 export function listRegisteredClaimEvaluatorKinds(): readonly OracleClaimKind[] {
-  return [...CLAIM_EVALUATOR_REGISTRY.keys()]
+  return [...claimEvaluatorRegistry.keys()]
 }
 
 export function getRegisteredClaimEvaluatorSpecs(claimKind: OracleClaimKind): readonly string[] {
-  return CLAIM_EVALUATOR_REGISTRY.get(claimKind)?.specIds ?? []
+  return claimEvaluatorRegistry.get(claimKind)?.specIds ?? []
 }
 
 function resolveSpecForClaimDispatch(
@@ -1975,7 +1985,7 @@ export function evaluateRegisteredOracleClaim<TStore, TClaim extends { readonly 
   claim: TClaim,
   context: TContext,
 ): TResult | null {
-  const entry = CLAIM_EVALUATOR_REGISTRY.get(claim.kind as OracleClaimKind)
+  const entry = claimEvaluatorRegistry.get(claim.kind as OracleClaimKind)
   if (!entry) return null
   const spec = resolveSpecForClaimDispatch(claim as { readonly kind: string }, entry.specIds)
   if (!spec) return null

@@ -213,11 +213,13 @@ test('W4-C1: evaluatePolicyJudge fails closed on requested repo slices without a
   assert.equal(throwing.confirmed, false)
 })
 
-test('W4-C1: evaluatePolicyJudge confirms on integrity-checked preloaded slices and rejects forged ones', () => {
+test('W4-C1 / Cut C2: evaluatePolicyJudge verifies preloaded slices, rejects forged ones, and structurally clamps positive LLM verdicts to needs_review', () => {
   const seen: PolicyJudgeLlmRequest[] = []
   const ok = evaluatePolicyJudge({ vulnClass: 'idor', exchanges: exchanges(), signingKey: KEY, llmCall: req => { seen.push(req); return { verdict: 'confirmed' } }, preloadedRepoSlices: [preloaded()] })
-  assert.equal(ok.verdict, 'confirmed')
-  assert.equal(ok.confirmed, true)
+  assert.equal(ok.verdict, 'needs_review')
+  assert.equal(ok.confirmed, false)
+  assert.equal(ok.downgradedNoRepoRule, false)
+  assert.equal(ok.llmVerdict, 'confirmed')
   assert.deepEqual(ok.verifiedRepoSlices, [{ relPath: 'src/guard.ts', startLine: 1, endLine: 3, sha256: sha256Hex(guardCode) }])
   assert.equal(seen[0]!.repoSlices[0]!.code, guardCode)
 
@@ -256,7 +258,9 @@ test('W4-C1: policy-loader confines, strips comments, loads slices, and wires th
     assert.equal(slice.sha256, sha256Hex(slice.code))
 
     const wired = evaluatePolicyJudge(withConfinedPolicyJudgeRepoLoader({ vulnClass: 'idor', exchanges: exchanges(), signingKey: KEY, llmCall: confirmingLlm, repoRoot: root, repoSlices: [{ relPath: 'src/guard.ts' }, { relPath: 'src/link.ts' }] }))
-    assert.equal(wired.verdict, 'confirmed')
+    assert.equal(wired.verdict, 'needs_review')
+    assert.equal(wired.confirmed, false)
+    assert.equal(wired.downgradedNoRepoRule, false)
     assert.deepEqual(wired.verifiedRepoSlices.map(s => s.relPath), ['src/guard.ts'])
     assert.deepEqual(wired.rejectedRepoSlices, [{ relPath: 'src/link.ts', reason: 'repo_path_symlink_escape' }])
 
@@ -267,7 +271,9 @@ test('W4-C1: policy-loader confines, strips comments, loads slices, and wires th
     let injectedCalls = 0
     const injected = evaluatePolicyJudge(withConfinedPolicyJudgeRepoLoader({ vulnClass: 'idor', exchanges: exchanges(), signingKey: KEY, llmCall: confirmingLlm, repoRoot: root, repoSlices: [{ relPath: 'src/guard.ts' }], repoSliceLoader: () => { injectedCalls += 1; return preloaded() } }))
     assert.equal(injectedCalls, 1, 'a caller-injected loader takes precedence over the default confined loader')
-    assert.equal(injected.confirmed, true)
+    assert.equal(injected.confirmed, false)
+    assert.equal(injected.verdict, 'needs_review')
+    assert.equal(injected.downgradedNoRepoRule, false)
   } finally {
     rmSync(root, { recursive: true, force: true })
     rmSync(outside, { recursive: true, force: true })
@@ -376,7 +382,11 @@ test('W4-C1 R3-05 review: evaluatePolicyJudge rejects unstripped comments, escap
     llmCall: confirmingLlm,
     preloadedRepoSlices: [mkSlice({ relPath: 'src/guard.tsx', code: benignCode })],
   })
-  assert.equal(benignRes.confirmed, true, 'valid comment-stripped strings/regexes/templates/JSX must still confirm')
+  assert.equal(benignRes.confirmed, false, 'Cut C2 clamps positive Tier-2 skeptic verdicts to needs_review')
+  assert.equal(benignRes.verdict, 'needs_review')
+  assert.equal(benignRes.downgradedNoRepoRule, false, 'valid comment-stripped strings/regexes/templates/JSX must still pass slice verification')
+  assert.equal(benignRes.verifiedRepoSlices.length, 1)
+  assert.deepEqual(benignRes.rejectedRepoSlices, [])
 
   // Spoofed relPaths (traversal, absolute, NUL, non-JS) and invalid ranges must be rejected on preloaded slices too.
   const badSlices: [Partial<ConfinedRepoSlice>, string][] = [

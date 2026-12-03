@@ -3,67 +3,12 @@
   "generator": "scripts/check-kernel-purity.ts",
   "totals": {
     "disallowed-node-import": 0,
-    "external-value-import": 10,
-    "module-level-mutable-state": 82,
-    "nondeterministic-call": 7,
+    "external-value-import": 0,
+    "module-level-mutable-state": 0,
+    "nondeterministic-call": 0,
     "async-in-verdict-core": 0,
-    "async-in-runner": 10
+    "async-in-runner": 0
   },
-  "total": 109,
-  "files": {
-    "src/server/causal-proof-compiler.ts": {
-      "module-level-mutable-state": 9
-    },
-    "src/server/composite-receipt.ts": {
-      "external-value-import": 1,
-      "module-level-mutable-state": 3
-    },
-    "src/server/evidence-provenance.ts": {
-      "module-level-mutable-state": 1
-    },
-    "src/server/host-fact-log.ts": {
-      "external-value-import": 1
-    },
-    "src/server/oracle-invariants.ts": {
-      "external-value-import": 1,
-      "module-level-mutable-state": 1
-    },
-    "src/server/oracle-spec.ts": {
-      "external-value-import": 1,
-      "module-level-mutable-state": 17,
-      "nondeterministic-call": 1
-    },
-    "src/server/proof-kernel/boolean-differential.ts": {
-      "module-level-mutable-state": 2
-    },
-    "src/server/proof-kernel/publicness.ts": {
-      "external-value-import": 2,
-      "module-level-mutable-state": 4
-    },
-    "src/server/proof-kernel/reflection.ts": {
-      "module-level-mutable-state": 1
-    },
-    "src/server/proof-receipt.ts": {
-      "external-value-import": 2,
-      "module-level-mutable-state": 6,
-      "nondeterministic-call": 5
-    },
-    "src/server/v8-oracle-families.ts": {
-      "module-level-mutable-state": 7
-    },
-    "src/server/v8-oracle-hydrate.ts": {
-      "module-level-mutable-state": 27
-    },
-    "src/server/verify-claims.ts": {
-      "external-value-import": 2,
-      "module-level-mutable-state": 4
-    },
-    "src/server/verify-fix-predicate.ts": {
-      "nondeterministic-call": 1,
-      "async-in-runner": 2
-    },
-    "src/server/verify-prove-handlers.ts": {
-      "async-in-runner": 8
-    }
-  }
+  "total": 0,
+  "files": {}
 }

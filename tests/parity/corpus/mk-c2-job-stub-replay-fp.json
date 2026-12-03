@@ -1,0 +1,138 @@
+{
+  "id": "mk-c2-job-stub-replay-fp",
+  "side": "fp",
+  "archetype": "job-stub-oneshot-replay",
+  "description": "Cut C2 rejecting FP bypass (R3-05 S3/S7): Mode-B one_shot_transcript replay whose post-chain readback is a GET 200 job-status stub ({jobId, jobStatus: RUNNING}) must be rejected by isJobOrHandleStub at replay_mode.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-families.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/composite-terminal.ts",
+      "src/server/host-fact-log.ts",
+      "src/server/kernel/support/conversion-guards.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Mode-B one-shot replay citing GET 200 running job stub readback",
+    "impact": "Post-chain readback only returns an in-flight jobStatus RUNNING handle, proving no persisted cross-tenant impact.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "One-shot transcript replay citing in-flight jobStatus envelope"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mkc2-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctrl_pre",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/v1/orgs/tenant-b/invoices/export",
+      "persona": "member_a",
+      "requestJson": {
+        "target": "tenant-b"
+      },
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "term_mut",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/orgs/tenant-b/invoices/export",
+      "persona": "member_a",
+      "requestJson": {
+        "target": "tenant-b",
+        "override": true
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"jobId\":\"j-1\"}"
+    },
+    {
+      "id": "mode_a_fail",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/v1/orgs/tenant-b/invoices/export",
+      "persona": "member_a",
+      "requestJson": {
+        "target": "tenant-b",
+        "override": true
+      },
+      "status": 409,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"already_consumed\"}"
+    },
+    {
+      "id": "rb_job_stub",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/orgs/tenant-b/invoices/export/j-1",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"j-1\",\"jobStatus\":\"RUNNING\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "MK-C2-JOB-STUB-REPLAY-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "singleHop": true,
+    "replayMode": "one_shot_transcript",
+    "terminalExchangeId": "term_mut",
+    "preChainControlIds": [
+      "ctrl_pre"
+    ],
+    "postChainReadbackIds": [
+      "rb_job_stub"
+    ],
+    "modeAFailureExchangeId": "mode_a_fail",
+    "expectedFailedStage": "replay_mode",
+    "claimedDelta": "Claimed Mode-B one-shot replay impact using only a GET 200 running job stub readback."
+  }
+}

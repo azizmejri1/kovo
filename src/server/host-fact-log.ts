@@ -13,7 +13,7 @@
  *   without ever calling `rescrubBodies()` or mutating the host fact plane.
  */
 import { createHash, createHmac } from 'node:crypto'
-import { createEgressSanitizer, EgressSanitizer, type EgressChannel } from './boundary/egress/sanitizer.ts'
+import type { EgressSanitizer, EgressChannel } from './boundary/egress/sanitizer.ts'
 import type { ArmProvenance } from './evidence-provenance.ts'
 export type { ArmProvenance } from './evidence-provenance.ts'
 import { resolvePersonaIdentity, type AmbientAuth, type ImpactStep, type RoleName } from './oracle-invariants.ts'
@@ -807,14 +807,14 @@ export class HostFactLog {
   private readonly oobEvents = new Map<string, HostOobCallbackFact>()
   private readonly browserTraces = new Map<string, HostBrowserTrace>()
   private readonly asyncPolls = new Map<string, HostAsyncPollRecord>()
-  private readonly sanitizer: EgressSanitizer
+  private readonly sanitizer?: EgressSanitizer
   private readonly assertCleanRequestPlane: boolean
   private readonly signingKey?: string
   readonly runId?: string
   private nextSeq = 0
 
   constructor(options: HostFactLogOptions = {}) {
-    this.sanitizer = options.sanitizer ?? createEgressSanitizer()
+    this.sanitizer = options.sanitizer
     this.assertCleanRequestPlane = options.assertCleanRequestPlane === true
     this.signingKey = options.signingKey
     this.runId = options.runId
@@ -1143,11 +1143,14 @@ export class HostFactLog {
    */
   buildWorkerView(
     id: string,
-    sanitizer: EgressSanitizer = this.sanitizer,
+    sanitizer: EgressSanitizer | undefined = this.sanitizer,
     channel: EgressChannel = 'worker_rpc',
   ): WorkerExchangeView | undefined {
     const fact = this.exchanges.get(id)
     if (!fact) return undefined
+    if (!sanitizer) {
+      throw new Error('HostFactLog.buildWorkerView requires an injected EgressSanitizer (fail-closed; no unsanitized fallback).')
+    }
     const requestHeaders = Object.freeze(sanitizer.sanitizeHttpHeaders({ ...fact.requestHeaders }, channel))
     const responseHeaders = Object.freeze(sanitizer.sanitizeHttpHeaders({ ...fact.responseHeaders }, channel))
     const requestBody = fact.rawRequestBody !== null ? sanitizer.redactText(fact.rawRequestBody, channel) : null
@@ -1507,7 +1510,7 @@ export class HostFactLog {
       runId?: string
     },
   ): HostFactLog {
-    const effRunId = opts?.runId ?? opts?.hostTranscript?.runId
+    const effRunId = opts?.runId ?? opts?.hostTranscript?.runId ?? store.runId
     const log = new HostFactLog({ sanitizer: opts?.sanitizer, ...(effRunId ? { runId: effRunId } : {}) })
     const hostEntriesById = new Map((opts?.hostTranscript?.entries ?? []).map(e => [e.exchangeId, e]))
     for (const record of store.list() as readonly VerifyTranscriptRecord[]) {

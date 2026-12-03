@@ -28,7 +28,7 @@ export const MAX_UNTRUSTED_REGEX_HAYSTACK_CAP = 32_768
  * Only `m` and `s` preserve V8's `--enable-experimental-regexp-engine-on-excessive-backtracks`
  * linear-time fallback. `i` and `u` disable the fallback and are therefore disallowed (`R3-H-11`).
  */
-const ALLOWED_FLAGS = new Set(['m', 's'])
+const ALLOWED_FLAGS: ReadonlySet<string> = new Set(['m', 's'])
 
 export interface SafeRegexCompileOptions {
   flags?: string

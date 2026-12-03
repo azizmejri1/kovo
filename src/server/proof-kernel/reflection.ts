@@ -915,9 +915,7 @@ export function extractSignedUrlNeedlesFromResponse(exchange: SignedUrlResponseI
   }
   const needles = new Set<string>()
   for (const text of haystacks) {
-    SIGNED_URL_INLINE_RE.lastIndex = 0
-    let m: RegExpExecArray | null
-    while ((m = SIGNED_URL_INLINE_RE.exec(text)) !== null) {
+    for (const m of text.matchAll(SIGNED_URL_INLINE_RE)) {
       const rawUrl = m[0].replace(/[),.;]+$/, '')
       if (rawUrl.length >= 24) needles.add(rawUrl)
       try {

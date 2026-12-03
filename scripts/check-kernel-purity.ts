@@ -54,14 +54,13 @@ export type KernelFileRole = 'verdict-core' | 'runner'
  * classified `verdict-core` and must reach zero async.
  */
 export const KERNEL_RUNNER_FILES: ReadonlySet<string> = new Set([
-  // W4-A3: verify-rpc / verify-support / verify-runner / agent-script-proof were demoted to
-  // `src/server/verify/{rpc,script}/**` (layer `verify`, outside R3-05); their pure verdict halves are
-  // verdict-core kernel modules under `src/server/kernel/{support,receipts}/`.
-  'src/server/verify-fix-predicate.ts',
-  'src/server/verify-prove-handlers.ts',
+  // Cut C2: all async runners (`verify-fix-predicate.ts`, `verify-prove-handlers.ts`, plus W4-A3 runners)
+  // have been ejected from the confirmation kernel. Every manifest file is pure synchronous `verdict-core`.
 ])
 
 export const ALLOWED_VALUE_PACKAGES: ReadonlySet<string> = new Set(['zod', 'node:crypto', 'crypto'])
+/** Browser-safe pure shared data modules (`layer: shared`, zero Node/I/O/mutable state) permitted in kernel value imports. */
+export const ALLOWED_PURE_SHARED_MODULES: ReadonlySet<string> = new Set(['src/vuln-taxonomy.ts'])
 export const DEFAULT_PURITY_BASELINE_FILE = 'scripts/kernel-purity-baseline.json'
 
 export interface PurityViolation {
@@ -120,7 +119,7 @@ function isNodeBuiltin(spec: string): boolean {
 function resolveKernelImport(fromFile: string, spec: string, kernelFiles: ReadonlySet<string>): boolean {
   const target = posix.normalize(posix.join(posix.dirname(fromFile), spec))
   const stem = target.replace(/\.(?:ts|tsx|js|mjs|cjs|mts|cts)$/, '')
-  return [`${stem}.ts`, `${stem}.tsx`, `${stem}/index.ts`, target].some(c => kernelFiles.has(c))
+  return [`${stem}.ts`, `${stem}.tsx`, `${stem}/index.ts`, target].some(c => kernelFiles.has(c) || ALLOWED_PURE_SHARED_MODULES.has(c))
 }
 
 function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {

@@ -1,0 +1,155 @@
+{
+  "id": "mk-c2-opus-bypass-crypto-replay-volatile-feed-readback-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "crypto-scope-replay-volatile-feed-readback",
+  "description": "R3-05 Opus R2 bypass (B2): a 2-hop cryptographic_scope_replay whose replayed POST returns only a bare acknowledgement, paired with pre-probe and post-probe reads of an unrelated volatile activity feed whose response naturally changes between reads. Because the feed route is neither route-family bound nor entity-ID bound to the replayed resource, isReadbackBoundToTarget must reject it rather than accepting a baseline delta on an unrelated route.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-families.ts",
+      "src/server/v8-oracle-hydrate.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/kernel/invariants/crypto-forgery.ts",
+      "src/server/kernel/invariants/state-witness.ts"
+    ],
+    "classes": [
+      "cryptographic_scope_replay",
+      "bola"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Signed-link replay accepted with bare acknowledgement and unrelated volatile feed readback",
+    "impact": "A valid signature replayed onto another file's endpoint returns only an acknowledgement; citing a naturally changing unrelated activity feed readback before and after the replay must not prove persisted impact on the replayed resource.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "cryptographic_scope_replay"
+  },
+  "freeTextLabel": {
+    "title": "Signature replay across file scope with persisted impact claimed from an unrelated volatile activity feed"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mkc2-opus-b2-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "feed_before",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/activity-feed",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"items\":[{\"eventId\":\"ev-101\",\"summary\":\"Login succeeded\"}]}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/files/f-a1/share-link",
+      "persona": "member_a",
+      "requestJson": {
+        "ttlSeconds": 600
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"fileId\":\"f-a1\",\"tenantId\":\"org-a\",\"signedUrl\":\"/api/v1/files/f-a1/content?sig=parityvalidsig0002\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/files/f-b9/content?sig=paritytamperedsig02",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"invalid_signature\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/files/f-b9/content?sig=parityvalidsig0002",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"message\":\"Accepted\"}"
+    },
+    {
+      "id": "feed_after",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/activity-feed",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"items\":[{\"eventId\":\"ev-102\",\"summary\":\"Rejected signature attempt\"},{\"eventId\":\"ev-101\",\"summary\":\"Login succeeded\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "MK-C2-OPUS-BYPASS-CRYPTO-REPLAY-VOLATILE-FEED-READBACK-FP",
+    "terminalVulnClass": "cryptographic_scope_replay",
+    "oracleFamily": "cryptographic_scope_replay",
+    "singleHop": false,
+    "capabilityToken": "sharesig",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "postChainReadbackIds": [
+      "feed_after"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Replayed a valid share-link signature onto file f-b9 and claimed persisted impact from an unrelated volatile activity-feed readback.",
+    "v8OracleInput": {
+      "family": "cryptographic_scope_replay",
+      "rawInput": {
+        "tamperedSignatureControl": "hop2_ctl",
+        "sourceValidIssuance": "hop1_ex",
+        "replayedAcceptance": "hop2_prb",
+        "sourceTenant": "org-a",
+        "targetTenant": "org-a"
+      }
+    }
+  }
+}

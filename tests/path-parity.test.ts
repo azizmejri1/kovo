@@ -43,6 +43,8 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
+import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
+import { evaluatePolicyJudge } from '../src/server/policy-judge.ts'
 import { resolveCompositeTerminalExchange } from '../src/server/composite-terminal.ts'
 import { inspectCompositeHostOrigin, type HostRecordedExchangeView } from '../src/server/verify/inline/exec-verify.ts'
 import {
@@ -262,6 +264,8 @@ interface ParityCase {
     hop2TargetOverride?: { origin?: string; method?: string; pathAndQuery?: string }
     preChainControlIds?: string[]
     postChainReadbackIds?: string[]
+    modeAFailureExchangeId?: string
+    replayMode?: 'fresh_clean_replay' | 'one_shot_transcript'
     terminalExchangeId?: string
     v8OracleInput?: {
       family: V8OracleFamily
@@ -271,6 +275,8 @@ interface ParityCase {
     tier2Judge?: {
       skepticVerdict: 'confirmed' | 'rejected' | 'needs_review'
       refusalControl: { kind: 'serial_4xx' | 'clean_session_403' | 'boundary_flip_403_200'; controlExchangeIds: string[]; probeExchangeId: string }
+      expectedRejectedBy?: string
+      expectJudgeInvoked?: boolean
     }
   }
 }
@@ -860,7 +866,8 @@ function buildCompositeFixture(c: ParityCase, origin: string): {
     const termEx = c.exchanges.find(e => e.id === termExId) ?? c.exchanges[c.exchanges.length - 1]!
     const preCtrls = comp.preChainControlIds ?? c.exchanges.filter(e => e.arm === 'control').map(e => e.id)
     const postRbIds = comp.postChainReadbackIds ?? []
-    const hopExIds = c.exchanges.filter(e => !preCtrls.includes(e.id) && !postRbIds.includes(e.id)).map(e => e.id)
+    const modeAFailId = comp.modeAFailureExchangeId
+    const hopExIds = c.exchanges.filter(e => !preCtrls.includes(e.id) && !postRbIds.includes(e.id) && e.id !== modeAFailId).map(e => e.id)
     receipt = {
       chainId: comp.chainId,
       terminalVulnClass: comp.terminalVulnClass,
@@ -887,10 +894,12 @@ function buildCompositeFixture(c: ParityCase, origin: string): {
         ...(comp.omitTerminalExchangeId ? {} : { terminalExchangeId: termEx.id }),
         claimedImpact: comp.claimedDelta,
         summary: comp.claimedDelta,
+        ...(comp.v8OracleInput ? { oracleFamily: comp.v8OracleInput.family, oracleInput: comp.v8OracleInput.rawInput } : {}),
         preChainControlExchangeIds: preCtrls,
         postChainReadbackExchangeIds: postRbIds,
+        ...(modeAFailId ? { modeAFailureExchangeId: modeAFailId } : {}),
       },
-      replayMode: 'fresh_clean_replay',
+      replayMode: comp.replayMode ?? 'fresh_clean_replay',
     }
   } else {
     const hop1 = c.exchanges.find(e => e.id === 'hop1_ex')!
@@ -949,10 +958,12 @@ function buildCompositeFixture(c: ParityCase, origin: string): {
         ...(comp.omitTerminalExchangeId ? {} : { terminalExchangeId: hop2.id }),
         claimedImpact: comp.claimedDelta,
         summary: comp.claimedDelta,
+        ...(comp.v8OracleInput ? { oracleFamily: comp.v8OracleInput.family, oracleInput: comp.v8OracleInput.rawInput } : {}),
         preChainControlExchangeIds: comp.preChainControlIds ?? (hop2Ctl ? [hop2Ctl.id] : []),
         postChainReadbackExchangeIds: comp.postChainReadbackIds ?? [],
+        ...(comp.modeAFailureExchangeId ? { modeAFailureExchangeId: comp.modeAFailureExchangeId } : {}),
       },
-      replayMode: 'fresh_clean_replay',
+      replayMode: comp.replayMode ?? 'fresh_clean_replay',
     }
   }
 
@@ -962,6 +973,7 @@ function buildCompositeFixture(c: ParityCase, origin: string): {
   const hostOpts = buildCompositeVerifyOptionsFromGrant(buildGrant(origin, c.personas))
   const options = {
     ...(hostOpts?.accountAliases ? hostOpts : {}),
+    autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
     signingKey: SIGNING_KEY,
     ...(comp.attackerPersonas ? { attackerPersonas: comp.attackerPersonas } : {}),
     ...(comp.forbiddenShortcutPersonas ? { forbiddenShortcutPersonas: comp.forbiddenShortcutPersonas } : {}),
@@ -1490,11 +1502,18 @@ test('path parity [verifyCompositeReceipt]: multi-hop TP confirms and stub/R3 FP
       const regRes = defaultTerminalOracleRegistry.evaluate(HostFactLog.fromTranscript(transcript), { kind: 'composite', receipt }, {
         signingKey: SIGNING_KEY,
         ...(options.attackerPersonas ? { attackerPersonas: options.attackerPersonas } : {}),
+        policyJudgeEvaluator: evaluatePolicyJudge,
         policyJudge: { refusalControl: judge.refusalControl, llmCall: () => ({ verdict: judge.skepticVerdict }) },
       })
       assert.equal(regRes.confirmed, c.expected.confirmed, `Tier-2 registry mismatch on ${c.id}: ${regRes.reason}`)
       assert.equal(regRes.compiledPredicate, undefined, `${c.id}: no Verify Fix predicate may compile from a rejected verdict`)
-      if (!c.expected.confirmed) assert.equal(regRes.composite?.rejectedBy, 'terminal_impact_unproven', `${c.id}: Tier-1 rejection must stay terminal_impact_unproven`)
+      const wantRejectedBy = judge.expectedRejectedBy ?? 'terminal_impact_unproven'
+      if (!c.expected.confirmed) assert.equal(regRes.composite?.rejectedBy, wantRejectedBy, `${c.id}: Tier-1 rejection must stay ${wantRejectedBy}`)
+      if (judge.expectJudgeInvoked) {
+        assert.ok(regRes.policyJudgeDecision, `${c.id}: Tier-2 policy judge must actually be invoked`)
+        assert.equal(regRes.policyJudgeDecision.confirmed, false, `${c.id}: clamped Tier-2 judge must never confirm`)
+        assert.equal(regRes.policyJudgeDecision.verdict, 'needs_review', `${c.id}: clamped Tier-2 judge must emit needs_review`)
+      }
     }
 
     // Assert BOTH TP and FP verdicts across ALL 6 label permutations in evaluateClaims(composite_receipt)!

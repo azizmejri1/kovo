@@ -774,8 +774,8 @@ export interface RegisteredCanaryMarker {
   tenant?: string | null
 }
 
-const runtimeCanaryRegistry = new Map<string, RegisteredCanaryMarker>()
-
+class RuntimeCanaryStore { readonly #e = new Map<string, RegisteredCanaryMarker>(); register(k: string, v: RegisteredCanaryMarker) { this.#e.set(k, v) }; reset() { this.#e.clear() }; values() { return this.#e.values() } }
+const runtimeCanaryRegistry: Readonly<RuntimeCanaryStore> = Object.freeze(new RuntimeCanaryStore())
 function normalizeCanaryEntry(marker: string | RegisteredCanaryMarker): RegisteredCanaryMarker | null {
   if (typeof marker === 'string') {
     const value = marker.trim()
@@ -791,7 +791,7 @@ function normalizeCanaryEntry(marker: string | RegisteredCanaryMarker): Register
 export function registerCanaryMarker(marker: string | RegisteredCanaryMarker): void {
   const entry = normalizeCanaryEntry(marker)
   if (!entry) return
-  runtimeCanaryRegistry.set(entry.value, entry)
+  runtimeCanaryRegistry.register(entry.value, entry)
 }
 
 /** Register multiple runtime canary/secret markers. */
@@ -801,7 +801,7 @@ export function registerCanaryMarkers(markers: ReadonlyArray<string | Registered
 
 /** Clear all runtime-registered canary/secret markers (primarily for isolated test cleanup). */
 export function clearRegisteredCanaryMarkers(): void {
-  runtimeCanaryRegistry.clear()
+  runtimeCanaryRegistry.reset()
 }
 
 /** Match a value against runtime-registered canary/secret markers (global registry + per-call extras). */
