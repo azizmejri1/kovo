@@ -359,7 +359,7 @@ export function runExhaustiveCheck(options: ExhaustiveCheckOptions = {}): Exhaus
   }
 }
 
-function main(): void {
+export function main(): void {
   const asJson = process.argv.includes('--json')
   const report = runExhaustiveCheck()
   if (asJson) {

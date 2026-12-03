@@ -697,32 +697,11 @@ export const VERDICT_TRIPWIRE_ALLOWLIST: readonly VerdictTripwireAllowEntry[] = 
     justification: 'Probe-side timing differential scoring that only emits a `signal` candidate; confirmation happens in the kernel replay verifier (`sql_time_diff`). `src/server/probes/**` is excluded from the manifest by design.',
   },
   {
-    file: 'src/server/proof-writer-specialist.ts',
-    rule: 'confirmed-true-literal',
-    context: 'runProofWriterSpecialist>handlers>kovo_verify',
-    maxHits: 1,
-    justification: 'Relays `res.confirmed` returned by the kernel `kovo_verify` path (`verifyScript`) into the worker tool result; never decides confirmation itself.',
-  },
-  {
-    file: 'src/server/proof-writer-specialist.ts',
-    rule: 'confirmed-true-literal',
-    context: 'runProofWriterSpecialist>confirmedResult',
-    maxHits: 1,
-    justification: 'Specialist summary built only after the kernel `kovo_verify` relay above set `confirmed`; relay, not a producer.',
-  },
-  {
     file: 'src/server/verify/script/verify-runner.ts',
     rule: 'verdict-return-type',
     context: 'verifyScript',
     maxHits: 1,
     justification: 'W4-A3 demoted I/O runner (layer `verify`): runs the isolated script attempts and returns the kernel `evaluateScriptReplayVerdict` (`src/server/kernel/receipts/script-replay.ts`) result verbatim; relay, never a producer.',
-  },
-  {
-    file: 'src/server/runtime/tools/exploiter-tools.ts',
-    rule: 'confirmed-true-literal',
-    context: 'runSubmitExploitTrace',
-    maxHits: 1,
-    justification: 'Relays `verifyRes.confirmed` from the kernel `runKovoVerify` path for a deterministically compiled spec submission; relay, not a producer.',
   },
 ])
 

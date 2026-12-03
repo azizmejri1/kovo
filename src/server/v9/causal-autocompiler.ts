@@ -18,7 +18,8 @@ import type { httpChainReplaySpecSchema } from '../../replay-spec.ts'
 import type { CausalEdgeBinding } from '../composite-receipt.ts'
 import { buildReplaySpec, buildSnippet, clampText, compareStr, pathAndQueryOf, selectStatefulPrerequisites } from './causal-autocompiler-emit.ts'
 import { CANONICAL_SYNTHETIC_SENTINEL_AUTHORIZATION, carriesAnonSyntheticSentinel, isAnonReplayPersona, isAnonSyntheticSentinelHeader } from './replay-header-policy.ts'
-import { classifyNextActionResponse, extractNextActionHeader, nextActionHeadersAgree, nextActionRequestBodiesAgree } from '../core/http/next-flight.ts'
+import { nextActionHeadersAgree, nextActionRequestBodiesAgree } from '../core/http/next-flight.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, isProtocolReadOperation, isSemanticDenial, isSemanticSuccess, type DecodedRequest, type DecodedResponse } from '../protocol/index.ts'
 
 // --- Constants (all literal; zero dynamic RegExp) ----------------------------
 const DEFAULT_MAX_DEPTH = 8, MAX_WALK_DEPTH = 8
@@ -77,7 +78,7 @@ export interface TerminalSelection {
   readbacks: { preMutation?: ReadbackDescriptor; postMutation?: ReadbackDescriptor }
 }
 export type NextActionControlDenial = 'auth_redirect' | 'rsc_auth_denial'
-export interface ControlDescriptor { source: 'observed' | 'synthesized'; exchangeId?: string; observedStatus?: number; request: ReplayRequestDescriptor; expectedStatus: number[]; /** Set when the observed control is a same-`Next-Action` semantic denial (not a literal 401/403/404). */ nextActionDenial?: NextActionControlDenial }
+export interface ControlDescriptor { source: 'observed' | 'synthesized'; exchangeId?: string; observedStatus?: number; request: ReplayRequestDescriptor; expectedStatus: number[]; /** Set when the observed control is a same-`Next-Action` semantic denial (not a literal 401/403/404). */ nextActionDenial?: NextActionControlDenial; /** Set when the observed control is a structured protocol (GraphQL/tRPC/JSON-RPC) semantic denial. */ semanticDenialOutcome?: 'denied' | 'not_found' }
 export interface CycleBreakRecord { atExchangeId: string; backEdgeToExchangeId: string; capabilityId: string }
 export interface DepthTruncationRecord { atExchangeId: string; requestedDepth: number; capabilityId: string }
 export interface CompileDiagnostics {
@@ -333,14 +334,32 @@ function orderHops(run: NormalizedRun, keptIds: Set<string>, edges: readonly Edg
   return ordered
 }
 
+const TYPED_DENIAL_CODES: ReadonlySet<string> = new Set(['UNAUTHENTICATED', 'UNAUTHORIZED', 'UNAUTHORISED', 'FORBIDDEN', 'ACCESS_DENIED', 'PERMISSION_DENIED', 'NOT_AUTHORIZED', 'NOT_AUTHENTICATED', 'AUTH_REQUIRED', 'AUTHENTICATION_REQUIRED', 'LOGIN_REQUIRED', 'INSUFFICIENT_PERMISSIONS', 'SESSION_EXPIRED']), TYPED_NOT_FOUND_CODES: ReadonlySet<string> = new Set(['NOT_FOUND', 'RESOURCE_NOT_FOUND', 'NOTFOUND'])
+const TYPED_DENIAL_NUMS: ReadonlySet<number> = new Set([401, 403, -32001, -32003]), TYPED_NOT_FOUND_NUMS: ReadonlySet<number> = new Set([404, 410, -32004]), STRUCT_PROTOCOLS: ReadonlySet<string> = new Set(['graphql', 'trpc', 'jsonrpc'])
+const decodeBrokerReq = (ex: BrokerExchangeRecord): DecodedRequest => decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, query: ex.query, headers: ex.headers, body: ex.body })
+const decodeBrokerRes = (ex: BrokerExchangeRecord, req?: DecodedRequest): DecodedResponse => decodeProtocolResponse(req ?? decodeBrokerReq(ex), { status: ex.status, headers: ex.responseHeaders, body: ex.responseBody, json: ex.responseJson })
+const hasCapturedResp = (ex: BrokerExchangeRecord): boolean => ex.responseJson !== undefined || typeof ex.responseBody === 'string' || (ex.responseHeaders !== undefined && Object.keys(ex.responseHeaders).length > 0)
+const isBrokerSuccess = (ex: BrokerExchangeRecord, req?: DecodedRequest): boolean => { if (!is2xx(ex.status)) return false; const r = req ?? decodeBrokerReq(ex); if (r.transport !== 'next-action' && !hasCapturedResp(ex)) return true; const d = decodeBrokerRes(ex, r); return r.transport === 'rest' ? !isSemanticDenial(d) : isSemanticSuccess(d) }
+const brokerOpsAgree = (a: DecodedRequest, b: DecodedRequest): boolean => (a.transport !== 'rest' || b.transport !== 'rest') ? (a.transport === b.transport && a.operationKey === b.operationKey) : true
+function hasTypedBrokerErrCode(ex: BrokerExchangeRecord, req: DecodedRequest, res: DecodedResponse): boolean {
+  if (!STRUCT_PROTOCOLS.has(req.transport) || (res.outcome !== 'denied' && res.outcome !== 'not_found') || res.hasSubstantiveData) return false
+  let parsed: unknown = ex.responseJson; if (parsed === undefined && typeof ex.responseBody === 'string' && /^[\[{]/.test(ex.responseBody.trim())) { try { parsed = JSON.parse(ex.responseBody) as unknown } catch { return false } }
+  if (!parsed || typeof parsed !== 'object') return false
+  const strSet = res.outcome === 'denied' ? TYPED_DENIAL_CODES : TYPED_NOT_FOUND_CODES, numSet = res.outcome === 'denied' ? TYPED_DENIAL_NUMS : TYPED_NOT_FOUND_NUMS
+  const matchErr = (err: unknown): boolean => { if (!err || typeof err !== 'object' || Array.isArray(err)) return false; const o = err as Record<string, unknown>; if (o.json && typeof o.json === 'object' && !Array.isArray(o.json)) return matchErr(o.json); const ext = o.extensions && typeof o.extensions === 'object' && !Array.isArray(o.extensions) ? o.extensions as Record<string, unknown> : undefined, data = o.data && typeof o.data === 'object' && !Array.isArray(o.data) ? o.data as Record<string, unknown> : undefined, extHttp = ext?.http && typeof ext.http === 'object' && !Array.isArray(ext.http) ? ext.http as Record<string, unknown> : undefined; return [ext?.code, data?.code, o.code, o.type, data?.httpStatus, ext?.status, extHttp?.status, o.status, o.statusCode].some(v => (typeof v === 'number' && numSet.has(v)) || (typeof v === 'string' && ((/^\d{3}$/.test(v.trim()) && numSet.has(Number(v.trim()))) || strSet.has(v.trim().toUpperCase().replace(/[\s-]+/g, '_'))))) }
+  const items = Array.isArray(parsed) ? parsed : [parsed]
+  return req.transport === 'graphql' ? items.some(it => Boolean(it && typeof it === 'object' && !Array.isArray(it) && Array.isArray((it as Record<string, unknown>).errors) && ((it as Record<string, unknown>).errors as unknown[]).some(matchErr))) : items.some(it => Boolean(it && typeof it === 'object' && !Array.isArray(it) && matchErr((it as Record<string, unknown>).error)))
+}
+
 function classifyExchange(ex: BrokerExchangeRecord): { tier: ImpactTier; mutating: boolean; privilegedSegment: boolean; scimRoute: boolean } {
   const segments = ex.path.split('?')[0]!.toLowerCase().split('/').filter(s => s.length > 0)
-  const mutating = MUTATING_METHODS.has(ex.method)
+  const dReq = decodeBrokerReq(ex), isRead = isProtocolReadOperation(dReq)
+  const mutating = !isRead && MUTATING_METHODS.has(ex.method)
   const privilegedSegment = segments.some(seg => PRIVILEGED_ACTION_SEGMENTS.has(seg)), scimRoute = segments.includes('scim')
   let tier: ImpactTier = 'intermediate'
   if (mutating && (privilegedSegment || scimRoute)) tier = 'privileged_state_mutation'
   else if (mutating) tier = 'resource_mutation'
-  else if (READ_METHODS.has(ex.method)) tier = 'read_disclosure'
+  else if (isRead || READ_METHODS.has(ex.method)) tier = 'read_disclosure'
   return { tier, mutating, privilegedSegment, scimRoute }
 }
 
@@ -365,17 +384,16 @@ function provenanceDepthsOf(run: NormalizedRun): Map<string, number> {
 }
 function rankTerminalCandidates(run: NormalizedRun): TerminalCandidateRank[] {
   const depths = provenanceDepthsOf(run)
-  const familyDeniedControl = (candidate: BrokerExchangeRecord): boolean => run.exchanges.some(ex => DENIED_CONTROL_STATUSES.has(ex.status) && ex.origin === candidate.origin &&
-    ex.method === candidate.method && resourceFamilyOf(ex.path) === resourceFamilyOf(candidate.path) && ex.seq < candidate.seq && ex.exchangeId !== candidate.exchangeId)
+  const familyDeniedControl = (candidate: BrokerExchangeRecord): boolean => { const cReq = decodeBrokerReq(candidate); return run.exchanges.some(ex => { if (ex.origin !== candidate.origin || ex.method !== candidate.method || ex.seq >= candidate.seq || ex.exchangeId === candidate.exchangeId) return false; const eReq = decodeBrokerReq(ex); if (!brokerOpsAgree(eReq, cReq) || (cReq.transport === 'rest' && resourceFamilyOf(ex.path) !== resourceFamilyOf(candidate.path))) return false; if (DENIED_CONTROL_STATUSES.has(ex.status)) return true; const eRes = decodeBrokerRes(ex, eReq); return eReq.transport !== 'rest' && (eRes.outcome === 'denied' || eRes.outcome === 'not_found') && !eRes.hasSubstantiveData }) }
   const familyReadCompetition = (candidate: BrokerExchangeRecord): boolean => {
     const candidateCaps = new Set((run.consumed.get(candidate.exchangeId) ?? []).map(entry => entry.cap.handle))
-    return run.exchanges.some(ex => ex.exchangeId !== candidate.exchangeId && is2xx(ex.status) && READ_METHODS.has(ex.method) &&
+    return run.exchanges.some(ex => ex.exchangeId !== candidate.exchangeId && isBrokerSuccess(ex) && isProtocolReadOperation(decodeBrokerReq(ex)) &&
       resourceFamilyOf(ex.path) === resourceFamilyOf(candidate.path) && (run.consumed.get(ex.exchangeId) ?? []).some(entry => candidateCaps.has(entry.cap.handle)))
   }
   const ranks: TerminalCandidateRank[] = []
   for (const ex of run.exchanges) {
     const consumed = run.consumed.get(ex.exchangeId) ?? []
-    if (consumed.length === 0 || !is2xx(ex.status)) continue
+    if (consumed.length === 0 || !isBrokerSuccess(ex)) continue
     const cls = classifyExchange(ex), signals: string[] = ['success_2xx'], depth = depths.get(ex.exchangeId) ?? 0
     let score = 0
     if (cls.tier === 'privileged_state_mutation') { score += 40; signals.push('privileged_state_mutation') }
@@ -415,8 +433,6 @@ function cleanRequestHeaders(run: NormalizedRun, exchangeId: string, headers: Re
 
 const isAnonHandle = (p?: string): boolean => !p || p === 'anon' || p === 'anonymous'
 
-const classifyNextAction = (ex: BrokerExchangeRecord) => classifyNextActionResponse({ status: ex.status, headers: ex.responseHeaders ?? null, body: ex.responseBody ?? null, requestHeaders: ex.headers ?? null, requestOrigin: ex.origin })
-/** Mirror the kernel's request-body view of a broker exchange: raw string + parsed JSON (when JSON-shaped). */
 function nextActionRequestBodyView(body: unknown): { json: unknown; raw: string | undefined } {
   if (body === undefined || body === null) return { json: undefined, raw: undefined }
   if (typeof body !== 'string') return { json: body, raw: JSON.stringify(body) }
@@ -424,47 +440,46 @@ function nextActionRequestBodyView(body: unknown): { json: unknown; raw: string 
   if (!t.startsWith('[') && !t.startsWith('{')) return { json: undefined, raw: body }
   try { return { json: JSON.parse(t) as unknown, raw: body } } catch { return { json: undefined, raw: body } }
 }
-/**
- * Gap 1 (Next.js Server Actions): a control that is NOT a literal 401/403/404 still pairs when it carries the EXACT same
- * `Next-Action` header + canonical request body as a terminal that classified `'success'`, and itself classifies as a bound
- * `auth_redirect` or `rsc_auth_denial` — the same K1/K2 contract the confirmation kernel enforces (fail-closed otherwise).
- */
-function nextActionControlDenialOf(ex: BrokerExchangeRecord, terminal: BrokerExchangeRecord, terminalIsActionSuccess: boolean): NextActionControlDenial | undefined {
-  if (!terminalIsActionSuccess || !nextActionHeadersAgree(ex.headers, terminal.headers)) return undefined
-  const c = nextActionRequestBodyView(ex.body), t = nextActionRequestBodyView(terminal.body)
-  if (!nextActionRequestBodiesAgree(c.json, c.raw, t.json, t.raw)) return undefined
-  const cls = classifyNextAction(ex)
-  return cls === 'auth_redirect' || cls === 'rsc_auth_denial' ? cls : undefined
+/** Unified semantic-denial pairing (Next-Action Flight/redirect + GraphQL/tRPC/JSON-RPC typed error envelopes). */
+function protocolControlDenialOf(
+  ex: BrokerExchangeRecord, terminal: BrokerExchangeRecord, termReq: DecodedRequest, termRes: DecodedResponse,
+): { nextActionDenial?: NextActionControlDenial; semanticDenialOutcome?: 'denied' | 'not_found' } | undefined {
+  if (termReq.transport === 'rest' || !isSemanticSuccess(termRes)) return undefined
+  const exReq = decodeBrokerReq(ex)
+  if (!nextActionHeadersAgree(ex.headers, terminal.headers) || !brokerOpsAgree(exReq, termReq)) return undefined
+  const exRes = decodeBrokerRes(ex, exReq)
+  if (termReq.transport === 'next-action') {
+    const c = nextActionRequestBodyView(ex.body), t = nextActionRequestBodyView(terminal.body)
+    if (!nextActionRequestBodiesAgree(c.json, c.raw, t.json, t.raw)) return undefined
+    return exRes.outcome === 'denied' && (exRes.denialReason === 'auth_redirect' || exRes.denialReason === 'rsc_auth_denial') ? { nextActionDenial: exRes.denialReason } : undefined
+  }
+  if (!hasCapturedResp(ex) || !hasTypedBrokerErrCode(ex, exReq, exRes)) return undefined
+  return { semanticDenialOutcome: exRes.outcome as 'denied' | 'not_found' }
 }
 
 function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds: Set<string>, chainCaps: Set<string>, basePersonaId: string | undefined): ControlDescriptor {
-  const family = resourceFamilyOf(terminal.path)
+  const family = resourceFamilyOf(terminal.path), termReq = decodeBrokerReq(terminal), termRes = decodeBrokerRes(terminal, termReq)
   const termPersona = validPersona(terminal.personaId)
   const termConsumesChainCap = (run.consumed.get(terminal.exchangeId) ?? []).some(entry => entry.cap.minterExchangeId !== undefined)
   const requireSameActor = !termConsumesChainCap && termPersona !== undefined && !isAnonHandle(termPersona)
-  // C14-A: the sentinel variant's control is the same-route anon request WITHOUT the sentinel (header-presence differential).
   const sentinelTerminal = carriesAnonSyntheticSentinel(terminal.headers, terminal.personaId)
   const preferredPersona = requireSameActor || sentinelTerminal ? termPersona : (validPersona(basePersonaId) ?? termPersona)
-  const terminalIsActionSuccess = extractNextActionHeader(terminal.headers) !== null && classifyNextAction(terminal) === 'success'
-  const nextActionDenials = new Map<string, NextActionControlDenial>()
+  const semanticDenials = new Map<string, { nextActionDenial?: NextActionControlDenial; semanticDenialOutcome?: 'denied' | 'not_found' }>()
   for (const ex of run.exchanges) {
-    const denial = DENIED_CONTROL_STATUSES.has(ex.status) ? undefined : nextActionControlDenialOf(ex, terminal, terminalIsActionSuccess)
-    if (denial !== undefined) nextActionDenials.set(ex.exchangeId, denial)
+    const denial = DENIED_CONTROL_STATUSES.has(ex.status) ? undefined : protocolControlDenialOf(ex, terminal, termReq, termRes)
+    if (denial !== undefined) semanticDenials.set(ex.exchangeId, denial)
   }
-  // K2 parity: every observed control (literal 401/403/404 included) must carry the terminal's exact `Next-Action` selector.
-  const candidates = run.exchanges.filter(ex => (DENIED_CONTROL_STATUSES.has(ex.status) || nextActionDenials.has(ex.exchangeId)) && nextActionHeadersAgree(ex.headers, terminal.headers) && ex.origin === terminal.origin && ex.method === terminal.method &&
+  const candidates = run.exchanges.filter(ex => (DENIED_CONTROL_STATUSES.has(ex.status) || semanticDenials.has(ex.exchangeId)) && nextActionHeadersAgree(ex.headers, terminal.headers) && brokerOpsAgree(decodeBrokerReq(ex), termReq) && ex.origin === terminal.origin && ex.method === terminal.method &&
     resourceFamilyOf(ex.path) === family && ex.seq < terminal.seq && ex.exchangeId !== terminal.exchangeId && !keptIds.has(ex.exchangeId) &&
     !(run.consumed.get(ex.exchangeId) ?? []).some(entry => chainCaps.has(entry.cap.handle)) &&
-    // Audit #8 D3: a named-persona terminal accepts a same-actor denied control (preferred) OR a clean anon denied control
-    // (no sentinel) — the contract the `verify_chain` recovery hint teaches.
     (!requireSameActor || validPersona(ex.personaId) === termPersona || (isAnonHandle(ex.personaId) && !carriesAnonSyntheticSentinel(ex.headers, ex.personaId))) &&
     (!sentinelTerminal || (isAnonReplayPersona(ex.personaId) && !carriesAnonSyntheticSentinel(ex.headers, ex.personaId))))
   candidates.sort((a, b) => Number(validPersona(b.personaId) === preferredPersona) - Number(validPersona(a.personaId) === preferredPersona) || compareStr(chronologicalKey(a), chronologicalKey(b)))
   const observed = candidates[0]
   const observedRequest = (ex: BrokerExchangeRecord): ReplayRequestDescriptor => ({ origin: ex.origin, method: ex.method, path: ex.path, query: ex.query ? { ...ex.query } : undefined, headers: cleanRequestHeaders(run, ex.exchangeId, ex.headers, false, ex.personaId), body: cloneJson(ex.body), personaId: validPersona(ex.personaId) })
   if (observed !== undefined) {
-    const nextActionDenial = nextActionDenials.get(observed.exchangeId)
-    return { source: 'observed', exchangeId: observed.exchangeId, observedStatus: observed.status, request: observedRequest(observed), expectedStatus: nextActionDenial !== undefined ? [observed.status] : [401, 403, 404], ...(nextActionDenial !== undefined ? { nextActionDenial } : {}) }
+    const sem = semanticDenials.get(observed.exchangeId)
+    return { source: 'observed', exchangeId: observed.exchangeId, observedStatus: observed.status, request: observedRequest(observed), expectedStatus: sem !== undefined ? [observed.status] : [401, 403, 404], ...(sem?.nextActionDenial !== undefined ? { nextActionDenial: sem.nextActionDenial } : {}), ...(sem?.semanticDenialOutcome !== undefined ? { semanticDenialOutcome: sem.semanticDenialOutcome } : {}) }
   }
   let body = cloneJson(terminal.body)
   for (const entry of run.consumed.get(terminal.exchangeId) ?? []) {
@@ -490,8 +505,7 @@ function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds
 function attachReadbacks(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds: Set<string>, control: ControlDescriptor): { preMutation?: ReadbackDescriptor; postMutation?: ReadbackDescriptor } {
   const family = resourceFamilyOf(terminal.path)
   const match = (before: boolean): BrokerExchangeRecord | undefined => run.exchanges
-    .filter(ex => is2xx(ex.status) && READ_METHODS.has(ex.method) && ex.origin === terminal.origin && resourceFamilyOf(ex.path) === family &&
-      !keptIds.has(ex.exchangeId) && ex.exchangeId !== control.exchangeId && ex.exchangeId !== terminal.exchangeId && (before ? ex.seq < terminal.seq : ex.seq > terminal.seq))
+    .filter(ex => { const exReq = decodeBrokerReq(ex); return isBrokerSuccess(ex, exReq) && isProtocolReadOperation(exReq) && ex.origin === terminal.origin && resourceFamilyOf(ex.path) === family && !keptIds.has(ex.exchangeId) && ex.exchangeId !== control.exchangeId && ex.exchangeId !== terminal.exchangeId && (before ? ex.seq < terminal.seq : ex.seq > terminal.seq) })
     .sort((a, b) => (before ? compareStr(chronologicalKey(b), chronologicalKey(a)) : compareStr(chronologicalKey(a), chronologicalKey(b))))[0]
   const observedDescriptor = (ex: BrokerExchangeRecord): ReadbackDescriptor => ({
     source: 'observed', exchangeId: ex.exchangeId, expectedStatus: [200],
@@ -544,14 +558,14 @@ function assignExtracts(run: NormalizedRun, hops: readonly HopModel[], authBound
 }
 
 function findPrecedingRaceBurst(run: NormalizedRun, readEx: BrokerExchangeRecord): { raceEx: BrokerExchangeRecord; concurrency: number } | null {
-  if (!READ_METHODS.has(readEx.method) || !is2xx(readEx.status)) return null
+  if (!isProtocolReadOperation(decodeBrokerReq(readEx)) || !isBrokerSuccess(readEx)) return null
   const idx = run.exchanges.findIndex(e => e.exchangeId === readEx.exchangeId)
   if (idx <= 0) return null
   let lastMut: BrokerExchangeRecord | undefined
   for (let i = idx - 1; i >= 0; i -= 1) {
-    const cand = run.exchanges[i]!
-    if (READ_METHODS.has(cand.method)) continue
-    if (MUTATING_METHODS.has(cand.method) && is2xx(cand.status)) lastMut = cand
+    const cand = run.exchanges[i]!, candReq = decodeBrokerReq(cand)
+    if (isProtocolReadOperation(candReq)) continue
+    if (MUTATING_METHODS.has(cand.method) && isBrokerSuccess(cand, candReq)) lastMut = cand
     break
   }
   if (!lastMut) return null
@@ -609,7 +623,7 @@ function appendExplicitStateTransitionEdges(hops: readonly HopModel[], causalEdg
   let reach = reachesTerm()
   for (let i = hops.length - 2; i >= 0; i -= 1) {
     const fromHop = hops[i]!
-    if (reach.has(fromHop.hopId) || !MUTATING_METHODS.has(fromHop.exchange.method) || !is2xx(fromHop.exchange.status)) continue
+    if (reach.has(fromHop.hopId) || isProtocolReadOperation(decodeBrokerReq(fromHop.exchange)) || !MUTATING_METHODS.has(fromHop.exchange.method) || !isBrokerSuccess(fromHop.exchange)) continue
     const fromEnt = extractLiteralEntityId(fromHop.exchange)
     const fromPersona = validPersona(fromHop.exchange.personaId)
     for (let j = i + 1; j < hops.length; j += 1) {
@@ -705,8 +719,7 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
   let elevatedFromReadExchangeId: string | undefined
   if (mutating) {
     elevatedFromReadExchangeId = run.exchanges
-      .filter(ex => is2xx(ex.status) && READ_METHODS.has(ex.method) && ex.exchangeId !== terminalEx.exchangeId && !walk.keptIds.has(ex.exchangeId) &&
-        ex.exchangeId !== control.exchangeId && (run.consumed.get(ex.exchangeId) ?? []).some(entry => chainCaps.has(entry.cap.handle)))
+      .filter(ex => { const exReq = decodeBrokerReq(ex); return isBrokerSuccess(ex, exReq) && isProtocolReadOperation(exReq) && ex.exchangeId !== terminalEx.exchangeId && !walk.keptIds.has(ex.exchangeId) && ex.exchangeId !== control.exchangeId && (run.consumed.get(ex.exchangeId) ?? []).some(entry => chainCaps.has(entry.cap.handle)) })
       .sort((a, b) => compareStr(chronologicalKey(a), chronologicalKey(b)))[0]?.exchangeId
   }
   const hopByExchangeId = new Map(hops.map(h => [h.exchange.exchangeId, h]))

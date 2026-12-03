@@ -41,7 +41,6 @@ import { Store } from '../src/server/store.ts'
 import {
   disposeRunTokenTelemetry,
   recordProviderUsageTelemetry,
-  recordToolResultSizeTelemetry,
 } from '../src/server/runtime/llm/token-telemetry.ts'
 
 function makeCell(overrides: Partial<MultihopCellMeta> = {}): MultihopCellMeta {
@@ -486,12 +485,6 @@ describe('Track E3: Benchmark cost, cache & per-provider telemetry export', () =
         stalled: true,
         retried: true,
       })
-      recordToolResultSizeTelemetry({
-        runId,
-        toolName: 'request_http',
-        bytes: 18_000,
-        spilled: true,
-      })
 
       const beforeDispose = engine.getRunTokenTelemetry(runId)
       assert.ok(beforeDispose, 'telemetry must be readable before teardown/disposal')
@@ -508,9 +501,6 @@ describe('Track E3: Benchmark cost, cache & per-provider telemetry export', () =
       assert.equal(compact.totalCostUsd, 0.3)
       assert.equal(compact.retryStallWasteUsd, 0.05)
       assert.ok(Math.abs(compact.cacheHitRate - 3_500 / 6_000) < 1e-9)
-      assert.deepEqual(compact.topToolResultDrivers, [
-        { toolName: 'request_http', calls: 1, bytes: 18_000, spilledCount: 1 },
-      ])
 
       // Simulates teardownCell() disposing run-scoped telemetry
       disposeRunTokenTelemetry(runId)

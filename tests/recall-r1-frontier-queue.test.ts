@@ -9,9 +9,7 @@
  *  (c) `highPriorityQueueEmpty` stays false while open chain hypotheses or deferred suspects remain
  *      with budget / wall clock, and turns true once they resolve or the bounds are exhausted;
  *  (d) the World Graph renders a bounded `openChains[]` section, keeps multi-hop audit summaries,
- *      and carries endpoints on capability-ledger edges;
- *  (e) the planner prompt allows source-predicted next hops and open-chain continuation, and the
- *      Phase-0 code-audit ceiling scales modestly with `maxDurationMs` while staying bounded.
+ *      and carries endpoints on capability-ledger edges.
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -22,7 +20,6 @@ import {
   type VerifiedHopReceiptEvent,
   type WaveProgressInput,
 } from '../src/server/frontier-scheduler.ts'
-import { buildDeterministicFallbackPlan, plannerMessages } from '../src/server/llm-planner.ts'
 import {
   buildWorldGraphSnapshot,
   deriveOpenChainHypotheses,
@@ -165,25 +162,3 @@ test('(d) World Graph renders bounded openChains with stalled endpoints, multi-h
   const closed = deriveOpenChainHypotheses({ suspects: [chainFact(0, 2)], verifiedEndpoints: ['/api/v1/alpha', '/api/v1/beta'] })
   assert.deepEqual(closed, [], 'fully verified chains are not open')
 })
-
-// ---------------------------------------------------------------------------
-// (e) Planner source-predicted hops + scaled code-audit ceiling
-// ---------------------------------------------------------------------------
-
-test('(e) planner prompt allows source-predicted next hops and keeps open chains out of done', () => {
-  const snapshot = buildWorldGraphSnapshot({
-    runId: 'run-r1-plan', endpoints: [], exchanges: [], facts: [chainFact(0)], approvedOrigins: [ORIGIN],
-    ledgerEdges: [{ edgeId: 'edge-1', fromOrigin: ORIGIN, from: 'member value_binding', toOrigin: ORIGIN, to: 'identity_session http', endpoint: '/api/v1/alpha' }],
-  })
-  const messages = plannerMessages({ runId: 'run-r1-plan', goal: 'Verify chained authorization boundaries', roundNo: 2, snapshot, approvedOrigins: [ORIGIN], profiles: [], remainingStepCap: 4 }, serializeWorldGraph(snapshot), 4)
-  const request = JSON.stringify(messages)
-  assert.ok(request.includes('source-predicted'), 'planner may propose source-predicted / code-audit next hops')
-  assert.ok(request.includes('openChains is empty'), 'done requires no open chain hypothesis')
-  assert.ok(request.includes('stalledEndpoint') && request.includes('POST /api/v1/beta'), 'snapshot carries the stalled hop')
-
-  // `$0` floor continues open chains first, citing the chain fact id.
-  const floor = buildDeterministicFallbackPlan({ snapshot, approvedOrigins: [ORIGIN], remainingStepCap: 3 })
-  assert.equal(floor[0]!.dependsOnFactIds[0], 'fact-chain-a')
-  assert.ok(floor[0]!.title.includes('Hop 2/4') && floor[0]!.title.includes('POST /api/v1/beta'))
-})
-

@@ -11,7 +11,7 @@
  *       and host custody enums.
  *   A.3 Compile-check (both `ts.transpileModule` syntax check and `ts.createProgram` semantic check
  *       against real `worker/kovo_verify/kovo_verify.ts`) of every TypeScript code fence in
- *       `src/skills/multihop-chains.md` and `src/server/agent-prompts.ts`, plus negative mutation
+ *       `src/skills/multihop-chains.md`, plus negative mutation
  *       guards proving broken syntax, invalid `ctx.*` calls, and invalid `kind` values fail immediately.
  *
  * Part B — SQLite WAL Store Concurrency Chaos:
@@ -33,11 +33,6 @@ import ts from 'typescript'
 
 import type { Finding, InlineVerifyFeedback } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import {
-  KOVO_VERIFY_HELPERS,
-  KOVO_VERIFY_MULTIHOP_HELPERS,
-  KOVO_VERIFY_TOOL_DESCRIPTION,
-} from '../src/server/runtime/agent/agent-prompts.ts'
 import { formatDerivedCapabilityHandle } from '../src/server/capability-ledger.ts'
 import { computeFindingFingerprint } from '../src/server/core/dedup/finding-fingerprint.ts'
 import { events, findings } from '../src/server/storage/schema.ts'
@@ -277,16 +272,12 @@ test('Part A.2: Every documented ctx.* method and sealCapability kind in multiho
   const multihopCtxRefs = extractCtxReferences(multihopText)
   const promptsCtxRefs = extractCtxReferences(promptsText)
   assert.ok(multihopCtxRefs.length >= 6, `Expected >= 6 ctx.* refs in multihop-chains.md, got ${multihopCtxRefs.length}`)
-  assert.ok(promptsCtxRefs.length >= 10, `Expected >= 10 ctx.* refs in agent-prompts.ts, got ${promptsCtxRefs.length}`)
 
   for (const member of multihopCtxRefs) {
     assert.ok(verifyContextMembers.has(member), `multihop-chains.md references ctx.${member} which is missing on VerifyContext`)
   }
   for (const member of promptsCtxRefs) {
     assert.ok(verifyContextMembers.has(member), `agent-prompts.ts references ctx.${member} which is missing on VerifyContext`)
-  }
-  for (const helper of [...KOVO_VERIFY_HELPERS, ...KOVO_VERIFY_MULTIHOP_HELPERS]) {
-    assert.ok(verifyContextMembers.has(helper.name), `Exported prompt helper "${helper.name}" is missing on VerifyContext`)
   }
 
   const documentedKinds = new Set([
@@ -299,13 +290,11 @@ test('Part A.2: Every documented ctx.* method and sealCapability kind in multiho
   }
 })
 
-test('Part A.3: Every TS code fence in multihop-chains.md and agent-prompts.ts compiles cleanly against kovo_verify.ts (with negative mutation guards)', () => {
+test('Part A.3: Every TS code fence in multihop-chains.md compiles cleanly against kovo_verify.ts (with negative mutation guards)', () => {
   const multihopFences = extractMarkdownTsFences(readFileSync(MULTIHOP_SKILL_PATH, 'utf8'), 'multihop-chains.md')
-  const promptFences = extractMarkdownTsFences(KOVO_VERIFY_TOOL_DESCRIPTION, 'agent-prompts.ts')
   assert.ok(multihopFences.length >= 1, `Expected >= 1 TS code fence in multihop-chains.md, got ${multihopFences.length}`)
-  assert.ok(promptFences.length >= 1, `Expected >= 1 TS code fence in KOVO_VERIFY_TOOL_DESCRIPTION, got ${promptFences.length}`)
 
-  const docSnippets = [...multihopFences, ...promptFences]
+  const docSnippets = [...multihopFences]
   for (const snippet of docSnippets) {
     const wrapped = prepareVerifyScript(snippet.code, 'ts', snippet.id)
     const transpiled = ts.transpileModule(wrapped, {

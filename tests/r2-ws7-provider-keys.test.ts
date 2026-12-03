@@ -2,13 +2,12 @@
  * Regression suite for CLAUDE_AUDIT_R2 WS-7:
  *  - R2-H-2: Provider pool per-candidate API key isolation across round-robin, failover,
  *            mixed protocols (responses <-> messages <-> openrouter), and poisoned caller opts.
- *  - H-25:   Exact-only scrubbing on executable tool arguments (`run_offline_script.code`,
- *            `derive_evidence.command`, `kovo_verify.script`), separate `scrubForDisplay` vs
- *            `scrubExact`, `headers.Cookie` preservation in `llm_tool_args`, and exact-only
- *            Anthropic `signature` streaming channel.
- *  - H-8:    Live model-boundary secret scrubbing (dynamic getter AND mutated array) so secrets
- *            rotated/minted mid-run are immediately scrubbed from tool outputs, injected turn
- *            messages, outbound provider requests, and inbound provider streams.
+ *  - H-25:   Exact-only scrubbing on executable tool arguments (`derive_evidence.command`),
+ *            `headers.Cookie` preservation in `llm_tool_args`, and exact-only Anthropic
+ *            `signature` streaming channel.
+ *  - H-8:    Live model-boundary secret scrubbing (dynamic getter) so secrets rotated/minted
+ *            mid-run are immediately scrubbed from tool outputs, outbound provider requests,
+ *            and inbound provider streams.
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -18,11 +17,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
-import {
-  buildWorkerTools,
-  createSessionScrubbers,
-  runAgentSession,
-} from '../src/server/runtime/agent/agent-session.ts'
+import { agentTurn } from '../src/server/runtime/agent/agent-session.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { provider, providerPool } from '../src/server/runtime/llm/provider.ts'
 import { sanitizeProviderStream, sanitizeProviderValue } from '../src/server/runtime/llm/provider-stream.ts'
@@ -391,104 +386,6 @@ describe('R2-H-2: Provider pool per-candidate API key isolation', () => {
 // ============================================================================
 
 describe('H-25: Non-destructive executable tool arguments and llm_tool_args Cookie handling', () => {
-  test('run_offline_script, derive_evidence, and kovo_verify keep code/command byte-identical except exact secrets', async () => {
-    const vaultSecret = 'vault-exec-secret-token-774411'
-    const providerKey = 'sk-provider-exec-key-998877'
-    const scrubbers = createSessionScrubbers(
-      [{ value: vaultSecret, placeholder: '[persona:tenant_a:secret]' }],
-      [{ value: providerKey, placeholder: '[redacted]' }],
-    )
-
-    let receivedCode = ''
-    let receivedCommand = ''
-    let receivedVerifyScript = ''
-
-    const tools = buildWorkerTools(
-      {
-        run_offline_script: async args => {
-          receivedCode = args.code
-          return { stdout: `output password=display-only-pw secret=${vaultSecret}` }
-        },
-        derive_evidence: async args => {
-          receivedCommand = args.command
-          return { stdout: `found Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0. ${vaultSecret}` }
-        },
-        kovo_verify: async args => {
-          receivedVerifyScript = args.script ?? ''
-          return { verdict: 'inconclusive', transcriptSummary: [] }
-        },
-      },
-      scrubbers,
-      AbortSignal.timeout(5_000),
-      64 * 1024,
-      () => undefined,
-    )
-
-    const byName = (name: string) => {
-      const tool = tools.find(t => t.name === name)
-      assert.ok(tool, `expected tool ${name}`)
-      return tool
-    }
-
-    const sampleJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.sig_part_1234'
-    const offlineCode = [
-      "import jwt",
-      `token = "${sampleJwt}"`,
-      "password = 'probe-password-123'",
-      "secret_key = 'probe-signing-key'",
-      "headers = {'Authorization': 'Bearer probe-bearer-token-999', 'Cookie': 'role=probe'}",
-      `leaked = "${vaultSecret}"`,
-    ].join('\n')
-
-    const offlineOut = await byName('run_offline_script').execute(
-      { runtime: 'python', code: offlineCode } as never,
-      {} as never,
-      { abortSignal: AbortSignal.timeout(5_000) } as never,
-    )
-    assert.equal(receivedCode, offlineCode.replace(vaultSecret, '[persona:tenant_a:secret]'))
-    assert.ok(receivedCode.includes(sampleJwt), 'JWT literal in Python code must not be heuristically redacted')
-    assert.ok(receivedCode.includes("password = 'probe-password-123'"))
-    assert.ok(receivedCode.includes("secret_key = 'probe-signing-key'"))
-    assert.ok(receivedCode.includes("'Cookie': 'role=probe'"))
-    assert.ok(!receivedCode.includes(vaultSecret))
-
-    // Display output of the tool MUST still apply heuristic + exact scrubbing via scrubForDisplay
-    const offlineText = (offlineOut.output ?? []).map(o => ('text' in o ? o.text : '')).join('')
-    assert.ok(!offlineText.includes('display-only-pw'), 'scrubForDisplay must still scrub heuristic password in tool output')
-    assert.ok(!offlineText.includes(vaultSecret), 'scrubForDisplay must scrub exact secret in tool output')
-
-    const deriveCmd = `rg -n "password=|secret_key=|token=|Cookie:" /repos/app && echo "${sampleJwt}" # ${vaultSecret}`
-    const deriveOut = await byName('derive_evidence').execute(
-      { command: deriveCmd } as never,
-      {} as never,
-      { abortSignal: AbortSignal.timeout(5_000) } as never,
-    )
-    assert.equal(receivedCommand, deriveCmd.replace(vaultSecret, '[persona:tenant_a:secret]'))
-    assert.ok(receivedCommand.includes('password=|secret_key=|token=|Cookie:'))
-    assert.ok(receivedCommand.includes(sampleJwt))
-    assert.ok(!receivedCommand.includes(vaultSecret))
-
-    const deriveText = (deriveOut.output ?? []).map(o => ('text' in o ? o.text : '')).join('')
-    assert.ok(!deriveText.includes(vaultSecret))
-    assert.ok(!deriveText.includes('eyJhbGciOiJub25lIn0'), 'scrubForDisplay must scrub heuristic JWT in tool output')
-
-    const verifyCode = [
-      "const res = await ctx.http({ method: 'GET', path: '/api/me', headers: { Cookie: 'role=probe', Authorization: 'Bearer probe-tok-123456' } })",
-      `const expected = "${sampleJwt}"`,
-      `const bad = "${vaultSecret}"`,
-      "return ctx.result({ title: 'check' })",
-    ].join('\n')
-    await byName('kovo_verify').execute(
-      { script: verifyCode, runtime: 'ts' } as never,
-      {} as never,
-      { abortSignal: AbortSignal.timeout(5_000) } as never,
-    )
-    assert.equal(receivedVerifyScript, verifyCode.replace(vaultSecret, '[persona:tenant_a:secret]'))
-    assert.ok(receivedVerifyScript.includes("Cookie: 'role=probe'"))
-    assert.ok(receivedVerifyScript.includes(sampleJwt))
-    assert.ok(!receivedVerifyScript.includes(vaultSecret))
-  })
-
   test('provider-stream preserves headers.Cookie in llm_tool_args and exact-only thinking signatures', async () => {
     const providerKey = 'sk-stream-h25-key-445566'
     const vaultSecret = 'vault-cookie-secret-889900'
@@ -590,32 +487,7 @@ describe('H-25: Non-destructive executable tool arguments and llm_tool_args Cook
 // ============================================================================
 
 describe('H-8: Live model-boundary secret scrubbing picks up secrets rotated mid-run', () => {
-  test('createSessionScrubbers reads live getter and mutated array without startup snapshot', () => {
-    const initialSecret = 'initial-session-tok-11111'
-    const rotatedSecret = 'rotated-session-tok-99999'
-
-    // 1. Dynamic getter
-    const liveStore: NamedSecret[] = [{ value: initialSecret, placeholder: '[persona:p1:init]' }]
-    const getterScrub = createSessionScrubbers(() => liveStore)
-    assert.equal(getterScrub.scrubForDisplay(`tok=${initialSecret}`), 'tok=[persona:p1:init]')
-    assert.equal(getterScrub.scrubExact(`raw:${rotatedSecret}`), `raw:${rotatedSecret}`)
-
-    // Rotate mid-run
-    liveStore.push({ value: rotatedSecret, placeholder: '[persona:p1:rotated]' })
-    assert.equal(getterScrub.scrubForDisplay(`val=${rotatedSecret}`), 'val=[persona:p1:rotated]')
-    assert.equal(getterScrub.scrubExact(`code="${rotatedSecret}"`), 'code="[persona:p1:rotated]"')
-    const b64Rotated = Buffer.from(rotatedSecret).toString('base64')
-    assert.equal(getterScrub.scrubExact(`b64=${b64Rotated}`), 'b64=[persona:p1:rotated]')
-
-    // 2. Mutable array passed directly (not copied at startup)
-    const mutableArr: NamedSecret[] = [{ value: initialSecret, placeholder: '[persona:p2:init]' }]
-    const arrayScrub = createSessionScrubbers(mutableArr)
-    mutableArr.push({ value: rotatedSecret, placeholder: '[persona:p2:rotated]' })
-    assert.equal(arrayScrub.scrubForDisplay(`leaked ${rotatedSecret}`), 'leaked [persona:p2:rotated]')
-    assert.equal(arrayScrub.scrubExact(`leaked ${rotatedSecret}`), 'leaked [persona:p2:rotated]')
-  })
-
-  test('runAgentSession scrubs secrets rotated mid-run across tool outputs, turn injections, outbound requests, and inbound streams', async t => {
+  test('agentTurn scrubs secrets rotated mid-run across tool outputs, outbound requests, and inbound streams', async t => {
     const env = withEnv({ KOVO_ALLOW_LOCAL_MODEL: '1' })
     t.after(() => env[Symbol.dispose]())
 
@@ -657,7 +529,7 @@ describe('H-8: Live model-boundary secret scrubbing picks up secrets rotated mid
     const port = (server.address() as AddressInfo).port
 
     let observedCmd = ''
-    const result = await runAgentSession({
+    const answer = await agentTurn({
       directory: dir,
       sessionId: 'ws7-live-scrub-session',
       requestId: 'ws7-live-scrub-req',
@@ -671,27 +543,16 @@ describe('H-8: Live model-boundary secret scrubbing picks up secrets rotated mid
       prompt: `Investigate target using ${initialSecret}.`,
       signal: AbortSignal.timeout(10_000),
       maxTurns: 4,
-      compaction: false,
-      enableSettlement: false,
-      requireCompleteIntent: false,
       secrets: () => liveSecrets,
-      handlers: {
-        derive_evidence: async ({ command }) => {
-          observedCmd = command
-          // Simulate mid-run session rotation minting a brand new secret!
-          liveSecrets.push({ value: rotatedSecret, placeholder: '[persona:actor:rotated]' })
-          return { stdout: `rotated=${rotatedSecret} b64=${rotatedB64}` }
-        },
-      },
-      onTurnStart: turn => {
-        if (turn === 2) {
-          return { messages: [`<board_delta>peer saw ${rotatedSecret}</board_delta>`] }
-        }
-        return undefined
+      derive: async command => {
+        observedCmd = command
+        // Simulate mid-run session rotation minting a brand new secret!
+        liveSecrets.push({ value: rotatedSecret, placeholder: '[persona:actor:rotated]' })
+        return `rotated=${rotatedSecret} b64=${rotatedB64}`
       },
     })
 
-    // H-25 check inside live runAgentSession: derive_evidence command was NOT heuristically mangled
+    // H-25 check inside live agentTurn: derive_evidence command was NOT heuristically mangled
     assert.equal(observedCmd, 'rg -n "token=" /evidence/sample.txt')
 
     // H-8 checks:
@@ -700,15 +561,15 @@ describe('H-8: Live model-boundary secret scrubbing picks up secrets rotated mid
     assert.ok(!receivedRequestBodies[0]!.includes(initialSecret), 'Turn 1 request must not leak initial secret')
     assert.ok(receivedRequestBodies[0]!.includes('[persona:actor:init]'))
 
-    // Turn 2 request scrubbed rotatedSecret from BOTH tool output AND onTurnStart board_delta!
+    // Turn 2 request scrubbed rotatedSecret from the tool output!
     assert.ok(!receivedRequestBodies[1]!.includes(rotatedSecret), 'Turn 2 outbound request must NOT contain mid-run rotated secret')
     assert.ok(!receivedRequestBodies[1]!.includes(rotatedB64), 'Turn 2 outbound request must NOT contain base64 of mid-run rotated secret')
     assert.ok(receivedRequestBodies[1]!.includes('[persona:actor:rotated]'))
 
-    // Inbound response stream scrubbed rotatedSecret live before returning session.answer!
-    assert.ok(!result.answer.includes(rotatedSecret), 'session.answer must NOT contain mid-run rotated secret')
-    assert.ok(!result.answer.includes(rotatedB64), 'session.answer must NOT contain base64 of mid-run rotated secret')
-    assert.ok(result.answer.includes('[persona:actor:rotated]'))
+    // Inbound response stream scrubbed rotatedSecret live before returning the answer!
+    assert.ok(!answer.includes(rotatedSecret), 'answer must NOT contain mid-run rotated secret')
+    assert.ok(!answer.includes(rotatedB64), 'answer must NOT contain base64 of mid-run rotated secret')
+    assert.ok(answer.includes('[persona:actor:rotated]'))
   })
 
   test('provider() live secrets getter scrubs late secrets in outbound request body and inbound SSE stream', async () => {

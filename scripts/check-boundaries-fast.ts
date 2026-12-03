@@ -106,7 +106,6 @@ export const EGRESS_CALL_ALLOWLIST: Readonly<Record<string, number>> = Object.fr
   'src/server/broker.ts': Number.POSITIVE_INFINITY,
   'src/server/runtime/llm/provider.ts': Number.POSITIVE_INFINITY,
   'src/server/persona-auth.ts': Number.POSITIVE_INFINITY,
-  'src/server/web-search-tool.ts': 1,
   'src/server/verify-rpc.ts': 0,
 })
 
@@ -351,7 +350,7 @@ function usage(): string {
   return 'Usage: node scripts/check-boundaries-fast.ts [--root <dir>] [--json] [-h|--help]'
 }
 
-function main(argv: readonly string[]): number {
+export function main(argv: readonly string[]): number {
   let root: string | undefined
   let json = false
   for (let i = 0; i < argv.length; i += 1) {

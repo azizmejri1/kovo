@@ -19,10 +19,10 @@
  *        cells, asserting real `0700` dirs (never symlinks), zero copied keys, and strict M-15
  *        symlink refusal.
  *   4. "Messy LLM Script" Corpus Check:
- *      - Verifies `kovo_verify` tool-schema validation rejects `{ runtime, timeoutMs, title }`
- *        without `script` with an actionable error and accepts valid `script`, while
- *        `capability.seal` rejects `{ regex }` with `SEAL_REGEX_RETIRED_ERROR` without burning
- *        budget and accepts `$.access_token`, `access_token`, `setCookie`, and `locationQuery`.
+ *      - Verifies `capability.seal` rejects `{ regex }` with `SEAL_REGEX_RETIRED_ERROR` without
+ *        burning budget and accepts `$.access_token`, `access_token`, `setCookie`, and
+ *        `locationQuery`. (The host `kovo_verify` worker-tool schema checks were retired with the
+ *        v5–v8 worker loop in KILL-DEAD-ENGINE Tier A.)
  */
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
@@ -50,27 +50,16 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
-import {
-  KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
-  KOVO_VERIFY_TOOL_DESCRIPTION,
-  KOVO_VERIFY_TS_ONLY_ERROR,
-  kovoVerifyHelperGuidance,
-  workerSessionInstructions,
-  type KovoVerifyArgs,
-} from '../src/server/runtime/agent/agent-prompts.ts'
-import { buildWorkerTools } from '../src/server/runtime/agent/agent-session.ts'
+import { workerSessionInstructions } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   RECORD_COVERAGE_BRIEF_GUIDANCE,
   buildAssignmentBrief,
-  renderSettlementSpecDirective,
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
-  RECORD_COVERAGE_BASE_FIELDS,
   RECORD_COVERAGE_CONTRACT,
   buildRecordCoverageBriefGuidance,
   coverageStatusRank,
-  type RecordCoverageFieldName,
 } from '../src/server/coverage-category.ts'
 import { coverageClosureStatuses } from '../src/domain.ts'
 import {
@@ -212,11 +201,8 @@ test('Check 1: Prompt & skill fenced snippets obey SDK contract, strict TS types
   }
 
   const promptSurfaces: Array<{ source: string; text: string }> = [
-    { source: 'src/server/agent-prompts.ts#KOVO_VERIFY_TOOL_DESCRIPTION', text: KOVO_VERIFY_TOOL_DESCRIPTION },
-    { source: 'src/server/agent-prompts.ts#KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN', text: KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN },
-    { source: 'src/server/agent-prompts.ts#kovoVerifyHelperGuidance', text: kovoVerifyHelperGuidance() },
-    { source: 'src/server/agent-prompts.ts#workerSessionInstructions(investigation)', text: workerSessionInstructions('worker-investigation', { hasKovoVerify: true }) },
-    { source: 'src/server/agent-prompts.ts#workerSessionInstructions(code-auditor)', text: workerSessionInstructions('code-auditor', { hasKovoVerify: true }) },
+    { source: 'src/server/agent-prompts.ts#workerSessionInstructions(investigation)', text: workerSessionInstructions('worker-investigation') },
+    { source: 'src/server/agent-prompts.ts#workerSessionInstructions(code-auditor)', text: workerSessionInstructions('code-auditor') },
   ]
 
   const skillsDir = join(REPO_ROOT, 'src/skills')
@@ -671,78 +657,8 @@ test('Check 3: Isolated multi-cell credentials create real 0700 dirs, copy zero 
 // ---------------------------------------------------------------------------
 // Check 4 — "Messy LLM Script" Corpus Check
 // ---------------------------------------------------------------------------
-test('Check 4: Messy LLM corpus — kovo_verify rejects metadata-only calls & capability.seal rejects retired regex without burning budget', async t => {
-  // 4a) Tool-schema / execute validation on `kovo_verify`.
-  const receivedArgs: KovoVerifyArgs[] = []
-  const controller = new AbortController()
-  const tools = buildWorkerTools(
-    {
-      kovo_verify: async (args: KovoVerifyArgs) => {
-        receivedArgs.push(args)
-        return {
-          confirmed: true,
-          reason: 'ok',
-          detail: 'confirmed',
-          title: args.title ?? null,
-          transcriptDigest: 'digest-ok',
-          transcriptDigests: ['digest-ok'],
-          failures: [],
-          disagreements: [],
-          attempts: [],
-          rejectedBy: null,
-          missingEvidence: [],
-          transcriptSummary: [],
-        }
-      },
-    },
-    text => text,
-    controller.signal,
-    12 * 1024,
-    () => undefined,
-  )
-  const kovoVerifyTool = tools.find(tool => tool.name === 'kovo_verify')
-  assert.ok(kovoVerifyTool, 'kovo_verify tool must be registered')
-
-  const execTool = async (args: Record<string, unknown>) => {
-    const res = await kovoVerifyTool.execute(
-      args as never,
-      {} as never,
-      { abortSignal: controller.signal } as never,
-    )
-    const text = (res.output ?? []).map(o => ('text' in o ? o.text : '')).join('\n')
-    return { isError: Boolean(res.isError), text }
-  }
-
-  // Metadata-only calls without `script` must be rejected with actionable guidance and zero handler calls.
-  const messyMeta1 = await execTool({ runtime: 'ts', timeoutMs: 30_000, title: 'Proof attempt without code' })
-  assert.equal(messyMeta1.isError, true)
-  assert.match(messyMeta1.text, /`script` is REQUIRED/i)
-  assert.match(messyMeta1.text, /Example call:/i)
-
-  const messyMeta2 = await execTool({ runtime: 'ts', timeoutMs: 15_000, title: 'Whitespace script', script: '   \n\t  ' })
-  assert.equal(messyMeta2.isError, true)
-  assert.match(messyMeta2.text, /`script` is REQUIRED/i)
-
-  const messyMeta3 = await execTool({})
-  assert.equal(messyMeta3.isError, true)
-  assert.match(messyMeta3.text, /Repeated kovo_verify validation errors/i)
-
-  // Non-TS runtime is rejected with TS-only error.
-  const messyPy = await execTool({ runtime: 'py', script: 'print(1)' })
-  assert.equal(messyPy.isError, true)
-  assert.equal(messyPy.text, KOVO_VERIFY_TS_ONLY_ERROR)
-
-  assert.equal(receivedArgs.length, 0, 'Malformed kovo_verify calls must never reach the runner handler')
-
-  // Valid call with `script` succeeds cleanly.
-  const validScript = 'await ctx.prove_access_boundary({ controlPersona: "user_b", probePersona: "user_a", route: "/api/v1/items/1" }); return ctx.result({ title: "BOLA" })'
-  const validRes = await execTool({ script: validScript, runtime: 'ts', timeoutMs: 30_000, title: 'Valid proof' })
-  assert.equal(validRes.isError, false, `Valid kovo_verify call failed: ${validRes.text}`)
-  assert.equal(receivedArgs.length, 1)
-  assert.equal(receivedArgs[0]!.script, validScript)
-  assert.equal(receivedArgs[0]!.runtime, 'ts')
-
-  // 4b) `capability.seal`: reject `{ regex }` with SEAL_REGEX_RETIRED_ERROR & 0 budget burned;
+test('Check 4: Messy LLM corpus — capability.seal rejects retired regex without burning budget', async t => {
+  // 4) `capability.seal`: reject `{ regex }` with SEAL_REGEX_RETIRED_ERROR & 0 budget burned;
   //     accept `$.access_token`, `access_token`, `setCookie`, and `locationQuery`.
   const runId = `run-canary-corpus-${randomUUID().slice(0, 8)}`
   resetRunCustodyBudgets(runId)
@@ -1156,7 +1072,6 @@ test('Check 5: R4-H-3 / R3-08 — security primitives are never unwired and are 
     { file: 'src/server/causal-proof-compiler.ts', symbol: 'evaluateExchangeTenantPrivilege' },
     { file: 'src/server/causal-proof-compiler.ts', symbol: 'collectCitedReceiptExchanges' },
     { file: 'src/server/runtime/sandbox/untrusted-compute-pool.ts', symbol: 'synthesizeInvariantsInWorker' },
-    { file: 'src/server/runtime/sandbox/untrusted-compute-pool.ts', symbol: 'searchRepoInWorker' },
     { file: 'src/server/proof-receipt.ts', symbol: 'verifyHostExpressionProbe' },
     { file: 'src/server/kernel/support/structural-diff.ts', symbol: 'computeWorkerVisibleBodyDigest' },
     { file: 'src/server/kernel/support/signed-url-mint.ts', symbol: 'assessSignedUrlMintDifferential' },
@@ -1556,47 +1471,15 @@ test('Check 6: R4-C-1 & R4-C-2 — every host-minted oracle enforces per-exchang
 // ---------------------------------------------------------------------------
 // Check 7 — R3-15 Single Authoritative RecordCoverageContract Parity Lock-In
 // ---------------------------------------------------------------------------
-test('Check 7: R3-15 — record_coverage tool schema, store-findings validation, and worker brief share ONE RECORD_COVERAGE_CONTRACT across all 5 statuses', () => {
-  const tools = buildWorkerTools(
-    { record_coverage: async () => ({ ok: true }) },
-    v => v,
-    AbortSignal.timeout(5_000),
-    16_384,
-    () => {},
-  )
-  const recordCoverageTool = tools.find(t => t.name === 'record_coverage')
-  assert.ok(recordCoverageTool, 'record_coverage tool must be registered by buildWorkerTools')
-
-  // 7a) JSON schema base required fields and status enum match RECORD_COVERAGE_CONTRACT verbatim.
-  const schema = recordCoverageTool.parameters as {
-    required?: string[]
-    properties?: Record<string, { enum?: string[]; description?: string }>
-  }
-  assert.deepEqual(
-    [...(schema.required ?? [])].sort(),
-    [...RECORD_COVERAGE_BASE_FIELDS].sort(),
-    'record_coverage JSON schema required base fields must match RECORD_COVERAGE_BASE_FIELDS',
-  )
-  const schemaStatuses = [...(schema.properties?.status?.enum ?? [])].sort()
+test('Check 7: R3-15 — store-findings validation and worker brief share ONE RECORD_COVERAGE_CONTRACT across all 5 statuses', () => {
+  // 7a) Contract statuses cover every CoverageClosureStatus value.
   const contractStatuses = [...Object.keys(RECORD_COVERAGE_CONTRACT)].sort()
-  assert.deepEqual(schemaStatuses, [...coverageClosureStatuses].sort(), 'tool status enum must cover all CoverageClosureStatus values')
-  assert.deepEqual(schemaStatuses, contractStatuses, 'tool status enum must match RECORD_COVERAGE_CONTRACT keys')
+  assert.deepEqual(contractStatuses, [...coverageClosureStatuses].sort(), 'RECORD_COVERAGE_CONTRACT keys must cover all CoverageClosureStatus values')
 
-  // 7b) Tool description & parameter descriptions match RECORD_COVERAGE_CONTRACT for every status.
+  // 7b) Contract rules never accept unverified repo prose and list exchangeIds when a verified exchange is required.
   for (const status of coverageClosureStatuses) {
     const rule = RECORD_COVERAGE_CONTRACT[status]
-    assert.ok(
-      recordCoverageTool.description.includes(rule.ruleSummary),
-      `record_coverage tool description must embed RECORD_COVERAGE_CONTRACT.${status}.ruleSummary`,
-    )
     assert.equal(rule.acceptsUnverifiedRepoCitation, false, `RECORD_COVERAGE_CONTRACT.${status} must never accept unverified repo prose`)
-    for (const reqField of rule.requiredFields) {
-      const propDesc = schema.properties?.[reqField]?.description ?? ''
-      assert.ok(
-        propDesc.includes(`"${status}"`),
-        `record_coverage schema property "${reqField}" description must document requirement for status="${status}"`,
-      )
-    }
     if (rule.requiresVerifiedExchange) {
       assert.ok(
         rule.requiredFields.includes('exchangeIds'),
@@ -1605,25 +1488,8 @@ test('Check 7: R3-15 — record_coverage tool schema, store-findings validation,
     }
   }
 
-  // Ensure every conditional field listed in the schema only claims statuses that actually require it in RECORD_COVERAGE_CONTRACT.
-  for (const field of ['enforcingControl', 'proofGapReason', 'linkedFindingId', 'exchangeIds'] as const satisfies readonly RecordCoverageFieldName[]) {
-    const propDesc = schema.properties?.[field]?.description ?? ''
-    for (const status of coverageClosureStatuses) {
-      const required = RECORD_COVERAGE_CONTRACT[status].requiredFields.includes(field)
-      if (required) {
-        assert.ok(propDesc.includes(`"${status}"`), `schema field "${field}" must mention required status "${status}"`)
-      } else {
-        assert.ok(
-          !new RegExp(`REQUIRED when status=[^:]*?"${status}"`).test(propDesc),
-          `schema field "${field}" must NOT claim status="${status}" requires it`,
-        )
-      }
-    }
-  }
-
-  // 7c) Zero schema/store/brief drift: verify live wiring in store-findings.ts, agent-session.ts, and assignment-brief.ts.
+  // 7c) Zero store/brief drift: verify live wiring in store-findings.ts and assignment-brief.ts.
   const storeFindingsSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/store-findings.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
-  const agentSessionSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const briefSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/assignment-brief.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
 
   assert.match(storeFindingsSrc, /\bRECORD_COVERAGE_CONTRACT\b/, 'store-findings.ts must consume RECORD_COVERAGE_CONTRACT')
@@ -1635,10 +1501,6 @@ test('Check 7: R3-15 — record_coverage tool schema, store-findings validation,
     'store-findings.ts must derive exchange requirement from RECORD_COVERAGE_CONTRACT, not a hardcoded status check',
   )
 
-  assert.match(agentSessionSrc, /\bbuildRecordCoverageToolDescription\s*\(/, 'agent-session.ts must generate tool description from RECORD_COVERAGE_CONTRACT')
-  assert.match(agentSessionSrc, /\bbuildRecordCoverageFieldDescriptions\s*\(/, 'agent-session.ts must generate field descriptions from RECORD_COVERAGE_CONTRACT')
-  assert.match(agentSessionSrc, /\bvalidateRecordCoverageContractInput\s*\(/, 'agent-session.ts must validate via validateRecordCoverageContractInput')
-
   assert.match(briefSrc, /\bbuildRecordCoverageBriefGuidance\s*\(/, 'assignment-brief.ts must derive coverage guidance from RECORD_COVERAGE_CONTRACT')
   const expectedGuidance = buildRecordCoverageBriefGuidance()
   assert.equal(RECORD_COVERAGE_BRIEF_GUIDANCE, expectedGuidance)
@@ -1648,12 +1510,6 @@ test('Check 7: R3-15 — record_coverage tool schema, store-findings validation,
     routes: [{ method: 'GET', path: '/api/items' }],
   })
   assert.ok(briefJson.includes(expectedGuidance), 'rendered assignment brief must surface RECORD_COVERAGE_CONTRACT guidance')
-  const directive = renderSettlementSpecDirective(
-    { method: 'GET', path: '/api/items', origin: 'https://canary-coverage.example.invalid' },
-    'kovo_verify({ script })',
-    ['no_spec_shape'],
-  )
-  assert.ok(directive.includes(expectedGuidance), 'settlement directive must surface RECORD_COVERAGE_CONTRACT guidance')
 
   // 7d) Interim route-safe precedence invariant: reported > needs_follow_up > negative closures > unprobed.
   assert.ok(coverageStatusRank('reported') > coverageStatusRank('needs_follow_up'))

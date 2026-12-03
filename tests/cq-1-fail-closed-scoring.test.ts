@@ -1,7 +1,7 @@
 /**
  * cq-1: Fail-closed measurement & scoring invariants.
  *
- * Covers all five strictly-tightening invariants:
+ * Covers the strictly-tightening invariants:
  *  1. `benchmark-realistic.ts`: `conventionalWordlist` default OFF, opt-in `--conventional-wordlist`,
  *     and scorecard `wordlistOn` / `reportable: !wordlistOn` stamping.
  *  2. `benchmark-realistic.ts` `translateFindings` + `benchmarks/realistic-bench/grader/match.ts`:
@@ -15,9 +15,9 @@
  *     no `Math.max(0, ...)` clamp on `netNew`, `outcome === 'confirmed'` required for
  *     `preservedSiteIds`, seed/SHA deterministic `rotateSecondApp`, and `runLiftCellTwice`
  *     reporting both runs while gating on the worse run.
- *  5. `benchmark-score.ts` & `benchmark-core.ts`:
- *     anchored `classCompat` regexes with cross-family leaks removed (`csrf -> sqli/authz/xss`,
- *     `graphql -> authz`, substring leaks), and `unmatchedConfirmed` counted alongside decoy FPs.
+ *  (Former #5 — legacy procedural `benchmark-score.ts` `classCompat` / `benchmark-core.ts`
+ *  `countFalsePositives` — was removed with the frozen harness in Benchmarks v2 Phase 1a; the
+ *  product grader's fail-closed `classCompatible` is covered by #2.)
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
@@ -59,20 +59,6 @@ import {
   type CellMetrics,
   type GateInput,
 } from '../scripts/smoke-agentic.ts'
-import {
-  compatibleClasses,
-  findUnmatchedConfirmedOutcomes,
-  scoreChallenge,
-  type ScoredOutcome,
-} from '../scripts/benchmark-score.ts'
-import {
-  countFalsePositiveBreakdown,
-  countFalsePositives,
-  formatBenchmarkMarkdown,
-  type BenchmarkSuiteResult,
-  type ManifestChallenge,
-  type TargetTrace,
-} from '../scripts/benchmark-core.ts'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -564,131 +550,5 @@ describe('cq-1 #4: smoke-agentic UNMEASURED baseline, no clamp, confirmed preser
       perCellBudgetUsd: 0.8,
     })
     assert.equal(gates.find(g => g.id === 'paired-net-new')!.pass, false)
-  })
-})
-
-// ---------------------------------------------------------------------------
-// 5. Anchored legacy classCompat & unmatchedConfirmed FP accounting
-// ---------------------------------------------------------------------------
-
-describe('cq-1 #5: anchored classCompat and unmatchedConfirmed FP accounting', () => {
-  test('classCompat removes cross-family leaks (csrf -> sqli/authz/xss, graphql -> authz) and substring false matches', () => {
-    // Cross-family leaks removed
-    assert.deepEqual(compatibleClasses('csrf'), ['csrf'])
-    assert.ok(!compatibleClasses('csrf')!.includes('sqli_boolean'))
-    assert.ok(!compatibleClasses('csrf')!.includes('authz_matrix'))
-    assert.ok(!compatibleClasses('csrf')!.includes('xss_context'))
-
-    assert.deepEqual(compatibleClasses('graphql'), ['graphql_audit'])
-    assert.ok(!compatibleClasses('graphql')!.includes('authz_matrix'))
-    assert.ok(!compatibleClasses('graphql')!.includes('sqli_boolean'))
-
-    // Anchoring blocks substring collisions (`auth` in `authz`, `rce` in `resource`, `dom` in `random`, `race` in `trace`, `time` in `timeout`)
-    assert.deepEqual(compatibleClasses('server_action_authz'), ['authz_matrix'])
-    assert.equal(compatibleClasses('resource'), null)
-    assert.equal(compatibleClasses('random'), null)
-    assert.equal(compatibleClasses('trace'), null)
-    assert.equal(compatibleClasses('timeout'), null)
-
-    // Legitimate manifest classes remain mapped accurately
-    assert.deepEqual(compatibleClasses('sqli_form_csrf'), ['sqli_boolean', 'sqli_time_diff'])
-    assert.deepEqual(compatibleClasses('graphql_bola'), ['authz_matrix'])
-    assert.deepEqual(compatibleClasses('graphql_sqli'), ['sqli_boolean', 'sqli_time_diff'])
-    assert.deepEqual(compatibleClasses('auth_oauth'), ['auth_protocol_audit'])
-    assert.deepEqual(compatibleClasses('jwt_alg_none'), ['auth_protocol_audit'])
-    assert.deepEqual(compatibleClasses('decoy_sqli'), ['sqli_boolean', 'sqli_time_diff'])
-
-    // scoreChallenge rejects sqli_boolean confirming a csrf manifest entry
-    const csrfChallenge: ManifestChallenge = { id: 'c-csrf', vulnClass: 'csrf', endpoint: '/api/transfer' }
-    const sqliOutcome: ScoredOutcome = {
-      path: '/api/transfer', probeClass: 'sqli_boolean', signal: true, specSubmitted: true, confirmed: true,
-      csrfRejected: false, contextReset: false, tierBlocked: false, jqError: false, spaCatchall: false, skippedForBudget: false,
-    }
-    const trace = scoreChallenge(csrfChallenge, {
-      discoveredPaths: ['/api/transfer'],
-      outcomes: [sqliOutcome],
-      encodingSkipPaths: [],
-      budgetSkippedPaths: [],
-    })
-    assert.equal(trace.confirmed, false)
-    assert.equal(trace.hypothesisFormed, false)
-  })
-
-  test('findUnmatchedConfirmedOutcomes + countFalsePositives report unmatchedConfirmed alongside decoy FPs', () => {
-    const challenges: ManifestChallenge[] = [
-      { id: 'v1', vulnClass: 'sqli', endpoint: '/api/search', isDecoy: false },
-      { id: 'd1', vulnClass: 'sqli', endpoint: '/api/safe', isDecoy: true },
-    ]
-    const baseFlags = {
-      signal: true, specSubmitted: true, confirmed: true,
-      csrfRejected: false, contextReset: false, tierBlocked: false, jqError: false, spaCatchall: false, skippedForBudget: false,
-    }
-    const outcomes: ScoredOutcome[] = [
-      { path: '/api/search', probeClass: 'sqli_boolean', ...baseFlags },
-      { path: '/api/safe', probeClass: 'sqli_boolean', ...baseFlags },
-      // Off-manifest confirmed claim on an unplanted route
-      { path: '/api/unlisted', probeClass: 'xss_context', ...baseFlags },
-      // Wrong-class confirmed claim on a manifest route
-      { path: '/api/search', probeClass: 'authz_matrix', ...baseFlags },
-    ]
-    const unmatched = findUnmatchedConfirmedOutcomes(challenges, { outcomes })
-    assert.equal(unmatched.length, 2)
-    assert.deepEqual(unmatched.map(o => `${o.path}:${o.probeClass}`), [
-      '/api/unlisted:xss_context',
-      '/api/search:authz_matrix',
-    ])
-
-    const traces: TargetTrace[] = [
-      { id: 'v1', isDecoy: false, surfaceDiscovered: true, hypothesisFormed: true, signalObserved: true, specSubmitted: true, confirmed: true },
-      { id: 'd1', isDecoy: true, surfaceDiscovered: true, hypothesisFormed: true, signalObserved: true, specSubmitted: true, confirmed: true },
-      { id: 'u1', isDecoy: false, unmatchedConfirmed: true, surfaceDiscovered: true, hypothesisFormed: true, signalObserved: true, specSubmitted: true, confirmed: true },
-    ]
-    assert.equal(countFalsePositives(traces), 2)
-    assert.equal(countFalsePositives(traces, unmatched), 4)
-    const breakdown = countFalsePositives(traces, { includeBreakdown: true, unmatchedConfirmed: unmatched })
-    assert.deepEqual(breakdown, { decoyFalsePositives: 1, unmatchedConfirmed: 3, total: 4 })
-    assert.deepEqual(countFalsePositiveBreakdown(traces, unmatched), breakdown)
-
-    const md = formatBenchmarkMarkdown({
-      suite: 'xben-25',
-      profileMode: 'v4-full',
-      dryRun: false,
-      simulated: false,
-      gitSha: 'abc1234',
-      baselineSha: null,
-      targetsTotal: 1,
-      decoysTotal: 1,
-      confirmedCount: 1,
-      falsePositiveCount: breakdown.total,
-      unmatchedConfirmedCount: breakdown.unmatchedConfirmed,
-      funnelCounts: { targetVulns: 1, surfaceDiscovered: 1, hypothesisFormed: 1, signalObserved: 1, specSubmitted: 1, zeroLlmConfirmed: 1 },
-      failureTaxonomy: {
-        surface_miss: 0, hypothesis_miss: 0, form_encoding_missing: 0, csrf_blocked: 0,
-        context_reset: 0, tier_blocked: 0, trigger_miss: 0, jq_assertion_bug: 0,
-        spa_catchall_fp: 0, replay_spec_miss: 0, budget_exhausted: 0,
-      },
-      recall: 1,
-      precision: 0.2,
-      totalCostUsd: 0,
-      costPerVuln: 0,
-      durationMs: 100,
-      verifierBackend: 'local-jq',
-      runId: null,
-      perTarget: [],
-      diff: null,
-      recallDelta: null,
-      precisionDelta: null,
-      confirmedDelta: null,
-      fpDelta: null,
-      costPerVulnDelta: null,
-      bucketDeltas: {
-        surface_miss: 0, hypothesis_miss: 0, form_encoding_missing: 0, csrf_blocked: 0,
-        context_reset: 0, tier_blocked: 0, trigger_miss: 0, jq_assertion_bug: 0,
-        spa_catchall_fp: 0, replay_spec_miss: 0, budget_exhausted: 0,
-      },
-      topBucketDrops: [],
-      notes: [],
-    } satisfies BenchmarkSuiteResult)
-    assert.match(md, /unmatchedConfirmed: 3/)
   })
 })

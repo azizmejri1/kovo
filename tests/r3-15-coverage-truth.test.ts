@@ -11,18 +11,16 @@
  *   3. Schema-store-prompt contract parity across all 5 `CoverageClosureStatus` values:
  *      zero `COVERAGE_EVIDENCE_REQUIRED` rejections for compliant calls; consistent rejection
  *      for missing required fields (including unverified `/repos file:line` prose without an
- *      exchangeId) at BOTH tool and store boundaries.
+ *      exchangeId) at the store boundary.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 
-import { buildWorkerTools } from '../src/server/runtime/agent/agent-session.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   buildAssignmentBriefPacket,
-  renderSettlementSpecDirective,
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   RECORD_COVERAGE_CONTRACT,
@@ -145,18 +143,6 @@ function seedConfirmedFinding(
     { provenance: 'floor', verificationClass: 'runtime_confirmed' },
   )
   return saved.id
-}
-
-async function invokeTool(
-  tool: ReturnType<typeof buildWorkerTools>[number],
-  args: Record<string, unknown>,
-) {
-  const exec = tool.execute as unknown as (
-    params: Record<string, unknown>,
-    api: Record<string, unknown>,
-    ctx: { abortSignal: AbortSignal },
-  ) => Promise<{ isError?: boolean; output: Array<{ type: string; text?: string }> }>
-  return exec(args, {}, { abortSignal: AbortSignal.timeout(5_000) })
 }
 
 // ============================================================================
@@ -371,37 +357,16 @@ test('R3-15.3: schema-store-prompt contract parity — zero COVERAGE_EVIDENCE_RE
   })
 
   let coverageEvidenceRequiredRejections = 0
-  const tools = buildWorkerTools(
-    {
-      record_coverage: async args => {
-        try {
-          return storage.upsertCoverageEntry(run, worker.id, {
-            origin: args.origin,
-            category: args.category,
-            status: args.status,
-            summary: args.summary,
-            enforcingControl: args.enforcingControl,
-            proofGapReason: args.proofGapReason,
-            linkedFindingId: args.linkedFindingId,
-            route: args.route,
-            branchKey: args.branchKey,
-            exchangeIds: args.exchangeIds,
-          })
-        } catch (err) {
-          if (err instanceof Error && err.message.includes('COVERAGE_EVIDENCE_REQUIRED')) {
-            coverageEvidenceRequiredRejections += 1
-          }
-          throw err
-        }
-      },
-    },
-    v => v,
-    AbortSignal.timeout(5_000),
-    16_384,
-    () => {},
-  )
-  const recordCoverageTool = tools.find(tool => tool.name === 'record_coverage')!
-  assert.ok(recordCoverageTool)
+  const recordCoverage = (args: Parameters<typeof storage.upsertCoverageEntry>[2]) => {
+    try {
+      return storage.upsertCoverageEntry(run, worker.id, args)
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('COVERAGE_EVIDENCE_REQUIRED')) {
+        coverageEvidenceRequiredRejections += 1
+      }
+      throw err
+    }
+  }
 
   // Compliant payloads built strictly from RECORD_COVERAGE_CONTRACT for all 5 statuses.
   const compliantByStatus: Record<CoverageClosureStatus, Record<string, unknown>> = {
@@ -453,12 +418,14 @@ test('R3-15.3: schema-store-prompt contract parity — zero COVERAGE_EVIDENCE_RE
     for (const reqField of RECORD_COVERAGE_CONTRACT[status].requiredFields) {
       assert.ok(payload[reqField], `test payload for "${status}" must supply required field "${reqField}"`)
     }
-    const res = await invokeTool(recordCoverageTool, payload)
-    assert.notEqual(res.isError, true, `compliant record_coverage call for status="${status}" must succeed: ${res.output[0]?.text ?? ''}`)
+    assert.doesNotThrow(
+      () => recordCoverage(payload as Parameters<typeof storage.upsertCoverageEntry>[2]),
+      `compliant record_coverage call for status="${status}" must succeed`,
+    )
   }
   assert.equal(coverageEvidenceRequiredRejections, 0, 'zero COVERAGE_EVIDENCE_REQUIRED rejections for compliant calls across all 5 statuses')
 
-  // Non-compliant white-box prose-only ruled_out (file:line without exchangeId) must fail consistently at BOTH tool AND store!
+  // Non-compliant white-box prose-only ruled_out (file:line without exchangeId) must fail at the store boundary.
   const proseOnlyRuledOut = {
     origin: ORIGIN,
     category: 'crypto-tls-transport' as const,
@@ -466,30 +433,25 @@ test('R3-15.3: schema-store-prompt contract parity — zero COVERAGE_EVIDENCE_RE
     summary: 'Saw constant-time compare in source',
     enforcingControl: '/repos/app/src/crypto.ts:42',
   }
-  const toolReject = await invokeTool(recordCoverageTool, proseOnlyRuledOut)
-  assert.equal(toolReject.isError, true, 'tool boundary must fail fast on prose-only ruled_out missing exchangeIds')
-  assert.match(toolReject.output[0]?.text ?? '', /exchangeId/i)
   assert.throws(
     () => storage.upsertCoverageEntry(run, worker.id, proseOnlyRuledOut),
     /exchangeId/i,
     'store boundary must identically reject prose-only ruled_out missing exchangeIds',
   )
 
-  // Non-compliant no_issue_found missing exchangeIds must fail consistently at BOTH tool AND store!
+  // Non-compliant no_issue_found missing exchangeIds must fail at the store boundary.
   const noExNoIssue = {
     origin: ORIGIN,
     category: 'crypto-tls-transport' as const,
     status: 'no_issue_found' as const,
     summary: 'No TLS issues observed',
   }
-  const toolRejectNoIssue = await invokeTool(recordCoverageTool, noExNoIssue)
-  assert.equal(toolRejectNoIssue.isError, true, 'tool boundary must fail fast on no_issue_found missing exchangeIds')
   assert.throws(
     () => storage.upsertCoverageEntry(run, worker.id, noExNoIssue),
     /exchangeId/i,
   )
 
-  // Worker briefs & settlement directive stay inside strict byte caps while surfacing RECORD_COVERAGE_CONTRACT guidance.
+  // Worker briefs stay inside strict byte caps while surfacing RECORD_COVERAGE_CONTRACT guidance.
   const guidance = buildRecordCoverageBriefGuidance()
   const singlePacket = buildAssignmentBriefPacket({
     missionKind: 'class_scan',
@@ -505,10 +467,4 @@ test('R3-15.3: schema-store-prompt contract parity — zero COVERAGE_EVIDENCE_RE
     routes: [{ method: 'POST', path: '/api/transfer', riskScore: 95 }],
   })
   assert.ok(chainPacket.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE, `chain brief ${chainPacket.bytes} B > 4 KB`)
-  const directive = renderSettlementSpecDirective(
-    { method: 'GET', path: '/api/orders/:id', origin: ORIGIN },
-    'kovo_verify({ script })',
-    ['no_spec_shape'],
-  )
-  assert.ok(directive.includes(guidance))
 })

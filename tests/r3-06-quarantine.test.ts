@@ -455,6 +455,14 @@ test('R3-06: check-test-shape.ts flags readFileSync(src/**) + assert.match and e
   // Real repo scan passes against its checked-in baseline.
   const repoScan = scanTestShape({ rootDir: REPO_ROOT })
   assert.equal(repoScan.ok, true, `repo test-shape check failed: ${repoScan.regressions.map(r => r.detail).join('; ')}`)
-  assert.equal(repoScan.totalSourceRegexAsserts, BASELINE_TOTAL_SOURCE_TEXT_REGEX_ASSERTS)
-  assert.equal(repoScan.filesWithSourceRegexAsserts, BASELINE_FILES_WITH_SOURCE_TEXT_REGEX_ASSERTS)
+  // Downward ratchet: deleting/rewriting source-text tests may only shrink the live counts
+  // below the checked-in baseline (the baseline map is tightened separately).
+  assert.ok(
+    repoScan.totalSourceRegexAsserts <= BASELINE_TOTAL_SOURCE_TEXT_REGEX_ASSERTS,
+    `source-text regex asserts grew: ${repoScan.totalSourceRegexAsserts} > baseline ${BASELINE_TOTAL_SOURCE_TEXT_REGEX_ASSERTS}`,
+  )
+  assert.ok(
+    repoScan.filesWithSourceRegexAsserts <= BASELINE_FILES_WITH_SOURCE_TEXT_REGEX_ASSERTS,
+    `files with source-text regex asserts grew: ${repoScan.filesWithSourceRegexAsserts} > baseline ${BASELINE_FILES_WITH_SOURCE_TEXT_REGEX_ASSERTS}`,
+  )
 })

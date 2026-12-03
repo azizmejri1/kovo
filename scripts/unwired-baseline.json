@@ -22,9 +22,6 @@
   "baselinedExports": [
     "src/server/app-runtime.ts::createAppRuntime",
     "src/server/app-runtime.ts::disposeAllAppRuntimes",
-    "src/server/board-tools.ts::boardExecutionWiring",
-    "src/server/board-tools.ts::boardPeerSpecialistHandles",
-    "src/server/board-tools.ts::warmSpecialists",
     "src/server/boundary/auth/browser-session-auth.ts::getBrowserCaptureManager",
     "src/server/boundary/auth/browser-session-auth.ts::redeemCapturedBrowserSession",
     "src/server/boundary/browser/scoped-browser.ts::visitPage",
@@ -34,7 +31,6 @@
     "src/server/boundary/transport/broker.ts::isPublicAddress",
     "src/server/boundary/transport/canary-broker.ts::resetSecondOrderSurfaceTracking",
     "src/server/boundary/transport/canary-broker.ts::trackedSecondOrderSurfaceCount",
-    "src/server/boundary/transport/exec-brokered-transport.ts::buildBrokeredTransportHandlers",
     "src/server/capability-ledger.ts::isDerivedCapabilityHandle",
     "src/server/compose-parse.ts::COMPOSE_PARSER_LIMITS",
     "src/server/compose-parse.ts::isValidOciImageReference",
@@ -61,6 +57,7 @@
     "src/server/discovery/graph/program-graph.ts::renderCodeDataflowSliceText",
     "src/server/discovery/graph/world-graph.ts::GREY_BOX_WORLD_GRAPH_BYTE_BUDGET",
     "src/server/discovery/graph/world-graph.ts::buildWorldGraphSnapshot",
+    "src/server/discovery/graph/world-graph.ts::rankCapabilitiesForPlanner",
     "src/server/discovery/graph/world-graph.ts::serializeWorldGraph",
     "src/server/discovery/providers/greybox-behavioral-dossier.ts::collectGreyBoxBehavioralDossier",
     "src/server/discovery/providers/greybox-behavioral-dossier.ts::compactBehavioralDossierForPrompt",
@@ -79,11 +76,6 @@
     "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
     "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
     "src/server/lab-telemetry.ts::ingestLabTelemetry",
-    "src/server/llm-planner.ts::buildDeterministicFallbackPlan",
-    "src/server/llm-planner.ts::compactWorldGraphForRetry",
-    "src/server/llm-planner.ts::decidePlannerAnswer",
-    "src/server/llm-planner.ts::observePlannerEvidence",
-    "src/server/llm-planner.ts::plannerMessages",
     "src/server/oracle-invariants.ts::ROLE_NAMES",
     "src/server/oracle-invariants.ts::booleanPredicateTruth",
     "src/server/oracle-invariants.ts::clearRegisteredCanaryMarkers",
@@ -120,23 +112,6 @@
     "src/server/remediation/patch-workflow.ts::verifyCompositePatchRetestProofIntegrity",
     "src/server/run-snapshot.ts::readSnapshotDatabase",
     "src/server/run-snapshot.ts::snapshotFileModes",
-    "src/server/runtime/agent/agent-prompts.ts::AGENTIC_MAX_MAX_TURNS",
-    "src/server/runtime/agent/agent-prompts.ts::AGENTIC_MIN_MAX_TURNS",
-    "src/server/runtime/agent/agent-prompts.ts::KOVO_VERIFY_ENFORCED_RUNTIME_KINDS",
-    "src/server/runtime/agent/agent-prompts.ts::KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES",
-    "src/server/runtime/agent/agent-prompts.ts::KOVO_VERIFY_MULTIHOP_HELPERS",
-    "src/server/runtime/agent/agent-prompts.ts::boardSpecialistTools",
-    "src/server/runtime/agent/agent-prompts.ts::chainPlannerPrompt",
-    "src/server/runtime/agent/agent-prompts.ts::classifySpecSubmission",
-    "src/server/runtime/agent/agent-prompts.ts::codeAuditPrompt",
-    "src/server/runtime/agent/agent-prompts.ts::createCheckpointOnlySessionGuard",
-    "src/server/runtime/agent/agent-prompts.ts::filterHandlersForSpecialist",
-    "src/server/runtime/agent/agent-prompts.ts::patchAuthorPrompt",
-    "src/server/runtime/agent/agent-prompts.ts::patchReviewerPrompt",
-    "src/server/runtime/agent/agent-prompts.ts::resolveAgenticTurnBudget",
-    "src/server/runtime/agent/agent-prompts.ts::resolveSpecialistProfile",
-    "src/server/runtime/agent/agent-prompts.ts::threatModelPrompt",
-    "src/server/runtime/agent/agent-prompts.ts::workerInvestigationPrompt",
     "src/server/runtime/agent/agent-trace.ts::clearRegisteredSecrets",
     "src/server/runtime/agent/agent-trace.ts::createAgentTrace",
     "src/server/runtime/agent/agent-trace.ts::readBlob",
@@ -158,21 +133,17 @@
     "src/server/runtime/sandbox/worker-backend.ts::dockerCliRunner",
     "src/server/runtime/sandbox/worker-backend.ts::prepareVerifySdkMount",
     "src/server/runtime/sandbox/worker-backend.ts::workerProcessSessionId",
-    "src/server/runtime/tools/agent-tool-registry.ts::AGENT_TOOL_NAMES",
-    "src/server/runtime/tools/agent-tool-registry.ts::NETWORK_TOOLS",
-    "src/server/runtime/tools/agent-tool-registry.ts::getAgentToolMetadata",
-    "src/server/runtime/tools/ptc-exploiter.ts::buildPtcExploiterSystemPrompt",
-    "src/server/runtime/tools/ptc-exploiter.ts::buildPtcExploiterToolset",
-    "src/server/runtime/tools/ptc-exploiter.ts::createPtcExploiterDispatch",
-    "src/server/runtime/tools/ptc-exploiter.ts::isDecoupledOrPtcExploiterEnabled",
-    "src/server/runtime/tools/ptc-exploiter.ts::isExploiterPtcEnabled",
-    "src/server/runtime/tools/ptc-exploiter.ts::prepareExploiterSession",
-    "src/server/runtime/tools/ptc-exploiter.ts::ptcPersonaPub",
+    "src/server/runtime/tools/skills.ts::MULTIHOP_CHAINS_SKILL",
     "src/server/runtime/tools/skills.ts::clearSkillsCache",
+    "src/server/runtime/tools/skills.ts::isMultiHopChainAssignment",
     "src/server/runtime/tools/skills.ts::listSkillTags",
+    "src/server/runtime/tools/skills.ts::listSkills",
     "src/server/runtime/tools/skills.ts::loadSkill",
+    "src/server/runtime/tools/skills.ts::resolveSkillName",
     "src/server/runtime/tools/skills.ts::resolveSkillsForProfile",
+    "src/server/runtime/tools/skills.ts::searchSkills",
     "src/server/runtime/tools/skills.ts::selectPreInjectionSkills",
+    "src/server/runtime/tools/skills.ts::skillsByTag",
     "src/server/static-workspace-snapshot.ts::getOrBuildStaticWorkspaceSnapshot",
     "src/server/storage/artifact-ttl.ts::DEFAULT_ZDR_TTL_POLICY",
     "src/server/storage/oob-relay.ts::summarizeOobRelayStatus",
@@ -199,12 +170,6 @@
     "src/server/verify/script/verify-support.ts::structuralSimilarity"
   ],
   "ticketedAdditions": [
-    {
-      "key": "src/server/boundary/transport/exec-brokered-transport.ts::buildBrokeredTransportHandlers",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
     {
       "key": "src/server/core/dedup/dedupe.ts::evaluateSubmissionDedupe",
       "owner": "kill-v8-stage2",
@@ -266,6 +231,12 @@
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/discovery/graph/world-graph.ts::rankCapabilitiesForPlanner",
+      "owner": "kill-dead-tier-a",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
       "key": "src/server/discovery/graph/world-graph.ts::serializeWorldGraph",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
@@ -308,36 +279,6 @@
       "expires": "2026-12-12"
     },
     {
-      "key": "src/server/llm-planner.ts::buildDeterministicFallbackPlan",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/llm-planner.ts::compactWorldGraphForRetry",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/llm-planner.ts::decidePlannerAnswer",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/llm-planner.ts::observePlannerEvidence",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/llm-planner.ts::plannerMessages",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
       "key": "src/server/orchestration/assignments/exec-dispatch.ts::compactText",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
@@ -374,42 +315,6 @@
       "expires": "2026-12-12"
     },
     {
-      "key": "src/server/runtime/agent/agent-prompts.ts::codeAuditPrompt",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/agent/agent-prompts.ts::createCheckpointOnlySessionGuard",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/agent/agent-prompts.ts::filterHandlersForSpecialist",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/agent/agent-prompts.ts::resolveSpecialistProfile",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/agent/agent-prompts.ts::threatModelPrompt",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/agent/agent-prompts.ts::workerInvestigationPrompt",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
       "key": "src/server/runtime/agent/agent-trace.ts::createAgentTrace",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
@@ -440,44 +345,14 @@
       "expires": "2026-12-16"
     },
     {
-      "key": "src/server/runtime/tools/ptc-exploiter.ts::buildPtcExploiterSystemPrompt",
-      "owner": "kill-v8-stage2",
+      "key": "src/server/runtime/tools/skills.ts::isMultiHopChainAssignment",
+      "owner": "kill-dead-tier-a",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
     },
     {
-      "key": "src/server/runtime/tools/ptc-exploiter.ts::buildPtcExploiterToolset",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/ptc-exploiter.ts::createPtcExploiterDispatch",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/ptc-exploiter.ts::isDecoupledOrPtcExploiterEnabled",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/ptc-exploiter.ts::isExploiterPtcEnabled",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/ptc-exploiter.ts::prepareExploiterSession",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/ptc-exploiter.ts::ptcPersonaPub",
-      "owner": "kill-v8-stage2",
+      "key": "src/server/runtime/tools/skills.ts::listSkills",
+      "owner": "kill-dead-tier-a",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
     },
@@ -488,8 +363,32 @@
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/runtime/tools/skills.ts::MULTIHOP_CHAINS_SKILL",
+      "owner": "kill-dead-tier-a",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/skills.ts::resolveSkillName",
+      "owner": "kill-dead-tier-a",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/skills.ts::searchSkills",
+      "owner": "kill-dead-tier-a",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
       "key": "src/server/runtime/tools/skills.ts::selectPreInjectionSkills",
       "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/skills.ts::skillsByTag",
+      "owner": "kill-dead-tier-a",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
     },

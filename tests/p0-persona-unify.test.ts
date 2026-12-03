@@ -1,16 +1,11 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   buildAssignmentBriefPacket,
   buildMultiHopProofContract,
   classifyPersonaPrivilege as classifyFromBrief,
   isMultiHopBriefInput,
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
-import {
-  buildConsolidatedExploiterToolset,
-  resolveExploiterActingPersona,
-} from '../src/server/runtime/tools/exploiter-tools.ts'
 import { classifyPersonaMetadata, classifyPersonaPrivilege } from '../src/server/persona-privilege.ts'
 import {
   compileTraceToKovoVerifyScript,
@@ -18,40 +13,6 @@ import {
 } from '../src/server/trace-proof-compiler.ts'
 
 const API_ORIGIN = 'https://api.saas.example'
-
-function makeDummyHandlers(overrides?: Partial<WorkerToolHandlers>): WorkerToolHandlers {
-  return {
-    request_http: async () => ({ exchangeId: 'ex-1', status: 200, bodySha256: 'abc', bodyPreview: '{}' }),
-    request_http_batch: async args => ({ count: args.requests.length, results: args.requests.map((_, i) => ({ exchangeId: `ex-b-${i}`, status: 200 })) }),
-    request_http_race: async args => ({ count: args.requests.length, results: args.requests.map((_, i) => ({ exchangeId: `ex-r-${i}`, status: 200 })) }),
-    browser_visit: async () => ({ status: 200 }),
-    browser_session: async () => ({ ok: true }),
-    crawl_state_graph: async () => ({ pages: [] }),
-    probe_websocket: async () => ({ frames: [] }),
-    probe_surface: async () => ({ hits: [] }),
-    probe_differential: async () => ({ anomalies: [] }),
-    run_safe_templates: async () => ({ matches: [] }),
-    inspect_dns: async () => ({ records: [] }),
-    inspect_tls: async () => ({ valid: true }),
-    mint_canary: async () => ({ token: 'tok-1' }),
-    check_canary: async () => ({ hits: [] }),
-    mint_second_order_canary: async () => ({ marker: 'gn2o_1' }),
-    list_second_order_canaries: async () => ({ items: [] }),
-    run_offline_script: async args => ({ runtime: args.runtime, stdout: 'ok' }),
-    derive_evidence: async args => ({ command: args.command, stdout: 'sliced' }),
-    analyze_artifact: async args => ({ tool: args.tool, findings: [] }),
-    run_sast_scan: async args => ({ repo: args.repo, engines: args.engines, findings: [] }),
-    search_exchanges: async () => ({ items: [] }),
-    get_exchange: async args => ({ id: args.exchangeId, status: 200 }),
-    search_facts: async () => ({ items: [] }),
-    read_peer_trace: async () => ({ turns: [] }),
-    query_cves: async args => ({ package: args.package, cves: [] }),
-    record_fact: async args => ({ recorded: true, kind: args.kind }),
-    suggest_candidate_host: async args => ({ suggested: true, origin: args.origin }),
-    complete_intent: async c => ({ ok: true, status: c.status }),
-    ...overrides,
-  }
-}
 
 describe('Phase 0 persona-privilege unification & overfitting cleanup', () => {
   test('classifyPersonaMetadata prefers explicit structured config fields over handle substrings and never parses _a/_b or dual regexes', () => {
@@ -259,81 +220,5 @@ describe('Phase 0 persona-privilege unification & overfitting cleanup', () => {
     })
     assert.equal(dualCompiled.ok, true)
     assert.match(dualCompiled.script!, /as:\s*"dual_qa_user"/)
-  })
-
-  test('exploiter-tools allows switching across non-elevated personas, blocks elevated personas, and never forces race/path-regex complete_intent gates', async () => {
-    const personas = [
-      { handle: 'alice', roleLabel: 'member', tenant: 'org_one', originAllowlist: [API_ORIGIN] },
-      { handle: 'bob', roleLabel: 'member', tenant: 'org_two', originAllowlist: [API_ORIGIN] },
-      { handle: 'support_bot_free', roleLabel: 'member', tenant: 'org_three', originAllowlist: [API_ORIGIN] },
-      { handle: 'admin_corp', roleLabel: 'owner', tenant: 'org_one', originAllowlist: [API_ORIGIN] },
-    ]
-    // No implicit attackerBase[0] -> attackerBase[1] swap when no tenant is named in invite flow
-    assert.equal(
-      resolveExploiterActingPersona({
-        personas,
-        step: { title: 'Invite flow', hypothesis: 'Probe /invites/resolve endpoint', category: 'auth' },
-      }),
-      'alice',
-    )
-
-    const recorded = new Map<string, RecordedRequestExchange>([
-      ['m1', { exchangeId: 'm1', origin: API_ORIGIN, method: 'POST', pathAndQuery: '/v1/orders/1/refund', persona: 'bob', status: 200, responseJson: { ok: true }, timestampMs: 100 }],
-    ])
-    let completed = 0
-    const tools = buildConsolidatedExploiterToolset({
-      handlers: makeDummyHandlers(),
-      runId: 'run-p0-behav',
-      assignmentId: 'asg-p0-behav',
-      publicOrigins: [API_ORIGIN],
-      personasPub: personas.map(p => ({ handle: p.handle, role: p.roleLabel, tenant: p.tenant })),
-      recordedExchanges: recorded,
-      hasMountedRepos: false,
-      allowWebSearch: false,
-      scrub: v => v,
-      rootSignal: new AbortController().signal,
-      inlineLimit: 16_384,
-      onCompleteIntent: () => { completed += 1 },
-      runKovoVerify: async () => ({ confirmed: true, findingId: 'f-p0-1' }),
-    })
-
-    const httpTool = tools.find(t => t.name === 'http')!
-    const bobRes = await httpTool.execute(
-      { origin: API_ORIGIN, method: 'GET', pathAndQuery: '/v1/items', persona: 'bob' },
-      {} as never,
-      { abortSignal: new AbortController().signal } as never,
-    ) as { isError?: boolean }
-    assert.equal(bobRes.isError, undefined, 'any non-elevated persona must be allowed on purpose="attacker"')
-
-    const botFreeRes = await httpTool.execute(
-      { origin: API_ORIGIN, method: 'GET', pathAndQuery: '/v1/items', persona: 'support_bot_free' },
-      {} as never,
-      { abortSignal: new AbortController().signal } as never,
-    ) as { isError?: boolean }
-    assert.equal(botFreeRes.isError, undefined, 'real handle support_bot_free with role=member must not be falsely banned')
-
-    const adminRes = await httpTool.execute(
-      { origin: API_ORIGIN, method: 'GET', pathAndQuery: '/v1/items', persona: 'admin_corp' },
-      {} as never,
-      { abortSignal: new AbortController().signal } as never,
-    ) as { isError?: boolean; output: Array<{ text?: string }> }
-    assert.equal(adminRes.isError, true, 'elevated persona must be blocked on purpose="attacker"')
-    assert.match(adminRes.output.map(o => o.text ?? '').join('\n'), /elevated_persona_violation/)
-
-    // Confirmed mutating finding completes immediately on first complete_intent call without forced N>=5 race gate
-    const submitTool = tools.find(t => t.name === 'submit_exploit_trace')!
-    await submitTool.execute(
-      { title: 'Refund mutation', vulnClass: 'economic_conservation', exchangeIds: ['m1'], terminalExchangeId: 'm1' },
-      {} as never,
-      { abortSignal: new AbortController().signal } as never,
-    )
-    const completeTool = tools.find(t => t.name === 'complete_intent')!
-    const doneRes = await completeTool.execute(
-      { status: 'proved', summary: 'Confirmed refund mutation' },
-      {} as never,
-      { abortSignal: new AbortController().signal } as never,
-    ) as { isError?: boolean }
-    assert.equal(doneRes.isError, undefined)
-    assert.equal(completed, 1)
   })
 })

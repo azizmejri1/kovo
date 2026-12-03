@@ -17,11 +17,6 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import {
-  KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-  KOVO_VERIFY_TOOL_DESCRIPTION,
-  kovoVerifyHelperGuidance,
-} from '../src/server/runtime/agent/agent-prompts.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
@@ -248,7 +243,5 @@ test('multihop-chains.md and agent-prompts.ts align with canonical surface, budg
   assert.equal(prompts.includes('ctx.httpSend'), false)
   assert.equal(prompts.includes('ctx.http2'), false)
   assert.equal(prompts.includes('ctx.timing'), false)
-  assert.ok(KOVO_VERIFY_TOOL_DESCRIPTION.includes('strict camelCase options'))
-  assert.ok(Buffer.byteLength(kovoVerifyHelperGuidance(), 'utf8') <= KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES)
   // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

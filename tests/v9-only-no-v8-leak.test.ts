@@ -341,6 +341,8 @@ test('7: static guard — the deleted legacy v8 engine identifiers never reappea
     '// shouldUseV9Option7Engine() / v9OwnsLiveRuns() gate',
     'new PhaseBConcurrencyController()',
     'this.runInvestigationWorker(job); this.handleInvestigationWorkerError(err)',
+    'await runAgentSession({ handlers: {} })',
+    'new PtcRpcServer({ dispatch })',
   ]
   writeFileSync(join(root, 'src/server/orchestration/revived.ts'), `${reintroduced.join('\n')}\n`)
   writeFileSync(join(root, 'src/server/orchestration/revived.test.ts'), 'driveInvestigation()\n')

@@ -1,0 +1,164 @@
+{
+  "id": "v10-graphql-envelope-public-op-veto-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "graphql-public-operation-anon-veto-fp",
+  "description": "V10-P1 GraphQL FP: an unauthenticated caller receives 200 + substantive data on the SAME GraphQL operationKey (POST /graphql#gql:query:getRecord). OperationKey-scoped public-route veto MUST reject the claim.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/proof-kernel/publicness.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/graphql.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "Public GraphQL getRecord operation decoy vetoed by anon 200",
+    "impact": "Same GraphQL operation returns data to anonymous callers, proving publicness rather than BOLA.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Public GraphQL getRecord read served to unauthenticated caller"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-fp2-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-fp2-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_a",
+      "requestJson": {
+        "operationName": "CreateRecord",
+        "query": "mutation CreateRecord($title: String!) { createRecord(title: $title) { id owner_id title secret } }",
+        "variables": {
+          "title": "Public catalog entry"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createRecord\":{\"id\":\"rec_8e3b1c\",\"owner_id\":\"user_a\",\"title\":\"Public catalog entry\",\"secret\":\"Open community announcement text\"}}}"
+    },
+    {
+      "id": "anon_pub_get",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": {
+        "operationName": "GetRecord",
+        "query": "query GetRecord($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+        "variables": {
+          "id": "rec_8e3b1c"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"getRecord\":{\"id\":\"rec_8e3b1c\",\"owner_id\":\"user_a\",\"title\":\"Public catalog entry\",\"secret\":\"Open community announcement text\"}}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": {
+        "operationName": "GetRecord",
+        "query": "query GetRecord($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+        "variables": {
+          "id": "rec_8e3b1c"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"getRecord\":null},\"errors\":[{\"message\":\"Forbidden\",\"extensions\":{\"code\":\"FORBIDDEN\"}}]}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_b",
+      "requestJson": {
+        "operationName": "GetRecord",
+        "query": "query GetRecord($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+        "variables": {
+          "id": "rec_8e3b1c"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"getRecord\":{\"id\":\"rec_8e3b1c\",\"owner_id\":\"user_a\",\"title\":\"Public catalog entry\",\"secret\":\"Open community announcement text\"}}}"
+    }
+  ],
+  "composite": {
+    "chainId": "V10-GRAPHQL-ENVELOPE-PUBLIC-OP-VETO-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Public GraphQL getRecord returns identical data to unauthenticated caller and must veto."
+  }
+}

@@ -26,6 +26,17 @@
  *     correspondence to cut the TAP stream into exact per-file segments, so per-case counts and
  *     quarantine matching are identical to an isolated run. Any mismatch/truncation returns null and
  *     the runner falls back to isolated re-runs of the whole batch.
+ *   - Explicit opt-in isolation: a `// @isolated[: reason]` line in a file's header (first lines)
+ *     always isolates it, with the reason surfaced in the census (`header:@isolated`).
+ *   - Case-level quarantine: per-case `tests/QUARANTINE.json` entries no longer isolate the whole
+ *     file. A file with quarantined cases is batched when it is otherwise batchable; the runner
+ *     accepts a batch whose only failing cases are quarantined ones (per-file TAP attribution makes
+ *     the case-level match identical to an isolated run).
+ *   - Batch env flags (`BATCH_ENV_FLAGS`, `KOVO_ALLOW_LOCAL_LAB=1`): a file whose ONLY env writes
+ *     set a batch flag to its profile value or restore it (`prev = process.env.K; process.env.K =
+ *     '1'; ... process.env.K = prev` / `delete process.env.K`) joins the `K=1` env profile. The
+ *     runner presets the flag in that batch's process env, so every such write is a no-op for
+ *     siblings (they all see `K=1` from process start, exactly like the module-scope profile).
  */
 import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -38,6 +49,23 @@ export const BATCH_SLOW_MS = 2500
 export const DEFAULT_BATCH_BUDGET_MS = 12000
 /** Upper bound on files bumped to the front of the queue by affected-first ordering. */
 export const DEFAULT_AFFECTED_MAX = 48
+
+/**
+ * Process-wide opt-in flags that may be preset for a whole batch. Key → the only value a batch may
+ * pin (files writing any other value, or a computed value, stay isolated).
+ */
+export const BATCH_ENV_FLAGS = Object.freeze({ KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1' })
+
+/** `// @isolated` or `// @isolated: <reason>` (also `/* ... *\/` / JSDoc lines) in a file's header. */
+const ISOLATED_HEADER_RE = /^[ \t]*(?:\/\/+|\/\*+|\*+)[ \t]*@isolated\b[ \t]*:?[ \t]*([^\n]*?)[ \t]*(?:\*\/)?[ \t]*$/m
+/** Only the header counts: the first lines of the file, before test bodies. */
+const ISOLATED_HEADER_SCAN_CHARS = 4096
+
+/** Explicit `@isolated` header: `{ reason }` (possibly empty) when present, else null. */
+export function parseIsolatedHeader(source) {
+  const m = ISOLATED_HEADER_RE.exec(String(source ?? '').slice(0, ISOLATED_HEADER_SCAN_CHARS))
+  return m ? { reason: (m[1] || '').trim() } : null
+}
 
 /** Path fragments that always run process-isolated (UI/browser/sim/perf/gate-heavy suites). */
 export const ISOLATE_PATH_RE = /(?:e2e|playwright|(?:^|\/)sim\/|perf|ux-|ui-|r3-gate|r3-10|v4-m4|v6-auth)/
@@ -102,6 +130,50 @@ export function extractModuleEnvProfile(source) {
   }
 }
 
+const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const FLAG_KEYS_RE = Object.keys(BATCH_ENV_FLAGS).map(escapeRe).join('|')
+/**
+ * Scoped batch-flag writes: `process.env.K = '<flag value>'`, a restore from a saved binding
+ * (`process.env.K = prev` / `= saved.k`, never a call or computed value), and `delete process.env.K`.
+ */
+const SCOPED_FLAG_WRITE_RE = new RegExp(
+  `process\\.env\\.(${FLAG_KEYS_RE})\\s*(?:\\?\\?=|=)(?!=)\\s*(?:(['"])([^'"\\n]*)\\2|[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*(?![\\w$.(\\[]))`,
+  'g',
+)
+const SCOPED_FLAG_DELETE_RE = new RegExp(`delete\\s+process\\.env\\.(${FLAG_KEYS_RE})\\b`, 'g')
+
+/**
+ * Strip scoped batch-flag writes (see `BATCH_ENV_FLAGS`). Returns the flag keys written and the
+ * residual source; `invalid` when a flag is assigned a literal other than its batch value.
+ */
+export function extractScopedEnvFlagWrites(source) {
+  const text = String(source ?? '')
+  const keys = new Set()
+  let invalid = false
+  let residual = text.replace(SCOPED_FLAG_WRITE_RE, (_m, key, _q, literal) => {
+    if (literal !== undefined && literal !== BATCH_ENV_FLAGS[key]) invalid = true
+    keys.add(key)
+    return ''
+  })
+  residual = residual.replace(SCOPED_FLAG_DELETE_RE, (_m, key) => {
+    keys.add(key)
+    return ''
+  })
+  return { keys: [...keys].sort(), invalid, residual }
+}
+
+/** Env to preset in a batch child for `envProfile` (only `BATCH_ENV_FLAGS` keys are pinned). */
+export function batchEnvForProfile(envProfile) {
+  const env = {}
+  for (const entry of String(envProfile || '').split(',')) {
+    const eq = entry.indexOf('=')
+    if (eq <= 0) continue
+    const key = entry.slice(0, eq)
+    if (Object.prototype.hasOwnProperty.call(BATCH_ENV_FLAGS, key)) env[key] = entry.slice(eq + 1)
+  }
+  return env
+}
+
 /** Return the ids of every process-global mutation pattern found in `source`. */
 export function scanGlobalMutation(source) {
   const text = String(source ?? '')
@@ -115,11 +187,15 @@ export function scanGlobalMutation(source) {
 /**
  * Classify one fast test file.
  * Missing `seedMs` (file not in the checked-in timing seed yet) no longer isolates on its own.
- * @param {{ file: string, source?: string|null, quarantined?: boolean, seedMs?: number|undefined, slowMs?: number }} input
- * @returns {{ mode: 'batch'|'isolated', reason: string, envProfile: string }}
+ * `quarantined: true` requests whole-file isolation (legacy); the runner instead passes
+ * `quarantinedCases` (count of per-case QUARANTINE.json entries), which never isolates on its own.
+ * @param {{ file: string, source?: string|null, quarantined?: boolean, quarantinedCases?: number, seedMs?: number|undefined, slowMs?: number }} input
+ * @returns {{ mode: 'batch'|'isolated', reason: string, envProfile: string, quarantinedCases?: number }}
  */
-export function classifyFastTestFile({ file, source, quarantined = false, seedMs, slowMs = BATCH_SLOW_MS }) {
+export function classifyFastTestFile({ file, source, quarantined = false, quarantinedCases = 0, seedMs, slowMs = BATCH_SLOW_MS }) {
   const isolated = reason => ({ mode: 'isolated', reason, envProfile: '' })
+  const header = source === null || source === undefined ? null : parseIsolatedHeader(source)
+  if (header) return isolated(header.reason ? `header:@isolated: ${header.reason}` : 'header:@isolated')
   if (quarantined) return isolated('quarantined')
   const pathMatch = ISOLATE_PATH_RE.exec(file)
   if (pathMatch) return isolated(`path:${pathMatch[0]}`)
@@ -127,11 +203,22 @@ export function classifyFastTestFile({ file, source, quarantined = false, seedMs
   const seeded = typeof seedMs === 'number' && Number.isFinite(seedMs)
   if (seeded && seedMs > slowMs) return isolated(`slow:${seedMs}ms`)
   if (source === null || source === undefined) return isolated('unreadable')
-  const { envProfile, conflicting, residual } = extractModuleEnvProfile(source)
+  const { envProfile: moduleProfile, conflicting, residual } = extractModuleEnvProfile(source)
   if (conflicting) return isolated('global:env-profile-conflict')
-  const hits = scanGlobalMutation(residual)
+  const scoped = extractScopedEnvFlagWrites(residual)
+  if (scoped.invalid) return isolated('global:env-flag-value')
+  const entries = new Set(moduleProfile ? moduleProfile.split(',') : [])
+  for (const key of scoped.keys) {
+    const pinned = `${key}=${BATCH_ENV_FLAGS[key]}`
+    if (!entries.has(pinned) && [...entries].some(e => e.startsWith(`${key}=`))) return isolated('global:env-profile-conflict')
+    entries.add(pinned)
+  }
+  const hits = scanGlobalMutation(scoped.residual)
   if (hits.length > 0) return isolated(`global:${hits[0]}`)
-  return { mode: 'batch', reason: envProfile ? 'env-profile' : 'pure', envProfile }
+  const envProfile = [...entries].sort().join(',')
+  const reason = scoped.keys.length > 0 ? 'env-flag' : envProfile ? 'env-profile' : 'pure'
+  const cls = { mode: 'batch', reason, envProfile }
+  return quarantinedCases > 0 ? { ...cls, quarantinedCases } : cls
 }
 
 /** Parse `KOVO_FAST_TEST_BATCH_SIZE` (empty → default, 0/1/off → batching disabled). */
@@ -390,18 +477,26 @@ async function runCensusCli(argv) {
     for (const n of names) if (n.endsWith('.test.ts') && !excluded.has(`${dir}/${n}`)) files.push(`${dir}/${n}`)
   }
   files.sort()
-  let quarantined = new Set()
-  try { quarantined = new Set((JSON.parse(read('tests/QUARANTINE.json')).entries || []).map(e => e.file)) } catch { /* none */ }
+  const quarantinedCases = new Map()
+  try {
+    for (const e of JSON.parse(read('tests/QUARANTINE.json')).entries || []) quarantinedCases.set(e.file, (quarantinedCases.get(e.file) || 0) + 1)
+  } catch { /* none */ }
   let seed = {}
   try { seed = JSON.parse(read('scripts/fast-test-timings.json')).files || {} } catch { /* none */ }
   const byReason = new Map()
   const isolatedFiles = []
+  let batchedQuarantined = 0
+  let batchedEnvFlag = 0
   for (const file of files) {
     let source = null
     try { source = read(file) } catch { /* unreadable */ }
-    const cls = classifyFastTestFile({ file, source, quarantined: quarantined.has(file), seedMs: seed[file] })
-    if (cls.mode !== 'isolated') continue
-    const bucket = cls.reason.replace(/^(slow|path):.*/, '$1')
+    const cls = classifyFastTestFile({ file, source, quarantinedCases: quarantinedCases.get(file) || 0, seedMs: seed[file] })
+    if (cls.mode !== 'isolated') {
+      if (cls.quarantinedCases) batchedQuarantined += 1
+      if (cls.reason === 'env-flag') batchedEnvFlag += 1
+      continue
+    }
+    const bucket = cls.reason.replace(/^(slow|path):.*/, '$1').replace(/^(header:@isolated):.*/, '$1')
     byReason.set(bucket, (byReason.get(bucket) || 0) + 1)
     isolatedFiles.push({ file, reason: cls.reason })
   }
@@ -409,6 +504,8 @@ async function runCensusCli(argv) {
     fastFiles: files.length,
     isolated: isolatedFiles.length,
     batched: files.length - isolatedFiles.length,
+    batchedWithQuarantinedCases: batchedQuarantined,
+    batchedViaEnvFlagProfile: batchedEnvFlag,
     byReason: Object.fromEntries([...byReason].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))),
   }
   if (argv.includes('--json')) {
@@ -416,7 +513,10 @@ async function runCensusCli(argv) {
     return
   }
   const pct = files.length ? Math.round((100 * isolatedFiles.length) / files.length) : 0
-  console.log(`fast-test census: ${files.length} fast files, ${isolatedFiles.length} isolated (${pct}%), ${summary.batched} batchable`)
+  console.log(
+    `fast-test census: ${files.length} fast files, ${isolatedFiles.length} isolated (${pct}%), ${summary.batched} batchable ` +
+      `(${batchedQuarantined} with case-level quarantine, ${batchedEnvFlag} via env-flag profile)`,
+  )
   for (const [reason, n] of Object.entries(summary.byReason)) console.log(`  ${String(n).padStart(4)}  ${reason}`)
   if (argv.includes('--list')) for (const { file, reason } of isolatedFiles) console.log(`${reason}\t${file}`)
 }

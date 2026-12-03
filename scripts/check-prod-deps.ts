@@ -734,7 +734,7 @@ function readJson<T>(path: string): T {
   return JSON.parse(readFileSync(path, 'utf8')) as T
 }
 
-function main(argv: readonly string[]): void {
+export function main(argv: readonly string[]): void {
   let root = process.cwd()
   let includeBuild = true
   let json = false

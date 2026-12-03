@@ -4,7 +4,7 @@
  * Covers mount-aware route extraction across frameworks, middleware/guard
  * chains, multi-hop reverse call graphs with sink kinds, code-to-runtime
  * hypotheses, monorepo service->origin mapping, preserved git history with
- * bounded commit-diff mining, dynamic CVE template indexing and Maven pom
+ * bounded commit-diff mining and Maven pom
  * multi-dependency parsing. Fixtures are synthetic; no benchmark identifiers.
  */
 import assert from 'node:assert/strict'
@@ -24,11 +24,8 @@ import {
 } from '../src/server/discovery/graph/program-graph.ts'
 import { cloneGithubRepos, readRepoCommitDiffs } from '../src/server/remediation/github-connector.ts'
 import {
-  CVE_TEMPLATE_IDS,
-  buildCveTemplateIndex,
   parseDependencyManifests,
   parsePomDependencies,
-  templateIdsForCves,
 } from '../src/server/cve-broker.ts'
 import {
   analyzeSinkBackwardPaths,
@@ -493,26 +490,7 @@ describe('github connector: preserved history and diff mining', () => {
   })
 })
 
-describe('cve broker: dynamic template index and Maven dependencies', () => {
-  test('indexes every compiled template by CVE id, including ids absent from the legacy map', () => {
-    const dynamic = buildCveTemplateIndex([
-      { id: 'custom-cve-2020-9999', cve: 'CVE-2020-9999' },
-      { id: 'another-template', cve: 'CVE-2020-9999' },
-    ])
-    assert.deepEqual(dynamic['CVE-2020-9999'], ['custom-cve-2020-9999', 'another-template'])
-    assert.deepEqual(
-      templateIdsForCves(['CVE-2020-9999'], { templates: [{ id: 'custom-cve-2020-9999', cve: 'CVE-2020-9999' }] }),
-      ['custom-cve-2020-9999'],
-    )
-
-    assert.equal(CVE_TEMPLATE_IDS['CVE-2000-0760'], undefined, 'legacy single-entry map must not list this CVE')
-    assert.ok(
-      templateIdsForCves(['CVE-2000-0760']).includes('cve-2000-0760'),
-      'dynamically loaded compiled template must be discoverable by CVE id',
-    )
-    assert.deepEqual(templateIdsForCves(['CVE-2025-29927']), ['nextjs-middleware-subrequest-bypass'])
-  })
-
+describe('cve broker: Maven dependencies', () => {
   test('parses multiple pom.xml dependency blocks with resolved properties', () => {
     const pom = [
       '<project>',

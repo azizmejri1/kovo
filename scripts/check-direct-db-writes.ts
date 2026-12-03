@@ -325,7 +325,7 @@ export function scanDirectDbWrites(rootDir: string, options: DirectDbWriteScanOp
   }
 }
 
-function main() {
+export function main(): void {
   const args = process.argv.slice(2)
   const jsonMode = args.includes('--json')
   const rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)))

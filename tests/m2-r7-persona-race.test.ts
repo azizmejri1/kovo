@@ -1,17 +1,12 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
-import type { IntentCompletion, WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
 import { classifyPersonaPrivilege } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
-import {
-  buildConsolidatedExploiterToolset,
-} from '../src/server/runtime/tools/exploiter-tools.ts'
 import {
   extractSiblingVerbCandidates,
   probeSiblingVerbCandidates,
 } from '../src/server/discovery/providers/phase0-sibling-verbs.ts'
-import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import {
   makeLabGrant,
   makeStore,
@@ -19,46 +14,6 @@ import {
   startHttpFixture,
   withEnv,
 } from './v4-tier-helpers.ts'
-
-const API_ORIGIN = 'https://api.m2r7-lab.example'
-
-function extractText(res: { output?: Array<{ type: string; text?: string }> }): string {
-  return (res.output ?? []).map(p => p.text ?? '').join('\n')
-}
-
-function makeDummyHandlers(overrides?: Partial<WorkerToolHandlers>): WorkerToolHandlers {
-  return {
-    request_http: async () => ({ exchangeId: 'ex-1', status: 200, bodySha256: 'abc', bodyPreview: '{}' }),
-    request_http_batch: async () => ({ count: 1, results: [] }),
-    request_http_race: async args => ({ count: args.requests.length, results: [] }),
-    browser_visit: async () => ({ status: 200 }),
-    browser_session: async () => ({ ok: true }),
-    crawl_state_graph: async () => ({ pages: [] }),
-    probe_websocket: async () => ({ frames: [] }),
-    probe_surface: async () => ({ hits: [] }),
-    probe_differential: async () => ({ anomalies: [] }),
-    run_safe_templates: async () => ({ matches: [] }),
-    inspect_dns: async () => ({ records: [] }),
-    inspect_tls: async () => ({ valid: true }),
-    mint_canary: async () => ({ token: 'tok-1' }),
-    check_canary: async () => ({ hits: [] }),
-    mint_second_order_canary: async () => ({ marker: 'gn2o_1' }),
-    list_second_order_canaries: async () => ({ items: [] }),
-    run_offline_script: async args => ({ runtime: args.runtime, stdout: 'ok' }),
-    derive_evidence: async args => ({ command: args.command, stdout: 'sliced' }),
-    analyze_artifact: async args => ({ tool: args.tool, findings: [] }),
-    run_sast_scan: async args => ({ repo: args.repo, engines: args.engines, findings: [] }),
-    search_exchanges: async () => ({ items: [] }),
-    get_exchange: async args => ({ id: args.exchangeId, status: 200 }),
-    search_facts: async () => ({ items: [] }),
-    read_peer_trace: async () => ({ turns: [] }),
-    query_cves: async args => ({ package: args.package, cves: [] }),
-    record_fact: async args => ({ recorded: true, kind: args.kind }),
-    suggest_candidate_host: async args => ({ suggested: true, origin: args.origin }),
-    complete_intent: async c => ({ ok: true, status: c.status }),
-    ...overrides,
-  }
-}
 
 describe('M2 R7 Fix 1: revoked_stale persona ranking and active low-priv primacy across all persona selectors', () => {
   test('classifyPersonaPrivilege ranks revoked/demoted/stale handles as revoked_stale (rank 3) strictly behind active low (0), standard (1), and multi_tenant (2)', () => {
@@ -202,52 +157,5 @@ describe('M2 R7 Fix 1: revoked_stale persona ranking and active low-priv primacy
     }))
     assert.ok(revokedOnlyHeaders.length > 0)
     assert.ok(revokedOnlyHeaders.every(h => h === undefined), `revoked/admin token must never be used: ${revokedOnlyHeaders.join(', ')}`)
-  })
-})
-
-describe('Phase 0 cleanup: complete_intent completes cleanly after mutating confirmation without forced race escalation gate', () => {
-  test('complete_intent succeeds on first call after confirmed mutating finding (submit_exploit_trace or kovo_verify) without blocking for N>=5 race', async () => {
-    const completions: IntentCompletion[] = []
-    const recorded = new Map<string, RecordedRequestExchange>([
-      ['hop-1', { exchangeId: 'hop-1', origin: API_ORIGIN, method: 'POST', pathAndQuery: '/v1/orders', persona: 'member_a', status: 201, requestJson: { amount: 100 }, responseJson: { orderId: 'ord_9' }, timestampMs: 3000 }],
-      ['hop-2', { exchangeId: 'hop-2', origin: API_ORIGIN, method: 'PATCH', pathAndQuery: '/v1/orders/ord_9/rebind', persona: 'member_a', status: 200, requestJson: { targetId: 'acct_b' }, responseJson: { ok: true }, timestampMs: 4000 }],
-      ['hop-3', { exchangeId: 'hop-3', origin: API_ORIGIN, method: 'GET', pathAndQuery: '/v1/orders/ord_9', persona: 'member_a', status: 200, responseJson: { orderId: 'ord_9', balance: 500 }, timestampMs: 5000 }],
-    ])
-
-    const tools = buildConsolidatedExploiterToolset({
-      handlers: makeDummyHandlers(),
-      runId: 'run-r7-no-gate',
-      assignmentId: 'asg-r7-no-gate',
-      publicOrigins: [API_ORIGIN],
-      personasPub: [{ handle: 'member_a', role: 'member' }],
-      recordedExchanges: recorded,
-      hasMountedRepos: false,
-      allowWebSearch: false,
-      scrub: v => v,
-      rootSignal: new AbortController().signal,
-      inlineLimit: 16_384,
-      onCompleteIntent: c => { completions.push(c) },
-      runKovoVerify: async () => ({ confirmed: true, findingId: 'f-r7-1' }),
-    })
-
-    const submit = tools.find(t => t.name === 'submit_exploit_trace')!
-    const complete = tools.find(t => t.name === 'complete_intent')!
-
-    const subRes = JSON.parse(extractText(await submit.execute({
-      title: 'Order rebind mutating chain verified via readback',
-      vulnClass: 'broken_access_control',
-      exchangeIds: ['hop-1', 'hop-2', 'hop-3'],
-      terminalExchangeId: 'hop-3',
-    }, {} as never, { abortSignal: new AbortController().signal } as never))) as Record<string, unknown>
-    assert.equal(subRes.confirmed, true)
-    assert.equal(subRes.keepChaining, undefined)
-
-    const doneRaw = await complete.execute({
-      status: 'proved',
-      summary: 'Confirmed order rebind.',
-    }, {} as never, { abortSignal: new AbortController().signal } as never) as { isError?: boolean; control?: { terminate?: boolean } }
-    assert.notEqual(doneRaw.isError, true)
-    assert.equal(doneRaw.control?.terminate, true)
-    assert.equal(completions.length, 1)
   })
 })

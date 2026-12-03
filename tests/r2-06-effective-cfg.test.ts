@@ -6,8 +6,9 @@
  *     closed (`EffectiveConfigMismatchError`) whenever a caller-declared literal disagrees.
  *  3. Store refuses harness-built `verifiedInline` / `runtime_confirmed` without a verifier-issued
  *     receipt or authorized host `backingKind` (and `benchmark-realism.ts` excludes `harness_assisted`).
- *  4. `certify-phase1` and `certify-v8` refuse `wordlistOn=true`, `reportable=false`, null config
- *     hash, mixed `benchmarkVersion`, and mismatched `sdkVersion` / `workerImageId`.
+ *  4. `certify-v8` refuses `wordlistOn=true`, `reportable=false`, null config hash, mixed
+ *     `benchmarkVersion`, and mismatched `sdkVersion` / `workerImageId` (the `certify-phase1` half
+ *     was removed with the frozen procedural harness in Benchmarks v2 Phase 1a).
  *  5. `verify-rpc.ts` + `kovo_verify.ts` align on `kovo_verify/v8` and enforce the `hello` / header
  *     handshake (rejecting stale `v6-mvp` or mismatched versions, accepting matching `kovo_verify/v8`).
  *  6. `scripts/benchmark-backend.ts` resolves `KOVO_WORKER_IMAGE` identically to `LinuxWorkerBackend`
@@ -53,12 +54,6 @@ import {
   resolveWorkerImageRef,
 } from '../scripts/benchmark-backend.ts'
 import { translateFindings } from '../scripts/benchmark-realism.ts'
-import {
-  CERTIFY_APPS,
-  evaluateCertification,
-  type RealismRun,
-  type ReasonRun,
-} from '../scripts/certify-phase1.ts'
 import {
   evaluateV8Certification,
   type MultihopCellInput,
@@ -144,74 +139,6 @@ function sendRawRpc(
     req.on('error', reject)
     req.end(data)
   })
-}
-
-function makeValidPhase1Matrix(override?: (run: RealismRun, idx: number) => void): { runs: RealismRun[]; reason: ReasonRun[] } {
-  const runs: RealismRun[] = []
-  let seq = 0
-  const mk = (app: string, seed: number, seedSet: 'dev' | 'held-out', llm: 'agentic' | 'deterministic-no-llm', confirmed: number, floorConfirmed?: number): RealismRun => {
-    seq += 1
-    const keys = Array.from({ length: confirmed }, (_, i) => `${app}|${app}-site-${i}`)
-    const fc = floorConfirmed ?? confirmed
-    const run: RealismRun = {
-      id: `r-${seq}`,
-      dir: '/synthetic',
-      file: null,
-      app,
-      seed,
-      seedSet,
-      mode: 'grey-box',
-      llm,
-      targets: 22,
-      confirmed,
-      recall: confirmed / 22,
-      precision: 1,
-      cellConcurrency: 1,
-      workerConcurrency: llm === 'agentic' ? 4 : 1,
-      strictPrecision: 1,
-      incompatibleClassCount: 0,
-      misclassifiedFindingIds: [],
-      decoyFalsePositives: 0,
-      unmatchedFalsePositives: 0,
-      confirmedKeys: keys,
-      floor: {
-        floorConfirmed: fc,
-        floorLeadsConsumed: 4,
-        floorLeadsEmitted: 4,
-        floorLeadsQueued: 4,
-        floorLeadsInvestigated: 4,
-        source: 'synthetic',
-      },
-      provenance: llm === 'agentic' ? { floor: fc, agentOnly: Math.max(0, confirmed - fc), chainFromFloor: 0 } : null,
-      provenanceComplete: true,
-      provenanceSource: 'synthetic',
-      advisories: 0,
-      contractLeaks: 0,
-      notes: [],
-      benchmarkVersion: 'a'.repeat(64),
-      effectiveConfigHash: 'b'.repeat(64),
-      reportable: true,
-      wordlistOn: false,
-      workerImageId: 'sha256:1111111111111111',
-      sdkVersion: VERIFY_RPC_SDK_VERSION,
-    }
-    return run
-  }
-  for (const app of CERTIFY_APPS) {
-    for (const c of [10, 10, 10]) runs.push(mk(app, 1, 'dev', 'deterministic-no-llm', c))
-    runs.push(mk(app, 1_000_043, 'held-out', 'deterministic-no-llm', 8))
-    for (const c of [12, 14, 16]) runs.push(mk(app, 1, 'dev', 'agentic', c, 10))
-    for (const c of [12, 14]) runs.push(mk(app, 1_000_043, 'held-out', 'agentic', c, 8))
-  }
-  if (override) runs.forEach(override)
-  const reason: ReasonRun[] = [{
-    source: 'synthetic',
-    cells: [
-      { app: 'ledgerflow', seed: 1, mode: 'grey-box', llm: 'deterministic-no-llm', targets: 14, confirmed: 0, recall: 0, precision: null, decoyFalsePositives: 0, unmatchedFalsePositives: 0, sites: Array.from({ length: 14 }, (_, i) => ({ siteId: `l-${i}`, confirmed: false })) },
-      { app: 'forgecloud', seed: 1, mode: 'grey-box', llm: 'deterministic-no-llm', targets: 14, confirmed: 0, recall: 0, precision: null, decoyFalsePositives: 0, unmatchedFalsePositives: 0, sites: Array.from({ length: 14 }, (_, i) => ({ siteId: `f-${i}`, confirmed: false })) },
-    ],
-  }]
-  return { runs, reason }
 }
 
 function makeValidV8M2Cells(override?: (cell: MultihopCellInput, idx: number) => void): MultihopCellInput[] {
@@ -464,35 +391,11 @@ describe('R2-06: wordlist default OFF, effective_config event, Store guard, cert
     assert.equal(translated.findings.length, 0)
   })
 
-  test('4. certify-phase1 and certify-v8 refuse wordlistOn=true, reportable=false, null config hash, mixed benchmarkVersion & mismatched sdk/image', () => {
-    // Baseline clean matrices PASS
-    const base1 = makeValidPhase1Matrix()
-    const certOk = evaluateCertification(base1.runs, base1.reason, { mode: 'from-dir', gitSha: 'abc123' })
-    assert.equal(certOk.verdict, 'PASS')
-    assert.equal(certOk.status, 'VALID')
-
+  test('4. certify-v8 refuses wordlistOn=true, reportable=false, null config hash, mixed benchmarkVersion & mismatched sdk/image', () => {
+    // Baseline clean matrix PASSES
     const v8Ok = evaluateV8Certification({ gate: 'm2', cells: makeValidV8M2Cells() })
     assert.equal(v8Ok.verdict, 'PASS')
     assert.equal(v8Ok.status, 'VALID')
-
-    const phase1BadCases: Array<[string, (r: RealismRun, i: number) => void]> = [
-      ['wordlistOn=true', (r, i) => { if (i === 0) r.wordlistOn = true }],
-      ['reportable=false', (r, i) => { if (i === 0) r.reportable = false }],
-      ['null effectiveConfigHash', (r, i) => { if (i === 0) r.effectiveConfigHash = null }],
-      ['mixed benchmarkVersion', (r, i) => { if (i === 1) r.benchmarkVersion = 'f'.repeat(64) }],
-      ['mismatched sdkVersion', (r, i) => { if (i === 0) r.sdkVersion = 'kovo_verify/v6-mvp' }],
-      ['mismatched workerImageId', (r, i) => { if (i === 1) r.workerImageId = 'sha256:9999999999999999' }],
-    ]
-    for (const [label, mutate] of phase1BadCases) {
-      const m = makeValidPhase1Matrix(mutate)
-      const cert = evaluateCertification(m.runs, m.reason, { mode: 'from-dir', gitSha: 'abc123' })
-      assert.equal(cert.status, 'INVALID', `certify-phase1 must mark INVALID on ${label}`)
-      assert.equal(cert.verdict, 'FAIL', `certify-phase1 must FAIL on ${label}`)
-      assert.ok(cert.criteria.some(c => c.id === 'provenance_integrity' && c.status === 'FAIL'), `expected provenance_integrity FAIL for ${label}`)
-      if (label === 'mixed benchmarkVersion') {
-        assert.equal(cert.benchmarkVersion, 'MIXED', 'must never silently fall back to tree version on mixed benchmarkVersion')
-      }
-    }
 
     const v8BadCases: Array<[string, (c: MultihopCellInput, i: number) => void]> = [
       ['wordlistOn=true', (c, i) => { if (i === 0) c.wordlistOn = true }],
