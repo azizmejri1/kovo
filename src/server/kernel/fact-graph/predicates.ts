@@ -33,9 +33,11 @@ const PUBLIC_VIS_VALS: ReadonlySet<string> = new Set((
   + 'everyone world open external all team org organization workspace internal unlisted link linkonly read write'
 ).split(' '))
 const PUBLIC_BOOL_KEYS: ReadonlySet<string> = new Set(
-  'public ispublic shared isshared listed islisted discoverable anyonecanview worldreadable'.split(' '),
+  'public ispublic shared isshared listed islisted discoverable published ispublished visible isvisible anyonecanview worldreadable'.split(' '),
 )
-const PRIVATE_BOOL_KEYS: ReadonlySet<string> = new Set(['private', 'isprivate', 'restricted', 'isrestricted'])
+const PRIVATE_BOOL_KEYS: ReadonlySet<string> = new Set(
+  'private isprivate restricted isrestricted hidden ishidden invisible isinvisible unpublished isunpublished'.split(' '),
+)
 const SHARE_LIST_KEYS: ReadonlySet<string> = new Set((
   'sharedwith share shares collaborator collaborators member members grantee grantees '
   + 'viewer viewers editor editors permission permissions acl role roles'
@@ -59,17 +61,30 @@ export function isObjectIdKey(key: string): boolean {
   return nk.length > 0 && !EXCLUDED_ID_KEYS.has(nk) && OBJECT_ID_KEYS.has(nk)
 }
 
+/** Pure HTTP 2xx status predicate (200..299 inclusive; rejects null/undefined/NaN/non-2xx). */
+export function isHttp2xx(status: number | null | undefined): boolean {
+  return typeof status === 'number' && status >= HTTP_SUCCESS_MIN && status <= HTTP_SUCCESS_MAX
+}
+
+/** Pure HTTP 401/403 authorization-denial status predicate. */
+export function isHttpAuthDenied(status: number | null | undefined): boolean {
+  return status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN
+}
+
+/** Pure HTTP 401/403/404 denied-control status predicate. */
+export function isHttpDeniedOrNotFound(status: number | null | undefined): boolean {
+  return status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN || status === HTTP_NOT_FOUND
+}
+
 /** Dual-polarity strict probe success: 2xx, semantic `ok`, substantive, non-stub, non-masked. */
 export function isSubstantiveSuccess(exchange: FactExchange): boolean {
-  const st = exchange.status
-  if (st === null || st < HTTP_SUCCESS_MIN || st > HTTP_SUCCESS_MAX) return false
+  if (!isHttp2xx(exchange.status)) return false
   return exchange.semanticOutcome === 'ok' && !exchange.hasTypedDenialError && exchange.isSubstantive && !exchange.isJobStub && !exchange.isMasked
 }
 
 /** Dual-polarity strict auth denial: 401/403 or typed structured denial without substantive data. */
 export function isAuthDenied(exchange: FactExchange): boolean {
-  const st = exchange.status
-  if (st === HTTP_UNAUTHORIZED || st === HTTP_FORBIDDEN) return true
+  if (isHttpAuthDenied(exchange.status)) return true
   return STRUCTURED_TRANSPORTS.has(exchange.transport) && exchange.semanticOutcome === 'denied' && exchange.hasTypedDenialError && !exchange.isSubstantive
 }
 
@@ -158,7 +173,8 @@ export function detectShareOrGrantSignals(exchange: FactExchange, includeRespons
     } else if (typeof node === 'object') {
       const entries = Object.entries(node as Record<string, unknown>)
       if (SHARE_LIST_KEYS.has(seg) && entries.length > 0) signals.add(`share_obj:${seg}`)
-      for (const [k, v] of entries) walk(v, k, depth + 1)
+      const inVis = VISIBILITY_KEYS.has(seg)
+      for (const [k, v] of entries) walk(v, inVis && typeof v === 'string' ? seg : k, depth + 1)
     }
   }
   const qIdx = exchange.pathAndQuery.indexOf('?')

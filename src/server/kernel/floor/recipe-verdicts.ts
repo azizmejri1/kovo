@@ -15,6 +15,7 @@
  * come only from confirmation-kernel modules; everything else is `import type`.
  */
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
+import { isHttpAuthDenied } from '../fact-graph/predicates.ts'
 import { actorFromPersona, assessStatusOnlyDivergence } from '../../oracle-invariants.ts'
 import { verifyReceipt } from '../../proof-receipt.ts'
 import type { ProofReceipt, ReceiptTranscript, ReceiptVerification } from '../../proof-receipt.ts'
@@ -338,7 +339,7 @@ function detectHttpChainDifferential(
   const dataBearing = (step: HttpChainStepSnapshot) => isSuccessStatus(step.status) && step.bodyBytes >= 8
   const sameRoute = (a: HttpChainStepSnapshot, b: HttpChainStepSnapshot) =>
     a.method === b.method && a.route === b.route && a.route !== ''
-  const denied = (step: HttpChainStepSnapshot) => step.status === 401 || step.status === 403
+  const denied = (step: HttpChainStepSnapshot) => isHttpAuthDenied(step.status)
   // A control that is bounced (login/SSO redirect) did not receive the resource either.
   const bounced = (step: HttpChainStepSnapshot) =>
     step.status !== null && step.status >= 300 && step.status < 400

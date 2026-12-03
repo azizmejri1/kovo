@@ -39,6 +39,7 @@ import {
 } from './spi.ts'
 
 export * from './spi.ts'
+export * from './fact-graph/index.ts'
 export * from './oracles/effect-typing.ts'
 export * from './oracles/intra-tenant-rbac.ts'
 export * from './oracles/sca-corroborated-cve.ts'

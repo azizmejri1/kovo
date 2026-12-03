@@ -113,6 +113,9 @@ export const CONFIRMATION_ENTRY_ROOTS: ReadonlyArray<{
   // facade (not dispatched through `terminal-oracle-registry.ts`, so the call-graph walk cannot discover them).
   { file: 'src/server/kernel/oracles/tenancy-canary.ts', symbols: ['evaluateTenancyCanary'] },
   { file: 'src/server/kernel/oracles/intra-tenant-rbac.ts', symbols: ['evaluateIntraTenantRbac'] },
+  // Micro-Kernel v2 Cut C3b: pure EvidenceFactGraph builder & declarative predicate dispatcher.
+  { file: 'src/server/kernel/fact-graph/builder.ts', symbols: ['buildEvidenceFactGraph'] },
+  { file: 'src/server/kernel/fact-graph/predicates.ts', symbols: ['evaluateFactGraphPredicate'] },
 ])
 
 /**

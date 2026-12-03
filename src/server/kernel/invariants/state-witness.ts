@@ -19,6 +19,7 @@
  * Strictly pure: no I/O, no clocks/randomness/env, no async, no module-level mutable state, regex literals only.
  */
 import type { CausalEdgeBinding, HostTranscriptEntry } from '../../composite-receipt.ts'
+import { isHttp2xx as is2xx } from '../fact-graph/predicates.ts'
 import { stepReadsState } from '../../oracle-invariants.ts'
 import { evaluateOriginParity, findPreMutationDeniedControl, hasDeniedControlFor, isPreCreationNonexistenceControl, normalizeGuardPath, originsAgree, readbackStateFingerprint } from '../../v8-oracle-families.ts'
 import { canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, selectStateTransitionPair, type HydratableEntry } from '../../v8-oracle-hydrate.ts'
@@ -27,7 +28,6 @@ const ABLATION_DENIED_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 40
 const ANON_ACTOR_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i
 const SEG_EXT_RE = /\.(?:json|xml|txt|html|yaml|yml|csv)$/
 const isFiniteTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts >= 0
-const is2xx = (st: number | null | undefined): boolean => typeof st === 'number' && st >= 200 && st < 300
 const isOk = is2xx
 const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim() : '')
 const normKey = (v: string | null | undefined): string => normStr(v).toLowerCase()

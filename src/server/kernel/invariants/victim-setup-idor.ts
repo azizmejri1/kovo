@@ -32,6 +32,7 @@
  * Strictly pure: type-only imports, zero Node/IO/clock/random/env/async, zero module-level mutable state.
  */
 import type { CompositeProofReceipt, HostTranscriptEntry, VerifiedEdgeResult } from '../../composite-receipt.ts'
+import { isHttp2xx as is2xx, isHttpAuthDenied } from '../fact-graph/predicates.ts'
 import { hasNextActionRequestDifferential, nextActionHeadersAgree as coreNextActionHeadersAgree, nextActionRequestBodiesAgree } from '../../core/http/next-flight.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, graphqlHasTypedTargetDenial, inspectGraphqlRequestSlots, isProtocolReadOperation, isSemanticDenial, isSemanticSuccess, protocolOperationsOverlapForPublicVeto, semanticHttpStatus, type DecodedRequest, type DecodedResponse, type ProtocolRequestInput, type ProtocolResponseInput } from '../../protocol/operation-ir.ts'
 
@@ -205,7 +206,6 @@ export interface VictimSetupIdorQualification {
 }
 
 const isFiniteTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts >= 0
-const is2xx = (st: number | null | undefined): boolean => typeof st === 'number' && st >= 200 && st < 300
 const actorOf = (e: HostTranscriptEntry): string | null => (e.actorPersona !== undefined ? e.actorPersona : (e.step.actor.handle ?? null))
 const normTenant = (t: string | null | undefined): string | null => { const s = t?.trim().toLowerCase() ?? ''; return s || null }
 const isNamedPersona = (a: string | null): a is string => Boolean(a && a.trim().length > 0 && !ANON_ACTOR_RE.test(a.trim()) && !a.trim().startsWith('cap:'))
@@ -747,7 +747,7 @@ export function evaluateVictimSetupIdorQualification(input: VictimSetupIdorInput
     const cFor404 = st === 404 && rawSt !== 404 ? { ...c, step: { ...c.step, status: 404 } } : c
     if (st === 404 && ((!isSibling && !isStrictlyBefore(setupEx, c)) || isPreCreation404(cFor404, isSibling ? c.entityId : (termEx.entityId ?? c.entityId), true))) return false
     const cRawActor = actorOf(c); if (cRawActor?.startsWith('cap:')) return false
-    if (isAnonActor(cRawActor)) return !sameExplicitTenant && isUnauthenticatedEntry(c) && (st === 401 || st === 403 || nextDenial || (st === 404 && !isSibling && isStrictlyBefore(setupEx, c)))
+    if (isAnonActor(cRawActor)) return !sameExplicitTenant && isUnauthenticatedEntry(c) && (isHttpAuthDenied(st) || nextDenial || (st === 404 && !isSibling && isStrictlyBefore(setupEx, c)))
     return helpers.sameCredIdentity(c, termEx) || helpers.sameAccount(c, termEx)
   })
   if (!deniedControl) {

@@ -7,6 +7,7 @@
  * (`signed-url-traversal.ts`) and `assessUnauthWriteMintVariant` below without semantic change.
  */
 import { carrierEchoesSignedUrlNeedles, normalizeRequestCarrier } from '../../proof-kernel/reflection.ts'
+import { isHttp2xx, isHttpAuthDenied } from '../fact-graph/predicates.ts'
 import {
   canonicalExchangeBody,
   canonicalRoutePath,
@@ -126,10 +127,10 @@ export function assessSignedUrlMintDifferential(input: {
 
   const ctlStatus = control.status
   const prbStatus = probe.status
-  const ctlIs2xx = ctlStatus !== null && ctlStatus >= 200 && ctlStatus < 300
+  const ctlOk2xx = isHttp2xx(ctlStatus)
   const ctlIs4xx = ctlStatus !== null && ctlStatus >= 400 && ctlStatus < 500
-  const prbIs2xx = prbStatus !== null && prbStatus >= 200 && prbStatus < 300
-  if (!prbIs2xx) {
+  const prbOk2xx = isHttp2xx(prbStatus)
+  if (!prbOk2xx) {
     return fail(
       'signed_url_probe_not_2xx',
       ['probe_2xx_signed_url'],
@@ -161,7 +162,7 @@ export function assessSignedUrlMintDifferential(input: {
   }
 
   // Variant A: Key-traversal differential (same-persona 2xx control vs 2xx probe)
-  if (ctlIs2xx && requestedVariant !== 'unauth_write_mint') return assessKeyTraversalVariant(ctx)
+  if (ctlOk2xx && requestedVariant !== 'unauth_write_mint') return assessKeyTraversalVariant(ctx)
 
   // Variant B: Unauthenticated privileged write-URL minting (anonymous 401/403 control on same route & body vs unauth 2xx probe)
   if (ctlIs4xx && requestedVariant !== 'key_traversal') return assessUnauthWriteMintVariant(ctx)
@@ -176,7 +177,7 @@ export function assessSignedUrlMintDifferential(input: {
 /** Variant B (`unauth_write_mint`) evaluator over an already gate-checked control/probe context. */
 function assessUnauthWriteMintVariant(ctx: SignedUrlMintContext): SignedUrlMintAssessment {
   const { control, probe, fail, ctlStatus, prbStatus, prbMethod, prbRoute, probeExtracted, nonEchoedProbeUrls } = ctx
-  const ctlIsAuthDenied = ctlStatus === 401 || ctlStatus === 403
+  const ctlIsAuthDenied = isHttpAuthDenied(ctlStatus)
   if (!ctlIsAuthDenied) {
     return fail(
       'signed_url_control_not_auth_denied',

@@ -12,14 +12,15 @@
 import { decodeProtocolRequest, decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import {
   detectShareOrGrantSignals, hasReflectionInRequest, isAuthDenied,
-  isNotFoundOutcome, isObjectIdKey, isSubstantiveSuccess,
+  isHttp2xx, isNotFoundOutcome, isObjectIdKey, isSubstantiveSuccess,
 } from './predicates.ts'
-import type {
-  BuildEvidenceFactGraphInput, ControlFact, EvidenceFactGraph, FactExchange, FactGraphIntegrity,
-  InterveningMutationFact, MintedCanaryFact, PublicVetoFact, RawFactExchangeInput, ReadbackFact,
+import {
+  isFactExchangeArm,
+  type BuildEvidenceFactGraphInput, type ControlFact, type EvidenceFactGraph, type FactExchange, type FactGraphIntegrity,
+  type InterveningMutationFact, type MintedCanaryFact, type PublicVetoFact, type RawFactExchangeInput, type ReadbackFact,
 } from './types.ts'
 
-const HTTP_SUCCESS_MIN = 200, HTTP_SUCCESS_MAX = 299, HTTP_ACCEPTED = 202
+const HTTP_ACCEPTED = 202
 const ANON_ACTOR_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i
 const AUTH_HDR_KEYS: ReadonlySet<string> = new Set([
   'authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'api-key',
@@ -189,7 +190,7 @@ function normalizeExchange(raw: RawFactExchangeInput): FactExchange {
     exchangeId: raw.exchangeId, seq: raw.seq,
     timestampMs: typeof raw.timestampMs === 'number' && Number.isFinite(raw.timestampMs) ? raw.timestampMs : null,
     origin, method, pathAndQuery, pathTemplate: dReq.key.pathTemplate, transport: dReq.transport, opId: dReq.opId,
-    operationKey: dReq.operationKey, isReadOperation: dReq.isReadOperation, arm: raw.arm ?? 'other',
+    operationKey: dReq.operationKey, isReadOperation: dReq.isReadOperation, arm: isFactExchangeArm(raw.arm) ? raw.arm : 'other',
     actorPersona, canonicalActor, tenant: normLower(raw.tenant), role: normLower(raw.role),
     isAnonymous: canonicalActor === null && !hasAuthHeaders, cleanSession: raw.cleanSession !== false,
     semanticOutcome: dRes.outcome, status, hasTypedDenialError, isSubstantive, isJobStub, isMasked,
@@ -239,15 +240,15 @@ export function buildEvidenceFactGraph(input: BuildEvidenceFactGraphInput): Evid
         canonicalActor: ex.canonicalActor, tenant: ex.tenant, objectIds: ex.objectIds, isSubstantive: ex.isSubstantive, isNotFound: isNotFoundOutcome(ex),
       }))
     }
-    const isHttp2xx = ex.status !== null && ex.status >= HTTP_SUCCESS_MIN && ex.status <= HTTP_SUCCESS_MAX
-    if (ex.isAnonymous && isHttp2xx && (isSubstantiveSuccess(ex) || (ex.semanticOutcome === 'ok' && ex.isSubstantive))) {
+    const ok2xx = isHttp2xx(ex.status)
+    if (ex.isAnonymous && ok2xx && (isSubstantiveSuccess(ex) || (ex.semanticOutcome === 'ok' && ex.isSubstantive))) {
       publicVetoes.push(Object.freeze({
         exchangeId: ex.exchangeId, seq: ex.seq, origin: ex.origin, transport: ex.transport,
         operationKey: ex.operationKey, objectIds: ex.objectIds, isSubstantive: ex.isSubstantive,
       }))
     }
     const cleanRefusal = (ex.semanticOutcome === 'denied' || ex.semanticOutcome === 'not_found' || ex.semanticOutcome === 'invalid') && !ex.isSubstantive
-    if (!ex.isReadOperation && isHttp2xx && !cleanRefusal) {
+    if (!ex.isReadOperation && ok2xx && !cleanRefusal) {
       const grantSignals = Object.freeze(detectShareOrGrantSignals(ex, false))
       interveningMutations.push(Object.freeze({
         exchangeId: ex.exchangeId, seq: ex.seq, origin: ex.origin, operationKey: ex.operationKey, actorPersona: ex.actorPersona,
