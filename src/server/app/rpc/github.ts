@@ -1,4 +1,5 @@
 /** RPC handlers for the GitHub connector: auth status, device flow, PAT, repo listing + sync (`src/actions.ts`). */
+import { recordGithubConnectedTelemetry, recordReposConnectedTelemetry } from '../../orchestration/telemetry/telemetry-hooks.ts'
 import type { ActionContext } from '../action-context.ts'
 
 function getGithubStatus({ store, vcs }: ActionContext) {
@@ -15,7 +16,9 @@ async function startDeviceFlow({ store, vcs }: ActionContext, data: { clientId?:
 
 async function pollDeviceFlow({ store, vcs }: ActionContext, data: { flowId: string }) {
   const db = store()
-  return vcs.pollDeviceFlow(data.flowId, { dataDir: db.directory })
+  const result = await vcs.pollDeviceFlow(data.flowId, { dataDir: db.directory })
+  if (result.status === 'authorized') recordGithubConnectedTelemetry(db)
+  return result
 }
 
 function cancelDeviceFlow({ vcs }: ActionContext, data: { flowId: string }) {
@@ -27,6 +30,7 @@ async function saveGithubToken({ store, vcs }: ActionContext, data: { token: str
   vcs.saveToken(db.directory, data.token)
   try {
     const listed = await vcs.listRepos({ dataDir: db.directory })
+    recordGithubConnectedTelemetry(db)
     return {
       status: vcs.authStatus(db.directory),
       repos: listed.repos,
@@ -73,6 +77,7 @@ async function syncGithubRepositories({ store, vcs }: ActionContext, data: { pro
     dataDir: db.directory,
     cloneDir: vcs.reposDir(db.directory, data.projectId),
   })
+  if (synced.length > 0) recordReposConnectedTelemetry(db, synced.length)
   let specsImported = 0
   let dependenciesExtracted = 0
   const warnings: string[] = []

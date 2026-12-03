@@ -12,6 +12,7 @@ import {
   setModelProfileEnabled,
 } from '../../runtime/llm/model-settings.ts'
 import * as tables from '../../storage/schema.ts'
+import { recordModelConfiguredTelemetry } from '../../orchestration/telemetry/telemetry-hooks.ts'
 import type { Store } from '../../store.ts'
 import type { ActionContext } from '../action-context.ts'
 
@@ -31,8 +32,9 @@ async function testModel({ execution }: ActionContext, data: ProviderSettingsInp
   return result
 }
 
-async function saveModel({ execution }: ActionContext, data: ProviderSettingsInput) {
+async function saveModel({ store, execution }: ActionContext, data: ProviderSettingsInput) {
   const result = await saveModelProfile(data)
+  if (data.enabled) recordModelConfiguredTelemetry(store(), data)
   execution().wake()
   return result
 }

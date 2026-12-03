@@ -613,6 +613,8 @@ jobs:
       release_tag: ${{ needs.prepare.outputs.version }}
       ref: ${{ needs.prepare.outputs.sha }}
       publish_latest: ${{ needs.prepare.outputs.publish_latest == 'true' }}
+    secrets:
+      KOVO_POSTHOG_KEY: ${{ secrets.KOVO_POSTHOG_KEY }}
 
   # Promote-by-digest (~15s, zero rebuild): re-tag the EXACT promote_from multi-arch manifests that
   # already passed candidate-smoke + the live release smoke. SBOM/provenance attestations are bound

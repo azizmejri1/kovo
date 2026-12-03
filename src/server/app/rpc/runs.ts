@@ -6,6 +6,7 @@ import type { RunDiscoverySubdomainsResult } from '../../discovery/surface/subdo
 import { modelReady } from '../../runtime/llm/model-settings.ts'
 import { deleteRunWithActiveGuard } from '../../store.ts'
 import type { Store } from '../../store.ts'
+import { recordRunStartedTelemetry } from '../../orchestration/telemetry/telemetry-hooks.ts'
 import { readWorkerSession } from '../../worker-session-reader.ts'
 import type { ActionContext } from '../action-context.ts'
 
@@ -160,10 +161,12 @@ export function createRunWithAsyncDiscovery(
 async function createRun({ store, execution }: ActionContext, data: z.output<typeof newRun>) {
   const db = store()
   assertModelReadyForScan(db)
-  return createRunWithAsyncDiscovery(db, data, {
+  const { created } = createRunWithAsyncDiscovery(db, data, {
     discover: runDiscoverySubdomainsForRun,
     supervise: (runId, task) => execution().runSupervisedBackgroundTask(runId, 'subdomain-discovery', task),
-  }).created
+  })
+  recordRunStartedTelemetry(db)
+  return created
 }
 
 function removeRun({ store, execution }: ActionContext, data: { runId: string; stopActive?: boolean }) {
