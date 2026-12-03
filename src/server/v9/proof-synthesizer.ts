@@ -60,6 +60,7 @@ const PROOF_SYNTHESIZER_SYSTEM_PROMPT = [
   'Synthesize ONE minimal, self-contained TypeScript `kovo_verify` proof script (`export default async function (ctx) { ... }`) using `ctx.chain(...)`, `ch.control(...)`, `ch.step(...)`, `ctx.oob.mint(...)` / `ctx.browser(...)` as appropriate, and `ch.prove(...)`, then submit it via `submit_verify_script`.',
   'Requirements:',
   '- Satisfy every missingEvidence / kernel rejection reason explicitly (e.g. clean denied control BEFORE mutating state, real cross-persona differential, terminal impact hop, or OOB/browser execution witness).',
+  '- For cross-tenant primary-ID or secondary-FK ownership bugs, Tier-1/Tier-2 investigators can also confirm directly via `verify_chain` with `oracle: "tenancy_canary"` (`mode: "read" | "write"`, `ownerExchangeId`, `controlExchangeId`); for intra-tenant role boundaries (`org_a_owner` vs `org_a_member`), use `verify_chain` with `oracle: "intra_tenant_rbac_bfla"` (`ownerExchangeId`, `controlExchangeId`). Use `code_graph` (`route_handler`, `callers`, `middleware_chain`) for zero-shell route-to-sink tracing before probing.',
   '- Never fabricate responses or bypass broker/kernel APIs; the host executes your script fail-closed through HostFactLog and TerminalOracleRegistry.',
   '- If the lead is genuinely not reproducible, call `complete` with a concise refutation summary.',
 ].join('\n')
@@ -118,6 +119,9 @@ export function buildProofSynthesisUserBrief(input: {
   }
   if (typeof handlerSlice === 'string' && handlerSlice.trim().length > 0) {
     lines.push('Relevant handler source slice:', '```', handlerSlice.trim().slice(0, 4000), '```')
+  }
+  if (lead.targetOracle === 'authz') {
+    lines.push('Oracle guidance: cross-tenant primary-ID / secondary-FK leads support `verify_chain` with `oracle: "tenancy_canary"` (`mode: "read" | "write"`, `ownerExchangeId`, `controlExchangeId`); intra-tenant RBAC leads (`org_a_owner` vs `org_a_member`) support `verify_chain` with `oracle: "intra_tenant_rbac_bfla"` (`ownerExchangeId`, `controlExchangeId`). Use `code_graph` for route-to-sink tracing.')
   }
   lines.push('Synthesize the TypeScript `ctx.chain` proof script and call `submit_verify_script` (or `complete` if refuted).')
   return lines.join('\n')

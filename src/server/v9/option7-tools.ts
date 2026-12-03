@@ -34,7 +34,8 @@ import {
   buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord,
   JOB_HANDLE_KEYS, normalizeHttpOriginAndPath, sanitizeQueryRecord, SIGNED_URL_KEYS, summarizeText, type GridCapabilityTransport,
 } from './option7-helpers.ts'
-import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport, Option7RaceTransport, RawResponseCapture } from './option7-coordinator.ts'
+import type { LiveTenancyOracleId, LiveTenancyVerifyMode, VerifyChainOracleHints, VerifyChainPreflightRejectEvent, VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
+import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport, Option7RaceTransport, Option7VerifyRequest, RawResponseCapture } from './option7-coordinator.ts'
 
 export type { GridCapabilityTransport, MintedCapabilityKind } from './option7-helpers.ts'
 
@@ -732,22 +733,26 @@ function pickInvariantForDraft(asset: CrownJewelAsset, draft: CompiledReplayDraf
   return asset.invariants[0]!
 }
 
-async function executeVerifyChain(
-  ctx: Option7ToolContext,
-  branchId: string,
-  asset: CrownJewelAsset,
-  action: Extract<InvestigatorAction, { tool: 'verify_chain' }>,
-): Promise<string> {
-  if (ctx.exchanges.length === 0) return toolErrorSummary('verify_chain', 'NO_RECORDED_EXCHANGES', 'verify_chain: no recorded exchanges to compile yet', 'Send HTTP probes via http_send before calling verify_chain.')
-  if (asset.invariants.length === 0) return toolErrorSummary('verify_chain', 'NO_INVARIANTS', 'verify_chain: asset has no falsifiable invariants', 'Complete this asset or switch to an asset with security invariants.')
+type VerifyChainActionInput = Extract<InvestigatorAction, { tool: 'verify_chain' }> & {
+  readonly oracle?: string; readonly mode?: string; readonly ownerExchangeId?: string; readonly controlExchangeId?: string
+}
+
+async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, rawAction: Extract<InvestigatorAction, { tool: 'verify_chain' }>): Promise<string> {
+  const action = rawAction as VerifyChainActionInput
+  const oracle: LiveTenancyOracleId | undefined = action.oracle === 'tenancy_canary' || action.oracle === 'intra_tenant_rbac_bfla' ? action.oracle : undefined
+  const mode: LiveTenancyVerifyMode | undefined = action.mode === 'read' || action.mode === 'write' || action.mode === 'delete' ? action.mode : undefined
+  const ownerExId = typeof action.ownerExchangeId === 'string' && action.ownerExchangeId.trim().length > 0 ? action.ownerExchangeId.trim() : undefined
+  const ctrlExId = typeof action.controlExchangeId === 'string' && action.controlExchangeId.trim().length > 0 ? action.controlExchangeId.trim() : undefined
+  const emitPreflight = (failedStage: VerifyChainPreflightRejectEvent['failedStage'], errorCode: string, terminalExchangeId?: string): void => {
+    try { (ctx.deps.verifier as VerifyChainPreflightSink).onPreflightReject?.({ assetId: asset.assetId, failedStage, rejectedBy: 'option7_preflight', errorCode, ...(terminalExchangeId ? { terminalExchangeId: ctx.resolveHostExchangeId(terminalExchangeId) } : {}), ...(oracle ? { oracleId: oracle } : {}) }) } catch { /* telemetry never aborts tool */ }
+  }
+  if (ctx.exchanges.length === 0) { emitPreflight('preflight_no_recorded_exchanges', 'NO_RECORDED_EXCHANGES'); return toolErrorSummary('verify_chain', 'NO_RECORDED_EXCHANGES', 'verify_chain: no recorded exchanges to compile yet', 'Send HTTP probes via http_send before calling verify_chain.') }
+  if (asset.invariants.length === 0) { emitPreflight('preflight_no_invariants', 'NO_INVARIANTS'); return toolErrorSummary('verify_chain', 'NO_INVARIANTS', 'verify_chain: asset has no falsifiable invariants', 'Complete this asset or switch to an asset with security invariants.') }
   const rawTerm = typeof action.terminalExchangeId === 'string' ? action.terminalExchangeId.trim() : ''
   const matchedTerm = rawTerm.length > 0 && ctx.exchanges.some(ex => ex.exchangeId === rawTerm) ? rawTerm : undefined
   const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, matchedTerm)
-  if (non2xx !== null) return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) })
-  const input: CausalChainCompileInput = {
-    brokerExchanges: [...ctx.exchanges], capabilityNodes: [...ctx.capabilityNodes],
-    ...(matchedTerm ? { terminalExchangeId: matchedTerm } : {}),
-  }
+  if (non2xx !== null) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', non2xx.exchangeId); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) }) }
+  const input: CausalChainCompileInput = { brokerExchanges: [...ctx.exchanges], capabilityNodes: [...ctx.capabilityNodes], ...(matchedTerm ? { terminalExchangeId: matchedTerm } : {}) }
   const options: CausalAutoCompilerOptions = { maxDepth: ctx.compiler.maxDepth }
   const compileDraft = ctx.deps.draftCompiler ?? ((draftInput: CausalChainCompileInput, draftOptions?: CausalAutoCompilerOptions) => compileCausalReplayDraft(draftInput, draftOptions ?? options))
   let draft: CompiledReplayDraft
@@ -756,12 +761,9 @@ async function executeVerifyChain(
   } catch (err) {
     if (matchedTerm) ctx.markExchangeVerified(matchedTerm)
     if (err instanceof CausalAutoCompileError) {
+      emitPreflight('preflight_causal_compile_failed', err.code, matchedTerm)
       const nextActionHint = buildVerifyRecoveryHint(err.message)
-      return outcomeSummary({
-        ok: false, errorCode: err.code, compiled: false, code: err.code, message: err.message,
-        hint: nextActionHint ?? 'Record a valid differential or multi-hop exchange sequence before calling verify_chain.',
-        ...(nextActionHint !== undefined ? { nextActionHint } : {}),
-      })
+      return outcomeSummary({ ok: false, errorCode: err.code, compiled: false, code: err.code, message: err.message, hint: nextActionHint ?? 'Record a valid differential or multi-hop exchange sequence before calling verify_chain.', ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
     }
     throw err
   }
@@ -770,17 +772,17 @@ async function executeVerifyChain(
   ctx.counts.autoCompiledDrafts += 1
   const draftId = `draft_${ctx.counts.autoCompiledDrafts}`
   const verifyCap = checkControlLessVerifyCap(ctx.verifyDedup, draft)
-  if (verifyCap.blocked) {
-    return outcomeSummary({ compiled: true, draftId, verified: false, cachedDenial: true, attackerProvenanceRejects: verifyCap.count, reason: verifyCap.lastReason, nextActionHint: verifyCap.hint })
-  }
+  if (verifyCap.blocked) { emitPreflight('preflight_control_less_verify_cap', 'CONTROL_LESS_VERIFY_CAP', draft.terminal.exchangeId); return outcomeSummary({ compiled: true, draftId, verified: false, cachedDenial: true, attackerProvenanceRejects: verifyCap.count, reason: verifyCap.lastReason, nextActionHint: verifyCap.hint }) }
   const structuralCap = checkStructuralVerifyRejectCap(ctx.verifyDedup, draft)
-  if (structuralCap.blocked) {
-    return outcomeSummary({ compiled: true, draftId, verified: false, cachedDenial: true, structuralRejects: structuralCap.count, reason: structuralCap.lastReason, nextActionHint: structuralCap.hint })
-  }
+  if (structuralCap.blocked) { emitPreflight('preflight_structural_verify_cap', 'STRUCTURAL_VERIFY_REJECT_CAP', draft.terminal.exchangeId); return outcomeSummary({ compiled: true, draftId, verified: false, cachedDenial: true, structuralRejects: structuralCap.count, reason: structuralCap.lastReason, nextActionHint: structuralCap.hint }) }
   ctx.enqueueBranchHint(branchId, renderCompiledDraftHint(draft))
   const terminalExchange = ctx.exchanges.find(exchange => exchange.exchangeId === draft.terminal.exchangeId)
   const invariant = pickInvariantForDraft(asset, draft, action.invariant, terminalExchange?.isRaceBurst === true)
-  const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport })
+  const oracleHints: VerifyChainOracleHints | undefined = (oracle || mode || ownerExId || ctrlExId)
+    ? { ...(oracle ? { oracle } : {}), ...(mode ? { mode } : {}), ...(ownerExId ? { ownerExchangeId: ctx.resolveHostExchangeId(ownerExId) } : {}), ...(ctrlExId ? { controlExchangeId: ctx.resolveHostExchangeId(ctrlExId) } : {}), terminalExchangeId: ctx.resolveHostExchangeId(draft.terminal.exchangeId) }
+    : undefined
+  const verifyReq: Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints } = { draft, asset, invariant, replay: ctx.deps.transport, ...(oracleHints ? { oracleHints } : {}) }
+  const verdict = await ctx.deps.verifier(verifyReq)
   const principalId = terminalExchange?.personaId ?? 'unknown'
   if (!verdict.verified) {
     const rec = recordControlLessVerifyRejection(ctx.verifyDedup, verifyCap.key, verifyCap.controlLess, verdict.reason)
