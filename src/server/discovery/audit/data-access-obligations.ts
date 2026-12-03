@@ -22,9 +22,23 @@ import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveDataAccessObligationScanBudgets, type DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
-import type { OrmAccessSite, OrmScopingAnomaly } from '../../v9/sibling-guard-diff.ts'
 
-export type { OrmAccessSite } from '../../v9/sibling-guard-diff.ts'
+/** One ORM data-access site (input to the query-scoping sibling diff, `v9/sibling-guard-diff.ts#diffOrmQueryScoping`). */
+export interface OrmAccessSite {
+  readonly model: string; readonly file: string; readonly line: number; readonly enclosingSymbol: string
+  readonly op: 'read' | 'write' | 'delete'; readonly language: string
+  /** Tenant / owner stems (`organization`, `team`, `workspace`, ...) present in the site's query filter. */
+  readonly tenantPredicates: readonly string[]
+}
+
+/** A site with no tenant predicate whose sibling sites on the same model mostly scope by a tenant / owner key. */
+export interface OrmScopingFinding {
+  readonly model: string; readonly file: string; readonly line: number; readonly enclosingSymbol: string; readonly op: OrmAccessSite['op']; readonly language: string
+  /** Tenant stems the scoped sibling sites constrain on that this site omits (most common first). */
+  readonly missingPredicates: readonly string[]
+  readonly cohort: { readonly withScope: number; readonly total: number }
+  readonly siblingExamples: ReadonlyArray<{ readonly file: string; readonly line: number; readonly tenantPredicates: readonly string[] }>
+}
 export type ObligationLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'java'
 export type DataAccessObligationKind = 'unscoped_entity_lookup' | 'unverified_secondary_fk_binding' | 'permissive_schema_mass_assignment'
 export type ObligationSeverity = 'high' | 'medium' | 'low'
@@ -441,7 +455,7 @@ export function parseGraphqlSdlOperations(text: string, file: string): GraphqlSd
 
 const SEVERITY_ORDER: Readonly<Record<ObligationSeverity, number>> = { high: 0, medium: 1, low: 2 }
 
-function siblingObligation(a: OrmScopingAnomaly): DataAccessObligation {
+function siblingObligation(a: OrmScopingFinding): DataAccessObligation {
   const lang = (['typescript', 'python', 'ruby', 'go', 'java'] as const).find(l => l === a.language) ?? 'typescript'
   return {
     id: obligationId('unscoped_entity_lookup', a.file, a.line, a.model), language: lang, kind: 'unscoped_entity_lookup', model: a.model, file: a.file, line: a.line,
@@ -459,7 +473,7 @@ export function collectDataAccessObligations(repoRoot: string, opts: {
   readonly adapters: readonly OrmObligationAdapter[]; readonly budgets?: DataAccessObligationScanBudgets
   readonly env?: Readonly<Record<string, string | undefined>>; readonly signal?: AbortSignal
   /** ORM query-scoping sibling diff (`v9/sibling-guard-diff.ts#diffOrmQueryScoping`), injected by the composition root. */
-  readonly scopingDiff?: (sites: readonly OrmAccessSite[]) => readonly OrmScopingAnomaly[]
+  readonly scopingDiff?: (sites: readonly OrmAccessSite[]) => readonly OrmScopingFinding[]
 }): DataAccessObligationReport {
   const startedAt = Date.now(), budgets = opts.budgets ?? resolveDataAccessObligationScanBudgets({ env: opts.env })
   const index = buildRepoSourceIndex(repoRoot, budgets)

@@ -21,6 +21,7 @@
  * routes without a privileged sink are never flagged; cohorts need >= {@link MIN_SIBLINGS} comparable siblings.
  * Pure function over structured records; no I/O; no prose parsing.
  */
+import type { OrmAccessSite, OrmScopingFinding } from '../discovery/audit/data-access-obligations.ts'
 import type { GuardRole, StaticConfigSignal, StaticRouteEntry, StaticSinkHit, StaticSinkTag } from './static-route-matrix.ts'
 
 export type SiblingGuardAnomalyType =
@@ -293,21 +294,10 @@ export function diffSiblingGuards(routes: readonly StaticRouteEntry[], appSignal
 // ---- v10 ORM query-scoping sibling diff (data-access sites, any language) ----------------------------------
 
 /** One ORM data-access site on model `model`; `tenantPredicates` are the tenant stems its filter constrains on. */
-export interface OrmAccessSite {
-  readonly model: string; readonly file: string; readonly line: number; readonly enclosingSymbol: string
-  readonly op: 'read' | 'write' | 'delete'; readonly language: string
-  /** Tenant / owner stems (`organization`, `team`, `workspace`, ...) present in the site's query filter. */
-  readonly tenantPredicates: readonly string[]
-}
+export type { OrmAccessSite } from '../discovery/audit/data-access-obligations.ts'
 
-export interface OrmScopingAnomaly {
-  readonly id: string; readonly type: 'unscoped_query_vs_siblings'; readonly model: string; readonly file: string; readonly line: number
-  readonly enclosingSymbol: string; readonly op: OrmAccessSite['op']; readonly language: string
-  /** Tenant stems the scoped sibling sites constrain on that this site omits (most common first). */
-  readonly missingPredicates: readonly string[]
-  readonly cohort: { readonly withScope: number; readonly total: number }
-  readonly siblingExamples: ReadonlyArray<{ readonly file: string; readonly line: number; readonly tenantPredicates: readonly string[] }>
-}
+/** ORM query-scoping anomaly (the obligation graph's {@link OrmScopingFinding} plus a stable id and anomaly type). */
+export interface OrmScopingAnomaly extends OrmScopingFinding { readonly id: string; readonly type: 'unscoped_query_vs_siblings' }
 
 /**
  * Generalized sibling diff over ORM query scoping: flag a data-access site on model `M` whose filter carries no tenant
