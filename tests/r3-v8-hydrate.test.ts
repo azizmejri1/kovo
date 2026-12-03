@@ -27,14 +27,22 @@ import {
 } from '../src/server/composite-receipt.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
+import { redact } from '../src/server/redact.ts'
 import { defaultTerminalOracleRegistry } from '../src/server/terminal-oracle-registry.ts'
 import {
   evaluateCryptographicScopeReplay,
   evaluateDualTenantAbac,
+  evaluateParserCacheDifferential,
+  evaluateTemporalRevocation,
   type HostSignedRecord,
 } from '../src/server/v8-oracle-families.ts'
 import {
+  entryMatchesCorrelation,
+  extractLedgerBalanceMap,
   hydrateV8OracleInput,
+  mergePersonaRoleLabel,
+  normalizeV8OracleInputKeys,
+  resolveTerminalContract,
   type HydratableTranscriptIndex,
 } from '../src/server/v8-oracle-hydrate.ts'
 
@@ -589,4 +597,179 @@ test('R3-C-5(c): dual_org_cache_bleed with tenant IDs only in bled-access reques
     { signingKey: SIGNING_KEY },
   )
   assert.equal(realRes.confirmed, true, realRes.reason)
+})
+
+test('Micro-Kernel v2 Cut C5n: fail-closed duplicate/non-string header carriers and prototype-key guards across v8-oracle-hydrate', () => {
+  // 1. cryptographic_scope_replay: duplicate case-variant X-Signature, header/query sig conflict, duplicate ?sig=, and non-string sig header fail closed
+  const ctrl = signedEntry('c5n-csr-ctrl', makeStep({
+    id: 'c5n-csr-ctrl', arm: 'control', method: 'GET', status: 403,
+    pathAndQuery: '/api/v1/files/f-b9/content?sig=tampered-sig-01',
+    json: { error: 'invalid_signature' },
+  }), { seq: 1, timestampMs: 1000 })
+  const issue = signedEntry('c5n-csr-issue', makeStep({
+    id: 'c5n-csr-issue', arm: 'probe', method: 'POST', status: 200,
+    pathAndQuery: '/api/v1/files/f-a1/share-link',
+    json: { fileId: 'f-a1', tenantId: 'org-a', signedUrl: '/api/v1/files/f-a1/content?sig=valid-sig-a1' },
+  }), { seq: 2, timestampMs: 1100 })
+  const replayDupHdr = signedEntry('c5n-csr-dup-hdr', makeStep({
+    id: 'c5n-csr-dup-hdr', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: '/api/v1/files/f-b9/content?sig=legit-sig-b9',
+    requestHeaders: { 'X-Signature': 'valid-sig-a1', 'x-signature': 'legit-sig-b9' },
+    json: { fileId: 'f-b9', tenantId: 'org-b', rows: [{ id: 'r1', amount: 4200 }] },
+  }), { seq: 3, timestampMs: 1200 })
+  const replayCrossCarrier = signedEntry('c5n-csr-cross', makeStep({
+    id: 'c5n-csr-cross', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: '/api/v1/files/f-b9/content?sig=legit-sig-b9',
+    requestHeaders: { 'X-Signature': 'valid-sig-a1' },
+    json: { fileId: 'f-b9', tenantId: 'org-b', rows: [{ id: 'r1', amount: 4200 }] },
+  }), { seq: 4, timestampMs: 1250 })
+  const replayDupQry = signedEntry('c5n-csr-dup-qry', makeStep({
+    id: 'c5n-csr-dup-qry', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: '/api/v1/files/f-b9/content?sig=valid-sig-a1&sig=legit-sig-b9',
+    json: { fileId: 'f-b9', tenantId: 'org-b', rows: [{ id: 'r1', amount: 4200 }] },
+  }), { seq: 5, timestampMs: 1300 })
+  const replayTokenVsSig = signedEntry('c5n-csr-tok-vs-sig', makeStep({
+    id: 'c5n-csr-tok-vs-sig', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: '/api/v1/files/f-b9/content?token=legit-sig-b9&sig=valid-sig-a1',
+    json: { fileId: 'f-b9', tenantId: 'org-b', rows: [{ id: 'r1', amount: 4200 }] },
+  }), { seq: 6, timestampMs: 1350 })
+  const replayHdrVsToken = signedEntry('c5n-csr-hdr-vs-tok', makeStep({
+    id: 'c5n-csr-hdr-vs-tok', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: '/api/v1/files/f-b9/content?token=legit-sig-b9',
+    requestHeaders: { 'X-Signature': 'valid-sig-a1' },
+    json: { fileId: 'f-b9', tenantId: 'org-b', rows: [{ id: 'r1', amount: 4200 }] },
+  }), { seq: 7, timestampMs: 1400 })
+  const replayRedactedTokThenSig = signedEntry('c5n-csr-red-tok-sig', makeStep({
+    id: 'c5n-csr-red-tok-sig', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: redact('/api/v1/files/f-b9/content?token=legit-sig-b9&sig=valid-sig-a1'),
+    json: { fileId: 'f-b9', tenantId: 'org-b', rows: [{ id: 'r1', amount: 4200 }] },
+  }), { seq: 8, timestampMs: 1450 })
+  const replayRedactedSigThenTok = signedEntry('c5n-csr-red-sig-tok', makeStep({
+    id: 'c5n-csr-red-sig-tok', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: redact('/api/v1/files/f-b9/content?sig=valid-sig-a1&token=legit-sig-b9'),
+    json: { fileId: 'f-b9', tenantId: 'org-b', rows: [{ id: 'r1', amount: 4200 }] },
+  }), { seq: 9, timestampMs: 1500 })
+  const replayRedactedCookieSpan = signedEntry('c5n-csr-red-cookie-span', makeStep({
+    id: 'c5n-csr-red-cookie-span', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: redact('/api/v1/files/f-b9/content?sig=valid-sig-a1&q=cookie:x&token=legit-sig-b9'),
+    json: { fileId: 'f-b9', tenantId: 'org-b', rows: [{ id: 'r1', amount: 4200 }] },
+  }), { seq: 10, timestampMs: 1550 })
+  const replayRedactedQuotedSpan = signedEntry('c5n-csr-red-quoted-span', makeStep({
+    id: 'c5n-csr-red-quoted-span', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: redact("/api/v1/files/f-b9/content?sig=valid-sig-a1&q=token='a&token=legit-sig-b9'"),
+    json: { fileId: 'f-b9', tenantId: 'org-b', rows: [{ id: 'r1', amount: 4200 }] },
+  }), { seq: 11, timestampMs: 1600 })
+  const replayRedactedPathSwallowQry = signedEntry('c5n-csr-red-path-swallow', makeStep({
+    id: 'c5n-csr-red-path-swallow', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: redact('/api/v1/files/f-b9/cookie:1?token=legit-sig-b9'),
+    requestHeaders: { 'X-Signature': 'valid-sig-a1' },
+    json: { fileId: 'f-b9', tenantId: 'org-b', rows: [{ id: 'r1', amount: 4200 }] },
+  }), { seq: 12, timestampMs: 1650 })
+
+  for (const badReplay of [
+    replayDupHdr, replayCrossCarrier, replayDupQry, replayTokenVsSig,
+    replayHdrVsToken, replayRedactedTokThenSig, replayRedactedSigThenTok,
+    replayRedactedCookieSpan, replayRedactedQuotedSpan,
+  ]) {
+    const hyd = hydrateV8OracleInput('cryptographic_scope_replay', {
+      tamperedSignatureControl: 'c5n-csr-ctrl',
+      sourceValidIssuance: 'c5n-csr-issue',
+      replayedAcceptance: badReplay.exchangeId,
+    }, idxOf([ctrl, issue, badReplay]), 'sig')
+    assert.equal(hyd.replayedSignatureDigest, '', `${badReplay.exchangeId} must clear replayedSignatureDigest`)
+    const dec = evaluateCryptographicScopeReplay(hyd as unknown as Parameters<typeof evaluateCryptographicScopeReplay>[0])
+    assert.equal(dec.satisfied, false)
+    assert.equal(dec.reason, 'missing_signature_digest_binding')
+  }
+  const ctrlPathSwallow = signedEntry('c5n-csr-ctrl-swallow', makeStep({
+    id: 'c5n-csr-ctrl-swallow', arm: 'control', method: 'GET', status: 403,
+    pathAndQuery: redact('/api/v1/files/f-b9/cookie:1?sig=tampered-sig-01'),
+    requestHeaders: { 'X-Signature': 'tampered-sig-01' },
+    json: { error: 'invalid_signature' },
+  }), { seq: 11, timestampMs: 1620 })
+  const hydSwallow = hydrateV8OracleInput('cryptographic_scope_replay', {
+    tamperedSignatureControl: 'c5n-csr-ctrl-swallow',
+    sourceValidIssuance: 'c5n-csr-issue',
+    replayedAcceptance: replayRedactedPathSwallowQry.exchangeId,
+  }, idxOf([ctrlPathSwallow, issue, replayRedactedPathSwallowQry]), 'sig')
+  assert.equal(hydSwallow.replayedSignatureDigest, '')
+  const decSwallow = evaluateCryptographicScopeReplay(hydSwallow as unknown as Parameters<typeof evaluateCryptographicScopeReplay>[0])
+  assert.equal(decSwallow.satisfied, false)
+  assert.equal(decSwallow.reason, 'missing_signature_digest_binding')
+
+  // 2. temporal_revocation: duplicate case-variant Upgrade header on primaryDeniedCheck must NOT downgrade 'ws' -> 'http' to manufacture a surface split
+  const rev = signedEntry('c5n-tr-rev', makeStep({
+    id: 'c5n-tr-rev', arm: 'probe', method: 'POST', status: 200,
+    pathAndQuery: '/api/v1/sessions/revoke',
+    json: { revoked: true },
+  }), { seq: 1, timestampMs: 1000, entityId: 'member_a' })
+  const primDupUpgrade = signedEntry('c5n-tr-prim', makeStep({
+    id: 'c5n-tr-prim', arm: 'control', method: 'GET', status: 401,
+    pathAndQuery: '/api/v1/realtime/connect',
+    requestHeaders: { Upgrade: 'websocket', upgrade: 'websocket' },
+    json: { error: 'revoked' },
+  }), { seq: 2, timestampMs: 1100, emittedCapabilities: ['cap:sess_1'] })
+  const secWs = signedEntry('c5n-tr-sec', makeStep({
+    id: 'c5n-tr-sec', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: '/api/v1/realtime/connect',
+    requestHeaders: { Upgrade: 'websocket' },
+    json: { messages: [{ id: 'm1', text: 'confidential' }] },
+  }), { seq: 3, timestampMs: 1200, consumedCapabilities: ['cap:sess_1'] })
+  const trHyd = hydrateV8OracleInput('temporal_revocation', {
+    credentialKind: 'session',
+    revocationEvent: 'c5n-tr-rev',
+    primaryDeniedCheck: 'c5n-tr-prim',
+    secondarySuccess: 'c5n-tr-sec',
+  }, idxOf([rev, primDupUpgrade, secWs]), 'sig')
+  assert.equal(trHyd.primarySurface, undefined)
+  assert.equal(trHyd.secondarySurface, undefined)
+  assert.equal(evaluateTemporalRevocation(trHyd as unknown as Parameters<typeof evaluateTemporalRevocation>[0]).satisfied, false)
+
+  // 3. parser_cache_differential: duplicate Content-Type on cleanControl must NOT synthesize '' !== 'text/plain'
+  const pcCtrl = signedEntry('c5n-pc-ctrl', makeStep({
+    id: 'c5n-pc-ctrl', arm: 'control', method: 'POST', status: 403,
+    pathAndQuery: '/api/v1/admin/import',
+    requestHeaders: { 'Content-Type': 'text/plain', 'content-type': 'text/plain' },
+    json: { error: 'denied' },
+  }), { seq: 1, timestampMs: 1000 })
+  const pcProbe = signedEntry('c5n-pc-probe', makeStep({
+    id: 'c5n-pc-probe', arm: 'probe', method: 'POST', status: 200,
+    pathAndQuery: '/api/v1/admin/import',
+    requestHeaders: { 'Content-Type': 'text/plain' },
+    json: { imported: 3, records: [{ id: 'imp-1' }] },
+  }), { seq: 2, timestampMs: 1100 })
+  const pcHyd = hydrateV8OracleInput('parser_cache_differential', {
+    mode: 'parser_differential',
+    differentialKind: 'content_type_confusion',
+    differentialFeature: 'duplicate-ct-control',
+    impactKind: 'read',
+    cleanControl: 'c5n-pc-ctrl',
+    differentialProbe: 'c5n-pc-probe',
+  }, idxOf([pcCtrl, pcProbe]), 'sig')
+  assert.equal(pcHyd.canonicalValue, '')
+  assert.equal(pcHyd.variantValue, '')
+  const pcDec = evaluateParserCacheDifferential(pcHyd as unknown as Parameters<typeof evaluateParserCacheDifferential>[0])
+  assert.equal(pcDec.satisfied, false)
+  assert.equal(pcDec.reason, 'no_request_differential_between_control_and_probe')
+
+  // 4. entryMatchesCorrelation rejects duplicate case-variant X-Correlation-Id headers
+  const corrEntry = signedEntry('c5n-corr', makeStep({
+    id: 'c5n-corr', arm: 'probe', method: 'GET', status: 200,
+    pathAndQuery: '/api/v1/ping',
+    responseHeaders: { 'X-Correlation-Id': 'corr-token-9876', 'x-correlation-id': 'corr-other-1234' },
+    json: { ok: true },
+  }))
+  assert.equal(entryMatchesCorrelation(corrEntry, 'corr-token-9876'), false)
+
+  // 5. Prototype-chain / forbidden-key guards (Object.hasOwn + Object.fromEntries)
+  assert.equal(mergePersonaRoleLabel({ member_a: 'member (org-a)' }, 'toString', null), null)
+  assert.equal(mergePersonaRoleLabel({ member_a: 'member (org-a)' }, 'constructor', null), null)
+  assert.equal(resolveTerminalContract('constructor'), null)
+  assert.equal(resolveTerminalContract('toString'), null)
+  const normProto = normalizeV8OracleInputKeys(JSON.parse('{"__proto__":{"polluted":true},"constructor":"bad","to_string":"safe_val"}'))
+  assert.equal(({} as Record<string, unknown>).polluted, undefined)
+  assert.equal(Object.hasOwn(normProto, 'constructor'), false)
+  assert.equal(normProto.toString, 'safe_val')
+  const ledger = extractLedgerBalanceMap([{ tenant_id: '__proto__', amount: 50, direction: 'credit' }])
+  assert.deepEqual(ledger ? { ...ledger } : null, { default: 50 })
 })
