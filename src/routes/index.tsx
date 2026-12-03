@@ -18,6 +18,7 @@ import {
   useNow,
   useShell,
 } from '../components/shell/AppShell.tsx'
+import { TelemetryConsentBanner } from '../components/shell/TelemetryConsentBanner.tsx'
 import { Badge } from '../components/ui/badge.tsx'
 import { Button, buttonVariants } from '../components/ui/button.tsx'
 import { Card } from '../components/ui/card.tsx'
@@ -712,6 +713,7 @@ function Workspace() {
             githubPatStatus={githubPatStatus}
             onClose={() => setModalOpen(false)}
           />
+          <TelemetryConsentBanner variant="onboarding" className="mt-6" />
         </div>
       </div>
     ) : (
@@ -768,6 +770,13 @@ function Workspace() {
             </div>
           </div>
         )}
+      </div>
+    )}
+
+    {projects.length > 0 && (
+      // Bottom of the Projects view, outside the scroll list: never covers rows or the header CTA.
+      <div className="flex-none border-t border-line px-[18px] py-2.5 empty:hidden max-[720px]:px-3.5">
+        <TelemetryConsentBanner variant="onboarding" />
       </div>
     )}
 

@@ -25,6 +25,7 @@ import { useTheme } from './theme.ts'
 import { ToastProvider, useToast } from './toast.tsx'
 import { cn, runBtn, runIconBtn } from './tw.ts'
 import { isTerminalRunStatus } from '../../shared/run-status.ts'
+import { TelemetryConsentBanner } from '../shell/TelemetryConsentBanner.tsx'
 import { authIssuesCopy } from './turn-format.ts'
 import { ScopeOverlay } from './views/consent.tsx'
 import { CHAT_FIRST_VIEWS, INSPECTORS, VIEW_COMPONENTS } from './views/index.tsx'
@@ -753,6 +754,7 @@ function RunBanners() {
         Reload
       </button>
     </div>}
+    <TelemetryConsentBanner variant="post-run" runStatus={detail.activity?.lifecycle ?? r.status} />
     {connection === 'reconnecting' && !sessionExpired && <div className={`${bCls} bg-sunk`} role="status">
       <Icon name="activity" />
       <span className="min-w-0 flex-1">Reconnecting to Kovo… the view keeps the last data it had.</span>
