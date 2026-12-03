@@ -27,6 +27,7 @@ import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-setti
 import { provider, providerPool } from '../src/server/runtime/llm/provider.ts'
 import { sanitizeProviderStream, sanitizeProviderValue } from '../src/server/runtime/llm/provider-stream.ts'
 import type { NamedSecret } from '../src/server/redact.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function makeProfile(overrides: Partial<ResolvedModelProfile> & {
   id: string
@@ -615,12 +616,8 @@ describe('H-8: Live model-boundary secret scrubbing picks up secrets rotated mid
   })
 
   test('runAgentSession scrubs secrets rotated mid-run across tool outputs, turn injections, outbound requests, and inbound streams', async t => {
-    const prevLocal = process.env.KOVO_ALLOW_LOCAL_MODEL
-    process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-    t.after(() => {
-      if (prevLocal === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-      else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocal
-    })
+    const env = withEnv({ KOVO_ALLOW_LOCAL_MODEL: '1' })
+    t.after(() => env[Symbol.dispose]())
 
     const dir = mkdtempSync(join(tmpdir(), 'kovo-ws7-h8-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))

@@ -13,6 +13,7 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { analyzeXssReflection } from '../src/server/probes/xss.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const CANARY = 'gxssdeadbeef'
 
@@ -158,12 +159,7 @@ const grant = (origin: string): Grant => ({
 })
 
 function lab(run: () => Promise<unknown>): Promise<unknown> {
-  const previous = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  return run().finally(() => {
-    if (previous === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = previous
-  })
+  return withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, run)
 }
 
 async function probeSearch(escapedBanner: boolean) {

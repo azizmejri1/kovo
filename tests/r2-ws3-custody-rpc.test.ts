@@ -45,6 +45,7 @@ import {
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import { resolveDoodMountArg } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -657,17 +658,8 @@ test('R2-H-22 & R2-H-27: DooD scratch dir mounts cleanly via resolveDoodMountArg
   const scratchRoot = mkdtempSync(join(tmpdir(), 'kovo-ws3-dood-'))
   t.after(() => rmSync(scratchRoot, { recursive: true, force: true }))
 
-  const prevContainer = process.env.KOVO_CONTAINER_SCRATCH_DIR
-  const prevVolume = process.env.KOVO_WORKER_SCRATCH_VOLUME
-  const prevHost = process.env.KOVO_HOST_SCRATCH_DIR
-  t.after(() => {
-    if (prevContainer === undefined) delete process.env.KOVO_CONTAINER_SCRATCH_DIR
-    else process.env.KOVO_CONTAINER_SCRATCH_DIR = prevContainer
-    if (prevVolume === undefined) delete process.env.KOVO_WORKER_SCRATCH_VOLUME
-    else process.env.KOVO_WORKER_SCRATCH_VOLUME = prevVolume
-    if (prevHost === undefined) delete process.env.KOVO_HOST_SCRATCH_DIR
-    else process.env.KOVO_HOST_SCRATCH_DIR = prevHost
-  })
+  let scratchEnv: Disposable | undefined
+  t.after(() => scratchEnv?.[Symbol.dispose]())
 
   // 1) Pure helper resolves '/scratch' default when DooD volume/host env is set without explicit container scratch
   assert.equal(resolveVerifyRpcScratchRoot({ KOVO_WORKER_SCRATCH_VOLUME: 'kovo_scratch' }), '/scratch')
@@ -677,9 +669,11 @@ test('R2-H-22 & R2-H-27: DooD scratch dir mounts cleanly via resolveDoodMountArg
   assert.throws(() => resolveVerifyRpcScratchRoot({ KOVO_CONTAINER_SCRATCH_DIR: '../escape' }), /Invalid KOVO_CONTAINER_SCRATCH_DIR/)
 
   // 2) Live VerifyRpcServer stages socket dir inside KOVO_CONTAINER_SCRATCH_DIR (never /dev/shm) and passes resolveDoodMountArg
-  process.env.KOVO_CONTAINER_SCRATCH_DIR = scratchRoot
-  process.env.KOVO_WORKER_SCRATCH_VOLUME = 'kovo_worker_scratch'
-  delete process.env.KOVO_HOST_SCRATCH_DIR
+  scratchEnv = withEnv({
+    KOVO_CONTAINER_SCRATCH_DIR: scratchRoot,
+    KOVO_WORKER_SCRATCH_VOLUME: 'kovo_worker_scratch',
+    KOVO_HOST_SCRATCH_DIR: undefined,
+  })
 
   const rpc = new VerifyRpcServer({
     broker: new RequestBroker(), grant: makeGrant('http://127.0.0.1:9999'),

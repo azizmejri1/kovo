@@ -22,6 +22,7 @@ import {
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { OobRelay } from '../src/server/storage/oob-relay.ts'
 import { store as legacyStore } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function makeTempDir(t: { after(fn: () => void | Promise<void>): void }, prefix = 'kovo-app-runtime-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -336,14 +337,12 @@ test('RunContext.drainAndDispose() drains tracked tasks, runs all disposers via 
 // ============================================================================
 
 test('getAppRuntime() shares one AppRuntime/Store/GlobalKillSwitch across dual module loads and dispose() shuts down cleanly', async t => {
-  const prevDataDir = process.env.KOVO_DATA_DIR
   const dir = makeTempDir(t, 'kovo-shared-runtime-')
-  process.env.KOVO_DATA_DIR = dir
+  const env = withEnv({ KOVO_DATA_DIR: dir })
   t.after(async () => {
     await disposeAllAppRuntimes()
     globalKillSwitch.reset()
-    if (prevDataDir === undefined) delete process.env.KOVO_DATA_DIR
-    else process.env.KOVO_DATA_DIR = prevDataDir
+    env[Symbol.dispose]()
   })
 
   const rt1 = getAppRuntime()

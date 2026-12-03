@@ -43,6 +43,7 @@ import {
   prepareReposMount,
   type DockerRunner,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function makeTempDir(t: test.TestContext, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -353,12 +354,8 @@ test('two workers sharing the same runId reuse a single immutable per-run snapsh
   assert.equal(existsSync(sharedSnapshotDir), false, 'snapshot is deleted immediately once final active lease releases')
 
   // Part B: Warm pool disabled (KOVO_WARM_WORKERS=0) — two runs remain isolated; same runId shares one snapshot across openSession & run().
-  const prevWarm = process.env.KOVO_WARM_WORKERS
-  process.env.KOVO_WARM_WORKERS = '0'
-  t.after(() => {
-    if (prevWarm === undefined) delete process.env.KOVO_WARM_WORKERS
-    else process.env.KOVO_WARM_WORKERS = prevWarm
-  })
+  const warmEnv = withEnv({ KOVO_WARM_WORKERS: '0' })
+  t.after(() => warmEnv[Symbol.dispose]())
 
   const reposDir2 = join(work, 'repos-cold')
   mkdirSync(join(reposDir2, 'acme', 'web'), { recursive: true, mode: 0o755 })

@@ -26,6 +26,7 @@ import {
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const APP_ORIGIN = 'https://app.example.com'
 const IDP_ORIGIN = 'https://idp.example.com'
@@ -474,8 +475,7 @@ test('H-4 admitBatch evaluates every target individually and never burns grants 
 // ============================================================================
 
 test('broker.ts and verify-rpc.ts share RequestAdmissionEngine with identical decisions across HTTP, HTTP/2, and browser', async () => {
-  const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
 
   let h2Hits = 0
   const h2Fixture = await startH2Fixture(stream => {
@@ -644,7 +644,5 @@ test('broker.ts and verify-rpc.ts share RequestAdmissionEngine with identical de
   } finally {
     await rpcServer.close()
     await h2Fixture.close()
-    if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
   }
 })

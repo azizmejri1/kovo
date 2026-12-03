@@ -38,6 +38,7 @@ import {
 } from '../src/server/verify-claims.ts'
 import { LinuxWorkerBackend, type DockerRunner } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { runVerifyScript } from '../worker/bridge.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function makeTempDir(t: { after(fn: () => void | Promise<void>): void }, prefix = 'kovo-wcp-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -513,17 +514,12 @@ writeFileSync(process.env.KOVO_PROOF_RESULT_FILE!, JSON.stringify({
     assert.equal(existsSync(r2.tmpDir!), false, 'Attempt 2 private TMPDIR must be wiped in finally')
 
     // Backward compatibility: omitting rpcSocket/rpcTokenFile/rpcContextFile falls back to process.env.KOVO_RPC_*.
-    const prevSock = process.env.KOVO_RPC_SOCKET
-    const prevTok = process.env.KOVO_RPC_TOKEN_FILE
-    const prevCtx = process.env.KOVO_RPC_CONTEXT_FILE
-    process.env.KOVO_RPC_SOCKET = rpc1.socketPath
-    process.env.KOVO_RPC_TOKEN_FILE = join(rpc1.dir, VERIFY_RPC_TOKEN_NAME)
-    process.env.KOVO_RPC_CONTEXT_FILE = join(rpc1.dir, VERIFY_RPC_CONTEXT_NAME)
-    t.after(() => {
-      if (prevSock === undefined) delete process.env.KOVO_RPC_SOCKET; else process.env.KOVO_RPC_SOCKET = prevSock
-      if (prevTok === undefined) delete process.env.KOVO_RPC_TOKEN_FILE; else process.env.KOVO_RPC_TOKEN_FILE = prevTok
-      if (prevCtx === undefined) delete process.env.KOVO_RPC_CONTEXT_FILE; else process.env.KOVO_RPC_CONTEXT_FILE = prevCtx
+    const rpcEnv = withEnv({
+      KOVO_RPC_SOCKET: rpc1.socketPath,
+      KOVO_RPC_TOKEN_FILE: join(rpc1.dir, VERIFY_RPC_TOKEN_NAME),
+      KOVO_RPC_CONTEXT_FILE: join(rpc1.dir, VERIFY_RPC_CONTEXT_NAME),
     })
+    t.after(() => rpcEnv[Symbol.dispose]())
     const resEnv = await runVerifyScript({
       runtime: 'ts',
       nonce: '55555555555555556666666666666666',

@@ -32,6 +32,7 @@ import {
 import { Store } from '../src/server/store.ts'
 import { invertUnifiedDiff, parseUnifiedDiff } from '../src/server/unified-diff.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -57,12 +58,8 @@ function makeGrant(origin: string): Grant {
 }
 
 function enableLocalLabEnv(t: { after: (fn: () => void) => void }): void {
-  const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  t.after(() => {
-    if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prev
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+  t.after(() => env[Symbol.dispose]())
 }
 
 function makeStoreWithRun(t: { after: (fn: () => void) => void }, origin: string) {

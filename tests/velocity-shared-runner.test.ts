@@ -2,8 +2,9 @@
  * VELOCITY c — shared-process fast-test batching + affected-first ordering
  * (`scripts/lib/fast-test-batches.mjs`, `scripts/run-fast-tests.sh`).
  *
- *  1. Classification: quarantined / heavy-path / slow / unknown-seed / process-global-mutating files
- *     stay process-isolated; pure files (and module-scope constant env profiles) batch.
+ *  1. Classification: quarantined / heavy-path / slow / process-global-mutating files stay
+ *     process-isolated; pure files (including unseeded new files) and module-scope constant env
+ *     profiles batch.
  *  2. Planning: chunks of <= N, env-profile segregation, batchSize=0 disables batching, affected
  *     files sort to the very front.
  *  3. Attribution: a real batched `node --test --test-isolation=none` child is split back into
@@ -76,7 +77,7 @@ const PURE_SRC = "import { test } from 'node:test'\ntest('x', () => {})\n"
 // 1. Classification
 // ============================================================================
 
-test('classify: quarantined, heavy-path, slow, and unknown-seed files stay process-isolated', () => {
+test('classify: quarantined, heavy-path, and slow files stay process-isolated; unknown-seed pure files batch', () => {
   const base = { source: PURE_SRC, seedMs: 400 }
   assert.equal(B.classifyFastTestFile({ ...base, file: 'tests/a.test.ts', quarantined: true }).reason, 'quarantined')
   for (const file of [
@@ -96,7 +97,7 @@ test('classify: quarantined, heavy-path, slow, and unknown-seed files stay proce
     assert.match(c.reason, /^path:/, file)
   }
   assert.match(B.classifyFastTestFile({ ...base, file: 'tests/a.test.ts', seedMs: 2600 }).reason, /^slow:/)
-  assert.equal(B.classifyFastTestFile({ file: 'tests/a.test.ts', source: PURE_SRC }).reason, 'no-seed-timing')
+  assert.deepEqual(B.classifyFastTestFile({ file: 'tests/a.test.ts', source: PURE_SRC }), { mode: 'batch', reason: 'pure', envProfile: '' })
   assert.equal(B.classifyFastTestFile({ file: 'tests/a.test.ts', source: null, seedMs: 100 }).reason, 'unreadable')
   assert.deepEqual(B.classifyFastTestFile({ ...base, file: 'tests/a.test.ts' }), {
     mode: 'batch',

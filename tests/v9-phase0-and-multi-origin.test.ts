@@ -23,6 +23,7 @@ import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend
 import { triageCrownJewelAssets } from '../src/server/v9/asset-triage.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -303,9 +304,8 @@ describe('needsPhase0BeforeV9 on white-box + authenticated scans (dyad.sh 8de9d6
     setPersonaAllowlist(storage, personaIds[0]!, [personaOrigin])
     const order: string[] = []
     const { planner, browserVisits } = plannerWithBroker(t, storage, req => { if (!order.includes(req.origin)) order.push(req.origin) })
-    const prev = process.env.KOVO_PHASE0_ORIGIN_CONCURRENCY
-    process.env.KOVO_PHASE0_ORIGIN_CONCURRENCY = '1'
-    t.after(() => { if (prev === undefined) delete process.env.KOVO_PHASE0_ORIGIN_CONCURRENCY; else process.env.KOVO_PHASE0_ORIGIN_CONCURRENCY = prev })
+    const env = withEnv({ KOVO_PHASE0_ORIGIN_CONCURRENCY: '1' })
+    t.after(() => env[Symbol.dispose]())
     const task = { controller: new AbortController(), goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     const prepared = await planner.prepareRunForV9(storage.run(run.id), task)
     assert.ok(prepared.phase0CompletedAt)

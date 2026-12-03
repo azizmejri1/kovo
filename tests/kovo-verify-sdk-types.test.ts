@@ -17,6 +17,7 @@ import type {
   HttpOptions,
   TerminalImpactInput,
 } from '../worker/kovo_verify/kovo_verify.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const DEFAULT_ORIGIN = 'https://api.example.test'
 const IDP_ORIGIN = 'https://idp.example.test'
@@ -83,22 +84,15 @@ async function withMockRpcServer(
     server.listen(sockPath, resolve)
   })
 
-  const prevEnv = {
-    KOVO_RPC_SOCKET: process.env.KOVO_RPC_SOCKET,
-    KOVO_RPC_CONTEXT_FILE: process.env.KOVO_RPC_CONTEXT_FILE,
-    KOVO_RPC_TOKEN_FILE: process.env.KOVO_RPC_TOKEN_FILE,
-    KOVO_VERIFY_NONCE: process.env.KOVO_VERIFY_NONCE,
-  }
-  process.env.KOVO_RPC_SOCKET = sockPath
-  process.env.KOVO_RPC_CONTEXT_FILE = contextFile
-  process.env.KOVO_RPC_TOKEN_FILE = tokenFile
-  process.env.KOVO_VERIFY_NONCE = 'nonce-test-1'
+  const env = withEnv({
+    KOVO_RPC_SOCKET: sockPath,
+    KOVO_RPC_CONTEXT_FILE: contextFile,
+    KOVO_RPC_TOKEN_FILE: tokenFile,
+    KOVO_VERIFY_NONCE: 'nonce-test-1',
+  })
 
   t.after(async () => {
-    for (const [k, v] of Object.entries(prevEnv)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
+    env[Symbol.dispose]()
     await new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()) })
     rmSync(dir, { recursive: true, force: true })
   })

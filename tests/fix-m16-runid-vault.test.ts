@@ -18,14 +18,11 @@ import {
 import type { MintedPersonaSession } from '../src/server/boundary/custody/vault.ts'
 import { cleanupRunFilesOnDisk, isDeadRunFkError } from '../src/server/storage/store-session.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function enableLocalLab(t: { after(fn: () => void): void }) {
-  const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  t.after(() => {
-    if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prev
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+  t.after(() => env[Symbol.dispose]())
 }
 
 function makeTempStore(t: { after(fn: () => void): void }): { dir: string; store: Store } {

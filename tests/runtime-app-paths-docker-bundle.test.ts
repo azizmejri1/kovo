@@ -26,6 +26,7 @@ import { readPtcClientSource } from '../src/server/runtime/tools/ptc-rpc.ts'
 import { listSkills } from '../src/server/runtime/tools/skills.ts'
 import { verifyScript } from '../src/server/verify/script/verify-runner.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'
+import { withEnv as withScopedEnv } from './helpers/with-env.ts'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const bundleChunkUrl = pathToFileURL(join(repoRoot, 'build/server/assets/chunk-abc123.js')).href
@@ -42,14 +43,8 @@ const CRITICAL_RUNTIME_ASSETS: ReadonlyArray<{ rel: string; kind: 'file' | 'dir'
 ]
 
 function withoutAppRootEnv<T>(fn: () => T): T {
-  const prev = process.env.KOVO_APP_ROOT
-  delete process.env.KOVO_APP_ROOT
-  try {
-    return fn()
-  } finally {
-    if (prev === undefined) delete process.env.KOVO_APP_ROOT
-    else process.env.KOVO_APP_ROOT = prev
-  }
+  using _env = withScopedEnv({ KOVO_APP_ROOT: undefined })
+  return fn()
 }
 
 describe('resolveAppAsset from a simulated Vite bundle chunk', () => {

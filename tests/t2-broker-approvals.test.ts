@@ -20,6 +20,7 @@ import { Store } from '../src/server/store.ts'
 import type { Assignment } from '../src/server/store.ts'
 import { planTier3ApprovalTargets } from '../src/server/tier3-approval.ts'
 import { setupApprovedRun, startHttpFixture } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 // ============================================================================
 // CLAUDE_AUDIT Tier 2 — H-3 (GraphQL read-only & JSON key parity) + H-4
@@ -101,9 +102,7 @@ async function makeExecutionHarness(
     res.end('{"ok":true}')
   })
   const environment = opts.environment ?? 'public'
-  const previousAllowLab = process.env.KOVO_ALLOW_LOCAL_LAB
-  if (environment === 'local-lab') process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  else delete process.env.KOVO_ALLOW_LOCAL_LAB
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: environment === 'local-lab' ? '1' : undefined })
 
   // Use a virtual public origin so public-target auto_review rules apply while the custom
   // transport forwards directly to the local HTTP fixture.
@@ -121,8 +120,7 @@ async function makeExecutionHarness(
     await execWithBroker.stop()
     storage.close()
     rmSync(dir, { recursive: true, force: true })
-    if (previousAllowLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = previousAllowLab
+    env[Symbol.dispose]()
   })
 
   const { runId } = await setupApprovedRun(storage, {

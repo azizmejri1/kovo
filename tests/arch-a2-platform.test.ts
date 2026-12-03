@@ -13,6 +13,7 @@ import { LabRunner, bindLabSignalHooks } from '../src/server/lab-runner.ts'
 import * as tables from '../src/server/storage/schema.ts'
 import { Store, store as defaultStore } from '../src/server/store.ts'
 import { installLiveExitHooks } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 
@@ -67,8 +68,7 @@ test('LabRunner split-brain eliminated: actions.ts uses execution().labRunner wi
 
   // Execution singleton exposes one stable LabRunner instance across calls
   const execDir = mkdtempSync(join(tmpdir(), 'kovo-arch-a2-exec-'))
-  const prevDir = process.env.KOVO_DATA_DIR
-  process.env.KOVO_DATA_DIR = execDir
+  const env = withEnv({ KOVO_DATA_DIR: execDir })
   try {
     const execA = execution()
     const execB = execution()
@@ -77,8 +77,7 @@ test('LabRunner split-brain eliminated: actions.ts uses execution().labRunner wi
     assert.ok(execA.labRunner instanceof LabRunner)
   } finally {
     try { defaultStore().close() } catch { /* ignore */ }
-    if (prevDir === undefined) delete process.env.KOVO_DATA_DIR
-    else process.env.KOVO_DATA_DIR = prevDir
+    env[Symbol.dispose]()
     rmSync(execDir, { recursive: true, force: true })
   }
 

@@ -30,6 +30,7 @@ import type {
 } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import { baseFields } from '../src/server/floor-heuristics.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const origin = 'http://127.0.0.1:4100'
 
@@ -624,7 +625,7 @@ describe('capability-misses: inventory checkout shape', () => {
 
 describe('capability-misses: JWT control transport', () => {
   test('the control token is self-minted (empty signature) yet still rejected by the target', async () => {
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+    using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
     const seen: string[] = []
     const { diffAuthProtocolAudit } = await import('../src/server/probes/jwt.ts')
     const ctx = {

@@ -9,19 +9,19 @@ import {
   qaAnomalyKinds,
   recordQaAnomaly,
 } from '../src/server/qa-anomalies.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 describe('Move 4 — Opt-In QA Anomaly Recorder (src/server/qa-anomalies.ts)', () => {
-  const prevEnv = process.env.KOVO_QA_ANOMALIES
+  let env: Disposable | undefined
 
   beforeEach(() => {
-    delete process.env.KOVO_QA_ANOMALIES
+    env = withEnv({ KOVO_QA_ANOMALIES: undefined })
     clearQaAnomalies()
   })
 
   afterEach(() => {
     clearQaAnomalies()
-    if (prevEnv === undefined) delete process.env.KOVO_QA_ANOMALIES
-    else process.env.KOVO_QA_ANOMALIES = prevEnv
+    env?.[Symbol.dispose]()
   })
 
   it('is disabled by default (zero-overhead no-op) unless KOVO_QA_ANOMALIES === "1"', () => {
@@ -48,7 +48,7 @@ describe('Move 4 — Opt-In QA Anomaly Recorder (src/server/qa-anomalies.ts)', (
   })
 
   it('records all 7 structured anomaly kinds when KOVO_QA_ANOMALIES=1 and supports filtering/clearing', () => {
-    process.env.KOVO_QA_ANOMALIES = '1'
+    using _env = withEnv({ KOVO_QA_ANOMALIES: '1' })
     assert.equal(isQaAnomaliesEnabled(), true)
 
     for (let i = 0; i < qaAnomalyKinds.length; i += 1) {
@@ -85,7 +85,7 @@ describe('Move 4 — Opt-In QA Anomaly Recorder (src/server/qa-anomalies.ts)', (
 
   it('enforces bounded ring buffer capacity (maxEntries = 200) via FIFO eviction', () => {
     assert.equal(QA_ANOMALIES_MAX_ENTRIES, 200)
-    process.env.KOVO_QA_ANOMALIES = '1'
+    using _env = withEnv({ KOVO_QA_ANOMALIES: '1' })
 
     for (let i = 0; i < 245; i += 1) {
       recordQaAnomaly({
@@ -113,7 +113,7 @@ describe('Move 4 — Opt-In QA Anomaly Recorder (src/server/qa-anomalies.ts)', (
   })
 
   it('strictly sanitizes cookies, auth headers, tokens, query secrets, and raw HTTP bodies', () => {
-    process.env.KOVO_QA_ANOMALIES = '1'
+    using _env = withEnv({ KOVO_QA_ANOMALIES: '1' })
 
     const syntheticJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.signature_secret_part'
     const syntheticApiKey = 'sk-or-v1-abcdefghijklmnopqrstuvwxyz0123456789'
@@ -185,7 +185,7 @@ describe('Move 4 — Opt-In QA Anomaly Recorder (src/server/qa-anomalies.ts)', (
   })
 
   it('inspectRunPostCompletionAnomalies detects orphaned running/queued assignments and zero_runtime_from_static on terminal runs', () => {
-    process.env.KOVO_QA_ANOMALIES = '1'
+    using _env = withEnv({ KOVO_QA_ANOMALIES: '1' })
 
     // 1. Non-terminal run should produce ZERO post-completion anomalies even with running assignments.
     const activeRunAnomalies = inspectRunPostCompletionAnomalies(
@@ -231,7 +231,7 @@ describe('Move 4 — Opt-In QA Anomaly Recorder (src/server/qa-anomalies.ts)', (
   })
 
   it('inspectRunPostCompletionAnomalies produces zero anomalies for healthy terminal runs', () => {
-    process.env.KOVO_QA_ANOMALIES = '1'
+    using _env = withEnv({ KOVO_QA_ANOMALIES: '1' })
 
     const healthyWithRuntime = inspectRunPostCompletionAnomalies(
       { id: 'run-good-1', status: 'complete', phase: 'complete' },

@@ -21,6 +21,7 @@ import { gradeRun } from '../benchmarks/realistic-bench/run.ts'
 import type { Finding } from '../src/domain.ts'
 import { CREDENTIALS_DIR_ENV, privateModelProfiles } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 import {
   PreflightError, acquireCredentialsDirEnv, assertAgenticPreflight, briefingToOpenApi, buildTelemetry, cellKeys,
   describeModelMode, detectWorkerSessions, endpointsFromReplaySpec, isInertAgenticRun, openCellStore,
@@ -632,8 +633,7 @@ function walkFilesNoFollow(dir: string): string[] {
 test('isolation: two cell Stores run concurrently, profile visible via KOVO_CREDENTIALS_DIR, no symlink or key in out-dir', async () => {
   const source = makeSourceDataDir()
   const outDir = mkdtempSync(join(tmpdir(), 'kovo-iso-out-'))
-  const prevCredsEnv = process.env[CREDENTIALS_DIR_ENV]
-  delete process.env[CREDENTIALS_DIR_ENV]
+  const credsEnv = withEnv({ [CREDENTIALS_DIR_ENV]: undefined })
   const releases: Array<() => void> = []
   try {
     const targetA = join(outDir, 'data', 'acme-saas-seed1-grey-box')
@@ -688,8 +688,7 @@ test('isolation: two cell Stores run concurrently, profile visible via KOVO_CRED
     assert.ok(!walkFilesNoFollow(outDir).includes(join(targetA, 'credentials', source.credentialId)))
   } finally {
     for (const release of releases) release()
-    if (prevCredsEnv === undefined) delete process.env[CREDENTIALS_DIR_ENV]
-    else process.env[CREDENTIALS_DIR_ENV] = prevCredsEnv
+    credsEnv[Symbol.dispose]()
     source.keep()
     rmSync(outDir, { recursive: true, force: true })
   }

@@ -41,6 +41,7 @@ import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, Investigato
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { createMockResponsesServer } from './sim/mock-provider.ts'
 import type { MockReply, MockRequestContext } from './sim/mock-provider.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
@@ -97,12 +98,7 @@ function routesFromPaygridCatalog(
 }
 
 function withLocalLabEnv<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  return fn().finally(() => {
-    if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prev
-  })
+  return withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, fn)
 }
 
 test('1: dynamic Crown-Jewel Asset triage discovers generic assets and falsifiable invariants on live paygrid', async () => {

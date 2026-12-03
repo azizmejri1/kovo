@@ -40,6 +40,7 @@ import {
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -139,12 +140,8 @@ test('M2 budgets: default ceilings are 1024 composite / 4096 run seals / 256 per
   )
 
   // 4) Env override works and explicit option takes precedence over env
-  const prevCompEnv = process.env.KOVO_MAX_COMPOSITE_VERIFIES_PER_RUN
-  t.after(() => {
-    if (prevCompEnv === undefined) delete process.env.KOVO_MAX_COMPOSITE_VERIFIES_PER_RUN
-    else process.env.KOVO_MAX_COMPOSITE_VERIFIES_PER_RUN = prevCompEnv
-  })
-  process.env.KOVO_MAX_COMPOSITE_VERIFIES_PER_RUN = '2'
+  const compEnv = withEnv({ KOVO_MAX_COMPOSITE_VERIFIES_PER_RUN: '2' })
+  t.after(() => compEnv[Symbol.dispose]())
   assert.equal(consumeRunCompositeVerifyBudget(runEnv), 1)
   assert.equal(consumeRunCompositeVerifyBudget(runEnv), 2)
   assert.throws(() => consumeRunCompositeVerifyBudget(runEnv), /max 2 per run/)

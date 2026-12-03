@@ -53,6 +53,7 @@ import {
   withRepoOperationLock,
 } from '../src/server/remediation/github-repo-sync.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 
@@ -727,16 +728,12 @@ test('production paths do not silently fall back to legacy host fixture PAT unle
   writeFileSync(fixturePath, 'github_pat_11LEGACY_FIXTURE_TOKEN_SHOULD_NOT_LEAK\n', { mode: 0o600 })
   chmodSync(fixturePath, 0o600)
 
-  const prevAllow = process.env.KOVO_ALLOW_FIXTURE_GITHUB_PAT
-  const prevPath = process.env.KOVO_GITHUB_FIXTURE_PAT_PATH
-  delete process.env.KOVO_ALLOW_FIXTURE_GITHUB_PAT
-  process.env.KOVO_GITHUB_FIXTURE_PAT_PATH = fixturePath
+  const env = withEnv({ KOVO_ALLOW_FIXTURE_GITHUB_PAT: undefined, KOVO_GITHUB_FIXTURE_PAT_PATH: fixturePath })
+  let optIn: Disposable | undefined
 
   t.after(() => {
-    if (prevAllow === undefined) delete process.env.KOVO_ALLOW_FIXTURE_GITHUB_PAT
-    else process.env.KOVO_ALLOW_FIXTURE_GITHUB_PAT = prevAllow
-    if (prevPath === undefined) delete process.env.KOVO_GITHUB_FIXTURE_PAT_PATH
-    else process.env.KOVO_GITHUB_FIXTURE_PAT_PATH = prevPath
+    optIn?.[Symbol.dispose]()
+    env[Symbol.dispose]()
   })
 
   assert.equal(isLegacyFixtureGithubPatFallbackEnabled(), false)
@@ -755,7 +752,7 @@ test('production paths do not silently fall back to legacy host fixture PAT unle
   assert.deepEqual(cleared.status, { configured: false, source: null, tokenKind: null })
 
   // Only explicit dev env opt-in enables legacy fixture fallback
-  process.env.KOVO_ALLOW_FIXTURE_GITHUB_PAT = '1'
+  optIn = withEnv({ KOVO_ALLOW_FIXTURE_GITHUB_PAT: '1' })
   assert.equal(isLegacyFixtureGithubPatFallbackEnabled(), true)
   assert.deepEqual(getGithubPatStatus(dataDir), {
     configured: true,
