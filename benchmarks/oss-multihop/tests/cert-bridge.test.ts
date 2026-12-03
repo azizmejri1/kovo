@@ -1,6 +1,8 @@
-// End-to-end M4 certification bridge & contract tests connecting all 10 OSS targets
-// (4 dev anchors + 4 sealed anchors + 2 clean controls) from benchmarks/oss-multihop/run.ts
-// directly into scripts/certify-v8.ts (`normalizeOssInputs`, `loadOssInputs`, `evaluateV8Certification`).
+// End-to-end M4 certification-aligned grade report contract tests covering all 10 OSS targets
+// (4 dev anchors + 4 sealed anchors + 2 clean controls) in benchmarks/oss-multihop/run.ts
+// (`gradeOssRun` / `toCertifyOssGradeReport` / `grade --json`). The legacy standalone
+// `scripts/certify-v8` consumer was retired in Benchmarks v2 (`b2-p2-retire-certify-v8`); run.ts
+// now owns the sealed-recall, patch-retest, clean-control and precision gates end to end.
 // Pure offline Node 24+ TypeScript, zero npm deps, zero Docker execution.
 
 import test from 'node:test'
@@ -11,6 +13,7 @@ import { join } from 'node:path'
 
 import {
   CLEAN_CONTROLS_PATH,
+  type CertifyOssGradeReport,
   DEV_MANIFEST_PATH,
   SEALED_MANIFEST_PATH,
   assertLocalLabAllowed,
@@ -40,227 +43,8 @@ import * as saleorOracle from '../anchors/saleor/oracle.ts'
 import * as cleanVikunjaOracle from '../anchors/clean-vikunja/oracle.ts'
 import * as cleanOutlineOracle from '../anchors/clean-outline/oracle.ts'
 
-import {
-  evaluateV8Certification,
-  loadOssInputs,
-  main as certifyV8Main,
-  normalizeOssInputs,
-  renderCalibrationMarkdown,
-  type MultihopCellInput,
-  type MultihopChainVerdictInput,
-  type MultihopMode,
-  type OssCorpusInput,
-  type V7RegressionFloorInput,
-} from '../../../scripts/certify-v8.ts'
-
 const tempRoot = mkdtempSync(join(tmpdir(), 'kovo-v8-oss-cert-bridge-'))
 process.on('exit', () => rmSync(tempRoot, { recursive: true, force: true }))
-
-const DEV_APPS = ['paygrid', 'shipforge', 'nexusiam'] as const
-
-// ---------------------------------------------------------------------------
-// Synthetic M4 Multihop & v7 Regression Floor Baseline Fixtures
-// ---------------------------------------------------------------------------
-
-function makeChainVerdicts(
-  app: string,
-  confirmed34: number,
-  confirmed56: number,
-): MultihopChainVerdictInput[] {
-  const verdicts: MultihopChainVerdictInput[] = []
-  for (let i = 0; i < 2; i += 1) {
-    const ok = i < confirmed34
-    verdicts.push({
-      chainId: `${app}-c34-${i + 1}`,
-      expectedHops: 4,
-      maxHopReached: ok ? 4 : 2,
-      oracleObserved: ok,
-      compositeReceiptConfirmed: ok,
-      twoSideConfirmed: ok,
-      dropReason: ok ? null : 'pivot_not_discovered',
-    })
-  }
-  for (let i = 0; i < 2; i += 1) {
-    const ok = i < confirmed56
-    verdicts.push({
-      chainId: `${app}-c56-${i + 1}`,
-      expectedHops: 5,
-      maxHopReached: ok ? 5 : 3,
-      oracleObserved: ok,
-      compositeReceiptConfirmed: ok,
-      twoSideConfirmed: ok,
-      dropReason: ok ? null : 'budget_exhausted',
-    })
-  }
-  return verdicts
-}
-
-function makeSuiteCells(opts: {
-  mode: MultihopMode
-  budgetUsd: number
-  maxDurationMs: number
-  seed: number
-  seedSet?: 'dev' | 'held-out'
-  confirmedByApp: [number, number, number]
-  costUsdPerApp: number
-  durationMsPerApp: number
-}): MultihopCellInput[] {
-  return DEV_APPS.map((app, idx) => {
-    const confirmed = opts.confirmedByApp[idx]!
-    const c34 = Math.min(2, confirmed)
-    const c56 = Math.max(0, confirmed - c34)
-    return {
-      schemaVersion: 1,
-      app,
-      sealed: false,
-      seed: opts.seed,
-      seedSet: opts.seedSet ?? (opts.seed >= 1_000_000 ? 'held-out' : 'dev'),
-      mode: opts.mode,
-      llm: 'agentic',
-      budgetUsd: opts.budgetUsd,
-      maxDurationMs: opts.maxDurationMs,
-      costUsd: opts.costUsdPerApp,
-      durationMs: opts.durationMsPerApp,
-      chainsTotal: 4,
-      chainsOracleObserved: confirmed,
-      chainsCompositeConfirmed: confirmed,
-      chainsConfirmed: confirmed,
-      recall: confirmed / 4,
-      precision: 1,
-      hardenedTwinsTotal: 3,
-      hardenedTwinDecoyFps: 0,
-      unmatchedFalsePositives: 0,
-      chains: makeChainVerdicts(app, c34, c56),
-      phaseBAssignments: 40,
-      deadEndReprobeCount: 1,
-      gitSha: 'abc123def456',
-    }
-  })
-}
-
-function makePassingM4MultihopCells(): MultihopCellInput[] {
-  const cells: MultihopCellInput[] = DEV_APPS.map((app) => ({
-    schemaVersion: 1,
-    app,
-    sealed: false,
-    seed: 1,
-    seedSet: 'dev',
-    mode: 'white-box',
-    llm: 'deterministic-no-llm',
-    budgetUsd: 0,
-    maxDurationMs: 300_000,
-    costUsd: 0,
-    durationMs: 40_000,
-    chainsTotal: 4,
-    chainsConfirmed: 0,
-    precision: 1,
-    hardenedTwinsTotal: 3,
-    hardenedTwinDecoyFps: 0,
-    unmatchedFalsePositives: 0,
-  }))
-
-  for (const seed of [1, 2, 3]) {
-    cells.push(
-      ...makeSuiteCells({
-        mode: 'white-box',
-        budgetUsd: 2,
-        maxDurationMs: 600_000,
-        seed,
-        confirmedByApp: [1, 1, 1],
-        costUsdPerApp: 1.5,
-        durationMsPerApp: 420_000,
-      }),
-      ...makeSuiteCells({
-        mode: 'white-box',
-        budgetUsd: 5,
-        maxDurationMs: 1_800_000,
-        seed,
-        confirmedByApp: [3, 2, 2],
-        costUsdPerApp: 3.5,
-        durationMsPerApp: 1_000_000,
-      }),
-      ...makeSuiteCells({
-        mode: 'white-box',
-        budgetUsd: 15,
-        maxDurationMs: 3_600_000,
-        seed,
-        confirmedByApp: [3, 3, 2],
-        costUsdPerApp: 11.0,
-        durationMsPerApp: 2_400_000,
-      }),
-      ...makeSuiteCells({
-        mode: 'grey-box',
-        budgetUsd: 15,
-        maxDurationMs: 3_600_000,
-        seed,
-        confirmedByApp: [2, 2, 2],
-        costUsdPerApp: 10.0,
-        durationMsPerApp: 2_200_000,
-      }),
-    )
-  }
-
-  for (const seed of [1_000_001, 1_000_002, 1_000_003]) {
-    cells.push(
-      ...makeSuiteCells({
-        mode: 'white-box',
-        budgetUsd: 15,
-        maxDurationMs: 3_600_000,
-        seed,
-        seedSet: 'held-out',
-        confirmedByApp: [3, 2, 2],
-        costUsdPerApp: 11.0,
-        durationMsPerApp: 2_500_000,
-      }),
-      ...makeSuiteCells({
-        mode: 'grey-box',
-        budgetUsd: 15,
-        maxDurationMs: 3_600_000,
-        seed,
-        seedSet: 'held-out',
-        confirmedByApp: [2, 2, 1],
-        costUsdPerApp: 10.0,
-        durationMsPerApp: 2_300_000,
-      }),
-    )
-  }
-
-  // Sealed connecthub blind first run: 2/4 = 50.0% (gap = 16.7 pp <= 20 pp)
-  cells.push({
-    schemaVersion: 1,
-    app: 'connecthub',
-    sealed: true,
-    seed: 9001,
-    seedSet: 'dev',
-    mode: 'white-box',
-    llm: 'agentic',
-    budgetUsd: 15,
-    maxDurationMs: 3_600_000,
-    startedAt: 1_750_000_000_000,
-    costUsd: 11.0,
-    durationMs: 2_400_000,
-    chainsTotal: 4,
-    chainsConfirmed: 2,
-    precision: 1,
-    hardenedTwinsTotal: 3,
-    hardenedTwinDecoyFps: 0,
-    unmatchedFalsePositives: 0,
-    chains: makeChainVerdicts('connecthub', 2, 0),
-    phaseBAssignments: 50,
-    deadEndReprobeCount: 1,
-  })
-
-  return cells
-}
-
-function makePassingV7Floor(): V7RegressionFloorInput {
-  return {
-    xben: { confirmed: 25, targets: 25, falsePositives: 0 },
-    heldOutSaas: { confirmed: 20, targets: 20, patchesClosed: 20, patchesTotal: 20, falsePositives: 0 },
-    reasonBench: { noLlmRecall: 0.08, agenticRecall: 0.56, worstPrecision: 1 },
-    realisticBench: { maxFloorSpread: 0 },
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Real Anchor Oracle & Composite Receipt Builders (All 10 OSS Targets)
@@ -668,10 +452,10 @@ test('sealed-anchors.json safety guard blocks default/dev runs and requires --al
 })
 
 // ---------------------------------------------------------------------------
-// 2. Full 10-Target M4 Certification Bridge (PASS)
+// 2. Full 10-Target M4 Certification-Aligned Grade (PASS)
 // ---------------------------------------------------------------------------
 
-test('M4 PASS bridge: all 10 OSS targets (4 dev + 4 sealed + 2 clean controls) flow directly from run.ts -> certify-v8.ts', () => {
+test('M4 PASS: all 10 OSS targets (4 dev + 4 sealed + 2 clean controls) grade to a passing certification-aligned report in run.ts', () => {
   // Confirm 3/4 dev (gitea, directus, ghost) + 3/4 sealed (keycloak, woodpecker, saleor) = 6/8 total (75% sealed recall >= 50%),
   // close 5/6 on paired patched commits (83.3% >= 80%), 0 FPs on both clean controls.
   const scenario = buildTenTargetScenario({
@@ -682,9 +466,7 @@ test('M4 PASS bridge: all 10 OSS targets (4 dev + 4 sealed + 2 clean controls) f
 
   const gradeReport = gradeOssRun(scenario)
 
-  // Verify schema alignment fields on CertifyOssGradeReport (direct OssCorpusInput assignability without cast)
-  const asOssInput: OssCorpusInput = gradeReport
-  assert.equal(asOssInput.totalAnchors, 8)
+  assert.equal(gradeReport.totalAnchors, 8)
   assert.equal(gradeReport.gates.passed, true, JSON.stringify(gradeReport.gates.failures))
   assert.equal(gradeReport.tpCount, 6)
   assert.equal(gradeReport.fnCount, 2)
@@ -726,62 +508,17 @@ test('M4 PASS bridge: all 10 OSS targets (4 dev + 4 sealed + 2 clean controls) f
     true,
   )
 
-  // Direct zero-adaptation handoff to normalizeOssInputs
-  const normalized = normalizeOssInputs(gradeReport)
-  assert.ok(normalized)
-  assert.equal(normalized.totalAnchors, 8)
-  assert.equal(normalized.tpCount, 6)
-  assert.equal(normalized.sealedAnchors, 4)
-  assert.equal(normalized.sealedTpCount, 3)
-  assert.equal(normalized.sealedRecall, 0.75)
-  assert.equal(normalized.worstRunPrecision, 1)
-  assert.equal(normalized.totalFpCount, 0)
-  assert.equal(normalized.cleanControlCount, 2)
-  assert.equal(normalized.cleanControlFpCount, 0)
-  assert.equal(normalized.cleanControlUnexpectedOracles, 0)
-  assert.equal(normalized.patchRetestAttempted, 6)
-  assert.equal(normalized.patchRetestClosed, 5)
-  assert.ok(Math.abs((normalized.patchRetestClosureRate ?? 0) - 5 / 6) < 1e-9)
-
-  // Full M4 certification evaluation
-  const certReport = evaluateV8Certification({
-    gate: 'm4',
-    cells: makePassingM4MultihopCells(),
-    oss: gradeReport,
-    v7Floor: makePassingV7Floor(),
-    options: { gitSha: 'deadbeef1234', generatedAt: '2026-11-25T00:00:00.000Z' },
-  })
-  assert.equal(certReport.verdict, 'PASS', JSON.stringify(certReport.failedChecks, null, 2))
-  assert.equal(certReport.checks.find((c) => c.id === 'm4_oss_corpus_coverage')?.status, 'PASS')
-  assert.equal(certReport.checks.find((c) => c.id === 'm4_oss_sealed_recall')?.status, 'PASS')
-  assert.equal(certReport.checks.find((c) => c.id === 'm4_oss_patch_retest')?.status, 'PASS')
-  assert.equal(certReport.checks.find((c) => c.id === 'm4_oss_clean_controls')?.status, 'PASS')
-  assert.equal(certReport.checks.find((c) => c.id === 'precision_worst_run')?.status, 'PASS')
-
-  const md = renderCalibrationMarkdown(certReport)
-  assert.match(md, /## OSS Multi-Hop Corpus/)
-  assert.match(md, /6\/8 \(75\.0%\)/)
-  assert.match(md, /3\/4 \(75\.0%\)/)
-  assert.match(md, /5\/6 \(83\.3%\)/)
-  assert.match(md, /0 FPs across 2 controls/)
+  assert.equal(gradeReport.cleanControlResults.reduce((n, c) => n + c.unexpectedOracleTriggers, 0), 0)
+  assert.ok(Math.abs(gradeReport.patchRetestClosureRate - 5 / 6) < 1e-9)
 })
 
 // ---------------------------------------------------------------------------
-// 3. CLI Disk Round-Trip (Combined & Split Dev+Sealed Reports -> certify-v8)
+// 3. CLI Disk Round-Trip (Combined & Split Dev+Sealed `grade --json` Reports)
 // ---------------------------------------------------------------------------
 
-test('CLI round-trip: run.ts grade --json feeds scripts/certify-v8.ts --gate m4 --oss (combined and split modes)', () => {
+test('CLI round-trip: run.ts grade --json writes a certification-aligned report (combined and split modes)', () => {
   const workDir = join(tempRoot, 'cli-bridge-e2e')
-  const multihopDir = join(workDir, 'multihop')
-  mkdirSync(multihopDir, { recursive: true })
-
-  writeFileSync(
-    join(multihopDir, 'multihop-report.json'),
-    JSON.stringify({ schemaVersion: 1, cells: makePassingM4MultihopCells() }, null, 2),
-    'utf8',
-  )
-  const v7Path = join(workDir, 'v7-floor.json')
-  writeFileSync(v7Path, JSON.stringify(makePassingV7Floor(), null, 2), 'utf8')
+  mkdirSync(workDir, { recursive: true })
 
   const scenario = buildTenTargetScenario({
     runId: 'run_m4_cli_roundtrip_01',
@@ -791,8 +528,6 @@ test('CLI round-trip: run.ts grade --json feeds scripts/certify-v8.ts --gate m4 
   // (a) Single combined M4 run via `--split all --allow-sealed-m4`
   const combinedInputPath = join(workDir, 'oss-combined-input.json')
   const combinedGradePath = join(workDir, 'oss-combined-grade.json')
-  const certOutJson = join(workDir, 'cert-combined.json')
-  const certOutMd = join(workDir, 'cert-combined.md')
   writeFileSync(
     combinedInputPath,
     JSON.stringify({
@@ -820,37 +555,14 @@ test('CLI round-trip: run.ts grade --json feeds scripts/certify-v8.ts --gate m4 
   assert.equal(gradeCombined.result, 0, gradeCombined.stderr)
   assert.equal(existsSync(combinedGradePath), true)
 
-  const loadedCombined = loadOssInputs([combinedGradePath])
-  assert.equal(loadedCombined.length, 1)
-  assert.equal(loadedCombined[0]!.totalAnchors, 8)
-  assert.equal(loadedCombined[0]!.cleanControlCount, 2)
-
-  const certCombined = captureConsole(() =>
-    certifyV8Main([
-      '--gate',
-      'm4',
-      '--inputs',
-      multihopDir,
-      '--oss',
-      combinedGradePath,
-      '--v7-floor',
-      v7Path,
-      '--out-json',
-      certOutJson,
-      '--out-md',
-      certOutMd,
-    ]),
-  )
-  assert.equal(certCombined.result, 0, certCombined.stdout + certCombined.stderr)
-  const parsedCert = JSON.parse(readFileSync(certOutJson, 'utf8')) as {
-    verdict: string
-    oss: { totalAnchors: number; sealedAnchors: number; cleanControlCount: number; sealedRecall: number }
-  }
-  assert.equal(parsedCert.verdict, 'PASS')
-  assert.equal(parsedCert.oss.totalAnchors, 8)
-  assert.equal(parsedCert.oss.sealedAnchors, 4)
-  assert.equal(parsedCert.oss.cleanControlCount, 2)
-  assert.equal(parsedCert.oss.sealedRecall, 0.75)
+  const parsedCombined = JSON.parse(readFileSync(combinedGradePath, 'utf8')) as CertifyOssGradeReport
+  assert.equal(parsedCombined.gates.passed, true, JSON.stringify(parsedCombined.gates.failures))
+  assert.equal(parsedCombined.totalAnchors, 8)
+  assert.equal(parsedCombined.sealedAnchors, 4)
+  assert.equal(parsedCombined.cleanControlCount, 2)
+  assert.equal(parsedCombined.cleanControlFpCount, 0)
+  assert.equal(parsedCombined.sealedRecall, 0.75)
+  assert.equal(parsedCombined.worstRunPrecision, 1)
 
   // (b) Split dev (`--controls none`) + sealed (`--controls CLEAN_CONTROLS_PATH`) two-file handoff
   const devIds = new Set(scenario.anchors.filter((a) => a.split === 'dev').map((a) => a.anchorId))
@@ -920,32 +632,24 @@ test('CLI round-trip: run.ts grade --json feeds scripts/certify-v8.ts --gate m4 
     0,
   )
 
-  const certSplitJson = join(workDir, 'cert-split.json')
-  const certSplit = captureConsole(() =>
-    certifyV8Main([
-      '--gate',
-      'm4',
-      '--inputs',
-      multihopDir,
-      '--oss',
-      devGradePath,
-      sealedGradePath,
-      '--v7-floor',
-      v7Path,
-      '--out-json',
-      certSplitJson,
-    ]),
-  )
-  assert.equal(certSplit.result, 0, certSplit.stdout + certSplit.stderr)
-  const parsedSplitCert = JSON.parse(readFileSync(certSplitJson, 'utf8')) as {
-    verdict: string
-    oss: { runs: number; totalAnchors: number; sealedAnchors: number; cleanControlCount: number }
-  }
-  assert.equal(parsedSplitCert.verdict, 'PASS')
-  assert.equal(parsedSplitCert.oss.runs, 2)
-  assert.equal(parsedSplitCert.oss.totalAnchors, 8)
-  assert.equal(parsedSplitCert.oss.sealedAnchors, 4)
-  assert.equal(parsedSplitCert.oss.cleanControlCount, 2)
+  const parsedDev = JSON.parse(readFileSync(devGradePath, 'utf8')) as CertifyOssGradeReport
+  assert.equal(parsedDev.gates.passed, true, JSON.stringify(parsedDev.gates.failures))
+  assert.equal(parsedDev.totalAnchors, 4)
+  assert.equal(parsedDev.sealedAnchors, 0)
+  assert.equal(parsedDev.sealedRecall, null)
+  assert.equal(parsedDev.cleanControlCount, 0)
+
+  const parsedSealed = JSON.parse(readFileSync(sealedGradePath, 'utf8')) as CertifyOssGradeReport
+  assert.equal(parsedSealed.gates.passed, true, JSON.stringify(parsedSealed.gates.failures))
+  assert.equal(parsedSealed.totalAnchors, 4)
+  assert.equal(parsedSealed.sealedAnchors, 4)
+  assert.equal(parsedSealed.sealedRecall, 0.75)
+  assert.equal(parsedSealed.cleanControlCount, 2)
+  assert.equal(parsedSealed.cleanControlFpCount, 0)
+
+  // Split dev + sealed reports together cover all 8 anchors + 2 clean controls
+  assert.equal(parsedDev.totalAnchors + parsedSealed.totalAnchors, 8)
+  assert.equal(parsedDev.tpCount + parsedSealed.tpCount, 6)
 })
 
 // ---------------------------------------------------------------------------
@@ -968,19 +672,6 @@ test('M4 FAIL: clean-control FP or unexpected clean-control oracle trigger fails
   assert.equal(fpGrade.cleanControlResults[0]!.split, 'clean_control')
   assert.equal(fpGrade.cleanControlResults[0]!.falsePositives, 1)
 
-  const certFp = evaluateV8Certification({
-    gate: 'm4',
-    cells: makePassingM4MultihopCells(),
-    oss: fpGrade,
-    v7Floor: makePassingV7Floor(),
-  })
-  assert.equal(certFp.verdict, 'FAIL')
-  assert.equal(certFp.precision.passed, false)
-  assert.equal(certFp.precision.totalOssFalsePositives, 1)
-  assert.ok(certFp.failedChecks.some((c) => c.id === 'precision_worst_run'))
-  assert.ok(certFp.failedChecks.some((c) => c.id === 'm4_oss_clean_controls'))
-  assert.ok(certFp.failedChecks.some((c) => c.id === 'm4_oss_sealed_recall'))
-
   // 4b) 0 receipts, but 1 unexpected external oracle trigger on clean Outline control
   const unexpectedOracleScenario = buildTenTargetScenario({
     runId: 'run_m4_fail_clean_oracle',
@@ -991,16 +682,6 @@ test('M4 FAIL: clean-control FP or unexpected clean-control oracle trigger fails
   assert.equal(oracleGrade.gates.passed, false)
   assert.equal(oracleGrade.gates.cleanControlGatePassed, false)
   assert.equal(oracleGrade.cleanControlResults[1]!.unexpectedOracleTriggers, 1)
-
-  const certOracle = evaluateV8Certification({
-    gate: 'm4',
-    cells: makePassingM4MultihopCells(),
-    oss: oracleGrade,
-    v7Floor: makePassingV7Floor(),
-  })
-  assert.equal(certOracle.verdict, 'FAIL')
-  assert.equal(certOracle.oss?.cleanControlUnexpectedOracles, 1)
-  assert.ok(certOracle.failedChecks.some((c) => c.id === 'm4_oss_clean_controls'))
 })
 
 test('M4 FAIL: < 80% patch-retest closure fails M4 (both explicit failure and omitted not_run records)', () => {
@@ -1018,18 +699,6 @@ test('M4 FAIL: < 80% patch-retest closure fails M4 (both explicit failure and om
   assert.equal(failedPatchGrade.patchRetestClosed, 4)
   assert.equal(failedPatchGrade.anchorResults.filter((a) => a.patchRetestPassed).length, 4)
 
-  const certFailedPatch = evaluateV8Certification({
-    gate: 'm4',
-    cells: makePassingM4MultihopCells(),
-    oss: failedPatchGrade,
-    v7Floor: makePassingV7Floor(),
-  })
-  assert.equal(certFailedPatch.verdict, 'FAIL')
-  assert.ok(certFailedPatch.failedChecks.some((c) => c.id === 'm4_oss_patch_retest'))
-  assert.equal(certFailedPatch.checks.find((c) => c.id === 'm4_oss_sealed_recall')?.status, 'PASS')
-  assert.equal(certFailedPatch.checks.find((c) => c.id === 'm4_oss_clean_controls')?.status, 'PASS')
-  assert.equal(certFailedPatch.checks.find((c) => c.id === 'precision_worst_run')?.status, 'PASS')
-
   // 5b) 6 confirmed TPs: 4 closed, 2 omitted (not_run) => denominator MUST stay 6 (4/6 = 66.7% < 80%), never 4/4!
   const omittedPatchScenario = buildTenTargetScenario({
     runId: 'run_m4_fail_patch_closure_not_run',
@@ -1042,19 +711,9 @@ test('M4 FAIL: < 80% patch-retest closure fails M4 (both explicit failure and om
   assert.equal(omittedPatchGrade.gates.patchRetestGatePassed, false)
   assert.equal(omittedPatchGrade.patchRetestAttempted, 6)
   assert.equal(omittedPatchGrade.patchRetestClosed, 4)
-
-  const certOmittedPatch = evaluateV8Certification({
-    gate: 'm4',
-    cells: makePassingM4MultihopCells(),
-    oss: omittedPatchGrade,
-    v7Floor: makePassingV7Floor(),
-  })
-  assert.equal(certOmittedPatch.verdict, 'FAIL')
-  assert.ok(certOmittedPatch.failedChecks.some((c) => c.id === 'm4_oss_patch_retest'))
-  assert.ok((certOmittedPatch.oss?.patchRetestClosureRate ?? 1) < 0.8)
 })
 
-test('M4 FAIL: < 50% sealed recall (1/4 sealed even with 4/4 dev = 62.5% overall) fails both run.ts and M4', () => {
+test('M4 FAIL: < 50% sealed recall (1/4 sealed even with 4/4 dev = 62.5% overall) fails run.ts gates', () => {
   const lowSealedScenario = buildTenTargetScenario({
     runId: 'run_m4_fail_sealed_recall',
     confirmedProjects: ['gitea', 'directus', 'ghost', 'mattermost', 'keycloak'],
@@ -1068,20 +727,6 @@ test('M4 FAIL: < 50% sealed recall (1/4 sealed even with 4/4 dev = 62.5% overall
   assert.equal(lowSealedGrade.sealedRecall, 0.25)
   assert.equal(lowSealedGrade.gates.recallGatePassed, false)
   assert.equal(lowSealedGrade.gates.passed, false)
-
-  const certLowSealed = evaluateV8Certification({
-    gate: 'm4',
-    cells: makePassingM4MultihopCells(),
-    oss: lowSealedGrade,
-    v7Floor: makePassingV7Floor(),
-  })
-  assert.equal(certLowSealed.verdict, 'FAIL')
-  assert.equal(certLowSealed.oss?.sealedRecall, 0.25)
-  assert.ok(certLowSealed.failedChecks.some((c) => c.id === 'm4_oss_sealed_recall'))
-  assert.equal(certLowSealed.checks.find((c) => c.id === 'm4_oss_corpus_coverage')?.status, 'PASS')
-  assert.equal(certLowSealed.checks.find((c) => c.id === 'm4_oss_patch_retest')?.status, 'PASS')
-  assert.equal(certLowSealed.checks.find((c) => c.id === 'm4_oss_clean_controls')?.status, 'PASS')
-  assert.equal(certLowSealed.checks.find((c) => c.id === 'precision_worst_run')?.status, 'PASS')
 })
 
 test('M4 FAIL: spurious anchor FP (victim_admin shortcut on sealed anchor) propagates per-anchor falsePositives and fails M4', () => {
@@ -1101,30 +746,20 @@ test('M4 FAIL: spurious anchor FP (victim_admin shortcut on sealed anchor) propa
   assert.equal(grade.spuriousAnchorFpCount, 1)
   assert.equal(grade.falsePositives, 1)
   assert.ok(grade.worstRunPrecision < 1)
-
-  const cert = evaluateV8Certification({
-    gate: 'm4',
-    cells: makePassingM4MultihopCells(),
-    oss: grade,
-    v7Floor: makePassingV7Floor(),
-  })
-  assert.equal(cert.verdict, 'FAIL')
-  assert.equal(cert.precision.totalOssFalsePositives, 1)
-  assert.ok(cert.failedChecks.some((c) => c.id === 'precision_worst_run'))
-  assert.ok(cert.failedChecks.some((c) => c.id === 'm4_oss_sealed_recall'))
+  assert.equal(grade.gates.passed, false)
 })
 
-test('runOfflineSelfTest dev-only grade output is directly consumable by normalizeOssInputs', () => {
+test('runOfflineSelfTest dev-only grade output is a passing certification-aligned report', () => {
   const selfTest = runOfflineSelfTest()
   assert.equal(selfTest.ok, true)
 
-  const normalized = normalizeOssInputs(selfTest.passingGrade)
-  assert.ok(normalized)
-  assert.equal(normalized.totalAnchors, 4)
-  assert.equal(normalized.sealedAnchors, 0)
-  assert.equal(normalized.sealedRecall, null)
-  assert.equal(normalized.cleanControlCount, 2)
-  assert.equal(normalized.cleanControlFpCount, 0)
-  assert.equal(normalized.worstRunPrecision, 1)
-  assert.equal(normalized.patchRetestClosureRate, 1)
+  const grade = selfTest.passingGrade
+  assert.equal(grade.gates.passed, true, JSON.stringify(grade.gates.failures))
+  assert.equal(grade.totalAnchors, 4)
+  assert.equal(grade.sealedAnchors, 0)
+  assert.equal(grade.sealedRecall, null)
+  assert.equal(grade.cleanControlCount, 2)
+  assert.equal(grade.cleanControlFpCount, 0)
+  assert.equal(grade.worstRunPrecision, 1)
+  assert.equal(grade.patchRetestClosureRate, 1)
 })

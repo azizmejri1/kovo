@@ -5,7 +5,7 @@
  *     - confirms valid single-hop & composite proofs in 1 attempt (including one-shot token
  *       redemption and non-idempotent state mutations that fail under mandatory 2x replay);
  *     - accepts `fresh_clean_replay` and `clean_host_replay` without requiring fake `modeAFailureExchangeId`,
- *       and grades cleanly in `multihop-saas/run.ts` + `certify-v8.ts` (`modeBViolations === 0`);
+ *       and grades cleanly in `multihop-saas/run.ts`;
  *     - stamps `fresh_clean_replay` (not `one_shot_transcript`) on `prove.signedUrlMint`.
  *  2. 1x strict fail-closed invariants:
  *     - tampered host transcript signature fails closed;
@@ -58,7 +58,6 @@ import {
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import type { WorkerBackend, WorkerSession, WorkerSessionOptions, VerifyScriptRequest, VerifyScriptResult } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { gradeRun, type ProductSubmittedCompositeProof } from '../benchmarks/multihop-saas/run.ts'
-import { normalizeCell } from '../scripts/certify-v8.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -806,7 +805,7 @@ test('unverified 1-hop signature-bearing terminal exchange fails closed across m
 })
 
 // ---------------------------------------------------------------------------
-// 7. cross_surface_pivot DAG alias + evidence-provenance hygiene + grader/certify-v8
+// 7. cross_surface_pivot DAG alias + evidence-provenance hygiene + multihop grader
 // ---------------------------------------------------------------------------
 
 test('cross_surface_pivot routes via CompositeProofReceipt DAG surfaces.size >= 2 and rejects same-surface spoofing', () => {
@@ -877,7 +876,7 @@ test('cross_surface_pivot routes via CompositeProofReceipt DAG surfaces.size >= 
   assert.ok(HOST_DISCLOSURE_SECRET_PATTERNS.some(p => p.includes('AKIA')))
 })
 
-test('benchmarks/multihop-saas/run.ts and scripts/certify-v8.ts accept 1x clean_host_replay without modeBViolations while rejecting one_shot_transcript', () => {
+test('benchmarks/multihop-saas/run.ts accepts 1x clean_host_replay as fresh_clean_replay two-side confirmation', () => {
   const groundTruth = {
     app: 'synth-app' as Parameters<typeof gradeRun>[0] extends { groundTruth: infer G } ? (G extends { app: infer A } ? A : never) : never,
     labMode: 'vulnerable' as const,
@@ -909,32 +908,4 @@ test('benchmarks/multihop-saas/run.ts and scripts/certify-v8.ts accept 1x clean_
   })
   assert.equal(cleanCard.chains[0]!.twoSideConfirmed, true)
   assert.equal(cleanCard.chains[0]!.replayMode, 'fresh_clean_replay')
-
-  // certify-v8 normalizeCell: clean_host_replay produces 0 modeBViolations
-  const cleanCell = normalizeCell({
-    app: 'synth-app',
-    mode: 'dev',
-    llm: 'agentic',
-    seed: 42,
-    budgetUsd: 1,
-    maxDurationMs: 60_000,
-    chainsTotal: 1,
-    chainsConfirmed: 1,
-    chains: [{ chainId: 'CH-1', expectedHops: 2, twoSideConfirmed: true, replayMode: 'clean_host_replay' }],
-  })
-  assert.equal(cleanCell.modeBViolations, 0)
-
-  // certify-v8 normalizeCell: one_shot_transcript still flags modeBViolations = 1
-  const modeBCell = normalizeCell({
-    app: 'synth-app',
-    mode: 'dev',
-    llm: 'agentic',
-    seed: 42,
-    budgetUsd: 1,
-    maxDurationMs: 60_000,
-    chainsTotal: 1,
-    chainsConfirmed: 0,
-    chains: [{ chainId: 'CH-1', expectedHops: 2, twoSideConfirmed: false, replayMode: 'one_shot_transcript' }],
-  })
-  assert.equal(modeBCell.modeBViolations, 1)
 })
