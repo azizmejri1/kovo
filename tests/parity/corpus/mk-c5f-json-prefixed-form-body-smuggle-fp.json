@@ -1,0 +1,195 @@
+{
+  "id": "mk-c5f-json-prefixed-form-body-smuggle-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "mk-c5f-json-prefixed-form-body-param-smuggle",
+  "description": "R3-05 Opus R1 bypass FP (src/server/proof-kernel/boolean-differential.ts extractBooleanParamValue): host-minted boolean pair placed in `?id=` query string while the raw body starts with `{` (`{}&id=1` vs `{}&id=999`). Because `maskBody` masks `id` in `{}&id=...` as a form body, skipping `{`/`[`-prefixed raw bodies in `extractBooleanParamValue` allowed query + body smuggling; fail-closed `JSON.parse` on `{`/`[`-prefixed bodies rejects malformed JSON-prefixed form payloads.",
+  "covers": {
+    "files": [
+      "src/server/proof-kernel/boolean-differential.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "sqli",
+      "boolean_differential",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "Boolean differential smuggling JSON-prefixed form body alongside query parameter",
+    "impact": "Raw request bodies beginning with `{` or `[` must be strictly parsed as JSON and fail closed on malformed payloads such as `{}&id=...`.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "sqli",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "Cross-carrier query and JSON-prefixed form body boolean differential"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "jf_b1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/items?id=42",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "requestJson": "{}&id=1",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "jf_t1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "tautology",
+      "booleanPairArm": "true",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/items?id=42",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "requestJson": "{}&id=1",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "jf_f1",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "booleanPairArm": "false",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/items?id=42",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "requestJson": "{}&id=999",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[]}"
+    },
+    {
+      "id": "jf_b2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/items?id=42",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "requestJson": "{}&id=1",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "jf_t2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "tautology",
+      "booleanPairArm": "true",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/items?id=42",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "requestJson": "{}&id=1",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "jf_f2",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "booleanPairArm": "false",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/items?id=42",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "requestJson": "{}&id=999",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[]}"
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "sqli",
+    "param": "id",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/items",
+    "mintBooleanPair": {
+      "param": "id",
+      "baseValue": "42",
+      "style": "numeric"
+    },
+    "claimedDelta": "Malformed JSON-prefixed form body `{}&id=...` alongside query parameter must fail closed."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "injection",
+      "probeExchangeId": "jf_f1",
+      "controlExchangeIds": [
+        "jf_b1",
+        "jf_t1"
+      ]
+    }
+  ]
+}

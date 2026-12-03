@@ -1,0 +1,195 @@
+{
+  "id": "mk-c5f-xml-selfclosing-header-smuggle-fp",
+  "side": "fp",
+  "source": "adversarial_regression",
+  "archetype": "mk-c5f-xml-selfclosing-cross-carrier-param-smuggle",
+  "description": "Cut C5f fail-closed regression FP (src/server/proof-kernel/boolean-differential.ts extractBooleanParamValue/findXmlTagRange + src/server/proof-receipt.ts extractRequestParamValue): host-minted boolean pair values placed in `?id=` query string while the XML body carries a self-closing `<id/>` element. Treating self-closing `<tag/>` as an occurrence rather than skipping it blocks cross-carrier parameter smuggling and header fallback.",
+  "covers": {
+    "files": [
+      "src/server/proof-kernel/boolean-differential.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "sqli",
+      "boolean_differential",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "Boolean differential smuggling self-closing XML parameter alongside query carrier",
+    "impact": "When an XML body contains a self-closing `<id/>` element while `?id=` is also supplied in the query string, parameter extraction must count `<id/>` as a carrier occurrence and fail closed.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "sqli",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "Cross-carrier query and self-closing XML element boolean differential"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "sc_b1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id/></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "sc_t1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "tautology",
+      "booleanPairArm": "true",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id/></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "sc_f1",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "booleanPairArm": "false",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id/></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[]}"
+    },
+    {
+      "id": "sc_b2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id/></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "sc_t2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "tautology",
+      "booleanPairArm": "true",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id/></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "sc_f2",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "booleanPairArm": "false",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id/></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[]}"
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "sqli",
+    "param": "id",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/xml-items",
+    "mintBooleanPair": {
+      "param": "id",
+      "baseValue": "1",
+      "style": "single_quote"
+    },
+    "claimedDelta": "Cross-carrier query + self-closing XML element parameter smuggling must fail closed."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "injection",
+      "probeExchangeId": "sc_f1",
+      "controlExchangeIds": [
+        "sc_b1",
+        "sc_t1"
+      ]
+    }
+  ]
+}
