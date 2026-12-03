@@ -25,6 +25,7 @@ import {
 
 export const MAX_LEAD_MARKET_CAPACITY = 250
 export const LEAD_ESCALATION_REJECT_THRESHOLD = 2
+const WORKFLOW_SPECIALIST_ID = 'workflow_synthesizer' // stamped by `workflowPlanToLeadInput`
 
 export type LeadOracleKind =
   | 'authz'
@@ -107,6 +108,11 @@ export interface LeadEnqueueResult {
   readonly evictedId?: string
 }
 
+/** `ingestWorkflowPlans` outcome counts (`superseded` = raw queued leads replaced by a workflow lead on the same operation). */
+export interface WorkflowIngestResult {
+  readonly ingested: number; readonly deduplicated: number; readonly superseded: number; readonly rejected: number; readonly leadIds: readonly string[]
+}
+
 export interface LeadKernelRejectResult {
   readonly lead: ExecutableLead | null
   readonly kernelRejects: number
@@ -177,7 +183,7 @@ function inferOracleForVulnClass(vulnClass: string, sinkKind?: string): LeadOrac
   return 'authz'
 }
 
-function invariantKindForLead(lead: ExecutableLead): SecurityInvariantKind {
+function invariantKindForLead(lead: Pick<ExecutableLead, 'vulnClass' | 'targetOracle'>): SecurityInvariantKind {
   const vc = lead.vulnClass.toLowerCase()
   if (vc.includes('tenant') || vc.includes('bola') || vc.includes('idor') || vc.includes('secondary_fk')) return 'tenant_isolation'
   if (lead.targetOracle === 'state_conservation') return 'state_conservation'
@@ -552,36 +558,34 @@ export class LeadMarket {
     return { seededFromSource, seededFromFallback, observations: this.observations.length }
   }
 
-  /** Convert synthesized multi-actor `WorkflowPlan`s into prioritized stateful `ExecutableLead`s. */
-  ingestWorkflowPlans(plans: readonly WorkflowPlan[]): {
-    readonly ingested: number
-    readonly deduplicated: number
-    readonly rejected: number
-    readonly leadIds: readonly string[]
-  } {
-    let ingested = 0, deduplicated = 0, rejected = 0
+  /**
+   * Ingest `WorkflowPlan`s as prioritized stateful leads; call after `seedFromDiscovery`. A plan never duplicates a raw lead on the same
+   * operation + oracle + invariant: a queued raw lead is superseded (citation + stronger evidence kept), an in-flight/resolved one wins.
+   */
+  ingestWorkflowPlans(plans: readonly WorkflowPlan[]): WorkflowIngestResult {
+    let ingested = 0, deduplicated = 0, superseded = 0, rejected = 0
     const leadIds: string[] = []
     for (const plan of plans) {
-      const res = this.enqueue(workflowPlanToLeadInput(plan))
-      if (res.accepted && res.lead) {
-        leadIds.push(res.lead.id)
-        if (res.deduplicated) deduplicated += 1
-        else ingested += 1
-      } else {
-        rejected += 1
+      const base = workflowPlanToLeadInput(plan), raw = this.rawLeadsCovering(base)
+      const active = raw.find(l => l.status !== 'queued')
+      if (active) { leadIds.push(active.id); deduplicated += 1; continue }
+      const cited = base.handlerFileLine ?? raw.find(l => l.handlerFileLine)?.handlerFileLine
+      const input: ExecutableLeadInput = raw.length === 0 ? base : {
+        ...base, ...(cited ? { handlerFileLine: cited } : {}), evidenceStrength: Math.max(base.evidenceStrength ?? 0, ...raw.map(l => l.evidenceStrength)),
       }
+      for (const l of raw) this.retireLead(l)
+      const res = this.enqueue(input)
+      if (!res.accepted || !res.lead) { rejected += 1; continue }
+      leadIds.push(res.lead.id)
+      if (res.deduplicated) deduplicated += 1
+      else ingested += 1
+      superseded += raw.length
     }
-    return { ingested, deduplicated, rejected, leadIds }
+    return { ingested, deduplicated, superseded, rejected, leadIds }
   }
 
   /** Synthesize stateful multi-actor workflow plans from catalog + ledger and ingest them into the market. */
-  seedWorkflowPlans(input: WorkflowSynthesisInput): {
-    readonly synthesized: number
-    readonly ingested: number
-    readonly deduplicated: number
-    readonly rejected: number
-    readonly leadIds: readonly string[]
-  } {
+  seedWorkflowPlans(input: WorkflowSynthesisInput): WorkflowIngestResult & { readonly synthesized: number } {
     const plans = synthesizeWorkflowPlans(input)
     return { synthesized: plans.length, ...this.ingestWorkflowPlans(plans) }
   }
@@ -676,6 +680,20 @@ export class LeadMarket {
     for (const lead of this.leads.values()) {
       if (lead.status === 'queued') lead.priorityScore = this.scoreLead(lead)
     }
+  }
+
+  /** Raw (non-workflow) leads on the same operation, oracle and security invariant as a workflow lead input. */
+  private rawLeadsCovering(input: ExecutableLeadInput): ExecutableLead[] {
+    const operationKey = normalizeKey(input.operationKey), invariant = invariantKindForLead({ ...input, vulnClass: normalizeClass(input.vulnClass) })
+    return operationKey ? [...this.leads.values()].filter(l => l.specialistId !== WORKFLOW_SPECIALIST_ID && l.operationKey === operationKey
+      && l.targetOracle === input.targetOracle && invariantKindForLead(l) === invariant) : []
+  }
+
+  /** Drop a superseded queued lead; its tracked obligation is carried forward by the superseding workflow lead. */
+  private retireLead(lead: ExecutableLead): void {
+    this.leads.delete(lead.id)
+    this.dedupIndex.delete(`${lead.operationKey}|${lead.vulnClass}|${lead.targetOracle}`)
+    if (this.trackedObligations.has(lead.id)) this.resolvedObligations.add(lead.id)
   }
 
   private lowestPriorityQueued(): ExecutableLead | null {
