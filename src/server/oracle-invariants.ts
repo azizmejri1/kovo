@@ -454,6 +454,9 @@ export interface ImpactStep {
   structuredSecretMatches?: readonly StructuredSecretFingerprint[]
   /** Host-recorded wall-clock duration (timing-differential evidence). */
   durationMs?: number
+  /** Host-recorded wall-clock start/end timestamps (ms) for cited-window interval overlap (`R3-05`). */
+  startedAt?: number
+  endedAt?: number
   /** HostFactLog monotonic sequence number for cited-window completeness checks (`R4-C-4`). */
   seq?: number
   /** Evidence role the recipe asked this exchange to fill (`benign_baseline`, `tautology`, `contradiction`, `denied_control`, ...).
@@ -2239,72 +2242,37 @@ function stepSeqOf(step: ImpactStep, fallbackOrder?: ReadonlyMap<string, number>
   return null
 }
 
-function stepResourceIds(step: ImpactStep): Set<string> {
-  const ids = new Set<string>()
-  for (const id of resourceIdsInJson(step.requestJson)) ids.add(id)
-  for (const id of resourceIdsInJson(step.json)) ids.add(id)
-  const raw = (step.pathAndQuery ?? step.route ?? '').split('?')[0] ?? ''
-  for (const seg of raw.split('/').filter(Boolean)) {
-    const trimmed = seg.trim()
-    if (trimmed && !trimmed.startsWith(':') && /\d/.test(trimmed) && trimmed.length <= 128) {
-      ids.add(trimmed)
-    }
-  }
-  return ids
+function stepIntervalOf(s: Pick<ImpactStep, 'startedAt' | 'endedAt' | 'durationMs'>): { start: number; end: number } | null {
+  if (typeof s.startedAt !== 'number' || !Number.isFinite(s.startedAt)) return null
+  const end = typeof s.endedAt === 'number' && Number.isFinite(s.endedAt)
+    ? Math.max(s.startedAt, s.endedAt)
+    : s.startedAt + Math.max(0, typeof s.durationMs === 'number' && Number.isFinite(s.durationMs) ? s.durationMs : 0)
+  return { start: s.startedAt, end }
 }
 
-function targetsSameResourceForWindow(candidate: ImpactStep, anchors: readonly ImpactStep[]): boolean {
-  const candIds = stepResourceIds(candidate)
-  for (const anchor of anchors) {
-    if (!relatedRoute(candidate, anchor) && !sameRoute(candidate, anchor)) continue
-    const anchorIds = stepResourceIds(anchor)
-    if (candIds.size > 0 && anchorIds.size > 0) {
-      if ([...candIds].some(id => anchorIds.has(id))) return true
-      continue
-    }
-    return true
-  }
-  return false
-}
-
-/**
- * Enforce cited-window completeness from `HostFactLog` sequence ordering (`R4-C-4`):
- * reject if any uncited mutating exchange targeting the same resource falls strictly inside the
- * cited sequence window `[windowStartSeq, windowEndSeq]`.
- */
+/** Cited-window completeness (`R4-C-4`/`R3-05`): reject uncited mutating exchanges overlapping `[startSeq, endSeq]` or `[windowStartMs, windowEndMs]`. */
 export function checkCitedWindowCompleteness(input: {
-  citedSteps: readonly ImpactStep[]
-  allTranscriptSteps?: readonly ImpactStep[] | null
-  windowStartSeq?: number | null
-  windowEndSeq?: number | null
-  anchorSteps?: readonly ImpactStep[]
+  citedSteps: readonly ImpactStep[]; allTranscriptSteps?: readonly ImpactStep[] | null
+  windowStartSeq?: number | null; windowEndSeq?: number | null; anchorSteps?: readonly ImpactStep[]
 }): CitedWindowCompletenessResult {
   const transcript = input.allTranscriptSteps
-  if (!transcript || transcript.length === 0) {
-    return { complete: true, uncitedMutatingIds: [] }
-  }
-  const fallbackOrder = new Map<string, number>()
-  for (let idx = 0; idx < transcript.length; idx += 1) {
-    fallbackOrder.set(transcript[idx]!.id, idx + 1)
-  }
-  const citedIds = new Set(input.citedSteps.map(step => step.id))
-  const anchors = input.anchorSteps && input.anchorSteps.length > 0 ? input.anchorSteps : input.citedSteps
-  const anchorSeqs = anchors
-    .map(step => stepSeqOf(step, fallbackOrder))
-    .filter((n): n is number => n !== null)
-  const startSeq = input.windowStartSeq ?? (anchorSeqs.length > 0 ? Math.min(...anchorSeqs) : null)
-  const endSeq = input.windowEndSeq ?? (anchorSeqs.length > 0 ? Math.max(...anchorSeqs) : null)
-  if (startSeq === null || endSeq === null || endSeq <= startSeq) {
-    return { complete: true, uncitedMutatingIds: [] }
-  }
+  if (!transcript || transcript.length === 0) return { complete: true, uncitedMutatingIds: [] }
+  const order = new Map(transcript.map((s, i) => [s.id, i + 1])), citedIds = new Set(input.citedSteps.map(s => s.id))
+  const anchors = input.anchorSteps?.length ? input.anchorSteps : input.citedSteps
+  const seqs = anchors.map(s => stepSeqOf(s, order)).filter((n): n is number => n !== null)
+  const startSeq = input.windowStartSeq ?? (seqs.length ? Math.min(...seqs) : null)
+  const endSeq = input.windowEndSeq ?? (seqs.length ? Math.max(...seqs) : null)
+  const ivs = anchors.map(stepIntervalOf).filter((x): x is { start: number; end: number } => x !== null)
+  const wStart = ivs.length ? Math.min(...ivs.map(x => x.start)) : null, wEnd = ivs.length ? Math.max(...ivs.map(x => x.end)) : null
+  const hasSeq = startSeq !== null && endSeq !== null && endSeq > startSeq, hasTime = wStart !== null && wEnd !== null
+  if (!hasSeq && !hasTime) return { complete: true, uncitedMutatingIds: [] }
   const uncitedMutatingIds: string[] = []
   for (const entry of transcript) {
-    if (citedIds.has(entry.id)) continue
-    if (!stepMutatesState(entry)) continue
-    const seq = stepSeqOf(entry, fallbackOrder)
-    if (seq === null || seq <= startSeq || seq >= endSeq) continue
-    if (!targetsSameResourceForWindow(entry, anchors)) continue
-    uncitedMutatingIds.push(entry.id)
+    if (citedIds.has(entry.id) || (!stepMutatesState(entry) && (entry.method ?? '').toUpperCase() !== 'BROWSER')) continue
+    const seq = stepSeqOf(entry, order), iv = stepIntervalOf(entry)
+    const inSeq = hasSeq && seq !== null && seq > startSeq! && seq < endSeq!
+    const inTime = hasTime && iv !== null && iv.start <= wEnd! && iv.end >= wStart!
+    if (inSeq || inTime || (!hasTime && iv !== null && iv.end === Number.MAX_SAFE_INTEGER)) uncitedMutatingIds.push(entry.id)
   }
   return { complete: uncitedMutatingIds.length === 0, uncitedMutatingIds }
 }

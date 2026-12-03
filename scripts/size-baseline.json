@@ -18,7 +18,7 @@
     "src/server/discovery/graph/program-graph.ts": 4996,
     "src/server/discovery/providers/phase0-recon.ts": 7673,
     "src/server/execution.ts": 2895,
-    "src/server/oracle-invariants.ts": 4806,
+    "src/server/oracle-invariants.ts": 4774,
     "src/server/orchestration/assignments/exec-dispatch.ts": 3952,
     "src/server/orchestration/planner/exec-recon-planner.ts": 4071,
     "src/server/proof-receipt.ts": 4386,

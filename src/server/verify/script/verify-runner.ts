@@ -326,6 +326,7 @@ export interface VerifyAttemptSession {
   runId?: string
   transcript: TranscriptStore
   execute(candidate: VerificationCandidate, signal: AbortSignal): Promise<AttemptExecution>
+  drainPending?(timeoutMs?: number): Promise<number>
   close(): Promise<void>
 }
 
@@ -452,6 +453,7 @@ async function runAttempt(
     const timeout = AbortSignal.timeout(options.timeoutMs ?? 120_000)
     const deadline = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
     const execution = await session.execute(options.candidate, deadline)
+    await session.drainPending?.()
     const rawResultError = execution.result && typeof execution.result === 'object' && !Array.isArray(execution.result)
       && typeof (execution.result as { error?: unknown }).error === 'string'
       ? (execution.result as { error: string }).error.trim()
@@ -674,6 +676,7 @@ export interface LocalAttemptServer {
   readonly transcript: TranscriptStore
   readonly runId?: string
   start(): Promise<unknown>
+  drainPending?(timeoutMs?: number): Promise<number>
   close(): Promise<void>
 }
 
@@ -709,6 +712,7 @@ export function buildLocalAttemptFactory(
           signal,
         })
       },
+      ...(server.drainPending ? { drainPending: (timeoutMs?: number) => server.drainPending!(timeoutMs) } : {}),
       async close() {
         await server.close()
       },

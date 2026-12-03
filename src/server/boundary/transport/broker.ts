@@ -5726,9 +5726,10 @@ export class RequestBroker implements BrokerPort {
         // Ensure the bucket has enough tokens for a synchronized burst of up to reqs.length
         state.tokens = Math.max(state.tokens, reqs.length)
       }
-      return await Promise.all(
-        preparedList.map(({ req, prepared }) => this.executePreparedHttp(prepared, req, grant, signal, { bypassConcurrency: true })),
-      )
+      const settled = await Promise.allSettled(preparedList.map(({ req, prepared }) => this.executePreparedHttp(prepared, req, grant, signal, { bypassConcurrency: true })))
+      const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+      if (failed) throw failed.reason
+      return settled.map(r => (r as PromiseFulfilledResult<BrokerExchangeResult>).value)
     } finally {
       for (const origin of lockedOrigins) {
         this.releaseBatchLock(origin, lockOwner)
@@ -5829,16 +5830,17 @@ export class RequestBroker implements BrokerPort {
       // barrier turn (single-packet / last-byte style). The HTTP/1.1 path ignores the barrier.
       const usesNativeHttp2 = this.transportConfig.http2 && this.options.transport === undefined
       const raceBarrier = usesNativeHttp2 ? new RaceBarrier(preparedList.length) : undefined
-      results = await Promise.all(
+      const settled = await Promise.allSettled(
         preparedList.map(({ req, prepared }) =>
           this.executePreparedHttp(prepared, req, grant, signal, {
-            bypassConcurrency: true,
-            preResolvedAddresses: resolvedByHost.get(prepared.url.hostname),
-            raceBurst: true,
+            bypassConcurrency: true, preResolvedAddresses: resolvedByHost.get(prepared.url.hostname), raceBurst: true,
             ...(raceBarrier ? { raceBarrier } : {}),
           }),
         ),
       )
+      const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+      if (failed) throw failed.reason
+      results = settled.map(r => (r as PromiseFulfilledResult<BrokerExchangeResult>).value)
     } finally {
       for (const origin of markedOrigins) {
         this.releaseBatchLock(origin, lockOwner)
