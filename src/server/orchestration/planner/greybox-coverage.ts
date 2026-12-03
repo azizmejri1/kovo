@@ -15,9 +15,6 @@ import type { Run, Store } from '../../store.ts'
 export interface StructuredChainHopInput { hop?: number; origin?: string; method?: string; endpoint: string; role?: string }
 export interface StructuredMultiHopStepFields { stepKind?: 'single_surface' | 'multi_hop_chain'; chainHops?: readonly StructuredChainHopInput[]; terminalVulnClass?: string }
 
-export const MODE_A_COMPOSITE_PROOF_DIRECTIVE =
-  'Probe hops cheaply with request_http / request_http_batch first; call kovo_verify ONLY for a complete end-to-end chain ending on a high-impact terminal. In ONE cohesive kovo_verify script (unauth, revoked/stale, or low-priv Hop 1 — never elevated/target-tenant; multi-persona handoffs via sealed capabilities allowed): bind ch.control(...) to the terminal BEFORE Hop 1, link every ch.hop(...) to terminalHopId via ch.seal(...) / ctx.seal_capability ({ capability: cap }) or ch.stateTransition(...), and confirm via ch.prove() / ctx.prove_composite (Mode A fresh_clean_replay) — never stop at an intermediate stub.'
-
 const DEFAULT_MAX_GREYBOX_REVOKED_STEPS = 3
 const HRC_STUB_TITLE_RE = /^High-risk route coverage\b/i
 
@@ -43,16 +40,6 @@ export function normalizeHopEndpoint(raw: string): { origin?: string; path: stri
   const trimmed = raw.trim()
   if (/^https?:\/\//i.test(trimmed)) { try { const url = new URL(trimmed); return { origin: url.origin, path: normalizeRouteTemplate(`${url.pathname}${url.search}`) } } catch { return { path: '/' } } }
   return { path: normalizeRouteTemplate(trimmed.startsWith('/') ? trimmed : `/${trimmed}`) }
-}
-/** Format structured `chainHops` into canonical `Hop 1 (METHOD /path) -> Hop 2 (...)` syntax. */
-export function formatCanonicalChainHops(chainHops: readonly StructuredChainHopInput[] | undefined, defaultOrigin?: string, terminalVulnClass?: string): string {
-  if (!chainHops?.length) return ''
-  const ordered = chainHops.map((h, idx) => ({ ...h, hopNum: typeof h.hop === 'number' && Number.isInteger(h.hop) && h.hop > 0 ? h.hop : idx + 1 })).sort((a, b) => a.hopNum - b.hopNum)
-  const parts = ordered.map(h => {
-    const parsed = normalizeHopEndpoint(h.endpoint), method = (h.method?.trim() || 'ANY').toUpperCase(), hopOrigin = h.origin?.trim() || parsed.origin
-    return `Hop ${h.hopNum} (${method} ${parsed.path}${hopOrigin && hopOrigin !== defaultOrigin ? ` on ${hopOrigin}` : ''}${h.role?.trim() ? ` as ${h.role.trim()}` : ''})`
-  })
-  return `${parts.join(' -> ')}${terminalVulnClass?.trim() ? ` [terminal=${terminalVulnClass.trim()}]` : ''}`
 }
 /** True when a code-audit / policy-gap fact reports closure, refutation, or hardening (never promotable). */
 export function isClosedOrRefutedAuditFact(fact: { summary: string; data: unknown }): boolean {

@@ -6,5 +6,5 @@ export { createFrontierPort, DefaultFrontierPort, normalizeRootViolationEdgeKey 
 export type { FrontierPortOptions, FrontierRootEdgeClosureRecord } from './frontier-port.ts'
 export { ExecBoardManager } from './exec-board.ts'
 export type { ExecBoardHost } from './exec-board.ts'
-export { ProbePlanRegistry, selectRankedProbeTargets } from './probe-plan.ts'
+export { ProbePlanRegistry } from './probe-plan.ts'
 export type { Phase0GraphwireExtras, Phase0ProbePlanSummary } from './probe-plan.ts'

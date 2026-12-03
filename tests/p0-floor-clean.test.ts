@@ -1,16 +1,4 @@
-/**
- * Phase-0 floor-clean behavioral suite.
- *
- * Proves the `$0` deterministic engine is driven strictly by the discovered surface:
- *  1. The deterministic engine probes only the discovered endpoints it was given (a route flagged
- *     as a conventional-wordlist entry is ignored by default).
- *  2. The cleaned probe families (authz, xxe, traversal, jwt, mass-assignment) still detect generic
- *     issues on generic discovered endpoints, with generic OS / vendor-format oracles instead of
- *     fixture-specific paths, canary grammars or env toggles.
- *
- * Everything runs against an in-process `node:http` server on loopback. (The `ExecFloorLane` surface-derivation
- * case was retired with the legacy `--no-llm` floor lane in Tier-B PR-N3.)
- */
+
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
@@ -20,15 +8,8 @@ import { describe, test } from 'node:test'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
-import {
-  conventionalWordlistEnabled,
-  engineWordlistSurface,
-  runDeterministicEngine,
-} from '../src/server/discovery/detectors/deterministic-engine.ts'
-import type { EngineEndpoint, EnginePersona } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
-import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 // Loopback targets are only reachable in local-lab mode; nothing here depends on lab fixtures.
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -211,70 +192,6 @@ function persona(handle: string, origin: string, privilege: 'admin' | 'viewer' |
     canaryMarkers: [],
   }
 }
-
-describe('deterministic engine probes only the discovered surface', () => {
-  test('conventional-wordlist entries are inert by default and requests stay on discovered routes', async t => {
-    const server = await startTestServer()
-    t.after(() => server.close())
-    assert.equal(conventionalWordlistEnabled({}), false)
-
-    const discovered: EngineEndpoint = {
-      id: `GET:${DISCOVERED_SEARCH}`,
-      origin: server.origin,
-      method: 'GET',
-      pathTemplate: DISCOVERED_SEARCH,
-      params: [{ name: 'q', location: 'query' }],
-      riskScore: 80,
-      source: 'openapi',
-    }
-    const conventional: EngineEndpoint = {
-      ...discovered,
-      id: 'GET:/catalog/wordlist-only',
-      pathTemplate: '/catalog/wordlist-only',
-      source: 'conventional',
-    }
-    const filtered = engineWordlistSurface([discovered, conventional], false)
-    assert.deepEqual(filtered.map(endpoint => endpoint.pathTemplate), [DISCOVERED_SEARCH])
-
-    const personas: EnginePersona[] = [{ handle: 'persona-a', roleLabel: 'member (t1)', privilege: 'member', tenant: 't1' }]
-    const resolvedPersonas = new Map([['persona-a', persona('persona-a', server.origin, 'member')]])
-    const confirmed: string[] = []
-    const report = await runDeterministicEngine({
-      runId: 'run-floor-clean-engine',
-      assignmentId: 'asg-floor-clean-engine',
-      signal: new AbortController().signal,
-      endpoints: [discovered, conventional],
-      personas,
-      broker: new RequestBroker(),
-      grant: makeGrant(server.origin, { personas: resolvedPersonas }),
-      backend: {} as WorkerBackend,
-      tier: 1,
-      maxRequests: 40,
-      maxDurationMs: 8_000,
-      verify: async () => ({
-        verdict: 'confirmed',
-        outcome: { confirmed: true, controlPassed: true, observed: 'database error differential', expected: 'parameterized query' },
-        exchangeIds: ['verify-1'],
-        exchanges: [],
-        evidencePayload: {},
-        evidenceSha256: 'sha',
-      }),
-      onConfirmed: input => {
-        confirmed.push(input.vulnClass)
-        return 'finding-1'
-      },
-    })
-
-    assert.ok(report.requestsUsed > 0, 'the engine should probe the discovered endpoint')
-    assert.ok(report.hypothesesFormed > 0, 'the engine should form hypotheses from the discovered surface')
-    assert.ok(report.signals > 0, 'the generic SQL error sink should produce a signal')
-    assert.ok(confirmed.length > 0, 'a verified signal should reach the persistence callback')
-    assert.ok(
-      server.requests.every(request => request.pathname === DISCOVERED_SEARCH),
-      `engine requests left the discovered surface: ${JSON.stringify([...new Set(server.requests.map(request => request.pathname))])}`,
-    )
-  })
-})
 
 describe('cleaned probe families detect generic issues on generic endpoints', () => {
   test('authz matrix confirms a cross-actor object read and a generic vendor-format credential leak', async t => {

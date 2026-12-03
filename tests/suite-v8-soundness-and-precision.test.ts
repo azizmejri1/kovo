@@ -12,12 +12,10 @@ import test, { describe } from 'node:test'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { type Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { type CompositeProofReceipt, type HostSignedTranscript, type HostTranscriptEntry, sha256Hex, signHostRecord, verifyCompositeReceipt } from '../src/server/composite-receipt.ts'
-import { type EnginePersona, personaPicks } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import { actorFromPersona, type ActorIdentity, actorsAreCrossTenant, actorsShareTenant, assessAuthorizationImpact, type ImpactStep, parseRoleLabel, parseRoleMemberships, parseRoleTenants } from '../src/server/oracle-invariants.ts'
 import { evaluateV8OracleFamily } from '../src/server/v8-oracle-families.ts'
 import { hydrateV8OracleInput } from '../src/server/v8-oracle-hydrate.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'
-import { floorActorFor } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
 import { verifyScript } from '../src/server/verify/script/verify-runner.ts'
 import { scanTextForContamination } from '../scripts/check-v8-contamination.ts'
@@ -673,46 +671,6 @@ describe('v8-same-tenant-precision', async () => {
       assert.equal(actorsAreCrossTenant(ownerA, dual), false)
       assert.equal(actorsAreCrossTenant(memberB, dual), false)
       assert.equal(actorsAreCrossTenant(ownerA, memberB), true)
-    })
-
-    test('personaPicks pairs only strictly disjoint cross-tenant personas and never pairs same-tenant peers', () => {
-      // Multi-tenant SaaS where EnginePersona.tenant was left undefined by a caller that only parsed `(tenant)`.
-      const multiTenantPersonas: EnginePersona[] = [
-        { handle: 'owner_a', roleLabel: 'owner@org_a', privilege: 'owner' },
-        { handle: 'member_a', roleLabel: 'member@org_a', privilege: 'member' },
-        { handle: 'viewer_a', roleLabel: 'viewer@org_a', privilege: 'viewer' },
-        { handle: 'dual_member', roleLabel: 'admin@org_a, viewer@org_b', privilege: 'admin' },
-        { handle: 'member_b', roleLabel: 'member@org_b', privilege: 'member' },
-      ]
-      const picks = personaPicks(multiTenantPersonas)
-      assert.equal(picks.owner?.handle, 'owner_a')
-      assert.equal(picks.crossTenant?.handle, 'member_b', 'must skip member_a, viewer_a, and dual_member to pick disjoint org_b')
-      assert.equal(picks.lower?.handle, 'viewer_a')
-
-      // When all seeded personas belong to the SAME tenant, crossTenant must stay undefined.
-      const sameTenantOnly: EnginePersona[] = [
-        { handle: 'owner_a', roleLabel: 'owner@org_a', privilege: 'owner' },
-        { handle: 'member_a', roleLabel: 'member@org_a', privilege: 'member' },
-        { handle: 'viewer_a', roleLabel: 'viewer@org_a', privilege: 'viewer' },
-      ]
-      const samePicks = personaPicks(sameTenantOnly)
-      assert.equal(samePicks.owner?.handle, 'owner_a')
-      assert.equal(samePicks.crossTenant, undefined, 'must never pair same-tenant personas as cross-tenant BOLA')
-      assert.equal(samePicks.lower?.handle, 'viewer_a')
-
-      // Single-tenant user-vs-user app with no tenant metadata retains user1/user2 pairing.
-      const untenantPersonas: EnginePersona[] = [
-        { handle: 'user_a', roleLabel: 'member', privilege: 'member' },
-        { handle: 'user_b', roleLabel: 'member', privilege: 'member' },
-      ]
-      const untenantPicks = personaPicks(untenantPersonas)
-      assert.equal(untenantPicks.owner?.handle, 'user_a')
-      assert.equal(untenantPicks.crossTenant?.handle, 'user_b')
-
-      // floorActorFor resolves role and tenant from role@tenant when EnginePersona.tenant is absent.
-      const floorOwner = floorActorFor('owner_a', multiTenantPersonas)
-      assert.equal(floorOwner.role, 'owner')
-      assert.equal(floorOwner.tenant, 'org_a')
     })
 
     test('same-tenant reads of org-shared resources fail closed even with amountCents, createdBy, bogus-ID 404, and Org B 403', () => {

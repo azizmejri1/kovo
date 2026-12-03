@@ -29,12 +29,7 @@ import {
 } from '../src/server/discovery/providers/phase0-recon.ts'
 import { Execution } from '../src/server/execution.ts'
 import type { InvariantHypothesis, SynthesizeInvariantsResult } from '../src/server/invariant-synthesizer.ts'
-import {
-  applyCrownJewelStepBudget,
-  detectQuarantinedOrigins,
-  dispatchFrontierWave,
-  enforcePerOriginFairness,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import { detectQuarantinedOrigins, dispatchFrontierWave, enforcePerOriginFairness } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import type { DispatchLaneStep } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { resolveRepoOriginAffinity } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
@@ -1061,44 +1056,6 @@ describe('repo to origin affinity and host quarantine', () => {
   })
 
   describe('P1 #4a: Per-Origin Soft Fairness / Concentration Guard (<= 50%)', () => {
-    test('applyCrownJewelStepBudget prevents origin[0] from monopolizing >50% of queued steps across live sibling origins', () => {
-      const origin0 = 'https://api-alpha.example'
-      const origin1 = 'https://api-beta.example'
-      const origin2 = 'https://api-gamma.example'
-
-      const candidates = [
-        // 8 higher-priority steps all on origin[0]
-        ...Array.from({ length: 8 }, (_, i) => ({
-          title: `Alpha route ${i + 1}`,
-          priority: 95 - i,
-          origins: [origin0],
-        })),
-        // 4 slightly lower-priority steps on sibling live origins
-        ...Array.from({ length: 4 }, (_, i) => ({
-          title: `Beta route ${i + 1}`,
-          priority: 82 - i,
-          origins: [origin1],
-        })),
-        ...Array.from({ length: 4 }, (_, i) => ({
-          title: `Gamma route ${i + 1}`,
-          priority: 80 - i,
-          origins: [origin2],
-        })),
-      ]
-
-      const hostTiers = {
-        [origin0]: 'crown_jewel' as const,
-        [origin1]: 'crown_jewel' as const,
-        [origin2]: 'standard' as const,
-      }
-
-      const selected = applyCrownJewelStepBudget(candidates, hostTiers, [], 8)
-      assert.equal(selected.length, 8)
-      const count0 = selected.filter(s => s.origins[0] === origin0).length
-      const countSiblings = selected.filter(s => s.origins[0] !== origin0).length
-      assert.ok(count0 <= 4, `origin[0] must not exceed 50% (4/8), got ${count0}/8`)
-      assert.ok(countSiblings >= 4, `sibling live origins must receive >= 50% (4/8), got ${countSiblings}/8`)
-    })
 
     test('dispatchFrontierWave enforces <=50% per-origin fairness with soft backfill', () => {
       const origin0 = 'https://app0.example'

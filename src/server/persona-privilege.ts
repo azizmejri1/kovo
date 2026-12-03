@@ -349,8 +349,3 @@ export function rankPersonasLowestPrivFirst<T>(
     .sort((a, b) => (a.cls.rank - b.cls.rank) || (a.configIndex - b.configIndex) || (a.position - b.position))
     .map(({ item, cls, configIndex }) => ({ item, cls, configIndex }))
 }
-
-/** Sort structured personas lowest-privilege-first (see `rankPersonasLowestPrivFirst`). */
-export function sortPersonasLowestPrivFirst<T extends PersonaMetadataInput & { configIndex?: number | null }>(items: Iterable<T>): T[] {
-  return rankPersonasLowestPrivFirst(items, item => item).map(entry => entry.item)
-}

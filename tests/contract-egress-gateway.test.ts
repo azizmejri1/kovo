@@ -932,7 +932,6 @@ describe('RequestBroker & VerifyRpcServer: migrated to EgressGateway', () => {
  */
 const WAVE_2B_RAW_DIALER_ALLOWLIST: Readonly<Record<string, string>> = {
   'src/server/boundary/transport/transport.ts': 'Wave 2B: RequestBroker Layer-1 HTTP/1.1 + HTTP/2 transport plumbing (moved W2-A)',
-  'src/server/cve-broker.ts': 'Wave 2B: OSV advisory lookup API client',
   'src/server/github-auth.ts': 'Wave 2B: GitHub OAuth / API client',
   'src/server/remediation/github-repo-sync.ts': 'Wave 2B: GitHub repository sync client (moved W2-D)',
   'src/server/discovery/surface/subdomain-discovery.ts': 'Wave 2B: passive CT / OSINT lookup client (moved W1-D)',

@@ -49,16 +49,7 @@ import {
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   measureAssignmentBriefBytes,
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
-import {
-  DET_LEAD_CONCURRENT_CAP,
-  type DispatchLaneStep,
-  isWhiteBoxStep,
-  planRoundRobinDispatch,
-  prioritizeMountedSourceInitialSteps,
-  readChainHopsFromFacts,
-  ReinvestigationGuard,
-  WHITEBOX_BLACKBOX_CAP_PRIORITY,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import { DET_LEAD_CONCURRENT_CAP, type DispatchLaneStep, isWhiteBoxStep, planRoundRobinDispatch, readChainHopsFromFacts, ReinvestigationGuard } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { ProbePlanRegistry } from '../src/server/orchestration/frontier/probe-plan.ts'
 import { ExecReconPlanner, type ExecReconPlannerHost } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import {
@@ -1177,24 +1168,6 @@ describe('white-box-first program analysis and typed chain hops (formerly v7-m2-
 
   describe('v7 M2: white-box-first default when sourceDir / mountedRepos is mounted', () => {
     const ORIGIN = 'https://wb.synth.local'
-
-    test('prioritizeMountedSourceInitialSteps removes black-box-first priority overrides when source is mounted', () => {
-      const initial = [
-        { title: 'Surface & chain investigation · wb.synth.local', hypothesis: 'Generic black-box crawl', priority: 95, skills: ['recon-modern-spa'] },
-        { title: 'Source audit verify · /v1/payouts/:id/approve', hypothesis: 'RBAC policy diff missing requireAdmin', priority: 92, skills: ['source-first-audit'] },
-        { title: 'Tier-A code lead · authz_matrix POST /v1/orders/:id/notify', hypothesis: 'A white-box dataflow slice proves outbound_fetch sink', priority: 90, skills: ['oob-ssrf-browser-chain'] },
-      ]
-
-      const mounted = prioritizeMountedSourceInitialSteps(initial, { sourceMounted: true, hasWhiteBoxSteps: true })
-      assert.equal(mounted[0]!.title, 'Source audit verify · /v1/payouts/:id/approve')
-      assert.equal(mounted[1]!.title, 'Tier-A code lead · authz_matrix POST /v1/orders/:id/notify')
-      assert.equal(mounted[2]!.title, 'Surface & chain investigation · wb.synth.local')
-      assert.ok(mounted[2]!.priority <= WHITEBOX_BLACKBOX_CAP_PRIORITY, `black-box step must be capped <= ${WHITEBOX_BLACKBOX_CAP_PRIORITY}, got ${mounted[2]!.priority}`)
-
-      // Black-box mode (no mounted source) keeps original priority intact.
-      const blackBox = prioritizeMountedSourceInitialSteps(initial, { sourceMounted: false })
-      assert.equal(blackBox[0]!.priority, 95)
-    })
 
     test('planRoundRobinDispatch schedules all white-box AST/RBAC/dataflow steps ahead of black-box steps when sourceMounted=true', () => {
       const mk = (id: string, seq: number, priority: number, title: string, skills: string[] = []): DispatchLaneStep => ({

@@ -28,8 +28,6 @@ import type { Grant, PublicAddress } from '../src/server/boundary/transport/brok
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   Execution,
-  applyCrownJewelStepBudget,
-  computeHostTiers,
   extractPersonaResourcesFromExchange,
 } from '../src/server/execution.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
@@ -955,9 +953,9 @@ test('Header hygiene noise collapse, (origin, cwe) chain dedup, 80/20 crown-jewe
   assert.ok(exported.content.includes(HEADER_POSTURE_CATEGORY))
   assert.ok(exported.content.includes('Wildcard Subdomain Credentialed CORS Exposure'))
 
-  // --- 6C. 80/20 Crown-Jewel Host Prioritization & Step Budgeting ---
+  // --- 6C. Crown-Jewel Host Tiering ---
   const allOrigins = [clerkOrigin, appOrigin, sandpackOrigin, 'https://bulletin.northstar.example', docsOrigin, blogOrigin, wwwOrigin]
-  const tiers = computeHostTiers(allOrigins)
+  const tiers = Object.fromEntries(allOrigins.map(origin => [origin, classifyHostTier(origin)]))
   assert.equal(tiers[clerkOrigin], 'crown_jewel')
   assert.equal(tiers[appOrigin], 'crown_jewel')
   assert.equal(tiers[sandpackOrigin], 'crown_jewel')
@@ -967,27 +965,6 @@ test('Header hygiene noise collapse, (origin, cwe) chain dedup, 80/20 crown-jewe
   assert.equal(tiers[wwwOrigin], 'low_value_static')
   assert.equal(classifyHostTier('https://stripe-webhooks.example'), 'crown_jewel')
 
-  // Budget allocation across 10 mixed candidate steps (6 crown-jewel, 4 static across 3 static origins)
-  const candidates = [
-    { title: 'Docs step 1', priority: 90, origins: [docsOrigin] },
-    { title: 'Docs step 2', priority: 85, origins: [docsOrigin] },
-    { title: 'Blog step 1', priority: 80, origins: [blogOrigin] },
-    { title: 'WWW step 1', priority: 75, origins: [wwwOrigin] },
-    { title: 'Clerk auth 1', priority: 70, origins: [clerkOrigin] },
-    { title: 'Clerk auth 2', priority: 68, origins: [clerkOrigin] },
-    { title: 'App API 1', priority: 65, origins: [appOrigin] },
-    { title: 'App API 2', priority: 64, origins: [appOrigin] },
-    { title: 'Sandpack JS 1', priority: 62, origins: [sandpackOrigin] },
-    { title: 'Sandpack JS 2', priority: 60, origins: [sandpackOrigin] },
-  ]
-  const allocated = applyCrownJewelStepBudget(candidates, tiers, [], 8)
-  const crownCount = allocated.filter(s => s.origins.some(o => tiers[o] === 'crown_jewel')).length
-  const staticSteps = allocated.filter(s => s.origins.every(o => tiers[o] === 'low_value_static'))
-  assert.ok(crownCount >= 6, `Expected >=6 crown-jewel steps out of ${allocated.length}, got ${crownCount}`)
-  assert.ok(staticSteps.length <= 2, `Expected <=2 static steps (<=20% share), got ${staticSteps.length}`)
-  // No static origin gets >1 step
-  const docsAllocated = staticSteps.filter(s => s.origins.includes(docsOrigin))
-  assert.ok(docsAllocated.length <= 1)
 
   // --- 6D. Multi-Persona BOLA Resource Tracking ---
   const extracted = extractPersonaResourcesFromExchange({

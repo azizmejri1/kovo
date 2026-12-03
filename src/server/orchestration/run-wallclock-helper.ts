@@ -6,7 +6,7 @@
  * bounded `seedInvariants` retry ledger each live behind one authoritative primitive.
  */
 import { isTerminalRunStatus } from '../run-status.ts'
-import { PLANNER_STAGE_RETRY_DEFAULTS, resolveRunWallClockBudget } from '../run-safety-budgets.ts'
+import { resolveRunWallClockBudget } from '../run-safety-budgets.ts'
 import type { Run, Store } from '../store.ts'
 
 type EmitEvent = (runId: string, kind: string, message: string, detail?: Record<string, unknown>) => void
@@ -128,61 +128,4 @@ export interface BoundedSeedHost<R, O> {
   seed(run: R, options: O): Promise<unknown>
   warn(runId: string, site: string, err: unknown, detail?: Record<string, unknown>): void
   event(runId: string, kind: string, message: string, detail: Record<string, unknown>): void
-}
-
-/**
- * Bounded per-run `seedInvariants` entry point: attempt cap + post-failure backoff (no per-round
- * retry spam). Each failure is reported once via `warn`; one `planner.seed_invariants_exhausted`
- * event is emitted when the cap is hit.
- */
-export class BoundedSeedRetry<R extends { id: string }, O extends { signal?: AbortSignal }> {
-  private readonly attempts = new Map<string, { attempts: number; lastFailedAt: number; exhaustedReported: boolean }>()
-
-  private readonly host: BoundedSeedHost<R, O>
-
-  constructor(host: BoundedSeedHost<R, O>) {
-    this.host = host
-  }
-
-  /** Whether another attempt is allowed for `runId` (not yet seeded, under attempt cap, past backoff). */
-  allowed(runId: string, now = Date.now()): boolean {
-    if (this.host.seeded(runId)) return false
-    const entry = this.attempts.get(runId)
-    if (!entry) return true
-    if (entry.attempts >= PLANNER_STAGE_RETRY_DEFAULTS.seedInvariantsMaxAttempts) return false
-    return now - entry.lastFailedAt >= PLANNER_STAGE_RETRY_DEFAULTS.seedInvariantsRetryBackoffMs
-  }
-
-  /** Single bounded entry point for every call site; returns true when this call seeded. Never throws. */
-  async seed(run: R, options: O, site: string): Promise<boolean> {
-    if (!this.allowed(run.id)) return false
-    try {
-      await this.host.seed(run, options)
-      this.attempts.delete(run.id)
-      return true
-    } catch (err) {
-      if (options.signal?.aborted) return false
-      const entry = this.attempts.get(run.id) ?? { attempts: 0, lastFailedAt: 0, exhaustedReported: false }
-      entry.attempts += 1
-      entry.lastFailedAt = Date.now()
-      this.attempts.set(run.id, entry)
-      const maxAttempts = PLANNER_STAGE_RETRY_DEFAULTS.seedInvariantsMaxAttempts
-      this.host.warn(run.id, site, err, { attempt: entry.attempts, maxAttempts })
-      if (entry.attempts >= maxAttempts && !entry.exhaustedReported) {
-        entry.exhaustedReported = true
-        try {
-          this.host.event(run.id, 'planner.seed_invariants_exhausted',
-            `Invariant seeding gave up after ${entry.attempts} failed attempt(s); continuing without Layer-2 invariant leads.`,
-            { attempts: entry.attempts, maxAttempts, site })
-        } catch (eventErr) {
-          this.host.warn(run.id, `${site}.exhausted_event`, eventErr)
-        }
-      }
-      return false
-    }
-  }
-
-  dispose(runId: string): void {
-    this.attempts.delete(runId)
-  }
 }

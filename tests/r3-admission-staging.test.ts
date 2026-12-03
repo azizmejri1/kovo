@@ -14,7 +14,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ApprovalPolicy } from '../src/domain.ts'
 import { authorizeStateChange, evaluateTier3Approval } from '../src/server/boundary/transport/approval-judge.ts'
-import { stagingProbeTag, tagStagingEntityBody, tagStagingEntityForm } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import {
   classifyRequestMutation,
   isDurableRouteLeaseEligible,
@@ -33,6 +32,40 @@ import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 const APP_ORIGIN = 'https://app.example.test'
 const RUN_ID = 'run-r3h1-verify'
 const TENANT_TAG = tenantTagForRun(RUN_ID)
+
+// Test-local reconstruction of the retired floor-lane staging taggers (Tier-B PR-N4 deleted the
+// legacy deterministic engine). They only build the host-tagged request shapes; every assertion
+// below still exercises the live admission / approval / scope-policy boundary.
+const STAGING_ENTITY_FIELD_RE =
+  /^(?:name|title|label|slug|subject|description|notes?|body|text|company|email|memos?|message|comment|display[_-]?name|first[_-]?name|last[_-]?name|full[_-]?name|username|handle)$/i
+
+function tagStagingEntityFields<T extends Record<string, unknown>>(fields: T, tag: string): T {
+  const out: Record<string, unknown> = { ...fields }
+  for (const key of Object.keys(out)) {
+    const value = out[key]
+    if (!STAGING_ENTITY_FIELD_RE.test(key) || typeof value !== 'string' || value.startsWith(tag)) continue
+    out[key] = `${tag}${value}`.slice(0, 160)
+  }
+  return out as T
+}
+const tagStagingEntityBody = (body: Record<string, unknown>, tag: string) => tagStagingEntityFields(body, tag)
+const tagStagingEntityForm = (form: Record<string, string>, tag: string) => tagStagingEntityFields(form, tag)
+
+function stagingProbeTag(input: {
+  environmentMode: 'staging_isolated'
+  entityTag: string
+  runId: string
+  method: string
+  probeClass: string
+  pathAndQuery: string
+  jsonBody: Record<string, unknown>
+}): { action: 'tag'; headers: Record<string, string>; jsonBody: Record<string, unknown> } {
+  return {
+    action: 'tag',
+    headers: { 'x-kovo-run-id': input.runId, 'x-kovo-tenant-tag': input.entityTag },
+    jsonBody: tagStagingEntityBody(input.jsonBody, input.entityTag),
+  }
+}
 
 function makeScope(overrides: Partial<ScopePolicy> = {}): ScopePolicy {
   return {

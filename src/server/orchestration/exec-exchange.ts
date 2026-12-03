@@ -1,11 +1,8 @@
 import { and, eq } from 'drizzle-orm'
 import type { AccessPolicySnapshot } from '../../access-policy.ts'
-import type { Finding } from '../../domain.ts'
-import type { DeclarativeReplaySpec } from '../../replay-spec.ts'
 import type { BrokerExchangeResult, PublicObservation, RequestBroker } from '../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import { categoryToOwaspCoverageCategory } from '../coverage-category.ts'
-import { extractSpecDedupeFields, type ExistingFindingRef } from '../core/dedup/dedupe.ts'
 import type { EvidenceReview } from '../evidence-checks.ts'
 import { recordProfileFailure, recordProfileSuccess } from '../runtime/llm/model-settings.ts'
 import type { NamedSecret, SecretMatch } from '../redact.ts'
@@ -153,52 +150,6 @@ export interface ExchangeSecretPromotionInput {
   personaHandle?: string | null; secretMatches?: readonly SecretMatch[] | null; exchangeId?: string
 }
 
-export function buildExistingFindingRefs(
-  storage: Store,
-  runId: string,
-  goalRevision: number,
-  options: { chainOnly?: boolean; includeDescriptions?: boolean } = {},
-) {
-  const rows = storage.db.select().from(findings).where(and(
-    eq(findings.runId, runId),
-    eq(findings.goalRevision, goalRevision),
-    ...(options.chainOnly ? [eq(findings.findingKind, 'multi_step_chain')] : []),
-  )).all()
-  const specMap = options.chainOnly ? new Map(storage.listReplaySpecs(runId).map(s => [s.id, s])) : null
-  const refs: ExistingFindingRef[] = rows.map(row => {
-    const existingSpec = row.replaySpecId
-      ? (specMap ? specMap.get(row.replaySpecId)?.spec : storage.getReplaySpec(runId, row.replaySpecId)?.spec)
-      : undefined
-    const existingFields = existingSpec ? extractSpecDedupeFields(existingSpec) : undefined
-    return {
-      id: row.id,
-      origin: row.finding.origin,
-      title: row.finding.title,
-      status: row.finding.status,
-      cwe: row.finding.cwe,
-      category: row.finding.category,
-      severity: row.finding.severity,
-      endpoint: existingFields?.endpoint ?? null,
-      authState: existingFields?.authState ?? null,
-      specKind: existingFields?.specKind ?? null,
-      method: existingFields?.method ?? null,
-      param: existingFields?.param ?? null,
-      graphqlField: existingFields?.graphqlField ?? null,
-      mutated: existingFields?.mutated ?? null,
-      ...(options.includeDescriptions
-        ? {
-            reason: row.finding.reason,
-            impact: row.finding.impact,
-            remediation: row.finding.remediation,
-            sourceOrigins: row.sourceOrigins,
-            fingerprintHash: row.fingerprintHash ?? row.finding.fingerprintHash ?? null,
-          }
-        : { fingerprintHash: row.fingerprintHash ?? null }),
-    }
-  })
-  return { rows, refs }
-}
-
 export function recordReportedFindingCoverage(
   storage: Store,
   run: Run,
@@ -240,30 +191,5 @@ export function llmRunHooks(storage: Store, runId: string) {
       storage.recordLlmSpend(runId, { usd: u.costUsd, tokens: u.inputTokens + u.outputTokens }),
     onProfileSuccess: (id: string) => recordProfileSuccess(id, storage),
     onProfileFailure: (id: string, err: string | Error, hard: boolean) => recordProfileFailure(id, err, hard, storage),
-  }
-}
-
-export function buildChainFindingBase(
-  spec: DeclarativeReplaySpec,
-  findingId: string,
-  specRowId: string,
-  scopeRevision: number,
-  extra: Partial<Finding> & Pick<Finding, 'status' | 'confidence' | 'verification' | 'chainFactIds' | 'exchangeIds' | 'evidenceIds'>,
-): Finding {
-  return {
-    id: findingId,
-    origin: spec.origin,
-    title: spec.title,
-    severity: spec.severity,
-    reason: spec.severityRationale,
-    remediation: spec.remediation,
-    impact: spec.impact,
-    recheck: spec.recheckInstructions,
-    category: spec.category,
-    cwe: spec.cwe,
-    findingKind: 'multi_step_chain',
-    replaySpecId: specRowId,
-    scopeRevision,
-    ...extra,
   }
 }

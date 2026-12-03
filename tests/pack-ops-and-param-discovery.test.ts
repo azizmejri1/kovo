@@ -34,7 +34,6 @@ import {
   verifyScopeManifest,
 } from '../src/server/core/scope/policy.ts'
 import { buildCoverageGapReport, formatCoverageGapMarkdown } from '../src/server/discovery/audit/coverage-gaps.ts'
-import { inferEndpointParams } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import {
   compareDiscoveredParams,
   isUsefulParamForLocation,
@@ -1103,17 +1102,6 @@ describe('structural parameter discovery (formerly v7-param-discovery)', () => {
       assert.equal(paramProvenanceOfSource(bundleParam.source), 'inferred_bundle', 'bundle-derived names are inferred_bundle')
       assert.match(bundleParam.source, /sensitive/, 'the paired sensitivity check kept a live bundle parameter')
       assert.ok(paramDiscoveryConfidence(bundleParam.source) >= 80, 'sensitivity-checked bundle evidence has high confidence')
-
-      // The inferred name is enough input for the floor to plan a hypothesis against the route.
-      const engineEndpoint = {
-        id: bundle.id, origin: bundle.origin, method: bundle.method, pathTemplate: bundle.pathTemplate,
-        params: storage.listEndpointParams(runId, bundle.id).map(param => ({
-          name: param.name, location: param.location, isObjectId: param.isObjectId, isCsrf: param.isCsrf,
-        })),
-        riskScore: bundle.riskScore, source: bundle.source,
-      }
-      assert.ok(inferEndpointParams(engineEndpoint as never).some(param => param.name === 'flavor'),
-        'inferred bundle parameter is offered to the hypothesis planner')
 
       const listed = endpoints.find(ep => ep.method === 'GET' && ep.pathTemplate === `${BASE}/items`)
       assert.ok(listed, 'link-referenced route was discovered')

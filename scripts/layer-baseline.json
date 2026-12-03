@@ -1,7 +1,7 @@
 {
   "version": 1,
   "generator": "node scripts/check-layer-boundaries.ts --write-baseline",
-  "summary": {"forbiddenEdges":82,"layerCycles":1},
+  "summary": {"forbiddenEdges":78,"layerCycles":1},
   "forbiddenEdges": [
     {"from":"src/routes/api.runs.$runId.events.ts","to":"src/server/app-runtime.ts","kind":"value","fromLayer":"ui","toLayer":"app"},
     {"from":"src/routes/api.runs.$runId.events.ts","to":"src/server/store.ts","kind":"value","fromLayer":"ui","toLayer":"storage"},
@@ -27,10 +27,7 @@
     {"from":"src/server/discovery/audit/semantic-audit.ts","to":"src/server/runtime/llm/model-settings.ts","kind":"value","fromLayer":"discovery","toLayer":"runtime"},
     {"from":"src/server/discovery/audit/semantic-audit.ts","to":"src/server/runtime/llm/provider.ts","kind":"value","fromLayer":"discovery","toLayer":"runtime"},
     {"from":"src/server/discovery/audit/semantic-audit.ts","to":"src/server/runtime/sandbox/worker-backend.ts","kind":"typeOnly","fromLayer":"discovery","toLayer":"runtime"},
-    {"from":"src/server/discovery/detectors/deterministic-engine.ts","to":"src/server/oracle-invariants.ts","kind":"value","fromLayer":"discovery","toLayer":"kernel"},
-    {"from":"src/server/discovery/detectors/deterministic-engine.ts","to":"src/server/runtime/sandbox/worker-backend.ts","kind":"typeOnly","fromLayer":"discovery","toLayer":"runtime"},
-    {"from":"src/server/discovery/detectors/deterministic-engine.ts","to":"src/server/verify/floor/floor-recipe-engine.ts","kind":"value","fromLayer":"discovery","toLayer":"verify"},
-    {"from":"src/server/discovery/detectors/deterministic-engine.ts","to":"src/server/verify/replay/replay-verifier.ts","kind":"value","fromLayer":"discovery","toLayer":"verify"},
+    {"from":"src/server/discovery/detectors/deterministic-engine.ts","to":"src/server/oracle-invariants.ts","kind":"typeOnly","fromLayer":"discovery","toLayer":"kernel"},
     {"from":"src/server/discovery/graph/world-graph.ts","to":"src/server/frontier-scheduler.ts","kind":"value","fromLayer":"discovery","toLayer":"orchestration"},
     {"from":"src/server/discovery/providers/phase0-recon.ts","to":"src/server/remediation/github-connector.ts","kind":"value","fromLayer":"discovery","toLayer":"remediation"},
     {"from":"src/server/discovery/providers/phase0-recon.ts","to":"src/server/runtime/sandbox/untrusted-compute-pool.ts","kind":"value","fromLayer":"discovery","toLayer":"runtime"},

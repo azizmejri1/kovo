@@ -44,7 +44,6 @@ import {
   RequestBroker,
 } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
-import { trackFloorCanarySubscriptions } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import type {
   CodeToRuntimeHypothesis,
   ProgramGraph,
@@ -1438,6 +1437,25 @@ describe('out-of-band attribution probe lane (formerly v7-realism-oob)', () => {
     return broker
   }
 
+  /** Records every canary token a probe mints (the retired floor tracker used to wrap the broker). */
+  function recordMintedCanaries(broker: CanaryBroker): { broker: CanaryBroker; tokens: () => Set<string> } {
+    const minted = new Set<string>()
+    const recording = new Proxy(broker, {
+      get(target, prop) {
+        if (prop === 'mintCanary') {
+          return (...args: Parameters<CanaryBroker['mintCanary']>) => {
+            const canary = target.mintCanary(...args)
+            minted.add(canary.token)
+            return canary
+          }
+        }
+        const value = Reflect.get(target, prop, target)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+    return { broker: recording, tokens: () => minted }
+  }
+
   function grant(): Grant {
     return {
       tier: 3,
@@ -1496,8 +1514,7 @@ describe('out-of-band attribution probe lane (formerly v7-realism-oob)', () => {
   // ============================================================================
 
   test('the SSRF probe correlates every canary URL it injects with the carrying request', async () => {
-    const broker = localBroker()
-    const tracker = trackFloorCanarySubscriptions(broker, { runId, assignmentId })
+    const tracker = recordMintedCanaries(localBroker())
     const sent: BrokerHttpRequest[] = []
     const ctx = context({
       probeClass: 'ssrf_canary',
@@ -1516,9 +1533,8 @@ describe('out-of-band attribution probe lane (formerly v7-realism-oob)', () => {
     const outcome = await ssrfProbe.run(ctx, { grant: grant(), canaryBroker: tracker.broker, signal: new AbortController().signal })
     assert.equal(outcome.verdict, 'no_signal', 'a 500 ms poll cannot see a callback that arrives 15–30 s later')
 
-    const pending = broker.pending(runId)
-    assert.ok(pending.length >= 2, 'the http and dns canaries each registered a durable subscription')
-    const tokens = new Set(pending.map(sub => sub.token))
+    const tokens = tracker.tokens()
+    assert.ok(tokens.size >= 2, 'the http and dns canaries were each minted')
 
     const carrying = sent.filter(req => typeof req.body === 'string' && tokenIn(req.body, tokens))
     assert.ok(carrying.length >= 2, 'each canary URL is injected by a recorded request')
@@ -1535,8 +1551,7 @@ describe('out-of-band attribution probe lane (formerly v7-realism-oob)', () => {
   // ============================================================================
 
   test('the XXE probe correlates every entity canary and sends an XML body', async () => {
-    const broker = localBroker()
-    const tracker = trackFloorCanarySubscriptions(broker, { runId, assignmentId })
+    const tracker = recordMintedCanaries(localBroker())
     const sent: BrokerHttpRequest[] = []
     const ctx = context({
       probeClass: 'xxe_canary',
@@ -1551,9 +1566,8 @@ describe('out-of-band attribution probe lane (formerly v7-realism-oob)', () => {
     const outcome = await xxeProbe.run(ctx, { grant: grant(), canaryBroker: tracker.broker, signal: new AbortController().signal })
     assert.equal(outcome.verdict, 'no_signal', 'the fixture resolves the entity after its 202')
 
-    const pending = broker.pending(runId)
-    assert.ok(pending.length >= 3, 'every entity variant registered a durable subscription')
-    const tokens = new Set(pending.map(sub => sub.token))
+    const tokens = tracker.tokens()
+    assert.ok(tokens.size >= 3, 'every entity variant minted its own canary')
 
     const payloads = sent.filter(req => typeof req.body === 'string' && req.body.includes('<!DOCTYPE'))
     assert.ok(payloads.length >= 3, 'general, parameter and SVG entity payloads were sent')
