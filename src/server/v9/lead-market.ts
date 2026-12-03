@@ -25,6 +25,8 @@ import {
 
 export const MAX_LEAD_MARKET_CAPACITY = 250
 export const LEAD_ESCALATION_REJECT_THRESHOLD = 2
+/** Per-lead Wave-2 deepening cap: a high-signal unconfirmed lead is re-queued at most once (never loops). */
+export const MAX_LEAD_DEEPENINGS = 1
 const WORKFLOW_SPECIALIST_ID = 'workflow_synthesizer' // stamped by `workflowPlanToLeadInput`
 
 export type LeadOracleKind =
@@ -132,40 +134,19 @@ export interface LeadMarketSnapshot {
 }
 
 const SEVERITY_WEIGHT_BY_CLASS: Readonly<Record<string, number>> = {
-  cross_tenant_data_access: 10.0,
-  bola: 9.5,
-  secondary_fk_bola: 9.5,
-  privilege_escalation: 9.5,
-  bfla: 9.0,
-  broken_access_control: 8.5,
-  authn_bypass: 9.5,
-  ssrf: 9.0,
-  oob_ssrf: 9.0,
-  sqli: 9.5,
-  command_injection: 10.0,
-  injection: 9.0,
-  stored_xss: 8.0,
-  reflected_xss: 7.0,
-  xss: 7.5,
-  csrf: 6.5,
-  open_redirect: 5.5,
-  mass_assignment: 8.5,
-  economic_conservation: 9.0,
-  state_machine_bypass: 8.5,
-  webhook_forgery: 9.0,
-  cryptographic_scope_replay: 8.5,
+  cross_tenant_data_access: 10.0, bola: 9.5, secondary_fk_bola: 9.5, privilege_escalation: 9.5, bfla: 9.0, broken_access_control: 8.5,
+  authn_bypass: 9.5, ssrf: 9.0, oob_ssrf: 9.0, sqli: 9.5, command_injection: 10.0, injection: 9.0, stored_xss: 8.0, reflected_xss: 7.0,
+  xss: 7.5, csrf: 6.5, open_redirect: 5.5, mass_assignment: 8.5, economic_conservation: 9.0, state_machine_bypass: 8.5,
+  webhook_forgery: 9.0, cryptographic_scope_replay: 8.5,
 }
 
 const DEFAULT_COST_BY_ORACLE: Readonly<Record<LeadOracleKind, number>> = {
-  authz: 0.08,
-  oob: 0.10,
-  browser: 0.12,
-  redirect: 0.07,
-  state_conservation: 0.14,
-  crypto: 0.12,
-  injection: 0.10,
-  script_proof: 0.18,
+  authz: 0.08, oob: 0.10, browser: 0.12, redirect: 0.07, state_conservation: 0.14, crypto: 0.12, injection: 0.10, script_proof: 0.18,
 }
+
+/** Single authoritative data-access obligation kind -> lead vuln class mapping (seeding, specialists, closed-loop sweeps). */
+export const obligationVulnClass = (kind: DataAccessObligationKind | string): string =>
+  kind === 'permissive_schema_mass_assignment' ? 'mass_assignment' : kind === 'unverified_secondary_fk_binding' ? 'secondary_fk_bola' : 'cross_tenant_data_access'
 
 const clamp = (n: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, n))
 const normalizeKey = (raw?: string): string => (typeof raw === 'string' ? raw.trim() : '')
@@ -217,6 +198,8 @@ export class LeadMarket {
   private readonly resolvedOperations = new Set<string>()
   private readonly trackedObligations = new Set<string>()
   private readonly resolvedObligations = new Set<string>()
+  private readonly deepenings = new Map<string, number>()
+  private readonly probeSignals = new Map<string, number>()
   private seq = 0
   private truncatedCount = 0
 
@@ -440,6 +423,30 @@ export class LeadMarket {
     }
   }
 
+  /** Record live wire probes sent while investigating a lead (a Wave-2 deepening signal if it resolves unconfirmed). */
+  recordProbeSignal(leadId: string, httpSends: number): void {
+    if (this.leads.has(leadId) && Number.isFinite(httpSends) && httpSends > 0) this.probeSignals.set(leadId, (this.probeSignals.get(leadId) ?? 0) + Math.floor(httpSends))
+  }
+
+  /** High-signal unconfirmed leads (kernel rejects or live probes, never confirmed) still under `MAX_LEAD_DEEPENINGS`. */
+  listDeepeningCandidates(): ExecutableLead[] {
+    return [...this.leads.values()].filter(l => this.isDeepenable(l))
+      .sort((a, b) => b.kernelRejects - a.kernelRejects || b.priorityScore - a.priorityScore || (a.id < b.id ? -1 : 1))
+  }
+
+  /** Wave-2 deepening: re-queue one high-signal unconfirmed lead for a focused second pass (bounded per lead; null if ineligible). */
+  reopenForDeepening(leadId: string): ExecutableLead | null {
+    const lead = this.leads.get(leadId)
+    if (!lead || !this.isDeepenable(lead)) return null
+    this.deepenings.set(leadId, (this.deepenings.get(leadId) ?? 0) + 1)
+    const gap = lead.missingEvidenceHistory.at(-1)
+    const base = lead.summary ?? `verify ${lead.vulnClass} on ${lead.operationKey} via ${lead.targetOracle} oracle`
+    const reopened: ExecutableLead = { ...lead, status: 'queued', summary: `Wave-2 deepening of ${lead.id}${gap ? ` (prior kernel gap: ${gap})` : ''}: ${base}` }
+    reopened.priorityScore = this.scoreLead(reopened)
+    this.leads.set(leadId, reopened)
+    return reopened
+  }
+
   markEscalated(leadId: string): ExecutableLead | null {
     const lead = this.leads.get(leadId)
     if (!lead) return null
@@ -459,9 +466,7 @@ export class LeadMarket {
     return lead
   }
 
-  getLead(leadId: string): ExecutableLead | undefined {
-    return this.leads.get(leadId)
-  }
+  getLead(leadId: string): ExecutableLead | undefined { return this.leads.get(leadId) }
 
   listQueued(): ExecutableLead[] {
     return [...this.leads.values()]
@@ -469,13 +474,9 @@ export class LeadMarket {
       .sort((a, b) => b.priorityScore - a.priorityScore || (a.id < b.id ? -1 : 1))
   }
 
-  listObservations(): readonly CodeObservation[] {
-    return this.observations
-  }
+  listObservations(): readonly CodeObservation[] { return this.observations }
 
-  size(): number {
-    return this.leads.size
-  }
+  size(): number { return this.leads.size }
 
   frontierState(): SpendFrontierSnapshot {
     let queuedLeads = 0
@@ -524,11 +525,7 @@ export class LeadMarket {
       this.trackedObligations.add(ob.id)
       const matchedRoute = input.routes.find(r => r.pathTemplate.toLowerCase().includes(ob.model.toLowerCase()))
       const opKey = matchedRoute ? `${matchedRoute.method.toUpperCase()} ${normalizePathTemplate(matchedRoute.pathTemplate)}` : ''
-      const vulnClass = ob.kind === 'permissive_schema_mass_assignment'
-        ? 'mass_assignment'
-        : ob.kind === 'unverified_secondary_fk_binding'
-          ? 'secondary_fk_bola'
-          : 'cross_tenant_data_access'
+      const vulnClass = obligationVulnClass(ob.kind)
       const res = this.enqueue({
         id: `ob_${ob.id}`,
         operationKey: opKey,
@@ -662,12 +659,7 @@ export class LeadMarket {
       totalEscalated,
       observationsRetained: this.observations.length,
       truncatedCount: this.truncatedCount,
-      topLeads: this.listQueued().slice(0, 8).map(l => ({
-        id: l.id,
-        operationKey: l.operationKey,
-        vulnClass: l.vulnClass,
-        priorityScore: l.priorityScore,
-      })),
+      topLeads: this.listQueued().slice(0, 8).map(l => ({ id: l.id, operationKey: l.operationKey, vulnClass: l.vulnClass, priorityScore: l.priorityScore })),
     }
   }
 
@@ -694,6 +686,11 @@ export class LeadMarket {
     this.leads.delete(lead.id)
     this.dedupIndex.delete(`${lead.operationKey}|${lead.vulnClass}|${lead.targetOracle}`)
     if (this.trackedObligations.has(lead.id)) this.resolvedObligations.add(lead.id)
+  }
+
+  private isDeepenable(l: ExecutableLead): boolean {
+    return (l.status === 'refuted' || l.status === 'escalated_resolved') && (this.deepenings.get(l.id) ?? 0) < MAX_LEAD_DEEPENINGS
+      && (l.kernelRejects > 0 || (this.probeSignals.get(l.id) ?? 0) > 0)
   }
 
   private lowestPriorityQueued(): ExecutableLead | null {

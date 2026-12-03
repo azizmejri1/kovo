@@ -105,6 +105,8 @@ export interface WhiteBoxPipelineResult {
    * `LeadMarket.ingestWorkflowPlans` (it supersedes the raw dossier lead on the same operation instead of duplicating it).
    */
   readonly workflowPlans?: readonly WorkflowPlan[]
+  /** WB-2b data-access obligations (present only when non-empty) for `executeLeadMarketSweep({ obligations })` seeding. */
+  readonly obligations?: readonly DataAccessObligation[]
 }
 
 const WEB_SURFACES: ReadonlySet<WorkspaceAppUnit['surfaceKind']> = new Set(['web_api', 'web_fullstack', 'worker_service'])
@@ -659,7 +661,8 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   }
   try { input.onPlanStats?.(planStats) } catch { /* observer only */ }
   try { input.onMatrixStats?.(matrixStats) } catch { /* observer only */ }
-  return { hypotheses, planStats, matrixStats, ...(sca.results.length > 0 ? { scaResults: sca.results } : {}), ...(p3On ? { workflowPlans } : {}) }
+  const obligations = obligationReport?.obligations ?? []
+  return { hypotheses, planStats, matrixStats, ...(sca.results.length > 0 ? { scaResults: sca.results } : {}), ...(p3On ? { workflowPlans } : {}), ...(obligations.length > 0 ? { obligations } : {}) }
 }
 
 /** Human-readable one-liner for the `v9.option7.wb_static_matrix` run event (counts only). */

@@ -13,7 +13,7 @@ import { resolveProfilePoolForRole, type ResolvedModelProfile } from '../runtime
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import type { ContextMessage } from './context-fork.ts'
-import { LeadMarket, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
+import { LeadMarket, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { escalateStuckLead, isLeadEligibleForEscalation, type FailedTraceEntry } from './proof-synthesizer.ts'
@@ -183,11 +183,7 @@ function deterministicLeadsForSpecialist(
     for (const ob of input.obligations ?? []) {
       if (!allowedKinds.has(ob.kind)) continue
       const matched = routeForObligation(ob, input.routes)
-      const vulnClass = ob.kind === 'permissive_schema_mass_assignment'
-        ? 'mass_assignment'
-        : ob.kind === 'unverified_secondary_fk_binding'
-          ? 'secondary_fk_bola'
-          : 'cross_tenant_data_access'
+      const vulnClass = obligationVulnClass(ob.kind)
       const missingCheck = ob.missingPredicates.join(', ') || ob.secondaryFkFields.join(', ') || ob.kind
       if (!matched) {
         observations.push({
@@ -445,6 +441,45 @@ export async function runSpecialistAuditors(input: SpecialistAuditorRunInput): P
   }
 }
 
+/** Minimum leads re-queued per closed-loop pass (scaled up by `2 x recommendedConcurrency`). */
+const CLOSED_LOOP_MIN_BATCH = 16
+const SSRF_PATH_HINTS: readonly string[] = ['url', 'webhook', 'callback', 'fetch', 'import', 'proxy', 'integration', 'preview']
+
+/**
+ * Deterministic closed-loop sweep frontier over ALL routes and route-matched obligations (paginated by the caller):
+ * tier 0 obligations + cross-tenant isolation, tier 1 intra-tenant RBAC / BFLA, tier 2 SSRF / injection / stateful mutation.
+ */
+export function buildClosedLoopSweepLeads(input: Pick<LeadMarketSweepInput, 'routes' | 'principals' | 'obligations'>): ExecutableLeadInput[] {
+  const personas = input.principals.map(p => p.id)
+  const tiers: ExecutableLeadInput[][] = [[], [], []]
+  const push = (tier: number, r: GridRoute, vulnClass: string, targetOracle: LeadOracleKind, evidenceStrength: number, extra: Partial<ExecutableLeadInput> = {}): void => {
+    const pathTemplate = normalizePathTemplate(r.pathTemplate), method = r.method.toUpperCase()
+    tiers[tier]!.push({
+      operationKey: `${method} ${pathTemplate}`, origin: r.origin, method, pathTemplate, vulnClass, targetOracle, requiredPersonas: personas, evidenceStrength,
+      summary: `Closed-loop ${vulnClass} sweep on ${method} ${pathTemplate}`, ...extra,
+    })
+  }
+  for (const ob of input.obligations ?? []) {
+    const r = routeForObligation(ob, input.routes)
+    if (r) push(0, r, obligationVulnClass(ob.kind), 'authz', 0.6, { handlerFileLine: `${ob.file}:${ob.line}`, obligationKind: ob.kind, summary: ob.summary })
+  }
+  const seen = new Set<string>()
+  for (const r of input.routes) {
+    const key = `${r.origin.toLowerCase()}|${r.method.toUpperCase()} ${normalizePathTemplate(r.pathTemplate)}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    push(0, r, 'cross_tenant_data_access', 'authz', 0.45)
+    push(1, r, r.isMutation ? 'privilege_escalation' : 'bfla', 'authz', 0.42)
+    const lowerPath = r.pathTemplate.toLowerCase()
+    if (SSRF_PATH_HINTS.some(h => lowerPath.includes(h))) push(2, r, 'ssrf', 'oob', 0.45)
+    if (r.isMutation && !r.isAuthInfra) {
+      push(2, r, 'mass_assignment', 'state_conservation', 0.4)
+      push(2, r, 'injection', 'injection', 0.38)
+    }
+  }
+  return tiers.flat()
+}
+
 export interface LeadMarketSweepInput {
   readonly routes: readonly GridRoute[]
   readonly principals: readonly GridPrincipal[]
@@ -489,7 +524,8 @@ export interface LeadMarketSweepResult {
  *   2. Seeds the `LeadMarket` (250-lead priority queue) with online Beta-posterior value-per-dollar scoring.
  *   3. Drains leads concurrently at `SpendController.recommendedConcurrency()` (8–12 in Flash-only fallback),
  *      escalating stuck leads (`>=2` kernel rejects with `missingEvidence`) to Tier-2 `ProofSynthesizer`.
- *   4. Triggers a targeted 10%-pool closed-loop follow-up pass when `>25%` USD & wall-clock remain.
+ *   4. Runs bounded multi-round closed-loop passes (Wave-2 deepening + paginated uncovered-route sweeps across
+ *      tenancy / RBAC / SSRF / injection / stateful classes) while `>25%` USD & wall-clock remain.
  */
 export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promise<LeadMarketSweepResult> {
   const spend = new SpendController({
@@ -554,6 +590,7 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
             market.recordConfirm(lead.id)
             continue
           }
+          market.recordProbeSignal(lead.id, outcome.failedTrace.length)
           let escalateNow = false
           for (const rej of outcome.kernelRejectReasons) {
             const r = market.recordKernelReject(lead.id, rej, { ...(outcome.hitSetupWall ? { hitSetupWall: true } : {}) })
@@ -588,23 +625,30 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
   }
 
   await runDrainPass()
-  if (spend.shouldEnterClosedLoop(market.frontierState())) {
-    const pass = spend.noteClosedLoopPass()
-    input.onNote?.(`lead-market closed-loop pass #${pass} triggered (>25% USD & wall-clock remaining)`)
-    for (const r of input.routes.slice(0, 16)) {
-      market.enqueue({
-        operationKey: `${r.method.toUpperCase()} ${normalizePathTemplate(r.pathTemplate)}`,
-        origin: r.origin,
-        method: r.method,
-        pathTemplate: r.pathTemplate,
-        vulnClass: 'broken_access_control',
-        targetOracle: 'authz',
-        requiredPersonas: input.principals.map(p => p.id),
-        evidenceStrength: 0.45,
-        summary: `Closed-loop follow-up check on ${r.method} ${r.pathTemplate}`,
-      })
+  // Bounded multi-round closed loop: each pass re-queues capped Wave-2 deepening leads, then the next page of uncovered
+  // route x oracle-class sweep leads. Exits on pass cap, USD / wall-clock floor, abort, host stop, or a pass adding 0 leads.
+  const sweepQueue = buildClosedLoopSweepLeads(input)
+  const maxPasses = Math.min(spend.maxClosedLoopPasses, spend.maxDynamicRounds())
+  let cursor = 0, closedLoopPass = 0
+  while (closedLoopPass < maxPasses && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null
+    && spend.shouldEnterClosedLoop(market.frontierState())) {
+    const batch = Math.max(CLOSED_LOOP_MIN_BATCH, 2 * spend.recommendedConcurrency(market.listQueued().length))
+    let deepened = 0, swept = 0
+    for (const cand of market.listDeepeningCandidates().slice(0, Math.ceil(batch / 2))) if (market.reopenForDeepening(cand.id)) deepened += 1
+    while (cursor < sweepQueue.length && deepened + swept < batch) {
+      const res = market.enqueue(sweepQueue[cursor++]!)
+      if (res.accepted && !res.deduplicated) swept += 1
     }
+    if (deepened + swept === 0) {
+      input.onNote?.(`lead-market closed loop exhausted after ${closedLoopPass} pass(es): no uncovered routes or deepenable leads remain`)
+      break
+    }
+    closedLoopPass = spend.noteClosedLoopPass()
+    input.onNote?.(`lead-market closed-loop pass #${closedLoopPass} (${deepened} deepened, ${swept} swept; ${sweepQueue.length - cursor} sweep lead(s) pending)`)
     await runDrainPass()
+  }
+  if (closedLoopPass >= maxPasses && cursor < sweepQueue.length) {
+    input.onNote?.(`lead-market closed loop truncated at ${maxPasses} pass(es) with ${sweepQueue.length - cursor} sweep lead(s) unvisited`)
   }
 
   return {

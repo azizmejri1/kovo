@@ -92,6 +92,8 @@ export const FLASH_ONLY_MIN_CONCURRENCY = 8
 export const FLASH_ONLY_MAX_CONCURRENCY = 12
 export const HYBRID_MIN_CONCURRENCY = 4
 export const HYBRID_MAX_CONCURRENCY = 8
+/** Finite ceiling on closed-loop follow-up passes (each pass is also bounded by USD, wall-clock, abort, and host stop). */
+export const MAX_CLOSED_LOOP_PASSES = 24
 
 /** True only when `KOVO_V10_LEAD_MARKET=1|true` (stays default-OFF until Layer 1 + Layer 2 dogfood gates pass). */
 export function isV10LeadMarketEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -137,7 +139,10 @@ export class SpendController {
     const rawClosedLoop = finitePositive(input.closedLoopMinRemainingFraction)
     this.closedLoopMinRemainingFraction = rawClosedLoop > 0 && rawClosedLoop < 1 ? rawClosedLoop : CLOSED_LOOP_MIN_REMAINING_FRACTION
     const rawPasses = finitePositive(input.maxClosedLoopPasses)
-    this.maxClosedLoopPasses = rawPasses > 0 ? Math.min(4, Math.floor(rawPasses)) : 2
+    // Budgeted runs deepen across `maxDynamicRounds()` closed-loop passes (6..24); unbudgeted runs keep a conservative 2.
+    this.maxClosedLoopPasses = rawPasses >= 1
+      ? Math.min(MAX_CLOSED_LOOP_PASSES, Math.floor(rawPasses))
+      : (this.budgetUsd > 0 ? Math.min(MAX_CLOSED_LOOP_PASSES, this.maxDynamicRounds()) : 2)
   }
 
   /** Pool share fractions: 35/55/10 with a reasoning pool, or 0/90/10 in Flash-only fallback. */
@@ -168,10 +173,18 @@ export class SpendController {
     }
   }
 
-  /** Attribute spend and request counts to one dynamic pool. */
+  /**
+   * Pool that actually funds `pool`: Flash-only runs carry no reasoning share (0/90/10), so specialist
+   * auditors and Tier-2 `ProofSynthesizer` draw from (and are charged to) the tactical pool instead of a 0-USD ceiling.
+   */
+  fundingPool(pool: SpendPoolKind): SpendPoolKind {
+    return pool === 'reasoning' && !this.hasReasoningPool ? 'tactical' : pool
+  }
+
+  /** Attribute spend and request counts to one dynamic pool (reasoning spend lands on tactical in Flash-only runs). */
   recordSpend(pool: SpendPoolKind, usd: number, requests = 0): void {
     const deltaUsd = finitePositive(usd)
-    if (deltaUsd > 0) this.poolSpend[pool] += deltaUsd
+    if (deltaUsd > 0) this.poolSpend[this.fundingPool(pool)] += deltaUsd
     const deltaReq = finitePositive(requests)
     if (deltaReq > 0) this.requestsUsed += Math.floor(deltaReq)
   }
@@ -194,6 +207,7 @@ export class SpendController {
     if (this.budgetUsd <= 0) return true
     const totalLeft = Math.max(0, this.budgetUsd - this.currentSpentUsd())
     if (totalLeft < finitePositive(estimatedUsd)) return false
+    if (pool === 'reasoning' && !this.hasReasoningPool) return this.poolRemainingUsd('tactical') >= finitePositive(estimatedUsd)
     const poolLeft = this.poolRemainingUsd(pool)
     return poolLeft >= finitePositive(estimatedUsd) || (pool === 'tactical' && !this.hasReasoningPool)
   }
