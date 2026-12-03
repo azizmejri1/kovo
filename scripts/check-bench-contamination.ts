@@ -228,9 +228,17 @@ export function formatContaminationReport(r: ContaminationReport): string {
   return lines.join('\n')
 }
 
+/** CLI entry; exported so `scripts/run-static-checks.ts` runs it in-process (returns the exit code, never exits). */
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+  const report = runBenchContaminationChecks()
+  console.log(argv.includes('--json') ? JSON.stringify(report, null, 2) : formatContaminationReport(report))
+  return report.ok ? 0 : 1
+}
+
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 if (isMain) {
-  const report = runBenchContaminationChecks()
-  console.log(process.argv.includes('--json') ? JSON.stringify(report, null, 2) : formatContaminationReport(report))
-  process.exitCode = report.ok ? 0 : 1
+  main().then((code) => { process.exitCode = code }, (err: unknown) => {
+    console.error(`check-bench-contamination: FAIL — ${err instanceof Error ? err.message : String(err)}`)
+    process.exitCode = 1
+  })
 }

@@ -54,7 +54,7 @@ import {
   type GateSpec,
 } from '../scripts/lib/kovo-bench-grader.ts'
 
-const scratch = mkdtempSync(join(tmpdir(), 'b2-kovo-bench-'))
+const scratch = mkdtempSync(join(tmpdir(), 'kovo-bench-'))
 after(() => rmSync(scratch, { recursive: true, force: true }))
 
 const loadSpec = (id: string): GateSpec => JSON.parse(readFileSync(join(REPO_ROOT, 'benchmarks/gates', `${id}.json`), 'utf8')) as GateSpec

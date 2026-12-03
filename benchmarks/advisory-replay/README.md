@@ -161,7 +161,7 @@ app, run `npx tsx scripts/check-bench-contamination.ts`.
 ## Validation
 
 ```bash
-node --test tests/v10-advisory-replay-harness.test.ts tests/b2-kovo-bench.test.ts
+node --test tests/v10-advisory-replay-harness.test.ts tests/kovo-bench.test.ts
 npx tsx scripts/kovo-bench.ts validate
 npx tsx scripts/check-bench-contamination.ts
 npx tsc --noEmit
