@@ -21,7 +21,6 @@ import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 import { eq } from 'drizzle-orm'
-import { COMPOSITE_PROOF_CALL_RE } from '../scripts/benchmark-multihop.ts'
 import { newProject, newRun } from '../src/domain.ts'
 import type { Finding } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
@@ -1156,7 +1155,7 @@ describe('race-chain setup promotion and telemetry', () => {
    *      Unrelated / read-only / non-2xx / control / cross-persona traffic is never promoted.
    *   2. upsertChainFinding keeps a caller-provided findingKind and does not stamp single-hop proof
    *      shapes (resolveProofChainShape: multiStepChain=false, hopCount<2) as multi_step_chain.
-   *   3. benchmark-multihop telemetry counts ChainBuilder v2 `.prove(` calls as composite proofs.
+   *   (Fix 3, the retired benchmark-multihop telemetry pattern, was removed with the runner in Benchmarks v2 P2.)
    */
 
   const ENTITY = 'ord-99'
@@ -1385,14 +1384,4 @@ describe('race-chain setup promotion and telemetry', () => {
     assert.equal(rawJson(legacy.id).findingKind, 'multi_step_chain')
   })
 
-  test('Fix 3: composite-proof telemetry pattern counts prove_composite(, proveComposite(, composite.verify, and ChainBuilder .prove(', () => {
-    const count = (text: string) => text.match(COMPOSITE_PROOF_CALL_RE)?.length ?? 0
-    assert.equal(count('await ctx.prove_composite(r)'), 1)
-    assert.equal(count('await ctx.proveComposite(r)'), 1)
-    assert.equal(count(`callRpc('composite.verify', norm)`), 1)
-    assert.equal(count('const res = await ch.prove({ claimedImpact: "x" })'), 1)
-    assert.equal(count('await chain\n  .prove()'), 1)
-    assert.equal(count('ctx.prove_composite(a); ctx.proveComposite(b); "composite.verify"; ch.prove(); ch2 . prove ()'), 5)
-    assert.equal(count('ctx.prove_idor(x); approve(); ch.proveIt(); improve()'), 0)
-  })
 })

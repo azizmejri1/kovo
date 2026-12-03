@@ -13,14 +13,14 @@ import {
   type ProductSubmittedCompositeProof,
   type ProductSubmittedFinding,
   type StartedMultihopApp,
-} from '../benchmarks/multihop-saas/run.ts'
-import type { ChainEvaluation, OracleExport } from '../benchmarks/multihop-saas/lib/types.ts'
+} from './fixtures/multihop-compat/grade.ts'
+import type { ChainEvaluation, OracleExport } from './fixtures/multihop-compat/lib/types.ts'
 import {
   evaluateTwoSideConfirmation,
   extractCompositeReceipts,
   type MultihopChainVerdict,
   type SubmittedCompositeProof,
-} from '../scripts/benchmark-multihop.ts'
+} from './fixtures/multihop-compat/receipts.ts'
 import type { Finding } from '../src/domain.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

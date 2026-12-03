@@ -387,7 +387,6 @@ The UI is a read-mostly projection of the store. It has no authority: the kill s
 
 | File | LOC | Role |
 |---|---:|---|
-| `scripts/benchmark-multihop.ts` | 3789 | Drives the **real** `Execution` against `benchmarks/multihop-saas/` and computes the Two-Side Confirmation, hop-depth funnel, TP/$ and TP/10m, and hardened-twin FPs |
 | `benchmarks/oss-multihop/run.ts` | 805 | OSS multi-hop grader; emits the M4 certification-aligned report (sealed recall, patch-retest closure, clean-control and worst-run precision gates). Replaces the retired standalone `certify-v8` scorecard CLI (Benchmarks v2 P2) |
 | `scripts/check-v8-contamination.ts` | 267 | Anti-contamination lint over `src/server/**` and `src/skills/**` |
 | `scripts/worker-gate.sh` | — | Pre-handoff gate: typecheck, contamination lint, dispatch-funnel invariant, confirmation-consistency invariant, … |
@@ -402,7 +401,9 @@ The UI is a read-mostly projection of the store. It has no authority: the kill s
   invariant synthesizer; scored at `$5/30m`: GB ≥33%, WB ≥50%, WB−GB ≥ +15 pp, 0 twin FPs), M3 (frontier/beam
   orchestrator + hop checkpoints; scaling matrix `$2/10m < $5/30m < $15/60m` strictly monotonic, ≥ +20 pp lift,
   dead-end waste ≤5%), M4 (full certification: dev, salted held-out `seed ≥ 1_000_000`, sealed blind archetype,
-  OSS corpus, efficiency floor, v7 regression floor). Anti-heuristic gate: `multihop-saas --no-llm ≤ 5%`.
+  OSS corpus, efficiency floor, v7 regression floor). The synthetic `benchmarks/multihop-saas/` suite and its
+  `scripts/benchmark-multihop.ts` runner were retired in Benchmarks v2 P2; the paygrid/shipforge/nexusiam apps
+  survive only as the `tests/fixtures/multihop-compat/` live-target test fixture.
 - **Sealing.** One archetype is sealed for the blind first run. Engineers and agents don't read its source.
 
 ---
@@ -425,7 +426,7 @@ Each row: the invariant, where it is enforced, and the failure it prevents.
 | I10 | **Confirmed ⇒ own evidence confirms** | Store gate `invariant.confirmation_evidence` + DB trigger + demotion path | An inconclusive replay persisted as confirmed |
 | I11 | **One container-arg builder, one `LabRunner`** | `workerContainerCreateArgs`, `Execution` ctor | Security-flag drift between warm and cold paths. Racing lab lifecycle owners |
 | I12 | **Anti-contamination.** No benchmark archetype names, chain IDs, lab hostnames or canary prefixes in engine/skill source | `check-v8-contamination.ts` (in `worker-gate.sh`) | Goodharting: capability that only exists for the benchmark |
-| I13 | **Fail-fast on inert runs.** A model profile + `local-jq` verifier refuses to run | `benchmark-multihop.ts` preflight (exit 2) | Burning budget on a run that can't execute worker sessions |
+| I13 | **Fail-fast on inert runs.** A model profile + `local-jq` verifier refuses to run | `benchmark-realistic.ts` preflight (exit 2) | Burning budget on a run that can't execute worker sessions |
 | I14 | **Hop checkpoints are bounded and opaque.** `v8.hop_checkpoint.v1` ≤2 KB, handles only, text sanitized | `finalizeHopCheckpointBrief`, `sanitizeCheckpointText` | Secret leakage through continuation briefs. Prompt bloat across rotations |
 
 ---

@@ -51,7 +51,6 @@ import { Store } from '../src/server/store.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { attributionFromTaxonomy, cweFamiliesConflict, lookupVulnTaxonomy } from '../src/vuln-taxonomy.ts'
 import { buildFalsePositiveEvidence, persistedVerifiedTerminal, translateFindings } from '../scripts/benchmark-realistic.ts'
-import { buildUnmatchedFindingsDetail } from '../scripts/benchmark-multihop.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -533,9 +532,6 @@ test('E3: harness route/endpoints prefer the persisted terminal and the verifyin
   const [fp] = buildFalsePositiveEvidence({ findingIds: ['f-route'], findings: [finding], replaySpecs })
   assert.equal(fp?.route.method, 'POST')
   assert.equal(fp?.route.pathTemplate.startsWith('/tenants/'), true)
-
-  const [unmatched] = buildUnmatchedFindingsDetail({ findings: [finding], submitted: [], chains: [] })
-  assert.equal(unmatched?.route, 'POST /tenants/acct_2/exports')
 
   // Without a persisted terminal the verifying spec alone drives endpoints (still no union).
   const legacy = { ...finding, evidence: undefined } as unknown as Finding

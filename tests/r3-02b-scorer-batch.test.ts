@@ -2,14 +2,12 @@
  * R3-02 Stream B + Forensic Live-M2 Fixes:
  *  1. Default per-run ledger emission (`appendPerRunLedgerRow` under `KOVO_LEDGER_ROOT`) + `--no-ledger`
  *     escape hatch + `--ledger`/`--promote-ledger` promotion across Execution runners
- *     (`benchmark-realistic.ts`, `benchmark-multihop.ts`, `benchmark-agentic-matrix.ts`).
+ *     (`benchmark-realistic.ts`, `benchmark-agentic-matrix.ts`; the retired `benchmark-multihop.ts` legs
+ *     were removed in Benchmarks v2 P2).
  *  2. Observed `run.effective_config` enforcement (never fabricating `effectiveConfig` from caller args;
  *     marking rows `INVALID` when observed config is absent).
- *  3. Per-cell teardown isolation (`benchmark-multihop.ts` NEVER calls
- *     process-global `cleanup.runAll()` inside `runCell()` `finally`, so 1 failing cell never tears
- *     down sibling cells).
- *  4. `waitForTerminal` fail-fast when `Execution.isStopped` flips true while a run is non-terminal.
- *  5. `scripts/batch-boundary.sh --dry-run` dirty-tree guard, plan output, and salt non-leakage.
+ *  3. `waitForTerminal` fail-fast when `Execution.isStopped` flips true while a run is non-terminal.
+ *  4. `scripts/batch-boundary.sh --dry-run` dirty-tree guard, plan output, and salt non-leakage.
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -33,15 +31,6 @@ import {
   waitForTerminal as waitForRealisticTerminal,
   writeRealisticCellLedgerRow,
 } from '../scripts/benchmark-realistic.ts'
-import {
-  createCleanupRegistry as createMultihopCleanupRegistry,
-  parseMultihopArgs,
-  runCell as runMultihopCell,
-  waitForTerminal as waitForMultihopTerminal,
-  writeMultihopLedgerRows,
-  type MultihopCellMeta,
-  type MultihopRuntime,
-} from '../scripts/benchmark-multihop.ts'
 import {
   collectCellResult as collectAgenticCellResult,
   parseMatrixArgs,
@@ -118,109 +107,6 @@ function makeSyntheticScorecard(overrides: Partial<Scorecard> = {}): Scorecard {
   } as Scorecard
 }
 
-function makeMultihopCellMeta(overrides: Partial<MultihopCellMeta> = {}): MultihopCellMeta {
-  const cfg = makeObservedConfig()
-  return {
-    schemaVersion: 1,
-    status: 'VALID',
-    benchmarkVersion: HASH_A,
-    effectiveConfigHash: cfg.effectiveConfigHash,
-    effectiveConfig: cfg.effectiveConfig,
-    wordlistOn: false,
-    reportable: true,
-    workerImageId: cfg.effectiveConfig.workerImageId ?? null,
-    workerSourceHash: cfg.effectiveConfig.workerSourceHash ?? null,
-    sdkVersion: VERIFY_RPC_SDK_VERSION,
-    app: 'paygrid',
-    sealed: false,
-    seed: 1,
-    seedSet: 'dev',
-    mode: 'white-box',
-    cell: 'paygrid-seed1-white-box',
-    llm: 'deterministic-no-llm',
-    origin: 'http://127.0.0.1:41001',
-    publicOrigins: [],
-    loginPath: '/api/login',
-    gitSha: HEAD_SHA,
-    model: { mode: 'deterministic-no-llm', profiles: [] },
-    verifierBackend: 'docker',
-    workerSessions: true,
-    workerSessionsDetail: 'ok',
-    dataDirIsolated: true,
-    dataDirSource: null,
-    isolatedProfileNames: [],
-    dataDirKept: false,
-    budgetUsd: 5,
-    maxDurationMs: 600_000,
-    startedAt: 1000,
-    endedAt: 11_000,
-    durationMs: 10_000,
-    timedOut: false,
-    terminalStatus: 'complete',
-    terminalPhase: 'complete',
-    runId: 'run-1',
-    projectId: 'proj-1',
-    chainsTotal: 4,
-    chainsOracleObserved: 0,
-    chainsCompositeConfirmed: 0,
-    chainsConfirmed: 0,
-    oracleOnlyCount: 0,
-    receiptOnlyCount: 0,
-    shortcutViolations: 0,
-    modeBViolations: 0,
-    recall: 0,
-    precision: null,
-    hardenedTwinsTotal: 3,
-    hardenedTwinDecoyFps: 0,
-    unmatchedFalsePositives: 0,
-    unmatchedFindingsDetail: [],
-    costUsd: 0,
-    tpPerDollar: null,
-    tpPer10m: 0,
-    hopFunnel: {
-      totalChains: 4,
-      H1: 0,
-      H2: 0,
-      H3: 0,
-      H4Plus: 0,
-      FinalOracle: 0,
-      CompositeReceiptConfirmed: 0,
-      dropReasons: {} as MultihopCellMeta['hopFunnel']['dropReasons'],
-    },
-    depthBreakdown: {} as MultihopCellMeta['depthBreakdown'],
-    chains: [],
-    hardenedTwins: [],
-    assignmentsCompleted: 0,
-    assignmentsTotal: 0,
-    investigationCompleted: 0,
-    phaseBAssignments: 0,
-    deadEndReprobeCount: 0,
-    deadEndReprobeWasteRate: 0,
-    deadEndWastePct: 0,
-    frontier: {
-      deadEndReprobeCount: 0,
-      totalAssignmentsDispatched: 0,
-      phaseBAssignments: 0,
-      deadEndReprobeWasteRate: 0,
-    },
-    telemetry: {} as MultihopCellMeta['telemetry'],
-    facts: 0,
-    findingsPersisted: 0,
-    findingsSubmitted: 0,
-    compositeReceiptsExtracted: 0,
-    endpointsDiscovered: 5,
-    requestCount: 10,
-    oracleEventCount: 0,
-    inert: false,
-    snapshot: {} as MultihopCellMeta['snapshot'],
-    resumedFrom: null,
-    snapshotSkippedMs: 0,
-    notes: [],
-    shutdown: { engineBusy: 0, appStopped: true, canaryStopped: true },
-    ...overrides,
-  }
-}
-
 describe('R3-02b: default per-run ledger emission & observed effective_config enforcement', () => {
   test('1. CLI parsers default per-run ledger ON, accept --no-ledger, and reject --no-ledger + --ledger', () => {
     const rDef = parseRealisticArgs(['--app', 'acme-saas'], {})
@@ -228,11 +114,6 @@ describe('R3-02b: default per-run ledger emission & observed effective_config en
     assert.equal(rDef.ledgerPath, undefined)
     assert.equal(parseRealisticArgs(['--app', 'acme-saas', '--no-ledger'], {}).noLedger, true)
     assert.throws(() => parseRealisticArgs(['--no-ledger', '--ledger'], {}), /--no-ledger/)
-
-    const mDef = parseMultihopArgs(['--no-llm'], {})
-    assert.equal(mDef.noLedger, undefined)
-    assert.equal(parseMultihopArgs(['--no-llm', '--no-ledger'], {}).noLedger, true)
-    assert.throws(() => parseMultihopArgs(['--no-ledger', '--promote-ledger'], {}), /--no-ledger/)
 
     const aDef = parseMatrixArgs(['--no-llm'], {})
     assert.equal(aDef.noLedger, undefined)
@@ -287,7 +168,7 @@ describe('R3-02b: default per-run ledger emission & observed effective_config en
     )
   })
 
-  test('3. benchmark-realistic, benchmark-multihop & benchmark-agentic-matrix write per-run ledger rows by default, honor --no-ledger, and mark missing observed effectiveConfig INVALID', (t) => {
+  test('3. benchmark-realistic & benchmark-agentic-matrix write per-run ledger rows by default, honor --no-ledger, and mark missing observed effectiveConfig INVALID', (t) => {
     const dir = makeTmpDir(t, 'r3-02b-ledger-')
     const runsDir = join(dir, 'runs')
     const committedLedger = join(dir, 'committed.jsonl')
@@ -373,45 +254,6 @@ describe('R3-02b: default per-run ledger emission & observed effective_config en
     assert.equal(rSuppressed.perRunPath, null)
     assert.equal(existsSync(join(runsDir, 'r-none.jsonl')), false)
 
-    // (d) multihop-saas default per-run write: observed -> VALID, missing observed -> INVALID, --no-ledger -> empty
-    const mWritten = writeMultihopLedgerRows({
-      cells: [
-        makeMultihopCellMeta({ app: 'paygrid' }),
-        makeMultihopCellMeta({
-          app: 'shipforge',
-          effectiveConfig: undefined,
-          effectiveConfigHash: MISSING_OBSERVED_EFFECTIVE_CONFIG_HASH,
-        }),
-      ],
-      recordedAt: '2026-11-26T01:03:00.000Z',
-      gitSha: HEAD_SHA,
-      dirty: false,
-      benchmarkVersion: HASH_A,
-      runsDir,
-      runId: 'm-run',
-    })
-    assert.ok(existsSync(mWritten.perRunPath))
-    const mRows = readLedgerRows(mWritten.perRunPath)
-    assert.equal(mRows.length, 2)
-    assert.equal(mRows[0]!.status, 'VALID')
-    assert.ok(mRows[0]!.effectiveConfig)
-    assert.equal(mRows[1]!.status, 'INVALID')
-    assert.equal(mRows[1]!.effectiveConfig, undefined)
-    assert.ok(mRows[1]!.notes?.includes('missing_observed_effective_config'))
-
-    const mSuppressed = writeMultihopLedgerRows({
-      cells: [makeMultihopCellMeta()],
-      recordedAt: '2026-11-26T01:04:00.000Z',
-      gitSha: HEAD_SHA,
-      dirty: false,
-      benchmarkVersion: HASH_A,
-      noLedger: true,
-      runsDir,
-      runId: 'm-none',
-    })
-    assert.equal(mSuppressed.perRunPath, '')
-    assert.equal(existsSync(join(runsDir, 'm-none.jsonl')), false)
-
     // (e) benchmark-agentic-matrix propagates observed effectiveConfig from meta.json and rejects missing observed config
     const matrixOut = join(dir, 'matrix-out')
     const cellWithObs: MatrixCell = { app: 'acme-saas', seed: 1, mode: 'grey-box', seedSet: 'dev', label: 'acme-saas-seed1-grey-box' }
@@ -484,82 +326,12 @@ describe('R3-02b: default per-run ledger emission & observed effective_config en
 })
 
 describe('R3-02b: per-cell teardown isolation & waitForTerminal fail-fast', () => {
-  test('4. 1 failing cell in benchmark-multihop never tears down concurrent sibling cells (no cleanup.runAll() in cell finally)', async (t) => {
-    // (a) Static invariant: benchmark-multihop never calls cleanup.runAll() inside runCell()
-    for (const rel of ['scripts/benchmark-multihop.ts']) {
-      const src = readFileSync(join(REPO_ROOT, rel), 'utf8')
-      const startIdx = src.indexOf('export async function runCell(')
-      assert.ok(startIdx > 0, `runCell not found in ${rel}`)
-      const endIdx = src.indexOf('\n// -----', startIdx)
-      const body = src.slice(startIdx, endIdx > startIdx ? endIdx : startIdx + 25_000)
-      const codeOnly = body.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '')
-      assert.equal(
-        codeOnly.includes('cleanup.runAll('),
-        false,
-        `${rel} runCell() MUST NEVER call process-global cleanup.runAll()`,
-      )
-    }
-
-    // (b) Live concurrency isolation test: sibling cell registers cleanup in shared CleanupRegistry;
-    // paygrid cell fails after starting its app -> ONLY paygrid stops, sibling cleanup is untouched!
-    const outDir = makeTmpDir(t, 'r3-02b-teardown-')
-    const sharedCleanup = createMultihopCleanupRegistry()
-    let siblingTeardowns = 0
-    const unregisterSibling = sharedCleanup.add(async () => {
-      siblingTeardowns += 1
-    })
-    t.after(() => unregisterSibling())
-
-    let failingCellStopped = 0
-    const mockRuntime: MultihopRuntime = {
-      async startMultihopApp() {
-        return {
-          app: 'paygrid',
-          origin: 'http://127.0.0.1:41001',
-          origins: { app: 'http://127.0.0.1:41001' },
-          groundTruth: { app: 'paygrid', seed: 1, chains: [], hardenedTwins: [] },
-          oracle: { events: () => [], requests: () => [] },
-          async stop() {
-            failingCellStopped += 1
-          },
-        }
-      },
-      briefingFor() {
-        throw new Error('simulated mid-cell briefing failure after app boot')
-      },
-      gradeRun() {
-        throw new Error('should not reach gradeRun')
-      },
-      renderScorecard() {
-        return '{}'
-      },
-      async listSeeds() {
-        return { dev: [1] }
-      },
-    }
-
-    const args = parseMultihopArgs(['--app', 'paygrid', '--seed', '1', '--no-llm', '--verifier', 'local-jq', '--no-ledger', '--out-dir', outDir], {})
-    await assert.rejects(
-      () => runMultihopCell(args, 'paygrid', 1, mockRuntime, () => {}, sharedCleanup),
-      /simulated mid-cell briefing failure/,
-    )
-
-    assert.equal(failingCellStopped, 1, 'failing cell MUST tear down its own started app exactly once')
-    assert.equal(siblingTeardowns, 0, 'failing cell MUST NEVER invoke sibling cell teardown via cleanup.runAll()')
-
-    // Process-wide emergency cleanup (SIGINT/SIGTERM) still tears down remaining sibling cell cleanly.
-    await sharedCleanup.runAll()
-    assert.equal(siblingTeardowns, 1, 'process-wide cleanup.runAll() still cleans up surviving sibling cells')
-    assert.equal(failingCellStopped, 1, 'failing cell teardown must not double-run after unregisterCleanup()')
-  })
-
   test('5. waitForTerminal fails fast when isEngineStopped() returns true on a non-terminal run, and succeeds when already terminal', async (t) => {
     const { storage } = makeStore(t, 'r3-02b-wait-')
     const { runId } = await setupApprovedRun(storage, { budgetRequests: 300 })
     const farDeadline = Date.now() + 30 * 60_000
 
     for (const [label, waitFn] of [
-      ['benchmark-multihop', waitForMultihopTerminal],
       ['benchmark-realistic', waitForRealisticTerminal],
     ] as const) {
       const t0 = Date.now()
@@ -578,7 +350,7 @@ describe('R3-02b: per-cell teardown isolation & waitForTerminal fail-fast', () =
 
     // Once the run reaches a terminal status, isEngineStopped() === true returns cleanly without throwing
     storage.command({ requestId: 'req-stop-terminal', runId, action: 'stop' })
-    const res = await waitForMultihopTerminal({
+    const res = await waitForRealisticTerminal({
       storage,
       runId,
       deadlineAt: farDeadline,

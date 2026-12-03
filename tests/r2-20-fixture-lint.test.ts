@@ -60,7 +60,7 @@ describe('PR-20a: blueprint-derived fixture-contamination ratchet', () => {
     assert.ok(!rules.vfsPaths.includes('/etc/passwd'), 'excludes generic OS /etc/passwd from VFS contamination list')
 
     assert.ok(rules.exactRoutes.has('/api/checkout/return'), 'derives realistic-bench shopflow route')
-    assert.ok(rules.exactRoutes.has('/api/rebates/apply'), 'derives multihop-saas connecthub route')
+    assert.ok(rules.exactRoutes.has('/invites/redeem'), 'derives relocated multihop-compat fixture route')
     assert.ok(rules.templateRoutes.has('/api/hooks/:param/ping'), 'derives expanded opsportal route template')
     assert.ok(rules.templateRoutes.has('/api/wares/:param/photos'), 'derives expanded shopflow route template')
 

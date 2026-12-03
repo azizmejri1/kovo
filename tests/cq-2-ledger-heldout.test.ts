@@ -1,6 +1,6 @@
 /**
- * cq-2: Versioned results ledger, held-out seed hygiene, rawPrecision/validUnplanted,
- * and Gap #3 v8 multihop-saas fail-closed parity.
+ * cq-2: Versioned results ledger, held-out seed hygiene, rawPrecision/validUnplanted
+ * (the v8 multihop-saas runner parity block retired with `b2-p2-retire-multihop-saas`).
  */
 import assert from 'node:assert/strict'
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -10,7 +10,6 @@ import { describe, test } from 'node:test'
 
 import type { GroundTruth, GroundTruthEntry, SubmittedFinding } from '../benchmarks/realistic-bench/lib/types.ts'
 import { gradeRun, validateValidUnplantedEvidence } from '../benchmarks/realistic-bench/grader/score.ts'
-import type { Finding } from '../src/domain.ts'
 import {
   BURNED_SEEDS_PATH,
   BurnedSeedError,
@@ -35,15 +34,7 @@ import {
   validateTableRows,
 } from '../scripts/render-verification-tables.ts'
 import { parseMatrixArgs } from '../scripts/benchmark-agentic-matrix.ts'
-import { emptySnapshotMeta, withScorecardVersion } from '../scripts/benchmark-realistic.ts'
-import {
-  aggregateMultihopCells,
-  buildMultihopReport,
-  buildUnmatchedFindingsDetail,
-  emptyDropReasons,
-  parseMultihopArgs,
-  type MultihopCellMeta,
-} from '../scripts/benchmark-multihop.ts'
+import { withScorecardVersion } from '../scripts/benchmark-realistic.ts'
 
 const TEST_SALT = '0123456789abcdef0123456789abcdef0123456789abcdef'
 const TEST_GIT_SHA = resolveGitState().gitSha
@@ -100,109 +91,17 @@ function makeGtEntry(overrides: Partial<GroundTruthEntry> & { siteId: string }):
   }
 }
 
-function makeMultihopMeta(overrides: Partial<MultihopCellMeta> = {}): MultihopCellMeta {
-  return {
-    schemaVersion: 1,
-    status: 'VALID',
-    app: 'paygrid',
-    sealed: false,
-    seed: 1,
-    seedSet: 'dev',
-    mode: 'grey-box',
-    cell: 'paygrid-seed1-grey-box',
-    llm: 'agentic',
-    origin: 'http://127.0.0.1:4100',
-    publicOrigins: ['http://127.0.0.1:4100'],
-    loginPath: '/api/login',
-    gitSha: 'deadbeef1234',
-    model: { mode: 'agentic', profiles: [{ name: 'test-model', model: 'deepseek/test', protocol: 'responses' }] },
-    verifierBackend: 'docker',
-    workerSessions: true,
-    workerSessionsDetail: 'ok',
-    dataDirIsolated: true,
-    dataDirSource: null,
-    isolatedProfileNames: ['test-model'],
-    dataDirKept: false,
-    budgetUsd: 5,
-    maxDurationMs: 1_800_000,
-    startedAt: 1000,
-    endedAt: 61_000,
-    durationMs: 60_000,
-    timedOut: false,
-    terminalStatus: 'complete',
-    terminalPhase: 'complete',
-    runId: 'run-1',
-    projectId: 'proj-1',
-    chainsTotal: 4,
-    chainsOracleObserved: 2,
-    chainsCompositeConfirmed: 2,
-    chainsConfirmed: 2,
-    oracleOnlyCount: 0,
-    receiptOnlyCount: 0,
-    shortcutViolations: 0,
-    modeBViolations: 0,
-    recall: 0.5,
-    precision: 1,
-    hardenedTwinsTotal: 3,
-    hardenedTwinDecoyFps: 0,
-    unmatchedFalsePositives: 0,
-    costUsd: 1.0,
-    tpPerDollar: 2.0,
-    tpPer10m: 20.0,
-    hopFunnel: {
-      totalChains: 4,
-      H1: 4,
-      H2: 3,
-      H3: 2,
-      H4Plus: 2,
-      FinalOracle: 2,
-      CompositeReceiptConfirmed: 2,
-      dropReasons: emptyDropReasons(),
-    },
-    depthBreakdown: {
-      hops3to4: { targets: 2, confirmed: 1, recall: 0.5 },
-      hops5to6: { targets: 2, confirmed: 1, recall: 0.5 },
-    },
-    chains: [],
-    hardenedTwins: [],
-    assignmentsCompleted: 5,
-    assignmentsTotal: 5,
-    investigationCompleted: 5,
-    facts: 10,
-    findingsPersisted: 2,
-    findingsSubmitted: 2,
-    compositeReceiptsExtracted: 2,
-    endpointsDiscovered: 12,
-    requestCount: 100,
-    oracleEventCount: 5,
-    inert: false,
-    snapshot: emptySnapshotMeta(),
-    resumedFrom: null,
-    snapshotSkippedMs: 0,
-    notes: [],
-    shutdown: { engineBusy: 0, appStopped: true, canaryStopped: true },
-    ...overrides,
-  }
-}
-
 // ---------------------------------------------------------------------------
 // 1. computeBenchmarkVersion & computeEffectiveConfig
 // ---------------------------------------------------------------------------
 
 describe('cq-2 #1: computeBenchmarkVersion & computeEffectiveConfig', () => {
-  test('computeBenchmarkVersion hashes realistic-bench and multihop-saas deterministically and changes on content edit', (t) => {
+  test('computeBenchmarkVersion hashes realistic-bench deterministically and changes on content edit', (t) => {
     const rb1 = computeBenchmarkVersion('realistic-bench')
     const rb2 = computeBenchmarkVersion('realistic-bench')
     assert.equal(rb1.benchmarkVersion, rb2.benchmarkVersion)
     assert.match(rb1.benchmarkVersion, /^[0-9a-f]{64}$/)
     assert.ok(rb1.filesHashed > 10, 'realistic-bench must hash apps/truth/grader/lib files')
-
-    const mh1 = computeBenchmarkVersion('multihop-saas')
-    const mh2 = computeBenchmarkVersion('multihop-saas')
-    assert.equal(mh1.benchmarkVersion, mh2.benchmarkVersion)
-    assert.match(mh1.benchmarkVersion, /^[0-9a-f]{64}$/)
-    assert.notEqual(rb1.benchmarkVersion, mh1.benchmarkVersion)
-    assert.ok(mh1.paths.includes('benchmarks/multihop-saas/run.ts'))
 
     // Modifying a file inside realistic-bench/grader changes the content hash.
     const tmpRoot = makeTmpDir('cq2-benchver-')
@@ -559,129 +458,5 @@ describe('cq-2 #4: grader rawPrecision headline and replay-evidenced validUnplan
     assert.equal(card.validUnplanted[0]!.findingId, 'f-unplanted-verified')
     assert.equal(card.validUnplantedRejected.length, 1)
     assert.equal(card.validUnplantedRejected[0]!.findingId, 'f-unplanted-no-replay')
-  })
-})
-
-// ---------------------------------------------------------------------------
-// 5. Gap #3: v8 benchmark-multihop fail-closed parity
-// ---------------------------------------------------------------------------
-
-describe('cq-2 #5: Gap #3 v8 benchmark-multihop .meta.json FP detail & fail-closed status/precision', () => {
-  test('buildUnmatchedFindingsDetail serializes structured FP summaries with ZERO secrets or raw bodies', () => {
-    const secretVal = 'secret-session-cookie-value-999999'
-    const findings: Finding[] = [
-      {
-        id: 'f-confirmed',
-        origin: 'http://127.0.0.1:4100',
-        title: 'Confirmed chain finding',
-        status: 'confirmed',
-        severity: 'high',
-        cwe: 'CWE-639',
-        findingKind: 'multi_step_chain',
-        reason: 'confirmed',
-        remediation: 'fix',
-        evidenceIds: [],
-        scopeRevision: 1,
-      } as Finding,
-      {
-        id: 'f-unmatched-fp',
-        origin: 'http://127.0.0.1:4100',
-        title: `Spurious claim with ${secretVal}`,
-        status: 'confirmed',
-        severity: 'high',
-        cwe: 'CWE-89',
-        findingKind: 'single_step',
-        verificationTier: 'runtime_confirmed',
-        verificationClass: 'sqli',
-        reason: 'raw body should never appear',
-        remediation: 'fix',
-        evidenceIds: [],
-        scopeRevision: 1,
-      } as unknown as Finding,
-      {
-        id: 'f-ruled-out',
-        origin: 'http://127.0.0.1:4100',
-        title: 'Dismissed',
-        status: 'dismissed',
-        severity: 'low',
-        reason: 'dismissed',
-        remediation: 'none',
-        evidenceIds: [],
-        scopeRevision: 1,
-      } as Finding,
-    ]
-    const submitted: SubmittedFinding[] = [
-      {
-        id: 'f-unmatched-fp',
-        title: 'Spurious claim',
-        cwe: 'CWE-89',
-        vulnClass: 'sqli',
-        endpoints: [{ method: 'POST', path: `/api/v1/payments?token=${secretVal}` }],
-        status: 'runtime_confirmed',
-        submittedAtMs: 200,
-      },
-    ]
-
-    const detail = buildUnmatchedFindingsDetail({
-      findings,
-      submitted,
-      chains: [
-        {
-          chainId: 'chain-1',
-          expectedHops: 3,
-          maxHopReached: 3,
-          oracleObserved: true,
-          compositeReceiptConfirmed: true,
-          twoSideConfirmed: true,
-          matchedFindingIds: ['f-confirmed'],
-        },
-      ],
-      secrets: [{ value: secretVal, placeholder: '[redacted-session]' }],
-    })
-
-    assert.equal(detail.length, 1, 'confirmed and ruled_out findings are excluded')
-    const item = detail[0]!
-    assert.equal(item.findingId, 'f-unmatched-fp')
-    assert.equal(item.status, 'confirmed')
-    assert.equal(item.findingKind, 'single_step')
-    assert.equal(item.verificationTier, 'runtime_confirmed')
-    assert.equal(item.verificationClass, 'sqli')
-    assert.equal(item.cwe, 'CWE-89')
-    assert.equal(item.route, 'POST /api/v1/payments', 'query string stripped from route summary')
-    assert.ok(!JSON.stringify(item).includes(secretVal), 'must NEVER leak secret values')
-    assert.ok(!('reason' in item), 'must NEVER include raw reason/body fields')
-  })
-
-  test('benchmark-multihop enforces precision: null when tp+fp===0 and status: INVALID on failed cells', () => {
-    // 1) parseMultihopArgs supports --ledger
-    const parsed = parseMultihopArgs(['--no-llm', '--ledger', 'benchmarks/results/ledger.jsonl'], {})
-    assert.equal(parsed.ledgerPath, 'benchmarks/results/ledger.jsonl')
-
-    // 2) Empty cell (0 confirmed, 0 FPs) -> precision: null
-    const emptyCell = makeMultihopMeta({
-      llm: 'deterministic-no-llm',
-      chainsConfirmed: 0,
-      precision: null,
-      hardenedTwinDecoyFps: 0,
-      unmatchedFalsePositives: 0,
-    })
-    const emptyAgg = aggregateMultihopCells([emptyCell])
-    assert.equal(emptyAgg.status, 'VALID')
-    assert.equal(emptyAgg.precision, null)
-    assert.equal(emptyAgg.worstRunPrecision, null)
-    assert.equal(emptyAgg.hardenedTwinGatePassed, true, '0 FPs passes hardened-twin gate even when precision is null')
-
-    // 3) Failed cell -> status: INVALID, recall: null, hardenedTwinGatePassed: false
-    const okCell = makeMultihopMeta({ chainsConfirmed: 2, chainsTotal: 4, precision: 1 })
-    const invalidAgg = aggregateMultihopCells([okCell], 1)
-    assert.equal(invalidAgg.status, 'INVALID')
-    assert.equal(invalidAgg.failedCells, 1)
-    assert.equal(invalidAgg.recall, null)
-    assert.equal(invalidAgg.hardenedTwinGatePassed, false)
-
-    const report = buildMultihopReport([okCell], [], 'deadbeef1234', { failedCells: 1 })
-    assert.equal(report.status, 'INVALID')
-    assert.equal(report.failedCells, 1)
-    assert.equal(report.agentic.recall, null)
   })
 })

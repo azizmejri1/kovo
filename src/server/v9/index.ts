@@ -593,22 +593,11 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
     registerRunWireCatalog(runRef.id, wireCatalog)
     wireCatalog.onRecord(ex => { personaLedger.hydrateFromWireExemplars([ex]) })
   }
-  const initialWorldState = renderPersonaWorldState({
-    personaLedger,
-    wireCatalog,
-    allowedOrigins: resolveAllowedOriginsForPlan(seam, routes),
-  })
-  const baseDriver = seam.v9TurnDriver!
-  const turnDriver: Option7TurnDriver = initialWorldState.length === 0
-    ? baseDriver
-    : req => {
-        const first = req.messages[0]
-        if (!first || first.role !== 'system' || first.content.includes('## Persona World State')) return baseDriver(req)
-        return baseDriver({
-          ...req,
-          messages: [{ ...first, content: `${first.content}\n${initialWorldState}` }, ...req.messages.slice(1)],
-        })
-      }
+  // Live Persona World State: the coordinator re-renders it every turn, so IDs / wire templates / canaries discovered
+  // mid-run (Phase 0 backfill, http_send captures) reach later investigator + specialist prompts, not a pre-run snapshot.
+  const worldStateOrigins = resolveAllowedOriginsForPlan(seam, routes)
+  const renderWorldState = (): string => renderPersonaWorldState({ personaLedger, wireCatalog, allowedOrigins: worldStateOrigins })
+  const initialWorldState = renderWorldState()
   try {
     const result = await runOption7V9Engine({
       runId: runRef.id,
@@ -633,7 +622,9 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
       ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
       verifier: seam.v9Verifier!,
       ...(seam.v9CorroboratedVerifier ? { corroboratedVerifier: seam.v9CorroboratedVerifier } : {}),
-      turnDriver,
+      turnDriver: seam.v9TurnDriver!,
+      initialWorldState,
+      renderWorldState,
       ...(repoDir !== null ? { repoDir } : {}),
       ...(repoDir !== null && seam.repoBash ? { repoBash: seam.repoBash } : {}),
       ...(seam.browser ? { browser: seam.browser } : {}),

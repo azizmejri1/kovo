@@ -114,6 +114,7 @@ export interface Option7EngineDeps {
   readonly dataAccessObligations?: readonly DataAccessObligation[]; readonly leadMarketEnabled?: boolean; readonly hasReasoningPool?: boolean; readonly requestBudget?: number
   /** V10-P2 (default-OFF `KOVO_V10_MATRIX_SWEEP`) deterministic path/ID matrix inputs; absent keeps the engine byte-identical. */
   readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null
+  readonly initialWorldState?: string; readonly renderWorldState?: (() => string) | null // live Persona World State, re-read every turn
 }
 
 export interface Option7Wave2Stats { readonly rounds: number; readonly slices: number; readonly turns: number; readonly turnCap: number | null; readonly skippedReason?: string; readonly policyOnlyTurns?: number }
@@ -147,12 +148,12 @@ export interface Option7RunResult {
 }
 
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
-const ORACLE_TOOL_NAMES: readonly string[] = ['mint_canary', 'check_canary', 'browser_verify', 'submit_verify_script']
+const ORACLE_TOOL_NAMES: readonly string[] = ['mint_canary', 'check_canary', 'browser_verify', 'submit_verify_script', 'code_graph']
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source'], REPO_BASH_TOOL_NAMES: readonly string[] = [...WHITEBOX_TOOL_NAMES, 'repo_bash']
 const SOURCE_TOOLS: ReadonlySet<string> = new Set(['read_source', 'grep_source', 'repo_bash'])
 const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
 const WAVE2_MIN_WALL_FRACTION = 0.25, WAVE2_MIN_USD_FRACTION = 0.2, WAVE2_MAX_BRANCHES = 4, WAVE2_MAX_SLICE_TURNS = 20, WAVE2_MAX_ROUNDS = 3
-const WAVE2_MIN_TURNS_PER_BRANCH = 12
+const WAVE2_MIN_TURNS_PER_BRANCH = 12, WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }, LEAD_MARKET_TURN_RESULT = '{"ok":true,"handledBy":"lead_market"}'
 type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]
   mutation2xx: Set<string>; minted: Set<string>; origins: Set<string>; raceAnomalies: number; recent: string[]; wave2Slices: number; scoreAtLastSlice: number; authBoundary: Set<string> }
 const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
@@ -201,7 +202,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly verifiedExchangeIds = new Set<string>(); private readonly hostExchangeIds = new Map<string, string>()
   private readonly mintedValues = new Set<string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
-  private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0
+  private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0; private worldStateFailed = false
   private readonly emitTurn = createTurnEmitter(() => this.deps.onTurn, note => this.notes.push(note))
 
   constructor(deps: Option7EngineDeps) {
@@ -213,7 +214,7 @@ class Option7Engine implements Option7ToolContext {
     this.allowedOrigins = normalizeApprovedOrigins(deps)
     this.hasSourceTools = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
     const baseTools = !this.hasSourceTools ? BASE_TOOL_NAMES : deps.repoBash ? REPO_BASH_TOOL_NAMES : WHITEBOX_TOOL_NAMES
-    this.activeToolNames = deps.oracleHandlers ? [...baseTools, ...ORACLE_TOOL_NAMES] : baseTools
+    this.activeToolNames = deps.oracleHandlers ? [...baseTools, ...ORACLE_TOOL_NAMES.filter(n => n !== 'code_graph' || (this.hasSourceTools && deps.oracleHandlers?.codeGraph))] : baseTools
     this.bus = new EvidenceBus({ runId: deps.runId })
     this.grid = new ProxyGrid({ runId: deps.runId })
     this.forks = new ContextForkManager({
@@ -265,7 +266,7 @@ class Option7Engine implements Option7ToolContext {
         const sweep = await executeLeadMarketSweep({
           routes: this.liveRoutes, principals: this.deps.principals, allowedOrigins: this.allowedOrigins, authXRay: this.authXRayState.report,
           ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.codeAuditHypotheses ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
-          ...(this.deps.turnDriver ? { turnDriver: this.deps.turnDriver } : {}), ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}),
+          ...(this.deps.turnDriver ? { turnDriver: this.recordedLeadMarketDriver(this.deps.turnDriver) } : {}), ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}),
           ...(this.deps.spentUsd ? { spentUsd: this.deps.spentUsd } : {}), ...(this.deps.deadlineMs !== undefined ? { deadlineMs: this.deps.deadlineMs } : {}),
           startedAtMs: finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs, now: this.now, ...(this.deps.requestBudget !== undefined ? { requestBudget: this.deps.requestBudget } : {}),
           ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
@@ -307,7 +308,7 @@ class Option7Engine implements Option7ToolContext {
       if (assetsSucceeded === 0 && this.counts.turnsExecuted === 0 && assetErrors.length > 0 && this.checkStopReason() === null) throw assetErrors[0]!.error
       return this.buildResult(assets, browserSnapshot)
     } finally {
-      this.ledger.dispose(); this.forks.dispose(); this.bus.dispose(); this.grid.dispose()
+      this.ledger.dispose(); this.forks.dispose(); this.bus.dispose(); this.grid.dispose(); this.deps.oracleHandlers?.codeGraph?.dispose()
       this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear(); this.assetPrefixes.clear(); this.succeededGets.clear(); this.verifiedExchangeIds.clear()
       this.exchanges.length = 0; this.capabilityNodes.length = 0
     }
@@ -398,6 +399,7 @@ class Option7Engine implements Option7ToolContext {
     setSourceCallBudgetLimit(act.sourceBudget, whiteboxPrimed ? WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET : MAX_SOURCE_CALLS_PER_ASSET)
     const kickoffLines = [`Begin the defensive verification sweep for asset '${asset.assetId}'. Falsify or refute each listed invariant with differential probes, then settle.`]
     if (whiteboxPrimed) kickoffLines.push(`Source-read budget: ${act.sourceBudget.limit} combined ${this.activeToolNames.includes('repo_bash') ? 'read_source/grep_source/repo_bash' : 'read_source/grep_source'} call(s) for this asset — the white-box hypotheses and code slices above are already inlined, so spend turns on live http_send / hmac_sign / race_burst / verify_chain.`)
+    if (this.activeToolNames.includes('code_graph')) kickoffLines.push('code_graph answers definitions / callers / route_handler / middleware_chain / stats in one bounded call — use it before multi-turn grep_source or repo_bash scans.')
     const directory = this.renderRouteDirectory(asset); if (directory.length > 0) kickoffLines.push(directory)
     const prefix: ContextMessage[] = [{ role: 'system', content: systemPrompt }, { role: 'user', content: kickoffLines.join('\n') }]
     this.assetPrefixes.set(asset.assetId, prefix)
@@ -460,13 +462,13 @@ class Option7Engine implements Option7ToolContext {
       if (unread.length > 0) { const digest = renderEvidenceBusDigest(unread); if (digest.length > 0) this.forks.appendDelta(branchId, { role: 'user', content: digest }) }
       const branch = this.forks.getBranch(branchId)
       if (!branch || branch.status !== 'active') return
-      const messages = this.forks.materializeMessages(branchId)
+      const messages = this.withLiveWorldState(this.forks.materializeMessages(branchId), 'system')
       const actions = this.deps.turnDriver
         ? await this.deps.turnDriver({ asset, branchId, turn, messages, toolNames: this.activeToolNames })
         : await this.modelTurn(systemOf(messages), messages)
       this.counts.turnsExecuted += 1
       const assistant = assistantOutputOf(actions), entries: Option7TurnEntry[] = [], base = { assetId: asset.assetId, branchId, turn, turnsExecuted: this.counts.turnsExecuted, entries }
-      if (actions.length === 0) { this.emitTurn(base, assistant); break }
+      if (actions.length === 0) { this.emitTurn(base, assistant ?? EMPTY_TURN_NOTE); break }
       for (const action of actions) {
         const callId = action.callId ?? `call_${++this.callSeq}`
         if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
@@ -769,6 +771,20 @@ class Option7Engine implements Option7ToolContext {
     const c = plan.counts
     this.notes.push(`[v10-matrix-sweep] ${plan.sweepId}: ${plan.slots.length} slot(s) primary=${c.cross_tenant_primary_id} secondary=${c.cross_tenant_secondary_fk} intra=${c.intra_tenant_role_premise} mass=${c.permissive_mass_assignment}`)
     this.emitFact({ kind: 'note', origin: this.allowedOrigins[0] ?? 'http://127.0.0.1', summary: `V10 matrix sweep planned ${plan.slots.length} deterministic slot(s).`, data: { sweepId: plan.sweepId, slots: plan.slots.length, skipped: plan.skipped.length } })
+  }
+  /** World state: stable run snapshot in the system prompt (prefix-cache safe) + changed live render as a trailing ephemeral user message; specialists: user brief. */
+  private withLiveWorldState(messages: readonly ContextMessage[], into: 'system' | 'user'): readonly ContextMessage[] {
+    const initial = this.deps.initialWorldState ?? ''; let live = initial; try { if (this.deps.renderWorldState) live = this.deps.renderWorldState() } catch (err) { if (!this.worldStateFailed) { this.worldStateFailed = true; this.notes.push(`world state render failed (using initial snapshot): ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) } }
+    const append = (idx: number, block: string): readonly ContextMessage[] => block.length === 0 || !messages[idx] || messages[idx].content.includes(WORLD_STATE_HEADER) ? messages : messages.map((m, i) => (i === idx ? { ...m, content: `${m.content}\n${block}` } : m))
+    if (into === 'user') return append(messages.findLastIndex(m => m.role === 'user'), live)
+    return [...append(messages.findIndex(m => m.role === 'system'), initial), ...(live.length > 0 && live !== initial ? [{ role: 'user' as const, content: `[host] Live world-state update (supersedes any earlier snapshot):\n${live}` }] : [])]
+  }
+  /** Lead-market specialist + proof-synthesizer LLM turns count in `turnsExecuted` and reach `onTurn`, so turnsUsed > 0 => durable transcript turns > 0. */
+  private recordedLeadMarketDriver(driver: Option7TurnDriver): Option7TurnDriver {
+    return async req => {
+      const actions = await driver({ ...req, messages: this.withLiveWorldState(req.messages, 'user') }), turnsExecuted = ++this.counts.turnsExecuted, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, LEAD_MARKET_TURN_RESULT) })
+      this.emitTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, turnsExecuted, entries }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE); return actions
+    }
   }
   private checkStopReason(): string | null {
     if (this.deps.signal?.aborted) { this.notes.push('aborted via signal'); return 'aborted' }

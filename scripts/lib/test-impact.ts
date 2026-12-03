@@ -116,11 +116,10 @@ export const DYNAMIC_IMPORT_RESOLUTIONS: Readonly<Record<string, DynamicImportRe
   'tests/v4-tier-helpers.ts': { kind: 'callers', reason: 'loadV4Module(relPathFromRepoRoot): every caller passes a repo-path literal' },
   'scripts/run-static-checks.ts': { kind: 'scope', dirs: ['scripts'], reason: 'imports the scripts/check-*.ts named by the static-check spec' },
   'scripts/serve.ts': { kind: 'scope', dirs: ['src'], reason: 'imports the generated build/server bundle, compiled from src/ (vite ssr)' },
-  'scripts/benchmark-multihop.ts': { kind: 'scope', dirs: ['benchmarks/multihop-saas'], reason: 'loadMultihopRuntime imports benchmarks/multihop-saas/run.ts' },
   // Directory keys (trailing `/`) cover every file below them: self-contained benchmark trees whose apps,
   // sites, solvers, module registries, and materialized copies only load modules inside the same tree.
   'benchmarks/realistic-bench/': { kind: 'scope', dirs: ['benchmarks/realistic-bench'], reason: 'self-contained benchmark tree (apps/sites/solvers/materialized copies)' },
-  'benchmarks/multihop-saas/': { kind: 'scope', dirs: ['benchmarks/multihop-saas'], reason: 'self-contained benchmark tree (apps and solvers)' },
+  'tests/fixtures/multihop-compat/': { kind: 'scope', dirs: ['tests/fixtures/multihop-compat'], reason: 'relocated multihop-saas fixture tree (grade.ts loadAppModule imports apps/<app>/index.ts)' },
 }
 
 /** Exact-file entry, else the longest directory-prefix (`dir/`) entry covering `file`. */

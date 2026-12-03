@@ -8,8 +8,9 @@
  *      deleted (the ratchet only shrinks); any new or resurrected runner FAILS. New benchmark commands live
  *      behind the single front door `scripts/kovo-bench.ts`.
  *
- * Retiring a legacy suite/runner: delete it, then remove its entry below (optional, but keeps the ceiling tight).
- * Never add an entry to the legacy lists — they are a ceiling, not a registry.
+ * Retiring a legacy suite/runner: delete it, remove its legacy entry below, and append it to the matching
+ * `RETIRED_*` list so a resurrection fails with an explicit "retired" diagnostic. Never add an entry to the
+ * legacy lists — they are a ceiling, not a registry.
  *
  * Missing `benchmarks/` or `scripts/` (synthetic gate mini-repos) is a clean PASS.
  * Exit 0 clean, 1 on any violation.
@@ -28,22 +29,30 @@ export const CANONICAL_BENCH_SUITES: readonly string[] = ['advisory-replay', 'me
 export const BENCH_SUPPORT_DIRS: readonly string[] = ['baselines', 'gates', 'results']
 
 /**
- * Transitional legacy suites still on disk, scheduled for retirement (P2: `multihop-saas`, P3:
- * `realistic-bench`). Ceiling only: deleting one passes; never add here. Already-retired suites
- * (e.g. `realism-suite`, `reason-bench`, `xben-25`) must not come back.
+ * Transitional legacy suites still on disk, scheduled for retirement (P3: `realistic-bench`). Ceiling
+ * only: deleting one passes; never add here. Retired suites live in `RETIRED_BENCH_SUITES` instead.
  */
-export const LEGACY_BENCH_SUITES: readonly string[] = ['multihop-saas', 'realistic-bench']
+export const LEGACY_BENCH_SUITES: readonly string[] = ['realistic-bench']
+
+/**
+ * Retired `benchmarks/*` suites. Append-only lockout: resurrecting any of these FAILS with an explicit
+ * retired diagnostic (never move one back into an allowed list). `multihop-saas` was retired in Benchmarks
+ * v2 P2 (its live-target apps survive only as the `tests/fixtures/multihop-compat/` test fixture).
+ */
+export const RETIRED_BENCH_SUITES: readonly string[] = ['multihop-saas', 'realism-suite', 'reason-bench', 'xben-25']
 
 /** Legacy ad-hoc runners on disk at `a285c12a`. Ceiling only: deleting one passes; never add here. */
 export const LEGACY_BENCHMARK_RUNNERS: readonly string[] = [
   'benchmark-agentic-matrix.ts',
   'benchmark-backend.ts',
   'benchmark-env.ts',
-  'benchmark-multihop.ts',
   'benchmark-parallel.ts',
   'benchmark-realistic-matrix.ts',
   'benchmark-realistic.ts',
 ]
+
+/** Retired `scripts/benchmark-*` runners (append-only lockout; Benchmarks v2 P2 retired `benchmark-multihop.ts`). */
+export const RETIRED_BENCHMARK_RUNNERS: readonly string[] = ['benchmark-multihop.ts']
 
 /** Any script-like `scripts/benchmark-*` file counts as a runner (a `.mjs` rename must not dodge the ratchet). */
 const RUNNER_RE = /^benchmark-.+\.(?:[cm]?ts|[cm]?js|tsx|jsx)$/
@@ -77,7 +86,9 @@ export function checkBenchSprawl(repoRoot: string = REPO_ROOT): SprawlReport {
       violations.push({
         code: 'unapproved_bench_dir',
         path: `benchmarks/${name}`,
-        detail: `new benchmark suites must land in one of: ${CANONICAL_BENCH_SUITES.join(', ')}`,
+        detail: RETIRED_BENCH_SUITES.includes(name)
+          ? `retired benchmark suite must not be resurrected; new cases must land in one of: ${CANONICAL_BENCH_SUITES.join(', ')}`
+          : `new benchmark suites must land in one of: ${CANONICAL_BENCH_SUITES.join(', ')}`,
       })
     }
   }
@@ -86,10 +97,14 @@ export function checkBenchSprawl(repoRoot: string = REPO_ROOT): SprawlReport {
   const runners = listEntries(join(repoRoot, 'scripts')).filter(e => !e.isDir && RUNNER_RE.test(e.name)).map(e => e.name).sort()
   for (const name of runners) {
     if (!allowedRunners.has(name)) {
+      const stem = name.replace(/\.[^.]+$/, '')
+      const retired = RETIRED_BENCHMARK_RUNNERS.some(r => r.replace(/\.[^.]+$/, '') === stem)
       violations.push({
         code: 'unapproved_benchmark_runner',
         path: `scripts/${name}`,
-        detail: 'new benchmark commands must live behind scripts/kovo-bench.ts',
+        detail: retired
+          ? 'retired benchmark runner must not be resurrected; benchmark commands live behind scripts/kovo-bench.ts'
+          : 'new benchmark commands must live behind scripts/kovo-bench.ts',
       })
     }
   }

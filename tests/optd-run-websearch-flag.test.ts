@@ -7,11 +7,6 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { newRun } from '../src/domain.ts'
 import { STORE_SCHEMA_VERSION, Store } from '../src/server/store.ts'
-import {
-  acquireBenchModeEnv,
-  buildMultihopCellEnv,
-} from '../scripts/benchmark-multihop.ts'
-import { resolveObservedEffectiveConfigForRunner } from '../scripts/benchmark-realistic.ts'
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix))
@@ -163,66 +158,4 @@ test('existing SQLite DB without allow_web_search column migrates cleanly with d
   t.after(() => { try { reopened.close() } catch { /* already closed */ } })
   assert.equal(reopened.migrationReport.applied.length, 0)
   assert.equal(reopened.run(legacyRunId).allowWebSearch, true)
-})
-
-test('benchmark-multihop cell env forces KOVO_BENCH_MODE=1 and tracks KOVO_DECOUPLED_PROOF_PIPELINE in effectiveConfigHash', () => {
-  const prevBench = process.env.KOVO_BENCH_MODE
-  const release = acquireBenchModeEnv()
-  try {
-    assert.equal(process.env.KOVO_BENCH_MODE, '1')
-  } finally {
-    release()
-    assert.equal(process.env.KOVO_BENCH_MODE, prevBench)
-  }
-
-  const baseObserved = {
-    environment: 'local-lab',
-    environmentMode: 'ephemeral_lab',
-    tier: 3,
-    approvalPolicy: 'auto_review',
-    deterministicOnly: false,
-    wordlistOn: false,
-    proofReceiptMode: 'strict',
-  }
-
-  const envBaseline = buildMultihopCellEnv({})
-  const envDecoupled = buildMultihopCellEnv({ KOVO_DECOUPLED_PROOF_PIPELINE: '1' })
-
-  assert.equal(envBaseline.KOVO_BENCH_MODE, '1')
-  assert.equal(envBaseline.KOVO_DECOUPLED_PROOF_PIPELINE, undefined)
-  assert.equal(envDecoupled.KOVO_BENCH_MODE, '1')
-  assert.equal(envDecoupled.KOVO_DECOUPLED_PROOF_PIPELINE, '1')
-
-  const cfgBaseline = resolveObservedEffectiveConfigForRunner({
-    observed: baseObserved,
-    deterministicOnly: false,
-    environment: 'local-lab',
-    approvalPolicy: 'auto_review',
-    verifierBackend: 'docker',
-    mode: 'grey-box',
-    env: envBaseline,
-    extra: { allowWebSearch: false },
-  })
-  const cfgDecoupled = resolveObservedEffectiveConfigForRunner({
-    observed: baseObserved,
-    deterministicOnly: false,
-    environment: 'local-lab',
-    approvalPolicy: 'auto_review',
-    verifierBackend: 'docker',
-    mode: 'grey-box',
-    env: envDecoupled,
-    extra: { allowWebSearch: false, decoupledProofPipeline: '1' },
-  })
-
-  assert.equal(cfgBaseline.observed, true)
-  assert.equal(cfgDecoupled.observed, true)
-  assert.equal(cfgBaseline.effectiveConfig?.kovoEnv.KOVO_BENCH_MODE, '1')
-  assert.equal(cfgDecoupled.effectiveConfig?.kovoEnv.KOVO_BENCH_MODE, '1')
-  assert.equal(cfgDecoupled.effectiveConfig?.kovoEnv.KOVO_DECOUPLED_PROOF_PIPELINE, '1')
-  assert.equal(cfgBaseline.effectiveConfig?.extra?.allowWebSearch, false)
-  assert.notEqual(
-    cfgBaseline.effectiveConfigHash,
-    cfgDecoupled.effectiveConfigHash,
-    'effectiveConfigHash must distinguish KOVO_DECOUPLED_PROOF_PIPELINE=1 A/B runs',
-  )
 })

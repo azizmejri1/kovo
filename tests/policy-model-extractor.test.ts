@@ -344,6 +344,44 @@ test('mechanism kit: railforge (Rails before_action) and laradesk (Laravel Polic
   }
 })
 
+test('mechanism kit: edgekit Next server actions flag deleteOrg via the 1-guarded-sibling rule; every clean twin stays at zero', { skip: !existsSync(KIT) }, () => {
+  const vuln = extractPolicyModel({ repoRoot: join(KIT, 'edgekit', 'vulnerable'), env: {} })
+  assert.deepEqual(vuln.missingGuardLeads.map(l => [l.enclosingSymbol, l.file, l.reason, l.confidence, [...l.requiredRoles], [...l.guardedSiblings]]),
+    [['deleteOrg', 'server/actions.ts', 'privileged_sibling_divergence', 'medium', ['owner'], ['changeMemberRole']]])
+  assert.equal(vuln.missingGuardLeads[0]!.rolePremise.kind, 'sibling_handler_premise')
+  for (const app of ['edgekit', 'railforge', 'laradesk']) {
+    assert.equal(extractPolicyModel({ repoRoot: join(KIT, app, 'clean'), env: {} }).missingGuardLeads.length, 0, `${app}: clean twin has zero leads`)
+    assert.ok(extractPolicyModel({ repoRoot: join(KIT, app, 'vulnerable'), env: {} }).missingGuardLeads.length >= 1, `${app}: vulnerable twin has a lead`)
+  }
+})
+
+test("Kovo's own src/ yields zero policy leads (no false positives on a large non-target codebase)", () => {
+  const m = extractPolicyModel({ repoRoot: join(import.meta.dirname, '..', 'src'), env: {} })
+  assert.ok(m.filesScanned > 100, 'the source walk actually covered src/')
+  assert.deepEqual(m.missingGuardLeads.map(l => `${l.file}#${l.enclosingSymbol}`), [])
+})
+
+test('1-guarded-sibling rule: only clearly privileged tenant-level actions next to a guarded sibling mutation become leads', () => {
+  const ctl = (unguarded: readonly string[], guarded = 'updateSettings', guardedVerb = 'Patch'): Files => ({
+    'src/org/org.controller.ts': [
+      `@Controller('org')`, `export class OrgController {`,
+      `  @${guardedVerb}('${guarded}')`, `  @Roles('ADMIN')`, `  async ${guarded}() {`, `    return 1`, `  }`,
+      ...unguarded.flatMap(n => [`  @Post('${n}')`, `  async ${n}() {`, `    return 1`, `  }`]),
+      `}`,
+    ].join('\n'),
+  })
+  for (const n of ['deleteWorkspace', 'destroyOrganization', 'transferOwnership', 'rotateApiKey', 'updateBillingPlan', 'grantPermission', 'disableSso']) {
+    const leads = modelOf(ctl([n])).missingGuardLeads
+    assert.deepEqual(leads.map(l => [l.enclosingSymbol, l.confidence, [...l.requiredRoles]]), [[n, 'medium', ['admin']]], `${n} is a tenant-level privileged action`)
+  }
+  // Not tenant-level (member removal, invite), self-service, or reads: never a lead from a single guarded sibling.
+  for (const n of ['removeTeamMember', 'inviteMember', 'leaveWorkspace', 'deleteOwnAccount', 'listWorkspaces', 'archivePost']) {
+    assert.deepEqual(modelOf(ctl([n])).missingGuardLeads.map(l => l.enclosingSymbol), [], `${n} is not a 1-sibling lead`)
+  }
+  // The single guarded sibling must itself be a mutation: a guarded read does not establish the premise.
+  assert.deepEqual(modelOf(ctl(['deleteWorkspace'], 'listAuditLog', 'Get')).missingGuardLeads.map(l => l.enclosingSymbol), [])
+})
+
 // ---- white-box auditor wiring --------------------------------------------------------------------------------
 
 test('promoteDeterministicHypotheses surfaces high-confidence leads as intra_tenant_rbac_bfla dossiers with the role premise', () => {
@@ -376,4 +414,19 @@ test('runShardedAppAudit runs the policy extractor only behind KOVO_V10_POLICY_L
   const on = rbac((await run({ [POLICY_LEADS_ENV]: '1' })).hypotheses)
   assert.equal(on.length, 1)
   assert.equal((on[0] as { routeOrAction?: string }).routeOrAction, 'POST /members/{member}/promote')
+})
+
+test('runShardedAppAudit is fail-safe when the static policy-model pass throws (structured diagnostic, audit continues)', async () => {
+  const turnDriver: Option7TurnDriver = async () => [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] } as unknown as InvestigatorAction]
+  // Fault injected inside `extractPolicyModel` itself: its scan-budget resolution reads this key from the env.
+  const env = new Proxy({ [POLICY_LEADS_ENV]: '1' } as Record<string, string | undefined>, {
+    get: (t, k) => { if (k === 'KOVO_POLICY_MAX_RULES') throw new Error('simulated policy model fault'); return t[k as string] },
+  })
+  const res = await runShardedAppAudit({
+    repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'], turnDriver, env, maxFollowUpTurns: 0,
+  })
+  assert.equal(res.policyModelError, 'simulated policy model fault')
+  assert.match(res.error ?? '', /policy_model: simulated policy model fault/)
+  assert.equal(res.hypotheses.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla').length, 0, 'no policy dossiers after the fault')
+  assert.ok(res.appShardsTotal >= 1 && res.appShardsSucceeded === res.appShardsTotal, 'the shard audit itself still ran to completion')
 })
