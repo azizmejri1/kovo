@@ -543,7 +543,10 @@ test('findings_js prefers v9 option7 events for hypotheses, static routes, tool 
   ev.run('run1', 'v9.option7.wb_static_matrix', 'm', JSON.stringify({ staticRoutes: 212, mode: 'sharded_app' }))
   ev.run('run1', 'v9.option7.completed', 'c', JSON.stringify({
     codeAuditHypotheses: 9, wave2Turns: 41,
-    toolCounts: { repo_bash: 12, read_source: 30, grep_source: 7, http_send: 150, verify_chain: 4, race_burst: 1, fork_branch: 2 },
+    toolCounts: {
+      repo_bash: 12, read_source: 30, grep_source: 7, http_send: 150, verify_chain: 4, race_burst: 1, fork_branch: 2,
+      code_graph: 5, submit_verify_script: 2, verify_corroborated: 1, mint_canary: 3, check_canary: 3, browser_verify: 1,
+    },
   }))
   ev.run('run2', 'v9.option7.completed', 'c', JSON.stringify({ codeAuditHypotheses: 999, wave2Turns: 999 }))
   db.close()
@@ -561,16 +564,80 @@ test('findings_js prefers v9 option7 events for hypotheses, static routes, tool 
   assert.equal(out.wb_hypotheses_count, 14, 'wb_plan hypothesesCount wins over the legacy chain_steps/facts zero')
   assert.equal(out.wb_hypotheses_source, 'v9_wb_plan')
   assert.equal(out.static_routes_count, 212, 'static matrix routes beat the endpoints-table count')
-  assert.deepEqual(out.v9_tool_counts, { repo_bash: 12, read_source: 30, grep_source: 7, http_send: 150, verify_chain: 4, race_burst: 1 })
+  assert.deepEqual(out.v9_tool_counts, {
+    repo_bash: 12, read_source: 30, grep_source: 7, http_send: 150, verify_chain: 4, race_burst: 1,
+    code_graph: 5, submit_verify_script: 2, verify_corroborated: 1, mint_canary: 3, check_canary: 3, browser_verify: 1,
+  })
   assert.equal(out.wave2_turns, 41)
   assert.equal(out.wb_mode, 'sharded_app')
+  assert.equal(out.matrix_sweep, null)
   assert.equal(out.counter_errors, undefined)
 
   const fallback = run('run2')
   assert.equal(fallback.wb_hypotheses_count, 999, 'falls back to completed.codeAuditHypotheses without a wb_plan event')
   assert.equal(fallback.wb_hypotheses_source, 'v9_completed')
   assert.equal(fallback.wb_mode, null)
-  assert.deepEqual(fallback.v9_tool_counts, { repo_bash: 0, read_source: 0, grep_source: 0, http_send: 0, verify_chain: 0, race_burst: 0 })
+  assert.deepEqual(fallback.v9_tool_counts, {
+    repo_bash: 0, read_source: 0, grep_source: 0, http_send: 0, verify_chain: 0, race_burst: 0,
+    code_graph: 0, submit_verify_script: 0, verify_corroborated: 0, mint_canary: 0, check_canary: 0, browser_verify: 0,
+  })
+})
+
+test('oss-dogfood-vm.sh --policy-leads forwards KOVO_V10_POLICY_LEADS=1 and findings_js projects v10.matrix_sweep.completed counts only', () => {
+  const dry = runScript(['--dry-run', '--target', 'formbricks', '--policy-leads'])
+  assert.equal(dry.status, 0, dry.stderr)
+  assert.ok(dry.stdout.includes('feature flags:    KOVO_V10_POLICY_LEADS=1\n'))
+  assert.ok(dry.stdout.includes('KOVO_V10_POLICY_LEADS=1 kovo scan --local-lab'))
+  const help = runScript(['--help'])
+  assert.equal(help.status, 0)
+  assert.ok(help.stdout.includes('--policy-leads'))
+
+  const home = tempDir()
+  const dataDir = join(home, 'data')
+  mkdirSync(dataDir)
+  const db = new DatabaseSync(join(dataDir, 'kovo.sqlite'))
+  db.exec(`
+    CREATE TABLE endpoints (run_id TEXT, source TEXT, code_location TEXT);
+    CREATE TABLE chain_steps (run_id TEXT, category TEXT, skills TEXT, title TEXT, hypothesis TEXT);
+    CREATE TABLE facts (run_id TEXT, kind TEXT, summary TEXT, data TEXT);
+    CREATE TABLE findings (id TEXT, run_id TEXT, finding TEXT, replay_spec_id TEXT);
+    CREATE TABLE replay_specs (id TEXT, spec TEXT, proof_kind TEXT);
+    CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, kind TEXT, message TEXT, detail TEXT);
+  `)
+  db.prepare('INSERT INTO facts VALUES (?, ?, ?, ?)').run(
+    'run1',
+    'note',
+    'SECRETSUMMARY cookie=SECRETCOOKIE',
+    JSON.stringify({
+      event: 'v10.matrix_sweep.completed',
+      subkind: 'v10.matrix_sweep.completed',
+      sweepId: 'ms_secret_id',
+      slotsPlanned: 18,
+      slotsExecuted: 16,
+      anomaliesFound: 3,
+      leadsProduced: 2,
+      elapsedMs: 1420,
+      aborted: false,
+      rawBody: 'SECRETRAWBODY',
+    }),
+  )
+  db.close()
+  const js = sourceAndRun('findings_js', home)
+  assert.equal(js.status, 0, js.stderr)
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', js.stdout], {
+    encoding: 'utf8', env: { PATH: process.env.PATH ?? '', OSS_DATA_DIR: dataDir, OSS_RUN_ID: 'run1' },
+  })
+  assert.equal(res.status, 0, res.stderr)
+  assert.doesNotMatch(res.stdout, /SECRETSUMMARY|SECRETCOOKIE|SECRETRAWBODY|ms_secret_id/)
+  const out = JSON.parse(res.stdout.trim().split('\n').pop() ?? '{}')
+  assert.deepEqual(out.matrix_sweep, {
+    slots_planned: 18,
+    slots_executed: 16,
+    anomalies_found: 3,
+    leads_produced: 2,
+    elapsed_ms: 1420,
+    aborted: false,
+  })
 })
 
 test('new dogfood files carry no secrets, private hostnames, or host-specific paths', () => {

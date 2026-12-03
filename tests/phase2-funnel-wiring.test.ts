@@ -189,7 +189,7 @@ test('the in-VM driver re-validates feature flags against the allowlist and pass
   })
   assert.equal(gen.status, 0, gen.stderr)
   const driver = gen.stdout
-  assert.ok(driver.includes('declare -ar OSS_FEATURE_FLAG_ALLOWLIST=([0]="KOVO_V10_LEAD_MARKET" [1]="KOVO_V10_MATRIX_SWEEP" [2]="KOVO_V9_BROWSER_DISCOVERY")'))
+  assert.ok(driver.includes('declare -ar OSS_FEATURE_FLAG_ALLOWLIST=([0]="KOVO_V10_LEAD_MARKET" [1]="KOVO_V10_MATRIX_SWEEP" [2]="KOVO_V9_BROWSER_DISCOVERY" [3]="KOVO_V10_POLICY_LEADS")'))
   assert.ok(driver.includes('docker exec -w /app -e KOVO_ALLOW_LOCAL_LAB=1 "${feature_env[@]}" "$CONTAINER" node'))
   assert.equal(driver.split('"${feature_env[@]}"').length - 1, 1, 'flags reach exactly one exec: the scan')
   assert.ok(driver.includes('add_error "unknown_feature_flag"'))

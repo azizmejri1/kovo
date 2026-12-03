@@ -29,7 +29,7 @@
 #
 # Usage:
 #   bash scripts/oss-dogfood-vm.sh --target <name> [--ref <tag|branch|sha>] [--personas 4|2] [--dry-run]
-#                                  [--lead-market] [--matrix-sweep] [--browser-discovery]
+#                                  [--lead-market] [--matrix-sweep] [--policy-leads] [--browser-discovery]
 #   bash scripts/oss-dogfood-vm.sh --list-targets | --check-prereqs
 #
 # Exit codes: 0 run completed + scorecard written (or --dry-run / --list-targets / --check-prereqs OK),
@@ -66,7 +66,7 @@ readonly OSS_PERSONA_MATRIX=(anon org_a_owner org_a_member org_b_owner)
 readonly OSS_AUTH_PERSONAS=(org_a_owner org_a_member org_b_owner)
 # v10 Phase 2 opt-in engine flags (all default-OFF). Only these exact NAME=1 assignments are ever forwarded into
 # the scan's `docker exec` environment; the driver re-validates them against the same allowlist.
-readonly OSS_FEATURE_FLAG_ALLOWLIST=(KOVO_V10_LEAD_MARKET KOVO_V10_MATRIX_SWEEP KOVO_V9_BROWSER_DISCOVERY)
+readonly OSS_FEATURE_FLAG_ALLOWLIST=(KOVO_V10_LEAD_MARKET KOVO_V10_MATRIX_SWEEP KOVO_V9_BROWSER_DISCOVERY KOVO_V10_POLICY_LEADS)
 
 OSS_TARGET=""
 OSS_REF=""
@@ -87,6 +87,7 @@ OSS_LIST_TARGETS=0
 OSS_PERSONAS=4
 OSS_LEAD_MARKET=0
 OSS_MATRIX_SWEEP=0
+OSS_POLICY_LEADS=0
 OSS_BROWSER_DISCOVERY=0
 OSS_PLUGIN_DEFINED_FUNCS=()
 OSS_UTC_TS=""
@@ -133,6 +134,7 @@ Scan:
 v10 Phase 2 engine flags (all default OFF; forwarded only into the scan's environment):
   --lead-market            KOVO_V10_LEAD_MARKET=1 (SpendController lead market)
   --matrix-sweep           KOVO_V10_MATRIX_SWEEP=1 (authorization matrix sweep)
+  --policy-leads           KOVO_V10_POLICY_LEADS=1 (whole-app RBAC/policy lead extractor)
   --browser-discovery      KOVO_V9_BROWSER_DISCOVERY=1 (Option 7 browser SPA discovery)
   --key-file <path>        Owner-only (0600) OpenRouter key file. Default: $KOVO_OPENROUTER_KEY_FILE, else the
                            enabled OpenRouter profile credential in $KOVO_DATA_DIR (~/guardian-data)/credentials/.
@@ -214,6 +216,7 @@ parse_args() {
       --model) need_value "$1" "${2-}"; OSS_MODEL_ID="$2"; shift 2 ;;
       --lead-market) OSS_LEAD_MARKET=1; shift ;;
       --matrix-sweep) OSS_MATRIX_SWEEP=1; shift ;;
+      --policy-leads) OSS_POLICY_LEADS=1; shift ;;
       --browser-discovery) OSS_BROWSER_DISCOVERY=1; shift ;;
       --key-file) need_value "$1" "${2-}"; KEY_FILE="$2"; shift 2 ;;
       --out-dir) need_value "$1" "${2-}"; OSS_OUT_DIR="$2"; shift 2 ;;
@@ -235,6 +238,7 @@ oss_feature_flags() {
   [[ "$OSS_LEAD_MARKET" -eq 1 ]] && flags+=(KOVO_V10_LEAD_MARKET=1)
   [[ "$OSS_MATRIX_SWEEP" -eq 1 ]] && flags+=(KOVO_V10_MATRIX_SWEEP=1)
   [[ "$OSS_BROWSER_DISCOVERY" -eq 1 ]] && flags+=(KOVO_V9_BROWSER_DISCOVERY=1)
+  [[ "$OSS_POLICY_LEADS" -eq 1 ]] && flags+=(KOVO_V10_POLICY_LEADS=1)
   printf '%s' "${flags[*]}"
 }
 
@@ -391,7 +395,7 @@ Steps:
   7. Export scorecard.json: target, ref, commit_sha, elapsed_s, spend_usd, status, phase0_completed,
      endpoints_count, static_routes_count, wb_hypotheses_count (v9 wb_plan/completed events, legacy fallback),
      wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts (verify rejection enum codes only),
-     verify_outcomes, feature_flags, confirmed_findings[id, severity, cwe, title, endpoint, oracle, has_replay_spec],
+     verify_outcomes, matrix_sweep, feature_flags, confirmed_findings[id, severity, cwe, title, endpoint, oracle, has_replay_spec],
      durable_transcript_turns, persona_matrix, errors, teardown (no cookies, no keys, no reason text).
   8. Destroy the VM.
 EOF
@@ -576,9 +580,12 @@ function endpointOf(specText, origin) {
 }
 const out = {
   static_routes_count: 0, wb_hypotheses_count: 0, wb_hypotheses_source: 'legacy', confirmed_findings: [], findings_total: 0,
-  v9_tool_counts: {}, wave2_turns: 0, wb_mode: null, verify_reject_counts: {}, verify_outcomes: {},
+  v9_tool_counts: {}, wave2_turns: 0, wb_mode: null, verify_reject_counts: {}, verify_outcomes: {}, matrix_sweep: null,
 }
-const V9_TOOL_KEYS = ['repo_bash', 'read_source', 'grep_source', 'http_send', 'verify_chain', 'race_burst']
+const V9_TOOL_KEYS = [
+  'repo_bash', 'read_source', 'grep_source', 'http_send', 'verify_chain', 'race_burst',
+  'code_graph', 'submit_verify_script', 'verify_corroborated', 'mint_canary', 'check_canary', 'browser_verify',
+]
 const WB_MODES = ['sharded_app', 'chunked']
 const num = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null)
 const db = new DatabaseSync(join(dataDir, 'kovo.sqlite'), { readOnly: true })
@@ -662,6 +669,28 @@ try {
     (out.counter_errors ??= []).push('verify_reject_counts: ' + short(err))
   }
   out.verify_reject_counts = Object.fromEntries(Object.entries(rejectCounts).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)))
+  // v10.matrix_sweep.completed summary from facts (strictly integer counts + boolean aborted; never raw bodies or secrets).
+  try {
+    const factCols = new Set(db.prepare('PRAGMA table_info(facts)').all().map(r => r.name))
+    let ms = null
+    if (factCols.has('data')) {
+      const msRow = db.prepare(`SELECT data FROM facts WHERE run_id = ? AND (json_extract(data, '$.event') = 'v10.matrix_sweep.completed' OR json_extract(data, '$.subkind') = 'v10.matrix_sweep.completed') ORDER BY rowid DESC LIMIT 1`).get(runId)
+      if (msRow?.data) { const parsed = JSON.parse(msRow.data); if (parsed && typeof parsed === 'object') ms = parsed }
+    }
+    if (!ms && completed?.matrixSweep && typeof completed.matrixSweep === 'object') ms = completed.matrixSweep
+    if (ms) {
+      out.matrix_sweep = {
+        slots_planned: num(ms.slotsPlanned) ?? 0,
+        slots_executed: num(ms.slotsExecuted) ?? 0,
+        anomalies_found: num(ms.anomaliesFound) ?? 0,
+        leads_produced: num(ms.leadsProduced) ?? 0,
+        elapsed_ms: num(ms.elapsedMs) ?? 0,
+        aborted: ms.aborted === true,
+      }
+    }
+  } catch (err) {
+    (out.counter_errors ??= []).push('matrix_sweep: ' + short(err))
+  }
   out.findings_total = count('findings_total', 'SELECT COUNT(*) AS n FROM findings WHERE run_id = ?', runId)
   const rows = db.prepare(`SELECT f.id AS id, f.finding AS finding, f.replay_spec_id AS rsid, r.spec AS spec, r.proof_kind AS proofKind
     FROM findings f LEFT JOIN replay_specs r ON r.id = f.replay_spec_id
@@ -786,7 +815,7 @@ emit() {
       static_routes_count: ($wb.static_routes_count // 0), wb_hypotheses_count: ($wb.wb_hypotheses_count // 0),
       wb_hypotheses_source: ($wb.wb_hypotheses_source // "legacy"), v9_tool_counts: ($wb.v9_tool_counts // {}),
       wave2_turns: ($wb.wave2_turns // 0), wb_mode: ($wb.wb_mode // null),
-      verify_reject_counts: ($wb.verify_reject_counts // {}), verify_outcomes: ($wb.verify_outcomes // {}), feature_flags: $featureFlags,
+      verify_reject_counts: ($wb.verify_reject_counts // {}), verify_outcomes: ($wb.verify_outcomes // {}), matrix_sweep: ($wb.matrix_sweep // null), feature_flags: $featureFlags,
       findings_total: ($wb.findings_total // 0), confirmed_findings: ($wb.confirmed_findings // []),
       counter_errors: (($wb.counter_errors // []) + (if $wb.error then [$wb.error] else [] end)),
       turns_used: ($scan.turnsUsed // 0), durable_transcript_turns: ($scan.durableTranscriptTurns // 0),
@@ -1046,7 +1075,7 @@ run_vm_dogfood() {
     --argjson ram "$OSS_RAM_MB" --argjson cpus "$OSS_CPUS" '. + {elapsed_s: $elapsed, model: $model, vm: {ram_mb: $ram, cpus: $cpus}}' <<<"$summary")"
   printf '\nOSS Dogfood Scorecard (%s @ %s)\n' "$OSS_TARGET" "$OSS_REF"
   jq '{target, ref, commit_sha, status, spend_usd, phase0_completed, endpoints_count, static_routes_count,
-    wb_hypotheses_count, wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts, feature_flags, confirmed: (.confirmed_findings | length),
+    wb_hypotheses_count, wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts, matrix_sweep, feature_flags, confirmed: (.confirmed_findings | length),
     durable_transcript_turns, personas_seeded, persona_matrix, errors}' \
     <<<"$OSS_SCORECARD_JSON"
   if [[ "$rc" -ne 0 ]]; then

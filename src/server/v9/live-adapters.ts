@@ -28,6 +28,7 @@ import type { ReplayProofReceiptRow } from '../storage/schema.ts'
 import type { AgentScriptProofRecord, Assignment, Run, Store } from '../store.ts'
 import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { agentProofAttribution, serializeCompositeProofReceiptRow } from '../verify/inline/exec-verify.ts'
+import { evaluateLiveTenancyOrRbac, selectSecondaryTenancyOracle, type HostCanaryMintRecord, type IntraTenantRolePremise, type LiveTenancyOracleId, type VerifyChainOracleHints, type VerifyChainPreflightRejectEvent, type VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
 import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../verify/rpc/verify-rpc.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
@@ -118,20 +119,13 @@ function readJsonDotPath(root: unknown, dotPath: string): unknown {
   for (const part of dotPath.replace(/^\$\.?/, '').split('.')) {
     if (!part || !cur || typeof cur !== 'object') return undefined
     const bracket = part.indexOf('[')
-    if (bracket >= 0) {
-      const key = part.slice(0, bracket), idx = Number(part.slice(bracket + 1, part.indexOf(']')))
-      const arr = key ? (cur as Record<string, unknown>)[key] : cur
-      cur = Array.isArray(arr) && Number.isInteger(idx) ? arr[idx] : undefined
-    } else cur = (cur as Record<string, unknown>)[part]
+    if (bracket >= 0) { const key = part.slice(0, bracket), idx = Number(part.slice(bracket + 1, part.indexOf(']'))), arr = key ? (cur as Record<string, unknown>)[key] : cur; cur = Array.isArray(arr) && Number.isInteger(idx) ? arr[idx] : undefined }
+    else cur = (cur as Record<string, unknown>)[part]
   }
   return cur
 }
-
 function extractPathLiteralEntity(pathAndQuery: string): string | undefined {
-  const segs = (pathAndQuery.split('?')[0] ?? '/').split('/').filter(Boolean)
-  for (const seg of segs) {
-    if (seg.length >= 3 && !VERSION_SEG_RE.test(seg) && ENTITY_ID_SEG_RE.test(seg)) return seg
-  }
+  for (const seg of (pathAndQuery.split('?')[0] ?? '/').split('/').filter(Boolean)) if (seg.length >= 3 && !VERSION_SEG_RE.test(seg) && ENTITY_ID_SEG_RE.test(seg)) return seg
   return undefined
 }
 
@@ -279,41 +273,23 @@ function tryJson(raw?: string): unknown {
   if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
   try { return JSON.parse(t) } catch { return undefined }
 }
-
 function buildPathAndQuery(path: string, query?: Readonly<Record<string, string>>): string {
-  const raw = typeof path === 'string' ? path.trim() : ''
-  const base = raw.length === 0 ? '/' : (raw.startsWith('/') ? raw : `/${raw}`)
+  const raw = typeof path === 'string' ? path.trim() : '', base = raw.length === 0 ? '/' : (raw.startsWith('/') ? raw : `/${raw}`)
   if (base.startsWith('//')) throw new TypeError(`Invalid protocol-relative path: ${base.slice(0, 80)}`)
   if (!query || Object.keys(query).length === 0) return base
-  const u = new URL(base, 'http://kovo.local')
-  for (const [k, v] of Object.entries(query)) u.searchParams.set(k, String(v))
-  return `${u.pathname}${u.search}`
+  const u = new URL(base, 'http://kovo.local'); for (const [k, v] of Object.entries(query)) u.searchParams.set(k, String(v)); return `${u.pathname}${u.search}`
 }
-
-function effectiveDurationMs(run: Run, fallbackMaxMs: number): number {
-  const cap = Number((run as { maxDurationMs?: number }).maxDurationMs)
-  return Number.isFinite(cap) && cap > 0 ? cap : (Number.isFinite(fallbackMaxMs) && fallbackMaxMs > 0 ? fallbackMaxMs : 30 * 60_000)
-}
-
+const effectiveDurationMs = (run: Run, fallbackMaxMs: number): number => { const cap = Number((run as { maxDurationMs?: number }).maxDurationMs); return Number.isFinite(cap) && cap > 0 ? cap : (Number.isFinite(fallbackMaxMs) && fallbackMaxMs > 0 ? fallbackMaxMs : 30 * 60_000) }
 /** Clamp run turn budget (`workerMaxTurns`) into a balanced per-asset Option 7 turn allowance [18, 28]. */
-function computeV9MaxTurnsPerBranch(run: Run): number {
-  const raw = Number((run as { config?: { workerMaxTurns?: number } }).config?.workerMaxTurns ?? run.workerMaxTurns)
-  return Math.max(18, Math.min(28, Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 24))
-}
-
+const computeV9MaxTurnsPerBranch = (run: Run): number => { const raw = Number((run as { config?: { workerMaxTurns?: number } }).config?.workerMaxTurns ?? run.workerMaxTurns); return Math.max(18, Math.min(28, Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 24)) }
 /** Reserve a 15s graceful shutdown margin when run duration >= 30s so Option 7 completes before external stop timers fire. */
-export function computeV9DeadlineMs(startedAt: number, maxDurationMs: number): number {
-  const effective = Number.isFinite(maxDurationMs) && maxDurationMs > 0 ? maxDurationMs : 30 * 60_000
-  return startedAt + (effective >= 30_000 ? Math.max(10_000, effective - 15_000) : effective)
-}
-
+export const computeV9DeadlineMs = (startedAt: number, maxDurationMs: number): number => { const effective = Number.isFinite(maxDurationMs) && maxDurationMs > 0 ? maxDurationMs : 30 * 60_000; return startedAt + (effective >= 30_000 ? Math.max(10_000, effective - 15_000) : effective) }
 function checkRunLimit(host: V9LiveSeamHost, runId: string, metrics: V9LiveMetrics, deadlineMs: number): V9TerminationReason | null {
   if (host.signal.aborted) return (metrics.terminationReason = 'aborted')
   if (Date.now() >= deadlineMs) return (metrics.terminationReason = 'timed_out')
   if (host.storage.checkBudgetExceeded(runId)) return (metrics.terminationReason = 'budget_exhausted')
   return null
 }
-
 function assertRunLimit(host: V9LiveSeamHost, runId: string, metrics: V9LiveMetrics, deadlineMs: number): void {
   const reason = checkRunLimit(host, runId, metrics, deadlineMs)
   if (reason === 'budget_exhausted') throw new BudgetExceededError('Run spend or request budget exceeded.')
@@ -585,17 +561,14 @@ export function persistConfirmedKernelFinding(input: {
   return findingId
 }
 
-function toSingleReceiptRow(
-  r: { vulnClass: string; target: ReplayProofReceiptRow['receipt']['target']; exchangeIds: string[]; oobEventIds: string[]; browserTraceIds: string[]; claimedDelta: string },
-  v: { confirmed: boolean; vulnClass: string; rule: string; reason: string; observed: string; expected: string },
-): ReplayProofReceiptRow {
-  return { receipt: { vulnClass: r.vulnClass, target: r.target, exchangeIds: r.exchangeIds, oobEventIds: r.oobEventIds, browserTraceIds: r.browserTraceIds, claimedDelta: r.claimedDelta }, verification: { confirmed: v.confirmed, vulnClass: v.vulnClass, rule: v.rule, reason: v.reason, observed: v.observed, expected: v.expected } }
-}
+const toSingleReceiptRow = (r: { vulnClass: string; target: ReplayProofReceiptRow['receipt']['target']; exchangeIds: string[]; oobEventIds: string[]; browserTraceIds: string[]; claimedDelta: string }, v: { confirmed: boolean; vulnClass: string; rule: string; reason: string; observed: string; expected: string }): ReplayProofReceiptRow =>
+  ({ receipt: { vulnClass: r.vulnClass, target: r.target, exchangeIds: r.exchangeIds, oobEventIds: r.oobEventIds, browserTraceIds: r.browserTraceIds, claimedDelta: r.claimedDelta }, verification: { confirmed: v.confirmed, vulnClass: v.vulnClass, rule: v.rule, reason: v.reason, observed: v.observed, expected: v.expected } })
 
-function createV9KernelVerifier(
+export function createV9KernelVerifier(
   host: V9LiveSeamHost, run: Run, assignment: Assignment, grant: Grant, secrets: readonly NamedSecret[],
   metrics: V9LiveMetrics, recordedExchanges: RecordedRequestExchange[], coverage: V9CoverageLedger,
-): Option7Verifier {
+  opts?: { readonly hostMintLedger?: readonly HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[] },
+): Option7Verifier & VerifyChainPreflightSink {
   const project = host.storage.project(run.projectId)
   const verifyBackend = makeLocalVerifyBackend(host.backend, project.environment === 'local-lab')
   const targetOrigins = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin)
@@ -604,26 +577,43 @@ function createV9KernelVerifier(
   const allowedPersonas: string[] = [...new Set([...(compositeOpts?.attackerPersonas ?? [...(grant.personas?.keys() ?? [])]), ...(compositeOpts?.dualTenantAbacPersonas ?? [])])]
   const personaOriginScopes = v9PersonaOriginScopesFromGrant(grant)
 
-  return async ({ draft, asset, invariant }) => {
+  const onPreflightReject = (ev: VerifyChainPreflightRejectEvent): void => {
+    try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain rejected on ${ev.assetId}: ${ev.failedStage}`, { assetId: ev.assetId, ...(ev.terminalExchangeId ? { terminalExchangeId: ev.terminalExchangeId } : {}), verified: false, outcome: 'rejected', failedStage: ev.failedStage, rejectedBy: ev.rejectedBy, errorCode: ev.errorCode, ...(ev.oracleId ? { oracleId: ev.oracleId } : {}) }) } catch { /* ignore */ }
+  }
+  const verifier: Option7Verifier & VerifyChainPreflightSink = async request => {
+    const { draft, asset, invariant } = request
+    const hints = (request as { readonly oracleHints?: VerifyChainOracleHints }).oracleHints
     const actorHandle = draft.hops[draft.hops.length - 1]?.personaId
     const actorMeta = personaMetadata.find(p => p.handle === actorHandle)
     const isMultiTenant = actorMeta ? classifyPersonaMetadata(actorMeta).multiTenant : false
     let vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant, personaMetadata)
     const matched = matchHostExchangeIds(draft, recordedExchanges, vulnClass, { victimSetup: isVictimSetupDraft(draft) })
-    if (vulnClass === 'temporal_revocation' && !matched.revocationExchangeId) {
-      vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
-    }
-    let scriptReason: string | undefined, kernelRan = false, gap: V9VerifyGap = 'v9_kernel_rejected', scopeWarnings: string[] = [], kernelVerdict: { reason?: string | null; rejectedBy?: string | null } = {}
+    if (vulnClass === 'temporal_revocation' && !matched.revocationExchangeId) vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
+    let scriptReason: string | undefined, kernelRan = false, gap: V9VerifyGap = 'v9_kernel_rejected', scopeWarnings: string[] = [], kernelVerdict: { reason?: string | null; rejectedBy?: string | null } = {}, oracleId: LiveTenancyOracleId | undefined
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
-      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean([scriptReason, ...(verified ? [] : scopeWarnings)].filter(Boolean).join(' | ')), terminalExchangeId = matched.terminalExchangeId ?? draft.terminal.exchangeId
+      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean([scriptReason, ...(verified ? [] : scopeWarnings)].filter(Boolean).join(' | ')), terminalExchangeId = hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draft.terminal.exchangeId
       const rejectCodes = verified ? null : classifyV9VerifyRejection({ gap, kernelReason: kernelVerdict.reason, kernelRejectedBy: kernelVerdict.rejectedBy }) // enum-safe failedStage/rejectedBy, never reason text
-      try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, { assetId: asset.assetId, terminalExchangeId, verified, reason: cleanReason, ...(rejectCodes ?? {}), ...(sReason ? { scriptReason: sReason } : {}), ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}), invariant: invariant.kind, hopCount: draft.hops.length }) } catch { /* ignore */ }
+      try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, { assetId: asset.assetId, terminalExchangeId, verified, outcome: verified ? 'confirmed' : 'rejected', ...(oracleId ? { oracleId } : {}), reason: cleanReason, ...(rejectCodes ?? {}), ...(sReason ? { scriptReason: sReason } : {}), ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}), invariant: invariant.kind, hopCount: draft.hops.length }) } catch { /* ignore */ }
       const termEx = kernelRan ? recordedExchanges.find(ex => ex.exchangeId === terminalExchangeId && ex.origin.toLowerCase() === draft.terminal.origin.toLowerCase()) : undefined
       if (!verified) coverage.report({ origin: draft.terminal.origin, category: agentProofAttribution(vulnClass).category, route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`, summary: `Option 7 v9 verify_chain rejected a ${vulnClass} candidate: ${cleanReason}`, ...(termEx ? { status: 'no_issue_found', exchangeIds: [termEx.exchangeId] } : { status: 'needs_follow_up', proofGapReason: gap }) })
       return { verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`, ...(sReason ? { scriptReason: sReason } : {}), ...(evidence ? { evidence } : {}) }
     }
-
+    const runTenancyOracle = (targetOracle: LiveTenancyOracleId) => {
+      const effectiveTermId = hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draft.terminal.exchangeId
+      const out = evaluateLiveTenancyOrRbac({ oracle: targetOracle, ...(hints?.mode ? { mode: hints.mode } : {}), recordedExchanges, personas: grant.personas ?? new Map(), terminalExchangeId: effectiveTermId, ...(hints?.ownerExchangeId ? { ownerExchangeId: hints.ownerExchangeId } : {}), ...(hints?.controlExchangeId ? { controlExchangeId: hints.controlExchangeId } : {}), ...(opts?.hostMintLedger ? { hostMintLedger: opts.hostMintLedger } : {}), ...(opts?.hostRolePremises ? { hostRolePremises: opts.hostRolePremises } : {}) })
+      oracleId = out.oracleId; kernelRan = true; vulnClass = out.vulnClass
+      if (out.confirmed && out.receiptRow) {
+        const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: out.vulnClass, reason: out.reason, script: `// kernel oracle: ${out.oracleId} (${out.operationKey ?? draft.terminal.path})`, receiptRow: out.receiptRow, exchangeIds: out.exchangeIds.length > 0 ? [...out.exchangeIds] : matched.exchangeIds, secrets, coverage, terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === effectiveTermId)?.requestHeaders })
+        metrics.confirmedPersisted += 1; scriptReason = out.reason
+        return finish(true, out.reason, { findingId, ...out.evidence })
+      }
+      scriptReason = out.reason; gap = 'v9_kernel_rejected'; kernelVerdict = { reason: out.rejectedBy ?? 'oracle_rejected', rejectedBy: out.oracleId }
+      return null
+    }
+    if (hints?.oracle === 'tenancy_canary' || hints?.oracle === 'intra_tenant_rbac_bfla') {
+      return runTenancyOracle(hints.oracle) ?? finish(false, scriptReason ?? 'no confirmed receipt')
+    }
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
       const termAllowedPersonas = allowedPersonas.filter(h => v9PersonaAdmitsOrigin(personaOriginScopes, h, draft.terminal.origin))
       const derivedRaw = buildDerivedCryptoVerifyScript({ draft, recordedExchanges, matchedExchangeIds: matched.exchangeIds, controlExchangeId: matched.controlExchangeId, vulnClass, allowedPersonas: termAllowedPersonas })
@@ -646,24 +636,23 @@ function createV9KernelVerifier(
         try {
           const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
           const orderedOrigins = [draft.terminal.origin, ...targetOrigins.filter(o => o.toLowerCase() !== draft.terminal.origin.toLowerCase())]
-          const proof = await runAgentScriptProof({
-            script, runtime: 'ts', title: `v9 ${vulnClass}`, broker: host.broker, grant, backend: verifyBackend,
-            runId: run.id, assignmentId: assignment.id, targetOrigins: orderedOrigins, signal: host.signal, canaryBroker: host.canaryBroker,
-            capabilityVault: custody.vault, ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
-          })
+          const proof = await runAgentScriptProof({ script, runtime: 'ts', title: `v9 ${vulnClass}`, broker: host.broker, grant, backend: verifyBackend, runId: run.id, assignmentId: assignment.id, targetOrigins: orderedOrigins, signal: host.signal, canaryBroker: host.canaryBroker, capabilityVault: custody.vault, ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}) })
           kernelRan = true
           const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
           const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
           if (proof.verdict.confirmed && (comp || single)) {
             const receiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : toSingleReceiptRow(single!.receipt, single!.verification)
             const reason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
-            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets, coverage,
-              terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.requestHeaders, transcript: replayTranscriptExchangesOf(proof) })
+            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets, coverage, terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.requestHeaders, transcript: replayTranscriptExchangesOf(proof) })
             metrics.confirmedPersisted += 1; scriptReason = reason
             return finish(true, reason, { findingId, kernelConfirmed: true, composite: Boolean(comp) })
           }
           scriptReason = proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
           kernelVerdict = { reason: proof.verdict.reason, rejectedBy: proof.verdict.rejectedBy }
+          if (proof.verdict.reason === 'composite_stage_rejected' && (invariant.kind === 'tenant_isolation' || invariant.kind === 'privilege_boundary')) {
+            const secondary = selectSecondaryTenancyOracle(recordedExchanges, grant.personas ?? new Map(), matched.terminalExchangeId, opts?.hostMintLedger)
+            if (secondary) { const res = runTenancyOracle(secondary); if (res) return res }
+          }
         } catch (err) {
           if (err instanceof BudgetExceededError || host.signal.aborted) throw err
           scriptReason = `script proof error: ${err instanceof Error ? err.message : String(err)}`; gap = 'v9_kernel_script_error'
@@ -673,10 +662,10 @@ function createV9KernelVerifier(
       scriptReason = !verifyBackend ? 'no verify backend' : recordedExchanges.length === 0 ? 'no recorded exchanges' : 'no matched host exchanges'
       gap = !verifyBackend ? 'v9_no_verify_backend' : recordedExchanges.length === 0 ? 'v9_no_recorded_exchanges' : 'v9_no_matched_host_exchanges'
     }
-
-    // Single authoritative confirmation path: never bypass CompositeProofReceipt via legacy single-route floor recipes.
     return finish(false, scriptReason ?? 'no confirmed receipt')
   }
+  verifier.onPreflightReject = onPreflightReject
+  return verifier
 }
 
 export const V9_MODEL_REQUIRED_CODE = 'V9_MODEL_REQUIRED'
@@ -730,10 +719,11 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const coverage = createV9CoverageLedger(host, run, assignment.id)
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId)
   const v9OracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab') })
-  const v9Verifier = serializeVerifierByOrigin(createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage), {
+  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage)
+  const v9Verifier = Object.assign(serializeVerifierByOrigin(rawVerifier, {
     signal: host.signal,
     onQueued: ({ origins, waitedMs }) => { try { host.storage.event(run.id, 'v9.verify.origin_queued', `v9 verify_chain waited ${waitedMs}ms for an in-flight verify on ${origins.join(', ')}`, { assignmentId: assignment.id, origins: [...origins], waitedMs }) } catch { /* ignore if closed */ } },
-  })
+  }), { onPreflightReject: rawVerifier.onPreflightReject })
   const v9CorroboratedVerifier = createV9CorroboratedVerifier({
     storage: host.storage, run, assignment, secrets, coverage, inScopeOrigins: approvedOrigins,
     recordedExchanges, exchangeMeta, repoDir: v9RepoDir, onConfirmed: () => { metrics.confirmedPersisted += 1 },
