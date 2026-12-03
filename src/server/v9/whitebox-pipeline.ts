@@ -624,7 +624,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
     ...(input.authXRay !== undefined ? { authXRay: input.authXRay } : {}), ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}),
     ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}), ...(input.signal ? { signal: input.signal } : {}),
-    ...(input.repoBash ? { repoBash: input.repoBash } : {}),
+    ...(input.repoBash ? { repoBash: input.repoBash } : {}), env, ...(input.runtimeServerActions?.length ? { runtimeServerActions: input.runtimeServerActions } : {}),
     // Chunked mode keeps the planner's request shape byte-identical (no WB inputs => no prompt/turn drift).
     shardedAudit: sharded, onStats: s => { planStats = s },
   })

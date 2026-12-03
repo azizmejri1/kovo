@@ -665,6 +665,7 @@ test('5: v9.option7.failed records concise diagnostic message and structured det
     })
     let onErrorMsg = ''
     const ok = await maybeRunV9Option7Engine({
+      leadMarketEnabled: false,
       storage,
       v9TurnDriver: driver,
       v9Transport: async () => ({ status: 200, exchangeId: 'ex_0' }),
@@ -880,6 +881,7 @@ test('7: exception inside one asset owner is isolated and does NOT abort sibling
     { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low' as const, authState: 'active' as const, multiTenant: false },
   ]
   const result = await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run_v9_asset_fault_isolation',
     routes,
     principals,
@@ -911,6 +913,7 @@ test('8: batch capability-matrix probe isolates BrokerDenied on a malformed cand
   const toolOutputs: Array<Record<string, unknown>> = []
   let turnNum = 0
   const result = await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run_v9_batch_probe_isolation',
     routes: [
       { routeKey: `${origin} POST /login`, origin, method: 'POST', pathTemplate: '/login', authSchemes: [], isMutation: true, isAuthInfra: true, authoritative: true },
@@ -1094,6 +1097,7 @@ test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/
     let seenSystemPrompt = ''
     let observedOutOfScopeError = false
     const ran = await maybeRunV9Option7Engine({
+      leadMarketEnabled: false,
       storage,
       allowedOrigins: defaultSeam.allowedOrigins,
       maxTurnsPerBranch: lowSeam.maxTurnsPerBranch,
@@ -1296,6 +1300,7 @@ test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into W
     const seenOrder: string[] = []
     const promptByAsset = new Map<string, string>()
     const ok = await maybeRunV9Option7Engine({
+      leadMarketEnabled: false,
       storage,
       v9RepoDir: dataDir,
       v9RunCodeAudit: async () => { throw new Error('simulated transient code-audit timeout') },
@@ -1834,6 +1839,7 @@ test('17: V9-B10 live PayGrid PG-C4 state_conservation (GET balance -> duplicate
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+    KOVO_V10_LEAD_MARKET: '0', // the step-indexed scripted model drives the classic investigator flow
   })
   let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
   let mock: Awaited<ReturnType<typeof createMockResponsesServer>> | null = null
@@ -2530,6 +2536,7 @@ test('21: V9-C3 buildVerifyRecoveryHint maps all 5 kernel reject classes to exac
   const seenDraftIds = new Set<string>()
 
   await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run-v9-c3-verify-hints',
     allowedOrigins: [origin],
     principalScopePolicy: ['anon', 'member_a'],
@@ -2922,6 +2929,7 @@ test('24: V9-D1 buildVerifyHint & selectAutoVerifyCandidates trigger on capabili
   const toolOutputs: Array<Record<string, unknown>> = []
   let seq = 0
   const res = await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run-v9-d1-auto-get',
     allowedOrigins: [origin],
     principalScopePolicy: ['anon', 'member_a'],
@@ -2990,6 +2998,7 @@ test('25: V9-D1 role_mutation_requires_protected_effect recovery hint and person
   let patchExchangeId = ''
 
   await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run-v9-d1-nx-hints',
     allowedOrigins: [origin],
     principalScopePolicy: ['anon', 'member_a'],

@@ -323,6 +323,7 @@ describe('engine-level http_send over a synthetic multiplexed GraphQL endpoint',
     const send = (body: string) => ({ tool: 'http_send' as const, principalId: 'anon', origin: ORIGIN, method: 'POST', path: '/graphql', headers: { 'content-type': 'application/json' }, body })
     try {
       await runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_v10_protocol_ir', allowedOrigins: [ORIGIN], principals: [ANON], maxTurnsPerBranch: 6, assetConcurrency: 1,
         routes: [{ routeKey: `${ORIGIN} POST /graphql`, origin: ORIGIN, method: 'POST', pathTemplate: '/graphql', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true }],
         transport: async req => {

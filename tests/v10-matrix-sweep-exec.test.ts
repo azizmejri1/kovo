@@ -8,7 +8,7 @@
  *      feeding high-priority leads into `LeadMarket`, updating `PersonaWorldState`, and emitting
  *      `v10.matrix_sweep.completed` telemetry via `onFact`.
  *   2. `KOVO_V10_MATRIX_SWEEP=1` on a clean twin produces 0 anomalies and 0 false leads.
- *   3. `KOVO_V10_MATRIX_SWEEP=0` / unset (default-OFF) sends 0 requests.
+ *   3. `KOVO_V10_MATRIX_SWEEP=0|false|off` (explicit opt-out of the default-ON sweep) sends 0 requests.
  *   4. Bounds: `maxSlots` cap, `AbortSignal`, and per-origin `HostTimeoutBreaker` quarantine never stall.
  *   5. `workflowPlans` flow end-to-end into `LeadMarket.ingestWorkflowPlans` inside `executeLeadMarketSweep`,
  *      `runOption7V9Engine`, and `maybeRunV9Option7Engine` (superseding raw leads without duplicates).
@@ -34,7 +34,7 @@ import {
   type Option7HttpTransport,
 } from '../src/server/v9/index.ts'
 import { buildBrowserDiscoverySessionOptions, filterScopedBrowserCookies } from '../src/server/v9/browser-proxy-bridge.ts'
-import { personasFromGridPrincipals } from '../src/server/v9/matrix-sweep.ts'
+import { isV10MatrixSweepEnabled, personasFromGridPrincipals } from '../src/server/v9/matrix-sweep.ts'
 import { buildPlausibleMutationBody, isPolicyBackedDomainMutationSlot, materializeMultiParamPath } from '../src/server/v9/matrix-sweep-protocol-slots.ts'
 import { runOption7MatrixSweepPipeline, seedAuthenticatedBaselines } from '../src/server/v9/matrix-sweep-confirm.ts'
 import { buildLiveOption7BrowserLaunch, buildV9LiveRepoBashAndBrowserSeam } from '../src/server/v9/repo-bash.ts'
@@ -337,7 +337,8 @@ test('KOVO_V10_MATRIX_SWEEP=1 clean twin loopback: 0 anomalies and 0 false leads
   assert.ok(result.elapsedMs < 2_000, `clean twin sweep must stay fast (<2s), got ${result.elapsedMs}ms`)
 })
 
-test('KOVO_V10_MATRIX_SWEEP=0 / unset (default-OFF): 100% inert with 0 requests sent', async t => {
+test('KOVO_V10_MATRIX_SWEEP=0|false|off (explicit opt-out of default-ON): 100% inert with 0 requests sent', async t => {
+  assert.equal(isV10MatrixSweepEnabled({}), true, 'unset env is default-ON')
   const srv = await startTwinServer(t, 'vulnerable')
   const { catalog, ledger, obligations, routes } = seedWorldState(srv.origin)
   const facts: Option7FactRecord[] = []
@@ -345,14 +346,16 @@ test('KOVO_V10_MATRIX_SWEEP=0 / unset (default-OFF): 100% inert with 0 requests 
   delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
 
   try {
-    const directUnset = await executeMatrixSweep({
-      allowedOrigins: [srv.origin], routes, principals: PRINCIPALS,
-      transport: makeLoopbackTransport(), wireCatalog: catalog, personaLedger: ledger, obligations, env: {},
-    })
-    assert.equal(directUnset.slotsPlanned, 0)
-    assert.equal(directUnset.slotsExecuted, 0)
-    assert.equal(directUnset.anomaliesFound, 0)
-    assert.equal(directUnset.leadsProduced.length, 0)
+    for (const optOut of ['false', 'off']) {
+      const directOff = await executeMatrixSweep({
+        allowedOrigins: [srv.origin], routes, principals: PRINCIPALS,
+        transport: makeLoopbackTransport(), wireCatalog: catalog, personaLedger: ledger, obligations, env: { [KOVO_V10_MATRIX_SWEEP_ENV]: optOut },
+      })
+      assert.equal(directOff.slotsPlanned, 0)
+      assert.equal(directOff.slotsExecuted, 0)
+      assert.equal(directOff.anomaliesFound, 0)
+      assert.equal(directOff.leadsProduced.length, 0)
+    }
 
     const directZero = await executeMatrixSweep({
       allowedOrigins: [srv.origin], routes, principals: PRINCIPALS,

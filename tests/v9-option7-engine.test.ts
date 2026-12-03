@@ -330,6 +330,7 @@ test('3: Option 7 engine via mock-provider on LIVE paygrid proves EvidenceBus cr
       }
 
       const result = await runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: 'run_v9_paygrid_e2e',
         routes,
         principals,
@@ -605,6 +606,7 @@ test('7: concurrent Crown-Jewel Asset Owners execute in parallel up to bounded a
   let inFlight = 0
   let peakInFlight = 0
   const result = await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run_v9_concurrent_assets',
     routes,
     principals,
@@ -718,6 +720,7 @@ test('9: http_send and race_burst reject unapproved origins (http://service-idp)
   const toolOutputs: Array<Record<string, unknown>> = []
 
   await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run_v9_origin_scope_guard',
     allowedOrigins: [apiOrigin, idpOrigin],
     routes: [
@@ -923,6 +926,7 @@ test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure tele
     writeFileSync(join(root, 'server.ts'), 'export const header = "x-sig"\n', 'utf8')
     let wbPrompt = ''
     const result = await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: 'run_v9_b4_tool_counts',
       routes: [routes[7]!],
       principals,
@@ -1022,6 +1026,7 @@ test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps white-box-pri
     let verifySawInvariant = ''
 
     await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: 'run_v9_b5_action_loop',
       routes,
       principals,
@@ -1120,6 +1125,7 @@ test('14: V9-B6 preserves opaque cap:cap<N> handles in redact(), substitutes han
   ]
 
   const result = await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run_v9_b6_caps_hmac',
     routes,
     principals,
@@ -1294,6 +1300,7 @@ test('15: V9-B7 white-box hypothesis Wave-1 triage & prompt view, duplicate 200 
   let turn = 0
 
   await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run_v9_b7_dedup_and_hints',
     routes,
     principals,
@@ -1463,6 +1470,7 @@ test('16: V9-B8 planWhiteBoxHypotheses packs jailed source (skipping tests/node_
     const toolOutsByAsset = new Map<string, Array<Record<string, unknown>>>()
     let assetStep = 0
     await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: 'run_v9_b8_cross_asset_get_cache',
       routes,
       principals,
@@ -1539,6 +1547,7 @@ test('17: V9-B9 end-to-end 4xx/5xx diagnostic capability extraction -> cap:capN 
   let signedSignature = ''
 
   const result = await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run_v9_b9_4xx_hmac_e2e',
     routes,
     principals,
@@ -1759,6 +1768,7 @@ test('19: V9-B10 asyncNextStepHint suppresses 202/signedUrl verifyHint, query st
 
   let turn = 0
   await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run-v9-b10-hints',
     allowedOrigins: [origin],
     routes: [
@@ -1901,6 +1911,7 @@ test('20: V9-B11 freshId substitution in trace-proof-compiler, post-race GET rea
   let turn = 0
 
   const result = await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run-v9-b11-autoverify',
     allowedOrigins: [origin],
     routes: [
@@ -1969,6 +1980,7 @@ async function runWave2Scenario(opts: Wave2ScenarioOpts) {
   const wave2Turns: number[] = []
   let verifierCalls = 0
   const result = await runOption7V9Engine({
+    leadMarketEnabled: false,
     runId: 'run_v9_c2_wave2',
     allowedOrigins: [C2_PRIMARY, C2_SECONDARY],
     routes: [c2Route(C2_PRIMARY, 'POST', '/v1/payouts/:id/approve'), c2Route(C2_SECONDARY, 'POST', '/oauth/token')],
@@ -2072,6 +2084,7 @@ test('22: V9-C2 Turn-1 kickoff carries a compact, deduplicated Exact Known Route
     }
     const kickoffs: string[] = []
     await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: 'run_v9_c2_routes', allowedOrigins: [C2_PRIMARY, idp, billing, quiet], routes, principals: C2_PRINCIPALS,
       repoDir: jailRoot, precomputedAuthXRay, maxAssets: 1, maxTurnsPerBranch: 1,
       transport: async () => ({ status: 200, exchangeId: 'w_ok', bodyText: '{}' }),
@@ -2110,6 +2123,7 @@ test('23: V9-C2 combined read_source + grep_source cap tightens to 8 with white-
       const byCall = new Map<string, Record<string, unknown>>()
       let kickoff = ''
       await runOption7V9Engine({
+        leadMarketEnabled: false,
         runId: `run_v9_c2_srccap_${withHypotheses ? 'wb' : 'plain'}`, allowedOrigins: [C2_PRIMARY],
         routes: [c2Route(C2_PRIMARY, 'POST', '/v1/payouts/:id/approve')], principals: C2_PRINCIPALS, repoDir: jailRoot,
         maxAssets: 1, maxTurnsPerBranch: 16, assetConcurrency: 1,

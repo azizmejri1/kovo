@@ -56,9 +56,10 @@ function makeProfile(overrides: Partial<ResolvedModelProfile> & { id: string; na
 }
 
 test('1: SpendController enforces 35/55/10 pool allocation, Flash-only concurrency widening (8-12), and >=65% spend vs provably-empty-frontier stop conditions', () => {
-  assert.equal(isV10LeadMarketEnabled({}), false, 'KOVO_V10_LEAD_MARKET must default OFF until dogfood gates pass')
+  assert.equal(isV10LeadMarketEnabled({}), true, 'KOVO_V10_LEAD_MARKET defaults ON (certified by Layer 1 + Layer 2 + OSS KVM)')
   assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: '1' }), true)
   assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: 'true' }), true)
+  for (const optOut of ['0', 'false', 'off']) assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: optOut }), false, `explicit opt-out ${optOut}`)
 
   let nowMs = 1_000_000
   const hybrid = new SpendController({
@@ -313,6 +314,7 @@ test('4: OPTION7_PI_TOOLS exposes mint_canary, check_canary, browser_verify, and
   const observedToolPayloads: Array<Record<string, unknown>> = []
   const result = await runOption7V9Engine({
     runId: 'run_v10_oracle_tools',
+    leadMarketEnabled: false, // pins the classic investigator flow this scripted turn driver drives
     routes,
     principals: PRINCIPALS,
     allowedOrigins: [ORIGIN],
@@ -386,6 +388,7 @@ test('5: source-call-budgets preserves 8/12 limits for consecutive stalls but ne
     const toolResults: Array<Record<string, unknown>> = []
     await runOption7V9Engine({
       runId: 'run_v10_src_budget_reset',
+      leadMarketEnabled: false, // pins the classic investigator flow this scripted turn driver drives
       routes: [{ routeKey: `${ORIGIN} POST /api/pay`, origin: ORIGIN, method: 'POST', pathTemplate: '/api/pay', authSchemes: ['cookie'], isMutation: true, isAuthInfra: false, authoritative: true }],
       principals: PRINCIPALS,
       allowedOrigins: [ORIGIN],

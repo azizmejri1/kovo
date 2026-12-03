@@ -2463,6 +2463,7 @@ describe('Bughunt batch-01: v9 engine guards', () => {
   }): Promise<{ results: ToolResult[]; raceBurstsExecuted: number }> {
     let seen: readonly ContextMessage[] = []
     const result = await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: `run_bh01_${randomUUID().slice(0, 8)}`, allowedOrigins: [opts.origin], routes: opts.routes,
       principals: PRINCIPALS, principalScopePolicy: ['p1'], transport: opts.transport,
       ...(opts.raceTransport ? { raceTransport: opts.raceTransport } : {}),
@@ -2715,6 +2716,7 @@ describe('Bughunt batch-01: v9 engine guards', () => {
 
       let seen: readonly ContextMessage[] = []
       await runOption7V9Engine({
+        leadMarketEnabled: false,
         runId, routes: seam.routes!, allowedOrigins: seam.allowedOrigins!, principals: seam.principals!, principalScopePolicy: seam.principalScopePolicy!,
         transport: seam.v9Transport!, verifier: async () => ({ verified: false, reason: 'capture only' }), maxAssets: 1, assetConcurrency: 1, maxTurnsPerBranch: 3,
         turnDriver: async req => {
@@ -2775,6 +2777,7 @@ describe('Bughunt batch-01: v9 engine guards', () => {
     const drafts: CompiledReplayDraft[] = [], inputs: CausalChainCompileInput[] = [], wire: EngineHttpRequest[] = []
     let seen: readonly ContextMessage[] = []
     await runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: `run_bh01_bus05_${randomUUID().slice(0, 8)}`,
       routes: [route(origin, 'POST', '/login', []), route(origin, 'POST', '/admin/users/promote')],
       principals: PRINCIPALS, maxAssets: 1, assetConcurrency: 1,

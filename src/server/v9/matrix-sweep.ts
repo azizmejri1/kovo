@@ -13,7 +13,7 @@
  *                               host premise (white-box guard / schema annotation / role-defining
  *                               mutation) and are never marked privileged from an `org-b` denial.
  *
- * Default-OFF behind `KOVO_V10_MATRIX_SWEEP`; the planner is pure (no I/O, wall clock, RNG, or
+ * Default-ON (`KOVO_V10_MATRIX_SWEEP=0|false|off|no` opts out); the planner is pure (no I/O, wall clock, RNG, or
  * model calls) so a recorded catalog + ledger + obligation graph always yields the same plan.
  */
 import { createHash } from 'node:crypto'
@@ -27,6 +27,7 @@ import { isOrgDeleteSlot, resolveSlotSchemaMeta } from './matrix-sweep-confirm-h
 import { buildProtocolSlotWireFallback, findLeafRouteEntry, isBaselineSeedOnlyExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
+import { isDefaultOnFlagEnabled } from './spend-controller.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { RedactedBodySkeleton, WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 
@@ -117,10 +118,9 @@ export interface MatrixSweepTelemetry {
   readonly fact: { readonly kind: 'note'; readonly origin: string; readonly summary: string; readonly data: Record<string, unknown> }
 }
 
-/** True only when `KOVO_V10_MATRIX_SWEEP` is explicitly `1` / `true` (default-OFF). */
+/** Default-ON (certified); `KOVO_V10_MATRIX_SWEEP=0|false|off|no` opts out. */
 export function isV10MatrixSweepEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  const raw = env[KOVO_V10_MATRIX_SWEEP_ENV]?.trim().toLowerCase()
-  return raw === '1' || raw === 'true'
+  return isDefaultOnFlagEnabled(env[KOVO_V10_MATRIX_SWEEP_ENV])
 }
 
 const normKey = (raw: string): string => raw.trim().toLowerCase().replace(/[_-]/g, '')
@@ -477,7 +477,7 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded $0-LLM live execution (default-OFF behind KOVO_V10_MATRIX_SWEEP=1)
+// Bounded $0-LLM live execution (default-ON; KOVO_V10_MATRIX_SWEEP=0 opts out)
 // ---------------------------------------------------------------------------
 
 export function personasFromGridPrincipals(principals: readonly GridPrincipal[] | undefined): MatrixSweepPersona[] {
@@ -665,7 +665,7 @@ function recordWorldState2xx(
 }
 
 /**
- * V10-P2 Bounded `$0`-LLM deterministic differential sweep (default-OFF behind `KOVO_V10_MATRIX_SWEEP=1`).
+ * V10-P2 Bounded `$0`-LLM deterministic differential sweep (default-ON; `KOVO_V10_MATRIX_SWEEP=0` opts out).
  * Sends bounded control-vs-variant requests over the run's transport, decodes every response via
  * `decodeProtocolResponse` (REST / GraphQL `200+errors[]` / tRPC / Next-Action), updates `PersonaWorldState`,
  * and returns high-priority `LeadMarket` candidate leads. 100% inert (0 requests) when disabled.

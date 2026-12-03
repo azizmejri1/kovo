@@ -23,7 +23,7 @@ import {
   hasWorkspaceMonorepoApps, normalizeAssetKey, parseCodeGuidedFields, parseRouteToken, parseSourceFileRef, runShardedAppAudit,
   type AppAuditUnit, type AppShardAuditResult, type CodeGuidedAuthState, type CodeGuidedHypothesis,
   type GuardAnomalySummary, type HypothesisEvidenceSource, type ScaLeadSummary,
-  type ShardedAuditBudgetTelemetry, type StaticRouteSummary, type VerificationHint,
+  type ShardedAppAuditInput, type ShardedAuditBudgetTelemetry, type StaticRouteSummary, type VerificationHint,
 } from './whitebox-app-auditor.ts'
 import { resolveWhiteBoxHypothesisCap, runBoundedParallel, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
 import { driveTurnWithRetry } from './whitebox-hypothesis-selection.ts'
@@ -76,6 +76,8 @@ export interface WhiteBoxPlanInput {
   readonly turnDriver: Option7TurnDriver; readonly signal?: AbortSignal
   /** Sandboxed read-only `repo_bash` for sharded per-app auditor follow-ups (the chunked planner never uses it). */
   readonly repoBash?: RepoBashExecutor
+  /** Caller env + live Server Actions forwarded to the sharded auditor (its policy extractor must see the SAME inputs as the pipeline's). */
+  readonly env?: ShardedAppAuditInput['env']; readonly runtimeServerActions?: ShardedAppAuditInput['runtimeServerActions']
   readonly maxSourceChars?: number; readonly maxChunkChars?: number; readonly maxParallelChunks?: number
   readonly onStats?: (stats: WhiteBoxPlanStats) => void
   /** Explicit hypothesis cap / run USD budget bounding the repo-scaled cap (`resolveWhiteBoxHypothesisCap`). */
@@ -580,6 +582,7 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
       maxParallelShards: input.maxParallelChunks, maxFollowUpTurns: input.maxFollowUpTurns,
       maxFilesPerApp: input.maxFilesPerApp, maxCharsPerApp: input.maxCharsPerApp, maxAppShards: input.maxAppShards,
       maxHypotheses: input.maxHypotheses, budgetUsd: input.budgetUsd, ...(input.repoBash ? { repoBash: input.repoBash } : {}),
+      ...(input.env ? { env: input.env } : {}), ...(input.runtimeServerActions?.length ? { runtimeServerActions: input.runtimeServerActions } : {}),
     })
     const chunkResults: WhiteBoxPlanChunkResult[] = sharded.shardResults.map(s => ({
       // Chunk telemetry is workspace-relative (as in chunked mode); shard packs are app-relative.

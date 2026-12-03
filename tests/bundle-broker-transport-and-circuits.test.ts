@@ -1765,6 +1765,7 @@ describe('wave-2 prioritization, route-group salvage, and circuits', () => {
       return [{ tool: 'complete', summary: 'wave-1 done' }]
     }
     const run = (edgeProtectedOrigins?: readonly string[]) => runOption7V9Engine({
+      leadMarketEnabled: false,
       runId: 'run_c11_wave2', allowedOrigins: [EDGE, LIVE], principals, assetConcurrency: 1, maxTurnsPerBranch: 24,
       routes: [route(EDGE, 'POST', '/v1/payouts/:id/approve'), route(LIVE, 'POST', '/api/users/:id/role')],
       codeAuditHypotheses: [{ id: 'wb1', origin: LIVE, method: 'POST', pathTemplate: '/api/users/:id/role', assetKey: 'identity_access', priority: 90, summary: 'role update guard gap', leadSignal: 'high_sibling_diff' }],

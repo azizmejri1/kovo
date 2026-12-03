@@ -216,6 +216,7 @@ async function runEngineScenario(prefix: string, mode: FixtureMode, script: read
     let wireSeq = 0
     await runOption7V9Engine({
       runId: `run_ledger_${prefix}_${mode}`, allowedOrigins: [origin], principals: [{ ...BOB, originAllowlist: [origin] }],
+      leadMarketEnabled: false, // the step-indexed script drives the classic investigator flow
       maxTurnsPerBranch: script.length + 2, assetConcurrency: 1, maxAssets: 1,
       routes: [{ routeKey: `${origin} POST /graphql`, origin, method: 'POST', pathTemplate: '/graphql', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true }],
       transport: async req => {

@@ -1,5 +1,5 @@
 /**
- * Policy-model extractor safety ceilings (`run-safety-budgets.ts`) and the default-OFF `KOVO_V10_POLICY_LEADS`
+ * Policy-model extractor safety ceilings (`run-safety-budgets.ts`) and the default-ON `KOVO_V10_POLICY_LEADS`
  * promotion in the white-box pipeline (chunked AND sharded modes produce the same sibling RBAC dossiers).
  *
  * Hermetic: synthetic single-app repo (vulnerable / clean twin), scripted turn driver, Trivy off.
@@ -124,10 +124,11 @@ const dossierShape = (h: CodeGuidedHypothesis) => ({
   evidenceSource: h.evidenceSource, origin: h.origin, rolePremise: h.rolePremise,
 })
 
-test('non-sharded pipeline: KOVO_V10_POLICY_LEADS unset emits zero policy leads and no policy telemetry', async () => {
+test('non-sharded pipeline: KOVO_V10_POLICY_LEADS=0|false|off opt-out emits zero policy leads and no policy telemetry', async () => {
   const root = buildRepo('vulnerable')
   try {
-    for (const env of [{ KOVO_WB_SHARDED_AUDITOR: '0' }, { KOVO_WB_SHARDED_AUDITOR: '0', [POLICY_LEADS_ENV]: '0' }]) {
+    for (const optOut of ['0', 'false', 'off']) {
+      const env = { KOVO_WB_SHARDED_AUDITOR: '0', [POLICY_LEADS_ENV]: optOut }
       const { hypotheses, matrix } = await runPipeline(root, env)
       assert.equal(matrix.mode, 'chunked')
       assert.equal(rbacOf(hypotheses).length, 0, 'flag OFF: no policy-derived dossiers')
@@ -138,9 +139,12 @@ test('non-sharded pipeline: KOVO_V10_POLICY_LEADS unset emits zero policy leads 
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test('non-sharded pipeline: KOVO_V10_POLICY_LEADS=1 promotes intra_tenant_rbac_bfla dossiers with the role premise', async () => {
+test('non-sharded pipeline: KOVO_V10_POLICY_LEADS unset (default ON) or =1 promotes intra_tenant_rbac_bfla dossiers with the role premise', async () => {
   const vuln = buildRepo('vulnerable'), clean = buildRepo('clean')
   try {
+    const unset = await runPipeline(vuln, { KOVO_WB_SHARDED_AUDITOR: '0' })
+    assert.equal(rbacOf(unset.hypotheses).length, 1, 'default ON: unset env promotes the sibling RBAC dossier')
+    assert.equal(unset.matrix.policyLeads, 1)
     const { hypotheses, matrix } = await runPipeline(vuln, { KOVO_WB_SHARDED_AUDITOR: '0', [POLICY_LEADS_ENV]: '1' })
     assert.equal(matrix.mode, 'chunked')
     const rbac = rbacOf(hypotheses)
