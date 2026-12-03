@@ -21,7 +21,6 @@ import { Execution } from '../../src/server/execution.ts'
 import { projectReposDir } from '../../src/server/remediation/github-connector.ts'
 import { saveModelProfile } from '../../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../../src/server/store.ts'
-import type { CrownJewelAsset } from '../../src/server/v9/asset-triage.ts'
 import {
   CASSETTE_PLAYBACK_ENV,
   CASSETTE_RECORD_ENV,
@@ -92,8 +91,14 @@ function listEventKinds(storage: Store, runId: string): Array<{ kind: string; de
   return rows.map(r => ({ kind: r.kind, detail: r.detail ? JSON.parse(r.detail) as Record<string, unknown> : null }))
 }
 
+/**
+ * Turn-request asset shape derived structurally from the live `Option7TurnRequest` contract
+ * (no direct import of the legacy v9 triage module, so v10 can retire it cleanly).
+ */
+type StubTurnAsset = Option7TurnRequest['asset']
+
 function stubTurnReq(assetId: string, turn: number, branchId = 'root'): Option7TurnRequest {
-  const asset: CrownJewelAsset = {
+  const asset: StubTurnAsset = {
     assetId, category: assetId.replace(/^asset_/, ''), title: assetId,
     origins: [], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 1,
   }
