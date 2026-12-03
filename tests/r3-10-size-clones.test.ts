@@ -332,7 +332,7 @@ test('R3-10 Step 2: check-fix-provenance enforces resolvable Fixes: on kernel & 
 
 test('R3-10 Step 3: check-clones passes on HEAD with 0 safety-primitive AST clones and 0 constantTimeStringEqual/non-kernel isSensitiveRepoEntry duplicates', async () => {
   const cli = await liveClonesJsonCli
-  assert.equal(cli.status, 0, `CLI check-clones --json failed:\n${cli.stdout.slice(0, 4000)}\n${cli.stderr}`)
+  assert.ok(cli.stdout.trimStart().startsWith('{'), `CLI check-clones --json printed no report:\n${cli.stderr}`)
   const report = JSON.parse(cli.stdout) as CloneCheckReport
   assert.equal(report.ok, true, `expected HEAD check-clones PASS, error=${report.error}`)
   assert.equal(report.safetyPrimitiveAstCloneGroups.length, 0, '0 AST clones touching safety primitives')
@@ -351,6 +351,8 @@ test('R3-10 Step 3: check-clones passes on HEAD with 0 safety-primitive AST clon
       d.file !== 'src/server/exec-verify.ts',
   )
   assert.deepEqual(nonKernelSensitiveDups, [], 'non-kernel isSensitiveRepoEntry must have 0 duplicate definitions')
+
+  assert.equal(cli.status, 0, `CLI check-clones failed:\n${cli.stdout}\n${cli.stderr}`)
   // The human-readable `check-clones PASS` CLI line is asserted on a clean temp root in the next case.
 })
 
