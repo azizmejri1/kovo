@@ -70,7 +70,7 @@ export const DEFAULT_MAX_CLOSURE_RATIO = 0.4
 
 const CODE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/
 const FAST_TEST_RE = /^tests\/(?:(?:sim|kernel-prop|chaos)\/)?[^/]+\.test\.ts$/
-const ALWAYS_ON_RE = /^tests\/(?:path-parity|kernel-[^/]+|sys-contract-canary|finding-ledger|sim\/v9-cassette-replay)\.test\.ts$/
+const ALWAYS_ON_RE = /^tests\/(?:path-parity|kernel-[^/]+|sys-contract-canary|finding-ledger|sim\/v9-cassette-replay|sim\/recall-default-on-replay)\.test\.ts$/
 const RUN_FAST_TESTS = 'scripts/run-fast-tests.sh'
 const KERNEL_MANIFEST = 'scripts/kernel-manifest.json'
 /** Tier rows (`"tier|tests/x.test.ts|reason"`) in run-fast-tests.sh EXCLUDE_SPECS / UI_TIER_PINNED. */

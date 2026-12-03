@@ -68,7 +68,7 @@ export const TARGET_LOAD_POLICY_DEFAULTS = {
   maxRetryAfterSeconds: 300,
   probeInduced5xxThresholdMultiplier: 3,
   minProbeInduced5xxThreshold: 6,
-  /** Lane concurrency defaults (read-only snapshot in Stage 1; lane migration in Stage 2). */
+  /** Lane concurrency defaults; live lanes read `resolveTargetLoadPolicy().lanes` (R2-16 Stage 2 / DD-05). */
   phase0OriginConcurrency: 6,
   phase0BrowserConcurrency: 3,
   baselineCaptureConcurrency: 6,
@@ -411,6 +411,40 @@ export interface ResolveTargetLoadPolicyOptions {
   circuitBackoffMaxMs?: number
 }
 
+/**
+ * Phase-0 lane parse (DD-05 authoritative; byte-identical to the retired local
+ * `phase0-concurrency.ts` parser): leading-integer parse (`parseInt`), non-positive or
+ * unparseable values keep the default, otherwise clamped to `[1, ceiling]`.
+ */
+function parsePhase0LaneEnv(
+  envKey: string,
+  fallback: number,
+  ceiling: number,
+  env: Readonly<Record<string, string | undefined>>,
+): number {
+  const parsed = Number.parseInt((env[envKey] ?? '').trim(), 10)
+  if (Number.isFinite(parsed) && parsed > 0) return Math.max(1, Math.min(parsed, ceiling))
+  return fallback
+}
+
+/**
+ * Baseline-capture lane parse (DD-05 authoritative; byte-identical to the retired local
+ * `exec-recon-planner.ts` parser): blank or non-finite keeps the default; any finite value is
+ * floored and clamped to `[1, ceiling]` (so `0` / negatives resolve to `1`, not the default).
+ */
+function parseBaselineCaptureLaneEnv(
+  envKey: string,
+  fallback: number,
+  ceiling: number,
+  env: Readonly<Record<string, string | undefined>>,
+): number {
+  const raw = env[envKey]
+  if (raw === undefined || raw.trim() === '') return fallback
+  const parsed = Number(raw.trim())
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.max(1, Math.min(ceiling, Math.floor(parsed)))
+}
+
 function parseOptionalPhaseBOverride(env: Readonly<Record<string, string | undefined>>): number | null {
   const raw = env[TARGET_LOAD_POLICY_ENV_KEYS.phaseBConcurrency] ?? env[TARGET_LOAD_POLICY_ENV_KEYS.workerConcurrency]
   if (raw === undefined || raw.trim() === '') return null
@@ -487,24 +521,21 @@ export function resolveTargetLoadPolicy(
       maxRetryAfterSeconds: TARGET_LOAD_POLICY_DEFAULTS.maxRetryAfterSeconds,
     },
     lanes: {
-      phase0OriginConcurrency: parseClampedIntEnv(
+      phase0OriginConcurrency: parsePhase0LaneEnv(
         TARGET_LOAD_POLICY_ENV_KEYS.phase0OriginConcurrency,
         TARGET_LOAD_POLICY_DEFAULTS.phase0OriginConcurrency,
-        1,
         TARGET_LOAD_POLICY_HARD_CEILINGS.phase0OriginConcurrency,
         env,
       ),
-      phase0BrowserConcurrency: parseClampedIntEnv(
+      phase0BrowserConcurrency: parsePhase0LaneEnv(
         TARGET_LOAD_POLICY_ENV_KEYS.phase0BrowserConcurrency,
         TARGET_LOAD_POLICY_DEFAULTS.phase0BrowserConcurrency,
-        1,
         TARGET_LOAD_POLICY_HARD_CEILINGS.phase0BrowserConcurrency,
         env,
       ),
-      baselineCaptureConcurrency: parseClampedIntEnv(
+      baselineCaptureConcurrency: parseBaselineCaptureLaneEnv(
         TARGET_LOAD_POLICY_ENV_KEYS.baselineCaptureConcurrency,
         TARGET_LOAD_POLICY_DEFAULTS.baselineCaptureConcurrency,
-        1,
         TARGET_LOAD_POLICY_HARD_CEILINGS.baselineCaptureConcurrency,
         env,
       ),
