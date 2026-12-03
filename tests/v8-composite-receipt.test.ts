@@ -1324,8 +1324,8 @@ test('V10 kernel upgrade #1: cross-tenant org_b_owner attacker provenance on BOL
     }
     const entries = isRead ? [ctrl, probe] : [ctrl, preRb, probe, postRb]
     return verifyCompositeReceipt(receipt, signTranscript({ entries }), {
-      attackerPersonas: ['org_a_member', 'org_b_member'],
-      forbiddenShortcutPersonas: opts.forbidden ?? ['org_a_owner', 'org_b_owner'],
+      attackerPersonas: ['org_a_member', 'org_b_member', 'org_b_owner'],
+      forbiddenShortcutPersonas: opts.forbidden ?? ['org_a_owner'],
       personaRoleLabels: {
         org_a_owner: 'owner (org-a)', org_b_owner: 'owner (org-b)',
         org_a_member: 'member (org-a)', org_b_member: 'member (org-b)',
@@ -1426,4 +1426,13 @@ test('V10 kernel upgrade #1: cross-tenant org_b_owner attacker provenance on BOL
     targetPath: '/api/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a', billingEmail: 'fin@org-a.example' },
   })
   assert.equal(plainOwnerScoped.confirmed, true, `plain owner scoped by host actorTenant should confirm: ${plainOwnerScoped.reason}`)
+
+  // FP 7: explicit caller forbiddenShortcutPersonas ALWAYS beats crossOwnerOk (host/caller policy wins).
+  const callerForbidden = mkBolaScenario({
+    cls: 'bola', method: 'GET', actor: 'org_b_owner', actorRole: 'owner', actorTenant: 'org-b',
+    forbidden: ['org_a_owner', 'org_b_owner'],
+    targetPath: '/api/projects/proj_a1', targetJson: { id: 'proj_a1', organization_id: 'org-a', billingEmail: 'fin@org-a.example' },
+  })
+  assert.equal(callerForbidden.confirmed, false)
+  assert.equal(callerForbidden.failedStage, 'attacker_provenance')
 })

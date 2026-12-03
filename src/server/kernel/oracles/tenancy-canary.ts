@@ -275,7 +275,10 @@ function findDeniedControl(
 export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryVerdict {
   const reject = (mode: TenancyCanaryMode | 'unknown', rejectedBy: string, reason: string,
     transport: ProtocolTransport | 'unknown' = 'unknown', operationKey: string | null = null, ev?: Partial<TenancyCanaryEvidence>,
-  ): TenancyCanaryVerdict => ({ confirmed: false, oracleId: 'tenancy_canary', mode, transport, operationKey, rejectedBy, reason, evidence: emptyEvidence(ev) })
+  ): TenancyCanaryVerdict => ({
+    confirmed: false, oracleId: 'tenancy_canary', mode, transport, operationKey, rejectedBy,
+    reason: reason.startsWith(rejectedBy) ? reason : `${rejectedBy}: ${reason}`, evidence: emptyEvidence(ev),
+  })
 
   if (!input || typeof input !== 'object') return reject('unknown', 'invalid_input', 'structured input required')
   const mode = input.mode

@@ -113,11 +113,11 @@
       "ctl_b"
     ],
     "attackerPersonas": [
-      "org_a_member"
+      "org_a_member",
+      "org_b_owner"
     ],
     "forbiddenShortcutPersonas": [
-      "org_a_owner",
-      "org_b_owner"
+      "org_a_owner"
     ],
     "expectedFailedStage": "attacker_provenance",
     "claimedDelta": "Cross-tenant org_b_owner under abac class must fail closed at attacker_provenance."

@@ -137,10 +137,10 @@
       "rb_after"
     ],
     "attackerPersonas": [
-      "org_a_member"
+      "org_a_member",
+      "org_a_owner"
     ],
     "forbiddenShortcutPersonas": [
-      "org_a_owner",
       "org_b_owner"
     ],
     "expectedFailedStage": "attacker_provenance",

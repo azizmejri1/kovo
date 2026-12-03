@@ -288,11 +288,11 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
       premiseKind: ev?.premiseKind ?? null, readbackVerified: ev?.readbackVerified ?? false, anonControlId: ev?.anonControlId ?? null },
   })
 
-  if (!input || typeof input !== 'object' || !input.probeExchange) return mk(false, 'invalid_input', 'probeExchange required')
+  if (!input || typeof input !== 'object' || !input.probeExchange) return mk(false, 'invalid_input', 'invalid_input: probeExchange required')
   const probe = input.probeExchange, probeFact0 = buildOracleFactGraph([probe]).exchangesById.get(oracleFactId(probe))!
   const tenant = normStr(probe.actorTenant), actorRole = normStr(probe.actorRole), actorRank = intraTenantRoleRank(actorRole)
   const fail = (code: string, msg: string, ev?: Partial<IntraTenantRbacVerdict['evidence']>): IntraTenantRbacVerdict =>
-    mk(false, code, msg, probeFact0.transport, probeFact0.operationKey, ev)
+    mk(false, code, msg.startsWith(code) ? msg : `${code}: ${msg}`, probeFact0.transport, probeFact0.operationKey, ev)
   if (isAnonExchange(probe) || !isNamedTenant(tenant) || actorRank < 0) {
     return fail('invalid_actor_attribution', 'authenticated same-tenant actor required', { tenant: tenant || null, actorRole: actorRole || null })
   }

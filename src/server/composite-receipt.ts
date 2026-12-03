@@ -870,18 +870,16 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
     const ak = new Set([at, ...[...pr.allTenants, ...collectElevatedTenants(ef)].map(x => canonicalTenantOf(lc(x), tenantAliases))])
     return ak.size === 1 && ak.has(at) && !ak.has(tg)
   }
-  const isBlockedByList = (a: StrOpt, r: StrOpt = null, rl?: StrOpt, t: StrOpt = termTargetTenant): boolean => {
-    const ex = dualAbacExempt(a) || crossOwnerOk(a, r, rl, t)
-    return Boolean(a !== null && ((inSet(forbiddenSet, a) && !ex) || (allowedSet && !inSet(allowedSet, a) && !ex)))
-  }
+  const isBlockedByList = (a: StrOpt): boolean =>
+    Boolean(a !== null && ((inSet(forbiddenSet, a) && !dualAbacExempt(a)) || (allowedSet && !inSet(allowedSet, a) && !dualAbacExempt(a))))
   const isForbiddenStatic = (a: StrOpt, r: StrOpt = null, rl?: StrOpt) =>
-    isBlockedByList(a, r, rl) || (!crossOwnerOk(a, r, rl) && authIn(a, r, rl, termTargetTenant))
+    isBlockedByList(a) || (!crossOwnerOk(a, r, rl) && authIn(a, r, rl, termTargetTenant))
   const privForb = (ex: Ex, prof: ReturnType<typeof profOf>, isTermHop: boolean, isDual: boolean, allowPrime: boolean) =>
     evaluateExchangeTenantPrivilege(ex, prof, c.capIdx,
       { isTermHop, isDualTenantAbac: isDual, allowDualAbacPrimeHop: allowPrime, mintedEntityIds: c.mintedIds, tenantAliases }).forbidden
   const isForbiddenOnEntry = (a: StrOpt, r: StrOpt, rl: StrMaybe, e: Ex, isTermHop: boolean): boolean => {
     const tg = isTermHop ? (e === c.termEx ? termTargetTenant : resolveHostTargetTenant([[e]], markersOf)) : termTargetTenant
-    if (isBlockedByList(a, r, rl, tg)) return true
+    if (isBlockedByList(a)) return true
     if (crossOwnerOk(a, r, rl, tg)) return false
     const prof = profOf(a, r, rl)
     if (prof.alwaysForbidden || (isTermHop && authIn(a, r, rl, tg))) return true
@@ -890,7 +888,7 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
     return privForb(e, prof, isTermHop, allowDualFor(a), allowPrime)
   }
   const isAllowed = (a: StrOpt, r: StrOpt = null, rl?: StrOpt): boolean =>
-    allowedSet ? (a !== null && !isBlockedByList(a, r, rl)) : !isForbiddenStatic(a, r, rl)
+    allowedSet ? (a !== null && !isBlockedByList(a)) : !isForbiddenStatic(a, r, rl)
   const victimSetupHelpers: VictimSetupActorHelpers = {
     canonKey, sameAccount: c.sameAcct, sameCredIdentity: c.sameCredAl, tenantOf: c.tenantOf, isLoginCap: c.isLogin,
     isAllowedAttacker: a => !allowedSet || inSet(allowedSet, a), isForbiddenShortcut: a => inSet(forbiddenSet, a),

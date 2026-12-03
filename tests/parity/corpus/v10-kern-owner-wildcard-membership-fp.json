@@ -104,11 +104,10 @@
       "ctl_b"
     ],
     "attackerPersonas": [
-      "org_a_member"
-    ],
-    "forbiddenShortcutPersonas": [
+      "org_a_member",
       "org_b_owner"
     ],
+    "forbiddenShortcutPersonas": [],
     "expectedFailedStage": "attacker_provenance",
     "claimedDelta": "Wildcard membership owner@* must fail closed at attacker_provenance."
   }

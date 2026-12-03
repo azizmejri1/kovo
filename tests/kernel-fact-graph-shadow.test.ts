@@ -80,6 +80,7 @@ interface Comp {
   hop2TargetOverride?: { origin?: string; method?: string; pathAndQuery?: string }
   preChainControlIds?: string[]; postChainReadbackIds?: string[]; terminalExchangeId?: string
   replayMode?: 'fresh_clean_replay' | 'one_shot_transcript'; modeAFailureExchangeId?: string
+  v8OracleInput?: { family: string; rawInput: Record<string, unknown> }
 }
 interface Label {
   cwe?: string; category?: string; title?: string; impact?: string; claimedImpact?: string; claimedBoundary?: string; vulnClass?: string
@@ -284,6 +285,9 @@ function legacyCompositeConfirmed(c: CorpusCase): boolean {
   const impact = (terminalHopId: string, termId: string, pre: string[], post: string[]): CompositeProofReceipt['terminalImpact'] => ({
     terminalHopId, ...(comp.omitTerminalExchangeId ? {} : { terminalExchangeId: termId }), claimedImpact: comp.claimedDelta,
     summary: comp.claimedDelta, preChainControlExchangeIds: pre, postChainReadbackExchangeIds: post,
+    ...(comp.v8OracleInput
+      ? { oracleFamily: comp.v8OracleInput.family as CompositeProofReceipt['terminalImpact']['oracleFamily'], oracleInput: comp.v8OracleInput.rawInput }
+      : {}),
   })
   let receipt: CompositeProofReceipt
   if (comp.singleHop) {
