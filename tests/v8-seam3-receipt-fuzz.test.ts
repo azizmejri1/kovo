@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { fileURLToPath } from 'node:url'
-import test, { type TestContext } from 'node:test'
+import test from 'node:test'
 
 import { scanTextForContamination } from '../scripts/check-v8-contamination.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
@@ -1572,7 +1572,7 @@ test('M10–M11: Disconnected DAG (orphan hop), cycles, self-loop, duplicate hop
   }
 })
 
-async function tamperAndModeBSuite(t: TestContext, includeKnownGap: boolean): Promise<void> {
+function tamperAndModeBSuite(includeKnownGap: boolean): void {
   // M12: Host record signature tamper (flip 1 nibble, strip sig, post-sign body mutation, wrong signing key)
   {
     const b = buildValueBindingBaseline()
@@ -1708,24 +1708,24 @@ async function tamperAndModeBSuite(t: TestContext, includeKnownGap: boolean): Pr
     // KNOWN KERNEL REGRESSION (only asserted under the quarantined original test name): a GET 200 `{ jobId, status: 'queued' }` readback is no
     // longer classified by `isJobOrHandleStub` (src/server/v8-oracle-families.ts), so Mode B's post-chain readback gate
     // (`verifyReplayMode` hasRead, src/server/composite-receipt.ts) accepts it and the receipt CONFIRMS.
-    if (includeKnownGap) await t.test('Mode B rejects a job-stub post-chain readback', () => {
+    if (includeKnownGap) {
       const stubT = deepClone(valid.t)
       const rbEntry = stubT.entries!.find(e => e.exchangeId === 'ex-post-rb')!
       rbEntry.step.json = { jobId: 'j-1', status: 'queued' }
       const stubRes = verifyCompositeReceipt(valid.r, signTranscript(stubT), b.options)
       assert.equal(stubRes.confirmed, false)
       assert.equal(stubRes.failedStage, 'replay_mode')
-    })
+    }
   }
 }
 
-test('M12–M14: Tampered host signatures, TranscriptStore tamper, and Mode-B (one_shot_transcript) Mode-A / readback-presence abuse fail closed', t => tamperAndModeBSuite(t, false))
+test('M12–M14: Tampered host signatures, TranscriptStore tamper, and Mode-B (one_shot_transcript) Mode-A / readback-presence abuse fail closed', () => tamperAndModeBSuite(false))
 
 // QUARANTINED (real FP in src, kept as a real failing FP guard rather than a todo): the original test name runs the
 // full suite plus the Mode-B job-stub readback guard. isJobOrHandleStub (src/server/v8-oracle-families.ts) no longer
 // classifies a GET 200 job envelope, so verifyReplayMode (src/server/composite-receipt.ts hasRead) accepts it and
 // the receipt CONFIRMS. Remove the tests/QUARANTINE.json entry once src rejects it.
-test('M12–M14: Tampered host signatures, TranscriptStore tamper, and Mode-B (one_shot_transcript) abuse fail closed', t => tamperAndModeBSuite(t, true))
+test('M12–M14: Tampered host signatures, TranscriptStore tamper, and Mode-B (one_shot_transcript) abuse fail closed', () => tamperAndModeBSuite(true))
 
 test('M15–M16: V8 oracle family invariant mutations & single-hop ProofReceipt mutations fail closed', () => {
   // Dual-tenant ABAC: actor already authorized in source tenant

@@ -19,7 +19,7 @@
  */
 import assert from 'node:assert/strict'
 import { dirname, join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
@@ -105,7 +105,7 @@ function makeSignedEntry(
 // 1. cryptographic_scope_replay decoy FP bypass is CLOSED
 // ============================================================================
 
-async function cryptographicScopeReplaySuite(t: TestContext, includeKnownGap: boolean): Promise<void> {
+function cryptographicScopeReplaySuite(includeKnownGap: boolean): void {
   const keyCap = 'cap:hop_1:signing_key'
   const derivedCap = 'cap:hop_2:derived_jwt'
   const digest = sha256Hex('derived-token-artifact')
@@ -288,20 +288,20 @@ async function cryptographicScopeReplaySuite(t: TestContext, includeKnownGap: bo
   // src/server/v8-oracle-hydrate.ts) never derives `persistedImpact` from the receipt's signed
   // postChainReadbackExchangeIds, and worker-supplied `persistedImpact` is (correctly) dropped, so the oracle's
   // persisted-impact branch is unreachable from a CompositeProofReceipt and a mutation-ack replay is classed a stub.
-  if (includeKnownGap) await t.test('(i) persisted-mutation readback TP confirms', () => {
+  if (includeKnownGap) {
     const truePositiveMut = verify({ termExId: 'ex-hop2-mut', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-post-403'], postRbIds: ['ex-post-rb'], alg: 'hmac-sha256', oracleInput: io('ex-hop2-mut', 'ex-ctrl-exact-post-403', true) })
     assert.equal(truePositiveMut.confirmed, true, truePositiveMut.reason)
     assert.equal(truePositiveMut.terminalOracleFamily, 'cryptographic_scope_replay')
-  })
+  }
 }
 
-test('cryptographic_scope_replay rejects decoys (denied control, endpoint, wrong-route, stub, own-tenant) and confirms host-hydrated TP (R3 oracleInput contract)', t => cryptographicScopeReplaySuite(t, false))
+test('cryptographic_scope_replay rejects decoys (denied control, endpoint, wrong-route, stub, own-tenant) and confirms host-hydrated TP (R3 oracleInput contract)', () => cryptographicScopeReplaySuite(false))
 
 // QUARANTINED (src gap, kept as a real failing TP rather than a todo): the original test name runs the full suite
 // plus case (i). hydrateCryptoScope (src/server/v8-oracle-hydrate.ts) never derives persistedImpact from the
 // receipt's signed postChainReadbackExchangeIds, so the persisted-mutation branch is unreachable. Remove the
 // tests/QUARANTINE.json entry once the hydrator is fixed.
-test('cryptographic_scope_replay rejects missing denied control, missing endpoint, wrong-route control, stub, and own-tenant-only even with derived_crypto_binding', t => cryptographicScopeReplaySuite(t, true))
+test('cryptographic_scope_replay rejects missing denied control, missing endpoint, wrong-route control, stub, and own-tenant-only even with derived_crypto_binding', () => cryptographicScopeReplaySuite(true))
 
 // ============================================================================
 // 2. dispatchDefaultV8Oracle fails closed across ALL V8_ORACLE_FAMILIES & records terminalOracleFamily

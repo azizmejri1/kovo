@@ -477,7 +477,7 @@
       "assertionLocation": "tests/v7-floor-recipes.test.ts:313:1",
       "ownerStream": "triage-kernel-v7-floor-recipes",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
+      "expires": "2026-12-08",
       "triageClass": "reason_only"
     },
     {
@@ -504,7 +504,7 @@
       "assertionLocation": "tests/v7-floor-recipes.test.ts:418:1",
       "ownerStream": "triage-kernel-v7-floor-recipes",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
+      "expires": "2026-12-08",
       "triageClass": "verdict_tp_loss"
     },
     {
@@ -513,7 +513,7 @@
       "assertionLocation": "tests/v7-floor-recipes.test.ts:437:1",
       "ownerStream": "triage-kernel-v7-floor-recipes",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-09",
+      "expires": "2026-12-08",
       "triageClass": "verdict_tp_loss"
     },
     {
