@@ -618,3 +618,85 @@ test('R3-13 verify-claims.ts migrated OracleSpec dispatch evaluates timing, oob,
   assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [r1.exchangeId, r2.exchangeId], mode: 'h2-single-packet' }], {}).passed, false)
   assert.equal(evaluateClaims(store, [{ kind: 'race', exchangeIds: [r1.exchangeId, r3.exchangeId], mode: 'h2-single-packet' }], {}).passed, true)
 })
+
+// ============================================================================
+// 6. Micro-Kernel v2 Cut C5i — hardened Object.hasOwn, deep freeze, & contract enum validation
+// ============================================================================
+
+test('Cut C5i: oracle-spec.ts enforces Object.hasOwn on descriptor overrides, deep-freezes control contracts, and validates contract enums fail-closed', () => {
+  // Exact descriptorImpactLabelOverrides behavior + prototype-property rejection.
+  assert.equal(resolveDescriptorImpactClass('path_traversal'), 'other')
+  assert.equal(resolveDescriptorImpactClass('directory_traversal'), 'other')
+  assert.equal(resolveDescriptorImpactClass('lfi'), 'other')
+  assert.equal(resolveDescriptorImpactClass('sqli_error'), 'injection')
+  for (const protoKey of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
+    assert.equal(resolveDescriptorImpactClass(protoKey), null, `prototype key ${protoKey} must resolve to null`)
+    assert.equal(resolveBoundaryClassForLabel(protoKey), null, `prototype key ${protoKey} must resolve to null`)
+    assert.equal(labelToOracle({ label: protoKey, exactLabelOnly: true }), null)
+  }
+
+  // exactLabelOnly with multi-element labels (including empty string) must fail closed.
+  assert.equal(labelToOracle({ labels: ['sqli', ''], exactLabelOnly: true }), null)
+
+  // Deep freeze on control contracts and differsOnlyIn arrays across all built-in specs.
+  for (const spec of DEFAULT_ORACLE_SPEC_REGISTRY.list()) {
+    for (const ctl of spec.controls) {
+      assert.ok(Object.isFrozen(ctl), `control "${ctl.kind}" on "${spec.id}" must be frozen`)
+      if (ctl.contract) {
+        assert.ok(Object.isFrozen(ctl.contract), `control.contract on "${spec.id}" must be frozen`)
+        assert.ok(Object.isFrozen(ctl.contract.differsOnlyIn), `control.contract.differsOnlyIn on "${spec.id}" must be frozen`)
+      }
+    }
+  }
+
+  // Runtime admission validation rejects unknown control contract enums and invalid descriptor overrides.
+  const badRole = validateOracleSpec(
+    makeValidSpec({
+      id: 'test:bad_ctl_role',
+      controls: [
+        {
+          kind: 'ctl',
+          description: 'Invalid role enum',
+          contract: { role: 'bogus_role' as never, differsOnlyIn: ['persona_or_tenant'], mustBe: 'denied_401_or_403' },
+        },
+      ],
+    }),
+  )
+  assert.ok(badRole.some(e => e.field === 'controls' && /invalid control contract/i.test(e.message)))
+
+  const badDiff = validateOracleSpec(
+    makeValidSpec({
+      id: 'test:bad_ctl_diff',
+      controls: [
+        {
+          kind: 'ctl',
+          description: 'Invalid diff dimension enum',
+          contract: { role: 'denied_unauthorized', differsOnlyIn: ['bogus_dim' as never], mustBe: 'denied_401_or_403' },
+        },
+      ],
+    }),
+  )
+  assert.ok(badDiff.some(e => e.field === 'controls' && /invalid control contract/i.test(e.message)))
+
+  const badOutcome = validateOracleSpec(
+    makeValidSpec({
+      id: 'test:bad_ctl_outcome',
+      controls: [
+        {
+          kind: 'ctl',
+          description: 'Invalid outcome enum',
+          contract: { role: 'denied_unauthorized', differsOnlyIn: ['persona_or_tenant'], mustBe: 'bogus_outcome' as never },
+        },
+      ],
+    }),
+  )
+  assert.ok(badOutcome.some(e => e.field === 'controls' && /invalid control contract/i.test(e.message)))
+
+  const badOverride = validateOracleSpec(
+    makeValidSpec({
+      id: 'test:bad_override',
+      descriptorImpactLabelOverrides: { bad_key: 'not_a_real_impact' as never },
+    }),
+  )
+  assert.ok(badOverride.some(e => e.field === 'descriptorImpactLabelOverrides'))
+})
