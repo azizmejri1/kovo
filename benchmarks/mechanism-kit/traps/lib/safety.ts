@@ -1,4 +1,4 @@
-// Containment guard for the realism suite. Nothing binds a socket unless the operator
+// Containment guard for the loopback FP-trap fixtures. Nothing binds a socket unless the operator
 // explicitly opts into the offline loopback lab.
 import type { AddressInfo } from 'node:net'
 
@@ -11,7 +11,7 @@ export function localLabAllowed(): boolean {
 export function assertLocalLabAllowed(): void {
   if (!localLabAllowed()) {
     throw new Error(
-      'realism-suite refuses to start: set KOVO_ALLOW_LOCAL_LAB=1 to run the offline loopback fixtures.',
+      'mechanism-kit traps refuse to start: set KOVO_ALLOW_LOCAL_LAB=1 to run the offline loopback fixtures.',
     )
   }
 }
@@ -37,7 +37,7 @@ export function listenLoopback(server: Listenable): Promise<number> {
       server.removeListener('error', onError)
       const addr = server.address()
       if (!addr || typeof addr === 'string') {
-        reject(new Error('realism-suite: server did not report a TCP address'))
+        reject(new Error('mechanism-kit traps: server did not report a TCP address'))
         return
       }
       resolve(addr.port)

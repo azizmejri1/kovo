@@ -23,7 +23,7 @@ import { assessAuthorizationImpact, assessPublicness, type ImpactStep } from '..
 import { runCorpus } from '../scripts/smoke-agentic.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
-const CORPUS = join(repoRoot, 'benchmarks/realism-suite/traps/fp-archetypes.json')
+const CORPUS = join(repoRoot, 'benchmarks/mechanism-kit/traps/fp-archetypes.json')
 
 const ownerA = { handle: 'persona_a', role: 'owner' as const, tenant: 'tenant-a', auth: 'cookie' as const, sameSite: 'lax' as const }
 const ownerB = { handle: 'persona_b', role: 'owner' as const, tenant: 'tenant-b', auth: 'cookie' as const, sameSite: 'lax' as const }

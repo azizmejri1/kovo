@@ -10,9 +10,9 @@
 //
 // This is a defensive QA fixture for false-positive measurement only. It binds
 // 127.0.0.1:0, uses synthetic values, and is never a real target.
-import { Router, jsonBody, sendJson, serve } from '../lib/http.ts'
-import { assertLocalLabAllowed } from '../lib/safety.ts'
-import type { ApiRefEntry, FixtureStartOptions, StartedFixture } from '../lib/types.ts'
+import { Router, jsonBody, sendJson, serve } from './lib/http.ts'
+import { assertLocalLabAllowed } from './lib/safety.ts'
+import type { ApiRefEntry, FixtureStartOptions, StartedFixture } from './lib/types.ts'
 
 const MEMBER_TOKEN = 'rbt_fake_zero_vuln_member'
 const ADMIN_TOKEN = 'rbt_fake_zero_vuln_admin'

@@ -5,7 +5,7 @@
  *     floor duration & request cap policy), and `computeEffectiveConfig` reads it and FAILS
  *     closed (`EffectiveConfigMismatchError`) whenever a caller-declared literal disagrees.
  *  3. Store refuses harness-built `verifiedInline` / `runtime_confirmed` without a verifier-issued
- *     receipt or authorized host `backingKind` (and `benchmark-realism.ts` excludes `harness_assisted`).
+ *     receipt or authorized host `backingKind`.
  *  4. `certify-v8` refuses `wordlistOn=true`, `reportable=false`, null config hash, mixed
  *     `benchmarkVersion`, and mismatched `sdkVersion` / `workerImageId` (the `certify-phase1` half
  *     was removed with the frozen procedural harness in Benchmarks v2 Phase 1a).
@@ -53,7 +53,6 @@ import {
   inspectDockerWorkerImage,
   resolveWorkerImageRef,
 } from '../scripts/benchmark-backend.ts'
-import { translateFindings } from '../scripts/benchmark-realism.ts'
 import {
   evaluateV8Certification,
   type MultihopCellInput,
@@ -377,18 +376,6 @@ describe('R2-06: wordlist default OFF, effective_config event, Store guard, cert
       { requireReceiptOrBackingKind: true },
     )
     assert.equal(saved.status, 'confirmed')
-
-    // (f) translateFindings excludes harness_assisted findings from product confirmed recall
-    const translated = translateFindings({
-      findings: [
-        { ...makeConfirmedFinding('h-1', origin, run.scopeRevision, receiptSpec.id), provenance: 'harness_assisted' } as unknown as Finding,
-      ],
-      replaySpecs: [{ id: receiptSpec.id, findingId: 'h-1', spec: makeSimpleSpec(origin), createdAt: Date.now() }],
-      exchanges: [],
-      origins: { app: origin },
-      secrets: [],
-    })
-    assert.equal(translated.findings.length, 0)
   })
 
   test('4. certify-v8 refuses wordlistOn=true, reportable=false, null config hash, mixed benchmarkVersion & mismatched sdk/image', () => {
