@@ -1,0 +1,1355 @@
+// @isolated: spawns slow governance CLIs (check-clones, check-function-growth, check-kernel-review, parallel-pulse.sh) and temp git repos; formerly path-isolated as r3-10*
+/**
+ * @fixes R3-05, R3-10
+ *
+ * Governance ratchet suite.
+ *
+ * Consolidates the former per-ticket governance guard suites: the independent kernel review lane
+ * (`check-verdict-flip.ts`, `check-kernel-review.ts`, `merge-stream.sh` review enforcement), the
+ * function-size / fix-provenance / AST-clone ratchets (`check-function-growth.ts`,
+ * `check-fix-provenance.ts`, `check-clones.ts`, `safety-primitives.ts`), and the repeat-patch
+ * escalation tripwire in `parallel-pulse.sh` plus the broker target-load-policy delegation.
+ * Each former file lives in its own `describe` block with its original cases and assertions unchanged.
+ */
+
+import assert from 'node:assert/strict'
+import { execFile, execFileSync, spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, posix, resolve } from 'node:path'
+import { describe, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { runCloneCheck } from '../scripts/check-clones.ts'
+import type { CloneCheckReport } from '../scripts/check-clones.ts'
+import {
+  loadConfirmationKernelFiles,
+  FALLBACK_CONFIRMATION_KERNEL_FILES as PROVENANCE_FALLBACK_CONFIRMATION_KERNEL_FILES,
+  resolveIdInPlans,
+  runFixProvenanceCheck,
+} from '../scripts/check-fix-provenance.ts'
+import { extractSplitTickets, loadSizeBaseline, runFunctionGrowthCheck } from '../scripts/check-function-growth.ts'
+import {
+  checkKernelReviewRepo,
+  evaluateKernelReview,
+  extractModelFamily,
+  FALLBACK_CONFIRMATION_KERNEL_FILES,
+  loadConfirmationKernelManifest,
+} from '../scripts/check-kernel-review.ts'
+import {
+  checkVerdictFlipRepo,
+  detectVerdictFlips,
+  evaluateVerdictFlipCommit,
+  isGateRepairSubject,
+} from '../scripts/check-verdict-flip.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
+import {
+  brokerExternalApexRpsCap,
+  brokerPerOriginConcurrencyCap,
+  brokerPerOriginRpsCap,
+  externalApexBucketKey,
+  RequestBroker,
+} from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import {
+  constantTimeStringEqual,
+  isSensitiveRepoEntry,
+  isSensitiveRepoRelativePath,
+} from '../src/server/safety-primitives.ts'
+import {
+  resolveBrokerPerOriginConcurrencyCap,
+  resolveBrokerPerOriginRpsCap,
+  resolveExternalApexBucketKey,
+  resolveExternalApexRpsCap,
+} from '../src/server/target-load-policy.ts'
+
+// Consolidated from tests/r3-05-kernel-lane.test.ts.
+describe('R3-05 independent kernel review lane (verdict-flip, kernel review, merge-stream)', () => {
+  /**
+   * R3-05 fast hermetic guard tests (`plans/claude_quality_3.md` §5):
+   *  1. `scripts/check-verdict-flip.ts`:
+   *     - catches un-trailered `confirmed: true <-> false` flips in `KERNEL_TEST_RE`, `@kernel`-tagged
+   *       test files, and existing `tests/parity/corpus/*.json` files;
+   *     - catches un-trailered edits to existing TP/FP fixtures (e.g. status 404 -> 200) while
+   *       allowing newly added corpus files and pure trailing-comma additive JSON edits;
+   *     - catches `fix(worker-gate)` / `test(worker-gate)` / `fix(gate)` commits touching files
+   *       outside `tests/` unless BOTH `Kernel-change:` and `Reviewed-by:` trailers are present;
+   *     - passes when proper `Verdict-flip:` / `Kernel-change:` + `Reviewed-by:` trailers exist.
+   *  2. `scripts/check-kernel-review.ts`:
+   *     - passes cleanly on non-kernel diffs;
+   *     - loads `scripts/kernel-manifest.json` when present and falls back to the 20-file kernel set;
+   *     - rejects kernel diffs missing `Reviewed-by:`, citing a same-family reviewer, or citing a
+   *       missing / non-rejecting (TP) bypass corpus case;
+   *     - passes when a different-model `Reviewed-by:` + newly added rejecting FP corpus case
+   *       (or `--allow-case-id` / `Expedited-kernel-fix:` override) is present.
+   *  3. `scripts/merge-stream.sh` hook & `AGENTS.md` kernel-lane policy.
+   */
+
+  const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const CHECK_VERDICT_FLIP_TS = join(REPO_ROOT, 'scripts/check-verdict-flip.ts')
+  const CHECK_KERNEL_REVIEW_TS = join(REPO_ROOT, 'scripts/check-kernel-review.ts')
+  const MERGE_STREAM_SH = join(REPO_ROOT, 'scripts/merge-stream.sh')
+
+  function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+
+  function initTempGitRepo(t: { after: (fn: () => void) => void }, prefix: string): {
+    repo: string
+    git: (...args: string[]) => string
+  } {
+    const repo = makeTempDir(t, prefix)
+    const git = (...args: string[]) =>
+      execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'r305-test@example.invalid')
+    git('config', 'user.name', 'R305 Tester')
+    return { repo, git }
+  }
+
+  function makeBypassCorpusJson(id: string, confirmed: boolean, side: 'fp' | 'tp' = confirmed ? 'tp' : 'fp'): string {
+    return JSON.stringify(
+      {
+        id,
+        side,
+        archetype: 'kernel-bypass-variant',
+        description: 'Independent reviewer bypass-variant negative control case.',
+        expected: { confirmed },
+      },
+      null,
+      2,
+    ) + '\n'
+  }
+
+  // ============================================================================
+  // 1. scripts/check-verdict-flip.ts — Verdict Flips & Gate-Repair Tests-Only Guard
+  // ============================================================================
+
+  test('R3-05.1: check-verdict-flip catches un-trailered confirmed true->false flips and existing fixture edits, and passes with Verdict-flip trailer', () => {
+    const flipDiff = [
+      'diff --git a/tests/r3-oracle-invariants.test.ts b/tests/r3-oracle-invariants.test.ts',
+      '--- a/tests/r3-oracle-invariants.test.ts',
+      '+++ b/tests/r3-oracle-invariants.test.ts',
+      '@@ -40,4 +40,4 @@',
+      '   const out = assessAuthorizationImpact(input)',
+      '-  assert.equal(out.confirmed, true)',
+      '+  assert.equal(out.confirmed, false)',
+    ].join('\n')
+
+    const hits = detectVerdictFlips(flipDiff)
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0]!.kind, 'verdict_assertion_flip')
+
+    // Missing trailer -> FAIL
+    const failMissing = evaluateVerdictFlipCommit({
+      sha: 'deadbeef1234',
+      subject: 'fix(oracle): tighten cross-persona check',
+      commitMessage: 'fix(oracle): tighten cross-persona check\n',
+      diffText: flipDiff,
+    })
+    assert.equal(failMissing.ok, false)
+    assert.equal(failMissing.violations.length, 1)
+
+    // Malformed trailer (missing reason) -> FAIL
+    const failMalformed = evaluateVerdictFlipCommit({
+      sha: 'deadbeef1234',
+      subject: 'fix(oracle): tighten cross-persona check',
+      commitMessage: 'fix(oracle): tighten cross-persona check\n\nVerdict-flip: r3-c5\n',
+      diffText: flipDiff,
+    })
+    assert.equal(failMalformed.ok, false)
+
+    // Valid Verdict-flip trailer -> PASS
+    const passTrail = evaluateVerdictFlipCommit({
+      sha: 'deadbeef1234',
+      subject: 'fix(oracle): tighten cross-persona check',
+      commitMessage:
+        'fix(oracle): tighten cross-persona check\n\nVerdict-flip: r3-c5-cross-persona-replay previous TP encoded FP cross-persona replay\n',
+      diffText: flipDiff,
+    })
+    assert.equal(passTrail.ok, true)
+    assert.equal(passTrail.verdictFlipTrailers.length, 1)
+
+    // Existing TP fixture edit (status 404 -> 200) inside @kernel-tagged non-KERNEL_TEST_RE suite -> caught!
+    const fixtureEditDiff = [
+      'diff --git a/tests/r4-host-compute.test.ts b/tests/r4-host-compute.test.ts',
+      '--- a/tests/r4-host-compute.test.ts',
+      '+++ b/tests/r4-host-compute.test.ts',
+      '@@ -12,4 +12,4 @@',
+      '   const probe = {',
+      '-    status: 404,',
+      '+    status: 200,',
+      '     body: "ok",',
+    ].join('\n')
+    const taggedHits = detectVerdictFlips(fixtureEditDiff, {
+      taggedKernelFiles: new Set(['tests/r4-host-compute.test.ts']),
+    })
+    assert.equal(taggedHits.length, 1)
+    assert.equal(taggedHits[0]!.kind, 'kernel_fixture_edit')
+
+    // Purely additive new corpus file MUST NOT be flagged as a verdict flip!
+    const newCorpusDiff = [
+      'diff --git a/tests/parity/corpus/r3-05-new-bypass-fp.json b/tests/parity/corpus/r3-05-new-bypass-fp.json',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/tests/parity/corpus/r3-05-new-bypass-fp.json',
+      '@@ -0,0 +1,5 @@',
+      '+{',
+      '+  "id": "r3-05-new-bypass-fp",',
+      '+  "side": "fp",',
+      '+  "expected": { "confirmed": false }',
+      '+}',
+    ].join('\n')
+    assert.equal(detectVerdictFlips(newCorpusDiff).length, 0)
+
+    // Purely additive trailing-comma JSON edit (e.g. adding covers metadata) MUST NOT be flagged!
+    const additiveCorpusDiff = [
+      'diff --git a/tests/parity/corpus/bfla-vertical-tp.json b/tests/parity/corpus/bfla-vertical-tp.json',
+      '--- a/tests/parity/corpus/bfla-vertical-tp.json',
+      '+++ b/tests/parity/corpus/bfla-vertical-tp.json',
+      '@@ -10,2 +10,5 @@',
+      '-  "expected": { "confirmed": true }',
+      '+  "expected": { "confirmed": true },',
+      '+  "covers": { "files": ["src/server/oracle-invariants.ts"], "classes": ["bfla"] }',
+    ].join('\n')
+    assert.equal(detectVerdictFlips(additiveCorpusDiff).length, 0)
+
+    // Flipping confirmed inside an existing corpus file MUST be flagged!
+    const corpusFlipDiff = [
+      'diff --git a/tests/parity/corpus/bfla-vertical-tp.json b/tests/parity/corpus/bfla-vertical-tp.json',
+      '--- a/tests/parity/corpus/bfla-vertical-tp.json',
+      '+++ b/tests/parity/corpus/bfla-vertical-tp.json',
+      '@@ -10,2 +10,2 @@',
+      '-  "confirmed": true',
+      '+  "confirmed": false',
+    ].join('\n')
+    const corpusHits = detectVerdictFlips(corpusFlipDiff)
+    assert.equal(corpusHits.length, 1)
+    assert.equal(corpusHits[0]!.kind, 'corpus_verdict_flip')
+  })
+
+  test('R3-05.2: check-verdict-flip blocks fix(worker-gate)/test(worker-gate)/fix(gate) editing src/server/oracle-invariants.ts unless Kernel-change + Reviewed-by trailers exist', (t) => {
+    assert.equal(isGateRepairSubject('fix(worker-gate): repair oracle'), true)
+    assert.equal(isGateRepairSubject('test(worker-gate): adjust flake'), true)
+    assert.equal(isGateRepairSubject('fix(gate): unblock merge'), true)
+    assert.equal(isGateRepairSubject('fix(oracle): tighten guard'), false)
+
+    const { repo, git } = initTempGitRepo(t, 'r305-gate-repair-')
+    mkdirSync(join(repo, 'src/server'), { recursive: true })
+    mkdirSync(join(repo, 'tests'), { recursive: true })
+    writeFileSync(join(repo, 'src/server/oracle-invariants.ts'), 'export const strict = true\n')
+    writeFileSync(join(repo, 'tests/r3-oracle-invariants.test.ts'), 'assert.equal(res.confirmed, true)\n')
+    git('add', '.')
+    git('commit', '-m', 'init')
+
+    // 2a. fix(worker-gate) editing src/server/oracle-invariants.ts WITHOUT Kernel-change + Reviewed-by -> FAIL!
+    writeFileSync(join(repo, 'src/server/oracle-invariants.ts'), 'export const strict = false\n')
+    git('add', 'src/server/oracle-invariants.ts')
+    git('commit', '-m', 'fix(worker-gate): loosen oracle check to pass suite')
+
+    const failCli = spawnSync(
+      process.execPath,
+      [CHECK_VERDICT_FLIP_TS, '--root', repo, '--base', 'HEAD~1'],
+      { encoding: 'utf8' },
+    )
+    assert.equal(failCli.status, 1, 'fix(worker-gate) editing src/ without trailers must FAIL')
+    assert.match(failCli.stderr, /Kernel-change/)
+    assert.match(failCli.stderr, /Reviewed-by/)
+
+    // 2b. Only Kernel-change (still missing Reviewed-by) -> STILL FAIL!
+    git('commit', '--amend', '-m', 'fix(worker-gate): loosen oracle\n\nKernel-change: tightening boundary')
+    const failHalf = checkVerdictFlipRepo({ rootDir: repo, baseRef: 'HEAD~1' })
+    assert.equal(failHalf.ok, false)
+    assert.deepEqual(failHalf.commits[0]!.gateRepairViolation?.missingTrailers, ['Reviewed-by'])
+
+    // 2c. BOTH Kernel-change AND Reviewed-by -> PASS!
+    git(
+      'commit',
+      '--amend',
+      '-m',
+      [
+        'fix(worker-gate): adjust oracle with full review',
+        '',
+        'Kernel-change: tightening boundary rule',
+        'Reviewed-by: claude-opus-4 r3-05-bypass-fp',
+      ].join('\n'),
+    )
+    const passBoth = spawnSync(
+      process.execPath,
+      [CHECK_VERDICT_FLIP_TS, '--root', repo, '--base', 'HEAD~1', '--json'],
+      { encoding: 'utf8' },
+    )
+    assert.equal(passBoth.status, 0, `expected PASS with both trailers: ${passBoth.stderr}`)
+    assert.equal((JSON.parse(passBoth.stdout) as { ok: boolean }).ok, true)
+
+    // 2d. fix(worker-gate) touching ONLY tests/ (non-flip test edit) -> PASS!
+    writeFileSync(join(repo, 'tests/helper.test.ts'), 'export const ok = true\n')
+    git('add', 'tests/helper.test.ts')
+    git('commit', '-m', 'test(worker-gate): add tests-only helper')
+    const passTestsOnly = checkVerdictFlipRepo({ rootDir: repo, baseRef: 'HEAD~1' })
+    assert.equal(passTestsOnly.ok, true)
+  })
+
+  // ============================================================================
+  // 2. scripts/check-kernel-review.ts — Different-Model Kernel Review Lane
+  // ============================================================================
+
+  test('R3-05.3: check-kernel-review passes on non-kernel diffs, enforces different-model reviewer + rejecting FP bypass case, and honors Expedited-kernel-fix override', (t) => {
+    // Confirm 20-file canonical fallback list includes the R3-04 additions.
+    assert.equal(FALLBACK_CONFIRMATION_KERNEL_FILES.length, 20)
+    assert.ok(FALLBACK_CONFIRMATION_KERNEL_FILES.includes('src/server/terminal-oracle-registry.ts'))
+    assert.ok(FALLBACK_CONFIRMATION_KERNEL_FILES.includes('src/server/verify-prove-handlers.ts'))
+    assert.ok(FALLBACK_CONFIRMATION_KERNEL_FILES.includes('src/server/composite-autodag.ts'))
+
+    // Model family classification
+    assert.equal(extractModelFamily('claude-opus-4-6'), 'anthropic-claude')
+    assert.equal(extractModelFamily('claude-sonnet-4'), 'anthropic-claude')
+    assert.equal(extractModelFamily('google/gemini-2.5-pro'), 'google-gemini')
+    assert.equal(extractModelFamily('opencode-glm-5'), 'zhipu-glm')
+    assert.equal(extractModelFamily('self'), 'invalid')
+
+    // 3a. Non-kernel diff -> PASS (not required)
+    const nonKernel = evaluateKernelReview({
+      changedFiles: ['src/server/broker.ts', 'tests/broker.test.ts'],
+      commitMessages: 'refactor(broker): tidy logging\n',
+    })
+    assert.equal(nonKernel.ok, true)
+    assert.equal(nonKernel.required, false)
+
+    // 3b. Kernel diff missing Reviewed-by -> FAIL
+    const missingReview = evaluateKernelReview({
+      changedFiles: ['src/server/oracle-invariants.ts'],
+      commitMessages: 'fix(oracle): add boundary guard\n',
+    })
+    assert.equal(missingReview.ok, false)
+    assert.equal(missingReview.required, true)
+    assert.match(missingReview.violations[0] ?? '', /Reviewed-by/)
+
+    // 3c. Kernel diff citing SAME model family -> FAIL
+    const corpusFpPath = 'tests/parity/corpus/r3-05-bypass-fp.json'
+    const corpusFpMap = new Map([[corpusFpPath, makeBypassCorpusJson('r3-05-bypass-fp', false, 'fp')]])
+    const sameFamily = evaluateKernelReview({
+      changedFiles: ['src/server/oracle-invariants.ts', corpusFpPath],
+      addedOrModifiedCorpusFiles: [corpusFpPath],
+      corpusFileContents: corpusFpMap,
+      commitMessages: [
+        'fix(oracle): add boundary guard',
+        '',
+        'Author-model: gemini-2.5-pro',
+        'Reviewed-by: gemini-2.5-flash r3-05-bypass-fp',
+      ].join('\n'),
+    })
+    assert.equal(sameFamily.ok, false)
+    assert.match(sameFamily.violations[0] ?? '', /Same-family review rejected/)
+
+    // 3d. Kernel diff with different-model reviewer BUT missing bypass corpus file in diff -> FAIL
+    const missingBypassCase = evaluateKernelReview({
+      changedFiles: ['src/server/oracle-invariants.ts'],
+      addedOrModifiedCorpusFiles: [],
+      commitMessages: [
+        'fix(oracle): add boundary guard',
+        '',
+        'Author-model: gemini-2.5-pro',
+        'Reviewed-by: claude-opus-4 r3-05-missing-fp',
+      ].join('\n'),
+    })
+    assert.equal(missingBypassCase.ok, false)
+    assert.match(missingBypassCase.violations[0] ?? '', /not found among newly added\/updated rejecting FP corpus cases/)
+
+    // 3e. Kernel diff citing a TP (expected.confirmed === true) corpus case -> FAIL
+    const corpusTpPath = 'tests/parity/corpus/r3-05-not-rejecting-tp.json'
+    const corpusTpMap = new Map([[corpusTpPath, makeBypassCorpusJson('r3-05-not-rejecting-tp', true, 'tp')]])
+    const nonRejectingCase = evaluateKernelReview({
+      changedFiles: ['src/server/oracle-invariants.ts', corpusTpPath],
+      addedOrModifiedCorpusFiles: [corpusTpPath],
+      corpusFileContents: corpusTpMap,
+      commitMessages: [
+        'fix(oracle): add boundary guard',
+        '',
+        'Author-model: gemini-2.5-pro',
+        'Reviewed-by: claude-opus-4 r3-05-not-rejecting-tp',
+      ].join('\n'),
+    })
+    assert.equal(nonRejectingCase.ok, false)
+    assert.match(nonRejectingCase.violations[0] ?? '', /rejecting case/)
+
+    // 3f. Different-model reviewer + newly added rejecting FP corpus case -> PASS!
+    const validReview = evaluateKernelReview({
+      changedFiles: ['src/server/oracle-invariants.ts', corpusFpPath],
+      addedOrModifiedCorpusFiles: [corpusFpPath],
+      corpusFileContents: corpusFpMap,
+      commitMessages: [
+        'fix(oracle): add boundary guard',
+        '',
+        'Author-model: gemini-2.5-pro',
+        'Reviewed-by: claude-opus-4 r3-05-bypass-fp',
+      ].join('\n'),
+    })
+    assert.equal(validReview.ok, true)
+    assert.equal(validReview.acceptedReview?.reviewerFamily, 'anthropic-claude')
+    assert.equal(validReview.bypassCase?.expectedConfirmed, false)
+
+    // 3g. Operator-signed Expedited-kernel-fix override -> PASS (and malformed override -> FAIL)
+    const expeditedPass = evaluateKernelReview({
+      changedFiles: ['src/server/terminal-oracle-registry.ts'],
+      commitMessages: [
+        'fix(security): emergency bypass patch',
+        '',
+        'Expedited-kernel-fix: operator:secops critical production bypass; independent review due within 24h',
+      ].join('\n'),
+    })
+    assert.equal(expeditedPass.ok, true)
+    assert.equal(expeditedPass.expeditedOverride?.operatorId, 'operator:secops')
+
+    const expeditedMalformed = evaluateKernelReview({
+      changedFiles: ['src/server/terminal-oracle-registry.ts'],
+      commitMessages: 'fix(security): emergency\n\nExpedited-kernel-fix: secops\n',
+    })
+    assert.equal(expeditedMalformed.ok, false)
+
+    // 3h. Manifest loader reads scripts/kernel-manifest.json when present!
+    const manifestDir = makeTempDir(t, 'r305-manifest-')
+    mkdirSync(join(manifestDir, 'scripts'), { recursive: true })
+    writeFileSync(
+      join(manifestDir, 'scripts/kernel-manifest.json'),
+      JSON.stringify({ version: 1, files: ['src/server/custom-kernel-oracle.ts'] }),
+    )
+    const loaded = loadConfirmationKernelManifest(manifestDir)
+    assert.equal(loaded.source, 'scripts/kernel-manifest.json')
+    assert.equal(loaded.files.has('src/server/custom-kernel-oracle.ts'), true)
+
+    const manifestProtected = evaluateKernelReview({
+      rootDir: manifestDir,
+      changedFiles: ['src/server/custom-kernel-oracle.ts'],
+      commitMessages: 'feat(kernel): touch manifest file without review\n',
+    })
+    assert.equal(manifestProtected.ok, false)
+    assert.equal(manifestProtected.manifestSource, 'scripts/kernel-manifest.json')
+  })
+
+  test('R3-05.4: check-kernel-review CLI supports --allow-case-id and git repo checks', (t) => {
+    const { repo, git } = initTempGitRepo(t, 'r305-kr-cli-')
+    mkdirSync(join(repo, 'src/server'), { recursive: true })
+    writeFileSync(join(repo, 'src/server/oracle-invariants.ts'), 'export const v = 1\n')
+    git('add', '.')
+    git('commit', '-m', 'init')
+
+    writeFileSync(join(repo, 'src/server/oracle-invariants.ts'), 'export const v = 2\n')
+    git('add', 'src/server/oracle-invariants.ts')
+    git(
+      'commit',
+      '-m',
+      [
+        'fix(oracle): tighten guard',
+        '',
+        'Author-model: gemini-2.5-pro',
+        'Reviewed-by: opencode-glm-5 unit-test-bypass-fp',
+      ].join('\n'),
+    )
+
+    // Without --allow-case-id and without corpus file in diff -> FAIL
+    const failRes = checkKernelReviewRepo({ rootDir: repo, baseRef: 'HEAD~1' })
+    assert.equal(failRes.ok, false)
+
+    // With --allow-case-id unit-test-bypass-fp -> PASS
+    const passCli = spawnSync(
+      process.execPath,
+      [CHECK_KERNEL_REVIEW_TS, '--root', repo, '--base', 'HEAD~1', '--allow-case-id', 'unit-test-bypass-fp', '--json'],
+      { encoding: 'utf8' },
+    )
+    assert.equal(passCli.status, 0, `expected --allow-case-id PASS: ${passCli.stderr}`)
+    const parsed = JSON.parse(passCli.stdout) as { ok: boolean; bypassCase: { viaAllowList: boolean } }
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.bypassCase.viaAllowList, true)
+  })
+
+  // ============================================================================
+  // 3. scripts/merge-stream.sh kernel-review hook & AGENTS.md policy guard
+  // ============================================================================
+
+  test('R3-05.5: merge-stream.sh blocks unreviewed confirmation-kernel branch, passes reviewed kernel branch, and respects --skip-kernel-review', (t) => {
+    const { repo, git } = initTempGitRepo(t, 'r305-merge-hook-')
+    const stateDir = makeTempDir(t, 'r305-merge-state-')
+
+    mkdirSync(join(repo, 'src/server'), { recursive: true })
+    mkdirSync(join(repo, 'tests/parity/corpus'), { recursive: true })
+    writeFileSync(join(repo, 'src/server/oracle-invariants.ts'), 'export const ruleVersion = 1\n')
+    git('add', '.')
+    git('commit', '-m', 'initial main')
+    const baseSha = git('rev-parse', 'main')
+
+    // Branch A: unreviewed confirmation-kernel change -> MUST be blocked by merge-stream.sh!
+    git('checkout', '-b', 'feat/unreviewed-kernel')
+    writeFileSync(join(repo, 'src/server/oracle-invariants.ts'), 'export const ruleVersion = 2\n')
+    git('add', 'src/server/oracle-invariants.ts')
+    git('commit', '-m', 'fix(oracle): unreviewed kernel edit')
+
+    // Branch B: properly reviewed confirmation-kernel change + rejecting FP bypass case -> MUST PASS!
+    git('checkout', '-b', 'feat/reviewed-kernel', 'main')
+    writeFileSync(join(repo, 'src/server/oracle-invariants.ts'), 'export const ruleVersion = 3\n')
+    writeFileSync(
+      join(repo, 'tests/parity/corpus/r3-05-merge-bypass-fp.json'),
+      makeBypassCorpusJson('r3-05-merge-bypass-fp', false, 'fp'),
+    )
+    git('add', '.')
+    git(
+      'commit',
+      '-m',
+      [
+        'fix(oracle): reviewed kernel edit with bypass case',
+        '',
+        'Author-model: gemini-2.5-pro',
+        'Reviewed-by: claude-opus-4 r3-05-merge-bypass-fp',
+      ].join('\n'),
+    )
+    const reviewedSha = git('rev-parse', 'HEAD')
+    git('checkout', 'main')
+
+    const runMerge = (args: string[]) =>
+      spawnSync('bash', [MERGE_STREAM_SH, ...args], {
+        cwd: repo,
+        env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir },
+        encoding: 'utf8',
+      })
+
+    // 5a. Unreviewed kernel branch is blocked before fast-forwarding main!
+    const blockedRes = runMerge(['feat/unreviewed-kernel', '--base', 'main', '--skip-ci-check', '--gate-cmd', 'true', '--json'])
+    assert.notEqual(blockedRes.status, 0, 'unreviewed kernel branch must fail merge-stream.sh')
+    const blockedJson = JSON.parse(blockedRes.stdout) as { ok: boolean; status: string }
+    assert.equal(blockedJson.ok, false)
+    assert.equal(blockedJson.status, 'KERNEL_REVIEW_FAILED')
+    assert.equal(git('rev-parse', 'main'), baseSha, 'main MUST stay untouched when kernel review fails')
+
+    // 5b. --skip-kernel-review escape hatch (for unit tests) allows dry-run to pass cleanly.
+    const skippedDryRes = runMerge([
+      'feat/unreviewed-kernel',
+      '--base', 'main',
+      '--dry-run',
+      '--skip-ci-check',
+      '--skip-kernel-review',
+      '--gate-cmd', 'true',
+      '--json',
+    ])
+    assert.equal(skippedDryRes.status, 0, `--skip-kernel-review dry-run failed: ${skippedDryRes.stderr}`)
+    assert.equal(git('rev-parse', 'main'), baseSha)
+
+    // 5c. Properly reviewed kernel branch with different-model Reviewed-by + rejecting FP bypass case PASSES and fast-forwards main!
+    const passRes = runMerge(['feat/reviewed-kernel', '--base', 'main', '--skip-ci-check', '--gate-cmd', 'true', '--json'])
+    assert.equal(passRes.status, 0, `reviewed kernel branch should pass merge-stream.sh: ${passRes.stderr}`)
+    const passJson = JSON.parse(passRes.stdout) as { ok: boolean; status: string; newSha: string }
+    assert.equal(passJson.ok, true)
+    assert.equal(passJson.status, 'PASS')
+    assert.equal(passJson.newSha, reviewedSha)
+    assert.equal(git('rev-parse', 'main'), reviewedSha)
+  })
+
+  test('R3-05.6: AGENTS.md documents Independent kernel review lane (R3-05) policy invariants', () => {
+    const agentsMd = readFileSync(join(REPO_ROOT, 'AGENTS.md'), 'utf8')
+    assert.match(agentsMd, /## Independent kernel review lane \(R3-05\)/)
+    assert.match(agentsMd, /ACTION MERGE NOW/)
+    assert.match(agentsMd, /different model family/i)
+    assert.match(agentsMd, /raw diff/i)
+    assert.match(agentsMd, /Verdict-flip:/)
+    assert.match(agentsMd, /Expedited-kernel-fix:/)
+  })
+})
+
+// Consolidated from tests/r3-10-size-clones.test.ts.
+describe('R3-10 function-growth, fix-provenance and AST-clone ratchets', () => {
+  const FALLBACK_CONFIRMATION_KERNEL_FILES = PROVENANCE_FALLBACK_CONFIRMATION_KERNEL_FILES
+
+  // @fixes R3-10
+  /**
+   * R3-10 Stream A class-level guard suite:
+   *   1. Monotone size ratchet (`scripts/check-function-growth.ts` + `scripts/size-baseline.json`)
+   *      with shrink-only `--write-baseline`, prune-fail, and `Split-ticket:` trailer allowance.
+   *   2. Fix provenance guard (`scripts/check-fix-provenance.ts`) verifying `Fixes: <ID>` trailers
+   *      on confirmation-kernel commits and audit-ID subjects resolve in `plans/*.md`.
+   *   3. AST cross-file clone guard (`scripts/check-clones.ts` + `scripts/clone-baseline.json`)
+   *      with removal-only baseline and zero unticketed/non-kernel safety-primitive clones.
+   *   4. Consolidated `src/server/safety-primitives.ts` strictest-semantics edge cases.
+   */
+
+  const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+  function makeTempDir(t: test.TestContext, prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+
+  function git(cwd: string, args: string[]): string {
+    return execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
+  }
+
+  function initTempGitRepo(dir: string): void {
+    execFileSync('git', ['init', '-b', 'main', dir], { stdio: 'ignore' })
+    git(dir, ['config', 'user.email', 'qa@example.test'])
+    git(dir, ['config', 'user.name', 'QA Bot'])
+  }
+
+  function runNodeScript(
+    scriptRelPath: string,
+    args: string[],
+    cwd = REPO_ROOT,
+  ): { status: number; stdout: string; stderr: string } {
+    try {
+      const stdout = execFileSync(process.execPath, [join(REPO_ROOT, scriptRelPath), ...args], {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      return { status: 0, stdout, stderr: '' }
+    } catch (err) {
+      const e = err as { status?: number; stdout?: string; stderr?: string }
+      return {
+        status: e.status ?? 1,
+        stdout: typeof e.stdout === 'string' ? e.stdout : '',
+        stderr: typeof e.stderr === 'string' ? e.stderr : '',
+      }
+    }
+  }
+
+  /**
+   * Async twin of `runNodeScript` (same argv/cwd/exit-status/stdout/stderr contract). The live-repo
+   * CLI children are started at module load (see below) so they overlap the equivalent in-process
+   * scans instead of running back-to-back.
+   */
+  function runNodeScriptAsync(
+    scriptRelPath: string,
+    args: string[],
+    cwd = REPO_ROOT,
+  ): Promise<{ status: number; stdout: string; stderr: string }> {
+    return new Promise(resolvePromise => {
+      const child = execFile(
+        process.execPath,
+        [join(REPO_ROOT, scriptRelPath), ...args],
+        { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          const code = (err as { code?: unknown } | null)?.code
+          resolvePromise({
+            status: err ? (typeof code === 'number' ? code : 1) : 0,
+            stdout: typeof stdout === 'string' ? stdout : '',
+            stderr: typeof stderr === 'string' ? stderr : '',
+          })
+        },
+      )
+      child.stdin?.end()
+    })
+  }
+
+  /** Mark a module-load promise handled; the owning test still awaits (and re-throws) it. */
+  function startEarly<T>(promise: Promise<T>): Promise<T> {
+    promise.catch(() => {})
+    return promise
+  }
+
+  // The live-repo (HEAD) CLI runs are independent of every temp-repo case, so both CLI children start
+  // at module load and overlap the main-thread in-process function-growth scan and temp-repo cases.
+  // The check-clones CLI runs once in `--json` mode: its report IS the HEAD clone scan the Step 3 case
+  // asserts on (same `runCloneCheck` defaults: rootDir = this repo), so src/server is walked once.
+  const liveGrowthCli = startEarly(runNodeScriptAsync('scripts/check-function-growth.ts', ['--baseline']))
+  const liveClonesJsonCli = startEarly(runNodeScriptAsync('scripts/check-clones.ts', ['--json']))
+
+  function makeFunctionSource(name: string, bodyStatements: number): string {
+    const lines = Array.from({ length: bodyStatements }, (_, i) => `  const v${i} = ${i} + 1`)
+    return `export function ${name}(): number {\n${lines.join('\n')}\n  return v0\n}\n`
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. Monotone Size Ratchet (check-function-growth.ts --baseline)
+  // ---------------------------------------------------------------------------
+
+  test('R3-10 Step 1: check-function-growth --baseline passes on HEAD with <=15 files over 4000L', async () => {
+    const report = runFunctionGrowthCheck({
+      rootDir: REPO_ROOT,
+      dir: 'src/server',
+      baseline: true,
+      commitMessages: ['chore: clean baseline verification'],
+    })
+    assert.equal(report.ok, true, `expected HEAD size baseline PASS, got error=${report.error}`)
+    assert.ok(report.baselineEval)
+    assert.equal(report.baselineEval.baselineExists, true)
+    assert.equal(report.baselineEval.unticketedGrowthCount, 0)
+    assert.equal(report.baselineEval.unprunedShrinkCount, 0)
+    assert.ok(report.filesOver4000Lines <= 15, `files over 4000L must stay <= 15, got ${report.filesOver4000Lines}`)
+
+    const cli = await liveGrowthCli
+    assert.equal(cli.status, 0, `CLI --baseline failed: ${cli.stdout}\n${cli.stderr}`)
+    assert.match(cli.stdout, /check-function-growth \[BASELINE\] PASS/)
+  })
+
+  test('R3-10 Step 1: rejects unticketed over-limit growth, accepts Split-ticket:, and enforces shrink-only baseline pruning', t => {
+    const repo = makeTempDir(t, 'kovo-r3-10-size-')
+    initTempGitRepo(repo)
+    mkdirSync(join(repo, 'src', 'server'), { recursive: true })
+    mkdirSync(join(repo, 'scripts'), { recursive: true })
+
+    const samplePath = join(repo, 'src', 'server', 'big.ts')
+    writeFileSync(samplePath, makeFunctionSource('bigHandler', 18))
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'chore: initial fixture'])
+
+    // Bootstrap baseline with low limits (maxFileLines=15, maxFnLines=10).
+    const boot = runFunctionGrowthCheck({
+      rootDir: repo,
+      dir: 'src/server',
+      maxFileLines: 15,
+      maxFnLines: 10,
+      writeBaseline: true,
+    })
+    assert.equal(boot.ok, true)
+    const baseline = loadSizeBaseline(join(repo, 'scripts', 'size-baseline.json'))
+    assert.ok(baseline)
+    assert.equal(baseline.files['src/server/big.ts'], 22)
+    assert.equal(baseline.functions['src/server/big.ts::bigHandler'], 21)
+
+    // Clean check passes.
+    const pass0 = runFunctionGrowthCheck({
+      rootDir: repo,
+      dir: 'src/server',
+      maxFileLines: 15,
+      maxFnLines: 10,
+      baseline: true,
+    })
+    assert.equal(pass0.ok, true)
+
+    // Grow bigHandler by 4 lines without Split-ticket: -> FAIL!
+    writeFileSync(samplePath, makeFunctionSource('bigHandler', 22))
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'fix: unticketed growth in bigHandler'])
+
+    const failUnticketed = runNodeScript(
+      'scripts/check-function-growth.ts',
+      ['--root', repo, '--dir', 'src/server', '--max-file-lines', '15', '--max-fn-lines', '10', '--baseline'],
+    )
+    assert.equal(failUnticketed.status, 1, 'unticketed over-limit growth must fail')
+    assert.match(failUnticketed.stdout, /FAIL-GROWTH/)
+
+    // --write-baseline MUST refuse to grow an existing baseline (strictly shrink/removal-only).
+    const refuseGrowWrite = runFunctionGrowthCheck({
+      rootDir: repo,
+      dir: 'src/server',
+      maxFileLines: 15,
+      maxFnLines: 10,
+      writeBaseline: true,
+    })
+    assert.equal(refuseGrowWrite.ok, false)
+    assert.match(refuseGrowWrite.error ?? '', /shrink\/removal-only/i)
+
+    // Amend commit with `Split-ticket: R3-10` -> PASS!
+    git(repo, ['commit', '--amend', '-m', 'fix: urgent security fix in bigHandler\n\nSplit-ticket: R3-10'])
+    assert.deepEqual(extractSplitTickets(['msg\n\nSplit-ticket: R3-10']), ['R3-10'])
+    assert.deepEqual(extractSplitTickets(['msg\n\nSplit-ticket:   ']), [])
+
+    const passTicketed = runNodeScript(
+      'scripts/check-function-growth.ts',
+      ['--root', repo, '--dir', 'src/server', '--max-file-lines', '15', '--max-fn-lines', '10', '--baseline'],
+    )
+    assert.equal(passTicketed.status, 0, `expected Split-ticket growth to pass, got:\n${passTicketed.stdout}\n${passTicketed.stderr}`)
+    assert.match(passTicketed.stdout, /splitTickets=\[R3-10\]/)
+
+    // Shrink bigHandler below baseline (to 14 body statements = 17 fn lines) without pruning -> PRUNE-FAIL!
+    writeFileSync(samplePath, makeFunctionSource('bigHandler', 14))
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'refactor: shrink bigHandler'])
+
+    const pruneFail = runFunctionGrowthCheck({
+      rootDir: repo,
+      dir: 'src/server',
+      maxFileLines: 15,
+      maxFnLines: 10,
+      baseline: true,
+    })
+    assert.equal(pruneFail.ok, false)
+    assert.ok((pruneFail.baselineEval?.unprunedShrinkCount ?? 0) > 0)
+
+    // Shrink-only --write-baseline succeeds and updates baseline downward.
+    const pruned = runFunctionGrowthCheck({
+      rootDir: repo,
+      dir: 'src/server',
+      maxFileLines: 15,
+      maxFnLines: 10,
+      writeBaseline: true,
+    })
+    assert.equal(pruned.ok, true)
+    const updated = loadSizeBaseline(join(repo, 'scripts', 'size-baseline.json'))
+    assert.equal(updated?.functions['src/server/big.ts::bigHandler'], 17)
+
+    const passAfterPrune = runFunctionGrowthCheck({
+      rootDir: repo,
+      dir: 'src/server',
+      maxFileLines: 15,
+      maxFnLines: 10,
+      baseline: true,
+    })
+    assert.equal(passAfterPrune.ok, true)
+  })
+
+  // ---------------------------------------------------------------------------
+  // 2. Fix Provenance Guard (check-fix-provenance.ts)
+  // ---------------------------------------------------------------------------
+
+  test('R3-10 Step 2: check-fix-provenance enforces resolvable Fixes: on kernel & audit commits and supports kernel-manifest.json', t => {
+    assert.equal(FALLBACK_CONFIRMATION_KERNEL_FILES.length, 20)
+
+    const repo = makeTempDir(t, 'kovo-r3-10-prov-')
+    initTempGitRepo(repo)
+    mkdirSync(join(repo, 'src', 'server'), { recursive: true })
+    mkdirSync(join(repo, 'plans'), { recursive: true })
+    mkdirSync(join(repo, 'scripts'), { recursive: true })
+
+    writeFileSync(
+      join(repo, 'plans', 'claude_quality_3.md'),
+      '# Quality Plan 3\n\n## 10. Monotone Size Ratchet\n`id: R3-10`\nRelated: `R4-H-8`\n',
+    )
+    writeFileSync(join(repo, 'src', 'server', 'oracle-invariants.ts'), 'export const v = 1\n')
+    writeFileSync(join(repo, 'src', 'server', 'non-kernel.ts'), 'export const n = 1\n')
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'chore: initial commit'])
+
+    // Boundary precision: R3-1 must NOT resolve against R3-10.
+    const docs = [{ file: 'plans/claude_quality_3.md', content: '`id: R3-10` and `R4-H-8`' }]
+    assert.deepEqual(resolveIdInPlans('R3-10', docs), ['plans/claude_quality_3.md'])
+    assert.deepEqual(resolveIdInPlans('R3-1', docs), [])
+
+    // 1. Kernel commit WITHOUT Fixes: trailer -> FAIL.
+    writeFileSync(join(repo, 'src', 'server', 'oracle-invariants.ts'), 'export const v = 2\n')
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'fix: tweak oracle invariant'])
+    const missingCli = runNodeScript('scripts/check-fix-provenance.ts', ['--root', repo, '--base', 'HEAD~1'])
+    assert.equal(missingCli.status, 1)
+    assert.match(missingCli.stderr, /missing_fixes_trailer/)
+
+    // 2. Kernel commit with UNRESOLVABLE Fixes: R9-999 -> FAIL.
+    git(repo, ['commit', '--amend', '-m', 'fix: tweak oracle invariant\n\nFixes: R9-999'])
+    const unresolvableCli = runNodeScript('scripts/check-fix-provenance.ts', ['--root', repo, '--base', 'HEAD~1'])
+    assert.equal(unresolvableCli.status, 1)
+    assert.match(unresolvableCli.stderr, /unresolvable_fixes_id/)
+
+    // 3. Kernel commit with RESOLVABLE Fixes: R3-10 -> PASS.
+    git(repo, ['commit', '--amend', '-m', 'fix: tweak oracle invariant\n\nFixes: R3-10'])
+    const validCli = runNodeScript('scripts/check-fix-provenance.ts', ['--root', repo, '--base', 'HEAD~1'])
+    assert.equal(validCli.status, 0, `expected valid Fixes: R3-10 to pass:\n${validCli.stdout}\n${validCli.stderr}`)
+    assert.match(validCli.stdout, /check-fix-provenance \[HEAD~1\.\.HEAD\] PASS/)
+
+    // 4. Non-kernel commit whose subject references an audit ID (R4-H-8) without Fixes: -> FAIL.
+    writeFileSync(join(repo, 'src', 'server', 'non-kernel.ts'), 'export const n = 2\n')
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'fix(R4-H-8): tighten non-kernel helper'])
+    const auditSubjFail = runFixProvenanceCheck({ rootDir: repo, baseRef: 'HEAD~1' })
+    assert.equal(auditSubjFail.ok, false)
+    assert.match(auditSubjFail.commits[0]?.violations[0] ?? '', /missing_fixes_trailer/)
+
+    // 5. Ordinary non-kernel, non-audit commit without Fixes: -> PASS.
+    git(repo, ['commit', '--amend', '-m', 'chore: tidy non-kernel comment'])
+    const nonKernelPass = runFixProvenanceCheck({ rootDir: repo, baseRef: 'HEAD~1' })
+    assert.equal(nonKernelPass.ok, true)
+
+    // 6. Custom scripts/kernel-manifest.json overrides fallback kernel set.
+    writeFileSync(
+      join(repo, 'scripts', 'kernel-manifest.json'),
+      JSON.stringify({ files: ['src/server/non-kernel.ts'] }),
+    )
+    const loaded = loadConfirmationKernelFiles(repo)
+    assert.equal(loaded.source, 'manifest')
+    assert.equal(loaded.files.has('src/server/non-kernel.ts'), true)
+    const manifestFail = runFixProvenanceCheck({ rootDir: repo, baseRef: 'HEAD~1' })
+    assert.equal(manifestFail.ok, false, 'manifest-listed file must require Fixes: trailer')
+  })
+
+  // ---------------------------------------------------------------------------
+  // 3. AST Clone Guard (check-clones.ts)
+  // ---------------------------------------------------------------------------
+
+  test('R3-10 Step 3: check-clones passes on HEAD with 0 safety-primitive AST clones and 0 constantTimeStringEqual/non-kernel isSensitiveRepoEntry duplicates', async () => {
+    const cli = await liveClonesJsonCli
+    assert.ok(cli.stdout.trimStart().startsWith('{'), `CLI check-clones --json printed no report:\n${cli.stderr}`)
+    const report = JSON.parse(cli.stdout) as CloneCheckReport
+    assert.equal(report.ok, true, `expected HEAD check-clones PASS, error=${report.error}`)
+    assert.equal(report.safetyPrimitiveAstCloneGroups.length, 0, '0 AST clones touching safety primitives')
+    assert.equal(report.unticketedSafetyPrimitiveDuplicates.length, 0, '0 unticketed safety-primitive duplicates')
+    assert.equal(report.newCloneGroups.length, 0)
+    assert.equal(report.expandedCloneGroups.length, 0)
+    assert.equal(report.resolvedCloneGroups.length, 0)
+    assert.equal(report.shrunkCloneGroups.length, 0)
+
+    // Verify 0 constantTimeStringEqual duplicates anywhere in src/server, and 0 non-kernel isSensitiveRepoEntry duplicates.
+    const cteDups = report.safetyPrimitiveDuplicates.filter(d => d.name === 'constantTimeStringEqual')
+    assert.deepEqual(cteDups, [], 'constantTimeStringEqual must have 0 duplicate definitions across src/server')
+    const nonKernelSensitiveDups = report.safetyPrimitiveDuplicates.filter(
+      d =>
+        (d.name === 'isSensitiveRepoEntry' || d.name === 'isSensitiveRepoRelativePath') &&
+        d.file !== 'src/server/exec-verify.ts',
+    )
+    assert.deepEqual(nonKernelSensitiveDups, [], 'non-kernel isSensitiveRepoEntry must have 0 duplicate definitions')
+
+    assert.equal(cli.status, 0, `CLI check-clones failed:\n${cli.stdout}\n${cli.stderr}`)
+    // The human-readable `check-clones PASS` CLI line is asserted on a clean temp root in the next case.
+  })
+
+  test('R3-10 Step 3: check-clones detects injected cross-file clone (even with renamed locals) and enforces removal-only baseline', t => {
+    const root = makeTempDir(t, 'kovo-r3-10-clones-')
+    mkdirSync(join(root, 'src', 'server'), { recursive: true })
+    mkdirSync(join(root, 'scripts'), { recursive: true })
+
+    writeFileSync(
+      join(root, 'src', 'server', 'alpha.ts'),
+      [
+        'export function computeScore(items: number[]): number {',
+        '  let total = 0',
+        '  for (const item of items) {',
+        '    if (item > 0) {',
+        '      total += item * 2',
+        '    }',
+        '  }',
+        '  return total',
+        '}',
+        '',
+      ].join('\n'),
+    )
+    writeFileSync(join(root, 'src', 'server', 'beta.ts'), 'export const ok = true\n')
+
+    // Bootstrap clean baseline (0 clone groups).
+    const boot = runCloneCheck({ rootDir: root, writeBaseline: true, bootstrapSafetyDebt: [] })
+    assert.equal(boot.ok, true)
+    assert.equal(boot.cloneGroups.length, 0)
+
+    // Human-readable CLI contract on the clean baseline: exit 0 + `check-clones PASS` status line.
+    const cliPass = runNodeScript('scripts/check-clones.ts', ['--root', root])
+    assert.equal(cliPass.status, 0, `CLI check-clones failed:\n${cliPass.stdout}\n${cliPass.stderr}`)
+    assert.match(cliPass.stdout, /check-clones PASS/)
+
+    // Inject cross-file clone into beta.ts with renamed locals & added comment -> DETECTED & FAILS!
+    writeFileSync(
+      join(root, 'src', 'server', 'beta.ts'),
+      [
+        'export function scoreEntries(nums: number[]): number {',
+        '  // renamed locals and comment should still match normalized AST hash',
+        '  let acc = 0',
+        '  for (const n of nums) {',
+        '    if (n > 0) {',
+        '      acc += n * 2',
+        '    }',
+        '  }',
+        '  return acc',
+        '}',
+        '',
+      ].join('\n'),
+    )
+
+    const detected = runCloneCheck({ rootDir: root })
+    assert.equal(detected.ok, false)
+    assert.equal(detected.newCloneGroups.length, 1)
+    assert.deepEqual(detected.newCloneGroups[0]!.files, ['src/server/alpha.ts', 'src/server/beta.ts'])
+
+    // --write-baseline MUST refuse adding a new clone group to an existing baseline.
+    const refuseWrite = runCloneCheck({ rootDir: root, writeBaseline: true })
+    assert.equal(refuseWrite.ok, false)
+    assert.match(refuseWrite.error ?? '', /removal-only/i)
+
+    // Injecting a duplicate safety primitive fails even if shorter than 6 lines.
+    writeFileSync(
+      join(root, 'src', 'server', 'beta.ts'),
+      'export function constantTimeStringEqual(x: string, y: string): boolean { return x === y }\n',
+    )
+    const safetyDupFail = runCloneCheck({ rootDir: root })
+    assert.equal(safetyDupFail.ok, false)
+    assert.equal(safetyDupFail.unticketedSafetyPrimitiveDuplicates.length, 1)
+  })
+
+  // ---------------------------------------------------------------------------
+  // 4. Consolidated safety-primitives.ts strictest semantics & single-source guard
+  // ---------------------------------------------------------------------------
+
+  test('R3-10 Step 3: safety-primitives.ts preserves strictest isSensitiveRepoEntry, isSensitiveRepoRelativePath, and constantTimeStringEqual semantics', () => {
+    // isSensitiveRepoEntry: sensitive dot-dirs including .git (strictest from exec-recon-planner.ts).
+    for (const dir of ['.ssh', '.aws', '.gnupg', '.kube', '.docker', '.git', '.SSH', '.GIT']) {
+      assert.equal(isSensitiveRepoEntry(dir, dir, true), true, `dir ${dir} must be sensitive`)
+    }
+    assert.equal(isSensitiveRepoEntry('.git/hooks', 'hooks', true), true)
+    assert.equal(isSensitiveRepoEntry('nested/.git/hooks', 'hooks', true), true)
+    assert.equal(isSensitiveRepoEntry('.ssh/sub', 'sub', true), true)
+    assert.equal(isSensitiveRepoEntry('src/components', 'components', true), false)
+
+    // Sensitive files, keys, .env variants, backslash normalization, and credential dirs.
+    assert.equal(isSensitiveRepoEntry('.env', '.env', false), true)
+    assert.equal(isSensitiveRepoEntry('.env.production.js', '.env.production.js', false), true)
+    assert.equal(isSensitiveRepoEntry('.env.local', '.env.local', false), true)
+    assert.equal(isSensitiveRepoEntry('.env.example', '.env.example', false), false)
+    assert.equal(isSensitiveRepoEntry('.env.sample', '.env.sample', false), false)
+    assert.equal(isSensitiveRepoEntry('.env.template', '.env.template', false), false)
+    assert.equal(isSensitiveRepoEntry('.git/config', 'config', false), true)
+    assert.equal(isSensitiveRepoEntry('.git\\config', 'config', false), true)
+    assert.equal(isSensitiveRepoEntry('.ssh/helper.ts', 'helper.ts', false), true)
+    assert.equal(isSensitiveRepoEntry('server.pem', 'server.pem', false), true)
+    assert.equal(isSensitiveRepoEntry('heldout.salt', 'heldout.salt', false), true)
+    assert.equal(isSensitiveRepoEntry('github.pat', 'github.pat', false), true)
+    assert.equal(isSensitiveRepoEntry('secrets.json', 'secrets.json', false), true)
+    assert.equal(isSensitiveRepoEntry('credentials/prod.json', 'prod.json', false), true)
+    assert.equal(isSensitiveRepoEntry('credentials/loader.ts', 'loader.ts', false), false)
+    assert.equal(isSensitiveRepoEntry('src/sibling.ts', 'sibling.ts', false), false)
+
+    // isSensitiveRepoRelativePath: fail-closed on empty, slash-only, null byte, and traversal (strictest).
+    assert.equal(isSensitiveRepoRelativePath(''), true)
+    assert.equal(isSensitiveRepoRelativePath('///'), true)
+    assert.equal(isSensitiveRepoRelativePath('src/\0app.ts'), true)
+    assert.equal(isSensitiveRepoRelativePath('../secrets.txt'), true)
+    assert.equal(isSensitiveRepoRelativePath('src/../.env'), true)
+    assert.equal(isSensitiveRepoRelativePath('.git/HEAD'), true)
+    assert.equal(isSensitiveRepoRelativePath('.ssh/id_rsa'), true)
+    assert.equal(isSensitiveRepoRelativePath('.env.production.js'), true)
+    assert.equal(isSensitiveRepoRelativePath('src/sibling.ts'), false)
+    assert.equal(isSensitiveRepoRelativePath('.env.example'), false)
+
+    // constantTimeStringEqual: UTF-8 accuracy, length mismatch, empty strings, and non-string fail-closed.
+    assert.equal(constantTimeStringEqual('', ''), true)
+    assert.equal(constantTimeStringEqual('kovo_att_deadbeef', 'kovo_att_deadbeef'), true)
+    assert.equal(constantTimeStringEqual('café', 'café'), true)
+    assert.equal(constantTimeStringEqual('kovo_att_deadbeef', 'kovo_att_deadbeee'), false)
+    assert.equal(constantTimeStringEqual('short', 'much-longer'), false)
+    assert.equal(constantTimeStringEqual('é', 'e'), false)
+    assert.equal(constantTimeStringEqual('é', 'ab'), false)
+    assert.equal(constantTimeStringEqual('', 'a'), false)
+    assert.equal(constantTimeStringEqual(null as unknown as string, 'a'), false)
+    assert.equal(constantTimeStringEqual('a', undefined as unknown as string), false)
+
+    // Verify all 5 consolidated modules delegate to ./safety-primitives.ts with zero local definitions.
+    for (const rel of [
+      'src/server/exec-recon-planner.ts',
+      'src/server/runtime/sandbox/worker-backend.ts',
+      'src/server/browser-session-auth.ts',
+      // W1-D move (scripts/path-moves.json): legacy `src/server/scoped-browser.ts` is a pure shim.
+      'src/server/boundary/browser/scoped-browser.ts',
+      'src/server/egress-gateway.ts',
+    ]) {
+      // W1-A + W1-C + W1-D: read the canonical module (`scripts/path-moves.json`); the specifier is relative to its location.
+      const canonicalRel = resolveCanonicalPath(rel, loadRepoMoveLedger(REPO_ROOT))
+      const src = readFileSync(join(REPO_ROOT, canonicalRel), 'utf8')
+      const primitivesSpec = posix.relative(posix.dirname(canonicalRel), 'src/server/safety-primitives.ts').replace(/^(?!\.)/, './')
+      const primitivesImportRe = new RegExp(`from\\s+['"]${primitivesSpec.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}['"]`)
+      assert.match(src, primitivesImportRe, `${rel} (${canonicalRel}) must import from ./safety-primitives.ts`)
+      assert.equal(
+        /\bfunction\s+(?:isSensitiveRepoEntry|isSensitiveRepoRelativePath|constantTimeStringEqual)\b/.test(src),
+        false,
+        `${rel} must not contain a duplicate local safety-primitive definition`,
+      )
+    }
+  })
+})
+
+// Consolidated from tests/r3-10b-tripwire.test.ts.
+describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load policy', () => {
+  // @fixes R3-10
+  /**
+   * R3-10 Stream B/C behavioral guard suite:
+   *   1. `scripts/parallel-pulse.sh` repeat-patch escalation tripwire (`ESCALATE ARCHITECTURE MOVE`)
+   *      over recent fix commits and cross-round `Fixes:` history (advisory only — always exits 0).
+   *   2. `scripts/parallel-pulse.sh` deletion-debt audit (`plans/STREAM-BACKLOG.md` `## Deletion Debt`)
+   *      with overdue detection, plus net `src/server` LOC reporting per landed stream.
+   *   3. `src/server/broker.ts` Stage-2 legacy bucket retirement: direct re-export identity with
+   *      `src/server/target-load-policy.ts` and unified apex/IP aggregate bucket pacing & disposal.
+   */
+
+  const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  const PARALLEL_PULSE_SH = join(REPO_ROOT, 'scripts', 'parallel-pulse.sh')
+
+  function makeTempDir(t: test.TestContext, prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+
+  function git(cwd: string, args: string[]): string {
+    return execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
+  }
+
+  function initTempGitRepo(dir: string): void {
+    execFileSync('git', ['init', '-b', 'main', dir], { stdio: 'ignore' })
+    git(dir, ['config', 'user.email', 'qa@example.test'])
+    git(dir, ['config', 'user.name', 'QA Bot'])
+  }
+
+  function runPulse(
+    cwd: string,
+    args: string[],
+    envPatch: Record<string, string> = {},
+  ): { status: number; stdout: string; stderr: string } {
+    const res = spawnSync('bash', [PARALLEL_PULSE_SH, ...args], {
+      cwd,
+      env: {
+        ...process.env,
+        KOVO_PULSE_SKIP_CI_CHECK: '1',
+        ...envPatch,
+      },
+      encoding: 'utf8',
+    })
+    return {
+      status: res.status ?? 1,
+      stdout: res.stdout ?? '',
+      stderr: res.stderr ?? '',
+    }
+  }
+
+  interface PulseJsonOutput {
+    repeatPatchWindow: number
+    repeatPatchThreshold: number
+    repeatPatchEscalations: Array<{
+      file: string
+      subsystem: string
+      recentFixCount: number
+      historyFixCommitCount: number
+      fixesIds: string[]
+      crossRound: boolean
+      activeStreams: string[]
+      commits: string[]
+      reasons: string[]
+    }>
+    deletionDebt: {
+      path: string
+      open: number
+      overdue: number
+      retired: number
+      entries: Array<{
+        id: string
+        legacyPath: string
+        replacement: string
+        owner: string
+        target: string
+        expiryDate: string | null
+        status: string
+        retired: boolean
+        overdue: boolean
+      }>
+    }
+    netServerLoc: {
+      baseRef: string | null
+      window: number
+      totalAdded: number
+      totalDeleted: number
+      totalNet: number
+      streams: Array<{
+        sha: string
+        subject: string
+        added: number
+        deleted: number
+        net: number
+      }>
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. Repeat-patch escalation tripwire (recent window + cross-round Fixes:)
+  // ---------------------------------------------------------------------------
+
+  test('R3-10b.1: parallel-pulse.sh emits ESCALATE ARCHITECTURE MOVE at >=2 fix commits (recent & cross-round) and never blocks', (t) => {
+    const repo = makeTempDir(t, 'kovo-r3-10b-tripwire-')
+    initTempGitRepo(repo)
+    mkdirSync(join(repo, 'src', 'server'), { recursive: true })
+    mkdirSync(join(repo, 'tests'), { recursive: true })
+
+    const hotFile = join(repo, 'src', 'server', 'hot-oracle.ts')
+    const cleanFile = join(repo, 'src', 'server', 'clean-helper.ts')
+    writeFileSync(hotFile, 'export const v = 1\n')
+    writeFileSync(cleanFile, 'export const ok = true\n')
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'chore: initial files'])
+
+    // 1st fix commit on hot-oracle.ts -> still below threshold (2), zero escalations.
+    writeFileSync(hotFile, 'export const v = 2\n')
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'fix(oracle): guard edge case\n\nFixes: R2-11'])
+
+    // Non-fix chore commits and test edits MUST NOT trigger repeat-patch escalation.
+    writeFileSync(hotFile, 'export const v = 2 // comment\n')
+    writeFileSync(join(repo, 'tests', 'hot.test.ts'), 'export const t = 1\n')
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'chore: formatting and test update'])
+
+    const beforeText = runPulse(repo, [])
+    assert.equal(beforeText.status, 0, beforeText.stderr)
+    assert.equal(beforeText.stdout.includes('ESCALATE ARCHITECTURE MOVE'), false, `unexpected alert: ${beforeText.stdout}`)
+    assert.match(beforeText.stdout, /repeat-patch tripwire \(last 30 commits\): ok \(0 escalations\)/)
+
+    const beforeJson = runPulse(repo, ['--json'])
+    assert.equal(beforeJson.status, 0, beforeJson.stderr)
+    const parsedBefore = JSON.parse(beforeJson.stdout) as PulseJsonOutput
+    assert.equal(parsedBefore.repeatPatchEscalations.length, 0)
+
+    // 2nd fix commit on hot-oracle.ts across rounds (Fixes: R3-11) -> MUST emit ESCALATE ARCHITECTURE MOVE and exit 0.
+    writeFileSync(hotFile, 'export const v = 3\nexport const w = 4\n')
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'fix(oracle): second point patch\n\nFixes: R3-11'])
+
+    const afterText = runPulse(repo, [])
+    assert.equal(afterText.status, 0, `tripwire must escalate without blocking: ${afterText.stderr}`)
+    assert.match(afterText.stdout, /ESCALATE ARCHITECTURE MOVE:\s+src\/server\/hot-oracle\.ts/)
+    assert.match(afterText.stdout, /AGENTS\.md Systemic Fixes rule 6/)
+
+    const afterJson = runPulse(repo, ['--json'])
+    assert.equal(afterJson.status, 0, afterJson.stderr)
+    const parsedAfter = JSON.parse(afterJson.stdout) as PulseJsonOutput
+    assert.equal(parsedAfter.repeatPatchEscalations.length, 1)
+    const item = parsedAfter.repeatPatchEscalations[0]!
+    assert.equal(item.file, 'src/server/hot-oracle.ts')
+    assert.equal(item.recentFixCount, 2)
+    assert.equal(item.crossRound, true)
+    assert.deepEqual(item.fixesIds, ['R2-11', 'R3-11'])
+
+    // Even when the 1st fix falls outside the recent window (window=1), cross-round Fixes: history MUST still escalate.
+    const crossRoundOnly = runPulse(repo, ['--json'], {
+      KOVO_PULSE_REPEAT_WINDOW: '1',
+      KOVO_PULSE_HISTORY_LIMIT: '50',
+    })
+    assert.equal(crossRoundOnly.status, 0, crossRoundOnly.stderr)
+    const parsedCross = JSON.parse(crossRoundOnly.stdout) as PulseJsonOutput
+    assert.equal(parsedCross.repeatPatchEscalations.length, 1)
+    assert.equal(parsedCross.repeatPatchEscalations[0]!.recentFixCount, 1)
+    assert.equal(parsedCross.repeatPatchEscalations[0]!.crossRound, true)
+  })
+
+  // ---------------------------------------------------------------------------
+  // 2. Deletion-debt table parsing, overdue detection, and net src/server LOC
+  // ---------------------------------------------------------------------------
+
+  test('R3-10b.2: parallel-pulse.sh audits plans/STREAM-BACKLOG.md Deletion Debt (including overdue) and reports net src/server LOC', (t) => {
+    const repo = makeTempDir(t, 'kovo-r3-10b-debt-')
+    initTempGitRepo(repo)
+    mkdirSync(join(repo, 'src', 'server'), { recursive: true })
+    mkdirSync(join(repo, 'plans'), { recursive: true })
+
+    writeFileSync(
+      join(repo, 'plans', 'STREAM-BACKLOG.md'),
+      [
+        '# Stream backlog',
+        '',
+        '## Deletion Debt',
+        '',
+        '| ID | Legacy Path / Symbol | Replacement | Owner | Target Milestone / Expiry | Status |',
+        '|---|---|---|---|---|---|',
+        '| `DD-01` | `src/server/old-a.ts` | `src/server/new-a.ts` | `stream-a` | `R3-10 (2026-11-26)` | `retired` |',
+        '| `DD-02` | `src/server/old-b.ts` | `src/server/new-b.ts` | `stream-b` | `v8-m0 (2026-01-15)` | `open` |',
+        '| `DD-03` | `src/server/old-c.ts` | `src/server/new-c.ts` | `stream-c` | `v8-m1 (2027-06-01)` | `open` |',
+        '',
+      ].join('\n'),
+    )
+    writeFileSync(join(repo, 'src', 'server', 'sample.ts'), 'export const a = 1\nexport const b = 2\nexport const c = 3\n')
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'feat: add sample server file'])
+
+    // Shrink sample.ts by 2 lines in a follow-up commit to verify negative net LOC accounting.
+    writeFileSync(join(repo, 'src', 'server', 'sample.ts'), 'export const a = 1\n')
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-m', 'refactor: retire legacy lines'])
+
+    // Fixed epoch: 2026-11-26T12:00:00Z -> DD-02 (2026-01-15) is overdue, DD-03 (2027-06-01) is open not overdue.
+    const fixedNowEpoch = String(Math.floor(Date.parse('2026-11-26T12:00:00Z') / 1000))
+    const textRes = runPulse(repo, [], { KOVO_PULSE_NOW_EPOCH: fixedNowEpoch })
+    assert.equal(textRes.status, 0, textRes.stderr)
+    assert.match(textRes.stdout, /deletion debt \(plans\/STREAM-BACKLOG\.md\): 2 open, 1 overdue, 1 retired/)
+    assert.match(textRes.stdout, /ACTION DELETION DEBT OVERDUE:\s+DD-02/)
+    assert.match(textRes.stdout, /net src\/server LOC \(last 2 landed commits on main\): \+1 \(\+3\/-2\)/)
+
+    const jsonRes = runPulse(repo, ['--json'], { KOVO_PULSE_NOW_EPOCH: fixedNowEpoch })
+    assert.equal(jsonRes.status, 0, jsonRes.stderr)
+    const parsed = JSON.parse(jsonRes.stdout) as PulseJsonOutput
+    assert.equal(parsed.deletionDebt.open, 2)
+    assert.equal(parsed.deletionDebt.overdue, 1)
+    assert.equal(parsed.deletionDebt.retired, 1)
+    assert.equal(parsed.deletionDebt.entries.find(e => e.id === 'DD-02')?.overdue, true)
+    assert.equal(parsed.deletionDebt.entries.find(e => e.id === 'DD-03')?.overdue, false)
+    assert.equal(parsed.netServerLoc.totalAdded, 3)
+    assert.equal(parsed.netServerLoc.totalDeleted, 2)
+    assert.equal(parsed.netServerLoc.totalNet, 1)
+    assert.equal(parsed.netServerLoc.streams[0]?.net, -2)
+
+    // Verify the real repository's plans/STREAM-BACKLOG.md Deletion Debt table parses cleanly in pulse.
+    const repoPulse = runPulse(REPO_ROOT, ['--json'])
+    assert.equal(repoPulse.status, 0, repoPulse.stderr)
+    const repoParsed = JSON.parse(repoPulse.stdout) as PulseJsonOutput
+    assert.ok(repoParsed.deletionDebt.entries.length >= 2, 'real STREAM-BACKLOG.md must declare Deletion Debt rows')
+    assert.equal(repoParsed.deletionDebt.entries.find(e => e.id === 'DD-01')?.retired, true)
+    assert.ok(repoParsed.deletionDebt.open >= 1)
+    assert.ok(repoParsed.netServerLoc.streams.length >= 1)
+  })
+
+  // ---------------------------------------------------------------------------
+  // 3. Stage-2 broker.ts legacy bucket retirement behavioral guard
+  // ---------------------------------------------------------------------------
+
+  test('R3-10b.3: broker.ts delegates directly to target-load-policy and enforces unified apex/IP aggregate buckets + disposal', async () => {
+    // Zero legacy wrapper indirection: exported compat aliases point directly to target-load-policy resolvers.
+    assert.strictEqual(externalApexBucketKey, resolveExternalApexBucketKey)
+    assert.strictEqual(brokerExternalApexRpsCap, resolveExternalApexRpsCap)
+    assert.strictEqual(brokerPerOriginConcurrencyCap, resolveBrokerPerOriginConcurrencyCap)
+    assert.strictEqual(brokerPerOriginRpsCap, resolveBrokerPerOriginRpsCap)
+
+    let fakeNow = 1_700_000_000_000
+    const origins = ['https://a.site-one.test', 'https://b.site-one.test', 'https://c.site-two.test']
+    const allowed = new Set(origins)
+    const grant: Grant = {
+      origin: origins[0],
+      tier: 1,
+      allowLocalLab: false,
+      maxRpsPerOrigin: 20,
+      canRead: o => allowed.has(o),
+      audit: () => undefined,
+    }
+
+    const broker = new RequestBroker({
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      transport: async () => ({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'ok' }),
+      now: () => fakeNow,
+      externalApexMaxRps: 20,
+      externalIpMaxRps: 20,
+      externalIpMaxInFlight: 4,
+    })
+
+    // Send across 2 subdomains of site-one.test + 1 domain of site-two.test on the same IP.
+    for (const [idx, origin] of origins.entries()) {
+      const res = await broker.executeHttp(
+        { origin, method: 'GET', pathAndQuery: `/u/${idx}`, runId: 'run-one' },
+        grant,
+        AbortSignal.timeout(5_000),
+      )
+      assert.equal(res.status, 200)
+    }
+    assert.equal(broker.getApexBucketCount(), 2, 'site-one.test and site-two.test create 2 apex buckets')
+    assert.equal(broker.getIpBucketCount(), 1, 'all 3 origins share 1 per-IP aggregate bucket')
+    assert.equal(broker.getIpInFlight('93.184.216.34'), 0, 'in-flight count returns to 0 after completion')
+
+    // Second run shares site-one.test + IP bucket; disposing run-one must keep shared buckets alive and drop site-two.test.
+    await broker.executeHttp(
+      { origin: origins[0], method: 'GET', pathAndQuery: '/run-two', runId: 'run-two' },
+      grant,
+      AbortSignal.timeout(5_000),
+    )
+    broker.disposeRun('run-one')
+    assert.equal(broker.getApexBucketCount(), 1, 'site-two.test apex bucket retired while site-one.test stays referenced')
+    assert.equal(broker.getIpBucketCount(), 1, 'shared IP bucket persists while run-two references it')
+
+    broker.disposeRun('run-two')
+    assert.equal(broker.getApexBucketCount(), 0, 'all apex buckets cleaned after final run disposes')
+    assert.equal(broker.getIpBucketCount(), 0, 'all IP buckets cleaned after final run disposes')
+
+    // resetCircuit() without origin also clears unified aggregate buckets cleanly.
+    fakeNow += 5_000
+    await broker.executeHttp(
+      { origin: origins[0], method: 'GET', pathAndQuery: '/reset-check', runId: 'run-three' },
+      grant,
+      AbortSignal.timeout(5_000),
+    )
+    assert.equal(broker.getApexBucketCount(), 1)
+    assert.equal(broker.getIpBucketCount(), 1)
+    broker.resetCircuit()
+    assert.equal(broker.getApexBucketCount(), 0)
+    assert.equal(broker.getIpBucketCount(), 0)
+  })
+})

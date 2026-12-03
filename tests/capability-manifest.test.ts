@@ -418,5 +418,5 @@ test('diffCapabilityManifests flags removed capabilities for Contract-change rev
 
 // The live-repo unwired-export / runtime import-cycle / ARCHITECTURE.md citation ratchet (zero
 // proof-kernel cycle) is asserted on the single live `runUnwiredCheck` walk in
-// tests/r3-09-reach-gate.test.ts ("live repo check-unwired passes ...").
+// tests/suite-gate-scoping-and-reachability.test.ts ("live repo check-unwired passes ...").
 
