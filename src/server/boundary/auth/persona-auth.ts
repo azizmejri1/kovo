@@ -4,6 +4,9 @@ import type { PersonaLoginAdapter, PersonaLoginConfig } from '../../../domain.ts
 import { createHmac } from 'node:crypto'
 import { BrowserRefreshAbortedError, isBrowserRefreshAbortedError, isPersonaRefreshCancellation } from './refresh-abort.ts'
 import { collectRunModifiedPaths } from './run-modified-paths.ts'
+import { bindBearerToOrigin, cookieRecordsFromHeader, credentialOriginHeaders, mergeBundleCookies, parseSetCookieLine, promoteFlatSessionBundle } from './persona-cookie-jar.ts'
+import { latestPersonaRefreshToken, personaRefreshFlightKey, recordPersonaRefreshToken, runPersonaRefreshFlight } from './persona-refresh-flight.ts'
+export { cookieRecordsFromHeader }
 import {
   BrowserSessionRefreshBlockedError,
   isVerifyPathModifiedByRun,
@@ -355,48 +358,6 @@ function extractSetCookies(headers: Headers): Map<string, string> {
     map.set(name, value)
   }
   return map
-}
-
-/**
- * Parse a raw `Cookie:` header secret into Playwright-compatible cookie records scoped to one
- * origin. A cookie-auth persona stores the header verbatim (`sid=abc; theme=dark`); a pooled browser
- * context needs individual HttpOnly cookies, not a header it is forbidden to forward.
- */
-export function cookieRecordsFromHeader(
-  cookieHeader: string | null | undefined,
-  origin: string,
-): PersonaCookieRecord[] {
-  if (!cookieHeader || typeof cookieHeader !== 'string') return []
-  let host = ''
-  let secure = true
-  try {
-    const url = new URL(origin)
-    host = url.hostname
-    secure = url.protocol === 'https:'
-  } catch {
-    return []
-  }
-  if (!host) return []
-  const out: PersonaCookieRecord[] = []
-  const seen = new Set<string>()
-  for (const pair of cookieHeader.split(';').slice(0, 32)) {
-    const eq = pair.indexOf('=')
-    if (eq <= 0) continue
-    const name = pair.slice(0, eq).trim()
-    const value = pair.slice(eq + 1).trim()
-    if (!name || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) || /[\r\n\0;]/.test(value)) continue
-    if (seen.has(name)) continue
-    seen.add(name)
-    out.push({
-      name: name.slice(0, 256),
-      value: value.slice(0, 4096),
-      domain: host,
-      path: '/',
-      httpOnly: true,
-      secure,
-    })
-  }
-  return out
 }
 
 function cookiesToHeader(cookies: ReadonlyMap<string, string>): string {
@@ -1435,78 +1396,14 @@ interface PersonaSessionPoolEntry {
   clones: Set<PersonaSessionCloneImpl>
 }
 
-function mergeBundleCookies(
-  bundle: PersonaCredentialBundle | undefined,
-  cookies: readonly PersonaCookieRecord[],
-): PersonaCredentialBundle | undefined {
-  const merged = new Map<string, PersonaCookieRecord>()
-  const add = (cookie: PersonaCookieRecord) => {
-    merged.set(`${cookie.name}\0${cookie.domain}\0${cookie.path}`, cookie)
-  }
-  for (const cookie of bundle?.cookies ?? []) add(cookie)
-  for (const cookie of cookies) add(cookie)
-  const all = [...merged.values()]
-  if (!bundle && !all.length) return undefined
-  return {
-    ...(bundle ?? {}),
-    v: 2,
-    ...(all.length ? { cookies: all } : {}),
-  }
-}
-
-function parseSetCookieLine(line: string, origin: URL): PersonaCookieRecord | null {
-  const parts = line.split(';')
-  const first = parts[0]?.trim() ?? ''
-  const eq = first.indexOf('=')
-  if (eq <= 0) return null
-  const name = first.slice(0, eq).trim()
-  const value = first.slice(eq + 1).trim()
-  if (!name || !value) return null
-  let domain = origin.hostname
-  let path = '/'
-  let httpOnly: boolean | undefined
-  let secure: boolean | undefined
-  let sameSite: PersonaCookieRecord['sameSite']
-  let expires: number | undefined
-  for (const attr of parts.slice(1)) {
-    const [rawKey, ...rest] = attr.split('=')
-    const key = rawKey.trim().toLowerCase()
-    const val = rest.join('=').trim()
-    if (key === 'domain' && val) domain = val.replace(/^\.+/, '')
-    else if (key === 'path' && val.startsWith('/')) path = val
-    else if (key === 'httponly') httpOnly = true
-    else if (key === 'secure') secure = true
-    else if (key === 'samesite') {
-      const normalized = val.toLowerCase()
-      if (normalized === 'strict') sameSite = 'Strict'
-      else if (normalized === 'lax') sameSite = 'Lax'
-      else if (normalized === 'none') sameSite = 'None'
-    } else if (key === 'max-age') {
-      const secs = Number(val)
-      if (Number.isFinite(secs) && secs >= 0) expires = Date.now() + secs * 1000
-    } else if (key === 'expires') {
-      const at = Date.parse(val)
-      if (Number.isFinite(at)) expires = at
-    }
-  }
-  return {
-    name,
-    value,
-    domain,
-    path,
-    ...(httpOnly ? { httpOnly } : {}),
-    ...(secure ? { secure } : {}),
-    ...(sameSite ? { sameSite } : {}),
-    ...(expires ? { expires } : {}),
-  }
-}
-
 export class PersonaSessionCloneImpl implements PersonaSessionClone {
   readonly id: string
   readonly handle: string
   readonly runId?: string
   private loggedOut = false
   private localCookies: PersonaCookieRecord[] = []
+  /** Pool generation the jarred `localCookies` were observed under (cleared once a refresh advances it). */
+  private localCookiesGeneration: number
   private seenGeneration: number
   private lastServedGeneration: number
   private readonly entry: PersonaSessionPoolEntry
@@ -1518,6 +1415,7 @@ export class PersonaSessionCloneImpl implements PersonaSessionClone {
     this.entry = entry
     this.seenGeneration = entry.generation
     this.lastServedGeneration = entry.generation
+    this.localCookiesGeneration = entry.generation
     entry.clones.add(this)
   }
 
@@ -1534,13 +1432,20 @@ export class PersonaSessionCloneImpl implements PersonaSessionClone {
 
   isLoggedOut(): boolean { return this.loggedOut }
 
+  /** Stale pre-refresh Set-Cookie overlays must never overwrite freshly refreshed bundle cookies. */
+  private dropStaleLocalCookies(): void {
+    if (this.localCookiesGeneration === this.entry.generation) return
+    this.localCookies = []
+    this.localCookiesGeneration = this.entry.generation
+  }
+
   private view(): MintedPersonaSession {
     this.lastServedGeneration = this.entry.generation
+    this.dropStaleLocalCookies()
     if (!this.localCookies.length) return this.entry.session
-    return {
-      ...this.entry.session,
-      bundle: mergeBundleCookies(this.entry.session.bundle, this.localCookies),
-    }
+    const base = this.entry.session
+    const baseBundle = promoteFlatSessionBundle(base, this.entry.allowlist, base.headerName)
+    return { ...base, bundle: mergeBundleCookies(baseBundle, this.localCookies) }
   }
 
   headersFor(origin: string): Record<string, string> | null {
@@ -1570,6 +1475,7 @@ export class PersonaSessionCloneImpl implements PersonaSessionClone {
       if (cookie) next.push(cookie)
     }
     if (!next.length) return
+    this.dropStaleLocalCookies()
     this.localCookies = [...this.localCookies.filter(existing =>
       !next.some(cookie => cookie.name === existing.name && cookie.domain === existing.domain && cookie.path === existing.path),
     ), ...next]
@@ -2386,7 +2292,7 @@ export class PersonaAuthManager {
       throw new PersonaAuthError('AUTH_FAILED', `Persona "${persona.handle}" has no allowlisted origin configured.`)
     }
 
-    const adapterContext = this.authAdapterContext(storage, projectId)
+    const adapterContext = this.authAdapterContext(storage, projectId, runId)
     if (isBrowserSessionConfig(config as { adapter?: string })) {
       const browserAdapter = this.authAdapters.get('browser_session')
       if (browserAdapter?.requestKind !== 'browser_session') throw new PersonaAuthError('UNSUPPORTED_ADAPTER', 'No browser_session auth adapter is registered.')
@@ -2443,14 +2349,14 @@ export class PersonaAuthManager {
   }
 
   /** Per-call adapter context: built-in strategy primitives bound to this manager + boundary SPIs. */
-  private authAdapterContext(storage: Store, projectId: string): AuthAdapterContext {
+  private authAdapterContext(storage: Store, projectId: string, runId?: string): AuthAdapterContext {
     const host: AuthStrategyHost = {
       authenticateForm: r => this.authenticateForm(r.persona, r.config, r.email, r.password, r.targetOrigin, r.signal, r.tenantId, r.persist),
-      authenticateJson: r => this.authenticateJson(r.persona, r.config, r.email, r.password, r.targetOrigin, r.signal, r.tenantId, r.persist),
+      authenticateJson: r => this.authenticateJson(r.persona, r.config, r.email, r.password, r.targetOrigin, r.signal, r.tenantId, r.persist, runId),
       authenticateOidc: r => this.authenticateOidc(r.persona, r.config, r.email, r.password, r.targetOrigin, r.signal, r.tenantId, r.persist),
       authenticateClerk: r => this.authenticateClerk(r.persona, r.config, r.email, r.password, r.targetOrigin, r.detectedClerkFapiOrigin, r.signal, r.tenantId, r.persist),
       authenticateClerkClientCookie: r => this.authenticateClerkClientCookie(r.persona, r.config, r.password, r.targetOrigin, r.signal, r.tenantId, r.persist),
-      authenticateSupabase: r => this.authenticateSupabase(r.persona, r.config, r.email, r.password, r.targetOrigin, r.detectedSupabase, r.signal, r.tenantId, r.persist),
+      authenticateSupabase: r => this.authenticateSupabase(r.persona, r.config, r.email, r.password, r.targetOrigin, r.detectedSupabase, r.signal, r.tenantId, r.persist, runId),
       authenticateBrowserSession: (r, targetOrigin) => this.authenticateBrowserSession(storage, projectId, r.persona, r.config, targetOrigin, r.signal, r.tenantId, r.runId, r.persist),
     }
     return Object.freeze({ host: Object.freeze(host), egress: this.egress, custody: this.custody, scope: this.scope })
@@ -2607,14 +2513,15 @@ export class PersonaAuthManager {
       ? [...new Set(config.idpOrigins.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0))]
       : undefined
 
-    let refreshInFlight: Promise<Awaited<ReturnType<typeof refreshBrowserSession>>> | null = null
+    const flightKey = personaRefreshFlightKey('browser_session', persona)
     const runRefreshOnce = (innerSignal?: AbortSignal) => {
       this.killSwitch.assertAllowed(effectiveTenantId)
       if (innerSignal?.aborted) {
         return Promise.reject(innerSignal.reason instanceof Error ? innerSignal.reason : new BrowserRefreshAbortedError('Browser session refresh aborted.', { cause: innerSignal.reason }))
       }
-      if (refreshInFlight) return refreshInFlight
-      const task = (async () => {
+      // Process-wide per-persona single-flight: an isolation mint and a run refresher never replay
+      // the same stored storageState (rotating refresh cookies) concurrently.
+      return runPersonaRefreshFlight(flightKey, async () => {
         const ksBound = this.killSwitch.bindSignal(innerSignal ?? new AbortController().signal, effectiveTenantId)
         try {
           const { bundle } = readBrowserSessionCredentialFile(persona.secretPath!)
@@ -2638,6 +2545,7 @@ export class PersonaAuthManager {
             verifyPath,
             allowLocalLab,
             priorObservedHeaders: bundle.observedHeaders,
+            priorObservedHeadersByOrigin: bundle.observedHeadersByOrigin,
             ...(persist ? { persistBundlePath: persona.secretPath! } : {}),
             signal: ksBound.signal,
             ...(this.launchBrowserSession ? { launchBrowser: this.launchBrowserSession } : {}),
@@ -2656,11 +2564,8 @@ export class PersonaAuthManager {
           )
         } finally {
           ksBound.release()
-          refreshInFlight = null
         }
-      })()
-      refreshInFlight = task
-      return task
+      }, { persist, runId })
     }
 
     const initial = await runRefreshOnce(signal)
@@ -3190,7 +3095,7 @@ export class PersonaAuthManager {
     detectedSupabase?: { origin: string | null; apiKey: string | null },
     signal?: AbortSignal,
     tenantId?: string | null,
-    persist = true,
+    persist = true, runId?: string,
   ): Promise<AuthenticateResult> {
     const ext = config as PersonaLoginConfig & {
       apikey?: string
@@ -3309,7 +3214,8 @@ export class PersonaAuthManager {
     const refreshUrl = refreshUrlObj.toString()
 
     const refreshIntervalSec = config.refreshIntervalSec ?? Math.max(15, Math.min(1800, Math.floor(expiresInSec * 0.75)))
-    let refreshInFlight: Promise<void> | null = null
+    const flightKey = personaRefreshFlightKey('supabase', persona)
+    if (persist) recordPersonaRefreshToken(flightKey, refreshToken, runId)
     const doRefresh = (refreshSignal?: AbortSignal): Promise<void> => {
       this.killSwitch.assertAllowed(tenantId ?? null)
       if (refreshSignal?.aborted) {
@@ -3320,50 +3226,45 @@ export class PersonaAuthManager {
         )
       }
       if (!refreshToken) return Promise.resolve()
-      if (refreshInFlight) return refreshInFlight
-      const task = (async () => {
-        try {
-          const refreshTarget = await this.assertCredentialTarget(refreshUrl, supabaseAllowlist, 'Supabase refresh URL')
-          const rRes = await this.credentialFetch(
-            refreshUrl,
-            {
-              method: 'POST',
-              headers: baseHeaders,
-              body: JSON.stringify({ refresh_token: refreshToken }),
-            },
-            refreshTarget,
-            refreshSignal,
-            this.timeoutMs,
-            tenantId,
-          )
-          const rText = await rRes.text()
-          rejectUnexpectedRedirect(rRes, 'Supabase token refresh')
-          checkResponseForCaptchaOrMfa(rText, refreshUrl, email)
-          if (!rRes.ok) {
-            throw new PersonaAuthError('AUTH_FAILED', `Supabase token refresh failed (${rRes.status}): ${sanitizeErrorText(rText, [password, refreshToken])}`)
-          }
-          const rBody = JSON.parse(rText) as Record<string, unknown>
-          const nextAccess = typeof rBody.access_token === 'string' ? rBody.access_token : ''
-          if (!nextAccess) throw new PersonaAuthError('AUTH_FAILED', 'Supabase refresh response missing access_token.')
-          const nextRefresh = typeof rBody.refresh_token === 'string' && rBody.refresh_token ? rBody.refresh_token : refreshToken
-          const nextExpIn = typeof rBody.expires_in === 'number' && rBody.expires_in > 0 ? rBody.expires_in : expiresInSec
-          const nextExpiresAt = typeof rBody.expires_at === 'number'
-            ? rBody.expires_at * 1000
-            : Date.now() + nextExpIn * 1000
-          refreshToken = nextRefresh
-          writePersonaSessionFile(persona.sessionPath!, {
-            headerType: 'bearer',
-            value: nextAccess,
-            expiresAt: nextExpiresAt,
-            adapterUsed: 'supabase',
-            scrubTokens: [nextAccess, nextRefresh].filter(Boolean),
-          })
-        } finally {
-          refreshInFlight = null
+      return runPersonaRefreshFlight(flightKey, async () => {
+        refreshToken = latestPersonaRefreshToken(flightKey, refreshToken) ?? refreshToken
+        const refreshTarget = await this.assertCredentialTarget(refreshUrl, supabaseAllowlist, 'Supabase refresh URL')
+        const rRes = await this.credentialFetch(
+          refreshUrl,
+          {
+            method: 'POST',
+            headers: baseHeaders,
+            body: JSON.stringify({ refresh_token: refreshToken }),
+          },
+          refreshTarget,
+          refreshSignal,
+          this.timeoutMs,
+          tenantId,
+        )
+        const rText = await rRes.text()
+        rejectUnexpectedRedirect(rRes, 'Supabase token refresh')
+        checkResponseForCaptchaOrMfa(rText, refreshUrl, email)
+        if (!rRes.ok) {
+          throw new PersonaAuthError('AUTH_FAILED', `Supabase token refresh failed (${rRes.status}): ${sanitizeErrorText(rText, [password, refreshToken])}`)
         }
-      })()
-      refreshInFlight = task
-      return task
+        const rBody = JSON.parse(rText) as Record<string, unknown>
+        const nextAccess = typeof rBody.access_token === 'string' ? rBody.access_token : ''
+        if (!nextAccess) throw new PersonaAuthError('AUTH_FAILED', 'Supabase refresh response missing access_token.')
+        const nextRefresh = typeof rBody.refresh_token === 'string' && rBody.refresh_token ? rBody.refresh_token : refreshToken
+        const nextExpIn = typeof rBody.expires_in === 'number' && rBody.expires_in > 0 ? rBody.expires_in : expiresInSec
+        const nextExpiresAt = typeof rBody.expires_at === 'number'
+          ? rBody.expires_at * 1000
+          : Date.now() + nextExpIn * 1000
+        refreshToken = nextRefresh
+        recordPersonaRefreshToken(flightKey, nextRefresh, runId)
+        writePersonaSessionFile(persona.sessionPath!, {
+          headerType: 'bearer',
+          value: nextAccess,
+          expiresAt: nextExpiresAt,
+          adapterUsed: 'supabase',
+          scrubTokens: [nextAccess, nextRefresh].filter(Boolean),
+        })
+      }, { runId })
     }
 
     return {
@@ -3381,7 +3282,7 @@ export class PersonaAuthManager {
     targetOrigin: string,
     signal?: AbortSignal,
     tenantId?: string | null,
-    persist = true,
+    persist = true, runId?: string,
   ): Promise<AuthenticateResult> {
     // Optional v5 session-hardening knobs (accepted structurally so older persisted configs stay valid).
     const ext = config as PersonaLoginConfig & {
@@ -3395,7 +3296,9 @@ export class PersonaAuthManager {
     const loginHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
+      ...credentialOriginHeaders(loginUrl, config.headers),
     }
+    let csrfCookies = new Map<string, string>()
 
     // Optional CSRF pre-fetch: cookie + token seeding for JSON logins behind CSRF middleware.
     if (ext.csrfPrefetchUrl) {
@@ -3411,7 +3314,7 @@ export class PersonaAuthManager {
         )
         const csrfText = (await csrfRes.text()).slice(0, 100_000)
         checkResponseForCaptchaOrMfa(csrfText, ext.csrfPrefetchUrl, email)
-        const csrfCookies = extractSetCookies(csrfRes.headers)
+        csrfCookies = extractSetCookies(csrfRes.headers)
         if (csrfCookies.size > 0) loginHeaders.Cookie = cookiesToHeader(csrfCookies)
         let token = csrfRes.headers.get('x-csrf-token') || csrfRes.headers.get('x-xsrf-token') || ''
         if (!token) {
@@ -3478,8 +3381,9 @@ export class PersonaAuthManager {
     const persistBearer = (token: string, scrub: string[]): AuthenticateResult => {
       const claims = decodeJwtPayload(token)
       const expiresAt = claims?.exp ? claims.exp * 1000 : undefined
+      const flightKey = personaRefreshFlightKey('json', persona)
+      if (persist) recordPersonaRefreshToken(flightKey, refreshToken, runId)
       let currentRefreshToken = refreshToken
-      let refreshInFlight: Promise<void> | null = null
       const doRefresh = refreshUrl && refreshToken
         ? (refreshSignal?: AbortSignal): Promise<void> => {
             this.killSwitch.assertAllowed(tenantId ?? null)
@@ -3490,46 +3394,41 @@ export class PersonaAuthManager {
                   : new PersonaAuthError('AUTH_FAILED', 'JSON token refresh aborted.'),
               )
             }
-            if (refreshInFlight) return refreshInFlight
-            const task = (async () => {
-              try {
-                const refreshTarget = await this.assertCredentialTarget(refreshUrl, persona.originAllowlist, 'JSON refresh URL')
-                const rr = await this.credentialFetch(
-                  refreshUrl,
-                  {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-                    body: JSON.stringify({ refresh_token: currentRefreshToken }),
-                  },
-                  refreshTarget,
-                  refreshSignal,
-                  this.timeoutMs,
-                  tenantId,
-                )
-                const rt = await rr.text()
-                rejectUnexpectedRedirect(rr, 'JSON refresh')
-                if (!rr.ok) {
-                  throw new PersonaAuthError('AUTH_FAILED', `JSON refresh failed (${rr.status}): ${sanitizeErrorText(rt.slice(0, 160), [currentRefreshToken ?? '', password])}`)
-                }
-                let rb: unknown = null
-                try { rb = rt ? JSON.parse(rt) : null } catch { rb = null }
-                const nextToken = rb ? getJsonPath(rb, tokenPath) : null
-                if (!nextToken) throw new PersonaAuthError('AUTH_FAILED', 'JSON refresh response missing access token.')
-                const nextRefresh = rb ? getJsonPath(rb, refreshTokenPath) : null
-                currentRefreshToken = nextRefresh ?? currentRefreshToken
-                writePersonaSessionFile(persona.sessionPath!, {
-                  headerType: 'bearer',
-                  value: nextToken,
-                  expiresAt: decodeJwtPayload(nextToken)?.exp ? decodeJwtPayload(nextToken)!.exp! * 1000 : undefined,
-                  adapterUsed: 'json',
-                  scrubTokens: [nextToken, currentRefreshToken ?? '', ...scrub],
-                })
-              } finally {
-                refreshInFlight = null
+            return runPersonaRefreshFlight(flightKey, async () => {
+              currentRefreshToken = latestPersonaRefreshToken(flightKey, currentRefreshToken)
+              const refreshTarget = await this.assertCredentialTarget(refreshUrl, persona.originAllowlist, 'JSON refresh URL')
+              const rr = await this.credentialFetch(
+                refreshUrl,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...credentialOriginHeaders(refreshUrl, config.headers) },
+                  body: JSON.stringify({ refresh_token: currentRefreshToken }),
+                },
+                refreshTarget,
+                refreshSignal,
+                this.timeoutMs,
+                tenantId,
+              )
+              const rt = await rr.text()
+              rejectUnexpectedRedirect(rr, 'JSON refresh')
+              if (!rr.ok) {
+                throw new PersonaAuthError('AUTH_FAILED', `JSON refresh failed (${rr.status}): ${sanitizeErrorText(rt.slice(0, 160), [currentRefreshToken ?? '', password])}`)
               }
-            })()
-            refreshInFlight = task
-            return task
+              let rb: unknown = null
+              try { rb = rt ? JSON.parse(rt) : null } catch { rb = null }
+              const nextToken = rb ? getJsonPath(rb, tokenPath) : null
+              if (!nextToken) throw new PersonaAuthError('AUTH_FAILED', 'JSON refresh response missing access token.')
+              const nextRefresh = rb ? getJsonPath(rb, refreshTokenPath) : null
+              currentRefreshToken = nextRefresh ?? currentRefreshToken
+              recordPersonaRefreshToken(flightKey, currentRefreshToken, runId)
+              writePersonaSessionFile(persona.sessionPath!, {
+                headerType: 'bearer',
+                value: nextToken,
+                expiresAt: decodeJwtPayload(nextToken)?.exp ? decodeJwtPayload(nextToken)!.exp! * 1000 : undefined,
+                adapterUsed: 'json',
+                scrubTokens: [nextToken, currentRefreshToken ?? '', ...scrub],
+              })
+            }, { runId })
           }
         : undefined
       const session = this.finishSession(persona.sessionPath, {
@@ -3556,7 +3455,9 @@ export class PersonaAuthManager {
     }
 
     // 3. Set-Cookie session (R4-H-17: apply auth-relevant cookie-name quality rule per pair).
-    const cookies = extractSetCookies(res.headers)
+    // CSRF pre-fetch cookies stay in the jar unless the login response overwrites them by name.
+    const loginCookies = extractSetCookies(res.headers)
+    const cookies = loginCookies.size > 0 ? new Map([...csrfCookies, ...loginCookies]) : loginCookies
     if (cookies.size > 0) {
       const cookieHeader = cookiesToHeader(cookies)
       const scrubTokens = extractScrubbableCookieMapNeedles(cookies)
@@ -3858,6 +3759,7 @@ export class PersonaAuthManager {
           scrubTokens: [bearerToken, ...storageTokens, ...interceptedBearer],
         }
       } else {
+        if (isOriginInScope(targetOrigin, persona.originAllowlist)) bindBearerToOrigin(headersByOrigin, targetOrigin, bearerToken)
         const imported = buildImportedBundle({ cookies: cookieRecords, headersByOrigin, storageByOrigin, allowlist: persona.originAllowlist, fallbackOrigin: loginTarget.url.origin })
         session = { ...imported.session, adapterUsed: 'form' }
         if (bearerToken) session.scrubTokens = [...new Set([...(session.scrubTokens ?? []), bearerToken, ...storageTokens, ...interceptedBearer])]
@@ -4263,7 +4165,7 @@ export class PersonaAuthManager {
       // the browser session (the legacy Cookie value is kept for single-header consumers).
       const imported = buildImportedBundle({
         cookies: cookieRecords,
-        headersByOrigin: new Map(),
+        headersByOrigin: bindBearerToOrigin(new Map(), isOriginInScope(targetOrigin, persona.originAllowlist) ? targetOrigin : null, bearerToken),
         storageByOrigin: await captureStorageSnapshot(page, persona.originAllowlist),
         allowlist: persona.originAllowlist,
         fallbackOrigin: (() => {
@@ -4357,10 +4259,13 @@ export class PersonaAuthManager {
         }
         const result = await this.authenticatePersona(storage, projectId, persona.id, runController.signal, runId)
         const reauthRefresh = result.refresh
-        const reloadSession = (): MintedPersonaSession | null => {
+        // Post-refresh reloads surface unexpected errors so PersonaSessionPool reports them through
+        // `onRefreshError` (persona.refresh_failed) instead of a silent `null` failure.
+        const reloadSession = (surfaceErrors = false): MintedPersonaSession | null => {
           try {
             return resolveRunPersonas(storage, projectId, [persona.id]).get(persona.handle)?.session ?? null
-          } catch {
+          } catch (err) {
+            if (surfaceErrors && !isPersonaRefreshCancellation(err, runController.signal)) throw err
             return null
           }
         }
@@ -4372,7 +4277,7 @@ export class PersonaAuthManager {
           if (effectiveSignal.aborted) return null
           if (reauthRefresh) await reauthRefresh(effectiveSignal)
           else await this.authenticatePersona(storage, projectId, persona.id, effectiveSignal, runId)
-          return reloadSession()
+          return reloadSession(true)
         }
         const onRefreshError = (err: unknown) => {
           if (err instanceof KillSwitchTrippedError || isPersonaRefreshCancellation(err, runController.signal)) return
@@ -4533,10 +4438,11 @@ export class PersonaAuthManager {
       }
       try {
         const authRes = await this.authenticatePersona(storage, opts.projectId, persona.id, controller.signal, scopeId)
-        const reloadSession = (): MintedPersonaSession | null => {
+        const reloadSession = (surfaceErrors = false): MintedPersonaSession | null => {
           try {
             return resolveRunPersonas(storage, opts.projectId, [persona.id]).get(persona.handle)?.session ?? null
-          } catch {
+          } catch (err) {
+            if (surfaceErrors && !isPersonaRefreshCancellation(err, controller.signal)) throw err
             return null
           }
         }
@@ -4559,7 +4465,7 @@ export class PersonaAuthManager {
           if (effectiveSignal.aborted) return null
           if (reauthRefresh) await reauthRefresh(effectiveSignal)
           else await this.authenticatePersona(storage, opts.projectId, persona.id, effectiveSignal, scopeId)
-          return reloadSession()
+          return reloadSession(true)
         }
         this.registerSession(persona.handle, {
           session: seeded,
