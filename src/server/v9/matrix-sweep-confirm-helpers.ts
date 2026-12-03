@@ -11,11 +11,11 @@ import { join } from 'node:path'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import type { HostCanaryMintRecord, IntraTenantRolePremise, RoleDefiningEffectKind, TenancyCanaryExchange } from '../kernel/index.ts'
-import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
+import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import { extractBaselineObjectIds } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import type { MatrixSweepHttpRequest, MatrixSweepHttpResponse } from './matrix-sweep.ts'
-import { materializeMultiParamPath } from './matrix-sweep-protocol-slots.ts'
+import { isTrpcPath, materializeMultiParamPath } from './matrix-sweep-protocol-slots.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { GridRoute } from './proxy-grid.ts'
 
@@ -39,6 +39,11 @@ export interface RbacConfirmTarget {
 const PARAM_SEG_RE = /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[[A-Za-z_][A-Za-z0-9_]*\])/
 const ORG_DELETE_RE = /(?:(?:delete|destroy|purge|remove)[_-]?org|org[_-]?(?:delete|destroy|purge|remove))/i
 const ORG_READ_PATH_RE = /^\/(?:api\/(?:v\d+\/)?)?(?:org|orgs|organization|organizations)(?:\/(?::[A-Za-z_]\w*|\{[^}]+\}|\[[^\]]+\]))?$/i
+const GQL_PATH_RE = /^\/(?:api\/)?(?:graphql|gql)$/i
+const GQL_ORG_QUERY_RE = /^(?:org|organization|organisation|currentOrg|currentOrganization|getOrganization|getOrg)$/i
+const GQL_VIEWER_QUERY_RE = /^(?:viewer|me|currentUser|session)$/i
+const ORG_ENTITY_RE = /^(?:org|organization|organisation)$/i
+const ORG_ID_FIELD_RE = /^(?:org_?id|organization_?id|organisation_?id)$/i
 const PRIV_SIBLING_RE = /(?:admin|owner|audit|billing|settings|secrets?|keys?|logs?|roles?|invites?|memberships?)/i
 const FORBIDDEN_WRAP_KEY_RE = /^(?:role|perm|admin|owner|priv|id|action|type)$/i
 const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim().toLowerCase() : '')
@@ -97,8 +102,76 @@ export function effectKindForOp(opKey: string, field: string): RoleDefiningEffec
   return 'role_change'
 }
 
+export const isOrgDeleteName = (raw: string | undefined): boolean => Boolean(raw && ORG_DELETE_RE.test(raw))
+
 export const isOrgDeleteLead = (lead: Pick<MissingRoleGuardLead, 'resource' | 'enclosingSymbol' | 'operationHint' | 'routeHint' | 'nextActionId'>, actionName?: string): boolean =>
   ORG_DELETE_RE.test(`${lead.resource ?? ''} ${lead.enclosingSymbol ?? ''} ${lead.operationHint ?? ''} ${lead.routeHint ?? ''} ${actionName ?? ''}`)
+
+export function isOrgDeleteSlot(slot: {
+  readonly slotId: string; readonly kind: string; readonly reason: string
+  readonly request: { readonly method: string; readonly pathTemplate: string; readonly operationKey: string }
+}): boolean {
+  if (slot.kind !== 'intra_tenant_role_premise') return false
+  if (ORG_DELETE_RE.test(`${slot.slotId} ${slot.request.operationKey} ${slot.reason}`)) return true
+  return slot.request.method.toUpperCase() === 'DELETE' && ORG_READ_PATH_RE.test(slot.request.pathTemplate.split('?')[0] ?? '')
+}
+
+export function resolveSlotSchemaMeta(
+  slot: { readonly slotId: string; readonly kind: string; readonly request: { readonly method: string; readonly path: string; readonly transport: string; readonly mutationFields?: readonly string[] } },
+  repoDir: string | null | undefined,
+  obligations?: readonly DataAccessObligation[],
+  policyLeads?: readonly MissingRoleGuardLead[],
+): { readonly wrapKey?: string; readonly language?: string } {
+  if (slot.request.transport === 'trpc' || slot.request.transport === 'graphql' || slot.request.transport === 'next-action' || isTrpcPath(slot.request.path)) return {}
+  const segs = (slot.request.path.split('?')[0] ?? '').split('/').filter(Boolean), last = segs[segs.length - 1] ?? ''
+  const ent = normStr(/^[0-9]+$|^[0-9a-f]{8,}|(?:_|-)org(?:_|-)/i.test(last) ? (segs[segs.length - 2] ?? '') : last).replace(/s$/, '')
+  const kindMatch = (o: DataAccessObligation) =>
+    (slot.kind === 'cross_tenant_secondary_fk' && o.kind === 'unverified_secondary_fk_binding')
+    || (slot.kind === 'permissive_mass_assignment' && o.kind === 'permissive_schema_mass_assignment')
+  const mutNorms = new Set((slot.request.mutationFields ?? []).map(f => normStr(f).replace(/[_-]/g, '').replace(/id$/, '')))
+  const fkHit = (o: DataAccessObligation) => mutNorms.size > 0 && o.secondaryFkFields.some(f => mutNorms.has(normStr(f).replace(/[_-]/g, '').replace(/id$/, '')))
+  const nonTrpc = (o: DataAccessObligation) => !/\btrpc\b/i.test(o.file)
+  const obl = obligations?.find(o => slot.slotId.includes(o.id))
+    ?? obligations?.find(o => kindMatch(o) && nonTrpc(o) && Boolean(ent) && normStr(o.model).replace(/s$/, '') === ent && fkHit(o))
+    ?? obligations?.find(o => kindMatch(o) && nonTrpc(o) && Boolean(ent) && normStr(o.model).replace(/s$/, '') === ent)
+    ?? obligations?.find(o => nonTrpc(o) && Boolean(ent) && normStr(o.model).replace(/s$/, '') === ent)
+  const lead = !obl ? policyLeads?.find(l => slot.slotId.includes(l.id) || (Boolean(ent) && normStr(l.resource).replace(/s$/, '') === ent)) : undefined
+  const file = obl?.file ?? lead?.file, model = obl?.model ?? lead?.resource, language = obl?.language ?? lead?.language
+  if (!file) return language ? { language } : {}
+  const meta = repoDir ? extractInputSchemaMetaFromFile(repoDir, file, model) : { keys: [] }
+  const fallbackWrap = !repoDir && language === 'ruby' && /_controller\.rb$/i.test(file) && isSafeWrapKey(model?.trim().toLowerCase()) ? model!.trim().toLowerCase() : undefined
+  const wrapKey = meta.wrapKey ?? fallbackWrap
+  return { ...(wrapKey ? { wrapKey } : {}), ...(language ? { language } : {}) }
+}
+
+function extractOrgIdFromJson(node: unknown, depth = 0): string | undefined {
+  if (depth > 6 || !node || typeof node !== 'object') return undefined
+  if (Array.isArray(node)) { for (const x of node) { const hit = extractOrgIdFromJson(x, depth + 1); if (hit) return hit } return undefined }
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (ORG_ID_FIELD_RE.test(k) && (typeof v === 'string' || typeof v === 'number') && String(v).trim()) return String(v).trim()
+    const hit = extractOrgIdFromJson(v, depth + 1); if (hit) return hit
+  }
+  return undefined
+}
+
+function kernelSupportsPeerOrgDeletePrivControl(): boolean {
+  const actionId = 'a'.repeat(40), origin = 'http://127.0.0.1'
+  const naHdrs = { 'next-action': actionId, accept: 'text/x-component', 'content-type': 'text/plain;charset=UTF-8' }
+  const okRsc = { status: 200, responseHeaders: { 'content-type': 'text/x-component' }, responseBody: '0:{"ok":true}\n' }
+  const priv = { exchangeId: 'cap_p', seq: 1, origin, method: 'POST', path: '/settings', requestHeaders: naHdrs, requestBody: '[]', ...okRsc, actorPersona: 'org_b_owner', actorTenant: 'org-b', actorRole: 'owner' }
+  const before = { exchangeId: 'cap_b', seq: 2, origin, method: 'GET', path: '/api/org', requestHeaders: { accept: 'application/json' }, status: 200, responseHeaders: { 'content-type': 'application/json' }, responseBody: '{"id":"org-a","name":"Org"}', responseJson: { id: 'org-a', name: 'Org' }, actorPersona: 'org_a_owner', actorTenant: 'org-a', actorRole: 'owner' }
+  const anon = { exchangeId: 'cap_n', seq: 3, origin, method: 'POST', path: '/settings', requestHeaders: naHdrs, requestBody: '[]', status: 401, responseHeaders: { 'content-type': 'application/json' }, responseBody: '{"error":"unauthenticated"}', responseJson: { error: 'unauthenticated' }, actorPersona: 'anon', actorTenant: 'public', actorRole: 'anon' }
+  const probe = { exchangeId: 'cap_m', seq: 4, origin, method: 'POST', path: '/settings', requestHeaders: naHdrs, requestBody: '[]', ...okRsc, actorPersona: 'org_a_member', actorTenant: 'org-a', actorRole: 'member' }
+  const after = { exchangeId: 'cap_a', seq: 5, origin, method: 'GET', path: '/api/org', requestHeaders: { accept: 'application/json' }, status: 404, responseHeaders: { 'content-type': 'application/json' }, responseBody: '{"error":"not_found"}', responseJson: { error: 'not_found' }, actorPersona: 'org_a_owner', actorTenant: 'org-a', actorRole: 'owner' }
+  return evaluateMatrixTenancyCorroboration({
+    kind: 'intra_tenant_rbac_bfla', vulnClass: 'bfla',
+    input: {
+      probeExchange: probe, privilegedControlExchange: priv, beforeReadExchange: before, afterReadExchange: after,
+      anonExchanges: [anon], transcript: [priv, before, anon, probe, after], targetTenant: 'org-a',
+      premise: { kind: 'role_defining_mutation', hostVerified: true, operationKey: `POST /settings#next-action:${actionId}`, effectKind: 'org_delete', requiredRole: 'owner', changedField: 'deleted' },
+    },
+  }).confirmed
+}
 
 function stripRangeHeaders(raw: Readonly<Record<string, string>>): Record<string, string> {
   const out: Record<string, string> = {}
@@ -161,13 +234,26 @@ export async function confirmOrgDeleteTarget(params: {
   readonly rec: SweepRecorderLike; readonly target: RbacConfirmTarget
   readonly routes: readonly GridRoute[]; readonly sdlOperations?: readonly GraphqlSdlOperation[]
   readonly personaLedger?: PersonaObjectLedger | null
-  readonly victimOwner: SweepActorProfile; readonly intraActor: SweepActorProfile; readonly anon: SweepActorProfile
+  readonly victimOwner: SweepActorProfile; readonly intraActor: SweepActorProfile
+  readonly crossAttacker?: SweepActorProfile | null; readonly anon: SweepActorProfile
   readonly encodeBody: (base: Record<string, unknown>, wrapKey?: string, extra?: Record<string, unknown>, isNa?: boolean) => string
   readonly recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void
+  readonly corroborate?: typeof evaluateMatrixTenancyCorroboration
 }): Promise<boolean> {
   const { rec, target, victimOwner, intraActor, anon } = params
   const tenantEntries = (params.personaLedger?.list() ?? []).filter(e => normTenant(e.tenant) === intraActor.tenant)
-  const orgId = tenantEntries.find(e => /org/i.test(e.entityKind) || /org/i.test(e.fieldName))?.resourceId
+  let orgId = tenantEntries.find(e => ORG_ENTITY_RE.test(e.entityKind) || ORG_ID_FIELD_RE.test(e.fieldName))?.resourceId
+    ?? tenantEntries.find(e => /org/i.test(e.entityKind) || /org/i.test(e.fieldName))?.resourceId
+  const gqlPath = params.routes.find(r => r.origin.toLowerCase() === target.origin.toLowerCase() && GQL_PATH_RE.test(r.pathTemplate.split('?')[0]?.trim() ?? ''))?.pathTemplate.split('?')[0]?.trim()
+    ?? ((params.sdlOperations?.length ?? 0) > 0 ? '/graphql' : null)
+  if (!orgId && gqlPath) {
+    const viewerField = (params.sdlOperations ?? []).find(s => s.type === 'Query' && GQL_VIEWER_QUERY_RE.test(s.field))?.field ?? 'viewer'
+    const vSent = await rec.send({ origin: target.origin, method: 'POST', path: gqlPath, headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify({ query: `{ ${viewerField} { id organizationId } }` }), principalId: victimOwner.id })
+    if (vSent && vSent.ex.status >= 200 && vSent.ex.status < 300) {
+      const refreshed = (params.personaLedger?.list() ?? []).filter(e => normTenant(e.tenant) === intraActor.tenant)
+      orgId = refreshed.find(e => ORG_ENTITY_RE.test(e.entityKind) || ORG_ID_FIELD_RE.test(e.fieldName))?.resourceId ?? extractOrgIdFromJson(vSent.ex.responseJson)
+    }
+  }
   const readCands: Array<{ method: string; path: string; body?: string }> = []
   const seen = new Set<string>()
   const addRb = (method: string, path: string, body?: string) => {
@@ -179,26 +265,33 @@ export async function confirmOrgDeleteTarget(params: {
     const mat = PARAM_SEG_RE.test(r.pathTemplate) ? materializeMultiParamPath(r.pathTemplate, orgId ?? null, tenantEntries) : r.pathTemplate
     if (mat) addRb('GET', mat)
   }
+  const gqlOrg = (params.sdlOperations ?? []).find(s => s.type === 'Query' && GQL_ORG_QUERY_RE.test(s.field))
+  if (gqlPath && orgId && (gqlOrg || params.routes.some(r => r.origin.toLowerCase() === target.origin.toLowerCase() && GQL_PATH_RE.test(r.pathTemplate.split('?')[0]?.trim() ?? '')))) {
+    const gqlField = gqlOrg?.field ?? 'organization'
+    addRb('POST', gqlPath, JSON.stringify({ query: `query OrgCheck($id: ID!) { ${gqlField}(id: $id) { id name } }`, variables: { id: orgId } }))
+  }
   if (orgId) {
     for (const p of [`/api/orgs/${encodeURIComponent(orgId)}`, `/api/organizations/${encodeURIComponent(orgId)}`, '/api/org']) addRb('GET', p)
-    const gqlOrg = (params.sdlOperations ?? []).find(s => s.type === 'Query' && /^(?:org|organization)$/i.test(s.field))
-    if (gqlOrg) addRb('POST', '/graphql', JSON.stringify({ query: `query OrgCheck($id: ID!) { ${gqlOrg.field}(id: $id) { id name } }`, variables: { id: orgId } }))
   } else {
     addRb('GET', '/api/org')
   }
   if (readCands.length === 0) return false
   const body = params.encodeBody(target.baseBody, target.wrapKey, undefined, target.isNextAction)
-  const privSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body, principalId: victimOwner.id })
+  const evaluate = params.corroborate ?? evaluateMatrixTenancyCorroboration
+  const peerEligible = Boolean(params.crossAttacker && params.crossAttacker.rank >= victimOwner.rank && params.crossAttacker.tenant !== victimOwner.tenant)
+  const privActor = peerEligible && (params.corroborate ? true : kernelSupportsPeerOrgDeletePrivControl()) ? params.crossAttacker! : victimOwner
+  const privSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body, principalId: privActor.id })
   if (!privSent || privSent.ex.status < 200 || privSent.ex.status >= 300) return false
 
   let beforeSent: { res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null = null
   let chosenRb: { method: string; path: string; body?: string } | null = null
-  for (const cand of readCands.slice(0, 6)) {
+  for (const cand of readCands.slice(0, 8)) {
     const rbHdrs = { accept: 'application/json', ...(cand.body ? { 'content-type': 'application/json' } : {}) }
     const sent = await rec.send({ origin: target.origin, method: cand.method, path: cand.path, headers: rbHdrs, ...(cand.body ? { body: cand.body } : {}), principalId: victimOwner.id })
     if (sent && sent.ex.status >= 200 && sent.ex.status < 300) {
       const dec = decodeProtocolRequest({ origin: target.origin, method: cand.method, path: cand.path, headers: rbHdrs, ...(cand.body ? { body: cand.body } : {}) })
-      if (dec.isReadOperation && !String(sent.res.bodyText ?? '').includes('"NOT_FOUND"')) { beforeSent = sent; chosenRb = cand; break }
+      const respDec = decodeProtocolResponse(dec, { status: sent.ex.status, ...(sent.res.headers ? { headers: sent.res.headers } : {}), ...(sent.res.bodyText !== undefined ? { body: sent.res.bodyText } : {}) })
+      if (dec.isReadOperation && respDec.outcome === 'ok' && respDec.hasSubstantiveData && !String(sent.res.bodyText ?? '').includes('"NOT_FOUND"')) { beforeSent = sent; chosenRb = cand; break }
     }
   }
   if (!beforeSent || !chosenRb) return false
@@ -216,7 +309,7 @@ export async function confirmOrgDeleteTarget(params: {
     kind: 'role_defining_mutation', hostVerified: true, operationKey: decodedProbe.operationKey,
     opId: decodedProbe.opId, effectKind: 'org_delete', requiredRole: target.requiredRole, changedField: 'deleted',
   }
-  const outcome = evaluateMatrixTenancyCorroboration({
+  const outcome = evaluate({
     kind: 'intra_tenant_rbac_bfla', vulnClass: target.vulnClass,
     input: {
       probeExchange: probeSent.ex, premise, privilegedControlExchange: privSent.ex,

@@ -74,10 +74,16 @@ const SECONDARY_FK_ALLOWED_NORM: ReadonlySet<string> = new Set([
   'projectid', 'teamid', 'organizationid', 'orgid', 'workspaceid', 'environmentid', 'folderid', 'documentid',
 ])
 const TENANT_SCOPE_KEYS: ReadonlySet<string> = new Set(['tenant', 'tenantid', 'org', 'orgid', 'organizationid', 'workspaceid'])
-
+const SNAKE_CASE_LANG_RE = /^(?:ruby|python|php)$/i
 const normKey = (raw: string): string => raw.trim().toLowerCase().replace(/[_-]/g, '')
 const normOrigin = (raw: string): string => raw.trim().toLowerCase()
-
+/** Normalize bare Prisma/ORM relation FKs (`project` -> `projectId`, `team` -> `team_id`). */
+export function normalizeSecondaryFkField(raw: string, opts?: { readonly language?: string; readonly isTrpc?: boolean; readonly existingKeys?: Iterable<string> }): string {
+  const f = raw.trim()
+  if (!f || PRIMARY_ID_KEYS.has(normKey(f)) || /(?:Id|_id)$/.test(f)) return f
+  if (opts?.existingKeys) { const want = `${normKey(f)}id`; for (const k of opts.existingKeys) if (normKey(k) === want && /(?:Id|_id)$/.test(k)) return k }
+  return !opts?.isTrpc && ((opts?.language && SNAKE_CASE_LANG_RE.test(opts.language)) || f.includes('_')) ? `${f}_id` : `${f}Id`
+}
 function singularize(raw: string): string {
   const s = raw.trim().toLowerCase().replace(/[^a-z0-9]/g, '')
   if (!s) return ''
@@ -88,9 +94,7 @@ function singularize(raw: string): string {
 }
 const canonicalEntity = (raw: string): string => { const b = singularize(raw); return ENTITY_ALIASES[b] ?? b }
 const stripLeadingMethod = (template: string): string => { const t = template.trim(), m = LEADING_METHOD_RE.exec(t); return m ? m[2]!.trim() : (t || '/') }
-
 export function isTrpcPath(path: string): boolean { return TRPC_PREFIX_RE.test(stripLeadingMethod(path).split('?')[0] ?? '') }
-
 /** True when a non-REST exemplar is a zero-arg list/viewer baseline seed (not a target-scoped read). */
 export function isBaselineSeedOnlyExemplar(exemplar: WireExemplar, req?: MatrixSweepRequest): boolean {
   const path = req?.pathTemplate ?? exemplar.pathTemplate
@@ -436,9 +440,9 @@ export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): vo
         if (!last || PARAM_TOKEN_RE.test(last) || GENERIC_SEG_RE.test(last)) continue
         wirePath = materializeMutatePath(clean, victimEntries); if (!wirePath) continue; routeEntity = canonicalEntity(last)
       }
-      const fkPairs: Array<{ field: string; entry: PersonaObjectEntry }> = []
+      const fkPairs: Array<{ field: string; entry: PersonaObjectEntry }> = [], ledgerKeys = victimEntries.map(e => e.fieldName)
       const pushFk = (field: string): void => { const hit = !fkPairs.some(p => normKey(p.field) === normKey(field)) ? resolveSecondaryFkValue(field, victimEntries) : undefined; if (hit) fkPairs.push({ field, entry: hit }) }
-      for (const o of input.obligations ?? []) if (o.kind === 'unverified_secondary_fk_binding' && (!isTrpcCreate || o.language === 'typescript') && canonicalEntity(o.model) === routeEntity) for (const f of o.secondaryFkFields) pushFk(f)
+      for (const o of input.obligations ?? []) if (o.kind === 'unverified_secondary_fk_binding' && (isTrpcCreate ? o.language === 'typescript' : !/\btrpc\b/i.test(o.file)) && canonicalEntity(o.model) === routeEntity) for (const f of o.secondaryFkFields) pushFk(normalizeSecondaryFkField(f, { language: o.language, isTrpc: isTrpcCreate, existingKeys: ledgerKeys }))
       let sawPostEx = false
       for (const ex of input.exemplars ?? []) {
         if (ex.method.toUpperCase() !== 'POST' || ex.pathTemplate !== clean) continue

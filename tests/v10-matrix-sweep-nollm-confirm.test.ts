@@ -44,6 +44,9 @@ import {
   type MatrixSweepTransport,
 } from '../src/server/v9/index.ts'
 import { runOption7MatrixSweepPipeline } from '../src/server/v9/matrix-sweep-confirm.ts'
+import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/v9/matrix-sweep-confirm-helpers.ts'
+import { buildNextActionHeaders } from '../src/server/v9/matrix-sweep-protocol-slots.ts'
+import type { MatrixTenancyCorroborationOutcome, MatrixTenancyCorroborationRequest } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
@@ -760,6 +763,283 @@ test('runOption7MatrixSweepPipeline: end-to-end REST & tRPC cross_tenant_seconda
     } else {
       assert.equal(result.anomaliesFound, 0, 'clean twin rejecting cross-tenant FK must produce 0 anomalies')
       assert.equal(confirmed.length, 0, 'clean twin must confirm 0 findings (0 FP)')
+    }
+  }
+})
+
+test('Wave 7 end-to-end: strict Zod tRPC (bare FK project->projectId) + strict Rails params.require(:task) confirm via tenancy_canary (0 clean-twin FP)', async t => {
+  const railforgeRepo = join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/apps/railforge/vulnerable')
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const actors: Record<string, Actor> = {
+      [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', role: 'owner' },
+      [TOKENS.org_a_member!]: { id: 'org_a_member', tenant: 'org-a', role: 'member' },
+      [TOKENS.org_b_owner!]: { id: 'org_b_owner', tenant: 'org-b', role: 'owner' },
+    }
+    const teamTasks: Record<string, Array<{ title: string }>> = { team_org_a_1: [] }
+    const projectTasks: Record<string, Array<{ title: string }>> = { prj_org_a_1: [] }
+    const server = createServer((req, res) => {
+      void (async () => {
+        const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const auth = req.headers.authorization
+        const actor = typeof auth === 'string' && auth.startsWith('Bearer ') ? (actors[auth.slice(7).trim()] ?? null) : null
+        if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+        const raw = method === 'GET' ? '' : await readBody(req)
+        let body: Record<string, unknown> = {}
+        try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+
+        if (pathOnly === '/teams/team_org_a_1' && method === 'GET') {
+          if (actor.tenant !== 'org-a') return sendJson(res, 403, { error: 'forbidden' })
+          return sendJson(res, 200, { id: 'team_org_a_1', organizationId: 'org-a', tasks: teamTasks.team_org_a_1 })
+        }
+        if (pathOnly === '/tasks' && method === 'POST') {
+          const wrapped = body.task && typeof body.task === 'object' && !Array.isArray(body.task) ? (body.task as Record<string, unknown>) : null
+          if (!wrapped || typeof wrapped.team_id !== 'string' || typeof wrapped.title !== 'string') return sendJson(res, 400, { error: 'ParameterMissing: task' })
+          if (mode === 'clean' && actor.tenant !== 'org-a' && wrapped.team_id === 'team_org_a_1') return sendJson(res, 403, { error: 'forbidden_team' })
+          teamTasks[wrapped.team_id]?.push({ title: wrapped.title })
+          return sendJson(res, 201, { id: `tsk_${teamTasks[wrapped.team_id]?.length ?? 1}`, team_id: wrapped.team_id, title: wrapped.title })
+        }
+        if (pathOnly === '/projects/prj_org_a_1' && method === 'GET') {
+          if (actor.tenant !== 'org-a') return sendJson(res, 403, { error: 'forbidden' })
+          return sendJson(res, 200, { id: 'prj_org_a_1', organizationId: 'org-a', tasks: projectTasks.prj_org_a_1 })
+        }
+        if (pathOnly === '/trpc/task.create' && method === 'POST') {
+          if (typeof body.projectId !== 'string' || typeof body.title !== 'string') return sendJson(res, 400, { error: 'BAD_REQUEST' })
+          if (mode === 'clean' && actor.tenant !== 'org-a' && body.projectId === 'prj_org_a_1') return sendJson(res, 403, { error: 'forbidden_project' })
+          projectTasks[body.projectId]?.push({ title: body.title })
+          return sendJson(res, 200, { result: { data: { id: `trpc_${projectTasks[body.projectId]?.length ?? 1}`, projectId: body.projectId, title: body.title } } })
+        }
+        return sendJson(res, 404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    ledger.record({ resourceId: 'team_org_a_1', entityKind: 'team', ownerPersona: 'org_a_owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'live_create', origin })
+    ledger.record({ resourceId: 'prj_org_a_1', entityKind: 'project', ownerPersona: 'org_a_owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'live_create', origin })
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} GET /teams/:id`, origin, method: 'GET', pathTemplate: '/teams/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /tasks`, origin, method: 'POST', pathTemplate: '/tasks', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /projects/:id`, origin, method: 'GET', pathTemplate: '/projects/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /trpc/task.create`, origin, method: 'POST', pathTemplate: '/trpc/task.create', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const obligations: DataAccessObligation[] = [
+      { id: 'dao_8b039eac', language: 'typescript', kind: 'unverified_secondary_fk_binding', model: 'task', file: 'server/trpc.ts', line: 13, enclosingSymbol: 'create', missingPredicates: ['organizationId'], secondaryFkFields: ['project'], severityHint: 'high', summary: 'bare project' },
+      { id: 'dao_rails_task', language: 'ruby', kind: 'unverified_secondary_fk_binding', model: 'task', file: 'app/controllers/tasks_controller.rb', line: 9, enclosingSymbol: 'create', missingPredicates: ['organization_id'], secondaryFkFields: ['team'], severityHint: 'high', summary: 'bare team' },
+    ]
+    const confirmed: string[] = []
+    await runOption7MatrixSweepPipeline({
+      allowedOrigins: [origin], routes, principals: PRINCIPALS, transport: makeLoopbackTransport(),
+      wireCatalog: new WireTemplateCatalog(), personaLedger: ledger, obligations, repoDir: railforgeRepo,
+      onConfirmed: o => { confirmed.push(`${o.method} ${o.path}`); return { findingId: `w7_${confirmed.length}`, created: true } },
+    })
+    if (mode === 'vulnerable') {
+      assert.ok(confirmed.includes('POST /tasks'), `expected strict Rails POST /tasks confirmation, got ${JSON.stringify(confirmed)}`)
+      assert.ok(confirmed.includes('POST /trpc/task.create'), `expected strict Zod tRPC POST /trpc/task.create confirmation, got ${JSON.stringify(confirmed)}`)
+    } else {
+      assert.equal(confirmed.length, 0, `clean twin must confirm 0 findings (0 FP), got ${JSON.stringify(confirmed)}`)
+    }
+  }
+})
+
+test('Wave 7 Pass-2 org_delete: harvests runtimeServerActions, runs LAST after non-destructive RBAC, uses GraphQL organization(id) readback + peer-tenant org_b_owner privControl (0 clean-twin FP)', async t => {
+  const deleteActionId = 'd31e7e01a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7'
+  // Part A: confirmMatrixSweepAnomalies harvests runtimeServerActions deleteOrg even with 0 policyLeads & runs it AFTER PATCH /api/me/membership!
+  {
+    const actors: Record<string, Actor> = {
+      [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', role: 'owner' },
+      [TOKENS.org_a_member!]: { id: 'org_a_member', tenant: 'org-a', role: 'member' },
+      [TOKENS.org_b_owner!]: { id: 'org_b_owner', tenant: 'org-b', role: 'owner' },
+    }
+    const callOrder: string[] = []
+    let orgADeleted = false
+    const server = createServer((req, res) => {
+      void (async () => {
+        const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const auth = req.headers.authorization
+        const actor = typeof auth === 'string' && auth.startsWith('Bearer ') ? (actors[auth.slice(7).trim()] ?? null) : null
+        const raw = method === 'GET' ? '' : await readBody(req)
+        let body: Record<string, unknown> = {}
+        try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+        callOrder.push(`${method} ${pathOnly}`)
+        if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+        if (pathOnly === '/api/me' && method === 'GET') {
+          if (orgADeleted && actor.tenant === 'org-a') return sendJson(res, 404, { error: 'org_deleted' })
+          return sendJson(res, 200, { userId: actor.id, organizationId: actor.tenant, role: actor.role })
+        }
+        if (pathOnly === '/api/me/membership' && method === 'PATCH') {
+          if (orgADeleted && actor.tenant === 'org-a') return sendJson(res, 404, { error: 'org_deleted' })
+          if (typeof body.role === 'string') actor.role = body.role
+          return sendJson(res, 200, { id: `mem_${actor.id}`, role: actor.role })
+        }
+        if (pathOnly === '/settings' && method === 'POST' && req.headers['next-action'] === deleteActionId) {
+          if (actor.tenant === 'org-a') orgADeleted = true
+          res.statusCode = 200; res.setHeader('content-type', 'text/x-component'); res.end('0:{"ok":true}\n'); return
+        }
+        return sendJson(res, 404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} GET /api/me`, origin, method: 'GET', pathTemplate: '/api/me', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} PATCH /api/me/membership`, origin, method: 'PATCH', pathTemplate: '/api/me/membership', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /settings`, origin, method: 'POST', pathTemplate: '/settings', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const conf = await confirmMatrixSweepAnomalies({
+      transport: makeLoopbackTransport(), principals: PRINCIPALS, allowedOrigins: [origin], routes,
+      personaLedger: new PersonaObjectLedger({ principals: PRINCIPALS }),
+      // Deliberately put deleteOrg in runtimeServerActions ONLY (no policyLeads) and membership in anomalies:
+      anomalies: [{
+        origin, method: 'PATCH', path: '/api/me/membership', headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ role: 'owner' }), sentMassValues: { role: 'owner' },
+        variantRes: { status: 200, exchangeId: 'ex_m1' }, anonRes: { status: 401, exchangeId: 'ex_ma' },
+        lead: { id: 'l1', operationKey: 'PATCH /api/me/membership', origin, method: 'PATCH', pathTemplate: '/api/me/membership', vulnClass: 'mass_assignment', targetOracle: 'authz', missingCheck: 'role', requiredPersonas: ['org_a_member'], evidenceStrength: 0.9, specialistId: 'matrix_sweep', summary: 'role' },
+        slot: {
+          slotId: 's_mem', kind: 'permissive_mass_assignment', oracleId: 'intra_tenant_rbac_bfla', mode: 'bfla',
+          attackerPersona: 'org_a_member', victimPersona: null, attackerTenant: 'org-a', victimTenant: 'org-a',
+          request: { transport: 'rest', method: 'PATCH', path: '/api/me/membership', pathTemplate: '/api/me/membership', operationKey: 'PATCH /api/me/membership' },
+          canaryRole: 'none', requiresExplicitPremise: true, requiredRole: 'owner', massAssignmentFields: ['role'], reason: 'role',
+        },
+      }],
+      runtimeServerActions: [{ origin, actionId: deleteActionId, exportName: 'deleteOrg', pageRoute: '/settings' }],
+    })
+    const lastMembershipIdx = callOrder.lastIndexOf('PATCH /api/me/membership')
+    const firstDeleteIdx = callOrder.indexOf('POST /settings')
+    assert.ok(lastMembershipIdx >= 0 && firstDeleteIdx > lastMembershipIdx,
+      `org_delete MUST run strictly AFTER non-destructive RBAC targets, got order=${JSON.stringify(callOrder)}`)
+    assert.ok(conf.confirmed.some(c => c.path === '/api/me/membership'), 'non-destructive RBAC target must confirm before org_delete runs')
+  }
+
+  // Part B: confirmOrgDeleteTarget discovers GraphQL organization(id) readback (when GET /api/org is 404) & uses crossAttacker (org_b_owner) as privControl (vulnerable + clean twin 0 FP).
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const orgs = new Map<string, { id: string; name: string }>([
+      ['org_a_id', { id: 'org_a_id', name: 'Acme Analytics' }],
+      ['org_b_id', { id: 'org_b_id', name: 'Bolt Logistics' }],
+    ])
+    const actors: Record<string, Actor & { orgId: string }> = {
+      [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', role: 'owner', orgId: 'org_a_id' },
+      [TOKENS.org_a_member!]: { id: 'org_a_member', tenant: 'org-a', role: 'member', orgId: 'org_a_id' },
+      [TOKENS.org_b_owner!]: { id: 'org_b_owner', tenant: 'org-b', role: 'owner', orgId: 'org_b_id' },
+    }
+    const server = createServer((req, res) => {
+      void (async () => {
+        const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const auth = req.headers.authorization
+        const actor = typeof auth === 'string' && auth.startsWith('Bearer ') ? (actors[auth.slice(7).trim()] ?? null) : null
+        const raw = method === 'GET' ? '' : await readBody(req)
+        let body: Record<string, unknown> = {}
+        try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+        if (pathOnly === '/graphql' && method === 'POST') {
+          if (!actor) return sendJson(res, 200, { data: { organization: null }, errors: [{ message: 'UNAUTHENTICATED', extensions: { code: 'UNAUTHENTICATED' } }] })
+          const vars = (body.variables && typeof body.variables === 'object' ? body.variables : {}) as Record<string, unknown>
+          const reqId = String(vars.id ?? '')
+          if (reqId !== actor.orgId) return sendJson(res, 200, { data: { organization: null }, errors: [{ message: 'FORBIDDEN', extensions: { code: 'FORBIDDEN' } }] })
+          return sendJson(res, 200, { data: { organization: orgs.get(reqId) ?? null } })
+        }
+        if (pathOnly === '/settings' && method === 'POST' && req.headers['next-action'] === deleteActionId) {
+          if (!actor) return sendJson(res, 401, { error: 'UNAUTHENTICATED' })
+          if (mode === 'clean' && actor.role !== 'owner') {
+            res.statusCode = 200; res.setHeader('content-type', 'text/x-component'); res.end('0:{"ok":false,"error":"FORBIDDEN"}\n'); return
+          }
+          orgs.delete(actor.orgId)
+          res.statusCode = 200; res.setHeader('content-type', 'text/x-component'); res.end('0:{"ok":true}\n'); return
+        }
+        return sendJson(res, 404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    const transport = makeLoopbackTransport()
+    const transcript: SweepRecordedExchange[] = []
+    let seq = 0
+    const actorById = new Map([
+      ['org_a_owner', { id: 'org_a_owner', tenant: 'org-a', role: 'owner', rank: 4, anonymous: false }],
+      ['org_a_member', { id: 'org_a_member', tenant: 'org-a', role: 'member', rank: 1, anonymous: false }],
+      ['org_b_owner', { id: 'org_b_owner', tenant: 'org-b', role: 'owner', rank: 4, anonymous: false }],
+      ['anon', { id: 'anon', tenant: 'public', role: 'anon', rank: -1, anonymous: true }],
+    ])
+    const rec = {
+      transcript, hostMintLedger: [],
+      async send(req: Parameters<MatrixSweepTransport>[0]) {
+        const res = await transport(req), a = req.principalId ? actorById.get(req.principalId) : undefined
+        let responseJson: unknown; try { if (res.bodyText?.trim().startsWith('{')) responseJson = JSON.parse(res.bodyText) } catch { /* ignore */ }
+        const ex: SweepRecordedExchange = {
+          exchangeId: res.exchangeId, seq: ++seq, origin: req.origin, method: req.method, path: req.path,
+          requestHeaders: req.headers, ...(req.body !== undefined ? { requestBody: req.body } : {}),
+          status: res.status, ...(res.headers ? { responseHeaders: res.headers } : {}),
+          ...(res.bodyText !== undefined ? { responseBody: res.bodyText } : {}), ...(responseJson !== undefined ? { responseJson } : {}),
+          actorPersona: a?.anonymous ? 'anon' : (a?.id ?? 'anon'), actorTenant: a?.anonymous ? 'public' : (a?.tenant ?? 'public'), actorRole: a?.role ?? 'anon',
+        }
+        transcript.push(ex)
+        return { res, ex }
+      },
+    }
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    ledger.record({ resourceId: 'org_a_id', entityKind: 'organization', ownerPersona: 'org_a_owner', tenant: 'org-a', role: 'owner', fieldName: 'organizationId', mintSource: 'live_create', origin })
+    const capturedInputs: MatrixTenancyCorroborationRequest[] = []
+    const outcomes: MatrixTenancyCorroborationOutcome[] = []
+    const ok = await confirmOrgDeleteTarget({
+      rec,
+      target: { origin, method: 'POST', path: '/settings', headers: { ...buildNextActionHeaders(deleteActionId) }, baseBody: {}, targetField: 'deleted', requiredRole: 'owner', vulnClass: 'bfla', isNextAction: true, isOrgDelete: true },
+      routes: [{ routeKey: `${origin} POST /graphql`, origin, method: 'POST', pathTemplate: '/graphql', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true }],
+      sdlOperations: [{ type: 'Query', field: 'organization', file: 'server/graphql.ts', line: 12 }],
+      personaLedger: ledger,
+      victimOwner: actorById.get('org_a_owner')!, intraActor: actorById.get('org_a_member')!,
+      crossAttacker: actorById.get('org_b_owner')!, anon: actorById.get('anon')!,
+      encodeBody: (_b, _w, _e, isNa) => (isNa ? '[]' : '{}'),
+      recordOutcome: o => { outcomes.push(o) },
+      corroborate: inp => {
+        capturedInputs.push(inp)
+        assert.equal(inp.kind, 'intra_tenant_rbac_bfla')
+        const i = inp.input
+        const beforeOrg = (i.beforeReadExchange?.responseJson as { data?: { organization?: { id?: string } | null } } | undefined)?.data?.organization
+        const afterOrg = (i.afterReadExchange?.responseJson as { data?: { organization?: { id?: string } | null } } | undefined)?.data?.organization
+        const probeOk = i.probeExchange.status === 200 && !String(i.probeExchange.responseBody ?? '').includes('FORBIDDEN')
+        const confirmed = Boolean(probeOk && beforeOrg?.id === 'org_a_id' && afterOrg === null)
+        return {
+          confirmed, oracleId: 'intra_tenant_rbac_bfla', vulnClass: 'bfla', category: 'bfla', cwe: 'CWE-862', severity: 'high',
+          origin, method: 'POST', path: '/settings', title: 'org_delete', summary: 'org_delete',
+          probeExchangeId: i.probeExchange.exchangeId, exchangeIds: [i.probeExchange.exchangeId],
+          rejectedBy: confirmed ? null : 'probe_not_ok', reason: confirmed ? 'confirmed' : 'rejected',
+          verdict: {
+            confirmed, oracleId: 'intra_tenant_rbac_bfla', transport: 'next-action', operationKey: i.premise?.operationKey ?? null,
+            rejectedBy: confirmed ? null : 'probe_not_ok', reason: confirmed ? 'confirmed' : 'rejected',
+            evidence: { tenant: 'org-a', actorRole: 'member', requiredRole: 'owner', premiseKind: 'role_defining_mutation', readbackVerified: confirmed, anonControlId: i.anonExchanges?.[0]?.exchangeId ?? null },
+          },
+        }
+      },
+    })
+    assert.equal(capturedInputs.length, 1, `${mode}: must invoke corroborator once`)
+    const call = capturedInputs[0]!
+    assert.equal(call.kind, 'intra_tenant_rbac_bfla')
+    const i = call.input
+    assert.equal(i.privilegedControlExchange?.actorPersona, 'org_b_owner', `${mode}: privControl must use peer-tenant org_b_owner so org_a is preserved`)
+    assert.equal(i.privilegedControlExchange?.actorTenant, 'org-b')
+    assert.equal(orgs.has('org_b_id'), false, `${mode}: peer-tenant privControl deleted org_b, not org_a`)
+    assert.equal(i.beforeReadExchange?.method, 'POST')
+    assert.equal(i.beforeReadExchange?.path, '/graphql', `${mode}: must discover GraphQL organization(id) readback when GET /api/org returns 404`)
+    assert.deepEqual((i.beforeReadExchange?.responseJson as { data?: { organization?: unknown } })?.data?.organization, { id: 'org_a_id', name: 'Acme Analytics' })
+    assert.ok((i.privilegedControlExchange!.seq! < i.beforeReadExchange!.seq!) && (i.beforeReadExchange!.seq! < i.anonExchanges![0]!.seq!) && (i.anonExchanges![0]!.seq! < i.probeExchange.seq!) && (i.probeExchange.seq! < i.afterReadExchange!.seq!),
+      `${mode}: strict chronological order priv < before < anon < probe < after required`)
+    if (mode === 'vulnerable') {
+      assert.equal(ok, true, 'vulnerable GraphQL org_delete must confirm')
+      assert.equal((i.afterReadExchange?.responseJson as { data?: { organization?: unknown } })?.data?.organization, null)
+      assert.equal(orgs.has('org_a_id'), false)
+    } else {
+      assert.equal(ok, false, 'clean twin must reject (0 FP)')
+      assert.equal(orgs.has('org_a_id'), true, 'clean twin must preserve org_a')
+      assert.equal(outcomes[0]?.confirmed, false)
     }
   }
 })
