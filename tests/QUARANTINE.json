@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 139,
-  "maxKernelVerdictQuarantinedCases": 22,
+  "maxQuarantinedCases": 131,
+  "maxKernelVerdictQuarantinedCases": 17,
   "entries": [
     {
       "file": "tests/arch-a1-engine.test.ts",
@@ -586,78 +586,6 @@
       "ownerStream": "triage-kernel-v7-floor-recipes",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-09",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0 receipt: an OOB callback confirms only when a cited exchange carried the delivered token",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:155:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0 receipt: boolean differential confirms a stable paired structural change",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:233:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0 receipt: boolean differential rejects one round, echo-only, nonce-only and 5xx",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:260:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "reason_only"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0 receipt: mode env is off/shadow/strict and defaults to strict",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:331:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "environment_or_harness"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0 receipt: timing confirms only a stable >3x probe separation",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:199:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0: a late pending_oob callback for an SSRF canary becomes a runtime_confirmed finding",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:508:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v7-proofreceipt.test.ts",
-      "testName": "M0: verifyReplaySpec and retestReplaySpec confirm through the receipt on a real replay",
-      "assertionLocation": "tests/v7-proofreceipt.test.ts:420:1",
-      "ownerStream": "triage-kernel-v7-proofreceipt",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-10",
-      "triageClass": "environment_or_harness"
-    },
-    {
-      "file": "tests/v7-publicness-oracle.test.ts",
-      "testName": "positive: genuine private cross-tenant reads still confirm (owner_id, email, canary, principal-bound author)",
-      "assertionLocation": "tests/v7-publicness-oracle.test.ts:96:1",
-      "ownerStream": "triage-kernel-v7-publicness-oracle",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-05",
       "triageClass": "verdict_tp_loss"
     },
     {
