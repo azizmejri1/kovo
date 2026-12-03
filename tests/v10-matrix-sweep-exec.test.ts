@@ -1259,3 +1259,121 @@ test('Wave 5 Zod-plausible POST/PATCH body synthesis without exemplar + policy-b
     }
   }
 })
+
+test('Next.js Server Action policy lead binding: matrix_sweep sends POST <pageRoute> with Next-Action + Accept: text/x-component (0 clean-twin FP)', async t => {
+  const deleteId = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const wireLog: Array<{ method: string; path: string; nextAction?: string; accept?: string; body: string }> = []
+    const server = createServer((req, res) => {
+      void (async () => {
+        const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const actor = actorOf(req)
+        const raw = method === 'GET' ? '' : await readBody(req)
+        const nextAction = typeof req.headers['next-action'] === 'string' ? req.headers['next-action'] : undefined
+        const accept = typeof req.headers.accept === 'string' ? req.headers.accept : undefined
+        wireLog.push({ method, path: pathOnly, ...(nextAction ? { nextAction } : {}), ...(accept ? { accept } : {}), body: raw })
+        if (pathOnly === '/settings' && method === 'POST' && nextAction === deleteId) {
+          res.setHeader('content-type', 'text/x-component')
+          if (!actor) { res.statusCode = 401; res.end('0:{"ok":false,"error":"UNAUTHENTICATED"}\n'); return }
+          if (mode === 'clean' && actor.role !== 'owner') { res.statusCode = 200; res.end('0:{"ok":false,"error":"FORBIDDEN"}\n'); return }
+          res.statusCode = 200; res.end('0:{"ok":true,"deleted":true}\n'); return
+        }
+        sendJson(res, 404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    const policyLeads: MissingRoleGuardLead[] = [{
+      id: 'rbac_delete_org', language: 'typescript', resource: 'server', file: 'server/actions.ts', line: 19,
+      enclosingSymbol: 'deleteOrg', operationHint: 'delete server (deleteOrg)', requiredRoles: ['owner'],
+      guardedSiblings: ['changeMemberRole'], confidence: 'medium', reason: 'privileged_sibling_divergence',
+      rolePremise: { kind: 'sibling_handler_premise', resource: 'server', operationHint: 'delete server (deleteOrg)', requiredRoles: ['owner'], file: 'server/actions.ts', line: 19, evidenceSummary: 'changeMemberRole enforces owner' },
+    }]
+    const res = await executeMatrixSweep({
+      enabled: true, allowedOrigins: [origin], principals: PRINCIPALS, transport: makeLoopbackTransport(),
+      routes: [{ routeKey: `${origin} POST /settings`, origin, method: 'POST', pathTemplate: '/settings', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true }],
+      policyLeads, runtimeServerActions: [{ origin, actionId: deleteId, exportName: 'deleteOrg', pageRoute: '/settings' }],
+    })
+    assert.ok(wireLog.some(w => w.method === 'POST' && w.path === '/settings' && w.nextAction === deleteId && w.accept === 'text/x-component' && w.body === '[]'),
+      `${mode}: expected Next-Action wire request on POST /settings, got ${JSON.stringify(wireLog)}`)
+    if (mode === 'vulnerable') {
+      assert.equal(res.anomaliesFound, 1, `vulnerable Next-Action twin must flag deleteOrg, got ${JSON.stringify(res.leadsProduced)}`)
+      assert.equal(res.leadsProduced[0]?.operationKey, `POST /settings#next-action:${deleteId}`)
+    } else {
+      assert.equal(res.anomaliesFound, 0, 'clean Next-Action twin returning RSC FORBIDDEN must yield 0 FP')
+    }
+  }
+})
+
+test('REST & tRPC cross_tenant_secondary_fk body-injection slots inject victim org-a FK IDs without path mangling (0 clean-twin FP)', async t => {
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const wireLog: Array<{ method: string; path: string; body: string }> = []
+    const server = createServer((req, res) => {
+      void (async () => {
+        const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const actor = actorOf(req)
+        const raw = method === 'GET' ? '' : await readBody(req)
+        wireLog.push({ method, path: pathOnly, body: raw })
+        if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+        let body: Record<string, unknown> = {}
+        try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+        if (pathOnly === '/tasks' && method === 'POST') {
+          const teamId = String(body.team_id ?? '')
+          if (mode === 'clean' && !teamId.includes(actor.tenant)) return sendJson(res, 403, { error: 'forbidden_team' })
+          return sendJson(res, 201, { id: 'tsk_rest_1', title: String(body.title ?? ''), team_id: teamId, organizationId: actor.tenant })
+        }
+        if (pathOnly === '/trpc/task.create' && method === 'POST') {
+          const projectId = String(body.projectId ?? '')
+          if (mode === 'clean' && !projectId.includes(actor.tenant)) return sendJson(res, 403, { error: 'forbidden_project' })
+          return sendJson(res, 200, { result: { data: { id: 'tsk_trpc_1', title: String(body.title ?? ''), projectId } } })
+        }
+        if (pathOnly === '/api/trpc/task.create' && method === 'POST') {
+          const inner = (body.json && typeof body.json === 'object' ? body.json : {}) as Record<string, unknown>
+          const projectId = String(inner.projectId ?? '')
+          if (mode === 'clean' && !projectId.includes(actor.tenant)) return sendJson(res, 403, { error: { json: { message: 'FORBIDDEN' } } })
+          return sendJson(res, 200, { result: { data: { json: { id: 'tsk_apitrpc_1', title: String(inner.title ?? ''), projectId } } } })
+        }
+        if (pathOnly === '/api/notes' && method === 'POST') {
+          // Safe endpoint that ignores caller organizationId and always scopes to actor.tenant -> must NEVER false-positive!
+          return sendJson(res, 201, { id: 'note_safe_1', title: String(body.title ?? ''), organizationId: actor.tenant })
+        }
+        return sendJson(res, 404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    ledger.record({ resourceId: 'team_org-a_7', entityKind: 'team', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner', fieldName: 'team_id', mintSource: 'live_create', origin })
+    ledger.record({ resourceId: 'prj_org-a_9', entityKind: 'project', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'live_create', origin })
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} POST /tasks`, origin, method: 'POST', pathTemplate: '/tasks', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /trpc/task.create`, origin, method: 'POST', pathTemplate: '/trpc/task.create', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /api/trpc/task.create`, origin, method: 'POST', pathTemplate: '/api/trpc/task.create', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /api/notes`, origin, method: 'POST', pathTemplate: '/api/notes', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const obligations: DataAccessObligation[] = [{
+      id: 'obl_task_team_fk', language: 'ruby', kind: 'unverified_secondary_fk_binding', model: 'task',
+      file: 'app/controllers/tasks_controller.rb', line: 9, enclosingSymbol: 'create',
+      missingPredicates: ['organization_id'], secondaryFkFields: ['team_id'], severityHint: 'high', summary: 'unverified team_id',
+    }]
+
+    const res = await executeMatrixSweep({ enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS, transport: makeLoopbackTransport(), personaLedger: ledger, obligations })
+    assert.ok(wireLog.some(w => w.path === '/tasks' && w.body.includes('"team_id":"team_org-a_7"')), `${mode}: REST POST /tasks must inject victim team_id without path mangling`)
+    assert.ok(wireLog.some(w => w.path === '/trpc/task.create' && w.body.includes('"projectId":"prj_org-a_9"')), `${mode}: plain tRPC POST /trpc/task.create must inject victim projectId`)
+    assert.ok(wireLog.some(w => w.path === '/api/trpc/task.create' && w.body.startsWith('{"json":') && w.body.includes('"projectId":"prj_org-a_9"')), `${mode}: SuperJSON /api/trpc/task.create must inject victim projectId`)
+    assert.ok(!res.leadsProduced.some(l => l.operationKey?.includes('/api/notes')), `${mode}: self-scoped POST /api/notes ignoring FK must never false-positive`)
+    if (mode === 'vulnerable') {
+      assert.ok(res.anomaliesFound >= 3, `vulnerable twin must flag REST + plain tRPC + SuperJSON tRPC secondary-FK creates, got ${res.anomaliesFound}`)
+    } else {
+      assert.equal(res.anomaliesFound, 0, `clean twin rejecting cross-tenant FK with 403 must yield 0 FP, got ${JSON.stringify(res.leadsProduced)}`)
+    }
+  }
+})
