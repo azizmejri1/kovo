@@ -388,7 +388,7 @@ The UI is a read-mostly projection of the store. It has no authority: the kill s
 | File | LOC | Role |
 |---|---:|---|
 | `scripts/benchmark-multihop.ts` | 3789 | Drives the **real** `Execution` against `benchmarks/multihop-saas/` and computes the Two-Side Confirmation, hop-depth funnel, TP/$ and TP/10m, and hardened-twin FPs |
-| `scripts/certify-v8.ts` | 3062 | Pure M2/M3/M4 scorecard aggregation |
+| `benchmarks/oss-multihop/run.ts` | 805 | OSS multi-hop grader; emits the M4 certification-aligned report (sealed recall, patch-retest closure, clean-control and worst-run precision gates). Replaces the retired standalone `certify-v8` scorecard CLI (Benchmarks v2 P2) |
 | `scripts/check-v8-contamination.ts` | 267 | Anti-contamination lint over `src/server/**` and `src/skills/**` |
 | `scripts/worker-gate.sh` | — | Pre-handoff gate: typecheck, contamination lint, dispatch-funnel invariant, confirmation-consistency invariant, … |
 

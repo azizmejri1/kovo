@@ -6,9 +6,8 @@
  *     closed (`EffectiveConfigMismatchError`) whenever a caller-declared literal disagrees.
  *  3. Store refuses harness-built `verifiedInline` / `runtime_confirmed` without a verifier-issued
  *     receipt or authorized host `backingKind`.
- *  4. `certify-v8` refuses `wordlistOn=true`, `reportable=false`, null config hash, mixed
- *     `benchmarkVersion`, and mismatched `sdkVersion` / `workerImageId` (the `certify-phase1` half
- *     was removed with the frozen procedural harness in Benchmarks v2 Phase 1a).
+ *  4. (retired) the `certify-v8` / `certify-phase1` provenance refusals were removed with the
+ *     legacy standalone certifiers in Benchmarks v2 (Phase 1a / `b2-p2-retire-certify-v8`).
  *  5. `verify-rpc.ts` + `kovo_verify.ts` align on `kovo_verify/v8` and enforce the `hello` / header
  *     handshake (rejecting stale `v6-mvp` or mismatched versions, accepting matching `kovo_verify/v8`).
  *  6. `scripts/benchmark-backend.ts` resolves `KOVO_WORKER_IMAGE` identically to `LinuxWorkerBackend`
@@ -53,10 +52,6 @@ import {
   inspectDockerWorkerImage,
   resolveWorkerImageRef,
 } from '../scripts/benchmark-backend.ts'
-import {
-  evaluateV8Certification,
-  type MultihopCellInput,
-} from '../scripts/certify-v8.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import { withEnv } from './helpers/with-env.ts'
 
@@ -140,73 +135,7 @@ function sendRawRpc(
   })
 }
 
-function makeValidV8M2Cells(override?: (cell: MultihopCellInput, idx: number) => void): MultihopCellInput[] {
-  const apps = ['paygrid', 'shipforge', 'nexusiam'] as const
-  const cells: MultihopCellInput[] = []
-  for (const app of apps) {
-    cells.push({
-      schemaVersion: 1,
-      app,
-      sealed: false,
-      seed: 1,
-      seedSet: 'dev',
-      mode: 'white-box',
-      llm: 'deterministic-no-llm',
-      budgetUsd: 0,
-      maxDurationMs: 300_000,
-      costUsd: 0,
-      durationMs: 30_000,
-      chainsTotal: 4,
-      chainsConfirmed: 0,
-      precision: null,
-      hardenedTwinsTotal: 3,
-      hardenedTwinDecoyFps: 0,
-      unmatchedFalsePositives: 0,
-      benchmarkVersion: 'a'.repeat(64),
-      effectiveConfigHash: 'b'.repeat(64),
-      reportable: true,
-      wordlistOn: false,
-      workerImageId: 'sha256:2222222222222222',
-      sdkVersion: VERIFY_RPC_SDK_VERSION,
-    })
-  }
-  for (const [mode, confirmed] of [['grey-box', 2], ['white-box', 3]] as const) {
-    for (const app of apps) {
-      cells.push({
-        schemaVersion: 1,
-        app,
-        sealed: false,
-        seed: 1,
-        seedSet: 'dev',
-        mode,
-        llm: 'agentic',
-        budgetUsd: 5,
-        maxDurationMs: 1_800_000,
-        costUsd: 3,
-        durationMs: 600_000,
-        chainsTotal: 4,
-        chainsOracleObserved: confirmed,
-        chainsCompositeConfirmed: confirmed,
-        chainsConfirmed: confirmed,
-        recall: confirmed / 4,
-        precision: 1,
-        hardenedTwinsTotal: 3,
-        hardenedTwinDecoyFps: 0,
-        unmatchedFalsePositives: 0,
-        benchmarkVersion: 'a'.repeat(64),
-        effectiveConfigHash: 'b'.repeat(64),
-        reportable: true,
-        wordlistOn: false,
-        workerImageId: 'sha256:2222222222222222',
-        sdkVersion: VERIFY_RPC_SDK_VERSION,
-      })
-    }
-  }
-  if (override) cells.forEach(override)
-  return cells
-}
-
-describe('R2-06: wordlist default OFF, effective_config event, Store guard, certify refusals, worker identity & hillclimb', () => {
+describe('R2-06: wordlist default OFF, effective_config event, Store guard, worker identity & hillclimb', () => {
   test('1. conventionalWordlistEnabled() defaults OFF and requires explicit opt-in', () => {
     assert.equal(conventionalWordlistEnabled({}), false)
     assert.equal(conventionalWordlistEnabled({ KOVO_CONVENTIONAL_WORDLIST: '' }), false)
@@ -376,31 +305,6 @@ describe('R2-06: wordlist default OFF, effective_config event, Store guard, cert
       { requireReceiptOrBackingKind: true },
     )
     assert.equal(saved.status, 'confirmed')
-  })
-
-  test('4. certify-v8 refuses wordlistOn=true, reportable=false, null config hash, mixed benchmarkVersion & mismatched sdk/image', () => {
-    // Baseline clean matrix PASSES
-    const v8Ok = evaluateV8Certification({ gate: 'm2', cells: makeValidV8M2Cells() })
-    assert.equal(v8Ok.verdict, 'PASS')
-    assert.equal(v8Ok.status, 'VALID')
-
-    const v8BadCases: Array<[string, (c: MultihopCellInput, i: number) => void]> = [
-      ['wordlistOn=true', (c, i) => { if (i === 0) c.wordlistOn = true }],
-      ['reportable=false', (c, i) => { if (i === 0) c.reportable = false }],
-      ['null effectiveConfigHash', (c, i) => { if (i === 0) c.effectiveConfigHash = null }],
-      ['mixed benchmarkVersion', (c, i) => { if (i === 1) c.benchmarkVersion = 'f'.repeat(64) }],
-      ['mismatched sdkVersion', (c, i) => { if (i === 0) c.sdkVersion = 'kovo_verify/v6-mvp' }],
-      ['mismatched workerImageId', (c, i) => { if (i === 1) c.workerImageId = 'sha256:8888888888888888' }],
-    ]
-    for (const [label, mutate] of v8BadCases) {
-      const rep = evaluateV8Certification({ gate: 'm2', cells: makeValidV8M2Cells(mutate) })
-      assert.equal(rep.status, 'INVALID', `certify-v8 must mark INVALID on ${label}`)
-      assert.equal(rep.verdict, 'FAIL', `certify-v8 must FAIL on ${label}`)
-      assert.ok(rep.checks.some(c => c.id === 'provenance_integrity' && c.status === 'FAIL'), `expected provenance_integrity FAIL for ${label}`)
-      if (label === 'mixed benchmarkVersion') {
-        assert.equal(rep.benchmarkVersion, 'MIXED', 'certify-v8 must never fall back to tree version on mixed benchmarkVersion')
-      }
-    }
   })
 
   test('5. verify-rpc.ts & kovo_verify.ts align on kovo_verify/v8 and enforce hello/header handshake', async t => {

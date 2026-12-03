@@ -1,13 +1,12 @@
 /**
  * Unit tests for Kovo v8 structured multi-hop funnel & telemetry extraction
- * (`scripts/benchmark-multihop.ts`) and end-to-end compatibility with
- * `scripts/certify-v8.ts` (`evaluateV8Certification`, `loadMultihopInputs`).
+ * (`scripts/benchmark-multihop.ts`).
  *
  * Docker-free: uses Node 24 built-in `node:sqlite` (`:memory:` and temp files).
  */
 
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -27,12 +26,6 @@ import {
   type MultihopRunTelemetry,
 } from '../scripts/benchmark-multihop.ts'
 import { emptySnapshotMeta } from '../scripts/benchmark-realistic.ts'
-import {
-  SCALING_TIERS,
-  evaluateV8Certification,
-  loadMultihopInputs,
-  normalizeCell,
-} from '../scripts/certify-v8.ts'
 
 function createKovoFixtureDb(path = ':memory:'): DatabaseSync {
   const db = new DatabaseSync(path)
@@ -593,7 +586,7 @@ describe('extractMultihopRunTelemetry (SQLite fixture extraction)', () => {
   })
 })
 
-describe('Markdown Telemetry Summary & certify-v8.ts compatibility', () => {
+describe('Markdown Telemetry Summary', () => {
   it('renders a compact ## Telemetry Summary section in benchmark-multihop.ts Markdown output', () => {
     const sampleTelemetry: MultihopRunTelemetry = {
       phaseTiming: {
@@ -659,148 +652,5 @@ describe('Markdown Telemetry Summary & certify-v8.ts compatibility', () => {
     assert.match(md, /v8 SDK Adoption/)
     assert.match(md, /deadEndReprobes=1 \(2\.50%\)/)
     assert.match(md, /`edge_binding_rejected` \(1\)/)
-  })
-
-  it('feeds benchmark-multihop.ts report & meta JSON directly into scripts/certify-v8.ts (M3 PASS and FAIL on waste > 5%) without field mismatches', () => {
-    const tempDir = mkdtempSync(join(tmpdir(), 'kovo-v8-certify-bridge-'))
-    try {
-      const devApps: readonly MultihopAppName[] = ['paygrid', 'shipforge', 'nexusiam']
-      const makeTel = (deadEndReprobes: number, totalPhaseBAssignments: number): MultihopRunTelemetry => ({
-        phaseTiming: {
-          codeAuditMs: 85_000,
-          floorMs: 50_000,
-          phaseBStartMs: 140_000,
-          firstChainDispatchMs: 145_000,
-          totalWallMs: 600_000,
-        },
-        scheduler: {
-          maxEffectiveConcurrency: 3,
-          workersStarted: 10,
-          workersCompleted: 10,
-          wallClockRotations: 1,
-          maxWorkerWallMs: 120_000,
-          totalPhaseBAssignments,
-          deadEndReprobes,
-          deadEndWastePct: totalPhaseBAssignments > 0
-            ? Math.round((deadEndReprobes / totalPhaseBAssignments) * 10_000) / 100
-            : 0,
-        },
-        capabilityLedger: {
-          nodesTotal: 12,
-          capabilityOnlyCount: 10,
-          sealedHandlesCount: 12,
-          causalEdgesCount: 6,
-          negativeEdgesPrunedCount: 2,
-          compositeReceiptsCount: 2,
-        },
-        v8SdkAdoption: {
-          kovoVerifyCalls: 4,
-          sealCapabilityCalls: 4,
-          hmacSignCalls: 1,
-          jwtSignCalls: 1,
-          awaitAsyncCalls: 1,
-          proveCompositeCalls: 2,
-          compositeConfirmed: 2,
-          topRejectReasons: [],
-        },
-      })
-
-      const buildM3FixtureCells = (deadEndReprobes: number, phaseBAssignments: number): MultihopCellReport[] => {
-        const floorTel = makeTel(0, 0)
-        const cells: MultihopCellReport[] = devApps.map(app => buildCellReport({
-          app,
-          seed: 1,
-          mode: 'white-box',
-          llm: 'deterministic-no-llm',
-          budgetUsd: 0,
-          maxDurationMs: 300_000,
-          costUsd: 0,
-          durationMs: 45_000,
-          confirmed34: 0,
-          confirmed56: 0,
-          telemetry: floorTel,
-        }))
-
-        const agenticTel = makeTel(deadEndReprobes, phaseBAssignments)
-        for (const seed of [1, 2, 3]) {
-          // $2/10m: 4/12 = 33.3%
-          const c2: Array<[number, number]> = [[2, 0], [1, 0], [1, 0]]
-          // $5/30m: 6/12 = 50.0%
-          const c5: Array<[number, number]> = [[2, 0], [1, 1], [2, 0]]
-          // $15/60m: 8/12 = 66.7% (3-4 hop: 5/6 = 83.3% >= 60%, 5-6 hop: 3/6 = 50.0% >= 35%)
-          const c15: Array<[number, number]> = [[2, 1], [2, 1], [1, 1]]
-
-          devApps.forEach((app, idx) => {
-            cells.push(
-              buildCellReport({
-                app, seed, mode: 'white-box', llm: 'agentic',
-                budgetUsd: SCALING_TIERS.t2_10m.budgetUsd,
-                maxDurationMs: SCALING_TIERS.t2_10m.maxDurationMs,
-                costUsd: 1.6, durationMs: 450_000,
-                confirmed34: c2[idx]![0], confirmed56: c2[idx]![1],
-                telemetry: agenticTel,
-              }),
-              buildCellReport({
-                app, seed, mode: 'white-box', llm: 'agentic',
-                budgetUsd: SCALING_TIERS.t5_30m.budgetUsd,
-                maxDurationMs: SCALING_TIERS.t5_30m.maxDurationMs,
-                costUsd: 3.5, durationMs: 1_000_000,
-                confirmed34: c5[idx]![0], confirmed56: c5[idx]![1],
-                telemetry: agenticTel,
-              }),
-              buildCellReport({
-                app, seed, mode: 'white-box', llm: 'agentic',
-                budgetUsd: SCALING_TIERS.t15_60m.budgetUsd,
-                maxDurationMs: SCALING_TIERS.t15_60m.maxDurationMs,
-                costUsd: 10.5, durationMs: 2_400_000,
-                confirmed34: c15[idx]![0], confirmed56: c15[idx]![1],
-                telemetry: agenticTel,
-              }),
-            )
-          })
-        }
-        return cells
-      }
-
-      // 1. Passing M3 report (1 / 40 = 2.5% <= 5.0% dead-end waste)
-      const passCells = buildM3FixtureCells(1, 40)
-      const passReport = buildMultihopReport(passCells, [], 'deadbeef1234')
-      const passJsonPath = join(tempDir, 'multihop-report-pass.json')
-      writeFileSync(passJsonPath, renderMultihopReport(passReport, 'json'), 'utf8')
-
-      const loadedPass = loadMultihopInputs([passJsonPath])
-      assert.equal(loadedPass.length, passCells.length)
-
-      // Verify normalizeCell preserves exact hopFunnel, costUsd, durationMs, and waste fields
-      const sampleAgentic = loadedPass.find(c => c.llm === 'agentic' && c.budgetUsd === 15)!
-      const norm = normalizeCell(sampleAgentic)
-      assert.equal(norm.costUsd, 10.5)
-      assert.equal(norm.durationMs, 2_400_000)
-      assert.equal(norm.phaseBAssignments, 40)
-      assert.equal(norm.deadEndReprobeCount, 1)
-      assert.equal(norm.deadEndReprobeWasteRate, 0.025)
-      assert.equal(norm.hopFunnel.totalChains, 4)
-      assert.equal(norm.hopFunnel.CompositeReceiptConfirmed, norm.chainsConfirmed)
-
-      const certPass = evaluateV8Certification({ gate: 'm3', cells: loadedPass })
-      assert.equal(certPass.verdict, 'PASS', JSON.stringify(certPass.failedChecks, null, 2))
-      assert.equal(certPass.waste.unmeasuredCells, 0)
-      assert.equal(certPass.waste.measuredCells, 27)
-      assert.equal(certPass.waste.wasteRate, 0.025)
-      assert.equal(certPass.checks.find(c => c.id === 'm3_dead_end_waste')?.status, 'PASS')
-
-      // 2. Failing M3 report when dead-end reprobe waste > 5% (4 / 40 = 10.0%)
-      const failCells = buildM3FixtureCells(4, 40)
-      const failReport = buildMultihopReport(failCells, [], 'deadbeef1234')
-      const failJsonPath = join(tempDir, 'multihop-report-fail.json')
-      writeFileSync(failJsonPath, renderMultihopReport(failReport, 'json'), 'utf8')
-
-      const certFail = evaluateV8Certification({ gate: 'm3', cells: loadMultihopInputs([failJsonPath]) })
-      assert.equal(certFail.verdict, 'FAIL')
-      assert.equal(certFail.waste.wasteRate, 0.1)
-      assert.ok(certFail.failedChecks.some(c => c.id === 'm3_dead_end_waste'))
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true })
-    }
   })
 })
