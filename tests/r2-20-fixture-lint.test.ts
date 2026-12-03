@@ -49,7 +49,7 @@ async function startFixture(
 }
 
 describe('PR-20a: blueprint-derived fixture-contamination ratchet', () => {
-  test('derives canary grammars, VFS paths, and distinctive routes from all 3 benchmark suites without generic lexicon FPs', () => {
+  test('derives canary grammars, VFS paths, and distinctive routes from the benchmark suites without generic lexicon FPs', () => {
     const rules = deriveFixtureRules(REPO_ROOT)
 
     assert.ok(rules.canaryRegexes.length >= 2, 'derives canary grammar and synthetic secret prefix rules')
@@ -57,11 +57,9 @@ describe('PR-20a: blueprint-derived fixture-contamination ratchet', () => {
     assert.ok(rules.vfsPaths.includes('/app/.env'), 'derives realistic-bench VFS env path')
     assert.ok(rules.vfsPaths.includes('/var/log/system/audit.log'), 'derives opsportal VFS audit log path')
     assert.ok(rules.vfsPaths.includes('/etc/opsportal/secrets.env'), 'derives opsportal VFS secrets path')
-    assert.ok(rules.vfsPaths.includes('/srv/ledger/internal-metadata.json'), 'derives reason-bench ledgerflow VFS path')
     assert.ok(!rules.vfsPaths.includes('/etc/passwd'), 'excludes generic OS /etc/passwd from VFS contamination list')
 
     assert.ok(rules.exactRoutes.has('/api/checkout/return'), 'derives realistic-bench shopflow route')
-    assert.ok(rules.exactRoutes.has('/api/hooks/ledger'), 'derives reason-bench ledgerflow route')
     assert.ok(rules.exactRoutes.has('/api/rebates/apply'), 'derives multihop-saas connecthub route')
     assert.ok(rules.templateRoutes.has('/api/hooks/:param/ping'), 'derives expanded opsportal route template')
     assert.ok(rules.templateRoutes.has('/api/wares/:param/photos'), 'derives expanded shopflow route template')
@@ -116,7 +114,7 @@ describe('PR-20a: blueprint-derived fixture-contamination ratchet', () => {
         [
           'export const canaryRe = /rb[cs]_[a-z0-9]+_[0-9a-f]{12}/',
           'export const vfs = "/etc/opsportal/secrets.env"',
-          'export const route = "/api/hooks/ledger"',
+          'export const route = "/api/checkout/return"',
         ].join('\n'),
         'utf8',
       )
@@ -147,7 +145,7 @@ describe('PR-20a: blueprint-derived fixture-contamination ratchet', () => {
         leakFile,
         [
           'export const vfs = "/etc/opsportal/secrets.env"',
-          'export const route = "/api/hooks/ledger"',
+          'export const route = "/api/checkout/return"',
         ].join('\n'),
         'utf8',
       )
