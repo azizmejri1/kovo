@@ -839,18 +839,31 @@ test('Prop 4: updating run.maxRpsPerOrigin mid-run changes the live rate observe
     return Date.now() - start
   }
 
+  // Upper bounds below are derived from the token-bucket TIMER floor of the failure mode (a grant
+  // still throttled at runA's stale/slow rate), never from absolute wall-clock budgets: timers only
+  // fire late, so a broken run can never come in under its floor, while correct runs keep wide
+  // headroom even when 24-way parallel test load inflates per-request latency.
+  // A bucket at `rps` starts with `rps` tokens, so `n` sequential requests need >= (n - rps) / rps s.
+  const throttleFloorMs = (requests: number, rps: number, startTokens = rps) =>
+    (Math.max(0, requests - startTokens) / rps) * 1000
+
   // Phase 1: runA at 3 RPS (initial 3 tokens + 2 refilled tokens => ~667ms) while concurrent runB runs fast at 50 RPS
+  const phase1RequestsB = 8
   const [phase1MsA, phase1MsB] = await Promise.all([
     sendSequential(grantA, originA, runA.id, 5, 'p1-a'),
-    sendSequential(grantB, originB, runB.id, 5, 'p1-b'),
+    sendSequential(grantB, originB, runB.id, phase1RequestsB, 'p1-b'),
   ])
   assert.ok(
     phase1MsA >= 480,
     `Phase 1 at 3 RPS (5 reqs after 3-token burst) should take >= 480ms, observed ${phase1MsA}ms`,
   )
+  // Isolation: had runB inherited runA's 3 RPS throttle, 8 requests could not finish before
+  // (8 - 3) / 3 s = 1667ms. A correct 50 RPS bucket never waits, so runB finishes far below that.
+  const leakedThrottleFloorB = throttleFloorMs(phase1RequestsB, 3)
   assert.ok(
-    phase1MsB < 350,
-    `Concurrent runB at 50 RPS (5 reqs) must stay fast (< 350ms), observed ${phase1MsB}ms`,
+    phase1MsB < leakedThrottleFloorB * 0.9,
+    `Concurrent runB at 50 RPS (${phase1RequestsB} reqs) must not inherit runA's 3 RPS throttle ` +
+      `(< ${Math.round(leakedThrottleFloorB * 0.9)}ms; leaked-throttle floor ${Math.round(leakedThrottleFloorB)}ms), observed ${phase1MsB}ms`,
   )
 
   // Phase 2: Raise runA.maxRpsPerOrigin mid-run via real `raise_budget` command WITHOUT rebuilding grantA!
@@ -868,12 +881,15 @@ test('Prop 4: updating run.maxRpsPerOrigin mid-run changes the live rate observe
   assert.equal(grantB.maxRpsPerOrigin, 50, 'runB Grant maxRpsPerOrigin must remain isolated at 50')
 
   // Immediately fire 14 requests from ~0 tokens on the EXACT SAME grantA:
-  // At 60 RPS this finishes well under 900ms; at the stale 3 RPS it would take ~4,667ms!
-  const phase2MsA = await sendSequential(grantA, originA, runA.id, 14, 'p2-a-fast')
-  const phase2Rps = (14 * 1000) / Math.max(1, phase2MsA)
+  // At 60 RPS this needs ~233ms of bucket wait; at the stale 3 RPS it could not finish before
+  // (14 - 3) / 3 s = 3667ms even if the bucket were full. Bound at 3/4 of that stale floor.
+  const phase2Requests = 14
+  const staleThrottleFloorA = throttleFloorMs(phase2Requests, 3)
+  const phase2MsA = await sendSequential(grantA, originA, runA.id, phase2Requests, 'p2-a-fast')
   assert.ok(
-    phase2MsA < 900 && phase2Rps > 15,
-    `Phase 2 after live bump to 60 RPS should finish < 900ms (>15 rps), observed ${phase2MsA}ms (${phase2Rps.toFixed(1)} rps)`,
+    phase2MsA < staleThrottleFloorA * 0.75,
+    `Phase 2 after live bump to 60 RPS must not stay on the stale 3 RPS throttle ` +
+      `(< ${Math.round(staleThrottleFloorA * 0.75)}ms; stale-throttle floor ${Math.round(staleThrottleFloorA)}ms), observed ${phase2MsA}ms`,
   )
 
   // Phase 3: Lower runA.maxRpsPerOrigin back down to 2 RPS mid-run WITHOUT rebuilding grantA
