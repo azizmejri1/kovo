@@ -169,6 +169,35 @@ function withSqlite<T>(dataDir: string, fn: (db: DatabaseSync) => T): T {
   }
 }
 
+/**
+ * The inventory success notice is NOT a settle signal for loader-derived UI: `useAction` sets the
+ * notice after `router.invalidate()`, yet the router commits fresh loader data in a React transition
+ * that paints ~10–20ms AFTER the notice (observed: notice "Unapproved 2 hosts…" with pill still
+ * "Approved 23" for one frame). Poll the loader-derived element until it settles on the expected
+ * value, then return its final text so callers keep their exact `assert.match`/`assert.equal`.
+ */
+async function settledText(page: Page, testId: string, expected: RegExp | string, timeoutMs = 10_000): Promise<string> {
+  const matches = (text: string) => (typeof expected === 'string' ? text.trim() === expected : expected.test(text))
+  const deadline = Date.now() + timeoutMs
+  let text = await page.getByTestId(testId).innerText()
+  while (!matches(text) && Date.now() < deadline) {
+    await delay(25)
+    text = await page.getByTestId(testId).innerText()
+  }
+  return text
+}
+
+/** Same as `settledText` but for element presence counts (e.g. a CTA that hides once loader data updates). */
+async function settledCount(page: Page, testId: string, expected: number, timeoutMs = 10_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  let count = await page.getByTestId(testId).count()
+  while (count !== expected && Date.now() < deadline) {
+    await delay(25)
+    count = await page.getByTestId(testId).count()
+  }
+  return count
+}
+
 describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Default Sync', { timeout: 120_000 }, () => {
   describe('Store transactional bulk inventory operations', () => {
     it('manual Inventory → Add host auto-approves first-party hosts and leaves third-party hosts under Needs approval', t => {
@@ -596,15 +625,15 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
       await page.getByTestId('batch-approve-selected').click()
       await page.getByText('Approved 4 hosts in project scope.').waitFor({ state: 'visible', timeout: 10_000 })
       assert.equal(await page.getByTestId('inventory-batch-bar').count(), 0, 'Batch bar clears after approval')
-      assert.match(await page.getByTestId('inventory-filter-approved').innerText(), /Approved\s*7/)
-      assert.equal((await page.getByTestId('approve-all-first-party').innerText()).trim(), 'Approve all first-party (16)')
+      assert.match(await settledText(page, 'inventory-filter-approved', /Approved\s*7/), /Approved\s*7/)
+      assert.equal((await settledText(page, 'approve-all-first-party', 'Approve all first-party (16)')).trim(), 'Approve all first-party (16)')
 
       // 3. Click Approve all first-party (16) -> 1 transaction approves all remaining first-party hosts
       await page.getByTestId('approve-all-first-party').click()
       await page.getByText('Approved 16 first-party hosts in project scope.').waitFor({ state: 'visible', timeout: 10_000 })
-      assert.match(await page.getByTestId('inventory-filter-approved').innerText(), /Approved\s*23/)
-      assert.match(await page.getByTestId('inventory-filter-needs_approval').innerText(), /Needs approval\s*5/)
-      assert.equal(await page.getByTestId('approve-all-first-party').count(), 0, 'Approve all first-party hides when 0 unapproved 1P remain')
+      assert.match(await settledText(page, 'inventory-filter-approved', /Approved\s*23/), /Approved\s*23/)
+      assert.match(await settledText(page, 'inventory-filter-needs_approval', /Needs approval\s*5/), /Needs approval\s*5/)
+      assert.equal(await settledCount(page, 'approve-all-first-party', 0), 0, 'Approve all first-party hides when 0 unapproved 1P remain')
 
       // 3b. Multi-select 2 approved hosts & click Unapprove selected
       for (const id of firstPartyIds.slice(0, 2)) {
@@ -612,8 +641,8 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
       }
       await page.getByTestId('batch-unapprove-selected').click()
       await page.getByText('Unapproved 2 hosts from project scope.').waitFor({ state: 'visible', timeout: 10_000 })
-      assert.match(await page.getByTestId('inventory-filter-approved').innerText(), /Approved\s*21/)
-      assert.match(await page.getByTestId('inventory-filter-needs_approval').innerText(), /Needs approval\s*7/)
+      assert.match(await settledText(page, 'inventory-filter-approved', /Approved\s*21/), /Approved\s*21/)
+      assert.match(await settledText(page, 'inventory-filter-needs_approval', /Needs approval\s*7/), /Needs approval\s*7/)
 
       // 4. Filter to Third-party, Select all visible (5), Remove selected via confirm dialog
       await page.getByTestId('inventory-filter-third_party').click()
@@ -624,8 +653,8 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
       await page.getByTestId('confirm-bulk-remove').waitFor({ state: 'visible', timeout: 5_000 })
       await page.getByTestId('confirm-bulk-remove').click()
       await page.getByText('Removed 5 hosts from project inventory.').waitFor({ state: 'visible', timeout: 10_000 })
-      assert.match(await page.getByTestId('inventory-filter-all').innerText(), /All\s*23/)
-      assert.match(await page.getByTestId('inventory-filter-third_party').innerText(), /Third-party\s*0/)
+      assert.match(await settledText(page, 'inventory-filter-all', /All\s*23/), /All\s*23/)
+      assert.match(await settledText(page, 'inventory-filter-third_party', /Third-party\s*0/), /Third-party\s*0/)
 
       assert.deepEqual(pageErrors, [], `Unexpected browser pageerror(s): ${pageErrors.join('; ')}`)
     })
