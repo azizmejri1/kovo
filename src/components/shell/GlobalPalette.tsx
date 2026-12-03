@@ -12,6 +12,7 @@ import type { IconName } from '../run/icons.tsx'
 import { runStatusLabel } from '../run/meta.ts'
 import { Button } from '../ui/button.tsx'
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog.tsx'
+import type { ShellUpdateStatus } from './UpdateAvailablePill.tsx'
 
 const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
 const MINUTE_MS = 60_000
@@ -103,6 +104,8 @@ export interface ShellWorkspaceData {
   recentRuns: ShellRecentRun[]
   hasModel: boolean
   poolHealth: PoolHealth
+  /** Cached GitHub release check (null/absent while unknown or disabled). */
+  updateStatus?: ShellUpdateStatus | null
 }
 
 interface GlobalCommand {

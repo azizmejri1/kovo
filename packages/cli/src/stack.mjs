@@ -12,9 +12,10 @@ import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CliError, parseIntOption } from './util.mjs'
-import { CLI_VERSION, DEFAULT_IMAGE_TAG, IMAGE_TAG_RE, imagesForTag } from './version.mjs'
-import { checkHealth, mintPairingLink, normalizeServerUrl, resolveHome, writeSession, TOKEN_RE } from './rpc.mjs'
+import { httpRequest } from './http.mjs'
+import { CliError, parseIntOption, redactSecrets } from './util.mjs'
+import { CLI_VERSION, DEFAULT_IMAGE_TAG, IMAGE_TAG_RE, compareVersions, imagesForTag } from './version.mjs'
+import { checkHealth, listWorkspace, mintPairingLink, normalizeServerUrl, resolveConnection, resolveHome, writeSession, TOKEN_RE } from './rpc.mjs'
 
 const ASSETS_DIR = fileURLToPath(new URL('../assets/', import.meta.url))
 export const BUNDLED_COMPOSE = join(ASSETS_DIR, 'docker-compose.yml')
@@ -240,7 +241,7 @@ async function readContainerBootstrap(ctx, config) {
   return res.code === 0 && TOKEN_RE.test(secret) ? secret : null
 }
 
-async function waitForHealth(ctx, conn, timeoutSec) {
+export async function waitForHealth(ctx, conn, timeoutSec) {
   const deadline = ctx.now() + timeoutSec * 1000
   let last
   for (;;) {
@@ -390,6 +391,7 @@ export async function cmdStatus(ctx, flags) {
     if (composeError) ctx.out(`Compose   : ${composeError}`)
     for (const s of services) ctx.out(`  ${s.service.padEnd(13)} ${s.state}${s.health ? ` (${s.health})` : ''}  ${s.status}`)
     ctx.out(`Health    : ${conn.origin}/health -> ${health.ok ? 'ok' : health.status || health.error || 'unreachable'}`)
+    await maybePrintUpdateHint(ctx, flags, config.tag)
   }
   return health.ok ? 0 : 1
 }
@@ -437,5 +439,212 @@ export async function cmdLogin(ctx, flags) {
     ctx.out(`  ${pairing.url}`)
     if (sessionFile) ctx.err(`[kovo] CLI session saved to ${sessionFile} (mode 0600).`)
   }
+  return 0
+}
+
+// --- `kovo upgrade` + passive update hint ---------------------------------------------------------
+
+export const RELEASES_LATEST_API = 'https://api.github.com/repos/kovo-sh/kovo/releases/latest'
+export const UPGRADE_COMMAND = 'npx @kovo-sh/cli@latest upgrade'
+const ACTIVE_RUN_STATUSES = new Set(['running', 'queued'])
+const RELEASE_TAG_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+
+/** `-1 | 0 | 1` with SemVer prerelease ordering at the core-version tie (`0.0.7-rc.1 < 0.0.7`). */
+export function compareReleaseTags(a, b) {
+  const core = compareVersions(a, b)
+  if (core !== 0) return core
+  const preA = String(a).includes('-')
+  const preB = String(b).includes('-')
+  return preA === preB ? 0 : preA ? -1 : 1
+}
+
+/**
+ * Latest published Kovo release tag (`vX.Y.Z`) from the public GitHub API, or null. One anonymous
+ * GET (no tokens, no telemetry), hard `timeoutMs` deadline, never throws.
+ */
+export async function fetchLatestReleaseTag(ctx, { timeoutMs = 1_500 } = {}) {
+  const request = ctx.request ?? httpRequest
+  let timer
+  const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs) })
+  const attempt = (async () => {
+    try {
+      const res = await request(RELEASES_LATEST_API, {
+        method: 'GET',
+        headers: { accept: 'application/vnd.github+json', 'user-agent': 'kovo' },
+        timeoutMs,
+      })
+      if (res.status !== 200 || String(res.text ?? '').length > 512 * 1024) return null
+      const body = JSON.parse(res.text)
+      const tag = typeof body?.tag_name === 'string' ? body.tag_name.trim() : ''
+      if (body?.draft === true || body?.prerelease === true || !RELEASE_TAG_RE.test(tag)) return null
+      return tag.startsWith('v') ? tag : `v${tag}`
+    } catch {
+      return null
+    }
+  })()
+  try {
+    return await Promise.race([attempt, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Whether the passive update hint may hit the network. Opt-outs: `--json`, `KOVO_DISABLE_UPDATE_CHECK=1`,
+ * `KOVO_OFFLINE=1`. Without an injected `ctx.latestRelease`, the real lookup only runs for interactive
+ * terminals (never in CI, pipes, or `node --test`).
+ */
+function updateHintEnabled(ctx, flags) {
+  if (flags.json) return false
+  const env = ctx.env ?? {}
+  if (env.KOVO_DISABLE_UPDATE_CHECK === '1' || process.env.KOVO_DISABLE_UPDATE_CHECK === '1') return false
+  if (env.KOVO_OFFLINE === '1') return false
+  if (typeof ctx.latestRelease === 'function') return true
+  return Boolean(process.stdout.isTTY) && !process.env.NODE_TEST_CONTEXT && !env.CI
+}
+
+/** 1-line non-blocking "newer release available" hint for text-mode `doctor` / `status` / `upgrade`. */
+export async function maybePrintUpdateHint(ctx, flags, currentTag) {
+  if (!updateHintEnabled(ctx, flags)) return null
+  let latest = null
+  try {
+    latest = typeof ctx.latestRelease === 'function' ? await ctx.latestRelease() : await fetchLatestReleaseTag(ctx)
+  } catch {
+    return null
+  }
+  if (typeof latest !== 'string' || !RELEASE_TAG_RE.test(latest)) return null
+  const current = RELEASE_TAG_RE.test(String(currentTag ?? '')) ? String(currentTag) : DEFAULT_IMAGE_TAG
+  if (compareReleaseTags(latest, current) <= 0) return null
+  const tag = latest.startsWith('v') ? latest : `v${latest}`
+  ctx.err(`[kovo] Update available: Kovo ${tag} (you have ${current.startsWith('v') ? current : `v${current}`}) — run \`${UPGRADE_COMMAND}\``)
+  return tag
+}
+
+function activeRuns(workspace) {
+  const seen = new Map()
+  for (const run of [...workspace.recentRuns, ...workspace.projects.map(p => p?.latestRun)]) {
+    if (run && typeof run.id === 'string' && ACTIVE_RUN_STATUSES.has(run.status)) seen.set(run.id, { id: run.id, status: run.status })
+  }
+  return [...seen.values()]
+}
+
+/**
+ * Ask the running server whether any scan is running/queued. Never throws: a stopped stack reports
+ * `{ reachable: false }`, and an unauthenticated/failed lookup reports `{ checked: false, reason }`.
+ * Session: KOVO_TOKEN > saved session.json for this URL > the container's local session (local stack).
+ */
+export async function detectActiveScans(ctx, config, flags = {}) {
+  let conn
+  try {
+    conn = flags.url ? { url: normalizeServerUrl(flags.url), origin: normalizeServerUrl(flags.url) } : { url: config.url, origin: config.origin }
+  } catch (error) {
+    return { reachable: false, checked: false, reason: redactSecrets(error?.message ?? error), active: [] }
+  }
+  const health = await checkHealth(ctx, conn, { timeoutMs: 3_000 })
+  if (!health.ok) return { reachable: false, checked: true, reason: 'not running', active: [] }
+  let token
+  try {
+    token = resolveConnection(ctx, { url: conn.url, home: config.home }).token
+  } catch {
+    token = undefined
+  }
+  if (!token && !flags.url) {
+    try {
+      token = await readContainerSessionToken(ctx, config)
+    } catch {
+      token = undefined
+    }
+  }
+  if (!token) return { reachable: true, checked: false, reason: 'not signed in', active: [] }
+  try {
+    const workspace = await listWorkspace(ctx, { ...conn, token })
+    return { reachable: true, checked: true, active: activeRuns(workspace) }
+  } catch (error) {
+    return { reachable: true, checked: false, reason: redactSecrets(error?.message ?? error).slice(0, 200), active: [] }
+  }
+}
+
+/**
+ * `kovo upgrade`: refuse while scans are active (unless --force), refresh the CLI-managed stack files
+ * (compose + seccomp; `.env`, compose.override.yml, and Docker volumes are never touched), always pull
+ * the pinned kovo + kovo-worker images, recreate the containers with `docker compose up -d`, and wait
+ * for /health. Kovo never updates itself from inside the container.
+ */
+export async function cmdUpgrade(ctx, flags) {
+  const home = resolveHome(ctx, flags.dir)
+  const config = resolveStackConfig(ctx, home, flags, { forUp: true })
+  const timeoutSec = parseIntOption('timeout', flags.timeout ?? '180', { min: 1, max: 3600 })
+  const log = flags.json ? () => {} : ctx.err
+  requireStack(config)
+  const previousTag = readState(home).tag ?? null
+
+  const version = await ctx.runner('docker', ['compose', 'version', '--short'], {})
+  if (version.code !== 0) throw dockerFailure('`docker compose version`', version)
+
+  const scans = await detectActiveScans(ctx, config, flags)
+  if (scans.active.length) {
+    if (!flags.force) {
+      throw new CliError('Active scan(s) in progress — wait until they finish or re-run with --force', {
+        hint: `${scans.active.length} run(s) ${scans.active.map(r => `${r.id} (${r.status})`).join(', ')}. Upgrading restarts Kovo and interrupts them.`,
+      })
+    }
+    log(`[kovo] --force: upgrading with ${scans.active.length} active scan(s); they will be interrupted.`)
+  } else if (scans.reachable && !scans.checked) {
+    log(`[kovo] Could not check for active scans (${scans.reason}); continuing.`)
+  }
+
+  if (!flags.tag) await maybePrintUpdateHint(ctx, flags, DEFAULT_IMAGE_TAG)
+
+  const files = materializeStack(home, { now: ctx.now })
+  for (const backup of files.backups) log(`[kovo] Backed up your edited stack file to ${backup}`)
+  writeAtomic(stackPaths(home).pin, renderPinFile(config))
+  writeState(home, { tag: config.tag, port: config.port, bind: config.bind, project: config.project, kovoImage: config.kovoImage, workerImage: config.workerImage })
+
+  const pulled = []
+  for (const image of [config.kovoImage, config.workerImage]) {
+    log(`[kovo] Pulling ${image} ...`)
+    const res = await ctx.runner('docker', ['pull', image], { stdio: flags.json ? 'pipe' : 'inherit' })
+    if (res.code !== 0) throw dockerFailure(`docker pull ${image}`, res)
+    pulled.push(image)
+  }
+  log(`[kovo] Recreating containers in ${home} (data volumes kept) ...`)
+  const up = await compose(ctx, config, ['up', '-d', '--no-build', '--remove-orphans'])
+  if (up.code !== 0) throw dockerFailure('`docker compose up -d`', up)
+
+  let healthy = null
+  if (flags.wait !== false) {
+    log(`[kovo] Waiting for ${config.url}/health (timeout ${timeoutSec}s) ...`)
+    const health = await waitForHealth(ctx, { url: config.url, origin: config.origin }, timeoutSec)
+    if (!health.ok) {
+      throw new CliError(`Kovo did not become healthy within ${timeoutSec}s after upgrading to ${config.tag} (last: ${health.status || health.error || 'no response'}).`, {
+        hint: 'Inspect `kovo logs --service kovo`; roll back with `kovo upgrade --tag <previous tag>`.',
+      })
+    }
+    healthy = true
+  }
+
+  const summary = {
+    dir: home,
+    url: config.origin,
+    from: previousTag,
+    tag: config.tag,
+    kovoImage: config.kovoImage,
+    workerImage: config.workerImage,
+    pulled,
+    files,
+    healthy,
+    activeScans: { checked: scans.checked, count: scans.active.length },
+    forced: Boolean(flags.force && scans.active.length),
+  }
+  if (flags.json) {
+    ctx.out(JSON.stringify(summary, null, 2))
+    return 0
+  }
+  ctx.out('')
+  ctx.out(`  ${healthy ? 'Upgraded' : 'Upgrading'} Kovo to ${config.tag}${previousTag && previousTag !== config.tag ? ` (from ${previousTag})` : ''}`)
+  ctx.out(`  URL        : ${config.origin}${healthy ? '' : '  (starting — check `kovo status`)'}`)
+  ctx.out(`  Images     : ${config.kovoImage}, ${config.workerImage}`)
+  ctx.out(`  Stack dir  : ${home} (.env and data volumes kept)`)
+  ctx.out('')
   return 0
 }

@@ -1,7 +1,7 @@
 // `kovo doctor`: structured PASS/WARN/FAIL diagnostics for the local Kovo stack.
 import { existsSync, readFileSync } from 'node:fs'
 import { checkHealth, resolveHome } from './rpc.mjs'
-import { BUNDLED_COMPOSE, BUNDLED_SECCOMP, compose, resolveStackConfig, stackPaths } from './stack.mjs'
+import { BUNDLED_COMPOSE, BUNDLED_SECCOMP, compose, maybePrintUpdateHint, resolveStackConfig, stackPaths } from './stack.mjs'
 import { table } from './util.mjs'
 import { MIN_NODE_VERSION, compareVersions } from './version.mjs'
 
@@ -177,6 +177,8 @@ export async function runDoctor(ctx, flags) {
     }
     ctx.out('')
     ctx.out(ok ? 'kovo doctor: all required checks passed.' : 'kovo doctor: required checks failed.')
+    // Informational only: never changes the exit code and stays silent when offline.
+    await maybePrintUpdateHint(ctx, flags, config.tag)
   }
   return ok ? 0 : 1
 }

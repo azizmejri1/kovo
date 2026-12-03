@@ -18,6 +18,7 @@ Requirements: Node.js >= 20.11 and Docker with the Compose v2 plugin.
 | Command | What it does |
 | --- | --- |
 | `kovo up [--port 8000] [--bind 127.0.0.1] [--tag vX.Y.Z] [--pull] [--no-wait] [--timeout 180] [--json]` | Writes `docker-compose.yml` and `docker/chromium-seccomp.json` into the Kovo home, pulls the pinned `kovo` and `kovo-worker` images, starts the stack, waits for `/health`, and prints a sign-in link. |
+| `kovo upgrade [--tag vX.Y.Z] [--force] [--url <url>] [--no-wait] [--timeout 180] [--json]` | Upgrades an existing stack in place. Run it as `npx @kovo-sh/cli@latest upgrade` to get the newest release. It refuses while a scan is running or queued (unless you pass `--force`), refreshes the stack files, always pulls the pinned `kovo` and `kovo-worker` images, recreates the containers, and waits for `/health`. |
 | `kovo down [--volumes]` | Stops the stack. Your data volumes are kept unless you pass `--volumes`. |
 | `kovo status [--url <url>] [--json]` | Shows `docker compose ps` and the `/health` result. |
 | `kovo logs [--service kovo\|docker-proxy] [--follow] [--tail <n>]` | Shows or follows container logs. |
@@ -97,9 +98,26 @@ to the scanned environment, and calls `kovo_verify_fix`. `KOVO_MCP_POLL_MS` sets
 | `KOVO_URL` | saved session, or `http://127.0.0.1:8000` | Kovo server for `scan`, `runs`, and `login`. |
 | `KOVO_TOKEN` | saved session | Owner session token (64 hex characters) for a remote server. |
 | `KOVO_PORT`, `KOVO_BIND_HOST` | `8000`, `127.0.0.1` | Port and bind address for `kovo up`. |
+| `KOVO_DISABLE_UPDATE_CHECK` | unset | Set to `1` to turn off the update hint in `kovo doctor` / `kovo status`. |
 
-`kovo up` never touches the Docker volumes, `.env`, or `compose.override.yml` in the Kovo home. If
-you edit one of the CLI-managed stack files, it is backed up before the CLI resyncs it.
+`kovo up` and `kovo upgrade` never touch the Docker volumes, `.env`, or `compose.override.yml` in the Kovo
+home. If you edit one of the CLI-managed stack files, it is backed up before the CLI resyncs it.
+
+## Upgrading
+
+```sh
+npx @kovo-sh/cli@latest upgrade      # recommended
+docker compose up -d --pull always   # Compose-only installs (run in the directory with docker-compose.yml)
+```
+
+`kovo upgrade` targets the release that matches the CLI version, so run it with `@latest`. It checks
+the running server for active scans first and stops with exit code 1 if any are running or queued.
+Pass `--force` to upgrade anyway, which interrupts those scans. To roll back, run
+`kovo upgrade --tag <previous tag>`.
+
+In text mode, `kovo doctor` and `kovo status` print a one-line hint when a newer release exists. The
+check is one anonymous GitHub API request with a 1.5 s limit. It never changes the exit code and
+stays silent when you are offline, use `--json`, run in CI, or pipe the output.
 
 ## Security and provenance
 
