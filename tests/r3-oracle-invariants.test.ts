@@ -27,6 +27,7 @@ import {
   type BooleanDifferentialRound,
   type ImpactStep,
 } from '../src/server/oracle-invariants.ts'
+import { verifyBooleanArmBaseParity } from '../src/server/kernel/support/boolean-pair.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 const memberAcme: ActorIdentity = { handle: 'member_a', role: 'member', tenant: 'acme', auth: 'cookie', sameSite: 'Lax' }
@@ -414,6 +415,112 @@ describe('R3-C-4: boolean-differential and status-boolean base-value binding', (
     assert.equal(bound.ok, true)
     assert.equal(bound.baseValue, 'widget')
     assert.equal(bound.trueArm, 'armA')
+  })
+
+  test('Cut C5f: boolean-differential XML & cross-carrier fail-closed guards (ASCII U+0130, >64KB, CDATA/DOCTYPE/PI, self-closing, duplicate)', () => {
+    const mkXmlArm = (xml: string, opts?: { pathAndQuery?: string; headers?: Record<string, string>; rows?: string[] }) => ({
+      status: 200,
+      method: 'POST',
+      origin: 'https://app.example.test',
+      persona: 'viewer_a',
+      pathAndQuery: opts?.pathAndQuery ?? '/api/xml-items',
+      requestHeaders: { 'content-type': 'application/xml', ...(opts?.headers ?? {}) },
+      requestBody: xml,
+      json: { rows: opts?.rows ?? ['a', 'b'] },
+    })
+
+    // Valid XML with leading <?xml ...?> prolog + Unicode U+0130 (İ) before <id> must preserve exact offsets and confirm
+    const validRound: BooleanDifferentialRound = {
+      baseline: mkXmlArm('<?xml version="1.0"?><req><note>\u0130\u0130\u0130</note><ID>42</ID></req>'),
+      control: mkXmlArm('<?xml version="1.0"?><req><note>\u0130\u0130\u0130</note><ID>42 AND 317=317</ID></req>'),
+      probe: mkXmlArm('<?xml version="1.0"?><req><note>\u0130\u0130\u0130</note><ID>42 AND 317=713</ID></req>', { rows: [] }),
+    }
+    const validRes = assessBooleanDifferential({ param: 'id', rounds: [validRound, validRound] })
+    assert.equal(validRes.satisfied, true, validRes.reason)
+
+    // Fail-closed XML smuggling variants must all reject with base_binding
+    const failVariants: Array<[string, BooleanDifferentialRound]> = [
+      ['self-closing + query cross-carrier', {
+        baseline: mkXmlArm('<req><id/></req>', { pathAndQuery: '/api/xml-items?id=42' }),
+        control: mkXmlArm('<req><id/></req>', { pathAndQuery: '/api/xml-items?id=42%20AND%20317%3D317' }),
+        probe: mkXmlArm('<req><id/></req>', { pathAndQuery: '/api/xml-items?id=42%20AND%20317%3D713', rows: [] }),
+      }],
+      ['self-closing + header fallback', {
+        baseline: mkXmlArm('<req><id/></req>', { headers: { id: '42' } }),
+        control: mkXmlArm('<req><id/></req>', { headers: { id: '42 AND 317=317' } }),
+        probe: mkXmlArm('<req><id/></req>', { headers: { id: '42 AND 317=713' }, rows: [] }),
+      }],
+      ['self-closing + duplicate tag', {
+        baseline: mkXmlArm('<req><id/><id>42</id></req>'),
+        control: mkXmlArm('<req><id/><id>42 AND 317=317</id></req>'),
+        probe: mkXmlArm('<req><id/><id>42 AND 317=713</id></req>', { rows: [] }),
+      }],
+      ['CDATA construct', {
+        baseline: mkXmlArm('<req><![CDATA[x]]><id>42</id></req>'),
+        control: mkXmlArm('<req><![CDATA[x]]><id>42 AND 317=317</id></req>'),
+        probe: mkXmlArm('<req><![CDATA[x]]><id>42 AND 317=713</id></req>', { rows: [] }),
+      }],
+      ['DOCTYPE construct', {
+        baseline: mkXmlArm('<!DOCTYPE r><req><id>42</id></req>'),
+        control: mkXmlArm('<!DOCTYPE r><req><id>42 AND 317=317</id></req>'),
+        probe: mkXmlArm('<!DOCTYPE r><req><id>42 AND 317=713</id></req>', { rows: [] }),
+      }],
+      ['non-leading PI', {
+        baseline: mkXmlArm('<req><?pi x?><id>42</id></req>'),
+        control: mkXmlArm('<req><?pi x?><id>42 AND 317=317</id></req>'),
+        probe: mkXmlArm('<req><?pi x?><id>42 AND 317=713</id></req>', { rows: [] }),
+      }],
+      ['raw nested < inside element', {
+        baseline: mkXmlArm('<req><id>42<x/></id></req>'),
+        control: mkXmlArm('<req><id>42<x/> AND 317=317</id></req>'),
+        probe: mkXmlArm('<req><id>42<x/> AND 317=713</id></req>', { rows: [] }),
+      }],
+      ['oversize >64KB XML body', {
+        baseline: mkXmlArm(`<req><pad>${'a'.repeat(66000)}</pad><id>42</id></req>`),
+        control: mkXmlArm(`<req><pad>${'a'.repeat(66000)}</pad><id>42 AND 317=317</id></req>`),
+        probe: mkXmlArm(`<req><pad>${'a'.repeat(66000)}</pad><id>42 AND 317=713</id></req>`, { rows: [] }),
+      }],
+    ]
+    for (const [label, round] of failVariants) {
+      const bind = verifyBooleanTriangleBinding({ baseline: round.baseline!, armA: round.control, armB: round.probe, param: 'id', requireNamedParam: true })
+      assert.equal(bind.ok, false, `${label}: expected fail-closed rejection`)
+      assert.equal(bind.code, 'base_binding', `${label}: expected base_binding code, got ${bind.code}`)
+      assert.equal(assessBooleanDifferential({ param: 'id', rounds: [round, round] }).satisfied, false, `${label}: assessBooleanDifferential must reject`)
+    }
+
+    // Opus R1 Blocker 1: `{`/`[`-prefixed raw form smuggling (`{}&id=1` vs `{}&id=999`) + non-scalar JSON/header guards
+    const jsonPrefixBind = verifyBooleanTriangleBinding({
+      baseline: { status: 200, method: 'POST', origin: 'https://app.example.test', persona: 'viewer_a', pathAndQuery: '/api/items?id=42', requestBody: '{}&id=1', json: { rows: ['a', 'b'] } },
+      armA: { status: 200, method: 'POST', origin: 'https://app.example.test', persona: 'viewer_a', pathAndQuery: '/api/items?id=42%20AND%20317%3D317', requestBody: '{}&id=1', json: { rows: ['a', 'b'] } },
+      armB: { status: 200, method: 'POST', origin: 'https://app.example.test', persona: 'viewer_a', pathAndQuery: '/api/items?id=42%20AND%20317%3D713', requestBody: '{}&id=999', json: { rows: [] } },
+      param: 'id',
+      requireNamedParam: true,
+    })
+    assert.equal(jsonPrefixBind.ok, false)
+    assert.equal(jsonPrefixBind.code, 'base_binding')
+
+    const nonScalarJsonBind = verifyBooleanTriangleBinding({
+      baseline: { status: 200, method: 'POST', origin: 'https://app.example.test', persona: 'viewer_a', pathAndQuery: '/api/items', requestJson: { id: { nested: 1 } }, json: { rows: ['a'] } },
+      armA: { status: 200, method: 'POST', origin: 'https://app.example.test', persona: 'viewer_a', pathAndQuery: '/api/items', requestJson: { id: { nested: 1 } }, json: { rows: ['a'] } },
+      armB: { status: 200, method: 'POST', origin: 'https://app.example.test', persona: 'viewer_a', pathAndQuery: '/api/items', requestJson: { id: { nested: 2 } }, json: { rows: [] } },
+      param: 'id',
+      requireNamedParam: true,
+    })
+    assert.equal(nonScalarJsonBind.ok, false)
+    assert.equal(nonScalarJsonBind.code, 'base_binding')
+
+    const nonStringHdrBind = verifyBooleanTriangleBinding({
+      baseline: { status: 200, method: 'GET', origin: 'https://app.example.test', persona: 'viewer_a', pathAndQuery: '/api/items', requestHeaders: { id: 42 as unknown as string }, json: { rows: ['a'] } },
+      armA: { status: 200, method: 'GET', origin: 'https://app.example.test', persona: 'viewer_a', pathAndQuery: '/api/items', requestHeaders: { id: '42 AND 317=317' }, json: { rows: ['a'] } },
+      armB: { status: 200, method: 'GET', origin: 'https://app.example.test', persona: 'viewer_a', pathAndQuery: '/api/items', requestHeaders: { id: '42 AND 317=713' }, json: { rows: [] } },
+      param: 'id',
+      requireNamedParam: true,
+    })
+    assert.equal(nonStringHdrBind.ok, false)
+    assert.equal(nonStringHdrBind.code, 'base_binding')
+
+    // Opus R1 Blocker 2: standalone empty-base regex backtracking with `#` inside quoted string
+    assert.equal(verifyBooleanArmBaseParity({ controlValue: "'a'='a#'x", variantValue: "'a'='b#'x" }).ok, false)
   })
 
   test('oracle-invariants.ts keeps zero dynamic new RegExp calls and removes raw concatenated booleanRequestTruth', () => {
