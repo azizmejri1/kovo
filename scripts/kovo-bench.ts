@@ -116,6 +116,8 @@ class UsageError extends Error {}
 type Flags = Record<string, string | true>
 
 const BOOLEAN_FLAGS = new Set(['dry-run', 'summary', 'append', 'json', 'help'])
+/** Flags that may repeat; repeated values accumulate comma-joined (`--target a --target b` == `--target a,b`). */
+const REPEATABLE_FLAGS = new Set(['target'])
 
 export function parseFlags(argv: readonly string[]): Flags {
   const flags: Flags = {}
@@ -129,7 +131,8 @@ export function parseFlags(argv: readonly string[]): Flags {
     }
     const value = argv[i + 1]
     if (value === undefined || value.startsWith('--')) throw new UsageError(`--${key} requires a value`)
-    flags[key] = value
+    const prev = flags[key]
+    flags[key] = REPEATABLE_FLAGS.has(key) && typeof prev === 'string' ? `${prev},${value}` : value
     i++
   }
   return flags
@@ -223,6 +226,17 @@ export interface TargetPlan {
    * profiles whose name or model contains it stay in the cell Store. Unset keeps every enabled profile.
    */
   profileFilter?: string
+  /**
+   * Agentic cells: per-cell LLM cassette (`--record-cassettes` / `--playback-cassettes`), handed to the `kovo scan`
+   * child as `KOVO_LLM_CASSETTE_RECORD` / `KOVO_LLM_CASSETTE_PLAYBACK` (path only; turn contents are never printed).
+   */
+  cassette?: CellCassette
+}
+
+export interface CellCassette {
+  mode: 'record' | 'playback'
+  /** Absolute `<dir>/<safeTargetId>.jsonl`. */
+  path: string
 }
 
 export interface RunPlan {
@@ -325,6 +339,47 @@ export function agenticProfileFilter(flags: Flags, env: NodeJS.ProcessEnv = proc
   return raw ? raw : undefined
 }
 
+/**
+ * Target pin: `--target` (repeatable, comma-separated) wins over `$KOVO_BENCH_TARGETS`; case-insensitive substrings
+ * matched against `targetId`. Unset/blank means every target.
+ */
+export function targetFilters(flags: Flags, env: NodeJS.ProcessEnv = process.env): string[] | undefined {
+  const raw = str(flags, 'target') ?? env.KOVO_BENCH_TARGETS
+  const subs = [...new Set((raw ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean))]
+  return subs.length > 0 ? subs : undefined
+}
+
+/**
+ * Keeps cases whose `targetId` contains any filter substring. Fails fast when the pin matches nothing, or when one of
+ * several substrings matches nothing (a typo would otherwise silently shrink the run).
+ */
+export function filterCasesByTarget(cases: readonly EvalCase[], filters: readonly string[], label: string): EvalCase[] {
+  const ids = [...new Set(cases.map((c) => c.targetId))]
+  const dead = filters.filter((f) => !ids.some((id) => id.toLowerCase().includes(f)))
+  if (dead.length > 0) {
+    throw new UsageError(`--target ${dead.join(',')} matches no ${label} target (known: ${ids.join(', ') || 'none'})`)
+  }
+  return cases.filter((c) => filters.some((f) => c.targetId.toLowerCase().includes(f)))
+}
+
+/** File-name-safe target id (also the per-cell output-dir slug). */
+export function safeTargetId(targetId: string): string {
+  return targetId.replace(/[^A-Za-z0-9_.-]+/g, '_')
+}
+
+/**
+ * Cassette mode: `--record-cassettes <dir>` / `$KOVO_BENCH_CASSETTE_RECORD_DIR` records live agentic turns;
+ * `--playback-cassettes <dir>` / `$KOVO_BENCH_CASSETTE_PLAYBACK_DIR` replays them at $0 LLM. The two are exclusive.
+ */
+export function cassetteSelection(flags: Flags, env: NodeJS.ProcessEnv = process.env): { mode: CellCassette['mode']; dir: string } | undefined {
+  const record = (str(flags, 'record-cassettes') ?? env.KOVO_BENCH_CASSETTE_RECORD_DIR)?.trim()
+  const playback = (str(flags, 'playback-cassettes') ?? env.KOVO_BENCH_CASSETTE_PLAYBACK_DIR)?.trim()
+  if (record && playback) throw new UsageError('--record-cassettes and --playback-cassettes are mutually exclusive (check KOVO_BENCH_CASSETTE_*_DIR)')
+  if (record) return { mode: 'record', dir: resolve(record) }
+  if (playback) return { mode: 'playback', dir: resolve(playback) }
+  return undefined
+}
+
 export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env, probe: CommandProbe = probeCommand): { plan: RunPlan; cases: EvalCase[] } {
   const suite = parseSuite(need(flags, 'suite'))
   // `--tier` defaults to the suite's own tier; an explicit one must agree with it.
@@ -354,6 +409,8 @@ export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env,
     cases = cases.filter((c) => c.id === only || c.targetId === only || c.appId === only)
     if (cases.length === 0) throw new UsageError(`--case ${only} matches no ${split} case in ${suite}`)
   }
+  const pins = targetFilters(flags, env)
+  if (pins) cases = filterCasesByTarget(cases, pins, `${split} ${suite}`)
   let excludedApps: string[] = []
   if (split === 'frozen_heldout' && suite === 'multihop-v2') excludedApps = listMultihopApps().filter((a) => !a.supportsSeed).map((a) => a.app)
   if (split === 'frozen_heldout' && suite === 'mechanism-kit') excludedApps = loadMechanismKitManifest().apps.filter((a) => a.runtime.kind === 'source-only').map((a) => a.id)
@@ -362,7 +419,7 @@ export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env,
   const targets: TargetPlan[] = []
   for (const [targetId, tcases] of groupTargets(cases)) {
     for (const mode of modes) {
-      const slug = targetId.replace(/[^A-Za-z0-9_.-]+/g, '_')
+      const slug = safeTargetId(targetId)
       const outputDir = join(outRoot, `${slug}.${mode}`)
       const first = tcases[0]
       const base = { targetId, caseCount: tcases.length, cleanTarget: tcases.every((c) => c.isCleanTwin), mode, outputDir }
@@ -391,6 +448,11 @@ export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env,
   if (modelSource) for (const t of targets) if (t.mode === 'agentic') t.modelSource = modelSource
   const profileFilter = agenticProfileFilter(flags, env)
   if (profileFilter) for (const t of targets) if (t.mode === 'agentic') t.profileFilter = profileFilter
+  const cassettes = cassetteSelection(flags, env)
+  if (cassettes) {
+    if (!modes.includes('agentic')) throw new UsageError(`--${cassettes.mode}-cassettes applies to agentic cells only; pass --mode agentic (or both)`)
+    for (const t of targets) if (t.mode === 'agentic') t.cassette = { mode: cassettes.mode, path: join(cassettes.dir, `${safeTargetId(t.targetId)}.jsonl`) }
+  }
   return {
     cases,
     plan: { schema: 'kovo-bench-plan/v1', tier, suite, split, modes, seed, heldoutSaltPresent: saltPresent, frontDoor: FRONT_DOOR_CLI, frontDoorNodeFlags: FRONT_DOOR_NODE_FLAGS, targets, excludedApps },
@@ -599,6 +661,11 @@ function terminateLiveChildren(): void {
 export function agenticPreflight(targets: readonly TargetPlan[], probe: CommandProbe = probeCommand): string | null {
   const agentic = targets.filter((t) => t.mode === 'agentic' && !t.blocked)
   if (agentic.length === 0) return null
+  const noTape = agentic.filter((t) => t.cassette?.mode === 'playback' && !existsSync(t.cassette.path))
+  if (noTape.length > 0) {
+    return `${noTape.length} agentic cell(s) have no playback cassette: ${noTape.map((t) => t.cassette!.path).join(', ')} `
+      + '(record them first with --record-cassettes <dir>)'
+  }
   const missing = agentic.filter((t) => !t.modelSource)
   if (missing.length > 0) {
     return `${missing.length} agentic cell(s) have no model profile source: pass --data-dir <kovo-data-dir> or set KOVO_DATA_DIR `
@@ -690,14 +757,22 @@ export function readSummarySpentUsd(outputDir: string): number | undefined {
  * Scan child env. Agentic cells read model keys in place via `KOVO_CREDENTIALS_DIR`; `KOVO_DATA_DIR` (the model
  * source) is dropped so the scan can never open, lock, or write the operator's data dir.
  */
-export function scanChildEnv(base: NodeJS.ProcessEnv, seeded?: { credentialsDir: string }): NodeJS.ProcessEnv {
+export function scanChildEnv(base: NodeJS.ProcessEnv, seeded?: { credentialsDir: string }, cassette?: CellCassette): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base, KOVO_ALLOW_LOCAL_LAB: '1' }
   if (seeded) {
     delete env.KOVO_DATA_DIR
     env.KOVO_CREDENTIALS_DIR = seeded.credentialsDir
   }
+  // An operator-shell cassette must never leak into every cell: only the cell's own cassette is forwarded.
+  delete env[CASSETTE_RECORD_ENV]
+  delete env[CASSETTE_PLAYBACK_ENV]
+  if (cassette) env[cassette.mode === 'record' ? CASSETTE_RECORD_ENV : CASSETTE_PLAYBACK_ENV] = cassette.path
   return env
 }
+
+/** Product cassette env names (`src/server/v9/cassette.ts`; duplicated here to honor the front-door law). */
+export const CASSETTE_RECORD_ENV = 'KOVO_LLM_CASSETTE_RECORD'
+export const CASSETTE_PLAYBACK_ENV = 'KOVO_LLM_CASSETTE_PLAYBACK'
 
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,64}$/
 const ERROR_CODE_RE = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/
@@ -746,6 +821,157 @@ export function scanFailureDiagnostics(outputDir: string): string[] {
 }
 
 /**
+ * Readies a cell cassette right before its scan: playback re-checks the tape (fail fast, never a silent live run);
+ * record creates the dir and replaces a stale tape (the product appends, so an old tape would interleave turns).
+ */
+export function prepareCellCassette(t: Pick<TargetPlan, 'targetId' | 'cassette'>): void {
+  const c = t.cassette
+  if (!c) return
+  if (c.mode === 'playback') {
+    if (!existsSync(c.path)) throw new Error(`playback_cassette_missing: ${c.path}`)
+    return
+  }
+  mkdirSync(dirname(c.path), { recursive: true, mode: 0o700 })
+  if (existsSync(c.path)) {
+    rmSync(c.path, { force: true })
+    console.error(`[kovo-bench] target ${t.targetId}: replacing existing cassette ${c.path}`)
+  }
+}
+
+/** Verify event kinds tallied by the funnel line (same set + labels as the OSS dogfood scorecard). */
+const VERIFY_EVENT_KINDS: Readonly<Record<string, string>> = {
+  'v9.option7.verify_result': 'verify_chain',
+  'v9.option7.submit_verify_script': 'submit_verify_script',
+  'v9.option7.corroborated_verify': 'verify_corroborated',
+}
+const REJECT_CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/
+const REASON_LEAD_RE = /^([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?![A-Za-z0-9_])/
+const MATRIX_COMPLETED = 'v10.matrix_sweep.completed'
+const MATRIX_CONFIRMED = 'v10.matrix_sweep.confirmed'
+
+/** Strict enum code (snake_case, <= 64 chars, no hex-like runs) or null — free text never becomes a key. */
+function rejectEnumCode(v: unknown): string | null {
+  if (typeof v !== 'string') return null
+  const t = v.trim().toLowerCase()
+  return t.length <= 64 && REJECT_CODE_RE.test(t) && !/[0-9a-f]{16,}/.test(t) ? t : null
+}
+
+/** One rejected verify event → enum code (`failedStage`, else `rejectedBy`, else the reason's leading code). */
+export function verifyRejectCode(d: Record<string, unknown>): string {
+  const stage = rejectEnumCode(d.failedStage)
+  if (stage) {
+    const sub = stage.startsWith('preflight_') ? rejectEnumCode(d.errorCode) : null
+    return sub ? `${stage}:${sub}` : stage
+  }
+  const by = rejectEnumCode(d.rejectedBy)
+  if (by) return by
+  const lead = typeof d.reason === 'string' ? rejectEnumCode(REASON_LEAD_RE.exec(d.reason.trim())?.[1]) : null
+  return lead ?? 'unclassified'
+}
+
+export interface CellFunnelSummary {
+  confirmed: number
+  costUsd?: number
+  /** False when the cell Store (`<outputDir>/data/kovo.sqlite`) is absent or unreadable. */
+  store: boolean
+  verify: { confirmed: number; rejected: number }
+  matrixSweep?: { sweeps: number; slotsPlanned: number; slotsExecuted: number; anomalies: number; confirmed: number }
+  /** Top verify rejection enum codes, most frequent first (at most 3). */
+  topRejects: Array<[code: string, count: number]>
+}
+
+const count = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0)
+const parseDetail = (raw: unknown): Record<string, unknown> | null => {
+  if (typeof raw !== 'string' || !raw) return null
+  try {
+    const d = JSON.parse(raw) as unknown
+    return d && typeof d === 'object' && !Array.isArray(d) ? (d as Record<string, unknown>) : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Structured per-cell funnel (counts + enum codes only, never event messages, bodies, URLs, or secrets): confirmed
+ * findings + spend from the run, verify outcomes / top rejection codes and matrix-sweep slot counts from the latest
+ * run in the cell Store.
+ */
+export function cellFunnelSummary(outputDir: string, run: Pick<BenchRun, 'findings' | 'costUsd'>): CellFunnelSummary {
+  const out: CellFunnelSummary = { confirmed: run.findings.filter((f) => f.confirmed).length, store: false, verify: { confirmed: 0, rejected: 0 }, topRejects: [] }
+  if (run.costUsd !== undefined) out.costUsd = run.costUsd
+  const dbPath = join(outputDir, 'data', 'kovo.sqlite')
+  if (!existsSync(dbPath)) return out
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    const latest = db.prepare('select run_id as runId from events where run_id is not null order by id desc limit 1').get() as { runId?: unknown } | undefined
+    out.store = true
+    if (typeof latest?.runId !== 'string') return out
+    const runId = latest.runId
+    const kinds = Object.keys(VERIFY_EVENT_KINDS)
+    const rejects = new Map<string, number>()
+    const rows = db.prepare(`select detail from events where run_id = ? and kind in (${kinds.map(() => '?').join(', ')}) limit 50000`).all(runId, ...kinds) as Array<{ detail: unknown }>
+    for (const row of rows) {
+      const d = parseDetail(row.detail)
+      if (!d) continue
+      if (d.verified === true || d.confirmed === true) {
+        out.verify.confirmed++
+        continue
+      }
+      out.verify.rejected++
+      const code = verifyRejectCode(d)
+      rejects.set(code, (rejects.get(code) ?? 0) + 1)
+    }
+    out.topRejects = [...rejects].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 3)
+
+    // Matrix sweeps: `--no-llm` writes a completed event, agentic a completed fact; dedupe by sweepId and sum.
+    const sweeps = new Map<string, Record<string, unknown>>()
+    const addSweep = (d: Record<string, unknown> | null, i: number): void => {
+      if (!d) return
+      const id = typeof d.sweepId === 'string' ? d.sweepId : `#${i}`
+      if (!sweeps.has(id)) sweeps.set(id, d)
+    }
+    const msEvents = db.prepare('select detail from events where run_id = ? and kind = ? order by id').all(runId, MATRIX_COMPLETED) as Array<{ detail: unknown }>
+    msEvents.forEach((r, i) => addSweep(parseDetail(r.detail), i))
+    const factCols = new Set((db.prepare('pragma table_info(facts)').all() as Array<{ name: unknown }>).map((r) => r.name))
+    if (factCols.has('data')) {
+      const msFacts = db.prepare("select data from facts where run_id = ? and (json_extract(data, '$.event') = ? or json_extract(data, '$.subkind') = ?) order by rowid")
+        .all(runId, MATRIX_COMPLETED, MATRIX_COMPLETED) as Array<{ data: unknown }>
+      msFacts.forEach((r, i) => addSweep(parseDetail(r.data), msEvents.length + i))
+    }
+    const confirmedEvents = count((db.prepare('select count(*) as n from events where run_id = ? and kind = ?').get(runId, MATRIX_CONFIRMED) as { n?: unknown } | undefined)?.n)
+    if (sweeps.size > 0 || confirmedEvents > 0) {
+      const ms = { sweeps: sweeps.size, slotsPlanned: 0, slotsExecuted: 0, anomalies: 0, confirmed: 0 }
+      let reported = 0
+      for (const d of sweeps.values()) {
+        ms.slotsPlanned += count(d.slotsPlanned)
+        ms.slotsExecuted += count(d.slotsExecuted)
+        ms.anomalies += count(d.anomaliesFound)
+        reported += count(d.confirmedCount ?? d.confirmedPersisted)
+      }
+      ms.confirmed = Math.max(reported, confirmedEvents)
+      out.matrixSweep = ms
+    }
+  } catch {
+    // Unreadable/partial Store: counts gathered so far stand; the line still reports confirmed + spend.
+  } finally {
+    db?.close()
+  }
+  return out
+}
+
+/** One stderr line per agentic cell: why it did (not) confirm, in counts and enum codes only. */
+export function formatCellFunnelLine(targetId: string, mode: BenchMode, s: CellFunnelSummary): string {
+  const parts = [`[kovo-bench] funnel ${targetId} ${mode}: confirmed=${s.confirmed}`, `costUsd=${s.costUsd === undefined ? 'n/a' : s.costUsd.toFixed(4)}`]
+  if (!s.store) return [...parts, 'store=absent'].join(' ')
+  parts.push(`verify=${s.verify.confirmed}ok/${s.verify.rejected}rej`)
+  const ms = s.matrixSweep
+  parts.push(ms ? `matrix_sweep=slots:${ms.slotsExecuted}/${ms.slotsPlanned},anomalies:${ms.anomalies},confirmed:${ms.confirmed}` : 'matrix_sweep=none')
+  parts.push(`rejects=${s.topRejects.length > 0 ? s.topRejects.map(([c, n]) => `${c}:${n}`).join(',') : 'none'}`)
+  return parts.join(' ')
+}
+
+/**
  * Runs one target. `productRoot` is the checkout whose `scripts/cli.ts` is the product under test (REPO_ROOT for
  * `run`; an ephemeral worktree per ref for `backtest`); app launchers and harness paths always stay in REPO_ROOT.
  */
@@ -776,12 +1002,13 @@ async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: str
         const kept = applyAgenticProfileFilter(join(t.outputDir, 'data'), t.profileFilter)
         console.error(`[kovo-bench] target ${t.targetId} ${t.mode}: profile filter kept ${kept} profile(s)`)
       }
+      if (t.cassette) prepareCellCassette(t)
     }
     // FRONT DOOR: `kovo scan` as a subprocess; never an in-process engine import.
     const logFd = openSync(join(t.outputDir, 'scan.log'), 'w', 0o600)
     let code: number
     try {
-      const scan = spawn(process.execPath, [...FRONT_DOOR_NODE_FLAGS, ...argv], { cwd: productRoot, env: scanChildEnv(process.env, seeded), stdio: ['ignore', logFd, logFd] })
+      const scan = spawn(process.execPath, [...FRONT_DOOR_NODE_FLAGS, ...argv], { cwd: productRoot, env: scanChildEnv(process.env, seeded, t.mode === 'agentic' ? t.cassette : undefined), stdio: ['ignore', logFd, logFd] })
       liveChildren.add(scan)
       try {
         code = await waitForExit(scan, (timeoutSec + 180) * 1000)
@@ -823,6 +1050,7 @@ async function executeRunPlan(plan: RunPlan, cases: readonly EvalCase[], timeout
     const r = await executeTarget(t, timeoutSec, productRoot)
     runs.push(r)
     console.error(`[kovo-bench] ${t.targetId} ${t.mode} status=${r.status} confirmed=${r.findings.filter((f) => f.confirmed).length} ${r.durationSec}s`)
+    if (t.mode === 'agentic') console.error(formatCellFunnelLine(t.targetId, t.mode, cellFunnelSummary(t.outputDir, r)))
   }
   writeJson(join(outRoot, 'findings.json'), { suite: plan.suite, runs })
   const report = gradeBench(cases, runs, { modes: plan.modes })
@@ -1346,11 +1574,17 @@ async function cmdBacktest(flags: Flags): Promise<number> {
 export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans only via 'kovo scan' / ${FRONT_DOOR_CLI})
 
   run      [--tier <2|3>] --suite <multihop-v2|mechanism-kit|advisory-replay> [--mode no-llm|agentic|both] [--split dev|heldout]
-           [--case <id|target|app>] [--seed <n>] [--timeout-sec <n>] [--budget-usd <n>] [--out-dir <dir>]
+           [--case <id|target|app>] [--target <substr>] [--seed <n>] [--timeout-sec <n>] [--budget-usd <n>] [--out-dir <dir>]
            [--checkout-root <dir>] [--data-dir <kovo-data-dir>] [--profile-filter <substr>] [--dry-run]
            agentic cells seed each scan's Store with the enabled model profiles of --data-dir (default $KOVO_DATA_DIR;
            keys read in place via KOVO_CREDENTIALS_DIR, never copied) and need Docker (newgrp docker -c '<command>');
            --profile-filter (default $KOVO_BENCH_PROFILE_FILTER) keeps only profiles whose name/model contains <substr>
+           [--target <substr[,substr...]>] (repeatable; default $KOVO_BENCH_TARGETS) runs only targets whose id contains a
+           substring (case-insensitive; '--target edgekit' keeps the vulnerable + clean twin); unmatched substrings fail fast
+           [--record-cassettes <dir> | --playback-cassettes <dir>] (default $KOVO_BENCH_CASSETTE_RECORD_DIR /
+           $KOVO_BENCH_CASSETTE_PLAYBACK_DIR) record / replay each agentic cell's LLM turns at <dir>/<safeTargetId>.jsonl
+           (KOVO_LLM_CASSETTE_RECORD / _PLAYBACK on the scan child; playback fails fast on a missing tape). Each agentic
+           cell prints one 'funnel' line: confirmed, costUsd, verify ok/rej, matrix_sweep slots, top-3 reject codes
   grade    --suite <...> --findings <findings.json> --out <report.json> [--split dev|heldout] [--mode no-llm|agentic|both]
   gate     --spec ${GATES_DIR}/<gate>.json --report <report.json> [--evidence <json>] [--ledger <path>]
   ledger   --summary | --append --report <report.json>   [--ledger <path>] [--git-sha <sha>]

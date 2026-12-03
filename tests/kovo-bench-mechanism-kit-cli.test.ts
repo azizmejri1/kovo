@@ -23,12 +23,19 @@ import {
   applyAgenticProfileFilter,
   buildBacktestPlan,
   buildRunPlan,
+  cassetteSelection,
+  cellFunnelSummary,
+  formatCellFunnelLine,
   main,
+  parseFlags,
+  prepareCellCassette,
   parseSuite,
   readSummarySpentUsd,
   scanChildEnv,
   scanFailureDiagnostics,
   seedAgenticDataDir,
+  targetFilters,
+  verifyRejectCode,
   type RunPlan,
   type TargetPlan,
 } from '../scripts/kovo-bench.ts'
@@ -397,6 +404,151 @@ describe('mechanism-kit agentic wiring (model source, Docker preflight, seeded c
       assert.ok(diag.includes('event threat_model.failed code=V9_MODEL_REQUIRED'), diag.join(' | '))
       assert.ok(!diag.join('\n').includes('SECRET-BODY-123'))
       assert.ok(!diag.some((l) => l.includes('worker.progress')))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('fast inner loop: --target pin, LLM cassettes, per-cell funnel line', () => {
+  const agentic = (flags: Record<string, string>, env: NodeJS.ProcessEnv = {}): RunPlan =>
+    buildRunPlan({ suite: 'mechanism-kit', mode: 'agentic', 'data-dir': '/srv/kovo-data', ...flags }, env, allRuntimes).plan
+
+  test('--target edgekit keeps exactly the edgekit vulnerable + clean twin cells (and only their cases)', () => {
+    const { plan: p, cases } = buildRunPlan({ suite: 'mechanism-kit', mode: 'both', target: 'EdgeKit' }, ENV, allRuntimes)
+    assert.deepEqual([...new Set(p.targets.map((t) => t.targetId))].sort(), ['mkit:dev:edgekit:clean', 'mkit:dev:edgekit:vulnerable'])
+    assert.equal(p.targets.length, 4, 'two twins x two modes')
+    assert.ok(cases.length > 0 && cases.every((c) => c.targetId.includes('edgekit')), 'grading sees only the pinned targets')
+    const env = buildRunPlan({ suite: 'mechanism-kit' }, { KOVO_BENCH_TARGETS: 'edgekit:clean' }, allRuntimes).plan
+    assert.deepEqual(env.targets.map((t) => t.targetId), ['mkit:dev:edgekit:clean'])
+  })
+
+  test('--target is repeatable / comma-separated and the flag wins over KOVO_BENCH_TARGETS', () => {
+    const flags = parseFlags(['--suite', 'mechanism-kit', '--target', 'edgekit', '--target', 'railforge:clean'])
+    assert.equal(flags.target, 'edgekit,railforge:clean')
+    assert.deepEqual(targetFilters(flags, { KOVO_BENCH_TARGETS: 'laradesk' }), ['edgekit', 'railforge:clean'])
+    assert.deepEqual(targetFilters({}, { KOVO_BENCH_TARGETS: ' , ' }), undefined)
+    const ids = buildRunPlan(flags, ENV, allRuntimes).plan.targets.map((t) => t.targetId).sort()
+    assert.deepEqual(ids, ['mkit:dev:edgekit:clean', 'mkit:dev:edgekit:vulnerable', 'mkit:dev:railforge:clean'])
+  })
+
+  test('an unknown target (alone or beside a valid one) fails fast with usage exit 2', async () => {
+    assert.throws(() => buildRunPlan({ suite: 'mechanism-kit', target: 'nopekit' }, ENV, allRuntimes), /--target nopekit matches no dev mechanism-kit target \(known: .*edgekit/)
+    assert.throws(() => buildRunPlan({ suite: 'mechanism-kit', target: 'edgekit,raiforge' }, ENV, allRuntimes), /--target raiforge matches no/)
+    const r = await cli(['run', '--suite', 'mechanism-kit', '--target', 'nopekit', '--dry-run'])
+    assert.equal(r.code, 2)
+    assert.ok(r.stderr.includes('--target nopekit matches no'), r.stderr)
+  })
+
+  test('--record-cassettes / --playback-cassettes pin one tape per agentic cell; env vars are the fallback', () => {
+    const rec = agentic({ target: 'edgekit', 'record-cassettes': 'tapes' })
+    for (const t of rec.targets) {
+      assert.deepEqual(t.cassette, { mode: 'record', path: join(resolve('tapes'), `${t.targetId.replace(/:/g, '_')}.jsonl`) })
+    }
+    assert.ok(rec.targets.some((t) => t.cassette?.path.endsWith('/mkit_dev_edgekit_vulnerable.jsonl')))
+    const both = buildRunPlan({ suite: 'mechanism-kit', mode: 'both', target: 'edgekit' }, { KOVO_BENCH_CASSETTE_PLAYBACK_DIR: '/srv/tapes' }, allRuntimes).plan
+    for (const t of both.targets) assert.equal(t.cassette?.mode, t.mode === 'agentic' ? 'playback' : undefined, `${t.targetId}/${t.mode}`)
+    assert.ok(!both.targets.some((t) => t.scanArgv.some((a) => a.includes('tapes'))), 'cassettes travel by env, never argv')
+    assert.deepEqual(cassetteSelection({ 'record-cassettes': '/a' }, { KOVO_BENCH_CASSETTE_RECORD_DIR: '/b' }), { mode: 'record', dir: '/a' })
+    assert.equal(cassetteSelection({}, {}), undefined)
+  })
+
+  test('record + playback together, or cassettes without agentic cells, are usage errors', () => {
+    assert.throws(() => agentic({ 'record-cassettes': '/a', 'playback-cassettes': '/b' }), /mutually exclusive/)
+    assert.throws(() => agentic({ 'record-cassettes': '/a' }, { KOVO_BENCH_CASSETTE_PLAYBACK_DIR: '/b' }), /mutually exclusive/)
+    assert.throws(() => buildRunPlan({ suite: 'mechanism-kit', 'playback-cassettes': '/b' }, ENV, allRuntimes), /agentic cells only/)
+  })
+
+  test('scanChildEnv forwards only the cell cassette and strips operator-shell cassette vars', () => {
+    const base = { PATH: '/bin', KOVO_LLM_CASSETTE_PLAYBACK: '/stale.jsonl', KOVO_LLM_CASSETTE_RECORD: '/stale2.jsonl' }
+    const plain = scanChildEnv(base)
+    assert.equal(plain.KOVO_LLM_CASSETTE_PLAYBACK, undefined)
+    assert.equal(plain.KOVO_LLM_CASSETTE_RECORD, undefined)
+    const rec = scanChildEnv(base, { credentialsDir: '/c' }, { mode: 'record', path: '/t/a.jsonl' })
+    assert.equal(rec.KOVO_LLM_CASSETTE_RECORD, '/t/a.jsonl')
+    assert.equal(rec.KOVO_LLM_CASSETTE_PLAYBACK, undefined)
+    const play = scanChildEnv(base, { credentialsDir: '/c' }, { mode: 'playback', path: '/t/b.jsonl' })
+    assert.equal(play.KOVO_LLM_CASSETTE_PLAYBACK, '/t/b.jsonl')
+    assert.equal(play.KOVO_LLM_CASSETTE_RECORD, undefined)
+  })
+
+  test('a missing playback cassette fails the preflight (exit 3) before any boot; record replaces a stale tape', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'kb-cassette-'))
+    try {
+      const src = join(root, 'src')
+      mkdirSync(src)
+      writeFileSync(join(src, 'kovo.sqlite'), '')
+      const tapes = join(root, 'tapes')
+      const p = agentic({ target: 'edgekit', 'data-dir': src, 'playback-cassettes': tapes })
+      const miss = agenticPreflight(p.targets, allRuntimes)
+      assert.ok(miss?.includes('2 agentic cell(s) have no playback cassette') && miss.includes('mkit_dev_edgekit_clean.jsonl'), miss ?? '')
+      mkdirSync(tapes)
+      for (const t of p.targets) writeFileSync(t.cassette!.path, '')
+      assert.equal(agenticPreflight(p.targets, allRuntimes), null)
+      rmSync(p.targets[0].cassette!.path)
+      assert.throws(() => prepareCellCassette(p.targets[0]), /playback_cassette_missing/)
+
+      const r = await cli(['run', '--suite', 'mechanism-kit', '--mode', 'agentic', '--target', 'edgekit', '--data-dir', src, '--playback-cassettes', join(root, 'none'), '--out-dir', join(root, 'out')])
+      assert.equal(r.code, 3, r.stderr)
+      assert.ok(r.stderr.includes('no playback cassette'), r.stderr)
+
+      const recTarget = { targetId: 'mkit:dev:edgekit:clean', cassette: { mode: 'record' as const, path: join(root, 'rec', 'sub', 'x.jsonl') } }
+      prepareCellCassette(recTarget)
+      assert.ok(statSync(join(root, 'rec', 'sub')).isDirectory())
+      writeFileSync(recTarget.cassette.path, '{"stale":true}\n')
+      prepareCellCassette(recTarget)
+      assert.throws(() => statSync(recTarget.cassette.path), /ENOENT/, 'stale tape removed before re-recording')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('verifyRejectCode keeps enum codes only; free text, URLs, and hex digests collapse to unclassified', () => {
+    assert.equal(verifyRejectCode({ failedStage: 'kernel_verdict_rejected' }), 'kernel_verdict_rejected')
+    assert.equal(verifyRejectCode({ failedStage: 'preflight_scope', errorCode: 'origin_not_in_scope' }), 'preflight_scope:origin_not_in_scope')
+    assert.equal(verifyRejectCode({ rejectedBy: 'trace_compiler' }), 'trace_compiler')
+    assert.equal(verifyRejectCode({ reason: 'oracle_failed: body mismatch' }), 'oracle_failed')
+    assert.equal(verifyRejectCode({ reason: 'http://127.0.0.1:1234/x?token=abc' }), 'unclassified')
+    assert.equal(verifyRejectCode({ failedStage: 'deadbeefdeadbeefdeadbeef_x' }), 'unclassified')
+  })
+
+  test('cellFunnelSummary + formatCellFunnelLine: counts and top-3 reject codes, zero raw bodies or secrets', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-funnel-'))
+    const secret = 'sk-or-v1-NOTAREALKEY0123456789'
+    try {
+      const run = { findings: [{ confirmed: true }, { confirmed: false }] as BenchRun['findings'], costUsd: 0.01234 }
+      assert.equal(formatCellFunnelLine('mkit:dev:edgekit:vulnerable', 'agentic', cellFunnelSummary(dir, run)),
+        '[kovo-bench] funnel mkit:dev:edgekit:vulnerable agentic: confirmed=1 costUsd=0.0123 store=absent')
+
+      mkdirSync(join(dir, 'data'))
+      const db = new DatabaseSync(join(dir, 'data', 'kovo.sqlite'))
+      db.exec('create table events (id integer primary key autoincrement, run_id text, kind text, message text, detail text)')
+      db.exec('create table facts (id text, run_id text, data text)')
+      const ev = db.prepare('insert into events (run_id, kind, message, detail) values (?, ?, ?, ?)')
+      const verify = (runId: string, d: Record<string, unknown>): void => void ev.run(runId, 'v9.option7.verify_result', `body=${secret}`, JSON.stringify(d))
+      verify('old-run', { failedStage: 'stale_stage_code' })
+      for (let i = 0; i < 3; i++) verify('r1', { failedStage: 'kernel_verdict_rejected', reason: `leaked ${secret}` })
+      for (let i = 0; i < 2; i++) verify('r1', { failedStage: 'trace_compile_failed' })
+      verify('r1', { rejectedBy: 'host_preflight' })
+      verify('r1', { reason: `Authorization: Bearer ${secret}` })
+      verify('r1', { verified: true })
+      ev.run('r1', 'v9.option7.submit_verify_script', 'x', JSON.stringify({ confirmed: true }))
+      ev.run('r1', 'v10.matrix_sweep.completed', 'note', JSON.stringify({ sweepId: 'sw1', slotsPlanned: 14, slotsExecuted: 12, anomaliesFound: 3, confirmedPersisted: 0 }))
+      ev.run('r1', 'v10.matrix_sweep.confirmed', `Matrix sweep confirmed on GET /secret-path ${secret}`, '{}')
+      const fact = db.prepare('insert into facts (id, run_id, data) values (?, ?, ?)')
+      fact.run('f1', 'r1', JSON.stringify({ event: 'v10.matrix_sweep.completed', sweepId: 'sw1', slotsPlanned: 99 }))
+      fact.run('f2', 'r1', JSON.stringify({ event: 'v10.matrix_sweep.completed', sweepId: 'sw2', slotsPlanned: 6, slotsExecuted: 6, anomaliesFound: 1, confirmedCount: 0 }))
+      ev.run('r1', 'run.completed', 'done', '{}')
+      db.close()
+
+      const s = cellFunnelSummary(dir, run)
+      assert.deepEqual(s.verify, { confirmed: 2, rejected: 7 })
+      assert.deepEqual(s.matrixSweep, { sweeps: 2, slotsPlanned: 20, slotsExecuted: 18, anomalies: 4, confirmed: 1 })
+      assert.deepEqual(s.topRejects, [['kernel_verdict_rejected', 3], ['trace_compile_failed', 2], ['host_preflight', 1]])
+      const line = formatCellFunnelLine('mkit:dev:edgekit:vulnerable', 'agentic', s)
+      assert.equal(line, '[kovo-bench] funnel mkit:dev:edgekit:vulnerable agentic: confirmed=1 costUsd=0.0123 verify=2ok/7rej '
+        + 'matrix_sweep=slots:18/20,anomalies:4,confirmed:1 rejects=kernel_verdict_rejected:3,trace_compile_failed:2,host_preflight:1')
+      for (const leak of [secret, 'Bearer', 'secret-path', 'stale_stage_code', '127.0.0.1']) assert.ok(!line.includes(leak), `line leaked ${leak}`)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
