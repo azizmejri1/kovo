@@ -570,6 +570,8 @@ export async function bootApp(boot: BootSpec, timeoutMs = 120_000, extraEnv?: Re
   const child = spawn(boot.command[0], boot.command.slice(1), {
     cwd: resolve(REPO_ROOT, boot.cwd), env, stdio: ['ignore', 'pipe', 'ignore'], detached: true,
   })
+  // Registered before ready: a SIGINT mid-boot (any concurrent cell) must reap the launcher group too.
+  liveChildren.add(child)
   const ready = await new Promise<{ origins: string[]; personas: string[] }>((res, rej) => {
     const deadline = setTimeout(() => rej(new Error('app_boot_timeout')), timeoutMs)
     let buf = ''
@@ -603,6 +605,7 @@ export async function bootApp(boot: BootSpec, timeoutMs = 120_000, extraEnv?: Re
       rej(new Error('app_exited_before_ready'))
     })
   }).catch(async (err: unknown) => {
+    liveChildren.delete(child)
     await stopApp(child)
     throw err
   })
@@ -975,18 +978,22 @@ export function formatCellFunnelLine(targetId: string, mode: BenchMode, s: CellF
  * Runs one target. `productRoot` is the checkout whose `scripts/cli.ts` is the product under test (REPO_ROOT for
  * `run`; an ephemeral worktree per ref for `backtest`); app launchers and harness paths always stay in REPO_ROOT.
  */
-async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: string = REPO_ROOT): Promise<BenchRun> {
+async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: string = REPO_ROOT, signal?: AbortSignal): Promise<BenchRun> {
   const started = Date.now()
+  const tag = cellTag(t)
   const run: BenchRun = { targetId: t.targetId, mode: t.mode, status: 'error', findings: [] }
   let app: { child: ChildProcess; origins: string[]; personas: string[] } | undefined
   let personaDir: string | undefined
+  const checkAborted = (): void => {
+    if (signal?.aborted) throw new Error('cell_interrupted')
+  }
   try {
+    checkAborted()
     mkdirSync(t.outputDir, { recursive: true, mode: 0o700 })
     let argv = t.scanArgv.map((a, i) => (i > 0 && HARNESS_PATH_FLAGS.has(t.scanArgv[i - 1]) ? resolve(REPO_ROOT, a) : a))
     if (t.boot) {
       personaDir = mkdtempSync(join(tmpdir(), 'kovo-bench-personas-'))
       app = await bootApp(t.boot, 120_000, { KOVO_BENCH_PERSONA_DIR: personaDir })
-      liveChildren.add(app.child)
       const origins = app.origins
       argv = argv.flatMap((a, i) => (a === '--origin' && argv[i + 1] === '<origin:booted>' ? origins.flatMap((o) => ['--origin', o]) : a === '<origin:booted>' ? [] : [a]))
       if (app.personas.length > 0) {
@@ -1000,11 +1007,13 @@ async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: str
       seeded = seedAgenticDataDir(t.modelSource, join(t.outputDir, 'data'), productRoot)
       if (t.profileFilter) {
         const kept = applyAgenticProfileFilter(join(t.outputDir, 'data'), t.profileFilter)
-        console.error(`[kovo-bench] target ${t.targetId} ${t.mode}: profile filter kept ${kept} profile(s)`)
+        console.error(`[kovo-bench] ${tag}: profile filter kept ${kept} profile(s)`)
       }
       if (t.cassette) prepareCellCassette(t)
     }
-    // FRONT DOOR: `kovo scan` as a subprocess; never an in-process engine import.
+    checkAborted()
+    // FRONT DOOR: `kovo scan` as a subprocess; never an in-process engine import. The child env is a fresh per-cell
+    // copy (`scanChildEnv`), so concurrent cells never read or write the shared `process.env`.
     const logFd = openSync(join(t.outputDir, 'scan.log'), 'w', 0o600)
     let code: number
     try {
@@ -1021,7 +1030,7 @@ async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: str
     run.status = code === 0 || code === 2 ? 'completed' : code === 124 ? 'timeout' : 'error'
     if (run.status !== 'completed') {
       // Structured reasons only (never raw bodies); the full log stays in the 0600 scan.log.
-      for (const line of scanFailureDiagnostics(t.outputDir)) console.error(`[kovo-bench]   scan: ${line}`)
+      for (const line of scanFailureDiagnostics(t.outputDir)) console.error(`[kovo-bench] ${tag}:   scan: ${line}`)
     }
     const spentUsd = readSummarySpentUsd(t.outputDir)
     if (spentUsd !== undefined) run.costUsd = spentUsd
@@ -1029,7 +1038,7 @@ async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: str
     for (const n of sarifs) run.findings.push(...sarifToFindings(readJson(join(t.outputDir, n))))
   } catch (err) {
     run.status = 'error'
-    console.error(`[kovo-bench] target ${t.targetId} ${t.mode}: ${err instanceof Error ? err.message : 'unknown_error'}`)
+    console.error(`[kovo-bench] ${tag}: ${err instanceof Error ? err.message : 'unknown_error'}`)
   } finally {
     if (app) {
       liveChildren.delete(app.child)
@@ -1043,19 +1052,121 @@ async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: str
   return run
 }
 
-/** Executes every target through the product front door, then grades with the unified grader. */
-async function executeRunPlan(plan: RunPlan, cases: readonly EvalCase[], timeoutSec: number, outRoot: string, productRoot: string = REPO_ROOT): Promise<BenchReport> {
-  const runs: BenchRun[] = []
-  for (const t of plan.targets) {
-    const r = await executeTarget(t, timeoutSec, productRoot)
-    runs.push(r)
-    console.error(`[kovo-bench] ${t.targetId} ${t.mode} status=${r.status} confirmed=${r.findings.filter((f) => f.confirmed).length} ${r.durationSec}s`)
-    if (t.mode === 'agentic') console.error(formatCellFunnelLine(t.targetId, t.mode, cellFunnelSummary(t.outputDir, r)))
+/** Stable per-cell log prefix (`<targetId> <mode>`): every progress / funnel / failure line carries it. */
+export function cellTag(t: Pick<TargetPlan, 'targetId' | 'mode'>): string {
+  return `${t.targetId} ${t.mode}`
+}
+
+export const BENCH_CONCURRENCY_ENV = 'KOVO_BENCH_CONCURRENCY'
+export const DEFAULT_BENCH_CONCURRENCY = 4
+export const MAX_BENCH_CONCURRENCY = 8
+
+/**
+ * Cell worker-pool size: `--concurrency` wins over `$KOVO_BENCH_CONCURRENCY`; unset defaults to
+ * DEFAULT_BENCH_CONCURRENCY for multi-cell runs and 1 for a single cell. Clamped to [1, MAX_BENCH_CONCURRENCY];
+ * a non-integer value is a usage error (never a silent serial fallback).
+ */
+export function benchConcurrency(flags: Flags, env: NodeJS.ProcessEnv = process.env, cellCount = 2): number {
+  const fromFlag = str(flags, 'concurrency')
+  const fromEnv = env[BENCH_CONCURRENCY_ENV]?.trim()
+  const raw = fromFlag ?? (fromEnv ? fromEnv : undefined)
+  if (raw === undefined) return cellCount > 1 ? DEFAULT_BENCH_CONCURRENCY : 1
+  const n = Number(raw)
+  if (raw.trim() === '' || !Number.isInteger(n)) {
+    throw new UsageError(`${fromFlag !== undefined ? '--concurrency' : BENCH_CONCURRENCY_ENV} must be an integer 1..${MAX_BENCH_CONCURRENCY}`)
   }
+  return Math.min(MAX_BENCH_CONCURRENCY, Math.max(1, n))
+}
+
+/**
+ * Bounded worker pool: runs `worker` over `items` with at most `concurrency` in flight and returns results in
+ * ORIGINAL item order (never completion order). A rejecting worker never stops its siblings: every item still
+ * runs, all in-flight work settles, and only then is the first rejection rethrown (no orphaned work).
+ */
+export async function runBoundedPool<T, R>(items: readonly T[], concurrency: number, worker: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  const errors: unknown[] = []
+  let next = 0
+  const lane = async (): Promise<void> => {
+    while (next < items.length) {
+      const i = next++
+      try {
+        results[i] = await worker(items[i], i)
+      } catch (err) {
+        errors.push(err)
+      }
+    }
+  }
+  const width = Math.max(1, Math.min(Math.floor(concurrency) || 1, items.length))
+  await Promise.all(Array.from({ length: width }, lane))
+  if (errors.length > 0) throw errors[0]
+  return results
+}
+
+export interface ExecuteRunOptions {
+  productRoot?: string
+  concurrency?: number
+  /** Aborted on SIGINT/SIGTERM: queued cells are recorded as `error` without starting; in-flight cells are reaped. */
+  signal?: AbortSignal
+}
+
+/**
+ * Executes every target through the product front door (bounded-parallel, each cell in its own `<outDir>/<cell>`
+ * dir, Store, loopback port, cassette, and child env), then grades with the unified grader. `findings.json` /
+ * `report.json` list runs in plan order regardless of which cell finished first.
+ */
+export async function executeRunPlan(plan: RunPlan, cases: readonly EvalCase[], timeoutSec: number, outRoot: string, opts: ExecuteRunOptions = {}): Promise<BenchReport> {
+  const productRoot = opts.productRoot ?? REPO_ROOT
+  const total = plan.targets.length
+  const concurrency = Math.max(1, Math.min(opts.concurrency ?? 1, MAX_BENCH_CONCURRENCY))
+  if (total > 1) console.error(`[kovo-bench] running ${total} cell(s) with concurrency ${Math.min(concurrency, total)}`)
+  const runs = await runBoundedPool(plan.targets, concurrency, async (t, i) => {
+    const label = `[kovo-bench] [${i + 1}/${total}] ${cellTag(t)}`
+    if (opts.signal?.aborted) {
+      console.error(`${label} status=error skipped=interrupted`)
+      return { targetId: t.targetId, mode: t.mode, status: 'error', findings: [], durationSec: 0 } satisfies BenchRun
+    }
+    console.error(`${label} started`)
+    let r: BenchRun
+    try {
+      r = await executeTarget(t, timeoutSec, productRoot, opts.signal)
+    } catch (err) {
+      // executeTarget records its own failures; this only guards an unexpected throw so siblings keep running.
+      console.error(`${label}: ${err instanceof Error ? err.message : 'unknown_error'}`)
+      r = { targetId: t.targetId, mode: t.mode, status: 'error', findings: [] }
+    }
+    console.error(`${label} status=${r.status} confirmed=${r.findings.filter((f) => f.confirmed).length} ${r.durationSec ?? 0}s`)
+    if (t.mode === 'agentic') console.error(formatCellFunnelLine(t.targetId, t.mode, cellFunnelSummary(t.outputDir, r)))
+    return r
+  })
   writeJson(join(outRoot, 'findings.json'), { suite: plan.suite, runs })
   const report = gradeBench(cases, runs, { modes: plan.modes })
   writeJson(join(outRoot, 'report.json'), report)
   return report
+}
+
+/**
+ * Interrupt wiring for `run`: the first SIGINT/SIGTERM aborts queued cells and reaps every live scan + app group
+ * (no orphans across concurrent cells); a second signal exits immediately. Returns the detach function.
+ */
+function installRunInterrupt(controller: AbortController): () => void {
+  let hits = 0
+  const onSignal = (sig: NodeJS.Signals): void => {
+    hits++
+    if (hits > 1) {
+      terminateLiveChildren()
+      process.exit(130)
+    }
+    console.error(`[kovo-bench] ${sig}: interrupting — queued cells skipped, live cells terminated`)
+    controller.abort()
+    terminateLiveChildren()
+  }
+  process.on('SIGINT', onSignal)
+  process.on('SIGTERM', onSignal)
+  return () => {
+    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSignal)
+  }
 }
 
 async function cmdRun(flags: Flags): Promise<number> {
@@ -1080,8 +1191,22 @@ async function cmdRun(flags: Flags): Promise<number> {
     return 3
   }
   const outRoot = str(flags, 'out-dir') ?? dirname(plan.targets[0]?.outputDir ?? join(tmpdir(), 'kovo-bench', 'x'))
-  const report = await executeRunPlan(plan, cases, Number(str(flags, 'timeout-sec') ?? '900'), outRoot)
+  const concurrency = benchConcurrency(flags, process.env, plan.targets.length)
+  const controller = new AbortController()
+  const detach = installRunInterrupt(controller)
+  const started = Date.now()
+  let report: BenchReport
+  try {
+    report = await executeRunPlan(plan, cases, Number(str(flags, 'timeout-sec') ?? '900'), outRoot, { concurrency, signal: controller.signal })
+  } finally {
+    detach()
+  }
+  console.error(`[kovo-bench] ${plan.targets.length} cell(s) done in ${Math.round((Date.now() - started) / 100) / 10}s (concurrency ${concurrency})`)
   console.log(formatReport(report))
+  if (controller.signal.aborted) {
+    console.error('[kovo-bench] run interrupted; partial findings.json + report.json written')
+    return 130
+  }
   console.error(`[kovo-bench] wrote findings.json + report.json under --out-dir (chain attribution for multihop-v2 recall requires adjudicated chainId on findings)`)
   return 0
 }
@@ -1520,7 +1645,8 @@ async function runBacktestLeg(leg: BacktestLegPlan, plan: BacktestPlan, flags: F
       if (!isRunnableSuite(sp.suite)) throw new Error(`suite_not_runnable:${sp.suite}`)
       const runFlags = backtestRunFlags(sp.suite, flags, leg.outDir)
       const { plan: runPlan, cases } = buildRunPlan(runFlags)
-      const report = await executeRunPlan(runPlan, cases, Number(str(flags, 'timeout-sec') ?? '900'), String(runFlags['out-dir']), leg.worktreeDir)
+      const concurrency = benchConcurrency(flags, process.env, runPlan.targets.length)
+      const report = await executeRunPlan(runPlan, cases, Number(str(flags, 'timeout-sec') ?? '900'), String(runFlags['out-dir']), { productRoot: leg.worktreeDir, concurrency })
       scores.push(suiteScoreFromReport(sp.suite, report))
     }
   } catch (err) {
@@ -1575,7 +1701,10 @@ export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans onl
 
   run      [--tier <2|3>] --suite <multihop-v2|mechanism-kit|advisory-replay> [--mode no-llm|agentic|both] [--split dev|heldout]
            [--case <id|target|app>] [--target <substr>] [--seed <n>] [--timeout-sec <n>] [--budget-usd <n>] [--out-dir <dir>]
-           [--checkout-root <dir>] [--data-dir <kovo-data-dir>] [--profile-filter <substr>] [--dry-run]
+           [--checkout-root <dir>] [--data-dir <kovo-data-dir>] [--profile-filter <substr>] [--concurrency <n>] [--dry-run]
+           --concurrency (default $KOVO_BENCH_CONCURRENCY, else 4 for multi-cell runs; clamped 1..8; 1 = serial) runs
+           cells in a bounded pool; each cell keeps its own out dir, Store, loopback port, cassette, and child env, and
+           findings.json / report.json stay in plan order. SIGINT skips queued cells and reaps live scan/app children
            agentic cells seed each scan's Store with the enabled model profiles of --data-dir (default $KOVO_DATA_DIR;
            keys read in place via KOVO_CREDENTIALS_DIR, never copied) and need Docker (newgrp docker -c '<command>');
            --profile-filter (default $KOVO_BENCH_PROFILE_FILTER) keeps only profiles whose name/model contains <substr>
@@ -1598,7 +1727,8 @@ export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans onl
            saturated packs; exits 1 on ${SYNTHETIC_DRIFT_ALARM}
   backtest [--baseline <ref> (default ${DEFAULT_BACKTEST_BASELINE_REF})] [--candidate <ref> (default ${DEFAULT_BACKTEST_CANDIDATE_REF})]
            [--suite mechanism-kit|advisory-replay|multihop-v2[,...]] [--mode no-llm|agentic|both] [--split dev|heldout]
-           [--out-dir <dir>] [--evidence-out <json>] [--checkout-root <dir>] [--data-dir <dir>] [--profile-filter <substr>] [--json] [--dry-run]
+           [--out-dir <dir>] [--evidence-out <json>] [--checkout-root <dir>] [--data-dir <dir>] [--profile-filter <substr>]
+           [--concurrency <n>] [--json] [--dry-run]
            G1 gate: candidate harness + grader vs. 'kovo scan' at both refs in ephemeral worktrees (always removed);
            PASS iff candidate recall >= baseline recall and candidate FP == 0 (incl. clean twins)
 
