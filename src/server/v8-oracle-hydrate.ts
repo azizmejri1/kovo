@@ -805,7 +805,6 @@ function hydrateParserCache(h: HydrationCtx): void {
   const rb = recOf(h, 'postMutationReadback')
   if (ik === 'mutation' && rb) out.mutationPersisted = Boolean(is2xx(rb.status) && !isHydratedStub(rb) && (rb.json !== undefined || (typeof rb.body === 'string' && rb.body.trim().length > 0)) && (!ctrl?.artifactDigest || rb.artifactDigest !== ctrl.artifactDigest))
 }
-/** economic_conservation (state_delta_and_conservation): host-selected window, host-bound actions, host-derived operands. */
 function hydrateEconomic(h: HydrationCtx): void {
   const { out, raw, idx, fallbackSig, econCtx } = h
   roleOf(h, 'baselineReadback', 'baselineExchangeId'); roleOf(h, 'finalReadback', 'finalExchangeId')
@@ -824,9 +823,13 @@ function hydrateEconomic(h: HydrationCtx): void {
     }
   }
   const baseRec = recOf(h, 'baselineReadback'), finRec = recOf(h, 'finalReadback')
-  // Dedupe + host-bind actions to probe-arm mutations (R2-C-8), retaining DAG/window-bound `race` sub-exchanges.
-  const actRecs = resolveEconomicActionRecords({ rawActRecs: Array.isArray(out.actions) ? (out.actions as unknown[]).filter(isRecObj) : [], entriesById: idx.entriesById, citedExchangeIds: econCtx?.citedExchangeIds, baseRec, finRec })
-  if (Array.isArray(out.actions)) out.actions = actRecs
+  const rawActs = Array.isArray(out.actions) ? (out.actions as unknown[]) : null
+  const badAct = Boolean(rawActs?.some(a => !isRecObj(a) || !lookupOracleRecord(a.id, idx, fallbackSig)))
+  const actRecs = resolveEconomicActionRecords({
+    rawActRecs: rawActs ? rawActs.filter(isRecObj) : [],
+    entriesById: idx.entriesById, citedExchangeIds: econCtx?.citedExchangeIds, baseRec, finRec,
+  })
+  if (rawActs && !badAct) out.actions = actRecs
   const eq = resolveEconomicEquation(raw, baseRec, finRec); if (eq) out.equation = eq
   hydrateEconomicOperands(out, raw, eq, { baseRec, finRec, actRecs, idx, fallbackSig, econCtx })
 }

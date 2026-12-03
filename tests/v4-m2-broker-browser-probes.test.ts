@@ -27,6 +27,11 @@ import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { assignments as assignmentsTable } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
+import {
+  HostMintedOracle,
+  verifyReceipt,
+  type ReceiptTranscriptEntry,
+} from '../src/server/proof-receipt.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const exec = promisify(execFile)
@@ -801,9 +806,10 @@ async function m27Fixture(t: { after: (fn: () => unknown) => void }) {
       if (state.jitterMode) {
         if (state.flip === 1) await delay(2200)
       } else {
-        // A real database only stalls on a non-zero sleep; the zero-delay control construct returns at once.
+        // A real database only stalls on a non-zero sleep; the zero-delay control construct returns promptly (>0ms).
         const sleep = /(?:pg_sleep|SLEEP)\(([\d.]+)\)/i.exec(id)
         if (sleep && Number(sleep[1]) > 0) await delay(1650)
+        else await delay(5)
       }
       res.end(JSON.stringify({ ok: true }))
       return
@@ -866,15 +872,178 @@ async function assertBooleanCarrierConfirms(
   assert.equal(exec.result.confirmed, true, `Expected boolean recipe (${loc}) to confirm: ${exec.result.verification.reason}`)
 }
 
-// R3-05 kernel lane: the XML leg stays under the original (quarantined) name. The receipt kernel's
-// request-param extractor reads query/form/JSON carriers only, so an XML element never byte-matches
-// its host-minted boolean pair. Form, timing, and public-gate coverage run below, unquarantined.
+// XML carrier boolean differential confirms via receipt kernel's XML request-param extractor
+// (duplicate-tag / comment-smuggling XML bodies fail closed; form, timing, and public-gate run below).
 test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate', async t => {
   const { fx } = await m27Fixture(t)
   const broker = new RequestBroker({ rejectUnauthorized: false })
   const grant = makeLabGrant(fx.origin, { tier: 3, isIdempotentPostAllowed: () => true })
   const sig = AbortSignal.timeout(45_000)
-  await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () => assertBooleanCarrierConfirms('xml', fx, broker, grant, sig))
+  await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
+    await assertBooleanCarrierConfirms('xml', fx, broker, grant, sig)
+    for (const badTemplate of ['<req><id>{{value}}</id><id>999</id></req>', '<!-- <id>{{value}}</id> --><req><x>1</x></req>']) {
+      const badHyp = {
+        key: 'sqli|xml-bad',
+        endpoint: { id: 'POST:xml-bad', origin: fx.origin, method: 'POST', pathTemplate: '/bool-xml', params: [{ name: 'id', location: 'xml' }] },
+        probeClass: 'sqli_boolean', intent: 'sqli', method: 'POST', pathAndQuery: '/bool-xml',
+        param: { name: 'id', location: 'xml' }, location: 'xml', baselineValue: '1', xmlTemplate: badTemplate, risk: 80,
+      } as never
+      const badProbe = {
+        probeClass: 'sqli_boolean', origin: fx.origin, pathAndQuery: '/bool-xml',
+        verdict: 'signal', summary: 'boolean diff', anomalies: [{ type: 'boolean_differential', style: 'single_quote' }],
+        details: {}, requestsSent: 0, exchangeIds: [], stoppedReason: null, notes: [], durationMs: 0,
+      } as never
+      const badPlan = planFloorRecipe({ hypothesis: badHyp, probe: badProbe, specKind: 'sql_boolean_diff', vulnClass: 'sqli', personas: [] })
+      assert.ok(badPlan && !badPlan.skipReason)
+      const badExec = await runPlannedRecipe({ plan: badPlan, hypothesis: badHyp, broker, grant, signal: sig })
+      assert.equal(badExec.result.confirmed, false, `Expected ambiguous/comment XML (${badTemplate}) to fail closed`)
+    }
+
+    // R3-05 Opus XML smuggling unit suite: verifyReceipt with real host-minted boolean pairs
+    // exercises extractXmlParamValue directly across Unicode İ shift, >64KB, <!/<?pi, and <id/>.
+    const runXmlReceipt = (
+      buildXml: (val: string, bArm: 'baseline' | 'true' | 'false') => string,
+      opts?: { decoyHeader?: boolean; queryVal?: (val: string, bArm: 'baseline' | 'true' | 'false') => string; contentType?: string },
+    ) => {
+      const oracle = new HostMintedOracle()
+      const runId = 'xml-r305-run'
+      const binding = { runId, origin: appOrigin, method: 'POST', route: '/bool-xml', param: 'id' }
+      const entries: ReceiptTranscriptEntry[] = []
+      const ids: string[] = []
+      let seq = 0
+      for (let round = 1; round <= 2; round += 1) {
+        const pair = oracle.mintBooleanPair('1', { param: 'id', style: 'single_quote', binding })
+        const arms: Array<{ id: string; arm: 'control' | 'probe'; role: 'benign_baseline' | 'tautology' | 'contradiction'; bArm: 'baseline' | 'true' | 'false'; rows: string[] }> = [
+          { id: `xb${round}`, arm: 'control', role: 'benign_baseline', bArm: 'baseline', rows: ['r1', 'r2'] },
+          { id: `xt${round}`, arm: 'control', role: 'tautology', bArm: 'true', rows: ['r1', 'r2'] },
+          { id: `xf${round}`, arm: 'probe', role: 'contradiction', bArm: 'false', rows: [] },
+        ]
+        for (const a of arms) {
+          seq += 1
+          const stamp = oracle.stampBooleanPairArm(pair, a.bArm, { ...binding, exchangeId: a.id })
+          const xml = buildXml(stamp.mintedValue, a.bArm)
+          const pq = opts?.queryVal ? `/bool-xml?${opts.queryVal(stamp.mintedValue, a.bArm)}` : '/bool-xml'
+          const headers: Record<string, string> = {
+            'content-type': opts?.contentType ?? 'application/xml',
+            ...(opts?.decoyHeader ? { id: stamp.mintedValue } : {}),
+          }
+          const respJson = { rows: a.rows }
+          const respBody = JSON.stringify(respJson)
+          ids.push(a.id)
+          entries.push({
+            exchangeId: a.id,
+            seq,
+            op: 'http',
+            origin: appOrigin,
+            startedAt: 1_700_000_000_000 + seq * 100,
+            endedAt: 1_700_000_000_000 + seq * 100 + 12,
+            durationMs: 12,
+            evidenceRole: a.role,
+            hostBooleanPair: stamp,
+            step: {
+              id: a.id,
+              arm: a.arm,
+              method: 'POST',
+              route: '/bool-xml',
+              pathAndQuery: pq,
+              status: 200,
+              durationMs: 12,
+              evidenceRole: a.role,
+              actor: { handle: null, role: null, tenant: null, auth: 'unknown', sameSite: 'unknown' },
+              requestHeaders: headers,
+              requestBody: xml,
+              requestJson: xml,
+              responseHeaders: { 'content-type': 'application/json' },
+              body: respBody,
+              json: respJson,
+            },
+          })
+        }
+      }
+      return verifyReceipt(
+        {
+          vulnClass: 'sqli',
+          target: { origin: appOrigin, method: 'POST', pathAndQuery: '/bool-xml', param: 'id' },
+          exchangeIds: ids,
+          claimedDelta: 'XML boolean differential',
+        },
+        { entries },
+        { hostMintedOracle: oracle, runId },
+      )
+    }
+
+    // Legitimate leading <?xml ...?> prolog and non-ASCII İ prefix both confirm end-to-end (ASCII-only lowercasing in both files).
+    assert.equal(runXmlReceipt(v => `<?xml version="1.0" encoding="UTF-8"?><req><id>${v}</id></req>`).confirmed, true)
+    assert.equal(runXmlReceipt(v => `<req><p>İİ</p><id>${v}</id></req>`).confirmed, true)
+
+    // 1. Unicode İ (U+0130) length-shift decoy: s.toLowerCase() shifted gt+1 by +10 onto decoy `v`.
+    const shiftAttack = runXmlReceipt(v => `<req><p>${'İ'.repeat(10)}</p><id>${'X'.repeat(10)}${v}</id>${'Y'.repeat(10)}</req>`)
+    assert.equal(shiftAttack.confirmed, false, `Unicode İ shift attack must fail closed (got: ${shiftAttack.reason})`)
+    assert.match(shiftAttack.reason, /R4-C-1/)
+
+    // 2. >64 KB XML hiding duplicate <id> past 64 KB must fail closed even with a decoy `id` header.
+    const oversize = runXmlReceipt(v => `<req><id>${v}</id><p>${'a'.repeat(66000)}</p><id>999</id></req>`, { decoyHeader: true })
+    assert.equal(oversize.confirmed, false, `>64KB XML must fail closed without header fallback (got: ${oversize.reason})`)
+    assert.match(oversize.reason, /R4-C-1/)
+
+    // 3. CDATA / DOCTYPE / ENTITY / non-leading PI must all fail closed without header fallback.
+    for (const [label, fn] of [
+      ['CDATA', (v: string) => `<req><![CDATA[<id>decoy</id>]]><id>${v}</id></req>`],
+      ['DOCTYPE', (v: string) => `<!DOCTYPE r [<!ENTITY x "1">]><req><id>${v}</id></req>`],
+      ['non-leading PI', (v: string) => `<req><?pi <id>decoy</id>?><id>${v}</id></req>`],
+      ['second xml decl', (v: string) => `<?xml version="1.0"?><?xml version="1.0"?><req><id>${v}</id></req>`],
+    ] as const) {
+      const res = runXmlReceipt(fn, { decoyHeader: true })
+      assert.equal(res.confirmed, false, `${label} XML must fail closed (got: ${res.reason})`)
+      assert.match(res.reason, /R4-C-1/)
+    }
+
+    // 4. Self-closing <id/> counts as empty value (blocks header fallback AND blocks duplicate <id>).
+    const selfCloseHdr = runXmlReceipt(() => '<req><id/></req>', { decoyHeader: true })
+    assert.equal(selfCloseHdr.confirmed, false, `Self-closing <id/> must not fall back to header (got: ${selfCloseHdr.reason})`)
+    assert.match(selfCloseHdr.reason, /R4-C-1/)
+    const selfCloseDup = runXmlReceipt(v => `<req><id/><id>${v}</id></req>`, { decoyHeader: true })
+    assert.equal(selfCloseDup.confirmed, false, `Self-closing <id/> + <id> must fail closed as duplicate (got: ${selfCloseDup.reason})`)
+    assert.match(selfCloseDup.reason, /R4-C-1/)
+
+    // 5. Cross-carrier duplicate-param smuggling (Opus R2): minted values in ?id= while body/header carries
+    // distinct <id>1</id> vs <id>999</id> (XML/JSON/form/header/duplicate-query) must fail closed at R4-C-1.
+    const crossXml = runXmlReceipt((_v, arm) => `<req><id>${arm === 'false' ? '999' : '1'}</id></req>`, {
+      queryVal: v => `id=${encodeURIComponent(v)}`,
+    })
+    assert.equal(crossXml.confirmed, false, `Cross-carrier ?id= + XML <id> must fail closed (got: ${crossXml.reason})`)
+    assert.match(crossXml.reason, /R4-C-1/)
+    const crossJson = runXmlReceipt((_v, arm) => JSON.stringify({ id: arm === 'false' ? '999' : '1' }), {
+      queryVal: v => `id=${encodeURIComponent(v)}`, contentType: 'application/json',
+    })
+    assert.equal(crossJson.confirmed, false, `Cross-carrier ?id= + JSON id must fail closed (got: ${crossJson.reason})`)
+    assert.match(crossJson.reason, /R4-C-1/)
+    const crossForm = runXmlReceipt((_v, arm) => `id=${arm === 'false' ? '999' : '1'}`, {
+      queryVal: v => `id=${encodeURIComponent(v)}`, contentType: 'application/x-www-form-urlencoded',
+    })
+    assert.equal(crossForm.confirmed, false, `Cross-carrier ?id= + form id must fail closed (got: ${crossForm.reason})`)
+    assert.match(crossForm.reason, /R4-C-1/)
+    const crossHdr = runXmlReceipt(() => '<req><other>1</other></req>', {
+      queryVal: v => `id=${encodeURIComponent(v)}`, decoyHeader: true,
+    })
+    assert.equal(crossHdr.confirmed, false, `Cross-carrier ?id= + header id must fail closed (got: ${crossHdr.reason})`)
+    assert.match(crossHdr.reason, /R4-C-1/)
+    const dupQuery = runXmlReceipt(() => '<req><other>1</other></req>', {
+      queryVal: (v, arm) => `id=${encodeURIComponent(v)}&id=${arm === 'false' ? '999' : '1'}`,
+    })
+    assert.equal(dupQuery.confirmed, false, `Duplicate ?id=&id= must fail closed (got: ${dupQuery.reason})`)
+    assert.match(dupQuery.reason, /R4-C-1/)
+    const lenientJson = runXmlReceipt((_v, arm) => `{"id":"${arm === 'false' ? '999' : '1'}",}`, {
+      queryVal: v => `id=${encodeURIComponent(v)}`, contentType: 'application/json',
+    })
+    assert.equal(lenientJson.confirmed, false, `Cross-carrier ?id= + non-strict JSON body must fail closed (got: ${lenientJson.reason})`)
+    assert.match(lenientJson.reason, /R4-C-1/)
+    const nonScalarJson = runXmlReceipt((_v, arm) => JSON.stringify({ id: { nested: arm === 'false' ? '999' : '1' } }), {
+      queryVal: v => `id=${encodeURIComponent(v)}`, contentType: 'application/json',
+    })
+    assert.equal(nonScalarJson.confirmed, false, `Cross-carrier ?id= + non-scalar JSON id must fail closed (got: ${nonScalarJson.reason})`)
+    assert.match(nonScalarJson.reason, /R4-C-1/)
+  })
 })
 
 test('M2.7 & M2.8 form sqli_boolean + host-minted sql_time_diff (#14) non-overlap and public gate', async t => {

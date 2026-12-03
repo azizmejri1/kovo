@@ -267,10 +267,10 @@ test('hydration NEVER forges missing/tampered records or trusts client-spoofed s
   const finEntry = signedEntry('gx-final', { arm: 'control', method: 'GET', pathAndQuery: '/v1/orders/o1', status: 200, timestampMs: 1300, json: { paid: 100, refunded: 140 } })
 
   const transcript: HostSignedTranscript = { entries: [baseEntry, failedAct, okAct, finEntry] }
-  const makeReceipt = (oracleInput: Record<string, unknown>): CompositeProofReceipt => ({
+  const makeReceipt = (oracleInput: Record<string, unknown>, hopExchangeIds = ['gx-act-200']): CompositeProofReceipt => ({
     chainId: 'q33-econ-tamper',
     terminalVulnClass: 'economic_conservation',
-    hops: [{ hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/v1/orders/o1/refund' }, exchangeIds: ['gx-act-200'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Refund', producedCapabilities: [], consumedCapabilities: [] }],
+    hops: [{ hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/v1/orders/o1/refund' }, exchangeIds: hopExchangeIds, oobEventIds: [], browserTraceIds: [], claimedDelta: 'Refund', producedCapabilities: [], consumedCapabilities: [] }],
     causalEdges: [],
     terminalImpact: { terminalHopId: 'hop_1', claimedImpact: 'Attempted forged economic claim.', summary: 'Attempted forged economic claim.', preChainControlExchangeIds: ['gx-base'], postChainReadbackExchangeIds: ['gx-final'], oracleInput },
     replayMode: 'fresh_clean_replay',
@@ -290,7 +290,19 @@ test('hydration NEVER forges missing/tampered records or trusts client-spoofed s
   assert.equal(missingActItem.confirmed, false)
   assert.match(missingActItem.reason, /missing_action_1_record/)
 
-  // Client stub claiming status: 200 for a host-recorded 403 action MUST hydrate real 403 status -> fail closed
+  // Forged stub object with unresolvable ID inside actions array must also fail closed (not be dropped)
+  const forgedActStub = verifyCompositeReceipt(makeReceipt({
+    equation: 'over_refund',
+    baselineReadback: 'gx-base',
+    actions: ['gx-act-200', { id: 'gx-ghost', hostSignature: 'forged-sig', status: 200, timestampMs: 1160 }],
+    finalReadback: 'gx-final',
+    paidAmount: 100,
+    refundedAmounts: [140],
+  }), transcript, { attackerPersonas: ['dual_member'], signingKey: SIGNING_KEY })
+  assert.equal(forgedActStub.confirmed, false)
+  assert.match(forgedActStub.reason, /invalid_action_1_signature/)
+
+  // Client stub claiming status: 200 for a cited host-recorded 403 action MUST hydrate real 403 status -> fail closed
   const spoofedStub = verifyCompositeReceipt(makeReceipt({
     equation: 'over_refund',
     baselineReadback: 'gx-base',
@@ -298,7 +310,7 @@ test('hydration NEVER forges missing/tampered records or trusts client-spoofed s
     finalReadback: 'gx-final',
     paidAmount: 100,
     refundedAmounts: [140],
-  }), transcript, { attackerPersonas: ['dual_member'], signingKey: SIGNING_KEY })
+  }, ['gx-act-200', 'gx-act-403']), transcript, { attackerPersonas: ['dual_member'], signingKey: SIGNING_KEY })
   assert.equal(spoofedStub.confirmed, false)
   assert.match(spoofedStub.reason, /no_successful_action/)
 
@@ -313,6 +325,20 @@ test('hydration NEVER forges missing/tampered records or trusts client-spoofed s
   const tamperedRes = verifyCompositeReceipt(tamperedReceipt, tamperedTranscript, { attackerPersonas: ['dual_member'], signingKey: SIGNING_KEY })
   assert.equal(tamperedRes.confirmed, false)
   assert.match(tamperedRes.reason, /invalid_baseline_readback_signature/)
+
+  // Pin the rejecting FP parity corpus case for unresolvable cited economic actions (Cut C4b).
+  const corpusCase = JSON.parse(readFileSync(join(REPO_ROOT, 'tests/parity/corpus/mk-c4b-unresolvable-econ-action-fp.json'), 'utf8')) as {
+    id: string
+    side: string
+    expected: { confirmed: boolean }
+    covers: { files: string[] }
+    composite: { v8OracleInput: { rawInput: { actions: string[] } } }
+  }
+  assert.equal(corpusCase.id, 'mk-c4b-unresolvable-econ-action-fp')
+  assert.equal(corpusCase.side, 'fp')
+  assert.equal(corpusCase.expected.confirmed, false)
+  assert.ok(corpusCase.covers.files.includes('src/server/v8-oracle-hydrate.ts'))
+  assert.ok(corpusCase.composite.v8OracleInput.rawInput.actions.includes('gx_ghost'))
 })
 
 test('host hydration works across dual_tenant_abac, temporal_revocation, cryptographic_scope_replay, parser_cache_differential, and cross_surface_pivot', () => {

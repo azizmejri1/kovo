@@ -1,16 +1,8 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 5,
+  "maxQuarantinedCases": 2,
   "maxKernelVerdictQuarantinedCases": 2,
   "entries": [
-    {
-      "file": "tests/v4-m2-broker-browser-probes.test.ts",
-      "testName": "M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate",
-      "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:872:1",
-      "ownerStream": "r3-05-kernel-lane",
-      "reason": "src-blocked (kernel, src/server/proof-receipt.ts extractRequestParamValue): the receipt boolean rule re-extracts the injected param from query/form/JSON carriers only, so an XML-element (or header) carrier never byte-matches its host-minted boolean pair ('baseline request param does not equal host-minted baseValue'); proof-kernel/boolean-differential.ts extractBooleanParamValue already reads XML/header. Only the XML leg remains under this name; form/timing/public-gate coverage runs unquarantined in the sibling M2.7 test.",
-      "expires": "2026-12-26"
-    },
     {
       "file": "tests/v7-floor-recipes.test.ts",
       "testName": "race_burst confirms a repeated terminal transition with divergent outcomes",
@@ -28,22 +20,6 @@
       "reason": "kernel-lane (retire-or-review): legacy race_burst recipe is superseded by conserved_balance (planRaceRecipe never emits it) but stays reachable via retest of persisted envelopes because kernel/support/conversion-guards.ts still allowlists it. The kernel impact rule (oracle-invariants.ts assessBusinessLogicImpact) cannot confirm a concurrent burst by design (no in-between readback; concurrent writer not excluded), so this TP case cannot pass without weakening the kernel. Fix: retire race_burst (drop from FLOOR_RECIPE_IDS/SPEC_KIND_RECIPES + conversion-guards allowlists) under R3-05 review.",
       "expires": "2026-12-07",
       "triageClass": "verdict_tp_loss"
-    },
-    {
-      "file": "tests/v8-q33-econ-and-state.test.ts",
-      "testName": "hydration NEVER forges missing/tampered records or trusts client-spoofed stub fields",
-      "assertionLocation": "tests/v8-q33-econ-and-state.test.ts:264:1",
-      "ownerStream": "v8-triage",
-      "reason": "src-blocked (kernel, src/server/v8-oracle-hydrate.ts hydrateEconomic): an unresolvable cited action ID (actions: ['gx-act-200','gx-ghost']) is now silently dropped (hydrateRecordArrayField -> undefined, filtered by isRecObj) instead of failing closed with missing_action_N_record; the receipt confirms. Regressed in 5d5dd3e0 (Track A2 primitive collapse). Other negative cases in this test still pass.",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q35-cap-only-gate.test.ts",
-      "testName": "preserves legitimate single-hop BOLA read (even of a victim draft), BFLA finalized mutation, mass assignment, SQLi boolean diff, and SSTI evaluated diff",
-      "assertionLocation": "tests/v8-q35-cap-only-gate.test.ts:272:1",
-      "ownerStream": "v8-triage",
-      "reason": "src-blocked (kernel claim path, verify-claims.ts): a single-hop BFLA 'boundary' claim on a finalized POST approve (403 peer control, 200 approved) is dismissed as 'a write needs a persisted-impact claim'; precision-preservation expectation conflicts with current kernel policy and needs kernel-owner decision.",
-      "expires": "2026-12-26"
     }
   ]
 }

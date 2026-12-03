@@ -499,21 +499,19 @@ function rawTextBodyOf(arm: BooleanDifferentialArm): string | undefined {
 }
 
 function findXmlTagRange(text: string, tagName: string, fromIndex = 0): { openEnd: number; closeStart: number; closeEnd: number } | null {
-  const lower = text.toLowerCase(), needle = `<${tagName.toLowerCase()}`, closeNeedle = `</${tagName.toLowerCase()}>`
+  const lo = text.replace(/[A-Z]/g, c => c.toLowerCase()), t = tagName.toLowerCase(), op = `<${t}`, cl = `</${t}>`
   let pos = fromIndex
-  while (pos < lower.length) {
-    const start = lower.indexOf(needle, pos)
-    if (start < 0) return null
-    const after = lower[start + needle.length]
-    if (after !== '>' && after !== ' ' && after !== '\t' && after !== '\n' && after !== '\r' && after !== '/') {
-      pos = start + needle.length; continue
-    }
-    const openEnd = lower.indexOf('>', start + needle.length)
-    if (openEnd < 0) return null
-    if (lower[openEnd - 1] === '/') { pos = openEnd + 1; continue }
-    const closeStart = lower.indexOf(closeNeedle, openEnd + 1)
-    if (closeStart < 0) return null
-    return { openEnd: openEnd + 1, closeStart, closeEnd: closeStart + closeNeedle.length }
+  while (pos < lo.length) {
+    const st = lo.indexOf(op, pos)
+    if (st < 0) return null
+    const ch = lo[st + op.length]
+    if (!ch || !'> \t\n\r/'.includes(ch)) { pos = st + op.length; continue }
+    const oe = lo.indexOf('>', st + op.length)
+    if (oe < 0) return null
+    if (lo[oe - 1] === '/') { pos = oe + 1; continue }
+    const cs = lo.indexOf(cl, oe + 1)
+    if (cs < 0) return null
+    return { openEnd: oe + 1, closeStart: cs, closeEnd: cs + cl.length }
   }
   return null
 }
@@ -523,43 +521,47 @@ function decodeBasicXmlEntities(value: string): string {
 }
 
 function extractBooleanParamValue(arm: BooleanDifferentialArm, param: string): string | null {
+  const hits: string[] = [], w = param.split('.').pop() ?? param
   if (arm.pathAndQuery) {
-    try { const v = new URL(arm.pathAndQuery, 'http://kovo.invalid').searchParams.get(param); if (v !== null) return v } catch { /* ignore */ }
+    try {
+      const v = new URL(arm.pathAndQuery, 'http://kovo.invalid').searchParams.getAll(param)
+      if (v.length > 1) return null
+      if (v.length === 1) hits.push(v[0]!)
+    } catch { /* ignore */ }
   }
   if (arm.requestJson && typeof arm.requestJson === 'object') {
-    const wanted = param.split('.').pop() ?? param
-    const walk = (node: unknown): string | null => {
-      if (!node || typeof node !== 'object') return null
-      if (Array.isArray(node)) { for (const item of node) { const h = walk(item); if (h !== null) return h }; return null }
-      for (const [k, child] of Object.entries(node as Record<string, unknown>)) {
-        if (k === param || k === wanted) return child === undefined || child === null ? null : String(child)
-        const h = walk(child); if (h !== null) return h
+    const jh: string[] = []
+    const walk = (n: unknown): void => {
+      if (!n || typeof n !== 'object' || jh.length > 1) return
+      if (Array.isArray(n)) { for (const x of n) walk(x); return }
+      for (const [k, c] of Object.entries(n as Record<string, unknown>)) {
+        if (k === param || k === w) { if (c != null) jh.push(String(c)) } else walk(c)
       }
-      return null
     }
-    const hit = walk(arm.requestJson)
-    if (hit !== null) return hit
+    walk(arm.requestJson)
+    if (jh.length > 1) return null
+    if (jh.length === 1) hits.push(jh[0]!)
   }
-  const rawBody = rawTextBodyOf(arm)
-  if (rawBody && rawBody.trim()) {
-    const trimmed = rawBody.trim().slice(0, 64 * 1024), wanted = param.split('.').pop() ?? param
-    if (trimmed.startsWith('<')) {
-      const range = findXmlTagRange(trimmed, wanted)
-      if (range) return decodeBasicXmlEntities(trimmed.slice(range.openEnd, range.closeStart))
-    }
-    if (trimmed.includes('=')) {
+  const rb = rawTextBodyOf(arm)
+  if (rb && rb.trim()) {
+    if (rb.length > 65536) return null
+    const t = rb.trim()
+    if (t.startsWith('<')) {
+      const r = findXmlTagRange(t, w)
+      if (r) { if (findXmlTagRange(t, w, r.closeEnd)) return null; hits.push(decodeBasicXmlEntities(t.slice(r.openEnd, r.closeStart))) }
+    } else if (t.includes('=')) {
       try {
-        const sp = new URLSearchParams(trimmed)
-        if (sp.has(param)) return sp.get(param)
-        if (wanted !== param && sp.has(wanted)) return sp.get(wanted)
+        const sp = new URLSearchParams(t), v = sp.has(param) ? sp.getAll(param) : w !== param ? sp.getAll(w) : []
+        if (v.length > 1) return null
+        if (v.length === 1) hits.push(v[0]!)
       } catch { /* ignore */ }
     }
   }
   if (arm.requestHeaders) {
-    const wanted = param.toLowerCase()
-    for (const [k, v] of Object.entries(arm.requestHeaders)) if (k.toLowerCase() === wanted) return v
+    const lw = param.toLowerCase()
+    for (const [k, v] of Object.entries(arm.requestHeaders)) if (k.toLowerCase() === lw) hits.push(v)
   }
-  return null
+  return hits.length === 1 ? hits[0]! : null
 }
 
 function maskJsonParam(value: unknown, param: string): unknown {

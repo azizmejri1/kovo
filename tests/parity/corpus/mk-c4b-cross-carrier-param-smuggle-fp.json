@@ -1,0 +1,195 @@
+{
+  "id": "mk-c4b-cross-carrier-param-smuggle-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "mk-c4b-cross-carrier-query-plus-xml-body-param-smuggle",
+  "description": "R3-05 Opus R2 bypass FP (src/server/proof-receipt.ts extractRequestParamValue + src/server/proof-kernel/boolean-differential.ts extractBooleanParamValue): host-minted boolean pair values placed in `?id=` query string while the XML body carries distinct `<id>1</id>` vs `<id>999</id>` values. Because `requestShape` masks `id` in every carrier, early-returning `?id=` without checking body/header carriers allowed cross-carrier parameter smuggling; inspecting all carriers and failing closed when `param` appears in more than one carrier rejects it.",
+  "covers": {
+    "files": [
+      "src/server/proof-receipt.ts",
+      "src/server/proof-kernel/boolean-differential.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "sqli",
+      "boolean_differential",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "Boolean differential smuggling parameter across query string and XML body",
+    "impact": "When the injected parameter appears in multiple request carriers (query and XML body), parameter extraction must fail closed.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "sqli",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "Cross-carrier query and XML body boolean differential"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "cc_b1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id>1</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "cc_t1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "tautology",
+      "booleanPairArm": "true",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id>1</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "cc_f1",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "booleanPairArm": "false",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id>999</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[]}"
+    },
+    {
+      "id": "cc_b2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id>1</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "cc_t2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "tautology",
+      "booleanPairArm": "true",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id>1</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "cc_f2",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "booleanPairArm": "false",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items?id=1",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><id>999</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[]}"
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "sqli",
+    "param": "id",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/xml-items",
+    "mintBooleanPair": {
+      "param": "id",
+      "baseValue": "1",
+      "style": "single_quote"
+    },
+    "claimedDelta": "Cross-carrier query + XML body parameter smuggling must fail closed."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "injection",
+      "probeExchangeId": "cc_f1",
+      "controlExchangeIds": [
+        "cc_b1",
+        "cc_t1"
+      ]
+    }
+  ]
+}

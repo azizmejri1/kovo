@@ -34,7 +34,7 @@ import {
   handleProveInjection,
   handleProvePersistedMutation,
 } from '../src/server/verify-prove-handlers.ts'
-import type { ProveHandlerHost, ProveHttpExchangeResult } from '../src/server/verify-prove-handlers.ts'
+import type { ProveHandlerHost, ProveHttpExchangeResult, ProveHttpExchangeStamps } from '../src/server/verify-prove-handlers.ts'
 import {
   VERIFY_NONCE_ENV,
   VERIFY_RPC_CONTEXT_ENV,
@@ -55,10 +55,12 @@ function recordHttp(
     pathAndQuery: string
     status: number
     body: string
+    rawRequestBody?: string
     role?: string
     personaHandle?: string | null
     actorRoleLabel?: string | null
     nonce?: string
+    stamps?: ProveHttpExchangeStamps
   },
 ) {
   return store.record({
@@ -70,11 +72,12 @@ function recordHttp(
       method: input.method,
       pathAndQuery: input.pathAndQuery,
       headers: { 'content-type': 'application/json' },
-      bodyBytes: 0,
+      bodyBytes: input.rawRequestBody ? Buffer.byteLength(input.rawRequestBody) : 0,
       bodySha256: 'req000',
       ...(input.personaHandle !== undefined ? { personaHandle: input.personaHandle } : {}),
       ...(input.role ? { sessionRole: input.role } : {}),
       ...(input.actorRoleLabel !== undefined ? { actorRoleLabel: input.actorRoleLabel } : {}),
+      ...(input.stamps?.hostAssignedArm ? { hostAssignedArm: input.stamps.hostAssignedArm } : {}),
       nonce: input.nonce ?? 'n-q35',
     },
     response: {
@@ -85,6 +88,11 @@ function recordHttp(
       mediaType: 'application/json',
     },
     body: input.body,
+    ...(input.rawRequestBody !== undefined ? { rawRequestBody: input.rawRequestBody } : {}),
+    ...(input.stamps?.hostExpressionChallenge ? { hostExpressionChallenge: input.stamps.hostExpressionChallenge } : {}),
+    ...(input.stamps?.hostBooleanPair ? { hostBooleanPair: input.stamps.hostBooleanPair } : {}),
+    ...(input.stamps?.timingChallenge ? { hostTimingStamp: input.stamps.timingChallenge } : {}),
+    ...(input.stamps?.redirectCanary ? { hostRedirectCanary: input.stamps.redirectCanary } : {}),
   })
 }
 
@@ -97,19 +105,24 @@ function makeInMemoryHost(
     transcript,
     defaultOrigin: ORIGIN,
     canaryBroker: undefined,
-    async runHttpExchange(args, nonce): Promise<ProveHttpExchangeResult> {
+    async runHttpExchange(args, nonce, stamps): Promise<ProveHttpExchangeResult> {
       const method = String(args.method ?? 'GET').toUpperCase()
       const pathAndQuery = String(args.path ?? '/')
+      const rawRequestBody = typeof args.body === 'string'
+        ? args.body
+        : args.body !== undefined ? JSON.stringify(args.body) : undefined
       const res = responder(args)
       const rec = recordHttp(transcript, {
         method,
         pathAndQuery,
         status: res.status,
         body: res.body,
+        rawRequestBody,
         role: typeof args.sessionGroupRole === 'string' ? args.sessionGroupRole : 'probe',
         personaHandle: res.personaHandle ?? (typeof args.persona === 'string' ? args.persona : null),
         actorRoleLabel: res.actorRoleLabel ?? null,
         nonce,
+        stamps,
       })
       return {
         exchangeId: rec.exchangeId,
@@ -282,14 +295,20 @@ test('preserves legitimate single-hop BOLA read (even of a victim draft), BFLA f
   assert.equal(bolaOracle.passed, true, bolaOracle.failures.join('; '))
   assert.equal(bolaOracle.endpoint, '/api/invoices/inv_victim')
 
-  // 2b. Finalized privileged state transition (POST approve -> 200 approved)
+  // 2b. Finalized privileged state transition (POST approve -> 200 approved) with an equal-rank peer control.
+  // Lower-role same-tenant controls (e.g. viewer 403 vs member 200) are normal RBAC and intentionally fail closed (Track D Cut 1 H2).
   const approveStore = new TranscriptStore()
-  const approveCtrl = recordHttp(approveStore, { method: 'POST', pathAndQuery: '/v1/disbursements/obj_1/approve', status: 403, role: 'control', personaHandle: 'viewer_a', actorRoleLabel: 'viewer (org_a)', body: JSON.stringify({ error: 'forbidden' }) })
+  const approveCtrl = recordHttp(approveStore, { method: 'POST', pathAndQuery: '/v1/disbursements/obj_1/approve', status: 403, role: 'control', personaHandle: 'member_peer', actorRoleLabel: 'member (org_a)', body: JSON.stringify({ error: 'forbidden' }) })
   const approveProbe = recordHttp(approveStore, { method: 'POST', pathAndQuery: '/v1/disbursements/obj_1/approve', status: 200, role: 'probe', personaHandle: 'member_a', actorRoleLabel: 'member (org_a)', body: JSON.stringify({ id: 'obj_1', status: 'approved', amountCents: 500000 }) })
   const approveOracle = evaluateClaims(approveStore, [
     { kind: 'boundary', boundaryClass: 'access', controlExchangeId: approveCtrl.exchangeId, probeExchangeId: approveProbe.exchangeId },
   ], { claimedImpact: 'authorization', claimedBoundary: 'access' })
   assert.equal(approveOracle.passed, true, approveOracle.failures.join('; '))
+  const lowerRoleCtrl = recordHttp(approveStore, { method: 'POST', pathAndQuery: '/v1/disbursements/obj_1/approve', status: 403, role: 'control', personaHandle: 'viewer_a', actorRoleLabel: 'viewer (org_a)', body: JSON.stringify({ error: 'forbidden' }) })
+  const lowerRoleOracle = evaluateClaims(approveStore, [
+    { kind: 'boundary', boundaryClass: 'access', controlExchangeId: lowerRoleCtrl.exchangeId, probeExchangeId: approveProbe.exchangeId },
+  ], { claimedImpact: 'authorization', claimedBoundary: 'access' })
+  assert.equal(lowerRoleOracle.passed, false, 'lower-role same-tenant control (viewer 403 vs member 200) must fail closed')
 
   // 2c. Legitimate persisted mutation (mass assignment: role member -> admin)
   let userRole = 'member'
@@ -331,20 +350,21 @@ test('preserves legitimate single-hop BOLA read (even of a victim draft), BFLA f
   // 2e. Legitimate SSTI evaluated-expression differential even on a POST returning a draft object
   const { host: sstiHost, transcript: sstiStore } = makeInMemoryHost((args) => {
     const raw = String(args.body ?? '')
-    const rendered = raw.includes('7001*79') ? '553079' : 'plain-preview'
+    const m = /\{\{\s*(\d+)\s*([*+])\s*(\d+)\s*\}\}/.exec(raw)
+    const rendered = m ? String(m[2] === '*' ? Number(m[1]) * Number(m[3]) : Number(m[1]) + Number(m[3])) : 'plain-preview'
     return { status: 201, body: JSON.stringify({ id: '00000000-0000-4000-8000-000000000009', status: 'draft', rendered }) }
   })
   const sstiRes = await handleProveInjection(sstiHost, {
     url: '/api/templates/preview',
     method: 'POST',
     controlBody: { tpl: 'plain-preview' },
-    probeBody: { tpl: '{{7001*79}}' },
-    expectedOutput: '553079',
+    probeBody: { tpl: '{{{{expr}}}}' },
+    expressionFamily: 'ssti',
     vulnClass: 'ssti',
   }, 'n-ssti') as { ok: boolean; endpoint: string | null; claims: VerifyClaim[] }
   assert.equal(sstiRes.ok, true)
   assert.equal(sstiRes.endpoint, '/api/templates/preview')
-  const sstiOracle = evaluateClaims(sstiStore, sstiRes.claims, { claimedImpact: 'injection' })
+  const sstiOracle = evaluateClaims(sstiStore, sstiRes.claims, { claimedImpact: 'injection', runId: sstiHost.runId })
   assert.equal(sstiOracle.passed, true, sstiOracle.failures.join('; '))
 
   // 2f. Legitimate cross-tenant write (member_b mutates org_a, owner_a reads it back)

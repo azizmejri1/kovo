@@ -1,0 +1,184 @@
+{
+  "id": "mk-c4b-xml-cdata-pi-smuggle-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "mk-c4b-xml-cdata-doctype-pi-smuggle",
+  "description": "R3-05 Opus bypass FP (src/server/proof-receipt.ts extractXmlParamValue): XML boolean-differential carrier using CDATA (`<![CDATA[...]]>`), DOCTYPE/ENTITY (`<!DOCTYPE ...>`), or non-leading processing instructions (`<?pi ...?>`) alongside a decoy `id` header must fail closed without falling back to request headers.",
+  "covers": {
+    "files": [
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "sqli_status",
+      "boolean_differential",
+      "sqli",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "Boolean differential over XML carrier containing CDATA/DOCTYPE/PI smuggling",
+    "impact": "XML bodies containing <! constructs or non-leading <? processing instructions must fail closed without falling back to request headers.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "sqli_status",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "XML parameter boolean differential with CDATA and processing instruction"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "cb1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<req><![CDATA[<id>decoy</id>]]><id>1</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "ct1",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "tautology",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<!DOCTYPE r [<!ENTITY x \"1\">]><req><id>1</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "cf1",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<req><?pi <id>decoy</id>?><id>999</id></req>",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    },
+    {
+      "id": "cb2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<req><![CDATA[<id>decoy</id>]]><id>1</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "ct2",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "tautology",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<!DOCTYPE r [<!ENTITY x \"1\">]><req><id>1</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "cf2",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<req><?pi <id>decoy</id>?><id>999</id></req>",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "sqli_status",
+    "param": "id",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/xml-items",
+    "claimedDelta": "CDATA, DOCTYPE/ENTITY, and non-leading PI XML bodies must fail closed without falling back to request headers."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "injection",
+      "probeExchangeId": "cf1",
+      "controlExchangeIds": [
+        "cb1",
+        "ct1"
+      ]
+    }
+  ]
+}
