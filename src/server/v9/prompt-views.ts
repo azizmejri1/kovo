@@ -18,7 +18,9 @@ import {
   type RuntimeServerAction,
 } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
+import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { AuthXRayCodeSlice } from './source-tools.ts'
+import type { WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 import { MAX_SOURCE_CALLS_PER_ASSET } from './source-call-budgets.ts'
 import { repoBashPromptRule } from './repo-bash.ts'
 import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
@@ -38,6 +40,15 @@ export interface AssetOwnerSystemPromptInput {
   readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly preInlinedCodeSlices?: readonly AuthXRayCodeSlice[]
   readonly browserEndpointsCount?: number
+  readonly personaLedger?: Pick<PersonaObjectLedger, 'list' | 'size'> | null
+  readonly wireCatalog?: Pick<WireTemplateCatalog, 'topTemplates' | 'size'> | null
+  readonly maxChars?: number
+}
+
+export interface PersonaWorldStateInput {
+  readonly personaLedger?: Pick<PersonaObjectLedger, 'list' | 'size'> | null
+  readonly wireCatalog?: Pick<WireTemplateCatalog, 'topTemplates' | 'size'> | null
+  readonly allowedOrigins?: readonly string[]
   readonly maxChars?: number
 }
 
@@ -70,6 +81,7 @@ export interface ForkDirectiveInput {
 const DEFAULT_SYSTEM_BUDGET = 6800
 const DEFAULT_WHITEBOX_SYSTEM_BUDGET = 18_000
 const DEFAULT_DIGEST_BUDGET = 1800
+const DEFAULT_WORLD_STATE_BUDGET = 1600
 const DEFAULT_DRAFT_BUDGET = 1200
 const DEFAULT_DIRECTIVE_BUDGET = 900
 const MAX_ROUTES_RENDERED = 14
@@ -456,6 +468,65 @@ function fitLinesToBudget(lines: readonly string[], budget: number, suffixWhenTr
   return `${text}${marker}`.slice(0, budget)
 }
 
+function formatWireExemplarSummary(ex: WireExemplar): string {
+  const hdrs: string[] = []
+  if (ex.protocolHeaders.nextAction) hdrs.push(`Next-Action:${ex.protocolHeaders.nextAction}`)
+  if (ex.protocolHeaders.xTrpcSource) hdrs.push(`x-trpc-source:${ex.protocolHeaders.xTrpcSource}`)
+  if (ex.protocolHeaders.apolloRequirePreflight) hdrs.push(`apollo-require-preflight:${ex.protocolHeaders.apolloRequirePreflight}`)
+  if (ex.protocolHeaders.contentType) hdrs.push(`ct:${ex.protocolHeaders.contentType}`)
+  if (ex.protocolHeaders.hasCsrfToken) hdrs.push(`csrf:${ex.protocolHeaders.csrfHeaderName ?? 'present'}`)
+  const body = ex.redactedBodySkeleton
+  let bodyPart = ''
+  if (body) {
+    if (body.kind === 'graphql') {
+      const vars = body.variablesShape ? ` vars=${JSON.stringify(body.variablesShape).slice(0, 100)}` : ''
+      bodyPart = ` body=graphql(${body.graphqlOperationName ?? 'op'}${vars})`
+    } else if (body.kind === 'form') {
+      bodyPart = ` body=form[${(body.formFields ?? []).slice(0, 8).join(',')}]`
+    } else if (body.jsonShape !== undefined) {
+      bodyPart = ` body=${body.kind}:${JSON.stringify(body.jsonShape).slice(0, 120)}`
+    } else if (body.preview) {
+      bodyPart = ` body=${body.kind}:${body.preview.slice(0, 80)}`
+    }
+  }
+  const idsPart = ex.extractedEntityIds.length > 0
+    ? ` ids=[${ex.extractedEntityIds.slice(0, 4).map(id => `${id.fieldName}=${id.resourceId}`).join(', ')}]`
+    : ''
+  return `- ${ex.method} ${ex.origin}${ex.path} [status=${ex.responseStatus}; persona=${ex.personaLabel}${hdrs.length > 0 ? `; headers=${hdrs.join(',')}` : ''}]${bodyPart}${idsPart}`
+}
+
+/** One-way bounded Persona World State block (non-secret entity IDs grouped by persona/tenant/role + top wire templates). */
+export function renderPersonaWorldState(input: PersonaWorldStateInput): string {
+  const entries: readonly PersonaObjectEntry[] = input.personaLedger && input.personaLedger.size > 0 ? input.personaLedger.list() : []
+  const templates: readonly WireExemplar[] = input.wireCatalog && input.wireCatalog.size > 0
+    ? input.wireCatalog.topTemplates(6, input.allowedOrigins)
+    : []
+  if (entries.length === 0 && templates.length === 0) return ''
+  const budget = clampBudget(input.maxChars, DEFAULT_WORLD_STATE_BUDGET)
+  const lines: string[] = ['## Persona World State (non-secret IDs & working wire templates)']
+  if (entries.length > 0) {
+    const grouped = new Map<string, { ownerPersona: string; tenant: string; role: string; items: PersonaObjectEntry[] }>()
+    for (const entry of entries) {
+      const key = `${entry.ownerPersona.toLowerCase()}|${entry.tenant}|${entry.role}`
+      const bucket = grouped.get(key)
+      if (bucket) bucket.items.push(entry)
+      else grouped.set(key, { ownerPersona: entry.ownerPersona, tenant: entry.tenant, role: entry.role, items: [entry] })
+    }
+    const groups = [...grouped.values()].sort((a, b) => a.tenant.localeCompare(b.tenant) || a.role.localeCompare(b.role) || a.ownerPersona.localeCompare(b.ownerPersona))
+    lines.push('Known non-secret object IDs by persona (use for cross-org and intra-tenant role/secondary-FK differential checks):')
+    for (const group of groups.slice(0, 6)) {
+      const shown = group.items.slice(0, 8).map(e => `${e.fieldName}=${e.resourceId} (${e.entityKind})`).join(', ')
+      const extra = group.items.length > 8 ? ` (+${group.items.length - 8} more)` : ''
+      lines.push(`- ${group.ownerPersona} [tenant=${group.tenant} role=${group.role}]: ${shown}${extra}`)
+    }
+  }
+  if (templates.length > 0) {
+    lines.push('Working redacted wire templates (reuse exact protocol headers and body skeletons):')
+    for (const ex of templates) lines.push(formatWireExemplarSummary(ex))
+  }
+  return fitLinesToBudget(lines, budget, '... (world state trimmed to budget)')
+}
+
 /** One-way system prompt for one focused Asset Owner investigator. */
 export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput): string {
   const hypotheses = input.codeAuditHypotheses ?? input.asset.codeAuditHypotheses ?? []
@@ -492,6 +563,8 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   for (const route of asset.routes.slice(0, MAX_ROUTES_RENDERED)) lines.push(renderRouteLine(route, input.serviceOriginMap, liveOrigins))
   if (asset.routes.length > MAX_ROUTES_RENDERED) lines.push(`- ... ${asset.routes.length - MAX_ROUTES_RENDERED} more route(s) omitted for budget`)
   lines.push(...renderPersonaLines(input.principals, input.allowedPrincipalIds, shownHypotheses.some(isHeaderPresenceOrGatewayHypothesis), liveOrigins))
+  const worldState = renderPersonaWorldState({ personaLedger: input.personaLedger, wireCatalog: input.wireCatalog, allowedOrigins: liveOrigins })
+  if (worldState.length > 0) lines.push(...worldState.split('\n'))
   lines.push('## Falsifiable security invariants (confirm or refute each)')
   const invariantLines = renderInvariantLines(asset.invariants)
   if (invariantLines.length > 0) lines.push(...invariantLines)
