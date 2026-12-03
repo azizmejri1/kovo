@@ -1403,60 +1403,6 @@ export function executeSearchRepoScan(request: SearchRepoWorkerRequest): SearchR
 }
 
 /**
- * Run host-jailed `search_repo` inside an isolated `UntrustedComputePool` worker thread (`R4-H-15`)
- * with a hard wall-clock deadline (`searchRepoDeadlineMs`) enforced by terminating the worker
- * thread on overrun. Never blocks the host event loop.
- */
-export async function searchRepoInWorker(
-  request: SearchRepoWorkerRequest,
-  opts: UntrustedTaskOptions = {},
-): Promise<SearchRepoWorkerResult> {
-  const startedAt = performance.now()
-  const budgets = resolveRunSafetyBudgets({
-    overrides: {
-      ...(request.deadlineMs !== undefined ? { searchRepoDeadlineMs: request.deadlineMs } : {}),
-      ...(request.maxBytes !== undefined ? { searchRepoMaxBytes: request.maxBytes } : {}),
-    },
-  })
-  const deadlineMs = clampInt(opts.timeoutMs ?? request.deadlineMs, budgets.searchRepoDeadlineMs, 10, 15_000)
-  const maxBytes = budgets.searchRepoMaxBytes
-  try {
-    return await runUntrustedTask<SearchRepoWorkerResult>(
-      'search_repo',
-      {
-        ...request,
-        deadlineMs,
-        maxBytes,
-      },
-      {
-        timeoutMs: deadlineMs,
-        signal: opts.signal,
-        maxPayloadBytes: opts.maxPayloadBytes ?? DEFAULT_UNTRUSTED_MAX_PAYLOAD_BYTES,
-      },
-    )
-  } catch (err) {
-    if (err instanceof UntrustedComputeTimeoutError) {
-      return {
-        query: request.query,
-        mode: request.regex ? 'regex' : 'literal',
-        pathPrefix: request.relPosix ? `/repos/${request.relPosix}` : '/repos',
-        filesScanned: 0,
-        matchCount: 0,
-        truncated: true,
-        truncationReason: 'deadline_exceeded',
-        timedOut: true,
-        deadlineMs,
-        maxBytes,
-        bytesScanned: 0,
-        elapsedMs: Math.max(0, Math.round(performance.now() - startedAt)),
-        matches: [],
-      }
-    }
-    throw err
-  }
-}
-
-/**
  * Run `synthesizeInvariants` off the host event loop inside `UntrustedComputePool` with a hard
  * wall-clock deadline (`R4-H-16`). Authoritative worker API for `exec-recon-planner.ts` (WS-10).
  */

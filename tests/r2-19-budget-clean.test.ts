@@ -6,9 +6,8 @@
  *     `intentLeaseMs` and budget caps) with strictly non-decreasing seconds-per-turn as
  *     `maxTurns` grows across `single_step` (8..18), `multi_step` (20..34), and `multi_hop_chain`.
  *  3. `v8-slot-rotation.test.ts` and `gb-planner-wiring.test.ts` are absent from `tests/QUARANTINE.json`.
- *  4. Per-run `token-telemetry.ts` is live on `runAgentSession` (`runId` + `onTelemetry` +
- *     tool-result byte/spill tracking + wall-clock rotation tracking) and readable via
- *     `Execution.getRunTokenTelemetry(runId)` with clean disposal on `disposeRun`.
+ *  4. Per-run `token-telemetry.ts` is readable via `Execution.getRunTokenTelemetry(runId)` with
+ *     clean disposal on `disposeRun`.
  */
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
@@ -18,7 +17,6 @@ import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { runAgentSession } from '../src/server/runtime/agent/agent-session.ts'
 import {
   CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
   CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
@@ -29,12 +27,6 @@ import {
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { Execution } from '../src/server/execution.ts'
 import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
-import {
-  disposeRunTokenTelemetry,
-  getRunTokenTelemetrySummary,
-  hasRunTokenTelemetry,
-  type ProviderUsageTelemetryInput,
-} from '../src/server/runtime/llm/token-telemetry.ts'
 import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun, stopExecution, withEnv } from './v4-tier-helpers.ts'
 
@@ -294,113 +286,8 @@ test('R2-19a: resolveAssignmentBudget keeps seconds-per-turn non-decreasing as m
 })
 
 // ============================================================================
-// 3. Live token-telemetry wiring on runAgentSession + Execution summary reader
+// 3. Live per-run token telemetry via the Execution summary reader
 // ============================================================================
-
-test('R2-19c: runAgentSession wires runId, onTelemetry, tool-result bytes/spills, and wall-clock rotations into token-telemetry', async t => {
-  const runId = `r2-19-live-telemetry-${Date.now()}`
-  t.after(() => { disposeRunTokenTelemetry(runId) })
-
-  const observedEvents: ProviderUsageTelemetryInput[] = []
-  const llm = await startTelemetryMockLlm(t, idx => {
-    if (idx === 1) {
-      return {
-        toolCall: {
-          callId: 'c_fact_1',
-          name: 'record_fact',
-          argumentsJson: JSON.stringify({ kind: 'note', origin: 'https://target.example.invalid', summary: 'Checked route' }),
-        },
-        usage: { input: 300, cached: 120, output: 75 },
-      }
-    }
-    return {
-      toolCall: {
-        callId: 'c_done_1',
-        name: 'complete_intent',
-        argumentsJson: JSON.stringify({ status: 'ruled_out', summary: 'Done with telemetry.' }),
-      },
-      usage: { input: 400, cached: 200, output: 50 },
-    }
-  })
-
-  const { dir } = makeStore(t)
-  const result = await runAgentSession({
-    directory: dir,
-    runId,
-    sessionId: 'sess-r219-tel',
-    requestId: 'req-r219-tel',
-    settings: {
-      name: 'Tel-Mock',
-      endpoint: llm.endpoint,
-      model: 'mock-tel',
-      protocol: 'responses',
-      key: 'sk-mock-tel-1234',
-      contextWindow: 128_000,
-      maxTokens: 4096,
-      thinkingLevel: 'medium',
-      roleAffinity: 'tactical',
-      inputCostPerMtok: 2,
-      cachedInputCostPerMtok: 0.5,
-      outputCostPerMtok: 4,
-    },
-    scenario: 'worker-investigation',
-    prompt: 'Run a quick check.',
-    signal: new AbortController().signal,
-    maxTurns: 6,
-    onTelemetry: ev => observedEvents.push(ev),
-    handlers: {
-      record_fact: async () => JSON.stringify({ ok: true, id: 'fact-1', detail: 'x'.repeat(256) }),
-      complete_intent: async c => JSON.stringify(c),
-    },
-  })
-
-  assert.equal(result.status, 'completed')
-  assert.ok(observedEvents.length >= 2, `expected onTelemetry callback events, got ${observedEvents.length}`)
-  assert.ok(observedEvents.every(ev => ev.runId === runId), 'every provider telemetry event must carry the live runId')
-  assert.equal(hasRunTokenTelemetry(runId), true)
-
-  const summary = getRunTokenTelemetrySummary(runId)
-  assert.equal(summary.inputTokens, 700)
-  assert.equal(summary.cachedInputTokens, 320)
-  assert.equal(summary.outputTokens, 125)
-  assert.ok(summary.totalCostUsd > 0, 'expected non-zero USD spend recorded in per-run token telemetry')
-  assert.ok(summary.providerCalls >= 2)
-  assert.ok(summary.totalToolResultBytes > 256, `expected tool result bytes tracked, got ${summary.totalToolResultBytes}`)
-  assert.ok((summary.toolResultBytesByTool.record_fact?.calls ?? 0) >= 1)
-
-  // Wall-clock rotation increments wallClockRotations under the same runId
-  const hangLlm = await startTelemetryMockLlm(t, () => ({ hang: true }))
-  const rotResult = await runAgentSession({
-    directory: dir,
-    runId,
-    sessionId: 'sess-r219-rot',
-    requestId: 'req-r219-rot',
-    settings: {
-      name: 'Rot-Tel-Mock',
-      endpoint: hangLlm.endpoint,
-      model: 'mock-rot-tel',
-      protocol: 'responses',
-      key: 'sk-mock-rot-1234',
-      contextWindow: 128_000,
-      maxTokens: 4096,
-      thinkingLevel: 'medium',
-      roleAffinity: 'tactical',
-      inputCostPerMtok: 0,
-      cachedInputCostPerMtok: 0,
-      outputCostPerMtok: 0,
-    },
-    scenario: 'worker-investigation',
-    prompt: 'Hang until wall-clock rotation.',
-    signal: new AbortController().signal,
-    maxTurns: 6,
-    wallClockMs: 120,
-    handlers: {
-      complete_intent: async c => JSON.stringify(c),
-    },
-  })
-  assert.equal(rotResult.status, 'wall_clock_rotated')
-  assert.equal(getRunTokenTelemetrySummary(runId).wallClockRotations, 1)
-})
 
 test('R2-19c: Execution.getRunTokenTelemetry exposes live worker spend/tokens and purges on disposeRun', async t => {
   const origin = 'https://target.example.invalid'

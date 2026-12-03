@@ -12,14 +12,10 @@
 import { registerRunDisposer } from '../../run-disposers.ts'
 
 export const MAX_TRACKED_RUN_TELEMETRY = 512
-export const MAX_TOOLS_PER_RUN_TELEMETRY = 128
 const MAX_RUN_ID_CHARS = 128
-const MAX_TOOL_NAME_CHARS = 64
 const MAX_PROVIDER_KEY_CHARS = 96
 const MAX_PROVIDERS_PER_RUN_TELEMETRY = 64
 const OVERFLOW_TOOL_BUCKET = '__other__'
-
-const SAFE_TOOL_CHAR_RE = /[^A-Za-z0-9_.:/-]/g
 const CONTROL_OR_SPACE_RE = /[\s\0-\x1f\x7f]+/g
 const CONTROL_CHAR_RE = /[\0-\x1f\x7f]+/g
 
@@ -151,15 +147,6 @@ function normalizeRunId(runId: string): string {
   if (typeof runId !== 'string') return ''
   const cleaned = runId.trim().replace(CONTROL_OR_SPACE_RE, '_').slice(0, MAX_RUN_ID_CHARS)
   return cleaned
-}
-
-function sanitizeToolName(toolName: string): string {
-  if (typeof toolName !== 'string') return 'unknown'
-  const cleaned = toolName
-    .trim()
-    .replace(SAFE_TOOL_CHAR_RE, '_')
-    .slice(0, MAX_TOOL_NAME_CHARS)
-  return cleaned || 'unknown'
 }
 
 function nonNegInt(value: unknown): number {
@@ -339,51 +326,6 @@ export function recordProviderUsageTelemetry(input: ProviderUsageTelemetryInput)
     entry.outputTokens += addOutput
     entry.costUsd += addCost
   }
-}
-
-/**
- * Record tool-result byte volume (and spill flag) by tool name so oversized context drivers
- * (e.g., `derive_evidence`, `request_http`, `query_facts`) are immediately visible per run.
- */
-export function recordToolResultSizeTelemetry(input: ToolResultSizeTelemetryInput): void {
-  const runId = normalizeRunId(input.runId)
-  if (!runId) return
-
-  const state = getOrCreateRunState(runId)
-  const rawName = sanitizeToolName(input.toolName)
-  const toolKey = state.toolResultBytesByTool.has(rawName) || state.toolResultBytesByTool.size < MAX_TOOLS_PER_RUN_TELEMETRY
-    ? rawName
-    : OVERFLOW_TOOL_BUCKET
-
-  const addBytes = nonNegInt(input.bytes)
-  const addSpill = input.spilled ? 1 : 0
-
-  const existing = state.toolResultBytesByTool.get(toolKey)
-  if (existing) {
-    existing.calls += 1
-    existing.bytes += addBytes
-    existing.spilledCount += addSpill
-  } else {
-    state.toolResultBytesByTool.set(toolKey, {
-      calls: 1,
-      bytes: addBytes,
-      spilledCount: addSpill,
-    })
-  }
-  state.totalToolResultBytes += addBytes
-  state.toolResultSpills += addSpill
-}
-
-/**
- * Record wall-clock worker/session rotations under `runId`.
- */
-export function recordWallClockRotationTelemetry(runId: string, count = 1): void {
-  const normalized = normalizeRunId(runId)
-  if (!normalized) return
-  const add = nonNegInt(count)
-  if (add <= 0) return
-  const state = getOrCreateRunState(normalized)
-  state.wallClockRotations += add
 }
 
 /**

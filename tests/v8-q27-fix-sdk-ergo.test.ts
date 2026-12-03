@@ -16,12 +16,6 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import {
-  KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-  KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
-  KOVO_VERIFY_TOOL_DESCRIPTION,
-  kovoVerifyHelperGuidance,
-} from '../src/server/runtime/agent/agent-prompts.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
@@ -265,14 +259,6 @@ test('Documented recipes use valid DERIVED_SECRET_KINDS, stay within LOC/byte bu
 
   const loc = (text: string) => text.trimEnd().split('\n').length
   assert.ok(loc(tsSdk) <= 900, `kovo_verify.ts is ${loc(tsSdk)} LOC (> 900)`)
-
-  const guidance = kovoVerifyHelperGuidance()
-  assert.ok(
-    Buffer.byteLength(guidance, 'utf8') <= KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-    `kovoVerifyHelperGuidance() is ${Buffer.byteLength(guidance, 'utf8')} B (> ${KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES} B)`,
-  )
-  assert.ok(KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN.split('\n').length <= 12)
-  assert.ok(KOVO_VERIFY_TOOL_DESCRIPTION.includes('kind: "hmac_key"'))
 
   // Invalid 'signing_material' must not appear; valid DerivedSecretKind must be used in multihop-chains.md
   assert.equal(playbook.includes('signing_material'), false, 'multihop-chains.md must not reference invalid kind signing_material')

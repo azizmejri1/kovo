@@ -6,7 +6,7 @@
  *   2. Unified executor: EXCHANGE -> HOP -> Transport -> PROJECTORS order, traces, error propagation,
  *      kill-switch scope policy, binding contract, hop limit, short-circuit.
  *   3. RequestBroker implements BrokerPort and runs H1 / H2 / WS through the live pipeline.
- *   4. Pure `export *` shim parity for the six moved modules.
+ *   4. Pure `export *` shim parity for the five moved modules.
  *   5. Scoped W2-A `scripts/path-moves.json` ledger validation.
  */
 import assert from 'node:assert/strict'
@@ -62,7 +62,7 @@ const INTRINSIC: ReadonlySet<StageName> = new Set<StageName>([
   'websocket-exchange-normalization',
 ])
 const ALL_STAGES = [...EXCHANGE_PIPELINE, ...HOP_PIPELINE, ...PROJECTORS]
-const MOVED = ['broker', 'request-admission', 'approval-judge', 'exec-brokered-transport', 'canary-broker', 'transport'] as const
+const MOVED = ['broker', 'request-admission', 'approval-judge', 'canary-broker', 'transport'] as const
 
 const names = (stages: readonly { name: string }[]): string[] => stages.map(s => s.name)
 
@@ -529,7 +529,7 @@ test('W2-A RequestBroker H2: executeHttp2Exchange dials the pinned loopback HTTP
 // 4. Shim retirement (W4-D) & 5. scoped ledger validation
 // ---------------------------------------------------------------------------------------------
 
-test('W2-A shims: the six flat D3=A shims are retired (W4-D) and the canonical modules carry the runtime bindings', async () => {
+test('W2-A shims: the five flat D3=A shims are retired (W4-D) and the canonical modules carry the runtime bindings', async () => {
   for (const name of MOVED) {
     assert.equal(existsSync(join(REPO_ROOT, `src/server/${name}.ts`)), false, `${name}: flat D3=A shim must be deleted after W4-D`)
     const canonical = await import(`../src/server/boundary/transport/${name}.ts`) as Record<string, unknown>
@@ -537,7 +537,7 @@ test('W2-A shims: the six flat D3=A shims are retired (W4-D) and the canonical m
   }
 })
 
-test('W2-A ledger: the six boundary/transport moves are recorded and valid with their shims retired', () => {
+test('W2-A ledger: the five boundary/transport moves are recorded and valid with their shims retired', () => {
   const ledger = loadRepoMoveLedger(REPO_ROOT)
   const mine = ledger.moves.filter(m => m.wave === 'W2' && m.to.startsWith('src/server/boundary/transport/'))
   assert.deepEqual(

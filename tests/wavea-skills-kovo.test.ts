@@ -10,8 +10,7 @@
  *  2. Every `src/skills/*.md` file has ZERO benchmark-specific persona/lab handles
  *     (`member_b`, `owner_a`, `dual_member`, `fast_lab`, `member_a`, `viewer_a`) and
  *     (the real-repo contamination scan itself lives in tests/v8-contamination.test.ts).
- *  3. `src/skills/multihop-chains.md` Section 1 stays <= 1200 chars for pre-injection
- *     and every `SPECIALIST_PROFILES` skill slug resolves to a real `src/skills/*.md` file.
+ *  3. `src/skills/multihop-chains.md` Section 1 stays <= 1200 chars for pre-injection.
  *  4. `src/server/agent-prompts.ts` has zero hardcoded `"Stage 1 -> Stage 2 -> Stage 3 -> Stage 4"`
  *     or `"Stages 2-4"` / `"Hops 2-4"` boilerplate, and `src/server/exec-dispatch.ts` does not
  *     tell workers to `"submit a DeclarativeReplaySpec"`.
@@ -21,11 +20,9 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 
-import { SPECIALIST_PROFILES } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   MULTIHOP_CHAINS_SKILL,
   clearSkillsCache,
-  listSkills,
   selectPreInjectionSkills,
 } from '../src/server/runtime/tools/skills.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
@@ -82,15 +79,8 @@ test('all src/skills/*.md have zero retired Replay Spec fields/kinds and zero be
   // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })
 
-test('SPECIALIST_PROFILES slugs and multihop-chains.md Section 1 budget remain intact', () => {
+test('multihop-chains.md Section 1 budget remains intact', () => {
   clearSkillsCache()
-  const known = new Set(listSkills().map(s => s.name))
-  for (const [profileId, cfg] of Object.entries(SPECIALIST_PROFILES)) {
-    for (const slug of cfg.skills) {
-      assert.ok(known.has(slug), `SPECIALIST_PROFILES[${profileId}] missing skill ${slug}`)
-    }
-  }
-
   const multihop = readFileSync(join(SKILLS_DIR, 'multihop-chains.md'), 'utf8')
   const section2Idx = multihop.indexOf('\n## 2.')
   assert.ok(section2Idx > 0, 'multihop-chains.md must have Section 2 heading')
@@ -113,6 +103,5 @@ test('agent-prompts.ts and exec-dispatch.ts avoid hardcoded 4-stage count boiler
   assert.equal(prompts.includes('Stage 1 -> Stage 2 -> Stage 3 -> Stage 4'), false)
   assert.equal(prompts.includes('Stages 2-4'), false)
   assert.equal(prompts.includes('Hops 2-4'), false)
-  assert.ok(prompts.includes('N-hop causal chain'))
   assert.equal(dispatch.includes('submit a DeclarativeReplaySpec'), false)
 })

@@ -242,13 +242,13 @@ test('ExecBoardManager owns one isolated FrontierPort per run and evicts it on c
   assert.equal(board.frontierPortFor('run-1'), port)
   assert.notEqual(board.frontierPortFor('run-2'), port)
 
-  const preview = board.previewProposals('run-1', [proposal('a'), proposal('a')])
+  const preview = board.frontierPortFor('run-1').preview([proposal('a'), proposal('a')])
   assert.deepEqual(preview.counts, { proposed: 2, accepted: 1, rejected: 1, closedByRootEdge: 0 })
-  assert.deepEqual(board.commitProposals('run-1', preview), { committed: ['a'], stale: false })
-  assert.deepEqual(board.commitProposals('run-1', preview), { committed: [], stale: true })
+  assert.deepEqual(board.frontierPortFor('run-1').commit(preview, preview.revision), { committed: ['a'], stale: false })
+  assert.deepEqual(board.frontierPortFor('run-1').commit(preview, preview.revision), { committed: [], stale: true })
   board.closeRootViolationEdge('run-1', 'edge:x', 'finding-x')
-  assert.equal(board.previewProposals('run-1', [proposal('b', { rootViolationKey: 'edge:x' })]).counts.closedByRootEdge, 1)
-  assert.equal(board.previewProposals('run-2', [proposal('b', { rootViolationKey: 'edge:x' })]).counts.accepted, 1)
+  assert.equal(board.frontierPortFor('run-1').preview([proposal('b', { rootViolationKey: 'edge:x' })]).counts.closedByRootEdge, 1)
+  assert.equal(board.frontierPortFor('run-2').preview([proposal('b', { rootViolationKey: 'edge:x' })]).counts.accepted, 1)
 
   board.cleanupRun('run-1')
   assert.deepEqual(evicted, ['run-1'])

@@ -212,15 +212,15 @@ slices only (see `AGENTS.md`).
 | `src/server/execution.ts` | 4363 | Run lifecycle, phase sequencing, budgets, finalize | `Execution`, `execution`, `ExecutionCheckpoint`, `resolvePhaseAFloorWallClockMs` |
 | `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `planMultiTrialExpansion`, `selectProbeCandidates`, `resolvePhaseRequestBudgets`, `formatHopCheckpointForAssignment` |
 | `src/server/exec-floor-lane.ts` | 1383 | Phase A deterministic floor lane | `ExecFloorLane`, `ExecFloorLaneHost` |
-| `src/server/exec-worker-runner.ts` | 246 | Worker-session clone/teardown helpers (v8 specialist loop deleted in Kill-v8 Stage 2) | `ExecWorkerRunner`, `ExecWorkerHost`, `ExecBrokeredTransportContext` |
+| `src/server/exec-worker-runner.ts` | 50 | Terminal assignment handoff + persona-clone disposal (v5–v8 worker plumbing deleted in KILL-DEAD-ENGINE Tier A) | `ExecWorkerRunner`, `ExecWorkerHost` |
 | `src/server/exec-verify.ts` | 2769 | Bridges agent submissions to the proof kernel | `ExecVerifier`, `runAgentScriptProof`, `syncVerifyArtifactsToLedger`, `extractAgentProofTarget` |
 | `src/server/exec-recon-planner.ts` | 3730 | Phase 0 → lane/step planning, hop-checkpoint parsing | — |
 | `src/server/frontier-scheduler.ts` | 725 | Pure beam/EVI/quotas/termination | `selectNextWaveAssignments`, `evaluateWaveProgress`, `DEAD_END_STRIKE_LIMIT` |
 | `src/server/graph-coordinator.ts` | 762 | Typed chain hops and dispatch-plan validation | `extractChainHops`, `ChainHop` |
 | `src/server/world-graph.ts` | 749 | Bounded World Graph snapshot primitives (v8 planner consumer deleted in Kill-v8 Stage 2) | — |
-| `src/server/llm-planner.ts` | 495 | Planner prompt/decision primitives (v8 planner loop deleted in Kill-v8 Stage 2) | — |
-| `src/server/agent-session.ts` | 3766 | Host-side model loop + worker tool surface | `runAgentSession`, `buildWorkerTools`, `SpecSubmissionTracker`, `PARALLEL_READ_ONLY_TOOLS` |
-| `src/server/agent-prompts.ts` | 3075 | Turn/wall-clock budgets, settlement, proof-gap vocabulary | `wallClockSettlementMs`, `SPEC_PROOF_GAP_CODES`, `NEGATIVE_EDGE_PROOF_GAP_CODES` |
+| `src/server/orchestration/planner/persona-tenancy.ts` | 79 | Persona tenant-role context for grey-box multi-hop steps (rest of `llm-planner.ts` deleted in KILL-DEAD-ENGINE Tier A) | `derivePersonaTenancy`, `isMultiTenantTenancy` |
+| `src/server/agent-session.ts` | 317 | Coordinator-chat LLM turn (durable transcript, profile failover); the v5–v8 host worker loop + tool surface was deleted in KILL-DEAD-ENGINE Tier A | `agentTurn` |
+| `src/server/agent-prompts.ts` | 526 | Coordinator scenario prompts, host tiering, det-lead summaries, specialist routing, wall-clock settlement thresholds | `wallClockSettlementMs`, `classifyHostTier`, `coordinatorPrompt` |
 
 ```mermaid
 flowchart TD
@@ -229,17 +229,15 @@ flowchart TD
   execution --> exec-verify
   execution --> exec-dispatch
   execution --> exec-recon-planner
-  exec-worker-runner --> exec-floor-lane
-  exec-worker-runner --> exec-verify
-  exec-worker-runner --> exec-dispatch
-  exec-worker-runner --> agent-session
   exec-floor-lane --> exec-dispatch
   exec-dispatch --> agent-session
   exec-dispatch --> frontier-scheduler
   exec-dispatch --> graph-coordinator
-  exec-recon-planner --> world-graph
-  exec-recon-planner --> llm-planner
+  exec-dispatch --> world-graph
+  exec-recon-planner --> greybox-multihop
+  exec-recon-planner --> agent-session
   exec-recon-planner --> graph-coordinator
+  greybox-multihop --> persona-tenancy
   frontier-scheduler --> capability-ledger
   agent-session --> agent-prompts
   exec-verify --> verify-rpc

@@ -2,12 +2,8 @@
  * v8 SDK Adoption Tests (Queue #18 Bottleneck #2).
  *
  * Verifies:
- *  1. `agent-session.ts` advertises v8 multi-hop SDK helpers (`ctx.seal_capability`,
- *     `ctx.http_send({ ..., capability })`, `ctx.hmac_sign`, `ctx.jwt_sign`, `ctx.await_async`,
- *     `ctx.prove_composite`), Mode A (`fresh_clean_replay`), and Attacker-Origin Provenance in
- *     `KOVO_VERIFY_TOOL_DESCRIPTION`, `kovoVerifyHelperGuidance()`,
- *     `kovoVerifyPromptHint()`, and `workerSessionInstructions()`, while staying within all
- *     prompt byte budgets and preserving expanded 4 KB multi-hop briefs in `buildAgenticPromptContext`.
+ *  1. Expanded multi-hop assignment briefs exceed the 1536 B base budget while staying within
+ *     the 4 KB with-code budget.
  *  2. `skills.ts` deterministically pre-injects `multihop-chains` for `chain` lane / multi-hop
  *     steps without regressing single-hop M1.4 pre-injection rankings.
  *  3. `assignment-brief.ts` renders `multiHopProofContract` (Attacker-Origin Provenance rule,
@@ -23,16 +19,6 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 
-import {
-  KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-  KOVO_VERIFY_MULTIHOP_HELPERS,
-  KOVO_VERIFY_TOOL_DESCRIPTION,
-  SPECIALIST_PROFILES,
-  buildAgenticPromptContext,
-  kovoVerifyHelperGuidance,
-  kovoVerifyPromptHint,
-  workerSessionInstructions,
-} from '../src/server/runtime/agent/agent-session.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
@@ -52,59 +38,16 @@ import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-al
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 
+// Representative specialist profile skill sets (formerly read from the retired v5–v8 SPECIALIST_PROFILES).
+const BOLA_PROFILE_SKILLS: readonly string[] = ['bola-idor-race', 'source-first-audit', 'false-positive-elimination']
+const AUTH_PROFILE_SKILLS: readonly string[] = ['jwt-session-security', 'auth-oauth-oidc', 'clerk-auth0-oidc', 'false-positive-elimination']
+const PROTOCOL_CACHE_EDGE_PROFILE_SKILLS: readonly string[] = ['cache-smuggling-desync', 'cve-runtime-correlation', 'cors-csrf-cross-origin', 'false-positive-elimination']
+
 // ============================================================================
-// 1. kovo_verify tool description, helper guidance & system instructions
+// 1. Expanded multi-hop assignment brief budget
 // ============================================================================
 
-test('kovo_verify guidance, tool description, prompt hint, and system prompt advertise v8 multi-hop SDK helpers', () => {
-  const expectedHelperNames = [
-    'seal_capability',
-    'http_send',
-    'hmac_sign',
-    'jwt_sign',
-    'await_async',
-    'prove_composite',
-  ] as const
-
-  assert.deepEqual(
-    KOVO_VERIFY_MULTIHOP_HELPERS.map(h => h.name),
-    [...expectedHelperNames],
-  )
-
-  const guidance = kovoVerifyHelperGuidance()
-  const hint = kovoVerifyPromptHint()
-  const sysPrompt = workerSessionInstructions('worker-investigation', { hasKovoVerify: true })
-
-  // All 6 multi-hop helpers appear in the tool description, helper guidance, and active system prompt.
-  for (const name of expectedHelperNames) {
-    assert.ok(KOVO_VERIFY_TOOL_DESCRIPTION.includes(`ctx.${name}`), `tool description missing ctx.${name}`)
-    assert.ok(guidance.includes(`ctx.${name}`), `helper guidance missing ctx.${name}`)
-    assert.ok(sysPrompt.includes(`ctx.${name}`), `system prompt missing ctx.${name}`)
-  }
-
-  // Compact prompt hint names the v8 multi-hop helpers and stays <= 512 B.
-  for (const name of ['seal_capability', 'hmac_sign', 'jwt_sign', 'await_async', 'prove_composite']) {
-    assert.ok(hint.includes(name), `prompt hint missing ${name}`)
-  }
-  assert.ok(Buffer.byteLength(hint, 'utf8') <= 512, `prompt hint ${Buffer.byteLength(hint, 'utf8')} B > 512 B`)
-  assert.ok(
-    Buffer.byteLength(guidance, 'utf8') <= KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-    `helper guidance ${Buffer.byteLength(guidance, 'utf8')} B > ${KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES} B`,
-  )
-
-  // Mode A + Attacker-Origin Provenance rule are explicitly present across all three surfaces.
-  for (const [label, text] of [
-    ['tool description', KOVO_VERIFY_TOOL_DESCRIPTION],
-    ['helper guidance', guidance],
-    ['system prompt', sysPrompt],
-  ] as const) {
-    assert.match(text, /fresh_clean_replay/, `${label} must specify Mode A fresh_clean_replay`)
-    assert.match(text, /low-priv/i, `${label} must specify low-privilege attacker origin`)
-    assert.match(text, /owner|privileged/i, `${label} must reserve privileged/owner personas for controls`)
-  }
-})
-
-test('buildAgenticPromptContext preserves expanded <= 4 KB multi-hop assignment briefs without 1536 B truncation', () => {
+test('multi-hop assignment briefs expand past 1536 B while staying within the <= 4 KB budget', () => {
   const packet = buildAssignmentBriefPacket({
     missionKind: 'multihop_chain',
     origin: 'https://api.example.test',
@@ -127,10 +70,6 @@ test('buildAgenticPromptContext preserves expanded <= 4 KB multi-hop assignment 
   })
   assert.ok(packet.bytes > ASSIGNMENT_BRIEF_MAX_BYTES, 'multi-hop brief with checkpoint + contract exercises >1536 B path')
   assert.ok(packet.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
-
-  const ctx = buildAgenticPromptContext({ assignmentBrief: packet.text })
-  assert.equal(ctx.evidenceBrief, packet.text, 'expanded multi-hop brief must not be truncated mid-JSON at 1536 B')
-  assert.doesNotThrow(() => JSON.parse(String(ctx.evidenceBrief)))
 })
 
 // ============================================================================
@@ -139,8 +78,8 @@ test('buildAgenticPromptContext preserves expanded <= 4 KB multi-hop assignment 
 
 test('skills.ts deterministically pre-injects multihop-chains for chain lane and multi-hop steps without regressing M1.4', () => {
   clearSkillsCache()
-  const bolaSkills = SPECIALIST_PROFILES['bola-bfla-specialist'].skills
-  const authSkills = SPECIALIST_PROFILES['auth-session-oauth-specialist'].skills
+  const bolaSkills = BOLA_PROFILE_SKILLS
+  const authSkills = AUTH_PROFILE_SKILLS
 
   const multiHopCases = [
     { profileSkills: bolaSkills, lane: 'chain' },
@@ -168,7 +107,7 @@ test('skills.ts deterministically pre-injects multihop-chains for chain lane and
 
   // Single-hop M1.4 rankings must remain untouched.
   const singleHop = selectPreInjectionSkills({
-    profileSkills: SPECIALIST_PROFILES['protocol-cache-edge-specialist'].skills,
+    profileSkills: PROTOCOL_CACHE_EDGE_PROFILE_SKILLS,
     techTags: ['cdn'],
     sinkKind: 'redirect',
     title: 'Cache deception on authenticated route',

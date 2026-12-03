@@ -17,7 +17,6 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 
-import { SPECIALIST_PROFILES } from '../src/server/runtime/agent/agent-session.ts'
 import {
   ASSIGNMENT_BRIEF_HOP_CHECKPOINT_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES,
@@ -50,6 +49,12 @@ import {
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
+
+// Representative specialist profile skill sets (formerly read from the retired v5–v8 SPECIALIST_PROFILES).
+const BOLA_PROFILE_SKILLS: readonly string[] = ['bola-idor-race', 'source-first-audit', 'false-positive-elimination']
+const AUTH_PROFILE_SKILLS: readonly string[] = ['jwt-session-security', 'auth-oauth-oidc', 'clerk-auth0-oidc', 'false-positive-elimination']
+const CLIENT_DOM_PROFILE_SKILLS: readonly string[] = ['client-side-xss-postmessage', 'prototype-pollution-dom-server', 'cors-csrf-cross-origin', 'websocket-cswsh', 'oob-ssrf-browser-chain', 'cross-host-chaining', 'recon-modern-spa']
+const PROTOCOL_CACHE_EDGE_PROFILE_SKILLS: readonly string[] = ['cache-smuggling-desync', 'cve-runtime-correlation', 'cors-csrf-cross-origin', 'false-positive-elimination']
 
 // ============================================================================
 // 1. Skill resolution, playbook completeness & zero benchmark leakage
@@ -140,8 +145,8 @@ test('zero benchmark literals or raw secrets exist in multihop-chains.md, skills
 // ============================================================================
 
 test('selectPreInjectionSkills automatically injects multihop-chains on multi-hop assignments while preserving domain playbooks', () => {
-  const bolaSkills = SPECIALIST_PROFILES['bola-bfla-specialist'].skills
-  const authSkills = SPECIALIST_PROFILES['auth-session-oauth-specialist'].skills
+  const bolaSkills = BOLA_PROFILE_SKILLS
+  const authSkills = AUTH_PROFILE_SKILLS
 
   // Explicit flags: multiHop / hasHopCheckpoint / hopDepth >= 2 / missionKind.
   for (const opts of [
@@ -175,7 +180,7 @@ test('selectPreInjectionSkills automatically injects multihop-chains on multi-ho
 
   // Even when domain skills score very high from techTags + sinkKind, multi-hop guarantees inclusion.
   const highDomain = selectPreInjectionSkills({
-    profileSkills: SPECIALIST_PROFILES['client-browser-dom-specialist'].skills,
+    profileSkills: CLIENT_DOM_PROFILE_SKILLS,
     techTags: ['dom', 'postmessage', 'client-side', 'xss', 'cors', 'csrf'],
     sinkKind: 'postmessage_iframe',
     hasHopCheckpoint: true,
@@ -195,16 +200,9 @@ test('selectPreInjectionSkills automatically injects multihop-chains on multi-ho
 })
 
 test('M1.4 skill invariants and single-hop pre-injection rankings remain intact', () => {
-  const known = new Set(listSkills().map(s => s.name))
-  for (const [profileId, cfg] of Object.entries(SPECIALIST_PROFILES)) {
-    for (const slug of cfg.skills) {
-      assert.ok(known.has(slug), `M1.4 regression: missing skill ${profileId}:${slug}`)
-    }
-  }
-
   // Exact M1.4 single-hop cache-deception check must not spuriously inject multihop-chains.
   const cacheInput = {
-    profileSkills: SPECIALIST_PROFILES['protocol-cache-edge-specialist'].skills,
+    profileSkills: PROTOCOL_CACHE_EDGE_PROFILE_SKILLS,
     techTags: ['cdn'],
     sinkKind: 'redirect',
     title: 'Cache deception on authenticated route',
@@ -221,7 +219,7 @@ test('M1.4 skill invariants and single-hop pre-injection rankings remain intact'
       title: 'det_lead upgrade · authz_matrix PATCH /v3/admin/users/:id',
       hypothesis: 'Reproduce it and chain it into a higher-impact finding.',
       category: 'broken-access-control',
-      profileSkills: SPECIALIST_PROFILES['bola-bfla-specialist'].skills,
+      profileSkills: BOLA_PROFILE_SKILLS,
     }),
     false,
   )

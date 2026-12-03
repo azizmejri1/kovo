@@ -288,13 +288,6 @@
       "kind": "move"
     },
     {
-      "from": "src/server/exec-brokered-transport.ts",
-      "to": "src/server/boundary/transport/exec-brokered-transport.ts",
-      "wave": "W2",
-      "shimExpiresWave": "W4-D",
-      "kind": "move"
-    },
-    {
       "from": "src/server/canary-broker.ts",
       "to": "src/server/boundary/transport/canary-broker.ts",
       "wave": "W2",
@@ -372,27 +365,6 @@
       "kind": "move"
     },
     {
-      "from": "src/server/agent-tool-registry.ts",
-      "to": "src/server/runtime/tools/agent-tool-registry.ts",
-      "wave": "W2",
-      "shimExpiresWave": "W4-D",
-      "kind": "move"
-    },
-    {
-      "from": "src/server/exploiter-tools.ts",
-      "to": "src/server/runtime/tools/exploiter-tools.ts",
-      "wave": "W2",
-      "shimExpiresWave": "W4-D",
-      "kind": "move"
-    },
-    {
-      "from": "src/server/ptc-exploiter.ts",
-      "to": "src/server/runtime/tools/ptc-exploiter.ts",
-      "wave": "W2",
-      "shimExpiresWave": "W4-D",
-      "kind": "move"
-    },
-    {
       "from": "src/server/ptc-rpc.ts",
       "to": "src/server/runtime/tools/ptc-rpc.ts",
       "wave": "W2",
@@ -449,7 +421,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "2cd275ca7238709ec26786283e5456edda8e1efcfc0436b9d7dfed5129996b39"
+      "astFingerprint": "107adfc7c9b314356cce7cd76e5bfc283949992e1702f85965e7be375b47365a"
     },
     {
       "from": "src/server/probe-plan.ts",
@@ -465,7 +437,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "f2ecbbc2d96aadf8b7fbc7953e1d5df94dbee2482d1089c70f34064c7838b55d"
+      "astFingerprint": "948c049a3e2adcd3ffeaacce406ea646aac2f40ec46cc78640a619275373547f"
     },
     {
       "from": "src/server/exec-worker-runner.ts",
@@ -473,7 +445,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "683d670b6f246ae7d0c2af22a17c3ff64d0686695b6d7f4e918d5bc53f8ac0a1"
+      "astFingerprint": "6e9a601b985785f1ac92d5e48b658e6fd22c46fe5d6f7a9c7dc3079eca8fb325"
     },
     {
       "from": "src/server/exec-floor-lane.ts",
@@ -489,7 +461,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "58277743dc9c61f6ab0fe09f6cf708caa8bbea0fc66311ce28579def7fdf9ac8"
+      "astFingerprint": "8a50f5e6ef75196edab98c5f53e93d80d57fb72d2b1af73976936474604f5db3"
     },
     {
       "from": "src/server/oob-drain.ts",

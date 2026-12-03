@@ -27,7 +27,7 @@ import { describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 
 import { CREDENTIALS_DIR_ENV, privateModelProfiles } from '../src/server/runtime/llm/model-settings.ts'
-import { runAgentSession } from '../src/server/runtime/agent/agent-session.ts'
+import { agentTurn } from '../src/server/runtime/agent/agent-session.ts'
 import { classifyProviderFailure, providerPool } from '../src/server/runtime/llm/provider.ts'
 import { Store } from '../src/server/store.ts'
 import { ModelGate } from '../scripts/benchmark-parallel.ts'
@@ -555,14 +555,14 @@ describe('R3-02 loopback ModelGate egress, preflight fail-fast, and model_error 
     assert.equal(resolved.length, 1)
 
     // 1. Without KOVO_ALLOW_LOCAL_MODEL: EgressGateway blocks before hitting gate (peak=0),
-    //    runAgentSession preserves the redacted EgressDenied detail, and classifyProviderFailure
+    //    agentTurn preserves the redacted EgressDenied detail, and classifyProviderFailure
     //    MUST NOT misclassify it as retryable stream_drop.
     delete process.env.KOVO_ALLOW_LOCAL_MODEL
     delete process.env.KOVO_OFFLINE
     const sessionDir = makeTmpDir(t, 'r302-session-')
     let blockedErr: Error | null = null
     try {
-      await runAgentSession({
+      await agentTurn({
         directory: sessionDir,
         sessionId: 'r302-blocked-check',
         requestId: randomUUID(),
@@ -576,7 +576,7 @@ describe('R3-02 loopback ModelGate egress, preflight fail-fast, and model_error 
       blockedErr = err instanceof Error ? err : new Error(String(err))
     }
     assert.ok(blockedErr, 'loopback ModelGate call without KOVO_ALLOW_LOCAL_MODEL must fail closed')
-    assert.match(blockedErr.message, /model_error.*Plaintext HTTP egress/i, 'runAgentSession must preserve redacted model_error detail')
+    assert.match(blockedErr.message, /model_error.*Plaintext HTTP egress/i, 'agentTurn must preserve redacted model_error detail')
     assert.equal(blockedErr.message.includes(TEST_KEY_CANARY), false, 'error detail must never leak API key')
     assert.equal(gate.stats().peak, 0, 'EgressGateway must block before reaching loopback gate when KOVO_ALLOW_LOCAL_MODEL is unset')
     assert.equal(
