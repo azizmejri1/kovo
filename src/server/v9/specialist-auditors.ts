@@ -19,6 +19,7 @@ import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinato
 import { escalateStuckLead, isLeadEligibleForEscalation, type FailedTraceEntry } from './proof-synthesizer.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { SpendController, type SpendControllerTelemetry } from './spend-controller.ts'
+import type { WorkflowPlan } from './workflow-synthesizer.ts'
 
 export type SpecialistAuditorId =
   | 'tenant_isolation_bola'
@@ -51,6 +52,8 @@ export interface SpecialistAuditorRunInput {
   readonly obligations?: readonly DataAccessObligation[]
   readonly authXRay?: AuthXRayReport | null
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
+  readonly workflowPlans?: readonly WorkflowPlan[]
+  readonly seedLeads?: readonly ExecutableLeadInput[]
   readonly turnDriver?: Option7TurnDriver | null
   readonly spendController?: SpendController | null
   readonly signal?: AbortSignal
@@ -449,6 +452,8 @@ export interface LeadMarketSweepInput {
   readonly obligations?: readonly DataAccessObligation[]
   readonly authXRay?: AuthXRayReport | null
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
+  readonly workflowPlans?: readonly WorkflowPlan[]
+  readonly seedLeads?: readonly ExecutableLeadInput[]
   readonly turnDriver?: Option7TurnDriver | null
   readonly budgetUsd?: number
   readonly spentUsd?: () => number
@@ -515,6 +520,13 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
     ...(input.codeAuditHypotheses ? { codeAuditHypotheses: input.codeAuditHypotheses } : {}),
     ...(input.obligations ? { obligations: input.obligations } : {}),
   })
+  if (input.workflowPlans && input.workflowPlans.length > 0) {
+    const wfIngest = market.ingestWorkflowPlans(input.workflowPlans)
+    if (wfIngest.ingested > 0 || wfIngest.superseded > 0) {
+      input.onNote?.(`lead-market ingested ${wfIngest.ingested} workflow plan(s) (${wfIngest.superseded} superseded, ${wfIngest.deduplicated} deduplicated)`)
+    }
+  }
+  for (const lead of input.seedLeads ?? []) market.enqueue(lead)
 
   const executedAssets: CrownJewelAsset[] = []
   const runDrainPass = async (): Promise<void> => {
