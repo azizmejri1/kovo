@@ -394,6 +394,30 @@ const CATEGORY_CHECKLIST = Object.freeze({
   'llm-ai-security': ['Treat model output and retrieved content as untrusted: constrain tool permissions and validate actions server-side.'],
 })
 
+// Class-shaped `Finding.category` values (legacy grader keys / oracle classes) -> OWASP coverage cell, so their
+// remediation checklist is never empty. Mirrors `src/vuln-taxonomy.ts` (the published CLI cannot import `src/`);
+// `tests/taxonomy-exhaustiveness.test.ts` pins every entry to `CANONICAL_CLASS_TO_OWASP`.
+export const CLASS_CATEGORY_TO_OWASP = Object.freeze({
+  vulnerable_component: 'misconfig-exposure',
+  sca_corroborated_cve: 'misconfig-exposure',
+  unrestricted_upload: 'upload-storage',
+  signed_url_upload_policy: 'upload-storage',
+  rate_limit_bypass: 'business-logic-race',
+  xff_ratelimit_bypass: 'business-logic-race',
+  cross_tenant_data_access: 'broken-access-control',
+  missing_authentication: 'auth-identity',
+  bola: 'broken-access-control',
+  bfla: 'broken-access-control',
+  idor: 'broken-access-control',
+  auth_bypass: 'auth-identity',
+})
+
+/** Checklist items for a finding category: an OWASP cell id directly, or a class-shaped category via its cell. */
+export function categoryChecklist(category) {
+  const key = String(category ?? '').trim()
+  return CATEGORY_CHECKLIST[key] ?? CATEGORY_CHECKLIST[CLASS_CATEGORY_TO_OWASP[key.toLowerCase()]] ?? []
+}
+
 function bullet(lines) {
   return lines.filter(Boolean).map(line => `- ${line}`).join('\n')
 }
@@ -446,7 +470,7 @@ export function formatFixPrompt(detail) {
 
   const checklist = [
     ...(detail.remediation ? detail.remediation.split(/\n+|(?<=\.)\s+(?=[A-Z])/).map(s => s.trim().replace(/^[-*]\s*/, '')).filter(Boolean) : []),
-    ...(CATEGORY_CHECKLIST[detail.category] ?? []),
+    ...categoryChecklist(detail.category),
     'Add a regression test that replays the request above and asserts the fixed (denied/sanitized) behavior.',
   ]
   sections.push(`## Remediation checklist\n\n${checklist.map(item => `- [ ] ${item}`).join('\n')}`)

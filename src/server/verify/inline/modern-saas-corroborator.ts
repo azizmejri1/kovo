@@ -33,6 +33,7 @@ import {
 import { redact, type NamedSecret } from '../../redact.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { AgentScriptProofRecord, Assignment, Run, Store } from '../../store.ts'
+import { resolveVulnTaxonomy } from '../../../vuln-taxonomy.ts'
 
 export interface HostRecordedExchange {
   readonly exchangeId: string
@@ -261,6 +262,26 @@ function extractMintedUrlBundle(respJson: Record<string, unknown>, responseHeade
   return { mintedUrl: candidates[0]?.url ?? '', mintedMethod, mintedHeaders, fields, policy }
 }
 
+/**
+ * Modern-SaaS oracle -> legacy grader-key category persisted on `Finding.category` (benchmark `classKey`). The finding's
+ * CWE and OWASP coverage cell resolve through the canonical taxonomy (`src/vuln-taxonomy.ts`), never a local table.
+ */
+export const CORROBORATED_GRADER_CATEGORY = Object.freeze({
+  sca_corroborated_cve: 'vulnerable_component',
+  signed_url_upload_policy: 'unrestricted_upload',
+  xff_ratelimit_bypass: 'rate_limit_bypass',
+} as const)
+type CorroboratedOracleClass = keyof typeof CORROBORATED_GRADER_CATEGORY
+const CORROBORATED_CWE: Readonly<Record<CorroboratedOracleClass, string>> = Object.freeze(Object.fromEntries(
+  (Object.keys(CORROBORATED_GRADER_CATEGORY) as CorroboratedOracleClass[]).map(cls => {
+    const cwe = resolveVulnTaxonomy(cls)?.cwe
+    if (!cwe) throw new Error(`modern-saas-corroborator: oracle class "${cls}" is not in src/vuln-taxonomy.ts`)
+    return [cls, cwe]
+  }),
+) as Record<CorroboratedOracleClass, string>)
+const corroboratedMeta = <S extends 'high' | 'medium'>(vulnClass: CorroboratedOracleClass, severity: S) =>
+  ({ vulnClass, cwe: CORROBORATED_CWE[vulnClass], category: CORROBORATED_GRADER_CATEGORY[vulnClass], severity })
+
 function rejectedOutcome(
   oracleId: ModernSaasOracleId, rejectedBy: string, missing: readonly string[], reason: string,
   meta: { origin: string; method: string; path: string; exchangeIds: readonly string[]; vulnClass: string; cwe: string; category: string; severity: 'high' | 'medium'; title: string },
@@ -318,7 +339,7 @@ export function evaluateModernSaasCorroboration(
 
   switch (req.kind) {
     case 'sca_corroborated_cve': {
-      const baseMeta = { vulnClass: 'sca_corroborated_cve', cwe: 'CWE-1395', category: 'vulnerable_component', severity: 'high' as const }
+      const baseMeta = corroboratedMeta('sca_corroborated_cve', 'high')
       const lead = host.resolveScaLead(req.advisoryId, req.packageName, req.expectedRoutePattern)
       const live = host.loadExchange(req.liveExchangeId)
       const neg = host.loadExchange(req.negativeControlExchangeId)
@@ -361,7 +382,7 @@ export function evaluateModernSaasCorroboration(
     }
 
     case 'signed_url_upload_policy': {
-      const baseMeta = { vulnClass: 'signed_url_upload_policy', cwe: 'CWE-400', category: 'unrestricted_upload', severity: 'high' as const }
+      const baseMeta = corroboratedMeta('signed_url_upload_policy', 'high')
       const live = host.loadExchange(req.liveExchangeId)
       const exchangeIds = [req.liveExchangeId].filter(Boolean)
       const origin = live?.origin ?? host.inScopeOrigins[0] ?? ''
@@ -402,7 +423,7 @@ export function evaluateModernSaasCorroboration(
     }
 
     case 'xff_ratelimit_bypass': {
-      const baseMeta = { vulnClass: 'xff_ratelimit_bypass', cwe: 'CWE-307', category: 'rate_limit_bypass', severity: 'medium' as const }
+      const baseMeta = corroboratedMeta('xff_ratelimit_bypass', 'medium')
       const baselineIds = Array.isArray(req.baselineExchangeIds) ? req.baselineExchangeIds : []
       const allIds = [...baselineIds, req.spoofedExchangeId, req.spoofedFollowUpExchangeId, req.postSpoofControlExchangeId].filter(Boolean)
       const baselineHosts = baselineIds.map(id => host.loadExchange(id))

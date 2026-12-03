@@ -26,6 +26,7 @@ import {
   projectRunFindings,
 } from './findings-view.ts'
 import type { FindingsScopeContext, FindingsViewInputRow, HeaderPostureSummary } from './findings-view.ts'
+import { OWASP_CATEGORY_LABELS } from './vuln-taxonomy.ts'
 
 export {
   HEADER_HYGIENE_CHECK_IDS,
@@ -210,19 +211,8 @@ export function capabilityTierLabel(tier: CapabilityTier): string {
   }
 }
 
-export const owaspCategoryTitles: Record<OwaspCategory, string> = {
-  'broken-access-control': 'Broken Access Control',
-  'auth-identity': 'Auth & Identity',
-  'injection-input': 'Injection & Input',
-  'cors-client-side': 'CORS & Client-Side',
-  'ssrf-redirects': 'SSRF & Redirects',
-  'crypto-tls-transport': 'Crypto, TLS & Transport',
-  'misconfig-exposure': 'Misconfiguration & Exposure',
-  'upload-storage': 'Upload & Storage',
-  'business-logic-race': 'Business Logic & Race',
-  'dns-takeover-infra': 'DNS Takeover & Infra',
-  'llm-ai-security': 'LLM & AI Security',
-}
+/** Canonical OWASP coverage-cell titles (single source: `OWASP_CATEGORY_LABELS` in `src/vuln-taxonomy.ts`). */
+export const owaspCategoryTitles: Readonly<Record<OwaspCategory, string>> = OWASP_CATEGORY_LABELS
 
 function checkCount(count: number) {
   return count + (count === 1 ? ' check' : ' checks')

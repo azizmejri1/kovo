@@ -10,8 +10,8 @@
 //   3. rewrites machine boilerplate on historical rows into readable copy;
 //   4. owns the shared credential redaction primitives (re-exported by `proof-viewers.tsx`);
 //   5. builds a self-contained, secret-redacted Markdown fix prompt for coding agents.
+import { DISPLAY_ACRONYMS, humanizeCategoryLabel, lookupVulnTaxonomy, resolveVulnTaxonomy } from '../../../vuln-taxonomy.ts'
 import { fmtN, host } from '../format.ts'
-import { prettyCat } from '../meta.ts'
 
 // ---------------------------------------------------------------- tiny shape guards
 
@@ -31,48 +31,15 @@ export function displayTitle(title: string | null | undefined): string {
   return first >= 'a' && first <= 'z' ? first.toUpperCase() + t.slice(1) : t
 }
 
-const CATEGORY_LABEL: Record<string, string> = {
-  rate_limit_bypass: 'Rate-limit bypass',
-  unrestricted_upload: 'Unrestricted upload',
-  vulnerable_component: 'Vulnerable component',
-  cross_tenant_data_access: 'Cross-tenant data access',
-  broken_object_level_authorization: 'Broken object-level authorization',
-  signed_url_upload_policy: 'Signed-URL upload policy',
-  xff_ratelimit_bypass: 'X-Forwarded-For rate-limit bypass',
-  idor: 'IDOR',
-  bola: 'Broken object-level authorization',
-  xss: 'XSS',
-  sqli: 'SQL injection',
-  ssrf: 'SSRF',
-  csrf: 'CSRF',
-  xxe: 'XXE',
-  ssti: 'Template injection',
-  cors: 'CORS',
-  jwt: 'JWT',
-  oauth: 'OAuth',
-}
-const ACRONYMS = new Set(['api', 'jwt', 'xss', 'sql', 'ssrf', 'csrf', 'cors', 'idor', 'bola', 'xxe', 'ssti', 'url', 'ip', 'xff', 'dns', 'tls', 'llm', 'ai', 'saml', 'oidc', 'gcs', 's3', 'cve', 'rce'])
-
-/** Coverage category label (`broken-access-control` → `Access control`) or a humanized snake/kebab-case class. */
-export function humanizeCategory(category: string | null | undefined): string {
-  const c = (category ?? '').trim()
-  if (!c) return '—'
-  const known = prettyCat(c)
-  if (known !== c) return known
-  if (CATEGORY_LABEL[c.toLowerCase()]) return CATEGORY_LABEL[c.toLowerCase()]!
-  if (!/[_-]/.test(c) || /\s/.test(c)) return c
-  const words = c.split(/[_-]+/).filter(Boolean).map(w => (ACRONYMS.has(w.toLowerCase()) ? w.toUpperCase() : w.toLowerCase()))
-  if (!words.length) return c
-  words[0] = words[0]!.charAt(0).toUpperCase() + words[0]!.slice(1)
-  return words.join(' ')
-}
+/** Coverage category label (`broken-access-control` → `Access control`) or a humanized snake/kebab-case class (shared taxonomy vocabulary). */
+export const humanizeCategory = humanizeCategoryLabel
 
 /** `tenant_b_member` → `Tenant B member`; anonymous personas → `Unauthenticated`. */
 export function humanActor(actor: string | null | undefined): string | null {
   const a = (actor ?? '').trim()
   if (!a) return null
   if (/^(anon|anonymous|unauth(enticated)?|public|guest|none|no[_-]?auth)$/i.test(a)) return 'Unauthenticated'
-  const words = a.split(/[_\-\s]+/).filter(Boolean).map(w => (w.length === 1 ? w.toUpperCase() : ACRONYMS.has(w.toLowerCase()) ? w.toUpperCase() : w.toLowerCase()))
+  const words = a.split(/[_\-\s]+/).filter(Boolean).map(w => (w.length === 1 ? w.toUpperCase() : DISPLAY_ACRONYMS.has(w.toLowerCase()) ? w.toUpperCase() : w.toLowerCase()))
   if (!words.length) return null
   words[0] = words[0]!.charAt(0).toUpperCase() + words[0]!.slice(1)
   return words.join(' ')
@@ -302,7 +269,7 @@ const isAnonActor = (actor: unknown): boolean => actor == null || (typeof actor 
 /**
  * True when a composite access proof involved no authenticated actor at all: every hop's host-recorded
  * actor is null / anonymous and no causal edge ties it to another account's setup. Such a finding is
- * missing / broken authentication (CWE-287), not broken object-level authorization (CWE-639). Falls
+ * missing authentication (CWE-306), not broken object-level authorization (CWE-639). Falls
  * back to the access-step actors when the receipt carries no hops.
  */
 export function isUnauthenticatedAccessProof(proofReceipt: unknown, steps?: readonly FixPromptStep[] | null): boolean {
@@ -319,18 +286,23 @@ export function isUnauthenticatedAccessProof(proofReceipt: unknown, steps?: read
 
 const BOLA_TITLE_RE = /^(?:broken object[- ]level authori[sz]ation|broken access control|insecure direct object reference|idor|bola)\b(?:\s+on\s+(.+))?$/i
 const BOLA_CATEGORY_RE = /^(?:broken[-_]access[-_]control|bola|idor|broken_object_level_authorization|auth[-_]identity|auth_bypass)$/i
-const BOLA_CWE_RE = /^CWE-(?:639|284|285|862|863|566|287|306)$/i
+/** Canonical attribution for an all-anonymous access proof (`missing_authentication`: CWE-306, auth-identity). */
+const UNAUTH_TAXONOMY = resolveVulnTaxonomy('missing_authentication')!
+/** Authz / authn CWEs a legacy access-chain row may carry (taxonomy-derived; no hand-maintained CWE alternation). */
+const LEGACY_ACCESS_CWES: ReadonlySet<string> = new Set([
+  ...(lookupVulnTaxonomy('bola')?.cweFamily ?? []), ...(lookupVulnTaxonomy('auth_bypass')?.canonicalCwe ?? []), ...UNAUTH_TAXONOMY.cweFamily,
+].map(cwe => cwe.toUpperCase()))
 /** Legacy BOLA / access-chain boilerplate that presupposes an authenticated actor. */
 const BOLA_IMPACT_RE = /^(?:An authenticated actor read or changed a resource owned by another tenant or user|A caller without the right ownership or role can reach data or actions that belong to another user or tenant)\.?$/i
 const BOLA_REMEDIATION_RE = /^(?:Enforce an object-level authorization check on every request that names a resource id|Enforce object-level authorization on the server for every request\b.*)\.?$/i
 const UNAUTH_REMEDIATION = 'Require valid authentication on this endpoint and reject missing or forged credentials with 401.'
-const UNAUTH_CWE = 'CWE-287'
+const UNAUTH_CWE = UNAUTH_TAXONOMY.cwe
 
 /** Authz-shaped finding (title / category / CWE) whose proof shows no authenticated actor: present it as missing authentication. */
 function isLegacyUnauthenticatedAuthz(f: FindingLike, unauthenticated: boolean | undefined): boolean {
   if (!unauthenticated) return false
   const title = (f.title ?? '').trim()
-  return BOLA_TITLE_RE.test(title) || /^Missing authentication\b/i.test(title) || BOLA_CATEGORY_RE.test((f.category ?? '').trim()) || BOLA_CWE_RE.test((f.cwe ?? '').trim())
+  return BOLA_TITLE_RE.test(title) || /^Missing authentication\b/i.test(title) || BOLA_CATEGORY_RE.test((f.category ?? '').trim()) || LEGACY_ACCESS_CWES.has((f.cwe ?? '').trim().toUpperCase())
 }
 
 /** `broken object-level authorization on POST /x` → `Missing authentication on POST /x`; other titles keep their wording. */
@@ -746,7 +718,7 @@ export function buildFindingFixPrompt(f: FixPromptFinding, opts: FixPromptOption
   const { endpoint, origin } = promptEndpoint(f, { upload, rateLimit, steps, proofReceipt: opts.proofReceipt })
   const title = view.title || displayTitle(f.title) || 'Untitled finding'
   const severity = opts.severityLabel?.trim() || SEVERITY_WORD[(f.severity ?? '').toLowerCase()] || (f.severity ?? '').trim() || 'Unrated'
-  const category = humanizeCategory(unauth ? 'auth-identity' : f.category)
+  const category = humanizeCategory(unauth ? UNAUTH_TAXONOMY.owaspCategory : f.category)
 
   const rows: [string, string | null][] = [
     ['Severity', severity],

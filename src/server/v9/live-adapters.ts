@@ -542,7 +542,7 @@ export function persistConfirmedKernelFinding(input: {
   transcript?: readonly ReplayTranscriptExchange[]
 }): string {
   const { storage, run, assignment, draft, script, secrets } = input
-  const origin = draft.terminal.origin, shape = kernelReceiptShape(input.receiptRow, draft.hops.map(h => h.personaId)) // all-anonymous proof → auth_bypass (CWE-287), never BOLA
+  const origin = draft.terminal.origin, shape = kernelReceiptShape(input.receiptRow, draft.hops.map(h => h.personaId)) // all-anonymous proof → missing_authentication (CWE-306), never BOLA
   const vulnClass = kernelFindingVulnClass({ vulnClass: input.vulnClass, hopActors: shape.hopActors, method: draft.terminal.method, path: draft.terminal.path, exchanges: input.transcript ?? [] })
   const asset = run.candidates.find(c => c.origin.toLowerCase() === origin.toLowerCase()) ?? run.candidates.find(c => run.approved.includes(c.id)) ?? run.candidates[0]!
   const findingId = randomUUID()

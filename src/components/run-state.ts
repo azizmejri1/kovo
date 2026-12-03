@@ -1,6 +1,7 @@
 import type { runData } from '../actions.ts'
 import type { ApprovalPolicy, BoardMemberState, BoardMessageKind, CapabilityTier, OwaspCategory, Phase, RunStatus } from '../domain.ts'
 import type { IconName } from './run/icons.tsx'
+import { OWASP_CATEGORY_LABELS } from '../vuln-taxonomy.ts'
 
 export type RunDetail = Awaited<ReturnType<typeof runData>>
 export type Worker = RunDetail['assignments'][number]
@@ -216,19 +217,8 @@ export const approvalPolicyMeta: Record<ApprovalPolicy, {
   },
 }
 
-export const owaspCategoryLabels: Record<OwaspCategory, string> = {
-  'broken-access-control': 'Broken Access Control',
-  'auth-identity': 'Auth & Identity',
-  'injection-input': 'Injection & Input',
-  'cors-client-side': 'CORS & Client-Side',
-  'ssrf-redirects': 'SSRF & Redirects',
-  'crypto-tls-transport': 'Crypto, TLS & Transport',
-  'misconfig-exposure': 'Misconfiguration & Exposure',
-  'upload-storage': 'Upload & Storage',
-  'business-logic-race': 'Business Logic & Race',
-  'dns-takeover-infra': 'DNS Takeover & Infra',
-  'llm-ai-security': 'LLM & AI Security',
-}
+/** Canonical OWASP coverage-cell titles (single source: `OWASP_CATEGORY_LABELS` in `src/vuln-taxonomy.ts`). */
+export const owaspCategoryLabels: Readonly<Record<OwaspCategory, string>> = OWASP_CATEGORY_LABELS
 
 const usdFormatter = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 const countFormatter = new Intl.NumberFormat('en-US')

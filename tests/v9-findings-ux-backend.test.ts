@@ -207,17 +207,17 @@ describe('5A composite / BOLA narrative (pure)', () => {
 
 // ---------------------------------------------------------------------------------------------- anon vs. BOLA class
 
-describe('Stream 11: all-anonymous kernel proofs are missing authentication (CWE-287), never BOLA (CWE-639)', () => {
+describe('Stream 11/12: all-anonymous kernel proofs are missing authentication (CWE-306), never BOLA (CWE-639)', () => {
   const route = { method: 'POST', path: '/v1/tools/web-search' }
   const cls = (vulnClass: string, hopActors: (string | null | undefined)[], exchanges: ReplayTranscriptExchange[] = []) => kernelFindingVulnClass({ vulnClass, hopActors, exchanges, ...route })
 
-  it('1-hop null / anon / unauthenticated-marker actor on a generic object-level authz class → auth_bypass (CWE-287, auth-identity)', () => {
+  it('1-hop null / anon / unauthenticated-marker actor on a generic object-level authz class → missing_authentication (CWE-306, auth-identity)', () => {
     for (const actors of [[null], [undefined], ['anon'], ['unauthenticated'], [null, 'anonymous']]) {
       for (const vulnClass of ['broken_access_control', 'bola', 'idor']) {
         const c = cls(vulnClass, actors)
-        assert.equal(c, 'auth_bypass', `${vulnClass} ${JSON.stringify(actors)}`)
+        assert.equal(c, 'missing_authentication', `${vulnClass} ${JSON.stringify(actors)}`)
         const a = agentProofAttribution(c)
-        assert.deepEqual([a.cwe, a.category], ['CWE-287', 'auth-identity'])
+        assert.deepEqual([a.cwe, a.category, a.unclassified], ['CWE-306', 'auth-identity', false])
       }
     }
   })
@@ -232,10 +232,10 @@ describe('Stream 11: all-anonymous kernel proofs are missing authentication (CWE
     assert.equal(cls('sqli', [null]), 'sqli')
     // Host-recorded terminal probe ran as a named persona even though the hop actor was not captured.
     assert.equal(cls('bola', [null], [ex({ exchangeId: 'gx-p', sessionRole: 'probe', personaHandle: 'user-b' })]), 'bola')
-    assert.equal(cls('bola', [null], [ex({ exchangeId: 'gx-p', sessionRole: 'probe', personaHandle: 'anon' })]), 'auth_bypass')
+    assert.equal(cls('bola', [null], [ex({ exchangeId: 'gx-p', sessionRole: 'probe', personaHandle: 'anon' })]), 'missing_authentication')
   })
 
-  it('persistConfirmedKernelFinding stores 1-hop { step_1: null } as CWE-287 / auth-identity and 2-persona as CWE-639', () => {
+  it('persistConfirmedKernelFinding stores 1-hop { step_1: null } as CWE-306 / auth-identity and 2-persona (incl. cross-tenant) as CWE-639', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'kovo-s11-anon-'))
     const store = new Store(dataDir)
     try {
@@ -268,7 +268,7 @@ describe('Stream 11: all-anonymous kernel proofs are missing authentication (CWE
         return store.queryFindings(run.id).find(f => f.id === id)!
       }
       const anon = persist([{ hopId: 'step_1', method: 'POST', path: '/v1/tools/web-search' }], { step_1: null }, 'broken_access_control')
-      assert.equal(anon.cwe, 'CWE-287')
+      assert.equal(anon.cwe, 'CWE-306')
       assert.equal(anon.category, 'auth-identity')
       assert.equal(anon.title, 'Missing authentication on POST /v1/tools/web-search')
       assert.doesNotMatch(`${anon.impact} ${anon.remediation}`, /authenticated actor read or changed|object-level authorization check/)
@@ -277,6 +277,11 @@ describe('Stream 11: all-anonymous kernel proofs are missing authentication (CWE
       assert.equal(idor.cwe, 'CWE-639')
       assert.equal(idor.category, 'broken-access-control')
       assert.equal(idor.title, 'Broken object-level authorization on GET /api/docs/42')
+      // Stream 12: 2-persona cross-tenant victim-setup IDOR is first-class (never `unclassified`).
+      const xt = persist([{ hopId: 'step_1', personaId: 'user-a', method: 'POST', path: '/api/docs' }, { hopId: 'step_2', personaId: 'user-b', method: 'GET', path: '/api/docs/43' }], { step_1: 'user-a', step_2: 'user-b' }, 'cross_tenant_data_access')
+      assert.deepEqual([xt.cwe, xt.category], ['CWE-639', 'broken-access-control'])
+      assert.equal(xt.title, 'Cross-tenant data access on GET /api/docs/43')
+      assert.match(xt.impact ?? '', /different account \(user-a\)/)
     } finally { store.close(); rmSync(dataDir, { recursive: true, force: true }) }
   })
 })

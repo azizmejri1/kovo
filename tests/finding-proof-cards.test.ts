@@ -259,7 +259,7 @@ describe('[5B] Copy fix prompt (redacted Markdown for coding agents)', () => {
       steps: [{ actor: null, method: 'POST', origin: BO, path, status: 200, claim: 'terminal request accepted' }],
     })
     assert.ok(md.startsWith(`# Fix: Missing authentication on POST ${path}\n`), md)
-    assert.ok(md.includes('| Weakness | CWE-287 |'), md)
+    assert.ok(md.includes('| Weakness | CWE-306 |'), md)
     assert.ok(md.includes('| Category | Auth & identity |'), md)
     assert.ok(!md.includes('CWE-639'))
     assert.ok(md.includes(`Step 1 · Unauthenticated: \`POST ${path}\` → 200 OK`), md)
