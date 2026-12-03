@@ -696,3 +696,141 @@ test('R3-04 semantic test tags: 14/14 r4-*.test.ts suites carry @kernel+@fixes a
   const cliPass = spawnSync(process.execPath, [CHECK_CONTRACT_TS, '--root', repo, '--base', 'HEAD~1'], { encoding: 'utf8' })
   assert.equal(cliPass.status, 0, `expected PASS with trailer: ${cliPass.stderr}`)
 })
+
+// ============================================================================
+// 5. Bundled multi-merge ranges: per-commit single-ID generic trailers (CI run 47090725396)
+// ============================================================================
+
+function writeGateTests(repo: string, values: Record<string, number>): void {
+  for (const [name, v] of Object.entries(values)) {
+    writeFileSync(join(repo, `tests/${name}.test.ts`), `assert.equal(count, ${v})\n`)
+  }
+}
+
+function initMultiMergeRepo(t: { after: (fn: () => void) => void }): {
+  repo: string
+  git: (...args: string[]) => string
+  baseSha: string
+} {
+  const { repo, git } = makeTempGitRepo(t, 'cc-multimerge-')
+  mkdirSync(join(repo, 'tests'), { recursive: true })
+  writeGateTests(repo, { 'r2-alpha-security': 1, 'r2-beta': 1, 'r2-gamma': 1 })
+  git('add', '.')
+  git('commit', '-m', 'init')
+  return { repo, git, baseSha: git('rev-parse', 'HEAD') }
+}
+
+test('contract-change multi-merge: commit A (1 ID + generic trailer) + commit B (2 IDs + per-ID trailers) PASSES over the combined range', (t) => {
+  const { repo, git, baseSha } = initMultiMergeRepo(t)
+
+  writeGateTests(repo, { 'r2-alpha-security': 2 })
+  git('add', '.')
+  git('commit', '-m', 'commit A\n\nContract-change: realigned policy judge expectations after purify refactor')
+
+  writeGateTests(repo, { 'r2-beta': 2, 'r2-gamma': 2 })
+  git('add', '.')
+  git(
+    'commit',
+    '-m',
+    [
+      'commit B',
+      '',
+      'Contract-change: tests/r2-beta.test.ts consolidated micro-suite count',
+      'Contract-change: tests/r2-gamma.test.ts consolidated micro-suite count',
+    ].join('\n'),
+  )
+
+  const res = checkGitRepo({ rootDir: repo, baseRef: baseSha })
+  assert.equal(res.committed.hits.length, 3)
+  assert.deepEqual(res.committed.missingTrailerIds, [], formatContractChangeReport(res))
+  assert.equal(res.ok, true, formatContractChangeReport(res))
+
+  const cli = spawnSync(process.execPath, [CHECK_CONTRACT_TS, '--root', repo, '--base', baseSha], { encoding: 'utf8' })
+  assert.equal(cli.status, 0, `CLI must PASS the bundled range: ${cli.stderr}`)
+
+  // Squashed into ONE commit, the same 3 IDs with only one generic + two per-ID trailers MUST FAIL.
+  git('reset', '--soft', baseSha)
+  git(
+    'commit',
+    '-m',
+    [
+      'squash',
+      '',
+      'Contract-change: realigned policy judge expectations after purify refactor',
+      'Contract-change: tests/r2-beta.test.ts consolidated micro-suite count',
+      'Contract-change: tests/r2-gamma.test.ts consolidated micro-suite count',
+    ].join('\n'),
+  )
+  const squashed = checkGitRepo({ rootDir: repo, baseRef: baseSha })
+  assert.equal(squashed.ok, false, 'squash with >=2 IDs still requires per-ID trailers')
+  assert.deepEqual(squashed.committed.missingTrailerIds, ['tests/r2-alpha-security.test.ts'])
+})
+
+test('contract-change multi-merge: a single commit touching 2 IDs with only a generic trailer still FAILS (also inside a range)', (t) => {
+  const { repo, git, baseSha } = initMultiMergeRepo(t)
+
+  writeGateTests(repo, { 'r2-alpha-security': 2, 'r2-beta': 2 })
+  git('add', '.')
+  git('commit', '-m', 'two ids\n\nContract-change: one generic trailer for both suites')
+
+  const single = checkGitRepo({ rootDir: repo, baseRef: baseSha })
+  assert.equal(single.ok, false)
+  assert.deepEqual(
+    [...single.committed.missingTrailerIds].sort(),
+    ['tests/r2-alpha-security.test.ts', 'tests/r2-beta.test.ts'],
+  )
+
+  // Followed by a clean single-ID generic commit: the 2-ID commit's IDs are still unauthorized.
+  writeGateTests(repo, { 'r2-gamma': 2 })
+  git('add', '.')
+  git('commit', '-m', 'one id\n\nContract-change: gamma count updated after consolidation')
+  const ranged = checkGitRepo({ rootDir: repo, baseRef: baseSha })
+  assert.equal(ranged.ok, false, 'a >=2-ID commit inside a range still needs per-ID trailers')
+  assert.deepEqual(
+    [...ranged.committed.missingTrailerIds].sort(),
+    ['tests/r2-alpha-security.test.ts', 'tests/r2-beta.test.ts'],
+  )
+})
+
+test('contract-change multi-merge: untrailed single-ID commit cannot be laundered by another commit\'s generic trailer', (t) => {
+  const { repo, git, baseSha } = initMultiMergeRepo(t)
+
+  writeGateTests(repo, { 'r2-alpha-security': 2 })
+  git('add', '.')
+  git('commit', '-m', 'commit A without any trailer')
+
+  writeGateTests(repo, { 'r2-beta': 2 })
+  git('add', '.')
+  git('commit', '-m', 'commit B\n\nContract-change: beta count updated after consolidation')
+
+  const res = checkGitRepo({ rootDir: repo, baseRef: baseSha })
+  assert.equal(res.ok, false, 'commit A has no Contract-change trailer and must FAIL')
+  assert.deepEqual(res.committed.missingTrailerIds, ['tests/r2-alpha-security.test.ts'])
+
+  // Same ID touched by two single-ID commits where only one carries a trailer still FAILS.
+  git('reset', '--hard', baseSha)
+  writeGateTests(repo, { 'r2-alpha-security': 2 })
+  git('add', '.')
+  git('commit', '-m', 'alpha step 1\n\nContract-change: alpha count updated after consolidation')
+  writeGateTests(repo, { 'r2-alpha-security': 3 })
+  git('add', '.')
+  git('commit', '-m', 'alpha step 2 without trailer')
+  writeGateTests(repo, { 'r2-beta': 2 })
+  git('add', '.')
+  git('commit', '-m', 'beta\n\nContract-change: beta count updated after consolidation')
+  const partial = checkGitRepo({ rootDir: repo, baseRef: baseSha })
+  assert.equal(partial.ok, false, 'every commit editing an ID must carry its own trailer')
+  assert.deepEqual(partial.committed.missingTrailerIds, ['tests/r2-alpha-security.test.ts'])
+
+  // A single-ID commit whose trailer explicitly targets a DIFFERENT ID is not authorized either.
+  git('reset', '--hard', baseSha)
+  writeGateTests(repo, { 'r2-alpha-security': 2 })
+  git('add', '.')
+  git('commit', '-m', 'alpha\n\nContract-change: tests/r2-gamma.test.ts wrong target named here')
+  writeGateTests(repo, { 'r2-beta': 2 })
+  git('add', '.')
+  git('commit', '-m', 'beta\n\nContract-change: beta count updated after consolidation')
+  const mistargeted = checkGitRepo({ rootDir: repo, baseRef: baseSha })
+  assert.equal(mistargeted.ok, false)
+  assert.ok(mistargeted.committed.missingTrailerIds.includes('tests/r2-alpha-security.test.ts'))
+})

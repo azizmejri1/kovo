@@ -11,7 +11,9 @@
  *
  * When any such contract edit is detected in committed changes, the commit range MUST carry
  * a `Contract-change:` trailer (one dedicated `Contract-change: <id> <reason>` trailer line per
- * changed tunable/gate ID; one generic trailer cannot cover multiple IDs).
+ * changed tunable/gate ID; one generic trailer cannot cover multiple IDs). In a bundled multi-commit
+ * range, a generic trailer still authorizes an ID when every commit editing that ID touched only that
+ * single ID and carried its own valid trailer (each commit's single-ID allowance, replayed per commit).
  *
  * Uncommitted working-tree edits warn by default (`--allow-uncommitted`) so local iteration is
  * never blocked before commit; pass `--strict-uncommitted` or `--staged` to enforce strictly.
@@ -632,6 +634,40 @@ function matchPerIdTrailers(
     if (!matched) missingIds.push(hit.id)
   }
   return { ok: missingIds.length === 0, missingIds }
+}
+
+/**
+ * Multi-merge range authorization (CI run 47090725396 false red): when a pushed range bundles several
+ * individually-gated commits, an ID is authorized per-commit iff EVERY non-merge commit in the range
+ * whose own diff edits that ID touched ONLY that single ID and carried a valid `Contract-change:`
+ * trailer (generic, or naming that ID — never one explicitly targeting a different ID). Fail-closed:
+ * any commit touching >=2 IDs, any untrailed touching commit, or an ID with no attributable commit
+ * (squash/merge-only/working-tree slices) leaves the ID to strict range-level per-ID matching.
+ */
+function authorizeIdsPerCommit(
+  requiredIds: ReadonlySet<string>,
+  commits: ReadonlyArray<CommitParitySlice>,
+  rootDir: string | undefined,
+): Set<string> {
+  const touching = new Map<string, boolean[]>()
+  for (const commit of commits) {
+    const commitHits = detectContractChanges(commit.diffText, { rootDir })
+    const commitIds = new Set(commitHits.map(h => h.id))
+    if (commitIds.size === 0) continue
+    const eligible = commitIds.size === 1 &&
+      matchPerIdTrailers(commitHits, parseContractChangeTrailers(commit.commitMessage), true).ok
+    for (const id of commitIds) {
+      if (!requiredIds.has(id)) continue
+      const list = touching.get(id) ?? []
+      list.push(eligible)
+      touching.set(id, list)
+    }
+  }
+  const authorized = new Set<string>()
+  for (const [id, verdicts] of touching) {
+    if (verdicts.length > 0 && verdicts.every(Boolean)) authorized.add(id)
+  }
+  return authorized
 }
 
 function parseCorpusCaseFromDiffFile(fileEntry: ParsedDiffFile, rootDir: string): ParityCorpusCaseMeta | null {
@@ -1497,9 +1533,19 @@ export function evaluateContractChange(opts: {
   }
   const firstTrailer = trailers[0] ?? null
   const perIdMode = opts.requirePerId ?? false
-  const authorized = perIdMode
+  const distinctIds = new Set(hits.map(h => h.id))
+  let authorized = perIdMode
     ? matchPerIdTrailers(hits, trailers, perIdMode)
-    : { ok: trailers.length > 0, missingIds: trailers.length > 0 ? [] : [...new Set(hits.map(h => h.id))] }
+    : { ok: trailers.length > 0, missingIds: trailers.length > 0 ? [] : [...distinctIds] }
+  if (!authorized.ok && perIdMode === true && distinctIds.size >= 2 && opts.commits && opts.commits.length >= 2) {
+    // Per-commit fallback for bundled multi-merge ranges. IDs NOT authorized per-commit still need a
+    // dedicated per-ID trailer ('strict': the single-ID generic allowance must never apply to leftovers).
+    const perCommitIds = authorizeIdsPerCommit(distinctIds, opts.commits, opts.rootDir)
+    if (perCommitIds.size > 0) {
+      const remaining = hits.filter(h => !perCommitIds.has(h.id))
+      authorized = matchPerIdTrailers(remaining, trailers, 'strict')
+    }
+  }
 
   if (authorized.ok) {
     return {
