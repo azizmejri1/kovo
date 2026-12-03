@@ -243,6 +243,20 @@ test('v3 WebSocket: probeWebsocket origin/scope/bounds/redaction & ws_chain repl
       BrokerDenied,
       'Persona-authenticated WS probe must be denied below Tier 2',
     )
+    // Untrusted caller headers are still validated before host persona credentials merge:
+    // a worker cannot smuggle raw Authorization/Cookie, with or without a persona handle.
+    for (const [name, value, persona] of [
+      ['Authorization', `Bearer ${personaSecret}`, undefined],
+      ['Authorization', `Bearer ${personaSecret}`, 'alice'],
+      ['Cookie', 'sid=caller-smuggled', 'alice'],
+    ] as const) {
+      await assert.rejects(
+        broker.probeWebsocket({ origin, pathAndQuery: '/ws/strict', headers: { [name]: value }, ...(persona ? { persona } : {}) },
+          makeLabGrant(origin, { tier: 2, personas }), sig),
+        BrokerDenied,
+        `caller-supplied ${name} must stay forbidden on WS probes (persona=${persona ?? 'none'})`,
+      )
+    }
 
     // Same-origin vs untrusted-origin on strict endpoint
     const strictSame = await broker.probeWebsocket({

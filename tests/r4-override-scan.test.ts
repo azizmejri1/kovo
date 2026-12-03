@@ -3,9 +3,13 @@
  * R4-H-14 regression & stress guard:
  *  - Eliminates the quadratic `[^\r\n]*\bname` multipart regex DoS in `src/server/scope-policy.ts`.
  *  - Verifies that `classifyRequestMutation`, `detectMethodOverride`, `evaluateScopeRequest`, and
- *    `RequestAdmissionEngine.admit` finish in strictly < 50 ms on 2 MiB adversarial bodies (single-line
- *    repeated `Content-Disposition: form-data; ` prefixes with no `name=` field, multiline headers,
- *    2 MiB form-urlencoded, 2 MiB JSON / malformed JSON) under production Node regex flags.
+ *    `RequestAdmissionEngine.admit` stay linear on 2 MiB adversarial bodies (single-line repeated
+ *    `Content-Disposition: form-data; ` prefixes with no `name=` field, multiline headers, 2 MiB
+ *    form-urlencoded, 2 MiB JSON / malformed JSON) under production Node regex flags.
+ *  - CPU-load-resilient complexity guard (not a wall-clock benchmark): timings are best-of-N
+ *    interleaved samples, the primary check is the 256 KiB -> 2 MiB scaling ratio (linear ~8x,
+ *    quadratic ~64x), and a generous absolute backstop catches catastrophic blowups (the original
+ *    quadratic regex took seconds at 2 MiB). Unloaded cost is ~1-6 ms at 2 MiB.
  *  - Verifies that ALL R3-H-1(b) fail-closed invariants remain intact (bodies > 64 KiB fail closed as
  *    structural / override-risk and reject durable POST route leases; 70 KiB filler + `_method=DELETE`
  *    and nested/malformed multipart payloads are still detected and escalated).
@@ -30,8 +34,16 @@ import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 const APP_ORIGIN = 'https://app.example.test'
 const RUN_ID = 'run-r4h14-stress'
 const TENANT_TAG = tenantTagForRun(RUN_ID)
-const HARD_LATENCY_BUDGET_MS = 50
+/** Catastrophic-only backstop on best-of-N timings; super-linear regressions are caught by the scaling ratio. */
+const HARD_LATENCY_BUDGET_MS = 250
 const TWO_MIB = 2 * 1024 * 1024
+const SMALL_BYTES = 256 * 1024
+/** 8x more input: linear ~8x, quadratic ~64x. 24x sits near the geometric midpoint. */
+const MAX_SCALING_RATIO = 24
+/** Floor the small-input denominator so timer granularity on sub-ms work cannot inflate the ratio. */
+const RATIO_FLOOR_MS = 1
+/** Best-of-N samples: under 24-way test parallelism a single sample can be preempted for 10x its cost. */
+const TIMING_SAMPLES = 5
 
 function makeScope(overrides: Partial<ScopePolicy> = {}): ScopePolicy {
   return {
@@ -53,18 +65,53 @@ function makeGrant(overrides: Partial<AdmissionGrant> = {}): AdmissionGrant {
   }
 }
 
+/** Best-of-{@link TIMING_SAMPLES} wall time (min tracks true cost under CPU contention); `fn` runs N times. */
 function measureMs<T>(fn: () => T): { result: T; elapsedMs: number } {
-  const start = performance.now()
-  const result = fn()
-  const elapsedMs = performance.now() - start
+  let result!: T
+  let elapsedMs = Number.POSITIVE_INFINITY
+  for (let i = 0; i < TIMING_SAMPLES; i += 1) {
+    const start = performance.now()
+    result = fn()
+    elapsedMs = Math.min(elapsedMs, performance.now() - start)
+  }
   return { result, elapsedMs }
 }
 
+/**
+ * Load-robust complexity guard: interleaved best-of-N timings at 256 KiB and 2 MiB must scale
+ * ~linearly (ratio < {@link MAX_SCALING_RATIO}) and the 2 MiB run must clear the catastrophic backstop.
+ * Returns the 2 MiB result for the caller's fail-closed assertions.
+ */
+function assertLinearScaling<T>(label: string, build: (bytes: number) => string, run: (body: string) => T): T {
+  const smallBody = build(SMALL_BYTES)
+  const largeBody = build(TWO_MIB)
+  assert.ok(largeBody.length >= TWO_MIB, `${label}: expected >= 2 MiB, got ${largeBody.length}`)
+  run(smallBody) // JIT warm-up; not measured.
+  let smallMs = Number.POSITIVE_INFINITY
+  let largeMs = Number.POSITIVE_INFINITY
+  let result!: T
+  for (let i = 0; i < TIMING_SAMPLES; i += 1) {
+    let start = performance.now()
+    run(smallBody)
+    smallMs = Math.min(smallMs, performance.now() - start)
+    start = performance.now()
+    result = run(largeBody)
+    largeMs = Math.min(largeMs, performance.now() - start)
+  }
+  const ratio = largeMs / Math.max(smallMs, RATIO_FLOOR_MS)
+  const detail = `${label}: 256 KiB=${smallMs.toFixed(2)} ms, 2 MiB=${largeMs.toFixed(2)} ms, ratio=${ratio.toFixed(2)}`
+  assert.ok(largeMs < HARD_LATENCY_BUDGET_MS, `${detail} (backstop ${HARD_LATENCY_BUDGET_MS} ms)`)
+  assert.ok(ratio < MAX_SCALING_RATIO, `${detail} must scale ~linearly (ratio < ${MAX_SCALING_RATIO})`)
+  return result
+}
+
+const repeatTo = (unit: string, bytes: number) => unit.repeat(Math.ceil(bytes / unit.length))
+
 // ============================================================================
-// 1. 2 MiB adversarial single-line Content-Disposition DoS stress guard (< 50 ms)
+// 1. 2 MiB adversarial single-line Content-Disposition DoS stress guard (linear scaling + backstop)
 // ============================================================================
 
-test('R4-H-14: classifyRequestMutation & detectMethodOverride finish in < 50 ms on 2 MiB single-line repeated Content-Disposition prefixes and fail closed', () => {
+test('R4-H-14: classifyRequestMutation & detectMethodOverride scale linearly on 2 MiB single-line repeated Content-Disposition prefixes and fail closed', () => {
   // Exact R4-H-14 quadratic trigger: 2 MiB single line of repeated disposition prefixes, zero newlines, no `name=` field.
   const prefix = 'Content-Disposition: form-data; '
   const adversarial2MiB = prefix.repeat(Math.ceil(TWO_MIB / prefix.length))
@@ -87,42 +134,34 @@ test('R4-H-14: classifyRequestMutation & detectMethodOverride finish in < 50 ms 
   ]
 
   for (const tc of contentTypes) {
-    const detMeasured = measureMs(() =>
+    const det = assertLinearScaling(`detectMethodOverride (${tc.label})`, bytes => repeatTo(prefix, bytes), body =>
       detectMethodOverride({
         method: 'POST',
         pathAndQuery: '/api/items/42',
         headers: tc.headers,
-        body: adversarial2MiB,
+        body,
       }),
     )
-    assert.ok(
-      detMeasured.elapsedMs < HARD_LATENCY_BUDGET_MS,
-      `detectMethodOverride (${tc.label}) took ${detMeasured.elapsedMs.toFixed(2)} ms (budget ${HARD_LATENCY_BUDGET_MS} ms)`,
-    )
-    assert.equal(detMeasured.result.bodyExceedsScanWindow, true, tc.label)
-    assert.equal(detMeasured.result.hasOverrideRisk, true, tc.label)
-    assert.equal(detMeasured.result.hasOverride, false, tc.label)
+    assert.equal(det.bodyExceedsScanWindow, true, tc.label)
+    assert.equal(det.hasOverrideRisk, true, tc.label)
+    assert.equal(det.hasOverride, false, tc.label)
 
-    const clsMeasured = measureMs(() =>
+    const cls = assertLinearScaling(`classifyRequestMutation (${tc.label})`, bytes => repeatTo(prefix, bytes), body =>
       classifyRequestMutation({
         origin: APP_ORIGIN,
         method: 'POST',
         pathAndQuery: '/api/items/42',
         headers: tc.headers,
-        body: adversarial2MiB,
+        body,
       }),
     )
-    assert.ok(
-      clsMeasured.elapsedMs < HARD_LATENCY_BUDGET_MS,
-      `classifyRequestMutation (${tc.label}) took ${clsMeasured.elapsedMs.toFixed(2)} ms (budget ${HARD_LATENCY_BUDGET_MS} ms)`,
-    )
-    assert.equal(clsMeasured.result.hasOverCapBody, true, tc.label)
-    assert.equal(clsMeasured.result.hasOverrideRisk, true, tc.label)
-    assert.equal(clsMeasured.result.isStructuralMutation, true, tc.label)
-    assert.equal(isDurableRouteLeaseEligible(clsMeasured.result), false, tc.label)
+    assert.equal(cls.hasOverCapBody, true, tc.label)
+    assert.equal(cls.hasOverrideRisk, true, tc.label)
+    assert.equal(cls.isStructuralMutation, true, tc.label)
+    assert.equal(isDurableRouteLeaseEligible(cls), false, tc.label)
   }
 
-  // Also verify end-to-end admission rejects a durable POST route lease in < 50 ms.
+  // Also verify end-to-end admission rejects a durable POST route lease within the backstop.
   const engine = new RequestAdmissionEngine({ env: {} })
   let leaseCalls = 0
   let approvalCalls = 0
@@ -156,9 +195,9 @@ test('R4-H-14: classifyRequestMutation & detectMethodOverride finish in < 50 ms 
   assert.equal(admitMeasured.result.outcome, 'require_approval')
   assert.equal(admitMeasured.result.classification?.isStructuralMutation, true)
   assert.equal(leaseCalls, 0, 'durable POST lease must never authorize >64 KiB adversarial body')
-  assert.equal(approvalCalls, 1)
+  assert.equal(approvalCalls, TIMING_SAMPLES, 'one approval check per best-of-N admit sample')
 
-  // And evaluateScopeRequest under prod_readonly refuses in < 50 ms.
+  // And evaluateScopeRequest under prod_readonly refuses within the backstop.
   const scopeMeasured = measureMs(() =>
     evaluateScopeRequest(makeScope({ mode: 'prod_readonly' }), {
       origin: APP_ORIGIN,
@@ -180,137 +219,90 @@ test('R4-H-14: classifyRequestMutation & detectMethodOverride finish in < 50 ms 
 // 2. Additional 2 MiB adversarial variants (override at tail, multiline, form, JSON)
 // ============================================================================
 
-test('R4-H-14: 2 MiB adversarial variants (tail _method, multiline headers, 500k form pairs, 2 MiB JSON / malformed JSON) all finish in < 50 ms and fail closed', () => {
+test('R4-H-14: 2 MiB adversarial variants (tail _method, multiline headers, 500k form pairs, 2 MiB JSON / malformed JSON) scale linearly and fail closed', () => {
   const prefix = 'Content-Disposition: form-data; '
-  const repeatCount = Math.ceil(TWO_MIB / prefix.length)
-
-  // 2a. 2 MiB single-line disposition prefix WITH real `name="_method"\r\n\r\nDELETE` at the tail.
-  const tailOverride2MiB = `${prefix.repeat(repeatCount)}name="_method"\r\n\r\nDELETE\r\n--end--\r\n`
-  const tailMeasured = measureMs(() =>
+  const classify = (contentType: string) => (body: string) =>
     classifyRequestMutation({
       origin: APP_ORIGIN,
       method: 'POST',
       pathAndQuery: '/api/items/42',
-      headers: { 'content-type': 'multipart/form-data; boundary=end' },
-      body: tailOverride2MiB,
-    }),
-  )
-  assert.ok(
-    tailMeasured.elapsedMs < HARD_LATENCY_BUDGET_MS,
-    `2 MiB tail-override multipart took ${tailMeasured.elapsedMs.toFixed(2)} ms`,
-  )
-  assert.equal(tailMeasured.result.hasMethodOverride, true)
-  assert.equal(tailMeasured.result.effectiveMethod, 'DELETE')
-  assert.equal(tailMeasured.result.hasOverCapBody, true)
-  assert.equal(tailMeasured.result.isStructuralMutation, true)
-  assert.equal(isDurableRouteLeaseEligible(tailMeasured.result), false)
-
-  // 2b. 2 MiB multiline repeated `Content-Disposition: form-data; name="file"\r\n`
-  const line = 'Content-Disposition: form-data; name="file"\r\n'
-  const multiline2MiB = line.repeat(Math.ceil(TWO_MIB / line.length))
-  const multiMeasured = measureMs(() =>
-    classifyRequestMutation({
-      origin: APP_ORIGIN,
-      method: 'POST',
-      pathAndQuery: '/api/items/42',
-      headers: { 'content-type': 'text/plain' },
-      body: multiline2MiB,
-    }),
-  )
-  assert.ok(
-    multiMeasured.elapsedMs < HARD_LATENCY_BUDGET_MS,
-    `2 MiB multiline headers took ${multiMeasured.elapsedMs.toFixed(2)} ms`,
-  )
-  assert.equal(multiMeasured.result.hasOverCapBody, true)
-  assert.equal(multiMeasured.result.hasOverrideRisk, true)
-  assert.equal(multiMeasured.result.isStructuralMutation, true)
-  assert.equal(isDurableRouteLeaseEligible(multiMeasured.result), false)
-
-  // 2c. 2 MiB single-line repeated `name="other"; ` parameters
-  const nameRepeat = 'name="other"; '
-  const repeatedNames2MiB = `${prefix}${nameRepeat.repeat(Math.ceil(TWO_MIB / nameRepeat.length))}`
-  const namesMeasured = measureMs(() =>
-    classifyRequestMutation({
-      origin: APP_ORIGIN,
-      method: 'POST',
-      pathAndQuery: '/api/items/42',
-      headers: { 'content-type': 'text/plain' },
-      body: repeatedNames2MiB,
-    }),
-  )
-  assert.ok(
-    namesMeasured.elapsedMs < HARD_LATENCY_BUDGET_MS,
-    `2 MiB repeated name params took ${namesMeasured.elapsedMs.toFixed(2)} ms`,
-  )
-  assert.equal(namesMeasured.result.isStructuralMutation, true)
-  assert.equal(isDurableRouteLeaseEligible(namesMeasured.result), false)
-
-  // 2d. 2 MiB form-urlencoded with 524k key=value pairs (`a=1&a=1&...`)
-  const formPair = 'a=1&'
-  const hugeForm2MiB = formPair.repeat(Math.ceil(TWO_MIB / formPair.length))
-  const formMeasured = measureMs(() =>
-    classifyRequestMutation({
-      origin: APP_ORIGIN,
-      method: 'POST',
-      pathAndQuery: '/api/items/42',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: hugeForm2MiB,
-    }),
-  )
-  assert.ok(
-    formMeasured.elapsedMs < HARD_LATENCY_BUDGET_MS,
-    `2 MiB 524k-pair form took ${formMeasured.elapsedMs.toFixed(2)} ms`,
-  )
-  assert.equal(formMeasured.result.hasOverCapBody, true)
-  assert.equal(formMeasured.result.hasOverrideRisk, true)
-  assert.equal(formMeasured.result.isStructuralMutation, true)
-  assert.equal(isDurableRouteLeaseEligible(formMeasured.result), false)
-
-  // 2e. 2 MiB adversarial malformed JSON (`{"_method"    ` repeated) directly against detectMethodOverride
-  const badJsonChunk = '{"_method"    '
-  const badJson2MiB = badJsonChunk.repeat(Math.ceil(TWO_MIB / badJsonChunk.length))
-  const badJsonMeasured = measureMs(() =>
+      headers: { 'content-type': contentType },
+      body,
+    })
+  const detectJson = (body: string) =>
     detectMethodOverride({
       method: 'POST',
       pathAndQuery: '/api/items/42',
       headers: { 'content-type': 'application/json' },
-      body: badJson2MiB,
-    }),
-  )
-  assert.ok(
-    badJsonMeasured.elapsedMs < HARD_LATENCY_BUDGET_MS,
-    `2 MiB malformed JSON detectMethodOverride took ${badJsonMeasured.elapsedMs.toFixed(2)} ms`,
-  )
-  assert.equal(badJsonMeasured.result.bodyExceedsScanWindow, true)
-  assert.equal(badJsonMeasured.result.scanIncomplete, true)
-  assert.equal(badJsonMeasured.result.hasOverrideRisk, true)
+      body,
+    })
 
-  // 2f. 2 MiB JSON with ~350k properties directly against detectMethodOverride
-  const jsonProp = '"b":2,'
-  const manyPropsJson2MiB = `{"a":1,${jsonProp.repeat(Math.ceil(TWO_MIB / jsonProp.length))}"_method":"DELETE"}`
-  const manyPropsMeasured = measureMs(() =>
-    detectMethodOverride({
-      method: 'POST',
-      pathAndQuery: '/api/items/42',
-      headers: { 'content-type': 'application/json' },
-      body: manyPropsJson2MiB,
-    }),
+  // 2a. Single-line disposition prefix WITH real `name="_method"\r\n\r\nDELETE` at the tail.
+  const tail = assertLinearScaling(
+    'tail-override multipart',
+    bytes => `${repeatTo(prefix, bytes)}name="_method"\r\n\r\nDELETE\r\n--end--\r\n`,
+    classify('multipart/form-data; boundary=end'),
   )
-  assert.ok(
-    manyPropsMeasured.elapsedMs < HARD_LATENCY_BUDGET_MS,
-    `2 MiB 350k-key JSON detectMethodOverride took ${manyPropsMeasured.elapsedMs.toFixed(2)} ms`,
+  assert.equal(tail.hasMethodOverride, true)
+  assert.equal(tail.effectiveMethod, 'DELETE')
+  assert.equal(tail.hasOverCapBody, true)
+  assert.equal(tail.isStructuralMutation, true)
+  assert.equal(isDurableRouteLeaseEligible(tail), false)
+
+  // 2b. Multiline repeated `Content-Disposition: form-data; name="file"\r\n`
+  const multi = assertLinearScaling(
+    'multiline headers',
+    bytes => repeatTo('Content-Disposition: form-data; name="file"\r\n', bytes),
+    classify('text/plain'),
   )
-  assert.equal(manyPropsMeasured.result.bodyExceedsScanWindow, true)
-  assert.equal(manyPropsMeasured.result.hasOverride, true)
-  assert.equal(manyPropsMeasured.result.effectiveMethod, 'DELETE')
-  assert.ok(manyPropsMeasured.result.carriers.includes('json:_method'))
+  assert.equal(multi.hasOverCapBody, true)
+  assert.equal(multi.hasOverrideRisk, true)
+  assert.equal(multi.isStructuralMutation, true)
+  assert.equal(isDurableRouteLeaseEligible(multi), false)
+
+  // 2c. Single-line repeated `name="other"; ` parameters
+  const names = assertLinearScaling(
+    'repeated name params',
+    bytes => `${prefix}${repeatTo('name="other"; ', bytes)}`,
+    classify('text/plain'),
+  )
+  assert.equal(names.isStructuralMutation, true)
+  assert.equal(isDurableRouteLeaseEligible(names), false)
+
+  // 2d. Form-urlencoded with ~524k key=value pairs at 2 MiB (`a=1&a=1&...`)
+  const form = assertLinearScaling(
+    '524k-pair form',
+    bytes => repeatTo('a=1&', bytes),
+    classify('application/x-www-form-urlencoded'),
+  )
+  assert.equal(form.hasOverCapBody, true)
+  assert.equal(form.hasOverrideRisk, true)
+  assert.equal(form.isStructuralMutation, true)
+  assert.equal(isDurableRouteLeaseEligible(form), false)
+
+  // 2e. Adversarial malformed JSON (`{"_method"    ` repeated) directly against detectMethodOverride
+  const badJson = assertLinearScaling('malformed JSON detectMethodOverride', bytes => repeatTo('{"_method"    ', bytes), detectJson)
+  assert.equal(badJson.bodyExceedsScanWindow, true)
+  assert.equal(badJson.scanIncomplete, true)
+  assert.equal(badJson.hasOverrideRisk, true)
+
+  // 2f. JSON with ~350k properties at 2 MiB directly against detectMethodOverride
+  const manyProps = assertLinearScaling(
+    '350k-key JSON detectMethodOverride',
+    bytes => `{"a":1,${repeatTo('"b":2,', bytes)}"_method":"DELETE"}`,
+    detectJson,
+  )
+  assert.equal(manyProps.bodyExceedsScanWindow, true)
+  assert.equal(manyProps.hasOverride, true)
+  assert.equal(manyProps.effectiveMethod, 'DELETE')
+  assert.ok(manyProps.carriers.includes('json:_method'))
 })
 
 // ============================================================================
 // 3. Nested/malformed multipart & 70 KiB filler + _method=DELETE fail-closed parity
 // ============================================================================
 
-test('R4-H-14: nested/malformed multipart and 70 KiB filler + _method=DELETE payloads are detected and fail closed in < 50 ms', () => {
+test('R4-H-14: nested/malformed multipart and 70 KiB filler + _method=DELETE payloads are detected and fail closed within the latency backstop', () => {
   const filler70k = 'x'.repeat(70 * 1024)
   assert.ok(filler70k.length > MAX_OVERRIDE_BODY_SCAN_CHARS)
 

@@ -36,6 +36,7 @@ import {
   hasDestructiveContent,
   isLocalLabEnabled,
   isSyntheticAuthMutation,
+  isValidHttpToken,
   isValidWebsocketSubprotocol,
   RequestAdmissionEngine,
   resolveSyntheticApiKeyHeaderName,
@@ -1760,6 +1761,23 @@ function canonicalizeCallerHeaders(
   const checked = validateCallerHeaders(headers, options)
   if (!checked.ok) throw new BrokerDenied(checked.reason)
   return checked.headers
+}
+
+/**
+ * Host-owned credential headers (vault persona frames) are not caller headers: they may carry
+ * Authorization/Cookie, so they skip the forbidden-caller-header check, but they are still
+ * canonicalized and wire-syntax validated (RFC 7230 token names, no CR/LF/NUL, no case dupes).
+ */
+function canonicalizeHostCredentialHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    const name = k.toLowerCase()
+    if (!isValidHttpToken(k) || /[\r\n\0]/.test(v) || Object.prototype.hasOwnProperty.call(out, name)) {
+      throw new BrokerDenied('Invalid persona credential header.')
+    }
+    out[name] = v
+  }
+  return out
 }
 
 function stripRedirectHeaders(
@@ -6009,19 +6027,15 @@ export class RequestBroker implements BrokerPort {
         initialOrigin = decision.normalizedOrigin
         url = decision.parsedUrl
         localLab = Boolean(decision.localLab)
-        resolvedPersonaHeaders = personaHandle
-          ? canonicalizeCallerHeaders(
-              this.resolvePersonaHeadersForRequest(
-                { method: 'WS' as HttpMethod, pathAndQuery: req.pathAndQuery, personaHeaders: req.personaHeaders, secrets: req.secrets },
-                grant,
-                initialOrigin,
-                personaHandle,
-              ),
-              { allowSelfMintedBearer: true },
-            )
-          : undefined
-
+        // Untrusted caller headers are validated BEFORE host-owned persona credentials are merged
+        // (mirrors the HTTP path): workers still cannot smuggle raw Authorization/Cookie.
         cleanHeaders = { ...(decision.normalizedHeaders ?? canonicalizeCallerHeaders(req.headers, { allowSelfMintedBearer: false })) }
+        resolvedPersonaHeaders = personaHandle
+          ? canonicalizeHostCredentialHeaders(this.resolvePersonaHeadersForRequest(
+              { method: 'WS' as HttpMethod, pathAndQuery: req.pathAndQuery, personaHeaders: req.personaHeaders, secrets: req.secrets },
+              grant, initialOrigin, personaHandle,
+            ))
+          : undefined
         effectiveOriginHeader = req.originHeader ?? cleanHeaders.origin ?? initialOrigin
         if (/[\r\n\0]/.test(effectiveOriginHeader)) {
           this.auditDenied(grant, initialOrigin, { reason: 'Invalid WebSocket Origin header.', method: 'WS', path: req.pathAndQuery, ...(personaHandle ? { persona: personaHandle } : {}) }, req.secrets)
