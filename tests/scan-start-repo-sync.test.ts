@@ -226,6 +226,19 @@ test('sync failure (offline origin / expired token / timeout) falls back to the 
   assert.equal(timeoutOut.warnings[0]!.reasonCode, 'timeout')
   assert.equal(timeoutOut.repos[0]!.commitSha, cachedSha)
 
+  // Clock-skew guard: libuv's monotonic timer and Date.now() truncate to ms at different phases, so the
+  // abort can land at 79ms wall-clock for an 80ms budget (observed as 'error' under CPU load). Freeze the
+  // wall clock so it never "sees" the budget elapse: the abort signal alone must classify the timeout.
+  const frozenNow = Date.now()
+  const clock = t.mock.method(Date, 'now', () => frozenNow)
+  const skewOut = await syncLinkedReposAtScanStart(f.store, { id: newRunFor(f), projectId: f.projectId }, {
+    resync: hung.fn, hasCredential: () => true, env: {}, perRepoTimeoutMs: 80, totalTimeoutMs: 500,
+  })
+  clock.mock.restore()
+  assert.equal(skewOut.warnings[0]!.reasonCode, 'timeout')
+  assert.equal(skewOut.warnings[0]!.fallbackCommitSha, cachedSha)
+  assert.equal(skewOut.repos[0]!.commitSha, cachedSha)
+
   // No credential at all: quiet notice, cached SHA still pinned, syncer never called.
   const noCred = countingSyncer()
   const noCredRun = newRunFor(f)

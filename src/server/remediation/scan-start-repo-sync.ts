@@ -170,10 +170,10 @@ async function syncOneBounded(
   repo: LinkedRepo,
   previousCommitSha: string | null,
   timeoutMs: number,
+  timeout: AbortSignal,
   runSignal: AbortSignal | undefined,
   syncOptions: GithubSyncOptions,
 ): Promise<Awaited<ReturnType<ScanStartResyncFn>>> {
-  const timeout = AbortSignal.timeout(timeoutMs)
   const signal = runSignal ? AbortSignal.any([runSignal, timeout]) : timeout
   let abandonTimer: NodeJS.Timeout | undefined
   const abandoned = new Promise<never>((_, reject) => {
@@ -267,9 +267,11 @@ async function syncLinkedReposUnguarded(
     const remaining = deadline - Date.now()
     const attemptStartedAt = Date.now()
     const budgetMs = Math.min(perRepoMs, remaining)
+    let timeout: AbortSignal | undefined
     try {
       if (remaining <= 0) throw new Error(`Scan-start repo sync total budget (${totalMs}ms) exhausted.`)
-      const synced = await syncOneBounded(resync, run.projectId, repo, before.commitSha, budgetMs, options.signal, syncOptions)
+      timeout = AbortSignal.timeout(budgetMs)
+      const synced = await syncOneBounded(resync, run.projectId, repo, before.commitSha, budgetMs, timeout, options.signal, syncOptions)
       return {
         record: {
           fullName: synced.fullName,
@@ -283,7 +285,11 @@ async function syncLinkedReposUnguarded(
     } catch (error) {
       if (options.signal?.aborted) throw options.signal.reason ?? error
       const message = redact(error instanceof Error ? error.message : String(error)).slice(0, 240)
-      const timedOut = remaining > 0 && Date.now() - attemptStartedAt >= budgetMs
+      // The per-repo timeout signal is authoritative: libuv's monotonic timer and the wall clock truncate
+      // to ms at different phases, so the abort can fire at 79ms wall-clock for an 80ms budget. The
+      // wall-clock check is kept only for syncers that fail on their own (e.g. git child timeout) a tick
+      // before the signal timer lands.
+      const timedOut = remaining > 0 && (timeout?.aborted === true || Date.now() - attemptStartedAt >= budgetMs)
       const fallback = await readCachedHead(repo.dir)
       const warning: ScanStartSyncWarning = {
         fullName: repo.fullName,
