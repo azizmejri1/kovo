@@ -81,12 +81,15 @@ const APP_ROOT_MARKERS: readonly string[] = [
 ]
 const MAX_LINE_CHARS = 400
 /** Default grep / directory page size (one tool result's context share — never a reachability cap). */
+// kovo-cap: render:cursor page window; the tail stays reachable via nextCursor
 const DEFAULT_SOURCE_PAGE_SIZE = 25
+// kovo-cap: render:cursor page window; the tail stays reachable via nextCursor
 const DEFAULT_DIR_PAGE_SIZE = 120
 /**
  * Largest page one call may request: ~60 grep snippets stay under the smallest downstream tool-result clip (16 KB hunter
  * byte guard), so a page is never mid-JSON truncated; further results are reached via `nextCursor`.
  */
+// kovo-cap: render:max cursor page per call; further results via nextCursor
 const MAX_SOURCE_PAGE_SIZE = 60
 /** Total matches retained per grep scan (OOM guard far above any page; `totalMatches` keeps counting past it). */
 const MAX_GREP_RETAINED_MATCHES = 20_000

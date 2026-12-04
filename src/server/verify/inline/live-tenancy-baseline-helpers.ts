@@ -50,7 +50,9 @@ export function isValidBaselineId(token: unknown): token is string {
  * 16-ID truncation: a baseline anchor at row 17+ of a listing is just as valid as row 1, so membership checks
  * (`.includes(canary)`) must see the whole parsed response, not its first page.
  */
+// kovo-cap: physical:BASELINE_WALK_OOM_GUARD
 export const MAX_BASELINE_ID_SCAN = 4096
+// kovo-cap: physical:BASELINE_WALK_OOM_GUARD
 export const MAX_JSON_WALK_NODES = 50_000
 
 /**
