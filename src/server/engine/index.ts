@@ -78,7 +78,7 @@ export { planWhiteBoxHypothesesDetailed }
 export type { WhiteBoxPlanInput, WhiteBoxPlanStats }
 export { isV10LeadMarketEnabled, KOVO_V10_LEAD_MARKET_ENV, SpendController } from './spend-controller.ts'
 export type { SpendControllerInput, SpendControllerTelemetry, SpendFrontierSnapshot, SpendPoolAllocation, SpendPoolKind, SpendStopDecision, SpendStopReason } from './spend-controller.ts'
-export { buildUnmappedEndpointSweepLeads, LeadMarket, MAX_LEAD_MARKET_CAPACITY } from './lead-market.ts'
+export { buildUnmappedEndpointSweepLeads, LeadMarket } from './lead-market.ts'
 export type { BetaPosterior, CodeObservation, ExecutableLead, ExecutableLeadInput, LeadMarketSnapshot, LeadOracleKind } from './lead-market.ts'
 export { executeLeadMarketSweep, resolveSpecialistModelPool, runSpecialistAuditors, SPECIALIST_AUDITORS } from './specialist-auditors.ts'
 export type { SpecialistAuditorConfig, SpecialistAuditorId, SpecialistAuditorsResult, SpecialistRunSummary } from './specialist-auditors.ts'

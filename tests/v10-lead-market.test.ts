@@ -12,7 +12,7 @@ import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import type { DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { DEEP_RUN_MAX_ASSETS, resolveDeepRunMaxAssets, resolveLeadMarketBreadth } from '../src/server/engine/deep-run-breadth.ts'
-import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, leadEscalationRejectThreshold, MAX_LEAD_MARKET_CAPACITY } from '../src/server/engine/lead-market.ts'
+import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, leadEscalationRejectThreshold } from '../src/server/engine/lead-market.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
 import { runOption7V9Engine, type InvestigatorAction, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import { escalateStuckLead, isLeadEligibleForEscalation, validateSynthesizedVerifyScript } from '../src/server/engine/proof-synthesizer.ts'
@@ -122,10 +122,9 @@ test('1: SpendController enforces 35/55/10 pool allocation, Flash-only concurren
   assert.ok(cLarge >= 8 && cLarge <= 12, `Flash-only large queue concurrency must be in [8,12], got ${cLarge}`)
 })
 
-test('2: LeadMarket orders leads by Beta-posterior value/dollar, scales to 250 capacity, retains unmapped observations, and triggers escalation after 2 kernel rejects', () => {
+test('2: LeadMarket orders leads by Beta-posterior value/dollar, admits losslessly (zero eviction), retains unmapped observations, and triggers escalation after 2 kernel rejects', () => {
   const market = new LeadMarket()
-  assert.equal(market.capacity, 250)
-  assert.equal(MAX_LEAD_MARKET_CAPACITY, 250)
+  assert.equal(market.capacity, Number.POSITIVE_INFINITY, 'C7: the market is unbounded (spill, never evict)')
 
   // Unmapped lead (no operationKey) becomes a CodeObservation, never enqueued
   const obsRes = market.enqueue({ vulnClass: 'cross_tenant_data_access', targetOracle: 'authz', handlerFileLine: 'src/db.ts:42', summary: 'unmapped helper' })
@@ -177,7 +176,7 @@ test('2: LeadMarket orders leads by Beta-posterior value/dollar, scales to 250 c
   assert.equal(rej2.kernelRejects, 2)
   assert.equal(isLeadEligibleForEscalation(market.getLead('lead_bola_2')!), true)
 
-  // Bounded capacity at 250 (never 10-12)
+  // Lossless admission: every distinct lead is retained (no 250-lead cap, zero eviction)
   const bulk = new LeadMarket()
   for (let i = 0; i < 265; i += 1) {
     bulk.enqueue({
@@ -187,35 +186,42 @@ test('2: LeadMarket orders leads by Beta-posterior value/dollar, scales to 250 c
       evidenceStrength: 0.5 + (i % 40) * 0.01,
     })
   }
-  assert.equal(bulk.size(), 250)
-  assert.equal(bulk.snapshot().truncatedCount, 15)
+  assert.equal(bulk.size(), 265)
+  assert.equal(bulk.snapshot().truncatedCount, 0)
 })
 
-test('2b: LeadMarket caps ACTIVE (queued + in_flight) leads, so resolved leads never starve closed-loop route coverage, bounded by a finite hard ceiling', () => {
+test('2b: LeadMarket admits leads losslessly past the legacy 250 active / 1000 hard ceilings and never evicts (C7 zero-drop frontier)', () => {
+  // The deprecated `capacity` option is ignored: the frontier spills, it never rejects or evicts.
   const market = new LeadMarket({ capacity: 3 })
-  assert.equal(market.hardCapacity, 1000)
+  assert.equal(market.capacity, Number.POSITIVE_INFINITY)
+  assert.equal(market.hardCapacity, Number.POSITIVE_INFINITY)
+  assert.equal(new LeadMarket().hardCapacity, Number.POSITIVE_INFINITY)
   const enqueueRoute = (i: number) => market.enqueue({ operationKey: `GET /api/route/${i}`, vulnClass: 'broken_access_control', targetOracle: 'authz' })
-  for (let i = 0; i < 3; i += 1) assert.equal(enqueueRoute(i).accepted, true)
-  assert.equal(enqueueRoute(3).accepted, false, 'active cap holds while leads are still queued')
-  // Resolve all active leads (mix of confirmed/refuted/in_flight) and keep enqueueing uncovered routes.
-  let next = 4
-  while (market.size() < market.hardCapacity) {
-    for (let k = 0; k < 3; k += 1) {
-      const lead = market.popNext()!
-      if (k === 0) market.recordConfirm(lead.id)
-      else market.recordRefute(lead.id)
-    }
-    for (let k = 0; k < 3 && market.size() < market.hardCapacity; k += 1) assert.equal(enqueueRoute(next++).accepted, true)
-    const snap = market.snapshot()
-    assert.ok(snap.totalQueued + snap.totalInFlight <= 3)
+  const total = 1200
+  for (let i = 0; i < total; i += 1) assert.equal(enqueueRoute(i).accepted, true, `lead ${i} must be admitted (no active cap)`)
+  assert.equal(market.size(), total)
+  let snap = market.snapshot()
+  assert.equal(snap.totalQueued, total, 'all admitted leads stay queued (more than the legacy 3 / 250 active caps)')
+  assert.equal(snap.truncatedCount, 0)
+  // Resolve some leads and keep enqueueing: resolved leads are retained, new routes are still admitted.
+  for (let k = 0; k < 300; k += 1) {
+    const lead = market.popNext()!
+    if (k % 3 === 0) market.recordConfirm(lead.id)
+    else market.recordRefute(lead.id)
   }
-  assert.equal(market.size(), 1000)
-  // Hard memory ceiling: free active slots but no queued lead to evict -> rejected cleanly, never grows past the ceiling.
-  for (let lead = market.popNext(); lead; lead = market.popNext()) market.recordRefute(lead.id)
-  assert.equal(enqueueRoute(next++).accepted, false)
-  assert.equal(market.size(), 1000)
-  // Default market: 250 active, hard ceiling 1000.
-  assert.equal(new LeadMarket().hardCapacity, 1000)
+  for (let i = total; i < total + 100; i += 1) assert.equal(enqueueRoute(i).accepted, true)
+  assert.equal(market.size(), total + 100, 'zero eviction: resolved and queued leads are all retained')
+  snap = market.snapshot()
+  assert.equal(snap.totalQueued, total + 100 - 300)
+  assert.equal(snap.truncatedCount, 0)
+  // Every queued lead drains exactly once (no lost or duplicate pulls).
+  const seen = new Set<string>()
+  for (let lead = market.popNext(); lead; lead = market.popNext()) {
+    assert.ok(!seen.has(lead.id), `duplicate pull ${lead.id}`)
+    seen.add(lead.id)
+    market.recordRefute(lead.id)
+  }
+  assert.equal(seen.size, total + 100 - 300)
 })
 
 test('3: deterministic specialist seeds + 5 Flash-native hunters on the tactical pool, and ProofSynthesizer escalates stuck leads', async () => {

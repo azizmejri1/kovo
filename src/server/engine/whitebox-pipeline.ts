@@ -49,8 +49,11 @@ import { workspaceDependencyClosure, type WorkspaceAppUnit } from './workspace-a
 
 export const WB_STATIC_MATRIX_EVENT = 'v9.option7.wb_static_matrix'
 
-/** Bounded forwarding caps (structured truncation telemetry is emitted when any is hit). */
-const MAX_ROUTES_PER_APP = 200, MAX_ROUTES_TOTAL = 4_000, MAX_ANOMALIES_TOTAL = 400
+/**
+ * Workspace-wide route forwarding DoS ceiling (structured `forwardTruncated` telemetry when hit). C7 lossless producers: no
+ * per-app route cap and no guard-anomaly cap; when the ceiling binds, apps share it by water-filling (`fairShareQuotas`).
+ */
+const MAX_ROUTES_TOTAL = 4_000
 const MAX_SCA_LEADS_PER_APP = 12, MAX_SCA_APPS = 48, SCA_CONCURRENCY = 4
 const DEFAULT_TRIVY_TIMEOUT_MS = 45_000, DEFAULT_SCA_PHASE_CAP_MS = 120_000
 /** Deterministic leads appended in chunked (non-sharded) mode, where the sharded auditor's own promotion does not run. */
@@ -203,6 +206,22 @@ function toAppUnit(app: WorkspaceAuditMatrix['apps'][number]): AppAuditUnit {
 }
 
 /** Riskiest routes first (no auth / header-only auth, privileged sinks) so the per-app cap keeps the useful ones. */
+/** Water-filling quotas: every non-empty app gets an equal share of `total`; unused share flows to larger apps. */
+function fairShareQuotas(sizes: readonly number[], total: number): number[] {
+  const quotas = sizes.map(() => 0)
+  let left = Math.max(0, Math.floor(total))
+  for (let open = sizes.filter(n => n > 0).length; left > 0 && open > 0;) {
+    const share = Math.max(1, Math.floor(left / open))
+    open = 0
+    for (let i = 0; i < sizes.length && left > 0; i += 1) {
+      const take = Math.min(share, sizes[i]! - quotas[i]!, left)
+      quotas[i] = quotas[i]! + take; left -= take
+      if (quotas[i]! < sizes[i]!) open += 1
+    }
+  }
+  return quotas
+}
+
 function routeRisk(r: StaticRouteEntry): number {
   const auth = r.authStrength === 'none' ? 4 : r.authStrength === 'header_presence_only' ? 3 : r.authStrength === 'opaque' ? 1 : 0
   return auth * 10 + Math.min(9, r.sinks.length) + (r.kind === 'nextjs_server_action' ? 5 : 0) - (r.declaredPublic ? 6 : 0)
@@ -614,13 +633,13 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   const basePathOf = new Map(rawUnits.filter(u => u.basePaths && u.basePaths.length > 0).map(u => [u.appId, u.basePaths![0]!] as const))
   const originsOf = new Map(rawUnits.map(u => [u.appId, u.origins ?? input.allowedOrigins] as const))
 
-  // Static routes: per-app riskiest-first cap, then a workspace-wide ceiling.
+  // Static routes: EVERY app route, riskiest-first per app; only the workspace DoS ceiling binds, shared fairly across apps.
   const allRoutes = (matrix?.routes ?? []).filter(r => auditableIds.has(r.appId))
   const byApp = new Map<string, StaticRouteEntry[]>()
-  for (const r of allRoutes) byApp.set(r.appId, [...(byApp.get(r.appId) ?? []), r])
-  const staticRoutes = [...byApp.values()]
-    .flatMap(rs => [...rs].sort((a, b) => routeRisk(b) - routeRisk(a)).slice(0, MAX_ROUTES_PER_APP))
-    .slice(0, MAX_ROUTES_TOTAL)
+  for (const r of allRoutes) { const list = byApp.get(r.appId); if (list) list.push(r); else byApp.set(r.appId, [r]) }
+  const rankedByApp = [...byApp.values()].map(rs => [...rs].sort((a, b) => routeRisk(b) - routeRisk(a)))
+  const quotas = fairShareQuotas(rankedByApp.map(rs => rs.length), MAX_ROUTES_TOTAL)
+  const staticRoutes = rankedByApp.flatMap((rs, i) => rs.slice(0, quotas[i]))
     .map(r => toRouteSummary(r, frameworkOf.get(r.appId), basePathOf.get(r.appId), input.runtimeServerActions, originsOf.get(r.appId)))
   // GraphQL SDL / code-first schema operations become logical `graphql:<Op>.<field>` routes for their owning unit.
   const sdlRoutes: StaticRouteSummary[] = (obligationReport?.sdlOperations ?? []).flatMap(op => {
@@ -630,7 +649,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   staticRoutes.push(...sdlRoutes)
   const obligationLeads = (obligationReport?.obligations ?? []).map(o => toObligationLead(o, ownerOf(o.file, markerOwners)))
   const anomalies = (matrix?.anomalies ?? []).filter(a => auditableIds.has(a.appId))
-  const guardAnomalies = anomalies.slice(0, MAX_ANOMALIES_TOTAL)
+  const guardAnomalies = anomalies
     .map(a => toAnomalySummary(a, basePathOf.get(a.appId), input.runtimeServerActions, originsOf.get(a.appId)))
   let planStats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
   // With WB inputs: the repo-root-jailed, obligation-enriched sharded auditor directly. Chunked mode keeps the planner.

@@ -848,3 +848,36 @@ export const kernelInputSnapshots = sqliteTable('kernel_input_snapshots', {
 }, table => [
   index('kernel_input_snapshots_run').on(table.runId, table.attemptIndex),
 ])
+
+/**
+ * C7 Unified Frontier Queue (`storage/repos/frontier-store.ts`): durable, conserved priority frontier promoted from `LeadMarket`
+ * (zero eviction: the in-heap hot window spills here). One row per frontier item, upserted / enriched in place on
+ * `UNIQUE (run_id, item_key)`; pulls page by keyset on `(run_id, status, score DESC, tie_key, id)` (global) and per
+ * stratification class on `(run_id, lane, status, class_sig, score DESC, tie_key, id)`.
+ *
+ * Deliberately NOT a Drizzle table export yet: `FrontierStore` creates it idempotently on its own handle, so it stays out
+ * of the `verifyStoreSchema` table-parity check until `store.ts` registers it as additive startup DDL. `cascadeRuns` adds
+ * the `runs` FK (Store-managed DBs) so `deleteRun` cascades; standalone frontier DBs carry no FK.
+ */
+export const FRONTIER_ITEMS_TABLE = 'frontier_items'
+export function frontierItemsDdl(opts: { readonly cascadeRuns: boolean }): string {
+  return `CREATE TABLE IF NOT EXISTS ${FRONTIER_ITEMS_TABLE} (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL${opts.cascadeRuns ? ' REFERENCES runs(id) ON DELETE CASCADE' : ''},
+  item_key TEXT NOT NULL,
+  lane TEXT NOT NULL,
+  protocol TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  class_sig TEXT NOT NULL,
+  status TEXT NOT NULL,
+  score REAL NOT NULL,
+  tie_key TEXT NOT NULL DEFAULT '',
+  features_json TEXT NOT NULL DEFAULT '{}',
+  payload_json TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (run_id, item_key)
+);
+CREATE INDEX IF NOT EXISTS frontier_items_pull ON ${FRONTIER_ITEMS_TABLE} (run_id, status, score DESC, tie_key, id);
+CREATE INDEX IF NOT EXISTS frontier_items_class_pull ON ${FRONTIER_ITEMS_TABLE} (run_id, lane, status, class_sig, score DESC, tie_key, id);`
+}

@@ -1,10 +1,10 @@
 /**
- * V10 Phase 2 — Priority Lead Market (`LeadMarket`).
+ * V10 Phase 2 — Priority Lead Market (`LeadMarket`), promoted by C7 into the Unified Frontier Queue.
  *
- * Bounded priority queue (up to 250 `ExecutableLead` items, never 10–12) scored by online Beta-posterior
- * expected value per dollar:
+ * Zero-eviction priority frontier of `ExecutableLead`s backed by `FrontierBacking` (durable SQLite `FrontierStore` with a
+ * byte-bounded hot window that spills, or the unbounded in-memory twin): no count cap, 0 dropped leads. Structural score:
  *
- *     priorityScore = P(confirm | vulnClass, evidence) * severityWeight / expectedCostUsd
+ *     priorityScore = P(confirm | vulnClass, evidence) * severityWeight * blastRadius * stratification / expectedCostUsd
  *
  * Updates posteriors online as leads confirm or refute, tracks kernel rejection counts to trigger Tier-2
  * `ProofSynthesizer` escalation after `>= 2` rejections with `missingEvidence` (`>= 1` on a high-confidence lead, or a setup wall),
@@ -17,6 +17,10 @@ import { focusedWireHints, matchObligationRoute, resolveLeadWireRoute, routeLead
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { FOCUSED_LEAD_ASSET_ID_PREFIX } from './source-call-budgets.ts'
+import {
+  blastRadiusFactor, frontierClassSig, frontierProtocol, FrontierStore, MemoryFrontier, stratificationFactor, type FrontierBacking, type FrontierStats,
+  type FrontierStoreOptions,
+} from '../storage/repos/frontier-store.ts'
 import type { SpendFrontierSnapshot } from './spend-controller.ts'
 import {
   synthesizeWorkflowPlans,
@@ -25,7 +29,6 @@ import {
   type WorkflowSynthesisInput,
 } from './workflow-synthesizer.ts'
 
-export const MAX_LEAD_MARKET_CAPACITY = 250
 export const LEAD_ESCALATION_REJECT_THRESHOLD = 2
 /** High-confidence leads (`evidenceStrength >= 0.7`) escalate to Tier-2 after ONE compiled kernel reject (or a setup wall). */
 export const HIGH_CONFIDENCE_LEAD_EVIDENCE = 0.7
@@ -57,72 +60,45 @@ export interface LeadWireDossier {
 
 export type ExecutableLeadStatus = 'queued' | 'in_flight' | 'confirmed' | 'refuted' | 'escalated_resolved'
 
-export interface ExecutableLead {
-  readonly id: string
-  readonly operationKey: string
-  readonly origin?: string
-  readonly method?: string
-  readonly pathTemplate?: string
-  readonly vulnClass: string
-  readonly targetOracle: LeadOracleKind
-  readonly handlerFileLine?: string
-  readonly obligationKind?: DataAccessObligationKind | string
-  readonly missingCheck?: string
-  readonly requiredPersonas: readonly string[]
-  readonly expectedCostUsd: number
-  readonly severityWeight: number
-  readonly evidenceStrength: number
-  readonly specialistId?: string
-  readonly summary?: string
-  readonly wireDossier?: LeadWireDossier
-  priorityScore: number
-  attempts: number
-  kernelRejects: number
-  escalated: boolean
-  status: ExecutableLeadStatus
-  missingEvidenceHistory: string[]
+/** Structural scheduling features (protocol-neutral; never route or domain names). */
+export interface LeadStructuralFeatures {
+  /** Guard-chain signature (stratification key part): leads behind the same guard chain share an equivalence class. */
+  readonly guardChainSig?: string
+  /** Routes protected by the lead's guard (graph fan-in): blast radius `1 + 0.2 * log2(1 + guardFanIn)`. */
+  readonly guardFanIn?: number
+  /** `read` / `mutate` override (default: from the HTTP verb or GraphQL root type). */
+  readonly effectKind?: string
 }
 
-export interface ExecutableLeadInput {
-  readonly id?: string
-  readonly operationKey?: string
-  readonly origin?: string
-  readonly method?: string
-  readonly pathTemplate?: string
-  readonly vulnClass: string
-  readonly targetOracle: LeadOracleKind
-  readonly handlerFileLine?: string
-  readonly obligationKind?: DataAccessObligationKind | string
-  readonly missingCheck?: string
-  readonly requiredPersonas?: readonly string[]
-  readonly expectedCostUsd?: number
-  readonly severityWeight?: number
-  readonly evidenceStrength?: number
-  readonly specialistId?: string
-  readonly summary?: string
-  readonly wireDossier?: LeadWireDossier
+export interface ExecutableLead extends LeadStructuralFeatures {
+  readonly id: string; readonly operationKey: string; readonly origin?: string; readonly method?: string; readonly pathTemplate?: string
+  readonly vulnClass: string; readonly targetOracle: LeadOracleKind; readonly handlerFileLine?: string
+  readonly obligationKind?: DataAccessObligationKind | string; readonly missingCheck?: string; readonly requiredPersonas: readonly string[]
+  readonly expectedCostUsd: number; readonly severityWeight: number; readonly evidenceStrength: number
+  readonly specialistId?: string; readonly summary?: string; readonly wireDossier?: LeadWireDossier
+  priorityScore: number; attempts: number; kernelRejects: number; escalated: boolean; status: ExecutableLeadStatus; missingEvidenceHistory: string[]
+}
+
+export interface ExecutableLeadInput extends LeadStructuralFeatures {
+  readonly id?: string; readonly operationKey?: string; readonly origin?: string; readonly method?: string; readonly pathTemplate?: string
+  readonly vulnClass: string; readonly targetOracle: LeadOracleKind; readonly handlerFileLine?: string
+  readonly obligationKind?: DataAccessObligationKind | string; readonly missingCheck?: string; readonly requiredPersonas?: readonly string[]
+  readonly expectedCostUsd?: number; readonly severityWeight?: number; readonly evidenceStrength?: number
+  readonly specialistId?: string; readonly summary?: string; readonly wireDossier?: LeadWireDossier
 }
 
 /** Retained white-box observation lacking a bound `operationKey` — never wastes blind HTTP turns. */
 export interface CodeObservation {
-  readonly id: string
-  readonly vulnClass: string
-  readonly targetOracle: LeadOracleKind
-  readonly handlerFileLine?: string
-  readonly obligationKind?: DataAccessObligationKind | string
-  readonly missingCheck?: string
-  readonly specialistId?: string
-  readonly summary?: string
-  readonly wireDossier?: LeadWireDossier
+  readonly id: string; readonly vulnClass: string; readonly targetOracle: LeadOracleKind; readonly handlerFileLine?: string
+  readonly obligationKind?: DataAccessObligationKind | string; readonly missingCheck?: string; readonly specialistId?: string
+  readonly summary?: string; readonly wireDossier?: LeadWireDossier
 }
 
 export interface BetaPosterior { alpha: number; beta: number }
 
 export interface LeadEnqueueResult {
-  readonly accepted: boolean
-  readonly lead?: ExecutableLead
-  readonly observation?: CodeObservation
-  readonly deduplicated?: boolean
+  readonly accepted: boolean; readonly lead?: ExecutableLead; readonly observation?: CodeObservation; readonly deduplicated?: boolean
+  /** @deprecated Never set: the frontier spills instead of evicting. */
   readonly evictedId?: string
 }
 
@@ -168,6 +144,7 @@ const normalizeOriginKey = (raw?: string): string => normalizeKey(raw).toLowerCa
 const leadDedupKey = (origin: string | undefined, operationKey: string, vulnClass: string, targetOracle: LeadOracleKind): string =>
   `${normalizeOriginKey(origin) || '*'}|${operationKey}|${vulnClass}|${targetOracle}`
 const normalizeClass = (raw: string): string => raw.trim().toLowerCase() || 'broken_access_control'
+const finiteNonNegative = (n: number | undefined): number | undefined => (typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : undefined)
 
 function inferOracleForVulnClass(vulnClass: string, sinkKind?: string): LeadOracleKind {
   const vc = vulnClass.toLowerCase()
@@ -205,39 +182,68 @@ function operationKeyFromHypothesis(h: CodeAuditHypothesis): string {
   return ''
 }
 
+const LEAD_LANE = 'lead', OBSERVATION_LANE = 'observation', META_LANE = 'meta'
+const META_POSTERIORS = '__lead_market_meta__:posteriors', META_STATE = '__lead_market_meta__:state'
+const RESOLVED_STATUSES: ReadonlySet<ExecutableLeadStatus> = new Set(['confirmed', 'refuted', 'escalated_resolved'])
+interface LeadMarketStateMeta {
+  readonly catalog: readonly string[]; readonly tracked: readonly string[]; readonly resolved: readonly string[]
+  readonly deepenings: ReadonlyArray<readonly [string, number]>; readonly probes: ReadonlyArray<readonly [string, number]>
+}
+/** Numeric suffix of a host-minted `lead_N` / `obs_N` id (0 otherwise), so a reopened market never re-mints a live id. */
+const mintedSeqOf = (id: string): number => {
+  const tail = id.startsWith('lead_') ? id.slice(5) : id.startsWith('obs_') ? id.slice(4) : ''
+  const n = tail && Number.isSafeInteger(Number(tail)) ? Number(tail) : 0
+  return n > 0 ? n : 0
+}
+
+export interface LeadMarketOptions {
+  /** @deprecated Ignored: the market is unbounded (spill, never evict); kept so older call sites still type-check. */
+  readonly capacity?: number
+  /** Any `FrontierBacking` (wins over `store`); with neither, the unbounded-spill in-memory twin backs the market. */
+  readonly frontier?: FrontierBacking
+  /** Durable SQLite frontier: a `node:sqlite` handle or file path + the run id (required: fail fast, never an unkeyed table). */
+  readonly store?: Pick<FrontierStoreOptions, 'db' | 'runId' | 'hotWindowBytes'>
+}
+
+function resolveFrontier(options: LeadMarketOptions): FrontierBacking {
+  if (options.frontier) return options.frontier
+  if (!options.store) return new MemoryFrontier()
+  if (!options.store.runId?.trim()) throw new Error('LeadMarket: a durable frontier store requires a non-empty runId')
+  return new FrontierStore(options.store)
+}
+
 export class LeadMarket {
-  /** Active cap (`queued` + `in_flight`); resolved leads stop counting so closed-loop passes keep enqueuing up to `hardCapacity` (finite OOM bound). */
-  readonly capacity: number
-  readonly hardCapacity: number
-  private readonly leads = new Map<string, ExecutableLead>()
+  /** @deprecated Always `Infinity`: leads spill to the frontier backing and are never evicted (C7 zero-drop frontier). */
+  readonly capacity = Number.POSITIVE_INFINITY
+  /** @deprecated Always `Infinity` (see `capacity`). */
+  readonly hardCapacity = Number.POSITIVE_INFINITY
+  private readonly frontier: FrontierBacking
   private readonly dedupIndex = new Map<string, string>()
-  private readonly observations: CodeObservation[] = []
   private readonly posteriors = new Map<string, BetaPosterior>()
+  /** `SUM(attempts)` per equivalence class (stratification state, rebuilt from the backing on reopen). */
+  private readonly classAttempts: Map<string, number>
   private readonly catalogOperations = new Set<string>()
+  /** Operations registered via `registerFrontierUnits` (persisted; lead operations are re-derived on reopen). */
+  private readonly registeredOperations = new Set<string>()
   private readonly resolvedOperations = new Set<string>()
   private readonly trackedObligations = new Set<string>()
   private readonly resolvedObligations = new Set<string>()
   private readonly deepenings = new Map<string, number>()
   private readonly probeSignals = new Map<string, number>()
   private seq = 0
-  private truncatedCount = 0
+  private observationCount = 0
 
-  constructor(options: { readonly capacity?: number } = {}) {
-    const raw = typeof options.capacity === 'number' && Number.isFinite(options.capacity) && options.capacity > 0
-      ? Math.floor(options.capacity)
-      : MAX_LEAD_MARKET_CAPACITY
-    this.capacity = Math.min(MAX_LEAD_MARKET_CAPACITY, Math.max(1, raw))
-    this.hardCapacity = Math.max(this.capacity * 4, 1000)
+  constructor(options: LeadMarketOptions = {}) {
+    this.frontier = resolveFrontier(options)
+    this.classAttempts = this.frontier.attemptsByClass(LEAD_LANE)
+    this.hydrate()
   }
 
   /** Current Beta(alpha, beta) posterior parameters for a vulnerability class. */
   getPosterior(vulnClass: string): BetaPosterior {
     const key = normalizeClass(vulnClass)
-    let p = this.posteriors.get(key)
-    if (!p) {
-      p = { alpha: 1.5, beta: 2.0 }
-      this.posteriors.set(key, p)
-    }
+    const p = this.posteriors.get(key) ?? { alpha: 1.5, beta: 2.0 }
+    this.posteriors.set(key, p)
     return { ...p }
   }
 
@@ -251,51 +257,56 @@ export class LeadMarket {
   }
 
   /**
-   * Compute expected value per dollar: `P(confirm | vulnClass, evidence) * severityWeight / expectedCostUsd`. Workflow leads rank at
-   * the oracle's single-shot cost: their multi-actor choreography is host-planned (a raw lead must still discover it), so the plan's
-   * full step cost (kept on `expectedCostUsd` for budgeting) must not rank them below the raw single-shot leads they supersede.
+   * Class-independent structural priority (`priorityScore`): `P(confirm | vulnClass, evidence) * severityWeight / expectedCostUsd`,
+   * times the per-lead attempt decay, the escalation boost, and the blast radius `1 + 0.2 * log2(1 + guardFanIn)`. Pulls multiply
+   * it by the class stratification `1 / sqrt(1 + attemptedInClass)` (`effectivePriority`). Workflow leads rank at the oracle's
+   * single-shot cost: their multi-actor choreography is host-planned (a raw lead must still discover it), so the plan's full step
+   * cost (kept on `expectedCostUsd` for budgeting) must not rank them below the raw single-shot leads they supersede.
    */
   scoreLead(lead: Pick<ExecutableLead, 'vulnClass' | 'evidenceStrength' | 'severityWeight' | 'expectedCostUsd' | 'attempts' | 'escalated'>
-    & Partial<Pick<ExecutableLead, 'specialistId' | 'targetOracle'>>): number {
+    & Partial<Pick<ExecutableLead, 'specialistId' | 'targetOracle' | 'guardFanIn'>>): number {
     const prob = this.estimateConfirmProbability(lead.vulnClass, lead.evidenceStrength)
     const planned = Math.max(0.01, Number.isFinite(lead.expectedCostUsd) ? lead.expectedCostUsd : 0.1)
     const singleShot = lead.specialistId === WORKFLOW_SPECIALIST_ID && lead.targetOracle ? DEFAULT_COST_BY_ORACLE[lead.targetOracle] : undefined
     const cost = singleShot !== undefined ? Math.min(planned, singleShot) : planned
     const decay = 1 / (1 + Math.max(0, lead.attempts) * 0.45)
     const escalationBoost = lead.escalated ? 1.25 : 1.0
-    const raw = ((prob * lead.severityWeight) / cost) * decay * escalationBoost
+    const raw = ((prob * lead.severityWeight) / cost) * decay * escalationBoost * blastRadiusFactor(lead.guardFanIn ?? 0)
     return Math.round(raw * 1000) / 1000
   }
+
+  /** Pull priority: `priorityScore * 1 / sqrt(1 + attemptedInClass)` over `(origin, protocol, guardChainSig, effectKind)`. */
+  effectivePriority(lead: ExecutableLead): number { return lead.priorityScore * this.classWeight(frontierClassSig(lead)) }
 
   /** Register catalog operations or obligations so `frontierState()` can prove genuine frontier exhaustion. */
   registerFrontierUnits(input: { readonly operationKeys?: readonly string[]; readonly obligationIds?: readonly string[] }): void {
     for (const op of input.operationKeys ?? []) {
       const k = op.trim()
-      if (k) this.catalogOperations.add(k)
+      if (k) { this.catalogOperations.add(k); this.registeredOperations.add(k) }
     }
     for (const ob of input.obligationIds ?? []) {
       const k = ob.trim()
       if (k) this.trackedObligations.add(k)
     }
+    this.saveState()
   }
 
-  /** Enqueue one structured lead. Leads without an `operationKey` are retained as `CodeObservation`s, never queued. */
+  /**
+   * Enqueue one structured lead (upsert / enrich in place on `(origin|operationKey|vulnClass|oracle)`); never evicts or drops.
+   * Leads without an `operationKey` are retained as `CodeObservation`s, never queued.
+   */
   enqueue(input: ExecutableLeadInput): LeadEnqueueResult {
     const operationKey = normalizeKey(input.operationKey)
     const vulnClass = normalizeClass(input.vulnClass)
     if (!operationKey) {
       const obs: CodeObservation = {
-        id: input.id?.trim() || `obs_${++this.seq}`,
-        vulnClass,
-        targetOracle: input.targetOracle,
-        ...(input.handlerFileLine ? { handlerFileLine: input.handlerFileLine } : {}),
-        ...(input.obligationKind ? { obligationKind: input.obligationKind } : {}),
-        ...(input.missingCheck ? { missingCheck: input.missingCheck } : {}),
-        ...(input.specialistId ? { specialistId: input.specialistId } : {}),
-        ...(input.summary ? { summary: input.summary } : {}),
-        ...(input.wireDossier ? { wireDossier: input.wireDossier } : {}),
+        id: input.id?.trim() || `obs_${++this.seq}`, vulnClass, targetOracle: input.targetOracle,
+        ...(input.handlerFileLine ? { handlerFileLine: input.handlerFileLine } : {}), ...(input.obligationKind ? { obligationKind: input.obligationKind } : {}),
+        ...(input.missingCheck ? { missingCheck: input.missingCheck } : {}), ...(input.specialistId ? { specialistId: input.specialistId } : {}),
+        ...(input.summary ? { summary: input.summary } : {}), ...(input.wireDossier ? { wireDossier: input.wireDossier } : {}),
       }
-      if (this.observations.length < MAX_LEAD_MARKET_CAPACITY * 2) this.observations.push(obs)
+      const key = `${OBSERVATION_LANE}:${++this.observationCount}`
+      this.frontier.put({ itemKey: key, lane: OBSERVATION_LANE, protocol: '', origin: '*', classSig: '', status: 'retained', score: 0, tieKey: key, features: {}, payload: obs, attempts: 0 })
       return { accepted: false, observation: obs }
     }
 
@@ -303,24 +314,20 @@ export class LeadMarket {
     const normOrigin = normalizeOriginKey(input.origin)
     const dedupKey = leadDedupKey(normOrigin, operationKey, vulnClass, input.targetOracle)
     const existingId = this.dedupIndex.get(dedupKey)
-    if (existingId) {
-      const existing = this.leads.get(existingId)
-      if (existing) {
-        const nextEv = clamp(input.evidenceStrength ?? 0.5, 0.05, 1.0)
-        // A duplicate that brings a hunter wire dossier the queued lead lacks hands it over (never lost on dedup).
-        const dossier = !existing.wireDossier && input.wireDossier ? { wireDossier: input.wireDossier } : {}
-        if (nextEv > existing.evidenceStrength || dossier.wireDossier) {
-          const evidenceStrength = Math.max(nextEv, existing.evidenceStrength)
-          const upgraded: ExecutableLead = {
-            ...existing, ...dossier,
-            evidenceStrength,
-            priorityScore: this.scoreLead({ ...existing, evidenceStrength }),
-          }
-          this.leads.set(existingId, upgraded)
-          return { accepted: true, lead: upgraded, deduplicated: true }
-        }
-        return { accepted: true, lead: existing, deduplicated: true }
+    const existing = existingId ? this.leadById(existingId) : undefined
+    if (existing) {
+      const nextEv = clamp(input.evidenceStrength ?? 0.5, 0.05, 1.0)
+      // A duplicate that brings a hunter wire dossier the queued lead lacks hands it over (never lost on dedup).
+      const dossier = !existing.wireDossier && input.wireDossier ? { wireDossier: input.wireDossier } : {}
+      const fanIn = finiteNonNegative(input.guardFanIn)
+      const enrichFanIn = fanIn !== undefined && fanIn > (existing.guardFanIn ?? 0) ? { guardFanIn: fanIn } : {}
+      if (nextEv > existing.evidenceStrength || dossier.wireDossier || enrichFanIn.guardFanIn !== undefined) {
+        const evidenceStrength = Math.max(nextEv, existing.evidenceStrength)
+        const upgraded: ExecutableLead = { ...existing, ...dossier, ...enrichFanIn, evidenceStrength }
+        upgraded.priorityScore = this.scoreLead(upgraded)
+        return { accepted: true, lead: this.save(upgraded), deduplicated: true }
       }
+      return { accepted: true, lead: existing, deduplicated: true }
     }
 
     const severityWeight = typeof input.severityWeight === 'number' && Number.isFinite(input.severityWeight) && input.severityWeight > 0
@@ -329,90 +336,47 @@ export class LeadMarket {
     const expectedCostUsd = typeof input.expectedCostUsd === 'number' && Number.isFinite(input.expectedCostUsd) && input.expectedCostUsd > 0
       ? input.expectedCostUsd
       : (DEFAULT_COST_BY_ORACLE[input.targetOracle] ?? 0.1)
-    const evidenceStrength = clamp(
-      typeof input.evidenceStrength === 'number' && Number.isFinite(input.evidenceStrength) ? input.evidenceStrength : 0.55,
-      0.05,
-      1.0,
-    )
+    const evidenceStrength = clamp(typeof input.evidenceStrength === 'number' && Number.isFinite(input.evidenceStrength) ? input.evidenceStrength : 0.55, 0.05, 1.0)
+    const guardFanIn = finiteNonNegative(input.guardFanIn)
 
     const id = input.id?.trim() || `lead_${++this.seq}`
     const lead: ExecutableLead = {
-      id,
-      operationKey,
-      ...(normOrigin ? { origin: normOrigin } : {}),
-      ...(input.method ? { method: input.method.trim().toUpperCase() } : {}),
-      ...(input.pathTemplate ? { pathTemplate: normalizePathTemplate(input.pathTemplate) } : {}),
-      vulnClass,
-      targetOracle: input.targetOracle,
-      ...(input.handlerFileLine ? { handlerFileLine: input.handlerFileLine } : {}),
-      ...(input.obligationKind ? { obligationKind: input.obligationKind } : {}),
-      ...(input.missingCheck ? { missingCheck: input.missingCheck } : {}),
-      requiredPersonas: input.requiredPersonas ? [...input.requiredPersonas] : [],
-      expectedCostUsd,
-      severityWeight,
-      evidenceStrength,
-      ...(input.specialistId ? { specialistId: input.specialistId } : {}),
+      id, operationKey, ...(normOrigin ? { origin: normOrigin } : {}), ...(input.method ? { method: input.method.trim().toUpperCase() } : {}),
+      ...(input.pathTemplate ? { pathTemplate: normalizePathTemplate(input.pathTemplate) } : {}), vulnClass, targetOracle: input.targetOracle,
+      ...(input.handlerFileLine ? { handlerFileLine: input.handlerFileLine } : {}), ...(input.obligationKind ? { obligationKind: input.obligationKind } : {}),
+      ...(input.missingCheck ? { missingCheck: input.missingCheck } : {}), requiredPersonas: input.requiredPersonas ? [...input.requiredPersonas] : [],
+      expectedCostUsd, severityWeight, evidenceStrength, ...(input.specialistId ? { specialistId: input.specialistId } : {}),
       ...(input.summary ? { summary: input.summary } : {}),
       ...(input.wireDossier ? { wireDossier: input.wireDossier } : {}),
+      ...(input.guardChainSig?.trim() ? { guardChainSig: input.guardChainSig.trim() } : {}),
+      ...(guardFanIn !== undefined ? { guardFanIn } : {}),
+      ...(input.effectKind?.trim() ? { effectKind: input.effectKind.trim() } : {}),
       priorityScore: 0, attempts: 0, kernelRejects: 0, escalated: false, status: 'queued', missingEvidenceHistory: [],
     }
     lead.priorityScore = this.scoreLead(lead)
-
-    let evictedId: string | undefined
-    if (this.atCapacity()) {
-      const lowest = this.lowestPriorityQueued()
-      if (!lowest || lowest.priorityScore >= lead.priorityScore) {
-        this.truncatedCount += 1
-        return { accepted: false }
-      }
-      this.leads.delete(lowest.id)
-      this.dedupIndex.delete(leadDedupKey(lowest.origin, lowest.operationKey, lowest.vulnClass, lowest.targetOracle))
-      evictedId = lowest.id
-      this.truncatedCount += 1
-    }
-
-    this.leads.set(id, lead)
+    this.save(lead)
     this.dedupIndex.set(dedupKey, id)
     if (lead.obligationKind) this.trackedObligations.add(id)
-    return { accepted: true, lead, ...(evictedId ? { evictedId } : {}) }
+    return { accepted: true, lead }
   }
 
-  /** Pop the highest-priority queued lead, marking it `in_flight` and incrementing its attempt count. */
+  /** Pop the stratified best queued lead (max `effectivePriority`), marking it `in_flight` and charging its equivalence class. */
   popNext(): ExecutableLead | null {
-    let best: ExecutableLead | null = null
-    for (const lead of this.leads.values()) {
-      if (lead.status !== 'queued') continue
-      if (best === null || lead.priorityScore > best.priorityScore || (lead.priorityScore === best.priorityScore && lead.id < best.id)) {
-        best = lead
-      }
-    }
-    if (!best) return null
-    best.status = 'in_flight'
-    best.attempts += 1
-    return best
-  }
-
-  /** Mark a lead confirmed, raise its vuln-class Beta posterior `alpha`, and rescore queued leads. */
-  recordConfirm(leadId: string): ExecutableLead | null {
-    const lead = this.leads.get(leadId)
-    if (!lead) return null
-    lead.status = 'confirmed'
-    this.resolvedOperations.add(lead.operationKey)
-    this.resolvedObligations.add(lead.id)
-    this.updatePosterior(lead.vulnClass, 1.0, 0)
+    const top = this.frontier.peekBest(LEAD_LANE, 'queued', this.classWeight)
+    if (!top) return null
+    const lead = top.payload as ExecutableLead
+    lead.status = 'in_flight'
+    lead.attempts += 1
+    this.save(lead)
+    this.chargeClass(lead, 1)
     return lead
   }
+
+  /** Mark a lead confirmed, raise its vuln-class Beta posterior `alpha` (sibling boost), and rescore queued leads. */
+  recordConfirm(leadId: string): ExecutableLead | null { return this.resolve(leadId, 'confirmed', 1.0, 0) }
 
   /** Mark a lead refuted, raise its vuln-class Beta posterior `beta`, and rescore queued leads. */
-  recordRefute(leadId: string): ExecutableLead | null {
-    const lead = this.leads.get(leadId)
-    if (!lead) return null
-    lead.status = 'refuted'
-    this.resolvedOperations.add(lead.operationKey)
-    this.resolvedObligations.add(lead.id)
-    this.updatePosterior(lead.vulnClass, 0, 1.0)
-    return lead
-  }
+  recordRefute(leadId: string): ExecutableLead | null { return this.resolve(leadId, 'refuted', 0, 1.0) }
 
   /** Record a `missingEvidence` kernel reject; escalates at `leadEscalationRejectThreshold` (1 if high-confidence, else 2) or a high-confidence setup wall. */
   recordKernelReject(
@@ -420,11 +384,12 @@ export class LeadMarket {
     missingEvidence: string,
     opts: { readonly hitSetupWall?: boolean; readonly requeue?: boolean } = {},
   ): LeadKernelRejectResult {
-    const lead = this.leads.get(leadId)
+    const lead = this.leadById(leadId)
     if (!lead) return { lead: null, kernelRejects: 0, shouldEscalate: false }
     lead.kernelRejects += 1
     const cleanReason = missingEvidence.trim().slice(0, 240)
     if (cleanReason) lead.missingEvidenceHistory.push(cleanReason)
+    this.save(lead)
     this.updatePosterior(lead.vulnClass, 0, 0.35)
 
     const hitRejectThreshold = lead.kernelRejects >= leadEscalationRejectThreshold(lead.evidenceStrength) && lead.missingEvidenceHistory.length > 0
@@ -436,45 +401,45 @@ export class LeadMarket {
     if (!shouldEscalate && opts.requeue === true && lead.status === 'in_flight') {
       lead.status = 'queued'
       lead.priorityScore = this.scoreLead(lead)
+      this.save(lead)
     }
-    return {
-      lead,
-      kernelRejects: lead.kernelRejects,
-      shouldEscalate,
-      ...(escalationReason ? { escalationReason } : {}),
-    }
+    return { lead, kernelRejects: lead.kernelRejects, shouldEscalate, ...(escalationReason ? { escalationReason } : {}) }
   }
 
   /** Record live wire probes sent while investigating a lead (a Wave-2 deepening signal if it resolves unconfirmed). */
   recordProbeSignal(leadId: string, httpSends: number): void {
-    if (this.leads.has(leadId) && Number.isFinite(httpSends) && httpSends > 0) this.probeSignals.set(leadId, (this.probeSignals.get(leadId) ?? 0) + Math.floor(httpSends))
+    if (!this.leadById(leadId) || !Number.isFinite(httpSends) || httpSends <= 0) return
+    this.probeSignals.set(leadId, (this.probeSignals.get(leadId) ?? 0) + Math.floor(httpSends))
+    this.saveState()
   }
 
   /** High-signal unconfirmed leads (kernel rejects or live probes, never confirmed) still under `MAX_LEAD_DEEPENINGS`. */
   listDeepeningCandidates(): ExecutableLead[] {
-    return [...this.leads.values()].filter(l => this.isDeepenable(l))
+    return [...this.leads()].filter(l => this.isDeepenable(l))
       .sort((a, b) => b.kernelRejects - a.kernelRejects || b.priorityScore - a.priorityScore || (a.id < b.id ? -1 : 1))
   }
 
   /** Wave-2 deepening: re-queue one high-signal unconfirmed lead for a focused second pass (bounded per lead; null if ineligible). */
   reopenForDeepening(leadId: string): ExecutableLead | null {
-    const lead = this.leads.get(leadId)
+    const lead = this.leadById(leadId)
     if (!lead || !this.isDeepenable(lead)) return null
     this.deepenings.set(leadId, (this.deepenings.get(leadId) ?? 0) + 1)
     const gap = lead.missingEvidenceHistory.at(-1)
     const base = lead.summary ?? `verify ${lead.vulnClass} on ${lead.operationKey} via ${lead.targetOracle} oracle`
     const reopened: ExecutableLead = { ...lead, status: 'queued', summary: `Wave-2 deepening of ${lead.id}${gap ? ` (prior kernel gap: ${gap})` : ''}: ${base}` }
     reopened.priorityScore = this.scoreLead(reopened)
-    this.leads.set(leadId, reopened)
-    return reopened
+    this.saveState()
+    return this.save(reopened)
   }
 
   /** Return an in-flight lead whose branch never ran (driver exhausted / host stop) to the queue uncharged, never refuted. */
   releaseUnattempted(leadId: string): ExecutableLead | null {
-    const lead = this.leads.get(leadId)
+    const lead = this.leadById(leadId)
     if (!lead || lead.status !== 'in_flight') return null
-    lead.status = 'queued'; lead.attempts = Math.max(0, lead.attempts - 1); lead.priorityScore = this.scoreLead(lead)
-    return lead
+    lead.status = 'queued'; lead.attempts = Math.max(0, lead.attempts - 1)
+    this.save(lead)
+    this.chargeClass(lead, -1)
+    return this.leadById(leadId) ?? lead
   }
 
   /**
@@ -483,54 +448,49 @@ export class LeadMarket {
    * (still Wave-2 deepenable) so the frontier converges.
    */
   recordInconclusive(leadId: string): ExecutableLead | null {
-    const lead = this.leads.get(leadId)
+    const lead = this.leadById(leadId)
     if (!lead || lead.status !== 'in_flight') return lead ?? null
-    if (lead.attempts < MAX_INCONCLUSIVE_LEAD_ATTEMPTS) { lead.status = 'queued'; lead.priorityScore = this.scoreLead(lead); return lead }
+    if (lead.attempts < MAX_INCONCLUSIVE_LEAD_ATTEMPTS) { lead.status = 'queued'; lead.priorityScore = this.scoreLead(lead); return this.save(lead) }
     lead.status = 'escalated_resolved'
-    this.resolvedOperations.add(lead.operationKey)
-    this.resolvedObligations.add(lead.id)
-    return lead
+    this.markResolved(lead)
+    return this.save(lead)
   }
 
   markEscalated(leadId: string): ExecutableLead | null {
-    const lead = this.leads.get(leadId)
+    const lead = this.leadById(leadId)
     if (!lead) return null
     lead.escalated = true
     lead.priorityScore = this.scoreLead(lead)
-    return lead
+    return this.save(lead)
   }
 
   resolveEscalation(leadId: string, confirmed: boolean): ExecutableLead | null {
-    const lead = this.leads.get(leadId)
+    const lead = this.leadById(leadId)
     if (!lead) return null
     lead.escalated = true
-    lead.status = confirmed ? 'confirmed' : 'escalated_resolved'
-    this.resolvedOperations.add(lead.operationKey)
-    this.resolvedObligations.add(lead.id)
-    this.updatePosterior(lead.vulnClass, confirmed ? 1.0 : 0, confirmed ? 0 : 0.75)
-    return lead
+    return this.resolve(leadId, confirmed ? 'confirmed' : 'escalated_resolved', confirmed ? 1.0 : 0, confirmed ? 0 : 0.75, lead)
   }
 
-  getLead(leadId: string): ExecutableLead | undefined { return this.leads.get(leadId) }
+  getLead(leadId: string): ExecutableLead | undefined { return this.leadById(leadId) }
 
+  /** Every queued lead ranked by current stratified pull priority (`effectivePriority`; tie: operation key, then id). */
   listQueued(): ExecutableLead[] {
-    return [...this.leads.values()]
-      .filter(l => l.status === 'queued')
-      .sort((a, b) => b.priorityScore - a.priorityScore || (a.id < b.id ? -1 : 1))
+    return [...this.leads('queued')].map(l => ({ l, p: this.effectivePriority(l) }))
+      .sort((a, b) => b.p - a.p || (a.l.operationKey < b.l.operationKey ? -1 : a.l.operationKey > b.l.operationKey ? 1 : a.l.id < b.l.id ? -1 : 1)).map(e => e.l)
   }
 
-  listObservations(): readonly CodeObservation[] { return this.observations }
+  listObservations(): readonly CodeObservation[] {
+    return [...this.frontier.scan({ lane: OBSERVATION_LANE })].map(it => it.payload as CodeObservation)
+  }
 
-  size(): number { return this.leads.size }
-  private atCapacity(): boolean { return this.leads.size >= this.hardCapacity || [...this.leads.values()].filter(l => l.status === 'queued' || l.status === 'in_flight').length >= this.capacity }
+  size(): number { return this.frontier.count({ lane: LEAD_LANE }) }
+
+  /** Secret-free backing counters (hot-window items / bytes, spills, keyset refills; `dropped` is always 0). */
+  frontierStats(): FrontierStats { return this.frontier.stats() }
 
   frontierState(): SpendFrontierSnapshot {
-    let queuedLeads = 0
-    let inFlightLeads = 0
-    for (const lead of this.leads.values()) {
-      if (lead.status === 'queued') queuedLeads += 1
-      else if (lead.status === 'in_flight') inFlightLeads += 1
-    }
+    const queuedLeads = this.frontier.count({ lane: LEAD_LANE, status: 'queued' })
+    const inFlightLeads = this.frontier.count({ lane: LEAD_LANE, status: 'in_flight' })
     let unresolvedOperations = 0
     for (const op of this.catalogOperations) if (!this.resolvedOperations.has(op)) unresolvedOperations += 1
     let unresolvedObligations = 0
@@ -551,18 +511,11 @@ export class LeadMarket {
       const opKey = operationKeyFromHypothesis(hyp)
       const vulnClass = (hyp.category ?? hyp.sinkKind ?? 'broken_access_control').trim().toLowerCase()
       const res = this.enqueue({
-        id: `hyp_${hyp.id}`,
-        operationKey: opKey,
-        ...(hyp.origin ? { origin: hyp.origin } : {}),
-        ...(hyp.method ? { method: hyp.method } : {}),
-        ...(hyp.pathTemplate ? { pathTemplate: hyp.pathTemplate } : {}),
-        vulnClass,
-        targetOracle: inferOracleForVulnClass(vulnClass, hyp.sinkKind),
+        id: `hyp_${hyp.id}`, operationKey: opKey, ...(hyp.origin ? { origin: hyp.origin } : {}), ...(hyp.method ? { method: hyp.method } : {}),
+        ...(hyp.pathTemplate ? { pathTemplate: hyp.pathTemplate } : {}), vulnClass, targetOracle: inferOracleForVulnClass(vulnClass, hyp.sinkKind),
         ...(hyp.file ? { handlerFileLine: hyp.line !== undefined ? `${hyp.file}:${hyp.line}` : hyp.file } : {}),
-        ...(hyp.ownershipCheck || hyp.authCheck ? { missingCheck: hyp.ownershipCheck ?? hyp.authCheck } : {}),
-        requiredPersonas: personaIds,
-        evidenceStrength: hyp.leadSignal ? 0.9 : clamp((hyp.priority ?? 75) / 100, 0.3, 0.9),
-        summary: hyp.summary,
+        ...(hyp.ownershipCheck || hyp.authCheck ? { missingCheck: hyp.ownershipCheck ?? hyp.authCheck } : {}), requiredPersonas: personaIds,
+        evidenceStrength: hyp.leadSignal ? 0.9 : clamp((hyp.priority ?? 75) / 100, 0.3, 0.9), summary: hyp.summary,
       })
       if (res.accepted && !res.deduplicated) seededFromSource += 1
     }
@@ -573,32 +526,25 @@ export class LeadMarket {
       const binding = matchedRoute ? routeLeadBinding(matchedRoute, input.routes) : undefined
       const vulnClass = obligationVulnClass(ob.kind)
       const res = this.enqueue({
-        id: `ob_${ob.id}`,
-        operationKey: binding?.operationKey ?? '',
-        ...(binding ? { origin: binding.origin, method: binding.method, pathTemplate: binding.pathTemplate } : {}),
-        vulnClass,
-        targetOracle: 'authz',
-        handlerFileLine: `${ob.file}:${ob.line}`,
-        obligationKind: ob.kind,
-        missingCheck: ob.missingPredicates.join(', ') || ob.secondaryFkFields.join(', '),
-        requiredPersonas: personaIds,
-        evidenceStrength: ob.severityHint === 'high' ? 0.9 : 0.7,
-        summary: ob.summary,
+        id: `ob_${ob.id}`, operationKey: binding?.operationKey ?? '',
+        ...(binding ? { origin: binding.origin, method: binding.method, pathTemplate: binding.pathTemplate } : {}), vulnClass, targetOracle: 'authz',
+        handlerFileLine: `${ob.file}:${ob.line}`, obligationKind: ob.kind, missingCheck: ob.missingPredicates.join(', ') || ob.secondaryFkFields.join(', '),
+        requiredPersonas: personaIds, evidenceStrength: ob.severityHint === 'high' ? 0.9 : 0.7, summary: ob.summary,
       })
       if (res.accepted && !res.deduplicated) seededFromSource += 1
     }
+    this.saveState()
 
-    // Thin black-box-only fallback sweeper when zero source/schema leads were discovered.
+    // Thin black-box-only fallback sweeper when zero source/schema leads were discovered (every route, never truncated).
     let seededFromFallback = 0
     if (seededFromSource === 0) {
-      for (const fallbackLead of buildUnmappedEndpointSweepLeads(input.routes, input.principals, this.capacity)) {
-        if (this.atCapacity()) break
+      for (const fallbackLead of buildUnmappedEndpointSweepLeads(input.routes, input.principals)) {
         const res = this.enqueue(fallbackLead)
         if (res.accepted && !res.deduplicated) seededFromFallback += 1
       }
     }
 
-    return { seededFromSource, seededFromFallback, observations: this.observations.length }
+    return { seededFromSource, seededFromFallback, observations: this.observationCount }
   }
 
   /**
@@ -681,19 +627,102 @@ export class LeadMarket {
   }
 
   snapshot(): LeadMarketSnapshot {
-    let totalQueued = 0, totalInFlight = 0, totalConfirmed = 0, totalRefuted = 0, totalEscalated = 0
-    for (const lead of this.leads.values()) {
-      if (lead.status === 'queued') totalQueued += 1
-      else if (lead.status === 'in_flight') totalInFlight += 1
-      else if (lead.status === 'confirmed') totalConfirmed += 1
-      else if (lead.status === 'refuted') totalRefuted += 1
-      if (lead.escalated) totalEscalated += 1
-    }
+    let totalEscalated = 0
+    for (const lead of this.leads()) if (lead.escalated) totalEscalated += 1
+    const n = (status: ExecutableLeadStatus): number => this.frontier.count({ lane: LEAD_LANE, status })
     return {
-      totalQueued, totalInFlight, totalConfirmed, totalRefuted, totalEscalated,
-      observationsRetained: this.observations.length, truncatedCount: this.truncatedCount,
+      totalQueued: n('queued'), totalInFlight: n('in_flight'), totalConfirmed: n('confirmed'), totalRefuted: n('refuted'), totalEscalated,
+      observationsRetained: this.observationCount, truncatedCount: 0,
       topLeads: this.listQueued().slice(0, 8).map(l => ({ id: l.id, operationKey: l.operationKey, vulnClass: l.vulnClass, priorityScore: l.priorityScore })),
     }
+  }
+
+  private leadById(leadId: string): ExecutableLead | undefined {
+    const item = this.frontier.get(leadId)
+    return item?.lane === LEAD_LANE ? item.payload as ExecutableLead : undefined
+  }
+
+  private *leads(status?: ExecutableLeadStatus): Generator<ExecutableLead> {
+    for (const item of this.frontier.scan({ lane: LEAD_LANE, ...(status ? { status } : {}) })) yield item.payload as ExecutableLead
+  }
+
+  /** Write-through upsert (crash-safe): the backing re-ranks the lead in place; nothing is ever evicted. */
+  private save(lead: ExecutableLead): ExecutableLead {
+    this.frontier.put({
+      itemKey: lead.id, lane: LEAD_LANE, protocol: frontierProtocol(lead.operationKey), origin: lead.origin ?? '*', classSig: frontierClassSig(lead),
+      status: lead.status, score: lead.priorityScore, tieKey: `${lead.operationKey}\u0000${lead.id}`,
+      features: { vulnClass: lead.vulnClass, targetOracle: lead.targetOracle, guardFanIn: lead.guardFanIn ?? 0, kernelRejects: lead.kernelRejects, escalated: lead.escalated },
+      payload: lead, attempts: lead.attempts,
+    })
+    return lead
+  }
+
+  private putMeta(itemKey: string, payload: unknown): void {
+    this.frontier.put({ itemKey, lane: META_LANE, protocol: '', origin: '*', classSig: '', status: 'meta', score: 0, tieKey: itemKey, features: {}, payload, attempts: 0 })
+  }
+
+  private saveState(): void {
+    this.putMeta(META_STATE, {
+      catalog: [...this.registeredOperations], tracked: [...this.trackedObligations], resolved: [...this.resolvedObligations],
+      deepenings: [...this.deepenings], probes: [...this.probeSignals],
+    } satisfies LeadMarketStateMeta)
+  }
+
+  /** Rebuild indexes from the backing (reopen) and return leads orphaned in flight by a crash to the queue uncharged. */
+  private hydrate(): void {
+    for (const [k, p] of (this.frontier.get(META_POSTERIORS)?.payload as ReadonlyArray<readonly [string, BetaPosterior]> | undefined) ?? []) this.posteriors.set(k, { alpha: p.alpha, beta: p.beta })
+    const state = this.frontier.get(META_STATE)?.payload as LeadMarketStateMeta | undefined
+    for (const op of state?.catalog ?? []) { this.registeredOperations.add(op); this.catalogOperations.add(op) }
+    for (const ob of state?.tracked ?? []) this.trackedObligations.add(ob)
+    for (const ob of state?.resolved ?? []) this.resolvedObligations.add(ob)
+    for (const [k, v] of state?.deepenings ?? []) this.deepenings.set(k, v)
+    for (const [k, v] of state?.probes ?? []) this.probeSignals.set(k, v)
+    for (const item of this.frontier.scan({ lane: OBSERVATION_LANE })) { this.observationCount += 1; this.seq = Math.max(this.seq, mintedSeqOf((item.payload as CodeObservation).id)) }
+    const orphaned: string[] = []
+    for (const lead of this.leads()) {
+      this.dedupIndex.set(leadDedupKey(lead.origin, lead.operationKey, lead.vulnClass, lead.targetOracle), lead.id)
+      this.catalogOperations.add(lead.operationKey)
+      if (lead.obligationKind) this.trackedObligations.add(lead.id)
+      if (RESOLVED_STATUSES.has(lead.status)) this.markResolved(lead)
+      if (lead.status === 'in_flight') orphaned.push(lead.id)
+      this.seq = Math.max(this.seq, mintedSeqOf(lead.id))
+    }
+    for (const id of orphaned) this.releaseUnattempted(id)
+  }
+
+  private markResolved(lead: ExecutableLead): void {
+    this.resolvedOperations.add(lead.operationKey)
+    this.resolvedObligations.add(lead.id)
+  }
+
+  private resolve(leadId: string, status: ExecutableLeadStatus, deltaAlpha: number, deltaBeta: number, loaded?: ExecutableLead): ExecutableLead | null {
+    const lead = loaded ?? this.leadById(leadId)
+    if (!lead) return null
+    lead.status = status
+    this.markResolved(lead)
+    this.save(lead)
+    this.updatePosterior(lead.vulnClass, deltaAlpha, deltaBeta)
+    return lead
+  }
+
+  /** Charge (or refund) one attempt to the lead's equivalence class (a pull-time weight: no stored row is rewritten). */
+  private chargeClass(lead: ExecutableLead, delta: number): void {
+    const sig = frontierClassSig(lead)
+    this.classAttempts.set(sig, Math.max(0, (this.classAttempts.get(sig) ?? 0) + delta))
+  }
+
+  private readonly classWeight = (classSig: string): number => stratificationFactor(this.classAttempts.get(classSig) ?? 0)
+
+  /** Refresh stored base scores of queued leads of one vuln class after a posterior update; writes only changed rows. */
+  private rescoreQueued(vulnClass: string): void {
+    this.frontier.transaction(() => {
+      for (const item of this.frontier.scan({ lane: LEAD_LANE, status: 'queued' })) {
+        const lead = item.payload as ExecutableLead
+        if (lead.vulnClass !== vulnClass) continue
+        const next = this.scoreLead(lead)
+        if (next !== lead.priorityScore) { lead.priorityScore = next; this.save(lead) }
+      }
+    })
   }
 
   private updatePosterior(vulnClass: string, deltaAlpha: number, deltaBeta: number): void {
@@ -702,39 +731,29 @@ export class LeadMarket {
     cur.alpha += deltaAlpha
     cur.beta += deltaBeta
     this.posteriors.set(key, cur)
-    for (const lead of this.leads.values()) {
-      if (lead.status === 'queued') lead.priorityScore = this.scoreLead(lead)
-    }
+    this.putMeta(META_POSTERIORS, [...this.posteriors])
+    this.rescoreQueued(key)
   }
 
   /** Raw (non-workflow) leads on the same operation, oracle and security invariant as a workflow lead input. */
   private rawLeadsCovering(input: ExecutableLeadInput): ExecutableLead[] {
     const operationKey = normalizeKey(input.operationKey), invariant = invariantKindForLead({ ...input, vulnClass: normalizeClass(input.vulnClass) })
     const normOrigin = normalizeOriginKey(input.origin)
-    return operationKey ? [...this.leads.values()].filter(l => l.specialistId !== WORKFLOW_SPECIALIST_ID && l.operationKey === operationKey
+    return operationKey ? [...this.leads()].filter(l => l.specialistId !== WORKFLOW_SPECIALIST_ID && l.operationKey === operationKey
       && (!normOrigin || !l.origin || l.origin === normOrigin)
       && l.targetOracle === input.targetOracle && invariantKindForLead(l) === invariant) : []
   }
 
   /** Drop a superseded queued lead; its tracked obligation is carried forward by the superseding workflow lead. */
   private retireLead(lead: ExecutableLead): void {
-    this.leads.delete(lead.id)
+    this.frontier.delete(lead.id)
     this.dedupIndex.delete(leadDedupKey(lead.origin, lead.operationKey, lead.vulnClass, lead.targetOracle))
-    if (this.trackedObligations.has(lead.id)) this.resolvedObligations.add(lead.id)
+    if (this.trackedObligations.has(lead.id)) { this.resolvedObligations.add(lead.id); this.saveState() }
   }
 
   private isDeepenable(l: ExecutableLead): boolean {
     return (l.status === 'refuted' || l.status === 'escalated_resolved') && (this.deepenings.get(l.id) ?? 0) < MAX_LEAD_DEEPENINGS
       && (l.kernelRejects > 0 || (this.probeSignals.get(l.id) ?? 0) > 0)
-  }
-
-  private lowestPriorityQueued(): ExecutableLead | null {
-    let worst: ExecutableLead | null = null
-    for (const lead of this.leads.values()) {
-      if (lead.status !== 'queued') continue
-      if (worst === null || lead.priorityScore < worst.priorityScore) worst = lead
-    }
-    return worst
   }
 }
 
@@ -745,10 +764,10 @@ export class LeadMarket {
 export function buildUnmappedEndpointSweepLeads(
   routes: readonly GridRoute[],
   principals: readonly GridPrincipal[],
-  maxLeads: number = MAX_LEAD_MARKET_CAPACITY,
+  maxLeads: number = Number.POSITIVE_INFINITY,
 ): ExecutableLeadInput[] {
   const personaIds = principals.map(p => p.id)
-  const cap = Math.min(MAX_LEAD_MARKET_CAPACITY, Math.max(1, Math.floor(maxLeads)))
+  const cap = Math.max(1, Math.floor(maxLeads))
   const out: ExecutableLeadInput[] = []
   const seen = new Set<string>()
   for (const r of routes) {
