@@ -431,16 +431,23 @@ export async function confirmSecondaryFkWriteTarget(params: {
     addChild(cleanPath)
     addChild(`${cleanPath}?${encodeURIComponent(fkField)}=${encodeURIComponent(victimFkId)}`)
   }
+  const okRead = (sent: { res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null, path: string): boolean => {
+    if (!sent || sent.ex.status < 200 || sent.ex.status >= 300) return false
+    const dec = decodeProtocolRequest({ origin: target.origin, method: 'GET', path, headers: getHdrs })
+    return dec.isReadOperation && decodeProtocolResponse(dec, { status: sent.ex.status, ...(sent.res.headers ? { headers: sent.res.headers } : {}), ...(sent.res.bodyText !== undefined ? { body: sent.res.bodyText } : {}) }).outcome === 'ok'
+  }
   let beforeSent: { res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null = null, beforePath = ''
   for (const cand of childCands) {
     const sent = await rec.send({ origin: target.origin, method: 'GET', path: cand, headers: getHdrs, principalId: crossAttacker.id })
-    if (!sent || sent.ex.status < 200 || sent.ex.status >= 300) continue
-    const dec = decodeProtocolRequest({ origin: target.origin, method: 'GET', path: cand, headers: getHdrs })
-    const resp = decodeProtocolResponse(dec, { status: sent.ex.status, ...(sent.res.headers ? { headers: sent.res.headers } : {}), ...(sent.res.bodyText !== undefined ? { body: sent.res.bodyText } : {}) })
-    if (!dec.isReadOperation || resp.outcome !== 'ok' || responseContainsId(sent.ex, victimFkId)) continue
+    if (!okRead(sent, cand) || responseContainsId(sent!.ex, victimFkId)) continue
     beforeSent = sent; beforePath = cand; break
   }
-  if (!beforeSent || !beforePath) return false
+  // Victim-side readback pair: most apps scope the attacker's own child list by the parent's tenant, so a row attached to
+  // the victim's parent only surfaces in the victim's FK-scoped list (`GET /tasks?team_id=<victimFk>` / tRPC `<child>.list`).
+  const victimRbPath = childCands.find(p => p.includes(encodeURIComponent(victimFkId))) ?? ''
+  const victimBefore = victimRbPath ? await rec.send({ origin: target.origin, method: 'GET', path: victimRbPath, headers: getHdrs, principalId: victimOwner.id }) : null
+  const victimBeforeOk = okRead(victimBefore, victimRbPath)
+  if ((!beforeSent || !beforePath) && !victimBeforeOk) return false
 
   const mutCanary = params.mintCanary()
   rec.hostMintLedger.push({ canary: mutCanary, ownerPersona: crossAttacker.id, ownerTenant: crossAttacker.tenant, purpose: 'attacker_mutation' })
@@ -450,22 +457,27 @@ export async function confirmSecondaryFkWriteTarget(params: {
   const probeBody = params.encodeWriteBody(baseClone, mutCanary, target.wrapKey)
   const probeSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: probeBody, principalId: crossAttacker.id })
   if (!probeSent || probeSent.ex.status < 200 || probeSent.ex.status >= 300) return false
-  const afterSent = await rec.send({ origin: target.origin, method: 'GET', path: beforePath, headers: getHdrs, principalId: crossAttacker.id })
-  if (!afterSent) return false
+  const afterSent = beforeSent ? await rec.send({ origin: target.origin, method: 'GET', path: beforePath, headers: getHdrs, principalId: crossAttacker.id }) : null
+  const victimAfter = victimBeforeOk ? await rec.send({ origin: target.origin, method: 'GET', path: victimRbPath, headers: getHdrs, principalId: victimOwner.id }) : null
+  if (!afterSent && !victimAfter) return false
   // Anon control MUST omit `mutCanary` to satisfy kernel anti-taint check (`mutation_canary_provenance_tainted`).
   const anonBody = params.encodeWriteBody(baseClone, 'kovo_anon_ctrl', target.wrapKey)
   const anonSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: anonBody, principalId: anon.id })
   if (!anonSent) return false
 
-  const outcome = evaluateMatrixTenancyCorroboration({
+  const evaluate = (before: SweepRecordedExchange, after: SweepRecordedExchange): MatrixTenancyCorroborationOutcome => evaluateMatrixTenancyCorroboration({
     kind: 'tenancy_canary', vulnClass: 'cross_tenant_write',
     input: {
       mode: 'secondary_fk_write', victimCanary: victimFkId, mutationCanary: mutCanary, secondaryFkField: fkField,
-      hostMintLedger: [...rec.hostMintLedger], victimSetupExchange: anchorSent.ex, attackerBaselineExchange: attBaseSent.ex,
-      beforeReadExchange: beforeSent.ex, probeExchange: probeSent.ex, afterReadExchange: afterSent.ex,
+      hostMintLedger: [...rec.hostMintLedger], victimSetupExchange: anchorSent!.ex, attackerBaselineExchange: attBaseSent.ex,
+      beforeReadExchange: before, probeExchange: probeSent.ex, afterReadExchange: after,
       anonExchanges: [anonSent.ex], transcript: [...rec.transcript],
     },
   })
+  // One probe, up to two kernel-judged readback pairs (attacker's own list first, then the victim's FK-scoped list).
+  let outcome = beforeSent && afterSent ? evaluate(beforeSent.ex, afterSent.ex) : null
+  if (!outcome?.confirmed && victimBefore && victimAfter) outcome = evaluate(victimBefore.ex, victimAfter.ex)
+  if (!outcome) return false
   params.recordOutcome(outcome, target.opKey)
   return outcome.confirmed
 }

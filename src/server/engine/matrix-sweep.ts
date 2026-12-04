@@ -12,7 +12,7 @@ import type { TenancyCanaryMode } from '../kernel/oracles/tenancy-canary.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './lead-market.ts'
 import { isOrgDeleteSlot, resolveSlotSchemaMeta } from './matrix-sweep-confirm-helpers.ts'
-import { buildProtocolSlotWireFallback, findLeafRouteEntry, inferIdSlotFromRequest, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
+import { withSuffixGraphqlOperations, buildProtocolSlotWireFallback, findLeafRouteEntry, inferIdSlotFromRequest, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
 import { buildTenantHeaderBaselineHeaders, harvestExemplarTenantHeaders, planTenantHeaderSwapSlots, type TenantHeaderSwapMeta } from './matrix-sweep-tenant-headers.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
@@ -389,8 +389,8 @@ function slotPriority(slot: MatrixSweepSlot): number {
 }
 
 /** Build a deterministic probe matrix from catalog + ledger + data-access obligations + hydrated routes. */
-export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
-  const personas = (input.personas && input.personas.length > 0 ? input.personas : DEFAULT_PERSONAS)
+export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPlan {
+  const input = withSuffixGraphqlOperations(rawInput), personas = (input.personas && input.personas.length > 0 ? input.personas : DEFAULT_PERSONAS)
     .map(p => ({ ...p, tenant: normTenant(p.tenant), role: p.anonymous ? 'anon' : normalizeCanonicalRole(p.role, parsePersonaIdentity(p.persona).role) }))
   const exemplars = input.catalog ? input.catalog.list() : []
   harvestExemplarTenantHeaders(input.ledger, exemplars)
