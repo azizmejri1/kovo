@@ -5,7 +5,7 @@ import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from '.
 import { buildBrowserDiscoverySessionOptions, createProxyWiredBrowserSession, type BrowserAuthCookie, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
-import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'; import { buildStaticAuditRoutes, isParallelStaticAuditorEnabled, runParallelStaticAuditor, STATIC_AUDIT_DEFAULTS, staticAuditLeadsToHypotheses, staticAuditTextOf } from '../discovery/audit/parallel-static-auditor.ts'
+import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'; import { isParallelStaticAuditorEnabled, runStaticAuditPipeline, staticAuditTextOf } from '../discovery/audit/parallel-static-auditor.ts'
 import { isV10MatrixSweepEnabled, type MatrixSweepResult } from './matrix-sweep.ts'
 import { resolveMatrixSweepActors, runOption7MatrixSweepPipeline } from './matrix-sweep-confirm.ts'
 import { renderOriginRouteDirectory, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot } from './lead-market.ts'
@@ -146,7 +146,7 @@ export interface Option7ConfirmedFinding {
 
 export interface Option7ToolMixCounts {
   readonly http_send: number; readonly hmac_sign: number; readonly read_source: number; readonly grep_source: number; readonly repo_bash: number; readonly verify_chain: number; readonly fork_branch: number; readonly race_burst: number
-  readonly code_graph?: number; readonly mint_canary?: number; readonly check_canary?: number; readonly browser_verify?: number; readonly submit_verify_script?: number; readonly verify_corroborated?: number; readonly verify_claim?: number; readonly run_experiment?: number
+  readonly code_graph?: number; readonly mint_canary?: number; readonly check_canary?: number; readonly browser_verify?: number; readonly submit_verify_script?: number; readonly verify_corroborated?: number; readonly verify_claim?: number; readonly run_experiment?: number; readonly prove_boundary?: number
 }
 
 export interface Option7RunResult {
@@ -201,7 +201,7 @@ class Option7Engine implements Option7ToolContext {
   /** C10-A: one `verify_chain` dedup ledger & v10 confirmed-endpoint ledger per run (never per wave/branch). */
   readonly verifyDedup = createVerifyDedupLedger(); readonly confirmedEndpoints = new ConfirmedEndpointLedger()
   readonly counts: Option7ToolCounts = { forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0, raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0 }
-  private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, repo_bash: 0, verify_chain: 0, fork_branch: 0, race_burst: 0, code_graph: 0, mint_canary: 0, check_canary: 0, browser_verify: 0, submit_verify_script: 0, verify_corroborated: 0 } as { -readonly [K in keyof Option7ToolMixCounts]-?: number } & Pick<Option7ToolMixCounts, 'verify_claim' | 'run_experiment'> // companion verdict tools counted lazily (result shape unchanged when unused)
+  private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, repo_bash: 0, verify_chain: 0, fork_branch: 0, race_burst: 0, code_graph: 0, mint_canary: 0, check_canary: 0, browser_verify: 0, submit_verify_script: 0, verify_corroborated: 0 } as { -readonly [K in keyof Option7ToolMixCounts]-?: number } & Pick<Option7ToolMixCounts, 'verify_claim' | 'run_experiment' | 'prove_boundary'> // companion verdict tools counted lazily (result shape unchanged when unused)
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, AssetActivity>(); private readonly policyBlockedCaps = new Set<string>()
@@ -740,12 +740,12 @@ class Option7Engine implements Option7ToolContext {
       this.emitTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, turnsExecuted, entries }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE); return actions
     }
   }
-  /** B1 (default-OFF `KOVO_V11_STATIC_AUDITOR`): parallel map-reduce static guard-anomaly audit over every Auth X-Ray AST route (white-box + LLM only: `--no-llm` never runs this engine, `--seed-surface-only` settles hunter-prefixed turns without an LLM call); Top-10 leads are prepended as Turn-1 hypotheses. Never throws. */
+  /** B1 (default-OFF `KOVO_V11_STATIC_AUDITOR`): parallel map-reduce static audit — Stage A guard / authz-helper bodies first, then every AST route (Program Graph `#gql:` / tRPC / Next.js / REST handlers + Auth X-Ray, live-matched first; never gated on Auth X-Ray finding routes). White-box + LLM only (`--no-llm` never runs this engine, `--seed-surface-only` settles hunter-prefixed turns without an LLM call); guard leads (priority 99) then Top-10 route leads are prepended as Turn-1 hypotheses; emits `v9.option7.parallel_static_audit`. Never throws. */
   private async runStaticAudit(): Promise<void> {
-    const report = this.authXRayState.report; if (!(this.deps.staticAuditorEnabled ?? isParallelStaticAuditorEnabled()) || !this.hasSourceTools || !report || report.routes.length < STATIC_AUDIT_DEFAULTS.minRoutes) return
+    if (!(this.deps.staticAuditorEnabled ?? isParallelStaticAuditorEnabled())) return // live routes = seeded `deps.routes` (browser routes carry no source and land later; reading them here would be order-dependent)
     const base = this.deps.turnDriver ?? ((req: Option7TurnRequest) => this.modelTurn(systemOf(req.messages), req.messages)), driver = this.recordedLeadMarketDriver(req => base({ ...req, toolNames: [] }), 'static_auditor'), asset = buildHunterAsset('static_auditor', 'Parallel static guard-anomaly audit', { allowedOrigins: this.allowedOrigins, routes: [], principals: [] }) // toolNames [] => one-shot text turn per batch (own session key); recorded as `complete`
-    try { const out = await runParallelStaticAuditor({ routes: buildStaticAuditRoutes(this.deps.repoDir!, report.routes), llmCall: async c => staticAuditTextOf(await driver({ asset, branchId: `static_audit_b${c.batchIndex + 1}`, turn: c.batchIndex + 1, messages: [{ role: 'system', content: c.system }, { role: 'user', content: c.user }], toolNames: ['complete'], role: 'tactical' })), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}) })
-      this.notes.push(`static auditor ${out.status}: ${out.batchesDispatched}/${out.batchesPlanned} batch(es), ${out.topLeads.length} Turn-1 lead(s)`); if (out.topLeads.length > 0) this.deps = { ...this.deps, codeAuditHypotheses: [...staticAuditLeadsToHypotheses(out.topLeads), ...(this.deps.codeAuditHypotheses ?? [])] } } catch (err) { this.notes.push(`static auditor failed closed: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) }
+    try { const out = await runStaticAuditPipeline({ repoDir: this.hasSourceTools ? this.deps.repoDir! : null, liveRoutes: this.deps.routes, authXRayRoutes: this.authXRayState.report?.routes ?? null, llmCall: async c => staticAuditTextOf(await driver({ asset, branchId: `static_audit_b${c.batchIndex + 1}`, turn: c.batchIndex + 1, messages: [{ role: 'system', content: c.system }, { role: 'user', content: c.user }], toolNames: ['complete'], role: 'tactical' })), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}) })
+      this.notes.push(out.note); if (out.hypotheses.length > 0) this.deps = { ...this.deps, codeAuditHypotheses: [...out.hypotheses, ...(this.deps.codeAuditHypotheses ?? [])] } } catch (err) { this.notes.push(`static auditor failed closed: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) }
   }
   /** Stage 0.5 World Builder: materialize personas / canary child DAGs / derived credentials from the domain topology (white-box only). */
   private async runWorldBuilder(): Promise<void> {

@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, test } from 'node:test'
+import { after, describe, test } from 'node:test'
 import {
-  buildStaticAuditRoutes, isParallelStaticAuditorEnabled, parseStaticAuditReply, rankStaticAuditAnomalies, runParallelStaticAuditor,
-  STATIC_AUDITOR_ENV, staticAuditLeadsToHypotheses, staticAuditTextOf, stripCommentsAndLongStrings,
+  buildStaticAuditRoutes, collectStaticAuditGuardFiles, isParallelStaticAuditorEnabled, mergeStaticAuditSourceRoutes, parseStaticAuditReply, rankStaticAuditAnomalies, runParallelStaticAuditor,
+  runStaticAuditPipeline, STATIC_AUDIT_PIPELINE_EVENT, STATIC_AUDITOR_ENV, staticAuditLeadsToHypotheses, staticAuditTextOf, stripCommentsAndLongStrings,
   type StaticAuditLlmRequest, type StaticAuditRoute,
 } from '../src/server/discovery/audit/parallel-static-auditor.ts'
+import { closeSharedUntrustedComputePool } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
 import type { AuthXRayReport } from '../src/server/engine/auth-xray.ts'
 import { runOption7V9Engine, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
@@ -256,5 +257,156 @@ describe('Option 7 coordinator wiring', () => {
     const { auditReqs, firstTurnSystems } = await runEngine(false)
     assert.equal(auditReqs.length, 0)
     assert.ok(!firstTurnSystems.some(s => s.includes('Static guard-anomaly audit')))
+  })
+})
+
+// ---- Live route sources + Stage A guard-body audit ------------------------------------------------------------------
+
+after(() => closeSharedUntrustedComputePool())
+
+const GQL_OPS = [['query', 'currentWorkspace'], ['query', 'findManyPeople'], ['mutation', 'deleteWorkspace'], ['mutation', 'updateWorkspaceMember'], ['mutation', 'exportWorkspace'], ['query', 'billingPortal']] as const
+
+/** Synthetic monorepo: 500 client-lane files that sort first, a NestJS GraphQL resolver (Auth X-Ray-invisible), a vacuous guard, an early-return assert helper. */
+function guardMonorepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-static-audit-guards-'))
+  const write = (rel: string, body: string): void => { mkdirSync(join(dir, rel, '..'), { recursive: true }); writeFileSync(join(dir, rel), body) }
+  write('apps/a-web/package.json', '{"name":"web"}')
+  for (let i = 0; i < 500; i += 1) write(`apps/a-web/src/lib/f${String(i).padStart(3, '0')}.ts`, `export function isAdminView${i}(user) {\n  return user.role === 'admin'\n}\n`)
+  write('apps/a-web/src/router/route.guard.ts', 'export class RouteGuard {\n  canActivate() {\n    return true\n  }\n}\n')
+  write('apps/server/package.json', '{"name":"server","dependencies":{"@nestjs/graphql":"1"}}')
+  write('apps/server/src/auth/public-api.guard.ts', [
+    "import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common'", '', '@Injectable()',
+    'export class PublicApiGuard implements CanActivate {', '  canActivate(context: ExecutionContext): boolean {', '    return true', '  }', '}', '',
+  ].join('\n'))
+  write('apps/server/src/workspace/workspace.helpers.ts', [
+    'export function assertWorkspaceMember(user, workspace) {', '  if (workspace) return', "  if (!workspace.memberIds.includes(user.id)) throw new Error('forbidden')", '}', '',
+  ].join('\n'))
+  write('apps/server/src/workspace/workspace.resolver.ts', [
+    "import { Args, Mutation, Query, Resolver } from '@nestjs/graphql'", "import { UseGuards } from '@nestjs/common'",
+    "import { PublicApiGuard } from '../auth/public-api.guard'", "import { assertWorkspaceMember } from './workspace.helpers'", '',
+    '@Resolver()', '@UseGuards(PublicApiGuard)', 'export class WorkspaceResolver {',
+    ...GQL_OPS.flatMap(([kind, op]) => [`  @${kind === 'query' ? 'Query' : 'Mutation'}(() => String)`, `  async ${op}(@Args('id') id: string, @Args('user') user: string) {`, '    const ws = await this.repo.findOne(id)', '    assertWorkspaceMember(user, ws)', '    return ws', '  }', '']),
+    '}', '',
+  ].join('\n'))
+  return dir
+}
+
+const isGuardPrompt = (req: StaticAuditLlmRequest): boolean => req.system.includes('guard / policy / helper function bodies')
+
+/** Mock Flash reviewer: flags the vacuous `return true` guard and the early-return helper; route batches report nothing. */
+function mockGuardReviewer(req: StaticAuditLlmRequest): string {
+  if (!isGuardPrompt(req)) return '{"anomalies":[]}'
+  const anomalies: Array<Record<string, unknown>> = []
+  for (const block of req.user.split('### ').slice(1)) {
+    const ref = /^ref=(g\d+) file=(\S+):/.exec(block)!
+    if (ref[2]!.startsWith('apps/a-web/')) continue
+    const vacuous = /(\d+)\| +return true/.exec(block), early = /(\d+)\| +if \(workspace\) return/.exec(block)
+    if (vacuous) anomalies.push({ ref: ref[1], symbol: 'canActivate', defect: 'vacuous', vulnClass: 'bfla', confidence: 'high', citedLine: Number(vacuous[1]), reason: 'guard unconditionally allows' })
+    if (early) anomalies.push({ ref: ref[1], symbol: 'assertWorkspaceMember', defect: 'early_return', vulnClass: 'bola', confidence: 'high', citedLine: Number(early[1]), reason: 'returns before the membership check' })
+  }
+  anomalies.push({ ref: 'g99', defect: 'vacuous', vulnClass: 'bfla', confidence: 'high', citedLine: 1, reason: 'hallucinated ref' })
+  return JSON.stringify({ anomalies })
+}
+
+describe('Stage A guard / authz-helper body audit', () => {
+  test('collector finds the vacuous guard and early-return assert helper behind 500 earlier client-lane files', () => {
+    const dir = guardMonorepo()
+    try {
+      for (const scanMaxFiles of [undefined, 20]) {
+        const out = collectStaticAuditGuardFiles(dir, scanMaxFiles ? { scanMaxFiles } : {})
+        const top2 = out.files.slice(0, 2).map(f => f.file).sort()
+        assert.deepEqual(top2, ['apps/server/src/auth/public-api.guard.ts', 'apps/server/src/workspace/workspace.helpers.ts'], `scanMaxFiles=${scanMaxFiles}`)
+        assert.ok(out.files.length <= 40 && out.files.every(f => f.codeSlice.split('\n').length <= 150))
+        const guard = out.files.find(f => f.file.endsWith('public-api.guard.ts'))!
+        assert.ok(guard.symbols.includes('PublicApiGuard') && guard.symbols.includes('canActivate'))
+        assert.ok(out.files.find(f => f.file.endsWith('workspace.helpers.ts'))!.symbols.includes('assertWorkspaceMember'))
+        assert.ok(!out.files.some(f => f.file.endsWith('.resolver.ts')), 'call sites are not guard declarations')
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  test('guard batches run in the first wave and flagged guards become priority-99 Turn-1 leads mapped to referencing routes', async () => {
+    const dir = guardMonorepo()
+    const events: Array<{ kind: string; detail: Record<string, unknown> }> = [], calls: StaticAuditLlmRequest[] = []
+    try {
+      const out = await runStaticAuditPipeline({
+        repoDir: dir, liveRoutes: GQL_OPS.map(([kind, op]) => ({ method: 'POST', pathTemplate: `/graphql#gql:${kind}:${op}` })), authXRayRoutes: null,
+        llmCall: async req => { calls.push(req); return mockGuardReviewer(req) }, onEvent: (kind, _m, detail) => events.push({ kind, detail }),
+      })
+      assert.ok(isGuardPrompt(calls.find(c => c.batchIndex === 0)!), 'batch 0 is a Stage A guard batch')
+      const ev = events.find(e => e.kind === STATIC_AUDIT_PIPELINE_EVENT)!.detail
+      assert.equal(ev.status, 'completed'); assert.equal(ev.authXRayRoutes, 0); assert.equal(ev.programGraphRoutes, GQL_OPS.length); assert.equal(ev.liveMatchedRoutes, GQL_OPS.length)
+      assert.ok((ev.guardFilesAudited as number) >= 2 && (ev.routeBatchesDispatched as number) >= 1)
+      assert.equal(ev.guardLeadsCount, 2); assert.equal(ev.topLeadsCount, 2)
+      assert.deepEqual([...(ev.topLeadFiles as string[])].sort(), ['apps/server/src/auth/public-api.guard.ts', 'apps/server/src/workspace/workspace.helpers.ts'])
+      const guardHyps = out.hypotheses.filter(h => h.id.startsWith('static_guard_'))
+      assert.ok(guardHyps.length >= 2 && guardHyps.every(h => h.priority === 99))
+      const vac = guardHyps.find(h => h.file === 'apps/server/src/auth/public-api.guard.ts')!
+      assert.equal(vac.line, 6); assert.equal(vac.method, 'POST'); assert.ok(vac.pathTemplate?.startsWith('/graphql#gql:'), 'mapped through @UseGuards(PublicApiGuard)')
+      const early = guardHyps.find(h => h.file === 'apps/server/src/workspace/workspace.helpers.ts')!
+      assert.equal(early.line, 2); assert.ok(early.pathTemplate?.startsWith('/graphql#gql:') && early.ownershipCheck?.includes('assertWorkspaceMember'))
+      assert.ok(!out.hypotheses.some(h => h.file?.startsWith('apps/a-web/')), 'client-lane guard never promoted')
+      const routePrompt = calls.filter(c => !isGuardPrompt(c)).map(c => c.user).join('\n')
+      assert.ok(routePrompt.includes('/graphql#gql:mutation:deleteWorkspace'), 'Program Graph #gql: routes are audited without Auth X-Ray')
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  test('merge dedupes by operation shape and orders live-matched routes first', () => {
+    const src = (id: string, method: string, path: string, file: string, line: number) => ({ id, method, path, file, line, guards: [] })
+    const { routes, liveMatched } = mergeStaticAuditSourceRoutes(
+      [{ method: 'get', pathTemplate: '/api/items/{itemId}' }],
+      [[src('a', 'POST', '/api/other', 'a.ts', 1), src('b', 'GET', '/api/items/:id', 'b.ts', 2)], [src('c', 'GET', '/api/items/<int:pk>', 'c.py', 3)], null],
+    )
+    assert.equal(liveMatched, 1); assert.deepEqual(routes.map(r => r.id), ['b', 'a'])
+  })
+
+  test('no source => skipped with the observability event; no LLM => skipped no_llm', async () => {
+    const events: Array<{ kind: string; detail: Record<string, unknown> }> = []
+    const out = await runStaticAuditPipeline({ repoDir: null, liveRoutes: [], onEvent: (kind, _m, detail) => events.push({ kind, detail }) })
+    assert.equal(out.status, 'skipped'); assert.equal(events[0]!.kind, STATIC_AUDIT_PIPELINE_EVENT); assert.equal(events[0]!.detail.skippedReason, 'no_source')
+    const dir = guardMonorepo()
+    try {
+      const noLlm = await runStaticAuditPipeline({ repoDir: dir, liveRoutes: [], loadProgramRoutes: async () => [], onEvent: (kind, _m, detail) => events.push({ kind, detail }) })
+      assert.equal(noLlm.status, 'skipped'); assert.equal(noLlm.hypotheses.length, 0)
+      assert.equal(events.filter(e => e.kind === STATIC_AUDIT_PIPELINE_EVENT).at(-1)!.detail.skippedReason, 'no_llm')
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+})
+
+describe('Option 7 coordinator: static audit runs without Auth X-Ray routes', () => {
+  test('0 Auth X-Ray routes: Program Graph #gql: routes + Stage A guards are audited, event emitted, guard lead reaches Turn 1', async () => {
+    const ORIGIN = 'http://127.0.0.1:43992', dir = guardMonorepo()
+    const emptyReport = {
+      version: 1, repoDir: dir, services: [], asymmetries: [], secretEdges: [], routes: [],
+      summary: { filesScanned: 0, languages: [], servicesDetected: 0, totalRoutes: 0, protectedRoutes: 0, publicRoutes: 0, asymmetryCount: 0, highSeverityAsymmetryCount: 0, crossServiceEdgeCount: 0, guardConsistencyRatio: 1, unreadableEntries: 0, truncated: false, durationMs: 1 },
+    } as unknown as AuthXRayReport
+    const routes: GridRoute[] = GQL_OPS.map(([kind, op]) => ({
+      routeKey: `${ORIGIN} POST /graphql#gql:${kind}:${op}`, origin: ORIGIN, method: 'POST', pathTemplate: `/graphql#gql:${kind}:${op}`, authSchemes: [],
+      isMutation: kind === 'mutation', isAuthInfra: false, authoritative: true, operationKey: `POST /graphql#gql:${kind}:${op}`,
+    }))
+    const events: Array<{ kind: string; detail: Record<string, unknown> }> = [], firstTurnSystems: string[] = []
+    let auditCalls = 0
+    try {
+      await runOption7V9Engine({
+        runId: 'run_static_audit_live_routes', allowedOrigins: [ORIGIN], routes, principals: [{ id: 'member_a', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: true }],
+        repoDir: dir, precomputedAuthXRay: emptyReport, staticAuditorEnabled: true, leadMarketEnabled: false, matrixSweepEnabled: false, worldBuilderEnabled: false,
+        maxTurnsPerBranch: 1, assetConcurrency: 1, onEvent: (kind, _m, detail) => events.push({ kind, detail }),
+        transport: async () => ({ status: 200, exchangeId: 'x', bodyText: '{}' }), verifier: async () => ({ verified: false, reason: 'unused' }),
+        turnDriver: async req => {
+          if (req.asset.assetId === 'asset_hunter_static_auditor') {
+            auditCalls += 1
+            const system = req.messages.find(m => m.role === 'system')?.content ?? '', user = req.messages.find(m => m.role === 'user')?.content ?? ''
+            return [{ tool: 'complete', summary: mockGuardReviewer({ batchIndex: req.turn - 1, system, user, temperature: 0 }) }]
+          }
+          if (req.turn === 1) firstTurnSystems.push(req.messages.find(m => m.role === 'system')?.content ?? '')
+          return [{ tool: 'complete', summary: 'done' }]
+        },
+      })
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+    const ev = events.find(e => e.kind === STATIC_AUDIT_PIPELINE_EVENT)?.detail
+    assert.ok(ev, 'v9.option7.parallel_static_audit emitted')
+    assert.equal(ev.status, 'completed'); assert.equal(ev.authXRayRoutes, 0); assert.equal(ev.liveMatchedRoutes, GQL_OPS.length)
+    assert.ok((ev.routeBatchesDispatched as number) >= 1 && (ev.guardFilesAudited as number) >= 2 && auditCalls >= 2)
+    assert.ok(firstTurnSystems.some(s => s.includes('Static guard-body audit (high, bfla, vacuous): canActivate at apps/server/src/auth/public-api.guard.ts:6')), 'guard lead is in a Turn-1 asset prompt')
   })
 })
