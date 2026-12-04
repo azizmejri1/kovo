@@ -22,7 +22,7 @@ import { runShardedAppAudit } from '../src/server/engine/whitebox-app-auditor.ts
 import { POLICY_LEADS_ENV, promoteDeterministicHypotheses } from '../src/server/engine/whitebox-deterministic-promotion.ts'
 import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 
-const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
+const KIT = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins')
 const ORIGIN = 'http://127.0.0.1:4310'
 const PERSONAS = ['anon', 'org_a_owner', 'org_a_member', 'org_b_owner'] as const
 const PLANNER_TOOL = 'submit_whitebox_hypotheses'

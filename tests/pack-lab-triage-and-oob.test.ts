@@ -1412,7 +1412,7 @@ describe('out-of-band attribution probe lane (formerly v7-realism-oob)', () => {
    * the token it injected.
    *
    * Selection/hypothesis-shape tests and the second-order engine helper live in the engine lane; see
-   * `plans/REALISM-OOB-NOTES.md` for the proposed engine diff (that file is owned by another stream).
+   * `REALISM-OOB-NOTES.md` (external benchmark repo) for the proposed engine diff (that file is owned by another stream).
    */
 
   const origin = 'http://127.0.0.1:46527'

@@ -163,7 +163,7 @@ test('selection is deterministic: identical pools yield identical selections reg
 
 // ---- 4. sharded auditor counts promoted policy leads toward the cap ------------------------------------------------
 
-const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
+const KIT = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins')
 const PLANNER_TOOL = 'submit_whitebox_hypotheses'
 const emptyDriver = async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> =>
   req.toolNames.includes(PLANNER_TOOL)

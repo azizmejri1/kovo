@@ -17,6 +17,12 @@
       "disposition": "keep-unwired",
       "ticket": "MEASURED-GATE-SIGNED-SCOPE",
       "reason": "Precision-sensitive signed-scope manifest signing; keep unwired until measured-gate ticket lands."
+    },
+    {
+      "key": "src/server/qa-anomalies.ts::inspectRunPostCompletionAnomalies",
+      "disposition": "keep-unwired",
+      "ticket": "FOUNDRY-PHASE1B-QA-DOGFOOD",
+      "reason": "Consumed by the extracted qa-dogfood harness (foundry) through the KOVO_WHITEBOX_MODULES qaAnomalies seam; no in-repo caller after Phase 1B."
     }
   ],
   "baselinedExports": [

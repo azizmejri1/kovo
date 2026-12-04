@@ -10,7 +10,7 @@ import {
 } from '../src/server/discovery/graph/code-graph-port.ts'
 import { extractProgramGraph } from '../src/server/discovery/graph/program-graph.ts'
 
-const KIT = resolve(import.meta.dirname, '../benchmarks/mechanism-kit/apps')
+const KIT = resolve(import.meta.dirname, 'fixtures/mechanism-kit-twins')
 
 const TS_FILES = [
   {

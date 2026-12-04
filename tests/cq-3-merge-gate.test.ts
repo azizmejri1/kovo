@@ -8,8 +8,7 @@
  *  3. `scripts/check-contract-change.ts` trailer enforcement on tunable constants
  *     (`*_DEFAULT`, `*_DEFAULTS` objects, `*_BUDGET`, `*_MS`) and gate/kernel `assert.*` numeric literals,
  *     including real temp git repos (warn-only dirty tree vs strict committed merge).
- *  4. `scripts/regression-floor.sh` fail-closed missing-baseline check.
- *  5. `tests/v7-dispatch-funnel.test.ts` migration off `planRoundRobinDispatch` onto `FrontierDispatcher`.
+ *  4. `tests/v7-dispatch-funnel.test.ts` migration off `planRoundRobinDispatch` onto `FrontierDispatcher`.
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -30,7 +29,6 @@ import {
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const RUN_FAST_TESTS_SH = join(REPO_ROOT, 'scripts/run-fast-tests.sh')
-const REGRESSION_FLOOR_SH = join(REPO_ROOT, 'scripts/regression-floor.sh')
 const CHECK_CONTRACT_TS = join(REPO_ROOT, 'scripts/check-contract-change.ts')
 
 function runFastCheck(args: string[]) {
@@ -422,36 +420,8 @@ test('checkGitRepo warns on uncommitted tunable edits, rejects un-trailered comm
 })
 
 // ============================================================================
-// 3. regression-floor.sh & v7-dispatch-funnel.test.ts contracts
+// 3. v7-dispatch-funnel.test.ts contract
 // ============================================================================
-
-test('scripts/regression-floor.sh exposes help and fails closed when baseline JSON is missing', (t) => {
-  const helpRes = spawnSync('bash', [REGRESSION_FLOOR_SH, '--help'], { cwd: REPO_ROOT, encoding: 'utf8' })
-  assert.equal(helpRes.status, 0)
-  assert.ok(helpRes.stdout.includes('--with-xben'))
-  assert.ok(helpRes.stdout.includes('--with-heldout-saas'))
-
-  const missingDir = makeTempDir(t, 'cq3-floor-')
-  const missingBaseline = join(missingDir, 'does-not-exist.json')
-  const failRes = spawnSync(
-    'bash',
-    [REGRESSION_FLOOR_SH, '--skip-golden', '--skip-boundaries', '--with-floor', '--baseline', missingBaseline],
-    { cwd: REPO_ROOT, encoding: 'utf8' },
-  )
-  assert.notEqual(failRes.status, 0, 'missing baseline must fail closed')
-  assert.ok(failRes.stderr.includes('baseline JSON not found'))
-
-  // The deleted procedural xben-25 / held-out-saas suites fail loudly instead of silently no-oping.
-  for (const removedFlag of ['--with-xben', '--with-heldout-saas']) {
-    const removedRes = spawnSync(
-      'bash',
-      [REGRESSION_FLOOR_SH, '--skip-golden', '--skip-boundaries', removedFlag, '--baseline', missingBaseline],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
-    )
-    assert.equal(removedRes.status, 2, `${removedFlag} must fail closed`)
-    assert.ok(removedRes.stderr.includes('was removed'), removedRes.stderr)
-  }
-})
 
 test('tests/v7-dispatch-funnel.test.ts uses FrontierDispatcher and does not call planRoundRobinDispatch', () => {
   const src = readFileSync(join(REPO_ROOT, 'tests/v7-dispatch-funnel.test.ts'), 'utf8')

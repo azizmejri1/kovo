@@ -11,7 +11,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { loadManifest, twinRoot } from '../benchmarks/mechanism-kit/harness.ts'
 import { collectDataAccessObligations, type DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
 import { phpLaravelEloquentAdapter } from '../src/server/discovery/audit/orm-adapters/php-laravel-eloquent.ts'
 import { POLYGLOT_ORM_ADAPTERS } from '../src/server/discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
@@ -196,14 +195,14 @@ test('php repo walk: .php sources are indexed; *Test.php and tests/ dirs are not
   })
 })
 
-// ---- laradesk mechanism-kit twins -------------------------------------------------------------------------------
+// ---- laradesk vulnerable / clean twins (tests/fixtures/mechanism-kit-twins) ----------------------------------------
+
+const LARADESK = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins', 'laradesk')
 
 test('laradesk: every vulnerable twin obligation is flagged (all adapters + sibling diff); the clean twin emits 0', () => {
-  const manifest = loadManifest(), app = manifest.apps.find(a => a.id === 'laradesk')!
-  assert.equal(app.whiteboxAuditor.status, 'supported')
   const adapters = [tsPrismaTypeormAdapter, pythonDjangoSqlaAdapter, ...POLYGLOT_ORM_ADAPTERS]
   const audit = (root: string) => collectDataAccessObligations(root, { adapters, scopingDiff: diffOrmQueryScoping, env: {} })
-  const vuln = audit(twinRoot(app, 'vulnerable')), clean = audit(twinRoot(app, 'clean'))
+  const vuln = audit(join(LARADESK, 'vulnerable')), clean = audit(join(LARADESK, 'clean'))
   assert.deepEqual([...vuln.adapterErrors, ...clean.adapterErrors], [])
   assert.deepEqual(vuln.obligations.map(o => `${o.kind}:${o.model}@${o.enclosingSymbol}`).sort(), [
     'permissive_schema_mass_assignment:Membership@(module)',
@@ -213,9 +212,11 @@ test('laradesk: every vulnerable twin obligation is flagged (all adapters + sibl
   ])
   assert.ok(vuln.obligations.every(o => o.language === 'php'))
   assert.deepEqual(vuln.obligations.find(o => o.kind === 'unverified_secondary_fk_binding')!.secondaryFkFields, ['inbox_id'])
-  for (const c of manifest.cases.filter(x => x.app === 'laradesk' && x.auditorObligation)) {
-    assert.ok(vuln.obligations.some(o => o.kind === c.auditorObligation && o.file === c.file), `${c.id}`)
-  }
+  for (const [kind, file] of [
+    ['unscoped_entity_lookup', 'app/Http/Controllers/TicketController.php'],
+    ['permissive_schema_mass_assignment', 'app/Http/Controllers/MemberController.php'],
+    ['unverified_secondary_fk_binding', 'app/Http/Controllers/TicketController.php'],
+  ] as const) assert.ok(vuln.obligations.some(o => o.kind === kind && o.file === file), `${kind} @ ${file}`)
   assert.deepEqual(clean.obligations, [])
   assert.equal(clean.accessSites, vuln.accessSites + 1, 'clean twin adds the tenant-scoped Inbox load')
   assert.ok(clean.tenantModels >= 3)
