@@ -84,6 +84,28 @@ moving — **not** doing hands-on codebase digging or editing yourself.
   the pulse still runs and acts if needed, but produces **zero user output**
   when nothing is actionable or changed.
 
+## Coordinator Memory & 256K Compaction
+
+Pino caps rooms at **256K context**, compacts with a structured handoff, and
+auto-writes `~/.config/kovo/rooms/<room>/history.md` (`<room>` = the room id
+Pino uses in its resume prompt). Full rules:
+[`room-manager/SKILL.md` §6](../room-manager/SKILL.md#coordinator-memory--256k-compaction).
+
+- **M1 — `DECISION:` marker.** Whenever you make or accept a meaningful decision
+  (architecture, routing, priority, an accept/reject/defer from a consult, or a
+  standing preference from Will), write one line in your reply:
+  `DECISION: <what> — <why>`. Pino extracts these lines into `history.md` so
+  they survive compaction.
+- **M2 — Recall before acting.** After a compaction, Pino sends a resume
+  prompt: read `handoff.md` and the tail of `history.md` as it instructs.
+  Whenever something from earlier seems relevant, or you are unsure what was
+  decided or asked, run
+  `node ~/dev-aux/priorities/bin/agy-recall.mjs --room <room> "<query>"`
+  (searches the full transcript, including pre-compaction history) **before**
+  acting or asking Will again.
+- **M3 — Compaction handoff.** When Pino asks for a compaction handoff, write it
+  right away and reply with exactly `HANDOFF-READY`.
+
 ## 1-Call Budget & Subagent Routing Table
 
 Every coordinator turn operates under a **1-call orchestration budget**: the
@@ -364,3 +386,9 @@ Before issuing tool calls in any turn, verify:
 7. Are all active streams running? **Park with `swarm_wait(since=<last_seq>)`
    as the only call (B1); speak to the user only on a merge, failure, decision
    needed, `exit 42` handoff, or user blocker (B2).**
+8. Did I just make or accept a meaningful decision? **Emit a
+   `DECISION: <what> — <why>` line (M1).** Unsure what was decided or asked, or
+   just resumed after compaction? **Read `handoff.md` + the `history.md` tail
+   and/or run `agy-recall.mjs --room <room> "<query>"` before acting or
+   re-asking Will (M2).** Pino asked for a handoff? **Write it now and reply
+   exactly `HANDOFF-READY` (M3).**

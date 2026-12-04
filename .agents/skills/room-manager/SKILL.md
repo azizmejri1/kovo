@@ -309,6 +309,14 @@ Read-only audits, compatibility analysis, docs, and verifier-only changes are us
 1. **B1 — No-op wakeup → straight back to waiting.** If a wakeup has nothing to act on, the **only** call is `swarm_wait(since=<last_seq>)`: zero status write-ups, zero separate `read_board` turns, zero `manage_task` status polling. Never read the board in one turn and `swarm_wait` in the next — `swarm_wait` already returns the new messages when it wakes.
 2. **B2 — Update the user only when something changes.** Report **only** on a merge, a failure, a decision needed, an `exit 42` handoff, or something blocked on the user. If nothing changed, say nothing (the user can still ask "status?" at any time). This supersedes the pulse narration below: the pulse still runs and acts if needed, but produces **zero user output** when nothing is actionable or changed.
 
+### Coordinator memory & 256K compaction
+
+Pino caps rooms at **256K context**, compacts with a structured handoff, and auto-writes `~/.config/kovo/rooms/<room>/history.md` (`<room>` = the room id Pino uses in its resume prompt).
+
+1. **M1 — `DECISION:` marker.** Whenever you make or accept a meaningful decision (architecture, routing, priority, an accept/reject/defer from a consult, or a standing preference from Will), write one line in your reply: `DECISION: <what> — <why>`. Pino extracts these lines into `history.md` so they survive compaction.
+2. **M2 — Recall before acting.** After a compaction, Pino sends a resume prompt: read `handoff.md` and the tail of `history.md` as it instructs. Whenever something from earlier seems relevant, or you are unsure what was decided or asked, run `node ~/dev-aux/priorities/bin/agy-recall.mjs --room <room> "<query>"` (searches the full transcript, including pre-compaction history) **before** acting or asking Will again.
+3. **M3 — Compaction handoff.** When Pino asks you to write a compaction handoff, write it right away and reply with exactly `HANDOFF-READY`.
+
 ### Parallel pulse (every ~30 minutes)
 
 While a multi-stream batch is in flight:
@@ -346,3 +354,8 @@ While a multi-stream batch is in flight:
 7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1);
    tell the user only on a merge, failure, decision needed, `exit 42` handoff,
    or user blocker (B2).
+8. Made or accepted a meaningful decision? → one `DECISION: <what> — <why>`
+   line (M1). Just resumed, or unsure what was decided/asked? → `handoff.md` +
+   `history.md` tail and/or `agy-recall.mjs --room <room> "<query>"` before
+   acting or re-asking Will (M2). Handoff requested? → write it, reply exactly
+   `HANDOFF-READY` (M3).
