@@ -5,7 +5,7 @@ import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from '.
 import { buildBrowserDiscoverySessionOptions, createProxyWiredBrowserSession, type BrowserAuthCookie, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
-import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'; import { buildStaticAuditRoutes, isParallelStaticAuditorEnabled, runParallelStaticAuditor, STATIC_AUDIT_DEFAULTS, staticAuditLeadsToHypotheses, staticAuditTextOf } from '../discovery/audit/parallel-static-auditor.ts'
 import { isV10MatrixSweepEnabled, type MatrixSweepResult } from './matrix-sweep.ts'
 import { resolveMatrixSweepActors, runOption7MatrixSweepPipeline } from './matrix-sweep-confirm.ts'
 import { renderOriginRouteDirectory, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot } from './lead-market.ts'
@@ -131,7 +131,7 @@ export interface Option7EngineDeps {
   readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null; readonly workflowPlans?: readonly import('./workflow-synthesizer.ts').WorkflowPlan[]; readonly matrixSweepEnabled?: boolean; readonly onMatrixConfirmed?: (outcome: import('../verify/inline/matrix-tenancy-corroborator.ts').MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
   readonly initialWorldState?: string; readonly renderWorldState?: (() => string) | null // live Persona World State, re-read every turn
   /** v11 Stage 0.5 World Builder (default-ON; `KOVO_V11_WORLD_BUILDER=0` opts out); `credentialProvenance` receives derived-credential lineage (run-scoped store when absent). */
-  readonly worldBuilderEnabled?: boolean; readonly credentialProvenance?: CredentialProvenanceStore | null; readonly personaGrants?: ReadonlyMap<string, AppTenantPersonaGrant> | null; readonly fullDuplexHunters?: boolean // fullDuplexHunters: default `KOVO_V11_FULL_DUPLEX_HUNTERS` (OFF); personaGrants: live `grant.personas` (or ride on `verifier.personaGrants`): attested app tenants backfill missing `tenantRef`s
+  readonly worldBuilderEnabled?: boolean; readonly credentialProvenance?: CredentialProvenanceStore | null; readonly personaGrants?: ReadonlyMap<string, AppTenantPersonaGrant> | null; readonly fullDuplexHunters?: boolean; readonly staticAuditorEnabled?: boolean // staticAuditorEnabled: default `KOVO_V11_STATIC_AUDITOR` (OFF); fullDuplexHunters: default `KOVO_V11_FULL_DUPLEX_HUNTERS` (OFF); personaGrants: live `grant.personas` (or ride on `verifier.personaGrants`): attested app tenants backfill missing `tenantRef`s
 }
 
 /** Retired Wave-2 continuation stats (kept for result-shape compatibility; Lead Market owns continuation). */
@@ -170,7 +170,7 @@ const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source
 const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
 const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation', WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }
 /** Tools outside a host-handled (lead-market / world-seeder) turn's offered vocabulary are never executed; the durable transcript must say so, never a fabricated success. */
-const notOfferedResult = (tool: string, handledBy: HostTurnOwner): string => JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy, detail: `${tool.slice(0, 64)} is not offered on this ${handledBy.replace('_', '-')} turn; it was ignored and not executed` }); type HostTurnOwner = 'lead_market' | 'world_seeder'
+const notOfferedResult = (tool: string, handledBy: HostTurnOwner): string => JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy, detail: `${tool.slice(0, 64)} is not offered on this ${handledBy.replace('_', '-')} turn; it was ignored and not executed` }); type HostTurnOwner = 'lead_market' | 'world_seeder' | 'static_auditor'
 /** Per-asset live activity; `origins` = canonical HTTP origins any of the asset's branches recorded an exchange on (origin-coverage frontier). */
 type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]; missingFacts: string[]; origins: Set<string> }
 const canonicalOrigin = (raw: unknown): string | null => { if (typeof raw !== 'string') return null; try { const o = new URL(raw.trim()).origin.toLowerCase(); return o.startsWith('http://') || o.startsWith('https://') ? o : null } catch { return null } }
@@ -178,8 +178,7 @@ const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && 
 const pushBounded = (list: string[], item: string, max: number): void => { list.push(item); if (list.length > max) list.splice(0, list.length - max) }
 const MUTATION_VERBS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 /** Verdict-bearing tools whose `verified: false` outcomes are kernel rejects (compiled drafts AND direct-oracle verdicts). */
-const VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_chain', 'verify_corroborated', 'submit_verify_script', 'verify_claim', 'run_experiment'])
-const MAX_RECORDED_REJECTS = 8
+const VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_chain', 'verify_corroborated', 'submit_verify_script', 'verify_claim', 'run_experiment']), MAX_RECORDED_REJECTS = 8
 const valueDigest = (value: string): string => `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 12)}`
 
 function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
@@ -193,7 +192,7 @@ function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
 export const runOption7V9Engine = (deps: Option7EngineDeps): Promise<Option7RunResult> => new Option7Engine(deps).run()
 
 class Option7Engine implements Option7ToolContext {
-  readonly deps: Option7EngineDeps; readonly now: () => number; readonly bus: EvidenceBus; readonly grid: ProxyGrid
+  deps: Option7EngineDeps; readonly now: () => number; readonly bus: EvidenceBus; readonly grid: ProxyGrid
   readonly ledger = new ResourceIsolationLedger(); readonly forks: ContextForkManager; readonly circuit: ProviderCircuitBreakerRouter
   readonly compiler: CausalChainAutoCompiler; readonly allowedOrigins: readonly string[]
   readonly vault = new Map<string, { value: string; transport: GridCapabilityTransport }>()
@@ -201,10 +200,7 @@ class Option7Engine implements Option7ToolContext {
   readonly confirmed: Option7ConfirmedFinding[] = []; readonly notes: string[] = []
   /** C10-A: one `verify_chain` dedup ledger & v10 confirmed-endpoint ledger per run (never per wave/branch). */
   readonly verifyDedup = createVerifyDedupLedger(); readonly confirmedEndpoints = new ConfirmedEndpointLedger()
-  readonly counts: Option7ToolCounts = {
-    forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0,
-    raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0,
-  }
+  readonly counts: Option7ToolCounts = { forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0, raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0 }
   private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, repo_bash: 0, verify_chain: 0, fork_branch: 0, race_burst: 0, code_graph: 0, mint_canary: 0, check_canary: 0, browser_verify: 0, submit_verify_script: 0, verify_corroborated: 0 } as { -readonly [K in keyof Option7ToolMixCounts]-?: number } & Pick<Option7ToolMixCounts, 'verify_claim' | 'run_experiment'> // companion verdict tools counted lazily (result shape unchanged when unused)
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
@@ -221,8 +217,7 @@ class Option7Engine implements Option7ToolContext {
   private emitSeq = 0; private readonly emitTurn: ReturnType<typeof createTurnEmitter> = (emit => (base, assistant) => emit({ ...base, turnsExecuted: ++this.emitSeq }, assistant))(createTurnEmitter(() => this.deps.onTurn, note => this.notes.push(note))) // `turnsExecuted` stamped at EMIT time: branch turns (numbered before their awaited tools) and concurrent full-duplex hunter turns never emit out of order
 
   constructor(deps: Option7EngineDeps) {
-    this.deps = deps
-    this.now = deps.now ?? (() => Date.now())
+    this.deps = deps; this.now = deps.now ?? (() => Date.now())
     if (deps.negativeCache !== undefined && deps.negativeCache !== null && !(deps.negativeCache instanceof NegativeKnowledgeCache)) {
       throw new TypeError('Option 7 deps.negativeCache must be a NegativeKnowledgeCache instance (fail-closed).')
     }
@@ -230,14 +225,12 @@ class Option7Engine implements Option7ToolContext {
     this.hasSourceTools = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
     const baseTools = !this.hasSourceTools ? BASE_TOOL_NAMES : deps.repoBash ? REPO_BASH_TOOL_NAMES : WHITEBOX_TOOL_NAMES
     this.activeToolNames = deps.oracleHandlers ? [...baseTools, ...ORACLE_TOOL_NAMES.filter(n => n !== 'code_graph' || (this.hasSourceTools && deps.oracleHandlers?.codeGraph))] : baseTools
-    this.bus = new EvidenceBus({ runId: deps.runId })
-    this.grid = new ProxyGrid({ runId: deps.runId })
+    this.bus = new EvidenceBus({ runId: deps.runId }); this.grid = new ProxyGrid({ runId: deps.runId })
     this.forks = new ContextForkManager({
       runId: deps.runId, maxConcurrentBranches: deps.maxConcurrentBranches ?? Math.max(16, this.assetConcurrency() * 2), // >= 8-12 concurrent Flash workers
       ...(deps.maxForkDepth !== undefined ? { maxForkDepth: deps.maxForkDepth } : {}), now: this.now,
     })
-    this.circuit = new ProviderCircuitBreakerRouter({ now: this.now })
-    this.compiler = new CausalChainAutoCompiler(deps.compileMaxDepth !== undefined ? { maxDepth: deps.compileMaxDepth } : {})
+    this.circuit = new ProviderCircuitBreakerRouter({ now: this.now }); this.compiler = new CausalChainAutoCompiler(deps.compileMaxDepth !== undefined ? { maxDepth: deps.compileMaxDepth } : {})
     if (!deps.turnDriver && !deps.modelEndpoint) throw new TypeError('runOption7V9Engine requires a turnDriver or a modelEndpoint (no silent fallback).')
     this.modelClient = deps.turnDriver ? null : createResponsesModelClient({
       endpoint: deps.modelEndpoint!, modelName: deps.modelName ?? 'kovo-v9-option7',
@@ -256,7 +249,7 @@ class Option7Engine implements Option7ToolContext {
     try {
       this.startedAtMs = this.now()
       this.seedGrid()
-      this.authXRayState = this.runAuthXRay()
+      this.authXRayState = this.runAuthXRay(); const staticAudit = this.runStaticAudit() // B1: overlaps browser discovery / World Builder / matrix sweep
       const browserSnapshot = await this.runBrowserDiscovery()
       this.browserEndpointCount = browserSnapshot?.endpoints.length ?? 0
       const browserRoutes: GridRoute[] = (browserSnapshot?.endpoints ?? []).map(ep => ({
@@ -267,7 +260,7 @@ class Option7Engine implements Option7ToolContext {
       this.liveRoutes = [...this.deps.routes, ...browserRoutes]; this.confirmedEndpoints.setKnownRoutes(this.liveRoutes)
       this.serviceOriginMap = correlateServiceOrigins({ allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report })
       await this.runWorldBuilder()
-      const matrixLeads = await this.runMatrixSweep()
+      const matrixLeads = await this.runMatrixSweep(); await staticAudit // Top-10 static-audit leads land in codeAuditHypotheses before triage + Lead Market seeding (Turn 1)
       const assets = triageCrownJewelAssets({
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
         ...(this.deps.codeAuditHypotheses?.length ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
@@ -743,9 +736,16 @@ class Option7Engine implements Option7ToolContext {
   /** Lead-market hunter / specialist / proof-synthesizer and Stage 0.5 Flash world-seeder LLM turns count in `turnsExecuted` and reach `onTurn`, so turnsUsed > 0 => durable transcript turns > 0. */
   private recordedLeadMarketDriver(driver: Option7TurnDriver, handledBy: HostTurnOwner = 'lead_market'): Option7TurnDriver {
     return async req => {
-      const actions = await this.durableTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }, () => driver({ ...req, messages: this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset) })), turnsExecuted = ++this.counts.turnsExecuted + this.failedTurns, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, req.toolNames.includes(tool) ? JSON.stringify({ ok: true, handledBy }) : notOfferedResult(tool, handledBy)) })
+      const actions = await this.durableTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }, () => driver({ ...req, messages: handledBy === 'static_auditor' ? req.messages : this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset) })), turnsExecuted = ++this.counts.turnsExecuted + this.failedTurns, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, req.toolNames.includes(tool) ? JSON.stringify({ ok: true, handledBy }) : notOfferedResult(tool, handledBy)) })
       this.emitTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, turnsExecuted, entries }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE); return actions
     }
+  }
+  /** B1 (default-OFF `KOVO_V11_STATIC_AUDITOR`): parallel map-reduce static guard-anomaly audit over every Auth X-Ray AST route (white-box + LLM only: `--no-llm` never runs this engine, `--seed-surface-only` settles hunter-prefixed turns without an LLM call); Top-10 leads are prepended as Turn-1 hypotheses. Never throws. */
+  private async runStaticAudit(): Promise<void> {
+    const report = this.authXRayState.report; if (!(this.deps.staticAuditorEnabled ?? isParallelStaticAuditorEnabled()) || !this.hasSourceTools || !report || report.routes.length < STATIC_AUDIT_DEFAULTS.minRoutes) return
+    const base = this.deps.turnDriver ?? ((req: Option7TurnRequest) => this.modelTurn(systemOf(req.messages), req.messages)), driver = this.recordedLeadMarketDriver(req => base({ ...req, toolNames: [] }), 'static_auditor'), asset = buildHunterAsset('static_auditor', 'Parallel static guard-anomaly audit', { allowedOrigins: this.allowedOrigins, routes: [], principals: [] }) // toolNames [] => one-shot text turn per batch (own session key); recorded as `complete`
+    try { const out = await runParallelStaticAuditor({ routes: buildStaticAuditRoutes(this.deps.repoDir!, report.routes), llmCall: async c => staticAuditTextOf(await driver({ asset, branchId: `static_audit_b${c.batchIndex + 1}`, turn: c.batchIndex + 1, messages: [{ role: 'system', content: c.system }, { role: 'user', content: c.user }], toolNames: ['complete'], role: 'tactical' })), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}) })
+      this.notes.push(`static auditor ${out.status}: ${out.batchesDispatched}/${out.batchesPlanned} batch(es), ${out.topLeads.length} Turn-1 lead(s)`); if (out.topLeads.length > 0) this.deps = { ...this.deps, codeAuditHypotheses: [...staticAuditLeadsToHypotheses(out.topLeads), ...(this.deps.codeAuditHypotheses ?? [])] } } catch (err) { this.notes.push(`static auditor failed closed: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) }
   }
   /** Stage 0.5 World Builder: materialize personas / canary child DAGs / derived credentials from the domain topology (white-box only). */
   private async runWorldBuilder(): Promise<void> {
