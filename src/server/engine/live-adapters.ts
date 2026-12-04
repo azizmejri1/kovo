@@ -53,6 +53,8 @@ import { harvestSeedRedirectIds } from './matrix-sweep-protocol-slots.ts'
 import { armOnlyPrincipalIdsOf } from './prompt-views.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { createV9LiveOracleHandlers } from './oracle-tool-handlers.ts'
+import { liveKisSink } from './live-confirm-veto.ts'
+import { createLiveProveHypothesisHost } from './option7-prove-hypothesis.ts'
 import { resolveSpecialistModelPool } from './specialist-auditors.ts'
 import { captureV9ExchangeCustody, createV9CorroboratedVerifier, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
 import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
@@ -729,7 +731,9 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     reportDegradedStages([policyStage, sdlStage], (message, detail) => host.storage.event(run.id, 'v9.advisory_stage.degraded', message, { assignmentId: assignment.id, ...detail }))
   }
   const sdlOperations = mergeGraphqlSdlOperations(diskSdlOperations, runtimeCatalogs.sdlOperations)
-  const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab'), hostMintLedger, hostRolePremises, credentialProvenance, confirmVeto: { turnDriver: baseTurnDriver } })
+  const proveHypothesis = createLiveProveHypothesisHost({ runId: run.id, allowedOrigins: approvedOrigins, personaLedger, wireCatalog, personas: grant.personas ?? new Map(), armOnlyPrincipalIds: scopePolicy.armOnlyPrincipalIds ?? [], transport: v9Transport, getRecordedExchanges: () => recordedExchanges, hostRolePremises, kisSink: liveKisSink(host.storage, run.id), // C11 Proof Compiler (default-OFF: KOVO_PROVE_HYPOTHESIS_V1)
+    persistFinding: input => { const id = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, secrets, coverage, ...input }); metrics.confirmedPersisted += 1; return id }, onEvent: (kind, message, detail) => { try { host.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail }) } catch { /* ignore if closed */ } } })
+  const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, proveHypothesis, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab'), hostMintLedger, hostRolePremises, credentialProvenance, confirmVeto: { turnDriver: baseTurnDriver } })
   const mintOracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) => mintTenancyCanaryIntoLedger(args as Parameters<typeof mintTenancyCanaryIntoLedger>[0], grant.personas, hostMintLedger) ?? baseOracleHandlers.mintCanary!(args) } : baseOracleHandlers
   const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises, credentialProvenance, nonProbeArms, choreography: createLiveChoreographySeam({ transport: v9Transport, recordedExchanges, routes, isRunStop: err => err instanceof BudgetExceededError || host.signal.aborted || metrics.terminationReason !== 'completed' }) })
   const onMatrixConfirmed = (outcome: MatrixTenancyCorroborationOutcome) => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) metrics.confirmedPersisted += 1; return p }
