@@ -54,7 +54,6 @@ import type {
   UpstreamSupersessionEndpointLike,
 } from '../src/server/core/dedup/index.ts'
 import { resolveProofChainShape } from '../src/server/oracle-spec.ts'
-import { dispatchFrontierWave } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { ExecBoardManager } from '../src/server/orchestration/frontier/exec-board.ts'
 import type { ExecBoardHost } from '../src/server/orchestration/frontier/exec-board.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
@@ -960,7 +959,7 @@ describe('root-hop quotient wiring', () => {
   // (d) Live frontier closure
   // ---------------------------------------------------------------------------------------------
 
-  test('(d) closure sweep cancels queued steps on the closed edge and dispatch never re-spawns them', async t => {
+  test('(d) closure sweep cancels queued steps on the closed edge and closes the root-violation edge', async t => {
     const ctx = await setup(t)
     const board = makeBoard(ctx.storage)
     const key = 'rve|http://127.0.0.1:4811|post|/v1/sessions/mint|acquired_capability_lineage|*|attacker|*'
@@ -979,12 +978,6 @@ describe('root-hop quotient wiring', () => {
     assert.equal(steps.get(sibling.id)!.status, 'canceled')
     assert.equal(steps.get(tagged.id)!.status, 'canceled')
     assert.equal(steps.get(unrelated.id)!.status === 'canceled', false)
-    // A retry that copies the confirming step's skills is skipped at dispatch, as is any step whose key the live port closed.
-    const retry = { id: 'retry', seq: 9, priority: 50, title: 'retry', skills: steps.get(source.id)!.skills, sourceOrigins: [EDGE] }
-    const liveTagged = { id: 'live', seq: 10, priority: 50, title: 'live', skills: [`kovo:root_violation:${key}`], sourceOrigins: [EDGE] }
-    const free = { id: 'free', seq: 11, priority: 50, title: 'free', skills: [], sourceOrigins: [EDGE] }
-    const plan = dispatchFrontierWave([retry, liveTagged, free], 4, { isRootViolationEdgeClosed: k => board.isRootViolationEdgeClosed(ctx.run.id, k) })
-    assert.deepEqual(plan.ordered.map(s => s.id), ['free'])
   })
 })
 

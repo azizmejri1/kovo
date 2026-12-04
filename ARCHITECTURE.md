@@ -167,11 +167,12 @@ pure primitives in `frontier-scheduler.ts`:
 > worker loop were deleted; pure v9 Option 7 (`src/server/engine/`) owns every live run and `--no-llm` keeps the
 > deterministic floor. The remaining Phase-B primitives below are retained for the floor and Stage-3 cleanup.
 
-Typed `ChainHop` artifacts (`extractChainHops`) are mirrored into `CapabilityLedger`. When a specialist reaches its wall-clock
-settlement (`wallClockSettlementMs`, `settlementDue` in `agent-prompts.ts`), the host exports a
-canonical **`v8.hop_checkpoint.v1`** brief (`CapabilityLedger` → `finalizeHopCheckpointBrief`,
-≤2 KB, opaque handles only, `nextGoal`, `targetHop`). The next assignment is seeded with
-`formatHopCheckpointForAssignment`. Rotation costs a container, never the chain.
+Typed `ChainHop` artifacts (`extractChainHops`) are mirrored into `CapabilityLedger`. The v8 wall-clock
+settlement hand-off (`wallClockSettlementMs`, `settlementDue` in `agent-prompts.ts`) and its canonical
+**`v8.hop_checkpoint.v1`** brief (`CapabilityLedger` → `finalizeHopCheckpointBrief`, ≤2 KB, opaque
+handles only, `nextGoal`, `targetHop`) are being retired: Purge D2 deleted the v8 assignment-brief
+seeding (`assignmentBriefForStep`) and the frontier dispatcher that consumed them, so these primitives
+are unwired pending Stage-3 deletion.
 
 **Layer-3 verification: dual clean replay.** The worker writes a `kovo_verify.ts` script
 (`defineVerification` / `runVerification`). `verifyScript()` in `verify-runner.ts` runs it **twice
@@ -211,16 +212,16 @@ slices only (see `AGENTS.md`).
 | File | LOC | Role | Key symbols |
 |---|---:|---|---|
 | `src/server/execution.ts` | 4363 | Run lifecycle, phase sequencing, budgets, finalize | `Execution`, `execution`, `ExecutionCheckpoint`, `resolvePhaseAFloorWallClockMs` |
-| `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `planMultiTrialExpansion`, `resolvePhaseRequestBudgets`, `formatHopCheckpointForAssignment` |
+| `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `planMultiTrialExpansion`, `resolvePhaseRequestBudgets` |
 | `src/server/exec-worker-runner.ts` | 50 | Terminal assignment handoff + persona-clone disposal (v5–v8 worker plumbing deleted in KILL-DEAD-ENGINE Tier A) | `ExecWorkerRunner`, `ExecWorkerHost` |
 | `src/server/exec-verify.ts` | 2769 | Bridges agent submissions to the proof kernel | `ExecVerifier`, `runAgentScriptProof`, `syncVerifyArtifactsToLedger`, `extractAgentProofTarget` |
-| `src/server/exec-recon-planner.ts` | 3730 | Phase 0 → lane/step planning, hop-checkpoint parsing | — |
+| `src/server/exec-recon-planner.ts` | 3730 | Phase 0 recon, origin quarantine, post-confirmation variant sweep (v8 invariant seeding / assignment briefs deleted in Purge D2) | — |
 | `src/server/frontier-scheduler.ts` | 725 | Pure beam/EVI/quotas/termination | `selectNextWaveAssignments`, `evaluateWaveProgress`, `DEAD_END_STRIKE_LIMIT` |
-| `src/server/graph-coordinator.ts` | 762 | Typed chain hops and dispatch-plan validation | `extractChainHops`, `ChainHop` |
+| `src/server/graph-coordinator.ts` | 762 | Typed chain hops and dispatch-plan validation (`extractChainHops` unwired since Purge D2, being retired) | `extractChainHops`, `ChainHop` |
 | `src/server/world-graph.ts` | 749 | Bounded World Graph snapshot primitives (v8 planner consumer deleted in Kill-v8 Stage 2) | — |
 | `src/server/orchestration/planner/persona-tenancy.ts` | 79 | Persona tenant-role context for grey-box multi-hop steps (rest of `llm-planner.ts` deleted in KILL-DEAD-ENGINE Tier A) | `derivePersonaTenancy`, `isMultiTenantTenancy` |
 | `src/server/agent-session.ts` | 317 | Coordinator-chat LLM turn (durable transcript, profile failover); the v5–v8 host worker loop + tool surface was deleted in KILL-DEAD-ENGINE Tier A | `agentTurn` |
-| `src/server/agent-prompts.ts` | 526 | Coordinator scenario prompts, host tiering, det-lead summaries, specialist routing, wall-clock settlement thresholds | `wallClockSettlementMs`, `classifyHostTier`, `coordinatorPrompt` |
+| `src/server/agent-prompts.ts` | 526 | Coordinator scenario prompts, host tiering, det-lead summaries, specialist routing, wall-clock settlement thresholds (`wallClockSettlementMs` unwired since Purge D2, being retired) | `wallClockSettlementMs`, `classifyHostTier`, `coordinatorPrompt` |
 
 ```mermaid
 flowchart TD

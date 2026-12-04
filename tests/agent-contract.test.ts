@@ -3,60 +3,12 @@
  *
  * Guarantees that the wall-clock settlement threshold and the host-side `kovo_verify`
  * alias-usage counters derive from ONE authoritative source of truth:
- *   1. Single-source wall-clock settlement parity -> `resolveWorkerSettlementMs` (dispatch)
- *      equals `wallClockSettlementMs` (prompts) for `single_step`, `multi_step`, and
- *      `multi_hop_chain` budgets.
- *   2. Host-side `kovo_verify` script/SDK alias-usage telemetry counters.
+ *   1. Host-side `kovo_verify` script/SDK alias-usage telemetry counters.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { wallClockSettlementMs } from '../src/server/runtime/agent/agent-prompts.ts'
-import {
-  resolveAssignmentBudget,
-  resolveWorkerSettlementMs,
-  type AssignmentBudget,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { detectKovoVerifyScriptAliases } from '../src/server/verify/script/verify-runner.ts'
-
-// ============================================================================
-// 1. Single-Source AssignmentBudget Wall-Clock Settlement
-// ============================================================================
-
-test('wall-clock settlement formula is single-sourced across dispatch and prompts for every budget class', () => {
-  const cases: Array<{ label: string; budget: AssignmentBudget }> = [
-    {
-      label: 'single_step',
-      budget: resolveAssignmentBudget(
-        { title: 'Check single route', routes: ['/api/v1/items'] },
-        { baseMaxTurns: 24, baseWallClockMs: 120_000 },
-      ),
-    },
-    {
-      label: 'multi_step',
-      budget: resolveAssignmentBudget(
-        { title: 'BOLA cross-persona check', multiStep: true, routes: ['/api/v1/orders/:id'] },
-        { baseMaxTurns: 24, baseWallClockMs: 150_000 },
-      ),
-    },
-    {
-      label: 'multi_hop_chain',
-      budget: resolveAssignmentBudget(
-        { title: 'Clean-session chain: key -> jwt -> export', multiHopChain: true, dependsOnFactIds: ['f1', 'f2'] },
-        { baseMaxTurns: 30, baseWallClockMs: 240_000, runDurationMs: 900_000 },
-      ),
-    },
-  ]
-
-  for (const { label, budget } of cases) {
-    const isMultiHop = budget.budgetClass === 'multi_hop_chain'
-    assert.equal(
-      resolveWorkerSettlementMs(budget.wallClockMs, isMultiHop),
-      wallClockSettlementMs(budget.wallClockMs, isMultiHop),
-      `${label}: single wall-clock settlement formula`,
-    )
-  }
-})
 
 // ============================================================================
 // 2. Host-Side kovo_verify Script/SDK Alias Detection

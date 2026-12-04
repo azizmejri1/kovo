@@ -4,7 +4,7 @@
  *     secret scrubbing, `triedRecipes -> discoveredRoutes -> openHypotheses` trimming before
  *     dropping `verifiedHops` / `capabilityHandles`), `buildAssignmentBriefPacket` (`<= 4 KB`).
  *  2. Low-privilege-first persona ordering (`SF-C3`) across `sortPersonasLowPrivFirst`,
- *     `assignmentBriefForStep`, `personasPub`, and prompt directives.
+ *     `personasPub`, and prompt directives.
  *  3. Anti-premature-`ruled_out` / `no_issue_found` guardrail (`SF-C2`, `SF-C4`) backed by
  *     `FindingsRepository.inspectCoverageExchangeEvidence` (`personaHandle` + `status`).
  */
@@ -25,11 +25,8 @@ import {
 } from '../src/server/capability-ledger.ts'
 import {
   sortPersonasLowPrivFirst,
-  type ExecReconPlanner,
 } from '../src/server/orchestration/planner/exec-recon-planner.ts'
-import { Execution } from '../src/server/execution.ts'
 import { FindingsRepository } from '../src/server/storage/repos/findings.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -37,40 +34,6 @@ process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
 
 const ORIGIN = 'https://move3-guard.example.invalid'
 const OTHER_ORIGIN = 'https://move3-other.example.invalid'
-
-function stubBackend(): WorkerBackend {
-  return {
-    async run() { return { exitCode: 0, stdout: '{}', stderr: '', outputs: {} } },
-    async verifyStaticAst(_aid, req) {
-      return {
-        verified: false, engine: req.engine, repo: req.repo, file: req.file,
-        startLine: req.startLine, endLine: req.endLine, matchedLines: [],
-        codeExcerpt: '', matchCount: 0, durationMs: 1,
-      }
-    },
-    async openSession(): Promise<WorkerSession> {
-      return {
-        stage: async name => `/evidence/${name}`,
-        exec: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
-        analyze: async () => ({ ok: true }),
-        sast: async req => ({ repo: req.repo, enginesRun: [], engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 }),
-        runScript: async req => ({ runtime: req.runtime, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false }),
-        verifyStaticAst: async req => ({
-          verified: false, engine: req.engine, repo: req.repo, file: req.file,
-          startLine: req.startLine, endLine: req.endLine, matchedLines: [],
-          codeExcerpt: '', matchCount: 0, durationMs: 1,
-        }),
-        close: async () => undefined,
-      }
-    },
-  }
-}
-
-function internals(engine: Execution) {
-  return engine as unknown as {
-    reconPlanner: ExecReconPlanner
-  }
-}
 
 function seedExchange(
   storage: ReturnType<typeof makeStore>['storage'],
@@ -208,7 +171,7 @@ test('Move3.1: finalizeHopCheckpointBrief scrubs secrets, keeps cap:hop_* handle
 // 3. Low-Priv-First Exploration Guardrail (SF-C3)
 // ============================================================================
 
-test('Move3.3: low-privilege-first persona ordering beats alphabetical admin-first everywhere (SF-C3)', async t => {
+test('Move3.3: low-privilege-first persona ordering beats alphabetical admin-first everywhere (SF-C3)', () => {
   const inputPersonas = [
     { handle: 'admin_a', roleLabel: 'admin (org-a)', originAllowlist: [ORIGIN] },
     { handle: 'owner_root', roleLabel: 'owner (org-a)', originAllowlist: [ORIGIN] },
@@ -231,60 +194,6 @@ test('Move3.3: low-privilege-first persona ordering beats alphabetical admin-fir
     sorted.map(p => p.handle),
     ['guest_0', 'viewer_1', 'editor_1', 'manager_1', 'member_b', 'admin_a', 'owner_root', 'tenant_admin'],
   )
-
-  // Verify assignmentBriefForStep picks lowest-privilege persona (NOT admin_a) as proofObligation.controlPersona.
-  const { storage } = makeStore(t, 'kovo-move3-lowpriv-')
-  const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
-  const asset = run.candidates.find(c => run.approved.includes(c.id))!
-  storage.updateRun(runId, { status: 'running', phase: 'investigation' })
-  const engine = new Execution(storage, { backend: stubBackend() })
-  t.after(() => engine.stop())
-  const { reconPlanner } = internals(engine)
-
-  const worker = storage.makeWorker(run, 'investigation', asset, 'Seed', 'Seed', { sourceOrigins: [ORIGIN] })
-  // Persisted typed `chain_hop` fact (shape produced by workers / earlier rounds).
-  const hop = {
-    hopId: 'hop-move3-1', roundNo: 1, hopIndex: 1, artifactKind: 'leaked_id', artifactRef: 'order_123',
-    origin: ORIGIN, endpoint: '/api/orders/123', method: 'GET', verified: true, evidenceIds: [], factIds: [],
-    summary: 'Observed order_123 at GET /api/orders/123',
-  }
-  const hopFact = storage.addFact(run, worker, {
-    kind: 'note',
-    origin: ORIGIN,
-    summary: `ChainHop r${hop.roundNo} (${hop.artifactKind}): ${hop.artifactRef} at ${hop.method} ${hop.endpoint}`,
-    data: {
-      kind: 'chain_hop', subkind: 'chain_hop', roundNo: hop.roundNo, hopId: hop.hopId,
-      artifactKind: hop.artifactKind, artifactRef: hop.artifactRef, verified: hop.verified,
-      endpoint: hop.endpoint, method: hop.method, hop,
-    },
-    sourceOrigins: [ORIGIN],
-  })
-  const step = storage.addChainStep(run, {
-    title: 'BOLA cross-tenant read check',
-    hypothesis: 'Verify GET /api/orders/123 enforces tenant boundary',
-    category: 'broken-access-control',
-    skills: ['bola-bfla'],
-    dependsOnFactIds: [hopFact.id],
-    targetAssetIds: [asset.id],
-    sourceOrigins: [ORIGIN],
-  })
-  const briefJson = reconPlanner.assignmentBriefForStep({
-    run,
-    step,
-    targetOrigins: [ORIGIN],
-    personas: [
-      { handle: 'admin_a', roleLabel: 'admin (org-a)' },
-      { handle: 'member_b', roleLabel: 'member (org-b)' },
-    ],
-    parentFacts: [hopFact],
-    confirmed: [],
-    detLeads: [],
-    maxTurns: 12,
-  })
-  assert.ok(briefJson)
-  const parsedBrief = JSON.parse(briefJson!) as { proofObligation?: { controlPersona?: string; variantPersona?: string } }
-  assert.equal(parsedBrief.proofObligation?.controlPersona, 'member_b', 'lowest-priv persona must be selected ahead of admin_a')
-  assert.equal(parsedBrief.proofObligation?.variantPersona, 'admin_a')
 
   // Verify prompt guidance carries both SF-C3 low-priv-first and SF-C2/SF-C4 closure evidence directives.
   assert.match(scenarioInstructions['worker-investigation'], /lowest-privilege persona first/i)

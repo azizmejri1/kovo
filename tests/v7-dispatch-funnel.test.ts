@@ -21,8 +21,6 @@ import { Execution } from '../src/server/execution.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import {
   DISPATCH_FUNNEL_COUNT_KEYS,
-  FrontierDispatcher,
-  FrontierWaveController,
   circuitBreakAction,
   dispatchableReadySteps,
   emptyDispatchFunnel,
@@ -80,20 +78,13 @@ test('7 planned hypotheses and 6 slots: no pairwise/three-way fanout (the measur
   // would then run 2 distinct hypotheses x 3 trials.
   assert.equal(multiTrialSurplusSlots(7, 6), 0)
   assert.deepEqual(planMultiTrialExpansion({ steps, concurrency: 6 }), [])
-  const dispatcher = new FrontierDispatcher({ controller: new FrontierWaveController() })
-  const dispatched = dispatcher.dispatch(steps, 6).ordered
-  assert.equal(new Set(dispatched.map(step => step.id)).size, 6, 'six distinct hypotheses must take the six slots')
 })
 
-test('19 planned hypotheses and 6 slots: zero trial expansion, six distinct dispatched', () => {
+test('19 planned hypotheses and 6 slots: zero trial expansion', () => {
   const steps = Array.from({ length: 19 }, (_, index) => planStep(index + 1, {
     priority: index < 4 ? 100 : 90,
   }))
   assert.deepEqual(planMultiTrialExpansion({ steps, concurrency: 6 }), [])
-  const dispatcher = new FrontierDispatcher({ controller: new FrontierWaveController() })
-  const planned = dispatcher.dispatch(steps, 6).ordered
-  assert.equal(planned.length, 6)
-  assert.equal(new Set(planned.map(step => step.title)).size, 6)
 })
 
 test('idle fleet still fans out: 1 hypothesis and 6 slots uses the trial budget', () => {
@@ -249,85 +240,6 @@ test('empty funnel starts every structured planned → filtered* → enqueued co
   assert.equal(funnel.roundNo, 3)
   assert.equal(funnel.stopReason, 'running')
   assert.equal(emptyDispatchFunnel().roundNo, 0)
-})
-
-// ============================================================================
-// 5. Scheduler contract: 7 planned, 1 dry step -> the other 6 still run
-// ============================================================================
-
-/**
- * Minimal deterministic scheduler slice: expands trials, fills slots round-robin, completes the
- * dispatched step (dry steps produce no evidence), and re-plans. Mirrors the execution contract
- * without an LLM, Docker or HTTP.
- */
-function simulateDispatch(input: {
-  steps: FakeStep[]
-  concurrency: number
-  dryStepIds?: ReadonlySet<string>
-  stopAfterRounds?: number
-}) {
-  const queued = new Map(input.steps.map(step => [step.id, { ...step }]))
-  const dry = input.dryStepIds ?? new Set<string>()
-  const dispatcher = new FrontierDispatcher({ controller: new FrontierWaveController() })
-  const dispatched: string[] = []
-  let stopReason = 'continue'
-  let remainingReady = 0
-  let rounds = 0
-  const maxRounds = input.stopAfterRounds ?? 50
-  for (; rounds < maxRounds; rounds += 1) {
-    const live = [...queued.values()]
-    for (const expansion of planMultiTrialExpansion({ steps: live, concurrency: input.concurrency })) {
-      expansion.step.trialGroupId = `trial-${expansion.step.id}`
-    }
-    const ready = [...queued.values()].filter(step => step.status === 'ready')
-    remainingReady = ready.length
-    const slots = Math.max(0, input.concurrency - [...queued.values()].filter(step => step.status === 'running').length)
-    const plan = dispatcher.dispatch(ready, slots)
-    for (const step of plan.ordered) {
-      const liveStep = queued.get(step.id)!
-      liveStep.status = 'running'
-      dispatched.push(liveStep.id)
-    }
-    if (plan.ordered.length === 0) {
-      const evaluation = evaluateDispatchStop({
-        decision: 'stop', reason: 'diminishing_returns', remainingReady, freeSlots: slots,
-      })
-      stopReason = evaluation.decision === 'stop' ? evaluation.stopReason : 'continue'
-      if (evaluation.decision === 'stop') break
-    }
-    // Immediate completion: dry steps record nothing; the rest would submit specs (out of scope).
-    for (const step of queued.values()) {
-      if (step.status === 'running') step.status = 'complete'
-    }
-    void dry
-  }
-  return { dispatched, stopReason, remainingReady, rounds }
-}
-
-test('7 planned steps with 1 dry step dispatch the other 6 before an empty queue may stop', () => {
-  const steps = Array.from({ length: 7 }, (_, index) => planStep(index + 1, { priority: 100 }))
-  const result = simulateDispatch({ steps, concurrency: 6, dryStepIds: new Set(['step-3']) })
-  assert.equal(result.dispatched.length, 7, 'one dry step must not cost the other six their slot')
-  assert.equal(new Set(result.dispatched).size, 7)
-  assert.equal(result.stopReason, 'dry_rounds', 'the queue is only allowed to stop once it is empty')
-  assert.equal(result.remainingReady, 0)
-  assert.equal(result.rounds, 2, 'round 1 dispatches six, round 2 dispatches the seventh, round 3 is dry')
-})
-
-test('19 planned steps with 6 slots dispatch all 19 distinct hypotheses when dry steps exist', () => {
-  const steps = Array.from({ length: 19 }, (_, index) => planStep(index + 1, { priority: 100 }))
-  const result = simulateDispatch({ steps, concurrency: 6, dryStepIds: new Set(['step-1', 'step-9']) })
-  assert.equal(new Set(result.dispatched).size, 19)
-  assert.equal(result.stopReason, 'dry_rounds')
-  assert.equal(result.remainingReady, 0)
-})
-
-test('a fully dry queue stops without dispatching duplicates of the same hypothesis', () => {
-  const steps = [planStep(1, { priority: 100 }), planStep(2, { priority: 96 }), planStep(3, { priority: 90 })]
-  const result = simulateDispatch({ steps, concurrency: 6, dryStepIds: new Set(steps.map(step => step.id)) })
-  assert.deepEqual(result.dispatched.sort(), ['step-1', 'step-2', 'step-3'])
-  assert.equal(result.stopReason, 'dry_rounds')
-  assert.equal(result.remainingReady, 0)
 })
 
 // ============================================================================

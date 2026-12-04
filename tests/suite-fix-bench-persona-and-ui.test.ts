@@ -41,8 +41,6 @@ import {
   validateCallerHeaders,
 } from '../src/server/boundary/transport/request-admission.ts'
 import type { BrokerAuthMutation } from '../src/server/boundary/transport/request-admission.ts'
-import { Execution } from '../src/server/execution.ts'
-import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { classifyPersonaMetadata, classifyPersonaPrivilege } from '../src/server/persona-privilege.ts'
 import { buildProofReceipt, verifyReceipt } from '../src/server/proof-receipt.ts'
 import type { ImpactStep } from '../src/server/proof-receipt.ts'
@@ -54,10 +52,8 @@ import {
   resolveCredentialsDir,
   saveModelProfile,
 } from '../src/server/runtime/llm/model-settings.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { modelProfiles } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
@@ -420,8 +416,6 @@ describe('multi-tenant persona classification, privilege-ordered pairing, and pe
    * Fast hermetic guards for the multi-tenant persona & grey-box OpenAPI fidelity fixes:
    *   F1 `classifyPersonaMetadata`: multi-tenant memberships win over a single-tenant `privilege` field;
    *      non-tenant `[slug=...]` / `id=` annotations never become tenants or memberships.
-   *   F3 `assignmentBriefForStep`: variant actor follows explicit step tag / last-hop actor, then low-priv rank
-   *      order (no forced different-tenant pick).
    *   F4 JSON login `extraBodyFields` for multi-membership personas.
    *   (The multihop-runner F4 tenant-selection and F5 `briefingToOpenApi*` guards were retired with
    *   `scripts/benchmark-multihop.ts` in Benchmarks v2 P2.)
@@ -498,84 +492,6 @@ describe('multi-tenant persona classification, privilege-ordered pairing, and pe
       const allAdminWithSlug = classifyPersonaPrivilege('ops', 'admin [memberships=admin:org_a,owner:org_b; slug=acme] (org_a)')
       assert.equal(allAdminWithSlug.tier, 'elevated')
       assert.deepEqual(allAdminWithSlug.tenants, ['org_a', 'org_b'])
-    })
-  })
-
-  function stubBackend(): WorkerBackend {
-    const ast = (req: { engine: string; repo: string; file: string; startLine: number; endLine: number }) => ({
-      verified: false, engine: req.engine, repo: req.repo, file: req.file,
-      startLine: req.startLine, endLine: req.endLine, matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1,
-    })
-    return {
-      async run() { return { exitCode: 0, stdout: '{}', stderr: '', outputs: {} } },
-      async verifyStaticAst(_aid, req) { return ast(req) as never },
-      async openSession(): Promise<WorkerSession> {
-        return {
-          stage: async name => `/evidence/${name}`,
-          exec: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
-          analyze: async () => ({ ok: true }),
-          sast: async req => ({ repo: req.repo, enginesRun: [], engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 }),
-          runScript: async req => ({ runtime: req.runtime, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false }),
-          verifyStaticAst: async req => ast(req) as never,
-          close: async () => undefined,
-        }
-      },
-    }
-  }
-
-  describe('F3: privilege-ordered control/variant pairing', () => {
-    test('variant follows explicit step tag, then last-hop actor, then low-priv order (no forced tenant swap)', async t => {
-      const { storage } = makeStore(t, 'kovo-fix-persona-gb-')
-      const { runId, run } = await setupApprovedRun(storage, { seeds: [API_ORIGIN], tier: 2 })
-      const asset = run.candidates.find(c => run.approved.includes(c.id))!
-      storage.updateRun(runId, { status: 'running', phase: 'investigation' })
-      const engine = new Execution(storage, { backend: stubBackend() })
-      t.after(() => engine.stop())
-      const { reconPlanner } = engine as unknown as { reconPlanner: ExecReconPlanner }
-      const worker = storage.makeWorker(run, 'investigation', asset, 'Seed', 'Seed', { sourceOrigins: [API_ORIGIN] })
-      const personas = [
-        { handle: 'member_a', roleLabel: 'member (org_a)' },
-        { handle: 'viewer_a2', roleLabel: 'viewer (org_a)' },
-        { handle: 'member_b', roleLabel: 'member (org_b)' },
-        { handle: 'admin_a', roleLabel: 'admin (org_a)' },
-      ]
-      const brief = (step: ReturnType<typeof storage.addChainStep>, parentFacts: Parameters<ExecReconPlanner['assignmentBriefForStep']>[0]['parentFacts']) => {
-        const json = reconPlanner.assignmentBriefForStep({
-          run, step, targetOrigins: [API_ORIGIN], personas, parentFacts, confirmed: [], detLeads: [], maxTurns: 12,
-        })
-        assert.ok(json)
-        return (JSON.parse(json!) as { proofObligation?: { controlPersona?: string; variantPersona?: string } }).proofObligation
-      }
-      const addHopFact = (hopId: string, persona?: string) => {
-        const hop = {
-          hopId, roundNo: 1, hopIndex: 1, artifactKind: 'leaked_id', artifactRef: 'order_9',
-          origin: API_ORIGIN, endpoint: '/api/orders/9', method: 'GET', ...(persona ? { persona } : {}),
-          verified: true, evidenceIds: [], factIds: [], summary: 'Observed order_9 at GET /api/orders/9',
-        }
-        return storage.addFact(run, worker, {
-          kind: 'note', origin: API_ORIGIN,
-          summary: `ChainHop r1 (leaked_id): order_9 at GET /api/orders/9`,
-          data: { kind: 'chain_hop', subkind: 'chain_hop', roundNo: 1, hopId, artifactKind: hop.artifactKind, artifactRef: hop.artifactRef, verified: true, endpoint: hop.endpoint, method: hop.method, ...(persona ? { persona } : {}), hop },
-          sourceOrigins: [API_ORIGIN],
-        })
-      }
-      const anonHopFact = addHopFact('hop-f3-anon')
-      const hopFact = addHopFact('hop-f3-1', 'admin_a')
-      const base = { category: 'broken-access-control', skills: ['bola-bfla'], targetAssetIds: [asset.id], sourceOrigins: [API_ORIGIN] }
-
-      const plain = brief(storage.addChainStep(run, { ...base, title: 'BOLA read', hypothesis: 'Verify GET /api/orders/9 enforces ownership', dependsOnFactIds: [anonHopFact.id] }), [anonHopFact])
-      assert.ok(plain)
-      const control = plain!.controlPersona
-      // Universal ladder (fix-persona-spine): ordinary `member` is `standard` (rank 1), strictly above lowest-tier viewer/guest/outsider (rank 0).
-      assert.equal(control, 'viewer_a2')
-      assert.equal(plain!.variantPersona, 'member_a', 'rank order picks the next low-priv persona (same tenant allowed, never forced to org_b)')
-
-      const lastHop = brief(storage.addChainStep(run, { ...base, title: 'BOLA follow-up', hypothesis: 'Reuse order_9 from hop 1', dependsOnFactIds: [hopFact.id] }), [hopFact])
-      assert.equal(lastHop?.controlPersona, control)
-      assert.equal(lastHop?.variantPersona, 'admin_a', 'last-hop actor hint selects the variant')
-
-      const tagged = brief(storage.addChainStep(run, { ...base, title: 'BOLA tagged', hypothesis: '[acting_persona=member_b] Reuse order_9', dependsOnFactIds: [hopFact.id] }), [hopFact])
-      assert.equal(tagged?.variantPersona, 'member_b', 'explicit step tag beats the last-hop hint')
     })
   })
 

@@ -1,8 +1,5 @@
 
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
@@ -12,8 +9,6 @@ import {
   extractSiblingVerbCandidates,
   probeSiblingVerbCandidates,
 } from '../src/server/discovery/providers/phase0-sibling-verbs.ts'
-import { Execution } from '../src/server/execution.ts'
-import type { InvariantHypothesis, SynthesizeInvariantsResult } from '../src/server/invariant-synthesizer.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
@@ -24,221 +19,11 @@ import {
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { confirmedCategoryFamily } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { canonicalPlannerDedupeFamily, classifyRepoDirTier, resolveWave1MultiOriginFallback, selectBalancedRepoSourceCandidates } from '../src/server/orchestration/planner/exec-recon-multiorigin.ts'
-import {
-  plannerDedupeTupleKey,
-  resolveRepoOriginAffinity,
-} from '../src/server/orchestration/planner/exec-recon-planner.ts'
-import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { classifyHostTier } from '../src/server/runtime/agent/agent-session.ts'
-import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 
 // Consolidated from tests/m2-planner-origin-dedup.test.ts.
 describe('planner origin affinity, confirmed-step dedup, and stem balance', () => {
-  /**
-   * M2 R5 Planner Origin Affinity, Confirmed-Step Dedup, Flat Stem Balance, and Wave-1 Floor Tests.
-   *
-   * Covers (100% generic synthetic fixtures — zero app/route/persona hardcoding):
-   *  1. Single-monorepo & partial-mount multi-origin route affinity (`resolveRepoOriginAffinity`
-   *     Pass 2 + `promoteInvariantHypothesesToWave1ChainSteps` route-level matching ahead of
-   *     whole-repo binding + cross-service sibling active origin preservation).
-   *  2. Authz-alias planner dedupe family canonicalization (`canonicalPlannerDedupeFamily`).
-   *  3. Flat `src/<service>*` service-stem bucket splitting (`selectBalancedRepoSourceCandidates`),
-   *     route-verified per-origin Wave-1 coverage floor at `>= whiteBoxCapPriority` that is NOT
-   *     satisfied merely by listing an origin without probing routes on it, and per-origin grey-box
-   *     fallback seeding with recorded API dependencies (`buildWave1UncoveredOriginFallbackSteps`).
-   */
-
-  const API_ORIGIN = 'https://core-api.synth.invalid'
-  const EDGE_ORIGIN = 'https://edge-gw.synth.invalid'
-  const PORTAL_ORIGIN = 'https://portal-ui.synth.invalid'
-
-  function stubBackend(): WorkerBackend {
-    return {
-      name: 'stub-m2-r5-planner-dedup',
-      async run() {
-        return { exitCode: 0, stdout: '{}', stderr: '', outputs: {} }
-      },
-    } as unknown as WorkerBackend
-  }
-
-  function makeBroker(): RequestBroker {
-    return new RequestBroker({
-      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
-      transport: async () => ({ status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' }),
-    })
-  }
-
-  function plannerOf(execution: Execution): ExecReconPlanner {
-    return (execution as unknown as { reconPlanner: ExecReconPlanner }).reconPlanner
-  }
-
-  function makeHyp(overrides: Partial<InvariantHypothesis> & { id: string }): InvariantHypothesis {
-    return {
-      kind: 'policy_asymmetry',
-      capabilityKind: 'policy_asymmetry',
-      promotionStatus: 'capability_only',
-      mode: 'white-box',
-      entity: 'resource',
-      surface: 'http',
-      severity: 'high',
-      score: 0.88,
-      summary: `Differential authorization check on ${overrides.targetRoute ?? '/api/v1/items'}`,
-      preconditions: ['two tenants'],
-      verificationHint: 'Compare control vs variant responses',
-      evidence: [],
-      ...overrides,
-    }
-  }
-
-  describe('1. Multi-origin single-monorepo route affinity & cross-service sibling preservation', () => {
-    test('resolveRepoOriginAffinity Pass 2 does NOT bind a single monorepo serving N origins to the highest-overlap origin', () => {
-      const origins = [API_ORIGIN, EDGE_ORIGIN, PORTAL_ORIGIN]
-      const singleMono = resolveRepoOriginAffinity({
-        approvedOrigins: origins,
-        repos: [{
-          repo: '/repos/unified-monorepo',
-          declaredRoutes: [
-            '/api/v1/orders/:id',
-            '/api/v1/billing/:id',
-            '/api/v1/workspaces/:id',
-            '/edge/webhooks/deliver',
-            '/portal/dashboard',
-          ],
-        }],
-        liveEndpoints: [
-          { origin: API_ORIGIN, pathTemplate: '/api/v1/orders/1', status: 200 },
-          { origin: API_ORIGIN, pathTemplate: '/api/v1/billing/2', status: 200 },
-          { origin: API_ORIGIN, pathTemplate: '/api/v1/workspaces/3', status: 200 },
-          { origin: EDGE_ORIGIN, pathTemplate: '/edge/webhooks/deliver', status: 200 },
-        ],
-      })
-      assert.equal(singleMono.length, 1)
-      assert.equal(singleMono[0]!.confidence, 'unmapped', 'single monorepo serving 3 origins must not whole-repo bind to 1 origin in Pass 2')
-      assert.equal(singleMono[0]!.origin, undefined)
-
-      // Partial mount (2 repos < 3 origins): repo spanning 2 live origins stays unmapped while single-origin repo still binds.
-      const partialMount = resolveRepoOriginAffinity({
-        approvedOrigins: origins,
-        repos: [
-          {
-            repo: 'multi-svc-bundle',
-            declaredRoutes: ['/api/v1/orders/:id', '/api/v1/billing/:id', '/edge/webhooks/deliver'],
-          },
-          {
-            repo: 'portal-only-svc',
-            declaredRoutes: ['/portal/dashboard', '/portal/profile'],
-          },
-        ],
-        liveEndpoints: [
-          { origin: API_ORIGIN, pathTemplate: '/api/v1/orders/1', status: 200 },
-          { origin: API_ORIGIN, pathTemplate: '/api/v1/billing/2', status: 200 },
-          { origin: EDGE_ORIGIN, pathTemplate: '/edge/webhooks/deliver', status: 200 },
-          { origin: PORTAL_ORIGIN, pathTemplate: '/portal/dashboard', status: 200 },
-        ],
-      })
-      const byRepo = new Map(partialMount.map(m => [m.repo, m]))
-      assert.equal(byRepo.get('multi-svc-bundle')?.confidence, 'unmapped', 'partial-mount repo matching >=2 live origins must stay unmapped')
-      assert.equal(byRepo.get('portal-only-svc')?.origin, PORTAL_ORIGIN, 'single-origin-only repo in partial mount still binds cleanly')
-    })
-
-    test('promoteInvariantHypothesesToWave1ChainSteps routes single-monorepo hypotheses by live route/fuzzy prefix without starving sibling origins and preserves siblings on cross-service chains', async (t) => {
-      const origins = [API_ORIGIN, EDGE_ORIGIN, PORTAL_ORIGIN]
-      const { storage } = makeStore(t, 'kovo-m2-r5-monorepo-')
-      const { runId, run } = await setupApprovedRun(storage, { seeds: origins, tier: 2 })
-      const exec = new Execution(storage, { broker: makeBroker(), backend: stubBackend(), deterministicSweep: false })
-      t.after(() => exec.stop())
-      const planner = plannerOf(exec)
-
-      // API origin has many live routes; edge & portal each have distinct routes.
-      for (const [origin, method, path, risk] of [
-        [API_ORIGIN, 'GET', '/api/v1/orders/:id', 92],
-        [API_ORIGIN, 'POST', '/api/v1/invoices/:id/approve', 90],
-        [API_ORIGIN, 'GET', '/api/v1/tenants/:id/members', 88],
-        [EDGE_ORIGIN, 'POST', '/edge/webhooks/deliver', 94],
-        [EDGE_ORIGIN, 'GET', '/edge/downloads/:id', 86],
-        [PORTAL_ORIGIN, 'POST', '/portal/exports/:id/trigger', 84],
-      ] as const) {
-        storage.upsertEndpoint({
-          runId,
-          scopeRevision: run.scopeRevision,
-          origin,
-          method,
-          pathTemplate: path,
-          riskScore: risk,
-          source: 'spa_crawl',
-        })
-      }
-
-      const synthesis: SynthesizeInvariantsResult = {
-        mode: 'white-box',
-        hypotheses: [
-          makeHyp({
-            id: 'hyp_edge_live',
-            entity: 'webhook',
-            targetRoute: 'POST /edge/webhooks/deliver',
-            location: { file: 'unified-monorepo/src/edge-service.ts', line: 24 },
-            summary: 'Webhook delivery endpoint skips signature verification',
-          }),
-          makeHyp({
-            id: 'hyp_portal_fuzzy',
-            entity: 'export',
-            targetRoute: 'POST /portal/exports',
-            location: { file: 'unified-monorepo/src/portal-service.ts', line: 41 },
-            summary: 'Portal export route lacks tenant ownership check',
-          }),
-          makeHyp({
-            id: 'hyp_api_live',
-            entity: 'order',
-            targetRoute: 'GET /api/v1/orders/:id',
-            location: { file: 'unified-monorepo/src/api-service.ts', line: 18 },
-            summary: 'Order fetch allows cross-tenant object read',
-          }),
-          makeHyp({
-            id: 'hyp_cross_service',
-            kind: 'trust_boundary_mismatch',
-            entity: 'boundary',
-            targetRoute: 'POST /edge/webhooks/deliver',
-            location: { file: 'unified-monorepo/src/edge-service.ts', line: 70 },
-            summary: 'Forwarded service token trusted across boundary without audience validation',
-          }),
-        ],
-        capabilitySeeds: [],
-      }
-
-      // Even if a coarse precomputed whole-repo mapping points the monorepo at API_ORIGIN,
-      // route-level liveOriginsByRoute + shared-monorepo guard must still bind edge & portal cleanly.
-      const createdIds = planner.promoteInvariantHypothesesToWave1ChainSteps(storage.run(runId), synthesis, {
-        mountedRepos: ['/repos/unified-monorepo'],
-        repoOriginMappings: [{
-          repo: '/repos/unified-monorepo',
-          root: 'unified-monorepo',
-          origin: API_ORIGIN,
-          confidence: 'live_route',
-          score: 98,
-          evidence: ['coarse whole-repo live_route binding to api'],
-        }],
-        maxSteps: 6,
-      })
-
-      assert.equal(createdIds.length, 4, 'all 4 monorepo hypotheses must be promoted')
-      const steps = storage.listChainSteps(runId, storage.run(runId).goalRevision)
-      const edgeStep = steps.find(s => s.hypothesis.includes('hyp_edge_live'))!
-      const portalStep = steps.find(s => s.hypothesis.includes('hyp_portal_fuzzy'))!
-      const apiStep = steps.find(s => s.hypothesis.includes('hyp_api_live'))!
-      const crossStep = steps.find(s => s.hypothesis.includes('hyp_cross_service'))!
-
-      assert.deepEqual(edgeStep.sourceOrigins, [EDGE_ORIGIN], 'edge route must bind to EDGE_ORIGIN, not API_ORIGIN')
-      assert.deepEqual(portalStep.sourceOrigins, [PORTAL_ORIGIN], 'portal fuzzy route must bind to PORTAL_ORIGIN, not API_ORIGIN')
-      assert.deepEqual(apiStep.sourceOrigins, [API_ORIGIN], 'api route must bind to API_ORIGIN')
-      assert.equal(crossStep.sourceOrigins[0], EDGE_ORIGIN, 'cross-service chain keeps matched route origin primary')
-      assert.deepEqual(
-        new Set(crossStep.sourceOrigins),
-        new Set(origins),
-        'cross-service trust_boundary_mismatch must preserve all sibling active origins',
-      )
-    })
-  })
 
   describe('2. Multi-origin / multi-hop / authz-alias confirmed-step dedup suppression', () => {
     test('canonicalPlannerDedupeFamily unifies all authz aliases without colliding with non-authz classes', () => {
@@ -261,10 +46,6 @@ describe('planner origin affinity, confirmed-step dedup, and stem balance', () =
           canonicalPlannerDedupeFamily(alias, confirmedCategoryFamily),
           'authz',
           `authz alias "${alias}" must normalize to "authz"`,
-        )
-        assert.equal(
-          plannerDedupeTupleKey(API_ORIGIN, '/api/v1/vault/obj_42', alias),
-          `${API_ORIGIN}\u0000/api/v1/vault/:id\u0000authz`,
         )
       }
 
@@ -311,139 +92,8 @@ describe('planner origin affinity, confirmed-step dedup, and stem balance', () =
 
 // Consolidated from tests/m2-wave1-multiorigin.test.ts.
 describe('multi-origin Wave-1 planning and source walk', () => {
-  /**
-   * Multi-Origin Wave-1 Planning & Source-Walk Unit Tests (`m2-wave1-multiorigin`):
-   *
-   * Verifies the 3 generic multi-origin Wave-1 fixes (zero app/route/persona hardcoding):
-   *  1. Multi-origin Grey-Box & single-monorepo invariant hypothesis preservation:
-   *     fuzzy path-prefix matching against all discovered endpoints across approved origins,
-   *     and highest-risk + sibling-origin fallback instead of silently dropping unmapped GB hypotheses
-   *     (while keeping explicitly unmapped sidecar repos in multi-repo WB mounts isolated).
-   *  2. Service-balanced BFS + round-robin repo source walk (`collectBoundedRepoSourceFiles` /
-   *     `selectBalancedRepoSourceCandidates`): prioritizes runtime dirs (`src/`, `server/`, `api/`,
-   *     `routes/`, `handlers/`, `services/`, `controllers/`) ahead of `docs/`/`tests/`/`fixtures/`/
-   *     `migrations/` and gives every service in a multi-service monorepo fair coverage within `maxFiles`.
-   *  3. Per-origin Wave-1 coverage guarantee: every reachable approved origin with discovered endpoints
-   *     gets a Wave-1 step (with sibling reachable origins and distinct `.host` titles for multi-port
-   *     local origins) even when `codeAuditStepsCreated > 0` or LLM threat model only covered a subset.
-   */
-
-  function stubBackend(): WorkerBackend {
-    return {
-      name: 'stub-m2-multiorigin',
-      async run() {
-        return { exitCode: 0, stdout: '{}', stderr: '', outputs: {} }
-      },
-    } as unknown as WorkerBackend
-  }
-
-  function makeBroker(): RequestBroker {
-    return new RequestBroker({
-      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
-      transport: async () => ({ status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' }),
-    })
-  }
-
-  function getPlanner(execution: Execution): ExecReconPlanner {
-    return (execution as unknown as { reconPlanner: ExecReconPlanner }).reconPlanner
-  }
-
-  function makeHyp(overrides: Partial<InvariantHypothesis> & { id: string }): InvariantHypothesis {
-    return {
-      kind: 'policy_asymmetry',
-      capabilityKind: 'policy_asymmetry',
-      promotionStatus: 'capability_only',
-      mode: 'grey-box',
-      entity: 'order',
-      surface: 'http',
-      severity: 'high',
-      score: 0.86,
-      summary: `Differential guard asymmetry on ${overrides.targetRoute ?? '/api/orders'}`,
-      preconditions: ['two tenants'],
-      verificationHint: 'Compare control vs variant access',
-      evidence: [],
-      ...overrides,
-    }
-  }
 
   describe('1. Multi-origin Grey-Box & monorepo Wave-1 hypothesis preservation', () => {
-    test('Grey-Box multi-origin hypotheses resolve via fuzzy path-prefix match and highest-risk multi-origin fallback without silent drops', async (t) => {
-      const portalOrigin = 'https://portal.synth.example'
-      const apiOrigin = 'https://api.synth.example'
-      const idpOrigin = 'https://auth.synth.example'
-      const origins = [portalOrigin, apiOrigin, idpOrigin]
-
-      const { storage } = makeStore(t, 'kovo-m2-gb-wave1-')
-      const { runId, run } = await setupApprovedRun(storage, { seeds: origins, tier: 2 })
-      const exec = new Execution(storage, { broker: makeBroker(), backend: stubBackend(), deterministicSweep: false })
-      t.after(() => exec.stop())
-      const planner = getPlanner(exec)
-
-      // Seed discovered endpoints across all 3 origins; apiOrigin has highest risk score (96).
-      storage.upsertEndpoint({
-        runId, scopeRevision: run.scopeRevision, origin: portalOrigin, method: 'GET',
-        pathTemplate: '/console/settings', riskScore: 60, source: 'spa_crawl',
-      })
-      storage.upsertEndpoint({
-        runId, scopeRevision: run.scopeRevision, origin: apiOrigin, method: 'POST',
-        pathTemplate: '/api/v1/ledger/transfers/:id/release', riskScore: 96, source: 'openapi',
-      })
-      storage.upsertEndpoint({
-        runId, scopeRevision: run.scopeRevision, origin: idpOrigin, method: 'POST',
-        pathTemplate: '/oauth2/federation/callback', riskScore: 84, source: 'spa_crawl',
-      })
-
-      const synthesis: SynthesizeInvariantsResult = {
-        mode: 'grey-box',
-        hypotheses: [
-          // Fuzzy path-prefix match: `/ledger/transfers` matches `/api/v1/ledger/transfers/:id/release` on apiOrigin
-          makeHyp({
-            id: 'hyp_gb_prefix_api',
-            entity: 'transfer',
-            targetRoute: 'POST /ledger/transfers',
-            summary: 'Batch release skips tenant ownership guard',
-          }),
-          // Fuzzy path-prefix match: `/oauth2/federation` matches `/oauth2/federation/callback` on idpOrigin
-          makeHyp({
-            id: 'hyp_gb_prefix_idp',
-            entity: 'federation',
-            targetRoute: 'POST /oauth2/federation',
-            summary: 'Token exchange accepts unverified state parameter',
-          }),
-          // Completely ambiguous GB hypothesis (no serviceOrigin, no host mention, no matching route prefix)
-          makeHyp({
-            id: 'hyp_gb_ambiguous',
-            kind: 'trust_boundary_mismatch',
-            entity: 'boundary',
-            summary: 'Downstream webhook consumer accepts unsigned replay across services',
-            targetRoute: undefined,
-          }),
-        ],
-        capabilitySeeds: [],
-      }
-
-      const createdIds = planner.promoteInvariantHypothesesToWave1ChainSteps(storage.run(runId), synthesis, {
-        maxSteps: 6,
-      })
-
-      assert.equal(createdIds.length, 3, 'ALL 3 Grey-Box multi-origin hypotheses must be promoted (zero silent drops)')
-      const steps = storage.listChainSteps(runId, storage.run(runId).goalRevision)
-      const prefixApi = steps.find(s => s.hypothesis.includes('hyp_gb_prefix_api'))!
-      const prefixIdp = steps.find(s => s.hypothesis.includes('hyp_gb_prefix_idp'))!
-      const ambiguous = steps.find(s => s.hypothesis.includes('hyp_gb_ambiguous'))!
-
-      assert.deepEqual(prefixApi.sourceOrigins, [apiOrigin], 'fuzzy prefix must bind transfer hypothesis to apiOrigin')
-      assert.deepEqual(prefixIdp.sourceOrigins, [idpOrigin], 'fuzzy prefix must bind federation hypothesis to idpOrigin')
-      assert.equal(ambiguous.sourceOrigins[0], apiOrigin, 'ambiguous GB hypothesis must pick highest-risk origin first')
-      assert.deepEqual(
-        new Set(ambiguous.sourceOrigins),
-        new Set(origins),
-        'ambiguous GB hypothesis must bind all active approved origins so publicOrigins covers every service',
-      )
-
-      const skippedEvents = storage.eventsAfter(runId, 0, 50).filter(e => e.kind === 'invariants.unmapped_origin_skipped')
-      assert.equal(skippedEvents.length, 0, 'zero unmapped_origin_skipped telemetry should be emitted when all GB hypotheses are preserved')
-    })
 
     test('resolveWave1MultiOriginFallback keeps empty approvedList unmapped and isolates explicitly unmapped multi-repo mounts', () => {
       const emptyRes = resolveWave1MultiOriginFallback({
@@ -535,77 +185,6 @@ describe('multi-origin Wave-1 planning and source walk', () => {
       assert.equal(counts.get('services/beta'), 6)
       assert.equal(counts.get('services/gamma'), 6)
       assert.equal(counts.get('services/delta'), 6)
-    })
-
-    test('end-to-end async collectBoundedRepoSourceFiles (via seedCapabilityLedgerInvariants) covers all services in an oversized monorepo', async (t) => {
-      const tmpRepoBase = mkdtempSync(join(tmpdir(), 'kovo-m2-bfs-walk-'))
-      t.after(() => rmSync(tmpRepoBase, { recursive: true, force: true }))
-
-      const monoRoot = join(tmpRepoBase, 'monorepo')
-      // Create 100 docs + 100 fixtures + 140 files in early services/a-first + 4 files in services/z-last (well over maxFiles=160)
-      mkdirSync(join(monoRoot, 'docs'), { recursive: true })
-      mkdirSync(join(monoRoot, 'fixtures'), { recursive: true })
-      mkdirSync(join(monoRoot, 'services/a-first/src/routes'), { recursive: true })
-      mkdirSync(join(monoRoot, 'services/m-middle/src/handlers'), { recursive: true })
-      mkdirSync(join(monoRoot, 'services/z-last/src/routes'), { recursive: true })
-
-      for (let i = 0; i < 90; i += 1) {
-        writeFileSync(join(monoRoot, 'docs', `guide_${i}.ts`), `export const guide${i} = ${i}\n`)
-        writeFileSync(join(monoRoot, 'fixtures', `seed_${i}.ts`), `export const seed${i} = ${i}\n`)
-      }
-      for (let i = 0; i < 140; i += 1) {
-        writeFileSync(
-          join(monoRoot, 'services/a-first/src/routes', `r_${String(i).padStart(3, '0')}.ts`),
-          `import express from 'express'\nconst r = express.Router()\nr.get('/api/a/item_${i}', requireAuth, (_req, res) => res.json({ ok: true }))\n`,
-        )
-      }
-      // Distinctive policy-asymmetry pair in m-middle (protected GET vs unguarded POST batch)
-      writeFileSync(
-        join(monoRoot, 'services/m-middle/src/handlers/shipments.ts'),
-        [
-          "import express from 'express'",
-          'const router = express.Router()',
-          "router.get('/api/shipments/:id', requireAuth, requireRole('admin'), (req, res) => res.json({ id: req.params.id }))",
-          "router.post('/api/shipments/export', (req, res) => res.json({ exported: true }))",
-          'export default router',
-        ].join('\n'),
-      )
-      // Distinctive policy-asymmetry pair in z-last
-      writeFileSync(
-        join(monoRoot, 'services/z-last/src/routes/invoices.ts'),
-        [
-          "import express from 'express'",
-          'const router = express.Router()',
-          "router.get('/api/invoices/:id', requireAuth, requireRole('admin'), (req, res) => res.json({ id: req.params.id }))",
-          "router.post('/api/invoices/export', (req, res) => res.json({ exported: true }))",
-          'export default router',
-        ].join('\n'),
-      )
-
-      const { storage } = makeStore(t, 'kovo-m2-mono-walk-')
-      const origins = ['https://alpha.synth.example', 'https://middle.synth.example', 'https://last.synth.example']
-      const { runId } = await setupApprovedRun(storage, { seeds: origins, tier: 2 })
-      const exec = new Execution(storage, { broker: makeBroker(), backend: stubBackend(), deterministicSweep: false })
-      t.after(() => exec.stop())
-      const planner = getPlanner(exec)
-
-      const seeded = await planner.seedCapabilityLedgerInvariants(storage.run(runId), {
-        reposDir: tmpRepoBase,
-        mountedRepos: ['/repos/monorepo'],
-        approvedOrigins: new Set(origins),
-        promoteWave1Chains: true,
-      })
-
-      const allLocations = seeded.synthesis.hypotheses.map(h => h.location?.file ?? '')
-      const allText = seeded.synthesis.hypotheses.map(h => `${h.location?.file ?? ''} ${h.targetRoute ?? ''} ${h.summary}`).join('\n')
-      assert.ok(
-        allLocations.some(f => f.includes('m-middle')) || allText.includes('shipments'),
-        `expected balanced BFS walk to reach services/m-middle despite 180 docs/fixtures + 140 a-first files; saw files: ${allLocations.join(', ')}`,
-      )
-      assert.ok(
-        allLocations.some(f => f.includes('z-last')) || allText.includes('invoices'),
-        `expected balanced BFS walk to reach services/z-last despite 180 docs/fixtures + 140 a-first files; saw files: ${allLocations.join(', ')}`,
-      )
     })
   })
 })

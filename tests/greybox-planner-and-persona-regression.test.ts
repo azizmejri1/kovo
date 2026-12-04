@@ -50,7 +50,6 @@ import {
 import { computeDynamicStepBudget } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { sortPersonasLowPrivFirst } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import {
-  buildGreyBoxOperationPersonaCoverage,
   normalizeHopEndpoint,
   type StructuredChainHopInput,
 } from '../src/server/orchestration/planner/greybox-coverage.ts'
@@ -176,7 +175,6 @@ describe('grey-box search-persona pinning and 28ms cancel', () => {
 // Consolidated from tests/fix-gb-bearer-hmac-and-search-persona.test.ts.
 describe('grey-box bearer/HMAC guidance and search persona', () => {
   const ORIGIN_API = 'https://api.example.invalid'
-  const ORIGIN_HOOK = 'https://hooks.example.invalid'
 
   function makeGrant(origin: string): Grant {
     return {
@@ -292,36 +290,6 @@ describe('grey-box bearer/HMAC guidance and search persona', () => {
       capabilityTier: 2,
     })
     assert.equal(sel.controlPersona?.handle, 'member_a', 'generic investigation prefers single-tenant member_a over dual_member')
-  })
-
-  test('Fix 2: greybox-coverage caps revoked/stale recommendations', () => {
-    // 2a) Coverage matrix caps revoked_stale to <=3 and <=20% when many ops exist
-    const ops: WorldGraphDeclaredOperation[] = [
-      { origin: ORIGIN_API, method: 'GET', pathTemplate: '/v1/events/stream', authRequirement: 'bearer' },
-      { origin: ORIGIN_API, method: 'POST', pathTemplate: '/v1/auth/tokens', authRequirement: 'bearer' },
-      { origin: ORIGIN_API, method: 'GET', pathTemplate: '/v1/search/projects', authRequirement: 'bearer' },
-      { origin: ORIGIN_API, method: 'GET', pathTemplate: '/v1/exports/ledger.csv', authRequirement: 'bearer' },
-      { origin: ORIGIN_API, method: 'PATCH', pathTemplate: '/v1/payouts/:id/rebind', authRequirement: 'bearer' },
-      { origin: ORIGIN_API, method: 'POST', pathTemplate: '/v1/payouts/:id/approve', authRequirement: 'bearer' },
-      { origin: ORIGIN_HOOK, method: 'POST', pathTemplate: '/v1/webhooks/settlement', authRequirement: 'hmac' },
-      ...Array.from({ length: 12 }, (_, i) => ({
-        origin: ORIGIN_API,
-        method: 'POST',
-        pathTemplate: `/v1/resources/${i}/update`,
-        authRequirement: 'bearer',
-      })),
-    ]
-    const personas = [
-      { handle: 'member_a', roleLabel: 'member (org_a)', tenantRef: 'org_a', privilege: 'member' },
-      { handle: 'revoked_a', roleLabel: 'revoked member (org_a)', tenantRef: 'org_a', privilege: 'revoked' },
-    ]
-    const cov = buildGreyBoxOperationPersonaCoverage({ declaredOperations: ops, personas, maxEntries: 20 })
-    const revRecommended = cov.uncoveredOperations.filter(e => e.recommendedPersonaTiers.includes('revoked_stale'))
-    assert.ok(revRecommended.length >= 2 && revRecommended.length <= 3, `revoked_stale recommendations capped to 2..3 (got ${revRecommended.length})`)
-    assert.ok(revRecommended.some(e => e.surfaceKind === 'stream_event'), 'stream_event retains revoked_stale')
-    assert.ok(revRecommended.some(e => e.surfaceKind === 'auth_token'), 'auth_token retains revoked_stale')
-    assert.match(cov.directive, /<=3/)
-
   })
 
   test('Fix 3: request-admission bearer ergonomics + hmac_sign/CSV/bearer proof-obligation guidance', () => {

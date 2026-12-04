@@ -399,7 +399,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "c5940fee27416aa94a64bca3511b3263f39c44bcb4f698479233d7c90085b02c"
+      "astFingerprint": "6ec1281682c686e96907c702f0f197ae088ba7b694fa757b905b6668af805f31"
     },
     {
       "from": "src/server/exec-recon-multiorigin.ts",
@@ -431,7 +431,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "0ec5072e70002dc52af4861664456346fc05981ad3a81f35201e0b2f4e5a171f"
+      "astFingerprint": "3a26588087bf200cc0a2688625a6592ee1de7b6c179a9ee33337e5737fcc6d7c"
     },
     {
       "from": "src/server/exec-worker-runner.ts",

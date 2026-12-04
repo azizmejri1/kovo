@@ -39,22 +39,12 @@ import {
 import type { Finding, ReportBody } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import {
-  CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
-  CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
-  classifyDispatchLane,
-  DET_LEAD_CONCURRENT_CAP,
   Execution,
-  isDetLeadDispatchStep,
   percentile,
-  planAssignmentBudget,
-  planRoundRobinDispatch,
   PROVIDER_STALL_TURN_MS,
   resolvePhaseRequestBudgets,
-  SINGLE_STEP_ASSIGNMENT_MAX_TURNS,
-  SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
   summarizeTurnLatencies,
 } from '../src/server/execution.ts'
-import type { DispatchLaneStep } from '../src/server/execution.ts'
 import {
   assertAssignmentBriefSize,
   ASSIGNMENT_BRIEF_MAX_BYTES,
@@ -70,133 +60,11 @@ import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 // Consolidated from tests/v6-phaseb-dispatch.test.ts.
 describe('Phase-B dispatch policy', () => {
   /**
-   * v6 Phase B F2 — dispatch policy tests.
-   *
-   * The Phase-B diagnosis found that four det_lead upgrade steps (priority 88) consumed 80% of the
-   * agentic wall clock while 8/11 unconfirmed target classes never ran. These tests pin the two
-   * independent fixes:
-   *
-   *  1. leads are contract-detected and capped (`DET_LEAD_CONCURRENT_CAP`);
-   *  2. the scheduler fills slots round-robin with a hard concurrent-lead cap, so no category starves.
-   *
-   * All fixtures are generic/synthetic: no benchmark/app/route/seed literals.
+   * v6 Phase B F2 — assignment brief size contract (the round-robin lead-cap dispatch tests were
+   * deleted with the dead v8 frontier dispatcher). All fixtures are generic/synthetic.
    */
 
-    const origin = 'https://app.example.invalid'
-
-  function step(overrides: Partial<DispatchLaneStep> & Pick<DispatchLaneStep, 'id'>): DispatchLaneStep {
-    return {
-      seq: Number(overrides.id.replace(/\D/g, '')) || 1,
-      priority: 70,
-      title: `Investigate ${overrides.id}`,
-      category: 'broken-access-control',
-      hypothesis: 'Probe the named route for a differential.',
-      skills: [],
-      dependsOnFactIds: [],
-      dependsOnStepIds: [],
-      sourceOrigins: [origin],
-      ...overrides,
-    }
-  }
-
-  function lead(id: string, priority = 96): DispatchLaneStep {
-    return step({
-      id,
-      priority,
-      title: `det_lead upgrade · authz_matrix DELETE /api/items/:id (${id})`,
-      hypothesis: 'The deterministic floor observed an unproven authz_matrix signal at DELETE /api/items/:id.',
-    })
-  }
-
-  // ============================================================================
-  // 1. Lead priority + lead detection
-  // ============================================================================
-
-  test('concurrent lead cap is two', () => {
-    assert.equal(DET_LEAD_CONCURRENT_CAP, 2)
-  })
-
-  test('lead detection is contract-based, not priority-based', () => {
-    assert.equal(isDetLeadDispatchStep(lead('step-1')), true)
-    assert.equal(isDetLeadDispatchStep(step({ id: 'step-2', title: 'Cross-persona BOLA/IDOR matrix' })), false)
-    assert.equal(classifyDispatchLane(lead('step-1')), 'lead')
-  })
-
-  // ============================================================================
-  // 2. Round-robin dispatch
-  // ============================================================================
-
-  test('4 leads and 6 slots: at most 2 leads, at least 4 class/route assignments', () => {
-    const steps = [
-      lead('lead-1'), lead('lead-2'), lead('lead-3'), lead('lead-4'),
-      step({ id: 'route-1', priority: 92 }),
-      step({ id: 'route-2', priority: 88 }),
-      step({ id: 'wf-1', title: 'Checkout workflow state transition bypass', category: 'business-logic' }),
-      step({ id: 'biz-1', title: 'Seat quantity invariant on billing', category: 'business-logic' }),
-      step({ id: 'race-1', title: 'Race the credit redemption endpoint', category: 'business-logic' }),
-      step({ id: 'chain-1', title: 'Chain stored canary into admin render', dependsOnStepIds: ['route-1'] }),
-    ]
-    const plan = planRoundRobinDispatch(steps, 6, { leadCap: DET_LEAD_CONCURRENT_CAP })
-    assert.equal(plan.ordered.length, 6)
-    assert.ok(plan.selectedByLane.lead <= DET_LEAD_CONCURRENT_CAP)
-    const nonLead = plan.ordered.filter(candidate => !isDetLeadDispatchStep(candidate)).length
-    assert.ok(nonLead >= 4, `expected at least 4 class/route assignments, got ${nonLead}`)
-    assert.ok(plan.deferredLeads >= 2)
-  })
-
-  test('active leads consume the cap before new leads are scheduled', () => {
-    const steps = [
-      lead('lead-1'), lead('lead-2'), lead('lead-3'),
-      step({ id: 'route-1' }), step({ id: 'route-2' }), step({ id: 'route-3' }), step({ id: 'route-4' }),
-    ]
-    const plan = planRoundRobinDispatch(steps, 4, { leadCap: DET_LEAD_CONCURRENT_CAP, activeLeadCount: 1 })
-    assert.equal(plan.selectedByLane.lead, 1)
-    assert.equal(plan.ordered.filter(candidate => !isDetLeadDispatchStep(candidate)).length, 3)
-  })
-
-  test('no ready class/route step starves while a lead beyond the cap is deferred', () => {
-    const steps = [lead('lead-1'), lead('lead-2'), lead('lead-3'), lead('lead-4'), step({ id: 'route-1', priority: 99 }), step({ id: 'race-1', title: 'Concurrent refund race' })]
-    const plan = planRoundRobinDispatch(steps, 4, { leadCap: DET_LEAD_CONCURRENT_CAP })
-    assert.equal(plan.selectedByLane.lead, 2)
-    assert.deepEqual(plan.ordered.filter(candidate => candidate.id.startsWith('route') || candidate.id.startsWith('race')).map(candidate => candidate.id).sort(), ['race-1', 'route-1'])
-    assert.equal(plan.deferredLeads, 2)
-  })
-
-  test('leads may overflow only when no non-lead ready step remains', () => {
-    const steps = [lead('lead-1'), lead('lead-2'), lead('lead-3'), step({ id: 'route-1' })]
-    const plan = planRoundRobinDispatch(steps, 4, { leadCap: DET_LEAD_CONCURRENT_CAP })
-    assert.equal(plan.selectedByLane.lead, 3)
-    assert.equal(plan.selectedByLane.route, 1)
-    assert.equal(plan.deferredLeads, 0)
-  })
-
-  test('round-robin is deterministic and input-order independent', () => {
-    const steps = [
-      lead('lead-1'), lead('lead-2'), lead('lead-3'), lead('lead-4'),
-      step({ id: 'route-1', priority: 80 }), step({ id: 'route-2', priority: 80 }),
-      step({ id: 'wf-1', title: 'Workflow transition skip' }),
-      step({ id: 'biz-1', title: 'Business invariant on quantity' }),
-      step({ id: 'race-1', title: 'Race condition on credits' }),
-      step({ id: 'chain-1', title: 'Chain second-order canary', dependsOnStepIds: ['route-1'] }),
-    ]
-    const forward = planRoundRobinDispatch(steps, 6, { leadCap: 2 })
-    const reversed = planRoundRobinDispatch([...steps].reverse(), 6, { leadCap: 2 })
-    assert.deepEqual(forward.ordered.map(candidate => candidate.id), reversed.ordered.map(candidate => candidate.id))
-    assert.deepEqual(forward.selectedByLane, reversed.selectedByLane)
-  })
-
-  test('semantic classes are classified and each lane gets a turn', () => {
-    const lanes = [
-      ['route', step({ id: 'r', title: 'Cross-persona read on invoices' })],
-      ['workflow', step({ id: 'w', title: 'Workflow approval bypass' })],
-      ['business_logic', step({ id: 'b', title: 'Seat quantity invariant' })],
-      ['race', step({ id: 'c', title: 'Double-spend race on credits' })],
-      ['chain', step({ id: 'ch', title: 'Chain the canary into admin render', dependsOnStepIds: ['x'] })],
-    ] as const
-    for (const [lane, candidate] of lanes) assert.equal(classifyDispatchLane(candidate), lane)
-    const plan = planRoundRobinDispatch(lanes.map(([, candidate]) => candidate), 5, { leadCap: 2 })
-    assert.deepEqual(plan.ordered.map(candidate => candidate.id).sort(), ['b', 'c', 'ch', 'r', 'w'])
-  })
+  const origin = 'https://app.example.invalid'
 
   // ============================================================================
   // 3. Assignment brief size assertion
@@ -435,78 +303,6 @@ describe('Phase-B assignment latency telemetry', () => {
    */
 
     const origin = 'https://app.example.invalid'
-
-  // ============================================================================
-  // 1. Assignment budget: single-step cap, chain exemption
-  // ============================================================================
-
-  test('budget: a standalone step gets a 90–120 s cap and a tight turn budget', () => {
-    const budget = planAssignmentBudget({
-      routes: ['/api/items/:id'],
-      parentEvidenceIds: [],
-      dependsOnStepIds: [],
-      baseMaxTurns: 25,
-      baseWallClockMs: 160_000,
-    })
-    assert.equal(budget.kind, 'single_step')
-    assert.equal(budget.maxTurns, SINGLE_STEP_ASSIGNMENT_MAX_TURNS)
-    assert.ok(budget.maxTurns <= 18, `single-step turns must stay bounded (got ${budget.maxTurns})`)
-    assert.equal(budget.wallClockMs, SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS)
-    assert.ok(budget.wallClockMs >= 90_000, 'cap must leave room for a real proof attempt')
-    assert.ok(budget.wallClockMs <= 120_000, 'cap must turn the slot over inside ~120 s')
-    assert.ok(PROVIDER_STALL_TURN_MS < budget.wallClockMs)
-  })
-
-  test('budget: breadth without parent evidence is still a standalone step', () => {
-    const wide = planAssignmentBudget({
-      routes: ['/a', '/b', '/c', '/d', '/e'],
-      parentEvidenceIds: [],
-      dependsOnStepIds: [],
-      baseMaxTurns: 30,
-      baseWallClockMs: 160_000,
-    })
-    assert.equal(wide.kind, 'single_step')
-    assert.equal(wide.maxTurns, SINGLE_STEP_ASSIGNMENT_MAX_TURNS)
-    assert.equal(wide.wallClockMs, SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS)
-  })
-
-  test('budget: a chain with parent evidence keeps the long cap', () => {
-    const chain = planAssignmentBudget({
-      routes: ['/api/items/:id', '/api/items/:id/history'],
-      parentEvidenceIds: ['fact-upstream'],
-      dependsOnStepIds: [],
-      baseMaxTurns: 25,
-      baseWallClockMs: 160_000,
-    })
-    assert.equal(chain.kind, 'chain')
-    assert.ok(chain.maxTurns >= 18, `chain turns must stay generous (got ${chain.maxTurns})`)
-    assert.ok(chain.wallClockMs >= CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS)
-    assert.ok(chain.wallClockMs <= CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS)
-    assert.ok(chain.wallClockMs > SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS + 20_000)
-    assert.ok(chain.maxTurns > SINGLE_STEP_ASSIGNMENT_MAX_TURNS)
-  })
-
-  test('budget: a step dependency also exempts a chain', () => {
-    const chain = planAssignmentBudget({
-      routes: [],
-      parentEvidenceIds: [],
-      dependsOnStepIds: ['step-parent'],
-      baseMaxTurns: 25,
-      baseWallClockMs: 140_000,
-    })
-    assert.equal(chain.kind, 'chain')
-  })
-
-  test('budget: the settlement nudge still fires at N-2 for every budget', () => {
-    for (const budget of [
-      planAssignmentBudget({ routes: ['/a'], parentEvidenceIds: [], dependsOnStepIds: [], baseMaxTurns: 25, baseWallClockMs: 160_000 }),
-      planAssignmentBudget({ routes: ['/a'], parentEvidenceIds: ['fact-1'], dependsOnStepIds: [], baseMaxTurns: 30, baseWallClockMs: 160_000 }),
-      planAssignmentBudget({ routes: ['/a'], parentEvidenceIds: [], dependsOnStepIds: [], baseMaxTurns: 8, baseWallClockMs: 60_000 }),
-    ]) {
-      assert.ok(budget.maxTurns >= 4)
-      assert.equal(budget.settlementTurn, budget.maxTurns - 2)
-    }
-  })
 
   // ============================================================================
   // 2. Provider-stall accounting

@@ -8,7 +8,7 @@
  *  3. `scripts/check-contract-change.ts` trailer enforcement on tunable constants
  *     (`*_DEFAULT`, `*_DEFAULTS` objects, `*_BUDGET`, `*_MS`) and gate/kernel `assert.*` numeric literals,
  *     including real temp git repos (warn-only dirty tree vs strict committed merge).
- *  4. `tests/v7-dispatch-funnel.test.ts` migration off `planRoundRobinDispatch` onto `FrontierDispatcher`.
+ *  4. `tests/v7-dispatch-funnel.test.ts` stays off the deleted v8 dispatchers (`planRoundRobinDispatch`, `FrontierDispatcher`).
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -423,9 +423,8 @@ test('checkGitRepo warns on uncommitted tunable edits, rejects un-trailered comm
 // 3. v7-dispatch-funnel.test.ts contract
 // ============================================================================
 
-test('tests/v7-dispatch-funnel.test.ts uses FrontierDispatcher and does not call planRoundRobinDispatch', () => {
+test('tests/v7-dispatch-funnel.test.ts does not reference the deleted v8 frontier dispatchers', () => {
   const src = readFileSync(join(REPO_ROOT, 'tests/v7-dispatch-funnel.test.ts'), 'utf8')
-  assert.ok(src.includes('FrontierDispatcher'), 'v7-dispatch-funnel must exercise FrontierDispatcher')
-  assert.ok(src.includes('FrontierWaveController'), 'v7-dispatch-funnel must instantiate FrontierWaveController')
+  assert.equal(src.includes('FrontierDispatcher'), false, 'v7-dispatch-funnel must not reference the deleted FrontierDispatcher')
   assert.equal(src.includes('planRoundRobinDispatch'), false, 'v7-dispatch-funnel must not reference dead planRoundRobinDispatch')
 })

@@ -2,32 +2,24 @@
 /**
  * R3-H-12 regression tests:
  * 1. Static lint banning synchronous `extractProgramGraph(` calls in `src/server/` production host
- *    paths (outside the worker script & `program-graph.ts` definition), ensuring zero sync repo-walk
- *    fs calls in `collectBoundedRepoSourceFiles`, and zero dynamic `new RegExp(` in `program-graph.ts`.
+ *    paths (outside the worker script & `program-graph.ts` definition) and zero dynamic `new RegExp(`
+ *    in `program-graph.ts`.
  * 2. Linear O(N) scaling of `extractProgramGraph` on 32 KB / 64 KB / 128 KB files packed with
  *    unterminated Express & FastAPI call-site openers (plus nested closed openers) while preserving
  *    valid cross-framework route extraction.
  * 3. Bounded, non-backtracking Traefik `Host(` / `PathPrefix(` and compose/ingress extraction in
  *    `mapServicesToOrigins` (plus worker-isolated `extractProgramGraphInWorker` parity).
- * 4. Async, non-blocking `ExecReconPlanner.seedCapabilityLedgerInvariants` (offloading to
- *    `extractProgramGraphInWorker` + async `fs.promises` with yields, reusing `staticSnapshot`).
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { describe, test } from 'node:test'
-import { Execution } from '../src/server/execution.ts'
-import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { extractProgramGraph, mapServicesToOrigins } from '../src/server/discovery/graph/program-graph.ts'
-import { buildStaticWorkspaceSnapshotInWorker } from '../src/server/static-workspace-snapshot.ts'
 import {
   closeSharedUntrustedComputePool,
   extractProgramGraphInWorker,
 } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
-import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -43,19 +35,6 @@ function makeRepeatFile(header: string, chunk: string, targetBytes: number): str
   const bodyBytes = Math.max(0, targetBytes - header.length)
   const count = Math.ceil(bodyBytes / chunk.length)
   return header + chunk.repeat(count).slice(0, bodyBytes)
-}
-
-function stubBackend(): WorkerBackend {
-  return {
-    name: 'stub-r3-graph-host',
-    async run() {
-      throw new Error('stub backend must not be invoked')
-    },
-  } as unknown as WorkerBackend
-}
-
-function getPlanner(execution: Execution): ExecReconPlanner {
-  return (execution as unknown as { reconPlanner: ExecReconPlanner }).reconPlanner
 }
 
 describe('R3-H-12 static lint: no synchronous extractProgramGraph in server host paths', () => {
@@ -124,30 +103,13 @@ describe('R3-H-12 static lint: no synchronous extractProgramGraph in server host
       `Found forbidden production callers of synchronous ProgramGraph wrappers:\n${legacySyncWrapperCallers.join('\n')}`,
     )
 
-    // Verify `exec-recon-planner.ts` routes through `extractProgramGraphInWorker` and uses async fs in `collectBoundedRepoSourceFiles`
+    // Verify `exec-recon-planner.ts` never calls synchronous `extractProgramGraph` (its v8 invariant-seeding caller was deleted).
     // W3-B move (scripts/path-moves.json): legacy `src/server/exec-recon-planner.ts` is a pure shim.
     const plannerSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-recon-planner.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
     assert.equal(
       /\bextractProgramGraph\b(?!InWorker)/.test(plannerSrc),
       false,
       'exec-recon-planner.ts must not import or call synchronous extractProgramGraph',
-    )
-    assert.match(
-      plannerSrc,
-      /\bextractProgramGraphInWorker\s*\(/,
-      'exec-recon-planner.ts must offload ProgramGraph extraction to extractProgramGraphInWorker',
-    )
-    assert.match(
-      plannerSrc,
-      /async\s+seedCapabilityLedgerInvariants\s*\(/,
-      'seedCapabilityLedgerInvariants must be async',
-    )
-    const collectMatch = /async\s+function\s+collectBoundedRepoSourceFiles\b[\s\S]*?\n\}/.exec(plannerSrc)
-    assert.ok(collectMatch, 'collectBoundedRepoSourceFiles must be an async function')
-    assert.equal(
-      /\b(?:existsSync|readdirSync|readFileSync|statSync|lstatSync)\b/.test(collectMatch[0]),
-      false,
-      'collectBoundedRepoSourceFiles must not use synchronous fs.*Sync APIs',
     )
 
     // Verify zero dynamic `new RegExp(` in `src/server/program-graph.ts`
@@ -324,102 +286,3 @@ describe('R3-H-12 bounded compose Host( / PathPrefix( extraction', () => {
   })
 })
 
-describe('R3-H-12 async seedCapabilityLedgerInvariants off the host event loop', () => {
-  test('seeds white-box Layer-2 capability-ledger invariants asynchronously without blocking the event loop and supports staticSnapshot reuse', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'kovo-r3-h12-seed-'))
-    t.after(async () => {
-      await closeSharedUntrustedComputePool()
-      rmSync(dir, { recursive: true, force: true })
-    })
-
-    // Populate a mounted repo with valid multi-service source + 25 adversarial 64 KB unterminated-opener files
-    mkdirSync(join(dir, 'app', 'services', 'api'), { recursive: true })
-    mkdirSync(join(dir, 'app', 'services', 'noise'), { recursive: true })
-
-    writeFileSync(
-      join(dir, 'app', 'services', 'api', 'routes.ts'),
-      [
-        'const app = express()',
-        "app.get('/api/v1/invoices/:id', requireAuth, requireTenant, getInvoice)",
-        "app.post('/api/v1/invoices/export', exportInvoices)",
-        "app.delete('/api/v1/invoices/:id', requireAuth, requireAdmin, deleteInvoice)",
-      ].join('\n'),
-      'utf8',
-    )
-    writeFileSync(
-      join(dir, 'app', 'docker-compose.yml'),
-      [
-        'services:',
-        '  api:',
-        '    build: ./services/api',
-        '    ports:',
-        '      - "4000:4000"',
-        '    labels:',
-        '      - "traefik.http.routers.api.rule=Host(`api.synth.test`)"',
-      ].join('\n'),
-      'utf8',
-    )
-    const hostilePayload = makeRepeatFile('const app = express()\n', "app.get('/api/unclosed', ", 64 * 1024)
-    for (let i = 0; i < 25; i += 1) {
-      writeFileSync(join(dir, 'app', 'services', 'noise', `hostile_${i}.ts`), hostilePayload, 'utf8')
-    }
-
-    const ORIGIN_API = 'https://api.synth.test'
-    const { storage } = makeStore(t, 'kovo-r3-h12-store-')
-    const { runId } = await setupApprovedRun(storage, { seeds: [ORIGIN_API], tier: 2 })
-    const run = storage.run(runId)
-
-    const execution = new Execution(storage, { backend: stubBackend(), maxDurationMs: 600_000 })
-    t.after(() => execution.stop())
-    const planner = getPlanner(execution)
-
-    // Probe event-loop responsiveness while async seedCapabilityLedgerInvariants runs
-    let ticks = 0
-    let maxLagMs = 0
-    let lastTick = performance.now()
-    const timer = setInterval(() => {
-      const now = performance.now()
-      const lag = now - lastTick
-      if (lag > maxLagMs) maxLagMs = lag
-      lastTick = now
-      ticks += 1
-    }, 5)
-
-    let result!: Awaited<ReturnType<ExecReconPlanner['seedCapabilityLedgerInvariants']>>
-    try {
-      const promise = planner.seedCapabilityLedgerInvariants(run, {
-        reposDir: dir,
-        mountedRepos: ['app'],
-        approvedOrigins: new Set([ORIGIN_API]),
-        promoteWave1Chains: true,
-      })
-      assert.ok(promise instanceof Promise, 'seedCapabilityLedgerInvariants must return a Promise')
-      result = await promise
-    } finally {
-      clearInterval(timer)
-    }
-
-    assert.equal(result.mode, 'white-box')
-    assert.ok(result.seededCount >= 1, `expected >= 1 white-box invariant seed, got ${result.seededCount}`)
-    assert.ok(ticks >= 1, `expected event-loop timer ticks during async seeding, got ${ticks}`)
-    assert.ok(maxLagMs < 250, `event-loop max lag during async seeding was ${maxLagMs.toFixed(1)}ms (expected < 250ms)`)
-
-    const ledgerNodes = storage.capabilityLedger(runId).listCapabilities()
-    assert.ok(ledgerNodes.length >= result.seededCount)
-    assert.ok(
-      ledgerNodes.every(n => n.promotionStatus === 'capability_only'),
-      'all seeded capability ledger nodes must remain strictly quarantined as capability_only',
-    )
-
-    // Reusing an already-extracted StaticWorkspaceSnapshot works with zero disk re-walk / zero worker re-parse
-    const snap = await buildStaticWorkspaceSnapshotInWorker(dir, { workerTimeoutMs: 10_000 })
-    const { runId: runId2 } = await setupApprovedRun(storage, { seeds: [ORIGIN_API], tier: 2 })
-    const snapResult = await planner.seedCapabilityLedgerInvariants(storage.run(runId2), {
-      staticSnapshot: snap,
-      approvedOrigins: new Set([ORIGIN_API]),
-      promoteWave1Chains: true,
-    })
-    assert.equal(snapResult.mode, 'white-box')
-    assert.ok(snapResult.seededCount >= 1, 'staticSnapshot reuse must still seed Layer-2 invariants accurately')
-  })
-})
