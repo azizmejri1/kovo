@@ -14,7 +14,7 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { diffSiblingGuards } from './sibling-guard-diff.ts'
-import { parseJsFile } from './static-route-js.ts'
+import { parseJsFile, type ParsedJsFacts, type TrpcNode, type TrpcObjectEntry } from './static-route-js.ts'
 import { parseGoFile, parsePyFile, parseSkill, parseSqlSignals } from './static-route-polyglot.ts'
 import type {
   FileLang, FnSummary, GuardRole, GuardScope, GuardStrength, JsFacts, MwRef, RawRoute, StaticAuthCall, StaticConfigSignal, StaticGuardRef,
@@ -133,8 +133,152 @@ function walkApp(absRoot: string, skipAbs: ReadonlySet<string>, maxFiles: number
 // ---- cross-file assembly ------------------------------------------------------------------------------------
 
 interface FileIndex {
-  readonly js: Map<string, JsFacts>
+  readonly js: Map<string, ParsedJsFacts>
   readonly fns: Map<string, Map<string, FnSummary>>
+}
+
+const MAX_TRPC_DEPTH = 16
+
+function followTrpcRest(
+  idx: FileIndex, file: string, node: TrpcNode, rest: readonly string[], visited: Set<string>, depth: number,
+): { file: string; node: TrpcNode } | undefined {
+  if (depth > MAX_TRPC_DEPTH) return undefined
+  if (node.kind === 'ref') return resolveTrpcNode(idx, file, [...node.chain, ...rest], visited, depth + 1)
+  if (rest.length === 0) return { file, node }
+  if (node.kind === 'object') {
+    const targetKey = rest[0]!
+    for (const entry of node.entries) {
+      if (entry.kind === 'prop' && entry.key === targetKey) {
+        return followTrpcRest(idx, file, entry.value, rest.slice(1), visited, depth + 1)
+      }
+      if (entry.kind === 'spread') {
+        const sp = followTrpcRest(idx, file, entry.value, [], new Set(visited), depth + 1)
+        if (sp) {
+          const hit = followTrpcRest(idx, sp.file, sp.node, rest, new Set(visited), depth + 1)
+          if (hit) return hit
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+function resolveTrpcExport(
+  idx: FileIndex, file: string, exported: string, rest: readonly string[], visited: Set<string>, depth: number,
+): { file: string; node: TrpcNode } | undefined {
+  if (depth > MAX_TRPC_DEPTH) return undefined
+  const facts = idx.js.get(file)
+  if (!facts) return undefined
+  const visitKey = `exp:${file}#${exported}.${rest.join('.')}`
+  if (visited.has(visitKey)) return undefined
+  visited.add(visitKey)
+  if (exported === '*') {
+    if (rest.length > 0) return resolveTrpcExport(idx, file, rest[0]!, rest.slice(1), visited, depth + 1)
+    const entries: TrpcObjectEntry[] = []
+    for (const [k, v] of facts.trpc.defs) if (k !== 'default') entries.push({ kind: 'prop', key: k, value: v })
+    for (const [k, re] of facts.reexports) if (re.file && !facts.trpc.defs.has(k)) entries.push({ kind: 'prop', key: k, value: { kind: 'ref', chain: [k], line: 1 } })
+    return entries.length > 0 ? { file, node: { kind: 'object', entries, explicitRouter: false } } : undefined
+  }
+  const name = exported === 'default' ? (facts.trpc.defs.has('default') ? 'default' : facts.defaultExport ?? 'default') : exported
+  const direct = facts.trpc.defs.get(name)
+  if (direct) return followTrpcRest(idx, file, direct, rest, visited, depth + 1)
+  const re = facts.reexports.get(name)
+  if (re?.file) return resolveTrpcExport(idx, re.file, re.imported, rest, visited, depth + 1)
+  for (const star of facts.starReexports) {
+    const r = resolveTrpcExport(idx, star, name, rest, visited, depth + 1)
+    if (r) return r
+  }
+  return undefined
+}
+
+function resolveTrpcNode(
+  idx: FileIndex, file: string, chain: readonly string[], visited: Set<string>, depth = 0,
+): { file: string; node: TrpcNode } | undefined {
+  if (depth > MAX_TRPC_DEPTH || chain.length === 0) return undefined
+  const facts = idx.js.get(file)
+  if (!facts) return undefined
+  const visitKey = `${file}#${chain.join('.')}`
+  if (visited.has(visitKey)) return undefined
+  visited.add(visitKey)
+  const root = rootName(chain), rest = chain.slice(1)
+  const local = facts.trpc.defs.get(root)
+  if (local) return followTrpcRest(idx, file, local, rest, visited, depth + 1)
+  const imp = facts.imports.get(root)
+  if (imp?.resolved) return resolveTrpcExport(idx, imp.resolved, imp.imported, rest, visited, depth + 1)
+  const re = facts.reexports.get(root)
+  if (re?.file) return resolveTrpcExport(idx, re.file, re.imported, rest, visited, depth + 1)
+  return undefined
+}
+
+/** Resolve modular tRPC routers, plain nested sub-routers, and cross-file imported procedures into full `trpc:<prefix>.<op>` routes. */
+function collectTrpcRoutes(idx: FileIndex): Array<{ appRel: string; route: RawRoute; extraFiles: readonly string[] }> {
+  const mounted = new Set<string>()
+  const markMounted = (originKey: string, file: string, node: TrpcNode, seen: Set<string>, depth: number): void => {
+    if (depth > MAX_TRPC_DEPTH) return
+    if (node.kind === 'object') {
+      if (node.routerNodeId) {
+        const rk = `${file}#${node.routerNodeId}`
+        if (rk !== originKey) mounted.add(rk)
+      }
+      for (const e of node.entries) markMounted(originKey, file, e.value, seen, depth + 1)
+    } else if (node.kind === 'merge') {
+      if (node.routerNodeId) {
+        const rk = `${file}#${node.routerNodeId}`
+        if (rk !== originKey) mounted.add(rk)
+      }
+      for (const r of node.refs) markMounted(originKey, file, r, seen, depth + 1)
+    } else if (node.kind === 'ref') {
+      const sk = `${file}#${node.chain.join('.')}`
+      if (seen.has(sk)) return
+      const nextSeen = new Set(seen); nextSeen.add(sk)
+      const target = resolveTrpcNode(idx, file, node.chain, new Set())
+      if (target) markMounted(originKey, target.file, target.node, nextSeen, depth + 1)
+    }
+  }
+  for (const [file, facts] of idx.js) {
+    for (const r of facts.trpc.explicitRouters) markMounted(`${file}#${r.id}`, file, r.node, new Set(), 0)
+  }
+  const out: Array<{ appRel: string; route: RawRoute; extraFiles: readonly string[] }> = []
+  const emit = (file: string, node: TrpcNode, prefix: string, trail: readonly string[], seen: Set<string>, depth: number): void => {
+    if (depth > MAX_TRPC_DEPTH) return
+    if (node.kind === 'procedure') {
+      if (!prefix) return
+      const p = node.proc
+      out.push({
+        appRel: p.file,
+        extraFiles: [...new Set(trail.filter(f => f !== p.file))],
+        route: {
+          kind: 'http_route', method: p.method, path: `trpc:${prefix}`, line: p.line, endLine: p.endLine, pos: p.pos,
+          receiver: 'trpc', mws: [...p.mws], routerGroup: 'trpc', signals: [], scopeOf: () => 'route',
+          ...(p.handler ? { handler: p.handler } : {}), ...(p.handlerRef ? { handlerRef: p.handlerRef } : {}),
+        },
+      })
+      return
+    }
+    if (node.kind === 'object') {
+      for (const e of node.entries) {
+        if (e.kind === 'spread') emit(file, e.value, prefix, trail, seen, depth + 1)
+        else emit(file, e.value, prefix ? `${prefix}.${e.key}` : e.key, trail, seen, depth + 1)
+      }
+      return
+    }
+    if (node.kind === 'merge') {
+      for (const r of node.refs) emit(file, r, prefix, trail, seen, depth + 1)
+      return
+    }
+    const sk = `${file}#${node.chain.join('.')}@${prefix}`
+    if (seen.has(sk)) return
+    const nextSeen = new Set(seen); nextSeen.add(sk)
+    const target = resolveTrpcNode(idx, file, node.chain, new Set())
+    if (target) emit(target.file, target.node, prefix, trail.includes(target.file) ? trail : [...trail, target.file], nextSeen, depth + 1)
+  }
+  for (const [file, facts] of idx.js) {
+    for (const r of facts.trpc.explicitRouters) {
+      if (mounted.has(`${file}#${r.id}`)) continue
+      emit(file, r.node, '', [file], new Set(), 0)
+    }
+  }
+  return out
 }
 
 /** Resolve a call chain from `file` to a (file, function) through local fns / imports / re-exports. */
@@ -288,12 +432,13 @@ function isWebhookRoute(path: string, ex: Expanded, guards: readonly StaticGuard
 function assembleRoute(
   idx: FileIndex, appRel: string, r: RawRoute, appId: string, cite: (f: string) => string, memo: Map<string, GuardCtx>,
   nextMw: { file: string; info: NonNullable<JsFacts['nextMiddleware']> } | undefined, globalGuards: readonly StaticGuardRef[],
+  extraFiles?: readonly string[],
 ): StaticRouteEntry {
-  const files = new Set<string>()
+  const files = new Set<string>(extraFiles)
   const guards: StaticGuardRef[] = []
   let path = r.path
   const facts = idx.js.get(appRel)
-  if (facts && r.receiver && r.kind === 'http_route') {
+  if (facts && r.receiver && r.receiver !== 'trpc' && r.kind === 'http_route') {
     const m = mountContext(idx, appRel, r.receiver, cite, 0, memo)
     guards.push(...m.guards); for (const f of m.files) files.add(f)
     path = joinPath(m.prefix, r.path)
@@ -362,7 +507,7 @@ export function buildStaticRouteMatrix(app: WorkspaceAppUnit, opts: StaticRouteM
   const fileSet = new Set(walk.files.filter(f => f.lang === 'js').map(f => f.appRel))
   const serverApp = app.frameworks.some(f => SERVER_FRAMEWORKS.has(f))
   const idx: FileIndex = { js: new Map(), fns: new Map() }
-  const raw: Array<{ appRel: string; route: RawRoute }> = []
+  const raw: Array<{ appRel: string; route: RawRoute; extraFiles?: readonly string[] }> = []
   const appSignals: StaticConfigSignal[] = []
   let parseErrors = 0
   for (const f of walk.files) {
@@ -380,6 +525,7 @@ export function buildStaticRouteMatrix(app: WorkspaceAppUnit, opts: StaticRouteM
       else raw.push({ appRel: f.appRel, route: parseSkill(f, cite(f.appRel)) })
     } catch { parseErrors += 1 }
   }
+  raw.push(...collectTrpcRoutes(idx))
   const memo = new Map<string, GuardCtx>()
   let nextMw: { file: string; info: NonNullable<JsFacts['nextMiddleware']> } | undefined
   for (const [file, facts] of idx.js) if (facts.nextMiddleware && facts.nextMiddleware.authNames.length > 0) { nextMw = { file, info: facts.nextMiddleware }; break }
@@ -390,7 +536,7 @@ export function buildStaticRouteMatrix(app: WorkspaceAppUnit, opts: StaticRouteM
     appSignals.push({ code: 'global_guard', file: cite(file), line: g.line, detail: g.name })
   }
   const routes = dedupeBy(
-    raw.map(({ appRel, route }) => assembleRoute(idx, appRel, route, app.appId, cite, memo, nextMw, globalGuards)),
+    raw.map(({ appRel, route, extraFiles }) => assembleRoute(idx, appRel, route, app.appId, cite, memo, nextMw, globalGuards, extraFiles)),
     r => `${r.kind}:${r.method}:${r.path}:${r.file}:${r.line}`,
   ).sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line))
   const routesByKind: Partial<Record<StaticRouteKind, number>> = {}
