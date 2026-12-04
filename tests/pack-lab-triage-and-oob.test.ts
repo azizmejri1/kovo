@@ -526,7 +526,7 @@ describe('floor-recipe wiring and legacy retirement (formerly v7-cut3c-retire)',
    * Cut 3c-1 & floor-recipe wiring tests:
    *  (a) The 3 newly wired recipe IDs (`redirect`, `browser_sink`, `injection_fingerprint`) validate
    *      against `floorRecipeEnvelopeSchema` and dispatch/verify cleanly through `floor-recipe-engine.ts`
-   *      (`retestPersistedRecipe` + `recipeSpecRecord`).
+   *      (`retestPersistedRecipe`).
    *  (b) All 5 retired legacy VM kinds (`dns_takeover`, `tls_audit`, `browser_dom`, `ws_chain`,
    *      `upload_probe`) fail closed with `verdict: 'dismissed'` and
    *      `reason: 'retired_legacy_spec_kind: use kovo_verify'` without touching transport/browser.

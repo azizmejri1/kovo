@@ -6,23 +6,18 @@
 import assert from 'node:assert/strict'
 import test, { describe } from 'node:test'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 
 import {
-  TYPED_RECIPE_ASSERTION,
   authProtocolTier1Decision,
   executeFloorRecipeById,
-  oobCanarySeam,
-  planFloorRecipe,
-  recipeSpecRecord,
   runAuthProtocolProofRecipe,
   runCacheDifferentialRecipe,
-  runPlannedRecipe,
   runRceProofRecipe,
   tier1HostSigner,
   tier1PrimitiveForRecipe,
 } from '../src/server/verify/floor/floor-recipe-engine.ts'
-import { LEGACY_UNWIRED_SPECKINDS, brokerFloorRecipeDeps, wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
+import { brokerFloorRecipeDeps, wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
+import type { FloorRecipeDeps } from '../src/server/verify/floor/floor-recipes.ts'
 import { assessBoundary } from '../src/server/oracle-invariants.ts'
 import { evaluateUniversalPrimitive } from '../src/server/v8-oracle-families.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
@@ -31,6 +26,9 @@ import { makeLabGrant } from './v4-tier-helpers.ts'
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
 const ORIGIN = 'http://127.0.0.1:41990'
+
+/** Fail-closed attribution assertion the retired floor planner stamped on typed recipe records. */
+const TYPED_RECIPE_ASSERTION = '{ controlPassed: false, confirmed: false, observed: "typed floor recipe: verdict owned by the recipe envelope", expected: "Tier-1 primitive and ProofReceipt verdict" }'
 
 const noJqBackend = {
   async run() {
@@ -61,8 +59,7 @@ function makeJwt(header: Record<string, unknown>, payload: Record<string, unknow
 }
 
 describe('Track D Cut 1: graduated floor recipes via Track A2 Tier-1 primitives', () => {
-  test('LEGACY_UNWIRED_SPECKINDS is empty and graduated classes map to Tier-1 primitives', () => {
-    assert.equal(LEGACY_UNWIRED_SPECKINDS.length, 0)
+  test('graduated classes map to Tier-1 primitives', () => {
     assert.equal(wiredRecipeForSpecKind('http_chain', 'mass_assignment'), 'persisted_mutation')
     assert.equal(wiredRecipeForSpecKind('http_chain', 'csrf'), 'persisted_mutation')
     assert.equal(wiredRecipeForSpecKind('http_chain', 'info_disclosure'), 'disclosure')
@@ -191,16 +188,11 @@ describe('Track D Cut 1: graduated floor recipes via Track A2 Tier-1 primitives'
       controlToken,
       controlJsonBody: { url: `http://127.0.0.1/${controlToken}` },
     }
-    const relayFor = (triggeredTokens: Set<string>, tsOffsetMs = 10) => oobCanarySeam({
-      origin: ORIGIN,
-      canaryBroker: {
-        checkCanary: (tok: string) => ({
-          triggered: triggeredTokens.has(tok),
-          hits: triggeredTokens.has(tok) ? [{ timestamp: new Date(Date.now() + tsOffsetMs).toISOString() }] : [],
-          detail: 'unit relay',
-        }),
-      } as unknown as CanaryBroker,
-    })
+    // Test-local host canary relay: only tokens in `triggeredTokens` are delivered, post-dating injection.
+    const relayFor = (triggeredTokens: Set<string>, tsOffsetMs = 10): NonNullable<FloorRecipeDeps['oob']> => async ({ token, injectedAtMs }) =>
+      triggeredTokens.has(token)
+        ? { id: `oob-${token.slice(0, 12)}`, callbackId: `oob:${token.slice(0, 16)}`, token, targetOrigin: ORIGIN, delivered: true, stage: 'immediate', receivedAtMs: Date.now() + tsOffsetMs, injectedAtMs: injectedAtMs ?? Date.now() }
+        : null
 
     // TP: only probe token observed on independent OOB relay
     const tp = await executeFloorRecipeById('oob_callback', args, brokerFloorRecipeDeps({ broker, grant, signal: AbortSignal.timeout(5_000), origin: ORIGIN, runId: 'run-d1-oob-tp', oob: relayFor(new Set([probeToken])) }))
@@ -215,29 +207,6 @@ describe('Track D Cut 1: graduated floor recipes via Track A2 Tier-1 primitives'
     // FP 2: control canary also fired on relay
     const fpControlFired = await executeFloorRecipeById('oob_callback', args, brokerFloorRecipeDeps({ broker, grant, signal: AbortSignal.timeout(5_000), origin: ORIGIN, runId: 'run-d1-oob-ctrl', oob: relayFor(new Set([probeToken, controlToken])) }))
     assert.equal(fpControlFired.result.confirmed, false)
-
-    // Planned recipe execution via runPlannedRecipe uses oobCanarySeam seamlessly
-    const plan = planFloorRecipe({
-      hypothesis: { intent: 'ssrf', probeClass: 'ssrf_canary', method: 'POST', pathAndQuery: '/api/fetch', endpoint: { origin: ORIGIN, pathTemplate: '/api/fetch', method: 'POST', params: [], riskScore: 80, source: 'openapi' }, risk: 80 } as never,
-      probe: { verdict: 'signal', probeClass: 'ssrf_canary', anomalies: [{ type: 'oob_canary', canaryToken: probeToken, controlToken }], details: {}, exchangeIds: [], requestsSent: 2, summary: 'ssrf signal' } as never,
-      specKind: 'http_chain',
-      vulnClass: 'ssrf',
-      personas: [],
-      candidateSpec: { steps: [{ role: 'control', request: { method: 'POST', pathAndQuery: '/api/fetch', jsonBody: { url: `http://127.0.0.1/${controlToken}` } } }, { role: 'probe', request: { method: 'POST', pathAndQuery: '/api/fetch', jsonBody: { url: `http://127.0.0.1/${probeToken}` } } }] },
-    })
-    assert.ok(plan && !plan.skipReason && plan.recipeId === 'oob_callback')
-    const plannedExec = await runPlannedRecipe({
-      plan,
-      hypothesis: { intent: 'ssrf', probeClass: 'ssrf_canary', method: 'POST', pathAndQuery: '/api/fetch', endpoint: { origin: ORIGIN, pathTemplate: '/api/fetch', method: 'POST' } } as never,
-      broker,
-      grant,
-      signal: AbortSignal.timeout(5_000),
-      runId: 'run-d1-oob-plan',
-      oob: async ({ token }) => token === probeToken ? { id: 'oob-evt-1', callbackId: 'oob:1', token, targetOrigin: ORIGIN, delivered: true, stage: 'immediate', receivedAtMs: Date.now() + 10, injectedAtMs: Date.now() } : null,
-    })
-    assert.equal(plannedExec.result.confirmed, true)
-    const specRec = recipeSpecRecord(plan, plannedExec)
-    assert.equal(specRec.spec.assertionsJq, TYPED_RECIPE_ASSERTION)
   })
 })
 
@@ -428,33 +397,8 @@ describe('Track D Cut 1: zero-jq Cut-3e runners via Track A2 Tier-1 primitives',
     assert.equal(fpCrossRoute.reason, 'control_and_variant_route_mismatch')
   })
 
-  test('R3-05 Opus soundness regressions (H1-H4, M1-M2): stale OOB hit, owner-as-probe disclosure, response-derived redirect canary, 200 nonce/error diff, anon-401+cookie bypass, and dynamic cache miss all fail closed', async () => {
-    // H1: stale pre-injection discovery hit is rejected by oobCanarySeam; missing controlToken skips plan
-    const staleSeam = oobCanarySeam({
-      origin: ORIGIN,
-      canaryBroker: {
-        checkCanary: () => ({ triggered: true, hits: [{ timestamp: new Date(Date.now() - 60_000).toISOString() }], detail: 'stale' }),
-      } as unknown as CanaryBroker,
-    })
-    assert.equal(await staleSeam({ token: 'oob_stale_token_1234', injectedAtMs: Date.now() }), null)
-    const noCtrlPlan = planFloorRecipe({
-      hypothesis: { intent: 'ssrf', probeClass: 'ssrf_canary', method: 'POST', pathAndQuery: '/api/fetch', endpoint: { origin: ORIGIN, pathTemplate: '/api/fetch', method: 'POST', params: [], riskScore: 80, source: 'openapi' }, risk: 80 } as never,
-      probe: { verdict: 'signal', probeClass: 'ssrf_canary', anomalies: [{ type: 'oob_canary', canaryToken: 'oob_only_probe_1234' }], details: {}, exchangeIds: [], requestsSent: 1, summary: 'ssrf' } as never,
-      specKind: 'http_chain', vulnClass: 'ssrf', personas: [],
-    })
-    assert.ok(noCtrlPlan?.skipReason?.includes('benign control canary'))
-
-    // H2: owner-as-probe disclosure with lower-role denied peer fails closed in planner and execution
-    const ownerProbePlan = planFloorRecipe({
-      hypothesis: { intent: 'info_disclosure', probeClass: 'authz_matrix', method: 'GET', pathAndQuery: '/api/admin/integrations/int_1', ownerPersona: 'admin_a', endpoint: { origin: ORIGIN, pathTemplate: '/api/admin/integrations/:id', method: 'GET', params: [], riskScore: 80, source: 'openapi' }, risk: 80 } as never,
-      probe: { verdict: 'signal', probeClass: 'authz_matrix', anomalies: [], details: {}, exchangeIds: [], requestsSent: 2, summary: 'disc' } as never,
-      specKind: 'http_chain', vulnClass: 'info_disclosure',
-      personas: [
-        { handle: 'admin_a', roleLabel: 'Admin (acme)', privilege: 'admin', tenant: 'acme' },
-        { handle: 'viewer_a', roleLabel: 'Viewer (acme)', privilege: 'viewer', tenant: 'acme' },
-      ],
-    })
-    assert.ok(ownerProbePlan?.skipReason?.includes('distinct authenticated owner and probe'))
+  test('R3-05 Opus soundness regressions (H2-H4, M1-M2): owner-as-probe disclosure, response-derived redirect canary, 200 nonce/error diff, anon-401+cookie bypass, and dynamic cache miss all fail closed', async () => {
+    // H2: owner-as-probe disclosure with lower-role denied peer fails closed in execution
     const adminActor = { handle: 'admin_a', role: 'admin' as const, tenant: 'acme', auth: 'bearer' as const }
     const viewerActor = { handle: 'viewer_a', role: 'viewer' as const, tenant: 'acme', auth: 'bearer' as const }
     const h2Personas = new Map([

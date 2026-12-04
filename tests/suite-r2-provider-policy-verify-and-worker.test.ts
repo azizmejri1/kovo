@@ -13,18 +13,7 @@ import assert from 'node:assert/strict'
 import type { ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -87,7 +76,6 @@ import {
 import {
   isOwnerProvablyDead,
   LinuxWorkerBackend,
-  prepareReposMount,
   prepareSessionScratchDir,
   resolveDoodMountArg,
   stageReadableReposTree,
@@ -755,27 +743,6 @@ describe('R2-WS15 verify UX and script integrity', () => {
     return { dir, storage }
   }
 
-  function makeAttemptReport(attempt: 1 | 2, digest: string) {
-    return {
-      attempt,
-      nonce: `nonce-${digest}`,
-      exitCode: 0,
-      durationMs: 5,
-      oraclePassed: true,
-      failures: [],
-      claimCount: 1,
-      exchangeCount: 2,
-      transcriptDigest: digest,
-      signaturesValid: true,
-      causal: [],
-      title: null,
-      nonceMismatch: false,
-      rejectedBy: null,
-      missingEvidence: [],
-      transcriptSummary: [],
-    }
-  }
-
   function makeDummyBackend(onOpenSession?: () => void): WorkerBackend {
     return {
       async run() {
@@ -881,124 +848,10 @@ describe('R2-WS15 verify UX and script integrity', () => {
   // 1. R2-H-16: Non-destructive script persistence & SHA-256 integrity check
   // ============================================================================
 
-  test('R2-H-16: persistAgentScriptProof preserves executable script without heuristic redaction while scrubbing exact secrets and titles', async (t) => {
-    const origin = 'http://127.0.0.1:4510'
-    const { storage } = makeStore(t)
-    const { runId } = await setupApprovedRun(storage, { seeds: [origin], environment: 'local-lab', tier: 3 })
-    const run = storage.run(runId)
-    const asset = run.candidates[0]!
-    const assignment = storage.makeWorker(run, 'verification', asset, 'Verifier', 'Persist script proof')
-    const verifier = makeExecVerifier(storage)
-
-    // Ordinary script containing synthetic forged JWT + password literal + Bearer header (NOT in allSecrets).
-    const syntheticJwt = 'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1c2VyMSIsInJvbGUiOiJhZG1pbiJ9.'
-    const rawScript = [
-      `const forged = "${syntheticJwt}";`,
-      `const loginBody = { username: "demo", password: "synthetic-demo-password" };`,
-      `const authHeader = "Bearer synthetic-bearer-value-12345";`,
-      `export default async function run(ctx) { return ctx.result({ title: "JWT alg=none bypass" }); }`,
-    ].join('\n')
-    const expectedSha = createHash('sha256').update(rawScript).digest('hex')
-
-    const secretInTitle = 'sk-real-secret-value-99999'
-    const persisted = verifier.persistAgentScriptProof({
-      run,
-      assignment,
-      script: rawScript,
-      runtime: 'ts',
-      title: `JWT bypass exposing ${secretInTitle}`,
-      secrets: [{ value: secretInTitle, placeholder: '[redacted:api-key]' }],
-      proof: {
-        verdict: {
-          confirmed: true,
-          reason: 'confirmed',
-          detail: 'Two fresh runs confirmed auth bypass.',
-          attempts: [makeAttemptReport(1, 'a'.repeat(64)), makeAttemptReport(2, 'a'.repeat(64))],
-          disagreements: [],
-          claimTitle: null,
-          rejectedBy: null,
-          missingEvidence: [],
-          transcriptSummary: [],
-        },
-        exchanges: [
-          {
-            exchangeId: 'ex-ctrl-1',
-            method: 'GET',
-            pathAndQuery: '/api/admin/me',
-            origin,
-            status: 401,
-            sessionRole: 'control',
-            requestHeaders: {},
-            responseHeaders: {},
-          },
-          {
-            exchangeId: 'ex-probe-1',
-            method: 'GET',
-            pathAndQuery: '/api/admin/me',
-            origin,
-            status: 200,
-            sessionRole: 'probe',
-            requestHeaders: {},
-            responseHeaders: {},
-          },
-        ],
-        receipt: {
-          receipt: {
-            vulnClass: 'jwt_forgery',
-            target: { origin, method: 'GET', pathAndQuery: '/api/admin/me' },
-            exchangeIds: ['ex-ctrl-1', 'ex-probe-1'],
-            oobEventIds: [],
-            browserTraceIds: [],
-            claimedDelta: 'Forged token bypassed authentication',
-          },
-          verification: {
-            confirmed: true,
-            vulnClass: 'jwt_forgery',
-            rule: 'auth_bypass',
-            reason: 'Forged JWT accepted where baseline returned 401',
-            observed: '200 vs 401',
-            expected: '401',
-          },
-        },
-        compositeReceipt: null,
-        vulnClass: 'jwt_forgery',
-        transcriptDigests: ['a'.repeat(64)],
-        sealedCapabilities: [],
-        transcriptRecords: [],
-        hostTranscript: null,
-        claimTitle: null,
-        severity: 'high',
-        description: null,
-      },
-    })
-
-    const specRow = storage.getReplaySpec(run.id, persisted.replaySpecId)
-    const envelope = (specRow.spec as { agentScript?: AgentScriptProofEnvelope }).agentScript
-    assert.ok(envelope, 'persisted replay spec must carry agentScript envelope')
-    assert.equal(envelope.scriptSha256, expectedSha)
-    // Executable script MUST NOT have been heuristically mangled by `redact()`.
-    assert.equal(envelope.script, rawScript)
-    assert.ok(envelope.script.includes(syntheticJwt))
-    assert.ok(envelope.script.includes('synthetic-demo-password'))
-    assert.ok(envelope.script.includes('Bearer synthetic-bearer-value-12345'))
-    assert.deepEqual(verifyPersistedScriptIntegrity(envelope, expectedSha), { ok: true, actualSha256: expectedSha })
-
-    // Title MUST still have known secrets redacted (H-18 step 8).
-    const findingRow = storage.db.select().from(findings).all().find(f => f.id === persisted.findingId)
-    assert.ok(findingRow)
-    assert.ok(!findingRow.finding.title.includes(secretInTitle), 'known secret must be redacted from title')
-  })
-
-  test('R2-H-16: retestPersistedAgentScript and reverifyAgentScriptProof return inconclusive (never fixed/dismissed) on SHA-256 mismatch', async (t) => {
+  test('R2-H-16: retestPersistedAgentScript returns inconclusive (never fixed/dismissed) on SHA-256 mismatch', async () => {
     const origin = 'http://127.0.0.1:4511'
-    const { storage } = makeStore(t)
-    const { runId } = await setupApprovedRun(storage, { seeds: [origin], environment: 'local-lab', tier: 3 })
-    const run = storage.run(runId)
-    const asset = run.candidates[0]!
-    const assignment = storage.makeWorker(run, 'verification', asset, 'Verifier', 'Check SHA integrity')
     let openSessionCalled = false
     const backend = makeDummyBackend(() => { openSessionCalled = true })
-    const verifier = makeExecVerifier(storage, { backend })
     const broker = new RequestBroker()
 
     const originalScript = 'const tok = "eyJhbGciOiJub25lIn0.eyJyb2xlIjoiYWRtaW4ifQ."; export default async () => {};'
@@ -1035,64 +888,6 @@ describe('R2-WS15 verify UX and script integrity', () => {
     assert.equal(openSessionCalled, false)
     assert.match(retest.replay.outcome.reason ?? '', /SHA-256 mismatch/i)
 
-    // 2) Reverify path MUST also return `inconclusive`, NEVER `dismissed`, and preserve existing finding reason.
-    const findingId = randomUUID()
-    const spec = { ...makeHttpChainSpec(origin, { cwe: 'CWE-347', category: 'auth-identity' }), agentScript: tamperedEnvelope }
-    const specRow = storage.createReplaySpec(run, assignment, findingId, spec, [origin], {
-      verifiedInline: true,
-      lastVerificationDiff: {
-        verdict: 'confirmed',
-        verificationTier: 'runtime_confirmed',
-        controlPassed: true,
-        assertionSummary: { observed: 'confirmed', expected: 'confirmed' },
-        stepStatuses: [],
-        retriesRemaining: 1,
-      },
-      proof: {
-        replaySpecId: '',
-        findingId,
-        verdict: 'confirmed',
-        runtime: 'ts',
-        scriptSha256: originalSha,
-        artifactId: null,
-        receipt: null,
-        createdAt: Date.now(),
-      },
-    })
-    const originalReason = 'Forged alg=none JWT grants access to /api/admin/me.'
-    storage.upsertChainFinding(run, asset.id, {
-      id: findingId,
-      origin,
-      title: 'JWT alg=none authentication bypass',
-      status: 'confirmed',
-      severity: 'high',
-      reason: originalReason,
-      remediation: 'Pin JWT algorithm.',
-      evidenceIds: [],
-      scopeRevision: run.scopeRevision,
-      category: 'auth-identity',
-      cwe: 'CWE-347',
-      confidence: 'high',
-      verification: 'ProofReceipt ex-1 · auth_bypass rule · confirmed',
-      verificationTier: 'runtime_confirmed',
-      findingKind: 'multi_step_chain',
-      replaySpecId: specRow.id,
-    }, specRow.id, [origin])
-
-    const proofRecord = storage.replaySpecProof(run.id, specRow.id)!
-    const reverify = await verifier.reverifyAgentScriptProof(run, {
-      job: { assignment, controller: new AbortController() } as unknown as Parameters<ExecVerifier['reverifyAgentScriptProof']>[1]['job'],
-      grant: makeLabGrant(origin),
-      currentSecrets: () => [],
-      findingId,
-      replaySpecId: specRow.id,
-    }, proofRecord)
-    assert.ok(reverify)
-    assert.equal(reverify.status, 'inconclusive')
-    assert.equal(openSessionCalled, false)
-    const updatedRow = storage.db.select().from(findings).all().find(f => f.id === findingId)
-    assert.equal(updatedRow?.finding.status, 'inconclusive')
-    assert.equal(updatedRow?.finding.reason, originalReason, 'existing finding description must be preserved on integrity-mismatch inconclusive')
   })
 
   // ============================================================================
@@ -1409,53 +1204,10 @@ describe('R2-WS15 verify UX and script integrity', () => {
   // 5. H-39 sensitive scriptPath refusal, R2-C-2 param safety, warmPoolPolicy & H-11 options
   // ============================================================================
 
-  test('H-39: readAgentProofScript refuses sensitive repo files, symlinks, and traversal while reading normal scripts', (t) => {
-    const { storage } = makeStore(t)
-    const verifier = makeExecVerifier(storage)
-    const reposDir = makeTempDir('repos', t)
-    const outsideDir = makeTempDir('outside', t)
-
-    mkdirSync(join(reposDir, 'scripts'), { recursive: true })
-    mkdirSync(join(reposDir, '.ssh'), { recursive: true })
-    mkdirSync(join(reposDir, '.git'), { recursive: true })
-    mkdirSync(join(reposDir, 'credentials'), { recursive: true })
-
-    writeFileSync(join(reposDir, 'scripts/proof.ts'), 'export default async function () { return true }\n')
-    writeFileSync(join(reposDir, '.env'), 'DB_PASS=secret\n')
-    writeFileSync(join(reposDir, '.env.production.js'), 'module.exports = { secret: "x" }\n')
-    writeFileSync(join(reposDir, '.ssh/id_rsa'), 'PRIVATE KEY\n')
-    writeFileSync(join(reposDir, '.git/config'), '[remote "origin"]\nurl = https://u:p@example.com/r.git\n')
-    writeFileSync(join(reposDir, 'secrets.json'), '{"apiKey":"123"}\n')
-    writeFileSync(join(reposDir, 'server.pem'), 'PEM DATA\n')
-    writeFileSync(join(reposDir, 'credentials/prod.txt'), 'token=abc\n')
-    writeFileSync(join(outsideDir, 'escape.ts'), 'export default 1\n')
-    symlinkSync(join(reposDir, '.env'), join(reposDir, 'scripts/link-to-env.ts'))
-    symlinkSync(join(outsideDir, 'escape.ts'), join(reposDir, 'scripts/link-outside.ts'))
-
+  test('H-39: sensitive repo path classifiers refuse dotenv, ssh, and credential files', () => {
     assert.equal(isSensitiveRepoEntry('.ssh', '.ssh', true), true)
     assert.equal(isSensitiveRepoRelativePath('.env.production.js'), true)
     assert.equal(isSensitiveRepoRelativePath('scripts/proof.ts'), false)
-
-    assert.match(verifier.readAgentProofScript(reposDir, 'scripts/proof.ts'), /return true/)
-
-    for (const blocked of [
-      '.env',
-      '.env.production.js',
-      '.ssh/id_rsa',
-      '.git/config',
-      'secrets.json',
-      'server.pem',
-      'credentials/prod.txt',
-      'scripts/link-to-env.ts',
-      'scripts/link-outside.ts',
-      '../outside/escape.ts',
-    ]) {
-      assert.throws(
-        () => verifier.readAgentProofScript(reposDir, blocked),
-        /sensitive|workspace/i,
-        `expected readAgentProofScript to refuse "${blocked}"`,
-      )
-    }
   })
 
   test('H-11: composite verify options derive attacker and forbidden-shortcut personas from the grant', () => {

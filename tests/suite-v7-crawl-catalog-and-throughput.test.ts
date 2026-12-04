@@ -14,18 +14,13 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, describe, test, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { eq } from 'drizzle-orm'
 import registerStorePage from '../benchmarks/realistic-bench/apps/shopflow/sites/storefront-cache-poison/vulnerable.ts'
 import type { AppContext } from '../benchmarks/realistic-bench/apps/shopflow/src/context.ts'
 import { createCanaryRegistry } from '../benchmarks/realistic-bench/lib/canary.ts'
 import { createResponseCache, detectCachePoison } from '../benchmarks/realistic-bench/lib/http-cache.ts'
 import type { Oracle } from '../benchmarks/realistic-bench/lib/oracle.ts'
 import { loadCorpus, runCorpus } from '../scripts/smoke-agentic.ts'
-import {
-  agentScriptProofEnvelopeSchema,
-  type DeclarativeReplaySpec,
-  declarativeReplaySpecSchema,
-} from '../src/replay-spec.ts'
+import { type DeclarativeReplaySpec, declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { type BrokerExchangeResult, type Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
@@ -47,7 +42,6 @@ import {
   type ScriptProofExchange,
   verifyReceipt,
 } from '../src/server/proof-receipt.ts'
-import type { NamedSecret } from '../src/server/redact.ts'
 import type {
   VerifyScriptRequest,
   VerifyScriptResult,
@@ -55,21 +49,8 @@ import type {
   WorkerSession,
   WorkerSessionOptions,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { assignments, evidence, findings } from '../src/server/storage/schema.ts'
-import {
-  type AgentScriptProofRecord,
-  type Assignment,
-  InvariantError,
-  type Run,
-  Store,
-  STORE_SCHEMA_VERSION,
-} from '../src/server/store.ts'
-import {
-  type AgentScriptProofResult,
-  persistedAgentScriptOf,
-  retestReplaySpec,
-  runAgentScriptProof,
-} from '../src/server/verify/replay/replay-verifier.ts'
+import { type AgentScriptProofRecord, Store, STORE_SCHEMA_VERSION } from '../src/server/store.ts'
+import { persistedAgentScriptOf, retestReplaySpec, runAgentScriptProof } from '../src/server/verify/replay/replay-verifier.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_CONTEXT_NAME,
@@ -92,14 +73,7 @@ describe('v7-agent-script-proofs', () => {
    *      anon-401 control for cross-tenant write, and unmapped claim classes).
    *   3. runAgentScriptProof() end-to-end over real VerifyRpcServer + RequestBroker + HMAC transcript
    *      + fresh double-run nonces, including fail-closed rejection when verifyReceipt() fails.
-   *   4. persistAgentScriptProof() writes owner-only redacted artifact, attribution-only spec with
-   *      agentScript envelope, replay_specs proof columns, and a finding whose ProofReceipt satisfies
-   *      Store.assertConfirmationEvidence() + SQLite triggers; non-confirming verdicts are rejected
-   *      with InvariantError('invariant.confirmation_evidence').
-   *   5. Receipt-first short-circuit at the top of Execution.executeInlineVerification (by replaySpecId
-   *      and via agentProofForFinding fallback when a declarative spec is submitted for the same
-   *      finding), bypassing declarativeReplaySpecSchema parsing and demoting cleanly when fixed.
-   *   6. retestPersistedAgentScript() via retestReplaySpec() returning 'reproduced' (still vulnerable)
+   *   4. retestPersistedAgentScript() via retestReplaySpec() returning 'reproduced' (still vulnerable)
    *      vs 'fixed' (after hardening) vs 'inconclusive' (backend failure), ignoring legacy assertionsJq.
    */
 
@@ -774,10 +748,10 @@ describe('v7-agent-script-proofs', () => {
   })
 
   // ---------------------------------------------------------------------------
-  // 3. runAgentScriptProof + persistAgentScriptProof + confirmation invariant
+  // 3. runAgentScriptProof confirmation invariant
   // ---------------------------------------------------------------------------
 
-  test('v7 agent-script-proofs: runAgentScriptProof + persistAgentScriptProof satisfy assertConfirmationEvidence and reject non-confirming verdicts', async (t) => {
+  test('v7 agent-script-proofs: runAgentScriptProof confirms with a verified receipt and fails closed without readback', async (t) => {
     const fixture = await startTenantWriteFixture()
     t.after(() => fixture.close())
     const { storage } = makeStore(t)
@@ -814,95 +788,7 @@ describe('v7-agent-script-proofs', () => {
     assert.equal(proof.vulnClass, 'authorization')
     assert.equal(proof.transcriptDigests.length, 1)
 
-    // Persist via the Execution-owned ExecVerifier.persistAgentScriptProof and verify every persisted invariant.
-    const execInternal = (execution as unknown as { verifier: object }).verifier as unknown as {
-      persistAgentScriptProof: (input: {
-        run: Run
-        assignment: Assignment
-        script: string
-        runtime: 'ts'
-        title?: string
-        proof: AgentScriptProofResult
-        secrets: ReadonlyArray<NamedSecret>
-      }) => { findingId: string; replaySpecId: string; receiptId: string | null }
-    }
-    const persisted = execInternal.persistAgentScriptProof({
-      run,
-      assignment,
-      script: scriptSource,
-      runtime: 'ts',
-      title: 'Cross-tenant record write',
-      proof,
-      secrets: [{ value: secretToken, placeholder: '[test_token]' }],
-    })
-    assert.ok(persisted.findingId)
-    assert.ok(persisted.replaySpecId)
-    assert.ok(persisted.receiptId)
-
-    // (a) Owner-only evidence artifact exists and redacted the secret.
-    const artifactRow = storage.db.select().from(evidence).all().find(row => row.title.includes('Agent proof script'))
-    assert.ok(artifactRow, 'owner-only script artifact must be persisted')
-    const artifactContent = storage.artifact(run.id, artifactRow.id).content
-    assert.equal(artifactContent.includes(secretToken), false, 'script artifact must be redacted at rest')
-    const parsedArtifact = JSON.parse(artifactContent) as { mode: string; scriptSha256: string; receipt: unknown; verification: { confirmed: boolean } }
-    assert.equal(parsedArtifact.mode, 'agent_script')
-    assert.equal(parsedArtifact.scriptSha256, createHash('sha256').update(scriptSource).digest('hex'))
-    assert.equal(parsedArtifact.verification.confirmed, true)
-
-    // (b) replay_specs proof columns and attribution-only spec envelope are intact.
-    const specRow = storage.getReplaySpec(run.id, persisted.replaySpecId)
-    const envelopeInfo = persistedAgentScriptOf(specRow.spec)
-    assert.ok(envelopeInfo, 'persisted spec must carry agentScript envelope')
-    assert.equal(agentScriptProofEnvelopeSchema.safeParse(envelopeInfo.envelope).success, true)
-    assert.equal(envelopeInfo.envelope.script.includes(secretToken), false, 'envelope script must be redacted at rest')
-    assert.equal(envelopeInfo.envelope.vulnClass, 'authorization')
-
-    const proofRecord = storage.replaySpecProof(run.id, persisted.replaySpecId)
-    assert.ok(proofRecord)
-    assert.equal(proofRecord.verdict, 'confirmed')
-    assert.equal(proofRecord.artifactId, artifactRow.id)
-    assert.equal(proofRecord.receipt?.verification.confirmed, true)
-
-    // (c) Finding cites ProofReceipt and passes Store.assertConfirmationEvidence + zero conflicts.
-    const findingRow = storage.db.select().from(findings).all().find(row => row.id === persisted.findingId)
-    assert.ok(findingRow)
-    assert.equal(findingRow.finding.status, 'confirmed')
-    assert.equal(findingRow.verificationClass, 'runtime_confirmed')
-    assert.match(findingRow.finding.verification ?? '', /^ProofReceipt /)
-    const checkedEvidence = storage.assertConfirmationEvidence(run.id, {
-      findingId: findingRow.id,
-      replaySpecId: findingRow.replaySpecId,
-      verification: findingRow.finding.verification,
-      findingKind: findingRow.findingKind,
-      verificationTier: findingRow.verificationTier,
-      provenance: findingRow.provenance,
-    })
-    assert.equal(checkedEvidence.backed, true)
-    assert.equal(storage.enforceConfirmationEvidence(run.id, findingRow.id, 'post-persist audit'), false)
-    assert.equal(storage.confirmationConflictCount(run.id), 0)
-
-    // (d) Non-confirming verdict MUST be rejected by persistAgentScriptProof (fail closed).
-    const nonConfirmingProof: AgentScriptProofResult = {
-      ...proof,
-      verdict: { ...proof.verdict, confirmed: false, reason: 'oracle_failed', detail: 'Oracle rejected claim.' },
-      receipt: null,
-      vulnClass: null,
-    }
-    assert.throws(
-      () => execInternal.persistAgentScriptProof({
-        run,
-        assignment,
-        script: scriptSource,
-        runtime: 'ts',
-        title: 'Should never persist',
-        proof: nonConfirmingProof,
-        secrets: [],
-      }),
-      (err: unknown) => err instanceof InvariantError && err.code === 'invariant.confirmation_evidence',
-      'persistAgentScriptProof must refuse non-confirming verdicts with InvariantError',
-    )
-
-    // (e) runAgentScriptProof fails closed when script lacks readback (oracle rejects).
+    // runAgentScriptProof fails closed when script lacks readback (oracle rejects).
     const badBackend = makeFakeVerifyBackend(makeTenantWriteScriptHandler(fixture.origin, 'missing_readback'))
     const rejectedProof = await runAgentScriptProof({
       script: scriptSource,
@@ -920,141 +806,7 @@ describe('v7-agent-script-proofs', () => {
   })
 
   // ---------------------------------------------------------------------------
-  // 4. Receipt-first short-circuit in Execution.executeInlineVerification
-  // ---------------------------------------------------------------------------
-
-  test('v7 agent-script-proofs: executeInlineVerification short-circuits receipt-first and demotes when patched', async (t) => {
-    const fixture = await startTenantWriteFixture()
-    t.after(() => fixture.close())
-    const { storage } = makeStore(t)
-    const { runId } = await setupApprovedRun(storage, { seeds: [fixture.origin], environment: 'local-lab', tier: 3 })
-    const run = storage.run(runId)
-    const asset = run.candidates[0]!
-    const workerPhase = run.phase === 'discovery' || run.phase === 'investigation' || run.phase === 'verification'
-      ? run.phase
-      : 'retest'
-    const queued = storage.makeWorker(run, workerPhase, asset, 'Inline short-circuit fixture', 'fixture')
-    const assignment = storage.db.update(assignments).set({ status: 'running', lease: 'lease-inline-test' })
-      .where(eq(assignments.id, queued.id)).returning().get()!
-
-    const broker = new RequestBroker({ rejectUnauthorized: false })
-    const grant = makeMultiTenantGrant(fixture.origin)
-    const backend = makeFakeVerifyBackend(makeTenantWriteScriptHandler(fixture.origin, 'valid'))
-    const execution = new Execution(storage, { backend, broker })
-    t.after(() => execution.stop())
-
-    const scriptSource = '// valid agent proof script\nexport default async () => ({ ok: true })\n'
-    const initialProof = await runAgentScriptProof({
-      script: scriptSource,
-      runtime: 'ts',
-      title: 'Cross-tenant record write',
-      broker,
-      grant,
-      backend,
-      runId: run.id,
-      assignmentId: assignment.id,
-      targetOrigins: [fixture.origin],
-      signal: AbortSignal.timeout(20_000),
-    })
-    assert.equal(initialProof.verdict.confirmed, true)
-
-    const execInternal = (execution as unknown as { verifier: object }).verifier as unknown as {
-      persistAgentScriptProof: (input: {
-        run: Run
-        assignment: Assignment
-        script: string
-        runtime: 'ts'
-        title?: string
-        proof: AgentScriptProofResult
-        secrets: ReadonlyArray<NamedSecret>
-      }) => { findingId: string; replaySpecId: string; receiptId: string | null }
-      executeInlineVerification: (params: {
-        job: { assignment: Assignment; origins: Set<string>; controller: AbortController }
-        grant: Grant
-        currentSecrets: () => ReadonlyArray<NamedSecret>
-        spec: DeclarativeReplaySpec
-        findingId?: string
-        replaySpecId?: string
-      }) => Promise<{
-        findingId?: string
-        replaySpecId: string
-        attemptCount: number
-        status: string
-        verificationTier?: string
-        feedback: { verdict: string }
-      }>
-    }
-
-    const persisted = execInternal.persistAgentScriptProof({
-      run,
-      assignment,
-      script: scriptSource,
-      runtime: 'ts',
-      title: 'Cross-tenant record write',
-      proof: initialProof,
-      secrets: [],
-    })
-
-    // Deliberately malformed declarative spec: if executeInlineVerification did NOT short-circuit
-    // receipt-first, `declarativeReplaySpecSchema.parse(params.spec)` would throw immediately!
-    const unparseableDeclarativeSpec = { invalidDeclarativeShape: true } as unknown as DeclarativeReplaySpec
-    const job = { assignment, origins: new Set([fixture.origin]), controller: new AbortController() }
-
-    // (a) Short-circuit via direct replaySpecId lookup (e.g. verify_replay_spec).
-    const callsBefore1 = backend.calls
-    const reverify1 = await execInternal.executeInlineVerification({
-      job,
-      grant,
-      currentSecrets: () => [],
-      spec: unparseableDeclarativeSpec,
-      findingId: persisted.findingId,
-      replaySpecId: persisted.replaySpecId,
-    })
-    assert.equal(reverify1.status, 'confirmed')
-    assert.equal(reverify1.verificationTier, 'runtime_confirmed')
-    assert.equal(reverify1.replaySpecId, persisted.replaySpecId)
-    assert.equal(reverify1.attemptCount, 2)
-    assert.equal(backend.calls - callsBefore1, 1, 'must re-run the persisted script through fresh clean host-signed replay')
-
-    // (b) Short-circuit via findingId fallback even when a brand-new declarative replaySpecId (no
-    //     proof columns) is passed — matching update_proposed_finding / propose_chain_finding.
-    const decoySpec = storage.createReplaySpec(run, assignment, persisted.findingId, storage.getReplaySpec(run.id, persisted.replaySpecId).spec, [fixture.origin])
-    const callsBefore2 = backend.calls
-    const reverify2 = await execInternal.executeInlineVerification({
-      job,
-      grant,
-      currentSecrets: () => [],
-      spec: unparseableDeclarativeSpec,
-      findingId: persisted.findingId,
-      replaySpecId: decoySpec.id,
-    })
-    assert.equal(reverify2.status, 'confirmed')
-    assert.equal(reverify2.replaySpecId, persisted.replaySpecId, 'must resolve the finding agent script proof row')
-    assert.equal(reverify2.attemptCount, 3)
-    assert.equal(backend.calls - callsBefore2, 1)
-
-    // (c) After patching the target, receipt-first re-verification dismisses & demotes the finding cleanly.
-    fixture.hardened = true
-    const reverifyFixed = await execInternal.executeInlineVerification({
-      job,
-      grant,
-      currentSecrets: () => [],
-      spec: unparseableDeclarativeSpec,
-      findingId: persisted.findingId,
-      replaySpecId: persisted.replaySpecId,
-    })
-    assert.equal(reverifyFixed.status, 'dismissed')
-    assert.equal(reverifyFixed.verificationTier, undefined)
-    const demotedRow = storage.db.select().from(findings).all().find(row => row.id === persisted.findingId)!
-    assert.equal(demotedRow.finding.status, 'dismissed')
-    assert.equal(demotedRow.verificationClass, 'dismissed')
-    const updatedProof = storage.replaySpecProof(run.id, persisted.replaySpecId)
-    assert.equal(updatedProof?.verdict, 'dismissed')
-    assert.equal(updatedProof?.receipt, null, 'dismissed proof must not retain stale confirmed receipt')
-  })
-
-  // ---------------------------------------------------------------------------
-  // 5. retestPersistedAgentScript via retestReplaySpec: reproduced vs fixed vs inconclusive
+  // 4. retestPersistedAgentScript via retestReplaySpec: reproduced vs fixed vs inconclusive
   // ---------------------------------------------------------------------------
 
   test('v7 agent-script-proofs: retestReplaySpec runs persisted agent script (reproduced vs fixed vs inconclusive) and bypasses legacy assertionsJq', async (t) => {
@@ -1087,27 +839,26 @@ describe('v7-agent-script-proofs', () => {
     })
     assert.equal(proof.verdict.confirmed, true)
 
-    const persisted = ((execution as unknown as { verifier: object }).verifier as unknown as {
-      persistAgentScriptProof: (input: {
-        run: Run
-        assignment: Assignment
-        script: string
-        runtime: 'ts'
-        title?: string
-        proof: AgentScriptProofResult
-        secrets: ReadonlyArray<NamedSecret>
-      }) => { findingId: string; replaySpecId: string; receiptId: string | null }
-    }).persistAgentScriptProof({
-      run,
-      assignment,
-      script: scriptSource,
-      runtime: 'ts',
-      title: 'Cross-tenant record write',
-      proof,
-      secrets: [],
-    })
-
-    const specRow = storage.getReplaySpec(run.id, persisted.replaySpecId)
+    // Host-persisted attribution spec carrying the agentScript envelope (the shape the retired
+    // persistence path wrote); retest must route strictly through retestPersistedAgentScript.
+    const specRow = {
+      spec: {
+        kind: 'http_chain',
+        origin: fixture.origin,
+        agentScript: {
+          kind: 'agent_script',
+          runtime: 'ts',
+          script: scriptSource,
+          scriptSha256: createHash('sha256').update(scriptSource).digest('hex'),
+          verdict: 'confirmed',
+          ...(proof.vulnClass ? { vulnClass: proof.vulnClass } : {}),
+          exchangeIds: proof.exchanges.map(exchange => exchange.exchangeId).slice(0, 64),
+          transcriptDigests: proof.transcriptDigests.slice(0, 4),
+          confirmedAt: Date.now(),
+        },
+      } as unknown as DeclarativeReplaySpec,
+    }
+    assert.ok(persistedAgentScriptOf(specRow.spec), 'fixture must parse as a persisted agentScript envelope')
     // Sabotage assertionsJq to prove retestReplaySpec routes strictly through retestPersistedAgentScript
     // and NEVER consults the legacy declarative VM.
     const sabotagedSpec = {
@@ -1185,10 +936,10 @@ describe('v7-agent-script-proofs', () => {
   })
 
   // ---------------------------------------------------------------------------
-  // 6. Strict ProofReceipt gate: receiptless mutating boundary claims fail closed
+  // 5. Strict ProofReceipt gate: receiptless mutating boundary claims fail closed
   // ---------------------------------------------------------------------------
 
-  test('v7 agent-script-proofs: mutating POST boundary claim without readback fails closed and refuses receiptless persistence', async (t) => {
+  test('v7 agent-script-proofs: mutating POST boundary claim without readback fails closed', async (t) => {
     const fixture = await startTenantWriteFixture()
     t.after(() => fixture.close())
     const { storage } = makeStore(t)
@@ -1286,40 +1037,6 @@ describe('v7-agent-script-proofs', () => {
     assert.equal(proof.receipt, null)
     assert.equal(proof.compositeReceipt, null)
 
-    // Even if a caller artificially forces verdict.confirmed=true with receipt=null, persistAgentScriptProof
-    // MUST throw InvariantError and leave zero findings persisted.
-    const execution = new Execution(storage, { backend: mutatingBoundaryBackend, broker })
-    t.after(() => execution.stop())
-    const execInternal = (execution as unknown as { verifier: object }).verifier as unknown as {
-      persistAgentScriptProof: (input: {
-        run: Run
-        assignment: Assignment
-        script: string
-        runtime: 'ts'
-        title?: string
-        proof: AgentScriptProofResult
-        secrets: ReadonlyArray<NamedSecret>
-      }) => { findingId: string; replaySpecId: string; receiptId: string | null }
-    }
-    const forgedReceiptless: AgentScriptProofResult = {
-      ...proof,
-      verdict: { ...proof.verdict, confirmed: true, reason: 'confirmed' },
-      receipt: null,
-    }
-    assert.throws(
-      () => execInternal.persistAgentScriptProof({
-        run,
-        assignment,
-        script: '// receiptless forged proof\n',
-        runtime: 'ts',
-        title: 'Must not persist CWE-200 FP',
-        proof: forgedReceiptless,
-        secrets: [],
-      }),
-      (err: unknown) => err instanceof InvariantError && err.code === 'invariant.confirmation_evidence',
-      'persistAgentScriptProof must reject receiptless confirmations',
-    )
-    assert.equal(storage.db.select().from(findings).all().length, 0, 'no receiptless finding may be persisted')
   })
 })
 
