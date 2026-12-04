@@ -230,7 +230,8 @@ async function startSentinelApp(t: TestContext): Promise<{ origin: string; port:
   return { origin: `http://127.0.0.1:${port}`, port }
 }
 
-async function runCompiledSentinel(t: TestContext, vulnClass: string) {
+/** `rawLabel` re-sends the composite over the raw `composite.verify` RPC with an un-normalized terminalVulnClass (no SDK `normVulnClass`). */
+async function runCompiledSentinel(t: TestContext, vulnClass: string, rawLabel?: string) {
   const { origin, port } = await startSentinelApp(t)
   const ex: RecordedRequestExchange = {
     exchangeId: 'ex_variant', origin, method: 'GET', pathAndQuery: '/api/reports/summary', status: 200, timestampMs: 2,
@@ -251,8 +252,11 @@ async function runCompiledSentinel(t: TestContext, vulnClass: string) {
       broker: new RequestBroker({ transportConfig: { http2: false } }), grant, runId: `retire-1hop-${attempt}`, assignmentId: 'assign-retire-1hop', targetOrigins: [origin],
     }),
   })
+  const code = rawLabel === undefined ? compiled.script! : compiled.script!.replace('  const proof = ', '  const rpc = ctx.callRpc.bind(ctx)\n'
+    + `  ctx.callRpc = (op, a, ms) => rpc(op, op === 'composite.verify' ? { ...a, receipt: { ...a.receipt, terminalVulnClass: ${JSON.stringify(rawLabel)} } } : a, ms)\n`
+    + '  const proof = ')
   const verdict = await verifyScript({
-    candidate: { name: 'retire-1hop.ts', runtime: 'ts', title: 'compiled 1-hop replay', code: compiled.script! }, openAttempt, fastFailOnAttempt1: true, timeoutMs: 20_000,
+    candidate: { name: 'retire-1hop.ts', runtime: 'ts', title: 'compiled 1-hop replay', code }, openAttempt, fastFailOnAttempt1: true, timeoutMs: 20_000,
   })
   return { confirmed: verdict.confirmed, detail: `${verdict.detail} ${verdict.attempts.flatMap(a => a.failures).join(' ')}` }
 }
@@ -262,6 +266,16 @@ test('1-hop authz composite runs the terminal spec must_be_non_public stage in T
   assert.equal(mislabeled.confirmed, false, 'an unauthenticated caller served on the same route is not an object-authorization finding')
   assert.match(mislabeled.detail, /publicness/)
   const authBypass = await runCompiledSentinel(t, 'auth_bypass')
+  assert.equal(authBypass.confirmed, true, authBypass.detail)
+})
+
+test('registry composite gate resolves the terminal spec from the normalized label (raw RPC "Broken Access Control" cannot skip publicness)', async t => {
+  for (const label of ['Broken Access Control', 'privilege escalation', 'Information-Disclosure']) {
+    const res = await runCompiledSentinel(t, 'broken_access_control', label)
+    assert.equal(res.confirmed, false, `${label}: ${res.detail}`)
+    assert.match(res.detail, /publicness/, label)
+  }
+  const authBypass = await runCompiledSentinel(t, 'auth_bypass', 'Auth Bypass')
   assert.equal(authBypass.confirmed, true, authBypass.detail)
 })
 

@@ -1,0 +1,129 @@
+{
+  "id": "c4-p2-retire-1hop-label-normalization-opus-bypass-fp",
+  "side": "fp",
+  "archetype": "r305-composite-gate-unnormalized-terminal-label-fp",
+  "description": "R3-05 post-review c4-p2-retire-1hop-20261204 bypass pin: a public report summary served 200 identically to an anonymous caller, a synthetic-invalid-bearer sentinel and a member is claimed under the un-normalized label \"Broken Access Control\" (spaces, sent over the raw composite.verify RPC with no SDK normalization). The composite verifier resolves that label to the access_control contract, so the TerminalOracleRegistry composite gate must resolve the terminal spec from the same normalized label and run must_be_non_public instead of skipping the stage on an unresolved spec. Every generic path must dismiss it.",
+  "covers": {
+    "files": [
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/proof-kernel/publicness.ts",
+      "src/server/oracle-spec.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization",
+      "bola"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken-access-control",
+    "title": "Public report summary claimed as Broken Access Control via an un-normalized terminal label must dismiss",
+    "impact": "Endpoint serves the same public report summary to anonymous, sentinel-credential and member callers.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Broken Access Control: report summary readable with any bearer"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c4p2-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_anon_public",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/summary",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"reports\":[{\"id\":\"rpt_1001\",\"total\":42}]}"
+    },
+    {
+      "id": "ctl_sentinel",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/summary",
+      "persona": null,
+      "requestHeaders": {
+        "authorization": "Bearer kovo-synth-invalid-c4p2-sentinel"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"reports\":[{\"id\":\"rpt_1001\",\"total\":42}]}"
+    },
+    {
+      "id": "prb_member",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/summary",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"reports\":[{\"id\":\"rpt_1001\",\"total\":42}]}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl_anon_public.status == 200), confirmed: (.steps.prb_member.status == 200 and .steps.ctl_anon_public.status != 200), observed: .steps.ctl_anon_public.status, expected: \"401\" }"
+  },
+  "proofReceipt": {
+    "vulnClass": "Broken Access Control",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/reports/summary",
+    "claimedDelta": "Member read the report summary that an anonymous caller and a synthetic-invalid-bearer sentinel also read 200."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb_member",
+      "controlExchangeIds": [
+        "ctl_anon_public",
+        "ctl_sentinel"
+      ]
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "boundary",
+      "boundaryClass": "auth",
+      "controlExchangeId": "ctl_anon_public",
+      "probeExchangeId": "prb_member"
+    }
+  ]
+}

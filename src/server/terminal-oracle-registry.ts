@@ -13,7 +13,7 @@ import type { HostFactLog } from './host-fact-log.ts'
 import type { ImpactStep } from './oracle-invariants.ts'
 import { constructHostEvidence, sanitizeReceiptByAllowlist } from './evidence-provenance.ts'
 import { proofReceiptSchema, receiptRuleFor, verifyHostEvidence, type ProofReceipt, type ReceiptVerification } from './proof-receipt.ts'
-import {
+import { normalizeTerminalVulnClass as normCls,
   evaluateV8OracleFamily, type HostSignedRecord as V8OracleRecord, type SignatureVerifier, type V8OracleDecision, type V8OracleFamily, type V8OracleInputMap,
 } from './v8-oracle-families.ts'
 import {
@@ -321,7 +321,7 @@ function gateConfirmedComposite(
   const parsed = composite.confirmed ? compositeProofReceiptSchema.safeParse(rawReceipt) : null
   if (!parsed?.success) return composite
   const receipt = parsed.data, ti = receipt.terminalImpact, term = receipt.hops.find(h => h.hopId === ti.terminalHopId)
-  const { spec } = resolveReceiptRule(receipt.terminalVulnClass), raw = transcript.entries ?? [], rawById = indexBy(raw, e => e.exchangeId)
+  const { spec } = resolveReceiptRule(normCls(receipt.terminalVulnClass)), raw = transcript.entries ?? [], rawById = indexBy(raw, e => e.exchangeId)
   // A terminal exchange value-bound (verified edge) to an authenticated mint bears that capability; it is not anonymous.
   const capOf = new Map(receipt.causalEdges.flatMap(ed => {
     if (ed.kind !== 'value_binding' || ed.toHopId !== term?.hopId || !ed.capabilityHandle || !ed.targetExchangeId) return []
