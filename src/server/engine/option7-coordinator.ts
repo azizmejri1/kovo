@@ -8,7 +8,7 @@ import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/aud
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { isV10MatrixSweepEnabled, type MatrixSweepResult } from './matrix-sweep.ts'
 import { resolveMatrixSweepActors, runOption7MatrixSweepPipeline } from './matrix-sweep-confirm.ts'
-import { renderOriginRouteDirectory, type ExecutableLeadInput, type LeadMarketSnapshot } from './lead-market.ts'
+import { renderOriginRouteDirectory, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot } from './lead-market.ts'
 import { applyLiveWorldStateAndDigest, ConfirmedEndpointLedger, renderConfirmedStatusDigest, wrapConfirmedSubmitVerifyScript } from './confirmed-endpoint-ledger.ts'
 import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import { executeLeadMarketSweep } from './specialist-auditors.ts'
@@ -28,7 +28,7 @@ import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
 import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
-import { extractAuthXRayCodeSlices } from './source-tools.ts'
+import { extractAuthXRayCodeSlices, readJailedSourceWindow } from './source-tools.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress, renderSourceCapNudge, SOURCE_CALL_TOOLS, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
 import { OPTION7_BRANCH_STALL_TURNS, OPTION7_UNBUDGETED_BRANCH_TURN_BACKSTOP } from '../run-safety-budgets.ts'
 import { buildDomainTopologyManifest, type DomainTopologyManifest, type HunterSessionSummary } from './multi-lens-hunters.ts'
@@ -41,9 +41,12 @@ export interface EngineHttpRequest {
   readonly origin: string; readonly method: string; readonly path: string
   readonly headers: Readonly<Record<string, string>>; readonly query?: Readonly<Record<string, string>>
   readonly body?: string; readonly principalId?: string; readonly capabilityId?: string
-  /** v11 Stage 0.5 World Builder setup traffic: provenance-only, never violation evidence (absent => probe/control traffic). */
-  readonly arm?: 'setup'
+  /** Non-probe arm (World Builder / agent `setup`, baseline `control`): provenance-only, never violation evidence (absent => probe traffic). */
+  readonly arm?: NonProbeArm
 }
+export type NonProbeArm = 'setup' | 'control'
+/** Live scope policy: `armOnlyPrincipalIds` (high-privilege personas) are admitted ONLY for `http_send` `arm: 'setup' | 'control'`. */
+export type ArmScopedPrincipalPolicy = PrincipalScopePolicy & { readonly armOnlyPrincipalIds?: readonly string[] }
 export interface EngineHttpResponse {
   readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>
   readonly bodyText?: string; readonly stateMutated?: boolean; readonly crossTenantData?: boolean; readonly durationMs?: number
@@ -77,7 +80,7 @@ export type InvestigatorAction =
 interface HttpSendArgs {
   readonly principalId: string; readonly origin: string; readonly method: string; readonly path: string
   readonly headers?: Readonly<Record<string, string>>; readonly query?: Readonly<Record<string, string>>
-  readonly body?: string; readonly duplicateKeyEntries?: ReadonlyArray<readonly [string, unknown]>; readonly capabilityId?: string
+  readonly body?: string; readonly duplicateKeyEntries?: ReadonlyArray<readonly [string, unknown]>; readonly capabilityId?: string; readonly arm?: NonProbeArm
 }
 interface HmacSignArgs {
   readonly capabilityId: string; readonly message: string
@@ -151,11 +154,8 @@ export interface Option7RunResult {
   readonly capabilityUnlocks: number; readonly raceBurstsExecuted: number; readonly autoCompiledDrafts: number
   readonly confirmedFindings: readonly Option7ConfirmedFinding[]; readonly policyDenials: number
   readonly toolCounts: Option7ToolMixCounts
-  readonly authXRaySummary: {
-    readonly filesScanned: number; readonly totalRoutes: number; readonly asymmetryCount: number
-    readonly highSeverityAsymmetryCount: number; readonly crossServiceEdgeCount: number
-    readonly guardConsistencyRatio: number; readonly briefChars: number; readonly error?: string
-  } | null
+  readonly authXRaySummary: { readonly filesScanned: number; readonly totalRoutes: number; readonly asymmetryCount: number; readonly highSeverityAsymmetryCount: number
+    readonly crossServiceEdgeCount: number; readonly guardConsistencyRatio: number; readonly briefChars: number; readonly error?: string } | null
   readonly browserEndpointsDiscovered: number; readonly circuitBreakerSnapshot: ProviderCircuitRouterSnapshot
   readonly busStats: EvidenceBusStats; readonly turnsExecuted: number; readonly notes: readonly string[]; readonly wave2?: Option7Wave2Stats
   readonly leadMarket?: LeadMarketSnapshot; readonly spendController?: SpendControllerTelemetry; readonly matrixSweep?: MatrixSweepResult
@@ -171,7 +171,7 @@ const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation
 /** Tools outside a lead-market turn's offered vocabulary are never executed; the durable transcript must say so, never a fabricated success. */
 const leadMarketNotOfferedResult = (tool: string): string => JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy: 'lead_market', detail: `${tool.slice(0, 64)} is not offered on this lead-market turn; it was ignored and not executed` })
 /** Per-asset live activity; `origins` = canonical HTTP origins any of the asset's branches recorded an exchange on (origin-coverage frontier). */
-type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]; origins: Set<string> }
+type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]; missingFacts: string[]; origins: Set<string> }
 const canonicalOrigin = (raw: unknown): string | null => { if (typeof raw !== 'string') return null; try { const o = new URL(raw.trim()).origin.toLowerCase(); return o.startsWith('http://') || o.startsWith('https://') ? o : null } catch { return null } }
 const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const pushBounded = (list: string[], item: string, max: number): void => { list.push(item); if (list.length > max) list.splice(0, list.length - max) }
@@ -184,12 +184,7 @@ const valueDigest = (value: string): string => `sha256:${createHash('sha256').up
 function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
   const raw = deps.allowedOrigins && deps.allowedOrigins.length > 0 ? deps.allowedOrigins : [...deps.routes.map(r => r.origin), ...(deps.browser?.allowedOrigins ?? [])]
   const out = new Set<string>()
-  for (const item of raw) {
-    if (typeof item !== 'string') continue
-    const t = item.trim()
-    if (!t.startsWith('http://') && !t.startsWith('https://')) continue
-    try { out.add(new URL(t).origin.toLowerCase()) } catch { /* ignore */ }
-  }
+  for (const item of raw) { const t = typeof item === 'string' ? item.trim() : ''; if (t.startsWith('http://') || t.startsWith('https://')) try { out.add(new URL(t).origin.toLowerCase()) } catch { /* ignore */ } }
   return [...out]
 }
 
@@ -218,7 +213,7 @@ class Option7Engine implements Option7ToolContext {
   private leadMarketResult?: LeadMarketSnapshot; private spendResult?: SpendControllerTelemetry; private matrixSweepResult?: MatrixSweepResult; private huntersResult?: Option7RunResult['hunters']
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
   private readonly verifiedExchangeIds = new Set<string>(); private readonly hostExchangeIds = new Map<string, string>()
-  private readonly mintedValues = new Set<string>(); private readonly hunterAssets = new Map<string, CrownJewelAsset>(); private serviceOriginMap: Record<string, readonly string[]> = {}
+  private readonly mintedValues = new Set<string>(); private readonly hunterAssets = new Map<string, CrownJewelAsset>(); private readonly leadAssetIds = new Map<string, string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   readonly credentialProvenance: CredentialProvenanceStore; private worldResult?: MaterializedWorld; private worldDigest = ''
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0; private failedTurns = 0; private worldStateFailed = false
@@ -237,22 +232,18 @@ class Option7Engine implements Option7ToolContext {
     this.bus = new EvidenceBus({ runId: deps.runId })
     this.grid = new ProxyGrid({ runId: deps.runId })
     this.forks = new ContextForkManager({
-      runId: deps.runId, maxConcurrentBranches: deps.maxConcurrentBranches ?? Math.max(6, this.assetConcurrency() * 2),
+      runId: deps.runId, maxConcurrentBranches: deps.maxConcurrentBranches ?? Math.max(16, this.assetConcurrency() * 2), // >= 8-12 concurrent Flash workers
       ...(deps.maxForkDepth !== undefined ? { maxForkDepth: deps.maxForkDepth } : {}), now: this.now,
     })
     this.circuit = new ProviderCircuitBreakerRouter({ now: this.now })
     this.compiler = new CausalChainAutoCompiler(deps.compileMaxDepth !== undefined ? { maxDepth: deps.compileMaxDepth } : {})
-    if (!deps.turnDriver && !deps.modelEndpoint) {
-      throw new TypeError('runOption7V9Engine requires a turnDriver or a modelEndpoint (no silent fallback).')
-    }
+    if (!deps.turnDriver && !deps.modelEndpoint) throw new TypeError('runOption7V9Engine requires a turnDriver or a modelEndpoint (no silent fallback).')
     this.modelClient = deps.turnDriver ? null : createResponsesModelClient({
       endpoint: deps.modelEndpoint!, modelName: deps.modelName ?? 'kovo-v9-option7',
       transport: deps.modelTransport ?? deps.transport,
       toolDeclarations: this.activeToolNames.map(name => ({ type: 'function', name, description: `Option 7 investigator tool ${name}` })),
       select: () => {
-        const ids = this.deps.modelProviderIds ?? ['v9-primary']
-        const decision = this.circuit.orderCandidates(ids.map(id => ({ id })), { investigatorId: 'v9-option7' })
-        const providerId = decision.ordered[0]?.id ?? ids[0]!
+        const ids = this.deps.modelProviderIds ?? ['v9-primary'], decision = this.circuit.orderCandidates(ids.map(id => ({ id })), { investigatorId: 'v9-option7' }), providerId = decision.ordered[0]?.id ?? ids[0]!
         return { providerId, probe: decision.probeProviderId === providerId }
       },
       recordSuccess: providerId => this.circuit.recordSuccess(providerId, { investigatorId: 'v9-option7' }),
@@ -292,8 +283,9 @@ class Option7Engine implements Option7ToolContext {
           ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
           ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), ...(this.deps.oracleHandlers?.submitVerifyScript ? { submitVerifyScript: wrapConfirmedSubmitVerifyScript(this.deps.oracleHandlers.submitVerifyScript, this.confirmedEndpoints, () => `v10_script_${this.confirmed.length + 1}`) } : {}),
           onNote: n => this.notes.push(n), ...(this.hasSourceTools ? { executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterSourceTool(sessionId, action), sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}),
-          runFocusedAsset: async focusedAsset => {
-            const cBefore = this.confirmed.length, exBefore = this.exchanges.length; await this.runAssetOwner(focusedAsset)
+          resolveHandlerSlice: lead => this.handlerSliceFor(lead, this.leadAssetIds.get(lead.id)),
+          runFocusedAsset: async (focusedAsset, lead) => {
+            const cBefore = this.confirmed.length, exBefore = this.exchanges.length; this.leadAssetIds.set(lead.id, focusedAsset.assetId); await this.runAssetOwner(focusedAsset)
             const act = this.assetActivity.get(focusedAsset.assetId)
             return { confirmedDelta: this.confirmed.length - cBefore, kernelRejectReasons: [...(act?.verifyRejects ?? [])], failedTrace: this.exchanges.slice(exBefore).map(ex => ({ exchangeId: ex.exchangeId, method: ex.method, origin: ex.origin, path: ex.path, status: ex.status, ...(ex.personaId ? { principalId: ex.personaId } : {}) })) }
           },
@@ -312,16 +304,11 @@ class Option7Engine implements Option7ToolContext {
             await this.runAssetOwner(asset)
             await this.runOriginCoverage(asset)
             assetsSucceeded += 1
-            this.emitFact({
-              kind: 'note', origin: this.preferredOriginForAsset(asset),
-              summary: `Asset '${asset.assetId}' (${asset.category}) sweep completed (${this.confirmed.length} confirmed finding(s) run-wide).`,
-              data: { assetId: asset.assetId, category: asset.category, turnsExecuted: this.counts.turnsExecuted },
-            })
+            this.emitFact({ kind: 'note', origin: this.preferredOriginForAsset(asset), summary: `Asset '${asset.assetId}' (${asset.category}) sweep completed (${this.confirmed.length} confirmed finding(s) run-wide).`,
+              data: { assetId: asset.assetId, category: asset.category, turnsExecuted: this.counts.turnsExecuted } })
           } catch (err) {
             if (isRunStopError(this, err)) return
-            const msg = (err instanceof Error ? err.message : String(err)).slice(0, 220)
-            this.notes.push(`asset '${asset.assetId}' isolated error: ${msg}`)
-            assetErrors.push({ assetId: asset.assetId, error: err })
+            this.notes.push(`asset '${asset.assetId}' isolated error: ${(err instanceof Error ? err.message : String(err)).slice(0, 220)}`); assetErrors.push({ assetId: asset.assetId, error: err })
           }
         }
       }
@@ -330,14 +317,13 @@ class Option7Engine implements Option7ToolContext {
       return this.buildResult(assets, browserSnapshot)
     } finally {
       this.ledger.dispose(); this.forks.dispose(); this.bus.dispose(); this.grid.dispose(); this.deps.oracleHandlers?.codeGraph?.dispose()
-      this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear(); this.assetPrefixes.clear(); this.branchDigestVersion.clear(); this.confirmedEndpoints.clear(); this.matrixRemainingLeads = []; this.succeededGets.clear(); this.verifiedExchangeIds.clear()
+      this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear(); this.leadAssetIds.clear(); this.assetPrefixes.clear(); this.branchDigestVersion.clear(); this.confirmedEndpoints.clear(); this.matrixRemainingLeads = []; this.succeededGets.clear(); this.verifiedExchangeIds.clear()
       this.exchanges.length = 0; this.capabilityNodes.length = 0
     }
   }
 
   private seedGrid(): void {
-    for (const principal of this.deps.principals) this.grid.registerPrincipal(principal)
-    const coveredOrigins = new Set<string>()
+    for (const principal of this.deps.principals) this.grid.registerPrincipal(principal); const coveredOrigins = new Set<string>()
     for (const route of this.deps.routes) {
       const origin = route.origin.trim().toLowerCase(); coveredOrigins.add(origin)
       const candidate: GridRoute = { routeKey: route.routeKey, origin, method: route.method, pathTemplate: route.pathTemplate, authSchemes: route.authSchemes, isMutation: route.isMutation, isAuthInfra: route.isAuthInfra || isAuthInfraRoute(route), authoritative: route.authoritative }
@@ -365,16 +351,12 @@ class Option7Engine implements Option7ToolContext {
     let session: Awaited<ReturnType<typeof createProxyWiredBrowserSession>> | null = null
     try {
       const b = this.deps.browser
-      session = await createProxyWiredBrowserSession(buildBrowserDiscoverySessionOptions({
-        ...b, runId: this.deps.runId, wireCatalog: this.deps.wireCatalog,
-        fallbackVictimOwnerId: resolveMatrixSweepActors(this.deps.principals).victimOwner?.id ?? null,
-      }))
+      session = await createProxyWiredBrowserSession(buildBrowserDiscoverySessionOptions({ ...b, runId: this.deps.runId, wireCatalog: this.deps.wireCatalog,
+        fallbackVictimOwnerId: resolveMatrixSweepActors(this.deps.principals).victimOwner?.id ?? null }))
       for (const entryUrl of b.entryUrls) await session.navigate(entryUrl)
       const snapshot = session.snapshot()
       if (snapshot.wireExemplars.length > 0) this.deps.personaLedger?.hydrateFromWireExemplars(snapshot.wireExemplars, b.secrets)
-      for (const ep of snapshot.endpoints.slice(0, 64)) {
-        this.bus.publish({ kind: 'browser_endpoint', assetId: 'asset_origin_browser', origin: ep.origin, method: ep.method, pathTemplate: ep.pathTemplate, source: 'browser_network' })
-      }
+      for (const ep of snapshot.endpoints.slice(0, 64)) this.bus.publish({ kind: 'browser_endpoint', assetId: 'asset_origin_browser', origin: ep.origin, method: ep.method, pathTemplate: ep.pathTemplate, source: 'browser_network' })
       return snapshot
     } catch (err) { this.notes.push(`browser discovery failed: ${err instanceof Error ? err.message : String(err)}`); return null }
     finally { await session?.close().catch(err => this.notes.push(`browser close failed: ${err instanceof Error ? err.message : String(err)}`)) }
@@ -443,7 +425,7 @@ class Option7Engine implements Option7ToolContext {
 
   private activityFor(assetId: string): AssetActivity {
     let act = this.assetActivity.get(assetId)
-    if (!act) this.assetActivity.set(assetId, act = { sourceBudget: createSourceCallBudgetState(), mutations: 0, verifyCalls: 0, nudged: false, verifyRejects: [], origins: new Set() })
+    if (!act) this.assetActivity.set(assetId, act = { sourceBudget: createSourceCallBudgetState(), mutations: 0, verifyCalls: 0, nudged: false, verifyRejects: [], missingFacts: [], origins: new Set() })
     return act
   }
 
@@ -480,6 +462,7 @@ class Option7Engine implements Option7ToolContext {
       if (out.verified === false) {
         const oracle = typeof out.directOracle === 'string' ? `${out.directOracle}: ` : out.compiled === true ? 'compiled: ' : ''
         pushBounded(act.verifyRejects, `${oracle}${String(out.reason ?? out.errorCode ?? 'rejected')}`.slice(0, 160), MAX_RECORDED_REJECTS)
+        for (const f of Array.isArray(out.missingFacts) ? out.missingFacts : []) if (typeof f === 'string' && !act.missingFacts.includes(f)) pushBounded(act.missingFacts, f.slice(0, 64), MAX_RECORDED_REJECTS)
       }
       return
     }
@@ -520,7 +503,7 @@ class Option7Engine implements Option7ToolContext {
           ? renderSourceCapNudge(action.tool, act.sourceBudget, signature)
           : isOracleToolAction(action)
             ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes, onWireProgress: () => { recordSourceBudgetWireProgress(act.sourceBudget) } }, asset, action)
-            : await executeInvestigatorAction(this, branchId, asset, action)
+            : await executeInvestigatorAction(this.dispatchCtx(action), branchId, asset, action)
         this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
         if (!progress && (VERDICT_TOOLS.has(action.tool) || summary.includes('"wireSent":true'))) progress = true // live evidence is progress even when repeated
         this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
@@ -595,6 +578,23 @@ class Option7Engine implements Option7ToolContext {
     catch (err) { this.notes.push(`model turn failed: ${err instanceof Error ? err.message : String(err)}`); return [] }
   }
 
+  /** C2-P1: `http_send` `arm: 'setup' | 'control'` runs through a per-call view admitting arm-only (high-privilege) personas and tagging the transport request as a non-probe arm (live seam: never a verify terminal). */
+  private dispatchCtx(action: InvestigatorAction): Option7ToolContext {
+    const arm = action.tool === 'http_send' && (action.arm === 'setup' || action.arm === 'control') ? action.arm : undefined, base = this.principalPolicy()
+    if (!arm) return this
+    const scoped = 'allowedPrincipalIds' in base ? base as ArmScopedPrincipalPolicy : null, policy = scoped ? { ...scoped, allowedPrincipalIds: [...new Set([...scoped.allowedPrincipalIds, ...(scoped.armOnlyPrincipalIds ?? [])])] } : base
+    const deps: Option7EngineDeps = { ...this.deps, transport: req => this.deps.transport({ ...req, arm }) }
+    return new Proxy(this, { get: (t, k) => (k === 'principalPolicy' ? () => policy : k === 'deps' ? deps : (v => (typeof v === 'function' ? v.bind(t) : v))(Reflect.get(t, k, t))) })
+  }
+  /** C2-P1 `resolveHandlerSlice`: typed `missingFacts` + up to ±60 repo-jailed handler lines centred on the lead's `file:line` (within the 4 KB Tier-2 slice budget); `undefined` without readable source. */
+  private handlerSliceFor(lead: ExecutableLead, assetId?: string): string | undefined {
+    const loc = lead.handlerFileLine?.trim() ?? '', m = /^(.+?):(\d+)(?::\d+)?$/.exec(loc), file = m?.[1] ?? loc, line = Math.max(1, Number(m?.[2] ?? 1))
+    const read = this.hasSourceTools && file ? readJailedSourceWindow(this.deps.repoDir!, file, { startLine: Math.max(1, line - 60), endLine: line + 60, maxLines: 121 }) : null
+    if (!read?.ok) return undefined
+    const facts = [...new Set([...(assetId ? this.assetActivity.get(assetId)?.missingFacts ?? [] : []), ...(lead.missingCheck ? [lead.missingCheck] : [])])], head = `${facts.length ? `missingFacts: ${facts.join(', ')}\n` : ''}// ${read.relPath}:${read.startLine}-${read.endLine}\n`
+    const rows = read.content.split('\n'), at = Math.max(0, line - read.startLine)
+    return head + ([60, 40, 25, 12, 0].map(r => rows.slice(Math.max(0, at - r), at + r + 1).join('\n')).find(t => head.length + t.length <= 3800) ?? '')
+  }
   principalPolicy(): PrincipalScopePolicy | readonly string[] {
     return this.deps.principalScopePolicy !== undefined ? this.deps.principalScopePolicy : this.deps.principals.map(p => p.id)
   }

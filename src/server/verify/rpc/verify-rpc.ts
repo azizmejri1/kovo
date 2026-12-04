@@ -98,7 +98,7 @@ import {
   handleProveOob, handleProveRace, handleProveInjection, handleProveSignedUrlMint,
 } from '../../verify-prove-handlers.ts'
 import type { ProveHandlerHost, ProveHttpExchangeResult, ProveHttpExchangeStamps } from '../../verify-prove-handlers.ts'
-import { buildLocalAttemptFactory } from '../script/verify-runner.ts'
+import { buildLocalAttemptFactory } from '../script/verify-runner.ts'; import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
 import type { LocalAttemptFactoryBaseOptions } from '../script/verify-runner.ts'
 
 export const VERIFY_RPC_SDK_VERSION = 'kovo_verify/v8'
@@ -207,6 +207,7 @@ export interface VerifyRpcSessionOptions {
   targetOrigins?: string[]
   browser?: VerifyBrowserDriver
   canary?: VerifyCanaryBroker
+  hostMintLedger?: Parameters<typeof mintTenancyCanaryIntoLedger>[2] // run-scoped `kovo_tc_` tenancy-canary mint ledger (`mint_tenancy_canary`); session-local when omitted
   /** Host directory holding the socket, token and context. Created when omitted. */
   hostDir?: string
   maxRpcBodyBytes?: number
@@ -338,7 +339,7 @@ export class VerifyRpcServer {
   private readonly mutatedSessions = new Set<string>()
   private readonly mutatedSessionEntities = new Set<string>()
   private readonly mutatedSessionRoutes = new Set<string>()
-  private readonly mintedCanaries = new Map<string, { token: string; canaryId: string; runId: string; attemptId: string; mintedAtMs: number }>()
+  private readonly mintedCanaries = new Map<string, { token: string; canaryId: string; runId: string; attemptId: string; mintedAtMs: number }>(); private readonly sessionMintLedger: NonNullable<VerifyRpcSessionOptions['hostMintLedger']> = []
   private readonly sessionOobSubscriptions = new Map<string, { token: string; canaryId: string }>()
   private readonly bufferedOobPromotions: VerifyOobPromotionView[] = []
   private readonly sealAttemptsByExchange = new Map<string, number>()
@@ -556,7 +557,7 @@ export class VerifyRpcServer {
     if (op === 'http' || op === 'http.send') return this.handleHttp(args, nonce, 'http')
     if (op === 'http2') return this.handleHttp2(args, nonce)
     if (op === 'browser') return this.handleBrowser(args, nonce)
-    if (op === 'oob') return this.handleOob(args)
+    if (op === 'oob') return this.handleOob(args); if (op === 'mint_tenancy_canary') return this.handleMintTenancyCanary(args)
     if (op === 'race' || op === 'race.burst') return this.handleRace(args, nonce)
     if (op === 'capability.seal') return this.handleCapabilitySeal(args, nonce)
     if (op === 'crypto.hmacSign') return this.handleCryptoHmacSign(args, nonce); if (op === 'crypto.hash' || op === 'crypto.digest') return this.handleCryptoHash(args, nonce)
@@ -672,13 +673,11 @@ export class VerifyRpcServer {
     }
     const authMutation = parseVerifyAuthMutation(args.authMutation, persona)
     const brokerRequest: BrokerHttpRequest = {
-      origin,
-      method: method as BrokerHttpRequest['method'],
-      pathAndQuery: rawPath,
+      origin, method: method as BrokerHttpRequest['method'], pathAndQuery: rawPath,
       ...(Object.keys(headers).length ? { headers } : {}),
       ...(body !== undefined ? { body } : {}),
-      ...(persona ? { persona } : {}),
-      ...(session ? { session } : {}),
+      ...(persona ? { persona } : {}), ...(session ? { session } : {}),
+      ...(persona && !isReadMethod(method) && args.csrfMode !== 'omit' && resolvePersonaAuthKind(this.options.grant.personas?.get(persona)) === 'cookie' ? { csrfBind: true } : {}), // live-seam symmetry
       ...(role ? { sessionGroupRole: role as BrokerHttpRequest['sessionGroupRole'] } : {}),
       ...(authMutation ? { authMutation: authMutation as BrokerHttpRequest['authMutation'] } : {}),
       ...(typeof args.followRedirects === 'boolean' ? { followRedirects: args.followRedirects } : {}),
@@ -1478,26 +1477,27 @@ export class VerifyRpcServer {
     return matched
   }
 
+  /** C2-P1: mint a real `kovo_tc_` tenancy canary (`victim_seed` / `attacker_mutation`, owner = `principalId`) into the host mint ledger; OOB SSRF stays on `oob`. */
+  private handleMintTenancyCanary(args: Record<string, unknown>): unknown {
+    const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 128) : undefined), purpose = str(args.purpose), principalId = str(args.principalId) ?? str(args.persona)
+    const minted = mintTenancyCanaryIntoLedger({ ...(purpose ? { purpose } : {}), ...(principalId ? { principalId } : {}) }, this.options.grant.personas, this.options.hostMintLedger ?? this.sessionMintLedger)
+    if (!minted) throw new Error("mint_tenancy_canary requires purpose 'victim_seed' or 'attacker_mutation' (use ctx.oob.mint / ctx.oast.mint for OOB SSRF).")
+    return { token: minted.token, kind: 'tenancy_canary', purpose, ...(principalId ? { principalId } : {}), hostLedgerBound: this.options.hostMintLedger !== undefined }
+  }
   private async handleOob(args: Record<string, unknown>): Promise<unknown> {
     const canary = this.options.canary ?? (this.options.grant as Grant & { canaryBroker?: VerifyCanaryBroker }).canaryBroker
     if (!canary) throw new Error('OOB canaries are not available for this run.')
     const action = typeof args.action === 'string' ? args.action : 'mint'
     if (action === 'mint') {
-      const label = typeof args.label === 'string' ? args.label.slice(0, 80) : 'verify'
-      const origin = typeof args.origin === 'string' && args.origin ? args.origin : this.options.targetOrigins?.[0]
-      const started = Date.now()
+      const label = typeof args.label === 'string' ? args.label.slice(0, 80) : 'verify', origin = typeof args.origin === 'string' && args.origin ? args.origin : this.options.targetOrigins?.[0], started = Date.now()
       const minted = canary.mintCanary(this.options.runId, label, origin, { assignmentId: this.options.assignmentId }) as ReturnType<VerifyCanaryBroker['mintCanary']> & { id?: string }
       const normalizedToken = minted.token.trim().toLowerCase()
       if (!normalizedToken) throw new Error('OOB canary broker returned an empty token.')
       const canaryId = typeof minted.id === 'string' && minted.id ? minted.id : normalizedToken
       this.mintedCanaries.set(normalizedToken, { token: minted.token, canaryId, runId: this.options.runId, attemptId: this.nonce, mintedAtMs: started })
-      const record = this.transcript.record({
-        op: 'oob',
-        startedAt: started,
-        durationMs: Date.now() - started,
+      const record = this.transcript.record({ op: 'oob', startedAt: started, durationMs: Date.now() - started,
         request: { origin: origin ?? '', method: 'MINT', pathAndQuery: '/', headers: {}, bodyBytes: 0, bodySha256: createHash('sha256').update('').digest('hex'), nonce: this.nonce },
-        artifact: { kind: 'oob-mint', token: minted.token, url: minted.httpUrl, dnsHost: minted.dnsHost, hit: false },
-      })
+        artifact: { kind: 'oob-mint', token: minted.token, url: minted.httpUrl, dnsHost: minted.dnsHost, hit: false } })
       return this.scrubRecord({ exchangeId: record.exchangeId, token: minted.token, url: minted.httpUrl, dnsHost: minted.dnsHost, ...(minted.id ? { canaryId: minted.id } : {}) })
     }
     if (action === 'subscribe') {

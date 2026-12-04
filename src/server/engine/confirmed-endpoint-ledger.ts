@@ -42,7 +42,7 @@ export interface RecordNonRecoverableRejectInput {
   readonly reason?: string
   readonly reasonCode?: string
   readonly scriptReason?: string
-  readonly evidence?: Readonly<Record<string, string | number | boolean>>
+  readonly evidence?: VerifyRejectEvidence
 }
 
 export interface MatchNonRecoverableRejectInput {
@@ -164,6 +164,47 @@ export function extractNonRecoverableRejectCode(input: {
     }
   }
   return undefined
+}
+
+/** Structured verifier evidence carried with a reject (`rejectClass` / `failedStage` / `rejectedBy` codes, never raw bodies). */
+export type VerifyRejectEvidence = Readonly<Record<string, string | number | boolean>>
+
+/** Host glue / preflight / decoder stages: a miss here says nothing about the endpoint, so it is NEVER negatively cached. */
+const GLUE_REJECT_CODES: ReadonlySet<string> = new Set([
+  'glue_preflight', 'host_preflight', 'option7_preflight', 'trace_compiler', 'script_runtime', 'trace_compile_failed',
+  'script_execution_error', 'verify_backend_unavailable', 'exchange_capture_missing', 'exchange_match_missing',
+  'claims_missing', 'selector_undecodable', 'v9_kernel_compile_failed', 'v9_kernel_script_error', 'v9_no_verify_backend',
+  'v9_no_recorded_exchanges', 'v9_no_matched_host_exchanges',
+])
+const GLUE_REASON_MARKERS: readonly string[] = [
+  'script proof error:', 'compile: failed', 'no verify backend', 'no recorded exchanges', 'no matched host exchanges',
+  'exchange_capture_missing', 'exchange_match_missing', 'trace_compile_failed', 'script_execution_error', 'verify_backend_unavailable',
+]
+
+/**
+ * C2-P1: true when a `verify_chain` reject came from host glue (trace compile, script runtime, missing capture/match,
+ * no verify backend, preflight, decoder) rather than a kernel semantic verdict. Structured codes win; reason text is a
+ * conservative fallback for callers that only carry the rendered reason.
+ */
+export function isGlueOrPreflightVerifyReject(input: {
+  readonly reason?: string
+  readonly reasonCode?: string
+  readonly scriptReason?: string
+  readonly evidence?: VerifyRejectEvidence
+}): boolean {
+  const ev = input.evidence
+  if (ev?.rejectClass === 'kernel_semantic') return false
+  for (const raw of [ev?.rejectClass, ev?.failedStage, ev?.rejectedBy, ev?.gap, input.reasonCode]) {
+    if (typeof raw !== 'string') continue
+    const code = raw.trim().toLowerCase()
+    if (GLUE_REJECT_CODES.has(code) || code.startsWith('preflight_')) return true
+  }
+  for (const raw of [input.reason, input.scriptReason]) {
+    if (typeof raw !== 'string' || raw.length === 0) continue
+    const lower = raw.toLowerCase()
+    if (GLUE_REASON_MARKERS.some(m => lower.includes(m))) return true
+  }
+  return false
 }
 
 function normalizeOrigin(raw?: string): string {
@@ -349,7 +390,7 @@ export class ConfirmedEndpointLedger {
     const oracle = typeof input.oracle === 'string' ? input.oracle.trim().toLowerCase() : ''
     if (oracle.length === 0) return undefined
     const reasonCode = extractNonRecoverableRejectCode(input)
-    if (!reasonCode) return undefined
+    if (!reasonCode || isGlueOrPreflightVerifyReject(input)) return undefined // glue/preflight misses never become permanent vetoes
     const norm = this.normalizeEndpoint(input)
     const key = `${norm.origin}|${norm.operationKey}|${oracle}`
     if (this.nonRecoverableKeys.has(key)) {

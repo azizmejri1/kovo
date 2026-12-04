@@ -64,10 +64,10 @@ import { adoptV9RunWorldState, releaseV9RunWorldState } from './run-world-state.
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import { classifyV9VerifyRejection, type V9VerifyGap } from './verify-reject-telemetry.ts'
 import type {
-  EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
+  ArmScopedPrincipalPolicy, EngineHttpRequest, EngineHttpResponse, NonProbeArm, Option7FactRecord, Option7HttpTransport,
   Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture,
 } from './option7-coordinator.ts'
-import type { GridPersonaPrincipal, GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
+import type { GridPersonaPrincipal, GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
 
 export { resolveV9RepoDir }
@@ -272,8 +272,8 @@ function buildPathAndQuery(path: string, query?: Readonly<Record<string, string>
   const u = new URL(base, 'http://kovo.local'); for (const [k, v] of Object.entries(query)) u.searchParams.set(k, String(v)); return `${u.pathname}${u.search}`
 }
 const effectiveDurationMs = (run: Run, fallbackMaxMs: number): number => { const cap = Number((run as { maxDurationMs?: number }).maxDurationMs); return Number.isFinite(cap) && cap > 0 ? cap : (Number.isFinite(fallbackMaxMs) && fallbackMaxMs > 0 ? fallbackMaxMs : 30 * 60_000) }
-/** Clamp run turn budget (`workerMaxTurns`) into a balanced per-asset Option 7 turn allowance [18, 28]. */
-const computeV9MaxTurnsPerBranch = (run: Run): number => { const raw = Number((run as { config?: { workerMaxTurns?: number } }).config?.workerMaxTurns ?? run.workerMaxTurns); return Math.max(18, Math.min(28, Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 24)) }
+/** Operator per-branch turn budget (`workerMaxTurns`) passed through UNCLAMPED; absent/invalid -> `undefined` so `Option7Engine.maxTurns()` (run budgets + stall guard) governs. */
+export const computeV9MaxTurnsPerBranch = (run: Pick<Run, 'workerMaxTurns'>): number | undefined => { const raw = Number((run as { config?: { workerMaxTurns?: number } }).config?.workerMaxTurns ?? run.workerMaxTurns); return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : undefined }
 /** Reserve a 15s graceful shutdown margin when run duration >= 30s so Option 7 completes before external stop timers fire. */
 export const computeV9DeadlineMs = (startedAt: number, maxDurationMs: number): number => { const effective = Number.isFinite(maxDurationMs) && maxDurationMs > 0 ? maxDurationMs : 30 * 60_000; return startedAt + (effective >= 30_000 ? Math.max(10_000, effective - 15_000) : effective) }
 const CANONICAL_ROLES: readonly string[] = ['superadmin', 'owner', 'admin', 'billing', 'manager', 'editor', 'member', 'user', 'viewer', 'readonly', 'guest']
@@ -326,7 +326,7 @@ function mapPrivilegeTier(p: ResolvedPersona, elevated: boolean, multiTenant: bo
 }
 
 function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: string): {
-  personas: Map<string, ResolvedPersona>; principals: GridPrincipal[]; scopePolicy: PrincipalScopePolicy; secrets: NamedSecret[]; disposeClones: () => void
+  personas: Map<string, ResolvedPersona>; principals: GridPrincipal[]; scopePolicy: ArmScopedPrincipalPolicy; secrets: NamedSecret[]; disposeClones: () => void
 } {
   const resolved = resolveRunPersonas(host.storage, run.projectId, run.approvedPersonaIds)
   const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory }); custody.registerPersonas(resolved)
@@ -349,7 +349,8 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
   const principals: GridPrincipal[] = hasAnon ? authPrincipals : [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }, ...authPrincipals]
   const nonAdminAuthIds = authPrincipals.filter(p => p.authState === 'revoked' || p.multiTenant || p.privilegeTier !== 'high').map(p => p.id)
   const allowedPrincipalIds = [...new Set(['anon', 'anonymous', ...(nonAdminAuthIds.length > 0 ? nonAdminAuthIds : authPrincipals.map(p => p.id))])]
-  return { personas, principals, scopePolicy: { allowedPrincipalIds, policyName: 'v9-live-run-scope', stage: 'option7' }, secrets: mergeRunSecretsWithCustody([], personaSecrets(personas), custody), disposeClones: () => { for (const c of clones) c.dispose() } }
+  const armOnlyPrincipalIds = authPrincipals.filter(p => p.authState === 'active' && !allowedPrincipalIds.includes(p.id)).map(p => p.id) // high-privilege: setup/control arms only (never probe)
+  return { personas, principals, scopePolicy: { allowedPrincipalIds, ...(armOnlyPrincipalIds.length > 0 ? { armOnlyPrincipalIds } : {}), policyName: 'v9-live-run-scope', stage: 'option7' }, secrets: mergeRunSecretsWithCustody([], personaSecrets(personas), custody), disposeClones: () => { for (const c of clones) c.dispose() } }
 }
 
 export type V9CsrfMode = 'auto' | 'omit'
@@ -371,6 +372,7 @@ export interface V9EgressCtx {
   readonly metrics: V9LiveMetrics; readonly recordedExchanges: RecordedRequestExchange[]; readonly exchangeMeta: Map<string, HostExchangeCustodyMeta>
   readonly principalTiers: ReadonlyMap<string, GridPrincipal['privilegeTier']>; readonly deadlineMs: number; readonly breaker: HostTimeoutBreaker
   readonly personaLedger?: PersonaObjectLedger; readonly wireCatalog?: WireTemplateCatalog; readonly hostMintLedger?: HostCanaryMintRecord[]; readonly credentialProvenance?: CredentialProvenanceStore | null
+  readonly nonProbeArms?: Map<string, NonProbeArm> // host-side `http_send` setup/control arm tags: provenance only, never a verify terminal
 }
 
 const isCookieAuthPersona = (p: ResolvedPersona | undefined): boolean => Boolean(
@@ -444,7 +446,7 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
     requestBody: req.body, requestJson: reqJson, responseBody: traceBody, responseJson: respJson,
     responseHeaders: traceHeaders, timestampMs: Date.now(), brokerResult: res,
   })
-  e.exchangeMeta.set(saved.id, meta)
+  e.exchangeMeta.set(saved.id, meta); if (req.arm) e.nonProbeArms?.set(saved.id, req.arm)
   e.recordedExchanges.push(recorded)
   if (res.status >= 200 && res.status < 300) {
     const ownerPersona = res.personaHandle ?? req.principalId ?? 'anon', pRec = e.grant.personas?.get(ownerPersona)
@@ -563,7 +565,7 @@ const toSingleReceiptRow = (r: { vulnClass: string; target: ReplayProofReceiptRo
 export function createV9KernelVerifier(
   host: V9LiveSeamHost, run: Run, assignment: Assignment, grant: Grant, secrets: readonly NamedSecret[],
   metrics: V9LiveMetrics, recordedExchanges: RecordedRequestExchange[], coverage: V9CoverageLedger,
-  opts?: { readonly hostMintLedger?: readonly HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly credentialProvenance?: CredentialProvenanceStore; readonly choreography?: LiveChoreographySeam }, // choreography: KOVO_V11_CONTROL_CHOREOGRAPHY live broker + route-catalog K3 witnesses
+  opts?: { readonly hostMintLedger?: readonly HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly credentialProvenance?: CredentialProvenanceStore; readonly choreography?: LiveChoreographySeam; readonly nonProbeArms?: ReadonlyMap<string, NonProbeArm> }, // choreography: KOVO_V11_CONTROL_CHOREOGRAPHY live broker + route-catalog K3 witnesses
 ): Option7Verifier & VerifyChainPreflightSink {
   const project = host.storage.project(run.projectId)
   const verifyBackend = makeLocalVerifyBackend(host.backend, project.environment === 'local-lab')
@@ -594,7 +596,7 @@ export function createV9KernelVerifier(
       try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, { assetId: asset.assetId, terminalExchangeId, verified, outcome: verified ? 'confirmed' : 'rejected', ...(oracleId ? { oracleId } : {}), reason: cleanReason, ...(rejectCodes ?? {}), ...(kernelVerdict.compositeFailedStage ? { compositeFailedStage: kernelVerdict.compositeFailedStage } : {}), ...(sReason ? { scriptReason: sReason } : {}), ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}), ...(!verified && missingFact ? { missingFacts: [missingFact] } : {}), ...(choreo ?? {}), invariant: invariant.kind, hopCount: draft.hops.length }) } catch { /* ignore */ }
       const termEx = kernelRan ? recordedExchanges.find(ex => ex.exchangeId === terminalExchangeId && ex.origin.toLowerCase() === draft.terminal.origin.toLowerCase()) : undefined
       if (!verified) coverage.report({ origin: draft.terminal.origin, category: agentProofAttribution(vulnClass).category, route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`, summary: `Option 7 v9 verify_chain rejected a ${vulnClass} candidate: ${cleanReason}`, ...(termEx ? { status: 'no_issue_found', exchangeIds: [termEx.exchangeId] } : { status: 'needs_follow_up', proofGapReason: gap }) })
-      return { verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`, ...(sReason ? { scriptReason: sReason } : {}), ...(evidence || choreo || (!verified && missingFact) ? { evidence: { ...choreo, ...evidence, ...(!verified && missingFact ? { missingFact } : {}) } } : {}) }
+      return { verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`, ...(sReason ? { scriptReason: sReason } : {}), ...(evidence || choreo || rejectCodes ? { evidence: { ...choreo, ...evidence, ...(!verified && missingFact ? { missingFact } : {}), ...(rejectCodes ? { rejectClass: gap === 'v9_kernel_rejected' ? 'kernel_semantic' : 'glue_preflight', failedStage: rejectCodes.failedStage } : {}) } } : {}) }
     }
     const runHostAdjudicator = async (targetOracle: LiveTenancyOracleId) => { // typed missing-fact rejects auto-choreograph controls + K3 witnesses through the live broker (flag-gated)
       const effectiveTermId = hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draft.terminal.exchangeId, choreoArgs = opts?.choreography?.argsFor(effectiveTermId, draft.terminal.origin, targetOracle, draft.terminal.path) ?? null
@@ -609,6 +611,7 @@ export function createV9KernelVerifier(
       }
       scriptReason = out.reason; gap = 'v9_kernel_rejected'; missingFact = out.missingFact; kernelVerdict = { reason: out.rejectedBy ?? 'oracle_rejected', rejectedBy: targetOracle }; return null
     }
+    const termArm = opts?.nonProbeArms?.get(hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draft.terminal.exchangeId); if (termArm) { gap = 'v9_no_matched_host_exchanges'; return finish(false, `non_probe_arm_terminal: the cited terminal is ${termArm}-arm traffic (never violation evidence); cite an attacker probe exchange`) }
     if (isDirectTenancy && hints?.oracle) return (await runHostAdjudicator(hints.oracle)) ?? finish(false, scriptReason ?? 'no confirmed receipt')
     // Single-hop drafts (incl. `oracle: null`) adjudicate FIRST via HostTranscriptAdjudicator over every applicable authz oracle (transcript-evidenced, then vuln-class); composite-receipt is reserved for genuine multi-hop chains, and a single-hop draft's composite rejection (ANY stage) is re-judged from its host transcript (same seam as submit_verify_script).
     const singleHop = !isGenuineMultiHopDraft(draft), legacyDirect = draft.causalEdges.length === 0 && (invariant.kind === 'tenant_isolation' || invariant.kind === 'privilege_boundary'), hintClass = bugClassFromVulnClassHint(vulnClass), hintOracle: LiveTenancyOracleId | null = hintClass === 'authz_tenancy' ? 'tenancy_canary' : hintClass === 'authz_rbac' ? 'intra_tenant_rbac_bfla' : null
@@ -703,16 +706,15 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   try { releaseLiveClaim = host.claimLiveAssignment?.(assignment) ?? null; if (releaseLiveClaim) host.storage.updateWorker(assignment.id, { status: 'running' }) } catch { /* ignore if closed */ }
   const { personas, principals, scopePolicy, secrets, disposeClones } = bootstrapV9Personas(host, run, assignment.id)
   const routes = bootstrapV9Routes(host.storage, run), grant = buildV9Grant(host, run, assignment.id, personas, secrets)
-  const recordedExchanges: RecordedRequestExchange[] = [], exchangeMeta = new Map<string, HostExchangeCustodyMeta>(), credentialProvenance = new CredentialProvenanceStore() // ONE run store: World Builder + verifier + adjudicator
-  const principalTiers = new Map<string, GridPrincipal['privilegeTier']>(principals.map(p => [p.id.trim().toLowerCase(), p.privilegeTier]))
-  const breaker = new HostTimeoutBreaker(host.hostTimeouts)
+  const recordedExchanges: RecordedRequestExchange[] = [], exchangeMeta = new Map<string, HostExchangeCustodyMeta>(), nonProbeArms = new Map<string, NonProbeArm>(), credentialProvenance = new CredentialProvenanceStore() // ONE run store: World Builder + verifier + adjudicator
+  const principalTiers = new Map<string, GridPrincipal['privilegeTier']>(principals.map(p => [p.id.trim().toLowerCase(), p.privilegeTier])); const breaker = new HostTimeoutBreaker(host.hostTimeouts)
   let priorQuarantine: readonly V9PriorQuarantine[] = []
   try { priorQuarantine = host.priorQuarantine?.(run) ?? [] } catch { /* advisory */ }
   try { seedV9BreakerFromPriorQuarantine(breaker, priorQuarantine, approvedOrigins, (msg, detail) => host.storage.event(run.id, 'host.quarantined', msg, { assignmentId: assignment.id, ...detail })) } catch { /* advisory */ }
   const edgeProtectedOrigins = v9EdgeProtectedOrigins(priorQuarantine, approvedOrigins)
   const personaLedger = new PersonaObjectLedger({ principals }), wireCatalog = adoptV9RunWorldState({ runId: run.id, storage: host.storage, approvedOrigins, secrets, personaLedger }), hostMintLedger = seedHostMintLedgerFromGrant(grant.personas) // pre-Phase-0 catalog, backfilled from stored Phase-0 exchanges
   hydratePersonaLedgerFromStorage(personaLedger, host.storage, run.id, secrets)
-  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, principalTiers, deadlineMs, breaker, personaLedger, wireCatalog, hostMintLedger, credentialProvenance }
+  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, nonProbeArms, principalTiers, deadlineMs, breaker, personaLedger, wireCatalog, hostMintLedger, credentialProvenance }
   const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress), v9WebSocketTransport = createV9BrokerWebSocketTransport(egress)
   const specialistPool = resolveSpecialistModelPool(host.profiles)
   const baseTurnDriver = createV9TurnDriver({
@@ -731,7 +733,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   }
   const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab'), hostMintLedger, hostRolePremises, credentialProvenance })
   const mintOracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) => mintTenancyCanaryIntoLedger(args as Parameters<typeof mintTenancyCanaryIntoLedger>[0], grant.personas, hostMintLedger) ?? baseOracleHandlers.mintCanary!(args) } : baseOracleHandlers
-  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises, credentialProvenance, choreography: createLiveChoreographySeam({ transport: v9Transport, recordedExchanges, routes, isRunStop: err => err instanceof BudgetExceededError || host.signal.aborted || metrics.terminationReason !== 'completed' }) })
+  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises, credentialProvenance, nonProbeArms, choreography: createLiveChoreographySeam({ transport: v9Transport, recordedExchanges, routes, isRunStop: err => err instanceof BudgetExceededError || host.signal.aborted || metrics.terminationReason !== 'completed' }) })
   const onMatrixConfirmed = (outcome: MatrixTenancyCorroborationOutcome) => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) metrics.confirmedPersisted += 1; return p }
   const v9Verifier = Object.assign(serializeVerifierByOrigin(rawVerifier, {
     signal: host.signal,

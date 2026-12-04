@@ -1075,16 +1075,15 @@ test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/
       permitted: () => true,
     })
 
-    // 1. maxTurnsPerBranch derived from run workerMaxTurns and clamped to [18, 28]
+    // 1. maxTurnsPerBranch is the operator's run workerMaxTurns, passed through UNCLAMPED (C2-P1: no hidden [18, 28] micro-cap)
     const defaultSeam = buildV9LiveSeam(makeHost(), baseRun)
-    assert.ok(typeof defaultSeam.maxTurnsPerBranch === 'number' && defaultSeam.maxTurnsPerBranch >= 18 && defaultSeam.maxTurnsPerBranch <= 28,
-      `expected maxTurnsPerBranch in [18, 28], got ${String(defaultSeam.maxTurnsPerBranch)}`)
+    assert.equal(defaultSeam.maxTurnsPerBranch, baseRun.workerMaxTurns, 'default seam carries the run workerMaxTurns budget')
     const lowSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 10 })
-    assert.equal(lowSeam.maxTurnsPerBranch, 18, 'workerMaxTurns below 18 must clamp to 18')
+    assert.equal(lowSeam.maxTurnsPerBranch, 10, 'workerMaxTurns=10 must pass through unclamped')
     const midSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 22 })
     assert.equal(midSeam.maxTurnsPerBranch, 22, 'workerMaxTurns=22 must pass through unclamped')
     const highSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 180 })
-    assert.equal(highSeam.maxTurnsPerBranch, 28, 'workerMaxTurns above 28 must clamp to 28')
+    assert.equal(highSeam.maxTurnsPerBranch, 180, 'workerMaxTurns=180 must pass through unclamped')
 
     // 2. PrincipalScopePolicy allows low-priv & anon personas on admin/cross-tenant routes, blocks pre-seeded owner control shortcut
     const policy = defaultSeam.principalScopePolicy
@@ -1103,7 +1102,7 @@ test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/
       leadMarketEnabled: false,
       storage,
       allowedOrigins: defaultSeam.allowedOrigins,
-      maxTurnsPerBranch: lowSeam.maxTurnsPerBranch,
+      maxTurnsPerBranch: midSeam.maxTurnsPerBranch,
       principals: defaultSeam.principals,
       principalScopePolicy: defaultSeam.principalScopePolicy,
       routes: [
