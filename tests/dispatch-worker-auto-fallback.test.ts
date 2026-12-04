@@ -1,7 +1,7 @@
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -296,7 +296,8 @@ describe('dispatch-worker auto-fallback: CLI', () => {
     assert.equal(claudeArgv[claudeArgv.indexOf('--model') + 1], 'opus', 'claude stays pinned to opus')
     assert.ok(!claudeArgv.some((a) => /sonnet|haiku/i.test(a)))
     const oc = seq[1]!
-    assert.equal(oc.cwd, wt, 'opencode runs on the preserved worktree')
+    // process.cwd() is physical; run-fast-tests.sh points TMPDIR at a /tmp symlink, so compare realpaths.
+    assert.equal(realpathSync(oc.cwd), realpathSync(wt), 'opencode runs on the preserved worktree')
     assert.deepEqual(oc.argv.slice(0, OPENCODE_ARGS_PREFIX.length), OPENCODE_ARGS_PREFIX)
     const ocPrompt = oc.argv[OPENCODE_ARGS_PREFIX.length]!
     assert.match(ocPrompt, /^HANDOFF NOTE \(dispatch-worker auto-fallback, single job\):/)
