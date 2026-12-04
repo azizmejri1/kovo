@@ -8,6 +8,7 @@ import { isAuthInfraRoute } from './capability-matrix-prober.ts'
 import { canonicalOrigin, countNextActionsByOrigin, dedicatedOriginCap, isHighSignalHypothesis, isHttpOrigin, normalizeEdgeProtectedOrigins, originSlug, splitHighSignalOrigins } from './asset-origin-split.ts'
 import { buildUnmappedEndpointSweepLeads } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
+import { canonicalOperationTemplate, operationNameStems } from '../core/url/operation-suffix.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 
 export type SecurityInvariantKind =
@@ -144,6 +145,8 @@ const IGNORED_CATEGORY_KEYS: ReadonlySet<string> = new Set([
 const HIGH_VALUE_CATEGORIES: ReadonlySet<string> = new Set(CATEGORY_TOKENS.map(([name]) => name))
 const VERSION_LIKE: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest', 'graphql', 'svc', 'service', 'services', 'internal'])
 const DEFAULT_MAX_ASSETS = 8
+/** CRUD verbs leading operation names (`updateMember`): never the semantic domain of a fallback `domain_<stem>` bucket. */
+const OPERATION_VERB_STEMS: ReadonlySet<string> = new Set(['get', 'find', 'list', 'create', 'update', 'delete', 'remove', 'add', 'set', 'upsert', 'fetch', 'search', 'query', 'mutation'])
 
 function normalizeCategoryKey(raw?: string): string | null {
   if (typeof raw !== 'string') return null
@@ -222,7 +225,8 @@ function stemTokens(pathTemplate: string): string[] {
     }
     if (current.length > 0) out.push(current)
   }
-  return out.filter(stem => stem.length > 1 && !VERSION_LIKE.has(stem) && !/^\d+$/.test(stem))
+  // Multiplexed operations (`/graphql#gql:mutation:updateMember`) triage by their operation name, never one shared MISC bucket.
+  return [...out, ...operationNameStems(pathTemplate)].filter(stem => stem.length > 1 && !VERSION_LIKE.has(stem) && !/^\d+$/.test(stem))
 }
 
 function categoryForStems(stems: readonly string[]): { category: string; matched: boolean } {
@@ -235,19 +239,19 @@ function categoryForStems(stems: readonly string[]): { category: string; matched
     if (best === null || score > best.score) best = { category, score }
   }
   if (best !== null) return { category: best.category, matched: true }
-  const fallback = stems.find(stem => stem.length > 2)
+  const fallback = stems.find(stem => stem.length > 2 && !OPERATION_VERB_STEMS.has(stem)) ?? stems.find(stem => stem.length > 2)
   return { category: fallback !== undefined ? `domain_${fallback}` : 'domain_misc', matched: false }
 }
 
 function routeKeyOf(origin: string, method: string, pathTemplate: string): string {
-  return `${origin.trim().toLowerCase()} ${method.trim().toUpperCase()} ${normalizePathTemplate(pathTemplate)}`
+  return `${origin.trim().toLowerCase()} ${method.trim().toUpperCase()} ${canonicalOperationTemplate(pathTemplate)}`
 }
 
 function extractHypothesisRoute(h: CodeAuditHypothesis): { method?: string; pathTemplate?: string } {
   const explicitMethod = typeof h.method === 'string' && HTTP_METHODS.has(h.method.trim().toUpperCase())
     ? h.method.trim().toUpperCase() : undefined
   if (typeof h.pathTemplate === 'string' && h.pathTemplate.trim().startsWith('/')) {
-    return { ...(explicitMethod ? { method: explicitMethod } : {}), pathTemplate: normalizePathTemplate(h.pathTemplate.trim()) }
+    return { ...(explicitMethod ? { method: explicitMethod } : {}), pathTemplate: canonicalOperationTemplate(h.pathTemplate.trim()) }
   }
   const raw = typeof h.routeOrAction === 'string' ? h.routeOrAction.trim() : ''
   if (raw.length === 0) return explicitMethod ? { method: explicitMethod } : {}
@@ -264,7 +268,7 @@ function extractHypothesisRoute(h: CodeAuditHypothesis): { method?: string; path
   }
   return {
     ...(method ? { method } : {}),
-    ...(pathToken ? { pathTemplate: normalizePathTemplate(pathToken) } : {}),
+    ...(pathToken ? { pathTemplate: canonicalOperationTemplate(pathToken) } : {}),
   }
 }
 
@@ -437,7 +441,7 @@ function mergeRoutes(input: AssetTriageInput): GridRoute[] {
       routeKey: key,
       origin: route.origin.trim().toLowerCase(),
       method: route.method.trim().toUpperCase(),
-      pathTemplate: normalizePathTemplate(route.pathTemplate),
+      pathTemplate: canonicalOperationTemplate(route.pathTemplate),
       authSchemes: [...new Set([...(prior?.authSchemes ?? []), ...route.authSchemes.map(s => s.trim())])],
       isMutation: (prior?.isMutation === true) || route.isMutation === true || MUTATING_METHODS.has(route.method.trim().toUpperCase()),
       isAuthInfra: (prior?.isAuthInfra === true) || route.isAuthInfra === true,
@@ -652,7 +656,7 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const routesByCategory = new Map<string, GridRoute[]>()
   const routeCategoryByPath = new Map<string, string>()
   const baseCategories = routes.map(route => {
-    const norm = normalizePathTemplate(route.pathTemplate)
+    const norm = canonicalOperationTemplate(route.pathTemplate)
     const stems = stemTokens(route.pathTemplate)
     const base = categoryForStems(stems)
     const hypTargeted = hypothesisPathCategory.has(norm)
@@ -667,7 +671,7 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   routes.forEach((route, i) => {
     const base = baseCategories[i]!
     const category = base === MISC_CATEGORY ? (miscByOrigin?.get(route.origin) ?? base) : base
-    const norm = normalizePathTemplate(route.pathTemplate)
+    const norm = canonicalOperationTemplate(route.pathTemplate)
     routesByCategory.set(category, [...(routesByCategory.get(category) ?? []), route])
     if (!routeCategoryByPath.has(norm)) routeCategoryByPath.set(norm, category)
   })

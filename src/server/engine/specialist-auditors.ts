@@ -445,6 +445,20 @@ export const EMPTY_BRANCH_EXHAUSTION_STREAK = 2
 /** Live probes a high-confidence lead must spend without a confirm before its branch counts as a setup wall. */
 export const SETUP_WALL_MIN_LIVE_ATTEMPTS = 2
 
+/** Host choreography / setup / bookkeeping failure codes: the proof never reached a real live verdict. */
+const CHOREOGRAPHY_FAILURE_RE = /victim_mint_unbound|\bmissing_[a-z0-9_]+|principal_scope_denied|transcript_adjudication_rejected|choreograph|_unbound\b|setup_failed/i
+/** Live statuses that are a genuine denial of the probe itself. */
+const LIVE_DENIAL_STATUSES: ReadonlySet<number> = new Set([401, 403, 404])
+
+/**
+ * True when a failed proof attempt is a host choreography / setup / bookkeeping failure (every kernel reject names such a
+ * code) and the live wire never answered with a denial (401 / 403 / 404). Such a lead is inconclusive, never refuted.
+ */
+export function isChoreographyFailure(outcome: { readonly kernelRejectReasons: readonly string[]; readonly failedTrace: readonly FailedTraceEntry[] }): boolean {
+  if (outcome.kernelRejectReasons.length === 0 || !outcome.kernelRejectReasons.every(r => CHOREOGRAPHY_FAILURE_RE.test(r))) return false
+  return !outcome.failedTrace.some(t => LIVE_DENIAL_STATUSES.has(t.status))
+}
+
 /**
  * Setup-wall detector feeding Tier-2 `ProofSynthesizer`: a high-confidence lead (`evidenceStrength >= 0.7`) that made
  * `>= 2` live attempts with 0 confirms AND either drew a compiled kernel reject or failed every attempt (no 2xx —
@@ -696,6 +710,9 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
                 input.onNote?.(`tier-2 proof-synthesizer on ${lead.id}: confirmed=${synth.confirmed} (${synth.reason})`)
               } finally { inFlightEscalations -= 1 }
             }
+          } else if (isChoreographyFailure(outcome)) {
+            market.recordInconclusive(lead.id) // host choreography / setup failure is not a live denial: never bury the lead
+            input.onNote?.(`lead '${lead.id}' inconclusive (choreography/setup failure, not refuted): ${outcome.kernelRejectReasons[0]!.slice(0, 120)}`)
           } else {
             market.recordRefute(lead.id)
           }
@@ -705,7 +722,7 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
             releaseIdle(lead, asset)
             halt(stopNow)
           } else {
-            market.recordRefute(lead.id)
+            market.recordInconclusive(lead.id) // an isolated host error is never evidence against the lead
           }
           input.onNote?.(`lead '${lead.id}' isolated error: ${(err instanceof Error ? err.message : String(err)).slice(0, 180)}`)
         }

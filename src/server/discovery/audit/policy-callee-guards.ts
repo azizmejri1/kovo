@@ -7,6 +7,7 @@
  * in different files) never resolve, and nothing is followed past one hop (0-FP direction). Language grammar only, no
  * target-app identifiers. Hitting the per-handler ceiling is reported (`capped`), never silent.
  */
+import { isVacuousGuardLabel } from './guard-body-liveness.ts'
 
 /** Per-handler ceiling on resolved callee guards (scan stays linear; hitting it marks the policy model `truncated`). */
 export const MAX_CALLEE_GUARDS_PER_UNIT = 8
@@ -138,9 +139,10 @@ export interface NestGuardShape { readonly restricts: boolean; readonly adminDef
  * factory. Only role-named guards (`AdminGuard`, `RolesGuard`) and permission factories over STATIC flags
  * (`SettingsPermissionGuard(PermissionFlagType.WORKSPACE)`) may default to `admin`. A dynamic factory
  * (`PermissionGuard(req => req.params.scope)`) never does, and a bare `*PermissionGuard` class is returned in `refs` so the
- * extractor resolves its `canActivate` body instead (a grant-only admin fast-path there is not a restriction).
+ * extractor resolves its `canActivate` body instead (a grant-only admin fast-path there is not a restriction). Guard classes in
+ * `vacuous` (`collectVacuousGuardNames`: the body grants with no identity / role check) never restrict, whatever their name.
  */
-export function nestGuardShape(list: string): NestGuardShape {
+export function nestGuardShape(list: string, vacuous?: ReadonlySet<string>): NestGuardShape {
   const items: string[] = []
   let depth = 0, cur = ''
   for (const ch of list) {
@@ -156,6 +158,7 @@ export function nestGuardShape(list: string): NestGuardShape {
     const m = /^\s*(?:new\s+)?([\w$.]+)\s*(?:\(([\s\S]*?)\)?\s*)?$/.exec(item)
     const name = m?.[1]?.split('.').pop() ?? ''
     if (!m || !name) continue
+    if (vacuous?.has(name)) continue // body-inspected guard that grants unconditionally: a name is not a restriction
     if ((ROLE_NAMED_GUARD_RE.test(name) && !isOptOutGuard(name)) || /\bWorkspacePermission\./.test(item)) { restricts = adminDefault = true; continue }
     if (!/PermissionGuard$/.test(name) || isOptOutGuard(name)) continue
     restricts = true
@@ -239,4 +242,9 @@ export function unanchoredRouteHint(hint: string | undefined): boolean {
   const m = /^[A-Z]+\s+(\/[^\s#?]*)$/.exec(hint?.trim() ?? '')
   const segs = m ? m[1]!.split('/').filter(Boolean) : []
   return segs.length > 0 && segs.every(s => WILDCARD_SEG_RE.test(s))
+}
+
+/** Drop guards whose every guard-like identifier names a vacuous guard class / middleware (body-inspected, not name-trusted). */
+export function dropVacuousGuards<G extends { readonly text: string }>(guards: readonly G[], vacuous: ReadonlySet<string>): G[] {
+  return vacuous.size === 0 ? [...guards] : guards.filter(g => !isVacuousGuardLabel(g.text, vacuous))
 }

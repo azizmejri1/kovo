@@ -28,7 +28,7 @@ import type {
   ServiceOriginMapping,
 } from '../graph/program-graph.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
-import { operationSuffixOf, transportPathOf } from '../graph/nest-graphql-resolvers.ts'
+import { operationSuffixOf, transportPathOf } from '../graph/nest-graphql-resolvers.ts'; import { operationSuffixOfTemplate } from '../../core/url/operation-suffix.ts'; import { collectVacuousGuardNames, isVacuousGuardLabel } from '../audit/guard-body-liveness.ts'
 import { enumerateWorkspaceFiles, selectWorkspaceFiles, workspaceEnumerationCeiling } from '../workspace-file-budget.ts'
 import { resolvePhase0RequestTimeoutMs } from './phase0-timeout.ts'
 import { createPhase0Semaphore, mapOriginsWithConcurrency, runBoundedPool } from './phase0-concurrency.ts'
@@ -1294,14 +1294,14 @@ function finalizeRepoProgramGraphExtraction(
   // C10-A: services with no compose/ingress/port evidence get a second chance via the shared name-token origin matcher.
   const originMappings = bindUnmappedServicesByName(precomputedOriginMappings
     ?? (services.length ? mapServicesToOrigins(monorepoOriginInput(services, origins, inputs)) : []), origins)
-  const filesByPath = new Map(inputs.sourceFiles.map(file => [file.path, file.content]))
+  const filesByPath = new Map(inputs.sourceFiles.map(file => [file.path, file.content])), vacuousGuards = collectVacuousGuardNames(inputs.sourceFiles) // body-inspected
   const globalGuards = graph.globalMiddleware.filter(name => ADMIN_CHAIN_RE.test(name) || TENANT_CHAIN_RE.test(name) || /\b(?:auth|session|jwt|guard|login|authorize)/i.test(name))
   const routeOrigins: Record<string, RouteOriginResolution> = {}
   const routes: StaticExtractedRoute[] = []
   for (const route of graph.routes) {
     // Multiplexed protocol operations (`POST /graphql#gql:query:x`) keep their operation identity on the static route key.
     const pathTemplate = normalizeDiscoveryTemplate(route.path) + operationSuffixOf(route.path)
-    const guards = route.guards.length ? route.guards : globalGuards
+    const guards = (route.guards.length ? route.guards : globalGuards).filter(guard => !isVacuousGuardLabel(guard, vacuousGuards)) // a vacuous body never guards
     const authClass = authClassFromGuards(guards)
     const authRequirement = authRequirementFromGuards(guards, authClass)
     const tenantGuards = guards.filter(guard => TENANT_CHAIN_RE.test(guard))
@@ -1340,7 +1340,7 @@ function finalizeRepoProgramGraphExtraction(
     })
   }
   const baseHypotheses = deriveCodeToRuntimeHypotheses(graph, {
-    ...(recentDiffSignals?.length ? { recentDiffSignals } : {}),
+    ...(recentDiffSignals?.length ? { recentDiffSignals } : {}), vacuousGuards,
   })
   const hypotheses: CodeToRuntimeHypothesis[] = [...baseHypotheses]
   // When mounted repos have extracted AST routes that did not trigger the narrow intra-file sink
@@ -4581,7 +4581,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         scopeRevision,
         origin,
         method: route.method,
-        pathTemplate: transportPathOf(route.pathTemplate), // one shared transport row per multiplexed GraphQL endpoint
+        pathTemplate: transportPathOf(route.pathTemplate), // shared transport row (black-box probes); each operation also gets its own canonical row below
         source: 'repo_ast',
         framework: route.framework,
         authRequirement: operationSuffixOf(route.pathTemplate) ? null : route.authRequirement, // per-operation guards never relabel the shared endpoint
@@ -4590,7 +4590,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         riskScore: route.riskScore,
         codeLocation: route.codeLocation,
       })
-      endpointsDiscovered += 1
+      endpointsDiscovered += 1; if (operationSuffixOfTemplate(route.pathTemplate)) storage.upsertEndpoint({ runId, scopeRevision, origin, method: route.method, pathTemplate: route.pathTemplate, source: 'repo_ast', framework: route.framework, authRequirement: route.authRequirement, ownershipGuard: route.ownershipGuard, sinkKinds: route.sinkKinds, riskScore: route.riskScore, codeLocation: route.codeLocation }) // canonical operation row (`POST /graphql#gql:mutation:x`): distinct operations never collapse into one transport row
       dynamicPaths.add(transportPathOf(route.pathTemplate))
       for (const p of operationSuffixOf(route.pathTemplate) ? [] : route.params) { // operation args are GraphQL variables, not top-level JSON params
         if (!p.name || hasPrototypePollutionSegment(p.name)) continue

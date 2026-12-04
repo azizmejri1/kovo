@@ -15,7 +15,7 @@ import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { stripNextAppRouterUrlLessPath } from '../../core/url/next-app-route.ts'
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
 import { backfillUnresolvedHandlers } from './code-graph-port.ts'
-import { extractNestGraphqlResolvers, transportPathOf } from './nest-graphql-resolvers.ts'
+import { extractNestGraphqlResolvers, transportPathOf } from './nest-graphql-resolvers.ts'; import { isVacuousGuardLabel } from '../audit/guard-body-liveness.ts'
 
 export type ProgramFramework =
   | 'express'
@@ -3584,7 +3584,7 @@ export function mineSecurityRelevantCommitDiffs(
 
 export function deriveCodeToRuntimeHypotheses(
   graph: ProgramGraph,
-  options: ReversePathOptions & { recentDiffSignals?: readonly CommitDiffSignal[] } = {},
+  options: ReversePathOptions & { recentDiffSignals?: readonly CommitDiffSignal[]; /** body-inspected vacuous guard names */ vacuousGuards?: ReadonlySet<string> } = {},
 ): CodeToRuntimeHypothesis[] {
   const maxDepth = options.maxDepth ?? 7
   const hypotheses: CodeToRuntimeHypothesis[] = []
@@ -3599,7 +3599,7 @@ export function deriveCodeToRuntimeHypotheses(
   for (const route of graph.routes) {
     const adminPath = /\/(?:admin|internal|manage|management|backoffice|staff|console|superuser)(?:\/|$)/i.test(route.path)
     const adminHandler = /(?:admin|backoffice|superuser|staff)/i.test(route.handler)
-    const hasAdminGuard = route.guards.some(guard => ADMIN_GUARD_RE.test(guard))
+    const hasAdminGuard = route.guards.some(guard => ADMIN_GUARD_RE.test(guard) && !isVacuousGuardLabel(guard, options.vacuousGuards)) // never name-trust a vacuous body
     const guardDiffEvidence = guardDiffsForRoute(route, guardIndex)
       .map(diff => `missing_guard=${diff.guard} ${diff.symbol}@${diff.at} (sibling ${diff.sibling})`)
     if ((adminPath || adminHandler) && !hasAdminGuard) {

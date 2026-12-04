@@ -22,6 +22,7 @@ import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveDataAccessObligationScanBudgets, type DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
+import { maskDeadCodeLines } from './guard-body-liveness.ts'
 
 /** One ORM data-access site (input to the query-scoping sibling diff, `engine/sibling-guard-diff.ts#diffOrmQueryScoping`). */
 export interface OrmAccessSite {
@@ -321,12 +322,14 @@ function symbolNameOf(t: string, style: SymbolStyle): string | undefined {
 
 /**
  * True when the enclosing symbol (between `fromLine` and `toLine + 25`) compares a tenant key or calls an
- * access / permission check after the fetch (a post-fetch authorization satisfies the obligation).
+ * access / permission check after the fetch (a post-fetch authorization satisfies the obligation). Only LIVE code
+ * counts: checks inside constant-false branches or after an unconditional `return` / `throw` are dead (`maskDeadCode`).
  */
 export function hasPostFetchTenantCheck(lines: readonly string[], symbolLine: number, callLine: number, nextSymbolLine?: number): boolean {
   const end = Math.min(lines.length, nextSymbolLine !== undefined ? nextSymbolLine - 1 : callLine + 25)
-  for (let i = Math.max(0, symbolLine - 1); i < end; i += 1) {
-    const l = lines[i] ?? '', lower = l.toLowerCase().split('_').join('')
+  const start = Math.max(0, symbolLine - 1), live = maskDeadCodeLines(lines.slice(start, end))
+  for (let i = start; i < end; i += 1) {
+    const l = live[i - start] ?? '', lower = l.toLowerCase().split('_').join('')
     const compares = l.includes('===') || l.includes('!==') || l.includes(' == ') || l.includes(' != ') || l.includes('.equals(')
     if (compares && tenantStemsIn(l).length > 0) return true
     if (i + 1 > callLine && AUTH_CHECK_TOKENS.some(tok => lower.includes(tok)) && l.includes('(')) return true
