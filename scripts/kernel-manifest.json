@@ -26,6 +26,7 @@
     "src/server/kernel/oracles/anti-abuse-parity.ts",
     "src/server/kernel/oracles/effect-typing.ts",
     "src/server/kernel/oracles/field-scope-rls.ts",
+    "src/server/kernel/oracles/flow-canary.ts",
     "src/server/kernel/oracles/identity-binding.ts",
     "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts",
     "src/server/kernel/oracles/intra-tenant-rbac.ts",
@@ -265,6 +266,7 @@
         "src/server/kernel/fact-graph/index.ts::re-export",
         "src/server/kernel/oracles/effect-typing.ts::re-export",
         "src/server/kernel/oracles/field-scope-rls.ts::re-export",
+        "src/server/kernel/oracles/flow-canary.ts::re-export",
         "src/server/kernel/oracles/identity-binding.ts::re-export",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::re-export",
         "src/server/kernel/oracles/sca-corroborated-cve.ts::re-export",
@@ -365,6 +367,17 @@
       ],
       "matchedExports": [
         "evaluateFieldScopeRls"
+      ],
+      "reachableFrom": []
+    },
+    {
+      "file": "src/server/kernel/oracles/flow-canary.ts",
+      "reasons": [
+        "call_graph_reachable",
+        "confirmation_entrypoint"
+      ],
+      "matchedExports": [
+        "evaluateFlowCanary"
       ],
       "reachableFrom": []
     },
