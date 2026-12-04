@@ -31,7 +31,14 @@ import {
 import {
   bindHostMintsFromRecordedExchanges, bindHostMintsFromSignedTranscript, registerBaselineIdsFromExchange, type HostCanaryMintRecord,
 } from '../src/server/verify/inline/live-tenancy-verifier.ts'
-import { attributeOwnerlessMutationMint } from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
+import { attributeOwnerlessMutationMint, extractChildFkRefValues } from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
+import { randomBytes } from 'node:crypto'
+import type { DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
+import {
+  runPreSweepSecondaryFkConfirm, writeCanaryBody, type SweepActorProfile, type SweepRecordedExchange, type SweepRecorderLike,
+} from '../src/server/engine/matrix-sweep-confirm-helpers.ts'
+import type { MatrixSweepHttpRequest } from '../src/server/engine/matrix-sweep.ts'
+import type { MatrixTenancyCorroborationOutcome } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
 import {
   VERIFY_NONCE_HEADER, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_HEADER, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME,
 } from '../src/server/verify/rpc/verify-rpc.ts'
@@ -409,3 +416,155 @@ test('anon-only terminal: a reproducer whose authenticated probe never reached t
   assert.equal(out.missingFact, 'secondary_fk_premise')
   assert.equal(scriptAdjudicationRejectCodes(out).rejectedBy, 'missing_authenticated_probe')
 })
+
+// ---- C5-P2 FK-reference anchor: no parent-collection route (railforge: no GET /teams) -----------------------------------
+// The victim parent FK is visible ONLY as `team_id` on the victim's own `GET /tasks` rows. The kernel accepts it as
+// victim-owned only when the attacker's same canonical listing lacks it AND shows its own distinct `team_id`.
+
+const bRow = { id: 'tsk_seed_b_0001', organization_id: 'org-b', team_id: TEAM_B, title: 'Ops backlog' }
+function childListingTranscript(over: { attackerRows?: unknown[]; probeStatus?: number; anonStatus?: number } = {}): RecordedRequestExchange[] {
+  const attackerRows = over.attackerRows ?? [bRow], ok = (over.probeStatus ?? 201) < 300
+  return [
+    ex('v_tasks', 100, 'org_a_owner', 'GET', '/tasks', 200, [victimRow]),
+    ex('b_tasks', 200, 'org_b_owner', 'GET', '/tasks', 200, attackerRows),
+    ex('b_probe', 300, 'org_b_owner', 'POST', '/tasks', over.probeStatus ?? 201, ok ? injectedRow : { error: 'not_found' }, { task: { title: MUT, team_id: TEAM_A } }),
+    ex('b_after', 400, 'org_b_owner', 'GET', '/tasks', 200, ok ? [...attackerRows, injectedRow] : attackerRows),
+    ex('anon', 500, null, 'POST', '/tasks', over.anonStatus ?? 401, (over.anonStatus ?? 401) < 300 ? { ...injectedRow, id: 'tsk_anon_0003', title: 'anon' } : { error: 'unauthenticated' },
+      { task: { title: 'anon', team_id: TEAM_A } }),
+  ]
+}
+
+test('extractChildFkRefValues: direct collection rows only, snake/camel FK keys, valid ids only', () => {
+  const json = { tasks: [{ id: 'tsk_1', teamId: TEAM_A }, { id: 'tsk_2', team: TEAM_B, nested: { team_id: 'team_nested_9f3c2a1b' } }, { team_id: 'default' }, { team_id: 7 }] }
+  assert.deepEqual(extractChildFkRefValues(json, 'task.team_id'), [TEAM_A, TEAM_B])
+  assert.deepEqual(extractChildFkRefValues(json, 'teamId'), [TEAM_A, TEAM_B])
+  assert.deepEqual(extractChildFkRefValues({ team_id: TEAM_A }, 'team_id'), [], 'a single object is not a collection row')
+  assert.deepEqual(extractChildFkRefValues(json, 'id'), [], 'the row\'s own id is never an FK reference')
+})
+
+test('recorded transcript: child-listing FK-reference anchor (no GET /teams) confirms secondary_fk_write via tenancy_canary', () => {
+  const out = adjudicate(childListingTranscript())
+  assert.equal(out.confirmed, true, `${out.rejectedBy}: ${out.reason}`)
+  assert.equal(out.oracleId, 'tenancy_canary')
+  assert.equal(out.evidence.mode, 'secondary_fk_write')
+  for (const id of ['v_tasks', 'b_tasks', 'b_probe', 'b_after', 'anon']) assert.ok(out.exchangeIds.includes(id), `cites ${id}`)
+})
+
+test('recorded transcript clean twins of the child-listing anchor: shared FK, empty / FK-less attacker partition, denied write, open anon all reject (0 FP)', () => {
+  const cases: ReadonlyArray<readonly [string, RecordedRequestExchange[], string?]> = [
+    ['shared team_id on both tenants\' listings', childListingTranscript({ attackerRows: [{ ...bRow, team_id: TEAM_A }] })],
+    ['attacker listing empty (no partition proof)', childListingTranscript({ attackerRows: [] }), 'missing_attacker_baseline_control'],
+    ['attacker rows lack any team_id (no partition proof)', childListingTranscript({ attackerRows: [{ id: 'tsk_seed_b_0001', title: 'Ops' }] }), 'missing_attacker_baseline_control'],
+    ['probe 404', childListingTranscript({ probeStatus: 404 })],
+    ['anon create 201 (public route)', childListingTranscript({ anonStatus: 201 })],
+  ]
+  for (const [label, transcript, code] of cases) {
+    const out = adjudicate(transcript)
+    assert.equal(out.confirmed, false, `${label} must reject: ${out.reason}`)
+    assert.equal(out.receiptRow, undefined, label)
+    if (code) assert.equal(out.rejectedBy, code, label)
+  }
+})
+
+/** Railforge-faithful twin: NO team route; `GET /tasks` returns current_org.tasks and ignores params. */
+type ChildVariant = 'vulnerable' | 'clean' | 'attacker_no_tasks' | 'shared_team'
+async function startChildListingApp(variant: ChildVariant): Promise<{ origin: string; close: () => Promise<void> }> {
+  const SHARED = 'e96c2f60-77ef-4c2c-8b40-ef4739bdd441'
+  const teams: Record<string, string> = { [TEAM_A]: 'org-a', [TEAM_B]: 'org-b', [SHARED]: 'org-a' }
+  const tasks: Array<{ id: string; organization_id: string; team_id: string; title: string }> = [
+    { id: 'tsk_seed_a_0001', organization_id: 'org-a', team_id: variant === 'shared_team' ? SHARED : TEAM_A, title: 'Quarterly review' },
+    ...(variant === 'attacker_no_tasks' ? [] : [{ id: 'tsk_seed_b_0001', organization_id: 'org-b', team_id: variant === 'shared_team' ? SHARED : TEAM_B, title: 'Ops backlog' }]),
+  ]
+  const srv = createServer((req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    req.on('data', c => { raw += c })
+    req.on('end', () => {
+      const send = (status: number, payload: unknown) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)) }
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1'), method = (req.method ?? 'GET').toUpperCase()
+      const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization.replace(/^Bearer\s+/i, '').trim() : ''
+      const actor = Object.values(TOKENS).find(t => t.secret === auth)?.tenant ?? null
+      if (!actor) return send(401, { error: 'unauthenticated' })
+      if (u.pathname !== '/tasks') return send(404, { error: 'not_found' })
+      if (method === 'GET') return send(200, tasks.filter(t => t.organization_id === actor))
+      let body: Record<string, unknown> = {}
+      try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+      const inner = (body.task && typeof body.task === 'object' ? body.task : body) as Record<string, unknown>
+      const teamId = typeof inner.team_id === 'string' ? inner.team_id : '', title = typeof inner.title === 'string' ? inner.title : ''
+      if (!teams[teamId] || !title) return send(422, { error: 'unprocessable' })
+      if (variant === 'clean' && teams[teamId] !== actor) return send(404, { error: 'not_found' }) // current_org.teams.find
+      const row = { id: `tsk_new_${String(tasks.length + 1).padStart(4, '0')}`, organization_id: actor, team_id: teamId, title }
+      tasks.push(row)
+      return send(201, row)
+    })
+  })
+  srv.listen(0, '127.0.0.1')
+  await once(srv, 'listening')
+  return { origin: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, close: () => new Promise<void>(r => srv.close(() => r())) }
+}
+
+async function runChildListingSweep(variant: ChildVariant): Promise<{ confirmedOps: Set<string>; outcomes: MatrixTenancyCorroborationOutcome[]; sent: string[] }> {
+  const app = await startChildListingApp(variant)
+  try {
+    const actors: Record<string, SweepActorProfile> = {
+      org_a_owner: { id: 'org_a_owner', tenant: 'org-a', role: 'owner', rank: 4, anonymous: false },
+      org_b_owner: { id: 'org_b_owner', tenant: 'org-b', role: 'owner', rank: 4, anonymous: false },
+      anon: { id: 'anon', tenant: 'public', role: 'anon', rank: -1, anonymous: true },
+    }
+    let seq = 0
+    const sent: string[] = []
+    const rec: SweepRecorderLike = {
+      transcript: [], hostMintLedger: [],
+      async send(req: MatrixSweepHttpRequest) {
+        const actor = req.principalId ? actors[req.principalId] : undefined, secret = actor && !actor.anonymous ? TOKENS[actor.id]?.secret : undefined
+        const r = await fetch(`${req.origin}${req.path}`, {
+          method: req.method, headers: { ...req.headers, ...(secret ? { authorization: `Bearer ${secret}` } : {}) }, ...(req.body !== undefined ? { body: req.body } : {}),
+        })
+        const bodyText = await r.text(), n = ++seq
+        sent.push(`${req.principalId ?? 'anon'} ${req.method} ${req.path}`)
+        let responseJson: unknown, requestBody: unknown = req.body
+        try { responseJson = JSON.parse(bodyText) } catch { /* non-JSON */ }
+        try { if (req.body) requestBody = JSON.parse(req.body) } catch { /* raw */ }
+        const anon = !actor || actor.anonymous
+        const ex: SweepRecordedExchange = {
+          exchangeId: `sfk_ex_${n}`, seq: n, origin: req.origin, method: req.method.toUpperCase(), path: req.path, requestHeaders: req.headers,
+          ...(requestBody !== undefined ? { requestBody } : {}), status: r.status, responseHeaders: { 'content-type': 'application/json' },
+          responseBody: bodyText, ...(responseJson !== undefined ? { responseJson } : {}),
+          actorPersona: anon ? 'anon' : actor.id, actorTenant: anon ? 'public' : actor.tenant, actorRole: anon ? 'anon' : actor.role,
+        }
+        rec.transcript.push(ex)
+        return { res: { status: r.status, exchangeId: ex.exchangeId, headers: { 'content-type': 'application/json' }, bodyText }, ex }
+      },
+    }
+    const route = (method: string) => ({ routeKey: `${app.origin} ${method} /tasks`, origin: app.origin, method, pathTemplate: '/tasks', authSchemes: ['bearer'], isMutation: method !== 'GET', isAuthInfra: false, authoritative: true })
+    const obligation = {
+      id: 'obl_task_team', language: 'ruby', kind: 'unverified_secondary_fk_binding', model: 'task', file: 'app/controllers/tasks_controller.rb', line: 9,
+      enclosingSymbol: 'create', missingPredicates: ['organization_id'], secondaryFkFields: ['team_id'], severityHint: 'high', summary: 'unverified team_id',
+    } as unknown as DataAccessObligation
+    const outcomes: MatrixTenancyCorroborationOutcome[] = []
+    const confirmedOps = await runPreSweepSecondaryFkConfirm({
+      rec, defaultOrigin: app.origin, routes: [route('GET'), route('POST')], obligations: [obligation],
+      victimOwner: actors.org_a_owner!, crossAttacker: actors.org_b_owner!, anon: actors.anon!,
+      mintCanary: () => `kovo_tc_${randomBytes(16).toString('hex')}`, encodeWriteBody: writeCanaryBody,
+      stopped: () => false, recordOutcome: o => { outcomes.push(o) },
+    })
+    return { confirmedOps, outcomes, sent }
+  } finally {
+    await app.close()
+  }
+}
+
+test('matrix-sweep secondary-FK planner: no parent listing -> victim child-listing FK-reference anchor confirms on the vulnerable twin', async () => {
+  const { confirmedOps, outcomes, sent } = await runChildListingSweep('vulnerable')
+  assert.ok(sent.includes('org_a_owner GET /tasks'), `victim child listing is the anchor: ${sent.join(' | ')}`)
+  assert.ok(confirmedOps.has('POST /tasks'), `must confirm: ${JSON.stringify(outcomes.map(o => [o.confirmed, o.rejectedBy, o.reason]))}`)
+  assert.equal(outcomes.at(-1)?.confirmed, true)
+})
+
+for (const variant of ['clean', 'attacker_no_tasks', 'shared_team'] as const) {
+  test(`matrix-sweep secondary-FK planner clean twin (${variant}): child-listing anchor never confirms (0 FP)`, async () => {
+    const { confirmedOps, outcomes } = await runChildListingSweep(variant)
+    assert.equal(confirmedOps.size, 0, `${variant}: ${JSON.stringify(outcomes.map(o => [o.confirmed, o.rejectedBy]))}`)
+    assert.ok(outcomes.every(o => !o.confirmed), variant)
+  })
+}

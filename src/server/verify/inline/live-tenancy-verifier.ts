@@ -272,19 +272,19 @@ export function selectSecondaryTenancyOracle(
   if (!probeIdent || !probeIdent.tenant) return null
 
   const probeIsRead = decodeProtocolRequest({ origin: probeRaw.origin, method: probeRaw.method, path: probeRaw.pathAndQuery, ...(probeRaw.requestHeaders ? { headers: probeRaw.requestHeaders } : {}), ...(probeRaw.requestJson !== undefined ? { body: probeRaw.requestJson } : probeRaw.requestBody !== undefined ? { body: probeRaw.requestBody } : {}) }).isReadOperation
-  const otherTenantBaselineIds = new Set<string>()
+  const otherTenantBaselineIds = new Set<string>(), otherTenantReads: unknown[] = []
   for (const ex of recordedExchanges) {
     const id = dir.get(norm(ex.persona))
     if (id?.tenant && id.tenant !== probeIdent.tenant && ex.status >= 200 && ex.status < 300
       && isCleanEmptyQueryGet({ method: ex.method, path: ex.pathAndQuery, ...(ex.requestHeaders ? { requestHeaders: ex.requestHeaders } : {}), ...(ex.requestBody !== undefined ? { requestBody: ex.requestBody } : {}) })) {
-      for (const bid of extractBaselineObjectIds(ex.responseJson)) otherTenantBaselineIds.add(bid)
+      otherTenantReads.push(ex.responseJson); for (const bid of extractBaselineObjectIds(ex.responseJson)) otherTenantBaselineIds.add(bid)
     }
   }
   const hasCrossTenantCanary = (
     hostMintLedger.some(m => (m.purpose === 'victim_seed' && TENANCY_CANARY_RE.test(m.canary) || (probeIsRead && m.purpose === 'victim_baseline_id' && isValidBaselineId(m.canary))) && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== probeIdent.tenant)
     || [...dir.values()].some(p => p.tenant && p.tenant !== probeIdent.tenant && p.canaryMarkers.some(c => TENANCY_CANARY_RE.test(c)))
     || (probeIsRead && [...otherTenantBaselineIds].some(bid => pathOnly(probeRaw.pathAndQuery).split('/').includes(bid)))
-    || (!probeIsRead && hasSecondaryFkWriteSignal({ probeBody: probeRaw.requestJson ?? probeRaw.requestBody, probeTenant: probeIdent.tenant, hostMintLedger, baselineIdsByOtherTenant: otherTenantBaselineIds }))
+    || (!probeIsRead && hasSecondaryFkWriteSignal({ probeBody: probeRaw.requestJson ?? probeRaw.requestBody, probeTenant: probeIdent.tenant, hostMintLedger, baselineIdsByOtherTenant: otherTenantBaselineIds, otherTenantReads }))
   )
   const hasOtherTenantEx = recordedExchanges.some(ex => {
     const id = dir.get(norm(ex.persona))

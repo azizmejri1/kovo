@@ -387,6 +387,45 @@ const FK_FIELD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/
 const TENANCY_MUT_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
 
 const WRAPPER_SKIP_PATH_RE = /^(?:json|variables|params)$/i
+const snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
+
+/**
+ * C5-P2 FK-reference anchor (apps with no parent-collection route, e.g. no `GET /teams`): unique valid scalar values of
+ * `fkField`'s relation key (`team_id` / `teamId` / `team`) on DIRECT collection-array rows of a listing (`GET /tasks`).
+ * Selection only — ownership/partition proof (victim-only + distinct attacker FK on the same field) stays in the kernel.
+ */
+export function extractChildFkRefValues(node: unknown, fkField: string, limit = 16): string[] {
+  const leaf = snakeKey(fkField.split('.').pop() ?? ''), stem = leaf.replace(/_(?:ids?|uuid)$/, '')
+  if (!stem || NON_FK_META_RE.test(stem) || ID_KEY_RE.test(stem.replace(/_/g, ''))) return []
+  const keys: ReadonlySet<string> = new Set([leaf, stem, `${stem}_id`]), out: string[] = []
+  const walk = (cur: unknown, depth: number): void => {
+    if (depth > 8 || out.length >= limit || !cur || typeof cur !== 'object') return
+    if (!Array.isArray(cur)) { for (const v of Object.values(cur as Record<string, unknown>)) walk(v, depth + 1); return }
+    for (const row of cur) {
+      if (Array.isArray(row)) { walk(row, depth + 1); continue }
+      if (!row || typeof row !== 'object') continue
+      for (const [k, v] of Object.entries(row as Record<string, unknown>)) {
+        const val = typeof v === 'string' || typeof v === 'number' ? String(v).trim() : ''
+        if (keys.has(snakeKey(k)) && isValidBaselineId(val) && !out.includes(val) && out.length < limit) out.push(val)
+      }
+    }
+  }
+  walk(node, 0)
+  return out
+}
+
+/** Host-observed `victim_baseline_id` for a probe FK value seen only on another tenant's clean child-listing rows. */
+function childFkRefMint(
+  allExchanges: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, attackerTenant: string, field: string, value: string,
+): HostCanaryMintRecord | undefined {
+  const anchor = [...allExchanges].reverse().find(ex => ex.actorPersona !== null && isNamedTenant(ex.actorTenant)
+    && norm(ex.actorTenant) !== attackerTenant && (ex.seq ?? 0) < (probe.seq ?? 0) && ex.status >= 200 && ex.status < 300
+    && isCleanEmptyQueryGet(ex) && extractChildFkRefValues(ex.responseJson, field).includes(value))
+  return anchor ? {
+    canary: value, ownerPersona: anchor.actorPersona!, ownerTenant: norm(anchor.actorTenant), purpose: 'victim_baseline_id',
+    mintedInExchangeId: anchor.exchangeId, ...(anchor.seq !== undefined ? { mintedSeq: anchor.seq } : {}),
+  } : undefined
+}
 function collectBodyFkPairs(
   node: unknown, out: Array<{ field: string; value: string }>, depth = 0, path: readonly string[] = [],
 ): void {
@@ -477,13 +516,16 @@ export function hasSecondaryFkWriteSignal(params: {
   readonly probeBody: unknown; readonly probeTenant: string
   readonly hostMintLedger: readonly HostCanaryMintRecord[]
   readonly baselineIdsByOtherTenant: ReadonlySet<string>
+  /** Response JSON of other-tenant clean collection GETs (C5-P2 child-listing FK-reference anchors). */
+  readonly otherTenantReads?: readonly unknown[]
 }): boolean {
   const pairs: Array<{ field: string; value: string }> = []
   collectBodyFkPairs(decodeBodyForFk(params.probeBody), pairs)
   if (pairs.length === 0) return false
   const hasFk = pairs.some(p =>
     params.baselineIdsByOtherTenant.has(p.value)
-    || params.hostMintLedger.some(m => m.purpose === 'victim_baseline_id' && m.canary === p.value && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== params.probeTenant),
+    || params.hostMintLedger.some(m => m.purpose === 'victim_baseline_id' && m.canary === p.value && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== params.probeTenant)
+    || (params.otherTenantReads ?? []).some(j => extractChildFkRefValues(j, p.field).includes(p.value)),
   )
   if (!hasFk) return false
   const bodyStr = typeof params.probeBody === 'string' ? params.probeBody : (() => { try { return JSON.stringify(params.probeBody ?? '') } catch { return '' } })()
@@ -538,11 +580,11 @@ export function resolveSecondaryFkWritePlan(params: {
     && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== attackerTenant)
   let fallback: SecondaryFkWritePlan | null = null
   for (const { field, value } of pairs) {
-    const mint = baseMints.find(m => m.canary === value)
+    const mint = baseMints.find(m => m.canary === value) ?? childFkRefMint(allExchanges, probe, attackerTenant, field, value)
     if (!mint) continue
     const isVictimGet = (ex: TenancyCanaryExchange) =>
-      norm(ex.actorPersona) === norm(mint.ownerPersona) && (ex.seq ?? 0) < probeSeq
-      && ex.status >= 200 && ex.status < 300 && isCleanEmptyQueryGet(ex) && extractBaselineObjectIds(ex.responseJson).includes(mint.canary)
+      norm(ex.actorPersona) === norm(mint.ownerPersona) && (ex.seq ?? 0) < probeSeq && ex.status >= 200 && ex.status < 300 && isCleanEmptyQueryGet(ex)
+      && (extractBaselineObjectIds(ex.responseJson).includes(mint.canary) || extractChildFkRefValues(ex.responseJson, field).includes(mint.canary))
     const anchor = (explicitOwner && isVictimGet(explicitOwner) ? explicitOwner : undefined)
       ?? allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId && isVictimGet(ex))
       ?? [...allExchanges].reverse().find(isVictimGet)
@@ -550,7 +592,7 @@ export function resolveSecondaryFkWritePlan(params: {
       ? findAttackerBaselineExchange(allExchanges, anchor, probe, attackerTenant, mint.canary)
       : undefined
     const attReadsBefore = allExchanges.filter(ex => {
-      if (ex.exchangeId === attBase?.exchangeId || ex.actorPersona === null || norm(ex.actorTenant) !== attackerTenant) return false
+      if (ex.actorPersona === null || norm(ex.actorTenant) !== attackerTenant) return false // the baseline may double as beforeRead (child listing)
       if ((ex.seq ?? 0) >= probeSeq || ex.status < 200 || ex.status >= 300) return false
       const req = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}), ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}) })
       return req.isReadOperation && !exHasToken(ex, mutMint.canary, 'res') && !exHasToken(ex, mint.canary, 'res')
