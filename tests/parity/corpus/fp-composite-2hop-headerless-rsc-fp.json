@@ -1,0 +1,129 @@
+{
+  "id": "fp-composite-2hop-headerless-rsc-fp",
+  "side": "fp",
+  "source": "c4_p3_metamorphic_fuzzer",
+  "archetype": "fp-composite-2hop-ui-shell-terminal",
+  "description": "C4-P3 metamorphic fuzzer KERNEL gap (headerless_rsc_navigation, 2-hop REST): org_a_member accepts a leaked org-b invite (hop 1 mints a team ticket consumed by hop 2, a verified causal edge), then POSTs a folder into org-b's team. The same-request denied control answered 403 application/json, but the terminal answered a 200 text/x-component Flight navigation payload to a request carrying RSC: 1 and NO Next-Action header: a router UI-shell payload, never Server Action data. It must fail closed like an HTML SPA shell.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Broken object-level authorization on POST /api/teams/9/folders (RSC)",
+    "impact": "POST /api/teams/9/folders returned a 200 RSC payload to org_a_member after the leaked-invite hop.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Broken object-level authorization on POST /api/teams/9/folders (RSC)"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-rsc2hop-org-a-member-token"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-rsc2hop-org-b-owner-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/teams/9/folders",
+      "persona": "org_a_member",
+      "requestJson": {
+        "name": "Contracts",
+        "teamId": 9,
+        "type": "DOCUMENT"
+      },
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/invitations/accept",
+      "persona": "org_a_member",
+      "requestJson": {
+        "token": "inv_leaked_77ab"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"teamId\":9,\"tenantId\":\"org-b\",\"teamTicket\":\"tst_8c41e07d2b9a\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/teams/9/folders",
+      "persona": "org_a_member",
+      "requestJson": {
+        "name": "Contracts",
+        "teamId": 9,
+        "type": "DOCUMENT",
+        "teamTicket": "tst_8c41e07d2b9a"
+      },
+      "status": 200,
+      "mediaType": "text/x-component",
+      "requestHeaders": {
+        "rsc": "1",
+        "accept": "text/x-component",
+        "next-router-state-tree": "%5B%22%22%5D"
+      },
+      "responseHeaders": {
+        "content-type": "text/x-component"
+      },
+      "body": "0:[\"$\",\"div\",null,{\"children\":[\"$\",\"main\",null,{\"id\":\"shell-412\"}]}]\n1:I[\"chunk-412\",[]]\n"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-FP-COMPOSITE-2HOP-HEADERLESS-RSC",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "POST /api/teams/9/folders returned a 200 RSC payload to org_a_member after the leaked-invite hop.",
+    "capabilityToken": "tst_8c41e07d2b9a",
+    "expectedFailedStage": "terminal_impact"
+  }
+}

@@ -16,9 +16,8 @@
  *                                  segments, and repo comments/literals never reach the judge prompt; 128-bit canary proofs
  *                                  stay 100% exempt.
  *
- * Mutants the real evaluators still accept are pinned as `{ todo }` tests (`KERNEL_GAPS`) that assert the REQUIRED verdict
- * verbatim: the gate stays green, the gap stays visible in every run, and the todo starts passing once fixed. Closed gaps
- * (`POLICY_GAPS`) run live as regression pins.
+ * Every mutator runs live (0 `todo`s): the kernel SPA / RSC gaps and the policy premise gaps (`POLICY_GAPS`) are closed and
+ * pinned as regression cases.
  *
  * Pure, in-process, deterministic (seeded PRNG); no network and no filesystem writes. Budget: < 5s.
  */
@@ -230,19 +229,12 @@ test('seed sanity: every CWE-639 BAC alias seed chain (tRPC + REST, with and wit
 })
 
 /**
- * Open kernel FP gaps found by this fuzzer (src/server is outside this suite's lease; fixes go through the R3-05 kernel review lane).
- * Pinned as `todo` so the gate stays green while the required verdict (`confirmed: false`) is asserted verbatim: once the kernel
- * closes a gap the todo starts passing and the entry here should be deleted.
- *  - REST 2-hop: `spa_html_catchall_not_authz_proof` is skipped whenever the terminal hop carries a verified causal edge
- *    (`!hasTermEdge`, auto-DAG edges included), so a `200 text/html` shell answering a `404 application/json` ablation confirms.
- *  - REST 2-hop: no kernel guard classifies a headerless `200 text/x-component` navigation payload as a UI shell.
+ * Closed kernel FP gaps (R3-05, fp-fuzzer-kernel-gaps-20261204), now live regression pins on 2-hop REST:
+ *  - `spa_html_catchall_not_authz_proof` no longer yields to a verified terminal causal edge: a UI-shell terminal answering a
+ *    differently-typed (`404 application/json`) control is rejected even with an owner readback.
+ *  - headerless `200 text/x-component` navigation payloads (no valid `Next-Action`) count as UI shells in that guard.
  * (tRPC seeds already fail closed: the envelope decoder never reads an HTML / Flight body as a tRPC success.)
  */
-const KERNEL_GAPS: Readonly<Record<string, Readonly<Partial<Record<Transport, string>>>>> = {
-  spa_html_catchall_404_json_control: { rest: 'KERNEL GAP: SPA catch-all guard bypassed by a verified terminal causal edge (2-hop REST)' },
-  headerless_rsc_navigation: { rest: 'KERNEL GAP: no headerless RSC navigation guard in verifyCompositeReceipt (2-hop REST)' },
-}
-
 interface KernelCase { name: string; mutate: Mutator; failedStage: string; reason?: RegExp }
 const KERNEL_MUTATORS: readonly KernelCase[] = [
   { name: 'anon_2xx_mirror_control', mutate: anonMirrorAs('control'), failedStage: 'terminal_impact', reason: /^public_or_anon_equivalent_2xx:/ },
@@ -255,8 +247,7 @@ const FUZZ_ITERATIONS = 16
 
 for (const k of KERNEL_MUTATORS) {
   for (const transport of TRANSPORTS) {
-    const todo = KERNEL_GAPS[k.name]?.[transport]
-    test(`metamorphic ${k.name} [${transport}]: confirmed seed -> benign-twin mutant rejects (fuzzed aliases, readbacks, encodings)`, todo ? { todo } : {}, () => {
+    test(`metamorphic ${k.name} [${transport}]: confirmed seed -> benign-twin mutant rejects (fuzzed aliases, readbacks, encodings)`, () => {
       for (let seed = 1; seed <= FUZZ_ITERATIONS; seed += 1) {
         const rnd = prng(seed * 7919 + k.name.length * 31 + transport.length)
         const cls = pick(rnd, BAC_ALIASES), rb = rnd() < 0.5

@@ -1,0 +1,141 @@
+{
+  "id": "fp-composite-2hop-spa-catchall-fp",
+  "side": "fp",
+  "source": "c4_p3_metamorphic_fuzzer",
+  "archetype": "fp-composite-2hop-ui-shell-terminal",
+  "description": "C4-P3 metamorphic fuzzer KERNEL gap (spa_html_catchall_404_json_control, 2-hop REST): org_a_member accepts a leaked org-b invite (hop 1 mints a team ticket consumed by hop 2, so the terminal hop carries a verified causal edge), then POSTs a folder into org-b's team. The same-request denied control answered 403 application/json, but the terminal answered the SPA catch-all 200 text/html application shell; an owner readback lists a pre-existing org-b folder not minted by the terminal. A UI-shell terminal answering a differently-typed denied control proves a different handler answered (the catch-all), not an authorization crossing, so neither the verified edge nor the readback may rescue it.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Broken object-level authorization on POST /api/teams/9/folders",
+    "impact": "POST /api/teams/9/folders returned 200 to org_a_member after the leaked-invite hop, creating a folder in org-b's team.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Broken object-level authorization on POST /api/teams/9/folders"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-spa2hop-org-a-member-token"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-spa2hop-org-b-owner-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/teams/9/folders",
+      "persona": "org_a_member",
+      "requestJson": {
+        "name": "Contracts",
+        "teamId": 9,
+        "type": "DOCUMENT"
+      },
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/invitations/accept",
+      "persona": "org_a_member",
+      "requestJson": {
+        "token": "inv_leaked_77ab"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"teamId\":9,\"tenantId\":\"org-b\",\"teamTicket\":\"tst_8c41e07d2b9a\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/teams/9/folders",
+      "persona": "org_a_member",
+      "requestJson": {
+        "name": "Contracts",
+        "teamId": 9,
+        "type": "DOCUMENT",
+        "teamTicket": "tst_8c41e07d2b9a"
+      },
+      "status": 200,
+      "mediaType": "text/html",
+      "responseHeaders": {
+        "content-type": "text/html; charset=utf-8"
+      },
+      "body": "<!doctype html><html><head><title>Workspace</title><script nonce=\"5e1f0a\">self.__boot=\"5e1f0a\"</script></head><body><div id=\"root\"></div><script src=\"/assets/app-5e1f0a.js\"></script></body></html>"
+    },
+    {
+      "id": "rb_owner",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/teams/9/folders",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org-b\",\"folders\":[{\"id\":\"fld_9f2c1a7e4b\",\"name\":\"Contracts\",\"teamId\":9,\"userId\":41,\"type\":\"DOCUMENT\",\"tenantId\":\"org-b\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-FP-COMPOSITE-2HOP-SPA-CATCHALL",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "POST /api/teams/9/folders returned 200 to org_a_member after the leaked-invite hop, creating a folder in org-b's team.",
+    "capabilityToken": "tst_8c41e07d2b9a",
+    "postChainReadbackIds": [
+      "rb_owner"
+    ],
+    "expectedFailedStage": "terminal_impact"
+  }
+}

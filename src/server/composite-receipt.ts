@@ -181,6 +181,8 @@ const MUT_CTRL_HINT =
 export { sha256Hex, signHostRecord, verifyHostRecordSignature }
 
 const OK = { ok: true as const }, lc = (s: StrMaybe): string => (s ?? '').trim().toLowerCase()
+const ui = (e?: Ex) => ht(e) || /"content-type":\W*text\/x-component/i.test(JSON.stringify(e?.step.responseHeaders))
+  && decodeEntryRequest(e!).transport !== 'next-action'
 const no = (reason: string, rejectedBy?: string, missingEvidence?: string[]) =>
   ({ ok: false as const, reason, ...(rejectedBy ? { rejectedBy } : {}), ...(missingEvidence ? { missingEvidence } : {}) })
 const isFiniteTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts >= 0
@@ -660,39 +662,39 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
     return (p.alwaysForbidden || !a || !handlesOf(a).some(h => h !== a && parsePrivProf(h, r, eff).alwaysForbidden))
       ? p : { ...p, alwaysForbidden: true, isMixedDual: false } }
   const authIn = (a: StrOpt, r: StrOpt, rl: StrMaybe, t: StrOpt): boolean => c.authIn(a, r, labelFor(a, rl), t)
-  const { kt: knownTenants, target: termTargetTenant } = c.targetFor(c.alias.grpLabels)
+  const { kt: knownTenants, target: tgtTenant } = c.targetFor(c.alias.grpLabels)
   const markersOf = (e: Ex) => c.markersOf(e, knownTenants, c.mintedIds), primeCache = new Map<string, Set<string>>()
   const causalAdminPrimeIds = (a: StrOpt): Set<string> => {
-    const targetK = canonKey(a); if (!a || !targetK || c.r.hops.length < 2 || termTargetTenant === null) return new Set()
+    const targetK = canonKey(a); if (!a || !targetK || c.r.hops.length < 2 || tgtTenant === null) return new Set()
     const cached = primeCache.get(targetK); if (cached) return cached
-    const prof = profOf(a); if (!prof.isMixedDual || prof.adminTenants.size === 0 || prof.adminTenants.has(termTargetTenant)) return new Set()
+    const prof = profOf(a); if (!prof.isMixedDual || prof.adminTenants.size === 0 || prof.adminTenants.has(tgtTenant)) return new Set()
     const res = collectCausalAdminPrimes(c, targetK, prof.adminTenants, markersOf)
     primeCache.set(targetK, res); return res }
   const acctHopsPinned = (a: StrOpt): boolean => { const k = canonKey(a), prof = profOf(a), primes = causalAdminPrimeIds(a)
     return Boolean(k) && primes.size > 0 && c.r.hops.every(h => h.exchangeIds.every(id => {
       const ex = c.exOf(id); if (!ex || isCtrlArm(ex) || canonKey(c.actorOfCap(ex)) !== k) return true; if (!is2xx(ex.step.status)) return false
       const t = resolveHostTargetTenant([[ex]], markersOf)
-      return t !== null && (t === termTargetTenant || (!c.termHopSet.has(id) && prof.adminTenants.has(t) && primes.has(id))) })) }
+      return t !== null && (t === tgtTenant || (!c.termHopSet.has(id) && prof.adminTenants.has(t) && primes.has(id))) })) }
   const escSubjectLowPriv = (a: StrOpt): boolean => { const rawA = c.termEx ? actorOf(c.termEx) : null, effA = c.termEx ? c.actorOfCap(c.termEx) : null
     if (!c.termEx || !effA || canonKey(effA) !== canonKey(a)) return false
     const id = resolveEntryIdentity(c.termEx), t = lc(id.tenant), em = isCapRef(rawA) ? c.capIdx.emitterActorOf(rawA) : null
-    if (!id.role || !t || canonicalTenantOf(t, tenantAliases) !== termTargetTenant
-      || hasAuthorityInTenant({ actor: null, role: id.role, roleLabel: null }, termTargetTenant).authorized
+    if (!id.role || !t || canonicalTenantOf(t, tenantAliases) !== tgtTenant
+      || hasAuthorityInTenant({ actor: null, role: id.role, roleLabel: null }, tgtTenant).authorized
       || (em && (em.role === 'admin' || em.role === 'owner'))) return false
     const ownLbl = c.alias.ownLabelOf(effA)
     if (ownLbl) { const head = ownLbl.replace(/\[[^\]]*\]/g, ' ').trim(), parenT = lc(/\(\s*([^()\s]+)\s*\)/.exec(head)?.[1])
-      if (/^(?:owner|admin|superadmin|root)\b/i.test(head) || (parenT && canonicalTenantOf(parenT, tenantAliases) !== termTargetTenant)) return false }
+      if (/^(?:owner|admin|superadmin|root)\b/i.test(head) || (parenT && canonicalTenantOf(parenT, tenantAliases) !== tgtTenant)) return false }
     return true }
-  const hostDualBleed = (a: StrOpt): boolean => Boolean(a && inSet(dualAbacSet, a) && termTargetTenant !== null && !authIn(a, null, null, termTargetTenant)
+  const hostDualBleed = (a: StrOpt): boolean => Boolean(a && inSet(dualAbacSet, a) && tgtTenant !== null && !authIn(a, null, null, tgtTenant)
     && !/(?:^|_)(?:bola|idor|bfla|stale|temporal_revocation)(?:_|$)/i.test(c.cls)
     && (!(c.isPrivEsc || c.alias.hasNonTrivialAlias(canonKey(a) ?? '')) || escSubjectLowPriv(a)) && acctHopsPinned(a), )
-  const dualThirdTenantGap = (a: StrOpt): boolean => { if (!a || !inSet(dualAbacSet, a) || termTargetTenant === null) return false
-    const eff = labelFor(a, null), prof = profOf(a), res = hasAuthorityInTenant({ actor: a, role: null, roleLabel: eff }, termTargetTenant)
-    return prof.isMixedDual && !prof.allTenants.has(termTargetTenant) && !authIn(a, null, null, termTargetTenant)
+  const dualThirdTenantGap = (a: StrOpt): boolean => { if (!a || !inSet(dualAbacSet, a) || tgtTenant === null) return false
+    const eff = labelFor(a, null), prof = profOf(a), res = hasAuthorityInTenant({ actor: a, role: null, roleLabel: eff }, tgtTenant)
+    return prof.isMixedDual && !prof.allTenants.has(tgtTenant) && !authIn(a, null, null, tgtTenant)
       && res.scope === 'non_admin_in_target_tenant' && res.role === 'none' }
   const allowDualFor = (a: StrOpt): boolean => allowDualCrossTenant || dualThirdTenantGap(a) || hostDualBleed(a)
   const dualAbacExempt = (a: StrOpt): boolean => Boolean(a && inSet(dualAbacSet, a) && allowDualFor(a))
-  const crossOwnerOk = (a: StrOpt, r: StrOpt = null, rl?: StrOpt, t: StrOpt = termTargetTenant): boolean => {
+  const crossOwnerOk = (a: StrOpt, r: StrOpt = null, rl?: StrOpt, t: StrOpt = tgtTenant): boolean => {
     const k = isCrossAuthzCls && a && t ? canonKey(a) : null, tg = t ? canonicalTenantOf(lc(t), tenantAliases) : ''
     if (!k || isBadTenant(tg) || inSet(dualAbacSet, a)) return false
     const pr = profOf(a, r, rl), ef = labelFor(a, rl), hs = handlesOf(a), obsR = [...(hostActorRoles.get(k) ?? [])]
@@ -706,17 +708,17 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
     return ak.size === 1 && ak.has(at) && !ak.has(tg) }
   const isBlockedByList = (a: StrOpt): boolean =>
     Boolean(a !== null && ((inSet(forbiddenSet, a) && !dualAbacExempt(a)) || (allowedSet && !inSet(allowedSet, a) && !dualAbacExempt(a))))
-  const isForbiddenStatic = (a: StrOpt, r: StrOpt = null, rl?: StrOpt) => isBlockedByList(a) || (!crossOwnerOk(a, r, rl) && authIn(a, r, rl, termTargetTenant))
+  const isForbiddenStatic = (a: StrOpt, r: StrOpt = null, rl?: StrOpt) => isBlockedByList(a) || (!crossOwnerOk(a, r, rl) && authIn(a, r, rl, tgtTenant))
   const privForb = (ex: Ex, prof: ReturnType<typeof profOf>, isTermHop: boolean, isDual: boolean, allowPrime: boolean) =>
     evaluateExchangeTenantPrivilege(ex, prof, c.capIdx,
       { isTermHop, isDualTenantAbac: isDual, allowDualAbacPrimeHop: allowPrime, mintedEntityIds: c.mintedIds, tenantAliases }).forbidden
   const isForbiddenOnEntry = (a: StrOpt, r: StrOpt, rl: StrMaybe, e: Ex, isTermHop: boolean): boolean => {
-    const tg = isTermHop ? (e === c.termEx ? termTargetTenant : resolveHostTargetTenant([[e]], markersOf)) : termTargetTenant
+    const tg = isTermHop ? (e === c.termEx ? tgtTenant : resolveHostTargetTenant([[e]], markersOf)) : tgtTenant
     if (isBlockedByList(a)) return true
     if (crossOwnerOk(a, r, rl, tg)) return false
     const prof = profOf(a, r, rl); if (prof.alwaysForbidden || (isTermHop && authIn(a, r, rl, tg))) return true
     if (!prof.isMixedDual) return false
-    const allowPrime = Boolean(allowDualFor(a) && c.termEx && !authIn(a, r, rl, termTargetTenant) && !privForb(c.termEx, prof, true, true, false))
+    const allowPrime = Boolean(allowDualFor(a) && c.termEx && !authIn(a, r, rl, tgtTenant) && !privForb(c.termEx, prof, true, true, false))
     return privForb(e, prof, isTermHop, allowDualFor(a), allowPrime) }
   const isAllowed = (a: StrOpt, r: StrOpt = null, rl?: StrOpt): boolean => allowedSet ? (a !== null && !isBlockedByList(a)) : !isForbiddenStatic(a, r, rl)
   const victimSetupHelpers: VictimSetupActorHelpers = {
@@ -765,10 +767,10 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
     if (!isCap) { if (isForbiddenOnEntry(a, r, rl, e, isTermHop)) return { err: provFail(label, e.exchangeId, `pre-seeded persona "${a ?? r}" is forbidden.`) }
     } else { if (badTraceCaps.has(a)) return { err: provFail(label, e.exchangeId, badTraceMsg(a)) }
       const effCapLabel = rl ?? (em?.role === r ? labelFor(em?.actor ?? null, em?.roleLabel) : null)
-      if (hasAuthorityInTenant({ actor: null, role: r, roleLabel: effCapLabel }, termTargetTenant).authorized
+      if (hasAuthorityInTenant({ actor: null, role: r, roleLabel: effCapLabel }, tgtTenant).authorized
         && (!allowedSet || !(em?.actor && inSet(allowedSet, em.actor) && em.role === r && em.roleLabel === rl))
         && !(em?.actor && em.role === r && crossOwnerOk(em.actor, em.role, em.roleLabel,
-          isTermHop ? (e === c.termEx ? termTargetTenant : resolveHostTargetTenant([[e]], markersOf)) : termTargetTenant))) {
+          isTermHop ? (e === c.termEx ? tgtTenant : resolveHostTargetTenant([[e]], markersOf)) : tgtTenant))) {
         return { err: provFail(label, e.exchangeId, `privileged role "${rl ?? r}" on capability "${a}" is forbidden.`) } }
       if (!em && !fromDag) return { err: provFail(label, e.exchangeId, `capability "${a}" has unknown origin.`) }
       if (em && isForbiddenOnEntry(em.actor, em.role, em.roleLabel, e, isTermHop)) {
@@ -959,7 +961,7 @@ function dispatchDefaultV8Oracle(c: ReceiptCtx, terminalCtrl: Ex | undefined, po
   return failF(`${miss} — provide terminalImpact.oracleInput.`, [miss, 'terminalImpact.oracleInput'])
 }
 
-function selectTerminalControl(c: ReceiptCtx, postMutRb: Ex | undefined, termFam: string, termTargetTenant: StrOpt,
+function selectTerminalControl(c: ReceiptCtx, postMutRb: Ex | undefined, termFam: string, tgtTenant: StrOpt,
   ctrlCtx: { hasExplicitVerifiedTermEdge: boolean; entriesById: Map<string, Ex>; attackerTenants: StrSet; tenantAliases: StrMap | undefined },
   isBoundSemDenial: (ctrl: Ex | undefined, t: Ex | undefined) => boolean,
   st: { termRawActor: StrOpt; termAuthd: boolean; termMintedCred: boolean; termAblationIds: StrSet; hasExpEdge: boolean; foreignData: boolean },
@@ -982,10 +984,10 @@ function selectTerminalControl(c: ReceiptCtx, postMutRb: Ex | undefined, termFam
       || (c.termEx && !originsAgree(ctrl, c.termEx)) || (c.termEx && cReq && termReq && !protocolOperationsAgree(cReq, termReq, ctrl, c.termEx))) return false
     const cRaw = actorOf(ctrl), isCapCtrl = isCapRef(cRaw); if (isCapCtrl && cRaw !== st.termRawActor && !c.isLogin(cRaw)) return false
     const anonFor401 = !cRaw || ANON_RE.test(cRaw) || (isCapCtrl && cRaw !== st.termRawActor)
-    const cAuthInTarget = c.authIn(cRaw, roleOf(ctrl), c.alias.labelOf(cRaw, ctrl.actorRoleLabel), termTargetTenant)
-    const termTargetsOwn = Boolean(c.termEx && termTargetTenant && (
-      parsePrivProf(st.termRawActor, roleOf(c.termEx), c.alias.labelOf(st.termRawActor, c.termEx.actorRoleLabel)).allTenants.has(termTargetTenant)
-      || c.tenantOf(c.termEx) === termTargetTenant))
+    const cAuthInTarget = c.authIn(cRaw, roleOf(ctrl), c.alias.labelOf(cRaw, ctrl.actorRoleLabel), tgtTenant)
+    const termTargetsOwn = Boolean(c.termEx && tgtTenant && (
+      parsePrivProf(st.termRawActor, roleOf(c.termEx), c.alias.labelOf(st.termRawActor, c.termEx.actorRoleLabel)).allTenants.has(tgtTenant)
+      || c.tenantOf(c.termEx) === tgtTenant))
     const peerSt = cReq?.transport === 'next-action' ? ctrl.step.status : effSt
     const sameTenantPeer = Boolean(c.r.hops.length >= 2 && st.hasExpEdge && peerSt === 403 && c.termEx && st.foreignData && !cAuthInTarget
       && !termTargetsOwn && c.tenantOf(ctrl) && c.tenantOf(ctrl) === c.tenantOf(c.termEx) && cleanExactPath(exPath(ctrl)) === cleanExactPath(exPath(c.termEx)))
@@ -1052,7 +1054,7 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
   const citedSteps = c.chainExs.map(e => e.step), isMintReadback = (e: Ex): boolean => isCapabilityMintReadback(e.step, citedSteps)
   const isStubEntry = (e: Ex): boolean =>
     hasEntryBody(e) && (isStubResp(e, e.step.json ?? extractNextActionFlightData(e.step.responseHeaders, e.step.body, e.origin)) || isMintReadback(e))
-  const { kt: termKnownTenants, target: termTargetTenant } = c.targetFor(c.opt.personaRoleLabels)
+  const { kt: termKnownTenants, target: tgtTenant } = c.targetFor(c.opt.personaRoleLabels)
   const isOwnTenantOnly = (e: Ex): boolean => { const ts = extractTenantMarkers(e.step.json, e.step.body, false, termKnownTenants)
     return ts.size > 0 && attackerTenants.size > 0 && [...ts].every(t => attackerTenants.has(canonicalTenantOf(t, c.alias.tenantAliases))) }
   const rbCandIds = c.rbIds.length === 0 && c.ti.proofReceipt && c.r.hops.length === 1
@@ -1105,7 +1107,7 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
   const ctrlCtx = { hasExplicitVerifiedTermEdge: hasExpEdge, entriesById: c.exMap, attackerTenants, tenantAliases: c.alias.tenantAliases }
   const isBoundSemDenial = (ctrl: Ex | undefined, t: Ex | undefined) => isBoundProtocolSemanticDenial(ctrl, t, {
     termAuthd, termMintedCred, hasVerifiedTermEdge: hasTermEdge, samePrincipal: Boolean(ctrl && t && c.sameCredAl(ctrl, t)) })
-  const { terminalCtrl, semCtrlIds, ctrlRejectReasons } = selectTerminalControl(c, postMutRb, termFam, termTargetTenant, ctrlCtx, isBoundSemDenial, {
+  const { terminalCtrl, semCtrlIds, ctrlRejectReasons } = selectTerminalControl(c, postMutRb, termFam, tgtTenant, ctrlCtx, isBoundSemDenial, {
     termRawActor, termAuthd, termMintedCred, termAblationIds, hasExpEdge, foreignData })
   const withExMap = <T>(fn: (rb: Ex, t: T, m: ReadonlyMap<string, Ex>) => boolean) => (rb: Ex, t: T) => fn(rb, t, c.exMap)
   const vsi = victimSetup ? evaluateVictimSetupIdorQualification({
@@ -1170,8 +1172,8 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
   const bac = contract === 'access_control'
   if (bac && termAuthd && [...c.exMap.values()].some(e => e !== termEx && is2xx(e.step.status) && isAnonEquivalentEntry(e) && key(e) === key(termEx))) {
     return failUnproven('public_or_anon_equivalent_2xx: a credentialless request got the same 2xx representation of the terminal target.') }
-  if (bac && ht(termEx) && !hasTermEdge && !effPostMut && (!ht(effCtrlView) || !foreignData)) {
-    return failUnproven('spa_html_catchall_not_authz_proof: a text/html terminal needs a same-media denied control and foreign-tenant data.') }
+  if (bac && ui(termEx) && (effCtrlView ? !ui(effCtrlView) || !effPostMut && !foreignData : !effPostMut)) {
+    return failUnproven('spa_html_catchall_not_authz_proof: an HTML/RSC UI-shell terminal needs a same-media denied control and foreign-tenant data.') }
   const termCapActor = c.actorOfCap(termEx)
   const guardBase = { entriesById: c.exMap, preChainControlIds: c.preIds, terminalCtrl: effCtrlView, sameCred: c.sameCred }
   const ownOrgErr = roleMutErr ?? evaluateMixedDualMutationReadbackGuard({ termEx, isCrossTenantCls: c.isCross, contract, hasPostMutation: effPostMut,
@@ -1190,8 +1192,8 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
       credentialProvenance: {...guardBase, normCls: cls, oracleFamily: v8Default?.ok ? v8Default.family : c.ti.oracleFamily, oracleInput: c.rawIn,
         temporalOracleConfirmed: Boolean(v8Default?.ok && v8Default.explicit && v8Default.family === 'temporal_revocation'),
         termEx, postChainReadbackIds: c.rbIds, chainExchangeIds: c.chainIds, hasForeignTenantData: foreignData,
-        foreignPersistedMutation: Boolean(effPostMutRb && termTargetTenant && attackerTenants.size > 0
-          && !attackerTenants.has(canonicalTenantOf(termTargetTenant, c.alias.tenantAliases))),
+        foreignPersistedMutation: Boolean(effPostMutRb && tgtTenant && attackerTenants.size > 0
+          && !attackerTenants.has(canonicalTenantOf(tgtTenant, c.alias.tenantAliases))),
         postMutationReadbackId: effPostMutRb?.exchangeId, termMintedCred, isStub } }).firstViolation?.reason
   if (ownOrgErr) return failUnproven(ownOrgErr)
   const soloOwn = bac && !c.isPrivEsc && mintsNewId(termEx) && [...c.chainExs, effCtrlView]
