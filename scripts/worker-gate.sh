@@ -126,6 +126,13 @@ static_checks_declare() {
   if [[ -f scripts/check-kernel-guards.ts && -f scripts/kernel-guards-baseline.json ]]; then
     static_check "kernel structural guards ratchet (line length, bytes, helper dedup)" node scripts/check-kernel-guards.ts
   fi
+  # C8-S1 raw HTTP status-literal scan over kernel-manifest files (<0.5s, TS-AST): reports remaining raw
+  # status heuristics that should fold through TypedOutcome; fails closed on an unreadable manifest.
+  # Exports main() (in-process runner). Registered only when the tree ships the kernel manifest (synthetic
+  # fixture mini-repos copy worker-gate.sh without it).
+  if [[ -f scripts/check-status-literals.ts && -f scripts/kernel-manifest.json ]]; then
+    static_check "kernel raw HTTP status-literal scan (TypedOutcome migration)" node scripts/check-status-literals.ts
+  fi
   # AGENTS.md hard 22 KB cap (<1ms): agy truncates AGENTS.md near ~24 KB, silently dropping its bottom
   # sections. Exports main() (in-process runner). Registered only when the tree ships AGENTS.md.
   if [[ -f scripts/check-agents-md-size.ts && -f AGENTS.md ]]; then
