@@ -29,7 +29,7 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
-import type { CompositeProofReceipt, HostSignedTranscript } from '../src/server/composite-receipt.ts'
+import type { CompositeProofReceipt } from '../src/server/composite-receipt.ts'
 import {
   chainFindingCallerDenials,
   chainFindingHopPrincipals,
@@ -69,7 +69,6 @@ import {
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
-import type { AgentScriptProofResult, V8CompositeProofBundle } from '../src/server/verify/script/agent-script-proof.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
@@ -94,8 +93,8 @@ describe('capability handle and persona mint dedup', () => {
    *     and shares one `rootViolationEdgeKey`, while distinct target tenants (`principal:org_a:owner` vs
    *     `principal:org_b:owner`) and distinct `rootStepRouteTemplate` stay separate; authenticated mint
    *     roots anchor on the `value_binding` descendant's tenant, never the caller's own hop tenant.
-   *  4. Post-upsert supersession (`resolveCompositeSupersessionMatch` + `ExecVerifier.supersedeUpstreamCompositeFindings`)
-   *     threads `hopPrincipals` & `callerDenials` identically to the store chokepoint.
+   *  4. Post-upsert supersession matching (`resolveCompositeSupersessionMatch`) threads `hopPrincipals` &
+   *     `callerDenials` identically to the store chokepoint.
    */
 
   const ORIGIN = 'http://127.0.0.1:4961'
@@ -252,57 +251,6 @@ describe('capability handle and persona mint dedup', () => {
   const rowOf = (storage: Store, id: string) => storage.db.select().from(findingsTable).where(eq(findingsTable.id, id)).get()!
   const blastOf = (f: { evidence?: Record<string, unknown> } | Finding): BlastRadiusImpact[] =>
     ((f as EvidenceFinding).evidence?.blastRadius as BlastRadiusImpact[] | undefined) ?? []
-
-  const dummyBackend: WorkerBackend = {
-    async run() { return { exitCode: 0, stdout: '', stderr: '', outputs: {}, durationMs: 1, timedOut: false } },
-    async verifyStaticAst() {
-      return { verified: false, engine: 'ast-grep', repo: 'app', file: 'src/a.ts', startLine: 1, endLine: 1, matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1 }
-    },
-    async openSession() { throw new Error('openSession is not used by persistence tests') },
-  }
-
-  function makeVerifier(storage: Store): ExecVerifier {
-    const board = new ExecBoardManager({
-      storage,
-      warm: { evictRun: () => {}, register: () => {} },
-      boardHandleByAssignment: new Map<string, string>(),
-      approvedOriginsSet: () => new Set<string>(),
-      scheduleWake: () => {},
-    } as unknown as ExecBoardHost)
-    const host: ExecVerifyHost = {
-      storage,
-      broker: new RequestBroker({ rejectUnauthorized: false }),
-      browser: null as unknown as ExecVerifyHost['browser'],
-      canaryBroker: new CanaryBroker({ storage }),
-      backend: dummyBackend,
-      approvedOriginsSet: run => new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin)),
-      permitted: (run, origin) => run.candidates.some(c => run.approved.includes(c.id) && c.origin === origin),
-      check: job => storage.run(job.assignment.runId),
-      buildGrant: (_job, run, permitted) => ({ grant: makeLabGrant([...permitted][0] ?? run.candidates[0]!.origin), secrets: [], currentSecrets: () => [] }),
-      projectReposMount: () => ({ reposDir: undefined, mountedRepos: [] }),
-      isCanaryDnsConfigured: () => false,
-      isCanaryListenerConfigured: () => false,
-      markEndpointCoverage: () => undefined,
-      markReplaySpecCoverage: () => undefined,
-      waitForTier3Approval: async () => ({ approved: true }),
-      postVerificationVerdict: (run, opts) => board.postVerificationVerdict(run, opts),
-      cancelSiblingTrialsOnConfirmation: () => undefined,
-      scheduleVariantSweepForFinding: () => undefined,
-      completeWorker: () => undefined,
-      recordSpecVerification: () => undefined,
-      resolveInlineVerdictRow: (_runId, row) => row,
-    }
-    return new ExecVerifier(host)
-  }
-
-  type HostExchange = { exchangeId: string; origin: string; method: string; pathAndQuery: string; status: number | null; personaHandle: string | null }
-  type Supersede = (run: unknown, id: string, receipt: CompositeProofReceipt, hosts: ReadonlyMap<string, HostExchange>, v?: unknown) => string[]
-
-  function hostExchangesFor(receipt: CompositeProofReceipt, persona: string | null): Map<string, HostExchange> {
-    return new Map(receipt.hops.flatMap(h => h.exchangeIds.map(id => [id, {
-      exchangeId: id, origin: h.target.origin, method: h.target.method ?? 'GET', pathAndQuery: h.target.pathAndQuery ?? '/', status: 200, personaHandle: persona,
-    }] as const)))
-  }
 
   // ---------------------------------------------------------------------------------------------
   // 1. Opaque `cap:*` handle scrubbing in `acquiredCapabilityKind`
@@ -587,7 +535,7 @@ describe('capability handle and persona mint dedup', () => {
     assert.equal(distinct.direction, 'none')
   })
 
-  test('4: ExecVerifier.supersedeUpstreamCompositeFindings threads hopPrincipals & callerDenials and rolls up blastRadius[]', async t => {
+  test('4: persisted chain rows expose hopPrincipals & callerDenials to the root-violation quotient', async t => {
     const ctx = await setup(t)
     const unauthPrimaryOpts: MintChainOpts = {
       chainId: 'ver-unauth-primary',
@@ -636,15 +584,6 @@ describe('capability handle and persona mint dedup', () => {
     assert.deepEqual(chainFindingHopPrincipals(rowOf(ctx.storage, primary.id).finding), unauthPrimaryOpts.hopPrincipals)
     assert.deepEqual(chainFindingCallerDenials(rowOf(ctx.storage, primary.id).finding), unauthPrimaryOpts.callerDenials)
     assert.equal(classifyRootViolationQuotientPair(rowOf(ctx.storage, lateral.id).finding, rowOf(ctx.storage, primary.id).finding), 'lateral')
-
-    const verifier = makeVerifier(ctx.storage)
-    const supersede = (verifier as unknown as { supersedeUpstreamCompositeFindings: Supersede }).supersedeUpstreamCompositeFindings.bind(verifier)
-    const latReceipt = mintReceipt(lowPrivLateralOpts)
-    supersede(ctx.run, lateral.id, latReceipt, hostExchangesFor(latReceipt, 'member_b'), { terminalOrigin: API, terminalEndpoint: 'GET /v1/invoices/12' })
-
-    assert.equal(rowOf(ctx.storage, lateral.id).supersededByFindingId, primary.id, 'unauth POST primary supersedes low-priv GET lateral via threaded hopPrincipals + callerDenials')
-    assert.equal(rowOf(ctx.storage, otherTenant.id).supersededByFindingId ?? null, null, 'distinct target tenant is never superseded')
-    assert.deepEqual(blastOf(rowOf(ctx.storage, primary.id).finding).map(e => [e.origin, e.method, e.routeTemplate]), [[API, 'GET', '/v1/invoices/:id']])
   })
 
   // ---------------------------------------------------------------------------------------------
@@ -902,51 +841,6 @@ describe('root-hop quotient wiring', () => {
     return new ExecVerifier(host)
   }
 
-  /** A confirmed 2-hop composite script proof: an anchored mint hop (`/v1/grants`) feeding a distinct terminal. */
-  function scriptProof(origin: string, chainId: string, terminalPath: string): AgentScriptProofResult {
-    const ids = [`${chainId}-h1`, `${chainId}-h2`, `${chainId}-ctrl`, `${chainId}-rb`]
-    const receipt = {
-      chainId, terminalVulnClass: 'dual_tenant_abac', replayMode: 'fresh_clean_replay',
-      hops: [
-        { hopId: 'h1', surface: 'http', target: { origin, method: 'GET', pathAndQuery: '/setup/grants/9' }, exchangeIds: [ids[0]!], oobEventIds: [], browserTraceIds: [], claimedDelta: 'grant minted', producedCapabilities: ['cap:grant'], consumedCapabilities: [] },
-        { hopId: 'h2', surface: 'http', target: { origin, method: 'GET', pathAndQuery: terminalPath }, exchangeIds: [ids[1]!], oobEventIds: [], browserTraceIds: [], claimedDelta: 'terminal read', producedCapabilities: [], consumedCapabilities: [] },
-      ],
-      causalEdges: [],
-      terminalImpact: {
-        terminalHopId: 'h2', claimedImpact: 'Terminal impact verified.', summary: 'Terminal impact verified.', terminalExchangeId: ids[1]!,
-        oracleFamily: 'dual_tenant_abac', preChainControlExchangeIds: [ids[2]!], postChainReadbackExchangeIds: [ids[3]!],
-      },
-    } as unknown as CompositeProofReceipt
-    const bundle: V8CompositeProofBundle = {
-      receipt,
-      verification: {
-        confirmed: true, chainId, terminalVulnClass: 'dual_tenant_abac', replayMode: 'fresh_clean_replay', modeBVerified: false, hopCount: 2,
-        verifiedEdges: [], reason: 'Composite chain verified.', terminalOracleFamily: 'dual_tenant_abac', terminalEndpoint: terminalPath,
-      },
-      hopActors: { h1: 'member_a', h2: 'member_a' },
-    }
-    const ex = (id: string, path: string, status: number, role: 'control' | 'probe') => ({
-      exchangeId: id, op: 'http', method: 'GET', pathAndQuery: path, origin, status, durationMs: 3, personaHandle: 'member_a', sessionRole: role,
-      actorRoleLabel: 'member', body: '{}', requestHeaders: {}, responseHeaders: { 'content-type': 'application/json' },
-    })
-    const exchanges = [ex(ids[2]!, terminalPath, 403, 'control'), ex(ids[0]!, '/setup/grants/9', 200, 'control'), ex(ids[1]!, terminalPath, 200, 'probe'), ex(ids[3]!, terminalPath, 200, 'control')]
-    const hostTranscript: HostSignedTranscript = {
-      entries: exchanges.map((e, idx) => ({
-        exchangeId: e.exchangeId, origin, seq: idx + 1, timestampMs: 1_700_000_000_000 + idx * 10,
-        step: { id: e.exchangeId, arm: e.sessionRole === 'probe' ? 'probe' : 'control', method: e.method, pathAndQuery: e.pathAndQuery, status: e.status, actor: { handle: 'member_a', role: 'member', tenant: 'tenant_a', auth: 'bearer', sameSite: null } },
-      })),
-    } as HostSignedTranscript
-    const attempt = (n: 1 | 2) => ({
-      attempt: n, nonce: `nonce-${chainId}-${n}`, exitCode: 0, durationMs: 8, oraclePassed: true, failures: [], claimCount: 1, exchangeCount: 2, transcriptDigest: `${chainId}-${n}`,
-      signaturesValid: true, causal: [], title: null, nonceMismatch: false, rejectedBy: null, missingEvidence: [], transcriptSummary: [],
-    })
-    return {
-      verdict: { confirmed: true, reason: 'confirmed', detail: 'Two fresh runs confirmed the proof.', attempts: [attempt(1), attempt(2)], disagreements: [], claimTitle: `proof ${chainId}`, rejectedBy: null, missingEvidence: [], transcriptSummary: [] },
-      exchanges, transcriptDigests: [`${chainId}-1`, `${chainId}-2`], sealedCapabilities: [], transcriptRecords: [], claimTitle: `proof ${chainId}`, severity: 'high',
-      description: 'Behavioral fixture proof.', receipt: null, compositeReceipt: bundle, vulnClass: 'dual_tenant_abac', hostTranscript,
-    } as unknown as AgentScriptProofResult
-  }
-
   // ---------------------------------------------------------------------------------------------
   // (e) Terminal-independent root-hop identity
   // ---------------------------------------------------------------------------------------------
@@ -1045,40 +939,7 @@ describe('root-hop quotient wiring', () => {
     return { primary, lateral }
   }
 
-  type HostExchange = { exchangeId: string; origin: string; method: string; pathAndQuery: string; status: number | null; personaHandle: string | null }
-  type Supersede = (run: unknown, id: string, receipt: CompositeProofReceipt, hosts: ReadonlyMap<string, HostExchange>, v?: unknown) => string[]
-
-  /** Host-recorded exchanges for every hop of a receipt (what the verifier indexes from the signed transcript). */
-  function hostExchangesFor(receipt: CompositeProofReceipt): Map<string, HostExchange> {
-    return new Map(receipt.hops.flatMap(h => h.exchangeIds.map(id => [id, {
-      exchangeId: id, origin: h.target.origin, method: h.target.method ?? 'GET', pathAndQuery: h.target.pathAndQuery ?? '/', status: 200, personaHandle: 'attacker',
-    }] as const)))
-  }
   type Restore = (run: unknown, id: string) => string[]
-
-  test('(a) supersession: a cross-class lateral of one anchored root is superseded by the higher-impact primary with blastRadius rollup', async t => {
-    const ctx = await setup(t)
-    const { primary, lateral } = seedSeparateRows(ctx, chainFinding(randomUUID(), primaryOpts, BUSINESS_LOGIC), chainFinding(randomUUID(), lateralOpts, BOLA))
-    const verifier = makeVerifier(ctx.storage, makeBoard(ctx.storage), [])
-    const supersede = (verifier as unknown as { supersedeUpstreamCompositeFindings: Supersede }).supersedeUpstreamCompositeFindings.bind(verifier)
-    const receipt = chainReceipt(lateralOpts)
-    supersede(ctx.run, lateral.id, receipt, hostExchangesFor(receipt), { terminalOrigin: API, terminalEndpoint: 'GET /invoices/12' })
-    assert.equal(rowOf(ctx.storage, lateral.id).supersededByFindingId, primary.id, 'POST payout (mutation) outranks the GET read')
-    assert.deepEqual(blastOf(rowOf(ctx.storage, primary.id).finding).map(e => e.routeTemplate), ['/invoices/:id'])
-  })
-
-  test('(c) supersession: distinct root mint hops never supersede each other', async t => {
-    const ctx = await setup(t)
-    const { primary, lateral } = seedSeparateRows(ctx,
-      chainFinding(randomUUID(), { ...primaryOpts, rootPath: '/oauth/authorize' }, AUTHZ),
-      chainFinding(randomUUID(), { ...lateralOpts, rootPath: '/scim/v2/tokens' }, AUTHZ))
-    const verifier = makeVerifier(ctx.storage, makeBoard(ctx.storage), [])
-    const supersede = (verifier as unknown as { supersedeUpstreamCompositeFindings: Supersede }).supersedeUpstreamCompositeFindings.bind(verifier)
-    const receipt = chainReceipt({ ...lateralOpts, rootPath: '/scim/v2/tokens' })
-    supersede(ctx.run, lateral.id, receipt, hostExchangesFor(receipt), { terminalOrigin: API, terminalEndpoint: 'GET /invoices/12' })
-    assert.equal(rowOf(ctx.storage, lateral.id).supersededByFindingId ?? null, null)
-    assert.equal(rowOf(ctx.storage, primary.id).supersededByFindingId ?? null, null)
-  })
 
   test('(e) restoreSupersededDependents re-dedups restored rows onto a still-confirmed canonical finding; unmatched rows are restored', async t => {
     const ctx = await setup(t)
@@ -1098,23 +959,6 @@ describe('root-hop quotient wiring', () => {
   // ---------------------------------------------------------------------------------------------
   // (d) Live frontier closure
   // ---------------------------------------------------------------------------------------------
-
-  test('(d) persistAgentScriptProof closes the anchored root edge on the live FrontierPort and binds a lateral to the canonical findingId', async t => {
-    const ctx = await setup(t)
-    const board = makeBoard(ctx.storage)
-    const verdicts: Array<{ rootViolationKey?: string | null; findingId?: string | null }> = []
-    const verifier = makeVerifier(ctx.storage, board, verdicts)
-    const first = verifier.persistAgentScriptProof({ run: ctx.run, assignment: ctx.worker, script: '// proof', runtime: 'ts', proof: scriptProof(EDGE, 'p2-a', '/resource/11'), secrets: [] })
-    assert.equal(first.findingStatus, 'confirmed')
-    const key = verdicts.at(-1)?.rootViolationKey
-    assert.ok(key, 'a confirmed anchored root edge is serialized onto the verdict')
-    assert.equal(verdicts.at(-1)?.findingId, first.findingId)
-    assert.equal(board.frontierPortFor(ctx.run.id).isRootViolationEdgeClosed(key), true)
-    const second = verifier.persistAgentScriptProof({ run: ctx.run, assignment: ctx.worker, script: '// proof', runtime: 'ts', proof: scriptProof(EDGE, 'p2-b', '/resource/12/secrets'), secrets: [] })
-    assert.equal(second.findingId, first.findingId, 'the lateral binds to the canonical findingId')
-    const stored = rowOf(ctx.storage, first.findingId).finding
-    assert.equal(blastOf(stored).length, 1, 'the lateral terminal is rolled into blastRadius[]')
-  })
 
   test('(d) closure sweep cancels queued steps on the closed edge and dispatch never re-spawns them', async t => {
     const ctx = await setup(t)

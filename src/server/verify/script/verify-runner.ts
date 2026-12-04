@@ -11,7 +11,6 @@ import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { redact } from '../../redact.ts'
-import { registerRunDisposer } from '../../run-disposers.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { classifyBoundaryClaim, classifyImpactDescriptor } from '../../oracle-invariants.ts'
 import {
@@ -58,12 +57,6 @@ export const KOVO_VERIFY_STDERR_PREVIEW_MAX_CHARS = 400
 export const KOVO_VERIFY_USAGE_HINT =
   'Inline TS scripts receive `ctx` directly (no imports required): `await ctx.prove_access_boundary({ controlPersona, probePersona, route }); return ctx.result({ title: "..." })` (or `export default async (ctx) => { ... }`).'
 
-export interface KovoVerifyAliasUsageSnapshot {
-  totalCalls: number
-  totalAliasHits: number
-  byAlias: Record<string, number>
-}
-
 const CODE_FENCE_RE = /^```[a-zA-Z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n```$/
 const BARE_SDK_IMPORT_RE = /\b(?:from\s*|import\(\s*)(['"])(?:\.\/)?kovo_verify(?:\.(?:mts|js|mjs))?\1/
 const DEFINE_VERIFICATION_RE = /\bdefineVerification\s*\(/
@@ -93,79 +86,6 @@ export function detectKovoVerifyScriptAliases(rawCode: string): KovoVerifyAliasK
   if (SDK_ENDPOINT_TARGET_ALIAS_RE.test(unfenced)) hits.push('sdk_arg:endpoint_target')
   return hits
 }
-
-/** Mutable counter aggregating `kovo_verify` alias hits for a run or test scope. */
-export class KovoVerifyAliasCounter {
-  private totalCalls = 0
-  private totalAliasHits = 0
-  private readonly counts = new Map<string, number>()
-
-  recordCall(aliases: readonly KovoVerifyAliasKey[] = []): void {
-    this.totalCalls += 1
-    for (const key of aliases) {
-      this.totalAliasHits += 1
-      this.counts.set(key, (this.counts.get(key) ?? 0) + 1)
-    }
-  }
-
-  recordScript(rawCode: string, extraAliases: readonly KovoVerifyAliasKey[] = []): KovoVerifyAliasKey[] {
-    const detected = [...extraAliases, ...detectKovoVerifyScriptAliases(rawCode)]
-    this.recordCall(detected)
-    return detected
-  }
-
-  snapshot(): KovoVerifyAliasUsageSnapshot {
-    const byAlias: Record<string, number> = {}
-    for (const [key, count] of [...this.counts.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      byAlias[key] = count
-    }
-    return {
-      totalCalls: this.totalCalls,
-      totalAliasHits: this.totalAliasHits,
-      byAlias,
-    }
-  }
-
-  reset(): void {
-    this.totalCalls = 0
-    this.totalAliasHits = 0
-    this.counts.clear()
-  }
-}
-
-const runAliasCounters = new Map<string, KovoVerifyAliasCounter>()
-
-/** Record one `kovo_verify` invocation's alias hits under a run ID for telemetry reporting. */
-export function recordKovoVerifyAliasUsage(
-  runId: string,
-  aliases: readonly KovoVerifyAliasKey[],
-): KovoVerifyAliasUsageSnapshot {
-  let counter = runAliasCounters.get(runId)
-  if (!counter) {
-    counter = new KovoVerifyAliasCounter()
-    runAliasCounters.set(runId, counter)
-  }
-  counter.recordCall(aliases)
-  return counter.snapshot()
-}
-
-/** Read current host-side `kovo_verify` alias-usage telemetry for a run. */
-export function getKovoVerifyAliasUsage(runId: string): KovoVerifyAliasUsageSnapshot {
-  return runAliasCounters.get(runId)?.snapshot() ?? { totalCalls: 0, totalAliasHits: 0, byAlias: {} }
-}
-
-/** Clear stored `kovo_verify` alias counters for a run (e.g. test cleanup / run disposal). */
-export function resetKovoVerifyAliasUsage(runId?: string): void {
-  if (runId === undefined) {
-    runAliasCounters.clear()
-    return
-  }
-  runAliasCounters.delete(runId)
-}
-
-registerRunDisposer('verify-runner:alias-counters', runId => {
-  resetKovoVerifyAliasUsage(runId)
-})
 
 /** Strip accidental outer markdown code fences (```ts ... ```) from LLM scripts. */
 function stripCodeFences(rawCode: string): string {

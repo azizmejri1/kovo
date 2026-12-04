@@ -1,10 +1,12 @@
 /**
- * run-batch.mjs: N parallel jobs -> ONE summary table + one exit (one coordinator wakeup per batch).
- * Uses fast fake shell commands only.
+ * run-batch.mjs: N parallel jobs -> ONE summary table + one exit (one coordinator wakeup per batch),
+ * plus streaming per-job signals (--on-job-done hook, immediate HANDOFF_IMMEDIATE on exit 42) and a
+ * per-job timeout. Uses fast fake shell commands only.
  */
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -13,12 +15,26 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(REPO_ROOT, 'scripts', 'run-batch.mjs')
 
-interface Job { name: string; state: string; exit: number | null; endedAt?: number }
+interface Job { name: string; state: string; exit: number | null; endedAt?: number; last?: string }
+interface BatchOpts {
+  jobs: Array<{ name: string; cmd: string; cwd?: string }>
+  maxParallel: number
+  failFast: boolean
+  keepRunning: boolean
+  logDir?: string
+  onJobDone?: string
+  jobTimeoutSec?: number
+}
 interface BatchModule {
-  parseArgs(argv: string[], deps?: { readFile?: (p: string) => string }): { jobs: Array<{ name: string; cmd: string; cwd?: string }>; maxParallel: number; failFast: boolean; keepRunning: boolean }
+  parseArgs(argv: string[], deps?: { readFile?: (p: string) => string }): BatchOpts
   batchExitCode(jobs: Job[]): number
   statusLine(text: string): string
+  runBatch(
+    opts: BatchOpts,
+    deps?: { env?: NodeJS.ProcessEnv; stdout?: { write(s: string): unknown }; stderr?: { write(s: string | Buffer): unknown }; signalTarget?: EventEmitter; killGraceMs?: number },
+  ): Promise<{ exitCode: number; jobs: Job[]; table: string }>
   BatchUsageError: new (m: string) => Error
+  TIMEOUT_EXIT_CODE: number
 }
 const mod = (await import(pathToFileURL(SCRIPT).href)) as BatchModule
 
@@ -60,12 +76,25 @@ describe('run-batch: argument parsing', () => {
   })
 
   it('rejects bad input with usage exit 2', () => {
-    for (const bad of [[], ['--job', 'noequals'], ['--job', 'a=x', '--job', 'a=y'], ['--job', 'bad name=x'], ['--max-parallel', '0', '--job', 'a=x'], ['--keep-running', '--job', 'a=x'], ['--bogus']]) {
+    for (const bad of [
+      [], ['--job', 'noequals'], ['--job', 'a=x', '--job', 'a=y'], ['--job', 'bad name=x'], ['--max-parallel', '0', '--job', 'a=x'],
+      ['--keep-running', '--job', 'a=x'], ['--bogus'], ['--on-job-done', ' ', '--job', 'a=x'], ['--job-timeout-sec', '0', '--job', 'a=x'],
+      ['--job-timeout-sec', '1.5', '--job', 'a=x'], ['--job-timeout-sec', '9999999', '--job', 'a=x'], ['--job', 'a=x', '--on-job-done'],
+    ]) {
       assert.throws(() => mod.parseArgs(bad), mod.BatchUsageError, JSON.stringify(bad))
     }
     const r = runCli(['--job', 'oops'])
     assert.equal(r.status, 2)
     assert.match(r.stderr, /--job expects/)
+  })
+
+  it('parses --on-job-done and --job-timeout-sec (both default unset)', () => {
+    const d = mod.parseArgs(['--job', 'a=x'])
+    assert.equal(d.onJobDone, undefined)
+    assert.equal(d.jobTimeoutSec, undefined)
+    const o = mod.parseArgs(['--job', 'a=x', '--on-job-done', 'echo "$JOB_NAME"', '--job-timeout-sec=90'])
+    assert.equal(o.onJobDone, 'echo "$JOB_NAME"')
+    assert.equal(o.jobTimeoutSec, 90)
   })
 
   it('exit-code policy: first failure wins; 42 only when no other failure; 0 when all ok', () => {
@@ -184,5 +213,122 @@ describe('run-batch: execution', () => {
     assert.equal(code, 143)
     assert.match(out, /^\[run-batch\] SIGTERM DONE jobs=2 ok=0 failed=0 handoff=0 killed=2 exit=143 /)
     for (const pid of readFileSync(marker, 'utf8').trim().split('\n').map(Number)) assert.equal(alive(pid), false, `job ${pid} killed`)
+  })
+})
+
+/** Spawn the CLI asynchronously and timestamp every stderr chunk (to prove streaming, not end-of-batch). */
+function runCliAsync(args: string[], logDir = tmp()) {
+  const started = Date.now()
+  const child = spawn(process.execPath, [SCRIPT, '--log-dir', logDir, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+  let stdout = ''
+  let stderr = ''
+  const stderrAt: Array<{ ms: number; text: string }> = []
+  child.stdout.setEncoding('utf8').on('data', (d: string) => { stdout += d })
+  child.stderr.setEncoding('utf8').on('data', (d: string) => {
+    stderr += d
+    stderrAt.push({ ms: Date.now() - started, text: d })
+  })
+  const done = new Promise<{ status: number | null; ms: number }>((r) => child.on('close', (c) => r({ status: c, ms: Date.now() - started })))
+  return { child, done, logDir, out: () => ({ stdout, stderr, stderrAt }) }
+}
+
+async function waitFor(pred: () => boolean, timeoutMs = 5000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (pred()) return true
+    await new Promise((r) => setTimeout(r, 25))
+  }
+  return pred()
+}
+
+describe('run-batch: streaming per-job completion', () => {
+  it('HANDOFF_IMMEDIATE hits stderr as soon as a job exits 42, before a slow sibling finishes', async () => {
+    const slowDone = join(tmp(), 'slow.done')
+    const run = runCliAsync(['--job', 'handoff=sleep 0.1; exit 42', '--job', `slow=sleep 1.5; touch ${slowDone}`])
+    const seen = await waitFor(() => run.out().stderr.includes('HANDOFF_IMMEDIATE'))
+    assert.ok(seen, 'handoff line printed')
+    assert.equal(existsSync(slowDone), false, 'slow sibling still running when the handoff surfaced')
+    assert.equal(run.child.exitCode, null, 'batch still running')
+    const { status, ms } = await run.done
+    const { stdout, stderr, stderrAt } = run.out()
+    assert.equal(status, 42)
+    assert.match(stderr, /^\[run-batch\] HANDOFF_IMMEDIATE job=handoff exit=42 dur=\d+s log=\S+-handoff\.log$/m)
+    const first = stderrAt.find((c) => c.text.includes('HANDOFF_IMMEDIATE'))!
+    assert.ok(first.ms < ms - 700, `surfaced at ${first.ms}ms, batch ended at ${ms}ms`)
+    assert.ok(!stdout.includes('HANDOFF_IMMEDIATE'), 'stdout stays the single summary table')
+    assert.match(stdout, /handoff=1 exit=42/)
+  })
+
+  it('no HANDOFF_IMMEDIATE line for non-42 exits', () => {
+    const r = runCli(['--job', 'a=true', '--job', 'b=exit 3'])
+    assert.equal(r.status, 3)
+    assert.ok(!r.stderr.includes('HANDOFF_IMMEDIATE'), r.stderr)
+  })
+
+  it('--on-job-done fires per job (JOB_NAME/JOB_EXIT/JOB_LOG/JOB_DUR_SEC) without waiting for siblings', async () => {
+    const marker = join(tmp(), 'hook.out')
+    const slowDone = join(tmp(), 'slow.done')
+    const hook = `printf '%s|%s|%s|%s\\n' "$JOB_NAME" "$JOB_EXIT" "$JOB_DUR_SEC" "$JOB_LOG" >> ${marker}; echo "hook-ran $JOB_NAME"`
+    const run = runCliAsync(['--on-job-done', hook, '--job', 'fast=exit 7', '--job', `slow=sleep 1.5; touch ${slowDone}`])
+    const fired = await waitFor(() => existsSync(marker) && readFileSync(marker, 'utf8').includes('fast|'))
+    assert.ok(fired, 'hook ran for the fast job')
+    assert.equal(existsSync(slowDone), false, 'slow sibling still running when the fast job hook fired')
+    const { status } = await run.done
+    assert.equal(status, 7, 'hook never changes the batch exit code')
+    const rows = readFileSync(marker, 'utf8').trim().split('\n').map((l) => l.split('|'))
+    assert.deepEqual(rows.map((r) => r[0]), ['fast', 'slow'], 'one hook call per job, in completion order')
+    const fast = rows[0]
+    assert.equal(fast[1], '7')
+    assert.match(fast[2], /^\d+$/)
+    assert.ok(fast[3].endsWith('-fast.log') && existsSync(fast[3]), fast[3])
+    assert.equal(rows[1][1], '0')
+    assert.ok(Number(rows[1][2]) >= 1, `slow JOB_DUR_SEC=${rows[1][2]}`)
+    const { stdout, stderr } = run.out()
+    assert.match(stderr, /hook-ran fast/)
+    assert.ok(!stdout.includes('hook-ran'), 'hook output never pollutes the summary stdout')
+  })
+
+  it('a failing --on-job-done hook is reported on stderr and does not fail the batch', () => {
+    const r = runCli(['--on-job-done', 'exit 5', '--job', 'a=true'])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(r.stderr, /\[run-batch\] on-job-done hook for a exited 5/)
+  })
+
+  it('the batch waits for the last job hook before exiting', () => {
+    const marker = join(tmp(), 'late.out')
+    const r = runCli(['--on-job-done', `sleep 0.4; echo "$JOB_NAME" > ${marker}`, '--job', 'only=true'])
+    assert.equal(r.status, 0)
+    assert.equal(readFileSync(marker, 'utf8').trim(), 'only')
+  })
+})
+
+describe('run-batch: --job-timeout-sec', () => {
+  it('kills a wedged job (process group) with exit 124 while siblings finish normally', () => {
+    const marker = join(tmp(), 'wedge.pid')
+    const r = runCli(['--job-timeout-sec', '1', '--job', `wedge=echo $$ > ${marker}; echo wedged-start; sleep 30`, '--job', 'ok=sleep 0.2; echo fine'])
+    assert.equal(r.status, 124, r.stdout + r.stderr)
+    assert.ok(r.ms < 8000, `did not wait for the wedged job (${r.ms}ms)`)
+    assert.match(r.stdout, /ok=1 failed=1 handoff=0 exit=124 /)
+    assert.match(r.stdout, /wedge\s+124\s+\d+s\s+\[run-batch\] TIMEOUT after 1s \(killed\)/)
+    assert.match(r.stdout, /--- wedge \(exit 124\) last 10 lines:\n {2}wedged-start\n {2}\[run-batch\] TIMEOUT after 1s \(killed\)\n/)
+    assert.equal(alive(Number(readFileSync(marker, 'utf8'))), false, 'wedged job process group killed')
+  })
+
+  it('escalates to SIGKILL when the job ignores SIGTERM', async () => {
+    const logDir = tmp()
+    const marker = join(tmp(), 'stubborn.pid')
+    const opts = mod.parseArgs(['--log-dir', logDir, '--job-timeout-sec', '1', '--job', `stubborn=trap '' TERM; echo $$ > ${marker}; sleep 30 & wait`])
+    const started = Date.now()
+    const { exitCode, jobs } = await mod.runBatch(opts, { stdout: { write: () => true }, stderr: { write: () => true }, signalTarget: new EventEmitter(), killGraceMs: 300 })
+    assert.equal(exitCode, mod.TIMEOUT_EXIT_CODE)
+    assert.equal(jobs[0].exit, 124)
+    assert.ok(Date.now() - started < 6000, `SIGKILL escalation after the grace (${Date.now() - started}ms)`)
+    assert.equal(alive(Number(readFileSync(marker, 'utf8'))), false)
+  })
+
+  it('jobs finishing inside the timeout are unaffected', () => {
+    const r = runCli(['--job-timeout-sec', '5', '--job', 'a=sleep 0.2', '--job', 'b=exit 42'])
+    assert.equal(r.status, 42)
+    assert.ok(!r.stdout.includes('TIMEOUT'))
   })
 })

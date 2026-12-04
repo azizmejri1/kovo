@@ -9,7 +9,6 @@
  *   2. Host-side `kovo_verify` script/SDK alias-usage telemetry counters.
  */
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 
 import { wallClockSettlementMs } from '../src/server/runtime/agent/agent-prompts.ts'
@@ -18,13 +17,7 @@ import {
   resolveWorkerSettlementMs,
   type AssignmentBudget,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import {
-  KovoVerifyAliasCounter,
-  detectKovoVerifyScriptAliases,
-  getKovoVerifyAliasUsage,
-  recordKovoVerifyAliasUsage,
-  resetKovoVerifyAliasUsage,
-} from '../src/server/verify/script/verify-runner.ts'
+import { detectKovoVerifyScriptAliases } from '../src/server/verify/script/verify-runner.ts'
 
 // ============================================================================
 // 1. Single-Source AssignmentBudget Wall-Clock Settlement
@@ -66,13 +59,10 @@ test('wall-clock settlement formula is single-sourced across dispatch and prompt
 })
 
 // ============================================================================
-// 2. Host-Side kovo_verify Alias-Usage Telemetry Counters
+// 2. Host-Side kovo_verify Script/SDK Alias Detection
 // ============================================================================
 
-test('host-side kovo_verify alias counters track tool-arg and script/SDK aliases cleanly', async t => {
-  const runId = `run-alias-test-${randomUUID().slice(0, 8)}`
-  t.after(() => resetKovoVerifyAliasUsage(runId))
-
+test('host-side kovo_verify alias detector classifies script/SDK aliases cleanly', () => {
   // Clean canonical script triggers zero script alias hits.
   const canonicalScript = `await ctx.prove_access_boundary({ controlPersona: 'user_b', probePersona: 'user_a', route: '/api/items/1' }); return ctx.result({ title: 'BOLA' })`
   assert.deepEqual(detectKovoVerifyScriptAliases(canonicalScript), [])
@@ -103,20 +93,4 @@ test('host-side kovo_verify alias counters track tool-arg and script/SDK aliases
   ] as const) {
     assert.ok(detected.includes(expected), `expected alias hit ${expected}, got ${detected.join(', ')}`)
   }
-
-  // Counter class and run-scoped store aggregate deterministically.
-  const counter = new KovoVerifyAliasCounter()
-  counter.recordScript(canonicalScript)
-  counter.recordScript(aliasedScript, ['tool_arg:code'])
-  const localSnap = counter.snapshot()
-  assert.equal(localSnap.totalCalls, 2)
-  assert.equal(localSnap.byAlias['tool_arg:code'], 1)
-  assert.equal(localSnap.byAlias['sdk_arg:persona'], 1)
-
-  recordKovoVerifyAliasUsage(runId, ['tool_arg:source', 'sdk_arg:variant'])
-  recordKovoVerifyAliasUsage(runId, [])
-  const runSnap = getKovoVerifyAliasUsage(runId)
-  assert.equal(runSnap.totalCalls, 2)
-  assert.equal(runSnap.totalAliasHits, 2)
-  assert.deepEqual(runSnap.byAlias, { 'sdk_arg:variant': 1, 'tool_arg:source': 1 })
 })

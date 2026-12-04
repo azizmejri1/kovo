@@ -18,9 +18,12 @@ import {
   sqlTimeDiffReplaySpecSchema,
 } from '../src/replay-spec.ts'
 import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
-import { planFloorRecipe, runPlannedRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { floorRecipe, runFloorRecipe, brokerFloorRecipeDeps } from '../src/server/verify/floor/floor-recipes.ts'
+import type { BooleanOrTimingArgs, FloorArmRequest } from '../src/server/verify/floor/floor-recipes.ts'
+import { injectUniversalParam } from '../src/server/probes/context.ts'
+import type { SurfaceParamLocation } from '../src/server/probes/context.ts'
 import { createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
 import { RETIRED_LEGACY_SPEC_REASON, verifyReplaySpec, verifyReplaySpecInline } from '../src/server/verify/replay/replay-verifier.ts'
 import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
@@ -36,7 +39,6 @@ import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend
 import { withEnv } from './helpers/with-env.ts'
 
 const exec = promisify(execFile)
-const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }
 const appOrigin = 'https://app.m2test.example'
 
 async function httpFixture(
@@ -804,6 +806,77 @@ async function m27Fixture(t: { after: (fn: () => unknown) => void }) {
   return { fx, state }
 }
 
+/** SQLi carrier hypothesis the floor engine forms from a signaled boolean/timing probe (test fixture). */
+interface SqliCarrierHyp {
+  origin: string
+  method: 'GET' | 'POST'
+  pathAndQuery: string
+  param: { name: string; location: SurfaceParamLocation }
+  baselineValue?: string
+  formBody?: Record<string, string>
+  xmlTemplate?: string
+}
+
+/** One injected arm through the live universal carrier injector, as a recipe arm request. */
+function sqliArmRequest(hyp: SqliCarrierHyp, value: string): FloorArmRequest & { method: string; pathAndQuery: string } {
+  const injected = injectUniversalParam({
+    pathAndQuery: hyp.pathAndQuery,
+    param: hyp.param.name,
+    paramLocation: hyp.param.location,
+    value,
+    method: hyp.method,
+    ...(hyp.formBody ? { formBody: hyp.formBody } : {}),
+    ...(hyp.xmlTemplate ? { xmlTemplate: hyp.xmlTemplate.replaceAll('{{value}}', '{{val}}') } : {}),
+  })
+  const textBody = typeof injected.body === 'string' && injected.body.length > 0 ? injected.body : undefined
+  return {
+    method: injected.method ?? hyp.method,
+    pathAndQuery: injected.pathAndQuery,
+    ...(textBody !== undefined ? { textBody } : {}),
+    ...(injected.headers ? { headers: injected.headers } : {}),
+  }
+}
+
+/**
+ * `boolean_or_timing` recipe args for a SQLi carrier (the shape the retired floor planner derived):
+ * a host-keyed single-quote true/false predicate pair, or one shared postgres `{{delayToken}}` template.
+ */
+function sqliRecipeArgs(hyp: SqliCarrierHyp, mode: 'boolean' | 'timing', delayMs = 1600): BooleanOrTimingArgs {
+  const baseline = hyp.baselineValue ?? '1'
+  const key = 7_919
+  const [control, probe] = mode === 'timing'
+    ? [sqliArmRequest(hyp, `${baseline}' AND (SELECT 1 FROM {{delayToken}}) IS NULL-- -`), sqliArmRequest(hyp, `${baseline}' AND (SELECT 1 FROM {{delayToken}}) IS NULL-- -`)]
+    : [sqliArmRequest(hyp, `${baseline}' AND ${key}=${key}-- -`), sqliArmRequest(hyp, `${baseline}' AND ${key}=${key + 1}-- -`)]
+  const armOverride = (req: typeof control): FloorArmRequest | undefined => (req.textBody === undefined && !req.headers ? undefined : {
+    pathAndQuery: req.pathAndQuery,
+    ...(req.textBody !== undefined ? { textBody: req.textBody } : {}),
+    ...(req.headers ? { headers: req.headers } : {}),
+  })
+  const controlRequest = armOverride(control)
+  const probeRequest = armOverride(probe)
+  return {
+    mode,
+    origin: hyp.origin,
+    method: probe.method,
+    pathAndQuery: probe.pathAndQuery,
+    controlPathAndQuery: control.pathAndQuery,
+    probePathAndQuery: probe.pathAndQuery,
+    param: hyp.param.name,
+    vulnClass: 'sqli',
+    actor: { handle: 'anon', role: null, tenant: null, auth: 'unknown' },
+    ...(controlRequest ? { controlRequest } : {}),
+    ...(probeRequest ? { probeRequest } : {}),
+    baselineValue: baseline,
+    quoteStyle: 'single',
+    ...(mode === 'timing' ? { receiptClass: 'blind_sqli', timingDialect: 'postgres' as const, delayMs } : { rounds: 2 }),
+  }
+}
+
+/** Run the boolean_or_timing recipe through the broker-backed Layer-1 deps. */
+function runSqliRecipe(args: BooleanOrTimingArgs, broker: RequestBroker, grant: Grant, signal: AbortSignal) {
+  return runFloorRecipe(floorRecipe('boolean_or_timing', args), brokerFloorRecipeDeps({ broker, grant, signal, origin: args.origin, probeClass: args.mode === 'timing' ? 'sqli_time_diff' : 'sqli_boolean', runId: 'run-v4-m2-sqli-carrier' }))
+}
+
 /** Retired legacy replay of a boolean spec, then the wired floor recipe on the same carrier. */
 async function assertBooleanCarrierConfirms(
   loc: 'form' | 'xml',
@@ -826,38 +899,20 @@ async function assertBooleanCarrierConfirms(
   assert.equal(legacyRv.verdict, 'dismissed')
   assert.equal(legacyRv.outcome.reason, 'retired_legacy_spec_kind: use kovo_verify')
 
-  const hyp = {
-    key: `sqli|${loc}`,
-    endpoint: {
-      id: `POST:${loc}`,
-      origin: fx.origin,
-      method: 'POST',
-      pathTemplate: loc === 'form' ? '/bool-form' : '/bool-xml',
-      params: [{ name: loc === 'form' ? 'q' : 'id', location: loc }],
-    },
-    probeClass: 'sqli_boolean',
-    intent: 'sqli',
+  const hyp: SqliCarrierHyp = {
+    origin: fx.origin,
     method: 'POST',
     pathAndQuery: loc === 'form' ? '/bool-form' : '/bool-xml',
     param: { name: loc === 'form' ? 'q' : 'id', location: loc },
-    location: loc,
     baselineValue: '1',
     ...(loc === 'form' ? { formBody: { q: '1' } } : { xmlTemplate: '<req><id>{{value}}</id></req>' }),
-    risk: 80,
-  } as never
-  const probe = {
-    probeClass: 'sqli_boolean', origin: fx.origin, pathAndQuery: loc === 'form' ? '/bool-form' : '/bool-xml',
-    verdict: 'signal', summary: 'boolean diff', anomalies: [{ type: 'boolean_differential', style: 'single_quote' }],
-    details: {}, requestsSent: 0, exchangeIds: [], stoppedReason: null, notes: [], durationMs: 0,
-  } as never
-  const plan = planFloorRecipe({ hypothesis: hyp, probe, specKind: 'sql_boolean_diff', vulnClass: 'sqli', personas: [] })
-  assert.ok(plan && !plan.skipReason, `Expected boolean recipe plan for ${loc}: ${plan?.skipReason}`)
-  const exec = await runPlannedRecipe({ plan, hypothesis: hyp, broker, grant, signal: sig })
+  }
+  const exec = await runSqliRecipe(sqliRecipeArgs(hyp, 'boolean'), broker, grant, sig)
   assert.equal(exec.result.confirmed, true, `Expected boolean recipe (${loc}) to confirm: ${exec.result.verification.reason}`)
 }
 
 // XML carrier boolean differential confirms via receipt kernel's XML request-param extractor
-// (duplicate-tag / comment-smuggling XML bodies fail closed; form, timing, and public-gate run below).
+// (duplicate-tag / comment-smuggling XML bodies fail closed; form and timing run below).
 test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate', async t => {
   const { fx } = await m27Fixture(t)
   const broker = new RequestBroker({ rejectUnauthorized: false })
@@ -866,20 +921,11 @@ test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#
   await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
     await assertBooleanCarrierConfirms('xml', fx, broker, grant, sig)
     for (const badTemplate of ['<req><id>{{value}}</id><id>999</id></req>', '<!-- <id>{{value}}</id> --><req><x>1</x></req>']) {
-      const badHyp = {
-        key: 'sqli|xml-bad',
-        endpoint: { id: 'POST:xml-bad', origin: fx.origin, method: 'POST', pathTemplate: '/bool-xml', params: [{ name: 'id', location: 'xml' }] },
-        probeClass: 'sqli_boolean', intent: 'sqli', method: 'POST', pathAndQuery: '/bool-xml',
-        param: { name: 'id', location: 'xml' }, location: 'xml', baselineValue: '1', xmlTemplate: badTemplate, risk: 80,
-      } as never
-      const badProbe = {
-        probeClass: 'sqli_boolean', origin: fx.origin, pathAndQuery: '/bool-xml',
-        verdict: 'signal', summary: 'boolean diff', anomalies: [{ type: 'boolean_differential', style: 'single_quote' }],
-        details: {}, requestsSent: 0, exchangeIds: [], stoppedReason: null, notes: [], durationMs: 0,
-      } as never
-      const badPlan = planFloorRecipe({ hypothesis: badHyp, probe: badProbe, specKind: 'sql_boolean_diff', vulnClass: 'sqli', personas: [] })
-      assert.ok(badPlan && !badPlan.skipReason)
-      const badExec = await runPlannedRecipe({ plan: badPlan, hypothesis: badHyp, broker, grant, signal: sig })
+      const badHyp: SqliCarrierHyp = {
+        origin: fx.origin, method: 'POST', pathAndQuery: '/bool-xml',
+        param: { name: 'id', location: 'xml' }, baselineValue: '1', xmlTemplate: badTemplate,
+      }
+      const badExec = await runSqliRecipe(sqliRecipeArgs(badHyp, 'boolean'), broker, grant, sig)
       assert.equal(badExec.result.confirmed, false, `Expected ambiguous/comment XML (${badTemplate}) to fail closed`)
     }
 
@@ -1030,7 +1076,7 @@ test('M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#
   })
 })
 
-test('M2.7 & M2.8 form sqli_boolean + host-minted sql_time_diff (#14) non-overlap and public gate', async t => {
+test('M2.7 & M2.8 form sqli_boolean + host-minted sql_time_diff (#14) non-overlap', async t => {
   const { fx, state } = await m27Fixture(t)
   const broker = new RequestBroker({ rejectUnauthorized: false })
   const grant = makeLabGrant(fx.origin, { tier: 3 })
@@ -1048,52 +1094,16 @@ test('M2.7 & M2.8 form sqli_boolean + host-minted sql_time_diff (#14) non-overla
       assertionsJq: '{ controlPassed: true, confirmed: true, observed: "x", expected: "y" }',
     }).success, false)
 
-    // Public target below Tier 3 sends 0 requests
-    let pubHits = 0
-    const pubBroker = new RequestBroker({
-      resolve: async () => [publicAddr],
-      transport: async () => { pubHits += 1; return { status: 200, headers: {}, body: 'ok' } },
-    })
-    const pubHyp = {
-      key: 'sqli|time-pub',
-      endpoint: { id: 'GET:/time', origin: appOrigin, method: 'GET', pathTemplate: '/time', params: [{ name: 'id', location: 'query' }] },
-      probeClass: 'sqli_time_diff', intent: 'sqli', method: 'GET', pathAndQuery: '/time?id=1',
-      param: { name: 'id', location: 'query' }, location: 'query', baselineValue: '1', risk: 80,
-    } as never
-    const pubProbe = {
-      probeClass: 'sqli_time_diff', origin: appOrigin, pathAndQuery: '/time?id=1',
-      verdict: 'signal', summary: 'timing', anomalies: [{ type: 'sql_time_differential', dialect: 'postgres', delayMs: 1600 }],
-      details: {}, requestsSent: 0, exchangeIds: [], stoppedReason: null, notes: [], durationMs: 0,
-    } as never
-    const pubPlan = planFloorRecipe({ hypothesis: pubHyp, probe: pubProbe, specKind: 'sql_time_diff', vulnClass: 'sqli', personas: [] })
-    assert.ok(pubPlan && !pubPlan.skipReason)
-    await assert.rejects(() => runPlannedRecipe({
-      plan: pubPlan, hypothesis: pubHyp, broker: pubBroker, grant: makePublicGrant(appOrigin, { tier: 2 }), signal: sig,
-    }))
-    assert.equal(pubHits, 0)
-
     // Local-lab clean non-overlapping delay confirms via wired floor recipe
     state.jitterMode = false
-    const timeHyp = {
-      key: 'sqli|time',
-      endpoint: { id: 'GET:/time', origin: fx.origin, method: 'GET', pathTemplate: '/time', params: [{ name: 'id', location: 'query' }] },
-      probeClass: 'sqli_time_diff', intent: 'sqli', method: 'GET', pathAndQuery: '/time?id=1',
-      param: { name: 'id', location: 'query' }, location: 'query', baselineValue: '1', risk: 80,
-    } as never
-    const timeProbe = {
-      probeClass: 'sqli_time_diff', origin: fx.origin, pathAndQuery: '/time?id=1',
-      verdict: 'signal', summary: 'timing', anomalies: [{ type: 'sql_time_differential', dialect: 'postgres', delayMs: 1600 }],
-      details: {}, requestsSent: 0, exchangeIds: [], stoppedReason: null, notes: [], durationMs: 0,
-    } as never
-    const timePlan = planFloorRecipe({ hypothesis: timeHyp, probe: timeProbe, specKind: 'sql_time_diff', vulnClass: 'sqli', personas: [] })
-    assert.ok(timePlan && !timePlan.skipReason)
-    const timeOk = await runPlannedRecipe({ plan: timePlan, hypothesis: timeHyp, broker, grant, signal: sig })
+    const timeArgs = sqliRecipeArgs({ origin: fx.origin, method: 'GET', pathAndQuery: '/time?id=1', param: { name: 'id', location: 'query' }, baselineValue: '1' }, 'timing')
+    const timeOk = await runSqliRecipe(timeArgs, broker, grant, sig)
     assert.equal(timeOk.result.confirmed, true, timeOk.result.verification.reason)
 
     // Jittery/overlapping baseline does not confirm
     state.jitterMode = true
     state.flip = 0
-    const timeJitter = await runPlannedRecipe({ plan: timePlan, hypothesis: timeHyp, broker, grant, signal: sig })
+    const timeJitter = await runSqliRecipe(timeArgs, broker, grant, sig)
     assert.equal(timeJitter.result.confirmed, false)
   })
 })

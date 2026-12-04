@@ -12,10 +12,8 @@
  *     (not only `dag.roots`), so an anonymous Hop 1 followed by a `tenant_b` Hop 2 still catches
  *     own-tenant-only payloads.
  *  4. `terminalImpact.summary`, `terminalEndpoint`, `terminalOracleFamily`, `hopCount`, `confirmed`,
- *     and `reason` persist cleanly end-to-end through `verifyCompositeReceipt` -> `VerifyRpcServer`
- *     -> `runAgentScriptProof` -> `ExecVerifier.persistAgentScriptProof` -> SQLite `Store`
- *     (`findings`, `replay_specs.spec`, `replay_specs.proof_receipt`, and replay artifact) without
- *     ever dropping to `""`, `null`, or `{}`.
+ *     and `reason` surface cleanly end-to-end through `verifyCompositeReceipt` -> `VerifyRpcServer`
+ *     -> `runAgentScriptProof` without ever dropping to `""`, `null`, or `{}`.
  *  5. LOC ceilings (`composite-receipt.ts <= 750`, `verify-rpc.ts <= 2300`) and zero contamination.
  */
 import assert from 'node:assert/strict'
@@ -26,26 +24,18 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { eq } from 'drizzle-orm'
 
-import { extractCompositeReceipts } from './fixtures/multihop-compat/receipts.ts'
-import type { Finding } from '../src/domain.ts'
 import { runAgentScriptProof } from '../src/server/verify/script/agent-script-proof.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   sha256Hex,
   signHostRecord,
   verifyCompositeReceipt,
-  type CompositeProofReceipt,
-  type CompositeReceiptVerification,
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
 import { DerivedCapabilityVault } from '../src/server/boundary/custody/derived.ts'
-import { Execution } from '../src/server/execution.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import { extractStoreCompositeReceipts } from '../src/server/receipt-export.ts'
-import { findings, replaySpecs } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
   VERIFY_NONCE_HEADER,
@@ -418,7 +408,7 @@ test('verifyTerminalImpactGate tracks attackerTenants across ALL pre-seeded prob
 })
 
 // ============================================================================
-// 4. End-to-End VerifyRpcServer -> runAgentScriptProof -> persistAgentScriptProof -> Store
+// 4. End-to-End VerifyRpcServer -> runAgentScriptProof
 // ============================================================================
 
 function rpcCall(
@@ -508,7 +498,7 @@ function makeMockBackend(
   }
 }
 
-test('end-to-end: VerifyRpcServer rejects cross-tenant collusion and persists non-empty compositeVerification, terminalOracleFamily, terminalEndpoint, and terminalImpact.summary', async (t) => {
+test('end-to-end: VerifyRpcServer rejects cross-tenant collusion and confirms non-empty compositeVerification, terminalOracleFamily, terminalEndpoint, and terminalImpact.summary', async (t) => {
   // Real local loopback HTTP server with two tenants: tenant_a and tenant_b.
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -725,85 +715,6 @@ test('end-to-end: VerifyRpcServer rejects cross-tenant collusion and persists no
   )
   assert.equal(legitProof.compositeReceipt?.receipt.hops[1]?.target.pathAndQuery, '/api/exports/exp-99/download')
 
-  // Persist through Execution.persistAgentScriptProof -> SQLite Store and inspect ALL persisted views!
-  const execution = new Execution(storage, { broker })
-  t.after(() => { void execution.stop() })
-  // persistAgentScriptProof moved from Execution onto its ExecVerifier (src/server/verify/inline/exec-verify.ts).
-  const persisted = ((execution as unknown as { verifier: object }).verifier as unknown as {
-    persistAgentScriptProof: (arg: Record<string, unknown>) => { findingId: string; replaySpecId: string; receiptId: string | null }
-  }).persistAgentScriptProof({
-    run,
-    assignment,
-    script: '// legit composite proof script',
-    runtime: 'ts',
-    title: 'Cross-tenant export token bypass exposing tenant_a records',
-    proof: legitProof,
-    secrets: [],
-  })
-  assert.equal(persisted.receiptId, 'chain-q26-legit-persist')
-
-  // 1) findings table -> finding.evidence.compositeVerification & compositeReceipt
-  const findingRows = storage.db.select().from(findings).where(eq(findings.runId, runId)).all()
-  assert.equal(findingRows.length, 1)
-  const findingEv = (findingRows[0]!.finding as Finding & {
-    evidence?: {
-      compositeReceipt?: CompositeProofReceipt
-      compositeVerification?: CompositeReceiptVerification
-      terminalOracleFamily?: string
-      terminalEndpoint?: string
-    }
-  }).evidence
-  assert.ok(findingEv?.compositeVerification)
-  assert.equal(findingEv.compositeVerification.confirmed, true)
-  assert.equal(findingEv.compositeVerification.hopCount, 2)
-  assert.equal(findingEv.compositeVerification.terminalOracleFamily, 'dual_tenant_abac')
-  assert.equal(findingEv.compositeVerification.terminalEndpoint, '/api/exports/exp-99/download')
-  assert.ok((findingEv.compositeVerification.reason ?? '').length > 10)
-  assert.equal(findingEv.terminalOracleFamily, 'dual_tenant_abac')
-  assert.equal(findingEv.terminalEndpoint, '/api/exports/exp-99/download')
-  assert.equal(
-    findingEv.compositeReceipt?.terminalImpact.summary,
-    'Single-tenant member_b chain exposed tenant_a confidential export records.',
-  )
-
-  // 2) replay_specs.proof_receipt JSON column -> serializeCompositeProofReceiptRow output
-  const specRows = storage.db.select().from(replaySpecs).where(eq(replaySpecs.runId, runId)).all()
-  assert.equal(specRows.length, 1)
-  const proofReceiptCol = specRows[0]!.proofReceipt as unknown as {
-    receipt: { target: { pathAndQuery?: string } }
-    compositeReceipt: CompositeProofReceipt
-    compositeVerification: CompositeReceiptVerification
-    hopActors: Record<string, string | null>
-  }
-  assert.equal(proofReceiptCol.receipt.target.pathAndQuery, '/api/exports/exp-99/download')
-  assert.equal(proofReceiptCol.compositeVerification.confirmed, true)
-  assert.equal(proofReceiptCol.compositeVerification.hopCount, 2)
-  assert.equal(proofReceiptCol.compositeVerification.terminalOracleFamily, 'dual_tenant_abac')
-  assert.equal(proofReceiptCol.compositeVerification.terminalEndpoint, '/api/exports/exp-99/download')
-  assert.ok(proofReceiptCol.compositeVerification.reason.length > 10)
-  assert.equal(
-    proofReceiptCol.compositeReceipt.terminalImpact.summary,
-    'Single-tenant member_b chain exposed tenant_a confidential export records.',
-  )
-  assert.deepEqual(proofReceiptCol.hopActors, { hop_1: 'member_b', hop_2: 'member_b' })
-
-  // 3) Downstream extractors (`benchmark-multihop.ts` and `receipt-export.ts`) see non-empty verification!
-  const detail = storage.runDetail(runId)
-  const benchExtracted = extractCompositeReceipts({
-    findings: detail.findings as Finding[],
-    replaySpecs: detail.replaySpecs.map(r => ({ id: r.id, findingId: r.findingId, spec: r.spec })),
-  })
-  assert.equal(benchExtracted.length, 1)
-  assert.equal(benchExtracted[0]!.confirmed, true)
-  assert.equal(benchExtracted[0]!.verification?.terminalOracleFamily, 'dual_tenant_abac')
-  assert.equal(benchExtracted[0]!.verification?.terminalEndpoint, '/api/exports/exp-99/download')
-
-  const exportExtracted = extractStoreCompositeReceipts(specRows)
-  assert.equal(exportExtracted.length, 1)
-  const exportedVer = exportExtracted[0]!.verification as CompositeReceiptVerification | undefined
-  assert.equal(exportedVer?.confirmed, true)
-  assert.equal(exportedVer?.terminalOracleFamily, 'dual_tenant_abac')
-  assert.equal(exportedVer?.terminalEndpoint, '/api/exports/exp-99/download')
 })
 
 // ============================================================================

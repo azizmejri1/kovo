@@ -19,14 +19,16 @@
 # is gated ONCE (worker-gate + kernel review on the merged range). PASS stamps `refs/notes/merge-gate`
 # on the tip and fast-forwards `<base>` once. FAIL with >= 2 branches bisects (first half / second
 # half, max depth ceil(log2 N) + 1), landing every green subset (each landing is its own stamped
-# fast-forward) and ejecting offenders as `TRAIN_EJECT_FAILED`. Prints
+# fast-forward) and ejecting offenders as `TRAIN_EJECT_FAILED` (every half is gated before it is
+# landed or ejected, so a transient flake never ejects an untested branch). Prints
 # `TRAIN_MERGED=... TRAIN_FAILED=... TRAIN_CONFLICT=... TRAIN_SKIP_KERNEL=...`; exits 0 only when
 # every requested branch landed (or was already in base).
 #
 # Quiet output (default): progress, build, gate, and kernel-review output go to a log file OUTSIDE the
 # repo (`$KOVO_MERGE_LOG_DIR`, default `${KOVO_STATE_DIR:-$KOVO_GATE_STATE_DIR or ~/.config/kovo}/merge-logs/`);
 # only the final `merge-stream: <STATUS> (...)` line (plus `log=<path>`, and on failure the first failing
-# test file + the last <= 15 log lines) reaches stdout/stderr. `--verbose` restores full streaming.
+# test file + the last <= 15 log lines) reaches stdout/stderr. That final status line (with `elapsed=Ns`)
+# is also appended to the log for telemetry collectors. `--verbose` restores full streaming.
 #
 # Usage:
 #   scripts/merge-stream.sh <branch-or-commit> [options]
@@ -245,6 +247,14 @@ log_suffix() {
   return 0
 }
 
+# log_status_line <line>: also append the final `merge-stream: <STATUS> (... elapsed=Ns)` line to
+# MERGE_LOG so telemetry collectors reading merge-logs/*.log see the exact status + elapsed time.
+# Called AFTER failure_digest so the digest tail never echoes the status line back.
+log_status_line() {
+  [[ -n "$MERGE_LOG" ]] || return 0
+  printf '%s\n' "$1" >>"$MERGE_LOG" 2>/dev/null || true
+}
+
 join_csv() {
   local IFS=','
   printf '%s' "$*"
@@ -263,6 +273,15 @@ emit_result() {
   local new_sha="$5"
   local elapsed="$6"
   local lock_cleared="$7"
+  local status_line
+  if [[ "$ok" == "true" ]]; then
+    status_line="$(printf 'merge-stream: %s (base=%s %s..%s, stream=%s, elapsed=%ss%s%s)' \
+      "$status" "$BASE_REF" "${old_sha:0:8}" "${new_sha:0:8}" "${STREAM_REF:-$BASE_REF}" "$elapsed" \
+      "$([[ "$lock_cleared" == "true" ]] && echo ', red-lock=cleared' || echo '')" "$(log_suffix)")"
+  else
+    status_line="$(printf 'merge-stream: %s — %s (base=%s %s, stream=%s, elapsed=%ss%s)' \
+      "$status" "$reason" "$BASE_REF" "${old_sha:0:8}" "${STREAM_REF:-$BASE_REF}" "$elapsed" "$(log_suffix)")"
+  fi
   if (( JSON_OUT == 1 )); then
     printf '{"ok":%s,"status":"%s","base":"%s","stream":"%s","oldSha":"%s","newSha":"%s","dryRun":%s,"redLockFile":"%s","redLockCleared":%s,"elapsedSeconds":%s,"reason":"%s","log":"%s"}\n' \
       "$ok" \
@@ -278,19 +297,15 @@ emit_result() {
       "$(json_escape "$reason")" \
       "$(json_escape "$MERGE_LOG")" >&"$OUT_FD"
     if [[ "$ok" != "true" && -n "$MERGE_LOG" ]]; then failure_digest >&"$ERR_FD"; fi
+  elif [[ "$ok" == "true" ]]; then
+    printf '%s\n' "$status_line" >&"$OUT_FD"
   else
-    if [[ "$ok" == "true" ]]; then
-      printf 'merge-stream: %s (base=%s %s..%s, stream=%s, elapsed=%ss%s%s)\n' \
-        "$status" "$BASE_REF" "${old_sha:0:8}" "${new_sha:0:8}" "${STREAM_REF:-$BASE_REF}" "$elapsed" \
-        "$([[ "$lock_cleared" == "true" ]] && echo ', red-lock=cleared' || echo '')" "$(log_suffix)" >&"$OUT_FD"
-    else
-      {
-        printf 'merge-stream: %s — %s (base=%s %s, stream=%s, elapsed=%ss%s)\n' \
-          "$status" "$reason" "$BASE_REF" "${old_sha:0:8}" "${STREAM_REF:-$BASE_REF}" "$elapsed" "$(log_suffix)"
-        failure_digest
-      } >&"$ERR_FD"
-    fi
+    {
+      printf '%s\n' "$status_line"
+      failure_digest
+    } >&"$ERR_FD"
   fi
+  log_status_line "$status_line"
 }
 
 t0="$(date +%s)"
@@ -897,13 +912,6 @@ if (( TRAIN == 1 )); then
     acquire_worktree "$CUR_BASE"
   fi
 
-  contains() {
-    local needle="$1"; shift
-    local x
-    for x in "$@"; do [[ "$x" == "$needle" ]] && return 0; done
-    return 1
-  }
-
   # build_train_tip <ref>...: reset worktree to CUR_BASE and merge refs in order. Conflicting refs
   # are ejected (TRAIN_CONFLICT) without aborting the rest. Sets BUILT_REFS and BUILT_TIP.
   BUILT_REFS=()
@@ -982,38 +990,29 @@ if (( TRAIN == 1 )); then
     return 0
   }
 
-  # train_process <depth> <known_fail 0|1> <refs...>: land the maximal green subset of refs.
+  # train_process <depth> <refs...>: land the maximal green subset of refs. Every subset is gated
+  # before it is landed or ejected; no branch is ever ejected on an inferred (untested) failure.
   train_process() {
-    local depth="$1" known_fail="$2"; shift 2
-    local refs=("$@") built mid first second all_landed r
+    local depth="$1"; shift
+    local refs=("$@") built mid first second r
     (( ${#refs[@]} == 0 )) && return 0
     [[ -n "$TRAIN_ABORT_STATUS" ]] && return 0
 
-    if (( known_fail == 1 && ${#refs[@]} == 1 )); then
-      TRAIN_FAILED+=("${refs[0]}")
-      echo "TRAIN_EJECT_FAILED ${refs[0]} (isolated by bisection)" >&2
+    build_train_tip "${refs[@]}" || return 0
+    built=("${BUILT_REFS[@]}")
+    (( ${#built[@]} == 0 )) && return 0
+    if [[ "$BUILT_TIP" == "$CUR_BASE" ]]; then
+      TRAIN_NOOP+=("${built[@]}")
       return 0
     fi
-
-    if (( known_fail == 0 )); then
-      build_train_tip "${refs[@]}" || return 0
-      built=("${BUILT_REFS[@]}")
-      (( ${#built[@]} == 0 )) && return 0
-      if [[ "$BUILT_TIP" == "$CUR_BASE" ]]; then
-        TRAIN_NOOP+=("${built[@]}")
-        return 0
-      fi
-      if verify_tip "$(join_csv "${built[@]}")"; then
-        land_tip "${built[@]}" || return 0
-        return 0
-      fi
-      if (( ${#built[@]} == 1 )); then
-        TRAIN_FAILED+=("${built[0]}")
-        echo "TRAIN_EJECT_FAILED ${built[0]}" >&2
-        return 0
-      fi
-    else
-      built=("${refs[@]}")
+    if verify_tip "$(join_csv "${built[@]}")"; then
+      land_tip "${built[@]}" || return 0
+      return 0
+    fi
+    if (( ${#built[@]} == 1 )); then
+      TRAIN_FAILED+=("${built[0]}")
+      echo "TRAIN_EJECT_FAILED ${built[0]}" >&2
+      return 0
     fi
 
     if (( depth >= MAX_DEPTH )); then
@@ -1028,20 +1027,17 @@ if (( TRAIN == 1 )); then
     first=("${built[@]:0:mid}")
     second=("${built[@]:mid}")
     echo "== merge-train: bisecting (depth $(( depth + 1 ))/${MAX_DEPTH}) [$(join_csv "${first[@]}")] | [$(join_csv "${second[@]}")]" >&2
-    train_process $(( depth + 1 )) 0 "${first[@]}"
+    train_process $(( depth + 1 )) "${first[@]}"
     [[ -n "$TRAIN_ABORT_STATUS" ]] && return 0
-    # If every ref of the first half landed, CUR_BASE + second half reproduces the failing tree
-    # exactly (same merges, same order): skip that redundant gate run and split it directly.
-    all_landed=1
-    for r in "${first[@]}"; do
-      contains "$r" "${TRAIN_MERGED[@]}" || { all_landed=0; break; }
-    done
-    train_process $(( depth + 1 )) "$all_landed" "${second[@]}"
+    # Always gate the second half, even when every ref of the first half landed (CUR_BASE + second
+    # half then reproduces the failing tree): the failing run may have been a transient flake, and
+    # inferring "second half must be bad" would eject an innocent branch without ever testing it.
+    train_process $(( depth + 1 )) "${second[@]}"
   }
 
   if (( TRAIN_N > 0 )); then
     echo "== merge-train: ${TRAIN_N} candidate(s) onto ${BASE_REF}@${BASE_SHA:0:8} in ${WORKTREE_DIR} (max bisection depth ${MAX_DEPTH})" >&2
-    train_process 0 0 "${CANDIDATES[@]}"
+    train_process 0 "${CANDIDATES[@]}"
   fi
 
   LOCK_CLEARED="false"
@@ -1092,16 +1088,14 @@ if (( TRAIN == 1 )); then
       "$([[ $DRY_RUN -eq 1 ]] && echo true || echo false)" \
       "$(json_escape "$LOCK_FILE")" "$LOCK_CLEARED" "$elapsed" \
       "$(json_escape "${TRAIN_ABORT_REASON:-$summary}")" >&"$OUT_FD"
-  else
-    {
-      echo "$summary"
-      printf 'merge-stream: %s (base=%s %s..%s, gate-runs=%s, elapsed=%ss%s%s%s)\n' \
-        "$train_status" "$BASE_REF" "${BASE_SHA:0:8}" "${CUR_BASE:0:8}" "$TRAIN_GATE_RUNS" "$elapsed" \
-        "$([[ "$LOCK_CLEARED" == "true" ]] && echo ', red-lock=cleared' || echo '')" \
-        "${TRAIN_ABORT_REASON:+, reason=${TRAIN_ABORT_REASON}}" "$(log_suffix)"
-    } >&"$OUT_FD"
   fi
+  train_line="$(printf 'merge-stream: %s (base=%s %s..%s, gate-runs=%s, elapsed=%ss%s%s%s)' \
+    "$train_status" "$BASE_REF" "${BASE_SHA:0:8}" "${CUR_BASE:0:8}" "$TRAIN_GATE_RUNS" "$elapsed" \
+    "$([[ "$LOCK_CLEARED" == "true" ]] && echo ', red-lock=cleared' || echo '')" \
+    "${TRAIN_ABORT_REASON:+, reason=${TRAIN_ABORT_REASON}}" "$(log_suffix)")"
+  if (( JSON_OUT == 0 )); then printf '%s\n%s\n' "$summary" "$train_line" >&"$OUT_FD"; fi
   if (( train_rc != 0 )) && [[ -n "$MERGE_LOG" ]]; then failure_digest >&"$ERR_FD"; fi
+  log_status_line "$train_line"
   exit "$train_rc"
 fi
 

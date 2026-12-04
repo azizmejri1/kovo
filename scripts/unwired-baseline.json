@@ -41,8 +41,18 @@
     "src/server/compose-parse.ts::COMPOSE_PARSER_LIMITS",
     "src/server/compose-parse.ts::isValidOciImageReference",
     "src/server/compose-parse.ts::parseCompose",
+    "src/server/core/dedup/composite-chain-dedup.ts::chainFindingCallerDenials",
+    "src/server/core/dedup/composite-chain-dedup.ts::chainFindingHopActors",
+    "src/server/core/dedup/composite-chain-dedup.ts::chainFindingHopPrincipals",
+    "src/server/core/dedup/composite-chain-dedup.ts::chainFindingRootViolationKey",
+    "src/server/core/dedup/composite-chain-dedup.ts::matchRootViolationQuotientFindings",
+    "src/server/core/dedup/composite-chain-dedup.ts::resolveCompositeSupersessionMatch",
+    "src/server/core/dedup/composite-chain-dedup.ts::withSecondaryConfirmedCompositeReceipt",
     "src/server/core/dedup/dedupe.ts::evaluateSubmissionDedupe",
     "src/server/core/dedup/finding-codec.ts::PROMOTED_FINDING_COLUMNS",
+    "src/server/core/dedup/origin-policy.ts::originPolicyFromVerifyTranscript",
+    "src/server/core/dedup/origin-policy.ts::originsEquivalentForAgentProofDedupe",
+    "src/server/core/dedup/root-violation-edge.ts::withCallerDenials",
     "src/server/core/scope/policy.ts::isBenignInfrastructureOrigin",
     "src/server/core/scope/policy.ts::resolveEffectiveHttpMethod",
     "src/server/cve-broker.ts::parseDependencyManifests",
@@ -70,6 +80,16 @@
     "src/server/discovery/providers/phase0-recon.ts::paramDiscoveryConfidence",
     "src/server/discovery/surface/subdomain-discovery.ts::extractCtCandidates",
     "src/server/discovery/surface/subdomain-discovery.ts::rankDiscoveredAssets",
+    "src/server/floor-candidate-planner.ts::anomalyCandidatePairs",
+    "src/server/floor-candidate-planner.ts::buildTypedRunnerCandidate",
+    "src/server/floor-candidate-planner.ts::probeClassCandidatePairs",
+    "src/server/floor-candidate-planner.ts::requestFromInjection",
+    "src/server/floor-heuristics.ts::bogusIdFor",
+    "src/server/floor-heuristics.ts::fillResourceId",
+    "src/server/floor-heuristics.ts::isSafeFieldName",
+    "src/server/floor-heuristics.ts::isSafeResourceId",
+    "src/server/floor-heuristics.ts::pickBaselineWrite",
+    "src/server/floor-heuristics.ts::resolveAuthzReadbackTemplate",
     "src/server/frontier-scheduler.ts::MAX_DEAD_END_WASTE_RATE",
     "src/server/github-auth.ts::DEFAULT_GITHUB_PAT_PATH",
     "src/server/github-auth.ts::resolveGithubPatPath",
@@ -79,11 +99,14 @@
     "src/server/kernel/floor/engine-verdicts.ts::assessBflaImpact",
     "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
     "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
+    "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",
+    "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
     "src/server/lab-telemetry.ts::ingestLabTelemetry",
     "src/server/oracle-invariants.ts::ROLE_NAMES",
     "src/server/oracle-invariants.ts::booleanPredicateTruth",
     "src/server/oracle-invariants.ts::clearRegisteredCanaryMarkers",
     "src/server/oracle-invariants.ts::registerCanaryMarkers",
+    "src/server/oracle-spec.ts::citedProofExchangeIds",
     "src/server/orchestration/assignments/exec-dispatch.ts::MAX_CODE_AUDIT_SIBLING_LEADS",
     "src/server/orchestration/assignments/exec-dispatch.ts::MULTI_HOP_CHAIN_SETTLEMENT_BUFFER_MS",
     "src/server/orchestration/assignments/exec-dispatch.ts::MULTI_HOP_CHAIN_SETTLEMENT_SHARE",
@@ -109,10 +132,12 @@
     "src/server/public-suffix.ts::publicSuffix",
     "src/server/receipt-export.ts::getReceiptSigningPublicKey",
     "src/server/receipt-export.ts::verifyProofReceiptBundle",
+    "src/server/redact.ts::redactExactValues",
     "src/server/remediation/github-repo-sync.ts::getSharedRepoWorkspaceManager",
     "src/server/remediation/github-repo-sync.ts::measureDirectoryBytes",
     "src/server/remediation/patch-workflow.ts::summarizeCompositePatchClosure",
     "src/server/remediation/patch-workflow.ts::verifyCompositePatchRetestProofIntegrity",
+    "src/server/replay-feedback.ts::verifyReplaySpecInline",
     "src/server/run-snapshot.ts::readSnapshotDatabase",
     "src/server/run-snapshot.ts::snapshotFileModes",
     "src/server/runtime/agent/agent-trace.ts::clearRegisteredSecrets",
@@ -136,17 +161,6 @@
     "src/server/runtime/sandbox/worker-backend.ts::dockerCliRunner",
     "src/server/runtime/sandbox/worker-backend.ts::prepareVerifySdkMount",
     "src/server/runtime/sandbox/worker-backend.ts::workerProcessSessionId",
-    "src/server/runtime/tools/skills.ts::MULTIHOP_CHAINS_SKILL",
-    "src/server/runtime/tools/skills.ts::clearSkillsCache",
-    "src/server/runtime/tools/skills.ts::isMultiHopChainAssignment",
-    "src/server/runtime/tools/skills.ts::listSkillTags",
-    "src/server/runtime/tools/skills.ts::listSkills",
-    "src/server/runtime/tools/skills.ts::loadSkill",
-    "src/server/runtime/tools/skills.ts::resolveSkillName",
-    "src/server/runtime/tools/skills.ts::resolveSkillsForProfile",
-    "src/server/runtime/tools/skills.ts::searchSkills",
-    "src/server/runtime/tools/skills.ts::selectPreInjectionSkills",
-    "src/server/runtime/tools/skills.ts::skillsByTag",
     "src/server/static-workspace-snapshot.ts::getOrBuildStaticWorkspaceSnapshot",
     "src/server/storage/artifact-ttl.ts::DEFAULT_ZDR_TTL_POLICY",
     "src/server/storage/oob-relay.ts::summarizeOobRelayStatus",
@@ -160,30 +174,85 @@
     "src/server/unified-diff.ts::validateUnifiedDiff",
     "src/server/verify-claims.ts::VERIFY_RESULT_MARKER",
     "src/server/verify/floor/floor-recipe-engine.ts::buildReplayReceipt",
-    "src/server/verify/floor/floor-recipe-engine.ts::planFloorCandidates",
-    "src/server/verify/floor/floor-recipe-engine.ts::recipeSpecRecord",
-    "src/server/verify/floor/floor-recipe-engine.ts::recipeVerificationResult",
-    "src/server/verify/floor/floor-recipe-engine.ts::runPlannedRecipe",
-    "src/server/verify/floor/floor-recipe-engine.ts::runTypedFloorSpec",
     "src/server/verify/floor/floor-recipes.ts::FLOOR_RECIPE_IDS",
-    "src/server/verify/floor/floor-recipes.ts::LEGACY_UNWIRED_SPECKINDS",
-    "src/server/verify/floor/floor-recipes.ts::recipeForSpecKind",
+    "src/server/verify/floor/floor-recipes.ts::browserSinkEnvelopeFromSteps",
+    "src/server/verify/floor/floor-timing-construct.ts::floorTimingValueTemplate",
+    "src/server/verify/floor/floor-timing-construct.ts::isFloorTimingDialect",
     "src/server/verify/inline/exec-verify.ts::IMMUTABLE_CONFIRMED_FINDING_FIELDS",
     "src/server/verify/inline/exec-verify.ts::guardConfirmedFindingMutation",
+    "src/server/verify/inline/exec-verify.ts::isCweConsistentWithReceiptClass",
     "src/server/verify/inline/exec-verify.ts::runV8AgentScriptProof",
     "src/server/verify/replay/replay-verifier.ts::assertNotRecipeWiredLegacyCall",
     "src/server/verify/rpc/verify-rpc.ts::createLocalAttemptFactory",
-    "src/server/verify/script/verify-runner.ts::getKovoVerifyAliasUsage",
-    "src/server/verify/script/verify-runner.ts::recordKovoVerifyAliasUsage",
     "src/server/verify/script/verify-support.ts::getRunAsyncPollBudgetUsage",
     "src/server/verify/script/verify-support.ts::structuralSimilarity"
   ],
   "ticketedAdditions": [
     {
+      "key": "src/server/core/dedup/composite-chain-dedup.ts::chainFindingCallerDenials",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/core/dedup/composite-chain-dedup.ts::chainFindingHopActors",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/core/dedup/composite-chain-dedup.ts::chainFindingHopPrincipals",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/core/dedup/composite-chain-dedup.ts::chainFindingRootViolationKey",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/core/dedup/composite-chain-dedup.ts::matchRootViolationQuotientFindings",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/core/dedup/composite-chain-dedup.ts::resolveCompositeSupersessionMatch",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/core/dedup/composite-chain-dedup.ts::withSecondaryConfirmedCompositeReceipt",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/core/dedup/dedupe.ts::evaluateSubmissionDedupe",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/core/dedup/origin-policy.ts::originPolicyFromVerifyTranscript",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/core/dedup/origin-policy.ts::originsEquivalentForAgentProofDedupe",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/core/dedup/root-violation-edge.ts::withCallerDenials",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
     },
     {
       "key": "src/server/discovery/audit/semantic-audit.ts::analyzeSinkBackwardPaths",
@@ -264,6 +333,66 @@
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/floor-candidate-planner.ts::anomalyCandidatePairs",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/floor-candidate-planner.ts::buildTypedRunnerCandidate",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/floor-candidate-planner.ts::probeClassCandidatePairs",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/floor-candidate-planner.ts::requestFromInjection",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/floor-heuristics.ts::bogusIdFor",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/floor-heuristics.ts::fillResourceId",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/floor-heuristics.ts::isSafeFieldName",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/floor-heuristics.ts::isSafeResourceId",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/floor-heuristics.ts::pickBaselineWrite",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/floor-heuristics.ts::resolveAuthzReadbackTemplate",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/graph-coordinator.ts::decideNext",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
@@ -286,6 +415,24 @@
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
       "expires": "2026-12-12"
+    },
+    {
+      "key": "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/oracle-spec.ts::citedProofExchangeIds",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
     },
     {
       "key": "src/server/orchestration/assignments/exec-dispatch.ts::compactText",
@@ -318,6 +465,18 @@
       "expires": "2026-12-12"
     },
     {
+      "key": "src/server/redact.ts::redactExactValues",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/replay-feedback.ts::verifyReplaySpecInline",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/runtime/agent/agent-trace.ts::createAgentTrace",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
@@ -348,54 +507,6 @@
       "expires": "2026-12-16"
     },
     {
-      "key": "src/server/runtime/tools/skills.ts::isMultiHopChainAssignment",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::listSkills",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::loadSkill",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::MULTIHOP_CHAINS_SKILL",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::resolveSkillName",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::searchSkills",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::selectPreInjectionSkills",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::skillsByTag",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
       "key": "src/server/surface-engine.ts::probeDifferential",
       "owner": "tierb-trim-det-engine",
       "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
@@ -408,33 +519,21 @@
       "expires": "2026-12-12"
     },
     {
-      "key": "src/server/verify/floor/floor-recipe-engine.ts::planFloorCandidates",
-      "owner": "tierb-trim-det-engine",
-      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
+      "key": "src/server/verify/floor/floor-recipes.ts::browserSinkEnvelopeFromSteps",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
       "expires": "2026-12-17"
     },
     {
-      "key": "src/server/verify/floor/floor-recipe-engine.ts::recipeSpecRecord",
-      "owner": "tierb-trim-det-engine",
-      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
+      "key": "src/server/verify/floor/floor-timing-construct.ts::floorTimingValueTemplate",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
       "expires": "2026-12-17"
     },
     {
-      "key": "src/server/verify/floor/floor-recipe-engine.ts::recipeVerificationResult",
-      "owner": "tierb-trim-det-engine",
-      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
-      "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/verify/floor/floor-recipe-engine.ts::runPlannedRecipe",
-      "owner": "tierb-trim-det-engine",
-      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
-      "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/verify/floor/floor-recipe-engine.ts::runTypedFloorSpec",
-      "owner": "tierb-trim-det-engine",
-      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
+      "key": "src/server/verify/floor/floor-timing-construct.ts::isFloorTimingDialect",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
       "expires": "2026-12-17"
     },
     {
@@ -444,16 +543,16 @@
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/verify/inline/exec-verify.ts::isCweConsistentWithReceiptClass",
+      "owner": "purge-2-dead-v8-verify",
+      "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/verify/replay/replay-verifier.ts::assertNotRecipeWiredLegacyCall",
       "owner": "tierb-trim-det-engine",
       "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
       "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/verify/script/verify-runner.ts::recordKovoVerifyAliasUsage",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
     }
   ]
 }

@@ -51,10 +51,6 @@ import {
   recordProviderUsageTelemetry,
 } from '../src/server/runtime/llm/token-telemetry.ts'
 import {
-  getKovoVerifyAliasUsage,
-  recordKovoVerifyAliasUsage,
-} from '../src/server/verify/script/verify-runner.ts'
-import {
   consumeRunAsyncPollAttemptBudget,
   consumeRunAsyncPollCallBudget,
   getRunAsyncPollBudgetUsage,
@@ -561,7 +557,7 @@ test('R2-08.4: async-poll safety budget requires explicit runId, denies fail-clo
 // 5. Run-disposer registry + Execution.cleanupRunState end-to-end disposal
 // ============================================================================
 
-test('R2-08.5: runAllRunDisposers and Execution.disposeRun deterministically purge alias counters, token telemetry, and async-poll budgets without affecting sibling runs', async t => {
+test('R2-08.5: runAllRunDisposers and Execution.disposeRun deterministically purge token telemetry and async-poll budgets without affecting sibling runs', async t => {
   const storage = makeStore(t)
   const { runId: runA } = await setupApprovedRun(storage, { budgetRequests: 100 })
   const { runId: runB } = await setupApprovedRun(storage, { budgetRequests: 100 })
@@ -579,9 +575,7 @@ test('R2-08.5: runAllRunDisposers and Execution.disposeRun deterministically pur
     unregOk()
   })
 
-  // Populate all three registered per-run stores for runA and runB
-  recordKovoVerifyAliasUsage(runA, ['tool_arg:code'])
-  recordKovoVerifyAliasUsage(runB, ['tool_arg:code'])
+  // Populate both registered per-run stores for runA and runB
   recordProviderUsageTelemetry({ runId: runA, inputTokens: 100, outputTokens: 20, costUsd: 0.01 })
   recordProviderUsageTelemetry({ runId: runB, inputTokens: 200, outputTokens: 40, costUsd: 0.02 })
   consumeRunAsyncPollCallBudget(runA, 10)
@@ -589,7 +583,6 @@ test('R2-08.5: runAllRunDisposers and Execution.disposeRun deterministically pur
   consumeRunAsyncPollCallBudget(runB, 10)
   consumeRunAsyncPollAttemptBudget(runB, 10)
 
-  assert.equal(getKovoVerifyAliasUsage(runA).totalCalls, 1)
   assert.equal(hasRunTokenTelemetry(runA), true)
   assert.equal(getRunAsyncPollBudgetUsage(runA).calls, 1)
 
@@ -600,13 +593,11 @@ test('R2-08.5: runAllRunDisposers and Execution.disposeRun deterministically pur
   assert.equal(drain.errors[0]?.name, 'test:r2-08-thrower')
   assert.deepEqual(customDisposed, [runA])
 
-  // All three registered per-run stores are purged for runA while runB stays intact
-  assert.equal(getKovoVerifyAliasUsage(runA).totalCalls, 0)
+  // Both registered per-run stores are purged for runA while runB stays intact
   assert.equal(hasRunTokenTelemetry(runA), false)
   assert.equal(getRunTokenTelemetrySummary(runA).inputTokens, 0)
   assert.deepEqual(getRunAsyncPollBudgetUsage(runA), { calls: 0, attempts: 0, deniedCalls: 0, deniedAttempts: 0 })
 
-  assert.equal(getKovoVerifyAliasUsage(runB).totalCalls, 1, 'sibling runB alias counters preserved')
   assert.equal(hasRunTokenTelemetry(runB), true, 'sibling runB token telemetry preserved')
   assert.equal(getRunAsyncPollBudgetUsage(runB).calls, 1, 'sibling runB async-poll budget preserved')
 
@@ -619,7 +610,6 @@ test('R2-08.5: runAllRunDisposers and Execution.disposeRun deterministically pur
   t.after(() => stopExecution(engine as never))
 
   await engine.disposeRun(runB, { terminalState: 'completed', reason: 'r2-08 disposal test' })
-  assert.equal(getKovoVerifyAliasUsage(runB).totalCalls, 0, 'Execution.disposeRun must purge alias counters via runAllRunDisposers')
   assert.equal(hasRunTokenTelemetry(runB), false, 'Execution.disposeRun must purge token telemetry via runAllRunDisposers')
   assert.deepEqual(
     getRunAsyncPollBudgetUsage(runB),
@@ -640,7 +630,7 @@ test('R2-08.6: check-run-scoped-state ratchet passes on live repo and rejects ne
   assert.ok(repoResult.unregisteredCount <= repoResult.baselineMax)
   const registeredKeys = repoResult.registered.map(r => r.key)
   assert.ok(registeredKeys.includes('src/server/runtime/llm/token-telemetry.ts::runTelemetryStore'))
-  assert.ok(registeredKeys.includes('src/server/verify/script/verify-runner.ts::runAliasCounters'), 'W4-A3: keyed at the canonical demoted path')
+  assert.ok(registeredKeys.includes('src/server/verify/inline/exec-verify.ts::ExecVerifier.oobCarriersByRun'), 'W4-A3: keyed at the canonical demoted path')
 
   // Synthetic negative + positive ratchet test on a temp root
   const tmpRoot = mkdtempSync(join(tmpdir(), 'kovo-r2-08-lint-'))

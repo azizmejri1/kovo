@@ -10,7 +10,8 @@
  *  2. Every `src/skills/*.md` file has ZERO benchmark-specific persona/lab handles
  *     (`member_b`, `owner_a`, `dual_member`, `fast_lab`, `member_a`, `viewer_a`) and
  *     (the real-repo contamination scan itself lives in tests/v8-contamination.test.ts).
- *  3. `src/skills/multihop-chains.md` Section 1 stays <= 1200 chars for pre-injection.
+ *  3. `src/skills/multihop-chains.md` Section 1 stays <= 1200 chars (its pre-injection excerpt
+ *     check was retired with the unwired `skills.ts` loader, Purge D1a).
  *  4. `src/server/agent-prompts.ts` has zero hardcoded `"Stage 1 -> Stage 2 -> Stage 3 -> Stage 4"`
  *     or `"Stages 2-4"` / `"Hops 2-4"` boilerplate, and `src/server/exec-dispatch.ts` does not
  *     tell workers to `"submit a DeclarativeReplaySpec"`.
@@ -20,11 +21,6 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 
-import {
-  MULTIHOP_CHAINS_SKILL,
-  clearSkillsCache,
-  selectPreInjectionSkills,
-} from '../src/server/runtime/tools/skills.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
@@ -56,7 +52,8 @@ const BENCHMARK_PERSONA_LITERALS: ReadonlyArray<{ label: string; pattern: RegExp
 
 test('all src/skills/*.md have zero retired Replay Spec fields/kinds and zero benchmark persona handles', () => {
   const files = readdirSync(SKILLS_DIR).filter(f => f.endsWith('.md')).sort()
-  assert.ok(files.length >= 43, `expected >= 43 skill markdown files, got ${files.length}`)
+  // Purge D1a deleted the 42 unwired playbooks (no runtime loader); only the pinned SDK doc remains.
+  assert.ok(files.includes('multihop-chains.md'), `expected the multihop-chains.md SDK doc, got ${files.join(', ')}`)
 
   for (const file of files) {
     const content = readFileSync(join(SKILLS_DIR, file), 'utf8')
@@ -80,20 +77,11 @@ test('all src/skills/*.md have zero retired Replay Spec fields/kinds and zero be
 })
 
 test('multihop-chains.md Section 1 budget remains intact', () => {
-  clearSkillsCache()
   const multihop = readFileSync(join(SKILLS_DIR, 'multihop-chains.md'), 'utf8')
   const section2Idx = multihop.indexOf('\n## 2.')
   assert.ok(section2Idx > 0, 'multihop-chains.md must have Section 2 heading')
   assert.ok(section2Idx <= 1200, `multihop-chains.md Section 1 is ${section2Idx} chars (must be <= 1200)`)
   assert.ok(multihop.includes('actor_low'), 'multihop-chains.md must use generic actor_low placeholder')
-
-  const preInjected = selectPreInjectionSkills({ profileSkills: ['bola-idor-race'], lane: 'chain', limit: 2 })
-  const mh = preInjected.find(s => s.name === MULTIHOP_CHAINS_SKILL)
-  assert.ok(mh, 'multihop-chains must be pre-injected on chain lane')
-  assert.ok(mh!.excerpt.length <= 1200)
-  assert.ok(mh!.excerpt.includes('ctx.seal_capability'))
-  assert.ok(mh!.excerpt.includes('ctx.prove_composite'))
-  assert.ok(mh!.excerpt.includes('CompositeProofReceipt'))
 })
 
 test('agent-prompts.ts and exec-dispatch.ts avoid hardcoded 4-stage count boilerplate and DeclarativeReplaySpec directives', () => {

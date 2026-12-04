@@ -412,11 +412,11 @@ describe('7. R3-05 adversarial demotion & kernel fail-closed hardening', () => {
     ...overrides,
   } as unknown as Extract<DeclarativeReplaySpec, { kind: 'http_chain' }>)
 
-  test('recipeVerificationResult and floorRecipeVerdictDecision never confirm a rejected, failed, or primitive-denied execution', async () => {
+  test('recipeRetestResult and floorRecipeVerdictDecision never confirm a rejected, failed, or primitive-denied execution', async () => {
     const rejectedRun = await verifyRecipes.runFloorRecipe(verifyRecipes.floorRecipe('persisted_mutation', mutationArgs()), mutationDeps({ owner_id: 'u1' }))
     assert.equal(rejectedRun.result.confirmed, false)
     const plan = { recipeId: 'persisted_mutation', specKind: 'http_chain', vulnClass: 'mass_assignment', endpoint: '/api/invoices/42', args: mutationArgs() } as const
-    const projected = verifyEngine.recipeVerificationResult(plan, rejectedRun, rejectedRun.result.exchangeIds)
+    const projected = verifyEngine.recipeRetestResult(plan, rejectedRun, rejectedRun.result.exchangeIds)
     assert.notEqual(projected.verdict, 'confirmed')
     assert.equal(projected.outcome.confirmed, false)
     assert.equal(projected.verificationTier, undefined)

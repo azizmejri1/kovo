@@ -7,7 +7,6 @@ import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   type BrokerExchangeResult,
@@ -16,7 +15,6 @@ import {
   RequestBroker,
 } from '../src/server/boundary/transport/broker.ts'
 import { buildWorldGraphSnapshot } from '../src/server/discovery/graph/world-graph.ts'
-import type { EngineHypothesis } from '../src/server/floor-heuristics.ts'
 import { buildAssignmentBrief } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   buildAgentScriptReceipt,
@@ -28,13 +26,6 @@ import {
   type ScriptProofExchange,
   verifyReceipt,
 } from '../src/server/proof-receipt.ts'
-import type { DifferentialResult } from '../src/server/surface-engine.ts'
-import {
-  planFloorRecipe,
-  recipeSpecRecord,
-  recipeVerificationResult,
-  runPlannedRecipe,
-} from '../src/server/verify/floor/floor-recipe-engine.ts'
 import {
   type AccessBoundaryArgs,
   type BooleanOrTimingArgs,
@@ -70,14 +61,10 @@ describe('v7-cut3b-parity', () => {
    *      separate post-GET delta, confirmed by the shared `assessImpactEvidence` authorization oracle
    *      (never a second copy of the rules).
    *
-   * The tests also pin the planner wiring: object access maps to `access_boundary` (reads) or
-   * `persisted_mutation` (writes), and the no-fallback assertion refuses the legacy DSL for every
-   * wired pair.
+   * The tests also pin the no-fallback assertion: it refuses the legacy DSL for every wired pair.
    */
 
   const ORIGIN = 'https://app.example.invalid'
-  const grant = {} as Grant
-  const signal = new AbortController().signal
 
   function step(partial: Partial<ImpactStep> & Pick<ImpactStep, 'id' | 'arm' | 'method' | 'status'>): ImpactStep {
     return {
@@ -577,138 +564,8 @@ describe('v7-cut3b-parity', () => {
   })
 
   // ============================================================================
-  // 5. Planner wiring + no-fallback assertion
+  // 5. No-fallback assertion
   // ============================================================================
-
-  function authzHypothesis(read: boolean): EngineHypothesis {
-    return {
-      key: `authz:${read ? 'read' : 'write'}`,
-      endpoint: { id: 'ep-authz', origin: ORIGIN, method: read ? 'GET' : 'PATCH', pathTemplate: read ? '/api/v1/orders/:orderId' : '/api/v1/shipments/:fulfillmentId', params: [] },
-      probeClass: 'authz_matrix',
-      intent: 'authz',
-      method: read ? 'GET' : 'PATCH',
-      pathAndQuery: read ? '/api/v1/orders/{{id}}' : '/api/v1/shipments/{{id}}',
-      ownerPersona: 'persona_a',
-      otherPersona: 'persona_b',
-      resourceIds: ['b893388c-def6-4ab3-9779-2b0fd5cf23f4'],
-      ...(read ? {} : { readbackPath: '/api/v1/shipments' }),
-      risk: 60,
-    }
-  }
-
-  function authzProbe(read: boolean): DifferentialResult {
-    return {
-      probeClass: 'authz_matrix',
-      origin: ORIGIN,
-      pathAndQuery: read ? '/api/v1/orders/{{id}}' : '/api/v1/shipments/{{id}}',
-      verdict: 'signal',
-      summary: 'unauthorized access',
-      anomalies: [{
-        type: 'unauthorized_access',
-        method: read ? 'GET' : 'PATCH',
-        resourceId: 'b893388c-def6-4ab3-9779-2b0fd5cf23f4',
-        similarityToOwner: 0.95,
-        ...(read ? {} : { bodyTemplate: { status: 'pending' } }),
-      }],
-      details: {},
-      requestsSent: 6,
-      exchangeIds: [],
-      stoppedReason: null,
-      notes: [],
-      durationMs: 1,
-    }
-  }
-
-  function personas() {
-    return [
-      { handle: 'persona_a', roleLabel: 'member (tenant-a)', privilege: 'member' as const, tenant: 'tenant-a' },
-      { handle: 'persona_b', roleLabel: 'member (tenant-b)', privilege: 'member' as const, tenant: 'tenant-b' },
-    ]
-  }
-
-  test('an authz DELETE plans against the reserved victim, not the consumed matrix id', () => {
-    const hypothesis: EngineHypothesis = {
-      ...authzHypothesis(false),
-      method: 'DELETE',
-      endpoint: { id: 'ep-delete', origin: ORIGIN, method: 'DELETE', pathTemplate: '/api/admin/people/:personId', params: [] },
-      pathAndQuery: '/api/admin/people/{{id}}',
-      readbackPath: '/api/people/{{id}}',
-      functionLevel: false,
-      resourceIds: ['consumed-id'],
-      reservedVictimId: 'reserved-victim',
-    }
-    const plan = planFloorRecipe({
-      hypothesis,
-      probe: authzProbe(false),
-      specKind: 'http_chain',
-      vulnClass: 'bola',
-      personas: personas(),
-    })
-    assert.ok(plan)
-    assert.equal(plan.recipeId, 'persisted_mutation')
-    const args = plan.args as PersistedMutationArgs
-    assert.equal(args.pathAndQuery, '/api/admin/people/reserved-victim')
-    assert.equal(args.baselinePathAndQuery, '/api/people/reserved-victim')
-  })
-
-  test('authz reads plan the access_boundary recipe with a bogus-id denial control', () => {
-    const plan = planFloorRecipe({
-      hypothesis: authzHypothesis(true),
-      probe: authzProbe(true),
-      specKind: 'http_chain',
-      vulnClass: 'bola',
-      personas: personas(),
-    })
-    assert.ok(plan)
-    assert.equal(plan.recipeId, 'access_boundary')
-    const args = plan.args as AccessBoundaryArgs
-    assert.equal(args.deniedPathAndQuery !== undefined, true)
-    assert.notEqual(args.deniedPathAndQuery, args.pathAndQuery)
-    assert.equal(args.owner.handle, 'persona_a')
-    assert.equal(args.probe.handle, 'persona_b')
-  })
-
-  test('authz writes plan the persisted_mutation recipe with a pre-read/post-read delta', () => {
-    const plan = planFloorRecipe({
-      hypothesis: authzHypothesis(false),
-      probe: authzProbe(false),
-      specKind: 'http_chain',
-      vulnClass: 'bola',
-      personas: personas(),
-    })
-    assert.ok(plan)
-    assert.equal(plan.recipeId, 'persisted_mutation')
-    const args = plan.args as PersistedMutationArgs
-    assert.equal(args.baselinePathAndQuery, '/api/v1/shipments')
-    assert.equal(args.readbackPathAndQuery, '/api/v1/shipments')
-    assert.equal(args.baselineWrite !== undefined, true)
-    assert.equal(args.body.status, 'pending')
-  })
-
-  test('a planned authz read produces a schema-valid persisted http_chain spec', async () => {
-    const plan = planFloorRecipe({
-      hypothesis: authzHypothesis(true),
-      probe: authzProbe(true),
-      specKind: 'http_chain',
-      vulnClass: 'bola',
-      personas: personas(),
-    })!
-    const execution = await runPlannedRecipe({
-      plan,
-      hypothesis: authzHypothesis(true),
-      broker: readBroker() as unknown as RequestBroker,
-      grant,
-      signal,
-      recordExchange: seq(),
-    })
-    assert.equal(execution.result.confirmed, true, execution.failure?.message ?? execution.result.verification.reason)
-    const record = recipeSpecRecord(plan, execution)
-    const parsed = declarativeReplaySpecSchema.safeParse(record.spec)
-    assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
-    const result = recipeVerificationResult(plan, execution, execution.result.exchangeIds)
-    assert.equal(result.verdict, 'confirmed')
-    assert.equal(result.verificationTier, 'runtime_confirmed')
-  })
 
   test('the no-fallback assertion refuses the legacy DSL for every wired authz pair', () => {
     for (const vulnClass of ['bola', 'idor', 'bfla', 'authorization', 'cross_tenant_read', 'cross_tenant_write']) {

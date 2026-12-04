@@ -19,13 +19,29 @@ import { declarativeReplaySpecSchema, summarizeVerifiedReplaySpec } from '../src
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { floorRecipe, runFloorRecipe, brokerFloorRecipeDeps } from '../src/server/verify/floor/floor-recipes.ts'
 import type { BooleanOrTimingArgs } from '../src/server/verify/floor/floor-recipes.ts'
-import type { FloorRecipePlan } from '../src/server/verify/floor/floor-recipe-engine.ts'
-import { recipeSpecRecord, retestPersistedRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { retestPersistedRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { baseFields } from '../src/server/floor-heuristics.ts'
 import { retestReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+
+/** Persisted record for a recipe-confirmed boolean SQLi proof (shape the floor recipe engine stored). */
+function booleanRecipeSpecRecord(origin: string, args: BooleanOrTimingArgs): Record<string, unknown> {
+  return {
+    ...baseFields(origin, 'SQL injection differential', 'CWE-89', 'sqli', 'high'),
+    kind: 'sql_boolean_diff',
+    targetOrigin: origin,
+    method: args.method.toUpperCase(),
+    pathAndQuery: args.pathAndQuery,
+    paramName: args.param ?? 'q',
+    paramLocation: 'query',
+    baselineValue: args.baselineValue ?? '1',
+    quoteStyle: args.quoteStyle ?? 'single',
+    recipe: { recipeId: 'boolean_or_timing', args },
+  }
+}
 
 interface Fixture {
   origin: string
@@ -88,9 +104,7 @@ test('v7 retest receipts: a recipe-confirmed spec persists its recipe envelope',
   const execution = await runFloorRecipe(floorRecipe('boolean_or_timing', args), brokerFloorRecipeDeps({ broker, grant, signal, origin, runId: 'run-v7-retest-receipts' }))
   assert.equal(execution.result.confirmed, true, execution.failure?.message ?? execution.result.verification.reason)
 
-  const plan: FloorRecipePlan = { recipeId: 'boolean_or_timing', specKind: 'sql_boolean_diff', vulnClass: 'sqli', endpoint: '/api/search', args }
-  const record = recipeSpecRecord(plan, execution)
-  const parsed = declarativeReplaySpecSchema.safeParse(record.spec)
+  const parsed = declarativeReplaySpecSchema.safeParse(booleanRecipeSpecRecord(origin, args))
   assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
   if (!parsed.success) return
   assert.equal(parsed.data.recipe?.recipeId, 'boolean_or_timing')
@@ -119,10 +133,8 @@ test('v7 retest receipts: retest re-runs the recipe and never consults the decla
   }
   const execution = await runFloorRecipe(floorRecipe('boolean_or_timing', args), brokerFloorRecipeDeps({ broker, grant, signal, origin, runId: 'run-v7-retest-receipts' }))
   assert.equal(execution.result.confirmed, true, execution.failure?.message ?? execution.result.verification.reason)
-  const plan: FloorRecipePlan = { recipeId: 'boolean_or_timing', specKind: 'sql_boolean_diff', vulnClass: 'sqli', endpoint: '/api/search', args }
-  const record = recipeSpecRecord(plan, execution)
   // A deliberately false assertion proves retest does not fall back to the legacy replay verdict.
-  const spec = { ...record.spec, assertionsJq: '{ controlPassed: false, confirmed: false, observed: "legacy assertion must not run", expected: "never" }' } as unknown as DeclarativeReplaySpec
+  const spec = { ...booleanRecipeSpecRecord(origin, args), assertionsJq: '{ controlPassed: false, confirmed: false, observed: "legacy assertion must not run", expected: "never" }' } as unknown as DeclarativeReplaySpec
 
   // H-5 default-deny: without host provenance the persisted envelope never re-runs.
   const untrusted = await retestReplaySpec({ spec, broker, backend, grant, signal })

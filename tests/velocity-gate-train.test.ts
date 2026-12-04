@@ -358,8 +358,8 @@ describe('VELOCITY c: merge-stream.sh --train + warm merge slots', { concurrency
     assert.match(res.stderr, /TRAIN_EJECT_CONFLICT feat\/conflict/)
     assert.match(res.stderr, /TRAIN_EJECT_FAILED feat\/bad/)
     assert.match(res.stderr, /TRAIN_MERGED=feat\/a,feat\/b TRAIN_FAILED=feat\/bad TRAIN_CONFLICT=feat\/conflict TRAIN_SKIP_KERNEL=feat\/kernel/)
-    // full train + [a,bad] + [a] + [b]; the redundant "[bad] after [a] landed" run is skipped.
-    assert.equal(summary.gateRuns, 4)
+    // full train + [a,bad] + [a] + [bad] + [b]: "[bad] after [a] landed" is re-gated (never ejected untested).
+    assert.equal(summary.gateRuns, 5)
 
     const mainSha = git('rev-parse', 'main')
     assert.equal(summary.newSha, mainSha)
