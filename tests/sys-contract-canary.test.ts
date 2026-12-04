@@ -1071,7 +1071,8 @@ test('Check 5: R4-H-3 / R3-08 — security primitives are never unwired and are 
     { file: 'src/server/composite-terminal.ts', symbol: 'matchesBoundTerminalControl' },
     { file: 'src/server/composite-terminal.ts', symbol: 'evaluateExchangeTenantPrivilege' },
     { file: 'src/server/composite-terminal.ts', symbol: 'collectCitedReceiptExchanges' },
-    { file: 'src/server/runtime/sandbox/untrusted-compute-pool.ts', symbol: 'synthesizeInvariantsInWorker' },
+    // `synthesizeInvariantsInWorker` left this set in Purge D2: its only production caller (v8 invariant
+    // seeding) was deleted, so no host path synthesizes invariants at all (sandboxed or in-process).
     { file: 'src/server/proof-receipt.ts', symbol: 'verifyHostExpressionProbe' },
     { file: 'src/server/kernel/support/structural-diff.ts', symbol: 'computeWorkerVisibleBodyDigest' },
     { file: 'src/server/kernel/support/signed-url-mint.ts', symbol: 'assessSignedUrlMintDifferential' },

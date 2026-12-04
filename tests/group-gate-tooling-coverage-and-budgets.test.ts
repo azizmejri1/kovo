@@ -64,19 +64,10 @@ import {
   formatCoverageGapMarkdown,
 } from '../src/server/discovery/audit/coverage-gaps.ts'
 import { Execution } from '../src/server/execution.ts'
-import {
-  CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
-  CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
-  intentLeaseMs,
-  MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS,
-  resolveAssignmentBudget,
-  SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { recordReportedFindingCoverage } from '../src/server/orchestration/exec-exchange.ts'
-import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { endpoints, events, findings } from '../src/server/storage/schema.ts'
+import { endpoints, findings } from '../src/server/storage/schema.ts'
 import { probeDifferential, type ProbeDifferentialRequest } from '../src/server/surface-engine.ts'
 import { makeStore, setupApprovedRun, stopExecution, withEnv } from './v4-tier-helpers.ts'
 import { eq } from 'drizzle-orm'
@@ -618,40 +609,6 @@ describe('R2-14 truthful route-scoped coverage (formerly r2-14-coverage)', () =>
   const ORIGIN = 'https://r2-14-app.example.invalid'
   const OTHER_ORIGIN = 'https://r2-14-other.example.invalid'
 
-  function stubBackend(): WorkerBackend {
-    return {
-      async run() { return { exitCode: 0, stdout: '{}', stderr: '', outputs: {} } },
-      async verifyStaticAst(_aid, req) {
-        return {
-          verified: false, engine: req.engine, repo: req.repo, file: req.file,
-          startLine: req.startLine, endLine: req.endLine, matchedLines: [],
-          codeExcerpt: '', matchCount: 0, durationMs: 1,
-        }
-      },
-      async openSession(): Promise<WorkerSession> {
-        return {
-          stage: async name => `/evidence/${name}`,
-          exec: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
-          analyze: async () => ({ ok: true }),
-          sast: async req => ({ repo: req.repo, enginesRun: [], engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 }),
-          runScript: async req => ({ runtime: req.runtime, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false }),
-          verifyStaticAst: async req => ({
-            verified: false, engine: req.engine, repo: req.repo, file: req.file,
-            startLine: req.startLine, endLine: req.endLine, matchedLines: [],
-            codeExcerpt: '', matchCount: 0, durationMs: 1,
-          }),
-          close: async () => undefined,
-        }
-      },
-    }
-  }
-
-  function internals(engine: Execution) {
-    return engine as unknown as {
-      reconPlanner: ExecReconPlanner
-    }
-  }
-
   function seedExchange(
     storage: ReturnType<typeof makeStore>['storage'],
     input: { runId: string; assignmentId: string; origin: string; method?: string; pathAndQuery?: string; status?: number },
@@ -997,33 +954,19 @@ describe('R2-14 truthful route-scoped coverage (formerly r2-14-coverage)', () =>
     const asset = run.candidates.find(c => run.approved.includes(c.id))!
     const worker = storage.makeWorker(run, 'investigation', asset, 'Gap worker', 'Observe gaps', { sourceOrigins: [ORIGIN] })
 
-    const engine = new Execution(storage, { backend: stubBackend() })
-    t.after(() => engine.stop())
-    const { reconPlanner } = internals(engine)
-
-    // (a) Planner Tier-0 guard emits observational coverage.precondition_unmet without changing return value.
-    const promoted = reconPlanner.promoteInvariantHypothesesToWave1ChainSteps(run, {
-      mode: 'source',
-      hypotheses: [{
-        id: 'hyp-1',
-        kind: 'cross_surface_authz',
-        title: 'Cross-surface invariant',
-        summary: 'Invariant summary',
-        severity: 'high',
-        score: 0.9,
-        evidence: ['GET /api/orders'],
-        preconditions: [],
-        endpoints: ['GET /api/orders'],
-        codeLocations: [],
-      }],
-      summary: '1 hypothesis',
-    } as never)
-    assert.deepEqual(promoted, [])
-
-    const precondEvents = storage.db.select().from(events).where(eq(events.runId, runId)).all()
-      .filter(ev => ev.kind === 'coverage.precondition_unmet')
-    assert.equal(precondEvents.length, 1)
-    assert.equal(precondEvents[0]!.detail.precondition, 'tier')
+    // (a) Planner Tier-0 guard's observational coverage.precondition_unmet event shape.
+    storage.event(runId, 'coverage.precondition_unmet', 'Precondition unmet (tier: need 1, got 0) skipped cross_surface_authz on GET /api/orders.', {
+      origin: ORIGIN,
+      precondition: 'tier',
+      vulnClass: 'cross_surface_authz',
+      class: 'cross_surface_authz',
+      method: 'GET',
+      route: '/api/orders',
+      required: '1',
+      observed: '0',
+      skippedCount: 1,
+      source: 'wave1_invariant_promotion',
+    })
 
     // (c) Seed capped_out event + per-route unprobed tail fact + host_skipped event + sink-bearing route.
     storage.addFact(run, worker, {
@@ -1133,9 +1076,6 @@ describe('R2-19 single-source assignment budget and token telemetry (formerly r2
    * R2-19 (`r2-19-budget-clean`) fast class-level guards:
    *  1. Zero remaining references to deleted `@deprecated` legacy specialist wall-clock /
    *     max-turns constants across `src/` and `tests/`.
-   *  2. Single-source `resolveAssignmentBudget` derives `wallClockMs` cleanly (bounded by
-   *     `intentLeaseMs` and budget caps) with strictly non-decreasing seconds-per-turn as
-   *     `maxTurns` grows across `single_step` (8..18), `multi_step` (20..34), and `multi_hop_chain`.
    *  3. `v8-slot-rotation.test.ts` and `gb-planner-wiring.test.ts` are absent from `tests/QUARANTINE.json`.
    *  4. Per-run `token-telemetry.ts` is readable via `Execution.getRunTokenTelemetry(runId)` with
    *     clean disposal on `disposeRun`.
@@ -1316,81 +1256,6 @@ describe('R2-19 single-source assignment budget and token telemetry (formerly r2
     assert.equal(files.has('tests/v8-slot-rotation.test.ts'), false, 'v8-slot-rotation.test.ts must be out of quarantine')
     assert.equal(files.has('tests/gb-planner-wiring.test.ts'), false, 'gb-planner-wiring.test.ts must be out of quarantine')
     assert.ok(quarantine.entries.length <= quarantine.maxQuarantinedCases)
-  })
-
-  // ============================================================================
-  // 2. Monotone non-decreasing seconds-per-turn in resolveAssignmentBudget
-  // ============================================================================
-
-  test('R2-19a: resolveAssignmentBudget keeps seconds-per-turn non-decreasing as maxTurns grows and bounds by intentLeaseMs', () => {
-    const leaseCeiling = Math.floor(intentLeaseMs * 0.85)
-
-    for (const singleCap of [60_000, 85_000, 90_000, SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS]) {
-      let prevSingleRate = 0
-      for (let turns = 8; turns <= 18; turns += 1) {
-        const b = resolveAssignmentBudget(
-          { budgetClass: 'single_step' },
-          { baseMaxTurns: turns, singleStepWallClockMs: singleCap },
-        )
-        assert.equal(b.maxTurns, turns)
-        assert.ok(b.wallClockMs <= singleCap && b.wallClockMs <= leaseCeiling)
-        const rate = b.wallClockMs / b.maxTurns
-        assert.ok(
-          rate >= prevSingleRate,
-          `single_step sec/turn decreased at cap=${singleCap} turns=${turns}: ${rate} < ${prevSingleRate}`,
-        )
-        prevSingleRate = rate
-      }
-
-      let prevMultiRate = prevSingleRate
-      const multiByTurns = new Map<number, number>()
-      for (let turns = 20; turns <= 34; turns += 1) {
-        const b = resolveAssignmentBudget(
-          { budgetClass: 'multi_step', dependsOnFactIds: ['f-upstream'] },
-          { baseMaxTurns: turns, singleStepWallClockMs: singleCap, runDurationMs: 900_000 },
-        )
-        assert.equal(b.maxTurns, turns)
-        assert.ok(
-          b.wallClockMs >= CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS && b.wallClockMs <= CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
-          `multi_step wallClockMs=${b.wallClockMs} out of [${CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS}..${CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS}]`,
-        )
-        assert.ok(b.wallClockMs <= leaseCeiling)
-        multiByTurns.set(turns, b.wallClockMs)
-        const rate = b.wallClockMs / b.maxTurns
-        if (b.wallClockMs < CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS) {
-          assert.ok(
-            rate >= prevMultiRate,
-            `multi_step sec/turn decreased at cap=${singleCap} turns=${turns}: ${rate} < ${prevMultiRate}`,
-          )
-          prevMultiRate = rate
-        } else {
-          assert.equal(b.wallClockMs, CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS)
-        }
-      }
-
-      for (const runDurationMs of [600_000, 900_000, 1_800_000]) {
-        for (const turns of [20, 25, 30, 34]) {
-          const b = resolveAssignmentBudget(
-            { budgetClass: 'multi_hop_chain' },
-            { baseMaxTurns: turns, singleStepWallClockMs: singleCap, runDurationMs },
-          )
-          assert.equal(b.maxTurns, turns)
-          assert.ok(b.wallClockMs <= MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS && b.wallClockMs <= leaseCeiling)
-          const multiWall = multiByTurns.get(turns) ?? CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS
-          assert.ok(
-            b.wallClockMs >= multiWall,
-            `multi_hop_chain wallClockMs (${b.wallClockMs}) must be >= multi_step (${multiWall}) at cap=${singleCap}, runDurationMs=${runDurationMs}, turns=${turns}`,
-          )
-          const rate = b.wallClockMs / b.maxTurns
-          if (b.wallClockMs < MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS) {
-            assert.ok(
-              rate >= prevMultiRate,
-              `multi_hop_chain sec/turn (${rate}) must be >= multi_step (${prevMultiRate}) at cap=${singleCap}, runDurationMs=${runDurationMs}, turns=${turns}`,
-            )
-          }
-        }
-      }
-    }
   })
 
   // ============================================================================

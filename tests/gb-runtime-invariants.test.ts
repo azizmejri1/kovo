@@ -11,11 +11,6 @@
  *       `buildRuntimeGraphqlCatalogFromSchema`, and `runPhase0Recon` emit structured
  *       `RuntimeSpaRoute[]`, `RuntimeGraphqlCatalog`, and `RuntimeOpenApiOperation[]` summary facts
  *       (`runtime_spa_routes`, `runtime_graphql_catalog`, `runtime_openapi_catalog`).
- *  2. `exec-dispatch.ts`:
- *     - `isGenericWave1BoundaryChainStep` / `chainLaneDispatchRank` do NOT demote grey-box Wave-1
- *       chains backed by runtime producer->consumer dependencies, cross-origin transitions, or
- *       multi-persona differential observations (Rank 0), while still demoting bare single-origin
- *       heuristic stubs (Rank 2).
  *  (The real-repo anti-contamination scan is asserted in tests/v8-contamination.test.ts + scripts/check-v8-contamination.ts.)
  */
 import assert from 'node:assert/strict'
@@ -23,14 +18,6 @@ import { resolve } from 'node:path'
 import { test } from 'node:test'
 
 import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import {
-  chainLaneDispatchRank,
-  hasRuntimeBackedChainEvidence,
-  isGenericWave1BoundaryChainStep,
-  isHighSignalSourceOrPlannerChainStep,
-  planRoundRobinDispatch,
-  type DispatchLaneStep,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   buildRuntimeGraphqlCatalogFromSchema,
   extractRuntimeGraphqlFieldsFromJs,
@@ -317,75 +304,3 @@ test('Phase-0 recon emits structured SPA route, GraphQL catalog, and OpenAPI cat
   assert.ok(openApiOperations.length >= 2, 'runtime_openapi_catalog fact must be persisted with structured operations')
 })
 
-// ============================================================================
-// 2. exec-dispatch.ts non-demotion of runtime-backed GB Wave-1 chains
-// ============================================================================
-
-test('isGenericWave1BoundaryChainStep and chainLaneDispatchRank preserve Rank 0 for dependency/cross-origin/persona-diff GB Wave-1 chains while still demoting bare stubs', () => {
-  const bareStub: DispatchLaneStep = {
-    id: 'bare-stub',
-    seq: 1,
-    priority: 96,
-    title: 'Wave-1 chain · Cross-service boundary chain (downstream_service/http)',
-    category: 'broken-access-control',
-    hypothesis: '[chain_hops=3] [lane=chain] [inv_hyp=inv-1] [cap=cap:hop_synth:edge] Multi-hop invariant chain',
-    skills: ['multihop-chains', 'chain-primitives'],
-    dependsOnFactIds: [],
-    dependsOnStepIds: [],
-    sourceOrigins: [APP_ORIGIN],
-    trialIndex: 0,
-  }
-  const depBackedGbWave1: DispatchLaneStep = {
-    id: 'gb-dep-wave1',
-    seq: 2,
-    priority: 92,
-    title: 'Wave-1 chain · Entity lifecycle chain (order/http) · POST /api/v1/orders/:id/approve',
-    category: 'broken-access-control',
-    hypothesis: '[chain_hops=3] [lane=chain] [inv_hyp=hyp_dep_1] Producer POST /api/v1/orders -> Consumer POST /api/v1/orders/:id/approve. Preconditions: api_dependency:orderId.',
-    skills: ['multihop-chains', 'chain-primitives'],
-    dependsOnFactIds: [],
-    dependsOnStepIds: [],
-    sourceOrigins: [API_ORIGIN],
-    trialIndex: 0,
-  }
-  const crossOriginGbWave1: DispatchLaneStep = {
-    id: 'gb-xorigin-wave1',
-    seq: 3,
-    priority: 91,
-    title: 'Wave-1 chain · Cross-service boundary chain (export/http) · POST /api/v1/exports',
-    category: 'broken-access-control',
-    hypothesis: '[chain_hops=3] [lane=chain] [inv_hyp=hyp_xo_1] Multi-hop invariant chain across origins.',
-    skills: ['multihop-chains', 'chain-primitives'],
-    dependsOnFactIds: [],
-    dependsOnStepIds: [],
-    sourceOrigins: [APP_ORIGIN, API_ORIGIN],
-    trialIndex: 0,
-  }
-  const personaDiffGbWave1: DispatchLaneStep = {
-    id: 'gb-persona-diff-wave1',
-    seq: 4,
-    priority: 90,
-    title: 'Wave-1 chain · Cross-surface policy chain (report/http) · POST /api/v1/reports/batch',
-    category: 'broken-access-control',
-    hypothesis: '[chain_hops=2] [lane=chain] [inv_hyp=hyp_rt_asym_1] Multi-hop invariant chain (grey-box runtime_surface_asymmetry): Persona "member_a" is denied (403) on http (GET /api/v1/reports/1) but succeeds (200) on http (POST /api/v1/reports/batch).',
-    skills: ['multihop-chains', 'chain-primitives'],
-    dependsOnFactIds: [],
-    dependsOnStepIds: [],
-    sourceOrigins: [API_ORIGIN],
-    trialIndex: 0,
-  }
-
-  assert.equal(hasRuntimeBackedChainEvidence(bareStub), false)
-  assert.equal(isGenericWave1BoundaryChainStep(bareStub), true)
-  assert.equal(chainLaneDispatchRank(bareStub), 2)
-
-  for (const step of [depBackedGbWave1, crossOriginGbWave1, personaDiffGbWave1]) {
-    assert.equal(hasRuntimeBackedChainEvidence(step), true, `${step.id} must be recognized as runtime-backed`)
-    assert.equal(isGenericWave1BoundaryChainStep(step), false, `${step.id} must NOT be demoted as a generic Wave-1 stub`)
-    assert.equal(isHighSignalSourceOrPlannerChainStep(step), true, `${step.id} must qualify as high-signal chain`)
-    assert.equal(chainLaneDispatchRank(step), 0, `${step.id} must receive Rank 0 dispatch priority`)
-  }
-
-  const plan = planRoundRobinDispatch([bareStub, personaDiffGbWave1, crossOriginGbWave1, depBackedGbWave1], 4)
-  assert.equal(plan.ordered[3]!.id, 'bare-stub', 'bare heuristic stub must sort behind all runtime-backed GB Wave-1 chains')
-})

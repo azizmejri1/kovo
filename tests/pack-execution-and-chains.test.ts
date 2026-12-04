@@ -18,8 +18,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, test } from 'node:test'
-import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { type ProjectSecuritySpec, scoreAndBuildSuspects } from '../src/server/discovery/audit/semantic-audit.ts'
 import {
   buildCodeDataflowSlice,
@@ -31,20 +29,12 @@ import {
 } from '../src/server/discovery/graph/program-graph.ts'
 import { Execution, secretGenerationFingerprint } from '../src/server/execution.ts'
 import {
-  type ChainHop,
   type CoordinatorEndpoint,
   type CoordinatorFact,
   type CoordinatorFinding,
   extractChainHops,
   formatChainHopsBrief,
 } from '../src/server/graph-coordinator.ts'
-import {
-  ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
-  measureAssignmentBriefBytes,
-} from '../src/server/orchestration/assignments/assignment-brief.ts'
-import { DET_LEAD_CONCURRENT_CAP, type DispatchLaneStep, isWhiteBoxStep, planRoundRobinDispatch, readChainHopsFromFacts, ReinvestigationGuard } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import { ProbePlanRegistry } from '../src/server/orchestration/frontier/probe-plan.ts'
-import { ExecReconPlanner, type ExecReconPlannerHost } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import {
   DEFAULT_NO_TOKEN_WATCHDOG_MS,
   MEDIUM_THINKING_NO_TOKEN_WATCHDOG_MS,
@@ -898,26 +888,6 @@ describe('white-box-first program analysis and typed chain hops (formerly v7-m2-
     })
   })
 
-  /** Test-local projection of a typed `ChainHop` into a persisted `chain_hop` fact payload (workers/SDK shape). */
-  function chainHopFactData(hop: ChainHop): { summary: string; data: Record<string, unknown> } {
-    return {
-      summary: `ChainHop r${hop.roundNo} (${hop.artifactKind}): ${hop.artifactRef}`.slice(0, 220),
-      data: {
-        kind: 'chain_hop', subkind: 'chain_hop', roundNo: hop.roundNo, hopId: hop.hopId,
-        artifactKind: hop.artifactKind, artifactRef: hop.artifactRef, verified: hop.verified,
-        hop: {
-          hopId: hop.hopId, roundNo: hop.roundNo, hopIndex: hop.hopIndex, artifactKind: hop.artifactKind,
-          artifactRef: hop.artifactRef, origin: hop.origin,
-          ...(hop.endpoint ? { endpoint: hop.endpoint } : {}), ...(hop.method ? { method: hop.method } : {}),
-          ...(hop.persona ? { persona: hop.persona } : {}),
-          ...(hop.stateBefore ? { stateBefore: hop.stateBefore } : {}), ...(hop.stateAfter ? { stateAfter: hop.stateAfter } : {}),
-          verified: hop.verified, evidenceIds: hop.evidenceIds.slice(0, 8), factIds: hop.factIds.slice(0, 8),
-          summary: hop.summary.slice(0, 160),
-        },
-      },
-    }
-  }
-
   describe('v7 M2: typed multi-round ChainHop composition (5 synthetic multi-step scenarios)', () => {
     const ORIGIN_A = 'https://app.chain-synth.local'
     const ORIGIN_B = 'https://admin.chain-synth.local'
@@ -994,57 +964,6 @@ describe('white-box-first program analysis and typed chain hops (formerly v7-m2-
       assert.ok(!serialized.includes(SYNTH_RAW_BEARER), 'raw JWT/bearer credential must NEVER appear in ChainHop or brief text')
     })
 
-    test('Scenario 3 (3-hop persisted round-trip): Round 1 hop persisted as fact feeds Round 2 & Round 3 composition', () => {
-      const r1Hops = extractChainHops({
-        facts: [{
-          id: 'f-r1-stored',
-          origin: ORIGIN_A,
-          kind: 'note',
-          summary: 'Second-order stored write resurfaced in admin console',
-          data: { subkind: 'second_order_surface', roundNo: 1, marker: 'canary-77', endpoint: '/api/tickets', method: 'POST', persona: 'member_a' },
-        }],
-        roundNo: 1,
-      })
-      assert.equal(r1Hops.length, 1)
-      const payload = chainHopFactData(r1Hops[0]!)
-      const persistedR1Fact: CoordinatorFact = {
-        id: 'fact-hop-r1',
-        origin: ORIGIN_A,
-        kind: 'note',
-        summary: payload.summary,
-        data: payload.data,
-      }
-
-      // Round 2 discovers a role transition and rehydrates Round 1 hop from persisted fact.
-      const r2Facts: CoordinatorFact[] = [
-        persistedR1Fact,
-        {
-          id: 'f-r2-role',
-          origin: ORIGIN_A,
-          kind: 'note',
-          summary: 'Self-approval role transition granted org_admin',
-          data: { subkind: 'self_approval', roundNo: 2, roleBefore: 'member', roleAfter: 'org_admin', endpoint: '/api/org/roles', method: 'PATCH', persona: 'member_a' },
-        },
-        {
-          id: 'f-r2-id',
-          origin: ORIGIN_A,
-          kind: 'object_ref',
-          summary: 'Cross-tenant secret ref id',
-          data: { subkind: 'persona_resource', roundNo: 2, resourceId: 'sec-tenant-b-12', endpoint: '/api/secrets/sec-tenant-b-12', method: 'GET', persona: 'member_b' },
-        },
-      ]
-      const rehydrated = readChainHopsFromFacts(r2Facts)
-      assert.equal(rehydrated.length, 1)
-      assert.equal(rehydrated[0]!.artifactKind, 'stored_write_handle')
-      assert.equal(rehydrated[0]!.roundNo, 1)
-
-      const allHops = extractChainHops({ facts: r2Facts, roundNo: 2 })
-      assert.ok(allHops.some(h => h.artifactKind === 'stored_write_handle' && h.roundNo === 1))
-      assert.ok(allHops.some(h => h.artifactKind === 'role_transition' && h.roundNo === 2))
-      assert.ok(allHops.some(h => h.artifactKind === 'leaked_id' && h.artifactRef === 'sec-tenant-b-12'))
-      assert.ok(allHops[0]!.roundNo <= allHops[allHops.length - 1]!.roundNo, 'hops are ordered by discovery round')
-    })
-
     test('Scenario 4 (confirmed finding escalation): weak_jwt finding + workflow handle + admin route compose deterministically', () => {
       const findings: CoordinatorFinding[] = [
         {
@@ -1075,158 +994,10 @@ describe('white-box-first program analysis and typed chain hops (formerly v7-m2-
       assert.deepEqual(extractChainHops({ facts, findings, endpoints, roundNo: 2 }), hops, 'multi-round hop extraction must be deterministic')
       assert.ok(hops.length >= 3)
     })
-
-    test('Scenario 5 (Store + ExecReconPlanner integration): persisted ChainHop facts inject typed hops into the follow-on brief', async (t) => {
-      const { storage } = makeStore(t, 'kovo-v7-m2-chain-')
-      const setup = await setupApprovedRun(storage, { seeds: [ORIGIN_A], tier: 2 })
-      const run = storage.run(setup.runId)
-      const asset = run.candidates.find(c => c.origin === ORIGIN_A)!
-      const worker = storage.makeWorker(run, 'investigation', asset, 'Round 1 worker', 'Initial probe', { sourceOrigins: [ORIGIN_A] })
-
-      const sourceFacts = [
-        storage.addFact(run, worker, {
-          kind: 'object_ref',
-          origin: ORIGIN_A,
-          summary: 'Discovered tenant B transfer ID',
-          data: { subkind: 'persona_resource', roundNo: 1, resourceId: 'xfer-b-701', endpoint: '/api/transfers/xfer-b-701', method: 'GET', persona: 'member_b' },
-        }),
-        storage.addFact(run, worker, {
-          kind: 'note',
-          origin: ORIGIN_A,
-          summary: 'Pending transfer approval handle',
-          data: { subkind: 'workflow_state_handle', roundNo: 1, workflowHandle: 'wf-701', endpoint: '/api/transfers/xfer-b-701/approve', method: 'POST', stateBefore: 'draft', stateAfter: 'pending', persona: 'member_a' },
-        }),
-      ]
-      const hops = extractChainHops({ facts: sourceFacts, roundNo: 2 })
-      assert.ok(hops.length >= 2)
-      const hopFacts = hops.map(hop => {
-        const payload = chainHopFactData(hop)
-        return storage.addFact(run, worker, { kind: 'note', origin: hop.origin, summary: payload.summary, data: payload.data, evidenceIds: hop.evidenceIds })
-      })
-      const rehydrated = readChainHopsFromFacts(storage.listFacts(run.id, { includeTainted: false, limit: 200 }))
-      assert.equal(rehydrated.length, hops.length, 'persisted chain_hop facts rehydrate one typed hop each')
-
-      const chainStep = storage.addChainStep(run, {
-        title: 'Chain: transfer handle -> approval workflow',
-        hypothesis: `[lane=chain] Compose the discovered transfer handle with the pending approval [chain_hops=${formatChainHopsBrief(hops, 420)}]`,
-        category: 'broken-access-control',
-        priority: 80,
-        targetAssetIds: [asset.id],
-        skills: ['chain-primitives'],
-        dependsOnFactIds: [...sourceFacts, ...hopFacts].map(f => f.id),
-        sourceOrigins: [ORIGIN_A],
-      })
-      const parentFacts = storage.listFacts(run.id, { includeTainted: false, limit: 200 })
-        .filter(f => chainStep.dependsOnFactIds.includes(f.id))
-      assert.ok(parentFacts.some(f => f.data?.subkind === 'chain_hop'), 'follow-on step must link persisted chain_hop facts')
-
-      const planner = makePlanner(storage, { mountedRepos: ['synth-repo'] })
-      const briefText = planner.assignmentBriefForStep({
-        run,
-        step: chainStep,
-        targetOrigins: [ORIGIN_A],
-        personas: [
-          { handle: 'member_a', roleLabel: 'member (org-a)' },
-          { handle: 'member_b', roleLabel: 'member (org-b)' },
-        ],
-        parentFacts,
-        confirmed: [],
-        detLeads: [],
-        maxTurns: 20,
-      })
-      assert.ok(briefText, 'expected rendered follow-on assignment brief')
-      assert.ok(measureAssignmentBriefBytes(briefText!) <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
-      const brief = JSON.parse(briefText!) as {
-        mission: string
-        linkedRoutes?: Array<{ path: string }>
-        personas?: Array<{ handle: string; harvestedIds?: string[] }>
-        proofObligation?: { chain?: string }
-      }
-      assert.equal(brief.mission, 'chain_step_2')
-      assert.ok((brief.linkedRoutes?.length ?? 0) >= 1, 'hop endpoints must flow into linkedRoutes')
-      assert.ok(
-        brief.personas?.some(p => (p.harvestedIds ?? []).some(id => id.includes('xfer-b-701') || id.includes('wf-701'))),
-        `hop handles must flow into personas.harvestedIds, got ${JSON.stringify(brief.personas)}`,
-      )
-      assert.ok(brief.proofObligation?.chain && brief.proofObligation.chain.includes('artifact') === false, 'compact typed hop JSON should live in proofObligation.chain')
-    })
   })
 
   describe('v7 M2: white-box-first default when sourceDir / mountedRepos is mounted', () => {
-    const ORIGIN = 'https://wb.synth.local'
-
-    test('planRoundRobinDispatch schedules all white-box AST/RBAC/dataflow steps ahead of black-box steps when sourceMounted=true', () => {
-      const mk = (id: string, seq: number, priority: number, title: string, skills: string[] = []): DispatchLaneStep => ({
-        id, seq, priority, title, hypothesis: title, skills, sourceOrigins: [ORIGIN],
-      })
-      const steps: DispatchLaneStep[] = [
-        mk('bb-1', 1, 95, 'Surface & chain investigation · wb.synth.local'),
-        mk('bb-2', 2, 92, 'Cross-persona BOLA/IDOR matrix · resource:orders'),
-        mk('wb-1', 3, 90, 'Tier-A code lead · authz_matrix GET /v1/orders/:id/export'),
-        mk('wb-2', 4, 90, 'Tier-A code lead · ssrf_canary POST /v1/orders/:id/notify'),
-        mk('wb-3', 5, 92, 'Source audit verify · /v1/payouts/:id/approve', ['source-first-audit']),
-        mk('wb-4', 6, 88, 'Semantic audit · /v1/admin/tokens (auth.ts:44)', ['source-first-audit']),
-      ]
-      assert.ok(steps.filter(s => isWhiteBoxStep(s)).length === 4)
-
-      // Even with 4 white-box steps (> DET_LEAD_CONCURRENT_CAP=2) and higher-priority black-box steps,
-      // mounted-source dispatch fills the first 4 slots exclusively with white-box steps.
-      const plan = planRoundRobinDispatch(steps, 5, {
-        sourceMounted: true,
-        leadCap: DET_LEAD_CONCURRENT_CAP,
-      })
-      assert.equal(plan.ordered.length, 5)
-      assert.deepEqual(
-        plan.ordered.slice(0, 4).map(s => s.id),
-        ['wb-3', 'wb-1', 'wb-2', 'wb-4'],
-        'all 4 white-box AST/RBAC/source-audit steps must dispatch strictly before generic black-box steps',
-      )
-      assert.ok(plan.ordered[4]!.id.startsWith('bb-'))
-    })
   })
-
-  function makePlanner(
-    storage: ReturnType<typeof makeStore>['storage'],
-    opts: { mountedRepos?: string[] } = {},
-  ): ExecReconPlanner {
-    const tierAStepIds = new Set<string>()
-    const host: ExecReconPlannerHost = {
-      storage,
-      broker: new RequestBroker({ rejectUnauthorized: false }),
-      browser: {} as ExecReconPlannerHost['browser'],
-      canaryBroker: new CanaryBroker(),
-      backend: {} as ExecReconPlannerHost['backend'],
-      maxDurationMs: 0,
-      active: new Map(),
-      coordinator: new Map(),
-      probePlans: new ProbePlanRegistry(),
-      plannerDoneRound: new Map(),
-      dispatchFunnels: new Map(),
-      detLeadConsumed: new Set(),
-      tierAStepIds,
-      approvedOriginsSet: run => new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin)),
-      authorize: () => true,
-      currentCoordinator: () => true,
-      buildGrant: () => ({ grant: { personas: new Map() } as never, secrets: [], currentSecrets: () => [] }),
-      projectReposMount: () => ({ mountedRepos: opts.mountedRepos ?? [] }),
-      seedCodeToRuntimeLeads: () => 0,
-      baselineFinding: () => undefined,
-      saveBaselineFinding: () => undefined,
-      completeWorker: () => undefined,
-      endpointGraphCatalog: () => ({ endpointParams: [], apiDependencies: [] }),
-      noteDryStreak: () => undefined,
-      reinvestigationGuardFor: () => new ReinvestigationGuard(),
-      highPriorityQueueEmpty: () => false,
-      noteCappedReinvestigation: () => undefined,
-      recordDispatchFunnel: () => undefined,
-      noteStrandedReadySteps: () => undefined,
-      tracePlannerDecision: () => undefined,
-      codeSliceForAssignment: () => undefined,
-      shouldCoordinatorAnswer: () => false,
-      resetBoardHops: () => undefined,
-    }
-    return new ExecReconPlanner(host)
-  }
 })
 
 describe('strict-strangler recipe wiring (formerly v7-cut3a)', () => {

@@ -30,10 +30,8 @@ import {
   type PagedReadMetric,
 } from '../src/server/discovery/providers/phase0-recon.ts'
 import {
-  type DispatchLaneStep,
   Execution,
   planMultiTrialExpansion,
-  planRoundRobinDispatch,
 } from '../src/server/execution.ts'
 import { assessAuthorizationImpact, type ImpactStep } from '../src/server/oracle-invariants.ts'
 import {
@@ -1547,61 +1545,6 @@ describe('v7-crawl-paging', () => {
 })
 
 describe('v7-exec-throughput', () => {
-  /**
-   * v7 execution-throughput — unit & contract tests for Backlog #4 (`execution.ts`):
-   *
-   *  1. Demoting unstarted trial duplicates (`trialIndex > 0`) strictly behind distinct primary
-   *     ready steps across all lanes, and accounting for existing queued trial groups in surplus.
-   */
-
-  const origin = 'https://target.example.invalid'
-
-  function step(id: string, overrides: Partial<DispatchLaneStep> = {}): DispatchLaneStep {
-    return {
-      id,
-      seq: Number(id.replace(/\D+/g, '')) || 1,
-      priority: 80,
-      title: `Step ${id}`,
-      category: 'broken-access-control',
-      hypothesis: `Investigate /api/v1/resource/${id}`,
-      skills: [],
-      dependsOnFactIds: [],
-      dependsOnStepIds: [],
-      sourceOrigins: [origin],
-      trialIndex: 0,
-      ...overrides,
-    }
-  }
-
-  test('planRoundRobinDispatch demotes unstarted trial duplicates strictly behind all distinct primary ready steps', () => {
-    const steps: DispatchLaneStep[] = [
-      // High-priority duplicate trial (priority 100, trialIndex 1 & 2) must NOT displace lower-priority primary hypotheses!
-      step('t1-primary', { seq: 1, priority: 100, trialIndex: 0 }),
-      step('t1-dup-1', { seq: 2, priority: 100, trialIndex: 1 }),
-      step('t1-dup-2', { seq: 3, priority: 100, trialIndex: 2 }),
-      step('primary-workflow', { seq: 4, priority: 60, category: 'business-logic', title: 'Workflow check', trialIndex: 0 }),
-      step('primary-route', { seq: 5, priority: 55, title: 'Another route check', trialIndex: 0 }),
-      step('primary-lead', { seq: 6, priority: 50, title: 'det_lead upgrade · /api/v1/items', trialIndex: 0 }),
-    ]
-
-    // With 4 slots: all 4 distinct primary steps (including lead) must win before any duplicate trial.
-    const fourSlots = planRoundRobinDispatch(steps, 4)
-    assert.equal(fourSlots.ordered.length, 4)
-    assert.ok(
-      fourSlots.ordered.every(entry => (entry.trialIndex ?? 0) === 0),
-      `expected only primary steps in 4 slots, got: ${fourSlots.ordered.map(s => `${s.id}(t=${s.trialIndex})`).join(', ')}`,
-    )
-
-    // With 6 slots: the 2 surplus slots are filled by the duplicate trials AFTER all 4 primary steps.
-    const sixSlots = planRoundRobinDispatch(steps, 6)
-    assert.equal(sixSlots.ordered.length, 6)
-    assert.deepEqual(
-      sixSlots.ordered.slice(4).map(entry => entry.id),
-      ['t1-dup-1', 't1-dup-2'],
-      'duplicate trials fill only surplus capacity after distinct primary hypotheses',
-    )
-  })
-
   test('planMultiTrialExpansion subtracts existing queued trial-group steps from surplus slots', () => {
     const steps = [
       // Existing queued 2-trial group already occupies 2 of 3 slots.

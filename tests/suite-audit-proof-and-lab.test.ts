@@ -636,36 +636,30 @@ describe('Audit: compute, lab and planner fixes', () => {
     planner.frontierControllerFor(run1.id)
     planner.frontierControllerFor(run2.id)
     const priv = planner as unknown as {
-      frontierControllers: Map<string, unknown>
-      persistedStepCheckpoints: Map<string, unknown>
-      invariantsSeededRuns: Set<string>
-      wave1InvariantChainsPromoted: Set<string>
+      runState: { get(runId: string): { frontierController?: unknown } | undefined }
+      structuredStepTargets: Map<string, unknown>
       stepIdsByRun: Map<string, Set<string>>
     }
-    priv.invariantsSeededRuns.add(run1.id)
-    priv.wave1InvariantChainsPromoted.add(run1.id)
-    priv.persistedStepCheckpoints.set('step-run1', { checkpointCapId: 'cap:hop_r1:1' })
+    priv.structuredStepTargets.set('step-run1', [])
     priv.stepIdsByRun.set(run1.id, new Set(['step-run1']))
 
-    priv.persistedStepCheckpoints.set('step-run2', { checkpointCapId: 'cap:hop_r2:1' })
+    priv.structuredStepTargets.set('step-run2', [])
     priv.stepIdsByRun.set(run2.id, new Set(['step-run2']))
 
     planner.clearRunState(run1.id)
 
-    assert.equal(priv.frontierControllers.has(run1.id), false)
-    assert.equal(priv.persistedStepCheckpoints.has('step-run1'), false)
-    assert.equal(priv.invariantsSeededRuns.has(run1.id), false)
-    assert.equal(priv.wave1InvariantChainsPromoted.has(run1.id), false)
+    assert.equal(priv.runState.get(run1.id)?.frontierController, undefined)
+    assert.equal(priv.structuredStepTargets.has('step-run1'), false)
 
     // run2 state must stay intact
-    assert.equal(priv.frontierControllers.has(run2.id), true)
-    assert.equal(priv.persistedStepCheckpoints.has('step-run2'), true)
+    assert.notEqual(priv.runState.get(run2.id)?.frontierController, undefined)
+    assert.equal(priv.structuredStepTargets.has('step-run2'), true)
 
     // Terminal run transition automatically triggers clearRunState via lifecycle subscription
     store.command({ requestId: randomUUID(), runId: run2.id, action: 'stop' })
     await new Promise(resolvePromise => setTimeout(resolvePromise, 25))
-    assert.equal(priv.frontierControllers.has(run2.id), false)
-    assert.equal(priv.persistedStepCheckpoints.has('step-run2'), false)
+    assert.equal(priv.runState.get(run2.id)?.frontierController, undefined)
+    assert.equal(priv.structuredStepTargets.has('step-run2'), false)
   })
 })
 

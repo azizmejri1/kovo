@@ -13,7 +13,6 @@ import { describe, test } from 'node:test'
 import { maxWorkerConcurrency } from '../src/domain.ts'
 import { resolvePhase0OriginConcurrency } from '../src/server/discovery/providers/phase0-concurrency.ts'
 import { parseEnvPhaseBConcurrencyOverride } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { resolveTargetLoadPolicy, TARGET_LOAD_POLICY_ENV_KEYS } from '../src/server/target-load-policy.ts'
 
 /** Messy operator inputs: blanks, junk, negatives, fractions, trailing junk, exponent/hex forms, overflow. */
@@ -28,12 +27,6 @@ function legacyPhase0Lane(envValue: string | undefined, fallback: number, ceilin
   const parsed = Number.parseInt((envValue ?? '').trim(), 10)
   if (Number.isFinite(parsed) && parsed > 0) return Math.max(1, Math.min(parsed, ceiling))
   return fallback
-}
-function legacyBaselineCapture(raw: string | undefined): number {
-  if (raw === undefined || raw.trim() === '') return 6
-  const parsed = Number(raw.trim())
-  if (!Number.isFinite(parsed)) return 6
-  return Math.max(1, Math.min(12, Math.floor(parsed)))
 }
 function legacyPhaseBOverride(env: Record<string, string | undefined>): number | undefined {
   const raw = env.KOVO_PHASE_B_CONCURRENCY ?? env.KOVO_WORKER_CONCURRENCY
@@ -56,16 +49,6 @@ describe('DD-05: lane concurrency resolves only through resolveTargetLoadPolicy(
       assert.equal(originLanes.phase0OriginConcurrency, legacyPhase0Lane(raw, 6, 12), `origin legacy raw=${String(raw)}`)
       assert.equal(browserLanes.phase0BrowserConcurrency, legacyPhase0Lane(raw, 3, 4), `browser legacy raw=${String(raw)}`)
     }
-  })
-
-  test('baseline-capture lane (exec-recon-planner) matches the policy snapshot and legacy semantics', () => {
-    for (const raw of MESSY) {
-      const env = envWith(TARGET_LOAD_POLICY_ENV_KEYS.baselineCaptureConcurrency, raw)
-      const snapshot = resolveTargetLoadPolicy({ env }).lanes.baselineCaptureConcurrency
-      assert.equal(ExecReconPlanner.resolveBaselineCaptureConcurrency(env), snapshot, `raw=${String(raw)}`)
-      assert.equal(snapshot, legacyBaselineCapture(raw), `legacy raw=${String(raw)}`)
-    }
-    assert.equal(ExecReconPlanner.BASELINE_CAPTURE_CONCURRENCY, resolveTargetLoadPolicy({ env: {} }).lanes.baselineCaptureConcurrency)
   })
 
   test('Phase-B operator override (exec-dispatch) matches the policy snapshot, legacy semantics, and key precedence', () => {
@@ -100,8 +83,8 @@ describe('DD-05: lane concurrency resolves only through resolveTargetLoadPolicy(
       delete process.env[TARGET_LOAD_POLICY_ENV_KEYS.workerConcurrency]
       const lanes = resolveTargetLoadPolicy().lanes
       assert.deepEqual(
-        [resolvePhase0OriginConcurrency(), ExecReconPlanner.resolveBaselineCaptureConcurrency(), parseEnvPhaseBConcurrencyOverride()],
-        [lanes.phase0OriginConcurrency, lanes.baselineCaptureConcurrency, lanes.phaseBConcurrencyOverride],
+        [resolvePhase0OriginConcurrency(), parseEnvPhaseBConcurrencyOverride()],
+        [lanes.phase0OriginConcurrency, lanes.phaseBConcurrencyOverride],
       )
       assert.deepEqual([lanes.phase0OriginConcurrency, lanes.phase0BrowserConcurrency, lanes.baselineCaptureConcurrency, lanes.phaseBConcurrencyOverride], [9, 2, 1, 7])
     } finally {

@@ -90,7 +90,6 @@
   "tests/p0-planner-skills-clean.test.ts": 1800,
   "tests/p1-1x-replay-kernel.test.ts": 2800,
   "tests/path-parity.test.ts": 2300,
-  "tests/perf-baseline-parallel.test.ts": 1900,
   "tests/perf-broker-rps.test.ts": 5100,
   "tests/perf-phase0-parallel.test.ts": 2800,
   "tests/persona-login-config.test.ts": 200,

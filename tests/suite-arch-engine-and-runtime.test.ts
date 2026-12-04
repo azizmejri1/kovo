@@ -66,12 +66,9 @@ import type {
   StageName,
   Transport,
 } from '../src/server/boundary/transport/spi.ts'
-import { DEFAULT_CHECKPOINT_BRIEF_MAX_BYTES, formatDerivedCapabilityHandle } from '../src/server/capability-ledger.ts'
 import { signHostRecord, verifyCompositeReceipt } from '../src/server/composite-receipt.ts'
 import type { HostSignedTranscript, HostTranscriptEntry } from '../src/server/composite-receipt.ts'
 import { Execution, runV8AgentScriptProof } from '../src/server/execution.ts'
-import { buildHopCheckpointBrief } from '../src/server/frontier-scheduler.ts'
-import type { FrontierBranch } from '../src/server/frontier-scheduler.ts'
 import { GlobalKillSwitch, KillSwitchTrippedError } from '../src/server/kill-switch.ts'
 import { LabRunner } from '../src/server/lab-runner.ts'
 import { ExecWorkerRunner } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
@@ -85,10 +82,6 @@ import type {
   AssignmentPipelineEvent,
   AssignmentRunnerRegistry,
 } from '../src/server/orchestration/assignments/index.ts'
-import {
-  CHECKPOINT_CAP_SKILL_PREFIX,
-  extractCheckpointCapIdFromStep,
-} from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { createRunScope } from '../src/server/orchestration/spi.ts'
 import type { Assignment, AssignmentRunner } from '../src/server/orchestration/spi.ts'
 import type { AssignmentKind, AssignmentOutcome, AssignmentPlan } from '../src/server/orchestration/state/types.ts'
@@ -133,16 +126,6 @@ describe('A1 core engine quick wins (agent-script proof, ledger, composite recei
 
   const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
   const SIGNING_KEY = 'a1-engine-test-hmac-key-0123456789abcdef'
-
-  function makeStore(t: { after: (fn: () => void) => void }): { storage: Store; dir: string } {
-    const dir = mkdtempSync(join(tmpdir(), 'kovo-arch-a1-'))
-    const storage = new Store(dir)
-    t.after(() => {
-      try { storage.close() } catch { /* already closed in restart test */ }
-      rmSync(dir, { recursive: true, force: true })
-    })
-    return { storage, dir }
-  }
 
   function makeSignedEntry(
     exchangeId: string,
@@ -222,173 +205,6 @@ describe('A1 core engine quick wins (agent-script proof, ledger, composite recei
       req.end(payload)
     })
   }
-
-  // ============================================================================
-  // 1. Deliverable 1: HopCheckpointBrief Persistence, Unified Schema & Dead Code
-  // ============================================================================
-
-  test('A1.1: unified HopCheckpointBrief schema and assignmentBriefForStep hydrates full <= 2 KB SQLite ledger brief across restarts (no 480 B cap or artifact skip)', async (t) => {
-    const { storage, dir } = makeStore(t)
-    const origin = 'http://127.0.0.1:4101'
-    const { runId } = await setupApprovedRun(storage, { seeds: [origin], environment: 'local-lab' })
-    const run = storage.run(runId)
-
-    // Seed a 3-hop causal chain in SQLite CapabilityLedger containing the word "artifact"
-    // and rich lineage > 550 B to prove neither the 480 B truncation nor the 'artifact' skip occurs.
-    const ledger = storage.capabilityLedger(runId)
-    const cap1 = formatDerivedCapabilityHandle('a1_1', 'seed_artifact')
-    const cap2 = formatDerivedCapabilityHandle('a1_2', 'signed_artifact')
-    const cap3 = formatDerivedCapabilityHandle('a1_3', 'pivot_artifact')
-    ledger.addCapability({
-      capId: cap1,
-      kind: 'identity_session',
-      provenance: 'attacker_seed',
-      tenantScope: 'org_alpha',
-      actorPersona: 'member_alpha',
-      serviceOrigin: origin,
-      surface: 'http',
-      artifactDigest: '1'.repeat(64),
-      artifactSummary: 'Hop 1 attacker seed session with signed artifact metadata',
-      createdAtMs: 1000,
-    })
-    ledger.addCapability({
-      capId: cap2,
-      kind: 'signed_artifact_or_url',
-      provenance: 'derived_hop',
-      tenantScope: 'org_alpha',
-      actorPersona: 'member_alpha',
-      serviceOrigin: origin,
-      surface: 'async_job',
-      artifactDigest: '2'.repeat(64),
-      artifactSummary: 'Hop 2 derived signed artifact handle issued by export service',
-      createdAtMs: 1100,
-    })
-    ledger.addCapability({
-      capId: cap3,
-      kind: 'scoped_token',
-      provenance: 'derived_hop',
-      tenantScope: 'org_beta',
-      actorPersona: 'member_alpha',
-      serviceOrigin: origin,
-      surface: 'webhook',
-      artifactDigest: '3'.repeat(64),
-      artifactSummary: 'Hop 3 cross-tenant webhook artifact handle ready for terminal pivot',
-      createdAtMs: 1200,
-    })
-    ledger.addCausalEdge({
-      preconditionCapIds: [cap1],
-      actorContext: { persona: 'member_alpha', tenantScope: 'org_alpha', serviceOrigin: origin },
-      hopReceiptId: 'rcpt-hop-1-2',
-      edgeBindingKind: 'value_binding',
-      postconditionCapId: cap2,
-      sourceTimestampMs: 1000,
-      targetTimestampMs: 1100,
-    })
-    ledger.addCausalEdge({
-      preconditionCapIds: [cap2],
-      actorContext: { persona: 'member_alpha', tenantScope: 'org_beta', serviceOrigin: origin },
-      hopReceiptId: 'rcpt-hop-2-3',
-      edgeBindingKind: 'async_pivot_binding',
-      postconditionCapId: cap3,
-      sourceTimestampMs: 1100,
-      targetTimestampMs: 1200,
-    })
-
-    // Verify ONE unified HopCheckpointBrief schema between CapabilityLedger and FrontierScheduler.
-    const ledgerBrief = ledger.buildHopCheckpointBrief(cap3, DEFAULT_CHECKPOINT_BRIEF_MAX_BYTES, {
-      branchKey: 'branch-a1-artifact-pivot',
-      evi: 6.75,
-      nextGoal: {
-        surface: 'http',
-        service: origin,
-        endpoint: '/api/v1/org-beta/exports/download',
-        method: 'GET',
-        hypothesisClass: 'dual_tenant_abac',
-        goal: 'Follow derived webhook artifact handle to read foreign org_beta records without rediscovering Hop 1-2.',
-      },
-    })
-    assert.equal(ledgerBrief.schema, 'v8.hop_checkpoint.v1')
-    assert.equal(ledgerBrief.doNotRediscover, true)
-    assert.equal(ledgerBrief.depth, 2)
-    assert.ok(ledgerBrief.capabilityHandles.includes(cap3))
-
-    const sampleBranch: FrontierBranch = {
-      branchKey: 'branch-a1-artifact-pivot',
-      depth: 2,
-      verifiedHops: [
-        { hopIndex: 1, hopReceiptId: 'rcpt-hop-1-2', capabilityId: cap2, kind: 'signed_artifact_or_url', surface: 'async_job', serviceOrigin: origin, tenantScope: 'org_alpha', actorPersona: 'member_alpha' },
-        { hopIndex: 2, hopReceiptId: 'rcpt-hop-2-3', capabilityId: cap3, kind: 'scoped_token', surface: 'webhook', serviceOrigin: origin, tenantScope: 'org_beta', actorPersona: 'member_alpha' },
-      ],
-      nextTarget: {
-        targetSurfaceKey: `${origin}|http|/api/v1/org-beta/exports/download`,
-        surface: 'http',
-        serviceOrigin: origin,
-        endpoint: '/api/v1/org-beta/exports/download',
-        method: 'GET',
-        hypothesisClass: 'dual_tenant_abac',
-        goalSummary: 'Follow derived webhook artifact handle to read foreign org_beta records.',
-      },
-      feasibilityProb: 0.85,
-      terminalImpactWeight: 9,
-      surfaceNovelty: 1.2,
-      attemptsOnBranch: 0,
-      consecutiveFailedAttempts: 0,
-      createdWave: 1,
-      lastUpdatedWave: 1,
-    }
-    const schedBuilt = buildHopCheckpointBrief(sampleBranch, 6.75)
-    assert.equal(schedBuilt.brief.schema, ledgerBrief.schema)
-    assert.equal(schedBuilt.brief.doNotRediscover, ledgerBrief.doNotRediscover)
-
-    // A chain step carrying the checkpoint capability tag (the persisted checkpointCapId form).
-    const step = storage.addChainStep(run, {
-      title: 'Pivot from Hop 3 artifact handle',
-      hypothesis: 'Pivot from Hop 3 artifact handle to foreign org_beta export download',
-      category: 'broken-access-control',
-      priority: 90,
-      targetAssetIds: run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.id),
-      sourceOrigins: [origin],
-      skills: ['chain-primitives', `${CHECKPOINT_CAP_SKILL_PREFIX}${cap3}`],
-    })
-    assert.equal(extractCheckpointCapIdFromStep(step), cap3, 'checkpointCapId must be persisted on ChainStep without schema migration')
-
-    // Simulate process restart: close Store, then open a brand-new Store & Execution against the same
-    // SQLite dir (empty in-memory maps, empty parentChainHops!) and confirm assignmentBriefForStep
-    // hydrates the full <= 2 KB HopCheckpointBrief from SQLite CapabilityLedger!
-    storage.close()
-    const restartedStore = new Store(dir)
-    t.after(() => restartedStore.close())
-    const execution2 = new Execution(restartedStore)
-    const planner2 = (execution2 as unknown as { reconPlanner: { assignmentBriefForStep: Function } }).reconPlanner
-    const reloadedRun = restartedStore.run(runId)
-    const reloadedStep = restartedStore.listChainSteps(runId, reloadedRun.goalRevision).find(s => s.id === step.id)!
-
-    const briefText = planner2.assignmentBriefForStep({
-      run: reloadedRun,
-      step: reloadedStep,
-      targetOrigins: [origin],
-      personas: [{ handle: 'member_alpha', roleLabel: 'member (org_alpha)' }],
-      parentFacts: [],
-      confirmed: [],
-      detLeads: [],
-      maxTurns: 12,
-    }) as string | undefined
-    assert.ok(briefText, 'assignmentBriefForStep must render a brief')
-    const parsedBrief = JSON.parse(briefText) as { hopCheckpoint?: { schema?: string; capabilityHandles?: string[]; verifiedHops?: unknown[]; doNotRediscover?: boolean } }
-    assert.ok(parsedBrief.hopCheckpoint, 'restarted assignmentBriefForStep must include hopCheckpoint hydrated from SQLite CapabilityLedger')
-    assert.equal(parsedBrief.hopCheckpoint.schema, 'v8.hop_checkpoint.v1')
-    assert.equal(parsedBrief.hopCheckpoint.doNotRediscover, true)
-    assert.ok(parsedBrief.hopCheckpoint.capabilityHandles?.includes(cap3), 'checkpoint must retain cap3 even though it contains "artifact"')
-    assert.ok((parsedBrief.hopCheckpoint.verifiedHops?.length ?? 0) >= 3, 'checkpoint must preserve full multi-hop lineage')
-    const cpBytes = Buffer.byteLength(JSON.stringify(parsedBrief.hopCheckpoint), 'utf8')
-    assert.ok(cpBytes > 480, `hopCheckpoint (${cpBytes} B) must not be truncated to legacy 480 B cap`)
-    assert.ok(cpBytes <= DEFAULT_CHECKPOINT_BRIEF_MAX_BYTES, `hopCheckpoint (${cpBytes} B) must remain <= 2048 B`)
-
-    // Dead Execution.evaluateFrontierProgressForRound must be deleted and execution.ts < 6,000 LOC.
-    assert.equal('evaluateFrontierProgressForRound' in Execution.prototype, false)
-    const execLoc = readFileSync(join(REPO_ROOT, 'src/server/execution.ts'), 'utf8').split('\n').length
-    assert.ok(execLoc < 6000, `src/server/execution.ts must stay < 6,000 LOC, got ${execLoc}`)
-  })
 
   // ============================================================================
   // 2. Deliverable 2: Default evaluateV8OracleFamily() Dispatch & No Circular Hack

@@ -37,12 +37,6 @@ import { SEAL_FIELD_NOT_FOUND_ERROR } from '../src/server/boundary/custody/deriv
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
-import {
-  CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
-  MULTI_HOP_CHAIN_DEFAULT_WALL_CLOCK_MS,
-  MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS,
-  resolveAssignmentBudget,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { defaultFirstEventTimeoutMs, defaultIdleTimeoutMs, provider } from '../src/server/runtime/llm/provider.ts'
 import type { ProviderConfig } from '../src/server/runtime/llm/provider.ts'
 import {
@@ -939,26 +933,6 @@ describe('worker throughput and stall ceilings', () => {
       const optElapsed = Date.now() - t1
       assert.equal(optRes.stopReason, 'error', 'explicit firstEventTimeoutMs override must abort stalled stream')
       assert.ok(optElapsed < 1_500, `expected option firstEventTimeoutMs (~110ms) abort, took ${optElapsed}ms`)
-    })
-  })
-
-  describe('R10 Move 4: Bounded worker wall-clock ceiling & stall credit', () => {
-    test('tightens chain and multi-hop wall-clock caps to 180s and 210s', () => {
-      assert.equal(CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS, 180_000)
-      assert.equal(MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS, 210_000)
-      assert.ok(MULTI_HOP_CHAIN_DEFAULT_WALL_CLOCK_MS <= MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS)
-
-      const multiHop = resolveAssignmentBudget(
-        { budgetClass: 'multi_hop_chain' },
-        { baseMaxTurns: 30, baseWallClockMs: 180_000, runDurationMs: 1_800_000 },
-      )
-      assert.equal(multiHop.wallClockMs, 210_000)
-
-      const multiStep = resolveAssignmentBudget(
-        { budgetClass: 'multi_step', dependsOnFactIds: ['f1'] },
-        { baseMaxTurns: 30, baseWallClockMs: 240_000, runDurationMs: 1_800_000 },
-      )
-      assert.equal(multiStep.wallClockMs, 180_000)
     })
   })
 })

@@ -4,7 +4,6 @@ import {
   defaultWorkerConcurrency,
   type OwaspCategory,
 } from '../../../domain.ts'
-import { matchesMultiHopStepSignal, wallClockSettlementMs } from '../../runtime/agent/agent-prompts.ts'
 import {
   classifyHostTier,
   type CodeAuditSuspectData,
@@ -18,7 +17,7 @@ import {
   type NegativeEdge as LedgerNegativeEdge,
   type NegativeEdgeReason as LedgerNegativeEdgeReason,
 } from '../../capability-ledger.ts'
-import { isClosedRootViolationStep, normalizeEndpointTemplate } from '../../core/dedup/index.ts'
+import { normalizeEndpointTemplate } from '../../core/dedup/index.ts'
 import { resolveTargetLoadPolicy } from '../../target-load-policy.ts'
 import { registerRunDisposer } from '../../run-disposers.ts'; import type { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
 import { intentFamily } from '../../discovery/detectors/deterministic-engine.ts'
@@ -27,17 +26,13 @@ import { classifyProviderFailure, type ProviderFailureError, type ProviderFailur
 import {
   FrontierScheduler,
   MAX_CHAIN_DEPTH,
-  MAX_CHECKPOINT_BRIEF_BYTES,
   MIN_CHAIN_DEPTH,
-  buildHopCheckpointBrief,
-  computeBranchEvi,
   computeNegativeEdgeKey,
   type AttemptUpdateResult,
   type DiscoverySurfaceCandidate,
   type FrontierBranch,
   type FrontierSchedulerOptions,
   type FrontierWasteTelemetry,
-  type HopCheckpointBrief,
   type NegativeEdgeRecord,
   type PivotAttemptOutcome,
   type RouteSweepCandidate,
@@ -47,13 +42,7 @@ import {
   type WaveSelectionResult,
 } from '../../frontier-scheduler.ts'
 import { collectOpenChainHypotheses, evaluateOpenChainHold, parseDeclaredChainHops, rankSuspectsByPriority, type OpenChainHoldDecision } from '../../discovery/graph/world-graph.ts'
-import {
-  extractChainHops,
-  type ChainHop,
-  type CoordinatorFact,
-} from '../../graph-coordinator.ts'
 import type { LabTargetHandle } from '../../lab-runner.ts'
-import type { ServiceOriginMapping } from '../../discovery/graph/program-graph.ts'
 import { resolveRunSafetyBudgets, type RunSafetyBudgets } from '../../run-safety-budgets.ts'
 import {
   chainStepRetryableStatuses,
@@ -98,12 +87,10 @@ export const hardChainStepsCeiling = 300
 /** Legacy K=6 label retained for observability tests; it is no longer a halt threshold. */
 export const diminishingReturnsDryThreshold = 6
 
-export const intentLeaseMs = 30 * 60_000
 /** Hard ceiling for Phase A (the sequential deterministic floor that runs before agents). */
 export const deterministicFloorMaxWallClockMs = 180_000
 /** Phase A may consume at most this share of the run's wall clock (25–30% target). */
 export const deterministicFloorWallClockShare = 0.28
-export type DeterministicSweepMode = 'off' | 'on' | 'always'
 
 /**
  * v6 budget split (Phase-B starvation fix). The run's `budgetRequests` is one shared ledger, but
@@ -153,28 +140,6 @@ export function resolvePhaseRequestBudgets(
     floor: floor ?? DEFAULT_FLOOR_REQUEST_BUDGET,
     agent: agent ?? DEFAULT_AGENT_REQUEST_BUDGET,
   }
-}
-
-function parseSweepMode(
-  option: boolean | 'always' | undefined,
-  env: NodeJS.ProcessEnv,
-  defaultMode: 'on' | 'off',
-): DeterministicSweepMode {
-  if (option === 'always') return 'always'
-  if (option === true) return 'on'
-  if (option === false) return 'off'
-  const raw = env.KOVO_DETERMINISTIC_SWEEP?.trim().toLowerCase()
-  if (raw === 'always') return 'always'
-  if (defaultMode === 'off') return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on' ? 'on' : 'off'
-  return raw === '0' || raw === 'off' || raw === 'false' || raw === 'no' ? 'off' : 'on'
-}
-
-/** Legacy v5.1 parser: unset resolves to `off`. `Execution` uses `resolveFloorLaneMode`. */
-export function resolveDeterministicSweepMode(
-  option?: boolean | 'always',
-  env: NodeJS.ProcessEnv = process.env,
-): DeterministicSweepMode {
-  return parseSweepMode(option, env, 'off')
 }
 
 /** Page a Store listing to exhaustion; the coordinator never plans from a fixed-size snapshot. */
@@ -243,51 +208,6 @@ export interface LlmPlannerGateInput {
 }
 
 export interface LlmPlannerGateDecision { invokeLlm: boolean; reason: LlmPlannerGateReason }
-
-/** Rehydrate typed `ChainHop` artifacts from untainted parent/store facts. */
-export function readChainHopsFromFacts(
-  facts: readonly Pick<CoordinatorFact, 'id' | 'origin' | 'kind' | 'summary' | 'data' | 'tainted' | 'evidenceIds' | 'createdAt'>[],
-): ChainHop[] {
-  const hopFacts = facts.filter(fact => !fact.tainted && (fact.data?.subkind === 'chain_hop' || fact.data?.kind === 'chain_hop'))
-  return hopFacts.length ? extractChainHops({ facts: hopFacts }) : []
-}
-
-/** Format a pre-hydrated Hop-Checkpoint brief strictly <= `maxBytes` (default 2 KB UTF-8). */
-export function formatHopCheckpointForAssignment(
-  briefOrBranch: HopCheckpointBrief | { branch: FrontierBranch; evi: number },
-  maxBytes = MAX_CHECKPOINT_BRIEF_BYTES,
-): { brief: HopCheckpointBrief; json: string; bytes: number } {
-  const cap = Math.max(256, Math.min(MAX_CHECKPOINT_BRIEF_BYTES, Math.floor(maxBytes)))
-  if ('branch' in briefOrBranch) {
-    const built = buildHopCheckpointBrief(briefOrBranch.branch, briefOrBranch.evi, cap)
-    return { brief: built.brief, json: built.checkpointJson, bytes: built.checkpointBytes }
-  }
-  const clone: HopCheckpointBrief = {
-    ...briefOrBranch,
-    verifiedHops: [...briefOrBranch.verifiedHops],
-    capabilityHandles: [...briefOrBranch.capabilityHandles],
-    nextGoal: { ...briefOrBranch.nextGoal },
-  }
-  let json = JSON.stringify(clone)
-  let bytes = Buffer.byteLength(json, 'utf8')
-  while (bytes > cap && clone.verifiedHops.length > 0) {
-    clone.verifiedHops.shift()
-    clone.omittedEarlierHops = (clone.omittedEarlierHops ?? 0) + 1
-    json = JSON.stringify(clone)
-    bytes = Buffer.byteLength(json, 'utf8')
-  }
-  while (bytes > cap && clone.capabilityHandles.length > 1) {
-    clone.capabilityHandles.shift()
-    json = JSON.stringify(clone)
-    bytes = Buffer.byteLength(json, 'utf8')
-  }
-  if (bytes > cap) {
-    clone.nextGoal.goal = clone.nextGoal.goal.slice(0, 48)
-    json = JSON.stringify(clone)
-    bytes = Buffer.byteLength(json, 'utf8')
-  }
-  return { brief: clone, json, bytes }
-}
 
 export interface FrontierWaveControllerOptions extends FrontierSchedulerOptions {
   ledger?: CapabilityLedger | null
@@ -1165,8 +1085,6 @@ export function circuitBreakAction(input: {
   return allTripped ? 'pause_run' : 'block_origin'
 }
 
-/** At most this many det_lead upgrade assignments may be in flight concurrently. */
-export const DET_LEAD_CONCURRENT_CAP = 2
 /**
  * v7 precision guard: a `(normalizedRoute, vulnClass)` pair may be re-investigated at most this
  * many times unless new chain-primitive/parent evidence unlocks another pass. Tail-scraping the
@@ -1232,11 +1150,6 @@ export interface DetLeadEvidenceGate {
 }
 
 export type DispatchLane = 'lead' | 'route' | 'workflow' | 'business_logic' | 'race' | 'chain' | 'other'
-
-/** Non-lead lanes in round-robin order. Multi-hop chains lead so they never starve behind route sweeps. */
-export const DISPATCH_LANE_ORDER: readonly Exclude<DispatchLane, 'lead'>[] = [
-  'chain', 'route', 'workflow', 'business_logic', 'race', 'other',
-]
 
 export interface EffectivePhaseBConcurrencyInput {
   configuredConcurrency: number
@@ -1644,9 +1557,6 @@ export function detectQuarantinedOrigins(input: DetectQuarantinedOriginsInput): 
   return { quarantined, quarantinedSet, activeOrigins, records }
 }
 
-/** Soft per-origin concentration cap when multiple live origins compete for queued slots. */
-export const DEFAULT_MAX_ORIGIN_SHARE = 0.5
-
 export interface PerOriginFairnessOptions<T> {
   limit: number
   maxOriginShare?: number
@@ -1654,74 +1564,6 @@ export interface PerOriginFairnessOptions<T> {
   existingTotal?: number
   originOf: (item: T) => string | undefined
   quarantinedOrigins?: ReadonlySet<string>
-}
-
-/**
- * Apply a soft per-origin fairness / concentration guard over priority-ordered candidates:
- * - Drops candidates targeting quarantined origins (when `quarantinedOrigins` is supplied).
- * - When >= 2 distinct origins exist across active + candidate items, caps any single origin at
- *   `max(1, floor(projectedTotal * maxOriginShare))` (default <= 50%) during Pass 1 so one host
- *   cannot monopolize the queue while sibling live origins have untested surfaces.
- * - Soft backfill in Pass 2 fills any remaining slots only after sibling origins are exhausted.
- */
-export function enforcePerOriginFairness<T>(
-  orderedCandidates: readonly T[],
-  options: PerOriginFairnessOptions<T>,
-): T[] {
-  const limit = Math.max(0, Math.floor(options.limit))
-  if (limit <= 0 || orderedCandidates.length === 0) return []
-  const quarantined = options.quarantinedOrigins
-  const eligible = quarantined && quarantined.size > 0
-    ? orderedCandidates.filter(item => {
-        const origin = options.originOf(item)
-        return !origin || !quarantined.has(origin)
-      })
-    : [...orderedCandidates]
-  if (eligible.length === 0) return []
-
-  const distinctOrigins = new Set<string>()
-  const counts = new Map<string, number>()
-  let existingSum = 0
-  if (options.existingCountsByOrigin) {
-    for (const [origin, count] of options.existingCountsByOrigin.entries()) {
-      if (count <= 0) continue
-      if (quarantined?.has(origin)) continue
-      counts.set(origin, count)
-      distinctOrigins.add(origin)
-      existingSum += count
-    }
-  }
-  for (const item of eligible) {
-    const origin = options.originOf(item)
-    if (origin) distinctOrigins.add(origin)
-  }
-  if (distinctOrigins.size <= 1) {
-    return eligible.slice(0, limit)
-  }
-
-  const share = Math.max(0.1, Math.min(1, options.maxOriginShare ?? DEFAULT_MAX_ORIGIN_SHARE))
-  const existingTotal = Math.max(existingSum, Math.floor(options.existingTotal ?? existingSum))
-  const projectedTotal = existingTotal + Math.min(limit, eligible.length)
-  const perOriginCap = Math.max(1, Math.floor(projectedTotal * share))
-
-  const selected: T[] = []
-  const deferred: T[] = []
-  for (const item of eligible) {
-    if (selected.length >= limit) break
-    const origin = options.originOf(item)
-    if (!origin || (counts.get(origin) ?? 0) < perOriginCap) {
-      selected.push(item)
-      if (origin) counts.set(origin, (counts.get(origin) ?? 0) + 1)
-    } else {
-      deferred.push(item)
-    }
-  }
-  // Soft backfill: never leave slots unused if sibling origins ran out of eligible items.
-  for (const item of deferred) {
-    if (selected.length >= limit) break
-    selected.push(item)
-  }
-  return selected
 }
 
 export type FrontierDispatchOptions = RoundRobinDispatchOptions
@@ -1741,23 +1583,6 @@ export interface FrontierDispatchPlan<T extends DispatchLaneStep> extends RoundR
   waveSelection?: WaveSelectionResult | null
 }
 
-/** Identify white-box AST/RBAC/dataflow/source-audit steps so mounted-source runs prioritize them first. */
-export function isWhiteBoxStep(
-  step: Pick<DispatchLaneStep, 'title' | 'hypothesis' | 'skills' | 'dependsOnFactIds'>,
-  whiteBoxFactIds?: ReadonlySet<string>,
-): boolean {
-  if (whiteBoxFactIds?.size && (step.dependsOnFactIds ?? []).some(id => whiteBoxFactIds.has(id))) return true
-  if ((step.skills ?? []).includes('source-first-audit')) return true
-  const text = `${step.title} ${step.hypothesis ?? ''}`
-  return /\btier[- ]a code lead\b/i.test(text)
-    || /\bsource[- ]first code audit\b/i.test(text)
-    || /\bsource audit verify\b/i.test(text)
-    || /\bsemantic audit\b/i.test(text)
-    || /\bwhite[- ]box dataflow slice\b/i.test(text)
-    || /\bmiddleware\/rbac policy diff\b|\brbac\/middleware policy diff\b|\bmissing_guard\b/i.test(text)
-    || /\bprogram[- ]graph\b/i.test(text)
-}
-
 /** A det_lead upgrade is identified by its title/hypothesis contract, not by numeric priority. */
 export function isDetLeadDispatchStep(step: Pick<DispatchLaneStep, 'title' | 'hypothesis'>): boolean {
   const text = `${step.title} ${step.hypothesis ?? ''}`
@@ -1768,649 +1593,8 @@ export function isDetLeadDispatchStep(step: Pick<DispatchLaneStep, 'title' | 'hy
     /\blead upgrade\b/i.test(text)
 }
 
-/** Prefix on `ChainStep.skills` tracking automatic hop-continuation depth (`chain_continuation:1`, `:2`). */
-export const CHAIN_CONTINUATION_SKILL_PREFIX = 'chain_continuation:'
 /** Maximum distinct sibling code-audit suspects attached to each Wave-1 multi-hop step. */
 export const MAX_CODE_AUDIT_SIBLING_LEADS = 4
-
-const SEALED_HOP_CAP_HANDLE_RE = /\bcap:hop_(?!synth:)[A-Za-z0-9._-]+:[A-Za-z0-9._-]+/
-const SOURCE_AUDIT_ORIGIN_TEXT_RE = /\b(?:source[- ]first code audit|source audit verify|semantic audit|code_audit_suspect|code_audit|source_audit|semantic_audit)\b/i
-const CAUSAL_ARROW_HYPOTHESIS_RE = /->|→|=>/
-const RUNTIME_BACKED_CHAIN_SKILLS: ReadonlySet<string> = new Set([
-  'api-dependency',
-  'runtime-dependency',
-  'runtime-composite-chain',
-  'cross-origin-chain',
-  'runtime-cross-origin',
-  'persona-differential',
-  'runtime-persona-diff',
-])
-const RUNTIME_API_DEP_HYPOTHESIS_RE = /\b(?:api_dependency:|api_dep_producer=|producer\s*(?:->|→)\s*consumer|resource_key=)/i
-const RUNTIME_PERSONA_DIFF_HYPOTHESIS_RE = /\b(?:denied_control:|persona_diff:|runtime_surface_asymmetry|catalog_weaker=|client_roles=)\b|\bis\s+denied\s*\((?:401|403)\)[\s\S]{0,160}\bbut\s+succeeds\s*\(2\d\d\)/i
-const RUNTIME_CROSS_ORIGIN_HYPOTHESIS_RE = /\b(?:cross_origin_edge:|cross_origin=|cross-origin\s+(?:transition|api\s+dependency|composite\s+chain))\b/i
-const HTTP_ORIGIN_IN_TEXT_RE = /https?:\/\/[A-Za-z0-9.-]+(?::\d+)?/gi
-
-/**
- * True when a grey-box/runtime Wave-1 chain step is backed by concrete runtime evidence:
- * producer->consumer API dependencies, real cross-origin transitions (>= 2 distinct origins),
- * or multi-persona differential observations (exempting it from generic Wave-1 stub demotion).
- */
-export function hasRuntimeBackedChainEvidence(
-  step: Pick<DispatchLaneStep, 'title' | 'hypothesis' | 'skills'> & Partial<Pick<DispatchLaneStep, 'sourceOrigins'>>,
-): boolean {
-  if ((step.skills ?? []).some(skill => RUNTIME_BACKED_CHAIN_SKILLS.has(skill) || skill.startsWith('api_dep:'))) {
-    return true
-  }
-  const distinctSourceOrigins = new Set((step.sourceOrigins ?? []).filter(Boolean))
-  if (distinctSourceOrigins.size >= 2) return true
-  const hyp = step.hypothesis ?? ''
-  const text = `${step.title} ${hyp}`
-  if (RUNTIME_API_DEP_HYPOTHESIS_RE.test(text)) return true
-  if (RUNTIME_PERSONA_DIFF_HYPOTHESIS_RE.test(text)) return true
-  if (RUNTIME_CROSS_ORIGIN_HYPOTHESIS_RE.test(text)) return true
-  const mentionedOrigins = new Set<string>()
-  for (const m of hyp.matchAll(HTTP_ORIGIN_IN_TEXT_RE)) {
-    mentionedOrigins.add(m[0]!.toLowerCase())
-    if (mentionedOrigins.size >= 2) return true
-  }
-  return false
-}
-
-/** Extract the continuation depth (`0` for original steps, `1..N` for continuation steps). */
-export function extractContinuationDepth(step: { skills?: readonly string[] }): number {
-  let maxDepth = 0
-  for (const skill of step.skills ?? []) {
-    if (!skill.startsWith(CHAIN_CONTINUATION_SKILL_PREFIX)) continue
-    const parsed = Number(skill.slice(CHAIN_CONTINUATION_SKILL_PREFIX.length).trim())
-    if (Number.isInteger(parsed) && parsed > maxDepth) maxDepth = parsed
-  }
-  return maxDepth
-}
-
-/** True when a step is an automatic hop-continuation step carrying a verified checkpoint. */
-export function isChainContinuationStep(step: { skills?: readonly string[] }): boolean {
-  return extractContinuationDepth(step) > 0
-}
-
-/** True when a step originates from code_audit / source_audit / semantic_audit. */
-export function hasSourceAuditOrigin(
-  step: Pick<DispatchLaneStep, 'title' | 'hypothesis' | 'skills'>,
-): boolean {
-  if ((step.skills ?? []).some(skill =>
-    skill === 'source-first-audit'
-    || skill === 'code_audit'
-    || skill === 'source_audit'
-    || skill === 'semantic_audit',
-  )) {
-    return true
-  }
-  return SOURCE_AUDIT_ORIGIN_TEXT_RE.test(`${step.title} ${step.hypothesis ?? ''}`)
-}
-
-/**
- * True when a step is a generic Wave-1 heuristic boundary stub (`Wave-1 chain · ...` without
- * `dependsOnFactIds` at depth 0, concrete source-audit suspect linkage, or runtime dependency /
- * cross-origin / multi-persona differential backing), including any continuation spawned from
- * such a stub.
- */
-export function isGenericWave1BoundaryChainStep(
-  step: Pick<DispatchLaneStep, 'title' | 'hypothesis' | 'skills' | 'dependsOnFactIds'>
-    & Partial<Pick<DispatchLaneStep, 'sourceOrigins'>>,
-): boolean {
-  if (hasSourceAuditOrigin(step)) return false
-  if (hasRuntimeBackedChainEvidence(step)) return false
-  const isWave1StubMarker = /^wave-1\s+chain\b/i.test(step.title)
-    || /\[inv_hyp=[^\]]+\]/i.test(step.hypothesis ?? '')
-    || (step.skills ?? []).includes('wave1-boundary-stub')
-  if (!isWave1StubMarker) return false
-  if (extractContinuationDepth(step) === 0 && (step.dependsOnFactIds?.length ?? 0) > 0) return false
-  return true
-}
-
-/**
- * True when a chain step is backed by concrete source-audit findings, upstream facts
- * (`dependsOnFactIds`), runtime dependency/cross-origin/multi-persona evidence, or a
- * planner-synthesized causal arrow hypothesis (as opposed to a generic Wave-1 heuristic stub).
- */
-export function isHighSignalSourceOrPlannerChainStep(
-  step: Pick<DispatchLaneStep, 'title' | 'hypothesis' | 'skills' | 'dependsOnFactIds'>
-    & Partial<Pick<DispatchLaneStep, 'sourceOrigins'>>,
-): boolean {
-  if (isGenericWave1BoundaryChainStep(step)) return false
-  if (hasSourceAuditOrigin(step)) return true
-  if (hasRuntimeBackedChainEvidence(step)) return true
-  if ((step.dependsOnFactIds?.length ?? 0) > 0) return true
-  if ((step.skills ?? []).some(skill => skill.startsWith('chain:'))) return true
-  return CAUSAL_ARROW_HYPOTHESIS_RE.test(`${step.title} ${step.hypothesis ?? ''}`)
-}
-
-/**
- * True when a step carries a runtime-sealed `cap:hop_*` capability handle from `CapabilityLedger`
- * (excluding static `cap:hop_synth:*` invariant seeds).
- */
-export function hasSealedHopCapability(
-  step: Pick<DispatchLaneStep, 'hypothesis' | 'skills'>,
-): boolean {
-  if ((step.skills ?? []).some(skill =>
-    skill.startsWith('checkpoint_cap:')
-    && SEALED_HOP_CAP_HANDLE_RE.test(skill.slice('checkpoint_cap:'.length)),
-  )) {
-    return true
-  }
-  return SEALED_HOP_CAP_HANDLE_RE.test(step.hypothesis ?? '')
-}
-
-/**
- * Fair multi-hop frontier interleaving rank within the `chain` lane (lower = higher priority):
- *  0. Unstarted (`depth === 0`) source-audit / planner-synthesized / runtime-evidence-backed chains,
- *  1. `depth === 1` continuations that sealed a `cap:hop_*` capability handle,
- *  2. Remaining unstarted (`depth === 0`) Wave-1 boundary stubs,
- *  3. `depth === 1` continuations without a sealed `cap:hop_*` handle,
- *  4. `depth >= 2` continuations (only after distinct chains have had their first shot).
- */
-export function chainLaneDispatchRank(
-  step: Pick<DispatchLaneStep, 'title' | 'hypothesis' | 'skills' | 'dependsOnFactIds'>
-    & Partial<Pick<DispatchLaneStep, 'sourceOrigins'>>,
-): number {
-  const depth = extractContinuationDepth(step)
-  if (depth === 0) {
-    return isHighSignalSourceOrPlannerChainStep(step) ? 0 : 2
-  }
-  if (depth === 1) {
-    return hasSealedHopCapability(step) ? 1 : 3
-  }
-  return 4
-}
-
-/** Identify genuine multi-hop / depth >= 2 chain steps eligible for dedicated frontier slot reservation. */
-export function isMultiHopChainStep(
-  step: Pick<DispatchLaneStep, 'title' | 'hypothesis' | 'category' | 'skills' | 'dependsOnStepIds' | 'dependsOnFactIds'>,
-): boolean {
-  return matchesMultiHopStepSignal(step)
-}
-
-const TYPED_LANE_TAG_RE = /\[lane=(lead|route|workflow|business_logic|race|chain|other)\]/i
-const TYPED_EVI_TAG_RE = /\[evi=([0-9]+(?:\.[0-9]+)?)\]/i
-const TYPED_CAP_TAG_RE = /\[cap=([^\]]+)\]/i
-const VALID_DISPATCH_LANES: ReadonlySet<string> = new Set(['lead', 'route', 'workflow', 'business_logic', 'race', 'chain', 'other'])
-
-/** Map a step onto its dispatch lane: prefers typed `step.lane` and `[lane=...]` tags before regex fallback. */
-export function classifyDispatchLane(
-  step: DispatchLaneStep,
-  hostTiers?: Record<string, HostTier>,
-): DispatchLane {
-  if (step.lane && VALID_DISPATCH_LANES.has(step.lane)) return step.lane
-  if (step.originSource === 'det_lead') return 'lead'
-  if (step.originSource === 'runtime_chain') return 'chain'
-  const taggedLane = TYPED_LANE_TAG_RE.exec(step.hypothesis ?? '')?.[1]?.toLowerCase()
-  if (taggedLane && VALID_DISPATCH_LANES.has(taggedLane)) return taggedLane as DispatchLane
-  if (isDetLeadDispatchStep(step)) return 'lead'
-  const text = `${step.title} ${step.hypothesis ?? ''} ${step.category ?? ''} ${(step.skills ?? []).join(' ')}`.toLowerCase()
-  if (isMultiHopChainStep(step) || /\bchain\b|second[\s_-]?order|cross[\s_-]?host|cross[\s_-]?origin|escalat/.test(text)) return 'chain'
-  if (/\brace\b|concurren|toctou|double[\s_-]?spend|simultaneous|parallel/.test(text)) return 'race'
-  if (/\bworkflow\b|state[\s_-]?machine|transition|invite|onboard|checkout[\s_-]?flow|approval[\s_-]?bypass/.test(text)) return 'workflow'
-  if (/\bbusiness\b|invariant|quantity|price|seat|credit|balance|discount|coupon|refund|quota|entitlement/.test(text)) return 'business_logic'
-  const origins = step.sourceOrigins ?? []
-  if (hostTiers && origins.length > 0 &&
-    origins.every(origin => (hostTiers[origin] ?? classifyHostTier(origin)) === 'low_value_static')) return 'other'
-  return 'route'
-}
-
-/** Resolve typed dispatch metadata for a step (stamped fields + FrontierWaveController EVI first). */
-export function resolveStepDispatchMeta(
-  step: DispatchLaneStep,
-  options: Pick<FrontierDispatchOptions, 'hostTiers' | 'tierALeadIds' | 'whiteBoxStepIds' | 'eviByStepId' | 'stepMetaById'> = {},
-  branchEviByCapOrEndpoint?: ReadonlyMap<string, number>,
-): TypedStepDispatchMeta {
-  const registered = options.stepMetaById?.get(step.id)
-  const lane = registered?.lane ?? classifyDispatchLane(step, options.hostTiers)
-  const whiteBox = registered?.whiteBox
-    ?? (step.originSource === 'whitebox_code_audit'
-      || step.originSource === 'whitebox_tier_a'
-      || Boolean(options.tierALeadIds?.has(step.id))
-      || Boolean(options.whiteBoxStepIds?.has(step.id))
-      || isWhiteBoxStep(step))
-  const hopDepth = registered?.hopDepth ?? step.hopDepth ?? extractContinuationDepth(step)
-  const multiHop = registered?.multiHop ?? (lane === 'chain' && (step.originSource === 'runtime_chain' || hopDepth >= 2 || isMultiHopChainStep(step)))
-  const genericWave1Stub = registered?.genericWave1Stub ?? (step.originSource === 'boundary_stub' || (!step.originSource && isGenericWave1BoundaryChainStep(step)))
-  const sealedCapability = registered?.sealedCapability ?? hasSealedHopCapability(step)
-  const originSource: StepOriginSource = registered?.originSource ?? step.originSource ?? (
-    options.tierALeadIds?.has(step.id)
-      ? 'whitebox_tier_a'
-      : whiteBox
-        ? 'whitebox_code_audit'
-        : isDetLeadDispatchStep(step)
-          ? 'det_lead'
-          : genericWave1Stub
-            ? 'boundary_stub'
-            : hasRuntimeBackedChainEvidence(step)
-              ? 'runtime_chain'
-              : 'planner'
-  )
-
-  let evi = 0
-  if (typeof registered?.evi === 'number' && Number.isFinite(registered.evi) && registered.evi > 0) {
-    evi = registered.evi
-  } else if (typeof step.evi === 'number' && Number.isFinite(step.evi) && step.evi > 0) {
-    evi = step.evi
-  } else if (options.eviByStepId?.has(step.id)) {
-    evi = Math.max(0, options.eviByStepId.get(step.id) ?? 0)
-  } else {
-    const tagMatch = TYPED_EVI_TAG_RE.exec(step.hypothesis ?? '')
-    if (tagMatch?.[1]) {
-      const parsed = Number(tagMatch[1])
-      if (Number.isFinite(parsed) && parsed > 0) evi = parsed
-    }
-    if (evi === 0 && branchEviByCapOrEndpoint && branchEviByCapOrEndpoint.size > 0) {
-      const capMatch = TYPED_CAP_TAG_RE.exec(step.hypothesis ?? '')?.[1]
-      if (capMatch && branchEviByCapOrEndpoint.has(capMatch)) {
-        evi = branchEviByCapOrEndpoint.get(capMatch)!
-      } else {
-        for (const [key, score] of branchEviByCapOrEndpoint.entries()) {
-          if (key.length >= 4 && ((step.hypothesis ?? '').includes(key) || step.title.includes(key))) {
-            evi = Math.max(evi, score)
-          }
-        }
-      }
-    }
-  }
-
-  const budgetClass = registered?.budgetClass ?? step.budgetClass ?? classifyAssignmentBudgetClass({
-    title: step.title,
-    hypothesis: step.hypothesis,
-    category: step.category,
-    skills: step.skills,
-    dependsOnFactIds: step.dependsOnFactIds,
-    dependsOnStepIds: step.dependsOnStepIds,
-    multiHopChain: multiHop,
-  })
-
-  return { lane, evi, originSource, hopDepth, budgetClass, whiteBox, multiHop, genericWave1Stub, sealedCapability }
-}
-
-function dispatchTierRank(step: DispatchLaneStep, hostTiers?: Record<string, HostTier>): number {
-  if (!hostTiers) return 1
-  const origins = step.sourceOrigins ?? []
-  if (origins.some(origin => (hostTiers[origin] ?? classifyHostTier(origin)) === 'crown_jewel')) return 0
-  if (origins.length > 0 && origins.every(origin => (hostTiers[origin] ?? classifyHostTier(origin)) === 'low_value_static')) return 2
-  return 1
-}
-
-function isTrialDuplicateStep(step: Pick<DispatchLaneStep, 'trialIndex'>): boolean {
-  return typeof step.trialIndex === 'number' && step.trialIndex > 0
-}
-
-function compareLaneHeadMerit(a: DispatchLaneStep, b: DispatchLaneStep, hostTiers?: Record<string, HostTier>, metaById?: ReadonlyMap<string, TypedStepDispatchMeta>): number {
-  const tier = dispatchTierRank(a, hostTiers) - dispatchTierRank(b, hostTiers)
-  if (tier !== 0) return tier
-  const eviDiff = (metaById?.get(b.id)?.evi ?? 0) - (metaById?.get(a.id)?.evi ?? 0)
-  if (Math.abs(eviDiff) > 1e-6) return eviDiff
-  return b.priority - a.priority
-}
-
-function compareDispatchSteps(a: DispatchLaneStep, b: DispatchLaneStep, hostTiers?: Record<string, HostTier>, metaById?: ReadonlyMap<string, TypedStepDispatchMeta>): number {
-  const trialDup = Number(isTrialDuplicateStep(a)) - Number(isTrialDuplicateStep(b))
-  if (trialDup !== 0) return trialDup
-  const merit = compareLaneHeadMerit(a, b, hostTiers, metaById)
-  if (merit !== 0) return merit
-  return a.seq !== b.seq ? a.seq - b.seq : a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-}
-
-function rankSemanticLanes<T extends DispatchLaneStep>(
-  lanes: ReadonlyMap<DispatchLane, T[]>,
-  headOf: (q: readonly T[]) => T | undefined,
-  cursor: number,
-  hostTiers?: Record<string, HostTier>,
-  metaById?: ReadonlyMap<string, TypedStepDispatchMeta>,
-): Array<Exclude<DispatchLane, 'lead'>> {
-  const n = DISPATCH_LANE_ORDER.length
-  const active: Array<{ lane: Exclude<DispatchLane, 'lead'>; head: T; rank: number }> = []
-  for (let i = 0; i < n; i += 1) {
-    const lane = DISPATCH_LANE_ORDER[i]!
-    const head = headOf(lanes.get(lane)!)
-    if (head) active.push({ lane, head, rank: (i - cursor + n) % n })
-  }
-  active.sort((a, b) => compareLaneHeadMerit(a.head, b.head, hostTiers, metaById) || a.rank - b.rank)
-  return active.map(entry => entry.lane)
-}
-
-/**
- * Unified Typed Frontier Dispatcher (Move O3): collapses `FrontierWaveController` EVI wave scoring
- * and multi-lane round-robin dispatch into one deterministic selector.
- *
- * Ordering guarantees:
- *  1. Typed routing metadata (`lane`, `evi`, `originSource`, `hopDepth`) is respected before regexes.
- *  2. White-box source-confirmed steps take priority when `sourceMounted === true` (never throttled
- *     by `DET_LEAD_CONCURRENT_CAP`), while reserving 1 slot for a ready high-signal runtime/grey-box
- *     chain whenever white-box backlogs would otherwise saturate all `>= 2` slots.
- *  3. Within `chain` and across lanes, live EVI scores from `FrontierWaveController` rank high-value
- *     branches ahead of lower-EVI branches while preserving fair depth-0 / continuation interleaving.
- *  4. Dedicated chain frontier slots, lead concurrent cap, round-robin semantic lanes, and surplus-only
- *     trial duplicates stay strictly enforced.
- */
-export function dispatchFrontierWave<T extends DispatchLaneStep>(
-  steps: readonly T[],
-  slots: number,
-  options: FrontierDispatchOptions = {},
-): FrontierDispatchPlan<T> {
-  const capacity = Math.max(0, Math.floor(slots))
-  const selectedByLane: Record<DispatchLane, number> = {
-    lead: 0, route: 0, workflow: 0, business_logic: 0, race: 0, chain: 0, other: 0,
-  }
-  const branchEviIndex = new Map<string, number>()
-  let waveSelection: WaveSelectionResult | null = null
-  if (options.frontierController && capacity > 0) {
-    waveSelection = options.frontierController.selectNextWave(capacity)
-    const indexEvi = (key: string, score: number) => {
-      if (key) branchEviIndex.set(key, Math.max(branchEviIndex.get(key) ?? 0, score))
-    }
-    for (const item of waveSelection.assignments) {
-      const score = Math.max(0, item.evi)
-      indexEvi(item.branchKey, score)
-      indexEvi(item.targetSurfaceKey, score)
-      for (const capId of item.preconditionCapIds) indexEvi(capId, score)
-      const branch = options.frontierController.scheduler.getBranch(item.branchKey)
-      if (branch) {
-        const branchScore = Math.max(score, computeBranchEvi(branch))
-        indexEvi(branch.branchKey, branchScore)
-        indexEvi(branch.nextTarget.endpoint, branchScore)
-        for (const hop of branch.verifiedHops) indexEvi(hop.capabilityId, branchScore)
-      }
-    }
-  }
-
-  const lanes = new Map<DispatchLane, T[]>()
-  for (const lane of ['lead', ...DISPATCH_LANE_ORDER] as DispatchLane[]) lanes.set(lane, [])
-  const duplicateTrials: Array<{ lane: DispatchLane; step: T }> = []
-  const metaById = new Map<string, TypedStepDispatchMeta>()
-  const seenStepIds = new Set<string>()
-  let eviRankedCount = 0
-
-  const quarantined = options.quarantinedOrigins
-  for (const step of steps) {
-    if (seenStepIds.has(step.id)) continue
-    seenStepIds.add(step.id)
-    if (isStepOriginUnavailable(step, quarantined) || isClosedRootViolationStep(step, options.isRootViolationEdgeClosed)) continue
-    const meta = resolveStepDispatchMeta(step, options, branchEviIndex)
-    metaById.set(step.id, meta)
-    if (meta.evi > 0) eviRankedCount += 1
-    if (isTrialDuplicateStep(step)) duplicateTrials.push({ lane: meta.lane, step })
-    else lanes.get(meta.lane)!.push(step)
-  }
-
-  for (const lane of lanes.values()) {
-    lane.sort((a, b) => compareDispatchSteps(a, b, options.hostTiers, metaById))
-  }
-  lanes.get('chain')!.sort((a, b) =>
-    chainLaneDispatchRank(a) - chainLaneDispatchRank(b)
-    || Number(metaById.get(a.id)?.genericWave1Stub ?? false) - Number(metaById.get(b.id)?.genericWave1Stub ?? false)
-    || compareDispatchSteps(a, b, options.hostTiers, metaById),
-  )
-  duplicateTrials.sort((a, b) => compareDispatchSteps(a.step, b.step, options.hostTiers, metaById))
-
-  const leadCap = Math.max(
-    0,
-    Math.floor(options.leadCap ?? DET_LEAD_CONCURRENT_CAP) - Math.max(0, Math.floor(options.activeLeadCount ?? 0)),
-  )
-  const ordered: T[] = []
-  const selectedOriginCounts = new Map<string, number>()
-  const primaryOriginOf = (step: T): string | undefined => {
-    const origins = (step.sourceOrigins ?? []).filter(Boolean)
-    return origins.length === 1 ? origins[0] : origins[0]
-  }
-  const allReadyOrigins = new Set<string>()
-  for (const queue of lanes.values()) {
-    for (const s of queue) {
-      const o = primaryOriginOf(s)
-      if (o) allReadyOrigins.add(o)
-    }
-  }
-  const fairnessShare = Math.max(0.1, Math.min(1, options.maxOriginShare ?? DEFAULT_MAX_ORIGIN_SHARE))
-  const fairnessActive = capacity >= 2 && allReadyOrigins.size >= 2
-  const perOriginWaveCap = fairnessActive ? Math.max(1, Math.floor(capacity * fairnessShare)) : Number.POSITIVE_INFINITY
-  const recordSelected = (step: T, lane: DispatchLane) => {
-    ordered.push(step)
-    selectedByLane[lane] += 1
-    const origin = primaryOriginOf(step)
-    if (origin) selectedOriginCounts.set(origin, (selectedOriginCounts.get(origin) ?? 0) + 1)
-  }
-  const hasUnderCapStepIn = (queue: readonly T[], predicate?: (s: T) => boolean): number => {
-    for (let i = 0; i < queue.length; i += 1) {
-      const s = queue[i]!
-      if (predicate && !predicate(s)) continue
-      const o = primaryOriginOf(s)
-      if (!o || (selectedOriginCounts.get(o) ?? 0) < perOriginWaveCap) return i
-    }
-    return -1
-  }
-  const hasAnyOtherUnderCapStep = (excludeQueue?: readonly T[]): boolean => {
-    if (!fairnessActive) return false
-    for (const q of lanes.values()) {
-      if (q === excludeQueue) continue
-      if (hasUnderCapStepIn(q) >= 0) return true
-    }
-    return false
-  }
-  const peekFairFromQueue = (queue: readonly T[]): T | undefined => {
-    if (!queue.length) return undefined
-    if (!fairnessActive) return queue[0]
-    const fairIdx = hasUnderCapStepIn(queue)
-    return fairIdx >= 0 ? queue[fairIdx] : hasAnyOtherUnderCapStep(queue) ? undefined : queue[0]
-  }
-  const popFairFromQueue = (queue: T[], predicate?: (s: T) => boolean): T | undefined => {
-    if (!queue.length) return undefined
-    if (fairnessActive) {
-      const fairIdx = hasUnderCapStepIn(queue, predicate)
-      if (fairIdx >= 0) return queue.splice(fairIdx, 1)[0]
-      if (hasAnyOtherUnderCapStep(queue)) return undefined
-    }
-    if (!predicate) return queue.shift()
-    const idx = queue.findIndex(predicate)
-    return idx >= 0 ? queue.splice(idx, 1)[0] : undefined
-  }
-
-  const leadQueue = lanes.get('lead')!
-  const tierALeadIds = options.tierALeadIds
-  const whiteBoxStepIds = options.whiteBoxStepIds
-  const whiteBoxFirst = options.sourceMounted === true || Boolean(whiteBoxStepIds?.size)
-
-  let tierASelected = 0
-  let whiteBoxSelected = 0
-  let runtimeChainReserved = 0
-
-  if (whiteBoxFirst) {
-    const whiteBoxCandidates: Array<{ lane: DispatchLane; step: T }> = []
-    for (const [lane, queue] of lanes.entries()) {
-      for (let idx = 0; idx < queue.length;) {
-        if (!metaById.get(queue[idx]!.id)?.whiteBox) { idx += 1; continue }
-        whiteBoxCandidates.push({ lane, step: queue.splice(idx, 1)[0]! })
-      }
-    }
-    whiteBoxCandidates.sort((a, b) =>
-      Number(isChainContinuationStep(a.step)) - Number(isChainContinuationStep(b.step))
-      || (a.lane === 'chain' && b.lane === 'chain'
-        ? chainLaneDispatchRank(a.step) - chainLaneDispatchRank(b.step)
-        : 0)
-      || compareDispatchSteps(a.step, b.step, options.hostTiers, metaById),
-    )
-
-    // Anti-starvation: when white-box steps alone would fill every slot (capacity >= 2), reserve
-    // 1 slot for a ready high-signal non-white-box runtime/grey-box chain if none is active yet.
-    const chainQueueNow = lanes.get('chain')!
-    const isHighSignalRuntimeChain = (step: T) => {
-      const m = metaById.get(step.id)
-      return Boolean(
-        m && !m.whiteBox && !m.genericWave1Stub && m.multiHop
-        && (m.originSource === 'runtime_chain' || m.evi > 0 || hasRuntimeBackedChainEvidence(step)),
-      )
-    }
-    const reserveSlotForRuntimeChain = capacity >= 2
-      && whiteBoxCandidates.length >= capacity
-      && chainQueueNow.some(isHighSignalRuntimeChain)
-      && Math.max(0, Math.floor(options.activeChainCount ?? 0)) === 0
-      && options.chainReservedSlots !== 0
-      ? 1
-      : 0
-    const whiteBoxSlotCap = Math.max(0, capacity - reserveSlotForRuntimeChain)
-
-    const fairWhiteBox = enforcePerOriginFairness(whiteBoxCandidates, {
-      limit: whiteBoxSlotCap,
-      maxOriginShare: fairnessShare,
-      originOf: entry => primaryOriginOf(entry.step),
-    })
-    const chosenWbIds = new Set(fairWhiteBox.map(entry => entry.step.id))
-    const remainingWhiteBox: Array<{ lane: DispatchLane; step: T }> = []
-    for (const entry of fairWhiteBox) {
-      if (ordered.length < whiteBoxSlotCap) {
-        recordSelected(entry.step, entry.lane)
-        whiteBoxSelected += 1
-        if (entry.lane === 'lead') tierASelected += 1
-      }
-    }
-    for (const entry of whiteBoxCandidates) {
-      if (!chosenWbIds.has(entry.step.id)) remainingWhiteBox.push(entry)
-    }
-    for (const entry of remainingWhiteBox.reverse()) {
-      lanes.get(entry.lane)!.unshift(entry.step)
-    }
-    if (reserveSlotForRuntimeChain > 0 && ordered.length < capacity) {
-      const rtIdx = chainQueueNow.findIndex(isHighSignalRuntimeChain)
-      if (rtIdx >= 0) {
-        recordSelected(chainQueueNow.splice(rtIdx, 1)[0]!, 'chain')
-        runtimeChainReserved += 1
-      }
-    }
-  } else if (tierALeadIds?.size) {
-    while (ordered.length < capacity) {
-      const picked = popFairFromQueue(leadQueue, step => tierALeadIds.has(step.id))
-      if (!picked) break
-      recordSelected(picked, 'lead')
-      tierASelected += 1
-    }
-  }
-
-  // Dedicated frontier slots for ready multi-hop / depth >= 2 chain steps so synthesized chains
-  // never starve behind generic det_lead or single-route BOLA sweeps.
-  const chainQueue = lanes.get('chain')!
-  const readyMultiHopCount = chainQueue.filter(step => metaById.get(step.id)?.multiHop).length
-  const nonChainPrimaryCount = leadQueue.length +
-    DISPATCH_LANE_ORDER.filter(lane => lane !== 'chain').reduce((sum, lane) => sum + lanes.get(lane)!.length, 0)
-  const defaultChainReserve = readyMultiHopCount > 0
-    ? (capacity >= 3 ? Math.max(1, Math.ceil(capacity / 2)) : 1)
-    : 0
-  const rawChainReserve = options.chainReservedSlots !== undefined
-    ? Math.max(0, Math.floor(options.chainReservedSlots))
-    : defaultChainReserve
-  const maxChainReserve = nonChainPrimaryCount > 0 && capacity >= 2
-    ? Math.min(rawChainReserve, capacity - 1)
-    : rawChainReserve
-  const chainReserveRemaining = Math.max(
-    0,
-    maxChainReserve - Math.max(0, Math.floor(options.activeChainCount ?? 0)) - runtimeChainReserved,
-  )
-  let chainReservedSelected = 0
-  while (ordered.length < capacity && chainReservedSelected < chainReserveRemaining) {
-    const picked = popFairFromQueue(chainQueue, step => Boolean(metaById.get(step.id)?.multiHop))
-    if (!picked) break
-    recordSelected(picked, 'chain')
-    chainReservedSelected += 1
-  }
-
-  while (ordered.length < capacity && leadQueue.length > 0 && selectedByLane.lead - tierASelected < leadCap) {
-    const picked = popFairFromQueue(leadQueue)
-    if (!picked) break
-    recordSelected(picked, 'lead')
-  }
-
-  const laneCount = DISPATCH_LANE_ORDER.length
-  const normalizedCursor = Number.isFinite(options.laneCursor) ? ((Math.floor(options.laneCursor!) % laneCount) + laneCount) % laneCount : 0
-  let lastSemanticLane: Exclude<DispatchLane, 'lead'> | undefined
-  let progressed = true
-  while (ordered.length < capacity && progressed) {
-    progressed = false
-    for (const lane of rankSemanticLanes(lanes, peekFairFromQueue, normalizedCursor, options.hostTiers, metaById)) {
-      if (ordered.length >= capacity) break
-      const picked = popFairFromQueue(lanes.get(lane)!)
-      if (!picked) continue
-      recordSelected(picked, lane)
-      lastSemanticLane = lane
-      progressed = true
-    }
-  }
-  // Soft backfill pass across semantic lanes if fairness deferred steps while sibling origins ran out.
-  let backfillProgressed = true
-  while (ordered.length < capacity && backfillProgressed) {
-    backfillProgressed = false
-    for (const lane of rankSemanticLanes(lanes, queue => queue[0], normalizedCursor, options.hostTiers, metaById)) {
-      if (ordered.length >= capacity) break
-      const queue = lanes.get(lane)!
-      if (!queue.length) continue
-      recordSelected(queue.shift()!, lane)
-      lastSemanticLane = lane
-      backfillProgressed = true
-    }
-  }
-  const nextLaneCursor = lastSemanticLane ? (DISPATCH_LANE_ORDER.indexOf(lastSemanticLane) + 1) % laneCount : normalizedCursor
-
-  if (options.allowLeadOverflow ?? true)
-    while (ordered.length < capacity && leadQueue.length > 0) recordSelected(leadQueue.shift()!, 'lead')
-  // Surplus slots only: unstarted trial duplicates never displace a distinct primary hypothesis.
-  for (const entry of duplicateTrials) {
-    if (ordered.length >= capacity) break
-    recordSelected(entry.step, entry.lane)
-  }
-
-  return {
-    ordered,
-    selectedByLane,
-    leadCapRemaining: Math.max(0, leadCap - selectedByLane.lead),
-    deferredLeads: leadQueue.length,
-    whiteBoxSelected,
-    runtimeChainReserved,
-    eviRankedCount,
-    nextLaneCursor,
-    waveSelection,
-  }
-}
-
-/**
- * Stateful unified Frontier Dispatcher combining a run's `FrontierWaveController` (EVI beam &
- * negative-edge pruning) with typed step routing metadata and multi-lane dispatch.
- */
-export class FrontierDispatcher {
-  readonly controller: FrontierWaveController | null
-  private readonly stepMeta = new Map<string, Partial<TypedStepDispatchMeta>>()
-  private readonly getQuarantinedOrigins?: () => ReadonlySet<string>
-  private laneCursor = 0
-  constructor(options: { controller?: FrontierWaveController | null; getQuarantinedOrigins?: () => ReadonlySet<string> } = {}) {
-    this.controller = options.controller ?? null
-    this.getQuarantinedOrigins = options.getQuarantinedOrigins
-  }
-  registerStepMeta(stepId: string, meta: Partial<TypedStepDispatchMeta>): void { this.stepMeta.set(stepId, { ...(this.stepMeta.get(stepId) ?? {}), ...meta }) }
-  getStepMeta(stepId: string): Partial<TypedStepDispatchMeta> | undefined { return this.stepMeta.get(stepId) }
-  clearStepMeta(stepId?: string): void {
-    if (stepId) this.stepMeta.delete(stepId); else { this.stepMeta.clear(); this.laneCursor = 0 }
-  }
-  selectNextWave(waveCapacity: number, quotaOverride?: WaveQuotaConfig): WaveSelectionResult | null { return this.controller ? this.controller.selectNextWave(waveCapacity, quotaOverride) : null }
-  dispatch<T extends DispatchLaneStep>(steps: readonly T[], slots: number, options: FrontierDispatchOptions = {}): FrontierDispatchPlan<T> {
-    const quarantinedOrigins = options.quarantinedOrigins ?? this.getQuarantinedOrigins?.()
-    const plan = dispatchFrontierWave(steps, slots, {
-      ...options, frontierController: options.frontierController ?? this.controller, stepMetaById: options.stepMetaById ?? this.stepMeta, laneCursor: options.laneCursor ?? this.laneCursor,
-      ...(quarantinedOrigins && quarantinedOrigins.size > 0 ? { quarantinedOrigins } : {}),
-    })
-    if (options.laneCursor === undefined) this.laneCursor = plan.nextLaneCursor
-    return plan
-  }
-}
-
-/** Backwards-compatible entry point delegating directly to the unified `dispatchFrontierWave`. */
-export function planRoundRobinDispatch<T extends DispatchLaneStep>(
-  steps: readonly T[],
-  slots: number,
-  options: RoundRobinDispatchOptions = {},
-): RoundRobinDispatchPlan<T> {
-  return dispatchFrontierWave(steps, slots, options)
-}
 
 export interface HighRiskEndpointCandidate {
   origin: string
@@ -2495,59 +1679,6 @@ export function derivedResult(result: { exitStatus: number; result: string; stdo
   return JSON.stringify({ exitStatus: result.exitStatus, result: (result.result || result.stdout).slice(0, 1200) })
 }
 
-// ============================================================================
-// Phase-B throughput: assignment budget + provider-stall accounting
-//
-// The Phase-B measurement showed a median assignment wall of ~150 s at K=6, dominated by
-// single-route steps held open for 25+ turns. A slot is the scarce resource, so a step that names
-// one or two routes gets a short wall cap and a tight turn budget; only a chain step that cites
-// upstream evidence (parent facts / prior steps) is allowed the long cap. The helpers are pure so
-// the contract is testable without a live run.
-// ============================================================================
-
-/** Turn budget for a single-route / single-step assignment (settlement fires at N-2).
- * Raised 12 -> 18 on 2026-11-24: 14 of 19 held-out `no_spec_submitted` targets hit the turn cap while
- * still probing or repairing a spec (7 of them mid-`verify_replay_spec`), so 12 truncated real work. */
-export const SINGLE_STEP_ASSIGNMENT_MAX_TURNS = 18
-/** Wall cap for a single-step assignment; a slot must turn over inside ~120 s. */
-export const SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS = 120_000
-/** Multi-step/race assignments need more turns than a single probe (observed 20–29). */
-export const MULTI_STEP_ASSIGNMENT_MIN_TURNS = 20
-export const MULTI_STEP_ASSIGNMENT_MAX_TURNS = 30
-/** Multi-step evidence work: race bursts, cross-persona matrices, workflow/second-order chains. */
-const MULTI_STEP_ASSIGNMENT_RE = /\brace\b|race[_-]|bola|bfla|idor|cross[_-]?persona|multi[_-]?step|second[_-]?order|workflow|business[_-]?logic|\bchain\b|escalat/i
-/** Multi-step/race assignments keep the long wall cap (never the 85 s single-step cap). */
-export function isMultiStepAssignment(input: {
-  title?: string
-  hypothesis?: string | null
-  category?: string | null
-  skills?: readonly string[]
-}): boolean {
-  // A det_lead upgrade is one hypothesis, not a multi-step assignment: its prose says "chain it
-  // into a higher-impact finding" on every upgrade, and it must keep the 12-turn single-step lane.
-  if (/\bdet[_ ]lead\b|\blead upgrade\b/i.test(input.title ?? '')) return false
-  if (matchesMultiHopStepSignal({
-    title: input.title ?? '',
-    hypothesis: input.hypothesis,
-    category: input.category,
-    skills: input.skills,
-  })) {
-    return true
-  }
-  const skillText = (input.skills ?? []).join(' ')
-  return MULTI_STEP_ASSIGNMENT_RE.test(`${input.title ?? ''} ${input.category ?? ''} ${skillText}`)
-}
-/** Multi-step chains that cite parent evidence keep the long cap (bounded below; allows non-decreasing sec/turn up to 34 turns). */
-export const CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS = 120_000
-export const CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS = 180_000
-/** Proportional wall-clock bounds for multi-hop `chain` / continuation workers (180s–210s). */
-export const MULTI_HOP_CHAIN_MIN_WALL_CLOCK_MS = 180_000
-export const MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS = 210_000
-export const MULTI_HOP_CHAIN_DEFAULT_WALL_CLOCK_MS = 210_000
-export const MULTI_HOP_CHAIN_WALL_CLOCK_SHARE = 0.30
-/** Settlement buffer for multi-hop `chain` workers (`max(wall - 25s, wall * 0.82)`). */
-export const MULTI_HOP_CHAIN_SETTLEMENT_BUFFER_MS = 25_000
-export const MULTI_HOP_CHAIN_SETTLEMENT_SHARE = 0.82
 /** A provider generation longer than this is recorded as a stall turn (flag threshold). */
 export const PROVIDER_STALL_TURN_MS = 10_000
 
@@ -2580,237 +1711,6 @@ export interface AssignmentStepDescriptor {
   multiStep?: boolean
   /** Explicit multi-hop chain override. */
   multiHopChain?: boolean
-}
-
-export interface AssignmentRunPolicy {
-  baseMaxTurns: number
-  /** Optional explicit wall-clock floor/hint (legacy callers/tests); live dispatch derives wall-clock directly from `maxTurns`. */
-  baseWallClockMs?: number
-  /** Overall run wall-clock duration in ms (scales multi-hop chain budgets proportionally). */
-  runDurationMs?: number
-  /** Single-step wall cap (default {@link SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS}). */
-  singleStepWallClockMs?: number
-  /** Explicit run-level wall-clock override (e.g. deterministic rotation tests). */
-  wallClockOverrideMs?: number
-}
-
-export interface AssignmentBudgetInput {
-  /** Endpoint templates the step names (see `stepMentionedRoutes`). */
-  routes: readonly string[]
-  /** Upstream evidence the step cites (`dependsOnFactIds`; the chain signal). */
-  parentEvidenceIds: readonly string[]
-  dependsOnStepIds: readonly string[]
-  /** Race / cross-persona / multi-step evidence work (see `isMultiStepAssignment`). */
-  multiStep?: boolean
-  /** True when the step is a multi-hop `chain` or hop-continuation step (`isMultiHopChainStep`). */
-  multiHopChain?: boolean
-  /** Overall run wall-clock duration in ms (scales multi-hop chain budgets proportionally). */
-  runDurationMs?: number
-  baseMaxTurns: number
-  baseWallClockMs: number
-  singleStepWallClockMs?: number
-}
-
-export interface AssignmentBudget {
-  kind: 'single_step' | 'chain'
-  budgetClass?: AssignmentBudgetClass
-  maxTurns: number
-  wallClockMs: number
-  /** Wall-clock settlement threshold in ms (multi-hop uses `max(wall - 25s, wall * 0.82)`). */
-  wallClockSettlementMs?: number
-  /** Turn at which the hard settlement nudge fires (N-2). */
-  settlementTurn: number
-}
-
-/**
- * Resolve when the worker settlement nudge fires — delegates to the single authoritative
- * `wallClockSettlementMs` formula in `agent-prompts.ts` so dispatch, runner, and session
- * share one wall-clock settlement schedule.
- */
-export function resolveWorkerSettlementMs(wallClockMs: number, isMultiHop: boolean): number {
-  return wallClockSettlementMs(wallClockMs, isMultiHop)
-}
-
-/** Classify a step descriptor into its canonical budget tier (`single_step` | `multi_step` | `multi_hop_chain`). */
-export function classifyAssignmentBudgetClass(step: AssignmentStepDescriptor): AssignmentBudgetClass {
-  if (step.budgetClass) return step.budgetClass
-  const parentFactIds = step.parentEvidenceIds ?? step.dependsOnFactIds ?? []
-  const depStepIds = step.dependsOnStepIds ?? []
-  const isMultiHop = step.multiHopChain === true
-    || (step.multiHopChain !== false && isMultiHopChainStep({
-      title: step.title ?? '',
-      hypothesis: step.hypothesis,
-      category: step.category,
-      skills: step.skills,
-      dependsOnFactIds: parentFactIds,
-      dependsOnStepIds: depStepIds,
-    }))
-  if (isMultiHop) return 'multi_hop_chain'
-  const isMultiStep = step.multiStep === true
-    || parentFactIds.length > 0
-    || depStepIds.length > 0
-    || (step.multiStep !== false && isMultiStepAssignment({
-      title: step.title,
-      hypothesis: step.hypothesis,
-      category: step.category,
-      skills: step.skills,
-    }))
-  return isMultiStep ? 'multi_step' : 'single_step'
-}
-
-/**
- * Single pure authoritative budget resolver (Move O5 / R2-19): derives turn and wall-clock budgets
- * inside one calculator bounded by `intentLeaseMs` and run budgets so seconds-per-turn is
- * non-decreasing as `maxTurns` grows across `single_step`, `multi_step`, and `multi_hop_chain`.
- */
-export function resolveAssignmentBudget(
-  stepDescriptor: AssignmentStepDescriptor,
-  runPolicy: AssignmentRunPolicy,
-): AssignmentBudget & { budgetClass: AssignmentBudgetClass } {
-  const budgetClass = classifyAssignmentBudgetClass(stepDescriptor)
-  const baseTurns = Math.max(4, Math.floor(runPolicy.baseMaxTurns))
-  const explicitBaseWall = typeof runPolicy.baseWallClockMs === 'number'
-    && Number.isFinite(runPolicy.baseWallClockMs)
-    && runPolicy.baseWallClockMs > 0
-    ? Math.max(20_000, Math.round(runPolicy.baseWallClockMs))
-    : undefined
-  const leaseWallCeilingMs = Math.floor(intentLeaseMs * 0.85)
-  const overrideWall = typeof runPolicy.wallClockOverrideMs === 'number'
-    && Number.isFinite(runPolicy.wallClockOverrideMs)
-    && runPolicy.wallClockOverrideMs > 0
-    ? Math.max(1, Math.min(leaseWallCeilingMs, Math.floor(runPolicy.wallClockOverrideMs)))
-    : undefined
-
-  const singleCap = Math.max(
-    30_000,
-    Math.min(
-      SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
-      leaseWallCeilingMs,
-      Math.round(runPolicy.singleStepWallClockMs ?? SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS),
-    ),
-  )
-  // Integer ms/turn floors guarantee `wallClockMs / maxTurns` never decreases as `maxTurns` grows
-  // across single_step (8..18) -> multi_step (20..34) -> multi_hop_chain (20..34).
-  const singleStepMinRateMs = Math.floor(singleCap / SINGLE_STEP_ASSIGNMENT_MAX_TURNS)
-  const multiStepMinRateMs = Math.max(
-    Math.ceil(singleCap / SINGLE_STEP_ASSIGNMENT_MAX_TURNS),
-    Math.ceil(CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS / MULTI_STEP_ASSIGNMENT_MIN_TURNS),
-  )
-
-  if (budgetClass === 'multi_hop_chain') {
-    const maxTurns = Math.max(20, Math.min(34, baseTurns))
-    const proportionalWall = typeof runPolicy.runDurationMs === 'number'
-      && Number.isFinite(runPolicy.runDurationMs)
-      && runPolicy.runDurationMs > 0
-      ? Math.min(
-          MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS,
-          Math.max(MULTI_HOP_CHAIN_MIN_WALL_CLOCK_MS, Math.floor(runPolicy.runDurationMs * MULTI_HOP_CHAIN_WALL_CLOCK_SHARE)),
-        )
-      : MULTI_HOP_CHAIN_DEFAULT_WALL_CLOCK_MS
-    const computedWall = Math.min(
-      leaseWallCeilingMs,
-      MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS,
-      Math.max(proportionalWall, maxTurns * multiStepMinRateMs),
-    )
-    const wallClockMs = overrideWall ?? computedWall
-    return {
-      kind: 'chain',
-      budgetClass,
-      maxTurns,
-      wallClockMs,
-      wallClockSettlementMs: resolveWorkerSettlementMs(wallClockMs, true),
-      settlementTurn: Math.max(1, maxTurns - 2),
-    }
-  }
-
-  if (budgetClass === 'multi_step') {
-    const parentFactIds = stepDescriptor.parentEvidenceIds ?? stepDescriptor.dependsOnFactIds ?? []
-    const depStepIds = stepDescriptor.dependsOnStepIds ?? []
-    const citesUpstream = parentFactIds.length > 0 || depStepIds.length > 0
-    const maxTurns = citesUpstream
-      ? Math.max(20, Math.min(34, baseTurns))
-      : Math.max(MULTI_STEP_ASSIGNMENT_MIN_TURNS, Math.min(MULTI_STEP_ASSIGNMENT_MAX_TURNS, baseTurns))
-    const turnDerivedWall = Math.max(CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS, maxTurns * multiStepMinRateMs)
-    const desiredWall = explicitBaseWall !== undefined
-      ? Math.max(turnDerivedWall, explicitBaseWall)
-      : turnDerivedWall
-    const computedWall = Math.min(leaseWallCeilingMs, CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS, desiredWall)
-    const wallClockMs = overrideWall ?? computedWall
-    return {
-      kind: 'chain',
-      budgetClass,
-      maxTurns,
-      wallClockMs,
-      wallClockSettlementMs: resolveWorkerSettlementMs(wallClockMs, false),
-      settlementTurn: Math.max(1, maxTurns - 2),
-    }
-  }
-
-  const maxTurns = Math.max(8, Math.min(SINGLE_STEP_ASSIGNMENT_MAX_TURNS, baseTurns))
-  const turnDerivedSingleWall = maxTurns >= SINGLE_STEP_ASSIGNMENT_MAX_TURNS
-    ? singleCap
-    : maxTurns * singleStepMinRateMs
-  const computedSingleWall = explicitBaseWall !== undefined
-    ? Math.min(singleCap, explicitBaseWall, turnDerivedSingleWall)
-    : turnDerivedSingleWall
-  const wallClockMs = overrideWall ?? Math.min(leaseWallCeilingMs, computedSingleWall)
-  return {
-    kind: 'single_step',
-    budgetClass,
-    maxTurns,
-    wallClockMs,
-    wallClockSettlementMs: resolveWorkerSettlementMs(wallClockMs, false),
-    settlementTurn: Math.max(1, maxTurns - 2),
-  }
-}
-
-/** Backwards-compatible wrapper over {@link resolveAssignmentBudget}. */
-export function resolveWorkerWallClockMs(
-  step: Pick<DispatchLaneStep, 'title' | 'hypothesis' | 'category' | 'skills' | 'dependsOnStepIds' | 'dependsOnFactIds'>,
-  runDurationMs?: number,
-  options: { singleStepWallClockMs?: number } = {},
-): number {
-  const singleCap = Math.max(
-    30_000,
-    Math.min(SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS, Math.round(options.singleStepWallClockMs ?? SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS)),
-  )
-  return resolveAssignmentBudget(
-    {
-      title: step.title,
-      hypothesis: step.hypothesis,
-      category: step.category,
-      skills: step.skills,
-      dependsOnFactIds: step.dependsOnFactIds,
-      dependsOnStepIds: step.dependsOnStepIds,
-      multiHopChain: isMultiHopChainStep(step),
-      multiStep: false,
-    },
-    {
-      baseMaxTurns: SINGLE_STEP_ASSIGNMENT_MAX_TURNS,
-      baseWallClockMs: singleCap,
-      runDurationMs,
-      singleStepWallClockMs: singleCap,
-    },
-  ).wallClockMs
-}
-
-/** Backwards-compatible wrapper over {@link resolveAssignmentBudget}. */
-export function planAssignmentBudget(input: AssignmentBudgetInput): AssignmentBudget {
-  return resolveAssignmentBudget(
-    {
-      routes: input.routes,
-      parentEvidenceIds: input.parentEvidenceIds,
-      dependsOnStepIds: input.dependsOnStepIds,
-      multiStep: input.multiStep === true,
-      multiHopChain: input.multiHopChain === true,
-    },
-    {
-      baseMaxTurns: input.baseMaxTurns,
-      baseWallClockMs: input.baseWallClockMs,
-      runDurationMs: input.runDurationMs,
-      singleStepWallClockMs: input.singleStepWallClockMs,
-    },
-  )
 }
 
 /** Nearest-rank percentile (0 for an empty sample). */
@@ -3285,12 +2185,8 @@ export interface RunOrchestrationState {
   plannerCompletedAtLastRound?: number
   plannerEvidenceFrontier?: { confirmed: number; primitives: number }
   frontierController?: FrontierWaveController
-  frontierDispatcher?: FrontierDispatcher
-  invariantsSeeded: boolean
-  wave1InvariantChainsPromoted: boolean
   plannerSeenCausalEdges?: Set<string>
   quarantinedOrigins?: Map<string, QuarantinedOriginRecord>
-  repoOriginMappings?: ServiceOriginMapping[]
   stepIds?: Set<string>
   runLifecycleUnsub?: () => void
   // Auth / lab / floor / vault / trace
@@ -3349,8 +2245,6 @@ export function createRunOrchestrationState(runId: string): RunOrchestrationStat
   return {
     runId,
     plannerDirty: false,
-    invariantsSeeded: false,
-    wave1InvariantChainsPromoted: false,
     startedLabRun: false,
     agenticLaneStopping: false,
     verificationDraining: false,
@@ -3483,7 +2377,6 @@ export class RunOrchestrationStateStore {
     try { state.runLifecycleUnsub?.() } catch { /* ignore */ }
     if (state.stepIds && hooks?.onStepIds) hooks.onStepIds(state.stepIds)
     if (state.detLeadConsumedIds && hooks?.onDetLeadConsumedIds) hooks.onDetLeadConsumedIds(state.detLeadConsumedIds)
-    state.frontierDispatcher?.clearStepMeta()
     this.byRun.delete(runId)
     return true
   }

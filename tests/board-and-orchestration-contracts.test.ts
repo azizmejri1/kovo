@@ -28,7 +28,7 @@ import {
   WarmSpecialistController,
 } from '../src/server/board-tools.ts'
 import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from '../src/server/discovery/graph/program-graph.ts'
-import { CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS, CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS, evaluateDispatchStop, Execution, isMultiStepAssignment, MULTI_STEP_ASSIGNMENT_MAX_TURNS, MULTI_STEP_ASSIGNMENT_MIN_TURNS, planAssignmentBudget, REINVESTIGATION_CAP, ReinvestigationGuard } from '../src/server/execution.ts'
+import { evaluateDispatchStop, Execution, REINVESTIGATION_CAP, ReinvestigationGuard } from '../src/server/execution.ts'
 import { codeToRuntimeLead, DET_LEAD_CODE_SLICE_MAX_BYTES, seedCodeToRuntimeLeads } from '../src/server/graph-leads.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES,
@@ -37,11 +37,6 @@ import {
   buildAssignmentBriefPacket,
   measureAssignmentBriefBytes,
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
-import {
-  resolveAssignmentBudget,
-  SINGLE_STEP_ASSIGNMENT_MAX_TURNS,
-  SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { detLeadsFromParentFacts } from '../src/server/runtime/agent/agent-session.ts'
 import type { Store } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
@@ -381,16 +376,6 @@ describe('agentic evidence brief, det_lead derivation, and step budgets', () => 
     }))
     assert.ok(detLeadsFromParentFacts(many).length <= 10)
   })
-
-  // ============================================================================
-  // 3. Turn / wall budgets
-  // ============================================================================
-
-  test('single-step turn and wall budgets are derived from resolveAssignmentBudget', () => {
-    const single = resolveAssignmentBudget({ budgetClass: 'single_step' }, { baseMaxTurns: SINGLE_STEP_ASSIGNMENT_MAX_TURNS })
-    assert.equal(single.maxTurns, SINGLE_STEP_ASSIGNMENT_MAX_TURNS)
-    assert.equal(single.wallClockMs, SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS)
-  })
 })
 
 // Consolidated from tests/v7-brief-slice.test.ts.
@@ -586,67 +571,6 @@ describe('white-box brief slice and diminishing-returns precision guard', () => 
   })
 
   // ============================================================================
-  // 7. Turn cap: single-step is 18 (raised from 12 after the held-out turn-limit audit); race/multi-step/chain get 20–30
-  // ============================================================================
-
-  test('race and multi-step assignments get 20–30 turns; single-step stays bounded at 18', () => {
-    const single = planAssignmentBudget({
-      routes: ['/api/items/:id'],
-      parentEvidenceIds: [],
-      dependsOnStepIds: [],
-      baseMaxTurns: 25,
-      baseWallClockMs: 160_000,
-    })
-    assert.equal(single.kind, 'single_step')
-    assert.equal(single.maxTurns, SINGLE_STEP_ASSIGNMENT_MAX_TURNS)
-    assert.equal(single.wallClockMs, SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS)
-
-    const race = planAssignmentBudget({
-      routes: ['/api/orders/:id'],
-      parentEvidenceIds: [],
-      dependsOnStepIds: [],
-      multiStep: true,
-      baseMaxTurns: 25,
-      baseWallClockMs: 160_000,
-    })
-    assert.equal(race.kind, 'chain', 'multi-step keeps the long wall cap')
-    assert.ok(race.maxTurns >= MULTI_STEP_ASSIGNMENT_MIN_TURNS && race.maxTurns <= MULTI_STEP_ASSIGNMENT_MAX_TURNS)
-    assert.ok(race.maxTurns >= 20, 'a 20–29 turn race worker is no longer truncated at 12')
-    assert.ok(race.wallClockMs >= CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS)
-    assert.ok(race.wallClockMs <= CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS)
-    assert.equal(race.settlementTurn, race.maxTurns - 2)
-
-    const chain = planAssignmentBudget({
-      routes: ['/a', '/b'],
-      parentEvidenceIds: ['fact-1'],
-      dependsOnStepIds: [],
-      baseMaxTurns: 40,
-      baseWallClockMs: 200_000,
-    })
-    assert.equal(chain.kind, 'chain')
-    assert.ok(chain.maxTurns >= 20 && chain.maxTurns <= 34)
-    assert.ok(chain.wallClockMs <= CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS)
-
-    assert.equal(isMultiStepAssignment({ skills: ['bola-idor-race'] }), true)
-    assert.equal(isMultiStepAssignment({
-      title: 'det_lead upgrade · authz_matrix PATCH /v3/admin/users/:id',
-      skills: ['bola-idor-race', 'false-positive-elimination'],
-    }), false)
-    assert.equal(isMultiStepAssignment({ title: 'Cross-persona BOLA/IDOR matrix' }), true)
-    assert.equal(isMultiStepAssignment({ title: 'det_lead upgrade · authz_matrix PATCH /v3/admin/users/:id', category: 'broken-access-control' }), false)
-    assert.equal(
-      isMultiStepAssignment({
-        title: 'det_lead upgrade · sqli_boolean POST /api/orders/:id',
-        hypothesis: 'Reproduce it and chain it into a higher-impact finding.',
-        category: 'injection',
-        skills: ['injection-sqli-nosqli', 'false-positive-elimination'],
-      }),
-      false,
-      'det_lead prose mentioning "chain" is still a single-step assignment',
-    )
-  })
-
-  // ============================================================================
   // 7b. Provider-stall metrics exposure
   // ============================================================================
 
@@ -689,21 +613,6 @@ describe('Tier-A multi-hop dispatch and proof grounding', () => {
 
   const ORIGIN = 'https://realism4.convert.test'
   const ADMIN_ROUTE = 'PATCH /v3/admin/users/:id'
-
-  async function approvedRun(storage: Store) {
-    const setup = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 3, budgetRequests: 900 })
-    storage.updateRun(setup.runId, { phase: 'investigation', status: 'running' })
-    const run = storage.run(setup.runId)
-    const worker = storage.makeWorker(run, 'investigation', run.candidates[0], 'v7 realism4 fixture', 'exercise 4-hop conversion', {
-      sourceOrigins: [ORIGIN],
-    })
-    const assignment = storage.updateWorker(worker.id, { status: 'running', lease: randomUUID() })!
-    return { runId: setup.runId, run: storage.run(setup.runId), assignment }
-  }
-
-  function internals(execution: Execution): Record<string, any> {
-    return execution as unknown as Record<string, any>
-  }
 
   function adminSlice(): CodeDataflowSlice {
     return {
@@ -794,56 +703,6 @@ describe('Tier-A multi-hop dispatch and proof grounding', () => {
     assert.ok(measureAssignmentBriefBytes(text) <= 900)
     assert.equal(packet.proofObligation, undefined)
     assert.equal(packet.code?.route, ADMIN_ROUTE, 'the dataflow slice survives the reduction ladder')
-  })
-
-  test('assignmentBriefForStep grounds a code-slice step in the exact route and sink chain', async t => {
-    const { storage } = makeStore(t, 'kovo-v7-realism4-brief-')
-    const { run, runId, assignment } = await approvedRun(storage)
-    const execution = new Execution(storage)
-    t.after(() => execution.stop())
-
-    internals(execution).seedCodeToRuntimeLeads(run, assignment, [adminHypothesis()])
-    const fact = storage.listFacts(runId, { includeTainted: false, limit: 20 })
-      .find(entry => entry.data?.hypothesisId === 'hyp-realism4-admin')!
-
-    const brief = internals(execution).reconPlanner.assignmentBriefForStep({
-      run: storage.run(runId),
-      step: {
-        id: 'step-realism4',
-        title: `det_lead upgrade · authz_matrix ${ADMIN_ROUTE}`,
-        hypothesis: 'Reproduce the privileged-route signal and submit a verified proof.',
-        category: 'broken-access-control',
-        dependsOnFactIds: [fact.id],
-        dependsOnStepIds: [] as string[],
-      },
-      targetOrigins: [ORIGIN],
-      personas: [
-        { handle: 'mono-alice', roleLabel: 'member (tenant-alpha)' },
-        { handle: 'mono-bob', roleLabel: 'member (tenant-beta)' },
-      ],
-      parentFacts: [fact],
-      confirmed: [],
-      detLeads: [],
-      maxTurns: 18,
-    }) as string | undefined
-
-    assert.ok(brief, 'the brief is rendered')
-    assert.ok(measureAssignmentBriefBytes(brief!) <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
-    const packet = JSON.parse(brief!) as {
-      proofObligation?: {
-        route: string; params?: string[]; auth?: string; sink?: string; chain?: string
-        controlPersona?: string; variantPersona?: string; deliverable?: string
-      }
-    }
-    assert.equal(packet.proofObligation?.route, ADMIN_ROUTE)
-    assert.deepEqual(packet.proofObligation?.params, ['role'])
-    assert.equal(packet.proofObligation?.auth, 'unguarded')
-    assert.match(packet.proofObligation?.sink ?? '', /^db_query@.*user-repo\.ts/)
-    assert.match(packet.proofObligation?.chain ?? '', /controllers\/users\.ts:5/)
-    assert.equal(packet.proofObligation?.controlPersona, 'mono-alice')
-    assert.equal(packet.proofObligation?.variantPersona, 'mono-bob', 'variant prefers another tenant')
-    assert.match(packet.proofObligation?.deliverable ?? '', /kovo_verify\(prove_persisted_mutation\)/)
-    assert.match(packet.proofObligation?.deliverable ?? '', /proofGapReason/)
   })
 
   // ============================================================================

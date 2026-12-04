@@ -17,8 +17,6 @@
  *  4. R4-H-16: `exec-recon-planner.ts` invokes `synthesizeInvariantsInWorker` off the host event loop.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { test } from 'node:test'
 
 import {
@@ -40,10 +38,8 @@ import {
 import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution } from '../src/server/execution.ts'
 import { resolveRunSafetyBudgets } from '../src/server/run-safety-budgets.ts'
-import { closeSharedUntrustedComputePool } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
 import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
-import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
@@ -628,45 +624,3 @@ test('R4-H-13.3: a mutual-dependency cycle of pending steps is detected as perma
   assert.deepEqual(dispatchableReadySteps(preSteps), [])
 })
 
-// ============================================================================
-// 5. R4-H-16: Production caller contract (off-host worker)
-// ============================================================================
-
-test('R4-H-16: exec-recon-planner.ts uses synthesizeInvariantsInWorker', async t => {
-  t.after(async () => {
-    await closeSharedUntrustedComputePool()
-  })
-
-  // R4-H-16 static guard: exec-recon-planner.ts calls `synthesizeInvariantsInWorker`, never synchronous `synthesizeInvariants(`.
-  // W3-B move (scripts/path-moves.json) + W4-D shim retirement: the specifier names the canonical runtime/sandbox module.
-  const plannerSource = readFileSync(resolve(resolveCanonicalPath('src/server/exec-recon-planner.ts', loadRepoMoveLedger(resolve('.')))), 'utf8')
-  assert.match(plannerSource, /import\s*\{[^}]*\bsynthesizeInvariantsInWorker\b[^}]*\}\s*from\s*['"](?:\.\.\/)+runtime\/sandbox\/untrusted-compute-pool\.ts['"]/)
-  assert.match(plannerSource, /await\s+synthesizeInvariantsInWorker\s*\(/)
-  assert.doesNotMatch(plannerSource, /(?<!await\s+)\bsynthesizeInvariants\s*\(\s*\{/, 'exec-recon-planner.ts must not call synchronous synthesizeInvariants on host thread')
-
-  // R4-H-16 live worker-pool execution check through `seedCapabilityLedgerInvariants` in white-box mode.
-  const { storage } = makeStore(t, 'kovo-r4-h16-worker-')
-  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_A], tier: 2 })
-  const engine = new Execution(storage, { backend: stubBackend(), deterministicSweep: false })
-  t.after(() => engine.stop())
-  const { reconPlanner } = internals(engine)
-
-  const seeded = await reconPlanner.seedCapabilityLedgerInvariants(run, {
-    mode: 'white-box',
-    promoteWave1Chains: false,
-    sourceFiles: [
-      {
-        path: 'app/routes/orders.ts',
-        content: [
-          'import express from "express"',
-          'const router = express.Router()',
-          'router.get("/api/orders/:id", requireAuth, (req, res) => res.json({ id: req.params.id }))',
-          'router.delete("/api/orders/:id", (req, res) => res.json({ deleted: req.params.id }))',
-          'export default router',
-        ].join('\n'),
-      },
-    ],
-  })
-  assert.equal(seeded.mode, 'white-box')
-  assert.ok(seeded.synthesis, 'white-box seedCapabilityLedgerInvariants must return synthesis from UntrustedComputePool worker')
-})
