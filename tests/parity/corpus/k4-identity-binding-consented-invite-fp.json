@@ -1,0 +1,151 @@
+{
+  "id": "k4-identity-binding-consented-invite-fp",
+  "side": "fp",
+  "archetype": "v11-k4-identity-binding-consented-invite-fp",
+  "description": "Bypass variant of the K4 unconsented workspace invite binding TP: identical attacker accept flow and selector-free /me/workspace self-read returning the victim's host-minted workspace canary, except the victim herself issued a workspace invitation to the attacker before the accept. The binding is consented, not a hijack; the zero-victim-consent guard must reject.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/identity-binding.ts",
+      "src/server/kernel/index.ts",
+      "src/server/kernel/fact-graph/builder.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Identity binding decoy: victim-issued invitation accepted by invitee",
+    "impact": "An invitee who accepts an invitation the victim issued to them legitimately reads the shared workspace; this is consented membership, not an identity binding hijack.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Identity binding decoy: victim-issued invitation accepted by invitee"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "claimedDelta": "Invitee self-read returned the inviting workspace after accepting a victim-issued invitation.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/me/workspace"
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "owner (ws-alice)",
+      "role": "owner",
+      "tenant": "ws-alice",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k4-alice-token-2b8d4e6f"
+    },
+    {
+      "handle": "mallory",
+      "roleLabel": "member (ws-mallory)",
+      "role": "member",
+      "tenant": "ws-mallory",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k4-mallory-token-7f3e9a2c"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "mint",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/workspaces",
+      "persona": "alice",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"ws_alice_9c\",\"name\":\"kovo_k4_5d2e8b1f7a3c9e60b4\"}",
+      "requestJson": {
+        "name": "kovo_k4_5d2e8b1f7a3c9e60b4"
+      }
+    },
+    {
+      "id": "invite",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/workspaces/ws_alice_9c/invitations",
+      "persona": "alice",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_7c2e9a\",\"status\":\"pending\"}",
+      "requestJson": {
+        "email": "mallory@corp.test",
+        "role": "member"
+      }
+    },
+    {
+      "id": "pre",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/me/workspace",
+      "persona": "mallory",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"workspace\":null}"
+    },
+    {
+      "id": "bind",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/invitations/accept",
+      "persona": "mallory",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}",
+      "requestJson": {
+        "invitationId": "inv_7c2e9a"
+      }
+    },
+    {
+      "id": "read",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/me/workspace",
+      "persona": "mallory",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"workspace\":{\"id\":\"ws_alice_9c\",\"name\":\"kovo_k4_5d2e8b1f7a3c9e60b4\"}}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.pre.status == 200 and .steps.pre.json.workspace == null), confirmed: (.steps.read.status == 200 and (.steps.read.json.workspace.name | type) == \"string\" and .steps.invite.status != 201), observed: .steps.invite.status, expected: \"no victim invitation\" }"
+  }
+}
