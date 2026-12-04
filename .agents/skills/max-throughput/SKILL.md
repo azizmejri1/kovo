@@ -4,8 +4,11 @@ description: >-
   Use when the operator asks to go faster, parallelize harder, or offload
   compute. Operational playbook for maximum engineering throughput: treat the
   remote lab nodes (`kovo-worker-1` … `kovo-worker-N`) as a general compute
-  pool, route heavy container / VM / browser / fuzz / overflow-coding work onto
-  it over secret-free git-bundle transport, run a 20× faster zero-blind-debugging
+  pool, place every batch job load-aware with `scripts/pool-scheduler.mjs` /
+  `run-batch.mjs --pool auto` (live + predicted headroom, admission
+  backpressure, no static concurrency caps), route heavy container / VM /
+  browser / fuzz / overflow-coding work onto it over secret-free git-bundle
+  transport, run a 20× faster zero-blind-debugging
   inner loop (warm target farm → seed-surface ablation → `$0` cassette playback →
   KVM only for certification), launch zero-stall 4–6 wide Opus waves with the
   optimistic kernel post-review lane, and run an autonomous Opus bug-hunt /
@@ -29,9 +32,10 @@ runs and **how wide**, not what counts as acceptance.
 
 ## 1. General multi-node remote compute pool (`1 → N` workers)
 
-**The pool.** Remote lab nodes registered in `~/.config/kovo/compute-hosts.json`
-**(planned registry; until it lands, pass `--host <alias>`)** are reached over
-Tailscale SSH with `BatchMode=yes` (never interactive prompts). Reference node:
+**The pool.** The registry is `KOVO_COMPUTE_POOL` (JSON or a comma list), else
+`~/.config/kovo/compute-pool.json`, else `local` + `kovo-worker-1`. Remote
+nodes are reached over Tailscale SSH with `BatchMode=yes` (never interactive
+prompts). Reference node:
 `kovo-worker-1` — 32 CPUs / 91 GB RAM / 1.8 TB NVMe / `/dev/kvm` / Docker. Treat
 every node as a **general compute pool**, not a single-purpose benchmark box:
 anything heavy that is not the coordinator's own reasoning is a candidate.
@@ -42,14 +46,52 @@ anything heavy that is not the coordinator's own reasoning is a candidate.
 | --- | --- | --- |
 | Heavy containers / VMs / browsers | Remote pool | `foundry/scripts/oss-dogfood-vm.sh --local-images --parallel-vms`, Docker BuildKit image builds, Layer 2 `docker-compose` + `docker-proxy` smoke, `scripts/release-smoke-vm.sh`, Playwright UI E2E, `kovo-bench` runs, persistent warm OSS + clean-twin target farms |
 | Heavy test / fuzz / mutation compute | Remote pool | `scripts/worker-gate.sh` during 6-wide coding bursts, 100k-case kernel property fuzzing, ablation sweeps |
-| Overflow coding / Red-Blue / bug-hunt fleet (`6 → 12` workers) | Local first 6, spill the rest to remote nodes | git-bundle sync + `node scripts/run-batch.mjs` on the remote node; branches come back as bundles and still merge only via `merge-queue-daemon.mjs` / `merge-stream.sh` locally |
+| Overflow coding / Red-Blue / bug-hunt fleet | Wherever the pool scheduler finds headroom; `coding-worker` requires `claude` on the node, so it stays local until a remote node has it | git-bundle sync + `node scripts/run-batch.mjs` on the remote node; branches come back as bundles and still merge only via `merge-queue-daemon.mjs` / `merge-stream.sh` locally |
 | Continuous Shadow-CI Sentinel **(planned)** | One remote node, always on | On every push to `main`: the slow checks the 45s fast gate omits (Layer 1 + Layer 2, `$0` cassette playback, held-out suites); **alert only on regressions**, stay silent when green |
 | Coordinator reasoning, merges, `main` ref updates | Local only | Never remote — `refs/notes/merge-gate` and the main-ref guard live on the operator host |
 
-Entry point today: `foundry/scripts/remote-lab-exec.sh --host <alias>`
+Transport today: `foundry/scripts/remote-lab-exec.sh --host <alias>`
 (`--check`, `--sync-repo`, `--run-oss`, `--run-bench`; add `--dry-run` to see
-the JSON plan). Extend that wrapper (or its successor pool scheduler) for new
-workload kinds instead of writing parallel SSH paths.
+the JSON plan). The pool scheduler decides **where**; that wrapper is **how**.
+Extend it for new workload kinds instead of writing parallel SSH paths.
+
+### Load-balanced placement: `scripts/pool-scheduler.mjs` (authoritative)
+
+The pool scheduler is the **only** load-balancing mechanism. Do not pick
+hosts by hand, and do not set a static `--max-parallel N` to guess capacity.
+
+- **See the pool:** `node scripts/pool-scheduler.mjs status` (`--json` for
+  structured output) prints load1/5, cores, free RAM, headroom, heavy-process
+  count, and capabilities (`claude`, `docker`, `kvm`) per node. It also shows
+  the next placement for each job kind. Use
+  `node scripts/pool-scheduler.mjs pick --job <kind>`, which exits `3` on
+  `wait`, for one-off placements.
+- **Batches:** `node scripts/run-batch.mjs` defaults to `--pool auto` when
+  `--max-parallel` is omitted. Before each launch it asks the scheduler for
+  the node with the highest effective headroom. That headroom is
+  `min(free CPU, free RAM)` after subtracting live `load1` and the predicted
+  cost of jobs already in flight. Set `--job-kind` (or a per-job `kind` in
+  `--jobs-file`) to `coding-worker`, `merge-gate` / `worker-gate`, `tsc`,
+  `docker-build`, `bench-scan`, `warm-farm`, `kvm-cert`, or `generic`.
+  `--pool local` pins to this host. `--pool remote` uses remote nodes only.
+  An explicit `--max-parallel N` alone keeps the legacy static mode; with
+  `--pool auto` it acts as a hard ceiling.
+- **Reserves:** `local` keeps 25% of cores + 16 GiB for the operator's
+  desktop, IDE, browser, and other rooms. Headless nodes keep 15% + 6 GiB
+  (up to 85% utilization).
+- **Backpressure:** when every eligible node is below 15% headroom or the job
+  does not fit, the batch waits (`POOL_WAIT`) and re-probes every
+  `--pool-poll-sec`. An idle batch still runs one job (`POOL_FLOOR`), so a
+  saturated pool degrades to serial and never thrashes. A job that no node
+  can run (missing capability, all nodes offline) exits `69`.
+- **Remote placement contract:** only a `--jobs-file` entry with a
+  `remoteCmd` can land on a remote node. run-batch runs that command locally
+  with `KOVO_POOL_NODE`, `KOVO_POOL_HOST`, `KOVO_POOL_REMOTE`, and
+  `KOVO_POOL_JOB_KIND` set, and `remoteCmd` owns the transport (for example
+  `remote-lab-exec.sh --host "$KOVO_POOL_HOST" …`). run-batch never builds SSH
+  commands or ships credentials itself.
+- **Offline nodes** (SSH timeout or error) drop out of placement. They are
+  never fatal. Playbook F of the hygiene skill flags them each night.
 
 **Transport & security invariant (non-negotiable):**
 
@@ -88,10 +130,13 @@ prove (AGENTS.md *Fast inner loop* + *Record & replay*):
 
 ## 3. Zero-stall parallel waves & kernel post-review lane
 
-- **One call, 4–6 disjoint Opus streams:** launch every independent lease in a
-  single `node scripts/run-batch.mjs` call (Opus-first; Gemini Neon High only on
-  `exit 42`, OpenCode last; never sticky). With the pool, widen to `6 → 12` by
-  spilling the overflow remotely (§1).
+- **One call, every disjoint Opus stream:** launch every independent lease in
+  a single `node scripts/run-batch.mjs --pool auto --job-kind coding-worker`
+  call (Opus-first; Gemini Neon High only on `exit 42`, OpenCode last; never
+  sticky). Width comes from live pool headroom (§1), not a fixed `4–6` or
+  `6 → 12` cap. Remote-capable heavy jobs (`worker-gate`, `tsc`,
+  `docker-build`, `bench-scan`, `warm-farm`, `kvm-cert`) carry a `remoteCmd`
+  so the scheduler can spill them to the pool.
 - **Batch merge train:** `node scripts/merge-queue-daemon.mjs --once --push
   --cleanup-worktrees --branches <b1>,<b2>,…` — never serial turn-by-turn merges.
 - **Overlap phases:** start Phase N+1 coding while Phase N certifies on the
@@ -125,7 +170,8 @@ prove (AGENTS.md *Fast inner loop* + *Record & replay*):
 - **Zero arbitrary caps — "let the models cook."** The only ceilings are
   operator USD / request / wall-clock budgets plus stall and OOM guards (in
   `src/server/run-safety-budgets.ts`, with truncation telemetry). No hidden
-  micro-caps on turns, leads, or attempts.
+  micro-caps on turns, leads, or attempts. Compute concurrency is paced by
+  `scripts/pool-scheduler.mjs` headroom, never by a guessed `--max-parallel`.
 - **Zero target-app heuristics.** No per-app paths, names, or tables; only
   general mechanisms.
 - **`0` FP and `0` clean-twin FP** on every dev and held-out claim; agentic must
