@@ -20,7 +20,7 @@ import { isV10LeadMarketEnabled } from './spend-controller.ts'
 import type { NamedSecret } from '../redact.ts'
 import type { ResourceSampleRow } from '../resource-harvest.ts'
 import { computeV9DeadlineMs, type V9WebSocketTransport } from './live-adapters.ts'
-import { createV9DurableTranscriptWriter, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
+import { createV9DurableTranscriptWriter, recordPipelineTurns, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
 import { runOption7V9Engine } from './option7-coordinator.ts'
 import { hydratePersonaLedgerFromStorage, PersonaObjectLedger } from './persona-object-ledger.ts'
 import { renderPersonaWorldState } from './prompt-views.ts'
@@ -382,7 +382,8 @@ async function runNativeWhiteBoxPlan(
   allowedOrigins: readonly string[],
   allowedPersonas: readonly string[],
   routes: Option7EngineDeps['routes'],
-  runtimeServerActions?: readonly RuntimeServerAction[],
+  runtimeServerActions: readonly RuntimeServerAction[] | undefined,
+  turnDriver: NonNullable<Option7EngineDeps['turnDriver']>,
 ): Promise<{ readonly hypotheses: readonly CodeAuditHypothesis[]; readonly workflowPlans: readonly WorkflowPlan[]; readonly obligations: readonly DataAccessObligation[] }> {
   let stats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
   // Discovered live routes let multi-repo `<owner>/<repo>` roots bind to their live origin by path overlap.
@@ -399,7 +400,7 @@ async function runNativeWhiteBoxPlan(
     ...(liveRoutes.length > 0 ? { liveRoutes } : {}),
     ...(runtimeServerActions && runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
     ...(budgetUsd !== undefined ? { budgetUsd } : {}),
-    turnDriver: seam.v9TurnDriver!,
+    turnDriver,
     ...(seam.repoBash ? { repoBash: seam.repoBash } : {}),
     ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
     onPlanStats: s => { stats = s },
@@ -619,6 +620,27 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
   const routes = seam.routes ?? routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 }))
   const principals = seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? [])
   const repoDir = typeof seam.v9RepoDir === 'string' && seam.v9RepoDir.trim().length > 0 ? seam.v9RepoDir.trim() : null
+  // The durable transcript opens BEFORE the white-box pre-pass: its LLM turns are billed run turns too, so they must be
+  // durable (turnsUsed > 0 => durableTranscriptTurns > 0) even when the pre-pass consumes the run before the engine starts.
+  const transcript = openV9Transcript(seam, runRef.id)
+  try {
+    return await runV9EngineWithTranscript(seam, runRef, startedAt, routes, principals, repoDir, transcript)
+  } finally {
+    await transcript?.close()
+  }
+}
+
+async function runV9EngineWithTranscript(
+  seam: V9Option7ExecutionSeam, runRef: V9Option7RunRef, startedAt: number, routes: Option7EngineDeps['routes'], principals: Option7EngineDeps['principals'],
+  repoDir: string | null, transcript: V9DurableTranscriptWriter | null,
+): Promise<{ result: Option7RunResult; codeAuditHypothesesCount: number }> {
+  const recordedOnTurn = composeOnTurn(transcript, seam.onTurn)
+  const prePass = recordPipelineTurns(seam.v9TurnDriver!, {
+    handledBy: 'whitebox_prepass', onTurn: recordedOnTurn,
+    onObserverError: note => { try { seam.storage.event(runRef.id, 'v9.option7.transcript_error', note.slice(0, 300), {}) } catch { /* ignore */ } },
+  })
+  // Engine turn numbers continue after the pre-pass turns so the worker's `turnsUsed` stays monotone.
+  const onTurn: Option7EngineDeps['onTurn'] = recordedOnTurn && (record => recordedOnTurn({ ...record, turnsExecuted: record.turnsExecuted + prePass.turns() }))
   let precomputedAuthXRay: AuthXRayReport | null = null
   if (repoDir && !seam.signal?.aborted) {
     try {
@@ -636,7 +658,7 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
     const wbPlan = await runNativeWhiteBoxPlan(
       seam, runRef.id, repoDir, precomputedAuthXRay,
       resolveAllowedOriginsForPlan(seam, routes), resolveAllowedPersonasForPlan(seam, principals), routes,
-      runtimeServerActions,
+      runtimeServerActions, prePass.driver,
     )
     plannedHypotheses = wbPlan.hypotheses
     plannedWorkflowPlans = wbPlan.workflowPlans
@@ -646,8 +668,6 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
   const codeAuditHypotheses = seam.codeAuditHypotheses ?? [...plannedHypotheses, ...storedHypotheses]
   const workflowPlans = seam.workflowPlans ?? plannedWorkflowPlans
   const dataAccessObligations = seam.dataAccessObligations ?? plannedObligations
-  const transcript = openV9Transcript(seam, runRef.id)
-  const onTurn = composeOnTurn(transcript, seam.onTurn)
   const runBudget = resolveV9RunBudget(seam, runRef.id, startedAt)
   const shouldStop = composeV9ShouldStop(seam)
   const ownsCatalog = !seam.wireCatalog
@@ -708,6 +728,5 @@ async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7Ru
     return { result, codeAuditHypothesesCount: codeAuditHypotheses.length }
   } finally {
     if (ownsCatalog) unregisterRunWireCatalog(runRef.id)
-    await transcript?.close()
   }
 }

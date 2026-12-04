@@ -685,7 +685,8 @@ describe('Track E1: 3-tier priority failover, streak-1 429 cooldown & Morph burs
       assert.equal(summary.providerBreakdown['OpenCode Go DeepSeek V4.1 Flash'].inputTokens, 2_000)
       assert.equal(summary.providerBreakdown['OpenCode Go DeepSeek V4.1 Flash'].cachedInputTokens, 1_600)
       assert.ok(Math.abs(summary.providerBreakdown['OpenCode Go DeepSeek V4.1 Flash'].cacheHitRate - 0.8) < 1e-9)
-      assert.equal(summary.providerBreakdown['OpenCode Go DeepSeek V4.1 Flash'].costUsd, 0)
+      // v11: a zero-rated DeepSeek V4.1 Flash alias bills at the published Flash token rates (never `$0` for billed tokens).
+      assert.ok(summary.providerBreakdown['OpenCode Go DeepSeek V4.1 Flash'].costUsd > 0, 'zero-rated Flash-family tokens must record non-zero USD spend')
       assert.ok(summary.providerBreakdown['OpenRouter DeepSeek V4.1 Flash'])
       assert.equal(summary.providerBreakdown['OpenRouter DeepSeek V4.1 Flash'].calls, 1)
       assert.equal(summary.providerBreakdown['OpenRouter DeepSeek V4.1 Flash'].inputTokens, 2_000)

@@ -8,6 +8,10 @@
  * zero progress, or the operator run budget (USD / requests / deadline), abort, or host stop fires. Byte truncation of
  * tool results and of the transcript is the only size bound (OOM guard, never a work cap).
  *
+ * Streaming (v11 no-waterfall): every lead / observation a hunter turn accepts is emitted through `onLead` /
+ * `onObservation` the moment it lands (not at hunter exit), and the domain topology through `onManifest`, so the Lead
+ * Market drains and live-verifies leads in parallel while the hunters keep cooking in the background.
+ *
  * Also provides:
  *   - `applyReachabilitySkeptic`: a recall-biased pass that drops a lead ONLY when it is provably dead / test-only
  *     (handler lives under test/fixture/story paths AND binds to no live operation), rebinding loose operation keys.
@@ -130,6 +134,8 @@ export interface HunterSessionSummary {
   readonly observationsRetained: number
   readonly stopReason: HunterStopReason
   readonly error?: string
+  /** First streaming-sink failure (the hunt continues; the lead is still returned in the final result). */
+  readonly streamError?: string
 }
 
 /** Execute one hunter source-tool action (host-side, repo-jailed); returns the tool result JSON/text. */
@@ -150,6 +156,12 @@ export interface MultiLensHuntInput {
   readonly signal?: AbortSignal
   readonly shouldStop?: () => string | null
   readonly lenses?: readonly HunterLensId[]
+  /** Streaming sink: each fresh `operationKey`-bound lead, emitted on the hunter turn that accepted it. */
+  readonly onLead?: (lead: ExecutableLeadInput) => void
+  /** Streaming sink: each fresh unbound code observation, emitted on the hunter turn that accepted it. */
+  readonly onObservation?: (observation: CodeObservation) => void
+  /** Topology stream: the deterministic manifest at hunt start, re-emitted once the authz lens adds model evidence. */
+  readonly onManifest?: (manifest: DomainTopologyManifest) => void
 }
 
 export interface MultiLensHuntResult {
@@ -157,10 +169,13 @@ export interface MultiLensHuntResult {
   readonly observations: readonly CodeObservation[]
   readonly summaries: readonly HunterSessionSummary[]
   readonly topology: DomainTopologyManifest
+  /** First `onManifest` sink failure (isolated; the hunt continued). */
+  readonly manifestStreamError?: string
 }
 
 const VALID_ORACLES: ReadonlySet<string> = new Set(['authz', 'oob', 'browser', 'redirect', 'state_conservation', 'crypto', 'injection', 'script_proof'])
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
+const errText = (err: unknown, max: number): string => (err instanceof Error ? err.message : String(err)).slice(0, max)
 const clip = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, max)}\n[host] truncated ${text.length - max} char(s) (byte guard); request a narrower slice for the rest.`)
 
 /** Parse `submit_specialist_leads` actions into leads / observations (shared by hunters and the sibling re-hunter). */
@@ -267,8 +282,10 @@ function stopReasonOf(input: Pick<MultiLensHuntInput, 'signal' | 'shouldStop' | 
 async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, toolNames: readonly string[]): Promise<{ leads: ExecutableLeadInput[]; observations: CodeObservation[]; summary: HunterSessionSummary }> {
   const leads: ExecutableLeadInput[] = [], observations: CodeObservation[] = []
   const personas = input.principals.map(p => p.id), seq = { n: 0 }, leadKeys = new Set<string>(), sourceGuard = createSourceCallBudgetState()
-  let turns = 0, sourceCalls = 0, stallRefusals = 0, stallTurns = 0, stopReason: HunterStopReason = 'settled', error: string | undefined
-  const summary = (): HunterSessionSummary => ({ lensId: spec.lensId, turns, sourceCalls, stallRefusals, leadsEmitted: leads.length, observationsRetained: observations.length, stopReason, ...(error ? { error } : {}) })
+  let turns = 0, sourceCalls = 0, stallRefusals = 0, stallTurns = 0, stopReason: HunterStopReason = 'settled', error: string | undefined, streamError: string | undefined
+  const summary = (): HunterSessionSummary => ({ lensId: spec.lensId, turns, sourceCalls, stallRefusals, leadsEmitted: leads.length, observationsRetained: observations.length, stopReason, ...(error ? { error } : {}), ...(streamError ? { streamError } : {}) })
+  /** Isolate a streaming sink: a throwing consumer never ends the hunt (first failure is surfaced in the summary). */
+  const emit = <T>(sink: ((item: T) => void) | undefined, item: T): void => { if (!sink) return; try { sink(item) } catch (err) { streamError ??= errText(err, 160) } }
   if (!input.turnDriver) { stopReason = 'no_driver'; return { leads, observations, summary: summary() } }
   const messages: ContextMessage[] = [{ role: 'system', content: spec.systemPrompt }, { role: 'user', content: spec.brief }]
   for (;;) {
@@ -277,8 +294,11 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
     let actions: readonly InvestigatorAction[]
     try {
       actions = await input.turnDriver({ asset: spec.asset, branchId: `hunter_${spec.sessionId}`, turn: turns + 1, messages: [...messages], toolNames, role: 'tactical' })
-    } catch (err) { stopReason = 'driver_error'; error = (err instanceof Error ? err.message : String(err)).slice(0, 180); break }
+    } catch (err) { stopReason = 'driver_error'; error = errText(err, 180); break }
     turns += 1
+    // Cancelled / budget-stopped while the turn was in flight: never execute its actions against a finished run.
+    const postTurnStop = stopReasonOf(input)
+    if (postTurnStop !== null) { stopReason = postTurnStop; break }
     const offered = actions.filter(a => toolNames.includes(a.tool))
     if (offered.length === 0) { stopReason = 'no_tool_calls'; break }
     let progress = false, settled = false
@@ -289,8 +309,8 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
       if (action.tool === 'submit_specialist_leads') {
         const parsed = parseHunterLeadActions(spec.sessionId, spec.defaults, [action], personas, input.allowedOrigins[0], seq)
         let fresh = 0, freshObs = 0
-        for (const l of parsed.leads) { const k = `${l.operationKey}|${l.vulnClass}|${l.targetOracle}`; if (!leadKeys.has(k)) { leadKeys.add(k); leads.push(l); fresh += 1 } }
-        for (const o of parsed.observations) { const k = `obs|${o.vulnClass}|${o.handlerFileLine ?? ''}|${o.summary ?? ''}`; if (!leadKeys.has(k)) { leadKeys.add(k); observations.push(o); freshObs += 1 } }
+        for (const l of parsed.leads) { const k = `${l.operationKey}|${l.vulnClass}|${l.targetOracle}`; if (!leadKeys.has(k)) { leadKeys.add(k); leads.push(l); fresh += 1; emit(input.onLead, l) } }
+        for (const o of parsed.observations) { const k = `obs|${o.vulnClass}|${o.handlerFileLine ?? ''}|${o.summary ?? ''}`; if (!leadKeys.has(k)) { leadKeys.add(k); observations.push(o); freshObs += 1; emit(input.onObservation, o) } }
         if (fresh > 0 || freshObs > 0) progress = true
         result = JSON.stringify({ ok: true, accepted: fresh, observations: freshObs, duplicates: parsed.leads.length + parsed.observations.length - fresh - freshObs })
       } else if (action.tool === 'complete') {
@@ -303,7 +323,7 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
         } else {
           sourceCalls += 1; progress ||= slot.repeatCount === 1
           try { result = input.executeSourceTool ? await input.executeSourceTool(spec.sessionId, action) : JSON.stringify({ ok: false, errorCode: 'SOURCE_TOOLS_UNAVAILABLE' }) } catch (err) {
-            result = JSON.stringify({ ok: false, errorCode: 'SOURCE_TOOL_ERROR', message: (err instanceof Error ? err.message : String(err)).slice(0, 160) })
+            result = JSON.stringify({ ok: false, errorCode: 'SOURCE_TOOL_ERROR', message: errText(err, 160) })
           }
         }
       }
@@ -318,19 +338,35 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
   return { leads, observations, summary: summary() }
 }
 
-/** Run the 5 class-agnostic Flash hunters in parallel (deterministic topology manifest always produced). */
+/**
+ * Run the 5 class-agnostic Flash hunters in parallel (deterministic topology manifest always produced). Leads stream
+ * through `onLead` as each hunter turn accepts them; the returned result is the complete, de-duplicated record.
+ */
 export async function runMultiLensHunters(input: MultiLensHuntInput): Promise<MultiLensHuntResult> {
   const offeredSource = input.executeSourceTool ? (input.sourceToolNames ?? []).filter(t => HUNTER_SOURCE_TOOL_NAMES.includes(t)) : []
   const toolNames = [...offeredSource, ...HUNTER_CONTROL_TOOL_NAMES]
   const lenses = HUNTER_LENSES.filter(l => !input.lenses || input.lenses.includes(l.id))
+  const manifestOf = (authzLeads: readonly ExecutableLeadInput[]): DomainTopologyManifest => buildDomainTopologyManifest({ routes: input.routes, principals: input.principals, authzLeads })
+  let manifestStreamError: string | undefined
+  const emitManifest = (m: DomainTopologyManifest): void => { if (!input.onManifest) return; try { input.onManifest(m) } catch (err) { manifestStreamError ??= errText(err, 160) } }
+  emitManifest(manifestOf([]))
+  let authzModelTouched = false
+  const authzInput: MultiLensHuntInput = {
+    ...input,
+    onLead: lead => {
+      input.onLead?.(lead)
+      // The manifest only changes when the authz lens first contributes model evidence (source flips to deterministic+model).
+      if (!authzModelTouched) { authzModelTouched = true; emitManifest(manifestOf([lead])) }
+    },
+  }
   const perLens = await Promise.all(lenses.map(lens => runHunterSession({
     sessionId: lens.id, lensId: lens.id, systemPrompt: lens.systemPrompt, brief: renderHuntBrief(lens, input, toolNames),
     defaults: { vulnClass: lens.defaultVulnClass, oracle: lens.defaultOracle }, asset: hunterAsset(lens.id, lens.title, input),
-  }, input, toolNames)))
+  }, lens.id === 'authz_tenancy_sessions' ? authzInput : input, toolNames)))
   const leads = perLens.flatMap(r => r.leads)
   return {
-    leads, observations: perLens.flatMap(r => r.observations), summaries: perLens.map(r => r.summary),
-    topology: buildDomainTopologyManifest({ routes: input.routes, principals: input.principals, authzLeads: perLens[lenses.findIndex(l => l.id === 'authz_tenancy_sessions')]?.leads ?? [] }),
+    leads, observations: perLens.flatMap(r => r.observations), summaries: perLens.map(r => r.summary), ...(manifestStreamError ? { manifestStreamError } : {}),
+    topology: manifestOf(perLens[lenses.findIndex(l => l.id === 'authz_tenancy_sessions')]?.leads ?? []),
   }
 }
 
