@@ -92,7 +92,7 @@ export function checkOperationIdentity(root: string): { violations: OperationIde
   return { violations, missing }
 }
 
-function main(argv: readonly string[]): number {
+export function main(argv: readonly string[]): number {
   if (argv.includes('--help')) {
     process.stdout.write('Usage: node scripts/check-operation-identity.ts [--root <dir>] [--json]\n')
     return 0
