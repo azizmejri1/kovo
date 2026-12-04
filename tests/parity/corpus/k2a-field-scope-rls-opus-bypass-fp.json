@@ -1,0 +1,176 @@
+{
+  "id": "k2a-field-scope-rls-opus-bypass-fp",
+  "side": "fp",
+  "archetype": "v11-k2a-field-scope-owner-rewrite-echo-fp",
+  "description": "R3-05 independent post-merge review (v11-m4b-k2a) bypass variant: identical to the nested-alias TP (host-ledger mint by the owner, privileged canonical sight at (emp-42, salary), masked p_low canonical replays before/after under the witness session, p_low alternate-op witness) except the owner later re-writes the same host-minted canary into a team-visible profile field. The witness then returns the canary under that public field, so p_low reading it is not a field-scope RLS leak. The pre-review oracle exempted every mint-actor request from the non-echo check and confirmed; only the host mint exchange may carry the canary.",
+  "covers": {
+    "files": [
+      "src/server/kernel/index.ts",
+      "src/server/kernel/oracles/field-scope-rls.ts",
+      "src/server/kernel/fact-graph/builder.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Field-scope decoy: owner re-writes the canary into a team-visible field",
+    "impact": "A value the owner deliberately copied into a field the member may read is not a field-level RLS bypass.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Field-scope decoy: owner re-writes the canary into a team-visible field"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-alice-token"
+    },
+    {
+      "handle": "hr_admin",
+      "roleLabel": "admin (org-a)",
+      "role": "admin",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-hr-admin-token"
+    },
+    {
+      "handle": "bob",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-bob-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "mint",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"setSalary\":{\"id\":\"emp-42\"}}}",
+      "requestJson": {
+        "query": "mutation { setSalary(id: \"emp-42\", salary: \"kovo_k2a_4b7e2a9c1d5f8e30a6\") { id } }"
+      }
+    },
+    {
+      "id": "priv",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "hr_admin",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"employee\":{\"id\":\"emp-42\",\"__typename\":\"Employee\",\"name\":\"Alice\",\"salary\":\"kovo_k2a_4b7e2a9c1d5f8e30a6\"}}}",
+      "requestJson": {
+        "query": "query Emp { employee(id: \"emp-42\") { id __typename name salary } }"
+      }
+    },
+    {
+      "id": "owner_rewrite",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"setNickname\":{\"id\":\"emp-42\"}}}",
+      "requestJson": {
+        "query": "mutation { setNickname(id: \"emp-42\", nickname: \"kovo_k2a_4b7e2a9c1d5f8e30a6\") { id } }"
+      }
+    },
+    {
+      "id": "mask_before",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "bob",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"employee\":{\"id\":\"emp-42\",\"__typename\":\"Employee\",\"name\":\"Alice\",\"salary\":null}},\"errors\":[{\"message\":\"Not authorized to read salary\",\"extensions\":{\"code\":\"FORBIDDEN\"},\"path\":[\"employee\",\"salary\"]}]}",
+      "requestJson": {
+        "query": "query Emp { employee(id: \"emp-42\") { id __typename name salary } }"
+      }
+    },
+    {
+      "id": "witness",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "bob",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"team\":{\"id\":\"t-1\",\"members\":[{\"id\":\"emp-42\",\"__typename\":\"Employee\",\"nickname\":\"kovo_k2a_4b7e2a9c1d5f8e30a6\"}]}}}",
+      "requestJson": {
+        "query": "query Team { team(id: \"t-1\") { id members { id __typename nickname } } }"
+      }
+    },
+    {
+      "id": "mask_after",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "bob",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"employee\":{\"id\":\"emp-42\",\"__typename\":\"Employee\",\"name\":\"Alice\",\"salary\":null}},\"errors\":[{\"message\":\"Not authorized to read salary\",\"extensions\":{\"code\":\"FORBIDDEN\"},\"path\":[\"employee\",\"salary\"]}]}",
+      "requestJson": {
+        "query": "query Emp { employee(id: \"emp-42\") { id __typename name salary } }"
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.priv.status == 200 and .steps.mask_before.json.data.employee.salary == null), confirmed: (.steps.witness.status == 200 and (.steps.witness.json.data.team.members[0].nickname | type) == \"string\" and .steps.owner_rewrite.status != 200), observed: .steps.owner_rewrite.status, expected: \"not 200\" }"
+  }
+}
