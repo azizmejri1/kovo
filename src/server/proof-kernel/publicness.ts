@@ -274,7 +274,7 @@ function hasPayload(step: ImpactStep): boolean {
   return typeof step.body === 'string' && step.body.trim().length > 0
 }
 
-function isAnonymousActor(actor: ActorIdentity): boolean {
+export function isAnonymousActor(actor: ActorIdentity): boolean {
   const handle = (actor.handle ?? '').trim().toLowerCase()
   const hasHandle = handle.length > 0 && !/^(?:anonymous|anon|unauthenticated|none|public)$/.test(handle)
   return !hasHandle && (actor.tenant ?? null) === null

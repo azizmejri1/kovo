@@ -718,6 +718,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
         "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
@@ -744,6 +745,7 @@
         "assessPublicness"
       ],
       "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
         "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
@@ -845,7 +847,6 @@
         "src/server/kernel/fact-graph/builder.ts::buildEvidenceFactGraph",
         "src/server/kernel/fact-graph/predicates.ts::evaluateFactGraphPredicate",
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
-        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
         "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
     },

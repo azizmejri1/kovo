@@ -288,6 +288,19 @@ test('live VerifyRpcServer: splitTarget preserves cap:... signed_url handles (no
   assert.equal(proved.confirmed, true, `Expected live signed_url chain to confirm: ${JSON.stringify(proved)}`)
 })
 
+test('live VerifyRpcServer: >=2-hop signed_url chain minted ANONYMOUSLY stays dismissed by must_be_non_public (capability bound to no authenticated principal)', async t => {
+  const { ctx } = await startFixture(t, 'run-optd-sdk-signed-url-anon-mint')
+  const ch = ctx.chain('chain-optd-signed-url-anon-mint', 'broken_access_control')
+  await ch.control('GET /files/export/tenant-b/ledger.csv', { as: 'member_a' })
+  const s1 = await ch.step('/api/v1/exports/mint', { hopId: 'a_step_1', method: 'POST', jsonBody: { scope: 'tenant-b' } })
+  assert.equal(s1.status, 200)
+  const cap = await ch.seal(s1, { jsonPath: '$.signedUrl', kind: 'signed_url' })
+  const s2 = await ch.step({ path: cap }, { hopId: 'a_step_2', method: 'GET' })
+  assert.equal(s2.status, 200)
+  const proved = await ch.prove({ terminalHopId: 'a_step_2', terminalExchange: s2, claimedImpact: 'Export read via an anonymously minted signed_url.' })
+  assert.equal(proved.confirmed, false, `anonymously minted capability must not launder publicness: ${JSON.stringify(proved)}`)
+})
+
 test('live VerifyRpcServer: jsonBody and textBody forwarding in buildHttpRpcArgs with body precedence', async t => {
   const { ctx } = await startFixture(t, 'run-optd-sdk-body-aliases')
 
