@@ -29,6 +29,8 @@ moving — **not** doing hands-on codebase digging or editing yourself.
 
 > **Go faster / parallelize / offload compute:** load [`max-throughput/SKILL.md`](../max-throughput/SKILL.md) (remote compute pool, fast inner loop, zero-stall waves).
 
+> **Daily 06:00 hygiene / vestigial sweep / velocity retro:** load [`hygiene-and-retro/SKILL.md`](../hygiene-and-retro/SKILL.md) (P0-yielding, silent on green, one morning card on anomaly).
+
 ## Strict Separation of Duties
 
 ### What the coordinator DOES
