@@ -31,7 +31,9 @@ import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices } from './source-tools.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress, renderSourceCapNudge, SOURCE_CALL_TOOLS, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
 import { OPTION7_BRANCH_STALL_TURNS, OPTION7_UNBUDGETED_BRANCH_TURN_BACKSTOP } from '../run-safety-budgets.ts'
-import type { DomainTopologyManifest, HunterSessionSummary } from './multi-lens-hunters.ts'
+import { buildDomainTopologyManifest, type DomainTopologyManifest, type HunterSessionSummary } from './multi-lens-hunters.ts'
+import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
+import { isV11WorldBuilderEnabled, materializeDomainState, renderMaterializedWorldDigest, type MaterializedWorld, type WorldCredentialSecret } from './domain-state-materializer.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
 import { executeInvestigatorAction, isRunStopError, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
@@ -39,6 +41,8 @@ export interface EngineHttpRequest {
   readonly origin: string; readonly method: string; readonly path: string
   readonly headers: Readonly<Record<string, string>>; readonly query?: Readonly<Record<string, string>>
   readonly body?: string; readonly principalId?: string; readonly capabilityId?: string
+  /** v11 Stage 0.5 World Builder setup traffic: provenance-only, never violation evidence (absent => probe/control traffic). */
+  readonly arm?: 'setup'
 }
 export interface EngineHttpResponse {
   readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>
@@ -122,6 +126,8 @@ export interface Option7EngineDeps {
   /** V10-P2 (default-OFF `KOVO_V10_MATRIX_SWEEP`) deterministic path/ID matrix inputs; absent keeps the engine byte-identical. */
   readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null; readonly workflowPlans?: readonly import('./workflow-synthesizer.ts').WorkflowPlan[]; readonly matrixSweepEnabled?: boolean; readonly onMatrixConfirmed?: (outcome: import('../verify/inline/matrix-tenancy-corroborator.ts').MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
   readonly initialWorldState?: string; readonly renderWorldState?: (() => string) | null // live Persona World State, re-read every turn
+  /** v11 Stage 0.5 World Builder (default-OFF `KOVO_V11_WORLD_BUILDER`); `credentialProvenance` receives derived-credential lineage (run-scoped store when absent). */
+  readonly worldBuilderEnabled?: boolean; readonly credentialProvenance?: CredentialProvenanceStore | null
 }
 
 /** Retired Wave-2 continuation stats (kept for result-shape compatibility; Lead Market owns continuation). */
@@ -154,6 +160,7 @@ export interface Option7RunResult {
   readonly busStats: EvidenceBusStats; readonly turnsExecuted: number; readonly notes: readonly string[]; readonly wave2?: Option7Wave2Stats
   readonly leadMarket?: LeadMarketSnapshot; readonly spendController?: SpendControllerTelemetry; readonly matrixSweep?: MatrixSweepResult
   readonly hunters?: { readonly summaries: readonly HunterSessionSummary[]; readonly topology: DomainTopologyManifest; readonly skepticDropped: number; readonly siblingLeadsEnqueued: number; readonly closedLoopPasses: number }
+  readonly world?: MaterializedWorld
 }
 
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
@@ -213,6 +220,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly verifiedExchangeIds = new Set<string>(); private readonly hostExchangeIds = new Map<string, string>()
   private readonly mintedValues = new Set<string>(); private readonly hunterAssets = new Map<string, CrownJewelAsset>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
+  readonly credentialProvenance: CredentialProvenanceStore; private worldResult?: MaterializedWorld; private worldDigest = ''
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0; private worldStateFailed = false
   private readonly emitTurn = createTurnEmitter(() => this.deps.onTurn, note => this.notes.push(note))
 
@@ -222,7 +230,7 @@ class Option7Engine implements Option7ToolContext {
     if (deps.negativeCache !== undefined && deps.negativeCache !== null && !(deps.negativeCache instanceof NegativeKnowledgeCache)) {
       throw new TypeError('Option 7 deps.negativeCache must be a NegativeKnowledgeCache instance (fail-closed).')
     }
-    this.allowedOrigins = normalizeApprovedOrigins(deps)
+    this.allowedOrigins = normalizeApprovedOrigins(deps); this.credentialProvenance = deps.credentialProvenance ?? new CredentialProvenanceStore()
     this.hasSourceTools = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
     const baseTools = !this.hasSourceTools ? BASE_TOOL_NAMES : deps.repoBash ? REPO_BASH_TOOL_NAMES : WHITEBOX_TOOL_NAMES
     this.activeToolNames = deps.oracleHandlers ? [...baseTools, ...ORACLE_TOOL_NAMES.filter(n => n !== 'code_graph' || (this.hasSourceTools && deps.oracleHandlers?.codeGraph))] : baseTools
@@ -266,6 +274,7 @@ class Option7Engine implements Option7ToolContext {
       }))
       this.liveRoutes = [...this.deps.routes, ...browserRoutes]; this.confirmedEndpoints.setKnownRoutes(this.liveRoutes)
       this.serviceOriginMap = correlateServiceOrigins({ allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report })
+      await this.runWorldBuilder()
       const matrixLeads = await this.runMatrixSweep()
       const assets = triageCrownJewelAssets({
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
@@ -727,7 +736,7 @@ class Option7Engine implements Option7ToolContext {
   }
   /** World state + confirmed digest: stable system prefix + changed live render as one trailing ephemeral user message. */
   private withLiveWorldState(messages: readonly ContextMessage[], into: 'system' | 'user', branchId?: string, asset?: CrownJewelAsset): readonly ContextMessage[] {
-    const initialWorldState = this.deps.initialWorldState ?? ''; let liveWorldState = initialWorldState; try { if (this.deps.renderWorldState) liveWorldState = this.deps.renderWorldState() } catch (err) { if (!this.worldStateFailed) { this.worldStateFailed = true; this.notes.push(`world state render failed (using initial snapshot): ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) } }
+    const initialWorldState = this.withWorldDigest(this.deps.initialWorldState ?? ''); let liveWorldState = initialWorldState; try { if (this.deps.renderWorldState) liveWorldState = this.withWorldDigest(this.deps.renderWorldState()) } catch (err) { if (!this.worldStateFailed) { this.worldStateFailed = true; this.notes.push(`world state render failed (using initial snapshot): ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) } }
     const confirmedDigest = into === 'user' || branchId === undefined || this.branchDigestVersion.get(branchId) !== this.confirmedEndpoints.version ? this.renderConfirmedDigest(asset) : ''
     return applyLiveWorldStateAndDigest({ messages, into, initialWorldState, liveWorldState, worldStateHeader: WORLD_STATE_HEADER, confirmedDigest })
   }
@@ -738,6 +747,30 @@ class Option7Engine implements Option7ToolContext {
       this.emitTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, turnsExecuted, entries }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE); return actions
     }
   }
+  /** Stage 0.5 World Builder: materialize personas / canary child DAGs / derived credentials from the domain topology (white-box only). */
+  private async runWorldBuilder(): Promise<void> {
+    if (!(this.deps.worldBuilderEnabled ?? isV11WorldBuilderEnabled())) return
+    const manifest = this.hasSourceTools ? buildDomainTopologyManifest({ routes: this.liveRoutes, principals: this.deps.principals }) : null, adopted: string[] = []
+    try {
+      this.worldResult = await materializeDomainState({
+        manifest, routes: this.liveRoutes, principals: this.deps.principals, testPrincipalIds: this.allowedPrincipalIds(), allowedOrigins: this.allowedOrigins,
+        provenance: this.credentialProvenance, ...(this.deps.signal ? { signal: this.deps.signal } : {}), shouldStop: () => this.checkStopReason(),
+        onCredential: s => { const cap = this.adoptWorldCredential(s); if (cap) adopted.push(`- capability cap:${cap} -> persona ${s.personaId} (owner ${s.ownerPrincipalId}, tenant ${s.tenantId})`) },
+        transport: async req => { // setup-arm traffic: host-private raw capture, never recorded as evidence exchanges
+          const res = await this.deps.transport({ ...req }), raw = RAW_CAPTURES.get(res), body = raw?.body ?? res.bodyText, headers = raw?.headers ?? res.headers
+          return { status: res.status, exchangeId: res.exchangeId, ...(body !== undefined ? { bodyText: body } : {}), ...(headers ? { headers } : {}) }
+        } })
+    } catch (err) { if (isRunStopError(this, err)) throw err; this.notes.push(`world builder failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`); return }
+    const w = this.worldResult, digest = renderMaterializedWorldDigest(w)
+    this.worldDigest = digest && adopted.length > 0 ? `${digest}\n${adopted.join('\n')}` : digest
+    const detail = { personas: w.personas.length, canaryNodes: w.canaryDag.length, derivedCredentials: w.derivedCredentials.length, unsynthesizable: w.diagnostics.length, setupRequests: w.setupExchanges.length, ...(w.skippedReason ? { skippedReason: w.skippedReason } : {}), ...(w.stopReason ? { stopReason: w.stopReason } : {}) }
+    this.notes.push(`world builder: ${Object.entries(detail).map(([k, v]) => `${k}=${v}`).join(' ')}`); this.deps.onEvent?.('world_builder', 'Stage 0.5 World Builder materialized setup state', detail)
+  }
+  private adoptWorldCredential(s: WorldCredentialSecret): string | null {
+    if (this.mintedValues.has(s.value)) return null; this.mintedValues.add(s.value); const capabilityId = `cap${++this.capabilitySeq}`; this.vault.set(capabilityId, { value: s.value, transport: s.transport })
+    this.grid.recordCapability({ id: capabilityId, kind: s.kind, transport: s.transport, mintedOrigin: s.origin, mintedByExchangeId: s.mintedExchangeId, parentExchangeIds: [], ownerPrincipalId: s.ownerPrincipalId, ownerTenant: s.tenantId, valueDigest: valueDigest(s.value) }, s.value); return capabilityId
+  }
+  private withWorldDigest(state: string): string { return !this.worldDigest ? state : state.includes(WORLD_STATE_HEADER) ? `${state}\n${this.worldDigest}` : `${WORLD_STATE_HEADER}\n${state ? `${state}\n` : ''}${this.worldDigest}` }
   private checkStopReason(): string | null {
     if (this.deps.signal?.aborted) { this.notes.push('aborted via signal'); return 'aborted' }
     const reason = this.deps.shouldStop?.() ?? null; if (reason !== null) this.notes.push(`stopped: ${reason}`); return reason
@@ -758,7 +791,7 @@ class Option7Engine implements Option7ToolContext {
       circuitBreakerSnapshot: this.circuit.getSnapshot(), busStats: this.bus.getStats(),
       turnsExecuted: this.counts.turnsExecuted, notes: [...this.notes], wave2: { rounds: 0, slices: 0, turns: 0, turnCap: null, skippedReason: WAVE2_RETIRED_REASON, policyOnlyTurns: this.policyOnlyTurns },
       ...(this.leadMarketResult ? { leadMarket: this.leadMarketResult } : {}), ...(this.spendResult ? { spendController: this.spendResult } : {}), ...(this.matrixSweepResult ? { matrixSweep: this.matrixSweepResult } : {}),
-      ...(this.huntersResult ? { hunters: this.huntersResult } : {}),
+      ...(this.huntersResult ? { hunters: this.huntersResult } : {}), ...(this.worldResult ? { world: this.worldResult } : {}),
     }
   }
 }
