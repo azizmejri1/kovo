@@ -11,15 +11,13 @@ import { SKIP_HDR_NAMES, canonicalPathSegments, canonicalTenantOf, collectCitedR
 import { enforceAutoDagEdgesOnly, evaluateCompositeChainCompletenessGuard, isCredentialIssuanceSegments } from './kernel/support/conversion-guards.ts'
 import { HostFactLog } from './host-fact-log.ts'
 import { extractNextActionFlightData, nextActionHeadersAgree } from './core/http/next-flight.ts'
-import {
-  CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON, ZERO_DELTA_READBACK_REASON, canAllowCredentiallessRootWithoutAuthHop, collectMintedCapabilities,
+import { CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON, ZERO_DELTA_READBACK_REASON, canAllowCredentiallessRootWithoutAuthHop, collectMintedCapabilities,
   evaluateBaselineDisclosureInvariant, evaluateKernelInvariants, evaluateStateWitnessInvariant, hasBracketingBaselineDelta, isCredentiallessEntry,
   isDagMintedCredential, isReadOnlyDirectoryOrMetadataImpact, isReadbackBoundToTarget, isRefusedMutationReadbackUnattributed,
   isSyntheticSentinelCredentiallessEntry, isZeroDeltaPostMutationReadback, sha256Hex, signHostRecord, verifyDerivedCryptoBindingWitness,
   verifyHostRecordSignature, verifyStateTransitionWitness, isAnonEquivalentEntry, isHtmlDocumentEntry as ht,
 } from './kernel/invariants/index.ts'
-import {
-  decodeEntryRequest, decodeEntryResponse, effectiveProtocolControlStatus as effProtoStatus, evaluateVictimSetupIdorQualification,
+import { decodeEntryRequest, decodeEntryResponse, effectiveProtocolControlStatus as effProtoStatus, evaluateVictimSetupIdorQualification,
   findVictimSetupCandidate, isBoundProtocolSemanticDenial, isEntryReadOperation, isProtocolSucceedingEntry as isSuccProbe,
   isStructuredEnvelopeTransport, protocolControlArgsMatch, protocolOperationsAgree, type VictimSetupActorHelpers, type VictimSetupCandidate,
 } from './kernel/invariants/victim-setup-idor.ts'
@@ -156,8 +154,8 @@ const CONSUMED_STATE_RES: readonly RegExp[] = Object.freeze([
   /\b(?:nonce[_\s-]?(?:used|replayed|consumed)|invite[_\s-]?(?:redeemed|consumed|used)|state[_\s-]?(?:consumed|exhausted|finalized))\b/i,
 ])
 const CROSS_TENANT_CLASS_RES: readonly RegExp[] = Object.freeze([
-  /^(?:dual_tenant_abac|parser_cache_differential)$|dual[_-]?tenant|cross[_-]?tenant|tenant[_-]?(?:isolation|bleed|leak|export)|abac/i,
-  /cache[_-]?(?:bleed|poison|deception|diff|bypass)|export[_-]?(?:bypass|leak|disclosure)|presign|cwe[-_]?(?:444|639)|(?:^|[_-])(?:idor|bola)(?:[_-]|$)/i,
+  /(?:dual|cross)_?tenant|tenant_?(?:isolation|bleed|leak|export)|abac/i,
+  /cache_?(?:bleed|poison|deception|diff|bypass)|export_?(?:bypass|leak|disclosure)|presign|cwe_?(?:444|639)|(?:^|_)(?:idor|bola)(?:_|$)/i,
 ])
 const AUTH_LOGIC_CLS_RES: readonly RegExp[] = Object.freeze([ /(?:^|_)(?:auth|authentication|jwt|oauth|sso|token|session|stale|privilege)(?:_|$)/i,
   /(?:^|_)(?:unauthori[sz]ed|unapproved|maker_checker|mfa|login|password|credential)(?:_|$)/i,
@@ -266,7 +264,7 @@ function buildCanonicalAliasResolver(options: CompositeVerifyOptions, entries?: 
   const addGrp = (h: StrMaybe) => { const n = clean(h), k = n ? (flat.get(n) ?? n) : null; if (n && k) pushSet(grpH, k, n, [k]) }
   for (const [k, v] of flat.entries()) { addGrp(k); addGrp(v) }
   for (const h of [...Object.keys(options.personaRoleLabels ?? {}), ...(options.forbiddenShortcutPersonas ?? []),
-    ...(options.dualTenantAbacPersonas ?? []), ...(options.attackerPersonas ?? []), ]) addGrp(h)
+    ...(options.dualTenantAbacPersonas ?? []), ...(options.attackerPersonas ?? []) ]) addGrp(h)
   for (const [h, l] of Object.entries(options.personaRoleLabels ?? {})) {
     const n = clean(h), k = canonKey(h), t = l.trim(); if (n && t) ownLbls.set(n, t); if (k && t) pushSet(lblSets, k, t) }
   const grpLabels: Record<string, string> | undefined = lblSets.size ? Object.create(null) as Record<string, string> : options.personaRoleLabels
@@ -281,7 +279,7 @@ function buildCanonicalAliasResolver(options: CompositeVerifyOptions, entries?: 
       const ka = canonKey(probeActorOf(a, capIdx)), kb = canonKey(probeActorOf(b, capIdx)); return Boolean(ka && kb && ka === kb) },
     labelOf: (a: StrMaybe, rl?: StrOpt) => mergePersonaRoleLabel(grpLabels, canonKey(a), rl),
     ownLabelOf: (a: StrMaybe) => { const n = clean(a); return n ? (ownLbls.get(n) ?? null) : null },
-    tenantAliases: deriveHostTenantAliases(options.personaRoleLabels, options.tenantAliases, txKnown), }
+    tenantAliases: deriveHostTenantAliases(options.personaRoleLabels, options.tenantAliases, txKnown) }
 }
 type AliasResolver = ReturnType<typeof buildCanonicalAliasResolver>
 
@@ -305,8 +303,7 @@ function collectHeaderTokens(headers: Readonly<Record<string, unknown>> | null |
     for (const v of vals) { const t = v.trim(); if (!t) continue; out.add(t)
       const m = /^(?:Bearer|Basic|Token|ApiKey)\s+(.+)$/i.exec(t); if (m?.[1]) out.add(m[1].trim())
       if (t.includes('=')) for (const p of t.split(';')) { const eq = p.indexOf('='), sv = eq > 0 ? p.slice(eq + 1).trim() : ''; if (sv) out.add(sv) }
-      if ((t.startsWith('/') || /^https?:\/\//i.test(t)) && (t.includes('?') || t.includes('#'))) collectUrlParamTokens(t, out)
-    } }
+      if ((t.startsWith('/') || /^https?:\/\//i.test(t)) && (t.includes('?') || t.includes('#'))) collectUrlParamTokens(t, out) } }
 }
 function collectRequestLeaves(entry: Ex, leaves: Set<string>, mode: HdrMode = 'bind'): void {
   collectLeaves(entry.step.requestJson, leaves); collectHeaderTokens(entry.step.requestHeaders, leaves, mode)
@@ -325,8 +322,7 @@ function collectEntryDigests(entry: Ex, side: 'response' | 'request', allowedEch
     for (const leaf of leaves) if (isBindingLeafToken(leaf)) {
       const dig = sha256Hex(leaf); if (mode === 'exclude' || !ownReq.has(leaf) || allowedEchoDigests?.has(dig)) digests.add(dig) }
   } else { for (const d of entry.injectedRequestDigests ?? []) digests.add(d.toLowerCase())
-    collectRequestLeaves(entry, leaves, mode)
-    for (const leaf of leaves) if (isBindingLeafToken(leaf)) digests.add(sha256Hex(leaf)) }
+    collectRequestLeaves(entry, leaves, mode); for (const leaf of leaves) if (isBindingLeafToken(leaf)) digests.add(sha256Hex(leaf)) }
   return digests
 }
 
@@ -335,7 +331,7 @@ interface DagTopology { hopsById: Map<string, HopReceipt>; topoOrder: string[]; 
 }
 function indexTranscript(tx: HostSignedTranscript) { const allPolls = tx.asyncPollRecords ?? []
   return { entriesById: new Map((tx.entries ?? []).map(e => [e.exchangeId, e])), oobById: new Map((tx.oobEvents ?? []).map(o => [o.id, o])),
-    tracesById: new Map((tx.browserTraces ?? []).map(t => [t.id, t])), pollsById: new Map(allPolls.map(p => [p.id, p])), allPolls, }
+    tracesById: new Map((tx.browserTraces ?? []).map(t => [t.id, t])), pollsById: new Map(allPolls.map(p => [p.id, p])), allPolls }
 }
 type IndexedTranscript = ReturnType<typeof indexTranscript>
 function validateDagTopology(receipt: CompositeProofReceipt) {
@@ -361,13 +357,13 @@ function validateDagTopology(receipt: CompositeProofReceipt) {
   const orphan = receipt.hops.find(h => !reaches.has(h.hopId))
   if (orphan) return no(`Hop "${orphan.hopId}" does not reach terminalHopId.`)
   const cites: Array<['exchangeIds' | 'oobEventIds' | 'browserTraceIds', string, Set<string>]> = [
-    ['exchangeIds', 'Exchange', new Set()], ['oobEventIds', 'OOB event', new Set()], ['browserTraceIds', 'Browser trace', new Set()], ]
+    ['exchangeIds', 'Exchange', new Set()], ['oobEventIds', 'OOB event', new Set()], ['browserTraceIds', 'Browser trace', new Set()] ]
   for (const hop of receipt.hops) for (const [field, label, used] of cites) {
     for (const id of new Set(hop[field])) { if (used.has(id)) return no(`${label} "${id}" is cited by multiple hops.`); used.add(id) }
   }
   return { ...OK, dag: { hopsById: hops, topoOrder, roots, incomingByHop: inc } as DagTopology }
 }
-function verifyCitations( receipt: CompositeProofReceipt, extraEdges: readonly { kind: string; ablationExchangeIds?: StrArr; pollRecordId?: string }[],
+function verifyCitations(receipt: CompositeProofReceipt, extraEdges: readonly { kind: string; ablationExchangeIds?: StrArr; pollRecordId?: string }[],
   idx: IndexedTranscript, signingKey?: string,
 ): StrOpt { const { entriesById, oobById, tracesById, pollsById } = idx
   const chk = <T extends HostSignableRecord>(ids: StrArr, map: Map<string, T>, label: string): StrOpt => {
@@ -390,10 +386,10 @@ function verifyCitations( receipt: CompositeProofReceipt, extraEdges: readonly {
     ?? (ti.modeAFailureExchangeId ? chk([ti.modeAFailureExchangeId], entriesById, 'Mode-A failure') : null)
     ?? chkProof(ti.proofReceipt, 'terminal proofReceipt')
 }
-export function deriveSignedTerminalOrigin( receipt: CompositeProofReceipt,
+export function deriveSignedTerminalOrigin(receipt: CompositeProofReceipt,
   entries: readonly Pick<Ex, 'exchangeId' | 'origin' | 'step'>[] | ReadonlyMap<string, Pick<Ex, 'exchangeId' | 'origin' | 'step'>>,
 ): StrOpt { return resolveCompositeTerminalExchange(receipt, entries)?.origin?.trim() || null }
-export function verifyHopTargetsAgainstExchanges( receipt: CompositeProofReceipt, entriesById: ReadonlyMap<string, Ex>,
+export function verifyHopTargetsAgainstExchanges(receipt: CompositeProofReceipt, entriesById: ReadonlyMap<string, Ex>,
   tracesById?: ReadonlyMap<string, HostBrowserTrace>, oobById?: ReadonlyMap<string, HostOobEvent>,
 ): { ok: true } | { ok: false; reason: string } { const matchesEntry = (h: HopReceipt, e: Ex): StrOpt => {
     const diff = (what: string, a: unknown, field: string, b: unknown) => `${what} "${a}" disagrees with signed exchange "${e.exchangeId}" ${field} "${b}"`
@@ -460,17 +456,16 @@ function collectHopOutputs(hop: HopReceipt, idx: IndexedTranscript, allowedEchoD
     if (isFiniteTs(tr.timestampMs)) push(id, tr.timestampMs, tr.emittedCapabilities, new Set((tr.observedValueDigests ?? []).map(d => d.toLowerCase()))) }
   return out
 }
-function matchOrderedPair( outputs: readonly HopOutputEvent[], reqs: readonly Ex[],
+function matchOrderedPair(outputs: readonly HopOutputEvent[], reqs: readonly Ex[],
   matchOut: (o: HopOutputEvent) => boolean, matchReq: (r: Ex, o: HopOutputEvent) => boolean | 'out_of_order',
 ) { let outOfOrder = false
   for (const o of outputs) if (matchOut(o)) for (const r of reqs) { if (o.sourceId === r.exchangeId) continue
-    const hit = matchReq(r, o); if (!hit) continue
-    if (!isFiniteTs(r.timestampMs)) return { ok: false as const, outOfOrder: false, missingTs: r.exchangeId }
+    const hit = matchReq(r, o); if (!hit) continue; if (!isFiniteTs(r.timestampMs)) return { ok: false as const, outOfOrder: false, missingTs: r.exchangeId }
     if (hit === true && o.timestampMs <= r.timestampMs) return { ...OK, pair: { from: o.sourceId, to: r.exchangeId, tFrom: o.timestampMs, tTo: r.timestampMs } }
     outOfOrder = true }
   return { ok: false as const, outOfOrder }
 }
-function verifyValueBinding( base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'value_binding' }>,
+function verifyValueBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'value_binding' }>,
   fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript, dagMintedDigests?: StrSet,
 ): VerifiedEdgeResult { const allOut = collectHopOutputs(fromHop, idx, dagMintedDigests)
   const sealRec = edge.sourceExchangeId && edge.capabilityHandle ? idx.entriesById.get(edge.sourceExchangeId) : undefined
@@ -501,7 +496,7 @@ function verifyValueBinding( base: EdgeBase, edge: Extract<CausalEdgeBinding, { 
     ev.valueDigest = dig; ev.digestPair = m.pair }
   return edgeOk(base, 'Host-signed value_binding verified with monotonic timestamps.', ev)
 }
-function hasBoundToHopPollRecord( poll: HostAsyncPollRecord, toHop: HopReceipt, cid: string, idx: IndexedTranscript, isTermTo: boolean, notBeforeMs: number,
+function hasBoundToHopPollRecord(poll: HostAsyncPollRecord, toHop: HopReceipt, cid: string, idx: IndexedTranscript, isTermTo: boolean, notBeforeMs: number,
 ): boolean { const pollDigests = new Set((poll.observedValueDigests ?? []).map(d => d.toLowerCase()))
   for (const id of toHop.exchangeIds) { const e = idx.entriesById.get(id)
     if (!e || !isExecArm(e, isTermTo) || !is2xx(e.step.status) || !isFiniteTs(e.timestampMs) || e.timestampMs < notBeforeMs) continue
@@ -509,7 +504,7 @@ function hasBoundToHopPollRecord( poll: HostAsyncPollRecord, toHop: HopReceipt, 
   return toHop.oobEventIds.some(id => { const o = idx.oobById.get(id); return validPivotOob(o, cid) && o.receivedAtMs >= notBeforeMs })
     || toHop.browserTraceIds.some(id => { const t = idx.tracesById.get(id); return validPivotTrace(t, cid) && t.timestampMs >= notBeforeMs })
 }
-function verifyAsyncPivotBinding( base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'async_pivot_binding' }>, fromHop: HopReceipt, toHop: HopReceipt,
+function verifyAsyncPivotBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'async_pivot_binding' }>, fromHop: HopReceipt, toHop: HopReceipt,
   idx: IndexedTranscript, signingKey?: string, isTermTo = false,
 ): VerifiedEdgeResult { const cid = edge.correlationId, triggers: number[] = []
   for (const id of fromHop.exchangeIds) {
@@ -548,21 +543,21 @@ function verifyAsyncPivotBinding( base: EdgeBase, edge: Extract<CausalEdgeBindin
   }
   return edgeFail(base, `No converged async record in "${toHop.hopId}" matches "${cid}".`)
 }
-function verifyCausalEdge( base: EdgeBase, edge: CausalEdgeBinding, fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript,
+function verifyCausalEdge(base: EdgeBase, edge: CausalEdgeBinding, fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript,
   knownCaps: StrSet, dagMintedDigests: StrSet, capIdx: CapOriginIndex, termHopId: string, alias: AliasResolver, signingKey?: string,
 ): VerifiedEdgeResult { if (edge.kind === 'value_binding') return verifyValueBinding(base, edge, fromHop, toHop, idx, dagMintedDigests)
   if (edge.kind === 'derived_crypto_binding') { const w = verifyDerivedCryptoBindingWitness(edge, fromHop.hopId, toHop.hopId,
-      collectHopOutputs(fromHop, idx).filter(o => o.capabilities.has(edge.sourceCapabilityId)), toHop.exchangeIds.map(id => idx.entriesById.get(id)!),)
+      collectHopOutputs(fromHop, idx).filter(o => o.capabilities.has(edge.sourceCapabilityId)), toHop.exchangeIds.map(id => idx.entriesById.get(id)!))
     return w.ok ? edgeOk(base, w.reason, w.evidence) : edgeFail(base, w.reason) }
   if (edge.kind === 'state_transition_binding') {
     const w = verifyStateTransitionWitness({ edge, fromHop, toHop, termHopId, entriesById: idx.entriesById, dagDerivedCaps: knownCaps, actorOf,
       probeTenantOf: e => probeTenantOf(e, capIdx), resolveCapActor: c => capIdx.actorOf(c), isLoginCap: c => isLoginCap(c, capIdx),
-      sameCredIdentity: (a, b) => sameCredIdentity(a, b, capIdx), sameAccount: (a, b) => alias.sameAccount(a, b, capIdx), normRouteFam, })
+      sameCredIdentity: (a, b) => sameCredIdentity(a, b, capIdx), sameAccount: (a, b) => alias.sameAccount(a, b, capIdx), normRouteFam })
     return w.ok ? edgeOk(base, w.reason, w.evidence) : edgeFail(base, w.reason) }
   return verifyAsyncPivotBinding(base, edge, fromHop, toHop, idx, signingKey, toHop.hopId === termHopId)
 }
 
-function buildReceiptCtx( r: CompositeProofReceipt, dag: DagTopology, idx: IndexedTranscript, fl: HostFactLog, tx: HostSignedTranscript,
+function buildReceiptCtx(r: CompositeProofReceipt, dag: DagTopology, idx: IndexedTranscript, fl: HostFactLog, tx: HostSignedTranscript,
   opt: CompositeVerifyOptions, capIdx: CapOriginIndex, alias: AliasResolver, ves: VerifiedEdgeResult[],
 ) { const ti = r.terminalImpact, cls = normalizeTerminalVulnClass(r.terminalVulnClass), exMap = idx.entriesById
   const termHop = dag.hopsById.get(ti.terminalHopId)!, exOf = (id: string) => exMap.get(id)
@@ -592,7 +587,7 @@ function buildReceiptCtx( r: CompositeProofReceipt, dag: DagTopology, idx: Index
     authIn: (a: StrOpt, role: StrOpt, eff: StrMaybe, t: StrOpt) => hasAuthorityInTenant({ actor: a, role, roleLabel: eff }, t).authorized
       || Boolean(a && alias.handlesOf(a).some(h => h !== a && hasAuthorityInTenant({ actor: h, role, roleLabel: eff }, t).authorized)), markersOf,
     targetFor: (labels?: StrMap) => { const kt = knownTenants(labels)
-      return { kt, target: resolveHostTargetTenant([[termEx], ti.postChainReadbackExchangeIds.map(exOf)], e => markersOf(e, kt, mintedIds)) } }, }
+      return { kt, target: resolveHostTargetTenant([[termEx], ti.postChainReadbackExchangeIds.map(exOf)], e => markersOf(e, kt, mintedIds)) } } }
 }
 type ReceiptCtx = ReturnType<typeof buildReceiptCtx>
 
@@ -609,8 +604,7 @@ function collectCausalAdminPrimes(c: ReceiptCtx, targetK: string, adminTenants: 
             return Boolean(ex && is2xx(ex.step.status) && isFiniteTs(ex.timestampMs)
               && (!isFiniteTs(ev.tObserved) || ex.timestampMs <= ev.tObserved) && entryMatchesCorrelation(ex, ev.correlationId as string)) }) : []
       if (!srcs.length) continue
-      for (const s of srcs) srcIds.add(s)
-      if (!anc.has(ve.fromHopId)) { anc.add(ve.fromHopId); grew = true } } }
+      for (const s of srcs) srcIds.add(s); if (!anc.has(ve.fromHopId)) { anc.add(ve.fromHopId); grew = true } } }
   return new Set([...srcIds].filter(id => { const ex = c.exOf(id)
     if (!ex || c.termHopSet.has(id) || !isExecArm(ex) || !is2xx(ex.step.status) || c.alias.canonKey(c.actorOfCap(ex)) !== targetK
       || !isFiniteTs(ex.timestampMs) || (isFiniteTs(c.termEx?.timestampMs) && ex.timestampMs > c.termEx!.timestampMs!)) return false
@@ -632,8 +626,7 @@ function collectHostActorFacts(c: ReceiptCtx) { const { canonKey, tenantAliases 
   const addS = (m: Map<string, Set<string>>, k: string, v: string) => { const s = m.get(k) ?? new Set<string>(); s.add(v); m.set(k, s) }
   for (const e of c.exMap.values()) if (isNamedActor(actorOf(e))) {
     const er = lc(e.actorPrivilege ?? e.step.actor.role), k = canonKey(actorOf(e)); if (!k) continue
-    const et = canonicalTenantOf(lc(e.actorTenant ?? e.step.actor.tenant), tenantAliases)
-    if (et) addS(hostActorTenants, k, et)
+    const et = canonicalTenantOf(lc(e.actorTenant ?? e.step.actor.tenant), tenantAliases); if (et) addS(hostActorTenants, k, et)
     if (er) { addS(hostActorRoles, k, er); if (!et && hasAuthorityInTenant({ role: er }, null).authorized) hostGlobalActors.add(k) }
     if (e.actorRoleLabel && isGlobalRoleOrLabel(e.actorRoleLabel, null, Boolean(et))) hostGlobalActors.add(k)
     if (er && et) { const l = sm.get(k) ?? []; if (!l.some(x => x.role === er && x.tenant === et)) l.push({ role: er, tenant: et }); sm.set(k, l) } }
@@ -673,8 +666,7 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
     primeCache.set(targetK, res); return res }
   const acctHopsPinned = (a: StrOpt): boolean => { const k = canonKey(a), prof = profOf(a), primes = causalAdminPrimeIds(a)
     return Boolean(k) && primes.size > 0 && c.r.hops.every(h => h.exchangeIds.every(id => {
-      const ex = c.exOf(id); if (!ex || isCtrlArm(ex) || canonKey(c.actorOfCap(ex)) !== k) return true
-      if (!is2xx(ex.step.status)) return false
+      const ex = c.exOf(id); if (!ex || isCtrlArm(ex) || canonKey(c.actorOfCap(ex)) !== k) return true; if (!is2xx(ex.step.status)) return false
       const t = resolveHostTargetTenant([[ex]], markersOf)
       return t !== null && (t === termTargetTenant || (!c.termHopSet.has(id) && prof.adminTenants.has(t) && primes.has(id))) })) }
   const escSubjectLowPriv = (a: StrOpt): boolean => { const rawA = c.termEx ? actorOf(c.termEx) : null, effA = c.termEx ? c.actorOfCap(c.termEx) : null
@@ -702,8 +694,7 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
     const pr = profOf(a, r, rl), ef = labelFor(a, rl), hs = handlesOf(a), obsR = [...(hostActorRoles.get(k) ?? [])]
     if (pr.isMixedDual || hostGlobalActors.has(k) || isGlobalRoleOrLabel(rl, tg, true) || isGlobalRoleOrLabel(labelOf(a, rl), tg, true)
       || [a, r, ...hs, ...obsR].some(s => Boolean(s && (GLOBAL_PRIV_RE.test(s) || s.includes('*')))) || hs.some(h => inSet(dualAbacSet, h))) return false
-    const ht = hostActorTenants.get(k), at = ht?.size === 1 ? [...ht][0]! : ''
-    if (isBadTenant(at) || at === tg) return false
+    const ht = hostActorTenants.get(k), at = ht?.size === 1 ? [...ht][0]! : ''; if (isBadTenant(at) || at === tg) return false
     const rs = new Set([...(structMemb.get(k) ?? []).map(x => x.role), ...obsR, ...(r ? [lc(r)] : [])])
     if ([...rs].some(ro => ro !== 'owner' && ro !== 'admin' && hasAuthorityInTenant({ role: ro }, tg).scope === 'global')) return false
     if (!rs.has('owner') && !rs.has('admin') && !pr.adminTenants.has(at)) return false
@@ -719,8 +710,7 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
     const tg = isTermHop ? (e === c.termEx ? termTargetTenant : resolveHostTargetTenant([[e]], markersOf)) : termTargetTenant
     if (isBlockedByList(a)) return true
     if (crossOwnerOk(a, r, rl, tg)) return false
-    const prof = profOf(a, r, rl)
-    if (prof.alwaysForbidden || (isTermHop && authIn(a, r, rl, tg))) return true
+    const prof = profOf(a, r, rl); if (prof.alwaysForbidden || (isTermHop && authIn(a, r, rl, tg))) return true
     if (!prof.isMixedDual) return false
     const allowPrime = Boolean(allowDualFor(a) && c.termEx && !authIn(a, r, rl, termTargetTenant) && !privForb(c.termEx, prof, true, true, false))
     return privForb(e, prof, isTermHop, allowDualFor(a), allowPrime) }
@@ -730,9 +720,9 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
     isAllowedAttacker: a => !allowedSet || inSet(allowedSet, a), isForbiddenShortcut: a => inSet(forbiddenSet, a),
     isElevatedActor: (a, r, rl) => { const p = profOf(a, r, rl); return p.alwaysForbidden || p.isMixedDual || p.adminTenants.size > 0 || authIn(a, r, rl, null)
     }, roleOf, isSucceedingEntry: isSuccProbe, isCredentialless: isCredentiallessEntry,
-    collectEntryDigests: (e, side) => collectEntryDigests(e, side, undefined, 'exclude'), sha256Hex, }
+    collectEntryDigests: (e, side) => collectEntryDigests(e, side, undefined, 'exclude'), sha256Hex }
   const victimSetup = findVictimSetupCandidate({ receipt: c.r, entriesById: c.exMap, verifiedEdges: c.ves, termEx: c.termEx, contract: c.contract,
-    isPrivEscCls: c.isPrivEsc, explicitOracleFamily: c.ti.oracleFamily, helpers: victimSetupHelpers, })
+    isPrivEscCls: c.isPrivEsc, explicitOracleFamily: c.ti.oracleFamily, helpers: victimSetupHelpers })
   const rootSet = new Set(c.dag.roots), dagCaps = new Set<string>(), probeTenants = new Set<string>(), probeAccts = new Set<string>()
   const boundTraces = new Set<string>(), boundOobs = new Set<string>(), badTraceCaps = new Set<string>(), privMutTenants = new Set<string>()
   const addPrivTenants = (a: StrOpt, r: StrOpt = null, rl?: StrOpt) => {
@@ -790,8 +780,7 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
     for (const e of nonControls) {
       if (isVictimHop) { const err = checkCaps(consumedCapsOf(e), e, `"${hopId}"`, false, false); if (err) return no(err); continue }
       const res = checkEntry(e, `"${hopId}"`, isTermHop); if (res.err !== null) return no(res.err)
-      const usesDag = res.fromDag || consumedCapsOf(e).some(cap => dagCaps.has(cap))
-      if (!isExecArm(e, isTermHop)) continue
+      const usesDag = res.fromDag || consumedCapsOf(e).some(cap => dagCaps.has(cap)); if (!isExecArm(e, isTermHop)) continue
       const isSynthRoot = isRoot && !normAct(res.effActor) && isSyntheticSentinelCredentiallessEntry(e)
       if (isRoot && allowedSet && !isAllowed(res.effActor, res.effRole, res.effRl)) {
         if (!isCredentiallessEntry(e) && !(c.r.hops.length === 1 && isSynthRoot)) {
@@ -803,10 +792,9 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
       if (!isRoot && !(res.effActor !== null && isAllowed(res.effActor, res.effRole, res.effRl)) && !usesDag) {
         return no(`Hop "${hopId}" ("${e.exchangeId}") lacks attacker persona or DAG-derived capability.`) }
       if (res.effActor !== null && isAllowed(res.effActor, res.effRole, res.effRl)) sawAuthAttacker = true
-      const effA = canonKey(res.effActor)
-      if (effA && rootActor && effA !== rootActor && !usesDag && !tokenDigestExIds.has(e.exchangeId)) {
+      const effA = canonKey(res.effActor); if (effA && rootActor && effA !== rootActor && !usesDag && !tokenDigestExIds.has(e.exchangeId)) {
         actorContErr ??= no(`Hop "${hopId}" ("${e.exchangeId}") switches to pre-seeded persona "${res.effActor}" outside starting actor "${rootActor}" ` +
-          'without a per-exchange DAG-derived capability or crypto attestation [actor_continuity].', 'actor_continuity',) }
+          'without a per-exchange DAG-derived capability or crypto attestation [actor_continuity].', 'actor_continuity') }
       if (effA && !rootActor) rootActor = effA
       if (!isTermHop) addPrivTenants(res.effActor, res.effRole, res.effRl)
       const ea = actorOf(e), pts = probeTenantsOf(e, c.capIdx, tenantAliases); for (const pt of pts) probeTenants.add(pt)
@@ -841,7 +829,7 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
   const victimHit = [c.termEx, ...c.rbIds.map(c.exOf)].flatMap(e => e ? [...c.markersOf(e, privMutTenants)] : []).find(t => privMutTenants.has(t))
   if (victimHit) {
     return no(`privileged_victim_tenant_actor: terminal evidence belongs to tenant "${victimHit}", where an upstream attacker-arm actor holds owner/admin ` +
-      "standing; a tenant's own privileged actor authorizing the enabling hop is not cross-tenant impact.", 'privileged_victim_tenant_actor',) }
+      "standing; a tenant's own privileged actor authorizing the enabling hop is not cross-tenant impact.", 'privileged_victim_tenant_actor') }
   const rootProf = rootActor ? profOf(rootActor) : null
   const admPT = rootProf ? new Set([...probeTenants].filter(t => rootProf.adminTenants.has(t))) : new Set<string>()
   const acctSpan = probeTenants.size > 1 && probeAccts.size === 1 && rootActor !== null && probeAccts.has(rootActor)
@@ -850,7 +838,7 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
   if (probeTenants.size > 1 && !acctSpan) {
     return no(`Cross-tenant probe-arm persona mismatch: pre-seeded probe hops mixed distinct tenants (${[...probeTenants].sort().join(', ')}). ` +
       'All pre-seeded probe-arm hops must belong to a single starting tenant (or anonymous/DAG-minted credentials); ' +
-      'use target-tenant personas only on control or readback arms.',) }
+      'use target-tenant personas only on control or readback arms.') }
   return actorContErr ?? { ...OK, derivedCapabilities: [...dagCaps], attackerTenants: acctSpan ? admPT : probeTenants, victimSetup, victimSetupHelpers }
 }
 
@@ -902,7 +890,7 @@ export class UnregisteredOracleEvaluatorError extends Error {
 const resolveOracleEvaluator = (options: CompositeVerifyOptions): CompositeOracleEvaluator => {
   const evaluator = options.oracleEvaluator ?? defaultOracleBinding.get(); if (!evaluator) throw new UnregisteredOracleEvaluatorError(); return evaluator
 }
-function dispatchDefaultV8Oracle( c: ReceiptCtx, terminalCtrl: Ex | undefined, postMutRb: Ex | undefined,
+function dispatchDefaultV8Oracle(c: ReceiptCtx, terminalCtrl: Ex | undefined, postMutRb: Ex | undefined,
   ctx: { terminalEndpoint: string; termFam: string; isStub: boolean; ownTenantOnly: boolean
     foreignData: boolean; hasTermEdge: boolean; ctrlRejectReasons: StrArr; vsiOk: boolean },
 ) { if (!c.famRes.ok) return c.famRes
@@ -940,7 +928,7 @@ function dispatchDefaultV8Oracle( c: ReceiptCtx, terminalCtrl: Ex | undefined, p
     (reason === 'terminal_impact_unproven_intermediate_stub' || reason === 'bled_access_own_tenant_only') ? unprovenFam() : failF(reason)
   const econCtx = { preChainControlExchangeIds: c.preIds, termHopExchangeIds: c.termHop.exchangeIds, postChainReadbackExchangeIds: c.rbIds,
     verifiedPostMutationReadbackId: postMutRb?.exchangeId ?? null, citedExchangeIds: c.chainIds,
-    ...(c.alias.grpLabels ? { personaRoleLabels: c.alias.grpLabels } : {}), }
+    ...(c.alias.grpLabels ? { personaRoleLabels: c.alias.grpLabels } : {}) }
   const freeFormDualFallback = family === 'dual_tenant_abac' && !c.ti.oracleFamily && !c.opt.v8OracleInput && !inferredFam
     && Boolean(c.rawIn && typeof c.rawIn.mode !== 'string')
   if (family === 'dual_tenant_abac' && !postMutRb) {
@@ -967,12 +955,12 @@ function dispatchDefaultV8Oracle( c: ReceiptCtx, terminalCtrl: Ex | undefined, p
   return failF(`${miss} — provide terminalImpact.oracleInput.`, [miss, 'terminalImpact.oracleInput'])
 }
 
-function selectTerminalControl( c: ReceiptCtx, postMutRb: Ex | undefined, termFam: string, termTargetTenant: StrOpt,
+function selectTerminalControl(c: ReceiptCtx, postMutRb: Ex | undefined, termFam: string, termTargetTenant: StrOpt,
   ctrlCtx: { hasExplicitVerifiedTermEdge: boolean; entriesById: Map<string, Ex>; attackerTenants: StrSet; tenantAliases: StrMap | undefined },
   isBoundSemDenial: (ctrl: Ex | undefined, t: Ex | undefined) => boolean,
   st: { termRawActor: StrOpt; termAuthd: boolean; termMintedCred: boolean; termAblationIds: StrSet; hasExpEdge: boolean; foreignData: boolean },
 ) { const ctrlCandidates = [...c.preIds, ...st.termAblationIds, ...c.termHop.exchangeIds,
-    ...c.r.causalEdges.flatMap(ed => ed.kind === 'state_transition_binding' && ed.toHopId === c.termHop.hopId ? ed.ablationExchangeIds : []), ]
+    ...c.r.causalEdges.flatMap(ed => ed.kind === 'state_transition_binding' && ed.toHopId === c.termHop.hopId ? ed.ablationExchangeIds : []) ]
   const termReq = c.termEx ? decodeEntryRequest(c.termEx) : undefined, semCtrlIds = new Set<string>()
   const terminalCtrl = ctrlCandidates.map(c.exOf).find((ctrl): ctrl is Ex => {
     const semDenial = isBoundSemDenial(ctrl, c.termEx), cReq = ctrl ? decodeEntryRequest(ctrl) : undefined
@@ -988,8 +976,7 @@ function selectTerminalControl( c: ReceiptCtx, postMutRb: Ex | undefined, termFa
       || (!isCtrlArm(ctrl) && !(st.termAblationIds.has(ctrl.exchangeId) && ctrl.cleanSession === true))
       || Boolean(ctrl.origin?.trim() && (!normOrigin(ctrl.origin) || normOrigin(ctrl.origin) !== normOrigin(c.termHop.target.origin)))
       || (c.termEx && !originsAgree(ctrl, c.termEx)) || (c.termEx && cReq && termReq && !protocolOperationsAgree(cReq, termReq, ctrl, c.termEx))) return false
-    const cRaw = actorOf(ctrl), isCapCtrl = isCapRef(cRaw)
-    if (isCapCtrl && cRaw !== st.termRawActor && !c.isLogin(cRaw)) return false
+    const cRaw = actorOf(ctrl), isCapCtrl = isCapRef(cRaw); if (isCapCtrl && cRaw !== st.termRawActor && !c.isLogin(cRaw)) return false
     const anonFor401 = !cRaw || ANON_RE.test(cRaw) || (isCapCtrl && cRaw !== st.termRawActor)
     const cAuthInTarget = c.authIn(cRaw, roleOf(ctrl), c.alias.labelOf(cRaw, ctrl.actorRoleLabel), termTargetTenant)
     const termTargetsOwn = Boolean(c.termEx && termTargetTenant && (
@@ -1006,8 +993,7 @@ function selectTerminalControl( c: ReceiptCtx, postMutRb: Ex | undefined, termFa
       && canonicalNonAuthQuery(exPath(ctrl)) === canonicalNonAuthQuery(exPath(c.termEx)) && matchesNormalizedDotSegmentPath(exPath(ctrl), exPath(c.termEx)))
     const bound = Boolean((c.termEx && (matchesBoundTerminalControl(cFor404!, c.termEx, ctrlCtx) || dotNorm))
       || (!semDenial && postMutRb && matchesBoundTerminalControl(cFor404!, postMutRb, ctrlCtx)))
-    if (bound && semDenial) semCtrlIds.add(ctrl.exchangeId)
-    return bound })
+    if (bound && semDenial) semCtrlIds.add(ctrl.exchangeId); return bound })
   const matchesBound = (ctrl: Ex, ref: Ex) => matchesBoundTerminalControl(ctrl, ref, ctrlCtx)
   const ctrlRejectReasons = terminalCtrl ? [] : diagnoseRejectedTerminalControls(
     ctrlCandidates, c.exMap, c.termEx, postMutRb, termFam, st.termRawActor, st.termAuthd, c.nonTermSet, st.termAblationIds,
@@ -1020,11 +1006,10 @@ function verifyEmbeddedProofs(c: ReceiptCtx) { const inHop = (ids: StrArr, allow
   const evalOne = (pr: ProofReceipt, hop: HopReceipt, label: string) => {
     if (!inHop(pr.exchangeIds, hop.exchangeIds) || !inHop(pr.oobEventIds, hop.oobEventIds) || !inHop(pr.browserTraceIds, hop.browserTraceIds)) {
       return { ok: false as const, reason: `${label} cites exchange/OOB/trace ID outside hop "${hop.hopId}".`, rejectedBy: 'embedded_receipt_unbound' } }
-    const clean = sanitizeEmbeddedProofReceipt(pr)
-    const shRes = resolveOracleEvaluator(c.opt).evaluate(c.fl, { kind: 'single_hop', receipt: clean }, {
-      signingKey: c.opt.signingKey, strictHostDerivation: true,...(c.r.hops.length >= 2 ? { derivedCredentialProvenance: 'composite_dag' as const } : {}), })
+    const clean = sanitizeEmbeddedProofReceipt(pr); const shRes = resolveOracleEvaluator(c.opt).evaluate(c.fl, { kind: 'single_hop', receipt: clean }, {
+      signingKey: c.opt.signingKey, strictHostDerivation: true,...(c.r.hops.length >= 2 ? { derivedCredentialProvenance: 'composite_dag' as const } : {}) })
     const ver = shRes.singleHop ?? { confirmed: shRes.confirmed, vulnClass: clean.vulnClass, rule: 'none' as const,
-      reason: shRes.reason, observed: clean.claimedDelta, expected: 'host-custody verified terminal receipt', }
+      reason: shRes.reason, observed: clean.claimedDelta, expected: 'host-custody verified terminal receipt' }
     return ver.confirmed ? { ...OK, ver } : { ok: false as const, reason: ver.reason, rejectedBy: 'embedded_receipt_rejected', ver } }
   let termVer: ReceiptVerification | undefined
   for (const h of c.r.hops) { if (!h.proofReceipt || (h.hopId === c.termHop.hopId && c.ti.proofReceipt && h.proofReceipt === c.ti.proofReceipt)) continue
@@ -1033,20 +1018,20 @@ function verifyEmbeddedProofs(c: ReceiptCtx) { const inHop = (ids: StrArr, allow
   if (c.ti.proofReceipt) { const prContract = resolveTerminalContract(c.ti.proofReceipt.vulnClass)
     if (!c.contract || !prContract || prContract !== c.contract) {
       return no(`terminal_proof_class_mismatch: proofReceipt.vulnClass "${c.ti.proofReceipt.vulnClass}" ` +
-        `is incompatible with terminalVulnClass "${c.r.terminalVulnClass}".`, 'terminal_proof_class_mismatch',) }
+        `is incompatible with terminalVulnClass "${c.r.terminalVulnClass}".`, 'terminal_proof_class_mismatch') }
     const tr = evalOne(c.ti.proofReceipt, c.termHop, 'terminalImpact.proofReceipt'); termVer = tr.ver
     if (!tr.ok) return { ...no(tr.reason, tr.rejectedBy), ...(termVer ? { terminalVerification: termVer } : {}) } }
   return { ...OK, terminalVerification: termVer }
 }
 
-function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEdgeCount: number, suppStart: number,
+function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdgeCount: number, suppStart: number,
 ): { ok: true; terminalVerification?: ReceiptVerification; terminalOracleFamily?: V8OracleFamily | string; terminalEndpoint?: string }
   | { ok: false; reason: string; rejectedBy?: string; missingEvidence?: string[]; terminalVerification?: ReceiptVerification } {
   const { attackerTenants, victimSetup, victimSetupHelpers } = prov, { termEx, termHop, contract, cls } = c
   const effSummary = c.ti.summary !== undefined ? c.ti.summary : c.ti.claimedImpact
   if (effSummary.replace(/\s+/g, '').length < 12) {
     return no('terminal_impact_summary_missing: terminalImpact.summary must be a meaningful non-empty description (>= 12 non-whitespace chars).',
-      'terminal_impact_summary_missing', ['terminal_impact_summary_missing'],) }
+      'terminal_impact_summary_missing', ['terminal_impact_summary_missing']) }
   if (c.ti.terminalExchangeId && !termHop.exchangeIds.includes(c.ti.terminalExchangeId)) {
     return no(`terminalExchangeId "${c.ti.terminalExchangeId}" does not belong to terminal hop "${termHop.hopId}".`,
       'terminal_exchange_invalid', ['terminal_exchange_in_final_hop']) }
@@ -1072,19 +1057,18 @@ function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEd
   const { postMutRb, rejectedZeroDelta } = evaluateStateWitnessInvariant({
     postChainReadbackIds: rbCandIds, termEx, entriesById: c.exMap, isCrossTenantCls: c.isCross, isOwnTenantOnly, hasEntryBody, isStubEntry,
     terminalIsStateRead: Boolean(termEx && (isEntryReadOperation(termEx) || stepReadsState(termEx.step))
-      && !isCredentialIssuanceSegments(canonicalPathSegments(exPath(termEx)))), })
+      && !isCredentialIssuanceSegments(canonicalPathSegments(exPath(termEx)))) })
   const roleMutErr = evaluateRoleMutationProtectedEffectGuard({
     termEx, normCls: cls, contract, postRbIds: c.rbIds, preChainControlIds: c.preIds, chainExchangeIds: c.chainIds,
     entriesById: c.exMap, hasEntryBody, isStubEntry, sameActor: (a, b) => c.sameCred(a, b) || c.sameAcct(a, b),
     isAuthenticated: e => !isCredentiallessEntry(e) && Boolean(c.actorOfCap(e))
-      && ((e.step.actor.auth as string | undefined) !== 'none' || isCapRef(actorOf(e))), })
+      && ((e.step.actor.auth as string | undefined) !== 'none' || isCapRef(actorOf(e))) })
   const termEdgeOf = (ch: string) => hasAsyncTermEdge(c.r, c.ves, termHop.hopId, ch), hasPollEdge = termEdgeOf('poll_convergence')
   const termProbes = termHop.exchangeIds.map(id => c.exOf(id)!).filter(e => e.step.arm === 'probe')
   const hasBoundOob = contract === 'oob' && (termEdgeOf('oob_relay') || termHop.oobEventIds.some(id => oobBoundToProbes(c.idx.oobById.get(id), termProbes)))
   const hasBoundBrowser = (contract === 'browser' && termHop.browserTraceIds.some(id => (c.idx.tracesById.get(id)?.sinks?.length ?? 0) > 0))
     || (contract === 'oob' && termEdgeOf('browser_trace'))
-  const hasBody = Boolean(termEx && hasEntryBody(termEx))
-  const prHasStub = Boolean(c.ti.proofReceipt?.exchangeIds.some(id => {
+  const hasBody = Boolean(termEx && hasEntryBody(termEx)); const prHasStub = Boolean(c.ti.proofReceipt?.exchangeIds.some(id => {
     const e = c.exOf(id); return Boolean(e && e.step.arm !== 'control' && is2xx(e.step.status) && isStubEntry(e)) }))
   let isStub = Boolean(termEx && isStubEntry(termEx)) || prHasStub
   if (c.ti.terminalExchangeId && (!termEx || termEx.step.arm !== 'probe' || !isSuccProbe(termEx))) {
@@ -1092,8 +1076,7 @@ function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEd
   }
   if (termEx && (termEx.evidenceRole === 'host_capability_op' || termEx.evidenceRole === 'host_crypto_op')) return failUnproven()
   const hasPostMutation = Boolean(postMutRb), termRawActor = termEx ? actorOf(termEx) : null
-  const termAuthd = Boolean(termRawActor && !ANON_RE.test(termRawActor))
-  const isEconomicTerminal = contract === 'v8_economic'
+  const termAuthd = Boolean(termRawActor && !ANON_RE.test(termRawActor)); const isEconomicTerminal = contract === 'v8_economic'
     || (!customOk && contract === 'auth_or_logic' && c.famRes.ok && c.famRes.family === 'economic_conservation' && !matchesAny(AUTH_LOGIC_CLS_RES, cls))
   const isPrecondEdge = (ve: VerifiedEdgeResult): boolean => !isEconomicTerminal && ve.evidence?.bindingMode === 'state_precondition'
   const hasTermEdge = c.ves.some(e => { if (isPrecondEdge(e)) return false
@@ -1107,7 +1090,7 @@ function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEd
   const hasTermCrypto = c.ves.some(e => e.toHopId === termHop.hopId && e.kind === 'derived_crypto_binding' && e.verified)
   const disclose = (stub: boolean, cleanDeniedCtrl = false) => evaluateBaselineDisclosureInvariant({
     termEx, attackerTenants, isStub: stub, hasBody, upstreamEntries: c.upExs, hasPostMutation,
-    hasVerifiedMultiHopTermEdge: c.r.hops.length >= 2 && hasExpEdge, tenantAliases: c.alias.tenantAliases, hasCleanDeniedTerminalControl: cleanDeniedCtrl, })
+    hasVerifiedMultiHopTermEdge: c.r.hops.length >= 2 && hasExpEdge, tenantAliases: c.alias.tenantAliases, hasCleanDeniedTerminalControl: cleanDeniedCtrl })
   let { ownTenantOnly, hasForeignTenantData: foreignData, reflectedTenantOnly, crossTenantSatisfied, readOnlyMetadataImpact } = disclose(isStub)
   const termStEdges = c.ves.filter(ve => ve.verified && ve.kind === 'state_transition_binding' && ve.toHopId === termHop.hopId)
   const ablIdsOf = (es: VerifiedEdgeResult[]) =>
@@ -1117,9 +1100,9 @@ function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEd
   const termMintedCred = isDagMintedCredential(termEx, termRawActor, upMintedCaps, k => c.isLogin(k) && Boolean(c.capIdx.loginActorOf(k)?.actor))
   const ctrlCtx = { hasExplicitVerifiedTermEdge: hasExpEdge, entriesById: c.exMap, attackerTenants, tenantAliases: c.alias.tenantAliases }
   const isBoundSemDenial = (ctrl: Ex | undefined, t: Ex | undefined) => isBoundProtocolSemanticDenial(ctrl, t, {
-    termAuthd, termMintedCred, hasVerifiedTermEdge: hasTermEdge, samePrincipal: Boolean(ctrl && t && c.sameCredAl(ctrl, t)), })
+    termAuthd, termMintedCred, hasVerifiedTermEdge: hasTermEdge, samePrincipal: Boolean(ctrl && t && c.sameCredAl(ctrl, t)) })
   const { terminalCtrl, semCtrlIds, ctrlRejectReasons } = selectTerminalControl(c, postMutRb, termFam, termTargetTenant, ctrlCtx, isBoundSemDenial, {
-    termRawActor, termAuthd, termMintedCred, termAblationIds, hasExpEdge, foreignData, })
+    termRawActor, termAuthd, termMintedCred, termAblationIds, hasExpEdge, foreignData })
   const withExMap = <T>(fn: (rb: Ex, t: T, m: ReadonlyMap<string, Ex>) => boolean) => (rb: Ex, t: T) => fn(rb, t, c.exMap)
   const vsi = victimSetup ? evaluateVictimSetupIdorQualification({
     receipt: c.r, entriesById: c.exMap, verifiedEdges: c.ves, termEx, contract, isPrivEscCls: c.isPrivEsc, explicitOracleFamily: c.ti.oracleFamily,
@@ -1129,7 +1112,7 @@ function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEd
     cleanExactPath, canonicalNonAuthQuery, matchesNormalizedCtrlPath,
     isPreCreation404: (ctrl, eid, reqSight) => isPreCreationNonexistenceControl(ctrl, eid, c.exMap.values(), reqSight),
     isZeroDeltaReadback: withExMap(isZeroDeltaPostMutationReadback), hasBracketingBaselineDelta: withExMap(hasBracketingBaselineDelta),
-    isRefusedMutationUnattributed: withExMap(isRefusedMutationReadbackUnattributed), readbackStateFingerprint, isDynamicResourceIdSegment, }) : null
+    isRefusedMutationUnattributed: withExMap(isRefusedMutationReadbackUnattributed), readbackStateFingerprint, isDynamicResourceIdSegment }) : null
   if (vsi && !vsi.qualified) return failUnproven(vsi.reason)
   const vsiOk = Boolean(vsi?.qualified), effTerminalCtrl = terminalCtrl ?? (vsiOk ? vsi?.deniedControl : undefined)
   const effPostMutRb = postMutRb ?? (vsiOk ? vsi?.postMutationReadback : undefined)
@@ -1143,7 +1126,7 @@ function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEd
   if (termEx && !foreignData && isCleanDeniedExactTextTerminalControl(effCtrlView, termEx)) {
     ({ ownTenantOnly, hasForeignTenantData: foreignData, reflectedTenantOnly, crossTenantSatisfied } = disclose(isStub, true)) }
   const v8Default = customOk ? null : dispatchDefaultV8Oracle(c, effTerminalCtrl, effPostMutRb, {
-    terminalEndpoint, termFam, isStub, ownTenantOnly, foreignData, hasTermEdge, ctrlRejectReasons, vsiOk, })
+    terminalEndpoint, termFam, isStub, ownTenantOnly, foreignData, hasTermEdge, ctrlRejectReasons, vsiOk })
   if (v8Default && !v8Default.ok) return { ...v8Default, ...withVer }
   const okTerm = (rawFam?: V8OracleFamily | string) => { const fam = rawFam ?? customFam
     return { ...OK, ...withVer, ...(fam ? { terminalOracleFamily: fam } : {}), ...(terminalEndpoint ? { terminalEndpoint } : {}) } }
@@ -1154,24 +1137,19 @@ function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEd
   if (contract === 'browser') return (hasBoundBrowser || customEvOk || prOk) ? okTerm() : reqMsg('hop-bound browser sink trace or verified proofReceipt')
   if (contract === 'injection_or_redirect') return ((customEvOk || prOk) && !isStub) ? okTerm() : reqMsg('verified class-matched proofReceipt')
   if (!termEx) return failUnproven(`Terminal hop "${termHop.hopId}" has no succeeding terminal evidence.`)
-  if (rejectedZeroDelta) return failUnproven(ZERO_DELTA_READBACK_REASON)
-  if (isStub && !effPostMut) return failUnproven(roleMutErr ?? undefined)
-  const crossOrReplay = c.isCross || contract === 'v8_pivot' || contract === 'v8_crypto'
-  const shProofOk = Boolean(prOk && c.r.hops.length === 1 && !v8Default)
-  const dagMintedCaps = new Set<string>(), unprovenAttCaps = new Set<string>()
-  for (const att of termEx.cryptoAttestations ?? []) {
+  if (rejectedZeroDelta) return failUnproven(ZERO_DELTA_READBACK_REASON); if (isStub && !effPostMut) return failUnproven(roleMutErr ?? undefined)
+  const crossOrReplay = c.isCross || contract === 'v8_pivot' || contract === 'v8_crypto'; const shProofOk = Boolean(prOk && c.r.hops.length === 1 && !v8Default)
+  const dagMintedCaps = new Set<string>(), unprovenAttCaps = new Set<string>(); for (const att of termEx.cryptoAttestations ?? []) {
     const minted = isFiniteTs(att.timestampMs) && isFiniteTs(termEx.timestampMs) && att.timestampMs <= termEx.timestampMs
       && c.r.hops.some(h => h.exchangeIds.some(id => { const e = c.exOf(id)
         return Boolean(e && e.exchangeId !== termEx.exchangeId && isExecArm(e, h.hopId === termHop.hopId) && is2xx(e.step.status)
           && isFiniteTs(e.timestampMs) && e.timestampMs <= att.timestampMs && emittedCapsOf(e).includes(att.derivedFromCapabilityId)) }))
     ;(minted ? dagMintedCaps : unprovenAttCaps).add(att.derivedFromCapabilityId) }
-  for (const cap of unprovenAttCaps) dagMintedCaps.delete(cap)
-  const forgedWhErr = evaluateKernelInvariants({ cryptoForgery: {
+  for (const cap of unprovenAttCaps) dagMintedCaps.delete(cap); const forgedWhErr = evaluateKernelInvariants({ cryptoForgery: {
       normCls: cls, hopCount: c.r.hops.length, verifiedEdgeCount: c.ves.length, singleHopProofOk: shProofOk, termEx, terminalCtrl: effTerminalCtrl,
       preChainControlIds: c.preIds, entriesById: c.exMap, hasTermDerivedCrypto: hasTermCrypto,
-      hostVerifiedCryptoOracle: contract === 'v8_crypto' && Boolean(v8Default?.explicit), dagMintedCaps, }, }).firstViolation?.reason
-  if (forgedWhErr) return failUnproven(forgedWhErr)
-  if (ownTenantOnly && !effPostMut && !vsiOk && (crossOrReplay || !effCleanCtrl)) return failUnproven()
+      hostVerifiedCryptoOracle: contract === 'v8_crypto' && Boolean(v8Default?.explicit), dagMintedCaps } }).firstViolation?.reason
+  if (forgedWhErr) return failUnproven(forgedWhErr); if (ownTenantOnly && !effPostMut && !vsiOk && (crossOrReplay || !effCleanCtrl)) return failUnproven()
   if (isEconomicTerminal && !customOk) { return (v8Default?.explicit && v8Default.family === 'economic_conservation')
       ? okTerm('economic_conservation') : failUnproven('economic_conservation requires verified host-derived conservation oracle input.') }
   const hasDerivedProof = contract === 'auth_or_logic' && hasTermCrypto && (effPostMut || foreignData)
@@ -1179,8 +1157,7 @@ function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEd
   if (!shProofOk && !customOk && !effCleanCtrl && !hasDerivedProof) {
     const rejTxt = ctrlRejectReasons.length > 0 ? ` (${summarizeCtrlRejectReasons(ctrlRejectReasons)})` : ''
     return failUnproven(`Missing clean denied control (401/403/404) bound to terminal target for ${c.r.terminalVulnClass}${rejTxt}. ${ctrlHint}`,
-      ['clean_denied_control_401_403_404'], ctrlHint,)
-  }
+      ['clean_denied_control_401_403_404'], ctrlHint) }
   if (!terminalEndpoint || !termFam) {
     return failUnproven(`Missing concrete terminal exchange or endpoint for ${c.r.terminalVulnClass}. ${UNPROVEN_HINT}`, ['terminal_exchange_with_endpoint'])
   }
@@ -1188,18 +1165,16 @@ function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEd
     canonicalNonAuthQuery(exPath(e)).split('&').filter(q => !q.startsWith('_rsc=')).join(), readbackStateFingerprint(e.step.json, e.step.body)])
   const bac = contract === 'access_control'
   if (bac && termAuthd && [...c.exMap.values()].some(e => e !== termEx && is2xx(e.step.status) && isAnonEquivalentEntry(e) && key(e) === key(termEx))) {
-    return failUnproven('public_or_anon_equivalent_2xx: a credentialless request got the same 2xx representation of the terminal target.')
-  }
+    return failUnproven('public_or_anon_equivalent_2xx: a credentialless request got the same 2xx representation of the terminal target.') }
   if (bac && ht(termEx) && !hasTermEdge && !effPostMut && (!ht(effCtrlView) || !foreignData)) {
-    return failUnproven('spa_html_catchall_not_authz_proof: a text/html terminal needs a same-media denied control and foreign-tenant data.')
-  }
+    return failUnproven('spa_html_catchall_not_authz_proof: a text/html terminal needs a same-media denied control and foreign-tenant data.') }
   const termCapActor = c.actorOfCap(termEx)
   const guardBase = { entriesById: c.exMap, preChainControlIds: c.preIds, terminalCtrl: effCtrlView, sameCred: c.sameCred }
   const ownOrgErr = roleMutErr ?? evaluateMixedDualMutationReadbackGuard({ termEx, isCrossTenantCls: c.isCross, contract, hasPostMutation: effPostMut,
       isMixedDualActor: parsePrivProf(termCapActor, roleOf(termEx), c.alias.labelOf(termCapActor, termEx.actorRoleLabel)).isMixedDual,
       readbackCheck: {...guardBase, postRbCandidateIds: rbCandIds, attackerTenants, knownTenants: termKnownTenants, tenantAliases: c.alias.tenantAliases,
         mintedIds: c.mintedIds, ctrlCtx, hasEntryBody, isStubEntry, probeActorOf: c.actorOfCap, roleOf,
-        alias: { canonKey: c.alias.canonKey, handlesOf: c.alias.handlesOf, sameAccount: c.sameAcct, labelOf: c.alias.labelOf }, }, })
+        alias: { canonKey: c.alias.canonKey, handlesOf: c.alias.handlesOf, sameAccount: c.sameAcct, labelOf: c.alias.labelOf } } })
     ?? evaluateOwnScopeTerminalGuard({...guardBase, normCls: cls, contract, isPrivEscCls: c.isPrivEsc, isCrossTenantCls: c.isCross, termEx, attackerTenants,
       personaRoleLabels: c.alias.grpLabels, ownTenantOnly, hasForeignTenantData: foreignData, reflectedTenantOnly, hasPostMutation: effPostMut,
       hasV8Oracle: Boolean(v8Default) || vsiOk, isReadOnlyDir: readOnlyMetadataImpact, hasTermDerivedCrypto: hasTermCrypto,
@@ -1207,35 +1182,35 @@ function verifyTerminalImpactGate( c: ReceiptCtx, prov: ProvenanceOk, explicitEd
       hasVerifiedTermValueBinding: c.ves.some(e => e.toHopId === termHop.hopId && e.verified && e.kind === 'value_binding'),
       hopCount: c.r.hops.length, upstreamEntries: c.upExs, sameAccount: c.sameAcct, termMintedCred, statePreconditionCtrlIds: precondAblIds,
       verifiedAnonSentinelDiff: Boolean(c.r.hops.length === 1 && isSyntheticSentinelCredentiallessEntry(termEx)
-        && effTerminalCtrl && isCredentiallessEntry(effTerminalCtrl) && isHttpAuthDenied(effCtrlStatus)), }) ?? evaluateKernelInvariants({
+        && effTerminalCtrl && isCredentiallessEntry(effTerminalCtrl) && isHttpAuthDenied(effCtrlStatus)) }) ?? evaluateKernelInvariants({
       credentialProvenance: {...guardBase, normCls: cls, oracleFamily: v8Default?.ok ? v8Default.family : c.ti.oracleFamily, oracleInput: c.rawIn,
         temporalOracleConfirmed: Boolean(v8Default?.ok && v8Default.explicit && v8Default.family === 'temporal_revocation'),
         termEx, postChainReadbackIds: c.rbIds, chainExchangeIds: c.chainIds, hasForeignTenantData: foreignData,
         foreignPersistedMutation: Boolean(effPostMutRb && termTargetTenant && attackerTenants.size > 0
           && !attackerTenants.has(canonicalTenantOf(termTargetTenant, c.alias.tenantAliases))),
-        postMutationReadbackId: effPostMutRb?.exchangeId, termMintedCred, isStub, }, }).firstViolation?.reason
+        postMutationReadbackId: effPostMutRb?.exchangeId, termMintedCred, isStub } }).firstViolation?.reason
   if (ownOrgErr) return failUnproven(ownOrgErr)
-  if (!v8Default && c.isCross && !crossTenantSatisfied && !vsiOk) return failUnproven(CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON)
-  if (!effPostMut && (!hasBody || isStub || (ownTenantOnly && crossOrReplay && !vsiOk))) return failUnproven()
-  return okTerm(v8Default?.family)
+  const soloOwn = bac && !c.isPrivEsc && collectServerMintedEntityIds([termEx]).size > 0
+    && [...c.chainExs, ...c.preIds.map(c.exOf), effCtrlView].every(e => !e || (c.sameAcct(e, termEx) && !isHttpAuthDenied(e.step.status)))
+  if (!v8Default && (c.isCross || soloOwn) && !crossTenantSatisfied && !vsiOk) return failUnproven(CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON)
+  if (!effPostMut && (!hasBody || isStub || (ownTenantOnly && crossOrReplay && !vsiOk))) return failUnproven(); return okTerm(v8Default?.family)
 }
 
-export function verifyCompositeReceipt( rawReceipt: unknown, hostTranscript: HostSignedTranscript, options: CompositeVerifyOptions = {},
+export function verifyCompositeReceipt(rawReceipt: unknown, hostTranscript: HostSignedTranscript, options: CompositeVerifyOptions = {},
 ): CompositeReceiptVerification { const failFor = (r: { chainId: string; terminalVulnClass: string; replayMode: ReplayMode; hops: readonly unknown[] },
     failedStage: CompositeFailureStage, reason: string, verifiedEdges: VerifiedEdgeResult[] = [],
     terminalVerification?: ReceiptVerification, rejectedBy?: string, missingEvidence?: string[],
   ): CompositeReceiptVerification => ({ confirmed: false, chainId: r.chainId, terminalVulnClass: r.terminalVulnClass, replayMode: r.replayMode,
     modeBVerified: false, hopCount: r.hops.length, verifiedEdges, failedStage, reason,
-    ...(rejectedBy ? { rejectedBy } : {}), ...(missingEvidence?.length ? { missingEvidence } : {}),...(terminalVerification ? { terminalVerification } : {}), })
-  const parsed = compositeProofReceiptSchema.safeParse(rawReceipt)
-  if (!parsed.success) {
+    ...(rejectedBy ? { rejectedBy } : {}), ...(missingEvidence?.length ? { missingEvidence } : {}),...(terminalVerification ? { terminalVerification } : {}) })
+  const parsed = compositeProofReceiptSchema.safeParse(rawReceipt); if (!parsed.success) {
     const issues = parsed.error.issues.slice(0, 2).map(i => `${i.path.join('.') || 'receipt'} ${i.message}`).join('; ')
     const rawHops = rawReceipt && typeof rawReceipt === 'object' && !Array.isArray(rawReceipt) && Object.hasOwn(rawReceipt, 'hops')
       && Array.isArray((rawReceipt as AnyRec).hops) ? (rawReceipt as { hops: unknown[] }).hops : []
     const lastT = (rawHops[rawHops.length - 1] as { target?: { pathAndQuery?: unknown } } | undefined)?.target?.pathAndQuery
     const rawTerm = typeof lastT === 'string' ? normRouteFam(lastT) : ''
     return failFor({ chainId: 'invalid', terminalVulnClass: 'invalid', replayMode: 'fresh_clean_replay', hops: [] },
-      'schema', `Schema validation failed: ${issues}${rawTerm ? ` (terminalRoute=${rawTerm})` : ''}`.slice(0, 400),)
+      'schema', `Schema validation failed: ${issues}${rawTerm ? ` (terminalRoute=${rawTerm})` : ''}`.slice(0, 400))
   }
   const factLog = options.factLog ?? HostFactLog.fromTranscript(hostTranscript)
   const rawAuto = options.autoDagAugmenter ? options.autoDagAugmenter(parsed.data, factLog) : { receipt: parsed.data, inferredEdges: [], rewiredEdges: [] }
@@ -1258,15 +1233,14 @@ export function verifyCompositeReceipt( rawReceipt: unknown, hostTranscript: Hos
       const fromHop = dag.hopsById.get(edge.fromHopId)!, toHop = dag.hopsById.get(edge.toHopId)!
       const base: EdgeBase = { edgeIndex, kind: edge.kind, fromHopId: edge.fromHopId, toHopId: edge.toHopId, fromEx: hopIds(fromHop), toEx: hopIds(toHop) }
       const res = verifyCausalEdge(
-        base, edge, fromHop, toHop, idx, knownCaps, dagMintedDigests, capIdx, receipt.terminalImpact.terminalHopId, alias, options.signingKey,)
+        base, edge, fromHop, toHop, idx, knownCaps, dagMintedDigests, capIdx, receipt.terminalImpact.terminalHopId, alias, options.signingKey)
       verifiedEdges.push(res); if (!res.verified) return fail('edge_binding', res.reason, verifiedEdges) }
     const hopObj = dag.hopsById.get(hopId)!
     recordHopCapabilities(hopObj, idx, knownCaps, hopId === receipt.terminalImpact.terminalHopId)
     for (const out of collectHopOutputs(hopObj, idx, dagMintedDigests)) for (const d of out.digests) dagMintedDigests.add(d) }
   const targetRes = verifyHopTargetsAgainstExchanges(receipt, idx.entriesById, idx.tracesById, idx.oobById)
   if (!targetRes.ok) return fail('transcript_integrity', targetRes.reason, verifiedEdges)
-  const rc = buildReceiptCtx(receipt, dag, idx, factLog, hostTranscript, options, capIdx, alias, verifiedEdges)
-  const provRes = verifyAttackerProvenance(rc)
+  const rc = buildReceiptCtx(receipt, dag, idx, factLog, hostTranscript, options, capIdx, alias, verifiedEdges); const provRes = verifyAttackerProvenance(rc)
   if (!provRes.ok) return fail('attacker_provenance', provRes.reason, verifiedEdges, undefined, provRes.rejectedBy)
   const replayRes = verifyReplayMode(rc); if (!replayRes.ok) return fail('replay_mode', replayRes.reason, verifiedEdges)
   const termRes = verifyTerminalImpactGate(rc, provRes, explicitEdgeCount, causalReceipt.causalEdges.length)
@@ -1275,19 +1249,17 @@ export function verifyCompositeReceipt( rawReceipt: unknown, hostTranscript: Hos
     hopCount: receipt.hops.length, causalEdgeCount: receipt.causalEdges.length, terminalVulnClass: receipt.terminalVulnClass,
     termEx: resolveCompositeTerminalExchange(receipt, idx.entriesById),
     postChainReadbacks: [...new Set([...rc.rbIds, ...receipt.hops[0]!.exchangeIds])].map(id => idx.entriesById.get(id)).filter(e => e?.step.arm !== 'control'),
-  })
-  if (chainErr) { return fail('dag_topology', chainErr, verifiedEdges, termRes.terminalVerification,
+  }); if (chainErr) { return fail('dag_topology', chainErr, verifiedEdges, termRes.terminalVerification,
       'multi_hop_chain_incomplete', ['upstream_causal_hop_or_downstream_export_hop']) }
   const terminalOrigin = deriveSignedTerminalOrigin(receipt, idx.entriesById)
-  const { ok: _ok, terminalVerification, ...termFields } = termRes
-  const termMeta = { ...termFields, ...(terminalOrigin ? { terminalOrigin } : {}) }
+  const { ok: _ok, terminalVerification, ...termFields } = termRes; const termMeta = { ...termFields, ...(terminalOrigin ? { terminalOrigin } : {}) }
   return { confirmed: true, chainId: receipt.chainId, terminalVulnClass: receipt.terminalVulnClass, replayMode: receipt.replayMode,
     modeBVerified: receipt.replayMode === 'one_shot_transcript', hopCount: receipt.hops.length, verifiedEdges,
     reason: `CompositeProofReceipt confirmed (${receipt.hops.length} hop(s), ${verifiedEdges.length} verified causal edge(s), mode=${receipt.replayMode}).`,
     ...termMeta, ...(terminalVerification ? { terminalVerification } : {}),
     evidence: { topoOrder: dag.topoOrder, roots: dag.roots, derivedCapabilities: provRes.derivedCapabilities,
       ...(totalInferredCount ? { autoInferredEdgeCount: totalInferredCount } : {}),...(rewiredEdges.length ? { rewiredEdgeCount: rewiredEdges.length } : {}),
-      ...(excludedControlHopIds.length ? { excludedControlHopIds } : {}), ...termMeta, }, }
+      ...(excludedControlHopIds.length ? { excludedControlHopIds } : {}), ...termMeta } }
 }
 
 export function singleReceiptToComposite(
@@ -1296,12 +1268,12 @@ export function singleReceiptToComposite(
   const surface: HopSurface = options?.surface ?? (receipt.browserTraceIds.length > 0 ? 'browser'
     : receipt.oobEventIds.length > 0 ? 'webhook' : receipt.target.pathAndQuery?.includes('/graphql') ? 'graphql' : 'http')
   const digest = sha256Hex(JSON.stringify({ v: receipt.vulnClass, o: receipt.target.origin, p: receipt.target.pathAndQuery ?? '',
-    ex: receipt.exchangeIds, oob: receipt.oobEventIds, tr: receipt.browserTraceIds, })).slice(0, 16)
+    ex: receipt.exchangeIds, oob: receipt.oobEventIds, tr: receipt.browserTraceIds })).slice(0, 16)
   return compositeProofReceiptSchema.parse({
     chainId: options?.chainId ?? `single:${digest}`, terminalVulnClass: receipt.vulnClass,
     hops: [{ hopId: 'hop_1', surface, target: receipt.target, exchangeIds: receipt.exchangeIds, oobEventIds: receipt.oobEventIds,
       browserTraceIds: receipt.browserTraceIds, claimedDelta: receipt.claimedDelta, proofReceipt: receipt, }], causalEdges: [],
     terminalImpact: { terminalHopId: 'hop_1', claimedImpact: receipt.claimedDelta, proofReceipt: receipt,
-      preChainControlExchangeIds: [], postChainReadbackExchangeIds: [], },
-    replayMode: options?.replayMode ?? 'fresh_clean_replay',...(options?.benchmarkMode !== undefined ? { benchmarkMode: options.benchmarkMode } : {}), })
+      preChainControlExchangeIds: [], postChainReadbackExchangeIds: [] },
+    replayMode: options?.replayMode ?? 'fresh_clean_replay',...(options?.benchmarkMode !== undefined ? { benchmarkMode: options.benchmarkMode } : {}) })
 }
