@@ -308,6 +308,7 @@ Read-only audits, compatibility analysis, docs, and verifier-only changes are us
 
 1. **B1 — No-op wakeup → straight back to waiting.** If a wakeup has nothing to act on, the **only** call is `swarm_wait(since=<last_seq>)`: zero status write-ups, zero separate `read_board` turns, zero `manage_task` status polling. Never read the board in one turn and `swarm_wait` in the next — `swarm_wait` already returns the new messages when it wakes.
 2. **B2 — Update the user only when something changes.** Report **only** on a merge, a failure, a decision needed, an `exit 42` handoff, or something blocked on the user. If nothing changed, say nothing (the user can still ask "status?" at any time). This supersedes the pulse narration below: the pulse still runs and acts if needed, but produces **zero user output** when nothing is actionable or changed.
+3. **A1/A2 — Batch parallel dispatches & trust summary lines.** Start parallel dispatches as **one** background task with `node scripts/run-batch.mjs --job '<stream>=node scripts/dispatch-worker.mjs …' …` (`WaitMsBeforeAsync: 500`). Do **not** read worker or merge log files unless a job failed or handed off (`exit 42`); treat the `[dispatch-worker] DONE`, `[run-batch] DONE`, or `merge-stream:` summary line as the authoritative result.
 
 ### Coordinator memory & 256K compaction
 
@@ -353,7 +354,9 @@ While a multi-stream batch is in flight:
    hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse)).
 7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1);
    tell the user only on a merge, failure, decision needed, `exit 42` handoff,
-   or user blocker (B2).
+   or user blocker (B2). Parallel dispatches → one `scripts/run-batch.mjs`
+   background task; trust its summary lines, skip log files unless a job failed
+   or exited `42` (A1/A2).
 8. Made or accepted a meaningful decision? → one `DECISION: <what> — <why>`
    line (M1). Just resumed, or unsure what was decided/asked? → `handoff.md` +
    `history.md` tail and/or `agy-recall.mjs --room <room> "<query>"` before
