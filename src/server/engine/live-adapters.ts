@@ -6,10 +6,9 @@
  * real confirmation-kernel verification (`compileTraceToKovoVerifyScript` + `runAgentScriptProof`),
  * and native `Store` persistence + terminal run closure.
  */
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import type { Finding, HttpMethod } from '../../domain.ts'
-import { preserveAnonSentinelOnProbeSteps } from '../../replay-spec.ts'
+import type { HttpMethod } from '../../domain.ts'
 import type { PersonaAuthManager, PersonaSessionClone } from '../boundary/auth/persona-auth.ts'
 import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from '../boundary/custody/principal.ts'
 import { personaSecrets, resolveRunPersonas, type ResolvedPersona } from '../boundary/custody/vault.ts'
@@ -25,7 +24,7 @@ import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 import { cloneWorkerPersona } from '../session-isolation.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
-import type { AgentScriptProofRecord, Assignment, Run, Store } from '../store.ts'
+import type { Assignment, Run, Store } from '../store.ts'
 import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { agentProofAttribution, serializeCompositeProofReceiptRow } from '../verify/inline/exec-verify.ts'
 import { collectDataAccessObligations, type GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
@@ -36,6 +35,7 @@ import { adjudicateTranscript, adjudicateTranscriptWithChoreography, bugClassFro
 import { createLiveChoreographySeam, type LiveChoreographySeam } from '../verify/inline/verify-auto-choreograph.ts'
 import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { persistMatrixTenancyFinding, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
+import { persistConfirmedKernelFinding } from './finding-attribution.ts'
 import { loadRuntimeServerActionsFromStorage } from './probing-helpers.ts'
 import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../verify/rpc/verify-rpc.ts'
 import { allowedPersonasForV9Verify, buildCompositeVerifyOptionsFromGrant, extractTargetTenantFromExchange, isCrossTenantOwnerAuthzClass, resolvePersonaCrossTenant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
@@ -57,7 +57,7 @@ import { liveKisSink } from './live-confirm-veto.ts'
 import { createLiveProveHypothesisHost } from './option7-prove-hypothesis.ts'
 import { resolveSpecialistModelPool } from './specialist-auditors.ts'
 import { captureV9ExchangeCustody, createV9CorroboratedVerifier, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
-import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
+import { replayTranscriptExchangesOf } from './finding-narrative.ts'
 import { decodeRecordedResponseJson, stripNamedSecrets } from './corroborated-verify-helpers.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { isGenuineMultiHopDraft, withRecordedTranscriptAdjudication } from './option7-tools.ts'
@@ -73,6 +73,7 @@ import type { V9Option7ExecutionSeam } from './index.ts'
 import { attempt, degradeTo, reportDegradedStages } from '../core/result/stage-result.ts'
 
 export { resolveV9RepoDir }
+export { persistConfirmedKernelFinding }
 export { buildV9Grant, V9_STATE_CHANGE_DENIAL_CODE, type V9CoverageEntry, type V9CoverageRecorder, type V9PriorQuarantine } from './live-seam-helpers.ts'
 
 export type V9TerminationReason = 'completed' | 'budget_exhausted' | 'timed_out' | 'aborted'
@@ -361,7 +362,7 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
 }
 
 export type V9CsrfMode = 'auto' | 'omit'
-export type V9EngineHttpRequest = EngineHttpRequest & { readonly csrfMode?: V9CsrfMode }
+export type V9EngineHttpRequest = EngineHttpRequest & { readonly csrfMode?: V9CsrfMode; readonly followRedirects?: boolean } // `false`: keep the 3xx + `Location` (EntityFactory 303-create readback)
 export interface V9WebSocketRequest {
   readonly origin: string; readonly path: string; readonly query?: Readonly<Record<string, string>>
   readonly headers?: Readonly<Record<string, string>>; readonly originHeader?: string; readonly principalId?: string
@@ -395,7 +396,7 @@ export function toBrokerRequest(e: Pick<V9EgressCtx, 'run' | 'assignmentId' | 'g
   assertV9BrokerAdmissible(e.grant.personas, req.origin, usePersona ? req.principalId : undefined, headers)
   const omitCsrf = req.csrfMode === 'omit', isAuthMutation = usePersona && MUTATION_METHODS.has(method)
   if (isAuthMutation && !omitCsrf) { const sameOrigin = URL.canParse(req.origin) ? new URL(req.origin).origin : req.origin.trim().replace(/\/+$/, ''); if (!hasHeaderCI(headers, 'origin')) headers.Origin = sameOrigin; if (!hasHeaderCI(headers, 'referer')) headers.Referer = `${sameOrigin}/` }
-  return { usePersona, brokerReq: { origin: req.origin, method, pathAndQuery: buildPathAndQuery(req.path, req.query), headers, ...(req.body !== undefined ? { body: req.body } : {}), ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(isAuthMutation && !omitCsrf && isCookieAuthPersona(persona) ? { csrfBind: true } : {}), ...(timeoutMs !== undefined && timeoutMs > 0 ? { timeoutMs } : {}), runId: e.run.id, assignmentId: e.assignmentId, scopeRevision: e.run.scopeRevision, secrets: e.secrets, onRawResponse: onRaw } }
+  return { usePersona, brokerReq: { origin: req.origin, method, pathAndQuery: buildPathAndQuery(req.path, req.query), headers, ...(req.body !== undefined ? { body: req.body } : {}), ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(isAuthMutation && !omitCsrf && isCookieAuthPersona(persona) ? { csrfBind: true } : {}), ...(timeoutMs !== undefined && timeoutMs > 0 ? { timeoutMs } : {}), ...(typeof req.followRedirects === 'boolean' ? { followRedirects: req.followRedirects } : {}), runId: e.run.id, assignmentId: e.assignmentId, scopeRevision: e.run.scopeRevision, secrets: e.secrets, onRawResponse: onRaw } }
 }
 
 /** Execute a scoped WebSocket request through `broker.executeWebSocket` (or `broker.probeWebsocket`) with persona admission + default same-origin `Origin`. */
@@ -511,46 +512,6 @@ export function vulnClassForInvariant(invariant: SecurityInvariant, draft: Compi
   if (invariant.kind === 'trust_boundary_forgery') return 'cryptographic_scope_replay'
   if (invariant.kind === 'input_execution_safety') return 'injection'
   return draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
-}
-
-export function persistConfirmedKernelFinding(input: {
-  storage: Store; run: Run; assignment: Assignment; draft: CompiledReplayDraft; vulnClass: string
-  reason: string; script: string; receiptRow: ReplayProofReceiptRow; exchangeIds: string[]; secrets: readonly NamedSecret[]; coverage: V9CoverageLedger
-  /** D4: host-recorded request headers of the terminal probe hop (restores the exact anon sentinel on the persisted probe step). */
-  terminalSentHeaders?: Readonly<Record<string, string>>
-  /** Kernel replay transcript: cited `gx-*` exchanges are persisted to `broker_exchanges` and the receipt display IDs remapped. */
-  transcript?: readonly ReplayTranscriptExchange[]
-}): string {
-  const { storage, run, assignment, draft, script, secrets } = input
-  const origin = draft.terminal.origin, shape = kernelReceiptShape(input.receiptRow, draft.hops.map(h => h.personaId)) // all-anonymous proof → missing_authentication (CWE-306), never BOLA
-  const vulnClass = kernelFindingVulnClass({ vulnClass: input.vulnClass, hopActors: shape.hopActors, method: draft.terminal.method, path: draft.terminal.path, exchanges: input.transcript ?? [] })
-  const asset = run.candidates.find(c => c.origin.toLowerCase() === origin.toLowerCase()) ?? run.candidates.find(c => run.approved.includes(c.id)) ?? run.candidates[0]!
-  const findingId = randomUUID()
-  const attribution = agentProofAttribution(vulnClass)
-  const linked = linkReceiptExchangeIds(input.receiptRow, input.transcript ?? [], ex => storage.recordExchange({ runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision, ...brokerExchangeRowInput(ex), secrets }).id)
-  const receiptRow = linked.row, exchangeIds = [...new Set([...receiptRow.receipt.exchangeIds.filter(id => linked.persistedIds.includes(id)), ...input.exchangeIds])] // replay pair (control first), then exploration
-  const story = composeKernelFindingNarrative({ vulnClass, attribution, method: draft.terminal.method, path: draft.terminal.path, ...shape, exchanges: input.transcript ?? [] })
-  const artifact = storage.addArtifact(run, assignment, 'replay', `v9 kernel-verified · ${draft.terminal.method} ${draft.terminal.path}`,
-    JSON.stringify({ vulnClass, terminal: draft.terminal, causalEdges: draft.causalEdges, receipt: receiptRow, exchangeIds, kernelReason: input.reason }, null, 2), `v9-verify:${findingId}`, secrets)
-  const proofRecord: AgentScriptProofRecord = { replaySpecId: '', findingId, verdict: 'confirmed', runtime: 'ts',
-    scriptSha256: createHash('sha256').update(script).digest('hex'), artifactId: artifact.id, receipt: receiptRow, createdAt: Date.now() }
-  const origins = [...new Set([origin, ...draft.hops.map(h => h.origin)])]
-  const terminalStepId = draft.hops[draft.hops.length - 1]?.hopId
-  const replaySpec = terminalStepId && input.terminalSentHeaders
-    ? preserveAnonSentinelOnProbeSteps(draft.replaySpec, new Map([[terminalStepId, input.terminalSentHeaders]]))
-    : draft.replaySpec
-  const specRow = storage.createReplaySpec(run, assignment, findingId, replaySpec, origins, { initialAttemptCount: 1, verifiedInline: true, proof: proofRecord })
-  const finding: Finding = {
-    id: findingId, origin, title: story.title, status: 'confirmed', severity: draft.terminal.impactTier === 'privileged_state_mutation' ? 'high' : 'medium',
-    reason: redact(story.reason, secrets), remediation: redact(story.remediation, secrets), impact: redact(story.impact, secrets), recheck: redact(story.recheck, secrets),
-    category: attribution.category, cwe: attribution.cwe, confidence: 'high', verification: story.verification,
-    verificationTier: 'runtime_confirmed', findingKind: draft.hops.length >= 2 ? 'multi_step_chain' : undefined,
-    replaySpecId: specRow.id, exchangeIds: exchangeIds.slice(0, 16), evidenceIds: [artifact.id], scopeRevision: run.scopeRevision,
-  }
-  storage.upsertChainFinding(run, asset.id, finding, specRow.id, origins)
-  input.coverage.report({ origin, category: attribution.category, status: 'reported', summary: finding.title, linkedFindingId: findingId,
-    route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`, exchangeIds: finding.exchangeIds ?? [] })
-  return findingId
 }
 
 const PUBLIC_TERMINAL_VETO_CODES: ReadonlySet<string> = new Set(['victim_setup_idor_public_route', 'public_route_or_anon_canary_leak', 'public_access_veto'])
