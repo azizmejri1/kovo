@@ -291,6 +291,19 @@ What the bridge guarantees:
   `safetyStops`, `fallbackCredit`, `tier`, `worktree`,
   `nextTier: "gemini-neon"`, `tertiaryTier: "opencode-go/deepseek-v4.1-flash"`).
   `.kovo-handoff.json` is coordination state — never commit it.
+- **Per-worker memory cap:** every worker child (`claude`, and the OpenCode
+  fallback) runs in its own `systemd-run --user --scope` unit
+  (`kovo-worker-<branch>-<ts>-<pid>`) under `kovo-workers.slice` with
+  `MemoryMax=12G` (`--mem-max <size>` / `KOVO_WORKER_MEM_MAX`; `--mem-tier heavy`
+  = 32G for benchmark / VM / dogfood jobs) and `MemorySwapMax=0`; the slice caps
+  all workers at 64G (`KOVO_WORKERS_MEM_MAX`). A runaway kills only its own
+  scope, never the room pane. A cap kill reports
+  `[dispatch-worker] DONE status=oom exit=137 … mem_peak=<bytes> mem_cap=<size> log=…`
+  with **no** handoff/escalation and the worktree intact: split the task or
+  re-dispatch with `--mem-tier heavy`. Every DONE line carries
+  `mem_peak=<bytes|-> mem_cap=<size|off>`. No user bus (CI, macOS) -> one
+  warning, uncapped; `KOVO_WORKER_MEM_CAP=0` opts out; `--dry-run` shows the
+  wrapper under `memCap`.
 
 **Exact 3-tier escalation ladder (same preserved worktree throughout):**
 1. **Primary (`--tier standard`):** Claude Code `claude-opus-5-5` via

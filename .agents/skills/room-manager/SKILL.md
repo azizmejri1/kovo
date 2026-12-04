@@ -146,6 +146,16 @@ node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
   `.kovo-handoff.json` lands outside the repo
   (`$KOVO_DISPATCH_RESEARCH_HANDOFF_DIR`, default
   `$TMPDIR/kovo-research-handoffs/`; the path is printed on stderr).
+- **Memory caps:** each worker child runs in its own `systemd-run --user --scope`
+  unit under `kovo-workers.slice` (`MemoryMax=12G`, swap off; `--mem-tier heavy`
+  = 32G for benchmark / VM / dogfood jobs; `--mem-max <size>` /
+  `KOVO_WORKER_MEM_MAX`; slice total 64G via `KOVO_WORKERS_MEM_MAX`), so a
+  runaway kills only that worker, never this room's pane scope. `status=oom
+  exit=137` on the DONE line = cap kill, not a model failure: no handoff,
+  worktree intact — split the task or re-dispatch with `--mem-tier heavy`
+  (never escalate it to Gemini Neon). Every DONE line carries
+  `mem_peak=<bytes|-> mem_cap=<size|off>`; no user bus -> one warning,
+  uncapped; `KOVO_WORKER_MEM_CAP=0` opts out.
 - **Never** call `claude -p` directly and **never** pass `--fallback-model`.
 
 ### Tier 2 — Fallback ONLY on `exit 42`: Gemini Neon (`gemini-4-neon-high`)
