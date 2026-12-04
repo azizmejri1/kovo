@@ -96,7 +96,11 @@ test('opt-out / delegated guard names are stripped; real permission / admin guar
   assert.ok(!/PermissionGuard/.test(stripOptOutGuards('PublicEndpointGuard, NoPermissionGuard')))
   assert.ok(/SettingsPermissionGuard/.test(stripOptOutGuards('NoPermissionGuard, SettingsPermissionGuard(Flag.X)')))
 
-  const guarded = modelOf({ 'src/settings/settings.controller.ts': nestController([`@Controller('settings')`], [
+  // C6-P1: the permission factory's body must be on disk with a live deny; a guard name alone never restricts.
+  const factory = ['export const SettingsPermissionGuard = (flag: PermissionFlag): Type<CanActivate> => {', '  class Mixin implements CanActivate {',
+    '    async canActivate(ctx: ExecutionContext): Promise<boolean> {', '      if (!(await this.svc.userHasPermission(ctx, flag))) throw new ForbiddenException()',
+    '      return true', '    }', '  }', '  return mixin(Mixin)', '}'].join('\n')
+  const guarded = modelOf({ 'src/settings/settings-permission.guard.ts': factory, 'src/settings/settings.controller.ts': nestController([`@Controller('settings')`], [
     `  @Patch('security')`,
     `  @UseGuards(JwtAuthGuard, NoPermissionGuard, SettingsPermissionGuard(PermissionFlag.SECURITY))`,
     `  async updateSecurity(@Req() req: Request) {`,

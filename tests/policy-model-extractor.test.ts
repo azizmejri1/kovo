@@ -28,6 +28,40 @@ function modelOf(files: Files): PolicyModel {
   } finally { rmSync(root, { recursive: true, force: true }) }
 }
 
+/**
+ * Real NestJS guard bodies on disk: a role-named / `*PermissionGuard` name alone never restricts (C6-P1, body-proven only),
+ * so fixtures that expect admin premises ship the guard classes / factories with a live deny exit.
+ */
+const NEST_GUARD_BODIES: Files = {
+  'src/engine/guards/nest-guards.ts': [
+    `export const SettingsPermissionGuard = (flag: PermissionFlagType): Type<CanActivate> => {`,
+    `  class SettingsPermissionMixin implements CanActivate {`,
+    `    async canActivate(context: ExecutionContext): Promise<boolean> {`,
+    `      const ok = await this.permissions.userHasWorkspaceSettingPermission(context, flag)`,
+    `      if (ok === true) return true`,
+    `      throw new PermissionsException()`,
+    `    }`,
+    `  }`,
+    `  return mixin(SettingsPermissionMixin)`,
+    `}`,
+    `export function PermissionGuard(permission: WorkspacePermission): Type<CanActivate> {`,
+    `  class PermissionMixin implements CanActivate {`,
+    `    canActivate(context: ExecutionContext): boolean {`,
+    `      if (!this.roles.memberHasPermission(context, permission)) throw new ForbiddenException()`,
+    `      return true`,
+    `    }`,
+    `  }`,
+    `  return mixin(PermissionMixin)`,
+    `}`,
+    `export class AdminPanelGuard implements CanActivate {`,
+    `  canActivate(context: ExecutionContext): boolean {`,
+    `    const request = GqlExecutionContext.create(context).getContext().req`,
+    `    return userIsFullAdmin(request.user)`,
+    `  }`,
+    `}`,
+  ].join('\n'),
+}
+
 function assertTwin(name: string, build: (twin: Twin) => Files, expect: { symbol: string; roles: readonly string[]; language: string }): PolicyModel {
   const vuln = modelOf(build('vulnerable')), clean = modelOf(build('clean'))
   const leads = vuln.missingGuardLeads.filter(l => l.confidence === 'high')
@@ -441,6 +475,7 @@ test('runShardedAppAudit is fail-safe when the static policy-model pass throws (
 
 test('TS NestJS/GraphQL (Twenty): @Mutation/@Query route hints (/graphql & /metadata) + @UseGuards(PermissionGuard/AdminGuard)/WorkspacePermission', () => {
   const buildCore = (twin: Twin): Files => ({
+    ...NEST_GUARD_BODIES,
     'src/engine/core-modules/workspace/workspace.resolver.ts': [
       `import { UseGuards } from '@nestjs/common'`,
       `import { Mutation, Query, Resolver } from '@nestjs/graphql'`,
@@ -484,6 +519,7 @@ test('TS NestJS/GraphQL (Twenty): @Mutation/@Query route hints (/graphql & /meta
   assert.ok(vulnCore.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /graphql#gql:mutation:updateBillingPlan'))
 
   const meta = modelOf({
+    ...NEST_GUARD_BODIES,
     'src/engine/metadata-modules/role/role.resolver.ts': [
       `@Resolver()`,
       `export class RoleResolver {`,
@@ -630,6 +666,7 @@ test('Wave 5 TS tRPC: one-procedure-per-file router directories group siblings a
 
 test('Wave 5 TS NestJS: 20-line decorator stack above @Mutation retains @UseGuards without truncation', () => {
   const buildTall = (twin: Twin): Files => ({
+    ...NEST_GUARD_BODIES,
     'src/engine/core-modules/workspace/workspace.resolver.ts': [
       `import { UseGuards } from '@nestjs/common'`,
       `import { Mutation, Resolver } from '@nestjs/graphql'`,

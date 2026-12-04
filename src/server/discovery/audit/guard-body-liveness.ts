@@ -6,9 +6,10 @@
  *   - a deny / tenant check inside a constant-false branch (`if (false) { throw new ForbiddenException() }`);
  *   - a check placed after an unconditional `return` / `throw` in the same block (unreachable).
  * `maskDeadCode` blanks such dead code (line-preserving, so callers keep their line numbers) before a deny / tenant
- * signal scan, and `collectVacuousGuardNames` lists guard classes / middleware whose live body grants without any
- * identity / role / permission check. Both are conservative in the 0-FP direction: anything not understood stays live
- * and any unknown call keeps a guard non-vacuous.
+ * signal scan. `classifyGuardBody` returns a tri-state verdict (`proven_enforced` | `vacuous` | `unknown`) and
+ * `collectVacuousGuardNames` / `collectGuardBodyVerdicts` index it per guard class / factory / middleware. Only a body
+ * with a live deny exit behind an identity check is `proven_enforced`; anything not understood is `unknown`, which
+ * neither certifies a guard nor suppresses a lead (C6-P1: a guard's name never certifies it).
  */
 
 const BLOCK_OPEN = '{', BLOCK_CLOSE = '}'
@@ -191,53 +192,153 @@ export function maskDeadCode(text: string): string {
 export const maskDeadCodeLines = (lines: readonly string[]): string[] => maskDeadCode(lines.join('\n')).split('\n')
 
 // ----------------------------------------------------------------------------------------------------------------
-// Vacuous guards
+// Guard body verdicts (tri-state, C6-P1 "defang before delete")
 // ----------------------------------------------------------------------------------------------------------------
+//
+// A guard is certified `proven_enforced` ONLY by its resolved live body: a reachable deny exit (`throw` / `raise`,
+// `return false|null`, a 401/403 response, `next(err)`, or a falsifiable identity check returned as the verdict) behind an
+// identity / role / tenant signal. Its class / symbol name never certifies anything. A body that grants on every path
+// (`return true`, `x || true`, `true && …`) is `vacuous`; anything else — an unknown call, no deny exit, an unresolved or
+// ambiguous definition — is `unknown`. Only `proven_enforced` may restrict a route or suppress a lead.
 
-const IDENTITY_WORD_RE = /\b(?:users?|roles?|perms?|permissions?|scopes?|claims?|principal|identity|sessions?|tokens?|jwt|auth\w*|tenants?\w*|owners?\w*|admins?\w*|accounts?|members?\w*|apikey|api_key|ability|abilities|polic(?:y|ies)|grants?|acl|rbac|privileges?|credentials?|signature|verify\w*|validate\w*|ips?)\b/i
-const IDENTITY_CAMEL_RE = /[a-z0-9](?:User|Role|Perm|Permission|Scope|Claim|Principal|Session|Token|Jwt|Auth|Tenant|Owner|Admin|Member|Account|Policy|Grant|Privilege|Credential)/
+const IDENTITY_WORD_RE = /\b(?:users?|roles?|perms?|permissions?|scopes?|claims?|principal|identity|sessions?|tokens?|jwt|auth\w*|tenants?\w*|owners?\w*|admins?\w*|accounts?|members?\w*|workspaces?\w*|organi[sz]ations?\w*|apikey|api_key|ability|abilities|polic(?:y|ies)|grants?|acl|rbac|privileges?|credentials?|signature|verify\w*|validate\w*|ips?)\b/i
+const IDENTITY_CAMEL_RE = /[a-z0-9](?:User|Role|Perm|Permission|Scope|Claim|Principal|Session|Token|Jwt|Auth|Tenant|Owner|Admin|Member|Account|Workspace|Organi[sz]ation|Policy|Grant|Privilege|Credential)/
 const hasIdentitySignal = (s: string): boolean => IDENTITY_WORD_RE.test(s) || IDENTITY_CAMEL_RE.test(s)
+/** Role / privilege vocabulary of a proven check (`admin` flag): what the deny is about, read from the body, never the name. */
+const ADMIN_CHECK_RE = /admin|role|superuser|staff|permission|privilege|polic(?:y|ies)|rbac|\bacl\b|abilit|\bcan[A-Z]\w*|scope|grant|owner/i
+/** Tenant / ownership vocabulary of a proven check (`tenant` flag). */
+const TENANT_CHECK_RE = /tenant|organi[sz]ation|\borg(?:s|Id|_id)?\b|workspace|account|membership|member|owner|belongs/i
 /** Request / execution-context plumbing that reads but never checks (`ctx.switchToHttp().getRequest()`, `reflector.get(...)`). */
 const PLUMBING_DECL_RE = /^(?:const|let|var|final|val)\s+[^=]+=\s*(?:await\s+)?(?:GqlExecutionContext\.create\b|(?:[\w$.]+\.)?(?:switchToHttp\(\)\s*\.\s*getRequest|switchToHttp\(\)\s*\.\s*getResponse|getContext|getRequest|getArgs|getArgByIndex|getHandler|getClass|getType|reflector\.get(?:AllAndOverride|AllAndMerge)?)\b)[^;]*;?$/
 /** Declaration that is a pure property read (no call): `const { user } = request`. */
 const PURE_READ_DECL_RE = /^(?:const|let|var|final|val)\s+[^=()]+=\s*[^()]*;?$/
 const LOG_STMT_RE = /^(?:console|this\.logger|logger|log)\s*\.\s*\w+\s*\(/
-const TRUTHY_LITERAL_RE = /^(?:await\s+)?(?:true|!\s*0|!\s*false|1|Promise\.resolve\(\s*true\s*\)|of\(\s*true\s*\))\s*(?:;|$|\|\||&&)/
-const NEXT_CALL_RE = /^(?:return\s+)?(?:await\s+)?next\s*\(\s*\)\s*;?$/
+const TRUTHY_LITERAL_RE = /^(?:await\s+)?(?:true|!\s*0|!\s*false|1|Promise\.resolve\(\s*true\s*\)|of\(\s*true\s*\))$/
+const FALSY_LITERAL_RE = /^(?:await\s+)?(?:false|null|undefined|None|nil|0|!\s*1|!\s*true|Promise\.resolve\(\s*false\s*\)|of\(\s*false\s*\))$/
+const NEXT_CALL_RE = /^(?:return\s+)?(?:await\s+)?next\s*\(\s*\)$/
+const NEXT_ERR_RE = /^(?:return\s+)?(?:await\s+)?next\s*\(\s*\S/
+const THROW_RE = /^(?:throw|raise)\b/
+/** 401 / 403 response exits (`res.status(403)`, `return reply.code(401).send()`, `res.sendStatus(403)`). */
+const DENY_RESPONSE_RE = /^(?:return\s+)?(?:await\s+)?[\w$]+(?:\.[\w$]+)*\.(?:status|code|sendStatus|writeHead)\(\s*(?:40[13]|HttpStatus\.(?:FORBIDDEN|UNAUTHORIZED))\b/
+/** Paren-headed control statements whose condition is recorded and whose body is walked as ordinary statements. */
+const PAREN_HEADER_RE = /^(?:if|while|for|switch|catch|with)\s*\(/
+const BARE_KEYWORD_RE = /^(?:else|try|catch|finally|do)\b/
+const CALL_RE = /[\w$\])]\s*\(/
+const stripStrings = (s: string): string => s.replace(/(['"`])(?:\\.|(?!\1)[^\\\n])*\1/g, '""')
 
-/** Grant classification of one `return <expr>`: 'grant' (truthy, no check), 'check', or 'other'. */
-function classifyReturn(expr: string): 'grant' | 'check' | 'other' {
-  const e = expr.replace(/;\s*$/, '').trim()
-  const lit = TRUTHY_LITERAL_RE.exec(e)
-  if (!lit) return hasIdentitySignal(e) ? 'check' : 'other'
-  const rest = e.slice(lit[0].length).trim()
-  if (!rest) return 'grant'
-  if (lit[0].includes('||')) return 'grant' // `true || x` is always true
-  return hasIdentitySignal(rest) || rest.includes('(') ? 'check' : 'grant'
+/** Index of the `)` matching the `(` at `open` (strings skipped), or -1. */
+function matchParen(text: string, open: number): number {
+  let depth = 0
+  for (let k = open; k < text.length; k += 1) {
+    const c = text[k]!
+    if (c === '"' || c === "'" || c === '`') { k = skipString(text, k) - 1; continue }
+    if (c === '(') depth += 1
+    else if (c === ')' && (depth -= 1) === 0) return k
+  }
+  return -1
 }
 
+/** Split `expr` on a top-level binary operator (`||` / `&&`), parens / brackets / strings respected. */
+function splitTop(expr: string, op: '||' | '&&'): string[] {
+  const out: string[] = []
+  let depth = 0, from = 0
+  for (let k = 0; k < expr.length; k += 1) {
+    const c = expr[k]!
+    if (c === '"' || c === "'" || c === '`') { k = skipString(expr, k) - 1; continue }
+    if (c === '(' || c === '[' || c === BLOCK_OPEN) depth += 1
+    else if (c === ')' || c === ']' || c === BLOCK_CLOSE) depth -= 1
+    else if (depth === 0 && expr.startsWith(op, k)) { out.push(expr.slice(from, k)); from = k + 2; k += 1 }
+  }
+  out.push(expr.slice(from))
+  return out.map(unwrap)
+}
+
+/** Strip `await`, a trailing `;`, and redundant wrapping parens: `(  (a && b) )` -> `a && b`. */
+function unwrap(expr: string): string {
+  let e = expr.trim().replace(/;\s*$/, '').trim()
+  for (;;) {
+    if (e.startsWith('await ')) { e = e.slice(6).trim(); continue }
+    if (e.startsWith('(') && matchParen(e, 0) === e.length - 1) { e = e.slice(1, -1).trim(); continue }
+    return e
+  }
+}
+
+type ReturnClass = 'grant' | 'deny' | 'check' | 'other'
 /**
- * True when a guard / middleware body grants (`return true`, `next()`) without any live identity / role / permission
- * check, deny path, or unknown call. Dead branches and post-exit statements are ignored (`maskDeadCode`).
+ * Classify the expression of one `return <expr>` by constant folding over top-level `||` / `&&`: any always-truthy
+ * disjunct (`user || true`, `true || x`) grants; a falsy literal or a 401/403 response denies; a falsifiable residual with
+ * an identity signal is a `check` (it can return false = a deny exit); a residual with no identity signal and no call is a
+ * benign read (`true && this.enabled` grants); anything else is `other` (an unknown call decides).
  */
-export function isVacuousGuardBody(body: string): boolean {
+function classifyReturn(expr: string): ReturnClass {
+  const e = unwrap(expr)
+  if (!e || TRUTHY_LITERAL_RE.test(e)) return 'grant'
+  if (FALSY_LITERAL_RE.test(e) || DENY_RESPONSE_RE.test(e) || NEXT_ERR_RE.test(e)) return 'deny'
+  if (NEXT_CALL_RE.test(e)) return 'grant'
+  const disjuncts = splitTop(e, '||')
+  if (disjuncts.some(d => TRUTHY_LITERAL_RE.test(d))) return 'grant' // `x || true` is always true
+  const residual = disjuncts.flatMap(d => splitTop(d, '&&').filter(c => !TRUTHY_LITERAL_RE.test(c))).join(' && ')
+  if (!residual) return 'grant'
+  if (hasIdentitySignal(stripStrings(residual))) return 'check'
+  return CALL_RE.test(residual) ? 'other' : 'grant'
+}
+
+/** Live statements of a body: `{ cond }` for each control header, `{ stmt }` for every other statement (braces skipped). */
+function liveStatements(live: string): Array<{ readonly cond: string } | { readonly stmt: string }> {
+  const out: Array<{ readonly cond: string } | { readonly stmt: string }> = []
+  for (let k = 0; k < live.length;) {
+    const c = live[k]!
+    if (/\s/.test(c) || c === BLOCK_OPEN || c === BLOCK_CLOSE || c === ';') { k += 1; continue }
+    const head = live.slice(k, k + 16)
+    const paren = PAREN_HEADER_RE.exec(head)
+    if (paren) {
+      const open = k + paren[0].length - 1, close = matchParen(live, open)
+      if (close > open) { out.push({ cond: live.slice(open + 1, close) }); k = close + 1; continue }
+    }
+    const bare = BARE_KEYWORD_RE.exec(head)
+    if (bare) { k += bare[0].length; continue }
+    const end = Math.max(k + 1, statementEnd(live, k))
+    const stmt = live.slice(k, end).trim().replace(/;\s*$/, '').trim()
+    if (stmt) out.push({ stmt })
+    k = end
+  }
+  return out
+}
+
+export type GuardBodyVerdict = 'proven_enforced' | 'vacuous' | 'unknown'
+/** Body verdict plus what a proven deny is about (`admin`: role / privilege, `tenant`: tenant / ownership), read from the body. */
+export interface GuardBodyEvidence { readonly verdict: GuardBodyVerdict; readonly admin: boolean; readonly tenant: boolean }
+const UNKNOWN_EVIDENCE: GuardBodyEvidence = { verdict: 'unknown', admin: false, tenant: false }
+
+/**
+ * Tri-state verdict of one guard / middleware body (see section header). Dead branches and post-exit statements are
+ * ignored (`maskDeadCode`); string literals never count as identity signals (a deny message is not a check).
+ */
+export function classifyGuardBody(body: string): GuardBodyEvidence {
   const live = maskDeadCode(body)
-  let grant = false
-  for (const raw of live.split(/\n|;/)) {
-    let s = raw.trim().replace(/^[{}]+\s*/, '').replace(/\s*[{}]+$/, '').trim()
-    if (!s || /^[{}()\s;]*$/.test(s)) continue
-    s = s.replace(TRUTHY_IF_PREFIX_RE, '').replace(/^\{\s*/, '').trim()
-    if (!s || /^else\b\s*\{?$/.test(s)) continue
-    if (NEXT_CALL_RE.test(s)) { grant = true; continue }
-    if (/^return\b/.test(s)) {
-      if (classifyReturn(s.slice(6)) !== 'grant') return false
-      grant = true
+  let grant = false, deny = false, unknown = false
+  const checks: string[] = []
+  for (const s of liveStatements(live)) {
+    if ('cond' in s) { checks.push(s.cond); if (CALL_RE.test(s.cond)) unknown = true; continue }
+    const st = s.stmt
+    if (NEXT_CALL_RE.test(st)) { grant = true; continue }
+    if (THROW_RE.test(st) || NEXT_ERR_RE.test(st) || DENY_RESPONSE_RE.test(st)) { deny = true; continue }
+    if (/^return\b/.test(st)) {
+      const kind = classifyReturn(st.slice(6))
+      if (kind === 'grant') grant = true
+      else if (kind === 'deny') deny = true
+      else { checks.push(st.slice(6)); if (kind === 'check') deny = true; else unknown = true }
       continue
     }
-    if (PLUMBING_DECL_RE.test(s) || PURE_READ_DECL_RE.test(s) || LOG_STMT_RE.test(s)) continue
-    return false // any other live statement (condition, throw, call, assignment) may be a real check
+    if (PLUMBING_DECL_RE.test(st) || PURE_READ_DECL_RE.test(st) || LOG_STMT_RE.test(st)) continue
+    checks.push(st)
+    unknown = true // any other live statement (call, assignment, loop) may decide: never vacuous, never proven by itself
   }
-  return grant
+  const checkText = checks.join('\n')
+  if (deny && hasIdentitySignal(stripStrings(checkText))) {
+    return { verdict: 'proven_enforced', admin: ADMIN_CHECK_RE.test(checkText), tenant: TENANT_CHECK_RE.test(checkText) }
+  }
+  return grant && !deny && !unknown ? { verdict: 'vacuous', admin: false, tenant: false } : UNKNOWN_EVIDENCE
 }
 
 /** `{ … }` body following the header match ending at `from` (first `{` before any `;`), or null. */
@@ -254,6 +355,8 @@ const GUARD_CLASS_RE = /\bclass\s+([A-Za-z_$][\w$]*)\b[^{]*\{/g
 const CAN_ACTIVATE_DEF_RE = /(?:^|[\s;{}])(?:public\s+|async\s+|override\s+)*canActivate\s*\([^)]*\)\s*(?::\s*[^{;]+)?(?=\{)/g
 /** Named middleware / guard functions: `function requireAdmin(req, res, next) {`, `const adminGuard = async (req, res, next) => {`. */
 const MIDDLEWARE_FN_RE = /\b(?:function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:function\s*)?\(([^)]*)\)\s*(?:=>\s*)?\{)/g
+/** Guard factories wrapping a `canActivate` class (`export const XGuard = (flag): Type<CanActivate> => { class M … return mixin(M) }`). */
+const GUARD_FACTORY_RE = /\b(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:function\s*)?\([^)]*\)\s*(?::\s*[^={;]+)?(?:=>\s*)?\{|function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::\s*[^{;]+)?\{)/g
 const GUARD_NAME_RE = /(?:Guard|Middleware|Interceptor)$|^(?:require|ensure|check|authorize|verify|must|only)[A-Z_]|^(?:is|has)[A-Z]\w*(?:Admin|Owner|Role|Staff)/
 const NEXT_PARAM_RE = /\bnext\b/
 /** Bound on files/bodies inspected so a hostile tree cannot make the scan unbounded. */
@@ -261,25 +364,42 @@ export const MAX_VACUOUS_GUARD_FILES = 20_000
 export const MAX_GUARD_BODY_CHARS = 8_000
 
 /**
- * Names of guard classes (`canActivate`) and next-style middleware functions whose live body is vacuous. A name defined
- * more than once with differing verdicts never resolves (ambiguous names stay trusted).
+ * Vacuous guard names (a `ReadonlySet`, unchanged for name-filter callers) carrying the full body-verdict map of every
+ * resolved guard class / factory / next-style middleware in `verdicts`. A name absent from `verdicts` is unresolved
+ * (`unknown`): it never restricts and never suppresses a lead.
  */
-export function collectVacuousGuardNames(files: Iterable<{ readonly content?: string; readonly text?: string }>): Set<string> {
-  const vacuous = new Set<string>(), real = new Set<string>()
+export type GuardVerdictIndex = ReadonlySet<string> & { readonly verdicts?: ReadonlyMap<string, GuardBodyEvidence> }
+
+/**
+ * Body verdicts of guard classes (`canActivate`, incl. classes built inside a named guard factory, recorded under the
+ * factory name too) and next-style middleware. A name defined more than once resolves to `proven_enforced` / `vacuous`
+ * only when every definition agrees; otherwise it is `unknown` (ambiguous names never certify).
+ */
+export function collectGuardBodyVerdicts(files: Iterable<{ readonly content?: string; readonly text?: string }>): Map<string, GuardBodyEvidence> {
+  const defs = new Map<string, GuardBodyEvidence[]>()
   let seen = 0
   const note = (name: string, body: string | null): void => {
-    if (!name || body === null || body.length > MAX_GUARD_BODY_CHARS) return
-    ;(isVacuousGuardBody(body) ? vacuous : real).add(name)
+    if (!name) return
+    const ev = body === null || body.length > MAX_GUARD_BODY_CHARS ? UNKNOWN_EVIDENCE : classifyGuardBody(body)
+    defs.set(name, [...(defs.get(name) ?? []), ev])
   }
   for (const file of files) {
     if ((seen += 1) > MAX_VACUOUS_GUARD_FILES) break
     const text = file.content ?? file.text ?? ''
     if (text.includes('canActivate')) {
+      const factories = [...text.matchAll(GUARD_FACTORY_RE)].map(f => {
+        const open = f.index + f[0].length - 1
+        return { name: f[1] ?? f[2] ?? '', open, close: matchBrace(text, open) }
+      }).filter(f => f.name && f.close > f.open)
       for (const cls of text.matchAll(GUARD_CLASS_RE)) {
         const open = cls.index + cls[0].length - 1, close = matchBrace(text, open)
         if (close < 0) continue
-        const classBody = text.slice(open + 1, close)
-        for (const m of classBody.matchAll(CAN_ACTIVATE_DEF_RE)) note(cls[1]!, bodyAfter(classBody, m.index + m[0].length))
+        const classBody = text.slice(open + 1, close), owners = factories.filter(f => f.open < cls.index && cls.index < f.close)
+        for (const m of classBody.matchAll(CAN_ACTIVATE_DEF_RE)) {
+          const body = bodyAfter(classBody, m.index + m[0].length)
+          note(cls[1]!, body)
+          for (const f of owners) note(f.name, body)
+        }
       }
     }
     if (!text.includes('next')) continue
@@ -288,8 +408,22 @@ export function collectVacuousGuardNames(files: Iterable<{ readonly content?: st
       if (GUARD_NAME_RE.test(name) && NEXT_PARAM_RE.test(params)) note(name, bodyAfter(text, m.index + m[0].length - 1))
     }
   }
-  for (const name of real) vacuous.delete(name)
-  return vacuous
+  const out = new Map<string, GuardBodyEvidence>()
+  for (const [name, evs] of defs) {
+    const v = evs[0]!.verdict
+    out.set(name, evs.every(e => e.verdict === v)
+      ? { verdict: v, admin: evs.every(e => e.admin), tenant: evs.every(e => e.tenant) } : UNKNOWN_EVIDENCE)
+  }
+  return out
+}
+
+/**
+ * Names of guard classes and next-style middleware whose live body is vacuous, carrying every resolved body verdict in
+ * `.verdicts` (`GuardVerdictIndex`). Ambiguous names (differing verdicts) are never vacuous.
+ */
+export function collectVacuousGuardNames(files: Iterable<{ readonly content?: string; readonly text?: string }>): Set<string> & { readonly verdicts: ReadonlyMap<string, GuardBodyEvidence> } {
+  const verdicts = collectGuardBodyVerdicts(files)
+  return Object.assign(new Set([...verdicts].filter(([, e]) => e.verdict === 'vacuous').map(([n]) => n)), { verdicts })
 }
 
 /** True when every guard-like identifier in a guard label (`UseGuards(AdminGuard)`, `requireAdmin`) is a known vacuous guard. */
@@ -298,4 +432,19 @@ export function isVacuousGuardLabel(label: string, vacuous: ReadonlySet<string> 
   const ids = [...label.matchAll(/[A-Za-z_$][\w$]*/g)].map(m => m[0])
   const hits = ids.filter(id => vacuous.has(id))
   return hits.length > 0 && ids.every(id => vacuous.has(id) || !GUARD_NAME_RE.test(id))
+}
+
+/**
+ * True when some identifier in a guard label resolves (via `index.verdicts`) to a `proven_enforced` body whose deny is about
+ * `kind` (`admin`: role / privilege; `tenant`: tenant / ownership). Name matches never count: an unresolved, ambiguous, or
+ * vacuous guard — or no index at all — is `unknown` and returns false (it must never suppress a lead).
+ */
+export function guardLabelEnforces(label: string, index: GuardVerdictIndex | undefined, kind: 'admin' | 'tenant'): boolean {
+  const verdicts = index?.verdicts
+  if (!verdicts || verdicts.size === 0) return false
+  for (const m of label.matchAll(/[A-Za-z_$][\w$]*/g)) {
+    const ev = verdicts.get(m[0])
+    if (ev?.verdict === 'proven_enforced' && ev[kind]) return true
+  }
+  return false
 }

@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { canonicalOperationTemplate, operationNameStems } from '../src/server/core/url/operation-suffix.ts'
-import { collectVacuousGuardNames, isVacuousGuardBody, maskDeadCode } from '../src/server/discovery/audit/guard-body-liveness.ts'
+import { classifyGuardBody, collectVacuousGuardNames, maskDeadCode, type GuardVerdictIndex } from '../src/server/discovery/audit/guard-body-liveness.ts'
 import { hasPostFetchTenantCheck } from '../src/server/discovery/audit/data-access-obligations.ts'
 import { nestGuardShape } from '../src/server/discovery/audit/policy-callee-guards.ts'
 import { extractPolicyModel } from '../src/server/discovery/audit/policy-model-extractor.ts'
@@ -141,10 +141,10 @@ test('vacuous canActivate on an *AdminGuard is not a restriction (body-inspected
   assert.equal(nestGuardShape('WorkspaceAdminGuard', vacuous).restricts, false)
   assert.equal(nestGuardShape('OwnerGuard', vacuous).restricts, true)
   for (const body of ['return true', 'if (true) return true\n    if (!req.user.isAdmin) throw new ForbiddenException()', 'return true && this.enabled']) {
-    assert.equal(isVacuousGuardBody(body), true, body)
+    assert.equal(classifyGuardBody(body).verdict, 'vacuous', body)
   }
   for (const body of ['return true && user.isAdmin', 'return super.canActivate(ctx)', 'if (!req.user) throw new UnauthorizedException()\n return true']) {
-    assert.equal(isVacuousGuardBody(body), false, body)
+    assert.notEqual(classifyGuardBody(body).verdict, 'vacuous', body)
   }
 })
 
@@ -154,8 +154,10 @@ test('Program Graph never certifies an admin route as guarded by a vacuous Admin
     routes: [{ id: 'r1', framework: 'nestjs', method: 'POST', path: '/admin/users', file: 'src/admin.controller.ts', line: 10, handler: 'AdminController.create',
       input: { params: [], query: [], body: [], headers: [] }, middleware: ['UseGuards(AdminGuard)'], guards: ['UseGuards(AdminGuard)'], mountedFrom: [], extraction: 'ast' }],
   } as unknown as ProgramGraph
-  const kinds = (vacuousGuards?: ReadonlySet<string>) => deriveCodeToRuntimeHypotheses(graph, vacuousGuards ? { vacuousGuards } : {}).map(h => h.kind)
-  assert.ok(!kinds().includes('admin_route_missing_admin_guard'), 'control: a real admin guard name suppresses the lead')
+  const kinds = (vacuousGuards?: GuardVerdictIndex) => deriveCodeToRuntimeHypotheses(graph, vacuousGuards ? { vacuousGuards } : {}).map(h => h.kind)
+  assert.ok(kinds().includes('admin_route_missing_admin_guard'), 'C6-P1: an unresolved guard name never suppresses the lead')
+  const proven = Object.assign(new Set<string>(), { verdicts: new Map([['AdminGuard', { verdict: 'proven_enforced' as const, admin: true, tenant: false }]]) })
+  assert.ok(!kinds(proven).includes('admin_route_missing_admin_guard'), 'control: a proven admin guard body suppresses the lead')
   assert.ok(kinds(new Set(['AdminGuard'])).includes('admin_route_missing_admin_guard'))
 })
 

@@ -7,7 +7,7 @@
  * in different files) never resolve, and nothing is followed past one hop (0-FP direction). Language grammar only, no
  * target-app identifiers. Hitting the per-handler ceiling is reported (`capped`), never silent.
  */
-import { isVacuousGuardLabel } from './guard-body-liveness.ts'
+import { isVacuousGuardLabel, type GuardVerdictIndex } from './guard-body-liveness.ts'
 
 /** Per-handler ceiling on resolved callee guards (scan stays linear; hitting it marks the policy model `truncated`). */
 export const MAX_CALLEE_GUARDS_PER_UNIT = 8
@@ -141,8 +141,11 @@ export interface NestGuardShape { readonly restricts: boolean; readonly adminDef
  * (`PermissionGuard(req => req.params.scope)`) never does, and a bare `*PermissionGuard` class is returned in `refs` so the
  * extractor resolves its `canActivate` body instead (a grant-only admin fast-path there is not a restriction). Guard classes in
  * `vacuous` (`collectVacuousGuardNames`: the body grants with no identity / role check) never restrict, whatever their name.
+ * C6-P1: when `vacuous` carries body verdicts (`GuardVerdictIndex`), ONLY a `proven_enforced` role / privilege body restricts
+ * (even under an opaque name); unresolved / unknown / vacuous guards never do. Without verdicts the name shape is provisional:
+ * `dropVacuousGuards` body-resolves it before any premise or lead suppression.
  */
-export function nestGuardShape(list: string, vacuous?: ReadonlySet<string>): NestGuardShape {
+export function nestGuardShape(list: string, vacuous?: GuardVerdictIndex): NestGuardShape {
   const items: string[] = []
   let depth = 0, cur = ''
   for (const ch of list) {
@@ -159,8 +162,11 @@ export function nestGuardShape(list: string, vacuous?: ReadonlySet<string>): Nes
     const name = m?.[1]?.split('.').pop() ?? ''
     if (!m || !name) continue
     if (vacuous?.has(name)) continue // body-inspected guard that grants unconditionally: a name is not a restriction
-    if ((ROLE_NAMED_GUARD_RE.test(name) && !isOptOutGuard(name)) || /\bWorkspacePermission\./.test(item)) { restricts = adminDefault = true; continue }
-    if (!/PermissionGuard$/.test(name) || isOptOutGuard(name)) continue
+    if (/\bWorkspacePermission\./.test(item)) { restricts = adminDefault = true; continue }
+    const ev = vacuous?.verdicts?.get(name), proven = ev?.verdict === 'proven_enforced' && ev.admin
+    if (isOptOutGuard(name) || (vacuous?.verdicts && !proven)) continue // C6-P1: with body evidence, an unproven body never restricts
+    if (ROLE_NAMED_GUARD_RE.test(name) || (proven && !/PermissionGuard$/.test(name))) { restricts = adminDefault = true; continue }
+    if (!/PermissionGuard$/.test(name)) continue
     restricts = true
     if (m[2] === undefined) refs.push(name)
     else if (STATIC_PERM_ARGS_RE.test(m[2])) adminDefault = true
@@ -244,7 +250,22 @@ export function unanchoredRouteHint(hint: string | undefined): boolean {
   return segs.length > 0 && segs.every(s => WILDCARD_SEG_RE.test(s))
 }
 
-/** Drop guards whose every guard-like identifier names a vacuous guard class / middleware (body-inspected, not name-trusted). */
-export function dropVacuousGuards<G extends { readonly text: string }>(guards: readonly G[], vacuous: ReadonlySet<string>): G[] {
-  return vacuous.size === 0 ? [...guards] : guards.filter(g => !isVacuousGuardLabel(g.text, vacuous))
+/** Guard-class identifiers whose NAME alone made a NestJS guard list restrictive (`*AdminGuard`, `*RoleGuard`, `*PermissionGuard`). */
+const nameTrustedGuardIds = (label: string): string[] =>
+  [...label.matchAll(/[A-Za-z_$][\w$]*/g)].map(m => m[0]).filter(id => (ROLE_NAMED_GUARD_RE.test(id) || /PermissionGuard$/.test(id)) && !isOptOutGuard(id))
+
+/**
+ * Drop guards whose every guard-like identifier names a vacuous guard class / middleware (body-inspected, not name-trusted).
+ * C6-P1: when `vacuous` carries body verdicts (`GuardVerdictIndex`), also drop guards restrictive only by a guard-class NAME
+ * (`@UseGuards(AdminGuard)`, `SettingsPermissionGuard(FLAG)`) unless one of those classes / factories has a
+ * `proven_enforced` role / privilege body: an unresolved or unknown guard never certifies a route nor suppresses a lead.
+ */
+export function dropVacuousGuards<G extends { readonly text: string }>(guards: readonly G[], vacuous: GuardVerdictIndex): G[] {
+  const verdicts = vacuous.verdicts
+  if (vacuous.size === 0 && !verdicts) return [...guards]
+  return guards.filter(g => {
+    if (isVacuousGuardLabel(g.text, vacuous)) return false
+    const named = verdicts ? nameTrustedGuardIds(g.text) : []
+    return named.length === 0 || named.some(id => { const ev = verdicts!.get(id); return ev?.verdict === 'proven_enforced' && ev.admin })
+  })
 }

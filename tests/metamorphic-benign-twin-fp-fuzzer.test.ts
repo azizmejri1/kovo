@@ -435,9 +435,39 @@ test('policy positive controls: unconditional admin guards on the same fixtures 
   const adminOnlyGuard = DYN_GUARD_FILE.replace('if (req.user.isAdmin) return true', 'if (!req.user.isAdmin) throw new ForbiddenException()')
   assert.equal(adminReadPremises({ 'src/p/p.controller.ts': nest([`@Controller('projects')`, '@UseGuards(JwtAuthGuard, ProjectPermissionGuard)'], nestGet('a', [], [])),
     'src/p/project-permission.guard.ts': adminOnlyGuard }).length, 1)
-  // Permission factories over a STATIC flag (Twenty `SettingsPermissionGuard(PermissionFlagType.X)`) and role-named guards keep the admin default.
+  // Permission factories over a STATIC flag (Twenty `SettingsPermissionGuard(PermissionFlagType.X)`) and role-named guards keep the admin default
+  // when their bodies are on disk with a live deny (C6-P1: a guard name alone never restricts).
+  const guardBodies = [
+    'export const SettingsPermissionGuard = (flag: PermissionFlagType): Type<CanActivate> => {',
+    '  class SettingsPermissionMixin implements CanActivate {',
+    '    async canActivate(context: ExecutionContext): Promise<boolean> {',
+    '      if (!(await this.permissions.userHasWorkspaceSettingPermission(context, flag))) throw new ForbiddenException()',
+    '      return true',
+    '    }',
+    '  }',
+    '  return mixin(SettingsPermissionMixin)',
+    '}',
+    'export function PermissionGuard(permission: string): Type<CanActivate> {',
+    '  class PermissionMixin implements CanActivate {',
+    '    canActivate(context: ExecutionContext): boolean {',
+    '      if (!this.roles.memberHasPermission(context, permission)) throw new ForbiddenException()',
+    '      return true',
+    '    }',
+    '  }',
+    '  return mixin(PermissionMixin)',
+    '}',
+    'export class AdminGuard implements CanActivate {',
+    '  canActivate(context: ExecutionContext): boolean {',
+    '    const req = context.switchToHttp().getRequest()',
+    '    if (!req.user?.isAdmin) throw new ForbiddenException()',
+    '    return true',
+    '  }',
+    '}',
+  ].join('\n')
   for (const deco of ['@UseGuards(SettingsPermissionGuard(PermissionFlagType.WORKSPACE))', '@UseGuards(JwtAuthGuard, AdminGuard)', `@UseGuards(PermissionGuard('project:admin'))`]) {
-    assert.equal(adminReadPremises({ 'src/p/p.controller.ts': nest([`@Controller('projects')`], nestGet('a', [deco], [])) }).length, 1, deco)
+    const controller = nest([`@Controller('projects')`], nestGet('a', [deco], []))
+    assert.equal(adminReadPremises({ 'src/p/p.controller.ts': controller, 'src/p/guards.ts': guardBodies }).length, 1, deco)
+    assert.equal(adminReadPremises({ 'src/p/p.controller.ts': controller }).length, 0, `${deco}: unresolved guard body never restricts`)
   }
 })
 

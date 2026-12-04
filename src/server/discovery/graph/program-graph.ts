@@ -15,7 +15,7 @@ import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { stripNextAppRouterUrlLessPath } from '../../core/url/next-app-route.ts'
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
 import { backfillUnresolvedHandlers } from './code-graph-port.ts'
-import { extractNestGraphqlResolvers, transportPathOf } from './nest-graphql-resolvers.ts'; import { isVacuousGuardLabel } from '../audit/guard-body-liveness.ts'
+import { extractNestGraphqlResolvers, transportPathOf } from './nest-graphql-resolvers.ts'; import { guardLabelEnforces, type GuardVerdictIndex } from '../audit/guard-body-liveness.ts'
 
 export type ProgramFramework =
   | 'express'
@@ -3584,7 +3584,7 @@ export function mineSecurityRelevantCommitDiffs(
 
 export function deriveCodeToRuntimeHypotheses(
   graph: ProgramGraph,
-  options: ReversePathOptions & { recentDiffSignals?: readonly CommitDiffSignal[]; /** body-inspected vacuous guard names */ vacuousGuards?: ReadonlySet<string> } = {},
+  options: ReversePathOptions & { recentDiffSignals?: readonly CommitDiffSignal[]; /** body-inspected guard verdict index (`collectVacuousGuardNames`) */ vacuousGuards?: GuardVerdictIndex } = {},
 ): CodeToRuntimeHypothesis[] {
   const maxDepth = options.maxDepth ?? 7
   const hypotheses: CodeToRuntimeHypothesis[] = []
@@ -3599,12 +3599,12 @@ export function deriveCodeToRuntimeHypotheses(
   for (const route of graph.routes) {
     const adminPath = /\/(?:admin|internal|manage|management|backoffice|staff|console|superuser)(?:\/|$)/i.test(route.path)
     const adminHandler = /(?:admin|backoffice|superuser|staff)/i.test(route.handler)
-    const hasAdminGuard = route.guards.some(guard => ADMIN_GUARD_RE.test(guard) && !isVacuousGuardLabel(guard, options.vacuousGuards)) // never name-trust a vacuous body
+    const adminNamed = route.guards.some(guard => ADMIN_GUARD_RE.test(guard)), hasAdminGuard = route.guards.some(guard => guardLabelEnforces(guard, options.vacuousGuards, 'admin')) // C6-P1: only a proven body suppresses; a name only ranks
     const guardDiffEvidence = guardDiffsForRoute(route, guardIndex)
       .map(diff => `missing_guard=${diff.guard} ${diff.symbol}@${diff.at} (sibling ${diff.sibling})`)
     if ((adminPath || adminHandler) && !hasAdminGuard) {
       push({
-        id: `hyp:admin:${route.id}`, kind: 'admin_route_missing_admin_guard', severity: 'high', confidence: adminPath ? 0.82 : 0.68,
+        id: `hyp:admin:${route.id}`, kind: 'admin_route_missing_admin_guard', severity: 'high', confidence: adminPath ? (adminNamed ? 0.6 : 0.82) : (adminNamed ? 0.48 : 0.68),
         framework: route.framework, method: route.method, path: route.path, file: route.file, line: route.line,
         routeId: route.id, rationale: `Privileged route ${route.method} ${route.path} has no admin/RBAC middleware in its mounted chain.`,
         evidence: [`guards=[${route.guards.join(', ')}]`, `middleware=[${route.middleware.join(', ')}]`, ...guardDiffEvidence],
@@ -3613,10 +3613,10 @@ export function deriveCodeToRuntimeHypotheses(
     }
     const tenantParam = route.input.params.some(name => /^(?:id|pk|.*_id|.*Id)$/.test(name))
     const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(route.method)
-    const hasTenantGuard = route.guards.some(guard => TENANT_GUARD_RE.test(guard))
+    const tenantNamed = route.guards.some(guard => TENANT_GUARD_RE.test(guard)), hasTenantGuard = route.guards.some(guard => guardLabelEnforces(guard, options.vacuousGuards, 'tenant')) // C6-P1: name = rank hint only
     if (tenantParam && mutating && !hasTenantGuard) {
       push({
-        id: `hyp:tenant:${route.id}`, kind: 'tenant_param_without_scope', severity: 'high', confidence: 0.7,
+        id: `hyp:tenant:${route.id}`, kind: 'tenant_param_without_scope', severity: 'high', confidence: tenantNamed ? 0.5 : 0.7,
         framework: route.framework, method: route.method, path: route.path, file: route.file, line: route.line,
         routeId: route.id, rationale: `Mutating ${route.method} ${route.path} reads an object identifier (${route.input.params.join(', ')}) without a tenant/ownership guard.`,
         evidence: [`params=[${route.input.params.join(', ')}]`, `guards=[${route.guards.join(', ')}]`, ...guardDiffEvidence],
