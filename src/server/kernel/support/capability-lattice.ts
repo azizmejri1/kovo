@@ -22,7 +22,7 @@ import type { FactExchange, FactPredicateOutcome } from '../fact-graph/types.ts'
 /** Minimal structural fact view (any `FactExchange` qualifies). `replayVerified: false` marks a replay disagreement. */
 export type CapabilityFact = Pick<FactExchange,
   | 'exchangeId' | 'seq' | 'origin' | 'transport' | 'operationKey' | 'pathAndQuery' | 'isReadOperation' | 'canonicalActor' | 'tenant'
-  | 'status' | 'semanticOutcome' | 'hasTypedDenialError' | 'isSubstantive' | 'requestJson' | 'responseJson'
+  | 'status' | 'semanticOutcome' | 'hasTypedDenialError' | 'isSubstantive' | 'requestJson' | 'requestBody' | 'responseJson'
 > & { readonly replayVerified?: boolean | null }
 
 type CapabilityOutcome = 'success' | 'denied' | 'neutral' | 'unstable'
@@ -45,7 +45,7 @@ export interface SuperiorTargetMutationInput {
   readonly targetSubjectId?: string | null
 }
 
-const MAX_LATTICE_FACTS = 4096, MAX_LATTICE_PRINCIPALS = 64, MAX_SHAPE_DEPTH = 6, MAX_SHAPE_ITEMS = 16, MAX_GQL_ERRORS = 32
+const MAX_LATTICE_FACTS = 4096, MAX_LATTICE_PRINCIPALS = 64, MAX_SHAPE_DEPTH = 6, MAX_SHAPE_ITEMS = 16, MAX_GQL_ERRORS = 32, MAX_VALUE_DEPTH = 16
 const GQL_AUTHZ_CODES: ReadonlySet<string> = new Set(['FORBIDDEN', 'UNAUTHENTICATED'])
 const SEP = '\u0000'
 
@@ -84,20 +84,62 @@ function argShape(node: unknown, depth = 0): string {
   return typeof node === 'string' ? 's' : typeof node === 'number' ? 'd' : typeof node === 'boolean' ? 'b' : '?'
 }
 
-function canonicalTarget(pathAndQuery: string): string {
-  const raw = pathAndQuery.split('#')[0] ?? '', qi = raw.indexOf('?')
-  const path = ((qi >= 0 ? raw.slice(0, qi) : raw).replace(/\/+$/, '')) || '/'
-  const pairs = qi >= 0 ? [...new URLSearchParams(raw.slice(qi + 1))].map(([k, v]) => `${k}=${v}`).sort() : []
-  return `${path}?${pairs.join('&')}`
+/** Exact, order-canonical request VALUE encoding (sorted object keys, ordered arrays); `null` = too deep to key (fail closed). */
+function canonValue(node: unknown, depth = 0): string | null {
+  if (depth > MAX_VALUE_DEPTH) return null
+  if (Array.isArray(node)) {
+    const parts = node.map(x => canonValue(x, depth + 1))
+    return parts.includes(null) ? null : `[${parts.join(',')}]`
+  }
+  if (isRec(node)) {
+    const parts = Object.keys(node).sort().map(k => { const v = canonValue(node[k], depth + 1); return v === null ? null : `${JSON.stringify(k)}:${v}` })
+    return parts.includes(null) ? null : `{${parts.join(',')}}`
+  }
+  return node === undefined ? 'u' : JSON.stringify(node) ?? '?'
 }
 
-/** ONF cell identity: origin + operation key + concrete canonical target + argument shape (tenant is keyed separately). */
-function cellKey(f: CapabilityFact): string {
-  return [norm(f.origin), f.operationKey, canonicalTarget(f.pathAndQuery), argShape(f.requestJson)].join(SEP)
+/** Split a request target; query pairs are percent-encoded before joining so `&`/`=` inside keys or values never collide. */
+function splitTarget(pathAndQuery: string): { path: string; query: string } {
+  const raw = pathAndQuery.split('#')[0] ?? '', qi = raw.indexOf('?')
+  const pairs = qi >= 0 ? [...new URLSearchParams(raw.slice(qi + 1))].map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`) : []
+  return { path: qi >= 0 ? raw.slice(0, qi) : raw, query: pairs.sort().join('&') }
 }
+
+/** Lossy-by-design normalized path (case, duplicate/trailing slashes, dot-segments) — used ONLY to widen guard/counter scope. */
+function looseTarget(pathAndQuery: string): string {
+  const { path, query } = splitTarget(pathAndQuery), segs: string[] = []
+  for (const seg of path.toLowerCase().split('/')) {
+    if (seg === '' || seg === '.') continue
+    if (seg === '..') segs.pop()
+    else segs.push(seg)
+  }
+  return `/${segs.join('/')}?${query}`
+}
+
+/** Witness identity: byte-exact path + encoded query + exact request values. `null` when unkeyable (never a witness). */
+function exactKey(f: CapabilityFact): string | null {
+  const body = f.requestJson !== undefined && f.requestJson !== null ? canonValue(f.requestJson) : JSON.stringify(f.requestBody ?? null)
+  const { path, query } = splitTarget(f.pathAndQuery)
+  return body === null ? null : [norm(f.origin), f.operationKey, `${path}?${query}`, body].join(SEP)
+}
+/** Guard identity: same concrete (loosely normalized) target + argument shape. */
+const targetKey = (f: CapabilityFact): string => [norm(f.origin), f.operationKey, looseTarget(f.pathAndQuery), argShape(f.requestJson)].join(SEP)
+/** Capability identity: operation template + argument shape, across ALL concrete objects (object ACLs are not role evidence). */
+const opKey = (f: CapabilityFact): string => [norm(f.origin), f.operationKey, argShape(f.requestJson)].join(SEP)
 
 interface CellStats { s: number; d: number; u: number }
-type TenantCells = Map<string, Map<string, CellStats>>
+type ActorStats = Map<string, CellStats>
+interface TenantCells { readonly exact: Map<string, ActorStats>; readonly op: Map<string, ActorStats>; readonly exactOp: Map<string, string> }
+
+function bump(cells: Map<string, ActorStats>, key: string, actor: string, outcome: CapabilityOutcome): void {
+  const byActor = cells.get(key) ?? new Map<string, CellStats>()
+  cells.set(key, byActor)
+  const st = byActor.get(actor) ?? { s: 0, d: 0, u: 0 }
+  byActor.set(actor, st)
+  if (outcome === 'success') st.s += 1
+  else if (outcome === 'denied') st.d += 1
+  else st.u += 1
+}
 
 function groupByTenant(facts: readonly CapabilityFact[]): Map<string, TenantCells> {
   const out = new Map<string, TenantCells>()
@@ -106,34 +148,35 @@ function groupByTenant(facts: readonly CapabilityFact[]): Map<string, TenantCell
     if (!tenant || !actor) continue
     const outcome = classifyCapabilityOutcome(f)
     if (outcome === 'neutral') continue
-    const cells = out.get(tenant) ?? new Map<string, Map<string, CellStats>>()
+    const cells = out.get(tenant) ?? { exact: new Map(), op: new Map(), exactOp: new Map() }
     out.set(tenant, cells)
-    const key = cellKey(f), byActor = cells.get(key) ?? new Map<string, CellStats>()
-    cells.set(key, byActor)
-    const st = byActor.get(actor) ?? { s: 0, d: 0, u: 0 }
-    byActor.set(actor, st)
-    if (outcome === 'success') st.s += 1
-    else if (outcome === 'denied') st.d += 1
-    else st.u += 1
+    const op = opKey(f), exact = exactKey(f)
+    bump(cells.op, op, actor, outcome)
+    if (exact !== null) { bump(cells.exact, exact, actor, outcome); cells.exactOp.set(exact, op) }
   }
   return out
 }
 
+const pureDenied = (st: CellStats | undefined): boolean => Boolean(st && st.d > 0 && st.s === 0 && st.u === 0)
+const pureSuccess = (st: CellStats | undefined): boolean => Boolean(st && st.s > 0 && st.d === 0 && st.u === 0)
+
 function buildTenantLattice(cells: TenantCells): TenantCapabilityLattice {
-  const principals = [...new Set([...cells.values()].flatMap(m => [...m.keys()]))].sort()
+  const principals = [...new Set([...cells.op.values()].flatMap(m => [...m.keys()]))].sort()
   const n = principals.length
   if (n > MAX_LATTICE_PRINCIPALS) return { principals: Object.freeze(principals), dominance: new Set<string>() }
   const idx = new Map(principals.map((p, i) => [p, i] as const))
   const witness: boolean[][] = principals.map(() => new Array<boolean>(n).fill(false))
   const counter: boolean[][] = principals.map(() => new Array<boolean>(n).fill(false))
-  for (const byActor of cells.values()) {
+  // Counter cells are operation-wide: p succeeding on ANY object of an operation where q was denied on ANY object.
+  for (const byActor of cells.op.values()) {
+    for (const [p, sp] of byActor) for (const [q, sq] of byActor) if (p !== q && sp.s > 0 && sq.d > 0) counter[idx.get(p)!]![idx.get(q)!] = true
+  }
+  // Witness: byte-identical request (p only denied, q only succeeded) AND operation-wide purity for both principals.
+  for (const [exact, byActor] of cells.exact) {
+    const opStats = cells.op.get(cells.exactOp.get(exact)!)!
     for (const [p, sp] of byActor) {
-      for (const [q, sq] of byActor) {
-        if (p === q) continue
-        const i = idx.get(p)!, j = idx.get(q)!
-        if (sp.s > 0 && sq.d > 0) counter[i]![j] = true
-        if (sp.d > 0 && sp.s === 0 && sp.u === 0 && sq.s > 0 && sq.d === 0 && sq.u === 0) witness[i]![j] = true
-      }
+      if (!pureDenied(sp) || !pureDenied(opStats.get(p))) continue
+      for (const [q, sq] of byActor) if (p !== q && pureSuccess(sq) && pureSuccess(opStats.get(q))) witness[idx.get(p)!]![idx.get(q)!] = true
     }
   }
   const reach = principals.map((_, i) => principals.map((__, j) => i !== j && witness[i]![j]! && !counter[i]![j]!))
@@ -172,17 +215,39 @@ const uniqueById = (facts: readonly CapabilityFact[], id: string): CapabilityFac
   return hits.length === 1 ? hits[0]! : null
 }
 
+function collectLeaves(node: unknown, out: Set<string>, depth = 0): void {
+  if (depth > MAX_VALUE_DEPTH) return
+  if (Array.isArray(node)) for (const x of node) collectLeaves(x, out, depth + 1)
+  else if (isRec(node)) for (const v of Object.values(node)) collectLeaves(v, out, depth + 1)
+  else if (typeof node === 'string' || typeof node === 'number') out.add(norm(String(node)))
+}
+
+/** True iff the exchange names `subject` as a whole path segment, query value, or request leaf value (exact, case-folded). */
+function referencesSubject(f: CapabilityFact, subject: string): boolean {
+  if (!subject) return false
+  const tokens = new Set<string>(), { path } = splitTarget(f.pathAndQuery)
+  for (const seg of path.split('/')) tokens.add(norm(seg))
+  const raw = f.pathAndQuery.split('#')[0] ?? '', qi = raw.indexOf('?')
+  if (qi >= 0) for (const [, v] of new URLSearchParams(raw.slice(qi + 1))) tokens.add(norm(v))
+  collectLeaves(f.requestJson, tokens)
+  return tokens.has(subject) || tokens.has(norm(encodeURIComponent(subject)))
+}
+
+/** A non-read exchange that may have changed server state (anything but a clean 4xx rejection counts). */
+const mayHaveMutated = (f: CapabilityFact): boolean => !f.isReadOperation && !(typeof f.status === 'number' && f.status >= 400 && f.status < 500)
+
 /**
  * Owner-demotion / superior-subject guard. Confirms only when a strictly inferior actor (`actor ≺ target` on the
- * PRE-mutation lattice, same tenant) performed a successful mutation after which the target lost an operation it
- * had executed (same ONF cell: before = success, after = 401/403). Self-targeting is always rejected.
+ * PRE-mutation lattice, same tenant, evidence newer than any prior privilege change to either principal) performed a
+ * successful mutation that NAMES the target subject, after which the target lost an operation it had executed (byte-identical
+ * request: before = success, after = 401/403) with no other state change in between. Self-targeting is always rejected.
  */
 export function evaluateSuperiorTargetMutation(input: SuperiorTargetMutationInput): FactPredicateOutcome {
   const a = norm(input.actor), t = norm(input.target)
   if (!a || !t) return fail('missing_principal', 'principal_binding')
   if (a === t) return fail('self_target_mutation', 'principal_binding')
-  const as = norm(input.actorSubjectId), ts = norm(input.targetSubjectId)
-  if (as && ts && as === ts) return fail('self_target_mutation', 'principal_binding')
+  const as = norm(input.actorSubjectId) || a, ts = norm(input.targetSubjectId) || t
+  if (as === ts) return fail('self_target_mutation', 'principal_binding')
   if (input.facts.length > MAX_LATTICE_FACTS) return fail('lattice_input_oversized', 'capability_lattice')
   const m = uniqueById(input.facts, input.mutationExchangeId)
   const b = uniqueById(input.facts, input.beforeExchangeId), r = uniqueById(input.facts, input.afterExchangeId)
@@ -193,13 +258,15 @@ export function evaluateSuperiorTargetMutation(input: SuperiorTargetMutationInpu
   if (norm(b.canonicalActor) !== t || norm(r.canonicalActor) !== t || norm(b.tenant) !== tenant || norm(r.tenant) !== tenant) {
     return fail('readback_principal_mismatch', 'readback_binding')
   }
-  const cell = cellKey(b)
-  if (cellKey(r) !== cell || cellKey(m) === cell) return fail('readback_not_onf_identical', 'readback_binding')
+  const cell = targetKey(b), exact = exactKey(b)
+  if (exact === null || exactKey(r) !== exact || targetKey(m) === cell) return fail('readback_not_onf_identical', 'readback_binding')
+  const mPath = looseTarget(m.pathAndQuery).split('?')[0]!, bPath = looseTarget(b.pathAndQuery).split('?')[0]!
+  if (bPath === mPath || bPath.startsWith(`${mPath}/`)) return fail('readback_resource_mutated', 'readback_binding')
   if (!(b.seq < m.seq && m.seq < r.seq)) return fail('readback_order', 'readback_binding')
   if (classifyCapabilityOutcome(b) !== 'success' || classifyCapabilityOutcome(r) !== 'denied') {
     return fail('capability_not_revoked', 'capability_readback')
   }
-  const sameCell = input.facts.filter(f => norm(f.tenant) === tenant && cellKey(f) === cell)
+  const sameCell = input.facts.filter(f => norm(f.tenant) === tenant && targetKey(f) === cell)
   for (const f of sameCell) {
     const who = norm(f.canonicalActor), o = classifyCapabilityOutcome(f)
     if (who === t && o === 'unstable') return fail('readback_unstable', 'capability_readback')
@@ -208,7 +275,12 @@ export function evaluateSuperiorTargetMutation(input: SuperiorTargetMutationInpu
     if (who !== t && who && o === 'denied' && f.seq > m.seq && sameCell.some(g => norm(g.canonicalActor) === who
       && g.seq < m.seq && classifyCapabilityOutcome(g) === 'success')) return fail('revocation_not_target_specific', 'capability_readback')
   }
-  const lattice = buildCapabilityLattice(input.facts.filter(f => f.seq < m.seq))
+  if (!referencesSubject(m, ts)) return fail('mutation_not_target_bound', 'mutation')
+  if (input.facts.some(f => f !== m && f.seq > b.seq && f.seq < r.seq && mayHaveMutated(f))) return fail('intervening_mutation', 'capability_readback')
+  // Stale-epoch guard: lattice evidence older than any earlier state change naming either principal is discarded.
+  const epoch = Math.max(-Infinity, ...input.facts.filter(f => f !== m && f.seq < m.seq && mayHaveMutated(f)
+    && (referencesSubject(f, as) || referencesSubject(f, ts))).map(f => f.seq))
+  const lattice = buildCapabilityLattice(input.facts.filter(f => f.seq < m.seq && f.seq > epoch))
   if (!assessCapabilityDominance(lattice, tenant, a, t)) return fail('actor_not_strictly_inferior', 'capability_lattice')
   return pass('inferior_actor_revoked_superior_capability')
 }
