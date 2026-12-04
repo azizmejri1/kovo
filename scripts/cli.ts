@@ -14,6 +14,7 @@ import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { assertLocalLabAllowed, getSharedLabRunner, LabRunner } from '../src/server/lab-runner.ts'
 import { normalizeRole } from '../src/server/oracle-invariants.ts'
 import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
+import { normalizePersonaExtraHeaders } from '../src/server/boundary/custody/persona-extra-headers.ts'
 import { exportReportMarkdown } from '../src/server/report-export.ts'
 import { exportReportSarif } from '../src/server/sarif-export.ts'
 import { Store } from '../src/server/store.ts'
@@ -60,6 +61,8 @@ export interface ParsedPersonaConfig {
   privilege?: PersonaPrivilege | null
   authKind: 'cookie' | 'bearer' | 'header'
   headerName?: string
+  /** Optional extra request headers sent alongside the primary credential (JSON persona files only). */
+  headers?: Record<string, string>
   originAllowlist: string[]
   secret: string
   canaryMarkers: string[]
@@ -86,6 +89,8 @@ export function formatCliHelp(): string {
     '  --origin <url>             Approved target origin URL (repeatable)',
     '  --tier <0-3>               Capability tier (0=offline/static, 1=read-only, 2=auth, 3=active/HITL)',
     '  --persona <handle:file>    Persona credential file (repeatable; file MUST be mode 0600)',
+    '                             JSON form: {"secret","authKind":"cookie|bearer|header","headerName",',
+    '                             "headers":{"x-api-key":"..."}} sends extra headers with the credential',
     '  --max-rps <n>              Max requests per second per origin (default: 5)',
     '  --budget-usd <n>           Max LLM spend budget in USD (default: 15)',
     '  --budget-requests <n>      Max brokered requests (default: 4000 public / 10000 local-lab)',
@@ -441,13 +446,21 @@ export function loadPersonaFile(
     }
     const tenantRef = typeof parsed.tenantRef === 'string' && parsed.tenantRef.trim() ? parsed.tenantRef.trim() : null
     const privilege = typeof parsed.privilege === 'string' ? normalizeRole(parsed.privilege) : null
+    const headerName = typeof parsed.headerName === 'string' ? parsed.headerName : undefined
+    let headers: Record<string, string>
+    try {
+      headers = normalizePersonaExtraHeaders(parsed.headers, { authKind, headerName })
+    } catch (err) {
+      throw new Error(`Persona JSON file "${filePath}": ${(err as Error).message}`)
+    }
     return {
       handle,
       roleLabel: typeof parsed.roleLabel === 'string' && parsed.roleLabel.trim() ? parsed.roleLabel.trim() : handle,
       tenantRef,
       privilege,
       authKind,
-      headerName: typeof parsed.headerName === 'string' ? parsed.headerName : undefined,
+      headerName,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
       originAllowlist: rawAllowlist,
       secret,
       canaryMarkers: Array.isArray(parsed.canaryMarkers) ? parsed.canaryMarkers.map(String).slice(0, 16) : [],
@@ -840,7 +853,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
         headerName: p.headerName,
         secret: p.secret,
         canaryMarkers: p.canaryMarkers,
-      })
+      }, p.headers)
       approvedPersonaIds.push(created.id)
     }
 

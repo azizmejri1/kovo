@@ -30,6 +30,7 @@ import {
   registrableApex,
 } from '../../public-suffix.ts'
 import { personas, projectAssets } from '../../storage/schema.ts'
+import { readPersonaExtraHeadersFile, staticPersonaFrame, writePersonaExtraHeadersFile } from './persona-extra-headers.ts'
 import { normalizeScopeOrigin } from '../../core/scope/policy.ts'
 import type { Store } from '../../store.ts'
 
@@ -204,6 +205,8 @@ export interface ResolvedPersona {
   sessionMtimeMs?: number
   sessionIno?: number
   session?: MintedPersonaSession | null
+  /** Operator-supplied extra headers sent alongside a static persona's primary credential (0600 `.headers` sidecar). */
+  extraHeaders?: Record<string, string>
 }
 
 const maxScrubHistoryEntries = 64
@@ -1027,6 +1030,7 @@ export function createSecretNeedleBuilder(): SecretNeedleBuilder {
       }
     }
     addBundle(placeholder, persona.session?.bundle, 'heuristic_derived')
+    addBundle(placeholder, { headers: persona.extraHeaders }, 'primary_credential')
   }
 
   return {
@@ -1711,7 +1715,7 @@ export function listProjectPersonas(storage: Store, projectId: string): PublicPe
     }))
 }
 
-export function createProjectPersona(storage: Store, input: z.output<typeof createPersona>): { id: string; handle: string } {
+export function createProjectPersona(storage: Store, input: z.output<typeof createPersona>, extraHeaders?: Record<string, string>): { id: string; handle: string } {
   return storage.operate(input, () => {
     const project = storage.project(input.projectId)
     const dir = join(storage.directory, 'credentials')
@@ -1773,6 +1777,7 @@ export function createProjectPersona(storage: Store, input: z.output<typeof crea
 
     writeFileSync(path, fileBody, { mode: 0o600, flag: 'wx' })
     chmodSync(path, 0o600)
+    if (input.authKind !== 'login') writePersonaExtraHeadersFile(path, extraHeaders)
     const dedupedAllowlist = [...new Set(input.originAllowlist)]
     if (initialBrowserBundle) {
       try {
@@ -1801,8 +1806,7 @@ export function createProjectPersona(storage: Store, input: z.output<typeof crea
         createdAt: Date.now(),
       }).run()
     } catch (error) {
-      try { unlinkSync(path) } catch { /* ignore */ }
-      try { unlinkSync(`${path}.session`) } catch { /* ignore */ }
+      for (const p of [path, `${path}.session`, `${path}.headers`]) { try { unlinkSync(p) } catch { /* ignore */ } }
       throw error
     }
     storage.event(null, 'persona.created', `Registered persona ${input.handle}.`, {
@@ -1943,6 +1947,7 @@ export function updateProjectPersona(storage: Store, input: z.output<typeof upda
 
     if (rotatedPath) {
       try { unlinkSync(oldBasePath) } catch { /* ignore */ }
+      try { renameSync(oldBasePath + '.headers', rotatedPath + '.headers') } catch { /* no sidecar */ }
     }
     // Invalidate any cached minted session when credentials or login config are updated.
     try { unlinkSync(oldBasePath + '.session') } catch { /* ignore */ }
@@ -2152,8 +2157,7 @@ export function deleteProjectPersona(storage: Store, input: z.output<typeof dele
     if (!existing) throw new Error('Persona not found.')
     storage.db.delete(personas).where(eq(personas.id, existing.id)).run()
     const basePath = join(storage.directory, 'credentials', existing.credentialId)
-    try { unlinkSync(basePath) } catch { /* ignore */ }
-    try { unlinkSync(basePath + '.session') } catch { /* ignore */ }
+    for (const p of [basePath, basePath + '.session', basePath + '.headers']) { try { unlinkSync(p) } catch { /* ignore */ } }
     storage.event(null, 'persona.deleted', `Removed persona ${existing.handle}.`, { projectId: input.projectId, personaId: existing.id })
     return { id: existing.id }
   })
@@ -2170,7 +2174,7 @@ export function deletePersonaCredentialFiles(dataDirectory: string, credentialId
   for (const credentialId of credentialIds) {
     if (!credentialId || credentialId.includes('..') || /[\\/\0]/.test(credentialId)) continue
     const basePath = join(credDir, credentialId)
-    for (const candidate of [basePath, `${basePath}.session`]) {
+    for (const candidate of [basePath, `${basePath}.session`, `${basePath}.headers`]) {
       try {
         unlinkSync(candidate)
         removed += 1
@@ -2275,6 +2279,7 @@ export function resolveRunPersonas(storage: Store, projectId: string, approvedPe
     }
 
     const { secret, mtimeMs, ino } = readVerifiedSecretFile(path)
+    const extraHeaders = readPersonaExtraHeadersFile(path)
     map.set(row.handle, {
       id: row.id,
       handle: row.handle,
@@ -2292,6 +2297,7 @@ export function resolveRunPersonas(storage: Store, projectId: string, approvedPe
       secretMtimeMs: mtimeMs,
       secretIno: ino,
       secretHistory: [secret],
+      ...(extraHeaders ? { extraHeaders } : {}),
     })
   }
   return map
@@ -2328,16 +2334,7 @@ export function buildPersonaHeader(persona: ResolvedPersona, origin: string): Re
   if (persona.authKind === 'login') {
     frame = frameForSessionOrigin(refreshPersonaSession(persona), persona.originAllowlist, origin, persona.headerName)
   } else {
-    const secret = refreshPersonaSecret(persona)
-    frame = {
-      headers: persona.authKind === 'bearer'
-        ? { Authorization: 'Bearer ' + secret }
-        : persona.authKind === 'cookie'
-          ? { Cookie: secret }
-          : { [persona.headerName ?? 'X-Api-Key']: secret },
-      cookies: [],
-      storage: null,
-    }
+    frame = staticPersonaFrame(persona, refreshPersonaSecret(persona))
   }
   if (!frame || !Object.keys(frame.headers).length) return null
   return frame.headers
@@ -2374,16 +2371,7 @@ export function buildPersonaBrowserAttachment(
   if (persona.authKind === 'login') {
     frame = frameForSessionOrigin(refreshPersonaSession(persona), persona.originAllowlist, origin, persona.headerName)
   } else {
-    const secret = refreshPersonaSecret(persona)
-    frame = {
-      headers: persona.authKind === 'bearer'
-        ? { Authorization: 'Bearer ' + secret }
-        : persona.authKind === 'cookie'
-          ? { Cookie: secret }
-          : { [persona.headerName ?? 'X-Api-Key']: secret },
-      cookies: [],
-      storage: null,
-    }
+    frame = staticPersonaFrame(persona, refreshPersonaSecret(persona))
   }
   if (!frame) return null
   let secureByOrigin = true
