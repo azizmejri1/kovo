@@ -112,6 +112,8 @@ import {
   scanTextForContamination,
 } from '../scripts/check-v8-contamination.ts'
 import { SECURITY_GUARD_ENTRY_REGISTRY } from '../scripts/check-security-optional.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import { armOnlyPrincipalIdsOf, renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -1591,4 +1593,37 @@ test('Check 8: All terminalVulnClass/vulnClass examples in assignment-brief, age
     `Expected >= 1 canonical terminal class validated, got ${checkedClasses.size}: ${[...checkedClasses].join(', ')}`,
   )
 
+})
+
+test('Check 9: C5-P1 — http_send exposes arm, submit_specialist_leads exposes wireDossier, and the persona prompt renders arm-only principals with setup/control tags', () => {
+  type JsonSchemaNode = { readonly properties?: Readonly<Record<string, JsonSchemaNode>>; readonly items?: JsonSchemaNode; readonly additionalProperties?: unknown }
+  const schemaOf = (name: string): JsonSchemaNode => {
+    const tool = OPTION7_PI_TOOLS.find(t => t.name === name)
+    assert.ok(tool, `${name} must be registered in OPTION7_PI_TOOLS`)
+    return tool.parameters as unknown as JsonSchemaNode
+  }
+  const http = schemaOf('http_send')
+  assert.ok(http.properties?.arm, 'http_send schema must expose `arm` (setup|control) — the coordinator dispatchCtx reads action.arm')
+  assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'http_send')!.description.includes('arm: "setup" | "control"'))
+
+  const leadItem = schemaOf('submit_specialist_leads').properties?.leads?.items
+  const dossier = leadItem?.properties?.wireDossier
+  assert.ok(dossier, 'submit_specialist_leads lead schema must expose `wireDossier` (parseWireDossier hand-off) or strict schemas drop it')
+  for (const k of ['handlerFileLine', 'wireExemplar', 'setupSteps', 'suspectedOracle']) assert.ok(dossier.properties?.[k], `wireDossier.${k}`)
+
+  const principals = [
+    { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon' as const, authState: 'active' as const, multiTenant: false },
+    { id: 'org_a_owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'high' as const, authState: 'active' as const, multiTenant: false },
+    { id: 'org_b_owner', tenantId: 'org-b', role: 'owner', privilegeTier: 'high' as const, authState: 'active' as const, multiTenant: false },
+  ]
+  const allowedPrincipalIds = ['anon', 'anonymous', 'org_b_owner']
+  assert.deepEqual(armOnlyPrincipalIdsOf(principals, allowedPrincipalIds), ['org_a_owner'])
+  const asset = { assetId: 'asset_c5', category: 'tenancy', title: 't', origins: ['http://127.0.0.1:47001'], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 1 }
+  const prompt = renderAssetOwnerSystemPrompt({ asset, principals, allowedPrincipalIds, allowedOrigins: ['http://127.0.0.1:47001'], hasSourceTools: true } as unknown as Parameters<typeof renderAssetOwnerSystemPrompt>[0])
+  const personaLine = (id: string): string => prompt.split('\n').find(l => l.startsWith(`- ${id}: `)) ?? ''
+  assert.ok(personaLine('org_a_owner').includes('[SETUP_CONTROL_ONLY — pass arm:"setup" or arm:"control"'), 'arm-only personas are rendered (never erased) with the setup/control tag')
+  assert.ok(personaLine('org_b_owner').includes('[PROBE]'))
+  assert.ok(!prompt.includes('read_source supports up to 250') && !prompt.includes('AT MOST 3-5 turns'), 'no read_source line-window / pacing drift against the 120-line tool schema')
+  assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'read_source')!.description.includes('up to 120 numbered lines'))
+  assert.ok(prompt.includes('read_source returns up to 120 numbered lines per call'))
 })

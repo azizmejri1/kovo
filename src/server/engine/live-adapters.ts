@@ -46,10 +46,10 @@ import { buildV9LiveRepoBashAndBrowserSeam, resolveV9RepoDir } from './repo-bash
 import { serializeVerifierByOrigin } from './verify-origin-queue.ts'
 import { hostOwnerSetupExchangeIds, isNamedPersona, isVictimSetupDraft, ownerSetupVulnClass, scopeV9ScriptPersonas, scopeV9TraceInputs, v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant, type V9PersonaOriginScopes } from './verify-persona-scope.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker, type HostTimeoutBreakerOptions } from './host-timeout-breaker.ts'
-import {
-  assertV9BrokerAdmissible, buildV9Grant, createV9CoverageLedger, createV9RoundTracker, markV9InvestigationPhase, persistV9ThreatModel, recordV9OriginCoverage,
-  seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9EdgeProtectedOrigins, v9PersonaOriginScope, v9Wave2RoundOf, type V9CoverageLedger, type V9CoverageRecorder, type V9PriorQuarantine,
-} from './live-seam-helpers.ts'
+import { assertV9BrokerAdmissible, buildV9Grant, createV9CoverageLedger, createV9RoundTracker, markV9InvestigationPhase, persistV9ThreatModel, recordV9OriginCoverage,
+  seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9EdgeProtectedOrigins, v9PersonaOriginScope, v9Wave2RoundOf, type V9CoverageLedger, type V9CoverageRecorder, type V9PriorQuarantine, } from './live-seam-helpers.ts'
+import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
+import { armOnlyPrincipalIdsOf } from './prompt-views.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { createV9LiveOracleHandlers } from './oracle-tool-handlers.ts'
 import { resolveSpecialistModelPool } from './specialist-auditors.ts'
@@ -63,10 +63,8 @@ import { hydratePersonaLedgerFromStorage, PersonaObjectLedger } from './persona-
 import { adoptV9RunWorldState, releaseV9RunWorldState } from './run-world-state.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import { classifyV9VerifyRejection, type V9VerifyGap } from './verify-reject-telemetry.ts'
-import type {
-  ArmScopedPrincipalPolicy, EngineHttpRequest, EngineHttpResponse, NonProbeArm, Option7FactRecord, Option7HttpTransport,
-  Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture,
-} from './option7-coordinator.ts'
+import type { ArmScopedPrincipalPolicy, EngineHttpRequest, EngineHttpResponse, NonProbeArm, Option7FactRecord, Option7HttpTransport,
+  Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture } from './option7-coordinator.ts'
 import type { GridPersonaPrincipal, GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
 
@@ -93,12 +91,9 @@ const MUTATION_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', '
 const READ_ONLY_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
 const PERSONA_OWNED_HEADERS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie'])
 const STRIPPED_STATE_HDRS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie', 'host', 'content-length', 'connection'])
-const STRUCTURED_LEAF_RE = /[\d_\-.@:/]/
-const UPPER_RE = /[A-Z]/
-const LOWER_RE = /[a-z]/
+const STRUCTURED_LEAF_RE = /[\d_\-.@:/]/, UPPER_RE = /[A-Z]/, LOWER_RE = /[a-z]/
 const ENTITY_ID_SEG_RE = /^(?:\d+|[0-9a-f]{8,}|[a-z]{2,12}[_-][A-Za-z0-9_-]{2,}|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)$/i
-const VERSION_SEG_RE = /^v\d+$/i
-const PRUNED_EX_RE = /pruned\s+[^\n"]*\bexchange\s+"([^"]+)"/
+const VERSION_SEG_RE = /^v\d+$/i, PRUNED_EX_RE = /pruned\s+[^\n"]*\bexchange\s+"([^"]+)"/
 const CACHE_ST_EDGE_RE = /ch\.stateTransition\(\{\s*fromHopId:\s*"step_(\d+)",\s*toHopId:\s*"step_(\d+)",\s*entityId:\s*"cache:/g
 const ST_EDGE_TO_RE = /ch\.stateTransition\(\{\s*fromHopId:\s*"step_(\d+)",\s*toHopId:\s*"step_(\d+)",[^}]*ablationExchange:\s*ctrl\s*\}\)/g
 const DIGEST_EDGE_RE = /ch\.edge\(\{\s*kind:\s*"value_binding",\s*fromHopId:\s*"step_(\d+)",\s*toHopId:\s*"step_(\d+)",\s*valueDigest:\s*await _sha256\(v_\d+\)\s*\}\)/g
@@ -307,11 +302,11 @@ function extractOpenApiSpecRoutes(storage: Store, run: Run, approvedOrigins: rea
   return out
 }
 
-/** Seed ProxyGrid routes from discovered storage endpoints, OpenAPI specs, and approved origins. */
+/** Seed ProxyGrid routes from discovered storage endpoints (paged up to MAX_V9_BOOTSTRAP_ENDPOINTS), OpenAPI specs, and approved origins. */ const V9_ROUTE_PAGE = 500, MAX_V9_BOOTSTRAP_ENDPOINTS = 5000
 export function bootstrapV9Routes(storage: Store, run: Run): GridRoute[] {
   const approvedOrigins = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin), seen = new Set<string>(), routes: GridRoute[] = []
   const add = (r: GridRoute): void => { if (!seen.has(r.routeKey)) { seen.add(r.routeKey); routes.push(r) } }
-  for (const ep of storage.listEndpoints(run.id, { limit: 400 })) { const origin = ep.origin.toLowerCase(), method = ep.method.toUpperCase(); add({ routeKey: `${origin} ${method} ${ep.pathTemplate}`, origin, method, pathTemplate: ep.pathTemplate, authSchemes: [], isMutation: MUTATION_METHODS.has(method), isAuthInfra: false, authoritative: true }) }
+  for (let offset = 0, page = storage.listEndpoints(run.id, { limit: V9_ROUTE_PAGE, offset }); page.length > 0 && offset < MAX_V9_BOOTSTRAP_ENDPOINTS; offset += V9_ROUTE_PAGE, page = page.length < V9_ROUTE_PAGE ? [] : storage.listEndpoints(run.id, { limit: V9_ROUTE_PAGE, offset })) for (const ep of page) { const origin = ep.origin.toLowerCase(), method = ep.method.toUpperCase(); add({ routeKey: `${origin} ${method} ${ep.pathTemplate}`, origin, method, pathTemplate: ep.pathTemplate, authSchemes: [], isMutation: MUTATION_METHODS.has(method), isAuthInfra: false, authoritative: true, ...(ep.pathTemplate.includes('#') ? { operationKey: `${method} ${ep.pathTemplate}` } : {}) }) } // C5-P1: paged (no silent 400-row truncation); `#gql:`/`#trpc:`/`#next-action:` routes keep their operation identity
   for (const r of extractOpenApiSpecRoutes(storage, run, approvedOrigins)) add(r)
   const covered = new Set(routes.map(r => r.origin))
   for (const rawOrigin of approvedOrigins) { const origin = rawOrigin.toLowerCase(); if (!covered.has(origin)) add({ routeKey: `${origin} GET /`, origin, method: 'GET', pathTemplate: '/', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true }) }
@@ -325,6 +320,13 @@ function mapPrivilegeTier(p: ResolvedPersona, elevated: boolean, multiTenant: bo
   return (p.privilege === 'admin' || p.privilege === 'owner' || elevated) ? 'high' : 'low'
 }
 
+/** C5-P1 live persona scope: only HOME victim-tenant (matrix-sweep `victimOwner` tenant) high-privilege personas are withheld as arm-only (setup/control arms, never probe); cross-tenant owners (`org_b_owner` = matrix-sweep `crossAttacker`) and tenantless/unresolved admins keep the prior rule. */
+export function splitV9PrincipalScope(authPrincipals: readonly GridPersonaPrincipal[]): { readonly allowedPrincipalIds: string[]; readonly armOnlyPrincipalIds: string[] } {
+  const named = (t: string | undefined): string => { const n = (t ?? '').trim().toLowerCase().replace(/_/g, '-'); return n === 'unresolved' || n === 'public' ? '' : n }, victimId = resolveMatrixSweepActors(authPrincipals).victimOwner?.id // fail-closed: authoritative tenantIds only (never handle-parsed)
+  const homeTenant = named(authPrincipals.find(p => p.id === victimId)?.tenantId), isCrossTenant = (p: GridPrincipal): boolean => Boolean(homeTenant && named(p.tenantId) && named(p.tenantId) !== homeTenant)
+  const probeIds = authPrincipals.filter(p => p.authState === 'revoked' || p.multiTenant || p.privilegeTier !== 'high' || isCrossTenant(p)).map(p => p.id), allowedPrincipalIds = [...new Set(['anon', 'anonymous', ...(probeIds.length > 0 ? probeIds : authPrincipals.map(p => p.id))])]
+  return { allowedPrincipalIds, armOnlyPrincipalIds: armOnlyPrincipalIdsOf(authPrincipals, allowedPrincipalIds) }
+}
 function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: string): {
   personas: Map<string, ResolvedPersona>; principals: GridPrincipal[]; scopePolicy: ArmScopedPrincipalPolicy; secrets: NamedSecret[]; disposeClones: () => void
 } {
@@ -347,9 +349,7 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
   })
   const hasAnon = authPrincipals.some(p => { const id = p.id.toLowerCase(); return id === 'anon' || id === 'anonymous' })
   const principals: GridPrincipal[] = hasAnon ? authPrincipals : [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }, ...authPrincipals]
-  const nonAdminAuthIds = authPrincipals.filter(p => p.authState === 'revoked' || p.multiTenant || p.privilegeTier !== 'high').map(p => p.id)
-  const allowedPrincipalIds = [...new Set(['anon', 'anonymous', ...(nonAdminAuthIds.length > 0 ? nonAdminAuthIds : authPrincipals.map(p => p.id))])]
-  const armOnlyPrincipalIds = authPrincipals.filter(p => p.authState === 'active' && !allowedPrincipalIds.includes(p.id)).map(p => p.id) // high-privilege: setup/control arms only (never probe)
+  const { allowedPrincipalIds, armOnlyPrincipalIds } = splitV9PrincipalScope(authPrincipals)
   return { personas, principals, scopePolicy: { allowedPrincipalIds, ...(armOnlyPrincipalIds.length > 0 ? { armOnlyPrincipalIds } : {}), policyName: 'v9-live-run-scope', stage: 'option7' }, secrets: mergeRunSecretsWithCustody([], personaSecrets(personas), custody), disposeClones: () => { for (const c of clones) c.dispose() } }
 }
 

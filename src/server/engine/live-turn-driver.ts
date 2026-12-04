@@ -81,7 +81,7 @@ export function computeV9MaxGlobalTurns(maxDurationMs?: number, budgetUsd?: numb
 }
 
 export const OPTION7_PI_TOOLS: readonly Tool[] = [
-  { name: 'http_send', description: 'Send one scoped HTTP probe as an approved principal or minted capability. Supports opaque cap:cap<N> handle substitution in path/query/headers/body and duplicateKeyEntries for JSON duplicate-key serialization. NEVER pass Cookie or Authorization in headers — the broker enforces header ownership; authenticate via principalId (persona, e.g. user-a / user-b / anon). A persona is valid ONLY on its listed origins; use principalId="anon" elsewhere.', parameters: obj({ principalId: str(), origin: str(), method: str(), path: str(), headers: opt(map(str())), query: opt(map(str())), body: opt(str()), duplicateKeyEntries: opt(arr(arr(unknown()))), capabilityId: opt(str()) }) },
+  { name: 'http_send', description: 'Send one scoped HTTP probe as an approved principal or minted capability. Supports opaque cap:cap<N> handle substitution in path/query/headers/body and duplicateKeyEntries for JSON duplicate-key serialization. NEVER pass Cookie or Authorization in headers — the broker enforces header ownership; authenticate via principalId (persona, e.g. user-a / user-b / anon). A persona is valid ONLY on its listed origins; use principalId="anon" elsewhere. arm: "setup" | "control" marks a non-probe victim-setup / privileged-control request — REQUIRED for [SETUP_CONTROL_ONLY] personas (never a verify terminal); omit it on attacker probes.', parameters: obj({ principalId: str(), origin: str(), method: str(), path: str(), headers: opt(map(str())), query: opt(map(str())), body: opt(str()), duplicateKeyEntries: opt(arr(arr(unknown()))), capabilityId: opt(str()), arm: opt(str()) }) },
   { name: 'hmac_sign', description: 'Compute a host-side HMAC digest (sha256/sha512, hex/base64) using a vaulted signing_key capabilityId without exposing raw key material.', parameters: obj({ capabilityId: str(), message: str(), algorithm: opt(str()), encoding: opt(str()) }) },
   { name: 'race_burst', description: 'Send a synchronized concurrent HTTP burst (broker-scoped) against one target URL as an approved principal or minted capability. NEVER pass Cookie or Authorization in headers; authenticate via principalId on an origin that persona is valid for.', parameters: obj({ principalId: str(), url: str(), method: opt(str()), headers: opt(map(str())), body: opt(str()), count: opt(num()), duplicateKeyEntries: opt(arr(arr(unknown()))), capabilityId: opt(str()) }) },
   { name: 'fork_branch', description: 'Fork the current context prefix to explore a focused verification branch.', parameters: obj({ reason: str(), directive: opt(str()) }) },
@@ -110,6 +110,8 @@ export const OPTION7_PI_TOOLS: readonly Tool[] = [
         requiredPersonas: opt(arr(str())),
         confidence: opt(num()),
         summary: opt(str()),
+        // C5-P1: hunter source-to-wire hand-off (`parseWireDossier`); wireExemplar may be a string or a request-shape object.
+        wireDossier: opt(obj({ handlerFileLine: opt(str()), wireExemplar: opt(unknown()), setupSteps: opt(arr(str())), suspectedOracle: opt(str()) })),
       })),
     }),
   },

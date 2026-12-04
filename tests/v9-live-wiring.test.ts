@@ -1138,8 +1138,9 @@ test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/
     assert.equal(observedOutOfScopeError, true, 'out-of-scope origin must return ORIGIN_NOT_ALLOWED')
     assert.ok(seenSystemPrompt.includes('Available principalIds:') && seenSystemPrompt.includes('anon') && seenSystemPrompt.includes('member_a') && seenSystemPrompt.includes('viewer_a'),
       'system prompt must list available persona IDs')
-    assert.ok(!seenSystemPrompt.includes('tok_member_a_secret_1234') && !seenSystemPrompt.includes('owner_a'),
-      'system prompt must never leak secrets or advertise blocked owner_a as an attacker principalId')
+    assert.ok(!seenSystemPrompt.includes('tok_member_a_secret_1234') && !/Available principalIds:[^\n]*owner_a/.test(seenSystemPrompt)
+      && seenSystemPrompt.split('\n').filter(l => l.includes('owner_a')).every(l => l.startsWith('Setup/control-only principalIds') || l.includes('[SETUP_CONTROL_ONLY')),
+    'system prompt must never leak secrets or advertise blocked owner_a as an attacker principalId (C5-P1: listed only as setup/control-only)')
 
     const completed = listEventKinds(storage, setup.runId).find(e => e.kind === 'v9.option7.completed')
     assert.ok(completed, 'expected v9.option7.completed event')

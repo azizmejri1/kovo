@@ -248,7 +248,7 @@ test('5: mint_canary forwards principalId; prompt documents every new tool and d
 
   const prompt = renderAssetOwnerSystemPrompt({ asset: { ...asset, invariants: [] }, principals: [...PRINCIPALS], allowedOrigins: [ORIGIN], hasSourceTools: true } as never)
   assert.doesNotMatch(prompt, /hard cap/i); assert.doesNotMatch(prompt, /source slices/i)
-  assert.ok(prompt.includes('AT MOST 3-5 turns on read_source/grep_source'), 'pacing guidance stays')
+  assert.ok(prompt.includes('pace read_source/grep_source at ~') && !prompt.includes('AT MOST 3-5 turns'), 'pacing guidance stays (no contradictory 3-5 turn cap)')
   const rules = OPTION7_VERIFY_TOOL_RULES.join('\n')
   for (const tool of ['inspect_exchange', 'verify_claim', 'run_experiment', 'submit_verify_script', 'mint_canary']) {
     assert.ok(rules.includes(`${tool}(`), `prompt rules document ${tool}`)

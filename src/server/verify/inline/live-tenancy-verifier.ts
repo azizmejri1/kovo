@@ -14,7 +14,7 @@ import {
   type RoleDefiningEffectKind, type TenancyCanaryExchange, type TenancyCanaryInput, type TenancyCanaryMode,
 } from '../../kernel/index.ts'
 import { classifyPersonaMetadata } from '../../persona-privilege.ts'
-import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest } from '../../protocol/operation-ir.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, decodeRequestArgsMeta, extractSelectorValues, type DecodedRequest } from '../../protocol/operation-ir.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
@@ -468,9 +468,9 @@ function evaluateLiveTenancyCanary(
   const findAfterForAnchor = (anc: TenancyCanaryExchange): TenancyCanaryExchange | undefined =>
     allExchanges.find(ex => (ex.seq ?? 0) > (probe.seq ?? 0) && norm(ex.actorPersona) === norm(anc.actorPersona) && sameConcretePathAndQuery(anc, ex))
 
-  const seedMints = victimMints.filter(m => m.purpose === 'victim_seed')
-  const baselineMints = victimMints.filter(m => m.purpose === 'victim_baseline_id')
-  const probeTargetsBaseline = (m: HostCanaryMintRecord): boolean => pathOnly(probe.path).split('/').includes(m.canary) || exchangeTextHas(probe, m.canary, 'res')
+  const seedMints = victimMints.filter(m => m.purpose === 'victim_seed'), baselineMints = victimMints.filter(m => m.purpose === 'victim_baseline_id')
+  const probeSelectorIds = new Set([...pathOnly(probe.path).split('/'), ...Object.values(probe.query ?? {}), ...(extractSelectorValues(decodeRequestArgsMeta({ origin: probe.origin, method: probe.method, path: probe.path, ...(probe.query ? { query: probe.query } : {}), ...(probe.requestHeaders ? { headers: probe.requestHeaders } : {}), ...(probe.requestBody !== undefined ? { body: probe.requestBody } : {}) }, probeDec.req).args, true) ?? [])]) // C5-P1: exact id values in path segments, query, JSON body, GraphQL variables/inline args and tRPC input
+  const probeTargetsBaseline = (m: HostCanaryMintRecord): boolean => probeSelectorIds.has(m.canary) || exchangeTextHas(probe, m.canary, 'res'), boundFirst = (ms: readonly HostCanaryMintRecord[]): HostCanaryMintRecord | undefined => ms.find(m => Boolean(m.mintedInExchangeId))
   let selectedMint = useSecFk && secFkPlan ? secFkPlan.victimMint
     : (explicitOwner ? seedMints.find(m => exchangeTextHas(explicitOwner, m.canary, 'any')) : undefined)
     ?? seedMints.find(m => mode === 'read' && exchangeTextHas(probe, m.canary, 'res') && findAnchorForMint(m) !== undefined)
@@ -478,7 +478,7 @@ function evaluateLiveTenancyCanary(
     ?? seedMints.find(m => findAnchorForMint(m) !== undefined)
     ?? baselineMints.find(m => { const anc = findAnchorForMint(m); return Boolean(anc && probeTargetsBaseline(m) && findAttackerBaselineExchange(allExchanges, anc, probe, norm(probe.actorTenant), m.canary)) })
     ?? baselineMints.find(m => probeTargetsBaseline(m) && findAnchorForMint(m) !== undefined)
-    ?? seedMints[0] ?? baselineMints[0]
+    ?? boundFirst(seedMints) ?? boundFirst(baselineMints) ?? seedMints[0] ?? baselineMints[0] // C5-P1: an unbound seed mint never shadows a bound baseline mint
   const anchor = useSecFk && secFkPlan ? secFkPlan.victimSetupExchange : (selectedMint ? findAnchorForMint(selectedMint) : explicitOwner)
   const attackerBaselineExchange = useSecFk && secFkPlan ? secFkPlan.attackerBaselineExchange
     : (selectedMint?.purpose === 'victim_baseline_id' && anchor ? findAttackerBaselineExchange(allExchanges, anchor, probe, norm(probe.actorTenant), selectedMint.canary) : undefined)

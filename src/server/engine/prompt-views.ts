@@ -215,7 +215,7 @@ function renderCodeAuditHypothesisLines(shown: readonly DossierHypothesis[]): st
   const basePaths = [...new Set(shown.map(h => normalizeBasePath(h.basePath)).filter(Boolean))]
   const lines: string[] = [
     '## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)',
-    'Verify these concrete code-guided verification dossiers FIRST using read_source (up to 250 lines / sibling appRoot files) + http_send + hmac_sign/duplicateKeyEntries/race_burst + verify_chain:',
+    'Verify these concrete code-guided verification dossiers FIRST using read_source (up to 120 numbered lines per call / sibling appRoot files) + http_send + hmac_sign/duplicateKeyEntries/race_burst + verify_chain:',
   ]
   if (basePaths.length > 0) {
     lines.push(`Active app basePath(s): ${basePaths.join(', ')} — ALWAYS preserve the basePath prefix on every live HTTP probe to that app (e.g. ${basePaths[0]}/api/...; never strip it and never double-prefix it).`)
@@ -406,8 +406,23 @@ function renderOriginScope(p: GridPrincipal): string {
   return `; valid ONLY on: ${shown}${more}; use principalId="anon" for all other origins`
 }
 
+/**
+ * C5-P1 single definition of live arm-only personas: every ACTIVE principal the scope policy withholds from
+ * `allowedPrincipalIds` (the live seam's home-victim high-privilege personas). They are admitted ONLY on non-probe
+ * arms (`http_send` `arm: "setup" | "control"`, `run_experiment` victim_setup / privileged_control / readback arms).
+ */
+export function armOnlyPrincipalIdsOf(principals: readonly GridPrincipal[], allowedPrincipalIds: readonly string[] | undefined): string[] {
+  if (!allowedPrincipalIds || allowedPrincipalIds.length === 0) return []
+  const allowSet = new Set(allowedPrincipalIds)
+  return principals.filter(p => p.authState === 'active' && p.privilegeTier !== 'anon' && !allowSet.has(p.id)).map(p => p.id)
+}
+
+const PROBE_PERSONA_TAG = ' [PROBE]'
+const SETUP_CONTROL_ONLY_TAG = ' [SETUP_CONTROL_ONLY — pass arm:"setup" or arm:"control" on http_send (or use it on run_experiment victim_setup / privileged_control / readback arms); NEVER the probe/attacker]'
+
 function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincipalIds?: readonly string[], allowAnonSentinelException = false, liveOrigins?: readonly string[]): string[] {
   const allowSet = allowedPrincipalIds && allowedPrincipalIds.length > 0 ? new Set(allowedPrincipalIds) : null
+  const armOnlyIds = new Set(armOnlyPrincipalIdsOf(principals, allowedPrincipalIds))
   const selectable: GridPrincipal[] = []
   const seen = new Set<string>()
   for (const principal of principals) {
@@ -427,15 +442,18 @@ function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincip
     }
   }
   const chosen = (selectable.length > 0 ? selectable : [...principals]).slice(0, 10)
+  const armOnly = principals.filter(p => armOnlyIds.has(p.id)).slice(0, 6)
   const authRule = allowAnonSentinelException
     ? `Authenticate ONLY via principalId: NEVER pass Cookie or Authorization in headers (the broker owns persona credentials and denies caller-set ones) — EXCEPTION (principalId="anon" only): Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} IS allowed on anon hops to test header-presence-only auth checks. A persona is valid ONLY on its listed origins; use principalId="anon" everywhere else.`
     : 'Authenticate ONLY via principalId: NEVER pass Cookie or Authorization in headers (the broker owns persona credentials and denies caller-set ones). A persona is valid ONLY on its listed origins; use principalId="anon" everywhere else.'
   const lines: string[] = [
     '## Available personas (pass exact principalId to http_send / race_burst / verify_chain; never invent secrets)',
     `Available principalIds: ${chosen.map(p => p.id).join(', ')}`,
+    ...(armOnly.length > 0 ? [`Setup/control-only principalIds (victim/privileged arms only, never the probe): ${armOnly.map(p => p.id).join(', ')}`] : []),
     authRule,
   ]
-  for (const p of chosen) {
+  for (const p of [...chosen, ...armOnly]) {
+    const armTag = armOnlyIds.has(p.id) ? SETUP_CONTROL_ONLY_TAG : allowSet && armOnlyIds.size > 0 ? PROBE_PERSONA_TAG : ''
     const tag = p.authState === 'revoked'
       ? ' [REVOKED — strictly for revocation-boundary verification]'
       : p.multiTenant
@@ -445,7 +463,7 @@ function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincip
           : p.privilegeTier !== 'anon'
             ? ' [READ-ONLY — use write-capable members for POST/PATCH/PUT/DELETE]'
             : ''
-    lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} auth=${p.authState} multiTenant=${p.multiTenant}${tag}${renderOriginScope(p)}`)
+    lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} auth=${p.authState} multiTenant=${p.multiTenant}${armTag}${tag}${renderOriginScope(p)}`)
   }
   const idorRecipe = renderCrossAccountIdorRecipe(chosen, liveOrigins)
   if (idorRecipe) lines.push(idorRecipe)
@@ -583,7 +601,7 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   lines.push('## Operating rules')
   lines.push('- Use http_send and race_burst ONLY against Allowed Live Origins above using exact Available principalIds; attach capabilityId when replaying a minted capability and omit it on controls.')
   if (input.hasSourceTools === true) {
-    lines.push(`- White-box budget discipline: read_source supports up to 250 lines (12 KB) via maxLines and lists sibling files when given an appRoot directory path; spend AT MOST 3-5 turns on read_source/grep_source (pacing guidance of ~${MAX_SOURCE_CALLS_PER_ASSET} calls per asset, not a quota; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.`)
+    lines.push(`- White-box budget discipline: read_source returns up to 120 numbered lines per call (page with startLine/endLine) and lists sibling files when given an appRoot directory path; pace read_source/grep_source at ~${MAX_SOURCE_CALLS_PER_ASSET} calls per asset (guidance, not a quota; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.`)
     lines.push('- When code_graph is available, trace route -> middleware -> handler -> DB/ORM sink chains with it (route_handler, middleware_chain, callers) BEFORE raw grep_source/read_source.')
     if (input.hasRepoBash === true) lines.push(`${repoBashPromptRule()} Only an identical repo_bash call repeated with no new evidence is refused.`)
   }

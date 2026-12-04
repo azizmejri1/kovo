@@ -943,7 +943,7 @@ test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure tele
         return [{ tool: 'complete', summary: 'done' }]
       },
     })
-    assert.ok(wbPrompt.includes('AT MOST 3-5 turns on read_source/grep_source'), 'white-box system prompt must enforce 3-5 turn source reading budget')
+    assert.ok(wbPrompt.includes('pace read_source/grep_source at ~') && wbPrompt.includes('120 numbered lines per call'), 'white-box system prompt carries source pacing guidance + the 120-line read_source window')
     assert.ok(wbPrompt.includes('Available principalIds: anon, member_a'), 'system prompt must list available persona IDs')
     assert.deepEqual(result.toolCounts, {
       http_send: 1, hmac_sign: 0, read_source: 1, grep_source: 1, repo_bash: 0, verify_chain: 1, fork_branch: 1, race_burst: 0,

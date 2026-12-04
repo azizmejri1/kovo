@@ -41,7 +41,7 @@ import { buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint
 import { selectSecondaryTenancyOracle, type LiveTenancyOracleId, type LiveTenancyVerifyMode, type VerifyChainOracleHints, type VerifyChainPreflightRejectEvent, type VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
 import type { ResolvedPersona } from '../boundary/custody/vault.ts'
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
-import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport, Option7RaceTransport, Option7Verifier, Option7VerifyRequest, Option7VerifyVerdict, RawResponseCapture } from './option7-coordinator.ts'
+import type { ArmScopedPrincipalPolicy, EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport, Option7RaceTransport, Option7Verifier, Option7VerifyRequest, Option7VerifyVerdict, RawResponseCapture } from './option7-coordinator.ts'
 
 export type { GridCapabilityTransport, MintedCapabilityKind } from './option7-helpers.ts'
 export interface AuthXRayState { readonly report: AuthXRayReport | null; readonly brief: string; readonly error?: string }
@@ -772,9 +772,9 @@ async function executeVerifyClaim(ctx: Option7ToolContext, branchId: string, ass
   return adjudicatedSummary('verify_claim', oracle, res, ctx.deps.principals, { directClaim: true })
 }
 const EXPERIMENT_ORACLE_CLASS: Readonly<Record<string, AdjudicatorBugClass>> = { tenancy_canary: 'authz_tenancy', intra_tenant_rbac_bfla: 'authz_rbac', capability_lattice: 'authz_rbac', flow_canary: 'authz_tenancy' }
-const EXPERIMENT_ARM_ROLES: ReadonlySet<string> = new Set(['victim_setup', 'privileged_control', 'attacker_baseline', 'before_readback', 'probe', 'after_readback', 'anon_control', 'denied_control'])
-/** `run_experiment`: host-executed multi-arm plan (fresh per-persona credentials + CSRF), adjudicated + clean-replayed by the shared `executeExperimentPlan`. */
-async function executeRunExperiment(ctx: Option7ToolContext, asset: CrownJewelAsset, action: Readonly<Record<string, unknown>>): Promise<string> {
+const EXPERIMENT_ARM_ROLES: ReadonlySet<string> = new Set(['victim_setup', 'privileged_control', 'attacker_baseline', 'before_readback', 'probe', 'after_readback', 'anon_control', 'denied_control']), NON_PROBE_EXPERIMENT_ARM_ROLES: ReadonlySet<string> = new Set(['victim_setup', 'privileged_control', 'before_readback', 'after_readback']) // C5-P1: victim/privileged arms admit arm-only (home-victim high-privilege) personas exactly like `http_send` `arm: setup|control`; attacker probe/baseline/denied arms never do
+export const armScopedExperimentPolicy = (base: PrincipalScopePolicy | readonly string[], role: string): PrincipalScopePolicy | readonly string[] => (!NON_PROBE_EXPERIMENT_ARM_ROLES.has(role) || !('allowedPrincipalIds' in base) ? base : { ...base, allowedPrincipalIds: [...new Set([...base.allowedPrincipalIds, ...((base as ArmScopedPrincipalPolicy).armOnlyPrincipalIds ?? [])])] })
+/** `run_experiment`: host-executed multi-arm plan (fresh per-persona credentials + CSRF), adjudicated + clean-replayed by the shared `executeExperimentPlan`. */ async function executeRunExperiment(ctx: Option7ToolContext, asset: CrownJewelAsset, action: Readonly<Record<string, unknown>>): Promise<string> {
   const run = ctx.deps.oracleHandlers?.runExperimentPlan, oracle = strArg(action.oracle), bugClass = EXPERIMENT_ORACLE_CLASS[oracle], canary = strArg(action.canary)
   if (!run) return toolErrorSummary('run_experiment', 'RUN_EXPERIMENT_UNAVAILABLE', 'run_experiment is not wired for this run.', 'Record each arm with http_send and call verify_chain / verify_claim.')
   if (!bugClass || (oracle === 'flow_canary' && !canary)) return bugClass ? toolErrorSummary('run_experiment', 'INVALID_TOOL_ARGS', 'run_experiment flow_canary needs canary: a FRESH victim_seed token the victim_setup arm writes', 'Call mint_canary({"purpose":"victim_seed","principalId":"<victim>"}) and retry with that canary.') : toolErrorSummary('run_experiment', 'UNSUPPORTED_ORACLE', `run_experiment adjudicates ${Object.keys(EXPERIMENT_ORACLE_CLASS).join(' | ')} plans (got '${oracle}')`, 'For field_scope_rls / identity_binding / anti_abuse_parity, record each arm with http_send then call verify_claim with the exchange ids.')
@@ -787,7 +787,7 @@ async function executeRunExperiment(ctx: Option7ToolContext, asset: CrownJewelAs
     const role = strArg(a.role), principalId = strArg(a.principalId), method = (strArg(a.method) || 'GET').toUpperCase(), norm = normalizeHttpOriginAndPath(strArg(a.origin) || asset.origins[0] || ctx.allowedOrigins[0] || '', strArg(a.path))
     if (!EXPERIMENT_ARM_ROLES.has(role) || principalId.length === 0 || !HTTP_METHODS.has(method) || !norm.ok) return toolErrorSummary('run_experiment', 'INVALID_TOOL_ARGS', `run_experiment arm ${i}: needs role (${[...EXPERIMENT_ARM_ROLES].join('|')}), principalId, method and a relative path${norm.ok ? '' : ` (${norm.message})`}`, 'Fix the arm and retry.', { armIndex: i })
     const originDenied = checkAllowedOrigin(ctx, 'run_experiment', norm.origin); if (originDenied !== null) return originDenied
-    assertPrincipalAllowed(principalId, ctx.principalPolicy(), { origin: norm.origin, routeKey: `${norm.origin} ${method} ${normalizePathTemplate(norm.path)}` })
+    assertPrincipalAllowed(principalId, armScopedExperimentPolicy(ctx.principalPolicy(), role), { origin: norm.origin, routeKey: `${norm.origin} ${method} ${normalizePathTemplate(norm.path)}` })
     const headers = coerceStringRecord(a.headers), body = typeof a.body === 'string' ? a.body : undefined
     arms.push({ role: role as ExperimentArmRole, origin: norm.origin, method, path: norm.path, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(body !== undefined ? { body } : {}), ...(isAnonPrincipal(principalId.toLowerCase()) ? {} : { principalId }) })
   }
