@@ -306,6 +306,18 @@ unfenced.
   </pino-action>
   ```
 
+- **Close without a new card:** if the user answers an open card in prose (or
+  the question is moot), retire it in your next reply with a standalone close
+  tag. Pino hides it in the rendered message and marks the card
+  "Closed · answered in chat". Comma-separate several tags.
+
+  ```xml
+  <pino-action-close tag="RELEASE" reason="answered_in_prose"/>
+  ```
+
+  Every card also gets a built-in "Other…" free-text row in the UI. A typed
+  answer arrives as `TAG: <text>`; treat it like a pick (`DECISION:` line).
+
 - **Link / command options:** `kind="link" url="..."` opens a URL;
   `kind="command" cmd="..."` proposes a shell command for the user to run.
 
