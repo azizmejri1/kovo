@@ -50,7 +50,7 @@ const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i,
 const PROFILE_PATH_RE = /(?:^|\/)(?:me|self|profile|account|session|membership|settings|viewer)(?:\/|$)/i, CREATE_SEG_RE = /(?:^|[._/-])(?:create|new|add)$/i
 const GQL_CONNECTION_RETRY_RE = /(?:cannot query field ["']?id["']?|connection|edges)/i, SEED_SESSION_FALLBACK_PATHS: readonly string[] = ['/api/auth/session', '/api/v1/me', '/api/me']
 const SEED_PARAM_SEG_RE = /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[[A-Za-z_][A-Za-z0-9_]*\])/
-const MAX_CONFIRM_DURATION_MS = 25_000, PER_REQ_TIMEOUT_MS = 5_000, DEFAULT_SEED_MAX_ROUTES = 32, DEFAULT_SEED_DURATION_MS = 8_000, MAX_CONSECUTIVE_SEED_DENIALS_PER_PREFIX = 2
+const PER_REQ_TIMEOUT_MS = 5_000, MAX_CONSECUTIVE_SEED_DENIALS_PER_PREFIX = 2 // per-request + tarpit-prefix guards only; stage wall time = caller deadline / shouldStop
 const mintReadbackMarker = (): string => `kovo_rb_${randomBytes(12).toString('hex')}`
 const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim().toLowerCase() : ''), normTenant = (v: string | null | undefined): string => normStr(v).replace(/_/g, '-'), normKey = (v: string): string => v.trim().toLowerCase().replace(/[_-]/g, '')
 const tryParseJson = (raw: string | undefined): unknown => { const t = raw?.trim(); if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined; try { return JSON.parse(t) } catch { return undefined } }
@@ -81,7 +81,7 @@ export async function seedAuthenticatedBaselines(rawInput: SeedAuthenticatedBase
   const input = withSuffixGraphqlOperations(rawInput), { victimOwner } = resolveMatrixSweepActors(input.principals)
   if (!victimOwner || (!input.wireCatalog && !input.personaLedger)) return { victimOwnerId: victimOwner?.id ?? null, attempted: 0, succeeded: 0 }
   const now = input.now ?? (() => Date.now()), startedAt = now()
-  const maxRoutes = Math.max(1, Math.min(48, Math.floor(input.maxRoutes ?? DEFAULT_SEED_MAX_ROUTES))), maxDurationMs = Math.max(500, Math.floor(input.maxDurationMs ?? DEFAULT_SEED_DURATION_MS))
+  const maxRoutes = input.maxRoutes !== undefined ? Math.max(1, Math.floor(input.maxRoutes)) : Number.POSITIVE_INFINITY, maxDurationMs = input.maxDurationMs !== undefined ? Math.max(500, Math.floor(input.maxDurationMs)) : Number.POSITIVE_INFINITY
   const allowed = new Set<string>((input.allowedOrigins.length > 0 ? input.allowedOrigins : input.routes.map(r => r.origin)).map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))
   if (allowed.size === 0) return { victimOwnerId: victimOwner.id, attempted: 0, succeeded: 0 }
   const alreadySeeded = new Set<string>(), seededGqlOps = new Set<string>()
@@ -693,7 +693,7 @@ export async function confirmMatrixSweepAnomalies(rawDeps: MatrixSweepConfirmDep
   const deps = withSuffixGraphqlOperations(rawDeps), now = deps.now ?? (() => Date.now()), startedAt = now(), actors = resolveMatrixSweepActors(deps.principals)
   const rec = new SweepRecorder(deps, actors.byId), confirmed: MatrixTenancyCorroborationOutcome[] = [], findingIds: string[] = [], rejectedReasons: string[] = [], confirmedOpKeys = new Set<string>(deps.preConfirmedOpKeys ?? []), helperFaults: HelperFaultEvent[] = []
   let attempted = 0, rejected = 0
-  const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= MAX_CONFIRM_DURATION_MS)
+  const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null)
   const defaultOrigin = deps.allowedOrigins[0]?.trim().toLowerCase() ?? deps.routes[0]?.origin.trim().toLowerCase() ?? ''
   if (!defaultOrigin) return { confirmed, findingIds, remainingLeads: deps.leadsProduced ?? [], attempted: 0, rejected: 0, rejectedReasons, elapsedMs: 0, helperFaults }
 
@@ -754,7 +754,7 @@ export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSwe
   const confirmed: MatrixTenancyCorroborationOutcome[] = []; let attempted = 0, rejected = 0
   const hasSecFkObl = (deps.obligations ?? []).some(o => o.kind === 'unverified_secondary_fk_binding'), mergedActions = mergeServerActions(deps.runtimeServerActions, getDiscoveredServerActions(deps.routes))
   if (!defaultOrigin || !actors.victimOwner || !actors.crossAttacker || (!hasSecFkObl && mergedActions.length === 0)) return { confirmed, confirmedOpKeys: new Set<string>(), attempted, rejected }
-  const now = deps.now ?? (() => Date.now()), startedAt = now(), stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= MAX_CONFIRM_DURATION_MS)
+  const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null) // run deadline / shouldStop only (no sub-stage wall cliff)
   const rec = new SweepRecorder(deps, actors.byId)
   const recordOutcome = (o: MatrixTenancyCorroborationOutcome): void => {
     attempted += 1
@@ -764,14 +764,13 @@ export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSwe
   const confirmedOpKeys = hasSecFkObl ? await runPreSweepSecondaryFkConfirm({ rec, defaultOrigin, routes: deps.routes, obligations: deps.obligations, repoDir: deps.repoDir, personaLedger: deps.personaLedger, victimOwner: actors.victimOwner, crossAttacker: actors.crossAttacker, anon: actors.anon, mintCanary: () => mintHostTenancyCanary(actors.crossAttacker!.id, 'attacker_mutation'), encodeWriteBody: writeCanaryBody, stopped, recordOutcome }) : new Set<string>()
   if (mergedActions.length > 0 && !stopped()) {
     const allEntries = deps.personaLedger?.list() ?? [], victimEntries = allEntries.filter(e => normTenant(e.tenant) === actors.victimOwner!.tenant), attackerEntries = allEntries.filter(e => normTenant(e.tenant) === actors.crossAttacker!.tenant), shapeByName = resolveActionShapesMap(deps.routes, deps.repoDir)
-    let naChecked = 0
-    for (const a of [...mergedActions].sort((x, y) => x.actionId.localeCompare(y.actionId))) {
-      if (stopped() || naChecked >= 16) break
+    for (const a of [...mergedActions].sort((x, y) => (x.actionId < y.actionId ? -1 : x.actionId > y.actionId ? 1 : 0))) { // every eligible action; shouldStop governs
+      if (stopped()) break
       const name = a.exportName?.trim() ?? '', actionId = a.actionId.trim(); if (!name || !actionId) continue
       const repoShape = shapeByName.get(name.toLowerCase()); if (!(repoShape ? repoShape.isMutating : isMutatingActionName(name))) continue
       const effectiveShape = repoShape ?? synthesizeBlackBoxActionShape(name, victimEntries); if (!effectiveShape || effectiveShape.fkFields.length === 0) continue
       const hydrated = hydrateServerActionBody(effectiveShape, victimEntries, attackerEntries, { mode: 'secondary_fk' }), fkField = hydrated.secondaryFkField ?? effectiveShape.fkFields[0]; if (!fkField) continue
-      const pagePath = resolveNextActionPagePath(a, repoShape, deps.routes), origin = a.origin?.trim().toLowerCase() || defaultOrigin; naChecked += 1
+      const pagePath = resolveNextActionPagePath(a, repoShape, deps.routes), origin = a.origin?.trim().toLowerCase() || defaultOrigin
       if (await confirmNextActionSecondaryFkTarget({ rec, origin, pagePath, actionId, actionName: name, fkField, ...(hydrated.victimFkId ? { preferredFkVal: hydrated.victimFkId } : {}), shape: effectiveShape, routes: deps.routes, victimEntries, attackerEntries, victimOwner: actors.victimOwner, crossAttacker: actors.crossAttacker, anon: actors.anon, recordOutcome })) confirmedOpKeys.add(`POST ${pagePath}#next-action:${actionId.toLowerCase()}`)
     }
   }

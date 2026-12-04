@@ -12,7 +12,7 @@ import type { TenancyCanaryMode } from '../kernel/oracles/tenancy-canary.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './lead-market.ts'
 import { isOrgDeleteSlot, resolveSlotSchemaMeta } from './matrix-sweep-confirm-helpers.ts'
-import { withSuffixGraphqlOperations, buildProtocolSlotWireFallback, findLeafRouteEntry, inferIdSlotFromRequest, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
+import { withSuffixGraphqlOperations, buildProtocolSlotWireFallback, findLeafRouteEntry, inferIdSlotFromRequest, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected, slotStratum, stratifiedSlotOrder, structuralSlotScore } from './matrix-sweep-protocol-slots.ts'
 import { buildTenantHeaderBaselineHeaders, harvestExemplarTenantHeaders, planTenantHeaderSwapSlots, type TenantHeaderSwapMeta } from './matrix-sweep-tenant-headers.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
@@ -45,7 +45,7 @@ export interface MatrixSweepSlot {
 export interface MatrixSweepSkip { readonly kind: MatrixSweepSlotKind; readonly subject: string; readonly reason: string }
 export interface MatrixSweepPlan {
   readonly sweepId: string; readonly personas: readonly MatrixSweepPersona[]; readonly slots: readonly MatrixSweepSlot[]
-  readonly skipped: readonly MatrixSweepSkip[]; readonly counts: Readonly<Record<MatrixSweepSlotKind, number>>
+  readonly skipped: readonly MatrixSweepSkip[]; readonly counts: Readonly<Record<MatrixSweepSlotKind, number>>; readonly slotsTotal: number // eligible unique slots before any caller `maxSlots`
 }
 export interface MatrixSweepInput {
   readonly catalog?: WireTemplateCatalog | null; readonly ledger?: PersonaObjectLedger | null
@@ -82,6 +82,7 @@ export interface MatrixSweepResult {
   readonly sweepId: string; readonly slotsPlanned: number; readonly slotsExecuted: number; readonly anomaliesFound: number
   readonly leadsProduced: readonly ExecutableLeadInput[]; readonly anomalies?: readonly MatrixSweepAnomaly[]; readonly confirmedCount?: number
   readonly seededObjectsCount?: number; readonly enrichedRoutesCount?: number; readonly elapsedMs: number; readonly aborted: boolean
+  readonly slotsTotal?: number; readonly slotsProbed?: number; readonly slotsUnreached?: number; readonly stopReason?: string // exact coverage: total = probed + skipped + unreached; stopReason = envelope that ended it
 }
 export interface MatrixSweepTelemetry {
   readonly note: string; readonly fact: { readonly kind: 'note'; readonly origin: string; readonly summary: string; readonly data: Record<string, unknown> }
@@ -110,7 +111,7 @@ const ENTITY_ID_KEY_RE = /^(?:id|_id|uuid|guid|uid|cuid|ulid|email|[a-z0-9]+(?:I
 /** V11-M4: the planner's only role order (no numeric ROLE_RANK); anon/opaque roles rank -1, never 1. Kernel orders opaque roles by lattice. */
 const ROLE_TIERS: readonly (readonly string[])[] = [['superadmin'], ['owner'], ['admin'], ['manager', 'editor', 'billing'], ['member', 'user'], ['viewer', 'readonly', 'guest']]
 const CANONICAL_ROLE_TOKENS: readonly string[] = [...ROLE_TIERS.flat(), 'anon', 'anonymous']
-const DEFAULT_MAX_SLOTS = 2_048, DEFAULT_MAX_REQUESTS = 1_500, DEFAULT_SLOT_TIMEOUT_MS = 4_000, DEFAULT_MAX_SWEEP_DURATION_MS = 15_000
+const DEFAULT_MAX_REQUESTS = 1_500, DEFAULT_SLOT_TIMEOUT_MS = 4_000 // per-request + per-sweep request envelopes; wall time = caller deadline / shouldStop
 const DEFAULT_PERSONAS: readonly MatrixSweepPersona[] = Object.freeze([
   Object.freeze({ persona: 'org-a:owner', tenant: 'org-a', role: 'owner', anonymous: false }),
   Object.freeze({ persona: 'org-a:member', tenant: 'org-a', role: 'member', anonymous: false }),
@@ -401,7 +402,7 @@ export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPla
   const victimOwner = tenantPersonas.find(p => p.role === 'owner') ?? [...tenantPersonas].sort((a, b) => rankOfRole(b.role) - rankOfRole(a.role))[0]
   const intraActor = tenantPersonas.find(p => p.role === 'member') ?? tenantPersonas.filter(p => rankOfRole(p.role) < maxVictimRank).sort((a, b) => rankOfRole(a.role) - rankOfRole(b.role))[0]
   const crossAttacker = personas.find(p => !p.anonymous && p.tenant !== victimTenant && p.role === 'owner') ?? personas.find(p => !p.anonymous && p.tenant !== victimTenant)
-  const slots: MatrixSweepSlot[] = [], skipped: MatrixSweepSkip[] = []
+  const slots: MatrixSweepSlot[] = [], skipped: MatrixSweepSkip[] = [], slotScores = new Map<string, number>()
 
   for (const entry of victimEntries) {
     const victimPersona = entry.ownerPersona.trim() || null
@@ -431,7 +432,6 @@ export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPla
       slots.push(makeFkSlot(makeSlotId('cross_tenant_secondary_fk', [crossAttacker.persona, entry.resourceId, entry.fieldName]), crossAttacker, victimPersona, victimTenant, requestFor(parsedTpl.method ?? mutEx?.method ?? hydratedMut?.method ?? 'POST', mutPath, fields, mutEx), `cross-tenant secondary-FK write binding ${entry.fieldName} on ${entry.entityKind}`))
     }
   }
-
   for (const obligation of obligations) {
     if (!intraActor && !crossAttacker) break
     if (obligation.kind === 'unscoped_entity_lookup') {
@@ -488,20 +488,20 @@ export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPla
   }
   const boundLeads = bindServerActionsToPolicyLeads(input.policyLeads ?? [], input.runtimeServerActions)
   planHydratedFallbacks(routes, boundLeads, victimEntries, victimExemplarCount, victimTenant, victimOwner, crossAttacker, intraActor, slots)
-  planProtocolMatrixSlots({ sdlOperations: input.sdlOperations ?? [], routes, victimEntries, victimTenant, crossAttacker, intraActor, policyLeads: boundLeads, obligations, exemplars, ...(input.runtimeServerActions ? { runtimeServerActions: input.runtimeServerActions } : {}), slots })
+  planProtocolMatrixSlots({ sdlOperations: input.sdlOperations ?? [], routes, victimEntries, victimTenant, crossAttacker, intraActor, policyLeads: boundLeads, obligations, exemplars, ...(input.runtimeServerActions ? { runtimeServerActions: input.runtimeServerActions } : {}), slots, slotScores })
   planExpandedProtocolSlots({ routes, sdlOperations: input.sdlOperations ?? [], exemplars, victimEntries, victimTenant, victimOwner, crossAttacker, intraActor, policyLeads: boundLeads, runtimeServerActions: input.runtimeServerActions ?? [], slots })
-
-  const maxSlots = Math.max(1, Math.floor(input.maxSlots ?? DEFAULT_MAX_SLOTS)), seenKeys = new Set<string>()
+  const maxSlots = input.maxSlots !== undefined ? Math.max(1, Math.floor(input.maxSlots)) : Number.POSITIVE_INFINITY, seenKeys = new Set<string>()
   const takeUnique = (list: readonly MatrixSweepSlot[]) => list.filter(slot => { const key = slotKey(slot); if (seenKeys.has(key)) return false; seenKeys.add(key); return true })
   const tenantHdrSlots = planTenantHeaderSwapSlots({ ledger: input.ledger ?? null, exemplars, routes, victimOwner, attackerOwner: crossAttacker, victimEntries, ...(input.repoDir !== undefined ? { repoDir: input.repoDir } : {}), ...(input.staticTenantHeaders ? { staticHeaders: input.staticTenantHeaders } : {}), maxSlots: Math.min(12, maxSlots) })
-  const ordered = takeUnique([...slots, ...tenantHdrSlots].sort((a, b) => slotPriority(a) - slotPriority(b) || a.slotId.localeCompare(b.slotId))).slice(0, maxSlots)
+  const unique = takeUnique([...slots, ...tenantHdrSlots].sort((a, b) => slotPriority(a) - slotPriority(b) || a.slotId.localeCompare(b.slotId))) // deterministic dedup winner only
+  const ordered = [...stratifiedSlotOrder(unique, s => ({ tier: slotPriority(s), stratum: slotStratum(s), score: slotScores.get(s.slotId) ?? structuralSlotScore(s), tieKey: `${s.request.operationKey}\u0000${s.slotId}` }))].slice(0, maxSlots)
   const counts: Record<MatrixSweepSlotKind, number> = { cross_tenant_primary_id: 0, cross_tenant_secondary_fk: 0, intra_tenant_role_premise: 0, permissive_mass_assignment: 0 }
   for (const slot of ordered) counts[slot.kind] += 1
   const digest = createHash('sha256').update(JSON.stringify({ personas: personas.map(p => `${p.persona}@${p.tenant}:${p.role}`), slots: ordered.map(slotKey) })).digest('hex').slice(0, 16)
   return Object.freeze({
     sweepId: `v10-matrix-sweep:${digest}`, personas: Object.freeze(personas.map(p => Object.freeze({ ...p }))),
     slots: Object.freeze(ordered.map(slot => Object.freeze({ ...slot, request: Object.freeze({ ...slot.request, ...(slot.request.headers ? { headers: Object.freeze({ ...slot.request.headers }) } : {}), ...(slot.request.idSlot ? { idSlot: Object.freeze({ ...slot.request.idSlot }) } : {}) }), ...(slot.massAssignmentFields ? { massAssignmentFields: Object.freeze([...slot.massAssignmentFields]) } : {}), ...(slot.tenantHeaderSwap ? { tenantHeaderSwap: Object.freeze({ ...slot.tenantHeaderSwap }) } : {}) }))),
-    skipped: Object.freeze(skipped.map(s => Object.freeze({ ...s }))), counts: Object.freeze(counts),
+    skipped: Object.freeze(skipped.map(s => Object.freeze({ ...s }))), counts: Object.freeze(counts), slotsTotal: unique.length,
   })
 }
 
@@ -681,7 +681,7 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
   }
   const now = deps.now ?? (() => Date.now()), startedAt = now()
   const slotTimeoutMs = Math.max(250, Math.floor(deps.slotTimeoutMs ?? DEFAULT_SLOT_TIMEOUT_MS))
-  const maxDurationMs = Math.max(500, Math.floor(deps.maxDurationMs ?? DEFAULT_MAX_SWEEP_DURATION_MS))
+  const maxDurationMs = deps.maxDurationMs !== undefined ? Math.max(500, Math.floor(deps.maxDurationMs)) : Number.POSITIVE_INFINITY
   const maxRequests = Math.max(1, Math.floor(deps.maxRequests ?? DEFAULT_MAX_REQUESTS))
   const personas = personasFromGridPrincipals(deps.principals)
   const plan = buildMatrixSweepPlan({
@@ -696,8 +696,8 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
   const massOps = new Set<string>(plan.slots.filter(s => s.kind === 'permissive_mass_assignment').map(s => s.request.operationKey))
   const breaker = deps.hostBreaker ?? new HostTimeoutBreaker({ requestTimeoutMs: slotTimeoutMs, maxConsecutiveTimeouts: 2 }, {})
   const anonId = personas.find(p => p.anonymous)?.persona ?? 'anon', leadsProduced: ExecutableLeadInput[] = [], anomalies: MatrixSweepAnomaly[] = []
-  let slotsExecuted = 0, anomaliesFound = 0, requestsSent = 0, aborted = false
-  const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= maxDurationMs || requestsSent >= maxRequests)
+  let slotsExecuted = 0, slotsVisited = 0, anomaliesFound = 0, requestsSent = 0, aborted = false, stopReason: string | null = null, stopHint: string | null = null
+  const stopped = (): boolean => { const ss = deps.signal?.aborted ? 'aborted' : deps.shouldStop?.() ?? null; stopHint = ss !== null ? (ss || 'should_stop') : (now() - startedAt) >= maxDurationMs ? 'max_duration' : requestsSent >= maxRequests ? 'request_budget' : null; stopReason ??= stopHint; return stopHint !== null }
   const decodeRes = (dReq: DecodedRequest, res: MatrixSweepHttpResponse): DecodedResponse =>
     decodeProtocolResponse(dReq, { status: res.status, ...(res.headers ? { headers: res.headers } : {}), ...(res.bodyText !== undefined ? { body: res.bodyText } : {}) })
   const sendAs = async (origin: string, w: { method: string; path: string; headers: Record<string, string>; body?: string }, principalId: string): Promise<MatrixSweepHttpResponse | null> => {
@@ -709,7 +709,7 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
 
   for (const slot of plan.slots) {
     if (stopped()) { aborted = true; break }
-    if (isOrgDeleteSlot(slot)) continue
+    slotsVisited += 1; if (isOrgDeleteSlot(slot)) continue
     const exemplar = findMatchingExemplar(slot, exemplars), origin = resolveSlotOrigin(slot, exemplar, entries, deps.routes, allowed)
     if (!origin || breaker.check(origin).quarantined) continue
     let wire = buildSlotWireRequest(slot, exemplar, entries, deps)
@@ -775,7 +775,7 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
   return Object.freeze({
     sweepId: plan.sweepId, slotsPlanned: plan.slots.length, slotsExecuted, anomaliesFound, leadsProduced: Object.freeze(leadsProduced), anomalies: Object.freeze(anomalies),
     ...(deps.personaLedger ? { seededObjectsCount: deps.personaLedger.list().length } : {}), ...(deps.routes ? { enrichedRoutesCount: deps.routes.length } : {}),
-    elapsedMs: Math.max(0, now() - startedAt), aborted,
+    elapsedMs: Math.max(0, now() - startedAt), aborted, slotsTotal: plan.slotsTotal, slotsProbed: slotsExecuted, slotsUnreached: plan.slotsTotal - slotsVisited, stopReason: stopReason ?? (aborted ? 'aborted' : plan.slotsTotal > plan.slots.length ? 'slot_budget' : 'completed'),
   })
 }
 
@@ -792,7 +792,7 @@ export function formatMatrixSweepSummary(result: MatrixSweepResult, origin: stri
         event: 'v10.matrix_sweep.completed', subkind: 'v10.matrix_sweep.completed', sweepId: result.sweepId,
         slotsPlanned: result.slotsPlanned, slotsExecuted: result.slotsExecuted, anomaliesFound: result.anomaliesFound, leadsProduced: result.leadsProduced.length,
         ...(result.confirmedCount !== undefined ? { confirmedCount: result.confirmedCount } : {}), ...(result.seededObjectsCount !== undefined ? { seededObjectsCount: result.seededObjectsCount } : {}),
-        ...(result.enrichedRoutesCount !== undefined ? { enrichedRoutesCount: result.enrichedRoutesCount } : {}), elapsedMs: result.elapsedMs, aborted: result.aborted,
+        ...(result.enrichedRoutesCount !== undefined ? { enrichedRoutesCount: result.enrichedRoutesCount } : {}), elapsedMs: result.elapsedMs, aborted: result.aborted, ...(result.slotsTotal !== undefined ? { slotsTotal: result.slotsTotal, slotsProbed: result.slotsProbed ?? result.slotsExecuted, slotsUnreached: result.slotsUnreached ?? 0, stopReason: result.stopReason ?? 'completed' } : {}),
       },
     },
   }
