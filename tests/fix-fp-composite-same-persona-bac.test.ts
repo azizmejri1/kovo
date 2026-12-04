@@ -16,7 +16,7 @@ import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-auto
 import {
   signHostRecord, verifyCompositeReceipt, type CompositeProofReceipt, type CompositeReceiptVerification, type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON } from '../src/server/kernel/invariants/baseline-disclosure.ts'
+import { CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON, SAME_PERSONA_SELF_FLOW_REASON } from '../src/server/kernel/invariants/baseline-disclosure.ts'
 
 const KEY = 'fix-fp-composite-same-persona-bac-key-0001'
 const ORIGIN = 'http://127.0.0.1:4320'
@@ -101,8 +101,9 @@ interface CorpusCase {
 }
 
 /** Mirrors the path-parity multi-hop builder (hop1_ex -> [hop2_ctl, hop2_prb], capability value_binding). */
-function verifyCorpusCase(id: string): { c: CorpusCase; res: CompositeReceiptVerification } {
+function verifyCorpusCase(id: string, mut?: (c: CorpusCase) => void): { c: CorpusCase; res: CompositeReceiptVerification } {
   const c = JSON.parse(readFileSync(join(CORPUS, `${id}.json`), 'utf8')) as CorpusCase
+  mut?.(c)
   const comp = c.composite, cap = comp.capabilityToken ? `cap:hop_1:${comp.capabilityToken}` : null
   const exs: Ex[] = c.exchanges.map(x => ({ id: x.id, arm: x.arm, method: x.method, path: x.pathAndQuery, persona: x.persona, status: x.status, body: x.body,
     ...(x.requestJson !== undefined ? { requestJson: x.requestJson } : {}) }))
@@ -119,7 +120,8 @@ function verifyCorpusCase(id: string): { c: CorpusCase; res: CompositeReceiptVer
     },
   } as unknown as CompositeProofReceipt
   const caps: Record<string, { emitted?: string[]; consumed?: string[] }> = cap ? { hop1_ex: { emitted: [cap] }, hop2_prb: { consumed: [cap] } } : {}
-  return { c, res: verifyCompositeReceipt(receipt, { entries: sign(exs, personas, caps) }, { signingKey: KEY, autoDagAugmenter: augmentCompositeReceiptWithAutoDag }) }
+  return { c, res: verifyCompositeReceipt(receipt, { entries: sign(exs, personas, caps) }, { signingKey: KEY, autoDagAugmenter: augmentCompositeReceiptWithAutoDag,
+    personaRoleLabels: Object.fromEntries(c.personas.map(p => [p.handle, p.roleLabel])) }) }
 }
 
 test('@kernel FP: live same-persona own-org create chain (404 control + 404 state ablation) fails closed for every CWE-639 BAC alias', () => {
@@ -201,4 +203,43 @@ test('@kernel FP (R3-05 review): numeric-id and peer-decoy parity pins are rejec
   const { res } = verifyCorpusCase('r305-same-persona-bac-numeric-id-create-fp')
   assert.equal(res.confirmed, false, res.reason)
   assert.equal(res.reason, CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON)
+})
+
+const READ_FP = 'fp-composite-same-persona-bola-read-fp'
+const PEER_A = { handle: 'org_a_peer', roleLabel: 'member (org-a)', role: 'member', tenant: 'org-a', headerValue: 'Bearer org-a-peer' }
+const exOf = (c: CorpusCase, id: string) => c.exchanges.find(x => x.id === id)!
+test('@kernel FP (documenso-c1): single-persona createMany -> document.find 404->200 read self-flow is not BOLA for any BAC/privesc label', () => {
+  const { c, res } = verifyCorpusCase(READ_FP)
+  assert.equal(c.side, 'fp'); assert.equal(c.expected.confirmed, false)
+  assert.ok(c.exchanges.every(x => x.persona === 'org_a_member'), 'every pinned exchange belongs to the single attacker persona')
+  assert.equal(res.confirmed, false, res.reason)
+  assert.equal(res.failedStage, c.composite.expectedFailedStage, res.reason)
+  assert.equal(res.reason, SAME_PERSONA_SELF_FLOW_REASON)
+  for (const cls of [...BAC_ALIASES, 'Broken Access Control', 'privilege_escalation', 'bfla', 'bola', 'idor', 'cross_tenant_read']) {
+    const r = verifyCorpusCase(READ_FP, x => { x.composite.terminalVulnClass = cls }).res
+    assert.equal(r.confirmed, false, `${cls}: ${r.reason}`)
+  }
+})
+
+test('@kernel FP (documenso-c1): a same-tenant same-role peer running the enabling hop, or an id-less listing, does not disable the guard', () => {
+  const peerHop = verifyCorpusCase(READ_FP, x => { x.personas.push(PEER_A); exOf(x, 'hop1_ex').persona = 'org_a_peer' }).res
+  assert.equal(peerHop.confirmed, false, peerHop.reason); assert.equal(peerHop.reason, SAME_PERSONA_SELF_FLOW_REASON)
+  const idless = verifyCorpusCase(READ_FP, x => { exOf(x, 'hop2_prb').body = trpc({ data: [{ title: 'Q3 vendor agreement' }], count: 1 }) }).res
+  assert.equal(idless.confirmed, false, idless.reason)
+})
+
+test('@kernel TP (documenso-c1 recall twins): 403 read flip, foreign-tenant read, and a 403-gated privilege escalation still confirm', () => {
+  const forbidden = (x: CorpusCase) => { const ctl = exOf(x, 'hop2_ctl'); ctl.status = 403; ctl.body = denied(403) }
+  const flip403 = verifyCorpusCase(READ_FP, forbidden).res
+  assert.equal(flip403.confirmed, true, flip403.reason)
+  const privesc = verifyCorpusCase(READ_FP, x => { forbidden(x); x.composite.terminalVulnClass = 'privilege_escalation' }).res
+  assert.equal(privesc.confirmed, true, privesc.reason)
+  const foreign = verifyCorpusCase(READ_FP, x => {
+    x.personas.push(ORG_B_OWNER)
+    for (const id of ['hop2_ctl', 'hop2_prb']) exOf(x, id).pathAndQuery = exOf(x, id).pathAndQuery.replace('teamId%22%3A7', 'teamId%22%3A9')
+    Object.assign(exOf(x, 'hop1_ex'), { pathAndQuery: '/api/trpc/team.acceptInvitation', requestJson: { json: { token: 'inv_leaked_77ab' } },
+      body: trpc({ teamId: 9, tenantId: 'org-b', inviteBatchToken: 'oib_3a9d71c05e2f' }) })
+    exOf(x, 'hop2_prb').body = trpc({ data: [{ id: 318, title: 'Q3 vendor agreement', teamId: 9, tenantId: 'org-b', ownerEmail: 'owner@org-b.example' }], count: 1 })
+  }).res
+  assert.equal(foreign.confirmed, true, foreign.reason)
 })

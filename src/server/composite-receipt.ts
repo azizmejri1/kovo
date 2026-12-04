@@ -13,9 +13,9 @@ import { HostFactLog } from './host-fact-log.ts'
 import { extractNextActionFlightData, nextActionHeadersAgree } from './core/http/next-flight.ts'
 import { CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON, ZERO_DELTA_READBACK_REASON, canAllowCredentiallessRootWithoutAuthHop, collectMintedCapabilities,
   evaluateBaselineDisclosureInvariant, evaluateKernelInvariants, evaluateStateWitnessInvariant, hasBracketingBaselineDelta, isCredentiallessEntry,
-  isDagMintedCredential, isReadOnlyDirectoryOrMetadataImpact, isReadbackBoundToTarget, isRefusedMutationReadbackUnattributed,
-  isSyntheticSentinelCredentiallessEntry, isZeroDeltaPostMutationReadback, sha256Hex, signHostRecord, verifyDerivedCryptoBindingWitness,
-  verifyHostRecordSignature, verifyStateTransitionWitness, isAnonEquivalentEntry, isHtmlDocumentEntry as ht,
+  isDagMintedCredential, isSinglePrincipalChain, isReadOnlyDirectoryOrMetadataImpact, isReadbackBoundToTarget, isRefusedMutationReadbackUnattributed,
+  isSyntheticSentinelCredentiallessEntry, isZeroDeltaPostMutationReadback, mintsNewId, sha256Hex, signHostRecord, verifyDerivedCryptoBindingWitness,
+  verifyHostRecordSignature, verifyStateTransitionWitness, isAnonEquivalentEntry, isHtmlDocumentEntry as ht, SAME_PERSONA_SELF_FLOW_REASON as SPSF,
 } from './kernel/invariants/index.ts'
 import { decodeEntryRequest, decodeEntryResponse, effectiveProtocolControlStatus as effProtoStatus, evaluateVictimSetupIdorQualification,
   findVictimSetupCandidate, isBoundProtocolSemanticDenial, isEntryReadOperation, isProtocolSucceedingEntry as isSuccProbe,
@@ -288,10 +288,6 @@ type AliasResolver = ReturnType<typeof buildCanonicalAliasResolver>
 const isBindingLeafToken = (raw: string): boolean => {
   const t = raw.trim(); return isHighEntropyBindingToken(t) || (t.length >= 5 && !/^\d+$/.test(t) && isDynamicResourceIdSegment(t))
 }
-/** Write mints a server id or unechoed id/_id/uuid. */
-const mintsNewId = (e: Ex): boolean => collectServerMintedEntityIds([e]).size > 0 || (!isEntryReadOperation(e) && !stepReadsState(e.step)
-  && [...JSON.stringify(e.step.json ?? 0).matchAll(/"(?:_?id|uuid)":"?([\w-]+)/gi)].some(m => !`${exPath(e)} ${JSON.stringify(e.step.requestJson)}`
-    .split(/[^\w-]+/).includes(m[1]!)))
 function collectLeaves(v: unknown, out: Set<string>, d = 0): void { if (d > 5 || out.size > 256 || v == null) return
   if (typeof v === 'string') { const t = v.trim(); if (t.length > 0 && t.length <= 2048) out.add(t) }
   else if (typeof v === 'object') for (const x of Array.isArray(v) ? v : Object.values(v as AnyRec)) collectLeaves(x, out, d + 1)
@@ -1196,9 +1192,10 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
           && !attackerTenants.has(canonicalTenantOf(tgtTenant, c.alias.tenantAliases))),
         postMutationReadbackId: effPostMutRb?.exchangeId, termMintedCred, isStub } }).firstViolation?.reason
   if (ownOrgErr) return failUnproven(ownOrgErr)
-  const soloOwn = bac && !c.isPrivEsc && mintsNewId(termEx) && [...c.chainExs, effCtrlView]
-    .every(e => !e || ((c.sameAcct(e, termEx) || isAnonEquivalentEntry(e)) && !isHttpAuthDenied(e.step.status)))
-  if (!v8Default && (c.isCross || soloOwn) && !crossTenantSatisfied && !vsiOk) return failUnproven(CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON)
+  const soloRd = termAuthd && !termMintedCred && isEntryReadOperation(termEx), soloOwn = bac && (soloRd || !c.isPrivEsc && mintsNewId(termEx))
+    && isSinglePrincipalChain([...c.chainExs, effCtrlView], termEx, c.sameAcct, [c.tenantOf, roleOf])
+  if (!v8Default && (c.isCross || soloOwn) && !crossTenantSatisfied && !vsiOk) return failUnproven(c.isCross || !soloRd
+    ? CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON : SPSF)
   if (!effPostMut && (!hasBody || isStub || (ownTenantOnly && crossOrReplay && !vsiOk))) return failUnproven(); return okTerm(v8Default?.family)
 }
 
