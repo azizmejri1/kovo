@@ -43,6 +43,7 @@ import {
   type FailureStatusRule,
 } from './failure-policy.ts'
 import { ModelPool } from './model-pool.ts'
+import { reasoningUnsupportedRetryBody, withReasoningCapability } from './reasoning-capability.ts'
 import { ProviderCircuitBreakerRouter } from '../../engine/provider-circuit-breaker.ts'
 import {
   recordProviderUsageTelemetry,
@@ -1074,7 +1075,8 @@ function makeFetch(
       throw new ProviderRequestMutationError(`Local provider request integrity check failed: protected protocol field "${integrityViolation}" was corrupted before egress.`)
     }
     const locallyMutated = scrubbedPayload !== payload
-    const outboundRaw = locallyMutated ? JSON.stringify(scrubbedPayload) : raw
+    // Known reasoning-unsupported `(endpoint, model)` pairs are stripped before egress (no repeat 400 round-trip).
+    let outboundRaw = withReasoningCapability(settings, locallyMutated ? JSON.stringify(scrubbedPayload) : raw)
     if (outboundRaw !== raw && Buffer.byteLength(outboundRaw) > maxRequestBytes) throw new Error('The model request exceeded Kovo’s size limit.')
     const estimatedRequestInputTokens = Math.max(1, Math.ceil(Buffer.byteLength(outboundRaw, 'utf8') / 4))
     const targetUrl = beta ? endpoint + '?beta=true' : endpoint
@@ -1103,10 +1105,7 @@ function makeFetch(
       const clearFirstEventTimer = () => {
         if (firstEventCleared) return
         firstEventCleared = true
-        if (firstEventTimer) {
-          clearTimeout(firstEventTimer)
-          firstEventTimer = undefined
-        }
+        if (firstEventTimer) { clearTimeout(firstEventTimer); firstEventTimer = undefined }
       }
       if (Number.isFinite(firstEventTimeoutMs) && firstEventTimeoutMs > 0) {
         firstEventTimer = setTimeout(() => {
@@ -1172,6 +1171,8 @@ function makeFetch(
         if (!response.ok) {
           clearFirstEventTimer()
           const errText = await response.text().catch(() => '')
+          const reasoninglessRaw = reasoningUnsupportedRetryBody(settings, outboundRaw, response.status, errText) // self-bounding: one retry
+          if (reasoninglessRaw !== null) { outboundRaw = reasoninglessRaw; continue }
           const hookCooldown429 = response.status === 429 ? runProviderResponseCooldownHooks({ endpoint: settings.endpoint, status: response.status, headers: response.headers }) : null
           const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after')) ?? hookCooldown429?.cooldownMs
           const effectiveStatus = response.status === 429 && isQuotaBody(errText) ? 402 : response.status
@@ -1187,9 +1188,7 @@ function makeFetch(
                 profileId,
                 body: errText,
               })
-          if (internal.attemptFailureState) {
-            internal.attemptFailureState.error = typedFailure ?? undefined
-          }
+          if (internal.attemptFailureState) internal.attemptFailureState.error = typedFailure ?? undefined
           if (retryTransientInFetch && typedFailure?.retryable && isTransientFailureStatus(effectiveStatus) && transportRetry < maxTransportRetries) {
             transportRetry += 1
             if (emitTelemetry) {

@@ -13,6 +13,12 @@
  *     `Retry-After` honored up to `maxCooldownMs`), and `HALF_OPEN` admits exactly one in-flight probe.
  *   - Fail-available: routing never returns an empty list for a non-empty candidate set; when every
  *     candidate is shed, candidates are ordered by earliest `cooldownUntilMs`.
+ *   - Per-kind cooldown policy (opt-in; defaults reproduce the legacy curve exactly): stall trips use
+ *     `stallCooldownMs` scaled by a stall strike count that survives intermittent successes until
+ *     `stallStrikeDecayMs` of quiet (`maxStallCooldownMs` cap); `rate_limited` / `server` streaks trip at
+ *     their own thresholds (`rateLimitTripThreshold` / `serverErrorTripThreshold`), rate-limit trips use
+ *     `rateLimitCooldownMs`. `RUN_SHARED_COOLDOWN_POLICY` is the run-wide profile shared by every
+ *     parallel hunter / planner / asset turn of one run (`engine/run-provider-circuit.ts`).
  *
  * Everything is typed records driven by an injectable clock (`now`) — no timers, no text parsing.
  */
@@ -61,6 +67,18 @@ export interface ProviderCircuitBreakerOptions {
   maxTrackedProviders?: number
   /** Bound on sliding-window samples retained per provider. */
   maxWindowSamples?: number
+  /** Base `OPEN` cooldown for a stall-timeout trip (default: `cooldownMs`). */
+  stallCooldownMs?: number
+  /** Cap on the escalated stall cooldown (default: `maxCooldownMs`). */
+  maxStallCooldownMs?: number
+  /** Quiet period after which stall strikes reset; `0` (default) resets strikes on any success. */
+  stallStrikeDecayMs?: number
+  /** Consecutive `rate_limited` failures that trip the circuit (default: `consecutiveFailureThreshold`). */
+  rateLimitTripThreshold?: number
+  /** Base `OPEN` cooldown for a rate-limit trip (default: `cooldownMs`; `Retry-After` still honored). */
+  rateLimitCooldownMs?: number
+  /** Consecutive `server` (5xx) failures that trip the circuit (default: `consecutiveFailureThreshold`). */
+  serverErrorTripThreshold?: number
 }
 
 export interface ProviderCircuitOutcome {
@@ -125,6 +143,12 @@ interface ProviderCircuitConfig {
   probeLeaseMs: number
   maxTrackedProviders: number
   maxWindowSamples: number
+  stallCooldownMs: number
+  maxStallCooldownMs: number
+  stallStrikeDecayMs: number
+  rateLimitTripThreshold: number
+  rateLimitCooldownMs: number
+  serverErrorTripThreshold: number
 }
 
 interface ProviderCircuitRecord {
@@ -136,6 +160,12 @@ interface ProviderCircuitRecord {
   cooldownUntilMs: number | null
   halfOpenProbeInFlight: boolean
   probeClaimedAtMs: number | null
+  /** Stall trips not yet decayed (escalates the stall cooldown across intermittent successes). */
+  stallStrikes: number
+  lastStallAtMs: number | null
+  lastTripAtMs: number | null
+  /** Trailing streak of same-kind failures (reset on success, a different kind, or window expiry). */
+  kindStreak: { kind: ProviderCircuitFailureKind; count: number; lastAtMs: number } | null
 }
 
 type FailureSeverity = 'neutral' | 'retryable' | 'trip'
@@ -150,11 +180,14 @@ function resolveConfig(options: ProviderCircuitBreakerOptions): ProviderCircuitC
   const d = ProviderCircuitBreakerRouter.DEFAULTS
   const cooldownMs = finiteAtLeast(options.cooldownMs, d.cooldownMs, 0)
   const rate = finiteAtLeast(options.errorRateThreshold, d.errorRateThreshold, 0)
+  const maxCooldownMs = Math.max(cooldownMs, finiteAtLeast(options.maxCooldownMs, d.maxCooldownMs, 0))
+  const consecutiveFailureThreshold = Math.floor(finiteAtLeast(options.consecutiveFailureThreshold, d.consecutiveFailureThreshold, 1))
+  const stallCooldownMs = finiteAtLeast(options.stallCooldownMs, cooldownMs, 0)
   return {
     windowMs: finiteAtLeast(options.windowMs, d.windowMs, 1),
     cooldownMs,
-    maxCooldownMs: Math.max(cooldownMs, finiteAtLeast(options.maxCooldownMs, d.maxCooldownMs, 0)),
-    consecutiveFailureThreshold: Math.floor(finiteAtLeast(options.consecutiveFailureThreshold, d.consecutiveFailureThreshold, 1)),
+    maxCooldownMs,
+    consecutiveFailureThreshold,
     errorRateThreshold: Math.min(1, rate),
     minCallsForErrorRate: Math.floor(finiteAtLeast(options.minCallsForErrorRate, d.minCallsForErrorRate, 1)),
     stallTimeoutMs: finiteAtLeast(options.stallTimeoutMs, d.stallTimeoutMs, 0),
@@ -162,6 +195,12 @@ function resolveConfig(options: ProviderCircuitBreakerOptions): ProviderCircuitC
     probeLeaseMs: finiteAtLeast(options.probeLeaseMs, d.probeLeaseMs, 0),
     maxTrackedProviders: Math.floor(finiteAtLeast(options.maxTrackedProviders, d.maxTrackedProviders, 1)),
     maxWindowSamples: Math.floor(finiteAtLeast(options.maxWindowSamples, d.maxWindowSamples, 1)),
+    stallCooldownMs,
+    maxStallCooldownMs: Math.max(stallCooldownMs, finiteAtLeast(options.maxStallCooldownMs, maxCooldownMs, 0)),
+    stallStrikeDecayMs: finiteAtLeast(options.stallStrikeDecayMs, 0, 0),
+    rateLimitTripThreshold: Math.floor(finiteAtLeast(options.rateLimitTripThreshold, consecutiveFailureThreshold, 1)),
+    rateLimitCooldownMs: finiteAtLeast(options.rateLimitCooldownMs, cooldownMs, 0),
+    serverErrorTripThreshold: Math.floor(finiteAtLeast(options.serverErrorTripThreshold, consecutiveFailureThreshold, 1)),
   }
 }
 
@@ -182,11 +221,15 @@ function emptyRecord(): ProviderCircuitRecord {
     cooldownUntilMs: null,
     halfOpenProbeInFlight: false,
     probeClaimedAtMs: null,
+    stallStrikes: 0,
+    lastStallAtMs: null,
+    lastTripAtMs: null,
+    kindStreak: null,
   }
 }
 
 export class ProviderCircuitBreakerRouter {
-  static readonly DEFAULTS: Readonly<Required<Omit<ProviderCircuitBreakerOptions, 'now'>>> = Object.freeze({
+  static readonly DEFAULTS: Readonly<Required<Omit<ProviderCircuitBreakerOptions, 'now' | 'stallCooldownMs' | 'maxStallCooldownMs' | 'stallStrikeDecayMs' | 'rateLimitTripThreshold' | 'rateLimitCooldownMs' | 'serverErrorTripThreshold'>>> = Object.freeze({
     windowMs: 60_000,
     cooldownMs: 30_000,
     maxCooldownMs: 120_000,
@@ -198,6 +241,21 @@ export class ProviderCircuitBreakerRouter {
     probeLeaseMs: 120_000,
     maxTrackedProviders: 1024,
     maxWindowSamples: 512,
+  })
+
+  /**
+   * Run-wide cooldown profile shared by every parallel hunter / planner / asset turn of a run: a stall
+   * costs a sibling 40-90s of dead wall-clock, so ONE stall cools the provider for 120s (doubling per
+   * undecayed strike, capped at 600s); ONE 429 cools it for 30s (or `Retry-After`); two consecutive 5xx
+   * trip. Fail-available ordering still routes to the earliest-expiring provider when all are cooling.
+   */
+  static readonly RUN_SHARED_COOLDOWN_POLICY: Readonly<Omit<ProviderCircuitBreakerOptions, 'now'>> = Object.freeze({
+    stallCooldownMs: 120_000,
+    maxStallCooldownMs: 600_000,
+    stallStrikeDecayMs: 600_000,
+    rateLimitTripThreshold: 1,
+    rateLimitCooldownMs: 30_000,
+    serverErrorTripThreshold: 2,
   })
 
   private readonly now: () => number
@@ -302,10 +360,19 @@ export class ProviderCircuitBreakerRouter {
     return { ordered: routable, allOpenFallback: false, probeProviderId, sessionKey }
   }
 
-  /** Record a successful turn: closes the circuit (probe or late success) and pins the session. */
-  recordSuccess(providerId: string, session?: SessionKeyInput): void {
+  /**
+   * Record a successful turn: closes the circuit (probe or late success) and pins the session. When the
+   * caller passes `startedAtMs` and the attempt began BEFORE the provider's latest trip, the success is
+   * stale evidence (a sibling observed the provider failing after this call was already in flight): the
+   * session is pinned but the `OPEN` / `HALF_OPEN` state and its probe slot are left untouched.
+   */
+  recordSuccess(providerId: string, session?: SessionKeyInput, opts: { readonly startedAtMs?: number } = {}): void {
     const now = this.now()
     const rec = this.refresh(this.ensure(providerId), now)
+    if (rec.state !== 'CLOSED' && typeof opts.startedAtMs === 'number' && rec.lastTripAtMs !== null && opts.startedAtMs < rec.lastTripAtMs) {
+      this.pin(session, providerId)
+      return
+    }
     if (rec.state !== 'CLOSED') {
       rec.state = 'CLOSED'
       rec.consecutiveOpens = 0
@@ -314,8 +381,19 @@ export class ProviderCircuitBreakerRouter {
     }
     rec.halfOpenProbeInFlight = false
     rec.probeClaimedAtMs = null
+    rec.kindStreak = null
+    if (this.config.stallStrikeDecayMs === 0) rec.stallStrikes = 0
     this.pushOutcome(rec, { atMs: now, ok: true, retryableError: false }, now)
     this.pin(session, providerId)
+  }
+
+  /** Remaining `OPEN` cooldown for a provider at `now()` (0 when routable or half-open). */
+  cooldownRemainingMs(providerId: string): number {
+    const rec = this.providers.get(providerId)
+    if (!rec) return 0
+    const now = this.now()
+    this.refresh(rec, now)
+    return rec.state === 'OPEN' && rec.cooldownUntilMs !== null ? Math.max(0, rec.cooldownUntilMs - now) : 0
   }
 
   /** Record a typed failure: updates the sliding window / streak and trips `OPEN` when warranted. */
@@ -330,8 +408,13 @@ export class ProviderCircuitBreakerRouter {
       return
     }
     this.pushOutcome(rec, { atMs: now, ok: false, retryableError: severity === 'retryable' }, now)
+    const streak = rec.kindStreak && rec.kindStreak.kind === failure.kind && now - rec.kindStreak.lastAtMs <= this.config.windowMs
+      ? rec.kindStreak.count + 1 : 1
+    rec.kindStreak = { kind: failure.kind, count: streak, lastAtMs: now }
     if (rec.state === 'OPEN') return
-    if (rec.state === 'HALF_OPEN' || severity === 'trip' || this.shouldTrip(rec)) this.trip(rec, now, failure.retryAfterMs)
+    if (rec.state === 'HALF_OPEN' || severity === 'trip' || this.shouldTrip(rec) || this.kindStreakTrips(failure.kind, streak)) {
+      this.trip(rec, now, failure.retryAfterMs, severity === 'trip' ? 'stall' : failure.kind)
+    }
   }
 
   getSnapshot(): ProviderCircuitRouterSnapshot {
@@ -406,11 +489,32 @@ export class ProviderCircuitBreakerRouter {
     return windowErrors / windowCalls >= this.config.errorRateThreshold
   }
 
-  private trip(rec: ProviderCircuitRecord, now: number, retryAfterMs: number | null | undefined): void {
+  private kindStreakTrips(kind: ProviderCircuitFailureKind, streak: number): boolean {
+    if (kind === 'rate_limited') return streak >= this.config.rateLimitTripThreshold
+    if (kind === 'server') return streak >= this.config.serverErrorTripThreshold
+    return false
+  }
+
+  private tripBackoffMs(rec: ProviderCircuitRecord, now: number, cause: ProviderCircuitFailureKind | 'stall'): number {
+    const c = this.config
+    if (cause === 'stall' || cause === 'stall_timeout') {
+      if (c.stallStrikeDecayMs > 0 && rec.lastStallAtMs !== null && now - rec.lastStallAtMs > c.stallStrikeDecayMs) rec.stallStrikes = 0
+      rec.stallStrikes++
+      rec.lastStallAtMs = now
+      // Legacy parity: with default options strikes <= consecutiveOpens, so the curve is unchanged.
+      const exponent = Math.max(rec.consecutiveOpens, rec.stallStrikes) - 1
+      return Math.min(c.maxStallCooldownMs, c.stallCooldownMs * 2 ** exponent)
+    }
+    const base = cause === 'rate_limited' ? c.rateLimitCooldownMs : c.cooldownMs
+    return Math.min(c.maxCooldownMs, base * 2 ** (rec.consecutiveOpens - 1))
+  }
+
+  private trip(rec: ProviderCircuitRecord, now: number, retryAfterMs: number | null | undefined, cause: ProviderCircuitFailureKind | 'stall'): void {
     rec.consecutiveOpens++
     rec.trips++
+    rec.lastTripAtMs = now
     this.totals.trips++
-    const backoff = Math.min(this.config.maxCooldownMs, this.config.cooldownMs * 2 ** (rec.consecutiveOpens - 1))
+    const backoff = this.tripBackoffMs(rec, now, cause)
     const hinted = typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
       ? Math.min(retryAfterMs, this.config.maxCooldownMs)
       : 0
