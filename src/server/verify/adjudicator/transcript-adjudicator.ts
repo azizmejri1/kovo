@@ -33,7 +33,7 @@ import {
   type ChoreographResponse, type ChoreographSendAsPersona,
 } from '../inline/verify-auto-choreograph.ts'
 import { experimentActorFacts, planForReplayPass, ReplayCreatedObjectBinder } from './experiment-replay-pass.ts'
-import { evaluateV11Claim, parseJsonSafe, type V11OracleClaim } from './v11-claim-adjudicator.ts'
+import { evaluateV11Claim, parseJsonSafe, type V11KisSink, type V11OracleClaim } from './v11-claim-adjudicator.ts'
 
 export { choreographMissingControls, isV11ControlChoreographyEnabled, KOVO_V11_CONTROL_CHOREOGRAPHY_ENV, mergePathAndQuery }
 export type {
@@ -96,7 +96,7 @@ export interface AdjudicateTranscriptInput {
   readonly policyContext?: TerminalOraclePolicyContext
   readonly kernel?: BoundKernel; /** Host-recorded origin per exchangeId from the SAME capture as `hostTranscript` (signed entries carry none) — fills receipt `target.origin`. */ readonly exchangeOrigins?: ReadonlyMap<string, string>
   /** Recall v11 explicit K2a / K3 / K4 / AntiAbuseParity / flow_canary claim (exchange-id pointers only; facts are host-derived). */
-  readonly v11Claim?: V11OracleClaim
+  readonly v11Claim?: V11OracleClaim; /** C3-P1 diagnostic KIS sink forwarded to `evaluateV11Claim` (best-effort; never changes the verdict). */ readonly kisSink?: V11KisSink
 }
 
 export interface TranscriptAdjudicationOutcome {
@@ -459,7 +459,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   // 0) Recall v11 explicit oracle claims (K2a / K3 / K4 / AntiAbuseParity) over the full host-signed fact log.
   if (input.v11Claim) {
     const v = evaluateV11Claim(input.v11Claim, {
-      kernel, factLog, personas, hostMintLedger: input.hostMintLedger, hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint,
+      kernel, factLog, personas, hostMintLedger: input.hostMintLedger, hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint, kisSink: input.kisSink,
     })
     const missingFact = v.confirmed ? null : classifyMissingFactSlot(v.oracleId, v.rejectedBy, v.reason)
     return { ...v, transport: v.transport ?? transport, operationKey: v.operationKey ?? operationKey, missingFact,
@@ -472,7 +472,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   if (bugClass === 'authz_tenancy' || bugClass === 'authz_rbac') {
     const opaqueClaim = bugClass === 'authz_rbac' ? buildOpaqueRoleRbacClaim({ factLog, ordered, termFact, operationKey, personas, ownerExchangeId: input.ownerExchangeId, hostRolePremises: input.hostRolePremises }) : null
     if (opaqueClaim) {
-      const v = evaluateV11Claim(opaqueClaim, { kernel, factLog, personas, hostMintLedger: input.hostMintLedger, hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint })
+      const v = evaluateV11Claim(opaqueClaim, { kernel, factLog, personas, hostMintLedger: input.hostMintLedger, hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint, kisSink: input.kisSink })
       const missingFact = v.confirmed ? null : classifyMissingFactSlot(v.oracleId, v.rejectedBy, v.reason)
       return { ...v, transport: v.transport ?? transport, operationKey: v.operationKey ?? operationKey, missingFact, ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}) }
     }
@@ -686,7 +686,7 @@ export async function adjudicateTranscriptWithChoreography(input: AdjudicateWith
 export async function executeExperimentPlan(params: {
   readonly plan: ExperimentPlan; readonly transport: ExperimentBrokerTransport; readonly personas: ReadonlyMap<string, ResolvedPersona>
   readonly credentialProvenance?: CredentialProvenanceStore | null; readonly policyContext?: TerminalOraclePolicyContext
-  readonly kernel?: BoundKernel; readonly autoChoreograph?: boolean
+  readonly kernel?: BoundKernel; readonly autoChoreograph?: boolean; readonly kisSink?: V11KisSink
   readonly privilegedWitnessCandidates?: readonly ExperimentArm[]; readonly baselineCollectionCandidates?: readonly ExperimentArm[]
   readonly victimSeedCandidates?: readonly ExperimentArm[]
 }): Promise<TranscriptAdjudicationOutcome> {
@@ -746,7 +746,7 @@ export async function executeExperimentPlan(params: {
       factLog, personas, ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(ownerExchangeId ? { ownerExchangeId } : {}),
       ...(controlExchangeId ? { controlExchangeId } : {}), ...(plan.hostMintLedger ? { hostMintLedger: plan.hostMintLedger } : {}),
       ...(plan.hostRolePremises ? { hostRolePremises: plan.hostRolePremises } : {}), credentialProvenance: params.credentialProvenance ?? null,
-      ...(params.policyContext ? { policyContext: params.policyContext } : {}), ...(params.kernel ? { kernel: params.kernel } : {}), ...(plan.flowCanary ? { v11Claim: { oracle: 'flow_canary', canary: plan.flowCanary, seedExchangeId: seedExchangeId ?? '', probeExchangeId: terminalExchangeId ?? '', anonControlExchangeId: controlExchangeId ?? '' } } : {}),
+      ...(params.policyContext ? { policyContext: params.policyContext } : {}), ...(params.kernel ? { kernel: params.kernel } : {}), ...(params.kisSink ? { kisSink: params.kisSink } : {}), ...(plan.flowCanary ? { v11Claim: { oracle: 'flow_canary', canary: plan.flowCanary, seedExchangeId: seedExchangeId ?? '', probeExchangeId: terminalExchangeId ?? '', anonControlExchangeId: controlExchangeId ?? '' } } : {}),
     }
     if (!enableChoreo) return adjudicateTranscript(adjudicateInput)
     return adjudicateTranscriptWithChoreography({

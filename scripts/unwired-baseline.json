@@ -185,8 +185,6 @@
     "src/server/tier3-approval.ts::registerBatchStateChangeGrants",
     "src/server/unified-diff.ts::validateUnifiedDiff",
     "src/server/verify-claims.ts::VERIFY_RESULT_MARKER",
-    "src/server/verify/confirm-veto-judge.ts::evaluateConfirmVetoWithFlash",
-    "src/server/verify/confirm-veto-judge.ts::resolveVetoJudgeMode",
     "src/server/verify/confirm-veto-judge.ts::verifyPremiseSliceWithFlash",
     "src/server/verify/floor/floor-recipe-engine.ts::buildReplayReceipt",
     "src/server/verify/floor/floor-recipes.ts::FLOOR_RECIPE_IDS",
@@ -636,18 +634,6 @@
       "owner": "tierb-trim-det-engine",
       "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
       "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/verify/confirm-veto-judge.ts::evaluateConfirmVetoWithFlash",
-      "owner": "c4-p2-veto-flash-skeptic-and-spa-fp",
-      "ticket": "C4-P2-VETO-JUDGE-WIRE-PHASE0-AND-CONFIRM-SEAM",
-      "expires": "2026-12-18"
-    },
-    {
-      "key": "src/server/verify/confirm-veto-judge.ts::resolveVetoJudgeMode",
-      "owner": "c4-p2-veto-flash-skeptic-and-spa-fp",
-      "ticket": "C4-P2-VETO-JUDGE-WIRE-PHASE0-AND-CONFIRM-SEAM",
-      "expires": "2026-12-18"
     },
     {
       "key": "src/server/verify/confirm-veto-judge.ts::verifyPremiseSliceWithFlash",

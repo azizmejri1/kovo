@@ -12,6 +12,7 @@ import {
   adjudicateTranscript, bugClassFromVulnClassHint,
   type AdjudicatorBugClass, type TranscriptAdjudicationOutcome,
 } from './transcript-adjudicator.ts'
+import type { V11KisSink } from './v11-claim-adjudicator.ts'
 
 /** Why a rejected `runAgentScriptProof` result is re-adjudicated from its host transcript instead of failing closed. */
 export type ScriptProofAdjudicationTrigger = 'claims_missing' | 'single_boundary_composite'
@@ -86,6 +87,7 @@ export function adjudicateScriptProofTranscript(input: {
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly credentialProvenance?: CredentialProvenanceStore | null
   readonly kernel?: BoundKernel
+  readonly kisSink?: V11KisSink
 }): ScriptProofAdjudication | null {
   const trigger = scriptProofAdjudicationTrigger(input.proof, input.vulnClassHint)
   if (!trigger || !input.proof.hostTranscript) return null
@@ -101,6 +103,7 @@ export function adjudicateScriptProofTranscript(input: {
     ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
     credentialProvenance: input.credentialProvenance ?? null,
     ...(input.kernel ? { kernel: input.kernel } : {}),
+    ...(input.kisSink ? { kisSink: input.kisSink } : {}),
   })
   return { ...out, trigger }
 }
