@@ -317,7 +317,7 @@ describe('NestJS + GraphQL monorepo AST discovery', () => {
     const admin = gql.find(route => route.pathTemplate === '/graphql#gql:query:getSystemHealthStatus')
     assert.ok(admin)
     assert.equal(admin.authClass, 'admin')
-    assert.equal(admin.codeLocation.file, ADMIN_RESOLVER)
+    assert.equal(`${admin.codeLocation.repo}/${admin.codeLocation.file}`, ADMIN_RESOLVER, 'repo-relative file: `${repo}/${file}` never doubles the mount prefix')
     assert.equal(admin.codeLocation.startLine, lineOf(ADMIN_RESOLVER_SRC, '@Query(() => SystemHealth)'))
     assert.ok(extraction.routes.length >= 4)
 
