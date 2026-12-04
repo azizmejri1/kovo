@@ -544,7 +544,8 @@ export class StorageMaintenanceController {
       if (row.id) referencedArtifacts.add(row.id)
     }
     for (const row of this.store.client.prepare(
-      'SELECT DISTINCT body_artifact_id AS aid FROM broker_exchanges WHERE body_artifact_id IS NOT NULL',
+      `SELECT body_artifact_id AS aid FROM broker_exchanges WHERE body_artifact_id IS NOT NULL
+        UNION SELECT req_body_artifact_id FROM broker_exchanges WHERE req_body_artifact_id IS NOT NULL`,
     ).all() as Array<{ aid: string }>) {
       if (row.aid) {
         referencedArtifacts.add(row.aid)

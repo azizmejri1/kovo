@@ -284,6 +284,8 @@ export const brokerExchanges = sqliteTable('broker_exchanges', {
   respHeaders: text('resp_headers', { mode: 'json' }).$type<Record<string, string>>().notNull(),
   bodyPreview: text('body_preview').notNull(),
   bodyArtifactId: text('body_artifact_id'),
+  /** C3-P1 S6: redacted, capped request-body artifact (`Store.recordExchangeRequestBody`). */
+  reqBodyArtifactId: text('req_body_artifact_id'),
   bodySha256: text('body_sha256').notNull(),
   /** Redacted structural evidence from the pre-scrub response (fingerprints only). */
   secretMatches: text('secret_matches', { mode: 'json' }).$type<SecretMatch[]>().default([]).notNull(),
@@ -827,4 +829,22 @@ export const tenantAuditLog = sqliteTable('tenant_audit_log', {
   createdAt: integer('created_at').notNull(),
 }, table => [
   index('tenant_audit_log_tenant').on(table.tenantId, table.seq),
+])
+
+/**
+ * C3-P1 Kernel-Input Snapshots: diagnostic-only, secret-free capsules of what a pure kernel oracle saw
+ * (`verify/replay/kernel-input-snapshot.ts`); read offline by `scripts/kovo-why.ts`, never by verdict paths.
+ */
+export const kernelInputSnapshots = sqliteTable('kernel_input_snapshots', {
+  id: text('id').primaryKey().notNull(),
+  runId: text('run_id').notNull().references(() => runs.id, { onDelete: 'cascade' }),
+  attemptIndex: integer('attempt_index').notNull(),
+  oracle: text('oracle').notNull(),
+  opId: text('op_id'),
+  outcome: text('outcome').notNull(),
+  reasonCode: text('reason_code'),
+  snapshotJson: text('snapshot_json').notNull(),
+  createdAt: text('created_at').notNull(),
+}, table => [
+  index('kernel_input_snapshots_run').on(table.runId, table.attemptIndex),
 ])

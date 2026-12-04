@@ -588,7 +588,7 @@ export class FindingsRepository {
       reqHeaders: cleanReqHeaders,
       respHeaders: cleanRespHeaders,
       bodyPreview,
-      bodyArtifactId,
+      bodyArtifactId, reqBodyArtifactId: null,
       bodySha256,
       secretMatches: sanitizeSecretMatches(input.secretMatches, secrets),
       durationMs: Math.max(0, Math.round(input.durationMs)),
