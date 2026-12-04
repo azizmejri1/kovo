@@ -30,6 +30,7 @@ import { buildDuplicateKeyJsonBody } from './duplicate-key-json.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'
+import { executeProveBoundary } from './option7-prove-boundary.ts'
 import { buildV11ClaimFromArgs, executeOracleToolAction, VERIFY_CLAIM_ORACLES, type HostAdjudicatedToolOutcome, type OracleToolAction, type SubmitVerifyScriptHandler, type SubmitVerifyScriptOutcome } from './oracle-tool-handlers.ts'
 import { decodeRecordedResponseJson } from './corroborated-verify-helpers.ts'
 import type { AdjudicatorBugClass, ExperimentArm, ExperimentArmRole } from '../verify/adjudicator/transcript-adjudicator.ts'
@@ -79,14 +80,12 @@ export interface Option7ToolContext {
   maxTurns(): number
 }
 
-const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
-const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE']), MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const AUTO_PROBE_OPTIONS: CapabilityProbeOptions = { includeMutations: true, maxProbes: 8, concurrency: 2 }
 const BODY_PREVIEW_CHARS = 4096, INSPECT_BODY_MAX_CHARS = 256 * 1024, INSPECT_PAGE_MAX_CHARS = 16 * 1024, INSPECT_MAX_BODIES_PER_RUN = 1024
 /** Run-scoped redacted full response bodies for `inspect_exchange` (keyed by the run's exchange ledger; oldest evicted first). */
 const INSPECT_BODIES = new WeakMap<object, Map<string, string>>()
-const LEASE_TTL_MS = 30_000
-const outcomeSummary = (fields: Readonly<Record<string, unknown>>): string => JSON.stringify(fields)
+const LEASE_TTL_MS = 30_000, outcomeSummary = (fields: Readonly<Record<string, unknown>>): string => JSON.stringify(fields)
 const BENIGN_GET_HEADERS: ReadonlySet<string> = new Set(['accept', 'accept-encoding', 'accept-language', 'content-type', 'user-agent'])
 const canonicalEntries = (rec?: Readonly<Record<string, string>>, skip?: ReadonlySet<string>): string =>
   rec ? Object.entries(rec).filter(([k]) => !skip?.has(k.toLowerCase())).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${k.toLowerCase()}=${v}`).join('&') : ''
@@ -167,6 +166,7 @@ export async function executeInvestigatorAction(ctx: Option7ToolContext, branchI
     if (tool === 'inspect_exchange') return executeInspectExchange(ctx, action as unknown as Readonly<Record<string, unknown>>)
     if (tool === 'verify_claim') return await executeVerifyClaim(ctx, branchId, asset, action as unknown as Readonly<Record<string, unknown>>)
     if (tool === 'run_experiment') return await executeRunExperiment(ctx, asset, action as unknown as Readonly<Record<string, unknown>>)
+    if (tool === 'prove_boundary') return await executeProveBoundary(ctx, asset, action as unknown as Readonly<Record<string, unknown>>, { verify: a => executeVerifyChain(ctx, branchId, asset, a as unknown as VerifyChainActionInput), responseJson: (res, origin) => parseResponseJson(redactResponseBody(res, ctx), res.headers ?? ctx.rawCapture(res)?.headers, origin), isRunStop: err => isRunStopError(ctx, err) })
     if (tool === 'code_graph') {
       const denied = sourceBudgetDenied(ctx, tool, asset)
       if (denied !== null) return denied
