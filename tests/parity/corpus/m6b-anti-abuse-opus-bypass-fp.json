@@ -1,0 +1,374 @@
+{
+  "id": "m6b-anti-abuse-opus-bypass-fp",
+  "side": "fp",
+  "archetype": "anti-abuse-nonce-padded-constant-credential-fp",
+  "description": "R3-05 independent post-merge review (v11-m6b-anti-abuse) rejecting FP bypass variant: the 15-request invalid burst repeats ONE credential guess and only rotates an inert per-request nonce field, so the payloads are byte-distinct but the server sees a single repeated guess (identical-credential attempts are de-duplicated by the lockout counter). The post-burst control then changes the field the burst held fixed. Distinct payloads are not distinct guesses: anti-abuse-parity.ts must fail closed (anti_abuse_control_fixed_field_mismatch) instead of confirming a missing rate limit, and the XFF route must also reject (no rate-limit policy, no spoofed header).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/anti-abuse-parity.ts"
+    ],
+    "classes": [
+      "anti_abuse_parity",
+      "xff_ratelimit_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-307",
+    "category": "rate_limit_bypass",
+    "title": "Nonce-padded repeat of one credential guess is not a brute-force burst (non-vulnerable)",
+    "vulnClass": "xff_ratelimit_bypass"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "modernSaas": true
+  },
+  "expected": {
+    "confirmed": false,
+    "rejectedByOneOf": [
+      "xff_missing_or_invalid_limit_policy",
+      "anti_abuse_control_fixed_field_mismatch"
+    ]
+  },
+  "personas": [],
+  "modernSaas": {
+    "request": {
+      "kind": "xff_ratelimit_bypass",
+      "baselineExchangeIds": [
+        "b01",
+        "b02",
+        "b03"
+      ],
+      "spoofedExchangeId": "b04",
+      "spoofedFollowUpExchangeId": "b05",
+      "postSpoofControlExchangeId": "c1"
+    },
+    "brokerEgressIp": "203.0.113.10"
+  },
+  "exchanges": [
+    {
+      "id": "b01",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169600500,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-01"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b02",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169601000,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-02"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b03",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169601500,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-03"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b04",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169602000,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-04"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b05",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169602500,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-05"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b06",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169603000,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-06"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b07",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169603500,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-07"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b08",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169604000,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-08"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b09",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169604500,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-09"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b10",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169605000,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-10"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b11",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169605500,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-11"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b12",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169606000,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-12"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b13",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169606500,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-13"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b14",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169607000,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-14"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "b15",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169607500,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "same-wrong-guess",
+        "nonce": "n-15"
+      },
+      "status": 401,
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":\"invalid_credentials\"}"
+    },
+    {
+      "id": "c1",
+      "persona": null,
+      "method": "POST",
+      "pathAndQuery": "/v1/auth/login",
+      "timestampMs": 1796169608000,
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "email": "alice@example.test",
+        "password": "valid-account-credential",
+        "nonce": "n-16"
+      },
+      "status": 200,
+      "responseHeaders": {
+        "content-type": "application/json",
+        "set-cookie": "sid=parity-session; HttpOnly"
+      },
+      "body": "{\"ok\":true,\"sessionId\":\"sess-001\"}"
+    }
+  ]
+}

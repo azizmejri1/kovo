@@ -357,4 +357,156 @@ describe('Anti-Abuse Parity Oracle (v11 Move 6b, @kernel)', () => {
     assert.equal(res.confirmed, false)
     assert.equal(res.rejectedBy, 'anti_abuse_valid_control_failed')
   })
+  // ---- R3-05 independent post-merge review (v11-m6b-anti-abuse): hardened FP bypass classes ----
+  const burstOf = (n: number, f: (i: number) => Partial<AntiAbuseExchange>): AntiAbuseExchange[] =>
+    Array.from({ length: n }, (_, i) => makeInvalidGuess(i, f(i)))
+  const expectRejected = (input: AntiAbuseParityInput, rejectedBy: string, label: string): void => {
+    const res = evaluateAntiAbuseParity(input)
+    assert.equal(res.confirmed, false, `${label}: must fail closed`)
+    assert.equal(res.rejectedBy, rejectedBy, `${label}: ${res.reason}`)
+  }
+
+  it('review: same credential re-wrapped (form key order, percent-encoding, number vs string, Basic scheme case) is one guess', () => {
+    const form = (i: number) => `email=alice%40example.test&password=wrong-pass-${i + 1}`
+    const formBurst = burstOf(15, i => ({ requestBody: i === 14 ? 'password=wrong-pass-1&email=alice%40example.test' : form(i) }))
+    expectRejected({ invalidBurst: formBurst, validControl: makeValidControl(16) }, 'anti_abuse_duplicate_guess_payload', 'form key order')
+
+    const otp = (i: number, pq?: string) => ({ method: 'GET', requestBody: null, status: 422, pathAndQuery: pq ?? `/api/otp/verify?code=${100000 + i}` })
+    const pctBurst = burstOf(15, i => otp(i, i === 14 ? '/api/otp/verify?code=%3100000' : undefined))
+    const otpCtrl = makeValidControl(16, { method: 'GET', requestBody: null, pathAndQuery: '/api/otp/verify?code=999999' })
+    expectRejected({ invalidBurst: pctBurst, validControl: otpCtrl }, 'anti_abuse_duplicate_guess_payload', 'percent-encoded repeat')
+
+    const numBurst = burstOf(15, i => ({ requestBody: { email: 'alice@example.test', password: i === 14 ? 4242 : (i === 0 ? '4242' : `p-${i}`) } }))
+    expectRejected({ invalidBurst: numBurst, validControl: makeValidControl(16) }, 'anti_abuse_duplicate_guess_payload', 'number vs string')
+
+    const basic = (user: string, pass: string, scheme = 'Basic') => ({
+      requestBody: null, requestHeaders: { authorization: `${scheme} ${btoa(`${user}:${pass}`)}` },
+    })
+    const basicBurst = burstOf(15, i => (i === 14 ? basic('alice', 'guess-1', 'bAsIc') : basic('alice', `guess-${i + 1}`)))
+    expectRejected({ invalidBurst: basicBurst, validControl: makeValidControl(16, basic('alice', 'valid-secret')) },
+      'anti_abuse_duplicate_guess_payload', 'Basic scheme case')
+    // Clean twin: 15 genuinely distinct Basic guesses for one principal still confirm.
+    const basicTp = burstOf(15, i => basic('alice', `guess-${i + 1}`))
+    assert.equal(evaluateAntiAbuseParity({ invalidBurst: basicTp, validControl: makeValidControl(16, basic('alice', 'valid-secret')) }).confirmed, true)
+  })
+
+  it('review: nonce-padded constant credential, partially varied secret, and rotating principals are not a single-principal burst', () => {
+    const padded = burstOf(15, i => ({ requestBody: { email: 'alice@example.test', password: 'same-wrong-guess', nonce: `n-${i}` } }))
+    const paddedCtrl = makeValidControl(16, { requestBody: { email: 'alice@example.test', password: 'valid-account-credential', nonce: 'n-99' } })
+    expectRejected({ invalidBurst: padded, validControl: paddedCtrl }, 'anti_abuse_control_fixed_field_mismatch', 'nonce padding')
+
+    const twoValues = burstOf(15, i => ({ requestBody: { email: 'alice@example.test', password: `wrong-${i % 2}`, nonce: `n-${i}` } }))
+    expectRejected({ invalidBurst: twoValues, validControl: paddedCtrl }, 'anti_abuse_guess_not_varied', 'two-value secret')
+
+    const spray = burstOf(15, i => ({ requestBody: { email: `user-${i}@example.test`, password: `wrong-${i}` } }))
+    const sprayCtrl = makeValidControl(16, { requestBody: { email: 'user-0@example.test', password: 'valid-account-credential' } })
+    expectRejected({ invalidBurst: spray, validControl: sprayCtrl }, 'anti_abuse_principal_not_fixed', 'principal rotation')
+
+    const base = makeBaselineInput(15)
+    const extraParam = makeValidControl(16, { pathAndQuery: '/api/v1/auth/login?mode=sso' })
+    expectRejected({ ...base, validControl: extraParam }, 'anti_abuse_control_shape_mismatch', 'control adds a routing field')
+    const ctrlOtherUser = makeValidControl(16, { requestBody: { email: 'bob@example.test', password: 'valid-account-credential' } })
+    expectRejected({ ...base, validControl: ctrlOtherUser }, 'anti_abuse_control_fixed_field_mismatch', 'control on another principal')
+    const dupField = makeValidControl(16, { pathAndQuery: '/api/v1/auth/login?password=x' })
+    expectRejected({ ...base, validControl: dupField }, 'anti_abuse_ambiguous_guess_payload', 'query + body carry the same field')
+  })
+
+  it('review: snake_case / camelCase CAPTCHA, throttle, and attempts-left signals in error envelopes are detected', () => {
+    const withBody = (json: Record<string, unknown>) => ({ responseBody: JSON.stringify(json), responseJson: json })
+    const nested = burstOf(15, i => withBody({ ok: false, error: 'invalid_credentials', ...(i === 9 ? { next: { step: 'recaptchaChallenge' } } : {}) }))
+    expectRejected({ invalidBurst: nested, validControl: makeValidControl(16) }, 'anti_abuse_captcha_or_challenge_detected', 'camelCase CAPTCHA')
+
+    const attemptsLeft = burstOf(15, () => withBody({ ok: false, error: 'invalid_credentials', attemptsLeft: 5 }))
+    expectRejected({ invalidBurst: attemptsLeft, validControl: makeValidControl(16) }, 'anti_abuse_lockout_detected', 'attemptsLeft counter')
+
+    const rlExceeded = burstOf(15, () => withBody({ ok: false, error: 'invalid_credentials', detail: 'RATE_LIMIT_EXCEEDED' }))
+    expectRejected({ invalidBurst: rlExceeded, validControl: makeValidControl(16) }, 'anti_abuse_lockout_detected', 'snake_case throttle')
+
+    const hdr = burstOf(15, i => (i === 11 ? { responseHeaders: { 'content-type': 'application/json', 'x-login-throttled': 'true' } } : {}))
+    expectRejected({ invalidBurst: hdr, validControl: makeValidControl(16) }, 'anti_abuse_lockout_detected', 'vendor throttle header')
+
+    const shapeDrift = burstOf(15, i => withBody({ ok: false, error: 'invalid_credentials', ...(i >= 10 ? { delayMs: 2000 } : {}) }))
+    expectRejected({ invalidBurst: shapeDrift, validControl: makeValidControl(16) }, 'anti_abuse_inconsistent_burst_error_code', 'envelope shape drift')
+  })
+
+  it('review: any moving, intermittent, or vendor-named remaining counter is a live limiter', () => {
+    const rem = (name: string, v: (i: number) => string | null) => (i: number) => {
+      const value = v(i)
+      return { responseHeaders: { 'content-type': 'application/json', ...(value === null ? {} : { [name]: value }) } }
+    }
+    const increasing = burstOf(15, rem('x-ratelimit-remaining', i => String(86 + i)))
+    expectRejected({ invalidBurst: increasing, validControl: makeValidControl(16) }, 'anti_abuse_ratelimit_remaining_decay', 'reverse-completed counter')
+    const intermittent = burstOf(15, rem('ratelimit-remaining', i => (i === 7 ? '3' : null)))
+    expectRejected({ invalidBurst: intermittent, validControl: makeValidControl(16) }, 'anti_abuse_ratelimit_remaining_decay', 'intermittent counter')
+    const vendor = burstOf(15, rem('x-ratelimit-remaining-minute', i => String(20 - i)))
+    expectRejected({ invalidBurst: vendor, validControl: makeValidControl(16) }, 'anti_abuse_ratelimit_remaining_decay', 'vendor-named counter')
+    const draft8 = burstOf(15, rem('ratelimit', i => `"login";r=${30 - i};t=60`))
+    expectRejected({ invalidBurst: draft8, validControl: makeValidControl(16) }, 'anti_abuse_ratelimit_remaining_decay', 'IETF draft-8 counter')
+    const mapHeaders = burstOf(15, i => (i === 4 ? { responseHeaders: new Map([['retry-after', '60']]) as unknown as Record<string, string> } : {}))
+    expectRejected({ invalidBurst: mapHeaders, validControl: makeValidControl(16) }, 'anti_abuse_malformed_exchange', 'non-plain header bag')
+  })
+
+  it('review: control success needs burst-differential auth evidence and a non-login, same-origin redirect', () => {
+    const base = makeBaselineInput(15)
+    const htmlNoSession = makeValidControl(16, {
+      responseHeaders: { 'content-type': 'text/html' }, responseBody: '<html><body>Sign in</body></html>', responseJson: undefined,
+    })
+    expectRejected({ ...base, validControl: htmlNoSession }, 'anti_abuse_valid_control_failed', '2xx landing page without session')
+
+    const ambient = burstOf(15, () => ({ responseHeaders: { 'content-type': 'application/json', 'set-cookie': 'sid=anon; Path=/' } }))
+    const ambientCtrl = makeValidControl(16, {
+      responseHeaders: { 'content-type': 'text/html', 'set-cookie': 'sid=anon2; Path=/' }, responseBody: '<html></html>', responseJson: undefined,
+    })
+    expectRejected({ invalidBurst: ambient, validControl: ambientCtrl }, 'anti_abuse_valid_control_failed', 'ambient session cookie')
+
+    const redirect = (location: string, cookie = 'sid=flash; HttpOnly') => makeValidControl(16, {
+      status: 302, responseHeaders: { location, 'set-cookie': cookie }, responseBody: '', responseJson: undefined,
+    })
+    for (const [loc, label] of [
+      ['/api/v1/auth/login', 'same-path redirect with flash cookie'],
+      ['//auth.example.test/api/v1/auth/login', 'protocol-relative same path'],
+      ['login', 'relative location'],
+      ['https://evil.example.test/home', 'cross-origin redirect'],
+      ['/login', 'login page redirect'],
+      ['/account/unlock', 'unlock page redirect'],
+    ] as const) {
+      expectRejected({ ...base, validControl: redirect(loc) }, 'anti_abuse_valid_control_failed', label)
+    }
+    expectRejected({ ...base, validControl: redirect('/dashboard', 'sid=; Max-Age=0') }, 'anti_abuse_valid_control_failed', 'deletion cookie')
+    assert.equal(evaluateAntiAbuseParity({ ...base, validControl: redirect('https://auth.example.test/dashboard') }).confirmed, true)
+
+    const noTs = makeValidControl(16)
+    delete (noTs as { timestampMs?: number | null }).timestampMs
+    expectRejected({ ...base, validControl: noTs }, 'anti_abuse_control_not_after_burst', 'control without timestamp')
+  })
+
+  it('FP (corpus): rejects m6b-anti-abuse-opus-bypass-fp.json; the varied-secret clean twin confirms', () => {
+    const raw = JSON.parse(
+      readFileSync(join(REPO_ROOT, 'tests', 'parity', 'corpus', 'm6b-anti-abuse-opus-bypass-fp.json'), 'utf8'),
+    ) as {
+      id: string; side: string; expected: { confirmed: boolean }; covers: { files: string[] }
+      exchanges: Array<{
+        id: string; method: string; pathAndQuery: string; timestampMs: number; requestHeaders: Record<string, string>
+        requestJson: Record<string, unknown>; status: number; responseHeaders: Record<string, string>; body: string
+      }>
+    }
+    assert.equal(raw.side, 'fp')
+    assert.equal(raw.expected.confirmed, false)
+    assert.ok(raw.covers.files.includes('src/server/kernel/oracles/anti-abuse-parity.ts'))
+    const toEx = (e: (typeof raw.exchanges)[number], idx: number, body = e.requestJson): AntiAbuseExchange => ({
+      exchangeId: e.id, seq: idx + 1, origin: ORIGIN, method: e.method, pathAndQuery: e.pathAndQuery, status: e.status,
+      timestampMs: e.timestampMs, requestHeaders: e.requestHeaders, requestBody: body, responseHeaders: e.responseHeaders, responseBody: e.body,
+    })
+    const burst = raw.exchanges.slice(0, -1), ctrl = raw.exchanges[raw.exchanges.length - 1]!
+    assert.equal(burst.length, 15)
+    const res = evaluateAntiAbuseParity({ invalidBurst: burst.map((e, i) => toEx(e, i)), validControl: toEx(ctrl, burst.length) })
+    assert.equal(res.confirmed, false)
+    assert.equal(res.rejectedBy, 'anti_abuse_control_fixed_field_mismatch')
+    const twin = evaluateAntiAbuseParity({
+      invalidBurst: burst.map((e, i) => toEx(e, i, { ...e.requestJson, password: `distinct-guess-${i}` })),
+      validControl: toEx(ctrl, burst.length),
+    })
+    assert.equal(twin.confirmed, true, twin.reason)
+    assert.deepEqual(twin.evidence.varyingGuessFields, ['nonce', 'password'])
+  })
 })

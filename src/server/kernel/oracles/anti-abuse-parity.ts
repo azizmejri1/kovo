@@ -1,8 +1,7 @@
 /**
- * Pure R3-05 confirmation-kernel oracle: Anti-Abuse Parity (`anti_abuse_parity`).
- * Synchronous, deterministic, zero-I/O, fail-closed: confirms missing rate-limit/lockout protection
- * on an auth/token/OTP/reset operation only when >= 15 distinct invalid guesses return consistent
- * auth failure with zero throttle/lockout/CAPTCHA/decay and a post-burst valid control succeeds.
+ * Pure R3-05 kernel oracle `anti_abuse_parity` (sync, zero-I/O, fail-closed): confirms missing rate-limit/lockout
+ * protection only when >= 15 distinct invalid guesses fail consistently with zero throttle/lockout/CAPTCHA/decay
+ * and a post-burst valid control succeeds. Re-wrapped/nonce-padded repeats and rotating principals fail closed.
  */
 import { isHttp2xx, isHttpAuthDenied } from '../fact-graph/predicates.ts'
 import {
@@ -27,162 +26,209 @@ export interface AntiAbuseParityVerdict {
   readonly evidence: Readonly<Record<string, unknown>>
 }
 
-const MIN_DISTINCT_GUESSES = 15, NON_NEG_INT_RE = /^\d+$/
+type Obj = Record<string, unknown>
+const MIN_DISTINCT_GUESSES = 15, MAX_FIELD_DEPTH = 8, NON_NEG_INT_RE = /^\d+$/
 const STRUCTURED_RL_REM_RE = /(?:^|[;,]\s*)(?:remaining|r)\s*=\s*(\d+)(?=\s*(?:[;,]|\s*$))/gi
-const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308])
-const CHALLENGE_HDRS: readonly string[] = Object.freeze([
-  'x-captcha-required', 'x-challenge-required', 'cf-mitigated', 'x-ratelimit-blocked', 'x-account-locked',
-])
-const CAPTCHA_RE = /\b(?:captcha|recaptcha|hcaptcha|turnstile|arkose|funcaptcha|g-recaptcha|cf-turnstile|bot[_ -]?challenge|human[_ -]?verification)\b/i
-const CHALLENGE_RE = /\b(?:challenge[_ -]?required|too[_ -]?many[_ -]?requests|rate[_ -]?limit(?:ed|ing)?|throttl(?:ed|ing))\b/i
-const LOCKOUT_RE = /\b(?:account[_ -]?locked|temporarily[_ -]?locked|locked[_ -]?out|lockout|try[_ -]?again[_ -]?later|cooldown|max[_ -]?attempts)\b/i
-const REDIRECT_DENIAL_RE = /(?:[?&](?:error|err|locked|lockout|captcha|challenge)=|\b(?:captcha|challenge|lockout)\b)/i
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]), FORM_BODY_RE = /^[^=&\s]+=[^&\s]*(?:&[^=&\s]+=[^&\s]*)*$/
+const IDENTITY_FIELD_RE = /(?:user(?:name|id)?|login|e?mail(?:address)?|account(?:id|name)?|phone(?:number)?|mobile|identifier|principal)$/
+const SESSION_KEY_RE = /^(?:(?:access|id|refresh|auth|session)_?token|token|jwt|session(?:_?id)?|sid)$/i
+const SUCCESS_FLAGS: readonly string[] = Object.freeze(['ok', 'success', 'authenticated', 'valid', 'verified', 'loggedIn', 'logged_in'])
+const CAPTCHA_HDR_RE = /captcha|challenge|mitigated|^cf-chl/, LOCK_HDR_RE = /lock(?:ed|out)|blocked|banned|throttl|rate-?limited/
+const CAPTCHA_RE = /\b(?:(?:re|h|fun)?captcha|turnstile|arkose|bot ?challenge|human ?verification|challenge ?required)\b/
+const THROTTLE_RE = /\b(?:too many (?:requests|attempts|tries|failed|failures|logins?)|rate ?limit(?:s|ed|ing)?|throttl(?:e|ed|ing)|slow down)\b/
+const LOCKOUT_RE = /\b(?:(?:account|user|login) (?:is )?(?:locked|blocked|suspended|disabled)|temporarily (?:locked|blocked|disabled)|locked ?out)\b/
+const LOCKOUT2_RE = /\b(?:lockout|try again (?:later|in)|cool ?down|max(?:imum)? (?:login )?attempts|attempts? (?:remaining|left)|remaining attempts)\b/
+const LOCKOUT3_RE = /\bretry ?after\b|\bwait \d/
+const REDIRECT_DENIAL_RE = /\b(?:err(?:or)?|fail(?:ed|ure)?|invalid|denied|(?:un)?lock(?:ed|out)?|blocked|suspended|challenge)\b/
+const normText = (s: string): string =>
+  s.replace(/([A-Z])(?=[A-Z][a-z])/g, '$1 ').replace(/([a-z\d])([A-Z])/g, '$1 $2').replace(/[^A-Za-z\d]+/g, ' ').toLowerCase()
 const cleanStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
-const rej = (suffix: string, need: string, reason: string, ev: Record<string, unknown> = {}): AntiAbuseParityVerdict => Object.freeze({
+const rej = (suffix: string, need: string, reason: string, ev: Obj = {}): AntiAbuseParityVerdict => Object.freeze({
   confirmed: false, oracleId: 'anti_abuse_parity', reason,
   rejectedBy: `anti_abuse_${suffix}`, missingEvidence: Object.freeze([need]), evidence: Object.freeze({ ...ev }),
 })
 const mit = (suffix: string, need: string, reason: string) => ({ suffix, need, reason })
+const isHeaderBag = (h: unknown): boolean => h === null || h === undefined
+  || (typeof h === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(h) as object | null))
 
 export function getUniqueHeaderCI(headers: RateLimitHeadersLike, targetLower: string): { ok: boolean; value: string | null } {
-  if (!headers || typeof headers !== 'object') return { ok: true, value: null }
   let found: string | null = null
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.trim().toLowerCase() !== targetLower) continue
-    if (typeof v !== 'string' || found !== null) return { ok: false, value: null }
-    found = v
+  for (const [k, v] of headers && typeof headers === 'object' ? Object.entries(headers) : []) {
+    if (k.trim().toLowerCase() === targetLower) { if (typeof v !== 'string' || found !== null) return { ok: false, value: null }; found = v }
   }
   return { ok: true, value: found }
 }
 export function parseNonNegInt(raw: string | null): number | null {
-  if (raw === null) return null
-  const t = raw.trim(); if (!NON_NEG_INT_RE.test(t)) return null
-  const n = Number(t); return Number.isSafeInteger(n) && n >= 0 ? n : null
+  const t = raw === null ? '' : raw.trim(), n = NON_NEG_INT_RE.test(t) ? Number(t) : -1
+  return Number.isSafeInteger(n) && n >= 0 ? n : null
 }
 export function readUniqueIntHeaders(headers: RateLimitHeadersLike, names: readonly string[]): { ok: true; values: number[] } | { ok: false; reason: string } {
   const values: number[] = []
   for (const name of names) {
-    const hdr = getUniqueHeaderCI(headers, name)
-    if (!hdr.ok) return { ok: false, reason: `duplicate_${name}` }
-    if (hdr.value === null) continue
-    const n = parseNonNegInt(hdr.value); if (n === null) return { ok: false, reason: `invalid_${name}` }
-    values.push(n)
+    const hdr = getUniqueHeaderCI(headers, name), n = parseNonNegInt(hdr.value)
+    if (!hdr.ok || (hdr.value !== null && n === null)) return { ok: false, reason: `${hdr.ok ? 'invalid' : 'duplicate'}_${name}` }
+    if (n !== null) values.push(n)
   }
   return { ok: true, values }
 }
-function canonicalJson(value: unknown, depth = 0): string {
-  if (depth > 8 || value === null || value === undefined) return ''
-  if (typeof value === 'string') return JSON.stringify(value.trim())
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
-  if (Array.isArray(value)) return `[${value.map(v => canonicalJson(v, depth + 1)).join(',')}]`
-  if (typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v, depth + 1)}`).join(',')}}`
-  }
-  return String(value)
-}
-
-function parseTarget(ex: AntiAbuseExchange): { origin: string; method: string; path: string; queryKey: string } | null {
+const flatText = (v: unknown, d = 0): string => (v === null || v === undefined ? '' : typeof v !== 'object' || d > MAX_FIELD_DEPTH ? String(v)
+  : Object.entries(v as Obj).map(([k, x]) => `${k} ${flatText(x, d + 1)}`).join(' '))
+function parseTarget(ex: AntiAbuseExchange): { origin: string; method: string; path: string; query: string } | null {
   const origin = normalizeHttpOrigin(ex.origin), method = cleanStr(ex.method).toUpperCase()
   const rawPq = typeof ex.pathAndQuery === 'string' ? ex.pathAndQuery.trim() : ''
   if (!origin || !method || !HTTP_METHOD_RE.test(method) || !rawPq.startsWith('/') || rawPq.includes('#') || CONTROL_OR_SPACE_RE.test(rawPq)) return null
   const qIdx = rawPq.indexOf('?'), path = normalizeCleanPath(qIdx >= 0 ? rawPq.slice(0, qIdx) : rawPq, false)
-  if (!path) return null
-  const q = qIdx >= 0 ? rawPq.slice(qIdx + 1) : ''
-  return { origin, method, path, queryKey: q ? q.split('&').filter(Boolean).sort().join('&') : '' }
-}
-function extractGuessKey(ex: AntiAbuseExchange, queryKey: string): { ok: true; key: string } | { ok: false; reason: string } {
-  const auth = getUniqueHeaderCI(ex.requestHeaders, 'authorization')
-  if (!auth.ok) return { ok: false, reason: 'duplicate_authorization_header' }
-  let bodyKey = ''
-  if (typeof ex.requestBody === 'string') {
-    const t = ex.requestBody.trim()
-    if (t.startsWith('{') || t.startsWith('[')) { try { bodyKey = canonicalJson(JSON.parse(t)) } catch { bodyKey = t } } else bodyKey = t
-  } else if (ex.requestBody !== undefined && ex.requestBody !== null) bodyKey = canonicalJson(ex.requestBody)
-  const authKey = auth.value ? auth.value.trim() : ''
-  return !queryKey && !bodyKey && !authKey
-    ? { ok: false, reason: 'empty_guess_payload' } : { ok: true, key: `q=${queryKey}\u0000b=${bodyKey}\u0000a=${authKey}` }
+  return path ? { origin, method, path, query: qIdx >= 0 ? rawPq.slice(qIdx + 1) : '' } : null
 }
 
-function parseRespObj(ex: AntiAbuseExchange): Record<string, unknown> | null {
-  if (ex.responseJson && typeof ex.responseJson === 'object' && !Array.isArray(ex.responseJson)) return ex.responseJson as Record<string, unknown>
-  if (typeof ex.responseBody === 'string' && ex.responseBody.trim().startsWith('{')) {
-    try { const p = JSON.parse(ex.responseBody.trim()); if (p && typeof p === 'object' && !Array.isArray(p)) return p as Record<string, unknown> }
-    catch { /* non-JSON */ }
+/** Decoded guess fields; a repeated name fails closed. */
+type Fields = Map<string, string>
+const putField = (out: Fields, name: string, value: unknown, k = name.normalize('NFC').trim()): boolean => Boolean(k) && !out.has(k)
+  && Boolean(out.set(k, (value === null || value === undefined ? '' : String(value)).normalize('NFC').trim()))
+const putJson = (out: Fields, prefix: string, v: unknown, d: number): boolean => (v === null || typeof v !== 'object'
+  ? putField(out, prefix || 'body', v)
+  : d <= MAX_FIELD_DEPTH && Object.entries(v as Obj).every(([k, x]) => putJson(out, prefix ? `${prefix}.${k}` : k, x, d + 1)))
+const urlDecode = (s: string): string | null => { try { return decodeURIComponent(s.replace(/\+/g, ' ')) } catch { return null } }
+function putPairs(out: Fields, raw: string): boolean {
+  for (const part of raw.split('&')) {
+    if (!part) continue
+    const i = part.indexOf('='), k = urlDecode(i >= 0 ? part.slice(0, i) : part), v = urlDecode(i >= 0 ? part.slice(i + 1) : '')
+    if (k === null || v === null || !putField(out, k, v)) return false
   }
-  return null
+  return true
 }
-
-function detectMitigation(ex: AntiAbuseExchange, obj: Record<string, unknown> | null) {
+function putBody(out: Fields, body: unknown): boolean {
+  if (typeof body !== 'string') return body === undefined || body === null || putJson(out, '', body, 0)
+  const t = body.trim()
+  if (t.startsWith('{') || t.startsWith('[')) { try { return putJson(out, '', JSON.parse(t), 0) } catch { return putField(out, 'body', t) } }
+  return FORM_BODY_RE.test(t) ? putPairs(out, t) : !t || putField(out, 'body', t)
+}
+function putAuthorization(out: Fields, raw: string): boolean {
+  const a = raw.trim(), sp = a.search(/\s/), scheme = a.slice(0, Math.max(sp, 0)).toLowerCase(), cred = a.slice(sp + 1).trim()
+  if (!a || sp <= 0) return !a || putField(out, 'authorization', a)
+  let dec = ''
+  if (scheme === 'basic') { try { dec = atob(cred) } catch { dec = '' } }
+  const c = dec.indexOf(':')
+  return c >= 0 ? putField(out, 'authorization.user', dec.slice(0, c)) && putField(out, 'authorization.pass', dec.slice(c + 1))
+    : putField(out, `authorization.${scheme}`, cred)
+}
+function extractGuess(ex: AntiAbuseExchange, query: string): { ok: true; fields: Fields; key: string } | { ok: false; reason: string } {
+  const fields: Fields = new Map(), auth = getUniqueHeaderCI(ex.requestHeaders, 'authorization')
+  if (!auth.ok) return { ok: false, reason: 'duplicate_authorization_header' }
+  if (!putPairs(fields, query) || !putBody(fields, ex.requestBody) || !putAuthorization(fields, auth.value ?? ''))
+    return { ok: false, reason: 'ambiguous_guess_fields' }
+  if (fields.size === 0) return { ok: false, reason: 'empty_guess_payload' }
+  const key = [...fields].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([k, v]) => `${k}\u0001${v}`).join('\u0000')
+  return { ok: true, fields, key }
+}
+/** Fixed fields reach the control unchanged; varying fields are fresh per guess. */
+function checkFields(burst: readonly Fields[], ctrl: Fields): { varying: string[] } | ReturnType<typeof mit> {
+  const names = [...new Set(burst.flatMap(f => [...f.keys()]))].sort(), varying: string[] = []
+  if (ctrl.size !== names.length || names.some(n => !ctrl.has(n)))
+    return mit('control_shape_mismatch', 'valid_control_same_guess_fields', 'Control fields differ.')
+  for (const n of names) {
+    const vals = burst.map(f => f.get(n)), distinct = new Set(vals)
+    if (distinct.size === 1 && vals[0] !== undefined) {
+      if (ctrl.get(n) !== vals[0]) return mit('control_fixed_field_mismatch', 'valid_control_same_fixed_fields', `validControl changed ${n}.`)
+    } else if (IDENTITY_FIELD_RE.test(n.toLowerCase().replace(/[^a-z\d]/g, ''))) {
+      return mit('principal_not_fixed', 'single_fixed_principal_across_burst', `Rotates ${n}.`)
+    } else if (distinct.size !== vals.length || distinct.has(undefined)) {
+      return mit('guess_not_varied', 'every_varying_guess_field_distinct', `${n} repeats.`)
+    } else if (distinct.has(ctrl.get(n))) {
+      return mit('control_matches_invalid_guess', 'distinct_valid_control_credential', `validControl reuses ${n}.`)
+    } else varying.push(n)
+  }
+  return { varying }
+}
+function parseRespObj(ex: AntiAbuseExchange): Obj | null {
+  let p: unknown = ex.responseJson
+  if (!(p && typeof p === 'object') && typeof ex.responseBody === 'string' && ex.responseBody.trim().startsWith('{')) {
+    try { p = JSON.parse(ex.responseBody.trim()) } catch { p = null }
+  }
+  return p && typeof p === 'object' && !Array.isArray(p) ? p as Obj : null
+}
+function detectMitigation(ex: AntiAbuseExchange, obj: Obj | null) {
   const id = ex.exchangeId, needCap = 'zero_captcha_challenge_responses', needLock = 'zero_lockout_responses'
   if (ex.status === 429) return mit('throttled_429', 'zero_429_throttle_responses', `${id} returned 429.`)
   if (ex.status === 503) return mit('throttled_503', 'zero_503_throttle_responses', `${id} returned 503.`)
   if (ex.status === 423) return mit('lockout_detected', needLock, `${id} returned 423.`)
   const retry = getUniqueHeaderCI(ex.responseHeaders, 'retry-after')
   if (!retry.ok || (retry.value !== null && retry.value.trim())) return mit('retry_after_present', 'zero_retry_after_headers', `${id} emitted Retry-After.`)
-  for (const name of CHALLENGE_HDRS) {
-    const h = getUniqueHeaderCI(ex.responseHeaders, name)
-    if (!h.ok || (h.value !== null && h.value.trim() && h.value.trim().toLowerCase() !== 'false')) {
-      const lk = name === 'x-account-locked' || name === 'x-ratelimit-blocked'
-      return mit(lk ? 'lockout_detected' : 'captcha_or_challenge_detected', lk ? needLock : needCap, `${id} emitted ${name}.`)
-    }
+  for (const [k, v] of Object.entries(ex.responseHeaders ?? {})) {
+    const name = k.trim().toLowerCase(), cap = CAPTCHA_HDR_RE.test(name)
+    if (!cap && !LOCK_HDR_RE.test(name)) continue
+    if (typeof v !== 'string' || (v.trim() && v.trim().toLowerCase() !== 'false'))
+      return mit(cap ? 'captcha_or_challenge_detected' : 'lockout_detected', cap ? needCap : needLock, `${id} emitted ${name}.`)
   }
-  if (obj && (obj.captchaRequired === true || obj.challengeRequired === true)) return mit('captcha_or_challenge_detected', needCap, `${id} challenge.`)
-  if (obj && (obj.locked === true || obj.accountLocked === true || obj.rateLimited === true || obj.throttled === true))
-    return mit('lockout_detected', needLock, `${id} locked.`)
-  const text = `${typeof ex.responseBody === 'string' ? ex.responseBody : ''}\n${obj ? canonicalJson(obj) : ''}`
+  if (obj && ['locked', 'accountLocked', 'rateLimited', 'throttled'].some(k => obj[k] === true)) return mit('lockout_detected', needLock, `${id} locked.`)
+  const text = normText(`${typeof ex.responseBody === 'string' ? ex.responseBody : ''}\n${flatText(obj)}`)
   if (CAPTCHA_RE.test(text)) return mit('captcha_or_challenge_detected', needCap, `${id} CAPTCHA.`)
-  if (CHALLENGE_RE.test(text) || LOCKOUT_RE.test(text)) return mit('lockout_detected', needLock, `${id} lockout/throttle.`)
+  if ([THROTTLE_RE, LOCKOUT_RE, LOCKOUT2_RE, LOCKOUT3_RE].some(re => re.test(text))) return mit('lockout_detected', needLock, `${id} lockout/throttle.`)
   return null
 }
-function extractBurstRemaining(headers: RateLimitHeadersLike): { ok: true; value: number | null } | { ok: false; reason: string } {
-  const ints = readUniqueIntHeaders(headers, ['ratelimit-remaining', 'x-ratelimit-remaining'])
-  if (!ints.ok) return ints
-  const rl = getUniqueHeaderCI(headers, 'ratelimit'); if (!rl.ok) return { ok: false, reason: 'duplicate_ratelimit_header' }
-  const values = [...ints.values]
-  if (rl.value !== null) {
-    for (const m of rl.value.matchAll(STRUCTURED_RL_REM_RE)) {
-      const n = parseNonNegInt(m[1] ?? null); if (n === null) return { ok: false, reason: 'invalid_ratelimit_remaining' }; values.push(n)
+/** Signature of every `*remaining*` counter + structured RateLimit remaining. */
+function remSignature(headers: RateLimitHeadersLike): { ok: true; sig: string; zero: boolean } | { ok: false; reason: string } {
+  const parts: string[] = [], seen = new Set<string>()
+  for (const [k, v] of Object.entries(headers ?? {})) {
+    const name = k.trim().toLowerCase()
+    if (name !== 'ratelimit' && !name.includes('remaining')) continue
+    if (seen.has(name) || typeof v !== 'string') return { ok: false, reason: `${seen.has(name) ? 'duplicate' : 'invalid'}_${name}` }
+    seen.add(name)
+    for (const raw of name === 'ratelimit' ? [...v.matchAll(STRUCTURED_RL_REM_RE)].map(m => m[1] ?? '') : [v]) {
+      const n = parseNonNegInt(raw); if (n === null) return { ok: false, reason: `invalid_${name}` }
+      parts.push(`${name}=${n}`)
     }
   }
-  if (values.length === 0) return { ok: true, value: null }
-  return new Set(values).size > 1 ? { ok: false, reason: 'conflicting_remaining_headers' } : { ok: true, value: values[0]! }
+  return { ok: true, sig: parts.sort().join(','), zero: parts.some(p => p.endsWith('=0')) }
 }
-
-const isStructuredAuthFailure = (obj: Record<string, unknown> | null): boolean => Boolean(obj) && (
+const isStructuredAuthFailure = (obj: Obj | null): boolean => Boolean(obj) && (
   obj!.ok === false || obj!.success === false || obj!.authenticated === false || obj!.valid === false || obj!.verified === false
   || (typeof obj!.error === 'string' && obj!.error.trim().length > 0) || (typeof obj!.error === 'object' && obj!.error !== null)
   || (Array.isArray(obj!.errors) && obj!.errors.length > 0))
-const authErrorCode = (obj: Record<string, unknown> | null): string | null => {
-  if (!obj) return null
-  for (const k of ['errorCode', 'code', 'error'] as const) if (typeof obj[k] === 'string' && obj[k].trim()) return obj[k].trim().toLowerCase()
-  return null
+const authErrorCode = (obj: Obj | null): string | null =>
+  ['errorCode', 'code', 'error'].map(k => cleanStr(obj?.[k]).toLowerCase()).find(Boolean) ?? null
+const hasSessionKey = (v: unknown, d = 0): boolean => Boolean(v) && typeof v === 'object' && d <= MAX_FIELD_DEPTH
+  && Object.entries(v as Obj).some(([k, x]) => (SESSION_KEY_RE.test(k) && cleanStr(x) !== '') || hasSessionKey(x, d + 1))
+const jsonAuth = (obj: Obj | null): boolean =>
+  Boolean(obj) && !isStructuredAuthFailure(obj) && (SUCCESS_FLAGS.some(k => obj![k] === true) || hasSessionKey(obj))
+function cookieNames(ex: AntiAbuseExchange): Set<string> | null {
+  const sc = getUniqueHeaderCI(ex.responseHeaders, 'set-cookie'), out = new Set<string>()
+  if (!sc.ok) return null
+  for (const c of (sc.value ?? '').split(/,(?=\s*[^;,=\s]+=)/)) {
+    const m = /^\s*([^;,=\s]+)=([^;]*)/.exec(c)
+    if (m && m[2]!.trim() && !/;\s*max-age\s*=\s*(?:-|0+\s*(?:;|$))/i.test(c) && !/;\s*expires\s*=[^;]*\b19\d\d\b/i.test(c)) out.add(m[1]!)
+  }
+  return out
 }
-function isValidControlSuccess(ex: AntiAbuseExchange, obj: Record<string, unknown> | null, canonicalPath: string): boolean {
-  if (isHttp2xx(ex.status)) return !isStructuredAuthFailure(obj)
-  if (ex.status === null || !REDIRECT_STATUSES.has(ex.status)) return false
-  const loc = getUniqueHeaderCI(ex.responseHeaders, 'location')
-  if (!loc.ok || !loc.value || !loc.value.trim() || REDIRECT_DENIAL_RE.test(loc.value)) return false
-  const cookie = getUniqueHeaderCI(ex.responseHeaders, 'set-cookie')
-  if (cookie.value && cookie.value.trim()) return true
-  const stripped = loc.value.trim().replace(/^https?:\/\/[^/]+/i, '').split('?')[0] ?? ''
-  return stripped.length > 0 && normalizeCleanPath(stripped, false) !== canonicalPath
+/** Success needs burst-differential auth evidence (new live cookie or JSON session). */
+function isValidControlSuccess(ctrl: AntiAbuseExchange, obj: Obj | null, target: { origin: string; path: string },
+  burstCookies: ReadonlySet<string> | null, burstJson: boolean): boolean {
+  const own = cookieNames(ctrl), newCookie = Boolean(burstCookies && own && [...own].some(n => !burstCookies.has(n)))
+  if (isHttp2xx(ctrl.status)) return !isStructuredAuthFailure(obj) && (newCookie || (!burstJson && jsonAuth(obj)))
+  if (ctrl.status === null || !REDIRECT_STATUSES.has(ctrl.status) || !newCookie) return false
+  const loc = getUniqueHeaderCI(ctrl.responseHeaders, 'location'), raw = loc.ok && loc.value ? loc.value.trim() : ''
+  if (!raw || [REDIRECT_DENIAL_RE, CAPTCHA_RE, THROTTLE_RE, LOCKOUT_RE].some(re => re.test(normText(raw)))) return false
+  const abs = /^(?:[a-z][a-z\d+.-]*:)?\/\/[^/?#]*/i.exec(raw)
+  if (abs && normalizeHttpOrigin(abs[0]) !== target.origin) return false
+  const p = normalizeCleanPath(raw.slice(abs ? abs[0].length : 0).split(/[?#]/)[0] || '/', false)
+  return p !== null && p !== target.path && !/\/(?:log-?in|sign-?in)$/i.test(p)
 }
-
 export function evaluateAntiAbuseParity(input: AntiAbuseParityInput): AntiAbuseParityVerdict {
   if (!input || typeof input !== 'object' || !Array.isArray(input.invalidBurst)) return rej('malformed_input', 'valid_anti_abuse_input', 'Invalid input.')
   if (!input.validControl || typeof input.validControl !== 'object') return rej('missing_valid_control', 'mandatory_post_burst_valid_control', 'No control.')
   if (input.invalidBurst.length < MIN_DISTINCT_GUESSES) {
     return rej('insufficient_invalid_burst', 'at_least_15_distinct_invalid_guesses', `Burst ${input.invalidBurst.length} < ${MIN_DISTINCT_GUESSES}.`)
   }
-  const seenIds = new Set<string>(), seenSeqs = new Set<number>(), validatedBurst: Array<{ ex: AntiAbuseExchange; guessKey: string }> = []
-  let target: { origin: string; method: string; path: string } | null = null, validCtrlGuessKey = ''
+  const seenIds = new Set<string>(), seenSeqs = new Set<number>()
+  const burstRows: Array<{ ex: AntiAbuseExchange; guessKey: string; fields: Fields }> = []
+  let target: { origin: string; method: string; path: string } | null = null, ctrlFields: Fields = new Map()
   const all = input.invalidBurst.map((ex, i) => ({ role: `invalidBurst[${i}]`, ex, isCtrl: false }))
   all.push({ role: 'validControl', ex: input.validControl, isCtrl: true })
   for (const { role, ex, isCtrl } of all) {
     if (!ex || typeof ex !== 'object') return rej('malformed_exchange', 'valid_exchange_record', `${role} is malformed.`)
     const id = cleanStr(ex.exchangeId)
     if (!id || CONTROL_OR_SPACE_RE.test(id)) return rej('malformed_exchange', 'valid_exchange_id', `${role} invalid exchangeId.`)
+    if (!isHeaderBag(ex.requestHeaders) || !isHeaderBag(ex.responseHeaders)) return rej('malformed_exchange', 'plain_header_records', `${role} headers.`)
     if (seenIds.has(id)) return rej('duplicate_exchange_id', 'distinct_exchange_ids', `Duplicate "${id}" in ${role}.`, { role })
     seenIds.add(id)
     if (ex.hostWitness != null && (!isHostVerifiedExchangeWitness(ex.hostWitness) || ex.hostWitness.signedExchangeId !== id))
@@ -195,18 +241,21 @@ export function evaluateAntiAbuseParity(input: AntiAbuseParityInput): AntiAbuseP
     if (!target) target = { origin: parsed.origin, method: parsed.method, path: parsed.path }
     else if (parsed.origin !== target.origin || parsed.method !== target.method || parsed.path !== target.path)
       return rej('target_mismatch', 'identical_canonical_target_operation', `${role} mismatches target.`, { role })
-    const guess = extractGuessKey(ex, parsed.queryKey)
-    if (!guess.ok) return rej('empty_guess_payload', 'non_empty_distinct_guess_payload', `${role}: ${guess.reason}.`, { role })
-    if (isCtrl) validCtrlGuessKey = guess.key; else validatedBurst.push({ ex, guessKey: guess.key })
+    const guess = extractGuess(ex, parsed.query)
+    if (!guess.ok) return rej(guess.reason === 'empty_guess_payload' ? 'empty_guess_payload' : 'ambiguous_guess_payload',
+      'non_empty_distinct_guess_payload', `${role}: ${guess.reason}.`, { role })
+    if (isCtrl) ctrlFields = guess.fields; else burstRows.push({ ex, guessKey: guess.key, fields: guess.fields })
   }
-  const orderedBurst = [...validatedBurst].sort((a, b) => a.ex.seq - b.ex.seq), ctrl = input.validControl
+  const orderedBurst = [...burstRows].sort((a, b) => a.ex.seq - b.ex.seq), ctrl = input.validControl
   const maxBurstSeq = orderedBurst[orderedBurst.length - 1]!.ex.seq
   if (ctrl.seq <= maxBurstSeq) return rej('control_not_after_burst', 'post_burst_valid_control_higher_seq', `validControl seq ${ctrl.seq} <= ${maxBurstSeq}.`)
   const burstTs = orderedBurst.map(b => b.ex.timestampMs).filter((t): t is number => typeof t === 'number' && Number.isFinite(t))
-  if (burstTs.length > 0 && typeof ctrl.timestampMs === 'number' && Number.isFinite(ctrl.timestampMs) && ctrl.timestampMs < Math.max(...burstTs))
-    return rej('control_not_after_burst', 'post_burst_valid_control_timestamp', 'validControl timestamp precedes burst.')
+  const ctrlTs = typeof ctrl.timestampMs === 'number' && Number.isFinite(ctrl.timestampMs) ? ctrl.timestampMs : null
+  if (burstTs.length > 0 && (ctrlTs === null || ctrlTs < Math.max(...burstTs)))
+    return rej('control_not_after_burst', 'post_burst_valid_control_timestamp', 'Control timestamp.')
   const seenGuesses = new Set<string>(), distinctXff = new Set<string>()
-  let expectedStatus: number | null = null, expectedErrCode: string | null = null, maxRem: number | null = null
+  let burstCookies: Set<string> | null = new Set<string>(), burstJson = false
+  let expectedStatus: number | null = null, bodySig: string | null = null, remSig: string | null = null
   for (const { ex, guessKey } of orderedBurst) {
     if (seenGuesses.has(guessKey)) return rej('duplicate_guess_payload', 'distinct_invalid_guess_payloads', `Duplicate guess in ${ex.exchangeId}.`)
     seenGuesses.add(guessKey)
@@ -215,32 +264,29 @@ export function evaluateAntiAbuseParity(input: AntiAbuseParityInput): AntiAbuseP
     if (typeof ex.status === 'number' && ex.status >= 500) return rej('server_error_in_burst', 'consistent_auth_failure_status', `${ex.exchangeId} 5xx.`)
     if (!(isHttpAuthDenied(ex.status) || ex.status === 422 || (isHttp2xx(ex.status) && isStructuredAuthFailure(obj))))
       return rej('non_auth_failure_in_burst', 'consistent_auth_failure_status', `${ex.exchangeId} status ${String(ex.status)} not auth failure.`)
-    if (expectedStatus === null) expectedStatus = ex.status
-    else if (ex.status !== expectedStatus) return rej('inconsistent_burst_status', 'consistent_auth_failure_status', `${ex.exchangeId} status shifted.`)
-    const code = authErrorCode(obj)
-    if (expectedErrCode === null) expectedErrCode = code
-    else if (code !== null && code !== expectedErrCode) return rej('inconsistent_burst_error_code', 'consistent_auth_failure_code', `Error shifted: ${code}.`)
-    const rem = extractBurstRemaining(ex.responseHeaders)
+    if ((expectedStatus ?? ex.status) !== ex.status) return rej('inconsistent_burst_status', 'consistent_auth_failure_status', `${ex.exchangeId} shifted.`)
+    const sig = `${obj ? Object.keys(obj).sort().join(',') : '<text>'}|${String(authErrorCode(obj))}`, rem = remSignature(ex.responseHeaders)
+    if ((bodySig ?? sig) !== sig) return rej('inconsistent_burst_error_code', 'consistent_auth_failure_code', `${ex.exchangeId} shifted.`)
     if (!rem.ok) return rej('invalid_ratelimit_header', 'valid_ratelimit_remaining_headers', `${ex.exchangeId}: ${rem.reason}.`)
-    if (rem.value !== null) {
-      if (rem.value === 0 || (maxRem !== null && rem.value < maxRem))
-        return rej('ratelimit_remaining_decay', 'zero_ratelimit_remaining_decay', `RateLimit-Remaining decayed (${String(maxRem)} -> ${rem.value}).`)
-      maxRem = maxRem === null ? rem.value : Math.max(maxRem, rem.value)
-    }
-    const xff = getUniqueHeaderCI(ex.requestHeaders, 'x-forwarded-for')
+    if (rem.zero || (remSig ?? rem.sig) !== rem.sig) return rej('ratelimit_remaining_decay', 'zero_ratelimit_remaining_decay', `${ex.exchangeId} moved.`)
+    const cookies = cookieNames(ex), xff = getUniqueHeaderCI(ex.requestHeaders, 'x-forwarded-for')
+    expectedStatus = ex.status; bodySig = sig; remSig = rem.sig
+    burstCookies = burstCookies && cookies ? new Set([...burstCookies, ...cookies]) : null
+    burstJson ||= jsonAuth(obj)
     if (xff.ok && xff.value && xff.value.trim()) distinctXff.add(xff.value.trim().toLowerCase())
   }
-  if (seenGuesses.has(validCtrlGuessKey)) return rej('control_matches_invalid_guess', 'distinct_valid_control_credential', 'validControl duplicates burst.')
+  const fieldCheck = checkFields(orderedBurst.map(b => b.fields), ctrlFields)
+  if (!('varying' in fieldCheck)) return rej(fieldCheck.suffix, fieldCheck.need, fieldCheck.reason)
   const ctrlObj = parseRespObj(ctrl), ctrlMit = detectMitigation(ctrl, ctrlObj)
   if (ctrlMit) return rej('valid_control_failed', 'succeeding_post_burst_valid_control', ctrlMit.reason, { status: ctrl.status })
-  if (!isValidControlSuccess(ctrl, ctrlObj, target!.path))
+  if (!isValidControlSuccess(ctrl, ctrlObj, target!, burstCookies, burstJson))
     return rej('valid_control_failed', 'succeeding_post_burst_valid_control', `validControl ${ctrl.exchangeId} failed (${String(ctrl.status)}).`)
   return Object.freeze({
     confirmed: true, oracleId: 'anti_abuse_parity', rejectedBy: null, missingEvidence: Object.freeze([]),
     reason: `Confirmed anti-abuse gap on ${target!.method} ${target!.origin}${target!.path}: ${seenGuesses.size} invalid (${expectedStatus}) + control.`,
     evidence: Object.freeze({
       origin: target!.origin, method: target!.method, normalizedPath: target!.path,
-      distinctInvalidCount: seenGuesses.size, burstStatus: expectedStatus,
+      distinctInvalidCount: seenGuesses.size, burstStatus: expectedStatus, varyingGuessFields: Object.freeze([...fieldCheck.varying]),
       burstExchangeIds: Object.freeze(orderedBurst.map(b => b.ex.exchangeId)),
       validControlExchangeId: ctrl.exchangeId, validControlStatus: ctrl.status,
       xffRotated: distinctXff.size > 1, distinctXffCount: distinctXff.size,

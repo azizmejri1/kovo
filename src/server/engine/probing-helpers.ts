@@ -10,7 +10,7 @@
  * Strictly generic defensive QA framing; zero dynamic `RegExp`, zero prose regexes.
  */
 import { createHash } from 'node:crypto'
-import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
+import type { CodeAuditHypothesis } from './asset-triage.ts'
 import { callerAuthorizationCredentialTag, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import type { BrokerExchangeRecord, CompiledReplayDraft } from './causal-autocompiler.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
@@ -575,40 +575,6 @@ export function renderHeaderPresenceSentinelHint(input: HeaderPresenceSentinelHi
     if ((ex.status === 401 || ex.status === 403) && isAnonPersona(ex.personaId) && callerAuthorizationCredentialTag(ex.headers) === '' && (ex.consumedCapabilities?.length ?? 0) === 0) return undefined
   }
   return `HTTP ${input.status} on ${normMethod} ${normPath} as 'anon' with no Authorization header on a header-presence/auth-bypass lead: retry ONCE as principalId="anon" with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (allowed on anon) to test for header-presence-only auth checks.`
-}
-
-function normalizeHttpOriginOrEmpty(raw: string | undefined): string {
-  if (typeof raw !== 'string') return ''
-  const t = raw.trim().toLowerCase()
-  if (!t.startsWith('http://') && !t.startsWith('https://')) return ''
-  return normalizeOriginForKey(t)
-}
-
-/**
- * True when an asset should be excluded from Wave-2 because it is already confirmed. Single-origin cards are excluded as
- * soon as one finding confirms on the card; multi-origin cards remain eligible for Wave-2 while any other origin on the
- * card still lacks a confirmed finding (and carries unconfirmed leads when code-audit hypotheses are present).
- */
-export function isAssetFullyConfirmedForWave2(
-  asset: Pick<CrownJewelAsset, 'assetId' | 'origins' | 'routes' | 'codeAuditHypotheses'>,
-  confirmed: ReadonlyArray<{ readonly assetId: string; readonly terminal: { readonly origin: string } }>,
-): boolean {
-  if (!confirmed.some(f => f.assetId === asset.assetId)) return false
-  const assetOrigins = new Set<string>()
-  for (const o of asset.origins) { const n = normalizeHttpOriginOrEmpty(o); if (n) assetOrigins.add(n) }
-  for (const r of asset.routes) { const n = normalizeHttpOriginOrEmpty(r.origin); if (n) assetOrigins.add(n) }
-  for (const h of asset.codeAuditHypotheses ?? []) { const n = normalizeHttpOriginOrEmpty(h.origin); if (n) assetOrigins.add(n) }
-  if (assetOrigins.size <= 1) return true
-  const confirmedOrigins = new Set(confirmed.map(f => normalizeHttpOriginOrEmpty(f.terminal.origin)).filter(Boolean))
-  const unconfirmedOrigins = [...assetOrigins].filter(o => !confirmedOrigins.has(o))
-  if (unconfirmedOrigins.length === 0) return true
-  const hyps = asset.codeAuditHypotheses ?? []
-  if (hyps.length === 0) return false
-  const unconfirmedSet = new Set(unconfirmedOrigins)
-  return !hyps.some(h => {
-    const n = normalizeHttpOriginOrEmpty(h.origin)
-    return n.length === 0 || unconfirmedSet.has(n)
-  })
 }
 
 const RATE_LIMIT_RESPONSE_HEADER_NAMES: ReadonlySet<string> = new Set([
