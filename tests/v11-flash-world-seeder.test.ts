@@ -11,7 +11,9 @@
  *   4. clean twin / 0 FP: a lying model (fabricated tenant id, echo-only "readback") attests nothing; out-of-scope principals
  *      and credential headers never reach the wire;
  *   5. Rail 1 success keeps Rail 2 idle; `KOVO_CHAOS_FAIL_PROPOSERS=world-builder` and a throwing driver degrade to a
- *      `HelperFaultEvent` + `precondition_unsynthesizable` diagnostic with zero unhandled throws.
+ *      `HelperFaultEvent` + `precondition_unsynthesizable` diagnostic with zero unhandled throws;
+ *   6. live wiring: `runOption7V9Engine` (flag ON) hands the run's own turn driver + white-box repo + persona ledger to
+ *      `materializeDomainState`, so Rail 2 runs inside a real scan with durably recorded seeder turns; flag OFF stays inert.
  */
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -25,7 +27,8 @@ import { CredentialProvenanceStore } from '../src/server/core/auth/credential-pr
 import { materializeDomainState, renderMaterializedWorldDigest, type WorldSetupRequest, type WorldSetupTransport } from '../src/server/engine/domain-state-materializer.ts'
 import type { HelperFaultEvent } from '../src/server/engine/proposer-sandbox.ts'
 import type { DomainTopologyManifest } from '../src/server/engine/multi-lens-hunters.ts'
-import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import { runOption7V9Engine, type EngineHttpRequest, type InvestigatorAction, type Option7TurnDriver, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import type { Option7TurnRecord } from '../src/server/engine/live-transcript-writer.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import type { HostCanaryMintRecord } from '../src/server/kernel/index.ts'
@@ -318,4 +321,66 @@ test('chaos: KOVO_CHAOS_FAIL_PROPOSERS=world-builder and a throwing driver degra
   } finally {
     process.off('unhandledRejection', onUnhandled); process.off('uncaughtException', onUnhandled); await app.close()
   }
+})
+
+// ---- Option 7 coordinator live wiring ----------------------------------------------------------------------------------
+async function runCoordinator(app: App, opts: { worldBuilderEnabled: boolean; whiteBox?: boolean }) {
+  const repoDir = opts.whiteBox === false ? null : makeRepo(), seen: Option7TurnRequest[] = [], turns: Option7TurnRecord[] = [], events: Array<{ kind: string; detail: Record<string, unknown> }> = []
+  const setupSent: EngineHttpRequest[] = [], ledger = new PersonaObjectLedger({ principals: PRINCIPALS }), flash = honestFlash(app.origin)
+  try {
+    const result = await runOption7V9Engine({
+      runId: 'run_flash_seeder_wiring', leadMarketEnabled: false, matrixSweepEnabled: false, worldBuilderEnabled: opts.worldBuilderEnabled,
+      routes: routesFor(app.origin), principals: PRINCIPALS, principalScopePolicy: TEST_IDS, allowedOrigins: [app.origin], maxTurnsPerBranch: 1, maxAssets: 1,
+      ...(repoDir ? { repoDir } : {}), personaLedger: ledger, credentialProvenance: new CredentialProvenanceStore(),
+      transport: async req => {
+        if (req.arm === 'setup') setupSent.push(req)
+        const qs = req.query ? `${req.path.includes('?') ? '&' : '?'}${new URLSearchParams(req.query as Record<string, string>).toString()}` : ''
+        const res = await fetch(`${app.origin}${req.path}${qs}`, { method: req.method, headers: { ...req.headers, authorization: `Bearer ${TOKENS[req.principalId ?? ''] ?? 'none'}` }, ...(req.body !== undefined ? { body: req.body } : {}) })
+        return { status: res.status, exchangeId: `ex_${randomBytes(4).toString('hex')}`, bodyText: await res.text(), headers: Object.fromEntries(res.headers.entries()) }
+      },
+      verifier: async () => ({ verified: false, reason: 'not reproduced' }),
+      // The run's single turn driver: the Stage 0.5 seeder session is told apart only by its branch id.
+      turnDriver: async req => { seen.push(req); return req.branchId === 'world_seeder' ? flash(req.turn, resultsOf(req)) : [act({ tool: 'complete', summary: 'done' })] },
+      onTurn: rec => turns.push(rec), onEvent: (kind, _message, detail) => events.push({ kind, detail }),
+    })
+    return { result, seen, turns, events, setupSent, ledger }
+  } finally { if (repoDir) rmSync(repoDir, { recursive: true, force: true }) }
+}
+
+test('coordinator wiring: KOVO_V11_WORLD_BUILDER scan runs the Flash seeder through the run turn driver (durable turns, WorldState, ledger)', async () => {
+  const app = await startApp()
+  try {
+    const { result, seen, turns, events, setupSent, ledger } = await runCoordinator(app, { worldBuilderEnabled: true })
+    const seederReqs = seen.filter(r => r.branchId === 'world_seeder')
+    assert.equal(seederReqs.length, 6, 'the coordinator passes its turnDriver into materializeDomainState -> runFlashWorldSeeder')
+    assert.ok(seederReqs.every(r => r.toolNames.includes('mint_canary') && r.toolNames.includes('inspect_exchange')), 'seeder vocabulary offered')
+    const world = result.world
+    assert.ok(world, 'world materialized'); assert.deepEqual(world.flashSeeder, { status: 'seeded', turnsUsed: 6, fault: null })
+    assert.deepEqual(world.appTenants.map(t => [t.principalId, t.appTenantId, t.source]).sort(), [['alice', app.ws.alice, 'flash_seeder'], ['bob', app.ws.bob, 'flash_seeder']])
+    assert.equal(world.canaryDag.length, 2)
+    for (const node of world.canaryDag) assert.ok(ledger.query({ ownerPersona: node.ownerPrincipalId }).some(e => e.resourceId === node.resourceId && e.canaryMarker === node.tenancyCanary), 'coordinator persona ledger receives attested victim objects')
+    // Source hooks: the white-box repo reached the seeder (read_source answered from the repo, not NO_REPO).
+    const toolOut = seederReqs.at(-1)!.messages.filter(m => m.role === 'tool').map(m => m.content).join('\n')
+    assert.ok(toolOut.includes('noteRouter') && !toolOut.includes('NO_REPO'), 'repoDir forwarded to the seeder')
+    // Durable transcript parity: every seeder turn is counted and recorded (turnsUsed > 0 => durable turns > 0).
+    const seederTurns = turns.filter(t => t.branchId === 'world_seeder')
+    assert.equal(seederTurns.length, 6); assert.ok(result.turnsExecuted >= 6)
+    const seederResults = seederTurns.flatMap(t => t.entries).map(e => JSON.parse(e.result) as { handledBy?: string })
+    assert.ok(seederResults.length > 0 && seederResults.every(r => r.handledBy === 'world_seeder'), 'seeder turns are labeled world_seeder, never lead_market')
+    assert.ok(setupSent.length > 0 && setupSent.every(r => TEST_IDS.includes(r.principalId ?? '')), 'seeder setup traffic is arm=setup, test principals only')
+    const ev = events.find(e => e.kind === 'world_builder')
+    assert.deepEqual(ev && [ev.detail.flashSeederStatus, ev.detail.flashSeederTurns, ev.detail.appTenants], ['seeded', 6, 2])
+  } finally { await app.close() }
+})
+
+test('coordinator wiring: flag OFF or black-box never invokes the Flash seeder (default-OFF, zero setup traffic, zero seeder turns)', async () => {
+  const app = await startApp()
+  try {
+    const off = await runCoordinator(app, { worldBuilderEnabled: false })
+    assert.equal(off.result.world, undefined); assert.equal(off.setupSent.length, 0)
+    assert.equal(off.seen.some(r => r.branchId === 'world_seeder'), false)
+    const blackBox = await runCoordinator(app, { worldBuilderEnabled: true, whiteBox: false })
+    assert.equal(blackBox.result.world?.skippedReason, 'no_manifest'); assert.equal(blackBox.result.world?.flashSeeder, undefined)
+    assert.equal(blackBox.setupSent.length, 0); assert.equal(blackBox.seen.some(r => r.branchId === 'world_seeder'), false)
+  } finally { await app.close() }
 })

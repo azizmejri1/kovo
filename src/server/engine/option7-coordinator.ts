@@ -167,9 +167,9 @@ const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burs
 const ORACLE_TOOL_NAMES: readonly string[] = ['mint_canary', 'check_canary', 'browser_verify', 'submit_verify_script', 'code_graph']
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source'], REPO_BASH_TOOL_NAMES: readonly string[] = [...WHITEBOX_TOOL_NAMES, 'repo_bash']
 const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
-const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation', WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }, LEAD_MARKET_TURN_RESULT = '{"ok":true,"handledBy":"lead_market"}'
-/** Tools outside a lead-market turn's offered vocabulary are never executed; the durable transcript must say so, never a fabricated success. */
-const leadMarketNotOfferedResult = (tool: string): string => JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy: 'lead_market', detail: `${tool.slice(0, 64)} is not offered on this lead-market turn; it was ignored and not executed` })
+const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation', WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }
+/** Tools outside a host-handled (lead-market / world-seeder) turn's offered vocabulary are never executed; the durable transcript must say so, never a fabricated success. */
+const notOfferedResult = (tool: string, handledBy: HostTurnOwner): string => JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy, detail: `${tool.slice(0, 64)} is not offered on this ${handledBy.replace('_', '-')} turn; it was ignored and not executed` }); type HostTurnOwner = 'lead_market' | 'world_seeder'
 /** Per-asset live activity; `origins` = canonical HTTP origins any of the asset's branches recorded an exchange on (origin-coverage frontier). */
 type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]; missingFacts: string[]; origins: Set<string> }
 const canonicalOrigin = (raw: unknown): string | null => { if (typeof raw !== 'string') return null; try { const o = new URL(raw.trim()).origin.toLowerCase(); return o.startsWith('http://') || o.startsWith('https://') ? o : null } catch { return null } }
@@ -741,10 +741,10 @@ class Option7Engine implements Option7ToolContext {
   }
   /** A driver throw (every provider failed) may already be billed: persist a `turn_error` row, then rethrow (turnsUsed > 0 => durable turns > 0). */
   private async durableTurn(at: { assetId: string; branchId: string; turn: number }, run: () => Promise<readonly InvestigatorAction[]>): Promise<readonly InvestigatorAction[]> { try { return await run() } catch (err) { this.emitTurn({ ...at, turnsExecuted: this.counts.turnsExecuted + ++this.failedTurns, entries: [failedTurnEntry(`call_${++this.callSeq}`, err)] }, undefined); throw err } }
-  /** Lead-market hunter / specialist / proof-synthesizer LLM turns count in `turnsExecuted` and reach `onTurn`, so turnsUsed > 0 => durable transcript turns > 0. */
-  private recordedLeadMarketDriver(driver: Option7TurnDriver): Option7TurnDriver {
+  /** Lead-market hunter / specialist / proof-synthesizer and Stage 0.5 Flash world-seeder LLM turns count in `turnsExecuted` and reach `onTurn`, so turnsUsed > 0 => durable transcript turns > 0. */
+  private recordedLeadMarketDriver(driver: Option7TurnDriver, handledBy: HostTurnOwner = 'lead_market'): Option7TurnDriver {
     return async req => {
-      const actions = await this.durableTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }, () => driver({ ...req, messages: this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset) })), turnsExecuted = ++this.counts.turnsExecuted + this.failedTurns, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, req.toolNames.includes(tool) ? LEAD_MARKET_TURN_RESULT : leadMarketNotOfferedResult(tool)) })
+      const actions = await this.durableTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }, () => driver({ ...req, messages: this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset) })), turnsExecuted = ++this.counts.turnsExecuted + this.failedTurns, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, req.toolNames.includes(tool) ? JSON.stringify({ ok: true, handledBy }) : notOfferedResult(tool, handledBy)) })
       this.emitTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, turnsExecuted, entries }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE); return actions
     }
   }
@@ -755,16 +755,16 @@ class Option7Engine implements Option7ToolContext {
     try {
       this.worldResult = await materializeDomainState({
         manifest, routes: this.liveRoutes, principals: this.deps.principals, testPrincipalIds: this.allowedPrincipalIds(), allowedOrigins: this.allowedOrigins,
-        provenance: this.credentialProvenance, ...(this.deps.signal ? { signal: this.deps.signal } : {}), shouldStop: () => this.checkStopReason(),
+        provenance: this.credentialProvenance, ...(this.deps.signal ? { signal: this.deps.signal } : {}), shouldStop: () => this.checkStopReason(), ...(this.deps.personaLedger ? { personaLedger: this.deps.personaLedger } : {}), // Rail 2 (Flash seeder, white-box like Stage 0.5 itself): the run's own driver, durably recorded, + the repo for read_source/grep_source
+        ...(this.hasSourceTools ? { flashSeeder: { turnDriver: this.recordedLeadMarketDriver(this.deps.turnDriver ?? (req => this.modelTurn(systemOf(req.messages), req.messages)), 'world_seeder'), repoDir: this.deps.repoDir! } } : {}),
         onCredential: s => { const cap = this.adoptWorldCredential(s); if (cap) adopted.push(`- capability cap:${cap} -> persona ${s.personaId} (owner ${s.ownerPrincipalId}, tenant ${s.tenantId})`); return cap }, // materializer binds `cap:<id>` on the provenance entry
         transport: async req => { // setup-arm traffic: host-private raw capture, never recorded as evidence exchanges
           const res = await this.deps.transport({ ...req }), raw = RAW_CAPTURES.get(res), body = raw?.body ?? res.bodyText, headers = raw?.headers ?? res.headers
           return { status: res.status, exchangeId: res.exchangeId, ...(body !== undefined ? { bodyText: body } : {}), ...(headers ? { headers } : {}) }
         } })
     } catch (err) { if (isRunStopError(this, err)) throw err; this.notes.push(`world builder failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`); return }
-    const w = this.worldResult, digest = renderMaterializedWorldDigest(w)
-    this.worldDigest = digest && adopted.length > 0 ? `${digest}\n${adopted.join('\n')}` : digest
-    const detail = { personas: w.personas.length, canaryNodes: w.canaryDag.length, derivedCredentials: w.derivedCredentials.length, unsynthesizable: w.diagnostics.length, setupRequests: w.setupExchanges.length, ...(w.skippedReason ? { skippedReason: w.skippedReason } : {}), ...(w.stopReason ? { stopReason: w.stopReason } : {}) }
+    const w = this.worldResult, digest = renderMaterializedWorldDigest(w); this.worldDigest = digest && adopted.length > 0 ? `${digest}\n${adopted.join('\n')}` : digest
+    const detail = { personas: w.personas.length, canaryNodes: w.canaryDag.length, derivedCredentials: w.derivedCredentials.length, appTenants: w.appTenants.length, unsynthesizable: w.diagnostics.length, setupRequests: w.setupExchanges.length, ...(w.skippedReason ? { skippedReason: w.skippedReason } : {}), ...(w.stopReason ? { stopReason: w.stopReason } : {}), ...(w.flashSeeder ? { flashSeederStatus: w.flashSeeder.status, flashSeederTurns: w.flashSeeder.turnsUsed, ...(w.flashSeeder.fault ? { flashSeederFault: w.flashSeeder.fault.reasonCode } : {}) } : {}) }
     this.notes.push(`world builder: ${Object.entries(detail).map(([k, v]) => `${k}=${v}`).join(' ')}`); this.deps.onEvent?.('world_builder', 'Stage 0.5 World Builder materialized setup state', detail)
   }
   private adoptWorldCredential(s: WorldCredentialSecret): string | null {
