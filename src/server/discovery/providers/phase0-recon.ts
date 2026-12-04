@@ -27,6 +27,10 @@ import type {
   ServiceOriginMapping,
 } from '../graph/program-graph.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
+import { operationLedgerForRun } from '../../boundary/ledger/operation-ledger.ts'
+import { accessKey, privilegeReasons } from '../explorer/access-verdict.ts'
+import { persistLedgerFold } from '../explorer/ledger-fold.ts'
+import { SpaStateExplorer, spaExplorerEnabled } from '../explorer/spa-state-explorer.ts'
 import { operationSuffixOf, transportPathOf } from '../graph/nest-graphql-resolvers.ts'; import { operationSuffixOfTemplate } from '../../core/url/operation-suffix.ts'; import { collectVacuousGuardNames, isVacuousGuardLabel } from '../audit/guard-body-liveness.ts'
 import { enumerateWorkspaceFiles, selectWorkspaceFiles, workspaceEnumerationCeiling } from '../workspace-file-budget.ts'
 import { resolvePhase0RequestTimeoutMs } from './phase0-timeout.ts'
@@ -274,6 +278,9 @@ export interface CrawlStateGraphResult {
   crawlPaged?: PagedReadMetric
   /** Structured SPA route summaries (route -> intercepted API calls + persona role gating). */
   spaRoutes?: RuntimeSpaRoute[]
+  /** C14 (`KOVO_V12_SPA_EXPLORER`): paired-differential `role_restricted` keys + novelty-explorer termination telemetry. */
+  roleRestrictedKeys?: string[]
+  spaExplorer?: { statesExplored: number; starvedPersonas: number }
 }
 
 export interface StaticExtractedRoute {
@@ -5249,11 +5256,9 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     }
 
     /** Track which role personas can reach an endpoint (merged after all passes). */
-    const phase0Visibility = new Map<string, Set<string>>()
+    const phase0Visibility = new Map<string, Set<string>>(), pairedRoleKeys = spaExplorerEnabled() ? new Set<string>() : null
     const tagVisibility = (method: string, rawPath: string, who: string): void => {
-      const bare = rawPath.split('?')[0] || '/'
-      const tmpl = normalizeDiscoveryTemplate(bare)
-      const key = `${method.toUpperCase()} ${tmpl}`
+      const key = accessKey(method, rawPath)
       const set = phase0Visibility.get(key) ?? new Set<string>()
       set.add(who)
       phase0Visibility.set(key, set)
@@ -6476,6 +6481,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
             endpointsDiscovered += crawlRes.endpointsDiscovered
             paramsDiscovered += crawlRes.paramsDiscovered
             routeMapEndpoints += crawlRes.routeMapEndpoints ?? 0
+            for (const key of crawlRes.roleRestrictedKeys ?? []) pairedRoleKeys?.add(key)
             for (const [key, personas] of Object.entries(crawlRes.visibleToPersonas ?? {})) {
               const set = phase0Visibility.get(key) ?? new Set<string>()
               for (const handle of personas) set.add(handle)
@@ -6762,9 +6768,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       for (const handle of personas) merged.add(handle)
       visibleToPersonasUnion.set(key, merged)
       const rolePersonas = personas.filter(handle => handle !== 'anonymous')
-      const reasons: string[] = []
-      if (isPrivilegedPathTemplate(pathTemplate)) reasons.push('privileged_path')
-      if (rolePersonas.length > 0 && !personas.includes('anonymous') && personas.length > 1) reasons.push('role_restricted')
+      const reasons = privilegeReasons({ key, personas, privilegedPath: isPrivilegedPathTemplate(pathTemplate), minPersonas: 2, paired: pairedRoleKeys })
       if (reasons.length === 0) continue
       const entryKey = `${method} ${pathTemplate}`
       if (!privilegedSurface.some(entry => `${entry.method} ${entry.pathTemplate}` === entryKey)) {
@@ -7184,9 +7188,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
   }
 
   const tagVisibility = (method: string, rawPath: string, who: string): void => {
-    const bare = rawPath.split('?')[0] || '/'
-    const tmpl = normalizeDiscoveryTemplate(bare)
-    const key = `${method.toUpperCase()} ${tmpl}`
+    const key = accessKey(method, rawPath)
     const set = visibility.get(key) ?? new Set<string>()
     set.add(who)
     visibility.set(key, set)
@@ -7228,6 +7230,10 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
     }
   }
 
+  const explorer = new SpaStateExplorer({
+    origin: normalizedOrigin, enabled: spaExplorerEnabled(), maxDepth, ledgerRows: () => operationLedgerForRun(runId).snapshot().rows,
+    clean: raw => { const clean = sanitizePathCandidate(raw, normalizedOrigin); return clean && !STATIC_ASSET_RE.test(clean) ? clean : null },
+  })
   for (let personaIndex = 0; personaIndex < personaList.length; personaIndex += 1) {
     const persona = personaList[personaIndex]
     if (signal.aborted) {
@@ -7240,9 +7246,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
       break
     }
 
-    const queue: Array<{ pathAndQuery: string; depth: number }> = [{ pathAndQuery: '/', depth: 0 }]
-    const visitedForPersona = new Set<string>()
-    const templateVisits = new Map<string, number>()
+    explorer.beginPersona(persona)
     let personaPages = 0
     // Fair per-persona share: no single persona may consume the whole page budget, otherwise the
     // admin/privileged pass never runs and the persona union collapses to persona[0].
@@ -7258,7 +7262,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
     if (params.budgetRemaining !== undefined && pagesVisited >= effectiveMaxPages) break
 
     let personaTouched = false
-    while (queue.length > 0 && personaPages < personaPageCap) {
+    while (personaPages < personaPageCap) {
       if (params.budgetRemaining !== undefined && pagesVisited >= effectiveMaxPages) break
       if (signal.aborted) {
         stoppedReason = 'aborted'
@@ -7268,15 +7272,9 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
         stoppedReason = 'scope_revoked'
         break
       }
-      const next = queue.shift()!
-      const dedupeKey = next.pathAndQuery
-      if (visitedForPersona.has(dedupeKey)) continue
-      visitedForPersona.add(dedupeKey)
-      // Cap repeated instances of one normalized route template (pagination/item loops).
-      const routeTemplateKey = normalizeRouteTemplate(next.pathAndQuery)
-      const templateCount = templateVisits.get(routeTemplateKey) ?? 0
-      if (templateCount >= 2) continue
-      templateVisits.set(routeTemplateKey, templateCount + 1)
+      // Single frontier: exact-URL dedupe + route-template caps (legacy) or novelty-driven UI states (C14).
+      const next = explorer.next()
+      if (!next) break
 
       const who = persona ?? 'anonymous'
       let visit
@@ -7536,12 +7534,8 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
       }
 
       // Enqueue same-origin links strictly within maxDepth
-      if (next.depth < maxDepth) {
-        const enqueuePath = (rawPath: string) => {
-          const clean = sanitizePathCandidate(rawPath, normalizedOrigin)
-          if (!clean || STATIC_ASSET_RE.test(clean)) return
-          if (!visitedForPersona.has(clean)) queue.push({ pathAndQuery: clean, depth: next.depth + 1 })
-        }
+      if (explorer.observe(next, visit) && next.depth < maxDepth) {
+        const enqueuePath = (rawPath: string) => explorer.enqueue(rawPath, next.depth + 1)
         for (const href of visit.links) enqueuePath(href)
         // JSON navigation/detail responses: follow HATEOAS links and walk collection ids into the
         // templated detail routes the same documents advertise.
@@ -7572,6 +7566,9 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
     }
   }
 
+  // C14 (flag ON): SPA operations fold onto their TRUE origin (API-only origins included); `role_restricted` needs a paired proof.
+  const ledgerFold = explorer.ledgerFold(), pairedRoleKeys = explorer.roleRestrictedKeys()
+  if (ledgerFold) endpointsDiscovered += persistLedgerFold(ledgerFold, { storage, runId, scopeRevision, source: 'spa_crawl', canRead: o => grant.canRead(o), riskScore: scoreEndpointRisk }).endpoints
   const visibleToPersonas: Record<string, string[]> = {}
   for (const [key, set] of visibility) {
     const spaceAt = key.indexOf(' ')
@@ -7580,9 +7577,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
     const personas = [...set].sort()
     visibleToPersonas[key] = personas
     const rolePersonas = personas.filter(handle => handle !== 'anonymous')
-    const reasons: string[] = []
-    if (isPrivilegedPathTemplate(pathTemplate)) reasons.push('privileged_path')
-    if (rolePersonas.length > 0 && !personas.includes('anonymous')) reasons.push('role_restricted')
+    const reasons = privilegeReasons({ key, personas, privilegedPath: isPrivilegedPathTemplate(pathTemplate), minPersonas: 1, paired: pairedRoleKeys })
     if (reasons.length === 0) continue
     privilegedByKey.set(key, { method, pathTemplate, personas, reason: reasons.join('+') })
     try {
@@ -7625,7 +7620,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
     const personas = [...entry.personas]
     const rolePersonas = personas.filter(p => p !== 'anonymous')
     const requiredRoles: string[] = []
-    if (rolePersonas.length > 0 && !personas.includes('anonymous')) {
+    if (privilegeReasons({ key: accessKey('GET', pagePath), personas, privilegedPath: false, minPersonas: 1, paired: pairedRoleKeys }).length > 0) {
       for (const handle of rolePersonas) requiredRoles.push(handle)
     } else if (isPrivilegedPathTemplate(pagePath)) {
       requiredRoles.push('admin')
@@ -7653,6 +7648,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
     ...(crawlPagedMetric.reads > 0 ? { crawlPaged: { ...crawlPagedMetric } } : {}),
     ...(privilegedEndpoints.length > 0 ? { privilegedEndpoints } : {}),
     ...(spaRoutes.length > 0 ? { spaRoutes } : {}),
+    ...(pairedRoleKeys ? { roleRestrictedKeys: [...pairedRoleKeys].sort(), spaExplorer: explorer.summary() } : {}),
     ...(stoppedReason ? { stoppedReason } : {}),
   }
 }
