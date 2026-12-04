@@ -33,6 +33,7 @@ import { extractPolicyModel, type MissingRoleGuardLead } from '../discovery/audi
 import { buildHostRolePremisesFromPolicy, buildMinimalTenancyReplaySpec, mintTenancyCanaryIntoLedger, registerBaselineIdsFromExchange, seedHostMintLedgerFromGrant, selectSecondaryTenancyOracle, type HostCanaryMintRecord, type IntraTenantRolePremise, type LiveTenancyOracleId, type VerifyChainOracleHints, type VerifyChainPreflightRejectEvent, type VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
 import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import { adjudicateTranscript } from '../verify/adjudicator/transcript-adjudicator.ts'
+import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { persistMatrixTenancyFinding, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import { loadRuntimeServerActionsFromStorage } from './probing-helpers.ts'
 import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../verify/rpc/verify-rpc.ts'
@@ -647,15 +648,16 @@ export function createV9KernelVerifier(
           kernelRan = true
           const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
           const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
-          if (proof.verdict.confirmed && (comp || single)) {
-            const receiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : toSingleReceiptRow(single!.receipt, single!.verification)
-            const reason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
-            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets, coverage, terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.requestHeaders, transcript: replayTranscriptExchangesOf(proof) })
+          const adj = comp || single ? null : adjudicateScriptProofTranscript({ proof, runId: run.id, personas: grant.personas ?? new Map(), vulnClassHint: vulnClass, ...(opts ?? {}) }) // same seam as submit_verify_script
+          if ((proof.verdict.confirmed && (comp || single)) || (adj?.confirmed && adj.receiptRow)) {
+            const receiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : single ? toSingleReceiptRow(single.receipt, single.verification) : adj!.receiptRow!
+            const reason = comp?.verification.reason ?? single?.verification.reason ?? adj?.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
+            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? adj?.vulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets, coverage, terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.requestHeaders, transcript: replayTranscriptExchangesOf(proof) })
             metrics.confirmedPersisted += 1; scriptReason = reason
-            return finish(true, reason, { findingId, kernelConfirmed: true, composite: Boolean(comp) })
+            return finish(true, reason, { findingId, kernelConfirmed: true, composite: Boolean(comp), ...(adj ? { adjudicated: adj.trigger } : {}) })
           }
-          scriptReason = proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
-          kernelVerdict = { reason: proof.verdict.reason, rejectedBy: proof.verdict.rejectedBy, compositeFailedStage: proof.compositeReceipt?.verification.failedStage ?? null }
+          scriptReason = adj?.reason ?? proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
+          const adjCodes = adj ? scriptAdjudicationRejectCodes(adj) : null; kernelVerdict = adjCodes ? { reason: adjCodes.failedStage, rejectedBy: adjCodes.rejectedBy, compositeFailedStage: null } : { reason: proof.verdict.reason, rejectedBy: proof.verdict.rejectedBy, compositeFailedStage: proof.compositeReceipt?.verification.failedStage ?? null }
         } catch (err) {
           if (err instanceof BudgetExceededError || host.signal.aborted) throw err
           scriptReason = `script proof error: ${err instanceof Error ? err.message : String(err)}`; gap = 'v9_kernel_script_error'
