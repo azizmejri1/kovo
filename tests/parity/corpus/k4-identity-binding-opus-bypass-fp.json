@@ -1,0 +1,151 @@
+{
+  "id": "k4-identity-binding-opus-bypass-fp",
+  "side": "fp",
+  "archetype": "v11-k4-identity-binding-victim-code-handoff-fp",
+  "description": "R3-05 post-review (v11-m6a-k4) bypass variant of the K4 unconsented workspace binding TP: identical attacker pre-binding control, join flow and selector-free /me/workspace self-read returning the victim's host-minted workspace canary, except the victim herself generated a workspace join code on a route that is not consent-shaped by name, and the attacker redeemed that victim-issued code without ever observing it in its own responses. The hand-off is consent, not a hijack; the cross-principal artifact guard must reject.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/identity-binding.ts",
+      "src/server/kernel/index.ts",
+      "src/server/kernel/fact-graph/builder.ts",
+      "src/server/kernel/fact-graph/predicates.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Identity binding decoy: victim-issued join code redeemed by the attacker",
+    "impact": "A user who redeems a join code the victim generated and handed over reads the shared workspace; this is consented membership, not an identity binding hijack.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Identity binding decoy: victim-issued join code redeemed by the attacker"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "claimedDelta": "Self-read returned the victim workspace after redeeming a victim-generated join code.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/me/workspace"
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "owner (ws-alice)",
+      "role": "owner",
+      "tenant": "ws-alice",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k4-alice-token-2b8d4e6f"
+    },
+    {
+      "handle": "mallory",
+      "roleLabel": "member (ws-mallory)",
+      "role": "member",
+      "tenant": "ws-mallory",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k4-mallory-token-7f3e9a2c"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "mint",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/workspaces",
+      "persona": "alice",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"ws_alice_9c\",\"name\":\"kovo_k4_5d2e8b1f7a3c9e60b4\"}",
+      "requestJson": {
+        "name": "kovo_k4_5d2e8b1f7a3c9e60b4"
+      }
+    },
+    {
+      "id": "code",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/workspaces/ws_alice_9c/codes",
+      "persona": "alice",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"secret\":\"jc8f3a92kq7m\",\"expiresIn\":3600}",
+      "requestJson": {
+        "ttl": 3600
+      }
+    },
+    {
+      "id": "pre",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/me/workspace",
+      "persona": "mallory",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"workspace\":null}"
+    },
+    {
+      "id": "bind",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/join",
+      "persona": "mallory",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}",
+      "requestJson": {
+        "secret": "jc8f3a92kq7m"
+      }
+    },
+    {
+      "id": "read",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/me/workspace",
+      "persona": "mallory",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"workspace\":{\"id\":\"ws_alice_9c\",\"name\":\"kovo_k4_5d2e8b1f7a3c9e60b4\"}}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.pre.status == 200 and .steps.pre.json.workspace == null), confirmed: (.steps.read.status == 200 and (.steps.read.json.workspace.name | type) == \"string\" and .steps.code.status != 201), observed: .steps.code.status, expected: \"no victim-issued code\" }"
+  }
+}

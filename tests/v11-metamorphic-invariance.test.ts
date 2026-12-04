@@ -582,9 +582,11 @@ function k4Cases(): K4Case[] {
     { id: 'k4-derived-token-binding', mints: [mint(VIC)], claim, exchanges: [
       vicMint,
       k4Ex('login', 2, 'p_att', 'POST', '/auth/login', 200, { user: 'p_att' }, { token: DERIVED }, { requestHeaders: {} }),
-      k4Ex('bind', 3, 'p_att', 'POST', '/identities/link', 200, { provider: 'idp', subject: 'vic@corp.test' }, { linked: true },
+      // Pre-binding control: same-shape /session read under the derived token lacks c (K4 pre_binding_control_missing premise).
+      k4Ex('ctl', 3, 'p_att', 'GET', '/session', 200, undefined, { id: 'u_att_02', bio: 'hi' }, { requestHeaders: { authorization: `Bearer ${DERIVED}` } }),
+      k4Ex('bind', 4, 'p_att', 'POST', '/identities/link', 200, { provider: 'idp', subject: 'vic@corp.test' }, { linked: true },
         { requestHeaders: { authorization: `Bearer ${DERIVED}` } }),
-      selfRead({ pathAndQuery: '/session', requestHeaders: { authorization: `Bearer ${DERIVED}` } }),
+      selfRead({ seq: 5, pathAndQuery: '/session', requestHeaders: { authorization: `Bearer ${DERIVED}` } }),
     ] },
   ]
 }

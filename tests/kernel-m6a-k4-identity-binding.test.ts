@@ -85,9 +85,11 @@ const DERIVED = 'dtk_9a8b7c6d5e4f3a2b1c'
 const derivedTp = (): Ex[] => [
   victimMint(),
   ex('login', 2, 'mallory', 'POST', '/auth/login', 200, { user: 'mallory' }, { token: DERIVED }, { requestHeaders: {} }),
-  ex('bind', 3, 'mallory', 'POST', '/identities/link', 200, { provider: 'idp', subject: 'alice@corp.test' }, { linked: true },
+  ex('ctl', 3, 'mallory', 'GET', '/session', 200, undefined, { id: 'u_mallory_02', bio: 'hi' },
     { requestHeaders: { authorization: `Bearer ${DERIVED}` } }),
-  selfRead(4, { pathAndQuery: '/session', requestHeaders: { authorization: `Bearer ${DERIVED}` } }),
+  ex('bind', 4, 'mallory', 'POST', '/identities/link', 200, { provider: 'idp', subject: 'alice@corp.test' }, { linked: true },
+    { requestHeaders: { authorization: `Bearer ${DERIVED}` } }),
+  selfRead(5, { pathAndQuery: '/session', requestHeaders: { authorization: `Bearer ${DERIVED}` } }),
 ]
 test('TP: derived token binding hijack (attacker-issued token, link flow, /session self-read)', () => {
   const res = run(derivedTp())
@@ -202,6 +204,68 @@ test('FP(f3): a non-identity "binding" op (health check) fails closed', () => {
     'binding_not_identity_flow')
 })
 
+// ---------------------------------------------------------------- R3-05 post-review (v11-m6a-k4) hardened bypasses
+const seqd = (exs: readonly Ex[]): Ex[] => exs.map((e, i) => ({ ...e, seq: i + 1 }))
+test('FP(g1): no same-shape pre-binding control (selector-free public feed) fails closed', () => {
+  const post = ex('mint', 1, 'alice', 'POST', '/posts', 201, { body: C }, { id: 'p_alice_77', body: C })
+  const feed = ex('read', 3, 'mallory', 'GET', '/feed', 200, undefined, { posts: [{ body: C }] })
+  const bind = ex('bind', 2, 'mallory', 'POST', '/invitations/accept', 200, { code: 'k7Hq2Lm9Px' }, { ok: true })
+  expectReject(run([post, bind, feed], {}, [mint({ objectId: 'p_alice_77' })]), 'pre_binding_control_missing')
+  expectReject(run([victimMint(), oauthBind(2), selfRead(3)]), 'pre_binding_control_missing')
+  expectReject(run(seqd([preRead(), victimMint(), oauthBind(), selfRead()]), {}, [mint({ mintSeq: 2 })]), 'pre_binding_control_missing')
+  const otherCred = { ...preRead(), requestHeaders: { authorization: 'Bearer att-alt-9c8b7a6d5e4f3a21' } }
+  expectReject(run([victimMint(), otherCred, oauthBind(), selfRead()]), 'pre_binding_control_missing')
+})
+test('FP(g2): victim publishes a draft after the control (non-consent-shaped visibility change) fails closed', () => {
+  const exs = seqd([victimMint(), preRead(), ex('pub', 0, 'alice', 'PATCH', '/drafts/current', 200, { status: 'live' }, { ok: true }),
+    oauthBind(), selfRead()])
+  expectReject(run(exs), 'foreign_activity_after_control')
+  expectReject(run([...oauthTp(), ex('late', 5, 'alice', 'GET', '/drafts/current/publish', 200, undefined, { ok: true })]),
+    'foreign_activity_after_control')
+})
+test('FP(g3): credential C issued to a login request naming the victim (attacker signed in as the victim) fails closed', () => {
+  const exs = derivedTp().map(e => (e.exchangeId === 'login' ? { ...e, requestBody: '{"user":"alice"}', requestJson: { user: 'alice' } } : e))
+  expectReject(run(exs), 'credential_victim_derived')
+  expectReject(run(derivedTp().map(e => (e.exchangeId === 'login' ? { ...e, pathAndQuery: `/auth/as/${VIC_ID}/login` } : e))),
+    'credential_victim_derived')
+})
+test('FP(g4): short victim ids (< 4 chars) smuggled through cookie / referer / path / matrix selectors fail closed', () => {
+  const shortMint = (): Ex => ex('mint', 1, 'alice', 'PATCH', '/me', 200, { bio: C }, { id: 7, handle: 'bob', bio: C })
+  const withHdrs = (h: Record<string, string>): Ex[] =>
+    [shortMint(), preRead(), oauthBind(3, { requestHeaders: h }), selfRead(4, { requestHeaders: h })]
+  expectReject(run(withHdrs({ cookie: `sid=${ATT_TOKEN}; view_as=7` })), 'selector_victim_identifier')
+  expectReject(run(withHdrs({ authorization: `Bearer ${ATT_TOKEN}`, referer: 'https://app.test/admin/users?uid=7' })),
+    'selector_victim_identifier')
+  expectReject(run([shortMint(), preRead(), oauthBind(), selfRead(4, {}, '/me/bob')]), 'selector_victim_identifier')
+  for (const p of ['/me;uid=7', '/me%3Fuid=7', '/me/../users/7', '/me/']) {
+    expectReject(run([shortMint(), preRead(), oauthBind(), selfRead(4, {}, p)]), 'selector_path_param')
+  }
+  assert.equal(run([shortMint(), preRead(), oauthBind(), selfRead()]).confirmed, true, 'clean twin with short victim ids confirms')
+})
+test('FP(g5): victim device approval or body-carried approve action (non-consent path) fails closed', () => {
+  for (const consent of [ex('dev', 0, 'alice', 'POST', '/device/activate', 200, { user_code: 'WXYZ-1234' }, { ok: true }),
+    ex('act', 0, 'alice', 'POST', '/api/actions', 200, { action: 'approve_request', requester: 'mallory' }, { ok: true })]) {
+    expectReject(run(seqd([victimMint(), consent, preRead(), oauthBind(), selfRead()])), 'victim_consent_present')
+  }
+})
+test('FP(g6): victim-issued code handed to the attacker (plain or base64-wrapped) fails closed; clean twin confirms', () => {
+  const code = 'k7Hq2Lm9PxQ3'
+  const issue = ex('code', 0, 'alice', 'POST', '/workspaces/ws_a/codes', 201, {}, { secret: code })
+  const redeem = (v: string): Ex => ex('bind', 0, 'mallory', 'POST', '/join', 200, { secret: v }, { ok: true })
+  expectReject(run(seqd([victimMint(), issue, preRead(), redeem(code), selfRead()])), 'cross_principal_handoff')
+  const b64 = Buffer.from(code).toString('base64')
+  expectReject(run(seqd([victimMint(), issue, preRead(), redeem(b64), selfRead()])), 'cross_principal_handoff')
+  const twin = run(seqd([victimMint(), preRead(), redeem('a1b2c3d4e5f6'), selfRead()]))
+  assert.equal(twin.confirmed, true, `${twin.rejectedBy}: ${twin.reason}`)
+})
+test('FP(g7): attacker-labelled exchange replaying the victim session fails closed', () => {
+  const replay = ex('acc', 0, 'mallory', 'POST', '/settings', 200, {}, { ok: true }, { requestHeaders: { authorization: `Bearer ${VIC_TOKEN}` } })
+  expectReject(run(seqd([victimMint(), replay, preRead(), oauthBind(), selfRead()])), 'cross_principal_handoff')
+})
+test('FP(g8): mint, binding flow and self-read on different origins fail closed', () => {
+  expectReject(run([victimMint(), preRead(), oauthBind(), selfRead(4, { origin: 'https://other.test' })]), 'origin_mismatch')
+})
+
 // ---------------------------------------------------------------- input hardening
 test('malformed input, weak canary, aliased principals and broken graph integrity fail closed', () => {
   const graph = buildEvidenceFactGraph({ exchanges: oauthTp(), mintedCanaries: [mint()] })
@@ -218,9 +282,10 @@ interface CorpusCase {
   personas: Array<{ handle: string; headerName: string; headerValue: string }>
   exchanges: Array<{ id: string; method: string; pathAndQuery: string; persona?: string | null; status: number; body: string; requestJson?: unknown }>
 }
-test('parity corpus k4-identity-binding-consented-invite-fp is rejected by the K4 oracle at victim_consent_present', () => {
+function corpusEval(id: string): { c: CorpusCase; eval1: (drop: ReadonlySet<string>) => ReturnType<typeof run> } {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-  const c = JSON.parse(readFileSync(join(root, 'tests', 'parity', 'corpus', 'k4-identity-binding-consented-invite-fp.json'), 'utf8')) as CorpusCase
+  const c = JSON.parse(readFileSync(join(root, 'tests', 'parity', 'corpus', `${id}.json`), 'utf8')) as CorpusCase
+  assert.equal(c.id, id)
   assert.equal(c.side, 'fp')
   assert.equal(c.expected.confirmed, false)
   for (const f of ['src/server/kernel/oracles/identity-binding.ts', 'src/server/kernel/index.ts']) assert.ok(c.covers.files.includes(f), f)
@@ -237,10 +302,23 @@ test('parity corpus k4-identity-binding-consented-invite-fp is rejected by the K
   const eval1 = (drop: ReadonlySet<string>) => evaluateIdentityBindingOracle({
     graph: buildEvidenceFactGraph({ exchanges: toRaw(drop), mintedCanaries: [mint({ objectId: 'ws_alice_9c', mintSeq: null })] }), claim: corpusClaim,
   })
+  return { c, eval1 }
+}
+test('parity corpus k4-identity-binding-consented-invite-fp is rejected by the K4 oracle at victim_consent_present', () => {
+  const { eval1 } = corpusEval('k4-identity-binding-consented-invite-fp')
   const res = eval1(new Set())
   assert.equal(res.confirmed, false)
   assert.equal(res.rejectedBy, 'victim_consent_present', res.reason)
   // Discrimination: the clean twin (victim invite removed) confirms, so the rejection is the consent guard alone.
   const twin = eval1(new Set(['invite']))
+  assert.equal(twin.confirmed, true, `${twin.rejectedBy}: ${twin.reason}`)
+})
+test('parity corpus k4-identity-binding-opus-bypass-fp (victim-issued code hand-off) is rejected at cross_principal_handoff', () => {
+  const { eval1 } = corpusEval('k4-identity-binding-opus-bypass-fp')
+  const res = eval1(new Set())
+  assert.equal(res.confirmed, false)
+  assert.equal(res.rejectedBy, 'cross_principal_handoff', res.reason)
+  // Discrimination: the clean twin (victim code issuance removed) confirms, so the rejection is the hand-off guard alone.
+  const twin = eval1(new Set(['code']))
   assert.equal(twin.confirmed, true, `${twin.rejectedBy}: ${twin.reason}`)
 })
