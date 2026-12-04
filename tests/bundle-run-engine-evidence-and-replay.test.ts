@@ -1456,7 +1456,7 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
   test('engine: a long branch past the compaction threshold still shows early exchangeIds to the worker', async () => {
     const origin = 'http://127.0.0.1:9'
     const routes: GridRoute[] = [{ routeKey: `${origin} GET /api/items/{id}`, origin, method: 'GET', pathTemplate: '/api/items/{id}', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true }]
-    const TURNS = 13
+    const TURNS = 30 // > DELTA_COMPACT_THRESHOLD (48) / 2 deltas per turn, so the tail folds before the final turn
     let lastSeen: readonly ContextMessage[] = []
     await runOption7V9Engine({
       runId: 'run_gap2_compaction', allowedOrigins: [origin], routes,

@@ -167,7 +167,7 @@ export interface Option7RunResult {
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
 const ORACLE_TOOL_NAMES: readonly string[] = ['mint_canary', 'check_canary', 'browser_verify', 'submit_verify_script', 'code_graph']
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source'], REPO_BASH_TOOL_NAMES: readonly string[] = [...WHITEBOX_TOOL_NAMES, 'repo_bash']
-const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 48 // 48 deltas (~12 turns) before folding: 16 caused 4-turn source-read amnesia
+const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 48 // 48 deltas (~24 turns) before folding: 16 caused source-read amnesia within ~4 reads
 const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation', WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }
 /** Tools outside a host-handled (lead-market / world-seeder) turn's offered vocabulary are never executed; the durable transcript must say so, never a fabricated success. */
 const notOfferedResult = (tool: string, handledBy: HostTurnOwner): string => JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy, detail: `${tool.slice(0, 64)} is not offered on this ${handledBy.replace('_', '-')} turn; it was ignored and not executed` }); type HostTurnOwner = 'lead_market' | 'world_seeder' | 'static_auditor'

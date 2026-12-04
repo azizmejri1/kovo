@@ -325,7 +325,7 @@ describe('NestJS + GraphQL monorepo AST discovery', () => {
     assert.ok(sliced.summary.attached > 0, `expected code slices, got ${JSON.stringify(sliced.summary)}`)
   })
 
-  test('Phase 0 reports astRoutes >= 4 and code_slices_attached > 0, keeping one shared /graphql transport endpoint row', async t => {
+  test('Phase 0 reports astRoutes >= 4 and code_slices_attached > 0, one shared /graphql transport row plus one canonical row per operation', async t => {
     const reposDir = makeTempDir(t, 'kovo-nest-gql-phase0-')
     writeTree(reposDir, monorepoFixture())
     const staticSnapshot = buildStaticWorkspaceSnapshot(reposDir, { maxFiles: SMALL_BUDGET })
@@ -364,7 +364,12 @@ describe('NestJS + GraphQL monorepo AST discovery', () => {
     )
 
     const endpoints = storage.listEndpoints(setup.runId, { limit: 500 })
-    assert.ok(!endpoints.some(ep => ep.pathTemplate.includes('#')), 'operation keys never leak into wire endpoint paths')
+    // C5-P1: each resolver operation keeps its own canonical operation row (never crushed into the transport row) and
+    // never gains top-level params; the shared transport row below stays the wire target for black-box probes.
+    const opRows = endpoints.filter(ep => ep.pathTemplate.includes('#'))
+    assert.ok(opRows.length >= 2 && opRows.every(ep => /^\/graphql#gql:(?:query|mutation):\w+$/.test(ep.pathTemplate)), 'one canonical row per operation')
+    const paramEndpointIds = new Set(storage.listEndpointParams(setup.runId).map(p => p.endpointId))
+    assert.ok(opRows.every(ep => !paramEndpointIds.has(ep.id)), 'operation args never become top-level endpoint params')
     const transport = endpoints.filter(ep => ep.method === 'POST' && ep.pathTemplate === '/graphql')
     assert.equal(transport.length, 1, 'all resolver operations share one /graphql transport row')
     assert.equal(transport[0]!.authRequirement ?? null, null, 'one admin-guarded operation never relabels the shared endpoint')

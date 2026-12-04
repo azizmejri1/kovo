@@ -18,12 +18,6 @@ export function operationSuffixOfTemplate(path: string): string {
   return OPERATION_SUFFIX_RE.exec(path)?.[0] ?? ''
 }
 
-/** Transport path of an operation-keyed template (`/graphql#gql:query:x` -> `/graphql`). */
-export function transportPathOfTemplate(path: string): string {
-  const suffix = operationSuffixOfTemplate(path)
-  return suffix ? path.slice(0, path.indexOf(suffix)) : path
-}
-
 /** URL-shape normalization that keeps the canonical operation suffix: the dedup key for multiplexed endpoints. */
 export function canonicalOperationTemplate(path: string): string {
   return normalizePathTemplate(path) + operationSuffixOfTemplate(path)
