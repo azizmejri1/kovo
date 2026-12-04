@@ -8,6 +8,7 @@
     "files": [
       "src/server/host-fact-log.ts",
       "src/server/oracle-invariants.ts",
+      "src/server/proof-receipt.ts",
       "src/server/verify-claims.ts"
     ],
     "classes": [
