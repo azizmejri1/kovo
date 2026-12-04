@@ -373,9 +373,25 @@ While a multi-stream batch is in flight:
    - P0 item unstarted on a free lease → launch that stream now;
    - P0 blocked only by a lease → park the holder and reclaim the file;
    - acceptance gate unmeasured → start the measurement;
+   - `ACTION LEASE_IDLE_VIOLATION` → pop and dispatch the next `nextQueue` item now ([*Autonomous lease*](#autonomous-lease--non-parking-invariant));
    - otherwise stop with **zero user output** (B2) and go straight back to `swarm_wait` (B1).
-3. Do not invent work to fill the pulse. Silence is a valid result.
+3. Do not invent work to fill the pulse. Silence is a valid result — except under an ACTIVE autonomous lease, whose `nextQueue` is the work.
 4. The in-session reminder is a background `sleep 1800` timer that prints the pulse; relaunch it after each pulse. `consult.sh` stamps `~/.config/kovo/last-consult` (host-side state outside the repo), and the pulse prints **GEMINI CHECK-IN OVERDUE** when it is older than 60 minutes — that is the hard backstop; do not let a long benchmark batch hide it.
+
+### Autonomous Lease & Non-Parking Invariant
+
+When the operator authorizes a timed or goal-boxed autonomous window ("run until 18:00", "keep going until X flips green, cap $40"), the host records it before the first dispatch:
+
+```jsonc
+// ${KOVO_STATE_DIR:-~/.config/kovo}/autonomous-lease.json (host state, outside the repo)
+{ "goal": "...", "untilIso": "<ISO8601>", "spendCapUsd": <n>, "goalMet": false,
+  "nextQueue": ["<bottleneck 1>", "<bottleneck 2>", "<bottleneck 3>"] }
+```
+
+1. **A scorecard never closes a lease.** A milestone scorecard, merge, or status report is a checkpoint, not an end. Only `goalMet: true` (set when the stated goal is met), `now >= untilIso`, budget exhausted (optional `spentUsd >= spendCapUsd`), or a genuine external blocker (optional `"blocker": "<what the operator must do>"`, reported to the user) ends active work.
+2. **No idle parking while the lease is active.** While `now < untilIso` and `goalMet === false`, parking on `swarm_wait` with `0` active workers/benchmarks is **forbidden**. Every pulse (at most 60 minutes apart) runs `scripts/parallel-pulse.sh`; on `ACTION LEASE_IDLE_VIOLATION`, immediately pop the head of `nextQueue` (or the top `kovo-why` reject when the queue is empty), dispatch it, and rewrite the lease file without that item. B1/B2 quiet-wakeup rules do not override this.
+3. **What counts as live.** The pulse counts `worker-registry.json` entries with `status: "running"` and a live PID, files under `${KOVO_STATE_DIR:-~/.config/kovo}/active-jobs/` touched within 2h (touch one per remote/KVM/benchmark job, re-touch it at least every 2h, delete it on completion), and local dispatch/benchmark processes.
+4. **Keep the queue ≥3 deep.** Refill `nextQueue` from triage, consult outcomes, and `kovo-why` rejects as items are dispatched; when the goal is met, set `goalMet: true` in the same turn as the final report.
 
 ## Per-turn room checklist
 
@@ -397,7 +413,8 @@ While a multi-stream batch is in flight:
    `gemini-4-neon-medium` otherwise (routine helpers `inherit`, never `flash`).
 6. Batch in flight? → pulse every ~30 min, consult at each threshold and at least
    hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse)).
-7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1);
+7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1) —
+   never while an autonomous lease is ACTIVE with 0 live workers (dispatch from `nextQueue` instead);
    tell the user only on a merge, failure, decision needed, `exit 42` handoff,
    or user blocker (B2). Parallel dispatches → one `scripts/run-batch.mjs`
    background task; trust its summary lines, skip log files unless a job failed
