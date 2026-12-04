@@ -50,6 +50,7 @@
 #   KOVO_FAST_TEST_BATCH_SIZE=24 ...        # max files per shared batch (default 16)
 #   KOVO_AFFECTED_FIRST=0 ...               # disable affected-first ordering (default on)
 #   KOVO_FAST_TEST_BATCH_SEED=<seed.json>   # batch-classification seed (default scripts/fast-test-timings.json)
+#   bash scripts/run-fast-tests.sh --suites-only --pool                  # 2-box sharding across local + kovo-worker-1 (or KOVO_FAST_TESTS_POOL=1)
 #   bash scripts/run-fast-tests.sh --suites-only --update-timings-seed   # refresh scripts/fast-test-timings.json
 set -uo pipefail
 
@@ -70,7 +71,12 @@ BACKLOG_PATH=""
 PREV_QUARANTINE_PATH=""
 FORBID_KERNEL_VERDICTS=0
 ONLY_FILES=()
+FILES_FROM=""
 UI_MODE="exclude"
+POOL_MODE=0
+if [[ "${KOVO_FAST_TESTS_POOL:-0}" == "1" || "${KOVO_FAST_TESTS_POOL:-}" == "true" ]]; then
+  POOL_MODE=1
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -87,6 +93,10 @@ while [[ $# -gt 0 ]]; do
     --shard=*) SHARD_SPEC="${1#--shard=}"; shift;;
     --file) ONLY_FILES+=("${2:?--file requires a test file path}"); shift 2;;
     --file=*) ONLY_FILES+=("${1#--file=}"); shift;;
+    --files-from) FILES_FROM="${2:?--files-from requires a file path}"; shift 2;;
+    --files-from=*) FILES_FROM="${1#--files-from=}"; shift;;
+    --pool) POOL_MODE=1; shift;;
+    --no-pool) POOL_MODE=0; shift;;
     --json) JSON_OUT=1; shift;;
     --update-timings-seed) UPDATE_TIMINGS_SEED=1; shift;;
     --skip-git-cap-check) SKIP_GIT_CAP_CHECK=1; shift;;
@@ -96,6 +106,18 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
+
+if [[ -n "$FILES_FROM" ]]; then
+  if [[ ! -f "$FILES_FROM" ]]; then
+    echo "FAIL: --files-from file not found: $FILES_FROM" >&2
+    exit 2
+  fi
+  while IFS= read -r _kovo_ff_line || [[ -n "$_kovo_ff_line" ]]; do
+    _kovo_ff_line="${_kovo_ff_line%$'\r'}"
+    [[ -n "$_kovo_ff_line" ]] && ONLY_FILES+=("$_kovo_ff_line")
+  done < "$FILES_FROM"
+  unset _kovo_ff_line
+fi
 
 SHARD_INDEX=""
 SHARD_TOTAL=""
@@ -298,12 +320,14 @@ export FAST_TEST_BATCH_SEED="${KOVO_FAST_TEST_BATCH_SEED:-}"
 export FAST_TEST_UI_MODE="$UI_MODE"
 export FAST_TEST_UI_JOBS="${KOVO_UI_TEST_JOBS:-4}"
 export FAST_TEST_ALLOW_CHROMIUM="${KOVO_FAST_TEST_ALLOW_CHROMIUM:-0}"
+export FAST_TEST_POOL="$POOL_MODE"
 UI_PINNED_JOINED="$(printf '%s\n' "${UI_TIER_PINNED[@]}")"
 export UI_PINNED_JOINED
 
 node --input-type=module <<'EOF'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -988,6 +1012,227 @@ function expectedMs(file) {
 }
 const orderedRunFiles = [...selectedRunFiles].sort((a, b) => expectedMs(b) - expectedMs(a) || a.localeCompare(b))
 const compileCacheDir = (process.env.FAST_TEST_COMPILE_CACHE_DIR || '').trim()
+
+// Optional 2-box pool sharding (`--pool` / `KOVO_FAST_TESTS_POOL=1`): splits discovered suites
+// proportionally by live headroom across local + remote (e.g. kovo-worker-1), runs both shards
+// concurrently, aggregates pass/fail counts & failing file names, and fails closed on any shard
+// error. Cleanly falls back to local in CI or whenever SSH/remote node_modules are unavailable.
+const poolRequested = process.env.FAST_TEST_POOL === '1' || process.env.FAST_TEST_POOL === 'true'
+const isCiEnv = process.env.CI === 'true' || process.env.CI === '1'
+const isPoolChild = process.env.KOVO_FAST_TESTS_POOL_CHILD === '1'
+const poolExecPath = resolve(repoRoot, 'scripts/pool-exec.mjs')
+const poolSchedulerPath = resolve(repoRoot, 'scripts/pool-scheduler.mjs')
+
+function relPathInsideRepo(p) {
+  if (!p) return ''
+  const rel = relative(repoRoot, resolve(p)).split(sep).join(posix.sep)
+  return rel && !rel.startsWith('..') && !rel.startsWith('/') ? rel : null
+}
+
+if (
+  poolRequested &&
+  !isCiEnv &&
+  !isPoolChild &&
+  !checkOnly &&
+  !shardActive &&
+  !onlyFilesActive &&
+  orderedRunFiles.length >= 4 &&
+  existsSync(poolExecPath) &&
+  existsSync(poolSchedulerPath)
+) {
+  const relTestsDir = isDefaultTestsDir ? 'tests' : relPathInsideRepo(testsDirArg)
+  const relQuarantine = quarantinePath ? relPathInsideRepo(quarantinePath) : ''
+  const relBacklog = backlogPathArg ? relPathInsideRepo(backlogPathArg) : ''
+  const relPrevQ = prevQuarantineArg ? relPathInsideRepo(prevQuarantineArg) : ''
+  const allPathsShippable = relTestsDir !== null && relQuarantine !== null && relBacklog !== null && relPrevQ !== null
+
+  if (allPathsShippable) {
+    const poolExecMod = await import(pathToFileURL(poolExecPath).href)
+    const poolSchedMod = await import(pathToFileURL(poolSchedulerPath).href)
+    const target = await poolExecMod.selectFastTestsPoolTarget({ env: process.env })
+    if (!target.usePool) {
+      if (!jsonOut) {
+        console.error(`[run-fast-tests --pool] falling back to local (${target.reason})`)
+      }
+    } else {
+      const split = poolExecMod.planPoolShards(orderedRunFiles, {
+        localHeadroom: target.localHeadroom,
+        remoteHeadroom: target.remoteHeadroom,
+        expectedMs,
+      })
+      const poolTmpRoot = process.env.TMPDIR || tmpdir()
+      const shardDir = mkdtempSync(join(poolTmpRoot, 'kovo-pool-shards-'))
+      const tPoolStart = Date.now()
+      try {
+        const localListPath = join(shardDir, 'local-files.txt')
+        const remoteListPath = join(shardDir, 'remote-files.txt')
+        writeFileSync(localListPath, `${split.localFiles.join('\n')}\n`)
+        writeFileSync(remoteListPath, `${split.remoteFiles.join('\n')}\n`)
+
+        const commonArgs = ['--suites-only', '--json']
+        if (relQuarantine) commonArgs.push('--quarantine', relQuarantine)
+        if (relBacklog) commonArgs.push('--backlog', relBacklog)
+        if (relPrevQ) commonArgs.push('--prev-quarantine', relPrevQ)
+        if (forbidKernelVerdicts) commonArgs.push('--forbid-kernel-verdicts')
+        if (process.env.FAST_TEST_NOW) commonArgs.push('--now', process.env.FAST_TEST_NOW)
+        if (!isDefaultTestsDir) commonArgs.push('--tests-dir', relTestsDir)
+        if (skipGitCapCheck) commonArgs.push('--skip-git-cap-check')
+        if (uiMode === 'only') commonArgs.push('--ui-only')
+        else if (uiMode === 'include') commonArgs.push('--include-ui')
+
+        if (!jsonOut) {
+          const lp = Math.round(split.localShare * 100)
+          const rp = Math.round(split.remoteShare * 100)
+          console.log(
+            `Pool 2-box sharding: ${orderedRunFiles.length} suites -> ${target.localNode.name}=${split.localFiles.length} (~${lp}%), ${target.remoteNode.name}=${split.remoteFiles.length} (~${rp}%)`,
+          )
+        }
+
+        const runLocalShardList = (listFile) =>
+          new Promise((res) => {
+            const t0 = Date.now()
+            const childEnv = { ...process.env, KOVO_FAST_TESTS_POOL_CHILD: '1', KOVO_FAST_TESTS_POOL: '0' }
+            const child = spawn('bash', ['scripts/run-fast-tests.sh', ...commonArgs, '--files-from', listFile], {
+              cwd: repoRoot,
+              env: childEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            })
+            let out = ''
+            let err = ''
+            child.stdout?.on('data', (c) => { out += c })
+            child.stderr?.on('data', (c) => { err += c })
+            child.on('error', (e) => res({ exitCode: 1, stdout: out, stderr: `${err}\n${e?.message ?? e}`, wallSec: Number(((Date.now() - t0) / 1000).toFixed(1)) }))
+            child.on('close', (code) => res({ exitCode: typeof code === 'number' ? code : 1, stdout: out, stderr: err, wallSec: Number(((Date.now() - t0) / 1000).toFixed(1)) }))
+          })
+
+        const runRemoteShard = async () => {
+          const t0 = Date.now()
+          let out = ''
+          let err = ''
+          const remoteCmd = `bash scripts/run-fast-tests.sh ${commonArgs.map(poolSchedMod.shellQuote).join(' ')} --files-from "$KOVO_REMOTE_TMP/shard-files.txt"`
+          const res = await poolExecMod.runPoolExec(
+            {
+              job: 'worker-gate',
+              repoDir: repoRoot,
+              remoteRepoDir: target.remoteRepoDir,
+              node: target.remoteNode.name,
+              caller: 'run-fast-tests-pool',
+              extraFiles: [{ localPath: remoteListPath, remoteName: 'shard-files.txt' }],
+              extraEnv: { KOVO_FAST_TESTS_POOL_CHILD: '1', KOVO_FAST_TESTS_POOL: '0' },
+              env: process.env,
+              stdout: { write: (c) => { out += String(c) } },
+              stderr: { write: (c) => { err += String(c) } },
+            },
+            [remoteCmd],
+          )
+          return {
+            exitCode: res.exitCode,
+            fallbackLocal: Boolean(res.fallbackLocal),
+            reason: res.reason,
+            stdout: out,
+            stderr: err,
+            wallSec: Number(((Date.now() - t0) / 1000).toFixed(1)),
+          }
+        }
+
+        const [localShardRes, rawRemoteShardRes] = await Promise.all([
+          runLocalShardList(localListPath),
+          runRemoteShard(),
+        ])
+
+        let remoteShardRes = rawRemoteShardRes
+        let remoteRanLocally = false
+        if (rawRemoteShardRes.fallbackLocal) {
+          if (!jsonOut) {
+            console.error(`[run-fast-tests --pool] remote ${target.remoteNode.name} unreachable (${rawRemoteShardRes.reason}); running remote shard locally`)
+          }
+          remoteShardRes = await runLocalShardList(remoteListPath)
+          remoteRanLocally = true
+        }
+
+        const poolWallSec = Number(((Date.now() - tPoolStart) / 1000).toFixed(1))
+        const agg = poolExecMod.aggregateFastTestShards(localShardRes, remoteShardRes, {
+          expectedFiles: orderedRunFiles,
+          meta: {
+            localNode: target.localNode.name,
+            remoteNode: remoteRanLocally ? 'local(fallback)' : target.remoteNode.name,
+            localShare: split.localShare,
+            remoteShare: split.remoteShare,
+            localFilesCount: split.localFiles.length,
+            remoteFilesCount: split.remoteFiles.length,
+            localWallSec: localShardRes.wallSec,
+            remoteWallSec: remoteShardRes.wallSec,
+            wallSec: poolWallSec,
+          },
+        })
+
+        if (jsonOut) {
+          console.log(JSON.stringify({
+            ok: agg.ok,
+            scoped: false,
+            wallSec: poolWallSec,
+            discovered: allDiscovered.length,
+            fast: agg.files.length,
+            uiMode,
+            ui: agg.files.filter(f => isUiTierFile(f.file)).length,
+            passedFiles: agg.passedFiles,
+            failedFiles: agg.failedFiles,
+            staleEntries: agg.staleEntries,
+            ledgerDrift: agg.ledgerDrift,
+            flakyQuarantined: agg.flakyQuarantined,
+            shardErrors: agg.shardErrors,
+            excluded: skippedByExclude.length,
+            quarantined: totalQuarantinedCases,
+            quarantinedCases: totalQuarantinedCases,
+            quarantinedFiles: quarantinedFileCount,
+            kernelQuarantinedCases,
+            maxQuarantined: maxQuarantinedCases,
+            maxQuarantinedCases,
+            totalTests: agg.totalTests,
+            totalPass: agg.totalPass,
+            totalFail: agg.totalFail,
+            totalQuarantinedFail: agg.totalQuarantinedFail,
+            totalSkip: agg.totalSkip,
+            pool: agg.pool,
+            files: agg.files,
+          }, null, 2))
+        } else {
+          const qSummaryNote = quarantinePath
+            ? `, ${totalQuarantinedCases}/${maxQuarantinedCases} quarantined cases in ${quarantinedFileCount} files`
+            : ''
+          console.log(
+            `\nFast-test summary [pool 2-box] (${poolWallSec}s; local=${localShardRes.wallSec}s, remote=${remoteShardRes.wallSec}s): ` +
+              `${agg.passedFiles}/${orderedRunFiles.length} files passed, ${agg.failedFiles.length} failed` +
+              ` (${agg.totalPass}/${agg.totalTests} cases passed, ${agg.totalFail} unlisted fail, ${agg.totalQuarantinedFail} quarantined fail, ${agg.totalSkip} skipped${qSummaryNote})`,
+          )
+          if (agg.failedFiles.length > 0) {
+            console.log('\nFailing test files (unlisted failures):')
+            for (const r of agg.failedFiles) {
+              console.log(`  FAIL [${r.node}] ${r.file} (${r.fail} unlisted / ${r.tests} cases, ${r.ms}ms) — ${r.reason || ''}`)
+            }
+          }
+          if (agg.shardErrors.length > 0) {
+            console.error('\nFAIL: pool shard error(s):')
+            for (const e of agg.shardErrors) console.error(`  - ${e}`)
+          }
+          if (agg.staleEntries.length > 0) {
+            console.log(`\nStale quarantine entries (${agg.staleEntries.length}):`)
+            for (const s of agg.staleEntries) console.log(`  STALE ${s.message}`)
+          }
+          if (agg.ledgerDrift.length > 0) {
+            console.error(`\nFAIL: benchmarks/results/ drift detected (${agg.ledgerDrift.length} change(s)):`)
+            for (const d of agg.ledgerDrift) console.error(`  - ${d}`)
+          }
+        }
+        process.exit(agg.ok ? 0 : 1)
+      } finally {
+        rmSync(shardDir, { recursive: true, force: true })
+      }
+    }
+  } else if (!jsonOut) {
+    console.error('[run-fast-tests --pool] falling back to local (paths outside repo root)')
+  }
+}
 
 // Shared-process batching (VELOCITY c). Classification uses only the checked-in seed timings (never
 // host history) so the batched/isolated split is deterministic across hosts. --update-timings-seed
