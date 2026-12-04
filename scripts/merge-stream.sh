@@ -74,9 +74,29 @@
 #   KOVO_TMPDIR              Preferred temp root when TMPDIR is unset/empty (default: $HOME/guardian-bench-tmp if writable)
 #   KOVO_MERGE_STREAM_VERBOSE Set to 1 for --verbose (merge-queue-daemon sets it: it parses the full output)
 #   KOVO_MERGE_LOG_DIR       Quiet-mode log dir (default: ${KOVO_STATE_DIR:-<gate state dir>}/merge-logs)
+#   KOVO_MERGE_BASE_MOVED_RETRIES  Single-branch BASE_MOVED auto-retries (0|1, default 1; capped at 1)
+#   KOVO_REF_LOCK_WAIT_SEC   Max wait for the ref-update flock (default: 10)
+#   KOVO_NO_REMOTE_SYNC      Set to 1 to skip the post-landing scripts/sync-remote-main.mjs --async hook
+#
+# Concurrency: the gate runs WITHOUT any serial lock (parallel merge-stream / merge-batch runs gate
+# concurrently). Only the final BASE_MOVED compare + fast-forward is serialized by a short repo-wide
+# `flock` on `<git-common-dir>/kovo-ref-update.lock` (shared with scripts/merge-batch.mjs; held for
+# milliseconds). When `<base>` moved while the gate ran, single-branch mode re-execs itself ONCE to
+# re-merge onto the new base and re-gate (never lands an ungated tree). After every successful
+# fast-forward of `main`, `scripts/sync-remote-main.mjs --async` is fired-and-forgotten (skipped when
+# KOVO_NO_REMOTE_SYNC=1 or the repo has no such script).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+ORIG_ARGS=("$@")
+MAX_BASE_MOVED_RETRIES=1
+BASE_MOVED_RETRIES="${KOVO_MERGE_BASE_MOVED_RETRIES:-$MAX_BASE_MOVED_RETRIES}"
+[[ "$BASE_MOVED_RETRIES" =~ ^[0-9]+$ ]] || BASE_MOVED_RETRIES="$MAX_BASE_MOVED_RETRIES"
+(( BASE_MOVED_RETRIES <= MAX_BASE_MOVED_RETRIES )) || BASE_MOVED_RETRIES="$MAX_BASE_MOVED_RETRIES"
+# Elapsed time survives a BASE_MOVED re-exec (internal; never set by callers).
+RETRY_T0="${_KOVO_MERGE_STREAM_T0:-}"
+unset _KOVO_MERGE_STREAM_T0
 DEFAULT_GATE_CMD="bash scripts/worker-gate.sh"
 BASE_REF="main"
 STREAM_REF=""
@@ -169,7 +189,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,76p' "$0"
+      sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d'
       exit 0
       ;;
     -*)
@@ -258,7 +278,8 @@ setup_quiet_log() {
   mkdir -p "$log_dir" 2>/dev/null || return 0
   find "$log_dir" -maxdepth 1 -name '*.log' -type f -mtime +14 -delete 2>/dev/null || true
   label="$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-80)"
-  MERGE_LOG="${log_dir%/}/${label:-merge}-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
+  # A BASE_MOVED re-exec keeps the PID: suffix its log so the first attempt's log is never truncated.
+  MERGE_LOG="${log_dir%/}/${label:-merge}-$(date -u +%Y%m%dT%H%M%SZ)-$$${RETRY_T0:+-retry}.log"
   : >"$MERGE_LOG" 2>/dev/null || { MERGE_LOG=""; return 0; }
   chmod 600 "$MERGE_LOG" 2>/dev/null || true
   exec {OUT_FD}>&1 {ERR_FD}>&2
@@ -341,6 +362,7 @@ emit_result() {
 }
 
 t0="$(date +%s)"
+[[ "$RETRY_T0" =~ ^[0-9]+$ ]] && t0="$RETRY_T0"
 
 if (( SET_RED_LOCK == 1 )); then
   mkdir -p "$STATE_DIR"
@@ -843,10 +865,32 @@ stamp_merge_gate_note() {
 # On failure sets FF_STATUS / FF_REASON and returns 1.
 FF_STATUS=""
 FF_REASON=""
+REF_LOCK_FILE="${REPO_COMMON_DIR:+${REPO_COMMON_DIR}/kovo-ref-update.lock}"
+
+# The CAS compare + ref update runs under a short repo-wide flock (shared with merge-batch.mjs) so two
+# concurrent landings can never both pass the BASE_MOVED check. The lock is NEVER held across a gate.
 fast_forward_base() {
-  local old_sha="$1" new_sha="$2" label="$3" current base_wt="" wt_path="" line
+  local old_sha="$1" new_sha="$2" label="$3" lock_fd="" rc=0
   FF_STATUS=""; FF_REASON=""
   [[ "$new_sha" == "$old_sha" ]] && return 0
+  if [[ -n "$REF_LOCK_FILE" ]] && command -v flock >/dev/null 2>&1; then
+    { exec {lock_fd}>>"$REF_LOCK_FILE"; } 2>/dev/null || lock_fd=""
+    if [[ -n "$lock_fd" ]] && ! flock -w "${KOVO_REF_LOCK_WAIT_SEC:-10}" "$lock_fd"; then
+      exec {lock_fd}>&-
+      FF_STATUS="FF_FAILED"; FF_REASON="timed out waiting for ref-update lock ${REF_LOCK_FILE}; '${BASE_REF}' untouched"
+      return 1
+    fi
+  fi
+  fast_forward_base_locked "$old_sha" "$new_sha" "$label" || rc=$?
+  if [[ -n "$lock_fd" ]]; then
+    flock -u "$lock_fd" 2>/dev/null || true
+    exec {lock_fd}>&-
+  fi
+  return "$rc"
+}
+
+fast_forward_base_locked() {
+  local old_sha="$1" new_sha="$2" label="$3" current base_wt="" wt_path="" line
   current="$(git -C "$REPO_ROOT" rev-parse --verify "refs/heads/${BASE_REF}^{commit}" 2>/dev/null || true)"
   if [[ -z "$current" ]]; then
     FF_STATUS="FAIL"; FF_REASON="base ref 'refs/heads/${BASE_REF}' is not a local branch; cannot fast-forward"
@@ -924,6 +968,37 @@ sync_priorities() {
   fi
   node "$script" --quiet --repo "$REPO_ROOT" "${out_args[@]}" </dev/null >/dev/null || true
   return 0
+}
+
+# sync_remote_main <sha>: fire-and-forget incremental sync of the new `main` to the remote pool nodes
+# (scripts/sync-remote-main.mjs --async detaches immediately). Skipped for non-main bases, under
+# KOVO_NO_REMOTE_SYNC=1 (tests), and in repos without the script (isolated temp repos).
+sync_remote_main() {
+  local sha="$1" script="${REPO_ROOT}/scripts/sync-remote-main.mjs"
+  [[ "$BASE_REF" == "main" && "${KOVO_NO_REMOTE_SYNC:-0}" != "1" && -f "$script" ]] || return 0
+  command -v node >/dev/null 2>&1 || return 0
+  node "$script" --async --branch "$BASE_REF" --sha "$sha" </dev/null >/dev/null 2>&1 || true
+  return 0
+}
+
+# retry_on_base_moved: single-branch only. When BASE_REF moved while the gate ran and a retry is left,
+# release every resource (slot flock, temp dirs, quiet-log redirection) and re-exec this script with the
+# original arguments so the stream is re-merged onto the NEW base and re-gated. Returns only when no
+# retry applies.
+retry_on_base_moved() {
+  [[ "$FF_STATUS" == "BASE_MOVED" ]] && (( BASE_MOVED_RETRIES > 0 )) || return 0
+  local note
+  note="merge-stream: notice — ${FF_REASON}; BASE_MOVED retry $(( MAX_BASE_MOVED_RETRIES - BASE_MOVED_RETRIES + 1 ))/${MAX_BASE_MOVED_RETRIES}: re-merging '${STREAM_REF}' onto the new '${BASE_REF}' and re-gating"
+  log_status_line "$note"
+  cleanup
+  trap - EXIT
+  if [[ -n "$SLOT_FD" ]]; then exec {SLOT_FD}>&-; fi
+  [[ -n "$RUN_TMPDIR" ]] && unset TMPDIR
+  if [[ "$OUT_FD" != "1" ]]; then exec 1>&"$OUT_FD" {OUT_FD}>&-; fi
+  if [[ "$ERR_FD" != "2" ]]; then exec 2>&"$ERR_FD" {ERR_FD}>&-; fi
+  printf '%s\n' "$note" >&2
+  exec env KOVO_MERGE_BASE_MOVED_RETRIES="$(( BASE_MOVED_RETRIES - 1 ))" _KOVO_MERGE_STREAM_T0="$t0" \
+    bash "$SCRIPT_PATH" "${ORIG_ARGS[@]}"
 }
 
 merge_args_base() {
@@ -1175,6 +1250,7 @@ if (( TRAIN == 1 )); then
   fi
   if (( DRY_RUN == 0 && ${#TRAIN_LANDINGS[@]} > 0 )); then
     sync_priorities
+    sync_remote_main "$CUR_BASE"
   fi
 
   not_landed=$(( ${#TRAIN_FAILED[@]} + ${#TRAIN_CONFLICT[@]} + ${#TRAIN_SKIP_KERNEL[@]} + ${#TRAIN_SKIP_MISSING[@]} ))
@@ -1332,6 +1408,7 @@ stamp_merge_gate_note "$BASE_SHA" "$MERGED_SHA"
 
 # 6. Fast-forward BASE_REF ONLY on PASS (with CAS check against concurrent base movement).
 if ! fast_forward_base "$BASE_SHA" "$MERGED_SHA" "${STREAM_REF:-$BASE_REF}"; then
+  retry_on_base_moved
   elapsed=$(( $(date +%s) - t0 ))
   emit_result "$FF_STATUS" "false" "$FF_REASON" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
   exit 1
@@ -1348,8 +1425,10 @@ if (( CLEAR_RED_LOCK == 1 )) && [[ -f "$LOCK_FILE" ]]; then
   LOCK_CLEARED="true"
 fi
 
-# 8. Refresh the live status block of priorities.md (best-effort, never fails the merge).
+# 8. Refresh the live status block of priorities.md (best-effort, never fails the merge), then
+#    fire-and-forget the incremental remote-pool sync of the new base (only when it actually moved).
 sync_priorities
+[[ "$MERGED_SHA" != "$BASE_SHA" ]] && sync_remote_main "$MERGED_SHA"
 
 elapsed=$(( $(date +%s) - t0 ))
 emit_result "PASS" "true" "merged tree passed gate and fast-forwarded ${BASE_REF}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "$LOCK_CLEARED"

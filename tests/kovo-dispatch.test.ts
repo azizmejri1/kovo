@@ -27,6 +27,8 @@ const mod = (await import(pathToFileURL(SCRIPT).href)) as Record<string, any> & 
   finalExitCode: Fn
   withMergeLock: Fn
   runJobDone: Fn
+  runDeferredMerges: Fn
+  parseMergeBatchResult: Fn
   runKovoDispatch: Fn
   runWorkerExec: Fn
   buildRunBatchOptions: Fn
@@ -197,6 +199,32 @@ describe('kovo-dispatch --dry-run plans', () => {
     assert.equal(plan.jobs[0].autoMerge.lock, join(repo, '.git', 'kovo-dispatch-merge.lock'))
     const research = dryRun(['--stream', 'r', '--prompt-file', brief, '--mode', 'research', '--auto-merge'], repo)
     assert.equal(research.jobs[0].autoMerge, null)
+    assert.equal(plan.batchMerge, null, 'single-job --auto-merge stays on merge-stream.sh')
+  })
+
+  it('--batch --auto-merge with >= 2 implement jobs defers per-job merges to ONE merge-batch.mjs run', () => {
+    const { root, repo, brief } = makeRepo()
+    const write = (name: string, v: unknown) => {
+      const p = join(root, name)
+      writeFileSync(p, JSON.stringify(v))
+      return p
+    }
+    const two = write('two.json', [
+      { stream: 'i1', promptFile: brief },
+      { stream: 'r1', promptFile: brief, mode: 'research' },
+      { stream: 'i2', promptFile: brief },
+    ])
+    const plan = dryRun(['--batch', two, '--auto-merge'], repo)
+    assert.deepEqual(plan.batchMerge.cmd, ['node', 'scripts/merge-batch.mjs', 'agents/i1', 'agents/i2', '--remote-gate', 'auto', '--json'])
+    assert.equal(plan.batchMerge.minGreen, 2)
+    assert.equal(plan.batchMerge.lock, join(repo, '.git', 'kovo-dispatch-merge.lock'))
+    assert.deepEqual(plan.jobs.map((j: any) => j.autoMerge?.deferred ?? null), ['batch', null, 'batch'])
+    // one implement job (or no --auto-merge): no batch merge, per-job merge-stream.sh as before
+    const one = write('one.json', [{ stream: 'i1', promptFile: brief }, { stream: 'r1', promptFile: brief, mode: 'research' }])
+    const single = dryRun(['--batch', one, '--auto-merge'], repo)
+    assert.equal(single.batchMerge, null)
+    assert.equal(single.jobs[0].autoMerge.deferred, undefined)
+    assert.equal(dryRun(['--batch', two], repo).batchMerge, null)
   })
 
   it('an existing local agents/<stream> branch pins the job local (never overwritten by a remote pull-back)', () => {
@@ -341,6 +369,76 @@ describe('kovo-dispatch pure helpers', () => {
     const nc = JSON.parse(readFileSync(join(resultsDir, 'm.json'), 'utf8'))
     assert.equal(nc.detail, 'no-commits')
     assert.equal(nc.merge, null)
+
+    // batch-deferred job: no per-job merge; marked pending for the single post-batch merge-batch run
+    git(repo, 'branch', 'agents/m')
+    ctx.jobs.m = { ...ctx.jobs.m, deferMerge: true } as typeof ctx.jobs.m
+    writeFileSync(ctxFile, JSON.stringify(ctx))
+    let err = ''
+    await mod.runJobDone(['--ctx', ctxFile], {
+      env: { JOB_NAME: 'm', JOB_EXIT: '0', JOB_LOG: logM },
+      stderr: { write: (c: string) => ((err += c), true) },
+      spawnSync: () => assert.fail('deferred merges never run per job'),
+    })
+    const deferred = JSON.parse(readFileSync(join(resultsDir, 'm.json'), 'utf8'))
+    assert.equal(deferred.mergePending, true)
+    assert.equal(deferred.merge, null)
+    assert.match(err, /MERGE_DEFERRED job=m branch=agents\/m/)
+  })
+
+  it('runDeferredMerges: >= 2 branches -> ONE merge-batch.mjs under the lock; 1 -> merge-stream.sh; missing script -> serial fallback', async () => {
+    const dir = tmp()
+    const lockDir = join(dir, 'merge.lock')
+    const calls: string[][] = []
+    const lines: string[] = []
+    const batchJson = JSON.stringify({
+      results: [
+        { branch: 'agents/a', status: 'MERGED', sha: 'a'.repeat(40), note: '' },
+        { branch: 'agents/b', status: 'GATE_FAILED', sha: 'b'.repeat(40), note: 'isolated by bisect' },
+        { branch: 'agents/c', status: 'NOOP', sha: '', note: 'already in main' },
+      ],
+    })
+    const spawnSync = (cmd: string, args: string[]) => {
+      calls.push([cmd, ...args])
+      assert.ok(existsSync(lockDir), 'merges run while holding the repo-wide merge lock')
+      if (args[0] === 'scripts/merge-batch.mjs') return { status: 1, stdout: `${batchJson}\n`, stderr: '' }
+      return { status: 0, stdout: `merge-stream: PASS (${args[1]})\n`, stderr: '' }
+    }
+    const base = { repoRoot: dir, lockDir, env: {}, spawnSync, say: (l: string) => lines.push(l) }
+
+    const batch = await mod.runDeferredMerges(['agents/a', 'agents/b', 'agents/c'], { ...base, exists: () => true })
+    assert.deepEqual(calls, [[process.execPath, 'scripts/merge-batch.mjs', 'agents/a', 'agents/b', 'agents/c', '--remote-gate', 'auto', '--json']], 'exactly ONE merge-batch run')
+    assert.deepEqual(Object.fromEntries(Object.entries(batch).map(([k, v]: [string, any]) => [k, [v.exit, v.status]])), {
+      'agents/a': [0, 'MERGED'],
+      'agents/b': [1, 'GATE_FAILED'],
+      'agents/c': [0, 'NOOP'],
+    })
+    assert.match(batch['agents/b'].line, /merge-batch: GATE_FAILED agents\/b bbbbbbbb — isolated by bisect/)
+    assert.ok(!existsSync(lockDir), 'lock released')
+    assert.ok(lines.some((l) => /MERGE_BATCH_DONE exit=1 landed=2\/3/.test(l)))
+
+    calls.length = 0
+    const single = await mod.runDeferredMerges(['agents/a'], { ...base, exists: () => true })
+    assert.deepEqual(calls, [['bash', 'scripts/merge-stream.sh', 'agents/a', '--remote-gate', 'auto']])
+    assert.deepEqual(single['agents/a'], { exit: 0, line: 'merge-stream: PASS (agents/a)' })
+
+    calls.length = 0
+    lines.length = 0
+    const fallback = await mod.runDeferredMerges(['agents/a', 'agents/b'], { ...base, exists: () => false })
+    assert.equal(calls.length, 2)
+    assert.ok(calls.every((c) => c[1] === 'scripts/merge-stream.sh'))
+    assert.equal(fallback['agents/b'].exit, 0)
+    assert.ok(lines.some((l) => /MERGE_BATCH_UNAVAILABLE/.test(l)), 'the fallback is announced, never silent')
+
+    assert.deepEqual(await mod.runDeferredMerges([], { ...base, spawnSync: () => assert.fail('nothing to merge') }), {})
+  })
+
+  it('parseMergeBatchResult fails every branch closed on unparseable output', () => {
+    const res = mod.parseMergeBatchResult({ status: 2, stdout: 'merge-batch: fatal: boom\n', stderr: '' }, ['agents/a', 'agents/b'])
+    assert.equal(res['agents/a'].exit, 2)
+    assert.equal(res['agents/b'].status, 'UNKNOWN')
+    const missingRow = mod.parseMergeBatchResult({ status: 0, stdout: JSON.stringify({ results: [] }), stderr: '' }, ['agents/a'])
+    assert.equal(missingRow['agents/a'].exit, 1, 'a branch without a verdict never counts as landed')
   })
 })
 
@@ -456,6 +554,40 @@ process.stdin.on('end', () => {
     assert.equal(git(repo, 'rev-parse', 'agents/impl-z~1'), head)
     assert.equal(git(repo, 'log', '-1', '--format=%s', 'agents/impl-z'), 'feat: worker commit')
     assert.match(stdout, /impl-z \| implement \| opus \| local \| 0 \| clean/)
+  })
+
+  it('--batch --auto-merge: two green implement jobs land through ONE merge-batch.mjs run (no per-job merge-stream)', async () => {
+    const { root, repo, brief } = makeRepo({ linkScripts: true })
+    const env = fakeEnv(root, { KOVO_NO_REMOTE_SYNC: '1' })
+    const manifest = join(root, 'jobs.json')
+    writeFileSync(manifest, JSON.stringify([{ stream: 'bm-a', promptFile: brief }, { stream: 'bm-b', promptFile: brief }]))
+    const merges: string[][] = []
+    const io = { stdout: '', stderr: '' }
+    const runBatch = (opts: unknown, deps: Record<string, unknown>) =>
+      rb.runBatch(opts, { ...deps, probePool: async (nodes: Array<Record<string, unknown>>) => ({ probedAt: Date.now(), nodes: nodes.map((n) => ({ ...n, ...IDLE_NODE })) }) })
+    const code = await mod.runKovoDispatch(['--batch', manifest, '--auto-merge', '--pool', 'local'], {
+      env,
+      cwd: repo,
+      runBatch,
+      mergeScriptExists: () => true,
+      mergeSpawnSync: (cmd: string, args: string[]) => {
+        merges.push([cmd, ...args])
+        const branches = args.filter((a) => a.startsWith('agents/'))
+        return { status: 0, stdout: `${JSON.stringify({ results: branches.map((b) => ({ branch: b, status: 'MERGED', sha: 'c'.repeat(40), note: '' })) })}\n`, stderr: '' }
+      },
+      stdout: { write: (c: string) => ((io.stdout += c), true) },
+      stderr: { write: (c: string) => ((io.stderr += c), true) },
+    })
+    assert.equal(code, 0, `${io.stdout}\n${io.stderr}`)
+    assert.equal(merges.length, 1, `exactly one merge invocation:\n${io.stderr}`)
+    assert.equal(merges[0][1], 'scripts/merge-batch.mjs')
+    assert.deepEqual(merges[0].slice(2).filter((a) => a.startsWith('agents/')).sort(), ['agents/bm-a', 'agents/bm-b'])
+    assert.deepEqual(merges[0].slice(-3), ['--remote-gate', 'auto', '--json'])
+    assert.match(io.stderr, /MERGE_DEFERRED job=bm-a/)
+    assert.match(io.stderr, /MERGE_DEFERRED job=bm-b/)
+    assert.doesNotMatch(io.stderr, /MERGE_START job=/)
+    assert.match(io.stdout, /DONE exit=0 jobs=2 ok=2 handoff=0 failed=0 merged=2/)
+    assert.match(io.stdout, /bm-a \| implement \| opus \| local \| 0 \| clean merge=0/)
   })
 })
 
