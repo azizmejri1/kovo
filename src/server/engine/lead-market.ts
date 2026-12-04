@@ -147,7 +147,8 @@ export interface LeadMarketSnapshot {
 }
 
 const SEVERITY_WEIGHT_BY_CLASS: Readonly<Record<string, number>> = {
-  cross_tenant_data_access: 10.0, bola: 9.5, secondary_fk_bola: 9.5, privilege_escalation: 9.5, bfla: 9.0, broken_access_control: 8.5,
+  cross_tenant_data_access: 10.0, tenant_isolation: 10.0, bola: 9.5, secondary_fk_bola: 9.5, privileged_read_bola: 9.5,
+  privilege_escalation: 9.5, identity_access: 9.5, bfla: 9.0, weak_guard_bfla: 9.0, broken_access_control: 8.5,
   authn_bypass: 9.5, ssrf: 9.0, oob_ssrf: 9.0, sqli: 9.5, command_injection: 10.0, injection: 9.0, stored_xss: 8.0, reflected_xss: 7.0,
   xss: 7.5, csrf: 6.5, open_redirect: 5.5, mass_assignment: 8.5, economic_conservation: 9.0, state_machine_bypass: 8.5,
   webhook_forgery: 9.0, cryptographic_scope_replay: 8.5,
@@ -163,6 +164,9 @@ export const obligationVulnClass = (kind: DataAccessObligationKind | string): st
 
 const clamp = (n: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, n))
 const normalizeKey = (raw?: string): string => (typeof raw === 'string' ? raw.trim() : '')
+const normalizeOriginKey = (raw?: string): string => normalizeKey(raw).toLowerCase()
+const leadDedupKey = (origin: string | undefined, operationKey: string, vulnClass: string, targetOracle: LeadOracleKind): string =>
+  `${normalizeOriginKey(origin) || '*'}|${operationKey}|${vulnClass}|${targetOracle}`
 const normalizeClass = (raw: string): string => raw.trim().toLowerCase() || 'broken_access_control'
 
 function inferOracleForVulnClass(vulnClass: string, sinkKind?: string): LeadOracleKind {
@@ -289,7 +293,8 @@ export class LeadMarket {
     }
 
     this.catalogOperations.add(operationKey)
-    const dedupKey = `${operationKey}|${vulnClass}|${input.targetOracle}`
+    const normOrigin = normalizeOriginKey(input.origin)
+    const dedupKey = leadDedupKey(normOrigin, operationKey, vulnClass, input.targetOracle)
     const existingId = this.dedupIndex.get(dedupKey)
     if (existingId) {
       const existing = this.leads.get(existingId)
@@ -327,7 +332,7 @@ export class LeadMarket {
     const lead: ExecutableLead = {
       id,
       operationKey,
-      ...(input.origin ? { origin: input.origin.trim().toLowerCase() } : {}),
+      ...(normOrigin ? { origin: normOrigin } : {}),
       ...(input.method ? { method: input.method.trim().toUpperCase() } : {}),
       ...(input.pathTemplate ? { pathTemplate: normalizePathTemplate(input.pathTemplate) } : {}),
       vulnClass,
@@ -354,7 +359,7 @@ export class LeadMarket {
         return { accepted: false }
       }
       this.leads.delete(lowest.id)
-      this.dedupIndex.delete(`${lowest.operationKey}|${lowest.vulnClass}|${lowest.targetOracle}`)
+      this.dedupIndex.delete(leadDedupKey(lowest.origin, lowest.operationKey, lowest.vulnClass, lowest.targetOracle))
       evictedId = lowest.id
       this.truncatedCount += 1
     }
@@ -697,14 +702,16 @@ export class LeadMarket {
   /** Raw (non-workflow) leads on the same operation, oracle and security invariant as a workflow lead input. */
   private rawLeadsCovering(input: ExecutableLeadInput): ExecutableLead[] {
     const operationKey = normalizeKey(input.operationKey), invariant = invariantKindForLead({ ...input, vulnClass: normalizeClass(input.vulnClass) })
+    const normOrigin = normalizeOriginKey(input.origin)
     return operationKey ? [...this.leads.values()].filter(l => l.specialistId !== WORKFLOW_SPECIALIST_ID && l.operationKey === operationKey
+      && (!normOrigin || !l.origin || l.origin === normOrigin)
       && l.targetOracle === input.targetOracle && invariantKindForLead(l) === invariant) : []
   }
 
   /** Drop a superseded queued lead; its tracked obligation is carried forward by the superseding workflow lead. */
   private retireLead(lead: ExecutableLead): void {
     this.leads.delete(lead.id)
-    this.dedupIndex.delete(`${lead.operationKey}|${lead.vulnClass}|${lead.targetOracle}`)
+    this.dedupIndex.delete(leadDedupKey(lead.origin, lead.operationKey, lead.vulnClass, lead.targetOracle))
     if (this.trackedObligations.has(lead.id)) this.resolvedObligations.add(lead.id)
   }
 

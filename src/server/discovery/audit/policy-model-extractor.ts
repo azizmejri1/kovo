@@ -268,7 +268,7 @@ const ROLE_WRITE_RE = /\brole['"]?\s*(?:=>|:)|(?:\.|->)role\s*=(?!=)|\bset_?role
 const WRITE_VERB_RE = /\b(?:update|create|save|upsert|insert|set|assign|promote|demote|change|patch|put)\w*[!?]?\s*\(|\.(?:update|save|create)\w*[!?]?\b/i
 /** Any authz / deny signal we may not interpret: such a handler is never a lead (conservative). */
 const DENY_SIGNAL_RE =
-  /authori[sz]e|permission|forbidden|access_?denied|accessdenied|permissiondenied|unauthori[sz]ed|statusforbidden|\b403\b|policy|ability|\bcan\?|abort\(/i
+  /(?<!un)authori[sz]e|permission|forbidden|access_?denied|accessdenied|permission_?denied|statusforbidden|\b403\b|policy|ability|\bcan\?|abort\(/i
 const ROUTE_DECO_RE = /@(?:(Get|Post|Put|Patch|Delete|All)(?:Mapping)?|\w+\.(get|post|put|patch|delete|route))\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]?([^'")]*)/
 const GQL_DECO_RE = /@(Mutation|Query)\s*\(((?:[^()]|\([^()]*\))*)\)/
 const TRPC_ROUTER_DECL_RE = /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:createTRPCRouter|createRouter|t\.router|router)\s*\(\s*\{/
