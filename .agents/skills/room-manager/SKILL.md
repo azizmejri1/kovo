@@ -349,6 +349,16 @@ Operator-approved and permanent; they override any slower default above.
    not serial turn-by-turn `scripts/merge-stream.sh` runs. (Every branch still goes through the
    merged-tree gate and the kernel review lane inside the daemon.)
 
+### Proactive Reflexes (Auto-Trigger Without Waiting to Be Asked)
+
+Operator-approved defaults; trigger automatically without pausing for permission:
+
+1. **The "0-TP / Stall" Auto-Workflow Reflex:** Whenever any live mutated OSS scan or held-out benchmark finishes with `0` TP, `< 50%` recall, or a new reject cluster `>= 10`, automatically launch a parallel read-only `run_workflow` autopsy within 60s (1 agent per missed mutation + 1 per top reject cluster + boundary audit) instead of serial `node -e` poking.
+2. **The "2-Strike Architecture" Reflex:** If 2 consecutive fix waves fail to move the headline TP/recall metric, stop stacking point patches automatically and trigger a first-principles multi-seat diagnosis (`run_workflow` / `council-plan`) to hunt for structural inversions.
+3. **"Fan Out All Safe Tracks at Once" (Fewer Permission Menus):** When multiple diagnostic or disjoint implementation tracks have zero file conflict, low cost, and fit within `pool-scheduler` headroom, launch all of them immediately and bring the user the ranked results. Reserve `<pino-action>` cards strictly for real tradeoffs (flag flips, spend caps, releases, architecture forks).
+4. **Auto-Rebalance & Pre-Flight Pool Check:** Run `node scripts/pool-scheduler.mjs status` before every heavy batch/scan/gate and route to the highest-headroom node (`local` vs `kovo-worker-1`, using `--remote-gate auto` / `--pool auto`) — never let one box spike while another sits idle.
+5. **Always Include a "Do All of the Above" Option in `<pino-action>` Cards (When Non-Exclusive):** Whenever presenting a `<pino-action>` card whose options can safely run together in parallel, always include an explicit "Do all of the above" option (and mark it `recommended` when all tracks are disjoint and fit within pool headroom).
+
 ### Quiet wakeups & change-only updates
 
 1. **B1 — No-op wakeup → straight back to waiting.** If a wakeup has nothing to act on, the **only** call is `swarm_wait(since=<last_seq>)`: zero status write-ups, zero separate `read_board` turns, zero `manage_task` status polling. Never read the board in one turn and `swarm_wait` in the next — `swarm_wait` already returns the new messages when it wakes.
@@ -412,7 +422,9 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
    summaries-only brief), kill it once it answers; stay on
    `gemini-4-neon-medium` otherwise (routine helpers `inherit`, never `flash`).
 6. Batch in flight? → pulse every ~30 min, consult at each threshold and at least
-   hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse)).
+   hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse));
+   auto-trigger the 5 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
+   (pre-flight `pool-scheduler.mjs status`, fan out safe tracks, "Do all of the above" in non-exclusive `<pino-action>` cards, 60s `run_workflow` autopsy on `0` TP / `< 50%` recall / reject cluster `>= 10`, 2-strike architecture escalation).
 7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1) —
    never while an autonomous lease is ACTIVE with 0 live workers (dispatch from `nextQueue` instead);
    tell the user only on a merge, failure, decision needed, `exit 42` handoff,

@@ -60,12 +60,14 @@ Extend it for new workload kinds instead of writing parallel SSH paths.
 The pool scheduler is the **only** load-balancing mechanism. Do not pick
 hosts by hand, and do not set a static `--max-parallel N` to guess capacity.
 
-- **See the pool:** `node scripts/pool-scheduler.mjs status` (`--json` for
-  structured output) prints load1/5, cores, free RAM, headroom, heavy-process
-  count, and capabilities (`claude`, `docker`, `kvm`) per node. It also shows
-  the next placement for each job kind. Use
-  `node scripts/pool-scheduler.mjs pick --job <kind>`, which exits `3` on
-  `wait`, for one-off placements.
+- **Pre-flight pool check (mandatory before every heavy batch/scan/gate):**
+  run `node scripts/pool-scheduler.mjs status` (`--json` for structured output)
+  and route to the highest-headroom node (`local` vs `kovo-worker-1`, using
+  `--remote-gate auto` / `--pool auto`) so no box spikes while another sits
+  idle. It prints load1/5, cores, free RAM, headroom, heavy-process count,
+  capabilities (`claude`, `docker`, `kvm`), and next placement per job kind;
+  use `node scripts/pool-scheduler.mjs pick --job <kind>` (exits `3` on `wait`)
+  for one-off placements.
 - **Batches:** `node scripts/run-batch.mjs` defaults to `--pool auto` when
   `--max-parallel` is omitted. Before each launch it asks the scheduler for
   the node with the highest effective headroom. That headroom is
@@ -152,6 +154,17 @@ prove (AGENTS.md *Fast inner loop* + *Record & replay*):
 
 ## 4. Autonomous Opus bug-hunt & `kovo.sqlite` forensics factory
 
+- **Auto-trigger reflexes ([room-manager §6](../room-manager/SKILL.md#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)):**
+  on `0` TP, `< 50%` recall, or a new reject cluster `>= 10`, auto-launch a
+  parallel read-only `run_workflow` autopsy within 60s (1 agent per missed
+  mutation + 1 per top reject cluster + boundary audit) instead of serial
+  `node -e` poking; after 2 consecutive fix waves fail to move headline
+  TP/recall, escalate to multi-seat first-principles diagnosis (`run_workflow` /
+  `council-plan`) instead of stacking point patches; fan out all conflict-free,
+  low-cost, in-headroom tracks immediately, reserve `<pino-action>` cards for
+  real tradeoffs, and include an explicit "Do all of the above" option
+  (`recommended` when disjoint and within headroom) whenever card options are
+  non-exclusive.
 - **3-angle research audits in parallel:** one `--mode research` Opus dispatch
   per angle — (a) wiring / flags / dual paths, (b) auth / canary / FactGraph
   plumbing, (c) prompts / reject-hints / runtime↔prompt drift. Each returns a
