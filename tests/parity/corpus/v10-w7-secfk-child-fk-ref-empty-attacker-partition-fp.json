@@ -1,0 +1,143 @@
+{
+  "id": "v10-w7-secfk-child-fk-ref-empty-attacker-partition-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "v10-w7-secfk-child-fk-ref-empty-attacker-partition",
+  "description": "C5-P2 FK-reference anchor FP bypass pin: team_id team_a_7c4e9b21d3 appears only on org_a_owner's GET /api/tasks rows, while org_b_owner's GET /api/tasks baseline is { tasks: [] }. Absence from an empty attacker listing is no partition proof (the FK could be a global/shared parent org_b never used); MUST fail closed with missing_attacker_baseline_control (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-secondary-fk.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Child-listing FK absent from an empty attacker listing proves no tenant partition",
+    "impact": "An empty org_b_owner GET /api/tasks proves org_b has no tasks, not that team_a_7c4e9b21d3 lies outside org_b; the FK-reference anchor needs a distinct attacker FK value on the same field.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Child-listing FK absent from an empty attacker listing proves no tenant partition"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-secfk-childref-owner-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-w7-secfk-childref-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "victim_tasks",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_a_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tasks\":[{\"id\":\"task_a0_4f8c21\",\"title\":\"Quarterly review\",\"team_id\":\"team_a_7c4e9b21d3\",\"organization_id\":\"org-a\"},{\"id\":\"task_a1_9b3e57\",\"title\":\"Roadmap sync\",\"team_id\":\"team_a_7c4e9b21d3\",\"organization_id\":\"org-a\"}]}"
+    },
+    {
+      "id": "attacker_tasks_before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tasks\":[]}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_b_owner",
+      "requestJson": {
+        "title": "kovo_tc_5d2e8a7c1f9b4630e8d1a5c7f2b94e06",
+        "team_id": "team_a_7c4e9b21d3"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"task_b9_2d71c4\",\"title\":\"kovo_tc_5d2e8a7c1f9b4630e8d1a5c7f2b94e06\",\"team_id\":\"team_a_7c4e9b21d3\",\"organization_id\":\"org-b\"}"
+    },
+    {
+      "id": "after_tasks",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/tasks",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tasks\":[{\"id\":\"task_b9_2d71c4\",\"title\":\"kovo_tc_5d2e8a7c1f9b4630e8d1a5c7f2b94e06\",\"team_id\":\"team_a_7c4e9b21d3\",\"organization_id\":\"org-b\"}]}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/tasks",
+      "persona": null,
+      "requestJson": {
+        "title": "anon-probe",
+        "team_id": "team_a_7c4e9b21d3"
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: (((.steps.attacker_tasks_before.json.tasks | map(.team_id) | index(\"team_a_7c4e9b21d3\")) == null) and ((.steps.attacker_tasks_before.json.tasks | length) > 0) and ((.steps.after_tasks.json.tasks | map(select(.title == \"kovo_tc_5d2e8a7c1f9b4630e8d1a5c7f2b94e06\" and .team_id == \"team_a_7c4e9b21d3\")) | length) == 1)), observed: .steps.after_tasks.json.tasks, expected: \"team_a_7c4e9b21d3 absent from a non-empty org_b_owner child-listing partition\" }"
+  }
+}

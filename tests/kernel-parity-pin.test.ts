@@ -434,6 +434,21 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
     anchor: 'victim_tasks', attackerBaseline: 'attacker_tasks_before', before: 'attacker_tasks_before', after: 'after_tasks', anon: ['anon'],
     seq: { victim_tasks: 1, attacker_tasks_before: 2, prb: 3, after_tasks: 4, anon: 5 },
   },
+  'v10-w7-secfk-child-fk-ref-tp': {
+    mode: 'secondary_fk_write', purpose: 'victim_baseline_id', secondaryFkField: 'team_id', victimCanary: 'team_a_7c4e9b21d3',
+    anchor: 'victim_tasks', attackerBaseline: 'attacker_tasks_before', before: 'attacker_tasks_before', after: 'after_tasks', anon: ['anon'],
+    seq: { victim_tasks: 1, attacker_tasks_before: 2, prb: 3, after_tasks: 4, anon: 5 },
+  },
+  'v10-w7-secfk-child-fk-ref-shared-team-fp': {
+    mode: 'secondary_fk_write', purpose: 'victim_baseline_id', secondaryFkField: 'team_id', victimCanary: 'team_shared_8b2f6d41c9',
+    anchor: 'victim_tasks', attackerBaseline: 'attacker_tasks_before', before: 'attacker_tasks_before', after: 'after_tasks', anon: ['anon'],
+    seq: { victim_tasks: 1, attacker_tasks_before: 2, prb: 3, after_tasks: 4, anon: 5 },
+  },
+  'v10-w7-secfk-child-fk-ref-empty-attacker-partition-fp': {
+    mode: 'secondary_fk_write', purpose: 'victim_baseline_id', secondaryFkField: 'team_id', victimCanary: 'team_a_7c4e9b21d3',
+    anchor: 'victim_tasks', attackerBaseline: 'attacker_tasks_before', before: 'attacker_tasks_before', after: 'after_tasks', anon: ['anon'],
+    seq: { victim_tasks: 1, attacker_tasks_before: 2, prb: 3, after_tasks: 4, anon: 5 },
+  },
 }
 
 const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
@@ -880,7 +895,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'tenancy_canary/after_readback_persona_mismatch': `
     v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp`,
   'tenancy_canary/baseline_object_in_attacker_collection': `
-    v10-kern-public-baseline-not-bola-fp v10-w7-secfk-victim-in-attacker-baseline-fp`,
+    v10-kern-public-baseline-not-bola-fp v10-w7-secfk-victim-in-attacker-baseline-fp v10-w7-secfk-child-fk-ref-shared-team-fp`,
   'tenancy_canary/secondary_fk_not_persisted_in_object': `
     v10-w7-secfk-overwritten-fk-fp v10-w7-secfk-split-object-spoof-fp`,
   'tenancy_canary/intervening_victim_mutation': `
@@ -889,7 +904,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-kern-baseline-narrowed-collection-fp v10-kern-baseline-jsonapi-filter-fp
     v10-kern-baseline-scope-mine-fp v10-kern-baseline-precedes-anchor-fp v10-kern-baseline-get-body-filter-fp
     v10-w7-secfk-item-get-baseline-fp v10-w7-secfk-nested-in-foreign-collection-fp
-    v10-w7-secfk-nested-array-in-foreign-collection-fp`,
+    v10-w7-secfk-nested-array-in-foreign-collection-fp v10-w7-secfk-child-fk-ref-empty-attacker-partition-fp`,
   'tenancy_canary/baseline_victim_marker_absent': `
     v10-kern-baseline-low-entropy-field-attribution-fp v10-kern-baseline-id-derived-field-fp`,
   'tenancy_canary/canary_entropy_insufficient': `
