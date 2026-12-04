@@ -115,9 +115,36 @@ Every new task starts at Tier 1; tiers are **never sticky across tasks**. **NEVE
 | Route | When | Command |
 | :---- | :--- | :------ |
 | **Default — ALL streams** (incl. kernel / verifier / security-adjacent) | Always first | Claude Opus: `scripts/dispatch-worker.mjs --tier standard` |
-| **Fallback 1** | ONLY when a dispatch exits `42` (`safety_stops`) | Gemini Neon: `swarm(action="add", model="gemini-4-neon-high")` on the preserved worktree |
+| **Fallback 1** | ONLY when a dispatch exits `42` (`safety_stops`) **and** the brief cites that run's `exit=42` `log=` path + `.kovo-handoff.json` path | Gemini Neon: `swarm(action="add", model="gemini-4-neon-high")` on the preserved worktree |
 | **Fallback 2 (final)** | ONLY when Neon hits a content-safety block | OpenCode (`--tier security-adjacent --fallback opencode`) |
 | **Independent kernel review (R3-05)** | Behavioral kernel diffs | Fresh Claude Opus session (`claude-opus-5-5`), `--mode review`; same-family allowed, different-family optional |
+
+### HARD BAN — no Gemini implementation spawn without `exit=42` proof (`OPUS-GUARD: a`)
+
+Mirrors `coordinator/SKILL.md` *Worker Dispatch & Model Routing → HARD BAN*
+(the owner text; the two must never diverge).
+`swarm(action="add", model="gemini-*")` is **banned** for ANY implementation,
+coding, test, script, or doc stream (bypass-corpus authoring and gate repairs
+included) unless either:
+
+- **(a)** it is a read-only (`workspace="inherit"`) `council-plan` seat named
+  `c*-carbon` / `c*-neon` (a `c*-carbon` / `c*-neon` writer is itself a
+  violation), **or**
+- **(b)** the brief cites **both** the exact `exit=42` worker log path (the
+  `log=<path>` of the failed `[dispatch-worker] DONE status=handoff exit=42 …`
+  / `[run-batch] HANDOFF_IMMEDIATE job=<stream> exit=42 …` line, under
+  `${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs/`) **and** the
+  `.kovo-handoff.json` path that same failed `scripts/dispatch-worker.mjs`
+  Claude Opus run wrote on that stream's preserved worktree.
+
+**Zero exceptions** for "quick", "tiny", "trivial", "doc", "copy",
+"test-only", or "non-kernel" tasks (or "Opus is slow/busy", quota,
+convenience): all of them go through
+`node scripts/dispatch-worker.mjs --tier standard --fallback handoff` (Claude
+Opus) or `node scripts/run-batch.mjs --pool auto`. One-shot Neon High consults
+are advisory, read-only, and spawned as `name="consult-neon"`. Violations are
+counted nightly as `unjustified_gemini_spawns` by hygiene Playbook A (`> 0`
+trips the morning anomaly card).
 
 ### Tier 1 — Default for EVERYTHING: Claude Code `opus`
 
@@ -171,7 +198,9 @@ node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
   preserved worktree** — `swarm(action="add", model="gemini-4-neon-high",
   workspace="share")` for writers, `workspace="inherit"` for read-only research
   (or `invoke_subagent(typeName: "research")` when no swarm is active). Pass the
-  handoff `reason` and the same lease; do not re-dispatch Claude on that stream.
+  handoff `reason`, the same lease, and the `exit=42` proof (the failed run's
+  `log=` path and `.kovo-handoff.json` path, verbatim); do not re-dispatch
+  Claude on that stream. No proof in the brief = no Gemini spawn.
 - **Never sticky:** the next unrelated task starts back at Tier 1.
 
 ### Tier 3 — Final fallback: OpenCode (`opencode-go/deepseek-v4.1-flash`)
@@ -198,10 +227,14 @@ Same rule as `coordinator/SKILL.md` *Option 0*:
   conversation-side interactions stay on Neon.
 - **Routine native spawns omit `model`** (they inherit `gemini-4-neon-medium`).
   Hardcode `model="gemini-4-neon-high"` ONLY for: (a) the one-shot High
-  consults below, (b) Tier 2 `exit 42` (`safety_stops`) fallback workers, and
-  (c) optional cross-family kernel reviews ([§4](#4-r3-05-independent-kernel-review-fresh-opus-session)).
+  consults below (`name="consult-neon"`), (b) Tier 2 `exit 42`
+  (`safety_stops`) fallback workers carrying the `exit=42` proof, (c)
+  cross-family kernel reviews only as the proven `exit=42` fallback
+  ([§4](#4-r3-05-independent-kernel-review-fresh-opus-session)), and (d)
+  `council-plan` seats.
 - **Escalate ONLY these to a one-shot Neon High consult**, via
-  `swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`, and
+  `swarm(action="add", model="gemini-4-neon-high", workspace="inherit",
+  name="consult-neon")` (read-only, no file edits), and
   `swarm(action="kill")` that worker **immediately once it answers**:
   - hourly architecture reviews;
   - roadmap, priority, or backlog decisions;
@@ -230,9 +263,11 @@ author the diff — same-family review is allowed (Opus may review Opus):
 - **Default (any author) → fresh Claude Opus reviewer** via
   `node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"`
   (new session; never reuse the author's session or transcript).
-- **Optional different-family reviewer:** Gemini Neon (`swarm(action="add",
-  model="gemini-4-neon-high", workspace="inherit")`) — also the reviewer if
-  the Opus review dispatch exits `42`.
+- **Gemini Neon reviewer only on proven `exit 42`:** the reviewer authors a
+  corpus file, so a Gemini Neon reviewer (`swarm(action="add",
+  model="gemini-4-neon-high", workspace="inherit")`) falls under the §3 hard
+  ban — spawn it only when the Opus review dispatch exits `42`, with that
+  run's `exit=42` log + `.kovo-handoff.json` paths in the brief.
 - The `Reviewed-by:` model ID must be concrete (e.g. `claude-opus-5-5`);
   placeholders (`self`, `tbd`, bare `opus`) fail the gate closed.
 
@@ -409,7 +444,8 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
 2. Is this edit ≤ 2 files / ≤ ~30 mechanical lines? Otherwise → Tier 1 Claude
    Opus dispatch (`--mode implement` or `--mode research`) — kernel and
    security-adjacent work included; no pre-routing.
-3. Did any dispatch exit `42`? → escalate that stream only to Gemini Neon on the
+3. Did any dispatch exit `42`? → escalate that stream only (brief cites the
+   `exit=42` `log=` + `.kovo-handoff.json` paths) to Gemini Neon on the
    preserved worktree; a Neon content-safety block → OpenCode.
 4. Am I about to read raw logs/dumps/truth files or trace code inline? → stop
    and dispatch `--mode research` instead.
@@ -418,7 +454,7 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
 5b. Hourly architecture review, roadmap/priority/backlog decision,
    security-adjacent triage, hard-to-reverse design call, or user "think
    hard"? → one-shot Neon High consult (`swarm(action="add",
-   model="gemini-4-neon-high", workspace="inherit")`, <= ~30K-token
+   model="gemini-4-neon-high", workspace="inherit", name="consult-neon")`, <= ~30K-token
    summaries-only brief), kill it once it answers; stay on
    `gemini-4-neon-medium` otherwise (routine helpers `inherit`, never `flash`).
 6. Batch in flight? → pulse every ~30 min, consult at each threshold and at least
