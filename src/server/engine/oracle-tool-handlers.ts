@@ -25,7 +25,7 @@ import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes, type ScriptProofAdjudication } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { withReproducerPrimitives } from '../verify/script/plain-reproducer-shim.ts'
 import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
-import type { HostCanaryMintRecord, IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
+import { bindHostMintsFromRecordedExchanges, bindHostMintsFromSignedTranscript, type HostCanaryMintRecord, type IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 import { agentProofAttribution, serializeCompositeProofReceiptRow } from '../verify/inline/exec-verify.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof, type AgentScriptProofResult } from '../verify/script/agent-script-proof.ts'
 import { resolveScopedBrowserDriverForVerify } from '../verify/script/verify-support.ts'
@@ -266,12 +266,13 @@ export type SubmitVerifyScriptHandler = ((args: SubmitVerifyScriptArgs) => Promi
 }
 
 /** `verify_claim` oracle ids: K1 `tenancy_canary` routes to the direct-oracle `verify_chain` seam; the rest are explicit v11 claims. */
-export const VERIFY_CLAIM_ORACLES = ['tenancy_canary', 'field_scope_rls', 'intra_tenant_rbac_bfla', 'capability_lattice', 'identity_binding', 'anti_abuse_parity'] as const
+export const VERIFY_CLAIM_ORACLES = ['tenancy_canary', 'field_scope_rls', 'intra_tenant_rbac_bfla', 'capability_lattice', 'identity_binding', 'anti_abuse_parity', 'flow_canary'] as const
 export type VerifyClaimOracle = typeof VERIFY_CLAIM_ORACLES[number]
 const V11_CLAIM_REQUIRED_ARGS: Readonly<Record<Exclude<VerifyClaimOracle, 'tenancy_canary'>, readonly string[]>> = {
   field_scope_rls: ['canary', 'objectId', 'fieldPath', 'privilegedExchangeId', 'witnessExchangeId'], intra_tenant_rbac_bfla: ['probeExchangeId'],
   capability_lattice: ['probeExchangeId', 'capabilityUnlockBeforeExchangeId', 'capabilityUnlockAfterExchangeId'],
   identity_binding: ['canary', 'attackerPrincipal', 'victimPrincipal', 'bindingExchangeId', 'selfReadExchangeId'], anti_abuse_parity: ['invalidBurstExchangeIds', 'validControlExchangeId'],
+  flow_canary: ['canary', 'seedExchangeId', 'probeExchangeId', 'anonControlExchangeId'],
 }
 const RBAC_OPTIONAL_ID_ARGS = ['privilegedControlExchangeId', 'beforeReadExchangeId', 'afterReadExchangeId', 'capabilityUnlockBeforeExchangeId', 'capabilityUnlockAfterExchangeId'] as const
 /** Build a typed v11 claim from flat `verify_claim` args; every cited exchange id is resolved to its host id (unknown ids fail closed, never guessed). */
@@ -288,6 +289,7 @@ export function buildV11ClaimFromArgs(args: Readonly<Record<string, unknown>>, r
   const claim: V11OracleClaim = oracle === 'field_scope_rls' ? { oracle, canary: str('canary')!, objectId: str('objectId')!, fieldPath: str('fieldPath')!, privilegedExchangeId: one('privilegedExchangeId')!, witnessExchangeId: one('witnessExchangeId')! }
     : oracle === 'identity_binding' ? { oracle, canary: str('canary')!, attackerPrincipal: str('attackerPrincipal')!, victimPrincipal: str('victimPrincipal')!, bindingExchangeId: one('bindingExchangeId')!, selfReadExchangeId: one('selfReadExchangeId')!, ...opt('victimIdentifiers', list('victimIdentifiers')) }
     : oracle === 'anti_abuse_parity' ? { oracle, invalidBurstExchangeIds: ids('invalidBurstExchangeIds'), validControlExchangeId: one('validControlExchangeId')! }
+    : oracle === 'flow_canary' ? { oracle, canary: str('canary')!, seedExchangeId: one('seedExchangeId')!, probeExchangeId: one('probeExchangeId')!, anonControlExchangeId: one('anonControlExchangeId')! }
     : { oracle: 'intra_tenant_rbac', probeExchangeId: one('probeExchangeId')!, ...Object.assign({}, ...RBAC_OPTIONAL_ID_ARGS.map(k => opt(k, one(k)))), ...opt('controlExchangeIds', ids('controlExchangeIds')), ...opt('anonExchangeIds', ids('anonExchangeIds')), ...opt('targetTenant', str('targetTenant')), ...opt('readbackMarker', str('readbackMarker')), ...opt('readbackField', str('readbackField')) }
   return unknown.length > 0 ? { ok: false, errorCode: 'UNKNOWN_EXCHANGE_ID', missing: [...new Set(unknown)] } : { ok: true, claim }
 }
@@ -354,9 +356,9 @@ function normalizeTargetUrl(
 function buildLiveExperimentRunner(deps: {
   readonly host: V9LiveSeamHost; readonly run: Run; readonly assignment: Assignment; readonly grant: Grant; readonly secrets: readonly NamedSecret[]; readonly metrics: V9LiveMetrics
   readonly hostMintLedger?: readonly HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly credentialProvenance?: CredentialProvenanceStore | null
-}): (plan: ExperimentPlan, steps: ReplayTranscriptExchange[]) => Promise<TranscriptAdjudicationOutcome> {
+}): (plan: ExperimentPlan, steps: ReplayTranscriptExchange[], recorded?: RecordedRequestExchange[]) => Promise<TranscriptAdjudicationOutcome> {
   const { host, run, assignment, grant, secrets, metrics } = deps
-  return (plan, steps) => executeExperimentPlan({
+  return (plan, steps, recorded) => executeExperimentPlan({
     plan: {
       ...plan,
       ...(deps.hostMintLedger && !plan.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
@@ -381,6 +383,7 @@ function buildLiveExperimentRunner(deps: {
           body: res.body, durationMs: res.durationMs, secrets,
         })
         steps.push({ exchangeId: saved.id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, status: res.status, personaHandle: res.personaHandle ?? p ?? null, sessionRole: EXPERIMENT_CONTROL_ROLES.has(arm.role) ? 'control' : 'probe' })
+        recorded?.push({ exchangeId: saved.id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, ...(p ? { persona: p } : {}), ...(arm.body !== undefined ? { requestBody: arm.body } : {}), status: res.status, timestampMs: Date.now() })
         return { exchangeId: saved.id, status: res.status, headers: res.respHeaders, body: res.body }
       },
     },
@@ -401,8 +404,8 @@ export function createV9LiveOracleHandlers(deps: {
   readonly verifyBackend: WorkerBackend | null
   /** Jailed white-box repo root for `code_graph`; absent/null makes `code_graph` fail closed with `REPO_ROOT_UNAVAILABLE`. */
   readonly repoRoot?: string | null
-  /** Optional host-minted canary ledger + role premises + derived credential provenance for transcript adjudication. */
-  readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  /** Optional SHARED run host-minted canary ledger (bound in place by `bindHostMintsFromRecordedExchanges`) + role premises + derived credential provenance for transcript adjudication. */
+  readonly hostMintLedger?: HostCanaryMintRecord[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly credentialProvenance?: CredentialProvenanceStore | null
   /** Optional explicit USD budget override (kept for call-site compatibility; operator run budget applies). */
@@ -519,6 +522,7 @@ export function createV9LiveOracleHandlers(deps: {
         let confirmed = Boolean(proof.verdict.confirmed && (comp || single))
         let rawReason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason ?? 'kernel rejected script'
         let adjudicatedReceiptRow: ReplayProofReceiptRow | undefined
+        if (proof.hostTranscript) bindHostMintsFromSignedTranscript(deps.hostMintLedger, proof.hostTranscript, run.id, grant.personas ?? new Map())
         // One authoritative seam: claim-less (plain 5-primitive) transcripts and single-boundary composite
         // `edge_binding` rejections are judged by the HostTranscriptAdjudicator over the HMAC-signed host transcript.
         const adj = confirmed ? null : adjudicateScriptProofTranscript({
@@ -570,6 +574,7 @@ export function createV9LiveOracleHandlers(deps: {
   }
   const runExperiment = buildLiveExperimentRunner(deps)
   const adjudicateClaim = async (claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<HostAdjudicatedToolOutcome> => {
+    bindHostMintsFromRecordedExchanges(deps.hostMintLedger, recorded, grant.personas ?? new Map())
     const out = adjudicateTranscript({ v11Claim: claim, recordedExchanges: recorded, personas: grant.personas ?? new Map(), ...(vulnClassHint ? { vulnClassHint } : {}), ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}), ...(deps.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}), credentialProvenance: deps.credentialProvenance ?? null })
     const probeId = out.receiptRow ? recorded.findLast(ex => out.exchangeIds.includes(ex.exchangeId) && ex.pathAndQuery === out.receiptRow!.receipt.target.pathAndQuery)?.exchangeId : undefined
     return settleAdjudication('verify_claim', out, recorded.filter(ex => out.exchangeIds.includes(ex.exchangeId)).map(ex => toHostStep(ex, probeId)), vulnClassHint)
@@ -579,13 +584,13 @@ export function createV9LiveOracleHandlers(deps: {
     codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null }),
     getVerifyScriptBudget: getScriptBudget,
     submitVerifyScript: Object.assign(submitVerifyScript, { adjudicateClaim }),
-    async runExperimentPlan({ canary, ...plan }) {
-      const mint = canary ? deps.hostMintLedger?.find(m => m.canary === canary) : undefined
+    async runExperimentPlan({ canary: rawCanary, ...plan }) {
+      const canary = rawCanary ?? plan.flowCanary, mint = canary ? deps.hostMintLedger?.find(m => m.canary === canary) : undefined
       if (canary && (!mint || mint.mintedInExchangeId)) { // the experiment adjudicates its OWN fresh transcript: its victim_setup arm must be the canary's first (binding) use
         return { confirmed: false, reason: mint ? 'canary_already_bound: canary was already written by an earlier exchange' : 'canary_unknown: canary was not minted by the host this run', oracleId: plan.bugClass, adjudicatorPath: 'none', vulnClass: plan.vulnClassHint ?? plan.bugClass, rejectedBy: 'host_preflight', missingFact: 'victim_anchor', recoveryHint: 'Next step: mint a FRESH canary with mint_canary({"purpose":"victim_seed","principalId":"<victim>"}) and write it in this experiment\'s victim_setup arm (never reuse a canary another request already carried).', exchangeIds: [] }
       }
-      const steps: ReplayTranscriptExchange[] = []
-      return settleAdjudication('run_experiment', await runExperiment(plan, steps), steps, plan.vulnClassHint)
+      const steps: ReplayTranscriptExchange[] = [], recorded: RecordedRequestExchange[] = [], out = await runExperiment(plan, steps, recorded)
+      bindHostMintsFromRecordedExchanges(deps.hostMintLedger, recorded, grant.personas ?? new Map()); return settleAdjudication('run_experiment', out, steps, plan.vulnClassHint) // bind AFTER every clean replay pass (each re-seeds a fresh fact log)
     },
 
     async mintCanary(args) {

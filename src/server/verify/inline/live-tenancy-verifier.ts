@@ -17,6 +17,8 @@ import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest } from '../../protocol/operation-ir.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
+import type { HostSignedTranscript } from '../../composite-receipt.ts'
+import { HostFactLog } from '../../host-fact-log.ts'
 import {
   buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
   findMarkerField, hasSecondaryFkWriteSignal, isBenignFieldOnlyPatchExchange, isCleanEmptyQueryGet, isValidBaselineId,
@@ -756,14 +758,8 @@ export function evaluateLiveTenancyOrRbac(input: LiveTenancyVerifierInput): Live
   const dir = buildPersonaDirectory(input.personas)
   const allExchanges = input.recordedExchanges.map((ex, idx) => toKernelExchange(ex, idx + 1, dir))
   const probe = input.terminalExchangeId ? allExchanges.find(ex => ex.exchangeId === input.terminalExchangeId) : allExchanges[allExchanges.length - 1]
-  if (!probe) {
-    return {
-      confirmed: false, oracleId: input.oracle, rejectedBy: 'missing_probe_exchange',
-      reason: 'terminal probe exchange is absent from the host broker transcript',
-      vulnClass: input.oracle === 'tenancy_canary' ? 'cross_tenant_data_access' : 'bfla',
-      operationKey: null, exchangeIds: [], evidence: { oracleId: input.oracle, kernelConfirmed: false },
-    }
-  }
+  if (!probe) return { confirmed: false, oracleId: input.oracle, rejectedBy: 'missing_probe_exchange', reason: 'terminal probe exchange is absent from the host broker transcript',
+    vulnClass: input.oracle === 'tenancy_canary' ? 'cross_tenant_data_access' : 'bfla', operationKey: null, exchangeIds: [], evidence: { oracleId: input.oracle, kernelConfirmed: false } }
   return input.oracle === 'tenancy_canary'
     ? evaluateLiveTenancyCanary(input, allExchanges, dir, probe)
     : evaluateLiveIntraTenantRbac(input, allExchanges, dir, probe)
@@ -771,8 +767,7 @@ export function evaluateLiveTenancyOrRbac(input: LiveTenancyVerifierInput): Live
 
 /** Extract host-minted high-entropy tenancy/RBAC canary records from grant personas. */
 export function seedHostMintLedgerFromGrant(personas?: ReadonlyMap<string, ResolvedPersona>): HostCanaryMintRecord[] {
-  const out: HostCanaryMintRecord[] = [], seen = new Set<string>()
-  if (!personas) return out
+  const out: HostCanaryMintRecord[] = [], seen = new Set<string>(); if (!personas) return out
   for (const ident of buildPersonaDirectory(personas).values()) {
     if (!ident.tenant) continue
     for (const canary of ident.canaryMarkers) {
@@ -784,3 +779,21 @@ export function seedHostMintLedgerFromGrant(personas?: ReadonlyMap<string, Resol
   }
   return out
 }
+
+/** Bind each unbound host-minted `kovo_tc_` victim_seed mint in place (first binding wins) to its owner persona's first recorded 2xx exchange carrying it in request path/query/body (any sender: http_send / run_experiment / submit_verify_script). */
+export function bindHostMintsFromRecordedExchanges(ledger: HostCanaryMintRecord[] | undefined, exchanges: readonly RecordedRequestExchange[], personas: ReadonlyMap<string, ResolvedPersona>): number {
+  const dir = buildPersonaDirectory(personas); let bound = 0
+  ledger?.forEach((m, i) => {
+    if (m.purpose !== 'victim_seed' || m.mintedInExchangeId || !TENANCY_CANARY_RE.test(m.canary)) return
+    for (const [idx, ex] of exchanges.entries()) {
+      if (!`${ex.pathAndQuery}\n${ex.requestBody ?? ''}\n${safeSerialize(ex.requestJson)}`.includes(m.canary)) continue
+      const id = dir.get(norm(ex.persona)), tenant = id?.tenant
+      if (!id || !tenant || (m.ownerPersona ? norm(m.ownerPersona) !== norm(id.handle) : isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== tenant)) return // foreign / anon carrier first: never re-attribute custody
+      if (ex.status >= 200 && ex.status < 300) { ledger[i] = { ...m, ownerPersona: m.ownerPersona || id.handle, ownerTenant: isNamedTenant(m.ownerTenant) ? m.ownerTenant : tenant, mintedInExchangeId: ex.exchangeId, mintedSeq: idx + 1 }; bound += 1; return }
+    }
+  })
+  return bound
+}
+/** `bindHostMintsFromRecordedExchanges` over a `submit_verify_script` proof's host-signed transcript (request bytes re-derived by `HostFactLog`). */
+export const bindHostMintsFromSignedTranscript = (ledger: HostCanaryMintRecord[] | undefined, transcript: HostSignedTranscript, runId: string, personas: ReadonlyMap<string, ResolvedPersona>): number =>
+  bindHostMintsFromRecordedExchanges(ledger, HostFactLog.fromTranscript(transcript, { runId }).orderedExchanges().map(f => ({ exchangeId: f.exchangeId, origin: f.origin, method: f.method, pathAndQuery: f.pathAndQuery, ...(f.actor ? { persona: f.actor } : {}), ...(f.rawRequestBody !== null ? { requestBody: f.rawRequestBody } : {}), status: f.status ?? 0, timestampMs: f.seq })), personas)

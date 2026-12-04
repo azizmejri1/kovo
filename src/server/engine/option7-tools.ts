@@ -771,30 +771,30 @@ async function executeVerifyClaim(ctx: Option7ToolContext, branchId: string, ass
   if (res.confirmed) recordHostAdjudicatedFinding(ctx, asset, res, `claim_${oracle}`, strArg(action.attackerPrincipal) || 'host_transcript')
   return adjudicatedSummary('verify_claim', oracle, res, ctx.deps.principals, { directClaim: true })
 }
-const EXPERIMENT_ORACLE_CLASS: Readonly<Record<string, AdjudicatorBugClass>> = { tenancy_canary: 'authz_tenancy', intra_tenant_rbac_bfla: 'authz_rbac', capability_lattice: 'authz_rbac' }
+const EXPERIMENT_ORACLE_CLASS: Readonly<Record<string, AdjudicatorBugClass>> = { tenancy_canary: 'authz_tenancy', intra_tenant_rbac_bfla: 'authz_rbac', capability_lattice: 'authz_rbac', flow_canary: 'authz_tenancy' }
 const EXPERIMENT_ARM_ROLES: ReadonlySet<string> = new Set(['victim_setup', 'privileged_control', 'attacker_baseline', 'before_readback', 'probe', 'after_readback', 'anon_control', 'denied_control'])
 /** `run_experiment`: host-executed multi-arm plan (fresh per-persona credentials + CSRF), adjudicated + clean-replayed by the shared `executeExperimentPlan`. */
 async function executeRunExperiment(ctx: Option7ToolContext, asset: CrownJewelAsset, action: Readonly<Record<string, unknown>>): Promise<string> {
-  const run = ctx.deps.oracleHandlers?.runExperimentPlan, oracle = strArg(action.oracle), bugClass = EXPERIMENT_ORACLE_CLASS[oracle]
+  const run = ctx.deps.oracleHandlers?.runExperimentPlan, oracle = strArg(action.oracle), bugClass = EXPERIMENT_ORACLE_CLASS[oracle], canary = strArg(action.canary)
   if (!run) return toolErrorSummary('run_experiment', 'RUN_EXPERIMENT_UNAVAILABLE', 'run_experiment is not wired for this run.', 'Record each arm with http_send and call verify_chain / verify_claim.')
-  if (!bugClass) return toolErrorSummary('run_experiment', 'UNSUPPORTED_ORACLE', `run_experiment adjudicates ${Object.keys(EXPERIMENT_ORACLE_CLASS).join(' | ')} plans (got '${oracle}')`, 'For field_scope_rls / identity_binding / anti_abuse_parity, record each arm with http_send then call verify_claim with the exchange ids.')
-  const seedId = strArg(action.seedExchangeId), seed = seedId ? findRecordedExchange(ctx, seedId) : undefined
+  if (!bugClass || (oracle === 'flow_canary' && !canary)) return bugClass ? toolErrorSummary('run_experiment', 'INVALID_TOOL_ARGS', 'run_experiment flow_canary needs canary: a FRESH victim_seed token the victim_setup arm writes', 'Call mint_canary({"purpose":"victim_seed","principalId":"<victim>"}) and retry with that canary.') : toolErrorSummary('run_experiment', 'UNSUPPORTED_ORACLE', `run_experiment adjudicates ${Object.keys(EXPERIMENT_ORACLE_CLASS).join(' | ')} plans (got '${oracle}')`, 'For field_scope_rls / identity_binding / anti_abuse_parity, record each arm with http_send then call verify_claim with the exchange ids.')
+  const seedId = strArg(action.seedExchangeId), seed = seedId ? findRecordedExchange(ctx, seedId) : undefined, seedTokens = new Set(`${seed?.path ?? ''}\n${typeof seed?.body === 'string' ? seed.body : ''}`.match(/kovo_tc_[0-9a-f]{32}/g) ?? []), swap = (s: string): string => (canary && seedTokens.size === 1 ? s.replaceAll([...seedTokens][0]!, canary) : s) // a replayed seed writes the FRESH canary
   if (seedId && !seed) return toolErrorSummary('run_experiment', 'UNKNOWN_EXCHANGE_ID', `run_experiment: unknown seedExchangeId '${seedId}'`, 'Cite a recorded victim create exchange (ex_N) or include an explicit victim_setup arm.')
   const rawArms = Array.isArray(action.arms) ? action.arms.filter(isPlainRecord) : []
-  const seedArm = seed && !rawArms.some(a => a.role === 'victim_setup') ? [{ role: 'victim_setup', principalId: seed.personaId ?? 'anon', origin: seed.origin, method: seed.method, path: seed.path, ...(typeof seed.body === 'string' ? { body: seed.body } : {}), ...(seed.headers?.['content-type'] ? { headers: { 'content-type': seed.headers['content-type'] } } : {}) }] : []
+  const seedArm = seed && !rawArms.some(a => a.role === 'victim_setup') ? [{ role: 'victim_setup', principalId: seed.personaId ?? 'anon', origin: seed.origin, method: seed.method, path: swap(seed.path), ...(typeof seed.body === 'string' ? { body: swap(seed.body) } : {}), ...(seed.headers?.['content-type'] ? { headers: { 'content-type': seed.headers['content-type'] } } : {}) }] : []
   const arms: ExperimentArm[] = []
   for (const [i, a] of [...seedArm, ...rawArms].entries()) {
     const role = strArg(a.role), principalId = strArg(a.principalId), method = (strArg(a.method) || 'GET').toUpperCase(), norm = normalizeHttpOriginAndPath(strArg(a.origin) || asset.origins[0] || ctx.allowedOrigins[0] || '', strArg(a.path))
     if (!EXPERIMENT_ARM_ROLES.has(role) || principalId.length === 0 || !HTTP_METHODS.has(method) || !norm.ok) return toolErrorSummary('run_experiment', 'INVALID_TOOL_ARGS', `run_experiment arm ${i}: needs role (${[...EXPERIMENT_ARM_ROLES].join('|')}), principalId, method and a relative path${norm.ok ? '' : ` (${norm.message})`}`, 'Fix the arm and retry.', { armIndex: i })
-    const originDenied = checkAllowedOrigin(ctx, 'run_experiment', norm.origin)
-    if (originDenied !== null) return originDenied
+    const originDenied = checkAllowedOrigin(ctx, 'run_experiment', norm.origin); if (originDenied !== null) return originDenied
     assertPrincipalAllowed(principalId, ctx.principalPolicy(), { origin: norm.origin, routeKey: `${norm.origin} ${method} ${normalizePathTemplate(norm.path)}` })
     const headers = coerceStringRecord(a.headers), body = typeof a.body === 'string' ? a.body : undefined
     arms.push({ role: role as ExperimentArmRole, origin: norm.origin, method, path: norm.path, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(body !== undefined ? { body } : {}), ...(isAnonPrincipal(principalId.toLowerCase()) ? {} : { principalId }) })
   }
   if (arms.length === 0 || arms.length > 16 || !arms.some(a => a.role === 'probe')) return toolErrorSummary('run_experiment', 'INVALID_TOOL_ARGS', `run_experiment needs 1-16 arms including a probe arm (got ${arms.length})`, 'Add the attacker/member probe arm (plus victim_setup / controls) and retry.')
-  const mode = strArg(action.mode), vulnClassHint = strArg(action.vulnClass), canary = strArg(action.canary)
-  const res = await run({ bugClass, origin: arms.at(-1)!.origin, arms, ...(mode === 'read' || mode === 'write' || mode === 'delete' ? { mode } : {}), ...(vulnClassHint ? { vulnClassHint } : {}), ...(canary ? { canary } : {}) })
+  const mode = strArg(action.mode), vulnClassHint = strArg(action.vulnClass), { principalId: _probePrincipal, ...anonReplay } = arms.findLast(a => a.role === 'probe')!
+  if (oracle === 'flow_canary' && !arms.some(a => a.role === 'anon_control')) arms.push({ ...anonReplay, role: 'anon_control' }) // flow_canary's anon control replays the probe bytes verbatim
+  const res = await run({ bugClass, origin: arms.at(-1)!.origin, arms, ...(mode === 'read' || mode === 'write' || mode === 'delete' ? { mode } : {}), ...(vulnClassHint ? { vulnClassHint } : {}), ...(canary ? { canary, ...(oracle === 'flow_canary' ? { flowCanary: canary } : {}) } : {}) })
   if (res.confirmed) recordHostAdjudicatedFinding(ctx, asset, res, `experiment_${oracle}`, arms.findLast(a => a.role === 'probe')?.principalId ?? 'anon')
   return adjudicatedSummary('run_experiment', oracle, res, ctx.deps.principals, { hostExchangeIds: res.exchangeIds.slice(0, 16), wireSent: true })
 }
