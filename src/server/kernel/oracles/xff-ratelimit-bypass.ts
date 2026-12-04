@@ -5,11 +5,17 @@
  * Defensive QA framing: falsifies static headers, window rollovers, multi-replica counters, and asymmetry.
  */
 import {
+  evaluateAntiAbuseParity, getUniqueHeaderCI, parseNonNegInt, readUniqueIntHeaders,
+  type AntiAbuseParityInput, type RateLimitHeadersLike,
+} from './anti-abuse-parity.ts'
+import {
   CONTROL_OR_SPACE_RE, HTTP_METHOD_RE, isHostVerifiedExchangeWitness, normalizeCleanPath,
   normalizeHttpOrigin, rejectModernSaasVerdict,
   type HostVerifiedExchangeWitness, type ModernSaasOracleVerdict,
 } from './sca-corroborated-cve.ts'
 
+export { evaluateAntiAbuseParity } from './anti-abuse-parity.ts'
+export type { AntiAbuseExchange, AntiAbuseParityInput, AntiAbuseParityVerdict } from './anti-abuse-parity.ts'
 export { createHostVerifiedExchangeWitness, isHostVerifiedExchangeWitness } from './sca-corroborated-cve.ts'
 export type { HostVerifiedExchangeWitness, ModernSaasOracleId, ModernSaasOracleVerdict } from './sca-corroborated-cve.ts'
 
@@ -25,9 +31,10 @@ export interface XffRateLimitExchange {
 export interface XffRateLimitBypassInput {
   readonly baseline: readonly XffRateLimitExchange[]; readonly spoofed: XffRateLimitExchange
   readonly spoofedFollowUp: XffRateLimitExchange; readonly postSpoofControl: XffRateLimitExchange
+  readonly antiAbuseParity?: AntiAbuseParityInput
 }
 
-type HeadersLike = Readonly<Record<string, string>> | null | undefined
+type HeadersLike = RateLimitHeadersLike
 interface ParsedXff { canonicalChain: string; clientIp: string }
 interface ParsedStructuredRateLimit {
   ok: boolean; policyName: string | null; limit: number | null; remaining: number | null; reset: number | null; reason?: string
@@ -142,17 +149,6 @@ function diffNonXffHeaderName(a: HeadersLike, b: HeadersLike): string | null {
   return null
 }
 
-function getUniqueHeaderCI(headers: HeadersLike, targetLower: string): { ok: boolean; value: string | null } {
-  if (!headers || typeof headers !== 'object') return { ok: true, value: null }
-  let found: string | null = null
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.trim().toLowerCase() !== targetLower) continue
-    if (typeof v !== 'string' || found !== null) return { ok: false, value: null }
-    found = v
-  }
-  return { ok: true, value: found }
-}
-
 function parseXffHeader(headers: HeadersLike): { present: boolean; valid: boolean; parsed: ParsedXff | null } {
   const bad = { present: true, valid: false, parsed: null }
   const hdr = getUniqueHeaderCI(headers, 'x-forwarded-for')
@@ -169,14 +165,6 @@ function parseXffHeader(headers: HeadersLike): { present: boolean; valid: boolea
     canonical.push(ip)
   }
   return { present: true, valid: true, parsed: { canonicalChain: canonical.join(', '), clientIp: canonical[0]! } }
-}
-
-function parseNonNegInt(raw: string | null): number | null {
-  if (raw === null) return null
-  const trimmed = raw.trim()
-  if (!NON_NEG_INT_RE.test(trimmed)) return null
-  const n = Number(trimmed)
-  return Number.isSafeInteger(n) && n >= 0 ? n : null
 }
 
 function splitOutsideQuotes(raw: string, delimiter: ',' | ';'): string[] | null {
@@ -353,19 +341,6 @@ function parseStructuredRateLimitPolicy(raw: string): ParsedStructuredRateLimitP
   return quota === null ? bad('missing_ratelimit_policy_quota') : { ok: true, policyName, quota, window }
 }
 
-function readUniqueIntHeaders(headers: HeadersLike, names: readonly string[]): { ok: true; values: number[] } | { ok: false; reason: string } {
-  const values: number[] = []
-  for (const name of names) {
-    const hdr = getUniqueHeaderCI(headers, name)
-    if (!hdr.ok) return { ok: false, reason: `duplicate_${name}` }
-    if (hdr.value === null) continue
-    const n = parseNonNegInt(hdr.value)
-    if (n === null) return { ok: false, reason: `invalid_${name}` }
-    values.push(n)
-  }
-  return { ok: true, values }
-}
-
 function readStructuredRL(headers: HeadersLike): { ok: true; parsed: ParsedStructuredRateLimit | null } | { ok: false; reason: string } {
   const hdr = getUniqueHeaderCI(headers, 'ratelimit')
   if (!hdr.ok) return { ok: false, reason: 'duplicate_ratelimit_header' }
@@ -446,6 +421,14 @@ const matchesStepOrDepleted = (prev: number, curr: number, step: number, status:
   prev - curr === step || (prev <= step && curr === 0 && status === 429)
 
 export function evaluateXffRateLimitBypass(input: XffRateLimitBypassInput): ModernSaasOracleVerdict {
+  if (input && typeof input === 'object' && input.antiAbuseParity !== undefined && input.baseline === undefined && input.spoofed === undefined) {
+    const v = evaluateAntiAbuseParity(input.antiAbuseParity)
+    return Object.freeze({
+      confirmed: v.confirmed, oracleId: 'xff_ratelimit_bypass' as const, reason: v.reason,
+      rejectedBy: v.rejectedBy, missingEvidence: v.missingEvidence,
+      evidence: Object.freeze({ ...v.evidence, delegatedOracleId: v.oracleId }),
+    })
+  }
   if (!input || typeof input !== 'object' || !Array.isArray(input.baseline) || !input.spoofed) {
     return rejectModernSaasVerdict(
       'xff_ratelimit_bypass', 'xff_malformed_input', ['baseline', 'spoofed', 'spoofedFollowUp', 'postSpoofControl'],
