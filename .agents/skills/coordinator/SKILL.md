@@ -154,9 +154,9 @@ according to this table:
 | Task Category | Route To | Scope & Output Contract |
 | :------------ | :------- | :---------------------- |
 | Trivial orchestration check (max **1** call/turn: `git status`/`log`, `scripts/certify-v8.ts`, `scripts/merge-stream.sh`, `scripts/parallel-pulse.sh`, `scripts/worker-source-hash.sh`, `npm run worker:build`, `manage_task`, `uptime`, `df`, `ls`) | **Coordinator (direct)** | Scorecard, merge, branch status, build, or host-health check only. Never chain inline digging after an orchestration check. |
-| Local codebase / benchmark / log forensics (`read_file` on `src/`/`worker/`/`benchmarks/`, `report.json` reject signatures, `.meta.json` details, deep code traces) | **Tier 1:** `node scripts/dispatch-worker.mjs --mode research --worktree "$REPO"` (Claude Code `opus`, read-only `--safe-mode --tools "Read,Grep,Glob"`, no scratch worktree); **Tier 2** (ONLY on exit `42`): `invoke_subagent(typeName: "research")` / `swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`; **Tier 3** (Neon content-safety block): OpenCode | Read-only inspection; returns concise structural summary (files, line numbers, mechanism class, recommended lease split; zero raw bodies/probes). |
+| Local codebase / benchmark / log forensics (`read_file` on `src/`/`worker/`/`benchmarks/`, `report.json` reject signatures, `.meta.json` details, deep code traces) | **Tier 1:** `node scripts/dispatch-worker.mjs --mode research --worktree "$REPO"` (Claude Code `opus`, read-only `--safe-mode --tools "Read,Grep,Glob"`, no scratch worktree); **Tier 2** (ONLY on exit `42`, brief cites that run's `exit=42` `log=` + `.kovo-handoff.json` paths): `invoke_subagent(typeName: "research")` / `swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`; **Tier 3** (Neon content-safety block): OpenCode | Read-only inspection; returns concise structural summary (files, line numbers, mechanism class, recommended lease split; zero raw bodies/probes). |
 | Live VM / SSH / Docker / DB / network debugging (`ssh`, `docker exec`, `sqlite3`, container logs, port/network probes) | `invoke_subagent(typeName: "self")` | Isolated shell/SSH/Docker/DB investigation; returns a **<=10-line** structured summary of findings and next action. |
-| Code edits / fixes / tests / docs (kernel / security-adjacent included) | `--tier standard`: `node scripts/dispatch-worker.mjs` (Claude Code `opus`); ONLY on exit `42`: `swarm(action="add", model="gemini-4-neon-high", workspace="share")` (Gemini Neon) | Exclusive disjoint file lease in an isolated worktree; commits locally and reports SHA + summary (escalate via the [3-tier ladder](#option-3--hard-no-opus-4-8-fallback-bridge-scriptsdispatch-workermjs); use OpenCode fallback below on content-safety block). |
+| Code edits / fixes / tests / scripts / docs (kernel / security-adjacent included; zero "quick"/"tiny" exceptions) | `--tier standard --fallback handoff`: `node scripts/dispatch-worker.mjs` (Claude Code `opus`); ONLY on exit `42` with the [`exit=42` proof](#hard-ban--no-gemini-implementation-spawn-without-exit42-proof-opus-guard-a) in the brief: `swarm(action="add", model="gemini-4-neon-high", workspace="share")` (Gemini Neon) | Exclusive disjoint file lease in an isolated worktree; commits locally and reports SHA + summary (escalate via the [3-tier ladder](#option-3--hard-no-opus-4-8-fallback-bridge-scriptsdispatch-workermjs); use OpenCode fallback below on content-safety block). |
 
 ## Worker Dispatch & Model Routing
 
@@ -165,6 +165,37 @@ pinned Claude Code `opus` army for every stream, a tier table whose only
 non-Opus routes are `exit 42` fallbacks, and a hard no-silent-fallback bridge
 ([`scripts/dispatch-worker.mjs`](../../../scripts/dispatch-worker.mjs)) that
 escalates on a preserved worktree.
+
+### HARD BAN — no Gemini implementation spawn without `exit=42` proof (`OPUS-GUARD: a`)
+
+`swarm(action="add", model="gemini-*")` is **banned** for ANY implementation,
+coding, test, script, or doc stream (this includes bypass-corpus authoring and
+gate-repair edits). The only two exceptions:
+
+- **(a) `council-plan` seat:** a read-only (`workspace="inherit"`) worker named
+  `c*-carbon` / `c*-neon` (e.g. `council-carbon`, `council-neon`), killed once
+  its file lands. These names are reserved for read-only seats: a `c*-carbon` /
+  `c*-neon` writer (`workspace="share"`) is itself a violation.
+- **(b) `exit=42` proof:** the brief cites **both** (1) the exact worker log
+  path of the failed Claude Opus `scripts/dispatch-worker.mjs` run, copied from
+  its `[dispatch-worker] DONE status=handoff exit=42 … log=<path>` or
+  `[run-batch] HANDOFF_IMMEDIATE job=<stream> exit=42 … log=<path>` line
+  (`${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs/<…>.log`), **and** (2) the
+  `.kovo-handoff.json` path that run wrote (`<worktree>/.kovo-handoff.json` on
+  the preserved worktree; for `--mode research`, the out-of-repo path printed
+  on stderr). Both must come from the same run, on that same stream.
+
+**Zero exceptions** for "quick", "tiny", "trivial", "doc", "copy", "test-only",
+or "non-kernel" tasks, and none for "Opus is slow/busy", quota, or
+convenience. Every such stream goes through
+`node scripts/dispatch-worker.mjs --tier standard --fallback handoff` (Claude
+Opus) or `node scripts/run-batch.mjs --pool auto`. One-shot Neon High
+**consults** ([Option 0](#option-0--coordinator-model-neon-medium-default-one-shot-neon-high-consults))
+are advisory, not streams: spawn them read-only as `name="consult-neon"`
+(`workspace="inherit"`) so they fall under the reserved seat names, and never
+let them edit files. Hygiene Playbook A counts every violation nightly as
+`unjustified_gemini_spawns` (`> 0` trips the morning anomaly card; see
+[`hygiene-and-retro/SKILL.md`](../hygiene-and-retro/SKILL.md) A1/A2).
 
 ### Option 0 — Coordinator Model: Neon Medium Default, One-Shot Neon High Consults
 
@@ -175,10 +206,14 @@ escalates on a preserved worktree.
   conversation-side interactions stay on Neon.
 - **Routine native spawns omit `model`** (they inherit `gemini-4-neon-medium`).
   Hardcode `model="gemini-4-neon-high"` ONLY for: (a) the one-shot High
-  consults below, (b) Tier 2 `exit 42` (`safety_stops`) fallback workers, and
-  (c) optional cross-family kernel reviews.
+  consults below (`name="consult-neon"`), (b) Tier 2 `exit 42`
+  (`safety_stops`) fallback workers whose brief carries the `exit=42` proof,
+  (c) cross-family kernel reviews only as the `exit=42` fallback for a failed
+  Opus review dispatch (same proof), and (d) `council-plan` seats — see the
+  [hard ban](#hard-ban--no-gemini-implementation-spawn-without-exit42-proof-opus-guard-a).
 - **Escalate ONLY these to a one-shot Neon High consult**, via
-  `swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`, and
+  `swarm(action="add", model="gemini-4-neon-high", workspace="inherit",
+  name="consult-neon")` (read-only, no file edits), and
   `swarm(action="kill")` that worker **immediately once it answers**:
   - hourly architecture reviews;
   - roadmap, priority, or backlog decisions;
@@ -211,11 +246,14 @@ escalates on a preserved worktree.
   soundness). **Always dispatch it through
   `scripts/dispatch-worker.mjs`** — never call `claude -p` directly, never pass
   `--fallback-model`.
-- **Quick native workers: `gemini-4-hydrogen-high`** (or
-  **`gemini-4-hydrogen-medium`** for trivial 1-file copy/test edits) remain
-  available via `swarm(action="add", model=...)` for straightforward UI polish,
-  layout/copy fixes, mechanical refactors, unit-test/doc cleanups, and
-  read-only audits (faster turnaround, lower quota burn).
+- **No quick Gemini workers.** `gemini-4-hydrogen-*` (or any other
+  `gemini-*`) native workers are **never** spawned for UI polish, layout/copy
+  fixes, mechanical refactors, unit-test/doc cleanups, or "trivial 1-file"
+  edits: those are implementation streams and go to Claude Opus via
+  `scripts/dispatch-worker.mjs --tier standard --fallback handoff` (batch them
+  with `run-batch.mjs --pool auto`). Read-only audits go to
+  `--mode research`. See the
+  [hard ban](#hard-ban--no-gemini-implementation-spawn-without-exit42-proof-opus-guard-a).
 - **R3-05 independent kernel review: fresh Claude Opus session** (AGENTS.md
   *Independent kernel review lane*):
   - Every behavioral confirmation-kernel diff (any author, including
@@ -227,9 +265,11 @@ escalates on a preserved worktree.
     node scripts/dispatch-worker.mjs --mode review --worktree "$WT" \
       --prompt-file "$WT/.kovo-scratch/review-brief.md"
     ```
-  - Same-family review is allowed (Opus may review Opus); a different-family
-    reviewer (Gemini Neon) is optional, and is the reviewer if the Opus review
-    dispatch exits `42`. Never reuse the author's session or transcript.
+  - Same-family review is allowed (Opus may review Opus). A Gemini Neon
+    reviewer authors a corpus file, so it falls under the
+    [hard ban](#hard-ban--no-gemini-implementation-spawn-without-exit42-proof-opus-guard-a):
+    it is spawned only when the Opus review dispatch exits `42` and its brief
+    carries that run's `exit=42` log + `.kovo-handoff.json` paths. Never reuse the author's session or transcript.
   - The reviewer still authors the rejecting `"side": "fp"` bypass corpus case
     and a concrete `Reviewed-by: claude-opus-5-5 <bypass-case-id>` trailer
     (placeholders such as `self`/`tbd`/bare `opus` fail the gate closed).
@@ -243,7 +283,7 @@ escalates on a preserved worktree.
 | Route | When | Command |
 | :---- | :--- | :------ |
 | **Default — ALL streams** (product / infra / UI / tests / refactors / docs / research **and** confirmation kernel, verifier, probe/oracle internals, `trace-proof-compiler.ts`, `causal-autocompiler*`, exploit/replay forensics) | Always first | Claude Code `opus` (`claude-opus-5-5`): `scripts/dispatch-worker.mjs --tier standard` |
-| **Fallback 1** | ONLY when that stream's dispatch exits `42` (`safety_stops > 0`, cyber refusal, downgrade) | Gemini Neon: `swarm(action="add", model="gemini-4-neon-high")` on the preserved worktree |
+| **Fallback 1** | ONLY when that stream's dispatch exits `42` (`safety_stops > 0`, cyber refusal, downgrade) **and** the brief cites that run's `exit=42` `log=` path + `.kovo-handoff.json` path | Gemini Neon: `swarm(action="add", model="gemini-4-neon-high")` on the preserved worktree |
 | **Fallback 2 (final)** | ONLY when Neon hits a native content-safety block | OpenCode: `opencode run -m opencode-go/deepseek-v4.1-flash --auto --archived` (or `--tier security-adjacent --fallback opencode`) |
 | **Independent kernel review (R3-05)** | Behavioral confirmation-kernel diffs | Fresh Claude Opus session (`claude-opus-5-5`, `--mode review`) authoring a rejecting `"side": "fp"` bypass case; same-family allowed, different-family optional |
 
@@ -315,8 +355,9 @@ What the bridge guarantees:
 2. **Secondary (exit `42` + `.kovo-handoff.json`):** the Antigravity
    coordinator spawns a **Gemini Neon** (`gemini-4-neon-high`) worker on the
    preserved worktree (`swarm(action="add", workspace="share",
-   model="gemini-4-neon-high")`), passing the handoff `reason` and the same
-   file lease. Do not re-dispatch Claude on the same stream.
+   model="gemini-4-neon-high")`), passing the handoff `reason`, the same
+   file lease, and the `exit=42` proof (the failed run's `log=` path and its
+   `.kovo-handoff.json` path, verbatim) in the brief. Do not re-dispatch Claude on the same stream.
 3. **Tertiary (`--fallback opencode`, or Gemini Neon hits a native
    content-safety block):** `opencode run -m opencode-go/deepseek-v4.1-flash
    --auto --archived` on the exact same worktree (the bridge runs it
@@ -409,7 +450,7 @@ Before issuing tool calls in any turn, verify:
    `manage_task`, `merge-stream.sh`, `uptime`, `df`) in the coordinator thread:
    - Local codebase / benchmark / log forensics -> Tier 1 `scripts/dispatch-worker.mjs --mode research --worktree "$REPO"` (Claude Code `opus`); ONLY on exit `42` -> Tier 2 `invoke_subagent(typeName: "research")` (Gemini Neon); Neon content-safety block -> Tier 3 OpenCode
    - Live VM / SSH / Docker / DB / network debugging -> `invoke_subagent(typeName: "self")` (returns <=10-line summary)
-   - Code edits / fixes (kernel / security-adjacent included) -> `scripts/dispatch-worker.mjs --tier standard`; ONLY on exit `42` -> `swarm(action="add", model="gemini-4-neon-high", workspace="share")`
+   - Code edits / fixes / tests / scripts / docs (kernel / security-adjacent included; no "quick"/"tiny" exceptions) -> `scripts/dispatch-worker.mjs --tier standard --fallback handoff`; ONLY on exit `42` with the `exit=42` `log=` + `.kovo-handoff.json` paths in the brief -> `swarm(action="add", model="gemini-4-neon-high", workspace="share")`
 2. Am I about to run `ssh`, `docker exec`, `sqlite3`, `read_file` on
    `src/`/`worker/`/`benchmarks/`, or print benchmark forensics
    (`topRejectDetails`, finding titles, routes/error signatures,
@@ -427,13 +468,16 @@ Before issuing tool calls in any turn, verify:
    (Claude Code pinned to `claude-opus-5-5`, never `--fallback-model`); no
    `--tier security-adjacent` pre-routing. Did any dispatch exit
    `42` with a `.kovo-handoff.json`? **Spawn a Gemini Neon worker on that
-   preserved worktree now (tertiary: `opencode run -m
+   preserved worktree now, citing that run's `exit=42` `log=` path and
+   `.kovo-handoff.json` path in its brief** — any other `gemini-*` spawn for
+   an implementation stream is banned (the hard ban; counted as
+   `unjustified_gemini_spawns`) **(tertiary: `opencode run -m
    opencode-go/deepseek-v4.1-flash --auto --archived`).** Are kernel diffs
    reviewed by a **fresh independent Claude `opus` session** (`--mode review`,
    `Reviewed-by: claude-opus-5-5 <bypass-case-id>`; same-family allowed),
    synchronously or post-merge via `Post-review: pending <review-id>`?
 5b. Am I about to spawn a native `self` subagent for a standard/non-security coding task (UI, CLI, scripts, tests, docs, refactors)? **Stop — route it to Claude Code `opus` via `scripts/dispatch-worker.mjs` instead.**
-5c. Am I on `gemini-4-neon-medium` with routine native helpers on `Model: inherit` (never `flash`)? Is this an hourly architecture review, roadmap/priority/backlog decision, security-adjacent triage, hard-to-reverse design call, or a user "think hard"? **Spawn a one-shot Neon High consult (`swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`) with a self-contained <= ~30K-token summaries-only brief, then kill it once it answers** — never `swarm(action="model")` the coordinator itself to High.
+5c. Am I on `gemini-4-neon-medium` with routine native helpers on `Model: inherit` (never `flash`)? Is this an hourly architecture review, roadmap/priority/backlog decision, security-adjacent triage, hard-to-reverse design call, or a user "think hard"? **Spawn a one-shot Neon High consult (`swarm(action="add", model="gemini-4-neon-high", workspace="inherit", name="consult-neon")`, read-only) with a self-contained <= ~30K-token summaries-only brief, then kill it once it answers** — never `swarm(action="model")` the coordinator itself to High.
 6. Is any clean, completed branch ready to merge (and is the main checkout
    free)? **Merge, gate, and kill the worker now** — several ready branches go
    through one `merge-queue-daemon.mjs --once` merge train (pace rule 5). Any

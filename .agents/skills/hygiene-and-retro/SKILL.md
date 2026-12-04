@@ -157,8 +157,9 @@ console.log(JSON.stringify({runningWorkers:r.length,mergeReady:q,mainRed:red,p0O
 Run this check from a repo checkout (it reads `scripts/unwired-baseline.json`
 and `git`). It parses **only** structured state: `worker-registry.json`
 fields, one-line `worker-gate:` / `run-fast-tests:` / `run-static-checks:`
-summary lines from merge logs, and `type` counts from the room transcript. It
-never prints bodies, prompts, diffs, or test output.
+summary lines from merge logs, and `type` counts plus `swarm` `add` call
+arguments from the room transcript. It never prints bodies, prompts, briefs,
+diffs, or test output (`unjustified_gemini_spawns` reports worker names only).
 Set `RETRO_HOURS=168` for the weekly run.
 `KOVO_ROOM_TRANSCRIPT` is the room's `transcript.jsonl` and is optional
 (skipped when unset or missing).
@@ -183,10 +184,16 @@ for(const f of fs.existsSync(D)?fs.readdirSync(D):[]){const st=fs.statSync(path.
     stat:L.some(l=>/^run-static-checks: FAIL|FAIL-FAST/.test(l)),test:L.some(l=>/^run-fast-tests: FAIL/.test(l))})}
 runs.sort((a,b)=>a.t-b.t);let fl=0;
 runs.forEach((r,i)=>{const n=runs.slice(i+1).find(x=>x.b===r.b);if(r.test&&!r.stat&&n&&n.pass&&n.t-r.t<12e5)fl++});
-// room transcript: event-type counts only
-const tx={},TP=process.env.KOVO_ROOM_TRANSCRIPT;
-if(TP&&fs.existsSync(TP))for(const l of fs.readFileSync(TP,'utf8').split('\n')){try{const e=JSON.parse(l);
-  if(Date.parse(e.timestamp||e.ts||0)>=T0){const k=e.type||e.kind||'?';tx[k]=(tx[k]||0)+1}}catch{}}
+// room transcript: event-type counts + unjustified_gemini_spawns (OPUS-GUARD: swarm add, model gemini-*,
+// not a read-only c*-carbon/c*-neon seat, brief lacks exit=42 + worker-logs/*.log + *.kovo-handoff.json)
+const tx={},TP=process.env.KOVO_ROOM_TRANSCRIPT,hasTx=!!(TP&&fs.existsSync(TP)),ugW=[],ugSeen=new Set();
+const adds=(v,o=[])=>{if(typeof v==='string'&&/^\s*\{/.test(v)){try{v=JSON.parse(v)}catch{return o}}
+  if(v&&typeof v==='object'){if(v.action==='add'&&/^gemini-/i.test(String(v.model||'')))o.push(v);else for(const c of Object.values(v))adds(c,o)}return o};
+const proven=a=>{const b=JSON.stringify(a);return/\bexit=42\b/.test(b)&&/worker-logs\/[^\s"'`]+\.log\b/.test(b)&&/[^\s"'`]+\.kovo-handoff\.json\b/.test(b)};
+if(hasTx)for(const l of fs.readFileSync(TP,'utf8').split('\n')){try{const e=JSON.parse(l);
+  if(Date.parse(e.timestamp||e.ts||0)>=T0){const k=e.type||e.kind||'?';tx[k]=(tx[k]||0)+1;
+    for(const a of adds(e)){const n=String(a.name||'?'),id=JSON.stringify(a);if(ugSeen.has(id))continue;ugSeen.add(id);
+      if(/^c[\w-]*-(carbon|neon)$/i.test(n)&&a.workspace!=='share')continue;if(!proven(a))ugW.push(n)}}}catch{}}
 const sh=c=>{try{return cp.execSync(c,{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:2e4})}catch(e){return String(e.stdout||'')}};
 const pend=+(sh('node scripts/check-kernel-review.ts --list-pending').match(/\((\d+) open kernel post-reviews?/)||[,-1])[1];
 const nb=j=>{try{const b=JSON.parse(j);return['baselinedExports','ticketedAdditions','keepUnwired'].reduce((s,k)=>s+(b[k]||[]).length,0)}catch{return NaN}};
@@ -195,9 +202,11 @@ const ub=nb(fs.readFileSync('scripts/unwired-baseline.json','utf8'))-(old?nb(sh(
 const m={hours:H,workers:W.length,exit42Pct:+(W.length?100*e42/W.length:0).toFixed(1),p50Min:+p50.toFixed(1),p90Min:+p90.toFixed(1),
   p90p50:+(p50?p90/p50:0).toFixed(2),gateRuns:runs.length,gatePass:runs.filter(r=>r.pass).length,staticFails:runs.filter(r=>r.stat).length,
   testFails:runs.filter(r=>r.test).length,flakes:fl,flakePct:+(runs.length?100*fl/runs.length:0).toFixed(1),
-  postReviewPending:pend,unwiredBaselineDelta:ub,transcript:tx};
+  postReviewPending:pend,unwiredBaselineDelta:ub,unjustified_gemini_spawns:hasTx?ugW.length:null,
+  unjustifiedGeminiWorkers:[...new Set(ugW)].slice(0,20),transcript:tx};
 const bad=[m.exit42Pct>=5&&'exit42',m.flakePct>=2&&'flakes',m.p90p50>=2.5&&'stragglers',
-  m.postReviewPending!==0&&'post-review',!(m.unwiredBaselineDelta<=0)&&'unwired-growth'].filter(Boolean);
+  m.postReviewPending!==0&&'post-review',!(m.unwiredBaselineDelta<=0)&&'unwired-growth',
+  m.unjustified_gemini_spawns>0&&'unjustified-gemini'].filter(Boolean);
 console.log(JSON.stringify({...m,status:bad.length?'ANOMALY':'GREEN',anomalies:bad}));
 JS
 )"
@@ -212,11 +221,22 @@ JS
 | `p90p50` (worker wall-clock p90 / p50) | `< 2.5x` | `workers/stragglers` + `coordinator/kovo-worker-1` |
 | `postReviewPending` (`check-kernel-review.ts --list-pending`) | `0` (`-1` = check failed → anomaly) | report only (R3-05 lane owns it) |
 | `unwiredBaselineDelta` (`scripts/unwired-baseline.json` entries vs `main` `RETRO_HOURS` ago) | `<= 0` | Playbook B (`scripts/skills` + owning slice) |
+| `unjustified_gemini_spawns` (room-transcript `swarm` `add` calls with `model` `gemini-*` whose worker name is not a read-only `c*-carbon`/`c*-neon` seat and whose brief does not cite `exit=42` + the `worker-logs/…log` path + the `.kovo-handoff.json` path; `null` = no transcript) | `0` (**`> 0` trips the morning anomaly card**) | `coordinator/kovo-worker-1` (orchestration waste) + card lists `unjustifiedGeminiWorkers` |
 
 Static `FAIL-FAST` guards (kernel-guards ratchet, unwired-export, trailer lint)
 are deterministic worker errors, not flakes. Count them in `staticFails`. If
 one guard keeps recurring, it is a skill or brief gap. Route it to the
 `coordinator/kovo-worker-1` lens.
+
+`unjustified_gemini_spawns` enforces the `coordinator/SKILL.md` *HARD BAN — no
+Gemini implementation spawn without `exit=42` proof* (mirrored in
+`room-manager` §3). There are no "quick/tiny/doc/non-kernel" exemptions in the
+count. One-shot Neon High consults stay uncounted only when spawned read-only
+as `consult-neon`. Always set `KOVO_ROOM_TRANSCRIPT` on the nightly run; a
+`null` value means the guard did not run and is logged as `n/a`. On a trip, the
+card names the workers (never their briefs) and recommends re-routing each
+still-live stream to `scripts/dispatch-worker.mjs --tier standard --fallback
+handoff`.
 
 ### A3. Green night (ALL of A–H green): silent
 
@@ -227,7 +247,7 @@ heading if it is missing. Never write inside the AUTO:LIVE markers.
 ```text
 - 2026-12-04 06:00 retro GREEN (24h): workers=<n> exit42=<x>% p50/p90=<a>/<b>m (<r>x)
   gate: runs=<n> pass=<n> static=<n> test=<n> flakes=<n> (<x>%)
-  kernel post-review pending=0 · unwired-baseline delta=<d>
+  kernel post-review pending=0 · unwired-baseline delta=<d> · unjustified_gemini_spawns=<0|n/a>
   transcript: <top 3 event types with counts, or "n/a">
   nightly A–H: A=ok B=ok C=ok D=ok E=ok F=ok G=ok H=ok · C2 isolated=<n>/<fast> · F GC=<GB> local/w1 · G farm=<up>/3 cassettes=<pass>/<n>
   next: <Playbook B due date | deferred (P0 busy)>
