@@ -31,7 +31,7 @@ import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices, readJailedSourceWindow } from './source-tools.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress, renderSourceCapNudge, SOURCE_CALL_TOOLS, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
-import { OPTION7_BRANCH_STALL_TURNS, OPTION7_UNBUDGETED_BRANCH_TURN_BACKSTOP } from '../run-safety-budgets.ts'
+import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'; import { Option7C12Runtime, type Option7TurnEconomicsSnapshot } from './option7-c12-runtime.ts'
 import { buildDomainTopologyManifest, buildHunterAsset, isFullDuplexHuntersEnabled, offeredHunterLiveTools, type DomainTopologyManifest, type HunterSessionSummary } from './multi-lens-hunters.ts'
 import { backfillAttestedAppTenants, type AppTenantPersonaGrant } from './flash-world-seeder.ts'
 import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
@@ -162,7 +162,7 @@ export interface Option7RunResult {
   readonly busStats: EvidenceBusStats; readonly turnsExecuted: number; readonly notes: readonly string[]; readonly wave2?: Option7Wave2Stats
   readonly leadMarket?: LeadMarketSnapshot; readonly spendController?: SpendControllerTelemetry; readonly matrixSweep?: MatrixSweepResult
   readonly hunters?: { readonly summaries: readonly HunterSessionSummary[]; readonly topology: DomainTopologyManifest; readonly skepticDropped: number; readonly siblingLeadsEnqueued: number; readonly closedLoopPasses: number; readonly leadsStreamed: number; readonly firstLeadMs?: number }
-  readonly world?: MaterializedWorld; readonly assetFrontier?: AssetFrontierSnapshot // C7 conservation-asserted asset + operation coverage (asset-owner path)
+  readonly world?: MaterializedWorld; readonly assetFrontier?: AssetFrontierSnapshot; readonly turnEconomics?: Option7TurnEconomicsSnapshot // C12: VerdictGate trips, CodeMemo, WorldEscrow, startup lanes // C7 conservation-asserted asset + operation coverage (asset-owner path)
 }
 
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
@@ -214,6 +214,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly mintedValues = new Set<string>(); private readonly hunterAssets = new Map<string, CrownJewelAsset>(); private readonly leadAssetIds = new Map<string, string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   readonly credentialProvenance: CredentialProvenanceStore; private worldResult?: MaterializedWorld; private worldDigest = ''
+  private readonly c12: Option7C12Runtime // C12 run-scoped turn economics: VerdictGate, finite branch turns, 2-lane startup + WorldEscrow, CodeMemo
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0; private failedTurns = 0; private worldStateFailed = false
   private emitSeq = 0; private readonly emitTurn: ReturnType<typeof createTurnEmitter> = (emit => (base, assistant) => emit({ ...base, turnsExecuted: ++this.emitSeq }, assistant))(createTurnEmitter(() => this.deps.onTurn, note => this.notes.push(note))) // `turnsExecuted` stamped at EMIT time: branch turns (numbered before their awaited tools) and concurrent full-duplex hunter turns never emit out of order
 
@@ -244,6 +245,7 @@ class Option7Engine implements Option7ToolContext {
       recordSuccess: providerId => this.circuit.recordSuccess(providerId, { investigatorId: 'v9-option7' }),
       recordFailure: (providerId, input) => this.circuit.recordFailure(providerId, input),
     })
+    this.c12 = new Option7C12Runtime({ runId: deps.runId, onNote: note => this.notes.push(note) })
   }
 
   async run(): Promise<Option7RunResult> {
@@ -260,7 +262,7 @@ class Option7Engine implements Option7ToolContext {
       }))
       this.liveRoutes = [...this.deps.routes, ...browserRoutes]; this.confirmedEndpoints.setKnownRoutes(this.liveRoutes)
       this.serviceOriginMap = correlateServiceOrigins({ allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report })
-      await this.runWorldBuilder()
+      await this.c12.startup({ ...(this.deps.signal ? { signal: this.deps.signal } : {}), readiness: { origins: this.allowedOrigins.length, principals: this.deps.principals.length, seedOps: this.liveRoutes.length }, laneB: () => this.runWorldBuilder().then(() => this.worldResult) }) // Lane A host-known readiness || Lane B World Builder (awaited unless KOVO_V12_TWO_LANE_STARTUP)
       const matrixLeads = await this.runMatrixSweep(); await staticAudit // Top-10 static-audit leads land in codeAuditHypotheses before triage + Lead Market seeding (Turn 1)
       const triage = triageCrownJewelAssetsDetailed({
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
@@ -308,7 +310,7 @@ class Option7Engine implements Option7ToolContext {
       if (assetsSucceeded === 0 && this.counts.turnsExecuted === 0 && assetErrors.length > 0 && this.checkStopReason() === null) throw assetErrors[0]!.error
       return this.buildResult(frontier.frontierV2 ? frontier.allAssets() : assets, browserSnapshot)
     } finally {
-      this.ledger.dispose(); this.forks.dispose(); this.bus.dispose(); this.grid.dispose(); this.deps.oracleHandlers?.codeGraph?.dispose()
+      await this.c12.dispose(); this.ledger.dispose(); this.forks.dispose(); this.bus.dispose(); this.grid.dispose(); this.deps.oracleHandlers?.codeGraph?.dispose()
       this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear(); this.leadAssetIds.clear(); this.assetPrefixes.clear(); this.branchDigestVersion.clear(); this.confirmedEndpoints.clear(); this.matrixRemainingLeads = []; this.succeededGets.clear(); this.verifiedExchangeIds.clear()
       this.exchanges.length = 0; this.capabilityNodes.length = 0
     }
@@ -375,8 +377,8 @@ class Option7Engine implements Option7ToolContext {
     const prefix: ContextMessage[] = [{ role: 'system', content: systemPrompt }, { role: 'user', content: kickoffLines.join('\n') }]
     this.assetPrefixes.set(asset.assetId, prefix)
     const root = this.forks.createRootBranch(asset.assetId, prefix); this.branchDigestVersion.set(root.branchId, this.confirmedEndpoints.version)
-    try { await this.runBranchLoop(root.branchId, asset, this.maxTurns()) } finally {
-      this.pendingBranchHints.delete(root.branchId); this.branchDigestVersion.delete(root.branchId)
+    try { await this.runBranchLoop(root.branchId, asset, this.maxTurns(asset)) } finally {
+      this.pendingBranchHints.delete(root.branchId); this.c12.releaseBranch(root.branchId); this.branchDigestVersion.delete(root.branchId)
       const cur = this.forks.getBranch(root.branchId)
       if (cur && cur.status === 'active') this.forks.pruneBranch(root.branchId, 'asset owner loop ended')
     }
@@ -407,8 +409,8 @@ class Option7Engine implements Option7ToolContext {
         `Run the same differential verification against ${origin} (controls first, then the cross-principal variant) and call verify_chain on the terminal exchange, or call complete if the invariant holds there.`,
         ...(directory.length > 0 ? [directory] : []),
       ].join('\n') })
-      try { await this.runBranchLoop(branch.branchId, asset, this.maxTurns()) } finally {
-        this.pendingBranchHints.delete(branch.branchId); this.branchDigestVersion.delete(branch.branchId)
+      try { await this.runBranchLoop(branch.branchId, asset, this.maxTurns(asset)) } finally {
+        this.pendingBranchHints.delete(branch.branchId); this.c12.releaseBranch(branch.branchId); this.branchDigestVersion.delete(branch.branchId)
         if (this.forks.getBranch(branch.branchId)?.status === 'active') this.forks.pruneBranch(branch.branchId, 'origin-coverage continuation ended')
       }
       if (act.origins.size === probedBefore) exhausted.add(origin)
@@ -465,8 +467,9 @@ class Option7Engine implements Option7ToolContext {
     const act = this.activityFor(asset.assetId), confirmedBefore = this.confirmed.length, branchStartIndex = this.exchanges.length
     const secondPersonaNudge = createBranchSecondPersonaTracker({ principals: this.deps.principals, allowedPrincipalIds: this.allowedPrincipalIds() })
     let settled = false, stallTurns = 0
-    const seenActions = new Set<string>()
-    for (let turn = 1; turn <= maxTurns; turn += 1) {
+    const seenActions = new Set<string>(), turnCap = Math.min(maxTurns, this.maxTurns(asset)) // finite even if a caller passes Infinity
+    const econ = await this.c12.openBranch(branchId, this.deps.signal) // C12: 2-lane escrow park + VerdictGate strikes keyed per evidence epoch (new exchange / mint = repair)
+    for (let turn = 1; turn <= turnCap; turn += 1) {
       if (this.checkStopReason() !== null) return
       if (this.totalTurnBudgetReached()) { this.notes.push(`explicit maxTotalTurns budget ${this.deps.maxTotalTurns} reached`); break }
       const unread = this.bus.drainForAsset(asset.assetId)
@@ -489,13 +492,14 @@ class Option7Engine implements Option7ToolContext {
         const signature = sourceCallSignature(action.tool, cleanArgs)
         if (!seenActions.has(signature)) { seenActions.add(signature); progress = true }
         const sourceCapped = this.hasSourceTools && SOURCE_CALL_TOOLS.has(action.tool) && !consumeSourceCallSlot(act.sourceBudget, action.tool, signature).allowed
-        const summary = sourceCapped
+        const rawSummary = sourceCapped
           ? renderSourceCapNudge(action.tool, act.sourceBudget, signature)
           : isOracleToolAction(action)
             ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes, onWireProgress: () => { recordSourceBudgetWireProgress(act.sourceBudget) } }, asset, action)
             : await executeInvestigatorAction(this.dispatchCtx(action), branchId, asset, action)
+        const { summary, tripped } = econ.observe({ tool: action.tool, args: cleanArgs, summary: rawSummary, resolveExchangeOp: id => { const ex = this.exchanges.findLast(e => e.exchangeId === id); return ex ? `${ex.method} ${ex.path}` : undefined } }) // C12 VerdictGate: identical strike #2 trips
         this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
-        if (!progress && (VERDICT_TOOLS.has(action.tool) || summary.includes('"wireSent":true'))) progress = true // live evidence is progress even when repeated
+        if (!progress && ((VERDICT_TOOLS.has(action.tool) && !tripped) || summary.includes('"wireSent":true'))) progress = true // live evidence is progress even when repeated; a tripped verdict never is
         this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
         this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
         entries.push(toTurnEntry(callId, action.tool, cleanArgs, summary))
@@ -514,7 +518,7 @@ class Option7Engine implements Option7ToolContext {
       }
       const crossAcctNudge = !settled && this.confirmed.length === confirmedBefore ? secondPersonaNudge.consumeNudge(turn) : undefined
       if (crossAcctNudge) this.forks.appendDelta(branchId, { role: 'user', content: crossAcctNudge })
-      if (settled) break
+      if (settled || econ.halted) break // econ.halted only under KOVO_V12_VERDICT_GATE_HALT
       // Identical-action stall guard: consecutive turns that only repeat already-answered calls make zero progress.
       stallTurns = progress ? 0 : stallTurns + 1
       if (stallTurns >= OPTION7_BRANCH_STALL_TURNS) { this.notes.push(`branch ${branchId} ended: ${stallTurns} consecutive identical-action turn(s) (stall guard)`); break }
@@ -579,8 +583,8 @@ class Option7Engine implements Option7ToolContext {
   /** C2-P1 `resolveHandlerSlice`: typed `missingFacts` + up to ±60 repo-jailed handler lines centred on the lead's `file:line` (within the 4 KB Tier-2 slice budget); `undefined` without readable source. */
   private handlerSliceFor(lead: ExecutableLead, assetId?: string): string | undefined {
     const loc = lead.handlerFileLine?.trim() ?? '', m = /^(.+?):(\d+)(?::\d+)?$/.exec(loc), file = m?.[1] ?? loc, line = Math.max(1, Number(m?.[2] ?? 1))
-    const read = this.hasSourceTools && file ? readJailedSourceWindow(this.deps.repoDir!, file, { startLine: Math.max(1, line - 60), endLine: line + 60, maxLines: 121 }) : null
-    if (!read?.ok) return undefined
+    const read = this.hasSourceTools && file ? this.c12.sourceWindow(file, line, () => { const r = readJailedSourceWindow(this.deps.repoDir!, file, { startLine: Math.max(1, line - 60), endLine: line + 60, maxLines: 121 }); return r.ok ? r : null }) : null // C12 CodeMemo: one jailed read per handler window per run
+    if (!read) return undefined
     const facts = [...new Set([...(assetId ? this.assetActivity.get(assetId)?.missingFacts ?? [] : []), ...(lead.missingCheck ? [lead.missingCheck] : [])])], head = `${facts.length ? `missingFacts: ${facts.join(', ')}\n` : ''}// ${read.relPath}:${read.startLine}-${read.endLine}\n`
     const rows = read.content.split('\n'), at = Math.max(0, line - read.startLine)
     return head + ([60, 40, 25, 12, 0].map(r => rows.slice(Math.max(0, at - r), at + r + 1).join('\n')).find(t => head.length + t.length <= 3800) ?? '')
@@ -698,12 +702,8 @@ class Option7Engine implements Option7ToolContext {
     }
   }
 
-  /** Operator `maxTurnsPerBranch` when set; otherwise no per-branch cap (budgets + stall guard govern), with a finite backstop only for fully unbudgeted runs. */
-  maxTurns(): number {
-    if (typeof this.deps.maxTurnsPerBranch === 'number' && Number.isFinite(this.deps.maxTurnsPerBranch)) return Math.max(1, Math.floor(this.deps.maxTurnsPerBranch))
-    const budgeted = finiteNum(this.deps.deadlineMs) !== undefined || (finiteNum(this.deps.budgetUsd) ?? 0) > 0 || (finiteNum(this.deps.requestBudget) ?? 0) > 0 || (finiteNum(this.deps.maxTotalTurns) ?? 0) > 0 || this.deps.shouldStop !== undefined
-    return budgeted ? Number.POSITIVE_INFINITY : OPTION7_UNBUDGETED_BRANCH_TURN_BACKSTOP
-  }
+  /** C12 finite per-branch turn ceiling (never `Infinity`): operator `maxTurnsPerBranch` when set, else scaled by the asset's operations (run's live operations when no asset is given; `runBranchLoop` re-clamps to the asset). */
+  maxTurns(asset?: CrownJewelAsset): number { return this.c12.branchMaxTurns({ ...(this.deps.maxTurnsPerBranch !== undefined ? { explicit: this.deps.maxTurnsPerBranch } : {}), workload: asset ? asset.routes.length : this.liveRoutes.length }) }
   private assetConcurrency(): number { const raw = this.deps.assetConcurrency; return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(8, Math.max(1, Math.floor(raw))) : DEFAULT_ASSET_CONCURRENCY }
   private preferredOriginForAsset(asset: CrownJewelAsset): string { return asset.origins.find(o => o.startsWith('http://') || o.startsWith('https://')) ?? this.allowedOrigins[0] ?? 'http://127.0.0.1' }
   private emitFact(fact: Option7FactRecord): void { try { this.deps.onFact?.(fact) } catch { /* ignore */ } }
@@ -790,7 +790,7 @@ class Option7Engine implements Option7ToolContext {
       circuitBreakerSnapshot: this.circuit.getSnapshot(), busStats: this.bus.getStats(),
       turnsExecuted: this.counts.turnsExecuted, notes: [...this.notes], wave2: { rounds: 0, slices: 0, turns: 0, turnCap: null, skippedReason: WAVE2_RETIRED_REASON, policyOnlyTurns: this.policyOnlyTurns },
       ...(this.leadMarketResult ? { leadMarket: this.leadMarketResult } : {}), ...(this.spendResult ? { spendController: this.spendResult } : {}), ...(this.matrixSweepResult ? { matrixSweep: this.matrixSweepResult } : {}),
-      ...(this.huntersResult ? { hunters: this.huntersResult } : {}), ...(this.worldResult ? { world: this.worldResult } : {}), ...(this.assetFrontierResult ? { assetFrontier: this.assetFrontierResult } : {}),
+      ...(this.huntersResult ? { hunters: this.huntersResult } : {}), ...(this.worldResult ? { world: this.worldResult } : {}), turnEconomics: this.c12.snapshot(), ...(this.assetFrontierResult ? { assetFrontier: this.assetFrontierResult } : {}),
     }
   }
 }

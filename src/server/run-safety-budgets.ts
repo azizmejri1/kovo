@@ -1201,20 +1201,14 @@ export function resolveV9GlobalTurnBudget(input: { readonly maxDurationMs?: numb
 }
 
 // ---------------------------------------------------------------------------
-// v11 Move 3a: Option 7 branch runaway backstop (unbudgeted runs only)
+// Option 7 branch stall guard (per-branch turn ceilings: `resolveBranchMaxTurns`, Council 12 below)
 // ---------------------------------------------------------------------------
 
 /**
- * Investigator branches have NO per-branch turn cap: a branch runs until the model settles, the identical-action stall
- * guard fires, or the operator budgets (USD / requests / deadline / explicit `maxTurnsPerBranch`) stop the run. Only a
- * run carrying none of those budgets falls back to this finite runaway / OOM backstop per branch, matching the live
- * driver's global `minTurns` runaway floor ({@link V9_GLOBAL_TURN_BUDGET_DEFAULTS}), so an unbudgeted run still ends.
- */
-export const OPTION7_UNBUDGETED_BRANCH_TURN_BACKSTOP = V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns
-/**
  * Consecutive zero-progress turns that end a branch as stalled. A turn makes progress when it issues any new distinct
  * call, sends a live request on the wire (identical live probes are legitimate rate-limit / race evidence), or runs a
- * verifier; only turns that repeat already-answered source calls or refused requests count toward the stall.
+ * verifier whose reject has not tripped the branch's VerdictGate; turns that only repeat already-answered source calls,
+ * refused requests, or tripped identical verify rejects count toward the stall.
  */
 export const OPTION7_BRANCH_STALL_TURNS = 3
 
@@ -1327,4 +1321,105 @@ export function resolveWorldBuilderWallClockCap(input: { readonly remainingRunMs
   const capMs = explicit ?? (remaining === undefined ? d.maxCapMs : Math.min(d.maxCapMs, Math.max(d.minCapMs, Math.floor(remaining * d.remainingRunShare))))
   const source = explicit !== undefined ? 'explicit' : remaining === undefined ? 'default' : 'remaining_run'
   return { capMs, seederTurnTimeoutMs: Math.min(d.seederTurnTimeoutMs, capMs), seederMaxTurns: d.seederMaxTurns, graceMs: d.graceMs, source }
+}
+
+// ---------------------------------------------------------------------------
+// Council 12 Wave 1A: branch turn economics (VerdictGate strikes, finite branch turns, proof-compiler ceilings)
+// ---------------------------------------------------------------------------
+
+/**
+ * Identical verify rejects (same normalized `(opKey, oracleClass, reasonCode)`) a branch may spend before the
+ * branch-local `VerdictGate` trips (`src/server/engine/verdict-gate.ts`). Reject #1 returns structured repair
+ * guidance; reject #2 halts that line so the branch advances the frontier instead of replaying a 26x loop.
+ */
+export const MAX_IDENTICAL_REJECTS_PER_BRANCH = 2
+/** Total verify rejects (any key) a branch may spend before it halts, so cycling through distinct broken attempts ends too. */
+export const MAX_TOTAL_REJECTS_PER_BRANCH = 6
+/** C11 Proof Compiler: request/response exchanges one compiled proof plan may carry. */
+export const MAX_PLAN_EXCHANGES = 64
+/** C11 Proof Compiler: echo/readback leaves one compiled plan may assert. */
+export const MAX_ECHO_LEAVES = 32
+/** C11 EntityFactory: foreign-key hops followed when minting a dependent entity chain. */
+export const MAX_FK_DEPTH = 4
+/** C11 EntityFactory: proof-entity mints per run at the minimum run workload (scales with run workload, see below). */
+export const MAX_PROOF_MINTS_PER_RUN = 256
+
+export const BRANCH_ECONOMY_DEFAULTS = {
+  /** Finite branch turn curve: `baseTurns + turnsPerWorkloadUnit * workload`, clamped to the hard ceiling. */
+  baseTurns: 24,
+  turnsPerWorkloadUnit: 2,
+  /** Proof mints per unit of run workload (in-scope operations) above the {@link MAX_PROOF_MINTS_PER_RUN} floor. */
+  proofMintsPerRunWorkloadUnit: 4,
+} as const
+
+/**
+ * Hard finite ceilings neither workload scaling nor env/caller overrides may exceed. The branch turn ceiling matches the
+ * live driver's global `minTurns` runaway floor ({@link V9_GLOBAL_TURN_BUDGET_DEFAULTS}); it replaced the former
+ * unbudgeted-only branch backstop, so every Option 7 branch (budgeted or not) is finite.
+ */
+export const BRANCH_ECONOMY_HARD_CEILINGS = {
+  maxTurns: V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns,
+  maxIdenticalRejects: 8,
+  maxTotalRejects: 64,
+  maxPlanExchanges: 512,
+  maxEchoLeaves: 256,
+  maxFkDepth: 16,
+  maxProofMints: 4_096,
+} as const
+
+export const BRANCH_ECONOMY_ENV_KEYS = {
+  maxTurns: 'KOVO_BRANCH_MAX_TURNS',
+  maxIdenticalRejects: 'KOVO_MAX_IDENTICAL_REJECTS_PER_BRANCH',
+  maxTotalRejects: 'KOVO_MAX_TOTAL_REJECTS_PER_BRANCH',
+  maxPlanExchanges: 'KOVO_MAX_PLAN_EXCHANGES',
+  maxEchoLeaves: 'KOVO_MAX_ECHO_LEAVES',
+  maxFkDepth: 'KOVO_MAX_FK_DEPTH',
+  maxProofMints: 'KOVO_MAX_PROOF_MINTS_PER_RUN',
+} as const
+
+export type BranchEconomyBudgetKey = keyof typeof BRANCH_ECONOMY_HARD_CEILINGS
+export type BranchEconomyBudgets = { readonly [K in BranchEconomyBudgetKey]: number }
+
+export interface BranchEconomyBudgetInput {
+  /** Branch workload: in-scope operations / leads the branch owns (non-finite or < 1 => 1). */
+  readonly workload?: number
+  /** Run workload: in-scope operations for the whole run (scales the per-run proof-mint ceiling). */
+  readonly runWorkload?: number
+  /** Explicit caller overrides (beat env vars; still clamped to `[1, hardCeiling]`). */
+  readonly overrides?: Partial<BranchEconomyBudgets>
+  readonly env?: Readonly<Record<string, string | undefined>>
+}
+
+/** Workload as a finite integer `>= 1` (`NaN`, `±Infinity`, `0`, negatives => `1`). */
+function finiteWorkload(value: number | undefined): number {
+  return Math.max(1, Math.floor(finiteNonNegative(value)))
+}
+
+/**
+ * Finite, workload-scaled per-branch turn ceiling (never `Infinity`): `baseTurns + turnsPerWorkloadUnit * workload`
+ * clamped to `[1, BRANCH_ECONOMY_HARD_CEILINGS.maxTurns]`; explicit / `KOVO_BRANCH_MAX_TURNS` overrides are clamped too.
+ */
+export function resolveBranchMaxTurns(workload: number | Omit<BranchEconomyBudgetInput, 'runWorkload'> = 1): number {
+  const input = typeof workload === 'number' ? { workload } : workload
+  const d = BRANCH_ECONOMY_DEFAULTS
+  const scaled = d.baseTurns + d.turnsPerWorkloadUnit * finiteWorkload(input.workload)
+  return resolveBoundedBudgetCap(input.overrides?.maxTurns, BRANCH_ECONOMY_ENV_KEYS.maxTurns, scaled, BRANCH_ECONOMY_HARD_CEILINGS.maxTurns, input.env ?? process.env)
+}
+
+/** Resolve every branch-economy ceiling (VerdictGate strikes, branch turns, C11 plan / leaf / FK / mint ceilings). */
+export function resolveBranchEconomyBudgets(input: BranchEconomyBudgetInput = {}): BranchEconomyBudgets {
+  const env = input.env ?? process.env
+  const o = input.overrides ?? {}
+  const hard = BRANCH_ECONOMY_HARD_CEILINGS
+  const keys = BRANCH_ECONOMY_ENV_KEYS
+  const mintFloor = Math.max(MAX_PROOF_MINTS_PER_RUN, BRANCH_ECONOMY_DEFAULTS.proofMintsPerRunWorkloadUnit * finiteWorkload(input.runWorkload))
+  return {
+    maxTurns: resolveBranchMaxTurns({ workload: input.workload, overrides: o, env }),
+    maxIdenticalRejects: resolveBoundedBudgetCap(o.maxIdenticalRejects, keys.maxIdenticalRejects, MAX_IDENTICAL_REJECTS_PER_BRANCH, hard.maxIdenticalRejects, env),
+    maxTotalRejects: resolveBoundedBudgetCap(o.maxTotalRejects, keys.maxTotalRejects, MAX_TOTAL_REJECTS_PER_BRANCH, hard.maxTotalRejects, env),
+    maxPlanExchanges: resolveBoundedBudgetCap(o.maxPlanExchanges, keys.maxPlanExchanges, MAX_PLAN_EXCHANGES, hard.maxPlanExchanges, env),
+    maxEchoLeaves: resolveBoundedBudgetCap(o.maxEchoLeaves, keys.maxEchoLeaves, MAX_ECHO_LEAVES, hard.maxEchoLeaves, env),
+    maxFkDepth: resolveBoundedBudgetCap(o.maxFkDepth, keys.maxFkDepth, MAX_FK_DEPTH, hard.maxFkDepth, env),
+    maxProofMints: resolveBoundedBudgetCap(o.maxProofMints, keys.maxProofMints, mintFloor, hard.maxProofMints, env),
+  }
 }
