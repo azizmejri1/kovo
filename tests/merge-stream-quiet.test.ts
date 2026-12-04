@@ -74,6 +74,7 @@ describe('merge-stream.sh quiet output', () => {
     const log = readFileSync(logPath, 'utf8')
     assert.ok(log.includes('gate progress line 200'))
     assert.ok(log.includes('== merge-stream: running fast gate'))
+    assert.equal(log.trimEnd().split('\n').at(-1), lines[0], 'final status line (with elapsed) is teed into the log')
   })
 
   test('GATE_FAILED: preserves exit code; stderr = result line + first failing test + <= 15 tail lines', (t) => {
@@ -90,6 +91,9 @@ describe('merge-stream.sh quiet output', () => {
     assert.ok(lines.some((l) => l.includes('FAILED: fast behavioral suites')))
     assert.ok(!res.stderr.includes('gate progress line 1\n'), 'early gate noise stays in the log')
     assert.equal(git('rev-parse', 'main'), mainSha, 'base untouched')
+    const log = readFileSync(/log=(\S+)\)$/.exec(lines[0])![1], 'utf8').trimEnd().split('\n')
+    assert.equal(log.at(-1), lines[0], 'failure status line teed into the log after the digest')
+    assert.equal(log.filter((l) => l.startsWith('merge-stream: GATE_FAILED')).length, 1, 'digest never echoes the status line')
   })
 
   test('--json keeps stdout pure JSON (with a log field) and stderr empty on PASS', (t) => {
@@ -99,6 +103,7 @@ describe('merge-stream.sh quiet output', () => {
     const parsed = JSON.parse(res.stdout) as { status: string; log: string }
     assert.equal(parsed.status, 'PASS_DRY_RUN')
     assert.ok(parsed.log.startsWith(join(stateDir, 'merge-logs')))
+    assert.match(readFileSync(parsed.log, 'utf8').trimEnd().split('\n').at(-1)!, /^merge-stream: PASS_DRY_RUN \(base=main .*elapsed=\d+s, log=/)
     assert.equal(res.stderr, '')
   })
 
@@ -122,5 +127,7 @@ describe('merge-stream.sh quiet output', () => {
     assert.equal(lines[0], 'TRAIN_MERGED=feat/x TRAIN_FAILED= TRAIN_CONFLICT= TRAIN_SKIP_KERNEL=')
     assert.match(lines[1], /^merge-stream: TRAIN_PASS \(base=main .*gate-runs=1, elapsed=\d+s, log=\S+\)$/)
     assert.equal(res.stderr, '')
+    const log = readFileSync(/log=(\S+)\)$/.exec(lines[1])![1], 'utf8')
+    assert.equal(log.trimEnd().split('\n').at(-1), lines[1], 'train status line teed into the log')
   })
 })

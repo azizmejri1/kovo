@@ -72,6 +72,8 @@ interface DispatchDeps {
   stderr?: Writable
   env?: Record<string, string | undefined>
   killGraceMs?: number
+  transientRetryDelayMs?: number
+  signal?: AbortSignal
 }
 
 interface DispatchResult {
@@ -81,6 +83,7 @@ interface DispatchResult {
   handoffPath?: string
   logPath?: string | null
   summary?: string
+  retriedReason?: string
 }
 
 interface HandoffRecord {
@@ -121,6 +124,9 @@ interface DispatchModule {
   ): { prompt: string; preamble: string | null }
   parseFrames(text: string, expectedModel?: string): InspectorState
   runDispatch(options: string[] | Partial<DispatchOptions>, deps?: DispatchDeps): Promise<DispatchResult>
+  isTransientViolation(reason: unknown, state?: { safetyStops?: number }): boolean
+  resolveTransientRetryDelayMs(env?: Record<string, string | undefined>): number
+  TRANSIENT_RETRY_DELAY_MS: number
   truncateResultText(text: string, limits?: { maxChars?: number; maxLines?: number }): string
   SUMMARY_TRUNCATION_MARKER: string
   SUMMARY_MAX_LINES: number
@@ -263,7 +269,7 @@ async function dispatch(
   const err = sink()
   const res = await mod.runDispatch(
     { prompt: 'Implement the stream.', ...opts, worktree },
-    { spawnImpl, claudeBin: 'mock-claude', opencodeBin: 'mock-opencode', stdout: out, stderr: err, env: { PATH: '/usr/bin', ...extraEnv }, killGraceMs: 50 },
+    { spawnImpl, claudeBin: 'mock-claude', opencodeBin: 'mock-opencode', stdout: out, stderr: err, env: { PATH: '/usr/bin', ...extraEnv }, killGraceMs: 50, transientRetryDelayMs: 0 },
   )
   return { res, calls, worktree, stderr: err.text(), stdout: out.text() }
 }
@@ -596,10 +602,11 @@ describe('dispatch-worker: standard tier runner', () => {
     assert.equal(readHandoff(worktree).fallbackCredit, 0.25)
   })
 
-  it('result is_error: true -> handoff', async () => {
-    const { res, worktree } = await dispatch({}, { frames: [result({ is_error: true, subtype: 'error_during_execution' })], exitCode: 1 })
+  it('result is_error: true -> one transient retry, then handoff', async () => {
+    const { res, worktree, calls } = await dispatch({}, { frames: [result({ is_error: true, subtype: 'error_during_execution' })], exitCode: 1 })
     assert.equal(res.exitCode, 42)
-    assert.match(readHandoff(worktree).reason, /is_error/)
+    assert.equal(calls.length, 2, 'retried exactly once')
+    assert.match(readHandoff(worktree).reason, /is_error:error_during_execution \(after transient retry: is_error:error_during_execution\)/)
   })
 
   it('unexpected modelUsage key / canonicalModel -> handoff', async () => {
@@ -614,9 +621,11 @@ describe('dispatch-worker: standard tier runner', () => {
   it('non-zero exit without a clean result -> handoff; missing result frame -> handoff', async () => {
     const a = await dispatch({}, { frames: [init(), assistant(EXPECTED)], exitCode: 1 })
     assert.equal(a.res.exitCode, 42)
+    assert.equal(a.calls.length, 2, 'transient: retried once')
     assert.match(readHandoff(a.worktree).reason, /claude-exit:1/)
     const b = await dispatch({}, { frames: [init(), assistant(EXPECTED)], exitCode: 0 })
     assert.equal(b.res.exitCode, 42)
+    assert.equal(b.calls.length, 2, 'transient: retried once')
     assert.match(readHandoff(b.worktree).reason, /no-result/)
   })
 
@@ -729,6 +738,93 @@ describe('dispatch-worker: quiet output (log file + compact summary)', () => {
     assert.equal(res.exitCode, 3)
     assert.match(stdout, /^\[dispatch-worker\] DONE status=opencode exit=3 /)
     assert.match(stdout, /\nhandoff: .*\.kovo-handoff\.json reason=pre-routed:security-adjacent\n/)
+  })
+})
+
+// ---------- runner: transient CLI/network retry ----------
+
+describe('dispatch-worker: transient retry before handoff', () => {
+  /** spawnImpl whose N-th claude call plays scripts[N] (last script repeats). */
+  function sequencedSpawn(scripts: Script[]): { spawnImpl: SpawnImpl; calls: SpawnCall[] } {
+    const calls: SpawnCall[] = []
+    let n = 0
+    const spawnImpl: SpawnImpl = (command, args, opts) => {
+      const inner = mockSpawn(scripts[Math.min(n++, scripts.length - 1)])
+      const child = inner.spawnImpl(command, args, opts)
+      calls.push(...inner.calls)
+      return child
+    }
+    return { spawnImpl, calls }
+  }
+
+  async function run(scripts: Script[], deps: Partial<DispatchDeps> = {}) {
+    const worktree = makeWorktree()
+    const { spawnImpl, calls } = sequencedSpawn(scripts)
+    const err = sink()
+    const res = await mod.runDispatch(
+      { prompt: 'p', worktree },
+      { spawnImpl, claudeBin: 'mock-claude', stdout: sink(), stderr: err, env: { PATH: '/usr/bin' }, killGraceMs: 50, transientRetryDelayMs: 0, ...deps },
+    )
+    return { res, calls, worktree, stderr: err.text() }
+  }
+
+  it('classifies transient vs. safety/policy reasons', () => {
+    for (const ok of ['is_error:error_during_execution', 'is_error:unknown', 'claude-no-result-frame', 'claude-spawn-error:ENOENT', 'claude-exit:1', 'claude-exit:1, is_error:api_error']) {
+      assert.equal(mod.isTransientViolation(ok, { safetyStops: 0 }), true, ok)
+    }
+    for (const bad of [
+      'safety_stops:1', 'stop_reason:refusal', 'is_error:refusal', 'is_error:policy_violation', 'is_error:error_max_turns',
+      'is_error:success, stop_reason:refusal', 'model-mismatch:assistant:claude-opus-4-8', 'fallback_credit', 'claude-signal:SIGKILL',
+      'dispatcher-aborted', '', undefined,
+    ]) {
+      assert.equal(mod.isTransientViolation(bad, { safetyStops: 0 }), false, String(bad))
+    }
+    assert.equal(mod.isTransientViolation('claude-exit:1', { safetyStops: 2 }), false, 'any safety stop escalates immediately')
+  })
+
+  it('transient failure then clean session -> exit 0, no handoff, one retry', async () => {
+    const { res, calls, worktree, stderr } = await run([
+      { frames: [result({ is_error: true, subtype: 'error_during_execution' })], exitCode: 1 },
+      { frames: [init(), assistant(EXPECTED), result()], exitCode: 0 },
+    ])
+    assert.equal(res.exitCode, 0)
+    assert.equal(calls.length, 2)
+    assert.equal(res.retriedReason, 'is_error:error_during_execution')
+    assert.match(stderr, /\[dispatch-worker\] transient error \(is_error:error_during_execution\); retrying once in 0s/)
+    assertWorktreePreserved(worktree, false)
+  })
+
+  it('safety stops and refusals escalate immediately with no retry', async () => {
+    const a = await run([{ frames: [result({ safety_stops: 1, is_error: true, subtype: 'error_during_execution' })], exitCode: 1 }])
+    assert.equal(a.res.exitCode, 42)
+    assert.equal(a.calls.length, 1)
+    assert.equal(a.res.retriedReason, undefined)
+    const b = await run([{ frames: [result({ stop_reason: 'refusal', is_error: true, subtype: 'error_during_execution' })], exitCode: 1 }])
+    assert.equal(b.res.exitCode, 42)
+    assert.equal(b.calls.length, 1)
+    assert.doesNotMatch(b.stderr, /retrying once/)
+  })
+
+  it('backoff is honored and an abort during backoff exits 130 without a handoff', async () => {
+    const controller = new AbortController()
+    const worktree = makeWorktree()
+    const { spawnImpl, calls } = sequencedSpawn([{ frames: [init(), assistant(EXPECTED)], exitCode: 1 }])
+    const pending = mod.runDispatch(
+      { prompt: 'p', worktree },
+      { spawnImpl, claudeBin: 'mock-claude', stdout: sink(), stderr: sink(), env: { PATH: '/usr/bin' }, killGraceMs: 50, transientRetryDelayMs: 60_000, signal: controller.signal },
+    )
+    setTimeout(() => controller.abort(), 100)
+    const res = await pending
+    assert.equal(res.exitCode, 130)
+    assert.equal(calls.length, 1, 'no retry spawned after abort')
+    assertWorktreePreserved(worktree, false)
+  })
+
+  it('KOVO_DISPATCH_TRANSIENT_RETRY_MS overrides the 5s default; invalid values are usage errors', () => {
+    assert.equal(mod.TRANSIENT_RETRY_DELAY_MS, 5000)
+    assert.equal(mod.resolveTransientRetryDelayMs({}), 5000)
+    assert.equal(mod.resolveTransientRetryDelayMs({ KOVO_DISPATCH_TRANSIENT_RETRY_MS: '0' }), 0)
+    assert.throws(() => mod.resolveTransientRetryDelayMs({ KOVO_DISPATCH_TRANSIENT_RETRY_MS: 'soon' }), mod.DispatchUsageError)
   })
 })
 
