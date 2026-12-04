@@ -5,7 +5,7 @@
   "description": "org_b owner creates a project whose nested connect attaches an org_a user as a member",
   "transport": "rest",
   "oracle": "tenancy_canary",
-  "expectedCurrentConfirm": false,
+  "expectedCurrentConfirm": true,
   "origin": "http://127.0.0.1",
   "personas": [
     {
