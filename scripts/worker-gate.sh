@@ -154,7 +154,11 @@ static_checks_declare() {
   fi
   # C8-S6 (<100ms): matrix-sweep actors resolve only through the N-tenant x M-role PrincipalTopologyGraph — no
   # tenant-label literals/preferences, no role-literal actor picks, no local victim resolvers. Exports main().
-  static_check "principal-topology guard (no 2-tenant singleton resolver)" node scripts/check-principal-topology.ts
+  # Registered only when the tree ships the topology module (synthetic fixture mini-repos copy worker-gate.sh
+  # without it).
+  if [[ -f scripts/check-principal-topology.ts && -f src/server/engine/principal-topology.ts ]]; then
+    static_check "principal-topology guard (no 2-tenant singleton resolver)" node scripts/check-principal-topology.ts
+  fi
   # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
   # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
   # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
