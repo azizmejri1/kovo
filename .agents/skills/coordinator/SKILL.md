@@ -83,6 +83,13 @@ moving — **not** doing hands-on codebase digging or editing yourself.
   ([`room-manager/SKILL.md` §6](../room-manager/SKILL.md#6-orchestration-cadence-consult-parallelize-pulse)):
   the pulse still runs and acts if needed, but produces **zero user output**
   when nothing is actionable or changed.
+- **A1/A2 — Batch parallel dispatches & trust summary lines.** Start parallel
+  dispatches as **one** background task with
+  `node scripts/run-batch.mjs --job '<stream>=node scripts/dispatch-worker.mjs …' …`
+  (`WaitMsBeforeAsync: 500`). Do **not** read worker or merge log files unless
+  a job failed or handed off (`exit 42`); treat the `[dispatch-worker] DONE`,
+  `[run-batch] DONE`, or `merge-stream:` summary line as the authoritative
+  result.
 
 ## Coordinator Memory & 256K Compaction
 
@@ -385,7 +392,9 @@ Before issuing tool calls in any turn, verify:
    free)? **Merge, gate, and kill the worker now.**
 7. Are all active streams running? **Park with `swarm_wait(since=<last_seq>)`
    as the only call (B1); speak to the user only on a merge, failure, decision
-   needed, `exit 42` handoff, or user blocker (B2).**
+   needed, `exit 42` handoff, or user blocker (B2).** Parallel dispatches go
+   out as one `scripts/run-batch.mjs` background task; trust its summary lines
+   and skip log files unless a job failed or exited `42` (A1/A2).
 8. Did I just make or accept a meaningful decision? **Emit a
    `DECISION: <what> — <why>` line (M1).** Unsure what was decided or asked, or
    just resumed after compaction? **Read `handoff.md` + the `history.md` tail
