@@ -1,6 +1,6 @@
 /**
  * Pure R3-05 kernel oracle `anti_abuse_parity` (sync, zero-I/O, fail-closed): confirms missing rate-limit/lockout
- * protection only when >= 15 distinct invalid guesses fail consistently with zero throttle/lockout/CAPTCHA/decay
+ * protection only when >= 15 distinct invalid guesses fail consistently with zero throttle/lockout/CAPTCHA/decay/tarpit
  * and a post-burst valid control succeeds. Re-wrapped/nonce-padded repeats and rotating principals fail closed.
  */
 import { isHttp2xx, isHttpAuthDenied } from '../fact-graph/predicates.ts'
@@ -16,6 +16,8 @@ export interface AntiAbuseExchange {
   readonly requestHeaders?: RateLimitHeadersLike; readonly requestBody?: unknown
   readonly responseHeaders?: RateLimitHeadersLike; readonly responseBody?: string | null
   readonly responseJson?: unknown; readonly hostWitness?: HostVerifiedExchangeWitness | null
+  /** Host-measured response latency. */
+  readonly latencyMs?: number | null
 }
 export interface AntiAbuseParityInput {
   readonly invalidBurst: readonly AntiAbuseExchange[]; readonly validControl: AntiAbuseExchange | null | undefined
@@ -48,6 +50,13 @@ const rej = (suffix: string, need: string, reason: string, ev: Obj = {}): AntiAb
   rejectedBy: `anti_abuse_${suffix}`, missingEvidence: Object.freeze([need]), evidence: Object.freeze({ ...ev }),
 })
 const mit = (suffix: string, need: string, reason: string) => ({ suffix, need, reason })
+const med = (xs: number[]): number => xs.sort((a, b) => a - b)[(xs.length - 1) >> 1] ?? NaN
+/** Progressive-delay tarpit: last-third median >= 3x first-third and >= 400ms on a positive least-squares slope. */
+function tarpit(lat: readonly number[]): Obj | null {
+  const n = lat.length, k = Math.floor(n / 3), mx = (n - 1) / 2, my = lat.reduce((s, x) => s + x, 0) / n
+  const head = med(lat.slice(0, k)), tail = med(lat.slice(n - k)), slope = lat.reduce((s, y, i) => s + (i - mx) * (y - my), 0)
+  return k > 1 && tail >= 3 * head && tail >= 400 && slope > 0 ? { headMedianMs: head, tailMedianMs: tail } : null
+}
 const isHeaderBag = (h: unknown): boolean => h === null || h === undefined
   || (typeof h === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(h) as object | null))
 
@@ -256,6 +265,7 @@ export function evaluateAntiAbuseParity(input: AntiAbuseParityInput): AntiAbuseP
   const seenGuesses = new Set<string>(), distinctXff = new Set<string>()
   let burstCookies: Set<string> | null = new Set<string>(), burstJson = false
   let expectedStatus: number | null = null, bodySig: string | null = null, remSig: string | null = null
+  const lat: number[] = []
   for (const { ex, guessKey } of orderedBurst) {
     if (seenGuesses.has(guessKey)) return rej('duplicate_guess_payload', 'distinct_invalid_guess_payloads', `Duplicate guess in ${ex.exchangeId}.`)
     seenGuesses.add(guessKey)
@@ -274,7 +284,12 @@ export function evaluateAntiAbuseParity(input: AntiAbuseParityInput): AntiAbuseP
     burstCookies = burstCookies && cookies ? new Set([...burstCookies, ...cookies]) : null
     burstJson ||= jsonAuth(obj)
     if (xff.ok && xff.value && xff.value.trim()) distinctXff.add(xff.value.trim().toLowerCase())
+    const l = ex.latencyMs
+    if (l != null && !(typeof l === 'number' && l >= 0 && l < Infinity)) return rej('malformed_exchange', 'valid_latency', ex.exchangeId)
+    if (l != null) lat.push(l)
   }
+  const tp = tarpit(lat)
+  if (tp) return rej('tarpit_backoff_detected', 'zero_progressive_latency_backoff', 'Burst latency backs off.', tp)
   const fieldCheck = checkFields(orderedBurst.map(b => b.fields), ctrlFields)
   if (!('varying' in fieldCheck)) return rej(fieldCheck.suffix, fieldCheck.need, fieldCheck.reason)
   const ctrlObj = parseRespObj(ctrl), ctrlMit = detectMitigation(ctrl, ctrlObj)
