@@ -655,7 +655,8 @@ describe('acyclic store graph and leaf module isolation', () => {
     // Contract drift (W2-D/W4-D storage split + R4-H-1 unified lease predicate): the leaf helpers
     // now live at `server/core/dedup/finding-fingerprint.ts` and `server/approval-pattern.ts`, and
     // the store callers at `server/storage/repos/{findings,runs}.ts`. finding-fingerprint.ts
-    // depends only on the pure shared `finding-keys.ts`; approval-pattern.ts depends only on the
+    // depends only on the pure shared `finding-keys.ts` and the pure canonical operation-key
+    // primitive `protocol/operation-key.ts` (type-only Operation IR imports); approval-pattern.ts depends only on the
     // shared lease-eligibility primitives in `domain.ts` and the pure scope helpers in
     // `core/scope/policy.ts`. The invariant is unchanged: the leaf's full transitive runtime
     // closure is pinned to those pure modules, so it can never reach back into storage/store,
@@ -678,7 +679,7 @@ describe('acyclic store graph and leaf module isolation', () => {
     }
 
     const LEAF_ALLOWED_CLOSURE: Record<string, readonly string[]> = {
-      'server/core/dedup/finding-fingerprint.ts': ['finding-keys.ts'],
+      'server/core/dedup/finding-fingerprint.ts': ['finding-keys.ts', 'server/protocol/operation-key.ts'],
       'server/approval-pattern.ts': ['domain.ts', 'server/core/scope/policy.ts'],
     }
     for (const [leaf, allowed] of Object.entries(LEAF_ALLOWED_CLOSURE)) {
