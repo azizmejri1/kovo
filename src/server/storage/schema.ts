@@ -850,7 +850,7 @@ export const kernelInputSnapshots = sqliteTable('kernel_input_snapshots', {
 ])
 
 /**
- * C7 Unified Frontier Queue (`engine/frontier-store.ts`): durable, conserved priority frontier promoted from `LeadMarket`
+ * C7 Unified Frontier Queue (`storage/repos/frontier-store.ts`): durable, conserved priority frontier promoted from `LeadMarket`
  * (zero eviction: the in-heap hot window spills here). One row per frontier item, upserted / enriched in place on
  * `UNIQUE (run_id, item_key)`; pulls page by keyset on `(run_id, status, score DESC, tie_key, id)` (global) and per
  * stratification class on `(run_id, lane, status, class_sig, score DESC, tie_key, id)`.

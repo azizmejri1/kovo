@@ -14,7 +14,7 @@ import {
 } from '../src/server/discovery/audit/parallel-static-auditor.ts'
 import {
   blastRadiusFactor, frontierClassSig, FrontierStore, MemoryFrontier, stratificationFactor,
-} from '../src/server/engine/frontier-store.ts'
+} from '../src/server/storage/repos/frontier-store.ts'
 import { LeadMarket, type ExecutableLeadInput } from '../src/server/engine/lead-market.ts'
 import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 

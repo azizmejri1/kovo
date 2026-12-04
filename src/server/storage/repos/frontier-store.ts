@@ -18,7 +18,7 @@
  * `1 + 0.2 * log2(1 + guardFanIn)`.
  */
 import { DatabaseSync } from 'node:sqlite'
-import { FRONTIER_ITEMS_TABLE, frontierItemsDdl } from '../storage/schema.ts'
+import { FRONTIER_ITEMS_TABLE, frontierItemsDdl } from '../schema.ts'
 
 export type FrontierFeatureValue = string | number | boolean
 export interface FrontierItem<P = unknown> {

@@ -316,7 +316,13 @@ describe('Stage A guard / authz-helper body audit', () => {
         const out = collectStaticAuditGuardFiles(dir, scanMaxFiles ? { scanMaxFiles } : {})
         const top2 = out.files.slice(0, 2).map(f => f.file).sort()
         assert.deepEqual(top2, ['apps/server/src/auth/public-api.guard.ts', 'apps/server/src/workspace/workspace.helpers.ts'], `scanMaxFiles=${scanMaxFiles}`)
-        assert.ok(out.files.length <= 40 && out.files.every(f => f.codeSlice.split('\n').length <= 150))
+        // Lossless guard collection (C7): every extracted guard is returned, no maxFiles=40 cut; slices stay bounded.
+        assert.equal(out.files.length, out.candidates, `scanMaxFiles=${scanMaxFiles}`)
+        assert.ok(out.files.every(f => f.codeSlice.split('\n').length <= 150))
+        if (scanMaxFiles === undefined) {
+          assert.equal(out.scanned, out.observed, 'default scan budget reads every enumerated file')
+          assert.equal(out.files.length, 503, '500 client-lane helpers + 2 server guards + the client route guard all survive')
+        } else assert.ok(out.scanned <= scanMaxFiles)
         const guard = out.files.find(f => f.file.endsWith('public-api.guard.ts'))!
         assert.ok(guard.symbols.includes('PublicApiGuard') && guard.symbols.includes('canActivate'))
         assert.ok(out.files.find(f => f.file.endsWith('workspace.helpers.ts'))!.symbols.includes('assertWorkspaceMember'))

@@ -20,7 +20,7 @@ import { FOCUSED_LEAD_ASSET_ID_PREFIX } from './source-call-budgets.ts'
 import {
   blastRadiusFactor, frontierClassSig, frontierProtocol, FrontierStore, MemoryFrontier, stratificationFactor, type FrontierBacking, type FrontierStats,
   type FrontierStoreOptions,
-} from './frontier-store.ts'
+} from '../storage/repos/frontier-store.ts'
 import type { SpendFrontierSnapshot } from './spend-controller.ts'
 import {
   synthesizeWorkflowPlans,
@@ -29,8 +29,6 @@ import {
   type WorkflowSynthesisInput,
 } from './workflow-synthesizer.ts'
 
-/** @deprecated No longer bounds anything (C7: leads spill, never evict); kept only for the engine barrel re-export. */
-export const MAX_LEAD_MARKET_CAPACITY = 250
 export const LEAD_ESCALATION_REJECT_THRESHOLD = 2
 /** High-confidence leads (`evidenceStrength >= 0.7`) escalate to Tier-2 after ONE compiled kernel reject (or a setup wall). */
 export const HIGH_CONFIDENCE_LEAD_EVIDENCE = 0.7
