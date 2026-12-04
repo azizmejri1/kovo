@@ -32,6 +32,7 @@ import {
 import { personas, projectAssets } from '../../storage/schema.ts'
 import { readPersonaExtraHeadersFile, staticPersonaFrame, writePersonaExtraHeadersFile } from './persona-extra-headers.ts'
 import { normalizeScopeOrigin } from '../../core/scope/policy.ts'
+import { registerRunDisposer } from '../../run-disposers.ts'
 import type { Store } from '../../store.ts'
 
 export interface LoginCredentialFilePayload {
@@ -183,6 +184,17 @@ export function isSessionExpired(
   }
   return session.expiresAt <= nowMs + Math.max(0, skewMs)
 }
+
+// Monotonic per-(runId, persona) revocation epochs (only revoked personas get entries; dropped at run cleanup):
+// `revokePersona` bumps synchronously (O(1), no I/O), so every holder of an older epoch fails closed.
+const personaRevocationEpochs = new Map<string, Map<string, number>>()
+registerRunDisposer('custody:persona-revocation-epochs', runId => { personaRevocationEpochs.delete(runId) })
+export const personaRevocationEpoch = (runId: string, persona: string): number => personaRevocationEpochs.get(runId)?.get(persona) ?? 0
+export function revokePersona(runId: string, persona: string): number {
+  const epochs = personaRevocationEpochs.get(runId) ?? personaRevocationEpochs.set(runId, new Map()).get(runId)!
+  return epochs.set(persona, (epochs.get(persona) ?? 0) + 1).get(persona)!
+}
+export const isPersonaRevoked = (runId: string, persona: string, epoch: number): boolean => personaRevocationEpoch(runId, persona) !== epoch
 
 export interface ResolvedPersona {
   id: string
