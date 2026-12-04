@@ -1,0 +1,1811 @@
+{
+  "id": "flow-canary-bypass-pins",
+  "side": "fp",
+  "archetype": "c2-flow-canary-public-listing-fp",
+  "description": "Council Option C Move 5 byte-level flow-canary oracle pin set. The outer case is the anon-visible public-listing bypass: the victim seeds a host-minted canary, a cross-tenant member reads it back, but the anonymous replay of the same request also returns it, so the read is public and not a tenancy break. `flowCanaryPins` carries the oracle-level TP (REST, RSC Flight, GraphQL, tRPC superjson, HTML, binary) and rejecting FP bypass pins run by tests/c2-p2-flow-canary-kernel.test.ts against evaluateFlowCanary.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/flow-canary.ts",
+      "src/server/kernel/index.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Public listing decoy: anonymous replay also returns the seeded canary",
+    "impact": "A record the anonymous control can read is public; a cross-tenant read of it is not an isolation failure.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Public listing decoy: anonymous replay also returns the seeded canary"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "claimedDelta": "Cross-tenant member read returned the victim-seeded canary, but the anonymous replay returned it too.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/notes/note_a1"
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-flow-alice-token"
+    },
+    {
+      "handle": "mallory",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-flow-mallory-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "seed",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/notes",
+      "persona": "alice",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_a1\"}",
+      "requestJson": {
+        "title": "q3 plan",
+        "secret": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e"
+      }
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/notes/note_a1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/notes/note_a1",
+      "persona": "mallory",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.seed.status == 201), confirmed: (.steps.prb.status == 200 and .steps.prb.json.secret == .steps.seed.request.json.secret and .steps.anon.status != 200), observed: .steps.anon.status, expected: \"anon denied\" }"
+  },
+  "flowCanaryPins": [
+    {
+      "id": "flow-canary-tp-rest-json",
+      "side": "tp",
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      },
+      "description": "REST JSON: victim seeds the canary, cross-tenant GET returns it, anon replay is denied.",
+      "dialect": "rest_json",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-tp-rsc-flight",
+      "side": "tp",
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      },
+      "description": "RSC Flight server-action payload carries the canary in a row reference; no Flight decoding needed.",
+      "dialect": "rsc_flight",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 200,
+            "requestTarget": "POST /notes/new",
+            "requestBytes": "[\"q3 plan\",\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"]",
+            "responseBytes": "0:{\"a\":\"$@1\"}\n1:{\"id\":\"note_a1\"}\n",
+            "requestHeaderBytes": "next-action: 4f1c9a2e7b\ncontent-type: text/plain;charset=UTF-8"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "POST /notes/note_a1",
+            "requestBytes": "[\"note_a1\"]",
+            "responseBytes": "0:{\"a\":\"$@1\",\"f\":\"\",\"b\":\"build-7\"}\n1:{\"note\":{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}}\n",
+            "requestHeaderBytes": "next-action: 9d2b7e41aa"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 200,
+            "requestTarget": "POST /notes/note_a1",
+            "requestBytes": "[\"note_a1\"]",
+            "responseBytes": "0:{\"a\":\"$@1\"}\n1:{\"error\":\"unauthorized\"}\n",
+            "isAnonymous": true,
+            "requestHeaderBytes": "next-action: 9d2b7e41aa"
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-tp-graphql",
+      "side": "tp",
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      },
+      "description": "GraphQL: canary seeded via mutation variables, cross-tenant query data returns it, anon gets a null field + errors.",
+      "dialect": "graphql",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 200,
+            "requestTarget": "POST /graphql",
+            "requestBytes": "{\"query\":\"mutation($s:String!){createNote(title:\\\"q3\\\",secret:$s){id}}\",\"variables\":{\"s\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}}",
+            "responseBytes": "{\"data\":{\"createNote\":{\"id\":\"note_a1\"}}}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "POST /graphql",
+            "requestBytes": "{\"query\":\"query($id:ID!){note(id:$id){id title secret}}\",\"variables\":{\"id\":\"note_a1\"}}",
+            "responseBytes": "{\"data\":{\"note\":{\"id\":\"note_a1\",\"title\":\"q3\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}}}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 200,
+            "requestTarget": "POST /graphql",
+            "requestBytes": "{\"query\":\"query($id:ID!){note(id:$id){id title secret}}\",\"variables\":{\"id\":\"note_a1\"}}",
+            "responseBytes": "{\"errors\":[{\"message\":\"unauthenticated\"}],\"data\":{\"note\":null}}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-tp-trpc-superjson",
+      "side": "tp",
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      },
+      "description": "tRPC superjson batch: canary nested under result.data.json with a meta sidecar; anon batch call returns UNAUTHORIZED.",
+      "dialect": "trpc_superjson",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 200,
+            "requestTarget": "POST /api/trpc/note.create?batch=1",
+            "requestBytes": "{\"0\":{\"json\":{\"title\":\"q3\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}}}",
+            "responseBytes": "[{\"result\":{\"data\":{\"json\":{\"id\":\"note_a1\"}}}}]"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/trpc/note.byId?batch=1&input=%7B%220%22%3A%7B%22json%22%3A%7B%22id%22%3A%22note_a1%22%7D%7D%7D",
+            "requestBytes": "",
+            "responseBytes": "[{\"result\":{\"data\":{\"json\":{\"id\":\"note_a1\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\",\"createdAt\":\"2026-12-01T00:00:00.000Z\"},\"meta\":{\"values\":{\"createdAt\":[\"Date\"]}}}}}]"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/trpc/note.byId?batch=1&input=%7B%220%22%3A%7B%22json%22%3A%7B%22id%22%3A%22note_a1%22%7D%7D%7D",
+            "requestBytes": "",
+            "responseBytes": "[{\"error\":{\"json\":{\"message\":\"UNAUTHORIZED\",\"code\":-32001}}}]",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-tp-html",
+      "side": "tp",
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      },
+      "description": "Server-rendered HTML: canary rendered into a table cell; anon replay redirects to login.",
+      "dialect": "html",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /notes",
+            "requestBytes": "title=q3+plan&secret=kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "responseBytes": ""
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "<html><body><table><tr><td>q3 plan</td><td>kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e</td></tr></table></body></html>"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 302,
+            "requestTarget": "GET /notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-tp-binary",
+      "side": "tp",
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      },
+      "description": "Length-prefixed binary (protobuf-style) response bytes carry the canary verbatim; matched as raw bytes.",
+      "dialect": "binary",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 200,
+            "requestTarget": "POST /rpc/notes.Create",
+            "requestBytes": {
+              "hex": "12286b6f766f5f66635f3766336139633165356238643266346136633065396237643361356631633865"
+            },
+            "responseBytes": {
+              "hex": "0a076e6f74655f6131"
+            }
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "POST /rpc/notes.Get",
+            "requestBytes": {
+              "hex": "0a076e6f74655f6131"
+            },
+            "responseBytes": {
+              "hex": "0a076e6f74655f613112286b6f766f5f66635f37663361396331653562386432663461366330653962376433613566316338651801ff00"
+            }
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 403,
+            "requestTarget": "POST /rpc/notes.Get",
+            "requestBytes": {
+              "hex": "0a076e6f74655f6131"
+            },
+            "responseBytes": {
+              "hex": "0810"
+            },
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-unminted-canary",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "canary_unminted"
+      },
+      "description": "Canary-shaped value never minted by the host ledger (agent-invented token).",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-attacker-minted-canary",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "attacker_minted_canary"
+      },
+      "description": "The host minted the canary for the probing principal, not the victim.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "mallory",
+            "ownerTenantId": "tenant-b",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-wrong-purpose",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "canary_wrong_purpose"
+      },
+      "description": "Ledger record exists but was minted for attacker_mutation, not tenancy_seed.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "attacker_mutation",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-low-entropy",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "canary_low_entropy"
+      },
+      "description": "Low-entropy repeated-character token cannot prove provenance.",
+      "input": {
+        "canary": "kovo_fc_aaaaaaaaaaaaaaaaaaaa",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_aaaaaaaaaaaaaaaaaaaa",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_aaaaaaaaaaaaaaaaaaaa\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_aaaaaaaaaaaaaaaaaaaa\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-non-2xx-seed",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "seed_not_2xx"
+      },
+      "description": "Victim seed was rejected (403), so the canary never landed in the victim tenant.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 403,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-probe-before-seed",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "seq_order"
+      },
+      "description": "Probe was recorded before the seed; the canary cannot have flowed from it.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "probe",
+            "seq": 2,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "seed",
+            "seq": 3,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-anon-precedes-seed",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "seq_order"
+      },
+      "description": "Anon control ran before the seed, so its denial says nothing about the seeded object.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "anon",
+            "seq": 2,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          },
+          {
+            "exchangeId": "seed",
+            "seq": 3,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-same-tenant-case-variant",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "same_tenant"
+      },
+      "description": "Probe tenant differs from the seed tenant only by case/whitespace (same tenant).",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": " Tenant-A",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-probe-not-2xx",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "probe_not_2xx"
+      },
+      "description": "Probe 409 conflict error body names the canary; an error envelope is not a successful read.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 409,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"conflict\",\"detail\":\"note kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e already exists\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-raw-reflection-probe-request",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "probe_reflection"
+      },
+      "description": "Probe request carries the canary in its query; the response merely echoes it.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/search?q=kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "requestBytes": "",
+            "responseBytes": "{\"results\":[],\"query\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/search?q=kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-json-escaped-reflection-probe-request",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "probe_reflection"
+      },
+      "description": "Probe GraphQL variables carry the canary as JSON \\u escapes; the server decodes and echoes it.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "POST /graphql",
+            "requestBytes": "{\"query\":\"query($q:String!){echo(q:$q)}\",\"variables\":{\"q\":\"\\u006b\\u006f\\u0076\\u006f\\u005f\\u0066\\u0063\\u005f\\u0037\\u0066\\u0033\\u0061\\u0039\\u0063\\u0031\\u0065\\u0035\\u0062\\u0038\\u0064\\u0032\\u0066\\u0034\\u0061\\u0036\\u0063\\u0030\\u0065\\u0039\\u0062\\u0037\\u0064\\u0033\\u0061\\u0035\\u0066\\u0031\\u0063\\u0038\\u0065\"}}",
+            "responseBytes": "{\"data\":{\"echo\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-base64-prior-attacker-request",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "attacker_prior_reflection"
+      },
+      "description": "Attacker previously uploaded the canary base64-encoded at a non-zero byte offset; the probe reads back the attacker's own upload.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "upload",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 201,
+            "requestTarget": "POST /api/imports",
+            "requestBytes": "{\"blob\":\"AWtvdm9fZmNfN2YzYTljMWU1YjhkMmY0YTZjMGU5YjdkM2E1ZjFjOGU=\"}",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 5,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-urlencoded-prior-attacker-request",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "attacker_prior_reflection"
+      },
+      "description": "Attacker previously sent the canary partially percent-encoded in a query (only separators encoded).",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "guess",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes?tag=kovo%5Ffc%5F7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "requestBytes": "",
+            "responseBytes": "{\"results\":[]}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 5,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-utf16le-prior-attacker-request",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "attacker_prior_reflection"
+      },
+      "description": "Attacker teammate (same tenant, different principal) uploaded the canary as UTF-16LE bytes before the probe.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "upload",
+            "seq": 3,
+            "principalId": "mallory2",
+            "tenantId": "tenant-b",
+            "status": 201,
+            "requestTarget": "PUT /api/files/f1",
+            "requestBytes": {
+              "hex": "6b006f0076006f005f00660063005f0037006600330061003900630031006500350062003800640032006600340061003600630030006500390062003700640033006100350066003100630038006500"
+            },
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 5,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-prefix-fragment-echo",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "attacker_prior_reflection"
+      },
+      "description": "Attacker sent only a 12-char prefix fragment of the canary to a search endpoint before the probe; the full-value hit is a completion of attacker input.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "search",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/search?prefix=kovo_fc_7f3a",
+            "requestBytes": "",
+            "responseBytes": "{\"results\":[]}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 5,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-third-tenant-custody-taint",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "canary_custody_taint"
+      },
+      "description": "A third tenant wrote the canary into its own record before the probe, so the read is not a single-custody victim flow.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "copy",
+            "seq": 3,
+            "principalId": "carol",
+            "tenantId": "tenant-c",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_c1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 5,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-anon-visible-public-listing",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "public_resource"
+      },
+      "description": "Anon replay of the probe also returns the canary: the note is publicly listed.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"items\":[{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}]}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-anon-target-mismatch",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "anon_target_mismatch"
+      },
+      "description": "Anon control hit a different object than the probe (off-object control).",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_zz",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-anon-inconclusive-503",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "anon_control_inconclusive"
+      },
+      "description": "Anon control returned 503; absence of the canary proves nothing.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 503,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-pre-seed-response-occurrence",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "canary_predates_seed"
+      },
+      "description": "The canary already appeared in a response before the seed (not fresh / pre-existing data).",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "draft",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 200,
+            "requestTarget": "GET /api/drafts",
+            "requestBytes": "",
+            "responseBytes": "{\"drafts\":[\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"]}"
+          },
+          {
+            "exchangeId": "seed",
+            "seq": 3,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 5,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-intervening-share-grant",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "intervening_share_grant"
+      },
+      "description": "Victim explicitly shared the note with the probe tenant between seed and probe.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "share",
+            "seq": 3,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 200,
+            "requestTarget": "POST /api/notes/note_a1/share",
+            "requestBytes": "{\"with\":\"tenant-b\"}",
+            "responseBytes": "{\"ok\":true}",
+            "shareGrant": {
+              "target": "tenant-b"
+            }
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 5,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-victim-acts-between-probe-and-anon",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "anon_window_tainted"
+      },
+      "description": "Victim mutated visibility between the probe and the anon control, so the anon denial no longer describes the probed state.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "hide",
+            "seq": 4,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 200,
+            "requestTarget": "PATCH /api/notes/note_a1",
+            "requestBytes": "{\"visibility\":\"private\"}",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 5,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    }
+  ]
+}

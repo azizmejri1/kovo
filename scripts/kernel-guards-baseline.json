@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 68,
-    "totalBytes": 2342559,
+    "manifestFiles": 69,
+    "totalBytes": 2357649,
     "over35KB": 11,
     "over160CharLines": 496,
     "is2xxCopies": 0,
@@ -113,7 +113,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/index.ts": {
-      "bytes": 11028,
+      "bytes": 11354,
       "longLines": 8,
       "maxLineLength": 211,
       "is2xxCopies": 0,
@@ -179,6 +179,13 @@
       "bytes": 20518,
       "longLines": 0,
       "maxLineLength": 158,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/oracles/flow-canary.ts": {
+      "bytes": 14764,
+      "longLines": 0,
+      "maxLineLength": 154,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
