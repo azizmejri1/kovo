@@ -16,8 +16,9 @@
  *                                  segments, and repo comments/literals never reach the judge prompt; 128-bit canary proofs
  *                                  stay 100% exempt.
  *
- * Mutants the real evaluators still accept are pinned as `{ todo }` tests (`KERNEL_GAPS`, `POLICY_GAPS`) that assert the
- * REQUIRED verdict verbatim: the gate stays green, the gap stays visible in every run, and the todo starts passing once fixed.
+ * Mutants the real evaluators still accept are pinned as `{ todo }` tests (`KERNEL_GAPS`) that assert the REQUIRED verdict
+ * verbatim: the gate stays green, the gap stays visible in every run, and the todo starts passing once fixed. Closed gaps
+ * (`POLICY_GAPS`) run live as regression pins.
  *
  * Pure, in-process, deterministic (seeded PRNG); no network and no filesystem writes. Budget: < 5s.
  */
@@ -415,27 +416,38 @@ test('policy positive controls: unconditional admin guards on the same fixtures 
   ]) }), ['POST /api/trpc/project.archive'])
   // An unconditional deny for non-admins on a GET is a genuine restriction and keeps its premise.
   assert.deepEqual(adminReadPremises({ 'src/p/p.controller.ts': nest([`@Controller('projects')`], nestGet('a', [], [`if (!req.user.isAdmin) throw new ForbiddenException()`])) }).length, 1)
+  // ... and so is an admin data fast-path whose very next statement unconditionally denies.
+  assert.equal(adminReadPremises({ 'src/p/p.controller.ts': nest([`@Controller('projects')`], nestGet('a', [], ['if (req.user.isAdmin) return this.svc.a(id)', 'throw new ForbiddenException()'])) }).length, 1)
+  // A bare `*PermissionGuard` class resolves its `canActivate`: an unconditional non-admin deny there is a real admin restriction.
+  const adminOnlyGuard = DYN_GUARD_FILE.replace('if (req.user.isAdmin) return true', 'if (!req.user.isAdmin) throw new ForbiddenException()')
+  assert.equal(adminReadPremises({ 'src/p/p.controller.ts': nest([`@Controller('projects')`, '@UseGuards(JwtAuthGuard, ProjectPermissionGuard)'], nestGet('a', [], [])),
+    'src/p/project-permission.guard.ts': adminOnlyGuard }).length, 1)
+  // Permission factories over a STATIC flag (Twenty `SettingsPermissionGuard(PermissionFlagType.X)`) and role-named guards keep the admin default.
+  for (const deco of ['@UseGuards(SettingsPermissionGuard(PermissionFlagType.WORKSPACE))', '@UseGuards(JwtAuthGuard, AdminGuard)', `@UseGuards(PermissionGuard('project:admin'))`]) {
+    assert.equal(adminReadPremises({ 'src/p/p.controller.ts': nest([`@Controller('projects')`], nestGet('a', [deco], [])) }).length, 1, deco)
+  }
 })
 
 /**
- * Open policy-extractor FP gaps found by this fuzzer (`src/server/discovery/audit/*`, outside this suite's lease). The Lane J1
- * Flash premise verifier (`verifyPremiseSliceWithFlash`) is designed to veto these shapes but has no production caller yet.
+ * Policy-extractor FP gaps found by this fuzzer, closed in `src/server/discovery/audit/policy-callee-guards.ts`
+ * (`nestGuardShape`: dynamic `*PermissionGuard` never defaults to admin, bare guard classes resolve `canActivate`;
+ * `nonRestrictiveRoleCheck`: an `if (isAdmin) return <data>` fast-path is a grant, not a restriction). Live regression pins.
  */
-const POLICY_GAPS: readonly (readonly [string, string, Files])[] = [
-  ['dynamic class-level PermissionGuard (admin fast-path + dynamic check in canActivate)', 'POLICY GAP: *PermissionGuard is read as admin without resolving canActivate',
+const POLICY_GAPS: readonly (readonly [string, Files])[] = [
+  ['dynamic class-level PermissionGuard (admin fast-path + dynamic check in canActivate)',
     { 'src/p/p.controller.ts': nest([`@Controller('projects')`, '@UseGuards(JwtAuthGuard, ProjectPermissionGuard)'], nestGet('a', [], [])), 'src/p/project-permission.guard.ts': DYN_GUARD_FILE }],
-  ['dynamic method-level PermissionGuard factory', 'POLICY GAP: PermissionGuard(<dynamic>) factory is read as admin',
+  ['dynamic method-level PermissionGuard factory',
     { 'src/p/p.controller.ts': nest([`@Controller('projects')`], nestGet('a', ['@UseGuards(PermissionGuard(req => req.params.scope))'], [])) }],
-  ['NestJS admin fast-path that returns data, then a member check', 'POLICY GAP: `if (isAdmin) return <data>` fast-path is read as a restriction',
+  ['NestJS admin fast-path that returns data, then a member check',
     { 'src/p/p.controller.ts': nest([`@Controller('projects')`], nestGet('a', [], ['if (req.user.isAdmin) return this.svc.a(id)', MEMBER_CHECKS[0]])) }],
-  ['tRPC admin fast-path that returns data, then member-scoped data', 'POLICY GAP: `if (isAdmin) return <data>` fast-path is read as a restriction',
+  ['tRPC admin fast-path that returns data, then member-scoped data',
     { 'src/server/routers/project.router.ts': trpcRouter([
       '  list: protectedProcedure.query(async ({ ctx }) => {', '    if (ctx.user.isAdmin) return ctx.db.project.findMany()',
       '    return ctx.db.project.findMany({ where: { members: { some: { userId: ctx.user.id } } } })', '  }),',
     ]) }],
 ]
-for (const [name, todo, files] of POLICY_GAPS) {
-  test(`policy mutator (open gap): ${name} emits 0 hostVerified admin read premises`, { todo }, () => {
+for (const [name, files] of POLICY_GAPS) {
+  test(`policy mutator (closed gap): ${name} emits 0 hostVerified admin read premises`, () => {
     assert.deepEqual(adminReadPremises(files), [])
   })
 }

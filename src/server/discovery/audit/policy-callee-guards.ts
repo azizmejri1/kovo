@@ -112,11 +112,12 @@ export function roleKeyGuardPart(
 //
 // A white-box `admin` premise must come from a guard that DENIES non-privileged callers on THAT route. These
 // shared primitives (used by every guard rule, so helpers, 1-hop callees, and handler bodies all pass through them)
-// drop three non-restrictive shapes and one unanchored-route shape:
+// drop four non-restrictive shapes and one unanchored-route shape:
 //   - explicit opt-out / delegated guards (`NoPermissionGuard`, `PublicEndpointGuard`, `CustomPermissionGuard`);
-//   - privileged fast-paths that only GRANT (`if (role === 'ADMIN') return true`, `return true if user.admin?`) unless the
-//     very next statement unconditionally denies, alternatives (`isAdmin || hasPermission(..)`), and data-scoping
-//     role reads (`role === 'ADMIN' ? all : own`, `members.filter(m => m.role === 'ADMIN')`);
+//   - dynamic `*PermissionGuard` classes / factories without a static flag (`canActivate` is resolved; see `nestGuardShape`);
+//   - privileged fast-paths that only GRANT (`if (role === 'ADMIN') return true`, `return true if user.admin?`, early data
+//     returns `if (isAdmin) return svc.all()`) unless the very next statement unconditionally denies,
+//     alternatives (`isAdmin || hasPermission(..)`), and data-scoping role reads (`role === 'ADMIN' ? all : own`, `members.filter(m => m.role === 'ADMIN')`);
 //   - route hints whose class prefix or path argument is not a string literal, or whose path is all wildcards
 //     (`GET /:a/:b`), which would bind the premise to every route of that arity.
 
@@ -126,9 +127,52 @@ export const isOptOutGuard = (name: string): boolean => /^(?:No|Public|Custom|Op
 /** `@UseGuards(...)` argument list with opt-out / delegated guards removed. */
 export const stripOptOutGuards = (inner: string): string => inner.replace(OPT_OUT_GUARD_RE, '')
 
+/** Fixed permission-flag arguments (`PermissionFlagType.WORKSPACE`, `MANAGE_BILLING`, `'billing:manage'`): privileged by design. */
+const STATIC_PERM_ARGS_RE = /^\s*\[?\s*(?:[A-Z]\w*(?:\.\w+)+|[A-Z][A-Z0-9_]*|'[\w:. -]+'|"[\w:. -]+")(?:\s*,\s*(?:[A-Z]\w*(?:\.\w+)+|[A-Z][A-Z0-9_]*|'[\w:. -]+'|"[\w:. -]+"))*\s*,?\s*\]?\s*$/
+const ROLE_NAMED_GUARD_RE = /^\w*(?:SuperAdmin|Admin|Owner|Staff|Role)\w*Guard$/
+/** NestJS guard-list shape: does it restrict by role, may it default to `admin`, and which guard classes need `canActivate` resolution? */
+export interface NestGuardShape { readonly restricts: boolean; readonly adminDefault: boolean; readonly refs: readonly string[] }
+
+/**
+ * Role-restriction shape of a `@UseGuards(...)` argument list (opt-outs already stripped) or a single `*PermissionGuard(...)`
+ * factory. Only role-named guards (`AdminGuard`, `RolesGuard`) and permission factories over STATIC flags
+ * (`SettingsPermissionGuard(PermissionFlagType.WORKSPACE)`) may default to `admin`. A dynamic factory
+ * (`PermissionGuard(req => req.params.scope)`) never does, and a bare `*PermissionGuard` class is returned in `refs` so the
+ * extractor resolves its `canActivate` body instead (a grant-only admin fast-path there is not a restriction).
+ */
+export function nestGuardShape(list: string): NestGuardShape {
+  const items: string[] = []
+  let depth = 0, cur = ''
+  for (const ch of list) {
+    if (ch === ',' && depth === 0) { items.push(cur); cur = ''; continue }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1)
+    cur += ch
+  }
+  items.push(cur)
+  let restricts = false, adminDefault = false
+  const refs: string[] = []
+  for (const item of items) {
+    const m = /^\s*(?:new\s+)?([\w$.]+)\s*(?:\(([\s\S]*?)\)?\s*)?$/.exec(item)
+    const name = m?.[1]?.split('.').pop() ?? ''
+    if (!m || !name) continue
+    if ((ROLE_NAMED_GUARD_RE.test(name) && !isOptOutGuard(name)) || /\bWorkspacePermission\./.test(item)) { restricts = adminDefault = true; continue }
+    if (!/PermissionGuard$/.test(name) || isOptOutGuard(name)) continue
+    restricts = true
+    if (m[2] === undefined) refs.push(name)
+    else if (STATIC_PERM_ARGS_RE.test(m[2])) adminDefault = true
+  }
+  return { restricts, adminDefault, refs }
+}
+
 const ROLE_WORD_RE = /role|admin|owner|staff|superuser|manager|maintainer|moderator/i
 const GRANT_RE = /^(?:return\s+(?:await\s+)?(?:true\b|next\s*\(|handler\s*\(|resolve\s*\()|(?:await\s+)?next\s*\(\s*\))/i
 const DENY_STMT_RE = /^(?:throw\b|raise\b|abort\b|deny\b|return\s+(?:false|null|none)\b|(?:return\s+)?(?:res|response|reply|ctx|c)\.(?:status|code|sendStatus)\(\s*40[13]|return\b.*\b(?:40[13]|forbidden|unauthori[sz]ed|permissiondenied|accessdenied)\b|head\s*\(?\s*:forbidden|render\b.*:forbidden)/i
+/**
+ * A privileged branch's consequent that GRANTS: `return true` / `next()`, or an early data return (`return this.svc.a(id)`,
+ * `return ctx.db.project.findMany()`) that is not itself a deny (`return res.status(403)`, `return null`).
+ */
+const isGrantStatement = (stmt: string): boolean => GRANT_RE.test(stmt) || (/^return\s+\S/i.test(stmt) && !DENY_STMT_RE.test(stmt))
 /** Role read inside a collection callback / comprehension (`members.filter(m => m.role === 'ADMIN')`): data, not the caller. */
 const DATA_SELECT_RE = /\.(?:filter|map|sort|count|reduce|groupBy|partition|reject|select|flatMap)\s*(?:\(\s*(?:\(?\s*[\w$]+\s*\)?\s*=>|lambda\b)|\{\s*\|)[^()]*$|\bfor\s+\w+\s+in\b[^\]]*\bif\b[^\]]*$/
 const COND_KW_RE = /\b(?:if|elif|elsif|unless|when|return)\b/g
@@ -162,11 +206,11 @@ export function nonRestrictiveRoleCheck(before: string, matched: string, after: 
   const parts = cond.split(negated ? /&&|\band\b/ : /\|\||\bor\b/)
   if (parts.length > 1 && parts.some(p => p.trim() && !ROLE_WORD_RE.test(p))) return true
   if (negated || /\bunless\b/.test(lineBefore)) return false
-  const postfixGrant = /\b(?:return\s+(?:true|True)|next)\s+if\b[^;]*$/.test(lineBefore)
-  if (!postfixGrant && !/\b(?:if|elif|elsif)\b/.test(lineBefore)) return false
-  const lines = stmtLines(post), inline = postfixGrant ? '' : tail.replace(/^\s*:?\s*\{?\s*/, '').trim()
-  const consequent = postfixGrant ? 'return true' : inline || lines.shift() || ''
-  if (!GRANT_RE.test(consequent.replace(/^\{\s*/, ''))) return false
+  const postfix = /\b(return\s+\S[^;]*?|next)\s+if\b[^;]*$/.exec(lineBefore)?.[1]
+  if (!postfix && !/\b(?:if|elif|elsif)\b/.test(lineBefore)) return false
+  const lines = stmtLines(post), inline = postfix ? '' : tail.replace(/^\s*:?\s*\{?\s*/, '').trim()
+  const consequent = (postfix === 'next' ? 'return true' : postfix || inline || lines.shift() || '').replace(/^\{\s*/, '')
+  if (!isGrantStatement(consequent)) return false
   return !DENY_STMT_RE.test(lines[0] ?? '')
 }
 

@@ -22,7 +22,7 @@ import {
   buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle,
 } from './data-access-obligations.ts'
 import {
-  classRoutePrefix, collectCalleeGuards, decoratorRoutePath, isOptOutGuard, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, unanchoredRouteHint,
+  classRoutePrefix, collectCalleeGuards, decoratorRoutePath, isOptOutGuard, nestGuardShape, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, unanchoredRouteHint,
 } from './policy-callee-guards.ts'
 
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
@@ -126,15 +126,14 @@ const AUTHN_ONLY = /^(?:IsAuthenticated|AllowAny|IsAuthenticatedOrReadOnly|permi
 const GUARD_RULES: readonly GuardRule[] = [
   [/@Roles\s*\(([^)]*)\)/g, 'role_decorator', L('typescript'), m => args(m[1])],
   [/@UseGuards\s*\(((?:[^()]|\([^()]*\))*)\)/g, 'permission_decorator', L('typescript'), m => {
-    const inner = stripOptOutGuards(m[1] ?? '')
-    if (!/(?:PermissionGuard|WorkspacePermission|(?:SuperAdmin|Admin|Owner|Staff|Role)\w*Guard)/.test(inner)) return undefined
-    const explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)])
-    return { roles: explicit.length ? explicit : ['admin'], action: inner.trim().slice(0, 80) || 'guard' }
+    const inner = stripOptOutGuards(m[1] ?? ''), shape = nestGuardShape(inner), explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)])
+    if (!shape.restricts) return undefined // dynamic `*PermissionGuard` never defaults to admin; bare guard classes resolve `canActivate`
+    return { roles: explicit.length ? explicit : shape.adminDefault ? ['admin'] : [], action: inner.trim().slice(0, 80) || 'guard', ...(shape.refs.length ? { refs: [...shape.refs] } : {}) }
   }],
   [/\b\w*PermissionGuard\s*\(([^)]*)\)/g, 'permission_decorator', L('typescript'), (m, b) => {
     if (/@UseGuards\s*\([^)\n]*$/.test(b) || isOptOutGuard(m[0])) return undefined
-    const inner = m[1] ?? '', explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)])
-    return { roles: explicit.length ? explicit : ['admin'], action: inner.trim().slice(0, 80) || 'permission' }
+    const inner = m[1] ?? '', explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)]), admin = nestGuardShape(m[0]).adminDefault
+    return { roles: explicit.length ? explicit : admin ? ['admin'] : [], action: inner.trim().slice(0, 80) || 'permission' }
   }],
   [/\b(\w*(?:SuperAdmin|Admin|Owner|Staff)\w*Guard)\b/g, 'role_decorator', L('typescript'), (m, b) =>
     (/@UseGuards\s*\(/.test(b) && !/@UseGuards\s*\([^)\n]*$/.test(b) && !/\bclass\s+$/.test(b) && !isOptOutGuard(m[1]!) ? named(m[1]) : undefined)],
@@ -641,6 +640,7 @@ export function extractPolicyModel(input: {
         }
       } else if (!u.handlerLike || /^(?:require|assert|ensure|check|authori[sz]e|must|verify|guard|only|is|has|can)|(?:required|only|guard)$/i.test(u.name)) {
         if (/require|assert|ensure|check|authori|must|verify|guard|only|admin|owner|staff|role/i.test(u.name)) addRoles(helperRoles, u.name, roles)
+        else if (u.name === 'canActivate' && u.cls && /Guard$/.test(u.cls)) addRoles(helperRoles, u.cls, roles) // NestJS guard class body
       }
     }
   }
