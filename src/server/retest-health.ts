@@ -10,7 +10,8 @@
  *     `'probe_unhealthy'`, and `'baseline_unhealthy'` MUST ALWAYS map to `'inconclusive'`
  *     — NEVER `'dismissed'` or `'fixed'`.
  */
-import type { FloorRecipeExecution } from './verify/floor/floor-recipes.ts'
+import type { FloorRecipeExecution, FloorRecipeStep } from './verify/floor/floor-recipes.ts'
+import { decodeProtocolResponse, semanticHttpStatus, type ProtocolRequestInput, type ProtocolTransport } from './protocol/operation-ir.ts'
 import type { ScriptProofExchange } from './proof-receipt.ts'
 import {
   isCompositeRejectedOracleCode,
@@ -67,6 +68,10 @@ export interface RetestArmObservation {
   expectedStatus?: number | null
   /** Optional HTTP method (used to distinguish read vs mutating probes on access classes). */
   method?: string
+  /** C8-S2: typed semantic outcome ({@link classifyRetestArmOutcome}); falls back to {@link retestOutcomeFromStatus}. */
+  outcome?: RetestArmOutcome
+  /** Normalized 3xx `Location` target (anon-control auth-redirect calibration). */
+  redirectTarget?: string | null
 }
 
 export interface RetestBaselineInput {
@@ -79,6 +84,8 @@ export interface RetestBaselineInput {
   accessBoundary?: boolean
   entitledControlPresent?: boolean
   entitledControlStatus?: number | null
+  /** Semantic outcome of the entitled control (a `200` GraphQL/tRPC denial is NOT served). */
+  entitledControlOutcome?: RetestArmOutcome
 }
 
 export interface RetestProbeArmsInput {
@@ -108,30 +115,199 @@ export function isFixedEligibleFailureReason(reason: string | null | undefined):
   return reason === 'claim_not_reproduced'
 }
 
-function is2xxStatus(status: number | null): boolean {
-  return status !== null && status >= 200 && status < 300
+/* ───────────────────── C8-S2: semantic protocol outcome of one retest arm ───────────────────── */
+
+/**
+ * Typed semantic outcome of one retest exchange. Raw HTTP status is only the fallback vocabulary: a `2xx`
+ * GraphQL / tRPC / JSON-RPC / Next-action envelope denial decodes as `unauthenticated` / `forbidden`, a 3xx to a
+ * login/auth target (codec-recognized, or calibrated against an anonymous control's redirect) as `auth_redirect`,
+ * and a partial / unclassified protocol error envelope as `envelope_error` (never served, never a denial).
+ */
+const RETEST_ARM_OUTCOMES = [
+  'served', 'redirect', 'auth_redirect', 'unauthenticated', 'forbidden', 'not_found', 'invalid', 'conflict',
+  'client_error', 'envelope_error', 'throttled', 'server_error', 'transport_error',
+] as const
+export type RetestArmOutcome = (typeof RETEST_ARM_OUTCOMES)[number]
+
+/** Outcomes that are a definitive refusal of the request (auth-class ones are session drift on an authenticated arm). */
+const DENIAL_OUTCOMES: ReadonlySet<RetestArmOutcome> = new Set(['unauthenticated', 'auth_redirect', 'forbidden', 'not_found'])
+const UNAUTH_OUTCOMES: ReadonlySet<RetestArmOutcome> = new Set(['unauthenticated', 'auth_redirect'])
+
+export function isDeniedRetestOutcome(outcome: RetestArmOutcome): boolean { return DENIAL_OUTCOMES.has(outcome) }
+export function isUnauthenticatedRetestOutcome(outcome: RetestArmOutcome): boolean { return UNAUTH_OUTCOMES.has(outcome) }
+
+/** Status-only fallback (no response body / request context available). */
+export function retestOutcomeFromStatus(status: number | null): RetestArmOutcome {
+  if (status === null || status < 100) return 'transport_error'
+  if (status === 429 || status === 408) return 'throttled'
+  if (status >= 500) return 'server_error'
+  if (status >= 200 && status < 300) return 'served'
+  if (status >= 300 && status < 400) return 'redirect'
+  if (status === 401) return 'unauthenticated'
+  if (status === 403) return 'forbidden'
+  if (status === 404 || status === 410) return 'not_found'
+  if (status === 400 || status === 422) return 'invalid'
+  if (status === 409) return 'conflict'
+  return 'client_error'
 }
 
-function isTransportOrServerUnhealthy(status: number | null): boolean {
-  return status === null || status === 0 || status >= 500 || status === 429 || status === 408
+/** Canonical status-code encoding of patched outcomes (persisted predicate vocabulary). */
+const OUTCOME_STATUS_CODES: Readonly<Partial<Record<RetestArmOutcome, readonly number[]>>> = {
+  unauthenticated: [401], forbidden: [403], not_found: [404], invalid: [400, 422], conflict: [409],
+}
+export function encodeRetestOutcomesAsStatuses(outcomes: readonly RetestArmOutcome[]): number[] {
+  return [...new Set(outcomes.flatMap(o => OUTCOME_STATUS_CODES[o] ?? []))].sort((a, b) => a - b)
+}
+/** Decode a persisted status vocabulary into the outcome set it denotes (`401` also admits a login `auth_redirect`). */
+export function decodeRetestStatusesAsOutcomes(statuses: readonly number[]): ReadonlySet<RetestArmOutcome> {
+  const out = new Set<RetestArmOutcome>()
+  for (const st of statuses) {
+    const o = retestOutcomeFromStatus(st)
+    if (o === 'served' || o === 'redirect') continue
+    out.add(o)
+    if (o === 'unauthenticated') out.add('auth_redirect')
+  }
+  return out
+}
+
+export interface RetestExchangeInput {
+  status: number | null
+  method?: string | null
+  pathAndQuery?: string | null
+  requestBody?: unknown
+  requestHeaders?: Readonly<Record<string, string>> | null
+  responseHeaders?: Readonly<Record<string, string>> | null
+  body?: string | null
+  json?: unknown
+}
+
+export interface RetestArmClassification {
+  outcome: RetestArmOutcome
+  redirectTarget: string | null
+  transport: ProtocolTransport | null
+  denialReason?: string
+}
+
+function headerValue(headers: Readonly<Record<string, string>> | null | undefined, name: string): string {
+  for (const [k, v] of Object.entries(headers ?? {})) if (k.toLowerCase() === name && typeof v === 'string') return v
+  return ''
+}
+
+/** Origin-insensitive `Location` target (`host` kept only for cross-origin IdPs; query/fragment stripped). */
+export function normalizeRedirectTarget(location: string | null | undefined): string | null {
+  const loc = (location ?? '').trim()
+  if (!loc) return null
+  try {
+    const u = new URL(loc, 'http://kovo.invalid')
+    return `${u.host === 'kovo.invalid' ? '' : u.host.toLowerCase()}${u.pathname.replace(/\/+$/, '') || '/'}`
+  } catch { return null }
+}
+
+/** Same path, and the same host whenever both targets name one (a relative `Location` is origin-relative). */
+export function redirectTargetsEquivalent(a: string, b: string): boolean {
+  const split = (t: string): [string, string] => { const i = t.indexOf('/'); return i < 0 ? [t, '/'] : [t.slice(0, i), t.slice(i)] }
+  const [hostA, pathA] = split(a), [hostB, pathB] = split(b)
+  return pathA === pathB && (!hostA || !hostB || hostA === hostB)
+}
+
+/**
+ * Classify one retest exchange through the protocol operation IR (`decodeProtocolResponse`). Non-`2xx` statuses
+ * keep their status meaning; a REST `2xx` stays `served` (REST error envelopes are not a typed contract); a
+ * multiplexed-protocol `2xx` maps its typed envelope outcome, failing closed to `envelope_error` on partial data.
+ */
+export function classifyRetestArmOutcome(ex: RetestExchangeInput): RetestArmClassification {
+  const base = retestOutcomeFromStatus(ex.status)
+  const status = ex.status ?? 0
+  const responseHeaders = { ...(ex.responseHeaders ?? {}) }
+  if (base === 'redirect') {
+    const location = headerValue(responseHeaders, 'location')
+    // A bare REST view lets the codec own auth-redirect target recognition (login / sso / oauth ... segments).
+    const decoded = location ? decodeProtocolResponse({ path: '/' }, { status, headers: { location } }) : null
+    return { outcome: decoded?.outcome === 'denied' ? 'auth_redirect' : 'redirect', redirectTarget: normalizeRedirectTarget(location), transport: 'rest' }
+  }
+  if (base !== 'served' || !ex.pathAndQuery) return { outcome: base, redirectTarget: null, transport: null }
+  const request: ProtocolRequestInput = {
+    method: ex.method ?? 'GET', path: ex.pathAndQuery, ...(ex.requestHeaders ? { headers: { ...ex.requestHeaders } } : {}),
+    ...(ex.requestBody !== undefined && ex.requestBody !== null ? { body: ex.requestBody } : {}),
+  }
+  const decoded = decodeProtocolResponse(request, {
+    status, headers: responseHeaders, ...(typeof ex.body === 'string' ? { body: ex.body } : {}), ...(ex.json !== undefined && ex.json !== null ? { json: ex.json } : {}),
+  })
+  const reason = decoded.denialReason ? { denialReason: decoded.denialReason } : {}
+  if (decoded.transport === 'rest' || decoded.outcome === 'ok') return { outcome: 'served', redirectTarget: null, transport: decoded.transport }
+  if (decoded.hasSubstantiveData) return { outcome: 'envelope_error', redirectTarget: null, transport: decoded.transport, ...reason }
+  const outcome: RetestArmOutcome = decoded.outcome === 'denied' ? (semanticHttpStatus(status, decoded) === 401 ? 'unauthenticated' : 'forbidden')
+    : decoded.outcome === 'not_found' ? 'not_found' : decoded.outcome === 'invalid' ? 'invalid' : 'envelope_error'
+  return { outcome, redirectTarget: null, transport: decoded.transport, ...reason }
+}
+
+/** Attach the semantic outcome of `ex` to a retest arm observation. */
+export function observeRetestArm(arm: Omit<RetestArmObservation, 'status' | 'outcome' | 'redirectTarget'>, ex: RetestExchangeInput): RetestArmObservation {
+  const c = classifyRetestArmOutcome(ex)
+  return { ...arm, status: ex.status, outcome: c.outcome, ...(c.redirectTarget ? { redirectTarget: c.redirectTarget } : {}) }
+}
+
+/** Semantic outcome of a host-recorded floor recipe step (request + exchange). */
+export function floorStepOutcome(step: Pick<FloorRecipeStep, 'request' | 'exchange'>): RetestArmOutcome {
+  const { request: req, exchange: ex } = step
+  return classifyRetestArmOutcome({
+    status: ex.status, method: req.method, pathAndQuery: req.pathAndQuery, requestBody: req.jsonBody ?? req.textBody, requestHeaders: req.headers ?? null,
+    responseHeaders: ex.responseHeaders ?? null, body: ex.body ?? null, json: ex.json,
+  }).outcome
+}
+
+export function retestArmOutcome(arm: Pick<RetestArmObservation, 'status' | 'outcome'>): RetestArmOutcome {
+  return arm.outcome ?? retestOutcomeFromStatus(arm.status)
+}
+
+/**
+ * Calibrated anon-control redirect equivalence: a 3xx whose target equals the redirect an UNAUTHENTICATED control
+ * arm received in the same retest is the app's auth redirect, even when the target path is not login-shaped.
+ */
+export function calibrateAnonRedirects(controls: readonly RetestArmObservation[], arms: readonly RetestArmObservation[]): RetestArmObservation[] {
+  const sources = controls.filter(c => !c.authenticated && c.redirectTarget && (retestArmOutcome(c) === 'redirect' || retestArmOutcome(c) === 'auth_redirect'))
+  if (!sources.length) return [...arms]
+  const self = new Set(sources)
+  const matches = (target: string): boolean => sources.some(c => redirectTargetsEquivalent(c.redirectTarget!, target))
+  // A source arm never calibrates itself (that would make any anon redirect self-justifying as a denial).
+  return arms.map(a => !self.has(a) && retestArmOutcome(a) === 'redirect' && a.redirectTarget && matches(a.redirectTarget) ? { ...a, outcome: 'auth_redirect' as const } : a)
+}
+
+function describeArm(arm: RetestArmObservation): string {
+  const outcome = retestArmOutcome(arm)
+  return outcome === retestOutcomeFromStatus(arm.status) ? `HTTP ${arm.status ?? 'none'}` : `HTTP ${arm.status ?? 'none'} (${outcome})`
+}
+
+function isUnhealthyOutcome(outcome: RetestArmOutcome): boolean {
+  return outcome === 'transport_error' || outcome === 'server_error' || outcome === 'throttled'
+}
+
+/** An authenticated arm refused as unauthenticated (401, protocol UNAUTHENTICATED, login redirect) means session drift. */
+function isDriftedArm(arm: RetestArmObservation): boolean {
+  return arm.authenticated && isUnauthenticatedRetestOutcome(retestArmOutcome(arm))
+}
+
+function isDeniedArm(arm: RetestArmObservation, allowNotFound = true): boolean {
+  const o = retestArmOutcome(arm)
+  if (o === 'not_found') return allowNotFound
+  return o === 'forbidden' || (!arm.authenticated && isUnauthenticatedRetestOutcome(o))
 }
 
 function isControlStatusAllowed(arm: RetestArmObservation, deniedRequirePassed: boolean): boolean {
   const { role, status } = arm
-  if (isTransportOrServerUnhealthy(status)) return false
-  if (status === 401 && arm.authenticated) return false
+  const o = retestArmOutcome(arm)
+  if (isUnhealthyOutcome(o) || isDriftedArm(arm)) return false
   if (typeof arm.expectedStatus === 'number' && status !== arm.expectedStatus) return false
-  if (arm.expectDenied || /denied/i.test(role)) {
-    return status === 403 || status === 404 || (!arm.authenticated && status === 401) || (deniedRequirePassed && is2xxStatus(status))
-  }
-  if (arm.allowDenied) {
-    return is2xxStatus(status) || status === 403 || status === 404 || (!arm.authenticated && status === 401)
-  }
-  if (role === 'same_origin_control') return is2xxStatus(status) || (status !== null && status >= 300 && status < 400)
-  if (role === 'post_mutation_read') return is2xxStatus(status) || status === 404 || status === 410
-  if (role === 'serial_control_1') return is2xxStatus(status) || status === 400 || status === 409 || status === 422
-  if (role === 'benign_control') return is2xxStatus(status) || status === 400 || status === 404
-  return is2xxStatus(status)
+  // An unauthenticated denial-baseline control that redirects IS the app's anonymous-refusal shape (and becomes the
+  // calibration target for probe redirects via `calibrateAnonRedirects`).
+  const anonRefusal = !arm.authenticated && o === 'redirect' && Boolean(arm.redirectTarget)
+  if (arm.expectDenied || /denied/i.test(role)) return isDeniedArm(arm) || anonRefusal || (deniedRequirePassed && o === 'served')
+  if (arm.allowDenied) return o === 'served' || isDeniedArm(arm) || anonRefusal
+  if (role === 'same_origin_control') return o === 'served' || o === 'redirect' || o === 'auth_redirect'
+  if (role === 'post_mutation_read') return o === 'served' || o === 'not_found'
+  if (role === 'serial_control_1') return o === 'served' || o === 'invalid' || o === 'conflict'
+  if (role === 'benign_control') return o === 'served' || o === 'invalid' || o === 'not_found'
+  return o === 'served'
 }
 
 /**
@@ -197,151 +373,85 @@ export function assessRetestHealth(
     }
   }
 
+  // C8-S2: every arm below is judged on its semantic protocol outcome; probe/setup 3xx targets are calibrated
+  // against the anonymous control's redirect (skipped for redirect-class retests, where the 3xx IS the claim).
+  const calibrate = (arms: readonly RetestArmObservation[]): RetestArmObservation[] =>
+    probeArms.allowRedirect ? [...arms] : calibrateAnonRedirects(baseline.controlArms, arms)
+  const unhealthy = (code: RetestHealthCode, failureReason: RetestFailureReason, reason: string): RetestHealthAssessment =>
+    ({ healthy: false, code, failureReason, reason })
+
   // 2. Setup arms health check.
-  for (const step of baseline.setupArms ?? []) {
-    if (isTransportOrServerUnhealthy(step.status)) {
-      return {
-        healthy: false,
-        code: 'control_status_unhealthy',
-        failureReason: 'baseline_unhealthy',
-        reason: `Setup arm "${step.role}" returned unhealthy HTTP ${step.status ?? 'none'}.`,
-      }
+  for (const step of calibrate(baseline.setupArms ?? [])) {
+    if (isUnhealthyOutcome(retestArmOutcome(step))) {
+      return unhealthy('control_status_unhealthy', 'baseline_unhealthy', `Setup arm "${step.role}" returned unhealthy ${describeArm(step)}.`)
     }
-    if (step.status === 401 && step.authenticated) {
-      return {
-        healthy: false,
-        code: 'session_drifted',
-        failureReason: 'session_drifted',
-        reason: `Setup arm "${step.role}" returned HTTP 401; test credential drifted or expired.`,
-      }
+    if (isDriftedArm(step)) {
+      return unhealthy('session_drifted', 'session_drifted', `Setup arm "${step.role}" returned ${describeArm(step)}; test credential drifted or expired.`)
     }
   }
 
   // 3. Baseline / control arms presence and health check.
   if ((baseline.requireControlArm ?? true) && baseline.controlArms.length === 0) {
-    return {
-      healthy: false,
-      code: 'missing_control_arm',
-      failureReason: 'baseline_unhealthy',
-      reason: baseline.missingControlReason ?? 'Retest executed no control arm to prove baseline health.',
-    }
+    return unhealthy('missing_control_arm', 'baseline_unhealthy', baseline.missingControlReason ?? 'Retest executed no control arm to prove baseline health.')
   }
 
   const deniedRequirePassed = baseline.deniedRequirePassed ?? true
-  for (const step of baseline.controlArms) {
-    if (step.status === 401 && step.authenticated) {
-      return {
-        healthy: false,
-        code: 'session_drifted',
-        failureReason: 'session_drifted',
-        reason: `Authenticated control arm "${step.role}" returned HTTP 401; session drifted or expired.`,
-      }
+  for (const step of calibrate(baseline.controlArms)) {
+    if (isDriftedArm(step)) {
+      return unhealthy('session_drifted', 'session_drifted', `Authenticated control arm "${step.role}" returned ${describeArm(step)}; session drifted or expired.`)
     }
     if (!isControlStatusAllowed(step, deniedRequirePassed)) {
-      return {
-        healthy: false,
-        code: 'control_status_unhealthy',
-        failureReason: 'baseline_unhealthy',
-        reason: `Control arm "${step.role}" returned unhealthy HTTP ${step.status ?? 'none'}; baseline health was not established.`,
-      }
+      return unhealthy('control_status_unhealthy', 'baseline_unhealthy', `Control arm "${step.role}" returned unhealthy ${describeArm(step)}; baseline health was not established.`)
     }
   }
 
   // 4. Probe arms presence and health check.
   if ((probeArms.requireProbeArm ?? true) && probeArms.arms.length === 0) {
-    return {
-      healthy: false,
-      code: 'no_healthy_probe',
-      failureReason: 'probe_unhealthy',
-      reason: probeArms.missingProbeReason ?? 'Retest executed no probe arm during retest.',
-    }
+    return unhealthy('no_healthy_probe', 'probe_unhealthy', probeArms.missingProbeReason ?? 'Retest executed no probe arm during retest.')
   }
 
-  for (const step of probeArms.arms) {
-    if (step.status === null || step.status === 0) {
-      return {
-        healthy: false,
-        code: 'probe_status_unhealthy',
-        failureReason: 'probe_unhealthy',
-        reason: `Probe arm "${step.role}" recorded no HTTP status (network/transport failure).`,
-      }
+  const probes = calibrate(probeArms.arms)
+  for (const step of probes) {
+    const outcome = retestArmOutcome(step)
+    if (outcome === 'transport_error') {
+      return unhealthy('probe_status_unhealthy', 'probe_unhealthy', `Probe arm "${step.role}" recorded no HTTP status (network/transport failure).`)
     }
-    if (step.status >= 500) {
-      return {
-        healthy: false,
-        code: 'probe_status_unhealthy',
-        failureReason: 'probe_unhealthy',
-        reason: `Probe arm "${step.role}" returned HTTP ${step.status}; a server error is not evidence of remediation.`,
-      }
+    if (outcome === 'server_error') {
+      return unhealthy('probe_status_unhealthy', 'probe_unhealthy', `Probe arm "${step.role}" returned ${describeArm(step)}; a server error is not evidence of remediation.`)
     }
-    if (step.status === 429 || step.status === 408) {
-      return {
-        healthy: false,
-        code: 'probe_status_unhealthy',
-        failureReason: 'probe_unhealthy',
-        reason: `Probe arm "${step.role}" was throttled/timed out with HTTP ${step.status}; not evidence of remediation.`,
-      }
+    if (outcome === 'throttled') {
+      return unhealthy('probe_status_unhealthy', 'probe_unhealthy', `Probe arm "${step.role}" was throttled/timed out with ${describeArm(step)}; inconclusive, not evidence of remediation.`)
     }
-    if (step.status >= 300 && step.status < 400 && !(probeArms.allowRedirect || step.allowRedirect)) {
-      return {
-        healthy: false,
-        code: 'probe_status_unhealthy',
-        failureReason: 'probe_unhealthy',
-        reason: `Probe arm "${step.role}" returned unexpected HTTP ${step.status} redirect; not a definitive fix.`,
-      }
+    if (isDriftedArm(step)) {
+      return unhealthy('session_drifted', 'session_drifted', `Authenticated probe arm "${step.role}" returned ${describeArm(step)}; session expired rather than authorization enforced.`)
     }
-    if (step.status === 401 && step.authenticated) {
-      return {
-        healthy: false,
-        code: 'session_drifted',
-        failureReason: 'session_drifted',
-        reason: `Authenticated probe arm "${step.role}" returned HTTP 401; session expired rather than authorization enforced.`,
-      }
+    // An unauthenticated probe redirected to the auth target is a healed boundary, not an unhealthy redirect.
+    if (outcome === 'redirect' && !(probeArms.allowRedirect || step.allowRedirect)) {
+      return unhealthy('probe_status_unhealthy', 'probe_unhealthy', `Probe arm "${step.role}" returned unexpected ${describeArm(step)} redirect; not a definitive fix.`)
     }
   }
 
   if (baseline.controlPassed === false) {
-    return {
-      healthy: false,
-      code: 'control_require_failed',
-      failureReason: 'baseline_unhealthy',
-      reason: session.failureDetail || 'Control baseline check failed during retest.',
-    }
+    return unhealthy('control_require_failed', 'baseline_unhealthy', session.failureDetail || 'Control baseline check failed during retest.')
   }
 
   if (probeArms.deterministicProofPassed === false) {
-    return {
-      healthy: false,
-      code: 'probe_unhealthy',
-      failureReason: 'probe_unhealthy',
-      reason: probeArms.proofFailureReason || 'Deterministic proof-of-execution check could not confirm remediation on retest.',
-    }
+    return unhealthy('probe_unhealthy', 'probe_unhealthy', probeArms.proofFailureReason || 'Deterministic proof-of-execution check could not confirm remediation on retest.')
   }
 
   // 5. Access / disclosure boundary checks.
   if (baseline.accessBoundary) {
-    if (baseline.entitledControlPresent === false || (baseline.entitledControlStatus !== undefined && !is2xxStatus(baseline.entitledControlStatus))) {
-      return {
-        healthy: false,
-        code: 'control_status_unhealthy',
-        failureReason: 'baseline_unhealthy',
-        reason: 'Entitled control arm was not served HTTP 2xx.',
-      }
+    const entitledOutcome = baseline.entitledControlOutcome
+      ?? (baseline.entitledControlStatus !== undefined ? retestOutcomeFromStatus(baseline.entitledControlStatus) : undefined)
+    if (baseline.entitledControlPresent === false || (entitledOutcome !== undefined && entitledOutcome !== 'served')) {
+      return unhealthy('control_status_unhealthy', 'baseline_unhealthy', 'Entitled control arm was not served (HTTP 2xx with a successful protocol envelope).')
     }
   }
   if (probeArms.requireDefinitiveDenial) {
     const allow404 = !probeArms.disallowNotFoundDenial
-    for (const step of probeArms.arms) {
-      const definitivelyDenied = step.authenticated
-        ? (step.status === 403 || (allow404 && step.status === 404))
-        : (step.status === 401 || step.status === 403 || (allow404 && step.status === 404))
-      if (!definitivelyDenied) {
-        return {
-          healthy: false,
-          code: 'access_probe_not_denied',
-          failureReason: 'probe_unhealthy',
-          reason: `Probe arm "${step.role}" returned HTTP ${step.status ?? 'none'} instead of a definitive denial; cannot mark fixed.`,
-        }
+    for (const step of probes) {
+      if (!isDeniedArm(step, allow404)) {
+        return unhealthy('access_probe_not_denied', 'probe_unhealthy', `Probe arm "${step.role}" returned ${describeArm(step)} instead of a definitive denial; cannot mark fixed.`)
       }
     }
   }
@@ -469,12 +579,13 @@ export function classifyRetestHealth(execution: FloorRecipeExecution): RetestHea
   const entryById = new Map((execution.result.transcript.entries ?? []).map(entry => [entry.exchangeId, entry]))
   const isAuthenticatedStep = (exchangeId: string): boolean => Boolean(entryById.get(exchangeId)?.step.actor.handle)
 
-  const toArm = (step: FloorRecipeExecution['result']['steps'][number]): RetestArmObservation => ({
-    role: step.role,
-    status: step.status,
-    authenticated: isAuthenticatedStep(step.exchangeId),
-    method: step.method,
-  })
+  const toArm = (step: FloorRecipeExecution['result']['steps'][number]): RetestArmObservation => {
+    const recorded = entryById.get(step.exchangeId)?.step
+    return observeRetestArm({ role: step.role, authenticated: isAuthenticatedStep(step.exchangeId), method: step.method }, {
+      status: step.status, method: step.method, pathAndQuery: step.pathAndQuery, requestBody: recorded?.requestJson ?? recorded?.requestBody,
+      requestHeaders: recorded?.requestHeaders ?? null, responseHeaders: recorded?.responseHeaders ?? null, body: recorded?.body ?? null, json: recorded?.json,
+    })
+  }
 
   const setupArms = steps.filter(step => step.arm === 'setup').map(toArm)
   const controlArms = steps.filter(step => step.arm === 'control').map(toArm)
@@ -494,6 +605,7 @@ export function classifyRetestHealth(execution: FloorRecipeExecution): RetestHea
       ...(isAccessOrDisclosure ? {
         entitledControlPresent: Boolean(entitled),
         entitledControlStatus: entitled?.status ?? null,
+        ...(entitled ? { entitledControlOutcome: retestArmOutcome(entitled) } : {}),
       } : {}),
     },
     {
@@ -603,14 +715,19 @@ export function assessDeclarativeRetestHealth(
     )
     const method = typeof reqObj?.method === 'string' ? reqObj.method : undefined
     const expectedStatus = typeof specStep?.expectedStatus === 'number' ? specStep.expectedStatus : null
-    const arm: RetestArmObservation = {
+    const respHeaders = rawEntry.headers && typeof rawEntry.headers === 'object' && !Array.isArray(rawEntry.headers) ? rawEntry.headers as Record<string, string> : null
+    const arm = observeRetestArm({
       role: id || role,
-      status,
       authenticated,
       allowDenied: role === 'control',
       ...(expectedStatus !== null ? { expectedStatus } : {}),
       ...(method ? { method } : {}),
-    }
+    }, {
+      status, method: method ?? (typeof rawEntry.method === 'string' ? rawEntry.method : null),
+      pathAndQuery: typeof rawEntry.pathAndQuery === 'string' ? rawEntry.pathAndQuery : null,
+      requestBody: reqObj?.jsonBody ?? reqObj?.textBody, responseHeaders: respHeaders,
+      body: typeof rawEntry.body === 'string' ? rawEntry.body : null, json: rawEntry.json,
+    })
     if (role === 'setup') setupArms.push(arm)
     else if (role === 'control') controlArms.push(arm)
     else if (role === 'probe') probeArmsList.push(arm)
@@ -631,7 +748,7 @@ export function assessDeclarativeRetestHealth(
       requireControlArm: specKind === 'http_chain' || controlArms.length > 0 || probeArmsList.length > 0,
       missingControlReason: 'Declarative retest executed no control arm to prove baseline health.',
       controlPassed: replay.outcome.controlPassed,
-      accessBoundary: isAccessRead && controlArms.some(arm => is2xxStatus(arm.status)),
+      accessBoundary: isAccessRead && controlArms.some(arm => retestArmOutcome(arm) === 'served'),
     },
     {
       arms: probeArmsList,
@@ -676,13 +793,15 @@ export function buildAgentScriptRetestInputs(input: {
 
   for (const ex of input.exchanges) {
     const role = ex.sessionRole ?? null
-    const arm: RetestArmObservation = {
+    const arm = observeRetestArm({
       role: role ?? ex.exchangeId,
-      status: ex.status ?? null,
       authenticated: Boolean(ex.personaHandle && ex.personaHandle.trim()),
       allowDenied: role === 'control',
       method: ex.method,
-    }
+    }, {
+      status: ex.status ?? null, method: ex.method, pathAndQuery: ex.pathAndQuery, requestBody: ex.requestBody ?? null,
+      requestHeaders: ex.requestHeaders ?? null, responseHeaders: ex.responseHeaders ?? null, body: ex.body ?? null,
+    })
     if (role === 'setup') setupArms.push(arm)
     else if (role === 'control') controlArms.push(arm)
     else if (role === 'probe') probeArmsList.push(arm)

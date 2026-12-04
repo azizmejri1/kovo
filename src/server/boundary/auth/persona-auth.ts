@@ -4,6 +4,7 @@ import type { PersonaLoginAdapter, PersonaLoginConfig } from '../../../domain.ts
 import { createHmac } from 'node:crypto'
 import { BrowserRefreshAbortedError, isBrowserRefreshAbortedError, isPersonaRefreshCancellation } from './refresh-abort.ts'
 import { collectRunModifiedPaths } from './run-modified-paths.ts'
+import { detectSoft200SessionExpiry, poolRefreshToReauthOutcome, reauthErrorClass, reauthSucceeded, type ReauthOutcome, type SessionExpiryResponseInput, type SessionExpirySignal } from './session-expiry.ts'
 import { bindBearerToOrigin, cookieRecordsFromHeader, credentialOriginHeaders, mergeBundleCookies, parseSetCookieLine, promoteFlatSessionBundle } from './persona-cookie-jar.ts'
 import { latestPersonaRefreshToken, personaRefreshFlightKey, recordPersonaRefreshToken, runPersonaRefreshFlight } from './persona-refresh-flight.ts'
 export { cookieRecordsFromHeader }
@@ -1172,19 +1173,9 @@ export function extractSupabaseConfigFromText(
   return { supabaseOrigin, supabaseAnonKey }
 }
 
-export interface SessionExpiryResponseInput {
-  status: number
-  headers?: Record<string, string | string[] | undefined>
-  body?: string
-  requestOrigin?: string
-  loginUrl?: string | null
-}
-
-export interface SessionExpirySignal {
-  expired: boolean
-  reason: 'http_401' | 'http_403_session_expired' | 'login_redirect' | 'clerk_signed_out' | null
-  redirectTarget?: string
-}
+export { fingerprintLoginShell } from './session-expiry.ts'
+export { reauthSucceeded }
+export type { ReauthOutcome, SessionExpiryReason, SessionExpiryResponseInput, SessionExpirySignal } from './session-expiry.ts'
 
 const LOGIN_REDIRECT_PATH_RE = /(?:^|\/)(?:sign[-_]?in|log[-_]?in|auth(?:enticate)?|session\/new|sso(?:\/|$)|oauth2?\/authorize|oidc\/auth|accounts\/login)(?:\/|$|\?)/i
 const LOGIN_REDIRECT_QUERY_RE = /[?&](?:session_expired|expired|reauth)=(?:1|true)\b/i
@@ -1206,8 +1197,9 @@ function headerFirstValue(
 
 /**
  * Cleanly detect session expiry across HTTP 401, Clerk `signed-out` headers, 3xx login redirects,
- * and 403 responses that explicitly indicate an expired/invalid session (without false-triggering
- * on normal RBAC 403 authorization denials).
+ * 403 responses that explicitly indicate an expired/invalid session, GraphQL/tRPC `200` UNAUTHENTICATED
+ * envelopes, and calibrated SPA soft-200 login shells (without false-triggering on normal RBAC 403 /
+ * `FORBIDDEN` authorization denials).
  */
 export function detectSessionExpiry(input: SessionExpiryResponseInput): SessionExpirySignal {
   const clerkStatus = headerFirstValue(input.headers, 'x-clerk-auth-status').trim().toLowerCase()
@@ -1259,7 +1251,8 @@ export function detectSessionExpiry(input: SessionExpiryResponseInput): SessionE
     }
   }
 
-  return { expired: false, reason: null }
+  // C8-S2: 2xx semantic branch — GraphQL/tRPC UNAUTHENTICATED envelopes and calibrated SPA soft-200 login shells.
+  return detectSoft200SessionExpiry(input, path => LOGIN_REDIRECT_PATH_RE.test(path)) ?? { expired: false, reason: null }
 }
 
 /**
@@ -1786,7 +1779,7 @@ export class PersonaAuthManager {
   private readonly hostSafety = new Map<string, { at: number; addresses: string[]; safe: boolean }>()
   private readonly runTimers = new Map<string, NodeJS.Timeout[]>()
   private readonly runControllers = new Map<string, RunRefresherControllerEntry>()
-  private readonly reauthHandlers = new Map<string, { fn: () => Promise<void>; lastAt: number; inFlight?: Promise<boolean>; tenantId?: string | null }>()
+  private readonly reauthHandlers = new Map<string, { fn: () => Promise<void>; lastAt: number; inFlight?: Promise<ReauthOutcome>; tenantId?: string | null }>()
   private readonly sessionPool: PersonaSessionPool
   private readonly authAdapters: AuthAdapterRegistry
   private readonly egress: EgressBoundary
@@ -2145,52 +2138,44 @@ export class PersonaAuthManager {
     return this.sessionPool.logoutClone(handle, cloneId, runId)
   }
 
+  /** Boolean adapter over {@link requestReauthOutcome} for legacy broker callers (true = retry with fresh credential). */
+  async requestReauth(handle: string, observedGeneration?: number, runId?: string, signal?: AbortSignal): Promise<boolean> {
+    return reauthSucceeded(await this.requestReauthOutcome(handle, observedGeneration, runId, signal))
+  }
+
   /**
-   * Invoked by RequestBroker on a persona-bound 401/403/login-redirect expiry. Returns true when a
-   * session refresh ran (or a sibling already refreshed this generation, in which case the caller
-   * retries with the fresh credential). Pool-backed personas coordinate via generation dedup +
-   * per-entry pacing/circuit breaker and are always gated by `killSwitch`.
+   * Invoked on a persona-bound expiry (401, session-expired 403, login redirect, GraphQL/tRPC UNAUTHENTICATED, SPA
+   * login shell). Returns a typed {@link ReauthOutcome}: refresh failures, kill-switch trips, pacing, and handler
+   * throws stay distinguishable instead of erasing into `false`. Pool-backed personas coordinate via generation
+   * dedup + per-entry pacing/circuit breaker and are always gated by `killSwitch`.
    */
-  async requestReauth(
-    handle: string,
-    observedGeneration?: number,
-    runId?: string,
-    signal?: AbortSignal,
-  ): Promise<boolean> {
-    if (signal?.aborted) return false
+  async requestReauthOutcome(handle: string, observedGeneration?: number, runId?: string, signal?: AbortSignal): Promise<ReauthOutcome> {
+    if (signal?.aborted) return { kind: 'skipped', reason: 'aborted' }
+    const normalizedRunId = normalizePoolRunId(runId)
     if (this.sessionPool.has(handle, runId)) {
-      const tenantId = this.sessionPool.tenantId(handle, runId)
-      if (this.killSwitch.isActive(tenantId)) return false
-      const normalizedRunId = normalizePoolRunId(runId)
+      if (this.killSwitch.isActive(this.sessionPool.tenantId(handle, runId))) return { kind: 'skipped', reason: 'kill_switch' }
       const runSignal = normalizedRunId ? this.runControllers.get(normalizedRunId)?.controller.signal : undefined
-      const effectiveSignal = signal && runSignal
-        ? AbortSignal.any([signal, runSignal])
-        : (signal ?? runSignal)
-      if (effectiveSignal?.aborted) return false
+      const effectiveSignal = signal && runSignal ? AbortSignal.any([signal, runSignal]) : (signal ?? runSignal)
+      if (effectiveSignal?.aborted) return { kind: 'skipped', reason: 'aborted' }
       try {
-        const outcome = await this.sessionPool.refresh(handle, observedGeneration, runId, { signal: effectiveSignal })
-        return outcome === 'refreshed' || outcome === 'already-fresh'
+        return poolRefreshToReauthOutcome(await this.sessionPool.refresh(handle, observedGeneration, runId, { signal: effectiveSignal }))
       } catch (err) {
-        if (err instanceof KillSwitchTrippedError) return false
-        return false
+        return { kind: 'failed', reason: err instanceof KillSwitchTrippedError ? 'kill_switch_tripped' : 'refresh_failed', errorClass: reauthErrorClass(err) }
       }
     }
-    const normalizedRunId = normalizePoolRunId(runId)
-    const entry = normalizedRunId
-      ? this.reauthHandlers.get(personaPoolKey(handle, normalizedRunId))
-      : this.reauthHandlers.get(handle)
-    if (!entry) return false
-    if (this.killSwitch.isActive(entry.tenantId ?? null)) return false
+    const entry = normalizedRunId ? this.reauthHandlers.get(personaPoolKey(handle, normalizedRunId)) : this.reauthHandlers.get(handle)
+    if (!entry) return { kind: 'skipped', reason: 'no_handler' }
+    if (this.killSwitch.isActive(entry.tenantId ?? null)) return { kind: 'skipped', reason: 'kill_switch' }
     if (entry.inFlight) return entry.inFlight
     const now = Date.now()
-    if (now - entry.lastAt < this.reauthMinIntervalMs) return false
+    if (now - entry.lastAt < this.reauthMinIntervalMs) return { kind: 'skipped', reason: 'paced' }
     entry.lastAt = now
-    const run = (async () => {
+    const run = (async (): Promise<ReauthOutcome> => {
       try {
         await entry.fn()
-        return true
-      } catch {
-        return false
+        return { kind: 'refreshed' }
+      } catch (err) {
+        return { kind: 'failed', reason: err instanceof KillSwitchTrippedError ? 'kill_switch_tripped' : 'handler_threw', errorClass: reauthErrorClass(err) }
       } finally {
         entry.inFlight = undefined
       }

@@ -17,15 +17,21 @@ import type { ImpactStep } from './oracle-invariants.ts'
 import type { PolicyJudgeDecision } from './policy-judge.ts'
 import type { ProofReceipt } from './proof-receipt.ts'
 import type { RetestVerdict, VerifyReplaySpecParams } from './verify/replay/replay-verifier.ts'
-import { assessRetestHealth, type RetestArmObservation, type RetestHealthAssessment } from './retest-health.ts'
+import { assessRetestHealth, calibrateAnonRedirects, classifyRetestArmOutcome, decodeRetestStatusesAsOutcomes, encodeRetestOutcomesAsStatuses, isDeniedRetestOutcome, observeRetestArm, retestArmOutcome, type RetestArmObservation, type RetestArmOutcome, type RetestExchangeInput, type RetestHealthAssessment } from './retest-health.ts'
 import { UNIVERSAL_EVIDENCE_PRIMITIVES, evaluateUniversalPrimitive, resolveUniversalPrimitive, type HostSignedRecord, type UniversalEvidencePrimitive, type UniversalPrimitiveDecision, type UniversalPrimitiveInputMap } from './v8-oracle-families.ts'
 
 const STEP_ROLES = ['setup', 'control', 'probe', 'readback', 'prime', 'refusal_control'] as const
 export type CompiledVerifyFixStepRole = (typeof STEP_ROLES)[number]
-const DEFAULT_PATCHED_STATUSES = [400, 401, 403, 404, 409, 422] as const
-const SERIAL_PATCHED_STATUSES = [400, 409, 422] as const
-const ACCESS_AUTH_PATCHED_STATUSES = [403, 404] as const
-const ACCESS_UNAUTH_PATCHED_STATUSES = [401, 403, 404] as const
+/**
+ * C8-S2: patched-probe expectations are SEMANTIC outcome sets (`classifyRetestArmOutcome`): a GraphQL/tRPC `200`
+ * FORBIDDEN / UNAUTHENTICATED envelope is `forbidden` / `unauthenticated`, a login 3xx is `auth_redirect`. The
+ * persisted `expectedPatchedStatuses` field is only their canonical status encoding (`encodeRetestOutcomesAsStatuses`),
+ * so predicates persisted before C8-S2 keep their digest and decode to the same outcome sets.
+ */
+const DEFAULT_PATCHED_OUTCOMES: readonly RetestArmOutcome[] = ['invalid', 'unauthenticated', 'forbidden', 'not_found', 'conflict']
+const SERIAL_PATCHED_OUTCOMES: readonly RetestArmOutcome[] = ['invalid', 'conflict']
+const ACCESS_AUTH_PATCHED_OUTCOMES: readonly RetestArmOutcome[] = ['forbidden', 'not_found']
+const ACCESS_UNAUTH_PATCHED_OUTCOMES: readonly RetestArmOutcome[] = ['unauthenticated', 'forbidden', 'not_found']
 /** Non-secret request headers that may be replayed; credentials are always host-injected by persona. */
 const REPLAYABLE_HEADER_RE = /^(?:accept|accept-language|content-type|x-requested-with|if-match|if-none-match|x-http-method-override|origin|referer)$/i
 const SECRET_KEY_RE = /authorization|cookie|api[-_]?key|token|secret|session|csrf|xsrf|signature|password|passwd|credential|bearer|jwt|private[-_]?key/i
@@ -128,15 +134,27 @@ function hasSecretJson(value: unknown, depth = 0): boolean {
   return false
 }
 
+/** Semantic-classification view of a host-recorded exchange (request shape + response envelope). */
+function exchangeOf(entry: HostTranscriptEntry): RetestExchangeInput {
+  const st = entry.step
+  return {
+    status: typeof st.status === 'number' ? st.status : null, method: st.method, pathAndQuery: st.pathAndQuery ?? st.route ?? null,
+    requestBody: st.requestJson ?? st.requestBody, requestHeaders: st.requestHeaders ?? null, responseHeaders: st.responseHeaders ?? null, body: st.body ?? null, json: st.json,
+  }
+}
+
 function compileStep(entry: HostTranscriptEntry, role: CompiledVerifyFixStepRole): CompiledVerifyFixStep | null {
   const origin = entry.origin?.trim(), pathAndQuery = entry.step.pathAndQuery ?? entry.step.route
   if (!origin || !pathAndQuery || hasSecretQuery(pathAndQuery)) return null
   if (entry.step.requestJson !== undefined && hasSecretJson(entry.step.requestJson)) return null
   const status = typeof entry.step.status === 'number' ? entry.step.status : null
-  const denied = status === 401 || status === 403 || status === 404
+  const actorPersona = entry.actorPersona ?? entry.step.actor?.handle ?? null
+  const semantic = classifyRetestArmOutcome(exchangeOf(entry))
+  // Semantic denial (GraphQL/tRPC 200 envelope, auth redirect); an anonymous control's redirect is its refusal shape.
+  const denied = isDeniedRetestOutcome(semantic.outcome) || (!actorPersona && semantic.outcome === 'redirect' && Boolean(semantic.redirectTarget))
   return {
     id: entry.exchangeId, role, method: (entry.step.method || 'GET').toUpperCase(), origin, pathAndQuery,
-    actorPersona: entry.actorPersona ?? entry.step.actor?.handle ?? null, headers: safeHeaders(entry.step.requestHeaders),
+    actorPersona, headers: safeHeaders(entry.step.requestHeaders),
     ...(entry.step.requestJson !== undefined ? { requestJson: JSON.parse(JSON.stringify(entry.step.requestJson)) as VerifyFixJsonValue } : {}),
     baselineStatus: status, expectDenied: (role === 'control' || role === 'refusal_control') && denied, allowDenied: role === 'readback' || role === 'setup' || role === 'prime',
   }
@@ -204,15 +222,9 @@ function expectedPatchedStatusesFor(
   refusalKind?: string,
 ): number[] {
   const probes = steps.filter(s => s.role === 'probe')
-  const anyUnauthProbe = probes.some(p => !p.actorPersona)
-  if (sourceKind === 'tier2_refusal_control') {
-    if (refusalKind === 'serial_4xx') return [...SERIAL_PATCHED_STATUSES]
-    return anyUnauthProbe ? [...ACCESS_UNAUTH_PATCHED_STATUSES] : [...ACCESS_AUTH_PATCHED_STATUSES]
-  }
-  if (primitive === 'access_differential') {
-    return anyUnauthProbe ? [...ACCESS_UNAUTH_PATCHED_STATUSES] : [...ACCESS_AUTH_PATCHED_STATUSES]
-  }
-  return [...DEFAULT_PATCHED_STATUSES]
+  const access = probes.some(p => !p.actorPersona) ? ACCESS_UNAUTH_PATCHED_OUTCOMES : ACCESS_AUTH_PATCHED_OUTCOMES
+  if (sourceKind === 'tier2_refusal_control') return encodeRetestOutcomesAsStatuses(refusalKind === 'serial_4xx' ? SERIAL_PATCHED_OUTCOMES : access)
+  return encodeRetestOutcomesAsStatuses(primitive === 'access_differential' ? access : DEFAULT_PATCHED_OUTCOMES)
 }
 
 export function compileVerifyFixPredicate(receipt: CompositeProofReceipt | ProofReceipt, transcript: HostSignedTranscript, decision: VerifyFixCompileDecision): CompiledVerifyFixPredicate | null {
@@ -254,17 +266,24 @@ const toRecord = (e: HostTranscriptEntry): HostSignedRecord => ({
 
 function armOf(step: CompiledVerifyFixStep, entry: HostTranscriptEntry, refusalKind: unknown): RetestArmObservation {
   const role = step.role === 'refusal_control' && refusalKind === 'serial_4xx' ? 'serial_control_1' : step.role
-  return { role, status: typeof entry.step.status === 'number' ? entry.step.status : null, authenticated: Boolean(step.actorPersona), expectDenied: step.expectDenied, allowDenied: step.allowDenied, method: step.method }
+  return observeRetestArm({ role, authenticated: Boolean(step.actorPersona), expectDenied: step.expectDenied, allowDenied: step.allowDenied, method: step.method }, exchangeOf(entry))
 }
 
-function assessCompiledHealth(predicate: CompiledVerifyFixPredicate, entryOf: (id: string) => HostTranscriptEntry): RetestHealthAssessment {
+interface CompiledRetestArms { setupArms: RetestArmObservation[]; controlArms: RetestArmObservation[]; probeArms: RetestArmObservation[] }
+
+/** Semantic retest arms; probe 3xx targets are calibrated against the anonymous control's auth redirect. */
+function compiledArms(predicate: CompiledVerifyFixPredicate, entryOf: (id: string) => HostTranscriptEntry): CompiledRetestArms {
   const kind = predicate.primitiveConfig?.refusalControlKind
   const arms = predicate.steps.map(s => ({ step: s, arm: armOf(s, entryOf(s.id), kind) }))
-  return assessRetestHealth(
-    { deniedRequirePassed: false, setupArms: arms.filter(a => a.step.role === 'setup' || a.step.role === 'prime' || a.step.role === 'readback').map(a => a.arm), controlArms: arms.filter(a => a.step.role === 'control' || a.step.role === 'refusal_control').map(a => a.arm) },
-    { arms: arms.filter(a => a.step.role === 'probe').map(a => a.arm) },
-    {},
-  )
+  const controlArms = arms.filter(a => a.step.role === 'control' || a.step.role === 'refusal_control').map(a => a.arm)
+  return {
+    setupArms: arms.filter(a => a.step.role === 'setup' || a.step.role === 'prime' || a.step.role === 'readback').map(a => a.arm),
+    controlArms, probeArms: calibrateAnonRedirects(controlArms, arms.filter(a => a.step.role === 'probe').map(a => a.arm)),
+  }
+}
+
+function assessCompiledHealth(arms: CompiledRetestArms): RetestHealthAssessment {
+  return assessRetestHealth({ deniedRequirePassed: false, setupArms: arms.setupArms, controlArms: arms.controlArms }, { arms: arms.probeArms }, {})
 }
 
 function buildPrimitiveInput(predicate: CompiledVerifyFixPredicate, recOf: (id: unknown) => HostSignedRecord | undefined, verifySignature: (r: HostSignedRecord) => boolean): UniversalPrimitiveInputMap[UniversalEvidencePrimitive] | null {
@@ -311,7 +330,8 @@ function validatePredicateIntegrity(predicate: CompiledVerifyFixPredicate): stri
 /**
  * 0-LLM deterministic retest over a host-signed retest transcript. Integrity (predicate digest +
  * every entry signature), step binding, and `assessRetestHealth` gate BEFORE any primitive runs;
- * only a healthy retest whose probe arms are refused with an `expectedPatchedStatuses` status is `fixed`.
+ * only a healthy retest whose probe arms are SEMANTICALLY refused (decoded `expectedPatchedStatuses` outcome set:
+ * typed GraphQL/tRPC `200` denials and auth redirects included) is `fixed`.
  */
 export function evaluateCompiledVerifyFixPredicate(predicate: CompiledVerifyFixPredicate, retestTranscript: HostSignedTranscript, signingKey: string): VerifyFixEvaluation {
   const predicateSha256 = typeof predicate?.predicateSha256 === 'string' ? predicate.predicateSha256 : ''
@@ -326,15 +346,18 @@ export function evaluateCompiledVerifyFixPredicate(predicate: CompiledVerifyFixP
   const entryOf = (id: string): HostTranscriptEntry => byStep.get(id)!
   const unbound = predicate.steps.find(s => stepBindingMismatch(s, entryOf(s.id)))
   if (unbound) return inconclusive(`retest_step_binding_mismatch:${unbound.role}`)
-  const health = assessCompiledHealth(predicate, entryOf)
+  const arms = compiledArms(predicate, entryOf)
+  const health = assessCompiledHealth(arms)
   if (!health.healthy) return inconclusive(health.reason ?? health.code, health)
-  const probes = predicate.steps.filter(s => s.role === 'probe').map(s => entryOf(s.id).step.status)
-  const probeBypassed = probes.some(s => typeof s === 'number' && s >= 200 && s < 300)
-  const probeRefused = probes.length > 0 && probes.every(s => typeof s === 'number' && predicate.expectedPatchedStatuses.includes(s))
+  // Semantic refusal: a GraphQL/tRPC 200 denial envelope or an auth redirect refuses; a 429 never reaches here (unhealthy).
+  const patched = decodeRetestStatusesAsOutcomes(predicate.expectedPatchedStatuses)
+  const probes = arms.probeArms.map(retestArmOutcome)
+  const probeBypassed = probes.some(o => o === 'served')
+  const probeRefused = probes.length > 0 && probes.every(o => patched.has(o))
   if (predicate.sourceKind === 'tier2_refusal_control') {
     if (predicate.primitiveConfig?.refusalControlKind === 'serial_4xx') {
-      const serialControls = predicate.steps.filter(s => s.role === 'refusal_control').map(s => entryOf(s.id).step.status)
-      if (!serialControls.length || !serialControls.every(s => s === 400 || s === 409)) return inconclusive('serial_control_not_refused', health)
+      const serialControls = arms.controlArms.map(retestArmOutcome)
+      if (!serialControls.length || !serialControls.every(o => o === 'invalid' || o === 'conflict')) return inconclusive('serial_control_not_refused', health)
     }
     return probeBypassed ? { verdict: 'reproduced', reason: 'refusal_boundary_still_bypassed', predicateSha256, health }
       : probeRefused ? { verdict: 'fixed', reason: 'refusal_boundary_enforced_on_probe', predicateSha256, health } : inconclusive('refusal_boundary_ambiguous', health)
@@ -400,6 +423,6 @@ export async function executeCompiledVerifyFixPredicate(predicate: CompiledVerif
   const observed = `0-LLM compiled predicate (${predicate.sourceKind}/${predicate.primitive}): ${evaluation.reason}; statuses ${entries.map(e => `${e.step.id.slice(0, 12)}=${e.step.status ?? 'none'}`).join(', ')}`
   return {
     verdict: evaluation.verdict, evaluation,
-    replay: { outcome: { observed, expected: `probe refused with one of ${predicate.expectedPatchedStatuses.join('/')} while control arms stay healthy`, reason: evaluation.reason, predicateSha256: predicate.predicateSha256, healthCode: evaluation.health?.code ?? null }, exchangeIds, evidenceSha256: sha256Hex(canonical(entries.map(e => ({ id: e.step.id, status: e.step.status, sig: e.hostSignature })))) },
+    replay: { outcome: { observed, expected: `probe semantically refused (${[...decodeRetestStatusesAsOutcomes(predicate.expectedPatchedStatuses)].join('/')}) while control arms stay healthy`, reason: evaluation.reason, predicateSha256: predicate.predicateSha256, healthCode: evaluation.health?.code ?? null }, exchangeIds, evidenceSha256: sha256Hex(canonical(entries.map(e => ({ id: e.step.id, status: e.step.status, sig: e.hostSignature })))) },
   }
 }
