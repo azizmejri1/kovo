@@ -5,7 +5,9 @@
  * stage-bitmask ledger and the synthetic host-recorded transcript fixtures under
  * `tests/parity/golden-oss-transcripts/`, validates their invariants, and replays every fixture through the
  * real synchronous confirmation kernel (`createKernel()` public facade) — no LLM, no network, no I/O beyond
- * reading the JSON files.
+ * reading the JSON files. Recall v11 oracles (K2a `field_scope_rls`, K3 `intra_tenant_rbac` lattice, K4
+ * `identity_binding`, M6b `anti_abuse_parity`) replay through the live `HostTranscriptAdjudicator`
+ * (`adjudicateTranscript` + explicit `v11Claim`), the same seam live scans use.
  *
  * Fixtures are generic multi-tenant SaaS mechanisms (`org_a` / `org_b`, `workspace`, `project`, `document`,
  * `item`): zero target-app identifiers, zero secrets. `assertGenericVocabulary` enforces that statically.
@@ -14,11 +16,14 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  buildEvidenceFactGraph, createKernel, type BoundKernel, type HostCanaryMintRecord, type IntraTenantRbacExchange,
-  type IntraTenantRbacInput, type IntraTenantRolePremise, type TenancyCanaryExchange, type TenancyCanaryInput,
+  buildEvidenceFactGraph, createKernel, type BoundKernel, type HostCanaryMintRecord,
+  type IntraTenantRolePremise, type TenancyCanaryExchange, type TenancyCanaryInput,
   type TenancyCanaryMode,
 } from '../../src/server/kernel/index.ts'
 import { decodeProtocolRequest, type ProtocolTransport } from '../../src/server/protocol/operation-ir.ts'
+import type { ResolvedPersona } from '../../src/server/boundary/custody/vault.ts'
+import type { RecordedRequestExchange } from '../../src/server/trace-proof-compiler.ts'
+import { adjudicateTranscript, type V11OracleClaim } from '../../src/server/verify/adjudicator/transcript-adjudicator.ts'
 
 export const GOLDEN_CORPUS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'tests', 'parity', 'golden-oss-transcripts')
 export const LEDGER_PATH = join(GOLDEN_CORPUS_DIR, 'stage-bitmask-ledger.json')
@@ -43,11 +48,11 @@ export const FAMILY_SPECS = {
   phase1_baseline: { count: 22, phase: 1, primitives: ['existing', 'K1'] },
   nested_connect: { count: 4, phase: 2, primitives: ['existing', 'K2a'] },
   weak_permission_bfla: { count: 4, phase: 2, primitives: ['existing', 'K3'] },
-  graphql_field_rls: { count: 4, phase: 2, primitives: ['K2a'] },
+  graphql_field_rls: { count: 4, phase: 2, primitives: ['existing', 'K2a'] },
   owner_demotion: { count: 1, phase: 2, primitives: ['existing', 'K3'] },
-  step_up_2fa: { count: 2, phase: 2, primitives: ['K3'] },
-  dual_principal: { count: 10, phase: 3, primitives: ['K4'] },
-  anti_abuse: { count: 3, phase: 3, primitives: ['AntiAbuse'] },
+  step_up_2fa: { count: 2, phase: 2, primitives: ['existing', 'K3'] },
+  dual_principal: { count: 10, phase: 3, primitives: ['existing', 'K4'] },
+  anti_abuse: { count: 3, phase: 3, primitives: ['existing', 'AntiAbuse'] },
 } as const satisfies Record<string, { count: number; phase: TargetPhase; primitives: readonly RequiredPrimitive[] }>
 export type LedgerFamily = keyof typeof FAMILY_SPECS
 export const LEDGER_SIZE = 50
@@ -119,8 +124,10 @@ export function validateLedger(ledger: StageBitmaskLedger): string[] {
 // Golden transcript fixtures
 // ---------------------------------------------------------------------------------------------
 
-export type GoldenOracle = 'tenancy_canary' | 'intra_tenant_rbac' | 'field_scope_rls'
-const GOLDEN_ORACLES: readonly GoldenOracle[] = ['tenancy_canary', 'intra_tenant_rbac', 'field_scope_rls']
+export type GoldenOracle = 'tenancy_canary' | 'intra_tenant_rbac' | 'field_scope_rls' | 'identity_binding' | 'anti_abuse_parity'
+const GOLDEN_ORACLES: readonly GoldenOracle[] = ['tenancy_canary', 'intra_tenant_rbac', 'field_scope_rls', 'identity_binding', 'anti_abuse_parity']
+/** Oracles replayed through the live `HostTranscriptAdjudicator` seam (v11 explicit claims). */
+export const ADJUDICATED_ORACLES: ReadonlySet<GoldenOracle> = new Set(['intra_tenant_rbac', 'field_scope_rls', 'identity_binding', 'anti_abuse_parity'])
 
 export interface GoldenPersona { readonly handle: string; readonly tenant: string; readonly role: string }
 
@@ -167,6 +174,15 @@ export interface GoldenBindings {
   readonly objectId?: string
   readonly fieldPath?: string
   readonly privilegedRead?: string
+  // identity_binding (K4): `victimCanary` + `mintLedger` attribute `c` to the victim; credential owner is host-resolved.
+  readonly attacker?: string
+  readonly victim?: string
+  readonly binding?: string
+  readonly selfRead?: string
+  readonly victimIdentifiers?: readonly string[]
+  // anti_abuse_parity (M6b): every same-target attempt in the window, then the post-burst valid control.
+  readonly invalidBurst?: readonly string[]
+  readonly validControl?: string
 }
 
 export interface GoldenFixture {
@@ -237,8 +253,9 @@ export function validateFixtures(fixtures: readonly GoldenFixture[], ledger: Sta
 
 function boundExchangeIds(b: GoldenBindings): string[] {
   const singles = [b.probe, b.beforeRead, b.afterRead, b.victimSetup, b.attackerBaseline, b.privilegedControl,
-    b.capabilityUnlockBefore, b.capabilityUnlockAfter, b.privilegedRead]
-  return [...singles, ...(b.anon ?? []), ...(b.controls ?? []), ...(b.transcript ?? [])].filter((x): x is string => typeof x === 'string')
+    b.capabilityUnlockBefore, b.capabilityUnlockAfter, b.privilegedRead, b.binding, b.selfRead, b.validControl]
+  return [...singles, ...(b.anon ?? []), ...(b.controls ?? []), ...(b.transcript ?? []), ...(b.invalidBurst ?? [])]
+    .filter((x): x is string => typeof x === 'string')
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -253,7 +270,7 @@ export interface GoldenVerdict {
   readonly graphIntegrityOk: boolean
 }
 
-function toOracleExchange(f: GoldenFixture, x: GoldenExchange): TenancyCanaryExchange & IntraTenantRbacExchange {
+function toOracleExchange(f: GoldenFixture, x: GoldenExchange): TenancyCanaryExchange {
   const p = x.persona ? f.personas.find(pp => pp.handle === x.persona) : undefined
   return {
     exchangeId: x.id, seq: x.seq, origin: f.origin, method: x.method, path: x.path,
@@ -267,7 +284,72 @@ function toOracleExchange(f: GoldenFixture, x: GoldenExchange): TenancyCanaryExc
   }
 }
 
-/** Replay one fixture through the kernel facade (pure, synchronous). */
+/** Fixture JSON never carries credentials: the host broker holds one opaque session per persona. */
+const sessionHeaderFor = (handle: string): Readonly<Record<string, string>> => ({ authorization: `Bearer session-${handle}` })
+
+/**
+ * Host-side adjudicator input for a fixture: seq-ordered `RecordedRequestExchange[]` (per-persona session headers),
+ * vault personas, the host mint ledger (fixture seq re-based onto host-log seq) and host role premises.
+ */
+export function buildAdjudicatorFixtureInput(f: GoldenFixture): {
+  readonly recordedExchanges: RecordedRequestExchange[]
+  readonly personas: Map<string, ResolvedPersona>
+  readonly hostMintLedger: HostCanaryMintRecord[]
+  readonly hostRolePremises: IntraTenantRolePremise[]
+  readonly v11Claim: V11OracleClaim
+} {
+  const sorted = [...f.exchanges].sort((a, c) => a.seq - c.seq)
+  const hostSeq = new Map(sorted.map((x, i) => [x.seq, i + 1]))
+  const recordedExchanges: RecordedRequestExchange[] = sorted.map((x, i) => ({
+    exchangeId: x.id, origin: f.origin, method: x.method, pathAndQuery: x.path, ...(x.persona ? { persona: x.persona } : {}),
+    requestHeaders: { ...x.requestHeaders, ...(x.persona ? sessionHeaderFor(x.persona) : {}) },
+    ...(x.requestBody !== undefined ? { requestBody: JSON.stringify(x.requestBody), requestJson: x.requestBody } : {}),
+    status: x.status, responseHeaders: { ...x.responseHeaders },
+    ...(x.responseBody !== undefined ? { responseBody: x.responseBody } : {}),
+    ...(x.responseJson !== undefined ? { responseJson: x.responseJson } : {}),
+    timestampMs: (i + 1) * 10,
+  }))
+  const personas = new Map(f.personas.map(p => [p.handle, { handle: p.handle, authKind: 'bearer', tenantRef: p.tenant, privilege: p.role } as ResolvedPersona]))
+  const b = f.bindings
+  const hostMintLedger = (b.mintLedger ?? []).map(m => (m.mintedSeq === undefined ? m : { ...m, mintedSeq: hostSeq.get(m.mintedSeq) ?? -1 }))
+  const probe = recordedExchanges.find(x => x.exchangeId === b.probe)
+  const probeOp = probe ? decodeProtocolRequest({
+    origin: probe.origin, method: probe.method, path: probe.pathAndQuery, headers: probe.requestHeaders ?? {},
+    ...(probe.requestBody !== undefined ? { body: probe.requestBody } : {}),
+  }).operationKey : ''
+  const hostRolePremises = b.premise ? [b.premise.operationKey === '@probe' ? { ...b.premise, operationKey: probeOp } : b.premise] : []
+  const v11Claim: V11OracleClaim = f.oracle === 'field_scope_rls'
+    ? { oracle: 'field_scope_rls', canary: b.victimCanary ?? '', objectId: b.objectId ?? '', fieldPath: b.fieldPath ?? '',
+        privilegedExchangeId: b.privilegedRead ?? '', witnessExchangeId: b.probe }
+    : f.oracle === 'identity_binding'
+      ? { oracle: 'identity_binding', canary: b.victimCanary ?? '', attackerPrincipal: b.attacker ?? '', victimPrincipal: b.victim ?? '',
+          bindingExchangeId: b.binding ?? '', selfReadExchangeId: b.selfRead ?? b.probe,
+          ...(b.victimIdentifiers ? { victimIdentifiers: b.victimIdentifiers } : {}) }
+      : f.oracle === 'anti_abuse_parity'
+        ? { oracle: 'anti_abuse_parity', invalidBurstExchangeIds: b.invalidBurst ?? [], validControlExchangeId: b.validControl ?? '' }
+        : {
+            oracle: 'intra_tenant_rbac', probeExchangeId: b.probe,
+            ...(b.privilegedControl ? { privilegedControlExchangeId: b.privilegedControl } : {}),
+            ...(b.beforeRead ? { beforeReadExchangeId: b.beforeRead } : {}), ...(b.afterRead ? { afterReadExchangeId: b.afterRead } : {}),
+            ...(b.capabilityUnlockBefore ? { capabilityUnlockBeforeExchangeId: b.capabilityUnlockBefore } : {}),
+            ...(b.capabilityUnlockAfter ? { capabilityUnlockAfterExchangeId: b.capabilityUnlockAfter } : {}),
+            controlExchangeIds: b.controls ?? [], anonExchangeIds: b.anon ?? [],
+            ...(b.targetTenant ? { targetTenant: b.targetTenant } : {}),
+            ...(b.readbackMarker ? { readbackMarker: b.readbackMarker } : {}), ...(b.readbackField ? { readbackField: b.readbackField } : {}),
+          }
+  return { recordedExchanges, personas, hostMintLedger, hostRolePremises, v11Claim }
+}
+
+/** Adjudicate one v11 fixture through the live `HostTranscriptAdjudicator` seam (`adjudicateTranscript`). */
+export function adjudicateFixture(f: GoldenFixture, kernel: BoundKernel = createKernel()): ReturnType<typeof adjudicateTranscript> {
+  const inp = buildAdjudicatorFixtureInput(f)
+  return adjudicateTranscript({
+    recordedExchanges: inp.recordedExchanges, personas: inp.personas, hostMintLedger: inp.hostMintLedger,
+    hostRolePremises: inp.hostRolePremises, terminalExchangeId: f.bindings.probe, v11Claim: inp.v11Claim, kernel,
+  })
+}
+
+/** Replay one fixture through the kernel facade (pure, synchronous); v11 oracles go through the adjudicator seam. */
 export function replayFixture(f: GoldenFixture, kernel: BoundKernel = createKernel()): GoldenVerdict {
   const byId = new Map(f.exchanges.map(x => [x.id, toOracleExchange(f, x)]))
   const get = (id: string | undefined) => (id === undefined ? undefined : byId.get(id))
@@ -276,37 +358,21 @@ export function replayFixture(f: GoldenFixture, kernel: BoundKernel = createKern
   const probe = byId.get(b.probe)
   if (!probe) throw new Error(`fixture ${f.id}: probe exchange ${b.probe} missing`)
   const sorted = [...f.exchanges].sort((a, c) => a.seq - c.seq)
-  const rawExchanges = (withSessions: boolean) => sorted.map(x => {
+  const graph = buildEvidenceFactGraph({ exchanges: sorted.map(x => {
     const p = x.persona ? f.personas.find(pp => pp.handle === x.persona) : undefined
-    // Fixture JSON never carries credentials; field_scope_rls session binding uses one opaque host session per persona.
-    const headers = withSessions && p ? { ...x.requestHeaders, authorization: `Bearer session-${p.handle}` } : x.requestHeaders
     return {
       exchangeId: x.id, seq: x.seq, origin: f.origin, method: x.method, pathAndQuery: x.path, actorPersona: p?.handle ?? null,
-      tenant: p?.tenant ?? null, role: p?.role ?? null, status: x.status, requestHeaders: headers ?? null,
+      tenant: p?.tenant ?? null, role: p?.role ?? null, status: x.status, requestHeaders: x.requestHeaders ?? null,
       ...(x.requestBody !== undefined ? { requestJson: x.requestBody } : {}),
       ...(x.responseJson !== undefined ? { responseJson: x.responseJson } : {}),
       ...(x.responseBody !== undefined ? { responseBody: x.responseBody } : {}),
     }
-  })
-  const graph = buildEvidenceFactGraph({ exchanges: rawExchanges(false) })
+  }) })
   const probeTransport = graph.exchangesById.get(b.probe)?.transport ?? 'rest'
   const opt = <K extends string, V>(k: K, v: V | undefined): Partial<Record<K, V>> => (v === undefined ? {} : { [k]: v } as Record<K, V>)
-  if (f.oracle === 'field_scope_rls') {
-    const fsGraph = buildEvidenceFactGraph({
-      exchanges: rawExchanges(true),
-      mintedCanaries: (b.mintLedger ?? []).map(m => ({
-        value: m.canary, tenant: m.ownerTenant, persona: m.ownerPersona, mintExchangeId: m.mintedInExchangeId ?? null,
-        mintSeq: m.mintedSeq ?? null, objectId: b.objectId ?? null,
-      })),
-    })
-    const v = kernel.evaluateFieldScopeRls({
-      graph: fsGraph,
-      claim: {
-        canary: b.victimCanary ?? '', objectId: b.objectId ?? '', fieldPath: b.fieldPath ?? '',
-        privilegedExchangeId: b.privilegedRead ?? '', witnessExchangeId: b.probe,
-      },
-    })
-    return { id: f.id, confirmed: v.confirmed, rejectedBy: v.rejectedBy, probeTransport, graphIntegrityOk: graph.integrity.ok }
+  if (ADJUDICATED_ORACLES.has(f.oracle)) {
+    const out = adjudicateFixture(f, kernel)
+    return { id: f.id, confirmed: out.confirmed, rejectedBy: out.rejectedBy, probeTransport, graphIntegrityOk: graph.integrity.ok }
   }
   if (f.oracle === 'tenancy_canary') {
     const input: TenancyCanaryInput = {
@@ -319,20 +385,7 @@ export function replayFixture(f: GoldenFixture, kernel: BoundKernel = createKern
     const v = kernel.evaluateTenancyCanary(input)
     return { id: f.id, confirmed: v.confirmed, rejectedBy: v.rejectedBy, probeTransport, graphIntegrityOk: graph.integrity.ok }
   }
-  const premise = b.premise && b.premise.operationKey === '@probe'
-    ? { ...b.premise, operationKey: decodeProtocolRequest({ origin: f.origin, method: probe.method, path: probe.path, ...(probe.requestHeaders ? { headers: probe.requestHeaders } : {}), body: probe.requestBody }).operationKey }
-    : b.premise
-  const input: IntraTenantRbacInput = {
-    probeExchange: probe, ...opt('premise', premise),
-    ...opt('privilegedControlExchange', get(b.privilegedControl)),
-    ...opt('beforeReadExchange', get(b.beforeRead)), ...opt('afterReadExchange', get(b.afterRead)),
-    ...opt('capabilityUnlockBeforeExchange', get(b.capabilityUnlockBefore)),
-    ...opt('capabilityUnlockAfterExchange', get(b.capabilityUnlockAfter)),
-    ...opt('targetTenant', b.targetTenant), ...opt('readbackMarker', b.readbackMarker), ...opt('readbackField', b.readbackField),
-    anonExchanges: many(b.anon), controlExchanges: many(b.controls), transcript: many(b.transcript),
-  }
-  const v = kernel.evaluateIntraTenantRbac(input)
-  return { id: f.id, confirmed: v.confirmed, rejectedBy: v.rejectedBy, probeTransport, graphIntegrityOk: graph.integrity.ok }
+  throw new Error(`fixture ${f.id}: oracle ${f.oracle} has no replay route`)
 }
 
 export const expectedKernelTransport = (t: LedgerTransport): ProtocolTransport => KERNEL_TRANSPORT[t]
@@ -442,6 +495,10 @@ export const GENERIC_VOCABULARY: ReadonlySet<string> = new Set((
   'payload persistence queries reached redeemed redeems regenerate rejected rename renames resolver resolves rest reverify ' +
   'revoke route seed seeded send shows start stays string swap switch table terminal terminals test through typed ' +
   'unverified utf variables well whitebox src ' +
+  // v11 K2a field mask / K3 lattice / K4 identity binding / anti-abuse parity transcript prose
+  'applies asserting binds claims correct credentials crossing decrements denials distinct down exactly fail fifteen five flow ' +
+  'identifiers joined leave like mask masked masks object observed passwords ratelimit redacted redacts refuses remaining retry ' +
+  'self submits throttles too uniformly valid verifies window wrong yet zero ' +
   // synthetic id prefixes
   'doc prj proj itm inv mem usr gql'
 ).split(/\s+/).filter(Boolean))
