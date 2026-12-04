@@ -29,8 +29,9 @@ import {
   adjudicateTranscript, bugClassFromVulnClassHint, describeMissingFactRecovery,
 } from '../src/server/verify/adjudicator/transcript-adjudicator.ts'
 import {
-  bindHostMintsFromSignedTranscript, registerBaselineIdsFromExchange, type HostCanaryMintRecord,
+  bindHostMintsFromRecordedExchanges, bindHostMintsFromSignedTranscript, registerBaselineIdsFromExchange, type HostCanaryMintRecord,
 } from '../src/server/verify/inline/live-tenancy-verifier.ts'
+import { attributeOwnerlessMutationMint } from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
 import {
   VERIFY_NONCE_HEADER, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_HEADER, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME,
 } from '../src/server/verify/rpc/verify-rpc.ts'
@@ -131,7 +132,7 @@ function rpcOnSocket(socketPath: string, token: string, nonce: string, op: strin
  * verify RPC socket: `ctx.canary.mint({ purpose: 'attacker_mutation', principalId })` -> `mint_tenancy_canary`,
  * `ctx.http(...)` -> `http`. Returns zero claims (plain reproducer => `claims_missing` => transcript adjudication).
  */
-function plainReproducerBackend(origin: string): WorkerBackend {
+function plainReproducerBackend(origin: string, script: { readonly ownerlessMint?: boolean } = {}): WorkerBackend {
   const unused = async (): Promise<never> => { throw new Error('unused') }
   return {
     run: unused, verifyStaticAst: unused,
@@ -144,7 +145,8 @@ function plainReproducerBackend(origin: string): WorkerBackend {
           const { nonce } = JSON.parse(readFileSync(join(dir, VERIFY_RPC_CONTEXT_NAME), 'utf8')) as { nonce: string }
           const rpc = (op: string, args: Record<string, unknown>) => rpcOnSocket(join(dir, VERIFY_RPC_SOCKET_NAME), token, nonce, op, args)
           const http = async (args: Record<string, unknown>) => { const r = await rpc('http', { origin, ...args }); assert.equal(r.ok, true, r.error ?? `${String(args.method)} failed`); return r.result! }
-          const mint = await rpc('mint_tenancy_canary', { purpose: 'attacker_mutation', principalId: 'org_b_owner' })
+          // `ownerlessMint`: `ctx.canary.mint({ label })` under the per-vulnClass shim default (no principalId) => ownerless mint.
+          const mint = await rpc('mint_tenancy_canary', script.ownerlessMint ? { purpose: 'attacker_mutation' } : { purpose: 'attacker_mutation', principalId: 'org_b_owner' })
           assert.equal(mint.ok, true, mint.error ?? "mint_tenancy_canary failed")
           const mut = String(mint.result!.token)
           const readback = `/tasks?team_id=${TEAM_A}`
@@ -163,20 +165,21 @@ function plainReproducerBackend(origin: string): WorkerBackend {
 }
 
 /** Mirrors the `submit_verify_script` handler: run the script, bind mints from the signed transcript, adjudicate. */
-async function submitVerifyScript(variant: Variant, opts: { readonly wireLedger?: boolean; readonly vulnClass?: string } = {}) {
+async function submitVerifyScript(variant: Variant, opts: { readonly wireLedger?: boolean; readonly vulnClass?: string; readonly ownerlessMint?: boolean } = {}) {
   const app = await startRailforgeLikeApp(variant)
   try {
-    const personas = personasFor(app.origin), ledger: HostCanaryMintRecord[] = [], runId = `run-sfk-route-${variant}-${opts.wireLedger === false ? 'nowire' : 'wired'}`
+    const personas = personasFor(app.origin), ledger: HostCanaryMintRecord[] = [], runId = `run-sfk-route-${variant}-${opts.wireLedger === false ? 'nowire' : 'wired'}${opts.ownerlessMint ? '-ownerless' : ''}`
     const proof = await runAgentScriptProof({
       script: '// plain reproducer executed by the fake backend', runtime: 'ts',
       broker: new RequestBroker({ transportConfig: { http2: false } }), grant: grantFor(app.origin, personas),
-      backend: plainReproducerBackend(app.origin), runId, assignmentId: `asg-${runId}`, targetOrigins: [app.origin],
+      backend: plainReproducerBackend(app.origin, { ownerlessMint: opts.ownerlessMint === true }), runId, assignmentId: `asg-${runId}`, targetOrigins: [app.origin],
       signal: AbortSignal.timeout(15_000), ...(opts.wireLedger === false ? {} : { hostMintLedger: ledger }),
     })
     assert.equal(proof.verdict.confirmed, false)
+    const mintedOwnerless = ledger.some(m => m.purpose === 'attacker_mutation' && !m.ownerTenant && !m.ownerPersona)
     if (proof.hostTranscript) bindHostMintsFromSignedTranscript(ledger, proof.hostTranscript, runId, personas)
     const adj = adjudicateScriptProofTranscript({ proof, runId, personas, vulnClassHint: opts.vulnClass ?? 'secondary_fk_bola', hostMintLedger: ledger, credentialProvenance: null })
-    return { adj, ledger }
+    return { adj, ledger, mintedOwnerless }
   } finally {
     await app.close()
   }
@@ -209,6 +212,71 @@ for (const variant of ['reject_403', 'reject_404', 'org_scoped_listing', 'anon_o
     assert.equal(adj.receiptRow, undefined)
   })
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Tenant attribution of an ownerless (principalId-less) attacker_mutation mint (railforge held-out, 2e0527b2): Flash
+// called `ctx.canary.mint({ label })`, the shim defaulted it to `attacker_mutation` with no owner, so its ledger record
+// kept an empty (public) ownerTenant and could never match the authenticated attacker's tenant.
+// ---------------------------------------------------------------------------------------------------------------
+
+test('submit_verify_script seam: ownerless attacker_mutation mint takes the authenticated carrier tenant (org_b_owner) and confirms secondary_fk_bola', async () => {
+  const { adj, ledger, mintedOwnerless } = await submitVerifyScript('vulnerable', { ownerlessMint: true })
+  assert.equal(mintedOwnerless, true, 'the RPC mint itself carried no owner (no principalId)')
+  const mut = ledger.filter(m => m.purpose === 'attacker_mutation')
+  assert.equal(mut.length, 1)
+  assert.equal(mut[0]!.ownerTenant, 'org-b', 'host-known tenantRef of the only authenticated carrier')
+  assert.equal(mut[0]!.ownerPersona, 'org_b_owner')
+  assert.ok(adj)
+  assert.equal(adj.confirmed, true, `${adj.rejectedBy}: ${adj.reason}`)
+  assert.equal(adj.evidence.mode, 'secondary_fk_write')
+  assert.equal(adj.evidence.attackerTenant, 'org-b')
+  assert.equal(adj.evidence.victimTenant, 'org-a')
+})
+
+for (const variant of ['reject_403', 'reject_404', 'org_scoped_listing', 'anon_open'] as const) {
+  test(`submit_verify_script seam clean twin (${variant}) with an ownerless mint still rejects (0 FP)`, async () => {
+    const { adj } = await submitVerifyScript(variant, { ownerlessMint: true })
+    assert.ok(adj)
+    assert.equal(adj.confirmed, false, `${variant} must not confirm: ${adj.reason}`)
+    assert.equal(adj.receiptRow, undefined)
+  })
+}
+
+test('attributeOwnerlessMutationMint: single named carrier tenant only; anon ignored; ambiguous / unknown / pre-owned / non-mutation stay untouched', () => {
+  const tok = 'kovo_tc_3c1d9e8f7a6b5c4d3e2f1a0b9c8d7e6f'
+  const mint: HostCanaryMintRecord = { canary: tok, ownerPersona: '', ownerTenant: '', purpose: 'attacker_mutation' }
+  const dir = new Map([['org_a_owner', { handle: 'org_a_owner', tenant: 'org-a' }], ['org_a_member', { handle: 'org_a_member', tenant: 'org-a' }],
+    ['org_b_owner', { handle: 'org_b_owner', tenant: 'org-b' }], ['platform_admin', { handle: 'platform_admin', tenant: null }]])
+  const resolve = (p: string) => dir.get(p)
+  const carry = (persona: string | null, where: 'body' | 'query' = 'body') => ({
+    ...(persona ? { persona } : {}), pathAndQuery: where === 'query' ? `/tasks?title=${tok}` : '/tasks', ...(where === 'body' ? { requestJson: { task: { title: tok } } } : {}),
+  })
+  assert.deepEqual(attributeOwnerlessMutationMint(mint, [carry(null), carry('org_b_owner'), carry('org_b_owner', 'query')], resolve),
+    { ...mint, ownerPersona: 'org_b_owner', ownerTenant: 'org-b' })
+  assert.equal(attributeOwnerlessMutationMint(mint, [carry('org_a_member'), carry('org_a_owner')], resolve)?.ownerPersona, 'org_a_member', 'first carrier of the single tenant')
+  assert.equal(attributeOwnerlessMutationMint(mint, [carry('org_b_owner'), carry('org_a_owner')], resolve), null, 'two tenants carried it => ambiguous custody')
+  assert.equal(attributeOwnerlessMutationMint(mint, [carry(null), carry('anonymous')], resolve), null, 'anon-only carriers never own a mint')
+  assert.equal(attributeOwnerlessMutationMint(mint, [carry('org_b_owner'), carry('platform_admin')], resolve), null, 'tenantless carrier => fail closed')
+  assert.equal(attributeOwnerlessMutationMint(mint, [carry('ghost')], resolve), null, 'unknown persona => fail closed')
+  assert.equal(attributeOwnerlessMutationMint(mint, [{ persona: 'org_b_owner', pathAndQuery: '/tasks', requestJson: { task: { title: 'x' } } }], resolve), null, 'no carrier')
+  assert.equal(attributeOwnerlessMutationMint({ ...mint, ownerPersona: 'org_a_owner' }, [carry('org_b_owner')], resolve), null, 'pre-set owner persona is never re-attributed')
+  assert.equal(attributeOwnerlessMutationMint({ ...mint, ownerPersona: 'org_a_owner', ownerTenant: 'org-a' }, [carry('org_b_owner')], resolve), null)
+  assert.equal(attributeOwnerlessMutationMint({ ...mint, purpose: 'victim_seed' }, [carry('org_b_owner')], resolve), null)
+  assert.equal(attributeOwnerlessMutationMint({ ...mint, canary: 'not-a-host-canary-0000000000000000' }, [carry('org_b_owner')], resolve), null)
+})
+
+test('bindHostMintsFromRecordedExchanges (run_experiment / http_send seam) attributes ownerless attacker_mutation mints from grant persona tenantRef', () => {
+  const tok = 'kovo_tc_5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b', personas = personasFor('http://127.0.0.1:1')
+  const ledger: HostCanaryMintRecord[] = [{ canary: tok, ownerPersona: '', ownerTenant: '', purpose: 'attacker_mutation' }]
+  const rec = (id: string, persona: string | null): RecordedRequestExchange => ({
+    exchangeId: id, origin: 'http://127.0.0.1:1', method: 'POST', pathAndQuery: '/tasks', ...(persona ? { persona } : {}), status: persona ? 201 : 401,
+    requestJson: { task: { title: tok, team_id: TEAM_A } }, timestampMs: 1,
+  })
+  assert.equal(bindHostMintsFromRecordedExchanges(ledger, [rec('a', null), rec('b', 'org_b_owner')], personas), 1)
+  assert.equal(ledger[0]!.ownerTenant, 'org-b')
+  assert.equal(bindHostMintsFromRecordedExchanges(ledger, [rec('c', 'org_a_owner')], personas), 0, 'once attributed, custody never moves')
+  assert.equal(ledger[0]!.ownerTenant, 'org-b')
+})
 
 // ---------------------------------------------------------------------------------------------------------------
 // Recorded-transcript adjudication (no RPC) — the routing/plan seam in isolation.
@@ -321,4 +389,23 @@ test('bugClassFromVulnClassHint routes secondary-FK class names to authz_tenancy
     assert.equal(bugClassFromVulnClassHint(hint), 'authz_tenancy', hint)
   }
   assert.equal(bugClassFromVulnClassHint('sqli'), 'injection_file_read')
+})
+
+test('anon-only terminal: a reproducer whose authenticated probe never reached the wire rejects as missing_authenticated_probe, not invalid_tenant_attribution', () => {
+  // Live shape (railforge 2e0527b2, hunt_wildcard_free_cook_1): FK collection reads 404, the probe is skipped, the last
+  // exchange is the anon denied control. Persona tenantRefs are present; the anon control must not be judged as the probe.
+  const out = adjudicateTranscript({
+    recordedExchanges: [
+      ex('v_teams', 100, 'org_a_owner', 'GET', '/teams', 404, { error: 'not_found' }),
+      ex('b_teams', 200, 'org_b_owner', 'GET', '/teams', 404, { error: 'not_found' }),
+      ex('anon', 300, null, 'POST', '/tasks', 401, { error: 'unauthenticated' }, { task: { title: MUT, team_id: TEAM_A } }),
+    ],
+    personas: PERSONAS, vulnClassHint: 'secondary_fk_bola',
+    hostMintLedger: [{ canary: MUT, ownerPersona: 'org_b_owner', ownerTenant: 'org-b', purpose: 'attacker_mutation' }],
+  })
+  assert.equal(out.confirmed, false)
+  assert.equal(out.rejectedBy, 'missing_authenticated_probe')
+  assert.notEqual(out.rejectedBy, 'invalid_tenant_attribution')
+  assert.equal(out.missingFact, 'secondary_fk_premise')
+  assert.equal(scriptAdjudicationRejectCodes(out).rejectedBy, 'missing_authenticated_probe')
 })
