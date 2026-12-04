@@ -14,7 +14,7 @@ import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './lead-market.ts'
 import { executeMatrixSweep, formatMatrixSweepSummary, normalizeCanonicalRole, personasFromGridPrincipals, type MatrixSweepAnomaly, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse, type MatrixSweepIdSlot, type MatrixSweepResult, type MatrixSweepTelemetry, type MatrixSweepTransport } from './matrix-sweep.ts'
-import { buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, collectBaselineSeedCandidates, enrichGraphqlSelectionWithKeys, extractGraphqlRootAndSelection, extractNestedCollectionTemplates, harvestSeedRedirectIds, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint, seedDeniedPrefixOf, substituteVictimIdInRequest } from './matrix-sweep-protocol-slots.ts'
+import { withSuffixGraphqlOperations, buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, collectBaselineSeedCandidates, enrichGraphqlSelectionWithKeys, extractGraphqlRootAndSelection, extractNestedCollectionTemplates, harvestSeedRedirectIds, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint, seedDeniedPrefixOf, substituteVictimIdInRequest } from './matrix-sweep-protocol-slots.ts'
 import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, effectKindForOp, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
 export { extractRouteHintsFromObligationFile }
 import { buildWorkspaceAuditMatrix } from './multirepo-layout.ts'
@@ -77,8 +77,8 @@ export interface SeedAuthenticatedBaselinesResult {
 }
 
 /** Shared bounded authenticated baseline seeder (used by BOTH `--no-llm` and live agentic `Option7Engine.runMatrixSweep()`). */
-export async function seedAuthenticatedBaselines(input: SeedAuthenticatedBaselinesInput): Promise<SeedAuthenticatedBaselinesResult> {
-  const { victimOwner } = resolveMatrixSweepActors(input.principals)
+export async function seedAuthenticatedBaselines(rawInput: SeedAuthenticatedBaselinesInput): Promise<SeedAuthenticatedBaselinesResult> {
+  const input = withSuffixGraphqlOperations(rawInput), { victimOwner } = resolveMatrixSweepActors(input.principals)
   if (!victimOwner || (!input.wireCatalog && !input.personaLedger)) return { victimOwnerId: victimOwner?.id ?? null, attempted: 0, succeeded: 0 }
   const now = input.now ?? (() => Date.now()), startedAt = now()
   const maxRoutes = Math.max(1, Math.min(48, Math.floor(input.maxRoutes ?? DEFAULT_SEED_MAX_ROUTES))), maxDurationMs = Math.max(500, Math.floor(input.maxDurationMs ?? DEFAULT_SEED_DURATION_MS))
@@ -344,7 +344,7 @@ async function confirmProtocolBaselineCrossTenantRead(params: {
     for (const r of deps.routes) {
       if (r.origin.toLowerCase() !== cand.origin.toLowerCase() || !isTrpcPath(r.pathTemplate)) continue
       const p = r.pathTemplate.split('?')[0]!, parts = p.replace(/^\/(?:api\/)?trpc\//i, '').split('.')
-      if (parts.length >= 2 && (!router || normKey(parts[0]!) === normKey(router)) && /^(?:list|all|index|findmany|getall|findall)$/i.test(parts[parts.length - 1]!)) { addAnc('GET', `${p}?input=%7B%22json%22%3A%7B%7D%7D`, getHdrs); addAnc('GET', p, getHdrs) }
+      if (parts.length >= 2 && (!router || normKey(parts[0]!) === normKey(router)) && /^(?:list|all|index|find|search|findmany|getall|findall)$/i.test(parts[parts.length - 1]!)) { addAnc('GET', `${p}?input=%7B%22json%22%3A%7B%7D%7D`, getHdrs); addAnc('GET', p, getHdrs) }
     }
     if (router) { addAnc('GET', `${pref}/${router}.list?input=%7B%22json%22%3A%7B%7D%7D`, getHdrs); addAnc('GET', `${pref}/${router}.list`, getHdrs) }
   } else if (transport === 'graphql') {
@@ -689,8 +689,8 @@ async function confirmIntraTenantRbac(
 }
 
 /** Submit deterministic matrix-sweep anomalies & obligations directly through the confirmation kernel at `$0.00` LLM. */
-export async function confirmMatrixSweepAnomalies(deps: MatrixSweepConfirmDeps): Promise<MatrixSweepConfirmResult> {
-  const now = deps.now ?? (() => Date.now()), startedAt = now(), actors = resolveMatrixSweepActors(deps.principals)
+export async function confirmMatrixSweepAnomalies(rawDeps: MatrixSweepConfirmDeps): Promise<MatrixSweepConfirmResult> {
+  const deps = withSuffixGraphqlOperations(rawDeps), now = deps.now ?? (() => Date.now()), startedAt = now(), actors = resolveMatrixSweepActors(deps.principals)
   const rec = new SweepRecorder(deps, actors.byId), confirmed: MatrixTenancyCorroborationOutcome[] = [], findingIds: string[] = [], rejectedReasons: string[] = [], confirmedOpKeys = new Set<string>(deps.preConfirmedOpKeys ?? []), helperFaults: HelperFaultEvent[] = []
   let attempted = 0, rejected = 0
   const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= MAX_CONFIRM_DURATION_MS)
@@ -750,7 +750,7 @@ export interface Option7MatrixSweepPipelineDeps {
   readonly onConfirmed?: (outcome: MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void; readonly onEvent?: MatrixSweepConfirmDeps['onEvent']
 }
 export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSweepConfirmDeps, 'transport' | 'principals' | 'allowedOrigins' | 'routes' | 'wireCatalog' | 'personaLedger' | 'obligations' | 'runtimeServerActions' | 'repoDir' | 'hostBreaker' | 'signal' | 'shouldStop' | 'now' | 'onConfirmed' | 'onEvent'>): Promise<{ readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]; readonly confirmedOpKeys: ReadonlySet<string>; readonly attempted: number; readonly rejected: number }> {
-  const actors = resolveMatrixSweepActors(deps.principals), defaultOrigin = (deps.allowedOrigins[0] ?? deps.routes[0]?.origin ?? '').trim().toLowerCase()
+  deps = withSuffixGraphqlOperations(deps); const actors = resolveMatrixSweepActors(deps.principals), defaultOrigin = (deps.allowedOrigins[0] ?? deps.routes[0]?.origin ?? '').trim().toLowerCase()
   const confirmed: MatrixTenancyCorroborationOutcome[] = []; let attempted = 0, rejected = 0
   const hasSecFkObl = (deps.obligations ?? []).some(o => o.kind === 'unverified_secondary_fk_binding'), mergedActions = mergeServerActions(deps.runtimeServerActions, getDiscoveredServerActions(deps.routes))
   if (!defaultOrigin || !actors.victimOwner || !actors.crossAttacker || (!hasSecFkObl && mergedActions.length === 0)) return { confirmed, confirmedOpKeys: new Set<string>(), attempted, rejected }
@@ -779,10 +779,10 @@ export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSwe
 }
 
 /** Shared live Option 7 matrix-sweep pipeline: enrich static routes -> seed `victimOwner` baselines -> execute deterministic sweep -> confirm via kernel. */
-export async function runOption7MatrixSweepPipeline(deps: Option7MatrixSweepPipelineDeps): Promise<{
+export async function runOption7MatrixSweepPipeline(rawDeps: Option7MatrixSweepPipelineDeps): Promise<{
   readonly result: MatrixSweepResult; readonly remainingLeads: readonly ExecutableLeadInput[]; readonly telemetry: MatrixSweepTelemetry
 }> {
-  const initialBoundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, deps.runtimeServerActions) : undefined
+  const deps = withSuffixGraphqlOperations(rawDeps), initialBoundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, deps.runtimeServerActions) : undefined
   const routes = enrichMatrixSweepRoutes({ baseRoutes: deps.routes, primaryOrigin: deps.allowedOrigins[0] ?? deps.routes[0]?.origin, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(initialBoundLeads ? { policyLeads: initialBoundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(deps.precomputedAuthXRay !== undefined ? { precomputedAuthXRay: deps.precomputedAuthXRay } : {}) })
   const shared = { transport: deps.transport, principals: deps.principals, allowedOrigins: deps.allowedOrigins, routes, wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}) }
   const seedRes = await seedAuthenticatedBaselines({ ...shared, ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}) })

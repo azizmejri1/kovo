@@ -11,6 +11,7 @@ import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-l
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
+export { withSuffixGraphqlOperations } from './matrix-sweep-graphql-ops.ts'
 
 export const PRIVILEGED_ROLE_OP_RE = /(?:api[-_]?keys?|rotate|roles?|promote|demote|permissions?|billing|invoices?|subscription|admin|owner|sso|saml|oidc|scim|webhooks?|tokens?|secrets?|audit|transfer|memberships?|member|invite|settings?|delete|remove|destroy)/i
 export const POLICY_DOMAIN_MUTATION_RE = /(?:environments?|organizations?|organisations?|teams?|projects?|documents?|surveys?|workspaces?|members?|roles?|billing|settings?|webhooks?|api[-_]?keys?)/i
@@ -24,7 +25,7 @@ const GQL_BY_ID_NAME_RE = /^(?:get|findOne|findBy|fetch|load|read)[A-Z]|(?:ById|
 const GQL_HIGH_VALUE_LIST_RE = /(?:compan|people|person|task|note|opportunit|member|user|apikey|webhook|role|object|workspace|org|team|project|document|survey|environment|item|template)/i, GQL_NON_PLURAL_S_RE = /(?:status|address|settings|access|auth|metrics|health|progress|alias|basis|exists|success|anonymous)$/i
 const GQL_DOMAIN_ENTITY_RE = /^(?:company|person|opportunity|note|task|workspaceMember|workspace|organization|organisation|team|project|document|survey|environment|user|member|apiKey|webhook|role|objectMetadata|fieldMetadata|folder|template|invoice|order|customer|item|record|ticket|file)$/i
 const AUTH_OP_SKIP_RE = /(?:^|[._/-])(?:login|logout|signin|signout|signup|register|resetpassword|forgotpassword|verifyemail|refresh|oauth|callback|health|ping|version|csrf|public)(?:$|[._/-])/i
-const TRPC_BY_ID_READ_RE = /^(?:get|find|fetch|load|read|show|detail|details|lookup|view|retrieve|byId|byToken|bySlug)/i, TRPC_LIST_ONLY_RE = /^(?:list|listAll|getAll|findAll|all|index|me|viewer|whoami|session|currentUser|profile|health|ping)$/i
+const TRPC_BY_ID_READ_RE = /^(?:get|find|fetch|load|read|show|detail|details|lookup|view|retrieve|byId|byToken|bySlug)/i, TRPC_LIST_ONLY_RE = /^(?:list|listAll|getAll|findAll|findMany|find|search|all|index|me|viewer|whoami|session|currentUser|profile|health|ping)$/i
 const TRPC_MUTATE_ACTION_RE = /^(?:create|new|add|insert|update|edit|patch|set|upsert|delete|remove|destroy|archive|restore|invite|revoke|rotate|promote|demote|transfer|enable|disable|toggle|send|sign|publish|unpublish|share|unshare|grant|cancel|submit)/i
 const SEED_NESTED_API_RE = /^\/(?:api|v\d+|rest)(?:\/|$)/i, SEED_NESTED_SKIP_RE = /(?:^\/(?:_next|assets|static|favicon|login|logout|signin|signout|signup|auth\/)|\.(?:js|mjs|cjs|css|map|png|jpg|jpeg|gif|svg|ico|webp)$)/i, GENERIC_SEG_RE = /^(?:api|v\d+|trpc|graphql|rest)$/i
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE']), PRIMARY_ID_KEYS: ReadonlySet<string> = new Set(['id', '_id', 'uuid', 'guid', 'uid', 'cuid', 'ulid'])
@@ -62,6 +63,8 @@ export function isBaselineSeedOnlyExemplar(exemplar: WireExemplar, req?: MatrixS
   }
   return false
 }
+/** `<singular router>Id` input key for by-id procedures (`envelope.get` -> `envelopeId`); every copy carries the same id, so substitution rewrites both. */
+const trpcRouterIdKey = (router: string, id: string): Record<string, string> => { const r = router.replace(/ies$/, 'y').replace(/s$/, ''); return GQL_IDENT_RE.test(r) && !PRIMARY_ID_KEYS.has(normKey(`${r}Id`)) ? { [`${r}Id`]: id } : {} }
 function parseTrpcRoute(pathTemplate: string): { prefix: string; procedure: string; router: string; action: string } | null {
   const m = TRPC_ROUTE_RE.exec(stripLeadingMethod(pathTemplate).split('?')[0]?.trim() ?? '')
   if (!m || AUTH_OP_SKIP_RE.test(m[2]!)) return null
@@ -274,7 +277,7 @@ export function planProtocolMatrixSlots(input: PlanProtocolMatrixSlotsInput): vo
     if (!isMut && crossAttacker && victimEntries.length > 0 && trpcReads < MAX_TRPC_READ) {
       if (TRPC_LIST_ONLY_RE.test(parsed.action) || !TRPC_BY_ID_READ_RE.test(parsed.action)) continue
       const entry = pickVictimEntry(entity, victimEntries, true); if (!entry) continue
-      const payload: Record<string, unknown> = { id: entry.resourceId, ...(!PRIMARY_ID_KEYS.has(normKey(entry.fieldName)) ? { [entry.fieldName]: entry.resourceId } : {}) }
+      const payload: Record<string, unknown> = { id: entry.resourceId, ...(!PRIMARY_ID_KEYS.has(normKey(entry.fieldName)) ? { [entry.fieldName]: entry.resourceId } : {}), ...trpcRouterIdKey(parsed.router, entry.resourceId) } // `envelope.get({ envelopeId })`
       const wirePath = `${parsed.prefix}/${parsed.procedure}?input=${encodeURIComponent(JSON.stringify({ json: payload }))}`, dec = decodeProtocolRequest({ method: 'GET', path: wirePath })
       pushRead(`cross_tenant_primary_id:trpc:${crossAttacker.persona}:${parsed.procedure}:${entry.resourceId}`, entry, { transport: dec.transport, method: 'GET', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, idSlot: { transport: 'trpc', location: 'query', fieldName: 'id', originalValue: entry.resourceId, superjson: true } }, `tRPC read procedure ${parsed.procedure} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}`)
       trpcReads += 1
