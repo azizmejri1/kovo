@@ -631,7 +631,7 @@ describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () =>
     git('checkout', 'main')
     const msNarrow = await spawnAsync(
       'bash',
-      ['scripts/merge-stream.sh', 'feat/docs-only', '--base', 'main', '--dry-run', '--skip-ci-check', '--skip-kernel-review', '--json'],
+      ['scripts/merge-stream.sh', 'feat/docs-only', '--base', 'main', '--dry-run', '--skip-ci-check', '--skip-kernel-review', '--json', '--verbose'],
       {
         cwd: repo,
         env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_TSC_CACHE_FILE: cacheFile, KOVO_MERGE_SLOTS_DIR: join(stateDir, 'merge-slots') },
@@ -643,7 +643,7 @@ describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () =>
     // `merge-stream.sh --full` on the SAME pure docs branch -> forces KOVO_GATE_FULL=1 -> hits sentinel -> FAILS!
     const msFull = await spawnAsync(
       'bash',
-      ['scripts/merge-stream.sh', 'feat/docs-only', '--base', 'main', '--dry-run', '--full', '--skip-ci-check', '--skip-kernel-review', '--json'],
+      ['scripts/merge-stream.sh', 'feat/docs-only', '--base', 'main', '--dry-run', '--full', '--skip-ci-check', '--skip-kernel-review', '--json', '--verbose'],
       {
         cwd: repo,
         env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_TSC_CACHE_FILE: cacheFile, KOVO_MERGE_SLOTS_DIR: join(stateDir, 'merge-slots') },

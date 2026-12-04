@@ -311,7 +311,8 @@ function createTrainRepo(t: TestCtx) {
 }
 
 function runMergeStream(repo: string, args: string[], env: Record<string, string>): Promise<SpawnResult> {
-  const fullEnv: NodeJS.ProcessEnv = { ...process.env, ...env }
+  // Progress assertions below need the full stream (merge-stream.sh is quiet by default).
+  const fullEnv: NodeJS.ProcessEnv = { ...process.env, KOVO_MERGE_STREAM_VERBOSE: '1', ...env }
   delete fullEnv.KOVO_MAIN_GUARD_OVERRIDE
   delete fullEnv.KOVO_GATE_FULL
   return spawnAsync('bash', [MERGE_STREAM_SH, ...args], { cwd: repo, env: fullEnv, timeout: 120_000 })

@@ -230,7 +230,7 @@ test('R3-01.2: merge-stream.sh stamps valid merge-gate note through guard and au
 
   const offlineRes = spawnSync(
     'bash',
-    [MERGE_STREAM_SH, 'feat/offline', '--base', 'main', '--gate-cmd', 'true'],
+    [MERGE_STREAM_SH, 'feat/offline', '--base', 'main', '--gate-cmd', 'true', '--verbose'],
     {
       cwd: repo,
       env: { ...process.env, KOVO_GATE_STATE_DIR: stateDir, KOVO_GH_BIN: '/nonexistent/gh-missing' },
