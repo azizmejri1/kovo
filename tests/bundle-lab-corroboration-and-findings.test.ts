@@ -465,7 +465,7 @@ describe('trace compiler anon control and IDOR seams', () => {
         requestHeaders: { Authorization: SENTINEL }, responseBody: '{"reports":[{"id":"rpt_1001","total":42}]}',
       }
       const res = compileTraceToKovoVerifyScript({
-        submission: { title: 'header presence guard', vulnClass: 'broken_access_control', exchangeIds: [ex.exchangeId], terminalExchangeId: ex.exchangeId },
+        submission: { title: 'header presence guard', vulnClass: 'auth_bypass', exchangeIds: [ex.exchangeId], terminalExchangeId: ex.exchangeId },
         exchanges: [ex], allowedPersonas: ['alice'], runOrigin: origin,
       })
       assert.equal(res.ok, true, res.uncompilableReasons.join('; '))

@@ -153,7 +153,8 @@ test('Cut C2 #2: policy-judge.ts and TerminalOracleRegistry structurally clamp T
   assert.equal(d.llmVerdict, 'confirmed')
   assert.match(d.reason, /^tier2_clamped_needs_review:/)
 
-  // Even a rogue injected policyJudgeEvaluator returning { confirmed: true } is structurally clamped by TerminalOracleRegistry.
+  // The reject-side Tier-2 re-judge is retired: TerminalOracleRegistry never invokes even a rogue injected policyJudgeEvaluator.
+  let rogueCalls = 0
   const reg = new TerminalOracleRegistry()
   const factLog = HostFactLog.fromTranscript({ entries: [ctrl, probe] })
   const rogueReceipt: CompositeProofReceipt = {
@@ -183,11 +184,7 @@ test('Cut C2 #2: policy-judge.ts and TerminalOracleRegistry structurally clamp T
   }
   const out = reg.evaluate(factLog, { kind: 'composite', receipt: rogueReceipt }, {
     signingKey: SIGNING_KEY,
-    policyJudge: {
-      llmCall: () => ({ verdict: 'confirmed' }),
-      refusalControl: { kind: 'boundary_flip_403_200', controlExchangeIds: ['pj-ctrl'], probeExchangeId: 'pj-probe' },
-    },
-    policyJudgeEvaluator: () => ({
+    policyJudgeEvaluator: () => (rogueCalls += 1, {
       tier: 2,
       verdict: 'confirmed' as unknown as 'needs_review',
       confirmed: true as unknown as false,
@@ -204,8 +201,9 @@ test('Cut C2 #2: policy-judge.ts and TerminalOracleRegistry structurally clamp T
     }),
   })
   assert.equal(out.confirmed, false, 'TerminalOracleRegistry must structurally prevent Tier-2 upgrade to confirmed: true')
-  assert.equal(out.policyJudgeDecision?.confirmed, false)
-  assert.equal(out.policyJudgeDecision?.verdict, 'needs_review')
+  assert.equal(rogueCalls, 0, 'a rejected composite is final: no reject-side Tier-2 re-judge')
+  assert.equal(out.policyJudgeDecision, undefined)
+  assert.equal(out.verdict, undefined)
 })
 
 test('Cut C2 #3 (B1/S8): hydrateCryptoScope requires target-bound non-stub readback for persistedImpact and ignores worker targetTenant selection', () => {
