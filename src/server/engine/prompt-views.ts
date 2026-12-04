@@ -527,6 +527,13 @@ export function renderPersonaWorldState(input: PersonaWorldStateInput): string {
   return fitLinesToBudget(lines, budget, '... (world state trimmed to budget)')
 }
 
+/** Byte-stable operating rules for the zero-wire inspection, direct-adjudication and host-experiment tools (contract-tested against `OPTION7_PI_TOOLS`). */
+export const OPTION7_VERIFY_TOOL_RULES: readonly string[] = [
+  '- Truncated preview (bodyTruncated): inspect_exchange({"exchangeId":"ex_N","jsonPath":"$.data.createNote.id"}) reads the full redacted body (exact path, or offset/limit pages); never guess ids.',
+  '- verify_claim({"oracle":"...", <ex_N ids per tool schema>}) adjudicates recorded exchanges directly: tenancy_canary | intra_tenant_rbac_bfla | capability_lattice | field_scope_rls | identity_binding | anti_abuse_parity. On reject, record the named missingFacts exchange and retry.',
+  '- mint_canary({"purpose":"victim_seed","principalId":"<victim>"}) returns a tenancy token: write it into ONE resource created by that persona (fresh token per attempt). run_experiment({"oracle":"...","canary":"...","arms":[...]}) runs victim_setup / probe / control arms on the host with fresh credentials + CSRF and replays cleanly; submit_verify_script({"script":"..."}) remains for ctx.http / ctx.browser / ctx.canary / ctx.race / ctx.oast reproducers.',
+]
+
 /** One-way system prompt for one focused Asset Owner investigator. */
 export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput): string {
   const hypotheses = input.codeAuditHypotheses ?? input.asset.codeAuditHypotheses ?? []
@@ -575,9 +582,9 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   lines.push('## Operating rules')
   lines.push('- Use http_send and race_burst ONLY against Allowed Live Origins above using exact Available principalIds; attach capabilityId when replaying a minted capability and omit it on controls.')
   if (input.hasSourceTools === true) {
-    lines.push(`- White-box budget discipline: read_source supports up to 250 lines (12 KB) via maxLines and lists sibling files when given an appRoot directory path; spend AT MOST 3-5 turns on read_source/grep_source (hard cap: ${MAX_SOURCE_CALLS_PER_ASSET} calls per asset; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.`)
+    lines.push(`- White-box budget discipline: read_source supports up to 250 lines (12 KB) via maxLines and lists sibling files when given an appRoot directory path; spend AT MOST 3-5 turns on read_source/grep_source (pacing guidance of ~${MAX_SOURCE_CALLS_PER_ASSET} calls per asset, not a quota; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.`)
     lines.push('- When code_graph is available, trace route -> middleware -> handler -> DB/ORM sink chains with it (route_handler, middleware_chain, callers) BEFORE raw grep_source/read_source.')
-    if (input.hasRepoBash === true) lines.push(`${repoBashPromptRule()} Each repo_bash call counts against the same per-asset source budget.`)
+    if (input.hasRepoBash === true) lines.push(`${repoBashPromptRule()} Only an identical repo_bash call repeated with no new evidence is refused.`)
   }
   lines.push('- Call verify_chain({"terminalExchangeId":"ex_N"}) immediately as soon as a cross-tenant read, privilege escalation, revoked-token access, or forged-webhook state mutation succeeds. ALWAYS pass terminalExchangeId (the succeeding authenticated attacker/member 2xx ex_N exchange — never anon).')
   lines.push('- Tenancy & RBAC differentials: record a baseline exchange as the owning persona (ownerExchangeId), a denied control exchange (controlExchangeId), then the same request as the attacker/member persona (terminalExchangeId: authenticated 2xx ex_N, never anon); call verify_chain({"terminalExchangeId":"ex_N","oracle":"tenancy_canary","mode":"read","ownerExchangeId":"ex_M","controlExchangeId":"ex_K"}) for cross-tenant isolation or verify_chain({"terminalExchangeId":"ex_N","oracle":"intra_tenant_rbac_bfla","ownerExchangeId":"ex_M","controlExchangeId":"ex_K"}) for member-vs-owner role boundaries.')
@@ -586,6 +593,7 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   lines.push('- Opaque capability handles: vaulted secrets appear in previews as cap:cap<N>; attach capabilityId for standard header/cookie injection OR embed cap:cap<N> directly in http_send/race_burst path, query, headers, or body (host substitutes raw values fail-closed).')
   lines.push('- Cryptographic signing: call hmac_sign({"capabilityId":"cap<N>","message":"...","algorithm":"sha256","encoding":"hex"}) to compute host-side HMAC digests from vaulted signing keys without exposing key material.')
   lines.push('- Duplicate-key JSON & concurrency: pass duplicateKeyEntries: [[key, value], ...] to http_send or race_burst to serialize repeated JSON keys cleanly. Use race_burst only on isolated resources; use fork_branch for focused hypotheses; settle with complete once invariants are confirmed or refuted.')
+  lines.push(...OPTION7_VERIFY_TOOL_RULES)
   if (typeof input.authXRayBrief === 'string' && input.authXRayBrief.length > 0) {
     lines.push('## White-box auth X-ray brief (static analysis)')
     lines.push(input.authXRayBrief)
