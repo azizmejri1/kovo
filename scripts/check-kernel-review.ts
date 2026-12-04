@@ -28,15 +28,30 @@
  *     by `lib/kernel-move-ast.ts`. Any behavioral edit or D5=B demotion (declaration leaving the
  *     manifest) fails verification and falls back to the full Reviewed-by + bypass-case requirement.
  *
+ * Optimistic post-merge review (`PACE-RULES: a`):
+ *   - `Post-review: pending <review-id>` (concrete slug `^[a-z0-9][a-z0-9._-]{2,63}$`, no placeholders such
+ *     as `tbd`/`none`/`xxx`) PASSES the merge-time check for a kernel diff that carries NO `Reviewed-by:`
+ *     trailer at all (an attempted-but-invalid `Reviewed-by:` still fails closed). The pass is reported as
+ *     `postReviewPending: [<review-id>]`; async Red-Blue hardening must later land a commit carrying BOTH
+ *     `Closes-post-review: <review-id>` AND a concrete `Reviewed-by: <model-id> <bypass-case-id>` whose case
+ *     is a rejecting FP corpus case (`"side": "fp"`, `"expected": { "confirmed": false }`) at HEAD.
+ *   - `--fail-on-pending` / `--list-pending` scan history (default: the larger of the last 500 commits and
+ *     everything since the latest reachable semver tag; `--since <ref>` overrides) for unclosed post-reviews.
+ *     `--fail-on-pending` exits 1 while ANY is open; it hard-gates default-ON flips
+ *     (`scripts/verify-flip-gates.sh`) and `release-kovo` cuts. A closing commit that is a strict ancestor of
+ *     the pending commit never counts (no pre-dated / reused-ID closures).
+ *
  * Non-kernel diffs pass cleanly in milliseconds.
  *
  * Usage:
  *   node scripts/check-kernel-review.ts [--base <ref>] [--root <dir>] [--author-model <id>]
  *                                       [--allow-case-id <id>] [--commit-msg <text>]
  *                                       [--json] [-h|--help]
+ *   node scripts/check-kernel-review.ts (--fail-on-pending | --list-pending)
+ *                                       [--since <ref>] [--max-commits <n>] [--root <dir>] [--json]
  */
-import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -150,6 +165,8 @@ export interface KernelReviewEvalResult {
   /** True when the accepted reviewer shares a model family with an `Author-model:` (allowed; audit flag). */
   sameFamilyReview?: boolean
   bypassCase: BypassCaseValidation | null
+  /** Concrete `Post-review: pending <review-id>` IDs in the range (the merge-time pass when no `Reviewed-by:`). */
+  postReviewPending?: string[]
   violations: string[]
   durationMs: number
 }
@@ -386,6 +403,66 @@ export function parseExpeditedOverrideTrailer(commitMessages: string): {
     return { valid: null, malformed: raw }
   }
   return { valid: { operatorId, reason, raw }, malformed: null }
+}
+
+const POST_REVIEW_ALL_RE = /^\s*Post-review:[ \t]*(.*)$/gim
+const CLOSES_POST_REVIEW_ALL_RE = /^\s*Closes-post-review:[ \t]*(.*)$/gim
+const REVIEW_ID_RE = /^[a-z0-9][a-z0-9._-]{2,63}$/
+const PLACEHOLDER_REVIEW_IDS = new Set([
+  ...PLACEHOLDER_MODEL_IDS,
+  'xxx',
+  'tba',
+  'fixme',
+  'id',
+  'review-id',
+  'reviewid',
+  'pending',
+  'placeholder',
+  'example',
+  'sample',
+  'test',
+])
+
+/**
+ * A post-review ID is concrete when it matches `^[a-z0-9][a-z0-9._-]{2,63}$` and is not a placeholder
+ * (`tbd`, `todo`, `none`, `xxx`, `<id>`, `review-id`, ...) or a run of a single repeated character.
+ */
+export function isConcreteReviewId(reviewId: string): boolean {
+  const id = reviewId.trim()
+  if (!REVIEW_ID_RE.test(id)) return false
+  if (PLACEHOLDER_REVIEW_IDS.has(id)) return false
+  return !/^(.)\1*$/.test(id)
+}
+
+/** Parses `Post-review: pending <review-id>` trailers; any other `Post-review:` value is malformed. */
+export function parsePostReviewPendingTrailers(commitMessages: string): { pending: string[]; malformed: string[] } {
+  const pending: string[] = []
+  const malformed: string[] = []
+  for (const m of commitMessages.matchAll(POST_REVIEW_ALL_RE)) {
+    const raw = (m[1] ?? '').trim()
+    const parts = /^pending\s+(\S+)$/.exec(raw)
+    if (parts && isConcreteReviewId(parts[1]!)) {
+      if (!pending.includes(parts[1]!)) pending.push(parts[1]!)
+    } else {
+      malformed.push(raw || '(empty)')
+    }
+  }
+  return { pending, malformed }
+}
+
+/** Parses `Closes-post-review: <review-id>` trailers (one concrete ID per trailer). */
+export function parseClosesPostReviewTrailers(commitMessages: string): { ids: string[]; malformed: string[] } {
+  const ids: string[] = []
+  const malformed: string[] = []
+  for (const m of commitMessages.matchAll(CLOSES_POST_REVIEW_ALL_RE)) {
+    const raw = (m[1] ?? '').trim()
+    if (isConcreteReviewId(raw)) {
+      if (!ids.includes(raw)) ids.push(raw)
+    } else {
+      malformed.push(raw || '(empty)')
+    }
+  }
+  return { ids, malformed }
 }
 
 function validateBypassCaseId(opts: {
@@ -644,6 +721,42 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
     opts.commitMessages,
   )
 
+  const postReview = parsePostReviewPendingTrailers(opts.commitMessages)
+  if (postReview.malformed.length > 0) {
+    violations.push(
+      `Malformed "Post-review:" trailer (${postReview.malformed.join('; ')}); expected "Post-review: pending <review-id>" with a concrete review ID matching ${REVIEW_ID_RE.source} (placeholders such as tbd/todo/none/xxx fail closed).`,
+    )
+  }
+  const postReviewPending = postReview.pending.length > 0 ? { postReviewPending: postReview.pending } : {}
+
+  // Optimistic post-merge review: a concrete `Post-review: pending <id>` stands in for a synchronous review
+  // ONLY when no `Reviewed-by:` was attempted (an invalid attempted review still fails closed below).
+  if (
+    reviewedByTrailers.length === 0 &&
+    malformedReviewedBy.length === 0 &&
+    postReview.pending.length > 0 &&
+    violations.length === 0
+  ) {
+    return {
+      ok: true,
+      required: true,
+      manifestSource: manifest.source,
+      sourceLabel,
+      kernelFilesTouched,
+      corpusFilesInDiff,
+      expeditedOverride: null,
+      cosmeticOverride: null,
+      ...(move.present ? { kernelMove: null, kernelMoveFailures } : {}),
+      authorModels,
+      reviewedByTrailers,
+      acceptedReview: null,
+      bypassCase: null,
+      postReviewPending: postReview.pending,
+      violations: [],
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+    }
+  }
+
   if (reviewedByTrailers.length === 0) {
     if (malformedReviewedBy.length > 0) {
       violations.push(
@@ -669,6 +782,7 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
       reviewedByTrailers,
       acceptedReview: null,
       bypassCase: null,
+      ...postReviewPending,
       violations,
       durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
     }
@@ -723,6 +837,7 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
     acceptedReview,
     sameFamilyReview,
     bypassCase: lastBypassValidation,
+    ...postReviewPending,
     violations,
     durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
   }
@@ -896,6 +1011,247 @@ export function checkKernelReviewRepo(opts: CheckKernelReviewRepoOptions = {}): 
   }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Post-merge review backlog (`--fail-on-pending` / `--list-pending`)
+// ------------------------------------------------------------------------------------------------
+
+/** Default history window: the larger of this many commits and everything since the latest semver tag. */
+export const DEFAULT_POST_REVIEW_SCAN_COMMITS = 500
+
+export interface PostReviewEntry {
+  reviewId: string
+  commit: string
+  committedAt: string
+  ageHours: number
+  closed: boolean
+  closedBy: string | null
+  /** Why candidate closing commits for this ID were rejected (empty when closed or never attempted). */
+  closeFailures: string[]
+}
+
+export interface PostReviewScanResult {
+  ok: boolean
+  window: string
+  scannedCommits: number
+  open: PostReviewEntry[]
+  closed: PostReviewEntry[]
+  /** Malformed `Post-review:` / `Closes-post-review:` trailers (informational; the merge-time gate rejects them). */
+  malformed: Array<{ commit: string; trailer: string }>
+  violations: string[]
+  durationMs: number
+}
+
+export interface ScanPostReviewsOptions {
+  rootDir?: string
+  /** Scan `<since>..HEAD` instead of the default window. */
+  since?: string | null
+  maxCommits?: number
+  nowMs?: number
+}
+
+interface ScannedCommit {
+  sha: string
+  committedAtSec: number
+  message: string
+}
+
+function resolvePostReviewWindow(rootDir: string, opts: ScanPostReviewsOptions): { args: string[]; label: string } | { error: string } {
+  if (opts.since) {
+    const verify = runGit(rootDir, ['rev-parse', '--verify', '--quiet', `${opts.since}^{commit}`])
+    if (!verify.ok) return { error: `--since ref "${opts.since}" does not resolve to a commit; post-review scan fails closed` }
+    return { args: [`${opts.since}..HEAD`], label: `${opts.since}..HEAD` }
+  }
+  const maxCommits = opts.maxCommits ?? DEFAULT_POST_REVIEW_SCAN_COMMITS
+  const tag = runGit(rootDir, ['describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*', 'HEAD'])
+  const tagName = tag.ok ? tag.stdout.trim() : ''
+  let covers = ''
+  if (tagName) {
+    const count = runGit(rootDir, ['rev-list', '--count', `${tagName}..HEAD`])
+    const sinceTag = count.ok ? Number(count.stdout.trim()) : Number.NaN
+    if (Number.isFinite(sinceTag) && sinceTag > maxCommits) {
+      return { args: [`${tagName}..HEAD`], label: `${tagName}..HEAD (${sinceTag} commits since latest semver tag)` }
+    }
+    if (Number.isFinite(sinceTag)) covers = ` (covers ${tagName}..HEAD)`
+  }
+  return { args: ['-n', String(maxCommits), 'HEAD'], label: `last ${maxCommits} commits of HEAD${covers}` }
+}
+
+/** Reads every tracked `tests/parity/corpus/*.json` at HEAD (git objects, not the working tree). */
+function readCorpusAtHead(rootDir: string): Map<string, { side: string | null; expectedConfirmed: boolean | null; file: string }> {
+  const out = new Map<string, { side: string | null; expectedConfirmed: boolean | null; file: string }>()
+  const ls = runGit(rootDir, ['ls-tree', '-r', '--name-only', 'HEAD', '--', 'tests/parity/corpus'])
+  if (!ls.ok) return out
+  const files = ls.stdout.split('\n').map(f => f.trim()).filter(isParityCorpusFile)
+  if (files.length === 0) return out
+  let batch: Buffer
+  try {
+    batch = execFileSync('git', ['cat-file', '--batch'], {
+      cwd: rootDir,
+      input: files.map(f => `HEAD:${f}`).join('\n') + '\n',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      maxBuffer: 64 * 1024 * 1024,
+    })
+  } catch {
+    return out
+  }
+  let offset = 0
+  for (const file of files) {
+    const headerEnd = batch.indexOf(0x0a, offset)
+    if (headerEnd < 0) break
+    const header = batch.subarray(offset, headerEnd).toString('utf8').split(' ')
+    offset = headerEnd + 1
+    if (header[1] !== 'blob') continue
+    const size = Number(header[2])
+    const text = batch.subarray(offset, offset + size).toString('utf8')
+    offset += size + 1
+    try {
+      const parsed = JSON.parse(text) as { id?: unknown; side?: unknown; expected?: { confirmed?: unknown } }
+      if (typeof parsed.id !== 'string') continue
+      out.set(parsed.id.trim(), {
+        file,
+        side: typeof parsed.side === 'string' ? parsed.side.trim().toLowerCase() : null,
+        expectedConfirmed: typeof parsed.expected?.confirmed === 'boolean' ? parsed.expected.confirmed : null,
+      })
+    } catch {
+      // Unparseable corpus JSON never satisfies a closure.
+    }
+  }
+  return out
+}
+
+/** Why a closing commit's `Reviewed-by:` trailers fail to close a post-review (empty array = valid closure). */
+function closureReviewFailures(
+  message: string,
+  corpus: ReadonlyMap<string, { side: string | null; expectedConfirmed: boolean | null; file: string }>,
+): string[] {
+  const { parsed, malformed } = parseReviewedByTrailers(message)
+  if (parsed.length === 0) {
+    return [malformed.length > 0
+      ? `malformed Reviewed-by (${malformed.join('; ')})`
+      : 'no "Reviewed-by: <model-id> <bypass-case-id>" trailer in the closing commit']
+  }
+  const failures: string[] = []
+  for (const review of parsed) {
+    if (!isConcreteReviewerModelId(review.reviewerModelId)) {
+      failures.push(`reviewer "${review.reviewerModelId}" is not a concrete versioned model ID`)
+      continue
+    }
+    const entry = corpus.get(review.bypassCaseId)
+    if (!entry) {
+      failures.push(`bypass case "${review.bypassCaseId}" not found in tests/parity/corpus/*.json at HEAD`)
+      continue
+    }
+    if (entry.side !== 'fp' || entry.expectedConfirmed !== false) {
+      failures.push(`bypass case "${review.bypassCaseId}" (${entry.file}) must be "side": "fp" with "expected": { "confirmed": false }`)
+      continue
+    }
+    return []
+  }
+  return failures
+}
+
+/** `true` when `maybeAncestor` strictly precedes `commit`; a git error (e.g. shallow history) also counts as `true` (fail-closed). */
+function isStrictAncestorOrUnknown(rootDir: string, maybeAncestor: string, commit: string): boolean {
+  if (maybeAncestor === commit) return false
+  const res = spawnSync('git', ['merge-base', '--is-ancestor', maybeAncestor, commit], { cwd: rootDir, stdio: 'ignore' })
+  return res.status !== 1
+}
+
+/**
+ * Scans commit history for `Post-review: pending <review-id>` trailers and reports which remain open. An ID
+ * closes ONLY via a commit (not a strict ancestor of the pending commit) carrying BOTH
+ * `Closes-post-review: <review-id>` AND a concrete `Reviewed-by:` citing a rejecting FP corpus case at HEAD.
+ */
+export function scanPostReviews(opts: ScanPostReviewsOptions = {}): PostReviewScanResult {
+  const startedAt = performance.now()
+  const rootDir = resolve(opts.rootDir ?? REPO_ROOT)
+  const nowMs = opts.nowMs ?? Date.now()
+  const done = (partial: Omit<PostReviewScanResult, 'durationMs'>): PostReviewScanResult => ({
+    ...partial,
+    durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+  })
+  const empty = { open: [], closed: [], malformed: [], scannedCommits: 0 }
+
+  if (!runGit(rootDir, ['rev-parse', '--verify', '--quiet', 'HEAD']).ok) {
+    if (!runGit(rootDir, ['rev-parse', '--git-dir']).ok) {
+      return done({ ok: false, window: '(none)', ...empty, violations: [`${rootDir} is not a git repository; post-review scan fails closed`] })
+    }
+    return done({ ok: true, window: '(no commits)', ...empty, violations: [] })
+  }
+  const window = resolvePostReviewWindow(rootDir, opts)
+  if ('error' in window) return done({ ok: false, window: '(unresolved)', ...empty, violations: [window.error] })
+
+  const log = runGit(rootDir, ['log', '-z', '--format=%H%x1f%ct%x1f%B', ...window.args])
+  if (!log.ok) {
+    return done({ ok: false, window: window.label, ...empty, violations: [`git log ${window.args.join(' ')} failed; post-review scan fails closed`] })
+  }
+  const commits: ScannedCommit[] = []
+  for (const record of log.stdout.split('\0')) {
+    const [sha, ct, message] = record.replace(/^\n+/, '').split('\x1f')
+    if (!sha || !/^[0-9a-f]{7,64}$/.test(sha.trim())) continue
+    commits.push({ sha: sha.trim(), committedAtSec: Number(ct), message: message ?? '' })
+  }
+
+  const malformed: PostReviewScanResult['malformed'] = []
+  const pendings: Array<{ reviewId: string; commit: ScannedCommit }> = []
+  const closers = new Map<string, ScannedCommit[]>()
+  for (const commit of commits) {
+    const pending = parsePostReviewPendingTrailers(commit.message)
+    for (const reviewId of pending.pending) pendings.push({ reviewId, commit })
+    const closes = parseClosesPostReviewTrailers(commit.message)
+    for (const reviewId of closes.ids) closers.set(reviewId, [...(closers.get(reviewId) ?? []), commit])
+    for (const trailer of pending.malformed) malformed.push({ commit: commit.sha, trailer: `Post-review: ${trailer}` })
+    for (const trailer of closes.malformed) malformed.push({ commit: commit.sha, trailer: `Closes-post-review: ${trailer}` })
+  }
+
+  const corpus = pendings.some(p => closers.has(p.reviewId)) ? readCorpusAtHead(rootDir) : new Map()
+  const open: PostReviewEntry[] = []
+  const closed: PostReviewEntry[] = []
+  for (const { reviewId, commit } of pendings) {
+    const closeFailures: string[] = []
+    let closedBy: string | null = null
+    for (const closer of closers.get(reviewId) ?? []) {
+      if (isStrictAncestorOrUnknown(rootDir, closer.sha, commit.sha)) {
+        closeFailures.push(`${closer.sha.slice(0, 12)}: closing commit predates (is an ancestor of) the pending commit, or ancestry is unknown`)
+        continue
+      }
+      const failures = closureReviewFailures(closer.message, corpus)
+      if (failures.length === 0) { closedBy = closer.sha; break }
+      closeFailures.push(...failures.map(f => `${closer.sha.slice(0, 12)}: ${f}`))
+    }
+    const entry: PostReviewEntry = {
+      reviewId,
+      commit: commit.sha,
+      committedAt: new Date(commit.committedAtSec * 1000).toISOString(),
+      ageHours: Math.max(0, Math.round(((nowMs / 1000 - commit.committedAtSec) / 3600) * 10) / 10),
+      closed: closedBy !== null,
+      closedBy,
+      closeFailures: closedBy ? [] : closeFailures,
+    }
+    ;(closedBy ? closed : open).push(entry)
+  }
+
+  return done({ ok: open.length === 0, window: window.label, scannedCommits: commits.length, open, closed, malformed, violations: [] })
+}
+
+export function formatPostReviewReport(result: PostReviewScanResult): string {
+  const head = `check-kernel-review --pending [${result.window}; ${result.scannedCommits} commit(s)]`
+  if (result.violations.length > 0) return [`${head}: FAIL`, ...result.violations.map(v => `  - ${v}`)].join('\n')
+  const lines = [result.open.length === 0
+    ? `${head}: PASS (0 open kernel post-reviews; ${result.closed.length} closed)`
+    : `${head}: FAIL (${result.open.length} open kernel post-review(s) block default-ON flips and release cuts):`]
+  for (const e of result.open) {
+    lines.push(`  - OPEN ${e.reviewId} (commit ${e.commit.slice(0, 12)}, age ${e.ageHours}h${e.ageHours > 24 ? ', OVERDUE >24h' : ''})`)
+    for (const f of e.closeFailures) lines.push(`      rejected closure ${f}`)
+  }
+  for (const e of result.closed) lines.push(`  - closed ${e.reviewId} (commit ${e.commit.slice(0, 12)} -> ${e.closedBy!.slice(0, 12)})`)
+  for (const m of result.malformed) lines.push(`  - warning: malformed trailer in ${m.commit.slice(0, 12)}: ${m.trailer}`)
+  if (result.open.length > 0) {
+    lines.push('  Close each with a commit carrying "Closes-post-review: <review-id>" + "Reviewed-by: <model-id> <bypass-case-id>" (rejecting FP corpus case).')
+  }
+  return lines.join('\n')
+}
+
 export function formatKernelReviewReport(result: KernelReviewEvalResult): string {
   if (!result.required) {
     return `check-kernel-review [${result.sourceLabel}]: PASS (0 confirmation-kernel files touched; manifest=${result.manifestSource}; ${result.durationMs}ms)`
@@ -909,11 +1265,15 @@ export function formatKernelReviewReport(result: KernelReviewEvalResult): string
   if (result.ok && result.cosmeticOverride) {
     return `check-kernel-review [${result.sourceLabel}]: PASS (cosmetic/non-behavioral kernel diff verified by AST; ${result.kernelFilesTouched.length} file(s))`
   }
+  if (result.ok && result.postReviewPending?.length && !result.acceptedReview) {
+    return `check-kernel-review [${result.sourceLabel}]: PASS — OPTIMISTIC POST-MERGE REVIEW (${result.kernelFilesTouched.length} kernel file(s); postReviewPending: [${result.postReviewPending.join(', ')}]). REQUIRED next: async Red-Blue hardening (scripts/kernel-redblue-loop.mjs) landing "Closes-post-review: <review-id>" + concrete "Reviewed-by: <model-id> <bypass-case-id>" + a rejecting FP corpus pin within 24h; "check-kernel-review.ts --fail-on-pending" blocks every default-ON flip and release cut until then.`
+  }
   if (result.ok && result.acceptedReview) {
     const bypassNote = result.bypassCase?.viaAllowList
       ? `${result.acceptedReview.bypassCaseId} (via --allow-case-id)`
       : `${result.acceptedReview.bypassCaseId} (${result.bypassCase?.corpusFile ?? 'corpus'})`
-    return `check-kernel-review [${result.sourceLabel}]: PASS (${result.kernelFilesTouched.length} kernel file(s) reviewed by ${result.acceptedReview.reviewerModelId} [${result.acceptedReview.reviewerFamily}${result.sameFamilyReview ? ', same-family fresh session' : ''}], rejecting bypass case=${bypassNote}; ${result.durationMs}ms)`
+    const pendingNote = result.postReviewPending?.length ? `; postReviewPending: [${result.postReviewPending.join(', ')}] still needs Closes-post-review` : ''
+    return `check-kernel-review [${result.sourceLabel}]: PASS (${result.kernelFilesTouched.length} kernel file(s) reviewed by ${result.acceptedReview.reviewerModelId} [${result.acceptedReview.reviewerFamily}${result.sameFamilyReview ? ', same-family fresh session' : ''}], rejecting bypass case=${bypassNote}${pendingNote}; ${result.durationMs}ms)`
   }
   const lines = [
     `check-kernel-review [${result.sourceLabel}]: FAIL (${result.kernelFilesTouched.length} confirmation-kernel file(s) touched: ${result.kernelFilesTouched.join(', ')}):`,
@@ -939,6 +1299,12 @@ Options:
   --manifest <path>        Explicit kernel manifest path (fail-closed if missing/corrupt)
   --json                   Emit structured JSON result
   -h, --help               Show this help
+
+Post-merge review backlog (Post-review: pending <review-id>):
+  --fail-on-pending        Exit 1 while any kernel post-review is unclosed (flip / release backstop)
+  --list-pending           List open/closed kernel post-reviews (exit 0 unless the scan itself fails)
+  --since <ref>            Scan <ref>..HEAD (default: larger of last ${DEFAULT_POST_REVIEW_SCAN_COMMITS} commits / since latest semver tag)
+  --max-commits <n>        Default-window commit count (default: ${DEFAULT_POST_REVIEW_SCAN_COMMITS})
 `
 
 export function main(argv: string[] = process.argv.slice(2)): number {
@@ -949,6 +1315,9 @@ export function main(argv: string[] = process.argv.slice(2)): number {
   let commitMessageOverride: string | null = null
   let json = false
   let manifestPath: string | null = null
+  let pendingMode: 'fail' | 'list' | null = null
+  let since: string | null = null
+  let maxCommits: number | undefined
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
@@ -957,6 +1326,18 @@ export function main(argv: string[] = process.argv.slice(2)): number {
       return 0
     }
     if (arg === '--json') { json = true; continue }
+    if (arg === '--fail-on-pending') { pendingMode = 'fail'; continue }
+    if (arg === '--list-pending') { pendingMode = pendingMode ?? 'list'; continue }
+    if (arg === '--since') {
+      const next = argv[i + 1]
+      if (!next) { process.stderr.write('error: --since requires a git ref\n'); return 2 }
+      since = next; i += 1; continue
+    }
+    if (arg === '--max-commits') {
+      const n = Number(argv[i + 1])
+      if (!Number.isInteger(n) || n < 1) { process.stderr.write('error: --max-commits requires a positive integer\n'); return 2 }
+      maxCommits = n; i += 1; continue
+    }
     if (arg === '--base') {
       const next = argv[i + 1]
       if (next === undefined) { process.stderr.write('error: --base requires a git ref\n'); return 2 }
@@ -996,6 +1377,19 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     return 2
   }
 
+  if (pendingMode === null && (since !== null || maxCommits !== undefined)) {
+    process.stderr.write('error: --since / --max-commits require --fail-on-pending or --list-pending\n')
+    return 2
+  }
+  if (pendingMode !== null) {
+    const scan = scanPostReviews({ rootDir, since, maxCommits })
+    const report = json ? `${JSON.stringify(scan, null, 2)}\n` : `${formatPostReviewReport(scan)}\n`
+    const exitCode = scan.violations.length > 0 ? 1 : pendingMode === 'fail' && !scan.ok ? 1 : 0
+    if (exitCode === 0 || json) process.stdout.write(report)
+    else process.stderr.write(report)
+    return exitCode
+  }
+
   const result = checkKernelReviewRepo({
     rootDir,
     baseRef,
@@ -1014,7 +1408,16 @@ export function main(argv: string[] = process.argv.slice(2)): number {
   return result.ok ? 0 : 1
 }
 
-const isMain = process.argv[1] ? import.meta.url === pathToFileURL(resolve(process.argv[1])).href : false
+function resolveMainPath(argv1: string): string {
+  try {
+    return realpathSync(resolve(argv1))
+  } catch {
+    return resolve(argv1)
+  }
+}
+
+// realpath: a symlinked invocation path must still run the gate (never a silent exit 0 with no verdict).
+const isMain = process.argv[1] ? import.meta.url === pathToFileURL(resolveMainPath(process.argv[1])).href : false
 if (isMain) {
   process.exit(main())
 }
