@@ -17,13 +17,20 @@
  * cap: setup stops only on the operator budget (`shouldStop`), the abort signal, or identical-call stall refusal.
  * Anything that cannot be synthesized or attested becomes a typed `precondition_unsynthesizable` diagnostic carrying
  * structured reason codes only (zero raw bodies, zero secrets). Absent / empty manifest (black-box) => empty world.
+ *
+ * Rail 2 (C2-P3, `flash-world-seeder.ts`): when the run supplies its turn driver (`flashSeeder`) and Rail 1 left a test
+ * principal without a readback-attested app tenant id or produced no victim canary objects (tRPC / GraphQL / RSC / form
+ * dialects), a bounded 6-turn `arm: 'setup'` session lets the run model seed them natively; the host re-attests every
+ * claim against recorded exchanges and merges only attested state. Rail 1 stays the fast deterministic path.
  */
 import { createHash } from 'node:crypto'
 import type { CredentialProvenanceStore, DerivedCredentialKind, DerivedCredentialTransport } from '../core/auth/credential-provenance.ts'
 import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
+import { runFlashWorldSeeder, worldProvenanceKind, worldProvenanceTransport, type FlashWorldSeedResult, type FlashWorldSeederDeps } from './flash-world-seeder.ts'
 import type { DomainTopologyManifest } from './multi-lens-hunters.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { extractMintedCandidates, isPlainRecord, type GridCapabilityTransport, type MintedCandidate } from './option7-helpers.ts'
+import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 
 export const KOVO_V11_WORLD_BUILDER_ENV = 'KOVO_V11_WORLD_BUILDER'
@@ -47,6 +54,9 @@ export type WorldReasonCode =
   | 'dual_org_unattested' | 'no_create_route' | 'parent_unmaterialized' | 'unresolved_scope_param' | 'create_failed'
   | 'no_resource_id' | 'canary_readback_failed' | 'mint_failed' | 'derived_credential_readback_failed' | 'provenance_rejected'
   | 'identical_call_stall' | 'run_stopped'
+  // Rail 2 (Flash world seeder) host re-attestation outcomes
+  | 'tenant_unattested' | 'tenant_ambiguous' | 'tenant_collision' | 'seeder_claim_unattested' | 'seeder_claims_unparseable'
+  | 'seeder_turns_exhausted' | 'seeder_fault'
 export interface PreconditionUnsynthesizable {
   readonly code: 'precondition_unsynthesizable'; readonly kind: WorldPreconditionKind; readonly precondition: string
   readonly reasonCode: WorldReasonCode; readonly principalId?: string; readonly tenantId?: string; readonly status?: number
@@ -71,12 +81,20 @@ export interface MaterializedDerivedCredential {
   readonly transport: DerivedCredentialTransport; readonly headerName?: string; readonly endpoint: string
   readonly mintedExchangeId: string; readonly valueDigest: string; readonly attestation: 'readback' | 'mint_only'
 }
+/** Real app tenant id (`orgId` / `teamId` / `workspaceId` / slug) attested for a run test principal (secret-free). */
+export interface WorldAppTenant {
+  readonly principalId: string; readonly tenantId: string; readonly appTenantId: string; readonly field?: string
+  readonly exchangeId: string; readonly source: 'readback' | 'flash_seeder'
+}
 export interface WorldSetupExchange { readonly exchangeId: string; readonly arm: 'setup'; readonly method: string; readonly pathTemplate: string; readonly principalId: string; readonly status: number }
 export interface MaterializedWorld {
   readonly empty: boolean; readonly skippedReason?: 'no_manifest' | 'empty_manifest' | 'no_transport' | 'no_test_principals'
   readonly personas: readonly MaterializedPersona[]; readonly canaryDag: readonly CanaryDagNode[]
   readonly derivedCredentials: readonly MaterializedDerivedCredential[]; readonly diagnostics: readonly PreconditionUnsynthesizable[]
   readonly setupExchanges: readonly WorldSetupExchange[]; readonly stopReason: string | null
+  readonly appTenants: readonly WorldAppTenant[]
+  /** Rail 2 outcome (absent => not invoked); `fault` is the sandbox `HelperFaultEvent` when the seeder degraded. */
+  readonly flashSeeder?: { readonly status: FlashWorldSeedResult['status']; readonly turnsUsed: number; readonly fault: FlashWorldSeedResult['fault'] }
 }
 /** Host-private credential handoff (vault adoption); never serialized into `MaterializedWorld`. */
 export interface WorldCredentialSecret {
@@ -91,6 +109,10 @@ export interface DomainStateMaterializerInput {
   readonly mintCanary?: () => string
   /** Vault adoption; returning the assigned capability id binds `cap:<id>` onto the secret's provenance context. */
   readonly onCredential?: (secret: WorldCredentialSecret) => unknown
+  /** Rail 2: the run's turn driver (+ white-box repo). Absent => deterministic Rail 1 only. */
+  readonly flashSeeder?: FlashWorldSeederDeps | null
+  /** Shared persona object ledger; Rail 2 records attested victim objects (id + canary + read/mutate templates) here. */
+  readonly personaLedger?: PersonaObjectLedger | null
 }
 
 const PARAM_SEG_RE = /^(?:\{[^}]+\}|:[A-Za-z_]\w*|\[[^\]]+\])$/
@@ -145,9 +167,6 @@ function credHeaders(cred: Cred | undefined): Record<string, string> {
   const t = cred.transport
   return t.kind === 'bearer' ? { authorization: `Bearer ${cred.value}` } : t.kind === 'cookie' ? { cookie: cred.value } : t.kind === 'header' ? { [t.headerName ?? 'x-api-key']: cred.value } : {}
 }
-const provenanceTransport = (t: GridCapabilityTransport): DerivedCredentialTransport => (t.kind === 'signing_key' ? 'hmac_sign' : t.kind)
-const provenanceKind = (c: MintedCandidate, endpoint: string): DerivedCredentialKind =>
-  c.kind === 'signing_key' ? 'signing_token' : c.kind === 'api_key' ? 'api_key' : c.transport.kind === 'cookie' ? 'session_cookie' : endpoint.toLowerCase().includes('key') ? 'api_key' : 'bearer_token'
 
 /** Stage 0.5: materialize personas, canary child DAGs, and derived credential contexts for the run's test tenants. */
 export async function materializeDomainState(input: DomainStateMaterializerInput): Promise<MaterializedWorld> {
@@ -157,7 +176,8 @@ export async function materializeDomainState(input: DomainStateMaterializerInput
 class WorldBuilder {
   private readonly personas: MaterializedPersona[] = []; private readonly dag: CanaryDagNode[] = []
   private readonly creds: MaterializedDerivedCredential[] = []; private readonly diags: PreconditionUnsynthesizable[] = []
-  private readonly exchanges: WorldSetupExchange[] = []; private readonly sent = new Set<string>()
+  private readonly exchanges: WorldSetupExchange[] = []; private readonly sent = new Set<string>(); private readonly appTenants: WorldAppTenant[] = []
+  private flash: MaterializedWorld['flashSeeder']
   private readonly shapes: Shape[]; private readonly origins: ReadonlySet<string>; private readonly testIds: ReadonlySet<string>
   private readonly actors = new Map<string, Actor>(); private readonly input: DomainStateMaterializerInput; private mutationEpoch = 0; private seq = 0
 
@@ -173,26 +193,52 @@ class WorldBuilder {
     const m = this.input.manifest
     const skipped = !m ? 'no_manifest' : m.roles.length + m.entities.length + m.derivedCredentialEndpoints.length + m.authFactors.length === 0 ? 'empty_manifest'
       : !this.input.transport ? 'no_transport' : this.testIds.size === 0 ? 'no_test_principals' : null
-    if (skipped !== null || !m) return this.result(null, skipped ?? 'no_manifest')
     let stopReason: string | null = null
-    try {
-      await this.attestBasePersonas()
-      await this.synthesizeCustomRoles(m)
-      if (m.authFactors.includes('totp_2fa')) await this.synthesizePreMfa()
-      await this.synthesizeDualOrg()
-      await this.materializeCanaryDags(m)
-      await this.mintDerivedCredentials(m)
-    } catch (err) {
-      if (!(err instanceof WorldStop)) throw err
-      stopReason = err.message
-      this.diag('persona', 'world_builder', 'run_stopped')
+    if (skipped === null && m) {
+      try {
+        await this.attestBasePersonas()
+        await this.synthesizeCustomRoles(m)
+        if (m.authFactors.includes('totp_2fa')) await this.synthesizePreMfa()
+        await this.synthesizeDualOrg()
+        await this.materializeCanaryDags(m)
+        await this.mintDerivedCredentials(m)
+      } catch (err) {
+        if (!(err instanceof WorldStop)) throw err
+        stopReason = err.message
+        this.diag('persona', 'world_builder', 'run_stopped')
+      }
     }
-    return this.result(stopReason)
+    if (stopReason === null) stopReason = await this.runFlashRail()
+    return this.result(stopReason, skipped ?? undefined)
+  }
+
+  /**
+   * Rail 2: invoke the Flash seeder only when Rail 1 left a gap (a test principal without a readback-attested app tenant id,
+   * or zero victim canary objects). Sandboxed: a seeder fault degrades to diagnostics and never blocks the scan.
+   */
+  private async runFlashRail(): Promise<string | null> {
+    const deps = this.input.flashSeeder, transport = this.input.transport
+    if (!deps?.turnDriver || !transport || this.testIds.size === 0) return null
+    const attested = new Set(this.appTenants.map(t => t.principalId)), missing = [...this.testIds].filter(id => !attested.has(id))
+    if (missing.length === 0 && this.dag.length > 0) return null
+    const r = await runFlashWorldSeeder({
+      ...deps, transport, principals: this.input.principals.filter(p => this.testIds.has(p.id)), allowedOrigins: [...this.origins],
+      routes: this.shapes.map(s => s.route), missingTenantPrincipalIds: missing, provenance: this.input.provenance ?? null,
+      personaLedger: this.input.personaLedger ?? null, ...(this.input.onCredential ? { onCredential: this.input.onCredential } : {}),
+      ...(this.input.signal ? { signal: this.input.signal } : {}), ...(this.input.shouldStop ? { shouldStop: this.input.shouldStop } : {}),
+    })
+    for (const t of r.appTenants) if (!attested.has(t.principalId)) this.appTenants.push(t)
+    this.dag.push(...r.canaryNodes); this.creds.push(...r.derivedCredentials); this.diags.push(...r.diagnostics); this.exchanges.push(...r.setupExchanges)
+    this.flash = { status: r.status, turnsUsed: r.turnsUsed, fault: r.fault }
+    return r.stopReason
   }
 
   private result(stopReason: string | null, skippedReason?: MaterializedWorld['skippedReason']): MaterializedWorld {
-    const empty = this.personas.length + this.dag.length + this.creds.length === 0
-    return { empty, ...(skippedReason ? { skippedReason } : {}), personas: this.personas, canaryDag: this.dag, derivedCredentials: this.creds, diagnostics: this.diags, setupExchanges: this.exchanges, stopReason }
+    const empty = this.personas.length + this.dag.length + this.creds.length + this.appTenants.length === 0
+    return {
+      empty, ...(skippedReason ? { skippedReason } : {}), personas: this.personas, canaryDag: this.dag, derivedCredentials: this.creds, diagnostics: this.diags,
+      setupExchanges: this.exchanges, stopReason, appTenants: this.appTenants, ...(this.flash ? { flashSeeder: this.flash } : {}),
+    }
   }
 
   private diag(kind: WorldPreconditionKind, precondition: string, reasonCode: WorldReasonCode, extra: { principalId?: string; tenantId?: string; status?: number } = {}): void {
@@ -278,7 +324,7 @@ class WorldBuilder {
     try {
       return store.registerDerived({
         parentPersona: owner.p.id, parentTenant: owner.p.tenantId, parentRole: role, mintedExchangeId: res.exchangeId, mintedSeq: ++this.seq,
-        kind: provenanceKind(cand, endpoint), transport: provenanceTransport(cand.transport),
+        kind: worldProvenanceKind(cand, endpoint), transport: worldProvenanceTransport(cand.transport),
         ...(cand.transport.kind === 'header' && cand.transport.headerName ? { headerName: cand.transport.headerName } : {}),
         origin, allowedOrigins: [...this.origins], rawSecret: cand.value,
       }).contextId
@@ -294,6 +340,7 @@ class WorldBuilder {
       if (read.ident.role && read.ident.role.toLowerCase() !== p.role.toLowerCase()) { this.diag('persona', `role:${p.role}`, 'role_readback_mismatch', { principalId: p.id, tenantId: p.tenantId }); continue }
       const actor: Actor = { p, appTenant: read.ident.tenantId ?? p.tenantId, ident: read.ident, exchangeId: read.res.exchangeId }
       this.actors.set(p.id, actor)
+      if (read.ident.tenantId) this.appTenants.push({ principalId: p.id, tenantId: p.tenantId, appTenantId: read.ident.tenantId, exchangeId: read.res.exchangeId, source: 'readback' })
       this.personas.push({ personaId: p.id, kind: 'base', ownerPrincipalId: p.id, attestExchangeId: read.res.exchangeId, vector: { role: p.role, tenantId: p.tenantId, tier: p.privilegeTier, authState: 'full', orgs: read.ident.orgs } })
     }
   }
@@ -435,7 +482,7 @@ class WorldBuilder {
       }
       const ctx = this.input.provenance?.resolveByContextId(contextId)
       this.creds.push({
-        contextId, parentPersona: owner.p.id, tenantId, kind: provenanceKind(cand, endpoint), transport: provenanceTransport(cand.transport),
+        contextId, parentPersona: owner.p.id, tenantId, kind: worldProvenanceKind(cand, endpoint), transport: worldProvenanceTransport(cand.transport),
         ...(cand.transport.kind === 'header' && cand.transport.headerName ? { headerName: cand.transport.headerName } : {}),
         endpoint, mintedExchangeId: res.exchangeId, valueDigest: ctx?.valueDigest ?? '', attestation,
       })
@@ -450,6 +497,7 @@ class WorldBuilder {
 export function renderMaterializedWorldDigest(world: MaterializedWorld): string {
   if (world.empty && world.diagnostics.length === 0) return ''
   const lines = ['## Materialized World (Stage 0.5, setup-only — never violation evidence)']
+  for (const t of world.appTenants ?? []) lines.push(`- app-tenant ${t.principalId} ${t.field ?? 'tenant'}=${t.appTenantId} runTenant=${t.tenantId} via ${t.source}`)
   for (const p of world.personas) lines.push(`- persona ${p.personaId} [${p.kind}] role=${p.vector.role} tenant=${p.vector.tenantId} auth=${p.vector.authState}${p.vector.orgs.length > 1 ? ` orgs=${p.vector.orgs.join(',')}` : ''}`)
   for (const n of world.canaryDag) lines.push(`- canary ${n.entity}#${n.resourceId} tenant=${n.tenantId} owner=${n.ownerPrincipalId} depth=${n.depth}${n.parentNodeId ? ` parent=${n.parentNodeId}` : ''} node=${n.nodeId}`)
   for (const c of world.derivedCredentials) lines.push(`- derived ${c.kind} ${c.contextId} parent=${c.parentPersona} tenant=${c.tenantId} via ${c.endpoint}`)
