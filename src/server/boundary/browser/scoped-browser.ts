@@ -24,6 +24,8 @@ import { EgressGateway } from '../egress/gateway.ts'
 import type { EgressLoopbackProxy, LoopbackProxyContextBinding } from '../egress/gateway.ts'
 import { createEgressSanitizer } from '../egress/sanitizer.ts'
 import { alignSeedCookieDomain, filterCookiesForOrigin, originLockInitScript, seededPoolKey, seedStorageInitScript, toPlaywrightSeedCookie } from './session-seed.ts'
+import { installWireTap, isXhrRecord } from './wire-tap.ts'
+import type { WireTapBrokerScope, WireTapDeps, WireTapEvent } from './wire-tap.ts'
 export { filterCookiesForOrigin, originLockInitScript }
 import { redact } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
@@ -424,40 +426,10 @@ const DEFAULT_POOL_ACQUIRE_TIMEOUT_MS = 15_000
 
 const maxBrowserTimeoutMs = 30_000
 const maxDomSnippetChars = 16_384
-/** Per-visit ceiling for captured XHR/fetch JSON bodies used by route-map/navigation discovery. */
-const maxXhrBodyCharsPerVisit = 262_144
-/** Per-response ceiling; route maps and config tables are small, listings can be large. */
-const maxXhrBodyCharsPerRecord = 65_536
 const maxInteractiveActions = 20
-const forbiddenBrowserForwardHeaders = /^(?:authorization|proxy-authorization|cookie|host|content-length|transfer-encoding|connection|accept-encoding|sec-fetch-.*|sec-ch-.*)$/i
 const allowedMethods = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const safeReadOnlyFetchMethods = new Set(['GET', 'HEAD', 'OPTIONS'])
 const unsafeSelectorPattern = /[<>{};`\\]|javascript:/i
-
-/**
- * Capture a bounded, redacted JSON-ish response preview for a same-origin XHR/fetch so discovery can
- * expand route-map/config documents and navigation payloads that are only reachable from the SPA.
- * Only bodies are exposed; request/response headers never enter the browser record.
- */
-function captureXhrJsonBody(input: {
-  exchange: BrokerExchangeResult
-  sameOrigin: boolean
-  secrets: readonly NamedSecret[]
-  budget: { chars: number }
-}): { mediaType?: string; bodyPreview?: string } {
-  const { exchange, sameOrigin, secrets, budget } = input
-  if (!sameOrigin) return {}
-  if (exchange.status < 200 || exchange.status >= 400) return {}
-  if (!exchange.body) return {}
-  const looksStructured = /json/i.test(exchange.mediaType) || /^\s*[{[]/.test(exchange.body.slice(0, 64))
-  if (!looksStructured) return {}
-  if (budget.chars >= maxXhrBodyCharsPerVisit) return {}
-  const limit = Math.max(0, Math.min(maxXhrBodyCharsPerRecord, maxXhrBodyCharsPerVisit - budget.chars))
-  if (limit === 0) return {}
-  const bodyPreview = redact(exchange.body, secrets).slice(0, limit)
-  budget.chars += bodyPreview.length
-  return { mediaType: exchange.mediaType, bodyPreview }
-}
 
 /** Chromium launch hardening shared by every ScopedBrowser context. */
 export interface ChromiumLaunchOptions {
@@ -1386,16 +1358,6 @@ function collectSecrets(req: BrowserVisitRequest, grant: Grant): NamedSecret[] {
   return out
 }
 
-function safeFulfillHeaders(respHeaders: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const [k, v] of Object.entries(respHeaders)) {
-    const lower = k.toLowerCase()
-    if (/^(?:transfer-encoding|content-encoding|content-length|connection|set-cookie)$/.test(lower)) continue
-    out[k] = v
-  }
-  return out
-}
-
 // ---------------------------------------------------------------------------------------------
 // Passive asset-origin scope + read-only GraphQL/RPC POST classification
 // ---------------------------------------------------------------------------------------------
@@ -1441,16 +1403,6 @@ export function isAssetOriginAllowed(origin: string, scope: AssetOriginScope | u
     if (pattern === hostAndPort || pattern === hostOnly) return true
   }
   return false
-}
-
-/** Asset-scoped grant: broker transport still enforces DNS/SSRF/rate limits and audit. */
-function assetScopedGrant(grant: Grant, assetOrigin: string): Grant {
-  return {
-    ...grant,
-    // Never widen the primary grant: the browser only consults this derived grant for a request
-    // already classified as passive asset hydration.
-    canRead: origin => origin === assetOrigin || grant.canRead(origin),
-  }
 }
 
 /** Strip GraphQL string/comment literals so operation keywords can be classified safely. */
@@ -1592,6 +1544,28 @@ export function classifyBrowserHttpRequest(input: {
   return { allowed: false, assetHydration: false, readOnlyGraphql: false, reason: 'tier_too_low' }
 }
 
+/** Canonical classifier + persona resolver injected into the single WireTap (`wire-tap.ts`). */
+const wireTapDeps: WireTapDeps = { classify: classifyBrowserHttpRequest, resolvePersona: resolvePersonaForBrowserRequest }
+
+/** Pooled-visit recording: passive assets are logged as `asset:` rows only; failed primary navigations surface as errors. */
+function recordPooledRequest(state: PooledVisitState, rec: BrowserXhrRecord, ev: WireTapEvent): void {
+  if (ev.assetHydration) {
+    if (ev.exchange && state.allRequests.length < 200) {
+      state.allRequests.push({ method: rec.method, url: `asset:${ev.url.origin}${ev.url.pathname}`, origin: rec.origin, resourceType: rec.resourceType, status: rec.status })
+    }
+    return
+  }
+  if (!ev.exchange) {
+    if (rec.resourceType === 'document' && ev.url.href === state.targetHref && state.primaryNavigationError === null) state.primaryNavigationError = ev.error
+  } else {
+    state.exchanges.push(ev.exchange)
+    const recordedId = state.onExchange?.(ev.exchange)
+    if (typeof recordedId === 'string' && recordedId) state.exchangeIds.push(recordedId)
+  }
+  if (state.allRequests.length < 200) state.allRequests.push(rec)
+  if (ev.exchange && isXhrRecord(rec)) state.xhrRequests.push(rec)
+}
+
 /** Distinct, nested unmatched paths used to calibrate per-origin SPA catch-alls. */
 export function buildSoft404ProbePaths(count = 3): string[] {
   const n = Math.max(1, Math.min(6, count))
@@ -1605,36 +1579,6 @@ export function buildSoft404ProbePaths(count = 3): string[] {
     `/static/.kovo-cal-${token}/absent.json`,
   ]
   return bases.slice(0, n)
-}
-
-/**
- * Mirror non-HttpOnly session-jar cookies into the Playwright context so SPA JS
- * (`document.cookie`, Axios XSRF double-submit) observes the same values that the
- * broker sends on the wire. Values never leave the browser process or enter results.
- */
-async function mirrorJarCookies(
-  context: PlaywrightContext | undefined,
-  broker: RequestBroker,
-  scope: { session?: string; persona?: string; runId?: string; assignmentId?: string; sessionGroupRole?: string },
-  origin: string,
-  mirroredSecrets?: NamedSecret[],
-): Promise<void> {
-  if (!context?.addCookies) return
-  try {
-    const cookies = broker.sessionCookiesForBrowser(scope, origin)
-    if (cookies.length === 0) return
-    if (mirroredSecrets) {
-      for (const cookie of cookies) {
-        if (cookie.value && cookie.value.length >= 6) {
-          mirroredSecrets.push({ value: cookie.value, placeholder: `[redacted:cookie:${cookie.name}]` })
-        }
-      }
-    }
-    const seeded = cookies.flatMap(cookie => toPlaywrightSeedCookie({ ...alignSeedCookieDomain(cookie, origin), httpOnly: false }, origin) ?? [])
-    if (seeded.length) await context.addCookies(seeded)
-  } catch {
-    // Best-effort mirroring: a cookie that Playwright rejects must never fail a visit.
-  }
 }
 
 /** Collects secret material seeded into a browser context so EgressSanitizer scrubs every field (H-8). */
@@ -1764,6 +1708,8 @@ interface PooledVisitState {
   blockedOrigins: Set<string>
   consoleMessages: Array<{ type: 'error' | 'warning'; text: string }>
   primaryNavigationError: unknown | null
+  /** `readOnlyPrivileged` WireTap guard (Tier <= 1 read-only persona exploration); the requested navigation is exempt. */
+  readOnlyPrivileged: { primaryHref: string } | null
   onExchange?: (exchange: BrokerExchangeResult) => string | void
   signal?: AbortSignal
 }
@@ -2802,128 +2748,20 @@ export class ScopedBrowser implements AsyncDisposable {
       })
       if (storageSeed) await context.addInitScript(storageSeed)
 
-      await context.route('**/*', async route => {
-        const state = runtime.active
-        const activeGrant = runtime.activeGrant
-        if (!state || !activeGrant) {
-          await route.abort('blockedbyclient').catch(() => undefined)
-          return
-        }
-        const request = route.request()
-        const rawUrl = request.url()
-        if (rawUrl.startsWith('about:') || rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) {
-          await route.fulfill({ status: 200, contentType: 'text/plain', body: '' }).catch(() => undefined)
-          return
-        }
-        const method = request.method().toUpperCase()
-        const decision = classifyBrowserHttpRequest({
-          method,
-          url: rawUrl,
-          body: request.postData(),
-          tier: state.tier,
-          canRead: origin => activeGrant.canRead(origin),
-          allowLocalLab: runtime.activeAllowLocalLab,
-          assetScope: state.assetScope,
-          scopePolicy: activeGrant.scopePolicy,
-        })
-        if (!decision.allowed) {
-          try { state.blockedOrigins.add(new URL(rawUrl).origin) } catch { /* ignore */ }
-          try { activeGrant.audit('denied', new URL(rawUrl).origin) } catch { /* ignore */ }
-          await route.abort('blockedbyclient').catch(() => undefined)
-          return
-        }
-        let parsedUrl: URL
-        try { parsedUrl = new URL(rawUrl) } catch {
-          await route.abort('blockedbyclient').catch(() => undefined)
-          return
-        }
-        const rawRequestHeaders = request.headers()
-        const forwardedHeaders: Record<string, string> = {}
-        for (const [k, v] of Object.entries(rawRequestHeaders)) {
-          if (forbiddenBrowserForwardHeaders.test(k)) continue
-          forwardedHeaders[k] = v
-        }
-        const resourceType = request.resourceType()
-        const personaForRequest = resolvePersonaForBrowserRequest({
-          persona: state.persona,
-          pageOrigin: state.origin,
-          targetOrigin: parsedUrl.origin,
-          grant: activeGrant,
-          assetHydration: Boolean(decision.assetHydration),
-          resourceType,
-          requestHeaders: rawRequestHeaders,
-          validatedFetch: state.validatedFetch,
-        })
-        try {
-          const exchange = await this.broker.executeHttp({
-            origin: parsedUrl.origin,
-            method: method as 'GET' | 'HEAD' | 'OPTIONS' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
-            pathAndQuery: parsedUrl.pathname + parsedUrl.search,
-            headers: forwardedHeaders,
-            body: request.postData() ?? undefined,
-            ...(personaForRequest ? { persona: personaForRequest } : {}),
-            ...(state.session ? { session: state.session } : {}),
-            ...(state.sessionGroupRole ? { sessionGroupRole: state.sessionGroupRole as 'setup' | 'control' | 'probe' | 'cleanup' } : {}),
-            ...(state.csrfBind ? { csrfBind: state.csrfBind } : {}),
-            ...(state.runId ? { runId: state.runId } : {}),
-            ...(state.assignmentId ? { assignmentId: state.assignmentId } : {}),
-            ...(state.traceId ? { traceId: state.traceId } : {}),
-            followRedirects: true,
-            secrets: state.secrets,
-            timeoutMs: Math.max(2_000, 20_000),
-          }, decision.assetHydration ? assetScopedGrant(activeGrant, parsedUrl.origin) : activeGrant, state.signal ?? AbortSignal.timeout(25_000))
-          if (!decision.assetHydration) {
-            state.exchanges.push(exchange)
-            const recordedId = state.onExchange?.(exchange)
-            if (typeof recordedId === 'string' && recordedId) state.exchangeIds.push(recordedId)
-            await mirrorJarCookies(runtime.context, this.broker, {
-              ...(personaForRequest ? { persona: personaForRequest } : {}),
-              ...(state.session ? { session: state.session } : {}),
-              ...(state.runId ? { runId: state.runId } : {}),
-              ...(state.assignmentId ? { assignmentId: state.assignmentId } : {}),
-              ...(state.sessionGroupRole ? { sessionGroupRole: state.sessionGroupRole } : {}),
-            }, parsedUrl.origin, state.secrets)
-            const reqRecord: BrowserXhrRecord = {
-              method,
-              url: redact(parsedUrl.href, state.secrets),
-              origin: parsedUrl.origin,
-              resourceType,
-              status: exchange.status,
-              ...((resourceType === 'xhr' || resourceType === 'fetch')
-                ? captureXhrJsonBody({ exchange, sameOrigin: parsedUrl.origin === state.origin, secrets: state.secrets, budget: state.xhrBodyBudget })
-                : {}),
-            }
-            if (state.allRequests.length < 200) state.allRequests.push(reqRecord)
-            if (resourceType === 'xhr' || resourceType === 'fetch') state.xhrRequests.push(reqRecord)
-          } else if (state.allRequests.length < 200) {
-            state.allRequests.push({
-              method,
-              url: `asset:${parsedUrl.origin}${parsedUrl.pathname}`,
-              origin: parsedUrl.origin,
-              resourceType,
-              status: exchange.status,
-            })
-          }
-          await route.fulfill({
-            status: exchange.status,
-            headers: safeFulfillHeaders(exchange.respHeaders),
-            contentType: exchange.mediaType === 'unknown' ? 'application/octet-stream' : exchange.mediaType,
-            body: exchange.body,
-          }).catch(() => undefined)
-        } catch (err) {
-          if (!decision.assetHydration && resourceType === 'document' && parsedUrl.href === state.targetHref && state.primaryNavigationError === null) {
-            state.primaryNavigationError = err
-          }
-          if (!decision.assetHydration && state.allRequests.length < 200) {
-            state.allRequests.push({
-              method,
-              url: redact(parsedUrl.href, state.secrets),
-              origin: parsedUrl.origin,
-              resourceType,
-              status: null,
-            })
-          }
-          await route.abort('blockedbyclient').catch(() => undefined)
+      await installWireTap(context, wireTapDeps, () => {
+        const state = runtime.active, grant = runtime.activeGrant
+        if (!state || !grant) return null
+        return {
+          broker: this.broker, grant, tier: state.tier, allowLocalLab: runtime.activeAllowLocalLab, assetScope: state.assetScope,
+          pageOrigin: state.origin, persona: state.persona, validatedFetch: state.validatedFetch,
+          brokerScope: {
+            session: state.session, sessionGroupRole: state.sessionGroupRole as WireTapBrokerScope['sessionGroupRole'], csrfBind: state.csrfBind,
+            runId: state.runId, assignmentId: state.assignmentId, traceId: state.traceId,
+          },
+          secrets: state.secrets, timeoutMs: 20_000, signal: state.signal ?? AbortSignal.timeout(25_000), xhrBodyBudget: state.xhrBodyBudget,
+          readOnlyPrivileged: state.readOnlyPrivileged,
+          onDenied: origin => { state.blockedOrigins.add(origin) },
+          onRecord: (rec, ev) => recordPooledRequest(state, rec, ev),
         }
       })
 
@@ -3073,6 +2911,7 @@ export class ScopedBrowser implements AsyncDisposable {
         blockedOrigins: new Set(),
         consoleMessages: [],
         primaryNavigationError: null,
+        readOnlyPrivileged: tier <= 1 && req.readOnlyMode !== false ? { primaryHref: targetUrl.href } : null,
         ...(req.onExchange ? { onExchange: req.onExchange } : {}),
         signal: deadline,
       }
@@ -3452,129 +3291,25 @@ export class ScopedBrowser implements AsyncDisposable {
 
       // 100% network interception: every document, script, stylesheet, iframe, XHR, fetch, image, and redirect
       // is routed strictly through RequestBroker or aborted with blockedbyclient. Zero direct network egress!
-      await context.route('**/*', async route => {
-        const request = route.request()
-        const rawUrl = request.url()
-        if (rawUrl.startsWith('about:') || rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) {
-          await route.fulfill({ status: 200, contentType: 'text/plain', body: '' }).catch(() => undefined)
-          return
-        }
-
-        let parsedUrl: URL
-        try {
-          parsedUrl = new URL(rawUrl)
-        } catch {
-          await route.abort('blockedbyclient').catch(() => undefined)
-          return
-        }
-
-        const method = request.method().toUpperCase()
-        const decision = classifyBrowserHttpRequest({
-          method,
-          url: rawUrl,
-          body: request.postData(),
-          tier,
-          canRead: origin => grant.canRead(origin),
-          allowLocalLab,
-          assetScope: this.assetScopeFor(req),
-          scopePolicy: grant.scopePolicy,
-        })
-        if (!decision.allowed) {
-          blockedOrigins.add(parsedUrl.origin)
-          grant.audit('denied', parsedUrl.origin)
-          await route.abort('blockedbyclient').catch(() => undefined)
-          return
-        }
-
-        const rawRequestHeaders = request.headers()
-        const forwardedHeaders: Record<string, string> = {}
-        for (const [k, v] of Object.entries(rawRequestHeaders)) {
-          if (forbiddenBrowserForwardHeaders.test(k)) continue
-          forwardedHeaders[k] = v
-        }
-
-        const resourceType = request.resourceType()
-        const personaForRequest = resolvePersonaForBrowserRequest({
-          persona: req.persona,
-          pageOrigin: initialOrigin,
-          targetOrigin: parsedUrl.origin,
-          grant,
-          assetHydration: Boolean(decision.assetHydration),
-          resourceType,
-          requestHeaders: rawRequestHeaders,
-          validatedFetch,
-        })
-
-        try {
-          const exchange = await this.broker.executeHttp({
-            origin: parsedUrl.origin,
-            method: method as 'GET' | 'HEAD' | 'OPTIONS' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
-            pathAndQuery: parsedUrl.pathname + parsedUrl.search,
-            headers: forwardedHeaders,
-            body: request.postData() ?? undefined,
-            ...(personaForRequest ? { persona: personaForRequest } : {}),
-            ...(req.session ? { session: req.session } : {}),
-            ...(req.sessionGroupRole ? { sessionGroupRole: req.sessionGroupRole } : {}),
-            ...(req.csrfBind ? { csrfBind: req.csrfBind } : {}),
-            ...(req.runId ? { runId: req.runId } : {}),
-            ...(req.assignmentId ? { assignmentId: req.assignmentId } : {}),
-            ...(req.traceId ? { traceId: req.traceId } : {}),
-            followRedirects: true,
-            secrets,
-            timeoutMs: Math.max(2_000, timeoutMs - (Date.now() - started)),
-          }, decision.assetHydration ? assetScopedGrant(grant, parsedUrl.origin) : grant, deadline)
-
-          if (!decision.assetHydration) {
-            exchanges.push(exchange)
-            const recordedId = req.onExchange?.(exchange)
+      await installWireTap(context, wireTapDeps, () => ({
+        broker: this.broker, grant, tier, allowLocalLab, assetScope: this.assetScopeFor(req), pageOrigin: initialOrigin, persona: req.persona, validatedFetch,
+        brokerScope: { session: req.session, sessionGroupRole: req.sessionGroupRole, csrfBind: req.csrfBind, runId: req.runId, assignmentId: req.assignmentId, traceId: req.traceId },
+        secrets, timeoutMs: Math.max(2_000, timeoutMs - (Date.now() - started)), signal: deadline, xhrBodyBudget,
+        readOnlyPrivileged: tier <= 1 && req.readOnlyMode !== false ? { primaryHref: targetUrl.href } : null,
+        onDenied: origin => { blockedOrigins.add(origin) },
+        onRecord: (rec, ev) => {
+          if (ev.exchange && !ev.assetHydration) {
+            exchanges.push(ev.exchange)
+            const recordedId = req.onExchange?.(ev.exchange)
             if (typeof recordedId === 'string' && recordedId) exchangeIds.push(recordedId)
-            await mirrorJarCookies(context, this.broker, {
-              ...(personaForRequest ? { persona: personaForRequest } : {}),
-              session: req.session,
-              runId: req.runId,
-              assignmentId: req.assignmentId,
-              sessionGroupRole: req.sessionGroupRole,
-            }, parsedUrl.origin, secrets)
           }
-
-          const reqRecord: BrowserXhrRecord = {
-            method,
-            url: redact(parsedUrl.href, secrets),
-            origin: parsedUrl.origin,
-            resourceType,
-            status: exchange.status,
-            ...((resourceType === 'xhr' || resourceType === 'fetch')
-              ? captureXhrJsonBody({ exchange, sameOrigin: parsedUrl.origin === initialOrigin, secrets, budget: xhrBodyBudget })
-              : {}),
+          if (allRequests.length < 150) allRequests.push(rec)
+          if ((!ev.exchange || !ev.assetHydration) && isXhrRecord(rec)) {
+            xhrRequests.push(rec)
+            for (const notify of xhrWaiters) notify(rec)
           }
-          if (allRequests.length < 150) allRequests.push(reqRecord)
-          if (!decision.assetHydration && (resourceType === 'xhr' || resourceType === 'fetch')) {
-            xhrRequests.push(reqRecord)
-            for (const notify of xhrWaiters) notify(reqRecord)
-          }
-
-          await route.fulfill({
-            status: exchange.status,
-            headers: safeFulfillHeaders(exchange.respHeaders),
-            contentType: exchange.mediaType === 'unknown' ? 'application/octet-stream' : exchange.mediaType,
-            body: exchange.body,
-          }).catch(() => undefined)
-        } catch {
-          const failedRecord: BrowserXhrRecord = {
-            method,
-            url: redact(parsedUrl.href, secrets),
-            origin: parsedUrl.origin,
-            resourceType,
-            status: null,
-          }
-          if (allRequests.length < 150) allRequests.push(failedRecord)
-          if (resourceType === 'xhr' || resourceType === 'fetch') {
-            xhrRequests.push(failedRecord)
-            for (const notify of xhrWaiters) notify(failedRecord)
-          }
-          await route.abort('blockedbyclient').catch(() => undefined)
-        }
-      })
+        },
+      }))
 
       page = await context.newPage()
       // C-8: Register host-minted isolated callback binding on the page before navigation.
@@ -4309,135 +4044,35 @@ export class ScopedBrowser implements AsyncDisposable {
             sinkHookInstalled = true
           }
 
-          await context.route('**/*', async route => {
-            const request = route.request()
-            const rawUrl = request.url()
-            if (rawUrl.startsWith('about:') || rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) {
-              await route.fulfill({ status: 200, contentType: 'text/plain', body: '' }).catch(() => undefined)
-              return
-            }
-
-            let parsedUrl: URL
-            try {
-              parsedUrl = new URL(rawUrl)
-            } catch {
-              await route.abort('blockedbyclient').catch(() => undefined)
-              return
-            }
-
-            const method = request.method().toUpperCase()
-            // H9: Route runBrowserSession requests through the canonical `classifyBrowserHttpRequest`
-            // classifier so `grant.scopePolicy` (`prod_readonly`, `staging_denylist`, origin roles) is enforced.
-            const decision = classifyBrowserHttpRequest({
-              method,
-              url: rawUrl,
-              body: request.postData(),
-              tier,
-              canRead: origin => grant.canRead(origin),
-              allowLocalLab,
-              assetScope: this.assetScopeFor({}),
-              scopePolicy: grant.scopePolicy,
-            })
-            if (!decision.allowed) {
-              stepBlockedOrigins.add(parsedUrl.origin)
-              grant.audit('denied', parsedUrl.origin)
-              await route.abort('blockedbyclient').catch(() => undefined)
-              return
-            }
-
-            const rawRequestHeaders = request.headers()
-            const forwardedHeaders: Record<string, string> = {}
-            for (const [k, v] of Object.entries(rawRequestHeaders)) {
-              if (forbiddenBrowserForwardHeaders.test(k)) continue
-              forwardedHeaders[k] = v
-            }
-
+          const currentStepSecrets = (): NamedSecret[] => [
+            ...(grant.personas ? personaSecrets(grant.personas) : []),
+            ...(grant.secrets ?? []),
+            ...(activeStep?.step.secrets ?? []),
+            ...this.broker.getRegisteredSecrets(),
+          ]
+          await installWireTap(context, wireTapDeps, () => {
             const cur = activeStep
-            const resourceType = request.resourceType()
-            const personaForRequest = resolvePersonaForBrowserRequest({
-              persona: cur.step.persona,
-              pageOrigin: cur.origin,
-              targetOrigin: parsedUrl.origin,
-              grant,
-              assetHydration: Boolean(decision.assetHydration),
-              resourceType,
-              requestHeaders: rawRequestHeaders,
+            return {
+              broker: this.broker, grant, tier, allowLocalLab, assetScope: this.assetScopeFor({}), pageOrigin: cur.origin, persona: cur.step.persona,
               validatedFetch: cur.validatedFetch,
-            })
-
-            const routeSecrets = [
-              ...(grant.personas ? personaSecrets(grant.personas) : []),
-              ...(grant.secrets ?? []),
-              ...(cur.step.secrets ?? []),
-              ...this.broker.getRegisteredSecrets(),
-            ]
-
-            try {
-              const exchange = await this.broker.executeHttp({
-                origin: parsedUrl.origin,
-                method: method as 'GET' | 'HEAD' | 'OPTIONS' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
-                pathAndQuery: parsedUrl.pathname + parsedUrl.search,
-                headers: forwardedHeaders,
-                body: request.postData() ?? undefined,
-                persona: personaForRequest,
-                session: cur.step.session ?? sessionId,
-                sessionGroupRole: cur.step.role,
-                csrfBind: cur.step.csrfBind,
-                runId: cur.step.runId,
-                assignmentId: cur.step.assignmentId,
-                traceId: cur.step.traceId,
-                followRedirects: true,
-                secrets: routeSecrets,
-                timeoutMs: maxBrowserTimeoutMs,
-              }, decision.assetHydration ? assetScopedGrant(grant, parsedUrl.origin) : grant, deadline)
-
-              stepExchanges.push(exchange)
-              const recordedId = cur.step.onExchange?.(exchange)
-              if (typeof recordedId === 'string' && recordedId) stepExchangeIds.push(recordedId)
-              await mirrorJarCookies(context, this.broker, {
-                ...(personaForRequest ? { persona: personaForRequest } : {}),
-                session: cur.step.session ?? sessionId,
-                runId: cur.step.runId,
-                assignmentId: cur.step.assignmentId,
-                sessionGroupRole: cur.step.role,
-              }, parsedUrl.origin, stepSecrets)
-
-              const reqRecord: BrowserXhrRecord = {
-                method,
-                url: redact(parsedUrl.href, routeSecrets),
-                origin: parsedUrl.origin,
-                resourceType,
-                status: exchange.status,
-                ...((resourceType === 'xhr' || resourceType === 'fetch')
-                  ? captureXhrJsonBody({ exchange, sameOrigin: parsedUrl.origin === cur.origin, secrets: routeSecrets, budget: stepXhrBodyBudget })
-                  : {}),
-              }
-              if (stepAllRequests.length < 150) stepAllRequests.push(reqRecord)
-              if (resourceType === 'xhr' || resourceType === 'fetch') {
-                stepXhrRequests.push(reqRecord)
-                for (const notify of [...xhrWaiters]) notify(reqRecord)
-              }
-
-              await route.fulfill({
-                status: exchange.status,
-                headers: safeFulfillHeaders(exchange.respHeaders),
-                contentType: exchange.mediaType === 'unknown' ? 'application/octet-stream' : exchange.mediaType,
-                body: exchange.body,
-              }).catch(() => undefined)
-            } catch {
-              const failedRecord: BrowserXhrRecord = {
-                method,
-                url: redact(parsedUrl.href, routeSecrets),
-                origin: parsedUrl.origin,
-                resourceType,
-                status: null,
-              }
-              if (stepAllRequests.length < 150) stepAllRequests.push(failedRecord)
-              if (resourceType === 'xhr' || resourceType === 'fetch') {
-                stepXhrRequests.push(failedRecord)
-                for (const notify of [...xhrWaiters]) notify(failedRecord)
-              }
-              await route.abort('blockedbyclient').catch(() => undefined)
+              brokerScope: {
+                session: cur.step.session ?? sessionId, sessionGroupRole: cur.step.role, csrfBind: cur.step.csrfBind,
+                runId: cur.step.runId, assignmentId: cur.step.assignmentId, traceId: cur.step.traceId,
+              },
+              secrets: currentStepSecrets(), jarSecrets: stepSecrets, timeoutMs: maxBrowserTimeoutMs, signal: deadline, xhrBodyBudget: stepXhrBodyBudget,
+              onDenied: origin => { stepBlockedOrigins.add(origin) },
+              onRecord: (rec, ev) => {
+                if (ev.exchange) {
+                  stepExchanges.push(ev.exchange)
+                  const recordedId = cur.step.onExchange?.(ev.exchange)
+                  if (typeof recordedId === 'string' && recordedId) stepExchangeIds.push(recordedId)
+                }
+                if (stepAllRequests.length < 150) stepAllRequests.push(rec)
+                if (isXhrRecord(rec)) {
+                  stepXhrRequests.push(rec)
+                  for (const notify of [...xhrWaiters]) notify(rec)
+                }
+              },
             }
           })
 
@@ -4449,12 +4084,6 @@ export class ScopedBrowser implements AsyncDisposable {
               return activeStepAttestor.handleBindingCall(source, rawNonce, rawSink)
             })
           }
-          const currentStepSecrets = (): NamedSecret[] => [
-            ...(grant.personas ? personaSecrets(grant.personas) : []),
-            ...(grant.secrets ?? []),
-            ...(activeStep?.step.secrets ?? []),
-            ...this.broker.getRegisteredSecrets(),
-          ]
           page.on('console', msg => {
             const type = msg.type()
             if ((type === 'error' || type === 'warning') && stepConsoleMessages.length < 50) {

@@ -1,4 +1,4 @@
-import { createHmac, sign as cryptoSign, timingSafeEqual, verify as cryptoVerify } from 'node:crypto'
+import { createHash, createHmac, sign as cryptoSign, timingSafeEqual, verify as cryptoVerify } from 'node:crypto'
 import type { KeyLike } from 'node:crypto'
 
 /**
@@ -1523,18 +1523,11 @@ export function isVerifiedReadOnlyGraphqlQuery(
   if (!trimmed || trimmed.length > MAX_GRAPHQL_READONLY_BODY_CHARS) return false
 
   // H-3 / R3-H-1(b): deny method overrides or override-risk bodies on GraphQL reads.
-  const override = detectMethodOverride({
-    method: options?.method ?? 'POST',
-    pathAndQuery,
-    headers,
-    body,
-  })
+  const override = detectMethodOverride({ method: options?.method ?? 'POST', pathAndQuery, headers, body })
   if (override.hasOverrideRisk) return false
 
   if (options?.confirmedEndpoints !== undefined) {
-    if (!matchesConfirmedGraphqlEndpoint(pathAndQuery, options.confirmedEndpoints, options.origin)) {
-      return false
-    }
+    if (!matchesConfirmedGraphqlEndpoint(pathAndQuery, options.confirmedEndpoints, options.origin)) return false
   } else if (options?.requireConfirmedEndpoint) {
     return false
   } else if (!isGraphqlEndpointPath(pathAndQuery)) {
@@ -1542,9 +1535,7 @@ export function isVerifiedReadOnlyGraphqlQuery(
   }
 
   // H-3: reject duplicate content-type or content-encoding headers.
-  if (hasDuplicateHeader(headers, 'content-type') || hasDuplicateHeader(headers, 'content-encoding')) {
-    return false
-  }
+  if (hasDuplicateHeader(headers, 'content-type') || hasDuplicateHeader(headers, 'content-encoding')) return false
 
   const contentEncoding = headerValue(headers, 'content-encoding').trim()
   if (contentEncoding && !/^identity$/i.test(contentEncoding)) return false
@@ -1558,11 +1549,7 @@ export function isVerifiedReadOnlyGraphqlQuery(
     return isStrictReadOnlyGraphqlDocument(trimmed)
   }
 
-  const isJsonOrUnspecified =
-    !mediaType ||
-    mediaType === 'application/json' ||
-    mediaType === 'application/graphql+json' ||
-    /^application\/[a-z0-9.+-]+\+json$/i.test(mediaType)
+  const isJsonOrUnspecified = !mediaType || mediaType === 'application/json' || mediaType === 'application/graphql+json' || /^application\/[a-z0-9.+-]+\+json$/i.test(mediaType)
   if (!isJsonOrUnspecified) return false
 
   if (trimmed.startsWith('{')) {
@@ -1573,24 +1560,14 @@ export function isVerifiedReadOnlyGraphqlQuery(
     if (!keys.every(key => graphqlEnvelopeKeys.has(key))) return false
     const document = envelope.query
     if (typeof document !== 'string' || !document.trim()) return false
-    if (
-      envelope.operationName !== undefined &&
-      envelope.operationName !== null &&
-      typeof envelope.operationName !== 'string'
-    ) {
-      return false
-    }
-    if (
-      envelope.variables !== undefined &&
-      envelope.variables !== null &&
-      (typeof envelope.variables !== 'object' || Array.isArray(envelope.variables))
-    ) {
-      return false
-    }
+    if (envelope.operationName !== undefined && envelope.operationName !== null && typeof envelope.operationName !== 'string') return false
+    if (envelope.variables !== undefined && envelope.variables !== null && (typeof envelope.variables !== 'object' || Array.isArray(envelope.variables))) return false
     if (envelope.extensions !== undefined && envelope.extensions !== null) {
       if (typeof envelope.extensions !== 'object' || Array.isArray(envelope.extensions)) return false
-      // Reject non-empty extensions (e.g. persistedQuery / APQ hashes that can resolve to mutations).
-      if (Object.keys(envelope.extensions as Record<string, unknown>).length > 0) return false
+      // Reject non-empty extensions (e.g. persistedQuery / APQ hashes that can resolve to mutations) unless the only
+      // extension is an APQ registration whose sha256 is bound to THIS document (the server then executes this text).
+      const ext = envelope.extensions as Record<string, unknown>
+      if (Object.keys(ext).length > 0 && !isDocumentBoundApqExtension(ext, document)) return false
     }
     const expectedOp = typeof envelope.operationName === 'string' ? envelope.operationName : null
     return isStrictReadOnlyGraphqlDocument(document, expectedOp)
@@ -1600,14 +1577,82 @@ export function isVerifiedReadOnlyGraphqlQuery(
   return isStrictReadOnlyGraphqlDocument(trimmed)
 }
 
+// C14: Apollo APQ (automatic persisted queries) Tier-1 negotiation + read-only privileged exploration guard.
+const APQ_HASH_RE = /^[0-9a-f]{64}$/i
+function apqPersistedQuery(ext: unknown): Record<string, unknown> | null {
+  if (!ext || typeof ext !== 'object' || Array.isArray(ext)) return null
+  const keys = Object.keys(ext), pq = (ext as Record<string, unknown>).persistedQuery
+  if (keys.length !== 1 || keys[0] !== 'persistedQuery' || !pq || typeof pq !== 'object' || Array.isArray(pq)) return null
+  const rec = pq as Record<string, unknown>
+  const ok = Object.keys(rec).every(k => k === 'version' || k === 'sha256Hash') && rec.version === 1
+  return ok && typeof rec.sha256Hash === 'string' && APQ_HASH_RE.test(rec.sha256Hash) ? rec : null
+}
+function isDocumentBoundApqExtension(ext: unknown, document: string): boolean {
+  const pq = apqPersistedQuery(ext)
+  return pq !== null && String(pq.sha256Hash).toLowerCase() === createHash('sha256').update(document).digest('hex')
+}
+
+export type ApqTier1Negotiation = { readonly kind: 'not_apq' } | { readonly kind: 'negotiate' | 'pass'; readonly sha256Hash: string }
+
+/**
+ * Classify a hash-only Apollo APQ request (no `query` text, only `extensions.persistedQuery`) at Tier <= 1. The
+ * hash can resolve server-side to ANY operation (including mutations), so it is never sent blind: `negotiate` =
+ * answer locally with `PersistedQueryNotFound` so Apollo re-sends the full document for the strict read-only
+ * parser; `pass` = the hash is in the host's bundle-verified read-only query set. Everything else is `not_apq`.
+ */
+export function classifyApqTier1Negotiation(input: {
+  method: string; pathAndQuery: string; body?: string | null; tier: number; verifiedReadOnlyHashes?: ReadonlySet<string>
+}): ApqTier1Negotiation {
+  const method = input.method.toUpperCase()
+  if (input.tier > 1 || (method !== 'GET' && method !== 'POST')) return { kind: 'not_apq' }
+  let envelope: Record<string, unknown> | undefined
+  if (method === 'POST') envelope = parseStrictJsonObject((input.body ?? '').trim())
+  else {
+    const q = input.pathAndQuery.indexOf('?'), params = new URLSearchParams(q >= 0 ? input.pathAndQuery.slice(q + 1).split('#')[0] : '')
+    const ext = params.get('extensions')
+    envelope = ext === null ? undefined : { ...Object.fromEntries(params), extensions: parseStrictJsonObject(ext) }
+  }
+  if (!envelope || Object.keys(envelope).some(k => !graphqlEnvelopeKeys.has(k))) return { kind: 'not_apq' }
+  if (typeof envelope.query === 'string' && envelope.query.trim()) return { kind: 'not_apq' }
+  const pq = apqPersistedQuery(envelope.extensions)
+  if (!pq) return { kind: 'not_apq' }
+  const sha256Hash = String(pq.sha256Hash).toLowerCase()
+  return { kind: input.verifiedReadOnlyHashes?.has(sha256Hash) ? 'pass' : 'negotiate', sha256Hash }
+}
+
+const STATIC_ASSET_PATH_RE = /\.(?:css|js|mjs|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|otf)$/i
+const PRIVILEGED_SIDE_EFFECT_TOKENS = new Set(['logout', 'signout', 'logoff', 'delete', 'remove', 'revoke', 'reset', 'impersonate', 'impersonation'])
+export type ReadOnlyPrivilegedReason = 'privileged_mutation' | 'privileged_side_effect_get'
+
+/** True when a path/query names a session- or state-destroying action (`/logout`, `?action=delete`, `revokeToken`). */
+function hasPrivilegedSideEffectToken(pathAndQuery: string): boolean {
+  let decoded = pathAndQuery
+  try { decoded = decodeURIComponent(pathAndQuery) } catch { /* keep raw */ }
+  if (STATIC_ASSET_PATH_RE.test(decoded.split(/[?#]/, 1)[0]!)) return false
+  const tokens = decoded.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+  return tokens.some((t, i) => PRIVILEGED_SIDE_EFFECT_TOKENS.has(t) || ((t === 'log' || t === 'sign') && tokens[i + 1] === 'out'))
+}
+
+/**
+ * `readOnlyPrivileged` guard for persona-backed (privileged) read-only exploration: permits idempotent reads
+ * (safe methods, or a body operation the Operation IR decoded as read-only) and denies + records mutations,
+ * method-override carriers, and side-effecting GETs that would destroy the session or state.
+ */
+export function evaluateReadOnlyPrivilegedGuard(input: {
+  method: string; pathAndQuery: string; body?: string | null; headers?: Record<string, string>; readOperation: boolean
+}): { readonly allowed: boolean; readonly reason: ReadOnlyPrivilegedReason | null } {
+  const override = detectMethodOverride({ method: input.method, pathAndQuery: input.pathAndQuery, headers: input.headers, body: input.body })
+  if (override.hasOverrideRisk || (!isReadOnlyHttpMethod(override.effectiveMethod, input.body) && !input.readOperation)) {
+    return { allowed: false, reason: 'privileged_mutation' }
+  }
+  if (hasPrivilegedSideEffectToken(input.pathAndQuery)) return { allowed: false, reason: 'privileged_side_effect_get' }
+  return { allowed: true, reason: null }
+}
+
 const authTokenPath = /(?:^|\/)(?:oauth2?\/token|token|connect\/token|auth\/token|\.well-known\/openid-configuration)(?:$|\/|\?)/i
 
 /** Narrow auth-origin allowance: OIDC/OAuth token exchange (form POST) and discovery GET. */
-export function isAuthTokenExchangeRequest(
-  pathAndQuery: string,
-  method: string,
-  headers?: Record<string, string | string[] | undefined>,
-): boolean {
+export function isAuthTokenExchangeRequest(pathAndQuery: string, method: string, headers?: Record<string, string | string[] | undefined>): boolean {
   const canonical = canonicalPathAndQuery(pathAndQuery)
   if (canonical === null || !authTokenPath.test(canonical)) return false
   const upper = method.toUpperCase()
@@ -1638,10 +1683,7 @@ export function isRouteDenylisted(policy: ScopePolicy, pathAndQuery: string): bo
   return false
 }
 
-function stripHostInjectedBodyFieldsForTagCheck(
-  body: string | null | undefined,
-  headers?: Record<string, string | string[] | undefined>,
-): string {
+function stripHostInjectedBodyFieldsForTagCheck(body: string | null | undefined, headers?: Record<string, string | string[] | undefined>): string {
   if (typeof body !== 'string' || body.length === 0) return ''
   // Fail closed: over-cap bodies cannot safely prove isolation on derived staging.
   if (body.length > MAX_OVERRIDE_BODY_SCAN_CHARS) return ''
@@ -1697,18 +1739,13 @@ export function requestCarriesTenantTag(
   if (!tag) return false
   const ignoreHostInjectedHeaders = options.ignoreHostInjectedHeaders === true
   const ignoreHostInjectedBody = options.ignoreHostInjectedBodyFields ?? ignoreHostInjectedHeaders
-  const bodyForTagCheck = ignoreHostInjectedBody
-    ? stripHostInjectedBodyFieldsForTagCheck(request.body, request.headers)
-    : (request.body ?? '')
+  const bodyForTagCheck = ignoreHostInjectedBody ? stripHostInjectedBodyFieldsForTagCheck(request.body, request.headers) : (request.body ?? '')
   const haystack = [
     request.pathAndQuery,
     bodyForTagCheck,
     ...Object.entries(request.headers ?? {})
       .filter(([key]) => !ignoreHostInjectedHeaders || !HOST_INJECTED_TENANT_HEADERS.has(key.toLowerCase()))
-      .flatMap(([key, value]) => [
-        key,
-        Array.isArray(value) ? value.join(' ') : (value ?? ''),
-      ]),
+      .flatMap(([key, value]) => [key, Array.isArray(value) ? value.join(' ') : (value ?? '')]),
   ].join('\n').toLowerCase()
   return haystack.includes(tag)
 }
@@ -1736,12 +1773,7 @@ export function evaluateScopeRequest(policy: ScopePolicy, request: ScopeRequest)
   }
   const canonical = canonicalPathAndQuery(request.pathAndQuery)
   const method = (request.method || 'GET').toUpperCase()
-  const override = detectMethodOverride({
-    method,
-    pathAndQuery: canonical ?? request.pathAndQuery,
-    headers: request.headers,
-    body: request.body,
-  })
+  const override = detectMethodOverride({ method, pathAndQuery: canonical ?? request.pathAndQuery, headers: request.headers, body: request.body })
   const effectiveMethod = override.effectiveMethod
   const readOnly = !override.hasOverrideRisk && isReadOnlyHttpMethod(effectiveMethod, request.body)
   const surface: ScopeSurface = request.surface ?? 'broker'
@@ -1756,11 +1788,7 @@ export function evaluateScopeRequest(policy: ScopePolicy, request: ScopeRequest)
     if (canonical !== null && isAuthTokenExchangeRequest(canonical, method, request.headers)) {
       return allow('auth', `SSO token exchange with ${origin}.`)
     }
-    return deny(
-      'auth_origin_active_probe',
-      'auth',
-      `Origin ${origin} is an authentication/IdP origin; active probing is forbidden (redirects and token exchange only).`,
-    )
+    return deny('auth_origin_active_probe', 'auth', `Origin ${origin} is an authentication/IdP origin; active probing is forbidden (redirects and token exchange only).`)
   }
 
   if (role === 'asset') {
@@ -1774,11 +1802,7 @@ export function evaluateScopeRequest(policy: ScopePolicy, request: ScopeRequest)
         ? deny('invalid_path', role, 'Request path is not canonical or contains ambiguous path syntax.')
         : allow('asset', `Passive asset hydration from ${origin}.`)
     }
-    return deny(
-      'asset_origin_active_probe',
-      'asset',
-      `Origin ${origin} is a passive asset/CDN origin; only browser GET/HEAD hydration is permitted.`,
-    )
+    return deny('asset_origin_active_probe', 'asset', `Origin ${origin} is a passive asset/CDN origin; only browser GET/HEAD hydration is permitted.`)
   }
 
   // Target origin. Ambiguous paths keep their normal read-only/mutation classification here;
@@ -1787,58 +1811,31 @@ export function evaluateScopeRequest(policy: ScopePolicy, request: ScopeRequest)
 
   if (readOnly) return allow('target')
   const confirmedEndpoints = request.confirmedGraphqlEndpoints ?? policy.confirmedGraphqlEndpoints
-  if (
-    canonical !== null &&
-    !override.hasOverrideRisk &&
-    effectiveMethod === 'POST' &&
-    isVerifiedReadOnlyGraphqlQuery(canonical, request.body, request.headers, {
-      ...(confirmedEndpoints !== undefined ? { confirmedEndpoints } : {}),
-      origin,
-      method: effectiveMethod,
-    })
-  ) {
+  if (canonical !== null && !override.hasOverrideRisk && effectiveMethod === 'POST' && isVerifiedReadOnlyGraphqlQuery(canonical, request.body, request.headers, {
+    ...(confirmedEndpoints !== undefined ? { confirmedEndpoints } : {}), origin, method: effectiveMethod,
+  })) {
     return allow('target', 'Verified read-only GraphQL query.')
   }
 
   if (policy.mode === 'prod_readonly') {
     const overrideSuffix = override.hasOverride ? ` (method override via ${override.carriers.join(', ')})` : ''
-    return deny(
-      'readonly_environment',
-      'target',
-      `prod_readonly refuses state-changing ${effectiveMethod} ${request.pathAndQuery}${overrideSuffix} without an approval prompt.`,
-    )
+    return deny('readonly_environment', 'target', `prod_readonly refuses state-changing ${effectiveMethod} ${request.pathAndQuery}${overrideSuffix} without an approval prompt.`)
   }
 
   // staging_isolated
   if (canonical !== null && isRouteDenylisted(policy, canonical)) {
-    return deny(
-      'staging_denylist',
-      'target',
-      `Route ${canonical} is on the staging denylist and cannot be mutated.`,
-    )
+    return deny('staging_denylist', 'target', `Route ${canonical} is on the staging denylist and cannot be mutated.`)
   }
   if (request.hook === 'setup' || request.hook === 'cleanup') {
     return allow('target', `Explicit ${request.hook} hook context.`)
   }
   const ignoreHostInjected = Boolean(request.derivedEnvironmentMode ?? policy.derivedEnvironmentMode)
-  if (
-    canonical !== null &&
-    requestCarriesTenantTag(
-      { ...request, pathAndQuery: canonical },
-      policy.tenantTag,
-      {
-        ignoreHostInjectedHeaders: ignoreHostInjected,
-        ignoreHostInjectedBodyFields: ignoreHostInjected,
-      },
-    )
-  ) {
+  if (canonical !== null && requestCarriesTenantTag({ ...request, pathAndQuery: canonical }, policy.tenantTag, {
+    ignoreHostInjectedHeaders: ignoreHostInjected, ignoreHostInjectedBodyFields: ignoreHostInjected,
+  })) {
     return allow('target', 'Mutation targets a run-tagged synthetic test tenant.')
   }
-  return deny(
-    'staging_untagged_mutation',
-    'target',
-    `staging_isolated mutations must target the run-tagged tenant "${policy.tenantTag ?? tenantTagForRun(policy.runId ?? '')}" or an explicit setup/cleanup hook.`,
-  )
+  return deny('staging_untagged_mutation', 'target', `staging_isolated mutations must target the run-tagged tenant "${policy.tenantTag ?? tenantTagForRun(policy.runId ?? '')}" or an explicit setup/cleanup hook.`)
 }
 
 /** Browser-facing alias; the classification lives in exactly one place. */
