@@ -43,7 +43,7 @@ import {
   type FailureStatusRule,
 } from './failure-policy.ts'
 import { ModelPool } from './model-pool.ts'
-import { ProviderCircuitBreakerRouter } from '../../v9/provider-circuit-breaker.ts'
+import { ProviderCircuitBreakerRouter } from '../../engine/provider-circuit-breaker.ts'
 import {
   recordProviderUsageTelemetry,
   type ProviderUsageTelemetryInput,

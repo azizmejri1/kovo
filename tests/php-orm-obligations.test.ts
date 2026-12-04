@@ -17,7 +17,7 @@ import { phpLaravelEloquentAdapter } from '../src/server/discovery/audit/orm-ada
 import { POLYGLOT_ORM_ADAPTERS } from '../src/server/discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
 import { pythonDjangoSqlaAdapter } from '../src/server/discovery/audit/orm-adapters/python-django-sqla.ts'
 import { tsPrismaTypeormAdapter } from '../src/server/discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
-import { diffOrmQueryScoping } from '../src/server/v9/sibling-guard-diff.ts'
+import { diffOrmQueryScoping } from '../src/server/engine/sibling-guard-diff.ts'
 
 function withRepo<T>(files: Readonly<Record<string, string>>, fn: (root: string) => T): T {
   const root = mkdtempSync(join(tmpdir(), 'kovo-php-dao-'))

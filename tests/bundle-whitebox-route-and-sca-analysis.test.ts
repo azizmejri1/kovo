@@ -14,27 +14,27 @@ import { describe, test } from 'node:test'
 import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
 import { crawlStateGraph, resolveSpaCrawlMaxPages } from '../src/server/discovery/providers/phase0-recon.ts'
-import type { CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
-import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout } from '../src/server/v9/multirepo-layout.ts'
-import type { SiblingGuardAnomaly, StaticRouteEntry, StaticRouteMatrix } from '../src/server/v9/multirepo-layout.ts'
-import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
-import { scanAndCorrelateAppSca } from '../src/server/v9/sca-config-correlator.ts'
+import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout } from '../src/server/engine/multirepo-layout.ts'
+import type { SiblingGuardAnomaly, StaticRouteEntry, StaticRouteMatrix } from '../src/server/engine/multirepo-layout.ts'
+import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
+import { scanAndCorrelateAppSca } from '../src/server/engine/sca-config-correlator.ts'
 import type {
   ScaAdvisoryEntry,
   ScaCorrelationResult,
   TrivyRunner,
   TrivyRunOutcome,
-} from '../src/server/v9/sca-config-correlator.ts'
-import { serializeTrivyRunner } from '../src/server/v9/sca-lockfile-scanner.ts'
-import { diffSiblingGuards } from '../src/server/v9/sibling-guard-diff.ts'
+} from '../src/server/engine/sca-config-correlator.ts'
+import { serializeTrivyRunner } from '../src/server/engine/sca-lockfile-scanner.ts'
+import { diffSiblingGuards } from '../src/server/engine/sibling-guard-diff.ts'
 import {
   MAX_SOURCE_CALLS_PER_ASSET,
   WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET,
-} from '../src/server/v9/source-call-budgets.ts'
-import { executeReadSource, extractAuthXRayCodeSlices } from '../src/server/v9/source-tools.ts'
-import { buildStaticRouteMatrix } from '../src/server/v9/static-route-matrix.ts'
+} from '../src/server/engine/source-call-budgets.ts'
+import { executeReadSource, extractAuthXRayCodeSlices } from '../src/server/engine/source-tools.ts'
+import { buildStaticRouteMatrix } from '../src/server/engine/static-route-matrix.ts'
 import {
   discoverAppAuditUnits,
   hasWorkspaceMonorepoApps,
@@ -42,27 +42,27 @@ import {
   READ_APP_FILES_TOOL_NAME,
   resolveShardedAuditBudgets,
   runShardedAppAudit,
-} from '../src/server/v9/whitebox-app-auditor.ts'
+} from '../src/server/engine/whitebox-app-auditor.ts'
 import type {
   AppAuditUnit,
   CodeGuidedHypothesis,
   GuardAnomalySummary,
   ScaLeadSummary,
   StaticRouteSummary,
-} from '../src/server/v9/whitebox-app-auditor.ts'
+} from '../src/server/engine/whitebox-app-auditor.ts'
 import {
   AUDITOR_FOLLOWUP_TOOL_NAMES,
   extractFollowUpRequests,
   fulfillFollowUps,
-} from '../src/server/v9/whitebox-auditor-followups.ts'
-import { resolveShardedHypothesisCap } from '../src/server/v9/whitebox-hypothesis-selection.ts'
-import { runWhiteBoxPipeline, shouldShard } from '../src/server/v9/whitebox-pipeline.ts'
-import type { WhiteBoxStaticMatrixStats } from '../src/server/v9/whitebox-pipeline.ts'
-import { PLANNER_TOOL_NAME } from '../src/server/v9/whitebox-plan-json.ts'
-import { planWhiteBoxHypothesesDetailed } from '../src/server/v9/whitebox-planner.ts'
-import { resolveShardFilePath } from '../src/server/v9/whitebox-shard-paths.ts'
-import { collectAppUnitSourceFiles, hasServerActionDirective } from '../src/server/v9/whitebox-source-walk.ts'
-import { detectWorkspaceApps } from '../src/server/v9/workspace-apps.ts'
+} from '../src/server/engine/whitebox-auditor-followups.ts'
+import { resolveShardedHypothesisCap } from '../src/server/engine/whitebox-hypothesis-selection.ts'
+import { runWhiteBoxPipeline, shouldShard } from '../src/server/engine/whitebox-pipeline.ts'
+import type { WhiteBoxStaticMatrixStats } from '../src/server/engine/whitebox-pipeline.ts'
+import { PLANNER_TOOL_NAME } from '../src/server/engine/whitebox-plan-json.ts'
+import { planWhiteBoxHypothesesDetailed } from '../src/server/engine/whitebox-planner.ts'
+import { resolveShardFilePath } from '../src/server/engine/whitebox-shard-paths.ts'
+import { collectAppUnitSourceFiles, hasServerActionDirective } from '../src/server/engine/whitebox-source-walk.ts'
+import { detectWorkspaceApps } from '../src/server/engine/workspace-apps.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'
 
 // Consolidated from tests/v9-sca-config-correlator.test.ts.

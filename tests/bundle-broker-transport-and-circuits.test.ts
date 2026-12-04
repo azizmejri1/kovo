@@ -52,12 +52,12 @@ import {
   MAX_SPLITS_PER_SMALL_CARD,
   normalizeEdgeProtectedOrigins,
   splitHighSignalOrigins,
-} from '../src/server/v9/asset-origin-split.ts'
-import { triageCrownJewelAssets } from '../src/server/v9/asset-triage.ts'
-import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
-import { renderPolicyRecovery, SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/v9/broker-policy.ts'
-import { isAuthInfraRoute, probeNewCapabilityAgainstGrid } from '../src/server/v9/capability-matrix-prober.ts'
-import type { BrokerSendFn, CapabilityProbeStats } from '../src/server/v9/capability-matrix-prober.ts'
+} from '../src/server/engine/asset-origin-split.ts'
+import { triageCrownJewelAssets } from '../src/server/engine/asset-triage.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import { renderPolicyRecovery, SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/engine/broker-policy.ts'
+import { isAuthInfraRoute, probeNewCapabilityAgainstGrid } from '../src/server/engine/capability-matrix-prober.ts'
+import type { BrokerSendFn, CapabilityProbeStats } from '../src/server/engine/capability-matrix-prober.ts'
 import {
   hostCoverageOutcome,
   HostTimeoutBreaker,
@@ -65,34 +65,34 @@ import {
   isTimeoutError,
   normalizeBreakerOrigin,
   sendThroughHostBreaker,
-} from '../src/server/v9/host-timeout-breaker.ts'
-import { runOption7V9Engine } from '../src/server/v9/index.ts'
-import { buildV9Grant, buildV9LiveSeam } from '../src/server/v9/live-adapters.ts'
-import type { V9LiveSeamHost } from '../src/server/v9/live-adapters.ts'
-import { v9EdgeProtectedOrigins } from '../src/server/v9/live-seam-helpers.ts'
-import { NegativeKnowledgeCache, normalizePathTemplate } from '../src/server/v9/negative-knowledge.ts'
-import type { InvestigatorAction, Option7RunResult, Option7TurnDriver } from '../src/server/v9/option7-coordinator.ts'
-import { applyBasePath } from '../src/server/v9/probing-helpers.ts'
-import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
-import { ProviderCircuitBreakerRouter } from '../src/server/v9/provider-circuit-breaker.ts'
-import type { ProviderCircuitFailureInput } from '../src/server/v9/provider-circuit-breaker.ts'
-import { assertPrincipalAllowed, PrincipalScopeDeniedError, ProxyGrid } from '../src/server/v9/proxy-grid.ts'
-import type { GridCapability, GridPrincipal, GridRoute, PrincipalScopePolicy } from '../src/server/v9/proxy-grid.ts'
+} from '../src/server/engine/host-timeout-breaker.ts'
+import { runOption7V9Engine } from '../src/server/engine/index.ts'
+import { buildV9Grant, buildV9LiveSeam } from '../src/server/engine/live-adapters.ts'
+import type { V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { v9EdgeProtectedOrigins } from '../src/server/engine/live-seam-helpers.ts'
+import { NegativeKnowledgeCache, normalizePathTemplate } from '../src/server/engine/negative-knowledge.ts'
+import type { InvestigatorAction, Option7RunResult, Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
+import { applyBasePath } from '../src/server/engine/probing-helpers.ts'
+import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
+import { ProviderCircuitBreakerRouter } from '../src/server/engine/provider-circuit-breaker.ts'
+import type { ProviderCircuitFailureInput } from '../src/server/engine/provider-circuit-breaker.ts'
+import { assertPrincipalAllowed, PrincipalScopeDeniedError, ProxyGrid } from '../src/server/engine/proxy-grid.ts'
+import type { GridCapability, GridPrincipal, GridRoute, PrincipalScopePolicy } from '../src/server/engine/proxy-grid.ts'
 import {
   countNextActionsByOrigin,
   edgeProtectedShare,
   rankWave2Candidates,
   WAVE2_EDGE_PENALTY_FACTOR,
-} from '../src/server/v9/wave2-priority.ts'
-import type { Wave2CandidateInput } from '../src/server/v9/wave2-priority.ts'
-import { runShardedAppAudit } from '../src/server/v9/whitebox-app-auditor.ts'
-import type { AppAuditUnit, GuardAnomalySummary, ScaLeadSummary } from '../src/server/v9/whitebox-app-auditor.ts'
+} from '../src/server/engine/wave2-priority.ts'
+import type { Wave2CandidateInput } from '../src/server/engine/wave2-priority.ts'
+import { runShardedAppAudit } from '../src/server/engine/whitebox-app-auditor.ts'
+import type { AppAuditUnit, GuardAnomalySummary, ScaLeadSummary } from '../src/server/engine/whitebox-app-auditor.ts'
 import {
   coerceHypothesisList,
   extractHypothesesFromActions,
   salvageHypothesisItem,
   salvageHypothesisItems,
-} from '../src/server/v9/whitebox-plan-json.ts'
+} from '../src/server/engine/whitebox-plan-json.ts'
 import { withEnv } from './helpers/with-env.ts'
 import {
   makeLabGrant,

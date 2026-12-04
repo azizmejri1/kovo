@@ -15,8 +15,8 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import type { BrokerHttpRequest, BrokerWebsocketRequest, BrokerWebsocketResult, Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResourceSampleRow } from '../src/server/resource-harvest.ts'
 import type { Run } from '../src/server/store.ts'
-import type { CrownJewelAsset, SecurityInvariant } from '../src/server/v9/asset-triage.ts'
-import type { CompiledReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
+import type { CrownJewelAsset, SecurityInvariant } from '../src/server/engine/asset-triage.ts'
+import type { CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
 import {
   executeV9BrokerWebSocket,
   extractDeepEntityIds,
@@ -29,10 +29,10 @@ import {
   WireTemplateCatalog,
   type V9EngineHttpRequest,
   type V9WebSocketCapableBroker,
-} from '../src/server/v9/index.ts'
-import { extractCreatedResourceIds } from '../src/server/v9/option7-helpers.ts'
-import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
-import type { GridPrincipal } from '../src/server/v9/proxy-grid.ts'
+} from '../src/server/engine/index.ts'
+import { extractCreatedResourceIds } from '../src/server/engine/option7-helpers.ts'
+import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
+import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 
 const ORIGIN = 'https://app.example.test'
 

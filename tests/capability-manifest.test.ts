@@ -102,12 +102,12 @@ function findFirstNode<T extends ts.Node>(root: ts.Node, pred: (n: ts.Node) => n
 
 /**
  * Extract the exact pure-v9 investigator action set dispatched by `executeInvestigatorAction()`
- * (`src/server/v9/option7-tools.ts`) via TypeScript AST, so any added or removed live tool
+ * (`src/server/engine/option7-tools.ts`) via TypeScript AST, so any added or removed live tool
  * immediately shows up in the capability manifest diff. Kill-v8 Stage 2 deleted the v8
  * `ExecWorkerRunner` handler bundle; Option 7 is the only live LLM tool surface.
  */
 function discoverV9InvestigatorActions(): string[] {
-  const toolsSf = parseSourceFile('src/server/v9/option7-tools.ts')
+  const toolsSf = parseSourceFile('src/server/engine/option7-tools.ts')
   const dispatchFn = findFirstNode(
     toolsSf,
     (n): n is ts.FunctionDeclaration =>

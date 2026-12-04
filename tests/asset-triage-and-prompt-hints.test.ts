@@ -43,19 +43,19 @@ import {
   MAX_SPLITS_PER_SMALL_CARD,
   MIN_DEDICATED_ORIGIN_SPLITS,
   splitHighSignalOrigins,
-} from '../src/server/v9/asset-origin-split.ts'
-import { triageCrownJewelAssets } from '../src/server/v9/asset-triage.ts'
-import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
-import { SYNTHETIC_SENTINEL_HINT } from '../src/server/v9/broker-policy.ts'
-import { compileCausalReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
+} from '../src/server/engine/asset-origin-split.ts'
+import { triageCrownJewelAssets } from '../src/server/engine/asset-triage.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import { SYNTHETIC_SENTINEL_HINT } from '../src/server/engine/broker-policy.ts'
+import { compileCausalReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
 import {
   buildMissingDeniedControlHint,
   createBranchSecondPersonaTracker,
   renderCrossAccountIdorRecipe,
-} from '../src/server/v9/idor-prompt-helpers.ts'
-import type { InvestigatorAction } from '../src/server/v9/index.ts'
-import { runOption7V9Engine } from '../src/server/v9/option7-coordinator.ts'
-import { buildVerifyRecoveryHint } from '../src/server/v9/option7-tools.ts'
+} from '../src/server/engine/idor-prompt-helpers.ts'
+import type { InvestigatorAction } from '../src/server/engine/index.ts'
+import { runOption7V9Engine } from '../src/server/engine/option7-coordinator.ts'
+import { buildVerifyRecoveryHint } from '../src/server/engine/option7-tools.ts'
 import {
   isAssetFullyConfirmedForWave2,
   isHeaderPresenceOrGatewayHypothesis,
@@ -65,20 +65,20 @@ import {
   renderHeaderPresenceSentinelHint,
   renderVerifyCorroboratedReminder,
   STRUCTURAL_VERIFY_REJECT_HINT,
-} from '../src/server/v9/probing-helpers.ts'
-import { renderAssetOwnerSystemPrompt, renderWritePersonaRetryHint } from '../src/server/v9/prompt-views.ts'
-import { ProxyGrid } from '../src/server/v9/proxy-grid.ts'
-import { negativeCacheHeaderDigest } from '../src/server/v9/negative-knowledge.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { buildStaticRouteMatrix } from '../src/server/v9/static-route-matrix.ts'
-import type { StaticRouteMatrix } from '../src/server/v9/static-route-types.ts'
-import { promoteDeterministicHypotheses } from '../src/server/v9/whitebox-app-auditor.ts'
-import type { CodeGuidedHypothesis } from '../src/server/v9/whitebox-app-auditor.ts'
+} from '../src/server/engine/probing-helpers.ts'
+import { renderAssetOwnerSystemPrompt, renderWritePersonaRetryHint } from '../src/server/engine/prompt-views.ts'
+import { ProxyGrid } from '../src/server/engine/proxy-grid.ts'
+import { negativeCacheHeaderDigest } from '../src/server/engine/negative-knowledge.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { buildStaticRouteMatrix } from '../src/server/engine/static-route-matrix.ts'
+import type { StaticRouteMatrix } from '../src/server/engine/static-route-types.ts'
+import { promoteDeterministicHypotheses } from '../src/server/engine/whitebox-app-auditor.ts'
+import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
 import {
   compareDossiersDeterministicFirst,
   deduplicateAndSelectDossiers,
-} from '../src/server/v9/whitebox-hypothesis-selection.ts'
-import { detectWorkspaceApps } from '../src/server/v9/workspace-apps.ts'
+} from '../src/server/engine/whitebox-hypothesis-selection.ts'
+import { detectWorkspaceApps } from '../src/server/engine/workspace-apps.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 // Consolidated from tests/v9-c12-sentinel-flight-refresh-split.test.ts.

@@ -24,7 +24,7 @@ import {
 } from '../src/server/boundary/transport/request-admission.ts'
 import type { WireCredentialProvenance } from '../src/server/boundary/transport/broker.ts'
 import { isSyntheticProbeSentinelValue } from '../src/server/redact.ts'
-import { isSyntheticInvalidProbeAuthorization } from '../src/server/v9/broker-policy.ts'
+import { isSyntheticInvalidProbeAuthorization } from '../src/server/engine/broker-policy.ts'
 import {
   signHostRecord,
   verifyCompositeReceipt,

@@ -11,11 +11,11 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { LeadMarket } from '../src/server/v9/lead-market.ts'
-import type { InvestigatorAction, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import type { GridPrincipal } from '../src/server/v9/proxy-grid.ts'
-import { POLICY_LEADS_ENV } from '../src/server/v9/whitebox-deterministic-promotion.ts'
-import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, type WhiteBoxPipelineResult } from '../src/server/v9/whitebox-pipeline.ts'
+import { LeadMarket } from '../src/server/engine/lead-market.ts'
+import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
+import { POLICY_LEADS_ENV } from '../src/server/engine/whitebox-deterministic-promotion.ts'
+import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, type WhiteBoxPipelineResult } from '../src/server/engine/whitebox-pipeline.ts'
 
 const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
 const ORIGIN = 'http://127.0.0.1:4310'

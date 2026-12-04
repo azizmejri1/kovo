@@ -22,8 +22,8 @@ import {
   normalizeLoopbackOrigins,
   trimCassetteEntries,
   type CassetteTurnEntry,
-} from '../../src/server/v9/cassette.ts'
-import type { Option7TurnRequest } from '../../src/server/v9/option7-coordinator.ts'
+} from '../../src/server/engine/cassette.ts'
+import type { Option7TurnRequest } from '../../src/server/engine/option7-coordinator.ts'
 import { discoverCassettes, MAX_CASSETTE_BYTES, MAX_COMMITTED_CASSETTES, replayCassetteThroughExecution } from './cassette-replay-harness.ts'
 
 /**

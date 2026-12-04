@@ -31,9 +31,9 @@ import {
   createV9CorroboratedVerifier,
   type CorroboratedVerifyRequest,
   type HostExchangeCustodyMeta,
-} from '../src/server/v9/corroborated-verify.ts'
-import { createV9CoverageLedger } from '../src/server/v9/live-seam-helpers.ts'
-import type { ScaCorrelationResult } from '../src/server/v9/sca-config-correlator.ts'
+} from '../src/server/engine/corroborated-verify.ts'
+import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
+import type { ScaCorrelationResult } from '../src/server/engine/sca-config-correlator.ts'
 import {
   deriveSignedTerminalOrigin,
   signHostRecord,

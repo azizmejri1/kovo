@@ -22,8 +22,8 @@ import { join, relative } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseSignedCloudUrl } from '../src/server/kernel/support/signed-url-parse.ts'
-import { scanAndCorrelateAppSca } from '../src/server/v9/sca-config-correlator.ts'
-import type { ScaAdvisoryEntry } from '../src/server/v9/sca-lockfile-scanner.ts'
+import { scanAndCorrelateAppSca } from '../src/server/engine/sca-config-correlator.ts'
+import type { ScaAdvisoryEntry } from '../src/server/engine/sca-lockfile-scanner.ts'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const DIR = join(ROOT, 'scripts', 'org-in-a-box')

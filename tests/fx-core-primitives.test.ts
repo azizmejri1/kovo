@@ -16,7 +16,7 @@ import {
   type KovoBoundaryError,
   type Result,
 } from '../src/server/core/fx/index.ts'
-import { WireTemplateCatalog, getRunWireCatalog, registerRunWireCatalog, unregisterRunWireCatalog } from '../src/server/v9/wire-template-catalog.ts'
+import { WireTemplateCatalog, getRunWireCatalog, registerRunWireCatalog, unregisterRunWireCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import { createTestRuntimeEnv, withEnv, withFakeClock } from './helpers/with-env.ts'
 
 describe('fx Result<T, E>', () => {

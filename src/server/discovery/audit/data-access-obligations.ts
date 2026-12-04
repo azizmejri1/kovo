@@ -23,7 +23,7 @@ import { join } from 'node:path'
 import { resolveDataAccessObligationScanBudgets, type DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
 
-/** One ORM data-access site (input to the query-scoping sibling diff, `v9/sibling-guard-diff.ts#diffOrmQueryScoping`). */
+/** One ORM data-access site (input to the query-scoping sibling diff, `engine/sibling-guard-diff.ts#diffOrmQueryScoping`). */
 export interface OrmAccessSite {
   readonly model: string; readonly file: string; readonly line: number; readonly enclosingSymbol: string
   readonly op: 'read' | 'write' | 'delete'; readonly language: string
@@ -509,7 +509,7 @@ function siblingObligation(a: OrmScopingFinding): DataAccessObligation {
 export function collectDataAccessObligations(repoRoot: string, opts: {
   readonly adapters: readonly OrmObligationAdapter[]; readonly budgets?: DataAccessObligationScanBudgets
   readonly env?: Readonly<Record<string, string | undefined>>; readonly signal?: AbortSignal
-  /** ORM query-scoping sibling diff (`v9/sibling-guard-diff.ts#diffOrmQueryScoping`), injected by the composition root. */
+  /** ORM query-scoping sibling diff (`engine/sibling-guard-diff.ts#diffOrmQueryScoping`), injected by the composition root. */
   readonly scopingDiff?: (sites: readonly OrmAccessSite[]) => readonly OrmScopingFinding[]
 }): DataAccessObligationReport {
   const startedAt = Date.now(), budgets = opts.budgets ?? resolveDataAccessObligationScanBudgets({ env: opts.env })

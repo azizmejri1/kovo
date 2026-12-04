@@ -145,7 +145,7 @@ node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
 - **Pre-route (`--tier security-adjacent`)** known cyber-refusal modules straight
   here to save refusal latency and tokens: the confirmation kernel
   (`scripts/kernel-manifest.json`), `src/server/trace-proof-compiler.ts`,
-  `src/server/v9/causal-autocompiler*`, probe/oracle internals, and
+  `src/server/engine/causal-autocompiler*`, probe/oracle internals, and
   exploit/replay forensics.
   ```bash
   node "$DISPATCH" --tier security-adjacent --worktree "$WT" --prompt-file "$BRIEF"   # exits 42

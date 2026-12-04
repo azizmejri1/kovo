@@ -1,5 +1,5 @@
 /**
- * Focused confirmation helpers for `src/server/v9/matrix-sweep-confirm.ts` (layer `v9`).
+ * Focused confirmation helpers for `src/server/engine/matrix-sweep-confirm.ts` (layer `v9`).
  *
  * Keeps `matrix-sweep-confirm.ts <= 800` LOC while implementing:
  *   1. `victim_baseline_id` + `attackerBaselineExchange` cross-tenant read confirmation;

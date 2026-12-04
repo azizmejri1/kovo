@@ -1,6 +1,6 @@
 /**
  * Phase 0 -> run WorldState feed: every HTTP / browser discovery exchange Phase 0 observes is recorded straight into
- * the run's registered `WireTemplateCatalog` (opened by `Execution` before Phase 0, see `v9/run-world-state.ts`) as
+ * the run's registered `WireTemplateCatalog` (opened by `Execution` before Phase 0, see `engine/run-world-state.ts`) as
  * it is captured, instead of waiting for the v9 seam's stored-exchange backfill.
  *
  * Invariants:
@@ -12,7 +12,7 @@
  */
 import type { BrokerExchangeResult } from '../../boundary/transport/broker.ts'
 import type { NamedSecret } from '../../redact.ts'
-import { getRunWireCatalog } from '../../v9/wire-template-catalog.ts'
+import { getRunWireCatalog } from '../../engine/wire-template-catalog.ts'
 
 const JSON_MEDIA_RE = /\bjson\b/i
 

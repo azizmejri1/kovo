@@ -449,7 +449,7 @@ const REPORT_LABELS = {
   'legacy-v8-engine': {
     noun: 'deleted legacy v8 engine',
     passSuffix: ', zero allowlist',
-    failHint: ' — pure v9 owns every live run; route through src/server/v9 or the --no-llm floor',
+    failHint: ' — pure v9 owns every live run; route through src/server/engine or the --no-llm floor',
   },
 } as const
 

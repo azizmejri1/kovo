@@ -32,14 +32,14 @@ import { RequestBroker, type Grant } from '../src/server/boundary/transport/brok
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import { createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/v9/live-adapters.ts'
-import { createV9CoverageLedger } from '../src/server/v9/live-seam-helpers.ts'
+import { createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import {
   attachRawCapture, runOption7V9Engine,
   type EngineHttpRequest, type EngineHttpResponse, type InvestigatorAction,
-} from '../src/server/v9/option7-coordinator.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { MAX_AUTO_CHOREOGRAPH_EXCHANGES } from '../src/server/v9/verify-auto-choreograph.ts'
+} from '../src/server/engine/option7-coordinator.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { MAX_AUTO_CHOREOGRAPH_EXCHANGES } from '../src/server/engine/verify-auto-choreograph.ts'
 import {
   mintTenancyCanaryIntoLedger, seedHostMintLedgerFromGrant, type HostCanaryMintRecord, type IntraTenantRolePremise,
 } from '../src/server/verify/inline/live-tenancy-verifier.ts'

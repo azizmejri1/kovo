@@ -1,5 +1,5 @@
 /**
- * V10-P2 live wiring guards for the Option 7 engine (`src/server/v9/`):
+ * V10-P2 live wiring guards for the Option 7 engine (`src/server/engine/`):
  *   1. Live Persona World State: `renderWorldState()` is re-read every turn, so IDs / wire templates recorded
  *      mid-run reach later prompts (the pre-Phase-0 snapshot used to freeze an empty block). The system prompt keeps
  *      the stable snapshot (prefix-cache safe); a changed live render rides as a trailing ephemeral user message.
@@ -20,18 +20,18 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { MissingRoleGuardLead } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import type { MatrixTenancyCorroborationOutcome } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
-import type { CodeGraphToolArgs, CodeGraphToolOutcome, CodeGraphToolSession } from '../src/server/v9/code-graph-tool.ts'
+import type { CodeGraphToolArgs, CodeGraphToolOutcome, CodeGraphToolSession } from '../src/server/engine/code-graph-tool.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { buildV9LiveSeam, enrichMatrixSweepRoutes, maybeRunV9Option7Engine } from '../src/server/v9/index.ts'
-import { seedAuthenticatedBaselines } from '../src/server/v9/matrix-sweep-confirm.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
-import type { Option7TurnRecord } from '../src/server/v9/live-transcript-writer.ts'
-import { runOption7V9Engine, type InvestigatorAction, type Option7EngineDeps, type Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import { PersonaObjectLedger } from '../src/server/v9/persona-object-ledger.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { WireTemplateCatalog } from '../src/server/v9/wire-template-catalog.ts'
+import { buildV9LiveSeam, enrichMatrixSweepRoutes, maybeRunV9Option7Engine } from '../src/server/engine/index.ts'
+import { seedAuthenticatedBaselines } from '../src/server/engine/matrix-sweep-confirm.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import type { Option7TurnRecord } from '../src/server/engine/live-transcript-writer.ts'
+import { runOption7V9Engine, type InvestigatorAction, type Option7EngineDeps, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 const ORIGIN = 'http://127.0.0.1:4555'

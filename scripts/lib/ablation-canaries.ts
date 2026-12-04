@@ -29,10 +29,10 @@ import { CompositeCodeGraph, createPolyglotCodeGraph } from '../../src/server/di
 import { injectUniversalParam } from '../../src/server/probes/context.ts'
 import { decodeProtocolResponse, type ProtocolRequestInput } from '../../src/server/protocol/index.ts'
 import { resolveDataAccessObligationScanBudgets } from '../../src/server/run-safety-budgets.ts'
-import type { PersonaObjectEntry } from '../../src/server/v9/persona-object-ledger.ts'
-import { diffOrmQueryScoping } from '../../src/server/v9/sibling-guard-diff.ts'
-import type { RedactedBodySkeleton, WireExemplar, WireProtocolHeaders } from '../../src/server/v9/wire-template-catalog.ts'
-import { synthesizeWorkflowPlans, type RoleRestrictionPremise } from '../../src/server/v9/workflow-synthesizer.ts'
+import type { PersonaObjectEntry } from '../../src/server/engine/persona-object-ledger.ts'
+import { diffOrmQueryScoping } from '../../src/server/engine/sibling-guard-diff.ts'
+import type { RedactedBodySkeleton, WireExemplar, WireProtocolHeaders } from '../../src/server/engine/wire-template-catalog.ts'
+import { synthesizeWorkflowPlans, type RoleRestrictionPremise } from '../../src/server/engine/workflow-synthesizer.ts'
 
 export type AblationCanaryId =
   | 'drop_org_a_member' | 'disable_graphql_errors_codec' | 'disable_origin_csrf_binding'
@@ -146,7 +146,7 @@ const lowerKeys = (h: Readonly<Record<string, string>>): Record<string, string> 
 const dropOrgAMember: CanarySpec = {
   id: 'drop_org_a_member',
   mechanism: 'same-tenant lower-role persona (org_a_member) in the persona hierarchy',
-  primitives: ['discovery/audit/policy-model-extractor#extractPolicyModel', 'v9/workflow-synthesizer#synthesizeWorkflowPlans'],
+  primitives: ['discovery/audit/policy-model-extractor#extractPolicyModel', 'engine/workflow-synthesizer#synthesizeWorkflowPlans'],
   caseIds: () => ['railforge.membership_role_missing_owner_guard', 'laradesk.member_promote_missing_authorize'],
   measure: async (arm, twin, { manifest, cases }) => {
     const principals = PRINCIPALS.filter(p => arm === 'baseline' || p.id !== KNOCKED_OUT_PERSONA)
@@ -215,7 +215,7 @@ const TRPC_BATCH_PATH = '/trpc/project.list,task.create?batch=1'
 const disableSecondaryFkMutation: CanarySpec = {
   id: 'disable_secondary_fk_mutation',
   mechanism: 'cross-tenant secondary-FK slot rewrite in the recorded mutation body',
-  primitives: ['v9/workflow-synthesizer#synthesizeWorkflowPlans', 'probes/context#injectUniversalParam'],
+  primitives: ['engine/workflow-synthesizer#synthesizeWorkflowPlans', 'probes/context#injectUniversalParam'],
   caseIds: () => ['edgekit.trpc_task_project_connect'],
   measure: (arm, twin, { seed, cases }) => withEdgekit(twin, seed, async s => {
     const c = cases[0]!, fx = s.fixture

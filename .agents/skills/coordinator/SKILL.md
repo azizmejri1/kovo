@@ -134,7 +134,7 @@ Classify every implementation stream **before** dispatch:
 - **Never sticky-fallback across tasks (per-stream tier reset):** An exit `42` (`[cyber]` refusal) on one stream escalates **only that single stream** to Gemini Neon — never carry that fallback forward to unrelated subsequent tasks. Re-classify every new task fresh from the path guide below before dispatch.
 - **Concrete default routing by path (when in doubt, start with Claude Code `opus`):**
   - `--tier standard` (**always Claude Code `opus`** via `scripts/dispatch-worker.mjs`): UI (`src/components/**`, `src/routes/**`, external UI repos like `/home/omarchy-a2/dev-aux/**`), CLI/infra/gates (`scripts/**`, `tools/**`), cassette/harness/test plumbing, refactors, docs (`AGENTS.md`, `plans/**`), read-only codebase research (`--mode research`), and cross-family `--mode review`.
-  - `--tier security-adjacent` (**pre-route to Gemini Neon**): confirmation kernel (`scripts/kernel-manifest.json`), `src/server/trace-proof-compiler.ts`, `src/server/v9/causal-autocompiler*`, probe/oracle internals, and exploit/replay forensics.
+  - `--tier security-adjacent` (**pre-route to Gemini Neon**): confirmation kernel (`scripts/kernel-manifest.json`), `src/server/trace-proof-compiler.ts`, `src/server/engine/causal-autocompiler*`, probe/oracle internals, and exploit/replay forensics.
 
 ```bash
 # security-adjacent: never spawns claude; exit 42 -> spawn Gemini Neon on "$WT"

@@ -19,11 +19,11 @@ import {
 } from '../src/server/run-safety-budgets.ts'
 import {
   consumeSourceCallSlot, createSourceCallBudgetState, MAX_SOURCE_CALLS_PER_ASSET, MAX_TOTAL_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress,
-} from '../src/server/v9/source-call-budgets.ts'
-import { bindObligationToStaticRoute } from '../src/server/v9/obligation-route-binding.ts'
+} from '../src/server/engine/source-call-budgets.ts'
+import { bindObligationToStaticRoute } from '../src/server/engine/obligation-route-binding.ts'
 import {
   promoteDeterministicHypotheses, type AppAuditUnit, type ObligationLeadSummary, type StaticRouteSummary,
-} from '../src/server/v9/whitebox-app-auditor.ts'
+} from '../src/server/engine/whitebox-app-auditor.ts'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const SCRIPT_PATH = join(ROOT, 'scripts', 'oss-dogfood-vm.sh')

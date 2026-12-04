@@ -85,9 +85,9 @@ import { evaluateV8OracleFamily } from '../src/server/v8-oracle-families.ts'
 import type { HostSignedRecord } from '../src/server/v8-oracle-families.ts'
 import { hydrateV8OracleInput } from '../src/server/v8-oracle-hydrate.ts'
 import type { HydratableTranscriptIndex } from '../src/server/v8-oracle-hydrate.ts'
-import { compileCausalReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
-import type { CausalChainCompileInput, CompiledReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
-import { buildV9LiveSeam, runOption7V9Engine } from '../src/server/v9/index.ts'
+import { compileCausalReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
+import type { CausalChainCompileInput, CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
+import { buildV9LiveSeam, runOption7V9Engine } from '../src/server/engine/index.ts'
 import type {
   ContextMessage,
   EngineHttpRequest,
@@ -97,8 +97,8 @@ import type {
   Option7EngineDeps,
   Option7HttpTransport,
   Option7RaceTransport,
-} from '../src/server/v9/index.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+} from '../src/server/engine/index.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'
 import { buildReplayReceipt, extractVariables } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import {
@@ -2621,7 +2621,7 @@ describe('Bughunt batch-01: v9 engine guards', () => {
   test('class guard: v9 engine egress modules never dial raw sockets or bypass the host transport seams', () => {
     for (const file of ['option7-tools.ts', 'option7-coordinator.ts', 'live-adapters.ts', 'index.ts']) {
       // Comments are prose (they may legitimately say "zero raw fetch()"); only code is checked.
-      const src = readFileSync(new URL(`../src/server/v9/${file}`, import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+      const src = readFileSync(new URL(`../src/server/engine/${file}`, import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
       for (const banned of ['executeSynchronizedRaceBurst', "'node:net'", "'node:tls'", "'node:http'", "'node:https'", "'undici'", 'fetch(']) {
         assert.ok(!src.includes(banned), `${file} must not reference ${banned} (all egress goes through transport/raceTransport seams)`)
       }

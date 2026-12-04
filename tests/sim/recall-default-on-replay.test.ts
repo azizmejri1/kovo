@@ -13,7 +13,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isV10MatrixSweepEnabled } from '../../src/server/v9/matrix-sweep.ts'
+import { isV10MatrixSweepEnabled } from '../../src/server/engine/matrix-sweep.ts'
 import {
   runOption7V9Engine,
   type EngineHttpRequest,
@@ -21,12 +21,12 @@ import {
   type InvestigatorAction,
   type Option7EngineDeps,
   type Option7TurnRequest,
-} from '../../src/server/v9/option7-coordinator.ts'
-import type { GridPrincipal, GridRoute } from '../../src/server/v9/proxy-grid.ts'
-import { buildV9LiveRepoBashAndBrowserSeam, isBrowserDiscoveryEnabled } from '../../src/server/v9/repo-bash.ts'
-import { FOCUSED_LEAD_ASSET_ID_PREFIX } from '../../src/server/v9/source-call-budgets.ts'
-import { isV10LeadMarketEnabled } from '../../src/server/v9/spend-controller.ts'
-import { policyLeadsEnabled } from '../../src/server/v9/whitebox-deterministic-promotion.ts'
+} from '../../src/server/engine/option7-coordinator.ts'
+import type { GridPrincipal, GridRoute } from '../../src/server/engine/proxy-grid.ts'
+import { buildV9LiveRepoBashAndBrowserSeam, isBrowserDiscoveryEnabled } from '../../src/server/engine/repo-bash.ts'
+import { FOCUSED_LEAD_ASSET_ID_PREFIX } from '../../src/server/engine/source-call-budgets.ts'
+import { isV10LeadMarketEnabled } from '../../src/server/engine/spend-controller.ts'
+import { policyLeadsEnabled } from '../../src/server/engine/whitebox-deterministic-promotion.ts'
 import type { VerifyChainPreflightRejectEvent, VerifyChainPreflightSink } from '../../src/server/verify/inline/live-tenancy-verifier.ts'
 import {
   applyEnv,

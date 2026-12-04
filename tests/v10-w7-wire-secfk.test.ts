@@ -9,11 +9,11 @@ import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler
 import {
   evaluateLiveTenancyOrRbac, registerBaselineIdsFromExchange, selectSecondaryTenancyOracle, type HostCanaryMintRecord,
 } from '../src/server/verify/inline/live-tenancy-verifier.ts'
-import { confirmMatrixSweepAnomalies, runOption7MatrixSweepPipeline } from '../src/server/v9/matrix-sweep-confirm.ts'
-import type { MatrixSweepTransport } from '../src/server/v9/matrix-sweep.ts'
-import { PersonaObjectLedger } from '../src/server/v9/persona-object-ledger.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { WireTemplateCatalog } from '../src/server/v9/wire-template-catalog.ts'
+import { confirmMatrixSweepAnomalies, runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
+import type { MatrixSweepTransport } from '../src/server/engine/matrix-sweep.ts'
+import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 
 const TOKENS: Readonly<Record<string, string>> = {
   org_a_owner: 'tok_secfk_org_a_owner',

@@ -20,13 +20,13 @@ import {
   saveModelProfile,
 } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { isHighSignalHypothesis, splitHighSignalOrigins } from '../src/server/v9/asset-origin-split.ts'
-import { triageCrownJewelAssets } from '../src/server/v9/asset-triage.ts'
-import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
-import { newParseResult } from '../src/server/v9/auth-xray-parsers.ts'
-import { analyzeRepoAuthXRay } from '../src/server/v9/auth-xray.ts'
-import { maybeRunV9Option7Engine } from '../src/server/v9/index.ts'
-import { createV9TurnDriver, isOneShotPlannerRequest } from '../src/server/v9/live-turn-driver.ts'
+import { isHighSignalHypothesis, splitHighSignalOrigins } from '../src/server/engine/asset-origin-split.ts'
+import { triageCrownJewelAssets } from '../src/server/engine/asset-triage.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import { newParseResult } from '../src/server/engine/auth-xray-parsers.ts'
+import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
+import { maybeRunV9Option7Engine } from '../src/server/engine/index.ts'
+import { createV9TurnDriver, isOneShotPlannerRequest } from '../src/server/engine/live-turn-driver.ts'
 import {
   backfillScaLeadMetadata,
   correlateRepoOrigins,
@@ -35,33 +35,33 @@ import {
   interleaveFairShare,
   multiRepoWalkBudget,
   repoForRelPath,
-} from '../src/server/v9/multirepo-layout.ts'
-import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import type { TrivyRunner } from '../src/server/v9/sca-lockfile-scanner.ts'
-import { executeReadSource } from '../src/server/v9/source-tools.ts'
-import { rankWave2Candidates, wave2BoostOf, wave2WhiteboxSignal } from '../src/server/v9/wave2-priority.ts'
-import type { Wave2CandidateInput } from '../src/server/v9/wave2-priority.ts'
+} from '../src/server/engine/multirepo-layout.ts'
+import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import type { TrivyRunner } from '../src/server/engine/sca-lockfile-scanner.ts'
+import { executeReadSource } from '../src/server/engine/source-tools.ts'
+import { rankWave2Candidates, wave2BoostOf, wave2WhiteboxSignal } from '../src/server/engine/wave2-priority.ts'
+import type { Wave2CandidateInput } from '../src/server/engine/wave2-priority.ts'
 import {
   discoverAppAuditUnits,
   promoteDeterministicHypotheses,
   runShardedAppAudit,
-} from '../src/server/v9/whitebox-app-auditor.ts'
-import type { AppAuditUnit, CodeGuidedHypothesis } from '../src/server/v9/whitebox-app-auditor.ts'
+} from '../src/server/engine/whitebox-app-auditor.ts'
+import type { AppAuditUnit, CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
 import {
   bindHypothesisOrigins,
   runWhiteBoxPipeline,
   WB_STATIC_MATRIX_EVENT,
-} from '../src/server/v9/whitebox-pipeline.ts'
-import type { WhiteBoxStaticMatrixStats } from '../src/server/v9/whitebox-pipeline.ts'
+} from '../src/server/engine/whitebox-pipeline.ts'
+import type { WhiteBoxStaticMatrixStats } from '../src/server/engine/whitebox-pipeline.ts'
 import {
   DEFAULT_WB_PLAN_CONCURRENCY,
   planWhiteBoxHypothesesDetailed,
   resolveWbPlanConcurrency,
-} from '../src/server/v9/whitebox-planner.ts'
-import type { WhiteBoxPlanInput, WhiteBoxPlanStats } from '../src/server/v9/whitebox-planner.ts'
-import { collectJailedSourceFiles } from '../src/server/v9/whitebox-source-walk.ts'
+} from '../src/server/engine/whitebox-planner.ts'
+import type { WhiteBoxPlanInput, WhiteBoxPlanStats } from '../src/server/engine/whitebox-planner.ts'
+import { collectJailedSourceFiles } from '../src/server/engine/whitebox-source-walk.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 

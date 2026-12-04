@@ -9,19 +9,19 @@ import type { MatrixTenancyCorroborationOutcome } from '../src/server/verify/inl
 import {
   buildMatrixSweepPlan, executeMatrixSweep, type MatrixSweepHttpResponse, type MatrixSweepSlot,
   type MatrixSweepTransport,
-} from '../src/server/v9/matrix-sweep.ts'
+} from '../src/server/engine/matrix-sweep.ts'
 import {
   confirmMatrixSweepAnomalies, confirmPreSweepSecondaryFkObligations, enrichMatrixSweepRoutes,
   runOption7MatrixSweepPipeline, seedAuthenticatedBaselines,
-} from '../src/server/v9/matrix-sweep-confirm.ts'
-import { planProtocolMatrixSlots } from '../src/server/v9/matrix-sweep-protocol-slots.ts'
+} from '../src/server/engine/matrix-sweep-confirm.ts'
+import { planProtocolMatrixSlots } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
 import {
   extractNextChunkUrlsFromHtml, extractServerActionParamShapesFromRepo, extractServerActionRefsFromJs,
   hydrateServerActionBody, inferPagePathFromChunkUrl, MAX_NEXT_CHUNK_FETCHES,
-} from '../src/server/v9/next-action-hydrate.ts'
-import { PersonaObjectLedger, type PersonaObjectEntry } from '../src/server/v9/persona-object-ledger.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { WireTemplateCatalog } from '../src/server/v9/wire-template-catalog.ts'
+} from '../src/server/engine/next-action-hydrate.ts'
+import { PersonaObjectLedger, type PersonaObjectEntry } from '../src/server/engine/persona-object-ledger.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
   { id: 'org-a:owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: true },

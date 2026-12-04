@@ -14,10 +14,10 @@ import {
   decodeProtocolRequest, decodeProtocolResponse, describeSemanticOutcome, formatOperationKey, isProtocolReadOperation, isSemanticDenial, isSemanticSuccess,
   semanticHttpStatus,
 } from '../src/server/protocol/index.ts'
-import { runOption7V9Engine } from '../src/server/v9/index.ts'
-import { NegativeKnowledgeCache } from '../src/server/v9/negative-knowledge.ts'
-import { checkVerifyChainTerminalStatus } from '../src/server/v9/probing-helpers.ts'
-import { ProxyGrid, type GridPrincipal } from '../src/server/v9/proxy-grid.ts'
+import { runOption7V9Engine } from '../src/server/engine/index.ts'
+import { NegativeKnowledgeCache } from '../src/server/engine/negative-knowledge.ts'
+import { checkVerifyChainTerminalStatus } from '../src/server/engine/probing-helpers.ts'
+import { ProxyGrid, type GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 
 const ORIGIN = 'http://127.0.0.1:43311'
 const ACTION_A = 'a'.repeat(40)

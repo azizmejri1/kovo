@@ -1,6 +1,6 @@
 /**
  * C15-A — Pure compiled-replay credential header predicates (shared by the `verify` trace compiler and the `v9` causal
- * auto-compiler via `v9/replay-header-policy.ts`; lives in `core` so both layers import one authoritative copy).
+ * auto-compiler via `engine/replay-header-policy.ts`; lives in `core` so both layers import one authoritative copy).
  *
  * Compiled replay scripts/specs NEVER carry real credentials: `Authorization`, `Proxy-Authorization`, and `Cookie` are
  * stripped (auth is re-bound through persona handles / sealed `cap:*` capabilities at replay time). The single exception

@@ -42,12 +42,12 @@ import {
   runOption7V9Engine,
   WireTemplateCatalog,
   type MatrixSweepTransport,
-} from '../src/server/v9/index.ts'
-import { runOption7MatrixSweepPipeline } from '../src/server/v9/matrix-sweep-confirm.ts'
-import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/v9/matrix-sweep-confirm-helpers.ts'
-import { buildNextActionHeaders } from '../src/server/v9/matrix-sweep-protocol-slots.ts'
+} from '../src/server/engine/index.ts'
+import { runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
+import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/engine/matrix-sweep-confirm-helpers.ts'
+import { buildNextActionHeaders } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
 import type { MatrixTenancyCorroborationOutcome, MatrixTenancyCorroborationRequest } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
   { id: 'org_a_owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: false },

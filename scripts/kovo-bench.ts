@@ -773,7 +773,7 @@ export function scanChildEnv(base: NodeJS.ProcessEnv, seeded?: { credentialsDir:
   return env
 }
 
-/** Product cassette env names (`src/server/v9/cassette.ts`; duplicated here to honor the front-door law). */
+/** Product cassette env names (`src/server/engine/cassette.ts`; duplicated here to honor the front-door law). */
 export const CASSETTE_RECORD_ENV = 'KOVO_LLM_CASSETTE_RECORD'
 export const CASSETTE_PLAYBACK_ENV = 'KOVO_LLM_CASSETTE_PLAYBACK'
 

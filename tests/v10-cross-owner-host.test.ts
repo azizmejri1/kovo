@@ -3,10 +3,10 @@ import { describe, test } from 'node:test'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { PersonaMetadataInput } from '../src/server/persona-privilege.ts'
 import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import type { BrokerExchangeRecord } from '../src/server/v9/causal-autocompiler.ts'
-import { isOwnerSetupHop, ownerSetupExchangeIds, selectStatefulPrerequisites } from '../src/server/v9/causal-autocompiler-emit.ts'
-import { createBranchSecondPersonaTracker, renderCrossAccountIdorRecipe } from '../src/server/v9/idor-prompt-helpers.ts'
-import type { GridPrincipal } from '../src/server/v9/proxy-grid.ts'
+import type { BrokerExchangeRecord } from '../src/server/engine/causal-autocompiler.ts'
+import { isOwnerSetupHop, ownerSetupExchangeIds, selectStatefulPrerequisites } from '../src/server/engine/causal-autocompiler-emit.ts'
+import { createBranchSecondPersonaTracker, renderCrossAccountIdorRecipe } from '../src/server/engine/idor-prompt-helpers.ts'
+import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 import {
   allowedPersonasForV9Verify,
   buildCompositeVerifyOptionsFromGrant,

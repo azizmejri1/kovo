@@ -14,11 +14,11 @@ import { Store } from '../src/server/store.ts'
 import {
   buildMatrixSweepPlan, executeMatrixSweep, formatMatrixSweepSummary, KOVO_V10_MATRIX_SWEEP_ENV,
   type MatrixSweepHttpResponse, type MatrixSweepTransport,
-} from '../src/server/v9/matrix-sweep.ts'
-import { runOption7MatrixSweepPipeline, seedAuthenticatedBaselines } from '../src/server/v9/matrix-sweep-confirm.ts'
-import { PersonaObjectLedger } from '../src/server/v9/persona-object-ledger.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { WireTemplateCatalog } from '../src/server/v9/wire-template-catalog.ts'
+} from '../src/server/engine/matrix-sweep.ts'
+import { runOption7MatrixSweepPipeline, seedAuthenticatedBaselines } from '../src/server/engine/matrix-sweep-confirm.ts'
+import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 const ORIGIN = 'http://127.0.0.1:4310'

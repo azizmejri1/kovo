@@ -91,7 +91,7 @@
     "v9": {
       "rank": 7,
       "globs": [
-        "src/server/v9/**"
+        "src/server/engine/**"
       ],
       "description": "v9 architecture primitives (proxy grid, negative knowledge, auth xray, TCP race, autocompiler, circuit breaker, browser bridge, persistent investigators)."
     },
@@ -380,7 +380,7 @@
     "src/server/unified-diff.ts": "core",
     "src/server/v8-oracle-families.ts": "kernel",
     "src/server/v8-oracle-hydrate.ts": "kernel",
-    "src/server/v9/provider-circuit-breaker.ts": "runtime",
+    "src/server/engine/provider-circuit-breaker.ts": "runtime",
     "src/server/verify-claims.ts": "kernel",
     "src/server/verify-fix-predicate.ts": "kernel",
     "src/server/verify-prove-handlers.ts": "kernel",

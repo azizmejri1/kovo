@@ -25,19 +25,19 @@ import {
   executeMatrixSweep,
   type MatrixSweepPersona,
   type MatrixSweepTransport,
-} from '../src/server/v9/matrix-sweep.ts'
-import { confirmMatrixSweepAnomalies } from '../src/server/v9/matrix-sweep-confirm.ts'
+} from '../src/server/engine/matrix-sweep.ts'
+import { confirmMatrixSweepAnomalies } from '../src/server/engine/matrix-sweep-confirm.ts'
 import {
   extractStaticTenantHeaders,
   MAX_TENANT_HEADER_SLOTS,
   planTenantHeaderSwapSlots,
-} from '../src/server/v9/matrix-sweep-tenant-headers.ts'
+} from '../src/server/engine/matrix-sweep-tenant-headers.ts'
 import {
   MAX_TENANT_HEADERS_PER_PERSONA,
   PersonaObjectLedger,
-} from '../src/server/v9/persona-object-ledger.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { WireTemplateCatalog, type WireExemplar } from '../src/server/v9/wire-template-catalog.ts'
+} from '../src/server/engine/persona-object-ledger.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { WireTemplateCatalog, type WireExemplar } from '../src/server/engine/wire-template-catalog.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
   { id: 'org_a_owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: true },

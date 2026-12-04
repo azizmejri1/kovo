@@ -35,17 +35,17 @@ import { resolveRepoOriginAffinity } from '../src/server/orchestration/planner/e
 import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { WorkerBackend, WorkerResult, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { isHighSignalHypothesis, MAX_SHARED_BUCKET_ORIGINS } from '../src/server/v9/asset-origin-split.ts'
-import { triageCrownJewelAssets } from '../src/server/v9/asset-triage.ts'
-import type { CodeAuditHypothesis } from '../src/server/v9/asset-triage.ts'
-import { analyzeRepoAuthXRay, renderAuthXRayBrief } from '../src/server/v9/auth-xray.ts'
-import type { AuthGuardAsymmetryFinding, AuthXRayReport, ExtractedRoute } from '../src/server/v9/auth-xray.ts'
-import type { CompiledReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
-import { maybeRunV9Option7Engine, runOption7V9Engine } from '../src/server/v9/index.ts'
-import type { V9Option7ExecutionSeam } from '../src/server/v9/index.ts'
-import type { Option7TurnRecord } from '../src/server/v9/live-transcript-writer.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
-import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
+import { isHighSignalHypothesis, MAX_SHARED_BUCKET_ORIGINS } from '../src/server/engine/asset-origin-split.ts'
+import { triageCrownJewelAssets } from '../src/server/engine/asset-triage.ts'
+import type { CodeAuditHypothesis } from '../src/server/engine/asset-triage.ts'
+import { analyzeRepoAuthXRay, renderAuthXRayBrief } from '../src/server/engine/auth-xray.ts'
+import type { AuthGuardAsymmetryFinding, AuthXRayReport, ExtractedRoute } from '../src/server/engine/auth-xray.ts'
+import type { CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
+import { maybeRunV9Option7Engine, runOption7V9Engine } from '../src/server/engine/index.ts'
+import type { V9Option7ExecutionSeam } from '../src/server/engine/index.ts'
+import type { Option7TurnRecord } from '../src/server/engine/live-transcript-writer.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import {
   ATTACKER_PROVENANCE_CONTROLLESS_HINT,
   checkControlLessVerifyCap,
@@ -55,8 +55,8 @@ import {
   isControlLessDraft,
   MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES,
   recordControlLessVerifyRejection,
-} from '../src/server/v9/probing-helpers.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+} from '../src/server/engine/probing-helpers.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import {
   buildV9LiveRepoBashAndBrowserSeam,
   capRepoBashOutput,
@@ -68,12 +68,12 @@ import {
   REPO_BASH_TRUNCATION_MARKER,
   resolveRepoBashCwd,
   shellSingleQuote,
-} from '../src/server/v9/repo-bash.ts'
-import type { RepoBashExecutor, RepoBashRequest, RepoBashResult } from '../src/server/v9/repo-bash.ts'
-import { MAX_SOURCE_CALLS_PER_ASSET } from '../src/server/v9/source-call-budgets.ts'
-import type { AppAuditUnit, CodeGuidedHypothesis } from '../src/server/v9/whitebox-app-auditor.ts'
-import { bindHypothesisOrigins, runWhiteBoxPipeline } from '../src/server/v9/whitebox-pipeline.ts'
-import { PLANNER_TOOL_NAME } from '../src/server/v9/whitebox-plan-json.ts'
+} from '../src/server/engine/repo-bash.ts'
+import type { RepoBashExecutor, RepoBashRequest, RepoBashResult } from '../src/server/engine/repo-bash.ts'
+import { MAX_SOURCE_CALLS_PER_ASSET } from '../src/server/engine/source-call-budgets.ts'
+import type { AppAuditUnit, CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
+import { bindHypothesisOrigins, runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
+import { PLANNER_TOOL_NAME } from '../src/server/engine/whitebox-plan-json.ts'
 import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 

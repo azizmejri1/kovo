@@ -11,10 +11,10 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { resolveObligationScaledHypothesisCap, WHITEBOX_EVIDENCE_QUOTA_DEFAULTS, WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS } from '../src/server/run-safety-budgets.ts'
-import type { InvestigatorAction, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import { runShardedAppAudit, type CodeGuidedHypothesis } from '../src/server/v9/whitebox-app-auditor.ts'
-import { POLICY_LEADS_ENV } from '../src/server/v9/whitebox-deterministic-promotion.ts'
-import { compareDossiersDeterministicFirst, deduplicateAndSelectDossiers, isRouteBoundDossier, resolveShardedHypothesisCap } from '../src/server/v9/whitebox-hypothesis-selection.ts'
+import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import { runShardedAppAudit, type CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
+import { POLICY_LEADS_ENV } from '../src/server/engine/whitebox-deterministic-promotion.ts'
+import { compareDossiersDeterministicFirst, deduplicateAndSelectDossiers, isRouteBoundDossier, resolveShardedHypothesisCap } from '../src/server/engine/whitebox-hypothesis-selection.ts'
 
 type Source = CodeGuidedHypothesis['evidenceSource']
 

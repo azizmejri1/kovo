@@ -23,7 +23,7 @@ import { RunScope } from '../src/server/core/fx/index.ts'
 import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import type { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { LinuxWorkerBackend, type DockerRunner, type WorkerBackend, type WorkerResult, type WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { createWorkerRepoBashHandle, REPO_BASH_READONLY_COMMANDS, repoBashReadOnlyViolation } from '../src/server/v9/repo-bash.ts'
+import { createWorkerRepoBashHandle, REPO_BASH_READONLY_COMMANDS, repoBashReadOnlyViolation } from '../src/server/engine/repo-bash.ts'
 import { astGrepInvocationViolation, createAstGrepCommands, WORKER_AST_GREP_COMMANDS } from '../worker/bridge.ts'
 
 const REPO_ROOT = join(import.meta.dirname, '..')
