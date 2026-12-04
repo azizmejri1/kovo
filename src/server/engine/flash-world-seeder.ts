@@ -4,7 +4,7 @@
  * Deterministic World Builder (Rail 1, `domain-state-materializer.ts`) guesses REST shapes (`GET /me`, `POST /orgs/{id}/notes`).
  * tRPC superjson, GraphQL, RSC Flight, and Rails/Django form apps defeat it, leaving no real app tenant ids and no victim
  * canary objects. This rail hands the gap to the run's EXISTING turn driver (the run model, e.g. DeepSeek V4.1 Flash) for
- * one bounded `arm: 'setup'` session (<= 20 turns, ends early on a no-progress stall) with `read_source` / `grep_source` / `http_send` / `inspect_exchange` /
+ * one bounded `arm: 'setup'` session (<= 6 turns of <= 15s each inside the Stage 0.5 wall-clock cap, ends early on a no-progress stall) with `read_source` / `grep_source` / `http_send` / `inspect_exchange` /
  * `mint_canary(purpose: 'victim_seed')` and a structured JSON `complete` summary (`register_world_entity` claims).
  *
  * The model only DRIVES setup traffic; the host decides what counts. Every claim is re-attested fail-closed against
@@ -34,14 +34,16 @@
  */
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { withAbort } from '../boundary/transport/wire-helpers.ts'
 import type { CredentialProvenanceStore, DerivedCredentialKind, DerivedCredentialTransport } from '../core/auth/credential-provenance.ts'
 import { redact } from '../redact.ts'
+import { WORLD_BUILDER_WALL_CLOCK_DEFAULTS, WORLD_BUILDER_WALL_CLOCK_STOP_REASON } from '../run-safety-budgets.ts'
 import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import type { CrownJewelAsset } from './asset-triage.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type {
   CanaryDagNode, MaterializedDerivedCredential, PreconditionUnsynthesizable, WorldAppTenant,
-  WorldCredentialSecret, WorldReasonCode, WorldSetupExchange, WorldSetupTransport,
+  WorldCredentialSecret, WorldReasonCode, WorldSetupExchange, WorldSetupResponse, WorldSetupTransport,
 } from './domain-state-materializer.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { extractMintedCandidates, isPlainRecord, type GridCapabilityTransport, type MintedCandidate } from './option7-helpers.ts'
@@ -55,12 +57,12 @@ import {
 } from './world-seed-cache.ts'
 
 /**
- * Session ceiling: one clean setup session, never an open-ended exploration loop. C3-P1 S1: the former 6-turn micro-cap
- * cut productive tRPC / GraphQL discovery off mid-ceremony (`flashSeederStatus: degraded`, `appTenants: 0` on every OSS
- * app), so the ceiling is generous and the session instead ends as soon as it stalls (`FLASH_WORLD_SEEDER_STALL_TURNS`
- * consecutive turns with no new host-recorded evidence) or the run budget / abort stops it.
+ * Session ceiling: one clean setup session, never an open-ended exploration loop. The Stage 0.5 wall-clock cap
+ * (`resolveWorldBuilderWallClockCap`, `run-safety-budgets.ts`) is the governing bound: live 10-minute runs burned 403-505s
+ * on 20-turn sessions and starved matrix sweep / hunters. The session also ends as soon as it stalls
+ * (`FLASH_WORLD_SEEDER_STALL_TURNS` consecutive turns with no new host-recorded evidence) or the run budget / abort stops it.
  */
-export const FLASH_WORLD_SEEDER_MAX_TURNS = 20
+export const FLASH_WORLD_SEEDER_MAX_TURNS: number = WORLD_BUILDER_WALL_CLOCK_DEFAULTS.seederMaxTurns
 /** Consecutive zero-progress turns (no new setup exchange, canary mint, or fresh source read) that end the session. */
 export const FLASH_WORLD_SEEDER_STALL_TURNS = 3
 const FLASH_WORLD_SEEDER_TOOL_NAMES: readonly string[] = ['read_source', 'grep_source', 'http_send', 'inspect_exchange', 'mint_canary', 'complete']
@@ -108,6 +110,10 @@ export interface FlashWorldSeederInput extends FlashWorldSeederDeps {
   readonly onCredential?: (secret: WorldCredentialSecret) => unknown
   readonly signal?: AbortSignal
   readonly shouldStop?: () => string | null
+  /** Stage 0.5 wall-clock cap: once aborted the session stops (`stopReason: 'wall_clock_cap'`), cancelling the in-flight turn / setup send. */
+  readonly capSignal?: AbortSignal
+  /** Per-LLM-turn ceiling (default `WORLD_BUILDER_WALL_CLOCK_DEFAULTS.seederTurnTimeoutMs`); a timed-out turn is an empty, zero-progress turn. */
+  readonly turnTimeoutMs?: number
 }
 export interface FlashWorldSeedResult {
   readonly status: 'seeded' | 'degraded'
@@ -119,6 +125,8 @@ export interface FlashWorldSeedResult {
   readonly setupExchanges: readonly WorldSetupExchange[]
   readonly stopReason: string | null
   readonly fault: HelperFaultEvent | null
+  /** LLM turns cut off by the per-turn ceiling (absent => none). */
+  readonly turnTimeouts?: number
   /** C3-S3 cache outcome (absent => never resolved, e.g. a harvest snapshot taken inside the session). */
   readonly worldSeedCache?: FlashWorldSeedCacheOutcome
 }
@@ -267,6 +275,7 @@ class FlashSeederSession {
   private mutationEpoch = 0
   private seq = 0
   turnsUsed = 0
+  turnTimeouts = 0
   stopReason: string | null = null
 
   private readonly cacheHints: readonly string[]
@@ -282,7 +291,9 @@ class FlashSeederSession {
     this.diags.push({ code: 'precondition_unsynthesizable', kind, precondition, reasonCode, ...extra })
   }
   private checkStop(signal: AbortSignal): void {
-    if (signal.aborted || this.input.signal?.aborted) throw new SeederStop('aborted')
+    if (this.input.signal?.aborted) throw new SeederStop('aborted')
+    if (this.input.capSignal?.aborted) throw new SeederStop(WORLD_BUILDER_WALL_CLOCK_STOP_REASON)
+    if (signal.aborted) throw new SeederStop('aborted')
     const stop = this.input.shouldStop?.() ?? null
     if (stop !== null) throw new SeederStop(stop)
   }
@@ -300,7 +311,7 @@ class FlashSeederSession {
         const finalTurn = turn === FLASH_WORLD_SEEDER_MAX_TURNS || stallTurns >= FLASH_WORLD_SEEDER_STALL_TURNS - 1
         if (finalTurn) messages.push({ role: 'user', content: '[host] Final turn: call complete with the claims JSON now.' })
         const watermark = this.progressWatermark()
-        const actions = await this.input.turnDriver({ asset, branchId: SEEDER_BRANCH_ID, turn, messages: [...messages], toolNames: FLASH_WORLD_SEEDER_TOOL_NAMES, role: 'tactical' })
+        const actions = await this.boundedTurn(signal, { asset, branchId: SEEDER_BRANCH_ID, turn, messages: [...messages], toolNames: FLASH_WORLD_SEEDER_TOOL_NAMES, role: 'tactical' })
         this.turnsUsed = turn
         let done = false
         for (const action of actions) {
@@ -327,6 +338,27 @@ class FlashSeederSession {
       if (!(err instanceof SeederStop)) throw err
       this.stopReason = err.message
       this.diag('persona', 'flash_world_seeder', 'run_stopped')
+    }
+  }
+
+  /** Every stop source the session honors (sandbox timeout, run abort, Stage 0.5 wall-clock cap). */
+  private stopSignal(signal: AbortSignal): AbortSignal {
+    return AbortSignal.any([signal, ...[this.input.signal, this.input.capSignal].filter((s): s is AbortSignal => s !== undefined)])
+  }
+  /**
+   * One LLM turn bounded by the per-turn ceiling AND every stop source: the request carries the combined signal (the live
+   * driver cancels its in-flight provider call) and the host also stops awaiting it, so a driver that ignores the signal
+   * can never hold the stage past its cap. Cap / run abort => `SeederStop`; a lone per-turn timeout => an empty turn.
+   */
+  private async boundedTurn(signal: AbortSignal, req: Parameters<Option7TurnDriver>[0]): ReturnType<Option7TurnDriver> {
+    const turnSignal = AbortSignal.any([this.stopSignal(signal), AbortSignal.timeout(this.input.turnTimeoutMs ?? WORLD_BUILDER_WALL_CLOCK_DEFAULTS.seederTurnTimeoutMs)])
+    try {
+      return await withAbort(this.input.turnDriver({ ...req, signal: turnSignal }), turnSignal)
+    } catch (err) {
+      if (!turnSignal.aborted) throw err
+      this.checkStop(signal)
+      this.turnTimeouts += 1
+      return []
     }
   }
 
@@ -376,7 +408,14 @@ class FlashSeederSession {
     const sig = `${principalId}|${method}|${origin}${pathAndQuery}|${body ?? ''}|${method === 'GET' ? this.mutationEpoch : ''}`
     if (this.sent.has(sig)) return JSON.stringify({ ok: false, error: 'IDENTICAL_CALL_STALL', detail: 'identical setup call already sent; change the request or move on' })
     this.sent.add(sig)
-    const res = await this.input.transport({ origin, method, path: pathAndQuery, headers, ...(body !== undefined ? { body } : {}), principalId, arm: 'setup' })
+    const stop = this.stopSignal(signal)
+    let res: WorldSetupResponse
+    try {
+      res = await withAbort(this.input.transport({ origin, method, path: pathAndQuery, headers, ...(body !== undefined ? { body } : {}), principalId, arm: 'setup' }), stop)
+    } catch (err) {
+      if (stop.aborted) this.checkStop(signal)
+      throw err
+    }
     if (method !== 'GET' && ok2xx(res.status)) this.mutationEpoch += 1
     const ex: SeederExchange = {
       exchangeId: res.exchangeId, index: this.exchanges.length, principalId, origin, method, pathAndQuery,
@@ -423,7 +462,7 @@ class FlashSeederSession {
     const setupExchanges: WorldSetupExchange[] = this.exchanges.map(e => ({
       exchangeId: e.exchangeId, arm: 'setup', method: e.method, pathTemplate: normalizePathTemplate(e.pathAndQuery.split('?')[0] ?? '/'), principalId: e.principalId, status: e.status,
     }))
-    this.harvested = { status, turnsUsed: this.turnsUsed, appTenants, canaryNodes, derivedCredentials, diagnostics: this.diags, setupExchanges, stopReason: this.stopReason, fault }
+    this.harvested = { status, turnsUsed: this.turnsUsed, appTenants, canaryNodes, derivedCredentials, diagnostics: this.diags, setupExchanges, stopReason: this.stopReason, fault, ...(this.turnTimeouts > 0 ? { turnTimeouts: this.turnTimeouts } : {}) }
     return this.harvested
   }
 
@@ -595,7 +634,9 @@ async function runFlashSeederSession(input: FlashWorldSeederInput, cacheHints: r
     ...partial.diagnostics,
     { code: 'precondition_unsynthesizable', kind: 'persona', precondition: `flash_world_seeder:${sandboxed.fault.reasonCode}`, reasonCode: 'seeder_fault' },
   ]
-  return { ...partial, status: 'degraded', diagnostics, fault: sandboxed.fault }
+  // Sandbox backstop fired after the cap (a body that ignored the cap signal): still a structured wall-clock stop.
+  const stopReason = partial.stopReason ?? (input.capSignal?.aborted ? WORLD_BUILDER_WALL_CLOCK_STOP_REASON : null)
+  return { ...partial, status: 'degraded', diagnostics, fault: sandboxed.fault, stopReason }
 }
 
 // ---- C3-S3 world-seed cache seam (opt-in; every failure degrades to a structured outcome, never blocks the scan) -----

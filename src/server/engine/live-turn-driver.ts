@@ -295,7 +295,7 @@ async function runCandidateAttempt(
     turnController.abort(new ProviderFailureError('The v9 model turn timed out.', { kind: 'stall', emitted: false, retryable: true, hard: false, profileId: candidate.id }))
   }, hardGuardMs)
   hardTimer.unref?.()
-  const attemptSignal = AbortSignal.any([deps.signal, turnController.signal])
+  const attemptSignal = AbortSignal.any(req.signal ? [deps.signal, turnController.signal, req.signal] : [deps.signal, turnController.signal])
   let profileFailureRecorded = false
 
   try {
@@ -330,6 +330,7 @@ async function runCandidateAttempt(
         if (deps.metrics.terminationReason === 'completed') deps.metrics.terminationReason = Date.now() >= deps.deadlineMs ? 'timed_out' : 'aborted'
         return { ok: false, terminated: true, elapsedMs }
       }
+      if (req.signal?.aborted) return { ok: false, terminated: true, elapsedMs } // stage-scoped cap: never a provider failure, never a run stop
       if (attempt.preempted) return preemptedOutcome(elapsedMs)
       return { ok: false, terminated: false, failureKind: 'stall_timeout', failureMessage: 'The v9 model turn timed out.', retryable: true, hard: false, profileFailureRecorded, elapsedMs }
     }
@@ -349,6 +350,7 @@ async function runCandidateAttempt(
     const elapsedMs = Date.now() - attemptStartMs
     if (err instanceof BudgetExceededError) { deps.metrics.terminationReason = 'budget_exhausted'; return { ok: false, terminated: true, elapsedMs } }
     if (deps.signal.aborted || Date.now() >= deps.deadlineMs) { deps.metrics.terminationReason = Date.now() >= deps.deadlineMs ? 'timed_out' : 'aborted'; return { ok: false, terminated: true, elapsedMs } }
+    if (req.signal?.aborted) return { ok: false, terminated: true, elapsedMs }
     if (attempt.preempted) return preemptedOutcome(elapsedMs)
     const typed = err instanceof ProviderFailureError ? err : classifyProviderFailure(err, { profileId: candidate.id })
     const rawMsg = err instanceof Error ? err.message : String(err)
@@ -433,7 +435,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
   }
 
   return async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
-    if (deps.checkRunLimit() !== null) return []
+    if (deps.checkRunLimit() !== null || req.signal?.aborted) return []
     if (logicalTurns >= maxGlobalTurns) return onTurnCap()
     logicalTurns += 1
     if (player) return player.nextTurn(req)
@@ -449,7 +451,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     const failureSummaries: string[] = []
 
     for (let i = 0; i < plan.length; i += 1) {
-      if (deps.checkRunLimit() !== null) return []
+      if (deps.checkRunLimit() !== null || req.signal?.aborted) return []
       const remainingMs = deps.deadlineMs - Date.now()
       if (remainingMs <= 0) { deps.metrics.terminationReason = 'timed_out'; return [] }
       if (i > 0 && !single && !allOpenFallback) {

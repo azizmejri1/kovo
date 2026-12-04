@@ -1281,3 +1281,50 @@ export function resolveVerifyScriptSubmissionCap(input: {
   const source: VerifyScriptCapSource = usd > 0 && scaled > d.base ? 'budget_scaled' : 'default'
   return { cap: scaled, source, hardMax, minOverride: d.minOverride, scaled, clamped: usd > 0 && rawScaled !== scaled }
 }
+
+// ---------------------------------------------------------------------------
+// Stage 0.5 World Builder (Rail 1 + Flash seeder Rail 2) wall-clock cap
+// ---------------------------------------------------------------------------
+
+/**
+ * Stage 0.5 is setup, never the scan: live 10-minute runs spent 403-505s inside `world_builder` (20 Flash seeder turns),
+ * leaving matrix sweep / hunters with seconds. The whole stage is capped at `remainingRunShare` of the run's remaining
+ * wall clock, clamped to `[minCapMs, maxCapMs]`; each seeder LLM turn is bounded by `seederTurnTimeoutMs` and the session by
+ * `seederMaxTurns`. On cap the stage stops with `stopReason: 'wall_clock_cap'` and keeps whatever it already attested.
+ */
+export const WORLD_BUILDER_WALL_CLOCK_DEFAULTS = {
+  minCapMs: 10_000,
+  maxCapMs: 45_000,
+  remainingRunShare: 0.12,
+  seederTurnTimeoutMs: 15_000,
+  seederMaxTurns: 6,
+  /** Post-cap grace for the proposer-sandbox backstop (a body that ignores the cap signal is abandoned after this). */
+  graceMs: 2_000,
+} as const
+
+export const WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS = {
+  /** Explicit (operator / test) overrides never exceed this. */
+  maxCapMs: 120_000,
+} as const
+
+export const WORLD_BUILDER_WALL_CLOCK_STOP_REASON = 'wall_clock_cap'
+
+export interface ResolvedWorldBuilderWallClockCap {
+  readonly capMs: number
+  readonly seederTurnTimeoutMs: number
+  readonly seederMaxTurns: number
+  readonly graceMs: number
+  readonly source: 'explicit' | 'remaining_run' | 'default'
+}
+
+/** `capMs = min(45s, max(10s, floor(remainingRunMs * 0.12)))`; no known run deadline => `maxCapMs`; `explicit` wins, clamped to `[1, 120s]`. */
+export function resolveWorldBuilderWallClockCap(input: { readonly remainingRunMs?: number; readonly explicitCapMs?: number } = {}): ResolvedWorldBuilderWallClockCap {
+  const d = WORLD_BUILDER_WALL_CLOCK_DEFAULTS
+  const explicit = input.explicitCapMs !== undefined && Number.isFinite(input.explicitCapMs) && input.explicitCapMs > 0
+    ? Math.max(1, Math.min(WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS.maxCapMs, Math.floor(input.explicitCapMs)))
+    : undefined
+  const remaining = input.remainingRunMs !== undefined && Number.isFinite(input.remainingRunMs) ? Math.max(0, input.remainingRunMs) : undefined
+  const capMs = explicit ?? (remaining === undefined ? d.maxCapMs : Math.min(d.maxCapMs, Math.max(d.minCapMs, Math.floor(remaining * d.remainingRunShare))))
+  const source = explicit !== undefined ? 'explicit' : remaining === undefined ? 'default' : 'remaining_run'
+  return { capMs, seederTurnTimeoutMs: Math.min(d.seederTurnTimeoutMs, capMs), seederMaxTurns: d.seederMaxTurns, graceMs: d.graceMs, source }
+}
