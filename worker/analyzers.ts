@@ -1,4 +1,6 @@
 import { createRequire } from 'node:module'
+import { extractJsAstApiSurface } from './js-ast-api-explorer.ts'
+import type { JsAstApiSurface } from './js-ast-api-explorer.ts'
 
 export type AnalyzerName =
   | 'js-harvest'
@@ -615,6 +617,41 @@ interface JsHarvestDomSinkDetail {
   snippet?: string
 }
 
+interface JsHarvestNextAction { id: string; source: 'header' | 'reference' | 'literal'; preview: string; name?: string; pageRoute?: string; opKey?: string }
+
+/**
+ * Fold the TS-AST explorer surface into the legacy harvest shape. tRPC procedures bind to the observed link
+ * base; the legacy `/trpc/<proc>` guess survives only when no base was observed anywhere in the bundle.
+ */
+function mergeJsAstApiSurface(
+  surface: JsAstApiSurface,
+  legacyTrpcCalls: readonly JsHarvestHttpCall[],
+  into: { routes: JsHarvestRoute[]; httpCalls: JsHarvestHttpCall[]; nextActions: JsHarvestNextAction[]; astPaths: string[] },
+): void {
+  const callKeys = new Set(into.httpCalls.map(c => `${c.client}|${c.method}|${c.url}`))
+  const legacy = surface.trpcBases.length > 0 ? [] : legacyTrpcCalls
+  for (const call of [...surface.httpCalls, ...legacy]) {
+    const key = `${call.client}|${call.method}|${call.url}`
+    if (callKeys.has(key)) continue
+    callKeys.add(key)
+    into.httpCalls.push({ ...call, url: maskSecretsInText(call.url) })
+    if (call.url.startsWith('/')) into.astPaths.push(call.url)
+  }
+  const routeKeys = new Set(into.routes.map(r => r.path))
+  for (const r of surface.routes) {
+    if (routeKeys.has(r.path)) continue
+    routeKeys.add(r.path)
+    into.routes.push({ path: maskSecretsInText(r.path), kind: 'router' })
+    if (r.kind === 'router') into.astPaths.push(r.path)
+  }
+  for (const a of surface.nextActions) {
+    const binding = { ...(a.name ? { name: a.name } : {}), pageRoute: a.pageRoute, opKey: a.opKey }
+    const existing = into.nextActions.find(n => n.id === a.id)
+    if (existing) Object.assign(existing, binding)
+    else into.nextActions.push({ id: a.id, source: 'reference', preview: `createServerReference(${a.id.slice(0, 48)})`, ...binding })
+  }
+}
+
 /** Linear-time `<script id="__NEXT_DATA__">...</script>` body extraction (zero regex backtracking). */
 function extractNextDataScriptBody(content: string): string | null {
   let searchFrom = 0
@@ -648,11 +685,12 @@ export function jsHarvest(content: string, sourceName = '', options?: JsHarvestO
   const routes: JsHarvestRoute[] = []
   const httpCalls: JsHarvestHttpCall[] = []
   const graphqlDocs: Array<{ kind: 'query' | 'mutation' | 'subscription' | 'fragment'; name: string; fields: string[]; preview: string }> = []
-  const nextActions: Array<{ id: string; source: 'header' | 'reference' | 'literal'; preview: string }> = []
+  const nextActions: JsHarvestNextAction[] = []
   const featureFlags: string[] = []
   const domSinkDetails: JsHarvestDomSinkDetail[] = []
   const astPaths: string[] = []
   const astDomSinks: string[] = []
+  const legacyTrpcCalls: JsHarvestHttpCall[] = []
 
   const parsedAst = parseJsTsAst(content)
   let parserUsed: AstParserKind = parsedAst.kind
@@ -790,11 +828,10 @@ export function jsHarvest(content: string, sourceName = '', options?: JsHarvestO
             ['query', 'mutate', 'useQuery', 'useMutation'].includes(last)) {
             const procPath = parts.slice(parts.indexOf('trpc') + 1, -1).join('.')
             if (procPath) {
+              // Legacy name-keyed fallback; superseded whenever the TS explorer observes a real link base.
               const url = `/trpc/${procPath}`
               const method = last.toLowerCase().includes('mutat') ? 'POST' : 'GET'
-              const bodyKeys = extractBodyKeysFromExpr(args[0])
-              httpCalls.push({ client: 'trpc', url, method, bodyKeys, line: getLine() })
-              astPaths.push(url)
+              legacyTrpcCalls.push({ client: 'trpc', url, method, bodyKeys: extractBodyKeysFromExpr(args[0]), line: getLine() })
             }
           }
 
@@ -887,6 +924,9 @@ export function jsHarvest(content: string, sourceName = '', options?: JsHarvestO
     }
   }
 
+  const apiSurface = extractJsAstApiSurface(content, sourceName)
+  mergeJsAstApiSurface(apiSurface, legacyTrpcCalls, { routes, httpCalls, nextActions, astPaths })
+
   // Enforce 512 KB per-blob cap before regex scanning (`R2-H-23`).
   const regexContent = content.length > MAX_JS_HARVEST_REGEX_BYTES
     ? content.slice(0, MAX_JS_HARVEST_REGEX_BYTES)
@@ -976,6 +1016,16 @@ export function jsHarvest(content: string, sourceName = '', options?: JsHarvestO
     domSinkDetails: domSinkDetails.slice(0, 40),
     ...(nextMeta ? { nextMeta } : {}),
     secretMatches: secretFindings.matches,
+    apiSurface: {
+      parser: apiSurface.parser,
+      truncated: apiSurface.truncated,
+      trpcBases: apiSurface.trpcBases,
+      trpcProcedures: apiSurface.trpcProcedures,
+      graphqlEndpoints: apiSurface.graphqlEndpoints,
+      graphqlOps: apiSurface.graphqlOps,
+      readOnlyApqHashes: apiSurface.readOnlyApqHashes,
+      chunkEdges: apiSurface.chunkEdges,
+    },
   }
 
   if (options?.sourceMapContent) {

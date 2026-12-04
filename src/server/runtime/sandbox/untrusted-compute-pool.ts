@@ -804,9 +804,11 @@ export function runUntrustedTask<TResult = unknown>(
 
 const POOL_STATIC_ASSET_RE = /\.(?:css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|mp4|webm|mp3|zip|tar|gz|pdf)(?:\?|$)/i
 
+/** Keeps SPA hash routes (`#/admin/users`, `#!/admin/users`); bare in-page anchors (`#section`) are still dropped. */
 export function sanitizeSameOriginPath(raw: string, baseOrigin: string): string | null {
   const trimmed = raw.trim()
-  if (!trimmed || trimmed.startsWith('javascript:') || trimmed.startsWith('mailto:') || trimmed.startsWith('data:') || trimmed.startsWith('#')) {
+  const hashRoute = (h: string): boolean => h.startsWith('#/') || h.startsWith('#!/')
+  if (!trimmed || trimmed.startsWith('javascript:') || trimmed.startsWith('mailto:') || trimmed.startsWith('data:') || (trimmed.startsWith('#') && !hashRoute(trimmed))) {
     return null
   }
   try {
@@ -814,8 +816,9 @@ export function sanitizeSameOriginPath(raw: string, baseOrigin: string): string 
     const parsed = new URL(trimmed, baseOrigin)
     if (parsed.origin !== expectedOrigin) return null
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
-    if (/[\r\n\0\\]/.test(parsed.pathname + parsed.search)) return null
-    return parsed.pathname + parsed.search
+    const hash = hashRoute(parsed.hash) ? parsed.hash : ''
+    if (/[\r\n\0\\]/.test(parsed.pathname + parsed.search + hash)) return null
+    return parsed.pathname + parsed.search + hash
   } catch {
     return null
   }
