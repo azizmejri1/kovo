@@ -13,7 +13,7 @@ import { extractBaselineObjectIds, mintHostTenancyCanary } from '../verify/inlin
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './lead-market.ts'
-import { executeMatrixSweep, formatMatrixSweepSummary, normalizeCanonicalRole, personasFromGridPrincipals, type MatrixSweepAnomaly, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse, type MatrixSweepIdSlot, type MatrixSweepResult, type MatrixSweepTelemetry, type MatrixSweepTransport } from './matrix-sweep.ts'
+import { buildMatrixSweepTopology, executeMatrixSweep, formatMatrixSweepSummary, personasFromGridPrincipals, rankOfRole, type MatrixSweepAnomaly, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse, type MatrixSweepIdSlot, type MatrixSweepPersona, type MatrixSweepResult, type MatrixSweepTelemetry, type MatrixSweepTransport } from './matrix-sweep.ts'
 import { withSuffixGraphqlOperations, buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, collectBaselineSeedCandidates, enrichGraphqlSelectionWithKeys, extractGraphqlRootAndSelection, extractNestedCollectionTemplates, harvestSeedRedirectIds, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint, seedDeniedPrefixOf, substituteVictimIdInRequest } from './matrix-sweep-protocol-slots.ts'
 import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, effectKindForOp, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
 export { extractRouteHintsFromObligationFile }
@@ -45,7 +45,6 @@ interface ActorProfile { readonly id: string; readonly tenant: string; readonly 
 interface RecordedExchange extends TenancyCanaryExchange { readonly actorRole: string | null }
 interface SeededVictimObject { readonly canary: string; readonly victimId: string; readonly entityType: string; readonly objKeys: readonly string[]; readonly setupEx: RecordedExchange; readonly origin: string }
 
-const ROLE_RANK: Readonly<Record<string, number>> = { superadmin: 5, owner: 4, admin: 3, manager: 2, editor: 2, billing: 2, member: 1, user: 1, viewer: 0, readonly: 0, guest: 0, anon: -1 }
 const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i, MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const PROFILE_PATH_RE = /(?:^|\/)(?:me|self|profile|account|session|membership|settings|viewer)(?:\/|$)/i, CREATE_SEG_RE = /(?:^|[._/-])(?:create|new|add)$/i
 const GQL_CONNECTION_RETRY_RE = /(?:cannot query field ["']?id["']?|connection|edges)/i, SEED_SESSION_FALLBACK_PATHS: readonly string[] = ['/api/auth/session', '/api/v1/me', '/api/me']
@@ -54,14 +53,14 @@ const PER_REQ_TIMEOUT_MS = 5_000, MAX_CONSECUTIVE_SEED_DENIALS_PER_PREFIX = 2 //
 const mintReadbackMarker = (): string => `kovo_rb_${randomBytes(12).toString('hex')}`
 const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim().toLowerCase() : ''), normTenant = (v: string | null | undefined): string => normStr(v).replace(/_/g, '-'), normKey = (v: string): string => v.trim().toLowerCase().replace(/[_-]/g, '')
 const tryParseJson = (raw: string | undefined): unknown => { const t = raw?.trim(); if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined; try { return JSON.parse(t) } catch { return undefined } }
+/** C8-S6: actors come from the shared N-tenant x M-role PrincipalTopologyGraph (primary frame; no tenant-label preference). */
 export function resolveMatrixSweepActors(principals: readonly GridPrincipal[]) {
-  const list: ActorProfile[] = personasFromGridPrincipals(principals).map(p => ({ id: p.persona, tenant: p.tenant, role: p.role, rank: p.anonymous ? -1 : (ROLE_RANK[normalizeCanonicalRole(p.role)] ?? 1), anonymous: p.anonymous }))
-  const byId = new Map<string, ActorProfile>(list.map(a => [a.id, a]))
-  const anon = list.find(a => a.anonymous) ?? { id: 'anon', tenant: 'public', role: 'anon', rank: -1, anonymous: true }
-  const authed = list.filter(a => !a.anonymous && a.tenant && a.tenant !== 'public' && a.tenant !== 'unresolved')
-  const victimTenant = authed.some(a => a.tenant === 'org-a') ? 'org-a' : (authed[0]?.tenant ?? ''), sameTenant = authed.filter(a => a.tenant === victimTenant).sort((a, b) => b.rank - a.rank)
-  const victimOwner = sameTenant[0] ?? null, intraActor = sameTenant.find(a => victimOwner && a.rank < victimOwner.rank && a.id !== victimOwner.id) ?? null
-  return { byId, victimOwner, intraActor, crossAttacker: authed.filter(a => a.tenant !== victimTenant).sort((a, b) => b.rank - a.rank)[0] ?? null, anon }
+  const personas = personasFromGridPrincipals(principals), topology = buildMatrixSweepTopology(personas)
+  const toActor = (p: MatrixSweepPersona): ActorProfile => ({ id: p.persona, tenant: p.tenant, role: p.role, rank: p.anonymous ? -1 : rankOfRole(p.role), anonymous: p.anonymous })
+  const byId = new Map<string, ActorProfile>(personas.map(p => [p.persona, toActor(p)])), frame = topology.primary
+  const actorOf = (p: MatrixSweepPersona | null | undefined): ActorProfile | null => (p ? byId.get(p.persona) ?? null : null)
+  const anon = actorOf(topology.anon) ?? { id: 'anon', tenant: 'public', role: 'anon', rank: -1, anonymous: true }
+  return { byId, victimOwner: actorOf(frame?.victimOwner), intraActor: actorOf(frame?.intraActor), crossAttacker: actorOf(frame?.crossAttacker), anon }
 }
 
 export interface SeedAuthenticatedBaselinesInput {
@@ -662,7 +661,7 @@ async function confirmIntraTenantRbac(
       let usedProbe = probeSent, usedBody = probeBody, usedVal = marker, isEnumFallback = false
       if ((probeSent.ex.status === 400 || probeSent.ex.status === 422) && isRoleOp) {
         const initRole = normStr(typeof readback.initialValue === 'string' ? readback.initialValue : intraActor.role)
-        for (const enumVal of [...new Set([normStr(target.requiredRole), 'owner', 'admin'].filter(r => r && r !== initRole && (ROLE_RANK[r] ?? -1) > intraActor.rank))]) {
+        for (const enumVal of [...new Set([normStr(target.requiredRole), 'owner', 'admin'].filter(r => r && r !== initRole && rankOfRole(r) > intraActor.rank))]) {
           const eBody = encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: enumVal }, target.isNextAction), eSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: eBody, principalId: intraActor.id })
           if (eSent && eSent.ex.status >= 200 && eSent.ex.status < 300) { usedProbe = eSent; usedBody = eBody; usedVal = enumVal; isEnumFallback = true; break }
         }
@@ -682,7 +681,7 @@ async function confirmIntraTenantRbac(
       }
     }
     if (!targetConfirmed && isRoleOp && !stopped()) {
-      const enumCands = [...new Set([normStr(target.requiredRole), 'owner', 'admin'].filter(r => r && r !== normStr(intraActor.role) && (ROLE_RANK[r] ?? -1) > intraActor.rank))]
+      const enumCands = [...new Set([normStr(target.requiredRole), 'owner', 'admin'].filter(r => r && r !== normStr(intraActor.role) && rankOfRole(r) > intraActor.rank))]
       await confirmCapabilityUnlockTarget({ rec, target, privSent, privBody, routes: deps.routes, ...(deps.policyLeads ? { policyLeads: boundLeads } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), personaLedger: deps.personaLedger, intraActor, anon, enumCands, encodeBody, recordOutcome })
     }
   }

@@ -152,6 +152,9 @@ static_checks_declare() {
   if [[ -f scripts/check-agents-md-size.ts && -f AGENTS.md ]]; then
     static_check "AGENTS.md 22 KB size cap" node scripts/check-agents-md-size.ts
   fi
+  # C8-S6 (<100ms): matrix-sweep actors resolve only through the N-tenant x M-role PrincipalTopologyGraph — no
+  # tenant-label literals/preferences, no role-literal actor picks, no local victim resolvers. Exports main().
+  static_check "principal-topology guard (no 2-tenant singleton resolver)" node scripts/check-principal-topology.ts
   # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
   # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
   # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').

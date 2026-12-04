@@ -15,6 +15,7 @@ import { isOrgDeleteSlot, resolveSlotSchemaMeta } from './matrix-sweep-confirm-h
 import { withSuffixGraphqlOperations, buildProtocolSlotWireFallback, findLeafRouteEntry, inferIdSlotFromRequest, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected, slotStratum, stratifiedSlotOrder, structuralSlotScore } from './matrix-sweep-protocol-slots.ts'
 import { buildTenantHeaderBaselineHeaders, harvestExemplarTenantHeaders, planTenantHeaderSwapSlots, type TenantHeaderSwapMeta } from './matrix-sweep-tenant-headers.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
+import { buildPrincipalTopologyGraph, SYNTHETIC_FALLBACK_PERSONAS, type PrincipalTopologyGraph } from './principal-topology.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
@@ -24,7 +25,7 @@ export const KOVO_V10_MATRIX_SWEEP_ENV = 'KOVO_V10_MATRIX_SWEEP'
 
 export type MatrixSweepOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'
 export type MatrixSweepSlotKind = 'cross_tenant_primary_id' | 'cross_tenant_secondary_fk' | 'intra_tenant_role_premise' | 'permissive_mass_assignment'
-export interface MatrixSweepPersona { readonly persona: string; readonly tenant: string; readonly role: string; readonly anonymous: boolean }
+export interface MatrixSweepPersona { readonly persona: string; readonly tenant: string; readonly role: string; readonly anonymous: boolean; readonly parentTenant?: string | null }
 export interface MatrixSweepIdSlot {
   readonly transport: 'rest' | 'trpc' | 'graphql' | 'next-action' | 'other'
   readonly location: 'path' | 'query' | 'body'
@@ -112,12 +113,6 @@ const ENTITY_ID_KEY_RE = /^(?:id|_id|uuid|guid|uid|cuid|ulid|email|[a-z0-9]+(?:I
 const ROLE_TIERS: readonly (readonly string[])[] = [['superadmin'], ['owner'], ['admin'], ['manager', 'editor', 'billing'], ['member', 'user'], ['viewer', 'readonly', 'guest']]
 const CANONICAL_ROLE_TOKENS: readonly string[] = [...ROLE_TIERS.flat(), 'anon', 'anonymous']
 const DEFAULT_MAX_REQUESTS = 1_500, DEFAULT_SLOT_TIMEOUT_MS = 4_000 // per-request + per-sweep request envelopes; wall time = caller deadline / shouldStop
-const DEFAULT_PERSONAS: readonly MatrixSweepPersona[] = Object.freeze([
-  Object.freeze({ persona: 'org-a:owner', tenant: 'org-a', role: 'owner', anonymous: false }),
-  Object.freeze({ persona: 'org-a:member', tenant: 'org-a', role: 'member', anonymous: false }),
-  Object.freeze({ persona: 'org-b:owner', tenant: 'org-b', role: 'owner', anonymous: false }),
-  Object.freeze({ persona: 'anon', tenant: 'public', role: 'anon', anonymous: true }),
-])
 
 export function isV10MatrixSweepEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean { return isDefaultOnFlagEnabled(env[KOVO_V10_MATRIX_SWEEP_ENV]) }
 export function normalizeCanonicalRole(rawRole: string | null | undefined, fallback = 'member'): string { return extractRoleToken(rawRole ?? '') ?? extractRoleToken(fallback) ?? 'member' }
@@ -137,7 +132,11 @@ function extractRoleToken(raw: string): string | null {
   for (const tok of CANONICAL_ROLE_TOKENS) if (kept.has(tok)) return tok === 'anonymous' ? 'anon' : tok
   return null
 }
-const rankOfRole = (role: string): number => { const tok = extractRoleToken(role), tier = ROLE_TIERS.findIndex(t => tok !== null && t.includes(tok)); return tier < 0 ? -1 : ROLE_TIERS.length - 1 - tier }
+export const rankOfRole = (role: string): number => { const tok = extractRoleToken(role), tier = ROLE_TIERS.findIndex(t => tok !== null && t.includes(tok)); return tier < 0 ? -1 : ROLE_TIERS.length - 1 - tier }
+/** C8-S6: the one actor topology for planner + confirm (opaque tenants, `rankOfRole` order, parent/child aware). */
+export function buildMatrixSweepTopology<P extends MatrixSweepPersona>(personas: readonly P[]): PrincipalTopologyGraph<P> {
+  return buildPrincipalTopologyGraph(personas, { rankRole: rankOfRole, describe: p => ({ id: p.persona, tenant: p.tenant, role: p.role, anonymous: p.anonymous, parentTenant: p.parentTenant ?? null }) })
+}
 const stripTemplateMethod = (template: string): { method?: string; path: string } => { const t = template.trim(), m = LEADING_METHOD_RE.exec(t); return m ? { method: m[1]!.toUpperCase(), path: m[2]!.trim() } : { path: t || '/' } }
 function parseExemplarPersona(exemplar: WireExemplar): MatrixSweepPersona {
   const id = parsePersonaIdentity(exemplar.personaLabel), tenant = normTenant(id.tenant), anonymous = id.role === 'anon' || tenant === 'public'
@@ -166,12 +165,6 @@ function findExemplar(exemplars: readonly WireExemplar[], tenant: string, entity
     if (!entityKind) return true
     const k = entityKind.toLowerCase(); return ex.pathTemplate.toLowerCase().includes(k) || ex.extractedEntityIds.some(e => e.entityKind.toLowerCase() === k)
   }).sort((a, b) => a.pathTemplate.localeCompare(b.pathTemplate) || a.method.localeCompare(b.method))[0]
-}
-function selectVictimTenant(personas: readonly MatrixSweepPersona[], entries: readonly PersonaObjectEntry[], exemplars: readonly WireExemplar[]): string {
-  const nonAnon = personas.filter(p => !p.anonymous && p.tenant && p.tenant !== 'public' && p.tenant !== 'unresolved')
-  if (nonAnon.some(p => p.tenant === 'org-a')) return 'org-a'
-  const entryT = new Set(entries.map(e => e.tenant.trim().toLowerCase())), exT = new Set(exemplars.map(ex => parseExemplarPersona(ex).tenant))
-  return nonAnon.find(p => entryT.has(p.tenant))?.tenant ?? nonAnon.find(p => exT.has(p.tenant))?.tenant ?? nonAnon[0]?.tenant ?? 'org-a'
 }
 function ledgerEntries(ledger: PersonaObjectLedger | null | undefined): readonly PersonaObjectEntry[] {
   return ledger ? ledger.list().filter(e => { const t = e.tenant.trim().toLowerCase(); return t.length > 0 && t !== 'public' && t !== 'anon' && t !== 'anonymous' }).sort((a, b) => a.tenant.localeCompare(b.tenant) || a.entityKind.localeCompare(b.entityKind) || a.fieldName.localeCompare(b.fieldName) || a.resourceId.localeCompare(b.resourceId)) : []
@@ -391,17 +384,15 @@ function slotPriority(slot: MatrixSweepSlot): number {
 
 /** Build a deterministic probe matrix from catalog + ledger + data-access obligations + hydrated routes. */
 export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPlan {
-  const input = withSuffixGraphqlOperations(rawInput), personas = (input.personas && input.personas.length > 0 ? input.personas : DEFAULT_PERSONAS)
+  const input = withSuffixGraphqlOperations(rawInput), personas = (input.personas && input.personas.length > 0 ? input.personas : SYNTHETIC_FALLBACK_PERSONAS)
     .map(p => ({ ...p, tenant: normTenant(p.tenant), role: p.anonymous ? 'anon' : normalizeCanonicalRole(p.role, parsePersonaIdentity(p.persona).role) }))
   const exemplars = input.catalog ? input.catalog.list() : []
   harvestExemplarTenantHeaders(input.ledger, exemplars)
   const entries = ledgerEntries(input.ledger), obligations = [...(input.obligations ?? [])].sort((a, b) => a.id.localeCompare(b.id)), routes = input.routes ?? []
-  const victimTenant = selectVictimTenant(personas, entries, exemplars), victimEntries = entries.filter(e => normTenant(e.tenant) === victimTenant)
-  const tenantPersonas = personas.filter(p => !p.anonymous && p.tenant === victimTenant)
-  const maxVictimRank = tenantPersonas.reduce((hi, p) => Math.max(hi, rankOfRole(p.role)), 1)
-  const victimOwner = tenantPersonas.find(p => p.role === 'owner') ?? [...tenantPersonas].sort((a, b) => rankOfRole(b.role) - rankOfRole(a.role))[0]
-  const intraActor = tenantPersonas.find(p => p.role === 'member') ?? tenantPersonas.filter(p => rankOfRole(p.role) < maxVictimRank).sort((a, b) => rankOfRole(a.role) - rankOfRole(b.role))[0]
-  const crossAttacker = personas.find(p => !p.anonymous && p.tenant !== victimTenant && p.role === 'owner') ?? personas.find(p => !p.anonymous && p.tenant !== victimTenant)
+  // C8-S6: the N-tenant x M-role PrincipalTopologyGraph is the only victim/attacker resolver (no tenant-label preference).
+  const frame = buildMatrixSweepTopology(personas).primary
+  const victimTenant = frame?.victimTenant ?? '', victimEntries = entries.filter(e => normTenant(e.tenant) === victimTenant)
+  const victimOwner = frame?.victimOwner ?? undefined, intraActor = frame?.intraActor ?? undefined, crossAttacker = frame?.crossAttacker ?? undefined
   const slots: MatrixSweepSlot[] = [], skipped: MatrixSweepSkip[] = [], slotScores = new Map<string, number>()
 
   for (const entry of victimEntries) {
