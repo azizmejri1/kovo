@@ -107,3 +107,92 @@ export function roleKeyGuardPart(
   const explicit = rolesInArgs(key)
   return { roles: explicit.length ? explicit : ['admin'], action: key }
 }
+
+// ---- restriction-shape & route-anchor hygiene (0-FP direction) --------------------------------------------------
+//
+// A white-box `admin` premise must come from a guard that DENIES non-privileged callers on THAT route. These
+// shared primitives (used by every guard rule, so helpers, 1-hop callees, and handler bodies all pass through them)
+// drop three non-restrictive shapes and one unanchored-route shape:
+//   - explicit opt-out / delegated guards (`NoPermissionGuard`, `PublicEndpointGuard`, `CustomPermissionGuard`);
+//   - privileged fast-paths that only GRANT (`if (role === 'ADMIN') return true`, `return true if user.admin?`) unless the
+//     very next statement unconditionally denies, alternatives (`isAdmin || hasPermission(..)`), and data-scoping
+//     role reads (`role === 'ADMIN' ? all : own`, `members.filter(m => m.role === 'ADMIN')`);
+//   - route hints whose class prefix or path argument is not a string literal, or whose path is all wildcards
+//     (`GET /:a/:b`), which would bind the premise to every route of that arity.
+
+/** Guards that declare "no permission here" or delegate the check elsewhere: never a role restriction. */
+const OPT_OUT_GUARD_RE = /\b(?:No|Public|Custom|Optional|Skip|Anonymous)(?=[A-Z])\w*Guard\b/g
+export const isOptOutGuard = (name: string): boolean => /^(?:No|Public|Custom|Optional|Skip|Anonymous)(?=[A-Z])\w*Guard\b/.test(name.trim())
+/** `@UseGuards(...)` argument list with opt-out / delegated guards removed. */
+export const stripOptOutGuards = (inner: string): string => inner.replace(OPT_OUT_GUARD_RE, '')
+
+const ROLE_WORD_RE = /role|admin|owner|staff|superuser|manager|maintainer|moderator/i
+const GRANT_RE = /^(?:return\s+(?:await\s+)?(?:true\b|next\s*\(|handler\s*\(|resolve\s*\()|(?:await\s+)?next\s*\(\s*\))/i
+const DENY_STMT_RE = /^(?:throw\b|raise\b|abort\b|deny\b|return\s+(?:false|null|none)\b|(?:return\s+)?(?:res|response|reply|ctx|c)\.(?:status|code|sendStatus)\(\s*40[13]|return\b.*\b(?:40[13]|forbidden|unauthori[sz]ed|permissiondenied|accessdenied)\b|head\s*\(?\s*:forbidden|render\b.*:forbidden)/i
+/** Role read inside a collection callback / comprehension (`members.filter(m => m.role === 'ADMIN')`): data, not the caller. */
+const DATA_SELECT_RE = /\.(?:filter|map|sort|count|reduce|groupBy|partition|reject|select|flatMap)\s*(?:\(\s*(?:\(?\s*[\w$]+\s*\)?\s*=>|lambda\b)|\{\s*\|)[^()]*$|\bfor\s+\w+\s+in\b[^\]]*\bif\b[^\]]*$/
+const COND_KW_RE = /\b(?:if|elif|elsif|unless|when|return)\b/g
+const stmtLines = (post: string): string[] => post.split('\n').map(l => l.trim()).filter(l => l && !/^[})\]]+;?$/.test(l))
+
+/** Condition of the statement holding the match (balanced `if (...)`, else up to `:` / `;` / `{`) and the text after it. */
+function conditionOf(lineBefore: string, rest: string): readonly [string, string] {
+  let kwEnd = -1
+  for (const k of lineBefore.matchAll(COND_KW_RE)) kwEnd = k.index + k[0].length
+  const s = kwEnd < 0 ? rest : `${lineBefore.slice(kwEnd)}${rest}`.trimStart()
+  if (kwEnd >= 0 && s.startsWith('(')) {
+    for (let k = 0, d = 0; k < s.length; k += 1) {
+      if (s[k] === '(') d += 1
+      else if (s[k] === ')' && (d -= 1) === 0) return [s.slice(1, k), s.slice(k + 1)]
+    }
+  }
+  const sep = /[:;{]\s*(?=$|return\b|#)/.exec(s)
+  return sep ? [s.slice(0, sep.index), s.slice(sep.index + 1)] : [s, '']
+}
+
+/**
+ * True when a role comparison / role flag match is NOT a restriction on the caller (see section header). `before` is the
+ * text preceding the match (incl. up to two earlier lines), `matched` the match, `after` the rest of its line, `post` the
+ * next few source lines (may be empty). Multi-line conditions keep today's behavior (restrictive).
+ */
+export function nonRestrictiveRoleCheck(before: string, matched: string, after: string, post: string): boolean {
+  const lineBefore = before.slice(before.lastIndexOf('\n') + 1)
+  if (DATA_SELECT_RE.test(lineBefore) || /^\s*\)?\s*\?(?![.?])/.test(after)) return true
+  const negated = /!==|!=|\bnot\s+in\b/.test(matched) || /!\s*[\w$.?[\]'"()]*$/.test(lineBefore) || /\bnot\s+[\w$.(]*$/.test(lineBefore)
+  const [cond, tail] = conditionOf(lineBefore, `${matched}${after}`)
+  const parts = cond.split(negated ? /&&|\band\b/ : /\|\||\bor\b/)
+  if (parts.length > 1 && parts.some(p => p.trim() && !ROLE_WORD_RE.test(p))) return true
+  if (negated || /\bunless\b/.test(lineBefore)) return false
+  const postfixGrant = /\b(?:return\s+(?:true|True)|next)\s+if\b[^;]*$/.test(lineBefore)
+  if (!postfixGrant && !/\b(?:if|elif|elsif)\b/.test(lineBefore)) return false
+  const lines = stmtLines(post), inline = postfixGrant ? '' : tail.replace(/^\s*:?\s*\{?\s*/, '').trim()
+  const consequent = postfixGrant ? 'return true' : inline || lines.shift() || ''
+  if (!GRANT_RE.test(consequent.replace(/^\{\s*/, ''))) return false
+  return !DENY_STMT_RE.test(lines[0] ?? '')
+}
+
+/** Sentinel class prefix for `@Controller(SOME_CONST)` / multi-line / template prefixes the extractor cannot resolve. */
+export const UNRESOLVED_ROUTE_PREFIX = '\u0000unresolved'
+const CLASS_ROUTE_DECO_RE = /@(?:Controller|RequestMapping|RestController)\(([^)]*)(\)?)/
+/** Literal class route prefix (`@Controller('x')`, `@Controller({ path: 'x' })`, `@RequestMapping(value = "x")`), else sentinel. */
+export function classRoutePrefix(line: string): string | undefined {
+  const m = CLASS_ROUTE_DECO_RE.exec(line)
+  if (!m) return undefined
+  const arg = m[1]!.trim()
+  if (!arg && m[2]) return undefined
+  const lit = /^(?:\{\s*)?(?:(?:value|path)\s*[=:]\s*)?(['"])([^'"`$]*)\1/.exec(arg)
+  return lit ? lit[2] : UNRESOLVED_ROUTE_PREFIX
+}
+const ROUTE_ARG_RE = /@(?:(?:Get|Post|Put|Patch|Delete|All)(?:Mapping)?|\w+\.(?:get|post|put|patch|delete|route))\(\s*(?:(?:value|path)\s*=\s*)?(?:(['"])([^'"`$]*)\1|(?=[),]))/
+/** Route path of a method route decorator under `prefix`: literal (or empty) path arguments only, else `undefined`. */
+export function decoratorRoutePath(line: string, prefix: string | undefined): string | undefined {
+  const m = ROUTE_ARG_RE.exec(line)
+  if (!m || prefix === UNRESOLVED_ROUTE_PREFIX) return undefined
+  return `/${[prefix ?? '', m[2] ?? ''].map(s => s.replace(/^\/+|\/+$/g, '')).filter(Boolean).join('/')}`
+}
+const WILDCARD_SEG_RE = /^(?::\w+\??|\{[^}]*\}|\[\[?(?:\.\.\.)?[^\]]+\]\]?|\*\w*|<[^>]*>)$/
+/** `METHOD /path` hint with no static path segment (`GET /:a/:b`, `GET /{id}`): it would bind to every route of that arity. */
+export function unanchoredRouteHint(hint: string | undefined): boolean {
+  const m = /^[A-Z]+\s+(\/[^\s#?]*)$/.exec(hint?.trim() ?? '')
+  const segs = m ? m[1]!.split('/').filter(Boolean) : []
+  return segs.length > 0 && segs.every(s => WILDCARD_SEG_RE.test(s))
+}

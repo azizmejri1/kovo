@@ -21,7 +21,9 @@ import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../
 import {
   buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle,
 } from './data-access-obligations.ts'
-import { collectCalleeGuards, roleKeyGuardPart } from './policy-callee-guards.ts'
+import {
+  classRoutePrefix, collectCalleeGuards, decoratorRoutePath, isOptOutGuard, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, unanchoredRouteHint,
+} from './policy-callee-guards.ts'
 
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
@@ -124,18 +126,18 @@ const AUTHN_ONLY = /^(?:IsAuthenticated|AllowAny|IsAuthenticatedOrReadOnly|permi
 const GUARD_RULES: readonly GuardRule[] = [
   [/@Roles\s*\(([^)]*)\)/g, 'role_decorator', L('typescript'), m => args(m[1])],
   [/@UseGuards\s*\(((?:[^()]|\([^()]*\))*)\)/g, 'permission_decorator', L('typescript'), m => {
-    const inner = m[1] ?? ''
+    const inner = stripOptOutGuards(m[1] ?? '')
     if (!/(?:PermissionGuard|WorkspacePermission|(?:SuperAdmin|Admin|Owner|Staff|Role)\w*Guard)/.test(inner)) return undefined
     const explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)])
     return { roles: explicit.length ? explicit : ['admin'], action: inner.trim().slice(0, 80) || 'guard' }
   }],
   [/\b\w*PermissionGuard\s*\(([^)]*)\)/g, 'permission_decorator', L('typescript'), (m, b) => {
-    if (/@UseGuards\s*\([^)\n]*$/.test(b)) return undefined
+    if (/@UseGuards\s*\([^)\n]*$/.test(b) || isOptOutGuard(m[0])) return undefined
     const inner = m[1] ?? '', explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)])
     return { roles: explicit.length ? explicit : ['admin'], action: inner.trim().slice(0, 80) || 'permission' }
   }],
   [/\b(\w*(?:SuperAdmin|Admin|Owner|Staff)\w*Guard)\b/g, 'role_decorator', L('typescript'), (m, b) =>
-    (/@UseGuards\s*\(/.test(b) && !/@UseGuards\s*\([^)\n]*$/.test(b) && !/\bclass\s+$/.test(b) ? named(m[1]) : undefined)],
+    (/@UseGuards\s*\(/.test(b) && !/@UseGuards\s*\([^)\n]*$/.test(b) && !/\bclass\s+$/.test(b) && !isOptOutGuard(m[1]!) ? named(m[1]) : undefined)],
   [/\bWorkspacePermission\.([A-Z0-9_]+)/g, 'permission_decorator', L('typescript'), (m, b) => {
     if (/@UseGuards\s*\([^)\n]*$|\w*PermissionGuard\s*\([^)\n]*$/.test(b)) return undefined
     const explicit = rankRoles([...rolesInArgs(m[1] ?? ''), ...rolesInName(m[1] ?? '')])
@@ -190,15 +192,15 @@ const GUARD_PREFILTER_A = /role|admin|owner|permission|authori|abilit|staff|supe
 const GUARD_PREFILTER_B = /security\(|passes_test|only|manager|maintainer|moderator|\bcan\b|->can/i
 const hasGuardWords = (text: string): boolean => GUARD_PREFILTER_A.test(text) || GUARD_PREFILTER_B.test(text)
 
-function detectGuards(text: string, lang: PolicyLanguage, line: number, pre = ''): Guard[] {
+function detectGuards(text: string, lang: PolicyLanguage, line: number, pre = '', post: () => string = () => ''): Guard[] {
   if (!hasGuardWords(text)) return []
   const out: Guard[] = []
   for (const [re, kind, langs, fn] of GUARD_RULES) {
     if (langs && !langs.has(lang)) continue
     re.lastIndex = 0
     for (let m = re.exec(text); m; m = re.exec(text)) {
-      const g = fn(m, pre + text.slice(0, m.index))
-      if (g && ((g.roles?.length ?? 0) > 0 || g.action || g.objectType || (g.refs?.length ?? 0) > 0)) {
+      const g = fn(m, pre + text.slice(0, m.index)), soft = kind === 'role_comparison' || kind === 'role_flag'
+      if (g && !(soft && nonRestrictiveRoleCheck(pre + text.slice(0, m.index), m[0], text.slice(m.index + m[0].length), post())) && ((g.roles?.length ?? 0) > 0 || g.action || g.objectType || (g.refs?.length ?? 0) > 0)) {
         out.push({ kind, roles: g.roles ?? [], line, text: text.trim().slice(0, 160), ...(g.action ? { action: g.action } : {}),
           ...(g.objectType ? { objectType: g.objectType } : {}), ...(g.refs ? { refs: g.refs } : {}) })
       }
@@ -274,7 +276,6 @@ const TRPC_ROUTER_DECL_RE = /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:crea
 const TS_MULTILINE_METHOD_RE = /^\s*(?:(?:public|private|protected|static|readonly|override|async)\s+)*([A-Za-z_$]\w*)\s*(?:<[^>{};]*>)?\s*\([^)]*$/
 const CONTROL_KW_RE = /^(?:if|for|while|switch|catch|return|super|constructor)$/
 const NEXT_DYNAMIC_SEG_RE = /^\[\[?(?:\.\.\.)?[^\]]+\]\]?$/
-const CLASS_PREFIX_RE = /@(?:Controller|RequestMapping|RestController)\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]([^'"]*)['"]/
 const NEXT_VERBS: ReadonlySet<string> = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
 
 const normNextSeg = (s: string): string => (NEXT_DYNAMIC_SEG_RE.test(s) ? ':id' : s)
@@ -378,13 +379,13 @@ interface ParsedFile { readonly file: string; readonly lang: PolicyLanguage; rea
 function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
   const lines = f.text.split('\n'), brace = lang !== 'python' && lang !== 'ruby', style = STYLE[lang]
   // Route-registration lines bind their guards to the registered handler (see `collectRoutes`), not to the enclosing function.
-  const lineGuards = lines.map((l, i) => (isRouteLine(l) ? [] : detectGuards(l, lang, i + 1, `${lines[i - 2] ?? ''}\n${lines[i - 1] ?? ''}\n`)))
+  const lineGuards = lines.map((l, i) => (isRouteLine(l) ? [] : detectGuards(l, lang, i + 1, `${lines[i - 2] ?? ''}\n${lines[i - 1] ?? ''}\n`, () => lines.slice(i + 1, i + 5).join('\n'))))
   const classes: ClassInfo[] = []
   lines.forEach((l, i) => {
     const m = CLASS_RE.exec(l)
     if (!m || (lang === 'typescript' && /^\s*\*|\/\//.test(l))) return
     let prefix: string | undefined
-    for (let j = i - 1; j >= 0 && i - j <= 6 && /^\s*(@|#\[|$)/.test(lines[j] ?? ''); j -= 1) prefix ??= CLASS_PREFIX_RE.exec(lines[j] ?? '')?.[1]
+    for (let j = i - 1; j >= 0 && i - j <= 6 && /^\s*(@|#\[|$)/.test(lines[j] ?? ''); j -= 1) prefix ??= classRoutePrefix(lines[j] ?? '')
     classes.push({ name: m[1]!, start: i, end: blockEnd(lines, i, brace), ext: m[2] ?? '', ...(prefix !== undefined ? { prefix } : {}) })
   })
   const classAt = (i: number): ClassInfo | undefined => classes.filter(c => c.start < i && i <= c.end).sort((a, b) => b.start - a.start)[0]
@@ -429,7 +430,7 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
     let routeHint: string | undefined
     for (const l of lines.slice(deco, i + 1)) {
       const m = ROUTE_DECO_RE.exec(l)
-      if (m) { routeHint = `${(m[1] ?? m[2] ?? 'ANY').toUpperCase().replace('ROUTE', 'ANY').replace('ALL', 'ANY')} ${joinPath(c?.prefix, m[3])}`; break }
+      if (m) { const p = decoratorRoutePath(l, c?.prefix); if (p !== undefined) routeHint = `${(m[1] ?? m[2] ?? 'ANY').toUpperCase().replace('ROUTE', 'ANY').replace('ALL', 'ANY')} ${p}`; break }
     }
     if (!routeHint && lang === 'typescript' && deco < i) {
       const gqlM = GQL_DECO_RE.exec(lines.slice(deco, i).join('\n'))
@@ -668,7 +669,7 @@ export function extractPolicyModel(input: {
       const classGs = p.classGuards.filter(x => x.cls === u.cls && (!x.g.only || x.g.only.includes(lname)) && !(x.g.except ?? []).includes(lname)).map(x => x.g)
       const exact = routes.get(`${u.resource}#${lname}`) ?? [], byName = u.handlerLike ? routes.get(`#${lname}`) ?? [] : []
       if (byName.some(r => r.guards.length) && (nameOwners.get(lname)?.size ?? 0) > 1) u.ambiguous = true
-      u.routeHint ??= (exact[0] ?? byName[0])?.hint
+      u.routeHint ??= (exact[0] ?? byName[0])?.hint; if (unanchoredRouteHint(u.routeHint)) delete u.routeHint // `GET /:a/:b` binds every route
       if (u.isServerAction && !u.routeHint && serverActions.size > 0) {
         const hit = serverActions.get(lname)
         if (hit) { u.routeHint = `POST ${hit.pageRoute}#next-action:${hit.actionId.toLowerCase()}`; u.nextActionId = hit.actionId }
