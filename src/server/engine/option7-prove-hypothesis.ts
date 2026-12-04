@@ -107,8 +107,12 @@ export const isProveHypothesisOffered = (env: Env = process.env): boolean => exp
 export interface ProveHypothesisRunEnv { readonly planId: string; readonly plan: ProofPlan; readonly factory: RunEntityFactory | null; readonly asset: CrownJewelAsset }
 /** Injected Proof Compiler (`prove-hypothesis-compiler.ts`): executes the plan on the host and returns the kernel verdict. */
 export type ProveHypothesisRunner = (spec: ProveHypothesisSpec, env: ProveHypothesisRunEnv) => Promise<ProveHypothesisResult & { readonly findingId?: string }>
+/** Secret-free structured telemetry sink (run events): kind + short message + scalar detail (never paths, bodies or args). */
+export type ProveHypothesisEventSink = (kind: string, message: string, detail: Readonly<Record<string, string | number | boolean>>) => void
 /** Host seam carried on `Option7OracleHandlers.proveHypothesis`. */
-export interface ProveHypothesisHost { readonly run?: ProveHypothesisRunner; readonly factory?: RunEntityFactory | null }
+export interface ProveHypothesisHost { readonly run?: ProveHypothesisRunner; readonly factory?: RunEntityFactory | null; readonly onEvent?: ProveHypothesisEventSink }
+/** Who issued the call: the live model tool call, or the Lead Market's Tier-2 `use_prove_hypothesis` hand-off. */
+export type ProveHypothesisCaller = 'model' | 'tier2_redirect'
 export interface ProveHypothesisToolContext {
   readonly allowedOrigins: readonly string[]
   /** Every persona id the run knows (victims may be arm-only); empty => persona ids are not checked. */
@@ -116,7 +120,13 @@ export interface ProveHypothesisToolContext {
   readonly host: ProveHypothesisHost | null
   readonly env?: Env
   readonly onConfirmed?: (outcome: HostAdjudicatedToolOutcome, attackerPersona: string) => void
+  /** Telemetry sink (falls back to `host.onEvent`): one `called` or `rejected` event per call. */
+  readonly onEvent?: ProveHypothesisEventSink
+  readonly caller?: ProveHypothesisCaller
 }
+/** Adapter-level run events: every settled call (`called`) and every typed refusal before the compiler ran (`rejected`). */
+export const PROVE_HYPOTHESIS_CALLED_EVENT = 'v9.option7.prove_hypothesis.called'
+export const PROVE_HYPOTHESIS_REJECTED_EVENT = 'v9.option7.prove_hypothesis.rejected'
 
 export type ProveHypothesisRejectCode = 'INVALID_TOOL_ARGS' | 'ORIGIN_NOT_ALLOWED' | 'UNKNOWN_PERSONA'
 export type ProveHypothesisRejectReason =
@@ -211,8 +221,8 @@ export function buildProofPlan(spec: ProveHypothesisSpec, planId: string): Proof
 const PLAN_SEQ = new WeakMap<object, number>()
 const nextPlanId = (host: object, spec: ProveHypothesisSpec): string => { const n = (PLAN_SEQ.get(host) ?? 0) + 1; PLAN_SEQ.set(host, n); return `plan_${spec.hypothesisId}_${n}` }
 const summary = (fields: Readonly<Record<string, unknown>>): string => JSON.stringify(fields)
-const toolError = (errorCode: string, reasonCode: string, message: string, hint: string, extra: Readonly<Record<string, unknown>> = {}): string =>
-  summary({ ok: false, tool: PROVE_HYPOTHESIS_TOOL, errorCode, reasonCode, wireSent: false, message, hint, ...extra })
+const errorPayload = (errorCode: string, reasonCode: string, message: string, hint: string, extra: Readonly<Record<string, unknown>> = {}): Record<string, unknown> =>
+  ({ ok: false, tool: PROVE_HYPOTHESIS_TOOL, errorCode, reasonCode, wireSent: false, message, hint, ...extra })
 const stepView = (s: ProofStep): Record<string, unknown> => ({ stepId: s.stepId, kind: s.kind, persona: s.persona, ...(s.operation ? { method: s.operation.method, path: s.operation.path } : {}), ...(s.exchangeId ? { exchangeId: s.exchangeId } : {}) })
 
 /** Host outcome for a relayed compiler verdict (the coordinator's finding ledger records it when confirmed). */
@@ -224,28 +234,113 @@ function toHostOutcome(spec: ProveHypothesisSpec, result: ProveHypothesisResult 
   }
 }
 
-/** Execute one `prove_hypothesis` call (flag gate -> strict parse -> plan -> injected compiler or standalone precondition check). */
-export async function executeProveHypothesis(ctx: ProveHypothesisToolContext, asset: CrownJewelAsset, action: unknown): Promise<string> {
-  const env = ctx.env ?? process.env
-  if (!isProveHypothesisOffered(env)) return toolError('TOOL_DISABLED', 'prove_hypothesis_disabled', 'prove_hypothesis is not enabled for this run.', 'Use prove_boundary, verify_claim or run_experiment.')
+/** Structured outcome of one `prove_hypothesis` call: the tool summary payload plus the typed verdict callers branch on. */
+export interface ProveHypothesisCallOutcome {
+  readonly confirmed: boolean
+  /** Compiler status, `dry_run` (no compiler wired) or `rejected` (typed refusal before any plan ran). */
+  readonly status: ProveHypothesisResult['status'] | 'dry_run' | 'rejected'
+  readonly reasonCode: string
+  readonly findingId?: string
+  readonly payload: Readonly<Record<string, unknown>>
+}
+
+/** Single authoritative `prove_hypothesis` path (flag gate -> strict parse -> plan -> injected compiler or standalone precondition check). */
+export async function runProveHypothesisCall(ctx: ProveHypothesisToolContext, asset: CrownJewelAsset, action: unknown): Promise<ProveHypothesisCallOutcome> {
+  const env = ctx.env ?? process.env, sink = ctx.onEvent ?? ctx.host?.onEvent, caller = ctx.caller ?? 'model'
+  const refuse = (errorCode: string, reasonCode: string, message: string, hint: string, extra: Readonly<Record<string, unknown>> = {}): ProveHypothesisCallOutcome => {
+    emitEvent(sink, PROVE_HYPOTHESIS_REJECTED_EVENT, `prove_hypothesis rejected: ${errorCode} (${reasonCode})`, { caller, errorCode, reasonCode, wireSent: false })
+    return { confirmed: false, status: 'rejected', reasonCode, payload: errorPayload(errorCode, reasonCode, message, hint, extra) }
+  }
+  if (!isProveHypothesisOffered(env)) return refuse('TOOL_DISABLED', 'prove_hypothesis_disabled', 'prove_hypothesis is not enabled for this run.', 'Use prove_boundary, verify_claim or run_experiment.')
   const parsed = parseProveHypothesisArgs(action, ctx)
-  if (!parsed.ok) return toolError(parsed.reject.errorCode, parsed.reject.reasonCode, parsed.reject.message, REJECT_HINTS[parsed.reject.reasonCode], { fields: parsed.reject.fields })
+  if (!parsed.ok) return refuse(parsed.reject.errorCode, parsed.reject.reasonCode, parsed.reject.message, REJECT_HINTS[parsed.reject.reasonCode], { fields: parsed.reject.fields })
   const host = ctx.host, spec = parsed.spec
-  if (!host || (!host.run && !host.factory)) return toolError('PROVE_HYPOTHESIS_UNAVAILABLE', 'compiler_unavailable', 'prove_hypothesis has no proof compiler or entity factory on this run.', 'Use prove_boundary for this authz boundary.')
+  if (!host || (!host.run && !host.factory)) return refuse('PROVE_HYPOTHESIS_UNAVAILABLE', 'compiler_unavailable', 'prove_hypothesis has no proof compiler or entity factory on this run.', 'Use prove_boundary for this authz boundary.')
   const planId = nextPlanId(host, spec), plan = buildProofPlan(spec, planId)
+  const settle = (out: ProveHypothesisCallOutcome): ProveHypothesisCallOutcome => {
+    emitEvent(sink, PROVE_HYPOTHESIS_CALLED_EVENT, `prove_hypothesis ${spec.hypothesisClass}: ${out.status} (${out.reasonCode})`, { caller, hypothesisClass: spec.hypothesisClass, status: out.status, reasonCode: out.reasonCode, verified: out.confirmed, ...(out.findingId ? { findingId: out.findingId } : {}) })
+    return out
+  }
   if (!host.run) { // standalone: plan + entity-recipe precondition only (zero wire traffic)
     const synthesizable = Boolean(host.factory?.recipeFor(spec.entityKind)) || (spec.worldSeedRefs?.length ?? 0) > 0
-    return summary({ ok: true, tool: PROVE_HYPOTHESIS_TOOL, dryRun: true, planId, hypothesisClass: spec.hypothesisClass, status: synthesizable ? 'inconclusive' : 'precondition_unsynthesizable', reasonCode: synthesizable ? 'compiler_unavailable' : 'no_recipe', verified: false, wireSent: false, entityKind: spec.entityKind, steps: plan.steps.map(stepView), hint: synthesizable ? 'Plan is synthesizable but no proof compiler is wired; use prove_boundary.' : `No create recipe is known for entity kind '${spec.entityKind}': record one victim create via http_send (or pass worldSeedRefs) and retry.` })
+    const reasonCode = synthesizable ? 'compiler_unavailable' : 'no_recipe'
+    return settle({ confirmed: false, status: 'dry_run', reasonCode, payload: { ok: true, tool: PROVE_HYPOTHESIS_TOOL, dryRun: true, planId, hypothesisClass: spec.hypothesisClass, status: synthesizable ? 'inconclusive' : 'precondition_unsynthesizable', reasonCode, verified: false, wireSent: false, entityKind: spec.entityKind, steps: plan.steps.map(stepView), hint: synthesizable ? 'Plan is synthesizable but no proof compiler is wired; use prove_boundary.' : `No create recipe is known for entity kind '${spec.entityKind}': record one victim create via http_send (or pass worldSeedRefs) and retry.` } })
   }
   const result = await host.run(spec, { planId, plan, factory: host.factory ?? null, asset })
-  if (result.planId !== planId || result.hypothesisClass !== spec.hypothesisClass) return toolError('COMPILER_CONTRACT_VIOLATION', 'plan_mismatch', 'prove_hypothesis compiler returned a verdict for a different plan; it was discarded.', 'Retry once; report if it persists.', { planId })
+  if (result.planId !== planId || result.hypothesisClass !== spec.hypothesisClass) return refuse('COMPILER_CONTRACT_VIOLATION', 'plan_mismatch', 'prove_hypothesis compiler returned a verdict for a different plan; it was discarded.', 'Retry once; report if it persists.', { planId })
   const outcome = toHostOutcome(spec, result)
   if (outcome.confirmed) ctx.onConfirmed?.(outcome, spec.attackerPersona)
-  return summary({
-    ok: true, tool: PROVE_HYPOTHESIS_TOOL, planId, hypothesisClass: spec.hypothesisClass, status: result.status, reasonCode: result.reasonCode, verified: outcome.confirmed,
-    oracle: outcome.oracleId, wireSent: outcome.exchangeIds.length > 0, steps: result.steps.map(stepView), ...(result.findingId ? { findingId: result.findingId } : {}),
-    ledger: { handles: result.ledger.handles.length, baselines: result.ledger.baselines.length, worldSeeds: result.ledger.referencedWorldSeeds.length },
+  return settle({
+    confirmed: outcome.confirmed, status: result.status, reasonCode: result.reasonCode, ...(result.findingId ? { findingId: result.findingId } : {}),
+    payload: {
+      ok: true, tool: PROVE_HYPOTHESIS_TOOL, planId, hypothesisClass: spec.hypothesisClass, status: result.status, reasonCode: result.reasonCode, verified: outcome.confirmed,
+      oracle: outcome.oracleId, wireSent: outcome.exchangeIds.length > 0, steps: result.steps.map(stepView), ...(result.findingId ? { findingId: result.findingId } : {}),
+      ledger: { handles: result.ledger.handles.length, baselines: result.ledger.baselines.length, worldSeeds: result.ledger.referencedWorldSeeds.length },
+    },
   })
+}
+
+/** Telemetry is additive: a throwing sink never changes the tool outcome. */
+function emitEvent(sink: ProveHypothesisEventSink | undefined, kind: string, message: string, detail: Readonly<Record<string, string | number | boolean>>): void {
+  if (!sink) return
+  try { sink(kind, message, detail) } catch { /* additive telemetry: the verdict path never depends on the sink */ }
+}
+
+/** Execute one model-issued `prove_hypothesis` call and render its tool summary. */
+export async function executeProveHypothesis(ctx: ProveHypothesisToolContext, asset: CrownJewelAsset, action: unknown): Promise<string> {
+  return summary((await runProveHypothesisCall(ctx, asset, action)).payload)
+}
+
+/** Lead fields the Tier-2 `use_prove_hypothesis` hand-off reads (a structural slice of `ExecutableLead`). */
+export interface ProvableLead {
+  readonly id: string; readonly origin?: string; readonly method?: string; readonly pathTemplate?: string; readonly vulnClass: string; readonly requiredPersonas: readonly string[]
+}
+/** Lead vuln class -> hypothesis class family (tenancy classes are refined by method); unmapped classes are not provable here. */
+const LEAD_CLASS_FAMILY: Readonly<Record<string, 'tenancy' | 'intra_tenant_rbac' | 'field_scope_rls'>> = {
+  bola: 'tenancy', idor: 'tenancy', cross_tenant_data_access: 'tenancy', tenant_isolation: 'tenancy', privileged_read_bola: 'tenancy', broken_access_control: 'tenancy', cross_tenant_write: 'tenancy',
+  bfla: 'intra_tenant_rbac', weak_guard_bfla: 'intra_tenant_rbac', privilege_escalation: 'intra_tenant_rbac', field_scope_rls: 'field_scope_rls',
+}
+const isPathParamSegment = (seg: string): boolean => seg.startsWith(':') || (seg.startsWith('{') && seg.endsWith('}')) || (seg.startsWith('[') && seg.endsWith(']'))
+export type LeadHypothesisArgs = { readonly ok: true; readonly args: Readonly<Record<string, unknown>> } | { readonly ok: false; readonly reasonCode: string }
+
+/**
+ * Deterministic `prove_hypothesis` args for one stuck authz lead (no LLM): class from the lead vuln class (+ method),
+ * the single entity-id path parameter rewritten to the compiler's `{id}` slot, victim / attacker from the lead's required
+ * personas (then the run roster, anon excluded). Leads that cannot be stated as ONE literal hypothesis return a typed
+ * `reasonCode`; the args still pass through the strict `parseProveHypothesisArgs` like any model call.
+ */
+export function proveHypothesisArgsForLead(lead: ProvableLead, personaIds: readonly string[], fallbackOrigin?: string): LeadHypothesisArgs {
+  const family = LEAD_CLASS_FAMILY[lead.vulnClass.trim().toLowerCase()]
+  if (!family) return { ok: false, reasonCode: 'unmapped_vuln_class' }
+  const method = (lead.method ?? '').trim().toUpperCase(), origin = (lead.origin ?? fallbackOrigin ?? '').trim()
+  if (!method || !origin || !lead.pathTemplate?.startsWith('/')) return { ok: false, reasonCode: 'operation_unbound' }
+  const segs = lead.pathTemplate.split('/'), params = segs.filter(isPathParamSegment)
+  if (params.length > 1 || (family !== 'intra_tenant_rbac' && params.length === 0)) return { ok: false, reasonCode: 'path_not_single_entity' }
+  const path = segs.map(seg => (isPathParamSegment(seg) ? '{id}' : seg)).join('/')
+  const roster = personaIds.filter(p => !ANON_IDS.has(p.trim().toLowerCase()))
+  const ordered = [...new Set([...lead.requiredPersonas.filter(p => roster.length === 0 || roster.includes(p)), ...roster])].filter(p => !ANON_IDS.has(p.trim().toLowerCase()))
+  if (ordered.length < 2) return { ok: false, reasonCode: 'personas_unavailable' }
+  const hypothesisClass: ProveHypothesisClass = family !== 'tenancy' ? family : READ_METHODS.has(method) ? 'tenancy_read' : method === 'DELETE' ? 'tenancy_delete' : 'tenancy_write'
+  return { ok: true, args: { hypothesisClass, victimPersona: ordered[0]!, attackerPersona: ordered[1]!, target: { origin, method, path } } }
+}
+
+/** Typed Tier-2 hand-off verdict: only a kernel `confirmed` / `refuted` settles the lead; everything else stays inconclusive. */
+export interface LeadProofOutcome { readonly verdict: 'confirmed' | 'refuted' | 'inconclusive'; readonly reasonCode: string; readonly findingId?: string }
+
+/** Run one stuck authz lead through the SAME `prove_hypothesis` path a model call takes (strict parse, plan, compiler, kernel). */
+export async function proveLeadHypothesis(input: {
+  readonly host: ProveHypothesisHost | null | undefined; readonly lead: ProvableLead; readonly asset: CrownJewelAsset
+  readonly allowedOrigins: readonly string[]; readonly personaIds: readonly string[]; readonly fallbackOrigin?: string; readonly env?: Env
+}): Promise<LeadProofOutcome> {
+  if (!input.host?.run) return { verdict: 'inconclusive', reasonCode: 'compiler_unavailable' }
+  const built = proveHypothesisArgsForLead(input.lead, input.personaIds, input.fallbackOrigin)
+  if (!built.ok) {
+    emitEvent(input.host.onEvent, PROVE_HYPOTHESIS_REJECTED_EVENT, `prove_hypothesis rejected: LEAD_NOT_PROVABLE (${built.reasonCode})`, { caller: 'tier2_redirect', errorCode: 'LEAD_NOT_PROVABLE', reasonCode: built.reasonCode, wireSent: false })
+    return { verdict: 'inconclusive', reasonCode: built.reasonCode }
+  }
+  const out = await runProveHypothesisCall({ allowedOrigins: input.allowedOrigins, personaIds: input.personaIds, host: input.host, caller: 'tier2_redirect', ...(input.env ? { env: input.env } : {}) }, input.asset, built.args)
+  const verdict = out.confirmed ? 'confirmed' : out.status === 'refuted' ? 'refuted' : 'inconclusive'
+  return { verdict, reasonCode: out.reasonCode, ...(out.findingId ? { findingId: out.findingId } : {}) }
 }
 
 /** Direct single-hop authz oracles that `prove_hypothesis` supersedes on `verify_chain`. */
@@ -286,7 +381,7 @@ export interface LiveProveHypothesisDeps {
   readonly kisSink?: V11KisSink
   /** Same persistence seam as `verify_chain` direct-oracle confirmations; returns the persisted finding id. */
   readonly persistFinding: (input: ProveHypothesisPersistInput) => string
-  readonly onEvent?: (kind: string, message: string, detail: Readonly<Record<string, string | number | boolean>>) => void
+  readonly onEvent?: ProveHypothesisEventSink
   readonly env?: Env
 }
 
@@ -358,5 +453,5 @@ export function createLiveProveHypothesisHost(deps: LiveProveHypothesisDeps): Pr
     })
     return settle({ ...result, findingId }, evidence)
   }
-  return { run, factory }
+  return { run, factory, ...(deps.onEvent ? { onEvent: deps.onEvent } : {}) }
 }

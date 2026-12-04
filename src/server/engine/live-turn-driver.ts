@@ -119,8 +119,8 @@ export const OPTION7_PI_TOOLS: readonly Tool[] = [
       })),
     }),
   },
-  { name: 'read_source', description: 'Read up to 120 numbered lines of a white-box repository source file (repoDir-jailed).', parameters: obj({ path: str(), startLine: opt(num()), endLine: opt(num()) }) },
-  { name: 'grep_source', description: 'Literal case-insensitive substring search across white-box repository source files (up to 25 hits).', parameters: obj({ query: str(), pathPrefix: opt(str()), maxMatches: opt(num()) }) },
+  { name: 'read_source', description: 'Read up to 120 numbered lines of a white-box repository source file (repoDir-jailed) by default; maxLines widens the window up to 250 lines (12 KB); a startLine-only read extends to the end of the enclosing block. A directory path returns a cursor-paged sibling-file listing (offset / cursor from nextCursor, pageSize; default 120 per page).', parameters: obj({ path: str(), startLine: opt(num()), endLine: opt(num()), maxLines: opt(num()), offset: opt(num()), cursor: opt(str()), pageSize: opt(num()) }) },
+  { name: 'grep_source', description: 'Literal case-insensitive substring search across white-box repository source files, cursor-paged: default 25 hits per page, pageSize up to 60 (maxMatches is a legacy alias); every hit stays reachable by passing the previous nextCursor as cursor (or offset). Returns { matches, nextCursor, hasMore, totalMatches }.', parameters: obj({ query: str(), pathPrefix: opt(str()), maxMatches: opt(num()), offset: opt(num()), cursor: opt(str()), pageSize: opt(num()) }) },
   { name: 'repo_bash', description: 'Run one read-only bash command in the sandboxed white-box repository at /repos (cwd is relative to /repos). Builtins: rg, grep, find, jq, awk, sed, head, tail, wc, sort, uniq, cut, tr, xargs, ls, cat, tree, pipes, loops, variables. No network, no repo writes, no python/node; output capped at 16 KiB, timeoutMs clamped to 1000-30000 (default 15000).', parameters: obj({ command: str(), cwd: opt(str()), timeoutMs: opt(num()) }) },
   { name: 'code_graph', description: 'Bounded zero-shell code-graph query over the white-box repository (repo root is host-bound; never chosen by you). action: definitions (symbol, optional language) | callers (symbol) | route_handler (routeHint, e.g. "GET /api/orders/:id") | middleware_chain (file, symbol) | stats. Returns at most 25 repo-relative rows; prefer it over repeated grep_source/repo_bash scans.', parameters: obj({ action: str(), symbol: opt(str()), language: opt(str()), routeHint: opt(str()), file: opt(str()), maxResults: opt(num()) }) },
   { name: 'read_app_files', description: 'White-box auditor follow-up: read up to 6 whole source files (app-relative paths) strictly inside the current app unit root (app-root jailed).', parameters: obj({ files: arr(str()) }) },
@@ -144,13 +144,20 @@ export const OPTION7_PI_TOOLS: readonly Tool[] = [
   { name: 'complete', description: 'Finish the current asset or branch verification sweep.', parameters: obj({ summary: opt(str()) }) },
 ]
 
-/** Model-visible tool names for one turn: the single authoritative `expandOption7ToolSurface` (companions, `KOVO_PROVE_HYPOTHESIS_V1`, `KOVO_STATIC_TOOL_SURFACE`). */
-export function expandOption7ToolNames(toolNames: readonly string[], env: Readonly<Record<string, string | undefined>> = process.env): string[] {
-  return expandOption7ToolSurface(toolNames, env)
+/**
+ * Turn request with an explicit tool-surface mode. `expand` (default `true`) runs the authoritative
+ * `expandOption7ToolSurface` (proof-host companions, `prove_hypothesis`); `expand: false` offers EXACTLY `toolNames`
+ * for callers that only execute their own closed tool set (Tier-2 proof synthesis, hunters) so the model is never shown a
+ * tool its caller would drop. Wrappers that spread the request (`{ ...req }`) carry the flag through unchanged.
+ */
+export interface Option7SurfaceTurnRequest extends Option7TurnRequest { readonly expand?: boolean }
+/** Model-visible tool names for one turn: the single authoritative `expandOption7ToolSurface` (companions, `KOVO_PROVE_HYPOTHESIS_V1`, `KOVO_STATIC_TOOL_SURFACE`); `expand: false` => exactly `toolNames`. */
+export function expandOption7ToolNames(toolNames: readonly string[], env: Readonly<Record<string, string | undefined>> = process.env, expand = true): string[] {
+  return expand ? expandOption7ToolSurface(toolNames, env) : [...new Set(toolNames)]
 }
-/** Provider tool schemas offered on one turn (declared `OPTION7_PI_TOOLS` filtered by the expanded surface; empty turn => none). */
-export function option7ActiveTools(toolNames: readonly string[], env: Readonly<Record<string, string | undefined>> = process.env): Tool[] {
-  const allowed = new Set(expandOption7ToolNames(toolNames, env))
+/** Provider tool schemas offered on one turn (declared `OPTION7_PI_TOOLS` filtered by the turn surface; empty turn => none). */
+export function option7ActiveTools(toolNames: readonly string[], env: Readonly<Record<string, string | undefined>> = process.env, expand = true): Tool[] {
+  const allowed = new Set(expandOption7ToolNames(toolNames, env, expand))
   return OPTION7_PI_TOOLS.filter(t => allowed.has(t.name))
 }
 
@@ -285,7 +292,7 @@ interface CandidateAttemptOutcome {
 async function runCandidateAttempt(
   deps: V9TurnDriverDeps,
   candidate: ResolvedModelProfile,
-  req: Option7TurnRequest,
+  req: Option7SurfaceTurnRequest,
   sessionKey: string,
   remainingMs: number,
   assertTurnBudget: () => void,
@@ -325,7 +332,7 @@ async function runCandidateAttempt(
       },
     }))
     const { systemPrompt, piMessages } = toV9PiMessages(req.messages, model)
-    const activeTools = option7ActiveTools(req.toolNames)
+    const activeTools = option7ActiveTools(req.toolNames, process.env, req.expand !== false)
     const stream = models.stream(model, { systemPrompt, messages: piMessages, ...(activeTools.length > 0 ? { tools: activeTools } : {}) }, { sessionId: sessionKey, signal: attemptSignal })
     for await (const ev of stream) {
       const type = (ev as { type?: unknown }).type
