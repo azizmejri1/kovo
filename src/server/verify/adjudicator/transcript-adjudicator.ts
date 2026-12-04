@@ -219,7 +219,7 @@ const REASON_FALLBACK_SLOTS: ReadonlyArray<readonly [MissingFactSlot, readonly s
   ['preflight_replay', ['preflight', 'is not a succeeding probe exchange']],
 ]
 
-const WRITE_DELETE_SEED_CODES: ReadonlySet<string> = new Set(['missing_victim_seed_canary', 'victim_mint_unbound']); /** Secondary-FK write class hints (`secondary_fk_bola`, `secondary-fk write`, `foreign_key_injection`, `fk_bola`, ...). */ const SECONDARY_FK_HINT_RE = /secondary[_\s-]?fk|foreign[_\s-]?key|(?:^|[_\s-])fk[_\s-](?:bola|write|binding|injection)/
+const WRITE_DELETE_SEED_CODES: ReadonlySet<string> = new Set(['missing_victim_seed_canary', 'victim_mint_unbound']); /** Secondary-FK write class hints (`secondary_fk_bola`, `secondary-fk write`, `foreign_key_injection`, `fk_bola`, ...). */ export const SECONDARY_FK_HINT_RE = /secondary[_\s-]?fk|foreign[_\s-]?key|(?:^|[_\s-])fk[_\s-](?:bola|write|binding|injection)/
 
 /** Map a kernel `rejectedBy` code and/or structured reason into a typed `MissingFactSlot`. */
 export function classifyMissingFactSlot(

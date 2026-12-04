@@ -24,7 +24,7 @@ import {
   VERIFY_NONCE_ENV, VERIFY_RPC_CONTEXT_ENV, VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_TOKEN_ENV, VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import { normalizeSessionGroupRole } from '../src/server/verify/rpc/session-group-role.ts'
-import { REPRODUCER_VERIFY_CONTEXT_SHIM } from '../src/server/verify/script/plain-reproducer-shim.ts'
+import { withReproducerPrimitives } from '../src/server/verify/script/plain-reproducer-shim.ts'
 import {
   VerifyContext, makeHttpApi, normalizeSessionGroupRole as sdkNormalizeSessionGroupRole, preflightHttpShape,
   type HttpOptions, type HttpTarget,
@@ -134,8 +134,9 @@ test('session group roles: host normalizer maps descriptive arm labels, fails cl
 })
 
 test('plain-reproducer shim wraps the SDK httpCall seam (so { credential } reaches every ctx.http form)', () => {
-  assert.match(REPRODUCER_VERIFY_CONTEXT_SHIM, /P\.httpCall = function/)
-  assert.doesNotMatch(REPRODUCER_VERIFY_CONTEXT_SHIM, /P\.http = function/)
+  const shimmed = withReproducerPrimitives('export default async function (ctx) {}')
+  assert.match(shimmed, /P\.httpCall = function/)
+  assert.doesNotMatch(shimmed, /P\.http = function/)
   assert.equal(typeof VerifyContext.prototype.httpCall, 'function')
 })
 

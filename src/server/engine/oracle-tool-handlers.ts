@@ -493,7 +493,7 @@ export function createV9LiveOracleHandlers(deps: {
       scriptSubmissions += 1
       const title = (args.title ?? 'v11 plain brokered reproducer').trim().slice(0, 160)
       // The staged worker SDK is `kovo_verify.ts`; bridge the plain 5-primitive names onto it (persisted verbatim so retest replays identically).
-      const executedScript = withReproducerPrimitives(trimmedScript)
+      const executedScript = withReproducerPrimitives(trimmedScript, { vulnClass: args.vulnClass ?? null }) // purpose-less ctx.canary.mint defaults per vulnClass
       try {
         const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
         const proof = await runAgentScriptProof({
