@@ -70,7 +70,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "9c396328c49d6aabccdd50927b11f9b227ea2e788d167ebdea46989e34e06358"
+      "astFingerprint": "e9e03617a2c1327b04eee6a3af5de4236519cce0e98710fbf81c81a84a521384"
     },
     {
       "from": "src/server/world-graph.ts",
