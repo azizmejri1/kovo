@@ -616,14 +616,22 @@ test('Wave 4: buildHostRolePremisesFromPolicy never emits scope:sibling and norm
       requiredRoles: ['owner'], file: 'packages/trpc/server/team.router.ts', line: 18,
       evidenceSummary: '2 sibling handlers on team enforce owner; getSecrets enforces no role guard',
     },
+    {
+      kind: 'whitebox_guard_premise', resource: 'team', operationHint: 'GET /api/trpc/team.getSecrets',
+      requiredRoles: ['owner'], file: 'packages/trpc/server/team.router.ts', line: 18,
+      evidenceSummary: 'role_call on getSecrets requires owner',
+    },
   ])
   for (const p of premises) {
     if (p.kind === 'whitebox_guard') assert.equal(p.scope, 'target', 'never emit scope:sibling')
   }
+  // C4-P1: the sibling-inferred GET premise never launders into a binding target guard; only the explicit guard binds.
+  assert.equal(premises.length, 3)
   assert.equal(premises[0]!.kind, 'whitebox_guard')
   assert.equal(premises[0]!.operationKey, 'GET /api/v1/environments/:id/surveys/:id')
   assert.equal(premises[1]!.kind, 'role_defining_mutation')
   assert.equal(premises[2]!.kind, 'whitebox_guard')
+  assert.equal(premises[2]!.kind === 'whitebox_guard' && premises[2]!.guardPattern, 'role_call on getSecrets requires owner')
 
   // 1) Next.js dynamic [param] premise matches concrete CUID segments
   const nextRes = evaluateLiveTenancyOrRbac({
@@ -665,7 +673,7 @@ test('Wave 4: buildHostRolePremisesFromPolicy never emits scope:sibling and norm
   })
   assert.equal(gqlRes.confirmed, true, gqlRes.reason)
 
-  // 3) tRPC sibling premise matches live /api/trpc/team.getSecrets
+  // 3) tRPC explicit target-guard premise matches live /api/trpc/team.getSecrets
   const trpcRes = evaluateLiveTenancyOrRbac({
     oracle: 'intra_tenant_rbac_bfla',
     personas,
@@ -873,9 +881,9 @@ test('Wave 5: GraphQL /graphql<->/metadata fallback & tRPC router-alias matching
   // 2) tRPC router-alias matching: team.getTeamSecrets <-> team.getSecrets (and fail-closed on different router/leaf)
   const trpcAliasPremises = buildHostRolePremisesFromPolicy([
     {
-      kind: 'sibling_handler_premise', resource: 'team', operationHint: 'GET /api/trpc/team.getTeamSecrets',
+      kind: 'whitebox_guard_premise', resource: 'team', operationHint: 'GET /api/trpc/team.getTeamSecrets',
       requiredRoles: ['owner'], file: 'packages/trpc/server/team-router/get-team-secrets.ts', line: 5,
-      evidenceSummary: '3 sibling handlers on team enforce owner; getTeamSecrets enforces no role guard',
+      evidenceSummary: 'role_call on getTeamSecrets requires owner',
     },
   ])
   const trpcAliasOk = evaluateLiveTenancyOrRbac({
