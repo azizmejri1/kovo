@@ -23,7 +23,7 @@ import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import type * as TS from 'typescript'
 
-type JsAstParserState = 'typescript' | 'unavailable' | 'skipped' | 'parse_error'
+type JsAstParserState = 'typescript' | 'unavailable' | 'skipped' | 'parse_error' | 'recovery_budget'
 interface JsAstHttpCall { client: 'trpc' | 'axios' | 'fetch'; url: string; method: string; bodyKeys: string[]; line?: number }
 interface JsAstGraphqlOp {
   kind: 'query' | 'mutation' | 'subscription'; name: string; variables: string[]
@@ -48,6 +48,10 @@ export interface JsAstApiSurface {
 // kovo-cap: physical:JS_AST_WALK_OOM_GUARD — bounds AST nodes visited per untrusted bundle (CPU/heap).
 const MAX_JS_AST_WALK_NODES = 400_000
 const MAX_JS_AST_SOURCE_BYTES = 2 * 1024 * 1024
+// kovo-cap: physical:JS_AST_PARSE_RECOVERY_GUARD — same-line identifier→identifier/literal adjacencies tolerated
+// before the parse is skipped: each one costs `createSourceFile` a missing-`;` recovery + keyword spelling
+// suggestion (~5µs), so a 1 MB `a b a b …` blob would burn >1s while valid JS/TS has ~0 of them.
+const MAX_JS_AST_RECOVERY_PAIRS = 4_096
 const MAX_GRAPHQL_DOC_BYTES = 16 * 1024
 const MAX_STRING_RESOLVE_DEPTH = 8
 // kovo-cap: physical:JS_AST_WALK_OOM_GUARD — bounds each emitted list (worker → host IPC bytes).
@@ -194,6 +198,47 @@ function parseGraphqlOps(text: string): Array<Omit<JsAstGraphqlOp, 'readOnly' | 
   return ops.length > 0 ? ops : null
 }
 
+/**
+ * Strictly O(n) scanner-only pre-pass (no AST, no diagnostics) that early-exits once `content` holds more than
+ * {@link MAX_JS_AST_RECOVERY_PAIRS} same-line `Identifier` → `Identifier`/literal adjacencies. That shape never
+ * occurs in valid JS/TS (contextual keywords such as `of`/`as`/`async` scan as keyword kinds), but every instance
+ * drives `ts.createSourceFile` through per-statement error recovery with a Levenshtein keyword suggestion. Regex
+ * literals and template continuations are rescanned the way the parser does, so their text never counts.
+ */
+function exceedsParseRecoveryBudget(ts: typeof TS, content: string): boolean {
+  const K = ts.SyntaxKind
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, content)
+  const templateBraceDepths: number[] = []
+  let braceDepth = 0
+  let prev: TS.SyntaxKind = K.Unknown
+  let pairs = 0
+  for (let tok = scanner.scan(); tok !== K.EndOfFileToken; tok = scanner.scan()) {
+    if (tok === K.SlashToken || tok === K.SlashEqualsToken) {
+      const divides = prev === K.Identifier || prev === K.CloseParenToken || prev === K.CloseBracketToken
+        || prev === K.CloseBraceToken || prev === K.ThisKeyword || prev === K.SuperKeyword
+        || prev === K.PlusPlusToken || prev === K.MinusMinusToken
+        || (prev >= K.FirstLiteralToken && prev <= K.LastTemplateToken)
+        || (prev > K.LastFutureReservedWord && prev <= K.LastKeyword)
+      if (!divides) tok = scanner.reScanSlashToken()
+    } else if (tok === K.OpenBraceToken) {
+      braceDepth += 1
+    } else if (tok === K.CloseBraceToken) {
+      if (templateBraceDepths.at(-1) === braceDepth) {
+        tok = scanner.reScanTemplateToken(false)
+        if (tok === K.TemplateTail) templateBraceDepths.pop()
+      } else if (braceDepth > 0) {
+        braceDepth -= 1
+      }
+    }
+    if (tok === K.TemplateHead) templateBraceDepths.push(braceDepth)
+    if (prev === K.Identifier && !scanner.hasPrecedingLineBreak()
+      && (tok === K.Identifier || tok === K.StringLiteral || tok === K.NumericLiteral || tok === K.BigIntLiteral)
+      && ++pairs > MAX_JS_AST_RECOVERY_PAIRS) return true
+    prev = tok
+  }
+  return false
+}
+
 /** Explore one untrusted JS/TS bundle. Never throws; malformed or oversized input yields an empty surface. */
 export function extractJsAstApiSurface(content: string, sourceName = ''): JsAstApiSurface {
   if (content.length > MAX_JS_AST_SOURCE_BYTES || /^\s*<(?:!doctype\s+html|html)/i.test(content.slice(0, 256))) {
@@ -201,6 +246,7 @@ export function extractJsAstApiSurface(content: string, sourceName = ''): JsAstA
   }
   const ts = loadTypescript()
   if (!ts) return emptySurface('unavailable')
+  if (exceedsParseRecoveryBudget(ts, content)) return emptySurface('recovery_budget')
   const isTs = /\.(?:m|c)?tsx?(?:[?#]|$)/i.test(sourceName)
   let sf: TS.SourceFile
   try {

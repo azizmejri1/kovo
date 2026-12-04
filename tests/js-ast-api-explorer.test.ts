@@ -99,6 +99,23 @@ test('explorer is bounded and fail-soft on malformed, HTML, and deeply chained i
   assert.equal(surface.parser === 'typescript' || surface.parser === 'parse_error', true)
 })
 
+test('parse-recovery budget skips identifier-run blobs in O(n) but never trips on template/regex/JSX text', () => {
+  assert.equal(extractJsAstApiSurface('query Ab '.repeat(110_000)).parser, 'recovery_budget')
+  assert.equal(extractJsAstApiSurface('word '.repeat(5_000)).parser, 'recovery_budget')
+  // Real code whose template, regex, and JSX text holds thousands of word pairs still gets a full parse.
+  const text = 'lorem ipsum dolor sit amet '.repeat(400)
+  const real = [
+    'import o from"axios";const c=o.create({baseURL:"/api/v3"});',
+    ...Array.from({ length: 40 }, (_, i) => `const t${i}=\`${text}\${a${i}} ${text}\`;const r${i}=/${text}/g.test(x);`),
+    'for (const a of b) a.x();function s(t){return c.post("/orders",{sku:t})}',
+  ].join('\n')
+  const surface = extractJsAstApiSurface(real, 'https://target.invalid/app.js')
+  assert.equal(surface.parser, 'typescript')
+  assert.ok(surface.httpCalls.some(h => h.client === 'axios' && h.url === '/api/v3/orders'), JSON.stringify(surface.httpCalls))
+  const jsx = `export const P = () => <p>${text.repeat(2)}</p>`
+  assert.equal(extractJsAstApiSurface(jsx, 'page.tsx').parser, 'typescript')
+})
+
 test('sanitizeSameOriginPath preserves SPA hash routes and strips bare anchors', () => {
   assert.equal(sanitizeSameOriginPath('/#/admin/users', ORIGIN), '/#/admin/users')
   assert.equal(sanitizeSameOriginPath('#!/admin/users', ORIGIN), '/#!/admin/users')
