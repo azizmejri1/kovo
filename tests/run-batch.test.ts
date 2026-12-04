@@ -5,9 +5,9 @@
  */
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -15,11 +15,25 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(REPO_ROOT, 'scripts', 'run-batch.mjs')
 
-interface Job { name: string; state: string; exit: number | null; endedAt?: number; last?: string }
+interface Job { name: string; state: string; exit: number | null; endedAt?: number; last?: string; node?: string }
+interface BatchJobInput {
+  name: string
+  cmd: string
+  cwd?: string
+  kind?: string
+  remoteCmd?: string
+  remoteBundle?: boolean
+  remoteBranch?: string
+  remoteBaseRef?: string
+  remoteRepoDir?: string
+  repoDir?: string
+}
 interface BatchOpts {
-  jobs: Array<{ name: string; cmd: string; cwd?: string }>
+  jobs: BatchJobInput[]
   maxParallel: number
   pool?: string
+  remoteBundle?: boolean
+  remoteRepoDir?: string
   failFast: boolean
   keepRunning: boolean
   logDir?: string
@@ -28,11 +42,21 @@ interface BatchOpts {
 }
 interface BatchModule {
   parseArgs(argv: string[], deps?: { readFile?: (p: string) => string; env?: NodeJS.ProcessEnv }): BatchOpts
+  resolveRemoteBundleConfig(job: BatchJobInput, opts?: Partial<BatchOpts>, env?: NodeJS.ProcessEnv): Record<string, string> | null
   batchExitCode(jobs: Job[]): number
   statusLine(text: string): string
   runBatch(
     opts: BatchOpts,
-    deps?: { env?: NodeJS.ProcessEnv; stdout?: { write(s: string): unknown }; stderr?: { write(s: string | Buffer): unknown }; signalTarget?: EventEmitter; killGraceMs?: number },
+    deps?: {
+      env?: NodeJS.ProcessEnv
+      stdout?: { write(s: string): unknown }
+      stderr?: { write(s: string | Buffer): unknown }
+      signalTarget?: EventEmitter
+      killGraceMs?: number
+      poolNodes?: Array<Record<string, unknown>>
+      probePool?: (nodes: Array<Record<string, unknown>>) => Promise<{ probedAt: number; nodes: Array<Record<string, unknown>> }>
+      poolPollMs?: number
+    },
   ): Promise<{ exitCode: number; jobs: Job[]; table: string }>
   BatchUsageError: new (m: string) => Error
   TIMEOUT_EXIT_CODE: number
@@ -361,5 +385,256 @@ describe('run-batch: --job-timeout-sec', () => {
     const r = runCli(['--job-timeout-sec', '5', '--job', 'a=sleep 0.2', '--job', 'b=exit 42'])
     assert.equal(r.status, 42)
     assert.ok(!r.stdout.includes('TIMEOUT'))
+  })
+})
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  }).trim()
+}
+
+function makeFakeSshScp(remoteHome: string, mode: 'ok' | 'unreachable' = 'ok') {
+  const dir = tmp('kovo-rb-ssh-')
+  const sshPath = join(dir, 'ssh')
+  const scpPath = join(dir, 'scp')
+  writeFileSync(
+    sshPath,
+    `#!/usr/bin/env bash
+set -euo pipefail
+MODE=${JSON.stringify(mode)}
+REMOTE_HOME=${JSON.stringify(remoteHome)}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+HOST="$1"; shift
+SCRIPT="$*"
+if [[ "$MODE" == "unreachable" ]]; then
+  echo "ssh: connect to $HOST failed" >&2
+  exit 255
+fi
+HOME="$REMOTE_HOME" /bin/sh -c "$SCRIPT"
+`,
+  )
+  writeFileSync(
+    scpPath,
+    `#!/usr/bin/env bash
+set -euo pipefail
+MODE=${JSON.stringify(mode)}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) shift 2 ;;
+    -q) shift ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+if [[ "$MODE" == "unreachable" ]]; then exit 255; fi
+SRC="\${1#*:}"
+DST="\${2#*:}"
+cp "$SRC" "$DST"
+`,
+  )
+  chmodSync(sshPath, 0o755)
+  chmodSync(scpPath, 0o755)
+  return { sshPath, scpPath }
+}
+
+function makeLocalAndRemoteRepos() {
+  const localRepo = tmp('kovo-rb-local-')
+  const remoteHome = tmp('kovo-rb-rhome-')
+  const remoteRepo = join(remoteHome, 'guardian-lab', 'repo')
+  mkdirSync(dirname(remoteRepo), { recursive: true })
+  git(localRepo, 'init', '-b', 'main')
+  writeFileSync(join(localRepo, 'base.txt'), 'v1\n')
+  git(localRepo, 'add', 'base.txt')
+  git(localRepo, 'commit', '-m', 'init')
+  execFileSync('git', ['clone', '--quiet', localRepo, remoteRepo], { encoding: 'utf8' })
+  return { localRepo, remoteHome, remoteRepo }
+}
+
+describe('run-batch: remote git-bundle SSH dispatch', () => {
+  it('parses --remote-bundle, --remote-repo-dir, and per-job remoteBranch/remoteBundle; rejects invalid targets', () => {
+    const o = mod.parseArgs(['--pool', 'remote', '--remote-bundle', '--remote-repo-dir', '~/guardian-lab/repo', '--job', 'cw=echo hi'])
+    assert.equal(o.remoteBundle, true)
+    assert.equal(o.remoteRepoDir, '~/guardian-lab/repo')
+    assert.deepEqual(mod.resolveRemoteBundleConfig(o.jobs[0], o, {}), { remoteRepoDir: '~/guardian-lab/repo', baseRef: 'HEAD' })
+    // Without remoteCmd or remote bundle config, resolveRemoteBundleConfig returns null (executes locally).
+    assert.equal(mod.resolveRemoteBundleConfig({ name: 'plain', cmd: 'echo hi' }, {}, {}), null)
+    // Explicit remoteCmd wins over remoteBundle.
+    assert.equal(mod.resolveRemoteBundleConfig({ name: 'x', cmd: 'a', remoteCmd: 'b', remoteBundle: true }, {}, {}), null)
+
+    const files: Record<string, string> = {
+      '/rb.json': JSON.stringify([{ name: 'cw', cmd: 'echo ok', kind: 'coding-worker', remoteBranch: 'agents/rb-1', remoteRepoDir: '~/guardian-lab/repo' }]),
+    }
+    const parsed = mod.parseArgs(['--pool', 'remote', '--jobs-file', '/rb.json'], { readFile: (p) => files[p] })
+    assert.equal(parsed.jobs[0].remoteBranch, 'agents/rb-1')
+
+    for (const bad of [
+      ['--remote-repo-dir', 'relative/path', '--job', 'a=x'],
+      ['--pool', 'remote', '--job', 'a=x'],
+    ]) {
+      assert.throws(() => mod.parseArgs(bad), mod.BatchUsageError, JSON.stringify(bad))
+    }
+    files['/bad-branch.json'] = JSON.stringify([{ name: 'cw', cmd: 'x', remoteBranch: '../bad' }])
+    assert.throws(() => mod.parseArgs(['--jobs-file', '/bad-branch.json'], { readFile: (p) => files[p] }), mod.BatchUsageError)
+  })
+
+  const GB = 1024 * 1024
+  const poolRegistry = [
+    { name: 'local', local: true, interactive: true },
+    { name: 'kovo-worker-1', host: 'kovo-worker-1', local: false, interactive: false },
+  ]
+  const idleRemoteProbe = async (nodes: Array<Record<string, unknown>>) => ({
+    probedAt: Date.now(),
+    nodes: [
+      { name: 'local', local: true, interactive: true, online: true, load1: 18, load5: 18, nproc: 32, memTotalKb: 92 * GB, memAvailKb: 60 * GB, hasClaude: true, hasDocker: true, hasKvm: true },
+      { name: 'kovo-worker-1', host: 'kovo-worker-1', local: false, interactive: false, online: true, load1: 0.5, load5: 0.5, nproc: 32, memTotalKb: 92 * GB, memAvailKb: 85 * GB, hasClaude: true, hasDocker: true, hasKvm: true },
+    ].filter((n) => nodes.some((x) => x.name === n.name)),
+  })
+
+  it('dispatches coding-worker over SSH via git bundle when hasClaude=true, pulls back branch commit on exit 0, and keeps unconfigured jobs local', async () => {
+    const { localRepo, remoteHome, remoteRepo } = makeLocalAndRemoteRepos()
+    const { sshPath, scpPath } = makeFakeSshScp(remoteHome, 'ok')
+    const outChunks: string[] = []
+    const errChunks: string[] = []
+
+    const commitCmd = [
+      'echo "node=$KOVO_POOL_NODE remote=$KOVO_POOL_REMOTE kind=$KOVO_POOL_JOB_KIND branch=$KOVO_REMOTE_BRANCH" > remote-output.txt',
+      'git config user.name Test && git config user.email test@example.com',
+      'git add remote-output.txt && git commit -q -m "remote worker change"',
+      'echo "[dispatch-worker] DONE status=clean exit=0 log=/tmp/remote.log"',
+    ].join(' && ')
+
+    const r = await mod.runBatch(
+      {
+        jobs: [
+          {
+            name: 'cw1',
+            cmd: commitCmd,
+            kind: 'coding-worker',
+            repoDir: localRepo,
+            remoteBranch: 'agents/remote-coding-1',
+            remoteRepoDir: '~/guardian-lab/repo',
+          },
+          {
+            name: 'plain',
+            cmd: 'echo "plain-local $KOVO_POOL_NODE $KOVO_POOL_REMOTE"',
+          },
+        ],
+        maxParallel: Infinity,
+        failFast: false,
+        keepRunning: false,
+        logDir: tmp('kovo-rb-logs-'),
+        pool: 'auto',
+      },
+      {
+        env: { ...process.env, CI: 'true', KOVO_SSH_BIN: sshPath, KOVO_SCP_BIN: scpPath },
+        stdout: { write: (s) => outChunks.push(s) },
+        stderr: { write: (s) => errChunks.push(String(s)) },
+        poolNodes: poolRegistry,
+        probePool: idleRemoteProbe,
+        poolPollMs: 20,
+      },
+    )
+    assert.equal(r.exitCode, 0, outChunks.join('') + errChunks.join(''))
+    const byName = Object.fromEntries(r.jobs.map((j) => [j.name, j]))
+    assert.equal(byName.cw1.node, 'kovo-worker-1')
+    assert.equal(byName.cw1.last, '[dispatch-worker] DONE status=clean exit=0 log=/tmp/remote.log')
+    assert.equal(byName.plain.node, 'local')
+    assert.equal(byName.plain.last, 'plain-local local 0')
+
+    // Resulting commit was pulled back into local refs/heads/agents/remote-coding-1 via git bundle!
+    const pulled = git(localRepo, 'show', 'refs/heads/agents/remote-coding-1:remote-output.txt')
+    assert.equal(pulled, 'node=kovo-worker-1 remote=1 kind=coding-worker branch=agents/remote-coding-1')
+    // Remote repo stays clean (isolated worktree removed).
+    const wts = git(remoteRepo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree '))
+    assert.equal(wts.length, 1)
+  })
+
+  it('does NOT pull back commits when remote job exits non-zero (preserves exit 42 handoff)', async () => {
+    const { localRepo, remoteHome } = makeLocalAndRemoteRepos()
+    const { sshPath, scpPath } = makeFakeSshScp(remoteHome, 'ok')
+    const errChunks: string[] = []
+    const r = await mod.runBatch(
+      {
+        jobs: [
+          {
+            name: 'cw42',
+            cmd: 'echo partial > p.txt && git config user.name Test && git config user.email test@example.com && git add p.txt && git commit -q -m partial && exit 42',
+            kind: 'coding-worker',
+            repoDir: localRepo,
+            remoteBranch: 'agents/should-not-pull',
+            remoteRepoDir: '~/guardian-lab/repo',
+          },
+        ],
+        maxParallel: Infinity,
+        failFast: false,
+        keepRunning: false,
+        logDir: tmp('kovo-rb-logs-'),
+        pool: 'auto',
+      },
+      {
+        env: { ...process.env, CI: 'true', KOVO_SSH_BIN: sshPath, KOVO_SCP_BIN: scpPath },
+        stdout: { write: () => true },
+        stderr: { write: (s) => errChunks.push(String(s)) },
+        poolNodes: poolRegistry,
+        probePool: idleRemoteProbe,
+        poolPollMs: 20,
+      },
+    )
+    assert.equal(r.exitCode, 42)
+    assert.match(errChunks.join(''), /HANDOFF_IMMEDIATE job=cw42 exit=42/)
+    assert.equal(git(localRepo, 'branch', '--list', 'agents/should-not-pull'), '')
+  })
+
+  it('auto-falls back to local execution under --pool auto if remote SSH becomes unreachable', async () => {
+    const { localRepo, remoteHome } = makeLocalAndRemoteRepos()
+    const { sshPath, scpPath } = makeFakeSshScp(remoteHome, 'unreachable')
+    const errChunks: string[] = []
+    const r = await mod.runBatch(
+      {
+        jobs: [
+          {
+            name: 'cw-fb',
+            cmd: 'echo "ran-on-$KOVO_POOL_NODE-$KOVO_POOL_REMOTE"',
+            kind: 'coding-worker',
+            repoDir: localRepo,
+            remoteBranch: 'agents/fb-1',
+            remoteRepoDir: '~/guardian-lab/repo',
+          },
+        ],
+        maxParallel: Infinity,
+        failFast: false,
+        keepRunning: false,
+        logDir: tmp('kovo-rb-logs-'),
+        pool: 'auto',
+      },
+      {
+        env: { ...process.env, CI: 'true', KOVO_SSH_BIN: sshPath, KOVO_SCP_BIN: scpPath },
+        stdout: { write: () => true },
+        stderr: { write: (s) => errChunks.push(String(s)) },
+        poolNodes: poolRegistry,
+        probePool: idleRemoteProbe,
+        poolPollMs: 20,
+      },
+    )
+    assert.equal(r.exitCode, 0, errChunks.join(''))
+    assert.equal(r.jobs[0].node, 'local')
+    assert.equal(r.jobs[0].last, 'ran-on-local-0')
+    assert.match(errChunks.join(''), /REMOTE_FALLBACK_LOCAL job=cw-fb host=kovo-worker-1/)
   })
 })
