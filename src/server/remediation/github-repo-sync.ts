@@ -125,7 +125,7 @@ export interface RepoCommitDiffMining {
 }
 
 export const DEFAULT_CLONE_DEPTH = 1
-export const DEFAULT_MAX_REPO_DISK_BYTES = 256 * 1024 * 1024
+export const DEFAULT_MAX_REPO_DISK_BYTES = 1024 * 1024 * 1024
 export const DEFAULT_MAX_PROJECT_DISK_BYTES = 1024 * 1024 * 1024
 export const DEFAULT_MAX_REPO_FILES = 50_000
 export const DEFAULT_MAX_PROJECT_FILES = 200_000

@@ -916,7 +916,7 @@ describe('immutable repo snapshots', () => {
   }
 
   test('prepareReposMount ALWAYS stages an isolated snapshot even on clean 0o755/0o644 repos and strips .git, .env, node_modules, and symlinks', t => {
-    assert.equal(DEFAULT_MAX_STAGE_BYTES, 256 * 1024 * 1024)
+    assert.equal(DEFAULT_MAX_STAGE_BYTES, 1024 * 1024 * 1024)
 
     const work = makeTempDir(t, 'kovo-snap-always-')
 

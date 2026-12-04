@@ -332,7 +332,7 @@ test('R3-H-17: async measureDirectoryBytes fails closed on depth >32, enforces f
 })
 
 test('R3-H-17: stageReadableReposTree and prepareReposMount enforce byte cap, file/inode cap, and over-depth fail-closed with clean rollback', t => {
-  assert.equal(DEFAULT_MAX_STAGE_BYTES, 256 * 1024 * 1024)
+  assert.equal(DEFAULT_MAX_STAGE_BYTES, 1024 * 1024 * 1024)
   assert.equal(DEFAULT_MAX_STAGE_FILES, 50_000)
   assert.equal(DEFAULT_MAX_STAGE_DEPTH, 32)
 

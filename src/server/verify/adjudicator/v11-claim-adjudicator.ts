@@ -16,11 +16,15 @@ import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import {
   assertSynchronousVerdict, buildEvidenceFactGraph, evaluateAntiAbuseParity, type AntiAbuseExchange, type BoundKernel,
-  type FieldScopeRlsClaim, type HostCanaryMintRecord, type IdentityBindingClaim, type IntraTenantRbacExchange,
+  type FieldScopeRlsClaim, type HostCanaryMintRecord, type IdentityBindingClaim, type IntraTenantRbacExchange, type IntraTenantRbacInput,
   type FlowCanaryFact, type FlowCanaryMint, type IntraTenantRolePremise, type MintedCanaryInput, type RawFactExchangeInput,
 } from '../../kernel/index.ts'
 import { decodeProtocolRequest, type ProtocolTransport } from '../../protocol/operation-ir.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
+import {
+  captureFlowCanarySnapshot, captureIntraTenantRbacSnapshot, saveKernelInputSnapshot, type KernelInputSnapshotV1, type KisPersona,
+  type KisStoreLike,
+} from '../replay/kernel-input-snapshot.ts'
 
 /** K2a field-scope RLS claim: the kernel derives the mint object identity itself (never from the claim). */
 export interface V11FieldScopeRlsClaim {
@@ -74,6 +78,50 @@ export interface V11ClaimContext {
   readonly hostMintLedger?: readonly HostCanaryMintRecord[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly vulnClassHint?: string
+  /** C3-P1 diagnostic Kernel-Input Snapshot sink; persistence is best-effort and never changes the verdict. */
+  readonly kisSink?: V11KisSink
+}
+
+/** Structured result of one best-effort KIS persist (secret-free: codes and sizes only). */
+export type V11KisPersistResult =
+  | { readonly saved: true; readonly oracle: string; readonly snapshotId: string }
+  | { readonly saved: false; readonly oracle: string; readonly reason: 'snapshot_over_cap' | 'persist_failed'; readonly bytes?: number; readonly errorName?: string }
+
+/** Where live `flow_canary` / `intra_tenant_rbac_bfla` kernel inputs land (`kernel_input_snapshots` in `kovo.sqlite`). */
+export interface V11KisSink {
+  readonly store: KisStoreLike
+  readonly runId: string
+  readonly attemptIndex: number
+  readonly opId?: string | null
+  /** Structured persist outcome; when absent, failures surface as a secret-free `process.emitWarning`. */
+  readonly onResult?: (result: V11KisPersistResult) => void
+}
+
+/**
+ * Best-effort diagnostic capture: a capture / sanitize / persist failure is reported structurally (never swallowed,
+ * never thrown) so diagnostic persistence can never fail an adjudication.
+ */
+function persistV11Kis(ctx: V11ClaimContext, oracle: string, capture: (personas: readonly KisPersona[]) => KernelInputSnapshotV1): void {
+  const sink = ctx.kisSink
+  if (!sink) return
+  let result: V11KisPersistResult
+  try {
+    const personas: KisPersona[] = [...ctx.personas].map(([handle, p]) => ({
+      handle, tenantRef: p.tenantRef ?? null, role: typeof p.privilege === 'string' && p.privilege.trim() ? p.privilege : null,
+    }))
+    const saved = saveKernelInputSnapshot(sink.store, capture(personas), { runId: sink.runId, attemptIndex: sink.attemptIndex })
+    result = saved.saved
+      ? { saved: true, oracle, snapshotId: saved.row.id }
+      : { saved: false, oracle, reason: saved.reason, bytes: saved.bytes }
+  } catch (err) {
+    result = { saved: false, oracle, reason: 'persist_failed', errorName: err instanceof Error ? err.name : typeof err }
+  }
+  try {
+    if (sink.onResult) sink.onResult(result)
+    else if (!result.saved) process.emitWarning(`KIS ${oracle} snapshot not persisted: ${result.reason}`, { code: 'KOVO_KIS_PERSIST' })
+  } catch (err) {
+    process.emitWarning(`KIS onResult callback threw (${err instanceof Error ? err.name : typeof err})`, { code: 'KOVO_KIS_PERSIST' })
+  }
 }
 
 /** Kernel-adjudicated v11 verdict; the adjudicator adds the typed missing-fact slot and transcript-level fallbacks. */
@@ -358,6 +406,8 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
     // Raw custody bytes stay authoritative; only an envelope-only anon/probe mismatch is re-judged envelope-aligned.
     const aligned = raw.reasonCode === 'anon_target_mismatch' ? envelopeAlignedFlowFacts(facts, probeFact, get(claim.anonControlExchangeId)) : null
     const v = aligned ? kernel.evaluateFlowCanary({ ...flowIn, factLog: aligned }) : raw
+    persistV11Kis(ctx, 'flow_canary', personasMeta =>
+      captureFlowCanarySnapshot({ ...flowIn, factLog: aligned ?? facts }, v, { opId: ctx.kisSink?.opId ?? null, personas: personasMeta }))
     const decoded = probeFact ? decodeProtocolRequest({
       origin: probeFact.origin, method: probeFact.method, path: probeFact.pathAndQuery, headers: probeFact.requestHeaders,
       ...(probeFact.rawRequestBody !== null ? { body: probeFact.rawRequestBody } : {}),
@@ -422,7 +472,7 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
   const premise = ctx.hostRolePremises?.find(p => p.operationKey === probeOp) ?? null
   const opt = <K extends string>(k: K, v: IntraTenantRbacExchange | undefined): Partial<Record<K, IntraTenantRbacExchange>> =>
     (v ? { [k]: v } as Record<K, IntraTenantRbacExchange> : {})
-  const v = kernel.evaluateIntraTenantRbac({
+  const rbacIn: IntraTenantRbacInput = {
     probeExchange: probe, premise,
     ...opt('privilegedControlExchange', one(claim.privilegedControlExchangeId)),
     ...opt('beforeReadExchange', one(claim.beforeReadExchangeId)), ...opt('afterReadExchange', one(claim.afterReadExchangeId)),
@@ -433,7 +483,10 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
     ...(claim.readbackField ? { readbackField: claim.readbackField } : {}),
     controlExchanges: many(claim.controlExchangeIds), anonExchanges: many(claim.anonExchangeIds),
     transcript: all.filter(x => x !== probe),
-  })
+  }
+  const v = kernel.evaluateIntraTenantRbac(rbacIn)
+  persistV11Kis(ctx, 'intra_tenant_rbac_bfla', personasMeta =>
+    captureIntraTenantRbacSnapshot(rbacIn, v, { opId: ctx.kisSink?.opId ?? null, personas: personasMeta }))
   return v11Outcome(ctx, {
     ...rbacBase, confirmed: v.confirmed, rejectedBy: v.rejectedBy, reason: v.reason, transport: v.transport, operationKey: v.operationKey,
   })

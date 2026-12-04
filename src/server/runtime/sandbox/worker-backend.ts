@@ -1200,7 +1200,7 @@ export interface PreparedReposMount {
   cleanup(): void
 }
 
-export const DEFAULT_MAX_STAGE_BYTES = 256 * 1024 * 1024
+export const DEFAULT_MAX_STAGE_BYTES = 1024 * 1024 * 1024
 const MAX_STAGE_BYTES_ENV_CEILING = 1024 * 1024 * 1024
 export const DEFAULT_MAX_STAGE_FILES = 50_000
 export const DEFAULT_MAX_STAGE_DEPTH = 32
