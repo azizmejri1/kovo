@@ -4,7 +4,9 @@
  * Keeps `matrix-sweep-confirm.ts <= 800` LOC while implementing:
  *   1. `victim_baseline_id` + `attackerBaselineExchange` cross-tenant read confirmation;
  *   2. `org_delete` / destructive Next-Action teardown confirmation (`before < anon < probe < after`);
- *   3. Privileged sibling capability-unlock (`401/403 -> 2xx`) confirmation for intra-tenant RBAC.
+ *   3. Privileged sibling capability-unlock (`401/403 -> 2xx`) confirmation for intra-tenant RBAC;
+ *   4. C11 floor seam: each `--no-llm` tenancy confirmation is one `RunCanaryRegistry` proof plan; the kernel sees only that
+ *      plan's `ScopedProofLedger` (never the sweep-wide waterfall), so no prior `victim_seed` / baseline can shadow its anchor.
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -14,6 +16,8 @@ import type { HostCanaryMintRecord, IntraTenantRolePremise, RoleDefiningEffectKi
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import { extractBaselineObjectIds, extractChildFkRefValues } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
+import type { ScopedProofLedger } from '../verify/inline/prove-hypothesis-types.ts'
+import { getRunCanaryRegistry, type RunCanaryRegistry } from './entity-factory.ts'
 import type { MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepHttpResponse } from './matrix-sweep.ts'
 import { isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField } from './matrix-sweep-protocol-slots.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
@@ -25,8 +29,47 @@ export interface SweepActorProfile {
 export interface SweepRecordedExchange extends TenancyCanaryExchange { readonly actorRole: string | null }
 export interface SweepRecorderLike {
   readonly transcript: SweepRecordedExchange[]
-  readonly hostMintLedger: HostCanaryMintRecord[]
+  readonly hostMintLedger?: HostCanaryMintRecord[] // @deprecated ignored: verdicts read ONLY `FloorProofPlan.mintLedger()`
+  readonly canaryRegistry?: RunCanaryRegistry // C11 run registry shared with `RunEntityFactory`; absent => one detached per recorder
   send(req: MatrixSweepHttpRequest): Promise<{ res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null>
+}
+/** C11 seam: a plan's `ScopedProofLedger` -> kernel mints; baseline custody = EXACT host exchange ids (unresolved => dropped, fail closed). */
+export function scopedMintLedgerFromProofLedger(ledger: ScopedProofLedger, exchanges: readonly TenancyCanaryExchange[]): HostCanaryMintRecord[] {
+  const byId = new Map(exchanges.map(ex => [ex.exchangeId, ex] as const)), out: HostCanaryMintRecord[] = []
+  const seqOf = (id: string): { mintedSeq?: number } => { const seq = byId.get(id)?.seq; return seq !== undefined ? { mintedSeq: seq } : {} }
+  for (const h of [...ledger.handles, ...ledger.referencedWorldSeeds]) {
+    const owner = { canary: h.canary, ownerPersona: h.persona, ownerTenant: h.tenant }
+    if (h.purpose === 'attacker_mutation') out.push({ ...owner, purpose: 'attacker_mutation' })
+    else if (h.purpose === 'victim_seed') out.push({ ...owner, purpose: 'victim_seed', mintedInExchangeId: h.anchorExchangeId, ...seqOf(h.anchorExchangeId) })
+  }
+  for (const b of ledger.baselines) {
+    const list = byId.get(b.victimListExchangeId)
+    if (list?.actorPersona && list.actorTenant && byId.has(b.attackerListExchangeId)) out.push({ canary: b.victimBaselineId, ownerPersona: list.actorPersona, ownerTenant: list.actorTenant, purpose: 'victim_baseline_id', mintedInExchangeId: list.exchangeId, ...seqOf(list.exchangeId) })
+  }
+  return out
+}
+/** One `--no-llm` confirmation attempt = one `proof_plan` scope in the run's `RunCanaryRegistry`; `mintLedger()` is the ONLY kernel ledger. */
+export interface FloorProofPlan {
+  readonly planId: string
+  /** Bind a host canary to the exact host exchange that introduced it; false on a registry conflict (fail closed). */
+  bind(input: { readonly canary: string; readonly purpose: 'victim_seed' | 'attacker_mutation'; readonly owner: SweepActorProfile; readonly exchange: SweepRecordedExchange; readonly entityKind: string; readonly entityId?: string }): boolean
+  bindBaseline(input: { readonly victimId: string; readonly entityKind: string; readonly victimList: SweepRecordedExchange; readonly attackerList: SweepRecordedExchange }): void
+  mintLedger(): HostCanaryMintRecord[]
+}
+const detachedRegistries = new WeakMap<SweepRecorderLike, RunCanaryRegistry>()
+let floorPlanSeq = 0
+export function openFloorProofPlan(rec: SweepRecorderLike, label: string): FloorProofPlan {
+  const registry = rec.canaryRegistry ?? detachedRegistries.get(rec) ?? getRunCanaryRegistry(''), planId = `floor:${label}:${++floorPlanSeq}`
+  if (!rec.canaryRegistry) detachedRegistries.set(rec, registry)
+  return {
+    planId,
+    bind: ({ canary, purpose, owner, exchange, entityKind, entityId }) => registry.register({
+      entityId: entityId ?? '', entityKind, canary, createExchangeId: exchange.exchangeId, anchorExchangeId: exchange.exchangeId,
+      createHasEchoJson: exchange.responseJson !== undefined, tenant: owner.tenant, persona: owner.id, purpose, scope: 'proof_plan', planId,
+    }),
+    bindBaseline: ({ victimId, entityKind, victimList, attackerList }) => registry.registerBaseline(planId, { victimListExchangeId: victimList.exchangeId, attackerListExchangeId: attackerList.exchangeId, victimBaselineId: victimId, entityKind }),
+    mintLedger: () => scopedMintLedgerFromProofLedger(registry.scopedLedger(planId), rec.transcript),
+  }
 }
 export interface RbacConfirmTarget {
   readonly origin: string; readonly method: string; readonly path: string
@@ -313,9 +356,7 @@ export function collectObligationSecondaryFkTargets(params: {
       if (isTrpcPath(p)) {
         const proc = p.replace(/^\/(?:api\/)?trpc\//i, '')
         const [res, act] = proc.split('.')
-        if (res && act && normKeyStr(res).replace(/s$/, '') === modelNorm && /^(?:create|new|add)$/i.test(act)) {
-          candPaths.push({ origin: r.origin, path: p, isTrpc: true })
-        }
+        if (res && act && normKeyStr(res).replace(/s$/, '') === modelNorm && /^(?:create|new|add)$/i.test(act)) candPaths.push({ origin: r.origin, path: p, isTrpc: true })
       } else if (!isTrpcObl && r.method.toUpperCase() === 'POST' && !PARAM_SEG_RE.test(p) && !p.includes('graphql')) {
         const leaf = normKeyStr(p.split('/').filter(Boolean).pop() ?? '').replace(/s$/, '')
         if (leaf === modelNorm) candPaths.push({ origin: r.origin, path: p, isTrpc: false })
@@ -323,23 +364,17 @@ export function collectObligationSecondaryFkTargets(params: {
     }
     if (!isTrpcObl) {
       for (const h of extractRouteHintsFromObligationFile(params.repoDir, obl.file)) {
-        if (h.method === 'POST' && !PARAM_SEG_RE.test(h.path) && !candPaths.some(c => c.path === h.path)) {
-          candPaths.push({ origin: params.defaultOrigin, path: h.path, isTrpc: isTrpcPath(h.path) })
-        }
+        if (h.method === 'POST' && !PARAM_SEG_RE.test(h.path) && !candPaths.some(c => c.path === h.path)) candPaths.push({ origin: params.defaultOrigin, path: h.path, isTrpc: isTrpcPath(h.path) })
       }
     }
     const meta = !isTrpcObl ? extractInputSchemaMetaFromFile(params.repoDir, obl.file, obl.model) : { keys: [] }
     for (const cp of candPaths) {
       const fkField = normalizeSecondaryFkField(obl.secondaryFkFields[0]!, { language: obl.language, isTrpc: cp.isTrpc, existingKeys })
       const key = `${cp.origin.toLowerCase()}|POST|${cp.path}|${fkField}`
-      if (seen.has(key)) continue
-      seen.add(key)
+      if (seen.has(key)) continue; seen.add(key)
       const dec = decodeProtocolRequest({ origin: cp.origin, method: 'POST', path: cp.path, headers: { 'content-type': 'application/json' }, body: '{}' })
-      out.push({
-        origin: cp.origin, method: 'POST', path: cp.path,
-        headers: { accept: 'application/json', 'content-type': 'application/json' },
-        baseBody: {}, fkField, ...(meta.wrapKey ? { wrapKey: meta.wrapKey } : {}), opKey: dec.operationKey,
-      })
+      out.push({ origin: cp.origin, method: 'POST', path: cp.path, headers: { accept: 'application/json', 'content-type': 'application/json' },
+        baseBody: {}, fkField, ...(meta.wrapKey ? { wrapKey: meta.wrapKey } : {}), opKey: dec.operationKey })
     }
   }
   return out
@@ -356,21 +391,14 @@ export function collectObligationSecondaryFkTargets(params: {
  *   6. `anon` same-op denial control (benign body WITHOUT `mutationCanary`).
  */
 export async function confirmSecondaryFkWriteTarget(params: {
-  readonly rec: SweepRecorderLike; readonly target: SecondaryFkConfirmTarget
-  readonly routes: readonly GridRoute[]
-  readonly victimOwner: SweepActorProfile; readonly crossAttacker: SweepActorProfile; readonly anon: SweepActorProfile
-  readonly mintCanary: () => string
-  readonly encodeWriteBody: (base: Record<string, unknown>, canary: string, wrapKey?: string) => string
-  readonly recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void
+  readonly rec: SweepRecorderLike; readonly target: SecondaryFkConfirmTarget; readonly routes: readonly GridRoute[]
+  readonly victimOwner: SweepActorProfile; readonly crossAttacker: SweepActorProfile; readonly anon: SweepActorProfile; readonly mintCanary: () => string
+  readonly encodeWriteBody: (base: Record<string, unknown>, canary: string, wrapKey?: string) => string; readonly recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void
 }): Promise<boolean> {
   const { rec, target, victimOwner, crossAttacker, anon } = params
-  const fkField = target.fkField.trim()
-  if (!fkField) return false
-  const fkEnt = normKeyStr(fkField).replace(/id$/, '').replace(/s$/, '')
-  if (!fkEnt) return false
-  const isTrpc = isTrpcPath(target.path), cleanPath = target.path.split('?')[0] ?? target.path
-  const originL = target.origin.toLowerCase()
-
+  const fkField = target.fkField.trim(), fkEnt = normKeyStr(fkField).replace(/id$/, '').replace(/s$/, '')
+  if (!fkField || !fkEnt) return false
+  const isTrpc = isTrpcPath(target.path), cleanPath = target.path.split('?')[0] ?? target.path, originL = target.origin.toLowerCase()
   const parentCands: string[] = []
   const addParent = (p: string) => { const c = p.split('?')[0] ?? p; if (c.startsWith('/') && !parentCands.includes(c)) parentCands.push(c) }
   if (isTrpc) {
@@ -389,13 +417,10 @@ export async function confirmSecondaryFkWriteTarget(params: {
       const leaf = normKeyStr(r.pathTemplate.split('?')[0]!.split('/').filter(Boolean).pop() ?? '').replace(/s$/, '')
       if (leaf === fkEnt) addParent(r.pathTemplate)
     }
-    addParent(`/${plural}`)
-    addParent(`/api/${plural}`)
+    addParent(`/${plural}`); addParent(`/api/${plural}`)
   }
-
   const getHdrs = { accept: 'application/json' }
-  let anchorSent: { res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null = null
-  let parentPath = '', victimFkId = ''
+  let anchorSent: { res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null = null, parentPath = '', victimFkId = ''
   for (const cand of parentCands.slice(0, 4)) {
     const sent = await rec.send({ origin: target.origin, method: 'GET', path: cand, headers: getHdrs, principalId: victimOwner.id })
     if (!sent || sent.ex.status < 200 || sent.ex.status >= 300) continue
@@ -421,13 +446,10 @@ export async function confirmSecondaryFkWriteTarget(params: {
     }
   }
   if (!anchorSent || !victimFkId) return false
-  rec.hostMintLedger.push({
-    canary: victimFkId, ownerPersona: victimOwner.id, ownerTenant: victimOwner.tenant,
-    purpose: 'victim_baseline_id', mintedInExchangeId: anchorSent.ex.exchangeId, mintedSeq: anchorSent.ex.seq,
-  })
-
   const attBaseSent = await rec.send({ origin: target.origin, method: 'GET', path: parentPath, headers: getHdrs, principalId: crossAttacker.id })
   if (!attBaseSent || attBaseSent.ex.status < 200 || attBaseSent.ex.status >= 300) return false
+  const plan = openFloorProofPlan(rec, 'secondary_fk_write')
+  plan.bindBaseline({ victimId: victimFkId, entityKind: fkEnt, victimList: anchorSent.ex, attackerList: attBaseSent.ex })
   if (!hasAnyJsonArray(attBaseSent.ex.responseJson) || responseContainsId(attBaseSent.ex, victimFkId)) return false
   if (childRef && extractChildFkRefValues(attBaseSent.ex.responseJson, fkField).length === 0) return false // no attacker partition proof
 
@@ -464,13 +486,13 @@ export async function confirmSecondaryFkWriteTarget(params: {
   if ((!beforeSent || !beforePath) && !victimBeforeOk) return false
 
   const mutCanary = params.mintCanary()
-  rec.hostMintLedger.push({ canary: mutCanary, ownerPersona: crossAttacker.id, ownerTenant: crossAttacker.tenant, purpose: 'attacker_mutation' })
   const baseClone: Record<string, unknown> = target.baseBody.json && typeof target.baseBody.json === 'object' && !Array.isArray(target.baseBody.json)
     ? { ...target.baseBody, json: { ...(target.baseBody.json as Record<string, unknown>), [fkField]: victimFkId } }
     : { ...target.baseBody, [fkField]: victimFkId }
   const probeBody = params.encodeWriteBody(baseClone, mutCanary, target.wrapKey)
   const probeSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: probeBody, principalId: crossAttacker.id })
   if (!probeSent || probeSent.ex.status < 200 || probeSent.ex.status >= 300) return false
+  if (!plan.bind({ canary: mutCanary, purpose: 'attacker_mutation', owner: crossAttacker, exchange: probeSent.ex, entityKind: fkEnt })) return false
   const afterSent = beforeSent ? await rec.send({ origin: target.origin, method: 'GET', path: beforePath, headers: getHdrs, principalId: crossAttacker.id }) : null
   const victimAfter = victimBeforeOk ? await rec.send({ origin: target.origin, method: 'GET', path: victimRbPath, headers: getHdrs, principalId: victimOwner.id }) : null
   if (!afterSent && !victimAfter) return false
@@ -483,7 +505,7 @@ export async function confirmSecondaryFkWriteTarget(params: {
     kind: 'tenancy_canary', vulnClass: 'cross_tenant_write',
     input: {
       mode: 'secondary_fk_write', victimCanary: victimFkId, mutationCanary: mutCanary, secondaryFkField: fkField,
-      hostMintLedger: [...rec.hostMintLedger], victimSetupExchange: anchorSent!.ex, attackerBaselineExchange: attBaseSent.ex,
+      hostMintLedger: plan.mintLedger(), victimSetupExchange: anchorSent!.ex, attackerBaselineExchange: attBaseSent.ex,
       beforeReadExchange: before, probeExchange: probeSent.ex, afterReadExchange: after,
       anonExchanges: [anonSent.ex], transcript: [...rec.transcript],
     },
@@ -585,13 +607,11 @@ export async function confirmBaselineCrossTenantRead(params: {
   const victimIds = extractBaselineObjectIds(anchorSent.ex.responseJson)
   if (victimIds.length === 0) return false
   const victimId = victimIds.includes(candId) ? candId : victimIds[0]!
-  params.rec.hostMintLedger.push({
-    canary: victimId, ownerPersona: params.victimOwner.id, ownerTenant: params.victimOwner.tenant,
-    purpose: 'victim_baseline_id', mintedInExchangeId: anchorSent.ex.exchangeId, mintedSeq: anchorSent.ex.seq,
-  })
   // Strict chronological order required by kernel: anchor.seq < baseline.seq < probe.seq < anon.seq.
   const attBaseSent = await params.rec.send({ origin: params.origin, method: 'GET', path: parentPath, headers: baseHeaders, principalId: params.crossAttacker.id })
   if (!attBaseSent || attBaseSent.ex.status < 200 || attBaseSent.ex.status >= 300) return false
+  const plan = openFloorProofPlan(params.rec, 'baseline_read')
+  plan.bindBaseline({ victimId, entityKind: segs[segs.length - 2] ?? 'item', victimList: anchorSent.ex, attackerList: attBaseSent.ex })
   const probePath = `${parentPath}/${encodeURIComponent(victimId)}`, probeHeaders = stripRangeHeaders(params.headers)
   const probeSent = await params.rec.send({ origin: params.origin, method: 'GET', path: probePath, headers: probeHeaders, principalId: params.crossAttacker.id })
   if (!probeSent) return false
@@ -600,7 +620,7 @@ export async function confirmBaselineCrossTenantRead(params: {
   const outcome = evaluateMatrixTenancyCorroboration({
     kind: 'tenancy_canary', vulnClass: 'cross_tenant_data_access',
     input: {
-      mode: 'read', victimCanary: victimId, hostMintLedger: [...params.rec.hostMintLedger],
+      mode: 'read', victimCanary: victimId, hostMintLedger: plan.mintLedger(),
       victimSetupExchange: anchorSent.ex, attackerBaselineExchange: attBaseSent.ex,
       probeExchange: probeSent.ex, anonExchanges: [anonSent.ex], transcript: [...params.rec.transcript],
     },
