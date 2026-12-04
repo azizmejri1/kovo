@@ -284,8 +284,17 @@ function toOracleExchange(f: GoldenFixture, x: GoldenExchange): TenancyCanaryExc
   }
 }
 
-/** Fixture JSON never carries credentials: the host broker holds one opaque session per persona. */
-const sessionHeaderFor = (handle: string): Readonly<Record<string, string>> => ({ authorization: `Bearer session-${handle}` })
+/**
+ * Committed fixture JSON never carries credentials: the host broker holds one opaque session per persona. A credential
+ * header recorded on the exchange (credential-mismatch variants) is the host-observed session and always wins — the
+ * synthetic per-persona session is only the default, never an overwrite that would erase a recorded mismatch.
+ */
+const CREDENTIAL_HEADER_RE = /^(?:authorization|cookie)$/i
+const withSessionHeader = (x: GoldenExchange): Readonly<Record<string, string>> => {
+  const recorded = x.requestHeaders ?? {}
+  if (!x.persona || Object.keys(recorded).some(k => CREDENTIAL_HEADER_RE.test(k))) return { ...recorded }
+  return { ...recorded, authorization: `Bearer session-${x.persona}` }
+}
 
 /**
  * Host-side adjudicator input for a fixture: seq-ordered `RecordedRequestExchange[]` (per-persona session headers),
@@ -302,7 +311,7 @@ export function buildAdjudicatorFixtureInput(f: GoldenFixture): {
   const hostSeq = new Map(sorted.map((x, i) => [x.seq, i + 1]))
   const recordedExchanges: RecordedRequestExchange[] = sorted.map((x, i) => ({
     exchangeId: x.id, origin: f.origin, method: x.method, pathAndQuery: x.path, ...(x.persona ? { persona: x.persona } : {}),
-    requestHeaders: { ...x.requestHeaders, ...(x.persona ? sessionHeaderFor(x.persona) : {}) },
+    requestHeaders: withSessionHeader(x),
     ...(x.requestBody !== undefined ? { requestBody: JSON.stringify(x.requestBody), requestJson: x.requestBody } : {}),
     status: x.status, responseHeaders: { ...x.responseHeaders },
     ...(x.responseBody !== undefined ? { responseBody: x.responseBody } : {}),
