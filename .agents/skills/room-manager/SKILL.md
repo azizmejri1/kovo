@@ -7,8 +7,9 @@ description: >-
   Names and renames the room's swarm, keeps the room a thin orchestrator
   (plan, lease, review summaries, merge, deploy), and routes every non-trivial
   task — implementation, tests, refactors, AND codebase research — through the
-  3-tier triage ladder: Claude Code `opus` via scripts/dispatch-worker.mjs
-  (default for ALL streams, including kernel / security-adjacent), Gemini Neon
+  3-tier triage ladder: Claude Code `opus` via scripts/kovo-dispatch.mjs (the
+  pool-placed cluster dispatcher wrapping scripts/dispatch-worker.mjs; default
+  for ALL streams, including kernel / security-adjacent), Gemini Neon
   (fallback ONLY on `exit 42` safety stops), OpenCode (final fallback).
 ---
 
@@ -114,10 +115,10 @@ Every new task starts at Tier 1; tiers are **never sticky across tasks**. **NEVE
 
 | Route | When | Command |
 | :---- | :--- | :------ |
-| **Default — ALL streams** (incl. kernel / verifier / security-adjacent) | Always first | Claude Opus: `scripts/dispatch-worker.mjs --tier standard` |
+| **Default — ALL streams** (incl. kernel / verifier / security-adjacent) | Always first | Claude Opus: `scripts/kovo-dispatch.mjs` (runs `scripts/dispatch-worker.mjs --tier standard` on the pool-placed node) |
 | **Fallback 1** | ONLY when a dispatch exits `42` (`safety_stops`) **and** the brief cites that run's `exit=42` `log=` path + `.kovo-handoff.json` path | Gemini Neon: `swarm(action="add", model="gemini-4-neon-high")` on the preserved worktree |
 | **Fallback 2 (final)** | ONLY when Neon hits a content-safety block | OpenCode (`--tier security-adjacent --fallback opencode`) |
-| **Independent kernel review (R3-05)** | Behavioral kernel diffs | Fresh Claude Opus session (`claude-opus-5-5`), `--mode review`; same-family allowed, different-family optional |
+| **Independent kernel review (R3-05)** | Behavioral kernel diffs | Fresh Claude Opus session (`claude-opus-5-5`): `scripts/kovo-dispatch.mjs --mode review`; same-family allowed, different-family optional |
 
 ### HARD BAN — no Gemini implementation spawn without `exit=42` proof (`OPUS-GUARD: a`)
 
@@ -132,7 +133,8 @@ included) unless either:
   violation), **or**
 - **(b)** the brief cites **both** the exact `exit=42` worker log path (the
   `log=<path>` of the failed `[dispatch-worker] DONE status=handoff exit=42 …`
-  / `[run-batch] HANDOFF_IMMEDIATE job=<stream> exit=42 …` line, under
+  / `[run-batch] HANDOFF_IMMEDIATE job=<stream> exit=42 …` /
+  `[kovo-dispatch] HANDOFF_IMMEDIATE job=<stream> exit=42 …` line, under
   `${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs/`) **and** the
   `.kovo-handoff.json` path that same failed `scripts/dispatch-worker.mjs`
   Claude Opus run wrote on that stream's preserved worktree.
@@ -140,8 +142,8 @@ included) unless either:
 **Zero exceptions** for "quick", "tiny", "trivial", "doc", "copy",
 "test-only", or "non-kernel" tasks (or "Opus is slow/busy", quota,
 convenience): all of them go through
-`node scripts/dispatch-worker.mjs --tier standard --fallback handoff` (Claude
-Opus) or `node scripts/run-batch.mjs --pool auto`. One-shot Neon High consults
+`node scripts/kovo-dispatch.mjs` (single job or `--batch`; Claude Opus via
+`scripts/dispatch-worker.mjs --tier standard --fallback handoff`). One-shot Neon High consults
 are advisory, read-only, and spawned as `name="consult-neon"`. Violations are
 counted nightly as `unjustified_gemini_spawns` by hygiene Playbook A (`> 0`
 trips the morning anomaly card).
@@ -151,26 +153,60 @@ trips the morning anomaly card).
 Implementation, tests, refactors, docs, kernel / verifier / security-adjacent
 work, **and** codebase research / forensics / architecture lookups / code
 review all start here (`--tier standard`, the default): Claude Code pinned to
-`claude-opus-5-5`, dispatched only through
-`/home/omarchy-a2/guardian/scripts/dispatch-worker.mjs` (hard no-silent-fallback
+`claude-opus-5-5`, dispatched only through **`scripts/kovo-dispatch.mjs`** — the
+one declarative cluster dispatcher for single jobs AND batches. It places
+EVERY job (a single job too) through `scripts/pool-scheduler.mjs` on the node
+with the most headroom (`local` vs `kovo-worker-1`, never piling onto `local`
+by default) and runs `scripts/dispatch-worker.mjs` there (hard no-silent-fallback
 watchdog: kill-switch env vars, live model pinning, exit `42` +
-`.kovo-handoff.json` on any downgrade / refusal / `safety_stops > 0`).
+`.kovo-handoff.json` on any downgrade / refusal / `safety_stops > 0`, 12G
+`MemoryMax`). Callers pass pure data only — **never hand-write SSH / scp /
+git-bundle / worktree commands** for a dispatch.
 
 ```bash
-DISPATCH=/home/omarchy-a2/guardian/scripts/dispatch-worker.mjs
+# Implementation / tests / refactors: own worktree + branch agents/<stream>
+# (local: <worktrees>/<stream> via wt-new.sh; remote: isolated worktree at HEAD's sha,
+#  commits pulled back with a forced +HEAD:refs/heads/agents/<stream> bundle fetch)
+node scripts/kovo-dispatch.mjs --stream "$STREAM" --prompt-file "$BRIEF" [--auto-merge]
 
-# Implementation / tests / refactors: exclusive lease in an isolated worktree
-node "$DISPATCH" --mode implement --worktree "$WT" --prompt-file "$BRIEF"
+# Codebase research / forensics / architecture lookups: read-only (Read,Grep,Glob),
+# final result text written locally to --out (also from a remote node)
+node scripts/kovo-dispatch.mjs --stream "$STREAM" --prompt-file "$BRIEF" --mode research --out "$OUT"
 
-# Codebase research / forensics / architecture lookups: read-only, any repo dir,
-# no scratch worktree (--safe-mode --tools "Read,Grep,Glob"; no velocity preamble)
-node "$DISPATCH" --mode research --worktree "$REPO" --prompt-file "$BRIEF"
+# Independent R3-05 kernel review in a FRESH Opus session (read-only; run from the
+# branch's worktree so HEAD is the reviewed tree)
+node scripts/kovo-dispatch.mjs --stream "review-$STREAM" --prompt-file "$BRIEF" --mode review --out "$OUT"
 
-# Independent R3-05 kernel review in a FRESH Opus session (read-only)
-node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
+# Parallel wave: ONE background task, ONE summary table
+node scripts/kovo-dispatch.mjs --batch jobs.json [--auto-merge] [--timeout-sec 5400]
+#   jobs.json = [{"stream","promptFile","model"?: "opus"|"fable","mode"?: "implement"|"research"|"review","out"?}]
 ```
 
-- Run dispatches as background tasks; `--dry-run` prints the JSON plan.
+- `--model opus` (default) pins `claude-opus-5-5`; `--model fable` pins
+  `claude-fable-5-2` (`claude -p --model fable`, same watchdog). Implementation
+  streams stay on `opus`; `fable` is for read-only council / research seats.
+- `--pool auto` (default; `local` under CI / `KOVO_POOL_OFF=1`) | `local` |
+  `remote`. An existing local `agents/<stream>` branch pins its job to `local`
+  (resume in place; a remote pull-back never overwrites it).
+- `--auto-merge`: each implement job that exits `0` runs
+  `bash scripts/merge-stream.sh agents/<stream> --remote-gate auto` the moment it
+  finishes, serialized by a repo-wide merge lock (parallel completions and
+  concurrent dispatcher runs never collide). Kernel branches still stop at the
+  R3-05 review lane inside `merge-stream.sh`.
+- **Exit `42` on a remote node** keeps the ladder intact: the worker's WIP is
+  rescued into one commit, pulled back to `agents/<stream>`, and the preserved
+  worktree + `.kovo-handoff.json` are re-created locally; stderr prints
+  `[kovo-dispatch] HANDOFF_IMMEDIATE job=<stream> exit=42 … worktree=<path>
+  handoff=<path> log=<path>` right away (local placements print
+  `[run-batch] HANDOFF_IMMEDIATE`).
+- Output is one table (`STREAM | MODE | MODEL | NODE | EXIT | STATUS | LOG`)
+  headed by `[kovo-dispatch] DONE exit=<n> …`. `--dry-run` prints the full JSON
+  plan (placement candidates, worker argv, bundle transport, pull-back refspec,
+  merge wiring) without probing or spawning anything.
+- `scripts/dispatch-worker.mjs` (per-node engine) and `scripts/run-batch.mjs`
+  (generic shell jobs) remain available for non-Claude jobs and debugging, but
+  room dispatches of Claude Code workers go through `kovo-dispatch.mjs`.
+- Run dispatches as background tasks.
 - `--mode research` never writes into `$REPO`: on escalation its
   `.kovo-handoff.json` lands outside the repo
   (`$KOVO_DISPATCH_RESEARCH_HANDOFF_DIR`, default
@@ -374,7 +410,7 @@ Read-only audits, compatibility analysis, docs, and verifier-only changes are us
 Operator-approved and permanent; they override any slower default above.
 
 1. **4–6 wide parallel waves & phase overlap.** Whenever independent work exists, default to `4–6`
-   disjoint streams in **one** `node scripts/run-batch.mjs` call. Never serialize Phase N+1 coding behind
+   disjoint streams in **one** `node scripts/kovo-dispatch.mjs --batch <jobs.json>` call. Never serialize Phase N+1 coding behind
    Phase N certification. Keep kernel PRs micro-scoped (`<= 250–300` LOC of pure core) and separate from
    non-kernel wiring PRs.
 2. **Optimistic post-merge kernel review (`Post-review: pending <review-id>`).** Merge a kernel PR once
@@ -403,7 +439,7 @@ Operator-approved defaults; trigger automatically without pausing for permission
 1. **The "0-TP / Stall" Auto-Workflow Reflex:** Whenever any live mutated OSS scan or held-out benchmark finishes with `0` TP, `< 50%` recall, or a new reject cluster `>= 10`, automatically launch a parallel read-only `run_workflow` autopsy within 60s (1 agent per missed mutation + 1 per top reject cluster + boundary audit) instead of serial `node -e` poking.
 2. **The "2-Strike Architecture" Reflex:** If 2 consecutive fix waves fail to move the headline TP/recall metric, stop stacking point patches automatically and trigger a first-principles multi-seat diagnosis (`run_workflow` / `council-plan`) to hunt for structural inversions.
 3. **"Fan Out All Safe Tracks at Once" (Fewer Permission Menus):** When multiple diagnostic or disjoint implementation tracks have zero file conflict, low cost, and fit within `pool-scheduler` headroom, launch all of them immediately and bring the user the ranked results. Reserve `<pino-action>` cards strictly for real tradeoffs (flag flips, spend caps, releases, architecture forks).
-4. **Auto-Rebalance & Pre-Flight Pool Check:** Run `node scripts/pool-scheduler.mjs status` before every heavy batch/scan/gate and route to the highest-headroom node (`local` vs `kovo-worker-1`, using `--remote-gate auto` / `--pool auto`) — never let one box spike while another sits idle.
+4. **Auto-Rebalance & Pre-Flight Pool Check:** Run `node scripts/pool-scheduler.mjs status` before every heavy batch/scan/gate and route to the highest-headroom node (`local` vs `kovo-worker-1`, using `--remote-gate auto` / `--pool auto`; `scripts/kovo-dispatch.mjs` does this for every Claude Code job automatically) — never let one box spike while another sits idle.
 5. **Always Include a "Do All of the Above" Option in `<pino-action>` Cards (When Non-Exclusive):** Whenever presenting a `<pino-action>` card whose options can safely run together in parallel, always include an explicit "Do all of the above" option (and mark it `recommended` when all tracks are disjoint and fit within pool headroom).
 6. **Audit → Action Plan (Always Include a First-Principles Structural Option, Never Incremental-Only):** After ANY audit or workflow hunt (micro-caps, TP-killers, retro, vestigial sweep), NEVER leave findings as unactioned prose AND NEVER propose only incremental tweaks (bumping arbitrary constants, adding another regex denylist). Always either auto-dispatch the obvious disjoint fixes immediately (Reflex 3) or emit a `<pino-action>` card that includes a **first-principles / radical architectural fix** eliminating the failure class (e.g., streaming priority queues instead of hard caps, behavioral attestation instead of name regexes) alongside any temporary unblocker — plus a "Do all of the above" option when non-exclusive (Reflex 5).
 7. **End-to-End Plan Completion & `priorities.md` Follow-Through:** A plan is owed until its exit gate is checked, not until its first wave merges.
@@ -416,7 +452,7 @@ Operator-approved defaults; trigger automatically without pausing for permission
 
 1. **B1 — No-op wakeup → straight back to waiting.** If a wakeup has nothing to act on, the **only** call is `swarm_wait(since=<last_seq>)`: zero status write-ups, zero separate `read_board` turns, zero `manage_task` status polling. Never read the board in one turn and `swarm_wait` in the next — `swarm_wait` already returns the new messages when it wakes.
 2. **B2 — Update the user only when something changes.** Report **only** on a merge, a failure, a decision needed, an `exit 42` handoff, or something blocked on the user. If nothing changed, say nothing (the user can still ask "status?" at any time). This supersedes the pulse narration below: the pulse still runs and acts if needed, but produces **zero user output** when nothing is actionable or changed.
-3. **A1/A2 — Batch parallel dispatches & trust summary lines.** Start parallel dispatches as **one** background task with `node scripts/run-batch.mjs --job '<stream>=node scripts/dispatch-worker.mjs …' …` (`WaitMsBeforeAsync: 500`). Do **not** read worker or merge log files unless a job failed or handed off (`exit 42`); treat the `[dispatch-worker] DONE`, `[run-batch] DONE`, or `merge-stream:` summary line as the authoritative result.
+3. **A1/A2 — Batch parallel dispatches & trust summary lines.** Start parallel dispatches as **one** background task with `node scripts/kovo-dispatch.mjs --batch <jobs.json>` (`WaitMsBeforeAsync: 500`; a single stream is `--stream <s> --prompt-file <f>`, still pool-placed). Do **not** read worker or merge log files unless a job failed or handed off (`exit 42`); treat the `[kovo-dispatch] DONE` table, `[dispatch-worker] DONE`, or `merge-stream:` summary line as the authoritative result.
 
 ### Coordinator memory & 256K compaction
 
@@ -483,7 +519,7 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
 7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1) —
    never while an autonomous lease is ACTIVE with 0 live workers (dispatch from `nextQueue` instead);
    tell the user only on a merge, failure, decision needed, `exit 42` handoff,
-   or user blocker (B2). Parallel dispatches → one `scripts/run-batch.mjs`
+   or user blocker (B2). Parallel dispatches → one `scripts/kovo-dispatch.mjs --batch`
    background task; trust its summary lines, skip log files unless a job failed
    or exited `42` (A1/A2).
 8. Made or accepted a meaningful decision? → one `DECISION: <what> — <why>`
