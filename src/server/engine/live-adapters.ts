@@ -102,50 +102,26 @@ const CTRL_LINE_RE = /ctrl\s*=\s*await\s+ch\.control\([^\n]+/
 const AS_FIELD_RE = /\bas:\s*"([^"]+)"/
 const SDK_DIR = resolveAppAsset('worker/kovo_verify', import.meta.url)
 
-const isKernelBindingLeaf = (raw: string): boolean => {
-  const t = raw.trim()
-  return t.length >= 16 || STRUCTURED_LEAF_RE.test(t) || (UPPER_RE.test(t) && LOWER_RE.test(t))
-}
-
+const isKernelBindingLeaf = (raw: string): boolean => { const t = raw.trim(); return t.length >= 16 || STRUCTURED_LEAF_RE.test(t) || (UPPER_RE.test(t) && LOWER_RE.test(t)) }
 function readJsonDotPath(root: unknown, dotPath: string): unknown {
   let cur: unknown = root
   for (const part of dotPath.replace(/^\$\.?/, '').split('.')) {
     if (!part || !cur || typeof cur !== 'object') return undefined
-    const bracket = part.indexOf('[')
-    if (bracket >= 0) { const key = part.slice(0, bracket), idx = Number(part.slice(bracket + 1, part.indexOf(']'))), arr = key ? (cur as Record<string, unknown>)[key] : cur; cur = Array.isArray(arr) && Number.isInteger(idx) ? arr[idx] : undefined }
-    else cur = (cur as Record<string, unknown>)[part]
+    const b = part.indexOf('[')
+    if (b >= 0) { const k = part.slice(0, b), idx = Number(part.slice(b + 1, part.indexOf(']'))), arr = k ? (cur as Record<string, unknown>)[k] : cur; cur = Array.isArray(arr) && Number.isInteger(idx) ? arr[idx] : undefined } else cur = (cur as Record<string, unknown>)[part]
   }
   return cur
 }
-function extractPathLiteralEntity(pathAndQuery: string): string | undefined {
-  for (const seg of (pathAndQuery.split('?')[0] ?? '/').split('/').filter(Boolean)) if (seg.length >= 3 && !VERSION_SEG_RE.test(seg) && ENTITY_ID_SEG_RE.test(seg)) return seg
-  return undefined
-}
+const extractPathLiteralEntity = (pathAndQuery: string): string | undefined => (pathAndQuery.split('?')[0] ?? '/').split('/').filter(Boolean).find(seg => seg.length >= 3 && !VERSION_SEG_RE.test(seg) && ENTITY_ID_SEG_RE.test(seg))
 
-function buildSameActorStateTransitionScript(params: {
-  mutEx: RecordedRequestExchange; termEx: RecordedRequestExchange; ctrlEx?: RecordedRequestExchange
-  vulnClass: string; persona: string; runOrigin: string; title: string
-}): string {
+function buildSameActorStateTransitionScript(params: { mutEx: RecordedRequestExchange; termEx: RecordedRequestExchange; ctrlEx?: RecordedRequestExchange; vulnClass: string; persona: string; runOrigin: string; title: string }): string {
   const { mutEx, termEx, ctrlEx, vulnClass, persona, runOrigin, title } = params
   const cleanHdrs = (h?: Readonly<Record<string, string>>): Record<string, string> => Object.fromEntries(Object.entries(h ?? {}).filter(([k]) => !STRIPPED_STATE_HDRS.has(k.toLowerCase())))
   const tgt = (ex: RecordedRequestExchange): string => { const pq = ex.pathAndQuery?.startsWith('/') ? ex.pathAndQuery : `/${ex.pathAndQuery ?? ''}`; return ex.origin.toLowerCase() === runOrigin.toLowerCase() ? JSON.stringify(pq) : `{ origin: ${JSON.stringify(ex.origin)}, path: ${JSON.stringify(pq)} }` }
-  const optsOf = (ex: RecordedRequestExchange, extra: string[]): string => {
-    const hdrs = cleanHdrs(ex.requestHeaders), body = ex.requestBody ?? (ex.requestJson !== undefined ? JSON.stringify(ex.requestJson) : undefined)
-    return `{ ${[`method: ${JSON.stringify(ex.method.toUpperCase())}`, `as: ${JSON.stringify(persona)}`, ...(Object.keys(hdrs).length ? [`headers: ${JSON.stringify(hdrs)}`] : []), ...(body !== undefined ? [`body: ${JSON.stringify(body)}`] : []), ...extra].join(', ')} }`
-  }
+  const optsOf = (ex: RecordedRequestExchange, extra: string[]): string => { const hdrs = cleanHdrs(ex.requestHeaders), body = ex.requestBody ?? (ex.requestJson !== undefined ? JSON.stringify(ex.requestJson) : undefined); return `{ ${[`method: ${JSON.stringify(ex.method.toUpperCase())}`, `as: ${JSON.stringify(persona)}`, ...(Object.keys(hdrs).length ? [`headers: ${JSON.stringify(hdrs)}`] : []), ...(body !== undefined ? [`body: ${JSON.stringify(body)}`] : []), ...extra].join(', ')} }` }
   const ctrlSrc = ctrlEx ?? termEx, entityId = extractPathLiteralEntity(mutEx.pathAndQuery) ?? extractPathLiteralEntity(termEx.pathAndQuery) ?? persona
   const impact = `Verified ${vulnClass} state transition (${mutEx.method.toUpperCase()} ${mutEx.pathAndQuery.split('?')[0]} -> ${termEx.method.toUpperCase()} ${termEx.pathAndQuery.split('?')[0]}).`
-  return [
-    'export default async function (ctx) {',
-    `  const ch = ctx.chain(${JSON.stringify(`v9-st-${vulnClass}`)}, ${JSON.stringify(vulnClass)})`,
-    `  const ctrl = await ch.control(${tgt(ctrlSrc)}, ${optsOf(ctrlSrc, ['session: "ctrl_clean"'])})`,
-    `  const step_1 = await ch.step(${tgt(mutEx)}, ${optsOf(mutEx, ['hopId: "step_1"', `entityId: ${JSON.stringify(entityId)}`, `claimedDelta: ${JSON.stringify(`${mutEx.method.toUpperCase()} ${mutEx.pathAndQuery.split('?')[0]}`)}`])})`,
-    `  const step_2 = await ch.step(${tgt(termEx)}, ${optsOf(termEx, ['hopId: "step_2"', `claimedDelta: ${JSON.stringify(`${termEx.method.toUpperCase()} ${termEx.pathAndQuery.split('?')[0]}`)}`])})`,
-    `  ch.stateTransition({ fromHopId: "step_1", toHopId: "step_2", entityId: ${JSON.stringify(entityId)}, ablationExchange: ctrl })`,
-    `  const proof = await ch.prove({ terminalHopId: "step_2", terminalExchange: step_2, control: ctrl, claimedImpact: ${JSON.stringify(impact)} })`,
-    `  return ctx.result({ title: ${JSON.stringify(title.slice(0, 300))}, severity: "high", description: proof.reason || ${JSON.stringify(impact)} })`,
-    '}',
-  ].join('\n')
+  return ['export default async function (ctx) {', `  const ch = ctx.chain(${JSON.stringify(`v9-st-${vulnClass}`)}, ${JSON.stringify(vulnClass)})`, `  const ctrl = await ch.control(${tgt(ctrlSrc)}, ${optsOf(ctrlSrc, ['session: "ctrl_clean"'])})`, `  const step_1 = await ch.step(${tgt(mutEx)}, ${optsOf(mutEx, ['hopId: "step_1"', `entityId: ${JSON.stringify(entityId)}`, `claimedDelta: ${JSON.stringify(`${mutEx.method.toUpperCase()} ${mutEx.pathAndQuery.split('?')[0]}`)}`])})`, `  const step_2 = await ch.step(${tgt(termEx)}, ${optsOf(termEx, ['hopId: "step_2"', `claimedDelta: ${JSON.stringify(`${termEx.method.toUpperCase()} ${termEx.pathAndQuery.split('?')[0]}`)}`])})`, `  ch.stateTransition({ fromHopId: "step_1", toHopId: "step_2", entityId: ${JSON.stringify(entityId)}, ablationExchange: ctrl })`, `  const proof = await ch.prove({ terminalHopId: "step_2", terminalExchange: step_2, control: ctrl, claimedImpact: ${JSON.stringify(impact)} })`, `  return ctx.result({ title: ${JSON.stringify(title.slice(0, 300))}, severity: "high", description: proof.reason || ${JSON.stringify(impact)} })`, '}'].join('\n')
 }
 
 export function compileV9TraceScript(params: {
@@ -158,92 +134,57 @@ export function compileV9TraceScript(params: {
   const ownerSetupIds = hostOwnerSetupExchangeIds(draft, matched.exchangeIds, params.compileExchanges), scoped = scopeV9TraceInputs({ draft, matched, compileExchanges: params.compileExchanges, allowedPersonas: params.allowedPersonas, scopes, ownerSetupExchangeIds: ownerSetupIds })
   if ('reason' in scoped) return { reason: scoped.reason }
   const { compileExchanges, allowedPersonas } = scoped, scopeWarnings = scoped.warnings.length ? { warnings: scoped.warnings } : {}
-  const guard = (raw: string): string => scopeV9ScriptPersonas(raw, termOrigin, scopes).script
-  const byId = new Map(compileExchanges.map(ex => [ex.exchangeId, ex] as const))
-  const termHop = draft.hops[draft.hops.length - 1]
-  const termUsesCap = (termHop?.consumedCapabilities.length ?? 0) > 0
-  let effAttacker = (!termUsesCap && admitsTerm(termHop?.personaId))
-    ? termHop.personaId
-    : ([...draft.hops].reverse().find(h => admitsTerm(h.personaId))?.personaId
-      ?? (admitsTerm(draft.control.request.personaId) ? draft.control.request.personaId : undefined))
+  const guard = (raw: string): string => scopeV9ScriptPersonas(raw, termOrigin, scopes).script, byId = new Map(compileExchanges.map(ex => [ex.exchangeId, ex] as const))
+  const termHop = draft.hops[draft.hops.length - 1], termUsesCap = (termHop?.consumedCapabilities.length ?? 0) > 0
+  let effAttacker = (!termUsesCap && admitsTerm(termHop?.personaId)) ? termHop.personaId : ([...draft.hops].reverse().find(h => admitsTerm(h.personaId))?.personaId ?? (admitsTerm(draft.control.request.personaId) ? draft.control.request.personaId : undefined))
   let curIds = [...matched.exchangeIds], ctrlExId = matched.controlExchangeId, resetCtrl = false
-  const terminalId = matched.terminalExchangeId ?? curIds[curIds.length - 1]
-  const title = `v9 ${vulnClass} on ${draft.terminal.method} ${draft.terminal.path}`
+  const terminalId = matched.terminalExchangeId ?? curIds[curIds.length - 1], title = `v9 ${vulnClass} on ${draft.terminal.method} ${draft.terminal.path}`
   const reproNotes = `Verified ${vulnClass} differential boundary on ${draft.terminal.origin} ${draft.terminal.method} ${draft.terminal.path} across ${draft.hops.length} causal hop(s).`
-
   for (let iter = 0; iter < Math.min(8, matched.exchangeIds.length + 2); iter += 1) {
     const compiled = compileTraceToKovoVerifyScript({
-      submission: {
-        title, reproNotes, vulnClass,
-        ...(vulnClass === 'economic_conservation' ? { oracleFamily: 'economic_conservation' } : vulnClass === 'temporal_revocation' ? { oracleFamily: 'temporal_revocation' } : {}),
-        exchangeIds: curIds, ...(effAttacker ? { attackerPersona: effAttacker } : {}), ...(ownerSetupIds.length ? { ownerSetupExchangeIds: ownerSetupIds.filter(id => curIds.includes(id)) } : {}),
-        ...(terminalId ? { terminalExchangeId: terminalId } : {}), ...(ctrlExId ? { controlExchangeId: ctrlExId } : {}),
-        ...(readbackExchangeId ? { readbackExchangeId } : {}),
-      },
+      submission: { title, reproNotes, vulnClass, ...(vulnClass === 'economic_conservation' ? { oracleFamily: 'economic_conservation' } : vulnClass === 'temporal_revocation' ? { oracleFamily: 'temporal_revocation' } : {}), exchangeIds: curIds, ...(effAttacker ? { attackerPersona: effAttacker } : {}), ...(ownerSetupIds.length ? { ownerSetupExchangeIds: ownerSetupIds.filter(id => curIds.includes(id)) } : {}), ...(terminalId ? { terminalExchangeId: terminalId } : {}), ...(ctrlExId ? { controlExchangeId: ctrlExId } : {}), ...(readbackExchangeId ? { readbackExchangeId } : {}) },
       exchanges: compileExchanges, allowedPersonas, personaMetadata, runOrigin: draft.terminal.origin,
     })
     if (!compiled.ok || !compiled.script) return { reason: `compile: ${compiled.uncompilableReasons.join('; ') || 'failed'}` }
-    const script = guard(compiled.script)
-    const prunedIds = new Set<string>()
+    const script = guard(compiled.script), prunedIds = new Set<string>()
     for (const w of compiled.warnings) { const m = PRUNED_EX_RE.exec(w); if (m?.[1]) prunedIds.add(m[1]) }
     const surviving = curIds.filter(id => !prunedIds.has(id) && id !== ctrlExId && id !== readbackExchangeId).map(id => byId.get(id)).filter((e): e is RecordedRequestExchange => Boolean(e))
     const stepMeta = new Map<number, { persona?: string; hasCap: boolean }>()
-    for (const m of script.matchAll(STEP_LINE_RE)) {
-      const idx = Number(m[1]), line = m[0]
-      stepMeta.set(idx, { persona: AS_FIELD_RE.exec(line)?.[1], hasCap: line.includes('capability:') })
-    }
-
+    for (const m of script.matchAll(STEP_LINE_RE)) stepMeta.set(Number(m[1]), { persona: AS_FIELD_RE.exec(m[0])?.[1], hasCap: m[0].includes('capability:') })
     // 1) Reject unverifiable synthetic `cache:*` state transitions (actor discontinuity or read-only GET -> GET).
     let dropId: string | undefined
     for (const m of script.matchAll(CACHE_ST_EDGE_RE)) {
       const a = Number(m[1]), b = Number(m[2]), exA = surviving[a - 1], exB = surviving[b - 1]
       if (!exA || !exB || exA.exchangeId === terminalId) continue
-      const pA = (stepMeta.get(a)?.persona ?? exA.persona ?? '').trim().toLowerCase()
-      const pB = (stepMeta.get(b)?.persona ?? exB.persona ?? '').trim().toLowerCase()
-      const bothRead = READ_ONLY_METHODS.has(exA.method.toUpperCase()) && READ_ONLY_METHODS.has(exB.method.toUpperCase())
-      if (pA !== pB || bothRead) { dropId = exA.exchangeId; break }
+      const pA = (stepMeta.get(a)?.persona ?? exA.persona ?? '').trim().toLowerCase(), pB = (stepMeta.get(b)?.persona ?? exB.persona ?? '').trim().toLowerCase()
+      if (pA !== pB || (READ_ONLY_METHODS.has(exA.method.toUpperCase()) && READ_ONLY_METHODS.has(exB.method.toUpperCase()))) { dropId = exA.exchangeId; break }
     }
     // 2) Reject non-binding-leaf plain-slug `valueDigest: await _sha256(v_N)` edges (fails kernel isBindingLeafToken).
     if (!dropId) {
       for (const m of script.matchAll(DIGEST_EDGE_RE)) {
-        const a = Number(m[1]), b = Number(m[2]), exA = surviving[a - 1]
-        if (!exA || exA.exchangeId === terminalId) continue
-        const binding = compiled.inferredBindings.find(ib => ib.fromStep === a && ib.toStep === b && ib.kind === 'var')
-        if (!binding) continue
-        const srcJson = exA.responseJson ?? tryJson(exA.responseBody)
-        const val = readJsonDotPath(srcJson, binding.selector)
-        if (typeof val === 'string' && !isKernelBindingLeaf(val)) { dropId = exA.exchangeId; break }
+        const a = Number(m[1]), b = Number(m[2]), exA = surviving[a - 1], binding = exA && exA.exchangeId !== terminalId ? compiled.inferredBindings.find(ib => ib.fromStep === a && ib.toStep === b && ib.kind === 'var') : undefined
+        const val = binding && exA ? readJsonDotPath(exA.responseJson ?? tryJson(exA.responseBody), binding.selector) : undefined
+        if (typeof val === 'string' && !isKernelBindingLeaf(val)) { dropId = exA!.exchangeId; break }
       }
     }
     if (dropId && curIds.length > 1) { curIds = curIds.filter(id => id !== dropId); continue }
-
     // 3) Enforce same-actor ablation control parity on state_transition_binding edges.
     if (!resetCtrl && script.includes('ch.stateTransition(')) {
       const ctrlPersona = (AS_FIELD_RE.exec(CTRL_LINE_RE.exec(script)?.[0] ?? '')?.[1] ?? '').trim().toLowerCase()
       let targetPersona: string | undefined
       for (const m of script.matchAll(ST_EDGE_TO_RE)) {
-        const b = Number(m[2]), metaB = stepMeta.get(b)
-        const pB = metaB?.persona?.trim()
+        const metaB = stepMeta.get(Number(m[2])), pB = metaB?.persona?.trim()
         if (pB && !metaB?.hasCap && isNamedPersona(pB) && pB.toLowerCase() !== ctrlPersona) { targetPersona = pB; break }
       }
       if (targetPersona) { resetCtrl = true; ctrlExId = undefined; effAttacker = targetPersona; continue }
     }
-
     // 4) Preserve same-actor mutating prerequisite pruned when no shared path ID exists (e.g. role PATCH -> protected GET).
     if (!script.includes('ch.stateTransition(') && prunedIds.size > 0 && terminalId) {
-      const termEx = byId.get(terminalId)
-      const termP = termEx?.persona?.trim()
+      const termEx = byId.get(terminalId), termP = termEx?.persona?.trim()
       if (termEx && isNamedPersona(termP) && !termUsesCap) {
-        const mutEx = curIds
-          .filter(id => prunedIds.has(id) && id !== terminalId)
-          .map(id => byId.get(id))
-          .find((ex): ex is RecordedRequestExchange => Boolean(
-            ex && MUTATION_METHODS.has(ex.method.toUpperCase()) && ex.status >= 200 && ex.status < 300
-            && ex.persona?.trim().toLowerCase() === termP.toLowerCase() && ex.timestampMs <= termEx.timestampMs,
-          ))
+        const mutEx = curIds.filter(id => prunedIds.has(id) && id !== terminalId).map(id => byId.get(id)).find((ex): ex is RecordedRequestExchange => Boolean(ex && MUTATION_METHODS.has(ex.method.toUpperCase()) && ex.status >= 200 && ex.status < 300 && ex.persona?.trim().toLowerCase() === termP.toLowerCase() && ex.timestampMs <= termEx.timestampMs))
         if (mutEx) {
-          const ctrlEx = ctrlExId ? byId.get(ctrlExId) : undefined
-          const safeCtrl = ctrlEx && ctrlEx.persona?.trim().toLowerCase() === termP.toLowerCase() ? ctrlEx : undefined
+          const ctrlEx = ctrlExId ? byId.get(ctrlExId) : undefined, safeCtrl = ctrlEx && ctrlEx.persona?.trim().toLowerCase() === termP.toLowerCase() ? ctrlEx : undefined
           return { script: guard(buildSameActorStateTransitionScript({ mutEx, termEx, ...(safeCtrl ? { ctrlEx: safeCtrl } : {}), vulnClass, persona: termP, runOrigin: draft.terminal.origin, title })), ...scopeWarnings }
         }
       }
@@ -255,11 +196,7 @@ export function compileV9TraceScript(params: {
 
 const normalizeMethod = (raw?: string): HttpMethod => { const u = (raw ?? 'GET').trim().toUpperCase(); return (VALID_METHODS.has(u) ? u : 'GET') as HttpMethod }
 
-function tryJson(raw?: string): unknown {
-  const t = raw?.trim()
-  if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
-  try { return JSON.parse(t) } catch { return undefined }
-}
+function tryJson(raw?: string): unknown { const t = raw?.trim(); if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined; try { return JSON.parse(t) } catch { return undefined } }
 function buildPathAndQuery(path: string, query?: Readonly<Record<string, string>>): string {
   const raw = typeof path === 'string' ? path.trim() : '', base = raw.length === 0 ? '/' : (raw.startsWith('/') ? raw : `/${raw}`)
   if (base.startsWith('//')) throw new TypeError(`Invalid protocol-relative path: ${base.slice(0, 80)}`)
@@ -277,8 +214,7 @@ function checkRunLimit(host: V9LiveSeamHost, runId: string, metrics: V9LiveMetri
   if (metrics.terminationReason !== 'completed') return metrics.terminationReason
   if (host.signal.aborted) return (metrics.terminationReason = 'aborted')
   if (Date.now() >= deadlineMs) return (metrics.terminationReason = 'timed_out')
-  if (host.storage.checkBudgetExceeded(runId)) return (metrics.terminationReason = 'budget_exhausted')
-  return null
+  return host.storage.checkBudgetExceeded(runId) ? (metrics.terminationReason = 'budget_exhausted') : null
 }
 function assertRunLimit(host: V9LiveSeamHost, runId: string, metrics: V9LiveMetrics, deadlineMs: number): void {
   const reason = checkRunLimit(host, runId, metrics, deadlineMs)
@@ -299,6 +235,73 @@ function extractOpenApiSpecRoutes(storage: Store, run: Run, approvedOrigins: rea
       for (const verb of Object.keys(ops as Record<string, unknown>)) { const method = verb.toUpperCase(); if (VALID_METHODS.has(method)) out.push({ routeKey: `${origin} ${method} ${pathTemplate}`, origin, method, pathTemplate, authSchemes: [], isMutation: MUTATION_METHODS.has(method), isAuthInfra: false, authoritative: true }) }
     }
   }
+  return out
+}
+
+export interface Phase0RuntimeOpenApiOp { readonly method: string; readonly path: string; readonly serviceOrigin?: string; readonly operationId?: string }
+export interface Phase0RuntimeApiDep { readonly producer: string; readonly consumer: string; readonly resourceKey: string; readonly producerOrigin?: string; readonly consumerOrigin?: string }
+export interface Phase0RuntimeCatalogs { readonly sdlOperations: readonly GraphqlSdlOperation[]; readonly openApiOperations: readonly Phase0RuntimeOpenApiOp[]; readonly apiDependencies: readonly Phase0RuntimeApiDep[]; readonly graphqlEndpoints: ReadonlyArray<{ readonly origin: string; readonly endpoint: string }> }
+const GQL_KIND_TO_SDL_TYPE: Readonly<Record<string, GraphqlSdlOperation['type']>> = { query: 'Query', mutation: 'Mutation', subscription: 'Subscription' }
+const strTrim = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+
+/** Merge primary (on-disk SDL) and secondary (Phase-0 runtime catalog) GraphQL operations, deduped by `type:field`. */
+export function mergeGraphqlSdlOperations(primary: readonly GraphqlSdlOperation[], secondary: readonly GraphqlSdlOperation[]): GraphqlSdlOperation[] {
+  const out: GraphqlSdlOperation[] = [], seen = new Set<string>()
+  for (const op of [...primary, ...secondary]) {
+    const field = op.field.trim(), key = `${op.type}:${field}`
+    if (!field || seen.has(key)) continue
+    seen.add(key); out.push(field === op.field ? op : { ...op, field })
+  }
+  return out
+}
+
+/** Read Phase-0 `runtime_graphql_catalog`, `runtime_openapi_catalog`, and `runtime_api_dependencies` note facts from storage. */
+export function loadPhase0RuntimeCatalogsFromStorage(storage: { listFacts?: (runId: string, filter?: { includeTainted?: boolean; kind?: string; limit?: number }) => ReadonlyArray<{ id: string; kind: string; origin?: string | null; data?: Record<string, unknown> | null; tainted?: boolean }> }, runId: string): Phase0RuntimeCatalogs {
+  const sdlOperations: GraphqlSdlOperation[] = [], openApiOperations: Phase0RuntimeOpenApiOp[] = [], apiDependencies: Phase0RuntimeApiDep[] = [], graphqlEndpoints: Array<{ readonly origin: string; readonly endpoint: string }> = []
+  const seenSdl = new Set<string>(), seenEp = new Set<string>(), seenOa = new Set<string>(), seenDep = new Set<string>()
+  try {
+    for (const fact of storage.listFacts?.(runId, { includeTainted: false, kind: 'note', limit: 500 }) ?? []) {
+      const data = !fact.tainted && fact.data && typeof fact.data === 'object' ? fact.data : null
+      if (!data || typeof data.subkind !== 'string') continue
+      const fbOrigin = (strTrim(data.origin) || strTrim(fact.origin)).toLowerCase()
+      if (data.subkind === 'runtime_graphql_catalog' && data.graphqlCatalog && typeof data.graphqlCatalog === 'object') {
+        const cat = data.graphqlCatalog as Record<string, unknown>, ep = strTrim(cat.endpoint).startsWith('/') ? strTrim(cat.endpoint) : '/graphql', origin = (strTrim(cat.serviceOrigin) || fbOrigin).toLowerCase()
+        if (origin && !seenEp.has(`${origin}|${ep}`)) { seenEp.add(`${origin}|${ep}`); graphqlEndpoints.push({ origin, endpoint: ep }) }
+        for (const raw of Array.isArray(cat.fields) ? cat.fields : []) {
+          if (!raw || typeof raw !== 'object') continue
+          const f = raw as Record<string, unknown>, field = strTrim(f.name), type = GQL_KIND_TO_SDL_TYPE[strTrim(f.kind).toLowerCase()]
+          if (field && type && !seenSdl.has(`${type}:${field}`)) { seenSdl.add(`${type}:${field}`); sdlOperations.push({ type, field, file: `runtime:${ep}`, line: 0 }) }
+        }
+      } else if (data.subkind === 'runtime_openapi_catalog' && Array.isArray(data.openApiOperations)) {
+        for (const raw of data.openApiOperations) {
+          if (!raw || typeof raw !== 'object') continue
+          const op = raw as Record<string, unknown>, method = strTrim(op.method).toUpperCase(), path = strTrim(op.path), serviceOrigin = (strTrim(op.serviceOrigin) || fbOrigin).toLowerCase(), operationId = strTrim(op.operationId) || undefined
+          if (VALID_METHODS.has(method) && path.startsWith('/') && !seenOa.has(`${serviceOrigin}|${method}|${path}`)) { seenOa.add(`${serviceOrigin}|${method}|${path}`); openApiOperations.push({ method, path, ...(serviceOrigin ? { serviceOrigin } : {}), ...(operationId ? { operationId } : {}) }) }
+        }
+      } else if (data.subkind === 'runtime_api_dependencies' && Array.isArray(data.apiDependencies)) {
+        for (const raw of data.apiDependencies) {
+          if (!raw || typeof raw !== 'object') continue
+          const d = raw as Record<string, unknown>, producer = strTrim(d.producer), consumer = strTrim(d.consumer), resourceKey = strTrim(d.resourceKey)
+          const producerOrigin = (strTrim(d.producerOrigin) || fbOrigin).toLowerCase(), consumerOrigin = (strTrim(d.consumerOrigin) || fbOrigin).toLowerCase(), k = `${producerOrigin}|${producer}|${consumerOrigin}|${consumer}|${resourceKey}`
+          if (producer && consumer && resourceKey && !seenDep.has(k)) { seenDep.add(k); apiDependencies.push({ producer, consumer, resourceKey, ...(producerOrigin ? { producerOrigin } : {}), ...(consumerOrigin ? { consumerOrigin } : {}) }) }
+        }
+      }
+    }
+  } catch { /* Phase-0 runtime catalogs are additive */ }
+  return { sdlOperations, openApiOperations, apiDependencies, graphqlEndpoints }
+}
+
+/** Merge in-scope Phase-0 runtime catalog endpoints (GraphQL, OpenAPI, API dependencies) into `routes` (deduped). */
+export function mergePhase0CatalogRoutes(baseRoutes: readonly GridRoute[], catalogs: Phase0RuntimeCatalogs, approvedOrigins: readonly string[]): GridRoute[] {
+  const approvedSet = new Set(approvedOrigins.map(o => o.trim().toLowerCase()).filter(Boolean)), seen = new Set(baseRoutes.map(r => r.routeKey)), out: GridRoute[] = [...baseRoutes]
+  const addOp = (originRaw: string | undefined, methodRaw: string, pathRaw: string): void => {
+    const origin = originRaw?.trim().toLowerCase() ?? '', method = methodRaw.trim().toUpperCase(), pathTemplate = pathRaw.trim(), routeKey = `${origin} ${method} ${pathTemplate}`
+    if (!origin || !approvedSet.has(origin) || !VALID_METHODS.has(method) || !pathTemplate.startsWith('/') || seen.has(routeKey)) return
+    seen.add(routeKey); out.push({ routeKey, origin, method, pathTemplate, authSchemes: [], isMutation: MUTATION_METHODS.has(method), isAuthInfra: false, authoritative: true })
+  }
+  for (const ep of catalogs.graphqlEndpoints) addOp(ep.origin, 'POST', ep.endpoint)
+  for (const op of catalogs.openApiOperations) addOp(op.serviceOrigin, op.method, op.path)
+  for (const dep of catalogs.apiDependencies) for (const [spec, origin] of [[dep.producer, dep.producerOrigin], [dep.consumer, dep.consumerOrigin]] as const) { const m = /^([A-Za-z]+)\s+(\/\S*)$/.exec(spec); if (m) addOp(origin, m[1]!, m[2]!) }
   return out
 }
 
@@ -382,44 +385,23 @@ const isCookieAuthPersona = (p: ResolvedPersona | undefined): boolean => Boolean
 const hasHeaderCI = (h: Readonly<Record<string, string>>, targetLower: string): boolean => Object.keys(h).some(k => k.toLowerCase() === targetLower)
 
 /** Engine request -> broker request (persona injection, default auto-CSRF + same-origin Origin/Referer on auth mutations unless `csrfMode: 'omit'`). */
-export function toBrokerRequest(
-  e: Pick<V9EgressCtx, 'run' | 'assignmentId' | 'grant' | 'secrets'>, req: V9EngineHttpRequest, onRaw: (raw: RawResponseCapture) => void, timeoutMs?: number,
-): { brokerReq: BrokerHttpRequest; usePersona: boolean } {
-  const persona = req.principalId ? e.grant.personas?.get(req.principalId) : undefined
-  const usePersona = Boolean(req.principalId && !req.capabilityId && persona), method = normalizeMethod(req.method)
+export function toBrokerRequest(e: Pick<V9EgressCtx, 'run' | 'assignmentId' | 'grant' | 'secrets'>, req: V9EngineHttpRequest, onRaw: (raw: RawResponseCapture) => void, timeoutMs?: number): { brokerReq: BrokerHttpRequest; usePersona: boolean } {
+  const persona = req.principalId ? e.grant.personas?.get(req.principalId) : undefined, usePersona = Boolean(req.principalId && !req.capabilityId && persona), method = normalizeMethod(req.method)
   const headers: Record<string, string> = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !usePersona || !PERSONA_OWNED_HEADERS.has(k.toLowerCase())))
   assertV9BrokerAdmissible(e.grant.personas, req.origin, usePersona ? req.principalId : undefined, headers)
   const omitCsrf = req.csrfMode === 'omit', isAuthMutation = usePersona && MUTATION_METHODS.has(method)
-  if (isAuthMutation && !omitCsrf) {
-    const sameOrigin = URL.canParse(req.origin) ? new URL(req.origin).origin : req.origin.trim().replace(/\/+$/, '')
-    if (!hasHeaderCI(headers, 'origin')) headers.Origin = sameOrigin
-    if (!hasHeaderCI(headers, 'referer')) headers.Referer = `${sameOrigin}/`
-  }
-  const enableCsrfBind = isAuthMutation && !omitCsrf && isCookieAuthPersona(persona)
-  return { usePersona, brokerReq: {
-    origin: req.origin, method, pathAndQuery: buildPathAndQuery(req.path, req.query), headers, ...(req.body !== undefined ? { body: req.body } : {}),
-    ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(enableCsrfBind ? { csrfBind: true } : {}),
-    ...(timeoutMs !== undefined && timeoutMs > 0 ? { timeoutMs } : {}),
-    runId: e.run.id, assignmentId: e.assignmentId, scopeRevision: e.run.scopeRevision, secrets: e.secrets, onRawResponse: onRaw,
-  } }
+  if (isAuthMutation && !omitCsrf) { const sameOrigin = URL.canParse(req.origin) ? new URL(req.origin).origin : req.origin.trim().replace(/\/+$/, ''); if (!hasHeaderCI(headers, 'origin')) headers.Origin = sameOrigin; if (!hasHeaderCI(headers, 'referer')) headers.Referer = `${sameOrigin}/` }
+  return { usePersona, brokerReq: { origin: req.origin, method, pathAndQuery: buildPathAndQuery(req.path, req.query), headers, ...(req.body !== undefined ? { body: req.body } : {}), ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(isAuthMutation && !omitCsrf && isCookieAuthPersona(persona) ? { csrfBind: true } : {}), ...(timeoutMs !== undefined && timeoutMs > 0 ? { timeoutMs } : {}), runId: e.run.id, assignmentId: e.assignmentId, scopeRevision: e.run.scopeRevision, secrets: e.secrets, onRawResponse: onRaw } }
 }
 
 /** Execute a scoped WebSocket request through `broker.executeWebSocket` (or `broker.probeWebsocket`) with persona admission + default same-origin `Origin`. */
-export async function executeV9BrokerWebSocket(
-  broker: V9WebSocketCapableBroker, grant: Grant, signal: AbortSignal, secrets: readonly NamedSecret[], req: V9WebSocketRequest,
-): Promise<BrokerWebsocketResult> {
-  const wsFn = typeof broker.executeWebSocket === 'function' ? broker.executeWebSocket.bind(broker)
-    : typeof broker.probeWebsocket === 'function' ? broker.probeWebsocket.bind(broker) : null
+export async function executeV9BrokerWebSocket(broker: V9WebSocketCapableBroker, grant: Grant, signal: AbortSignal, secrets: readonly NamedSecret[], req: V9WebSocketRequest): Promise<BrokerWebsocketResult> {
+  const wsFn = typeof broker.executeWebSocket === 'function' ? broker.executeWebSocket.bind(broker) : typeof broker.probeWebsocket === 'function' ? broker.probeWebsocket.bind(broker) : null
   if (!wsFn) throw new Error('RequestBroker does not expose executeWebSocket or probeWebsocket.')
   const usePersona = Boolean(req.principalId && grant.personas?.has(req.principalId))
   const headers = Object.fromEntries(Object.entries(req.headers ?? {}).filter(([k]) => !usePersona || !PERSONA_OWNED_HEADERS.has(k.toLowerCase())))
   assertV9BrokerAdmissible(grant.personas, req.origin, usePersona ? req.principalId : undefined, headers)
-  return wsFn({
-    origin: req.origin, pathAndQuery: buildPathAndQuery(req.path, req.query), originHeader: req.originHeader ?? req.origin, headers,
-    ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(req.subprotocols ? { subprotocols: [...req.subprotocols] } : {}),
-    ...(req.sendMessages ? { sendMessages: [...req.sendMessages] } : {}), ...(req.maxFrames !== undefined ? { maxFrames: req.maxFrames } : {}),
-    ...(req.maxBytes !== undefined ? { maxBytes: req.maxBytes } : {}), ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}), secrets,
-  }, grant, signal)
+  return wsFn({ origin: req.origin, pathAndQuery: buildPathAndQuery(req.path, req.query), originHeader: req.originHeader ?? req.origin, headers, ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(req.subprotocols ? { subprotocols: [...req.subprotocols] } : {}), ...(req.sendMessages ? { sendMessages: [...req.sendMessages] } : {}), ...(req.maxFrames !== undefined ? { maxFrames: req.maxFrames } : {}), ...(req.maxBytes !== undefined ? { maxBytes: req.maxBytes } : {}), ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}), secrets }, grant, signal)
 }
 
 function createV9BrokerWebSocketTransport(e: V9EgressCtx): V9WebSocketTransport | null {
@@ -705,7 +687,8 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   let releaseLiveClaim: (() => void) | null = null
   try { releaseLiveClaim = host.claimLiveAssignment?.(assignment) ?? null; if (releaseLiveClaim) host.storage.updateWorker(assignment.id, { status: 'running' }) } catch { /* ignore if closed */ }
   const { personas, principals, scopePolicy, secrets, disposeClones } = bootstrapV9Personas(host, run, assignment.id)
-  const routes = bootstrapV9Routes(host.storage, run), grant = buildV9Grant(host, run, assignment.id, personas, secrets)
+  const runtimeCatalogs = loadPhase0RuntimeCatalogsFromStorage(host.storage, run.id)
+  const routes = mergePhase0CatalogRoutes(bootstrapV9Routes(host.storage, run), runtimeCatalogs, approvedOrigins), grant = buildV9Grant(host, run, assignment.id, personas, secrets)
   const recordedExchanges: RecordedRequestExchange[] = [], exchangeMeta = new Map<string, HostExchangeCustodyMeta>(), nonProbeArms = new Map<string, NonProbeArm>(), credentialProvenance = new CredentialProvenanceStore() // ONE run store: World Builder + verifier + adjudicator
   const principalTiers = new Map<string, GridPrincipal['privilegeTier']>(principals.map(p => [p.id.trim().toLowerCase(), p.privilegeTier])); const breaker = new HostTimeoutBreaker(host.hostTimeouts)
   let priorQuarantine: readonly V9PriorQuarantine[] = []
@@ -726,11 +709,12 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostRolePremises: IntraTenantRolePremise[] = [], runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
-  let policyLeads: readonly MissingRoleGuardLead[] = [], sdlOperations: readonly GraphqlSdlOperation[] = []
+  let policyLeads: readonly MissingRoleGuardLead[] = [], diskSdlOperations: readonly GraphqlSdlOperation[] = []
   if (v9RepoDir && !host.signal.aborted) {
     try { const pm = extractPolicyModel({ repoRoot: v9RepoDir, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) }); policyLeads = pm.missingGuardLeads; hostRolePremises.push(...buildHostRolePremisesFromPolicy(pm.rolePremises)) } catch { /* advisory */ }
-    try { sdlOperations = collectDataAccessObligations(v9RepoDir, { adapters: [], signal: host.signal }).sdlOperations } catch { /* advisory */ }
+    try { diskSdlOperations = collectDataAccessObligations(v9RepoDir, { adapters: [], signal: host.signal }).sdlOperations } catch { /* advisory */ }
   }
+  const sdlOperations = mergeGraphqlSdlOperations(diskSdlOperations, runtimeCatalogs.sdlOperations)
   const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab'), hostMintLedger, hostRolePremises, credentialProvenance, confirmVeto: { turnDriver: baseTurnDriver } })
   const mintOracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) => mintTenancyCanaryIntoLedger(args as Parameters<typeof mintTenancyCanaryIntoLedger>[0], grant.personas, hostMintLedger) ?? baseOracleHandlers.mintCanary!(args) } : baseOracleHandlers
   const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises, credentialProvenance, nonProbeArms, choreography: createLiveChoreographySeam({ transport: v9Transport, recordedExchanges, routes, isRunStop: err => err instanceof BudgetExceededError || host.signal.aborted || metrics.terminationReason !== 'completed' }) })
@@ -746,26 +730,18 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   })
 
   const onFact = (fact: Option7FactRecord): void => {
-    try {
-      const origin = fact.origin.startsWith('http://') || fact.origin.startsWith('https://') ? fact.origin : primaryOrigin
-      host.storage.addFact(run, assignment, { kind: fact.kind, origin, summary: fact.summary.slice(0, 320), ...(fact.data ? { data: fact.data } : {}), secrets })
-    } catch { /* ignore if closed */ }
+    try { host.storage.addFact(run, assignment, { kind: fact.kind, origin: fact.origin.startsWith('http://') || fact.origin.startsWith('https://') ? fact.origin : primaryOrigin, summary: fact.summary.slice(0, 320), ...(fact.data ? { data: fact.data } : {}), secrets }) } catch { /* ignore if closed */ }
   }
   const finalizeRun = (result: Option7RunResult | null, failedError?: string): void => {
     releaseV9RunWorldState(run.id, wireCatalog); try { disposeClones() } catch { /* ignore */ }; try { host.personaAuth.stopRunRefreshers(run.id) } catch { /* ignore */ }
-    const turns = result?.turnsExecuted ?? 0, hasProgress = metrics.probesSent > 0 || metrics.tokens > 0 || turns > 0
-    const softStop = metrics.terminationReason === 'budget_exhausted' || metrics.terminationReason === 'timed_out'
-    const markComplete = !failedError || softStop || hasProgress
-    const outcome = !failedError ? `Option 7 v9 completed (${metrics.confirmedPersisted} confirmed finding(s), ${metrics.probesSent} probe(s), ${metrics.terminationReason}).`
-      : markComplete ? `Option 7 v9 finished with partial progress (${metrics.confirmedPersisted} confirmed, ${metrics.probesSent} probe(s)): ${failedError.slice(0, 180)}` : failedError
+    const turns = result?.turnsExecuted ?? 0, hasProgress = metrics.probesSent > 0 || metrics.tokens > 0 || turns > 0, softStop = metrics.terminationReason === 'budget_exhausted' || metrics.terminationReason === 'timed_out', markComplete = !failedError || softStop || hasProgress
+    const outcome = !failedError ? `Option 7 v9 completed (${metrics.confirmedPersisted} confirmed finding(s), ${metrics.probesSent} probe(s), ${metrics.terminationReason}).` : markComplete ? `Option 7 v9 finished with partial progress (${metrics.confirmedPersisted} confirmed, ${metrics.probesSent} probe(s)): ${failedError.slice(0, 180)}` : failedError
     try {
-      const existing = host.storage.worker(assignment.id)
-      const alreadyTerminal = existing !== undefined && (existing.status === 'complete' || existing.status === 'failed' || existing.status === 'canceled')
+      const existing = host.storage.worker(assignment.id), alreadyTerminal = existing !== undefined && (existing.status === 'complete' || existing.status === 'failed' || existing.status === 'canceled')
       if (!alreadyTerminal) host.storage.updateWorker(assignment.id, { status: markComplete ? 'complete' : 'failed', lease: null, leaseExpiresAt: null, ...(turns > 0 ? { turnsUsed: turns } : {}), outcome })
       else if (turns > 0) host.storage.updateWorker(assignment.id, { turnsUsed: turns })
     } catch { /* ignore */ }
-    try { releaseLiveClaim?.() } catch { /* ignore */ }
-    try { recordV9OriginCoverage(host, run, assignment, breaker, secrets) } catch { /* ignore if closed */ }
+    try { releaseLiveClaim?.() } catch { /* ignore */ }; try { recordV9OriginCoverage(host, run, assignment, breaker, secrets) } catch { /* ignore if closed */ }
     // Pure-v9 Report parity (written BEFORE the report): threat model, swept coverage cells, settled seeded steps, final round.
     let closing = false
     try { closing = host.storage.run(run.id).status === 'running' && !(markComplete && metrics.terminationReason === 'budget_exhausted') } catch { /* ignore */ }
@@ -775,8 +751,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     rounds.observe(result?.wave2?.rounds ?? 0)
     try {
       host.storage.transaction(() => {
-        const fresh = host.storage.run(run.id)
-        if (fresh.status !== 'running') return
+        const fresh = host.storage.run(run.id); if (fresh.status !== 'running') return
         if (!markComplete) { host.storage.setStatus(fresh, 'failed'); host.storage.writeReport(host.storage.run(run.id), true); return }
         if (metrics.terminationReason === 'budget_exhausted') { host.storage.setStatus(fresh, 'budget_paused'); host.storage.writeReport(host.storage.run(run.id), true); return }
         host.storage.updateRun(run.id, { phase: 'complete' }); host.storage.setStatus(host.storage.run(run.id), 'complete'); host.storage.writeReport(host.storage.run(run.id), Boolean(failedError) || metrics.terminationReason !== 'completed')

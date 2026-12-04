@@ -11,7 +11,7 @@ import type { DataAccessObligation, DataAccessObligationKind } from '../discover
 import { resolveProfilePoolForRole, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
-import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
+import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, leadEscalationRejectThreshold, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { matchObligationRoute, renderWireDossier, routeLeadBinding } from './lead-operation-binding.ts'
 import { applyReachabilitySkeptic, reHuntSiblings, runMultiLensHunters, type DomainTopologyManifest, type HunterLiveExecutor, type HunterSessionSummary, type HunterSourceExecutor, type MultiLensHuntInput } from './multi-lens-hunters.ts'
@@ -371,18 +371,20 @@ function startStreamingHunters(
  * free-exploration lead per live operation that no executed lead has touched yet. Obligation-bound routes keep their
  * obligation class. The caller re-derives it each closed-loop pass, so the frontier only shrinks.
  */
+const frontierOpKey = (origin: string | undefined, operationKey: string): string => `${origin?.trim().toLowerCase() || '*'}|${operationKey}`
 export function buildUncoveredFrontierLeads(input: Pick<LeadMarketSweepInput, 'routes' | 'principals' | 'obligations'>, attemptedOperations: ReadonlySet<string>): ExecutableLeadInput[] {
-  const personas = input.principals.map(p => p.id), out: ExecutableLeadInput[] = [], seen = new Set<string>()
-  const obligationByOp = new Map<string, DataAccessObligation>()
+  const personas = input.principals.map(p => p.id), out: ExecutableLeadInput[] = [], seen = new Set<string>(), obligationByOp = new Map<string, DataAccessObligation>()
   for (const ob of input.obligations ?? []) {
     const r = routeForObligation(ob, input.routes)
-    if (r) obligationByOp.set(routeLeadBinding(r, input.routes).operationKey, ob)
+    if (!r) continue
+    const opKey = routeLeadBinding(r, input.routes).operationKey
+    obligationByOp.set(frontierOpKey(r.origin, opKey), ob); if (!obligationByOp.has(opKey)) obligationByOp.set(opKey, ob)
   }
   for (const r of input.routes) {
-    const { method, pathTemplate, operationKey } = routeLeadBinding(r, input.routes)
-    if (seen.has(operationKey) || attemptedOperations.has(operationKey)) continue
-    seen.add(operationKey)
-    const ob = obligationByOp.get(operationKey)
+    const { method, pathTemplate, operationKey } = routeLeadBinding(r, input.routes), fKey = frontierOpKey(r.origin, operationKey)
+    if (seen.has(fKey) || attemptedOperations.has(fKey) || attemptedOperations.has(operationKey)) continue
+    seen.add(fKey)
+    const ob = obligationByOp.get(fKey) ?? obligationByOp.get(operationKey)
     out.push({
       operationKey, origin: r.origin, method, pathTemplate, requiredPersonas: personas, specialistId: 'wildcard_free_cook',
       ...(ob
@@ -656,7 +658,7 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
           continue
         }
         const asset = market.toFocusedAsset(lead, input.routes, input.principals)
-        executedAssets.push(asset); attemptedOperations.add(lead.operationKey)
+        executedAssets.push(asset); attemptedOperations.add(frontierOpKey(lead.origin ?? asset.origins[0], lead.operationKey))
         try {
           const outcome = await input.runFocusedAsset(asset, lead)
           if (outcome.confirmedDelta > 0) {
@@ -676,46 +678,38 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
           }
           zeroTurnStreak = 0
           market.recordProbeSignal(lead.id, outcome.failedTrace.length)
-          const hitSetupWall = outcome.hitSetupWall === true || detectLeadSetupWall(lead, outcome)
-          let escalateNow = false
+          const hitSetupWall = outcome.hitSetupWall === true || detectLeadSetupWall(lead, outcome), rejectThreshold = leadEscalationRejectThreshold(lead.evidenceStrength)
+          let escalateNow = false, requeuedAfterReject = false
           for (const rej of outcome.kernelRejectReasons) {
-            const r = market.recordKernelReject(lead.id, rej, { ...(hitSetupWall ? { hitSetupWall: true } : {}) })
-            if (r.shouldEscalate) escalateNow = true
+            const shouldRequeue = !lead.escalated && lead.kernelRejects + 1 < rejectThreshold
+            const r = market.recordKernelReject(lead.id, rej, { ...(hitSetupWall ? { hitSetupWall: true } : {}), ...(shouldRequeue ? { requeue: true } : {}) })
+            if (r.shouldEscalate) { escalateNow = true; requeuedAfterReject = false }
+            else if (shouldRequeue && r.lead?.status === 'queued') requeuedAfterReject = true
           }
-          if (!escalateNow && hitSetupWall && isLeadEligibleForEscalation(lead, { hitSetupWall: true })) {
-            escalateNow = true
-          }
+          if (!escalateNow && hitSetupWall && isLeadEligibleForEscalation(lead, { hitSetupWall: true })) escalateNow = true
           if (escalateNow && input.turnDriver && wrappedSubmitVerifyScript) {
-            const budgetSnap = input.submitVerifyScript?.getScriptBudget?.()
-            const remainingScripts = input.getRemainingVerifyScriptBudget
-              ? input.getRemainingVerifyScriptBudget()
-              : (budgetSnap ? budgetSnap.remaining : Number.POSITIVE_INFINITY)
+            const budgetSnap = input.submitVerifyScript?.getScriptBudget?.(), remainingScripts = input.getRemainingVerifyScriptBudget ? input.getRemainingVerifyScriptBudget() : (budgetSnap ? budgetSnap.remaining : Number.POSITIVE_INFINITY)
             if (verifyScriptCapExhausted || (Number.isFinite(remainingScripts) && remainingScripts - inFlightEscalations <= 0)) {
               market.recordRefute(lead.id)
-              const capInfo = budgetSnap ? `used=${budgetSnap.used}/${budgetSnap.cap}` : `remaining=${Math.max(0, remainingScripts)}`
-              input.onNote?.(`tier-2 proof-synthesizer skipped on ${lead.id}: verify_script_cap_reached (${capInfo})`)
+              input.onNote?.(`tier-2 proof-synthesizer skipped on ${lead.id}: verify_script_cap_reached (${budgetSnap ? `used=${budgetSnap.used}/${budgetSnap.cap}` : `remaining=${Math.max(0, remainingScripts)}`})`)
             } else {
-              market.markEscalated(lead.id)
-              inFlightEscalations += 1
+              market.markEscalated(lead.id); inFlightEscalations += 1
               try {
-                const targetOrigin = lead.origin ?? asset.origins[0] ?? input.allowedOrigins[0]
-                const handlerSlice = resolveLeadHandlerSlice(lead, asset, outcome, input)
+                const targetOrigin = lead.origin ?? asset.origins[0] ?? input.allowedOrigins[0], handlerSlice = resolveLeadHandlerSlice(lead, asset, outcome, input)
                 const synth = await escalateStuckLead({
-                  lead, asset, failedTrace: outcome.failedTrace, ...(targetOrigin ? { targetOrigin } : {}),
-                  availablePersonas: input.principals, ...(handlerSlice ? { handlerSlice } : {}),
-                  turnDriver: input.turnDriver, submitVerifyScript: wrappedSubmitVerifyScript,
-                  spendController: spend, shouldStop: activeStopReason, ...(input.signal ? { signal: input.signal } : {}),
+                  lead, asset, failedTrace: outcome.failedTrace, ...(targetOrigin ? { targetOrigin } : {}), availablePersonas: input.principals, ...(handlerSlice ? { handlerSlice } : {}),
+                  turnDriver: input.turnDriver, submitVerifyScript: wrappedSubmitVerifyScript, spendController: spend, shouldStop: activeStopReason, ...(input.signal ? { signal: input.signal } : {}),
                 })
                 market.resolveEscalation(lead.id, synth.confirmed)
                 input.onNote?.(`tier-2 proof-synthesizer on ${lead.id}: confirmed=${synth.confirmed} (${synth.reason})`)
               } finally { inFlightEscalations -= 1 }
             }
+          } else if (!escalateNow && requeuedAfterReject) {
+            input.onNote?.(`lead '${lead.id}' re-queued after kernel reject ${lead.kernelRejects}/${rejectThreshold} (not refuted)`)
           } else if (isChoreographyFailure(outcome)) {
             market.recordInconclusive(lead.id) // host choreography / setup failure is not a live denial: never bury the lead
             input.onNote?.(`lead '${lead.id}' inconclusive (choreography/setup failure, not refuted): ${outcome.kernelRejectReasons[0]!.slice(0, 120)}`)
-          } else {
-            market.recordRefute(lead.id)
-          }
+          } else market.recordRefute(lead.id)
         } catch (err) {
           const stopNow = activeStopReason()
           if (stopNow !== null && market.getLead(lead.id)?.status === 'in_flight') {
@@ -750,7 +744,7 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
       for (const lead of buildUncoveredFrontierLeads(input, attemptedOperations)) {
         const res = market.enqueue(lead)
         if (res.accepted && !res.deduplicated) swept += 1
-        else if (res.accepted && res.lead && res.lead.status !== 'queued' && res.lead.status !== 'in_flight') attemptedOperations.add(lead.operationKey!)
+        else if (res.accepted && res.lead && res.lead.status !== 'queued' && res.lead.status !== 'in_flight') attemptedOperations.add(frontierOpKey(lead.origin, lead.operationKey!))
       }
       if (deepened + swept === 0) {
         spend.noteStop('frontier_provably_empty')

@@ -320,19 +320,126 @@ function symbolNameOf(t: string, style: SymbolStyle): string | undefined {
   return undefined
 }
 
+const TRIVIAL_COMPARISON_LITERALS: ReadonlySet<string> = new Set(['null', 'undefined', 'none', 'nil', 'true', 'false', 'void 0', '[]', '{}'])
+const COMPARISON_OP_RE = /===|!==|==|!=/g
+const LEADING_CONTROL_KW_RE = /^(?:(?:else|if|elif|elsif|unless|while|return|throw|raise|assert|and|or)\b\s*)+/
+const TRAILING_CONTROL_KW_RE = /\b(?:and|or|then|return|throw|raise)\b/
+
+function stripOuterParens(raw: string): string {
+  let s = raw.trim()
+  while (s.startsWith('(') && s.endsWith(')') && balancedSlice(s, 0).length === s.length - 2) s = s.slice(1, -1).trim()
+  return s
+}
+
+function isTrivialComparisonOperand(raw: string): boolean {
+  const s = stripOuterParens(raw).replace(/^(?:!+\s*|not\s+)/i, '').trim()
+  if (!s) return true
+  const lower = s.toLowerCase().replace(/\s+/g, ' ')
+  if (TRIVIAL_COMPARISON_LITERALS.has(lower)) return true
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) return true
+  const q = s[0]
+  if ((q === '"' || q === "'" || q === '`') && s.length >= 2 && s[s.length - 1] === q) {
+    let escaped = false
+    for (let k = 1; k < s.length - 1; k += 1) {
+      if (escaped) { escaped = false; continue }
+      if (s[k] === '\\') { escaped = true; continue }
+      if (s[k] === q) return false
+    }
+    return true
+  }
+  return false
+}
+
+function extractComparisonLeft(line: string, opIdx: number): string {
+  let depth = 0, start = 0
+  for (let k = opIdx - 1; k >= 0; k -= 1) {
+    const ch = line[k]!
+    if (ch === '"' || ch === "'" || ch === '`') {
+      k -= 1
+      while (k >= 0 && (line[k] !== ch || line[k - 1] === '\\')) k -= 1
+      continue
+    }
+    if (ch === ')' || ch === ']') { depth += 1; continue }
+    if (ch === '(' || ch === '[') { if (depth === 0) { start = k + 1; break }; depth -= 1; continue }
+    if (depth === 0) {
+      if (ch === ';' || ch === '{' || ch === '}' || ch === '?' || ch === ',') { start = k + 1; break }
+      if (ch === ':' && line[k - 1] !== ':' && line[k + 1] !== ':') { start = k + 1; break }
+      if ((ch === '&' && line[k - 1] === '&') || (ch === '|' && line[k - 1] === '|')) { start = k + 1; break }
+    }
+  }
+  return line.slice(start, opIdx).trim().replace(LEADING_CONTROL_KW_RE, '').trim()
+}
+
+function extractComparisonRight(line: string, opEnd: number): string {
+  let depth = 0, end = line.length
+  for (let k = opEnd; k < line.length; k += 1) {
+    const ch = line[k]!
+    if (ch === '"' || ch === "'" || ch === '`') {
+      k += 1
+      while (k < line.length) {
+        if (line[k] === '\\') { k += 2; continue }
+        if (line[k] === ch) break
+        k += 1
+      }
+      continue
+    }
+    if (ch === '(' || ch === '[') { depth += 1; continue }
+    if (ch === ')' || ch === ']') { if (depth === 0) { end = k; break }; depth -= 1; continue }
+    if (depth === 0) {
+      if (ch === ';' || ch === '{' || ch === '}' || ch === '?' || ch === ',') { end = k; break }
+      if (ch === ':' && line[k - 1] !== ':' && line[k + 1] !== ':') { end = k; break }
+      if ((ch === '&' && line[k + 1] === '&') || (ch === '|' && line[k + 1] === '|')) { end = k; break }
+    }
+  }
+  let rhs = line.slice(opEnd, end).trim()
+  const kw = TRAILING_CONTROL_KW_RE.exec(rhs)
+  if (kw) rhs = rhs.slice(0, kw.index).trim()
+  return rhs
+}
+
+function splitTopLevelComma(text: string): [string, string] | null {
+  let depth = 0, quote: string | undefined
+  for (let k = 0; k < text.length; k += 1) {
+    const ch = text[k]!
+    if (quote) { if (ch === '\\') k += 1; else if (ch === quote) quote = undefined; continue }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1
+    else if (depth === 0 && ch === ',') return [text.slice(0, k).trim(), text.slice(k + 1).trim()]
+  }
+  return null
+}
+
+function hasLiveTenantComparison(l: string): boolean {
+  COMPARISON_OP_RE.lastIndex = 0
+  for (let m = COMPARISON_OP_RE.exec(l); m !== null; m = COMPARISON_OP_RE.exec(l)) {
+    const lhs = extractComparisonLeft(l, m.index), rhs = extractComparisonRight(l, m.index + m[0].length)
+    if (!isTrivialComparisonOperand(lhs) && !isTrivialComparisonOperand(rhs) && (tenantStemsIn(lhs).length > 0 || tenantStemsIn(rhs).length > 0)) return true
+  }
+  for (let idx = l.indexOf('.equals('); idx >= 0; idx = l.indexOf('.equals(', idx + 8)) {
+    const args = balancedSlice(l, idx + 7)
+    if (!args) continue
+    const pair = splitTopLevelComma(args)
+    const [lhs, rhs] = pair ?? [extractComparisonLeft(l, idx), args.trim()]
+    if (!isTrivialComparisonOperand(lhs) && !isTrivialComparisonOperand(rhs) && (tenantStemsIn(lhs).length > 0 || tenantStemsIn(rhs).length > 0)) return true
+  }
+  return false
+}
+
 /**
- * True when the enclosing symbol (between `fromLine` and `toLine + 25`) compares a tenant key or calls an
- * access / permission check after the fetch (a post-fetch authorization satisfies the obligation). Only LIVE code
- * counts: checks inside constant-false branches or after an unconditional `return` / `throw` are dead (`maskDeadCode`).
+ * True when the enclosing symbol (strictly AFTER `callLine` up to `nextSymbolLine` or `callLine + 25`) compares a
+ * tenant key against a non-literal expression or calls an access / permission check after the fetch (a post-fetch
+ * authorization satisfies the obligation). Only LIVE code counts: checks inside constant-false branches or after an
+ * unconditional `return` / `throw` are dead (`maskDeadCode`).
  */
 export function hasPostFetchTenantCheck(lines: readonly string[], symbolLine: number, callLine: number, nextSymbolLine?: number): boolean {
   const end = Math.min(lines.length, nextSymbolLine !== undefined ? nextSymbolLine - 1 : callLine + 25)
   const start = Math.max(0, symbolLine - 1), live = maskDeadCodeLines(lines.slice(start, end))
   for (let i = start; i < end; i += 1) {
+    if (i + 1 <= callLine) continue
     const l = live[i - start] ?? '', lower = l.toLowerCase().split('_').join('')
-    const compares = l.includes('===') || l.includes('!==') || l.includes(' == ') || l.includes(' != ') || l.includes('.equals(')
-    if (compares && tenantStemsIn(l).length > 0) return true
-    if (i + 1 > callLine && AUTH_CHECK_TOKENS.some(tok => lower.includes(tok)) && l.includes('(')) return true
+    if (hasLiveTenantComparison(l)) return true
+    if (AUTH_CHECK_TOKENS.some(tok => lower.includes(tok)) && l.includes('(')) return true
   }
   return false
 }
