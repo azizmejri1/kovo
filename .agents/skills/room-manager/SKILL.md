@@ -393,6 +393,7 @@ Operator-approved defaults; trigger automatically without pausing for permission
 3. **"Fan Out All Safe Tracks at Once" (Fewer Permission Menus):** When multiple diagnostic or disjoint implementation tracks have zero file conflict, low cost, and fit within `pool-scheduler` headroom, launch all of them immediately and bring the user the ranked results. Reserve `<pino-action>` cards strictly for real tradeoffs (flag flips, spend caps, releases, architecture forks).
 4. **Auto-Rebalance & Pre-Flight Pool Check:** Run `node scripts/pool-scheduler.mjs status` before every heavy batch/scan/gate and route to the highest-headroom node (`local` vs `kovo-worker-1`, using `--remote-gate auto` / `--pool auto`) — never let one box spike while another sits idle.
 5. **Always Include a "Do All of the Above" Option in `<pino-action>` Cards (When Non-Exclusive):** Whenever presenting a `<pino-action>` card whose options can safely run together in parallel, always include an explicit "Do all of the above" option (and mark it `recommended` when all tracks are disjoint and fit within pool headroom).
+6. **Audit → Action Plan (Always Include a First-Principles Structural Option, Never Incremental-Only):** After ANY audit or workflow hunt (micro-caps, TP-killers, retro, vestigial sweep), NEVER leave findings as unactioned prose AND NEVER propose only incremental tweaks (bumping arbitrary constants, adding another regex denylist). Always either auto-dispatch the obvious disjoint fixes immediately (Reflex 3) or emit a `<pino-action>` card that includes a **first-principles / radical architectural fix** eliminating the failure class (e.g., streaming priority queues instead of hard caps, behavioral attestation instead of name regexes) alongside any temporary unblocker — plus a "Do all of the above" option when non-exclusive (Reflex 5).
 
 ### Quiet wakeups & change-only updates
 
@@ -459,8 +460,8 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
    `gemini-4-neon-medium` otherwise (routine helpers `inherit`, never `flash`).
 6. Batch in flight? → pulse every ~30 min, consult at each threshold and at least
    hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse));
-   auto-trigger the 5 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
-   (pre-flight `pool-scheduler.mjs status`, fan out safe tracks, "Do all of the above" in non-exclusive `<pino-action>` cards, 60s `run_workflow` autopsy on `0` TP / `< 50%` recall / reject cluster `>= 10`, 2-strike architecture escalation).
+   auto-trigger the 6 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
+   (pre-flight `pool-scheduler.mjs status`, fan out safe tracks, "Do all of the above" in non-exclusive `<pino-action>` cards, 60s `run_workflow` autopsy on `0` TP / `< 50%` recall / reject cluster `>= 10`, 2-strike architecture escalation, every audit ends in dispatched fixes or a card with a first-principles structural option).
 7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1) —
    never while an autonomous lease is ACTIVE with 0 live workers (dispatch from `nextQueue` instead);
    tell the user only on a merge, failure, decision needed, `exit 42` handoff,
