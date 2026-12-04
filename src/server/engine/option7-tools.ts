@@ -18,7 +18,7 @@ import { collectDerivedCryptoBindings, executeHmacSign, normalizeCapabilityId, s
 import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { buildMissingDeniedControlHint } from './idor-prompt-helpers.ts'
-import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, callerProbeVariantCredentialTag, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, checkVerifyChainTerminalStatus, extractNextActionResponseCapture, extractRateLimitResponseHeaders, markRateLimitedRoute, MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS, normalizeVerifyRejectReason, recordControlLessVerifyRejection, recordStructuralVerifyReject, renderHeaderPresenceSentinelHint, renderVerifyCorroboratedReminder, shouldBypassProbeCaches, STRUCTURAL_VERIFY_REJECT_HINT, type VerifyDedupLedger } from './probing-helpers.ts'
+import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, callerProbeVariantCredentialTag, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, checkVerifyChainTerminalStatus, extractNextActionResponseCapture, extractRateLimitResponseHeaders, markRateLimitedRoute, MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS, normalizeVerifyRejectReason, recordControlLessVerifyRejection, recordStructuralVerifyReject, isStructuralVerifyReject, structuralVerifyKey, renderHeaderPresenceSentinelHint, renderVerifyCorroboratedReminder, shouldBypassProbeCaches, STRUCTURAL_VERIFY_REJECT_HINT, type VerifyDedupLedger } from './probing-helpers.ts'
 import { assertPrincipalAllowed, isDeniedObservation, isSucceedingObservation, PrincipalScopeDeniedError } from './proxy-grid.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, describeSemanticOutcome, isProtocolReadOperation, isSemanticSuccess, semanticHttpStatus } from '../protocol/index.ts'
 import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
@@ -72,7 +72,7 @@ export interface Option7ToolContext {
   recordExchange(input: { origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>; body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]; derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean; hostExchangeId?: string; responseHeaders?: Record<string, string>; responseBody?: string }): string
   resolveHostExchangeId(exchangeId: string): string
   markExchangeVerified(exchangeId: string): void
-  detectMintedCapabilities(response: EngineHttpResponse, origin: string, principalId: string, exchangeId: string): string[]
+  detectMintedCapabilities(response: EngineHttpResponse, origin: string, principalId: string, exchangeId: string): string[]; /** Monotonic host canary-mint count (direct-oracle verify-cap evidence watermark; absent => 0). */ mintWatermark?(): number
   brokerSendFn(asset: CrownJewelAsset, principalId: string | undefined, capabilityId: string): BrokerSendFn
   publishUnlocks(asset: CrownJewelAsset, capabilityId: string, principalId: string | undefined, unlocks: readonly CapabilityUnlockEvent[]): void
   runBranchLoop(branchId: string, asset: CrownJewelAsset, maxTurns: number): Promise<void>
@@ -584,20 +584,21 @@ export function withRecordedTranscriptAdjudication(handler: SubmitVerifyScriptHa
   }, { ...(handler.getScriptBudget ? { getScriptBudget: handler.getScriptBudget } : {}), ...(handler.adjudicateClaim ? { verifyClaim: (claim: Parameters<NonNullable<SubmitVerifyScriptHandler['verifyClaim']>>[0], vulnClassHint?: string) => handler.adjudicateClaim!(claim, exchanges, vulnClassHint) } : {}) })
 }
 
-function buildDirectOracleCapDraft(ctx: Option7ToolContext, oracle: LiveTenancyOracleId, termEx: BrokerExchangeRecord, draft: CompiledReplayDraft): CompiledReplayDraft {
+function buildDirectOracleCapDraft(ctx: Option7ToolContext, oracle: LiveTenancyOracleId, termEx: BrokerExchangeRecord, draft: CompiledReplayDraft, watermark = false): CompiledReplayDraft {
   const opKey = exOperationKey(termEx), originLc = termEx.origin.toLowerCase()
   const isReadEx = (ex: BrokerExchangeRecord): boolean => ex.method.toUpperCase() === 'GET' || exOperationKey(ex).includes('#gql:query:')
   const personas = [...new Set((oracle === 'tenancy_canary' ? ctx.exchanges : ctx.exchanges.filter(ex => ex.origin.toLowerCase() === originLc && exOperationKey(ex) === opKey)).map(ex => (ex.personaId ?? 'anon').trim().toLowerCase()))].sort().join(',')
   const hasRb = MUTATING_METHODS.has(termEx.method.toUpperCase()) && ctx.exchanges.some(ex => ex.seq < termEx.seq && isReadEx(ex) && ex.status < 300) && ctx.exchanges.some(ex => ex.seq > termEx.seq && isReadEx(ex)) ? 'rb1' : 'rb0'
-  const capPath = `${opKey.slice(opKey.indexOf(' ') + 1).replace('#', '/__op__/')}/__ev__/p_${personas}/${hasRb}`
+  const capPath = `${opKey.slice(opKey.indexOf(' ') + 1).replace('#', '/__op__/')}/__ev__/p_${personas}/${hasRb}${watermark ? `/__wm__/w${ctx.exchanges.length}m${ctx.mintWatermark?.() ?? 0}` : ''}` // evidence shape (persona set + readback flag); `watermark` adds recorded exchanges + canary mints: a retry after NEW evidence is never an identical duplicate
   return { ...draft, terminal: { ...draft.terminal, path: capPath }, hops: [{ ...draft.hops[0]!, method: `${oracle}:${termEx.method}`, path: capPath }] }
 }
 
-function recordDirectOracleStructuralReject(ledger: VerifyDedupLedger, key: string, reason: string, roster: readonly HintPersona[]): { readonly count: number; readonly hint?: string } {
-  const normalizedReason = normalizeVerifyRejectReason(reason), prev = ledger.structural.get(key)
-  const count = prev && prev.normalizedReason === normalizedReason ? prev.count + 1 : 1
-  if (prev || ledger.structural.size < 512) ledger.structural.set(key, { normalizedReason, count, lastReason: reason })
-  return count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS ? { count, hint: buildVerifyRecoveryHint(reason, roster) ?? STRUCTURAL_VERIFY_REJECT_HINT } : { count }
+const checkDirectOracleCap = (ctx: Option7ToolContext, oracle: LiveTenancyOracleId, termEx: BrokerExchangeRecord, draft: CompiledReplayDraft): ReturnType<typeof checkStructuralVerifyRejectCap> => { const shape = checkStructuralVerifyRejectCap(ctx.verifyDedup, buildDirectOracleCapDraft(ctx, oracle, termEx, draft)); return shape.blocked ? shape : checkStructuralVerifyRejectCap(ctx.verifyDedup, buildDirectOracleCapDraft(ctx, oracle, termEx, draft, true)) }
+/** C3-P1 S4: only structural rejects count on the evidence-shape key; semantic rejects (`victim_mint_unbound`, `missing_privileged_control`, ...) count ONLY on the watermarked key (keyed at record time), so they can block nothing but a byte-identical retry with zero new exchanges / mints — never brick the operation. */
+function recordDirectOracleStructuralReject(ctx: Option7ToolContext, oracle: LiveTenancyOracleId, termEx: BrokerExchangeRecord, draft: CompiledReplayDraft, reason: string): { readonly count: number; readonly hint?: string } {
+  const ledger = ctx.verifyDedup, normalizedReason = normalizeVerifyRejectReason(reason); let count = 0
+  for (const key of [...(isStructuralVerifyReject(reason) ? [false] : []), true].map(wm => structuralVerifyKey(buildDirectOracleCapDraft(ctx, oracle, termEx, draft, wm)))) { const prev = ledger.structural.get(key), n = prev && prev.normalizedReason === normalizedReason ? prev.count + 1 : 1; count = Math.max(count, n); if (prev || ledger.structural.size < 512) ledger.structural.set(key, { normalizedReason, count: n, lastReason: reason }) }
+  return count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS ? { count, hint: buildVerifyRecoveryHint(reason, ctx.deps.principals) ?? STRUCTURAL_VERIFY_REJECT_HINT } : { count }
 }
 
 async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, rawAction: Extract<InvestigatorAction, { tool: 'verify_chain' }>): Promise<string> {
@@ -637,7 +638,7 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
     }
     ctx.markExchangeVerified(termEx.exchangeId)
     const draft = buildMinimalTenancyDraftStub(termEx, Boolean(matchedEx)), draftId = `direct_${oracle}_${termEx.exchangeId}`
-    const structuralCap = ctx.verifyDedup ? checkStructuralVerifyRejectCap(ctx.verifyDedup, buildDirectOracleCapDraft(ctx, oracle, termEx, draft)) : null
+    const structuralCap = ctx.verifyDedup ? checkDirectOracleCap(ctx, oracle, termEx, draft) : null
     if (structuralCap?.blocked) { emitPreflight('preflight_structural_verify_cap', 'STRUCTURAL_VERIFY_REJECT_CAP', termEx.exchangeId); return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: false, cachedDenial: true, structuralRejects: structuralCap.count, reason: structuralCap.lastReason, nextActionHint: buildVerifyRecoveryHint(structuralCap.lastReason, ctx.deps.principals) ?? structuralCap.hint }) }
     const preferredInv = action.invariant ?? (oracle === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary')
     const invariant = pickInvariantForDraft(asset, draft, preferredInv, false)
@@ -649,9 +650,8 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
     const principalId = finalTerm.personaId ?? 'unknown'
     if (!verdict.verified) {
       recordVerifyChainNonRecoverableReject(ctx.confirmedEndpoints, { origin: finalDraft.terminal.origin, method: finalDraft.terminal.method, path: finalDraft.terminal.path, operationKey: exOperationKey(finalTerm), oracle, reason: verdict.reason, ...(verdict.evidence ? { evidence: verdict.evidence } : {}) })
-      const postCap = choreo?.choreographed && ctx.verifyDedup ? checkStructuralVerifyRejectCap(ctx.verifyDedup, buildDirectOracleCapDraft(ctx, oracle, finalTerm, finalDraft)) : null
-      const srec = ctx.verifyDedup && structuralCap ? recordDirectOracleStructuralReject(ctx.verifyDedup, structuralCap.key, verdict.reason, ctx.deps.principals) : { count: 0 }
-      if (ctx.verifyDedup && postCap && !postCap.blocked && postCap.key !== structuralCap?.key) recordDirectOracleStructuralReject(ctx.verifyDedup, postCap.key, verdict.reason, ctx.deps.principals)
+      const srec = ctx.verifyDedup && structuralCap ? recordDirectOracleStructuralReject(ctx, oracle, termEx, draft, verdict.reason) : { count: 0 }
+      if (ctx.verifyDedup && choreo?.choreographed && finalTerm.exchangeId !== termEx.exchangeId) recordDirectOracleStructuralReject(ctx, oracle, finalTerm, finalDraft, verdict.reason)
       const nextActionHint = buildVerifyRecoveryHint(verdict.reason, ctx.deps.principals) ?? srec.hint
       return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: false, reason: verdict.reason, ...missingFactFields(verdict), ...choreoFields, ...(srec.count > 0 ? { structuralRejects: srec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
     }

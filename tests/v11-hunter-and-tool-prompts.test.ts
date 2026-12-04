@@ -124,8 +124,8 @@ test('lead-quiet window: workload-scaled (not a micro-cap), env/explicit configu
   assert.equal(resolveHunterQuietWindow({ routes: [], quietSourceCalls: 12 }), 12)
   assert.equal(resolveHunterQuietWindow({ routes: [], env: { KOVO_HUNTER_QUIET_SOURCE_CALLS: '90' } }), 90)
   assert.equal(resolveHunterQuietWindow({ routes: [], quietSourceCalls: 1e9 }), d.hardMax, 'finite DoS bound')
-  assert.equal(resolveHunterBudgetShare({}), 0.6)
-  assert.equal(resolveHunterBudgetShare({ env: { KOVO_HUNTER_BUDGET_SHARE: '0.25' } }), 0.25)
+  assert.equal(resolveHunterBudgetShare({}), 0.25)
+  assert.equal(resolveHunterBudgetShare({ env: { KOVO_HUNTER_BUDGET_SHARE: '0.6' } }), 0.6)
   assert.equal(startHunterPhaseBudget(new SpendController({}), 0.6)?.consumedFraction(), 0, 'unbounded runs never trip the share')
   let now = 0
   const spend = new SpendController({ budgetUsd: 10, deadlineMs: 1_000, startedAtMs: 0, now: () => now })

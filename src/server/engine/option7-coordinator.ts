@@ -31,7 +31,8 @@ import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices, readJailedSourceWindow } from './source-tools.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress, renderSourceCapNudge, SOURCE_CALL_TOOLS, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
 import { OPTION7_BRANCH_STALL_TURNS, OPTION7_UNBUDGETED_BRANCH_TURN_BACKSTOP } from '../run-safety-budgets.ts'
-import { buildDomainTopologyManifest, type DomainTopologyManifest, type HunterSessionSummary } from './multi-lens-hunters.ts'
+import { buildDomainTopologyManifest, buildHunterAsset, HUNTER_LIVE_TOOL_NAMES, isFullDuplexHuntersEnabled, type DomainTopologyManifest, type HunterSessionSummary } from './multi-lens-hunters.ts'
+import { backfillAttestedAppTenants, type AppTenantPersonaGrant } from './flash-world-seeder.ts'
 import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import { isV11WorldBuilderEnabled, materializeDomainState, renderMaterializedWorldDigest, type MaterializedWorld, type WorldCredentialSecret } from './domain-state-materializer.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
@@ -130,7 +131,7 @@ export interface Option7EngineDeps {
   readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null; readonly workflowPlans?: readonly import('./workflow-synthesizer.ts').WorkflowPlan[]; readonly matrixSweepEnabled?: boolean; readonly onMatrixConfirmed?: (outcome: import('../verify/inline/matrix-tenancy-corroborator.ts').MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
   readonly initialWorldState?: string; readonly renderWorldState?: (() => string) | null // live Persona World State, re-read every turn
   /** v11 Stage 0.5 World Builder (default-OFF `KOVO_V11_WORLD_BUILDER`); `credentialProvenance` receives derived-credential lineage (run-scoped store when absent). */
-  readonly worldBuilderEnabled?: boolean; readonly credentialProvenance?: CredentialProvenanceStore | null
+  readonly worldBuilderEnabled?: boolean; readonly credentialProvenance?: CredentialProvenanceStore | null; readonly personaGrants?: ReadonlyMap<string, AppTenantPersonaGrant> | null; readonly fullDuplexHunters?: boolean // fullDuplexHunters: default `KOVO_V11_FULL_DUPLEX_HUNTERS` (OFF); personaGrants: live `grant.personas` (or ride on `verifier.personaGrants`): attested app tenants backfill missing `tenantRef`s
 }
 
 /** Retired Wave-2 continuation stats (kept for result-shape compatibility; Lead Market owns continuation). */
@@ -145,7 +146,7 @@ export interface Option7ConfirmedFinding {
 
 export interface Option7ToolMixCounts {
   readonly http_send: number; readonly hmac_sign: number; readonly read_source: number; readonly grep_source: number; readonly repo_bash: number; readonly verify_chain: number; readonly fork_branch: number; readonly race_burst: number
-  readonly code_graph?: number; readonly mint_canary?: number; readonly check_canary?: number; readonly browser_verify?: number; readonly submit_verify_script?: number; readonly verify_corroborated?: number
+  readonly code_graph?: number; readonly mint_canary?: number; readonly check_canary?: number; readonly browser_verify?: number; readonly submit_verify_script?: number; readonly verify_corroborated?: number; readonly verify_claim?: number; readonly run_experiment?: number
 }
 
 export interface Option7RunResult {
@@ -177,7 +178,7 @@ const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && 
 const pushBounded = (list: string[], item: string, max: number): void => { list.push(item); if (list.length > max) list.splice(0, list.length - max) }
 const MUTATION_VERBS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 /** Verdict-bearing tools whose `verified: false` outcomes are kernel rejects (compiled drafts AND direct-oracle verdicts). */
-const VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_chain', 'verify_corroborated', 'submit_verify_script'])
+const VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_chain', 'verify_corroborated', 'submit_verify_script', 'verify_claim', 'run_experiment'])
 const MAX_RECORDED_REJECTS = 8
 const valueDigest = (value: string): string => `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 12)}`
 
@@ -204,7 +205,7 @@ class Option7Engine implements Option7ToolContext {
     forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0,
     raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0,
   }
-  private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, repo_bash: 0, verify_chain: 0, fork_branch: 0, race_burst: 0, code_graph: 0, mint_canary: 0, check_canary: 0, browser_verify: 0, submit_verify_script: 0, verify_corroborated: 0 }
+  private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, repo_bash: 0, verify_chain: 0, fork_branch: 0, race_burst: 0, code_graph: 0, mint_canary: 0, check_canary: 0, browser_verify: 0, submit_verify_script: 0, verify_corroborated: 0 } as { -readonly [K in keyof Option7ToolMixCounts]-?: number } & Pick<Option7ToolMixCounts, 'verify_claim' | 'run_experiment'> // companion verdict tools counted lazily (result shape unchanged when unused)
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, AssetActivity>(); private readonly policyBlockedCaps = new Set<string>()
@@ -217,7 +218,7 @@ class Option7Engine implements Option7ToolContext {
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   readonly credentialProvenance: CredentialProvenanceStore; private worldResult?: MaterializedWorld; private worldDigest = ''
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0; private failedTurns = 0; private worldStateFailed = false
-  private readonly emitTurn = createTurnEmitter(() => this.deps.onTurn, note => this.notes.push(note))
+  private emitSeq = 0; private readonly emitTurn: ReturnType<typeof createTurnEmitter> = (emit => (base, assistant) => emit({ ...base, turnsExecuted: ++this.emitSeq }, assistant))(createTurnEmitter(() => this.deps.onTurn, note => this.notes.push(note))) // `turnsExecuted` stamped at EMIT time: branch turns (numbered before their awaited tools) and concurrent full-duplex hunter turns never emit out of order
 
   constructor(deps: Option7EngineDeps) {
     this.deps = deps
@@ -282,7 +283,7 @@ class Option7Engine implements Option7ToolContext {
           startedAtMs: finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs, now: this.now, ...(this.deps.requestBudget !== undefined ? { requestBudget: this.deps.requestBudget } : {}),
           ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
           ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), ...(this.deps.oracleHandlers?.submitVerifyScript ? { submitVerifyScript: wrapConfirmedSubmitVerifyScript(this.deps.oracleHandlers.submitVerifyScript, this.confirmedEndpoints, () => `v10_script_${this.confirmed.length + 1}`) } : {}),
-          onNote: n => this.notes.push(n), ...(this.hasSourceTools ? { executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterSourceTool(sessionId, action), sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}),
+          onNote: n => this.notes.push(n), ...(this.hasSourceTools ? { executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action), sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}), ...((this.deps.fullDuplexHunters ?? isFullDuplexHuntersEnabled()) ? { executeLiveTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action, true), liveToolNames: this.hunterLiveToolNames() } : {}),
           resolveHandlerSlice: lead => this.handlerSliceFor(lead, this.leadAssetIds.get(lead.id)),
           runFocusedAsset: async (focusedAsset, lead) => {
             const cBefore = this.confirmed.length, exBefore = this.exchanges.length; this.leadAssetIds.set(lead.id, focusedAsset.assetId); await this.runAssetOwner(focusedAsset)
@@ -430,22 +431,20 @@ class Option7Engine implements Option7ToolContext {
   }
 
   /** Source tools carry no per-asset quota: the identical-call stall guard runs before dispatch (`runBranchLoop` / hunters). */
-  consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number } {
-    return { allowed: true, used: this.activityFor(assetId).sourceBudget.totalCalls, limit: Number.MAX_SAFE_INTEGER }
-  }
+  consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number } { return { allowed: true, used: this.activityFor(assetId).sourceBudget.totalCalls, limit: Number.MAX_SAFE_INTEGER } }
 
-  /** Dispatch one hunter source-tool call (repo-jailed, host-side) under the same identical-call stall guard. */
-  private async executeHunterSourceTool(sessionId: string, action: InvestigatorAction): Promise<string> {
-    if (!SOURCE_CALL_TOOLS.has(action.tool) || !this.activeToolNames.includes(action.tool)) return JSON.stringify({ ok: false, errorCode: 'TOOL_NOT_OFFERED', tool: action.tool })
-    const asset = this.hunterAssets.get(sessionId) ?? this.hunterAssets.set(sessionId, { assetId: `asset_hunter_${sessionId}`, category: sessionId, title: `Hunter ${sessionId}`, origins: [...this.allowedOrigins], routes: [], principals: [...this.deps.principals], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 100 }).get(sessionId)!
-    const { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>
-    const signature = sourceCallSignature(action.tool, args), decision = consumeSourceCallSlot(this.activityFor(asset.assetId).sourceBudget, action.tool, signature)
-    if (!decision.allowed) return renderSourceCapNudge(action.tool, this.activityFor(asset.assetId).sourceBudget, signature)
-    this.toolCounts[action.tool as 'read_source'] += 1
-    return isOracleToolAction(action)
-      ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes }, asset, action)
-      : await executeInvestigatorAction(this, `hunter_${sessionId}`, asset, action)
+  private hunterLiveToolNames(): string[] { const h = this.deps.oracleHandlers, offered = new Set([...this.activeToolNames, 'inspect_exchange', ...(h?.submitVerifyScript?.verifyClaim ? ['verify_claim'] : []), ...(h?.runExperimentPlan ? ['run_experiment'] : [])]); return HUNTER_LIVE_TOOL_NAMES.filter(t => offered.has(t)) } // C3-P1 S5 full-duplex hunter live tools this run can execute (verify_claim / run_experiment only with their host handlers)
+  /** Dispatch one hunter call host-side: repo-jailed source tools under the identical-call stall guard, or (`live`) wire / verdict tools with the same executors, tool-mix + verdict accounting as an investigator branch. */
+  private async executeHunterTool(sessionId: string, action: InvestigatorAction, live = false): Promise<string> {
+    if (!(live ? this.hunterLiveToolNames().includes(action.tool) : SOURCE_CALL_TOOLS.has(action.tool) && this.activeToolNames.includes(action.tool))) return JSON.stringify({ ok: false, errorCode: 'TOOL_NOT_OFFERED', tool: action.tool })
+    const asset = this.hunterAssets.get(sessionId) ?? this.hunterAssets.set(sessionId, buildHunterAsset(sessionId, `Hunter ${sessionId}`, { allowedOrigins: this.allowedOrigins, routes: [], principals: this.deps.principals })).get(sessionId)!
+    const act = this.activityFor(asset.assetId), { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>, signature = sourceCallSignature(action.tool, args)
+    if (!live && !consumeSourceCallSlot(act.sourceBudget, action.tool, signature).allowed) return renderSourceCapNudge(action.tool, act.sourceBudget, signature)
+    this.bumpTool(action.tool); if (live && VERDICT_TOOLS.has(action.tool)) act.verifyCalls += 1
+    const summary = isOracleToolAction(action) ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes }, asset, action) : await executeInvestigatorAction(live ? this.dispatchCtx(action) : this, `hunter_${sessionId}`, asset, action)
+    if (live) this.recordSignal(act, action, summary); return summary
   }
+  mintWatermark(): number { return this.toolCounts.mint_canary } /* direct-oracle verify-cap evidence watermark (C3-P1 S4) */ private bumpTool(tool: string): void { const c = this.toolCounts as Record<string, number>; if (tool in c || VERDICT_TOOLS.has(tool)) c[tool] = (c[tool] ?? 0) + 1 }
 
   /**
    * Attribute structured (JSON) tool outcomes to the asset: EVERY `verified: false` verdict is a kernel reject eligible
@@ -492,9 +491,9 @@ class Option7Engine implements Option7ToolContext {
       let progress = false
       for (const action of actions) {
         const callId = action.callId ?? `call_${++this.callSeq}`
-        if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
+        this.bumpTool(action.tool)
         if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
-        if (action.tool === 'verify_chain' || action.tool === 'verify_corroborated') act.verifyCalls += 1
+        if (VERDICT_TOOLS.has(action.tool)) act.verifyCalls += 1
         const { tool: _t, callId: _c, ...cleanArgs } = action as Record<string, unknown>
         const signature = sourceCallSignature(action.tool, cleanArgs)
         if (!seenActions.has(signature)) { seenActions.add(signature); progress = true }
@@ -764,7 +763,8 @@ class Option7Engine implements Option7ToolContext {
         } })
     } catch (err) { if (isRunStopError(this, err)) throw err; this.notes.push(`world builder failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`); return }
     const w = this.worldResult, digest = renderMaterializedWorldDigest(w); this.worldDigest = digest && adopted.length > 0 ? `${digest}\n${adopted.join('\n')}` : digest
-    const detail = { personas: w.personas.length, canaryNodes: w.canaryDag.length, derivedCredentials: w.derivedCredentials.length, appTenants: w.appTenants.length, unsynthesizable: w.diagnostics.length, setupRequests: w.setupExchanges.length, ...(w.skippedReason ? { skippedReason: w.skippedReason } : {}), ...(w.stopReason ? { stopReason: w.stopReason } : {}), ...(w.flashSeeder ? { flashSeederStatus: w.flashSeeder.status, flashSeederTurns: w.flashSeeder.turnsUsed, ...(w.flashSeeder.fault ? { flashSeederFault: w.flashSeeder.fault.reasonCode } : {}) } : {}) }
+    const tenantFill = backfillAttestedAppTenants(w.appTenants, this.deps.personaGrants ?? (this.deps.verifier as { personaGrants?: ReadonlyMap<string, AppTenantPersonaGrant> }).personaGrants, this.deps.principals); if (tenantFill.backfilled.size + tenantFill.skipped.length > 0) this.notes.push(`world builder app-tenant backfill: ${tenantFill.backfilled.size} persona tenantRef(s) set${tenantFill.skipped.length ? `; skipped ${tenantFill.skipped.map(x => `${x.principalId}:${x.reason}`).join(', ')}` : ''}`)
+    const detail = { personas: w.personas.length, canaryNodes: w.canaryDag.length, derivedCredentials: w.derivedCredentials.length, appTenants: w.appTenants.length, appTenantsBackfilled: tenantFill.backfilled.size, unsynthesizable: w.diagnostics.length, setupRequests: w.setupExchanges.length, ...(w.skippedReason ? { skippedReason: w.skippedReason } : {}), ...(w.stopReason ? { stopReason: w.stopReason } : {}), ...(w.flashSeeder ? { flashSeederStatus: w.flashSeeder.status, flashSeederTurns: w.flashSeeder.turnsUsed, ...(w.flashSeeder.fault ? { flashSeederFault: w.flashSeeder.fault.reasonCode } : {}) } : {}) }
     this.notes.push(`world builder: ${Object.entries(detail).map(([k, v]) => `${k}=${v}`).join(' ')}`); this.deps.onEvent?.('world_builder', 'Stage 0.5 World Builder materialized setup state', detail)
   }
   private adoptWorldCredential(s: WorldCredentialSecret): string | null {

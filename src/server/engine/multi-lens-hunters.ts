@@ -30,7 +30,7 @@
  *     shape and, when a model + source tools are available, run a focused sibling re-hunt session.
  */
 import type { DataAccessObligation } from '../discovery/audit/data-access-obligations.ts'
-import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type { CodeObservation, ExecutableLeadInput, LeadOracleKind } from './lead-market.ts'
@@ -66,6 +66,15 @@ export const HUNTER_SOURCE_TOOL_NAMES: readonly string[] = ['read_source', 'grep
  * Full-duplex live wire / verification tools a hunter may call alongside source tools (intersected with what the run's
  * live executor offers), so a hunter that traces a high-confidence handler can probe + verify it while the code is hot.
  */
+/**
+ * Full-duplex hunters (C3-P1 S5): `KOVO_V11_FULL_DUPLEX_HUNTERS=1` (or the engine's `fullDuplexHunters` dep) hands hunters
+ * the run's live executor. Default-OFF until the Layer 1 + Layer 2 flip gates pass on the merged tree (AGENTS.md "Live
+ * Public + UI Dogfood Gate"): it makes hunters send live wire traffic concurrently with the investigator drain.
+ */
+export const KOVO_V11_FULL_DUPLEX_HUNTERS_ENV = 'KOVO_V11_FULL_DUPLEX_HUNTERS'
+export function isFullDuplexHuntersEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  return ['1', 'true', 'on', 'yes'].includes((env[KOVO_V11_FULL_DUPLEX_HUNTERS_ENV] ?? '').trim().toLowerCase())
+}
 export const HUNTER_LIVE_TOOL_NAMES: readonly string[] = ['http_send', 'inspect_exchange', 'mint_canary', 'check_canary', 'run_experiment', 'verify_claim', 'verify_chain', 'race_burst', 'browser_verify']
 const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 'verify_chain'])
 const HUNTER_CONTROL_TOOL_NAMES: readonly string[] = ['submit_specialist_leads', 'complete']
@@ -81,9 +90,9 @@ export const HUNTER_STALL_TURNS = 2
 /**
  * Hunter-phase share of the operator run budget: once the hunt has consumed this fraction of the USD / request /
  * wall-clock headroom that remained when it started, hunters stop at the next turn boundary so live verification of
- * the streamed leads keeps the rest. Inert on unbounded runs. `KOVO_HUNTER_BUDGET_SHARE` (0 < share <= 1) overrides.
+ * the streamed leads keeps the rest (C3-P1: 0.25, so hunting never starves verification / exploitation). Inert on unbounded runs. `KOVO_HUNTER_BUDGET_SHARE` (0 < share <= 1) overrides.
  */
-export const HUNTER_DEFAULT_RUN_BUDGET_SHARE = 0.6
+export const HUNTER_DEFAULT_RUN_BUDGET_SHARE = 0.25
 export const HUNTER_BUDGET_SHARE_ENV = 'KOVO_HUNTER_BUDGET_SHARE'
 /**
  * Lead-quiet window: source calls a session may spend since its last fresh lead / observation before it stops
@@ -334,10 +343,25 @@ interface SessionSpec {
   readonly asset: CrownJewelAsset
 }
 
-function hunterAsset(sessionId: string, title: string, input: Pick<MultiLensHuntInput, 'allowedOrigins' | 'routes' | 'principals'>): CrownJewelAsset {
+/**
+ * Default falsifiable authz invariants for a hunter session asset (C3-P1 S5): full-duplex hunters must always have a
+ * concrete cross-tenant (`tenant_isolation`) and privilege-escalation (`privilege_boundary`) invariant to test, so a live
+ * `verify_chain` from a hunter never dead-ends on `NO_INVARIANTS`. Route-agnostic (`targetRouteKeys: []`); caller-supplied
+ * invariants always win.
+ */
+export function defaultHunterInvariants(sessionId: string): SecurityInvariant[] {
+  return [
+    { id: `inv_${HUNTER_ASSET_ID_PREFIX}${sessionId}_tenant_isolation`, kind: 'tenant_isolation', targetRouteKeys: [], requiredEvidence: ['cross_tenant_read_or_write'], priority: 90 },
+    { id: `inv_${HUNTER_ASSET_ID_PREFIX}${sessionId}_privilege_boundary`, kind: 'privilege_boundary', targetRouteKeys: [], requiredEvidence: ['lower_privilege_mutation_or_read'], priority: 80 },
+  ]
+}
+
+/** Hunter session asset (shared by hunter sessions and the coordinator's hunter source / live executors). */
+export function buildHunterAsset(sessionId: string, title: string, input: Pick<MultiLensHuntInput, 'allowedOrigins' | 'routes' | 'principals'> & { readonly invariants?: readonly SecurityInvariant[] }): CrownJewelAsset {
   return {
     assetId: `${HUNTER_ASSET_ID_PREFIX}${sessionId}`, category: sessionId, title, origins: [...input.allowedOrigins], routes: [...input.routes],
-    principals: [...input.principals], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 100,
+    principals: [...input.principals], invariants: input.invariants && input.invariants.length > 0 ? [...input.invariants] : defaultHunterInvariants(sessionId),
+    crossServiceSecretFlows: [], asymmetryCount: 0, score: 100,
   }
 }
 
@@ -521,7 +545,7 @@ export async function runMultiLensHunters(input: MultiLensHuntInput): Promise<Mu
   const limits: HunterSessionLimits = { phase: startHunterPhaseBudget(input.spendController, resolveHunterBudgetShare(input)), quietBase: resolveHunterQuietWindow(input) }
   const perLens = await Promise.all(lenses.map(lens => runHunterSession({
     sessionId: lens.id, lensId: lens.id, systemPrompt: lens.systemPrompt, brief: renderHuntBrief(lens, input, toolNames),
-    defaults: { vulnClass: lens.defaultVulnClass, oracle: lens.defaultOracle }, asset: hunterAsset(lens.id, lens.title, input),
+    defaults: { vulnClass: lens.defaultVulnClass, oracle: lens.defaultOracle }, asset: buildHunterAsset(lens.id, lens.title, input),
   }, lens.id === 'authz_tenancy_sessions' ? authzInput : input, toolNames, limits)))
   const leads = perLens.flatMap(r => r.leads)
   return {
@@ -663,7 +687,7 @@ export async function reHuntSiblings(input: SiblingReHuntInput): Promise<{ reado
   ].join('\n')
   const session = await runHunterSession({
     sessionId: 'sibling_rehunt', lensId: 'sibling_rehunt', systemPrompt: HUNTER_LENSES.find(l => l.id === 'wildcard_free_cook')!.systemPrompt, brief,
-    defaults: { vulnClass: t.vulnClass, oracle: t.targetOracle }, asset: hunterAsset('sibling_rehunt', 'Sibling Re-Hunt', input),
+    defaults: { vulnClass: t.vulnClass, oracle: t.targetOracle }, asset: buildHunterAsset('sibling_rehunt', 'Sibling Re-Hunt', input),
   }, input, toolNames, { phase: startHunterPhaseBudget(input.spendController, resolveHunterBudgetShare(input)), quietBase: resolveHunterQuietWindow(input) })
   for (const l of session.leads) if (l.operationKey && !seen.has(l.operationKey)) { seen.add(l.operationKey); leads.push(l) }
   return { leads, summary: session.summary }
