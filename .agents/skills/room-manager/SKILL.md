@@ -342,6 +342,15 @@ unfenced.
   </pino-action>
   ```
 
+- **Long options:** give each option a short `title` (about 60 characters or
+  less); the body can hold the full plan. Pino shows the title in bold and
+  folds long bodies to 3 lines behind "more ▾". The option you pick always
+  opens fully.
+
+  ```xml
+  <option key="a" title="All 6 areas, 3 waves" recommended>Wave 1 = C11 + C12 …</option>
+  ```
+
 - **Close without a new card:** if the user answers an open card in prose (or
   the question is moot), retire it in your next reply with a standalone close
   tag. Pino hides it in the rendered message and marks the card
