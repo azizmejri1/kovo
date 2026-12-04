@@ -20,6 +20,13 @@
  *    Transient CLI/network failures (`is_error:*` other than refusal/safety/policy/max-turns,
  *    `claude-no-result-frame`, `claude-spawn-error:*`, `claude-exit:*`, all with safety_stops = 0)
  *    are retried ONCE after a 5s backoff before escalating; safety stops / refusals never retry.
+ *  - Auto-fallback (`--auto-fallback opencode` / `KOVO_DISPATCH_AUTO_FALLBACK=opencode`, default none):
+ *    on a GENUINE exit-42 stop of the standard tier (safety_stops / refusal / downgrade / fallback
+ *    credit — never a persistent transient error) the handoff is written as usual, then opencode
+ *    (`KOVO_DISPATCH_OPENCODE_BIN` / `KOVO_OPENCODE_BIN`) runs ONCE on the preserved worktree, under
+ *    the same memory cap, with a neutral handoff note. A verified clean result (implement: new
+ *    commit + clean tree; review/research: text result, tree untouched) exits 0
+ *    `status=clean-fallback fallback=opencode`; anything else exits 42 as before. Per job only.
  *
  *  - Worker velocity (VELOCITY: c): every worker child gets `KOVO_FAST_TEST_JOBS=4`
  *    (override: `KOVO_DISPATCH_FAST_TEST_JOBS`) so worker-side test runs never starve
@@ -63,7 +70,7 @@
 
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { accessSync, closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -107,6 +114,10 @@ export const MODES = Object.freeze(['implement', 'review', 'research'])
 /** Modes that run claude with read-only tools only (no writes, no Bash). */
 export const READ_ONLY_MODES = Object.freeze(['review', 'research'])
 export const FALLBACKS = Object.freeze(['handoff', 'opencode'])
+/** `--auto-fallback` / `KOVO_DISPATCH_AUTO_FALLBACK`: self-heal a genuine Opus exit-42 stop on the preserved worktree. */
+export const AUTO_FALLBACKS = Object.freeze(['opencode', 'none'])
+export const AUTO_FALLBACK_ENV = 'KOVO_DISPATCH_AUTO_FALLBACK'
+export const CLEAN_FALLBACK_STATUS = 'clean-fallback'
 
 /** Env vars always injected into the Claude Code child (never overridable). */
 export const CLAUDE_KILL_SWITCH_ENV = Object.freeze({
@@ -137,6 +148,14 @@ Options:
                                        opencode -> write ${HANDOFF_FILENAME}, run
                                        opencode run -m ${OPENCODE_MODEL} --auto --archived <prompt>
                                        (default: handoff).
+  --auto-fallback <opencode|none>      Only with --tier standard --fallback handoff: on a GENUINE Opus stop
+                                       (safety_stops / refusal / downgrade / fallback credit; never a
+                                       transient error) write ${HANDOFF_FILENAME}, then run opencode on the
+                                       preserved worktree with a neutral handoff note. Clean result
+                                       (implement: new commit + clean tree; review/research: text result,
+                                       tree untouched) -> exit 0 status=${CLEAN_FALLBACK_STATUS} fallback=opencode;
+                                       otherwise exit ${HANDOFF_EXIT_CODE}. Per job only, never sticky
+                                       (default: \$${AUTO_FALLBACK_ENV} or none).
   --log <path>                         Raw worker stream log file (default:
                                        \$KOVO_DISPATCH_LOG_DIR or \${KOVO_STATE_DIR:-~/.config/kovo}/${WORKER_LOG_DIRNAME}/
                                        <branch-or-worktree>-<timestamp>-<pid>-<salt>.log; always outside the repo).
@@ -151,7 +170,8 @@ Options:
   --dry-run                            Print the JSON plan (incl. the systemd-run wrapper); spawn nothing.
   -h, --help                           Show this help.
 
-Env overrides: KOVO_DISPATCH_CLAUDE_BIN, KOVO_DISPATCH_OPENCODE_BIN,
+Env overrides: KOVO_DISPATCH_CLAUDE_BIN, KOVO_DISPATCH_OPENCODE_BIN (alias KOVO_OPENCODE_BIN),
+${AUTO_FALLBACK_ENV} (opencode|none; --auto-fallback wins),
 KOVO_DISPATCH_LOG_DIR (worker log dir, default \${KOVO_STATE_DIR:-~/.config/kovo}/${WORKER_LOG_DIRNAME}),
 KOVO_DISPATCH_RESEARCH_HANDOFF_DIR (research-mode handoff dir, default $TMPDIR/${RESEARCH_HANDOFF_DIRNAME}),
 KOVO_DISPATCH_FAST_TEST_JOBS (worker KOVO_FAST_TEST_JOBS, default ${WORKER_FAST_TEST_JOBS}),
@@ -162,7 +182,7 @@ is_error / no result frame / spawn error / non-zero exit with safety_stops=0 —
 KOVO_WORKER_MEM_MAX (per-worker cap, default 12G), KOVO_WORKERS_MEM_MAX (${WORKERS_SLICE} total, default 64G),
 KOVO_WORKER_MEM_CAP=0 (run uncapped; capping also falls back to uncapped, with one warning, when
 systemd-run --user is unavailable: no user bus, CI, macOS).
-Exit codes: 0 clean, ${USAGE_EXIT_CODE} usage error, ${HANDOFF_EXIT_CODE} handoff to Gemini Neon, ${OOM_EXIT_CODE} worker
+Exit codes: 0 clean (incl. status=${CLEAN_FALLBACK_STATUS}), ${USAGE_EXIT_CODE} usage error, ${HANDOFF_EXIT_CODE} handoff to Gemini Neon, ${OOM_EXIT_CODE} worker
 killed by its memory cap (status=oom), else OpenCode's exit code.
 `
 
@@ -181,6 +201,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   expectedModel: DEFAULT_EXPECTED_MODEL,
   mode: 'implement',
   fallback: 'handoff',
+  autoFallback: undefined,
   dryRun: false,
   help: false,
   preamble: true,
@@ -198,6 +219,7 @@ const VALUE_FLAGS = new Map([
   ['--expected-model', 'expectedModel'],
   ['--mode', 'mode'],
   ['--fallback', 'fallback'],
+  ['--auto-fallback', 'autoFallback'],
   ['--log', 'log'],
   ['--mem-max', 'memMax'],
   ['--mem-tier', 'memTier'],
@@ -263,6 +285,7 @@ export function validateOptions(input) {
   assertChoice('--tier', opts.tier, TIERS)
   assertChoice('--mode', opts.mode, MODES)
   assertChoice('--fallback', opts.fallback, FALLBACKS)
+  if (opts.autoFallback !== undefined) assertChoice('--auto-fallback', opts.autoFallback, AUTO_FALLBACKS)
   if (typeof opts.expectedModel !== 'string' || !opts.expectedModel.trim()) {
     throw new DispatchUsageError('--expected-model must be a non-empty model id')
   }
@@ -732,7 +755,8 @@ export function terminateChild(child, graceMs = DEFAULT_KILL_GRACE_MS) {
 }
 
 /** Build the structured `--dry-run` plan (pure). */
-export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, velocity = null, claudeBin = 'claude', opencodeBin = 'opencode', baseEnv = process.env, memCap = null } = {}) {
+export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, velocity = null, claudeBin = 'claude', opencodeBin = 'opencode', baseEnv = process.env, memCap = null, opencodeAvailable = null } = {}) {
+  const auto = autoFallbackApplicability(opts)
   const common = {
     tier: opts.tier,
     mode: opts.mode,
@@ -741,6 +765,19 @@ export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, veloc
     handoffPath: resolveHandoffPath({ mode: opts.mode, worktree, env: baseEnv }),
     expectedModel: opts.expectedModel,
     fallback: opts.fallback,
+    autoFallback: {
+      ...auto,
+      sticky: false,
+      ...(auto.mode === 'opencode'
+        ? {
+            command: opencodeBin,
+            binAvailable: opencodeAvailable,
+            args: ['run', '-m', OPENCODE_MODEL, '--auto', '--archived', '<handoff note + prompt>'],
+            onClean: { exitCode: 0, status: CLEAN_FALLBACK_STATUS },
+            onFailure: { exitCode: HANDOFF_EXIT_CODE, status: 'handoff' },
+          }
+        : {}),
+    },
     workerEnv: resolveWorkerEnv(baseEnv),
     velocity: velocity
       ? { preambleChars: velocity.preamble ? velocity.preamble.length : 0, headroom: velocity.headroom }
@@ -906,6 +943,7 @@ export function truncateResultText(text, { maxChars = SUMMARY_RESULT_MAX_CHARS, 
 export function summaryStatus(res) {
   if (res.oom) return 'oom'
   if (res.action === 'claude' && res.exitCode === 0) return 'clean'
+  if (res.action === 'auto-fallback' && res.exitCode === 0) return CLEAN_FALLBACK_STATUS
   if (res.action === 'handoff') return 'handoff'
   if (res.action === 'handoff+opencode') return res.exitCode === HANDOFF_EXIT_CODE ? 'handoff' : 'opencode'
   return 'error'
@@ -923,12 +961,15 @@ function formatDuration(ms) {
 export function formatDispatchSummary({ res, mode, models = [], branch, head, durationMs = 0, logPath, resultText, memCap = 'off' }) {
   const one = (v) => String(v ?? '').replace(/\s+/g, '_') || '-'
   const memPeak = Number.isFinite(res.memPeak) ? String(res.memPeak) : '-'
+  const af = res.autoFallback
+  const fallbackToken = af ? ` fallback=${af.tool}${af.outcome === CLEAN_FALLBACK_STATUS ? '' : '-failed'}` : ''
   const lines = [
-    `[dispatch-worker] DONE status=${summaryStatus(res)} exit=${res.exitCode} mode=${one(mode)} model=${models.length ? models.map(one).join(',') : 'none'} branch=${one(branch)} head=${one(head)} dur=${formatDuration(durationMs)} mem_peak=${memPeak} mem_cap=${one(memCap)} log=${logPath ?? '-'}`,
+    `[dispatch-worker] DONE status=${summaryStatus(res)} exit=${res.exitCode}${fallbackToken} mode=${one(mode)} model=${models.length ? models.map(one).join(',') : 'none'} branch=${one(branch)} head=${one(head)} dur=${formatDuration(durationMs)} mem_peak=${memPeak} mem_cap=${one(memCap)} log=${logPath ?? '-'}`,
   ]
   if (res.oom) {
     lines.push(`oom: worker scope ${res.oomUnit ?? '-'} killed at MemoryMax=${one(memCap)} (${res.oomEvidence ?? 'oom'}); worktree preserved, no escalation — split the task or re-dispatch with --mem-tier heavy / --mem-max`)
   }
+  if (af) lines.push(`auto-fallback: ${af.tool} outcome=${af.outcome} stop=${af.stopClass}${af.detail ? ` detail=${one(af.detail)}` : ''} (single job, not sticky)`)
   if (res.handoffPath) lines.push(`handoff: ${res.handoffPath} reason=${String(res.reason ?? '').slice(0, 300)}`)
   else if (res.reason && res.action !== 'claude' && !res.oom) lines.push(`reason: ${String(res.reason).slice(0, 300)}`)
   const body = truncateResultText(resultText, { maxLines: SUMMARY_MAX_LINES - lines.length - 1 })
@@ -997,6 +1038,114 @@ export function resolveTransientRetryDelayMs(env = process.env) {
   const n = Number(raw)
   if (!Number.isInteger(n) || n < 0 || n > 600_000) throw new DispatchUsageError(`KOVO_DISPATCH_TRANSIENT_RETRY_MS must be an integer 0..600000 (got "${raw}")`)
   return n
+}
+
+// ---------- --auto-fallback (single-job opencode self-heal on a genuine exit-42 stop) ----------
+
+/** `--auto-fallback` wins over `$KOVO_DISPATCH_AUTO_FALLBACK`; default `none`. Invalid env fails fast (usage error). */
+export function resolveAutoFallback(opts, env = process.env) {
+  if (opts?.autoFallback !== undefined) return opts.autoFallback
+  const raw = env?.[AUTO_FALLBACK_ENV]?.trim()
+  if (!raw) return 'none'
+  if (!AUTO_FALLBACKS.includes(raw)) {
+    throw new DispatchUsageError(`invalid ${AUTO_FALLBACK_ENV} "${raw}" (expected one of: ${AUTO_FALLBACKS.join(', ')})`)
+  }
+  return raw
+}
+
+/**
+ * Why auto-fallback does / does not apply to this dispatch (pure). It only ever covers the
+ * standard Opus tier with the plain exit-42 handoff ladder: security-adjacent never runs claude,
+ * and `--fallback opencode` already runs opencode unconditionally.
+ */
+export function autoFallbackApplicability(opts) {
+  const mode = opts.autoFallback ?? 'none'
+  if (mode === 'none') return { mode, applies: false, why: 'disabled' }
+  if (opts.tier !== 'standard') return { mode, applies: false, why: `not-applicable:tier=${opts.tier}` }
+  if (opts.fallback !== 'handoff') return { mode, applies: false, why: `superseded:--fallback ${opts.fallback}` }
+  return { mode, applies: true, why: 'genuine-exit-42-stop-only' }
+}
+
+/**
+ * Coarse, secret-free class of a GENUINE exit-42 stop, or null when the escalation is not one
+ * (persistent transient CLI/network failure, max-turns, signal, abort). Never carries raw text.
+ */
+export function classifyGenuineStop(reason, { safetyStops = 0, fallbackCredit = null } = {}) {
+  if (typeof reason !== 'string' || !reason || reason === 'dispatcher-aborted') return null
+  if ((finiteNumber(safetyStops) ?? 0) > 0 || /(?:^|, )safety_stops:/.test(reason)) return 'safety-stop'
+  if (/refus|safety|policy/i.test(reason)) return 'refusal'
+  if (/(?:^|, )model-mismatch:/.test(reason)) return 'model-downgrade'
+  if (fallbackCredit != null || /(?:^|, )fallback_credit(?:,|$)/.test(reason)) return 'fallback-credit'
+  return null
+}
+
+/** Resolve `bin` to an executable path (explicit path, or a `$PATH` lookup); null when unavailable. */
+export function resolveExecutable(bin, env = process.env) {
+  if (typeof bin !== 'string' || !bin) return null
+  const isExec = (p) => {
+    try {
+      accessSync(p, fsConstants.X_OK)
+      return statSync(p).isFile()
+    } catch {
+      return false
+    }
+  }
+  if (bin.includes('/')) return isExec(resolve(bin)) ? resolve(bin) : null
+  for (const dir of String(env?.PATH ?? '').split(':')) {
+    if (dir && isExec(join(dir, bin))) return join(dir, bin)
+  }
+  return null
+}
+
+/** Neutral systems-engineering handoff note prepended to the original prompt (no raw reason text, no secrets). */
+export function buildAutoFallbackPrompt(prompt, { mode = 'implement', stopClass = 'safety-stop' } = {}) {
+  const writer = !READ_ONLY_MODES.includes(mode)
+  const note = [
+    'HANDOFF NOTE (dispatch-worker auto-fallback, single job):',
+    `- The previous worker session on this same worktree stopped before finishing (stop class: ${stopClass}).`,
+    writer
+      ? '- The worktree is preserved as-is. Inspect `git status` and `git log` first, keep any useful work, and finish the task below within the same file lease.'
+      : '- Complete the read-only task below and report findings as text only.',
+    writer
+      ? `- Finish by committing on the current branch (do not push, do not touch main). Leave no uncommitted changes and never commit ${HANDOFF_FILENAME}.`
+      : '- Do not modify, stage, or commit anything.',
+    '',
+    '--- original task ---',
+    '',
+  ].join('\n')
+  return `${note}\n${prompt}`
+}
+
+/** `git status --porcelain` lines minus the coordination-only handoff record (null when not a git tree). */
+export function gitDirtyLines(worktree, git = gitOut) {
+  const out = git(worktree, ['status', '--porcelain', '--untracked-files=all'])
+  if (out === null) return null
+  return out.split('\n').filter((l) => l && !l.endsWith(` ${HANDOFF_FILENAME}`))
+}
+
+/**
+ * Fail-closed acceptance of an auto-fallback run that exited 0 (pure over the `git` seam).
+ * implement: HEAD advanced past `beforeHead`, tree clean, handoff record never committed.
+ * review/research: HEAD + dirty set unchanged and a non-empty text result.
+ */
+export function verifyAutoFallbackOutcome({ mode, worktree, beforeHead, beforeDirty, resultText, git = gitOut }) {
+  const head = git(worktree, ['rev-parse', 'HEAD'])
+  const dirty = gitDirtyLines(worktree, git)
+  if (READ_ONLY_MODES.includes(mode)) {
+    if (head !== beforeHead) return { ok: false, why: 'read-only-head-moved', head }
+    if (JSON.stringify(dirty) !== JSON.stringify(beforeDirty)) return { ok: false, why: 'read-only-tree-mutated', head }
+    if (!String(resultText ?? '').trim()) return { ok: false, why: 'empty-result', head }
+    return { ok: true, why: 'clean-result', head }
+  }
+  if (!head || dirty === null) return { ok: false, why: 'not-a-git-worktree', head }
+  if (head === beforeHead) return { ok: false, why: 'no-new-commit', head }
+  if (dirty.length > 0) return { ok: false, why: `dirty-tree:${dirty.length}`, head }
+  if (beforeHead) {
+    const names = git(worktree, ['diff', '--name-only', beforeHead, head])
+    if (names === null) return { ok: false, why: 'diff-unavailable', head }
+    if (names.split('\n').some((n) => basename(n) === HANDOFF_FILENAME)) return { ok: false, why: 'handoff-record-committed', head }
+  }
+  return { ok: true, why: 'clean-commit', head }
 }
 
 /** Sleep `ms` unless `signal` aborts first; resolves true when aborted. */
@@ -1099,7 +1248,7 @@ export async function runDispatch(options, deps = {}) {
   const stderr = deps.stderr ?? process.stderr
   const spawnImpl = deps.spawnImpl ?? nodeSpawn
   const claudeBin = deps.claudeBin ?? env.KOVO_DISPATCH_CLAUDE_BIN ?? 'claude'
-  const opencodeBin = deps.opencodeBin ?? env.KOVO_DISPATCH_OPENCODE_BIN ?? 'opencode'
+  const opencodeBin = deps.opencodeBin ?? env.KOVO_DISPATCH_OPENCODE_BIN ?? env.KOVO_OPENCODE_BIN ?? 'opencode'
   const killGraceMs = deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS
 
   let opts
@@ -1113,6 +1262,7 @@ export async function runDispatch(options, deps = {}) {
       stdout.write(USAGE)
       return { exitCode: 0, action: 'help' }
     }
+    opts = { ...opts, autoFallback: resolveAutoFallback(opts, env) }
     worktree = resolveWorktree(opts.worktree)
     prompt = resolvePrompt(opts)
     retryDelayMs = deps.transientRetryDelayMs ?? resolveTransientRetryDelayMs(env)
@@ -1153,7 +1303,8 @@ export async function runDispatch(options, deps = {}) {
   })
 
   if (opts.dryRun) {
-    const plan = buildPlan(opts, { worktree, prompt, workerPrompt, velocity, claudeBin, opencodeBin, baseEnv: env, memCap })
+    const opencodeAvailable = opts.autoFallback === 'opencode' ? Boolean(resolveExecutable(opencodeBin, env)) : null
+    const plan = buildPlan(opts, { worktree, prompt, workerPrompt, velocity, claudeBin, opencodeBin, baseEnv: env, memCap, opencodeAvailable })
     stdout.write(`${JSON.stringify(plan, null, 2)}\n`)
     return { exitCode: 0, action: 'dry-run', plan }
   }
@@ -1189,9 +1340,39 @@ export async function runDispatch(options, deps = {}) {
     writeLine(stderr, `[dispatch-worker] oom: scope ${mem.unit} hit MemoryMax=${memCap.config.memMax} (${mem.evidence}, peak ${mem.memPeak ?? '?'}B); worktree preserved, no handoff`)
     return { exitCode: OOM_EXIT_CODE, oom: true, oomUnit: mem.unit, oomEvidence: mem.evidence, memPeak: maxPeak(memPeak, mem.memPeak) }
   }
-  const escalate = async (record) => {
+  // Single-job self-heal: opencode on the preserved worktree; anything short of a verified clean
+  // result keeps the exit-42 handoff (annotated so the next tier knows opencode already ran).
+  const runAutoFallback = async (record, handoffPath, stopClass) => {
+    const fail = (outcome, detail = null) => {
+      const autoFallback = { tool: 'opencode', model: OPENCODE_MODEL, outcome, stopClass, detail }
+      writeHandoff(worktree, { ...record, autoFallback }, handoffPath)
+      writeLine(stderr, `[dispatch-worker] auto-fallback opencode ${outcome}${detail ? ` (${detail})` : ''}; worktree preserved, exit ${HANDOFF_EXIT_CODE}`)
+      return { exitCode: HANDOFF_EXIT_CODE, action: 'handoff', reason: record.reason, handoffPath, memPeak, autoFallback }
+    }
+    if (!resolveExecutable(opencodeBin, env)) return fail('unavailable', 'opencode-binary-not-found')
+    const beforeHead = gitOut(worktree, ['rev-parse', 'HEAD'])
+    const beforeDirty = gitDirtyLines(worktree)
+    writeLine(stderr, `[dispatch-worker] auto-fallback: ${stopClass} on ${opts.expectedModel}; running opencode on the preserved worktree (this job only)`)
+    const oc = await runOpencode({
+      worktree, prompt: buildAutoFallbackPrompt(workerPrompt, { mode: opts.mode, stopClass }), mode: opts.mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput: captureOpencode, signal: deps.signal, memCap,
+    })
+    const mem = memCap.finish(oc.scope, oc)
+    memPeak = maxPeak(memPeak, mem.memPeak)
+    if (mem.oom) return fail('failed', `oom-kill:${mem.unit}`)
+    if (deps.signal?.aborted) return fail('failed', 'dispatcher-aborted')
+    if (oc.exitCode !== 0) return fail('failed', `opencode-exit:${oc.exitCode}`)
+    const check = verifyAutoFallbackOutcome({ mode: opts.mode, worktree, beforeHead, beforeDirty, resultText: opencodeTail })
+    if (!check.ok) return fail('rejected', check.why)
+    const autoFallback = { tool: 'opencode', model: OPENCODE_MODEL, outcome: CLEAN_FALLBACK_STATUS, stopClass, detail: check.why, head: check.head }
+    writeHandoff(worktree, { ...record, autoFallback }, handoffPath)
+    note(`[dispatch-worker] auto-fallback opencode ${check.why}; exit 0`)
+    return { exitCode: 0, action: 'auto-fallback', reason: record.reason, handoffPath, memPeak, autoFallback }
+  }
+
+  const escalate = async (record, stopClass = null) => {
     const handoffPath = writeHandoff(worktree, record, resolveHandoffPath({ mode: opts.mode, worktree, env }))
     writeLine(stderr, `[dispatch-worker] handoff written: ${handoffPath} (reason: ${record.reason})`)
+    if (stopClass && autoFallbackApplicability(opts).applies) return runAutoFallback(record, handoffPath, stopClass)
     if (opts.fallback === 'opencode') {
       const oc = await runOpencode({
         worktree, prompt: workerPrompt, mode: opts.mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput: captureOpencode, signal: deps.signal, memCap,
@@ -1258,6 +1439,7 @@ export async function runDispatch(options, deps = {}) {
         fallbackCredit: state.fallbackCredit,
         claudeExitCode: exitCode,
       }),
+      classifyGenuineStop(violation.reason, state),
     )
     return retriedReason ? { ...escalated, retriedReason } : escalated
   }
@@ -1268,11 +1450,13 @@ export async function runDispatch(options, deps = {}) {
   } finally {
     log?.close()
   }
-  const resultText = res.action === 'handoff+opencode' ? opencodeTail.trim() : claudeState?.resultText
+  const ranOpencode = res.action === 'handoff+opencode' || Boolean(res.autoFallback && res.autoFallback.outcome !== 'unavailable')
+  const resultText = res.action === 'handoff+opencode' ? opencodeTail.trim() : (ranOpencode && opencodeTail.trim()) || claudeState?.resultText
+  const models = claudeState?.detectedModels ?? (res.action === 'handoff+opencode' ? [OPENCODE_MODEL] : [])
   const summary = formatDispatchSummary({
     res,
     mode: opts.mode,
-    models: claudeState?.detectedModels ?? (res.action === 'handoff+opencode' ? [OPENCODE_MODEL] : []),
+    models: res.autoFallback && ranOpencode ? [...models, OPENCODE_MODEL] : models,
     branch,
     head: gitOut(worktree, ['rev-parse', '--short', 'HEAD']),
     durationMs: Date.now() - startedAt,
