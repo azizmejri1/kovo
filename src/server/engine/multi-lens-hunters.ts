@@ -5,8 +5,14 @@
  * authorized repository freely with `read_source` / `grep_source` / `repo_bash` / `code_graph` and submit
  * `operationKey`-bound leads for live control-vs-variant verification. No file, byte, or turn micro-cap applies: a
  * session ends only when the model settles (`complete` / no offered tool call), the identical-call stall guard proves
- * zero progress, or the operator run budget (USD / requests / deadline), abort, or host stop fires. Byte truncation of
- * tool results and of the transcript is the only size bound (OOM guard, never a work cap).
+ * zero progress, the session's lead-quiet window elapses (a workload- and budget-scaled run of source calls with no new
+ * lead or observation), the hunter phase spends its share of the operator run budget (so live verification keeps the
+ * rest), or the operator run budget (USD / requests / deadline), abort, or host stop fires. Byte truncation of tool
+ * results and of the transcript is the only size bound (OOM guard, never a work cap).
+ *
+ * Lead routing: `normalizeHunterOperation` keeps real tRPC / GraphQL / Server-Action / REST operations (and synthesizes
+ * the canonical `operationKey` + wire route when the model omits or garbles it) so no lead is dropped or bound to a
+ * fake route; only leads naming no recognizable operation become code observations.
  *
  * Streaming (v11 no-waterfall): every lead / observation a hunter turn accepts is emitted through `onLead` /
  * `onObservation` the moment it lands (not at hunter exit), and the domain topology through `onManifest`, so the Lead
@@ -57,11 +63,26 @@ export const MAX_HUNTER_TRANSCRIPT_CHARS = 400_000
 export const MAX_HUNTER_BRIEF_CHARS = 48_000
 /** Consecutive zero-progress turns (only identical / refused calls, no new leads) that prove a stalled session. */
 export const HUNTER_STALL_TURNS = 2
+/**
+ * Hunter-phase share of the operator run budget: once the hunt has consumed this fraction of the USD / request /
+ * wall-clock headroom that remained when it started, hunters stop at the next turn boundary so live verification of
+ * the streamed leads keeps the rest. Inert on unbounded runs. `KOVO_HUNTER_BUDGET_SHARE` (0 < share <= 1) overrides.
+ */
+export const HUNTER_DEFAULT_RUN_BUDGET_SHARE = 0.6
+export const HUNTER_BUDGET_SHARE_ENV = 'KOVO_HUNTER_BUDGET_SHARE'
+/**
+ * Lead-quiet window: source calls a session may spend since its last fresh lead / observation before it stops
+ * (`lead_quiet_window`). Scaled by workload (`perRoute` x live routes + `perObligation` x obligations, clamped to
+ * [min, max]) and shrunk toward `min / 4` as the hunter phase consumes its budget share — never a fixed micro-cap.
+ * `KOVO_HUNTER_QUIET_SOURCE_CALLS` (or `quietSourceCalls`) pins the base window (bounded by `hardMax`).
+ */
+export const HUNTER_QUIET_WINDOW_DEFAULTS = { minSourceCalls: 48, perRoute: 1, perObligation: 1, maxSourceCalls: 400, hardMax: 5_000 } as const
+export const HUNTER_QUIET_WINDOW_ENV = 'KOVO_HUNTER_QUIET_SOURCE_CALLS'
 
 const SHARED_RULES = [
   'Defensive verification context: you are reviewing an authorized application for the operator who owns it.',
   'You have read-only source tools. Use them as much as you need — there is no file, byte, or turn quota. Follow real control flow: entrypoint -> middleware/guard -> handler -> data access / outbound call.',
-  'Submit findings with `submit_specialist_leads` as soon as each is traced. Bind every lead to the exact live `operationKey` (`METHOD /path/template`, `trpc:...`, `graphql:...`, or `next_action:...`) and cite `handlerFileLine`.',
+  'Submit findings with `submit_specialist_leads` as soon as each is traced — do not batch them until the end; a long run of source calls with no new lead ends your session. Bind every lead to the exact live `operationKey` (`METHOD /path/template`, `trpc:<procedure>`, `graphql:<Query|Mutation>.<field>`, or `next_action:<actionId>`) and cite `handlerFileLine`.',
   'A traced defect without a reachable operation may omit `operationKey`; it is kept as a code observation for later rebinding.',
   'Call `complete` when the codebase is exhausted for your lens. Repeating an identical tool call returns no new evidence.',
 ].join('\n')
@@ -123,13 +144,17 @@ export interface DomainTopologyManifest {
   readonly source: 'deterministic' | 'deterministic+model'
 }
 
-export type HunterStopReason = 'settled' | 'no_tool_calls' | 'identical_call_stall' | 'budget' | 'aborted' | 'host_stop' | 'driver_error' | 'no_driver'
+export type HunterStopReason = 'settled' | 'no_tool_calls' | 'identical_call_stall' | 'lead_quiet_window' | 'budget_share' | 'budget' | 'aborted' | 'host_stop' | 'driver_error' | 'no_driver'
 
 export interface HunterSessionSummary {
   readonly lensId: HunterLensId | 'sibling_rehunt'
   readonly turns: number
   readonly sourceCalls: number
   readonly stallRefusals: number
+  /** Effective lead-quiet window (source calls) this session ran under (structured truncation telemetry). */
+  readonly quietWindow: number
+  /** Source calls since the last fresh lead / observation when the session ended. */
+  readonly quietSourceCalls: number
   readonly leadsEmitted: number
   readonly observationsRetained: number
   readonly stopReason: HunterStopReason
@@ -162,6 +187,11 @@ export interface MultiLensHuntInput {
   readonly onObservation?: (observation: CodeObservation) => void
   /** Topology stream: the deterministic manifest at hunt start, re-emitted once the authz lens adds model evidence. */
   readonly onManifest?: (manifest: DomainTopologyManifest) => void
+  /** Hunter-phase share of the operator run budget (default `HUNTER_DEFAULT_RUN_BUDGET_SHARE`; env override). */
+  readonly budgetShare?: number
+  /** Base lead-quiet window in source calls (default: workload-scaled `HUNTER_QUIET_WINDOW_DEFAULTS`; env override). */
+  readonly quietSourceCalls?: number
+  readonly env?: Readonly<Record<string, string | undefined>>
 }
 
 export interface MultiLensHuntResult {
@@ -178,10 +208,132 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim
 const errText = (err: unknown, max: number): string => (err instanceof Error ? err.message : String(err)).slice(0, max)
 const clip = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, max)}\n[host] truncated ${text.length - max} char(s) (byte guard); request a narrower slice for the rest.`)
 
+// ---- Lead operation normalization (REST / tRPC / GraphQL / Server Actions) ----------------------------------------
+
+/** Canonical lead operation: logical `operationKey` plus the real wire route the focused verifier should drive. */
+export interface HunterLeadOperation {
+  readonly operationKey: string
+  readonly method: string
+  readonly pathTemplate: string
+  readonly origin?: string
+  readonly transport: 'rest' | 'trpc' | 'graphql' | 'next_action'
+}
+
+const HTTP_METHOD_RE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i
+const LOGICAL_OP_RE = /^(trpc|graphql|gql|next[_-]?actions?|server[_-]?actions?)\s*(?::+|\.|\s)\s*(\S.*)$/i
+const GRAPHQL_DOC_RE = /^(query|mutation|subscription)\s*[\s.:]\s*([A-Za-z_][\w.]*)/i
+const TRPC_WIRE_RE = /^(.*?\/trpc)\/([^/?#\s]+)/i
+const GRAPHQL_WIRE_RE = /\/graphql(?:\/|$)/i
+const TRPC_READ_PROC_RE = /(?:^|\.)(?:get|list|find|fetch|read|search|count|all|by|me|whoami|view|show|query)[A-Za-z0-9_]*$/i
+const GQL_ROOT: Readonly<Record<string, string>> = { query: 'Query', mutation: 'Mutation', subscription: 'Subscription' }
+
+const stripQuotes = (raw: string): string => raw.trim().replace(/^[`'"]+|[`'"]+$/g, '').trim()
+const leafOf = (dotted: string): string => (dotted.split('.').pop() ?? dotted).toLowerCase()
+/** First identifier-ish token (`team.delete (mutation)` -> `team.delete`): models often append prose to a key. */
+const headToken = (raw: string): string => raw.trim().split(/[\s(,;]/)[0]!.replace(/[`'".:]+$/, '')
+
+/** Split `https://host/p?q` / `/p?q#f` into origin + bare path (null when it is not a URL or absolute path). */
+function wireTarget(raw: string): { readonly origin?: string; readonly path: string } | null {
+  if (/^https?:\/\//i.test(raw)) {
+    try { const u = new URL(raw); return { origin: u.origin.toLowerCase(), path: u.pathname || '/' } } catch { return null }
+  }
+  if (!raw.startsWith('/')) return null
+  return { path: raw.split('?')[0]!.split('#')[0]! || '/' }
+}
+
+function trpcOperation(proc: string, method: string | undefined, wireBase: string | undefined, origin: string | undefined, routes: readonly GridRoute[]): HunterLeadOperation {
+  const live = routes.find(r => r.pathTemplate === `trpc:${proc}` || TRPC_WIRE_RE.exec(r.pathTemplate)?.[2] === proc)
+  const liveWire = live && TRPC_WIRE_RE.test(live.pathTemplate) ? live.pathTemplate : undefined
+  const base = wireBase ?? routes.map(r => TRPC_WIRE_RE.exec(r.pathTemplate)?.[1]).find(Boolean) ?? '/api/trpc'
+  const m = (method ?? live?.method ?? (TRPC_READ_PROC_RE.test(proc) ? 'GET' : 'POST')).toUpperCase()
+  const o = origin ?? live?.origin
+  return { operationKey: `trpc:${proc}`, method: m, pathTemplate: liveWire ?? `${base}/${proc}`, ...(o ? { origin: o } : {}), transport: 'trpc' }
+}
+
+function graphqlOperation(rawOp: string, endpoint: string | undefined, origin: string | undefined, routes: readonly GridRoute[]): HunterLeadOperation | null {
+  const doc = GRAPHQL_DOC_RE.exec(rawOp)
+  const root = doc ? GQL_ROOT[doc[1]!.toLowerCase()] : undefined
+  const field = doc ? doc[2]! : headToken(rawOp)
+  if (!/^[A-Za-z_][\w.]*$/.test(field)) return null
+  const typed = root ? `${root}.${field}` : field
+  const logical = routes.find(r => r.pathTemplate.startsWith('graphql:') && leafOf(r.pathTemplate.slice(8)) === leafOf(typed) && (!root || r.pathTemplate.slice(8).startsWith(`${root}.`)))
+  const wire = endpoint ?? routes.find(r => GRAPHQL_WIRE_RE.test(r.pathTemplate))?.pathTemplate ?? '/graphql'
+  const o = origin ?? logical?.origin ?? routes.find(r => GRAPHQL_WIRE_RE.test(r.pathTemplate))?.origin
+  return { operationKey: logical?.pathTemplate ?? `graphql:${typed}`, method: 'POST', pathTemplate: normalizePathTemplate(wire), ...(o ? { origin: o } : {}), transport: 'graphql' }
+}
+
+function nextActionOperation(actionId: string, page: string | undefined, origin: string | undefined, routes: readonly GridRoute[]): HunterLeadOperation {
+  const suffix = `#next-action:${actionId.toLowerCase()}`
+  const live = routes.find(r => (r.operationKey ?? '').toLowerCase().endsWith(suffix) || r.pathTemplate.toLowerCase() === `next_action:${actionId.toLowerCase()}`)
+  const livePage = live?.pathTemplate.startsWith('/') ? live.pathTemplate : undefined
+  const o = origin ?? live?.origin
+  return { operationKey: `next_action:${actionId}`, method: 'POST', pathTemplate: normalizePathTemplate(page ?? livePage ?? '/'), ...(o ? { origin: o } : {}), transport: 'next_action' }
+}
+
+/**
+ * Normalize one hunter lead's operation (single authoritative path for hunters + sibling re-hunts). Accepts the
+ * canonical `operationKey` or, when the model omits / garbles it, `route` / `routeOrAction` / `endpoint` / `method` +
+ * `pathTemplate|path|url`, `procedure`, `graphqlOperation`, or `actionId`. Real tRPC / GraphQL / Server-Action paths
+ * are preserved and bound to their live (or canonical wire) route; returns null only when no operation is named.
+ */
+export function normalizeHunterOperation(item: Readonly<Record<string, unknown>>, routes: readonly GridRoute[] = []): HunterLeadOperation | null {
+  const givenMethod = str(item.method) && HTTP_METHOD_RE.test(str(item.method)!) ? str(item.method)!.toUpperCase() : undefined
+  const givenPath = str(item.pathTemplate) ?? str(item.path) ?? str(item.url)
+  const pathTarget = givenPath ? wireTarget(stripQuotes(givenPath)) : null
+  const origin = str(item.origin)?.toLowerCase() ?? pathTarget?.origin
+  const proc = str(item.procedure) ?? str(item.trpcProcedure)
+  if (proc) return trpcOperation(proc.replace(/^trpc[:.]/i, ''), givenMethod, pathTarget ? TRPC_WIRE_RE.exec(pathTarget.path)?.[1] : undefined, origin, routes)
+  const gqlOp = str(item.graphqlOperation) ?? str(item.operationName)
+  if (gqlOp) { const g = graphqlOperation(gqlOp.replace(/^(?:graphql|gql)[:.]/i, ''), pathTarget?.path, origin, routes); if (g) return g }
+  const actionId = str(item.actionId) ?? str(item.serverAction)
+  if (actionId) return nextActionOperation(actionId.replace(/^(?:next[_-]?action|server[_-]?action)[:.]/i, ''), pathTarget?.path, origin, routes)
+  const candidates = [str(item.operationKey), str(item.route), str(item.routeOrAction), str(item.endpoint)].filter((c): c is string => Boolean(c)).map(stripQuotes)
+  if (givenPath) candidates.push(`${givenMethod ?? ''} ${stripQuotes(givenPath)}`.trim())
+  for (const raw of candidates) {
+    const op = normalizeOperationString(raw, givenMethod, origin, routes)
+    if (op) return op
+  }
+  return null
+}
+
+function normalizeOperationString(raw: string, givenMethod: string | undefined, givenOrigin: string | undefined, routes: readonly GridRoute[]): HunterLeadOperation | null {
+  const logical = LOGICAL_OP_RE.exec(raw)
+  if (logical) {
+    const kind = logical[1]!.toLowerCase(), rest = logical[2]!.trim()
+    if (kind === 'graphql' || kind === 'gql') return graphqlOperation(rest, undefined, givenOrigin, routes)
+    const head = headToken(rest)
+    if (!head) return null
+    return kind === 'trpc' ? trpcOperation(head, givenMethod, undefined, givenOrigin, routes) : nextActionOperation(head, undefined, givenOrigin, routes)
+  }
+  if (GRAPHQL_DOC_RE.test(raw) && !raw.includes('/')) return graphqlOperation(raw, undefined, givenOrigin, routes)
+  const parts = raw.split(/\s+/).filter(Boolean)
+  const method = parts.length >= 2 && HTTP_METHOD_RE.test(parts[0]!) ? parts[0]!.toUpperCase() : givenMethod
+  const methodFirst = parts.length >= 2 && HTTP_METHOD_RE.test(parts[0]!)
+  // `POST api/users` (method-qualified, missing leading slash) is still a route; a bare word never is.
+  const targetRaw = methodFirst ? (/^(?:\/|https?:\/\/)/i.test(parts[1]!) ? parts[1]! : `/${parts[1]!}`) : parts[0] ?? ''
+  const hashIdx = targetRaw.indexOf('#')
+  const target = wireTarget(hashIdx >= 0 ? targetRaw.slice(0, hashIdx) : targetRaw)
+  if (!target) return null
+  const origin = givenOrigin ?? target.origin
+  const trpc = TRPC_WIRE_RE.exec(target.path)
+  if (trpc) return trpcOperation(trpc[2]!, method, trpc[1]!, origin, routes)
+  const trailing = (hashIdx >= 0 ? targetRaw.slice(hashIdx + 1) : parts.slice(methodFirst ? 2 : 1).join(' ')).replace(/^\(|\)$/g, '').trim()
+  if (GRAPHQL_WIRE_RE.test(target.path) && trailing) { const g = graphqlOperation(trailing.replace(/^(?:graphql|gql)[:.]/i, ''), target.path, origin, routes); if (g) return g }
+  if (/^next[_-]?action[:.]/i.test(trailing)) return nextActionOperation(trailing.replace(/^next[_-]?action[:.]/i, ''), target.path, origin, routes)
+  // Bind to the live route regardless of parameter spelling (`{projectId}` / `:id` / `[slug]` / a concrete id).
+  const shape = paramAgnosticPath(target.path)
+  const live = routes.find(r => paramAgnosticPath(r.pathTemplate) === shape && (!method || r.method.toUpperCase() === method))
+  const path = live ? normalizePathTemplate(live.pathTemplate) : normalizePathTemplate(target.path)
+  const m = method ?? live?.method.toUpperCase() ?? 'GET'
+  const o = origin ?? live?.origin
+  return { operationKey: `${m} ${path}`, method: m, pathTemplate: path, ...(o ? { origin: o } : {}), transport: 'rest' }
+}
+
 /** Parse `submit_specialist_leads` actions into leads / observations (shared by hunters and the sibling re-hunter). */
 export function parseHunterLeadActions(
   sessionId: string, defaults: { readonly vulnClass: string; readonly oracle: LeadOracleKind },
   actions: readonly InvestigatorAction[], personas: readonly string[], defaultOrigin?: string, seq: { n: number } = { n: 0 },
+  routes: readonly GridRoute[] = [],
 ): { leads: ExecutableLeadInput[]; observations: CodeObservation[] } {
   const leads: ExecutableLeadInput[] = [], observations: CodeObservation[] = []
   for (const action of actions) {
@@ -193,20 +345,22 @@ export function parseHunterLeadActions(
       const rawOracle = str(item.targetOracle)?.toLowerCase()
       const targetOracle = (rawOracle && VALID_ORACLES.has(rawOracle) ? rawOracle : defaults.oracle) as LeadOracleKind
       const handlerFileLine = str(item.handlerFileLine), missingCheck = str(item.missingCheck), summary = str(item.summary)
-      const opKey = str(item.operationKey)
-      const common = { vulnClass, targetOracle, ...(handlerFileLine ? { handlerFileLine } : {}), ...(missingCheck ? { missingCheck } : {}), specialistId: sessionId, ...(summary ? { summary } : {}) }
-      if (!opKey) { observations.push({ id: `obs_${sessionId}_${seq.n}`, ...common }); continue }
-      const parts = opKey.split(/\s+/)
-      const routed = parts.length >= 2 && parts[1]!.startsWith('/')
+      const op = normalizeHunterOperation(item, routes)
+      // A lead naming no recognizable operation is retained (never dropped) as a code observation for later rebinding.
+      const unboundNote = !op && str(item.operationKey) ? `unbound operation "${str(item.operationKey)!.slice(0, 120)}"` : undefined
+      const obsSummary = summary ?? unboundNote
+      const common = { vulnClass, targetOracle, ...(handlerFileLine ? { handlerFileLine } : {}), ...(missingCheck ? { missingCheck } : {}), specialistId: sessionId }
+      if (!op) { observations.push({ id: `obs_${sessionId}_${seq.n}`, ...common, ...(obsSummary ? { summary: obsSummary } : {}) }); continue }
       const reqPersonas = Array.isArray(item.requiredPersonas) ? item.requiredPersonas.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0) : []
+      const origin = op.origin ?? defaultOrigin
       leads.push({
-        id: `hunt_${sessionId}_${seq.n}`, operationKey: opKey,
-        ...(str(item.origin) ? { origin: str(item.origin)!.toLowerCase() } : defaultOrigin ? { origin: defaultOrigin } : {}),
-        ...(routed ? { method: parts[0]!.toUpperCase(), pathTemplate: normalizePathTemplate(parts[1]!) } : {}),
+        id: `hunt_${sessionId}_${seq.n}`, operationKey: op.operationKey,
+        ...(origin ? { origin } : {}),
+        method: op.method, pathTemplate: op.pathTemplate,
         ...(str(item.obligationKind) ? { obligationKind: str(item.obligationKind)! } : {}),
         requiredPersonas: reqPersonas.length > 0 ? reqPersonas : personas,
         evidenceStrength: typeof item.confidence === 'number' && Number.isFinite(item.confidence) ? Math.max(0.05, Math.min(1, item.confidence)) : 0.8,
-        ...common,
+        ...common, ...(summary ? { summary } : {}),
       })
     }
   }
@@ -270,26 +424,90 @@ function hunterAsset(sessionId: string, title: string, input: Pick<MultiLensHunt
   }
 }
 
-function stopReasonOf(input: Pick<MultiLensHuntInput, 'signal' | 'shouldStop' | 'spendController'>): HunterStopReason | null {
+// ---- Hunter-phase budget share + lead-quiet window ----------------------------------------------------------------
+
+/** Hunter-phase view of the operator run budget (shared by every concurrent hunter session of one hunt). */
+export interface HunterPhaseBudget {
+  readonly share: number
+  /** Max consumed fraction (USD / requests / wall-clock) of the headroom that remained when the hunt started. */
+  consumedFraction(): number
+  /** Remaining fraction of the hunter-phase share in [0, 1] (1 on unbounded runs). */
+  headroom(): number
+}
+
+const envNumber = (env: Readonly<Record<string, string | undefined>> | undefined, key: string): number | undefined => {
+  const raw = (env ?? process.env)[key]?.trim()
+  const n = raw ? Number(raw) : NaN
+  return Number.isFinite(n) ? n : undefined
+}
+
+/** Resolve the hunter budget share (explicit > env > default); `>= 1` disables the share guard (run budget still applies). */
+export function resolveHunterBudgetShare(input: Pick<MultiLensHuntInput, 'budgetShare' | 'env'>): number {
+  const raw = input.budgetShare ?? envNumber(input.env, HUNTER_BUDGET_SHARE_ENV)
+  return raw !== undefined && raw > 0 ? Math.min(1, raw) : HUNTER_DEFAULT_RUN_BUDGET_SHARE
+}
+
+/** Workload-scaled base lead-quiet window (explicit > env > routes / obligations scaled default), finitely bounded. */
+export function resolveHunterQuietWindow(input: Pick<MultiLensHuntInput, 'routes' | 'obligations' | 'quietSourceCalls' | 'env'>): number {
+  const d = HUNTER_QUIET_WINDOW_DEFAULTS
+  const pinned = input.quietSourceCalls ?? envNumber(input.env, HUNTER_QUIET_WINDOW_ENV)
+  if (pinned !== undefined && pinned >= 1) return Math.min(d.hardMax, Math.floor(pinned))
+  const scaled = Math.ceil(d.perRoute * input.routes.length + d.perObligation * (input.obligations?.length ?? 0))
+  return Math.max(d.minSourceCalls, Math.min(d.maxSourceCalls, scaled))
+}
+
+/** Effective quiet window: the base window shrinks toward `base / 4` as the hunter phase consumes its budget share. */
+export function effectiveQuietWindow(base: number, phase: HunterPhaseBudget | null): number {
+  const floor = Math.max(1, Math.ceil(base / 4))
+  return phase ? Math.max(floor, Math.ceil(base * phase.headroom())) : base
+}
+
+/** Snapshot the run budget at hunt start; null without a spend controller or when the share guard is disabled. */
+export function startHunterPhaseBudget(spend: SpendController | null | undefined, share: number): HunterPhaseBudget | null {
+  if (!spend || !(share > 0 && share < 1)) return null
+  const d0 = spend.evaluateStop()
+  const usd0 = d0.remainingUsdFraction, wall0 = d0.remainingWallFraction, req0 = d0.requestsUsed, reqBudget = d0.requestBudget
+  const consumedFraction = (): number => {
+    const d = spend.evaluateStop()
+    const usd = usd0 > 0 ? (usd0 - d.remainingUsdFraction) / usd0 : 0
+    const wall = wall0 > 0 ? (wall0 - d.remainingWallFraction) / wall0 : 0
+    const req = reqBudget > req0 ? (d.requestsUsed - req0) / (reqBudget - req0) : 0
+    return Math.max(0, usd, wall, req)
+  }
+  return { share, consumedFraction, headroom: () => Math.max(0, Math.min(1, 1 - consumedFraction() / share)) }
+}
+
+function stopReasonOf(input: Pick<MultiLensHuntInput, 'signal' | 'shouldStop' | 'spendController'>, phase: HunterPhaseBudget | null = null): HunterStopReason | null {
   if (input.signal?.aborted) return 'aborted'
   if ((input.shouldStop?.() ?? null) !== null) return 'host_stop'
   const spend = input.spendController
   if (spend && (spend.evaluateStop().shouldStop || !spend.canSpendFromPool('tactical', 0.01))) return 'budget'
+  if (phase && phase.consumedFraction() >= phase.share) return 'budget_share'
   return null
 }
 
+/** Host nudge appended once per quiet streak when a session passes half its lead-quiet window. */
+const quietNudge = (quiet: number, window: number): string =>
+  `\n[host] ${quiet} source call(s) since your last accepted lead (session ends after ${window} without one). Submit every lead you have already traced with submit_specialist_leads now, or call complete if your lens is exhausted.`
+
+interface HunterSessionLimits {
+  readonly phase: HunterPhaseBudget | null
+  readonly quietBase: number
+}
+
 /** Run one uncuffed multi-turn hunter session until it settles, stalls, or the run budget stops it. */
-async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, toolNames: readonly string[]): Promise<{ leads: ExecutableLeadInput[]; observations: CodeObservation[]; summary: HunterSessionSummary }> {
+async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, toolNames: readonly string[], limits: HunterSessionLimits): Promise<{ leads: ExecutableLeadInput[]; observations: CodeObservation[]; summary: HunterSessionSummary }> {
   const leads: ExecutableLeadInput[] = [], observations: CodeObservation[] = []
   const personas = input.principals.map(p => p.id), seq = { n: 0 }, leadKeys = new Set<string>(), sourceGuard = createSourceCallBudgetState()
   let turns = 0, sourceCalls = 0, stallRefusals = 0, stallTurns = 0, stopReason: HunterStopReason = 'settled', error: string | undefined, streamError: string | undefined
-  const summary = (): HunterSessionSummary => ({ lensId: spec.lensId, turns, sourceCalls, stallRefusals, leadsEmitted: leads.length, observationsRetained: observations.length, stopReason, ...(error ? { error } : {}), ...(streamError ? { streamError } : {}) })
+  let quiet = 0, quietWindow = effectiveQuietWindow(limits.quietBase, limits.phase), nudged = false
+  const summary = (): HunterSessionSummary => ({ lensId: spec.lensId, turns, sourceCalls, stallRefusals, quietWindow, quietSourceCalls: quiet, leadsEmitted: leads.length, observationsRetained: observations.length, stopReason, ...(error ? { error } : {}), ...(streamError ? { streamError } : {}) })
   /** Isolate a streaming sink: a throwing consumer never ends the hunt (first failure is surfaced in the summary). */
   const emit = <T>(sink: ((item: T) => void) | undefined, item: T): void => { if (!sink) return; try { sink(item) } catch (err) { streamError ??= errText(err, 160) } }
   if (!input.turnDriver) { stopReason = 'no_driver'; return { leads, observations, summary: summary() } }
   const messages: ContextMessage[] = [{ role: 'system', content: spec.systemPrompt }, { role: 'user', content: spec.brief }]
   for (;;) {
-    const stop = stopReasonOf(input)
+    const stop = stopReasonOf(input, limits.phase)
     if (stop !== null) { stopReason = stop; break }
     let actions: readonly InvestigatorAction[]
     try {
@@ -297,7 +515,7 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
     } catch (err) { stopReason = 'driver_error'; error = errText(err, 180); break }
     turns += 1
     // Cancelled / budget-stopped while the turn was in flight: never execute its actions against a finished run.
-    const postTurnStop = stopReasonOf(input)
+    const postTurnStop = stopReasonOf(input, limits.phase)
     if (postTurnStop !== null) { stopReason = postTurnStop; break }
     const offered = actions.filter(a => toolNames.includes(a.tool))
     if (offered.length === 0) { stopReason = 'no_tool_calls'; break }
@@ -307,11 +525,11 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
       const { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>
       let result: string
       if (action.tool === 'submit_specialist_leads') {
-        const parsed = parseHunterLeadActions(spec.sessionId, spec.defaults, [action], personas, input.allowedOrigins[0], seq)
+        const parsed = parseHunterLeadActions(spec.sessionId, spec.defaults, [action], personas, input.allowedOrigins[0], seq, input.routes)
         let fresh = 0, freshObs = 0
         for (const l of parsed.leads) { const k = `${l.operationKey}|${l.vulnClass}|${l.targetOracle}`; if (!leadKeys.has(k)) { leadKeys.add(k); leads.push(l); fresh += 1; emit(input.onLead, l) } }
         for (const o of parsed.observations) { const k = `obs|${o.vulnClass}|${o.handlerFileLine ?? ''}|${o.summary ?? ''}`; if (!leadKeys.has(k)) { leadKeys.add(k); observations.push(o); freshObs += 1; emit(input.onObservation, o) } }
-        if (fresh > 0 || freshObs > 0) progress = true
+        if (fresh > 0 || freshObs > 0) { progress = true; quiet = 0; nudged = false }
         result = JSON.stringify({ ok: true, accepted: fresh, observations: freshObs, duplicates: parsed.leads.length + parsed.observations.length - fresh - freshObs })
       } else if (action.tool === 'complete') {
         settled = true; result = JSON.stringify({ ok: true, settled: true })
@@ -321,18 +539,23 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
           stallRefusals += 1
           result = JSON.stringify({ ok: false, errorCode: 'SOURCE_CALL_IDENTICAL_REPEAT', message: 'Identical call already answered; its result is in context.' })
         } else {
-          sourceCalls += 1; progress ||= slot.repeatCount === 1
+          sourceCalls += 1; quiet += 1; progress ||= slot.repeatCount === 1
           try { result = input.executeSourceTool ? await input.executeSourceTool(spec.sessionId, action) : JSON.stringify({ ok: false, errorCode: 'SOURCE_TOOLS_UNAVAILABLE' }) } catch (err) {
             result = JSON.stringify({ ok: false, errorCode: 'SOURCE_TOOL_ERROR', message: errText(err, 160) })
           }
         }
       }
+      let content = clip(result, MAX_HUNTER_TOOL_RESULT_CHARS)
+      if (!nudged && isSourceCallTool(action.tool) && quiet * 2 >= quietWindow) { nudged = true; content += quietNudge(quiet, quietWindow) }
       messages.push({ role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: args }) })
-      messages.push({ role: 'tool', name: callId, content: clip(result, MAX_HUNTER_TOOL_RESULT_CHARS) })
+      messages.push({ role: 'tool', name: callId, content })
     }
     if (settled) { stopReason = 'settled'; break }
     stallTurns = progress ? 0 : stallTurns + 1
     if (stallTurns >= HUNTER_STALL_TURNS) { stopReason = 'identical_call_stall'; break }
+    // Lead-quiet window: repeated distinct source calls with no new lead / observation (re-scaled to budget headroom).
+    quietWindow = effectiveQuietWindow(limits.quietBase, limits.phase)
+    if (quiet >= quietWindow) { stopReason = 'lead_quiet_window'; break }
     compactTranscript(messages)
   }
   return { leads, observations, summary: summary() }
@@ -359,10 +582,11 @@ export async function runMultiLensHunters(input: MultiLensHuntInput): Promise<Mu
       if (!authzModelTouched) { authzModelTouched = true; emitManifest(manifestOf([lead])) }
     },
   }
+  const limits: HunterSessionLimits = { phase: startHunterPhaseBudget(input.spendController, resolveHunterBudgetShare(input)), quietBase: resolveHunterQuietWindow(input) }
   const perLens = await Promise.all(lenses.map(lens => runHunterSession({
     sessionId: lens.id, lensId: lens.id, systemPrompt: lens.systemPrompt, brief: renderHuntBrief(lens, input, toolNames),
     defaults: { vulnClass: lens.defaultVulnClass, oracle: lens.defaultOracle }, asset: hunterAsset(lens.id, lens.title, input),
-  }, lens.id === 'authz_tenancy_sessions' ? authzInput : input, toolNames)))
+  }, lens.id === 'authz_tenancy_sessions' ? authzInput : input, toolNames, limits)))
   const leads = perLens.flatMap(r => r.leads)
   return {
     leads, observations: perLens.flatMap(r => r.observations), summaries: perLens.map(r => r.summary), ...(manifestStreamError ? { manifestStreamError } : {}),
@@ -509,7 +733,7 @@ export async function reHuntSiblings(input: SiblingReHuntInput): Promise<{ reado
   const session = await runHunterSession({
     sessionId: 'sibling_rehunt', lensId: 'sibling_rehunt', systemPrompt: HUNTER_LENSES.find(l => l.id === 'wildcard_free_cook')!.systemPrompt, brief,
     defaults: { vulnClass: t.vulnClass, oracle: t.targetOracle }, asset: hunterAsset('sibling_rehunt', 'Sibling Re-Hunt', input),
-  }, input, toolNames)
+  }, input, toolNames, { phase: startHunterPhaseBudget(input.spendController, resolveHunterBudgetShare(input)), quietBase: resolveHunterQuietWindow(input) })
   for (const l of session.leads) if (l.operationKey && !seen.has(l.operationKey)) { seen.add(l.operationKey); leads.push(l) }
   return { leads, summary: session.summary }
 }

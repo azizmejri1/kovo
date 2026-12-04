@@ -35,7 +35,7 @@
  *
  *  - Quiet output (token budget): the raw worker stream (claude `stream-json`, opencode stdout,
  *    child stderr) goes to a log file OUTSIDE the repo (`$KOVO_DISPATCH_LOG_DIR`, default
- *    `${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs/<branch>-<timestamp>.log`; `--log <path>`).
+ *    `${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs/<branch>-<timestamp>-<pid>-<salt>.log`; `--log <path>`).
  *    stdout gets only a compact (<= ~25 line) summary whose first line is machine-readable
  *    (`[dispatch-worker] DONE status=... exit=... log=...`). `--stream` restores full passthrough.
  *    The live watchdog inspects frames independently of where they are echoed.
@@ -126,7 +126,7 @@ Options:
                                        (default: handoff).
   --log <path>                         Raw worker stream log file (default:
                                        \$KOVO_DISPATCH_LOG_DIR or \${KOVO_STATE_DIR:-~/.config/kovo}/${WORKER_LOG_DIRNAME}/
-                                       <branch-or-worktree>-<timestamp>.log; always outside the repo).
+                                       <branch-or-worktree>-<timestamp>-<pid>-<salt>.log; always outside the repo).
   --stream, --verbose                  Pass the raw claude stream-json / opencode output through to
                                        stdout/stderr (pre-quiet behavior). Default: quiet — raw stream
                                        goes to the log; stdout gets a <= ${SUMMARY_MAX_LINES}-line summary whose first line is
@@ -765,12 +765,19 @@ function compactTimestamp(now) {
   return new Date(now).toISOString().replace(/[-:]/g, '').replace(/\.(\d{3})Z$/, '$1Z')
 }
 
+/** 4-char base36 collision salt for worker log names (padded: `Math.random()` may yield a short base36 tail). */
+function logNameSalt(random = Math.random) {
+  return random().toString(36).slice(2, 6).padEnd(4, '0')
+}
+
 /**
  * Where the raw worker stream is logged. `--log` wins, then `$KOVO_DISPATCH_LOG_DIR`, then
- * `${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs/`. File name: `<branch-or-worktree>-<timestamp>.log`.
+ * `${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs/`. File name:
+ * `<branch-or-worktree>-<timestamp>-<pid>-<salt>.log` — the pid + random salt keep concurrent dispatches started in the
+ * same millisecond on the same branch (e.g. parallel `--mode research` jobs on `main`) from appending into one log.
  * Under `node --test` without an explicit state/log dir it falls back to `$TMPDIR` (hermetic).
  */
-export function resolveWorkerLogPath({ opts = {}, worktree, branch = null, env = process.env, now = Date.now() } = {}) {
+export function resolveWorkerLogPath({ opts = {}, worktree, branch = null, env = process.env, now = Date.now(), pid = process.pid, random = Math.random } = {}) {
   if (opts.log) return resolve(opts.log)
   let dir = env?.KOVO_DISPATCH_LOG_DIR?.trim()
   if (!dir) {
@@ -778,7 +785,7 @@ export function resolveWorkerLogPath({ opts = {}, worktree, branch = null, env =
     dir = hermetic ? join(tmpdir(), `kovo-${WORKER_LOG_DIRNAME}`) : join(kovoStateDir(env ?? {}), WORKER_LOG_DIRNAME)
   }
   const label = String(branch && branch !== 'HEAD' ? branch : basename(worktree ?? 'worker')).replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80) || 'worker'
-  return join(resolve(dir), `${label}-${compactTimestamp(now)}.log`)
+  return join(resolve(dir), `${label}-${compactTimestamp(now)}-${pid}-${logNameSalt(random)}.log`)
 }
 
 /** Append-only synchronous log sink (owner-only). Never throws on write after a failed open. */
