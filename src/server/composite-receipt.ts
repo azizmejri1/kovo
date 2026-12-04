@@ -181,8 +181,8 @@ const MUT_CTRL_HINT =
 export { sha256Hex, signHostRecord, verifyHostRecordSignature }
 
 const OK = { ok: true as const }, lc = (s: StrMaybe): string => (s ?? '').trim().toLowerCase()
-const ui = (e?: Ex) => ht(e) || /"content-type":\W*text\/x-component/i.test(JSON.stringify(e?.step.responseHeaders))
-  && decodeEntryRequest(e!).transport !== 'next-action'
+const ui = (e?: Ex) => ht(e) || (/"content-type":\W*text\/x-component/i.test(JSON.stringify(e?.step.responseHeaders))
+  || /^\s*[\da-f]{1,8}:[[{"a-z]/i.test(String(e?.step.body))) && decodeEntryRequest(e!).transport !== 'next-action'
 const no = (reason: string, rejectedBy?: string, missingEvidence?: string[]) =>
   ({ ok: false as const, reason, ...(rejectedBy ? { rejectedBy } : {}), ...(missingEvidence ? { missingEvidence } : {}) })
 const isFiniteTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts >= 0
@@ -1094,8 +1094,8 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
           && ((ce.channel === 'poll_convergence' && Boolean(ev?.pollRecordId)) || (ce.channel === 'async_job' && Boolean(ev?.correlationId))))))) })
   const hasExpEdge = c.ves.some(e => !isPrecondEdge(e) && e.toHopId === termHop.hopId && e.verified && e.edgeIndex < explicitEdgeCount)
   const hasTermCrypto = c.ves.some(e => e.toHopId === termHop.hopId && e.kind === 'derived_crypto_binding' && e.verified)
-  const disclose = (stub: boolean, cleanDeniedCtrl = false) => evaluateBaselineDisclosureInvariant({
-    termEx, attackerTenants, isStub: stub, hasBody, upstreamEntries: c.upExs, hasPostMutation,
+  const disclose = (stub: boolean, cleanDeniedCtrl = false, up = c.upExs) => evaluateBaselineDisclosureInvariant({
+    termEx, attackerTenants, isStub: stub, hasBody, upstreamEntries: up, hasPostMutation,
     hasVerifiedMultiHopTermEdge: c.r.hops.length >= 2 && hasExpEdge, tenantAliases: c.alias.tenantAliases, hasCleanDeniedTerminalControl: cleanDeniedCtrl })
   let { ownTenantOnly, hasForeignTenantData: foreignData, reflectedTenantOnly, crossTenantSatisfied, readOnlyMetadataImpact } = disclose(isStub)
   const termStEdges = c.ves.filter(ve => ve.verified && ve.kind === 'state_transition_binding' && ve.toHopId === termHop.hopId)
@@ -1120,18 +1120,18 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
     isZeroDeltaReadback: withExMap(isZeroDeltaPostMutationReadback), hasBracketingBaselineDelta: withExMap(hasBracketingBaselineDelta),
     isRefusedMutationUnattributed: withExMap(isRefusedMutationReadbackUnattributed), readbackStateFingerprint, isDynamicResourceIdSegment }) : null
   if (vsi && !vsi.qualified) return failUnproven(vsi.reason)
-  const vsiOk = Boolean(vsi?.qualified), effTerminalCtrl = terminalCtrl ?? (vsiOk ? vsi?.deniedControl : undefined)
+  const vsiOk = Boolean(vsi?.qualified), effTCtl = terminalCtrl ?? (vsiOk ? vsi?.deniedControl : undefined)
   const effPostMutRb = postMutRb ?? (vsiOk ? vsi?.postMutationReadback : undefined)
-  const effPostMut = Boolean(effPostMutRb), effCleanCtrl = Boolean(effTerminalCtrl)
-  const effCtrlSemantic = Boolean(effTerminalCtrl && decodeEntryRequest(effTerminalCtrl).transport !== 'next-action'
-    && (semCtrlIds.has(effTerminalCtrl.exchangeId) || !isHttpDeniedOrNotFound(effTerminalCtrl.step.status)))
-  const effCtrlView = effectiveCtrlEntryView(effTerminalCtrl, effCtrlSemantic), effCtrlStatus = effCtrlView?.step.status ?? null
-  if (isStub && effTerminalCtrl && isHttpAuthDenied(effCtrlStatus) && termEx && !c.ti.proofReceipt
+  const effPostMut = Boolean(effPostMutRb), effCleanCtrl = Boolean(effTCtl)
+  const effCtrlSemantic = Boolean(effTCtl && decodeEntryRequest(effTCtl).transport !== 'next-action'
+    && (semCtrlIds.has(effTCtl.exchangeId) || !isHttpDeniedOrNotFound(effTCtl.step.status)))
+  const effCtrlView = effectiveCtrlEntryView(effTCtl, effCtrlSemantic), effCtrlStatus = effCtrlView?.step.status ?? null
+  if (isStub && effTCtl && isHttpAuthDenied(effCtrlStatus) && termEx && !c.ti.proofReceipt
     && !isStubResp(termEx, termEx.step.json, true) && !isMintReadback(termEx)) {
     isStub = false; ({ ownTenantOnly, hasForeignTenantData: foreignData, reflectedTenantOnly, crossTenantSatisfied } = disclose(false)) }
   if (termEx && !foreignData && isCleanDeniedExactTextTerminalControl(effCtrlView, termEx)) {
     ({ ownTenantOnly, hasForeignTenantData: foreignData, reflectedTenantOnly, crossTenantSatisfied } = disclose(isStub, true)) }
-  const v8Default = customOk ? null : dispatchDefaultV8Oracle(c, effTerminalCtrl, effPostMutRb, {
+  const v8Default = customOk ? null : dispatchDefaultV8Oracle(c, effTCtl, effPostMutRb, {
     terminalEndpoint, termFam, isStub, ownTenantOnly, foreignData, hasTermEdge, ctrlRejectReasons, vsiOk })
   if (v8Default && !v8Default.ok) return { ...v8Default, ...withVer }
   const okTerm = (rawFam?: V8OracleFamily | string) => { const fam = rawFam ?? customFam
@@ -1152,7 +1152,7 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
           && isFiniteTs(e.timestampMs) && e.timestampMs <= att.timestampMs && emittedCapsOf(e).includes(att.derivedFromCapabilityId)) }))
     ;(minted ? dagMintedCaps : unprovenAttCaps).add(att.derivedFromCapabilityId) }
   for (const cap of unprovenAttCaps) dagMintedCaps.delete(cap); const forgedWhErr = evaluateKernelInvariants({ cryptoForgery: {
-      normCls: cls, hopCount: c.r.hops.length, verifiedEdgeCount: c.ves.length, singleHopProofOk: shProofOk, termEx, terminalCtrl: effTerminalCtrl,
+      normCls: cls, hopCount: c.r.hops.length, verifiedEdgeCount: c.ves.length, singleHopProofOk: shProofOk, termEx, terminalCtrl: effTCtl,
       preChainControlIds: c.preIds, entriesById: c.exMap, hasTermDerivedCrypto: hasTermCrypto,
       hostVerifiedCryptoOracle: contract === 'v8_crypto' && Boolean(v8Default?.explicit), dagMintedCaps } }).firstViolation?.reason
   if (forgedWhErr) return failUnproven(forgedWhErr); if (ownTenantOnly && !effPostMut && !vsiOk && (crossOrReplay || !effCleanCtrl)) return failUnproven()
@@ -1172,7 +1172,7 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
   const bac = contract === 'access_control'
   if (bac && termAuthd && [...c.exMap.values()].some(e => e !== termEx && is2xx(e.step.status) && isAnonEquivalentEntry(e) && key(e) === key(termEx))) {
     return failUnproven('public_or_anon_equivalent_2xx: a credentialless request got the same 2xx representation of the terminal target.') }
-  if (bac && ui(termEx) && (effCtrlView ? !ui(effCtrlView) || !effPostMut && !foreignData : !effPostMut)) {
+  if (bac && ui(termEx) && (effCtrlView ? !ui(effCtrlView) || !effPostMut && !disclose(isStub, !1, []).hasForeignTenantData : !effPostMut)) {
     return failUnproven('spa_html_catchall_not_authz_proof: an HTML/RSC UI-shell terminal needs a same-media denied control and foreign-tenant data.') }
   const termCapActor = c.actorOfCap(termEx)
   const guardBase = { entriesById: c.exMap, preChainControlIds: c.preIds, terminalCtrl: effCtrlView, sameCred: c.sameCred }
@@ -1188,7 +1188,7 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
       hasVerifiedTermValueBinding: c.ves.some(e => e.toHopId === termHop.hopId && e.verified && e.kind === 'value_binding'),
       hopCount: c.r.hops.length, upstreamEntries: c.upExs, sameAccount: c.sameAcct, termMintedCred, statePreconditionCtrlIds: precondAblIds,
       verifiedAnonSentinelDiff: Boolean(c.r.hops.length === 1 && isSyntheticSentinelCredentiallessEntry(termEx)
-        && effTerminalCtrl && isCredentiallessEntry(effTerminalCtrl) && isHttpAuthDenied(effCtrlStatus)) }) ?? evaluateKernelInvariants({
+        && effTCtl && isCredentiallessEntry(effTCtl) && isHttpAuthDenied(effCtrlStatus)) }) ?? evaluateKernelInvariants({
       credentialProvenance: {...guardBase, normCls: cls, oracleFamily: v8Default?.ok ? v8Default.family : c.ti.oracleFamily, oracleInput: c.rawIn,
         temporalOracleConfirmed: Boolean(v8Default?.ok && v8Default.explicit && v8Default.family === 'temporal_revocation'),
         termEx, postChainReadbackIds: c.rbIds, chainExchangeIds: c.chainIds, hasForeignTenantData: foreignData,

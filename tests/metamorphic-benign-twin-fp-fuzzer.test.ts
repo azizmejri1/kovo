@@ -200,6 +200,22 @@ const rscNavigation: Mutator = (c, rnd) => mapEx(clone(c), c.terminalExchangeId,
   resHeaders: { 'content-type': rnd() < 0.5 ? 'text/x-component' : 'text/x-component; charset=utf-8' },
 }))
 
+/** M2b: SPA shell terminal + same-media `403 text/html` control and no readback: upstream-only foreign data must not rescue a bare shell. */
+const spaSameMediaNoReadback: Mutator = (c, rnd) => {
+  let out = spaCatchall(c, rnd)
+  out = { ...out, rbIds: [], exchanges: out.exchanges.filter(x => !out.rbIds.includes(x.id)) }
+  for (const x of out.exchanges.filter(e => e.arm === 'control')) {
+    out = mapEx(out, x.id, e => ({ ...e, status: 403, body: '<!doctype html><html><body><h1>Forbidden</h1></body></html>', resHeaders: { 'content-type': pick(rnd, HTML_TYPES) } }))
+  }
+  return out
+}
+
+/** M3b: a Flight navigation body under a non-RSC media type (static-export `.txt`, octet-stream, or stripped Content-Type). */
+const untypedFlightNavigation: Mutator = (c, rnd) => mapEx(clone(c), c.terminalExchangeId, x => ({
+  ...x, body: FLIGHT_NAV(Math.floor(rnd() * 1000)), reqHeaders: rnd() < 0.5 ? { rsc: '1' } : {} as Record<string, string>,
+  resHeaders: pick<Record<string, string>>(rnd, [{ 'content-type': 'text/plain; charset=utf-8' }, { 'content-type': 'application/octet-stream' }, {}]),
+}))
+
 /** M4: collapse the foreign tenant into the attacker's own org — every hop is one persona acting inside its own team. */
 const sameTenantCollapse: Mutator = (c, rnd) => {
   const sh = SHAPES[c.transport]
@@ -233,6 +249,10 @@ test('seed sanity: every CWE-639 BAC alias seed chain (tRPC + REST, with and wit
  *  - `spa_html_catchall_not_authz_proof` no longer yields to a verified terminal causal edge: a UI-shell terminal answering a
  *    differently-typed (`404 application/json`) control is rejected even with an owner readback.
  *  - headerless `200 text/x-component` navigation payloads (no valid `Next-Action`) count as UI shells in that guard.
+ * R3-05 independent review closures (same review id):
+ *  - a Flight row-shaped body counts as a UI shell under ANY media type (text/plain static export, octet-stream, none).
+ *  - a same-media (HTML/RSC) denied control needs foreign-tenant data in the terminal body itself; the upstream-derived
+ *    disclosure flag no longer rescues a bare shell without a readback.
  * (tRPC seeds already fail closed: the envelope decoder never reads an HTML / Flight body as a tRPC success.)
  */
 interface KernelCase { name: string; mutate: Mutator; failedStage: string; reason?: RegExp }
@@ -241,6 +261,8 @@ const KERNEL_MUTATORS: readonly KernelCase[] = [
   { name: 'anon_2xx_mirror_probe', mutate: anonMirrorAs('probe'), failedStage: 'attacker_provenance' },
   { name: 'spa_html_catchall_404_json_control', mutate: spaCatchall, failedStage: 'terminal_impact' },
   { name: 'headerless_rsc_navigation', mutate: rscNavigation, failedStage: 'terminal_impact' },
+  { name: 'spa_same_media_html_control_no_readback', mutate: spaSameMediaNoReadback, failedStage: 'terminal_impact' },
+  { name: 'untyped_flight_navigation', mutate: untypedFlightNavigation, failedStage: 'terminal_impact' },
   { name: 'same_persona_own_org_create', mutate: sameTenantCollapse, failedStage: 'terminal_impact' },
 ]
 const FUZZ_ITERATIONS = 16
