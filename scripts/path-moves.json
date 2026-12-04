@@ -373,13 +373,6 @@
       "kind": "move"
     },
     {
-      "from": "src/server/skills.ts",
-      "to": "src/server/runtime/tools/skills.ts",
-      "wave": "W2",
-      "shimExpiresWave": "W4-D",
-      "kind": "move"
-    },
-    {
       "from": "src/server/agent-session.ts",
       "to": "src/server/runtime/agent/agent-session.ts",
       "wave": "W2",

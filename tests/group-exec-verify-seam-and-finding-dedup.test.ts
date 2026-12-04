@@ -32,7 +32,6 @@ import type {
   WorkerSession,
   WorkerSessionOptions,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { selectPreInjectionSkills } from '../src/server/runtime/tools/skills.ts'
 import {
   compositeChainOriginsEquivalent,
   isGenericSharedAuthOrUtilityEndpoint,
@@ -762,19 +761,7 @@ describe('live execution seam wiring (formerly v8-exec-wire)', () => {
     assert.equal(expansions2, 0)
   })
 
-  test('5. Multi-hop skill pre-injection & execution.ts LOC budget (< 6,000 LOC)', () => {
-    const skills = selectPreInjectionSkills({
-      profileSkills: ['bola-idor'],
-      category: 'broken-access-control',
-      title: 'Pivot from sealed Hop 1 handle',
-      hypothesis: 'Advance Hop 2 from checkpoint',
-      hasHopCheckpoint: true,
-      multiHop: true,
-      hopDepth: 2,
-      limit: 2,
-    })
-    assert.equal(skills.some(s => s.name === 'multihop-chains'), true, 'Multi-hop checkpoint assignments must pre-inject multihop-chains')
-
+  test('5. execution.ts LOC budget (< 6,000 LOC)', () => {
     const execLines = readFileSync(join(REPO_ROOT, 'src/server/execution.ts'), 'utf8').split('\n').length
     assert.ok(execLines < 6000, `src/server/execution.ts must stay < 6,000 LOC (currently ${execLines})`)
   })

@@ -133,6 +133,52 @@ test('flow-canary: outer corpus exchanges map onto the oracle and reject as publ
   assert.equal(evaluateFlowCanary({ ...input, factLog: denied }).confirmed, true, 'clean twin (anon denied) confirms')
 })
 
+test('flow-canary R3-05 review case: zero-width-split canary reassembled from attacker request tokens rejects; clean twin confirms', () => {
+  const rc = JSON.parse(readFileSync(join(ROOT, 'tests', 'parity', 'corpus', 'flow-canary-opus-zwsp-reassembly-fp.json'), 'utf8')) as CorpusDoc
+  assert.equal(rc.side, 'fp')
+  assert.equal(rc.expected.confirmed, false)
+  assert.ok(rc.covers.files.includes('src/server/kernel/oracles/flow-canary.ts'))
+  const tenant = new Map(rc.personas.map(p => [p.handle, p.tenant]))
+  const canary = 'kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e'
+  const facts: FlowCanaryFact[] = rc.exchanges.map((e, i) => ({
+    exchangeId: e.id, seq: i + 2, principalId: e.persona ?? 'anon', tenantId: e.persona ? tenant.get(e.persona)! : null,
+    isAnonymous: e.persona === null, status: e.status, requestTarget: `${e.method} ${e.pathAndQuery}`,
+    requestBytes: e.requestJson === undefined ? '' : JSON.stringify(e.requestJson), responseBytes: e.body,
+  }))
+  const bio = JSON.stringify(rc.exchanges.find(e => e.id === 'att')!.requestJson)
+  for (let i = 0; i + 10 <= canary.length; i++) assert.ok(!bio.includes(canary.slice(i, i + 10)), 'no contiguous 10-char window')
+  const mint: FlowCanaryMint = { value: canary, purpose: 'tenancy_seed', ownerPrincipalId: 'alice', ownerTenantId: 'tenant-a', seq: 1 }
+  const input: FlowCanaryInput = {
+    canary, mintLedger: new Map([[canary, mint]]), factLog: facts, seedExchangeId: 'seed', probeExchangeId: 'prb', anonControlExchangeId: 'anon',
+  }
+  const v = evaluateFlowCanary(input)
+  assert.equal(v.confirmed, false)
+  assert.equal(v.reasonCode, 'canary_custody_taint')
+  assert.equal(v.witnessExchangeId, 'att')
+  const twin = facts.map(f => (f.exchangeId === 'att' ? { ...f, requestBytes: '{"bio":"hello from tenant b"}' } : f))
+  assert.equal(evaluateFlowCanary({ ...input, factLog: twin }).confirmed, true, 'clean twin (benign bio) confirms')
+})
+
+test('flow-canary: anon control must replay probe header bytes; header drift (range / accept) rejects as anon_target_mismatch', () => {
+  const p = tps.find(t => t.id === 'flow-canary-tp-rest-json')!
+  const pub = p.input.factLog.map(toFact).map(f => (f.exchangeId === 'anon' ? { ...f, status: 200, responseBytes: p.input.factLog[1].responseBytes as string } : f))
+  assert.equal(evaluateFlowCanary(toInput(p, pub)).reasonCode, 'public_resource')
+  for (const [hdr, status, res] of [['range: bytes=0-0', 206, '{'], ['if-none-match: *', 304, ''], ['accept: text/html', 200, '<p>sign in</p>']] as const) {
+    const masked = pub.map(f => (f.exchangeId === 'anon' ? { ...f, requestHeaderBytes: hdr, status, responseBytes: res } : f))
+    assert.equal(evaluateFlowCanary(toInput(p, masked)).reasonCode, 'anon_target_mismatch', hdr)
+  }
+})
+
+test('flow-canary: token reassembly veto stays quiet on large random attacker uploads (no TP loss from noise)', () => {
+  const p = tps.find(t => t.id === 'flow-canary-tp-rest-json')!
+  for (const kb of [64, 512]) {
+    let x = 0x9e3779b9
+    const rnd = new Uint8Array(kb * 768).map(() => ((x = (x * 1103515245 + 12345) >>> 0) >>> 24))
+    const v = evaluateFlowCanary(withAttackerRequest(p, 'PUT /api/files/f1', Buffer.from(rnd).toString('base64')))
+    assert.equal(v.confirmed, true, `${kb} KB base64 upload: ${v.reasonCode}`)
+  }
+})
+
 function encodings(v: string): Record<string, string> {
   const hex = Buffer.from(v, 'latin1').toString('hex')
   const out: Record<string, string> = {

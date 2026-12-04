@@ -11,6 +11,13 @@
  * Status line = the job's last `[<tool>] DONE ...` line (dispatch-worker summary) or
  * `merge-stream: <STATUS> ...` line when present, else its last non-empty output line.
  *
+ * Streaming (observers never wait for the slowest sibling):
+ *  - `--on-job-done <cmd>` runs `sh -c <cmd>` the moment EACH job finishes (env JOB_NAME, JOB_EXIT,
+ *    JOB_LOG, JOB_DUR_SEC), concurrently with the still-running jobs; its output goes to stderr.
+ *  - A job exiting 42 (dispatch-worker safety-stop handoff) immediately prints
+ *    `[run-batch] HANDOFF_IMMEDIATE job=<name> exit=42 dur=<dur> log=<log>` to stderr.
+ *  - `--job-timeout-sec <n>` kills a wedged job's process group (SIGTERM, then SIGKILL) -> exit 124.
+ *
  * Zero dependencies. Exit code: 0 when every job exited 0; otherwise the first failing job's exit
  * code (in completion order); 42 when the only non-zero exits are 42 (dispatch-worker handoffs).
  */
@@ -25,6 +32,10 @@ export const HANDOFF_EXIT_CODE = 42
 export const USAGE_EXIT_CODE = 2
 export const FAILED_TAIL_LINES = 10
 export const KILL_GRACE_MS = 3000
+export const TIMEOUT_EXIT_CODE = 124
+export const MAX_JOB_TIMEOUT_SEC = 7 * 24 * 3600
+/** At batch end, wait at most this long for still-running --on-job-done hooks before exiting. */
+export const HOOK_DRAIN_MS = 30_000
 const STATUS_LINE_RE = /^(?:\[[\w.-]+\] DONE\b|merge-stream: [A-Z_]+\b)/
 
 export const USAGE = `Usage: node scripts/run-batch.mjs [options] --job '<name>=<shell command>' [--job ...] [--jobs-file <json>]
@@ -38,12 +49,19 @@ Options:
   --fail-fast            On the first failing job (exit != 0 and != ${HANDOFF_EXIT_CODE}), print the table now,
                          kill the other running jobs (process groups), skip pending ones, exit non-zero.
   --keep-running         With --fail-fast: leave the other running jobs running (detached) instead.
+  --on-job-done <cmd>    Run \`sh -c <cmd>\` as soon as EACH job finishes (non-blocking; env JOB_NAME,
+                         JOB_EXIT, JOB_LOG, JOB_DUR_SEC). Hook output goes to stderr; hook failures never
+                         change the batch exit code. The batch waits <= ${HOOK_DRAIN_MS / 1000}s for hooks at the end.
+                         Jobs killed by --fail-fast or a signal get no hook (they appear in the table).
+  --job-timeout-sec <n>  Kill a job still running after n seconds (process group SIGTERM, then SIGKILL
+                         after ${KILL_GRACE_MS / 1000}s); it exits ${TIMEOUT_EXIT_CODE} (a failure). Default: no timeout.
   --log-dir <dir>        Per-job log dir (default: $KOVO_DISPATCH_LOG_DIR or
                          \${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs).
   -h, --help             Show this help.
 
 Output: table NAME | EXIT | DUR | LAST (status line or last non-empty output line) | LOG,
-then the last <= ${FAILED_TAIL_LINES} log lines of each failed job.
+then the last <= ${FAILED_TAIL_LINES} log lines of each failed job. A job exiting ${HANDOFF_EXIT_CODE} prints
+[run-batch] HANDOFF_IMMEDIATE job=<name> exit=${HANDOFF_EXIT_CODE} dur=<dur> log=<log> to stderr right away.
 Exit: 0 all ok; else first failing exit code; ${HANDOFF_EXIT_CODE} if the only non-zero exits are ${HANDOFF_EXIT_CODE}; ${USAGE_EXIT_CODE} usage error.
 SIGTERM/SIGINT kill every job's process group.
 `
@@ -64,7 +82,7 @@ function addJob(jobs, job) {
 
 /** Parse argv (without node/script). `readFile` is injectable for tests. */
 export function parseArgs(argv, { readFile = (p) => readFileSync(p, 'utf8') } = {}) {
-  const opts = { jobs: [], maxParallel: Infinity, failFast: false, keepRunning: false, logDir: undefined, help: false }
+  const opts = { jobs: [], maxParallel: Infinity, failFast: false, keepRunning: false, logDir: undefined, onJobDone: undefined, jobTimeoutSec: undefined, help: false }
   const value = (i, flag) => {
     if (i + 1 >= argv.length) throw new BatchUsageError(`${flag} requires a value`)
     return argv[i + 1]
@@ -100,6 +118,20 @@ export function parseArgs(argv, { readFile = (p) => readFileSync(p, 'utf8') } = 
       case '--log-dir':
         opts.logDir = take()
         break
+      case '--on-job-done': {
+        const v = take()
+        if (!v.trim()) throw new BatchUsageError('--on-job-done requires a non-empty command')
+        opts.onJobDone = v
+        break
+      }
+      case '--job-timeout-sec': {
+        const v = take()
+        if (!/^[1-9]\d{0,6}$/.test(v) || Number(v) > MAX_JOB_TIMEOUT_SEC) {
+          throw new BatchUsageError(`--job-timeout-sec must be an integer 1..${MAX_JOB_TIMEOUT_SEC} (got "${v}")`)
+        }
+        opts.jobTimeoutSec = Number(v)
+        break
+      }
       case '--job': {
         const spec = take()
         const eq = spec.indexOf('=')
@@ -207,6 +239,12 @@ export function formatTable(jobs, { exitCode, startedAt, now = Date.now(), logDi
   return `${out.join('\n')}\n`
 }
 
+function clearJobTimers(job) {
+  if (job.timeoutTimer) clearTimeout(job.timeoutTimer)
+  if (job.killTimer) clearTimeout(job.killTimer)
+  job.timeoutTimer = job.killTimer = undefined
+}
+
 function killGroup(job, signal) {
   if (!job.child?.pid) return
   try {
@@ -220,13 +258,27 @@ function killGroup(job, signal) {
   }
 }
 
+/** The immediate stderr line for a dispatch-worker handoff (exit 42). */
+export function handoffLine(job) {
+  return `[run-batch] HANDOFF_IMMEDIATE job=${job.name} exit=${job.exit} dur=${formatDuration((job.endedAt ?? Date.now()) - (job.startedAt ?? Date.now()))} log=${job.logPath}\n`
+}
+
+/** Env passed to the --on-job-done hook. */
+export function jobDoneEnv(job, env = process.env) {
+  const durMs = Math.max(0, (job.endedAt ?? Date.now()) - (job.startedAt ?? job.endedAt ?? Date.now()))
+  return { ...env, JOB_NAME: job.name, JOB_EXIT: String(job.exit), JOB_LOG: job.logPath ?? '', JOB_DUR_SEC: String(Math.round(durMs / 1000)) }
+}
+
 /**
- * Run the batch. deps: { env, stdout, stderr, now, signalTarget } (signalTarget: EventEmitter
- * receiving 'SIGTERM'/'SIGINT'; defaults to `process`). Resolves `{ exitCode, jobs, table }`.
+ * Run the batch. deps: { env, stdout, stderr, now, signalTarget, killGraceMs, hookDrainMs } (signalTarget:
+ * EventEmitter receiving 'SIGTERM'/'SIGINT'; defaults to `process`). Resolves `{ exitCode, jobs, table }`.
  */
 export function runBatch(opts, deps = {}) {
   const env = deps.env ?? process.env
   const stdout = deps.stdout ?? process.stdout
+  const stderr = deps.stderr ?? process.stderr
+  const killGraceMs = deps.killGraceMs ?? KILL_GRACE_MS
+  const hooks = new Set()
   const signalTarget = deps.signalTarget ?? process
   const logDir = resolveLogDir(opts, env)
   mkdirSync(logDir, { recursive: true, mode: 0o700 })
@@ -241,6 +293,7 @@ export function runBatch(opts, deps = {}) {
       finished = true
       signalTarget.off?.('SIGTERM', onSigterm)
       signalTarget.off?.('SIGINT', onSigint)
+      for (const j of jobs) clearJobTimers(j)
       const running = jobs.filter((j) => j.state === 'running')
       if (killOthers && running.length > 0) {
         for (const j of running) {
@@ -249,7 +302,7 @@ export function runBatch(opts, deps = {}) {
         }
         await Promise.race([
           Promise.all(running.map((j) => j.closed)),
-          new Promise((r) => setTimeout(r, deps.killGraceMs ?? KILL_GRACE_MS).unref?.()),
+          new Promise((r) => setTimeout(r, killGraceMs).unref?.()),
         ])
         for (const j of running) {
           if (j.state === 'running') killGroup(j, 'SIGKILL')
@@ -259,6 +312,11 @@ export function runBatch(opts, deps = {}) {
         }
       } else {
         for (const j of running) j.child?.unref?.()
+      }
+      if (hooks.size > 0) {
+        // Signals only get a short grace for in-flight hooks; a normal end waits up to HOOK_DRAIN_MS.
+        const drainMs = reason === 'SIGTERM' || reason === 'SIGINT' ? killGraceMs : deps.hookDrainMs ?? HOOK_DRAIN_MS
+        await Promise.race([Promise.all([...hooks]), new Promise((r) => setTimeout(r, drainMs).unref?.())])
       }
       let exitCode = batchExitCode(jobs)
       if (reason === 'SIGTERM') exitCode = 143
@@ -319,23 +377,69 @@ export function runBatch(opts, deps = {}) {
         return
       }
       closeSync(fd) // the child holds its own copy
+      if (opts.jobTimeoutSec) {
+        job.timeoutTimer = setTimeout(() => {
+          if (job.state !== 'running' || finished) return
+          job.timedOut = true
+          killGroup(job, 'SIGTERM')
+          job.killTimer = setTimeout(() => {
+            if (job.state === 'running') killGroup(job, 'SIGKILL')
+          }, killGraceMs)
+          job.killTimer.unref?.()
+        }, opts.jobTimeoutSec * 1000)
+        job.timeoutTimer.unref?.()
+      }
       job.child.on('error', (err) => {
         job.spawnError = `spawn failed: ${err?.code ?? err?.message}`
       })
       job.child.on('close', (code, sig) => {
+        clearJobTimers(job)
         resolveClosed()
         if (job.state !== 'running') return // killed/detached after finish
         if (finished) return
         job.state = 'done'
-        job.exit = typeof code === 'number' ? code : 128 + (sig === 'SIGKILL' ? 9 : sig === 'SIGINT' ? 2 : 15)
         job.endedAt = Date.now()
         job.tail = readTail(job.logPath, 16384)
-        job.last = statusLine(job.tail) || job.spawnError || ''
+        if (job.timedOut) {
+          job.exit = TIMEOUT_EXIT_CODE
+          job.last = `[run-batch] TIMEOUT after ${opts.jobTimeoutSec}s (killed)`
+          job.tail = `${job.tail}\n${job.last}\n`
+        } else {
+          job.exit = typeof code === 'number' ? code : 128 + (sig === 'SIGKILL' ? 9 : sig === 'SIGINT' ? 2 : 15)
+          job.last = statusLine(job.tail) || job.spawnError || ''
+        }
         onJobDone(job)
       })
     }
 
+    const runHook = (job) => {
+      let hook
+      try {
+        hook = spawn('sh', ['-c', opts.onJobDone], { cwd: process.cwd(), env: jobDoneEnv(job, env), stdio: ['ignore', 'pipe', 'pipe'] })
+      } catch (err) {
+        stderr.write(`[run-batch] on-job-done hook for ${job.name} failed to start: ${err?.code ?? err?.message}\n`)
+        return
+      }
+      const forward = (chunk) => stderr.write(chunk)
+      hook.stdout?.on('data', forward)
+      hook.stderr?.on('data', forward)
+      const done = new Promise((r) => {
+        hook.on('error', (err) => {
+          stderr.write(`[run-batch] on-job-done hook for ${job.name} failed to start: ${err?.code ?? err?.message}\n`)
+          r()
+        })
+        hook.on('close', (code, sig) => {
+          if (code !== 0) stderr.write(`[run-batch] on-job-done hook for ${job.name} exited ${code ?? sig}\n`)
+          r()
+        })
+      })
+      hooks.add(done)
+      done.then(() => hooks.delete(done))
+    }
+
     const onJobDone = (job) => {
+      if (job.exit === HANDOFF_EXIT_CODE) stderr.write(handoffLine(job))
+      if (opts.onJobDone) runHook(job)
       if (opts.failFast && job.exit !== 0 && job.exit !== HANDOFF_EXIT_CODE) {
         finish('fail-fast', { killOthers: !opts.keepRunning })
         return

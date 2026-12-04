@@ -35,7 +35,6 @@ import { verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts
 import { buildSarifLog } from '../src/server/sarif-export.ts'
 import type { SarifFindingInput } from '../src/server/sarif-export.ts'
 import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
-import { listSkills } from '../src/server/runtime/tools/skills.ts'
 import { Store } from '../src/server/store.ts'
 import { probeDifferential, probeSurface, runSafeTemplates } from '../src/server/surface-engine.ts'
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'

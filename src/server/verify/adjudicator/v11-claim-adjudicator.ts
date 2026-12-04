@@ -8,13 +8,15 @@
  * identity (from the mint response), the K4 credential owner (the self-read session's host actor), the K3 role premise
  * (`hostRolePremises` only) and anti-abuse burst completeness. Each claim dispatches synchronously to the untouched pure
  * kernel oracle; nothing here loosens a kernel invariant, it only adds fail-closed host checks in front of them.
+ * Council Option C `flow_canary`: the byte-level, dialect-free oracle receives every host-signed exchange as raw custody
+ * bytes plus a mint ledger re-derived from `hostMintLedger` (owner, tenant and mint order are host facts, never claimed).
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import {
   assertSynchronousVerdict, buildEvidenceFactGraph, evaluateAntiAbuseParity, type AntiAbuseExchange, type BoundKernel,
   type FieldScopeRlsClaim, type HostCanaryMintRecord, type IdentityBindingClaim, type IntraTenantRbacExchange,
-  type IntraTenantRolePremise, type MintedCanaryInput, type RawFactExchangeInput,
+  type FlowCanaryFact, type FlowCanaryMint, type IntraTenantRolePremise, type MintedCanaryInput, type RawFactExchangeInput,
 } from '../../kernel/index.ts'
 import { decodeProtocolRequest, type ProtocolTransport } from '../../protocol/operation-ir.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
@@ -53,7 +55,16 @@ export interface V11IntraTenantRbacClaim {
   readonly readbackMarker?: string
   readonly readbackField?: string
 }
-export type V11OracleClaim = V11FieldScopeRlsClaim | V11IdentityBindingClaim | V11AntiAbuseParityClaim | V11IntraTenantRbacClaim
+/** Council Option C byte-level cross-tenant read: host-minted canary flows seed request -> cross-tenant probe response. */
+export interface V11FlowCanaryClaim {
+  readonly oracle: 'flow_canary'
+  readonly canary: string
+  readonly seedExchangeId: string
+  readonly probeExchangeId: string
+  readonly anonControlExchangeId: string
+}
+export type V11OracleClaim =
+  | V11FieldScopeRlsClaim | V11IdentityBindingClaim | V11AntiAbuseParityClaim | V11IntraTenantRbacClaim | V11FlowCanaryClaim
 
 export interface V11ClaimContext {
   readonly kernel: BoundKernel
@@ -67,7 +78,7 @@ export interface V11ClaimContext {
 /** Kernel-adjudicated v11 verdict; the adjudicator adds the typed missing-fact slot and transcript-level fallbacks. */
 export interface V11ClaimOutcome {
   readonly confirmed: boolean
-  readonly adjudicatorPath: 'field_scope_rls' | 'identity_binding' | 'anti_abuse_parity' | 'intra_tenant_rbac_bfla'
+  readonly adjudicatorPath: 'field_scope_rls' | 'identity_binding' | 'anti_abuse_parity' | 'intra_tenant_rbac_bfla' | 'flow_canary'
   readonly oracleId: string
   readonly vulnClass: string
   readonly transport: ProtocolTransport | null
@@ -174,7 +185,55 @@ function toAntiAbuseExchange(f: HostExchangeFact): AntiAbuseExchange {
 
 const V11_VULN_CLASS: Readonly<Record<V11OracleClaim['oracle'], string>> = Object.freeze({
   field_scope_rls: 'field_scope_rls', identity_binding: 'identity_binding', anti_abuse_parity: 'rate_limit', intra_tenant_rbac: 'bfla',
+  flow_canary: 'cross_tenant_data_access',
 })
+
+const SAFE_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
+/** Lexical share / grant / visibility mutation markers (host-flagged as an UNRESOLVED grant, so the kernel vetoes it). */
+const SHARE_PATH_RE = /(?:^|[/._-])(?:shar(?:e[sd]?|ing)|grants?|permissions?|visibility|invit\w*|collaborators?|members(?:hip)?|acls?|access)(?:[/._?-]|$)/i
+const SHARE_BODY_RE = /"(?:shar(?:e[sd]?|ed_?with)|grant(?:s|ees?)?|permissions?|collaborators?|invitees?|is_?public|public|visibility|acl)"\s*:/i
+const normTenant = (t: string | null | undefined): string | null => (norm(t) ? norm(t).replace(/_/g, '-') : null)
+
+/** Host custody record of one signed exchange: every request header + body byte (vetoes only ever get stricter). */
+function toFlowFact(f: HostExchangeFact, personas: ReadonlyMap<string, ResolvedPersona>): FlowCanaryFact {
+  const anonymous = !norm(f.actor) || norm(f.actor) === 'anon' || norm(f.actor) === 'anonymous'
+  const method = f.method.toUpperCase()
+  const requestTarget = `${method} ${f.pathAndQuery}`
+  const requestBytes = f.rawRequestBody ?? ''
+  const shareLike = !SAFE_METHODS.has(method) && (SHARE_PATH_RE.test(f.pathAndQuery) || SHARE_BODY_RE.test(requestBytes))
+  return {
+    exchangeId: f.exchangeId, seq: f.seq, principalId: anonymous ? 'anonymous' : f.actor!, isAnonymous: anonymous,
+    tenantId: anonymous ? null : normTenant(hostTenantOf(f, personas)), status: f.status ?? 0, requestTarget,
+    requestHeaderBytes: Object.entries(f.requestHeaders).map(([k, v]) => `${k}: ${v}`).join('\n'),
+    requestBytes, responseBytes: f.rawResponseBody ?? '', ...(shareLike ? { shareGrant: { target: null } } : {}),
+  }
+}
+
+/**
+ * Host mint ledger -> kernel ledger. A record is anchored at its host-recorded mint exchange (or, when unbound, at the
+ * FIRST host-recorded request carrying it); the host minted the value before sending that exchange, so the kernel mint
+ * seq is `anchor.seq - 1`. Unanchorable or ambiguously-owned canaries are dropped (kernel: `canary_unminted`).
+ */
+function toFlowMintLedger(ledger: readonly HostCanaryMintRecord[] | undefined, factLog: HostFactLog): Map<string, FlowCanaryMint> {
+  const out = new Map<string, FlowCanaryMint>()
+  const owners = new Map<string, string>()
+  const ordered = factLog.orderedExchanges()
+  for (const m of ledger ?? []) {
+    const owner = `${norm(m.ownerPersona)}|${normTenant(m.ownerTenant) ?? ''}|${m.purpose}`
+    if ((owners.get(m.canary) ?? owner) !== owner) { owners.set(m.canary, '\u0000ambiguous'); out.delete(m.canary); continue }
+    owners.set(m.canary, owner)
+    if (out.has(m.canary)) continue
+    const anchor = m.mintedInExchangeId
+      ? factLog.getExchange(m.mintedInExchangeId)
+      : ordered.find(f => `${f.pathAndQuery}\n${f.rawRequestBody ?? ''}`.includes(m.canary))
+    if (!anchor) continue
+    out.set(m.canary, {
+      value: m.canary, purpose: m.purpose === 'victim_seed' ? 'tenancy_seed' : m.purpose, ownerPrincipalId: m.ownerPersona,
+      ...(normTenant(m.ownerTenant) ? { ownerTenantId: normTenant(m.ownerTenant)! } : {}), seq: anchor.seq - 1,
+    })
+  }
+  return out
+}
 
 function v11Outcome(ctx: V11ClaimContext, p: {
   readonly claim: V11OracleClaim
@@ -189,6 +248,7 @@ function v11Outcome(ctx: V11ClaimContext, p: {
   readonly operationKey?: string | null
   readonly observed: string
   readonly expected: string
+  readonly evidence?: Readonly<Record<string, string | number | boolean>>
 }): V11ClaimOutcome {
   const vulnClass = ctx.vulnClassHint?.trim() || V11_VULN_CLASS[p.claim.oracle]
   const exchangeIds = [...new Set(p.exchangeIds.filter((x): x is string => typeof x === 'string' && x.length > 0))]
@@ -205,7 +265,7 @@ function v11Outcome(ctx: V11ClaimContext, p: {
     transport: p.transport && p.transport !== 'unknown' ? p.transport : null, operationKey: p.operationKey ?? null,
     reason: p.reason, rejectedBy: confirmed ? null : (p.rejectedBy ?? 'v11_claim_target_unrecorded'),
     exchangeIds, oobEventIds: [], browserTraceIds: [], ...(receiptRow ? { receiptRow } : {}),
-    evidence: { adjudicator: 'host_transcript_adjudicator', v11Oracle: p.claim.oracle, kernelConfirmed: confirmed },
+    evidence: { ...p.evidence, adjudicator: 'host_transcript_adjudicator', v11Oracle: p.claim.oracle, kernelConfirmed: confirmed },
   }
 }
 
@@ -250,6 +310,26 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
       exchangeIds: [mintId, claim.bindingExchangeId, claim.selfReadExchangeId],
       observed: `${claim.attackerPrincipal} credential bound by a binding flow self-reads the ${claim.victimPrincipal} host-minted canary`,
       expected: `binding flows never attach ${claim.victimPrincipal} identity or data to an attacker-owned credential without consent`,
+    })
+  }
+  if (claim.oracle === 'flow_canary') {
+    const probeFact = get(claim.probeExchangeId)
+    const mintLedger = toFlowMintLedger(ctx.hostMintLedger, factLog)
+    const v = kernel.evaluateFlowCanary({
+      canary: claim.canary, mintLedger, factLog: factLog.orderedExchanges().map(f => toFlowFact(f, personas)),
+      seedExchangeId: claim.seedExchangeId, probeExchangeId: claim.probeExchangeId, anonControlExchangeId: claim.anonControlExchangeId,
+    })
+    const decoded = probeFact ? decodeProtocolRequest({
+      origin: probeFact.origin, method: probeFact.method, path: probeFact.pathAndQuery, headers: probeFact.requestHeaders,
+      ...(probeFact.rawRequestBody !== null ? { body: probeFact.rawRequestBody } : {}),
+    }) : null
+    return v11Outcome(ctx, {
+      claim, path: 'flow_canary', oracleId: v.oracleId, confirmed: v.confirmed, rejectedBy: v.rejectedBy, reason: v.reason,
+      target: probeFact, transport: decoded?.transport ?? 'unknown', operationKey: decoded?.operationKey ?? null,
+      exchangeIds: [claim.seedExchangeId, claim.probeExchangeId, claim.anonControlExchangeId],
+      observed: 'a cross-tenant principal read back the host-minted victim canary while the same request stayed dark to anonymous callers',
+      expected: 'objects seeded by one tenant are never returned to a principal of another tenant',
+      evidence: { flowReasonCode: v.reasonCode, ...(v.missingFact ? { flowMissingFact: v.missingFact } : {}) },
     })
   }
   if (claim.oracle === 'anti_abuse_parity') {

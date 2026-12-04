@@ -10,6 +10,11 @@
  * rest), or the operator run budget (USD / requests / deadline), abort, or host stop fires. Byte truncation of tool
  * results and of the transcript is the only size bound (OOM guard, never a work cap).
  *
+ * Full-duplex (Council Option C Move 4): when the run offers a live executor (`executeLiveTool` + `liveToolNames`),
+ * hunters also get live wire / verification hands (`http_send`, `mint_canary`, `verify_chain` / `verify_claim`, ...)
+ * so a hunter that traces a high-confidence handler can probe and verify it while the code is hot; every lead may carry
+ * a sanitized `wireDossier` so hand-offs to investigators keep the discovered wire format.
+ *
  * Lead routing: `normalizeHunterOperation` keeps real tRPC / GraphQL / Server-Action / REST operations (and synthesizes
  * the canonical `operationKey` + wire route when the model omits or garbles it) so no lead is dropped or bound to a
  * fake route; only leads naming no recognizable operation become code observations.
@@ -29,11 +34,15 @@ import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type { CodeObservation, ExecutableLeadInput, LeadOracleKind } from './lead-market.ts'
+import { NON_HTTP_OPERATION_RE, normalizeHunterOperation, PARAM_SEGMENT_RE, paramAgnosticPath, parseWireDossier, trimmedStr as str, VALID_LEAD_ORACLES as VALID_ORACLES } from './lead-operation-binding.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
-import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallTool, sourceCallSignature } from './source-call-budgets.ts'
+import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallTool, recordSourceBudgetWireProgress, sourceCallSignature } from './source-call-budgets.ts'
 import type { SpendController } from './spend-controller.ts'
+
+/** Lead operation normalization lives in `lead-operation-binding.ts` (800-line split); re-exported for hunter callers. */
+export { normalizeHunterOperation, type HunterLeadOperation } from './lead-operation-binding.ts'
 
 export type HunterLensId =
   | 'authz_tenancy_sessions'
@@ -53,6 +62,12 @@ export interface HunterLensConfig {
 
 /** Source tools a hunter may call (intersected with what the run actually offers). */
 export const HUNTER_SOURCE_TOOL_NAMES: readonly string[] = ['read_source', 'grep_source', 'repo_bash', 'code_graph']
+/**
+ * Full-duplex live wire / verification tools a hunter may call alongside source tools (intersected with what the run's
+ * live executor offers), so a hunter that traces a high-confidence handler can probe + verify it while the code is hot.
+ */
+export const HUNTER_LIVE_TOOL_NAMES: readonly string[] = ['http_send', 'inspect_exchange', 'mint_canary', 'check_canary', 'run_experiment', 'verify_claim', 'verify_chain', 'race_burst', 'browser_verify']
+const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 'verify_chain'])
 const HUNTER_CONTROL_TOOL_NAMES: readonly string[] = ['submit_specialist_leads', 'complete']
 /** Asset-ID prefix of hunter sessions (multi-turn; deliberately NOT the one-shot `asset_specialist_` prefix). */
 export const HUNTER_ASSET_ID_PREFIX = 'asset_hunter_'
@@ -157,6 +172,10 @@ export interface HunterSessionSummary {
   readonly quietSourceCalls: number
   readonly leadsEmitted: number
   readonly observationsRetained: number
+  /** Full-duplex live wire / verification calls (present only when the session made any). */
+  readonly liveCalls?: number
+  /** Live verdict-tool results that reported a verified / confirmed claim. */
+  readonly liveConfirmations?: number
   readonly stopReason: HunterStopReason
   readonly error?: string
   /** First streaming-sink failure (the hunt continues; the lead is still returned in the final result). */
@@ -165,6 +184,8 @@ export interface HunterSessionSummary {
 
 /** Execute one hunter source-tool action (host-side, repo-jailed); returns the tool result JSON/text. */
 export type HunterSourceExecutor = (sessionId: string, action: InvestigatorAction) => Promise<string>
+/** Execute one hunter live wire / verification action (host-side, scope- and persona-enforced); returns the result JSON. */
+export type HunterLiveExecutor = (sessionId: string, action: InvestigatorAction) => Promise<string>
 
 export interface MultiLensHuntInput {
   readonly routes: readonly GridRoute[]
@@ -177,6 +198,10 @@ export interface MultiLensHuntInput {
   readonly executeSourceTool?: HunterSourceExecutor | null
   /** Source tools the run actually offers (white-box only); empty => hunters reason over the brief alone. */
   readonly sourceToolNames?: readonly string[]
+  /** Live wire / verification executor (full-duplex mode); absent => hunters stay source-only. */
+  readonly executeLiveTool?: HunterLiveExecutor | null
+  /** Live tools the run actually offers (intersected with `HUNTER_LIVE_TOOL_NAMES`). */
+  readonly liveToolNames?: readonly string[]
   readonly spendController?: SpendController | null
   readonly signal?: AbortSignal
   readonly shouldStop?: () => string | null
@@ -203,131 +228,8 @@ export interface MultiLensHuntResult {
   readonly manifestStreamError?: string
 }
 
-const VALID_ORACLES: ReadonlySet<string> = new Set(['authz', 'oob', 'browser', 'redirect', 'state_conservation', 'crypto', 'injection', 'script_proof'])
-const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
 const errText = (err: unknown, max: number): string => (err instanceof Error ? err.message : String(err)).slice(0, max)
 const clip = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, max)}\n[host] truncated ${text.length - max} char(s) (byte guard); request a narrower slice for the rest.`)
-
-// ---- Lead operation normalization (REST / tRPC / GraphQL / Server Actions) ----------------------------------------
-
-/** Canonical lead operation: logical `operationKey` plus the real wire route the focused verifier should drive. */
-export interface HunterLeadOperation {
-  readonly operationKey: string
-  readonly method: string
-  readonly pathTemplate: string
-  readonly origin?: string
-  readonly transport: 'rest' | 'trpc' | 'graphql' | 'next_action'
-}
-
-const HTTP_METHOD_RE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i
-const LOGICAL_OP_RE = /^(trpc|graphql|gql|next[_-]?actions?|server[_-]?actions?)\s*(?::+|\.|\s)\s*(\S.*)$/i
-const GRAPHQL_DOC_RE = /^(query|mutation|subscription)\s*[\s.:]\s*([A-Za-z_][\w.]*)/i
-const TRPC_WIRE_RE = /^(.*?\/trpc)\/([^/?#\s]+)/i
-const GRAPHQL_WIRE_RE = /\/graphql(?:\/|$)/i
-const TRPC_READ_PROC_RE = /(?:^|\.)(?:get|list|find|fetch|read|search|count|all|by|me|whoami|view|show|query)[A-Za-z0-9_]*$/i
-const GQL_ROOT: Readonly<Record<string, string>> = { query: 'Query', mutation: 'Mutation', subscription: 'Subscription' }
-
-const stripQuotes = (raw: string): string => raw.trim().replace(/^[`'"]+|[`'"]+$/g, '').trim()
-const leafOf = (dotted: string): string => (dotted.split('.').pop() ?? dotted).toLowerCase()
-/** First identifier-ish token (`team.delete (mutation)` -> `team.delete`): models often append prose to a key. */
-const headToken = (raw: string): string => raw.trim().split(/[\s(,;]/)[0]!.replace(/[`'".:]+$/, '')
-
-/** Split `https://host/p?q` / `/p?q#f` into origin + bare path (null when it is not a URL or absolute path). */
-function wireTarget(raw: string): { readonly origin?: string; readonly path: string } | null {
-  if (/^https?:\/\//i.test(raw)) {
-    try { const u = new URL(raw); return { origin: u.origin.toLowerCase(), path: u.pathname || '/' } } catch { return null }
-  }
-  if (!raw.startsWith('/')) return null
-  return { path: raw.split('?')[0]!.split('#')[0]! || '/' }
-}
-
-function trpcOperation(proc: string, method: string | undefined, wireBase: string | undefined, origin: string | undefined, routes: readonly GridRoute[]): HunterLeadOperation {
-  const live = routes.find(r => r.pathTemplate === `trpc:${proc}` || TRPC_WIRE_RE.exec(r.pathTemplate)?.[2] === proc)
-  const liveWire = live && TRPC_WIRE_RE.test(live.pathTemplate) ? live.pathTemplate : undefined
-  const base = wireBase ?? routes.map(r => TRPC_WIRE_RE.exec(r.pathTemplate)?.[1]).find(Boolean) ?? '/api/trpc'
-  const m = (method ?? live?.method ?? (TRPC_READ_PROC_RE.test(proc) ? 'GET' : 'POST')).toUpperCase()
-  const o = origin ?? live?.origin
-  return { operationKey: `trpc:${proc}`, method: m, pathTemplate: liveWire ?? `${base}/${proc}`, ...(o ? { origin: o } : {}), transport: 'trpc' }
-}
-
-function graphqlOperation(rawOp: string, endpoint: string | undefined, origin: string | undefined, routes: readonly GridRoute[]): HunterLeadOperation | null {
-  const doc = GRAPHQL_DOC_RE.exec(rawOp)
-  const root = doc ? GQL_ROOT[doc[1]!.toLowerCase()] : undefined
-  const field = doc ? doc[2]! : headToken(rawOp)
-  if (!/^[A-Za-z_][\w.]*$/.test(field)) return null
-  const typed = root ? `${root}.${field}` : field
-  const logical = routes.find(r => r.pathTemplate.startsWith('graphql:') && leafOf(r.pathTemplate.slice(8)) === leafOf(typed) && (!root || r.pathTemplate.slice(8).startsWith(`${root}.`)))
-  const wire = endpoint ?? routes.find(r => GRAPHQL_WIRE_RE.test(r.pathTemplate))?.pathTemplate ?? '/graphql'
-  const o = origin ?? logical?.origin ?? routes.find(r => GRAPHQL_WIRE_RE.test(r.pathTemplate))?.origin
-  return { operationKey: logical?.pathTemplate ?? `graphql:${typed}`, method: 'POST', pathTemplate: normalizePathTemplate(wire), ...(o ? { origin: o } : {}), transport: 'graphql' }
-}
-
-function nextActionOperation(actionId: string, page: string | undefined, origin: string | undefined, routes: readonly GridRoute[]): HunterLeadOperation {
-  const suffix = `#next-action:${actionId.toLowerCase()}`
-  const live = routes.find(r => (r.operationKey ?? '').toLowerCase().endsWith(suffix) || r.pathTemplate.toLowerCase() === `next_action:${actionId.toLowerCase()}`)
-  const livePage = live?.pathTemplate.startsWith('/') ? live.pathTemplate : undefined
-  const o = origin ?? live?.origin
-  return { operationKey: `next_action:${actionId}`, method: 'POST', pathTemplate: normalizePathTemplate(page ?? livePage ?? '/'), ...(o ? { origin: o } : {}), transport: 'next_action' }
-}
-
-/**
- * Normalize one hunter lead's operation (single authoritative path for hunters + sibling re-hunts). Accepts the
- * canonical `operationKey` or, when the model omits / garbles it, `route` / `routeOrAction` / `endpoint` / `method` +
- * `pathTemplate|path|url`, `procedure`, `graphqlOperation`, or `actionId`. Real tRPC / GraphQL / Server-Action paths
- * are preserved and bound to their live (or canonical wire) route; returns null only when no operation is named.
- */
-export function normalizeHunterOperation(item: Readonly<Record<string, unknown>>, routes: readonly GridRoute[] = []): HunterLeadOperation | null {
-  const givenMethod = str(item.method) && HTTP_METHOD_RE.test(str(item.method)!) ? str(item.method)!.toUpperCase() : undefined
-  const givenPath = str(item.pathTemplate) ?? str(item.path) ?? str(item.url)
-  const pathTarget = givenPath ? wireTarget(stripQuotes(givenPath)) : null
-  const origin = str(item.origin)?.toLowerCase() ?? pathTarget?.origin
-  const proc = str(item.procedure) ?? str(item.trpcProcedure)
-  if (proc) return trpcOperation(proc.replace(/^trpc[:.]/i, ''), givenMethod, pathTarget ? TRPC_WIRE_RE.exec(pathTarget.path)?.[1] : undefined, origin, routes)
-  const gqlOp = str(item.graphqlOperation) ?? str(item.operationName)
-  if (gqlOp) { const g = graphqlOperation(gqlOp.replace(/^(?:graphql|gql)[:.]/i, ''), pathTarget?.path, origin, routes); if (g) return g }
-  const actionId = str(item.actionId) ?? str(item.serverAction)
-  if (actionId) return nextActionOperation(actionId.replace(/^(?:next[_-]?action|server[_-]?action)[:.]/i, ''), pathTarget?.path, origin, routes)
-  const candidates = [str(item.operationKey), str(item.route), str(item.routeOrAction), str(item.endpoint)].filter((c): c is string => Boolean(c)).map(stripQuotes)
-  if (givenPath) candidates.push(`${givenMethod ?? ''} ${stripQuotes(givenPath)}`.trim())
-  for (const raw of candidates) {
-    const op = normalizeOperationString(raw, givenMethod, origin, routes)
-    if (op) return op
-  }
-  return null
-}
-
-function normalizeOperationString(raw: string, givenMethod: string | undefined, givenOrigin: string | undefined, routes: readonly GridRoute[]): HunterLeadOperation | null {
-  const logical = LOGICAL_OP_RE.exec(raw)
-  if (logical) {
-    const kind = logical[1]!.toLowerCase(), rest = logical[2]!.trim()
-    if (kind === 'graphql' || kind === 'gql') return graphqlOperation(rest, undefined, givenOrigin, routes)
-    const head = headToken(rest)
-    if (!head) return null
-    return kind === 'trpc' ? trpcOperation(head, givenMethod, undefined, givenOrigin, routes) : nextActionOperation(head, undefined, givenOrigin, routes)
-  }
-  if (GRAPHQL_DOC_RE.test(raw) && !raw.includes('/')) return graphqlOperation(raw, undefined, givenOrigin, routes)
-  const parts = raw.split(/\s+/).filter(Boolean)
-  const method = parts.length >= 2 && HTTP_METHOD_RE.test(parts[0]!) ? parts[0]!.toUpperCase() : givenMethod
-  const methodFirst = parts.length >= 2 && HTTP_METHOD_RE.test(parts[0]!)
-  // `POST api/users` (method-qualified, missing leading slash) is still a route; a bare word never is.
-  const targetRaw = methodFirst ? (/^(?:\/|https?:\/\/)/i.test(parts[1]!) ? parts[1]! : `/${parts[1]!}`) : parts[0] ?? ''
-  const hashIdx = targetRaw.indexOf('#')
-  const target = wireTarget(hashIdx >= 0 ? targetRaw.slice(0, hashIdx) : targetRaw)
-  if (!target) return null
-  const origin = givenOrigin ?? target.origin
-  const trpc = TRPC_WIRE_RE.exec(target.path)
-  if (trpc) return trpcOperation(trpc[2]!, method, trpc[1]!, origin, routes)
-  const trailing = (hashIdx >= 0 ? targetRaw.slice(hashIdx + 1) : parts.slice(methodFirst ? 2 : 1).join(' ')).replace(/^\(|\)$/g, '').trim()
-  if (GRAPHQL_WIRE_RE.test(target.path) && trailing) { const g = graphqlOperation(trailing.replace(/^(?:graphql|gql)[:.]/i, ''), target.path, origin, routes); if (g) return g }
-  if (/^next[_-]?action[:.]/i.test(trailing)) return nextActionOperation(trailing.replace(/^next[_-]?action[:.]/i, ''), target.path, origin, routes)
-  // Bind to the live route regardless of parameter spelling (`{projectId}` / `:id` / `[slug]` / a concrete id).
-  const shape = paramAgnosticPath(target.path)
-  const live = routes.find(r => paramAgnosticPath(r.pathTemplate) === shape && (!method || r.method.toUpperCase() === method))
-  const path = live ? normalizePathTemplate(live.pathTemplate) : normalizePathTemplate(target.path)
-  const m = method ?? live?.method.toUpperCase() ?? 'GET'
-  const o = origin ?? live?.origin
-  return { operationKey: `${m} ${path}`, method: m, pathTemplate: path, ...(o ? { origin: o } : {}), transport: 'rest' }
-}
 
 /** Parse `submit_specialist_leads` actions into leads / observations (shared by hunters and the sibling re-hunter). */
 export function parseHunterLeadActions(
@@ -342,14 +244,15 @@ export function parseHunterLeadActions(
       if (!item || typeof item !== 'object') continue
       seq.n += 1
       const vulnClass = str(item.vulnClass)?.toLowerCase() ?? defaults.vulnClass
+      const wireDossier = parseWireDossier(item.wireDossier, str(item.handlerFileLine))
       const rawOracle = str(item.targetOracle)?.toLowerCase()
-      const targetOracle = (rawOracle && VALID_ORACLES.has(rawOracle) ? rawOracle : defaults.oracle) as LeadOracleKind
-      const handlerFileLine = str(item.handlerFileLine), missingCheck = str(item.missingCheck), summary = str(item.summary)
+      const targetOracle = (rawOracle && VALID_ORACLES.has(rawOracle) ? rawOracle : wireDossier?.suspectedOracle ?? defaults.oracle) as LeadOracleKind
+      const handlerFileLine = str(item.handlerFileLine) ?? wireDossier?.handlerFileLine, missingCheck = str(item.missingCheck), summary = str(item.summary)
       const op = normalizeHunterOperation(item, routes)
       // A lead naming no recognizable operation is retained (never dropped) as a code observation for later rebinding.
       const unboundNote = !op && str(item.operationKey) ? `unbound operation "${str(item.operationKey)!.slice(0, 120)}"` : undefined
       const obsSummary = summary ?? unboundNote
-      const common = { vulnClass, targetOracle, ...(handlerFileLine ? { handlerFileLine } : {}), ...(missingCheck ? { missingCheck } : {}), specialistId: sessionId }
+      const common = { vulnClass, targetOracle, ...(handlerFileLine ? { handlerFileLine } : {}), ...(missingCheck ? { missingCheck } : {}), specialistId: sessionId, ...(wireDossier ? { wireDossier } : {}) }
       if (!op) { observations.push({ id: `obs_${sessionId}_${seq.n}`, ...common, ...(obsSummary ? { summary: obsSummary } : {}) }); continue }
       const reqPersonas = Array.isArray(item.requiredPersonas) ? item.requiredPersonas.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0) : []
       const origin = op.origin ?? defaultOrigin
@@ -365,6 +268,19 @@ export function parseHunterLeadActions(
     }
   }
   return { leads, observations }
+}
+
+/** Full-duplex brief lines: live hands are offered (probe while the handler is hot) + the wire-dossier hand-off contract. */
+function renderLiveBriefLines(toolNames: readonly string[]): string[] {
+  const live = toolNames.filter(t => HUNTER_LIVE_TOOL_NAMES.includes(t))
+  const verdict = live.filter(t => HUNTER_LIVE_VERDICT_TOOLS.has(t))
+  return [
+    ...(live.length > 0 ? [
+      `Live wire / verification tools available (full-duplex): ${live.join(', ')}.`,
+      `When source shows a high-confidence handler (e.g. a missing authz / tenancy guard), probe it live NOW in 3-5 turns while the handler is in context: benign control vs. variant across personas${verdict.length > 0 ? `, then ${verdict.join(' / ')} on the terminal exchange` : ''}. Still submit the lead with submit_specialist_leads (verified or not) so investigators can finish it.`,
+    ] : []),
+    'Attach an optional `wireDossier` to each lead: { handlerFileLine, wireExemplar (method, path, content-type, body shape — never credentials), setupSteps[], suspectedOracle } so the hand-off keeps the exact wire format you found.',
+  ]
 }
 
 function renderHuntBrief(lens: HunterLensConfig, input: MultiLensHuntInput, toolNames: readonly string[]): string {
@@ -390,6 +306,7 @@ function renderHuntBrief(lens: HunterLensConfig, input: MultiLensHuntInput, tool
     `Personas: ${personas || 'anon'}`,
     `Allowed origins: ${input.allowedOrigins.join(', ') || '(none)'}`,
     sourceTools.length > 0 ? `Source tools available: ${sourceTools.join(', ')} (no quota).` : 'No repository source is mounted: reason over the live route directory below.',
+    ...renderLiveBriefLines(toolNames),
     `Live route directory (${routeLines.length} of ${input.routes.length}${omitted > 0 ? `; ${omitted} omitted by the byte guard — use code_graph route_handler / grep_source to reach them` : ''}):`,
     ...(routeLines.length > 0 ? routeLines : ['- (no live routes discovered yet)']),
     ...(extra.length > 0 ? [extra] : []),
@@ -499,9 +416,10 @@ interface HunterSessionLimits {
 async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, toolNames: readonly string[], limits: HunterSessionLimits): Promise<{ leads: ExecutableLeadInput[]; observations: CodeObservation[]; summary: HunterSessionSummary }> {
   const leads: ExecutableLeadInput[] = [], observations: CodeObservation[] = []
   const personas = input.principals.map(p => p.id), seq = { n: 0 }, leadKeys = new Set<string>(), sourceGuard = createSourceCallBudgetState()
-  let turns = 0, sourceCalls = 0, stallRefusals = 0, stallTurns = 0, stopReason: HunterStopReason = 'settled', error: string | undefined, streamError: string | undefined
+  let turns = 0, sourceCalls = 0, liveCalls = 0, liveConfirmations = 0, stallRefusals = 0, stallTurns = 0, stopReason: HunterStopReason = 'settled', error: string | undefined, streamError: string | undefined
   let quiet = 0, quietWindow = effectiveQuietWindow(limits.quietBase, limits.phase), nudged = false
-  const summary = (): HunterSessionSummary => ({ lensId: spec.lensId, turns, sourceCalls, stallRefusals, quietWindow, quietSourceCalls: quiet, leadsEmitted: leads.length, observationsRetained: observations.length, stopReason, ...(error ? { error } : {}), ...(streamError ? { streamError } : {}) })
+  const liveTools = new Set(input.executeLiveTool ? toolNames.filter(t => HUNTER_LIVE_TOOL_NAMES.includes(t)) : [])
+  const summary = (): HunterSessionSummary => ({ lensId: spec.lensId, turns, sourceCalls, stallRefusals, quietWindow, quietSourceCalls: quiet, leadsEmitted: leads.length, observationsRetained: observations.length, ...(liveCalls > 0 ? { liveCalls, liveConfirmations } : {}), stopReason, ...(error ? { error } : {}), ...(streamError ? { streamError } : {}) })
   /** Isolate a streaming sink: a throwing consumer never ends the hunt (first failure is surfaced in the summary). */
   const emit = <T>(sink: ((item: T) => void) | undefined, item: T): void => { if (!sink) return; try { sink(item) } catch (err) { streamError ??= errText(err, 160) } }
   if (!input.turnDriver) { stopReason = 'no_driver'; return { leads, observations, summary: summary() } }
@@ -533,6 +451,15 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
         result = JSON.stringify({ ok: true, accepted: fresh, observations: freshObs, duplicates: parsed.leads.length + parsed.observations.length - fresh - freshObs })
       } else if (action.tool === 'complete') {
         settled = true; result = JSON.stringify({ ok: true, settled: true })
+      } else if (liveTools.has(action.tool)) {
+        // Full-duplex live hands: identical readbacks are legitimate (before / after), so no identical-call refusal; each
+        // call still counts toward the lead-quiet window, and live evidence re-opens identical source reads (Option 7).
+        liveCalls += 1; quiet += 1; progress = true
+        recordSourceBudgetWireProgress(sourceGuard)
+        try { result = await input.executeLiveTool!(spec.sessionId, action) } catch (err) {
+          result = JSON.stringify({ ok: false, errorCode: 'LIVE_TOOL_ERROR', message: errText(err, 160) })
+        }
+        if (HUNTER_LIVE_VERDICT_TOOLS.has(action.tool) && /"(?:verified|confirmed)"\s*:\s*true/.test(result)) { liveConfirmations += 1; quiet = 0; nudged = false }
       } else {
         const slot = consumeSourceCallSlot(sourceGuard, action.tool, sourceCallSignature(action.tool, args))
         if (!slot.allowed) {
@@ -546,7 +473,7 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
         }
       }
       let content = clip(result, MAX_HUNTER_TOOL_RESULT_CHARS)
-      if (!nudged && isSourceCallTool(action.tool) && quiet * 2 >= quietWindow) { nudged = true; content += quietNudge(quiet, quietWindow) }
+      if (!nudged && (isSourceCallTool(action.tool) || liveTools.has(action.tool)) && quiet * 2 >= quietWindow) { nudged = true; content += quietNudge(quiet, quietWindow) }
       messages.push({ role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: args }) })
       messages.push({ role: 'tool', name: callId, content })
     }
@@ -562,12 +489,21 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
 }
 
 /**
+ * Hunter tool allowlist: offered source tools (with a source executor) + offered live wire / verification tools (with
+ * a live executor: full-duplex mode) + `submit_specialist_leads` / `complete` (leads still hand off to investigators).
+ */
+export function resolveHunterToolNames(input: Pick<MultiLensHuntInput, 'executeSourceTool' | 'sourceToolNames' | 'executeLiveTool' | 'liveToolNames'>): string[] {
+  const source = input.executeSourceTool ? (input.sourceToolNames ?? []).filter(t => HUNTER_SOURCE_TOOL_NAMES.includes(t)) : []
+  const live = input.executeLiveTool ? (input.liveToolNames ?? []).filter(t => HUNTER_LIVE_TOOL_NAMES.includes(t)) : []
+  return [...new Set([...source, ...live, ...HUNTER_CONTROL_TOOL_NAMES])]
+}
+
+/**
  * Run the 5 class-agnostic Flash hunters in parallel (deterministic topology manifest always produced). Leads stream
  * through `onLead` as each hunter turn accepts them; the returned result is the complete, de-duplicated record.
  */
 export async function runMultiLensHunters(input: MultiLensHuntInput): Promise<MultiLensHuntResult> {
-  const offeredSource = input.executeSourceTool ? (input.sourceToolNames ?? []).filter(t => HUNTER_SOURCE_TOOL_NAMES.includes(t)) : []
-  const toolNames = [...offeredSource, ...HUNTER_CONTROL_TOOL_NAMES]
+  const toolNames = resolveHunterToolNames(input)
   const lenses = HUNTER_LENSES.filter(l => !input.lenses || input.lenses.includes(l.id))
   const manifestOf = (authzLeads: readonly ExecutableLeadInput[]): DomainTopologyManifest => buildDomainTopologyManifest({ routes: input.routes, principals: input.principals, authzLeads })
   let manifestStreamError: string | undefined
@@ -596,7 +532,6 @@ export async function runMultiLensHunters(input: MultiLensHuntInput): Promise<Mu
 
 // ---- Domain topology (authz lens -> World Builder) -----------------------------------------------------------------
 
-const PARAM_SEGMENT_RE = /^(?:\{[^}]+\}|:[A-Za-z_]\w*|\[[^\]]+\])$/
 const CREDENTIAL_PATH_RE = /(?:api[-_]?keys?|tokens?|credentials?|secrets?|personal[-_]access|service[-_]accounts?)(?:\/|$)/i
 const AUTH_FACTOR_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   ['password', /\/(?:login|signin|sign-in|password)/i], ['totp_2fa', /\/(?:2fa|mfa|totp|otp)/i], ['oauth', /\/(?:oauth|oidc|sso)/i],
@@ -633,7 +568,6 @@ export function buildDomainTopologyManifest(input: { readonly routes: readonly G
 
 const TEST_ONLY_PATH_RE = /(?:^|\/)(?:__tests__|__mocks__|tests?|spec|specs|fixtures?|e2e|cypress|playwright|stories|storybook)\//i
 const TEST_ONLY_FILE_RE = /\.(?:test|spec|stories)\.[cm]?[jt]sx?(?::\d+)?$/i
-const NON_HTTP_OPERATION_RE = /^(?:trpc|graphql|next_action|ws|grpc):/i
 
 export interface ReachabilitySkepticResult {
   readonly kept: readonly ExecutableLeadInput[]
@@ -641,8 +575,6 @@ export interface ReachabilitySkepticResult {
   readonly rebound: number
 }
 
-/** Route identity independent of parameter spelling (`:id`, `{projectId}`, `[slug]` all match one live route). */
-const paramAgnosticPath = (path: string): string => normalizePathTemplate(path).split('/').map(s => (PARAM_SEGMENT_RE.test(s) ? ':p' : s)).join('/')
 
 /** True when the cited handler lives only in test / fixture / story code. */
 export function isTestOnlyHandler(handlerFileLine: string | undefined): boolean {
@@ -721,9 +653,8 @@ export async function reHuntSiblings(input: SiblingReHuntInput): Promise<{ reado
       })
     }
   }
-  const sourceTools = input.executeSourceTool ? (input.sourceToolNames ?? []).filter(n => HUNTER_SOURCE_TOOL_NAMES.includes(n)) : []
-  if (!input.turnDriver || sourceTools.length === 0) return { leads }
-  const toolNames = [...sourceTools, ...HUNTER_CONTROL_TOOL_NAMES]
+  const toolNames = resolveHunterToolNames(input)
+  if (!input.turnDriver || !toolNames.some(isSourceCallTool)) return { leads }
   const brief = [
     `A ${t.kind === 'confirmed' ? 'confirmed finding' : 'live guard quirk'} was observed on ${t.operationKey} (${t.vulnClass}${t.handlerFileLine ? ` at ${t.handlerFileLine}` : ''}).`,
     t.antipattern ? `Antipattern: ${t.antipattern}` : 'Identify the code antipattern responsible first.',

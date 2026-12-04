@@ -4,13 +4,12 @@
  * Verifies:
  *  1. Expanded multi-hop assignment briefs exceed the 1536 B base budget while staying within
  *     the 4 KB with-code budget.
- *  2. `skills.ts` deterministically pre-injects `multihop-chains` for `chain` lane / multi-hop
- *     steps without regressing single-hop M1.4 pre-injection rankings.
+ *  2. (Retired: `skills.ts` multihop-chains pre-injection — the loader was unwired and deleted by Purge D1a.)
  *  3. `assignment-brief.ts` renders `multiHopProofContract` (Attacker-Origin Provenance rule,
  *     <= 18-line Mode-A TS recipe with exact live SDK fields, optional crypto/async note, and
  *     Zero-FP Hardened-Twin rule) for chain/multi-hop briefs within budget, and omits it on
  *     single-hop briefs.
- *  4. Every SDK snippet field name in `src/skills/multihop-chains.md` and `MULTIHOP_MODE_A_TS_RECIPE`
+ *  4. Every SDK snippet field name in `MULTIHOP_MODE_A_TS_RECIPE`
  *     matches live `worker/kovo_verify/kovo_verify.ts`,
  *     `src/server/verify-rpc.ts`, and `compositeProofReceiptSchema` (zero stale field names).
  */
@@ -27,21 +26,9 @@ import {
   type AssignmentBriefMultiHopContract,
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { compositeProofReceiptSchema } from '../src/server/composite-receipt.ts'
-import {
-  MULTIHOP_CHAINS_SKILL,
-  clearSkillsCache,
-  isMultiHopChainAssignment,
-  loadSkill,
-  selectPreInjectionSkills,
-} from '../src/server/runtime/tools/skills.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
-
-// Representative specialist profile skill sets (formerly read from the retired v5–v8 SPECIALIST_PROFILES).
-const BOLA_PROFILE_SKILLS: readonly string[] = ['bola-idor-race', 'source-first-audit', 'false-positive-elimination']
-const AUTH_PROFILE_SKILLS: readonly string[] = ['jwt-session-security', 'auth-oauth-oidc', 'clerk-auth0-oidc', 'false-positive-elimination']
-const PROTOCOL_CACHE_EDGE_PROFILE_SKILLS: readonly string[] = ['cache-smuggling-desync', 'cve-runtime-correlation', 'cors-csrf-cross-origin', 'false-positive-elimination']
 
 // ============================================================================
 // 1. Expanded multi-hop assignment brief budget
@@ -70,62 +57,6 @@ test('multi-hop assignment briefs expand past 1536 B while staying within the <=
   })
   assert.ok(packet.bytes > ASSIGNMENT_BRIEF_MAX_BYTES, 'multi-hop brief with checkpoint + contract exercises >1536 B path')
   assert.ok(packet.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
-})
-
-// ============================================================================
-// 2. Deterministic multihop-chains pre-injection in skills.ts
-// ============================================================================
-
-test('skills.ts deterministically pre-injects multihop-chains for chain lane and multi-hop steps without regressing M1.4', () => {
-  clearSkillsCache()
-  const bolaSkills = BOLA_PROFILE_SKILLS
-  const authSkills = AUTH_PROFILE_SKILLS
-
-  const multiHopCases = [
-    { profileSkills: bolaSkills, lane: 'chain' },
-    { profileSkills: authSkills, missionKind: 'chain' },
-    { profileSkills: authSkills, missionKind: 'chain_step_2' },
-    { profileSkills: bolaSkills, missionKind: 'multihop_chain' },
-    { profileSkills: bolaSkills, category: 'chain' },
-    { profileSkills: bolaSkills, category: 'chain_step' },
-    { profileSkills: bolaSkills, stepSkills: ['chain:tenant-pivot'] },
-    { profileSkills: bolaSkills, hasHopCheckpoint: true },
-    { profileSkills: bolaSkills, hopDepth: 2 },
-    { profileSkills: bolaSkills, title: '3-hop cross-tenant privilege escalation', hypothesis: 'Pivot from Hop 1 token to terminal write.' },
-    { profileSkills: authSkills, title: 'Cross-service pivot via derived capability', hypothesis: 'Mint scoped token.' },
-  ]
-
-  for (const input of multiHopCases) {
-    assert.equal(isMultiHopChainAssignment(input), true, `expected multi-hop match for ${JSON.stringify(input)}`)
-    const skills = selectPreInjectionSkills({ ...input, limit: 2 })
-    assert.ok(skills.some(s => s.name === MULTIHOP_CHAINS_SKILL), `expected multihop-chains for ${JSON.stringify(input)}`)
-    const mh = skills.find(s => s.name === MULTIHOP_CHAINS_SKILL)!
-    assert.ok(mh.excerpt.includes('ctx.seal_capability'))
-    assert.ok(mh.excerpt.includes('ctx.prove_composite'))
-    assert.ok(mh.excerpt.includes('CompositeProofReceipt'))
-  }
-
-  // Single-hop M1.4 rankings must remain untouched.
-  const singleHop = selectPreInjectionSkills({
-    profileSkills: PROTOCOL_CACHE_EDGE_PROFILE_SKILLS,
-    techTags: ['cdn'],
-    sinkKind: 'redirect',
-    title: 'Cache deception on authenticated route',
-    limit: 2,
-  })
-  assert.ok(singleHop.some(s => s.name === 'cache-smuggling-desync'))
-  assert.equal(singleHop.some(s => s.name === MULTIHOP_CHAINS_SKILL), false)
-
-  // Bare "chain" word in generic single-hop det_lead stays single-hop.
-  assert.equal(
-    isMultiHopChainAssignment({
-      profileSkills: bolaSkills,
-      category: 'broken-access-control',
-      title: 'det_lead upgrade GET /api/v1/orders/:id',
-      hypothesis: 'Confirm BOLA and chain it if possible.',
-    }),
-    false,
-  )
 })
 
 // ============================================================================
@@ -199,11 +130,9 @@ test('assignment-brief renders Mode-A prove_composite contract and Attacker-Orig
 // 4. Schema & live SDK signature alignment + zero contamination
 // ============================================================================
 
-test('multihop-chains.md and Mode-A recipe match live kovo_verify.ts, verify-rpc.ts, and compositeProofReceiptSchema', () => {
-  clearSkillsCache()
-  const playbook = loadSkill(MULTIHOP_CHAINS_SKILL)?.content ?? ''
-  assert.ok(playbook.length > 0)
-
+test('Mode-A recipe SDK surface matches live kovo_verify.ts, verify-rpc.ts, and compositeProofReceiptSchema', () => {
+  // The multihop-chains.md prose arm was retired with the unwired skills.ts loader (Purge D1a); the doc's
+  // ctx.* / seal-kind accuracy stays pinned by tests/v8-seam2-docs-mock-exec.test.ts and v8-sdk-strict-camel.
   const tsSdk = readFileSync(resolve(REPO_ROOT, 'worker/kovo_verify/kovo_verify.ts'), 'utf8')
   const moveLedger = loadRepoMoveLedger(REPO_ROOT)
   const verifyRpc = readFileSync(resolve(REPO_ROOT, resolveCanonicalPath('src/server/verify-rpc.ts', moveLedger)), 'utf8')
@@ -216,12 +145,7 @@ test('multihop-chains.md and Mode-A recipe match live kovo_verify.ts, verify-rpc
   const verifyRpcSurface = `${verifyRpc}\n${verifySupport}`
   const compositeSrc = readFileSync(resolve(REPO_ROOT, 'src/server/composite-receipt.ts'), 'utf8')
 
-  // Stale/non-existent field names must NEVER appear in the playbook.
-  for (const stale of ['fromExchangeId', 'rawValue']) {
-    assert.equal(playbook.includes(stale), false, `stale field ${stale} must not appear in multihop-chains.md`)
-  }
-
-  // Every TS SDK method taught in multihop-chains.md must exist verbatim in kovo_verify.ts.
+  // Every Mode-A TS SDK method must exist verbatim in kovo_verify.ts.
   for (const method of [
     'seal_capability',
     'http_send',
@@ -230,11 +154,10 @@ test('multihop-chains.md and Mode-A recipe match live kovo_verify.ts, verify-rpc
     'await_async',
     'prove_composite',
   ] as const) {
-    assert.ok(playbook.includes(`ctx.${method}`), `multihop-chains.md missing ctx.${method}`)
     assert.ok(tsSdk.includes(`${method}(`), `kovo_verify.ts missing method ${method}`)
   }
 
-  // Every TS SDK input/output field taught in multihop-chains.md must exist verbatim in kovo_verify.ts + verify-rpc.ts.
+  // Every Mode-A TS SDK input/output field must exist verbatim in kovo_verify.ts + verify-rpc.ts.
   const tsSdkFields = [
     'hopReceiptId',
     'slot',
@@ -252,12 +175,11 @@ test('multihop-chains.md and Mode-A recipe match live kovo_verify.ts, verify-rpc
     'correlationId',
   ] as const
   for (const field of tsSdkFields) {
-    assert.ok(playbook.includes(field), `multihop-chains.md missing live field ${field}`)
     assert.ok(tsSdk.includes(field), `kovo_verify.ts missing field ${field}`)
     assert.ok(verifyRpcSurface.includes(field), `verify-rpc.ts / verify-support.ts missing field ${field}`)
   }
 
-  // Every CompositeProofReceipt field taught in multihop-chains.md must exist in composite-receipt.ts.
+  // Every Mode-A CompositeProofReceipt field must exist in composite-receipt.ts.
   for (const receiptField of [
     'chainId',
     'terminalVulnClass',
@@ -271,7 +193,6 @@ test('multihop-chains.md and Mode-A recipe match live kovo_verify.ts, verify-rpc
     'terminalHopId',
     'claimedImpact',
   ]) {
-    assert.ok(playbook.includes(receiptField), `multihop-chains.md missing receipt field ${receiptField}`)
     assert.ok(compositeSrc.includes(receiptField), `composite-receipt.ts missing receipt field ${receiptField}`)
   }
 

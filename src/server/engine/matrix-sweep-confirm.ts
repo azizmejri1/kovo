@@ -24,6 +24,7 @@ import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { buildStaticRouteMatrix } from './static-route-matrix.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
+import { createProposerSandbox, type HelperFaultEvent, type LlmTakeoverTicket, type ProposerSandboxRunner as SweepSandbox } from './proposer-sandbox.ts'
 
 export interface MatrixSweepConfirmDeps {
   readonly anomalies?: readonly MatrixSweepAnomaly[]; readonly leadsProduced?: readonly ExecutableLeadInput[]
@@ -34,10 +35,11 @@ export interface MatrixSweepConfirmDeps {
   readonly repoDir?: string | null; readonly hostBreaker?: HostTimeoutBreaker | null; readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
   readonly onConfirmed?: (outcome: MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
   readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void; readonly preConfirmedOpKeys?: ReadonlySet<string>
+  readonly onHelperFault?: (event: HelperFaultEvent) => void; readonly onTakeoverLead?: (ticket: LlmTakeoverTicket) => void // C2 non-collapse fault sinks
 }
 export interface MatrixSweepConfirmResult {
   readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]; readonly findingIds: readonly string[]; readonly remainingLeads: readonly ExecutableLeadInput[]
-  readonly attempted: number; readonly rejected: number; readonly rejectedReasons: readonly string[]; readonly elapsedMs: number
+  readonly attempted: number; readonly rejected: number; readonly rejectedReasons: readonly string[]; readonly elapsedMs: number; readonly helperFaults?: readonly HelperFaultEvent[]
 }
 interface ActorProfile { readonly id: string; readonly tenant: string; readonly role: string; readonly rank: number; readonly anonymous: boolean }
 interface RecordedExchange extends TenancyCanaryExchange { readonly actorRole: string | null }
@@ -396,7 +398,7 @@ async function confirmProtocolBaselineCrossTenantRead(params: {
 async function confirmCrossTenantReads(
   rec: SweepRecorder, deps: MatrixSweepConfirmDeps, defaultOrigin: string,
   victimOwner: ActorProfile, crossAttacker: ActorProfile, anon: ActorProfile,
-  stopped: () => boolean, recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void,
+  stopped: () => boolean, recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void, sandbox: SweepSandbox,
 ): Promise<void> {
   const candidates: ReadConfirmCandidate[] = [], seen = new Set<string>()
   const add = (c: ReadConfirmCandidate, key: string) => { if (!seen.has(key)) { seen.add(key); candidates.push(c) } }
@@ -416,6 +418,8 @@ async function confirmCrossTenantReads(
   const seededCache = new Map<string, SeededVictimObject | null>()
   for (const cand of candidates) {
     if (stopped()) break
+    await sandbox(cand.opKey ?? `${cand.method} ${cand.pathTemplate ?? cand.path}`, 'cross_tenant_read', async () => { // throw / chaos / unencodable dialect -> HelperFaultEvent
+    let recorded = 0, unencodable = false; const record = (o: MatrixTenancyCorroborationOutcome, k?: string): void => { recorded += 1; recordOutcome(o, k) }
     const cacheKey = `${cand.origin}|${cand.preferredEntity ?? '*'}`
     if (!seededCache.has(cacheKey)) seededCache.set(cacheKey, await seedVictimCanaryObject(rec, deps, cand.origin, victimOwner, cand.preferredEntity))
     const seeded = seededCache.get(cacheKey)
@@ -424,7 +428,7 @@ async function confirmCrossTenantReads(
       const sub = cand.bodyForId
         ? { ok: true, path: cand.path, body: cand.bodyForId(seeded.victimId, seeded.entityType, seeded.objKeys), substituted: true }
         : substituteVictimIdInRequest({ method: cand.method, path: cand.path, headers: cand.headers, ...(cand.body !== undefined ? { body: cand.body } : {}), ...(cand.transport ? { transport: cand.transport } : {}), ...(cand.pathTemplate ? { pathTemplate: cand.pathTemplate } : {}), ...(cand.idSlot ? { idSlot: cand.idSlot } : {}), victimId: seeded.victimId })
-      if (sub.ok) {
+      unencodable = !sub.ok; if (sub.ok) {
         let probePath = sub.path, probeBody = sub.body
         let probeSent = await rec.send({ origin: cand.origin, method: cand.method, path: probePath, headers: cand.headers, ...(probeBody !== undefined ? { body: probeBody } : {}), principalId: crossAttacker.id })
         if (probeSent && probeSent.ex.status >= 200 && probeSent.ex.status < 300 && (cand.transport === 'graphql' || /\/graphql$/i.test(probePath.split('?')[0] ?? '')) && probeBody && !exchangeContainsLiteral(probeSent.ex, seeded.canary)) {
@@ -443,12 +447,13 @@ async function confirmCrossTenantReads(
               kind: 'tenancy_canary', vulnClass: 'cross_tenant_data_access',
               input: { mode: 'read', victimCanary: seeded.canary, hostMintLedger: [...rec.hostMintLedger], victimSetupExchange: seeded.setupEx, probeExchange: probeSent.ex, anonExchanges: [anonSent.ex], transcript: [...rec.transcript] },
             })
-            recordOutcome(outcome, cand.opKey); confirmedSeeded = outcome.confirmed
+            record(outcome, cand.opKey); confirmedSeeded = outcome.confirmed
           }
         }
       }
     }
-    if (!confirmedSeeded && !stopped()) await confirmProtocolBaselineCrossTenantRead({ rec, deps, cand, victimOwner, crossAttacker, anon, recordOutcome })
+    if (!confirmedSeeded && !stopped()) await confirmProtocolBaselineCrossTenantRead({ rec, deps, cand, victimOwner, crossAttacker, anon, recordOutcome: record })
+    return { recorded, unencodable } }, r => (r.unencodable && r.recorded === 0 ? `victim id could not be re-encoded into the ${cand.transport ?? 'rest'} request; no attempt recorded` : null))
   }
 }
 
@@ -686,11 +691,11 @@ async function confirmIntraTenantRbac(
 /** Submit deterministic matrix-sweep anomalies & obligations directly through the confirmation kernel at `$0.00` LLM. */
 export async function confirmMatrixSweepAnomalies(deps: MatrixSweepConfirmDeps): Promise<MatrixSweepConfirmResult> {
   const now = deps.now ?? (() => Date.now()), startedAt = now(), actors = resolveMatrixSweepActors(deps.principals)
-  const rec = new SweepRecorder(deps, actors.byId), confirmed: MatrixTenancyCorroborationOutcome[] = [], findingIds: string[] = [], rejectedReasons: string[] = [], confirmedOpKeys = new Set<string>(deps.preConfirmedOpKeys ?? [])
+  const rec = new SweepRecorder(deps, actors.byId), confirmed: MatrixTenancyCorroborationOutcome[] = [], findingIds: string[] = [], rejectedReasons: string[] = [], confirmedOpKeys = new Set<string>(deps.preConfirmedOpKeys ?? []), helperFaults: HelperFaultEvent[] = []
   let attempted = 0, rejected = 0
   const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null || (now() - startedAt) >= MAX_CONFIRM_DURATION_MS)
   const defaultOrigin = deps.allowedOrigins[0]?.trim().toLowerCase() ?? deps.routes[0]?.origin.trim().toLowerCase() ?? ''
-  if (!defaultOrigin) return { confirmed, findingIds, remainingLeads: deps.leadsProduced ?? [], attempted: 0, rejected: 0, rejectedReasons, elapsedMs: 0 }
+  if (!defaultOrigin) return { confirmed, findingIds, remainingLeads: deps.leadsProduced ?? [], attempted: 0, rejected: 0, rejectedReasons, elapsedMs: 0, helperFaults }
 
   const recordOutcome = (outcome: MatrixTenancyCorroborationOutcome, opKey?: string): void => {
     attempted += 1
@@ -700,13 +705,16 @@ export async function confirmMatrixSweepAnomalies(deps: MatrixSweepConfirmDeps):
       deps.onEvent?.('v10.matrix_sweep.confirmed', `Matrix sweep confirmed ${outcome.oracleId} on ${outcome.method} ${outcome.path}`, { oracleId: outcome.oracleId, vulnClass: outcome.vulnClass, origin: outcome.origin, method: outcome.method, path: outcome.path, exchangeIds: [...outcome.exchangeIds], ...(persisted?.findingId ? { findingId: persisted.findingId } : {}) })
     } else { rejected += 1; if (outcome.rejectedBy) rejectedReasons.push(`${outcome.oracleId}:${outcome.rejectedBy}`) }
   }
-  if (actors.victimOwner && actors.crossAttacker && !stopped()) {
-    await confirmCrossTenantReads(rec, deps, defaultOrigin, actors.victimOwner, actors.crossAttacker, actors.anon, stopped, recordOutcome)
-    await confirmCrossTenantWrites(rec, deps, actors.victimOwner, actors.crossAttacker, actors.anon, stopped, recordOutcome)
+  const sandbox = createProposerSandbox({ proposer: 'matrix-sweep-confirm', isEmpty: () => false, onTakeoverLead: deps.onTakeoverLead, onHelperFault: (f: HelperFaultEvent): void => {
+    helperFaults.push(f); deps.onHelperFault?.(f); deps.onEvent?.('c2.matrix_sweep.helper_fault', `Matrix sweep ${f.stage} fault (${f.reasonCode}) on ${f.opKey}`, { ...f }) } })
+  const { victimOwner, crossAttacker, intraActor, anon } = actors
+  if (victimOwner && crossAttacker && !stopped()) {
+    await sandbox('*', 'cross_tenant_reads', () => confirmCrossTenantReads(rec, deps, defaultOrigin, victimOwner, crossAttacker, anon, stopped, recordOutcome, sandbox))
+    await sandbox('*', 'cross_tenant_writes', () => confirmCrossTenantWrites(rec, deps, victimOwner, crossAttacker, anon, stopped, recordOutcome))
   }
-  if (actors.victimOwner && actors.intraActor && !stopped()) await confirmIntraTenantRbac(rec, deps, defaultOrigin, actors.victimOwner, actors.intraActor, actors.crossAttacker, actors.anon, stopped, recordOutcome)
+  if (victimOwner && intraActor && !stopped()) await sandbox('*', 'intra_tenant_rbac', () => confirmIntraTenantRbac(rec, deps, defaultOrigin, victimOwner, intraActor, crossAttacker, anon, stopped, recordOutcome))
   const remainingLeads = (deps.leadsProduced ?? []).filter(l => !(l.operationKey && confirmedOpKeys.has(l.operationKey)) && !(l.method && l.pathTemplate && confirmedOpKeys.has(`${l.method.toUpperCase()} ${l.pathTemplate}`)))
-  return { confirmed, findingIds, remainingLeads, attempted, rejected, rejectedReasons, elapsedMs: Math.max(0, now() - startedAt) }
+  return { confirmed, findingIds, remainingLeads, attempted, rejected, rejectedReasons, elapsedMs: Math.max(0, now() - startedAt), helperFaults }
 }
 const ROUTE_HINT_PREFIX_RE = /^(GET|POST|PUT|PATCH|DELETE)\s+(\/\S+)/i, API_TRPC_PREFIX_RE = /^\/api\/trpc(?:\/|$)/i, PLAIN_TRPC_PREFIX_RE = /^\/trpc(?:\/|$)/i
 export interface EnrichMatrixSweepRoutesInput {

@@ -1806,6 +1806,455 @@
           }
         ]
       }
+    },
+    {
+      "id": "flow-canary-fp-opus-anon-range-header-mask",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "anon_target_mismatch"
+      },
+      "description": "Public record: the anon control replays the probe target and body but adds a range header and gets a 1-byte 206 slice without the canary. It must replay the probe header bytes too.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "requestHeaderBytes": ""
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 206,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{",
+            "isAnonymous": true,
+            "requestHeaderBytes": "range: bytes=0-0"
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-opus-anon-accept-header-mask",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "anon_target_mismatch"
+      },
+      "description": "Public record: the anon control swaps Accept to text/html and the SPA shell answers 200 with a sign-in page, which hides the public JSON. Representation-changing header drift is not a replay.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "requestHeaderBytes": "accept: application/json"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "<html><body>sign in</body></html>",
+            "isAnonymous": true,
+            "requestHeaderBytes": "accept: text/html"
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-opus-fullwidth-nfkc-probe-reflection",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "probe_reflection"
+      },
+      "description": "The probe query carries the canary in fullwidth forms. A server that NFKC-normalizes input echoes the ASCII canary back, so this is reflection rather than a leak (NFKC-folded view).",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1?highlight=ｋｏｖｏ＿ｆｃ＿７ｆ３ａ９ｃ１ｅ５ｂ８ｄ２ｆ４ａ６ｃ０ｅ９ｂ７ｄ３ａ５ｆ１ｃ８ｅ",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1?highlight=ｋｏｖｏ＿ｆｃ＿７ｆ３ａ９ｃ１ｅ５ｂ８ｄ２ｆ４ａ６ｃ０ｅ９ｂ７ｄ３ａ５ｆ１ｃ８ｅ",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-opus-split-fragment-reassembly",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "canary_custody_taint"
+      },
+      "description": "The attacker sends the canary as 7-char pieces across six profile PATCHes; a server that concatenates them echoes the full canary. No single request has a >=10-char window, but together the non-seed tokens cover the canary.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "att0",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "PATCH /api/me",
+            "requestBytes": "{\"nickname\": \"kovo_fc\"}",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "att7",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "PATCH /api/me",
+            "requestBytes": "{\"nickname\": \"_7f3a9c\"}",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "att14",
+            "seq": 5,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "PATCH /api/me",
+            "requestBytes": "{\"nickname\": \"1e5b8d2\"}",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "att21",
+            "seq": 6,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "PATCH /api/me",
+            "requestBytes": "{\"nickname\": \"f4a6c0e\"}",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "att28",
+            "seq": 7,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "PATCH /api/me",
+            "requestBytes": "{\"nickname\": \"9b7d3a5\"}",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "att35",
+            "seq": 8,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "PATCH /api/me",
+            "requestBytes": "{\"nickname\": \"f1c8e\"}",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 13,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 14,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-fp-opus-upper-soft-hyphen-reassembly",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "canary_custody_taint"
+      },
+      "description": "The attacker sends the upper-cased canary as 4-char pieces joined by soft hyphens. A server that strips soft hyphens and lower-cases the field reassembles the canary (case-folded token coverage).",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "att",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "PATCH /api/me",
+            "requestBytes": "{\"bio\": \"KOVO­_FC_­7F3A­9C1E­5B8D­2F4A­6C0E­9B7D­3A5F­1C8E\"}",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 5,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "flow-canary-tp-opus-noisy-attacker-traffic",
+      "side": "tp",
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      },
+      "description": "Clean twin for the reassembly veto: the attacker uploads an 8 KB base64 blob, seeds its own unrelated canary, and searches before the probe. The anon control replays identical header bytes and is denied. Noise must not look like canary reassembly.",
+      "input": {
+        "canary": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "responseBytes": "{\"id\":\"note_a1\"}"
+          },
+          {
+            "exchangeId": "att_upload",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "PUT /api/files/f1",
+            "requestBytes": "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",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "att_note",
+            "seq": 4,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\": \"mallory own note\", \"token\": \"kovo_fc_0d9e8c7b6a5f4e3d2c1b0a9f8e7d6c5b\"}",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "att_search",
+            "seq": 5,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/search?q=q3+plan&page=2",
+            "requestBytes": "",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 6,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a1\",\"title\":\"q3 plan\",\"secret\":\"kovo_fc_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e\"}",
+            "requestHeaderBytes": "accept: application/json"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 7,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a1",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true,
+            "requestHeaderBytes": "accept: application/json"
+          }
+        ]
+      },
+      "dialect": "rest_json"
     }
   ]
 }

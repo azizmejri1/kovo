@@ -1,13 +1,9 @@
 /**
- * Council Option C Move 5: byte-level, dialect-free `flow-canary` kernel oracle (pure, synchronous, fail-closed).
- *
- * Confirms a cross-tenant read only when a host-minted, high-entropy canary flows victim seed request bytes ->
- * attacker probe response bytes under host-attested custody (`mintLedger`, `factLog`, principal/tenant, `seq`).
- * Every check is a byte-substring test over recorded bytes: no protocol codec and no structured-body parse,
- * so the verdict is identical across REST, tRPC superjson, GraphQL, RSC Flight, XML, HTML and decoded binary.
+ * Council Option C Move 5 `flow-canary` oracle (pure, sync, fail-closed): a host-minted canary must flow victim seed
+ * request bytes -> cross-tenant probe response bytes under attested custody. Byte-substring tests only (no codec/parse).
  */
 
-/** Recorded bytes: a `Uint8Array` (read as latin1 bytes) or text (ASCII needles match its UTF-8 bytes 1:1). */
+/** `Uint8Array` (read as latin1) or text. */
 export type FlowBytes = string | Uint8Array
 
 export interface FlowCanaryMint {
@@ -18,7 +14,7 @@ export interface FlowCanaryMint {
   readonly seq: number
 }
 
-/** Host-flagged explicit share / grant / visibility mutation (`target`: grantee id, `public`/`*`, or `null` = unresolved). */
+/** Host-flagged share/grant (`target`: grantee, `public`/`*`, or `null` = unresolved). */
 export interface FlowCanaryShareGrant {
   readonly target: string | null
 }
@@ -30,11 +26,10 @@ export interface FlowCanaryFact {
   readonly tenantId: string | null
   readonly isAnonymous?: boolean
   readonly status: number
-  /** `<METHOD> <path-and-query>` as sent (header-free, credential-free). */
+  /** `<METHOD> <path-and-query>` */
   readonly requestTarget: string
-  /** Non-credential request header bytes (scanned by the reflection / custody vetoes). */
+  /** Non-credential header bytes. */
   readonly requestHeaderBytes?: FlowBytes
-  /** Request body bytes. */
   readonly requestBytes: FlowBytes
   readonly responseBytes: FlowBytes
   readonly shareGrant?: FlowCanaryShareGrant
@@ -66,7 +61,7 @@ export interface FlowCanaryVerdict {
   readonly missingFact: FlowCanaryMissingFact | null
   readonly rejectedBy: FlowCanaryReasonCode | null
   readonly reason: string
-  /** Offending / proving exchange (veto witness on reject, probe on confirm). */
+  /** Veto witness on reject, probe on confirm. */
   readonly witnessExchangeId: string | null
 }
 
@@ -100,7 +95,7 @@ const cp = (h: string, radix: number): string => {
   const n = parseInt(h, radix)
   return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ''
 }
-/** Percent / `\u` / `\x` / HTML-entity decoded view (up to 3 rounds, so double encoding is unwrapped). */
+/** Percent / `\u` / `\x` / HTML-entity decode, 3 rounds. */
 function decoded(s: string): string {
   let cur = s
   for (let i = 0; i < 3; i++) {
@@ -122,7 +117,7 @@ function b64(b: readonly number[]): string {
   return s
 }
 
-/** Lower-cased encoded forms of `v`: raw, hex, utf16le, utf16be, and offset-stable base64 / base64url cores. */
+/** Lower-cased raw, hex, utf16le/be and offset-stable base64(url) cores of `v`. */
 function forms(v: string): string[] {
   const codes = [...v].map(ch => ch.charCodeAt(0))
   const out = [v, codes.map(c => HEX[c >> 4] + HEX[c & 15]).join(''),
@@ -134,20 +129,28 @@ function forms(v: string): string[] {
   return out.map(f => f.toLowerCase())
 }
 
-/** Needle sets: the full canary's forms, and the forms of every contiguous `ECHO_WINDOW`-char substring. */
+/** Forms of the full canary and of every `ECHO_WINDOW`-char substring. */
 function needles(canary: string): { full: readonly string[]; windowed: readonly string[] } {
   const windowed = new Set<string>()
   for (let i = 0; i + ECHO_WINDOW <= canary.length; i++) for (const f of forms(canary.slice(i, i + ECHO_WINDOW))) windowed.add(f)
   return { full: forms(canary), windowed: [...windowed] }
 }
 
-const carries = (hay: string, set: readonly string[]): boolean => {
-  const raw = hay.toLowerCase()
-  const dec = decoded(hay).toLowerCase()
-  return set.some(n => raw.includes(n) || dec.includes(n))
+/** Lower-cased raw, decoded and NFKC-folded (also latin1 re-read as UTF-8) views. */
+const view = (h: string): string => {
+  const d = decoded(h)
+  const u = /[^\0-\xff]/.test(d) ? '' : new TextDecoder().decode(Uint8Array.from(d, ch => ch.charCodeAt(0)))
+  return `${h}\0${d}\0${d.normalize('NFKC')}\0${u.normalize('NFKC')}`.toLowerCase()
+}
+const carries = (hay: string, set: readonly string[]): boolean => { const v = view(hay); return set.some(n => v.includes(n)) }
+
+/** Marks canary spans equal to a >=3-char alnum token; true once <=1/8 unmarked (split / junk-strip echo). */
+function cover(c: string, v: string, hit: boolean[]): boolean {
+  for (const t of v.split(/[^a-z0-9]+/)) for (let i = t.length > 2 ? c.indexOf(t) : -1; i >= 0; i = c.indexOf(t, i + 1)) hit.fill(true, i, i + t.length)
+  return hit.filter(x => !x).length * 8 <= c.length
 }
 
-interface Rec { readonly f: FlowCanaryFact; readonly req: string; readonly res: string; readonly body: string }
+interface Rec { readonly f: FlowCanaryFact; readonly req: string; readonly res: string; readonly body: string; readonly hdr: string }
 
 function verdict(code: FlowCanaryReasonCode, reason: string, witness: string | null, missing: FlowCanaryMissingFact | null = null): FlowCanaryVerdict {
   const confirmed = code === 'confirmed'
@@ -166,67 +169,67 @@ function index(log: unknown): Map<string, Rec> | FlowCanaryVerdict {
     const ok = f && typeof f === 'object' && typeof f.exchangeId === 'string' && f.exchangeId.length > 0 && Number.isSafeInteger(f.seq)
       && f.seq >= 0 && typeof f.principalId === 'string' && (f.tenantId == null || typeof f.tenantId === 'string')
       && Number.isInteger(f.status) && typeof f.requestTarget === 'string'
-    if (!ok) return verdict('malformed_input', 'factLog entry is not a well-formed custody record', null)
+    if (!ok) return verdict('malformed_input', 'malformed factLog entry', null)
     const body = bin(f.requestBytes)
     const hdr = f.requestHeaderBytes === undefined ? '' : bin(f.requestHeaderBytes)
     const res = bin(f.responseBytes)
-    if (body === null || hdr === null || res === null) return verdict('input_over_cap', 'exchange bytes malformed or over cap', f.exchangeId)
-    if (byId.has(f.exchangeId) || seqs.has(f.seq)) return verdict('duplicate_exchange', 'duplicate exchangeId or seq in factLog', f.exchangeId)
-    byId.set(f.exchangeId, { f, req: `${f.requestTarget}\n${hdr}\n${body}`, res, body })
+    if (body === null || hdr === null || res === null) return verdict('input_over_cap', 'bytes malformed or over cap', f.exchangeId)
+    if (byId.has(f.exchangeId) || seqs.has(f.seq)) return verdict('duplicate_exchange', 'duplicate exchangeId or seq', f.exchangeId)
+    byId.set(f.exchangeId, { f, req: `${f.requestTarget}\n${hdr}\n${body}`, res, body, hdr })
     seqs.add(f.seq)
   }
   return byId
 }
 
-/** Evaluate the byte-level flow-canary proof. Every predicate is required; any gap rejects with a typed `reasonCode`. */
+/** Every predicate is required; any gap rejects with a typed `reasonCode`. */
 export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
   if (!input || typeof input !== 'object' || typeof input.canary !== 'string' || !(input.mintLedger instanceof Map)) {
-    return verdict('malformed_input', 'input requires a canary string and a mintLedger Map', null)
+    return verdict('malformed_input', 'needs canary string + mintLedger Map', null)
   }
   const { canary } = input
   const mint = input.mintLedger.get(canary)
   if (!mint) return verdict('canary_unminted', 'canary was never host-minted', null, 'mint')
-  if (mint.value !== canary) return verdict('ledger_value_mismatch', 'ledger record value differs from its key', null, 'mint')
+  if (mint.value !== canary) return verdict('ledger_value_mismatch', 'ledger value differs from key', null, 'mint')
   if (mint.purpose !== 'tenancy_seed') return verdict('canary_wrong_purpose', `mint purpose '${String(mint.purpose)}' is not tenancy_seed`, null)
   if (!CANARY_RE.test(canary) || new Set(canary).size < MIN_DISTINCT_CHARS || !Number.isSafeInteger(mint.seq)) {
-    return verdict('canary_low_entropy', 'canary is not a >=20-char high-entropy URL/JSON-safe token', null)
+    return verdict('canary_low_entropy', 'canary is not a high-entropy token', null)
   }
   const idx = index(input.factLog)
   if (!(idx instanceof Map)) return idx
   const seedR = idx.get(input.seedExchangeId)
   const probeR = idx.get(input.probeExchangeId)
   const anonR = idx.get(input.anonControlExchangeId)
-  if (!seedR) return verdict('exchange_missing', 'seed exchange absent from factLog', null, 'seed')
-  if (!probeR) return verdict('exchange_missing', 'probe exchange absent from factLog', null, 'probe')
-  if (!anonR) return verdict('exchange_missing', 'anon control exchange absent from factLog', null, 'anon_control')
+  if (!seedR) return verdict('exchange_missing', 'seed absent', null, 'seed')
+  if (!probeR) return verdict('exchange_missing', 'probe absent', null, 'probe')
+  if (!anonR) return verdict('exchange_missing', 'anon control absent', null, 'anon_control')
   const seed = seedR.f
   const probe = probeR.f
   const anon = anonR.f
   if (seedR === probeR || seedR === anonR || probeR === anonR) return verdict('duplicate_exchange', 'seed/probe/anon must be distinct', probe.exchangeId)
   if (!(mint.seq < seed.seq && seed.seq < probe.seq && seed.seq < anon.seq)) {
-    return verdict('seq_order', 'requires mint.seq < seed.seq < probe.seq and seed.seq < anon.seq', probe.exchangeId)
+    return verdict('seq_order', 'needs mint < seed < probe, seed < anon', probe.exchangeId)
   }
   const owner = norm(mint.ownerPrincipalId)
   const seedTenant = norm(seed.tenantId)
   const probeTenant = norm(probe.tenantId)
   const probePrincipal = norm(probe.principalId)
-  if (!owner || owner === probePrincipal) return verdict('attacker_minted_canary', 'canary minted for the probing principal', probe.exchangeId)
+  if (!owner || owner === probePrincipal) return verdict('attacker_minted_canary', 'canary minted for the prober', probe.exchangeId)
   if (norm(seed.principalId) !== owner || (mint.ownerTenantId !== undefined && norm(mint.ownerTenantId) !== seedTenant)) {
-    return verdict('seed_principal_mismatch', 'seed was not sent by the mint owner', seed.exchangeId)
+    return verdict('seed_principal_mismatch', 'seed not sent by mint owner', seed.exchangeId)
   }
   if (seed.status < 200 || seed.status > 299) return verdict('seed_not_2xx', `seed status ${seed.status} is not 2xx`, seed.exchangeId)
-  if (!seedTenant || !probeTenant) return verdict('tenant_missing', 'seed and probe tenants must both be attested', probe.exchangeId)
+  if (!seedTenant || !probeTenant) return verdict('tenant_missing', 'seed/probe tenant unattested', probe.exchangeId)
   if (seedTenant === probeTenant) return verdict('same_tenant', 'probe tenant equals seed tenant', probe.exchangeId)
-  if (isAnon(probe)) return verdict('probe_anonymous', 'probe must be an authenticated cross-tenant principal', probe.exchangeId)
-  if (probePrincipal === owner) return verdict('same_principal', 'probe principal equals the seed principal', probe.exchangeId)
+  if (isAnon(probe)) return verdict('probe_anonymous', 'probe is anonymous', probe.exchangeId)
+  if (probePrincipal === owner) return verdict('same_principal', 'probe principal is seed principal', probe.exchangeId)
   if (probe.status < 200 || probe.status > 299) return verdict('probe_not_2xx', `probe status ${probe.status} is not 2xx`, probe.exchangeId)
-  if (!isAnon(anon) || norm(anon.tenantId)) return verdict('anon_not_anonymous', 'anon control is not unauthenticated', anon.exchangeId)
-  if (!`${seed.requestTarget}\n${seedR.body}`.includes(canary)) return verdict('seed_lacks_canary', 'seed request bytes lack the canary', seed.exchangeId)
-  if (!probeR.res.includes(canary)) return verdict('probe_lacks_canary', 'probe response bytes lack the canary', probe.exchangeId)
+  if (!isAnon(anon) || norm(anon.tenantId)) return verdict('anon_not_anonymous', 'anon control is authenticated', anon.exchangeId)
+  if (!`${seed.requestTarget}\n${seedR.body}`.includes(canary)) return verdict('seed_lacks_canary', 'seed lacks canary', seed.exchangeId)
+  if (!probeR.res.includes(canary)) return verdict('probe_lacks_canary', 'probe response lacks canary', probe.exchangeId)
 
   const { full, windowed } = needles(canary)
   if (carries(probeR.req, windowed)) {
-    return verdict('probe_reflection', 'probe request carries the canary (or an encoding / >=10-char fragment)', probe.exchangeId)
+    return verdict('probe_reflection', 'probe request carries the canary', probe.exchangeId)
   }
   const ordered = [...idx.values()].sort((a, b) => a.f.seq - b.f.seq)
   const horizon = Math.max(probe.seq, anon.seq)
@@ -234,15 +237,21 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
     if (r.f.seq > probe.seq) break
     const attackerSide = norm(r.f.principalId) === probePrincipal || norm(r.f.tenantId) === probeTenant
     if (attackerSide && carries(r.req, windowed)) {
-      return verdict('attacker_prior_reflection', 'attacker-side request carried the canary before the probe', r.f.exchangeId)
+      return verdict('attacker_prior_reflection', 'attacker request carried the canary', r.f.exchangeId)
     }
   }
+  const lc = canary.toLowerCase()
+  const hit = [...lc].map(ch => !/[a-z0-9]/.test(ch))
   for (const r of ordered) {
     if (r.f.seq > horizon) break
-    if (r !== seedR && carries(r.req, windowed)) return verdict('canary_custody_taint', 'a non-seed request carried the canary', r.f.exchangeId)
+    if (r === seedR) continue
+    if (carries(r.req, windowed)) return verdict('canary_custody_taint', 'a non-seed request carried the canary', r.f.exchangeId)
+    if (r.f.seq <= probe.seq && cover(lc, view(r.req), hit)) {
+      return verdict('canary_custody_taint', 'non-seed requests reassemble the canary', r.f.exchangeId)
+    }
   }
-  if (anon.requestTarget !== probe.requestTarget || anonR.body !== probeR.body) {
-    return verdict('anon_target_mismatch', 'anon control must replay the probe target and body bytes', anon.exchangeId)
+  if (anon.requestTarget !== probe.requestTarget || anonR.body !== probeR.body || anonR.hdr !== probeR.hdr) {
+    return verdict('anon_target_mismatch', 'anon control must replay probe target/header/body', anon.exchangeId)
   }
   if (anon.status < 200 || anon.status >= 500 || anon.status === 408 || anon.status === 429) {
     return verdict('anon_control_inconclusive', `anon control status ${anon.status} is inconclusive`, anon.exchangeId)
@@ -251,17 +260,17 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
   const lo = Math.min(probe.seq, anon.seq)
   for (const r of ordered) {
     const f = r.f
-    if (f.seq < seed.seq && carries(r.res, full)) return verdict('canary_predates_seed', 'canary appeared in a response before the seed', f.exchangeId)
+    if (f.seq < seed.seq && carries(r.res, full)) return verdict('canary_predates_seed', 'canary in a pre-seed response', f.exchangeId)
     if (f.seq >= horizon) break
     const victimSide = norm(f.tenantId) === seedTenant || norm(f.principalId) === owner
-    if (victimSide && f.seq > lo) return verdict('anon_window_tainted', 'victim activity between probe and anon control', f.exchangeId)
+    if (victimSide && f.seq > lo) return verdict('anon_window_tainted', 'victim acted between probe and anon', f.exchangeId)
     const g = f.shareGrant
     if (victimSide && g !== undefined) {
       const t = norm(g?.target)
       if (!t || t === probeTenant || t === probePrincipal || PUBLIC_TARGETS.has(t)) {
-        return verdict('intervening_share_grant', 'victim share/grant reaches the probe tenant or public', f.exchangeId)
+        return verdict('intervening_share_grant', 'victim share reaches prober or public', f.exchangeId)
       }
     }
   }
-  return verdict('confirmed', 'host-minted canary flowed seed request -> cross-tenant probe response under clean custody', probe.exchangeId)
+  return verdict('confirmed', 'canary flowed seed -> cross-tenant probe under clean custody', probe.exchangeId)
 }
