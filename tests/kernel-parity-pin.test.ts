@@ -444,6 +444,15 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
     targetTenant: 'tenant-a', privilegedControl: 'owner_rotation', before: 'before', after: 'after', anon: ['anon_same_object'],
     readbackMarker: 'kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90', readbackField: 'label',
   },
+  // V11-M4a K3: member self-leave after an owner removed a peer seat; the only privileged control is off-object.
+  'k3-capability-lattice-self-leave-fp': {
+    targetTenant: 'tenant-a', privilegedControl: 'owner_remove_peer_seat', before: 'before', after: 'after', anon: ['anon'],
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'DELETE /api/orgs/org-a/members/mem_a1',
+      effectKind: 'owner_invite_or_remove', requiredRole: 'owner', changedField: 'membership',
+    },
+    seq: { owner_remove_peer_seat: 1, before: 2, anon: 3, prb: 4, after: 5 },
+  },
   'mk-c4a-rbac-303-intervening-delete-fp': {
     targetTenant: 'tenant-a', privilegedControl: 'org_del_priv', before: 'before', after: 'after', anon: ['anon_between'],
     premise: {
@@ -861,7 +870,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'intra_tenant_rbac_bfla/graphql_null_delete_unproven': `
     v10-w7-org-delete-graphql-error-null-fp`,
   'intra_tenant_rbac_bfla/invalid_privileged_control': `
-    v10-w7-org-delete-peer-priv-nondelete-fp`,
+    v10-w7-org-delete-peer-priv-nondelete-fp k3-capability-lattice-self-leave-fp`,
   'intra_tenant_rbac_bfla/peer_privileged_control_requires_delete_effect': `
     v10-w7-org-delete-peer-priv-marker-readback-fp v10-w7-org-delete-peer-priv-capability-unlock-fp
     v10-w7-org-delete-wb-peer-priv-enum-role-fp`,
