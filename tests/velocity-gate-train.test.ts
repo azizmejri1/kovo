@@ -349,11 +349,25 @@ describe('VELOCITY c: merge-stream.sh --train + warm merge slots', { concurrency
       gateRuns: number
       newSha: string
     }
-    assert.equal(summary.status, 'TRAIN_PARTIAL')
-    assert.deepEqual(summary.merged.sort(), ['feat/a', 'feat/b'])
-    assert.deepEqual(summary.failed, ['feat/bad'])
-    assert.deepEqual(summary.conflict, ['feat/conflict'])
-    assert.deepEqual(summary.skippedKernel, ['feat/kernel'])
+    // One structured comparison carrying the full transcript: a bare per-array deepEqual only
+    // reports `+ []`, hiding which bucket a branch was diverted into and why.
+    assert.deepEqual(
+      {
+        status: summary.status,
+        merged: [...summary.merged].sort(),
+        failed: summary.failed,
+        conflict: summary.conflict,
+        skippedKernel: summary.skippedKernel,
+      },
+      {
+        status: 'TRAIN_PARTIAL',
+        merged: ['feat/a', 'feat/b'],
+        failed: ['feat/bad'],
+        conflict: ['feat/conflict'],
+        skippedKernel: ['feat/kernel'],
+      },
+      `train buckets:\n${out}`,
+    )
     assert.match(res.stderr, /TRAIN_SKIP_KERNEL feat\/kernel/)
     assert.match(res.stderr, /TRAIN_EJECT_CONFLICT feat\/conflict/)
     assert.match(res.stderr, /TRAIN_EJECT_FAILED feat\/bad/)

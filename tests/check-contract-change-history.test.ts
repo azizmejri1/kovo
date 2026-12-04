@@ -40,7 +40,7 @@ import {
 } from '../scripts/gen-kernel-manifest.ts'
 import type * as GenKernelManifest from '../scripts/gen-kernel-manifest.ts'
 import { hasProtectedTestTag, parseTestFileTags, readTestFileTags } from '../scripts/test-tiers.ts'
-import { runExportInWorker } from './helpers/run-export-in-worker.ts'
+import { runExportInWorker, withHeavyWalkSlot } from './helpers/run-export-in-worker.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const GEN_MANIFEST_TS = join(REPO_ROOT, 'scripts/gen-kernel-manifest.ts')
@@ -58,7 +58,8 @@ interface NodeCliResult {
  * process does its own in-process ts.Program work (the suite's wall-clock was the serial sum).
  */
 function spawnNodeCli(args: readonly string[]): Promise<NodeCliResult> {
-  const result = new Promise<NodeCliResult>((resolvePromise, reject) => {
+  // Shares the 2-slot heavy-walk cap with the workers: the CLI builds its own ~1 GB ts.Program.
+  const result = withHeavyWalkSlot(() => new Promise<NodeCliResult>((resolvePromise, reject) => {
     const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
@@ -66,20 +67,23 @@ function spawnNodeCli(args: readonly string[]): Promise<NodeCliResult> {
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk })
     child.once('error', reject)
     child.once('close', (status) => resolvePromise({ status, stdout, stderr }))
-  })
+  }))
   // Pre-handled: a run started at module load is awaited (and its rejection surfaced) by its own test.
   result.catch(() => {})
   return result
 }
 
-// All started at module load: the real-repo `gen-kernel-manifest.ts --check` CLI (full ts.Program over
-// src/**) plus the in-tree export scan and freshness check run concurrently instead of back to back.
-const repoManifestCheckCli = spawnNodeCli([GEN_MANIFEST_TS, '--check'])
-// The two in-process calls run the REAL gen-kernel-manifest.ts exports on worker threads (same args,
-// structured-clone results) so each ~1 GB ts.Program heap dies with its worker.
+// All queued at module load on the shared 2-slot heavy-walk limiter (run-export-in-worker.ts): at
+// most two ~1 GB ts.Programs are alive at once (peak RSS well under a 7 GB CI runner), yet the
+// export scan overlaps the real-repo `gen-kernel-manifest.ts --check` CLI (full ts.Program over
+// src/**) and the freshness check takes the first freed slot, instead of all three running serially.
+// Queue order = await order: the export-staleness test awaits the scan first.
 const GEN_MANIFEST_URL = pathToFileURL(GEN_MANIFEST_TS)
+// The in-process calls run the REAL gen-kernel-manifest.ts exports on worker threads (same args,
+// structured-clone results) so each ts.Program heap dies with its worker.
 const repoKernelExportScan = runExportInWorker<typeof GenKernelManifest, 'scanKernelExportFiles'>(
   GEN_MANIFEST_URL, 'scanKernelExportFiles', REPO_ROOT)
+const repoManifestCheckCli = spawnNodeCli([GEN_MANIFEST_TS, '--check'])
 const repoManifestFreshness = runExportInWorker<typeof GenKernelManifest, 'checkKernelManifestFreshness'>(
   GEN_MANIFEST_URL, 'checkKernelManifestFreshness', REPO_ROOT)
 
