@@ -49,6 +49,7 @@ import { HostTimeoutBreaker, sendThroughHostBreaker, type HostTimeoutBreakerOpti
 import { assertV9BrokerAdmissible, buildV9Grant, createV9CoverageLedger, createV9RoundTracker, markV9InvestigationPhase, persistV9ThreatModel, recordV9OriginCoverage,
   seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9EdgeProtectedOrigins, v9PersonaOriginScope, v9Wave2RoundOf, type V9CoverageLedger, type V9CoverageRecorder, type V9PriorQuarantine, } from './live-seam-helpers.ts'
 import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
+import { harvestSeedRedirectIds } from './matrix-sweep-protocol-slots.ts'
 import { armOnlyPrincipalIdsOf } from './prompt-views.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { createV9LiveOracleHandlers } from './oracle-tool-handlers.ts'
@@ -411,6 +412,14 @@ function createV9BrokerWebSocketTransport(e: V9EgressCtx): V9WebSocketTransport 
   return async req => { assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs); return viaHostBreaker(e, req.origin, () => executeV9BrokerWebSocket(broker, e.grant, e.host.signal, e.secrets, { ...req, timeoutMs: req.timeoutMs ?? e.breaker.requestTimeoutMs })) }
 }
 
+/** Harvest parent entity ids from server-chosen redirect targets (3xx `Location`/`x-nextjs-redirect`, or followed same-origin `redirectPaths` on 2xx) via the shared ledger primitive. */
+function ingestV9RedirectIds(e: V9EgressCtx, res: BrokerExchangeResult, ownerPersona: string, exchangeId: string): void {
+  const followed = res.status < 300 && (res.redirectPaths?.length ?? 0) > 0 && (!res.finalOrigin || res.finalOrigin.toLowerCase() === res.origin.toLowerCase())
+  if (!e.personaLedger || (res.status < 300 && !followed)) return
+  const clean = (v: string): string => stripNamedSecrets(v, e.secrets), headers = Object.fromEntries(Object.entries(res.respHeaders).map(([k, v]) => [k, clean(v)]))
+  harvestSeedRedirectIds(e.personaLedger, res.origin, ownerPersona, { status: res.status, exchangeId, headers, ...(followed ? { redirectPaths: res.redirectPaths!.map(clean), ...(res.finalPathAndQuery ? { finalUrl: clean(res.finalPathAndQuery) } : {}) } : {}) })
+}
+
 /** Persist one broker exchange; the engine-visible response carries ONLY broker-redacted body/headers. */
 function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: boolean, sent: Pick<BrokerHttpRequest, 'headers' | 'pathAndQuery'>, res: BrokerExchangeResult, raw: RawResponseCapture | null): EngineHttpResponse {
   const { host, run, assignmentId, secrets } = e; e.metrics.probesSent += 1
@@ -431,8 +440,9 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
   })
   e.exchangeMeta.set(saved.id, meta); if (req.arm) e.nonProbeArms?.set(saved.id, req.arm)
   e.recordedExchanges.push(recorded)
-  if (res.status >= 200 && res.status < 300) {
+  if (res.status >= 200 && res.status < 400) { // 2xx | 3xx: SSR/form-action redirects (303 create, unfollowed 30x `Location`) feed ledger/catalog too
     const ownerPersona = res.personaHandle ?? req.principalId ?? 'anon', pRec = e.grant.personas?.get(ownerPersona)
+    ingestV9RedirectIds(e, res, ownerPersona, saved.id)
     e.personaLedger?.ingestLiveResponse({ origin: res.origin, method: res.method, path: res.pathAndQuery, status: res.status, ownerPersona, ...(respJson !== undefined ? { responseJson: respJson } : { bodyText: res.body }), secrets })
     e.wireCatalog?.record({ origin: res.origin, method: res.method, path: res.pathAndQuery, requestHeaders: sent.headers ?? {}, ...(req.body !== undefined ? { requestBody: req.body } : {}), responseStatus: res.status, responseHeaders: res.respHeaders, responseBody: res.body, personaLabel: ownerPersona, secrets })
     registerBaselineIdsFromExchange(e.hostMintLedger, { exchangeId: saved.id, seq: e.recordedExchanges.length, method: res.method, status: res.status, pathAndQuery: res.pathAndQuery, requestHeaders: sent.headers, requestBody: req.body, responseJson: respJson, actorPersona: ownerPersona, actorTenant: pRec?.tenantRef ?? (pRec ? classifyPersonaMetadata(pRec).tenants[0] : null) })
@@ -560,7 +570,7 @@ export function createV9KernelVerifier(
     try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain rejected on ${ev.assetId}: ${ev.failedStage}`, { assetId: ev.assetId, ...(ev.terminalExchangeId ? { terminalExchangeId: ev.terminalExchangeId } : {}), verified: false, outcome: 'rejected', failedStage: ev.failedStage, rejectedBy: ev.rejectedBy, errorCode: ev.errorCode, ...(ev.oracleId ? { oracleId: ev.oracleId } : {}) }) } catch { /* ignore */ }
   }
   const verifier: Option7Verifier & VerifyChainPreflightSink = async request => {
-    const { draft, asset, invariant } = request
+    const { draft, asset, invariant } = request, draftTermId = draft.terminal.hostExchangeId ?? draft.terminal.exchangeId // exact host id when threaded
     const hints = (request as { readonly oracleHints?: VerifyChainOracleHints }).oracleHints
     const isDirectTenancy = hints?.oracle === 'tenancy_canary' || hints?.oracle === 'intra_tenant_rbac_bfla'
     const actorHandle = draft.hops[draft.hops.length - 1]?.personaId
@@ -574,7 +584,7 @@ export function createV9KernelVerifier(
     let scriptReason: string | undefined, kernelRan = false, gap: V9VerifyGap = 'v9_kernel_rejected', scopeWarnings: string[] = [], kernelVerdict: { reason?: string | null; rejectedBy?: string | null; compositeFailedStage?: string | null } = {}, oracleId: LiveTenancyOracleId | undefined, missingFact: string | null = null, choreo: Record<string, string | number | boolean> | null = null, preAdj: { readonly scriptReason?: string; readonly kernelVerdict: typeof kernelVerdict; readonly oracleId?: LiveTenancyOracleId; readonly missingFact: string | null } | null = null // preAdj: first single-hop HostTranscriptAdjudicator rejection (authoritative typed single-hop verdict)
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
-      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean([scriptReason, ...(verified ? [] : scopeWarnings)].filter(Boolean).join(' | ')), terminalExchangeId = hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draft.terminal.exchangeId
+      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean([scriptReason, ...(verified ? [] : scopeWarnings)].filter(Boolean).join(' | ')), terminalExchangeId = hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draftTermId
       const rejectCodes = verified ? null : classifyV9VerifyRejection({ gap, kernelReason: kernelVerdict.reason, kernelRejectedBy: kernelVerdict.rejectedBy }) // enum-safe failedStage/rejectedBy, never reason text
       try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, { assetId: asset.assetId, terminalExchangeId, verified, outcome: verified ? 'confirmed' : 'rejected', ...(oracleId ? { oracleId } : {}), reason: cleanReason, ...(rejectCodes ?? {}), ...(kernelVerdict.compositeFailedStage ? { compositeFailedStage: kernelVerdict.compositeFailedStage } : {}), ...(sReason ? { scriptReason: sReason } : {}), ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}), ...(!verified && missingFact ? { missingFacts: [missingFact] } : {}), ...(choreo ?? {}), invariant: invariant.kind, hopCount: draft.hops.length }) } catch { /* ignore */ }
       const termEx = kernelRan ? recordedExchanges.find(ex => ex.exchangeId === terminalExchangeId && ex.origin.toLowerCase() === draft.terminal.origin.toLowerCase()) : undefined
@@ -582,7 +592,7 @@ export function createV9KernelVerifier(
       return { verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`, ...(sReason ? { scriptReason: sReason } : {}), ...(evidence || choreo || rejectCodes ? { evidence: { ...choreo, ...evidence, ...(!verified && missingFact ? { missingFact } : {}), ...(rejectCodes ? { rejectClass: gap === 'v9_kernel_rejected' ? 'kernel_semantic' : 'glue_preflight', failedStage: rejectCodes.failedStage } : {}) } } : {}) }
     }
     const runHostAdjudicator = async (targetOracle: LiveTenancyOracleId) => { // typed missing-fact rejects auto-choreograph controls + K3 witnesses through the live broker (flag-gated)
-      const effectiveTermId = hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draft.terminal.exchangeId, choreoArgs = opts?.choreography?.argsFor(effectiveTermId, draft.terminal.origin, targetOracle, draft.terminal.path) ?? null
+      const effectiveTermId = hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draftTermId, choreoArgs = opts?.choreography?.argsFor(effectiveTermId, draft.terminal.origin, targetOracle, draft.terminal.path) ?? null
       const adjIn = { oracleHint: targetOracle, ...(hints?.mode ? { mode: hints.mode } : {}), recordedExchanges, personas: grant.personas ?? new Map(), terminalExchangeId: effectiveTermId, ...(hints?.ownerExchangeId ? { ownerExchangeId: hints.ownerExchangeId } : {}), ...(hints?.controlExchangeId ? { controlExchangeId: hints.controlExchangeId } : {}), ...(opts?.hostMintLedger ? { hostMintLedger: opts.hostMintLedger } : {}), ...(opts?.hostRolePremises ? { hostRolePremises: opts.hostRolePremises } : {}), credentialProvenance: opts?.credentialProvenance ?? null }, out = choreoArgs ? await adjudicateTranscriptWithChoreography({ ...adjIn, ...choreoArgs }) : adjudicateTranscript(adjIn)
       oracleId = targetOracle; kernelRan = true; vulnClass = out.vulnClass; if (out.autoChoreographed) choreo = { autoChoreographed: true, choreographedExchanges: Number(out.evidence.choreographedExchanges ?? 0), choreographedSteps: (out.choreographedSteps ?? []).join(',').slice(0, 240), ...(out.evidence.k3LatticeWitnessConfirmed === true ? { k3LatticeWitnessConfirmed: true } : {}) }
       if (out.confirmed && out.receiptRow) {
@@ -594,7 +604,7 @@ export function createV9KernelVerifier(
       }
       scriptReason = out.reason; gap = 'v9_kernel_rejected'; missingFact = out.missingFact; kernelVerdict = { reason: out.rejectedBy ?? 'oracle_rejected', rejectedBy: targetOracle }; return null
     }
-    const termArm = opts?.nonProbeArms?.get(hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draft.terminal.exchangeId); if (termArm) { gap = 'v9_no_matched_host_exchanges'; return finish(false, `non_probe_arm_terminal: the cited terminal is ${termArm}-arm traffic (never violation evidence); cite an attacker probe exchange`) }
+    const termArm = opts?.nonProbeArms?.get(hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draftTermId); if (termArm) { gap = 'v9_no_matched_host_exchanges'; return finish(false, `non_probe_arm_terminal: the cited terminal is ${termArm}-arm traffic (never violation evidence); cite an attacker probe exchange`) }
     if (isDirectTenancy && hints?.oracle) return (await runHostAdjudicator(hints.oracle)) ?? finish(false, scriptReason ?? 'no confirmed receipt')
     // Single-hop drafts (incl. `oracle: null`) adjudicate FIRST via HostTranscriptAdjudicator over every applicable authz oracle (transcript-evidenced, then vuln-class); composite-receipt is reserved for >=2-hop chains: the first adjudicator rejection is FINAL (no fallthrough to a 1-hop composite) unless an owner-setup hop makes a 2-hop victim-setup composite.
     const singleHop = !isGenuineMultiHopDraft(draft), legacyDirect = draft.causalEdges.length === 0 && (invariant.kind === 'tenant_isolation' || invariant.kind === 'privilege_boundary'), hintClass = bugClassFromVulnClassHint(vulnClass), hintOracle: LiveTenancyOracleId | null = hintClass === 'authz_tenancy' ? 'tenancy_canary' : hintClass === 'authz_rbac' ? 'intra_tenant_rbac_bfla' : null
@@ -614,9 +624,9 @@ export function createV9KernelVerifier(
       const termHopP = draft.hops[draft.hops.length - 1]?.personaId, attackerPersona = isNamedPersona(termHopP) ? termHopP : [...draft.hops].reverse().find(h => isNamedPersona(h.personaId))?.personaId
       let compileExchanges = recordedExchanges, readbackExchangeId = matched.readbackExchangeId
       if (!derivedScript && vulnClass === 'economic_conservation' && !readbackExchangeId) {
-        const rbReq = draft.terminal.readbacks.postMutation?.request ?? draft.terminal.readbacks.preMutation?.request
+        const rbDesc = draft.terminal.readbacks.postMutation ?? draft.terminal.readbacks.preMutation, rbReq = rbDesc?.request
         if (rbReq) {
-          const existingRb = recordedExchanges.find(ex => ex.origin.toLowerCase() === rbReq.origin.toLowerCase() && ex.method.toUpperCase() === rbReq.method.toUpperCase() && ex.pathAndQuery.split('?')[0] === rbReq.path.split('?')[0] && ex.status >= 200 && ex.status < 300)
+          const existingRb = (rbDesc?.hostExchangeId ? recordedExchanges.find(ex => ex.exchangeId === rbDesc.hostExchangeId && ex.status >= 200 && ex.status < 300) : undefined) ?? recordedExchanges.find(ex => ex.origin.toLowerCase() === rbReq.origin.toLowerCase() && ex.method.toUpperCase() === rbReq.method.toUpperCase() && ex.pathAndQuery.split('?')[0] === rbReq.path.split('?')[0] && ex.status >= 200 && ex.status < 300)
           if (existingRb) readbackExchangeId = existingRb.exchangeId
           else { readbackExchangeId = `v9-synth-rb-${randomUUID().slice(0, 8)}`; compileExchanges = [...recordedExchanges, { exchangeId: readbackExchangeId, origin: rbReq.origin, method: rbReq.method, pathAndQuery: rbReq.path, ...(rbReq.personaId ?? attackerPersona ? { persona: rbReq.personaId ?? attackerPersona } : {}), status: 200, timestampMs: Date.now() }] }
         }

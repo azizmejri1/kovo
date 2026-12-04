@@ -550,15 +550,15 @@ export function selectAutoVerifyCandidates(params: {
 
 export interface DerivedScriptDraftView {
   readonly terminal: {
-    readonly origin: string; readonly method: string; readonly path: string; readonly status?: number
+    readonly origin: string; readonly method: string; readonly path: string; readonly status?: number; readonly hostExchangeId?: string
     readonly readbacks?: {
-      readonly preMutation?: { readonly source?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string; readonly personaId?: string } }
-      readonly postMutation?: { readonly source?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string; readonly personaId?: string } }
+      readonly preMutation?: { readonly source?: string; readonly hostExchangeId?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string; readonly personaId?: string } }
+      readonly postMutation?: { readonly source?: string; readonly hostExchangeId?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string; readonly personaId?: string } }
     }
   }
-  readonly control?: { readonly source: 'observed' | 'synthesized'; readonly observedStatus?: number; readonly request: { readonly origin: string; readonly method: string; readonly path: string; readonly personaId?: string } }
+  readonly control?: { readonly source: 'observed' | 'synthesized'; readonly observedStatus?: number; readonly hostExchangeId?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string; readonly personaId?: string } }
   readonly hops: ReadonlyArray<{
-    readonly hopId: string; readonly origin: string; readonly method: string; readonly path: string; readonly status: number
+    readonly hopId: string; readonly origin: string; readonly method: string; readonly path: string; readonly status: number; readonly hostExchangeId?: string
     readonly personaId?: string; readonly consumedCapabilities?: readonly string[]
     readonly derivations: ReadonlyArray<{ readonly kind: 'hmac' | 'hash'; readonly alg?: string; readonly inputHandles: readonly string[]; readonly outputHandle: string; readonly bindingLocation?: string }>
   }>
@@ -586,6 +586,7 @@ export function isRevocationExchange(ex: Pick<DerivedScriptRecordedExchange, 'me
   return segs.some(s => REVOCATION_ACTION_SEGMENTS.has(s)) || (method === 'DELETE' && segs.slice(-3).some(s => REVOCATION_CRED_SEGMENTS.has(s)))
 }
 
+/** Resolve a draft to host exchange ids: every threaded `hostExchangeId` (terminal/hops/control/readback) resolves EXACTLY; origin/method/path matching is only the fallback for drafts without one (recorded-transcript stubs, legacy callers) — never on multiplexed GraphQL/tRPC/RSC endpoints. */
 export function matchHostExchangeIds(
   draft: Pick<DerivedScriptDraftView, 'terminal' | 'hops' | 'control'> & { readonly causalEdges?: DerivedScriptDraftView['causalEdges'] },
   recorded: readonly DerivedScriptRecordedExchange[],
@@ -616,7 +617,8 @@ export function matchHostExchangeIds(
     }
     return undefined
   }
-  let terminalExchangeId = pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, draft.terminal.status)
+  const exact = (hostId: string | undefined, origin: string, method: string, ok: (ex: DerivedScriptRecordedExchange) => boolean = () => true): string | undefined => { const ex = hostId ? recorded.find(r => r.exchangeId === hostId) : undefined; if (!ex || ex.origin.toLowerCase() !== origin.toLowerCase() || ex.method.toUpperCase() !== method.toUpperCase() || !ok(ex)) return undefined; used.add(ex.exchangeId); return ex.exchangeId }
+  let terminalExchangeId = exact(draft.terminal.hostExchangeId, draft.terminal.origin, draft.terminal.method) ?? pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, draft.terminal.status)
   let termIdx = terminalExchangeId ? recorded.findIndex(ex => ex.exchangeId === terminalExchangeId) : recorded.length - 1
   let termEx = termIdx >= 0 ? recorded[termIdx] : undefined, readbackExchangeId: string | undefined
 
@@ -641,8 +643,8 @@ export function matchHostExchangeIds(
   for (let i = 0; i < draft.hops.length; i += 1) {
     const hop = draft.hops[i]!
     if (opts.victimSetup && hop.origin.toLowerCase() !== termOrigin && !edgeHops.has(hop.hopId)) continue
-    const id = i === draft.hops.length - 1 && terminalExchangeId && hop.method.toUpperCase() === termEx?.method.toUpperCase()
-      ? terminalExchangeId : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1, hop.personaId)
+    const id = exact(hop.hostExchangeId, hop.origin, hop.method) ?? (i === draft.hops.length - 1 && terminalExchangeId && hop.method.toUpperCase() === termEx?.method.toUpperCase()
+      ? terminalExchangeId : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1, hop.personaId))
     if (id && id !== readbackExchangeId && !matchedHops.includes(id)) matchedHops.push(id)
   }
   if (terminalExchangeId && !matchedHops.includes(terminalExchangeId)) matchedHops.push(terminalExchangeId)
@@ -674,7 +676,7 @@ export function matchHostExchangeIds(
     return undefined
   }
   let controlExchangeId = draft.control?.source === 'observed'
-    ? pickCtrl(draft.control.request.origin, draft.control.request.method, draft.control.request.path, draft.control.observedStatus)
+    ? exact(draft.control.hostExchangeId, draft.control.request.origin, draft.control.request.method, ex => !used.has(ex.exchangeId) && (draft.control?.observedStatus === undefined || ex.status === draft.control.observedStatus) && (!requireExactCtrlPersona || ctrlPersonaOk(ex.persona))) ?? pickCtrl(draft.control.request.origin, draft.control.request.method, draft.control.request.path, draft.control.observedStatus)
     : (pickCtrl(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 403) ?? pickCtrl(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 401))
   if (vulnClass === 'temporal_revocation' && termEx) {
     const revIdx = revocationExchangeId ? recorded.findIndex(ex => ex.exchangeId === revocationExchangeId) : -1
@@ -684,8 +686,8 @@ export function matchHostExchangeIds(
     if (picked && (revIdx >= 0 || !controlExchangeId)) controlExchangeId = picked.exchangeId
   }
   if (termEx && !readbackExchangeId && (vulnClass === 'economic_conservation' || MUTATING_METHODS.has(termEx.method.toUpperCase()))) {
-    const obsRb = draft.terminal.readbacks?.postMutation?.source === 'observed' ? draft.terminal.readbacks.postMutation.request : (vulnClass === 'economic_conservation' && draft.terminal.readbacks?.preMutation?.source === 'observed' ? draft.terminal.readbacks.preMutation.request : undefined)
-    if (obsRb) readbackExchangeId = pick(obsRb.origin, obsRb.method, obsRb.path, vulnClass === 'economic_conservation' ? 200 : undefined, recorded.length - 1, obsRb.personaId)
+    const obsRbD = draft.terminal.readbacks?.postMutation?.source === 'observed' ? draft.terminal.readbacks.postMutation : (vulnClass === 'economic_conservation' && draft.terminal.readbacks?.preMutation?.source === 'observed' ? draft.terminal.readbacks.preMutation : undefined), obsRb = obsRbD?.request
+    if (obsRb) readbackExchangeId = exact(obsRbD?.hostExchangeId, obsRb.origin, obsRb.method, ex => ex.exchangeId !== terminalExchangeId && (vulnClass !== 'economic_conservation' || ex.status === 200)) ?? pick(obsRb.origin, obsRb.method, obsRb.path, vulnClass === 'economic_conservation' ? 200 : undefined, recorded.length - 1, obsRb.personaId)
     if (!readbackExchangeId && vulnClass === 'economic_conservation') {
       readbackExchangeId = recorded.filter(ex => ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300 && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.exchangeId !== terminalExchangeId && sameAccountOrAnon(ex.persona, termEx.persona))
         .map(ex => {
@@ -725,9 +727,9 @@ export function buildDerivedCryptoVerifyScript(input: {
   readonly vulnClass: string; readonly allowedPersonas: readonly string[]
 }): string | null {
   const edge = input.draft.causalEdges.find(e => e.kind === 'derived_crypto_binding')
-  if (!edge || input.matchedExchangeIds.length !== input.draft.hops.length) return null
-  const byId = new Map(input.recordedExchanges.map(ex => [ex.exchangeId, ex] as const))
-  const hopPairs = input.draft.hops.map((hop, i) => ({ hop, ex: byId.get(input.matchedExchangeIds[i]!) }))
+  const byId = new Map(input.recordedExchanges.map(ex => [ex.exchangeId, ex] as const)), allExact = input.draft.hops.every(h => h.hostExchangeId !== undefined && byId.has(h.hostExchangeId)) // exact host ids pair hop<->exchange directly; positional pairing only for legacy drafts
+  if (!edge || (!allExact && input.matchedExchangeIds.length !== input.draft.hops.length)) return null
+  const hopPairs = input.draft.hops.map((hop, i) => ({ hop, ex: byId.get(allExact ? hop.hostExchangeId! : input.matchedExchangeIds[i]!) }))
   const fromIdx = hopPairs.findIndex(p => p.hop.hopId === edge.fromHopId), toIdx = hopPairs.findIndex(p => p.hop.hopId === edge.toHopId)
   if (hopPairs.some(p => !p.ex) || fromIdx < 0 || toIdx <= fromIdx) return null
   const mintEx = hopPairs[fromIdx]!.ex!, toHop = hopPairs[toIdx]!.hop, toEx = hopPairs[toIdx]!.ex!

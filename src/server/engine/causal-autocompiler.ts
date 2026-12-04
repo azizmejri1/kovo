@@ -43,7 +43,7 @@ export interface BrokerExchangeRecord {
   exchangeId: string; seq: number; timestamp?: number; origin: string; method: string; path: string; status: number
   query?: Record<string, string>; headers?: Record<string, string>; body?: unknown; personaId?: string
   consumedCapabilities?: string[]; mintedCapabilities?: string[]; derivedCryptoBindings?: DerivedCryptoBindingRecord[]
-  responseJson?: unknown; isRaceBurst?: boolean
+  responseJson?: unknown; isRaceBurst?: boolean; /** Exact host (broker) exchange id; threaded onto hops/terminal/control/readbacks so live verify resolves it exactly (no URL-prefix matching). */ hostExchangeId?: string
   /** Response headers/body (classification-only; never emitted) — lets bound Next.js Server Action denials pair as controls. */
   responseHeaders?: Record<string, string>; responseBody?: string
 }
@@ -67,18 +67,18 @@ export interface ReplayRequestDescriptor {
   headers?: Record<string, string>; body?: unknown; personaId?: string
 }
 export interface CompiledHop {
-  hopId: string; exchangeId: string; seq: number; origin: string; method: string; path: string; status: number
+  hopId: string; exchangeId: string; hostExchangeId?: string; seq: number; origin: string; method: string; path: string; status: number
   personaId?: string; consumedCapabilities: string[]; mintedCapabilities: string[]; derivations: DerivedCryptoBindingRecord[]
 }
 export interface TerminalCandidateRank { exchangeId: string; score: number; impactTier: ImpactTier; provenanceDepth: number; signals: string[] }
-export interface ReadbackDescriptor { source: 'observed' | 'synthesized'; exchangeId?: string; request: ReplayRequestDescriptor; expectedStatus: number[] }
+export interface ReadbackDescriptor { source: 'observed' | 'synthesized'; exchangeId?: string; hostExchangeId?: string; request: ReplayRequestDescriptor; expectedStatus: number[] }
 export interface TerminalSelection {
-  exchangeId: string; origin: string; method: string; path: string; status: number; resourceFamily: string
+  exchangeId: string; hostExchangeId?: string; origin: string; method: string; path: string; status: number; resourceFamily: string
   impactTier: ImpactTier; forced: boolean; elevatedFromReadExchangeId?: string; candidateRanking: TerminalCandidateRank[]
   readbacks: { preMutation?: ReadbackDescriptor; postMutation?: ReadbackDescriptor }
 }
 export type NextActionControlDenial = 'auth_redirect' | 'rsc_auth_denial'
-export interface ControlDescriptor { source: 'observed' | 'synthesized'; exchangeId?: string; observedStatus?: number; request: ReplayRequestDescriptor; expectedStatus: number[]; /** Set when the observed control is a same-`Next-Action` semantic denial (not a literal 401/403/404). */ nextActionDenial?: NextActionControlDenial; /** Set when the observed control is a structured protocol (GraphQL/tRPC/JSON-RPC) semantic denial. */ semanticDenialOutcome?: 'denied' | 'not_found' }
+export interface ControlDescriptor { source: 'observed' | 'synthesized'; exchangeId?: string; hostExchangeId?: string; observedStatus?: number; request: ReplayRequestDescriptor; expectedStatus: number[]; /** Set when the observed control is a same-`Next-Action` semantic denial (not a literal 401/403/404). */ nextActionDenial?: NextActionControlDenial; /** Set when the observed control is a structured protocol (GraphQL/tRPC/JSON-RPC) semantic denial. */ semanticDenialOutcome?: 'denied' | 'not_found' }
 export interface CycleBreakRecord { atExchangeId: string; backEdgeToExchangeId: string; capabilityId: string }
 export interface DepthTruncationRecord { atExchangeId: string; requestedDepth: number; capabilityId: string }
 export interface CompileDiagnostics {
@@ -112,6 +112,7 @@ interface NormalizedRun {
   consumed: Map<string, ConsumptionEntry[]>; secretTable: Map<string, string>
   redactedSecretCount: number; droppedCredentialHeaders: string[]
 }
+const hostIdOf = (ex: Pick<BrokerExchangeRecord, 'hostExchangeId'>): { hostExchangeId?: string } => (typeof ex.hostExchangeId === 'string' && ex.hostExchangeId.length > 0 && ex.hostExchangeId.length <= 128 ? { hostExchangeId: ex.hostExchangeId } : {})
 const chronologicalKey = (ex: Pick<BrokerExchangeRecord, 'seq' | 'timestamp' | 'exchangeId'>): string => `${String(ex.seq).padStart(12, '0')}:${String(ex.timestamp ?? ex.seq).padStart(16, '0')}:${ex.exchangeId}`
 const is2xx = (status: number): boolean => status >= 200 && status < 300
 const cloneJson = (value: unknown): unknown => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)))
@@ -501,7 +502,7 @@ function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds
   const observedRequest = (ex: BrokerExchangeRecord): ReplayRequestDescriptor => ({ origin: ex.origin, method: ex.method, path: ex.path, query: ex.query ? { ...ex.query } : undefined, headers: cleanRequestHeaders(run, ex.exchangeId, ex.headers, false, ex.personaId), body: cloneJson(ex.body), personaId: validPersona(ex.personaId) })
   if (observed !== undefined) {
     const sem = semanticDenials.get(observed.exchangeId)
-    return { source: 'observed', exchangeId: observed.exchangeId, observedStatus: observed.status, request: observedRequest(observed), expectedStatus: sem !== undefined ? [observed.status] : [401, 403, 404], ...(sem?.nextActionDenial !== undefined ? { nextActionDenial: sem.nextActionDenial } : {}), ...(sem?.semanticDenialOutcome !== undefined ? { semanticDenialOutcome: sem.semanticDenialOutcome } : {}) }
+    return { source: 'observed', exchangeId: observed.exchangeId, ...hostIdOf(observed), observedStatus: observed.status, request: observedRequest(observed), expectedStatus: sem !== undefined ? [observed.status] : [401, 403, 404], ...(sem?.nextActionDenial !== undefined ? { nextActionDenial: sem.nextActionDenial } : {}), ...(sem?.semanticDenialOutcome !== undefined ? { semanticDenialOutcome: sem.semanticDenialOutcome } : {}) }
   }
   let body = cloneJson(terminal.body)
   for (const entry of run.consumed.get(terminal.exchangeId) ?? []) {
@@ -530,7 +531,7 @@ function attachReadbacks(run: NormalizedRun, terminal: BrokerExchangeRecord, kep
     .filter(ex => { const exReq = decodeBrokerReq(ex); return isBrokerSuccess(ex, exReq) && isProtocolReadOperation(exReq) && ex.origin === terminal.origin && resourceFamilyOf(ex.path) === family && !keptIds.has(ex.exchangeId) && ex.exchangeId !== control.exchangeId && ex.exchangeId !== terminal.exchangeId && (before ? ex.seq < terminal.seq : ex.seq > terminal.seq) })
     .sort((a, b) => (before ? compareStr(chronologicalKey(b), chronologicalKey(a)) : compareStr(chronologicalKey(a), chronologicalKey(b))))[0]
   const observedDescriptor = (ex: BrokerExchangeRecord): ReadbackDescriptor => ({
-    source: 'observed', exchangeId: ex.exchangeId, expectedStatus: [200],
+    source: 'observed', exchangeId: ex.exchangeId, ...hostIdOf(ex), expectedStatus: [200],
     request: { origin: ex.origin, method: ex.method, path: ex.path, query: ex.query ? { ...ex.query } : undefined, headers: cleanRequestHeaders(run, ex.exchangeId, ex.headers, false, ex.personaId), body: cloneJson(ex.body), personaId: validPersona(ex.personaId) },
   })
   const synthesize = (): ReadbackDescriptor => ({
@@ -728,7 +729,7 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
   let readbacks = mutating ? attachReadbacks(run, terminalEx, walk.keptIds, control) : {}
   if (pivotedReadbackEx) {
     const obsRb: ReadbackDescriptor = {
-      source: 'observed', exchangeId: pivotedReadbackEx.exchangeId, expectedStatus: [200],
+      source: 'observed', exchangeId: pivotedReadbackEx.exchangeId, ...hostIdOf(pivotedReadbackEx), expectedStatus: [200],
       request: {
         origin: pivotedReadbackEx.origin, method: pivotedReadbackEx.method, path: pivotedReadbackEx.path,
         query: pivotedReadbackEx.query ? { ...pivotedReadbackEx.query } : undefined,
@@ -757,7 +758,7 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
   }
   appendExplicitStateTransitionEdges(hops, causalEdges, control)
   const terminal: TerminalSelection = {
-    exchangeId: terminalEx.exchangeId, origin: terminalEx.origin, method: terminalEx.method, path: terminalEx.path, status: terminalEx.status,
+    exchangeId: terminalEx.exchangeId, ...hostIdOf(terminalEx), origin: terminalEx.origin, method: terminalEx.method, path: terminalEx.path, status: terminalEx.status,
     resourceFamily: resourceFamilyOf(terminalEx.path), impactTier: terminalClass.tier, forced,
     ...(elevatedFromReadExchangeId !== undefined ? { elevatedFromReadExchangeId } : {}), candidateRanking: ranking, readbacks,
   }
@@ -774,7 +775,7 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
     redactedSecretCount: run.redactedSecretCount, droppedCredentialHeaders: run.droppedCredentialHeaders.slice(0, 16),
   }
   const compiledHops: CompiledHop[] = hops.map(hop => ({
-    hopId: hop.hopId, exchangeId: hop.exchange.exchangeId, seq: hop.exchange.seq, origin: hop.exchange.origin, method: hop.exchange.method,
+    hopId: hop.hopId, exchangeId: hop.exchange.exchangeId, ...hostIdOf(hop.exchange), seq: hop.exchange.seq, origin: hop.exchange.origin, method: hop.exchange.method,
     path: hop.exchange.path, status: hop.exchange.status, ...(hop.exchange.personaId !== undefined ? { personaId: hop.exchange.personaId } : {}),
     consumedCapabilities: hop.consumed.map(entry => entry.cap.handle), mintedCapabilities: hop.mintedHandles, derivations: hop.derivations,
   }))
