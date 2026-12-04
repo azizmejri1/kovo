@@ -159,7 +159,7 @@ export class AssetFrontier {
     const key = assetFrontierId(assetId), item = this.backing.get(key)
     if (!item || item.status !== IN_FLIGHT) return
     this.backing.put({ ...item, status: DONE })
-    if (outcome.confirmed) this.assetLedger.recordVerdict(key, { confirmed: true })
+    if (outcome.confirmed) this.assetLedger.recordVerdict(key, outcome)
     else this.assetLedger.recordProbe(key)
     for (const id of this.opsByAsset.get(assetId) ?? []) if (this.operationLedger.stateOf(id) === 'inFlight') this.operationLedger.recordProbe(id)
   }
