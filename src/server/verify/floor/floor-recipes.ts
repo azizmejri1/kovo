@@ -58,6 +58,7 @@ import { buildProofReceipt, defaultHostMintedOracle, exactPathnameOf, verifyRece
 import type { HostMintedRedirectCanary, HostStampedBooleanPair, ProofReceipt, ReceiptBrowserTrace, ReceiptOobEvent, ReceiptTranscript, ReceiptTranscriptEntry, ReceiptVerification } from '../../proof-receipt.ts'
 import type { UniversalPrimitiveDecision } from '../../v8-oracle-families.ts'
 import { settleFloorRecipeVerdict } from '../../kernel/floor/recipe-verdicts.ts'
+import { floorStepOutcome, isDeniedRetestOutcome } from '../../retest-health.ts'
 import { FLOOR_DELAY_TOKEN_PLACEHOLDER, mintFloorTimingArms } from './floor-timing-construct.ts'
 import { extractFloorBooleanBaseAndStyle, withReplacedQueryParam, writeFloorBooleanCarrier } from './floor-boolean-carriers.ts'
 import type { FloorTimingDialect } from './floor-timing-construct.ts'
@@ -796,7 +797,7 @@ class RecipeContext implements FloorRecipeContext {
             return this.sendCleanup(spec, opts)
           },
         })
-        if (result && !isSuccess(result.exchange.status)) {
+        if (result && !isSuccess(result)) {
           failedStatus = result.exchange.status
           failedReason = `State restore returned non-2xx status (${result.exchange.status ?? 'no status'}).`
         }
@@ -948,13 +949,9 @@ function carrierTextOf(spec: FloorRequestSpec): string {
   return parts.join('\n')
 }
 
-function isSuccess(status: number | null): boolean {
-  return status !== null && status >= 200 && status < 300
-}
-
-function isDenied(status: number | null): boolean {
-  return status === 401 || status === 403 || status === 404
-}
+/** C8-S2: semantic protocol outcome — a GraphQL/tRPC `200` denial envelope is a denial, never success; a login 3xx is a denial. */
+function isSuccess(step: Pick<FloorRecipeStep, 'request' | 'exchange'>): boolean { return floorStepOutcome(step) === 'served' }
+function isDenied(step: Pick<FloorRecipeStep, 'request' | 'exchange'>): boolean { return isDeniedRetestOutcome(floorStepOutcome(step)) }
 
 function peerOf(actor: FloorActor, suffix = 'peer'): FloorActor {
   return { ...actor, handle: `${actor.handle}-${suffix}` }
@@ -1041,12 +1038,12 @@ const accessBoundary = defineRecipe<AccessBoundaryArgs>('access_boundary', async
     ...(args.headers ? { headers: args.headers } : {}),
   })
 
-  ctx.require(isSuccess(entitled.exchange.status), 'entitled_read', 'The entitled control was not served the resource.', 'control')
+  ctx.require(isSuccess(entitled), 'entitled_read', 'The entitled control was not served the resource.', 'control')
   const deniedBody = denied.exchange.body ?? ''
-  const distinctControl = isSuccess(denied.exchange.status) && deniedBody.length > 2 && deniedBody !== (entitled.exchange.body ?? '')
-  const controlOk = isDenied(denied.exchange.status) || (args.controlEvidence === 'denial_or_distinct' && distinctControl)
+  const distinctControl = isSuccess(denied) && deniedBody.length > 2 && deniedBody !== (entitled.exchange.body ?? '')
+  const controlOk = isDenied(denied) || (args.controlEvidence === 'denial_or_distinct' && distinctControl)
   ctx.require(controlOk, 'denied_control', `The control arm returned ${denied.exchange.status ?? 'no status'} without a denial or a distinct selective body.`, 'control')
-  ctx.require(isSuccess(probe.exchange.status), 'probe_request', `The probe actor was not served the resource (${probe.exchange.status ?? 'no status'}).`, 'probe')
+  ctx.require(isSuccess(probe), 'probe_request', `The probe actor was not served the resource (${probe.exchange.status ?? 'no status'}).`, 'probe')
 
   return buildProofReceipt({
     vulnClass: args.vulnClass,
@@ -1160,13 +1157,13 @@ const persistedMutation = defineRecipe<PersistedMutationArgs>('persisted_mutatio
   // from the probe phase would make a correct mutation look like an idempotent no-op.
   if (args.reset) {
     const reset = await ctx.send({ arm: 'control', role: 'state_reset', method: args.reset.method ?? args.method, pathAndQuery: args.pathAndQuery, actor: args.reset.actor ?? args.actor, jsonBody: args.reset.body, ...(args.headers ? { headers: args.headers } : {}) })
-    ctx.require(isSuccess(reset.exchange.status), 'state_reset', `The state reset was not accepted (${reset.exchange.status ?? 'no status'}).`, 'control')
+    ctx.require(isSuccess(reset), 'state_reset', `The state reset was not accepted (${reset.exchange.status ?? 'no status'}).`, 'control')
   }
   // A baseline write makes the probe body a genuine delta so post-read changes attribute cleanly.
   let baselineWriteApplied = false
   if (args.baselineWrite) {
     const baselineWrite = await ctx.send({ arm: 'control', role: 'baseline_write', method: args.baselineWrite.method ?? args.method, pathAndQuery: args.pathAndQuery, actor: args.baselineWrite.actor ?? args.actor, jsonBody: args.baselineWrite.body, ...jar, ...(args.baselineWrite.csrfBind ? { csrfBind: true } : {}), ...(args.headers ? { headers: args.headers } : {}) })
-    baselineWriteApplied = isSuccess(baselineWrite.exchange.status)
+    baselineWriteApplied = isSuccess(baselineWrite)
     ctx.require(baselineWriteApplied, 'baseline_write', `The baseline write was not accepted (${baselineWrite.exchange.status ?? 'no status'}).`, 'control')
   }
 
@@ -1204,7 +1201,7 @@ const persistedMutation = defineRecipe<PersistedMutationArgs>('persisted_mutatio
   const after = await ctx.send({ arm: 'control', role: 'post_mutation_read', method: readbackMethod, pathAndQuery: readbackPath, actor: readbackActor, ...jar })
 
   ctx.require(baseline.exchange.json !== undefined, 'baseline_read', 'The pre-mutation baseline read recorded no JSON body.', 'control')
-  ctx.require(isSuccess(probe.exchange.status), 'mutation_probe', `The mutating probe was not accepted (${probe.exchange.status ?? 'no status'}).`, 'probe')
+  ctx.require(isSuccess(probe), 'mutation_probe', `The mutating probe was not accepted (${probe.exchange.status ?? 'no status'}).`, 'probe')
   // A DELETE's separate readback proves persistence by reporting the resource gone; a 404/410
   // tombstone need not carry a JSON body (the persistence oracle handles that case).
   const tombstone = args.method.toUpperCase() === 'DELETE' &&
@@ -1339,8 +1336,8 @@ const booleanOrTiming = defineRecipe<BooleanOrTimingArgs>('boolean_or_timing', a
         ['control', 'probe', 'probe'], ['benign_baseline', 'tautology', 'contradiction'],
       )
       exchangeIds.push(benign.exchangeId, tautology.exchangeId, contradiction.exchangeId)
-      ctx.require(isSuccess(benign.exchange.status), 'benign_baseline', `The benign baseline returned ${benign.exchange.status ?? 'no status'} instead of a 2xx.`, 'control')
-      ctx.require(isSuccess(tautology.exchange.status), 'tautology', `The tautology arm returned ${tautology.exchange.status ?? 'no status'} instead of a 2xx.`, 'probe')
+      ctx.require(isSuccess(benign), 'benign_baseline', `The benign baseline returned ${benign.exchange.status ?? 'no status'} instead of a 2xx.`, 'control')
+      ctx.require(isSuccess(tautology), 'tautology', `The tautology arm returned ${tautology.exchange.status ?? 'no status'} instead of a 2xx.`, 'probe')
       ctx.require(contradiction.exchange.status !== null && contradiction.exchange.status >= 400 && contradiction.exchange.status < 500, 'contradiction', `The contradiction arm returned ${contradiction.exchange.status ?? 'no status'}; only a 4xx predicate failure is the paired status shape (a 5xx is a malformed request).`, 'probe')
     }
     return buildProofReceipt({
@@ -1554,9 +1551,9 @@ const disclosure = defineRecipe<DisclosureArgs>('disclosure', async (args, ctx) 
   })
 
   ctx.require(baseline.exchange.json !== undefined, 'probe_baseline', 'The probe actor\'s own baseline read recorded no JSON body.', 'control')
-  ctx.require(isSuccess(entitled.exchange.status), 'entitled_read', 'The entitled control was not served the victim record.', 'control')
-  ctx.require(isDenied(denied.exchange.status), 'denied_control', `The peer control returned ${denied.exchange.status ?? 'no status'} instead of a denial.`, 'control')
-  ctx.require(isSuccess(probe.exchange.status), 'probe_request', `The probe actor was not served the victim record (${probe.exchange.status ?? 'no status'}).`, 'probe')
+  ctx.require(isSuccess(entitled), 'entitled_read', 'The entitled control was not served the victim record.', 'control')
+  ctx.require(isDenied(denied), 'denied_control', `The peer control returned ${denied.exchange.status ?? 'no status'} instead of a denial.`, 'control')
+  ctx.require(isSuccess(probe), 'probe_request', `The probe actor was not served the victim record (${probe.exchange.status ?? 'no status'}).`, 'probe')
 
   return buildProofReceipt({
     vulnClass: args.vulnClass,
@@ -1902,7 +1899,7 @@ const conservedBalance = defineRecipe<ConservedBalanceArgs>('conserved_balance',
       ...(args.headers ? { headers: args.headers } : {}),
     }
     serialMutation = await ctx.send(buildStepRequest(serialSpec, 'control', 'serial_control_1', args.actor, args.headers, vars))
-    if (isSuccess(serialMutation.exchange.status)) {
+    if (isSuccess(serialMutation)) {
       serialPostRead = await ctx.send(buildStepRequest(postReadSpec, 'control', 'serial_post_read', args.actor, args.headers, vars))
     }
   } finally {
@@ -1916,7 +1913,7 @@ const conservedBalance = defineRecipe<ConservedBalanceArgs>('conserved_balance',
     serialMutation.exchangeId,
     ...(serialPostRead ? [serialPostRead.exchangeId] : []),
   ]
-  const ackedCount = burstSteps.filter(step => isSuccess(step.exchange.status)).length
+  const ackedCount = burstSteps.filter(step => isSuccess(step)).length
   const conservedBalanceMeta = {
     ...(args.balanceField ? { balanceField: args.balanceField } : {}),
     ...(args.capField ? { capField: args.capField } : {}),
