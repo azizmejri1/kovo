@@ -8,7 +8,12 @@
  *   - the README `docker-compose.yml` still pins `EXEC: "0"` on docker-proxy and mounts no docker.sock on `kovo`;
  *   - `--rescore` turns saved TAP / org-sim artifacts into the per-invariant verdict, failing closed (ordered section
  *     attribution, missing Chromium, unforwarded v10 flags, missing Docker).
+ *   - the kernel post-review backstop (`check-kernel-review.ts --fail-on-pending`) fails the verdict closed when the
+ *     scanned repo has an open `Post-review: pending <review-id>`.
  * Hermetic: no suites, no Docker, no network; every case spawns the script in --dry-run or --rescore mode.
+ * Git-hermetic: the backstop's history scan never reads the live checkout. Every spawn strips ambient `GIT_*` and
+ * points standard `GIT_DIR`/`GIT_WORK_TREE` at a temp fixture repo (default: one clean commit), so an unrelated open
+ * post-review on the developer's branch or `main` cannot flip these cases. The real, unmodified checker still runs.
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -30,8 +35,33 @@ const scratch: string[] = []
 test.after(() => { for (const d of scratch) rmSync(d, { recursive: true, force: true }) })
 const tempDir = (): string => { const d = mkdtempSync(join(tmpdir(), 'kovo-flip-gates-')); scratch.push(d); return d }
 
-function baseEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...extra }
+/** Temp git repo whose history is exactly `messages` (oldest first, empty commits); no hooks, signing, or user config. */
+function gitFixture(messages: string[]): string {
+  const dir = tempDir()
+  const env: NodeJS.ProcessEnv = { ...hermeticGitEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
+  const git = (args: string[]): void => {
+    const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'user.name=fixture',
+      '-c', 'user.email=fixture@example.invalid', ...args], { cwd: dir, env, encoding: 'utf8' })
+    assert.equal(r.status, 0, `git ${args[0]}: ${r.stderr}`)
+  }
+  git(['init', '-q'])
+  for (const m of messages) git(['commit', '-q', '--allow-empty', '-m', m])
+  return dir
+}
+
+/** process.env minus every ambient GIT_* (e.g. GIT_DIR exported by a hook running this suite). */
+function hermeticGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  for (const k of Object.keys(env)) if (k.startsWith('GIT_')) delete env[k]
+  return env
+}
+
+let cleanRepo: string | null = null
+/** One clean commit, zero post-reviews: the default history every spawn of the runner scans. */
+const cleanGitRepo = (): string => (cleanRepo ??= gitFixture(['chore: flip-gates fixture root']))
+
+function baseEnv(extra: Record<string, string> = {}, gitRepo: string = cleanGitRepo()): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...hermeticGitEnv(), GIT_DIR: join(gitRepo, '.git'), GIT_WORK_TREE: gitRepo, ...extra }
   for (const f of FLAGS) if (!(f in extra)) delete env[f]
   return env
 }
@@ -314,4 +344,49 @@ test('rescore: the flag state recorded with the artifacts wins over the rescore 
   assert.equal(j.withV10Flags, true, 'artifacts produced under --with-v10-flags are scored as flipped')
   assert.equal(j.layer2.v10FlagsForwarded, j.staticTopology.orgSimForwardsV10Flags)
   for (const c of j.plan.layer2.commands.filter((x: string) => x.startsWith('env '))) for (const f of FLAGS) assert.ok(c.includes(`${f}=1`))
+})
+
+// ---- kernel post-review backstop (fail-closed) --------------------------------------------------------------
+
+const passingLayer1 = (): string =>
+  layer1Artifacts(e2eTap({ ok: true, diags: ['engine phase done in 7000ms', 'total wall 9000ms; screenshot x.png'] }), { e2e: 0 })
+
+test('kernel backstop: a clean history passes and is actually scanned (not skipped)', () => {
+  const r = run(['--rescore', passingLayer1(), '--layer1'])
+  assert.equal(r.status, 0, r.stderr)
+  const kr = r.json!.kernelPostReview
+  assert.equal(kr.checked, true, 'the real checker ran and produced a scan')
+  assert.equal(kr.passed, true)
+  assert.equal(kr.openCount, 0)
+  assert.equal(r.json!.passed, true)
+})
+
+test('kernel backstop: an open "Post-review: pending" in the scanned repo fails every passing layer closed', () => {
+  const pending = gitFixture([
+    'chore: flip-gates fixture root',
+    'feat(kernel): optimistic fixture merge\n\nPost-review: pending flip-gates-fixture-open',
+  ])
+  const env = baseEnv({}, pending)
+  for (const [args, label] of [
+    [['--rescore', passingLayer1(), '--layer1'], 'layer1'],
+    [['--rescore', layer2Artifacts(), '--layer2'], 'layer2'],
+  ] as const) {
+    const r = run([...args], env)
+    assert.equal(r.status, 1, `${label}: an open post-review blocks the flip verdict`)
+    assert.equal(r.json![label].passed, true, `${label} itself passed; only the backstop fails it`)
+    const kr = r.json!.kernelPostReview
+    assert.equal(kr.checked, true)
+    assert.equal(kr.passed, false)
+    assert.equal(kr.openCount, 1)
+    assert.equal(kr.open[0].reviewId, 'flip-gates-fixture-open', 'the fixture history (not the live checkout) was scanned')
+    assert.equal(r.json!.passed, false)
+  }
+})
+
+test('kernel backstop: a history that is not a git repo fails closed', () => {
+  const r = run(['--rescore', passingLayer1(), '--layer1'], baseEnv({}, tempDir()))
+  assert.equal(r.status, 1)
+  assert.equal(r.json!.layer1.passed, true)
+  assert.equal(r.json!.kernelPostReview.passed, false)
+  assert.equal(r.json!.passed, false)
 })
