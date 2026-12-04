@@ -172,8 +172,8 @@ function findObjectInCollectionArray(node: unknown, hit: (r: Rec) => boolean, d 
   }
   return null
 }
-const fkRefVals = (r: Rec, keys: ReadonlySet<string>): string[] =>
-  isPendingObj(r) ? [] : Object.entries(r).flatMap(([k, v]) => keys.has(snakeKey(k)) && isSc(v) ? [String(v).trim()] : [])
+const fkRow = (keys: ReadonlySet<string>) => (n: unknown, p: (v: string) => boolean): Rec | null =>
+  findObjectInCollectionArray(n, r => !isPendingObj(r) && Object.entries(r).some(([k, v]) => keys.has(snakeKey(k)) && isSc(v) && p(String(v).trim())))
 export function sameParentCollection(anchorF: FactExchange, baseF: FactExchange, victimT: string, attackerT: string): boolean {
   if (baseF.operationKey === anchorF.operationKey) return true
   if (baseF.transport !== 'rest' || anchorF.transport !== 'rest' || baseF.method !== anchorF.method) return false
@@ -266,8 +266,7 @@ function relValueBindsVictimId(n: unknown, allowed: ReadonlySet<string>, vid: st
     if (isRelSkipKey(sk)) return false
     const s = snakeKey(sk)
     if (allowed.has(s)) {
-      return (isSc(sv) && String(sv).trim() === vid)
-        || Boolean(sv && typeof sv === 'object' && relValueBindsVictimId(sv, allowed, vid, true, d + 1))
+      return (isSc(sv) && String(sv).trim() === vid) || Boolean(sv && typeof sv === 'object' && relValueBindsVictimId(sv, allowed, vid, true, d + 1))
     }
     return d <= 2 && REL_WRAP_KEYS.has(s) && Boolean(sv && typeof sv === 'object' && relValueBindsVictimId(sv, allowed, vid, arrOk, d + 1))
   })
@@ -358,9 +357,9 @@ export function evaluateSecondaryFkWrite(
   if (!graph.integrity.ok) return fail('transcript_integrity_failed', 'transcript integrity failed', ev)
   const anchorFact = graph.exchangesById.get(anchorKey)!, probeFact = graph.exchangesById.get(probeKey)!
   const beforeFact = graph.exchangesById.get(beforeKey)!, afterFact = graph.exchangesById.get(afterKey)!
-  const anchorData = stripErrorSubtrees(anchorFact.responseJson), fkKeys = fkExpectedKeys(fkField).allowed, ownObj = findObjectById(anchorData, victimFkId)
-  // FK-ref anchor (no parent listing): a victim child row carries the FK; baselines then need an attacker partition proof
-  const fkRef = ownObj ? null : findObjectInCollectionArray(anchorData, r => fkRefVals(r, fkKeys).includes(victimFkId)), victimObj = ownObj ?? fkRef
+  const anchorData = stripErrorSubtrees(anchorFact.responseJson), fkR = fkRow(fkExpectedKeys(fkField).allowed), ownObj = findObjectById(anchorData, victimFkId)
+  // FK-ref anchor (no parent listing): a victim child row carries the FK; a baseline needs own FK values disjoint from the anchor's
+  const fkRef = ownObj ? null : fkR(anchorData, v => v === victimFkId), victimObj = ownObj ?? fkRef
   const anchorOk = readChecks.isCanonicalSingle(anchor, anchorFact, [victimFkId]) && isHttp2xx(anchorFact.status)
     && anchorFact.semanticOutcome === 'ok' && !anchorFact.hasTypedDenialError && isSubstantiveSuccess(anchorFact) && victimObj !== null
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim setup unverified', ev)
@@ -383,12 +382,10 @@ export function evaluateSecondaryFkWrite(
     if (anchorIsCollection && !isAnonExchange(ex) && normStr(ex.actorTenant) === attackerTenant
       && normStr(ex.origin) === normStr(anchorFact.origin) && normStr(ex.origin) === normStr(probeFact.origin)
       && anchor.seq! < ex.seq! && ex.seq! < probe.seq! && isHttp2xx(ef.status) && ef.semanticOutcome === 'ok' && !ef.hasTypedDenialError
-      && !endsWithDynamicSegment(ef.pathTemplate) && hasCollectionArray(stripErrorSubtrees(ef.responseJson))
-      && !targetsExactObject(ex, victimFkId, ef)
-      && (!fkRef || findObjectInCollectionArray(stripErrorSubtrees(ef.responseJson), r => fkRefVals(r, fkKeys).some(isValidBaselineObjectId)) !== null)
+      && !endsWithDynamicSegment(ef.pathTemplate) && hasCollectionArray(stripErrorSubtrees(ef.responseJson)) && !targetsExactObject(ex, victimFkId, ef)
+      && (!fkRef || (fkR(stripErrorSubtrees(ef.responseJson), isValidBaselineObjectId) && !fkR(ef.responseJson, v => !!fkR(anchorData, w => w === v))))
       && readChecks.isCanonicalPair({
-        victimEx: anchor, victimFact: anchorFact, attackerEx: ex, attackerFact: ef,
-        victimTenant, attackerTenant, forbiddenTokens: [victimFkId],
+        victimEx: anchor, victimFact: anchorFact, attackerEx: ex, attackerFact: ef, victimTenant, attackerTenant, forbiddenTokens: [victimFkId],
       })) {
       baselines.push(ex)
     }
@@ -485,8 +482,7 @@ export function evaluateSecondaryFkWrite(
     if (ex.seq! <= after.seq! && isShareOrGrantFact(ef, ex.isShareOrGrantMutation === true, false)) {
       return fail('intervening_share_or_grant', `share/grant ${ex.exchangeId}`, { ...evPub, interveningShareFree: false })
     }
-    if (isBetweenSeq(ex, before, after) && !ef.isReadOperation
-      && (isHttp2xx(ef.status) || (ef.semanticOutcome === 'ok' && !ef.hasTypedDenialError))) {
+    if (isBetweenSeq(ex, before, after) && !ef.isReadOperation && (isHttp2xx(ef.status) || (ef.semanticOutcome === 'ok' && !ef.hasTypedDenialError))) {
       return fail('intervening_mutation', `mutation ${ex.exchangeId}`, { ...evPub, interveningShareFree: false })
     }
   }
