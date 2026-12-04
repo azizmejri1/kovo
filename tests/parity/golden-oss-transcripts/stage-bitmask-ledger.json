@@ -449,11 +449,10 @@
       "transport": "rest",
       "severity": "high",
       "blockingStages": [
-        "S1",
-        "S4"
+        "S1"
       ],
       "targetPhase": 2,
-      "requiredPrimitive": "K3",
+      "requiredPrimitive": "existing",
       "hasFixture": true
     },
     {

@@ -19,24 +19,6 @@
       "reason": "Precision-sensitive signed-scope manifest signing; keep unwired until measured-gate ticket lands."
     },
     {
-      "key": "src/server/kernel/support/capability-lattice.ts::assessCapabilityDominance",
-      "disposition": "keep-unwired",
-      "ticket": "V11-M4A-K3-CAPABILITY-LATTICE-WIRING",
-      "reason": "Pure confirmation-kernel capability-lattice core landed ahead of oracle wiring under optimistic post-merge review (Post-review: pending v11-m4a-k3); keep unwired until the K3 RBAC oracle wiring clears its measured gate."
-    },
-    {
-      "key": "src/server/kernel/support/capability-lattice.ts::buildCapabilityLattice",
-      "disposition": "keep-unwired",
-      "ticket": "V11-M4A-K3-CAPABILITY-LATTICE-WIRING",
-      "reason": "Pure confirmation-kernel capability-lattice core landed ahead of oracle wiring under optimistic post-merge review (Post-review: pending v11-m4a-k3); keep unwired until the K3 RBAC oracle wiring clears its measured gate."
-    },
-    {
-      "key": "src/server/kernel/support/capability-lattice.ts::evaluateSuperiorTargetMutation",
-      "disposition": "keep-unwired",
-      "ticket": "V11-M4A-K3-CAPABILITY-LATTICE-WIRING",
-      "reason": "Pure confirmation-kernel capability-lattice core landed ahead of oracle wiring under optimistic post-merge review (Post-review: pending v11-m4a-k3); keep unwired until the K3 RBAC oracle wiring clears its measured gate."
-    },
-    {
       "key": "src/server/qa-anomalies.ts::inspectRunPostCompletionAnomalies",
       "disposition": "keep-unwired",
       "ticket": "FOUNDRY-PHASE1B-QA-DOGFOOD",

@@ -44,7 +44,7 @@ export const FAMILY_SPECS = {
   nested_connect: { count: 4, phase: 2, primitives: ['existing', 'K2a'] },
   weak_permission_bfla: { count: 4, phase: 2, primitives: ['existing', 'K3'] },
   graphql_field_rls: { count: 4, phase: 2, primitives: ['K2a'] },
-  owner_demotion: { count: 1, phase: 2, primitives: ['K3'] },
+  owner_demotion: { count: 1, phase: 2, primitives: ['existing', 'K3'] },
   step_up_2fa: { count: 2, phase: 2, primitives: ['K3'] },
   dual_principal: { count: 10, phase: 3, primitives: ['K4'] },
   anti_abuse: { count: 3, phase: 3, primitives: ['AntiAbuse'] },
@@ -119,7 +119,8 @@ export function validateLedger(ledger: StageBitmaskLedger): string[] {
 // Golden transcript fixtures
 // ---------------------------------------------------------------------------------------------
 
-export type GoldenOracle = 'tenancy_canary' | 'intra_tenant_rbac'
+export type GoldenOracle = 'tenancy_canary' | 'intra_tenant_rbac' | 'field_scope_rls'
+const GOLDEN_ORACLES: readonly GoldenOracle[] = ['tenancy_canary', 'intra_tenant_rbac', 'field_scope_rls']
 
 export interface GoldenPersona { readonly handle: string; readonly tenant: string; readonly role: string }
 
@@ -162,6 +163,10 @@ export interface GoldenBindings {
   readonly targetTenant?: string
   readonly readbackMarker?: string
   readonly readbackField?: string
+  // field_scope_rls (K2a): `victimCanary` + `mintLedger` attribute `c`; the probe is the p_low bypass witness.
+  readonly objectId?: string
+  readonly fieldPath?: string
+  readonly privilegedRead?: string
 }
 
 export interface GoldenFixture {
@@ -204,7 +209,7 @@ export function validateFixtures(fixtures: readonly GoldenFixture[], ledger: Sta
     if (!entry) { errs.push(`${at}: unknown archetype ${f.archetype}`); continue }
     if (!entry.hasFixture) errs.push(`${at}: ledger entry ${entry.id} has hasFixture=false`)
     if (f.transport !== entry.transport) errs.push(`${at}: transport ${f.transport} != ledger ${entry.transport}`)
-    if (f.oracle !== 'tenancy_canary' && f.oracle !== 'intra_tenant_rbac') errs.push(`${at}: unknown oracle`)
+    if (!GOLDEN_ORACLES.includes(f.oracle)) errs.push(`${at}: unknown oracle`)
     const exIds = new Set(f.exchanges.map(x => x.id))
     if (exIds.size !== f.exchanges.length) errs.push(`${at}: duplicate exchange ids`)
     const seqs = f.exchanges.map(x => x.seq)
@@ -232,7 +237,7 @@ export function validateFixtures(fixtures: readonly GoldenFixture[], ledger: Sta
 
 function boundExchangeIds(b: GoldenBindings): string[] {
   const singles = [b.probe, b.beforeRead, b.afterRead, b.victimSetup, b.attackerBaseline, b.privilegedControl,
-    b.capabilityUnlockBefore, b.capabilityUnlockAfter]
+    b.capabilityUnlockBefore, b.capabilityUnlockAfter, b.privilegedRead]
   return [...singles, ...(b.anon ?? []), ...(b.controls ?? []), ...(b.transcript ?? [])].filter((x): x is string => typeof x === 'string')
 }
 
@@ -271,20 +276,38 @@ export function replayFixture(f: GoldenFixture, kernel: BoundKernel = createKern
   const probe = byId.get(b.probe)
   if (!probe) throw new Error(`fixture ${f.id}: probe exchange ${b.probe} missing`)
   const sorted = [...f.exchanges].sort((a, c) => a.seq - c.seq)
-  const graph = buildEvidenceFactGraph({
-    exchanges: sorted.map(x => {
-      const p = x.persona ? f.personas.find(pp => pp.handle === x.persona) : undefined
-      return {
-        exchangeId: x.id, seq: x.seq, origin: f.origin, method: x.method, pathAndQuery: x.path, actorPersona: p?.handle ?? null,
-        tenant: p?.tenant ?? null, role: p?.role ?? null, status: x.status, requestHeaders: x.requestHeaders ?? null,
-        ...(x.requestBody !== undefined ? { requestJson: x.requestBody } : {}),
-        ...(x.responseJson !== undefined ? { responseJson: x.responseJson } : {}),
-        ...(x.responseBody !== undefined ? { responseBody: x.responseBody } : {}),
-      }
-    }),
+  const rawExchanges = (withSessions: boolean) => sorted.map(x => {
+    const p = x.persona ? f.personas.find(pp => pp.handle === x.persona) : undefined
+    // Fixture JSON never carries credentials; field_scope_rls session binding uses one opaque host session per persona.
+    const headers = withSessions && p ? { ...x.requestHeaders, authorization: `Bearer session-${p.handle}` } : x.requestHeaders
+    return {
+      exchangeId: x.id, seq: x.seq, origin: f.origin, method: x.method, pathAndQuery: x.path, actorPersona: p?.handle ?? null,
+      tenant: p?.tenant ?? null, role: p?.role ?? null, status: x.status, requestHeaders: headers ?? null,
+      ...(x.requestBody !== undefined ? { requestJson: x.requestBody } : {}),
+      ...(x.responseJson !== undefined ? { responseJson: x.responseJson } : {}),
+      ...(x.responseBody !== undefined ? { responseBody: x.responseBody } : {}),
+    }
   })
+  const graph = buildEvidenceFactGraph({ exchanges: rawExchanges(false) })
   const probeTransport = graph.exchangesById.get(b.probe)?.transport ?? 'rest'
   const opt = <K extends string, V>(k: K, v: V | undefined): Partial<Record<K, V>> => (v === undefined ? {} : { [k]: v } as Record<K, V>)
+  if (f.oracle === 'field_scope_rls') {
+    const fsGraph = buildEvidenceFactGraph({
+      exchanges: rawExchanges(true),
+      mintedCanaries: (b.mintLedger ?? []).map(m => ({
+        value: m.canary, tenant: m.ownerTenant, persona: m.ownerPersona, mintExchangeId: m.mintedInExchangeId ?? null,
+        mintSeq: m.mintedSeq ?? null, objectId: b.objectId ?? null,
+      })),
+    })
+    const v = kernel.evaluateFieldScopeRls({
+      graph: fsGraph,
+      claim: {
+        canary: b.victimCanary ?? '', objectId: b.objectId ?? '', fieldPath: b.fieldPath ?? '',
+        privilegedExchangeId: b.privilegedRead ?? '', witnessExchangeId: b.probe,
+      },
+    })
+    return { id: f.id, confirmed: v.confirmed, rejectedBy: v.rejectedBy, probeTransport, graphIntegrityOk: graph.integrity.ok }
+  }
   if (f.oracle === 'tenancy_canary') {
     const input: TenancyCanaryInput = {
       mode: b.mode ?? 'read', victimCanary: b.victimCanary ?? '', hostMintLedger: b.mintLedger ?? [],
