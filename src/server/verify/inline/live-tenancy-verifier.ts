@@ -21,7 +21,7 @@ import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import {
   attributeOwnerlessMutationMint, buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
-  findMarkerField, hasSecondaryFkWriteSignal, isBenignFieldOnlyPatchExchange, isCleanEmptyQueryGet, isValidBaselineId,
+  findMarkerField, hasSecondaryFkWriteSignal, isBenignFieldOnlyPatchExchange, isBindableCreateResponse, isCleanEmptyQueryGet, isValidBaselineId,
   parsePathAndQuery, registerBaselineIdsFromExchange, resolveSecondaryFkWritePlan, responseHasRoleField,
   sameConcretePathAndQuery,
 } from './live-tenancy-baseline-helpers.ts'
@@ -48,6 +48,8 @@ export interface LiveTenancyVerifierInput {
   readonly terminalExchangeId?: string; readonly ownerExchangeId?: string; readonly controlExchangeId?: string
   /** Optional host-minted canary records (merged with host persona `canaryMarkers`). */
   readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  /** C11: mints scoped ONLY to the current proof plan; when set, replaces `hostMintLedger` and the victim mint is the first scoped one (no run-wide waterfall). */
+  readonly scopedMintLedger?: readonly HostCanaryMintRecord[]
   /** Optional host-verified intra-tenant role premises (never from LLM args). */
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
 }
@@ -332,7 +334,7 @@ function findVictimSeedExchange(
   const byPersona = (ex: TenancyCanaryExchange) => (ownerPersona ? norm(ex.actorPersona) === norm(ownerPersona) : norm(ex.actorTenant) === norm(ownerTenant))
   const byTenant = (ex: TenancyCanaryExchange) => isNamedTenant(ownerTenant) && norm(ex.actorTenant) === norm(ownerTenant)
   const search = (matchActor: (ex: TenancyCanaryExchange) => boolean): TenancyCanaryExchange | undefined => {
-    const okBefore = (ex: TenancyCanaryExchange) => matchActor(ex) && (ex.seq ?? 0) < probeSeq && ex.status >= 200 && ex.status < 300
+    const okBefore = (ex: TenancyCanaryExchange) => matchActor(ex) && (ex.seq ?? 0) < probeSeq && isBindableCreateResponse(ex.status, ex.responseHeaders)
     return allExchanges.find(ex => okBefore(ex) && exchangeTextHas(ex, marker, 'req'))
       ?? (ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === ownerExchangeId && matchActor(ex) && (ex.seq ?? 0) < probeSeq && exchangeTextHas(ex, marker, 'any')) : undefined)
       ?? allExchanges.find(ex => okBefore(ex) && exchangeTextHas(ex, marker, 'res'))
@@ -355,7 +357,7 @@ function buildHostMintLedger(
     let rec = m
     if (!rec.ownerPersona || !isNamedTenant(rec.ownerTenant)) {
       const firstSub = rec.purpose === 'victim_seed'
-        ? allExchanges.find(ex => ex.actorPersona !== null && isNamedTenant(ex.actorTenant) && (ex.seq ?? 0) < probeSeq && ex.status >= 200 && ex.status < 300 && exchangeTextHas(ex, rec.canary, 'req'))
+        ? allExchanges.find(ex => ex.actorPersona !== null && isNamedTenant(ex.actorTenant) && (ex.seq ?? 0) < probeSeq && isBindableCreateResponse(ex.status, ex.responseHeaders) && exchangeTextHas(ex, rec.canary, 'req'))
           ?? allExchanges.find(ex => ex.actorPersona !== null && isNamedTenant(ex.actorTenant) && (ex.seq ?? 0) < probeSeq && ex.status >= 200 && ex.status < 300 && exchangeTextHas(ex, rec.canary, 'res'))
         : allExchanges.find(ex => ex.actorPersona !== null && isNamedTenant(ex.actorTenant) && exchangeTextHas(ex, rec.canary, 'req'))
       if (firstSub && firstSub.actorPersona && isNamedTenant(firstSub.actorTenant)) {
@@ -430,7 +432,8 @@ function evaluateLiveTenancyCanary(
   probe: TenancyCanaryExchange,
 ): LiveTenancyVerificationOutcome {
   const probeDec = decodeEx(probe)
-  const hostMintLedger = buildHostMintLedger(allExchanges, dir, probe, input.hostMintLedger ?? [], input.ownerExchangeId)
+  const scoped = input.scopedMintLedger ? new Set(input.scopedMintLedger.map(m => m.canary)) : null
+  const hostMintLedger = buildHostMintLedger(allExchanges, dir, probe, input.scopedMintLedger ?? input.hostMintLedger ?? [], input.ownerExchangeId)
   const explicitOwner = input.ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === input.ownerExchangeId) : undefined
   const secFkPlan = (input.mode === 'secondary_fk_write' || (!input.mode && !probeDec.req.isReadOperation && probe.method !== 'DELETE'))
     ? resolveSecondaryFkWritePlan({ allExchanges, probe, hostMintLedger, ...(explicitOwner ? { explicitOwner } : {}) })
@@ -476,14 +479,15 @@ function evaluateLiveTenancyCanary(
   const seedMints = victimMints.filter(m => m.purpose === 'victim_seed'), baselineMints = victimMints.filter(m => m.purpose === 'victim_baseline_id')
   const probeSelectorIds = new Set([...pathOnly(probe.path).split('/'), ...Object.values(probe.query ?? {}), ...(extractSelectorValues(decodeRequestArgsMeta({ origin: probe.origin, method: probe.method, path: probe.path, ...(probe.query ? { query: probe.query } : {}), ...(probe.requestHeaders ? { headers: probe.requestHeaders } : {}), ...(probe.requestBody !== undefined ? { body: probe.requestBody } : {}) }, probeDec.req).args, true) ?? [])]) // C5-P1: exact id values in path segments, query, JSON body, GraphQL variables/inline args and tRPC input
   const probeTargetsBaseline = (m: HostCanaryMintRecord): boolean => probeSelectorIds.has(m.canary) || exchangeTextHas(probe, m.canary, 'res'), boundFirst = (ms: readonly HostCanaryMintRecord[]): HostCanaryMintRecord | undefined => ms.find(m => Boolean(m.mintedInExchangeId))
-  let selectedMint = useSecFk && secFkPlan ? secFkPlan.victimMint
+  const targetedBaseline = (): HostCanaryMintRecord | undefined => baselineMints.find(m => { const anc = findAnchorForMint(m); return Boolean(anc && probeTargetsBaseline(m) && findAttackerBaselineExchange(allExchanges, anc, probe, norm(probe.actorTenant), m.canary)) })
+    ?? baselineMints.find(m => probeTargetsBaseline(m) && findAnchorForMint(m) !== undefined)
+  // C11-F3: on a read, an anchored seed absent from the probe data (unrelated route / world seed) never shadows a probe-targeted baseline id.
+  let selectedMint = useSecFk && secFkPlan ? secFkPlan.victimMint : scoped ? victimMints.find(m => scoped.has(m.canary))
     : (explicitOwner ? seedMints.find(m => exchangeTextHas(explicitOwner, m.canary, 'any')) : undefined)
     ?? seedMints.find(m => mode === 'read' && exchangeTextHas(probe, m.canary, 'res') && findAnchorForMint(m) !== undefined)
+    ?? (mode === 'read' ? targetedBaseline() : undefined)
     ?? seedMints.find(m => { const anc = findAnchorForMint(m); return Boolean(anc && (mode === 'read' || findAfterForAnchor(anc))) })
-    ?? seedMints.find(m => findAnchorForMint(m) !== undefined)
-    ?? baselineMints.find(m => { const anc = findAnchorForMint(m); return Boolean(anc && probeTargetsBaseline(m) && findAttackerBaselineExchange(allExchanges, anc, probe, norm(probe.actorTenant), m.canary)) })
-    ?? baselineMints.find(m => probeTargetsBaseline(m) && findAnchorForMint(m) !== undefined)
-    ?? boundFirst(seedMints) ?? boundFirst(baselineMints) ?? seedMints[0] ?? baselineMints[0] // C5-P1: an unbound seed mint never shadows a bound baseline mint
+    ?? seedMints.find(m => findAnchorForMint(m) !== undefined) ?? targetedBaseline() ?? boundFirst(seedMints) ?? boundFirst(baselineMints) ?? seedMints[0] ?? baselineMints[0] // C5-P1: an unbound seed mint never shadows a bound baseline mint
   const anchor = useSecFk && secFkPlan ? secFkPlan.victimSetupExchange : (selectedMint ? findAnchorForMint(selectedMint) : explicitOwner)
   const attackerBaselineExchange = useSecFk && secFkPlan ? secFkPlan.attackerBaselineExchange
     : (selectedMint?.purpose === 'victim_baseline_id' && anchor ? findAttackerBaselineExchange(allExchanges, anchor, probe, norm(probe.actorTenant), selectedMint.canary) : undefined)
@@ -783,7 +787,7 @@ export function bindHostMintsFromRecordedExchanges(ledger: HostCanaryMintRecord[
       if (!`${ex.pathAndQuery}\n${ex.requestBody ?? ''}\n${safeSerialize(ex.requestJson)}`.includes(m.canary)) continue
       const id = dir.get(norm(ex.persona)), tenant = id?.tenant
       if (!id || !tenant || (m.ownerPersona ? norm(m.ownerPersona) !== norm(id.handle) : isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== tenant)) return // foreign / anon carrier first: never re-attribute custody
-      if (ex.status >= 200 && ex.status < 300) { ledger[i] = { ...m, ownerPersona: m.ownerPersona || id.handle, ownerTenant: isNamedTenant(m.ownerTenant) ? m.ownerTenant : tenant, mintedInExchangeId: ex.exchangeId, mintedSeq: idx + 1 }; bound += 1; return }
+      if (isBindableCreateResponse(ex.status, ex.responseHeaders)) { ledger[i] = { ...m, ownerPersona: m.ownerPersona || id.handle, ownerTenant: isNamedTenant(m.ownerTenant) ? m.ownerTenant : tenant, mintedInExchangeId: ex.exchangeId, mintedSeq: idx + 1 }; bound += 1; return }
     }
   })
   return bound
