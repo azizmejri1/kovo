@@ -11,7 +11,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, rmdirSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, or, sql, type SQL } from 'drizzle-orm'
 import type { BenchmarkFunnel, CallerCompatibility, CodeLocation, DynamicRetestVerdict, EndpointSource, FailureTaxonomyBucket, Finding, InlineVerifyFeedback, OwaspCategory, ParamLocation, PatchProposalStatus, SecondOrderCanaryStatus, VerificationTier } from '../../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { chainFindingDedupKey, type FindingProvenance, type FindingVerificationClass } from '../../../report-summary.ts'
@@ -33,6 +33,12 @@ interface PreservedReadbackEndpoint { exchangeId: string; method: string; pathAn
 interface SecondaryReceiptSource { finding: Finding; replaySpecId?: string | null }
 type SpecLookup = (specId: string) => { spec: unknown; proofReceipt?: unknown } | undefined
 type ExchangeLookup = (exchangeId: string) => { id: string; method: string; pathAndQuery: string; status: number } | undefined
+type FactFilter = { includeTainted?: boolean; origin?: string; kind?: string; query?: string }
+type EndpointFilter = { origin?: string; method?: string; source?: EndpointSource; untestedClass?: string; minRiskScore?: number; maxCoveragePct?: number }
+/** C7 keyset walker: re-query `page(lastRow)` until a short page — yields EVERY row with O(pageSize) memory, zero truncation. */
+function* keysetWalk<T>(pageSize: number, page: (after: T | undefined) => T[]): Generator<T, void, undefined> {
+  for (let rows = page(undefined); ; rows = page(rows[rows.length - 1])) { yield* rows; if (rows.length < pageSize) return }
+}
 
 function isValidCompositeReceiptObj(raw: unknown): raw is Record<string, unknown> {
   if (!raw || typeof raw !== 'object') return false
@@ -674,6 +680,18 @@ export class FindingsRepository {
     }).slice(0, limit)
   }
 
+  /** C7: newest exchanges whose REQUEST side (path+query / request headers) carries `token`, over the WHOLE run; origin approval is SQL-pushed so `limit` never truncates matches. */
+  findExchangesWithRequestCarrier(runId: string, token: string, opts: { approvedOrigins?: ReadonlySet<string>; limit?: number } = {}): BrokerExchange[] {
+    this.session.flushNow(); this.session.requireRun(runId)
+    const t = tables.brokerExchanges, approved = opts.approvedOrigins ? [...opts.approvedOrigins] : undefined
+    if (!token || approved?.length === 0) return []
+    const inApproved = approved && sql.join(approved.map(o => sql`${o}`), sql`, `)
+    return this.session.db.select().from(t).where(and(eq(t.runId, runId), sql`(instr(${t.pathAndQuery}, ${token}) > 0 OR instr(${t.reqHeaders}, ${token}) > 0)`,
+      inApproved && sql`${t.origin} IN (${inApproved}) AND ${t.finalOrigin} IN (${inApproved}) AND NOT EXISTS (
+        SELECT 1 FROM json_each(${t.redirectOrigins}) WHERE json_each.value NOT IN (${inApproved}))`,
+    )).orderBy(desc(t.createdAt), asc(t.id)).limit(resolvePageLimit(opts.limit, 10)).all()
+  }
+
   // --- Retention GC & storage footprint (v6.2) ---
 
   /**
@@ -749,14 +767,7 @@ export class FindingsRepository {
         .map(row => row.id)
     }
     for (const runId of runIds) {
-      const pruned = this.pruneExchangeRows({
-        runId,
-        olderThanMs: retentionDays * 24 * 60 * 60_000,
-        keepLatest,
-        batchSize: options.batchSize,
-        now,
-        emitEvent: false,
-      })
+      const pruned = this.pruneExchangeRows({ runId, olderThanMs: retentionDays * 24 * 60 * 60_000, keepLatest, batchSize: options.batchSize, now, emitEvent: false })
       if (pruned.exchanges === 0) continue
       result.runs += 1
       result.exchanges += pruned.exchanges
@@ -886,13 +897,7 @@ export class FindingsRepository {
 
   private pruneExchangeBatch(
     runId: string,
-    state: {
-      cursor: number
-      cutoff: number | null
-      keepRowid: number | null
-      batchSize: number
-      protectedIds: ReadonlySet<string>
-    },
+    state: { cursor: number; cutoff: number | null; keepRowid: number | null; batchSize: number; protectedIds: ReadonlySet<string> },
   ): { fetched: number; rows: number; ftsRows: number; lastRowid: number; blobIds: string[] } | null {
     const conditions = ['run_id = ?']
     const params: Array<string | number> = [runId]
@@ -1061,14 +1066,22 @@ export class FindingsRepository {
     return fact
   }
 
-  listFacts(runId: string, opts: {
-    includeTainted?: boolean
-    origin?: string
-    kind?: string
-    query?: string
-    limit?: number
-    offset?: number
-  } = {}): Fact[] {
+  /** One UI/RPC page of facts. Implicit 100-row default is DEPRECATED for internal callers (silent truncation): pass `limit` or use `iterateFacts`. */
+  listFacts(runId: string, opts: FactFilter & { limit?: number; offset?: number } = {}): Fact[] {
+    return this.session.db.select().from(tables.facts).where(and(...this.factConditions(runId, opts)))
+      .orderBy(desc(tables.facts.createdAt), asc(tables.facts.id))
+      .limit(resolvePageLimit(opts.limit, 100)).offset(resolvePageOffset(opts.offset)).all()
+  }
+
+  /** C7: keyset walk over EVERY fact matching `opts` in `listFacts` order (createdAt desc, id asc); O(pageSize) memory. */
+  iterateFacts(runId: string, opts: FactFilter & { pageSize?: number } = {}): Generator<Fact, void, undefined> {
+    const t = tables.facts, conditions = this.factConditions(runId, opts), pageSize = resolvePageLimit(opts.pageSize, 500)
+    return keysetWalk<Fact>(pageSize, after => this.session.db.select().from(t)
+      .where(and(...conditions, after ? sql`(-${t.createdAt}, ${t.id}) > (${-after.createdAt}, ${after.id})` : undefined))
+      .orderBy(desc(t.createdAt), asc(t.id)).limit(pageSize).all())
+  }
+
+  private factConditions(runId: string, opts: FactFilter): SQL[] {
     this.assertTenantRun(runId)
     const conditions = [eq(tables.facts.runId, runId)]
     if (!opts.includeTainted) conditions.push(eq(tables.facts.tainted, false))
@@ -1086,11 +1099,7 @@ export class FindingsRepository {
         ${tables.facts.origin} || ' ' || ${tables.facts.kind} || ' ' || ${tables.facts.summary} || ' ' || ${tables.facts.data}
       ) LIKE ${pattern}`)
     }
-    const limit = resolvePageLimit(opts.limit, 100)
-    const offset = resolvePageOffset(opts.offset)
-    return this.session.db.select().from(tables.facts).where(and(...conditions))
-      .orderBy(desc(tables.facts.createdAt), asc(tables.facts.id))
-      .limit(limit).offset(offset).all()
+    return conditions
   }
 
   addGraphEdge(runId: string, edge: {
@@ -1431,11 +1440,7 @@ export class FindingsRepository {
           + `${row.finding.category ?? 'claimed'} oracle (${evidence.kind}: ${evidence.verdict ?? 'no verdict'}).`
           + (row.finding.reason ? ` Prior: ${row.finding.reason}` : ''),
       }
-      const encoded = FindingCodec.toUpdateColumns({
-        finding: demoted,
-        verificationClass: 'open_proof_gap',
-        verificationTier: null,
-      })
+      const encoded = FindingCodec.toUpdateColumns({ finding: demoted, verificationClass: 'open_proof_gap', verificationTier: null })
       this.session.client.prepare(`
         UPDATE findings
         SET verification_class = ?, verification_tier = ?,
@@ -1562,9 +1567,7 @@ export class FindingsRepository {
       exchangeIds: [...new Set(exchangeIds)],
       createdAt: Date.now(),
     }).returning().get()
-    this.session.event(run.id, 'retest.complete', `Verify Fix retest verdict: ${verdict}.`, {
-      retestId: row.id, findingId, replaySpecId, verdict,
-    })
+    this.session.event(run.id, 'retest.complete', `Verify Fix retest verdict: ${verdict}.`, { retestId: row.id, findingId, replaySpecId, verdict })
     return row
   }
 
@@ -2249,11 +2252,7 @@ export class FindingsRepository {
         if (existing?.status === 'reported') {
           if (existing.linkedFindingId) {
             const linkedRow = runFindings.find(r => r.id === existing.linkedFindingId)
-              ?? this.session.db.select({
-                id: tables.findings.id,
-                supersededByFindingId: tables.findings.supersededByFindingId,
-                finding: tables.findings.finding,
-              })
+              ?? this.session.db.select({ id: tables.findings.id, supersededByFindingId: tables.findings.supersededByFindingId, finding: tables.findings.finding })
                 .from(tables.findings)
                 .where(and(eq(tables.findings.runId, run.id), eq(tables.findings.id, existing.linkedFindingId)))
                 .get()
@@ -2813,17 +2812,28 @@ export class FindingsRepository {
     }, { behavior: 'immediate' })
   }
 
-  listEndpoints(runId: string, filter?: {
-    origin?: string
-    method?: string
-    source?: EndpointSource
-    untestedClass?: string
-    minRiskScore?: number
-    maxCoveragePct?: number
-    orderBy?: 'risk' | 'coverage' | 'updated'
-    limit?: number
-    offset?: number
-  }): EndpointRow[] {
+  /** One UI/RPC page of endpoints. Implicit 500-row default is DEPRECATED for internal callers (silent truncation): pass `limit` or use `iterateEndpoints`. */
+  listEndpoints(runId: string, filter?: EndpointFilter & { orderBy?: 'risk' | 'coverage' | 'updated'; limit?: number; offset?: number }): EndpointRow[] {
+    const conditions = this.endpointConditions(runId, filter)
+    const orderBy = filter?.orderBy ?? 'risk'
+    const order = orderBy === 'coverage'
+      ? [sql`coalesce(${tables.endpoints.coveragePct}, -1) asc`, desc(tables.endpoints.riskScore), asc(tables.endpoints.id)]
+      : orderBy === 'updated'
+        ? [desc(tables.endpoints.updatedAt), asc(tables.endpoints.id)]
+        : [desc(tables.endpoints.riskScore), sql`coalesce(${tables.endpoints.coveragePct}, 0) asc`, asc(tables.endpoints.id)]
+    return this.session.db.select().from(tables.endpoints).where(and(...conditions))
+      .orderBy(...order).limit(resolvePageLimit(filter?.limit, 500)).offset(resolvePageOffset(filter?.offset)).all()
+  }
+
+  /** C7: keyset walk over EVERY endpoint in `listEndpoints` risk order; O(pageSize) memory. Keys re-read per page: collect ids first if mutating risk/coverage mid-walk. */
+  iterateEndpoints(runId: string, filter: EndpointFilter & { pageSize?: number } = {}): Generator<EndpointRow, void, undefined> {
+    const t = tables.endpoints, conditions = this.endpointConditions(runId, filter), pageSize = resolvePageLimit(filter.pageSize, 500)
+    return keysetWalk<EndpointRow>(pageSize, after => this.session.db.select().from(t).where(and(...conditions, after
+      ? sql`(-${t.riskScore}, coalesce(${t.coveragePct}, 0), ${t.id}) > (${-after.riskScore}, ${after.coveragePct ?? 0}, ${after.id})`
+      : undefined)).orderBy(desc(t.riskScore), sql`coalesce(${t.coveragePct}, 0) asc`, asc(t.id)).limit(pageSize).all())
+  }
+
+  private endpointConditions(runId: string, filter: EndpointFilter = {}): SQL[] {
     this.assertTenantRun(runId)
     const conditions = [eq(tables.endpoints.runId, runId)]
     if (filter?.origin) conditions.push(eq(tables.endpoints.origin, filter.origin))
@@ -2840,18 +2850,7 @@ export class FindingsRepository {
     if (filter?.maxCoveragePct !== undefined) {
       conditions.push(sql`coalesce(${tables.endpoints.coveragePct}, 0) <= ${filter.maxCoveragePct}`)
     }
-
-    const orderBy = filter?.orderBy ?? 'risk'
-    const order = orderBy === 'coverage'
-      ? [sql`coalesce(${tables.endpoints.coveragePct}, -1) asc`, desc(tables.endpoints.riskScore), asc(tables.endpoints.id)]
-      : orderBy === 'updated'
-        ? [desc(tables.endpoints.updatedAt), asc(tables.endpoints.id)]
-        : [desc(tables.endpoints.riskScore), sql`coalesce(${tables.endpoints.coveragePct}, 0) asc`, asc(tables.endpoints.id)]
-
-    const limit = resolvePageLimit(filter?.limit, 500)
-    const offset = resolvePageOffset(filter?.offset)
-    return this.session.db.select().from(tables.endpoints).where(and(...conditions))
-      .orderBy(...order).limit(limit).offset(offset).all()
+    return conditions
   }
 
   updateEndpointCoverage(
