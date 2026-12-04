@@ -17,7 +17,9 @@ import {
   imagePathsOf,
   packageNameOf,
   parseDockerfileStages,
+  runtimeClosure,
 } from '../scripts/check-prod-deps.ts'
+import { loadResolverConfig } from '../scripts/lib/ts-imports.ts'
 import type { PackageJsonLike, PackageLockLike } from '../scripts/check-prod-deps.ts'
 
 const ROOT = resolve(import.meta.dirname, '..')
@@ -356,6 +358,34 @@ test('real repo Dockerfile: the runtime stage carries every repo-local runtime f
     ['worker/analyzers.ts', 'not-copied', 'src/server/verify/floor/floor-recipe-engine.ts'],
   ])
   assert.match(broken.violations[0].detail, /COPY --from=builder \/app\/worker\/analyzers\.ts \.\/worker\/analyzers\.ts/)
+})
+
+test('real repo worker/Dockerfile: the worker image carries bridge.ts and its local import closure through worker/.dockerignore', () => {
+  // The worker image builds from the `worker/` context behind an allowlist `.dockerignore` (`*` + `!file`),
+  // so a new local module must be both COPYed and un-ignored or buildx fails with "not found".
+  const workerRoot = join(ROOT, 'worker')
+  const closure = runtimeClosure(loadResolverConfig(workerRoot), ['bridge.ts'])
+  assert.ok(closure.sources.some(s => s.rel === 'analyzers.ts'), 'closure must follow bridge.ts into analyzers.ts')
+  const dockerfile = readFileSync(join(workerRoot, 'Dockerfile'), 'utf8')
+  const dockerignore = readFileSync(join(workerRoot, '.dockerignore'), 'utf8')
+  const input = {
+    dockerfile,
+    roots: closure.sources.map(s => s.rel),
+    localImports: closure.localImports,
+    isDirectory: (rel: string) => ['rules'].includes(rel),
+  }
+  const report = checkDockerfileCopies({ ...input, dockerignore })
+  assert.equal(report.appRoot, '/opt/kovo-worker')
+  assert.deepEqual(report.violations.map(v => v.detail), [])
+  assert.deepEqual(report.unmodelled, [])
+
+  // Guard sanity: dropping an allowlist entry for an imported module fails closed as `dockerignored`.
+  const reIncludeLine = /^!js-ast-api-explorer\.ts\n/m
+  assert.match(dockerignore, reIncludeLine)
+  const broken = checkDockerfileCopies({ ...input, dockerignore: dockerignore.replace(reIncludeLine, '') })
+  assert.deepEqual(broken.violations.map(v => [v.file, v.reason, v.importedBy]), [
+    ['js-ast-api-explorer.ts', 'dockerignored', 'analyzers.ts'],
+  ])
 })
 
 function sanitizeBootLog(logs: string): { status: number | null; out: string; stderr: string } {

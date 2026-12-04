@@ -4,6 +4,7 @@ node_modules
 !package-lock.json
 !bridge.ts
 !analyzers.ts
+!js-ast-api-explorer.ts
 !Dockerfile
 !rules
 !rules/**
