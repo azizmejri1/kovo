@@ -16,12 +16,23 @@
 import { createHash } from 'node:crypto'
 import type { Tool } from '@earendil-works/pi-ai'
 import { arr, obj, opt, str } from '@earendil-works/pi-schema'
-import type { CrownJewelAsset } from './asset-triage.ts'
-import type { RunEntityFactory } from './entity-factory.ts'
-import type { HostAdjudicatedToolOutcome } from './oracle-tool-handlers.ts'
-import { hasControlOrSpace, isPlainRecord, normalizeHttpOriginAndPath } from './option7-helpers.ts'
-import { inferEntityKindFromPath } from './persona-object-ledger.ts'
+import type { ResolvedPersona } from '../boundary/custody/vault.ts'
+import type { ReplayProofReceiptRow } from '../storage/schema.ts'
+import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
+import type { V11KisSink } from '../verify/adjudicator/v11-claim-adjudicator.ts'
+import { buildMinimalTenancyReplaySpec, mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
+import type { IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
+import { executeProofPlan, type CompiledProofOutcome, type ProofCompilerTransport } from '../verify/inline/prove-hypothesis-compiler.ts'
 import type { ProofOperationRef, ProofPlan, ProofStep, ProveHypothesisClass, ProveHypothesisResult, ProveHypothesisSpec } from '../verify/inline/prove-hypothesis-types.ts'
+import type { CrownJewelAsset } from './asset-triage.ts'
+import type { CompiledReplayDraft } from './causal-autocompiler.ts'
+import { getRunCanaryRegistry, type RunEntityFactory } from './entity-factory.ts'
+import { normalizePathTemplate } from './negative-knowledge.ts'
+import type { HostAdjudicatedToolOutcome } from './oracle-tool-handlers.ts'
+import type { Option7HttpTransport } from './option7-coordinator.ts'
+import { hasControlOrSpace, isPlainRecord, normalizeHttpOriginAndPath } from './option7-helpers.ts'
+import { inferEntityKindFromPath, type PersonaObjectLedger } from './persona-object-ledger.ts'
+import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 
 export const PROVE_HYPOTHESIS_TOOL = 'prove_hypothesis'
 export const KOVO_PROVE_HYPOTHESIS_V1_ENV = 'KOVO_PROVE_HYPOTHESIS_V1'
@@ -95,7 +106,7 @@ export const isProveHypothesisOffered = (env: Env = process.env): boolean => exp
 /** Run environment handed to the injected Proof Compiler for ONE plan. */
 export interface ProveHypothesisRunEnv { readonly planId: string; readonly plan: ProofPlan; readonly factory: RunEntityFactory | null; readonly asset: CrownJewelAsset }
 /** Injected Proof Compiler (`prove-hypothesis-compiler.ts`): executes the plan on the host and returns the kernel verdict. */
-export type ProveHypothesisRunner = (spec: ProveHypothesisSpec, env: ProveHypothesisRunEnv) => Promise<ProveHypothesisResult>
+export type ProveHypothesisRunner = (spec: ProveHypothesisSpec, env: ProveHypothesisRunEnv) => Promise<ProveHypothesisResult & { readonly findingId?: string }>
 /** Host seam carried on `Option7OracleHandlers.proveHypothesis`. */
 export interface ProveHypothesisHost { readonly run?: ProveHypothesisRunner; readonly factory?: RunEntityFactory | null }
 export interface ProveHypothesisToolContext {
@@ -205,9 +216,9 @@ const toolError = (errorCode: string, reasonCode: string, message: string, hint:
 const stepView = (s: ProofStep): Record<string, unknown> => ({ stepId: s.stepId, kind: s.kind, persona: s.persona, ...(s.operation ? { method: s.operation.method, path: s.operation.path } : {}), ...(s.exchangeId ? { exchangeId: s.exchangeId } : {}) })
 
 /** Host outcome for a relayed compiler verdict (the coordinator's finding ledger records it when confirmed). */
-function toHostOutcome(spec: ProveHypothesisSpec, result: ProveHypothesisResult): HostAdjudicatedToolOutcome {
+function toHostOutcome(spec: ProveHypothesisSpec, result: ProveHypothesisResult & { readonly findingId?: string }): HostAdjudicatedToolOutcome {
   return {
-    confirmed: result.status === 'confirmed', reason: `prove_hypothesis ${spec.hypothesisClass}: ${result.reasonCode}`, oracleId: ORACLE_BY_CLASS[spec.hypothesisClass],
+    ...(result.findingId ? { findingId: result.findingId } : {}), confirmed: result.status === 'confirmed', reason: `prove_hypothesis ${spec.hypothesisClass}: ${result.reasonCode}`, oracleId: ORACLE_BY_CLASS[spec.hypothesisClass],
     adjudicatorPath: PROVE_HYPOTHESIS_TOOL, vulnClass: VULN_CLASS_BY_CLASS[spec.hypothesisClass], rejectedBy: null, missingFact: null,
     exchangeIds: result.steps.flatMap(s => (s.exchangeId ? [s.exchangeId] : [])), origin: spec.target.origin, method: spec.target.method, path: spec.target.path,
   }
@@ -232,7 +243,7 @@ export async function executeProveHypothesis(ctx: ProveHypothesisToolContext, as
   if (outcome.confirmed) ctx.onConfirmed?.(outcome, spec.attackerPersona)
   return summary({
     ok: true, tool: PROVE_HYPOTHESIS_TOOL, planId, hypothesisClass: spec.hypothesisClass, status: result.status, reasonCode: result.reasonCode, verified: outcome.confirmed,
-    oracle: outcome.oracleId, wireSent: outcome.exchangeIds.length > 0, steps: result.steps.map(stepView),
+    oracle: outcome.oracleId, wireSent: outcome.exchangeIds.length > 0, steps: result.steps.map(stepView), ...(result.findingId ? { findingId: result.findingId } : {}),
     ledger: { handles: result.ledger.handles.length, baselines: result.ledger.baselines.length, worldSeeds: result.ledger.referencedWorldSeeds.length },
   })
 }
@@ -252,4 +263,100 @@ export function redirectAuthzVerifyChain(host: ProveHypothesisHost | null | unde
   const mode = typeof action.mode === 'string' ? action.mode.trim() : ''
   const suggestedClass: ProveHypothesisClass = oracle !== 'tenancy_canary' ? 'intra_tenant_rbac' : mode === 'write' ? 'tenancy_write' : mode === 'delete' ? 'tenancy_delete' : 'tenancy_read'
   return summary({ ok: false, tool: 'verify_chain', errorCode: 'USE_PROVE_HYPOTHESIS', reasonCode: 'use_prove_hypothesis', redirectTo: PROVE_HYPOTHESIS_TOOL, suggestedClass, compiled: false, verified: false, wireSent: false, message: `verify_chain (${oracle}): single-hop authz proofs are compiled by prove_hypothesis on this run.`, hint: PROVE_HYPOTHESIS_PROMPT_RULE.slice(2) })
+}
+
+/** `persistConfirmedKernelFinding` input minus the run-bound storage / assignment / secrets / coverage (injected by the live seam). */
+export interface ProveHypothesisPersistInput {
+  readonly draft: CompiledReplayDraft; readonly vulnClass: string; readonly reason: string; readonly script: string
+  readonly receiptRow: ReplayProofReceiptRow; readonly exchangeIds: string[]; readonly terminalSentHeaders?: Readonly<Record<string, string>>
+}
+export interface LiveProveHypothesisDeps {
+  readonly runId: string
+  readonly allowedOrigins: readonly string[]
+  /** Run persona object ledger + wire catalog: the `RunEntityFactory` join view (Stage 0.5 world seeds ride on the run's `RunCanaryRegistry`). */
+  readonly personaLedger: PersonaObjectLedger
+  readonly wireCatalog?: WireTemplateCatalog | null
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  /** High-privilege personas admitted only on setup / control arms: never a `prove_hypothesis` attacker. */
+  readonly armOnlyPrincipalIds?: readonly string[]
+  /** Live broker transport (records every exchange into the run transcript under its exact host exchange id). */
+  readonly transport: Option7HttpTransport
+  readonly getRecordedExchanges: () => readonly RecordedRequestExchange[]
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  readonly kisSink?: V11KisSink
+  /** Same persistence seam as `verify_chain` direct-oracle confirmations; returns the persisted finding id. */
+  readonly persistFinding: (input: ProveHypothesisPersistInput) => string
+  readonly onEvent?: (kind: string, message: string, detail: Readonly<Record<string, string | number | boolean>>) => void
+  readonly env?: Env
+}
+
+const TENANCY_FAMILY_ORACLES: ReadonlySet<string> = new Set(['tenancy_canary', 'flow_canary', 'field_scope_rls'])
+const READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
+
+/** verify_chain-shaped persistence draft: one terminal hop (the pass-1 attacker variant) + the direct-oracle minimal replay spec. */
+function buildProofPersistDraft(out: CompiledProofOutcome, probe: RecordedRequestExchange): CompiledReplayDraft {
+  const method = probe.method.toUpperCase(), path = probe.pathAndQuery, persona = probe.persona
+  const impactTier = READ_METHODS.has(method) ? 'read_disclosure' as const : 'privileged_state_mutation' as const
+  const oracle = TENANCY_FAMILY_ORACLES.has(out.oracleId) ? 'tenancy_canary' as const : 'intra_tenant_rbac_bfla' as const
+  const anchor = { exchangeId: probe.exchangeId, hostExchangeId: probe.exchangeId, origin: probe.origin, method, path, status: probe.status }
+  return {
+    replaySpec: buildMinimalTenancyReplaySpec({ origin: probe.origin, method, pathAndQuery: path, persona: persona ?? null, headers: probe.requestHeaders, body: probe.requestJson ?? probe.requestBody, oracle, reason: out.reason }),
+    causalEdges: [],
+    hops: [{ ...anchor, hopId: 'hop_1', seq: 1, ...(persona ? { personaId: persona } : {}), consumedCapabilities: [], mintedCapabilities: [], derivations: [] }],
+    terminal: { ...anchor, resourceFamily: normalizePathTemplate(path), impactTier, forced: true, candidateRanking: [], readbacks: {} },
+    control: { source: 'synthesized', request: { origin: probe.origin, method, path }, expectedStatus: [401, 403, 404] },
+    kovoVerifySnippet: '',
+    diagnostics: { maxDepth: 1, cycleBreaks: [], depthTruncations: [], prunedExchangeCount: 0, prunedExchangeIds: [], redactedSecretCount: 0, droppedCredentialHeaders: [] },
+  }
+}
+
+/** Compiler transport over the live broker: probe arms are probe traffic, setup / control arms stay provenance-only. */
+const liveCompilerTransport = (transport: Option7HttpTransport): ProofCompilerTransport => async req => {
+  const res = await transport({
+    origin: req.origin, method: req.method, path: req.path, headers: { ...(req.headers ?? {}) },
+    ...(req.body !== undefined ? { body: req.body } : {}), ...(req.principalId ? { principalId: req.principalId } : {}), ...(req.arm !== 'probe' ? { arm: req.arm } : {}),
+  })
+  return { exchangeId: res.exchangeId, status: res.status, ...(res.headers ? { headers: res.headers } : {}), ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) }
+}
+
+/**
+ * Live `prove_hypothesis` host (`KOVO_PROVE_HYPOTHESIS_V1`; null when off): a run-scoped `RunEntityFactory` joined over the
+ * persona ledger, wire catalog and the run's `RunCanaryRegistry` (Stage 0.5 seeds), running the 2-pass Proof Compiler over
+ * the live broker + untouched kernel. Confirmations persist through the `verify_chain` seam; a confirmed verdict without a
+ * kernel receipt (or whose attacker variant is not in the host transcript) fails closed as `inconclusive`.
+ */
+export function createLiveProveHypothesisHost(deps: LiveProveHypothesisDeps): ProveHypothesisHost | null {
+  if (!isProveHypothesisV1Enabled(deps.env ?? process.env)) return null
+  const registry = getRunCanaryRegistry(deps.runId), send = liveCompilerTransport(deps.transport)
+  const factory = registry.createFactory({
+    ledger: deps.personaLedger, allowedOrigins: deps.allowedOrigins, ...(deps.wireCatalog ? { catalog: deps.wireCatalog } : {}),
+    mintCanary: (persona, purpose) => mintHostTenancyCanary(persona, purpose === 'attacker_mutation' ? 'attacker_mutation' : 'victim_seed', deps.runId),
+    transport: async req => { const res = await deps.transport({ ...req, headers: { ...req.headers } }); return { status: res.status, exchangeId: res.exchangeId, ...(res.headers ? { headers: res.headers } : {}), ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) } },
+  })
+  const armOnly = new Set((deps.armOnlyPrincipalIds ?? []).map(p => p.trim().toLowerCase()))
+  const run: ProveHypothesisRunner = async (spec, env) => {
+    const base = { planId: env.planId, hypothesisClass: spec.hypothesisClass }
+    const settle = (result: ProveHypothesisResult & { readonly findingId?: string }, detail: Readonly<Record<string, string | number | boolean>> = {}): ProveHypothesisResult & { readonly findingId?: string } => {
+      deps.onEvent?.('v9.option7.prove_hypothesis', `prove_hypothesis ${spec.hypothesisClass}: ${result.status} (${result.reasonCode})`, { hypothesisClass: spec.hypothesisClass, status: result.status, reasonCode: result.reasonCode, ...(result.findingId ? { findingId: result.findingId } : {}), ...detail })
+      return result
+    }
+    if (armOnly.has(spec.attackerPersona.trim().toLowerCase())) return settle({ ...base, status: 'precondition_unsynthesizable', reasonCode: 'attacker_persona_arm_only', steps: [], ledger: registry.scopedLedger(env.planId) })
+    factory.learnFromCatalog() // the catalog grows with live traffic: refresh unattested create recipes before planning
+    const out = await executeProofPlan({
+      spec, options: { planId: env.planId, ...(deps.hostRolePremises && deps.hostRolePremises.length > 0 ? { hostRolePremises: deps.hostRolePremises } : {}) },
+      factory, registry, transport: send, personas: deps.personas, getRecordedExchanges: deps.getRecordedExchanges, runId: deps.runId, ...(deps.kisSink ? { kisSink: deps.kisSink } : {}),
+    })
+    const result: ProveHypothesisResult = { ...base, status: out.status, reasonCode: out.reasonCode, steps: out.steps, ledger: out.ledger }
+    const evidence = { oracleId: out.oracleId, replayVerifiedCount: out.replayVerifiedCount }
+    if (out.status !== 'confirmed') return settle(result, evidence)
+    const variantId = out.pass1Steps.findLast(s => s.kind === 'variant')?.exchangeId
+    const probe = variantId ? deps.getRecordedExchanges().find(ex => ex.exchangeId === variantId) : undefined
+    if (!out.receiptRow || !probe) return settle({ ...result, status: 'inconclusive', reasonCode: out.receiptRow ? 'variant_exchange_unrecorded' : 'receipt_missing' }, evidence)
+    const findingId = deps.persistFinding({
+      draft: buildProofPersistDraft(out, probe), vulnClass: out.vulnClass, reason: out.reason, script: `// prove_hypothesis: ${out.oracleId} (${out.operationKey ?? probe.pathAndQuery})`,
+      receiptRow: out.receiptRow, exchangeIds: [...out.exchangeIds], ...(probe.requestHeaders ? { terminalSentHeaders: probe.requestHeaders } : {}),
+    })
+    return settle({ ...result, findingId }, evidence)
+  }
+  return { run, factory }
 }
