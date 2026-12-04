@@ -25,7 +25,9 @@ interface Ex {
   id: string; arm: 'probe' | 'control' | 'setup'; method: string; pathAndQuery: string; persona: string | null
   status: number; responseHeaders: Record<string, string>; body: string; requestHeaders?: Record<string, string>
 }
-interface Persona { handle: string; roleLabel: string; role: string; tenant: string; headerName: string; headerValue: string }
+interface Persona {
+  handle: string; roleLabel: string; role: string; tenant: string; headerName: string; headerValue: string; auth?: string; actorTenant?: string
+}
 interface Case {
   id: string; side: string; expected: { confirmed: boolean }; personas: Persona[]; exchanges: Ex[]
   composite: { chainId: string; terminalVulnClass: string; terminalExchangeId: string; preChainControlIds: string[]; claimedDelta: string }
@@ -42,12 +44,15 @@ function verify(c: Case) {
     try { json = JSON.parse(x.body) } catch { json = undefined }
     const base: HostTranscriptEntry = {
       exchangeId: x.id, seq: i + 1, origin: ORIGIN, timestampMs: (ts += 250), cleanSession: true,
-      actorPersona: p?.handle ?? null, actorRoleLabel: p?.roleLabel ?? null,
+      actorPersona: p?.handle ?? null, actorRoleLabel: p?.roleLabel ?? null, ...(p?.actorTenant ? { actorTenant: p.actorTenant } : {}),
       step: {
         id: x.id, arm: x.arm, method: x.method, route: x.pathAndQuery.split('?')[0] ?? '/', pathAndQuery: x.pathAndQuery, status: x.status,
-        actor: { handle: p?.handle ?? null, role: (p?.role ?? null) as never, tenant: p?.tenant ?? null, auth: p ? 'bearer' : 'unknown', sameSite: null },
+        actor: {
+          handle: p?.handle ?? null, role: (p?.role ?? null) as never, tenant: p?.tenant ?? null,
+          auth: (p ? p.auth ?? 'bearer' : 'unknown') as never, sameSite: null,
+        },
         ...(json !== undefined ? { json } : {}), body: x.body,
-        requestHeaders: { ...(p ? { [p.headerName]: p.headerValue } : {}), ...(x.requestHeaders ?? {}) },
+        requestHeaders: { ...(p?.headerName ? { [p.headerName]: p.headerValue } : {}), ...(x.requestHeaders ?? {}) },
         responseHeaders: x.responseHeaders,
       },
     }
@@ -133,4 +138,48 @@ test('recall twins: an anon 401 or a distinct anon 2xx body never trips the anon
     assert.ok(!res.reason.startsWith(ANON_CODE) && !res.reason.startsWith(SPA_CODE), `${c.id} must not trip the new guards: ${res.reason}`)
   }
   assert.equal(ex(SPA, 'anon').status, 200)
+})
+
+// R3-05 post-review (fp-composite-1hop-20261204) bypass closures.
+const SENTINEL_RSC = loadCase('fp-composite-1hop-r305-sentinel-anon-rsc-fp')
+const UNTYPED_SPA = loadCase('fp-composite-1hop-r305-spa-untyped-html-fp')
+const ANON_PERSONA: Persona = {
+  handle: 'anon', roleLabel: 'anon', role: 'anon', tenant: 'public', headerName: '', headerValue: '', auth: 'unknown', actorTenant: 'public',
+}
+const withAnonPersona = (c: Case, id: string, persona: Persona = ANON_PERSONA): Case => variant({ ...c, personas: [...c.personas, persona] }, id,
+  xs => xs.map(x => x.id === 'anon' ? { ...x, persona: persona.handle } : x))
+
+test('R3-05: sentinel anon probe, _rsc cache-buster drift, and anon/public-labelled anon arms still trip anon-equivalence', () => {
+  assert.equal(SENTINEL_RSC.side, 'fp'); assert.equal(SENTINEL_RSC.expected.confirmed, false)
+  const cases = [SENTINEL_RSC, withAnonPersona(RSC, 'rsc-matrix-anon-arm'),
+    variant(RSC, 'rsc-sentinel-cased', xs => xs.map(x => x.id === 'anon'
+      ? { ...x, requestHeaders: { ...x.requestHeaders, Authorization: 'bearer KOVO-INVALID-PROBE' } } : x))]
+  for (const c of cases) {
+    const res = verify(c)
+    assert.equal(res.confirmed, false, `${c.id} must not confirm: ${res.reason}`)
+    assert.ok(res.reason.startsWith(ANON_CODE), `${c.id} must reject via ${ANON_CODE} (got: ${res.reason})`)
+  }
+})
+
+test('R3-05: an HTML document shell trips the SPA guard regardless of declared media type', () => {
+  assert.equal(UNTYPED_SPA.side, 'fp'); assert.equal(UNTYPED_SPA.expected.confirmed, false)
+  const retype = (id: string, headers: Record<string, string>, body?: string) => variant(UNTYPED_SPA, id, xs => xs.map(x => x.id === 'prb'
+    ? { ...x, responseHeaders: headers, ...(body ? { body } : {}) } : x))
+  const shell = ex(UNTYPED_SPA, 'prb').body
+  for (const c of [UNTYPED_SPA, retype('spa-no-ct', {}), retype('spa-xhtml', { 'content-type': 'application/xhtml+xml' }),
+    retype('spa-text-plain-ws', { 'content-type': 'text/plain' }, `\n  ${shell}`), retype('spa-ct-padded', { ' Content-Type ': ' TEXT/HTML;charset=UTF-8' })]) {
+    const res = verify(c)
+    assert.equal(res.confirmed, false, `${c.id} must not confirm: ${res.reason}`)
+    assert.ok(res.reason.startsWith(SPA_CODE), `${c.id} must reject via ${SPA_CODE} (got: ${res.reason})`)
+  }
+})
+
+test('R3-05 recall twins: anon-labelled arms carrying a credential or a real role never count as anon-equivalent', () => {
+  const cookie = withAnonPersona(RSC, 'anon-label-with-cookie', { ...ANON_PERSONA, headerName: 'cookie', headerValue: 'sid=parity-anon-cookie' })
+  const member = withAnonPersona(RSC, 'anon-handle-member-role',
+    { ...ANON_PERSONA, role: 'member', roleLabel: 'member (tenant-b)', actorTenant: 'tenant-b' })
+  for (const c of [cookie, member]) {
+    const res = verify(c)
+    assert.ok(!res.reason.startsWith(ANON_CODE), `${c.id} must not trip ${ANON_CODE}: ${res.reason}`)
+  }
 })

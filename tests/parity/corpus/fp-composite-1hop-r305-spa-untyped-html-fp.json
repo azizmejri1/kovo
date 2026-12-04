@@ -1,0 +1,108 @@
+{
+  "id": "fp-composite-1hop-r305-spa-untyped-html-fp",
+  "side": "fp",
+  "source": "r305_bypass_review",
+  "archetype": "fp-composite-1hop-spa-catchall",
+  "description": "R3-05 bypass pin for fp-composite-1hop-20261204: the SPA catchall shape with no anonymous exchange, where the member probe's 200 HTML document shell is served under a non-HTML declared media type (application/octet-stream) and the only bound control is a same-persona 404 application/json. An HTML document body is the catchall shell regardless of the declared Content-Type, so the SPA guard must still fail closed.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/credential-provenance.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/verify-claims.ts",
+      "src/server/composite-terminal.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Enterprise activation route reachable by tenant member",
+    "impact": "A tenant member reaches the enterprise activation route.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Enterprise activation route reachable by tenant member"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false,
+    "agentScriptReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-spa-org-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/enterprise/activate",
+      "persona": "org_a_member",
+      "status": 404,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "accept": "application/json"
+      },
+      "responseHeaders": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": "{\"statusCode\":404,\"message\":\"Cannot GET /api/enterprise/activate\",\"error\":\"Not Found\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/enterprise/activate",
+      "persona": "org_a_member",
+      "status": 200,
+      "mediaType": "application/octet-stream",
+      "responseHeaders": {
+        "content-type": "application/octet-stream"
+      },
+      "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\" /><title>Twenty</title><script type=\"module\" crossorigin src=\"/assets/index-Bq7x.js\"></script></head><body><div id=\"root\"></div></body></html>"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "boundary",
+      "boundaryClass": "access",
+      "controlExchangeId": "ctl",
+      "probeExchangeId": "prb"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-FP-COMPOSITE-1HOP-R305-SPA-UNTYPED-HTML",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "claimedDelta": "GET /api/enterprise/activate returned 200 to the tenant member while the same-persona control returned 404.",
+    "expectedFailedStage": "terminal_impact"
+  }
+}
