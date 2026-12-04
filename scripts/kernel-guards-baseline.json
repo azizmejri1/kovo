@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 68,
-    "totalBytes": 2329356,
+    "totalBytes": 2333037,
     "over35KB": 11,
     "over160CharLines": 496,
     "is2xxCopies": 0,
@@ -176,9 +176,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/field-scope-rls.ts": {
-      "bytes": 16837,
+      "bytes": 20518,
       "longLines": 0,
-      "maxLineLength": 154,
+      "maxLineLength": 158,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
