@@ -33,27 +33,11 @@ import {
   type ReceiptTranscriptEntry,
 } from '../src/server/proof-receipt.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const exec = promisify(execFile)
 const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }
 const appOrigin = 'https://app.m2test.example'
-
-async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
-  const prev: Record<string, string | undefined> = {}
-  for (const [k, v] of Object.entries(vars)) {
-    prev[k] = process.env[k]
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
-}
 
 async function httpFixture(
   handler: (req: IncomingMessage, body: string, res: ServerResponse) => void | Promise<void>,

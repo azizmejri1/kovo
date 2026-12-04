@@ -23,6 +23,7 @@ import { once } from 'node:events'
 import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
+import { maxRpsPerOriginCeiling } from '../src/domain.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant, WireCredentialProvenance } from '../src/server/boundary/transport/broker.ts'
 import { resetRunCustodyBudgets } from '../src/server/boundary/custody/derived.ts'
@@ -112,6 +113,9 @@ function makeGrant(
     audit: () => undefined,
     allowLocalLab: true,
     tier: 3,
+    // Loopback-only fixture: lift the tier-3 3 rps/origin pacing (resolveGrantMaxRps) to the grant
+    // ceiling so multi-round prove.* calls are not throttled into seconds of idle waits.
+    maxRpsPerOrigin: maxRpsPerOriginCeiling,
     isStateChangeApproved: () => true,
     personas: new Map(personas.map(p => [p.handle, p])),
     secrets,

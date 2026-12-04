@@ -16,23 +16,7 @@ import {
   resolveExternalApexBucketKey,
   resolveExternalApexRpsCap,
 } from '../src/server/target-load-policy.ts'
-
-async function withEnv<T>(patch: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
-  const prev = new Map<string, string | undefined>()
-  for (const [k, v] of Object.entries(patch)) {
-    prev.set(k, process.env[k])
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of prev) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
-}
+import { withEnv } from './helpers/with-env.ts'
 
 function makeExternalGrant(origins: readonly string[], opts: Partial<Grant> = {}): Grant {
   const allowed = new Set(origins)

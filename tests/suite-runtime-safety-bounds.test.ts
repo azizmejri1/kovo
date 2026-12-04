@@ -52,6 +52,7 @@ import * as proofTools from '../src/server/proof-tools.ts'
 import { Store } from '../src/server/store.ts'
 import type { Assignment } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 // Consolidated from tests/v5-tier3-safety.test.ts.
 describe('Tier-3 approval safety invariants', () => {
@@ -69,23 +70,6 @@ describe('Tier-3 approval safety invariants', () => {
   const PRIVATE_LAB_ORIGIN = 'http://172.18.0.4:3000'
   const EXTERNAL_ORIGIN = 'https://staging.example.com'
   const METADATA_HOST_ORIGIN = 'https://metadata.google.internal'
-
-  async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
-    const previous: Record<string, string | undefined> = {}
-    for (const [key, value] of Object.entries(vars)) {
-      previous[key] = process.env[key]
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
-    }
-    try {
-      return await fn()
-    } finally {
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key]
-        else process.env[key] = value
-      }
-    }
-  }
 
   function localLabGrant(overrides: Partial<Grant> = {}): Grant {
     return {
@@ -973,8 +957,7 @@ describe('Tier-1 audit safety bounds', () => {
   // ============================================================================
 
   test('H-37: compose interpolation never falls back to host process.env while supporting defaults and explicit .env', () => {
-    const prevSecret = process.env.SECRET_HOST_ENV
-    process.env.SECRET_HOST_ENV = 'sk-host-secret-must-not-leak'
+    const hostSecretEnv = withEnv({ SECRET_HOST_ENV: 'sk-host-secret-must-not-leak' })
     try {
       const bareVarCompose = [
         'services:',
@@ -1047,8 +1030,7 @@ describe('Tier-1 audit safety bounds', () => {
         HOST_CHECK: 'isolated',
       })
     } finally {
-      if (prevSecret === undefined) delete process.env.SECRET_HOST_ENV
-      else process.env.SECRET_HOST_ENV = prevSecret
+      hostSecretEnv[Symbol.dispose]()
     }
   })
 
@@ -1272,8 +1254,7 @@ describe('Tier-1 audit safety bounds', () => {
       writeFileSync(join(srcDir, 'sibling.ts'), 'export const s = secretVault.readAll(token)\n')
       symlinkSync(outsideSecret, join(srcDir, 'symlink-escape.ts'))
 
-      const prevAllowLab = process.env.KOVO_ALLOW_LOCAL_LAB
-      process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+      const allowLabEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
       let runId: string
       try {
         const proj = store.createProject({
@@ -1314,8 +1295,7 @@ describe('Tier-1 audit safety bounds', () => {
           maxRpsPerOrigin: 3,
         })
       } finally {
-        if (prevAllowLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-        else process.env.KOVO_ALLOW_LOCAL_LAB = prevAllowLab
+        allowLabEnv[Symbol.dispose]()
       }
 
       const run = store.run(runId)

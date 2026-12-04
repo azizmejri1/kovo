@@ -30,13 +30,16 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { scanDirectDbWrites } from '../scripts/check-direct-db-writes.ts'
+import type * as CheckDirectDbWrites from '../scripts/check-direct-db-writes.ts'
 import { scanRunScopedState } from '../scripts/check-run-scoped-state.ts'
+import type * as CheckRunScopedState from '../scripts/check-run-scoped-state.ts'
 import { runUnwiredCheck } from '../scripts/check-unwired.ts'
+import type * as CheckUnwired from '../scripts/check-unwired.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { RunOrchestrationStateStore } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { defaultRetryGovernor } from '../src/server/runtime/llm/retry-backoff.ts'
+import { runExportInWorker } from './helpers/run-export-in-worker.ts'
 
 // Consolidated from tests/r3-gate-speedups.test.ts.
 describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () => {
@@ -805,6 +808,15 @@ describe('R3-09 run-scoped state, direct DB writes and reachability ratchets', (
 
   const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
+  // The multi-second live-repo walks run the REAL exports on worker threads, started at collection
+  // time: they overlap the gate-speedup block's subprocess waits above instead of running after it.
+  const liveRunScopedState = runExportInWorker<typeof CheckRunScopedState, 'scanRunScopedState'>(
+    new URL('../scripts/check-run-scoped-state.ts', import.meta.url), 'scanRunScopedState', REPO_ROOT)
+  const liveUnwiredCheck = runExportInWorker<typeof CheckUnwired, 'runUnwiredCheck'>(
+    new URL('../scripts/check-unwired.ts', import.meta.url), 'runUnwiredCheck', { rootDir: REPO_ROOT })
+  const liveDirectDbWrites = runExportInWorker<typeof CheckDirectDbWrites, 'scanDirectDbWrites'>(
+    new URL('../scripts/check-direct-db-writes.ts', import.meta.url), 'scanDirectDbWrites', REPO_ROOT)
+
   function makeTmpDir(t: { after: (fn: () => void) => void }, prefix: string): string {
     const dir = mkdtempSync(join(tmpdir(), prefix))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -867,8 +879,8 @@ describe('R3-09 run-scoped state, direct DB writes and reachability ratchets', (
       assert.equal(passed.unregisteredCount, 0)
     })
 
-    test('check-run-scoped-state passes on live repo and reports zero violations in exec-worker-runner.ts', () => {
-      const res = scanRunScopedState(REPO_ROOT)
+    test('check-run-scoped-state passes on live repo and reports zero violations in exec-worker-runner.ts', async () => {
+      const res = await liveRunScopedState
       assert.equal(res.ok, true, `live repo check-run-scoped-state failed: ${JSON.stringify(res.newViolations)}`)
       assert.equal(res.newViolations.length, 0)
       assert.equal(
@@ -894,8 +906,8 @@ describe('R3-09 run-scoped state, direct DB writes and reachability ratchets', (
   })
 
   describe('R3-09 #2: direct DB writes ratchet passes cleanly', () => {
-    test('check-direct-db-writes passes on live repo with 0 violations and 0 hits in report-export.ts', () => {
-      const res = scanDirectDbWrites(REPO_ROOT)
+    test('check-direct-db-writes passes on live repo with 0 violations and 0 hits in report-export.ts', async () => {
+      const res = await liveDirectDbWrites
       assert.equal(res.ok, true, `expected 0 direct-db regressions, got: ${res.regressions.join('; ')}`)
       assert.equal(res.regressions.length, 0)
       assert.equal(res.findingsWriteHits.length, 0)
@@ -969,7 +981,7 @@ describe('R3-09 run-scoped state, direct DB writes and reachability ratchets', (
       )
     })
 
-    test('live repo check-unwired passes with resolveProviderStallNoTokenMs removed and valid reachability partition', () => {
+    test('live repo check-unwired passes with resolveProviderStallNoTokenMs removed and valid reachability partition', async () => {
       const dispatchSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-dispatch.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
       assert.equal(
         dispatchSrc.includes('resolveProviderStallNoTokenMs'),
@@ -977,7 +989,7 @@ describe('R3-09 run-scoped state, direct DB writes and reachability ratchets', (
         'resolveProviderStallNoTokenMs must be deleted from src/server/exec-dispatch.ts',
       )
 
-      const res = runUnwiredCheck({ rootDir: REPO_ROOT })
+      const res = await liveUnwiredCheck
       assert.equal(res.ok, true, `check-unwired failed on live repo: newUnwired=${res.newUnwiredExports.length}, resolved=${res.resolvedBaselineExports.length}`)
       assert.equal(res.newCycles.length, 0)
       assert.equal(res.newUnwiredExports.length, 0)

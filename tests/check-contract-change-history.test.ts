@@ -13,12 +13,12 @@
  *     suites and arbitrary non-prefixed test filenames.
  */
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isPureReexportShim, loadRepoMoveLedger } from '../scripts/lib/path-aliases.ts'
 import {
   checkGitRepo,
@@ -36,14 +36,52 @@ import {
 import {
   checkKernelManifestFreshness,
   generateKernelManifest,
-  scanKernelExportFiles,
   serializeKernelManifest,
 } from '../scripts/gen-kernel-manifest.ts'
+import type * as GenKernelManifest from '../scripts/gen-kernel-manifest.ts'
 import { hasProtectedTestTag, parseTestFileTags, readTestFileTags } from '../scripts/test-tiers.ts'
+import { runExportInWorker } from './helpers/run-export-in-worker.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const GEN_MANIFEST_TS = join(REPO_ROOT, 'scripts/gen-kernel-manifest.ts')
 const CHECK_CONTRACT_TS = join(REPO_ROOT, 'scripts/check-contract-change.ts')
+
+interface NodeCliResult {
+  readonly status: number | null
+  readonly stdout: string
+  readonly stderr: string
+}
+
+/**
+ * Async `spawnSync(process.execPath, args, { encoding: 'utf8' })` equivalent: same exit status /
+ * stdout / stderr capture, but lets the multi-second ts.Program CLI run on another core while this
+ * process does its own in-process ts.Program work (the suite's wall-clock was the serial sum).
+ */
+function spawnNodeCli(args: readonly string[]): Promise<NodeCliResult> {
+  const result = new Promise<NodeCliResult>((resolvePromise, reject) => {
+    const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk })
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk })
+    child.once('error', reject)
+    child.once('close', (status) => resolvePromise({ status, stdout, stderr }))
+  })
+  // Pre-handled: a run started at module load is awaited (and its rejection surfaced) by its own test.
+  result.catch(() => {})
+  return result
+}
+
+// All started at module load: the real-repo `gen-kernel-manifest.ts --check` CLI (full ts.Program over
+// src/**) plus the in-tree export scan and freshness check run concurrently instead of back to back.
+const repoManifestCheckCli = spawnNodeCli([GEN_MANIFEST_TS, '--check'])
+// The two in-process calls run the REAL gen-kernel-manifest.ts exports on worker threads (same args,
+// structured-clone results) so each ~1 GB ts.Program heap dies with its worker.
+const GEN_MANIFEST_URL = pathToFileURL(GEN_MANIFEST_TS)
+const repoKernelExportScan = runExportInWorker<typeof GenKernelManifest, 'scanKernelExportFiles'>(
+  GEN_MANIFEST_URL, 'scanKernelExportFiles', REPO_ROOT)
+const repoManifestFreshness = runExportInWorker<typeof GenKernelManifest, 'checkKernelManifestFreshness'>(
+  GEN_MANIFEST_URL, 'checkKernelManifestFreshness', REPO_ROOT)
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -109,11 +147,11 @@ test('R3-04: isConfirmationKernelFile and kernel-manifest.json include all 7 pre
   assert.equal(isConfirmationKernelFile('src/server/store.ts'), false)
 })
 
-test('R3-04 export staleness: every src/server/*.ts exporting assess*, verify*Receipt, or evaluate*Oracle is gated', () => {
+test('R3-04 export staleness: every src/server/*.ts exporting assess*, verify*Receipt, or evaluate*Oracle is gated', async () => {
   const manifestFiles = loadKernelManifestFiles(REPO_ROOT)
   assert.ok(manifestFiles, 'scripts/kernel-manifest.json must exist')
 
-  const exportedKernelFiles = scanKernelExportFiles(REPO_ROOT)
+  const exportedKernelFiles = await repoKernelExportScan
   assert.ok(exportedKernelFiles.size >= 8, `expected >= 8 server files with kernel export signatures, found ${exportedKernelFiles.size}`)
 
   const missingFromGate: string[] = []
@@ -130,14 +168,14 @@ test('R3-04 export staleness: every src/server/*.ts exporting assess*, verify*Re
   assert.deepEqual(missingFromManifest, [], `manifest-missing kernel-exporting files: ${missingFromManifest.join('; ')}`)
 })
 
-test('R3-04 manifest freshness: scripts/kernel-manifest.json matches ts.Program output and fails when stale', (t) => {
-  const freshness = checkKernelManifestFreshness(REPO_ROOT)
+test('R3-04 manifest freshness: scripts/kernel-manifest.json matches ts.Program output and fails when stale', async (t) => {
+  const freshness = await repoManifestFreshness
   assert.equal(freshness.ok, true, `scripts/kernel-manifest.json is stale: added=${freshness.addedFiles.join(',')} removed=${freshness.removedFiles.join(',')}`)
   assert.equal(freshness.missingFromDisk, false)
   assert.deepEqual(freshness.addedFiles, [])
   assert.deepEqual(freshness.removedFiles, [])
 
-  const cliPass = spawnSync(process.execPath, [GEN_MANIFEST_TS, '--check'], { encoding: 'utf8' })
+  const cliPass = await repoManifestCheckCli
   assert.equal(cliPass.status, 0, `gen-kernel-manifest.ts --check failed: ${cliPass.stderr}`)
   assert.ok(cliPass.stdout.includes('PASS'))
 
@@ -166,11 +204,13 @@ test('R3-04 manifest freshness: scripts/kernel-manifest.json matches ts.Program 
     join(dir, 'src/server/new-oracle.ts'),
     'export function assessSyntheticOracle(): boolean { return false }\n',
   )
+  // The synthetic-repo CLI run only reads the now-stale tree, so it overlaps the in-process check.
+  const cliFailRun = spawnNodeCli([GEN_MANIFEST_TS, '--check', '--root', dir])
   const stale = checkKernelManifestFreshness(dir)
   assert.equal(stale.ok, false, 'adding an assess* file without regenerating manifest must fail freshness')
   assert.deepEqual(stale.addedFiles, ['src/server/new-oracle.ts'])
 
-  const cliFail = spawnSync(process.execPath, [GEN_MANIFEST_TS, '--check', '--root', dir], { encoding: 'utf8' })
+  const cliFail = await cliFailRun
   assert.equal(cliFail.status, 1)
   assert.ok(cliFail.stderr.includes('src/server/new-oracle.ts'))
 })

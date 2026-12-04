@@ -45,29 +45,13 @@ import { HARDENED_NODE_FLAGS } from './app.ts'
 import { createSuiteBLab, LAB_PERSONA_A_TOKEN } from './v3-fullstack-lab/lab-server.ts'
 import { createSuiteBMockRepo } from './v3-fullstack-lab/mock-repo.ts'
 import { validateSarif21 } from './v3-fullstack-lab/sarif-validate.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const exec = promisify(execFile)
 const repoRootDir = new URL('..', import.meta.url).pathname
 
 const RAW_STRIPE = 'sk_live_TESTFIXTURE000000000000000000'
 const RAW_AWS = 'AKIAIOSFODNN7EXAMPLE'
-
-async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
-  const prev: Record<string, string | undefined> = {}
-  for (const [k, v] of Object.entries(vars)) {
-    prev[k] = process.env[k]
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
-}
 
 async function hostFixture(host = '0.0.0.0') {
   const server = createServer((_req, res) => res.end('HOST-SERVICE-REACHED')).listen(0, host)
