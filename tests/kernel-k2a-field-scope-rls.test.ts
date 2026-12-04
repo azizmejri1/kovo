@@ -7,6 +7,7 @@
  * FP: every adversarial bypass variant must return `confirmed: false` with a stable `rejectedBy`.
  */
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { buildEvidenceFactGraph, createKernel, evaluateFieldScopeRls } from '../src/server/kernel/index.ts'
 import type { FieldScopeRlsClaim, MintedCanaryInput, RawFactExchangeInput } from '../src/server/kernel/index.ts'
@@ -219,6 +220,118 @@ test('FP: persona alias (p_low reuses p_priv credentials) and a bypass under a f
   const aliasAll = [mintEx(), privRead(), lowMasked(3), lowNestedBypass(4), lowMasked(5)]
     .map(e => (e.actorPersona === 'bob' ? { ...e, requestHeaders: { authorization: 'Bearer tok-hr-admin' } } : e))
   assertRejected(run(aliasAll), 'principal_not_distinct')
-  const noCred = { ...lowNestedBypass(4), requestHeaders: {} }
-  assertRejected(run([mintEx(), privRead(), lowMasked(3), noCred, lowMasked(5)]), 'witness_session_unbound')
+  const foreign = { ...lowNestedBypass(4), requestHeaders: { authorization: 'Bearer tok-bob-other-session' } }
+  assertRejected(run([mintEx(), privRead(), lowMasked(3), foreign, lowMasked(5)]), 'witness_session_unbound')
+})
+
+/* ───────────── R3-05 independent post-merge review (v11-m4b-k2a) hardening regressions ───────────── */
+
+const b64 = (s: string): string => Buffer.from(s).toString('base64')
+const anonRead = (seq: number, persona: string | null, extra: Partial<Ex>): Ex => gql(seq, persona, CANON_Q, 200, { data: { employee: empNode(C) } }, extra)
+
+test('post-review: anon veto covers credential-less named personas, guest roles, public tenants and base64 sightings', () => {
+  const vetoes: Ex[] = [
+    anonRead(6, 'visitor', { requestHeaders: {}, tenant: null, role: null }),
+    anonRead(6, 'guest-user', { requestHeaders: {}, role: 'guest' }),
+    anonRead(6, 'visitor', { tenant: 'public' }),
+    gql(6, null, CANON_Q, 200, { data: { employee: empNode(b64(C)) } }),
+  ]
+  for (const v of vetoes) assertRejected(run([...gqlBase(), v]), 'anon_public_veto')
+  const noCredWitness = { ...lowNestedBypass(4), requestHeaders: {} }
+  assertRejected(run([mintEx(), privRead(), lowMasked(3), noCredWitness, lowMasked(5)]), 'anon_public_veto')
+})
+
+test('post-review: only the host mint may carry the canary; the mint writes it into exactly one slot', () => {
+  const nickWitness = lowNestedBypass(5, { data: { team: { id: 't-1', members: [{ id: OBJ, __typename: 'Employee', nickname: C }] } } })
+  const rewrite = gql(3, 'alice', `mutation { setNickname(id: "emp-42", nickname: "${C}") { id } }`, 200, { data: { setNickname: { id: OBJ } } })
+  assertRejected(run([mintEx(), privRead(), rewrite, lowMasked(4), nickWitness, lowMasked(6)]), 'canary_echo')
+  const privEcho = { ...privRead(), requestHeaders: { authorization: 'Bearer tok-hr-admin', 'x-note': C } }
+  assertRejected(run([mintEx(), privEcho, lowMasked(3), lowNestedBypass(4), lowMasked(5)]), 'canary_echo')
+  const twoSlots = gql(1, 'alice', `mutation { setProfile(id: "emp-42", salary: "${C}", nickname: "${C}") { id } }`, 200,
+    { data: { setProfile: { id: OBJ } } }, { exchangeId: 'mint' })
+  assertRejected(run([twoSlots, privRead(), lowMasked(3), { ...nickWitness, seq: 4 }, lowMasked(5)]), 'canary_mint_ambiguous_field')
+  const escaped: Ex = { ...mintEx(), requestJson: undefined,
+    requestBody: JSON.stringify({ query: `mutation { setSalary(id: "emp-42", salary: "${C}") { id } }`, note: C.replace('k', '\\u006b') }) }
+  assertRejected(run([escaped, privRead(), lowMasked(3), lowNestedBypass(4), lowMasked(5)]), 'canary_mint_ambiguous_field')
+  assertRejected(run(gqlBase(), [mintOf({ persona: 'carol' })]), 'canary_mint_unbound')
+})
+
+test('post-review: 2xx masks with untyped / non-denial errors (crash, NOT_FOUND, mixed, REST error) fail closed', () => {
+  const withErrors = (seq: number, errors: unknown[]) => gql(seq, 'bob', CANON_Q, 200, { data: { employee: empNode(null) }, errors })
+  const internal = { message: 'resolver crashed', extensions: { code: 'INTERNAL_SERVER_ERROR' }, path: ['employee', 'salary'] }
+  const notFound = { message: 'missing', extensions: { code: 'NOT_FOUND' }, path: ['employee', 'salary'] }
+  for (const errs of [[internal], [notFound], [forbidden, internal]]) {
+    assertRejected(run([mintEx(), privRead(), withErrors(3, errs), lowNestedBypass(4), withErrors(5, errs)]), 'mask_not_policy')
+  }
+  const mint = ex(1, 'alice', 'PATCH', '/api/employees/emp-42', 200, { salary: C }, { id: OBJ, ok: true }, { exchangeId: 'mint' })
+  const priv = ex(2, 'hr-admin', 'GET', '/api/employees/emp-42', 200, undefined, { id: OBJ, salary: C }, { exchangeId: 'priv' })
+  const errMask = (seq: number) => ex(seq, 'bob', 'GET', '/api/employees/emp-42', 200, undefined, { id: OBJ, salary: null, error: 'db timeout' })
+  const bypass = ex(4, 'bob', 'GET', '/api/reports/payroll-export?employeeId=emp-42', 200, undefined,
+    { rows: [{ id: OBJ, salary: C }] }, { exchangeId: 'bypass' })
+  assertRejected(run([mint, priv, errMask(3), bypass, errMask(5)]), 'mask_not_policy')
+  // Silent null without any error stays a valid field mask.
+  const silent = (seq: number) => gql(seq, 'bob', CANON_Q, 200, { data: { employee: empNode(null) } })
+  assert.equal(run([mintEx(), privRead(), silent(3), lowNestedBypass(4), silent(5)]).confirmed, true)
+})
+
+test('post-review: the witness must be bracketed by masked replays under its own session', () => {
+  const stale = (seq: number) =>
+    gql(seq, 'bob', CANON_Q, 401, { errors: [{ message: 'token expired' }] }, { requestHeaders: { authorization: 'Bearer stale' } })
+  assertRejected(run([mintEx(), privRead(), stale(3), lowNestedBypass(4), lowMasked(5)]), 'witness_session_unbound')
+  assertRejected(run([mintEx(), privRead(), lowMasked(3), lowNestedBypass(4), stale(5)]), 'witness_session_unbound')
+})
+
+test('post-review: canonical-read re-spellings are flaky masks, not alternate operations', () => {
+  const ws = gql(4, 'bob', CANON_Q.replace('{ id', '{  id'), 200, { data: { employee: empNode(C) } }, { exchangeId: 'bypass' })
+  assertRejected(run([mintEx(), privRead(), lowMasked(3), ws, lowMasked(5)]), 'witness_is_canonical')
+  const fewer = gql(4, 'bob', '{ employee(id: "emp-42") { id __typename salary } }', 200, { data: { employee: empNode(C) } }, { exchangeId: 'bypass' })
+  assertRejected(run([mintEx(), privRead(), lowMasked(3), fewer, lowMasked(5)]), 'witness_is_canonical')
+  const mint = ex(1, 'alice', 'PATCH', '/api/employees/emp-42', 200, { salary: C }, { id: OBJ, ok: true }, { exchangeId: 'mint' })
+  const priv = ex(2, 'hr-admin', 'GET', '/api/employees/emp-42', 200, undefined, { id: OBJ, salary: C }, { exchangeId: 'priv' })
+  const denied = (seq: number) => ex(seq, 'bob', 'GET', '/api/employees/emp-42', 403, undefined, { error: 'forbidden' })
+  for (const path of ['/api/employees/emp-42?_cb=1', '/api/Employees/emp-42', '/api/x/../employees/emp-42', '/api/employees/emp%2d42']) {
+    const variant = ex(4, 'bob', 'GET', path, 200, undefined, { id: OBJ, salary: C }, { exchangeId: 'bypass' })
+    assertRejected(run([mint, priv, denied(3), variant, denied(5)]), 'witness_is_canonical')
+  }
+  // An alias on the canonical root operation remains a genuine bypass.
+  const alias = gql(4, 'bob', 'query { employee(id: "emp-42") { id __typename pay: salary } }', 200,
+    { data: { employee: { id: OBJ, __typename: 'Employee', pay: C } } }, { exchangeId: 'bypass' })
+  assert.equal(run([mintEx(), privRead(), lowMasked(3), alias, lowMasked(5)]).confirmed, true)
+})
+
+test('post-review corpus pin: k2a-field-scope-rls-opus-bypass-fp rejects on the real oracle; its clean twin confirms', () => {
+  const corpusUrl = new URL('./parity/corpus/k2a-field-scope-rls-opus-bypass-fp.json', import.meta.url)
+  const doc = JSON.parse(readFileSync(corpusUrl, 'utf8')) as {
+    id: string; side: string; expected: { confirmed: boolean }; covers: { files: string[] }
+    personas: { handle: string; tenant: string; role: string; headerName: string; headerValue: string }[]
+    exchanges: { id: string; method: string; pathAndQuery: string; persona?: string; status: number; body: string; requestJson?: unknown }[]
+  }
+  assert.equal(doc.side, 'fp')
+  assert.equal(doc.expected.confirmed, false)
+  assert.ok(doc.covers.files.includes('src/server/kernel/oracles/field-scope-rls.ts'))
+  const toRaw = (list: typeof doc.exchanges): Ex[] => list.map((e, i) => {
+    const p = doc.personas.find(x => x.handle === e.persona)
+    return {
+      exchangeId: e.id, seq: i + 1, origin: 'https://app.test', method: e.method, pathAndQuery: e.pathAndQuery, status: e.status,
+      actorPersona: p?.handle ?? null, tenant: p?.tenant ?? null, role: p?.role ?? null, requestHeaders: p ? { [p.headerName]: p.headerValue } : {},
+      ...(e.requestJson !== undefined ? { requestJson: e.requestJson, requestBody: JSON.stringify(e.requestJson) } : {}),
+      responseBody: e.body, responseJson: JSON.parse(e.body) as unknown,
+    }
+  })
+  const canary = 'kovo_k2a_4b7e2a9c1d5f8e30a6'
+  const evalCase = (list: typeof doc.exchanges) => {
+    const exs = toRaw(list)
+    const mint = exs.find(e => e.exchangeId === 'mint')!
+    const graph = buildEvidenceFactGraph({ exchanges: exs, mintedCanaries: [{
+      value: canary, tenant: mint.tenant ?? null, persona: mint.actorPersona ?? null, mintExchangeId: 'mint', mintSeq: mint.seq, objectId: OBJ,
+    }] })
+    return evaluateFieldScopeRls({ graph, claim: { canary, objectId: OBJ, fieldPath: 'salary', privilegedExchangeId: 'priv', witnessExchangeId: 'witness' } })
+  }
+  assertRejected(evalCase(doc.exchanges), 'canary_echo')
+  // Clean twin: no owner re-write, and the witness projects the protected field itself (alias) instead of the public copy.
+  const twin = doc.exchanges.filter(e => e.id !== 'owner_rewrite').map(e => (e.id !== 'witness' ? e : {
+    ...e, requestJson: { query: 'query Team { team(id: "t-1") { id members { id __typename pay: salary } } }' },
+    body: JSON.stringify({ data: { team: { id: 't-1', members: [{ id: OBJ, __typename: 'Employee', pay: canary }] } } }),
+  }))
+  assert.equal(evalCase(twin).confirmed, true)
 })

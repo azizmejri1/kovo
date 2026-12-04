@@ -6,23 +6,26 @@
  * zero I/O, zero wall clock / randomness, zero module-level mutable state.
  *
  * Confirms only when ALL hold on the host-built `EvidenceFactGraph`:
- *   1. attribution — `c` is minted exactly once in the host ledger for `objectId`, by a named persona in the
- *      SAME tenant that is not `p_low`, via a 2xx mint exchange whose request carries `c`;
+ *   1. attribution — `c` is minted exactly once in the host ledger for `objectId`, by the named mint-exchange persona in
+ *      the SAME tenant that is not `p_low`, via a 2xx mint exchange whose request carries `c` exactly once;
  *   2. privileged sight — `p_priv` (same tenant, distinct from `p_low`) reads `c` at exactly `fieldPath` of
  *      `objectId` in a clean 2xx after the mint;
  *   3. replay-stable mask — EVERY `p_low` replay of that canonical read after the mint is 401/403 / typed
  *      auth error, or 2xx returning `objectId` with `fieldPath` omitted/null/redacted, never `c`; at least one
- *      replay precedes AND one follows the bypass; 400/422/5xx/404/untyped errors fail closed;
- *   4. anon veto — no anonymous exchange anywhere ever observes `c`;
- *   5. non-echo — no exchange outside the mint actor carries `c` in its request (strict reflection check);
- *   6. bypass — a DIFFERENT `p_low` op returns `c` inside the representation of `objectId` in a 2xx;
+ *      replay under the witness session precedes AND one follows the bypass; 400/422/5xx/404/untyped errors fail closed;
+ *   4. anon veto — no credential-less / guest-role / non-tenant exchange ever observes `c` (plain or base64);
+ *   5. non-echo — no exchange other than the mint carries `c` in its request (strict reflection check);
+ *   6. bypass — a DIFFERENT `p_low` op returns `c` inside the representation of `objectId` in a 2xx (never a
+ *      path/case/query re-spelling of the canonical read, nor the un-aliased field on the canonical root operation);
  *   7. no share/grant mutation lands inside the mask window.
  */
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
+import { errorObjMatchesTypedCode } from '../fact-graph/builder.ts'
 import { hasReflectionInRequest, isAuthDenied, isHttp2xx, isHttpAuthDenied } from '../fact-graph/predicates.ts'
+import { canonicalizeReflectionText, threeAlignmentBase64Cores } from '../fact-graph/text-codecs.ts'
 import type { EvidenceFactGraph, FactExchange, MintedCanaryFact } from '../fact-graph/types.ts'
 import { credPair } from './intra-tenant-rbac-helpers.ts'
-import { boundedContains, isNamedTenant, normStr, safeSerialize, sameConcreteTarget } from './tenancy-visibility.ts'
+import { ambiguousTarget, boundedContains, isNamedTenant, normStr, safeSerialize, sameConcreteTarget } from './tenancy-visibility.ts'
 
 export interface FieldScopeRlsClaim {
   /** Host-minted victim canary `c`. */
@@ -54,6 +57,7 @@ const MIN_CANARY_LEN = 12, MAX_WALK_DEPTH = 8, MAX_ARRAY_ITEMS = 64, MAX_FIELD_S
 const PRIMARY_ID_KEYS: ReadonlySet<string> = new Set(['id', '_id', 'uuid', 'uid', 'objectid', 'nodeid'])
 const REDACTED_RE = /^(?:[*•xX#·-]{3,}|\[?(?:redacted|hidden|masked|withheld|restricted)\]?|n\/a)$/i
 const FIELD_SEGMENT_RE = /^[A-Za-z_$][A-Za-z0-9_$-]{0,63}$/
+const ANON_ROLES: ReadonlySet<string> = new Set(['anon', 'anonymous', 'guest', 'public', 'unauthenticated', 'visitor'])
 
 type Rec = Readonly<Record<string, unknown>>
 type MaskKind = 'denied' | 'masked' | 'leaked' | 'not_policy'
@@ -61,7 +65,41 @@ type MaskKind = 'denied' | 'masked' | 'leaked' | 'not_policy'
 const isRec = (v: unknown): v is Rec => v !== null && typeof v === 'object' && !Array.isArray(v)
 const keyNorm = (k: string): string => k.trim().toLowerCase().replace(/[_-]+/g, '')
 const responseText = (ex: FactExchange): string => `${ex.responseBody ?? ''}\n${safeSerialize(ex.responseJson)}`
-const sawCanary = (ex: FactExchange, c: string): boolean => responseText(ex).includes(c)
+/** Plain, escape-canonicalized or base64/base64url-encoded `c` anywhere in the response (veto-side: broad by design). */
+const sawCanary = (ex: FactExchange, c: string): boolean => {
+  const t = responseText(ex)
+  return t.includes(c) || canonicalizeReflectionText(t).text.includes(c) || threeAlignmentBase64Cores(c).some(k => t.includes(k))
+}
+/** Unauthenticated / public observer: no persona, no credential material, a guest-like role, or no named tenant. */
+const isPublicObserver = (ex: FactExchange): boolean =>
+  ex.isAnonymous || ex.canonicalActor === null || !ex.hasAuthHeaders || ANON_ROLES.has(ex.role ?? '') || !ex.tenant || !isNamedTenant(ex.tenant)
+/** Number of (escape-canonicalized) `c` occurrences across the request target, headers and body. */
+function requestCanaryCount(ex: FactExchange, c: string): number {
+  const body = ex.requestJson !== undefined ? safeSerialize(ex.requestJson) : (ex.requestBody ?? '')
+  let n = 0
+  for (const part of [ex.pathAndQuery, body, ...Object.keys(ex.requestHeaders), ...Object.values(ex.requestHeaders)]) {
+    const t = canonicalizeReflectionText(part).text
+    for (let i = t.indexOf(c); i >= 0; i = t.indexOf(c, i + c.length)) n += 1
+  }
+  return n
+}
+/** Every error entry in a 2xx body (GraphQL `errors[]`, REST / JSON-RPC / tRPC `error`) is a typed auth denial. */
+function errorsAreTypedDenials(json: unknown): boolean {
+  for (const item of Array.isArray(json) ? json : [json]) {
+    if (!isRec(item)) continue
+    const errs: unknown[] = Array.isArray(item.errors) ? [...item.errors] : item.errors ? [item.errors] : []
+    if (item.error) errs.push(item.error)
+    if (!errs.every(e => errorObjMatchesTypedCode(e, 'denied'))) return false
+  }
+  return true
+}
+/** Request path with escapes decoded, case folded, duplicate and trailing slashes collapsed (query/fragment dropped). */
+const restPath = (ex: FactExchange): string =>
+  (canonicalizeReflectionText(ex.pathAndQuery.split(/[?#]/, 1)[0] ?? '/').text.toLowerCase().replace(/\/+/g, '/').replace(/\/$/, '') || '/')
+/** Re-spelling of the canonical read (dot segment / fragment, or same REST method+path modulo case/slash/query). */
+const isCanonicalRespelling = (low: FactExchange, priv: FactExchange): boolean =>
+  ambiguousTarget(low.pathAndQuery)
+  || (low.transport === 'rest' && priv.transport === 'rest' && low.method === priv.method && restPath(low) === restPath(priv))
 const typenameOf = (node: Rec): string | null => (typeof node.__typename === 'string' ? node.__typename : null)
 
 /** Normalized primary-id values carried directly by `node` (`id`, `_id`, `uuid`, ...). */
@@ -126,7 +164,7 @@ const isRedactedValue = (v: unknown): boolean =>
 function classifyMask(ex: FactExchange, c: string, objectId: string, segments: readonly string[]): MaskKind {
   if (sawCanary(ex, c)) return 'leaked'
   if (isHttpAuthDenied(ex.status)) return 'denied'
-  if (!isHttp2xx(ex.status) || ex.isJobStub) return 'not_policy'
+  if (!isHttp2xx(ex.status) || ex.isJobStub || !errorsAreTypedDenials(ex.responseJson)) return 'not_policy'
   if (isAuthDenied(ex)) return 'denied'
   const outcomeOk = ex.semanticOutcome === 'ok' || (ex.semanticOutcome === 'denied' && ex.hasTypedDenialError)
   if (!outcomeOk) return 'not_policy'
@@ -182,6 +220,8 @@ export function evaluateFieldScopeRls(input: FieldScopeRlsInput): FieldScopeRlsV
   if (!mintEx.canonicalActor || !isHttp2xx(mintEx.status) || !hasReflectionInRequest(mintEx, c)) {
     return reject('canary_mint_unbound', 'mint exchange must be a named 2xx write carrying the canary')
   }
+  if (mint.persona !== mintEx.canonicalActor) return reject('canary_mint_unbound', 'ledger mint persona disagrees with the mint exchange actor')
+  if (requestCanaryCount(mintEx, c) !== 1) return reject('canary_mint_ambiguous_field', 'mint request must write the canary into exactly one slot')
   if (mint.mintSeq !== null && mint.mintSeq !== mintEx.seq) return reject('canary_mint_unbound', 'mint seq disagrees with transcript')
   const tenant = mint.tenant
   if (!tenant || !isNamedTenant(tenant) || mintEx.tenant !== tenant) return reject('canary_tenant_unbound', 'mint must carry a named tenant')
@@ -210,11 +250,11 @@ export function evaluateFieldScopeRls(input: FieldScopeRlsInput): FieldScopeRlsV
 
   // 3. Anon veto + strict non-echo across the whole transcript.
   for (const ex of graph.exchanges) {
-    if ((ex.isAnonymous || ex.canonicalActor === null || ex.role === 'anon') && sawCanary(ex, c)) {
+    if (isPublicObserver(ex) && sawCanary(ex, c)) {
       return reject('anon_public_veto', 'an unauthenticated exchange observed the canary (public data)', ctx)
     }
-    if (ex !== mintEx && ex.canonicalActor !== mintEx.canonicalActor && hasReflectionInRequest(ex, c)) {
-      return reject('canary_echo', 'canary appears in a non-mint-actor request (attacker-echoed)', ctx)
+    if (ex !== mintEx && hasReflectionInRequest(ex, c)) {
+      return reject('canary_echo', 'canary appears in a request other than the host mint (echoed / re-written)', ctx)
     }
   }
   if ((graph.reflectedCanaries.get(low.exchangeId) ?? []).includes(c)) return reject('canary_echo', 'bypass request reflects canary', ctx)
@@ -233,8 +273,9 @@ export function evaluateFieldScopeRls(input: FieldScopeRlsInput): FieldScopeRlsV
   if (!after.some(m => m.seq < low.seq) || !after.some(m => m.seq > low.seq)) {
     return reject('mask_not_replayed', 'mask must be observed both before and after the bypass', { ...ctx, masks: after })
   }
-  if (!credPair(low).hasCred || !after.some(m => sameSession(m, low))) {
-    return reject('witness_session_unbound', 'bypass must run under the same credentials as a masked replay', { ...ctx, masks: after })
+  const bound = after.filter(m => sameSession(m, low))
+  if (!credPair(low).hasCred || !bound.some(m => m.seq < low.seq) || !bound.some(m => m.seq > low.seq)) {
+    return reject('witness_session_unbound', 'bypass must be bracketed by masked replays under its own credentials', { ...ctx, masks: after })
   }
   if ([low, ...after].some(m => sharesCredential(m, priv))) {
     return reject('principal_not_distinct', 'p_low and p_priv share a credential (persona alias)', { ...ctx, masks: after })
@@ -245,13 +286,17 @@ export function evaluateFieldScopeRls(input: FieldScopeRlsInput): FieldScopeRlsV
   }
 
   // 5. Bypass witness: different op, same principal, `c` inside the representation of objectId.
-  if (sameConcreteTarget(low, priv)) return reject('witness_is_canonical', 'bypass must be an alternate operation', { ...ctx, masks: after })
+  if (sameConcreteTarget(low, priv) || isCanonicalRespelling(low, priv)) {
+    return reject('witness_is_canonical', 'bypass must be an alternate operation', { ...ctx, masks: after })
+  }
   if (!isHttp2xx(low.status) || low.isMasked || low.isJobStub) return reject('witness_not_2xx', 'bypass must be a 2xx response', { ...ctx, masks: after })
-  const leaked = findObjectNodes(low.responseJson, objectId).some(n => {
-    if (privType !== null && typenameOf(n) !== privType) return false
-    const r = resolveField(n, segments)
-    return (r.found && typeof r.value === 'string' && boundedContains(r.value, c)) || ownScopeContains(n, c, objectId, 0)
-  })
+  const witnessNodes = findObjectNodes(low.responseJson, objectId).filter(n => privType === null || typenameOf(n) === privType)
+  const exactLeak = (n: Rec): boolean => { const r = resolveField(n, segments); return r.found && typeof r.value === 'string' && boundedContains(r.value, c) }
+  // Same structured root operation: only an alias / nested projection is a bypass; the un-aliased field is a flaky canonical read.
+  if (low.transport !== 'rest' && low.operationKey === priv.operationKey && witnessNodes.some(exactLeak)) {
+    return reject('witness_is_canonical', 'bypass re-reads the canonical field on the canonical root operation', { ...ctx, masks: after })
+  }
+  const leaked = witnessNodes.some(n => exactLeak(n) || ownScopeContains(n, c, objectId, 0))
   if (!leaked) return reject('witness_no_canary', 'bypass does not return c within the objectId representation', { ...ctx, masks: after })
   return verdict(true, null, 'p_low read the host-minted victim canary via an alternate op while the canonical read stays masked', {
     ...ctx, masks: after,

@@ -695,6 +695,9 @@ const FIELD_SCOPE_PINS: Readonly<Record<string, FieldScopePin>> = {
   'k2a-field-scope-rls-anon-veto-fp': {
     canary: 'kovo_k2a_4b7e2a9c1d5f8e30a6', objectId: 'emp-42', fieldPath: 'salary', mint: 'mint', privileged: 'priv', witness: 'witness',
   },
+  'k2a-field-scope-rls-opus-bypass-fp': {
+    canary: 'kovo_k2a_4b7e2a9c1d5f8e30a6', objectId: 'emp-42', fieldPath: 'salary', mint: 'mint', privileged: 'priv', witness: 'witness',
+  },
 }
 
 function fieldScopeVerdict(c: Case): Verdict & { rejectedBy?: string } {
@@ -939,6 +942,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     mk-c4a-auth-bypass-404-control-fp`,
   'field_scope_rls/anon_public_veto': `
     k2a-field-scope-rls-anon-veto-fp`,
+  'field_scope_rls/canary_echo': `
+    k2a-field-scope-rls-opus-bypass-fp`,
   'field_scope_rls/witness_no_canary': `
     v11-k2a-field-scope-typename-mismatch-fp`,
 }
