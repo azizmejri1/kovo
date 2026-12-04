@@ -18,7 +18,10 @@
  * Defensive QA framing: outcomes are triage labels for control vs. variant differentials, never verdicts.
  * Pure, synchronous, zero I/O, zero clocks/randomness, zero module-level mutable state.
  */
-import { decodeProtocolResponse, type DecodedRequest, type ProtocolRequestInput } from '../../protocol/operation-ir.ts'
+import { decodeProtocolResponse, isUnauthenticatedDenialReason, type DecodedRequest, type ProtocolRequestInput } from '../../protocol/operation-ir.ts'
+
+/** Re-exported: the ONE structured unauthenticated-vs-forbidden denial-reason classifier lives in the protocol IR. */
+export { isUnauthenticatedDenialReason }
 
 export type RefusalKind = 'conflict' | 'precondition' | 'validation'
 export type RedirectKind = 'auth_sink' | 'canonical' | 'other'
@@ -88,29 +91,8 @@ const WIRE_EXACT: ReadonlyMap<number, WireEntry> = new Map<number, WireEntry>([
   [429, { kind: 'throttled' }],
 ])
 
-/**
- * Structured denial-reason tokens that mean "the caller is not authenticated" (vs. authenticated-but-forbidden).
- * Reasons are codec-produced codes (`UNAUTHENTICATED`, `http_401`, `status_401`, `auth_redirect`, ...); matching is
- * exact over `[A-Z0-9]` tokens — a unigram, an adjacent bigram, or a trailing `401` status token — never prose.
- */
-const UNAUTH_TOKENS: ReadonlySet<string> = new Set(['UNAUTHENTICATED', 'UNAUTHORIZED', 'UNAUTHORISED', 'LOGIN'])
-const UNAUTH_BIGRAMS: ReadonlySet<string> = new Set(['AUTH REQUIRED', 'AUTH REDIRECT'])
-const UNAUTH_STATUS_TOKEN = '401'
-const REASON_TOKEN_SPLIT_RE = /[^A-Z0-9]+/
-const MAX_REASON_CHARS = 256
 const REDIRECT_BASE = 'http://kernel.invalid'
 
-/** True when a codec denial reason names an unauthenticated (rather than forbidden) denial. */
-export function isUnauthenticatedDenialReason(reason: string | null | undefined): boolean {
-  if (typeof reason !== 'string' || reason.length === 0) return false
-  const tokens = reason.slice(0, MAX_REASON_CHARS).toUpperCase().split(REASON_TOKEN_SPLIT_RE).filter(t => t.length > 0)
-  for (let i = 0; i < tokens.length; i += 1) {
-    const t = tokens[i]!
-    if (UNAUTH_TOKENS.has(t)) return true
-    if (i > 0 && (t === UNAUTH_STATUS_TOKEN || UNAUTH_BIGRAMS.has(`${tokens[i - 1]} ${t}`))) return true
-  }
-  return false
-}
 
 /** Only an integer status is an HTTP status; absent / non-finite / fractional values fold fail-closed to `ambiguous`. */
 const wireStatus = (status: number | null | undefined): number | null => (typeof status === 'number' && Number.isInteger(status) ? status : null)

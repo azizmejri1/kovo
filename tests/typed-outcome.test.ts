@@ -9,7 +9,9 @@
  * caller-supplied outcome tag, and (5) structured (token, not prose) unauthenticated-vs-forbidden classification.
  */
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, test } from 'node:test'
+import { scanStatusLiterals } from '../scripts/check-status-literals.ts'
 import { buildEvidenceFactGraph } from '../src/server/kernel/fact-graph/builder.ts'
 import { isHttp2xx, isHttpAuthDenied, isHttpDeniedOrNotFound, isNotFoundOutcome } from '../src/server/kernel/fact-graph/predicates.ts'
 import { isSuccessStatus } from '../src/server/kernel/floor/recipe-verdicts.ts'
@@ -192,5 +194,24 @@ describe('structured unauthenticated-vs-forbidden denial reasons', () => {
   test('null / undefined reasons are forbidden, not unauthenticated', () => {
     assert.equal(isUnauthenticatedDenialReason(undefined), false)
     assert.equal(isUnauthenticatedDenialReason(null), false)
+  })
+})
+
+describe('static guards', () => {
+  test('no confirmation-kernel file calls the caller-trusting semanticHttpStatus status view (one authoritative fold)', () => {
+    const manifest = JSON.parse(readFileSync('scripts/kernel-manifest.json', 'utf8')) as { files: Array<string | { file: string }> }
+    const files = manifest.files.map(f => (typeof f === 'string' ? f : f.file))
+    assert.ok(files.includes('src/server/kernel/support/typed-outcome.ts'), 'typed-outcome.ts must be a kernel-manifest file')
+    const offenders = files.filter(f => f !== 'src/server/protocol/operation-ir.ts' && f.endsWith('.ts'))
+      .filter(f => readFileSync(f, 'utf8').includes('semanticHttpStatus'))
+    assert.deepEqual(offenders, [])
+  })
+
+  test('check-status-literals counts raw status compares / sets / cases and ignores non-status literals', () => {
+    const src = [
+      'const a = step.status === 404', 'const b = rawSt >= 200', 'const c = new Set([401, 403])', 'switch (status) { case 409: break }',
+      'const d = count === 404', 'const e = [1, 2]', 'const f = foldStatus(st)', 'const g = [200]',
+    ].join('\n')
+    assert.deepEqual(scanStatusLiterals('x.ts', src).map(h => `${h.line}:${h.rule}`), ['1:status-compare', '2:status-compare', '3:status-set', '4:status-case'])
   })
 })

@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 70,
-    "totalBytes": 2372198,
+    "totalBytes": 2372608,
     "over35KB": 11,
     "over160CharLines": 496,
     "is2xxCopies": 0,
@@ -351,7 +351,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/support/typed-outcome.ts": {
-      "bytes": 14975,
+      "bytes": 13886,
       "longLines": 0,
       "maxLineLength": 154,
       "is2xxCopies": 0,
@@ -456,7 +456,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/protocol/operation-ir.ts": {
-      "bytes": 25134,
+      "bytes": 26633,
       "longLines": 5,
       "maxLineLength": 244,
       "is2xxCopies": 0,
