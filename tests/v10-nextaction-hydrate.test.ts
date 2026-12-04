@@ -264,8 +264,8 @@ test('4: planProtocolMatrixSlots hydrates Next.js Server Action bodies, plans bo
 
   const rbacSlots = slots.filter(s => s.kind === 'intra_tenant_role_premise' && s.request.transport === 'next-action')
   const fkSlots = slots.filter(s => s.kind === 'cross_tenant_secondary_fk' && s.request.transport === 'next-action')
-  assert.equal(rbacSlots.length, 16, 'MAX_NEXT_ACTION_MUT must allow 16 RBAC slots (raised from 8)')
-  assert.equal(fkSlots.length, 16, 'must plan 16 cross-tenant secondary-FK Next.js Server Action slots')
+  assert.equal(rbacSlots.length, 18, 'lossless planner (C7: MAX_NEXT_ACTION_MUT deleted) must plan all 18 eligible RBAC slots')
+  assert.equal(fkSlots.length, 18, 'must plan all 18 cross-tenant secondary-FK Next.js Server Action slots (no count cap)')
   assert.equal(fkSlots[0]!.mode, 'secondary_fk_write')
   assert.ok(fkSlots[0]!.reason.includes('secondaryFkField=environmentId'))
   assert.ok(fkSlots[0]!.reason.includes('victimEntityKind=environment'))
