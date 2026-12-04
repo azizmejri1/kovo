@@ -105,8 +105,7 @@ function safeDecode(raw: string, plusAsSpace = false): string {
 }
 
 function forEachKv(raw: string, sep: RegExp, fn: (k: string, v: string, hasEq: boolean) => boolean | void): boolean {
-  for (const part of raw.split(sep)) {
-    if (!part) continue
+  for (const part of raw.split(sep)) { if (!part) continue
     const eq = part.indexOf('=')
     if (fn(eq >= 0 ? part.slice(0, eq) : part, eq >= 0 ? part.slice(eq + 1) : '', eq >= 0) === true) return true
   }
@@ -118,8 +117,7 @@ function isHighEntropyCredentialValue(raw: string, minMixedLen = 16): boolean {
   const cleaned = raw.trim().replace(AUTH_SCHEME_PREFIX_RE, '').trim()
   const floorLen = Math.min(10, minMixedLen)
   if (cleaned.length < floorLen || cleaned.length > 4096 || ISO_DATE_RE.test(cleaned)) return false
-  for (const part of cleaned.split(/[\s;]+/)) {
-    const t = part.includes('=') ? part.slice(part.indexOf('=') + 1).trim() : part.trim()
+  for (const part of cleaned.split(/[\s;]+/)) { const t = part.includes('=') ? part.slice(part.indexOf('=') + 1).trim() : part.trim()
     if (t.length < floorLen || ISO_DATE_RE.test(t)) continue
     if (JWT_SHAPE_RE.test(t) || UUID_TOKEN_RE.test(t)) return true
     const counts = new Map<string, number>()
@@ -143,8 +141,7 @@ function hasQueryCredential(e: HostTranscriptEntry): boolean {
 
 function hasUrlHighEntropyCredential(e: HostTranscriptEntry): boolean {
   const { path, query } = splitPathQuery(entryPath(e))
-  for (const seg of path.split('/')) {
-    if (seg && (isHighEntropyCredentialValue(seg, 10) || isHighEntropyCredentialValue(safeDecode(seg), 10))) return true
+  for (const seg of path.split('/')) { if (seg && (isHighEntropyCredentialValue(seg, 10) || isHighEntropyCredentialValue(safeDecode(seg), 10))) return true
   }
   return Boolean(query) && forEachKv(query, /[&?]/, (_k, rawV, hasEq) =>
     Boolean(hasEq && rawV && (isHighEntropyCredentialValue(rawV, 12) || isHighEntropyCredentialValue(safeDecode(rawV, true), 12))),
@@ -159,8 +156,7 @@ export const isSyntheticProbeSentinelHeader = (headerName: string, headerValue: 
 
 function hasSyntheticSentinelAuthorizationOnly(e: HostTranscriptEntry): boolean {
   let saw = false
-  for (const [k, v] of Object.entries(e.step.requestHeaders ?? {})) {
-    const lk = k.trim().toLowerCase()
+  for (const [k, v] of Object.entries(e.step.requestHeaders ?? {})) { const lk = k.trim().toLowerCase()
     if (!CREDENTIAL_HEADER_RE.test(lk) && !matchesAny(UNAUTH_CRED_HEADER_RES, lk)) continue
     if (!isSyntheticProbeSentinelHeader(k, v)) return false
     saw = true
@@ -197,6 +193,15 @@ export const isSyntheticSentinelCredentiallessEntry = (e: HostTranscriptEntry): 
   && (!e.step.actor.auth || e.step.actor.auth === 'unknown' || e.step.actor.auth === 'bearer')
   && isSyntheticSentinelOnlyWireProvenance(e)
 
+/** Anon-equivalent: synthetic sentinel, or credentialless with only empty/anon/public actor labels. */
+export const isAnonEquivalentEntry = (e: HostTranscriptEntry): boolean => isSyntheticSentinelCredentiallessEntry(e)
+  || ([e.step.actor.role, e.step.actor.tenant, e.actorRoleLabel, e.actorTenant, e.actorPrivilege].every(v => /^(?:anon(?:ymous)?|public)?$/i.test(strOf(v)))
+    && isCredentiallessEntry({ ...e, actorRoleLabel: null, actorTenant: null, actorPrivilege: null, step: { ...e.step, actor: { ...e.step.actor,
+      role: null, tenant: null } } }))
+/** HTML document: text/html or XHTML Content-Type, or an HTML document body (any media type). */
+export const isHtmlDocumentEntry = (e?: HostTranscriptEntry): boolean => /^\s*<(?:!doctype\s+html|html|head|body)\b/i.test(strOf(e?.step.body))
+  || Object.entries(e?.step.responseHeaders ?? {}).some(h => /^\s*content-type\s*:\s*(?:text\/html|application\/xhtml\+xml)\b/i.test(h.join(':')))
+
 /** Capabilities minted by the given (upstream, executed) exchanges: emitted plus host-attested derived capabilities. */
 export function collectMintedCapabilities(entries: readonly HostTranscriptEntry[]): Set<string> {
   return new Set(entries.flatMap(e => [
@@ -212,8 +217,7 @@ export function isDagMintedCredential(
   upstreamMintedCaps: ReadonlySet<string>,
   isPersonaLoginCap: (cap: string) => boolean,
 ): boolean {
-  return Boolean(termEx && termRawActor?.startsWith('cap:') && !isPersonaLoginCap(termRawActor)
-    && (upstreamMintedCaps.has(termRawActor)
+  return Boolean(termEx && termRawActor?.startsWith('cap:') && !isPersonaLoginCap(termRawActor) && (upstreamMintedCaps.has(termRawActor)
       || (termEx.cryptoAttestations ?? []).some(x => x.derivedCapabilityId === termRawActor && upstreamMintedCaps.has(x.derivedFromCapabilityId))))
 }
 
@@ -240,16 +244,14 @@ export function evaluateCredentialProvenanceInvariant<T extends StalePrivilegeEn
   p: StalePrivilegeGuardParams<T>,
 ): CredentialProvenanceVerdict {
   const reason = evaluateStalePrivilegeUseGuard(p)
-  return {
-    invariant: 'credential_provenance', holds: reason === null, reason,
+  return { invariant: 'credential_provenance', holds: reason === null, reason,
     controlLegitimacy: classifyControlCredentialLegitimacy(p.terminalCtrl, p.termEx, p.sameCred),
   }
 }
 
 function grantSecretPrefixSet(options: Pick<CompositeVerifyOptions, 'grantSecretPrefixes'>): Set<string> {
   const out = new Set<string>()
-  for (const raw of options.grantSecretPrefixes ?? []) {
-    const p = raw.trim().toLowerCase()
+  for (const raw of options.grantSecretPrefixes ?? []) { const p = raw.trim().toLowerCase()
     if (SHA256_PREFIX_RE.test(p)) out.add(p.slice(0, 12))
   }
   return out
@@ -260,13 +262,11 @@ function hasRequestJsonCredential(node: unknown, depth = 0, state: { count: numb
   if (depth > MAX_REQ_WALK_DEPTH || state.count >= MAX_REQ_WALK_TOKENS) return true
   if (typeof node === 'string') { state.count += 1; return isHighEntropyCredentialValue(node) || matchesAny(INLINE_CRED_ASSIGN_RES, node) }
   if (typeof node !== 'object') return false
-  if (Array.isArray(node)) {
-    return node.length > MAX_REQ_WALK_TOKENS || node.some(x => hasRequestJsonCredential(x, depth + 1, state))
+  if (Array.isArray(node)) { return node.length > MAX_REQ_WALK_TOKENS || node.some(x => hasRequestJsonCredential(x, depth + 1, state))
   }
   const entries = Object.entries(node as Record<string, unknown>)
   if (entries.length > MAX_REQ_WALK_TOKENS) return true
-  for (const [k, v] of entries) {
-    state.count += 1
+  for (const [k, v] of entries) { state.count += 1
     if (state.count > MAX_REQ_WALK_TOKENS || isCredQueryKey(k) || hasRequestJsonCredential(v, depth + 1, state)) return true
   }
   return false
@@ -280,8 +280,7 @@ function hasRequestBodyCredential(rawBody: string | undefined): boolean {
     try { if (hasRequestJsonCredential(JSON.parse(trimmed))) return true } catch { /* inspect raw tokens below */ }
   }
   if (matchesAny(INLINE_CRED_ASSIGN_RES, trimmed)) return true
-  return forEachKv(trimmed, /[&\r\n]+/, (rk, rv, hasEq) => {
-    const seg = rk.trim()
+  return forEachKv(trimmed, /[&\r\n]+/, (rk, rv, hasEq) => { const seg = rk.trim()
     if (!hasEq) return Boolean(seg && isHighEntropyCredentialValue(seg, 12))
     const k = safeDecode(seg, true).trim(), v = safeDecode(rv.trim(), true).trim()
     return isCredQueryKey(k) || Boolean(v && isHighEntropyCredentialValue(v, 12))
@@ -292,8 +291,7 @@ function canonicalizeRequestJson(node: unknown, depth = 0, st: { count: number }
   if (node === undefined) return ''
   if (node === null || typeof node !== 'object') return JSON.stringify(node)
   if (depth > MAX_REQ_WALK_DEPTH || st.count >= MAX_REQ_WALK_TOKENS) return null
-  if (Array.isArray(node)) {
-    if (node.length > MAX_REQ_WALK_TOKENS) return null
+  if (Array.isArray(node)) { if (node.length > MAX_REQ_WALK_TOKENS) return null
     const items: string[] = []
     for (const x of node) { st.count += 1; const c = canonicalizeRequestJson(x, depth + 1, st); if (c === null) return null; items.push(c) }
     return `[${items.join(',')}]`
@@ -301,8 +299,7 @@ function canonicalizeRequestJson(node: unknown, depth = 0, st: { count: number }
   const rec = node as Record<string, unknown>, keys = Object.keys(rec).sort()
   if (keys.length > MAX_REQ_WALK_TOKENS) return null
   const pairs: string[] = []
-  for (const k of keys) {
-    st.count += 1; if (rec[k] === undefined) continue
+  for (const k of keys) { st.count += 1; if (rec[k] === undefined) continue
     const c = canonicalizeRequestJson(rec[k], depth + 1, st); if (c === null) return null
     pairs.push(`${JSON.stringify(k)}:${c}`)
   }
@@ -312,8 +309,7 @@ function canonicalizeRequestJson(node: unknown, depth = 0, st: { count: number }
 function collectUnauthRequestPrefixHashes(entry: HostTranscriptEntry): { overflow: true } | { overflow: false; prefixHashes: Set<string> } {
   const tokens = new Set<string>(), prefixHashes = new Set<string>()
   let overflow = false
-  const addRaw = (v: unknown): void => {
-    if (overflow || (typeof v !== 'string' && typeof v !== 'number')) return
+  const addRaw = (v: unknown): void => { if (overflow || (typeof v !== 'string' && typeof v !== 'number')) return
     const raw = String(v).trim(); if (raw.length < 2) return
     if (tokens.size >= MAX_REQ_WALK_TOKENS) { overflow = true; return }
     tokens.add(raw.toLowerCase()); prefixHashes.add(sha256Prefix12(raw))
@@ -324,8 +320,7 @@ function collectUnauthRequestPrefixHashes(entry: HostTranscriptEntry): { overflo
   const { path, query } = splitPathQuery(entryPath(entry))
   for (const seg of path.split('/')) addPair(seg)
   if (query) forEachKv(query, /[&?]/, (rk, rv) => { addPair(rk, true); addPair(rv, true) })
-  const walk = (node: unknown, depth: number): void => {
-    if (overflow || node == null) return
+  const walk = (node: unknown, depth: number): void => { if (overflow || node == null) return
     if (depth > MAX_REQ_WALK_DEPTH) { overflow = true; return }
     if (typeof node === 'string' || typeof node === 'number') { addRaw(node); return }
     if (typeof node !== 'object') return
@@ -333,8 +328,7 @@ function collectUnauthRequestPrefixHashes(entry: HostTranscriptEntry): { overflo
     if (list.length > MAX_REQ_WALK_TOKENS) { overflow = true; return }
     for (const x of list) { walk(x, depth + 1); if (overflow) return }
   }
-  if (entry.step.requestJson !== undefined) {
-    walk(entry.step.requestJson, 0)
+  if (entry.step.requestJson !== undefined) { walk(entry.step.requestJson, 0)
     try { JSON.stringify(entry.step.requestJson) } catch { return { overflow: true } }
   }
   if (typeof entry.step.requestBody === 'string' && entry.step.requestBody.trim().length > 0) {
@@ -342,12 +336,9 @@ function collectUnauthRequestPrefixHashes(entry: HostTranscriptEntry): { overflo
     const rb = entry.step.requestBody.trim()
     addRaw(rb)
     if (/^[\[{]/.test(rb)) { try { walk(JSON.parse(rb), 0) } catch { /* ignore */ } }
-    forEachKv(rb, /[&\r\n]+/, (rk, rv, hasEq) => {
-      if (hasEq) { addPair(rk.trim(), true); addPair(rv.trim(), true) } else addRaw(rk.trim())
-    })
+    forEachKv(rb, /[&\r\n]+/, (rk, rv, hasEq) => { if (hasEq) { addPair(rk.trim(), true); addPair(rv.trim(), true) } else addRaw(rk.trim()) })
   }
-  for (const [k, v] of Object.entries(entry.step.requestHeaders ?? {})) {
-    if (!UNAUTH_SKIP_HDR_NAMES.has(k.trim().toLowerCase())) addRaw(v)
+  for (const [k, v] of Object.entries(entry.step.requestHeaders ?? {})) { if (!UNAUTH_SKIP_HDR_NAMES.has(k.trim().toLowerCase())) addRaw(v)
   }
   return overflow ? { overflow: true } : { overflow: false, prefixHashes }
 }
@@ -355,8 +346,7 @@ function collectUnauthRequestPrefixHashes(entry: HostTranscriptEntry): { overflo
 function matchesGrantSecretPrefixForSentinel(rawValue: string, grantPrefixes: ReadonlySet<string>): boolean {
   if (grantPrefixes.size === 0) return false
   const trimmed = rawValue.trim()
-  return grantPrefixes.has(sha256Prefix12(trimmed))
-    || grantPrefixes.has(sha256Prefix12(trimmed.toLowerCase()))
+  return grantPrefixes.has(sha256Prefix12(trimmed)) || grantPrefixes.has(sha256Prefix12(trimmed.toLowerCase()))
     || grantPrefixes.has(sha256Prefix12(KERNEL_SYNTHETIC_INVALID_BEARER_SENTINEL))
     || grantPrefixes.has(sha256Prefix12(`Bearer ${KERNEL_SYNTHETIC_INVALID_BEARER_SENTINEL}`))
 }
@@ -368,19 +358,16 @@ function hasSmuggledRequestCredential(
 ): boolean {
   if (hasUrlHighEntropyCredential(e)) return true
   const grantPrefixes = options ? grantSecretPrefixSet(options) : new Set<string>()
-  for (const [k, v] of Object.entries(e.step.requestHeaders ?? {})) {
-    const lk = k.trim().toLowerCase()
+  for (const [k, v] of Object.entries(e.step.requestHeaders ?? {})) { const lk = k.trim().toLowerCase()
     if (UNAUTH_SKIP_HDR_NAMES.has(lk)) continue
-    if (opts?.allowSyntheticSentinel && isSyntheticProbeSentinelHeader(k, v)) {
-      if (matchesGrantSecretPrefixForSentinel(v, grantPrefixes)) return true
+    if (opts?.allowSyntheticSentinel && isSyntheticProbeSentinelHeader(k, v)) { if (matchesGrantSecretPrefixForSentinel(v, grantPrefixes)) return true
       continue
     }
     if (matchesAny(UNAUTH_CRED_HEADER_RES, lk) || isHighEntropyCredentialValue(strOf(v))) return true
   }
   if (e.step.requestJson !== undefined && hasRequestJsonCredential(e.step.requestJson)) return true
   if (hasRequestBodyCredential(e.step.requestBody)) return true
-  if (grantPrefixes.size > 0) {
-    const refl = collectUnauthRequestPrefixHashes(e)
+  if (grantPrefixes.size > 0) { const refl = collectUnauthRequestPrefixHashes(e)
     if (refl.overflow) return true
     for (const h of refl.prefixHashes) if (grantPrefixes.has(h)) return true
   }
@@ -407,12 +394,10 @@ function wwwSiblingOfOrigin(normed: string): string | null {
 export function originHasAllowlistedAttacker(
   origin: string | null | undefined,
   options: Pick<
-    CompositeVerifyOptions,
-    'attackerPersonas' | 'forbiddenShortcutPersonas' | 'dualTenantAbacPersonas' | 'personaRoleLabels' | 'personaOriginAllowlists'
+    CompositeVerifyOptions, 'attackerPersonas' | 'forbiddenShortcutPersonas' | 'dualTenantAbacPersonas' | 'personaRoleLabels' | 'personaOriginAllowlists'
   >,
 ): boolean {
-  const personas = [...new Set([
-    ...(options.attackerPersonas ?? []), ...(options.forbiddenShortcutPersonas ?? []),
+  const personas = [...new Set([...(options.attackerPersonas ?? []), ...(options.forbiddenShortcutPersonas ?? []),
     ...(options.dualTenantAbacPersonas ?? []), ...Object.keys(options.personaRoleLabels ?? {}),
   ])]
   if (personas.length === 0) return false
@@ -427,8 +412,7 @@ export function originHasAllowlistedAttacker(
     const lp = p.trim().toLowerCase()
     if (!lp) return false
     const allow = byLower.get(lp)
-    return allow === undefined || allow.some(entry => {
-      const n = normOriginLocal(entry)
+    return allow === undefined || allow.some(entry => { const n = normOriginLocal(entry)
       return Boolean(n) && (n === target || wwwSiblingOfOrigin(n) === target)
     })
   })
@@ -550,8 +534,7 @@ function isBoundAnonDeniedControl(
     const cv = ctrlHdrs.get(hk), pv = probeHdrs.get(hk)
     if (cv === pv) continue
     if (probeUsesSentinel && cv === undefined && pv !== undefined
-      && isSyntheticProbeSentinelHeader(hk, pv) && !matchesGrantSecretPrefixForSentinel(pv, grantPrefixes)) {
-      hasAllowedBypassHeaderDiff = true; continue
+      && isSyntheticProbeSentinelHeader(hk, pv) && !matchesGrantSecretPrefixForSentinel(pv, grantPrefixes)) { hasAllowedBypassHeaderDiff = true; continue
     }
     if (pv === undefined || !ALLOWED_ANON_BYPASS_HEADERS.has(hk) || isHighEntropyCredentialValue(pv) || grantPrefixes.has(sha256Prefix12(pv))) return false
     if (URL_REWRITE_BYPASS_HEADERS.has(hk) && (cleanExactPath(pv) !== cClean || canonicalFullQuery(pv) !== cQuery)) return false

@@ -101,8 +101,7 @@ export function isDynamicResourceIdSegment(rawSegment: string): boolean {
   if (/^\d+$/.test(low) || UUID_SEG_RE.test(low) || HEX_ID_SEG_RE.test(low)) return true
   if (CAP_HANDLE_RE.test(seg) || /^\[redacted(?::[^\]]+)?\]$/i.test(seg)) return true
   if (OPAQUE_ALNUM_RE.test(low) && !STATIC_VER_RE.test(low)) return true
-  if ((low.includes('-') || low.includes('_')) && /\d/.test(low)) {
-    const parts = low.split(/[-_]/).filter(Boolean)
+  if ((low.includes('-') || low.includes('_')) && /\d/.test(low)) { const parts = low.split(/[-_]/).filter(Boolean)
     if (parts.length >= 2 && !STATIC_VER_RE.test(parts[0]!)) return true
   }
   return false
@@ -114,8 +113,7 @@ export function normalizeCompositeTerminalEndpoint(endpoint: string | null | und
   const p = pathOnly((endpoint ?? '').trim())
   if (!p) return ''
   const eid = tl(entityId)
-  return routeFamily(p.split('/').map(s => {
-    if (!s) return ''
+  return routeFamily(p.split('/').map(s => { if (!s) return ''
     const d = decSeg(s)
     return (eid && d.toLowerCase() === eid) || /^\d+$/.test(d) || isDyn(d) ? ':id' : d
   }).join('/'))
@@ -130,16 +128,13 @@ const PROTO_KEYS = ws('__proto__ constructor prototype')
 
 function findOwnerTenantField(val: unknown, d = 0): string {
   if (d > 4 || !val || typeof val !== 'object') return ''
-  if (Array.isArray(val)) {
-    for (const x of val.slice(0, 32)) { const h = findOwnerTenantField(x, d + 1); if (h) return h }
+  if (Array.isArray(val)) { for (const x of val.slice(0, 32)) { const h = findOwnerTenantField(x, d + 1); if (h) return h }
     return ''
   }
   const obj = val as Record<string, unknown>
-  for (const [k, v] of Object.entries(obj)) {
-    if (typeof v === 'string' && v.trim() && OWNER_TENANT_KEYS.has(k.toLowerCase())) return v.trim().toLowerCase()
+  for (const [k, v] of Object.entries(obj)) { if (typeof v === 'string' && v.trim() && OWNER_TENANT_KEYS.has(k.toLowerCase())) return v.trim().toLowerCase()
   }
-  for (const v of Object.values(obj)) {
-    if (v && typeof v === 'object') { const h = findOwnerTenantField(v, d + 1); if (h) return h }
+  for (const v of Object.values(obj)) { if (v && typeof v === 'object') { const h = findOwnerTenantField(v, d + 1); if (h) return h }
   }
   return ''
 }
@@ -150,8 +145,7 @@ export function deriveHostDualTenantRawInput(
 ): Record<string, unknown> | null {
   if (!econCtx) return null
   const capIdx = buildCapOriginIndex(idx.entriesById.values(), ANON_FACT_ACTOR_RE)
-  const actorOf = (e: HE | undefined): string => {
-    const a = e ? (rawActor(e)?.trim() ?? '') : ''
+  const actorOf = (e: HE | undefined): string => { const a = e ? (rawActor(e)?.trim() ?? '') : ''
     if (!a || ANON_FACT_ACTOR_RE.test(a)) return ''
     return a.startsWith('cap:') ? (capIdx.emitterActorOf(a)?.actor?.trim() ?? capIdx.actorOf(a)?.trim() ?? '') : a
   }
@@ -159,33 +153,28 @@ export function deriveHostDualTenantRawInput(
   const okTimed = (e: HE | undefined): e is HE => Boolean(e && is2xx(e.step.status) && isPos(e.timestampMs))
   const termEx = getIds([...econCtx.termHopExchangeIds].reverse()).find((e): e is HE => okTimed(e) && e.step.arm === 'probe')
   const upExecs = getIds((econCtx.citedExchangeIds ?? []).filter(id => !termSet.has(id)))
-    .filter((e): e is HE => okTimed(e) && (e.step.arm === 'probe' || e.step.arm === 'setup'))
-    .sort((a, b) => a.timestampMs! - b.timestampMs!)
+    .filter((e): e is HE => okTimed(e) && (e.step.arm === 'probe' || e.step.arm === 'setup')).sort((a, b) => a.timestampMs! - b.timestampMs!)
   const actorId = actorOf(termEx) || upExecs.map(actorOf).find(Boolean) || ''
   if (!actorId) return null
 
   const actorLow = actorId.toLowerCase(), isSameAct = (e: HE) => actorOf(e).toLowerCase() === actorLow
   const roles = Object.create(null) as Record<string, RoleName>
-  const recRole = (tenant: string | null | undefined, role: RoleName | null | undefined): void => {
-    const t = tl(tenant)
+  const recRole = (tenant: string | null | undefined, role: RoleName | null | undefined): void => { const t = tl(tenant)
     if (!t || !role || PROTO_KEYS.has(t)) return
     const prev = Object.hasOwn(roles, t) ? roles[t] : undefined
     if (!prev || ROLE_RANK[role] > ROLE_RANK[prev]) roles[t] = role
   }
   const recLbl = (l: string | null | undefined): void => { if (l) for (const m of parseRoleMemberships(l)) recRole(m.tenant, m.role) }
-  for (const e of idx.entriesById.values()) {
-    if (!isSameAct(e)) continue
+  for (const e of idx.entriesById.values()) { if (!isSameAct(e)) continue
     const idn = resolveEntryIdentity(e); recRole(idn.tenant, idn.role); recLbl(e.actorRoleLabel)
   }
-  for (const reg of [idx.personaRoleLabels, econCtx.personaRoleLabels]) {
-    if (reg) for (const [k, l] of Object.entries(reg)) if (tl(k) === actorLow) recLbl(l)
+  for (const reg of [idx.personaRoleLabels, econCtx.personaRoleLabels]) { if (reg) for (const [k, l] of Object.entries(reg)) if (tl(k) === actorLow) recLbl(l)
   }
   const adminTs = new Set<string>(), lowTs = new Set<string>()
   for (const [t, r] of Object.entries(roles)) (ROLE_RANK[r] >= ROLE_RANK.admin ? adminTs : lowTs).add(t)
   if (adminTs.size === 0) return null
 
-  const dimOf = (e: HE | undefined, stripUrlTokens = false) => {
-    const pt = tl(e ? resolveEntryIdentity(e).tenant : null)
+  const dimOf = (e: HE | undefined, stripUrlTokens = false) => { const pt = tl(e ? resolveEntryIdentity(e).tenant : null)
     return deriveRecordAuthzDimension(e ? { ...e.step, tenantId: pt || null } : undefined, { personaTenant: pt, stripUrlTokens })
   }
   const onOtherHop = upExecs.some(isSameAct)
@@ -195,47 +184,35 @@ export function deriveHostDualTenantRawInput(
 
   const xfer = termEx && !stepReadsState(termEx.step) ? termEx : [...upExecs].reverse().find(u => !stepReadsState(u.step))
   const rb = postRbs.find(r => !xfer || (r.exchangeId !== xfer.exchangeId && r.timestampMs! >= xfer.timestampMs!))
-    ?? (termEx && xfer && termEx.exchangeId !== xfer.exchangeId && stepReadsState(termEx.step) && termEx.timestampMs! >= xfer.timestampMs!
-      ? termEx : undefined)
-  const srcCtrl = xfer ? preCtrls.find(c => {
-    const t = dimOf(c).personaTenant
+    ?? (termEx && xfer && termEx.exchangeId !== xfer.exchangeId && stepReadsState(termEx.step) && termEx.timestampMs! >= xfer.timestampMs! ? termEx : undefined)
+  const srcCtrl = xfer ? preCtrls.find(c => { const t = dimOf(c).personaTenant
     return Boolean(t && lowTs.has(t) && c.timestampMs! <= xfer.timestampMs! && originsAgree(c, xfer))
   }) : undefined
-  if (xfer && rb && srcCtrl) {
-    const ownerT = findOwnerTenantField(rb.step.json), srcT = dimOf(srcCtrl).personaTenant
+  if (xfer && rb && srcCtrl) { const ownerT = findOwnerTenantField(rb.step.json), srcT = dimOf(srcCtrl).personaTenant
     const eid = xfer.entityId?.trim() || rb.entityId?.trim() || srcCtrl.entityId?.trim() || ''
     if (ownerT && adminTs.has(ownerT) && ownerT !== srcT && eid && [rb, xfer, srcCtrl].every(e => entryMatchesEntity(e, eid))) {
-      return {
-        mode: 'cross_org_transfer', sourceControlDenied: srcCtrl.exchangeId,
-        transferRecord: xfer.exchangeId, postTransferReadback: rb.exchangeId, entityId: eid,
-      }
-    }
+      return { mode: 'cross_org_transfer', sourceControlDenied: srcCtrl.exchangeId,
+        transferRecord: xfer.exchangeId, postTransferReadback: rb.exchangeId, entityId: eid, } }
   }
-  if (termEx && !isStubEx(termEx)) {
-    const foreign = [...dimOf(termEx, true).responseTenants].find(t => !adminTs.has(t))
+  if (termEx && !isStubEx(termEx)) { const foreign = [...dimOf(termEx, true).responseTenants].find(t => !adminTs.has(t))
     const normRt = (e: HE): string => cleanExactPath(e.step.route ?? e.step.pathAndQuery), br = normRt(termEx)
     const ctrl = br ? preCtrls.find(c => normRt(c) === br && originsAgree(c, termEx)) : undefined
-    const prime = foreign ? upExecs.find(u => {
-      if (u.timestampMs! > termEx.timestampMs!) return false
+    const prime = foreign ? upExecs.find(u => { if (u.timestampMs! > termEx.timestampMs!) return false
       const d = dimOf(u), pt = [...d.responseTenants].find(t => adminTs.has(t)) ?? (adminTs.has(d.personaTenant) ? d.personaTenant : '')
-      return Boolean(pt && pt !== foreign)
-    }) : undefined
+      return Boolean(pt && pt !== foreign) }) : undefined
     if (foreign && ctrl && prime && prime.timestampMs! >= ctrl.timestampMs!) {
-      return { mode: DUAL_TENANT_CACHE_BLEED_MODE, baselineDeniedControl: ctrl.exchangeId, primeAction: prime.exchangeId, bledAccess: termEx.exchangeId }
-    }
+      return { mode: DUAL_TENANT_CACHE_BLEED_MODE, baselineDeniedControl: ctrl.exchangeId, primeAction: prime.exchangeId, bledAccess: termEx.exchangeId } }
   }
   return null
 }
 
 const ORACLE_FAMILY_KEYS: ReadonlyArray<readonly [V8OracleFamily, readonly string[]]> = [
-  ['dual_tenant_abac', (
-    'transferRecord transferExchangeId postTransferReadback bledAccess primeAction baselineDeniedControl '
+  ['dual_tenant_abac', ( 'transferRecord transferExchangeId postTransferReadback bledAccess primeAction baselineDeniedControl '
     + 'baselineControlExchangeId batchRequest singleForeignControlDenied singleForeignControlExchangeId').split(' ')],
   ['temporal_revocation', 'revocationEvent preRevocationBaseline primaryDeniedCheck secondarySuccess credentialKind'.split(' ')],
   ['economic_conservation', (
     'equation beforeBalance afterBalance initialBalance finalReadback finalBalance raceRequests authorizedCap deltaObserved').split(' ')],
-  ['cryptographic_scope_replay', (
-    'tamperedSignatureControl tamperedControlExchangeId sourceValidIssuance sourceIssuanceExchangeId '
+  ['cryptographic_scope_replay', ( 'tamperedSignatureControl tamperedControlExchangeId sourceValidIssuance sourceIssuanceExchangeId '
     + 'replayedAcceptance replayedExchangeId').split(' ')],
   ['parser_cache_differential', 'canonicalRequest variantRequest cachePrimeRequest victimReadback smuggledRequest parserDiff cacheBleed'.split(' ')],
 ]
@@ -285,14 +262,12 @@ export function collectCitedReceiptExchanges(
   receipt: CompositeProofReceipt, v8OracleInput: Record<string, unknown> | undefined, entriesById: EntryMap,
 ): { allIds: Set<string>; extraProvenanceTargets: CitedProvenanceTarget[] } {
   const allIds = new Set<string>(), targets = new Map<string, CitedProvenanceTarget>(), NON_CTRL = 'cited non-control exchange'
-  const addT = (id: string, label: string, forceCheck: boolean): void => {
-    const t = id.trim(); if (!t) return
+  const addT = (id: string, label: string, forceCheck: boolean): void => { const t = id.trim(); if (!t) return
     allIds.add(t)
     const prev = targets.get(t)
     if (!prev || (forceCheck && !prev.forceCheck)) targets.set(t, { exchangeId: t, label, forceCheck })
   }
-  for (const h of receipt.hops) {
-    for (const id of h.exchangeIds) allIds.add(id)
+  for (const h of receipt.hops) { for (const id of h.exchangeIds) allIds.add(id)
     for (const id of h.proofReceipt?.exchangeIds ?? []) addT(id, `hop "${h.hopId}" proofReceipt`, false)
   }
   for (const e of receipt.causalEdges) {
@@ -302,30 +277,25 @@ export function collectCitedReceiptExchanges(
   const ti = receipt.terminalImpact
   if (ti.terminalExchangeId) allIds.add(ti.terminalExchangeId)
   for (const id of ti.preChainControlExchangeIds) allIds.add(id)
-  for (const id of ti.postChainReadbackExchangeIds) {
-    allIds.add(id); const e = entriesById.get(id); if (e && !stepReadsState(e.step)) addT(id, NON_CTRL, false)
+  for (const id of ti.postChainReadbackExchangeIds) { allIds.add(id); const e = entriesById.get(id); if (e && !stepReadsState(e.step)) addT(id, NON_CTRL, false)
   }
   if (ti.modeAFailureExchangeId) addT(ti.modeAFailureExchangeId, NON_CTRL, false)
   for (const id of ti.proofReceipt?.exchangeIds ?? []) addT(id, NON_CTRL, false)
 
-  const recRef = (k: string, rawId: string): void => {
-    const id = rawId.trim(), e = id ? entriesById.get(id) : undefined; if (!e) return
+  const recRef = (k: string, rawId: string): void => { const id = rawId.trim(), e = id ? entriesById.get(id) : undefined; if (!e) return
     const lk = k.toLowerCase(), lbl = `oracleInput "${k}"`
     if (ORACLE_ATTACKER_ACTION_KEYS.has(lk)) addT(id, lbl, true)
     else if (ORACLE_READBACK_KEYS.has(lk)) { allIds.add(id); if (!stepReadsState(e.step)) addT(id, lbl, false) }
     else if (ORACLE_CONTROL_OR_VICTIM_KEYS.has(lk)) { allIds.add(id); if (e.step.arm !== 'control') addT(id, lbl, false) }
     else addT(id, lbl, false)
   }
-  const walk = (n: unknown, k: string, d: number): void => {
-    if (d > 5 || n == null) return
+  const walk = (n: unknown, k: string, d: number): void => { if (d > 5 || n == null) return
     if (typeof n === 'string') { recRef(k, n); return }
     if (Array.isArray(n)) { for (const x of n.slice(0, 64)) walk(x, k, d + 1); return }
-    if (typeof n === 'object') {
-      const o = n as Record<string, unknown>
+    if (typeof n === 'object') { const o = n as Record<string, unknown>
       const oid = typeof o.exchangeId === 'string' ? o.exchangeId.trim() : typeof o.id === 'string' ? o.id.trim() : ''
       if (oid && entriesById.has(oid) && k) recRef(k, oid)
-      for (const [ck, cv] of Object.entries(o)) walk(cv, ck, d + 1)
-    }
+      for (const [ck, cv] of Object.entries(o)) walk(cv, ck, d + 1) }
   }
   if (ti.oracleInput) walk(ti.oracleInput, '', 0)
   if (v8OracleInput && v8OracleInput !== ti.oracleInput) walk(v8OracleInput, '', 0)
@@ -346,12 +316,10 @@ export function parsePersonaPrivilegeProfile(actor: string | null, role: string 
   const ms = roleLabel ? parseRoleMemberships(roleLabel) : []
   const adminTenants = new Set(ms.filter(m => (m.role === 'admin' || m.role === 'owner') && m.tenant).map(m => m.tenant!.toLowerCase()))
   const lowPrivTenants = new Set(
-    ms.filter(m => (m.role === 'member' || m.role === 'viewer') && m.tenant && !adminTenants.has(m.tenant.toLowerCase()))
-      .map(m => m.tenant!.toLowerCase()),
+    ms.filter(m => (m.role === 'member' || m.role === 'viewer') && m.tenant && !adminTenants.has(m.tenant.toLowerCase())).map(m => m.tenant!.toLowerCase()),
   )
   const alwaysForbidden = isPrivilegedActorOrRole(actor, role, roleLabel)
-  return {
-    alwaysForbidden, isMixedDual: !alwaysForbidden && adminTenants.size >= 1 && lowPrivTenants.size >= 1,
+  return { alwaysForbidden, isMixedDual: !alwaysForbidden && adminTenants.size >= 1 && lowPrivTenants.size >= 1,
     adminTenants, lowPrivTenants, allTenants: new Set([...adminTenants, ...lowPrivTenants]),
   }
 }
@@ -362,15 +330,13 @@ function extractRouteTenantMarkers(rawPathOrRoute: string | null | undefined, kn
   const out = new Set<string>(), raw = (rawPathOrRoute ?? '').trim()
   if (!raw) return out
   const [pPart = '', qPart = ''] = raw.split('?', 2), cleanP = pPart.split('#', 1)[0] ?? '', normP = normalizeGuardPath(raw)
-  for (const m of normP.matchAll(ROUTE_TENANT_SEG_RE)) {
-    const n = normMatrixSeg(m[1]!)
+  for (const m of normP.matchAll(ROUTE_TENANT_SEG_RE)) { const n = normMatrixSeg(m[1]!)
     if (n && (!isDyn(n) || known?.has(n))) out.add(n)
   }
   if (known && known.size > 0) {
     for (const s of [...normP.split('/'), ...cleanP.split('/')]) { if (s) { const n = normMatrixSeg(s); if (known.has(n)) out.add(n) } }
   }
-  if (qPart) {
-    for (const [k, v] of new URLSearchParams(qPart.split('#', 1)[0]!).entries()) if (QUERY_TENANT_KEYS.has(tl(k)) && v.trim()) out.add(tl(v))
+  if (qPart) { for (const [k, v] of new URLSearchParams(qPart.split('#', 1)[0]!).entries()) if (QUERY_TENANT_KEYS.has(tl(k)) && v.trim()) out.add(tl(v))
   }
   return out
 }
@@ -429,14 +395,11 @@ function compareNormalizedCtrlPaths(cRaw: string | null | undefined, rRaw: strin
   if (cSegs.length === 0 || cSegs.length !== rSegs.length) return miss
   let stat = 0, dyn = 0
   const ids: string[] = []
-  for (let i = 0; i < cSegs.length; i++) {
-    const cs = cSegs[i]!, rs = rSegs[i]!
+  for (let i = 0; i < cSegs.length; i++) { const cs = cSegs[i]!, rs = rSegs[i]!
     if (cs === rs) { if (!isDyn(cs)) stat += 1; continue }
     const ce = SEG_EXT_RE.exec(cs), re = SEG_EXT_RE.exec(rs)
-    if (ce && re) {
-      if (ce[2]!.toLowerCase() !== re[2]!.toLowerCase() || !isDyn(ce[1]!) || !isDyn(re[1]!)) return miss
-      dyn += 1; ids.push(ce[1]!); continue
-    }
+    if (ce && re) { if (ce[2]!.toLowerCase() !== re[2]!.toLowerCase() || !isDyn(ce[1]!) || !isDyn(re[1]!)) return miss
+      dyn += 1; ids.push(ce[1]!); continue }
     if (isDyn(cs) && isDyn(rs)) { dyn += 1; ids.push(cs); continue }
     return miss
   }
@@ -465,8 +428,7 @@ function hasPositiveSameOwnerReadback(ctrl: Entry, ref: Entry, ctrlDynIds: reado
   const cands = new Set(ctrlDynIds.map(tl).filter(Boolean))
   if (ctrl.entityId?.trim()) cands.add(tl(ctrl.entityId))
   if (cands.size === 0) return false
-  for (const e of ctx.entriesById.values()) {
-    if (e.exchangeId === ctrl.exchangeId || e.exchangeId === ref.exchangeId || !is2xx(e.step.status)) continue
+  for (const e of ctx.entriesById.values()) { if (e.exchangeId === ctrl.exchangeId || e.exchangeId === ref.exchangeId || !is2xx(e.step.status)) continue
     const owners = jsonTenants(e)
     if (owners.size === 0 || ![...owners].some(t => refOwners.has(t))) continue
     for (const cid of cands) if (entryMatchesEntity(e, cid) || collectJsonLeavesForId(e.step.json, cid)) return true
@@ -520,24 +482,17 @@ export function deriveHostTenantAliases(
   const norm = (v: unknown): string => (typeof v === 'string' ? tl(v) : '')
   const bad = (t: string): boolean => !/^[a-z0-9][a-z0-9._:-]{0,63}$/.test(t) || SELF_GENERIC_SLUG_RE.test(t)
     || NON_ALIAS_TOKENS.has(t) || TENANT_SCOPE_SEG_RE.test(t) || /^v\d{1,3}$/.test(t)
-  const add = (rawS: unknown, rawT: unknown): void => {
-    const s = norm(rawS), t = norm(rawT)
+  const add = (rawS: unknown, rawT: unknown): void => { const s = norm(rawS), t = norm(rawT)
     if (!s || !t || s === t || conflicted.has(s) || bad(s) || bad(t)) return
     if (Object.hasOwn(out, s) && out[s] !== t) { conflicted.add(s); delete out[s] } else out[s] = t
   }
   for (const kt of knownTenants ?? []) { const n = norm(kt); if (n) tenantIds.add(n) }
-  for (const label of Object.values(labels ?? {})) {
-    if (typeof label !== 'string') continue
-    for (const seg of label.split('|')) {
-      for (const m of parseRoleMemberships(seg)) if (m.tenant) tenantIds.add(norm(m.tenant))
+  for (const label of Object.values(labels ?? {})) { if (typeof label !== 'string') continue
+    for (const seg of label.split('|')) { for (const m of parseRoleMemberships(seg)) if (m.tenant) tenantIds.add(norm(m.tenant))
       for (const m of seg.matchAll(/\[([^\]]*)\]\s*\(\s*([^()\s]+)\s*\)/g)) {
-        const slugs = [...new Set(
-          m[1]!.split(/[;,]/).map(a => /^slug\s*=\s*(.+)$/i.exec(a.trim())?.[1]).filter((x): x is string => Boolean(x)).map(norm),
-        )]
+        const slugs = [...new Set( m[1]!.split(/[;,]/).map(a => /^slug\s*=\s*(.+)$/i.exec(a.trim())?.[1]).filter((x): x is string => Boolean(x)).map(norm), )]
         if (slugs.length > 1) { for (const s of slugs) { conflicted.add(s); delete out[s] } }
-        else if (slugs.length === 1) add(slugs[0], m[2])
-      }
-    }
+        else if (slugs.length === 1) add(slugs[0], m[2]) } }
   }
   const attested = new Set(tenantIds)
   for (const [s, t] of Object.entries(explicit ?? {})) add(s, t)
@@ -587,8 +542,7 @@ export function bindsAcrossEphemeralQuery(control: Entry, ref: Entry, cRaw: stri
 
   const entries = [...ctx.entriesById.values()]
   const minted = collectServerMintedEntityIds(entries.filter(e => e.exchangeId !== ref.exchangeId && e.exchangeId !== control.exchangeId))
-  const known = new Set<string>([
-    ...attacker, ...(scoped?.slugs ?? []), ...Object.keys(ctx.tenantAliases ?? {}), ...Object.values(ctx.tenantAliases ?? {}),
+  const known = new Set<string>([...attacker, ...(scoped?.slugs ?? []), ...Object.keys(ctx.tenantAliases ?? {}), ...Object.values(ctx.tenantAliases ?? {}),
   ])
   for (const e of entries) {
     for (const t of [e.actorTenant, e.step.actor.tenant]) if (t?.trim()) known.add(tl(t))
@@ -601,14 +555,12 @@ export function bindsAcrossEphemeralQuery(control: Entry, ref: Entry, cRaw: stri
     const valsOf = (ps: Array<[string, string, string]>, lk: string) =>
       ps.filter(([pk]) => pk === lk).map(([, tk, v]) => [tk, v] as const).sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
     const cKeys = new Set(cPairs.map(([pk]) => pk))
-    for (const lk of cKeys) {
-      const cv = valsOf(cPairs, lk), rv = valsOf(rPairs, lk)
+    for (const lk of cKeys) { const cv = valsOf(cPairs, lk), rv = valsOf(rPairs, lk)
       if (cv.length !== rv.length || cv.some(([ck, v], i) => ck !== rv[i]![0] || v !== rv[i]![1])) return false
     }
     const extra = rPairs.filter(([lk]) => !cKeys.has(lk))
     if (extra.length === 0 || new Set(extra.map(([lk]) => lk)).size !== extra.length) return false
-    return extra.every(([lk, , v]) => {
-      const nk = lk.replace(/[^a-z0-9]/g, ''), nv = v.toLowerCase()
+    return extra.every(([lk, , v]) => { const nk = lk.replace(/[^a-z0-9]/g, ''), nv = v.toLowerCase()
       return Boolean(nv) && !isScopeQueryKey(nk) && !known.has(nv) && !known.has(canon(nv))
         && EPHEMERAL_HANDLE_KEY_RE.test(nk) && (minted.has(nv) || (nv.length >= 6 && isDyn(nv)))
     })
@@ -622,8 +574,7 @@ export function bindsAcrossEphemeralQuery(control: Entry, ref: Entry, cRaw: stri
 /** Compact, secret-scrubbed summary of why candidate denied controls failed to bind the terminal target. */
 export function summarizeCtrlRejectReasons(reasons: readonly string[]): string {
   if (reasons.length === 0) return ''
-  const clean = reasons.slice(0, 3)
-    .map(r => r.replace(/[\r\n]+/g, ' ').replace(CTRL_REASON_SECRET_RE, '[redacted]').trim().slice(0, 120)).filter(Boolean)
+  const clean = reasons.slice(0, 3).map(r => r.replace(/[\r\n]+/g, ' ').replace(CTRL_REASON_SECRET_RE, '[redacted]').trim().slice(0, 120)).filter(Boolean)
   return clean.length > 0 ? `rejected=[${clean.join('; ')}]` : ''
 }
 
@@ -664,14 +615,11 @@ function resolveCanonicalMixedDualProfile(termEx: Entry, ctx: MixedDualReadbackA
   const parts = new Set<string>(), structured: Array<{ role: string; tenant: string }> = []
   const base = ctx.alias.labelOf(actor, termEx.actorRoleLabel); if (base?.trim()) parts.add(base.trim())
   if (key) {
-    for (const e of ctx.entriesById.values()) {
-      if (ctx.alias.canonKey(ctx.probeActorOf(e)) !== key) continue
+    for (const e of ctx.entriesById.values()) { if (ctx.alias.canonKey(ctx.probeActorOf(e)) !== key) continue
       if (e.actorRoleLabel?.trim()) parts.add(e.actorRoleLabel.trim())
       const rawA = rawActor(e)
-      if (rawA && !rawA.startsWith('cap:')) {
-        const er = tl(e.actorPrivilege ?? e.step.actor.role), et = tl(e.actorTenant ?? e.step.actor.tenant)
-        if (er && et && !structured.some(x => x.role === er && x.tenant === et)) structured.push({ role: er, tenant: et })
-      }
+      if (rawA && !rawA.startsWith('cap:')) { const er = tl(e.actorPrivilege ?? e.step.actor.role), et = tl(e.actorTenant ?? e.step.actor.tenant)
+        if (er && et && !structured.some(x => x.role === er && x.tenant === et)) structured.push({ role: er, tenant: et }) }
     }
   }
   const merged = [...parts].join('; '), existing = merged ? parsePersonaPrivilegeProfile(actor, null, merged).allTenants : new Set<string>()
@@ -892,8 +840,7 @@ export function evaluateRoleMutationProtectedEffectGuard(p: RoleMutationProtecte
   const classify = (e: Entry): { base: string; id: string } | null => {
     if (isReadEx(e)) return null
     const raw = rawPath(e), segs = canonicalPathSegments(raw) ?? splitCleanSegs(raw)
-    return identityRecordOf(segs) ?? (segs.length > 0 && (
-      ROLE_COLL_LAST_RE.test(stripExt(segs[segs.length - 1]!)) || isSelfIdentityPath(segs)
+    return identityRecordOf(segs) ?? (segs.length > 0 && ( ROLE_COLL_LAST_RE.test(stripExt(segs[segs.length - 1]!)) || isSelfIdentityPath(segs)
       || (segs.length >= 2 && /^(?:groups?|teams?)$/.test(segs[segs.length - 2]!) && /^(?:users?|members?)$/.test(stripExt(segs[segs.length - 1]!)))
     ) ? { base: segs.join('/'), id: '' } : null)
   }
