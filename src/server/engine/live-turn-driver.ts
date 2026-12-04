@@ -17,6 +17,7 @@ import { resolveV9GlobalTurnBudget } from '../run-safety-budgets.ts'
 import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import { BudgetExceededError, classifyProviderFailure, ProviderFailureError, providerPool } from '../runtime/llm/provider.ts'
 import type { Run, Store } from '../store.ts'
+import { createKvPrefixGuard, type KvPrefixTelemetry } from './branch-compaction.ts'
 import { CASSETTE_PLAYBACK_ENV, CASSETTE_RECORD_ENV, createCassettePlayer, createCassetteRecorder } from './cassette.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { attachAssistantOutput } from './live-transcript-writer.ts'
@@ -34,6 +35,8 @@ export interface V9TurnDriverMetrics {
   costUsd: number
   tokens: number
   terminationReason: 'completed' | 'budget_exhausted' | 'timed_out' | 'aborted'
+  /** Immutable messages[0..1] KV-cache prefix telemetry (`kvPrefixHash`, `kvPrefixStable`, `kvPrefixMutations` must stay 0). */
+  kvPrefix?: KvPrefixTelemetry
 }
 
 export interface V9TurnDriverDeps {
@@ -388,6 +391,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
   const player = playbackPath ? createCassettePlayer(playbackPath, cassetteOrigins) : null
   const recorder = recordPath ? createCassetteRecorder(recordPath, { knownOrigins: cassetteOrigins, secrets: deps.secrets }) : null
   const circuitRouter = runProviderCircuit(deps.run.id)
+  const kvPrefix = createKvPrefixGuard()
   const inFlight = new Map<string, Set<InFlightAttempt>>()
   /** Abort sibling attempts still silently waiting on a profile that just tripped on a stall. */
   const preemptSilentSiblings = (profileId: string, tripAtMs: number): number => {
@@ -429,6 +433,19 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     }
     return []
   }
+  // Multi-turn branches send a byte-frozen messages[0..1]; upstream prefix rewrites ride in an append-only tail delta.
+  const guardKvPrefix = (req: Option7TurnRequest): Option7TurnRequest => {
+    const out = kvPrefix.apply(`${req.asset.assetId}\u0000${req.branchId}`, req.turn, req.messages)
+    deps.metrics.kvPrefix = kvPrefix.telemetry()
+    if (out.firstDrift) {
+      try {
+        deps.storage.event(deps.run.id, 'v9.kv_prefix.drift_absorbed', `Option 7 v9 kept the messages[0..1] prefix frozen on ${req.asset.assetId} turn ${req.turn}; host prefix rewrites moved to a tail delta.`, {
+          assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, driftedIndexes: [...out.driftedIndexes], ...deps.metrics.kvPrefix,
+        })
+      } catch { /* telemetry is additive */ }
+    }
+    return out.messages === req.messages ? req : { ...req, messages: out.messages }
+  }
   const assertTurnBudget = () => {
     deps.assertRunLimit()
     if (logicalTurns > maxGlobalTurns) throw new BudgetExceededError('The v9 turn budget for this run was reached.')
@@ -440,6 +457,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     logicalTurns += 1
     if (player) return player.nextTurn(req)
     const oneShotPlanner = isOneShotPlannerRequest(req)
+    const sendReq = oneShotPlanner ? req : guardKvPrefix(req)
     const activePool = req.role === 'reasoning' && deps.reasoningPool && deps.reasoningPool.length > 0 ? deps.reasoningPool : deps.pool
     const sessionKey = oneShotPlanner
       ? `kovo:${deps.run.id}:v9:${req.asset.assetId}:${req.branchId}`
@@ -478,7 +496,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
       inFlight.set(candidate.id, siblings.add(attempt))
       let outcome: CandidateAttemptOutcome
       try {
-        outcome = await runCandidateAttempt(deps, candidate, req, sessionKey, remainingMs, assertTurnBudget, attempt)
+        outcome = await runCandidateAttempt(deps, candidate, sendReq, sessionKey, remainingMs, assertTurnBudget, attempt)
       } finally {
         siblings.delete(attempt)
         if (siblings.size === 0 && inFlight.get(candidate.id) === siblings) inFlight.delete(candidate.id)

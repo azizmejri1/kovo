@@ -18,8 +18,13 @@
  * Pure: takes the delta tail and returns a new array; the frozen shared prefix is never passed in,
  * so it stays byte-identical by construction. Tool-call/tool-result adjacency is preserved: the cut
  * never starts the kept tail with an orphaned `tool` message.
+ *
+ * Immutable KV-cache prefix (C12): `messages[0]` (system prompt + static tool rules) and `messages[1]` (branch
+ * dossier) are frozen at branch start. `createKvPrefixGuard` (applied at the provider seam by `live-turn-driver.ts`)
+ * re-emits the frozen pair byte-for-byte on every turn and moves any upstream rewrite of them (live digests, world
+ * updates) into ONE append-only tail delta (`buildTurnDeltaMessage`), recording `kvPrefixHash` / `kvPrefixMutations`.
  */
-import type { ContextMessage } from './context-fork.ts'
+import { hashContextPrefix, type ContextMessage } from './context-fork.ts'
 
 // kovo-cap: render:prompt index window; evicted entries fold into the aggregated ledger summary, pins are evicted last
 export const DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES = 24
@@ -262,4 +267,111 @@ export function compactBranchDeltaMessages(branchId: string, deltaMessages: read
   const lines = [prose, ...(index.length > 0 ? [`${INDEX_MARKER}${JSON.stringify(index)}`] : []), ...(pinnedKept.length > 0 ? [`${PINNED_MARKER}${JSON.stringify(pinnedKept)}`] : []), ...(evictedLine ? [evictedLine] : [])]
   const summary: ContextMessage = { role: 'user', content: lines.join('\n') }
   return [summary, ...deltaMessages.slice(cut)]
+}
+
+
+/** `messages[0]` (system prompt + static tool rules) and `messages[1]` (immutable branch dossier) form the KV-cache prefix. */
+const KV_PREFIX_MESSAGES = 2
+const TURN_DELTA_HEADER = '[host] Turn delta (append-only; supersedes the matching lines of the frozen prompt prefix above):'
+const PREFIX_LABELS: readonly string[] = ['Updated system-prompt lines', 'Updated branch-dossier lines']
+
+export interface TurnDeltaSection {
+  readonly label: string
+  readonly lines: readonly string[]
+}
+
+/** Render dynamic per-turn host state as ONE compact tail `user` message (never folded back into messages[0..1]). */
+export function buildTurnDeltaMessage(sections: readonly TurnDeltaSection[]): ContextMessage | undefined {
+  const blocks = sections.filter(s => s.lines.length > 0).map(s => [`${s.label}:`, ...s.lines].join('\n'))
+  return blocks.length > 0 ? { role: 'user', content: [TURN_DELTA_HEADER, ...blocks].join('\n') } : undefined
+}
+
+/** Contiguous changed line window of `next` vs `frozen` (common leading/trailing lines trimmed; pure removals yield []). */
+function changedLineWindow(frozen: string, next: string): string[] {
+  const a = frozen.split('\n'), b = next.split('\n')
+  let head = 0, tail = 0
+  while (head < a.length && head < b.length && a[head] === b[head]) head += 1
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail += 1
+  return b.slice(head, b.length - tail)
+}
+
+export interface KvPrefixTelemetry {
+  /** SHA-256 over the most recently SENT messages[0..1]. */
+  readonly kvPrefixHash: string | null
+  /** True while no guarded turn ever sent a messages[0..1] that differed from its branch's frozen prefix. */
+  readonly kvPrefixStable: boolean
+  /** Guarded turns whose SENT messages[0..1] differed from the branch's frozen prefix (must stay 0). */
+  readonly kvPrefixMutations: number
+  /** Turns whose upstream rewrite of messages[0..1] was healed into an append-only tail delta. */
+  readonly kvPrefixDriftAbsorbed: number
+  readonly guardedTurns: number
+  readonly branches: number
+}
+
+export interface KvPrefixGuardOutcome {
+  readonly messages: readonly ContextMessage[]
+  readonly kvPrefixHash: string
+  /** messages[0..1] indexes whose upstream rewrite was moved into the tail delta this turn. */
+  readonly driftedIndexes: readonly number[]
+  /** True on the first drift-absorbing turn of this branch (one structured event per branch). */
+  readonly firstDrift: boolean
+}
+
+export interface KvPrefixGuard {
+  apply(branchKey: string, turn: number, messages: readonly ContextMessage[]): KvPrefixGuardOutcome
+  telemetry(): KvPrefixTelemetry
+}
+
+const sameRoles = (a: readonly ContextMessage[], b: readonly ContextMessage[]): boolean => a.length === b.length && a.every((m, i) => m.role === b[i]!.role)
+
+/**
+ * Branch-scoped immutable-prefix guard. Turn 1 (or the first sighting of a branch key) freezes messages[0..1]; every later
+ * turn re-sends that frozen pair byte-for-byte and appends the changed line window of any upstream rewrite as a tail delta,
+ * so the provider KV prefix cache is never invalidated by host-side state. Frozen prefixes are content-addressed by hash
+ * (branches of one asset share one copy), so memory scales with distinct prefixes, not turns.
+ */
+export function createKvPrefixGuard(): KvPrefixGuard {
+  const frozenByHash = new Map<string, readonly ContextMessage[]>()
+  const branches = new Map<string, { hash: string; drifted: boolean }>()
+  let mutations = 0, absorbed = 0, guardedTurns = 0, lastHash: string | null = null
+  const freeze = (branchKey: string, head: readonly ContextMessage[], hash: string): { hash: string; drifted: boolean } => {
+    if (!frozenByHash.has(hash)) frozenByHash.set(hash, Object.freeze(head.map(m => Object.freeze({ ...m }))))
+    const state = { hash, drifted: false }
+    branches.set(branchKey, state)
+    return state
+  }
+  return {
+    apply(branchKey, turn, messages) {
+      const head = messages.slice(0, KV_PREFIX_MESSAGES), headHash = hashContextPrefix(head)
+      if (head.length < KV_PREFIX_MESSAGES) return { messages, kvPrefixHash: headHash, driftedIndexes: [], firstDrift: false }
+      guardedTurns += 1
+      const prior = turn > 1 ? branches.get(branchKey) : undefined
+      // A structural (role) change under a live branch key is a genuine new prefix: re-freeze and count it honestly.
+      const reusable = prior !== undefined && sameRoles(frozenByHash.get(prior.hash)!, head)
+      if (prior && !reusable) mutations += 1
+      const state = prior && reusable ? prior : freeze(branchKey, head, headHash)
+      const frozen = frozenByHash.get(state.hash)!
+      const driftedIndexes: number[] = []
+      let out = messages
+      if (headHash !== state.hash) {
+        const sections: TurnDeltaSection[] = []
+        frozen.forEach((m, i) => {
+          const cur = head[i]!
+          if (cur.content === m.content && (cur.name ?? '') === (m.name ?? '')) return
+          driftedIndexes.push(i)
+          sections.push({ label: PREFIX_LABELS[i] ?? `Updated prefix message ${i}`, lines: changedLineWindow(m.content, cur.content) })
+        })
+        const delta = buildTurnDeltaMessage(sections)
+        out = [...frozen, ...messages.slice(KV_PREFIX_MESSAGES), ...(delta ? [delta] : [])]
+        absorbed += 1
+      }
+      const sentHash = hashContextPrefix(out.slice(0, KV_PREFIX_MESSAGES))
+      if (sentHash !== state.hash) mutations += 1
+      lastHash = sentHash
+      const firstDrift = driftedIndexes.length > 0 && !state.drifted
+      if (firstDrift) state.drifted = true
+      return { messages: out, kvPrefixHash: sentHash, driftedIndexes, firstDrift }
+    },
+    telemetry: () => ({ kvPrefixHash: lastHash, kvPrefixStable: mutations === 0, kvPrefixMutations: mutations, kvPrefixDriftAbsorbed: absorbed, guardedTurns, branches: branches.size }),
+  }
 }
