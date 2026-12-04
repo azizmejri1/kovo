@@ -47,7 +47,8 @@ moving — **not** doing hands-on codebase digging or editing yourself.
 - Merge clean, gated worker branches incrementally (`git merge --no-ff <sha>`),
   run the repo gate, and `swarm(action="kill")` workers **only after** their
   work is merged (or confirmed empty).
-- Sleep zero-cost with `swarm_wait(since=<last_seq>)` while workers run.
+- Sleep zero-cost with `swarm_wait(since=<last_seq>)` while workers run
+  (see [Quiet Wakeups & Change-Only Updates](#quiet-wakeups--change-only-updates)).
 
 ### What the coordinator NEVER DOES
 - **Never deep-dive `read_file` across source code** to investigate bugs, trace
@@ -67,6 +68,21 @@ moving — **not** doing hands-on codebase digging or editing yourself.
   `workspace: "inherit"` is running; park completed writer branches and merge
   them once the verifier finishes.
 - **Never push to a remote** unless the user explicitly asks.
+
+## Quiet Wakeups & Change-Only Updates
+
+- **B1 — No-op wakeup → straight back to waiting.** If a wakeup has nothing to
+  act on, the **only** call is `swarm_wait(since=<last_seq>)`: zero status
+  write-ups, zero separate `read_board` turns, zero `manage_task` status
+  polling. Never read the board in one turn and `swarm_wait` in the next —
+  `swarm_wait` already returns the new messages when it wakes.
+- **B2 — Update the user only when something changes.** Report **only** on a
+  merge, a failure, a decision needed, an `exit 42` handoff, or something
+  blocked on the user. If nothing changed, say nothing (the user can still ask
+  "status?" at any time). This supersedes pulse narration
+  ([`room-manager/SKILL.md` §6](../room-manager/SKILL.md#6-orchestration-cadence-consult-parallelize-pulse)):
+  the pulse still runs and acts if needed, but produces **zero user output**
+  when nothing is actionable or changed.
 
 ## 1-Call Budget & Subagent Routing Table
 
@@ -345,5 +361,6 @@ Before issuing tool calls in any turn, verify:
 5c. Am I on `gemini-4-neon-medium` with routine native helpers on `Model: inherit` (never `flash`)? Is this an hourly architecture review, roadmap/priority/backlog decision, security-adjacent triage, hard-to-reverse design call, or a user "think hard"? **Spawn a one-shot Neon High consult (`swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`) with a self-contained <= ~30K-token summaries-only brief, then kill it once it answers** — never `swarm(action="model")` the coordinator itself to High.
 6. Is any clean, completed branch ready to merge (and is the main checkout
    free)? **Merge, gate, and kill the worker now.**
-7. Are all active streams running? **Park with `swarm_wait` or report concisely
-   to the user.**
+7. Are all active streams running? **Park with `swarm_wait(since=<last_seq>)`
+   as the only call (B1); speak to the user only on a merge, failure, decision
+   needed, `exit 42` handoff, or user blocker (B2).**

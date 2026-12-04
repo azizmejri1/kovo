@@ -304,6 +304,11 @@ only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.
 
 Read-only audits, compatibility analysis, docs, and verifier-only changes are usually parallelizable even when the main engine is busy — use them.
 
+### Quiet wakeups & change-only updates
+
+1. **B1 — No-op wakeup → straight back to waiting.** If a wakeup has nothing to act on, the **only** call is `swarm_wait(since=<last_seq>)`: zero status write-ups, zero separate `read_board` turns, zero `manage_task` status polling. Never read the board in one turn and `swarm_wait` in the next — `swarm_wait` already returns the new messages when it wakes.
+2. **B2 — Update the user only when something changes.** Report **only** on a merge, a failure, a decision needed, an `exit 42` handoff, or something blocked on the user. If nothing changed, say nothing (the user can still ask "status?" at any time). This supersedes the pulse narration below: the pulse still runs and acts if needed, but produces **zero user output** when nothing is actionable or changed.
+
 ### Parallel pulse (every ~30 minutes)
 
 While a multi-stream batch is in flight:
@@ -314,7 +319,7 @@ While a multi-stream batch is in flight:
    - P0 item unstarted on a free lease → launch that stream now;
    - P0 blocked only by a lease → park the holder and reclaim the file;
    - acceptance gate unmeasured → start the measurement;
-   - otherwise say “nothing actionable” and stop.
+   - otherwise stop with **zero user output** (B2) and go straight back to `swarm_wait` (B1).
 3. Do not invent work to fill the pulse. Silence is a valid result.
 4. The in-session reminder is a background `sleep 1800` timer that prints the pulse; relaunch it after each pulse. `consult.sh` stamps `~/.config/kovo/last-consult` (host-side state outside the repo), and the pulse prints **GEMINI CHECK-IN OVERDUE** when it is older than 60 minutes — that is the hard backstop; do not let a long benchmark batch hide it.
 
@@ -338,3 +343,6 @@ While a multi-stream batch is in flight:
    `gemini-4-neon-medium` otherwise (routine helpers `inherit`, never `flash`).
 6. Batch in flight? → pulse every ~30 min, consult at each threshold and at least
    hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse)).
+7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1);
+   tell the user only on a merge, failure, decision needed, `exit 42` handoff,
+   or user blocker (B2).
