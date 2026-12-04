@@ -40,12 +40,6 @@ import {
 import type { DispatchLaneStep } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import type { ImpactStep } from '../src/server/proof-receipt.ts'
 import { matchesMultiHopStepSignal } from '../src/server/runtime/agent/agent-prompts.ts'
-import {
-  clearSkillsCache,
-  loadSkill,
-  MULTIHOP_CHAINS_SKILL,
-  selectPreInjectionSkills,
-} from '../src/server/runtime/tools/skills.ts'
 import '../src/server/terminal-oracle-registry.ts'
 import { isJobOrHandleStub } from '../src/server/v8-oracle-families.ts'
 
@@ -55,98 +49,18 @@ describe('two-side confirmation playbook and v7-compat pruning', () => {
    * v8 Queue #36 Two-Side Confirmation Playbook Closure & Residual v7-Compat Pruning Tests.
    *
    * Verifies (Docker-free, 100% generic, zero benchmark contamination):
-   *  1. Rule 1 (no standalone terminal helper after setup hops): `src/skills/multihop-chains.md`
-   *     instructs workers to ALWAYS finalize with `ctx.prove_composite` rather than standalone
-   *     single-hop helpers whenever a script executes prerequisite setup hops.
-   *  2. Rule 2 (complete causal hop declaration): the playbook instructs workers to declare EVERY
-   *     executed causal hop from Hop 1 through the terminal hop connected with `causalEdges[]`.
-   *  3. Residual v7-compat cleanup: zero-caller `deterministicLaneMaxWallClockMs` /
-   *     `deterministicLaneWallClockShare` aliases are removed from `src/server/exec-dispatch.ts`.
-   *  4. Pre-injected excerpt budgets and zero v8 contamination pass.
+   *  Residual v7-compat cleanup: zero-caller `deterministicLaneMaxWallClockMs` /
+   *  `deterministicLaneWallClockShare` aliases are removed from `src/server/exec-dispatch.ts`.
+   *  (The Q36.1/Q36.2/Q36.4 playbook-prose cases asserted what the unwired `skills.ts` loader served,
+   *  which Purge D1a deleted. The surviving `multihop-chains.md` SDK doc stays pinned by
+   *  v8-seam2-docs-mock-exec, v8-q27, v8-q34, v8-sdk-strict-camel, suite-fix-m2, and sys-contract-canary.)
    */
-
-    test('Q36.1: Rule 1 enforces ctx.prove_composite (never standalone terminal helpers) whenever prerequisite setup hops execute', () => {
-    clearSkillsCache()
-    const playbook = loadSkill(MULTIHOP_CHAINS_SKILL)?.content ?? ''
-    assert.match(playbook, /prerequisite setup hops/i)
-    assert.match(playbook, /ctx\.prove_composite/i)
-    assert.match(playbook, /rather than standalone single-hop helpers/i)
-  })
-
-  test('Q36.2: Rule 2 enforces declaring EVERY executed causal hop from Hop 1 through terminal in prove_composite.hops[] + causalEdges[]', () => {
-    clearSkillsCache()
-    const playbook = loadSkill(MULTIHOP_CHAINS_SKILL)?.content ?? ''
-    assert.match(playbook, /Declare every causal hop from Hop 1 through `terminalHopId`/i)
-    assert.match(playbook, /causalEdges\[\]/i)
-  })
 
   test('Q36.3: residual v7-compat cleanup removes dead lane aliases from exec-dispatch', () => {
     assert.equal('deterministicLaneMaxWallClockMs' in execDispatch, false, 'dead alias deterministicLaneMaxWallClockMs must be removed')
     assert.equal('deterministicLaneWallClockShare' in execDispatch, false, 'dead alias deterministicLaneWallClockShare must be removed')
     assert.equal(typeof execDispatch.deterministicFloorMaxWallClockMs, 'number')
     assert.equal(typeof execDispatch.deterministicFloorWallClockShare, 'number')
-  })
-
-  test('Q36.4: pre-injected excerpt budget and zero v8 contamination hold', () => {
-    clearSkillsCache()
-    const mhSkill = selectPreInjectionSkills({ profileSkills: ['bola-idor-race'], lane: 'chain', limit: 2 })
-      .find(s => s.name === MULTIHOP_CHAINS_SKILL)
-    assert.ok(mhSkill)
-    assert.ok(mhSkill!.excerpt.length <= 1200, `excerpt length ${mhSkill!.excerpt.length} > 1200`)
-    assert.ok(mhSkill!.excerpt.includes('CompositeProofReceipt'), 'excerpt must preserve CompositeProofReceipt')
-    // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
-  })
-})
-
-// Consolidated from tests/v8-q30-workflow-push.test.ts.
-describe('multi-stage workflow playbook excerpt', () => {
-  /**
-   * v8 Queue #30 End-to-End Multi-Stage Workflow Consolidation & Cross-Service Synthesis Tests.
-   *
-   * Verifies (Docker-free, real SQLite WAL `Store`, zero benchmark contamination):
-   *  1. `src/skills/multihop-chains.md` (the retired v5–v8 worker prompt halves were removed):
-   *     - Instruct workers never to stop at intermediate artifacts (job creation, cache priming, or
-   *       link/token generation) and always continue in the SAME script through `ctx.await_async`,
-   *       `ctx.hmac_sign`/`ctx.jwt_sign`, or `ctx.prove_race_burst` to final readback/state change.
-   *     - Teach white-box single-script consolidation (`Stage 1 -> Stage 2 -> Stage 3 -> Stage 4 ->
-   *       ctx.prove_composite(...)` in ONE cohesive script once source routes are known).
-   *     - Enforce `state_transition_binding` clean-control order (run baseline denied control
-   *       `role: "control"` BEFORE Stage 1 or on a fresh untouched sibling entity).
-   *     - Pre-injected excerpt stays within its 1200-char window (Phase-0 trimmed playbook).
-   *     - Never reference nonexistent `ctx.race(` (always use live SDK `ctx.prove_race_burst`).
-   *  2. `convertCodeAuditSuspectsToChainSteps` (heuristic composite synthesis retired in Track B Cut 2):
-   *     - Emits one targeted multi-hop step per suspect with a Cross-Service Sibling Leads block and
-   *       sibling `dependsOnFactIds`; never a `Source audit composite chain` step.
-   *  3. Zero v8 benchmark contamination across `src/server/**` and `src/skills/**`.
-   */
-
-    test('Q30.1: multihop-chains.md (Phase-0 trimmed playbook) enforces single-script end-to-end chains and clean-control ordering within the excerpt budget', () => {
-    // Contract drift: refactor 9173b12b (Phase 0 skills cleanup) trimmed multihop-chains.md to ~40 lines
-    // (pinned by tests/p0-planner-skills-clean.test.ts). The retired "White-Box Single-Script
-    // Consolidation" / "Clean-Control Order Rule" headings and the Stage-stub prose were folded into
-    // the compact directives asserted below; the rules themselves are unchanged.
-    clearSkillsCache()
-    const preInjected = selectPreInjectionSkills({ profileSkills: ['bola-idor-race'], lane: 'chain', limit: 2 })
-    const mhSkill = preInjected.find(s => s.name === MULTIHOP_CHAINS_SKILL)
-    assert.ok(mhSkill, 'multihop-chains must be pre-injected for chain lane')
-    assert.ok(mhSkill!.excerpt.length <= 1200, `pre-injected excerpt must stay within 1200 chars, got ${mhSkill!.excerpt.length}`)
-    // Single-script consolidation: the whole chain runs in ONE kovo_verify script ending in a composite proof.
-    assert.ok(mhSkill!.excerpt.includes('never call `kovo_verify` solely to seal one hop'))
-    assert.ok(mhSkill!.excerpt.includes('Run the full chain in one `kovo_verify` script ending in `ctx.chain(...).prove()` / `ctx.prove_composite`'))
-    // Never stop at intermediate artifacts: sealed custody + derived helpers continue the same script.
-    assert.ok(mhSkill!.excerpt.includes('ctx.seal_capability'))
-    assert.ok(mhSkill!.excerpt.includes('NEVER `regex`'))
-
-    const playbook = loadSkill(MULTIHOP_CHAINS_SKILL)?.content ?? ''
-    assert.ok(playbook.includes('ctx.await_async'), 'async pivots must continue in the same script via ctx.await_async')
-    assert.ok(playbook.includes('with prerequisite setup hops, always finish with `ctx.chain(...).prove()` / `ctx.prove_composite`'))
-    // Clean-control ordering: same-actor pre-mutation control before any enabling hop, on an untouched sibling.
-    assert.ok(playbook.includes('`state_transition_binding` with pre-mutation `{ arm: "control" }` `ablationExchangeIds` as the same actor'))
-    assert.ok(playbook.includes('Sibling-first replay order'))
-    assert.ok(playbook.includes('**before** any enabling hop executes'))
-    assert.ok(playbook.includes('never submit a receipt whose control ran after the mutation'))
-    assert.ok(playbook.includes('cleanSession=false'))
-    assert.equal(/\bctx\.race\b/.test(playbook), false, 'multihop-chains.md must not reference nonexistent ctx.race')
   })
 })
 
@@ -160,12 +74,8 @@ describe('economic-conservation and DAG-topology receipt docs', () => {
    * Verifies (Docker-free, zero benchmark contamination):
    *  1. The documented `economic_conservation` receipt shape (host-hydrated
    *     `terminalImpact.oracleInput`) validates cleanly against `compositeProofReceiptSchema`.
-   *  2. `dag_topology` connected-DAG rule (no unused/orphan exploratory hops) is documented in
-   *     `src/skills/multihop-chains.md`.
-   *  3. Derived session token injection rule (`kind: 'bearer_token'`, `target: 'bearer'`, omit `as`)
-   *     is taught in the playbook.
-   *  4. Pre-injected `multihop-chains` excerpt invariants, stale-symbol bans, and zero v8 benchmark
-   *     contamination pass cleanly.
+   *  (Items 2-4 — playbook-prose checks on what the unwired `skills.ts` loader served — were retired
+   *  with that loader by Purge D1a; `multihop-chains.md` stays pinned by the v8-seam2/q27/q34 doc suites.)
    */
 
     const ORIGIN = 'https://q33-docs.example.invalid'
@@ -206,40 +116,6 @@ describe('economic-conservation and DAG-topology receipt docs', () => {
     })
     assert.equal(parsed.success, true, `documented economic_conservation receipt must pass schema: ${JSON.stringify(parsed)}`)
   })
-
-  test('Q33.2: dag_topology connected-DAG rule forbids unused/orphan exploratory hops in hops[]', () => {
-    clearSkillsCache()
-    const playbook = loadSkill(MULTIHOP_CHAINS_SKILL)?.content ?? ''
-    assert.match(playbook, /causalEdges\[\]/i)
-    assert.match(playbook, /no orphan exploratory hops/i)
-  })
-
-  test('Q33.3: derived session token injection rule teaches kind="bearer_token", target="bearer", and omitting as', () => {
-    clearSkillsCache()
-    const playbook = loadSkill(MULTIHOP_CHAINS_SKILL)?.content ?? ''
-    assert.match(playbook, /kind:\s*'bearer_token'/)
-    assert.match(playbook, /target:\s*'bearer'/)
-    assert.match(playbook, /omit `as`/i)
-  })
-
-  test('Q33.4: pre-injection excerpt invariants and zero v8 contamination hold', () => {
-    // Pre-injected excerpt stays compact and has no stale SDK field names.
-    clearSkillsCache()
-    const mhSkill = selectPreInjectionSkills({ profileSkills: ['bola-idor-race'], lane: 'chain', limit: 2 })
-      .find(s => s.name === MULTIHOP_CHAINS_SKILL)
-    assert.ok(mhSkill)
-    assert.ok(mhSkill!.excerpt.length <= 1200, `excerpt length ${mhSkill!.excerpt.length} > 1200`)
-    assert.ok(mhSkill!.excerpt.includes('ctx.seal_capability'), 'excerpt must preserve ctx.seal_capability')
-    assert.ok(mhSkill!.excerpt.includes('CompositeProofReceipt'), 'excerpt must preserve CompositeProofReceipt')
-
-    const playbook = loadSkill(MULTIHOP_CHAINS_SKILL)?.content ?? ''
-    for (const banned of ['fromExchangeId', 'rawValue', 'ctx.race(']) {
-      assert.equal(playbook.includes(banned), false, `multihop-chains.md must not include ${banned}`)
-    }
-
-    // Zero v8 benchmark literals across src/server/** and src/skills/**.
-    // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
-  })
 })
 
 // Consolidated from tests/v8-q26-multihop-synthesis.test.ts.
@@ -248,15 +124,9 @@ describe('multi-hop chain synthesis adoption', () => {
    * v8 Queue #26 Multi-Hop Chain Synthesis & Crypto/Async Adoption Tests.
    *
    * Proves (Docker-free, real SQLite WAL `Store`, zero benchmark contamination):
-   *  Fix C (`src/skills/multihop-chains.md`; the retired v5–v8 worker prompt halves were removed):
-   *     - Instructs multi-hop workers never to stop at intermediate single-hop disclosures/handles
-   *       when downstream cross-service/auth/state-machine pivots are reachable.
-   *     - Explicitly prohibits cross-tenant probe-arm collusion (single starting low-privilege
-   *       persona or anonymous/derived credential; target-tenant persona only for baseline/readback).
-   *     - Provides a copy-pasteable 4-hop `ctx.seal_capability` -> `ctx.hmac_sign`/`ctx.jwt_sign` +
-   *       `ctx.await_async` -> `ctx.prove_composite` recipe in `src/skills/multihop-chains.md` whose
-   *       receipt shape validates against `compositeProofReceiptSchema`
-   *       (real-repo contamination scan: tests/v8-contamination.test.ts).
+   *  Fix C: the 4-hop `ctx.seal_capability` -> `ctx.hmac_sign`/`ctx.jwt_sign` + `ctx.await_async` ->
+   *  `ctx.prove_composite` recipe receipt shape validates against `compositeProofReceiptSchema`
+   *  (its playbook-prose checks were retired with the unwired `skills.ts` loader by Purge D1a).
    */
 
     const ORIGIN = 'https://saas.example.invalid'
@@ -265,43 +135,7 @@ describe('multi-hop chain synthesis adoption', () => {
   // Fix C: Anti-Premature-Filing, No-Collusion & Crypto/Async Recipe + Clean Lint
   // ============================================================================
 
-  test('Fix C: workerInvestigationPrompt, KOVO_VERIFY guidance, and multihop-chains.md enforce no-premature-filing, single-origin probe arm, and crypto/async recipe', () => {
-    // multihop-chains.md pre-injected excerpt (<= 1200 chars) + full copy-pasteable 4-hop crypto+async recipe.
-    clearSkillsCache()
-    const injected = selectPreInjectionSkills({
-      profileSkills: ['bola-idor-race'],
-      lane: 'chain',
-      limit: 2,
-    })
-    const mhSkill = injected.find(s => s.name === MULTIHOP_CHAINS_SKILL)
-    assert.ok(mhSkill, 'multihop-chains must be pre-injected for chain lane')
-    // Contract drift: refactor 9173b12b (Phase 0 skills cleanup) and 75e528d3 trimmed multihop-chains.md; the
-    // retired "Copy-Pasteable 4-Hop Crypto + Async Recipe" section and its literal snippets were folded into the
-    // compact directives asserted below. The rules (single script, sealed custody + host-attested crypto/async
-    // helpers, low-priv attacker provenance, no standalone filing on intermediates) are unchanged.
-    assert.ok(mhSkill!.excerpt.length <= 1200, `pre-injected excerpt must stay within 1200 chars, got ${mhSkill!.excerpt.length}`)
-    assert.ok(mhSkill!.excerpt.includes('never call `kovo_verify` solely to seal one hop'))
-    assert.ok(mhSkill!.excerpt.includes('ctx.seal_capability'))
-    assert.ok(mhSkill!.excerpt.includes('ctx.hmac_sign'))
-    assert.ok(mhSkill!.excerpt.includes('ctx.jwt_sign'))
-    assert.ok(mhSkill!.excerpt.includes('ctx.await_async'))
-    assert.ok(mhSkill!.excerpt.includes('ctx.prove_composite'))
-    assert.ok(mhSkill!.excerpt.includes('raw keys never exposed'))
-
-    const fullPlaybook = loadSkill(MULTIHOP_CHAINS_SKILL)?.content ?? ''
-    // Single-origin probe arm: low-priv attacker persona; privileged/victim personas only for control baselines.
-    assert.ok(fullPlaybook.includes('Start from a low-privilege attacker persona (or anonymous) and derive every downstream capability inside the DAG'))
-    assert.ok(fullPlaybook.includes('reserve privileged/victim personas strictly for `{ arm: "control" }` baselines'))
-    // No premature filing: intermediates stay capability_only.
-    assert.ok(fullPlaybook.includes('Intermediate IDs, metadata, or handles remain `capability_only`'))
-    assert.ok(fullPlaybook.includes('do not file standalone `CWE-200`'))
-    // Crypto/async recipe: host-attested helpers and every causal edge kind.
-    assert.ok(fullPlaybook.includes('Poll `{ pollRequest, matchPredicate, triggerExchangeId, correlationId }` instead of sleep loops'))
-    assert.ok(fullPlaybook.includes('`derived_crypto_binding`'))
-    assert.ok(fullPlaybook.includes('`async_pivot_binding`'))
-    assert.ok(fullPlaybook.includes('`value_binding`'))
-    assert.ok(fullPlaybook.includes('await chain.prove({'))
-
+  test('Fix C: the 4-hop crypto+async recipe receipt validates against compositeProofReceiptSchema', () => {
     // Validate the 4-hop recipe's CompositeProofReceipt structure directly against the live Zod schema.
     const recipeCheck = compositeProofReceiptSchema.safeParse({
       chainId: 'chain-crypto-async-4hop',

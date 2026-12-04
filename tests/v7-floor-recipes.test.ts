@@ -14,10 +14,7 @@ import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend
 import {
   FLOOR_RECIPE_IDS,
   MAX_FLOOR_RECIPE_STEPS,
-  SPEC_KIND_RECIPES,
-  WIRED_SPECKIND_RECIPES,
   floorRecipe,
-  recipeForSpecKind,
   runFloorRecipe,
   wiredRecipeForSpecKind,
 } from '../src/server/verify/floor/floor-recipes.ts'
@@ -65,30 +62,6 @@ test('registry exposes exactly the five active Cut 3 core recipes', () => {
   const recipe = floorRecipe('access_boundary', accessArgs())
   assert.equal(recipe.id, 'access_boundary')
   assert.equal(recipe.args.pathAndQuery, '/api/invoices/42')
-})
-
-test('spec-kind mapping is 1:1 for receipt-shaped kinds and explicit about the gaps', () => {
-  for (const id of FLOOR_RECIPE_IDS) {
-    assert.ok(SPEC_KIND_RECIPES.some(row => row.recipe === id), `no mapping row for ${id}`)
-  }
-  assert.equal(recipeForSpecKind('http_chain', 'bola'), 'access_boundary')
-  assert.equal(recipeForSpecKind('http_chain', 'bfla'), 'access_boundary')
-  assert.equal(recipeForSpecKind('http_chain', 'mass_assignment'), 'persisted_mutation')
-  assert.equal(recipeForSpecKind('http_chain', 'workflow_bypass'), 'persisted_mutation')
-  assert.equal(recipeForSpecKind('http_chain', 'csrf'), 'persisted_mutation')
-  assert.equal(recipeForSpecKind('http_chain', 'info_disclosure'), 'disclosure')
-  assert.equal(recipeForSpecKind('http_chain', 'xxe'), 'oob_callback')
-  assert.equal(recipeForSpecKind('http_chain', 'ssrf'), 'oob_callback')
-  assert.equal(recipeForSpecKind('sql_time_diff', 'sqli'), 'boolean_or_timing')
-  assert.equal(recipeForSpecKind('sql_boolean_diff', 'sqli'), 'boolean_or_timing')
-  const booleanMapping = SPEC_KIND_RECIPES.find(row => row.specKind === 'sql_boolean_diff')!
-  assert.match(booleanMapping.note, /Boolean rule/)
-  assert.doesNotMatch(booleanMapping.note, /EXCEPTION/)
-  assert.equal(recipeForSpecKind('race_burst', 'race_double_spend'), 'conserved_balance')
-  assert.equal(recipeForSpecKind('browser_chain', 'xss_stored'), null)
-  assert.equal(recipeForSpecKind('rce_proof', 'ssti'), null)
-  assert.equal(recipeForSpecKind('http_chain', 'path_traversal'), null)
-  assert.equal(recipeForSpecKind('unknown_kind', 'bola'), null)
 })
 
 // ============================================================================
@@ -430,8 +403,6 @@ test('oob_callback rejects a callback that arrived before injection, naming call
 
 test('legacy floor race_burst recipe is retired from registries, kernel allowlists, and persisted replay/retest', async () => {
   assert.equal((FLOOR_RECIPE_IDS as readonly string[]).includes('race_burst'), false)
-  assert.equal(SPEC_KIND_RECIPES.some(row => (row.recipe as string | null) === 'race_burst'), false)
-  assert.equal(WIRED_SPECKIND_RECIPES.some(row => (row.recipe as string | null) === 'race_burst'), false)
   assert.equal(wiredRecipeForSpecKind('race_burst', 'race_double_spend'), 'conserved_balance')
   assert.equal(isKernelRecipeAllowedForSpecKind('race_burst', 'race_burst'), false)
   assert.equal(isKernelRecipeAllowedForSpecKind('http_chain', 'race_burst'), false)

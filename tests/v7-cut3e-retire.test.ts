@@ -355,11 +355,11 @@ test('Cut 3e: auth_protocol_proof OOB jku_x5u_canary verifies via ProofReceipt w
   }
 })
 
-test('Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through browser_sink, produces schema-valid recordSpec, retests, and fails closed when patched', async t => {
+test('Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through browser_sink, retests, and fails closed when patched', async t => {
   const { createServer } = await import('node:http')
-  const { declarativeReplaySpecSchema } = await import('../src/replay-spec.ts')
   const { ScopedBrowser } = await import('../src/server/boundary/browser/scoped-browser.ts')
-  const { planFloorRecipe, recipeSpecRecord, retestPersistedRecipe, runPlannedRecipe } = await import('../src/server/verify/floor/floor-recipe-engine.ts')
+  const { browserSessionSeam, executeFloorRecipeById, retestPersistedRecipe } = await import('../src/server/verify/floor/floor-recipe-engine.ts')
+  const { brokerFloorRecipeDeps } = await import('../src/server/verify/floor/floor-recipes.ts')
 
   let patched = false
   const server = createServer((req, res) => {
@@ -390,25 +390,8 @@ test('Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through 
     { id: 'c1', role: 'control', description: 'Control benign search', origin: appOrigin, persona: 'member_a', pathAndQuery: '/search?q=kovo', action: 'navigate', checkKind: 'dom_xss', enableSinkHook: true, waitAfterLoadMs: 200 },
     { id: 'p1', role: 'probe', description: 'Probe reflected XSS', origin: appOrigin, persona: 'member_a', pathAndQuery: `/search?q=${encodedPayload}`, action: 'navigate', checkKind: 'dom_xss', enableSinkHook: true, waitAfterLoadMs: 600 },
   ]
-  const hypothesis = {
-    intent: 'xss_reflected',
-    probeClass: 'xss_context',
-    method: 'GET',
-    pathAndQuery: '/search?q=kovo',
-    ownerPersona: 'member_a',
-    endpoint: { origin: appOrigin, pathTemplate: '/search', method: 'GET' },
-  }
-  const plan = planFloorRecipe({
-    hypothesis: hypothesis as never,
-    probe: { verdict: 'signal', anomalies: [{ type: 'xss_context', context: 'html_body', unencodedChars: ['<', '"'] }] } as never,
-    specKind: 'browser_chain',
-    vulnClass: 'xss_reflected',
-    personas: [],
-    candidateSpec: { kind: 'browser_chain', steps: candidateSteps },
-  })
-  assert.ok(plan && !plan.skipReason, `expected browser_sink plan, got ${JSON.stringify(plan)}`)
-  assert.equal(plan.recipeId, 'browser_sink')
-  assert.equal(plan.vulnClass, 'xss_reflected')
+  const envelope = browserSinkEnvelopeFromSteps({ origin: appOrigin, vulnClass: 'xss_reflected', steps: candidateSteps })
+  assert.ok(envelope, 'navigate-only browser_chain steps map onto the browser_sink recipe envelope')
 
   const personas = new Map([[
     'member_a',
@@ -425,30 +408,21 @@ test('Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through 
   const browser = new ScopedBrowser(broker)
   const grant = makeLabGrant(appOrigin, { tier: 2, personas: personas as never })
 
-  // 1. Vulnerable authenticated route confirms through runPlannedRecipe -> ProofReceipt (browser rule)
-  const exec = await runPlannedRecipe({
-    plan,
-    hypothesis: hypothesis as never,
-    broker,
-    browser,
-    grant,
-    signal: AbortSignal.timeout(20_000),
+  // 1. Vulnerable authenticated route confirms through the browser_sink recipe -> ProofReceipt (browser rule)
+  const execSignal = AbortSignal.timeout(20_000)
+  const exec = await executeFloorRecipeById('browser_sink', envelope.args, {
+    ...brokerFloorRecipeDeps({ broker, grant, signal: execSignal, origin: appOrigin, probeClass: 'xss_context', runId: 'run-v7-cut3e-browser' }),
+    browserSession: browserSessionSeam({ browser, grant, signal: execSignal, origin: appOrigin }),
   })
   assert.equal(exec.result.confirmed, true, `expected authenticated reflected XSS to confirm: ${exec.failure?.message ?? exec.result.verification.reason}`)
   assert.equal(exec.result.verification.rule, 'browser')
   assert.ok((exec.receipt?.browserTraceIds ?? []).length > 0, 'the confirmation cites the sink-hit trace')
   assert.ok(exec.receipt?.browserTraceIds.every(id => !id.startsWith('browser-clean-')), 'clean (sink-free) traces are never cited')
 
-  // 2. Persisted record spec MUST pass declarativeReplaySpecSchema.safeParse (regression from 4375eb8!)
-  const record = recipeSpecRecord(plan, exec)
-  const parsed = declarativeReplaySpecSchema.safeParse(record.spec)
-  assert.equal(parsed.success, true, parsed.success ? '' : `recordSpec schema failed: ${parsed.error.message}`)
-  assert.equal(record.spec.cwe, 'CWE-79')
-
-  // 3. Patched (HTML-escaped) route fails closed (100% precision)
+  // 2. Patched (HTML-escaped) route fails closed (100% precision)
   patched = true
   const fixedRetest = await retestPersistedRecipe({
-    envelope: { recipeId: plan.recipeId, args: plan.args as unknown as Record<string, unknown> },
+    envelope: { recipeId: envelope.recipeId, args: envelope.args as unknown as Record<string, unknown> },
     specKind: 'browser_chain',
     vulnClass: 'xss_reflected',
     endpoint: '/search',
@@ -456,7 +430,7 @@ test('Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through 
     broker,
     grant,
     signal: AbortSignal.timeout(20_000),
-    browserSession: (await import('../src/server/verify/floor/floor-recipe-engine.ts')).browserSessionSeam({
+    browserSession: browserSessionSeam({
       browser,
       grant,
       signal: AbortSignal.timeout(20_000),

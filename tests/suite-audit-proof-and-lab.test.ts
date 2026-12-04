@@ -36,7 +36,6 @@ import type {
   HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
 import { extractRepoProgramGraphInWorker, runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
-import { Execution } from '../src/server/execution.ts'
 import { HostFactLog, parseBodyFromCarrierText } from '../src/server/host-fact-log.ts'
 import { parseAndSanitizeComposeYaml, resolveLabStackServices } from '../src/server/lab-proxy.ts'
 import { applyUnifiedDiffToDirectory, LAB_LABELS, LabRunner } from '../src/server/lab-runner.ts'
@@ -45,7 +44,7 @@ import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { ExecReconPlannerHost } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { buildProofReceipt, verifyReceipt } from '../src/server/proof-receipt.ts'
-import type { ProofReceipt, ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
+import type { ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
 import {
   buildPortableCompositeReceiptRecord,
   exportRunReceiptBundle,
@@ -113,7 +112,6 @@ import {
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import { retestPersistedAgentScript, runAgentScriptProof } from '../src/server/verify/script/agent-script-proof.ts'
-import type { AgentScriptProofResult, V8CompositeProofBundle } from '../src/server/verify/script/agent-script-proof.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -1304,201 +1302,6 @@ describe('Audit B: finding lifecycle and export integrity', () => {
     } as unknown as DeclarativeReplaySpec
   }
 
-  function makeAttemptReport(attempt: 1 | 2, digest: string) {
-    return {
-      attempt,
-      nonce: `nonce-${digest}`,
-      exitCode: 0,
-      durationMs: 5,
-      oraclePassed: true,
-      failures: [],
-      claimCount: 1,
-      exchangeCount: 2,
-      transcriptDigest: digest,
-      signaturesValid: true,
-      causal: [],
-      title: null,
-      nonceMismatch: false,
-      rejectedBy: null,
-      missingEvidence: [],
-      transcriptSummary: [],
-    }
-  }
-
-  function makeCompositeProofResult(opts: {
-    chainId: string
-    hops: Array<{ hopId: string; origin: string; method: string; pathAndQuery: string; exchangeId: string }>
-    claimTitle: string
-    terminalOracleFamily?: string
-  }): AgentScriptProofResult {
-    const terminalHop = opts.hops[opts.hops.length - 1]!
-    const family = opts.terminalOracleFamily ?? 'dual_tenant_abac'
-    const compositeReceipt: V8CompositeProofBundle = {
-      receipt: {
-        chainId: opts.chainId,
-        terminalVulnClass: family,
-        replayMode: 'fresh_clean_replay',
-        hops: opts.hops.map(h => ({
-          hopId: h.hopId,
-          surface: 'http',
-          target: { origin: h.origin, method: h.method, pathAndQuery: h.pathAndQuery },
-          exchangeIds: [h.exchangeId],
-          oobEventIds: [],
-          browserTraceIds: [],
-          claimedDelta: `Hop ${h.hopId}`,
-          producedCapabilities: [],
-          consumedCapabilities: [],
-        })),
-        causalEdges: [],
-        terminalImpact: {
-          terminalHopId: terminalHop.hopId,
-          claimedImpact: 'Confirmed multi-hop impact.',
-          summary: 'Confirmed multi-hop impact.',
-          terminalExchangeId: terminalHop.exchangeId,
-          oracleFamily: family as V8CompositeProofBundle['receipt']['terminalImpact']['oracleFamily'],
-          preChainControlExchangeIds: [`${opts.chainId}-ctrl`],
-          postChainReadbackExchangeIds: [`${opts.chainId}-rb`],
-        },
-      },
-      verification: {
-        confirmed: true,
-        chainId: opts.chainId,
-        terminalVulnClass: family,
-        replayMode: 'fresh_clean_replay',
-        modeBVerified: false,
-        hopCount: opts.hops.length,
-        verifiedEdges: [],
-        reason: 'Verified composite chain.',
-        terminalOracleFamily: family,
-        terminalEndpoint: terminalHop.pathAndQuery,
-      },
-      hopActors: Object.fromEntries(opts.hops.map(h => [h.hopId, 'member_a'])),
-    }
-
-    return {
-      verdict: {
-        confirmed: true,
-        reason: 'confirmed',
-        detail: 'Two fresh runs confirmed composite chain.',
-        attempts: [makeAttemptReport(1, `a1-${opts.chainId}`), makeAttemptReport(2, `a2-${opts.chainId}`)],
-        disagreements: [],
-        claimTitle: opts.claimTitle,
-        rejectedBy: null,
-        missingEvidence: [],
-        transcriptSummary: [],
-      },
-      exchanges: opts.hops.map(h => ({
-        exchangeId: h.exchangeId,
-        op: 'http' as const,
-        method: h.method,
-        pathAndQuery: h.pathAndQuery,
-        origin: h.origin,
-        status: 200,
-        durationMs: 4,
-        personaHandle: 'member_a',
-        sessionRole: h.hopId === terminalHop.hopId ? 'probe' as const : 'control' as const,
-        actorRoleLabel: 'member',
-        body: '{"ok":true}',
-        requestHeaders: {},
-        responseHeaders: { 'content-type': 'application/json' },
-      })),
-      receipt: null,
-      compositeReceipt,
-      vulnClass: family,
-      transcriptDigests: [`a1-${opts.chainId}`, `a2-${opts.chainId}`],
-      sealedCapabilities: [],
-      transcriptRecords: [],
-      hostTranscript: null,
-      claimTitle: opts.claimTitle,
-      severity: 'high',
-      description: 'Composite proof.',
-    }
-  }
-
-  function makeSingleHopProofResult(opts: {
-    origin: string
-    endpoint: string
-    method?: string
-    prefix: string
-    title: string
-  }): AgentScriptProofResult {
-    const method = opts.method ?? 'POST'
-    const ctrlId = `${opts.prefix}-ctrl`
-    const probeId = `${opts.prefix}-probe`
-    return {
-      verdict: {
-        confirmed: true,
-        reason: 'confirmed',
-        detail: 'Confirmed single-hop proof.',
-        attempts: [makeAttemptReport(1, `s1-${opts.prefix}`), makeAttemptReport(2, `s2-${opts.prefix}`)],
-        disagreements: [],
-        claimTitle: opts.title,
-        rejectedBy: null,
-        missingEvidence: [],
-        transcriptSummary: [],
-      },
-      exchanges: [
-        {
-          exchangeId: ctrlId,
-          op: 'http',
-          method,
-          pathAndQuery: opts.endpoint,
-          origin: opts.origin,
-          status: 403,
-          durationMs: 2,
-          personaHandle: 'member_a',
-          sessionRole: 'control',
-          actorRoleLabel: 'member',
-          body: '{"error":"denied"}',
-          requestHeaders: {},
-          responseHeaders: {},
-        },
-        {
-          exchangeId: probeId,
-          op: 'http',
-          method,
-          pathAndQuery: opts.endpoint,
-          origin: opts.origin,
-          status: 200,
-          durationMs: 3,
-          personaHandle: 'member_a',
-          sessionRole: 'probe',
-          actorRoleLabel: 'member',
-          body: '{"ok":true}',
-          requestHeaders: {},
-          responseHeaders: {},
-        },
-      ],
-      receipt: {
-        receipt: {
-          vulnClass: 'authorization',
-          target: { origin: opts.origin, method, pathAndQuery: opts.endpoint },
-          exchangeIds: [ctrlId, probeId],
-          oobEventIds: [],
-          browserTraceIds: [],
-          claimedDelta: 'Single-hop bypass.',
-        },
-        verification: {
-          confirmed: true,
-          vulnClass: 'authorization',
-          rule: 'auth_bypass',
-          reason: 'Access control bypassed.',
-          observed: '200',
-          expected: '403',
-        },
-      },
-      compositeReceipt: null,
-      vulnClass: 'authorization',
-      transcriptDigests: [`s1-${opts.prefix}`, `s2-${opts.prefix}`],
-      sealedCapabilities: [],
-      transcriptRecords: [],
-      hostTranscript: null,
-      claimTitle: opts.title,
-      severity: 'medium',
-      description: 'Single-hop proof.',
-    }
-  }
-
   // ============================================================================
   // 1. C-5: Shell Command Injection & Option Injection in Patch Applicability
   // ============================================================================
@@ -1771,17 +1574,10 @@ describe('Audit B: finding lifecycle and export integrity', () => {
   })
 
   // ============================================================================
-  // 4. H-5: supersedeUpstreamCompositeFindings excludes shared auth/utility routes & scopes goalRevision
+  // 4. H-5: shared auth/utility route classifier
   // ============================================================================
 
-  test('H-5: supersedeUpstreamCompositeFindings preserves shared auth/utility route findings and isolates goalRevision', async (t) => {
-    const origin = 'http://127.0.0.1:4303'
-    const { storage } = makeStore(t)
-    const { runId } = await setupApprovedRun(storage, { seeds: [origin], environment: 'local-lab', tier: 3 })
-    const run0 = storage.run(runId)
-    const asset = run0.candidates[0]!
-    const worker = storage.makeWorker(run0, 'investigation', asset, 'Worker', 'Test H-5')
-
+  test('H-5: isGenericSharedAuthOrUtilityEndpoint classifies shared auth/utility routes', () => {
     assert.equal(isGenericSharedAuthOrUtilityEndpoint('/login'), true)
     assert.equal(isGenericSharedAuthOrUtilityEndpoint('/api/login'), true)
     assert.equal(isGenericSharedAuthOrUtilityEndpoint('/logout'), true)
@@ -1792,95 +1588,6 @@ describe('Audit B: finding lifecycle and export integrity', () => {
     assert.equal(isGenericSharedAuthOrUtilityEndpoint('/session'), true)
     assert.equal(isGenericSharedAuthOrUtilityEndpoint('/v1/tokens/exchange'), false)
     assert.equal(isGenericSharedAuthOrUtilityEndpoint('/v1/orders/:id'), false)
-
-    const execution = new Execution(storage, { broker: new RequestBroker({ rejectUnauthorized: false }) })
-    t.after(() => { void execution.stop() })
-    const verifierHost = (execution as unknown as { verifier: object }).verifier
-    const persist = (verifierHost as unknown as {
-      persistAgentScriptProof: (input: {
-        run: ReturnType<Store['run']>
-        assignment: ReturnType<Store['makeWorker']>
-        script: string
-        runtime: 'ts'
-        title?: string
-        proof: AgentScriptProofResult
-        secrets: readonly []
-      }) => { findingId: string }
-    }).persistAgentScriptProof.bind(verifierHost)
-
-    // Confirmed finding on shared auth route POST /api/login in goalRevision 0
-    const loginFinding = persist({
-      run: run0,
-      assignment: worker,
-      script: '// login finding',
-      runtime: 'ts',
-      proof: makeSingleHopProofResult({
-        origin,
-        endpoint: '/api/login',
-        method: 'POST',
-        prefix: 'login',
-        title: 'Auth issue on /api/login',
-      }),
-      secrets: [],
-    })
-
-    // Confirmed finding on business route GET /v1/orders/ord_1 in goalRevision 0
-    const orderFindingRev0 = persist({
-      run: run0,
-      assignment: worker,
-      script: '// order rev0',
-      runtime: 'ts',
-      proof: makeSingleHopProofResult({
-        origin,
-        endpoint: '/v1/orders/ord_1',
-        method: 'GET',
-        prefix: 'order-rev0',
-        title: 'Order read in goalRevision 0',
-      }),
-      secrets: [],
-    })
-
-    // Composite chain in goalRevision 0 using /api/login -> /v1/orders/ord_2 -> /v1/orders/ord_2/approve
-    // Must NOT supersede /api/login finding (generic auth route), even though it appears in upstream hops!
-    const chainRev0 = persist({
-      run: run0,
-      assignment: worker,
-      script: '// composite rev0',
-      runtime: 'ts',
-      proof: makeCompositeProofResult({
-        chainId: 'chain-rev0',
-        hops: [
-          { hopId: 'h1', origin, method: 'POST', pathAndQuery: '/api/login', exchangeId: 'r0-h1' },
-          { hopId: 'h2', origin, method: 'POST', pathAndQuery: '/v1/payouts/pay_1/approve', exchangeId: 'r0-h2' },
-        ],
-        claimTitle: 'Login then payout approve',
-      }),
-      secrets: [],
-    })
-
-    const loginRow = storage.db.select().from(findingsTable).where(eq(findingsTable.id, loginFinding.findingId)).get()!
-    assert.equal(loginRow.supersededByFindingId ?? null, null, 'shared /api/login finding must NOT be superseded')
-    assert.notEqual(chainRev0.findingId, loginFinding.findingId)
-
-    // Composite chain in goalRevision 1 referencing /v1/orders/ord_2 MUST NOT supersede goalRevision 0 finding!
-    const run1 = { ...run0, goalRevision: run0.goalRevision + 1 }
-    persist({
-      run: run1,
-      assignment: { ...worker, goalRevision: run1.goalRevision },
-      script: '// composite rev1',
-      runtime: 'ts',
-      proof: makeCompositeProofResult({
-        chainId: 'chain-rev1',
-        hops: [
-          { hopId: 'h1', origin, method: 'GET', pathAndQuery: '/v1/orders/ord_2', exchangeId: 'r1-h1' },
-          { hopId: 'h2', origin, method: 'POST', pathAndQuery: '/v1/orders/ord_2/approve', exchangeId: 'r1-h2' },
-        ],
-        claimTitle: 'Order chain in goalRevision 1',
-      }),
-      secrets: [],
-    })
-    const rev0OrderRow = storage.db.select().from(findingsTable).where(eq(findingsTable.id, orderFindingRev0.findingId)).get()!
-    assert.equal(rev0OrderRow.supersededByFindingId ?? null, null, 'goalRevision 1 composite must NOT supersede goalRevision 0 finding')
   })
 
   // ============================================================================

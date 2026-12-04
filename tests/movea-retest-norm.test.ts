@@ -4,7 +4,7 @@
  *   - R2-H-14 / H-18: CWE-first `receiptVulnClassFor` + fail-closed keyword conflicts + OOB `canary.triggered`
  *   - H-5: default-deny `envelopeTrust` on `recipe` and `agentScript` envelopes
  *   - R2-H-29: linear verify-plane normalizers (< 20 ms on adversarial 100 KB inputs) + oversized value hashing
- *   - H-13 / H-17: drop declared-auth fallbacks in `verify-claims.ts`, BFLA planner `denied !== owner` + recipe abort
+ *   - H-13 / H-17: drop declared-auth fallbacks in `verify-claims.ts`, access_boundary self-owner recipe abort
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -12,11 +12,10 @@ import { performance } from 'node:perf_hooks'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { floorRecipe, runFloorRecipe } from '../src/server/verify/floor/floor-recipes.ts'
-import type { AccessBoundaryArgs, FloorRecipeExecution } from '../src/server/verify/floor/floor-recipes.ts'
+import type { FloorRecipeExecution } from '../src/server/verify/floor/floor-recipes.ts'
 import {
   buildReplayReceipt,
   classifyRetestHealth,
-  planFloorRecipe,
   receiptVulnClassFor,
   retestPersistedRecipe,
 } from '../src/server/verify/floor/floor-recipe-engine.ts'
@@ -639,56 +638,7 @@ test('H-13: verify-claims drops untrusted declared ambient/requestBody/oracleEve
   assert.equal(result.passed, false, 'Bearer request must not pass CSRF via declared ambient/oracleEvents fallbacks')
 })
 
-test('H-17: BFLA recipe planner never sets denied === owner on the same path, and access_boundary aborts on self-owner', async () => {
-  const bflaHyp = {
-    intent: 'bfla',
-    probeClass: 'authz_diff',
-    method: 'GET',
-    pathAndQuery: '/api/admin/audit-logs',
-    ownerPersona: 'admin',
-    otherPersona: 'member',
-    functionLevel: true,
-    endpoint: { origin: ORIGIN, pathTemplate: '/api/admin/audit-logs', method: 'GET' },
-  }
-  const probeResult = {
-    verdict: 'signal',
-    details: { matrix: [] },
-    anomalies: [{ type: 'unauthorized_access', actor: 'other_persona', method: 'GET', status: 200, functionLevel: true }],
-  }
-
-  // With 3 personas (admin, member, viewer): denied must be viewer (distinct lower-role peer, never owner!)
-  const planWithPeer = planFloorRecipe({
-    hypothesis: bflaHyp as never,
-    probe: probeResult as never,
-    specKind: 'http_chain',
-    vulnClass: 'bfla',
-    personas: [
-      { handle: 'admin', roleLabel: 'Admin (acme)', tenant: 'acme' },
-      { handle: 'member', roleLabel: 'Member (acme)', tenant: 'acme' },
-      { handle: 'viewer', roleLabel: 'Viewer (acme)', tenant: 'acme' },
-    ] as never,
-  })
-  assert.ok(planWithPeer && !planWithPeer.skipReason, `expected BFLA plan, got ${JSON.stringify(planWithPeer)}`)
-  assert.equal(planWithPeer.recipeId, 'access_boundary')
-  const args = planWithPeer.args as AccessBoundaryArgs
-  assert.equal(args.owner.handle, 'admin')
-  assert.equal(args.probe.handle, 'member')
-  assert.equal(args.denied?.handle, 'viewer')
-  assert.notEqual(args.denied?.handle, args.owner.handle)
-
-  // With ONLY 2 personas (admin, member) and no distinct lower-role peer: must skip, NEVER set denied === owner!
-  const planNoPeer = planFloorRecipe({
-    hypothesis: bflaHyp as never,
-    probe: probeResult as never,
-    specKind: 'http_chain',
-    vulnClass: 'bfla',
-    personas: [
-      { handle: 'admin', roleLabel: 'Admin (acme)', tenant: 'acme' },
-      { handle: 'member', roleLabel: 'Member (acme)', tenant: 'acme' },
-    ] as never,
-  })
-  assert.ok(planNoPeer?.skipReason, 'BFLA read without a distinct lower-role peer must return skipReason instead of denied=owner')
-
+test('H-17: access_boundary aborts before sending when denied === owner on the same path', async () => {
   // Recipe invariant: access_boundary with denied.handle === owner.handle on same method/path aborts with 0 requests!
   let sent = 0
   const exec = await runFloorRecipe(floorRecipe('access_boundary', {

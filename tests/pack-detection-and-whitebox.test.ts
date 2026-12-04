@@ -8,7 +8,6 @@ import { describe, test, type TestContext } from 'node:test'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { resolveSuspectEntrypoint } from '../src/server/discovery/audit/semantic-audit.ts'
-import { type EnginePersona } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import {
   buildCodeDataflowSlice,
   CODE_DATAFLOW_SLICE_MAX_BYTES,
@@ -19,7 +18,7 @@ import {
   renderCodeDataflowSlice,
   renderCodeDataflowSliceText,
 } from '../src/server/discovery/graph/program-graph.ts'
-import { baseFields, type EngineHypothesis as FloorEngineHypothesis } from '../src/server/floor-heuristics.ts'
+import { baseFields } from '../src/server/floor-heuristics.ts'
 import {
   ASSIGNMENT_BRIEF_CODE_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES,
@@ -27,20 +26,14 @@ import {
   buildAssignmentBriefPacket,
   measureAssignmentBriefBytes,
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
-import type { ProbeDifferentialRequest } from '../src/server/probes/context.ts'
+import { injectUniversalParam, type ProbeDifferentialRequest } from '../src/server/probes/context.ts'
 import { type DifferentialResult, probeDifferential } from '../src/server/surface-engine.ts'
-import { planFloorRecipe, recipeSpecRecord, runPlannedRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
-import { wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
+import { brokerFloorRecipeDeps, floorRecipe, runFloorRecipe, wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
+import type { BooleanOrTimingArgs } from '../src/server/verify/floor/floor-recipes.ts'
 import { floorTimingTokens } from '../src/server/verify/floor/floor-timing-construct.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 describe('capability misses and their general primitives (formerly v7-capability-misses)', () => {
-
-  const personas: EnginePersona[] = [
-    { handle: 'owner', roleLabel: 'owner (store)', privilege: 'admin', tenant: 'store-a' },
-    { handle: 'viewer', roleLabel: 'viewer (store)', privilege: 'viewer', tenant: 'store-a' },
-  ]
-
   // ---------------------------------------------------------------------------
   // Header transport: a verifier-minted token is the only Authorization a spec may carry
   // ---------------------------------------------------------------------------
@@ -75,39 +68,8 @@ describe('capability misses and their general primitives (formerly v7-capability
   })
 
   describe('capability-misses: blind SQLi timing follow-up', () => {
-    test('a timing probe emits a spec that is wired to the timing recipe', () => {
-      const hyp = {
-        key: 'sqli_boolean|x|q',
-        endpoint: { id: 'GET:/api/v1/catalog/search', origin: 'http://127.0.0.1:4100', method: 'GET', pathTemplate: '/api/v1/catalog/search', params: [], riskScore: 50 },
-        probeClass: 'sqli_boolean',
-        intent: 'sqli',
-        method: 'GET',
-        pathAndQuery: '/api/v1/catalog/search?q=1',
-        param: { name: 'q', location: 'query' },
-        location: 'query',
-        baselineValue: 'widgets',
-        risk: 60,
-      } as never
-      const result = {
-        verdict: 'signal',
-        summary: 'timing',
-        anomalies: [{ type: 'sql_time_differential', dialect: 'sqlite', delayMs: 2500, controlPassed: true }],
-        details: {},
-        requestsSent: 8,
-        exchangeIds: [],
-        durationMs: 1,
-      } as never
+    test('sql_time_diff is wired to the timing recipe and the sqlite delay token is a heavy query', () => {
       assert.equal(wiredRecipeForSpecKind('sql_time_diff', 'sqli'), 'boolean_or_timing')
-      const plan = planFloorRecipe({ hypothesis: hyp, probe: result, specKind: 'sql_time_diff', vulnClass: 'sqli', personas })
-      assert.ok(plan)
-      assert.equal(plan!.recipeId, 'boolean_or_timing')
-      const args = plan!.args as { mode?: string; receiptClass?: string; probePathAndQuery?: string; timingDialect?: string; delayMs?: number }
-      assert.equal(args.mode, 'timing')
-      assert.equal(args.receiptClass, 'blind_sqli')
-      // The planner records the sqlite heavy-query shape around the host-minted `{{delayToken}}`.
-      assert.equal(args.timingDialect, 'sqlite')
-      assert.equal(args.delayMs, 2500)
-      assert.match(decodeURIComponent(String(args.probePathAndQuery)), /HEX\(\{\{delayToken\}\}\)/i)
       assert.ok(floorTimingTokens('sqlite', 2500)!.delayToken.startsWith('RANDOMBLOB('))
     })
   })
@@ -159,8 +121,6 @@ describe('SQLi boolean differential baseline grounding (formerly v7-sqli-baselin
    * response and fall back to a tautology pair — never to an app/seed literal. These tests use a fake
    * broker so the harness never touches the network.
    */
-  type EngineHypothesis = FloorEngineHypothesis
-
   const ORIGIN = 'https://sqli-baseline.invalid'
   const PATH = '/api/search'
 
@@ -320,50 +280,49 @@ describe('SQLi boolean differential baseline grounding (formerly v7-sqli-baselin
   // Cut 3a: the live confirmation paths must replay the grounded pair.
   // ---------------------------------------------------------------------------------------------
 
-  function searchHypothesis(): EngineHypothesis {
-    return {
-      key: 'sqli|search',
-      endpoint: {
-        id: 'GET:/api/search',
-        origin: ORIGIN,
-        method: 'GET',
-        pathTemplate: PATH,
-        params: [{ name: 'query', location: 'query' }],
-      },
-      probeClass: 'sqli_boolean',
-      intent: 'sqli',
-      method: 'GET',
+  /**
+   * `boolean_or_timing` args for the grounded `like_breakout` pair the probe proves (operand
+   * `baselineValue`, single template `{{baseline}}%' AND {{sql_expr}}-- -`, host key 7919).
+   */
+  function groundedRecipeArgs(baselineValue: string): BooleanOrTimingArgs {
+    const valueTemplate = "{{baseline}}%' AND {{sql_expr}}-- -"
+    const arm = (expr: string) => injectUniversalParam({
       pathAndQuery: PATH,
-      param: { name: 'query', location: 'query' },
-      location: 'query',
-      baselineValue: 'Item',
-      risk: 80,
+      param: 'query',
+      paramLocation: 'query',
+      value: valueTemplate.replaceAll('{{baseline}}', baselineValue).replaceAll('{{sql_expr}}', expr),
+      method: 'GET',
+    }).pathAndQuery
+    const probePathAndQuery = arm('7919=7920')
+    return {
+      mode: 'boolean',
+      origin: ORIGIN,
+      method: 'GET',
+      pathAndQuery: probePathAndQuery,
+      controlPathAndQuery: arm('7919=7919'),
+      probePathAndQuery,
+      param: 'query',
+      vulnClass: 'sqli',
+      actor: { handle: 'anon', role: null, tenant: null, auth: 'unknown' },
+      rounds: 2,
+      baselineValue,
+      quoteStyle: 'single',
+      valueTemplate,
     }
   }
 
-  /** The anomaly shape the grounded probe emits, without spending probe requests. */
-  function groundedProbe(baselineValue: string, provenStyle = 'like_breakout'): DifferentialResult {
-    return {
-      probeClass: 'sqli_boolean',
+  /** Run the grounded boolean recipe through the broker-backed Layer-1 deps. */
+  function runGroundedRecipe(broker: RequestBroker, recordPrefix: string) {
+    let n = 0
+    return runFloorRecipe(floorRecipe('boolean_or_timing', groundedRecipeArgs('Zephyr 9')), brokerFloorRecipeDeps({
+      broker,
+      grant,
+      signal: AbortSignal.timeout(10_000),
       origin: ORIGIN,
-      pathAndQuery: PATH,
-      verdict: 'signal',
-      summary: 'grounded',
-      requestsSent: 0,
-      exchangeIds: [],
-      stoppedReason: null,
-      notes: [],
-      durationMs: 1,
-      anomalies: [{
-        type: 'boolean_differential',
-        style: provenStyle,
-        provenStyle,
-        baselineValue,
-        quoteStyle: 'single',
-        valueTemplate: "{{baseline}}%' AND {{sql_expr}}-- -",
-      }],
-      details: { groundedBaselineValue: baselineValue },
-    }
+      probeClass: 'sqli_boolean',
+      runId: 'run-sql-baseline',
+      recordExchange: () => `${recordPrefix}-${++n}`,
+    }))
   }
 
   /** Echo-only target: every arm returns the same rows and only reflects the query back. */
@@ -381,111 +340,24 @@ describe('SQLi boolean differential baseline grounding (formerly v7-sqli-baselin
     } as unknown as RequestBroker
   }
 
-  test('sql-baseline: the recipe plan replays the grounded operand and proven shape', () => {
-    const plan = planFloorRecipe({
-      hypothesis: searchHypothesis(),
-      probe: groundedProbe('Zephyr 9'),
-      specKind: 'sql_boolean_diff',
-      vulnClass: 'sqli',
-      personas: [],
-    })
-    assert.ok(plan, 'sql_boolean_diff must be wired')
-    assert.equal(plan.skipReason, undefined)
-    const args = plan.args as { baselineValue?: string; controlPathAndQuery?: string; probePathAndQuery?: string; valueTemplate?: string }
-    assert.equal(args.baselineValue, 'Zephyr 9')
-    const controlValue = new URL(args.controlPathAndQuery!, ORIGIN).searchParams.get('query') ?? ''
-    const probeValue = new URL(args.probePathAndQuery!, ORIGIN).searchParams.get('query') ?? ''
-    assert.ok(controlValue.startsWith('Zephyr 9%'), `control arm must lead with the grounded term: ${controlValue}`)
-    assert.ok(probeValue.startsWith('Zephyr 9%'), `probe arm must lead with the grounded term: ${probeValue}`)
-    assert.ok(probeValue.includes("'"), 'the probe arm must keep the quote breakout')
-    assert.equal(args.valueTemplate, "{{baseline}}%' AND {{sql_expr}}-- -")
-    assert.ok(!/Item/.test(controlValue), 'a dev catalog term must never reach the recipe')
-  })
-
   test('sql-baseline: a wired recipe confirms on a catalog lacking the dev literal', async () => {
-    const plan = planFloorRecipe({
-      hypothesis: searchHypothesis(),
-      probe: groundedProbe('Zephyr 9'),
-      specKind: 'sql_boolean_diff',
-      vulnClass: 'sqli',
-      personas: [],
-    })!
     const seen: string[] = []
-    const execution = await runPlannedRecipe({
-      plan,
-      hypothesis: searchHypothesis(),
-      broker: fakeBroker(searchable({ catalog: ['Zephyr 9', 'Lumen 4'] }), seen),
-      grant,
-      signal: AbortSignal.timeout(10_000),
-      recordExchange: (() => { let n = 0; return () => `rx-${++n}` })(),
-    })
+    const execution = await runGroundedRecipe(fakeBroker(searchable({ catalog: ['Zephyr 9', 'Lumen 4'] }), seen), 'rx')
     assert.equal(execution.result.confirmed, true, execution.failure?.message ?? 'unexpected rejection')
     assert.ok(seen.every(q => q.startsWith('Zephyr 9%')), `every arm must be grounded (${seen.join(', ')})`)
-    const record = recipeSpecRecord(plan, execution).spec as { baselineValue?: string; valueTemplate?: string }
-    assert.equal(record.baselineValue, 'Zephyr 9')
-    assert.equal(record.valueTemplate, "{{baseline}}%' AND {{sql_expr}}-- -")
   })
 
   test('sql-baseline: the same wired recipe rejects a hardened catalog', async () => {
-    const plan = planFloorRecipe({
-      hypothesis: searchHypothesis(),
-      probe: groundedProbe('Zephyr 9'),
-      specKind: 'sql_boolean_diff',
-      vulnClass: 'sqli',
-      personas: [],
-    })!
-    const execution = await runPlannedRecipe({
-      plan,
-      hypothesis: searchHypothesis(),
-      broker: fakeBroker(searchable({ catalog: ['Zephyr 9', 'Lumen 4'], hardened: true })),
-      grant,
-      signal: AbortSignal.timeout(10_000),
-      recordExchange: (() => { let n = 0; return () => `hx-${++n}` })(),
-    })
+    const execution = await runGroundedRecipe(fakeBroker(searchable({ catalog: ['Zephyr 9', 'Lumen 4'], hardened: true })), 'hx')
     assert.equal(execution.result.confirmed, false)
     assert.equal(execution.failure?.code, 'receipt_rejected')
   })
 
   test('sql-baseline: an echo-only target is rejected by the receipt rule', async () => {
-    const plan = planFloorRecipe({
-      hypothesis: searchHypothesis(),
-      probe: groundedProbe('Zephyr 9'),
-      specKind: 'sql_boolean_diff',
-      vulnClass: 'sqli',
-      personas: [],
-    })!
     const seen: string[] = []
-    const execution = await runPlannedRecipe({
-      plan,
-      hypothesis: searchHypothesis(),
-      broker: echoBroker(seen),
-      grant,
-      signal: AbortSignal.timeout(10_000),
-      recordExchange: (() => { let n = 0; return () => `ex-${++n}` })(),
-    })
+    const execution = await runGroundedRecipe(echoBroker(seen), 'ex')
     assert.equal(execution.result.confirmed, false)
     assert.equal(execution.failure?.code, 'receipt_rejected')
-  })
-
-  test('sql-baseline: a tautology-proven pair replays through the probe single-template', () => {
-    const probeResult = groundedProbe('', 'tautology')
-    // The probe normalizes the legacy style to or_branch and exposes `provenStyle: 'tautology'`.
-    ;(probeResult.anomalies[0] as Record<string, unknown>).style = 'or_branch'
-    const plan = planFloorRecipe({
-      hypothesis: searchHypothesis(),
-      probe: probeResult,
-      specKind: 'sql_boolean_diff',
-      vulnClass: 'sqli',
-      personas: [],
-    })
-    assert.ok(plan)
-    const args = plan.args as { baselineValue?: string; controlPathAndQuery?: string; probePathAndQuery?: string; valueTemplate?: string }
-    assert.equal(args.baselineValue, '')
-    assert.equal(args.valueTemplate, "{{baseline}}%' AND {{sql_expr}}-- -")
-    const controlValue = new URL(args.controlPathAndQuery!, ORIGIN).searchParams.get('query') ?? ''
-    const probeValue = new URL(args.probePathAndQuery!, ORIGIN).searchParams.get('query') ?? ''
-    assert.equal(controlValue, "%' AND 7919=7919-- -")
-    assert.equal(probeValue, "%' AND 7919=7920-- -")
   })
 })
 

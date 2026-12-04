@@ -2,13 +2,11 @@
  * v8 Stream A — Multi-Hop Specialist Playbook & Hop-Checkpoint Briefs.
  *
  * Verifies:
- *  1. `multihop-chains` skill resolves cleanly via `skills.ts` (canonical slug, tags, search, aliases)
- *     and documents all v8 multi-hop verification primitives + hardened-twin zero-FP discipline.
- *  2. Zero benchmark literals or raw secrets exist in `src/skills/multihop-chains.md`,
- *     `src/server/skills.ts`, or `src/server/assignment-brief.ts`.
- *  3. Profile pre-injection automatically injects `multihop-chains` for multi-hop chain assignments
- *     while preserving every existing M1.4 specialist skill slug & single-hop ranking invariant.
- *  4. `assignment-brief.ts` embeds bounded v8 `hopCheckpoint` briefs (`<= 2 KB`, opaque `cap:...`
+ *  (The `skills.ts` resolution/pre-injection cases were retired with that unwired loader, Purge D1a;
+ *  `multihop-chains.md` primitive coverage stays pinned by v8-seam2-docs-mock-exec / v8-q34.)
+ *  1. Zero benchmark literals or raw secrets exist in `src/skills/multihop-chains.md` or
+ *     `src/server/assignment-brief.ts`.
+ *  2. `assignment-brief.ts` embeds bounded v8 `hopCheckpoint` briefs (`<= 2 KB`, opaque `cap:...`
  *     handles, verified parent hops, next-hop pivot target, `doNotRediscover: true`) while staying
  *     within the `<= 4 KB` total brief budget and scrubbing all raw secret patterns.
  */
@@ -34,78 +32,15 @@ import {
   type FrontierBranch,
 } from '../src/server/frontier-scheduler.ts'
 import type { CodeDataflowSlice } from '../src/server/discovery/graph/program-graph.ts'
-import {
-  MULTIHOP_CHAINS_SKILL,
-  clearSkillsCache,
-  isMultiHopChainAssignment,
-  listSkills,
-  loadSkill,
-  resolveSkillName,
-  resolveSkillsForProfile,
-  searchSkills,
-  selectPreInjectionSkills,
-  skillsByTag,
-} from '../src/server/runtime/tools/skills.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 
-// Representative specialist profile skill sets (formerly read from the retired v5–v8 SPECIALIST_PROFILES).
-const BOLA_PROFILE_SKILLS: readonly string[] = ['bola-idor-race', 'source-first-audit', 'false-positive-elimination']
-const AUTH_PROFILE_SKILLS: readonly string[] = ['jwt-session-security', 'auth-oauth-oidc', 'clerk-auth0-oidc', 'false-positive-elimination']
-const CLIENT_DOM_PROFILE_SKILLS: readonly string[] = ['client-side-xss-postmessage', 'prototype-pollution-dom-server', 'cors-csrf-cross-origin', 'websocket-cswsh', 'oob-ssrf-browser-chain', 'cross-host-chaining', 'recon-modern-spa']
-const PROTOCOL_CACHE_EDGE_PROFILE_SKILLS: readonly string[] = ['cache-smuggling-desync', 'cve-runtime-correlation', 'cors-csrf-cross-origin', 'false-positive-elimination']
-
 // ============================================================================
-// 1. Skill resolution, playbook completeness & zero benchmark leakage
+// 1. Zero benchmark leakage
 // ============================================================================
 
-test('multihop-chains skill resolves via skills.ts and covers all v8 verification primitives', () => {
-  clearSkillsCache()
-  const skill = loadSkill(MULTIHOP_CHAINS_SKILL)
-  assert.ok(skill, 'multihop-chains playbook must load')
-  assert.equal(skill.name, 'multihop-chains')
-  assert.ok(skill.title.length > 10)
-  assert.ok(skill.summary.length > 40)
-  assert.ok(skill.tags.includes('multihop'))
-  assert.ok(skill.tags.includes('hop-checkpoint'))
-
-  assert.ok(listSkills().some(s => s.name === 'multihop-chains'))
-  assert.ok(skillsByTag('multihop').some(s => s.name === 'multihop-chains'))
-  assert.ok(searchSkills('CompositeProofReceipt').some(s => s.name === 'multihop-chains'))
-
-  // Aliases normalize cleanly to multihop-chains.
-  assert.equal(resolveSkillName('multi-hop'), 'multihop-chains')
-  assert.equal(resolveSkillName('hop-checkpoint'), 'multihop-chains')
-  assert.equal(resolveSkillName('composite-receipt'), 'multihop-chains')
-  assert.equal(loadSkill('multi-hop')?.name, 'multihop-chains')
-
-  // Required v8 defensive verification primitives and zero-FP hardened-twin contract.
-  for (const token of [
-    'ctx.seal_capability',
-    'cap:hop_',
-    'ctx.hmac_sign',
-    'ctx.jwt_sign',
-    'derivedFromCapabilityId',
-    'ctx.await_async',
-    'ctx.prove_composite',
-    'CompositeProofReceipt',
-    'value_binding',
-    'derived_crypto_binding',
-    'state_transition_binding',
-    'ablationExchangeIds',
-    'async_pivot_binding',
-    'Attacker-Origin Provenance',
-    'capability_only',
-    'CWE-200',
-    'record_coverage',
-    'doNotRediscover',
-  ]) {
-    assert.ok(skill.content.includes(token), `multihop-chains.md must teach ${token}`)
-  }
-})
-
-test('zero benchmark literals or raw secrets exist in multihop-chains.md, skills.ts, or assignment-brief.ts', () => {
+test('zero benchmark literals or raw secrets exist in multihop-chains.md or assignment-brief.ts', () => {
   const forbiddenPatterns: RegExp[] = [
     new RegExp(['pay', 'grid'].join(''), 'i'),
     new RegExp(['ship', 'forge'].join(''), 'i'),
@@ -120,7 +55,6 @@ test('zero benchmark literals or raw secrets exist in multihop-chains.md, skills
 
   const files = [
     'src/skills/multihop-chains.md',
-    resolveCanonicalPath('src/server/skills.ts', loadRepoMoveLedger(REPO_ROOT)),
     resolveCanonicalPath('src/server/assignment-brief.ts', loadRepoMoveLedger(REPO_ROOT)),
   ]
   for (const rel of files) {
@@ -141,92 +75,7 @@ test('zero benchmark literals or raw secrets exist in multihop-chains.md, skills
 })
 
 // ============================================================================
-// 2. Multi-hop pre-injection & M1.4 specialist skill invariants
-// ============================================================================
-
-test('selectPreInjectionSkills automatically injects multihop-chains on multi-hop assignments while preserving domain playbooks', () => {
-  const bolaSkills = BOLA_PROFILE_SKILLS
-  const authSkills = AUTH_PROFILE_SKILLS
-
-  // Explicit flags: multiHop / hasHopCheckpoint / hopDepth >= 2 / missionKind.
-  for (const opts of [
-    { profileSkills: bolaSkills, multiHop: true },
-    { profileSkills: bolaSkills, hasHopCheckpoint: true },
-    { profileSkills: authSkills, hopDepth: 3 },
-    { profileSkills: authSkills, missionKind: 'chain_step_2' },
-    { profileSkills: bolaSkills, missionKind: 'multihop_chain' },
-    {
-      profileSkills: authSkills,
-      title: 'Hop 3 pivot: derive scoped signature via cap:hop_2:signing_salt',
-      hypothesis: 'Verify derived_crypto_binding and submit CompositeProofReceipt.',
-    },
-  ]) {
-    assert.equal(isMultiHopChainAssignment(opts), true)
-    const selected = selectPreInjectionSkills({ ...opts, limit: 2 })
-    assert.equal(selected.length, 2)
-    assert.ok(
-      selected.some(s => s.name === 'multihop-chains'),
-      `expected multihop-chains in pre-injected skills for ${JSON.stringify(opts)}`,
-    )
-    assert.ok(
-      selected.some(s => s.name !== 'multihop-chains'),
-      'top domain-specific skill is preserved alongside multihop-chains when limit=2',
-    )
-    const mh = selected.find(s => s.name === 'multihop-chains')!
-    assert.ok(mh.excerpt.length > 0 && mh.excerpt.length <= 1200)
-    assert.ok(mh.excerpt.includes('ctx.seal_capability'), '1200-char excerpt includes capability custody contract')
-    assert.ok(mh.excerpt.includes('CompositeProofReceipt'), '1200-char excerpt includes CompositeProofReceipt DAG guidance')
-  }
-
-  // Even when domain skills score very high from techTags + sinkKind, multi-hop guarantees inclusion.
-  const highDomain = selectPreInjectionSkills({
-    profileSkills: CLIENT_DOM_PROFILE_SKILLS,
-    techTags: ['dom', 'postmessage', 'client-side', 'xss', 'cors', 'csrf'],
-    sinkKind: 'postmessage_iframe',
-    hasHopCheckpoint: true,
-    limit: 2,
-  })
-  assert.equal(highDomain.length, 2)
-  assert.ok(highDomain.some(s => s.name === 'multihop-chains'))
-
-  // resolveSkillsForProfile appends multihop-chains only when multiHop=true without mutating profile.
-  const baseCount = bolaSkills.length
-  const singleProfile = resolveSkillsForProfile(bolaSkills, { multiHop: false })
-  const multiProfile = resolveSkillsForProfile(bolaSkills, { multiHop: true })
-  assert.equal(bolaSkills.length, baseCount)
-  assert.equal(singleProfile.includes('multihop-chains'), false)
-  assert.equal(multiProfile.includes('multihop-chains'), true)
-  assert.equal(new Set(multiProfile).size, multiProfile.length)
-})
-
-test('M1.4 skill invariants and single-hop pre-injection rankings remain intact', () => {
-  // Exact M1.4 single-hop cache-deception check must not spuriously inject multihop-chains.
-  const cacheInput = {
-    profileSkills: PROTOCOL_CACHE_EDGE_PROFILE_SKILLS,
-    techTags: ['cdn'],
-    sinkKind: 'redirect',
-    title: 'Cache deception on authenticated route',
-  }
-  assert.equal(isMultiHopChainAssignment(cacheInput), false)
-  const cacheSkills = selectPreInjectionSkills(cacheInput)
-  assert.ok(cacheSkills.length >= 1 && cacheSkills.length <= 2)
-  assert.ok(cacheSkills.some(s => s.name === 'cache-smuggling-desync'))
-  assert.equal(cacheSkills.some(s => s.name === 'multihop-chains'), false)
-
-  // Generic single-hop det_lead prose mentioning bare "chain" stays single-hop.
-  assert.equal(
-    isMultiHopChainAssignment({
-      title: 'det_lead upgrade · authz_matrix PATCH /v3/admin/users/:id',
-      hypothesis: 'Reproduce it and chain it into a higher-impact finding.',
-      category: 'broken-access-control',
-      profileSkills: BOLA_PROFILE_SKILLS,
-    }),
-    false,
-  )
-})
-
-// ============================================================================
-// 3. Bounded hopCheckpoint embedding & secret scrubbing in assignment-brief.ts
+// 2. Bounded hopCheckpoint embedding & secret scrubbing in assignment-brief.ts
 // ============================================================================
 
 function sampleFrontierBranch(): FrontierBranch {

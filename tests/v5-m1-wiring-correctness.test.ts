@@ -5,7 +5,7 @@
  *   1.1 storage/session/csrfBind/authMutation/traceId/runId/assignmentId wiring in Execution
  *   1.2 second-order canary minting + multi-surface tracking + bounded callback capture
  *   1.3 dedupe extractors for all ReplaySpec kinds and `(method, primary param)` fingerprints
- *   1.4 weighted specialist routing, deterministic skill pre-injection
+ *   1.4 weighted specialist routing (skill pre-injection retired with the unwired loader, Purge D1a)
  *   1.5 enriched InlineVerifyFeedback + bounded Phase-3 refinement eligibility
  *
  * No benchmark/app/route/param hardcoding: every fixture below is generic and synthetic.
@@ -36,7 +36,6 @@ import { assessBflaImpact } from '../src/server/kernel/floor/engine-verdicts.ts'
 import { wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
 import { buildInlineVerifyFeedback } from '../src/server/verify/replay/replay-verifier.ts'
 import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
-import { loadSkill, selectPreInjectionSkills } from '../src/server/runtime/tools/skills.ts'
 import { Store } from '../src/server/store.ts'
 import { LinuxWorkerBackend, formatWorkerFailure } from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { Assignment, Run } from '../src/server/store.ts'
@@ -113,19 +112,6 @@ test('M1.4: an explicit planner specialistProfile always wins over keyword scori
     routeStepToSpecialist({ title: 'anything', specialistProfile: 'not-a-real-profile' }),
     'bola-bfla-specialist',
   )
-})
-
-test('M1.4: pre-injection deterministically selects 1-2 real playbooks by profile skills + tech + sink', () => {
-  const cacheSkills = selectPreInjectionSkills({
-    profileSkills: ['cache-smuggling-desync', 'cve-runtime-correlation', 'cors-csrf-cross-origin', 'false-positive-elimination'],
-    techTags: ['cdn'],
-    sinkKind: 'redirect',
-    title: 'Cache deception on authenticated route',
-  })
-  assert.ok(cacheSkills.length >= 1 && cacheSkills.length <= 2)
-  assert.ok(cacheSkills.every(s => loadSkill(s.name) !== null))
-  assert.ok(cacheSkills.some(s => s.name === 'cache-smuggling-desync'))
-  assert.ok(cacheSkills[0].excerpt.length > 0 && cacheSkills[0].excerpt.length <= 1200)
 })
 
 test('M1.3: the three previously-collapsing spec kinds extract their real target route', () => {

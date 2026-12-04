@@ -30,9 +30,8 @@
     "src/server/storage/repos/findings.ts": 3409,
     "src/server/storage/repos/runs.ts": 4519,
     "src/server/store.ts": 2340,
-    "src/server/verify/floor/floor-recipe-engine.ts": 2812,
-    "src/server/verify/floor/floor-recipes.ts": 2442,
-    "src/server/verify/inline/exec-verify.ts": 3813,
+    "src/server/verify/floor/floor-recipes.ts": 2300,
+    "src/server/verify/inline/exec-verify.ts": 2026,
     "src/server/verify/rpc/verify-rpc.ts": 2284
   },
   "functions": {
@@ -72,8 +71,6 @@
     "src/server/sarif-export.ts::buildSarifLog": 389,
     "src/server/store.ts::up": 447,
     "src/server/verify-prove-handlers.ts::handleProveDifferential": 338,
-    "src/server/verify/inline/exec-verify.ts::ExecVerifier.persistAgentScriptProof": 329,
-    "src/server/verify/inline/exec-verify.ts::ExecVerifier.reverifyAgentScriptProof": 315,
     "src/server/verify/script/agent-script-proof.ts::runAgentScriptProof": 367
   }
 }

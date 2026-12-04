@@ -28,7 +28,7 @@ import {
   CUT3_FLOOR_RECIPE_IDS,
   FLOOR_RECIPE_IDS,
   RETIRED_FLOOR_RECIPE_IDS,
-  WIRED_SPECKIND_RECIPES,
+  wiredRecipeForSpecKind,
 } from '../src/server/verify/floor/floor-recipes.ts'
 import type { Assignment, Run, Store } from '../src/server/store.ts'
 import {
@@ -247,9 +247,7 @@ async function emitBackendSnapshot(
         core: [...FLOOR_RECIPE_IDS].sort(),
         cut3: [...CUT3_FLOOR_RECIPE_IDS].sort(),
         persisted: [...floorRecipeIds].sort(),
-        wiredSpecKinds: WIRED_SPECKIND_RECIPES
-          .map(r => `${r.specKind}:${r.recipe ?? 'null'}:[${[...r.vulnClasses].sort().join(',')}]`)
-          .sort(),
+        wiredSpecKinds: wiredSpecKindRows(),
       },
       oracleFamilies: {
         singleHopRules: [...defaultTerminalOracleRegistry.listRegisteredRules()].sort(),
@@ -342,6 +340,29 @@ let sharedManifest: Promise<CapabilityManifest> | null = null
 function liveCapabilityManifest(): Promise<CapabilityManifest> {
   sharedManifest ??= emitCapabilityManifest()
   return sharedManifest
+}
+
+/** Legacy floor spec kinds and vulnerability classes probed against the wired recipe guard. */
+const PROBED_SPEC_KINDS = ['http_chain', 'sql_boolean_diff', 'sql_time_diff', 'race_burst', 'browser_chain', 'rce_proof', 'auth_protocol_proof', 'cache_differential'] as const
+const PROBED_VULN_CLASSES = [
+  'authorization', 'bfla', 'bola', 'business_logic', 'command_injection', 'cross_tenant_read', 'cross_tenant_write', 'csrf', 'disclosure',
+  'dom_xss', 'idor', 'info_disclosure', 'injection', 'mass_assignment', 'open_redirect', 'path_traversal', 'price_tampering',
+  'race_double_spend', 'rce', 'secret_disclosure', 'sqli', 'ssrf', 'ssti', 'webhook_forgery', 'workflow_bypass', 'xss', 'xss_reflected',
+  'xss_stored', 'xxe',
+] as const
+
+/** Wired `specKind:recipe:[vulnClasses]` rows, derived through the exported `wiredRecipeForSpecKind` guard. */
+function wiredSpecKindRows(): string[] {
+  const rows = new Map<string, string[]>()
+  for (const specKind of PROBED_SPEC_KINDS) {
+    for (const vulnClass of PROBED_VULN_CLASSES) {
+      const recipe = wiredRecipeForSpecKind(specKind, vulnClass)
+      if (!recipe) continue
+      const key = `${specKind}:${recipe}`
+      rows.set(key, [...(rows.get(key) ?? []), vulnClass])
+    }
+  }
+  return [...rows].map(([key, classes]) => `${key}:[${classes.sort().join(',')}]`).sort()
 }
 
 test('Composition-root capability manifest matches checked-in fixture across docker, DooD, and local-jq', async () => {

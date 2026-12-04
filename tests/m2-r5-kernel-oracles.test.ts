@@ -37,7 +37,6 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { isFindingClassSupersessionCompatible } from '../src/server/verify/inline/exec-verify.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { resolveCompositeTerminalContract } from '../src/server/oracle-spec.ts'
@@ -567,9 +566,6 @@ test('R5(b): 1-hop forged-signature webhook receipts fail closed across classes 
 
 test('R6: causal-prefix supersession marks earlier AND later partial-chain sub-findings superseded without touching unrelated classes/resources', () => {
   assert.equal(isAuthzPrivescClassSupersessionCompatible({ cwe: 'CWE-639', vulnClass: 'broken_access_control' }, { vulnClasses: ['privilege_escalation'] }), true)
-  assert.equal(isFindingClassSupersessionCompatible({ cwe: 'CWE-639', vulnClass: 'broken_access_control' }, { terminalVulnClass: 'privilege_escalation' }), true)
-  assert.equal(isFindingClassSupersessionCompatible({ cwe: 'CWE-89', vulnClass: 'sqli' }, { terminalVulnClass: 'privilege_escalation' }), false)
-  assert.equal(isFindingClassSupersessionCompatible({ cwe: 'CWE-79', vulnClass: 'xss' }, { terminalVulnClass: 'privilege_escalation' }), false)
 
   const matchExact = (a: UpstreamSupersessionEndpointLike, b: UpstreamSupersessionEndpointLike) =>
     a.origin === b.origin && a.method === b.method && a.normalizedEndpoint === b.normalizedEndpoint

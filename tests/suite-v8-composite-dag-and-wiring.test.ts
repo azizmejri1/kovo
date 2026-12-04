@@ -24,7 +24,6 @@ import { ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE, type AssignmentBriefMultiHopContr
 import { buildProofReceipt, verifyReceipt } from '../src/server/proof-receipt.ts'
 import { type CompositeReceiptExportInput, exportRunReceiptBundle, verifyProofReceiptBundle } from '../src/server/receipt-export.ts'
 import { exportReportMarkdown, formatCompositeChainMarkdown } from '../src/server/report-export.ts'
-import { clearSkillsCache, MULTIHOP_CHAINS_SKILL, selectPreInjectionSkills } from '../src/server/runtime/tools/skills.ts'
 import { buildSarifLog, compositeReceiptsToSarifCodeFlows, exportReportSarif, type SarifFindingInput } from '../src/server/sarif-export.ts'
 import { findings as findingsTable, replaySpecs, reports, retestRuns } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
@@ -1149,16 +1148,6 @@ describe('v8-d3-h3-fix', async () => {
     assert.ok(asyncHelpers.includes('triggerExchangeId'), `missing triggerExchangeId in await_async note: ${asyncHelpers}`)
     assert.ok(asyncHelpers.includes('correlationId'), `missing correlationId in await_async note: ${asyncHelpers}`)
     assert.equal(asyncHelpers.includes('fast_lab'), false, 'optionalHelpers must not hardcode profile: "fast_lab"')
-
-    // Pre-injected 1200-char multihop-chains excerpt includes ALL 5 helpers + hardened-twin rule + Hop-2 warning
-    clearSkillsCache()
-    const injected = selectPreInjectionSkills({ lane: 'chain', limit: 2 })
-    const mh = injected.find(s => s.name === MULTIHOP_CHAINS_SKILL)
-    assert.ok(mh, 'multihop-chains must be pre-injected')
-    assert.ok(mh.excerpt.length <= 1200)
-    for (const tok of ['ctx.seal_capability', 'ctx.hmac_sign', 'ctx.jwt_sign', 'ctx.await_async', 'ctx.prove_composite', 'CompositeProofReceipt']) {
-      assert.ok(mh.excerpt.includes(tok), `1200-char multihop-chains excerpt missing "${tok}"`)
-    }
   })
 
   // ============================================================================

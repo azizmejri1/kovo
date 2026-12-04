@@ -19,7 +19,7 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { Execution, probeCanaryClass } from '../src/server/execution.ts'
 import type { ExecVerifier } from '../src/server/verify/inline/exec-verify.ts'
-import { buildReplayReceipt, recipeSpecRecord } from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { buildReplayReceipt } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { applyReceiptGate } from '../src/server/kernel/floor/engine-verdicts.ts'
 import {
   RETIRED_LEGACY_SPEC_REASON,
@@ -28,7 +28,7 @@ import {
   verifyReplaySpec,
 } from '../src/server/verify/replay/replay-verifier.ts'
 import { brokerFloorRecipeDeps, floorRecipe, runFloorRecipe } from '../src/server/verify/floor/floor-recipes.ts'
-import type { PersistedMutationArgs } from '../src/server/verify/floor/floor-recipes.ts'
+import type { FloorRecipeExecution, PersistedMutationArgs } from '../src/server/verify/floor/floor-recipes.ts'
 import {
   HostMintedOracle,
   proofReceiptSchema,
@@ -503,6 +503,48 @@ test('M0: canary purpose classifier only accepts probe-minted ssrf/xxe canaries'
 // Cut 2 — real verify + patch retest carry the receipt
 // ============================================================================
 
+/**
+ * Persisted floor-recipe record for a confirmed `persisted_mutation` execution: attribution-only
+ * `http_chain` steps (the host-recorded exchanges), a fail-closed DSL assertion, and the
+ * `{ recipeId, args }` envelope that owns verify/retest.
+ */
+function persistedMutationRecipeSpec(origin: string, args: PersistedMutationArgs, execution: FloorRecipeExecution): DeclarativeReplaySpec {
+  const steps = (execution.result.transcript.entries ?? []).map((entry, index) => {
+    const step = entry.step
+    const persona = step.actor.handle && step.actor.handle !== 'anon' ? step.actor.handle : null
+    return {
+      id: `s${index + 1}`,
+      role: step.arm,
+      description: execution.result.steps[index]?.role ?? step.arm,
+      request: {
+        origin,
+        method: step.method,
+        pathAndQuery: step.pathAndQuery ?? step.route ?? '/',
+        ...(persona ? { persona } : {}),
+        ...(step.requestJson !== undefined ? { jsonBody: step.requestJson } : {}),
+        ...(step.requestHeaders ? { headers: step.requestHeaders } : {}),
+        followRedirects: false,
+      },
+    }
+  })
+  return {
+    version: 1,
+    origin,
+    title: 'Persisted unauthorized state change',
+    category: 'mass_assignment',
+    cwe: 'CWE-915',
+    severity: 'high',
+    severityRationale: 'Deterministic differential evidence was reproduced by the Zero-LLM verifier.',
+    impact: 'A caller changes a protected field and the change persists.',
+    remediation: 'Allowlist writable fields server-side.',
+    recheckInstructions: 'Replay the control and probe requests and compare the responses.',
+    assertionsJq: '{ controlPassed: false, confirmed: false, observed: "typed floor recipe: verdict owned by the recipe envelope", expected: "Tier-1 primitive and ProofReceipt verdict" }',
+    kind: 'http_chain',
+    steps,
+    recipe: { recipeId: 'persisted_mutation', args },
+  } as unknown as DeclarativeReplaySpec
+}
+
 test('M0: legacy http_chain replay is retired; verifyReplaySpec and retestReplaySpec confirm through the persisted_mutation recipe receipt on a real replay', async (t) => {
   let state = { owner_id: 'u1', status: 'open' }
   const server = createServer((req, res) => {
@@ -578,8 +620,7 @@ test('M0: legacy http_chain replay is retired; verifyReplaySpec and retestReplay
   }
   const execution = await runFloorRecipe(floorRecipe('persisted_mutation', args), brokerFloorRecipeDeps({ broker, grant, signal, origin, runId: 'run-v7-proofreceipt-replay' }))
   assert.equal(execution.result.confirmed, true, execution.failure?.message ?? execution.result.verification.reason)
-  const record = recipeSpecRecord({ recipeId: 'persisted_mutation', specKind: 'http_chain', vulnClass: 'mass_assignment', endpoint: '/api/invoices/42', args }, execution)
-  const params = { spec: record.spec as DeclarativeReplaySpec, broker, backend, grant, signal, envelopeTrust: 'host_persisted' as const }
+  const params = { spec: persistedMutationRecipeSpec(origin, args, execution), broker, backend, grant, signal, envelopeTrust: 'host_persisted' as const }
 
   resetState()
   const verified = await verifyReplaySpec(params)

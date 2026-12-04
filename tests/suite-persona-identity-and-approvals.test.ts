@@ -65,7 +65,6 @@ import type {
 import { Store, STORE_SCHEMA_VERSION } from '../src/server/store.ts'
 import { hydrateV8OracleInput, resolveEntryIdentity } from '../src/server/v8-oracle-hydrate.ts'
 import { evaluateClaims, TranscriptStore } from '../src/server/verify-claims.ts'
-import { floorActorFor } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { syncVerifyArtifactsToLedger } from '../src/server/verify/inline/exec-verify.ts'
 import { verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
@@ -75,6 +74,13 @@ import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+
+/** Engine persona -> actor identity through the single `resolvePersonaIdentity` resolver (typed fields first). */
+function enginePersonaIdentity(handle: string, personas: readonly EnginePersona[]): { role: string | null; tenant: string | null } {
+  const persona = personas.find(p => p.handle === handle)
+  const identity = resolvePersonaIdentity({ roleLabel: persona?.roleLabel ?? null, tenantRef: persona?.tenant ?? null, privilege: persona?.privilege ?? null, handle })
+  return { role: identity.privilege, tenant: identity.tenant }
+}
 
 // Consolidated from tests/r2-17-persona-typed.test.ts.
 describe('R2-17 typed persona identity', () => {
@@ -423,13 +429,13 @@ describe('R2-17 typed persona identity', () => {
     })
     assert.equal(opaqueUntypedResult.satisfied, false, 'untyped opaque personas without tenant/role must fail closed')
 
-    // 4. floorActorFor preserves 'owner' privilege and typed tenant with 0 fallbacks.
+    // 4. Engine persona identity preserves 'owner' privilege and typed tenant with 0 fallbacks.
     const enginePersonas: EnginePersona[] = [
       { handle: 'acct_owner', roleLabel: 'Account One', privilege: 'owner', tenant: 'acme' },
       { handle: 'acct_viewer', roleLabel: 'Account Two', privilege: 'viewer', tenant: 'acme' },
       { handle: 'acct_other', roleLabel: 'Account Three', privilege: 'owner', tenant: 'beta' },
     ]
-    const floorActor = floorActorFor('acct_owner', enginePersonas)
+    const floorActor = enginePersonaIdentity('acct_owner', enginePersonas)
     assert.equal(floorActor.role, 'owner')
     assert.equal(floorActor.tenant, 'acme')
     assert.equal(countLabelFallbacks(enginePersonas.map(p => ({ roleLabel: p.roleLabel, privilege: p.privilege ?? null, tenantRef: p.tenant ?? null }))), 0)
@@ -691,12 +697,12 @@ describe('R2-17 typed persona identity', () => {
     )
   })
 
-  test('R3-19: floorActorFor removes legacy-mock shim, legacy untyped fallback stays counted, and composite/hydrate honor typed meta', () => {
-    // 1. floorActorFor: typed privilege always beats contradictory roleLabel (legacy-mock shim removed).
+  test('R3-19: engine persona identity removes legacy-mock shim, legacy untyped fallback stays counted, and composite/hydrate honor typed meta', () => {
+    // 1. Engine persona identity: typed privilege always beats contradictory roleLabel (legacy-mock shim removed).
     const contradictory: EnginePersona[] = [
       { handle: 'acct_x', roleLabel: 'owner@acme', privilege: 'member' },
     ]
-    const actor = floorActorFor('acct_x', contradictory)
+    const actor = enginePersonaIdentity('acct_x', contradictory)
     assert.equal(actor.role, 'member', 'typed privilege=member must NOT be overridden by owner@... label')
     assert.equal(actor.tenant, 'acme', 'missing typed tenant still falls back via counted resolver')
     assert.equal(countLabelFallbacks(contradictory.map(p => ({ roleLabel: p.roleLabel, privilege: p.privilege ?? null, tenantRef: p.tenant ?? null }))), 1)

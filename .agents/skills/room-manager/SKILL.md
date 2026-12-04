@@ -28,6 +28,8 @@ multi-file implementation or deep codebase reading yourself.
 > The orchestrator-only consult / parallelization / pulse rules formerly in
 > `AGENTS.md` live in [§6](#6-orchestration-cadence-consult-parallelize-pulse).
 
+> **Daily 06:00 hygiene / vestigial sweep / velocity retro:** load [`hygiene-and-retro/SKILL.md`](../hygiene-and-retro/SKILL.md) (P0-yielding, silent on green, one morning card on anomaly).
+
 ## 1. Room identity & swarm title
 
 - **On room start** (`You are Room "<title>" (@<slug>)...`): before any other

@@ -17,6 +17,9 @@
  *    preserves the worktree untouched, writes `.kovo-handoff.json`, and
  *    escalates (`--fallback handoff` -> exit 42; `--fallback opencode` ->
  *    `opencode run -m opencode-go/deepseek-v4.1-flash --auto --archived`).
+ *    Transient CLI/network failures (`is_error:*` other than refusal/safety/policy/max-turns,
+ *    `claude-no-result-frame`, `claude-spawn-error:*`, `claude-exit:*`, all with safety_stops = 0)
+ *    are retried ONCE after a 5s backoff before escalating; safety stops / refusals never retry.
  *
  *  - Worker velocity (VELOCITY: c): every worker child gets `KOVO_FAST_TEST_JOBS=4`
  *    (override: `KOVO_DISPATCH_FAST_TEST_JOBS`) so worker-side test runs never starve
@@ -83,6 +86,8 @@ export const RESEARCH_HANDOFF_DIRNAME = 'kovo-research-handoffs'
 export const RESEARCH_OPENCODE_DIRECTIVE =
   'READ-ONLY RESEARCH TASK: do not create, modify, delete, stage, or commit any file and do not run state-changing commands; report findings as text only.\n\n'
 export const DEFAULT_KILL_GRACE_MS = 3000
+/** Backoff before the single retry of a transient CLI/network failure (env: KOVO_DISPATCH_TRANSIENT_RETRY_MS). */
+export const TRANSIENT_RETRY_DELAY_MS = 5000
 export const WORKER_FAST_TEST_JOBS = '4'
 export const SIZE_BASELINE_REL = 'scripts/size-baseline.json'
 export const INCREMENTAL_TSC_COMMAND = 'npx tsc --noEmit --incremental --tsBuildInfoFile .kovo/tsc.tsbuildinfo'
@@ -152,6 +157,8 @@ KOVO_DISPATCH_RESEARCH_HANDOFF_DIR (research-mode handoff dir, default $TMPDIR/$
 KOVO_DISPATCH_FAST_TEST_JOBS (worker KOVO_FAST_TEST_JOBS, default ${WORKER_FAST_TEST_JOBS}),
 KOVO_STATE_DIR (worker-registry.json + priorities.md dir, default ~/.config/kovo),
 KOVO_WORKER_REGISTRY=0 (skip the worker registry + priorities.md auto-sync),
+KOVO_DISPATCH_TRANSIENT_RETRY_MS (backoff before the ONE retry of a transient claude failure —
+is_error / no result frame / spawn error / non-zero exit with safety_stops=0 — default ${TRANSIENT_RETRY_DELAY_MS}),
 KOVO_WORKER_MEM_MAX (per-worker cap, default 12G), KOVO_WORKERS_MEM_MAX (${WORKERS_SLICE} total, default 64G),
 KOVO_WORKER_MEM_CAP=0 (run uncapped; capping also falls back to uncapped, with one warning, when
 systemd-run --user is unavailable: no user bus, CI, macOS).
@@ -968,9 +975,49 @@ function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stde
   })
 }
 
-function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, rawOut, rawErr, killGraceMs, signal, memCap }) {
+// `is_error` subtypes that are NOT transient: a policy/safety refusal, or a turn budget a retry would just exhaust again.
+const NON_TRANSIENT_ERROR_SUBTYPE_RE = /refus|safety|policy|max_turns/i
+
+/**
+ * True when a violation is a transient CLI/network failure worth ONE retry before escalating:
+ * every comma-joined reason is `is_error:<subtype>` (not a refusal/safety/policy/max-turns subtype),
+ * `claude-no-result-frame`, `claude-spawn-error:*`, or `claude-exit:*`, and `safety_stops === 0`.
+ * Safety stops, refusals, model mismatches, fallback credit, and signals always escalate immediately.
+ */
+export function isTransientViolation(reason, { safetyStops = 0 } = {}) {
+  if (typeof reason !== 'string' || !reason || (finiteNumber(safetyStops) ?? 0) !== 0) return false
+  return reason.split(', ').every((r) =>
+    (r.startsWith('is_error:') && !NON_TRANSIENT_ERROR_SUBTYPE_RE.test(r)) ||
+    r === 'claude-no-result-frame' || r.startsWith('claude-spawn-error:') || r.startsWith('claude-exit:'))
+}
+
+export function resolveTransientRetryDelayMs(env = process.env) {
+  const raw = env.KOVO_DISPATCH_TRANSIENT_RETRY_MS
+  if (raw === undefined || raw === '') return TRANSIENT_RETRY_DELAY_MS
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 0 || n > 600_000) throw new DispatchUsageError(`KOVO_DISPATCH_TRANSIENT_RETRY_MS must be an integer 0..600000 (got "${raw}")`)
+  return n
+}
+
+/** Sleep `ms` unless `signal` aborts first; resolves true when aborted. */
+function sleepUnlessAborted(ms, signal) {
+  if (signal?.aborted) return Promise.resolve(true)
+  return new Promise((done) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      done(true)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      done(false)
+    }, ms)
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
+
+function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, rawOut, rawErr, killGraceMs, signal, memCap, role }) {
   const base = buildClaudeInvocation({ mode: opts.mode, worktree, prompt, baseEnv: env, claudeBin })
-  const { inv, scope } = memCap?.wrap(base) ?? { inv: base, scope: null }
+  const { inv, scope } = memCap?.wrap(base, role) ?? { inv: base, scope: null }
   const parser = createStreamParser(opts.expectedModel)
   return new Promise((resolvePromise) => {
     let settled = false
@@ -1059,6 +1106,7 @@ export async function runDispatch(options, deps = {}) {
   let worktree
   let prompt
   let memConfig
+  let retryDelayMs
   try {
     opts = Array.isArray(options) ? parseArgs(options) : validateOptions(options)
     if (opts.help) {
@@ -1067,6 +1115,7 @@ export async function runDispatch(options, deps = {}) {
     }
     worktree = resolveWorktree(opts.worktree)
     prompt = resolvePrompt(opts)
+    retryDelayMs = deps.transientRetryDelayMs ?? resolveTransientRetryDelayMs(env)
     try {
       memConfig = resolveMemCapConfig({ memMax: opts.memMax, memTier: opts.memTier }, env)
     } catch (err) {
@@ -1167,42 +1216,50 @@ export async function runDispatch(options, deps = {}) {
       return escalate(buildHandoffRecord({ ...handoffBase, reason: SECURITY_ADJACENT_REASON }))
     }
 
-    const { violation, exitCode, signal: childSignal, state, scope } = await runClaude({
-      memCap,
-      worktree,
-      prompt: workerPrompt,
-      opts,
-      env,
-      claudeBin,
-      spawnImpl,
-      stderr,
-      rawOut,
-      rawErr,
-      killGraceMs,
-      signal: deps.signal,
-    })
-    claudeState = state
-    const mem = memCap.finish(scope, { exitCode, signal: childSignal })
-    memPeak = mem.memPeak
+    const attempt = async (role) => {
+      const r = await runClaude({
+        memCap, worktree, prompt: workerPrompt, opts, env, claudeBin, spawnImpl, stderr, rawOut, rawErr, killGraceMs, signal: deps.signal, role,
+      })
+      claudeState = r.state
+      const m = memCap.finish(r.scope, { exitCode: r.exitCode, signal: r.signal })
+      memPeak = maxPeak(memPeak, m.memPeak)
+      return { ...r, mem: m }
+    }
+    let run = await attempt(undefined)
+    let retriedReason = null
+    // Transient CLI/network failures (never safety stops / refusals) get ONE retry after a backoff
+    // before escalating, so an API blip does not burn a fallback-tier handoff.
+    if (!run.mem.oom && run.violation && isTransientViolation(run.violation.reason, run.state) && !deps.signal?.aborted) {
+      retriedReason = run.violation.reason
+      writeLine(stderr, `[dispatch-worker] transient error (${retriedReason}); retrying once in ${Math.round(retryDelayMs / 1000)}s`)
+      log?.write(`[dispatch-worker] transient retry after: ${retriedReason}\n`)
+      if (await sleepUnlessAborted(retryDelayMs, deps.signal)) {
+        writeLine(stderr, '[dispatch-worker] aborted during transient-retry backoff; worktree preserved, no handoff written')
+        return { exitCode: 130, action: 'aborted', reason: 'dispatcher-aborted', memPeak }
+      }
+      run = await attempt('retry')
+    }
+    const { violation, exitCode, state, mem } = run
     if (mem.oom) return { action: 'oom', reason: `oom-kill:${mem.unit}`, ...oomResult(mem) }
     if (!violation) {
-      note(`[dispatch-worker] clean ${opts.expectedModel} session (models: ${state.detectedModels.join(', ') || 'none'})`)
-      return { exitCode: 0, action: 'claude', memPeak }
+      note(`[dispatch-worker] clean ${opts.expectedModel} session (models: ${state.detectedModels.join(', ') || 'none'})${retriedReason ? ' after a transient retry' : ''}`)
+      return { exitCode: 0, action: 'claude', memPeak, ...(retriedReason ? { retriedReason } : {}) }
     }
     if (violation.reason === 'dispatcher-aborted') {
       writeLine(stderr, '[dispatch-worker] aborted; worktree preserved, no handoff written')
       return { exitCode: 130, action: 'aborted', reason: violation.reason, memPeak }
     }
-    return escalate(
+    const escalated = await escalate(
       buildHandoffRecord({
         ...handoffBase,
-        reason: violation.reason,
+        reason: retriedReason ? `${violation.reason} (after transient retry: ${retriedReason})` : violation.reason,
         detectedModels: state.detectedModels,
         safetyStops: state.safetyStops,
         fallbackCredit: state.fallbackCredit,
         claudeExitCode: exitCode,
       }),
     )
+    return retriedReason ? { ...escalated, retriedReason } : escalated
   }
 
   let res

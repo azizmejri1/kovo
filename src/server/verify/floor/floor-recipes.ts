@@ -47,8 +47,8 @@
  * Cut 3a wired `sql_boolean_diff`; Cut 3b adds the authorization families (`http_chain` +
  * object/function access) with a bogus-id/peer denial control and a pre-read + post-read mutation
  * readback. Track D Cut 1 wires the remaining rows behind Track A2 Tier-1 primitives (gate in
- * `floor-recipe-engine.ts::executeFloorRecipeById`); `LEGACY_UNWIRED_SPECKINDS` is empty and
- * `wiredRecipeForSpecKind` is the single source of truth for the guard.
+ * `floor-recipe-engine.ts::executeFloorRecipeById`); `wiredRecipeForSpecKind` is the single source
+ * of truth for the guard.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { matchStrippedInjectionFingerprint } from '../../oracle-invariants.ts'
@@ -2239,86 +2239,15 @@ export interface SpecKindRecipeMapping {
   note: string
 }
 
-export const SPEC_KIND_RECIPES: readonly SpecKindRecipeMapping[] = [
-  {
-    specKind: 'http_chain',
-    vulnClasses: ['bola', 'idor', 'bfla', 'authorization', 'cross_tenant_read', 'cross_tenant_write'],
-    recipe: 'access_boundary',
-    note: 'Entitled control served + peer denied + probe served; requiredRole/resourceTenant carried on the receipt.',
-  },
-  {
-    specKind: 'http_chain',
-    vulnClasses: ['mass_assignment'],
-    recipe: 'persisted_mutation',
-    note: 'Baseline GET + body-carrying mutation + separate readback; protected-field delta is the impact.',
-  },
-  {
-    specKind: 'http_chain',
-    vulnClasses: ['workflow_bypass', 'business_logic', 'price_tampering'],
-    recipe: 'persisted_mutation',
-    note: 'Same before/write/after chain; invariant_violation/state_delta oracle events preserved.',
-  },
-  {
-    specKind: 'http_chain',
-    vulnClasses: ['csrf'],
-    recipe: 'persisted_mutation',
-    note: 'Probe carries a foreign Origin header and an ambient cookie actor; csrf_state_change oracle required.',
-  },
-  {
-    specKind: 'http_chain',
-    vulnClasses: ['info_disclosure', 'secret_disclosure', 'disclosure'],
-    recipe: 'disclosure',
-    note: 'Probe baseline + entitled read + denied peer + probe read; owner-scoped non-public field is required.',
-  },
-  {
-    specKind: 'http_chain',
-    vulnClasses: ['xxe', 'ssrf', 'webhook_forgery'],
-    recipe: 'oob_callback',
-    note: 'Injection exchange must carry the durable canary token; delivered callback must post-date it.',
-  },
-  {
-    specKind: 'sql_boolean_diff',
-    vulnClasses: ['sqli'],
-    recipe: 'boolean_or_timing',
-    note: 'Boolean rule: >=2 paired rounds, identical request shape apart from the predicate, stable structural delta after token stripping, no 5xx.',
-  },
-  {
-    specKind: 'sql_time_diff',
-    vulnClasses: ['sqli'],
-    recipe: 'boolean_or_timing',
-    note: 'Timing rule: control <1000 ms and probe >max(1000 ms, 3x control).',
-  },
-  {
-    specKind: 'race_burst',
-    vulnClasses: ['race_double_spend'],
-    recipe: 'conserved_balance',
-    note: 'Pre/post conserved-value readbacks + serial control proving under-debit, oversell, or cap overshoot; legacy race_burst floor recipe is retired.',
-  },
-  { specKind: 'browser_chain', vulnClasses: [], recipe: null, note: 'Navigate/fill/click DOM-sink proofs are wired to `browser_sink` (see WIRED_SPECKIND_RECIPES); protocol proofs (postMessage/fetch/builtin) keep the browser spec path.' },
-  { specKind: 'rce_proof', vulnClasses: [], recipe: null, note: 'No receipt rule for command execution/template evaluation.' },
-  { specKind: 'auth_protocol_proof', vulnClasses: [], recipe: null, note: 'Token/protocol forgery proof scripts stay on the proof-script path.' },
-  { specKind: 'cache_differential', vulnClasses: [], recipe: null, note: 'No receipt rule for cache poisoning.' },
-  { specKind: 'http_chain', vulnClasses: ['path_traversal', 'open_redirect', 'xss_reflected', 'xss_stored', 'ssti', 'command_injection'], recipe: null, note: 'No receipt rule in the current oracle model; not a 1:1 recipe yet.' },
-]
-
-/** Resolve the replacement recipe for a legacy spec, or null when it has no receipt shape yet. */
-export function recipeForSpecKind(specKind: string, vulnClass?: string | null): FloorRecipeId | Cut3FloorRecipeId | null {
-  for (const row of SPEC_KIND_RECIPES) {
-    if (row.specKind !== specKind) continue
-    if (row.vulnClasses.length === 0 || (vulnClass && row.vulnClasses.includes(vulnClass))) return row.recipe
-  }
-  return null
-}
-
 /**
  * The rows that are **wired**: `deterministic-engine.ts` runs the recipe instead of evaluating a
  * `DeclarativeReplaySpec`, and `verifyReplaySpec()` hard-refuses the kind/class combination.
  *
- * This is deliberately narrower than `SPEC_KIND_RECIPES` (the target table). A row graduates here
- * only after the recipe reproduces the legacy confirmation set on the dev floor; shapes a recipe
- * cannot express are named plan skips (fail-closed), never a silent legacy fallback.
+ * A row graduates here only after the recipe reproduces the legacy confirmation set on the dev
+ * floor; shapes a recipe cannot express are named plan skips (fail-closed), never a silent legacy
+ * fallback.
  */
-export const WIRED_SPECKIND_RECIPES: readonly SpecKindRecipeMapping[] = [
+const WIRED_SPECKIND_RECIPES: readonly SpecKindRecipeMapping[] = [
   {
     specKind: 'race_burst',
     vulnClasses: ['race_double_spend'],
@@ -2349,18 +2278,12 @@ export const WIRED_SPECKIND_RECIPES: readonly SpecKindRecipeMapping[] = [
     recipe: 'access_boundary',
     note: 'Reads: entitled read + probe read + authenticated denial control (same-route peer, or the bogus-id variant when the route only denies nonexistent ids). Mutations: baseline write/reset + pre-mutation readback + probe mutation + separate post-read, confirmed by the shared authorization oracle (persisted delta / cross-tenant entitlement).',
   },
-  // Track D Cut 1: graduated from LEGACY_UNWIRED_SPECKINDS; confirmed by receipt + Tier-1 primitive.
+  // Track D Cut 1: graduated from the legacy verifier; confirmed by receipt + Tier-1 primitive.
   { specKind: 'http_chain', vulnClasses: ['mass_assignment', 'workflow_bypass', 'business_logic', 'price_tampering', 'csrf'], recipe: 'persisted_mutation', note: 'Tier-1 state_delta_and_conservation: signed baseline/final readbacks bracket the probe write, and a probe-only body value must be newly persisted (control-write values may not leak).' },
   { specKind: 'http_chain', vulnClasses: ['info_disclosure', 'secret_disclosure', 'disclosure'], recipe: 'disclosure', note: 'Tier-1 access_differential: an authenticated same-route peer is denied while the probe is served a substantive, unmasked, non-own-tenant payload.' },
   { specKind: 'http_chain', vulnClasses: ['xxe', 'ssrf', 'webhook_forgery'], recipe: 'oob_callback', note: 'Tier-1 oob_and_execution_witness: the host canary relay observes the probe canary on an independent channel; the benign control canary must stay silent.' },
   { specKind: 'http_chain', vulnClasses: ['sqli', 'injection'], recipe: 'injection_fingerprint', note: 'Track D Cut 2: structural engine/parser error differentials (quote-terminated arm vs benign control) run the typed injection_fingerprint recipe; the benign control must not produce the same fingerprint. Confirmation owns a ProofReceipt, never a jq error chain.' },
 ]
-
-/**
- * Rows whose recipe exists but that stay on the legacy verifier for a measured reason. Empty since
- * Track D Cut 1: every active floor spec kind is wired and gated by a Track A2 Tier-1 primitive.
- */
-export const LEGACY_UNWIRED_SPECKINDS: readonly { specKind: string; vulnClasses: readonly string[]; recipe: FloorRecipeId | Cut3FloorRecipeId; reason: string }[] = []
 
 /**
  * Resolve the **wired** recipe for a legacy spec kind/class pair. This is the function the verifier
