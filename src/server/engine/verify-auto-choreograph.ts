@@ -8,7 +8,8 @@
  * `broker_exchanges` / `ctx.exchanges`) to supply missing differential controls/readbacks in
  * strict kernel sequence order, then re-runs the exact same kernel verifier once.
  */
-import { decodeProtocolRequest } from '../protocol/index.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, type ProtocolTransport } from '../protocol/index.ts'
+import { classifyMissingFactSlot, type MissingFactSlot } from '../verify/adjudicator/transcript-adjudicator.ts'
 import type { LiveTenancyOracleId, VerifyChainOracleHints } from '../verify/inline/live-tenancy-verifier.ts'
 import type { CrownJewelAsset, SecurityInvariant } from './asset-triage.ts'
 import { personaAllowsOrigin } from './broker-policy.ts'
@@ -97,35 +98,33 @@ function principalRoleRank(p: GridPrincipal): number {
   return p.privilegeTier === 'high' ? 3 : p.privilegeTier === 'mid' ? 2 : p.privilegeTier === 'low' ? 1 : -1
 }
 
+interface ReadbackStepSpec {
+  readonly method: string
+  readonly path: string
+  readonly headers: Record<string, string>
+  readonly body?: string
+  readonly query?: Record<string, string>
+}
+
+interface ResolvedReadbackPlan {
+  readonly primary: ReadbackStepSpec
+  readonly alt: ReadbackStepSpec | null
+  readonly knownGet: boolean
+}
+
 function classifyRecoverableReject(oracle: LiveTenancyOracleId, reason: string): AutoChoreographRejectKind | null {
-  const r = norm(reason)
-  if (!r) return null
+  const slot: MissingFactSlot | null = classifyMissingFactSlot(oracle, undefined, reason)
+  if (!slot) return null
   if (oracle === 'intra_tenant_rbac_bfla') {
-    if (r.includes('missing_privileged_control') || r.includes('invalid_privileged_control')
-      || r.includes('privileged_control_not_before_readback') || r.includes('honest privileged control')) return 'rbac_missing_privileged_control'
-    if (r.includes('missing_state_readback') || r.includes('beforereadexchange') || r.includes('afterreadexchange')
-      || r.includes('readback_sequence_invalid') || r.includes('before < probe < after')
-      || r.includes('readback_marker_missing_or_weak') || r.includes('host-minted readbackmarker')
-      || r.includes('readback_marker_not_submitted') || r.includes('readback_marker_provenance_tainted')
-      || r.includes('also submitted the readbackmarker') || r.includes('missing_readback_field') || r.includes('readbackfield is required')
-      || r.includes('readback_persona_mismatch') || r.includes('readback_operation_mismatch')
-      || r.includes('enum_role_not_observed') || r.includes('missing_capability_unlock_pair')) return 'rbac_missing_readback'
-    if (r.includes('missing_anon_denied_control') || r.includes('no denied anonymous control') || r.includes('no_denied_anonymous_control')) return 'rbac_missing_anon'
+    if (slot === 'privileged_control') return 'rbac_missing_privileged_control'
+    if (slot === 'before_after_readback') return 'rbac_missing_readback'
+    if (slot === 'anon_denied_control') return 'rbac_missing_anon'
     return null
   }
-  if (r.includes('missing_attacker_baseline_control') || r.includes('attacker collection get baseline required')
-    || r.includes('missing_victim_seed_canary') || r.includes('no host-minted victim_seed canary')) return 'tenancy_missing_baseline'
-  if (r.includes('victim_mint_unbound') || r.includes('victim_seed mint must name its anchor')
-    || r.includes('victim seed mint exchange must appear') || r.includes('missing_victim_setup_exchange')
-    || r.includes('missing_victim_before_readback') || r.includes('victim anchor required')
-    || r.includes('probe_precedes_victim_anchor') || r.includes('attacker probe cannot precede victim anchor')
-    || r.includes('victim_setup_exchange_id_mismatch') || r.includes('victim seed is not bound to the anchor')) return 'tenancy_victim_unbound'
-  if (r.includes('no_denied_anonymous_control') || r.includes('no denied anonymous control')
-    || r.includes('missing_publicness_control') || r.includes('at least one anonymous same-operation exchange')
-    || r.includes('missing_same_object_anon_control') || r.includes('anonymous control must hit the exact probed object')
-    || r.includes('missing_same_operation_denied_control') || r.includes('missing_same_operation_anon_control') || r.includes('no denied/not_found same-object control')) return 'tenancy_missing_anon'
-  if (r.includes('missing_or_invalid_after_readback') || r.includes('requires victim-tenant afterreadexchange')
-    || r.includes('after_readback_precedes_probe') || r.includes('afterreadexchange cannot precede probe')) return 'tenancy_missing_after_readback'
+  if (slot === 'attacker_baseline') return 'tenancy_missing_baseline'
+  if (slot === 'victim_anchor') return 'tenancy_victim_unbound'
+  if (slot === 'anon_denied_control') return 'tenancy_missing_anon'
+  if (slot === 'after_readback') return 'tenancy_missing_after_readback'
   return null
 }
 
@@ -152,22 +151,102 @@ function findCrossTenantVictim(ctx: AutoChoreographToolContext, probePersona: st
     .sort((a, b) => principalRoleRank(b) - principalRoleRank(a))[0] ?? null
 }
 
-function resolveReadbackPaths(ctx: AutoChoreographToolContext, asset: CrownJewelAsset, termEx: BrokerExchangeRecord, isRest: boolean): { primary: string; alt: string | null; knownGet: boolean } | null {
+function exchangeToReadbackSpec(ex: BrokerExchangeRecord): ReadbackStepSpec {
+  const m = ex.method.toUpperCase()
+  const body = serializeBody(ex.body)
+  const headers = sanitizeHeaders(ex.headers, m === 'GET', body !== undefined && body.trim().startsWith('{'))
+  return {
+    method: m,
+    path: ex.path,
+    headers,
+    ...(body !== undefined ? { body } : {}),
+    ...(ex.query ? { query: { ...ex.query } } : {}),
+  }
+}
+
+function isOkReadExchange(ex: BrokerExchangeRecord, originLc: string): boolean {
+  if (norm(ex.origin) !== originLc || ex.status < 200 || ex.status >= 300) return false
+  const body = serializeBody(ex.body)
+  const decReq = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}), ...(ex.headers ? { headers: ex.headers } : {}), ...(body !== undefined ? { body } : {}) })
+  if (!decReq.isReadOperation) return false
+  const decRes = decodeProtocolResponse(decReq, { status: ex.status, ...(ex.responseHeaders ? { headers: ex.responseHeaders } : {}), ...(ex.responseBody !== undefined ? { body: ex.responseBody } : {}), ...(ex.responseJson !== undefined ? { json: ex.responseJson } : {}) })
+  return decRes.outcome === 'ok'
+}
+
+function resolveReadbackPaths(
+  ctx: AutoChoreographToolContext,
+  asset: CrownJewelAsset,
+  termEx: BrokerExchangeRecord,
+  transport: ProtocolTransport,
+): ResolvedReadbackPlan | null {
   const originLc = norm(termEx.origin), exact = basePathOf(termEx.path), parent = parentPathOf(exact)
   const leaf = exact.split('/').filter(Boolean).at(-1)?.toLowerCase() ?? ''
+  const getHdrs = sanitizeHeaders(termEx.headers, true, false)
+  const mkGet = (p: string): ReadbackStepSpec => ({ method: 'GET', path: p, headers: getHdrs })
   const isOkGet = (ex: BrokerExchangeRecord): boolean => norm(ex.origin) === originLc && ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300
   const exactGet = [...ctx.exchanges].reverse().find(ex => isOkGet(ex) && basePathOf(ex.path) === exact)
-  if (exactGet) return { primary: exactGet.path, alt: parent, knownGet: true }
+  if (exactGet) return { primary: mkGet(exactGet.path), alt: parent ? mkGet(parent) : null, knownGet: true }
   const parentGet = parent ? [...ctx.exchanges].reverse().find(ex => isOkGet(ex) && basePathOf(ex.path) === parent) : undefined
-  if (parentGet) return { primary: parentGet.path, alt: exact, knownGet: true }
-  if (!isRest) return null
+  if (parentGet) return { primary: mkGet(parentGet.path), alt: mkGet(exact), knownGet: true }
+
+  // Protocol-aware readback resolution across GraphQL, tRPC, Next.js Server Actions, JSON-RPC, and form/REST.
+  if (transport !== 'rest') {
+    const sameTransportRead = [...ctx.exchanges].reverse().find(ex => {
+      if (!isOkReadExchange(ex, originLc)) return false
+      const dec = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.headers ? { headers: ex.headers } : {}), ...(ex.body !== undefined ? { body: serializeBody(ex.body) } : {}) })
+      return dec.transport === transport
+    })
+    if (sameTransportRead) {
+      return { primary: exchangeToReadbackSpec(sameTransportRead), alt: mkGet(exact), knownGet: true }
+    }
+    const anyPriorRead = [...ctx.exchanges].reverse().find(ex => isOkReadExchange(ex, originLc))
+    if (anyPriorRead) {
+      return { primary: exchangeToReadbackSpec(anyPriorRead), alt: mkGet(exact), knownGet: true }
+    }
+    if (transport === 'next-action') {
+      return { primary: mkGet(exact), alt: parent ? mkGet(parent) : null, knownGet: false }
+    }
+    if (transport === 'trpc') {
+      const trpcRoute = [...asset.routes, ...ctx.deps.routes].find(r => norm(r.origin) === originLc && r.method.toUpperCase() === 'GET' && r.pathTemplate.toLowerCase().includes('/trpc/'))
+      if (trpcRoute) return { primary: mkGet(trpcRoute.pathTemplate), alt: parent ? mkGet(parent) : null, knownGet: true }
+    }
+    // GraphQL / tRPC / JSON-RPC mutations without a recorded or discovered read operation cannot blindly GET the mutation endpoint.
+    return null
+  }
+
   const routes = [...asset.routes, ...ctx.deps.routes], exactTpl = normalizePathTemplate(exact), parentTpl = parent ? normalizePathTemplate(parent) : null
   const hasExact = routes.some(r => norm(r.origin) === originLc && r.method.toUpperCase() === 'GET' && r.pathTemplate === exactTpl)
   const hasParent = parentTpl !== null && routes.some(r => norm(r.origin) === originLc && r.method.toUpperCase() === 'GET' && r.pathTemplate === parentTpl)
-  if (ACTION_LEAF_SEGMENTS.has(leaf) && parent) return { primary: parent, alt: exact, knownGet: hasParent }
-  if (hasExact) return { primary: exact, alt: parent, knownGet: true }
-  if (hasParent && parent) return { primary: parent, alt: exact, knownGet: true }
-  return { primary: exact, alt: parent, knownGet: false }
+  if (ACTION_LEAF_SEGMENTS.has(leaf) && parent) return { primary: mkGet(parent), alt: mkGet(exact), knownGet: hasParent }
+  if (hasExact) return { primary: mkGet(exact), alt: parent ? mkGet(parent) : null, knownGet: true }
+  if (hasParent && parent) return { primary: mkGet(parent), alt: mkGet(exact), knownGet: true }
+  return { primary: mkGet(exact), alt: parent ? mkGet(parent) : null, knownGet: false }
+}
+
+function resolveBaselineCollectionSpec(
+  ctx: AutoChoreographToolContext,
+  termEx: BrokerExchangeRecord,
+  transport: ProtocolTransport,
+  isReadOp: boolean,
+  getHeaders: Record<string, string>,
+): ReadbackStepSpec | null {
+  const originLc = norm(termEx.origin)
+  if (transport === 'rest') {
+    const parentPath = isReadOp ? parentPathOf(termEx.path) : null
+    return parentPath ? { method: 'GET', path: parentPath, headers: getHeaders } : null
+  }
+  const sameTransportOtherRead = [...ctx.exchanges].reverse().find(ex => {
+    if (ex.exchangeId === termEx.exchangeId || !isOkReadExchange(ex, originLc)) return false
+    const dec = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.headers ? { headers: ex.headers } : {}), ...(ex.body !== undefined ? { body: serializeBody(ex.body) } : {}) })
+    return dec.transport === transport
+  })
+  if (sameTransportOtherRead) return exchangeToReadbackSpec(sameTransportOtherRead)
+  if (isReadOp) {
+    const parent = parentPathOf(termEx.path)
+    if (parent && transport === 'trpc') return { method: 'GET', path: parent, headers: getHeaders }
+    return exchangeToReadbackSpec(termEx)
+  }
+  return null
 }
 
 function sanitizeHeaders(raw: Readonly<Record<string, string>> | undefined, isGet: boolean, hasJsonBody: boolean): Record<string, string> {
@@ -337,12 +416,19 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
   const rawBody = serializeBody(termEx.body), baselineBody = stripMarkersFromText(rawBody), baselineQuery = stripMarkersFromQuery(termEx.query)
   const method = termEx.method.toUpperCase()
   const decoded = decodeProtocolRequest({ origin: termEx.origin, method, path: termEx.path, ...(termEx.query ? { query: termEx.query } : {}), ...(termEx.headers ? { headers: termEx.headers } : {}), ...(rawBody !== undefined ? { body: rawBody } : {}) })
-  const isReadOp = decoded.isReadOperation, isRest = decoded.transport === 'rest'
+  const isReadOp = decoded.isReadOperation, transport = decoded.transport
   const isDeleteEffect = !isReadOp && (method === 'DELETE' || DELETE_EFFECT_RE.test(termEx.path))
   const hasBeforeAfterReadback = !isReadOp
-    && ctx.exchanges.some(ex => ex.seq < termEx.seq && norm(ex.origin) === originLc && ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300)
-    && ctx.exchanges.some(ex => ex.seq > termEx.seq && norm(ex.origin) === originLc && ex.method.toUpperCase() === 'GET')
-  const hasExistingAnonDenial = ctx.exchanges.some(ex => isAnon(ex.personaId) && norm(ex.origin) === originLc && ex.method.toUpperCase() === method && basePathOf(ex.path) === basePathOf(termEx.path) && (ex.status === 401 || ex.status === 403 || ex.status === 404))
+    && ctx.exchanges.some(ex => ex.seq < termEx.seq && isOkReadExchange(ex, originLc))
+    && ctx.exchanges.some(ex => ex.seq > termEx.seq && norm(ex.origin) === originLc && decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.headers ? { headers: ex.headers } : {}), ...(ex.body !== undefined ? { body: serializeBody(ex.body) } : {}) }).isReadOperation)
+  const hasExistingAnonDenial = ctx.exchanges.some(ex => {
+    if (!isAnon(ex.personaId) || norm(ex.origin) !== originLc) return false
+    const exDec = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.headers ? { headers: ex.headers } : {}), ...(ex.body !== undefined ? { body: serializeBody(ex.body) } : {}) })
+    if (exDec.operationKey !== decoded.operationKey) return false
+    if (ex.status === 401 || ex.status === 403 || ex.status === 404) return true
+    const exRes = decodeProtocolResponse(exDec, { status: ex.status, ...(ex.responseHeaders ? { headers: ex.responseHeaders } : {}), ...(ex.responseBody !== undefined ? { body: ex.responseBody } : {}), ...(ex.responseJson !== undefined ? { json: ex.responseJson } : {}) })
+    return exRes.outcome === 'denied' || exRes.outcome === 'not_found'
+  })
   const needsBeforeAnonOrder = isDeleteEffect || (!isReadOp && OWNER_REMOVE_OR_DELETE_RE.test(`${termEx.path} ${rawBody ?? ''}`))
   const effectiveKind: AutoChoreographRejectKind = kind === 'rbac_missing_anon' && !isReadOp && !hasBeforeAfterReadback && (hasExistingAnonDenial || needsBeforeAnonOrder)
     ? 'rbac_missing_readback' : kind
@@ -359,7 +445,7 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
     const priv = findSameTenantHigherRole(ctx, probePersona, termEx.origin)
     if (effectiveKind === 'rbac_missing_privileged_control' && !priv) return noOp
     const hasEnumRole = isEnumRoleBody(rawBody), isRoleOp = isRoleMutationSurface(termEx.path, rawBody)
-    const rbPaths = isReadOp ? null : resolveReadbackPaths(ctx, asset, termEx, isRest)
+    const rbPaths = isReadOp ? null : resolveReadbackPaths(ctx, asset, termEx, transport)
     const sibUnlockPath = !isReadOp && isRoleOp ? findPrivilegedSiblingGetPath(ctx, asset, termEx, probePersona, decoded.operationKey) : null
     if (!isReadOp && !rbPaths && !sibUnlockPath) return noOp
     if (effectiveKind === 'rbac_missing_privileged_control' && priv) {
@@ -382,7 +468,7 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
     } else if (!abortedEarly) {
       const useSelfActor = hasEnumRole || (isRoleOp && SELF_PROFILE_PATH_RE.test(termEx.path))
       const rbActor = useSelfActor ? probePersona : (priv?.id ?? probePersona)
-      let rbReq: { readonly method: string; readonly path: string; readonly headers: Record<string, string>; readonly body?: string } | null = null
+      let rbReq: ReadbackStepSpec | null = null
       let beforeRes: SentStep | null = null
       let isUnlockFlow = false
       const canBenignPatch = method === 'PATCH' && (hasEnumRole || isRoleOp) && !/\/(?:role|promote)\b/i.test(basePathOf(termEx.path))
@@ -392,11 +478,11 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
         await sendStep('reset_role', { principalId: probePersona, method, path: termEx.path, headers: reqHeaders, body: buildEnumRoleBody(rawBody, 'member') })
       }
       if (rbPaths && !skipUnknownGet) {
-        beforeRes = await sendStep('before_readback', { principalId: rbActor, method: 'GET', path: rbPaths.primary, headers: getHeaders })
-        if (isOkStatus(beforeRes)) rbReq = { method: 'GET', path: beforeRes.record.path, headers: getHeaders }
-        else if (rbPaths.alt && rbPaths.alt !== rbPaths.primary && sentCount + 4 <= MAX_AUTO_CHOREOGRAPH_EXCHANGES) {
-          beforeRes = await sendStep('before_readback_parent', { principalId: rbActor, method: 'GET', path: rbPaths.alt, headers: getHeaders })
-          if (isOkStatus(beforeRes)) rbReq = { method: 'GET', path: beforeRes.record.path, headers: getHeaders }
+        beforeRes = await sendStep('before_readback', { principalId: rbActor, ...rbPaths.primary })
+        if (isOkStatus(beforeRes)) rbReq = rbPaths.primary
+        else if (rbPaths.alt && (rbPaths.alt.path !== rbPaths.primary.path || rbPaths.alt.method !== rbPaths.primary.method) && sentCount + 4 <= MAX_AUTO_CHOREOGRAPH_EXCHANGES) {
+          beforeRes = await sendStep('before_readback_parent', { principalId: rbActor, ...rbPaths.alt })
+          if (isOkStatus(beforeRes)) rbReq = rbPaths.alt
         }
       }
       if (!rbReq && canBenignPatch && sentCount + 3 <= MAX_AUTO_CHOREOGRAPH_EXCHANGES) {
@@ -427,7 +513,7 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
         else {
           nextTermEx = probeRes.record
           const afterActor = isUnlockFlow || rbReq.method === 'PATCH' ? probePersona : rbActor
-          await sendStep(isUnlockFlow ? 'after_unlock' : 'after_readback', { principalId: afterActor, method: rbReq.method, path: rbReq.path, headers: rbReq.headers, ...(rbReq.body !== undefined ? { body: rbReq.body } : {}) })
+          await sendStep(isUnlockFlow ? 'after_unlock' : 'after_readback', { principalId: afterActor, ...rbReq })
           if (!anonBeforeProbe) { const anonRes = await sendBaseline('anon_control', 'anon'); if (anonRes) nextControlHostId = anonRes.hostExchangeId }
         }
       }
@@ -437,14 +523,14 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
     if (anonRes) nextControlHostId = anonRes.hostExchangeId
   } else if (effectiveKind === 'tenancy_missing_baseline') {
     const victim = findCrossTenantVictim(ctx, probePersona, termEx.origin, oracleHints.ownerExchangeId)
-    const parentPath = isReadOp && isRest ? parentPathOf(termEx.path) : null
-    if (!victim || !parentPath) return noOp
-    // Strict kernel chronological order: anchor.seq < baseline.seq < probe.seq < anon.seq (empty query, no Range, no body).
-    const victimRes = await sendStep('victim_baseline_anchor', { principalId: victim.id, method: 'GET', path: parentPath, headers: getHeaders })
+    const baselineSpec = resolveBaselineCollectionSpec(ctx, termEx, transport, isReadOp, getHeaders)
+    if (!victim || !baselineSpec) return noOp
+    // Strict kernel chronological order: anchor.seq < baseline.seq < probe.seq < anon.seq.
+    const victimRes = await sendStep('victim_baseline_anchor', { principalId: victim.id, ...baselineSpec })
     if (!isOkStatus(victimRes)) abortedEarly = true
     else {
       nextOwnerHostId = victimRes.hostExchangeId
-      const attBaseRes = await sendStep('attacker_baseline_get', { principalId: probePersona, method: 'GET', path: parentPath, headers: getHeaders })
+      const attBaseRes = await sendStep('attacker_baseline_get', { principalId: probePersona, ...baselineSpec })
       if (!isOkStatus(attBaseRes)) abortedEarly = true
       else {
         const probeRes = await sendProbe()
@@ -459,13 +545,17 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
   } else if (effectiveKind === 'tenancy_victim_unbound') {
     const victim = findCrossTenantVictim(ctx, probePersona, termEx.origin, oracleHints.ownerExchangeId)
     if (!victim) return noOp
-    const rbPaths = isReadOp ? { primary: termEx.path, alt: isRest ? parentPathOf(termEx.path) : null } : resolveReadbackPaths(ctx, asset, termEx, isRest)
-    if (!rbPaths) return noOp
+    const rbPlan = isReadOp
+      ? { primary: exchangeToReadbackSpec(termEx), alt: parentPathOf(termEx.path) ? { method: 'GET', path: parentPathOf(termEx.path)!, headers: getHeaders } : null, knownGet: true }
+      : resolveReadbackPaths(ctx, asset, termEx, transport)
+    if (!rbPlan) return noOp
     let victimRes = isReadOp
       ? await sendBaseline('victim_readback', victim.id)
-      : await sendStep('victim_readback', { principalId: victim.id, method: 'GET', path: rbPaths.primary, headers: getHeaders })
-    if (!isOkStatus(victimRes) && rbPaths.alt && rbPaths.alt !== rbPaths.primary) {
-      victimRes = await sendStep('victim_readback_parent', { principalId: victim.id, method: 'GET', path: rbPaths.alt, headers: getHeaders })
+      : await sendStep('victim_readback', { principalId: victim.id, ...rbPlan.primary })
+    let activeRbSpec = rbPlan.primary
+    if (!isOkStatus(victimRes) && rbPlan.alt && (rbPlan.alt.path !== rbPlan.primary.path || rbPlan.alt.method !== rbPlan.primary.method)) {
+      victimRes = await sendStep('victim_readback_parent', { principalId: victim.id, ...rbPlan.alt })
+      if (isOkStatus(victimRes)) activeRbSpec = rbPlan.alt
     }
     if (!isOkStatus(victimRes)) abortedEarly = true
     else {
@@ -474,7 +564,7 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
       if (!isOkStatus(probeRes)) abortedEarly = true
       else {
         nextTermEx = probeRes.record
-        if (!isReadOp) await sendStep('after_readback', { principalId: victim.id, method: 'GET', path: victimRes.record.path, headers: getHeaders })
+        if (!isReadOp) await sendStep('after_readback', { principalId: victim.id, ...activeRbSpec })
         const anonRes = await sendBaseline('anon_control', 'anon')
         if (anonRes) nextControlHostId = anonRes.hostExchangeId
       }
@@ -483,9 +573,9 @@ export async function autoChoreographDirectOracleVerify(input: AutoChoreographDi
     const victim = findCrossTenantVictim(ctx, probePersona, termEx.origin, oracleHints.ownerExchangeId)
     if (!victim) return noOp
     const ownerEx = oracleHints.ownerExchangeId ? ctx.exchanges.find(ex => ex.exchangeId === oracleHints.ownerExchangeId || ctx.resolveHostExchangeId(ex.exchangeId) === oracleHints.ownerExchangeId) : undefined
-    const rbPath = ownerEx && ownerEx.method.toUpperCase() === 'GET' ? ownerEx.path : resolveReadbackPaths(ctx, asset, termEx, isRest)?.primary
-    if (!rbPath) return noOp
-    await sendStep('after_readback', { principalId: victim.id, method: 'GET', path: rbPath, headers: getHeaders })
+    const rbSpec = ownerEx && isOkReadExchange(ownerEx, originLc) ? exchangeToReadbackSpec(ownerEx) : resolveReadbackPaths(ctx, asset, termEx, transport)?.primary
+    if (!rbSpec) return noOp
+    await sendStep('after_readback', { principalId: victim.id, ...rbSpec })
   }
 
   if (sentCount === 0) return noOp

@@ -33,6 +33,7 @@ import { executeVerifyCorroborated } from './corroborated-verify.ts'
 import { executeOracleToolAction, type OracleToolAction } from './oracle-tool-handlers.ts'
 import { checkVerifyChainLedgerShortCircuit, formatAlreadyConfirmedVerifyResponse, matchConfirmedForVerifyChain, recordVerifyChainNonRecoverableReject, type ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import { autoChoreographDirectOracleVerify } from './verify-auto-choreograph.ts'
+import { classifyMissingFactSlot, describeMissingFactRecovery, isAdjudicableTerminalStatus } from '../verify/adjudicator/transcript-adjudicator.ts'
 import {
   buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord,
   JOB_HANDLE_KEYS, normalizeHttpOriginAndPath, sanitizeQueryRecord, SIGNED_URL_KEYS, summarizeText, type GridCapabilityTransport,
@@ -311,23 +312,13 @@ export function buildDiscoveredCapabilities(
   return out
 }
 
-/** Map structured confirmation-kernel rejection codes to a crisp 1-sentence next-step recovery hint (zero RegExp). */
+/** Map structured confirmation-kernel rejection codes via typed `MissingFactSlot` to a crisp 1-sentence next-step recovery hint. */
 export function buildVerifyRecoveryHint(reason: string): string | undefined {
-  const r = typeof reason === 'string' ? reason.toLowerCase() : ''
-  if (r.length === 0) return undefined
-  if (r.includes('role_mutation_requires_protected_effect')) return "Next step: role/privilege mutation alone is intermediate — now call a previously-403 protected endpoint using the promoted persona's own session (WITHOUT passing the setup/SCIM capabilityId token, or re-authenticating if session claims are cached) to prove terminal access, then call verify_chain on that terminal 2xx exchange."
-  if (r.includes('terminal_impact_unproven')) return 'Next step: you stopped at an intermediate handle/job/signed-URL/ack — follow/redeem that URL or handle to retrieve the actual protected data or verify final state mutation, then call verify_chain on that terminal 2xx exchange.'
-  if (r.includes('state_transition_binding')) return 'Next step: record a clean denied (401/403) control on the target resource BEFORE performing the state-changing/priming hop, then re-execute the transition and terminal hop.'
-  if (r.includes('economic_conservation')) return 'Next step: read the balance/ledger endpoint BEFORE and AFTER executing a concurrent race_burst on a freshly created resource, then call verify_chain on the race_burst or post-race readback.'
-  if (r.includes('missing_privileged_control') || r.includes('honest privileged control') || r.includes('privileged_control')) return 'Next step: first send an identical request as org_a_owner (privileged control), then as org_a_member (probe), then call verify_chain with both exchange IDs.'
-  if (r.includes('missing_role_restriction_premise') || r.includes('explicit role premise') || r.includes('cross_tenant_denial_not_role_premise')) return 'Next step: org_b denial only proves tenant isolation, not intra-tenant RBAC — target a role-defining mutation (role/api-key/billing/SSO/org-delete) or a route with an extracted owner/admin role guard premise, or pivot to another lead.'
-  if (r.includes('beforereadexchange') || r.includes('missing_state_readback') || r.includes('readback_sequence_invalid')) return 'Next step: run a GET before-readback, the org_a_member mutation, and a GET after-readback showing the changed field, then call verify_chain.'
-  if (r.includes('no denied anonymous control') || r.includes('missing_anon_denied_control')) return 'Next step: send the same request as anon (unauthenticated) after the probe to record a denied 401/403 anonymous control, then call verify_chain with controlExchangeId.'
-  if (r.includes('missing_victim_seed_canary') || r.includes('victim_seed canary')) return "Next step: use org_b_owner against org_a_owner's seeded resource, or mint a victim_seed canary first before calling verify_chain."
-  if (r.includes('attacker_provenance')) return ATTACKER_PROVENANCE_CONTROLLESS_HINT
-  if (r.includes('missing clean denied control')) return buildMissingDeniedControlHint()
-  if (r.includes('preflight') || r.includes('is not a succeeding probe exchange')) return 'Next step: ensure the required capability token (cap:capN), prerequisite write/state-change, or HMAC signature (hmac_sign) is applied cleanly in sequence on a fresh resource, then re-verify.'
-  return undefined
+  const slot = classifyMissingFactSlot(undefined, undefined, reason)
+  if (!slot) return undefined
+  if (slot === 'attacker_provenance_control') return ATTACKER_PROVENANCE_CONTROLLESS_HINT
+  if (slot === 'denied_control') return buildMissingDeniedControlHint()
+  return describeMissingFactRecovery(slot)
 }
 
 function recordCrossHopUnlocks(params: {
@@ -723,13 +714,18 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
   const matchedTerm = matchedEx?.exchangeId
   if (oracle) {
     const assetOrigins = new Set(asset.origins.map(o => o.trim().toLowerCase()).filter(Boolean))
-    const isOkAuth = (ex: BrokerExchangeRecord): boolean => ex.status >= 200 && ex.status < 300 && !isAnonPrincipal((ex.personaId ?? '').trim().toLowerCase()) && checkVerifyChainTerminalStatus(ctx.exchanges, ex.exchangeId) === null
-    const termEx = matchedEx ?? [...ctx.exchanges].reverse().find(ex => isOkAuth(ex) && (assetOrigins.size === 0 || assetOrigins.has(ex.origin.trim().toLowerCase()))) ?? [...ctx.exchanges].reverse().find(isOkAuth)
-    if (!termEx) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING'); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', `verify_chain (${oracle}): no succeeding authenticated 2xx exchange found`, 'Record a succeeding 2xx exchange as an authenticated non-anon attacker/member persona and pass its ex_N as terminalExchangeId.', { compiled: false, verified: false }) }
+    const allowDenialDiff = Boolean(ctrlExId || action.mode === 'denial_differential')
+    const isUsableTerminal = (ex: BrokerExchangeRecord): boolean => isAdjudicableTerminalStatus({ method: ex.method, path: ex.path, headers: ex.headers, body: ex.body, status: ex.status, responseHeaders: ex.responseHeaders, responseBody: ex.responseBody, responseJson: ex.responseJson, allowDenialDifferential: allowDenialDiff })
+    const isAuthPreferred = (ex: BrokerExchangeRecord): boolean => isUsableTerminal(ex) && !isAnonPrincipal((ex.personaId ?? '').trim().toLowerCase())
+    const termEx = matchedEx ?? [...ctx.exchanges].reverse().find(ex => isAuthPreferred(ex) && (assetOrigins.size === 0 || assetOrigins.has(ex.origin.trim().toLowerCase()))) ?? [...ctx.exchanges].reverse().find(ex => isUsableTerminal(ex) && (assetOrigins.size === 0 || assetOrigins.has(ex.origin.trim().toLowerCase()))) ?? [...ctx.exchanges].reverse().find(isUsableTerminal)
+    if (!termEx) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING'); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', `verify_chain (${oracle}): no usable 2xx/3xx/differential terminal exchange found`, 'Record a 2xx, 3xx, or differential terminal exchange and pass its ex_N as terminalExchangeId.', { compiled: false, verified: false }) }
     const shortCircuit = checkVerifyChainLedgerShortCircuit(ctx.confirmedEndpoints, { origin: termEx.origin, method: termEx.method, path: termEx.path, operationKey: exOperationKey(termEx), oracle, ...(action.invariant ? { invariant: action.invariant } : {}) })
     if (shortCircuit !== undefined) { ctx.markExchangeVerified(termEx.exchangeId); return shortCircuit }
-    const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, termEx.exchangeId)
-    if (non2xx !== null) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', non2xx.exchangeId); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) }) }
+    if (!isUsableTerminal(termEx)) {
+      const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, termEx.exchangeId)
+      emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', termEx.exchangeId)
+      return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx?.message ?? `terminal exchange ${termEx.exchangeId} returned status ${termEx.status}`, non2xx?.hint ?? 'Cite a 2xx, 3xx, or paired denial-differential terminal exchange.', { compiled: false, verified: false, terminalExchangeId: termEx.exchangeId, status: termEx.status, ...(non2xx?.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) })
+    }
     ctx.markExchangeVerified(termEx.exchangeId)
     const draft = buildMinimalTenancyDraftStub(termEx, Boolean(matchedEx)), draftId = `direct_${oracle}_${termEx.exchangeId}`
     const structuralCap = ctx.verifyDedup ? checkStructuralVerifyRejectCap(ctx.verifyDedup, buildDirectOracleCapDraft(ctx, oracle, termEx, draft)) : null
@@ -758,7 +754,8 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
   }
   const alreadyMatched = matchedEx ? matchConfirmedForVerifyChain(ctx.confirmedEndpoints, { origin: matchedEx.origin, method: matchedEx.method, path: matchedEx.path, operationKey: exOperationKey(matchedEx), ...(action.invariant ? { invariant: action.invariant } : {}), resolvedInvariant: MUTATING_METHODS.has(matchedEx.method.toUpperCase()) ? (asset.invariants.find(i => i.kind === 'privilege_boundary')?.kind ?? asset.invariants[0]?.kind) : asset.invariants[0]?.kind, isRaceBurst: matchedEx.isRaceBurst === true }) : undefined
   if (alreadyMatched && matchedEx) { ctx.markExchangeVerified(matchedEx.exchangeId); return formatAlreadyConfirmedVerifyResponse(alreadyMatched) }
-  const non2xx = checkVerifyChainTerminalStatus(ctx.exchanges, matchedTerm)
+  const matchedIs3xx = Boolean(matchedEx && matchedEx.status >= 300 && matchedEx.status < 400)
+  const non2xx = matchedIs3xx ? null : checkVerifyChainTerminalStatus(ctx.exchanges, matchedTerm)
   if (non2xx !== null) { emitPreflight('preflight_terminal_not_succeeding', 'TERMINAL_NOT_SUCCEEDING', non2xx.exchangeId); return toolErrorSummary('verify_chain', 'TERMINAL_NOT_SUCCEEDING', non2xx.message, non2xx.hint, { compiled: false, verified: false, terminalExchangeId: non2xx.exchangeId, status: non2xx.status, ...(non2xx.sibling2xxExchangeId ? { sibling2xxExchangeId: non2xx.sibling2xxExchangeId } : {}) }) }
   const input: CausalChainCompileInput = { brokerExchanges: [...ctx.exchanges], capabilityNodes: [...ctx.capabilityNodes], ...(matchedTerm ? { terminalExchangeId: matchedTerm } : {}) }
   const options: CausalAutoCompilerOptions = { maxDepth: ctx.compiler.maxDepth }

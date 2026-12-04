@@ -113,15 +113,14 @@ export default async function (ctx) {
 }
 `.trim()
 
-test('1: ProofSynthesizer system prompt & user brief match kovo_verify SDK verbatim and omit unavailable tools', () => {
-  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes("ctx.chain('chain-id', terminalVulnClass)"))
-  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('BOTH arguments are REQUIRED'))
-  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ch.control('))
-  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ch.step('))
-  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ch.prove({ control: ctrl, terminalExchange: step, claimedImpact'))
-  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ctx.prove_access_boundary('))
-  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ctx.prove_persisted_mutation('))
-  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('return ctx.result({ title'))
+test('1: ProofSynthesizer system prompt & user brief teach 5-primitive plain reproducer and omit unavailable tools', () => {
+  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ctx.http('))
+  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ctx.browser('))
+  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ctx.canary.mint('))
+  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ctx.race('))
+  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ctx.oast.mint('))
+  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('ctx.deriveCredential('))
+  assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('HostTranscriptAdjudicator'))
   assert.ok(PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('submit_verify_script'))
   assert.ok(!PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('verify_chain'), 'system prompt must never tell model to call unavailable verify_chain')
   assert.ok(!PROOF_SYNTHESIZER_SYSTEM_PROMPT.includes('code_graph'), 'system prompt must never tell model to call unavailable code_graph')
@@ -144,36 +143,32 @@ test('1: ProofSynthesizer system prompt & user brief match kovo_verify SDK verba
   assert.ok(!brief.includes('code_graph'), 'user brief must not instruct calling unavailable code_graph')
 })
 
-test('2: validateSynthesizedVerifyScript rejects missing claim calls & 1-arg ctx.chain, accepts valid SDK scripts', () => {
-  const noClaim = 'export default async function (ctx) { const ch = ctx.chain("c1", "idor"); await ch.step("/api/items/1"); return ctx.result({ title: "t" }) }'
-  const resNoClaim = validateSynthesizedVerifyScript(noClaim)
-  assert.equal(resNoClaim.ok, false)
-  assert.match(resNoClaim.reason ?? '', /claim-producing API|claims_missing/)
+test('2: validateSynthesizedVerifyScript accepts plain 5-primitive reproducers (0 claims_missing) while catching malformed scripts & 1-arg ctx.chain', () => {
+  // Plain 5-primitive reproducer with ZERO claim SDK calls MUST PASS pre-check!
+  const plainHttpReproducer = 'export default async function (ctx) { await ctx.http("/api/items/1", { as: "org_b_owner" }); return { title: "Cross-tenant read" } }'
+  assert.equal(validateSynthesizedVerifyScript(plainHttpReproducer).ok, true)
 
-  const commentedClaim = 'export default async function (ctx) { const r = await ctx.http("/api/items/1"); /* ch.prove({}) */ // ctx.expect.status(r, 200)\n return ctx.result({ title: "t" }) }'
-  assert.equal(validateSynthesizedVerifyScript(commentedClaim).ok, false, 'commented-out claim calls must not pass pre-check')
+  const plainArrowReproducer = 'export default async (ctx) => { const cb = await ctx.oast.mint({ label: "ssrf" }); await ctx.http("/api/hook", { method: "POST", json: { url: cb.httpUrl } }); await ctx.oast.wait(cb) }'
+  assert.equal(validateSynthesizedVerifyScript(plainArrowReproducer).ok, true)
 
-  const oneArgChain = 'export default async function (ctx) { const ch = ctx.chain("only-id"); const s = await ch.step("/api/items/1"); await ch.prove({ terminalExchange: s }); return ctx.result({ title: "t" }) }'
+  const commentedOnlyCtx = 'export default async function (ctx) { /* ctx.http("/api/items/1") */ return { title: "noop" } }'
+  assert.equal(validateSynthesizedVerifyScript(commentedOnlyCtx).ok, false, 'comment-only ctx usage must not pass pre-check')
+
+  const oneArgChain = 'export default async function (ctx) { const ch = ctx.chain("only-id"); const s = await ch.step("/api/items/1"); return { title: "t" } }'
   const resOneArg = validateSynthesizedVerifyScript(oneArgChain)
   assert.equal(resOneArg.ok, false)
   assert.match(resOneArg.reason ?? '', /terminalVulnClass|TWO arguments/i)
 
-  const zeroArgChain = 'export default async function (ctx) { const ch = ctx.chain(); await ch.prove({}); return ctx.result({ title: "t" }) }'
+  const zeroArgChain = 'export default async function (ctx) { const ch = ctx.chain(); return { title: "t" } }'
   assert.equal(validateSynthesizedVerifyScript(zeroArgChain).ok, false)
 
-  const emptySecondArg = 'export default async function (ctx) { const ch = ctx.chain("c1", ""); await ch.prove({}); return ctx.result({ title: "t" }) }'
+  const emptySecondArg = 'export default async function (ctx) { const ch = ctx.chain("c1", ""); return { title: "t" } }'
   assert.equal(validateSynthesizedVerifyScript(emptySecondArg).ok, false)
 
   assert.equal(validateSynthesizedVerifyScript(VALID_CHAIN_SCRIPT).ok, true)
 
-  const objectFormChain = 'export default async function (ctx) { const ch = ctx.chain({ chainId: "c1", terminalVulnClass: "idor" }); const s = await ch.step("/api/items/1"); await ch.prove({ terminalExchange: s }); return ctx.result({ title: "t" }) }'
+  const objectFormChain = 'export default async function (ctx) { const ch = ctx.chain({ chainId: "c1", terminalVulnClass: "idor" }); await ch.step("/api/items/1"); return { title: "t" } }'
   assert.equal(validateSynthesizedVerifyScript(objectFormChain).ok, true)
-
-  const accessBoundaryScript = 'export default async function (ctx) { await ctx.prove_access_boundary({ controlPersona: "anon", probePersona: "org_a_member", route: "/api/admin", method: "GET", vulnClass: "bfla", expectControlDenied: true }); return ctx.result({ title: "t" }) }'
-  assert.equal(validateSynthesizedVerifyScript(accessBoundaryScript).ok, true)
-
-  const persistedMutationScript = 'export default async function (ctx) { await ctx.prove_persisted_mutation({ readRoute: "/api/items/1", mutation: { target: "/api/items/1", method: "PATCH", body: "{}" }, fieldPath: "$.title", expectDelta: (a, b) => a !== b }); return ctx.result({ title: "t" }) }'
-  assert.equal(validateSynthesizedVerifyScript(persistedMutationScript).ok, true)
 })
 
 test('3: escalateStuckLead runs 1 bounded repair turn (maxTurns=2) on claims_missing/stderrPreview & stops strictly at 2', async () => {
@@ -565,14 +560,16 @@ test('6: resolveVerifyScriptSubmissionCap scales with budgetUsd, clamps [16,64],
   assert.equal(envBad.source, 'budget_scaled')
 })
 
-test('7: createV9LiveOracleHandlers scales cap via budgetUsd/env, emits structured cap telemetry, and executeLeadMarketSweep skips Tier-2 LLM turns when exhausted', async () => {
+test('7: createV9LiveOracleHandlers enforces operator run budget + identical-script loop guard (no arbitrary VERIFY_SCRIPT_CAP_REACHED micro-cap)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-v10-script-cap-'))
   const events: Array<{ kind: string; detail: Record<string, unknown> }> = []
+  let operatorBudgetExhausted = false
   try {
     const host = {
       storage: {
         directory: dir,
         event: (_runId: string, kind: string, _msg: string, detail: Record<string, unknown>) => { events.push({ kind, detail }) },
+        checkBudgetExceeded: () => operatorBudgetExhausted,
       },
       broker: {},
       canaryBroker: {},
@@ -591,32 +588,32 @@ test('7: createV9LiveOracleHandlers scales cap via budgetUsd/env, emits structur
       metrics: { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' },
       approvedOrigins: [ORIGIN],
       verifyBackend: failingBackend,
-      env: { [VERIFY_SCRIPT_CAP_ENV_KEYS.maxSubmissions]: '4' },
     })
 
-    assert.equal(handlers.getVerifyScriptBudget?.().cap, 4)
-    assert.equal(handlers.submitVerifyScript?.getScriptBudget?.().remaining, 4)
-    for (let i = 0; i < 4; i += 1) {
-      await handlers.submitVerifyScript!({ script: VALID_CHAIN_SCRIPT, leadId: `lead_${i}` })
-    }
-    assert.equal(handlers.submitVerifyScript?.getScriptBudget?.().remaining, 0)
-    assert.equal(handlers.submitVerifyScript?.getScriptBudget?.().used, 4)
+    assert.equal(handlers.getVerifyScriptBudget?.().source, 'operator_run_budget')
+    assert.ok((handlers.submitVerifyScript?.getScriptBudget?.().remaining ?? 0) > 1000)
 
-    const capHit = await handlers.submitVerifyScript!({ script: VALID_CHAIN_SCRIPT, leadId: 'lead_cap_5' })
-    assert.equal(capHit.confirmed, false)
-    assert.equal(capHit.errorCode, 'VERIFY_SCRIPT_CAP_REACHED')
-    assert.equal(capHit.failedStage, 'script_submission_cap_reached')
-    assert.equal(capHit.rejectedBy, 'host_budget')
+    // 6 distinct scripts run without hitting any arbitrary micro-cap
+    for (let i = 0; i < 6; i += 1) {
+      const r = await handlers.submitVerifyScript!({ script: `${VALID_CHAIN_SCRIPT}\n// attempt ${i}`, leadId: `lead_${i}` })
+      assert.equal(r.confirmed, false)
+      assert.notEqual(r.errorCode, 'IDENTICAL_SCRIPT_LOOP')
+    }
+    assert.equal(handlers.submitVerifyScript?.getScriptBudget?.().used, 6)
+
+    // Identical rejected script is stopped by loop guard (`IDENTICAL_SCRIPT_LOOP`)
+    const loopHit = await handlers.submitVerifyScript!({ script: `${VALID_CHAIN_SCRIPT}\n// attempt 0`, leadId: 'lead_loop' })
+    assert.equal(loopHit.confirmed, false)
+    assert.equal(loopHit.errorCode, 'IDENTICAL_SCRIPT_LOOP')
+    assert.equal(loopHit.failedStage, 'identical_script_loop')
+    assert.equal(loopHit.rejectedBy, 'host_loop_guard')
     const lastEv = events.at(-1)
     assert.equal(lastEv?.kind, 'v9.option7.submit_verify_script')
-    assert.equal(lastEv?.detail.scriptCap, 4)
-    assert.equal(lastEv?.detail.scriptSubmissionsUsed, 4)
-    assert.equal(lastEv?.detail.scriptSubmissionsRemaining, 0)
-    assert.equal(lastEv?.detail.scriptCapSource, 'env')
-    assert.equal(lastEv?.detail.scriptCapTruncated, true)
-    assert.equal(lastEv?.detail.scriptCapRejectedCount, 1)
+    assert.equal(lastEv?.detail.identicalLoopRejectedCount, 1)
 
-    // Pre-escalation gate in executeLeadMarketSweep: 0 Tier-2 LLM turns burned once script budget is exhausted!
+    // When operator run budget IS exhausted, getScriptBudget().remaining === 0 -> executeLeadMarketSweep burns 0 Tier-2 turns!
+    operatorBudgetExhausted = true
+    assert.equal(handlers.submitVerifyScript?.getScriptBudget?.().remaining, 0)
     let tier2TurnsBurned = 0
     const notes: string[] = []
     const sweep = await executeLeadMarketSweep({
@@ -651,9 +648,9 @@ test('7: createV9LiveOracleHandlers scales cap via budgetUsd/env, emits structur
       onNote: n => notes.push(n),
     })
 
-    assert.equal(tier2TurnsBurned, 0, 'exhausted script cap must skip Tier-2 ProofSynthesizer with 0 LLM turns burned')
+    assert.equal(tier2TurnsBurned, 0, 'exhausted operator run budget must skip Tier-2 ProofSynthesizer with 0 LLM turns burned')
     assert.equal(sweep.market.totalEscalated, 0, 'skipped leads must not be marked escalated')
-    assert.ok(notes.some(n => n.includes('verify_script_cap_reached') && n.includes('used=4/4')), `expected cap-skip note, got ${JSON.stringify(notes)}`)
+    assert.ok(notes.length > 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

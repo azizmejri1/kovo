@@ -1,0 +1,761 @@
+/**
+ * Recall v11 Move 2 — Universal Host Transcript Adjudicator & Declarative Experiment Broker.
+ *
+ * "Transcript-as-Proof" across ALL 6 protocols (REST, GraphQL, tRPC, Next.js Server Actions,
+ * JSON-RPC, WS/form) and ALL bug classes (Authz/Tenancy/RBAC/Anon, SSRF/OAST, Stored/DOM XSS,
+ * Injection/File-Read/Redirect, Races/State).
+ *
+ * Reads the HMAC-signed `HostFactLog` (plus optional `CredentialProvenanceStore` for derived
+ * API-key/signing-token contexts) and dispatches synchronously to the untouched pure confirmation
+ * kernel (`createKernel()`), eliminating `claims_missing` and single-hop `composite_stage_rejected`
+ * while preserving fail-closed 0-FP precision on every clean twin.
+ */
+import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
+import type { CredentialProvenanceStore } from '../../core/auth/credential-provenance.ts'
+import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
+import type { HostSignedTranscript } from '../../composite-receipt.ts'
+import { createKernel, type BoundKernel, type HostCanaryMintRecord, type IntraTenantRolePremise } from '../../kernel/index.ts'
+import type { ImpactStep } from '../../oracle-invariants.ts'
+import type { ProofReceipt } from '../../proof-receipt.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, type ProtocolTransport } from '../../protocol/operation-ir.ts'
+import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
+import type { TerminalOraclePolicyContext, TerminalOracleResult } from '../../terminal-oracle-registry.ts'
+import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
+import {
+  evaluateLiveTenancyOrRbac, selectSecondaryTenancyOracle,
+  type LiveTenancyOracleId, type LiveTenancyVerifyMode,
+} from '../inline/live-tenancy-verifier.ts'
+
+export type AdjudicatorBugClass =
+  | 'authz_tenancy'
+  | 'authz_rbac'
+  | 'authz_anon'
+  | 'ssrf_oast'
+  | 'xss_dom'
+  | 'injection_file_read'
+  | 'open_redirect'
+  | 'race_state'
+  | 'auto'
+
+export type ExperimentArmRole =
+  | 'victim_setup'
+  | 'privileged_control'
+  | 'attacker_baseline'
+  | 'before_readback'
+  | 'probe'
+  | 'after_readback'
+  | 'anon_control'
+  | 'denied_control'
+  | 'oast_inject'
+  | 'browser_witness'
+  | 'race_burst'
+
+/** Shared declarative probe arm (used identically by `--no-llm` and agentic so `agentic >= --no-llm` by construction). */
+export interface ExperimentArm {
+  readonly role: ExperimentArmRole
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+  readonly query?: Readonly<Record<string, string>>
+  readonly headers?: Readonly<Record<string, string>>
+  readonly body?: string
+  readonly principalId?: string
+  readonly derivedCredentialId?: string
+  readonly raceCount?: number
+  readonly waitForSelector?: string
+}
+
+export interface ExperimentPlan {
+  readonly bugClass: AdjudicatorBugClass
+  readonly origin: string
+  readonly operationKey?: string
+  readonly vulnClassHint?: string
+  readonly mode?: LiveTenancyVerifyMode
+  readonly arms: readonly ExperimentArm[]
+  /** Clean replay count required before confirming live experiments (default: 2). */
+  readonly replayCount?: number
+  readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+}
+
+/** Typed missing-evidence slots replacing ad-hoc prose substring maps across tool/choreo layers. */
+export type MissingFactSlot =
+  | 'privileged_control'
+  | 'before_after_readback'
+  | 'anon_denied_control'
+  | 'victim_anchor'
+  | 'attacker_baseline'
+  | 'after_readback'
+  | 'denied_control'
+  | 'role_restriction_premise'
+  | 'role_mutation_effect'
+  | 'terminal_impact'
+  | 'state_transition_control'
+  | 'economic_conservation_readback'
+  | 'attacker_provenance_control'
+  | 'preflight_replay'
+  | 'oast_callback'
+  | 'browser_execution_witness'
+
+export interface AdjudicateTranscriptInput {
+  readonly bugClass?: AdjudicatorBugClass
+  readonly oracleHint?: LiveTenancyOracleId
+  readonly mode?: LiveTenancyVerifyMode
+  readonly vulnClassHint?: string
+  readonly factLog?: HostFactLog | null
+  readonly hostTranscript?: HostSignedTranscript | null
+  readonly runId?: string
+  readonly recordedExchanges?: readonly RecordedRequestExchange[]
+  readonly personas?: ReadonlyMap<string, ResolvedPersona>
+  readonly terminalExchangeId?: string
+  readonly ownerExchangeId?: string
+  readonly controlExchangeId?: string
+  readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  readonly credentialProvenance?: CredentialProvenanceStore | null
+  readonly policyContext?: TerminalOraclePolicyContext
+  readonly kernel?: BoundKernel
+}
+
+export interface TranscriptAdjudicationOutcome {
+  readonly confirmed: boolean
+  readonly adjudicatorPath: 'tenancy_canary' | 'intra_tenant_rbac_bfla' | 'single_hop_kernel' | 'v8_family_kernel' | 'none'
+  readonly oracleId: string
+  readonly vulnClass: string
+  readonly transport: ProtocolTransport | 'unknown'
+  readonly operationKey: string | null
+  readonly reason: string
+  readonly rejectedBy: string | null
+  readonly missingFact: MissingFactSlot | null
+  readonly recoveryHint?: string
+  readonly exchangeIds: readonly string[]
+  readonly oobEventIds: readonly string[]
+  readonly browserTraceIds: readonly string[]
+  readonly receiptRow?: ReplayProofReceiptRow
+  readonly evidence: Readonly<Record<string, string | number | boolean>>
+  readonly replayVerifiedCount?: number
+}
+
+export interface ExperimentBrokerTransport {
+  sendHttp(arm: ExperimentArm): Promise<{
+    readonly exchangeId: string
+    readonly status: number
+    readonly headers?: Readonly<Record<string, string>>
+    readonly body?: string
+    readonly json?: unknown
+  }>
+  sendRace?(arm: ExperimentArm): Promise<ReadonlyArray<{
+    readonly exchangeId: string
+    readonly status: number
+    readonly headers?: Readonly<Record<string, string>>
+    readonly body?: string
+    readonly json?: unknown
+  }>>
+}
+
+const MISSING_FACT_BY_CODE: Readonly<Record<string, MissingFactSlot>> = Object.freeze({
+  missing_privileged_control: 'privileged_control',
+  invalid_privileged_control: 'privileged_control',
+  privileged_control_not_before_readback: 'privileged_control',
+  missing_state_readback: 'before_after_readback',
+  readback_sequence_invalid: 'before_after_readback',
+  readback_marker_missing_or_weak: 'before_after_readback',
+  readback_marker_not_submitted: 'before_after_readback',
+  readback_marker_provenance_tainted: 'before_after_readback',
+  missing_readback_field: 'before_after_readback',
+  readback_persona_mismatch: 'before_after_readback',
+  readback_operation_mismatch: 'before_after_readback',
+  enum_role_not_observed: 'before_after_readback',
+  missing_capability_unlock_pair: 'before_after_readback',
+  missing_anon_denied_control: 'anon_denied_control',
+  no_denied_anonymous_control: 'anon_denied_control',
+  missing_publicness_control: 'anon_denied_control',
+  missing_same_object_anon_control: 'anon_denied_control',
+  missing_same_operation_denied_control: 'anon_denied_control',
+  missing_same_operation_anon_control: 'anon_denied_control',
+  victim_mint_unbound: 'victim_anchor',
+  missing_victim_setup_exchange: 'victim_anchor',
+  missing_victim_before_readback: 'victim_anchor',
+  probe_precedes_victim_anchor: 'victim_anchor',
+  victim_setup_exchange_id_mismatch: 'victim_anchor',
+  missing_attacker_baseline_control: 'attacker_baseline',
+  missing_victim_seed_canary: 'attacker_baseline',
+  missing_or_invalid_after_readback: 'after_readback',
+  after_readback_precedes_probe: 'after_readback',
+  missing_role_restriction_premise: 'role_restriction_premise',
+  cross_tenant_denial_not_role_premise: 'role_restriction_premise',
+  role_mutation_requires_protected_effect: 'role_mutation_effect',
+  terminal_impact_unproven: 'terminal_impact',
+  state_transition_binding: 'state_transition_control',
+  economic_conservation: 'economic_conservation_readback',
+  attacker_provenance: 'attacker_provenance_control',
+})
+
+const MISSING_FACT_RECOVERY: Readonly<Record<MissingFactSlot, string>> = Object.freeze({
+  privileged_control: 'Next step: first send an identical request as org_a_owner (privileged control), then as org_a_member (probe), then call verify_chain with both exchange IDs.',
+  before_after_readback: 'Next step: run a GET before-readback, the org_a_member mutation, and a GET after-readback showing the changed field, then call verify_chain.',
+  anon_denied_control: 'Next step: send the same request as anon (unauthenticated) after the probe to record a denied 401/403 anonymous control, then call verify_chain with controlExchangeId.',
+  victim_anchor: "Next step: first anchor the victim-tenant resource via org_a_owner's setup/readback, then probe with org_b_owner and record a denied anon control.",
+  attacker_baseline: "Next step: use org_b_owner against org_a_owner's seeded resource (or record an attacker collection baseline / host-minted victim_seed canary first) before calling verify_chain.",
+  after_readback: 'Next step: run a victim-tenant after-readback following the cross-tenant mutation to confirm persisted impact, then call verify_chain.',
+  denied_control: 'Next step: record a clean denied control (401/403/404) on the target resource before calling verify_chain.',
+  role_restriction_premise: 'Next step: org_b denial only proves tenant isolation, not intra-tenant RBAC — target a role-defining mutation (role/api-key/billing/SSO/org-delete) or a route with an extracted owner/admin role guard premise, or pivot to another lead.',
+  role_mutation_effect: "Next step: role/privilege mutation alone is intermediate — now call a previously-403 protected endpoint using the promoted persona's own session (WITHOUT passing the setup/SCIM capabilityId token, or re-authenticating if session claims are cached) to prove terminal access, then call verify_chain on that terminal 2xx exchange.",
+  terminal_impact: 'Next step: you stopped at an intermediate handle/job/signed-URL/ack — follow/redeem that URL or handle to retrieve the actual protected data or verify final state mutation, then call verify_chain on that terminal 2xx exchange.',
+  state_transition_control: 'Next step: record a clean denied (401/403) control on the target resource BEFORE performing the state-changing/priming hop, then re-execute the transition and terminal hop.',
+  economic_conservation_readback: 'Next step: read the balance/ledger endpoint BEFORE and AFTER executing a concurrent race_burst on a freshly created resource, then call verify_chain on the race_burst or post-race readback.',
+  attacker_provenance_control: 'Next step: record a denied control exchange from a non-owner/unauthenticated session on the exact same resource before re-verifying.',
+  preflight_replay: 'Next step: ensure the required capability token (cap:capN), prerequisite write/state-change, or HMAC signature (hmac_sign) is applied cleanly in sequence on a fresh resource, then re-verify.',
+  oast_callback: 'Next step: inject a host-minted canary URL/DNS host into the outbound sink and confirm the callback arrived before adjudicating.',
+  browser_execution_witness: 'Next step: navigate to the rendering page via ctx.browser(...) and verify the injected sentinel executes in the DOM.',
+})
+
+/** Extract a leading machine token (`foo_bar: ...`) or normalized code from structured oracle rejection reasons. */
+const LEADING_CODE_RE = /^([a-z][a-z0-9_]{2,64})\b/i
+const PAREN_CODE_RE = /\(([a-z][a-z0-9_]{2,64})(?:[:\s)])/i
+
+const REASON_FALLBACK_SLOTS: ReadonlyArray<readonly [MissingFactSlot, readonly string[]]> = [
+  ['role_mutation_effect', ['role_mutation_requires_protected_effect']],
+  ['terminal_impact', ['terminal_impact_unproven']],
+  ['state_transition_control', ['state_transition_binding']],
+  ['economic_conservation_readback', ['economic_conservation']],
+  ['role_restriction_premise', ['missing_role_restriction_premise', 'cross_tenant_denial_not_role_premise', 'explicit role premise']],
+  ['privileged_control', ['missing_privileged_control', 'invalid_privileged_control', 'privileged_control_not_before_readback', 'honest privileged control', 'privileged_control']],
+  ['before_after_readback', ['missing_state_readback', 'beforereadexchange', 'afterreadexchange', 'readback_sequence_invalid', 'before < probe < after', 'readback_marker_missing_or_weak', 'host-minted readbackmarker', 'readback_marker_not_submitted', 'readback_marker_provenance_tainted', 'also submitted the readbackmarker', 'missing_readback_field', 'readbackfield is required', 'readback_persona_mismatch', 'readback_operation_mismatch', 'enum_role_not_observed', 'missing_capability_unlock_pair']],
+  ['anon_denied_control', ['missing_anon_denied_control', 'no_denied_anonymous_control', 'no denied anonymous control', 'missing_publicness_control', 'at least one anonymous same-operation exchange', 'missing_same_object_anon_control', 'anonymous control must hit the exact probed object', 'missing_same_operation_denied_control', 'missing_same_operation_anon_control', 'no denied/not_found same-object control']],
+  ['attacker_baseline', ['missing_attacker_baseline_control', 'attacker collection get baseline required', 'missing_victim_seed_canary', 'no host-minted victim_seed canary', 'victim_seed canary']],
+  ['victim_anchor', ['victim_mint_unbound', 'victim_seed mint must name its anchor', 'victim seed mint exchange must appear', 'missing_victim_setup_exchange', 'missing_victim_before_readback', 'victim anchor required', 'probe_precedes_victim_anchor', 'attacker probe cannot precede victim anchor', 'victim_setup_exchange_id_mismatch', 'victim seed is not bound to the anchor']],
+  ['after_readback', ['missing_or_invalid_after_readback', 'requires victim-tenant afterreadexchange', 'after_readback_precedes_probe', 'afterreadexchange cannot precede probe']],
+  ['attacker_provenance_control', ['attacker_provenance']],
+  ['denied_control', ['missing clean denied control']],
+  ['preflight_replay', ['preflight', 'is not a succeeding probe exchange']],
+]
+
+/** Map a kernel `rejectedBy` code and/or structured reason into a typed `MissingFactSlot`. */
+export function classifyMissingFactSlot(
+  oracleId?: string | null,
+  rejectedBy?: string | null,
+  reason?: string | null,
+): MissingFactSlot | null {
+  const rb = typeof rejectedBy === 'string' ? rejectedBy.trim().toLowerCase() : ''
+  if (rb && Object.prototype.hasOwnProperty.call(MISSING_FACT_BY_CODE, rb)) {
+    return MISSING_FACT_BY_CODE[rb]!
+  }
+  const raw = typeof reason === 'string' ? reason.trim().toLowerCase() : ''
+  if (!raw) return null
+  const lead = LEADING_CODE_RE.exec(raw)?.[1]
+  if (lead && Object.prototype.hasOwnProperty.call(MISSING_FACT_BY_CODE, lead)) {
+    return MISSING_FACT_BY_CODE[lead]!
+  }
+  const inner = PAREN_CODE_RE.exec(raw)?.[1]
+  if (inner && Object.prototype.hasOwnProperty.call(MISSING_FACT_BY_CODE, inner)) {
+    return MISSING_FACT_BY_CODE[inner]!
+  }
+  const isTenancy = oracleId === 'tenancy_canary'
+  for (const [slot, keys] of REASON_FALLBACK_SLOTS) {
+    if (isTenancy && slot === 'before_after_readback' && (raw.includes('afterreadexchange') && !raw.includes('beforereadexchange'))) continue
+    if (keys.some(k => raw.includes(k))) return slot
+  }
+  return null
+}
+
+/** Single authoritative 1-sentence recovery hint for any typed `MissingFactSlot`. */
+export function describeMissingFactRecovery(slot: MissingFactSlot): string {
+  return MISSING_FACT_RECOVERY[slot]
+}
+
+const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
+const isAnonActor = (s: string | null | undefined): boolean => { const v = norm(s); return v === '' || v === 'anon' || v === 'anonymous' }
+
+function parseJsonSafe(raw: string | null | undefined): unknown {
+  if (!raw) return undefined
+  const t = raw.trim()
+  if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
+  try { return JSON.parse(t) } catch { return undefined }
+}
+
+/** Convert immutable `HostFactLog` entries into `RecordedRequestExchange[]` enriched with derived credential lineage. */
+export function buildRecordedExchangesFromFactLog(
+  factLog: HostFactLog,
+  provenance?: CredentialProvenanceStore | null,
+): RecordedRequestExchange[] {
+  const out: RecordedRequestExchange[] = []
+  for (const fact of factLog.orderedExchanges()) {
+    const resolved = provenance?.resolveFactActorProvenance({
+      actorPersona: fact.actor,
+      actorTenant: fact.actorTenant,
+      actorRole: fact.actorRole,
+      consumedCapabilities: fact.consumedCapabilities ?? (fact.consumedCapabilityId ? [fact.consumedCapabilityId] : undefined),
+      injectedRequestDigests: fact.injectedRequestDigests,
+    })
+    const persona = resolved?.effectivePersona ?? fact.actor ?? undefined
+    const reqJson = parseJsonSafe(fact.rawRequestBody)
+    const respJson = parseJsonSafe(fact.rawResponseBody)
+    out.push({
+      exchangeId: fact.exchangeId,
+      origin: fact.origin,
+      method: fact.method,
+      pathAndQuery: fact.pathAndQuery,
+      ...(persona ? { persona } : {}),
+      status: fact.status ?? 0,
+      requestHeaders: { ...fact.requestHeaders },
+      ...(fact.rawRequestBody !== null ? { requestBody: fact.rawRequestBody } : {}),
+      ...(reqJson !== undefined ? { requestJson: reqJson } : {}),
+      responseHeaders: { ...fact.responseHeaders },
+      ...(fact.rawResponseBody !== null ? { responseBody: fact.rawResponseBody } : {}),
+      ...(respJson !== undefined ? { responseJson: respJson } : {}),
+      timestampMs: fact.timestampMs ?? fact.startedAt ?? fact.seq,
+    })
+  }
+  return out
+}
+
+/** Enrich existing `RecordedRequestExchange[]` with derived credential lineage (never mutates inputs). */
+function enrichRecordedExchangesWithProvenance(
+  exchanges: readonly RecordedRequestExchange[],
+  provenance?: CredentialProvenanceStore | null,
+  personas?: ReadonlyMap<string, ResolvedPersona>,
+): { exchanges: RecordedRequestExchange[]; personas: Map<string, ResolvedPersona> } {
+  const mergedPersonas = new Map<string, ResolvedPersona>(personas ?? [])
+  if (!provenance || provenance.size === 0) {
+    return { exchanges: [...exchanges], personas: mergedPersonas }
+  }
+  const enriched = exchanges.map(ex => {
+    const rawCap = (ex as { readonly consumedCapabilities?: readonly string[] }).consumedCapabilities
+    const rawCredId = (ex as { readonly derivedCredentialId?: string }).derivedCredentialId
+    const headerCaps = Object.values(ex.requestHeaders ?? {}).filter(v => typeof v === 'string' && v.startsWith('cap:'))
+    const resolved = provenance.resolveFactActorProvenance({
+      actorPersona: ex.persona ?? null,
+      consumedCapabilities: [...(rawCap ?? []), ...headerCaps],
+      derivedCredentialId: rawCredId ?? null,
+    })
+    if (!resolved.effectivePersona) return ex
+    if (!mergedPersonas.has(resolved.effectivePersona) && resolved.lineage) {
+      mergedPersonas.set(resolved.effectivePersona, {
+        handle: resolved.effectivePersona,
+        authKind: 'bearer',
+        ...(resolved.effectiveTenant ? { tenantRef: resolved.effectiveTenant } : {}),
+        ...(resolved.effectiveRole ? { privilege: resolved.effectiveRole as ResolvedPersona['privilege'] } : {}),
+      } as ResolvedPersona)
+    }
+    return ex.persona && !isAnonActor(ex.persona) ? ex : { ...ex, persona: resolved.effectivePersona }
+  })
+  return { exchanges: enriched, personas: mergedPersonas }
+}
+
+/** Build a `HostFactLog` from `RecordedRequestExchange[]` when caller did not already supply one. */
+export function buildFactLogFromRecordedExchanges(
+  exchanges: readonly RecordedRequestExchange[],
+  personas?: ReadonlyMap<string, ResolvedPersona>,
+  signingKey?: string,
+): HostFactLog {
+  const factLog = new HostFactLog(signingKey ? { signingKey } : {})
+  for (let i = 0; i < exchanges.length; i += 1) {
+    const ex = exchanges[i]!
+    const pRec = ex.persona ? personas?.get(ex.persona) : undefined
+    factLog.recordExchange({
+      seq: i + 1,
+      exchangeId: ex.exchangeId,
+      origin: ex.origin,
+      method: ex.method,
+      pathAndQuery: ex.pathAndQuery,
+      status: ex.status,
+      requestHeaders: ex.requestHeaders ?? {},
+      rawRequestBody: ex.requestBody ?? (ex.requestJson !== undefined ? JSON.stringify(ex.requestJson) : null),
+      responseHeaders: ex.responseHeaders ?? {},
+      rawResponseBody: ex.responseBody ?? (ex.responseJson !== undefined ? JSON.stringify(ex.responseJson) : null),
+      actor: ex.persona ?? null,
+      ...(pRec?.tenantRef ? { actorTenant: pRec.tenantRef } : {}),
+      ...(pRec?.privilege ? { actorRole: pRec.privilege as HostExchangeFact['actorRole'] } : {}),
+      timestampMs: ex.timestampMs ?? (i + 1) * 10,
+      startedAt: ex.timestampMs ?? (i + 1) * 10,
+    })
+  }
+  return factLog
+}
+
+function receiptRowFromSingleHop(receipt: ProofReceipt, res: TerminalOracleResult): ReplayProofReceiptRow | undefined {
+  if (!res.singleHop) return undefined
+  return {
+    receipt: {
+      vulnClass: receipt.vulnClass,
+      target: receipt.target,
+      exchangeIds: [...receipt.exchangeIds],
+      oobEventIds: [...receipt.oobEventIds],
+      browserTraceIds: [...receipt.browserTraceIds],
+      claimedDelta: receipt.claimedDelta,
+    },
+    verification: {
+      confirmed: res.singleHop.confirmed,
+      vulnClass: res.singleHop.vulnClass,
+      rule: res.singleHop.rule,
+      reason: res.singleHop.reason,
+      observed: res.singleHop.observed,
+      expected: res.singleHop.expected,
+    },
+  }
+}
+
+function factCarriesToken(fact: HostExchangeFact, token: string): boolean {
+  if (!token) return false
+  if (fact.pathAndQuery.includes(token)) return true
+  if (fact.rawRequestBody && fact.rawRequestBody.includes(token)) return true
+  if (fact.carrierText && fact.carrierText.includes(token)) return true
+  return Object.values(fact.requestHeaders).some(v => typeof v === 'string' && v.includes(token))
+}
+
+function inferClassFromTranscript(
+  factLog: HostFactLog,
+  exchanges: readonly RecordedRequestExchange[],
+  personas: ReadonlyMap<string, ResolvedPersona>,
+  input: AdjudicateTranscriptInput,
+): AdjudicatorBugClass {
+  if (input.bugClass && input.bugClass !== 'auto') return input.bugClass
+  if (input.oracleHint === 'tenancy_canary') return 'authz_tenancy'
+  if (input.oracleHint === 'intra_tenant_rbac_bfla') return 'authz_rbac'
+  const hint = norm(input.vulnClassHint)
+  if (hint) {
+    if (hint.includes('ssrf') || hint.includes('xxe') || hint.includes('oob') || hint.includes('oast')) return 'ssrf_oast'
+    if (hint.includes('xss') || hint.includes('dom') || hint.includes('markup')) return 'xss_dom'
+    if (hint.includes('redirect')) return 'open_redirect'
+    if (hint.includes('race') || hint.includes('economic') || hint.includes('double_spend') || hint.includes('conservation')) return 'race_state'
+    if (hint.includes('sqli') || hint.includes('ssti') || hint.includes('cmdi') || hint.includes('traversal') || hint.includes('lfi') || hint.includes('injection')) return 'injection_file_read'
+    if (hint.includes('missing_auth') || hint.includes('unauth')) return 'authz_anon'
+    if (hint.includes('bfla') || hint.includes('rbac') || hint.includes('privilege')) return 'authz_rbac'
+    if (hint.includes('tenant') || hint.includes('bola') || hint.includes('idor')) return 'authz_tenancy'
+  }
+  if (factLog.listOobEvents().some(e => e.delivered && Boolean(e.token))) return 'ssrf_oast'
+  if (factLog.listBrowserTraces().some(t => (t.sinks ?? []).length > 0)) return 'xss_dom'
+  const ordered = factLog.orderedExchanges()
+  const termFact = (input.terminalExchangeId ? factLog.getExchange(input.terminalExchangeId) : undefined) ?? ordered[ordered.length - 1]
+  if (termFact?.raceBatchId) return 'race_state'
+  if (termFact && typeof termFact.status === 'number' && termFact.status >= 300 && termFact.status < 400 && termFact.hostRedirectCanary) {
+    return 'open_redirect'
+  }
+  const sec = selectSecondaryTenancyOracle(exchanges, personas, input.terminalExchangeId, input.hostMintLedger)
+  if (sec === 'tenancy_canary') return 'authz_tenancy'
+  if (sec === 'intra_tenant_rbac_bfla') return 'authz_rbac'
+  if (termFact && isAnonActor(termFact.actor)) return 'authz_anon'
+  return 'authz_tenancy'
+}
+
+/**
+ * Pure synchronous transcript adjudicator over `HostFactLog` + `createKernel()`.
+ * Zero I/O, zero worker prose trust, zero SDK claim calls required (`0` `claims_missing`).
+ */
+export function adjudicateTranscript(input: AdjudicateTranscriptInput): TranscriptAdjudicationOutcome {
+  const kernel = input.kernel ?? createKernel()
+  const hydratedFactLog = input.factLog
+    ?? (input.hostTranscript ? HostFactLog.fromTranscript(input.hostTranscript, { ...(input.runId ? { runId: input.runId } : {}), ...(input.policyContext?.signingKey ? { signingKey: input.policyContext.signingKey } : {}) }) : null)
+  const baseExchanges = input.recordedExchanges && input.recordedExchanges.length > 0
+    ? input.recordedExchanges
+    : (hydratedFactLog ? buildRecordedExchangesFromFactLog(hydratedFactLog, input.credentialProvenance) : [])
+  const { exchanges, personas } = enrichRecordedExchangesWithProvenance(baseExchanges, input.credentialProvenance, input.personas)
+  const factLog = hydratedFactLog ?? buildFactLogFromRecordedExchanges(exchanges, personas, input.policyContext?.signingKey)
+  const ordered = factLog.orderedExchanges()
+  const termFact = (input.terminalExchangeId ? factLog.getExchange(input.terminalExchangeId) : undefined) ?? ordered[ordered.length - 1]
+  const decodedTerm = termFact
+    ? decodeProtocolRequest({ origin: termFact.origin, method: termFact.method, path: termFact.pathAndQuery, headers: termFact.requestHeaders, ...(termFact.rawRequestBody !== null ? { body: termFact.rawRequestBody } : {}) })
+    : null
+  const transport: ProtocolTransport | 'unknown' = decodedTerm?.transport ?? 'unknown'
+  const operationKey = decodedTerm?.operationKey ?? null
+  const policy: TerminalOraclePolicyContext = input.policyContext ?? {}
+
+  const bugClass = inferClassFromTranscript(factLog, exchanges, personas, input)
+
+  // 1) Cross-tenant / Intra-tenant RBAC across ALL 6 protocols (REST, GraphQL, tRPC, Next-Action, JSON-RPC, WS/form)
+  if (bugClass === 'authz_tenancy' || bugClass === 'authz_rbac') {
+    const targetOracle: LiveTenancyOracleId = bugClass === 'authz_tenancy' ? 'tenancy_canary' : 'intra_tenant_rbac_bfla'
+    const out = evaluateLiveTenancyOrRbac({
+      oracle: targetOracle,
+      ...(input.mode ? { mode: input.mode } : {}),
+      recordedExchanges: exchanges,
+      personas,
+      ...(input.terminalExchangeId ? { terminalExchangeId: input.terminalExchangeId } : {}),
+      ...(input.ownerExchangeId ? { ownerExchangeId: input.ownerExchangeId } : {}),
+      ...(input.controlExchangeId ? { controlExchangeId: input.controlExchangeId } : {}),
+      ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}),
+      ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
+    })
+    const missingFact = out.confirmed ? null : classifyMissingFactSlot(out.oracleId, out.rejectedBy, out.reason)
+    return {
+      confirmed: out.confirmed,
+      adjudicatorPath: out.oracleId,
+      oracleId: out.oracleId,
+      vulnClass: out.vulnClass,
+      transport,
+      operationKey: out.operationKey ?? operationKey,
+      reason: out.reason,
+      rejectedBy: out.rejectedBy,
+      missingFact,
+      ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}),
+      exchangeIds: out.exchangeIds,
+      oobEventIds: [],
+      browserTraceIds: [],
+      ...(out.receiptRow ? { receiptRow: out.receiptRow } : {}),
+      evidence: { ...out.evidence, adjudicator: 'host_transcript_adjudicator' },
+    }
+  }
+
+  // 2) SSRF / XXE / OAST — HMAC-signed HostOobCallbackFact + unique request-side carrier exchange
+  if (bugClass === 'ssrf_oast') {
+    const delivered = factLog.listOobEvents().filter(e => e.delivered && Boolean(e.token))
+    if (delivered.length === 0) {
+      return {
+        confirmed: false, adjudicatorPath: 'single_hop_kernel', oracleId: 'oob', vulnClass: input.vulnClassHint ?? 'ssrf',
+        transport, operationKey, reason: 'No delivered host-signed OOB callback observed in HostFactLog.',
+        rejectedBy: 'oast_callback', missingFact: 'oast_callback', recoveryHint: describeMissingFactRecovery('oast_callback'),
+        exchangeIds: [], oobEventIds: [], browserTraceIds: [], evidence: { adjudicator: 'host_transcript_adjudicator' },
+      }
+    }
+    const ev = delivered[delivered.length - 1]!
+    const carrier = ordered.find(f => factCarriesToken(f, ev.token!)) ?? termFact
+    if (!carrier) {
+      return {
+        confirmed: false, adjudicatorPath: 'single_hop_kernel', oracleId: 'oob', vulnClass: input.vulnClassHint ?? 'ssrf',
+        transport, operationKey, reason: 'No request exchange carrying the delivered OOB token was recorded in HostFactLog.',
+        rejectedBy: 'oast_callback', missingFact: 'oast_callback', recoveryHint: describeMissingFactRecovery('oast_callback'),
+        exchangeIds: [], oobEventIds: [ev.id], browserTraceIds: [], evidence: { adjudicator: 'host_transcript_adjudicator' },
+      }
+    }
+    const receipt: ProofReceipt = {
+      vulnClass: input.vulnClassHint?.trim() || 'ssrf',
+      target: { origin: carrier.origin, method: carrier.method, pathAndQuery: carrier.pathAndQuery },
+      exchangeIds: [carrier.exchangeId],
+      oobEventIds: [ev.id],
+      browserTraceIds: [],
+      claimedDelta: `Delivered host-signed OOB callback ${ev.id} correlated to request exchange ${carrier.exchangeId}.`,
+    }
+    const res = kernel.evaluateTerminalOracle(factLog, { kind: 'single_hop', receipt }, policy)
+    const row = receiptRowFromSingleHop(receipt, res)
+    return {
+      confirmed: res.confirmed, adjudicatorPath: 'single_hop_kernel', oracleId: res.familyOrRule, vulnClass: receipt.vulnClass,
+      transport, operationKey, reason: res.reason, rejectedBy: res.confirmed ? null : res.familyOrRule,
+      missingFact: res.confirmed ? null : 'oast_callback',
+      exchangeIds: receipt.exchangeIds, oobEventIds: receipt.oobEventIds, browserTraceIds: [],
+      ...(row ? { receiptRow: row } : {}),
+      evidence: { adjudicator: 'host_transcript_adjudicator', oobEventId: ev.id, carrierExchangeId: carrier.exchangeId },
+    }
+  }
+
+  // 3) Stored / Reflected / DOM XSS — host-recorded BrowserTrace with executed sink/sentinel
+  if (bugClass === 'xss_dom') {
+    const traces = factLog.listBrowserTraces().filter(t => (t.sinks ?? []).length > 0)
+    if (traces.length === 0) {
+      return {
+        confirmed: false, adjudicatorPath: 'single_hop_kernel', oracleId: 'browser', vulnClass: input.vulnClassHint ?? 'xss_stored',
+        transport, operationKey, reason: 'No host-recorded browser trace with executed DOM sink/sentinel observed.',
+        rejectedBy: 'browser_execution_witness', missingFact: 'browser_execution_witness', recoveryHint: describeMissingFactRecovery('browser_execution_witness'),
+        exchangeIds: termFact ? [termFact.exchangeId] : [], oobEventIds: [], browserTraceIds: [], evidence: { adjudicator: 'host_transcript_adjudicator' },
+      }
+    }
+    const trace = traces[traces.length - 1]!
+    const origin = termFact?.origin || trace.origin || 'http://127.0.0.1'
+    const pathAndQuery = termFact?.pathAndQuery || '/'
+    const rawHint = norm(input.vulnClassHint)
+    const browserVulnClass = rawHint && (rawHint.startsWith('dom_') || rawHint.startsWith('browser_') || rawHint.startsWith('postmessage')) ? rawHint : 'dom_xss'
+    const receipt: ProofReceipt = {
+      vulnClass: browserVulnClass,
+      target: { origin, method: termFact?.method ?? 'GET', pathAndQuery },
+      exchangeIds: termFact ? [termFact.exchangeId] : [],
+      oobEventIds: [],
+      browserTraceIds: [trace.id],
+      claimedDelta: `Host browser trace ${trace.id} recorded DOM sink execution (${(trace.sinks ?? []).slice(0, 3).join(', ')}).`,
+    }
+    const res = kernel.evaluateTerminalOracle(factLog, { kind: 'single_hop', receipt }, policy)
+    const row = receiptRowFromSingleHop(receipt, res)
+    return {
+      confirmed: res.confirmed, adjudicatorPath: 'single_hop_kernel', oracleId: res.familyOrRule, vulnClass: receipt.vulnClass,
+      transport, operationKey, reason: res.reason, rejectedBy: res.confirmed ? null : res.familyOrRule,
+      missingFact: res.confirmed ? null : 'browser_execution_witness',
+      exchangeIds: receipt.exchangeIds, oobEventIds: [], browserTraceIds: [trace.id],
+      ...(row ? { receiptRow: row } : {}),
+      evidence: { adjudicator: 'host_transcript_adjudicator', browserTraceId: trace.id },
+    }
+  }
+
+  // 4) Races / State Conservation — raceBatchId + bracketing readbacks -> v8_family economic_conservation
+  if (bugClass === 'race_state') {
+    const raceSteps = ordered.filter(f => Boolean(f.raceBatchId))
+    const actions = raceSteps.length > 0 ? raceSteps : (termFact ? [termFact] : [])
+    const firstSeq = actions[0]?.seq ?? 0
+    const lastSeq = actions[actions.length - 1]?.seq ?? firstSeq
+    const baseline = [...ordered].reverse().find(f => f.seq < firstSeq && f.method === 'GET' && typeof f.status === 'number' && f.status >= 200 && f.status < 300)
+    const finalRb = ordered.find(f => f.seq > lastSeq && f.method === 'GET' && typeof f.status === 'number' && f.status >= 200 && f.status < 300)
+    const rawInput: Record<string, unknown> = {
+      ...(baseline ? { baselineReadbackExchangeId: baseline.exchangeId } : {}),
+      ...(finalRb ? { finalReadbackExchangeId: finalRb.exchangeId } : {}),
+      actionExchangeIds: actions.map(a => a.exchangeId),
+    }
+    const res = kernel.evaluateTerminalOracle(factLog, { kind: 'v8_family', family: 'economic_conservation', rawInput }, policy)
+    const missingFact = res.confirmed ? null : 'economic_conservation_readback'
+    return {
+      confirmed: res.confirmed, adjudicatorPath: 'v8_family_kernel', oracleId: 'economic_conservation',
+      vulnClass: input.vulnClassHint?.trim() || 'economic_conservation', transport, operationKey,
+      reason: res.reason, rejectedBy: res.confirmed ? null : 'economic_conservation', missingFact,
+      ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}),
+      exchangeIds: [...new Set([baseline?.exchangeId, ...actions.map(a => a.exchangeId), finalRb?.exchangeId].filter((x): x is string => Boolean(x)))],
+      oobEventIds: [], browserTraceIds: [],
+      evidence: { adjudicator: 'host_transcript_adjudicator', raceActionCount: actions.length },
+    }
+  }
+
+  // 5) Open Redirect (3xx), Authz-Anon / Denial-Differential, & Injection / File-Read -> single_hop kernel ProofReceipt
+  if (!termFact) {
+    return {
+      confirmed: false, adjudicatorPath: 'none', oracleId: 'none', vulnClass: input.vulnClassHint ?? 'broken_access_control',
+      transport, operationKey, reason: 'No host exchanges recorded in HostFactLog.',
+      rejectedBy: 'no_recorded_exchanges', missingFact: null,
+      exchangeIds: [], oobEventIds: [], browserTraceIds: [], evidence: { adjudicator: 'host_transcript_adjudicator' },
+    }
+  }
+  const explicitCtrl = input.controlExchangeId ? factLog.getExchange(input.controlExchangeId) : undefined
+  const inferredCtrl = explicitCtrl
+    ?? ordered.find(f => f.exchangeId !== termFact.exchangeId && f.arm === 'control' && norm(f.origin) === norm(termFact.origin))
+    ?? ordered.find(f => f.exchangeId !== termFact.exchangeId && norm(f.origin) === norm(termFact.origin) && f.method === termFact.method)
+  const citedIds = inferredCtrl ? [inferredCtrl.exchangeId, termFact.exchangeId] : [termFact.exchangeId]
+  const armOverrides = new Map<string, ImpactStep['arm']>([[termFact.exchangeId, 'probe']])
+  if (inferredCtrl) armOverrides.set(inferredCtrl.exchangeId, 'control')
+
+  const vulnClass = input.vulnClassHint?.trim()
+    || (bugClass === 'open_redirect' ? 'open_redirect' : bugClass === 'authz_anon' ? 'missing_authentication' : 'sqli')
+  const receipt: ProofReceipt = {
+    vulnClass,
+    target: { origin: termFact.origin, method: termFact.method, pathAndQuery: termFact.pathAndQuery },
+    exchangeIds: citedIds,
+    oobEventIds: [],
+    browserTraceIds: [],
+    claimedDelta: `Host-adjudicated ${vulnClass} differential on ${termFact.method} ${termFact.pathAndQuery} (status ${termFact.status ?? 'null'}).`,
+    ...(bugClass === 'authz_anon' ? { expectControlDenied: true } : {}),
+  }
+  const res = kernel.evaluateTerminalOracle(factLog, { kind: 'single_hop', receipt, armOverrides }, policy)
+  const row = receiptRowFromSingleHop(receipt, res)
+  const missingFact = res.confirmed ? null : classifyMissingFactSlot(res.familyOrRule, res.singleHop?.failureCode ?? res.familyOrRule, res.reason)
+  return {
+    confirmed: res.confirmed, adjudicatorPath: 'single_hop_kernel', oracleId: res.familyOrRule, vulnClass,
+    transport, operationKey, reason: res.reason, rejectedBy: res.confirmed ? null : (res.singleHop?.failureCode ?? res.familyOrRule),
+    missingFact, ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}),
+    exchangeIds: citedIds, oobEventIds: [], browserTraceIds: [],
+    ...(row ? { receiptRow: row } : {}),
+    evidence: { adjudicator: 'host_transcript_adjudicator', status: termFact.status ?? 0 },
+  }
+}
+
+/**
+ * Execute a declarative `ExperimentPlan` through the brokered transport (shared by `--no-llm` and
+ * agentic), replay cleanly `2×` on first-pass confirmation, and return the kernel-adjudicated verdict.
+ */
+export async function executeExperimentPlan(params: {
+  readonly plan: ExperimentPlan
+  readonly transport: ExperimentBrokerTransport
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly credentialProvenance?: CredentialProvenanceStore | null
+  readonly policyContext?: TerminalOraclePolicyContext
+  readonly kernel?: BoundKernel
+}): Promise<TranscriptAdjudicationOutcome> {
+  const { plan, transport, personas } = params
+  const replayCount = Math.max(1, Math.min(3, Math.floor(plan.replayCount ?? 2)))
+  const runOnce = async (): Promise<TranscriptAdjudicationOutcome> => {
+    const factLog = new HostFactLog(params.policyContext?.signingKey ? { signingKey: params.policyContext.signingKey } : {})
+    let terminalExchangeId: string | undefined
+    let ownerExchangeId: string | undefined
+    let controlExchangeId: string | undefined
+
+    for (const arm of plan.arms) {
+      const resolvedProv = arm.derivedCredentialId ? params.credentialProvenance?.resolveLineage(arm.derivedCredentialId) : null
+      const effectivePersona = arm.principalId ?? resolvedProv?.rootPersona ?? null
+      const pRec = effectivePersona ? personas.get(effectivePersona) : undefined
+      const factArm: ImpactStep['arm'] = arm.role === 'anon_control' || arm.role === 'denied_control' || arm.role === 'privileged_control' || arm.role === 'before_readback' || arm.role === 'after_readback'
+        ? 'control'
+        : arm.role === 'victim_setup' ? 'setup' : 'probe'
+
+      if (arm.role === 'race_burst' && transport.sendRace) {
+        const batchId = `race_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+        const burst = await transport.sendRace(arm)
+        for (const r of burst) {
+          factLog.recordExchange({
+            exchangeId: r.exchangeId, origin: arm.origin, method: arm.method, pathAndQuery: arm.path,
+            status: r.status, requestHeaders: arm.headers ?? {}, rawRequestBody: arm.body ?? null,
+            responseHeaders: r.headers ?? {}, rawResponseBody: r.body ?? (r.json !== undefined ? JSON.stringify(r.json) : null),
+            actor: effectivePersona, ...(pRec?.tenantRef ? { actorTenant: pRec.tenantRef } : {}),
+            ...(pRec?.privilege ? { actorRole: pRec.privilege as HostExchangeFact['actorRole'] } : {}),
+            arm: 'probe', raceBatchId: batchId,
+          })
+          terminalExchangeId = r.exchangeId
+        }
+        continue
+      }
+
+      const res = await transport.sendHttp(arm)
+      factLog.recordExchange({
+        exchangeId: res.exchangeId, origin: arm.origin, method: arm.method, pathAndQuery: arm.path,
+        status: res.status, requestHeaders: arm.headers ?? {}, rawRequestBody: arm.body ?? null,
+        responseHeaders: res.headers ?? {}, rawResponseBody: res.body ?? (res.json !== undefined ? JSON.stringify(res.json) : null),
+        actor: effectivePersona, ...(pRec?.tenantRef ? { actorTenant: pRec.tenantRef } : {}),
+        ...(pRec?.privilege ? { actorRole: pRec.privilege as HostExchangeFact['actorRole'] } : {}),
+        arm: factArm,
+        ...(arm.derivedCredentialId ? { consumedCapabilities: [arm.derivedCredentialId] } : {}),
+      })
+      if (arm.role === 'probe' || arm.role === 'oast_inject') terminalExchangeId = res.exchangeId
+      if (arm.role === 'victim_setup' || arm.role === 'privileged_control') ownerExchangeId = res.exchangeId
+      if (arm.role === 'anon_control' || arm.role === 'denied_control') controlExchangeId = res.exchangeId
+    }
+
+    return adjudicateTranscript({
+      bugClass: plan.bugClass,
+      ...(plan.mode ? { mode: plan.mode } : {}),
+      ...(plan.vulnClassHint ? { vulnClassHint: plan.vulnClassHint } : {}),
+      factLog,
+      personas,
+      ...(terminalExchangeId ? { terminalExchangeId } : {}),
+      ...(ownerExchangeId ? { ownerExchangeId } : {}),
+      ...(controlExchangeId ? { controlExchangeId } : {}),
+      ...(plan.hostMintLedger ? { hostMintLedger: plan.hostMintLedger } : {}),
+      ...(plan.hostRolePremises ? { hostRolePremises: plan.hostRolePremises } : {}),
+      credentialProvenance: params.credentialProvenance ?? null,
+      ...(params.policyContext ? { policyContext: params.policyContext } : {}),
+      ...(params.kernel ? { kernel: params.kernel } : {}),
+    })
+  }
+
+  let verifiedPasses = 0
+  let lastOutcome = await runOnce()
+  if (!lastOutcome.confirmed) return { ...lastOutcome, replayVerifiedCount: 0 }
+  verifiedPasses = 1
+  for (let pass = 2; pass <= replayCount; pass += 1) {
+    const replayOutcome = await runOnce()
+    if (!replayOutcome.confirmed) {
+      return {
+        ...replayOutcome,
+        confirmed: false,
+        reason: `Clean replay pass ${pass}/${replayCount} did not reproduce (${replayOutcome.reason}).`,
+        replayVerifiedCount: verifiedPasses,
+      }
+    }
+    verifiedPasses += 1
+    lastOutcome = replayOutcome
+  }
+  return { ...lastOutcome, replayVerifiedCount: verifiedPasses }
+}
+
+/** True when an exchange represents a semantically usable terminal for direct adjudication (supports 2xx, 3xx, and denial-differential terminals). */
+export function isAdjudicableTerminalStatus(input: {
+  readonly method: string
+  readonly path: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly body?: unknown
+  readonly status: number
+  readonly responseHeaders?: Readonly<Record<string, string>>
+  readonly responseBody?: string
+  readonly responseJson?: unknown
+  readonly allowDenialDifferential?: boolean
+}): boolean {
+  if (input.status >= 300 && input.status < 400) return true
+  if (input.status >= 200 && input.status < 300) {
+    if (input.responseBody === undefined && input.responseJson === undefined) return true
+    const req = decodeProtocolRequest({ method: input.method, path: input.path, ...(input.headers ? { headers: input.headers } : {}), ...(input.body !== undefined ? { body: input.body } : {}) })
+    const res = decodeProtocolResponse(req, { status: input.status, ...(input.responseHeaders ? { headers: input.responseHeaders } : {}), ...(input.responseBody !== undefined ? { body: input.responseBody } : {}), ...(input.responseJson !== undefined ? { json: input.responseJson } : {}) })
+    return res.outcome !== 'denied' || input.allowDenialDifferential === true
+  }
+  return input.allowDenialDifferential === true && (input.status === 401 || input.status === 403 || input.status === 404)
+}
