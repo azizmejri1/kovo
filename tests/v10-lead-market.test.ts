@@ -388,7 +388,7 @@ test('4: OPTION7_PI_TOOLS exposes mint_canary, check_canary, browser_verify, and
       submitVerifyScript: async () => ({ confirmed: true, reason: 'HostFactLog + TerminalOracleRegistry confirmed OOB SSRF', findingId: 'finding_v10_oob' }),
     },
     turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
-      const last = req.messages[req.messages.length - 1]
+      const last = req.messages.findLast(m => m.role === 'tool') // the live run context (confirmed digest) rides in a trailing ephemeral user message
       if (last?.role === 'tool') {
         try { observedToolPayloads.push(JSON.parse(last.content) as Record<string, unknown>) } catch { /* ignore */ }
       }
