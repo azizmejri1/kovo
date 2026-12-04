@@ -63,8 +63,7 @@ export function matchesRunStatusFilter(
 
 /**
  * Mode badge tone + long label for a run. Self-contained (evaluated in isolation by
- * `tests/ux-rail-opt1.test.ts`); mirrors `runModeMeta[runModeOf(run)]` `scanLabel` / `tone`,
- * which `tests/ui-bucket-b2-telemetry-workers.test.ts` checks for parity.
+ * `tests/ux-rail-opt1.test.ts`); mirrors `runModeMeta[runModeOf(run)]` `scanLabel` / `tone`.
  */
 export function scanModeBadgeInfo(
   run: { capabilityTier: CapabilityTier; approvalPolicy: ApprovalPolicy },

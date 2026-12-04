@@ -181,12 +181,6 @@ EXCLUDE_SPECS=(
 
   # ui-broken: tests/ui suites already failing on main before the Move 2a eviction (they were excluded and
   # never ran in CI). Kept out of --ui-only so e2e-ui stays green; fix and drop the entry to enable.
-  "ui-broken|tests/ui/ui-bucket-b1-state-settings.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
-  "ui-broken|tests/ui/ui-bucket-b2-telemetry-workers.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
-  "ui-broken|tests/ui/ui-bucket-b3-findings-proof.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
-  "ui-broken|tests/ui/ui-wave2a-palette-rail-micro.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
-  "ui-broken|tests/ui/ui-wave2b-create-inventory.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
-  "ui-broken|tests/ui/ui-wave2c-resizer-graph.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
   "ui-broken|tests/ui/e2e-findings-ux.test.ts|pre-existing on main: 'footer: Copy fix prompt' case fails (12/13 pass); per-case quarantine needs the QUARANTINE.json lease"
 
   # golden-e2e-slow: 50s golden multi-hop E2E (run explicitly with `node --test tests/v8-seam1-golden-e2e.test.ts`;

@@ -98,7 +98,8 @@ test('t2-ui-tier: UI_TIER_PINNED and ui-broken entries are live suites', () => {
 
 test('t2-ui-tier: every tests/ui suite is a real Playwright suite', () => {
   const ui = listTests('tests/ui')
-  assert.ok(ui.length >= 20, `expected >=20 tests/ui Playwright suites, got ${ui.length}`)
+  // 18 after Test-Suite Tune-Up 2 retired the 6 never-run ui-bucket-b*/ui-wave2* suites (static .tsx imports).
+  assert.ok(ui.length >= 18, `expected >=18 tests/ui Playwright suites, got ${ui.length}`)
   const notPlaywright = ui.filter(f => !looksLikePlaywrightSuite(readFileSync(join(REPO_ROOT, f), 'utf8')))
   assert.deepEqual(notPlaywright, [], `non-Playwright suites in tests/ui (move them back to tests/): ${notPlaywright.join(', ')}`)
 })

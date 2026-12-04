@@ -27,14 +27,14 @@ import {
 import type { AgentScenario } from "./agent-prompts.ts"
 
 /**
- * Coordinator-chat / capture-model LLM turn (`agentTurn`).
+ * Coordinator-chat / planner LLM turn (`agentTurn`).
  *
  * This is the only LLM session runner left in the host process: every live investigation runs in
  * the v9 Option 7 engine (`src/server/engine/**`), so the v5–v8 host-side worker session loop
  * (settlement, early exit, spec submission tracking, wall-clock rotation, worker tool surface) was
  * deleted in KILL-DEAD-ENGINE Tier A. `agentTurn` keeps the durable pi-durable transcript at
  * `<directory>/agent-sessions/<sessionId>.sqlite`, multi-profile failover, live (H-8) secret
- * scrubbing, and the optional offline `derive_evidence` tool used by `scripts/capture-model.ts`.
+ * scrubbing, and the optional offline `derive_evidence` tool (callers pass `derive`).
  */
 
 export {
@@ -74,7 +74,7 @@ export interface AgentTurnJob {
   thinkingLevel?: ThinkingLevel
   roleAffinity?: RoleAffinity
   secrets?: SecretSource
-  /** Offline evidence derivation (`derive_evidence` tool); only `scripts/capture-model.ts` passes this. */
+  /** Offline evidence derivation (`derive_evidence` tool); omitted by production callers. */
   derive?: (command: string, signal: AbortSignal) => Promise<string>
   record?: CallRecorder
   beforeCall?: () => void

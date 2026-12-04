@@ -54,6 +54,6 @@ before adding a view, an inspector or a cross-link.
 - In Playwright scripts, intercept every non-GET request (`context.route('**/*', …)`), fulfil it with a
   mock, and assert the payload. Never let approve, resume, consent, retest, cancel or message reach a
   real server.
-- The e2e specs that drive this page are `tests/guardian-v2.spec.ts` and `tests/guardian-v4.spec.ts`,
-  with helpers in `tests/browser-flows.ts` (`openScopeReview`, `saveScope`, `openView`). Specs that need
-  worker containers fail without Docker. That happens with the old page too.
+- The Playwright suites that drive this page live in `tests/ui/` (for example
+  `tests/ui/ui-polish-run-workbench.test.ts` and `tests/ui/e2e-ui-journeys.test.ts`); run them with
+  `npm run test:e2e`.

@@ -220,28 +220,8 @@ else
   run_node "v4 tiered E2E matrix (322)" 3600 tests/v4-e2e-tiers.test.ts
   run_node "realistic-bench harness" 1800 benchmarks/realistic-bench/tests/
 
-  SUITES=$((SUITES + 1))
-  echo "== Playwright UI E2E (v2, v4, v5 board)"
-  if timeout 1800 npx playwright test tests/guardian-v2.spec.ts tests/guardian-v4.spec.ts tests/guardian-v5-board.spec.ts >"$TMP/playwright.log" 2>&1; then
-    p="$(grep -oE '[0-9]+ passed' "$TMP/playwright.log" | tail -1 | awk '{print $1}')"
-    f="$(grep -oE '[0-9]+ failed' "$TMP/playwright.log" | tail -1 | awk '{print $1}')"
-    s="$(grep -oE '[0-9]+ skipped' "$TMP/playwright.log" | tail -1 | awk '{print $1}')"
-    TOTAL=$((TOTAL + ${p:-0} + ${f:-0} + ${s:-0}))
-    PASS=$((PASS + ${p:-0})); FAIL=$((FAIL + ${f:-0})); SKIP=$((SKIP + ${s:-0}))
-    if [[ "${f:-0}" -ne 0 || "${s:-0}" -ne 0 ]]; then
-      GATE_FAIL=1
-      record_row "Playwright UI E2E" "$(( ${p:-0} + ${f:-0} + ${s:-0} ))" "${p:-0}" "${f:-0}" "${s:-0}" "FAIL"
-      tail -20 "$TMP/playwright.log"
-    else
-      record_row "Playwright UI E2E" "${p:-0}" "${p:-0}" "0" "0" "pass"
-    fi
-  else
-    GATE_FAIL=1
-    grep -E '[0-9]+ (passed|failed|flaky)' "$TMP/playwright.log" | tail -2
-    tail -25 "$TMP/playwright.log"
-    echo "-- FAILED: Playwright (log: $TMP/playwright.log)" >&2
-    record_row "Playwright UI E2E" "-" "-" "-" "-" "FAIL"
-  fi
+  # Playwright UI tier (the legacy tests/guardian-v*.spec.ts specs were retired in Test-Suite Tune-Up 2).
+  run_node "Playwright UI tier" 3600 tests/ui/*.test.ts
 
   orphan_check
 fi

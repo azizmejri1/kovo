@@ -1,13 +1,12 @@
 /**
  * W4-D — Wave 4 final closeout: every D3=A `export *` shim is retired.
  *
- * After `scripts/codemod-retire-shims.ts --write --delete-shims` every importer points straight at its
- * canonical layered path and every ledger `from` shim is deleted. `scripts/path-moves.json` stays intact
- * as the append-only provenance ledger. This suite locks in the permanent architecture ratchets:
+ * Every importer points straight at its canonical layered path and every ledger `from` shim is deleted
+ * (the one-shot W4-D0 retirement codemod has been retired). `scripts/path-moves.json` stays intact as the
+ * append-only provenance ledger. This suite locks in the permanent architecture ratchets:
  *   1. no ledger `from` (D3=A shim) path exists on disk, and the ledger still validates at W5;
- *   2. the codemod plan is empty (nothing left to rewrite, no shim references, nothing to delete);
- *   3. strict verdict-core kernel purity passes and `worker-gate.sh` runs it in strict mode;
- *   4. `scripts/layer-map.json` has no deleted-shim keys and a flat `src/server/*.ts` cap of <= 90.
+ *   2. strict verdict-core kernel purity passes and `worker-gate.sh` runs it in strict mode;
+ *   3. `scripts/layer-map.json` has no deleted-shim keys and a flat `src/server/*.ts` cap of <= 90.
  * Hermetic: no Docker, network, or database.
  */
 import assert from 'node:assert/strict'
@@ -17,7 +16,6 @@ import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runKernelPurity } from '../scripts/check-kernel-purity.ts'
-import { planShimRetirement } from '../scripts/codemod-retire-shims.ts'
 import { loadRepoMoveLedger, validateLedgerEntries } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -33,7 +31,7 @@ interface LayerMapShape {
 
 /**
  * The strict verdict-core purity CLI is independent of every other case, so its child process is
- * started at module load and overlaps the main-thread codemod/ledger scans; its test awaits it.
+ * started at module load and overlaps the main-thread ledger scans; its test awaits it.
  */
 const strictPurityCli = new Promise<{ status: number; stdout: string; stderr: string }>(resolvePromise => {
   execFile(
@@ -74,17 +72,6 @@ describe('W4-D shim retirement', () => {
     const res = validateLedgerEntries(REPO_ROOT, ledger, { currentWave: 'W5' })
     assert.equal(res.errors.length, 0, res.errors.join('\n'))
     assert.equal(res.ok, true)
-  })
-
-  test('the codemod plan is empty: nothing to rewrite, no shim references, nothing to delete', () => {
-    const plan = planShimRetirement({ root: REPO_ROOT })
-    assert.equal(plan.parseErrors.length, 0, JSON.stringify(plan.parseErrors))
-    assert.equal(plan.filesToRewrite.length, 0, plan.filesToRewrite.map(f => f.file).join(', '))
-    assert.equal(plan.totalSpecifiersToRewrite, 0)
-    assert.equal(plan.remainingShimReferences.length, 0, JSON.stringify(plan.remainingShimReferences.slice(0, 5)))
-    assert.equal(plan.shimsEligibleForDeletion.length, 0, plan.shimsEligibleForDeletion.join(', '))
-    assert.equal(plan.nonShimFiles.length, 0, JSON.stringify(plan.nonShimFiles))
-    assert.deepEqual([...plan.absentShims].sort(), shimSources)
   })
 })
 

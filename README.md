@@ -230,7 +230,7 @@ npm run build                        # Production Vite/TanStack Start build
 bash scripts/sim-gate.sh             # Fast zero-LLM flight gate: static boundary checks + simulator & cassette-replay suites
 bash scripts/worker-gate.sh          # Full pre-handoff gate: static ratchets + tsc + fast zero-LLM suites
 npm run test:boundaries              # Security boundary & broker tests
-npm run test:e2e                     # Live Chromium E2E UI tests (replays recorded fixtures)
+npm run test:e2e                     # Playwright UI tier (tests/ui/ + pinned real-Chromium suites)
 bash scripts/docker-smoke.sh         # Verify worker UID 10001 + --network=none bridge handshake
 ```
 

@@ -90,6 +90,7 @@
     "src/server/orchestration/assignments/exec-dispatch.ts::RETRYABLE_CHAIN_STEP_STATUSES",
     "src/server/orchestration/assignments/exec-dispatch.ts::TERMINAL_CHAIN_STEP_STATUSES",
     "src/server/orchestration/assignments/exec-dispatch.ts::compactText",
+    "src/server/orchestration/assignments/exec-dispatch.ts::derivedResult",
     "src/server/orchestration/assignments/exec-dispatch.ts::deterministicFloorMaxWallClockMs",
     "src/server/orchestration/assignments/exec-dispatch.ts::deterministicFloorWallClockShare",
     "src/server/orchestration/assignments/exec-dispatch.ts::isTerminalChainStepStatus",
@@ -115,6 +116,7 @@
     "src/server/remediation/patch-workflow.ts::verifyCompositePatchRetestProofIntegrity",
     "src/server/run-snapshot.ts::readSnapshotDatabase",
     "src/server/run-snapshot.ts::snapshotFileModes",
+    "src/server/runtime/agent/agent-prompts.ts::workerInput",
     "src/server/runtime/agent/agent-trace.ts::clearRegisteredSecrets",
     "src/server/runtime/agent/agent-trace.ts::createAgentTrace",
     "src/server/runtime/agent/agent-trace.ts::readBlob",
@@ -294,6 +296,12 @@
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::derivedResult",
+      "owner": "test-tuneup-2-dead-tests",
+      "ticket": "TEST-TUNEUP-2-CAPTURE-MODEL-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/orchestration/assignments/exec-dispatch.ts::MAX_CODE_AUDIT_SIBLING_LEADS",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
@@ -316,6 +324,12 @@
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
       "expires": "2026-12-12"
+    },
+    {
+      "key": "src/server/runtime/agent/agent-prompts.ts::workerInput",
+      "owner": "test-tuneup-2-dead-tests",
+      "ticket": "TEST-TUNEUP-2-CAPTURE-MODEL-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
     },
     {
       "key": "src/server/runtime/agent/agent-trace.ts::createAgentTrace",

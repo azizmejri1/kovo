@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { createHash, createHmac, randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -8,7 +8,6 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { TestContext } from 'node:test'
-import type { Duplex } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
@@ -487,102 +486,6 @@ export async function startHttpFixture(
   return { origin, port: addr.port, requests, server }
 }
 
-const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-
-export function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
-  const len = payload.length
-  let header: Buffer
-  if (len < 126) {
-    header = Buffer.from([0x80 | (opcode & 0x0f), len])
-  } else if (len < 65_536) {
-    header = Buffer.alloc(4)
-    header[0] = 0x80 | (opcode & 0x0f)
-    header[1] = 126
-    header.writeUInt16BE(len, 2)
-  } else {
-    header = Buffer.alloc(10)
-    header[0] = 0x80 | (opcode & 0x0f)
-    header[1] = 127
-    header.writeBigUInt64BE(BigInt(len), 2)
-  }
-  return Buffer.concat([header, payload])
-}
-
-export async function startWsFixture(
-  t: TestContext,
-  onClientMessage: (msg: string, socket: Duplex, req: IncomingMessage) => void,
-) {
-  const upgradeSockets = new Set<Duplex>()
-  const server = createServer((_req, res) => {
-    res.statusCode = 200
-    res.end('ws-fixture-http-ok')
-  })
-  server.on('upgrade', (req, socket) => {
-    upgradeSockets.add(socket)
-    socket.on('close', () => upgradeSockets.delete(socket))
-    const key = req.headers['sec-websocket-key']
-    if (typeof key !== 'string') {
-      socket.destroy()
-      return
-    }
-    const accept = createHash('sha1').update(key + WS_GUID).digest('base64')
-    socket.write(
-      [
-        'HTTP/1.1 101 Switching Protocols',
-        'Upgrade: websocket',
-        'Connection: Upgrade',
-        `Sec-WebSocket-Accept: ${accept}`,
-        '',
-        '',
-      ].join('\r\n'),
-    )
-    let buf = Buffer.alloc(0)
-    socket.on('data', chunk => {
-      buf = Buffer.concat([buf, chunk])
-      while (buf.length >= 2) {
-        const b0 = buf[0]
-        const b1 = buf[1]
-        const masked = (b1 & 0x80) !== 0
-        let len = b1 & 0x7f
-        let pos = 2
-        if (len === 126) {
-          if (buf.length < 4) break
-          len = buf.readUInt16BE(2)
-          pos = 4
-        } else if (len === 127) {
-          if (buf.length < 10) break
-          len = Number(buf.readBigUInt64BE(2))
-          pos = 10
-        }
-        const maskLen = masked ? 4 : 0
-        if (buf.length < pos + maskLen + len) break
-        const payload = Buffer.from(buf.subarray(pos + maskLen, pos + maskLen + len))
-        if (masked) {
-          const mask = buf.subarray(pos, pos + 4)
-          for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3]
-        }
-        buf = buf.subarray(pos + maskLen + len)
-        if ((b0 & 0x0f) === 0x08) {
-          socket.end(encodeWsFrame(0x08, Buffer.alloc(0)))
-          break
-        }
-        onClientMessage(payload.toString('utf8'), socket, req)
-      }
-    })
-  })
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  const addr = server.address()
-  assert.ok(addr && typeof addr !== 'string', 'Failed to bind WS fixture')
-  const origin = `http://127.0.0.1:${addr.port}`
-  t.after(async () => {
-    for (const s of upgradeSockets) s.destroy()
-    server.closeAllConnections()
-    await new Promise<void>(resolveClose => server.close(() => resolveClose()))
-  })
-  return { origin, port: addr.port, server }
-}
-
 export interface MockLlmCall {
   body: Record<string, unknown>
   headers: Record<string, string | string[] | undefined>
@@ -859,13 +762,6 @@ export function writeLabRepoFixture(
   return rootDir
 }
 
-export function writePersonaSecretFile(dir: string, name: string, secret: string): string {
-  const filePath = join(dir, `${name}.secret`)
-  writeFileSync(filePath, secret, { mode: 0o600 })
-  chmodSync(filePath, 0o600)
-  return filePath
-}
-
 export function baseReplaySpecFields(origin: string) {
   return {
     version: 1 as const,
@@ -927,19 +823,6 @@ export async function runWorkerSast(
   const session = await backend.openSession(randomUUID(), sig, { reposDir: req.reposDir })
   try {
     return await session.sast({ repo: req.repo, engines: req.engines }, sig)
-  } finally {
-    await session.close()
-  }
-}
-
-export async function runWorkerScript(
-  backend: { openSession: (aid: string, signal: AbortSignal) => Promise<{ runScript: (req: { runtime: 'node' | 'python'; code: string }, sig: AbortSignal) => Promise<{ exitCode: number; stdout: string; stderr: string }>; close: () => Promise<void> }> },
-  req: { runtime: 'node' | 'python'; code: string },
-) {
-  const sig = AbortSignal.timeout(45_000)
-  const session = await backend.openSession(randomUUID(), sig)
-  try {
-    return await session.runScript(req, sig)
   } finally {
     await session.close()
   }
