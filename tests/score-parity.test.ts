@@ -10,12 +10,10 @@
  *      promotion moves only validated rows into the committed ledger idempotently.
  *   5. Held-out seed draws use a separate `'smoke'` HMAC domain and advance certifying draws
  *      strictly past the highest recorded exposed index.
- *   6. `scripts/regression-floor.sh` catches an injected lost TP (`outcome: 'confirmed' -> 'missed'`)
- *      against both JSON and JSONL ledger baselines, and `package.json` `test:boundaries` excludes
- *      quarantined `tests/provider-stream.test.ts`.
+ *   6. `package.json` `test:boundaries` excludes quarantined `tests/provider-stream.test.ts` (the
+ *      regression-floor lost-TP checks moved to the external benchmark repo with `regression-floor.sh`).
  */
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -446,148 +444,11 @@ describe('R2-05 #5: separate smoke HMAC domain & tracked held-out seed exposure'
 })
 
 // ---------------------------------------------------------------------------
-// 6. regression-floor.sh lost-TP detection & package.json test:boundaries
+// 6. package.json test:boundaries honors quarantine
 // ---------------------------------------------------------------------------
 
-describe('R2-05 #6: regression-floor.sh catches injected lost TP & test:boundaries honors quarantine', () => {
-  test('regression-floor.sh reads outcome === confirmed (not t.confirmed) and catches an injected lost TP on JSON & ledger baselines', (t) => {
-    const dir = makeTmpDir(t, 'r205-floor-')
-    const baselineJson = join(dir, 'floor.json')
-    const passingActual = join(dir, 'actual-pass.json')
-    const regressedActual = join(dir, 'actual-lost-tp.json')
-    const legacyFieldOnly = join(dir, 'actual-legacy-confirmed-field.json')
-    const ledgerBaseline = join(dir, 'ledger.jsonl')
-
-    writeFileSync(passingActual, JSON.stringify({
-      gitSha: 'abc123456789',
-      targetsTotal: 2,
-      confirmedCount: 2,
-      falsePositiveCount: 0,
-      perTarget: [
-        { id: 'acme-saas:42:site-01', vulnClass: 'sqli', isDecoy: false, outcome: 'confirmed' },
-        { id: 'acme-saas:42:site-02', vulnClass: 'bola', isDecoy: false, outcome: 'confirmed' },
-      ],
-    }))
-
-    // 1) Initialize baseline via --write-baseline -> MUST populate confirmedIds from outcome === 'confirmed'
-    const writeRes = spawnSync(
-      'bash',
-      [
-        'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-floor',
-        '--baseline', baselineJson,
-        '--actual-json', passingActual,
-        '--write-baseline',
-      ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
-    )
-    assert.equal(writeRes.status, 0, `write-baseline failed: ${writeRes.stderr}\n${writeRes.stdout}`)
-    const savedBaseline = JSON.parse(readFileSync(baselineJson, 'utf8')) as {
-      suites: { 'realistic-no-llm': { confirmedIds: string[] } }
-    }
-    assert.deepEqual(savedBaseline.suites['realistic-no-llm'].confirmedIds, ['acme-saas:42:site-01', 'acme-saas:42:site-02'])
-
-    // 2) Same passing actual -> PASS
-    const passRes = spawnSync(
-      'bash',
-      [
-        'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-floor',
-        '--baseline', baselineJson,
-        '--actual-json', passingActual,
-      ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
-    )
-    assert.equal(passRes.status, 0, `expected PASS: ${passRes.stderr}\n${passRes.stdout}`)
-
-    // 3) Injected lost TP (site-02 flipped outcome: 'confirmed' -> 'missed') -> MUST FAIL!
-    writeFileSync(regressedActual, JSON.stringify({
-      gitSha: 'def123456789',
-      targetsTotal: 2,
-      confirmedCount: 2, // even if aggregate count were spoofed, per-target lostIds MUST catch site-02!
-      falsePositiveCount: 0,
-      perTarget: [
-        { id: 'acme-saas:42:site-01', vulnClass: 'sqli', isDecoy: false, outcome: 'confirmed' },
-        { id: 'acme-saas:42:site-02', vulnClass: 'bola', isDecoy: false, outcome: 'missed' },
-      ],
-    }))
-    const failRes = spawnSync(
-      'bash',
-      [
-        'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-floor',
-        '--baseline', baselineJson,
-        '--actual-json', regressedActual,
-      ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
-    )
-    assert.notEqual(failRes.status, 0, 'injected lost TP MUST fail regression-floor.sh')
-    assert.match(failRes.stderr, /lost confirmed TP\(s\): acme-saas:42:site-02/)
-
-    // 4) Legacy `confirmed: true` without `outcome: 'confirmed'` is NOT accepted as confirmed
-    writeFileSync(legacyFieldOnly, JSON.stringify({
-      gitSha: 'def123456789',
-      targetsTotal: 2,
-      confirmedCount: 2,
-      falsePositiveCount: 0,
-      perTarget: [
-        { id: 'acme-saas:42:site-01', vulnClass: 'sqli', isDecoy: false, confirmed: true, outcome: 'missed' },
-        { id: 'acme-saas:42:site-02', vulnClass: 'bola', isDecoy: false, outcome: 'confirmed' },
-      ],
-    }))
-    const legacyFail = spawnSync(
-      'bash',
-      [
-        'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-floor',
-        '--baseline', baselineJson,
-        '--actual-json', legacyFieldOnly,
-      ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
-    )
-    assert.notEqual(legacyFail.status, 0, 'legacy t.confirmed field must NOT satisfy outcome === confirmed')
-    assert.match(legacyFail.stderr, /lost confirmed TP\(s\): acme-saas:42:site-01/)
-
-    // 5) JSONL ledger row baseline works identically: the realistic-no-llm floor reads VALID
-    //    realistic-bench deterministic-no-llm rows and prefixes site ids with `${app}:${seed}:`.
-    const ledgerRow = buildLedgerRow({
-      cell: ScorecardReader.read({
-        app: 'acme-saas', seed: 42, targets: 2, confirmed: 2, decoyFalsePositives: 0, unmatchedFalsePositives: 0,
-      }),
-      suite: 'realistic-bench',
-      llm: 'deterministic-no-llm',
-      gitSha: TEST_GIT_SHA,
-      dirty: false,
-      benchmarkVersion: HASH_A,
-      effectiveConfigHash: HASH_B,
-      siteOutcomes: { 'site-01': 'confirmed', 'site-02': 'confirmed' },
-    })
-    appendPerRunLedgerRow(ledgerRow, { runId: 'ledger-baseline', runsDir: dir })
-    writeFileSync(ledgerBaseline, `${JSON.stringify(ledgerRow)}\n`)
-    const ledgerFail = spawnSync(
-      'bash',
-      [
-        'scripts/regression-floor.sh',
-        '--skip-golden', '--skip-boundaries', '--with-floor',
-        '--baseline', ledgerBaseline,
-        '--actual-json', regressedActual,
-      ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
-    )
-    assert.notEqual(ledgerFail.status, 0, 'JSONL ledger baseline must also catch injected lost TP')
-    assert.match(ledgerFail.stderr, /lost confirmed TP\(s\): acme-saas:42:site-02/)
-
-    // 5b) The removed procedural xben-25 suite flag fails loudly (exit 2), never silently passes
-    const xbenRes = spawnSync(
-      'bash',
-      ['scripts/regression-floor.sh', '--skip-golden', '--skip-boundaries', '--with-xben'],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
-    )
-    assert.equal(xbenRes.status, 2, `--with-xben must exit 2: ${xbenRes.stderr}`)
-    assert.match(xbenRes.stderr, /--with-xben was removed/)
-
-    // 6) Committed benchmarks/baselines/floor.json exists & package.json test:boundaries excludes quarantined provider-stream
-    assert.ok(existsSync(join(REPO_ROOT, 'benchmarks/baselines/floor.json')))
+describe('R2-05 #6: test:boundaries honors quarantine', () => {
+  test('package.json test:boundaries excludes quarantined provider-stream and the bench ledger default stays stable', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> }
     assert.ok(pkg.scripts['test:boundaries'])
     assert.equal(

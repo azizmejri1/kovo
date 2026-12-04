@@ -337,7 +337,7 @@ test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Sto
         method, pathAndQuery: pathTemplate, testedClass: 'phase0', source: 'spa_crawl', status: 200,
       })
     }
-    const repoSource = join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/apps/edgekit', mode)
+    const repoSource = join(import.meta.dirname, 'fixtures/mechanism-kit-twins/edgekit', mode)
     const repoMount = join(projectReposDir(dir, approved.projectId), 'edgekit')
     const { cpSync } = await import('node:fs')
     cpSync(repoSource, repoMount, { recursive: true })
@@ -762,7 +762,7 @@ test('runOption7MatrixSweepPipeline: end-to-end REST & tRPC cross_tenant_seconda
 })
 
 test('Wave 7 end-to-end: strict Zod tRPC (bare FK project->projectId) + strict Rails params.require(:task) confirm via tenancy_canary (0 clean-twin FP)', async t => {
-  const railforgeRepo = join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/apps/railforge/vulnerable')
+  const railforgeRepo = join(import.meta.dirname, 'fixtures/mechanism-kit-twins/railforge/vulnerable')
   for (const mode of ['vulnerable', 'clean'] as const) {
     const actors: Record<string, Actor> = {
       [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', role: 'owner' },

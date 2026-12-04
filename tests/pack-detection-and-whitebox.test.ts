@@ -153,7 +153,7 @@ describe('SQLi boolean differential baseline grounding (formerly v7-sqli-baselin
   /**
    * SQLi boolean differential — baseline grounding.
    *
-   * HELDOUT-LIFT §6.7: a boolean pair whose leading operand does not exist in the target's catalog
+   * HELDOUT-LIFT §6.7 (external benchmark repo): a boolean pair whose leading operand does not exist in the target's catalog
    * (a dev fixture word, a seed literal) returns zero rows for the true arm, so the differential can
    * never separate even when the sink is injectable. The probe must harvest an operand from a benign
    * response and fall back to a tautology pair — never to an app/seed literal. These tests use a fake

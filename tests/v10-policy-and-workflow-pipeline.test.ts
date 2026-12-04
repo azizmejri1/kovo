@@ -17,7 +17,7 @@ import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 import { POLICY_LEADS_ENV } from '../src/server/engine/whitebox-deterministic-promotion.ts'
 import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, type WhiteBoxPipelineResult } from '../src/server/engine/whitebox-pipeline.ts'
 
-const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
+const KIT = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins')
 const ORIGIN = 'http://127.0.0.1:4310'
 const PERSONAS = ['anon', 'org_a_owner', 'org_a_member', 'org_b_owner'] as const
 const PRINCIPALS: readonly GridPrincipal[] = [

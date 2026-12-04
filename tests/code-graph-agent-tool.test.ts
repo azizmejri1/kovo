@@ -14,7 +14,7 @@ import { createCodeGraphToolSession, type CodeGraphToolSession } from '../src/se
 import type { V9LiveMetrics, V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
 import { createV9LiveOracleHandlers, executeOracleToolAction, isOracleToolAction } from '../src/server/engine/oracle-tool-handlers.ts'
 
-const KIT = resolve(import.meta.dirname, '../benchmarks/mechanism-kit/apps')
+const KIT = resolve(import.meta.dirname, 'fixtures/mechanism-kit-twins')
 const ORIGIN = 'http://127.0.0.1:4810'
 const asset = { assetId: 'a1', origins: [ORIGIN], routes: [], invariants: [] } as unknown as CrownJewelAsset
 
@@ -80,7 +80,7 @@ test('TS edgekit: tRPC/server-action routes and stats', async () => {
 })
 
 test('missing / relative / non-directory repo roots fail closed', async () => {
-  for (const repoRoot of [undefined, null, '', 'benchmarks/mechanism-kit', resolve(KIT, 'does-not-exist'), resolve(KIT, '../manifest.json')]) {
+  for (const repoRoot of [undefined, null, '', 'tests/fixtures/mechanism-kit-twins', resolve(KIT, 'does-not-exist'), resolve(KIT, 'edgekit/vulnerable/server/trpc.ts')]) {
     const out = await call(createCodeGraphToolSession({ repoRoot }), { action: 'stats' })
     assert.deepEqual([out.ok, out.errorCode, out.wireSent], [false, 'REPO_ROOT_UNAVAILABLE', false], String(repoRoot))
   }

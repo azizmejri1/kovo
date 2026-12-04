@@ -3,14 +3,12 @@
  *   1. server-first repo walk: a monorepo's backend is indexed before its frontend under a tight `maxFiles` budget;
  *   2. enum-safe verify rejection telemetry (`failedStage` / `rejectedBy`) that the dogfood scorecard accepts verbatim;
  *   3. the run's `WireTemplateCatalog` is registered BEFORE Phase 0, adopted + backfilled by the live v9 seam, and
- *      released instance-safely on every exit path (no cross-run / superseded-task leaks);
- *   4. every OSS dogfood target seeds a real `org_a_member` (non-owner member of Org A) in 4-persona mode while the
- *      legacy 2-persona seeder keeps its contract.
+ *      released instance-safely on every exit path (no cross-run / superseded-task leaks).
+ * The OSS dogfood target-plugin persona seeding checks live with those plugins in the external benchmark repo.
  */
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -24,14 +22,13 @@ import { Execution } from '../src/server/execution.ts'
 import { buildV9LiveSeam, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
 import { hydrateWireCatalogFromStoredExchanges, openV9RunWorldState, releaseV9RunWorldState } from '../src/server/engine/run-world-state.ts'
 import type { Option7RunResult } from '../src/server/engine/option7-coordinator.ts'
-import { classifyV9VerifyRejection, toVerifyRejectCode, VERIFY_REJECT_CODE_RE, type V9VerifyGap } from '../src/server/engine/verify-reject-telemetry.ts'
+import { classifyV9VerifyRejection, toVerifyRejectCode, type V9VerifyGap } from '../src/server/engine/verify-reject-telemetry.ts'
 import { getRunWireCatalog, WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
-const ROOT = new URL('..', import.meta.url).pathname
 const tempDir = (prefix: string): string => mkdtempSync(join(tmpdir(), prefix))
 const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 async function waitUntil(cond: () => boolean, timeoutMs = 10_000): Promise<void> {
@@ -90,19 +87,13 @@ test('monorepo walk indexes packages/app-server before a much larger packages/ap
 
 // ---- 2. structured verify rejection telemetry -------------------------------------------------------------------
 
-/** The dogfood scorecard's own acceptance shape (`enumCode` in scripts/oss-dogfood-vm.sh). */
+/** The external OSS dogfood scorecard's acceptance shape (its `enumCode`; that harness pins its CODE_RE to
+ * `VERIFY_REJECT_CODE_RE`). */
 function dogfoodEnumCode(v: unknown): string | null {
   if (typeof v !== 'string') return null
   const t = v.trim().toLowerCase()
   return t.length <= 64 && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(t) && !/[0-9a-f]{16,}/.test(t) ? t : null
 }
-
-test('verify reject codes match the dogfood scorecard CODE_RE exactly (no drift between emitter and tally)', () => {
-  const script = readFileSync(join(ROOT, 'scripts', 'oss-dogfood-vm.sh'), 'utf8')
-  const m = /const CODE_RE = (\/.+\/)\n/.exec(script)
-  assert.ok(m, 'dogfood CODE_RE present')
-  assert.equal(m[1], String(VERIFY_REJECT_CODE_RE))
-})
 
 test('every host verify gap classifies to a distinct, dogfood-accepted failedStage + rejectedBy', () => {
   const gaps: V9VerifyGap[] = ['v9_kernel_rejected', 'v9_kernel_compile_failed', 'v9_kernel_script_error', 'v9_no_verify_backend', 'v9_no_recorded_exchanges', 'v9_no_matched_host_exchanges']
@@ -267,162 +258,5 @@ test('Execution opens the run WorldState before Phase 0 and releases it on every
     await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
     try { storage.close() } catch { /* already closed */ }
     rmSync(dataDir, { recursive: true, force: true })
-  }
-})
-
-// ---- 4. 4-persona (org_a_member) seeding in OSS dogfood targets ---------------------------------------------------
-
-const TARGETS = ['documenso', 'formbricks', 'twenty'] as const
-const pluginPath = (t: string): string => join(ROOT, 'scripts', 'oss-dogfood', 'targets', `${t}.sh`)
-
-test('every dogfood target passes bash -n and defines seed_four_personas beside the legacy seeder', () => {
-  for (const t of TARGETS) {
-    assert.equal(spawnSync('bash', ['-n', pluginPath(t)]).status, 0, `${t}: bash -n`)
-    const r = spawnSync('bash', ['-c', 'set -euo pipefail; source "$1"; declare -F seed_four_personas seed_two_org_personas >/dev/null && echo OK', 'p', pluginPath(t)], { encoding: 'utf8' })
-    assert.equal(r.status, 0, r.stderr)
-    assert.equal(r.stdout.trim(), 'OK', t)
-  }
-})
-
-/**
- * Run a plugin seeder hermetically: every network/DB helper is a bash stub that answers canned app responses and
- * records calls; `oss_write_persona` records `<handle>|<tenant>|<privilege>|<label>` plus whether a secret arrived via env.
- */
-function runSeeder(target: string, seeder: 'seed_four_personas' | 'seed_two_org_personas', stubs: string): { status: number; personas: string[]; meta: string; stderr: string } {
-  const dir = tempDir(`kovo-seed-${target}-`)
-  try {
-    const personaDir = join(dir, 'personas'); mkdirSync(personaDir)
-    const script = [
-      'set -euo pipefail', 'source "$1"',
-      'export OSS_PERSONA_DIR="$2" OSS_TARGET_DIR="$2" OSS_TARGET_HOST=oss-target OSS_TARGET_PORT=3000 OSS_TARGET_ORIGIN=http://oss-target:3000',
-      'oss_say() { printf "[say] %s\\n" "$*" >&2; }',
-      'oss_rand_hex() { printf "%0$(( ${1:-16} * 2 ))d" 7; }',
-      'sleep() { :; }', 'oss_cookie_header() { printf "sid=redacted"; }',
-      'oss_write_persona() { [[ -n "${OSS_PERSONA_SECRET-}" ]] || return 1; printf "%s|%s|%s|%s\\n" "$1" "$3" "${6:-owner}" "$4" >> "$OSS_PERSONA_DIR/personas.log"; }',
-      'oss_seed_meta() { printf "%s=%s\\n" "$1" "$2" >> "$OSS_PERSONA_DIR/meta.log"; }',
-      stubs,
-      seeder,
-    ].join('\n')
-    const r = spawnSync('bash', ['-c', script, 'p', pluginPath(target), personaDir], { encoding: 'utf8', timeout: 20_000 })
-    const read = (f: string): string => { try { return readFileSync(join(personaDir, f), 'utf8') } catch { return '' } }
-    return { status: r.status ?? -1, personas: read('personas.log').trim().split('\n').filter(Boolean), meta: read('meta.log'), stderr: r.stderr }
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-}
-
-// Canned in-VM app behaviour per target (no Docker, no network). `curl` stubs answer by URL and write the jar/resp
-// files the plugin expects; `oss_psql` answers the SQL lookups each seeder performs.
-const DOCUMENSO_STUBS = `
-curl() {
-  local url="" out="" jar="" a prev=""
-  for a in "$@"; do
-    case "$prev" in -o) out="$a" ;; -c) jar="$a" ;; esac
-    prev="$a"; [[ "$a" == http* ]] && url="$a"
-  done
-  cat >/dev/null 2>&1 || true
-  [[ -n "$jar" ]] && printf 'oss-target\\tFALSE\\t/\\tFALSE\\t0\\tsessionId\\tsess-x\\n' >> "$jar"
-  [[ -n "$out" ]] && printf '{}' > "$out"
-  case "$url" in
-    *api/v1/search*) printf '{"messages":[]}' ;;
-    */api/auth/csrf) printf '{"csrfToken":"csrf-x"}' ;;
-    *) [[ " $* " == *" -w "* ]] && printf '200' ;;
-  esac
-}
-oss_psql() {
-  case "$4" in
-    *'FROM "Organisation"'*) printf 'org_a_id_1\\n' ;;
-    *'count(*) FROM "OrganisationMemberInvite"'*) printf '1\\n' ;;
-    *'SELECT token FROM "OrganisationMemberInvite"'*) printf 'tok_ABCDEFGH12345678\\n' ;;
-    *'FROM "OrganisationMember"'*) printf '1\\n' ;;
-    *'FROM "Team"'*) printf '7\\n' ;;
-    *) : ;;
-  esac
-}`
-
-const FORMBRICKS_STUBS = `
-oss_compose() { cat >> "$OSS_PERSONA_DIR/sql.log"; }
-curl() {
-  local url="" jar="" a prev="" email=""
-  for a in "$@"; do
-    case "$prev" in -c) jar="$a" ;; --data-urlencode) [[ "$a" == email=* ]] && printf '%s' "\${a#email=}" > "$OSS_PERSONA_DIR/.last-email" ;; esac
-    prev="$a"; [[ "$a" == http* ]] && url="$a"
-  done
-  [[ -n "$jar" ]] && printf 'oss-target\\tFALSE\\t/\\tFALSE\\t0\\tnext-auth.session-token\\tsess-x\\n' >> "$jar"
-  case "$url" in
-    */api/auth/csrf) printf '{"csrfToken":"csrf-x"}' ;;
-    */api/auth/session) printf '{"user":{"email":"%s"}}' "$(cat "$OSS_PERSONA_DIR/.last-email")" ;;
-    *) printf '200' ;;
-  esac
-}`
-
-const TWENTY_STUBS = `
-WS_A=00000000-0000-4000-8000-00000000000a
-curl() {
-  local body
-  body="$(cat)"
-  case "$body" in
-    *'signUpInNewWorkspace'*) printf '{"data":{"signUpInNewWorkspace":{"loginToken":{"token":"lt"},"workspace":{"id":"%s","workspaceUrls":{"subdomainUrl":"http://oss-target:3000"}}}}}' "$WS_A" ;;
-    *'signUpInWorkspace'*) printf '{"data":{"signUpInWorkspace":{"loginToken":{"token":"lt-m"},"workspace":{"id":"%s","workspaceUrls":{"subdomainUrl":"http://oss-target:3000"}}}}}' "$WS_A" ;;
-    *'SignUp'*) printf '{"data":{"signUp":{"tokens":{"accessOrWorkspaceAgnosticToken":{"token":"agn"}}}}}' ;;
-    *'getAuthTokensFromLoginToken'*) printf '{"data":{"getAuthTokensFromLoginToken":{"tokens":{"accessOrWorkspaceAgnosticToken":{"token":"acc"}}}}}' ;;
-    *'activateWorkspace'*) printf '{"data":{"activateWorkspace":{"id":"%s"}}}' "$WS_A" ;;
-    *'inviteHash'*) printf '{"data":{"currentWorkspace":{"id":"%s","inviteHash":"invite-hash-a","isPublicInviteLinkEnabled":true}}}' "$WS_A" ;;
-    *'currentWorkspace'*) printf '{"data":{"currentWorkspace":{"id":"%s"}}}' "$WS_A" ;;
-    *'createCompany'*) printf '{"data":{"createCompany":{"id":"c1"}}}' ;;
-    *) printf '201' ;;
-  esac
-}
-oss_psql() { :; }`
-
-const STUBS: Record<(typeof TARGETS)[number], string> = { documenso: DOCUMENSO_STUBS, formbricks: FORMBRICKS_STUBS, twenty: TWENTY_STUBS }
-
-for (const target of TARGETS) {
-  test(`${target}: 4-persona mode seeds org_a_owner + org_b_owner + a real org_a_member (member privilege inside Org A)`, () => {
-    const r = runSeeder(target, 'seed_four_personas', STUBS[target])
-    assert.equal(r.status, 0, r.stderr)
-    const byHandle = new Map(r.personas.map(line => { const [h, tenant, privilege, label] = line.split('|'); return [h!, { tenant, privilege, label }] }))
-    assert.deepEqual([...byHandle.keys()].sort(), ['org_a_member', 'org_a_owner', 'org_b_owner'], r.stderr)
-    assert.equal(byHandle.get('org_a_owner')?.tenant, 'org-a')
-    assert.equal(byHandle.get('org_a_owner')?.privilege, 'owner')
-    assert.equal(byHandle.get('org_b_owner')?.tenant, 'org-b')
-    assert.equal(byHandle.get('org_b_owner')?.privilege, 'owner')
-    assert.equal(byHandle.get('org_a_member')?.tenant, 'org-a', 'the member lives inside Tenant A')
-    assert.equal(byHandle.get('org_a_member')?.privilege, 'member', 'non-owner / non-admin member privilege')
-    assert.match(byHandle.get('org_a_member')?.label ?? '', /member/)
-    assert.match(r.meta, /^org_a_member=.*"org":"org-a"/m)
-    assert.doesNotMatch(r.stderr, /sess-x|csrf-x|tok_ABCDEFGH|invite-hash-a|"acc"|Kv1!/, 'no credential reaches the log')
-  })
-
-  test(`${target}: legacy 2-persona seeder keeps writing the user-a / user-b owner pair (no member)`, () => {
-    const r = runSeeder(target, 'seed_two_org_personas', STUBS[target])
-    assert.equal(r.status, 0, r.stderr)
-    assert.deepEqual(r.personas.map(l => l.split('|').slice(0, 3).join('|')).sort(), ['user-a|org-a|owner', 'user-b|org-b|owner'])
-  })
-}
-
-test('formbricks member fixture joins Org A with the plain member role on a read-only team (never owner/manager)', () => {
-  const dir = tempDir('kovo-seed-fb-sql-')
-  try {
-    const personaDir = join(dir, 'personas'); mkdirSync(personaDir)
-    const script = [
-      'set -euo pipefail', 'source "$1"',
-      'export OSS_PERSONA_DIR="$2" OSS_TARGET_ORIGIN=http://oss-target:3000',
-      'oss_say() { :; }', 'oss_rand_hex() { printf "%0$(( ${1:-16} * 2 ))d" 3; }', 'oss_seed_meta() { :; }',
-      'oss_write_persona() { :; }', 'oss_cookie_header() { printf "sid=redacted"; }',
-      FORMBRICKS_STUBS,
-      'seed_four_personas',
-    ].join('\n')
-    const r = spawnSync('bash', ['-c', script, 'p', pluginPath('formbricks'), personaDir], { encoding: 'utf8', timeout: 20_000 })
-    assert.equal(r.status, 0, r.stderr)
-    const sql = readFileSync(join(personaDir, 'sql.log'), 'utf8')
-    const memberTx = sql.split('COMMIT;').find(tx => tx.includes("'org_a_member'"))
-    assert.ok(memberTx, 'member transaction present')
-    assert.match(memberTx, /INSERT INTO "Membership" [^\n]*'member'\);/)
-    assert.doesNotMatch(memberTx, /'owner'|'manager'|INSERT INTO "Organization"/)
-    assert.match(memberTx, /INSERT INTO "ProjectTeam" [^\n]*'read'\);/)
-    assert.match(memberTx, /INSERT INTO "TeamUser" [^\n]*'contributor'\);/)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
   }
 })

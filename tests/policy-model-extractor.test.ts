@@ -334,7 +334,7 @@ test('lead cap is enforced with structured truncation telemetry', () => {
 
 // ---- mechanism kit (real twin apps) --------------------------------------------------------------------------
 
-const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
+const KIT = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins')
 
 test('mechanism kit: railforge (Rails before_action) and laradesk (Laravel Policy) twins', { skip: !existsSync(KIT) }, () => {
   for (const [app, symbol, route] of [['railforge', 'update_role', 'PATCH /memberships/:id/role'], ['laradesk', 'promote', 'POST /members/{member}/promote']] as const) {

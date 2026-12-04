@@ -20,7 +20,7 @@ import { MAX_CLOSED_LOOP_PASSES, SpendController } from '../src/server/engine/sp
 import { runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 
 const ORIGIN = 'http://127.0.0.1:4410'
-const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
+const KIT = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins')
 const PRINCIPALS: GridPrincipal[] = [
   { id: 'org_a_owner', tenantId: 'org_a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: true },
   { id: 'org_a_member', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: true },

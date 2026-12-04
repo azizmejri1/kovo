@@ -17,8 +17,9 @@ __pycache__/
 docs/replay/*.mp4
 docs/replay/*.webm
 
-# Per-run benchmark ledger files (promoted into benchmarks/results/ledger.jsonl at batch boundaries)
-benchmarks/results/runs/
+# Local benchmark ledger root (scripts/bench-ledger.ts default: ledger.jsonl + per-run runs/). The canonical
+# ledger lives in the external benchmark repo, whose batch boundary always passes an explicit --ledger.
+benchmarks/results/
 
 # Head-to-head run output (raw tool PoCs, adjudication-input.json). Default is now out-of-repo
 # (~/.config/kovo/head-to-head/<run-id>); this backstops legacy/explicit in-repo --out-dir runs.

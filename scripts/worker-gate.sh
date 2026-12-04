@@ -112,18 +112,6 @@ static_checks_declare() {
   if [[ -f scripts/check-test-signal.ts && -f tests/scenarios/run-ledger.ts ]]; then
     static_check "bug-museum test-signal canary (finding ledger kill rate)" node scripts/check-test-signal.ts
   fi
-  # Benchmarks v2 contamination guard (<1s, hermetic): cross-suite dev/frozen_heldout split leaks, kovo-bench
-  # front-door law (no src/server imports), and per-suite polyglot share. Exports main() (in-process runner).
-  # Registered only when the tree ships the Tier 3 suites (synthetic fixture mini-repos omit benchmarks/).
-  if [[ -f scripts/check-bench-contamination.ts && -d benchmarks/advisory-replay ]]; then
-    static_check "benchmark contamination guard (split leak, front door, polyglot)" node scripts/check-bench-contamination.ts
-  fi
-  # Benchmarks v2 sprawl ratchet (<50ms, directory listings only): no new/resurrected top-level benchmarks/*
-  # dirs beyond the canonical suites + tracked legacy ones, and no new scripts/benchmark-* runners (new
-  # commands go behind scripts/kovo-bench.ts). Missing benchmarks/ is a clean PASS. Exports main() (in-process).
-  if [[ -f scripts/check-bench-sprawl.ts ]]; then
-    static_check "benchmark sprawl ratchet (suite dirs, ad-hoc runners)" node scripts/check-bench-sprawl.ts
-  fi
   # Confirmation-kernel structural ratchet (<1s, hermetic): line length, file bytes, and duplicated
   # is2xx / denied-status helper counts over scripts/kernel-manifest.json never exceed
   # scripts/kernel-guards-baseline.json.

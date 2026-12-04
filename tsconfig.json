@@ -12,5 +12,6 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "scripts", "tests", "*.config.ts"]
+  "include": ["src", "scripts", "tests", "*.config.ts"],
+  "exclude": ["tests/fixtures/mechanism-kit-twins"]
 }

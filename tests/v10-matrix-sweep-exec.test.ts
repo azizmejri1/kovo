@@ -1399,7 +1399,7 @@ test('REST & tRPC cross_tenant_secondary_fk body-injection slots inject victim o
 
 test('Wave 7 Pass-1: normalizes bare ORM relation FKs (project->projectId, team->team_id) and wraps Rails params.require(:task) via repoDir (0 clean-twin FP)', async t => {
   const { join } = await import('node:path')
-  const railforgeRepo = join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/apps/railforge/vulnerable')
+  const railforgeRepo = join(import.meta.dirname, 'fixtures/mechanism-kit-twins/railforge/vulnerable')
   for (const mode of ['vulnerable', 'clean'] as const) {
     const wireLog: Array<{ path: string; status: number; body: Record<string, unknown> }> = []
     const server = createServer((req, res) => {

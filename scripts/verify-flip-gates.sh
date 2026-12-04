@@ -50,7 +50,8 @@ readonly SCRIPT_NAME="verify-flip-gates"
 readonly SCHEMA="kovo.flip-gates.v1"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT
-# Flags gated by this runner. Keep in sync with OSS_FEATURE_FLAG_ALLOWLIST in scripts/oss-dogfood-vm.sh.
+# Flags gated by this runner. The external OSS dogfood VM harness (foundry) mirrors this list in its
+# OSS_FEATURE_FLAG_ALLOWLIST; update both when a flag is added or retired.
 readonly V10_FLAGS=(KOVO_V10_LEAD_MARKET KOVO_V10_MATRIX_SWEEP KOVO_V9_BROWSER_DISCOVERY)
 readonly L1_UNIT_SUITES=(tests/v9-phase0-and-multi-origin.test.ts tests/v9-durable-transcript.test.ts)
 readonly L1_E2E_SUITE="tests/ui/e2e-v9-realistic-blackbox.test.ts"
