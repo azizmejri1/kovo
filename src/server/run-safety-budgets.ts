@@ -799,17 +799,6 @@ export function selectWithPerKeyFloor<T>(
 }
 
 // ---------------------------------------------------------------------------
-// C2-B: Bounded planner-stage retry policy (no unbounded per-round retry spam)
-// ---------------------------------------------------------------------------
-
-export const PLANNER_STAGE_RETRY_DEFAULTS = {
-  /** Max `seedInvariants` attempts per run from the planner round loop. */
-  seedInvariantsMaxAttempts: 2,
-  /** Minimum delay between `seedInvariants` attempts after a failure. */
-  seedInvariantsRetryBackoffMs: 30_000,
-} as const
-
-// ---------------------------------------------------------------------------
 // R2-08: Fail-closed per-run async-poll safety budget policy & ledger
 // ---------------------------------------------------------------------------
 

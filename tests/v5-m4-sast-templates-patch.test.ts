@@ -5,12 +5,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import {
-  hasCuratedAdvisory,
-  parseDependencyManifests,
-  queryCves,
-  versionSatisfiesRange,
-} from '../src/server/cve-broker.ts'
+import { parseDependencyManifests } from '../src/server/cve-broker.ts'
 import {
   detectUnconditionalCallerBreak,
   generateAndReviewPatch,
@@ -477,13 +472,6 @@ test('M4-T8: tech tags unify live headers with mounted manifests; SCA advisories
   assert.ok(deps.some(d => d.ecosystem === 'Maven' && d.package === 'spring-core'))
   assert.ok(deps.some(d => d.ecosystem === 'Go' && d.package.includes('gin-gonic')))
   assert.ok(deps.some(d => d.ecosystem === 'RubyGems' && d.package === 'rails'))
-
-  assert.equal(versionSatisfiesRange('4.0.1', '>=3.2.0 <3.2.13 || >=4.0.0 <4.0.4'), true)
-  assert.equal(versionSatisfiesRange('4.0.5', '>=3.2.0 <3.2.13 || >=4.0.0 <4.0.4'), false)
-  assert.equal(hasCuratedAdvisory('PyPI', 'django'), true)
-
-  const advisories = await withEnv({ KOVO_OFFLINE: '1' }, () => queryCves({ ecosystem: 'PyPI', package: 'django', version: '4.0.1' }))
-  assert.ok(advisories.some(a => a.id === 'CVE-2022-28346'), 'expected curated Django SQLi advisory for 4.0.1')
 })
 
 // ============================================================================

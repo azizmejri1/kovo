@@ -8,18 +8,14 @@ import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { extractDeclaredOperations, parseDeclaredChainHops, type WorldGraphDeclaredOperation, type WorldGraphSpecInput } from '../../discovery/graph/world-graph.ts'
 import { derivePersonaTenancy, isMultiTenantTenancy, type LlmPlannerStepProposal } from './persona-tenancy.ts'
 import { classifyPersonaMetadata, type PersonaPrivilegeClassification } from '../../persona-privilege.ts'
-import type { Assignment, ChainStep, Fact, Run, Store } from '../../store.ts'
+import type { ChainStep, Fact } from '../../store.ts'
 import {
-  formatCanonicalChainHops,
-  MODE_A_COMPOSITE_PROOF_DIRECTIVE,
   normalizeHopEndpoint,
   type StructuredChainHopInput,
   type StructuredMultiHopStepFields,
 } from './greybox-coverage.ts'
 
 export {
-  formatCanonicalChainHops,
-  MODE_A_COMPOSITE_PROOF_DIRECTIVE,
   type StructuredChainHopInput,
   type StructuredMultiHopStepFields,
 }
@@ -31,51 +27,6 @@ export interface GreyBoxPersonaProfile {
 
 const GREYBOX_WORKER_BINDING_GUIDANCE =
   'Execution hygiene: (a) harvest concrete entity IDs, slugs, folder/project/resource names, and any persona-accessible API tokens/PATs/keys from initial read/variable/list endpoints BEFORE probing downstream parameterized/search/stream/mutating routes (never fabricate placeholder IDs); (b) when a persona holds multiple credential forms (cookie + PAT/API token/bearer header) or a prior hop leaks a minted session/token/PAT/SCIM credential, bind THAT exact credential form by sealing it via ctx.seal_capability and passing { capability: { handle, target: "bearer" } } (or cookie/header) while OMITTING as/persona — never set raw Authorization or fall back to the original low-priv persona; (c) when a prior response leaks any signing secret/salt/key (*Secret/*Salt/*Key/hmac*) and a downstream webhook/signed POST returns 401/403, seal it (kind: "hmac_key") and sign the payload with ctx.hmac_sign (outside ch.hop/ch.step) before posting; (d) when a non-JSON/CSV cross-tenant export URL has a query param referencing own tenant (?tenant=<own>), include a 2xx own-tenant baseline GET on the same route shape (swapping only the tenant path segment to own tenant) so the host verifies the foreign CSV diff; (e) on generic search/query/index/listing/filter probes use attacker-side single-tenant low-priv personas of the primary tenant (never multi-tenant/dual-member or secondary/peer-tenant personas unless the step explicitly targets a cross-tenant resource), and on OAuth/redirect routes test registered redirect_uri + relative subpath parameters (next, state, return_to) separately; (f) send every request to the exact origin its route was discovered on with the credential kind of its declared auth scheme (auth=...), and on a 404 carrying originHint retry the hinted origin / path casing instead of guessing.'
-
-export function isStructuredMultiHopStep(step: StructuredMultiHopStepFields): boolean {
-  return step.stepKind === 'multi_hop_chain' || (step.chainHops?.length ?? 0) >= 2
-}
-
-/**
- * Persist a `chain_hypothesis` fact and enrich any structured multi-hop step (`stepKind === 'multi_hop_chain'`
- * or `chainHops.length >= 2`) with canonical `Hop 1 (...) -> ...`, skills, `dependsOnFactIds`, and Mode-A directive.
- */
-export function prepareMultiHopChainStepForPersistence(input: {
-  storage: Store; run: Run; anchorWorker?: Assignment | null
-  step: StructuredMultiHopStepFields & { title: string; hypothesis: string; category: string; skills: readonly string[] }
-  validOrigins: readonly string[]; parentFactIds?: readonly string[]
-}): { isMultiHop: boolean; skills: string[]; dependsOnFactIds: string[]; hypothesis: string; chainFactId: string | null; hopDepth: number } {
-  const baseParents = [...new Set(input.parentFactIds ?? [])]
-  if (!isStructuredMultiHopStep(input.step)) {
-    return { isMultiHop: false, skills: [...input.step.skills], dependsOnFactIds: baseParents, hypothesis: input.step.hypothesis, chainFactId: null, hopDepth: 1 }
-  }
-  const defaultOrigin = input.validOrigins[0] ?? input.run.candidates[0]?.origin ?? ''
-  const canonicalChain = formatCanonicalChainHops(input.step.chainHops, defaultOrigin, input.step.terminalVulnClass)
-  const hopDepth = Math.max(2, input.step.chainHops?.length ?? parseDeclaredChainHops(input.step.hypothesis).length)
-  const skills = [...new Set([...input.step.skills, 'multihop-chains', 'chain-primitives'])]
-  const hypParts = [input.step.hypothesis.trim()]
-  if (canonicalChain && !/\bhop\s*1\b/i.test(input.step.hypothesis)) hypParts.push(`Chain trajectory: ${canonicalChain}.`)
-  if (!input.step.hypothesis.includes('ctx.prove_composite')) hypParts.push(MODE_A_COMPOSITE_PROOF_DIRECTIVE)
-  const hypothesis = hypParts.filter(Boolean).join(' ')
-  let chainFactId: string | null = null
-  const workers = input.anchorWorker ? [input.anchorWorker] : input.storage.workerList(input.run.id)
-  const anchor = input.anchorWorker ?? workers.find(w => w.phase === 'investigation') ?? workers[0]
-  if (anchor && defaultOrigin) {
-    const summaryText = canonicalChain ? `Chain hypothesis: ${input.step.title} | ${canonicalChain}` : `Chain hypothesis: ${input.step.title} | ${input.step.hypothesis}`
-    try {
-      chainFactId = input.storage.addFact(input.run, anchor, {
-        kind: 'note', origin: defaultOrigin, summary: summaryText.slice(0, 580), sourceOrigins: [...input.validOrigins],
-        data: {
-          subkind: 'chain_hypothesis', producer: 'llm_planner', source: 'llm_planner',
-          hypothesis: canonicalChain || input.step.hypothesis, category: input.step.category,
-          ...(input.step.chainHops?.length ? { chainHops: input.step.chainHops } : {}),
-          ...(input.step.terminalVulnClass ? { terminalVulnClass: input.step.terminalVulnClass } : {}),
-        },
-      }).id
-    } catch { chainFactId = null }
-  }
-  return { isMultiHop: true, skills, dependsOnFactIds: [...new Set([...baseParents, ...(chainFactId ? [chainFactId] : [])])], hypothesis, chainFactId, hopDepth }
-}
 
 export interface GreyBoxPersonaCandidate {
   handle: string; roleLabel: string; tenantRef?: string | null; privilege?: string | null; configIndex?: number

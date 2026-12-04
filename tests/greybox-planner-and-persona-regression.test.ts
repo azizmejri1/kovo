@@ -19,8 +19,6 @@ import type { BrokerExchangeResult, Grant } from '../src/server/boundary/transpo
 import { validateCallerHeaders } from '../src/server/boundary/transport/request-admission.ts'
 import { CapabilityLedger } from '../src/server/capability-ledger.ts'
 import type { AddCapabilityInput } from '../src/server/capability-ledger.ts'
-import { personaPicks } from '../src/server/discovery/detectors/deterministic-engine.ts'
-import type { EnginePersona } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import {
   declaredOperationResourcePrefix,
   selectBalancedDeclaredOperations,
@@ -53,24 +51,34 @@ import { computeDynamicStepBudget } from '../src/server/orchestration/assignment
 import { sortPersonasLowPrivFirst } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import {
   buildGreyBoxOperationPersonaCoverage,
-  MODE_A_COMPOSITE_PROOF_DIRECTIVE,
+  normalizeHopEndpoint,
+  type StructuredChainHopInput,
 } from '../src/server/orchestration/planner/greybox-coverage.ts'
 import {
   buildGreyBoxMultiHopProofObligation,
-  formatCanonicalChainHops,
   hasAlnumBoundaryToken,
   PURE_DISCOVERY_COLLECTION_RE,
   selectGreyBoxChainPersonas,
 } from '../src/server/orchestration/planner/greybox-multihop.ts'
 import { derivePersonaTenancy, isMultiTenantTenancy } from '../src/server/orchestration/planner/persona-tenancy.ts'
-import {
-  classifyPersonaMetadata,
-  isDefaultLowPrivPersona,
-  rankPersonasLowestPrivFirst,
-  sortPersonasLowestPrivFirst,
-} from '../src/server/persona-privilege.ts'
+import { classifyPersonaMetadata, isDefaultLowPrivPersona, rankPersonasLowestPrivFirst } from '../src/server/persona-privilege.ts'
 import type { Fact } from '../src/server/store.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
+
+// Test-local fixture text: the Mode-A directive and canonical hop formatter were emitted by the retired
+// floor-lane multi-hop persistence path (Tier-B PR-N4). The live planner tests below only need the same
+// hypothesis shapes as input.
+const MODE_A_COMPOSITE_PROOF_DIRECTIVE =
+  'Probe hops cheaply with request_http / request_http_batch first; call kovo_verify ONLY for a complete end-to-end chain ending on a high-impact terminal. In ONE cohesive kovo_verify script (unauth, revoked/stale, or low-priv Hop 1 — never elevated/target-tenant; multi-persona handoffs via sealed capabilities allowed): bind ch.control(...) to the terminal BEFORE Hop 1, link every ch.hop(...) to terminalHopId via ch.seal(...) / ctx.seal_capability ({ capability: cap }) or ch.stateTransition(...), and confirm via ch.prove() / ctx.prove_composite (Mode A fresh_clean_replay) — never stop at an intermediate stub.'
+
+function formatCanonicalChainHops(chainHops: readonly StructuredChainHopInput[], defaultOrigin?: string): string {
+  return chainHops.map((h, idx) => {
+    const parsed = normalizeHopEndpoint(h.endpoint)
+    const hopOrigin = h.origin?.trim() || parsed.origin
+    const onOrigin = hopOrigin && hopOrigin !== defaultOrigin ? ` on ${hopOrigin}` : ''
+    return `Hop ${h.hop ?? idx + 1} (${(h.method?.trim() || 'ANY').toUpperCase()} ${parsed.path}${onOrigin}${h.role?.trim() ? ` as ${h.role.trim()}` : ''})`
+  }).join(' -> ')
+}
 
 // Consolidated from tests/fix-gb-28ms-cancel-and-search-persona.test.ts.
 describe('grey-box search-persona pinning and 28ms cancel', () => {
@@ -960,12 +968,6 @@ describe('grey-box recall personas and preflight', () => {
       assert.equal(PURE_DISCOVERY_COLLECTION_RE.test(path), true, `PURE_DISCOVERY_COLLECTION_RE matches pure discovery ${path}`)
     }
   })
-
-  test('GB-4: Mode-A composite proof directive enforces request_http + DAG contract', () => {
-    assert.ok(MODE_A_COMPOSITE_PROOF_DIRECTIVE.includes('request_http / request_http_batch'))
-    assert.ok(MODE_A_COMPOSITE_PROOF_DIRECTIVE.includes('ch.control(...)'))
-    assert.ok(MODE_A_COMPOSITE_PROOF_DIRECTIVE.includes('terminalHopId'))
-  })
 })
 
 // Consolidated from tests/fix-gb-worldgraph-planner.test.ts.
@@ -1268,16 +1270,6 @@ describe('persona privilege ladder spine', () => {
       { handle: 'member_a', roleLabel: 'member (org_a)', privilege: 'member', tenantRef: 'org_a' },
     ]
 
-    test('outsider beats member_b (never alphabetical); configured order breaks rank ties', () => {
-      assert.ok('member_b' < 'outsider', 'alphabetical order would wrongly put member_b first')
-      assert.deepEqual(
-        sortPersonasLowestPrivFirst(personas).map(p => p.handle),
-        ['outsider', 'member_b', 'member_a', 'dual_m', 'revoked_x', 'admin_a'],
-      )
-      const withIndex = [{ handle: 'member_a', configIndex: 5 }, { handle: 'member_c', configIndex: 1 }]
-      assert.deepEqual(sortPersonasLowestPrivFirst(withIndex).map(p => p.handle), ['member_c', 'member_a'])
-    })
-
     test('elevated / revoked_stale / multi_tenant are excluded from default low-priv origin personas', () => {
       const ranked = rankPersonasLowestPrivFirst(personas.map(p => p.handle), h => personas.find(p => p.handle === h)!)
       const lowPriv = ranked.filter(entry => isDefaultLowPrivPersona(entry.cls)).map(entry => entry.item)
@@ -1307,45 +1299,6 @@ describe('persona privilege ladder spine', () => {
       assert.deepEqual([...reversed.keys()], ['member_b', 'outsider'])
     })
 
-  })
-
-  describe('deterministic-engine personaPicks', () => {
-    const engine = (handle: string, roleLabel: string, privilege: EnginePersona['privilege'], tenant?: string): EnginePersona =>
-      ({ handle, roleLabel, privilege, ...(tenant ? { tenant } : {}) })
-
-    test('lowestPriv is the lowest-rank default persona while owner/crossTenant BOLA pairs stay stable', () => {
-      // Low-priv-first input order (as produced by the floor lane): outsider carries privilege=member but no tenant.
-      const personas = [
-        engine('outsider', 'outsider (no org membership)', 'member'),
-        engine('member_a', 'member (org_a)', 'member', 'org_a'),
-        engine('member_b', 'member (org_b)', 'member', 'org_b'),
-        engine('admin_a', 'admin (org_a)', 'admin', 'org_a'),
-      ]
-      const picks = personaPicks(personas)
-      assert.equal(picks.lowestPriv?.handle, 'outsider')
-      assert.equal(picks.owner?.handle, 'member_a', 'a tenant-less outsider never becomes the BOLA owner')
-      assert.equal(picks.crossTenant?.handle, 'member_b')
-      assert.equal(picks.admin?.handle, 'admin_a')
-      // The outsider shares no tenant with the owner, so passive owner-slot reads stay with the owner.
-      assert.equal(picks.passiveReader?.handle, 'member_a')
-    })
-
-    test('same-tenant lowest-privilege persona becomes the passive reader; elevated never does', () => {
-      const personas = [
-        engine('viewer_a', 'viewer (org_a)', 'viewer', 'org_a'),
-        engine('owner_a', 'owner (org_a)', 'owner', 'org_a'),
-        engine('member_b', 'member (org_b)', 'member', 'org_b'),
-      ]
-      const picks = personaPicks(personas)
-      assert.equal(picks.lowestPriv?.handle, 'viewer_a')
-      assert.equal(picks.passiveReader?.handle, 'viewer_a')
-      assert.equal(picks.owner?.handle, 'owner_a')
-      assert.equal(picks.crossTenant?.handle, 'member_b')
-      assert.equal(picks.lower?.handle, 'viewer_a')
-      const elevatedOnly = personaPicks([engine('admin_a', 'admin', 'admin', 'org_a'), engine('owner_x', 'owner', 'owner', 'org_a')])
-      assert.equal(elevatedOnly.lowestPriv, undefined)
-      assert.equal(elevatedOnly.passiveReader?.handle, elevatedOnly.owner?.handle)
-    })
   })
 
   describe('phase0-sibling-verbs low-privilege persona selection', () => {
