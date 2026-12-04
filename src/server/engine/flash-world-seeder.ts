@@ -4,7 +4,7 @@
  * Deterministic World Builder (Rail 1, `domain-state-materializer.ts`) guesses REST shapes (`GET /me`, `POST /orgs/{id}/notes`).
  * tRPC superjson, GraphQL, RSC Flight, and Rails/Django form apps defeat it, leaving no real app tenant ids and no victim
  * canary objects. This rail hands the gap to the run's EXISTING turn driver (the run model, e.g. DeepSeek V4.1 Flash) for
- * one bounded `arm: 'setup'` session (<= 6 turns) with `read_source` / `grep_source` / `http_send` / `inspect_exchange` /
+ * one bounded `arm: 'setup'` session (<= 20 turns, ends early on a no-progress stall) with `read_source` / `grep_source` / `http_send` / `inspect_exchange` /
  * `mint_canary(purpose: 'victim_seed')` and a structured JSON `complete` summary (`register_world_entity` claims).
  *
  * The model only DRIVES setup traffic; the host decides what counts. Every claim is re-attested fail-closed against
@@ -42,8 +42,15 @@ import { runProposerSandboxed, type HelperFaultEvent } from './proposer-sandbox.
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
 
-/** Brief-mandated session bound: one clean setup session, never an open-ended exploration loop. */
-export const FLASH_WORLD_SEEDER_MAX_TURNS = 6
+/**
+ * Session ceiling: one clean setup session, never an open-ended exploration loop. C3-P1 S1: the former 6-turn micro-cap
+ * cut productive tRPC / GraphQL discovery off mid-ceremony (`flashSeederStatus: degraded`, `appTenants: 0` on every OSS
+ * app), so the ceiling is generous and the session instead ends as soon as it stalls (`FLASH_WORLD_SEEDER_STALL_TURNS`
+ * consecutive turns with no new host-recorded evidence) or the run budget / abort stops it.
+ */
+export const FLASH_WORLD_SEEDER_MAX_TURNS = 20
+/** Consecutive zero-progress turns (no new setup exchange, canary mint, or fresh source read) that end the session. */
+export const FLASH_WORLD_SEEDER_STALL_TURNS = 3
 const FLASH_WORLD_SEEDER_TOOL_NAMES: readonly string[] = ['read_source', 'grep_source', 'http_send', 'inspect_exchange', 'mint_canary', 'complete']
 const SEEDER_OP_KEY = 'stage0.5:flash_world_seeder'
 const SEEDER_BRANCH_ID = 'world_seeder'
@@ -194,7 +201,7 @@ function renderSystemPrompt(): string {
     '   as that persona carrying the returned kovo_tc_ token verbatim in a free-text field (name/title/description). Then read it back',
     '   as the same persona WITHOUT the token in the request (by id), so the response echoes token + id.',
     '3. If the app mints a derived credential (API key, invite/share token), mint at most one per persona via http_send.',
-    'You have at most 6 turns; batch independent calls in one turn. Finish with complete whose summary is ONLY this JSON:',
+    `You have at most ${FLASH_WORLD_SEEDER_MAX_TURNS} turns (the session ends early after ${FLASH_WORLD_SEEDER_STALL_TURNS} turns without new evidence); batch independent calls in one turn. Finish with complete whose summary is ONLY this JSON:`,
     '{"tenants":[{"principalId":"","appTenantId":"","field":"","exchangeId":""}],',
     ' "objects":[{"principalId":"","entity":"","id":"","canary":"","createExchangeId":"","readbackExchangeId":""}],',
     ' "credentials":[{"principalId":"","exchangeId":""}]}',
@@ -229,6 +236,7 @@ class FlashSeederSession {
   private readonly exchanges: SeederExchange[] = []
   private readonly tokens = new Map<string, string>() // kovo_tc_ token -> owner principal
   private readonly sent = new Set<string>()
+  private readonly sourceReads = new Set<string>() // distinct successful source reads (stall-progress watermark)
   private readonly diags: PreconditionUnsynthesizable[] = []
   private claims: WorldClaims | null = null
   private harvested: FlashWorldSeedResult | null = null
@@ -258,11 +266,13 @@ class FlashSeederSession {
       { role: 'system', content: renderSystemPrompt() },
       { role: 'user', content: renderBrief(this.input, this.origins) },
     ]
-    let callSeq = 0
+    let callSeq = 0, stallTurns = 0
     try {
       for (let turn = 1; turn <= FLASH_WORLD_SEEDER_MAX_TURNS; turn += 1) {
         this.checkStop(signal)
-        if (turn === FLASH_WORLD_SEEDER_MAX_TURNS) messages.push({ role: 'user', content: '[host] Final turn: call complete with the claims JSON now.' })
+        const finalTurn = turn === FLASH_WORLD_SEEDER_MAX_TURNS || stallTurns >= FLASH_WORLD_SEEDER_STALL_TURNS - 1
+        if (finalTurn) messages.push({ role: 'user', content: '[host] Final turn: call complete with the claims JSON now.' })
+        const watermark = this.progressWatermark()
         const actions = await this.input.turnDriver({ asset, branchId: SEEDER_BRANCH_ID, turn, messages: [...messages], toolNames: FLASH_WORLD_SEEDER_TOOL_NAMES, role: 'tactical' })
         this.turnsUsed = turn
         let done = false
@@ -281,6 +291,9 @@ class FlashSeederSession {
           messages.push({ role: 'tool', name: callId, content: await this.execute(tool, args, signal) })
         }
         if (done) return
+        // Stall guard: a turn that recorded no new exchange / canary / distinct source read made zero progress.
+        stallTurns = this.progressWatermark() === watermark ? stallTurns + 1 : 0
+        if (finalTurn) break
       }
       this.diag('persona', 'flash_world_seeder:complete', 'seeder_turns_exhausted')
     } catch (err) {
@@ -290,13 +303,18 @@ class FlashSeederSession {
     }
   }
 
+  /** Monotonic evidence watermark: host-recorded setup exchanges + minted canaries + distinct successful source reads. */
+  private progressWatermark(): number { return this.exchanges.length + this.tokens.size + this.sourceReads.size }
+
   private async execute(tool: string, args: Record<string, unknown>, signal: AbortSignal): Promise<string> {
     switch (tool) {
       case 'read_source':
       case 'grep_source': {
         const repo = this.input.repoDir
         if (!repo) return JSON.stringify({ ok: false, error: 'NO_REPO', detail: 'no white-box repository is mounted for this run' })
-        return tool === 'read_source' ? executeReadSource(repo, args) : executeGrepSource(repo, args)
+        const out = tool === 'read_source' ? executeReadSource(repo, args) : executeGrepSource(repo, args)
+        if (!out.startsWith('{"ok":false')) this.sourceReads.add(`${tool}|${JSON.stringify(args)}`)
+        return out
       }
       case 'mint_canary': return this.mintCanary(args)
       case 'http_send': return await this.httpSend(args, signal)
@@ -545,4 +563,65 @@ export async function runFlashWorldSeeder(input: FlashWorldSeederInput): Promise
     { code: 'precondition_unsynthesizable', kind: 'persona', precondition: `flash_world_seeder:${sandboxed.fault.reasonCode}`, reasonCode: 'seeder_fault' },
   ]
   return { ...partial, status: 'degraded', diagnostics, fault: sandboxed.fault }
+}
+
+/** Mutable runtime persona grant view (`ResolvedPersona` on the live broker grant) whose `tenantRef` feeds the adjudicators' fact log. */
+export interface AppTenantPersonaGrant { tenantRef?: string | null }
+export interface AppTenantBackfillResult {
+  /** `principalId -> tenantRef` written onto a grant that had none (never overwrites a configured / verified tenantRef). */
+  readonly backfilled: ReadonlyMap<string, string>
+  /** Principals left untouched, with a typed reason (fail-closed). */
+  readonly skipped: ReadonlyArray<{ readonly principalId: string; readonly reason: 'no_grant' | 'already_set' | 'unmapped_configured_tenant' | 'ambiguous_configured_tenant' }>
+}
+const UNRESOLVED_TENANT = 'unresolved'
+const ref = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim() : '')
+
+/**
+ * C3-P1 S1: structurally backfill host-attested Stage 0.5 app tenants (`WorldAppTenant`, Rail 1 readback or Rail 2 Flash
+ * seeder) into runtime persona grants whose `tenantRef` is missing, so the transcript adjudicators' fact log carries an
+ * actor tenant (`flow_canary` / `tenancy_canary` no longer reject `tenant_missing` on attested personas).
+ *
+ * Fail-closed tenant namespace: a configured `tenantRef` is never overwritten. When another persona with a configured
+ * `tenantRef` attested the SAME app tenant, that configured ref is reused (one tenant, one label). A fresh app tenant id is
+ * written only when every configured-tenant persona also has an attested app tenant (so "different label" provably means
+ * "different app tenant"); otherwise the persona is skipped — a backfilled id must never fake a cross-tenant split.
+ * Matching `GridPrincipal.tenantId` values that are still `unresolved` / empty adopt the same ref.
+ */
+export function backfillAttestedAppTenants(
+  appTenants: readonly WorldAppTenant[],
+  grants: ReadonlyMap<string, AppTenantPersonaGrant> | null | undefined,
+  principals: readonly GridPrincipal[] = [],
+): AppTenantBackfillResult {
+  const backfilled = new Map<string, string>(), skipped: Array<AppTenantBackfillResult['skipped'][number]> = []
+  if (!grants || appTenants.length === 0) return { backfilled, skipped }
+  const appOf = new Map<string, string>()
+  for (const t of appTenants) if (!appOf.has(t.principalId)) appOf.set(t.principalId, t.appTenantId)
+  const configuredByApp = new Map<string, Set<string>>(), configuredLabels = new Set<string>()
+  let unmappedConfigured = false
+  for (const [handle, grant] of grants) {
+    const configured = ref(grant.tenantRef)
+    if (!configured) continue
+    configuredLabels.add(configured.toLowerCase())
+    const app = appOf.get(handle)
+    if (app === undefined) { unmappedConfigured = true; continue }
+    configuredByApp.set(app, (configuredByApp.get(app) ?? new Set()).add(configured))
+  }
+  for (const [principalId, appTenantId] of appOf) {
+    const grant = grants.get(principalId)
+    if (!grant) { skipped.push({ principalId, reason: 'no_grant' }); continue }
+    if (ref(grant.tenantRef)) { skipped.push({ principalId, reason: 'already_set' }); continue }
+    const configured = configuredByApp.get(appTenantId)
+    if (configured && configured.size > 1) { skipped.push({ principalId, reason: 'ambiguous_configured_tenant' }); continue }
+    // A raw app id that happens to equal some configured label of ANOTHER app tenant is ambiguous: skip (fail closed).
+    if (!configured && configuredLabels.has(appTenantId.toLowerCase())) { skipped.push({ principalId, reason: 'ambiguous_configured_tenant' }); continue }
+    const next = configured ? [...configured][0]! : unmappedConfigured ? null : appTenantId
+    if (next === null) { skipped.push({ principalId, reason: 'unmapped_configured_tenant' }); continue }
+    grant.tenantRef = next
+    backfilled.set(principalId, next)
+  }
+  for (const p of principals) {
+    const next = backfilled.get(p.id)
+    if (next && (!ref(p.tenantId) || ref(p.tenantId).toLowerCase() === UNRESOLVED_TENANT)) p.tenantId = next
+  }
+  return { backfilled, skipped }
 }
