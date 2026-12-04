@@ -1,6 +1,6 @@
 /**
- * Council Option C Move 5 `flow-canary` oracle (pure, sync, fail-closed): a host-minted canary must flow victim seed
- * request bytes -> cross-tenant probe response bytes under attested custody. Byte-substring tests only (no codec/parse).
+ * `flow-canary` oracle (pure, sync, fail-closed): a host-minted canary must flow victim seed request bytes ->
+ * cross-tenant probe response bytes under attested custody. Byte-substring tests only; OOB tokens are HMAC-bound.
  */
 
 import { createHmac, timingSafeEqual } from 'node:crypto'
@@ -65,17 +65,13 @@ function bin(b: unknown): string | null {
   return s
 }
 
-const cp = (h: string, radix: number): string => {
-  const n = parseInt(h, radix)
-  return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ''
-}
+const cp = (h: string, radix: number): string => { const n = parseInt(h, radix); return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '' }
+const hx = (_m: string, h: string): string => cp(h, 16)
 /** Percent / `\u` / `\x` / HTML-entity decode, 3 rounds. */
 function decoded(s: string): string {
   let cur = s
   for (let i = 0; i < 3; i++) {
-    const next = cur.replace(PCT_RE, (_m, h: string) => cp(h, 16)).replace(UESC_RE, (_m, h: string) => cp(h, 16))
-      .replace(XESC_RE, (_m, h: string) => cp(h, 16)).replace(ENT_HEX_RE, (_m, h: string) => cp(h, 16))
-      .replace(ENT_DEC_RE, (_m, h: string) => cp(h, 10))
+    const next = cur.replace(PCT_RE, hx).replace(UESC_RE, hx).replace(XESC_RE, hx).replace(ENT_HEX_RE, hx).replace(ENT_DEC_RE, (_m, h: string) => cp(h, 10))
     if (next === cur) break
     cur = next
   }
@@ -128,10 +124,8 @@ interface Rec { readonly f: FlowCanaryFact; readonly req: string; readonly res: 
 
 function verdict(code: FlowCanaryReasonCode, reason: string, witness: string | null, missing: FlowCanaryMissingFact | null = null): FlowCanaryVerdict {
   const confirmed = code === 'confirmed'
-  return Object.freeze({
-    confirmed, oracleId: 'flow_canary' as const, reasonCode: code, missingFact: missing,
-    rejectedBy: confirmed ? null : code, reason, witnessExchangeId: witness,
-  })
+  return Object.freeze({ confirmed, oracleId: 'flow_canary' as const, reasonCode: code, missingFact: missing,
+    rejectedBy: confirmed ? null : code, reason, witnessExchangeId: witness })
 }
 
 function index(log: unknown): Map<string, Rec> | FlowCanaryVerdict {
@@ -234,8 +228,8 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
 export type OobCustodyCode = 'ok' | 'oob_malformed' | 'oob_weak_key' | 'oob_bad_signature' | 'oob_out_of_window' | 'oob_replayed'
 export interface OobCustodyBinding {
   readonly runNonce: string; readonly probeExchangeId: string; readonly targetOrigin: string; readonly hmacKey: string | Uint8Array
-  /** Host collector receipt time; `windowMs` is capped at 10 min. */
-  readonly receivedAtMs: number; readonly windowMs?: number; readonly consumedTokens?: ReadonlySet<string>
+  /** Host collector receipt time; `windowMs` is capped at 10 min. Replay Set required. */
+  readonly receivedAtMs: number; readonly windowMs?: number; readonly consumedTokens: ReadonlySet<string>
 }
 const OOB_RE = /^kovo-oob1\.(\d{13})\.([\w-]{43})$/
 const okId = (s: unknown): boolean => typeof s === 'string' && s.length >= 8 && !/[\0\s]/.test(s)
@@ -245,12 +239,13 @@ export function verifySignedOobCustodyToken(token: unknown, b: OobCustodyBinding
   const m = typeof token === 'string' ? OOB_RE.exec(token) : null
   let origin = ''
   try { origin = new URL(b.targetOrigin).origin } catch { origin = '' }
-  if (!m || !/^https?:\/\//.test(origin) || !okId(b.runNonce) || !okId(b.probeExchangeId) || !Number.isSafeInteger(b.receivedAtMs)) return r('oob_malformed')
+  if (!m || !/^https?:\/\//.test(origin) || !okId(b.runNonce) || !okId(b.probeExchangeId) || !Number.isSafeInteger(b.receivedAtMs)
+    || !(b.consumedTokens instanceof Set)) return r('oob_malformed')
   const key = typeof b.hmacKey === 'string' ? Buffer.from(b.hmacKey) : b.hmacKey instanceof Uint8Array ? b.hmacKey : null
-  if (!key || key.length < 32) return r('oob_weak_key')
+  if (!key || key.length < 32 || new Set(key).size < 8) return r('oob_weak_key')
   const sig = createHmac('sha256', key).update(['kovo-oob1', b.runNonce, b.probeExchangeId, origin, m[1]].join('\0')).digest('base64url')
   if (!timingSafeEqual(Buffer.from(sig), Buffer.from(m[2]!))) return r('oob_bad_signature')
   const age = b.receivedAtMs - Number(m[1])
   if (!(age >= 0 && age <= Math.min(b.windowMs ?? 6e5, 6e5))) return r('oob_out_of_window')
-  return r(b.consumedTokens?.has(m[0]) ? 'oob_replayed' : 'ok')
+  return r(b.consumedTokens.has(m[0]) ? 'oob_replayed' : 'ok')
 }

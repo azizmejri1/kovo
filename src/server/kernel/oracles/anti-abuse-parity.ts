@@ -16,7 +16,7 @@ export interface AntiAbuseExchange {
   readonly requestHeaders?: RateLimitHeadersLike; readonly requestBody?: unknown
   readonly responseHeaders?: RateLimitHeadersLike; readonly responseBody?: string | null
   readonly responseJson?: unknown; readonly hostWitness?: HostVerifiedExchangeWitness | null
-  /** Host-measured response latency. */
+  /** Host-measured ms (<= 1 day), on all burst exchanges or none. */
   readonly latencyMs?: number | null
 }
 export interface AntiAbuseParityInput {
@@ -51,7 +51,7 @@ const rej = (suffix: string, need: string, reason: string, ev: Obj = {}): AntiAb
 })
 const mit = (suffix: string, need: string, reason: string) => ({ suffix, need, reason })
 const med = (xs: number[]): number => xs.sort((a, b) => a - b)[(xs.length - 1) >> 1] ?? NaN
-/** Progressive-delay tarpit: last-third median >= 3x first-third and >= 400ms on a positive least-squares slope. */
+/** Tarpit: last-third median >= 3x first-third and >= 400ms, positive LSQ slope. */
 function tarpit(lat: readonly number[]): Obj | null {
   const n = lat.length, k = Math.floor(n / 3), mx = (n - 1) / 2, my = lat.reduce((s, x) => s + x, 0) / n
   const head = med(lat.slice(0, k)), tail = med(lat.slice(n - k)), slope = lat.reduce((s, y, i) => s + (i - mx) * (y - my), 0)
@@ -285,9 +285,10 @@ export function evaluateAntiAbuseParity(input: AntiAbuseParityInput): AntiAbuseP
     burstJson ||= jsonAuth(obj)
     if (xff.ok && xff.value && xff.value.trim()) distinctXff.add(xff.value.trim().toLowerCase())
     const l = ex.latencyMs
-    if (l != null && !(typeof l === 'number' && l >= 0 && l < Infinity)) return rej('malformed_exchange', 'valid_latency', ex.exchangeId)
+    if (l != null && !(typeof l === 'number' && l >= 0 && l <= 864e5)) return rej('malformed_exchange', 'valid_latency', ex.exchangeId)
     if (l != null) lat.push(l)
   }
+  if (lat.length % orderedBurst.length) return rej('malformed_exchange', 'valid_latency', 'partial')
   const tp = tarpit(lat)
   if (tp) return rej('tarpit_backoff_detected', 'zero_progressive_latency_backoff', 'Burst latency backs off.', tp)
   const fieldCheck = checkFields(orderedBurst.map(b => b.fields), ctrlFields)

@@ -26,7 +26,7 @@ interface C10Case { id: string; side: string; expected: { confirmed: boolean }; 
 const cases: C10Case[] = readdirSync(CORPUS_DIR).filter(f => /^c10-fp-abuse-oob-.*\.json$/.test(f)).sort()
   .map(f => JSON.parse(readFileSync(join(CORPUS_DIR, f), 'utf8')) as C10Case)
 
-const runOob = (p: OobPin) => verifySignedOobCustodyToken(p.token, { ...p.binding, ...(p.consumedTokens ? { consumedTokens: new Set(p.consumedTokens) } : {}) })
+const runOob = (p: OobPin) => verifySignedOobCustodyToken(p.token, { ...p.binding, consumedTokens: new Set(p.consumedTokens ?? []) })
 
 describe('c10 corpus pins (@kernel)', () => {
   it('ships >= 4 rejecting FP corpus cases, each with FP variants and a confirming clean twin', () => {
@@ -104,11 +104,19 @@ describe('anti_abuse_parity progressive-latency tarpit veto (@kernel)', () => {
     assert.equal(evaluateAntiAbuseParity(burstInput([...RAMP].reverse())).confirmed, true)
   })
 
-  it('tolerates partial latency but needs >= 6 measured attempts', () => {
+  it('fails closed on partial latency (a cherry-picked measured subset can hide the ramp)', () => {
     const sparse = RAMP.map((l, i) => (i % 3 === 1 ? undefined : l))
-    assert.equal(evaluateAntiAbuseParity(burstInput(sparse)).rejectedBy, 'anti_abuse_tarpit_backoff_detected')
+    assert.equal(evaluateAntiAbuseParity(burstInput(sparse)).rejectedBy, 'anti_abuse_malformed_exchange')
     const five = RAMP.map((l, i) => (i % 3 === 0 ? l : undefined))
-    assert.equal(evaluateAntiAbuseParity(burstInput(five)).confirmed, true)
+    assert.equal(evaluateAntiAbuseParity(burstInput(five)).rejectedBy, 'anti_abuse_malformed_exchange')
+    const headOnly = RAMP.map((l, i) => (i < 6 ? l : undefined))
+    assert.equal(evaluateAntiAbuseParity(burstInput(headOnly)).rejectedBy, 'anti_abuse_malformed_exchange')
+  })
+
+  it('fails closed on finite-but-absurd latency that would overflow the slope sum to NaN', () => {
+    assert.equal(evaluateAntiAbuseParity(burstInput([...RAMP.slice(0, 13), 1e308, 1.7e308])).rejectedBy, 'anti_abuse_malformed_exchange')
+    assert.equal(evaluateAntiAbuseParity(burstInput([...RAMP.slice(0, 14), 86_400_001])).rejectedBy, 'anti_abuse_malformed_exchange')
+    assert.equal(evaluateAntiAbuseParity(burstInput([...Array(14).fill(50), 86_400_000])).confirmed, true)
   })
 
   it('fails closed on malformed latency values (string, negative, NaN, Infinity)', () => {
@@ -140,7 +148,7 @@ const mint = (run: string, probe: string, origin: string, at: number, key: strin
 }
 const bind = (o: Partial<OobCustodyBinding> = {}): OobCustodyBinding => ({
   runNonce: 'run_unit_alpha_0001', probeExchangeId: 'ex_probe_0042', targetOrigin: 'https://media.example.test',
-  hmacKey: KEY, receivedAtMs: T0 + 5_000, ...o,
+  hmacKey: KEY, receivedAtMs: T0 + 5_000, consumedTokens: new Set<string>(), ...o,
 })
 const TOKEN = mint('run_unit_alpha_0001', 'ex_probe_0042', 'https://media.example.test', T0)
 
@@ -179,11 +187,21 @@ describe('verifySignedOobCustodyToken (@kernel)', () => {
       bind({ probeExchangeId: 'ex probe 42' }), bind({ receivedAtMs: Number.NaN }), bind({ receivedAtMs: 1.5 }),
     ]) assert.equal(verifySignedOobCustodyToken(TOKEN, b).reasonCode, 'oob_malformed', JSON.stringify(b))
     assert.equal(verifySignedOobCustodyToken(TOKEN, null as unknown as OobCustodyBinding).reasonCode, 'oob_malformed')
+    // Replay protection is not opt-in: a binding without a consumed-token Set fails closed.
+    for (const consumedTokens of [undefined, null, ['x'], { has: () => false }]) {
+      const b = { ...bind(), consumedTokens } as unknown as OobCustodyBinding
+      assert.equal(verifySignedOobCustodyToken(TOKEN, b).reasonCode, 'oob_malformed', String(consumedTokens))
+    }
   })
 
   it('rejects weak or missing HMAC keys', () => {
     assert.equal(verifySignedOobCustodyToken(TOKEN, bind({ hmacKey: 'short-key' })).reasonCode, 'oob_weak_key')
     assert.equal(verifySignedOobCustodyToken(TOKEN, bind({ hmacKey: undefined as unknown as string })).reasonCode, 'oob_weak_key')
+    // Placeholder keys of sufficient length but trivial entropy (all-zero bytes, repeated char) are refused.
+    assert.equal(verifySignedOobCustodyToken(mint('run_unit_alpha_0001', 'ex_probe_0042', 'https://media.example.test', T0, Buffer.alloc(32)),
+      bind({ hmacKey: Buffer.alloc(32) })).reasonCode, 'oob_weak_key')
+    assert.equal(verifySignedOobCustodyToken(TOKEN, bind({ hmacKey: 'a'.repeat(64) })).reasonCode, 'oob_weak_key')
+    assert.equal(verifySignedOobCustodyToken(TOKEN, bind({ hmacKey: Buffer.from('0123456789abcdef'.repeat(4), 'hex') })).reasonCode, 'oob_bad_signature')
   })
 
   it('caps and honours the custody window; non-finite windows fail closed', () => {

@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 70,
-    "totalBytes": 2375320,
+    "totalBytes": 2375416,
     "over35KB": 11,
     "over160CharLines": 496,
     "is2xxCopies": 0,
@@ -162,7 +162,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/anti-abuse-parity.ts": {
-      "bytes": 24123,
+      "bytes": 24219,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
