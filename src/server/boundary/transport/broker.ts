@@ -70,6 +70,7 @@ import { createH1Transport } from './transports/h1.ts'
 import { createH2Transport } from './transports/h2.ts'
 import { createWsTransport } from './transports/ws.ts'
 import { bodyPreviewLimit, withAbort } from './wire-helpers.ts'
+import { acquireOriginWirePermit, computeCredentialFingerprint, recordOriginWireFailure, type OriginBudgetBreakerConfig, type OriginBudgetEvent, type OriginBudgetEventKind } from './origin-budget-breaker.ts'
 import { forgetPersonaCookieJars, isBehavioralIdentityCookie, notePersonaCookieJar } from '../identity/cookie-ablation.ts'
 import type { PersonaCookieLedger } from '../identity/cookie-ablation.ts'
 import { err, ok, unwrapOrThrow, type BrokerRejection, type Result } from '../../core/fx/index.ts'
@@ -266,6 +267,8 @@ export interface BrokerExchangeResult {
    */
   wireCredentialProvenance?: WireCredentialProvenance
   credentialFingerprint?: string
+  /** C10: alias-invariant principal fingerprint (16-byte hex or `'anon'`, `computeCredentialFingerprint`); persona-agnostic. */
+  principalCredentialFingerprint?: string
   egressIp?: string | null
   /**
    * Redacted structural evidence that secret-shaped values were present in the raw response body
@@ -477,6 +480,7 @@ export type BrokerLoadEventKind =
   | 'broker.origin_breaker_open'
   | 'broker.route_breaker_open'
   | 'broker.aggregate_cap_wait'
+  | OriginBudgetEventKind
 
 export interface BrokerLoadEvent {
   kind: BrokerLoadEventKind
@@ -647,6 +651,8 @@ export type BrokerOptions = {
   targetClassOverride?: TargetClass
   /** R2-16: Structured throttle / breaker / aggregate-cap telemetry callback. */
   onLoadEvent?: (event: BrokerLoadEvent) => void
+  /** C14: opt-in run-scoped pre-dial wire budget + tarpit quarantine (`origin-budget-breaker.ts`); runless calls are exempt. */
+  originBudgetBreaker?: OriginBudgetBreakerConfig
 }
 
 const maxRedirects = 8
@@ -704,6 +710,8 @@ interface StoredCsrfToken {
   sourceKind: 'cookie' | 'meta' | 'hidden_input' | 'json' | 'header' | 'vault_cookie'
   detectedName?: string
   updatedAt: number
+  /** Broker-wide monotonic write stamp (jar writes only); orders same-origin fallbacks without same-ms ties. */
+  generation?: number
 }
 
 /** Browser-safe projection of a jar cookie, used to mirror non-HttpOnly cookies into Playwright. */
@@ -2152,6 +2160,7 @@ export class RequestBroker implements BrokerPort {
   private reauthHandler?: BrokerOptions['reauth']
   private mintIsolatedSessionHandler?: BrokerOptions['mintIsolatedSession']
   private readonly isolatedSessions = new IsolatedSessionCache()
+  private csrfGeneration = 0
 
   constructor(options: BrokerOptions = {}) {
     this.options = options
@@ -2863,20 +2872,6 @@ export class RequestBroker implements BrokerPort {
     const csrfPathPrefix = normalizeCookiePath(undefined, url.pathname)
     const csrfMapKey = `${url.origin}\0${csrfPathPrefix}`
 
-    const evictOldestCsrfIfNeeded = (incomingKey: string) => {
-      if (jar.csrfTokens.has(incomingKey)) {
-        jar.csrfTokens.delete(incomingKey)
-        return
-      }
-      while (jar.csrfTokens.size >= maxCookies) {
-        const oldest = jar.csrfTokens.keys().next().value
-        if (oldest === undefined) break
-        this.releaseJarSecretSlot(jar, `csrf:${oldest}`, retiredSecrets)
-        this.releaseJarSecretSlot(jar, `csrf_raw:${oldest}`, retiredSecrets)
-        jar.csrfTokens.delete(oldest)
-      }
-    }
-
     for (const item of parsedEntries) {
       const cookieSlot = `cookie:${item.entry.key}`
       if (item.action === 'delete') {
@@ -2911,24 +2906,7 @@ export class RequestBroker implements BrokerPort {
       jar.cookies.set(item.entry.key, item.entry)
 
       if (csrfCookieNameRegex.test(item.entry.name) && item.entry.value) {
-        const decodedCsrf = decodeCsrfValue(item.entry.value)
-        evictOldestCsrfIfNeeded(csrfMapKey)
-        const csrfBound = this.bindJarSecretSlot(
-          jar,
-          `csrf:${csrfMapKey}`,
-          `csrf:${jar.session}:${item.entry.name}`,
-          decodedCsrf,
-          bindOpts,
-        )
-        this.releaseJarSecretSlot(jar, `csrf_raw:${csrfMapKey}`, retiredSecrets)
-        if (csrfBound) {
-          jar.csrfTokens.set(csrfMapKey, {
-            value: decodedCsrf,
-            sourceKind: 'cookie',
-            detectedName: item.entry.name,
-            updatedAt: Date.now(),
-          })
-        }
+        this.writeJarCsrfToken(jar, csrfMapKey, { value: decodeCsrfValue(item.entry.value), sourceKind: 'cookie', detectedName: item.entry.name }, bindOpts)
       }
     }
 
@@ -2937,60 +2915,54 @@ export class RequestBroker implements BrokerPort {
       const raw = response.headers[headerName]
       const value = Array.isArray(raw) ? raw[0] : raw
       if (!value || !value.trim()) continue
-      const token = decodeCsrfValue(value.trim())
-      evictOldestCsrfIfNeeded(csrfMapKey)
-      const csrfBound = this.bindJarSecretSlot(
-        jar,
-        `csrf:${csrfMapKey}`,
-        `csrf:${jar.session}:${headerName}`,
-        token,
-        bindOpts,
-      )
-      this.releaseJarSecretSlot(jar, `csrf_raw:${csrfMapKey}`, retiredSecrets)
-      if (csrfBound) {
-        jar.csrfTokens.set(csrfMapKey, {
-          value: token,
-          sourceKind: 'header',
-          detectedName: headerName,
-          updatedAt: Date.now(),
-        })
-      }
+      this.writeJarCsrfToken(jar, csrfMapKey, { value: decodeCsrfValue(value.trim()), sourceKind: 'header', detectedName: headerName }, bindOpts)
       break
     }
 
     const bodyCsrf = extractCsrfFromBody(mediaType, response.body ?? '')
-    if (bodyCsrf) {
-      const decodedBodyCsrf = decodeCsrfValue(bodyCsrf.value)
-      evictOldestCsrfIfNeeded(csrfMapKey)
-      const csrfBound = this.bindJarSecretSlot(
-        jar,
-        `csrf:${csrfMapKey}`,
-        `csrf:${jar.session}:${bodyCsrf.detectedName ?? 'token'}`,
-        decodedBodyCsrf,
-        bindOpts,
-      )
-      let rawBound = true
-      if (bodyCsrf.value !== decodedBodyCsrf) {
-        rawBound = this.bindJarSecretSlot(
-          jar,
-          `csrf_raw:${csrfMapKey}`,
-          `csrf:${jar.session}:${bodyCsrf.detectedName ?? 'token'}`,
-          bodyCsrf.value,
-          bindOpts,
-        )
-      } else {
-        this.releaseJarSecretSlot(jar, `csrf_raw:${csrfMapKey}`, retiredSecrets)
-      }
-      if (csrfBound && rawBound) {
-        jar.csrfTokens.set(csrfMapKey, {
-          ...bodyCsrf,
-          value: decodedBodyCsrf,
-          updatedAt: Date.now(),
-        })
-      }
-    }
+    if (bodyCsrf) this.writeJarCsrfToken(jar, csrfMapKey, { ...bodyCsrf, value: decodeCsrfValue(bodyCsrf.value) }, bindOpts, bodyCsrf.value)
 
     return { retiredSecrets, transientSecrets }
+  }
+
+  /**
+   * Single generation-stamped CSRF jar write (LRU-evicting): redaction-bind the decoded token (and its raw form when it
+   * differs) BEFORE storing it, so a redaction-cap overflow fails closed and never leaves an unredacted jar token.
+   */
+  private writeJarCsrfToken(
+    jar: SessionJar, mapKey: string, token: Omit<StoredCsrfToken, 'updatedAt' | 'generation'>,
+    bindOpts: { storage?: SecondOrderStore; wasMutating: boolean; retiredSecrets: NamedSecret[]; transientSecrets: NamedSecret[] }, rawValue = token.value,
+  ): StoredCsrfToken | null {
+    const maxTokens = Math.max(1, Math.min(this.options.maxCookiesPerJar ?? 32, 64))
+    if (!jar.csrfTokens.delete(mapKey)) { // re-inserting an existing key refreshes its LRU slot; otherwise evict oldest
+      for (const oldest of jar.csrfTokens.keys()) {
+        if (jar.csrfTokens.size < maxTokens) break
+        this.releaseJarSecretSlot(jar, `csrf:${oldest}`, bindOpts.retiredSecrets)
+        this.releaseJarSecretSlot(jar, `csrf_raw:${oldest}`, bindOpts.retiredSecrets)
+        jar.csrfTokens.delete(oldest)
+      }
+    }
+    const label = `csrf:${jar.session}:${token.detectedName ?? 'token'}`
+    const bound = this.bindJarSecretSlot(jar, `csrf:${mapKey}`, label, token.value, bindOpts)
+    let rawBound = true
+    if (rawValue === token.value) this.releaseJarSecretSlot(jar, `csrf_raw:${mapKey}`, bindOpts.retiredSecrets)
+    else rawBound = this.bindJarSecretSlot(jar, `csrf_raw:${mapKey}`, label, rawValue, bindOpts)
+    if (!bound || !rawBound) return null
+    const stored: StoredCsrfToken = { ...token, updatedAt: Date.now(), generation: ++this.csrfGeneration }
+    jar.csrfTokens.set(mapKey, stored)
+    return stored
+  }
+
+  /**
+   * C14: sync a CSRF token observed off the broker wire (browser DOM / XHR header) into the persona's EXISTING jar for
+   * `origin` (a page URL scopes it to that path prefix). Returns the stamped generation, or `null` when no jar exists.
+   */
+  syncObservedCsrfToken(origin: string, persona: JarKeyScope, token: string, source: StoredCsrfToken['sourceKind']): number | null {
+    const jar = this.sessionJars.get(resolveJarKey(persona).jarKey), value = decodeCsrfValue(token.trim())
+    const url = URL.canParse(origin) ? new URL(origin) : null
+    if (!jar || !url || !value) return null
+    const bindOpts = { wasMutating: false, retiredSecrets: [], transientSecrets: [] }
+    return this.writeJarCsrfToken(jar, `${url.origin}\0${normalizeCookiePath(undefined, url.pathname)}`, { value, sourceKind: source, detectedName: `observed_${source}` }, bindOpts)?.generation ?? null
   }
 
   /** Look up a CSRF token for a hop: `(origin, pathPrefix)` first, then most-recent origin fallback. */
@@ -3002,7 +2974,7 @@ export class RequestBroker implements BrokerPort {
     let latest: StoredCsrfToken | undefined
     for (const [key, token] of jar.csrfTokens.entries()) {
       if (!key.startsWith(`${url.origin}\0`)) continue
-      if (!latest || token.updatedAt > latest.updatedAt) latest = token
+      if (!latest || (token.generation ?? 0) > (latest.generation ?? 0)) latest = token
     }
     return latest
   }
@@ -3477,8 +3449,9 @@ export class RequestBroker implements BrokerPort {
   private recordTransportFailure(
     origin: string,
     audit: Grant['audit'],
-    meta: { runId?: string | null; targetClass?: TargetClass; storage?: SecondOrderStore } = {},
+    meta: { runId?: string | null; targetClass?: TargetClass; storage?: SecondOrderStore; err?: unknown } = {},
   ) {
+    recordOriginWireFailure(meta.runId, origin, meta.err, this.originBudgetEmitter(origin, meta.runId ?? null, meta.storage, meta.targetClass))
     const state = this.health(origin)
     const now = this.now()
     const windowMs = this.options.circuitWindowMs ?? TARGET_LOAD_POLICY_DEFAULTS.circuitWindowMs
@@ -3488,6 +3461,10 @@ export class RequestBroker implements BrokerPort {
     if (state.errors5xx.length >= threshold) {
       this.openOriginCircuit(origin, state, `Observed ${state.errors5xx.length} connection resets/timeouts within ${Math.round(windowMs / 1000)}s.`, audit, meta)
     }
+  }
+
+  private originBudgetEmitter(origin: string, runId: string | null, storage?: SecondOrderStore, targetClass?: TargetClass): (e: OriginBudgetEvent) => void {
+    return e => this.emitLoadEvent({ ...e, runId, targetClass: targetClass ?? classifyTargetClass(origin, { targetClassOverride: this.options.targetClassOverride }) }, storage)
   }
 
   /**
@@ -3577,6 +3554,8 @@ export class RequestBroker implements BrokerPort {
       const ipTokensOk = !ipBucket || ipBucket.tokens >= 1
       const ipConcurrencyOk = bypassConcurrency || !ipBucket || ipBucket.inFlight < ipInFlightCap
       if (retryAfterWait <= 0 && concurrencyOk && state.tokens >= 1 && apexTokensOk && ipTokensOk && ipConcurrencyOk) {
+        const wire = acquireOriginWirePermit(telemetryRunId, origin, this.options.originBudgetBreaker, this.originBudgetEmitter(origin, telemetryRunId, slotOptions?.storage, targetClass))
+        if (!wire.ok) throw new BrokerCircuitOpen(origin, `pre-dial ${wire.reason}`)
         state.tokens -= 1
         if (apexBucket) apexBucket.tokens -= 1
         if (ipBucket) {
@@ -3590,6 +3569,7 @@ export class RequestBroker implements BrokerPort {
           released = true
           state.inFlight = Math.max(0, state.inFlight - 1)
           if (ipBucket) ipBucket.inFlight = Math.max(0, ipBucket.inFlight - 1)
+          wire.settle()
         }
       }
 
@@ -5202,7 +5182,7 @@ export class RequestBroker implements BrokerPort {
           setCookies: parseSetCookies(response.headers), bodyPreview: safeBody.slice(0, bodyPreviewLimit),
           body: safeBody, bodySha256, bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
           bodyTruncated: Boolean(response.bodyTruncated), durationMs: Date.now() - started,
-          wireCredentialProvenance, credentialFingerprint: computeWireCredentialFingerprint(outboundHeaders, personaHandle ?? null, wireCredentialProvenance), ...(response.egressIp ? { egressIp: response.egressIp } : {}), secretMatches, ...(response.tls ? { tls: response.tls } : {}), observation: obs,
+          wireCredentialProvenance, credentialFingerprint: computeWireCredentialFingerprint(outboundHeaders, personaHandle ?? null, wireCredentialProvenance), principalCredentialFingerprint: computeCredentialFingerprint(outboundHeaders), ...(response.egressIp ? { egressIp: response.egressIp } : {}), secretMatches, ...(response.tls ? { tls: response.tls } : {}), observation: obs,
         }
       },
     }
@@ -5214,7 +5194,7 @@ export class RequestBroker implements BrokerPort {
         this.recordTransportFailure(url.origin, grant.audit, {
           runId: telemetryRunId,
           targetClass: hopTargetClass,
-          storage: grant.storage,
+          storage: grant.storage, err,
         })
       }
     }
@@ -5629,7 +5609,7 @@ export class RequestBroker implements BrokerPort {
           setCookies: parseSetCookies(response.headers), bodyPreview: safeBody.slice(0, bodyPreviewLimit),
           body: safeBody, bodySha256, bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
           bodyTruncated: Boolean(response.bodyTruncated), durationMs: Date.now() - started,
-          wireCredentialProvenance, credentialFingerprint: computeWireCredentialFingerprint(outboundHeaders, personaHandle ?? null, wireCredentialProvenance), ...(response.egressIp ? { egressIp: response.egressIp } : {}), secretMatches, ...(response.tls ? { tls: response.tls } : {}), observation: obs,
+          wireCredentialProvenance, credentialFingerprint: computeWireCredentialFingerprint(outboundHeaders, personaHandle ?? null, wireCredentialProvenance), principalCredentialFingerprint: computeCredentialFingerprint(outboundHeaders), ...(response.egressIp ? { egressIp: response.egressIp } : {}), secretMatches, ...(response.tls ? { tls: response.tls } : {}), observation: obs,
         }
       },
     }
@@ -5638,7 +5618,7 @@ export class RequestBroker implements BrokerPort {
         this.recordTransportFailure(url.origin, grant.audit, {
           runId: telemetryRunId,
           targetClass: hopTargetClass,
-          storage: grant.storage,
+          storage: grant.storage, err,
         })
       }
     }
