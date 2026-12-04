@@ -25,6 +25,7 @@ import { MAX_SOURCE_CALLS_PER_ASSET } from './source-call-budgets.ts'
 import { repoBashPromptRule } from './repo-bash.ts'
 import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
 import { compareDossiersDeterministicFirst, isDeterministicDossier } from './whitebox-hypothesis-selection.ts'
+import { entityFitness, entityTokensOfPath } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 
 export interface AssetOwnerSystemPromptInput {
   readonly asset: CrownJewelAsset
@@ -43,6 +44,15 @@ export interface AssetOwnerSystemPromptInput {
   readonly personaLedger?: Pick<PersonaObjectLedger, 'list' | 'size'> | null
   readonly wireCatalog?: Pick<WireTemplateCatalog, 'topTemplates' | 'size'> | null
   readonly maxChars?: number
+}
+
+/** One focused work item (a single code-audit hypothesis / lead) plus its complete local context. */
+export interface FocusedItemDossierInput {
+  readonly hypothesis: CodeAuditHypothesis
+  /** Source slices (those on the item's file / related files first) and guard-diff lines, all rendered untruncated. */
+  readonly handlerSlices?: readonly AuthXRayCodeSlice[]; readonly guardDiff?: string | readonly string[]
+  readonly wireExemplars?: readonly WireExemplar[]; readonly wireCatalog?: Pick<WireTemplateCatalog, 'topTemplates' | 'size'> | null
+  readonly personaLedger?: Pick<PersonaObjectLedger, 'list' | 'size'> | null; readonly allowedOrigins?: readonly string[]; readonly maxChars?: number
 }
 
 export interface PersonaWorldStateInput {
@@ -84,9 +94,12 @@ const DEFAULT_DIGEST_BUDGET = 1800
 const DEFAULT_WORLD_STATE_BUDGET = 1600
 const DEFAULT_DRAFT_BUDGET = 1200
 const DEFAULT_DIRECTIVE_BUDGET = 900
-const MAX_ROUTES_RENDERED = 14
+/** System-prompt budget shares (not item counts): routes / full hypotheses / one-line hypothesis index, then an omission line. */
+const ROUTE_SECTION_SHARE = 0.12, HYPOTHESIS_SECTION_SHARE = 0.3, INDEX_SECTION_SHARE = 0.05
+/** Focused 1-item dossier single-turn budget (chars) and the system-prompt budget for a focused 1-lead asset. */
+export const DEFAULT_FOCUSED_DOSSIER_BUDGET = 24_000
+const DEFAULT_FOCUSED_SYSTEM_BUDGET = 36_000
 const MAX_INVARIANTS_RENDERED = 6
-const MAX_HYPOTHESES_RENDERED = 8
 const GENERIC_PATH_SEGMENTS: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest', 'svc', 'service', 'services', ':id'])
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const READONLY_ROLE_TOKENS: ReadonlySet<string> = new Set([
@@ -156,14 +169,15 @@ function selectOriginMatchedHypotheses(
   return filtered.map(s => s.h)
 }
 
-function formatVerificationHintLine(hint: VerificationHint): string | undefined {
+function formatVerificationHintLine(hint: VerificationHint, complete = false): string | undefined {
   const parts: string[] = []
-  if (hint.requiredHeaders && hint.requiredHeaders.length > 0) parts.push(`headers=[${hint.requiredHeaders.slice(0, 6).join(', ')}]`)
+  if (hint.requiredHeaders && hint.requiredHeaders.length > 0) parts.push(`headers=[${(complete ? hint.requiredHeaders : hint.requiredHeaders.slice(0, 6)).join(', ')}]`)
   if (hint.actionId) parts.push(`action=${hint.actionId}`)
   if (hint.selfRegisterEndpoint) parts.push(`self_register=${hint.selfRegisterEndpoint}`)
   if (hint.controlVsVariant) parts.push(`differential=${hint.controlVsVariant}`)
   if (hint.inspectSignal) parts.push(`inspect=${hint.inspectSignal}`)
-  return parts.length > 0 ? `  verify_hint: ${parts.join(' | ').slice(0, 380)}` : undefined
+  const joined = parts.join(' | ')
+  return parts.length > 0 ? `  verify_hint: ${complete ? joined : joined.slice(0, 380)}` : undefined
 }
 
 /**
@@ -210,7 +224,7 @@ function renderCorroborateLine(h: DossierHypothesis, renderedPath: string | unde
   return undefined
 }
 
-function renderCodeAuditHypothesisLines(shown: readonly DossierHypothesis[]): string[] {
+function renderHypothesisPreambleLines(shown: readonly DossierHypothesis[]): string[] {
   if (shown.length === 0) return []
   const basePaths = [...new Set(shown.map(h => normalizeBasePath(h.basePath)).filter(Boolean))]
   const lines: string[] = [
@@ -222,38 +236,74 @@ function renderCodeAuditHypothesisLines(shown: readonly DossierHypothesis[]): st
   }
   if (shown.some(hasServerActionHint)) lines.push(NEXT_ACTION_USAGE_RULE)
   if (shown.some(h => hasCorroboratedModernSaasLead(h) !== null)) lines.push('Leads marked "corroborate (REQUIRED)" are confirmed ONLY by verify_corroborated (not verify_chain): run each exact recipe and call verify_corroborated once per lead.')
-  for (let i = 0; i < shown.length; i += 1) {
-    const h = shown[i]!
-    const bp = normalizeBasePath(h.basePath)
-    const renderedPath = h.pathTemplate ? (bp ? applyBasePath(bp, h.pathTemplate) : h.pathTemplate) : undefined
-    const routePart = h.routeOrAction || (renderedPath ? `${h.method ?? ''} ${renderedPath}`.trim() : '')
-    const locPart = h.file ? `${h.file}${typeof h.line === 'number' && h.line > 0 ? `:${h.line}` : ''}` : ''
-    const meta: string[] = []
-    if (locPart) meta.push(locPart)
-    if (h.appId) meta.push(`app=${h.appId}`)
-    if (bp) meta.push(`basePath=${bp}`)
-    if (h.evidenceSource) meta.push(`source=${h.evidenceSource}`)
-    if (h.authState) meta.push(`authState=${h.authState}`)
-    if (h.sinkKind) meta.push(`sink=${h.sinkKind}`)
-    if (h.authCheck) meta.push(`auth=${h.authCheck}`)
-    if (h.ownershipCheck) meta.push(`owner=${h.ownershipCheck}`)
-    const header = [routePart, meta.length > 0 ? `(${meta.join('; ')})` : ''].filter(Boolean).join(' ')
-    const body = (h.detail && h.detail.trim().length > h.summary.trim().length ? h.detail : h.summary).trim().slice(0, 320)
-    lines.push(`- [H${i + 1}] ${header ? `${header} — ` : ''}${body}`)
-    if (Array.isArray(h.relatedFiles) && h.relatedFiles.length > 0) {
-      lines.push(`  related_files: ${h.relatedFiles.slice(0, 6).join(', ')}`)
-    }
-    if (h.verificationHint) {
-      const hintLine = formatVerificationHintLine(h.verificationHint)
-      if (hintLine) lines.push(hintLine)
-    }
-    if (isHeaderPresenceOrGatewayHypothesis(h)) {
-      lines.push(`  header_probe: Header-presence-only / missing-gateway route — run anon differential: (1) control principalId="anon" with NO Authorization header (expect 401/403), then (2) variant principalId="anon" with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (the ONLY synthetic Authorization sentinel allowed on anon; never send on persona arms).`)
-    }
-    const corroborateLine = renderCorroborateLine(h, renderedPath)
-    if (corroborateLine) lines.push(corroborateLine)
-  }
   return lines
+}
+
+function hypothesisRoute(h: DossierHypothesis): { renderedPath: string | undefined; routePart: string; locPart: string } {
+  const bp = normalizeBasePath(h.basePath)
+  const renderedPath = h.pathTemplate ? (bp ? applyBasePath(bp, h.pathTemplate) : h.pathTemplate) : undefined
+  const routePart = h.routeOrAction || (renderedPath ? `${h.method ?? ''} ${renderedPath}`.trim() : '')
+  const locPart = h.file ? `${h.file}${typeof h.line === 'number' && h.line > 0 ? `:${h.line}` : ''}` : ''
+  return { renderedPath, routePart, locPart }
+}
+
+/** One hypothesis entry; `complete` renders the full detail and every related file (focused 1-item dossiers). */
+function renderHypothesisEntryLines(h: DossierHypothesis, index: number, complete = false): string[] {
+  const lines: string[] = []
+  const bp = normalizeBasePath(h.basePath)
+  const { renderedPath, routePart, locPart } = hypothesisRoute(h)
+  const meta = [locPart, h.appId && `app=${h.appId}`, bp && `basePath=${bp}`, h.evidenceSource && `source=${h.evidenceSource}`, h.authState && `authState=${h.authState}`,
+    h.sinkKind && `sink=${h.sinkKind}`, h.authCheck && `auth=${h.authCheck}`, h.ownershipCheck && `owner=${h.ownershipCheck}`].filter((m): m is string => Boolean(m))
+  const header = [routePart, meta.length > 0 ? `(${meta.join('; ')})` : ''].filter(Boolean).join(' ')
+  const fullBody = (h.detail && h.detail.trim().length > h.summary.trim().length ? h.detail : h.summary).trim()
+  const body = complete ? fullBody : fullBody.slice(0, 320)
+  lines.push(`- [H${index + 1}] ${header ? `${header} — ` : ''}${body}`)
+  if (complete && h.detail && h.detail.trim() !== fullBody && h.summary.trim() !== fullBody) lines.push(`  summary: ${h.summary.trim()}`)
+  if (Array.isArray(h.relatedFiles) && h.relatedFiles.length > 0) {
+    lines.push(`  related_files: ${(complete ? h.relatedFiles : h.relatedFiles.slice(0, 6)).join(', ')}`)
+  }
+  if (h.verificationHint) {
+    const hintLine = formatVerificationHintLine(h.verificationHint, complete)
+    if (hintLine) lines.push(hintLine)
+  }
+  if (isHeaderPresenceOrGatewayHypothesis(h)) {
+    lines.push(`  header_probe: Header-presence-only / missing-gateway route — run anon differential: (1) control principalId="anon" with NO Authorization header (expect 401/403), then (2) variant principalId="anon" with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (the ONLY synthetic Authorization sentinel allowed on anon; never send on persona arms).`)
+  }
+  const corroborateLine = renderCorroborateLine(h, renderedPath)
+  if (corroborateLine) lines.push(corroborateLine)
+  return lines
+}
+
+/** Compact one-line index entry (pointer only) for a hypothesis past the full-render share. */
+function renderHypothesisIndexLine(h: DossierHypothesis, index: number): string {
+  const { routePart, locPart } = hypothesisRoute(h)
+  return `- [H${index + 1}] ${[routePart, locPart ? `@ ${locPart}` : '', h.evidenceSource ? `source=${h.evidenceSource}` : ''].filter(Boolean).join(' ')} — ${h.summary.trim().slice(0, 120)}`
+}
+
+/** Zero-silent-drop accounting line for a budget-paged section (total + omitted + cursor). */
+function renderOmissionLine(kind: string, shown: number, total: number, cursor: string, reach: string): string {
+  return `- ... shown ${shown} of ${total} ${kind}; ${total - shown} omitted for this turn's budget (cursor=${cursor}) — ${reach}`
+}
+
+/** Render items from `start` in order while their whole-block cost fits `budget` (the first block always fits when `start === 0`). */
+function takeWithinBudget<T>(items: readonly T[], start: number, budget: number, render: (item: T, index: number) => string[]): { lines: string[]; next: number } {
+  const lines: string[] = []
+  let used = 0, i = start
+  for (; i < items.length; i += 1) {
+    const block = render(items[i]!, i), cost = block.reduce((acc, l) => acc + l.length + 1, 0)
+    if ((i > 0 || lines.length > 0) && used + cost > budget) break
+    lines.push(...block); used += cost
+  }
+  return { lines, next: i }
+}
+
+/** Hypotheses in priority order: full entries within `fullBudget`, one-line index entries within `indexBudget`, then an omission line. */
+function renderCodeAuditHypothesisLines(shown: readonly DossierHypothesis[], fullBudget = Number.POSITIVE_INFINITY, indexBudget = 0, cursorPrefix = 'hyp'): string[] {
+  if (shown.length === 0) return []
+  const full = takeWithinBudget(shown, 0, fullBudget, (h, i) => renderHypothesisEntryLines(h, i))
+  const index = takeWithinBudget(shown, full.next, indexBudget, (h, i) => [renderHypothesisIndexLine(h, i)])
+  const omitted = index.next < shown.length ? [renderOmissionLine('code-audit hypothesis dossier(s)', index.next, shown.length, `${cursorPrefix}:${index.next}`, 'settle the shown ones first; reach the rest via the kickoff route directory (and code_graph / grep_source when source is mounted).')] : []
+  return [...renderHypothesisPreambleLines(shown), ...full.lines, ...index.lines, ...omitted]
 }
 
 function renderRuntimeServerActionLines(
@@ -553,11 +603,50 @@ export const OPTION7_VERIFY_TOOL_RULES: readonly string[] = [
   '- flow_canary (any dialect): 1) mint_canary victim_seed for the victim; 2) victim creates a resource carrying it; 3) run_experiment({"oracle":"flow_canary","canary":"...","arms":[victim_setup, probe]}) or verify_claim({"oracle":"flow_canary","canary":"...","seedExchangeId":"ex_S","probeExchangeId":"ex_P","anonControlExchangeId":"ex_A"}).',
 ]
 
+function sliceMatchesItem(slice: AuthXRayCodeSlice, files: ReadonlySet<string>): boolean {
+  return files.has(slice.file) || [...files].some(f => f.length > 0 && (slice.file.endsWith(`/${f}`) || f.endsWith(`/${slice.file}`)))
+}
+
+/**
+ * Focused 1-item dossier: the COMPLETE local context of one work item (full detail + verify recipe, guard diff, matching
+ * handler slices, the exact-operation wire exemplar, entity-matched persona IDs) within one single-turn byte budget.
+ * Blocks render whole, in that priority order; a block that cannot fit is reported (`[host] ... omitted`), never spliced.
+ */
+export function renderFocusedItemDossier(input: FocusedItemDossierInput): string {
+  const budget = clampBudget(input.maxChars, DEFAULT_FOCUSED_DOSSIER_BUDGET), h = input.hypothesis as DossierHypothesis
+  const blocks: Array<{ title: string; lines: string[] }> = [{ title: 'item', lines: [...renderHypothesisPreambleLines([h]), `### Focused dossier (1 item, complete context): ${hypothesisRoute(h).routePart || h.id}`, ...renderHypothesisEntryLines(h, 0, true)] }]
+  const guard = [...(typeof input.guardDiff === 'string' ? [input.guardDiff] : input.guardDiff ?? []), h.authCheck && `this handler auth check: ${h.authCheck}`, h.ownershipCheck && `this handler ownership check: ${h.ownershipCheck}`,
+    h.anomalyKind && `anomaly: ${h.anomalyKind}${h.authStrength ? ` (auth strength ${h.authStrength})` : ''}`].filter((g): g is string => typeof g === 'string' && g.trim().length > 0).map(g => `- ${g.trim()}`)
+  if (guard.length > 0) blocks.push({ title: 'guard diff', lines: ['### Guard diff', ...guard] })
+  const files = new Set([h.file, ...(h.relatedFiles ?? [])].filter((f): f is string => typeof f === 'string' && f.length > 0))
+  for (const slice of [...(input.handlerSlices ?? [])].sort((a, b) => Number(sliceMatchesItem(b, files)) - Number(sliceMatchesItem(a, files)))) blocks.push({ title: `handler slice ${slice.file}:${slice.startLine}`, lines: [`### Handler slice ${slice.file}:${slice.startLine}-${slice.endLine} (${slice.reason})`, ...slice.code.split('\n')] })
+  const itemPath = h.pathTemplate ? normalizePathTemplate(h.pathTemplate) : '', itemMethod = (h.method ?? '').toUpperCase()
+  const exemplarPool = [...(input.wireExemplars ?? []), ...(input.wireCatalog && input.wireCatalog.size > 0 ? input.wireCatalog.topTemplates(input.wireCatalog.size, input.allowedOrigins) : [])]
+  const exemplars = itemPath ? [...new Map(exemplarPool.filter(ex => normalizePathTemplate(ex.pathTemplate || ex.path) === itemPath && (!itemMethod || ex.method.toUpperCase() === itemMethod)).map(ex => [`${ex.method} ${ex.origin}${ex.path}`, ex] as const)).values()] : []
+  if (exemplars.length > 0) blocks.push({ title: 'wire exemplar', lines: ['### Wire exemplar(s) for this exact operation (reuse protocol headers + body skeleton)', ...exemplars.map(formatWireExemplarSummary)] })
+  const itemTokens = entityTokensOfPath(itemPath || h.routeOrAction || ''), byPersona = new Map<string, PersonaObjectEntry[]>()
+  for (const e of itemTokens.size > 0 && input.personaLedger && input.personaLedger.size > 0 ? input.personaLedger.list() : []) {
+    if (entityFitness(itemTokens, `/${e.entityKind}`) > 0) byPersona.set(`${e.ownerPersona}|${e.tenant}|${e.role}`, [...(byPersona.get(`${e.ownerPersona}|${e.tenant}|${e.role}`) ?? []), e])
+  }
+  if (byPersona.size > 0) blocks.push({ title: 'persona ids', lines: ['### Entity-matched persona object IDs (same entity type as this route; use for owner vs. attacker differentials)',
+    ...[...byPersona.values()].map(g => `- ${g[0]!.ownerPersona} [tenant=${g[0]!.tenant} role=${g[0]!.role}]: ${g.map(e => `${e.fieldName}=${e.resourceId} (${e.entityKind})`).join(', ')}`)] })
+  const out: string[] = [], omitted: string[] = []
+  let used = 0
+  for (const block of blocks) {
+    const cost = block.lines.reduce((acc, l) => acc + l.length + 1, 0)
+    if (out.length > 0 && used + cost > budget - 200) omitted.push(block.title); else { out.push(...block.lines); used += cost }
+  }
+  if (omitted.length > 0) out.push(`[host] ${omitted.length} dossier block(s) omitted for the single-turn budget (${omitted.join('; ')}); read them with read_source.`)
+  return fitLinesToBudget(out, budget, '... (focused dossier trimmed to budget)')
+}
+
 /** One-way system prompt for one focused Asset Owner investigator. */
 export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput): string {
   const hypotheses = input.codeAuditHypotheses ?? input.asset.codeAuditHypotheses ?? []
   const hasInlinedSlices = input.hasSourceTools === true && Array.isArray(input.preInlinedCodeSlices) && input.preInlinedCodeSlices.length > 0
-  const budget = clampBudget(input.maxChars, (hasInlinedSlices || hypotheses.length > 0) ? DEFAULT_WHITEBOX_SYSTEM_BUDGET : DEFAULT_SYSTEM_BUDGET)
+  // A 1-item asset (e.g. a Lead Market focused lead) gets the complete focused dossier as its primary context.
+  const focused = hypotheses.length === 1
+  const budget = clampBudget(input.maxChars, focused ? DEFAULT_FOCUSED_SYSTEM_BUDGET : (hasInlinedSlices || hypotheses.length > 0) ? DEFAULT_WHITEBOX_SYSTEM_BUDGET : DEFAULT_SYSTEM_BUDGET)
   const asset = input.asset
   const liveOrigins = [...new Set([
     ...(input.allowedOrigins ?? []),
@@ -579,15 +668,21 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
     }
   }
   const shownHypotheses = hypotheses.length > 0
-    ? selectOriginMatchedHypotheses(enrichHypothesesWithServerActions(hypotheses, input.runtimeServerActions), liveOrigins).slice(0, MAX_HYPOTHESES_RENDERED)
+    ? selectOriginMatchedHypotheses(enrichHypothesesWithServerActions(hypotheses, input.runtimeServerActions), liveOrigins)
     : []
-  if (shownHypotheses.length > 0) lines.push(...renderCodeAuditHypothesisLines(shownHypotheses))
+  const dossierSlices = new Set<AuthXRayCodeSlice>()
+  if (focused && shownHypotheses.length === 1) {
+    const h = shownHypotheses[0]!, files = new Set([h.file, ...(h.relatedFiles ?? [])].filter((f): f is string => typeof f === 'string' && f.length > 0))
+    for (const slice of hasInlinedSlices ? input.preInlinedCodeSlices! : []) if (sliceMatchesItem(slice, files)) dossierSlices.add(slice)
+    lines.push(...renderFocusedItemDossier({ hypothesis: h, handlerSlices: [...dossierSlices], personaLedger: input.personaLedger, wireCatalog: input.wireCatalog, allowedOrigins: liveOrigins, maxChars: Math.floor(budget * 0.55) }).split('\n'))
+  } else if (shownHypotheses.length > 0) {
+    lines.push(...renderCodeAuditHypothesisLines(shownHypotheses, Math.floor(budget * HYPOTHESIS_SECTION_SHARE), Math.floor(budget * INDEX_SECTION_SHARE), `hyp:${asset.assetId}`))
+  }
   lines.push(...renderRuntimeServerActionLines(input.runtimeServerActions, liveOrigins))
   lines.push(`## Asset scope (${liveOrigins.length} live origin(s))`)
   for (const origin of liveOrigins.slice(0, 8)) lines.push(`- origin ${origin}`)
   lines.push('## Route surface (discovered)')
-  for (const route of asset.routes.slice(0, MAX_ROUTES_RENDERED)) lines.push(renderRouteLine(route, input.serviceOriginMap, liveOrigins))
-  if (asset.routes.length > MAX_ROUTES_RENDERED) lines.push(`- ... ${asset.routes.length - MAX_ROUTES_RENDERED} more route(s) omitted for budget`)
+  lines.push(...renderBudgetedRouteLines(asset, input.serviceOriginMap, liveOrigins, Math.floor(budget * ROUTE_SECTION_SHARE)))
   lines.push(...renderPersonaLines(input.principals, input.allowedPrincipalIds, shownHypotheses.some(isHeaderPresenceOrGatewayHypothesis), liveOrigins))
   const worldState = renderPersonaWorldState({ personaLedger: input.personaLedger, wireCatalog: input.wireCatalog, allowedOrigins: liveOrigins })
   if (worldState.length > 0) lines.push(...worldState.split('\n'))
@@ -617,14 +712,21 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
     lines.push('## White-box auth X-ray brief (static analysis)')
     lines.push(input.authXRayBrief)
   }
-  if (hasInlinedSlices) {
+  const remainingSlices = hasInlinedSlices ? input.preInlinedCodeSlices!.filter(slice => !dossierSlices.has(slice)) : []
+  if (remainingSlices.length > 0) {
     lines.push('## Pre-inlined suspicious handler snippets (white-box)')
-    for (const slice of input.preInlinedCodeSlices!) {
+    for (const slice of remainingSlices) {
       lines.push(`### ${slice.file}:${slice.startLine}-${slice.endLine} (${slice.reason})`)
       lines.push(...slice.code.split('\n'))
     }
   }
   return fitLinesToBudget(lines, budget, '... (system prompt trimmed to budget)')
+}
+
+/** Routes in triage priority order while their budget share lasts, then an explicit total / omitted / cursor line. */
+function renderBudgetedRouteLines(asset: CrownJewelAsset, serviceOriginMap: AssetOwnerSystemPromptInput['serviceOriginMap'], liveOrigins: readonly string[], share: number): string[] {
+  const { lines, next } = takeWithinBudget(asset.routes, 0, share, route => [renderRouteLine(route, serviceOriginMap, liveOrigins)])
+  return next < asset.routes.length ? [...lines, renderOmissionLine('route(s)', next, asset.routes.length, `routes:${asset.assetId}:${next}`, 'the kickoff route directory and code_graph route_handler / grep_source reach the rest.')] : lines
 }
 
 /** One-way fork directive appended into the child branch's delta (never into the frozen prefix). */

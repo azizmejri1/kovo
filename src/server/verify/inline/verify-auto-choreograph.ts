@@ -11,7 +11,7 @@ import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest } from '../../protocol/operation-ir.ts'
 import type { AdjudicateTranscriptInput, ExperimentArm, ExperimentArmRole, MissingFactSlot, TranscriptAdjudicationOutcome } from '../adjudicator/transcript-adjudicator.ts'
 import { parseJsonSafe, type V11IntraTenantRbacClaim, type V11OracleClaim } from '../adjudicator/v11-claim-adjudicator.ts'
-import { isCleanEmptyQueryGet, mintHostTenancyCanary } from './live-tenancy-baseline-helpers.ts'
+import { isCleanEmptyQueryGet, mintHostTenancyCanary, orderByEntityFitness, walkJsonBfs } from './live-tenancy-baseline-helpers.ts'
 import { findReusablePrivilegedControl, privilegedReplayWithConflictRetry } from './priv-control-reuse.ts'
 import { probeBoundaryOverSender, type ProbeBoundaryOverSenderResult, type ProbeBoundarySpec } from './probe-boundary-macro.ts'
 
@@ -49,7 +49,10 @@ export interface ChoreographMissingControlsResult {
   readonly mintedRecords?: readonly HostCanaryMintRecord[]
 }
 
-const MAX_CONTROL_CHOREOGRAPHY_EXCHANGES = 16, MAX_WITNESS_CANDIDATES = 3
+const MAX_CONTROL_CHOREOGRAPHY_EXCHANGES = 16
+/** K3 witnesses are entity-fitness-ordered and consumed until the request budget runs out (3 exchanges each, after the tail reserve). */
+const WITNESS_EXCHANGE_COST = 3, WITNESS_TAIL_RESERVE = 3, PRIVILEGED_REPLAY_RESERVE = 4
+export const witnessAffordance = (budget = MAX_CONTROL_CHOREOGRAPHY_EXCHANGES): number => Math.max(1, Math.floor((Math.floor(budget) - WITNESS_TAIL_RESERVE - PRIVILEGED_REPLAY_RESERVE) / WITNESS_EXCHANGE_COST))
 const ROLE_RANK: Readonly<Record<string, number>> = Object.freeze({ guest: 0, readonly: 0, viewer: 0, member: 1, user: 1, editor: 2, manager: 2, billing: 2, admin: 3, owner: 4, superadmin: 5 })
 const ROLE_ORDER: readonly string[] = ['superadmin', 'owner', 'admin', 'billing', 'manager', 'editor', 'member', 'user', 'viewer', 'readonly', 'guest']
 const PUBLIC_TENANTS: ReadonlySet<string> = new Set(['', 'anon', 'anonymous', 'public', 'unauthenticated', 'unresolved', 'unknown', 'none', 'null'])
@@ -395,21 +398,19 @@ function hasDominanceInFactLog(factLog: HostFactLog, personas: ReadonlyMap<strin
   })
   return assessCapabilityDominance(buildCapabilityLattice(buildEvidenceFactGraph({ exchanges: raw }).exchanges), tenant, inferior, superior)
 }
+/** Every distinct same-origin read witness candidate: explicit arms first, then fact-log reads by entity-type fitness (budget-consumed). */
 function collectWitnessCandidates(factLog: HostFactLog, termFact: HostExchangeFact, termDecoded: DecodedRequest, explicit?: readonly ExperimentArm[]): ChoreographRequest[] {
-  const out: ChoreographRequest[] = [], seen = new Set<string>(), originLc = norm(termFact.origin)
-  const add = (req: ChoreographRequest): void => {
-    if (out.length >= MAX_WITNESS_CANDIDATES || norm(req.origin) !== originLc) return
+  const seen = new Set<string>(), originLc = norm(termFact.origin)
+  const accept = (req: ChoreographRequest): boolean => {
     const dec = decodeProtocolRequest({ origin: req.origin, method: req.method, path: req.path, headers: req.headers, ...(req.body !== undefined ? { body: req.body } : {}) })
-    if (dec.operationKey === termDecoded.operationKey) return
     const key = `${dec.operationKey}|${req.path}|${req.body ?? ''}`
-    if (!seen.has(key)) { seen.add(key); out.push(req) }
+    if (norm(req.origin) !== originLc || dec.operationKey === termDecoded.operationKey || seen.has(key)) return false
+    seen.add(key); return true
   }
-  for (const arm of explicit ?? []) add(requestFromArm(arm, 'privileged_control', true))
-  for (const f of factLog.orderedExchanges()) {
-    if (out.length >= MAX_WITNESS_CANDIDATES) break
-    if (f.exchangeId !== termFact.exchangeId && norm(f.origin) === originLc && decodeFact(f).isReadOperation) add(requestFromFact(f, 'privileged_control', true, true))
-  }
-  return out
+  const explicitReqs = (explicit ?? []).map(arm => requestFromArm(arm, 'privileged_control', true)).filter(accept) // dedupe explicit arms first
+  const facts = factLog.orderedExchanges().filter(f => f.exchangeId !== termFact.exchangeId && norm(f.origin) === originLc && decodeFact(f).isReadOperation)
+  const factReqs = facts.map(f => requestFromFact(f, 'privileged_control', true, true)).filter(accept)
+  return [...explicitReqs, ...orderByEntityFitness(factReqs, termFact.pathAndQuery, r => r.path)]
 }
 /** Pick canonical baseline collection read ONLY from explicit arms, attacker's own facts (never victim's!), or REST parent path. */
 function resolveCanonicalBaselineArm(
@@ -440,21 +441,18 @@ function matchesAnyPremise(premises: readonly IntraTenantRolePremise[] | undefin
     || (decoded.transport === 'graphql' && p.operationKey.includes(decoded.opId))
   )))
 }
+/** Object id of the node carrying the seeded canary (visited-set BFS over the whole create response; deepest/last hit wins). */
 function findSeededObjectId(root: unknown, canary: string): string | null {
-  const queue: Array<[unknown, number]> = [[root, 0]]
   let hit: string | null = null
-  for (let i = 0; i < queue.length && i < 128; i += 1) {
-    const [node, depth] = queue[i]!
-    if (depth > 8 || !node || typeof node !== 'object') continue
-    if (Array.isArray(node)) { for (const x of node) queue.push([x, depth + 1]); continue }
+  walkJsonBfs(root, node => {
+    if (Array.isArray(node)) return
     let hasCanary = false, objId: string | null = null
     for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-      if (v && typeof v === 'object') { queue.push([v, depth + 1]); continue }
       if (typeof v === 'string' && v.includes(canary)) hasCanary = true
       if (!objId && ID_KEY_RE.test(normKey(k)) && (typeof v === 'string' || typeof v === 'number')) { const s = String(v).trim(); if (s.length > 0 && s.length <= 128) objId = s }
     }
     if (hasCanary && objId) hit = objId
-  }
+  })
   return hit
 }
 function replaceObjectIdInJson(node: unknown, victimId: string, mutationCanary?: string, depth = 0): { out: unknown; injectedCanary: boolean } {
@@ -608,7 +606,9 @@ export async function choreographMissingControls(input: ChoreographMissingContro
       }
     }
     let seeded: { canary: string; victimId: string; readbackPath: string } | null = null
-    for (const cand of createCands.slice(0, 4)) {
+    const triedCreates = new Set<string>()
+    for (const cand of createCands) { // explicit arms first, then structural fallbacks; the request budget governs how many run
+      const candKey = `${cand.path}|${cand.bodyFor('{{c}}')}`; if (triedCreates.has(candKey)) continue; triedCreates.add(candKey)
       if (exchangesSent + 5 > budget) break
       const canary = mintHostTenancyCanary(victim.handle, 'victim_seed')
       const createRes = await dispatch('victim_seed_create', victim.handle, { role: 'victim_setup', origin: termFact.origin, method: 'POST', path: cand.path, headers: sanitizeReplayHeaders(cand.headers, 'POST', true, true), body: cand.bodyFor(canary) })
@@ -765,15 +765,15 @@ const PRIVILEGED_SURFACE_RE = /(?:^|[/._-])(?:admin|settings|billing|members?|ro
 const UNSAFE_WITNESS_RE = /(?:^|[/._-])(?:log[-_]?out|sign[-_]?out|logoff|sessions?|login|sign[-_]?in|oauth|callback|delete|remove|revoke|reset|verify|confirm|unsubscribe)(?:$|[/._-])/i
 
 /** Bounded K3 witness candidates from the run's discovered route catalog: same-origin, concrete, read-only GETs on privileged surfaces. */
-export function selectLiveWitnessCandidates(routes: readonly LiveChoreographRoute[] | undefined, origin: string, terminalPath?: string): ExperimentArm[] {
+export function selectLiveWitnessCandidates(routes: readonly LiveChoreographRoute[] | undefined, origin: string, terminalPath?: string, limit = witnessAffordance()): ExperimentArm[] {
   const originLc = norm(origin).replace(/\/+$/, ''), out: ExperimentArm[] = [], seen = new Set<string>(terminalPath ? [basePathOf(terminalPath)] : [])
   for (const r of routes ?? []) {
-    if (out.length >= MAX_WITNESS_CANDIDATES) break
     const path = r.pathTemplate.trim()
     if (norm(r.origin).replace(/\/+$/, '') !== originLc || r.method.toUpperCase() !== 'GET' || r.isMutation || r.isAuthInfra || !path.startsWith('/') || /[{}:*?#]/.test(path) || seen.has(path) || !PRIVILEGED_SURFACE_RE.test(path) || UNSAFE_WITNESS_RE.test(path)) continue
     seen.add(path); out.push({ role: 'privileged_control', origin: r.origin, method: 'GET', path })
   }
-  return out
+  // Fitness-ordered over the WHOLE eligible catalog, then bounded by what the request budget can pay for (never by catalog position).
+  return (terminalPath ? orderByEntityFitness(out, terminalPath, a => a.path) : out).slice(0, Math.max(0, Math.floor(limit)))
 }
 /** Live `RequestBroker` persona sender + route-catalog K3 witness candidates for `adjudicateTranscriptWithChoreography`. */
 export function createLiveChoreographySeam(params: LiveChoreographySeamParams): LiveChoreographySeam {

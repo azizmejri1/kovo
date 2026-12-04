@@ -322,17 +322,36 @@ export function renderHunterRouteLines(routes: readonly (GridRoute & { readonly 
   return { lines, omitted, distinct: seen.size }
 }
 
+/**
+ * Whole-line brief section under a shared byte guard: items render in priority order until `budget.left` runs out, then
+ * ONE accounting line (`shown X of Y; N omitted; cursor=<kind>:<X>`) — never a mid-line clip that silently drops the tail.
+ */
+export function renderHunterBriefSection(title: string, kind: string, items: readonly string[], budget: { left: number }): string[] {
+  if (items.length === 0) return []
+  const out = [title]
+  budget.left -= title.length + 1
+  let i = 0
+  for (; i < items.length; i += 1) {
+    const line = items[i]!
+    if (budget.left - (line.length + 1) < 0) break
+    out.push(line); budget.left -= line.length + 1
+  }
+  if (i < items.length) out.push(`- ... shown ${i} of ${items.length} ${kind}; ${items.length - i} omitted by the brief byte guard (cursor=${kind}:${i}) — reach them with grep_source / code_graph.`)
+  return out
+}
+
 function renderHuntBrief(lens: HunterLensConfig, input: MultiLensHuntInput, toolNames: readonly string[]): string {
   const { lines: routeLines, omitted, distinct } = renderHunterRouteLines(input.routes)
   const personas = input.principals.map(p => `${p.id}(${p.role}/${p.privilegeTier})`).join(', ')
   const obligations = (input.obligations ?? []).map(o => `- [${o.kind}] ${o.model} at ${o.file}:${o.line} (${o.enclosingSymbol})`)
   const asym = (input.authXRay?.asymmetries ?? []).map(a => `- ${a.method} ${a.path}: ${a.kind}, expected ${a.expectedGuard} (${a.file}:${a.line})`)
   const hyps = (input.codeAuditHypotheses ?? []).map(h => `- ${h.method ?? ''} ${h.pathTemplate ?? ''} ${h.summary}${h.file ? ` (${h.file}${h.line !== undefined ? `:${h.line}` : ''})` : ''}`.trim())
-  const extra = clip([
-    ...(obligations.length > 0 ? ['Static data-access obligations:', ...obligations] : []),
-    ...(asym.length > 0 ? ['Static guard asymmetries:', ...asym] : []),
-    ...(hyps.length > 0 ? ['Prior code-audit hypotheses (re-check, extend, or refute):', ...hyps] : []),
-  ].join('\n'), MAX_HUNTER_BRIEF_CHARS)
+  const extraBudget = { left: MAX_HUNTER_BRIEF_CHARS }
+  const extra = [
+    ...renderHunterBriefSection('Static data-access obligations:', 'obligations', obligations, extraBudget),
+    ...renderHunterBriefSection('Static guard asymmetries:', 'asymmetries', asym, extraBudget),
+    ...renderHunterBriefSection('Prior code-audit hypotheses (re-check, extend, or refute):', 'hypotheses', hyps, extraBudget),
+  ].join('\n')
   const sourceTools = toolNames.filter(isSourceCallTool)
   return [
     `Lens: ${lens.title}`,
@@ -340,7 +359,7 @@ function renderHuntBrief(lens: HunterLensConfig, input: MultiLensHuntInput, tool
     `Allowed origins: ${input.allowedOrigins.join(', ') || '(none)'}`,
     sourceTools.length > 0 ? `Source tools available: ${sourceTools.join(', ')} (no quota).` : 'No repository source is mounted: reason over the live route directory below.',
     ...renderLiveBriefLines(toolNames),
-    `Live route directory (${routeLines.length} of ${distinct} distinct operation(s)${omitted > 0 ? `; ${omitted} omitted by the byte guard — use code_graph route_handler / grep_source to reach them` : ''}):`,
+    `Live route directory (${routeLines.length} of ${distinct} distinct operation(s)${omitted > 0 ? `; ${omitted} omitted by the byte guard (cursor=routes:${routeLines.length}) — use code_graph route_handler / grep_source to reach them` : ''}):`,
     ...(routeLines.length > 0 ? routeLines : ['- (no live routes discovered yet)']),
     ...(extra.length > 0 ? [extra] : []),
   ].join('\n')

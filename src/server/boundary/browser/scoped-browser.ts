@@ -711,7 +711,7 @@ const postMessageInstrumentationScript = `
 })();
 `
 
-function buildDomSinkHookScript(canaryToken: string | null): string {
+export function buildDomSinkHookScript(canaryToken: string | null): string {
   const tokenJson = JSON.stringify(canaryToken ?? '')
   return `
 (() => {
@@ -725,9 +725,9 @@ function buildDomSinkHookScript(canaryToken: string | null): string {
       const text = typeof raw === 'string' ? raw : JSON.stringify(raw ?? '');
       const preview = String(text).slice(0, 400);
       const containsCanary = Boolean(canary && preview.includes(canary)) || Boolean(canary && String(text).includes(canary));
-      if (probe.sinkTraces.length < 80) {
-        probe.sinkTraces.push({ sink, preview, containsCanary, timestamp: Date.now() });
-      }
+      const evictAt = containsCanary && probe.sinkTraces.length >= 80 ? probe.sinkTraces.findIndex(t => !t.containsCanary) : -1; // canary-first: noise never starves a canary trace
+      if (evictAt >= 0) probe.sinkTraces.splice(evictAt, 1);
+      if (probe.sinkTraces.length < 80) probe.sinkTraces.push({ sink, preview, containsCanary, timestamp: Date.now() });
       if (containsCanary) {
         probe.domCanaryTriggered = true;
       }
@@ -3125,8 +3125,8 @@ export class ScopedBrowser implements AsyncDisposable {
             __kovoBrowserProbe?: { handlers: Array<{ preview: string; checksOrigin: boolean }>; hasOnMessage: boolean; observedEvents: number }
           }).__kovoBrowserProbe
           const domHtml = document.documentElement?.outerHTML ?? ''
-          const links = Array.from(document.querySelectorAll('a[href]'))
-            .map(el => el.getAttribute('href') || '').filter(Boolean).slice(0, 160)
+          const links = [...new Set(Array.from(document.querySelectorAll('a[href]')) // dedupe BEFORE the physical cap
+            .map(el => el.getAttribute('href') || '').filter(Boolean))].slice(0, 160)
           const forms = Array.from(document.querySelectorAll('form')).slice(0, 40).map(form => ({
             action: form.getAttribute('action') || '',
             method: (form.getAttribute('method') || 'GET').toUpperCase(),
@@ -3701,7 +3701,7 @@ export class ScopedBrowser implements AsyncDisposable {
 
               if (opts.check === 'dom_sinks') {
                 return {
-                  sinkTraces: (probe?.sinkTraces ?? []).slice(0, 50),
+                  sinkTraces: [...(probe?.sinkTraces ?? [])].sort((a, b) => Number(b.containsCanary) - Number(a.containsCanary)).slice(0, 50),
                   inlineScriptsCount: document.querySelectorAll('script:not([src])').length,
                   eventHandlerAttrsCount: document.querySelectorAll('[onclick],[onerror],[onload],[onmouseover]').length,
                 }
@@ -3850,7 +3850,7 @@ export class ScopedBrowser implements AsyncDisposable {
         // C-8: Do NOT trust main-world `window.__kovoDomCanary`, `[data-kovo-canary]` markers,
         // `document.title`, or mutable `probe.domCanaryTriggered` as execution proof; execution
         // attestation is verified strictly on the host via `page.exposeBinding` nonce matching.
-        const sinkTraces = (probe?.sinkTraces ?? []).slice(0, 80)
+        const sinkTraces = [...(probe?.sinkTraces ?? [])].sort((a, b) => Number(b.containsCanary) - Number(a.containsCanary)).slice(0, 80) // canary-first
 
         let selectorResult: BrowserSelectorResult | null = null
         if (opts.selector) {
@@ -3878,9 +3878,9 @@ export class ScopedBrowser implements AsyncDisposable {
         }
 
         const domHtml = document.documentElement?.outerHTML ?? ''
-        const links = Array.from(document.querySelectorAll('a[href]'))
+        const links = [...new Set(Array.from(document.querySelectorAll('a[href]'))
           .map(el => el.getAttribute('href') || '')
-          .filter(Boolean)
+          .filter(Boolean))] // dedupe BEFORE the physical cap so repeated nav links never crowd out distinct ones
           .slice(0, 120)
 
         const forms = Array.from(document.querySelectorAll('form')).slice(0, 40).map(form => ({
@@ -4514,7 +4514,7 @@ export class ScopedBrowser implements AsyncDisposable {
                 const text = typeof raw === 'string' ? raw : JSON.stringify(raw ?? '')
                 const preview = String(text).slice(0, 400)
                 const containsCanary = Boolean(tok && String(text).includes(tok))
-                if (sinkTraces.length < 80) sinkTraces.push({ sink, preview, containsCanary, timestamp: Date.now() })
+                const evictAt = containsCanary && sinkTraces.length >= 80 ? sinkTraces.findIndex(t => !t.containsCanary) : -1; if (evictAt >= 0) sinkTraces.splice(evictAt, 1); if (sinkTraces.length < 80) sinkTraces.push({ sink, preview, containsCanary, timestamp: Date.now() }) // canary-first retention
                 if (containsCanary) probe.domCanaryTriggered = true
               } catch { /* ignore */ }
             }
@@ -4632,7 +4632,7 @@ export class ScopedBrowser implements AsyncDisposable {
                 }).__kovoBrowserProbe
                 if (opts.check === 'dom_sinks') {
                   return {
-                    sinkTraces: (probe?.sinkTraces ?? []).slice(0, 50),
+                    sinkTraces: [...(probe?.sinkTraces ?? [])].sort((a, b) => Number(b.containsCanary) - Number(a.containsCanary)).slice(0, 50),
                     inlineScriptsCount: document.querySelectorAll('script:not([src])').length,
                     eventHandlerAttrsCount: document.querySelectorAll('[onclick],[onerror],[onload],[onmouseover]').length,
                   }
@@ -4781,7 +4781,7 @@ export class ScopedBrowser implements AsyncDisposable {
           // C-8: Do NOT trust main-world `window.__kovoDomCanary`, `[data-kovo-canary]` markers,
           // `document.title`, or mutable `probe.domCanaryTriggered` as execution proof; execution
           // attestation is verified strictly on the host via `page.exposeBinding` nonce matching.
-          const sinkTraces = (probe?.sinkTraces ?? []).slice(0, 80)
+          const sinkTraces = [...(probe?.sinkTraces ?? [])].sort((a, b) => Number(b.containsCanary) - Number(a.containsCanary)).slice(0, 80) // canary-first
 
           let selectorResult: BrowserSelectorResult | null = null
           if (opts.selector) {
@@ -4804,7 +4804,7 @@ export class ScopedBrowser implements AsyncDisposable {
           }
 
           const domHtml = document.documentElement?.outerHTML ?? ''
-          const links = Array.from(document.querySelectorAll('a[href]')).map(el => el.getAttribute('href') || '').filter(Boolean).slice(0, 120)
+          const links = [...new Set(Array.from(document.querySelectorAll('a[href]')).map(el => el.getAttribute('href') || '').filter(Boolean))].slice(0, 120)
           const forms = Array.from(document.querySelectorAll('form')).slice(0, 40).map(form => ({
             action: form.getAttribute('action') || '',
             method: (form.getAttribute('method') || 'GET').toUpperCase(),

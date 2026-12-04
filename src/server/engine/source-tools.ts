@@ -7,7 +7,9 @@
  *   control character, or symlink whose realpath escapes `repoDir`.
  * - Enforces a strict 256KB per-file cap, a 120-line default read window (opt-in `maxLines` up to
  *   250 lines / 12 KB for coherent handler -> middleware -> sink slices; a `startLine`-only read
- *   auto-extends to the end of the enclosing brace block), and a 25-hit literal substring grep cap. grep_source scans files in
+ *   auto-extends to the end of the enclosing brace block). grep_source and directory listings are cursor-paged
+ *   (`{ offset?, pageSize? }` -> `{ matches, nextCursor, hasMore, totalMatches }`): the page size only bounds one tool
+ *   result (context guard), never the reachable result set — every hit stays reachable by paging. grep_source scans files in
  *   prioritized order (route / resolver / guard surfaces first, fair-shared across monorepo packages) so a large frontend
  *   package can never starve the backend (`discovery/workspace-file-budget.ts`); symlinks are never followed by the walk.
  * - App-unit awareness: a directory `path` returns a bounded sibling-file listing, and every file
@@ -35,6 +37,10 @@ export interface ReadSourceArgs {
   readonly endLine?: unknown
   /** Opt-in read window (1..250 lines); defaults to 120. Content is always capped at 12 KB. */
   readonly maxLines?: unknown
+  /** Directory listings only: cursor page (`offset` / `cursor` from a previous `nextCursor`, `pageSize`). */
+  readonly offset?: unknown
+  readonly cursor?: unknown
+  readonly pageSize?: unknown
 }
 
 export type JailedReadResult =
@@ -47,20 +53,46 @@ export type JailedReadResult =
 export interface GrepSourceArgs {
   readonly query?: unknown
   readonly pathPrefix?: unknown
+  /** Legacy alias of `pageSize`. */
   readonly maxMatches?: unknown
+  /** 0-based index of the first match to return (or pass the previous result's `nextCursor` as `cursor`). */
+  readonly offset?: unknown
+  readonly cursor?: unknown
+  /** Matches per page (default 25, max 60); paging reaches every match. */
+  readonly pageSize?: unknown
+}
+
+/** One cursor page over a complete, deterministically ordered result set. */
+export interface SourcePage {
+  readonly offset: number
+  readonly pageSize: number
+  readonly nextCursor: string | null
+  readonly hasMore: boolean
 }
 
 const MAX_SOURCE_FILE_BYTES = 256 * 1024
 const MAX_READ_LINES = 120
 const MAX_EXPANDED_READ_LINES = 250
 const MAX_READ_CONTENT_CHARS = 12_000
-const MAX_DIR_ENTRIES = 120
-const MAX_DIR_WALK_DIRS = 200
+/** Directory-walk OOM guard (directories visited per listing); hitting it is reported as `walkTruncated`. */
+const MAX_DIR_WALK_DIRS = 2000
 const APP_ROOT_MARKERS: readonly string[] = [
   'package.json', 'go.mod', 'pyproject.toml', 'requirements.txt', 'Cargo.toml', 'Gemfile', 'composer.json', 'pom.xml', 'build.gradle', 'deno.json',
 ]
 const MAX_LINE_CHARS = 400
-const MAX_GREP_MATCHES = 25
+/** Default grep / directory page size (one tool result's context share — never a reachability cap). */
+// kovo-cap: render:cursor page window; the tail stays reachable via nextCursor
+const DEFAULT_SOURCE_PAGE_SIZE = 25
+// kovo-cap: render:cursor page window; the tail stays reachable via nextCursor
+const DEFAULT_DIR_PAGE_SIZE = 120
+/**
+ * Largest page one call may request: ~60 grep snippets stay under the smallest downstream tool-result clip (16 KB hunter
+ * byte guard), so a page is never mid-JSON truncated; further results are reached via `nextCursor`.
+ */
+// kovo-cap: render:max cursor page per call; further results via nextCursor
+const MAX_SOURCE_PAGE_SIZE = 60
+/** Total matches retained per grep scan (OOM guard far above any page; `totalMatches` keeps counting past it). */
+const MAX_GREP_RETAINED_MATCHES = 20_000
 /** Files scanned per grep_source call; selection is prioritized + fair-shared across workspace packages (`selectWorkspaceFiles`). */
 const MAX_GREP_FILES = 6000
 const MAX_GREP_SNIPPET_CHARS = 180
@@ -231,14 +263,38 @@ export function readJailedSourceWindow(
   return { ok: true, relPath: jailed.relPath, startLine, endLine: lastLine, totalLines, truncated: lastLine < totalLines, content: numbered.join('\n') }
 }
 
-/** Bounded, sorted, jailed source-file listing under one directory (App Unit sibling discovery for `read_source`). */
-function listJailedDirectory(canonicalRoot: string, fullDir: string): { entries: string[]; truncated: boolean } {
+/**
+ * Resolve one cursor page: `cursor` (a previous `nextCursor`, `"<kind>:<offset>"` or a bare number) wins over `offset`;
+ * `pageSize` (legacy alias `maxMatches`) clamps to 1..max(MAX_SOURCE_PAGE_SIZE, defaultPageSize).
+ */
+export function resolveSourcePage(kind: string, args: { readonly offset?: unknown; readonly cursor?: unknown; readonly pageSize?: unknown; readonly maxMatches?: unknown }, defaultPageSize: number): { offset: number; pageSize: number } {
+  let offset = clampInt(args.offset, 0, Number.MAX_SAFE_INTEGER) ?? 0
+  const rawCursor = typeof args.cursor === 'number' ? String(args.cursor) : typeof args.cursor === 'string' ? args.cursor.trim() : ''
+  if (rawCursor) {
+    const body = rawCursor.startsWith(`${kind}:`) ? rawCursor.slice(kind.length + 1) : rawCursor
+    const n = Number(body)
+    if (Number.isFinite(n) && n >= 0) offset = Math.floor(n)
+  }
+  const maxPage = Math.max(MAX_SOURCE_PAGE_SIZE, defaultPageSize)
+  const pageSize = clampInt(args.pageSize, 1, maxPage) ?? clampInt(args.maxMatches, 1, maxPage) ?? defaultPageSize
+  return { offset, pageSize }
+}
+
+/** Page metadata over a result set of `total` items. */
+export function sourcePageOf(kind: string, offset: number, pageSize: number, total: number): SourcePage {
+  const end = offset + pageSize
+  const hasMore = end < total
+  return { offset, pageSize, nextCursor: hasMore ? `${kind}:${end}` : null, hasMore }
+}
+
+/** Sorted, jailed source-file listing under one directory (App Unit sibling discovery for `read_source`); paged by the caller. */
+function listJailedDirectory(canonicalRoot: string, fullDir: string): { entries: string[]; walkTruncated: boolean } {
   const entries: string[] = [], queue: string[] = [fullDir], visited = new Set<string>()
-  let truncated = false
+  let walkTruncated = false
   while (queue.length > 0) {
     const dir = queue.shift()!
     if (visited.has(dir)) continue
-    if (visited.size >= MAX_DIR_WALK_DIRS) { truncated = true; break }
+    if (visited.size >= MAX_DIR_WALK_DIRS) { walkTruncated = true; break }
     visited.add(dir)
     let names: string[]
     try { names = readdirSync(dir).sort() } catch { continue }
@@ -249,15 +305,13 @@ function listJailedDirectory(canonicalRoot: string, fullDir: string): { entries:
       try { real = realpathSync(child); if (!isInsideRoot(canonicalRoot, real)) continue; st = statSync(real) } catch { continue }
       if (st.isDirectory()) { queue.push(real); continue }
       if (!st.isFile() || st.size > MAX_SOURCE_FILE_BYTES) continue
-      if (entries.length >= MAX_DIR_ENTRIES) { truncated = true; break }
       entries.push(toPosixRelative(canonicalRoot, real))
     }
-    if (truncated) break
   }
-  return { entries, truncated }
+  return { entries, walkTruncated }
 }
 
-/** Read one `repoDir`-jailed file window (<= 256KB file; see {@link readJailedSourceWindow}) or list a jailed directory. */
+/** Read one `repoDir`-jailed file window (<= 256KB file; see {@link readJailedSourceWindow}) or list a jailed directory (cursor-paged). */
 export function executeReadSource(repoDir: string, args: ReadSourceArgs): string {
   if (typeof args.path !== 'string' || args.path.trim().length === 0) {
     return sourceError('read_source', 'INVALID_TOOL_ARGS', 'read_source requires a non-empty relative path string.', 'Pass path (e.g. "services/idp/index.ts") and optional startLine/endLine/maxLines.')
@@ -268,9 +322,14 @@ export function executeReadSource(repoDir: string, args: ReadSourceArgs): string
   try { isDir = statSync(jailed.fullPath).isDirectory() } catch { /* stat errors surface from the file read below */ }
   if (isDir) {
     const listing = listJailedDirectory(jailed.canonicalRoot, jailed.fullPath)
+    const { offset, pageSize } = resolveSourcePage('dir', args, DEFAULT_DIR_PAGE_SIZE)
+    const page = sourcePageOf('dir', offset, pageSize, listing.entries.length)
+    const entries = listing.entries.slice(offset, offset + pageSize)
     return JSON.stringify({
       ok: true, tool: 'read_source', kind: 'directory', path: jailed.relPath, appRoot: nearestAppRoot(jailed.canonicalRoot, `${jailed.relPath}/_`),
-      entryCount: listing.entries.length, truncated: listing.truncated, entries: listing.entries,
+      entryCount: entries.length, totalEntries: listing.entries.length, offset, pageSize, hasMore: page.hasMore, nextCursor: page.nextCursor,
+      truncated: page.hasMore || listing.walkTruncated, ...(listing.walkTruncated ? { walkTruncated: true } : {}), entries,
+      ...(page.hasMore ? { hint: `More entries: call read_source again with the same path and cursor "${page.nextCursor}".` } : {}),
     })
   }
   const read = readJailedSourceWindow(repoDir, args.path, args)
@@ -281,7 +340,11 @@ export function executeReadSource(repoDir: string, args: ReadSourceArgs): string
   })
 }
 
-/** Literal case-insensitive substring search (ZERO regexes) across `repoDir`-jailed source files. */
+/**
+ * Literal case-insensitive substring search (ZERO regexes) across `repoDir`-jailed source files, cursor-paged:
+ * the full prioritized file set is scanned once per call, `totalMatches` counts every hit, and `{ offset, pageSize }`
+ * selects the returned window so every match stays reachable via `nextCursor`.
+ */
 export function executeGrepSource(repoDir: string, args: GrepSourceArgs): string {
   const query = typeof args.query === 'string' ? args.query.trim() : ''
   if (query.length === 0 || query.length > MAX_QUERY_CHARS) {
@@ -291,15 +354,13 @@ export function executeGrepSource(repoDir: string, args: GrepSourceArgs): string
   const jailed = resolveJailedPath(repoDir, rawPrefix, true)
   if (!jailed.ok) return sourceError('grep_source', jailed.errorCode, jailed.message, jailed.hint)
 
-  const reqMax = typeof args.maxMatches === 'number' && Number.isFinite(args.maxMatches) ? Math.floor(args.maxMatches) : MAX_GREP_MATCHES
-  const maxMatches = Math.min(MAX_GREP_MATCHES, Math.max(1, reqMax))
+  const { offset, pageSize } = resolveSourcePage('grep', args, DEFAULT_SOURCE_PAGE_SIZE)
   const needle = query.toLowerCase()
   const matches: string[] = []
-  let filesScanned = 0, filesDeferred = 0
-  let truncated = false
+  let filesScanned = 0, filesDeferred = 0, totalMatches = 0
 
   const scanFile = (realFile: string): void => {
-    if (matches.length >= maxMatches || filesScanned >= MAX_GREP_FILES) { truncated = true; return }
+    if (filesScanned >= MAX_GREP_FILES) return
     let st: ReturnType<typeof statSync>
     try { st = statSync(realFile) } catch { return }
     if (!st.isFile() || st.size > MAX_SOURCE_FILE_BYTES) return
@@ -312,9 +373,8 @@ export function executeGrepSource(repoDir: string, args: GrepSourceArgs): string
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i]!
       if (!line.toLowerCase().includes(needle)) continue
-      if (matches.length >= maxMatches) { truncated = true; return }
-      const snippet = line.trim().slice(0, MAX_GREP_SNIPPET_CHARS)
-      matches.push(`${rel}:${i + 1}: ${snippet}`)
+      totalMatches += 1
+      if (matches.length < MAX_GREP_RETAINED_MATCHES) matches.push(`${rel}:${i + 1}: ${line.trim().slice(0, MAX_GREP_SNIPPET_CHARS)}`)
     }
   }
 
@@ -329,19 +389,21 @@ export function executeGrepSource(repoDir: string, args: GrepSourceArgs): string
       })
       const picked = selectWorkspaceFiles(walk.entries, MAX_GREP_FILES)
       if (walk.enumerationCapped || picked.deferred > 0) filesDeferred = picked.deferred + (walk.enumerationCapped ? 1 : 0)
-      for (const entry of picked.selected) {
-        if (matches.length >= maxMatches) { truncated = true; break }
-        if (isInsideRoot(jailed.canonicalRoot, entry.full)) scanFile(entry.full)
-      }
+      for (const entry of picked.selected) if (isInsideRoot(jailed.canonicalRoot, entry.full)) scanFile(entry.full)
     }
   } catch {
     return sourceError('grep_source', 'READ_ERROR', `Unable to traverse '${jailed.relPath || '.'}'.`, 'Verify pathPrefix points to an existing directory or file inside the repository.')
   }
 
+  const reachable = matches.length
+  const page = sourcePageOf('grep', offset, pageSize, reachable)
+  const shown = matches.slice(offset, offset + pageSize)
   return JSON.stringify({
     ok: true, tool: 'grep_source', query, pathPrefix: jailed.relPath,
-    matchCount: matches.length, truncated: truncated || (filesDeferred > 0 && matches.length < maxMatches), filesScanned,
-    ...(filesDeferred > 0 ? { filesDeferred } : {}), matches,
+    matchCount: shown.length, totalMatches, offset, pageSize, hasMore: page.hasMore, nextCursor: page.nextCursor,
+    truncated: page.hasMore || filesDeferred > 0 || totalMatches > reachable, filesScanned,
+    ...(filesDeferred > 0 ? { filesDeferred } : {}), ...(totalMatches > reachable ? { unretainedMatches: totalMatches - reachable } : {}), matches: shown,
+    ...(page.hasMore ? { hint: `More matches: call grep_source again with the same query/pathPrefix and cursor "${page.nextCursor}" (or narrow pathPrefix).` } : {}),
   })
 }
 

@@ -144,6 +144,7 @@ const IGNORED_CATEGORY_KEYS: ReadonlySet<string> = new Set([
 ])
 const HIGH_VALUE_CATEGORIES: ReadonlySet<string> = new Set(CATEGORY_TOKENS.map(([name]) => name))
 const VERSION_LIKE: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest', 'graphql', 'svc', 'service', 'services', 'internal'])
+/** Asset-owner WAVE size, not a drop point: overflow is reported (`AssetTriageResult`) and its hypotheses are carried. */
 const DEFAULT_MAX_ASSETS = 8
 /** CRUD verbs leading operation names (`updateMember`): never the semantic domain of a fallback `domain_<stem>` bucket. */
 const OPERATION_VERB_STEMS: ReadonlySet<string> = new Set(['get', 'find', 'list', 'create', 'update', 'delete', 'remove', 'add', 'set', 'upsert', 'fetch', 'search', 'query', 'mutation'])
@@ -631,11 +632,17 @@ function bucketUnmappedHighSignalByOrigin(
   return out
 }
 
+/** Selected wave (carrying every omitted asset's hypotheses) + score-ordered omitted assets; the next wave starts at `nextCursor`. */
+export interface AssetTriageResult {
+  readonly assets: CrownJewelAsset[]; readonly totalAssets: number; readonly carriedHypotheses: number; readonly nextCursor: number | null
+  readonly omittedAssets: ReadonlyArray<{ readonly assetId: string; readonly category: string; readonly routeCount: number; readonly hypothesisCount: number; readonly score: number }>
+}
 /**
  * Cluster the merged route table into Crown-Jewel Assets with typed falsifiable invariants.
  * Deterministic: category priority, stable route keys, lexicographic asset ids, score ranking.
  */
-export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset[] {
+export const triageCrownJewelAssets = (input: AssetTriageInput): CrownJewelAsset[] => triageCrownJewelAssetsDetailed(input).assets
+export function triageCrownJewelAssetsDetailed(input: AssetTriageInput): AssetTriageResult {
   if (!Array.isArray(input.principals)) throw new TypeError('triageCrownJewelAssets requires a principals array.')
   const routes = mergeRoutes(input)
   const report = input.authXRay ?? null
@@ -763,20 +770,11 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
           + mutationCount * 8
           + authInfraCount * 6
           + categoryRoutes.length
+    const title = dedicatedOrigin ? `${category} crown-jewel asset dedicated to high-signal origin ${dedicatedOrigin}` : `${category} crown-jewel asset across ${origins.length} origin${origins.length === 1 ? '' : 's'}`
     assets.push({
-      assetId,
-      category,
-      title: dedicatedOrigin
-        ? `${category} crown-jewel asset dedicated to high-signal origin ${dedicatedOrigin}`
-        : `${category} crown-jewel asset across ${origins.length} origin${origins.length === 1 ? '' : 's'}`,
-      origins,
-      routes: categoryRoutes,
-      principals: [...input.principals],
+      assetId, category, title, origins, routes: categoryRoutes, principals: [...input.principals],
       invariants: deriveInvariants(assetId, semanticCategory, categoryRoutes, input.principals, crossFlows, asymmetryCount),
-      crossServiceSecretFlows: crossFlows,
-      ...(hasHypotheses ? { codeAuditHypotheses: matchedHypotheses } : {}),
-      asymmetryCount,
-      score,
+      crossServiceSecretFlows: crossFlows, ...(hasHypotheses ? { codeAuditHypotheses: matchedHypotheses } : {}), asymmetryCount, score,
     })
   }
 
@@ -787,13 +785,16 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const isDedicated = (a: CrownJewelAsset): boolean => dedicatedOrigins.has(a.category) || originBuckets.has(a.category) || (a.origins.filter(isHttpOrigin).length === 1 && (a.codeAuditHypotheses ?? []).some(isHighSignalHypothesis))
   const pinned = new Set(pool.filter(isDedicated).slice(0, dedicatedOriginCap(maxAssets)).map(a => a.assetId))
   const selected = selectAssetsWithOriginCoverage(pool, maxAssets, pinned)
+  const selectedIds = new Set(selected.map(a => a.assetId)), omitted = pool.filter(a => !selectedIds.has(a.assetId)), carried = omitted.flatMap(a => a.codeAuditHypotheses ?? [])
+  const withReport = (assets: CrownJewelAsset[]): AssetTriageResult => ({ assets, totalAssets: pool.length, carriedHypotheses: carried.length, nextCursor: omitted.length > 0 ? selected.length : null,
+    omittedAssets: omitted.map(a => ({ assetId: a.assetId, category: a.category, routeCount: a.routes.length, hypothesisCount: a.codeAuditHypotheses?.length ?? 0, score: a.score })) })
   if (input.leadMarketFallback === true && (input.codeAuditHypotheses?.length ?? 0) === 0 && selected.length > 0) {
     const fallbackLeads = buildUnmappedEndpointSweepLeads(routes, input.principals, maxAssets * 4)
     const fallbackHyps: CodeAuditHypothesis[] = fallbackLeads.map((l, i) => ({
       id: `bb_sweep_${i + 1}`, ...(l.origin ? { origin: l.origin } : {}), ...(l.method ? { method: l.method } : {}),
       ...(l.pathTemplate ? { pathTemplate: l.pathTemplate } : {}), category: l.vulnClass, priority: 60, summary: l.summary ?? l.operationKey ?? 'fallback sweep',
     }))
-    return distributeUnmappedHypotheses(selected, fallbackHyps)
+    return withReport(distributeUnmappedHypotheses(selected, fallbackHyps))
   }
-  return distributeUnmappedHypotheses(selected, unmappedHypotheses)
+  return withReport(distributeUnmappedHypotheses(selected, [...unmappedHypotheses, ...carried]))
 }

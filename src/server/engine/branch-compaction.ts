@@ -8,8 +8,12 @@
  * folds the same turns but appends a bounded, structured exchange index — `(exchangeId, method,
  * origin+path, status, principalId)` only — to the summary. Response bodies, request headers,
  * request bodies, and query strings are never copied. The index carries forward across repeated
- * compactions (it is re-parsed from a previous summary message) and is deduplicated and capped to
- * the most recent `maxIndexEntries` unique exchange IDs.
+ * compactions (it is re-parsed from a previous summary message) and is deduplicated to `maxIndexEntries`
+ * unique exchange IDs by FITNESS, not blind FIFO: receipts cited by a verdict tool (`verify_chain` /
+ * `verify_claim` / `verify_corroborated` / `run_experiment` exchange-id arguments) and anomaly receipts
+ * (5xx, or 2xx on a mutating method) are pinned and evicted last; plain reads age out first. Entries
+ * that do fall off are never silently lost: they fold into an aggregated ledger summary
+ * (`METHOD status principal xN` counts) that also carries forward across compactions.
  *
  * Pure: takes the delta tail and returns a new array; the frozen shared prefix is never passed in,
  * so it stays byte-identical by construction. Tool-call/tool-result adjacency is preserved: the cut
@@ -17,6 +21,7 @@
  */
 import type { ContextMessage } from './context-fork.ts'
 
+// kovo-cap: render:prompt index window; evicted entries fold into the aggregated ledger summary, pins are evicted last
 export const DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES = 24
 
 export interface BranchExchangeIndexEntry {
@@ -33,6 +38,13 @@ export interface CompactBranchDeltaOptions {
 }
 
 const INDEX_MARKER = 'Recorded exchange index (oldest->newest; cite these exchangeIds verbatim in verify_chain/verify_corroborated): '
+const PINNED_MARKER = 'Pinned evidence receipts (verdict-cited or anomaly; kept across compactions): '
+const EVICTED_MARKER = 'Older exchanges summarized (not individually indexed; re-run to cite): '
+/** Distinct aggregate rows kept in the evicted-ledger summary (byte guard; overflow folds into one `other` row). */
+// kovo-cap: render:evicted-summary rows; overflow counts fold into the `other` row, never dropped
+const MAX_EVICTED_SUMMARY_ROWS = 32
+const VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_chain', 'verify_claim', 'verify_corroborated', 'run_experiment', 'prove_boundary'])
+const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const EXCHANGE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/
 const EXCHANGE_ID_SCAN_RE = /"(?:exchangeId|exchangeIds)"\s*:\s*(?:"([^"\\]{1,80})"|\[([^\]]{0,4000})\])/g
 const METHOD_RE = /^[A-Z]{1,10}$/
@@ -138,8 +150,69 @@ export function extractBranchExchangeIndex(messages: readonly ContextMessage[]):
   return out
 }
 
-/** Dedupe by exchangeId (later sightings fill missing fields, keep latest position), cap to the most recent `max`. */
-export function dedupeBranchExchangeIndex(entries: readonly BranchExchangeIndexEntry[], max = DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES): BranchExchangeIndexEntry[] {
+/** Anomaly receipt: a server error, or a successful state-changing request (a potential terminal / setup exchange). */
+export function isAnomalyReceipt(e: BranchExchangeIndexEntry): boolean {
+  if (e.status === undefined) return false
+  return e.status >= 500 || (e.status >= 200 && e.status < 300 && e.method !== undefined && MUTATING_METHODS.has(e.method))
+}
+
+/** Exchange IDs cited as arguments of a verdict tool call (`*ExchangeId` / `*ExchangeIds` keys at any depth). */
+export function extractVerdictCitedExchangeIds(messages: readonly ContextMessage[]): string[] {
+  const out: string[] = []
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 6 || node === null || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const x of node) walk(x, depth + 1); return }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      const key = k.toLowerCase()
+      if (key.endsWith('exchangeid')) { const id = cleanExchangeId(v); if (id) out.push(id) }
+      else if (key.endsWith('exchangeids') && Array.isArray(v)) { for (const x of v) { const id = cleanExchangeId(x); if (id) out.push(id) } }
+      else if (v && typeof v === 'object') walk(v, depth + 1)
+    }
+  }
+  for (const msg of messages) {
+    if (msg.role === 'user') { out.push(...parsePriorPinned(msg.content)); continue }
+    if (msg.role !== 'assistant') continue
+    const call = parseJson(msg.content)
+    if (isRecord(call) && typeof call.tool === 'string' && VERDICT_TOOLS.has(call.tool) && isRecord(call.arguments)) walk(call.arguments, 0)
+  }
+  return out
+}
+
+function parseMarkerJson(content: string, marker: string): unknown {
+  const at = content.indexOf(marker)
+  return at < 0 ? undefined : parseJson(content.slice(at + marker.length).split('\n', 1)[0] ?? '')
+}
+
+function parsePriorPinned(content: string): string[] {
+  const parsed = parseMarkerJson(content, PINNED_MARKER)
+  return Array.isArray(parsed) ? parsed.map(cleanExchangeId).filter((x): x is string => x !== undefined) : []
+}
+
+/** Aggregate key of one evicted entry: never an id, body, or query — method, status, principal, path-free. */
+const evictedKeyOf = (e: BranchExchangeIndexEntry): string => `${e.method ?? '?'} ${e.status ?? '?'} ${e.principalId ?? '?'}`
+
+function parsePriorEvicted(messages: readonly ContextMessage[]): Map<string, number> {
+  const out = new Map<string, number>()
+  for (const msg of messages) {
+    if (msg.role !== 'user') continue
+    const parsed = parseMarkerJson(msg.content, EVICTED_MARKER)
+    if (!isRecord(parsed)) continue
+    for (const [k, v] of Object.entries(parsed)) if (typeof v === 'number' && Number.isInteger(v) && v > 0 && k.length <= 120) out.set(k, (out.get(k) ?? 0) + v)
+  }
+  return out
+}
+
+export interface BranchExchangeIndexSelection {
+  readonly kept: BranchExchangeIndexEntry[]
+  readonly evicted: BranchExchangeIndexEntry[]
+}
+
+/**
+ * Dedupe by exchangeId (later sightings fill missing fields, keep latest position), then fitness-select `max` entries:
+ * pinned receipts (verdict-cited / anomaly) are evicted last, otherwise the oldest entry goes first. Kept entries stay in
+ * chronological order; evicted entries are returned for aggregate summarization (never silently dropped).
+ */
+export function selectBranchExchangeIndex(entries: readonly BranchExchangeIndexEntry[], max = DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES, pinned: ReadonlySet<string> = new Set()): BranchExchangeIndexSelection {
   const merged = new Map<string, BranchExchangeIndexEntry>()
   for (const e of entries) {
     const prev = merged.get(e.exchangeId)
@@ -148,7 +221,23 @@ export function dedupeBranchExchangeIndex(entries: readonly BranchExchangeIndexE
   }
   const all = [...merged.values()]
   const cap = Math.max(0, Math.floor(max))
-  return cap === 0 ? [] : all.slice(-cap)
+  if (all.length <= cap) return { kept: all, evicted: [] }
+  const isPinned = (e: BranchExchangeIndexEntry): boolean => pinned.has(e.exchangeId) || isAnomalyReceipt(e)
+  const plain = all.filter(e => !isPinned(e)), pins = all.filter(isPinned)
+  // Evict oldest plain entries first; only when pins alone exceed the cap do the oldest pins go.
+  const evictCount = all.length - cap
+  const evictedIds = new Set([...plain, ...pins].slice(0, evictCount).map(e => e.exchangeId))
+  return { kept: all.filter(e => !evictedIds.has(e.exchangeId)), evicted: all.filter(e => evictedIds.has(e.exchangeId)) }
+}
+
+function renderEvictedSummary(counts: Map<string, number>): string | undefined {
+  if (counts.size === 0) return undefined
+  const rows = [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+  const out: Record<string, number> = {}
+  let other = 0
+  rows.forEach(([k, v], i) => { if (i < MAX_EVICTED_SUMMARY_ROWS) out[k] = v; else other += v })
+  if (other > 0) out.other = (out.other ?? 0) + other
+  return `${EVICTED_MARKER}${JSON.stringify(out)}`
 }
 
 /**
@@ -163,8 +252,14 @@ export function compactBranchDeltaMessages(branchId: string, deltaMessages: read
   if (cut === 0 && deltaMessages[0]?.role === 'tool') while (cut < deltaMessages.length && deltaMessages[cut]!.role === 'tool') cut += 1
   if (cut === 0) return [...deltaMessages]
   const folded = deltaMessages.slice(0, cut)
-  const index = dedupeBranchExchangeIndex(extractBranchExchangeIndex(folded), options.maxIndexEntries ?? DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES)
+  const cited = new Set(extractVerdictCitedExchangeIds(folded))
+  const { kept: index, evicted } = selectBranchExchangeIndex(extractBranchExchangeIndex(folded), options.maxIndexEntries ?? DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES, cited)
+  const evictedCounts = parsePriorEvicted(folded)
+  for (const e of evicted) evictedCounts.set(evictedKeyOf(e), (evictedCounts.get(evictedKeyOf(e)) ?? 0) + 1)
+  const pinnedKept = index.filter(e => cited.has(e.exchangeId)).map(e => e.exchangeId)
   const prose = `Context tail compaction: ${cut} earlier delta message(s) on branch '${branchId}' were folded into this structured summary; the immutable shared prefix above is unchanged and remains byte-identical.`
-  const summary: ContextMessage = { role: 'user', content: index.length > 0 ? `${prose}\n${INDEX_MARKER}${JSON.stringify(index)}` : prose }
+  const evictedLine = renderEvictedSummary(evictedCounts)
+  const lines = [prose, ...(index.length > 0 ? [`${INDEX_MARKER}${JSON.stringify(index)}`] : []), ...(pinnedKept.length > 0 ? [`${PINNED_MARKER}${JSON.stringify(pinnedKept)}`] : []), ...(evictedLine ? [evictedLine] : [])]
+  const summary: ContextMessage = { role: 'user', content: lines.join('\n') }
   return [summary, ...deltaMessages.slice(cut)]
 }
