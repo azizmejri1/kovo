@@ -25,6 +25,8 @@ export interface ScriptProofTranscriptView {
     readonly verification: { readonly confirmed: boolean; readonly failedStage?: string }
   } | null
   readonly hostTranscript: HostSignedTranscript | null
+  /** Host transcript records of the SAME capture as `hostTranscript` (source of each exchange's host-recorded origin). */
+  readonly transcriptRecords?: readonly { readonly exchangeId: string; readonly request?: { readonly origin?: string } }[]
 }
 
 export interface ScriptProofAdjudication extends TranscriptAdjudicationOutcome {
@@ -32,6 +34,13 @@ export interface ScriptProofAdjudication extends TranscriptAdjudicationOutcome {
 }
 
 const SINGLE_BOUNDARY_AUTHZ_CLASSES: ReadonlySet<AdjudicatorBugClass> = new Set(['authz_tenancy', 'authz_rbac', 'authz_anon'])
+
+/** exchangeId → host-recorded request origin (signed transcript entries carry none, so receipts built from them need this). */
+function hostExchangeOrigins(records: ScriptProofTranscriptView['transcriptRecords']): ReadonlyMap<string, string> {
+  const out = new Map<string, string>()
+  for (const r of records ?? []) { const o = r.request?.origin?.trim(); if (o) out.set(r.exchangeId, o) }
+  return out
+}
 
 function hasTranscriptEvidence(t: HostSignedTranscript | null | undefined): boolean {
   return Boolean(t) && ((t!.entries?.length ?? 0) > 0 || (t!.oobEvents?.length ?? 0) > 0 || (t!.browserTraces?.length ?? 0) > 0)
@@ -84,6 +93,7 @@ export function adjudicateScriptProofTranscript(input: {
     || (trigger === 'single_boundary_composite' ? input.proof.compositeReceipt?.receipt.terminalVulnClass : undefined)
   const out = adjudicateTranscript({
     hostTranscript: input.proof.hostTranscript,
+    exchangeOrigins: hostExchangeOrigins(input.proof.transcriptRecords),
     runId: input.runId,
     personas: input.personas ?? new Map(),
     ...(hint ? { vulnClassHint: hint } : {}),

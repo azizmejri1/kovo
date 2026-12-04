@@ -93,7 +93,7 @@ export interface AdjudicateTranscriptInput {
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly credentialProvenance?: CredentialProvenanceStore | null
   readonly policyContext?: TerminalOraclePolicyContext
-  readonly kernel?: BoundKernel
+  readonly kernel?: BoundKernel; /** Host-recorded origin per exchangeId from the SAME capture as `hostTranscript` (signed entries carry none) — fills receipt `target.origin`. */ readonly exchangeOrigins?: ReadonlyMap<string, string>
   /** Recall v11 explicit K2a / K3 / K4 / AntiAbuseParity / flow_canary claim (exchange-id pointers only; facts are host-derived). */
   readonly v11Claim?: V11OracleClaim
 }
@@ -267,11 +267,11 @@ interface RecordedExchangeProvenanceMeta {
   readonly derivedCredentialId?: string | null; readonly emittedCapabilities?: readonly string[]
   readonly injectedRequestDigests?: readonly string[]
 }
-
+/** Fact origin, else the host-recorded origin of the same exchangeId (never a guessed/default origin; '' when neither exists). */ const hostOriginOf = (f: Pick<HostExchangeFact, 'exchangeId' | 'origin'> | undefined, origins?: ReadonlyMap<string, string>): string => f?.origin?.trim() || (f && origins?.get(f.exchangeId)?.trim()) || ''
 /** Convert immutable `HostFactLog` entries into `RecordedRequestExchange[]` enriched with derived credential lineage. */
 export function buildRecordedExchangesFromFactLog(
   factLog: HostFactLog,
-  provenance?: CredentialProvenanceStore | null,
+  provenance?: CredentialProvenanceStore | null, exchangeOrigins?: ReadonlyMap<string, string>,
 ): RecordedRequestExchange[] {
   const out: RecordedRequestExchange[] = []
   for (const fact of factLog.orderedExchanges()) {
@@ -284,7 +284,7 @@ export function buildRecordedExchangesFromFactLog(
     const reqJson = parseJsonSafe(fact.rawRequestBody)
     const respJson = parseJsonSafe(fact.rawResponseBody) ?? extractNextActionFlightData(fact.responseHeaders, fact.rawResponseBody, fact.origin)
     out.push({
-      exchangeId: fact.exchangeId, origin: fact.origin, method: fact.method, pathAndQuery: fact.pathAndQuery,
+      exchangeId: fact.exchangeId, origin: hostOriginOf(fact, exchangeOrigins), method: fact.method, pathAndQuery: fact.pathAndQuery,
       ...(persona ? { persona } : {}), status: fact.status ?? 0, requestHeaders: { ...fact.requestHeaders },
       ...(fact.rawRequestBody !== null ? { requestBody: fact.rawRequestBody } : {}), ...(reqJson !== undefined ? { requestJson: reqJson } : {}),
       responseHeaders: { ...fact.responseHeaders }, ...(fact.rawResponseBody !== null ? { responseBody: fact.rawResponseBody } : {}),
@@ -438,7 +438,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
     ?? (input.hostTranscript ? HostFactLog.fromTranscript(input.hostTranscript, { ...(input.runId ? { runId: input.runId } : {}), ...(input.policyContext?.signingKey ? { signingKey: input.policyContext.signingKey } : {}) }) : null)
   const baseExchanges = input.recordedExchanges && input.recordedExchanges.length > 0
     ? input.recordedExchanges
-    : (hydratedFactLog ? buildRecordedExchangesFromFactLog(hydratedFactLog, input.credentialProvenance) : [])
+    : (hydratedFactLog ? buildRecordedExchangesFromFactLog(hydratedFactLog, input.credentialProvenance, input.exchangeOrigins) : [])
   const { exchanges, personas } = enrichRecordedExchangesWithProvenance(baseExchanges, input.credentialProvenance, input.personas)
   const factLog = hydratedFactLog ?? buildFactLogFromRecordedExchanges(exchanges, personas, input.policyContext?.signingKey)
   const ordered = factLog.orderedExchanges()
@@ -447,7 +447,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   const termFact = (input.terminalExchangeId ? factLog.getExchange(input.terminalExchangeId) : undefined)
     ?? [...ordered].reverse().find(f => resolveCanonicalArm(f.sessionRole, f.arm) === 'probe')
     ?? ordered[ordered.length - 1]
-  const terminalExchangeId = input.terminalExchangeId ?? termFact?.exchangeId
+  const terminalExchangeId = input.terminalExchangeId ?? termFact?.exchangeId, originOf = (f: HostExchangeFact | undefined): string => hostOriginOf(f, input.exchangeOrigins)
   const decodedTerm = termFact
     ? decodeProtocolRequest({ origin: termFact.origin, method: termFact.method, path: termFact.pathAndQuery, headers: termFact.requestHeaders, ...(termFact.rawRequestBody !== null ? { body: termFact.rawRequestBody } : {}) })
     : null
@@ -532,7 +532,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
     }
     const receipt: ProofReceipt = {
       vulnClass: input.vulnClassHint?.trim() || 'ssrf',
-      target: { origin: carrier.origin, method: carrier.method, pathAndQuery: carrier.pathAndQuery },
+      target: { origin: originOf(carrier), method: carrier.method, pathAndQuery: carrier.pathAndQuery },
       exchangeIds: [carrier.exchangeId],
       oobEventIds: [ev.id],
       browserTraceIds: [],
@@ -562,7 +562,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
       }
     }
     const trace = traces[traces.length - 1]!
-    const origin = termFact?.origin || trace.origin || 'http://127.0.0.1'
+    const origin = originOf(termFact) || trace.origin || 'http://127.0.0.1'
     const pathAndQuery = termFact?.pathAndQuery || '/'
     const rawHint = norm(input.vulnClassHint)
     const browserVulnClass = rawHint && (rawHint.startsWith('dom_') || rawHint.startsWith('browser_') || rawHint.startsWith('postmessage')) ? rawHint : 'dom_xss'
@@ -633,7 +633,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
     || (bugClass === 'open_redirect' ? 'open_redirect' : bugClass === 'authz_anon' ? 'missing_authentication' : 'sqli')
   const receipt: ProofReceipt = {
     vulnClass,
-    target: { origin: termFact.origin, method: termFact.method, pathAndQuery: termFact.pathAndQuery },
+    target: { origin: originOf(termFact), method: termFact.method, pathAndQuery: termFact.pathAndQuery },
     exchangeIds: citedIds,
     oobEventIds: [],
     browserTraceIds: [],
@@ -667,7 +667,7 @@ export async function adjudicateTranscriptWithChoreography(input: AdjudicateWith
       : null)
   const baseExchanges = input.recordedExchanges && input.recordedExchanges.length > 0
     ? input.recordedExchanges
-    : (hydratedFactLog ? buildRecordedExchangesFromFactLog(hydratedFactLog, input.credentialProvenance) : [])
+    : (hydratedFactLog ? buildRecordedExchangesFromFactLog(hydratedFactLog, input.credentialProvenance, input.exchangeOrigins) : [])
   const { exchanges, personas } = enrichRecordedExchangesWithProvenance(baseExchanges, input.credentialProvenance, input.personas)
   const factLog = hydratedFactLog ?? buildFactLogFromRecordedExchanges(exchanges, personas, input.policyContext?.signingKey)
   return runChoreographedAdjudication({
