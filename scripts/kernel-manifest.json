@@ -24,6 +24,7 @@
     "src/server/kernel/invariants/state-witness.ts",
     "src/server/kernel/invariants/victim-setup-idor.ts",
     "src/server/kernel/oracles/anti-abuse-parity.ts",
+    "src/server/kernel/oracles/boundary-witness.ts",
     "src/server/kernel/oracles/effect-typing.ts",
     "src/server/kernel/oracles/field-scope-rls.ts",
     "src/server/kernel/oracles/flow-canary.ts",
@@ -345,6 +346,16 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+      ]
+    },
+    {
+      "file": "src/server/kernel/oracles/boundary-witness.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
     },
     {

@@ -4,7 +4,7 @@ import {
 } from '../../protocol/operation-ir.ts'
 import { gqlPartialSurvivingData, selectorValues } from '../fact-graph/builder.ts'
 import {
-  hasReflectionInRequest, hasSubstantiveJson, isAuthDenied, isHttp2xx, isHttpAuthDenied,
+  hasReflectionInRequest, hasSubstantiveJson, isHttp2xx,
   isNotFoundOutcome, isSubstantiveSuccess,
 } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
@@ -16,8 +16,9 @@ import {
 } from './tenancy-secondary-fk.ts'
 import {
   PUBLIC_TENANTS, boundedContains, buildOracleFactGraph, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
-  isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, sameConcreteTarget,
+  isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, sameConcreteTarget, type OracleExchangeLike,
 } from './tenancy-visibility.ts'
+import { evaluateBoundaryWitness } from './boundary-witness.ts'
 
 export type TenancyCanaryMode = 'read' | 'write' | 'delete' | 'secondary_fk_write'
 
@@ -26,18 +27,7 @@ export interface HostCanaryMintRecord {
   readonly purpose: 'victim_seed' | 'attacker_mutation' | 'victim_baseline_id'
   readonly mintedInExchangeId?: string; readonly mintedSeq?: number
 }
-export interface TenancyCanaryExchange {
-  readonly exchangeId: string; readonly seq?: number
-  readonly origin: string; readonly method: string; readonly path: string
-  readonly query?: Readonly<Record<string, string>>
-  readonly requestHeaders?: Readonly<Record<string, string>>
-  readonly requestBody?: unknown
-  readonly status: number
-  readonly responseHeaders?: Readonly<Record<string, string>>
-  readonly responseBody?: string; readonly responseJson?: unknown
-  readonly actorPersona: string | null; readonly actorTenant: string | null
-  readonly actorRole?: string | null; readonly isShareOrGrantMutation?: boolean
-}
+export type TenancyCanaryExchange = OracleExchangeLike
 export interface TenancyCanaryInput {
   readonly mode: TenancyCanaryMode
   readonly victimCanary: string; readonly mutationCanary?: string
@@ -265,23 +255,6 @@ function objectBoundCanary(node: unknown, id: string, canary: string, d = 0): bo
   if (hasOwnId(rec, id)) return subtreeContainsCanary(rec, canary, d)
   return Object.values(rec).some(v => v && typeof v === 'object' && objectBoundCanary(v, id, canary, d + 1))
 }
-function findSameObjectAnonControl(
-  graph: EvidenceFactGraph, allAnon: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange,
-  pf: FactExchange, victimCanary: string, mode: TenancyCanaryMode, isBaseline = false,
-): string | null {
-  for (const anon of allAnon) {
-    const ak = oracleFactId(anon)
-    if (ak === pf.exchangeId || !isAnonExchange(anon)) continue
-    if (typeof anon.seq !== 'number' || typeof anchor.seq !== 'number' || typeof probe.seq !== 'number') continue
-    if (!(mode === 'delete' ? anchor.seq < anon.seq && anon.seq < probe.seq : anchor.seq < anon.seq && probe.seq < anon.seq)) continue
-    const af = graph.exchangesById.get(ak); if (!af || !sameConcreteTarget(af, pf)) continue
-    if (af.transport === 'graphql' && gqlPartialSurvivingData(af.responseJson) !== null) continue
-    const denied = isBaseline ? (isHttpAuthDenied(af.status) || isAuthDenied(af)) : isDeniedOrNotFoundFact(af)
-    const leaked = mode === 'read' && (isBaseline ? dataPayloadContainsCanary(anon, af, victimCanary) : rawResponseContainsCanary(anon, victimCanary))
-    if (denied && !leaked) return anon.exchangeId
-  }
-  return null
-}
 function findDeniedControl(
   graph: EvidenceFactGraph, pool: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange,
   pf: FactExchange, victimT: string, attackerT: string, victimCanary: string, mode: TenancyCanaryMode, isBaseline = false,
@@ -468,9 +441,9 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   const pubReason = hasPublicVeto(graph, mode, allAnon, probeFact, input.victimCanary, victimId)
   if (pubReason) return fail('public_route_or_anon_canary_leak', pubReason, { ...ev, antiReflectionPassed: true, publicVetoPassed: false })
   const evPub: Partial<TenancyCanaryEvidence> = { ...ev, antiReflectionPassed: true, publicVetoPassed: true }
-  if (!findSameObjectAnonControl(graph, allAnon, probe, anchor, probeFact, input.victimCanary, mode, isBaseline)) {
-    return fail('missing_same_object_anon_control', 'same-object denied anon required', evPub)
-  }
+  const wit = evaluateBoundaryWitness({ graph, mode, isBaseline, attackerTenant, victimCanary: input.victimCanary, victimId, anchor, probe,
+    probeFact, exchanges: pending, anon: allAnon })
+  if (wit.code) return fail(wit.code, `boundary witness ${wit.exchangeId ?? 'absent'}`, evPub)
   if (mode === 'write' || mode === 'delete') {
     const after = input.afterReadExchange
     if (!after || isAnonExchange(after) || normStr(after.actorTenant) !== victimTenant) return fail('missing_or_invalid_after_readback', 'no afterRead', evPub)

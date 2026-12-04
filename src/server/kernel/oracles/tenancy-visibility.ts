@@ -1,7 +1,4 @@
-/**
- * V10-P2 tenancy visibility & FactGraph bridge (`tenancy_canary` + `intra_tenant_rbac_bfla`). Pure, synchronous,
- * fail-closed: FactGraph build, share/grant segments, visibility key polarity, share intent, canonical JSON.
- */
+/** V10-P2 tenancy visibility + FactGraph bridge (tenancy/RBAC oracles); pure, sync, fail-closed. */
 import { buildEvidenceFactGraph } from '../fact-graph/builder.ts'
 import {
   detectShareOrGrantSignals, isAuthDenied, isHttpDeniedOrNotFound, isNotFoundOutcome,
@@ -15,6 +12,8 @@ export interface OracleExchangeLike {
   readonly responseBody?: string; readonly responseJson?: unknown
   readonly actorPersona: string | null; readonly actorTenant: string | null; readonly actorRole?: string | null
   readonly isShareOrGrantMutation?: boolean
+  /** C10: persona-independent broker credential fingerprint (boundary-witness.ts). */
+  readonly credentialFingerprint?: string | null
 }
 
 export const PUBLIC_TENANTS: ReadonlySet<string> = new Set([
@@ -29,32 +28,28 @@ const SHARE_GRANT_KEYS: ReadonlySet<string> = new Set([
   'allowpublic', 'permission', 'permissions', 'role', 'roles', 'acl', 'access',
 ])
 const PUBLIC_VALUE_RE = /^(?:public|anyone|everyone|all|anonymous|unauthenticated|world|true|yes|1)$/i
-/** RC-1: `public` is handled token-wise by `keyHasPublicHead` so metadata compounds (`publicId`) never match. */
+/** RC-1: `public` is token-wise (`keyHasPublicHead`), so `publicId` never matches. */
 const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|acl|access)/
 
 /**
- * R3-05 B10/F1 + R5-1: key polarity is decided **per token** (camelCase / `_-.` split). `false` reads public on
- * private stems (`private`, `privacy`, `hidden`) and on negated affirmatives (`invisible`, `unpublished`, `delisted`);
- * `true` reads public on affirmatives (`visible`, `listed`, `discover*`, `publish*`, `searchable`, `audience`) and
- * on doubly-negated private stems (`notHidden`, `unhidden`). Per-token reading keeps `signedInVisible` from
- * flipping; a boundary-free key with an embedded stem is ambiguous and fails closed. RC-1 adds the whole-token
- * `public` head and `un`/`de`/`dis` negation tokens. `hidden` predicated of a pure UI phrase is a layout flag.
+ * R3-05 B10/F1 + R5-1 + RC-1: per-token key polarity. `false` is public on private stems / negated affirmatives
+ * (`invisible`); `true` on affirmatives / doubly-negated private stems (`unhidden`). Embedded stems fail closed.
  */
 const AFFIRMATIVE_STEM_RE = /^(?:visib|publish|discover|listed|search|index)/
 const PRIVATE_STEM_RE = /^(?:privat|privacy|hidden|unlisted)/
 const TRUE_AFFIRMATIVE_STEM_RE = /^(?:visib|publish|discover|listed|search|index|audience|exposure)/
-/** RC-1: whole-token `public`/`publicly` stem (never `publicationYear`); a stem only as semantic head. */
+/** RC-1: whole-token `public(ly)` stem, only as semantic head (never `publicationYear`). */
 const PUBLIC_STEM_RE = /^public(?:ly)?$/
-/** Tokens that may follow a semantic `public` head without demoting it (`publicAccess`, `is_public_flag`). */
+/** Tokens that may follow a `public` head (`publicAccess`, `is_public_flag`). */
 const PUBLIC_FOLLOW_TOKENS: ReadonlySet<string> = new Set([
   'flag', 'enabled', 'enable', 'access', 'readable', 'writable', 'visible', 'visibility', 'share', 'shared',
 ])
 const NEGATION_PREFIXES: readonly string[] = Object.freeze(['dis', 'non', 'not', 'no', 'un', 'in', 'de'])
-/** RC-1: camelCase-split prefixes (`unPublished`, `deListed`, `disConnected`) negate the following stem token. */
+/** RC-1: split prefixes (`unPublished`, `deListed`) negate the next stem token. */
 const NEGATION_TOKENS: ReadonlySet<string> = new Set(['not', 'non', 'no', 'un', 'de', 'dis'])
 const AUX_TOKENS: ReadonlySet<string> = new Set(['is', 'has', 'are', 'was', 'should', 'can', 'be'])
 const AUX_PREFIXES: readonly string[] = Object.freeze(['is', 'has', 'are', 'was', 'should', 'can', 'be'])
-/** UI nouns (singular): `isBackButtonHidden`/`hiddenFields` are layout flags unless the noun is the routed resource. */
+/** UI nouns: `isBackButtonHidden` is a layout flag unless the noun is the routed resource. */
 const UI_ELEMENT_TOKENS: ReadonlySet<string> = new Set([
   'button', 'bar', 'header', 'footer', 'icon', 'label', 'badge', 'menu', 'nav', 'modal', 'tooltip', 'field', 'column', 'row',
   'section', 'card', 'progress', 'back', 'next', 'close', 'logo', 'branding', 'powered', 'watermark', 'banner', 'placeholder',
@@ -66,7 +61,7 @@ const VISIBILITY_STEMS: readonly string[] = Object.freeze([
 ])
 type VisibilityPolarity = 'pos' | 'neg' | 'ambig'
 interface StemReading { readonly base: 'pos' | 'neg'; readonly negated: boolean }
-/** Split a raw key on camelCase and `_`/`-`/`.` boundaries; `signedInVisible` -> `[signed, in, visible]`. */
+/** Split on camelCase and non-alphanumerics: `signedInVisible` -> `[signed, in, visible]`. */
 function splitKeyTokens(raw: string): string[] {
   const out: string[] = []
   for (const part of raw.split(/[^A-Za-z0-9]+/)) {
@@ -76,7 +71,7 @@ function splitKeyTokens(raw: string): string[] {
   }
   return out
 }
-/** RC-1: `public` is the head only when last or followed solely by flag words (`publicId`/`publicUrl` are metadata). */
+/** RC-1: `public` heads only when last or followed by flag words (`publicId` is metadata). */
 function isPublicHeadTokenAt(tokens: readonly string[], index: number): boolean {
   if (!PUBLIC_STEM_RE.test(tokens[index] ?? '')) return false
   for (let j = index + 1; j < tokens.length; j += 1) if (!PUBLIC_FOLLOW_TOKENS.has(tokens[j]!)) return false
@@ -113,7 +108,7 @@ function baseStemReading(token: string, publicHead: boolean): StemReading | null
 const flipPolarity = (p: 'pos' | 'neg'): 'pos' | 'neg' => (p === 'pos' ? 'neg' : 'pos')
 type Nouns = ReadonlySet<string> | undefined
 const sing = (t: string): string => t.replace(/s$/, '')
-/** One side of `hidden` is non-empty and all UI nouns (aux skipped); `hiddenByAccessControl` is not. */
+/** A non-empty all-UI-noun side of `hidden` (aux skipped); `hiddenByAccessControl` is not. */
 const uiSide = (s: readonly string[], res: Nouns): boolean => {
   const c = s.filter(t => !AUX_TOKENS.has(t))
   return c.length > 0 && c.every(t => !res?.has(sing(t)) && (UI_ELEMENT_TOKENS.has(t) || UI_ELEMENT_TOKENS.has(sing(t))))
@@ -149,7 +144,7 @@ function visibilityKeyPolarity(raw: string, res: Nouns): VisibilityPolarity | nu
   if (readings.size === 0) return null
   return [...readings][0]!
 }
-/** Strict boolean spellings only; any other value keeps the fail-closed non-private scalar policy below. */
+/** Strict boolean spellings; anything else keeps the fail-closed non-private policy. */
 const BOOLEAN_LIKE_TRUE: ReadonlySet<string> = new Set(['true', 'yes', 'on', '1'])
 const BOOLEAN_LIKE_FALSE: ReadonlySet<string> = new Set(['false', 'no', 'off', '0'])
 const PRIVATE_VALUE_RE = /^(?:private|priv|self|owner|hidden|unlisted|false|0|no|none|off)$/i
@@ -160,17 +155,13 @@ export const normStr = (raw: string | null | undefined): string => (typeof raw =
 export const isNamedTenant = (t: string): boolean => t.length > 0 && !PUBLIC_TENANTS.has(t)
 /** RFC 3986 dot segment (`.`/`..`, %2e-encoded, `/` `\` %2f %5c separated, `;` `?` `#` terminated). */
 const DOT_SEGMENT_RE = /(?:^|[/\\]|%2f|%5c)(?:\.|%2e){1,2}(?:[/\\;?#]|%2f|%5c|$)/i
-/**
- * Request target whose routed object is ambiguous (k1-fuzz-ambiguous-target): any `#` fragment (not origin-form,
- * RFC 9112 section 3.2.1) or a path dot segment the server normalizes away (RFC 3986 section 5.2.4). Verdict-granting
- * object bindings must fail closed on it.
- */
+/** Ambiguous routed object (k1-fuzz): any `#` fragment (RFC 9112 3.2.1) or a normalized dot segment (RFC 3986 5.2.4). */
 export const ambiguousTarget = (p: string): boolean => p.includes('#') || DOT_SEGMENT_RE.test(p.split('?')[0] ?? '')
 const pathOnly = (raw: string): string => ((raw.split('?')[0] ?? '/').replace(/\/+$/, '') || '/')
 const sameBasePath = (a: string, b: string): boolean => pathOnly(a) === pathOnly(b)
 const isShareSegment = (s: string): boolean => SHARE_GRANT_SEG_A_RE.test(s) || SHARE_GRANT_SEG_B_RE.test(s) || SHARE_GRANT_SEG_C_RE.test(s)
 
-/** Boundary-checked `needle` search (`[A-Za-z0-9_-]` are the token chars); never builds a dynamic RegExp. */
+/** Boundary-checked `needle` search over `[A-Za-z0-9_-]` tokens (no dynamic RegExp). */
 export function boundedContains(hay: string, needle: string): boolean {
   let from = 0
   for (;;) {
@@ -212,7 +203,7 @@ function mergePathAndQuery(path: string, query?: Readonly<Record<string, string>
   return qs ? `${base}?${qs}` : base
 }
 
-/** Canonical FactGraph key for an oracle exchange: disambiguates identical `exchangeId`s at distinct `seq`s. */
+/** FactGraph key: disambiguates identical `exchangeId`s at distinct `seq`s. */
 export const oracleFactId = (ex: Pick<OracleExchangeLike, 'exchangeId' | 'seq'>): string =>
   typeof ex.seq === 'number' && Number.isFinite(ex.seq) ? `${ex.exchangeId}#${ex.seq}` : ex.exchangeId
 
@@ -224,7 +215,7 @@ function normHeaders(h?: Readonly<Record<string, string>>): Record<string, strin
 }
 const optMark = (v: unknown): unknown => (v === undefined ? '__undef__' : v)
 
-/** Build a seq-sorted `EvidenceFactGraph` from oracle exchanges; byte-identical repeats dedup, conflicts stay fail-closed. */
+/** Seq-sorted `EvidenceFactGraph`; byte-identical repeats dedup, conflicts (incl. credential custody) fail closed. */
 export function buildOracleFactGraph(
   exchanges: readonly OracleExchangeLike[], mintedCanaries?: readonly MintedCanaryInput[],
 ): EvidenceFactGraph {
@@ -236,6 +227,7 @@ export function buildOracleFactGraph(
       ex.origin, ex.method, ex.path, ex.query ?? null, normHeaders(ex.requestHeaders), ex.status,
       normHeaders(ex.responseHeaders), ex.actorPersona, ex.actorTenant, ex.actorRole ?? null,
       ex.isShareOrGrantMutation === true, optMark(ex.requestBody), optMark(ex.responseBody), optMark(ex.responseJson),
+      ex.credentialFingerprint ?? null,
     ])
     const prev = seen.get(id)
     if (prev !== undefined && prev === fp) continue
@@ -260,12 +252,12 @@ export function buildOracleFactGraph(
   return buildEvidenceFactGraph({ exchanges: raw, ...(mintedCanaries?.length ? { mintedCanaries } : {}) })
 }
 
-/** True when a `FactExchange` was denied or not found across HTTP or structured protocol envelopes. */
+/** Denied or not found across HTTP and structured protocol envelopes. */
 export const isDeniedOrNotFoundFact = (fact: FactExchange): boolean =>
   isHttpDeniedOrNotFound(fact.status) || isAuthDenied(fact) || isNotFoundOutcome(fact)
   || fact.semanticOutcome === 'denied' || fact.semanticOutcome === 'not_found'
 
-/** Literal containment check for positive marker/canary submission assertions on a `FactExchange`. */
+/** Literal marker/canary containment in a `FactExchange` request. */
 export function requestContainsLiteral(fact: FactExchange, token: string): boolean {
   if (fact.pathAndQuery.includes(token) || (fact.requestBody !== null && fact.requestBody.includes(token))) return true
   if (fact.requestJson !== undefined && safeSerialize(fact.requestJson).includes(token)) return true
@@ -296,7 +288,7 @@ export function objectHasShareKey(node: unknown, depth = 0, res?: Nouns): boolea
   }
   return false
 }
-/** True when a privacy/visibility-family value is anything other than an explicitly private setting. */
+/** A visibility-family value other than an explicitly private setting. */
 function valueIsNonPrivate(v: unknown): boolean {
   if (typeof v === 'boolean') return v === false
   if (typeof v === 'number') return v !== 0
@@ -306,10 +298,8 @@ function valueIsNonPrivate(v: unknown): boolean {
   return false
 }
 /**
- * R3-05 F1: public polarity of a visibility-family value (`null` when not visibility-family). False-means-public
- * keys invert only genuine boolean spellings (booleans, `0`/`1`, `true/yes/on`/`false/no/off`) and read `"none"`
- * as public (R5 N-b); every other value (`privacy: "authenticated"`, nested objects) takes the fail-closed
- * `valueIsNonPrivate` policy. An ambiguous key reads public if EITHER polarity does.
+ * R3-05 F1: visibility-family value polarity (`null` if not that family). False-means-public keys invert only boolean
+ * spellings (`"none"` is public, R5 N-b); anything else is `valueIsNonPrivate`. Ambiguous keys: public if either is.
  */
 const posReading = (v: unknown): boolean => (typeof v === 'boolean' ? v === true : valueIsNonPrivate(v))
 const negReading = (v: unknown): boolean => {
@@ -338,9 +328,7 @@ export function objectHasPublicShareIntent(node: unknown, depth = 0, res?: Nouns
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
     const norm = k.toLowerCase().replace(/[_-]/g, ''), publicHead = keyHasPublicHead(k)
     const sharey = SHARE_GRANT_KEYS.has(norm) || SHAREY_KEY_RE.test(norm) || publicHead
-    // R3-05 B10/F1: negated-private (`is_private:false`), visibility-family (`visibility_level`) and
-    // affirmative-public (`visible|listed|discover|publish|public`) keys escape the allow-list, so their public
-    // polarity — whichever direction it runs — is share intent.
+    // R3-05 B10/F1: visibility-family keys escape the allow-list; their public polarity (either direction) is share intent.
     if (visibilityValueIsPublic(k, v, res) === true) return true
     if (sharey) {
       const publicish = typeof v === 'string'

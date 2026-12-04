@@ -1,18 +1,8 @@
 /**
- * Confirmation-kernel verdict helpers for floor recipes and recorded `http_chain` replays (W4-A1,
- * D1=A / D6=B).
- *
- * Pure, synchronous halves extracted from the live floor runners:
- *  - floor-recipe settlement (`settleFloorRecipeVerdict`): the receipt gate (`verifyReceipt`) plus
- *    the recipe's own `ctx.require` preconditions decide confirmation; a rejected receipt is mapped
- *    back to the evidence role a repair must add (`inferMissingRoles`);
- *  - the `http_chain` proof-strength gate (`assessHttpChainProofStrength`), which can only turn a
- *    would-be confirmation into `inconclusive`, never the reverse.
- * The live recipe runner (`src/server/verify/floor/floor-recipes.ts`) owns the exchanges, restores
- * and transcript recording and only relays these verdicts.
- *
- * Invariants: no I/O, no clocks/randomness, no module-level mutable state, no async. Value imports
- * come only from confirmation-kernel modules; everything else is `import type`.
+ * Confirmation-kernel verdict helpers (W4-A1) for floor recipes: `settleFloorRecipeVerdict` (receipt gate plus the
+ * recipe's `ctx.require` preconditions; a rejected receipt maps to the role a repair must add) and the deprecated,
+ * test-only `http_chain` proof-strength gate. `verify/floor/floor-recipes.ts` owns I/O and only relays verdicts.
+ * Invariants: pure, sync, no clocks/randomness/module state; value imports only from kernel modules.
  */
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { isHttpAuthDenied } from '../fact-graph/predicates.ts'
@@ -21,9 +11,7 @@ import { actorFromPersona, assessStatusOnlyDivergence } from '../../oracle-invar
 import { verifyReceipt } from '../../proof-receipt.ts'
 import type { ProofReceipt, ReceiptTranscript, ReceiptVerification } from '../../proof-receipt.ts'
 
-// ---------------------------------------------------------------------------
 // Floor-recipe settlement
-// ---------------------------------------------------------------------------
 
 export type FloorRequireSide = 'control' | 'probe' | 'harness'
 
@@ -65,11 +53,7 @@ function uniqueRoles(values: readonly string[]): string[] {
   return [...new Set(values.filter(value => value.length > 0))]
 }
 
-/**
- * Settle one recipe run. The receipt is re-derived by `verifyReceipt` from the host transcript; a
- * recipe abort, any unsatisfied precondition, or a rejected receipt is a named failure, and nothing
- * is confirmed unless the receipt gate and the recipe preconditions agree.
- */
+/** Settle one run: confirmed only when `verifyReceipt` (re-derived from the host transcript) and every precondition agree. */
 export function settleFloorRecipeVerdict(input: {
   recipeId: string
   receipt: ProofReceipt
@@ -109,10 +93,7 @@ export function settleFloorRecipeVerdict(input: {
   return { verification, failure, confirmed: failure === undefined }
 }
 
-/**
- * Name the evidence role a rejected receipt lacked. The receipt gate already says *why*; this maps
- * that reason back to the step role a repair must add, so the migration has one vocabulary.
- */
+/** Map a receipt rejection reason back to the evidence role a repair must add (one vocabulary). */
 const MISSING_ROLE_RULES: Readonly<Record<string, ReadonlyArray<readonly [RegExp, readonly string[]]>>> = {
   boolean: [
     [/benign 2xx baseline|benign_baseline|complete benign/, ['benign_baseline']],
@@ -187,18 +168,14 @@ function inferMissingRoles(
     ?? [recipeId === 'disclosure' ? 'disclosed_field' : 'impact_evidence']
 }
 
-// ---------------------------------------------------------------------------
-// v5.1 Slice 4 — proof-strength + endpoint-binding guards for LLM-authored
-// http_chain specs. These guards are strictly additive: they can only turn a
-// would-be confirmation into `inconclusive`, never the other way around.
-// ---------------------------------------------------------------------------
+// v5.1 Slice 4 http_chain proof-strength guards: additive only (confirmation -> `inconclusive`, never the reverse).
 
 type HttpChainSpec = Extract<DeclarativeReplaySpec, { kind: 'http_chain' }>
 
 const READ_ONLY_REPLAY_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
 const MUTATING_REPLAY_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
-/** Vertical/horizontal authorization claims, identified by CWE or category only (never free text). */
+/** Authorization claims by CWE or category only (never free text). */
 const AUTHZ_CWE_RE = /^CWE-(?:269|284|285|566|639|862|863|1220)$/i
 const AUTHZ_CATEGORY_RE = /(?:^|[-_\s])(?:broken[-_\s]?access[-_\s]?control|access[-_\s]?control|idor|bola|bfla|authori[sz]ation|privilege[-_\s]?escalation|tenant[-_\s]?isolation)(?:$|[-_\s])/i
 
@@ -208,13 +185,7 @@ function isAuthorizationClaim(spec: HttpChainSpec): boolean {
 
 export type HttpChainAssertionEvidence = 'status_only' | 'unbound_content' | 'content_bound'
 
-/**
- * Classify what the jq assertion actually proves. `status_only` inspects nothing but status codes;
- * `unbound_content` reads a body/header without binding it to an identifier, extracted variable or
- * field comparison (a dynamic page differs on every request); `content_bound` compares structured
- * fields, extracted identifiers, canary/canary-fingerprint evidence or secret fingerprints.
- */
-/** Strip jq double-quoted strings and `#` line comments so prose/literals cannot spoof structural tokens. */
+/** Strip jq strings and `#` comments so prose/literals cannot spoof structural tokens. */
 function stripJqCommentsAndStrings(program: string): string {
   return program.replace(/"(?:[^"\\]|\\.)*"|#[^\n]*/g, ' ')
 }
@@ -222,6 +193,7 @@ function stripJqCommentsAndStrings(program: string): string {
 const TOP_LEVEL_PROOF_RE = /(?:^|[^A-Za-z0-9_$\]])\.(?:proofMatches|extractedVars|secretMatches|canary|cacheProof|uploadProof|cryptographicProofPassed)\b/
 const TOP_LEVEL_CANARY_OR_PROOF_RE = /(?:^|[^A-Za-z0-9_$\]])\.(?:canary|proof)\b(?!\s*(?:==\s*(?:null|false)\b|\|\s*not\b))/
 
+/** `status_only` (statuses only) | `unbound_content` (unbound body/header read) | `content_bound` (fields/ids/proofs). */
 export function classifyHttpChainAssertion(program: string): HttpChainAssertionEvidence {
   const fields = new Set<string>()
   for (const match of program.matchAll(/\.steps\.[A-Za-z0-9_-]+\.([A-Za-z0-9_]+)/g)) {
@@ -238,18 +210,14 @@ export function classifyHttpChainAssertion(program: string): HttpChainAssertionE
     /\.(?:body|bodyPreview)\s*\|\s*(?:index|contains|startswith|endswith|test|match|capture|split|ltrimstr|rtrimstr)\s*\(/.test(program) ||
     /\b(?:index|contains|startswith|endswith)\s*\(\s*(?:"[^"]*"|\$[A-Za-z_])/.test(program)
   if (identifierBound) return 'content_bound'
-  // A body/header byte-length differential is structural (a masked value cannot be longer than the
-  // value it masks); any other unbound body/header read is only a "different body" observation.
+  // A byte-length differential is structural (a mask cannot outgrow its value); other unbound reads are not.
   if (fields.has('bodybytes')) return 'content_bound'
   return 'unbound_content'
 }
 
-interface JsonFieldRef {
-  stepId: string
-  path: string[]
-}
+interface JsonFieldRef { stepId: string; path: string[] }
 
-/** Extract `.steps.<id>.json.<field>` / `.json["field"]` references (bounded, no array indexes). */
+/** Bounded `.steps.<id>.json.<field>` / `.json["field"]` refs (no array indexes). */
 function referencedJsonPaths(program: string): JsonFieldRef[] {
   const out: JsonFieldRef[] = []
   const seen = new Set<string>()
@@ -279,7 +247,7 @@ function readJsonField(json: unknown, path: readonly string[]): string | null {
   return typeof cur === 'string' ? cur : JSON.stringify(cur)
 }
 
-/** Non-secret quoted literals used by the assertion, for identifier-bound marker disclosure checks. */
+/** Quoted assertion literals for identifier-bound marker checks. */
 function jqStringLiterals(program: string): string[] {
   const out = new Set<string>()
   for (const match of program.matchAll(/"((?:[^"\\]|\\.){8,120})"/g)) {
@@ -293,81 +261,49 @@ function jqStringLiterals(program: string): string[] {
 }
 
 interface HttpChainStepSnapshot {
-  index: number
-  id: string
-  role: string
-  method: string
-  route: string
-  pathAndQuery: string
-  actor: string
-  status: number | null
-  body: string
-  bodyBytes: number
-  mediaType: string
-  json: unknown
-  requestJson?: unknown
-  requestBody?: string
-  requestHeaders?: Record<string, string> | null
-  secretMatches: number
+  index: number; id: string; role: string; method: string; route: string; pathAndQuery: string; actor: string; status: number | null
+  body: string; bodyBytes: number; mediaType: string; json: unknown; requestJson?: unknown; requestBody?: string
+  requestHeaders?: Record<string, string> | null; secretMatches: number
 }
 
 export function isSuccessStatus(status: number | null): boolean {
   return outcomeIsOk(foldStatus(status))
 }
 
-export type HttpChainDifferential =
-  | 'denied_then_allowed'
-  | 'cross_actor_access'
-  | 'field_bound'
-  | 'state_delta'
-  | 'identifier_proof'
-  | null
+export type HttpChainDifferential = 'denied_then_allowed' | 'cross_actor_access' | 'field_bound' | 'state_delta' | 'identifier_proof' | null
 
 export interface HttpChainProofStrength {
-  claim: 'authorization' | 'other'
-  assertionEvidence: HttpChainAssertionEvidence
-  differential: HttpChainDifferential
-  satisfied: boolean
-  reason: string
+  claim: 'authorization' | 'other'; assertionEvidence: HttpChainAssertionEvidence; differential: HttpChainDifferential; satisfied: boolean; reason: string
 }
 
-function detectHttpChainDifferential(
-  spec: HttpChainSpec,
-  snapshots: readonly HttpChainStepSnapshot[],
-): HttpChainDifferential {
+function detectHttpChainDifferential(spec: HttpChainSpec, snapshots: readonly HttpChainStepSnapshot[]): HttpChainDifferential {
   const controls = snapshots.filter(step => step.role === 'control')
   const probes = snapshots.filter(step => step.role === 'probe')
   const dataBearing = (step: HttpChainStepSnapshot) => isSuccessStatus(step.status) && step.bodyBytes >= 8
   const sameRoute = (a: HttpChainStepSnapshot, b: HttpChainStepSnapshot) =>
     a.method === b.method && a.route === b.route && a.route !== ''
   const denied = (step: HttpChainStepSnapshot) => isHttpAuthDenied(step.status)
-  // A control that is bounced (any TypedOutcome redirect: login/SSO sink, canonical, other) did not receive the resource either.
+  // A bounced control (any TypedOutcome redirect) did not receive the resource either.
   const bounced = (step: HttpChainStepSnapshot) => outcomeIsRedirect(foldStatus(step.status))
-
   // 1. The same endpoint is denied to the control caller and served to the probe caller.
   if (probes.some(probe => dataBearing(probe) && controls.some(control => sameRoute(control, probe) && (denied(control) || bounced(control))))) {
     return 'denied_then_allowed'
   }
-
   // 2. A different actor reaches the exact endpoint the control actor reached.
   if (probes.some(probe => dataBearing(probe) && controls.some(control =>
     sameRoute(control, probe) && control.actor !== probe.actor && (isSuccessStatus(control.status) || denied(control))))) {
     return 'cross_actor_access'
   }
-
-  // 3. A declared response field carries a different value for the probe than for the control.
+  // 3. A declared response field differs between probe and control.
   const assertionsJq = spec.assertionsJq ?? ''
   for (const ref of referencedJsonPaths(assertionsJq)) {
     const probe = probes.find(step => step.id === ref.stepId && isSuccessStatus(step.status))
     if (!probe) continue
     const probeValue = readJsonField(probe.json, ref.path)
     if (probeValue === null) continue
-    if (controls.some(control => control.status !== null && readJsonField(control.json, ref.path) !== probeValue)) {
-      return 'field_bound'
-    }
+    if (controls.some(control => control.status !== null && readJsonField(control.json, ref.path) !== probeValue)) return 'field_bound'
   }
-
-  // 4. A privileged mutation succeeds and a later read on the same route observes the mutated state (or 4xx removal).
+  // 4. A mutation succeeds and a later same-route read observes the new state (or 4xx removal).
   const mutatingProbe = probes.find(step => MUTATING_REPLAY_METHODS.has(step.method) && isSuccessStatus(step.status))
   if (mutatingProbe) {
     const reads = snapshots.filter(step => READ_ONLY_REPLAY_METHODS.has(step.method) && step.index !== mutatingProbe.index)
@@ -379,9 +315,7 @@ function detectHttpChainDifferential(
       }
     }
   }
-
-  // 5. Identifier-bound proof: pre-redaction secret fingerprints or an asserted non-echoed marker
-  //    observed only in a 2xx probe response (requires at least one recorded control exchange).
+  // 5. Identifier-bound proof: secret fingerprints, or a non-echoed asserted marker only in a 2xx probe (needs a control).
   if (probes.some(step => isSuccessStatus(step.status) && step.secretMatches > 0)) return 'identifier_proof'
   const recordedControls = controls.filter(step => step.status !== null)
   if (recordedControls.length > 0) {
@@ -398,98 +332,52 @@ function detectHttpChainDifferential(
 }
 
 /**
- * Proof-strength gate for authorization `http_chain` specs. A status-only claim (or a bare
- * "the body differs" claim) is never a control-vs-probe differential, and a content assertion must
- * be backed by an observable differential in the recorded exchanges (denied-then-allowed,
- * cross-actor access, field-bound value change, state delta, or identifier-bound proof).
+ * Proof-strength gate for authorization `http_chain` specs: status-only / bare different-body claims never count;
+ * content assertions need a recorded differential (denied-then-allowed, cross-actor, field-bound, state delta, proof).
+ * @deprecated C10: no production caller (tests/arch-w4a1-floor-replay-demotion.test.ts only); retire it with that
+ * suite, its `gen-kernel-manifest.ts` entry root and its `unwired-baseline.json` entry.
  */
-export function assessHttpChainProofStrength(
-  spec: HttpChainSpec,
-  snapshots: readonly HttpChainStepSnapshot[],
-): HttpChainProofStrength {
+export function assessHttpChainProofStrength(spec: HttpChainSpec, snapshots: readonly HttpChainStepSnapshot[]): HttpChainProofStrength {
   const assertionEvidence = classifyHttpChainAssertion(spec.assertionsJq ?? '')
-  // Universal status-only ban: a bare 2xx -> 4xx/5xx divergence can never confirm ANY class. The
-  // injection/authz/redirect oracles still run afterwards; this is a floor, not a substitute.
+  const authz = (differential: HttpChainDifferential, satisfied: boolean, reason: string): HttpChainProofStrength =>
+    ({ claim: 'authorization', assertionEvidence, differential, satisfied, reason })
+  // Universal status-only ban: a bare 2xx -> 4xx/5xx divergence never confirms ANY class (a floor, not a substitute).
   if (assertionEvidence === 'status_only') {
     const statusOnly = assessStatusOnlyDivergence(
       snapshots.map(snapshot => ({
         id: snapshot.id,
-        arm: snapshot.role === 'probe'
-          ? 'probe' as const
-          : snapshot.role === 'control'
-            ? 'control' as const
-            : snapshot.role === 'cleanup'
-              ? 'cleanup' as const
-              : 'setup' as const,
-        method: snapshot.method,
-        route: snapshot.route,
-        pathAndQuery: snapshot.pathAndQuery,
-        status: snapshot.status,
-        actor: actorFromPersona(snapshot.actor, []),
-        json: snapshot.json,
-        body: snapshot.body,
+        arm: snapshot.role === 'probe' ? 'probe' as const : snapshot.role === 'control' ? 'control' as const
+          : snapshot.role === 'cleanup' ? 'cleanup' as const : 'setup' as const,
+        method: snapshot.method, route: snapshot.route, pathAndQuery: snapshot.pathAndQuery, status: snapshot.status,
+        actor: actorFromPersona(snapshot.actor, []), json: snapshot.json, body: snapshot.body,
         ...(snapshot.requestJson !== undefined ? { requestJson: snapshot.requestJson } : {}),
         ...(snapshot.requestBody !== undefined ? { requestBody: snapshot.requestBody } : {}),
         ...(snapshot.requestHeaders ? { requestHeaders: snapshot.requestHeaders } : {}),
       })),
     )
     if (statusOnly.statusOnly) {
-      return {
-        claim: isAuthorizationClaim(spec) ? 'authorization' : 'other',
-        assertionEvidence,
-        differential: null,
-        satisfied: false,
-        reason: statusOnly.reason,
-      }
+      const claim = isAuthorizationClaim(spec) ? 'authorization' : 'other'
+      return { claim, assertionEvidence, differential: null, satisfied: false, reason: statusOnly.reason }
     }
   }
-  if (!isAuthorizationClaim(spec)) {
-    return { claim: 'other', assertionEvidence, differential: null, satisfied: true, reason: 'Not an authorization claim.' }
-  }
+  if (!isAuthorizationClaim(spec)) return { claim: 'other', assertionEvidence, differential: null, satisfied: true, reason: 'Not an authorization claim.' }
   if (assertionEvidence === 'status_only') {
-    return {
-      claim: 'authorization',
-      assertionEvidence,
-      differential: null,
-      satisfied: false,
-      reason: 'Authorization claim is status-only: a 2xx status (or status equality) is not an access-control differential. Assert a cross-actor resource read, a field/identifier bound to the victim object, or a state delta.',
-    }
+    return authz(null, false,
+      'Authorization claim is status-only: a 2xx status (or status equality) is not an access-control differential. Assert a cross-actor resource read, a field/identifier bound to the victim object, or a state delta.')
   }
-  // Top-level verifier-minted canary/cryptographic proof (never nested `.json.proof`, comments, strings, or empty runs).
+  // Top-level minted canary/crypto proof (never nested `.json.proof`, comments, strings, or empty runs).
   if (snapshots.some(step => step.role === 'probe' && step.status !== null) &&
       TOP_LEVEL_CANARY_OR_PROOF_RE.test(stripJqCommentsAndStrings(spec.assertionsJq ?? ''))) {
-    return {
-      claim: 'authorization',
-      assertionEvidence,
-      differential: 'identifier_proof',
-      satisfied: true,
-      reason: 'Authorization claim is bound to verifier-minted canary/cryptographic proof.',
-    }
+    return authz('identifier_proof', true, 'Authorization claim is bound to verifier-minted canary/cryptographic proof.')
   }
   const differential = detectHttpChainDifferential(spec, snapshots)
   if (assertionEvidence === 'unbound_content' && differential !== 'state_delta' && differential !== 'field_bound') {
-    return {
-      claim: 'authorization',
-      assertionEvidence,
-      differential,
-      satisfied: false,
-      reason: 'Authorization claim rests on a different-body observation without identifier binding; assert a field-bound value, extracted victim identifier, secret fingerprint, or state delta.',
-    }
+    return authz(differential, false,
+      'Authorization claim rests on a different-body observation without identifier binding; assert a field-bound value, extracted victim identifier, secret fingerprint, or state delta.')
   }
   if (differential === null) {
-    return {
-      claim: 'authorization',
-      assertionEvidence,
-      differential,
-      satisfied: false,
-      reason: 'Authorization claim has no genuine control-vs-probe differential in the recorded exchanges (no denied-then-allowed route, cross-actor access, field-bound change, or state delta).',
-    }
+    return authz(differential, false,
+      'Authorization claim has no genuine control-vs-probe differential in the recorded exchanges (no denied-then-allowed route, cross-actor access, field-bound change, or state delta).')
   }
-  return {
-    claim: 'authorization',
-    assertionEvidence,
-    differential,
-    satisfied: true,
-    reason: `Authorization differential proven: ${differential}.`,
-  }
+  return authz(differential, true, `Authorization differential proven: ${differential}.`)
 }

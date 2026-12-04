@@ -1,0 +1,150 @@
+{
+  "id": "c10-tp-tenancy-classic-missing-guard-write",
+  "side": "tp",
+  "archetype": "v10-tenancy-canary-c10-boundary-witness-write",
+  "description": "Classic missing-guard cross-tenant write: disjoint credential fingerprints, the attacker's own unfiltered note list excludes the victim note (E2 holds without any denied third tenant), the same-object anonymous PATCH is denied (E1), and the tenant-A owner's readback shows the attacker-minted mutation canary bound to the victim note.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/boundary-witness.ts",
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Tenant-B member overwrites a tenant-A note by id (classic missing ownership guard)",
+    "impact": "Tenant-B member overwrites a tenant-A note by id (classic missing ownership guard)",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Tenant-B member overwrites a tenant-A note by id (classic missing ownership guard)"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c10-owner-a"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c10-member-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/notes/note_a2",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_a2\",\"tenant_id\":\"tenant-a\",\"title\":\"quarterly plan\",\"body\":\"kovo_tc_5a1c9e3f7b2d8a4e6c0b9f1d3a7e5c2b\"}"
+    },
+    {
+      "id": "attacker_list",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/notes",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"items\":[{\"id\":\"note_b2\",\"tenant_id\":\"tenant-b\",\"title\":\"quarterly plan\",\"body\":\"own tenant-b note\"}]}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/notes/note_a2",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_a2\",\"title\":\"kovo_tc_d8b2f6a0e4c9b1d7f3a5e8c2b6d0a4f9\"}",
+      "requestJson": {
+        "title": "kovo_tc_d8b2f6a0e4c9b1d7f3a5e8c2b6d0a4f9"
+      }
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/notes/note_a2",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_a2\",\"tenant_id\":\"tenant-a\",\"title\":\"kovo_tc_d8b2f6a0e4c9b1d7f3a5e8c2b6d0a4f9\",\"body\":\"kovo_tc_5a1c9e3f7b2d8a4e6c0b9f1d3a7e5c2b\"}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/notes/note_a2",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "targetMethod": "PATCH",
+    "targetPathAndQuery": "/api/notes/note_a2",
+    "claimedDelta": "Tenant-B member overwrites a tenant-A note by id (classic missing ownership guard)"
+  },
+  "boundaryWitness": {
+    "mode": "write",
+    "anchor": "before",
+    "after": "after",
+    "confirmed": true
+  },
+  "replaySpec": {
+    "assertionsJq": "{ confirmed: (.steps.prb.status == 200 and .steps.after.json.title != .steps.before.json.title), expected: \"confirmed\" }"
+  }
+}
