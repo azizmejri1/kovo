@@ -15,6 +15,7 @@
 import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
 import { isHttp2xx as is2xxStatus, isHttpAuthDenied } from './kernel/fact-graph/predicates.ts'
+import { foldStatus, outcomeIsClientRejection, outcomeIsOk } from './kernel/support/typed-outcome.ts'
 import {
   HOST_DISCLOSURE_SECRET_PATTERNS,
   constructHostEvidence,
@@ -3039,8 +3040,7 @@ function statusDifferentialRounds(
   const roleBenign = byRole('benign_baseline')
   const roleTautology = byRole('tautology')
   const roleContradiction = byRole('contradiction')
-  const success = (status: number | null): boolean => status !== null && status >= 200 && status < 300
-  const finishing = (status: number | null): boolean => status !== null && status >= 400 && status < 500
+  const success = (s: number | null): boolean => outcomeIsOk(foldStatus(s)), finishing = (s: number | null): boolean => outcomeIsClientRejection(foldStatus(s))
   const verifyRound = (benign: ImpactStep, tautology: ImpactStep, contradiction: ImpactStep): boolean => {
     if (!success(benign.status) || !success(tautology.status) || !finishing(contradiction.status)) return false
     const binding = verifyBooleanTriangleBinding({

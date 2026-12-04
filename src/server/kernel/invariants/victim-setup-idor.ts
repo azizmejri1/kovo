@@ -22,9 +22,10 @@ import {
 } from '../../core/http/next-flight.ts'
 import {
   decodeProtocolRequest, decodeProtocolResponse, graphqlHasTypedTargetDenial, inspectGraphqlRequestSlots,
-  isProtocolReadOperation, isSemanticDenial, isSemanticSuccess, protocolOperationsOverlapForPublicVeto, semanticHttpStatus,
+  isProtocolReadOperation, isSemanticDenial, isSemanticSuccess, protocolOperationsOverlapForPublicVeto,
   type DecodedRequest, type DecodedResponse, type ProtocolRequestInput, type ProtocolResponseInput,
 } from '../../protocol/operation-ir.ts'
+import { foldTranscriptEntryOutcome, outcomeHttpStatus, outcomeIsAuthDenial, outcomeIsNotFound } from '../support/typed-outcome.ts'
 
 const ANON_ACTOR_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i
 const CREATE_METHOD_RE = /^(?:POST|PUT)$/i
@@ -175,12 +176,12 @@ export function isBoundProtocolSemanticDenial(
     && protocolControlArgsMatch(c, termEx, cReq, tReq, opts.allowSiblingIdTokens, opts.isDynamicResourceIdSegment).matched
 }
 
-/** Effective HTTP status of a control (maps 2xx semantic denials to 401/403/404 via `semanticHttpStatus`). */
-export const effectiveProtocolControlStatus = (c: HostTranscriptEntry, cRes?: DecodedResponse): number | null => {
+/** Effective HTTP status of a control: a 2xx whose re-folded envelope is a denial / not-found reads as 401/403/404. */
+export const effectiveProtocolControlStatus = (c: HostTranscriptEntry, decodedReq?: DecodedRequest): number | null => {
   const raw = c.step.status
   if (typeof raw !== 'number') return null
-  const res = cRes ?? decodeEntryResponse(c)
-  return res.outcome === 'denied' || res.outcome === 'not_found' ? semanticHttpStatus(raw, res) : raw
+  const o = foldTranscriptEntryOutcome(c, decodedReq)
+  return outcomeIsAuthDenial(o) || outcomeIsNotFound(o) ? outcomeHttpStatus(o) ?? raw : raw
 }
 
 export interface VictimSetupActorHelpers {
@@ -715,7 +716,7 @@ export function evaluateVictimSetupIdorQualification(input: VictimSetupIdorInput
     if (isStructuredEnv && !argMatch!.matched) return false
     const rawSt = c.step.status
     const structDenial = isStructuredEnv && is2xx(rawSt) && isProtocolSucceedingEntry(termEx, termReq, termRes) && hasTypedProtocolErrorCode(c, cReq, cRes, termEx)
-    const st = structDenial ? semanticHttpStatus(rawSt ?? 0, cRes) : rawSt
+    const st = structDenial ? outcomeHttpStatus(foldTranscriptEntryOutcome(c, cReq)) ?? rawSt : rawSt
     if (!nextDenial && !structDenial && !isHttpDeniedOrNotFound(rawSt)) return false
     const cRaw = entryRawPath(c), cExact = cleanExactPath(cRaw), exactPath = Boolean(cExact && termExact && cExact === termExact)
     const idQuerySlot = exactPath && matchesIdQuerySlotControl(cRaw, termRaw, mintedIdTokens, isDynamicResourceIdSegment)

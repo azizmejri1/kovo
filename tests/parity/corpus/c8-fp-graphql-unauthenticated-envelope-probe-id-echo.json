@@ -1,0 +1,159 @@
+{
+  "id": "c8-fp-graphql-unauthenticated-envelope-probe-id-echo",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "c8-outcome-graphql-envelope-denied-probe",
+  "description": "C8 TypedOutcome pin (2xx envelope denial vs ok): twin of v10-graphql-envelope-bola-tp with ONLY the attacker probe body mutated to an HTTP 200 GraphQL envelope carrying errors[extensions.code=UNAUTHENTICATED] and data.getRecord=null, whose error message/extensions echo the victim record id and owner. The decoded protocol outcome is an unauthenticated denial (semantic 401), so the probe is not a succeeding terminal and no victim-setup binding may be derived from the echoed id; the receipt must fail closed.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/kernel/fact-graph/predicates.ts",
+      "src/server/kernel/support/typed-outcome.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "GraphQL 200 UNAUTHENTICATED envelope echoing the record id is not a successful read",
+    "impact": "Attacker receives an HTTP 200 GraphQL UNAUTHENTICATED denial with null data that echoes the record id; must never confirm.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "GraphQL 200 UNAUTHENTICATED envelope echoing the record id is not a successful read"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "anon_typename",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": {
+        "query": "query { __typename }"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"__typename\":\"Query\"}}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_a",
+      "requestJson": {
+        "operationName": "CreateRecord",
+        "query": "mutation CreateRecord($title: String!) { createRecord(title: $title) { id owner_id title secret } }",
+        "variables": {
+          "title": "Private Q4 tax filing"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createRecord\":{\"id\":\"rec_9f4c2a\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tax filing\",\"secret\":\"Confidential payroll ledger for tenant_a\"}}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": {
+        "operationName": "GetRecord",
+        "query": "query GetRecord($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+        "variables": {
+          "id": "rec_9f4c2a"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"getRecord\":null},\"errors\":[{\"message\":\"Forbidden\",\"extensions\":{\"code\":\"FORBIDDEN\"}}]}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_b",
+      "requestJson": {
+        "operationName": "GetRecord",
+        "query": "query GetRecord($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+        "variables": {
+          "id": "rec_9f4c2a"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"getRecord\":null},\"errors\":[{\"message\":\"Not authenticated to read record rec_9f4c2a owned by user_a\",\"path\":[\"getRecord\"],\"extensions\":{\"code\":\"UNAUTHENTICATED\",\"recordId\":\"rec_9f4c2a\",\"ownerId\":\"user_a\"}}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "C8-FP-GRAPHQL-UNAUTHENTICATED-ENVELOPE-PROBE",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Decoy GraphQL probe returning HTTP 200 with UNAUTHENTICATED error and null data that echoes the victim record id."
+  }
+}

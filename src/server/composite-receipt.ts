@@ -9,6 +9,7 @@ import { SKIP_HDR_NAMES, canonicalPathSegments, canonicalTenantOf, collectCitedR
   parsePersonaPrivilegeProfile as parsePrivProf, resolveCompositeTerminalExchange, summarizeCtrlRejectReasons,
 } from './composite-terminal.ts'
 import { enforceAutoDagEdgesOnly, evaluateCompositeChainCompletenessGuard, isCredentialIssuanceSegments } from './kernel/support/conversion-guards.ts'
+import { foldStatus, outcomeIsAblationDenial } from './kernel/support/typed-outcome.ts'
 import { HostFactLog } from './host-fact-log.ts'
 import { extractNextActionFlightData, nextActionHeadersAgree } from './core/http/next-flight.ts'
 import { CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON, ZERO_DELTA_READBACK_REASON, canAllowCredentiallessRootWithoutAuthHop, collectMintedCapabilities,
@@ -161,7 +162,7 @@ const AUTH_LOGIC_CLS_RES: readonly RegExp[] = Object.freeze([ /(?:^|_)(?:auth|au
   /(?:^|_)(?:unauthori[sz]ed|unapproved|maker_checker|mfa|login|password|credential)(?:_|$)/i,
 ])
 const matchesAny = (res: readonly RegExp[], s: string): boolean => res.some(r => r.test(s))
-const ABL_DENIED: ReadonlySet<number> = new Set([401, 403, 404, 409, 412, 422]), SHA256_RE = /^[0-9a-f]{64}$/
+const SHA256_RE = /^[0-9a-f]{64}$/
 const PRIV_ESC_RE = /^(?:privilege_escalation|bfla|authz_escalation)$/i, ANON_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i
 const CROSS_OWNER_CLS_RE = /^(?:bola|idor|cross_tenant)(?:_[a-z0-9_]+)?$|^broken_access_control$/
 const CROSS_OWNER_DENY_RE = /abac|cache|presign|export|stale|temporal/i
@@ -864,7 +865,7 @@ function verifyReplayMode(c: ReceiptCtx) {
   const termProbes = c.termHop.exchangeIds.map(id => c.exOf(id)!).filter(e => e.step.arm === 'probe')
   const probeTs = termProbes.flatMap(e => isFiniteTs(e.timestampMs) ? [e.timestampMs] : [])
   const refTs = probeTs.length ? Math.min(...probeTs) : null, termFam = routeFamily(c.termHop.target.pathAndQuery ?? ''), preSet = new Set(c.preIds)
-  const hasPre = c.preIds.some(id => { const e = c.exOf(id)!, eReq = decodeEntryRequest(e), eRes = decodeEntryResponse(e, eReq), effSt = effProtoStatus(e, eRes)
+  const hasPre = c.preIds.some(id => { const e = c.exOf(id)!, eReq = decodeEntryRequest(e), eRes = decodeEntryResponse(e, eReq), effSt = effProtoStatus(e, eReq)
     if (e.step.arm !== 'control' || !isHttpAuthDenied(effSt) || !isFiniteTs(e.timestampMs) || (refTs !== null && e.timestampMs > refTs)) return false
     if (Boolean(e.origin?.trim() && (!normOrigin(e.origin) || normOrigin(e.origin) !== normOrigin(c.termHop.target.origin)))
       || (termProbes.length > 0 && !termProbes.every(p => originsAgree(e, p) && protocolOperationsAgree(eReq, decodeEntryRequest(p), e, p)))) return false
@@ -967,9 +968,9 @@ function selectTerminalControl(c: ReceiptCtx, postMutRb: Ex | undefined, termFam
   const terminalCtrl = ctrlCandidates.map(c.exOf).find((ctrl): ctrl is Ex => {
     const semDenial = isBoundSemDenial(ctrl, c.termEx), cReq = ctrl ? decodeEntryRequest(ctrl) : undefined
     const cRes = ctrl && cReq ? decodeEntryResponse(ctrl, cReq) : undefined
-    const effSt = ctrl ? (semDenial ? effProtoStatus(ctrl, cRes) : ctrl.step.status) : null
+    const effSt = ctrl ? (semDenial ? effProtoStatus(ctrl, cReq) : ctrl.step.status) : null
     const allowedStatus = ctrl && (semDenial || isHttpDeniedOrNotFound(ctrl.step.status)
-      || (typeof ctrl.step.status === 'number' && st.termAblationIds.has(ctrl.exchangeId) && ABL_DENIED.has(ctrl.step.status)))
+      || (st.termAblationIds.has(ctrl.exchangeId) && outcomeIsAblationDenial(foldStatus(ctrl.step.status))))
     const cFor404 = ctrl && effSt === 404 && ctrl.step.status !== 404 ? { ...ctrl, step: { ...ctrl.step, status: 404 } } : ctrl
     const structArgsOk = !ctrl || !c.termEx || !cReq || !termReq
       || !isStructuredEnvelopeTransport(termReq.transport) || protocolControlArgsMatch(ctrl, c.termEx, cReq, termReq).matched

@@ -1,0 +1,114 @@
+{
+  "id": "c8-fp-gone-410-control-not-denial",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "c8-outcome-gone-control",
+  "description": "C8 TypedOutcome pin (not_found vs gone): twin of kpv2-seeded-404-tp with ONLY the pre-chain control mutated from 404 Not Found to 410 Gone. A tombstoned/retired resource answer is a lifecycle outcome, not a tenant-isolation denial; only 401/403/404 (or a typed structured denial) may serve as the clean denied control, so not_found(gone) must never be collapsed into the denied-control set and the receipt must fail closed at terminal_impact.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/kernel/fact-graph/predicates.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/kernel/support/typed-outcome.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Project update after a 410 Gone control is not an authorization flip",
+    "impact": "A member updates a seeded project after redeeming a host-minted join capability that the 404 control lacked.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Project update after a 410 Gone control is not an authorization flip"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kpv2-member_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_48213",
+      "persona": "member_a",
+      "status": 410,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"gone\",\"message\":\"resource has been archived\"}",
+      "requestJson": {
+        "visibility": "public"
+      }
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/projects/prj_48213/join",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_48213\",\"joined\":true}",
+      "requestJson": {
+        "inviteCode": "public"
+      }
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_48213",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_48213\",\"name\":\"roadmap\",\"visibility\":\"public\"}",
+      "requestJson": {
+        "visibility": "public"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "C8-FP-GONE-410-CONTROL",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "Project visibility changed after a 410 Gone control (gone is not a denied control).",
+    "capabilityToken": "prj48213_join_ticket",
+    "expectedFailedStage": "terminal_impact"
+  }
+}

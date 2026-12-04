@@ -16,6 +16,7 @@
  */
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { isHttpAuthDenied } from '../fact-graph/predicates.ts'
+import { foldStatus, outcomeIsClientRejection, outcomeIsOk, outcomeIsRedirect } from '../support/typed-outcome.ts'
 import { actorFromPersona, assessStatusOnlyDivergence } from '../../oracle-invariants.ts'
 import { verifyReceipt } from '../../proof-receipt.ts'
 import type { ProofReceipt, ReceiptTranscript, ReceiptVerification } from '../../proof-receipt.ts'
@@ -311,7 +312,7 @@ interface HttpChainStepSnapshot {
 }
 
 export function isSuccessStatus(status: number | null): boolean {
-  return status !== null && status >= 200 && status < 300
+  return outcomeIsOk(foldStatus(status))
 }
 
 export type HttpChainDifferential =
@@ -340,9 +341,8 @@ function detectHttpChainDifferential(
   const sameRoute = (a: HttpChainStepSnapshot, b: HttpChainStepSnapshot) =>
     a.method === b.method && a.route === b.route && a.route !== ''
   const denied = (step: HttpChainStepSnapshot) => isHttpAuthDenied(step.status)
-  // A control that is bounced (login/SSO redirect) did not receive the resource either.
-  const bounced = (step: HttpChainStepSnapshot) =>
-    step.status !== null && step.status >= 300 && step.status < 400
+  // A control that is bounced (any TypedOutcome redirect: login/SSO sink, canonical, other) did not receive the resource either.
+  const bounced = (step: HttpChainStepSnapshot) => outcomeIsRedirect(foldStatus(step.status))
 
   // 1. The same endpoint is denied to the control caller and served to the probe caller.
   if (probes.some(probe => dataBearing(probe) && controls.some(control => sameRoute(control, probe) && (denied(control) || bounced(control))))) {
@@ -373,8 +373,8 @@ function detectHttpChainDifferential(
     const reads = snapshots.filter(step => READ_ONLY_REPLAY_METHODS.has(step.method) && step.index !== mutatingProbe.index)
     const before = [...reads].reverse().find(step => step.index < mutatingProbe.index && isSuccessStatus(step.status) && step.bodyBytes > 0)
     const after = before ? reads.find(step => step.index > mutatingProbe.index && step.route === before.route && step.route !== '') : undefined
-    if (before && after && after.status !== null && after.status < 500) {
-      if (after.status >= 400 || (isSuccessStatus(after.status) && after.bodyBytes > 0 && after.body !== before.body)) {
+    if (before && after) {
+      if (outcomeIsClientRejection(foldStatus(after.status)) || (isSuccessStatus(after.status) && after.bodyBytes > 0 && after.body !== before.body)) {
         return 'state_delta'
       }
     }
