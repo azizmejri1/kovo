@@ -23,6 +23,7 @@ import { hasAuthorityInTenant } from '../v8-oracle-hydrate.ts'
 import { evaluateClaims } from '../verify-claims.ts'
 import { classifyTerminalEffect } from './oracles/effect-typing.ts'
 import { evaluateFieldScopeRls } from './oracles/field-scope-rls.ts'
+import { evaluateIdentityBindingOracle } from './oracles/identity-binding.ts'
 import { evaluateIntraTenantRbac } from './oracles/intra-tenant-rbac.ts'
 import { evaluateScaCorroboratedCve } from './oracles/sca-corroborated-cve.ts'
 import { evaluateSignedUrlUploadPolicy } from './oracles/signed-url-upload-policy.ts'
@@ -43,6 +44,7 @@ export * from './spi.ts'
 export * from './fact-graph/index.ts'
 export * from './oracles/effect-typing.ts'
 export * from './oracles/field-scope-rls.ts'
+export * from './oracles/identity-binding.ts'
 export * from './oracles/intra-tenant-rbac.ts'
 export * from './oracles/sca-corroborated-cve.ts'
 export * from './oracles/signed-url-upload-policy.ts'
@@ -69,6 +71,7 @@ export interface KernelVerdictBindings extends KernelVerdictCore {
   readonly evaluateTenancyCanary: typeof evaluateTenancyCanary
   readonly evaluateIntraTenantRbac: typeof evaluateIntraTenantRbac
   readonly evaluateFieldScopeRls: typeof evaluateFieldScopeRls
+  readonly evaluateIdentityBindingOracle: typeof evaluateIdentityBindingOracle
   readonly hasAuthorityInTenant: typeof hasAuthorityInTenant
 }
 
@@ -164,6 +167,8 @@ export function createKernel(opts: CreateKernelOptions = {}): BoundKernel {
       assertSynchronousVerdict(evaluateIntraTenantRbac(...args), 'kernel.evaluateIntraTenantRbac'),
     evaluateFieldScopeRls: (...args: Parameters<typeof evaluateFieldScopeRls>) =>
       assertSynchronousVerdict(evaluateFieldScopeRls(...args), 'kernel.evaluateFieldScopeRls'),
+    evaluateIdentityBindingOracle: (...args: Parameters<typeof evaluateIdentityBindingOracle>) =>
+      assertSynchronousVerdict(evaluateIdentityBindingOracle(...args), 'kernel.evaluateIdentityBindingOracle'),
     hasAuthorityInTenant: (...args: Parameters<typeof hasAuthorityInTenant>) => assertSynchronousVerdict(hasAuthorityInTenant(...args), 'kernel.hasAuthorityInTenant'),
     resolveTerminalOracle: (id: string): TerminalOracleDescriptor | null => catalog.descriptors.get(id) ?? null,
     listTerminalOracleClasses: (): readonly string[] => catalog.classes,
