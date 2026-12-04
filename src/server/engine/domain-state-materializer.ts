@@ -88,7 +88,9 @@ export interface DomainStateMaterializerInput {
   /** Run test-principal allowlist (empty / absent => every non-anon principal). */
   readonly testPrincipalIds?: readonly string[]; readonly allowedOrigins: readonly string[]; readonly transport: WorldSetupTransport | null
   readonly provenance?: CredentialProvenanceStore | null; readonly signal?: AbortSignal; readonly shouldStop?: () => string | null
-  readonly mintCanary?: () => string; readonly onCredential?: (secret: WorldCredentialSecret) => void
+  readonly mintCanary?: () => string
+  /** Vault adoption; returning the assigned capability id binds `cap:<id>` onto the secret's provenance context. */
+  readonly onCredential?: (secret: WorldCredentialSecret) => unknown
 }
 
 const PARAM_SEG_RE = /^(?:\{[^}]+\}|:[A-Za-z_]\w*|\[[^\]]+\])$/
@@ -263,7 +265,13 @@ class WorldBuilder {
   private provisionShape(): Shape | undefined {
     return this.shapes.find(s => s.route.method.toUpperCase() === 'POST' && PROVISION_SEGS.has((s.segs[s.segs.length - 1] ?? '').toLowerCase()))
   }
-  private adopt(secret: WorldCredentialSecret): void { this.input.onCredential?.(secret) }
+  /** Vault adoption + `capabilityHandle` binding, so `cap:<id>` sends resolve to this credential's parent persona lineage. */
+  private adopt(secret: WorldCredentialSecret): void {
+    const capId = this.input.onCredential?.(secret), store = this.input.provenance
+    if (typeof capId !== 'string' || !capId.trim() || !secret.contextId || !store) return
+    const ctx = store.resolveByContextId(secret.contextId); if (!ctx) return
+    try { store.registerDerived({ ...ctx, capabilityHandle: capId }) } catch { this.diag('derived_credential', `cap:${capId}`, 'provenance_rejected', { principalId: secret.ownerPrincipalId, tenantId: secret.tenantId }) }
+  }
   private register(owner: Actor, role: string, cand: MintedCandidate, endpoint: string, res: WorldSetupResponse, origin: string): string | undefined {
     const store = this.input.provenance
     if (!store) { this.diag('derived_credential', endpoint, 'provenance_rejected', { principalId: owner.p.id, tenantId: owner.p.tenantId }); return undefined }

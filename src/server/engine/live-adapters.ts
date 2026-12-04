@@ -55,7 +55,7 @@ import { createV9LiveOracleHandlers } from './oracle-tool-handlers.ts'
 import { resolveSpecialistModelPool } from './specialist-auditors.ts'
 import { captureV9ExchangeCustody, createV9CorroboratedVerifier, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
 import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
-import { stripNamedSecrets } from './corroborated-verify-helpers.ts'
+import { decodeRecordedResponseJson, stripNamedSecrets } from './corroborated-verify-helpers.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { isGenuineMultiHopDraft, withRecordedTranscriptAdjudication } from './option7-tools.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
@@ -370,7 +370,7 @@ export interface V9EgressCtx {
   readonly host: V9LiveSeamHost; readonly run: Run; readonly assignmentId: string; readonly grant: Grant; readonly secrets: readonly NamedSecret[]
   readonly metrics: V9LiveMetrics; readonly recordedExchanges: RecordedRequestExchange[]; readonly exchangeMeta: Map<string, HostExchangeCustodyMeta>
   readonly principalTiers: ReadonlyMap<string, GridPrincipal['privilegeTier']>; readonly deadlineMs: number; readonly breaker: HostTimeoutBreaker
-  readonly personaLedger?: PersonaObjectLedger; readonly wireCatalog?: WireTemplateCatalog; readonly hostMintLedger?: HostCanaryMintRecord[]
+  readonly personaLedger?: PersonaObjectLedger; readonly wireCatalog?: WireTemplateCatalog; readonly hostMintLedger?: HostCanaryMintRecord[]; readonly credentialProvenance?: CredentialProvenanceStore | null
 }
 
 const isCookieAuthPersona = (p: ResolvedPersona | undefined): boolean => Boolean(
@@ -436,10 +436,10 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
   host.storage.noteEndpointProbe({ runId: run.id, scopeRevision: run.scopeRevision, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, testedClass: 'v9_option7', source: 'surface_probe', status: res.status })
   // Host-only kernel trace keeps the raw capture (never model-visible); minting reads it via attachRawCapture.
   const traceBody = raw?.body ?? res.body, traceHeaders = { ...(raw?.headers ?? res.respHeaders) }
-  const reqJson = hasDuplicateJsonKey(req.body) ? undefined : tryJson(req.body), respJson = tryJson(traceBody)
+  const reqJson = hasDuplicateJsonKey(req.body) ? undefined : tryJson(req.body), respJson = decodeRecordedResponseJson(tryJson(traceBody), traceHeaders, traceBody, res.origin) // RSC Flight decoded ONCE at record time
   const principalTier = e.principalTiers.get((req.principalId ?? 'anon').trim().toLowerCase()) ?? null
   const { recorded, meta } = captureV9ExchangeCustody({
-    exchangeId: saved.id, usePersona, principalId: req.principalId ?? null, principalTier, sentRequestHeaders: sent.headers ?? {},
+    exchangeId: saved.id, usePersona, principalId: req.principalId ?? null, principalTier, sentRequestHeaders: sent.headers ?? {}, capabilityId: req.capabilityId ?? null, credentialProvenance: e.credentialProvenance ?? null,
     sentPathAndQuery: sent.pathAndQuery, secrets,
     requestBody: req.body, requestJson: reqJson, responseBody: traceBody, responseJson: respJson,
     responseHeaders: traceHeaders, timestampMs: Date.now(), brokerResult: res,
@@ -703,7 +703,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   try { releaseLiveClaim = host.claimLiveAssignment?.(assignment) ?? null; if (releaseLiveClaim) host.storage.updateWorker(assignment.id, { status: 'running' }) } catch { /* ignore if closed */ }
   const { personas, principals, scopePolicy, secrets, disposeClones } = bootstrapV9Personas(host, run, assignment.id)
   const routes = bootstrapV9Routes(host.storage, run), grant = buildV9Grant(host, run, assignment.id, personas, secrets)
-  const recordedExchanges: RecordedRequestExchange[] = [], exchangeMeta = new Map<string, HostExchangeCustodyMeta>()
+  const recordedExchanges: RecordedRequestExchange[] = [], exchangeMeta = new Map<string, HostExchangeCustodyMeta>(), credentialProvenance = new CredentialProvenanceStore() // ONE run store: World Builder + verifier + adjudicator
   const principalTiers = new Map<string, GridPrincipal['privilegeTier']>(principals.map(p => [p.id.trim().toLowerCase(), p.privilegeTier]))
   const breaker = new HostTimeoutBreaker(host.hostTimeouts)
   let priorQuarantine: readonly V9PriorQuarantine[] = []
@@ -712,7 +712,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const edgeProtectedOrigins = v9EdgeProtectedOrigins(priorQuarantine, approvedOrigins)
   const personaLedger = new PersonaObjectLedger({ principals }), wireCatalog = adoptV9RunWorldState({ runId: run.id, storage: host.storage, approvedOrigins, secrets, personaLedger }), hostMintLedger = seedHostMintLedgerFromGrant(grant.personas) // pre-Phase-0 catalog, backfilled from stored Phase-0 exchanges
   hydratePersonaLedgerFromStorage(personaLedger, host.storage, run.id, secrets)
-  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, principalTiers, deadlineMs, breaker, personaLedger, wireCatalog, hostMintLedger }
+  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, principalTiers, deadlineMs, breaker, personaLedger, wireCatalog, hostMintLedger, credentialProvenance }
   const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress), v9WebSocketTransport = createV9BrokerWebSocketTransport(egress)
   const specialistPool = resolveSpecialistModelPool(host.profiles)
   const baseTurnDriver = createV9TurnDriver({
@@ -729,7 +729,6 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     try { const pm = extractPolicyModel({ repoRoot: v9RepoDir, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) }); policyLeads = pm.missingGuardLeads; hostRolePremises.push(...buildHostRolePremisesFromPolicy(pm.rolePremises)) } catch { /* advisory */ }
     try { sdlOperations = collectDataAccessObligations(v9RepoDir, { adapters: [], signal: host.signal }).sdlOperations } catch { /* advisory */ }
   }
-  const credentialProvenance = new CredentialProvenanceStore()
   const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab'), hostMintLedger, hostRolePremises, credentialProvenance })
   const mintOracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) => mintTenancyCanaryIntoLedger(args as Parameters<typeof mintTenancyCanaryIntoLedger>[0], grant.personas, hostMintLedger) ?? baseOracleHandlers.mintCanary!(args) } : baseOracleHandlers
   const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises, credentialProvenance, choreography: createLiveChoreographySeam({ transport: v9Transport, recordedExchanges, routes, isRunStop: err => err instanceof BudgetExceededError || host.signal.aborted || metrics.terminationReason !== 'completed' }) })
@@ -737,7 +736,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const v9Verifier = Object.assign(serializeVerifierByOrigin(rawVerifier, {
     signal: host.signal,
     onQueued: ({ origins, waitedMs }) => { try { host.storage.event(run.id, 'v9.verify.origin_queued', `v9 verify_chain waited ${waitedMs}ms for an in-flight verify on ${origins.join(', ')}`, { assignmentId: assignment.id, origins: [...origins], waitedMs }) } catch { /* ignore if closed */ } },
-  }), { onPreflightReject: rawVerifier.onPreflightReject })
+  }), { onPreflightReject: rawVerifier.onPreflightReject, credentialProvenance }) // coordinator adopts this store for World Builder
   const v9OracleHandlers = mintOracleHandlers.submitVerifyScript ? { ...mintOracleHandlers, submitVerifyScript: withRecordedTranscriptAdjudication(mintOracleHandlers.submitVerifyScript, v9Verifier, recordedExchanges, grant.personas ?? new Map()) } : mintOracleHandlers // empty-transcript `claims_missing` -> HostTranscriptAdjudicator over brokered exchanges
   const v9CorroboratedVerifier = createV9CorroboratedVerifier({
     storage: host.storage, run, assignment, secrets, coverage, inScopeOrigins: approvedOrigins,

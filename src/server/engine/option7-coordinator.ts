@@ -98,7 +98,7 @@ export interface Option7TurnRequest {
 export type Option7TurnDriver = (request: Option7TurnRequest) => Promise<readonly InvestigatorAction[]>
 export interface Option7VerifyRequest { readonly draft: CompiledReplayDraft; readonly asset: CrownJewelAsset; readonly invariant: SecurityInvariant; readonly replay: Option7HttpTransport }
 export interface Option7VerifyVerdict { readonly verified: boolean; readonly reason: string; readonly evidence?: Readonly<Record<string, string | number | boolean>> }
-export type Option7Verifier = (request: Option7VerifyRequest) => Promise<Option7VerifyVerdict>
+export type Option7Verifier = ((request: Option7VerifyRequest) => Promise<Option7VerifyVerdict>) & { readonly credentialProvenance?: CredentialProvenanceStore | null } // live seam attaches its run store
 export interface Option7ModelClient { requestTurn(input: { system: string; messages: readonly ContextMessage[] }): Promise<readonly InvestigatorAction[]> }
 export interface Option7BrowserLaunch {
   readonly allowedOrigins: readonly string[]; readonly entryUrls: readonly string[]; readonly extraHTTPHeaders?: Readonly<Record<string, string>>
@@ -230,7 +230,7 @@ class Option7Engine implements Option7ToolContext {
     if (deps.negativeCache !== undefined && deps.negativeCache !== null && !(deps.negativeCache instanceof NegativeKnowledgeCache)) {
       throw new TypeError('Option 7 deps.negativeCache must be a NegativeKnowledgeCache instance (fail-closed).')
     }
-    this.allowedOrigins = normalizeApprovedOrigins(deps); this.credentialProvenance = deps.credentialProvenance ?? new CredentialProvenanceStore()
+    this.allowedOrigins = normalizeApprovedOrigins(deps); this.credentialProvenance = deps.credentialProvenance ?? deps.verifier?.credentialProvenance ?? new CredentialProvenanceStore() // share the verifier/adjudicator store
     this.hasSourceTools = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
     const baseTools = !this.hasSourceTools ? BASE_TOOL_NAMES : deps.repoBash ? REPO_BASH_TOOL_NAMES : WHITEBOX_TOOL_NAMES
     this.activeToolNames = deps.oracleHandlers ? [...baseTools, ...ORACLE_TOOL_NAMES.filter(n => n !== 'code_graph' || (this.hasSourceTools && deps.oracleHandlers?.codeGraph))] : baseTools
@@ -756,7 +756,7 @@ class Option7Engine implements Option7ToolContext {
       this.worldResult = await materializeDomainState({
         manifest, routes: this.liveRoutes, principals: this.deps.principals, testPrincipalIds: this.allowedPrincipalIds(), allowedOrigins: this.allowedOrigins,
         provenance: this.credentialProvenance, ...(this.deps.signal ? { signal: this.deps.signal } : {}), shouldStop: () => this.checkStopReason(),
-        onCredential: s => { const cap = this.adoptWorldCredential(s); if (cap) adopted.push(`- capability cap:${cap} -> persona ${s.personaId} (owner ${s.ownerPrincipalId}, tenant ${s.tenantId})`) },
+        onCredential: s => { const cap = this.adoptWorldCredential(s); if (cap) adopted.push(`- capability cap:${cap} -> persona ${s.personaId} (owner ${s.ownerPrincipalId}, tenant ${s.tenantId})`); return cap }, // materializer binds `cap:<id>` on the provenance entry
         transport: async req => { // setup-arm traffic: host-private raw capture, never recorded as evidence exchanges
           const res = await this.deps.transport({ ...req }), raw = RAW_CAPTURES.get(res), body = raw?.body ?? res.bodyText, headers = raw?.headers ?? res.headers
           return { status: res.status, exchangeId: res.exchangeId, ...(body !== undefined ? { bodyText: body } : {}), ...(headers ? { headers } : {}) }
