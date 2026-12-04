@@ -39,7 +39,7 @@ export type {
   ChoreographMissingControlsInput, ChoreographMissingControlsResult, ChoreographRequest, ChoreographResponse, ChoreographSendAsPersona,
 }
 export type {
-  V11AntiAbuseParityClaim, V11FieldScopeRlsClaim, V11IdentityBindingClaim, V11IntraTenantRbacClaim, V11OracleClaim,
+  V11AntiAbuseParityClaim, V11FieldScopeRlsClaim, V11FlowCanaryClaim, V11IdentityBindingClaim, V11IntraTenantRbacClaim, V11OracleClaim,
 } from './v11-claim-adjudicator.ts'
 
 export type AdjudicatorBugClass =
@@ -60,7 +60,7 @@ export interface ExperimentArm {
 
 export interface ExperimentPlan {
   readonly bugClass: AdjudicatorBugClass; readonly origin: string; readonly operationKey?: string
-  readonly vulnClassHint?: string; readonly mode?: LiveTenancyVerifyMode; readonly arms: readonly ExperimentArm[]
+  readonly vulnClassHint?: string; readonly mode?: LiveTenancyVerifyMode; readonly arms: readonly ExperimentArm[]; readonly flowCanary?: string // byte-level flow_canary
   /** Clean replay count required before confirming live experiments (default: 2). */
   readonly replayCount?: number
   readonly hostMintLedger?: readonly HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[]
@@ -94,7 +94,7 @@ export interface AdjudicateTranscriptInput {
   readonly credentialProvenance?: CredentialProvenanceStore | null
   readonly policyContext?: TerminalOraclePolicyContext
   readonly kernel?: BoundKernel
-  /** Recall v11 explicit K2a / K3 / K4 / AntiAbuseParity claim (exchange-id pointers only; facts are host-derived). */
+  /** Recall v11 explicit K2a / K3 / K4 / AntiAbuseParity / flow_canary claim (exchange-id pointers only; facts are host-derived). */
   readonly v11Claim?: V11OracleClaim
 }
 
@@ -102,7 +102,7 @@ export interface TranscriptAdjudicationOutcome {
   readonly confirmed: boolean
   readonly adjudicatorPath:
     | 'tenancy_canary' | 'intra_tenant_rbac_bfla' | 'single_hop_kernel' | 'v8_family_kernel'
-    | 'field_scope_rls' | 'identity_binding' | 'anti_abuse_parity' | 'none'
+    | 'field_scope_rls' | 'identity_binding' | 'anti_abuse_parity' | 'flow_canary' | 'none'
   readonly oracleId: string
   readonly vulnClass: string
   readonly transport: ProtocolTransport | 'unknown'
@@ -172,7 +172,7 @@ const MISSING_FACT_BY_CODE: Readonly<Record<string, MissingFactSlot>> = Object.f
   state_transition_binding: 'state_transition_control',
   economic_conservation: 'economic_conservation_readback',
   attacker_provenance: 'attacker_provenance_control',
-  probe_not_ok_or_empty_data: 'successful_probe',
+  probe_not_ok_or_empty_data: 'successful_probe', probe_not_2xx: 'successful_probe', probe_lacks_canary: 'successful_probe', seed_lacks_canary: 'victim_seed', seed_not_2xx: 'victim_seed', anon_target_mismatch: 'anon_denied_control', anon_control_inconclusive: 'anon_denied_control',
 })
 
 const MISSING_FACT_RECOVERY: Readonly<Record<MissingFactSlot, string>> = Object.freeze({
@@ -697,7 +697,7 @@ export async function executeExperimentPlan(params: {
   const victimSeedCandidates = params.victimSeedCandidates ?? plan.victimSeedCandidates
   const runOnce = async (): Promise<TranscriptAdjudicationOutcome> => {
     const factLog = new HostFactLog(params.policyContext?.signingKey ? { signingKey: params.policyContext.signingKey } : {})
-    let terminalExchangeId: string | undefined, ownerExchangeId: string | undefined, controlExchangeId: string | undefined
+    let terminalExchangeId: string | undefined, ownerExchangeId: string | undefined, controlExchangeId: string | undefined, seedExchangeId: string | undefined
 
     for (const arm of plan.arms) {
       const resolvedProv = arm.derivedCredentialId ? params.credentialProvenance?.resolveLineage(arm.derivedCredentialId) : null
@@ -732,7 +732,7 @@ export async function executeExperimentPlan(params: {
         ...(arm.derivedCredentialId ? { consumedCapabilities: [arm.derivedCredentialId] } : {}),
       })
       if (arm.role === 'probe' || arm.role === 'oast_inject') terminalExchangeId = res.exchangeId
-      if (arm.role === 'victim_setup' || arm.role === 'privileged_control') ownerExchangeId = res.exchangeId
+      if (arm.role === 'victim_setup' || arm.role === 'privileged_control') { ownerExchangeId = res.exchangeId; if (arm.role === 'victim_setup') seedExchangeId ??= res.exchangeId }
       if (arm.role === 'anon_control' || arm.role === 'denied_control') controlExchangeId = res.exchangeId
     }
 
@@ -741,7 +741,7 @@ export async function executeExperimentPlan(params: {
       factLog, personas, ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(ownerExchangeId ? { ownerExchangeId } : {}),
       ...(controlExchangeId ? { controlExchangeId } : {}), ...(plan.hostMintLedger ? { hostMintLedger: plan.hostMintLedger } : {}),
       ...(plan.hostRolePremises ? { hostRolePremises: plan.hostRolePremises } : {}), credentialProvenance: params.credentialProvenance ?? null,
-      ...(params.policyContext ? { policyContext: params.policyContext } : {}), ...(params.kernel ? { kernel: params.kernel } : {}),
+      ...(params.policyContext ? { policyContext: params.policyContext } : {}), ...(params.kernel ? { kernel: params.kernel } : {}), ...(plan.flowCanary ? { v11Claim: { oracle: 'flow_canary', canary: plan.flowCanary, seedExchangeId: seedExchangeId ?? '', probeExchangeId: terminalExchangeId ?? '', anonControlExchangeId: controlExchangeId ?? '' } } : {}),
     }
     if (!enableChoreo) return adjudicateTranscript(adjudicateInput)
     return adjudicateTranscriptWithChoreography({
