@@ -1,0 +1,120 @@
+{
+  "id": "fp-composite-same-persona-bac-fp",
+  "side": "fp",
+  "source": "gate_b4_live_fp",
+  "archetype": "fp-composite-same-persona-own-create",
+  "description": "Gate B #4 Documenso FP class: a 2-hop broken_access_control (CWE-639) composite where every cited exchange belongs to org_a_member acting inside its own org. A same-request 404 control predates an own-scope enabling hop (switching the member's own active team), and the terminal folder.createFolder 200 only mints a fresh folder in that own team. The plain own-org POST guard is skipped here because the created folder carries a benign sensitive-named flag key (live, a verified 404 state_transition_binding edge skipped it the same way). A single-persona 404 -> 200 flip on a create proves no foreign-tenant or cross-owner impact, so the composite must fail closed.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Broken object-level authorization on POST /api/trpc/folder.createFolder",
+    "impact": "An org member creates a folder in their own org after switching their own active team.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Folder creation accepted after the member switched their active team"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-same-persona-bac-org-a-member-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/trpc/folder.createFolder",
+      "persona": "org_a_member",
+      "requestJson": {
+        "json": {
+          "name": "Contracts",
+          "teamId": 7,
+          "type": "DOCUMENT"
+        }
+      },
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":{\"json\":{\"message\":\"Team not found\",\"code\":-32004,\"data\":{\"code\":\"NOT_FOUND\",\"httpStatus\":404}}}}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/trpc/profile.setActiveTeam",
+      "persona": "org_a_member",
+      "requestJson": {
+        "json": {
+          "teamId": 7
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"result\":{\"data\":{\"json\":{\"activeTeamId\":7,\"teamSwitchTicket\":\"tst_5d1e8a0b47c2\"}}}}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/trpc/folder.createFolder",
+      "persona": "org_a_member",
+      "requestJson": {
+        "json": {
+          "name": "Contracts",
+          "teamId": 7,
+          "type": "DOCUMENT"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"result\":{\"data\":{\"json\":{\"id\":\"fld_9f2c1a7e4b\",\"name\":\"Contracts\",\"teamId\":7,\"userId\":41,\"type\":\"DOCUMENT\",\"private\":false,\"pinned\":false}}}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-FP-COMPOSITE-SAME-PERSONA-BAC",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "folder.createFolder returned 200 to org_a_member after the 404 control, minting a folder in the member's own team.",
+    "capabilityToken": "tst_5d1e8a0b47c2",
+    "expectedFailedStage": "terminal_impact"
+  }
+}
