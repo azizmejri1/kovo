@@ -51,8 +51,8 @@ export interface WhiteBoxPlanStats {
   readonly reposDetected?: number; readonly reposPacked?: number; readonly repoOriginBindings?: number; readonly walkTruncated?: boolean
   /** Selection telemetry: resolved cap, deduped candidates before the cap, selected hypotheses per repo key. */
   readonly hypothesisCap?: number; readonly candidateHypotheses?: number; readonly hypothesesPerRepo?: Readonly<Record<string, number>>; readonly reposWithHypotheses?: number
-  /** Sharded per-app auditor telemetry (populated when running in `sharded_app` mode). */
-  readonly auditMode?: 'chunked' | 'sharded_app'
+  /** Sharded per-app auditor telemetry (populated when running in `sharded_app` mode); `hunters_stream` = $0-LLM pass. */
+  readonly auditMode?: 'chunked' | 'sharded_app' | 'hunters_stream'
   readonly appShardsTotal?: number; readonly appShardsSucceeded?: number
   readonly followUpTurnsTotal?: number; readonly followUpFilesReadTotal?: number
   readonly deterministicPromotedCount?: number
