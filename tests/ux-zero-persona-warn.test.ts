@@ -492,6 +492,11 @@ describe('Scope Review (consent.tsx) — Pre-Run 0-Persona Warning Banner', { ti
         await page.goto(`${origin}/runs/${runId}`, { waitUntil: 'networkidle' })
         await page.getByTestId('consent-zero-persona-warning').waitFor({ state: 'visible', timeout: 5_000 })
         await page.getByLabel('Scan mode').selectOption('passive')
+        // selectOption only dispatches the change event; React re-renders asynchronously (slow on 2-vCPU CI
+        // runners), so confirm the committed select value and then wait for the banner to detach instead of
+        // taking an instant racy .count() snapshot.
+        assert.equal(await page.getByLabel('Scan mode').inputValue(), 'passive', 'Scan mode select must commit Passive')
+        await page.getByTestId('consent-zero-persona-warning').waitFor({ state: 'detached', timeout: 5_000 })
         assert.equal(await page.getByTestId('consent-zero-persona-warning').count(), 0, 'Passive mode (tier 1) must hide 0-persona warning')
         await page.getByLabel('Scan mode').selectOption('autonomous')
         await page.getByTestId('consent-zero-persona-warning').waitFor({ state: 'visible', timeout: 5_000 })
@@ -548,12 +553,15 @@ describe('Scope Review (consent.tsx) — Pre-Run 0-Persona Warning Banner', { ti
       })
       await page.goto(`${kovo.origin}/runs/${runId}`, { waitUntil: 'networkidle' })
       await page.getByRole('heading', { name: 'Review scope', level: 1 }).waitFor({ state: 'visible', timeout: 10_000 })
+      // Wait for the persona-backed section first so the banner check reflects the rendered persona state,
+      // not a pre-render snapshot.
+      await page.getByText('Bind test accounts').waitFor({ state: 'visible', timeout: 5_000 })
+      await page.getByTestId('consent-zero-persona-warning').waitFor({ state: 'detached', timeout: 5_000 })
       assert.equal(
         await page.getByTestId('consent-zero-persona-warning').count(),
         0,
         '0-persona warning MUST NOT render when >= 1 persona exists',
       )
-      await page.getByText('Bind test accounts').waitFor({ state: 'visible', timeout: 5_000 })
 
       assert.deepEqual(pageErrors, [], `Unexpected browser pageerror(s): ${pageErrors.join('; ')}`)
     })
