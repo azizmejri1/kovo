@@ -80,6 +80,9 @@ const EFFECT_FIELD_PATTERNS: ReadonlyArray<readonly [RoleDefiningEffectKind, Reg
 ]
 const DYNAMIC_PARAM_SEG_RE = /^(?::[A-Za-z_]\w*|\{[^}]+\}|\[\[?(?:\.\.\.)?[^\]]+\]\]?)$/
 const DELETE_OP_RE = /(?:delete|destroy|purge)/i
+const PRIVILEGED_GUARD_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'billing', 'manager', 'editor', 'maintainer', 'moderator', 'staff'])
+/** A `:id` premise segment binds only dynamic/ID-shaped probe segments (digit-bearing, non-version), never static nouns like `companies`. */
+const idLikeSeg = (seg: string): boolean => seg === ':id' || DYNAMIC_PARAM_SEG_RE.test(seg) || (/\d/.test(seg) && !/^v\d+(?:\.\d+)*$/i.test(seg))
 const DEFAULT_EFFECT_FIELD: Readonly<Record<RoleDefiningEffectKind, string>> = Object.freeze({
   org_delete: 'deleted', owner_invite_or_remove: 'membership', api_key_rotation: 'keys',
   role_change: 'role', billing_change: 'plan', sso_config_change: 'sso_config',
@@ -119,25 +122,22 @@ function inferEffectKindFromText(text: string): RoleDefiningEffectKind | null {
   return null
 }
 
-/** Convert policy-model premises into kernel-valid `IntraTenantRolePremise` entries (never emits `scope: 'sibling'`). */
+/** Convert policy-model premises into kernel-valid `IntraTenantRolePremise` entries (never `scope: 'sibling'`). C4-P1: only an explicit
+ * privileged role literally in the target handler's own guard evidence binds a `whitebox_guard`; siblings never launder (only the target's own mutation effect), roles never default. */
 export function buildHostRolePremisesFromPolicy(rolePremises: readonly PolicyRolePremiseInput[]): IntraTenantRolePremise[] {
   const out: IntraTenantRolePremise[] = []
   for (const rp of rolePremises) {
-    const requiredRole = norm(rp.requiredRoles[0]) || 'owner'
+    const requiredRole = norm(rp.requiredRoles[0])
+    if (!PRIVILEGED_GUARD_ROLES.has(requiredRole)) continue
     const operationKey = canonicalizePremiseOpKey(rp.operationHint)
-    const guardPattern = rp.evidenceSummary.toLowerCase().includes(requiredRole)
-      ? rp.evidenceSummary : `${rp.evidenceSummary} (requires ${requiredRole})`
     if (rp.kind === 'whitebox_guard_premise') {
-      out.push({ kind: 'whitebox_guard', hostVerified: true, operationKey, file: rp.file, line: rp.line, symbol: rp.resource, guardPattern, requiredRole, scope: 'target' })
+      const guardPattern = rp.evidenceSummary
+      if (guardPattern.toLowerCase().split(TOKEN_BOUNDARY_RE).includes(requiredRole)) out.push({ kind: 'whitebox_guard', hostVerified: true, operationKey, file: rp.file, line: rp.line, symbol: rp.resource, guardPattern, requiredRole, scope: 'target' })
       continue
     }
     const isReadHint = /^(?:GET|HEAD|OPTIONS)\s+/i.test(operationKey) || operationKey.includes('#gql:query:')
-    const effectKind = isReadHint ? null : inferEffectKindFromText(`${rp.operationHint} ${rp.resource}`)
-    if (effectKind) {
-      out.push({ kind: 'role_defining_mutation', hostVerified: true, operationKey, effectKind, requiredRole, changedField: DEFAULT_EFFECT_FIELD[effectKind] })
-    } else if (/^(?:GET|POST|PUT|PATCH|DELETE|ANY)\s+\//i.test(operationKey)) {
-      out.push({ kind: 'whitebox_guard', hostVerified: true, operationKey, file: rp.file, line: rp.line, symbol: rp.resource, guardPattern, requiredRole, scope: 'target' })
-    }
+    const effectKind = isReadHint ? null : inferEffectKindFromText(`${rp.operationHint} ${rp.resource} ${/;\s*([\w$]+) enforces no role guard/.exec(rp.evidenceSummary)?.[1] ?? ''}`)
+    if (effectKind) out.push({ kind: 'role_defining_mutation', hostVerified: true, operationKey, effectKind, requiredRole, changedField: DEFAULT_EFFECT_FIELD[effectKind] })
   }
   return out
 }
@@ -584,7 +584,7 @@ function premiseMatchesProbe(p: IntraTenantRolePremise, probeReq: DecodedRequest
   if (pMethod !== 'ANY' && pMethod !== probeReq.key.method) return false
   const pSegs = normalizeTemplatePath(m[2]!).split('/').filter(Boolean)
   const qSegs = probeReq.key.pathTemplate.split('/').filter(Boolean)
-  return pSegs.length === qSegs.length && pSegs.every((s, i) => s === ':id' || s === qSegs[i])
+  return pSegs.length === qSegs.length && pSegs.every((s, i) => s === qSegs[i] || (s === ':id' && idLikeSeg(qSegs[i]!)))
 }
 
 function matchHostRolePremise(
@@ -604,7 +604,7 @@ function inferHostRoleDefiningPremise(params: {
   requiredRole: string
   readbackField: string | null
 }): IntraTenantRolePremise | null {
-  if (params.probeReq.isReadOperation) return null
+  if (params.probeReq.isReadOperation || /^(?:GET|HEAD|OPTIONS)$/i.test(params.probe.method) || params.probeReq.opId.startsWith('gql:query:')) return null
   const bodyText = safeSerialize(params.probe.requestBody)
   const surface = `${params.probe.method} ${params.probe.path} ${params.probeReq.opId} ${params.readbackField ?? ''} ${bodyText}`
   for (const [effectKind, pathRe, fieldRe] of EFFECT_FIELD_PATTERNS) {
