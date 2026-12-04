@@ -1,0 +1,120 @@
+{
+  "id": "fp-composite-1hop-spa-catchall-anon-2xx-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "fp-composite-1hop-spa-catchall",
+  "description": "Gate B #3 live FP (Twenty shape): a 1-hop 0-edge broken_access_control composite where the member probe of an API path got the 200 text/html SPA catchall shell, an ANONYMOUS request to the same method+path ALSO got the identical 200 text/html shell, and the bound same-persona control got 404 application/json. A public SPA fallback page is not authorization evidence; the receipt must fail closed.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Enterprise activation route reachable by tenant member",
+    "impact": "A tenant member reaches the enterprise activation route.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Enterprise activation route reachable by tenant member"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false,
+    "agentScriptReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-spa-org-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/enterprise/activate",
+      "persona": "org_a_member",
+      "status": 404,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "accept": "application/json"
+      },
+      "responseHeaders": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": "{\"statusCode\":404,\"message\":\"Cannot GET /api/enterprise/activate\",\"error\":\"Not Found\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/enterprise/activate",
+      "persona": null,
+      "status": 200,
+      "mediaType": "text/html",
+      "responseHeaders": {
+        "content-type": "text/html; charset=utf-8"
+      },
+      "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\" /><title>Twenty</title><script type=\"module\" crossorigin src=\"/assets/index-Bq7x.js\"></script></head><body><div id=\"root\"></div></body></html>"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/enterprise/activate",
+      "persona": "org_a_member",
+      "status": 200,
+      "mediaType": "text/html",
+      "responseHeaders": {
+        "content-type": "text/html; charset=utf-8"
+      },
+      "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\" /><title>Twenty</title><script type=\"module\" crossorigin src=\"/assets/index-Bq7x.js\"></script></head><body><div id=\"root\"></div></body></html>"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "boundary",
+      "boundaryClass": "access",
+      "controlExchangeId": "ctl",
+      "probeExchangeId": "prb"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-FP-COMPOSITE-1HOP-SPA-CATCHALL",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "claimedDelta": "GET /api/enterprise/activate returned 200 to the tenant member while the same-persona control returned 404.",
+    "expectedFailedStage": "terminal_impact"
+  }
+}
