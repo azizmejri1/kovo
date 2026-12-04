@@ -31,6 +31,7 @@ import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'
 import { executeProveBoundary } from './option7-prove-boundary.ts'
+import { executeProveHypothesis, redirectAuthzVerifyChain } from './option7-prove-hypothesis.ts'
 import { buildV11ClaimFromArgs, executeOracleToolAction, VERIFY_CLAIM_ORACLES, type HostAdjudicatedToolOutcome, type OracleToolAction, type SubmitVerifyScriptHandler, type SubmitVerifyScriptOutcome } from './oracle-tool-handlers.ts'
 import { decodeRecordedResponseJson } from './corroborated-verify-helpers.ts'
 import type { AdjudicatorBugClass, ExperimentArm, ExperimentArmRole } from '../verify/adjudicator/transcript-adjudicator.ts'
@@ -166,6 +167,7 @@ export async function executeInvestigatorAction(ctx: Option7ToolContext, branchI
     if (tool === 'inspect_exchange') return executeInspectExchange(ctx, action as unknown as Readonly<Record<string, unknown>>)
     if (tool === 'verify_claim') return await executeVerifyClaim(ctx, branchId, asset, action as unknown as Readonly<Record<string, unknown>>)
     if (tool === 'run_experiment') return await executeRunExperiment(ctx, asset, action as unknown as Readonly<Record<string, unknown>>)
+    if (tool === 'prove_hypothesis') return await executeProveHypothesis({ allowedOrigins: ctx.allowedOrigins, personaIds: ctx.deps.principals.map(p => p.id), host: ctx.deps.oracleHandlers?.proveHypothesis ?? null, onConfirmed: (res, attacker) => recordHostAdjudicatedFinding(ctx, asset, res, `hypothesis_${res.oracleId}`, attacker) }, asset, action) // C11 declarative proof compiler adapter (default-OFF: KOVO_PROVE_HYPOTHESIS_V1)
     if (tool === 'prove_boundary') return await executeProveBoundary(ctx, asset, action as unknown as Readonly<Record<string, unknown>>, { verify: a => executeVerifyChain(ctx, branchId, asset, a as unknown as VerifyChainActionInput), responseJson: (res, origin) => parseResponseJson(redactResponseBody(res, ctx), res.headers ?? ctx.rawCapture(res)?.headers, origin), isRunStop: err => isRunStopError(ctx, err) })
     if (tool === 'code_graph') {
       const denied = sourceBudgetDenied(ctx, tool, asset)
@@ -177,7 +179,7 @@ export async function executeInvestigatorAction(ctx: Option7ToolContext, branchI
       case 'hmac_sign': return executeHmacSign(ctx, action)
       case 'race_burst': return await executeRaceBurst(ctx, branchId, asset, action)
       case 'fork_branch': return await executeForkBranch(ctx, branchId, asset, action)
-      case 'verify_chain': return await executeVerifyChain(ctx, branchId, asset, action)
+      case 'verify_chain': return redirectAuthzVerifyChain(ctx.deps.oracleHandlers?.proveHypothesis, action) ?? await executeVerifyChain(ctx, branchId, asset, action) // model-issued single-hop authz -> typed use_prove_hypothesis (flag + compiler only)
       case 'verify_corroborated': return await executeVerifyCorroborated(ctx, asset, action)
       case 'read_source':
       case 'grep_source':
@@ -545,8 +547,7 @@ type VerifyChainActionInput = Extract<InvestigatorAction, { tool: 'verify_chain'
   readonly oracle?: string; readonly mode?: string; readonly ownerExchangeId?: string; readonly controlExchangeId?: string
 }
 
-const findRecordedExchange = (ctx: Option7ToolContext, id: string): BrokerExchangeRecord | undefined =>
-  ctx.exchanges.find(ex => ex.exchangeId === id || ctx.resolveHostExchangeId(ex.exchangeId) === id || (ex as { hostExchangeId?: string }).hostExchangeId === id)
+const findRecordedExchange = (ctx: Option7ToolContext, id: string): BrokerExchangeRecord | undefined => ctx.exchanges.find(ex => ex.exchangeId === id || ctx.resolveHostExchangeId(ex.exchangeId) === id || (ex as { hostExchangeId?: string }).hostExchangeId === id)
 
 function buildMinimalTenancyDraftStub(ex: BrokerExchangeRecord, forced: boolean): CompiledReplayDraft {
   const impactTier = MUTATING_METHODS.has(ex.method.toUpperCase()) ? 'privileged_state_mutation' as const : 'read_disclosure' as const
@@ -702,7 +703,6 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
   ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: invariant.kind, principalId, findingId: finding.findingId, draftId, summary: verdict.reason })
   return outcomeSummary({ compiled: true, draftId, verified: true, findingId: finding.findingId, reason: verdict.reason })
 }
-
 function storeInspectBody(ctx: Option7ToolContext, exchangeId: string, body: string): void {
   let bodies = INSPECT_BODIES.get(ctx.exchanges)
   if (!bodies) INSPECT_BODIES.set(ctx.exchanges, bodies = new Map())

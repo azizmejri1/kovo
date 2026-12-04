@@ -35,6 +35,7 @@ import { judgeLiveKernelConfirm, liveClaimOpId, liveKisSink, type LiveConfirmVet
 import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
 import type { V9LiveMetrics, V9LiveSeamHost } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
+import type { ProveHypothesisHost } from './option7-prove-hypothesis.ts'
 import { validateSynthesizedVerifyScript } from './proof-synthesizer.ts'
 import { classifyV9VerifyRejection, type V9VerifyRejectCodes } from './verify-reject-telemetry.ts'
 import type { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
@@ -306,6 +307,8 @@ export interface Option7OracleHandlers {
   readonly runExperimentPlan?: (plan: RunExperimentPlan) => Promise<HostAdjudicatedToolOutcome>
   /** Run-scoped `code_graph` session (bound to the run's repo root; `dispose()` releases its cached index). */
   readonly codeGraph?: CodeGraphToolSession
+  /** C11 `prove_hypothesis` seam: injected Proof Compiler runner + run-scoped `RunEntityFactory` (absent => typed `PROVE_HYPOTHESIS_UNAVAILABLE`). */
+  readonly proveHypothesis?: ProveHypothesisHost
 }
 
 export type OracleToolAction =
@@ -421,6 +424,7 @@ export function createV9LiveOracleHandlers(deps: {
   readonly budgetUsd?: number
   /** Optional env map (kept for call-site compatibility). */
   readonly env?: Readonly<Record<string, string | undefined>>
+  /** Optional C11 Proof Compiler host for `prove_hypothesis` (default-OFF behind `KOVO_PROVE_HYPOTHESIS_V1`). */ readonly proveHypothesis?: ProveHypothesisHost | null
 }): Option7OracleHandlers {
   const { host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend } = deps
   const compositeOpts = buildCompositeVerifyOptionsFromGrant(grant)
@@ -570,7 +574,7 @@ export function createV9LiveOracleHandlers(deps: {
   const adjudicateClaim = async (claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<HostAdjudicatedToolOutcome> => { const { out, hostSteps, recorded: all } = await adjudicateLiveClaim(claim, recorded, vulnClassHint); return settleAdjudication('verify_claim', out, hostSteps, vulnClassHint, all) }
 
   return {
-    codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null }),
+    codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null }), ...(deps.proveHypothesis ? { proveHypothesis: deps.proveHypothesis } : {}),
     getVerifyScriptBudget: getScriptBudget,
     submitVerifyScript: Object.assign(submitVerifyScript, { adjudicateClaim }),
     async runExperimentPlan({ canary: rawCanary, ...plan }) {
