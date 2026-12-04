@@ -184,12 +184,8 @@ function isNumericBatchObj(v: unknown): v is Record<string, unknown> {
 }
 
 function headerCI(headers: Readonly<Record<string, string>> | undefined, name: string): string | undefined {
-  if (!headers) return undefined
   const target = name.toLowerCase()
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === target) return v
-  }
-  return undefined
+  return Object.entries(headers ?? {}).find(([k]) => k.toLowerCase() === target)?.[1]
 }
 
 function parseJsonSafe(raw: string | undefined): { ok: true; value: unknown } | { ok: false } {
@@ -212,16 +208,9 @@ function joinSlotPath(parent: string, segment: string | number): string {
   return parent ? `${parent}.${s}` : s
 }
 
-function decodeUriSafe(raw: string): string {
-  try {
-    return decodeURIComponent(raw)
-  } catch {
-    return raw
-  }
-}
-
-function decodeFormComponent(raw: string): string {
-  return decodeUriSafe(raw.replace(/\+/g, ' '))
+/** Percent-decode one URI/form component; malformed escapes keep the raw text (never throws). */
+function decodeComponentSafe(raw: string, plusAsSpace = false): string {
+  try { return decodeURIComponent(plusAsSpace ? raw.replace(/\+/g, ' ') : raw) } catch { return raw }
 }
 
 function encodeFormComponent(val: string): string {
@@ -240,16 +229,15 @@ function stripLeadingMethod(template: string): string {
 
 function parseRawKvList(raw: string, formMode: boolean): RawKeyValueEntry[] {
   if (!raw) return []
-  const decode = formMode ? decodeFormComponent : decodeUriSafe
   return raw.split('&').map(part => {
     const eq = part.indexOf('=')
     const rawKey = eq >= 0 ? part.slice(0, eq) : part
     const rawValue = eq >= 0 ? part.slice(eq + 1) : ''
     return {
       rawKey,
-      key: decode(rawKey),
+      key: decodeComponentSafe(rawKey, formMode),
       rawValue,
-      value: decode(rawValue),
+      value: decodeComponentSafe(rawValue, formMode),
       hasEquals: eq >= 0,
       dirty: false,
     }
@@ -388,212 +376,232 @@ function serializeMultipartEnvelope(mp: NonNullable<WireFramingState['multipart'
  * and `$variable` references.
  */
 function scanGraphqlInlineLiteralSpans(doc: string): GraphqlLiteralSpan[] {
-  const spans: GraphqlLiteralSpan[] = []
-  const seenArgPaths = new Map<string, number>()
-  const len = doc.length
-  let i = 0
+  return new GraphqlLiteralScanner(doc).scan()
+}
 
-  const skipWsAndComments = (): void => {
-    while (i < len) {
-      const ch = doc[i]!
+class GraphqlLiteralScanner {
+  private readonly spans: GraphqlLiteralSpan[] = []
+  private readonly seenArgPaths = new Map<string, number>()
+  private readonly doc: string
+  private readonly len: number
+  private i = 0
+
+  constructor(doc: string) {
+    this.doc = doc
+    this.len = doc.length
+  }
+
+  scan(): GraphqlLiteralSpan[] {
+    const { doc, len } = this
+    let inSelection = false
+    let braceDepth = 0
+    while (this.i < len) {
+      const ch = doc[this.i]!
+      if (ch === '#') {
+        this.skipComment()
+      } else if (ch === '"') {
+        this.readStringSpan()
+      } else if (ch === '{') {
+        braceDepth += 1
+        inSelection = true
+        this.i += 1
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1)
+        this.i += 1
+      } else if (ch === '(') {
+        this.i += 1
+        if (!inSelection && braceDepth === 0) this.skipVariableDefinitions()
+        else this.parseArgumentList()
+      } else {
+        this.i += 1
+      }
+    }
+    return this.spans
+  }
+
+  private skipComment(): void {
+    while (this.i < this.len && this.doc[this.i] !== '\n') this.i += 1
+  }
+
+  private skipWsAndComments(): void {
+    while (this.i < this.len) {
+      const ch = this.doc[this.i]!
       if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === ',') {
-        i += 1
+        this.i += 1
       } else if (ch === '#') {
-        while (i < len && doc[i] !== '\n') i += 1
+        this.skipComment()
       } else {
         break
       }
     }
   }
 
-  const readIdent = (): string | null => {
-    if (i >= len || !GQL_IDENT_START_RE.test(doc[i]!)) return null
-    const start = i
-    i += 1
-    while (i < len && GQL_IDENT_CHAR_RE.test(doc[i]!)) i += 1
-    return doc.slice(start, i)
+  private readIdent(): string | null {
+    const { doc, len } = this
+    if (this.i >= len || !GQL_IDENT_START_RE.test(doc[this.i]!)) return null
+    const start = this.i
+    this.i += 1
+    while (this.i < len && GQL_IDENT_CHAR_RE.test(doc[this.i]!)) this.i += 1
+    return doc.slice(start, this.i)
   }
 
-  const readStringSpan = (): { start: number; end: number; value: string } | null => {
-    if (doc[i] !== '"') return null
-    const start = i
-    if (doc.startsWith('"""', i)) {
-      i += 3
-      while (i < len) {
-        if (doc[i] === '\\' && doc.startsWith('"""', i + 1)) {
-          i += 4
+  private readStringSpan(): { start: number; end: number; value: string } | null {
+    const { doc, len } = this
+    if (doc[this.i] !== '"') return null
+    const start = this.i
+    if (doc.startsWith('"""', this.i)) {
+      this.i += 3
+      while (this.i < len) {
+        if (doc[this.i] === '\\' && doc.startsWith('"""', this.i + 1)) {
+          this.i += 4
           continue
         }
-        if (doc.startsWith('"""', i)) {
-          const rawInner = doc.slice(start + 3, i)
-          i += 3
-          return { start, end: i, value: rawInner }
+        if (doc.startsWith('"""', this.i)) {
+          const rawInner = doc.slice(start + 3, this.i)
+          this.i += 3
+          return { start, end: this.i, value: rawInner }
         }
-        i += 1
+        this.i += 1
       }
       return null
     }
-    i += 1
-    while (i < len) {
-      const ch = doc[i]!
+    this.i += 1
+    while (this.i < len) {
+      const ch = doc[this.i]!
       if (ch === '\\') {
-        i += 2
+        this.i += 2
         continue
       }
       if (ch === '"') {
-        i += 1
-        const rawLit = doc.slice(start, i)
+        this.i += 1
+        const rawLit = doc.slice(start, this.i)
         try {
-          return { start, end: i, value: String(JSON.parse(rawLit)) }
+          return { start, end: this.i, value: String(JSON.parse(rawLit)) }
         } catch {
-          return { start, end: i, value: rawLit.slice(1, -1) }
+          return { start, end: this.i, value: rawLit.slice(1, -1) }
         }
       }
       if (ch === '\n' || ch === '\r') return null
-      i += 1
+      this.i += 1
     }
     return null
   }
 
-  const recordSpan = (keyStack: readonly string[], start: number, end: number, value: SlotValue, valueKind: GraphqlLiteralSpan['valueKind']): void => {
+  private recordSpan(keyStack: readonly string[], start: number, end: number, value: SlotValue, valueKind: GraphqlLiteralSpan['valueKind']): void {
     const base = keyStack.map(escapePathSegment).join('.')
-    const count = seenArgPaths.get(base) ?? 0
-    seenArgPaths.set(base, count + 1)
+    const count = this.seenArgPaths.get(base) ?? 0
+    this.seenArgPaths.set(base, count + 1)
     const argPath = count === 0 ? base : `${base}[${count}]`
-    spans.push({ argPath, name: keyStack[keyStack.length - 1] ?? 'arg', start, end, value, valueKind })
+    this.spans.push({ argPath, name: keyStack[keyStack.length - 1] ?? 'arg', start, end, value, valueKind })
   }
 
-  const parseValue = (keyStack: readonly string[], depth: number): void => {
-    if (depth > MAX_JSON_DEPTH) return
-    skipWsAndComments()
-    if (i >= len) return
-    const ch = doc[i]!
-    if (ch === '"') {
-      const str = readStringSpan()
-      if (str) recordSpan(keyStack, str.start, str.end, str.value, 'string')
-      return
-    }
-    if (ch === '$') {
-      i += 1
-      readIdent()
-      return
-    }
-    if (ch === '{') {
-      i += 1
-      while (i < len) {
-        skipWsAndComments()
-        if (i >= len || doc[i] === '}') {
-          if (i < len) i += 1
-          return
-        }
-        const field = readIdent()
-        if (!field) {
-          i += 1
-          continue
-        }
-        skipWsAndComments()
-        if (doc[i] === ':') {
-          i += 1
-          parseValue([...keyStack, field], depth + 1)
-        }
-      }
-      return
-    }
-    if (ch === '[') {
-      i += 1
-      let idx = 0
-      while (i < len) {
-        skipWsAndComments()
-        if (i >= len || doc[i] === ']') {
-          if (i < len) i += 1
-          return
-        }
-        const before = i
-        parseValue([...keyStack, String(idx)], depth + 1)
-        idx += 1
-        if (i === before) i += 1
-      }
-      return
-    }
-    if (ch === '-' || (ch >= '0' && ch <= '9')) {
-      const start = i
-      i += 1
-      while (i < len && GQL_NUM_CHAR_RE.test(doc[i]!)) i += 1
-      const rawNum = doc.slice(start, i)
-      const parsed = Number(rawNum)
-      if (!Number.isNaN(parsed)) recordSpan(keyStack, start, i, parsed, 'number')
-      return
-    }
-    const wordStart = i
-    const ident = readIdent()
-    if (ident === 'true' || ident === 'false') {
-      recordSpan(keyStack, wordStart, i, ident === 'true', 'boolean')
-    } else if (ident === 'null') {
-      recordSpan(keyStack, wordStart, i, null, 'null')
+  /** Operation variable definitions `query Foo($id: ID!)` carry no inline literals; skip them whole. */
+  private skipVariableDefinitions(): void {
+    const { doc, len } = this
+    let parenDepth = 1
+    while (this.i < len && parenDepth > 0) {
+      if (doc[this.i] === '"') { this.readStringSpan(); continue }
+      if (doc[this.i] === '#') { this.skipComment(); continue }
+      if (doc[this.i] === '(') parenDepth += 1
+      else if (doc[this.i] === ')') parenDepth -= 1
+      this.i += 1
     }
   }
 
-  let inSelection = false
-  let braceDepth = 0
-  while (i < len) {
-    const ch = doc[i]!
-    if (ch === '#') {
-      while (i < len && doc[i] !== '\n') i += 1
-      continue
-    }
-    if (ch === '"') {
-      readStringSpan()
-      continue
-    }
-    if (ch === '{') {
-      braceDepth += 1
-      inSelection = true
-      i += 1
-      continue
-    }
-    if (ch === '}') {
-      braceDepth = Math.max(0, braceDepth - 1)
-      i += 1
-      continue
-    }
-    if (ch === '(') {
-      i += 1
-      if (!inSelection && braceDepth === 0) {
-        // Skip operation variable definitions `query Foo($id: ID!)`
-        let parenDepth = 1
-        while (i < len && parenDepth > 0) {
-          if (doc[i] === '"') { readStringSpan(); continue }
-          if (doc[i] === '#') { while (i < len && doc[i] !== '\n') i += 1; continue }
-          if (doc[i] === '(') parenDepth += 1
-          else if (doc[i] === ')') parenDepth -= 1
-          i += 1
-        }
+  /** Selection-set argument list `(arg1: ..., arg2: ...)`; the opening `(` is already consumed. */
+  private parseArgumentList(): void {
+    while (this.i < this.len) {
+      this.skipWsAndComments()
+      if (this.i >= this.len || this.doc[this.i] === ')') {
+        if (this.i < this.len) this.i += 1
+        return
+      }
+      const argName = this.readIdent()
+      if (!argName) {
+        this.i += 1
         continue
       }
-      // Inside selection set argument list `(arg1: ..., arg2: ...)`
-      while (i < len) {
-        skipWsAndComments()
-        if (i >= len || doc[i] === ')') {
-          if (i < len) i += 1
-          break
-        }
-        const argName = readIdent()
-        if (!argName) {
-          i += 1
-          continue
-        }
-        skipWsAndComments()
-        if (doc[i] === ':') {
-          i += 1
-          parseValue([argName], 1)
-        }
+      this.skipWsAndComments()
+      if (this.doc[this.i] === ':') {
+        this.i += 1
+        this.parseValue([argName], 1)
       }
-      continue
     }
-    i += 1
   }
 
-  return spans
+  private parseValue(keyStack: readonly string[], depth: number): void {
+    if (depth > MAX_JSON_DEPTH) return
+    this.skipWsAndComments()
+    if (this.i >= this.len) return
+    const ch = this.doc[this.i]!
+    if (ch === '"') {
+      const str = this.readStringSpan()
+      if (str) this.recordSpan(keyStack, str.start, str.end, str.value, 'string')
+    } else if (ch === '$') {
+      this.i += 1
+      this.readIdent()
+    } else if (ch === '{') {
+      this.i += 1
+      this.parseObjectValue(keyStack, depth)
+    } else if (ch === '[') {
+      this.i += 1
+      this.parseListValue(keyStack, depth)
+    } else {
+      this.parseScalarValue(keyStack, ch)
+    }
+  }
+
+  private parseObjectValue(keyStack: readonly string[], depth: number): void {
+    while (this.i < this.len) {
+      this.skipWsAndComments()
+      if (this.i >= this.len || this.doc[this.i] === '}') {
+        if (this.i < this.len) this.i += 1
+        return
+      }
+      const field = this.readIdent()
+      if (!field) {
+        this.i += 1
+        continue
+      }
+      this.skipWsAndComments()
+      if (this.doc[this.i] === ':') {
+        this.i += 1
+        this.parseValue([...keyStack, field], depth + 1)
+      }
+    }
+  }
+
+  private parseListValue(keyStack: readonly string[], depth: number): void {
+    let idx = 0
+    while (this.i < this.len) {
+      this.skipWsAndComments()
+      if (this.i >= this.len || this.doc[this.i] === ']') {
+        if (this.i < this.len) this.i += 1
+        return
+      }
+      const before = this.i
+      this.parseValue([...keyStack, String(idx)], depth + 1)
+      idx += 1
+      if (this.i === before) this.i += 1
+    }
+  }
+
+  private parseScalarValue(keyStack: readonly string[], ch: string): void {
+    const start = this.i
+    if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      this.i += 1
+      while (this.i < this.len && GQL_NUM_CHAR_RE.test(this.doc[this.i]!)) this.i += 1
+      const parsed = Number(this.doc.slice(start, this.i))
+      if (!Number.isNaN(parsed)) this.recordSpan(keyStack, start, this.i, parsed, 'number')
+      return
+    }
+    const ident = this.readIdent()
+    if (ident === 'true' || ident === 'false') {
+      this.recordSpan(keyStack, start, this.i, ident === 'true', 'boolean')
+    } else if (ident === 'null') {
+      this.recordSpan(keyStack, start, this.i, null, 'null')
+    }
+  }
 }
 
 function formatGraphqlLiteral(nextValue: SlotValue, originalKind: GraphqlLiteralSpan['valueKind']): string {
@@ -959,315 +967,249 @@ function buildGraphqlOpNode(
   return node
 }
 
+type FramingInput = Omit<WireFramingState, 'targets'>
+
+function registerLeaf(ctx: BuildIndexCtx, node: SlotNode, target: SlotTarget): SlotNode {
+  ctx.nodes.set(node.path, node)
+  ctx.targets.set(node.path, target)
+  ctx.leaves.push(node)
+  return node
+}
+
+function registerGroup(ctx: BuildIndexCtx, node: SlotNode): SlotNode {
+  ctx.nodes.set(node.path, node)
+  return node
+}
+
+/** Slot path for a repeated key: first occurrence is `parent.key`, later ones `parent.key[n]`. */
+function occurrenceSlotPath(seen: Map<string, number>, parent: string, key: string): string {
+  const occ = seen.get(key) ?? 0
+  seen.set(key, occ + 1)
+  const basePath = joinSlotPath(parent, key)
+  return occ === 0 ? basePath : `${basePath}[${occ}]`
+}
+
+function buildPathSlots(pathTemplate: string | undefined, framing: FramingInput, ctx: BuildIndexCtx): SlotNode | null {
+  const segs = framing.pathSegments
+  if (segs.length === 0) return null
+  const tplSegs = pathTemplate ? (stripLeadingMethod(pathTemplate).split('?')[0] ?? '').split('/').filter(Boolean) : []
+  const pathChildren = segs.map((seg, idx) => {
+    const tplMatch = tplSegs.length === segs.length ? PARAM_TOKEN_RE.exec(tplSegs[idx] ?? '') : null
+    const paramName = tplMatch ? (tplMatch[1] ?? tplMatch[2] ?? tplMatch[3] ?? String(idx)) : undefined
+    return registerLeaf(ctx, {
+      path: `path.${idx}`,
+      name: paramName ?? String(idx),
+      location: 'path',
+      kind: 'scalar',
+      value: seg,
+      mutable: true,
+      meta: { pathSegmentIndex: idx, ...(paramName ? { paramName, isTemplateParam: true } : {}) },
+    }, { kind: 'path_segment', index: idx })
+  })
+  return registerGroup(ctx, { path: 'path', name: 'path', location: 'path', kind: 'array', mutable: false, children: pathChildren })
+}
+
+function buildQueryEntryNode(
+  entry: RawKeyValueEntry,
+  idx: number,
+  slotPath: string,
+  isTrpcBatch: boolean,
+  ctx: BuildIndexCtx,
+): SlotNode {
+  const toTarget = (jp: readonly (string | number)[]): SlotTarget => ({ kind: 'query_json', entryIndex: idx, jsonPath: jp })
+  if (entry.jsonKind === 'trpc' && entry.jsonRoot !== undefined) {
+    return buildTrpcPayloadNode(entry.jsonRoot, slotPath, entry.key, 'query', [], toTarget, ctx, isTrpcBatch)
+  }
+  if (entry.jsonKind === 'graphql_vars' && isPlainObj(entry.jsonRoot)) {
+    return buildJsonSubtree(entry.jsonRoot, slotPath, entry.key, 'query', [], toTarget, ctx, { graphql: true, graphqlVariable: true })
+  }
+  if (entry.graphqlSpans && entry.graphqlSpans.length > 0) {
+    const argChildren = entry.graphqlSpans.map((sp, spanIdx) =>
+      registerLeaf(ctx, {
+        path: `${slotPath}.arg.${sp.argPath}`,
+        name: sp.name,
+        location: 'query',
+        kind: 'scalar',
+        value: sp.value,
+        mutable: true,
+        meta: { graphql: true, graphqlInlineArg: true },
+      }, { kind: 'query_graphql_inline_arg', entryIndex: idx, spanIndex: spanIdx }),
+    )
+    return registerGroup(ctx, { path: slotPath, name: entry.key, location: 'query', kind: 'object', mutable: false, children: argChildren, meta: { graphql: true } })
+  }
+  return registerLeaf(ctx, {
+    path: slotPath,
+    name: entry.key,
+    location: 'query',
+    kind: 'scalar',
+    value: entry.value,
+    mutable: true,
+  }, { kind: 'query_param', entryIndex: idx })
+}
+
+function buildQuerySlots(framing: FramingInput, ctx: BuildIndexCtx): SlotNode | null {
+  if (framing.queryEntries.length === 0) return null
+  const seenKeys = new Map<string, number>()
+  const isTrpcBatch = Boolean(framing.trpc?.isBatch)
+  const queryChildren = framing.queryEntries.map((entry, idx) =>
+    buildQueryEntryNode(entry, idx, occurrenceSlotPath(seenKeys, 'query', entry.key), isTrpcBatch, ctx),
+  )
+  return registerGroup(ctx, { path: 'query', name: 'query', location: 'query', kind: 'object', mutable: false, children: queryChildren })
+}
+
+function buildGraphqlJsonBody(
+  jsonRoot: unknown,
+  spansMap: FramingInput['graphqlJsonInlineSpans'],
+  ctx: BuildIndexCtx,
+): SlotNode | null {
+  if (Array.isArray(jsonRoot)) {
+    const children: SlotNode[] = []
+    jsonRoot.forEach((item, idx) => {
+      if (isPlainObj(item)) {
+        children.push(buildGraphqlOpNode(item, joinSlotPath('body', idx), String(idx), [idx], idx, spansMap?.get(idx) ?? [], ctx))
+      }
+    })
+    const bodyNode = registerGroup(ctx, { path: 'body', name: 'body', location: 'body', kind: 'array', mutable: false, children, meta: { graphql: true, batch: true } })
+    ctx.targets.set('body', { kind: 'body_json', jsonPath: [] })
+    return bodyNode
+  }
+  if (isPlainObj(jsonRoot)) {
+    return buildGraphqlOpNode(jsonRoot, 'body', 'body', [], null, spansMap?.get(0) ?? [], ctx)
+  }
+  return null
+}
+
+function buildGraphqlRawBody(graphqlRaw: NonNullable<FramingInput['graphqlRaw']>, ctx: BuildIndexCtx): SlotNode {
+  const argChildren = graphqlRaw.spans.map((sp, spanIdx) =>
+    registerLeaf(ctx, {
+      path: `body.args.${sp.argPath}`,
+      name: sp.name,
+      location: 'body',
+      kind: 'scalar',
+      value: sp.value,
+      mutable: true,
+      meta: { graphql: true, graphqlRaw: true, graphqlInlineArg: true },
+    }, { kind: 'body_graphql_raw_arg', spanIndex: spanIdx }),
+  )
+  const argsNode = registerGroup(ctx, { path: 'body.args', name: 'args', location: 'body', kind: 'object', mutable: false, children: argChildren, meta: { graphql: true, graphqlRaw: true } })
+  return registerGroup(ctx, { path: 'body', name: 'body', location: 'body', kind: 'object', mutable: false, children: [argsNode], meta: { graphql: true, graphqlRaw: true } })
+}
+
+function buildFormBody(formEntries: readonly RawKeyValueEntry[], ctx: BuildIndexCtx): SlotNode {
+  const seenKeys = new Map<string, number>()
+  const formChildren = formEntries.map((entry, idx) =>
+    registerLeaf(ctx, {
+      path: occurrenceSlotPath(seenKeys, 'body', entry.key),
+      name: entry.key,
+      location: 'body',
+      kind: 'scalar',
+      value: entry.value,
+      mutable: true,
+      meta: { formUrlencoded: true },
+    }, { kind: 'body_form', entryIndex: idx }),
+  )
+  return registerGroup(ctx, { path: 'body', name: 'body', location: 'body', kind: 'object', mutable: false, children: formChildren, meta: { formUrlencoded: true } })
+}
+
+function buildMultipartPartNode(
+  part: MultipartPartFrame,
+  idx: number,
+  slotPath: string,
+  isFlight: boolean,
+  ctx: BuildIndexCtx,
+): SlotNode {
+  const flightPrefixMatch = isFlight ? FLIGHT_FORM_PREFIX_RE.exec(part.name) : null
+  const meta: Record<string, unknown> = {
+    multipart: true,
+    partName: part.name,
+    ...(part.partContentType ? { partContentType: part.partContentType } : {}),
+    ...(part.filename !== undefined ? { filename: part.filename } : {}),
+    ...(isFlight ? { nextFlight: true } : {}),
+    ...(part.isFlightControl ? { flightControlPart: true } : {}),
+    ...(flightPrefixMatch ? { flightFieldPrefix: `${flightPrefixMatch[1]}_`, logicalFieldName: flightPrefixMatch[2] } : {}),
+  }
+  // File parts and Next-Flight `$ACTION_*` control parts are framing, never mutable slots.
+  if (part.isFile) {
+    return registerGroup(ctx, { path: slotPath, name: part.name, location: 'body', kind: 'file', mutable: false, meta })
+  }
+  if (part.isFlightControl) {
+    return registerGroup(ctx, { path: slotPath, name: part.name, location: 'body', kind: 'scalar', value: part.rawBody, mutable: false, meta })
+  }
+  if (part.jsonRoot !== undefined) {
+    return buildJsonSubtree(
+      part.jsonRoot,
+      slotPath,
+      part.name,
+      'body',
+      [],
+      jp => ({ kind: 'body_multipart_json', partIndex: idx, jsonPath: jp }),
+      ctx,
+      meta,
+      { markFlightSentinels: isFlight },
+    )
+  }
+  return registerLeaf(ctx, {
+    path: slotPath,
+    name: part.name,
+    location: 'body',
+    kind: 'scalar',
+    value: part.rawBody,
+    mutable: true,
+    meta,
+  }, { kind: 'body_multipart_text', partIndex: idx })
+}
+
+function buildMultipartBody(multipart: NonNullable<FramingInput['multipart']>, isFlight: boolean, ctx: BuildIndexCtx): SlotNode {
+  const seenNames = new Map<string, number>()
+  const partChildren = multipart.parts.map((part, idx) =>
+    buildMultipartPartNode(part, idx, occurrenceSlotPath(seenNames, 'body', part.name), isFlight, ctx),
+  )
+  return registerGroup(ctx, {
+    path: 'body',
+    name: 'body',
+    location: 'body',
+    kind: 'object',
+    mutable: false,
+    children: partChildren,
+    meta: { multipart: true, boundary: multipart.boundary, ...(isFlight ? { nextFlight: true } : {}) },
+  })
+}
+
+function buildBodySlots(framing: FramingInput, ctx: BuildIndexCtx): SlotNode | null {
+  const fmt = framing.format
+  const jsonRoot = framing.jsonRoot
+  const bodyJsonTarget = (jp: readonly (string | number)[]): SlotTarget => ({ kind: 'body_json', jsonPath: jp })
+  if (fmt === 'json' && jsonRoot !== undefined) {
+    return buildJsonSubtree(jsonRoot, 'body', 'body', 'body', [], bodyJsonTarget, ctx)
+  }
+  if (fmt === 'next-flight-array' && jsonRoot !== undefined) {
+    return buildJsonSubtree(jsonRoot, 'body', 'body', 'body', [], bodyJsonTarget, ctx, { nextFlight: true }, { markFlightSentinels: true })
+  }
+  if ((fmt === 'trpc-json' || fmt === 'trpc-superjson' || fmt === 'trpc-batch') && jsonRoot !== undefined) {
+    return buildTrpcPayloadNode(jsonRoot, 'body', 'body', 'body', [], bodyJsonTarget, ctx, Boolean(framing.trpc?.isBatch))
+  }
+  if (fmt === 'graphql-json' && jsonRoot !== undefined) return buildGraphqlJsonBody(jsonRoot, framing.graphqlJsonInlineSpans, ctx)
+  if (fmt === 'graphql-raw' && framing.graphqlRaw) return buildGraphqlRawBody(framing.graphqlRaw, ctx)
+  if (fmt === 'form-urlencoded' && framing.formEntries) return buildFormBody(framing.formEntries, ctx)
+  if ((fmt === 'multipart' || fmt === 'next-flight-multipart') && framing.multipart) {
+    return buildMultipartBody(framing.multipart, fmt === 'next-flight-multipart', ctx)
+  }
+  return null
+}
+
 function buildTreeFromFraming(
   method: string,
   pathTemplate: string | undefined,
   headers: Readonly<Record<string, string>>,
-  baseFraming: Omit<WireFramingState, 'targets'>,
+  baseFraming: FramingInput,
 ): SlotTree {
   const ctx: BuildIndexCtx = { nodes: new Map(), leaves: [], targets: new Map() }
-  const rootChildren: SlotNode[] = []
-
-  // 1. Path segment slots
-  const tplSegs = pathTemplate ? (stripLeadingMethod(pathTemplate).split('?')[0] ?? '').split('/').filter(Boolean) : []
-  if (baseFraming.pathSegments.length > 0) {
-    const pathChildren: SlotNode[] = []
-    baseFraming.pathSegments.forEach((seg, idx) => {
-      const tplMatch = tplSegs.length === baseFraming.pathSegments.length ? PARAM_TOKEN_RE.exec(tplSegs[idx] ?? '') : null
-      const paramName = tplMatch ? (tplMatch[1] ?? tplMatch[2] ?? tplMatch[3] ?? String(idx)) : undefined
-      const p = `path.${idx}`
-      const node: SlotNode = {
-        path: p,
-        name: paramName ?? String(idx),
-        location: 'path',
-        kind: 'scalar',
-        value: seg,
-        mutable: true,
-        meta: { pathSegmentIndex: idx, ...(paramName ? { paramName, isTemplateParam: true } : {}) },
-      }
-      ctx.nodes.set(p, node)
-      ctx.targets.set(p, { kind: 'path_segment', index: idx })
-      ctx.leaves.push(node)
-      pathChildren.push(node)
-    })
-    const pathNode: SlotNode = { path: 'path', name: 'path', location: 'path', kind: 'array', mutable: false, children: pathChildren }
-    ctx.nodes.set('path', pathNode)
-    rootChildren.push(pathNode)
-  }
-
-  // 2. Query parameter slots
-  if (baseFraming.queryEntries.length > 0) {
-    const queryChildren: SlotNode[] = []
-    const seenKeys = new Map<string, number>()
-    baseFraming.queryEntries.forEach((entry, idx) => {
-      const occ = seenKeys.get(entry.key) ?? 0
-      seenKeys.set(entry.key, occ + 1)
-      const basePath = joinSlotPath('query', entry.key)
-      const slotPath = occ === 0 ? basePath : `${basePath}[${occ}]`
-
-      if (entry.jsonKind === 'trpc' && entry.jsonRoot !== undefined) {
-        const isBatch = Boolean(baseFraming.trpc?.isBatch)
-        queryChildren.push(
-          buildTrpcPayloadNode(
-            entry.jsonRoot,
-            slotPath,
-            entry.key,
-            'query',
-            [],
-            jp => ({ kind: 'query_json', entryIndex: idx, jsonPath: jp }),
-            ctx,
-            isBatch,
-          ),
-        )
-        return
-      }
-      if (entry.jsonKind === 'graphql_vars' && isPlainObj(entry.jsonRoot)) {
-        queryChildren.push(
-          buildJsonSubtree(
-            entry.jsonRoot,
-            slotPath,
-            entry.key,
-            'query',
-            [],
-            jp => ({ kind: 'query_json', entryIndex: idx, jsonPath: jp }),
-            ctx,
-            { graphql: true, graphqlVariable: true },
-          ),
-        )
-        return
-      }
-      if (entry.graphqlSpans && entry.graphqlSpans.length > 0) {
-        const argChildren: SlotNode[] = []
-        entry.graphqlSpans.forEach((sp, spanIdx) => {
-          const p = `${slotPath}.arg.${sp.argPath}`
-          const leaf: SlotNode = {
-            path: p,
-            name: sp.name,
-            location: 'query',
-            kind: 'scalar',
-            value: sp.value,
-            mutable: true,
-            meta: { graphql: true, graphqlInlineArg: true },
-          }
-          ctx.nodes.set(p, leaf)
-          ctx.targets.set(p, { kind: 'query_graphql_inline_arg', entryIndex: idx, spanIndex: spanIdx })
-          ctx.leaves.push(leaf)
-          argChildren.push(leaf)
-        })
-        const qNode: SlotNode = { path: slotPath, name: entry.key, location: 'query', kind: 'object', mutable: false, children: argChildren, meta: { graphql: true } }
-        ctx.nodes.set(slotPath, qNode)
-        queryChildren.push(qNode)
-        return
-      }
-
-      const leaf: SlotNode = {
-        path: slotPath,
-        name: entry.key,
-        location: 'query',
-        kind: 'scalar',
-        value: entry.value,
-        mutable: true,
-      }
-      ctx.nodes.set(slotPath, leaf)
-      ctx.targets.set(slotPath, { kind: 'query_param', entryIndex: idx })
-      ctx.leaves.push(leaf)
-      queryChildren.push(leaf)
-    })
-    const queryNode: SlotNode = { path: 'query', name: 'query', location: 'query', kind: 'object', mutable: false, children: queryChildren }
-    ctx.nodes.set('query', queryNode)
-    rootChildren.push(queryNode)
-  }
-
-  // 3. Body slots according to detected format
-  const fmt = baseFraming.format
-  if (fmt === 'json' && baseFraming.jsonRoot !== undefined) {
-    rootChildren.push(
-      buildJsonSubtree(baseFraming.jsonRoot, 'body', 'body', 'body', [], jp => ({ kind: 'body_json', jsonPath: jp }), ctx),
-    )
-  } else if (fmt === 'next-flight-array' && baseFraming.jsonRoot !== undefined) {
-    rootChildren.push(
-      buildJsonSubtree(
-        baseFraming.jsonRoot,
-        'body',
-        'body',
-        'body',
-        [],
-        jp => ({ kind: 'body_json', jsonPath: jp }),
-        ctx,
-        { nextFlight: true },
-        { markFlightSentinels: true },
-      ),
-    )
-  } else if ((fmt === 'trpc-json' || fmt === 'trpc-superjson' || fmt === 'trpc-batch') && baseFraming.jsonRoot !== undefined) {
-    rootChildren.push(
-      buildTrpcPayloadNode(
-        baseFraming.jsonRoot,
-        'body',
-        'body',
-        'body',
-        [],
-        jp => ({ kind: 'body_json', jsonPath: jp }),
-        ctx,
-        Boolean(baseFraming.trpc?.isBatch),
-      ),
-    )
-  } else if (fmt === 'graphql-json' && baseFraming.jsonRoot !== undefined) {
-    const spansMap = baseFraming.graphqlJsonInlineSpans
-    if (Array.isArray(baseFraming.jsonRoot)) {
-      const children: SlotNode[] = []
-      baseFraming.jsonRoot.forEach((item, idx) => {
-        if (isPlainObj(item)) {
-          children.push(buildGraphqlOpNode(item, joinSlotPath('body', idx), String(idx), [idx], idx, spansMap?.get(idx) ?? [], ctx))
-        }
-      })
-      const bodyNode: SlotNode = { path: 'body', name: 'body', location: 'body', kind: 'array', mutable: false, children, meta: { graphql: true, batch: true } }
-      ctx.nodes.set('body', bodyNode)
-      ctx.targets.set('body', { kind: 'body_json', jsonPath: [] })
-      rootChildren.push(bodyNode)
-    } else if (isPlainObj(baseFraming.jsonRoot)) {
-      rootChildren.push(buildGraphqlOpNode(baseFraming.jsonRoot, 'body', 'body', [], null, spansMap?.get(0) ?? [], ctx))
-    }
-  } else if (fmt === 'graphql-raw' && baseFraming.graphqlRaw) {
-    const argChildren: SlotNode[] = []
-    baseFraming.graphqlRaw.spans.forEach((sp, spanIdx) => {
-      const p = `body.args.${sp.argPath}`
-      const leaf: SlotNode = {
-        path: p,
-        name: sp.name,
-        location: 'body',
-        kind: 'scalar',
-        value: sp.value,
-        mutable: true,
-        meta: { graphql: true, graphqlRaw: true, graphqlInlineArg: true },
-      }
-      ctx.nodes.set(p, leaf)
-      ctx.targets.set(p, { kind: 'body_graphql_raw_arg', spanIndex: spanIdx })
-      ctx.leaves.push(leaf)
-      argChildren.push(leaf)
-    })
-    const argsNode: SlotNode = { path: 'body.args', name: 'args', location: 'body', kind: 'object', mutable: false, children: argChildren, meta: { graphql: true, graphqlRaw: true } }
-    ctx.nodes.set('body.args', argsNode)
-    const bodyNode: SlotNode = { path: 'body', name: 'body', location: 'body', kind: 'object', mutable: false, children: [argsNode], meta: { graphql: true, graphqlRaw: true } }
-    ctx.nodes.set('body', bodyNode)
-    rootChildren.push(bodyNode)
-  } else if (fmt === 'form-urlencoded' && baseFraming.formEntries) {
-    const formChildren: SlotNode[] = []
-    const seenKeys = new Map<string, number>()
-    baseFraming.formEntries.forEach((entry, idx) => {
-      const occ = seenKeys.get(entry.key) ?? 0
-      seenKeys.set(entry.key, occ + 1)
-      const basePath = joinSlotPath('body', entry.key)
-      const slotPath = occ === 0 ? basePath : `${basePath}[${occ}]`
-      const leaf: SlotNode = {
-        path: slotPath,
-        name: entry.key,
-        location: 'body',
-        kind: 'scalar',
-        value: entry.value,
-        mutable: true,
-        meta: { formUrlencoded: true },
-      }
-      ctx.nodes.set(slotPath, leaf)
-      ctx.targets.set(slotPath, { kind: 'body_form', entryIndex: idx })
-      ctx.leaves.push(leaf)
-      formChildren.push(leaf)
-    })
-    const bodyNode: SlotNode = { path: 'body', name: 'body', location: 'body', kind: 'object', mutable: false, children: formChildren, meta: { formUrlencoded: true } }
-    ctx.nodes.set('body', bodyNode)
-    rootChildren.push(bodyNode)
-  } else if ((fmt === 'multipart' || fmt === 'next-flight-multipart') && baseFraming.multipart) {
-    const isFlight = fmt === 'next-flight-multipart'
-    const partChildren: SlotNode[] = []
-    const seenNames = new Map<string, number>()
-    baseFraming.multipart.parts.forEach((part, idx) => {
-      const occ = seenNames.get(part.name) ?? 0
-      seenNames.set(part.name, occ + 1)
-      const basePath = joinSlotPath('body', part.name)
-      const slotPath = occ === 0 ? basePath : `${basePath}[${occ}]`
-
-      const flightPrefixMatch = isFlight ? FLIGHT_FORM_PREFIX_RE.exec(part.name) : null
-      const basePartMeta: Record<string, unknown> = {
-        multipart: true,
-        partName: part.name,
-        ...(part.partContentType ? { partContentType: part.partContentType } : {}),
-        ...(part.filename !== undefined ? { filename: part.filename } : {}),
-        ...(isFlight ? { nextFlight: true } : {}),
-        ...(part.isFlightControl ? { flightControlPart: true } : {}),
-        ...(flightPrefixMatch ? { flightFieldPrefix: `${flightPrefixMatch[1]}_`, logicalFieldName: flightPrefixMatch[2] } : {}),
-      }
-
-      if (part.isFile) {
-        const fileNode: SlotNode = {
-          path: slotPath,
-          name: part.name,
-          location: 'body',
-          kind: 'file',
-          mutable: false,
-          meta: basePartMeta,
-        }
-        ctx.nodes.set(slotPath, fileNode)
-        partChildren.push(fileNode)
-        return
-      }
-
-      if (part.isFlightControl) {
-        const ctrlNode: SlotNode = {
-          path: slotPath,
-          name: part.name,
-          location: 'body',
-          kind: 'scalar',
-          value: part.rawBody,
-          mutable: false,
-          meta: basePartMeta,
-        }
-        ctx.nodes.set(slotPath, ctrlNode)
-        partChildren.push(ctrlNode)
-        return
-      }
-
-      if (part.jsonRoot !== undefined) {
-        partChildren.push(
-          buildJsonSubtree(
-            part.jsonRoot,
-            slotPath,
-            part.name,
-            'body',
-            [],
-            jp => ({ kind: 'body_multipart_json', partIndex: idx, jsonPath: jp }),
-            ctx,
-            basePartMeta,
-            { markFlightSentinels: isFlight },
-          ),
-        )
-        return
-      }
-
-      const leaf: SlotNode = {
-        path: slotPath,
-        name: part.name,
-        location: 'body',
-        kind: 'scalar',
-        value: part.rawBody,
-        mutable: true,
-        meta: basePartMeta,
-      }
-      ctx.nodes.set(slotPath, leaf)
-      ctx.targets.set(slotPath, { kind: 'body_multipart_text', partIndex: idx })
-      ctx.leaves.push(leaf)
-      partChildren.push(leaf)
-    })
-    const bodyNode: SlotNode = {
-      path: 'body',
-      name: 'body',
-      location: 'body',
-      kind: 'object',
-      mutable: false,
-      children: partChildren,
-      meta: { multipart: true, boundary: baseFraming.multipart.boundary, ...(isFlight ? { nextFlight: true } : {}) },
-    }
-    ctx.nodes.set('body', bodyNode)
-    rootChildren.push(bodyNode)
-  }
+  // Order matters: path, then query, then body (slot iteration order is part of the codec contract).
+  const rootChildren = [
+    buildPathSlots(pathTemplate, baseFraming, ctx),
+    buildQuerySlots(baseFraming, ctx),
+    buildBodySlots(baseFraming, ctx),
+  ].filter((n): n is SlotNode => n !== null)
 
   const root: SlotNode = {
     path: '',
@@ -1281,7 +1223,7 @@ function buildTreeFromFraming(
   const encodedPath = serializePathFromFraming(framing)
 
   return {
-    format: fmt,
+    format: baseFraming.format,
     method: method.toUpperCase(),
     path: encodedPath,
     ...(pathTemplate !== undefined ? { pathTemplate } : {}),
@@ -1331,7 +1273,7 @@ export function decodeWireEnvelope(req: WireEnvelopeInput): SlotTree {
   const pathOnly = qIdx >= 0 ? req.path.slice(0, qIdx) : req.path
   const rawQs = qIdx >= 0 ? req.path.slice(qIdx + 1) : ''
   const rawPathSegments = pathOnly.split('/').filter(Boolean)
-  const pathSegments = rawPathSegments.map(decodeUriSafe)
+  const pathSegments = rawPathSegments.map(seg => decodeComponentSafe(seg))
   const queryEntries = parseRawKvList(rawQs, false)
   const format = detectFormat(req, pathOnly, queryEntries)
 
@@ -1435,85 +1377,66 @@ export function decodeWireEnvelope(req: WireEnvelopeInput): SlotTree {
  * Pure, immutable slot patch: returns a new `SlotTree` with `slotPath` updated to `nextValue`
  * while preserving every sibling slot and all wire framing metadata.
  */
-export function patchWireSlot(tree: SlotTree, slotPath: string, nextValue: SlotValue): SlotTree {
-  const f = tree.framing
-  let target = f.targets.get(slotPath)
-
-  // Allow upserting a key onto an existing JSON object container (e.g. empty tRPC `{ json: {} }`)
-  // or appending a new field onto a form-urlencoded body.
-  if (!target) {
-    const split = splitLastSegment(slotPath)
-    if (split) {
-      const parentTarget = f.targets.get(split.parent)
-      if (parentTarget?.kind === 'body_json') {
-        const parentVal = getJsonAtPath(f.jsonRoot, parentTarget.jsonPath)
-        if (isPlainObj(parentVal)) {
-          target = { kind: 'body_json', jsonPath: [...parentTarget.jsonPath, split.key] }
-        }
-      } else if (parentTarget?.kind === 'query_json') {
-        const entry = f.queryEntries[parentTarget.entryIndex]
-        const parentVal = entry ? getJsonAtPath(entry.jsonRoot, parentTarget.jsonPath) : undefined
-        if (isPlainObj(parentVal)) {
-          target = { kind: 'query_json', entryIndex: parentTarget.entryIndex, jsonPath: [...parentTarget.jsonPath, split.key] }
-        }
-      } else if (parentTarget?.kind === 'body_multipart_json') {
-        const part = f.multipart?.parts[parentTarget.partIndex]
-        const parentVal = part ? getJsonAtPath(part.jsonRoot, parentTarget.jsonPath) : undefined
-        if (isPlainObj(parentVal)) {
-          target = { kind: 'body_multipart_json', partIndex: parentTarget.partIndex, jsonPath: [...parentTarget.jsonPath, split.key] }
-        }
-      } else if (split.parent === 'body' && f.format === 'form-urlencoded' && f.formEntries) {
-        const strVal = String(nextValue ?? '')
-        const nextFormEntries: RawKeyValueEntry[] = [
-          ...f.formEntries,
-          {
-            rawKey: encodeFormComponent(split.key),
-            key: split.key,
-            rawValue: encodeFormComponent(strVal),
-            value: strVal,
-            hasEquals: true,
-            dirty: true,
-          },
-        ]
-        return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
-          ...f,
-          formEntries: nextFormEntries,
-          bodyDirty: true,
-        })
-      }
-    }
+/**
+ * Resolve an upsert target for a slot path that does not exist yet: a new key on an existing JSON
+ * object container (e.g. empty tRPC `{ json: {} }`), or `'append_form'` for a new form-urlencoded field.
+ */
+function resolveUpsertTarget(f: WireFramingState, slotPath: string): SlotTarget | 'append_form' | undefined {
+  const split = splitLastSegment(slotPath)
+  if (!split) return undefined
+  const parentTarget = f.targets.get(split.parent)
+  if (parentTarget?.kind === 'body_json') {
+    return isPlainObj(getJsonAtPath(f.jsonRoot, parentTarget.jsonPath))
+      ? { kind: 'body_json', jsonPath: [...parentTarget.jsonPath, split.key] }
+      : undefined
   }
-
-  if (!target) {
-    throw new Error(`slot-codec: unknown or non-patchable slot path "${slotPath}" in ${tree.format} envelope`)
+  if (parentTarget?.kind === 'query_json') {
+    const entry = f.queryEntries[parentTarget.entryIndex]
+    const parentVal = entry ? getJsonAtPath(entry.jsonRoot, parentTarget.jsonPath) : undefined
+    return isPlainObj(parentVal)
+      ? { kind: 'query_json', entryIndex: parentTarget.entryIndex, jsonPath: [...parentTarget.jsonPath, split.key] }
+      : undefined
   }
-
-  if (target.kind === 'path_segment') {
-    const strVal = String(nextValue ?? '')
-    const nextSegs = [...f.pathSegments]
-    const nextRawSegs = [...f.rawPathSegments]
-    nextSegs[target.index] = strVal
-    nextRawSegs[target.index] = encodeURIComponent(strVal)
-    return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
-      ...f,
-      pathSegments: nextSegs,
-      rawPathSegments: nextRawSegs,
-      pathDirty: true,
-    })
+  if (parentTarget?.kind === 'body_multipart_json') {
+    const part = f.multipart?.parts[parentTarget.partIndex]
+    const parentVal = part ? getJsonAtPath(part.jsonRoot, parentTarget.jsonPath) : undefined
+    return isPlainObj(parentVal)
+      ? { kind: 'body_multipart_json', partIndex: parentTarget.partIndex, jsonPath: [...parentTarget.jsonPath, split.key] }
+      : undefined
   }
+  if (split.parent === 'body' && f.format === 'form-urlencoded' && f.formEntries) return 'append_form'
+  return undefined
+}
 
+function appendFormField(f: WireFramingState, slotPath: string, nextValue: SlotValue): FramingInput {
+  const key = splitLastSegment(slotPath)!.key
+  const strVal = String(nextValue ?? '')
+  const appended: RawKeyValueEntry = {
+    rawKey: encodeFormComponent(key),
+    key,
+    rawValue: encodeFormComponent(strVal),
+    value: strVal,
+    hasEquals: true,
+    dirty: true,
+  }
+  return { ...f, formEntries: [...(f.formEntries ?? []), appended], bodyDirty: true }
+}
+
+/** Splice a GraphQL literal over `span` inside `doc`, preserving every other byte of the document. */
+function spliceGraphqlLiteral(doc: string, span: GraphqlLiteralSpan, nextValue: SlotValue): string {
+  return doc.slice(0, span.start) + formatGraphqlLiteral(nextValue, span.valueKind) + doc.slice(span.end)
+}
+
+function patchQueryFraming(f: WireFramingState, target: SlotTarget, slotPath: string, nextValue: SlotValue): FramingInput | null {
+  const patchEntry = (entryIndex: number, fn: (e: RawKeyValueEntry) => RawKeyValueEntry): FramingInput => ({
+    ...f,
+    queryEntries: f.queryEntries.map((e, i) => (i === entryIndex ? { ...fn(e), hasEquals: true, dirty: true } : e)),
+    queryDirty: true,
+  })
   if (target.kind === 'query_param') {
     const strVal = String(nextValue ?? '')
-    const nextEntries = f.queryEntries.map((e, i) =>
-      i === target.entryIndex ? { ...e, value: strVal, rawValue: encodeURIComponent(strVal), hasEquals: true, dirty: true } : e,
-    )
-    return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
-      ...f,
-      queryEntries: nextEntries,
-      queryDirty: true,
-    })
+    return patchEntry(target.entryIndex, e => ({ ...e, value: strVal, rawValue: encodeURIComponent(strVal) }))
   }
-
   if (target.kind === 'query_json') {
     const orig = f.queryEntries[target.entryIndex]
     if (!orig || orig.jsonRoot === undefined) {
@@ -1521,121 +1444,102 @@ export function patchWireSlot(tree: SlotTree, slotPath: string, nextValue: SlotV
     }
     const nextJson = setJsonAtPath(orig.jsonRoot, target.jsonPath, nextValue)
     const serialized = JSON.stringify(nextJson)
-    const nextEntries = f.queryEntries.map((e, i) =>
-      i === target.entryIndex
-        ? { ...e, jsonRoot: nextJson, value: serialized, rawValue: encodeURIComponent(serialized), hasEquals: true, dirty: true }
-        : e,
-    )
-    return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
-      ...f,
-      queryEntries: nextEntries,
-      queryDirty: true,
-    })
+    return patchEntry(target.entryIndex, e => ({ ...e, jsonRoot: nextJson, value: serialized, rawValue: encodeURIComponent(serialized) }))
   }
-
   if (target.kind === 'query_graphql_inline_arg') {
     const orig = f.queryEntries[target.entryIndex]
     const span = orig?.graphqlSpans?.[target.spanIndex]
     if (!orig || !span || orig.graphqlQueryText === undefined) {
       throw new Error(`slot-codec: missing GraphQL query inline arg at "${slotPath}"`)
     }
-    const lit = formatGraphqlLiteral(nextValue, span.valueKind)
-    const nextDoc = orig.graphqlQueryText.slice(0, span.start) + lit + orig.graphqlQueryText.slice(span.end)
+    const nextDoc = spliceGraphqlLiteral(orig.graphqlQueryText, span, nextValue)
     const nextSpans = scanGraphqlInlineLiteralSpans(nextDoc)
-    const nextEntries = f.queryEntries.map((e, i) =>
-      i === target.entryIndex
-        ? { ...e, graphqlQueryText: nextDoc, graphqlSpans: nextSpans, value: nextDoc, rawValue: encodeURIComponent(nextDoc), hasEquals: true, dirty: true }
-        : e,
-    )
-    return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
-      ...f,
-      queryEntries: nextEntries,
-      queryDirty: true,
-    })
+    return patchEntry(target.entryIndex, e => ({ ...e, graphqlQueryText: nextDoc, graphqlSpans: nextSpans, value: nextDoc, rawValue: encodeURIComponent(nextDoc) }))
   }
+  return null
+}
 
+function patchMultipartFraming(f: WireFramingState, target: SlotTarget, slotPath: string, nextValue: SlotValue): FramingInput | null {
+  if (target.kind !== 'body_multipart_text' && target.kind !== 'body_multipart_json') return null
+  const mp = f.multipart
+  if (!mp) throw new Error(`slot-codec: missing multipart framing for "${slotPath}"`)
+  let patchPart: (p: MultipartPartFrame) => MultipartPartFrame
+  if (target.kind === 'body_multipart_text') {
+    const strVal = String(nextValue ?? '')
+    patchPart = p => ({ ...p, rawBody: strVal, dirty: true })
+  } else {
+    const origPart = mp.parts[target.partIndex]
+    if (!origPart || origPart.jsonRoot === undefined) {
+      throw new Error(`slot-codec: missing multipart JSON part for "${slotPath}"`)
+    }
+    const nextPartJson = setJsonAtPath(origPart.jsonRoot, target.jsonPath, nextValue)
+    patchPart = p => ({ ...p, jsonRoot: nextPartJson, rawBody: JSON.stringify(nextPartJson), dirty: true })
+  }
+  const nextParts = mp.parts.map((p, i) => (i === target.partIndex ? patchPart(p) : p))
+  return { ...f, multipart: { ...mp, parts: nextParts }, bodyDirty: true }
+}
+
+function patchBodyFraming(f: WireFramingState, target: SlotTarget, slotPath: string, nextValue: SlotValue): FramingInput {
   if (target.kind === 'body_json') {
     const nextJson = setJsonAtPath(f.jsonRoot, target.jsonPath, nextValue)
-    return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
+    return {
       ...f,
       jsonRoot: nextJson,
       ...(f.format === 'graphql-json' ? { graphqlJsonInlineSpans: computeGraphqlJsonInlineSpans(nextJson) } : {}),
       bodyDirty: true,
-    })
+    }
   }
-
   if (target.kind === 'body_form') {
     if (!f.formEntries) throw new Error(`slot-codec: missing form entries for "${slotPath}"`)
     const strVal = String(nextValue ?? '')
     const nextEntries = f.formEntries.map((e, i) =>
       i === target.entryIndex ? { ...e, value: strVal, rawValue: encodeFormComponent(strVal), hasEquals: true, dirty: true } : e,
     )
-    return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
-      ...f,
-      formEntries: nextEntries,
-      bodyDirty: true,
-    })
+    return { ...f, formEntries: nextEntries, bodyDirty: true }
   }
-
-  if (target.kind === 'body_multipart_text') {
-    if (!f.multipart) throw new Error(`slot-codec: missing multipart framing for "${slotPath}"`)
-    const strVal = String(nextValue ?? '')
-    const nextParts = f.multipart.parts.map((p, i) =>
-      i === target.partIndex ? { ...p, rawBody: strVal, dirty: true } : p,
-    )
-    return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
-      ...f,
-      multipart: { ...f.multipart, parts: nextParts },
-      bodyDirty: true,
-    })
-  }
-
-  if (target.kind === 'body_multipart_json') {
-    if (!f.multipart) throw new Error(`slot-codec: missing multipart framing for "${slotPath}"`)
-    const origPart = f.multipart.parts[target.partIndex]
-    if (!origPart || origPart.jsonRoot === undefined) {
-      throw new Error(`slot-codec: missing multipart JSON part for "${slotPath}"`)
-    }
-    const nextPartJson = setJsonAtPath(origPart.jsonRoot, target.jsonPath, nextValue)
-    const nextParts = f.multipart.parts.map((p, i) =>
-      i === target.partIndex ? { ...p, jsonRoot: nextPartJson, rawBody: JSON.stringify(nextPartJson), dirty: true } : p,
-    )
-    return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
-      ...f,
-      multipart: { ...f.multipart, parts: nextParts },
-      bodyDirty: true,
-    })
-  }
-
   if (target.kind === 'body_graphql_raw_arg') {
     const raw = f.graphqlRaw
     const span = raw?.spans[target.spanIndex]
     if (!raw || !span) throw new Error(`slot-codec: missing GraphQL raw arg span for "${slotPath}"`)
-    const lit = formatGraphqlLiteral(nextValue, span.valueKind)
-    const nextDoc = raw.document.slice(0, span.start) + lit + raw.document.slice(span.end)
-    return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
-      ...f,
-      graphqlRaw: { document: nextDoc, spans: scanGraphqlInlineLiteralSpans(nextDoc) },
-      bodyDirty: true,
-    })
+    const nextDoc = spliceGraphqlLiteral(raw.document, span, nextValue)
+    return { ...f, graphqlRaw: { document: nextDoc, spans: scanGraphqlInlineLiteralSpans(nextDoc) }, bodyDirty: true }
   }
-
-  // body_graphql_json_inline_arg
-  const spanList = f.graphqlJsonInlineSpans?.get(target.batchIndex ?? 0)
-  const span = spanList?.[target.spanIndex]
+  if (target.kind !== 'body_graphql_json_inline_arg') {
+    throw new Error(`slot-codec: unsupported body slot target "${target.kind}" at "${slotPath}"`)
+  }
+  const span = f.graphqlJsonInlineSpans?.get(target.batchIndex ?? 0)?.[target.spanIndex]
   if (!span) throw new Error(`slot-codec: missing GraphQL JSON inline arg span for "${slotPath}"`)
   const queryPath: readonly (string | number)[] = target.batchIndex !== null ? [target.batchIndex, 'query'] : ['query']
   const curQuery = getJsonAtPath(f.jsonRoot, queryPath)
   if (typeof curQuery !== 'string') throw new Error(`slot-codec: GraphQL envelope query is not a string at "${slotPath}"`)
-  const lit = formatGraphqlLiteral(nextValue, span.valueKind)
-  const nextQuery = curQuery.slice(0, span.start) + lit + curQuery.slice(span.end)
-  const nextJson = setJsonAtPath(f.jsonRoot, queryPath, nextQuery)
-  return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, {
-    ...f,
-    jsonRoot: nextJson,
-    graphqlJsonInlineSpans: computeGraphqlJsonInlineSpans(nextJson),
-    bodyDirty: true,
-  })
+  const nextJson = setJsonAtPath(f.jsonRoot, queryPath, spliceGraphqlLiteral(curQuery, span, nextValue))
+  return { ...f, jsonRoot: nextJson, graphqlJsonInlineSpans: computeGraphqlJsonInlineSpans(nextJson), bodyDirty: true }
+}
+
+function patchFramingAtTarget(f: WireFramingState, target: SlotTarget, slotPath: string, nextValue: SlotValue): FramingInput {
+  if (target.kind === 'path_segment') {
+    const strVal = String(nextValue ?? '')
+    const nextSegs = [...f.pathSegments]
+    const nextRawSegs = [...f.rawPathSegments]
+    nextSegs[target.index] = strVal
+    nextRawSegs[target.index] = encodeURIComponent(strVal)
+    return { ...f, pathSegments: nextSegs, rawPathSegments: nextRawSegs, pathDirty: true }
+  }
+  return patchQueryFraming(f, target, slotPath, nextValue)
+    ?? patchMultipartFraming(f, target, slotPath, nextValue)
+    ?? patchBodyFraming(f, target, slotPath, nextValue)
+}
+
+export function patchWireSlot(tree: SlotTree, slotPath: string, nextValue: SlotValue): SlotTree {
+  const f = tree.framing
+  const target = f.targets.get(slotPath) ?? resolveUpsertTarget(f, slotPath)
+  if (!target) {
+    throw new Error(`slot-codec: unknown or non-patchable slot path "${slotPath}" in ${tree.format} envelope`)
+  }
+  const nextFraming = target === 'append_form'
+    ? appendFormField(f, slotPath, nextValue)
+    : patchFramingAtTarget(f, target, slotPath, nextValue)
+  return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, nextFraming)
 }
 
 /**
