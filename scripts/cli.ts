@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { assetOriginForEnvironment, personaHandle } from '../src/domain.ts'
 import type { CapabilityTier, Finding, PersonaPrivilege } from '../src/domain.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
+import { armRunSeedSurface, disarmRunSeedSurface, parseSeedSurfaceLeads, type SeedSurfaceLead } from '../src/server/engine/index.ts'
 import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { assertLocalLabAllowed, getSharedLabRunner, LabRunner } from '../src/server/lab-runner.ts'
@@ -45,6 +46,10 @@ export interface CliOptions {
   /** `--no-llm`: run `Execution` with zero LLM (no model profile required): the deterministic Recall v10 matrix sweep
    *  (the sole `--no-llm` path; `KOVO_V10_MATRIX_SWEEP` only gates the agentic sweep). */
   noLlm: boolean
+  /** Dev-only stage ablation: `--seed-surface <json>` leads injected into the Lead Market at T=0 (discovery hints only). */
+  seedSurfacePath?: string
+  /** `--seed-surface-only`: run ONLY the seeded leads (no white-box pre-pass, matrix sweep, browser crawl, or hunters). */
+  seedSurfaceOnly: boolean
   help: boolean
 }
 
@@ -99,6 +104,11 @@ export function formatCliHelp(): string {
     '                             sweep (the sole --no-llm path).',
     '                             Without it a live scan requires an enabled model profile and fails fast with',
     '                             V9_MODEL_REQUIRED',
+    '  --seed-surface <json>      Dev-only stage ablation: JSON array of leads ({method, path, vulnClass, opId?, origin?,',
+    '                             notes?}) seeded into the Lead Market at T=0. Hints only: every finding still needs live',
+    '                             brokered verification + the confirmation kernel. Not with --no-llm',
+    '  --seed-surface-only        With --seed-surface: probe ONLY the seeded leads (skips white-box pre-pass, matrix sweep,',
+    '                             browser crawl, and background hunters) and finish when they settle',
     '  -h, --help                 Show this help message',
     '',
     'Exit Codes:',
@@ -134,6 +144,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       outputDir: resolve('.kovo', 'cli-run'),
       timeoutSec: 900,
       noLlm: false,
+      seedSurfaceOnly: false,
       help: true,
     }
   } else if (args[0] && !args[0].startsWith('-')) {
@@ -153,6 +164,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     outputDir: resolve('.kovo', `cli-run-${Date.now()}`),
     timeoutSec: 900,
     noLlm: false,
+    seedSurfaceOnly: false,
     help: false,
   }
 
@@ -267,6 +279,13 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       case '--no-llm':
         opts.noLlm = true
         break
+      case '--seed-surface':
+        opts.seedSurfacePath = resolve(nextValue(arg, i))
+        i++
+        break
+      case '--seed-surface-only':
+        opts.seedSurfaceOnly = true
+        break
       case '--output-dir':
         opts.outputDir = resolve(nextValue(arg, i))
         i++
@@ -290,7 +309,44 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     }
   }
 
+  if (opts.seedSurfaceOnly && !opts.seedSurfacePath) throw new Error('--seed-surface-only requires --seed-surface <json>.')
+  if (opts.seedSurfacePath && opts.noLlm) throw new Error('--seed-surface drives the agentic engine\'s Lead Market; it cannot be combined with --no-llm.')
   return opts
+}
+
+/** Max seed-surface file size (the ablation use case is 1-5 routes; `MAX_SEED_SURFACE_LEADS` bounds the parsed array). */
+export const MAX_SEED_SURFACE_FILE_BYTES = 64 * 1024
+
+/**
+ * Load + strictly validate a `--seed-surface` file before any SQLite / engine work (missing, non-regular, oversized,
+ * malformed JSON, or any invalid lead throws). Leads naming an `origin` must match an approved `--origin`.
+ */
+export function loadSeedSurfaceFile(path: string, approvedOrigins: readonly string[]): SeedSurfaceLead[] {
+  let size: number
+  try {
+    const st = statSync(path)
+    if (!st.isFile()) throw new Error('not a regular file')
+    size = st.size
+  } catch (err) {
+    throw new Error(`Invalid --seed-surface "${path}": ${err instanceof Error ? err.message : String(err)}`)
+  }
+  if (size > MAX_SEED_SURFACE_FILE_BYTES) throw new Error(`Invalid --seed-surface "${path}": file exceeds ${MAX_SEED_SURFACE_FILE_BYTES} bytes.`)
+  let raw: unknown
+  try {
+    raw = JSON.parse(readFileSync(path, 'utf8'))
+  } catch (err) {
+    throw new Error(`Invalid --seed-surface "${path}": malformed JSON (${err instanceof Error ? err.message : String(err)}).`)
+  }
+  let leads: SeedSurfaceLead[]
+  try {
+    leads = parseSeedSurfaceLeads(raw)
+  } catch (err) {
+    throw new Error(`Invalid --seed-surface "${path}": ${err instanceof Error ? err.message : String(err)}.`)
+  }
+  const approved = new Set(approvedOrigins.map(o => o.replace(/\/$/, '').toLowerCase()))
+  const outside = leads.find(l => l.origin !== undefined && !approved.has(l.origin))
+  if (outside) throw new Error(`Invalid --seed-surface "${path}": lead origin ${outside.origin} is not an approved --origin.`)
+  return leads
 }
 
 /**
@@ -666,6 +722,21 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
     return 1
   }
 
+  // Dev-only stage ablation: validate the seed surface fail-fast, before touching SQLite or booting anything.
+  let seedLeads: SeedSurfaceLead[] | null = null
+  if (opts.seedSurfacePath) {
+    if (validatedOrigins.length === 0 && !opts.localLab) {
+      console.error('[kovo] --seed-surface needs a live target to probe (--origin <url> or --local-lab).')
+      return 1
+    }
+    try {
+      seedLeads = loadSeedSurfaceFile(opts.seedSurfacePath, validatedOrigins)
+    } catch (err) {
+      console.error(`[kovo] ${err instanceof Error ? err.message : String(err)}`)
+      return 1
+    }
+  }
+
   mkdirSync(opts.outputDir, { recursive: true, mode: 0o700 })
   const dataDir = join(opts.outputDir, 'data')
   mkdirSync(dataDir, { recursive: true, mode: 0o700 })
@@ -682,6 +753,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
   const engine = new Execution(storage, {
     labRunner, deterministicOnly: opts.noLlm, runtime: cliRuntime, ...cliExecutionDurationOptions(opts),
   })
+  let seededRunId: string | null = null
 
   try {
     const environment: 'public' | 'local-lab' = opts.localLab ? 'local-lab' : 'public'
@@ -795,6 +867,11 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       workerMaxTurns: 50,
     })
 
+    if (seedLeads) {
+      armRunSeedSurface(runId, { leads: seedLeads, only: opts.seedSurfaceOnly })
+      seededRunId = runId
+    }
+
     storage.command({ requestId: randomUUID(), runId, action: 'discover', consent: true })
     const allAssetIds = storage.run(runId).candidates.map(c => c.id)
 
@@ -856,6 +933,8 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       spentUsd: cliSummarySpentUsd(finalRun),
       sarifPath: sarifOut,
       diffScopes,
+      // Stage-ablation runs are NOT full scans; the summary says so explicitly.
+      ...(seedLeads ? { seedSurface: { leads: seedLeads.length, only: opts.seedSurfaceOnly } } : {}),
     }
     writeFileSync(join(opts.outputDir, 'summary.json'), JSON.stringify(summary, null, 2) + '\n', { mode: 0o600 })
     console.log(JSON.stringify(summary))
@@ -864,6 +943,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
     console.error(`[kovo] Scan failed: ${err instanceof Error ? err.message : String(err)}`)
     return 1
   } finally {
+    if (seededRunId) disarmRunSeedSurface(seededRunId)
     await engine.stop().catch(() => undefined)
     await labRunner.stopAll().catch(() => undefined)
     // Closes the OOB relay + canary broker (listen socket, oob-relay.sqlite FD) and the owned store.
