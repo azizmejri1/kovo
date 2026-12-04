@@ -62,7 +62,7 @@ import { adoptV9RunWorldState, releaseV9RunWorldState } from './run-world-state.
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import { classifyV9VerifyRejection, type V9VerifyGap } from './verify-reject-telemetry.ts'
 import type {
-  EngineHttpRequest, EngineHttpResponse, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
+  EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
   Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture,
 } from './option7-coordinator.ts'
 import type { GridPersonaPrincipal, GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
@@ -275,7 +275,6 @@ const computeV9MaxTurnsPerBranch = (run: Run): number => { const raw = Number((r
 /** Reserve a 15s graceful shutdown margin when run duration >= 30s so Option 7 completes before external stop timers fire. */
 export const computeV9DeadlineMs = (startedAt: number, maxDurationMs: number): number => { const effective = Number.isFinite(maxDurationMs) && maxDurationMs > 0 ? maxDurationMs : 30 * 60_000; return startedAt + (effective >= 30_000 ? Math.max(10_000, effective - 15_000) : effective) }
 const CANONICAL_ROLES: readonly string[] = ['superadmin', 'owner', 'admin', 'billing', 'manager', 'editor', 'member', 'user', 'viewer', 'readonly', 'guest']
-const PUBLIC_TENANT_NAMES: ReadonlySet<string> = new Set(['', 'anon', 'anonymous', 'public', 'unresolved', 'unknown', 'none', 'null'])
 const parseCanonicalRole = (raw?: string): string | undefined => { const toks = (raw ?? '').trim().toLowerCase().split(/[^a-z0-9]+/); return CANONICAL_ROLES.find(r => toks.includes(r)) }
 function checkRunLimit(host: V9LiveSeamHost, runId: string, metrics: V9LiveMetrics, deadlineMs: number): V9TerminationReason | null {
   if (metrics.terminationReason !== 'completed') return metrics.terminationReason
