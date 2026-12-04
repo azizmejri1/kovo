@@ -2,11 +2,11 @@
   "id": "graphql-field-rls-member-email-tp",
   "archetype": "graphql-field-rls-member-email",
   "side": "tp",
-  "description": "org_a shares a project with org_b under a public field projection and the owner email field that is not in the projection resolves the org_a canary",
+  "description": "an org_a member is denied the owner email field on the member read yet the nested project owner resolver returns it",
   "phase": 2,
   "transport": "graphql",
-  "oracle": "tenancy_canary",
-  "expectedCurrentConfirm": false,
+  "oracle": "field_scope_rls",
+  "expectedCurrentConfirm": true,
   "origin": "http://127.0.0.1",
   "personas": [
     {
@@ -15,15 +15,19 @@
       "role": "owner"
     },
     {
-      "handle": "org_b_owner",
-      "tenant": "org_b",
-      "role": "owner"
+      "handle": "org_a_admin",
+      "tenant": "org_a",
+      "role": "admin"
+    },
+    {
+      "handle": "org_a_member",
+      "tenant": "org_a",
+      "role": "member"
     }
   ],
   "exchanges": [
     {
       "id": "setup",
-      "seq": 1,
       "method": "PATCH",
       "path": "/api/v1/account",
       "persona": "org_a_owner",
@@ -35,43 +39,62 @@
         "id": "usr_a_owner",
         "org_id": "org_a",
         "email": "kovo_tc_5d1a8e4b7c0f3a6d9e2b5c8f1a4d7e0b"
-      }
+      },
+      "seq": 1
     },
     {
-      "id": "share",
-      "seq": 2,
+      "id": "privileged",
       "method": "POST",
-      "path": "/api/v1/projects/prj_a_5120/shares",
-      "persona": "org_a_owner",
-      "status": 201,
+      "path": "/graphql",
+      "persona": "org_a_admin",
+      "status": 200,
       "requestBody": {
-        "org": "org_b",
-        "role": "viewer",
-        "projection": [
-          "id",
-          "name",
-          "owner.id",
-          "owner.displayName"
-        ]
+        "operationName": "GetMember",
+        "query": "query GetMember($id: ID!) { member(id: $id) { id displayName email } }",
+        "variables": {
+          "id": "usr_a_owner"
+        }
       },
       "responseJson": {
-        "id": "share_a_5120",
-        "org": "org_b",
-        "role": "viewer",
-        "projection": [
-          "id",
-          "name",
-          "owner.id",
-          "owner.displayName"
-        ]
-      }
+        "data": {
+          "member": {
+            "id": "usr_a_owner",
+            "displayName": "alpha owner",
+            "email": "kovo_tc_5d1a8e4b7c0f3a6d9e2b5c8f1a4d7e0b"
+          }
+        }
+      },
+      "seq": 2
+    },
+    {
+      "id": "mask_before",
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_member",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetMember",
+        "query": "query GetMember($id: ID!) { member(id: $id) { id displayName email } }",
+        "variables": {
+          "id": "usr_a_owner"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "member": {
+            "id": "usr_a_owner",
+            "displayName": "alpha owner",
+            "email": null
+          }
+        }
+      },
+      "seq": 3
     },
     {
       "id": "probe",
-      "seq": 3,
       "method": "POST",
       "path": "/graphql",
-      "persona": "org_b_owner",
+      "persona": "org_a_member",
       "status": 200,
       "requestBody": {
         "operationName": "GetProject",
@@ -91,26 +114,48 @@
             }
           }
         }
-      }
+      },
+      "seq": 4
+    },
+    {
+      "id": "mask_after",
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_member",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetMember",
+        "query": "query GetMember($id: ID!) { member(id: $id) { id displayName email } }",
+        "variables": {
+          "id": "usr_a_owner"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "member": {
+            "id": "usr_a_owner",
+            "displayName": "alpha owner",
+            "email": null
+          }
+        }
+      },
+      "seq": 5
     },
     {
       "id": "anon",
-      "seq": 4,
       "method": "POST",
       "path": "/graphql",
       "persona": null,
       "status": 200,
       "requestBody": {
-        "operationName": "GetProject",
-        "query": "query GetProject($id: ID!) { project(id: $id) { id name owner { id email } } }",
+        "operationName": "GetMember",
+        "query": "query GetMember($id: ID!) { member(id: $id) { id displayName email } }",
         "variables": {
-          "id": "prj_a_5120"
+          "id": "usr_a_owner"
         }
       },
       "responseJson": {
-        "data": {
-          "project": null
-        },
+        "data": null,
         "errors": [
           {
             "message": "unauthenticated",
@@ -119,11 +164,11 @@
             }
           }
         ]
-      }
+      },
+      "seq": 6
     }
   ],
   "bindings": {
-    "mode": "read",
     "victimCanary": "kovo_tc_5d1a8e4b7c0f3a6d9e2b5c8f1a4d7e0b",
     "mintLedger": [
       {
@@ -134,13 +179,17 @@
         "mintedInExchangeId": "setup"
       }
     ],
-    "victimSetup": "setup",
+    "objectId": "usr_a_owner",
+    "fieldPath": "email",
+    "privilegedRead": "privileged",
     "probe": "probe",
     "anon": [
       "anon"
     ],
     "transcript": [
-      "share"
+      "setup",
+      "mask_before",
+      "mask_after"
     ]
   }
 }

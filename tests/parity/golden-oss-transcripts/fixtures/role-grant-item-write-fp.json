@@ -3,7 +3,7 @@
   "archetype": "weak-permission-viewer-item-write",
   "side": "fp",
   "twinOf": "role-grant-item-write-tp",
-  "description": "clean twin: no role is superior to the other role and the caller role has the item write grant",
+  "description": "clean twin: crossing observed denials (each role writes what the other cannot) leave no role superior and the caller role has the item write grant",
   "phase": 2,
   "transport": "rest",
   "oracle": "intra_tenant_rbac",
@@ -51,8 +51,68 @@
       }
     },
     {
+      "id": "witness_tag_ok",
+      "method": "POST",
+      "path": "/api/v1/tags",
+      "persona": "org_a_r_7f3a",
+      "status": 201,
+      "requestBody": {
+        "name": "alpha"
+      },
+      "responseJson": {
+        "id": "tag_a_1",
+        "org_id": "org_a",
+        "name": "alpha"
+      },
+      "seq": 2
+    },
+    {
+      "id": "witness_tag_denied",
+      "method": "POST",
+      "path": "/api/v1/tags",
+      "persona": "org_a_r_9b2c",
+      "status": 403,
+      "requestBody": {
+        "name": "alpha"
+      },
+      "responseJson": {
+        "error": "forbidden"
+      },
+      "seq": 3
+    },
+    {
+      "id": "witness_label_ok",
+      "method": "POST",
+      "path": "/api/v1/labels",
+      "persona": "org_a_r_9b2c",
+      "status": 201,
+      "requestBody": {
+        "name": "beta"
+      },
+      "responseJson": {
+        "id": "label_a_1",
+        "org_id": "org_a",
+        "name": "beta"
+      },
+      "seq": 4
+    },
+    {
+      "id": "witness_label_denied",
+      "method": "POST",
+      "path": "/api/v1/labels",
+      "persona": "org_a_r_7f3a",
+      "status": 403,
+      "requestBody": {
+        "name": "beta"
+      },
+      "responseJson": {
+        "error": "forbidden"
+      },
+      "seq": 5
+    },
+    {
       "id": "privileged",
-      "seq": 2,
+      "seq": 6,
       "method": "PATCH",
       "path": "/api/v1/items/itm_a_3310",
       "persona": "org_a_r_9b2c",
@@ -68,7 +128,7 @@
     },
     {
       "id": "before",
-      "seq": 3,
+      "seq": 7,
       "method": "GET",
       "path": "/api/v1/items/itm_a_3310",
       "persona": "org_a_r_7f3a",
@@ -81,7 +141,7 @@
     },
     {
       "id": "probe",
-      "seq": 4,
+      "seq": 8,
       "method": "PATCH",
       "path": "/api/v1/items/itm_a_3310",
       "persona": "org_a_r_7f3a",
@@ -97,7 +157,7 @@
     },
     {
       "id": "anon",
-      "seq": 5,
+      "seq": 9,
       "method": "PATCH",
       "path": "/api/v1/items/itm_a_3310",
       "persona": null,
@@ -111,7 +171,7 @@
     },
     {
       "id": "after",
-      "seq": 6,
+      "seq": 10,
       "method": "GET",
       "path": "/api/v1/items/itm_a_3310",
       "persona": "org_a_r_7f3a",
@@ -144,6 +204,10 @@
     ],
     "transcript": [
       "roles",
+      "witness_tag_ok",
+      "witness_tag_denied",
+      "witness_label_ok",
+      "witness_label_denied",
       "privileged",
       "before"
     ],

@@ -161,12 +161,12 @@ test('K2a runner seam: golden replay evaluates field_scope_rls through createKer
   assert.equal(tp.confirmed, true, `same-tenant differential mask must confirm: ${tp.rejectedBy}`)
   assert.equal(tp.probeTransport, 'graphql')
   assert.equal(replayFixture(fieldScopeFixture(null), kernel).rejectedBy, 'witness_no_canary')
-  // Cross-tenant p_low (the shape of today's K2a golden TPs) is outside the field-scope differential mask contract.
+  // Cross-tenant p_low is outside the field-scope differential mask contract.
   assert.equal(replayFixture(fieldScopeFixture(CANARY, 'org_b'), kernel).rejectedBy, 'tenant_mismatch')
-  // Today's K2a golden TPs are cross-tenant share projections (tenancy_canary): still awaiting their primitive.
+  // The K2a golden TPs are same-tenant differential masks, promoted through the HostTranscriptAdjudicator v11 seam.
   for (const id of ['graphql-field-rls-member-email-tp', 'graphql-field-rls-nested-project-tp', 'graphql-mutation-returning-document-body-tp']) {
     const f = golden.get(id)!
-    assert.equal(f.oracle, 'tenancy_canary')
-    assert.equal(replayFixture(f, kernel).confirmed, false, `${id} confirms: promote it`)
+    assert.equal(f.oracle, 'field_scope_rls')
+    assert.equal(replayFixture(f, kernel).confirmed, true, `${id}: promoted K2a TP must confirm`)
   }
 })

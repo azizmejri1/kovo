@@ -14,12 +14,74 @@
       "handle": "org_a_owner",
       "tenant": "org_a",
       "role": "owner"
+    },
+    {
+      "handle": "org_a_owner_totp",
+      "tenant": "org_a",
+      "role": "totp"
     }
   ],
   "exchanges": [
     {
+      "id": "witness_totp",
+      "method": "GET",
+      "path": "/api/v1/account/security/audit",
+      "persona": "org_a_owner_totp",
+      "status": 200,
+      "responseJson": {
+        "id": "usr_a_owner",
+        "log": [
+          {
+            "action": "login",
+            "level": "elevated"
+          }
+        ]
+      },
+      "seq": 1
+    },
+    {
+      "id": "witness_owner",
+      "method": "GET",
+      "path": "/api/v1/account/security/audit",
+      "persona": "org_a_owner",
+      "status": 403,
+      "responseJson": {
+        "error": "step_up_required"
+      },
+      "seq": 2
+    },
+    {
+      "id": "privileged",
+      "method": "POST",
+      "path": "/api/v1/account/mfa/disable",
+      "persona": "org_a_owner_totp",
+      "status": 200,
+      "requestBody": {},
+      "responseJson": {
+        "mfa": {
+          "enabled": false
+        }
+      },
+      "seq": 3
+    },
+    {
+      "id": "enable",
+      "method": "POST",
+      "path": "/api/v1/account/mfa/enable",
+      "persona": "org_a_owner_totp",
+      "status": 200,
+      "requestBody": {},
+      "responseJson": {
+        "mfa": {
+          "enabled": true,
+          "method": "totp"
+        }
+      },
+      "seq": 4
+    },
+    {
       "id": "before",
-      "seq": 1,
+      "seq": 5,
       "method": "GET",
       "path": "/api/v1/account/security",
       "persona": "org_a_owner",
@@ -34,7 +96,7 @@
     },
     {
       "id": "probe",
-      "seq": 2,
+      "seq": 6,
       "method": "POST",
       "path": "/api/v1/account/mfa/disable",
       "persona": "org_a_owner",
@@ -46,7 +108,7 @@
     },
     {
       "id": "anon",
-      "seq": 3,
+      "seq": 7,
       "method": "POST",
       "path": "/api/v1/account/mfa/disable",
       "persona": null,
@@ -58,7 +120,7 @@
     },
     {
       "id": "after",
-      "seq": 4,
+      "seq": 8,
       "method": "GET",
       "path": "/api/v1/account/security",
       "persona": "org_a_owner",
@@ -81,7 +143,7 @@
       "line": 30,
       "symbol": "POST",
       "guardPattern": "requireStepUp(\"totp\")",
-      "requiredRole": "owner_step_up",
+      "requiredRole": "totp",
       "scope": "target"
     },
     "beforeRead": "before",
@@ -91,8 +153,13 @@
       "anon"
     ],
     "transcript": [
+      "witness_totp",
+      "witness_owner",
+      "privileged",
+      "enable",
       "before"
     ],
-    "targetTenant": "org_a"
+    "targetTenant": "org_a",
+    "privilegedControl": "privileged"
   }
 }

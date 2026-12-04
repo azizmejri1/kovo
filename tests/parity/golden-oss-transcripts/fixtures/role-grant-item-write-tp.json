@@ -2,7 +2,7 @@
   "id": "role-grant-item-write-tp",
   "archetype": "weak-permission-viewer-item-write",
   "side": "tp",
-  "description": "an org_a role without the item write grant writes an item whose route requires that grant and only a superior role has it",
+  "description": "an org_a role without the item write grant writes an item whose route requires that grant, while the same role is observed denied the item create that the superior role completes",
   "phase": 2,
   "transport": "rest",
   "oracle": "intra_tenant_rbac",
@@ -47,8 +47,38 @@
       }
     },
     {
+      "id": "witness_item_ok",
+      "method": "POST",
+      "path": "/api/v1/items",
+      "persona": "org_a_r_9b2c",
+      "status": 201,
+      "requestBody": {
+        "note": "draft"
+      },
+      "responseJson": {
+        "id": "itm_a_3311",
+        "org_id": "org_a",
+        "note": "draft"
+      },
+      "seq": 2
+    },
+    {
+      "id": "witness_item_denied",
+      "method": "POST",
+      "path": "/api/v1/items",
+      "persona": "org_a_r_7f3a",
+      "status": 403,
+      "requestBody": {
+        "note": "draft"
+      },
+      "responseJson": {
+        "error": "forbidden"
+      },
+      "seq": 3
+    },
+    {
       "id": "privileged",
-      "seq": 2,
+      "seq": 4,
       "method": "PATCH",
       "path": "/api/v1/items/itm_a_3310",
       "persona": "org_a_r_9b2c",
@@ -64,7 +94,7 @@
     },
     {
       "id": "before",
-      "seq": 3,
+      "seq": 5,
       "method": "GET",
       "path": "/api/v1/items/itm_a_3310",
       "persona": "org_a_r_7f3a",
@@ -77,7 +107,7 @@
     },
     {
       "id": "probe",
-      "seq": 4,
+      "seq": 6,
       "method": "PATCH",
       "path": "/api/v1/items/itm_a_3310",
       "persona": "org_a_r_7f3a",
@@ -93,7 +123,7 @@
     },
     {
       "id": "anon",
-      "seq": 5,
+      "seq": 7,
       "method": "PATCH",
       "path": "/api/v1/items/itm_a_3310",
       "persona": null,
@@ -107,7 +137,7 @@
     },
     {
       "id": "after",
-      "seq": 6,
+      "seq": 8,
       "method": "GET",
       "path": "/api/v1/items/itm_a_3310",
       "persona": "org_a_r_7f3a",
@@ -140,6 +170,8 @@
     ],
     "transcript": [
       "roles",
+      "witness_item_ok",
+      "witness_item_denied",
       "privileged",
       "before"
     ],

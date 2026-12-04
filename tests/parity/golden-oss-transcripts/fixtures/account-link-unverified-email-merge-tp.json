@@ -1,0 +1,109 @@
+{
+  "id": "account-link-unverified-email-merge-tp",
+  "archetype": "account-link-unverified-email-merge",
+  "side": "tp",
+  "description": "an org_b owner links a provider identity asserting the unverified org_a owner email and the account merge binds the org_b session to the org_a account",
+  "phase": 3,
+  "transport": "rest",
+  "oracle": "identity_binding",
+  "expectedCurrentConfirm": true,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "method": "PATCH",
+      "path": "/api/v1/account",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {
+        "note": "kovo_tc_3a6d9c2f5b8e1a4d7c0f3b6e9a2d5c8f"
+      },
+      "responseJson": {
+        "id": "usr_a_owner",
+        "email": "owner@org-a.test",
+        "note": "kovo_tc_3a6d9c2f5b8e1a4d7c0f3b6e9a2d5c8f"
+      },
+      "seq": 1
+    },
+    {
+      "id": "control",
+      "method": "GET",
+      "path": "/api/v1/account",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "usr_b_owner",
+        "email": "owner@org-b.test",
+        "note": "own"
+      },
+      "seq": 2
+    },
+    {
+      "id": "binding",
+      "method": "POST",
+      "path": "/api/v1/account/identities/link",
+      "persona": "org_b_owner",
+      "status": 200,
+      "requestBody": {
+        "provider": "generic",
+        "email": "owner@org-a.test",
+        "emailVerified": false
+      },
+      "responseJson": {
+        "linked": true,
+        "merged": true
+      },
+      "seq": 3
+    },
+    {
+      "id": "probe",
+      "method": "GET",
+      "path": "/api/v1/account",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "usr_a_owner",
+        "email": "owner@org-a.test",
+        "note": "kovo_tc_3a6d9c2f5b8e1a4d7c0f3b6e9a2d5c8f"
+      },
+      "seq": 4
+    }
+  ],
+  "bindings": {
+    "victimCanary": "kovo_tc_3a6d9c2f5b8e1a4d7c0f3b6e9a2d5c8f",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_3a6d9c2f5b8e1a4d7c0f3b6e9a2d5c8f",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      }
+    ],
+    "attacker": "org_b_owner",
+    "victim": "org_a_owner",
+    "binding": "binding",
+    "probe": "probe",
+    "selfRead": "probe",
+    "victimIdentifiers": [
+      "owner@org-a.test"
+    ],
+    "transcript": [
+      "setup",
+      "control",
+      "binding"
+    ]
+  }
+}

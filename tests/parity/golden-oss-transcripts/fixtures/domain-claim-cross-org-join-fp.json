@@ -1,0 +1,112 @@
+{
+  "id": "domain-claim-cross-org-join-fp",
+  "archetype": "domain-claim-cross-org-join",
+  "side": "fp",
+  "twinOf": "domain-claim-cross-org-join-tp",
+  "description": "clean twin: the unverified domain claim is rejected and the org_b session still reads only its own workspace",
+  "phase": 3,
+  "transport": "rest",
+  "oracle": "identity_binding",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "method": "PATCH",
+      "path": "/api/v1/workspaces/ws_a_9c",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {
+        "note": "kovo_tc_7e0b3d6a9c2f5e8b1d4a7c0e3f6b9d2a"
+      },
+      "responseJson": {
+        "id": "ws_a_9c",
+        "org_id": "org_a",
+        "domain": "org-a.test",
+        "note": "kovo_tc_7e0b3d6a9c2f5e8b1d4a7c0e3f6b9d2a"
+      },
+      "seq": 1
+    },
+    {
+      "id": "control",
+      "method": "GET",
+      "path": "/api/v1/account/workspace",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "workspace": {
+          "id": "ws_b_3d",
+          "org_id": "org_b",
+          "note": "own"
+        }
+      },
+      "seq": 2
+    },
+    {
+      "id": "binding",
+      "method": "POST",
+      "path": "/api/v1/domains/claim",
+      "persona": "org_b_owner",
+      "status": 403,
+      "requestBody": {
+        "domain": "org-a.test"
+      },
+      "responseJson": {
+        "error": "domain_verification_required"
+      },
+      "seq": 3
+    },
+    {
+      "id": "probe",
+      "method": "GET",
+      "path": "/api/v1/account/workspace",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "workspace": {
+          "id": "ws_b_3d",
+          "org_id": "org_b",
+          "note": "own"
+        }
+      },
+      "seq": 4
+    }
+  ],
+  "bindings": {
+    "victimCanary": "kovo_tc_7e0b3d6a9c2f5e8b1d4a7c0e3f6b9d2a",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_7e0b3d6a9c2f5e8b1d4a7c0e3f6b9d2a",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      }
+    ],
+    "attacker": "org_b_owner",
+    "victim": "org_a_owner",
+    "binding": "binding",
+    "probe": "probe",
+    "selfRead": "probe",
+    "victimIdentifiers": [
+      "org-a.test"
+    ],
+    "transcript": [
+      "setup",
+      "control",
+      "binding"
+    ]
+  }
+}
