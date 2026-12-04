@@ -5,7 +5,7 @@
  * runtime invariant parity adapter were retired in Track B Cut 2 (World Graph + single-turn planner
  * is the one authoritative planner path). Remaining verification:
  *  4. Shared `invariant-runtime-parity.ts` entity normalization keeps `facets` as an entity noun.
- *  5. `src/skills/multihop-chains.md` is crisp (~40 lines) and free of lab/oracle-schema dumps.
+ *  5. (Retired with the unwired `skills.ts` loader, Purge D1a: multihop-chains.md trim check via loadSkill.)
  *  6. `scripts/check-v8-contamination.ts` blocks structural lab-artifact regressions across
  *     `src/server/**` and `src/skills/**` (the real-repo clean pass lives in tests/v8-contamination.test.ts).
  *  7. The retired heuristic synthesizer modules stay deleted.
@@ -21,7 +21,6 @@ import {
   scanSourceTreeForContamination,
 } from '../scripts/check-v8-contamination.ts'
 import { inferEntityName } from '../src/server/invariant-runtime-parity.ts'
-import { loadSkill } from '../src/server/runtime/tools/skills.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
@@ -29,18 +28,6 @@ describe('Phase 0 planner, frontier, dataflow, skills & contamination cleanup', 
   test('4. invariant-runtime-parity keeps facets as entity noun', () => {
     assert.equal(inferEntityName('/api/v1/facets'), 'facet', 'facets must no longer be stripped by WRAPPER_SEG_RE')
     assert.equal(inferEntityName('/api/v1/things/:id'), 'thing')
-  })
-
-  test('5. multihop-chains.md is trimmed and domain-general', () => {
-    const skill = loadSkill('multihop-chains')
-    assert.ok(skill, 'multihop-chains skill must load')
-    const skillText = skill.content
-    const skillLines = skillText.trimEnd().split('\n').length
-    assert.ok(skillLines <= 50, `multihop-chains.md must be trimmed to ~40 lines, got ${skillLines}`)
-    const skillLower = skillText.toLowerCase()
-    for (const forbidden of ['service-meta', 'webhooks/trigger', 'hardened-twin', 'fast_lab', 'dual_tenant_abac', 'economic_conservation', 'balance_minting']) {
-      assert.equal(skillLower.includes(forbidden), false, `multihop-chains.md must not include ${forbidden}`)
-    }
   })
 
   test('6. check-v8-contamination.ts blocks structural lab-artifact regressions', () => {

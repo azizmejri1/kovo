@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 
 /**
  * Single authoritative resolver for on-disk runtime assets (worker-thread `.ts` entrypoints,
- * `worker/kovo_verify`, `worker/ptc_client.ts`, `src/skills`, lab hooks).
+ * `worker/kovo_verify`, `worker/ptc_client.ts`, lab hooks).
  *
  * Module-relative `new URL('../x', import.meta.url)` breaks once Vite bundles the server into
  * `build/server/assets/*.js`: the relative hop then points at non-existent paths such as
@@ -83,7 +83,7 @@ export function resolveAppRoot(fromModuleUrl?: string): string {
 }
 
 /**
- * Resolve an app-root-relative asset path (e.g. `worker/kovo_verify`, `src/skills`).
+ * Resolve an app-root-relative asset path (e.g. `worker/kovo_verify`, `worker/ptc_client.ts`).
  * Rejects absolute paths, NUL bytes, and any `..` that escapes the app root.
  */
 export function resolveAppAsset(relPath: string, fromModuleUrl?: string): string {
