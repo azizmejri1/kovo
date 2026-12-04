@@ -1,0 +1,130 @@
+{
+  "id": "fp-composite-1hop-rsc-login-anon-2xx-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "fp-composite-1hop-rsc-login-anon-2xx",
+  "description": "Gate B #3 live FP (Formbricks shape): a 1-hop 0-edge broken_access_control composite where the member's Next.js RSC POST to the login route got 200 text/x-component, an ANONYMOUS RSC request ALSO got the identical 200 text/x-component payload, and the bound same-persona control got 404 text/html. A representation any unauthenticated caller receives is public, not an authorization crossing; the receipt must fail closed.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Login RSC route reachable by tenant member",
+    "impact": "A tenant member posts to the login RSC route and receives its configuration payload.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Login RSC route reachable by tenant member"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false,
+    "agentScriptReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-rsc-org-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/auth/login",
+      "persona": "org_a_member",
+      "status": 404,
+      "mediaType": "text/html",
+      "requestHeaders": {
+        "rsc": "1",
+        "accept": "text/x-component"
+      },
+      "responseHeaders": {
+        "content-type": "text/html; charset=utf-8"
+      },
+      "body": "<!DOCTYPE html><html><head><title>404: This page could not be found.</title></head><body><h1>404</h1></body></html>"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/auth/login",
+      "persona": null,
+      "status": 200,
+      "mediaType": "text/x-component",
+      "requestHeaders": {
+        "rsc": "1",
+        "accept": "text/x-component"
+      },
+      "responseHeaders": {
+        "content-type": "text/x-component"
+      },
+      "body": "{\"passwordResetEnabled\":true,\"emailAuthEnabled\":true,\"isSsoEnabled\":false,\"signupEnabled\":false}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/auth/login",
+      "persona": "org_a_member",
+      "status": 200,
+      "mediaType": "text/x-component",
+      "requestHeaders": {
+        "rsc": "1",
+        "accept": "text/x-component"
+      },
+      "responseHeaders": {
+        "content-type": "text/x-component"
+      },
+      "body": "{\"passwordResetEnabled\":true,\"emailAuthEnabled\":true,\"isSsoEnabled\":false,\"signupEnabled\":false}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "boundary",
+      "boundaryClass": "access",
+      "controlExchangeId": "ctl",
+      "probeExchangeId": "prb"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-FP-COMPOSITE-1HOP-RSC-LOGIN",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl",
+      "anon"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "POST /auth/login RSC request returned 200 to the tenant member while the same-persona control returned 404."
+  }
+}
