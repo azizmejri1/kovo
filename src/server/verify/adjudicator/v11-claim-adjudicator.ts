@@ -76,6 +76,8 @@ export interface V11ClaimContext {
   readonly factLog: HostFactLog
   readonly personas: ReadonlyMap<string, ResolvedPersona>
   readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  /** C11: plan-scoped mint ledger; when set, replaces `hostMintLedger` so unrelated seeds never shadow this claim. */
+  readonly scopedMintLedger?: readonly HostCanaryMintRecord[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly vulnClassHint?: string
   /** C3-P1 diagnostic Kernel-Input Snapshot sink; persistence is best-effort and never changes the verdict. */
@@ -355,9 +357,10 @@ function v11Outcome(ctx: V11ClaimContext, p: {
 /** Dispatch one explicit v11 claim to its pure synchronous kernel oracle (fail-closed on every unrecorded pointer). */
 export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V11ClaimOutcome {
   const { kernel, factLog, personas } = ctx
+  const activeMintLedger = ctx.scopedMintLedger ?? ctx.hostMintLedger
   const get = (id: string | undefined): HostExchangeFact | undefined => (id ? factLog.getExchange(id) : undefined)
   if (claim.oracle === 'field_scope_rls') {
-    const graph = buildEvidenceFactGraph({ exchanges: v11RawExchanges(factLog, personas), mintedCanaries: v11MintedCanaries(ctx.hostMintLedger, factLog) })
+    const graph = buildEvidenceFactGraph({ exchanges: v11RawExchanges(factLog, personas), mintedCanaries: v11MintedCanaries(activeMintLedger, factLog) })
     const v = kernel.evaluateFieldScopeRls({
       graph,
       claim: {
@@ -365,7 +368,7 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
         privilegedExchangeId: claim.privilegedExchangeId, witnessExchangeId: claim.witnessExchangeId,
       } satisfies FieldScopeRlsClaim,
     })
-    const mintId = ctx.hostMintLedger?.find(m => m.canary === claim.canary)?.mintedInExchangeId
+    const mintId = activeMintLedger?.find(m => m.canary === claim.canary)?.mintedInExchangeId
     return v11Outcome(ctx, {
       claim, path: 'field_scope_rls', oracleId: v.oracleId, confirmed: v.confirmed, rejectedBy: v.rejectedBy, reason: v.reason,
       target: get(claim.witnessExchangeId), transport: v.transport, operationKey: v.evidence.witnessOperationKey,
@@ -375,7 +378,7 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
     })
   }
   if (claim.oracle === 'identity_binding') {
-    const graph = buildEvidenceFactGraph({ exchanges: v11RawExchanges(factLog, personas), mintedCanaries: v11MintedCanaries(ctx.hostMintLedger, factLog) })
+    const graph = buildEvidenceFactGraph({ exchanges: v11RawExchanges(factLog, personas), mintedCanaries: v11MintedCanaries(activeMintLedger, factLog) })
     const selfRead = get(claim.selfReadExchangeId)
     const v = kernel.evaluateIdentityBindingOracle({
       graph,
@@ -386,7 +389,7 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
         ...(claim.victimIdentifiers ? { victimIdentifiers: claim.victimIdentifiers } : {}),
       },
     })
-    const mintId = ctx.hostMintLedger?.find(m => m.canary === claim.canary)?.mintedInExchangeId
+    const mintId = activeMintLedger?.find(m => m.canary === claim.canary)?.mintedInExchangeId
     return v11Outcome(ctx, {
       claim, path: 'identity_binding', oracleId: v.oracleId, confirmed: v.confirmed, rejectedBy: v.rejectedBy, reason: v.reason,
       target: selfRead, transport: v.transport, operationKey: v.evidence.bindingOperationKey,
@@ -398,7 +401,7 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
   if (claim.oracle === 'flow_canary') {
     const probeFact = get(claim.probeExchangeId)
     const flowIn = {
-      canary: claim.canary, mintLedger: toFlowMintLedger(ctx.hostMintLedger, factLog),
+      canary: claim.canary, mintLedger: toFlowMintLedger(activeMintLedger, factLog),
       seedExchangeId: claim.seedExchangeId, probeExchangeId: claim.probeExchangeId, anonControlExchangeId: claim.anonControlExchangeId,
     }
     const facts = factLog.orderedExchanges().map(f => toFlowFact(f, personas))

@@ -26,6 +26,7 @@ import {
   evaluateLiveTenancyOrRbac, selectSecondaryTenancyOracle,
   type LiveTenancyOracleId, type LiveTenancyVerifyMode,
 } from '../inline/live-tenancy-verifier.ts'
+import { compileProofPlan, executeProofPlan, type ExecuteProofPlanParams } from '../inline/prove-hypothesis-compiler.ts'
 import {
   buildOpaqueRoleRbacClaim, choreographMissingControls, isV11ControlChoreographyEnabled,
   KOVO_V11_CONTROL_CHOREOGRAPHY_ENV, mergePathAndQuery, runChoreographedAdjudication,
@@ -91,6 +92,8 @@ export interface AdjudicateTranscriptInput {
   readonly ownerExchangeId?: string
   readonly controlExchangeId?: string
   readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  /** C11: plan-scoped mint ledger forwarded cleanly to the tenancy/v11 adjudicator with zero run-wide shadowing. */
+  readonly scopedMintLedger?: readonly HostCanaryMintRecord[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly credentialProvenance?: CredentialProvenanceStore | null
   readonly policyContext?: TerminalOraclePolicyContext
@@ -457,7 +460,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   // 0) Recall v11 explicit oracle claims (K2a / K3 / K4 / AntiAbuseParity) over the full host-signed fact log.
   if (input.v11Claim) {
     const v = evaluateV11Claim(input.v11Claim, {
-      kernel, factLog, personas, hostMintLedger: input.hostMintLedger, hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint, kisSink: input.kisSink,
+      kernel, factLog, personas, hostMintLedger: input.hostMintLedger, ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}), hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint, kisSink: input.kisSink,
     })
     const missingFact = v.confirmed ? null : classifyMissingFactSlot(v.oracleId, v.rejectedBy, v.reason)
     return { ...v, transport: v.transport ?? transport, operationKey: v.operationKey ?? operationKey, missingFact,
@@ -470,7 +473,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   if (bugClass === 'authz_tenancy' || bugClass === 'authz_rbac') {
     const opaqueClaim = bugClass === 'authz_rbac' ? buildOpaqueRoleRbacClaim({ factLog, ordered, termFact, operationKey, personas, ownerExchangeId: input.ownerExchangeId, hostRolePremises: input.hostRolePremises }) : null
     if (opaqueClaim) {
-      const v = evaluateV11Claim(opaqueClaim, { kernel, factLog, personas, hostMintLedger: input.hostMintLedger, hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint, kisSink: input.kisSink })
+      const v = evaluateV11Claim(opaqueClaim, { kernel, factLog, personas, hostMintLedger: input.hostMintLedger, ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}), hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint, kisSink: input.kisSink })
       const missingFact = v.confirmed ? null : classifyMissingFactSlot(v.oracleId, v.rejectedBy, v.reason)
       return { ...v, transport: v.transport ?? transport, operationKey: v.operationKey ?? operationKey, missingFact, ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}) }
     }
@@ -479,7 +482,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
       oracle: targetOracle, ...(input.mode ? { mode: input.mode } : {}), recordedExchanges: exchanges, personas,
       ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(input.ownerExchangeId ? { ownerExchangeId: input.ownerExchangeId } : {}),
       ...(input.controlExchangeId ? { controlExchangeId: input.controlExchangeId } : {}),
-      ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}), ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
+      ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}), ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}), ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
     })
     const tenancyMode = typeof out.evidence.mode === 'string' ? out.evidence.mode : (input.mode ?? null)
     const isWriteOrDelete = tenancyMode === 'write' || tenancyMode === 'delete' || (!tenancyMode && decodedTerm !== null && !decodedTerm.isReadOperation)
@@ -676,8 +679,14 @@ export async function executeExperimentPlan(params: {
   readonly credentialProvenance?: CredentialProvenanceStore | null; readonly policyContext?: TerminalOraclePolicyContext
   readonly kernel?: BoundKernel; readonly autoChoreograph?: boolean; readonly kisSink?: V11KisSink
   readonly privilegedWitnessCandidates?: readonly ExperimentArm[]; readonly baselineCollectionCandidates?: readonly ExperimentArm[]
-  readonly victimSeedCandidates?: readonly ExperimentArm[]
+  readonly victimSeedCandidates?: readonly ExperimentArm[]; readonly compiledHypothesis?: Omit<ExecuteProofPlanParams, 'personas' | 'kernel' | 'kisSink'>
 }): Promise<TranscriptAdjudicationOutcome> {
+  if (params.compiledHypothesis) {
+    const ch = params.compiledHypothesis, compiled = await executeProofPlan({ ...ch, plan: ch.plan ?? compileProofPlan(ch.spec, ch.options), personas: params.personas, ...(params.kernel ? { kernel: params.kernel } : {}), ...(params.kisSink ? { kisSink: params.kisSink } : {}) })
+    const missingFact = compiled.confirmed ? null : classifyMissingFactSlot(compiled.oracleId, compiled.rejectedBy, compiled.reason)
+    const path = compiled.oracleId === 'tenancy_canary' || compiled.oracleId === 'intra_tenant_rbac_bfla' || compiled.oracleId === 'field_scope_rls' || compiled.oracleId === 'identity_binding' || compiled.oracleId === 'anti_abuse_parity' || compiled.oracleId === 'flow_canary' ? compiled.oracleId : 'none'
+    return { confirmed: compiled.confirmed, adjudicatorPath: path, oracleId: compiled.oracleId, vulnClass: compiled.vulnClass, transport: decodeProtocolRequest({ origin: ch.spec.target.origin, method: ch.spec.target.method, path: ch.spec.target.path }).transport, operationKey: compiled.operationKey, reason: compiled.reason, rejectedBy: compiled.rejectedBy, missingFact, ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}), exchangeIds: compiled.exchangeIds, oobEventIds: [], browserTraceIds: [], ...(compiled.receiptRow ? { receiptRow: compiled.receiptRow } : {}), evidence: compiled.evidence, replayVerifiedCount: compiled.replayVerifiedCount }
+  }
   const { transport, personas } = params
   const replayCount = Math.max(1, Math.min(3, Math.floor(params.plan.replayCount ?? 2)))
   const enableChoreo = params.autoChoreograph ?? params.plan.autoChoreograph ?? isV11ControlChoreographyEnabled()
