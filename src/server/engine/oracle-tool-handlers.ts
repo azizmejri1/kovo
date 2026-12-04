@@ -15,11 +15,17 @@ import type { DeclarativeReplaySpec } from '../../replay-spec.ts'
 import type { Grant } from '../boundary/transport/broker.ts'
 import { getOrCreatePrincipalCustodyStore } from '../boundary/custody/principal.ts'
 import { redact, type NamedSecret } from '../redact.ts'
-import { resolveVerifyScriptSubmissionCap, type VerifyScriptCapSource } from '../run-safety-budgets.ts'
+import { resolveVerifyScriptSubmissionCap } from '../run-safety-budgets.ts'
 import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
 import type { AgentScriptProofRecord, Assignment, Run } from '../store.ts'
+import {
+  adjudicateTranscript, executeExperimentPlan,
+  type ExperimentPlan, type TranscriptAdjudicationOutcome,
+} from '../verify/adjudicator/transcript-adjudicator.ts'
+import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
+import type { HostCanaryMintRecord, IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 import { agentProofAttribution, serializeCompositeProofReceiptRow } from '../verify/inline/exec-verify.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof, type AgentScriptProofResult } from '../verify/script/agent-script-proof.ts'
 import { resolveScopedBrowserDriverForVerify } from '../verify/script/verify-support.ts'
@@ -33,7 +39,7 @@ import { classifyV9VerifyRejection, type V9VerifyRejectCodes } from './verify-re
 import type { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import { v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant } from './verify-persona-scope.ts'
 
-export const MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN = 16
+// Retired arbitrary per-run script cap (`VERIFY_SCRIPT_CAP_REACHED`); only operator run budgets + identical-script loop detection apply.
 
 export interface MintCanaryArgs {
   readonly label?: string
@@ -125,12 +131,12 @@ export interface SubmitVerifyScriptOutcome {
 }
 
 const SUBMIT_SCRIPT_USAGE_HINT =
-  "Use `const ch = ctx.chain('id', '<vuln_class>')` (BOTH args required), `ch.control(...)`, `ch.step(...)`, `await ch.prove({ control, terminalExchange, claimedImpact })` (or `ctx.prove_access_boundary` / `ctx.prove_persisted_mutation` / `ctx.expect.*`), and `return ctx.result({ title })`."
+  'Export `export default async function (ctx) { ... }` using the 5 plain brokered primitives (`ctx.http`, `ctx.browser`, `ctx.canary`, `ctx.race`, `ctx.oast`, `ctx.deriveCredential`); the host adjudicates your transcript directly from HostFactLog.'
 
 /** Host-preflight rejections that never reach the kernel (fixed codes, never derived from script or reason text). */
 const SUBMIT_PREFLIGHT_REJECT_CODES = {
   INVALID_VERIFY_SCRIPT: { failedStage: 'script_validation_failed', rejectedBy: 'host_preflight' },
-  VERIFY_SCRIPT_CAP_REACHED: { failedStage: 'script_submission_cap_reached', rejectedBy: 'host_budget' },
+  IDENTICAL_SCRIPT_LOOP: { failedStage: 'identical_script_loop', rejectedBy: 'host_loop_guard' },
 } as const satisfies Record<string, V9VerifyRejectCodes>
 
 const VALID_PERSONA_HANDLE_RE = /^[a-zA-Z0-9._:-]{1,64}$/
@@ -223,17 +229,18 @@ function persistConfirmedScriptProofFinding(input: {
   readonly host: V9LiveSeamHost; readonly run: Run; readonly assignment: Assignment
   readonly proof: AgentScriptProofResult; readonly script: string; readonly vulnClassHint?: string
   readonly reason: string; readonly approvedOrigins: readonly string[]; readonly secrets: readonly NamedSecret[]
+  readonly adjudicatedReceiptRow?: ReplayProofReceiptRow
 }): { readonly findingId: string; readonly origin: string; readonly method: string; readonly path: string; readonly vulnClass: string } {
   const { host, run, assignment, proof, script, approvedOrigins, secrets } = input
   const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
   const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
-  const rawReceiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : toSingleScriptReceiptRow(single!)
+  const rawReceiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : (single ? toSingleScriptReceiptRow(single) : input.adjudicatedReceiptRow!)
   const transcript = replayTranscriptExchangesOf(proof)
   const termHop = comp ? (comp.receipt.hops.find(h => h.hopId === comp.receipt.terminalImpact.terminalHopId) ?? comp.receipt.hops[comp.receipt.hops.length - 1]) : null
-  const termOrigin = termHop?.target.origin ?? single?.receipt.target.origin ?? transcript.at(-1)?.origin ?? approvedOrigins[0] ?? run.candidates?.[0]?.origin ?? 'http://127.0.0.1'
-  const termMethod = termHop?.target.method ?? single?.receipt.target.method ?? transcript.at(-1)?.method ?? 'POST'
-  const termPath = comp?.verification.terminalEndpoint ?? termHop?.target.pathAndQuery ?? single?.receipt.target.pathAndQuery ?? transcript.at(-1)?.pathAndQuery ?? '/'
-  const rawVulnClass = comp?.receipt.terminalVulnClass ?? single?.receipt.vulnClass ?? input.vulnClassHint?.trim() ?? proof.vulnClass ?? 'broken_access_control'
+  const termOrigin = termHop?.target.origin ?? single?.receipt.target.origin ?? input.adjudicatedReceiptRow?.receipt.target.origin ?? transcript.at(-1)?.origin ?? approvedOrigins[0] ?? run.candidates?.[0]?.origin ?? 'http://127.0.0.1'
+  const termMethod = termHop?.target.method ?? single?.receipt.target.method ?? input.adjudicatedReceiptRow?.receipt.target.method ?? transcript.at(-1)?.method ?? 'POST'
+  const termPath = comp?.verification.terminalEndpoint ?? termHop?.target.pathAndQuery ?? single?.receipt.target.pathAndQuery ?? input.adjudicatedReceiptRow?.receipt.target.pathAndQuery ?? transcript.at(-1)?.pathAndQuery ?? '/'
+  const rawVulnClass = comp?.receipt.terminalVulnClass ?? single?.receipt.vulnClass ?? input.adjudicatedReceiptRow?.receipt.vulnClass ?? input.vulnClassHint?.trim() ?? proof.vulnClass ?? 'broken_access_control'
   const shape = kernelReceiptShape(rawReceiptRow, transcript.map(ex => ex.personaHandle))
   const vulnClass = kernelFindingVulnClass({ vulnClass: rawVulnClass, hopActors: shape.hopActors, method: termMethod, path: termPath, exchanges: transcript })
   const attribution = agentProofAttribution(vulnClass)
@@ -288,7 +295,7 @@ export interface VerifyScriptSubmissionBudget {
   readonly cap: number
   readonly used: number
   readonly remaining: number
-  readonly source: VerifyScriptCapSource
+  readonly source: 'operator_run_budget'
 }
 
 export type SubmitVerifyScriptHandler = ((args: SubmitVerifyScriptArgs) => Promise<SubmitVerifyScriptOutcome>) & {
@@ -301,6 +308,7 @@ export interface Option7OracleHandlers {
   readonly browserVerify?: (args: BrowserVerifyArgs) => Promise<BrowserVerifyOutcome>
   readonly submitVerifyScript?: SubmitVerifyScriptHandler
   readonly getVerifyScriptBudget?: () => VerifyScriptSubmissionBudget
+  readonly runExperimentPlan?: (plan: ExperimentPlan) => Promise<TranscriptAdjudicationOutcome>
   /** Run-scoped `code_graph` session (bound to the run's repo root; `dispose()` releases its cached index). */
   readonly codeGraph?: CodeGraphToolSession
 }
@@ -357,6 +365,52 @@ function normalizeTargetUrl(
   return { ok: true, url: parsed.toString(), origin }
 }
 
+function buildLiveExperimentRunner(deps: {
+  readonly host: V9LiveSeamHost
+  readonly run: Run
+  readonly assignment: Assignment
+  readonly grant: Grant
+  readonly secrets: readonly NamedSecret[]
+  readonly metrics: V9LiveMetrics
+  readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  readonly credentialProvenance?: CredentialProvenanceStore | null
+}): (plan: ExperimentPlan) => Promise<TranscriptAdjudicationOutcome> {
+  const { host, run, assignment, grant, secrets, metrics } = deps
+  return (plan: ExperimentPlan) => executeExperimentPlan({
+    plan: {
+      ...plan,
+      ...(deps.hostMintLedger && !plan.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
+      ...(deps.hostRolePremises && !plan.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}),
+    },
+    personas: grant.personas ?? new Map(),
+    credentialProvenance: deps.credentialProvenance ?? null,
+    transport: {
+      async sendHttp(arm) {
+        const p = arm.principalId && arm.principalId !== 'anon' && grant.personas?.has(arm.principalId) ? arm.principalId : undefined
+        const res = await host.broker.executeHttp({
+          origin: arm.origin,
+          method: arm.method.toUpperCase() as typeof httpMethods[number],
+          pathAndQuery: arm.path,
+          headers: { ...(arm.headers ?? {}) },
+          ...(arm.body !== undefined ? { body: arm.body } : {}),
+          ...(p ? { persona: p } : {}),
+          runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision, secrets,
+        }, grant, host.signal)
+        metrics.probesSent += 1
+        const saved = host.storage.recordExchange({
+          runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision,
+          origin: res.origin, finalOrigin: res.finalOrigin, redirectOrigins: res.redirectOrigins,
+          method: res.method, pathAndQuery: res.pathAndQuery, personaHandle: res.personaHandle ?? p ?? null,
+          status: res.status, mediaType: res.mediaType, reqHeaders: res.reqHeaders, respHeaders: res.respHeaders,
+          body: res.body, durationMs: res.durationMs, secrets,
+        })
+        return { exchangeId: saved.id, status: res.status, headers: res.respHeaders, body: res.body }
+      },
+    },
+  })
+}
+
 /** Build the live host-backed oracle tool handlers wired to `host.canaryBroker`, scoped browser, and `runAgentScriptProof`. */
 export function createV9LiveOracleHandlers(deps: {
   readonly host: V9LiveSeamHost
@@ -369,28 +423,36 @@ export function createV9LiveOracleHandlers(deps: {
   readonly verifyBackend: WorkerBackend | null
   /** Jailed white-box repo root for `code_graph`; absent/null makes `code_graph` fail closed with `REPO_ROOT_UNAVAILABLE`. */
   readonly repoRoot?: string | null
-  /** Optional explicit USD budget override for verify-script cap scaling (defaults to `run.budgetUsd`). */
+  /** Optional host-minted canary ledger + role premises + derived credential provenance for transcript adjudication. */
+  readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  readonly credentialProvenance?: CredentialProvenanceStore | null
+  /** Optional explicit USD budget override (kept for call-site compatibility; operator run budget applies). */
   readonly budgetUsd?: number
-  /** Optional env map for `KOVO_VERIFY_SCRIPT_CAP` resolution (defaults to `process.env`). */
+  /** Optional env map (kept for call-site compatibility). */
   readonly env?: Readonly<Record<string, string | undefined>>
 }): Option7OracleHandlers {
   const { host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend } = deps
   const compositeOpts = buildCompositeVerifyOptionsFromGrant(grant)
   const personaOriginScopes = v9PersonaOriginScopesFromGrant(grant)
-  const resolvedScriptCap = resolveVerifyScriptSubmissionCap({
+  // Advisory telemetry snapshot only (no VERIFY_SCRIPT_CAP_REACHED micro-cap enforced).
+  const advisoryBudgetScale = resolveVerifyScriptSubmissionCap({
     ...(deps.budgetUsd !== undefined ? { budgetUsd: deps.budgetUsd } : typeof run.budgetUsd === 'number' ? { budgetUsd: run.budgetUsd } : {}),
     ...(deps.env ? { env: deps.env } : {}),
   })
-  const scriptCap = Number.isFinite(resolvedScriptCap.cap) && resolvedScriptCap.cap > 0
-    ? resolvedScriptCap.cap
-    : MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN
   let scriptSubmissions = 0
-  let scriptCapRejectedCount = 0
+  let identicalLoopRejectedCount = 0
+  const rejectedScriptDigests = new Set<string>()
+  const isOperatorBudgetExhausted = (): boolean => {
+    try {
+      return typeof host.storage.checkBudgetExceeded === 'function' && host.storage.checkBudgetExceeded(run.id) === true
+    } catch { return false }
+  }
   const getScriptBudget = (): VerifyScriptSubmissionBudget => ({
-    cap: scriptCap,
+    cap: Number.MAX_SAFE_INTEGER,
     used: scriptSubmissions,
-    remaining: Math.max(0, scriptCap - scriptSubmissions),
-    source: resolvedScriptCap.source,
+    remaining: isOperatorBudgetExhausted() ? 0 : Math.max(advisoryBudgetScale.cap, Number.MAX_SAFE_INTEGER),
+    source: 'operator_run_budget',
   })
 
   const submitVerifyScript: SubmitVerifyScriptHandler = Object.assign(
@@ -431,29 +493,26 @@ export function createV9LiveOracleHandlers(deps: {
       if (!check.ok) {
         return reject('INVALID_VERIFY_SCRIPT', check.reason ?? 'invalid script', SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT, { usageHint: SUBMIT_SCRIPT_USAGE_HINT })
       }
-      if (scriptSubmissions >= scriptCap) {
-        scriptCapRejectedCount += 1
+      if (isOperatorBudgetExhausted()) {
+        throw new BudgetExceededError('Operator run spend or request budget exceeded.')
+      }
+      const trimmedScript = args.script.trim()
+      const scriptLoopKey = createHash('sha256').update(`${args.vulnClass ?? ''}\n${trimmedScript}`, 'utf8').digest('hex')
+      if (rejectedScriptDigests.has(scriptLoopKey)) {
+        identicalLoopRejectedCount += 1
         return reject(
-          'VERIFY_SCRIPT_CAP_REACHED',
-          `Per-run submit_verify_script cap (${scriptCap}, source=${resolvedScriptCap.source}) reached.`,
-          SUBMIT_PREFLIGHT_REJECT_CODES.VERIFY_SCRIPT_CAP_REACHED,
+          'IDENTICAL_SCRIPT_LOOP',
+          'Identical reproducer script was already rejected in this run; modify the script or pivot to another hypothesis.',
+          SUBMIT_PREFLIGHT_REJECT_CODES.IDENTICAL_SCRIPT_LOOP,
           undefined,
-          {
-            scriptCap,
-            scriptSubmissionsUsed: scriptSubmissions,
-            scriptSubmissionsRemaining: 0,
-            scriptCapSource: resolvedScriptCap.source,
-            scriptCapTruncated: true,
-            scriptCapRejectedCount,
-          },
+          { scriptSubmissionsUsed: scriptSubmissions, identicalLoopRejectedCount },
         )
       }
       if (!verifyBackend) {
         return reject('VERIFY_BACKEND_UNAVAILABLE', 'Confirmation kernel worker backend is unavailable for script execution.', classifyV9VerifyRejection({ gap: 'v9_no_verify_backend' }))
       }
       scriptSubmissions += 1
-      const trimmedScript = args.script.trim()
-      const title = (args.title ?? 'v10 synthesized verification script').trim().slice(0, 160)
+      const title = (args.title ?? 'v11 plain brokered reproducer').trim().slice(0, 160)
       try {
         const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
         const proof = await runAgentScriptProof({
@@ -473,9 +532,30 @@ export function createV9LiveOracleHandlers(deps: {
         })
         const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
         const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
-        const confirmed = Boolean(proof.verdict.confirmed && (comp || single))
-        const rawReason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason ?? 'kernel rejected script'
+        let confirmed = Boolean(proof.verdict.confirmed && (comp || single))
+        let rawReason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason ?? 'kernel rejected script'
+        let adjudicatedReceiptRow: ReplayProofReceiptRow | undefined
+        // Plain 5-primitive reproducers emit zero SDK claims -> adjudicate directly over HostFactLog!
+        if (!confirmed && proof.verdict.reason === 'claims_missing' && proof.hostTranscript && ((proof.hostTranscript.entries?.length ?? 0) > 0 || (proof.hostTranscript.oobEvents?.length ?? 0) > 0 || (proof.hostTranscript.browserTraces?.length ?? 0) > 0)) {
+          const adj = adjudicateTranscript({
+            hostTranscript: proof.hostTranscript,
+            runId: run.id,
+            personas: grant.personas,
+            ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
+            ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
+            ...(deps.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}),
+            credentialProvenance: deps.credentialProvenance ?? null,
+          })
+          if (adj.confirmed && adj.receiptRow) {
+            confirmed = true
+            rawReason = adj.reason
+            adjudicatedReceiptRow = adj.receiptRow
+          } else if (adj.reason) {
+            rawReason = adj.reason
+          }
+        }
         if (!confirmed) {
+          rejectedScriptDigests.add(scriptLoopKey)
           return reject(
             null,
             rawReason,
@@ -487,6 +567,7 @@ export function createV9LiveOracleHandlers(deps: {
         const persisted = persistConfirmedScriptProofFinding({
           host, run, assignment, proof, script: trimmedScript,
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
+          ...(adjudicatedReceiptRow ? { adjudicatedReceiptRow } : {}),
           reason, approvedOrigins, secrets,
         })
         metrics.confirmedPersisted += 1
@@ -494,6 +575,7 @@ export function createV9LiveOracleHandlers(deps: {
         return { confirmed, reason, composite: Boolean(comp), findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass }
       } catch (err) {
         if (err instanceof BudgetExceededError || host.signal.aborted) throw err
+        rejectedScriptDigests.add(scriptLoopKey)
         const rawMsg = err instanceof Error ? err.message : String(err)
         return reject('VERIFY_SCRIPT_ERROR', rawMsg, classifyV9VerifyRejection({ gap: 'v9_kernel_script_error' }), {
           stderrPreview: redact(rawMsg, secrets).slice(0, 400),
@@ -508,6 +590,7 @@ export function createV9LiveOracleHandlers(deps: {
     codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null }),
     getVerifyScriptBudget: getScriptBudget,
     submitVerifyScript,
+    runExperimentPlan: buildLiveExperimentRunner(deps),
 
     async mintCanary(args) {
       const label = (args.label ?? args.purpose ?? 'v10-oob-ssrf').trim().slice(0, 120) || 'v10-oob-ssrf'

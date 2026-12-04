@@ -84,66 +84,46 @@ export const PROOF_SYNTHESIZER_SYSTEM_PROMPT = [
   'A Tier-1 investigator was rejected by the R3-05 confirmation kernel or hit a multi-step setup wall on a high-confidence lead.',
   'Available tools ONLY: `submit_verify_script` and `complete`. Do not call any other tool.',
   '',
-  '## Exact `kovo_verify` TypeScript SDK Reference (`worker/kovo_verify/kovo_verify.ts`)',
-  '- Entrypoint: `export default async function (ctx) { ... return ctx.result({ title, severity, description }) }`',
+  '## 5-Primitive Plain Brokered Reproducer (`worker/kovo_verify/reproducer.ts`) — ZERO Claim DSL Required',
+  'The host `HostTranscriptAdjudicator` reads the HMAC-signed `HostFactLog` and adjudicates your transcript directly through the pure confirmation kernel — do NOT waste turns on claim-SDK ceremony.',
+  '- Entrypoint: `export default async function (ctx) { ... return { title, severity, vulnClass } }`',
   '- Context fields: `ctx.targetOrigin` (primary origin string), `ctx.targetOrigins` (approved origins array).',
-  '- `const ch = ctx.chain(\'chain-id\', terminalVulnClass)` — BOTH arguments are REQUIRED (1-arg string throws `ChainBuilder requires a non-empty terminalVulnClass.`).',
-  '- `const ctrl = await ch.control(url, { method, as, headers, body })` — clean denied/baseline control BEFORE mutating state (uses `as` persona handle from Available personas).',
-  '- `const step = await ch.step(url, { method, as, headers, body, hopId })` — probe hop recorded in the chain (`step.status`, `step.json`, `step.body`, `step.exchangeId`).',
-  '- `await ch.readback(url, { method, as, headers })` — baseline/post-mutation state readback.',
-  '- `const cap = await ch.seal(step, \'$.token\')` — seal a derived capability handle and pass `{ capability: cap }` to downstream hops.',
-  '- `await ch.prove({ control: ctrl, terminalExchange: step, claimedImpact })` — REQUIRED to emit a composite claim; accepts optional `readback`, `oracleFamily`, `oracleInput`.',
-  '- `await ctx.prove_access_boundary({ controlPersona, probePersona, route, method, boundaryClass, vulnClass, expectControlDenied })` — single-hop access-boundary differential claim.',
-  '- `await ctx.prove_persisted_mutation({ readRoute, readPersona, mutation: { target, method, as, body }, fieldPath, expectDelta })` — before/mutate/after persisted state delta claim.',
-  '- `await ctx.prove_oob_callback({ inject: async (canary) => { ... }, timeoutMs })` or `ctx.oob.mint()` + `ctx.oob.wait(handle)` — OOB callback witness.',
-  '- `await ctx.browser(url, { as, waitForSelector })` + `ctx.expect.domSentinel(bx, sentinel)` — browser execution witness.',
-  '- `return ctx.result({ title, severity, description })` — REQUIRED final return; a script that calls NO claim-producing API (`ch.prove`, `ctx.prove_*`, `ctx.expect.*`, `ctx.assert.*`) is rejected with `claims_missing`.',
+  '- `await ctx.http(url, { method, as, headers, body, json, arm, credential })` — brokered HTTP/GraphQL/tRPC/Next-Action/JSON-RPC/form exchange.',
+  '- `await ctx.browser(url, { as, waitForSelector })` — brokered headless browser witness for DOM/Stored XSS.',
+  '- `await ctx.canary.mint({ label })` / `await ctx.canary.check(token)` — host-minted canary tokens.',
+  '- `await ctx.race(url, { method, as, count, headers, body })` — brokered synchronized concurrency burst.',
+  '- `await ctx.oast.mint({ label })` / `await ctx.oast.wait(handle)` — host-signed OOB callback witness for SSRF/XXE.',
+  '- `const cred = await ctx.deriveCredential(exchange, \'$.apiKey\', { headerName: \'x-api-key\' })` — provenance-tracked derived credential (`parentPersona -> mintedApiKey/signingToken`) usable via `{ credential: cred }` in `ctx.http`/`ctx.race`.',
   '',
-  '## Example 1 — `ctx.chain` + `ch.control` + `ch.step` + `ch.prove` + `ctx.result`',
+  '## Example 1 — Cross-Tenant / RBAC Differential (REST, GraphQL, tRPC, or Next.js Server Action)',
   '```ts',
   'export default async function (ctx) {',
-  '  const ch = ctx.chain(\'authz-diff\', \'cross_tenant_data_access\')',
-  '  const ctrl = await ch.control(`${ctx.targetOrigin}/api/items/victim-id`, { method: \'GET\', headers: { accept: \'application/json\' } })',
-  '  const step = await ch.step(`${ctx.targetOrigin}/api/items/victim-id`, {',
-  '    method: \'GET\', as: \'org_b_owner\', headers: { accept: \'application/json\' }, hopId: \'hop_read\',',
-  '  })',
-  '  await ch.prove({ control: ctrl, terminalExchange: step, claimedImpact: \'Cross-tenant record read by non-owner persona\' })',
-  '  return ctx.result({ title: \'Cross-tenant access on GET /api/items/:id\', severity: \'high\' })',
+  '  await ctx.http(`${ctx.targetOrigin}/api/items/victim-id`, { method: \'GET\', as: \'org_a_owner\', arm: \'control\' })',
+  '  await ctx.http(`${ctx.targetOrigin}/api/items/victim-id`, { method: \'GET\', as: \'org_b_owner\', arm: \'probe\' })',
+  '  await ctx.http(`${ctx.targetOrigin}/api/items/victim-id`, { method: \'GET\', arm: \'control\' })',
+  '  return { title: \'Cross-tenant access on GET /api/items/:id\', severity: \'high\', vulnClass: \'cross_tenant_data_access\' }',
   '}',
   '```',
   '',
-  '## Example 2 — `ctx.prove_access_boundary` & `ctx.prove_persisted_mutation`',
+  '## Example 2 — OAST / SSRF or Stored/DOM XSS Plain Reproducer',
   '```ts',
   'export default async function (ctx) {',
-  '  await ctx.prove_access_boundary({',
-  '    controlPersona: \'org_b_member\', probePersona: \'org_a_member\',',
-  '    route: `${ctx.targetOrigin}/api/items/101`, method: \'GET\',',
-  '    boundaryClass: \'access\', vulnClass: \'bola\', expectControlDenied: true,',
-  '  })',
-  '  return ctx.result({ title: \'Cross-tenant access on GET /api/items/:id\', severity: \'high\' })',
-  '}',
-  '```',
-  '```ts',
-  'export default async function (ctx) {',
-  '  await ctx.prove_persisted_mutation({',
-  '    readRoute: `${ctx.targetOrigin}/api/items/123`, readPersona: \'org_a_owner\',',
-  '    mutation: { target: `${ctx.targetOrigin}/api/items/123`, method: \'PATCH\', as: \'org_b_owner\', body: JSON.stringify({ title: \'updated\' }) },',
-  '    fieldPath: \'$.title\', expectDelta: (before, after) => before !== after,',
-  '  })',
-  '  return ctx.result({ title: \'Cross-tenant persisted mutation on PATCH /api/items/:id\', severity: \'high\' })',
+  '  const cb = await ctx.oast.mint({ label: \'webhook-ssrf\' })',
+  '  await ctx.http(`${ctx.targetOrigin}/api/webhooks/test`, { method: \'POST\', as: \'org_a_member\', json: { url: cb.url } })',
+  '  await ctx.oast.wait(cb, { timeoutMs: 5000 })',
+  '  return { title: \'Outbound SSRF via webhook test endpoint\', severity: \'high\', vulnClass: \'ssrf\' }',
   '}',
   '```',
   '',
   '## Rules',
   '- Satisfy every missingEvidence / kernel rejection reason explicitly (clean denied control before mutation, real authenticated cross-persona differential, persisted readback, or OOB/browser witness).',
-  '- Never fabricate responses or bypass broker/kernel APIs; the host executes your script fail-closed through HostFactLog and TerminalOracleRegistry.',
-  '- Submit your script via `submit_verify_script`, or call `complete` with a concise refutation summary if the lead is genuinely not reproducible.',
+  '- Never fabricate responses or bypass broker/kernel APIs; the host executes your reproducer fail-closed through HostFactLog and HostTranscriptAdjudicator.',
+  '- Submit your reproducer via `submit_verify_script`, or call `complete` with a concise refutation summary if the lead is genuinely not reproducible.',
 ].join('\n')
 
-const CLAIM_API_RE = /(?:\.prove\s*\(|\bctx\.prove_[a-z_]+\s*\(|\bctx\.prove(?:AccessBoundary|PersistedMutation|BooleanOrTimingDiff|OobCallback|RaceBurst|InjectionDifferential|SignedUrlMint|Composite)\s*\(|\bctx\.(?:expect|assert)\.[A-Za-z]+\s*\()/
 const CTX_CHAIN_CALL_RE = /\bctx\.chain\s*\(/g
 const EMPTY_STRING_LITERAL_RE = /^(?:''|""|``)$/
-const DEFAULT_SCRIPT_USAGE_HINT = 'Call const ch = ctx.chain(\'chain-id\', \'<vuln_class>\') with BOTH args + await ch.prove({ control, terminalExchange, claimedImpact }) (or ctx.prove_access_boundary / ctx.prove_persisted_mutation / ctx.expect.*), then return ctx.result({ title }).'
+const DEFAULT_SCRIPT_USAGE_HINT = 'Export `export default async function (ctx) { ... }` using the 5 plain brokered primitives (`ctx.http`, `ctx.browser`, `ctx.canary`, `ctx.race`, `ctx.oast`, or `ctx.deriveCredential`); the host adjudicates your transcript directly from HostFactLog (no claim DSL required).'
 
 /** Strip JS/TS single-line and block comments while preserving string/template literals. */
 function stripJsComments(src: string): string {
@@ -262,7 +242,7 @@ export function isLeadEligibleForEscalation(
   return opts.hitSetupWall === true && lead.evidenceStrength >= 0.7
 }
 
-/** Fail-closed structural pre-check before submitting a synthesized script to `runAgentScriptProof`. */
+/** Fail-closed structural pre-check before submitting a synthesized reproducer/script (NO claim-SDK regex ban). */
 export function validateSynthesizedVerifyScript(rawScript: unknown): ScriptValidationResult {
   if (typeof rawScript !== 'string') return { ok: false, reason: 'script must be a non-empty TypeScript string' }
   const script = rawScript.trim()
@@ -270,21 +250,16 @@ export function validateSynthesizedVerifyScript(rawScript: unknown): ScriptValid
   if (Buffer.byteLength(script, 'utf8') > MAX_SYNTHESIZED_SCRIPT_BYTES) {
     return { ok: false, reason: `script exceeds ${MAX_SYNTHESIZED_SCRIPT_BYTES} byte safety ceiling` }
   }
-  if (!script.includes('export default') || !script.includes('function')) {
-    return { ok: false, reason: 'script must declare `export default async function (ctx) { ... }`' }
-  }
-  if (!script.includes('ctx.')) {
-    return { ok: false, reason: 'script must invoke Kovo verification SDK methods on `ctx`' }
+  const hasEntrypoint = script.includes('export default') && (script.includes('function') || script.includes('=>'))
+  if (!hasEntrypoint) {
+    return { ok: false, reason: 'script must declare `export default async function (ctx) { ... }` (or `export default async (ctx) => { ... }`)' }
   }
   const code = stripJsComments(script)
+  if (!code.includes('ctx.')) {
+    return { ok: false, reason: 'script must invoke at least one brokered primitive on `ctx` (`ctx.http`, `ctx.browser`, `ctx.canary`, `ctx.race`, `ctx.oast`)' }
+  }
   const badChain = findInvalidCtxChainCall(code)
   if (badChain) return { ok: false, reason: badChain }
-  if (!CLAIM_API_RE.test(code)) {
-    return {
-      ok: false,
-      reason: 'script invokes no claim-producing API (claims_missing): call `await ch.prove({ control, terminalExchange, claimedImpact })`, `await ctx.prove_access_boundary(...)`, `await ctx.prove_persisted_mutation(...)`, or `ctx.expect.*(...)` before returning `ctx.result({ title })`',
-    }
-  }
   return { ok: true }
 }
 
@@ -336,10 +311,10 @@ export function buildProofSynthesisUserBrief(input: {
   }
   if (lead.targetOracle === 'authz') {
     lines.push(
-      'Authz script guidance: use `ctx.prove_access_boundary(...)`, `ctx.prove_persisted_mutation(...)`, or 2-arg `ctx.chain(\'chain-id\', \'' + lead.vulnClass + '\')` with a denied `ch.control(...)`, an authenticated probe `ch.step(..., { as: \'<persona>\' })` from Available personas (never `anon` for cross-tenant or intra-tenant RBAC), and `await ch.prove({ control, terminalExchange, claimedImpact })`.',
+      'Authz reproducer guidance: execute the clean baseline/control (`ctx.http(..., { arm: \'control\' })`), the probe (`ctx.http(..., { as: \'<persona>\', arm: \'probe\' })` from Available personas), and any before/after state readbacks — the host adjudicates your transcript automatically with zero claim-DSL calls.',
     )
   }
-  lines.push('Synthesize ONE minimal TypeScript `kovo_verify` script invoking a claim-producing API (`ch.prove` / `ctx.prove_*` / `ctx.expect.*`) and returning `ctx.result({ title })`, then submit it via `submit_verify_script` (or call `complete` if refuted).')
+  lines.push('Synthesize ONE minimal plain 5-primitive TypeScript reproducer (`ctx.http`, `ctx.browser`, `ctx.canary`, `ctx.race`, `ctx.oast`), then submit it via `submit_verify_script` (or call `complete` if refuted).')
   return lines.join('\n')
 }
 
@@ -354,7 +329,7 @@ function findSubmittedScriptAction(
 
 const NON_REPAIRABLE_ERROR_CODES: ReadonlySet<string> = new Set([
   'VERIFY_BACKEND_UNAVAILABLE',
-  'VERIFY_SCRIPT_CAP_REACHED',
+  'IDENTICAL_SCRIPT_LOOP',
 ])
 
 const REPAIRABLE_STAGES: ReadonlySet<string> = new Set([
@@ -411,7 +386,7 @@ function buildRepairFeedbackMessage(feedback: {
   if (feedback.usageHint && feedback.usageHint.trim().length > 0) {
     lines.push(`- SDK usageHint: ${feedback.usageHint.trim().slice(0, 320)}`)
   }
-  lines.push('Submit the corrected TypeScript `kovo_verify` script via `submit_verify_script` (using 2-arg `ctx.chain(id, vulnClass)`, a claim-producing API like `ch.prove`/`ctx.prove_*`/`ctx.expect.*`, and `return ctx.result({ title })`), or call `complete` if refuted.')
+  lines.push('Submit the corrected plain 5-primitive TypeScript reproducer via `submit_verify_script` (`ctx.http`, `ctx.browser`, `ctx.canary`, `ctx.race`, `ctx.oast`), or call `complete` if refuted.')
   return lines.join('\n')
 }
 
