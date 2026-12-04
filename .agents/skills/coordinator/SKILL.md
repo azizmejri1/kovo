@@ -90,11 +90,44 @@ non-Opus routes are `exit 42` fallbacks, and a hard no-silent-fallback bridge
 ([`scripts/dispatch-worker.mjs`](../../../scripts/dispatch-worker.mjs)) that
 escalates on a preserved worktree.
 
+### Option 0 — Coordinator Model: Neon Medium Default, One-Shot Neon High Consults
+
+- **Default model:** the coordinator and room hosts run on
+  **`gemini-4-neon-medium` ("Gemini 4 Neon (Medium)")**. Routine native
+  subagents (`invoke_subagent`) use `Model: inherit` (Neon Medium). **Never**
+  route routine native helpers to `flash` / `flash_lite` — native
+  conversation-side interactions stay on Neon.
+- **Routine native spawns omit `model`** (they inherit `gemini-4-neon-medium`).
+  Hardcode `model="gemini-4-neon-high"` ONLY for: (a) the one-shot High
+  consults below, (b) Tier 2 `exit 42` (`safety_stops`) fallback workers, and
+  (c) optional cross-family kernel reviews.
+- **Escalate ONLY these to a one-shot Neon High consult**, via
+  `swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`, and
+  `swarm(action="kill")` that worker **immediately once it answers**:
+  - hourly architecture reviews;
+  - roadmap, priority, or backlog decisions;
+  - security-adjacent triage;
+  - design calls that are hard to reverse;
+  - anything the user marks "think hard".
+- **Why `swarm`, not `invoke_subagent` or a model switch:** `invoke_subagent`
+  cannot select `gemini-4-neon-high` (it only accepts
+  `inherit`/`flash`/`flash_lite`/`pro`). **Never** switch the coordinator
+  itself to High via `swarm(action="model")` — that re-reads the entire
+  conversation context at High.
+- **Consult brief rule:** the High consult starts fresh with zero conversation
+  history, so give it a **self-contained brief of <= ~30K tokens**: the
+  question, the options, constraints, key numbers, and the exact files or SHAs
+  involved. **Summaries only** — zero raw logs and zero raw benchmark JSON
+  dumps (same rule as `room-manager/SKILL.md` §6 *Hill-climb consultation*
+  rule 3). Triage the answer and log it in the ROADMAP consult log as usual.
+
 ### Option 1 — Claude Code `opus` Default Army for ALL Streams
 
 - **Coordinator / Architect:** planning, lease decomposition, verification
-  orchestration, and merging. Gemini Neon (`gemini-4-neon-high`) is the
-  **fallback** implementer only for streams whose Opus dispatch exited `42`.
+  orchestration, and merging, on `gemini-4-neon-medium` (see
+  [Option 0](#option-0--coordinator-model-neon-medium-default-one-shot-neon-high-consults)).
+  Gemini Neon (`gemini-4-neon-high`) is the **fallback** implementer only for
+  streams whose Opus dispatch exited `42`.
 - **Default implementation army for EVERY stream: local Claude Code CLI**
   (`claude -p --model opus`, strictly pinned to `claude-opus-5-5`) — product,
   infra, UI, tests, refactors, **and** kernel / verifier / security-adjacent
@@ -125,8 +158,9 @@ escalates on a preserved worktree.
     and a concrete `Reviewed-by: claude-opus-5-5 <bypass-case-id>` trailer
     (placeholders such as `self`/`tbd`/bare `opus` fail the gate closed).
 - Switch a `waiting` native (fallback) worker on quota exhaustion or capacity limits via
-  `swarm(action="model", name="<worker>", model="<model>")`, and use the
-  OpenCode fallback below on content-safety blocks.
+  `swarm(action="model", name="<worker>", model="<model>")` (workers only —
+  never the coordinator itself), and use the OpenCode fallback below on
+  content-safety blocks.
 
 ### Option 2 — Opus-First Routing Table (`--tier`)
 
@@ -308,6 +342,7 @@ Before issuing tool calls in any turn, verify:
    reviewed by a **fresh independent Claude `opus` session** (`--mode review`,
    `Reviewed-by: claude-opus-5-5 <bypass-case-id>`; same-family allowed)?
 5b. Am I about to spawn a native `self` subagent for a standard/non-security coding task (UI, CLI, scripts, tests, docs, refactors)? **Stop — route it to Claude Code `opus` via `scripts/dispatch-worker.mjs` instead.**
+5c. Am I on `gemini-4-neon-medium` with routine native helpers on `Model: inherit` (never `flash`)? Is this an hourly architecture review, roadmap/priority/backlog decision, security-adjacent triage, hard-to-reverse design call, or a user "think hard"? **Spawn a one-shot Neon High consult (`swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`) with a self-contained <= ~30K-token summaries-only brief, then kill it once it answers** — never `swarm(action="model")` the coordinator itself to High.
 6. Is any clean, completed branch ready to merge (and is the main checkout
    free)? **Merge, gate, and kill the worker now.**
 7. Are all active streams running? **Park with `swarm_wait` or report concisely

@@ -175,6 +175,40 @@ node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
 - Full manual recipe: `coordinator/SKILL.md` *Content-Block Fallback: Delegate
   to OpenCode*.
 
+### Room host model: Neon Medium default, one-shot Neon High consults
+
+Same rule as `coordinator/SKILL.md` *Option 0*:
+
+- **Default model:** room hosts (and the coordinator) run on
+  **`gemini-4-neon-medium` ("Gemini 4 Neon (Medium)")**. Routine native
+  subagents (`invoke_subagent`) use `Model: inherit` (Neon Medium). **Never**
+  route routine native helpers to `flash` / `flash_lite` — native
+  conversation-side interactions stay on Neon.
+- **Routine native spawns omit `model`** (they inherit `gemini-4-neon-medium`).
+  Hardcode `model="gemini-4-neon-high"` ONLY for: (a) the one-shot High
+  consults below, (b) Tier 2 `exit 42` (`safety_stops`) fallback workers, and
+  (c) optional cross-family kernel reviews ([§4](#4-r3-05-independent-kernel-review-fresh-opus-session)).
+- **Escalate ONLY these to a one-shot Neon High consult**, via
+  `swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`, and
+  `swarm(action="kill")` that worker **immediately once it answers**:
+  - hourly architecture reviews;
+  - roadmap, priority, or backlog decisions;
+  - security-adjacent triage;
+  - design calls that are hard to reverse;
+  - anything the user marks "think hard".
+- **Why `swarm`, not `invoke_subagent` or a model switch:** `invoke_subagent`
+  cannot select `gemini-4-neon-high` (it only accepts
+  `inherit`/`flash`/`flash_lite`/`pro`). **Never** switch the room host itself
+  to High via `swarm(action="model")` — that re-reads the entire conversation
+  context at High.
+- **Consult brief rule:** the High consult starts fresh with zero conversation
+  history, so give it a **self-contained brief of <= ~30K tokens**: the
+  question, the options, constraints, key numbers, and the exact files or SHAs
+  involved. **Summaries only** — zero raw logs and zero raw benchmark JSON
+  dumps ([§6](#6-orchestration-cadence-consult-parallelize-pulse) *Hill-climb
+  consultation* rule 3). Triage the answer and log it in the ROADMAP consult
+  log as usual.
+
 ## 4. R3-05 independent kernel review (fresh Opus session)
 
 Per AGENTS.md *Independent kernel review lane (R3-05)*, the reviewer is a
@@ -245,7 +279,7 @@ only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.
 ### Hill-climb consultation & push cadence
 
 1. **Consult after every major threshold AND at least hourly.** Thresholds: a recall move of ≥5 percentage points on any suite, a class milestone flip, a capability/release gate status change, or a merged stream that changes the funnel, precision, or worker reliability. While a batch is in flight, also check in at least once an hour even without a threshold. Load the `hillclimb-consult` skill and use its helper (`scripts/consult.sh`); the operator's review pane is `0:2.1` when it is running `agy`, otherwise discover the `agy` pane.
-2. **Ask for an architecture review, not just metrics.** Each hourly check-in must ask whether the design is still sound: unwired primitives accumulating beside live v5 code, dual paths, default-flip/deletion debt, LOC direction, safety invariants, and the realism-gate plan. Give the reviewer current metrics, what merged, what is unwired, and specific questions.
+2. **Ask for an architecture review, not just metrics.** Each hourly check-in must ask whether the design is still sound: unwired primitives accumulating beside live v5 code, dual paths, default-flip/deletion debt, LOC direction, safety invariants, and the realism-gate plan. Give the reviewer current metrics, what merged, what is unwired, and specific questions. The room host's own architecture reasoning for this review runs as a one-shot Neon High consult ([§3 *Room host model*](#room-host-model-neon-medium-default-one-shot-neon-high-consults)), never by switching the host to High.
 3. **The reviewer gets summaries, not raw data.** Send current metrics, what changed, per-class gaps, blockers, and specific questions. Explicitly state: do not re-read raw benchmark JSON/logs and do not re-run benchmarks unless the operator asks for a fresh independent measurement. Never include secrets.
 4. **Triage every recommendation.** Record accept/reject/defer with a reason and an owner stream, then log a short entry in the “Consult log” section of `plans/ROADMAP-v5.md`.
 5. **Commit and push after every meaningful progress.** This includes a benchmark metric change, a merged stream, a gate result, or a substantive fix. Use the keyring credential helper and never print or store the token:
@@ -296,5 +330,11 @@ While a multi-stream batch is in flight:
    and dispatch `--mode research` instead.
 5. Is a verified branch ready? → `scripts/merge-stream.sh` (guardian) or clean
    merge (dev-aux), push, deploy if needed.
+5b. Hourly architecture review, roadmap/priority/backlog decision,
+   security-adjacent triage, hard-to-reverse design call, or user "think
+   hard"? → one-shot Neon High consult (`swarm(action="add",
+   model="gemini-4-neon-high", workspace="inherit")`, <= ~30K-token
+   summaries-only brief), kill it once it answers; stay on
+   `gemini-4-neon-medium` otherwise (routine helpers `inherit`, never `flash`).
 6. Batch in flight? → pulse every ~30 min, consult at each threshold and at least
    hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse)).
