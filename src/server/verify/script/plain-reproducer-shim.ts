@@ -9,13 +9,19 @@
  * Live container bridge: the worker stages ONLY `kovo_verify.ts`, whose `VerifyContext` natively provides
  * `ctx.http` / `ctx.browser` but not `ctx.canary` / `ctx.oast` / `ctx.race` / `ctx.deriveCredential` /
  * `ctx.summary` / `{ credential }`. This plain-JS module tail aliases those 5-primitive names onto the SDK's
- * existing brokered methods (`oob`, `race_burst`, `seal_capability`, `http`) — it adds no RPC op, sends nothing
- * itself, and never records claims, so every exchange stays host-recorded and host-adjudicated.
+ * existing brokered methods (`oob`, `race_burst`, `seal_capability`, `http`) — it sends nothing itself and never
+ * records claims, so every exchange stays host-recorded and host-adjudicated.
+ *
+ * `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation', principalId })` mints a REAL `kovo_tc_` tenancy
+ * canary into the host mint ledger via the `mint_tenancy_canary` host RPC op (the tenancy oracle's provenance source);
+ * any other purpose, and `ctx.oob` / `ctx.oast`, stay on the OOB SSRF listener (`oob`).
  *
  * Appended (not prepended) so user `import`s keep their position; ESM hoists the `import` and the IIFE runs
  * before `prepareVerifyScript`'s trailing `await __kovo_run(...)` constructs the context.
  */
 export const REPRODUCER_SHIM_MARKER = '__kovoReproducerShim'
+/** Host RPC op behind `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation' })` (served by `verify-rpc.ts`). */
+export const TENANCY_CANARY_RPC_OP = 'mint_tenancy_canary'
 export const REPRODUCER_VERIFY_CONTEXT_SHIM = [
   ';',
   "import { VerifyContext as __KovoReproducerCtx } from './kovo_verify.ts'",
@@ -38,9 +44,18 @@ export const REPRODUCER_VERIFY_CONTEXT_SHIM = [
   '    check: h => ctx.oob.check(h),',
   '    wait: (h, w) => ctx.oob.wait(h, w),',
   '  })',
-  "  for (const name of ['canary', 'oast']) {",
-  '    if (!(name in P)) Object.defineProperty(P, name, { configurable: true, get() { return oobApi(this) } })',
+  "  const TENANCY_PURPOSES = new Set(['victim_seed', 'attacker_mutation'])",
+  '  const canaryApi = ctx => {',
+  '    const oob = oobApi(ctx)',
+  '    return Object.freeze({ ...oob, mint: o => {',
+  "      const purpose = o && typeof o === 'object' ? String(o.purpose || '').trim().toLowerCase() : ''",
+  '      if (!TENANCY_PURPOSES.has(purpose)) return oob.mint(o)',
+  '      const principalId = o.principalId || o.persona || o.as',
+  `      return ctx.callRpc('${TENANCY_CANARY_RPC_OP}', { purpose, ...(principalId ? { principalId: String(principalId) } : {}) }, 30000)`,
+  '    } })',
   '  }',
+  "  if (!('canary' in P)) Object.defineProperty(P, 'canary', { configurable: true, get() { return canaryApi(this) } })",
+  "  if (!('oast' in P)) Object.defineProperty(P, 'oast', { configurable: true, get() { return oobApi(this) } })",
   "  if (typeof P.race !== 'function') P.race = function (target, o) {",
   '    const { count, timeoutMs, ...rest } = withCred(o ?? {})',
   '    const n = Math.max(2, Math.min(10, Math.floor(Number(count) || 4)))',

@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto'
 import type { CodeAuditHypothesis } from './asset-triage.ts'
 import { callerAuthorizationCredentialTag, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import type { BrokerExchangeRecord, CompiledReplayDraft } from './causal-autocompiler.ts'
+import { isGlueOrPreflightVerifyReject, type VerifyRejectEvidence } from './confirmed-endpoint-ledger.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { extractNextActionHeader } from '../core/http/next-flight.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, isSemanticDenial, type DecodedResponse } from '../protocol/index.ts'
@@ -291,9 +292,34 @@ function normalizeOriginForKey(raw: string): string {
   try { return new URL(trimmed).origin } catch { return trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed }
 }
 
-/** Run-wide control-less key: `(normalizedOrigin, METHOD, normalizedTerminalPath)`; hop count and hop shape are ignored. */
-export function controlLessVerifyKey(draft: CompiledReplayDraft): string {
-  return `${normalizeOriginForKey(draft.terminal.origin)}|${draft.terminal.method.trim().toUpperCase()}|${normalizePathTemplate(draft.terminal.path)}`
+/** Optional obligation/oracle scope folded (hashed) into negative-cache keys so one oracle's rejects never veto another's. */
+export interface VerifyDedupScope { readonly oracle?: string; readonly obligation?: string }
+type DraftStep = NonNullable<CompiledReplayDraft['replaySpec']>['steps'][number]
+/**
+ * C2-P1: decoded logical-operation suffix (`#gql:query:OpA`, `#<Next-Action id>`, JSON-RPC method) of one hop's replay
+ * step (terminal falls back to the last `probe` step), or `''` for REST/tRPC (the path already names the operation) and
+ * drafts without a replay spec. Multiplexed endpoints (`POST /graphql`) are thereby keyed per operation, never per URL.
+ */
+function draftOperationSuffix(draft: CompiledReplayDraft, origin: string, method: string, hopId: string | undefined, terminal: boolean): string {
+  const steps = (draft.replaySpec as { steps?: readonly DraftStep[] } | undefined)?.steps
+  const step = Array.isArray(steps) ? steps.find(s => s.id === hopId) ?? (terminal ? [...steps].reverse().find(s => s.role === 'probe') : undefined) : undefined
+  if (!step) return ''
+  const r = step.request, body = r.jsonBody !== undefined ? r.jsonBody : r.textBody
+  const dec = decodeProtocolRequest({ origin, method, path: r.pathAndQuery, ...(r.headers ? { headers: r.headers as Record<string, string> } : {}), ...(body !== undefined ? { body } : {}) })
+  return dec.transport === 'rest' || dec.transport === 'trpc' || dec.opId.length === 0 ? '' : `#${dec.opId}`
+}
+function scopeSuffix(scope: VerifyDedupScope | undefined): string {
+  const parts = [scope?.oracle, scope?.obligation].map(v => (typeof v === 'string' ? v.trim().toLowerCase() : ''))
+  return parts.some(v => v.length > 0) ? `|ob:${createHash('sha256').update(parts.join('\u0000')).digest('hex').slice(0, 12)}` : ''
+}
+/** Full decoded terminal operation `(normalizedOrigin, METHOD, normalizedTerminalPath[#opId])`. */
+function terminalOperationKey(draft: CompiledReplayDraft): string {
+  const t = draft.terminal, method = t.method.trim().toUpperCase(), hopId = draft.hops.find(h => h.exchangeId === t.exchangeId)?.hopId ?? draft.hops.at(-1)?.hopId
+  return `${normalizeOriginForKey(t.origin)}|${method}|${normalizePathTemplate(t.path)}${draftOperationSuffix(draft, t.origin, method, hopId, true)}`
+}
+/** Run-wide control-less key: decoded terminal operation + optional obligation/oracle hash; hop count and hop shape are ignored. */
+export function controlLessVerifyKey(draft: CompiledReplayDraft, scope?: VerifyDedupScope): string {
+  return `${terminalOperationKey(draft)}${scopeSuffix(scope)}`
 }
 
 /** Generic pivot guidance once the run-wide control-less budget for one terminal route is exhausted (any rejection reason). */
@@ -307,10 +333,11 @@ const capHintFor = (reason: string): string =>
 export function checkControlLessVerifyCap(
   ledger: VerifyDedupLedger,
   draft: CompiledReplayDraft,
+  scope?: VerifyDedupScope,
 ): { readonly blocked: true; readonly count: number; readonly lastReason: string; readonly hint: string }
   | { readonly blocked: false; readonly key: string; readonly controlLess: boolean } {
   const controlLess = isControlLessDraft(draft)
-  const key = controlLessVerifyKey(draft)
+  const key = controlLessVerifyKey(draft, scope)
   if (!controlLess) return { blocked: false, key, controlLess: false }
   const existing = ledger.controlLess.get(key)
   if (existing && existing.count >= MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES) {
@@ -320,16 +347,18 @@ export function checkControlLessVerifyCap(
 }
 
 /**
- * Record one rejected control-less `verify_chain` attempt (any rejection reason counts toward the run-wide cap) and
- * return pivot guidance: the attacker-provenance hint immediately, or the generic budget hint once the cap is reached.
+ * Record one rejected control-less `verify_chain` attempt (any KERNEL semantic rejection counts toward the run-wide cap;
+ * glue/preflight/decoder misses never do) and return pivot guidance: the attacker-provenance hint immediately, or the
+ * generic budget hint once the cap is reached.
  */
 export function recordControlLessVerifyRejection(
   ledger: VerifyDedupLedger,
   key: string,
   controlLess: boolean,
   reason: string,
+  evidence?: VerifyRejectEvidence,
 ): { readonly count: number; readonly hint?: string } {
-  if (!controlLess) return { count: 0 }
+  if (!controlLess || isGlueOrPreflightVerifyReject({ reason, ...(evidence ? { evidence } : {}) })) return { count: 0 }
   const prev = ledger.controlLess.get(key)
   const nextCount = (prev?.count ?? 0) + 1
   if (prev || ledger.controlLess.size < MAX_TRACKED_VERIFY_REJECT_KEYS) {
@@ -372,18 +401,22 @@ export function isStructuralVerifyReject(reason: string): boolean {
 }
 
 
-/** Draft-shape key: terminal `(origin, method, normalizedPath)` plus every hop's `(method, normalizedPath)`. */
-export function structuralVerifyKey(draft: CompiledReplayDraft): string {
-  const hopShape = draft.hops.map(h => `${h.method.trim().toUpperCase()} ${normalizePathTemplate(h.path)}`).join('>')
-  return `${draft.terminal.origin.trim().toLowerCase()}|${draft.terminal.method.trim().toUpperCase()}|${normalizePathTemplate(draft.terminal.path)}|${hopShape}`
+/**
+ * Draft-shape key: the decoded terminal operation plus every hop's `(method, normalizedPath[#opId])` and an optional
+ * obligation/oracle hash, so two rejects on GraphQL `OpA` at `POST /graphql` never block `OpB` on the same URL.
+ */
+export function structuralVerifyKey(draft: CompiledReplayDraft, scope?: VerifyDedupScope): string {
+  const hopShape = draft.hops.map(h => { const m = h.method.trim().toUpperCase(); return `${m} ${normalizePathTemplate(h.path)}${draftOperationSuffix(draft, h.origin, m, h.hopId, false)}` }).join('>')
+  return `${terminalOperationKey(draft)}|${hopShape}${scopeSuffix(scope)}`
 }
 
 /** Check whether an identical draft shape already failed the same structural check the maximum number of times. */
 export function checkStructuralVerifyRejectCap(
   ledger: VerifyDedupLedger,
   draft: CompiledReplayDraft,
+  scope?: VerifyDedupScope,
 ): { readonly blocked: true; readonly count: number; readonly lastReason: string; readonly hint: string } | { readonly blocked: false; readonly key: string } {
-  const key = structuralVerifyKey(draft)
+  const key = structuralVerifyKey(draft, scope)
   const existing = ledger.structural.get(key)
   if (existing && existing.count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS) {
     return { blocked: true, count: existing.count, lastReason: existing.lastReason, hint: STRUCTURAL_VERIFY_REJECT_HINT }
@@ -392,8 +425,8 @@ export function checkStructuralVerifyRejectCap(
 }
 
 /** Record one structural rejection; identical normalized reasons accumulate, a different reason restarts the count. */
-export function recordStructuralVerifyReject(ledger: VerifyDedupLedger, key: string, reason: string): { readonly count: number; readonly hint?: string } {
-  if (!isStructuralVerifyReject(reason)) return { count: 0 }
+export function recordStructuralVerifyReject(ledger: VerifyDedupLedger, key: string, reason: string, evidence?: VerifyRejectEvidence): { readonly count: number; readonly hint?: string } {
+  if (!isStructuralVerifyReject(reason) || isGlueOrPreflightVerifyReject({ reason, ...(evidence ? { evidence } : {}) })) return { count: 0 }
   const normalizedReason = normalizeVerifyRejectReason(reason)
   const bucket = ledger.structural
   const prev = bucket.get(key)
