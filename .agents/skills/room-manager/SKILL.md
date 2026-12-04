@@ -109,8 +109,8 @@ or forensics** — goes through the [triage ladder](#3-3-tier-room-triage-ladder
 
 ## 3. 3-Tier room triage ladder
 
-Every room routes every non-trivial task through this ladder (**Opus-first**).
-Every new task starts at Tier 1; tiers are **never sticky across tasks**.
+Every room routes every non-trivial task through this ladder (**Opus-first**, strict **`Claude Opus` → `Gemini Neon` → `OpenCode`** order).
+Every new task starts at Tier 1; tiers are **never sticky across tasks**. **NEVER pass `--auto-fallback opencode` in room sessions** (it skips Tier 2 Gemini Neon) — always use default `--fallback handoff` so `exit 42` escalates to `gemini-4-neon-high` on the preserved worktree first, and use OpenCode only if Neon also blocks.
 
 | Route | When | Command |
 | :---- | :--- | :------ |

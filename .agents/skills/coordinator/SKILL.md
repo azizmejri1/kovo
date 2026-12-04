@@ -248,6 +248,7 @@ escalates on a preserved worktree.
 | **Independent kernel review (R3-05)** | Behavioral confirmation-kernel diffs | Fresh Claude Opus session (`claude-opus-5-5`, `--mode review`) authoring a rejecting `"side": "fp"` bypass case; same-family allowed, different-family optional |
 
 - **No pre-routing:** do not dispatch `--tier security-adjacent` up front for kernel / security-adjacent paths; they start on Claude Opus like everything else.
+- **Strict `Claude Opus` → `Gemini Neon` → `OpenCode` order (NEVER skip Neon with `--auto-fallback opencode` in coordinator/room sessions):** Always dispatch with default `--fallback handoff` so an `exit 42` safety stop prints `HANDOFF_IMMEDIATE` and hands off to **Tier 2 Gemini Neon** (`swarm(action="add", model="gemini-4-neon-high")`) on the preserved worktree. Escalate to **Tier 3 OpenCode** ONLY if Gemini Neon also hits a content-safety block. (`--auto-fallback opencode` is reserved strictly for headless CI/cron scripts where `swarm(...)` is unavailable.)
 - **Never sticky-fallback across tasks (per-stream tier reset):** An exit `42` (`[cyber]` refusal) on one stream escalates **only that single stream** to Gemini Neon — never carry that fallback forward to unrelated subsequent tasks. Every new task starts back on Claude Code `opus`.
 
 ```bash
