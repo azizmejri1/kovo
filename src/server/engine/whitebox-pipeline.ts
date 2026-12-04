@@ -10,6 +10,10 @@
  *                                     planner (single-app / multi-repo without monorepos) + deterministic
  *                                     promotion of high-confidence sibling-diff and confirmed SCA x config leads.
  *
+ * v11 `llmAudit: 'hunters'` (Lead Market ON, the default): WB-3 is skipped — the multi-lens hunters are the single LLM
+ * white-box path and stream leads beside live verification — so this pass is $0-LLM and never a waterfall barrier ahead of
+ * `matrix_sweep`; Trivy-backed WB-2 runs in the background (`deferredScaResults`) after a catalog-only T=0 pass.
+ *
  * The resulting `CodeGuidedHypothesis[]` feed the coordinator's `codeAuditHypotheses` (Wave-1 / Wave-2 host
  * briefs via `prompt-views.ts`; `relatedFiles` resolve through `source-tools.ts`). Telemetry is counts only
  * (`v9.option7.wb_static_matrix`) — never raw source, probe strings, or payloads.
@@ -53,7 +57,8 @@ const DEFAULT_TRIVY_TIMEOUT_MS = 45_000, DEFAULT_SCA_PHASE_CAP_MS = 120_000
 const MAX_DETERMINISTIC_APPENDED = 12
 
 export interface WhiteBoxStaticMatrixStats {
-  readonly mode: 'sharded_app' | 'chunked'
+  /** `hunters_stream`: $0-LLM pass; the v11 multi-lens hunters own LLM white-box reasoning, streaming beside live verification. */
+  readonly mode: 'sharded_app' | 'chunked' | 'hunters_stream'
   readonly appsTotal: number; readonly webApps: number; readonly desktopOrCliApps: number; readonly libraryApps: number
   readonly staticRoutes: number; readonly staticRoutesForwarded: number; readonly siblingAnomalies: number
   readonly scaApps: number; readonly scaSkippedApps: number; readonly scaErrors: number
@@ -84,6 +89,13 @@ export interface WhiteBoxPipelineInput {
   readonly authXRay?: WhiteBoxPlanInput['authXRay']
   readonly budgetUsd?: number
   readonly turnDriver: WhiteBoxPlanInput['turnDriver']
+  /**
+   * `inline` (default): the blocking sharded / chunked LLM planner. `hunters`: the v11 multi-lens hunters own LLM white-box
+   * reasoning concurrently with live verification, so this pass makes ZERO LLM calls (static matrix + obligations + policy
+   * model + deterministic promotion, every promoted dossier kept) and never blocks on Trivy: the T=0 SCA is catalog-only
+   * and the Trivy-backed pass resolves later as `deferredScaResults`.
+   */
+  readonly llmAudit?: 'inline' | 'hunters'
   /** Optional sandboxed read-only `repo_bash` exposed to sharded per-app auditor follow-up turns. */
   readonly repoBash?: WhiteBoxPlanInput['repoBash']
   readonly signal?: AbortSignal
@@ -109,6 +121,8 @@ export interface WhiteBoxPipelineResult {
   readonly workflowPlans?: readonly WorkflowPlan[]
   /** WB-2b data-access obligations (present only when non-empty) for `executeLeadMarketSweep({ obligations })` seeding. */
   readonly obligations?: readonly DataAccessObligation[]
+  /** `llmAudit: 'hunters'` only: the background Trivy-backed SCA results (never rejects; `[]` on failure / abort). */
+  readonly deferredScaResults?: Promise<readonly ScaCorrelationResult[]>
 }
 
 const WEB_SURFACES: ReadonlySet<WorkspaceAppUnit['surfaceKind']> = new Set(['web_api', 'web_fullstack', 'worker_service'])
@@ -538,7 +552,7 @@ function synthesizeWhiteBoxWorkflows(input: {
  * degrades to the plain planner and is surfaced through `matrixStats.error` (no silent fallback).
  */
 export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise<WhiteBoxPipelineResult> {
-  const startedAt = Date.now(), env = input.env ?? process.env
+  const startedAt = Date.now(), env = input.env ?? process.env, hunters = input.llmAudit === 'hunters'
   let matrix: WorkspaceAuditMatrix | null = null, error: string | undefined
   const layout = detectRepoLayout(input.repoDir)
   try { matrix = buildWorkspaceAuditMatrix(input.repoDir, { layout }) } catch (err) { error = `static_matrix: ${errText(err)}` }
@@ -560,11 +574,15 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
 
   let sca: ScaPhaseResult = { leads: [], basePathsByApp: new Map(), confirmed: 0, plausible: 0, errors: 0, scanned: 0, skipped: 0, trivy: 'not_run', trivyErrors: 0, trivyAppStatus: {}, results: [] }
   if (auditable.length > 0 && !input.signal?.aborted) {
-    try { sca = await runScaPhase(input.repoDir, webAuditable, input) } catch (err) { error = [error, `sca: ${errText(err)}`].filter(Boolean).join('; ') }
+    try { sca = await runScaPhase(input.repoDir, webAuditable, hunters ? { ...input, trivy: 'off' } : input) } catch (err) { error = [error, `sca: ${errText(err)}`].filter(Boolean).join('; ') }
   }
   if (sca.firstError) error = [error, `sca: ${sca.firstError}`].filter(Boolean).join('; ')
+  const trivyOn = input.trivy !== 'off' && env.KOVO_SCA_TRIVY !== '0' && env.KOVO_SCA_TRIVY !== 'off'
+  const deferredScaResults = hunters && trivyOn && webAuditable.length > 0 && !input.signal?.aborted
+    ? runScaPhase(input.repoDir, webAuditable, input).then(r => r.results, () => [] as readonly ScaCorrelationResult[])
+    : undefined
 
-  const sharded = shouldShard(input.repoDir, layout, matrix, env), withInputs = sharded && auditable.length > 0
+  const sharded = !hunters && shouldShard(input.repoDir, layout, matrix, env), withInputs = sharded && auditable.length > 0
   // Raw WB-1 units (config-declared origins only): the auditor binds the rest via repo -> origin correlation.
   const relRootOf = new Map(apps.map(a => [a.unit.appId, a.relRoot] as const))
   const closureOf = new Map(auditable.map(a => {
@@ -614,8 +632,9 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     .map(a => toAnomalySummary(a, basePathOf.get(a.appId), input.runtimeServerActions, originsOf.get(a.appId)))
   let planStats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
   // With WB inputs: the repo-root-jailed, obligation-enriched sharded auditor directly. Chunked mode keeps the planner.
-  const planned: { readonly hypotheses: readonly CodeGuidedHypothesis[]; readonly auditMode?: WhiteBoxPlanStats['auditMode'] } = withInputs
-    ? await runShardedAppAudit({
+  const planned: { readonly hypotheses: readonly CodeGuidedHypothesis[]; readonly auditMode?: WhiteBoxPlanStats['auditMode'] } = hunters
+    ? { hypotheses: [], auditMode: 'hunters_stream' }
+    : withInputs ? await runShardedAppAudit({
       repoDir: input.repoDir, authXRay: input.authXRay, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
       ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}), ...(input.signal ? { signal: input.signal } : {}), ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}),
       ...(input.repoBash ? { repoBash: input.repoBash } : {}), ...(input.runtimeServerActions?.length ? { runtimeServerActions: input.runtimeServerActions } : {}), env,
@@ -656,7 +675,8 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     const seen = new Set(existingByKey.keys())
     const dedupe = (h: CodeGuidedHypothesis): boolean => { const k = hypKey(h); if (seen.has(k)) return false; seen.add(k); return true }
     // Highest-priority leads (critical SCA, high-severity sibling diffs) survive the append cap first.
-    const all = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads: sca.leads, obligations: obligationLeads, allowedOrigins: input.allowedOrigins, policyLeads })
+    // Hunters mode binds obligations to static routes like the sharded auditor's own promotion (sharded parity).
+    const all = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads: sca.leads, obligations: obligationLeads, allowedOrigins: input.allowedOrigins, policyLeads, ...(hunters ? { staticRoutes } : {}) })
     // Role-premise (sibling RBAC) dossiers are bounded by the policy `maxLeads` budget and, like the sharded auditor's
     // protected deterministic set, never displaced by the generic append cap (sharded / chunked parity).
     // When an LLM hypothesis already targets the same route, merge `rolePremise` + deterministic policy provenance onto it
@@ -675,7 +695,8 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     const promoted = all.filter(h => h.rolePremise === undefined)
       .map((h, i) => ({ h, i })).sort((a, b) => (b.h.priority ?? 0) - (a.h.priority ?? 0) || a.i - b.i).map(x => x.h)
       .filter(dedupe)
-      .slice(0, MAX_DETERMINISTIC_APPENDED)
+      // The append cap only stops promoted leads drowning planner hypotheses; with no planner every promoted dossier stays.
+      .slice(0, hunters ? undefined : MAX_DETERMINISTIC_APPENDED)
     deterministicAppended = promoted.length + rbac.length + rbacMerged
     hypotheses = [...promoted, ...rbac, ...hypotheses]
   }
@@ -708,7 +729,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
 
   const countKind = (k: WorkspaceAppUnit['surfaceKind']): number => apps.filter(a => a.unit.surfaceKind === k).length
   const matrixStats: WhiteBoxStaticMatrixStats = {
-    mode: planned.auditMode === 'sharded_app' ? 'sharded_app' : 'chunked',
+    mode: planned.auditMode === 'sharded_app' || planned.auditMode === 'hunters_stream' ? planned.auditMode : 'chunked',
     appsTotal: apps.length, webApps: apps.filter(a => isWebUnit(a.unit)).length,
     desktopOrCliApps: countKind('desktop_or_cli'), libraryApps: countKind('library'),
     staticRoutes: allRoutes.length, staticRoutesForwarded: staticRoutes.length, siblingAnomalies: anomalies.length,
@@ -725,10 +746,14 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     ...(policyOn ? { policyLeads: policyLeads.length, ...(policyModelTruncated !== undefined ? { policyModelTruncated } : {}) } : {}),
     ...(p3On ? { policyDossiers: hypotheses.filter(h => h.rolePremise !== undefined).length, workflowPlans: workflowPlans.length } : {}),
   }
+  if (hunters) planStats = { ...planStats, hypothesesCount: hypotheses.length, elapsedMs: Date.now() - startedAt, auditMode: 'hunters_stream', deterministicPromotedCount: hypotheses.length }
   try { input.onPlanStats?.(planStats) } catch { /* observer only */ }
   try { input.onMatrixStats?.(matrixStats) } catch { /* observer only */ }
   const obligations = obligationReport?.obligations ?? []
-  return { hypotheses, planStats, matrixStats, ...(sca.results.length > 0 ? { scaResults: sca.results } : {}), ...(p3On ? { workflowPlans } : {}), ...(obligations.length > 0 ? { obligations } : {}) }
+  return {
+    hypotheses, planStats, matrixStats, ...(sca.results.length > 0 ? { scaResults: sca.results } : {}), ...(p3On ? { workflowPlans } : {}),
+    ...(obligations.length > 0 ? { obligations } : {}), ...(deferredScaResults ? { deferredScaResults } : {}),
+  }
 }
 
 /** Human-readable one-liner for the `v9.option7.wb_static_matrix` run event (counts only). */

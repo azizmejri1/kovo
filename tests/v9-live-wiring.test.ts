@@ -164,6 +164,9 @@ test('2: live paygrid runs Option 7 through real adapters, confirms via kernel, 
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+    // The inline LLM wb_plan planner bridged below runs only in the classic (Lead Market OFF) flow; with the default
+    // Lead Market the pre-pass is $0-LLM (`hunters_stream`, locked by tests/v11-no-prepass-waterfall.test.ts).
+    KOVO_V10_LEAD_MARKET: '0',
   })
   let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
   let mock: Awaited<ReturnType<typeof createMockResponsesServer>> | null = null
@@ -1414,6 +1417,7 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
 
     // Run maybeRunV9Option7Engine with v9RepoDir + onFact -> emits v9.option7.wb_plan and persists concise fact
     const ok = await maybeRunV9Option7Engine({
+      leadMarketEnabled: false, // inline planner telemetry (Lead Market ON = $0-LLM hunters_stream pre-pass, see v11-no-prepass-waterfall)
       storage,
       v9RepoDir: repoDir,
       allowedOrigins: [apiOrigin],

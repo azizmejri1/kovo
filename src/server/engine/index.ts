@@ -384,16 +384,21 @@ async function runNativeWhiteBoxPlan(
   routes: Option7EngineDeps['routes'],
   runtimeServerActions: readonly RuntimeServerAction[] | undefined,
   turnDriver: NonNullable<Option7EngineDeps['turnDriver']>,
-): Promise<{ readonly hypotheses: readonly CodeAuditHypothesis[]; readonly workflowPlans: readonly WorkflowPlan[]; readonly obligations: readonly DataAccessObligation[] }> {
+  llmAudit: 'inline' | 'hunters',
+): Promise<{
+  readonly hypotheses: readonly CodeAuditHypothesis[]; readonly workflowPlans: readonly WorkflowPlan[]; readonly obligations: readonly DataAccessObligation[]
+  readonly deferredScaResults?: Promise<readonly ScaCorrelationResult[]>
+}> {
   let stats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
   // Discovered live routes let multi-repo `<owner>/<repo>` roots bind to their live origin by path overlap.
   const liveRoutes = routes
     .filter(r => typeof r.origin === 'string' && (r.origin.startsWith('http://') || r.origin.startsWith('https://')))
     .map(r => ({ origin: r.origin, pathTemplate: r.pathTemplate }))
   const budgetUsd = positiveNum(seam.budgetUsd) ?? (() => { try { return positiveNum(seam.storage.run(runId).budgetUsd) } catch { return undefined } })()
-  // WB-1 static matrix + WB-2 SCA x config + WB-3 (sharded) auditor: the single white-box pre-pass.
+  // WB-1 static matrix + WB-2 SCA x config + WB-3 (sharded) auditor: the single white-box pre-pass ($0-LLM in hunters mode).
   const wbResult = await runWhiteBoxPipeline({
     repoDir,
+    llmAudit,
     authXRay,
     allowedOrigins,
     allowedPersonas,
@@ -415,13 +420,16 @@ async function runNativeWhiteBoxPlan(
       runId,
       'v9.option7.wb_plan',
       [
-        `Option 7 white-box planner packed ${stats.filesPacked} file(s) (${stats.sourceChars} chars) and planned ${stats.hypothesesCount} hypothesis(es) in ${stats.elapsedMs}ms`,
+        stats.auditMode === 'hunters_stream'
+          ? `Option 7 white-box pre-pass ($0-LLM; multi-lens hunters stream LLM leads beside live verification) promoted ${stats.hypothesesCount} deterministic hypothesis(es) in ${stats.elapsedMs}ms`
+          : `Option 7 white-box planner packed ${stats.filesPacked} file(s) (${stats.sourceChars} chars) and planned ${stats.hypothesesCount} hypothesis(es) in ${stats.elapsedMs}ms`,
         stats.hypothesisCap !== undefined ? ` (cap ${stats.hypothesisCap}, ${stats.candidateHypotheses ?? 0} candidate(s))` : '',
         stats.reposDetected !== undefined ? `; repos: ${stats.reposPacked ?? 0}/${stats.reposDetected} packed, ${stats.reposWithHypotheses ?? 0} with hypotheses` : '',
         '.',
       ].join(''),
       {
         filesPacked: stats.filesPacked, sourceChars: stats.sourceChars, hypothesesCount: stats.hypothesesCount, elapsedMs: stats.elapsedMs,
+        ...(stats.auditMode !== undefined ? { auditMode: stats.auditMode } : {}),
         ...(stats.chunksTotal !== undefined ? { chunksTotal: stats.chunksTotal } : {}),
         ...(stats.chunksSucceeded !== undefined ? { chunksSucceeded: stats.chunksSucceeded } : {}),
         ...(stats.parseFailures !== undefined ? { parseFailures: stats.parseFailures } : {}),
@@ -450,7 +458,16 @@ async function runNativeWhiteBoxPlan(
     } catch { /* ignore */ }
   }
   const obligations = (wbResult as { readonly obligations?: readonly DataAccessObligation[] }).obligations ?? []
-  return { hypotheses: planned, workflowPlans: wbResult.workflowPlans ?? [], obligations }
+  return { hypotheses: planned, workflowPlans: wbResult.workflowPlans ?? [], obligations, ...(wbResult.deferredScaResults ? { deferredScaResults: wbResult.deferredScaResults } : {}) }
+}
+
+/** Late-inject the background Trivy-backed SCA results into `verify_corroborated` while the engine is still live. */
+function injectDeferredScaResults(seam: V9Option7ExecutionSeam, runId: string, pending: Promise<readonly ScaCorrelationResult[]>, engineLive: () => boolean): void {
+  void pending.then(results => {
+    if (!engineLive()) return
+    const apps = results.length > 0 ? injectWhiteBoxScaResults(seam, runId, { scaResults: results }) : 0
+    try { seam.storage.event(runId, 'v9.option7.sca_deferred', `Background Trivy-backed SCA finished: ${results.length} app result(s), ${apps} injected into verify_corroborated.`, { apps: results.length, injected: apps }) } catch { /* telemetry is additive */ }
+  })
 }
 
 /**
@@ -542,7 +559,15 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
           confirmedCount, confirmedFindings: result.confirmedFindings.length,
           costUsd, tokens: m?.tokens ?? 0, elapsedMs, terminationReason: m?.terminationReason ?? 'completed',
           turnsExecuted: result.turnsExecuted, repoDirResolved: Boolean(seam.v9RepoDir),
-          codeAuditHypotheses: codeAuditHypothesesCount,
+          // Streamed multi-lens hunter leads are white-box hypotheses too (the scorecard's `wb_hypotheses_count` reads this).
+          codeAuditHypotheses: codeAuditHypothesesCount + hunterLeadsOf(result), codeAuditHypothesesPrePass: codeAuditHypothesesCount,
+          ...(result.hunters ? {
+            hunters: {
+              sessions: result.hunters.summaries.length, turns: result.hunters.summaries.reduce((n, s) => n + s.turns, 0),
+              leadsEmitted: hunterLeadsOf(result), leadsStreamed: result.hunters.leadsStreamed, skepticDropped: result.hunters.skepticDropped,
+              ...(result.hunters.firstLeadMs !== undefined ? { firstLeadMs: result.hunters.firstLeadMs } : {}),
+            },
+          } : {}),
           authXRayRoutes: result.authXRaySummary?.totalRoutes ?? 0,
           authXRayAsymmetries: result.authXRaySummary?.asymmetryCount ?? 0,
           prefixCachePreservedCount: result.prefixCachePreservedCount, capabilityUnlocks: result.capabilityUnlocks,
@@ -607,6 +632,8 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
     })
 }
 
+const hunterLeadsOf = (result: Option7RunResult): number => (result.hunters?.summaries ?? []).reduce((n, s) => n + s.leadsEmitted, 0)
+
 /** Release the run-shared `repo_bash` worker session (never throws; a failed close becomes one run event). */
 async function closeV9RepoBash(seam: V9Option7ExecutionSeam, runId: string): Promise<void> {
   if (!seam.closeRepoBash) return
@@ -652,17 +679,23 @@ async function runV9EngineWithTranscript(
   let plannedHypotheses: readonly CodeAuditHypothesis[] = []
   let plannedWorkflowPlans: readonly WorkflowPlan[] = []
   let plannedObligations: readonly DataAccessObligation[] = []
+  let deferredScaResults: Promise<readonly ScaCorrelationResult[]> | undefined
+  // v11 no-waterfall: with the Lead Market on, the 5 multi-lens hunters are the single LLM white-box path and stream leads
+  // beside live verification, so the pre-pass is $0-LLM (seconds) and never awaits a multi-turn planner ahead of the matrix
+  // sweep. Only the classic (Lead Market OFF) flow, which has no streaming hunters, keeps the inline planner.
+  const llmAudit = (seam.leadMarketEnabled ?? isV10LeadMarketEnabled()) ? 'hunters' as const : 'inline' as const
   if (repoDir && seam.v9RunCodeAudit) {
     await runCappedV9CodeAudit(seam, runRef.id)
   } else if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {
     const wbPlan = await runNativeWhiteBoxPlan(
       seam, runRef.id, repoDir, precomputedAuthXRay,
       resolveAllowedOriginsForPlan(seam, routes), resolveAllowedPersonasForPlan(seam, principals), routes,
-      runtimeServerActions, prePass.driver,
+      runtimeServerActions, prePass.driver, llmAudit,
     )
     plannedHypotheses = wbPlan.hypotheses
     plannedWorkflowPlans = wbPlan.workflowPlans
     plannedObligations = wbPlan.obligations
+    deferredScaResults = wbPlan.deferredScaResults
   }
   const storedHypotheses = seam.codeAuditHypotheses === undefined ? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id) : []
   const codeAuditHypotheses = seam.codeAuditHypotheses ?? [...plannedHypotheses, ...storedHypotheses]
@@ -683,6 +716,8 @@ async function runV9EngineWithTranscript(
   const worldStateOrigins = resolveAllowedOriginsForPlan(seam, routes)
   const renderWorldState = (): string => renderPersonaWorldState({ personaLedger, wireCatalog, allowedOrigins: worldStateOrigins })
   const initialWorldState = renderWorldState()
+  let engineLive = true
+  if (deferredScaResults) injectDeferredScaResults(seam, runRef.id, deferredScaResults, () => engineLive)
   try {
     const result = await runOption7V9Engine({
       runId: runRef.id,
@@ -727,6 +762,7 @@ async function runV9EngineWithTranscript(
     })
     return { result, codeAuditHypothesesCount: codeAuditHypotheses.length }
   } finally {
+    engineLive = false
     if (ownsCatalog) unregisterRunWireCatalog(runRef.id)
   }
 }

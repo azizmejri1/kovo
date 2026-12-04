@@ -447,6 +447,8 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_V9_ENGINE: undefined, // default-ON
+    // Pins the classic flow: the inline multi-repo wb_plan planner only runs with the Lead Market OFF (v11 hunters mode is $0-LLM).
+    KOVO_V10_LEAD_MARKET: '0',
     KOVO_V9_HTTP_TIMEOUT_MS: '1000', KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS: '2',
     // Phase-0 dead-host detection pays 3 sequential probe timeouts on the tarpit; 1s keeps it ~3s instead of 24s. (1s is
     // also the broker's per-request floor: a lower value is silently raised to 1s on the wire.)
