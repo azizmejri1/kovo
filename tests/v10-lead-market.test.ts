@@ -224,6 +224,40 @@ test('2b: LeadMarket admits leads losslessly past the legacy 250 active / 1000 h
   assert.equal(seen.size, total + 100 - 300)
 })
 
+test('2c: LeadMarket snapshot reports conservation-asserted FrontierLedger coverage and a byte-bounded topLeads window', () => {
+  const market = new LeadMarket()
+  const total = 400
+  for (let i = 0; i < total; i += 1) {
+    market.enqueue({ operationKey: i % 4 === 0 ? `trpc:items.get${i}` : `GET /api/cov/${i}`, vulnClass: 'broken_access_control', targetOracle: 'authz' })
+  }
+  let snap = market.snapshot()
+  assert.equal(snap.coverage.discoveredTotal, total)
+  assert.equal(snap.coverage.totals.queued, total)
+  assert.equal(snap.coverage.stopReason, null, 'queued leads remain: the frontier is still running')
+  assert.ok(snap.topLeads.length > 0 && snap.topLeads.length < total, 'topLeads is a bounded render window')
+  assert.equal(snap.topLeads.length + snap.topLeadsOmitted, total, 'omitted leads are counted, never silently dropped')
+  assert.ok(snap.topLeads.reduce((n, l) => n + Buffer.byteLength(JSON.stringify(l)), 0) <= 2_048, 'physical byte bound, not a count cap')
+
+  const confirmed = market.popNext()!, refuted = market.popNext()!, escalated = market.popNext()!
+  market.popNext() // left in flight
+  market.recordConfirm(confirmed.id)
+  market.recordKernelReject(refuted.id, 'missing victim readback')
+  market.recordRefute(refuted.id)
+  market.resolveEscalation(escalated.id, false)
+  assert.ok(market.reopenForDeepening(refuted.id), 'a refuted lead with a kernel reject is Wave-2 deepenable')
+  snap = market.snapshot()
+  const t = snap.coverage.totals
+  assert.equal(t.discovered, total)
+  assert.equal(t.discovered, t.queued + t.inFlight + t.probed + t.physicallyTruncated + t.droppedByArbitraryCap, 'conservation law')
+  assert.equal(t.queued, snap.totalQueued)
+  assert.equal(t.inFlight, snap.totalInFlight)
+  assert.deepEqual([t.queued, t.inFlight, t.probed, t.verdicted, t.confirmed], [total - 3, 1, 2, 1, 1])
+  assert.equal(t.droppedByArbitraryCap, 0)
+  assert.equal(snap.truncatedCount, t.physicallyTruncated)
+  assert.deepEqual(Object.keys(snap.coverage.byProtocol), ['rest', 'trpc'])
+  assert.equal(snap.coverage.byProtocol.rest!.discovered + snap.coverage.byProtocol.trpc!.discovered, total)
+})
+
 test('3: deterministic specialist seeds + 5 Flash-native hunters on the tactical pool, and ProofSynthesizer escalates stuck leads', async () => {
   assert.equal(SPECIALIST_AUDITORS.length, 4)
   const reasoningProfile = makeProfile({ id: 'p-reason', name: 'Reasoner', roleAffinity: 'reasoning', priority: 90 })

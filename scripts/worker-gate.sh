@@ -116,6 +116,14 @@ static_checks_declare() {
   if [[ -f scripts/check-operation-identity.ts && -f src/server/protocol/operation-key.ts ]]; then
     static_check "operation-identity guard (canonical opkey for dedup/fingerprint/trace-proof)" node scripts/check-operation-identity.ts
   fi
+  # Zero-arbitrary-caps AST guard (Council 7, <2s, parser-only over src/server minus kernel/tests): literal
+  # `.slice(0, N)` / `.splice(N)` draws, MAX_/DEFAULT_/_CAP/topN count constants outside run-safety-budgets.ts,
+  # literal-limit / unpaged store reads, and engine/discovery word-list regexes, under a per-file down-only
+  # ratchet (scripts/arbitrary-caps-baseline.json). Exports main() (in-process runner). Registered only when the
+  # tree ships the baseline (synthetic fixture mini-repos copy worker-gate.sh without it).
+  if [[ -f scripts/check-no-arbitrary-caps.ts && -f scripts/arbitrary-caps-baseline.json ]]; then
+    static_check "no-arbitrary-caps AST guard (monotone per-file ratchet)" node scripts/check-no-arbitrary-caps.ts
+  fi
   static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
   # Bug-museum test-signal canary (~2s): injects each escaped-class fault into a scratch tree and
   # requires the finding ledger to flag its expected row (kill rate must stay N/N; baseline green).
