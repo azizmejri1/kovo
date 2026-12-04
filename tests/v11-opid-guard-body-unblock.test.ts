@@ -20,7 +20,7 @@ import { hasPostFetchTenantCheck } from '../src/server/discovery/audit/data-acce
 import { nestGuardShape } from '../src/server/discovery/audit/policy-callee-guards.ts'
 import { extractPolicyModel } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { deriveCodeToRuntimeHypotheses, type ProgramGraph } from '../src/server/discovery/graph/program-graph.ts'
-import { triageCrownJewelAssets } from '../src/server/engine/asset-triage.ts'
+import { triageCrownJewelAssets } from './helpers/triage-wave.ts'
 import { loadCodeAuditHypothesesFromStorage, type V9Option7StorageSeam } from '../src/server/engine/index.ts'
 import { LeadMarket, MAX_INCONCLUSIVE_LEAD_ATTEMPTS, renderOriginRouteDirectory } from '../src/server/engine/lead-market.ts'
 import { buildHunterAsset, HUNTER_LIVE_TOOL_NAMES, offeredHunterLiveTools, renderHunterRouteLines } from '../src/server/engine/multi-lens-hunters.ts'

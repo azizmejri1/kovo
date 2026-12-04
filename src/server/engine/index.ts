@@ -52,7 +52,7 @@ export { createV9CorroboratedVerifier }
 export type { CorroboratedVerifyRequest, HostExchangeCustodyMeta, Option7CorroboratedResult, Option7CorroboratedVerifier, V9CorroboratedVerifierHandle }
 export { createV9DurableTranscriptWriter }
 export type { Option7AssistantOutput, Option7TurnEntry, Option7TurnRecord, V9DurableTranscriptWriter, V9DurableTranscriptWriterOptions } from './live-transcript-writer.ts'
-export { triageCrownJewelAssets } from './asset-triage.ts'
+export { triageCrownJewelAssetsDetailed } from './asset-triage.ts'
 export type { AssetTriageInput, CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
 export { EvidenceBus } from './evidence-bus.ts'
 export type { EvidenceBusEvent, EvidenceBusStats } from './evidence-bus.ts'

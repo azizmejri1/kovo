@@ -1,6 +1,6 @@
 /** V9-B Option 7 Coordinator — Crown-Jewel / v10 Lead Market engine over ProxyGrid, ContextForkManager, EvidenceBus & confirmation kernel. */
 import { createHash } from 'node:crypto'
-import { triageCrownJewelAssets, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
+import { triageCrownJewelAssetsDetailed, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { buildBrowserDiscoverySessionOptions, createProxyWiredBrowserSession, type BrowserAuthCookie, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
@@ -12,6 +12,7 @@ import { renderOriginRouteDirectory, type ExecutableLead, type ExecutableLeadInp
 import { applyLiveWorldStateAndDigest, ConfirmedEndpointLedger, renderConfirmedStatusDigest, wrapConfirmedSubmitVerifyScript } from './confirmed-endpoint-ledger.ts'
 import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import { executeLeadMarketSweep } from './specialist-auditors.ts'
+import { AssetFrontier, drainAssetFrontier, type AssetFrontierSnapshot, type AssetFrontierStoreOptions } from './option7-frontier-wiring.ts'
 import { isV10LeadMarketEnabled, type SpendControllerTelemetry } from './spend-controller.ts'
 import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
@@ -118,7 +119,7 @@ export interface Option7EngineDeps {
   readonly precomputedAuthXRay?: AuthXRayReport | null
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly negativeCache?: NegativeKnowledgeCache | null; readonly principalScopePolicy?: PrincipalScopePolicy | readonly string[]
-  readonly maxAssets?: number; readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
+  readonly maxAssets?: number; readonly frontierV2?: boolean; readonly frontierStore?: AssetFrontierStoreOptions; /* C7: drain the omitted triage tail (default KOVO_FRONTIER_V2, OFF) / durable backing */ readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
   readonly maxConcurrentBranches?: number; readonly maxForkDepth?: number; readonly compileMaxDepth?: number
   readonly draftCompiler?: (input: CausalChainCompileInput, options?: CausalAutoCompilerOptions) => CompiledReplayDraft
   readonly raceBurstCount?: number; readonly raceTimeoutMs?: number; readonly raceTransport?: Option7RaceTransport | null
@@ -161,7 +162,7 @@ export interface Option7RunResult {
   readonly busStats: EvidenceBusStats; readonly turnsExecuted: number; readonly notes: readonly string[]; readonly wave2?: Option7Wave2Stats
   readonly leadMarket?: LeadMarketSnapshot; readonly spendController?: SpendControllerTelemetry; readonly matrixSweep?: MatrixSweepResult
   readonly hunters?: { readonly summaries: readonly HunterSessionSummary[]; readonly topology: DomainTopologyManifest; readonly skepticDropped: number; readonly siblingLeadsEnqueued: number; readonly closedLoopPasses: number; readonly leadsStreamed: number; readonly firstLeadMs?: number }
-  readonly world?: MaterializedWorld
+  readonly world?: MaterializedWorld; readonly assetFrontier?: AssetFrontierSnapshot // C7 conservation-asserted asset + operation coverage (asset-owner path)
 }
 
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
@@ -207,7 +208,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly assetActivity = new Map<string, AssetActivity>(); private readonly policyBlockedCaps = new Set<string>()
   private readonly assetPrefixes = new Map<string, readonly ContextMessage[]>(); private readonly branchDigestVersion = new Map<string, number>()
   private liveRoutes: readonly GridRoute[] = []; private matrixRemainingLeads: readonly ExecutableLeadInput[] = []; private startedAtMs = 0; private policyOnlyTurns = 0
-  private leadMarketResult?: LeadMarketSnapshot; private spendResult?: SpendControllerTelemetry; private matrixSweepResult?: MatrixSweepResult; private huntersResult?: Option7RunResult['hunters']
+  private leadMarketResult?: LeadMarketSnapshot; private spendResult?: SpendControllerTelemetry; private matrixSweepResult?: MatrixSweepResult; private huntersResult?: Option7RunResult['hunters']; private assetFrontierResult?: AssetFrontierSnapshot
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
   private readonly verifiedExchangeIds = new Set<string>(); private readonly hostExchangeIds = new Map<string, string>()
   private readonly mintedValues = new Set<string>(); private readonly hunterAssets = new Map<string, CrownJewelAsset>(); private readonly leadAssetIds = new Map<string, string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
@@ -261,12 +262,12 @@ class Option7Engine implements Option7ToolContext {
       this.serviceOriginMap = correlateServiceOrigins({ allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report })
       await this.runWorldBuilder()
       const matrixLeads = await this.runMatrixSweep(); await staticAudit // Top-10 static-audit leads land in codeAuditHypotheses before triage + Lead Market seeding (Turn 1)
-      const assets = triageCrownJewelAssets({
+      const triage = triageCrownJewelAssetsDetailed({
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
         ...(this.deps.codeAuditHypotheses?.length ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
         principals: this.deps.principals, ...(this.deps.maxAssets !== undefined ? { maxAssets: this.deps.maxAssets } : {}),
         ...(this.deps.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: this.deps.edgeProtectedOrigins } : {}), ...(this.deps.runtimeServerActions?.length ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
-      })
+      }), assets = triage.assets
       if (this.deps.leadMarketEnabled ?? isV10LeadMarketEnabled()) {
         const sweep = await executeLeadMarketSweep({
           routes: this.liveRoutes, principals: this.deps.principals, allowedOrigins: this.allowedOrigins, authXRay: this.authXRayState.report,
@@ -288,27 +289,24 @@ class Option7Engine implements Option7ToolContext {
         this.huntersResult = { summaries: sweep.hunterSummaries, topology: sweep.topology, skepticDropped: sweep.skepticDropped, siblingLeadsEnqueued: sweep.siblingLeadsEnqueued, closedLoopPasses: sweep.closedLoopPasses, leadsStreamed: sweep.hunterLeadsStreamed, ...(sweep.firstHunterLeadMs !== undefined ? { firstLeadMs: sweep.firstHunterLeadMs } : {}) }
         return this.buildResult(sweep.assets.length > 0 ? sweep.assets : assets, browserSnapshot)
       }
-      let assetsSucceeded = 0, nextIdx = 0
+      let assetsSucceeded = 0
       const assetErrors: Array<{ assetId: string; error: unknown }> = []
-      const worker = async (): Promise<void> => {
-        while (nextIdx < assets.length) {
-          if (this.checkStopReason() !== null) return
-          const asset = assets[nextIdx++]!
-          try {
-            await this.runAssetOwner(asset)
-            await this.runOriginCoverage(asset)
-            assetsSucceeded += 1
-            this.emitFact({ kind: 'note', origin: this.preferredOriginForAsset(asset), summary: `Asset '${asset.assetId}' (${asset.category}) sweep completed (${this.confirmed.length} confirmed finding(s) run-wide).`,
-              data: { assetId: asset.assetId, category: asset.category, turnsExecuted: this.counts.turnsExecuted } })
-          } catch (err) {
-            if (isRunStopError(this, err)) return
-            this.notes.push(`asset '${asset.assetId}' isolated error: ${(err instanceof Error ? err.message : String(err)).slice(0, 220)}`); assetErrors.push({ assetId: asset.assetId, error: err })
-          }
+      const frontier = new AssetFrontier({ triage, ...(this.deps.frontierV2 !== undefined ? { frontierV2: this.deps.frontierV2 } : {}), ...(this.deps.frontierStore ? { store: this.deps.frontierStore } : {}) }) // C7: best-first pull, wave order preserved, omitted tail ledger-visible
+      this.assetFrontierResult = await drainAssetFrontier(frontier, { concurrency: this.assetConcurrency(), stopReason: () => this.checkStopReason(), runAsset: async ({ asset }) => {
+        try {
+          await this.runAssetOwner(asset)
+          await this.runOriginCoverage(asset)
+          assetsSucceeded += 1
+          this.emitFact({ kind: 'note', origin: this.preferredOriginForAsset(asset), summary: `Asset '${asset.assetId}' (${asset.category}) sweep completed (${this.confirmed.length} confirmed finding(s) run-wide).`,
+            data: { assetId: asset.assetId, category: asset.category, turnsExecuted: this.counts.turnsExecuted } })
+        } catch (err) {
+          if (isRunStopError(this, err)) return { confirmed: false, halt: true }
+          this.notes.push(`asset '${asset.assetId}' isolated error: ${(err instanceof Error ? err.message : String(err)).slice(0, 220)}`); assetErrors.push({ assetId: asset.assetId, error: err })
         }
-      }
-      await Promise.all(Array.from({ length: Math.min(assets.length, this.assetConcurrency()) }, () => worker()))
+        return { confirmed: this.confirmed.some(f => f.assetId === asset.assetId) }
+      } })
       if (assetsSucceeded === 0 && this.counts.turnsExecuted === 0 && assetErrors.length > 0 && this.checkStopReason() === null) throw assetErrors[0]!.error
-      return this.buildResult(assets, browserSnapshot)
+      return this.buildResult(frontier.frontierV2 ? frontier.allAssets() : assets, browserSnapshot)
     } finally {
       this.ledger.dispose(); this.forks.dispose(); this.bus.dispose(); this.grid.dispose(); this.deps.oracleHandlers?.codeGraph?.dispose()
       this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear(); this.leadAssetIds.clear(); this.assetPrefixes.clear(); this.branchDigestVersion.clear(); this.confirmedEndpoints.clear(); this.matrixRemainingLeads = []; this.succeededGets.clear(); this.verifiedExchangeIds.clear()
@@ -792,7 +790,7 @@ class Option7Engine implements Option7ToolContext {
       circuitBreakerSnapshot: this.circuit.getSnapshot(), busStats: this.bus.getStats(),
       turnsExecuted: this.counts.turnsExecuted, notes: [...this.notes], wave2: { rounds: 0, slices: 0, turns: 0, turnCap: null, skippedReason: WAVE2_RETIRED_REASON, policyOnlyTurns: this.policyOnlyTurns },
       ...(this.leadMarketResult ? { leadMarket: this.leadMarketResult } : {}), ...(this.spendResult ? { spendController: this.spendResult } : {}), ...(this.matrixSweepResult ? { matrixSweep: this.matrixSweepResult } : {}),
-      ...(this.huntersResult ? { hunters: this.huntersResult } : {}), ...(this.worldResult ? { world: this.worldResult } : {}),
+      ...(this.huntersResult ? { hunters: this.huntersResult } : {}), ...(this.worldResult ? { world: this.worldResult } : {}), ...(this.assetFrontierResult ? { assetFrontier: this.assetFrontierResult } : {}),
     }
   }
 }

@@ -20,6 +20,7 @@ import type { RuntimeServerAction } from './probing-helpers.ts'
 import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { RedactedBodySkeleton, WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
+import { frontierTelemetry, matrixSweepFrontierCoverage } from './option7-frontier-wiring.ts'
 
 export const KOVO_V10_MATRIX_SWEEP_ENV = 'KOVO_V10_MATRIX_SWEEP'
 
@@ -783,7 +784,7 @@ export function formatMatrixSweepSummary(result: MatrixSweepResult, origin: stri
         event: 'v10.matrix_sweep.completed', subkind: 'v10.matrix_sweep.completed', sweepId: result.sweepId,
         slotsPlanned: result.slotsPlanned, slotsExecuted: result.slotsExecuted, anomaliesFound: result.anomaliesFound, leadsProduced: result.leadsProduced.length,
         ...(result.confirmedCount !== undefined ? { confirmedCount: result.confirmedCount } : {}), ...(result.seededObjectsCount !== undefined ? { seededObjectsCount: result.seededObjectsCount } : {}),
-        ...(result.enrichedRoutesCount !== undefined ? { enrichedRoutesCount: result.enrichedRoutesCount } : {}), elapsedMs: result.elapsedMs, aborted: result.aborted, ...(result.slotsTotal !== undefined ? { slotsTotal: result.slotsTotal, slotsProbed: result.slotsProbed ?? result.slotsExecuted, slotsUnreached: result.slotsUnreached ?? 0, stopReason: result.stopReason ?? 'completed' } : {}),
+        ...(result.enrichedRoutesCount !== undefined ? { enrichedRoutesCount: result.enrichedRoutesCount } : {}), elapsedMs: result.elapsedMs, aborted: result.aborted, ...(result.slotsTotal !== undefined ? { slotsTotal: result.slotsTotal, slotsProbed: result.slotsProbed ?? result.slotsExecuted, slotsUnreached: result.slotsUnreached ?? 0, stopReason: result.stopReason ?? 'completed', frontier: frontierTelemetry(matrixSweepFrontierCoverage(result)) } : {}),
       },
     },
   }

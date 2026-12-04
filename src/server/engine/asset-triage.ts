@@ -636,12 +636,12 @@ function bucketUnmappedHighSignalByOrigin(
 export interface AssetTriageResult {
   readonly assets: CrownJewelAsset[]; readonly totalAssets: number; readonly carriedHypotheses: number; readonly nextCursor: number | null
   readonly omittedAssets: ReadonlyArray<{ readonly assetId: string; readonly category: string; readonly routeCount: number; readonly hypothesisCount: number; readonly score: number }>
+  readonly omittedAssetCards: readonly CrownJewelAsset[] // full score-ordered omitted cards: the Option-7 AssetFrontier accounts (KOVO_FRONTIER_V2: drains) the tail
 }
 /**
  * Cluster the merged route table into Crown-Jewel Assets with typed falsifiable invariants.
  * Deterministic: category priority, stable route keys, lexicographic asset ids, score ranking.
  */
-export const triageCrownJewelAssets = (input: AssetTriageInput): CrownJewelAsset[] => triageCrownJewelAssetsDetailed(input).assets
 export function triageCrownJewelAssetsDetailed(input: AssetTriageInput): AssetTriageResult {
   if (!Array.isArray(input.principals)) throw new TypeError('triageCrownJewelAssets requires a principals array.')
   const routes = mergeRoutes(input)
@@ -786,7 +786,7 @@ export function triageCrownJewelAssetsDetailed(input: AssetTriageInput): AssetTr
   const pinned = new Set(pool.filter(isDedicated).slice(0, dedicatedOriginCap(maxAssets)).map(a => a.assetId))
   const selected = selectAssetsWithOriginCoverage(pool, maxAssets, pinned)
   const selectedIds = new Set(selected.map(a => a.assetId)), omitted = pool.filter(a => !selectedIds.has(a.assetId)), carried = omitted.flatMap(a => a.codeAuditHypotheses ?? [])
-  const withReport = (assets: CrownJewelAsset[]): AssetTriageResult => ({ assets, totalAssets: pool.length, carriedHypotheses: carried.length, nextCursor: omitted.length > 0 ? selected.length : null,
+  const withReport = (assets: CrownJewelAsset[]): AssetTriageResult => ({ assets, totalAssets: pool.length, carriedHypotheses: carried.length, nextCursor: omitted.length > 0 ? selected.length : null, omittedAssetCards: omitted,
     omittedAssets: omitted.map(a => ({ assetId: a.assetId, category: a.category, routeCount: a.routes.length, hypothesisCount: a.codeAuditHypotheses?.length ?? 0, score: a.score })) })
   if (input.leadMarketFallback === true && (input.codeAuditHypotheses?.length ?? 0) === 0 && selected.length > 0) {
     const fallbackLeads = buildUnmappedEndpointSweepLeads(routes, input.principals, maxAssets * 4)

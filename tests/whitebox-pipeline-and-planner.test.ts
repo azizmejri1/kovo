@@ -21,7 +21,7 @@ import {
 } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import { isHighSignalHypothesis, splitHighSignalOrigins } from '../src/server/engine/asset-origin-split.ts'
-import { triageCrownJewelAssets } from '../src/server/engine/asset-triage.ts'
+import { triageCrownJewelAssets } from './helpers/triage-wave.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
 import { newParseResult } from '../src/server/engine/auth-xray-parsers.ts'
 import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'

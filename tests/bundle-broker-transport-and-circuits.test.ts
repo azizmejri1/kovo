@@ -53,7 +53,7 @@ import {
   normalizeEdgeProtectedOrigins,
   splitHighSignalOrigins,
 } from '../src/server/engine/asset-origin-split.ts'
-import { triageCrownJewelAssets } from '../src/server/engine/asset-triage.ts'
+import { triageCrownJewelAssets } from './helpers/triage-wave.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
 import { renderPolicyRecovery, SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/engine/broker-policy.ts'
 import { isAuthInfraRoute, probeNewCapabilityAgainstGrid } from '../src/server/engine/capability-matrix-prober.ts'
