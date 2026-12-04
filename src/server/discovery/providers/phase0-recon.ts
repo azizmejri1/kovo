@@ -7004,7 +7004,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     ...(truncations.length > 0 ? { truncations } : {}),
   })
   storage.updateRunPhase0Completed(runId, Date.now())
-  const discoverySpi = signal.aborted ? undefined : await runPhase0DiscoverySpi({ runId, origins: normalizedOrigins, broker, grant, signal, maxRequests: perOriginCap * normalizedOrigins.length - requestsUsed, graph: phase0ProgramGraph, browser: params.browser, personas: params.personas, assignmentId: params.assignmentId, requestTimeoutMs })
+  const discoverySpi = signal.aborted ? undefined : await runPhase0DiscoverySpi({ runId, origins: normalizedOrigins, broker, grant, signal, maxRequests: perOriginCap * normalizedOrigins.length - requestsUsed, graph: phase0ProgramGraph, browser: params.browser, personas: params.personas, assignmentId: params.assignmentId, requestTimeoutMs, ...(params.reposDir ? { repoRoot: params.reposDir } : {}), ...(staticSnapshot ? { sourceFiles: staticSnapshot.sourceByPath } : {}) })
   return {
     requestsUsed,
     perOriginCap,

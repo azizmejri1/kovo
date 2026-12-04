@@ -25,6 +25,7 @@ import type {
   ProgramGraphPatch,
   SurfaceDelta,
 } from '../spi.ts'
+import { codeRoutesProviders } from './code-routes.ts'
 import { canonicalHttpOrigin, createDiscoveryEnv } from './env.ts'
 import { programGraphProvider } from './program-graph.ts'
 
@@ -165,6 +166,9 @@ export interface Phase0DiscoverySpiInput {
   readonly personas?: readonly string[]
   readonly assignmentId?: string
   readonly requestTimeoutMs?: number
+  /** Repository root + in-memory sources for the route IR (`code-routes`, only when `KOVO_ROUTE_IR_V2=1`). */
+  readonly repoRoot?: string
+  readonly sourceFiles?: ReadonlyMap<string, string>
 }
 
 /** Bounded, value-free summary of the Phase-0 discovery SPI pass. */
@@ -195,7 +199,8 @@ export async function runPhase0DiscoverySpi(input: Phase0DiscoverySpiInput): Pro
     origins,
     ...(input.personas?.length ? { personaIds: input.personas } : {}),
   }
-  const { delta, ...providers } = await runDiscoveryProviders(target, env)
+  const registered = [...DISCOVERY_PROVIDERS, ...codeRoutesProviders({ ...(input.repoRoot ? { root: input.repoRoot } : {}), ...(input.sourceFiles ? { files: input.sourceFiles } : {}) })]
+  const { delta, ...providers } = await runDiscoveryProviders(target, env, registered)
   const plan = planDetectorHypotheses(env.graph, delta)
   return {
     providers,
