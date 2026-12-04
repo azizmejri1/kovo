@@ -508,7 +508,7 @@ export function createV9LiveOracleHandlers(deps: {
           targetOrigins: approvedOrigins,
           signal: host.signal,
           canaryBroker: host.canaryBroker,
-          capabilityVault: custody.vault,
+          capabilityVault: custody.vault, ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}), // script tenancy mints must reach the adjudicator's ledger
           ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
         })
         const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null

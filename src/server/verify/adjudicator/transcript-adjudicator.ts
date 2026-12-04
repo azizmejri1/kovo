@@ -75,7 +75,7 @@ export type MissingFactSlot =
   | 'attacker_baseline' | 'victim_seed' | 'after_readback' | 'denied_control' | 'role_restriction_premise'
   | 'role_mutation_effect' | 'terminal_impact' | 'state_transition_control' | 'economic_conservation_readback'
   | 'attacker_provenance_control' | 'preflight_replay' | 'oast_callback' | 'browser_execution_witness'
-  | 'successful_probe'
+  | 'successful_probe' | 'secondary_fk_premise'
 
 export interface AdjudicateTranscriptInput {
   readonly bugClass?: AdjudicatorBugClass
@@ -195,6 +195,7 @@ const MISSING_FACT_RECOVERY: Readonly<Record<MissingFactSlot, string>> = Object.
   oast_callback: 'Next step: inject a host-minted canary URL/DNS host into the outbound sink and confirm the callback arrived before adjudicating.',
   browser_execution_witness: 'Next step: navigate to the rendering page via ctx.browser(...) and verify the injected sentinel executes in the DOM.',
   successful_probe: 'Next step: the attacker probe was denied or returned no protected data, so this boundary held for that persona/object — probe a different object, operation, or persona pair instead of resubmitting the same reproducer.',
+  secondary_fk_premise: "Next step: a secondary-FK write needs host-provable FK ownership plus a host mutation canary — as org_a_owner GET the empty-query collection listing the victim FK id (e.g. GET /teams), as org_b_owner GET the same collection (baseline), mint ctx.canary.mint({ purpose: 'attacker_mutation', principalId: 'org_b_owner' }) and send it in org_b_owner's create body with the victim FK, bracket the create with identical before/after readbacks, then send the same create as anon (401/403).",
 })
 
 /** Extract a leading machine token (`foo_bar: ...`) or normalized code from structured oracle rejection reasons. */
@@ -218,7 +219,7 @@ const REASON_FALLBACK_SLOTS: ReadonlyArray<readonly [MissingFactSlot, readonly s
   ['preflight_replay', ['preflight', 'is not a succeeding probe exchange']],
 ]
 
-const WRITE_DELETE_SEED_CODES: ReadonlySet<string> = new Set(['missing_victim_seed_canary', 'victim_mint_unbound'])
+const WRITE_DELETE_SEED_CODES: ReadonlySet<string> = new Set(['missing_victim_seed_canary', 'victim_mint_unbound']); /** Secondary-FK write class hints (`secondary_fk_bola`, `secondary-fk write`, `foreign_key_injection`, `fk_bola`, ...). */ const SECONDARY_FK_HINT_RE = /secondary[_\s-]?fk|foreign[_\s-]?key|(?:^|[_\s-])fk[_\s-](?:bola|write|binding|injection)/
 
 /** Map a kernel `rejectedBy` code and/or structured reason into a typed `MissingFactSlot`. */
 export function classifyMissingFactSlot(
@@ -392,6 +393,7 @@ function factCarriesToken(fact: HostExchangeFact, token: string): boolean {
 export function bugClassFromVulnClassHint(vulnClassHint: string | null | undefined): Exclude<AdjudicatorBugClass, 'auto'> | null {
   const hint = norm(vulnClassHint)
   if (!hint) return null
+  if (SECONDARY_FK_HINT_RE.test(hint)) return 'authz_tenancy' // ahead of the `injection` substring rule (`foreign_key_injection` is a tenancy write)
   if (hint.includes('ssrf') || hint.includes('xxe') || hint.includes('oob') || hint.includes('oast')) return 'ssrf_oast'
   if (hint.includes('xss') || hint.includes('dom') || hint.includes('markup')) return 'xss_dom'
   if (hint.includes('redirect')) return 'open_redirect'
@@ -490,7 +492,8 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
     })
     const tenancyMode = typeof out.evidence.mode === 'string' ? out.evidence.mode : (input.mode ?? null)
     const isWriteOrDelete = tenancyMode === 'write' || tenancyMode === 'delete' || (!tenancyMode && decodedTerm !== null && !decodedTerm.isReadOperation)
-    const missingFact = out.confirmed ? null : classifyMissingFactSlot(out.oracleId, out.rejectedBy, out.reason, { isWriteOrDelete, mode: tenancyMode })
+    const slot = out.confirmed ? null : classifyMissingFactSlot(out.oracleId, out.rejectedBy, out.reason, { isWriteOrDelete, mode: tenancyMode }), isSecFk = tenancyMode === 'secondary_fk_write' || SECONDARY_FK_HINT_RE.test(norm(input.vulnClassHint))
+    const missingFact: MissingFactSlot | null = !out.confirmed && isSecFk && (slot === null || slot === 'victim_seed' || slot === 'victim_anchor') ? 'secondary_fk_premise' : slot // secondary-FK writes never carry a victim_seed: name the FK-ownership + attacker_mutation premise
     return {
       confirmed: out.confirmed,
       adjudicatorPath: out.oracleId,
