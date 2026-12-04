@@ -824,7 +824,14 @@ stamp_merge_gate_note() {
       node -e 'const c=require("node:crypto");console.log(c.createHash("sha256").update(process.argv[1]).digest("hex"))' "${base_sha}|${merged_sha}|${tree_sha}|${GATE_CMD}"
     fi
   )"
-  git -C "$REPO_ROOT" notes --ref=refs/notes/merge-gate add -f -m "merge-gate: PASS ${digest} ${tree_sha}" "$merged_sha" >/dev/null 2>&1
+  local -a id_args=()
+  if [[ -z "${GIT_COMMITTER_NAME:-}" || -z "${GIT_AUTHOR_NAME:-}" ]] && [[ -z "$(git -C "$REPO_ROOT" config --get user.name 2>/dev/null || true)" ]]; then
+    id_args+=(-c user.name="kovo-merge-stream")
+  fi
+  if [[ -z "${GIT_COMMITTER_EMAIL:-}" || -z "${GIT_AUTHOR_EMAIL:-}" ]] && [[ -z "$(git -C "$REPO_ROOT" config --get user.email 2>/dev/null || true)" ]]; then
+    id_args+=(-c user.email="merge-stream@kovo.local")
+  fi
+  git -C "$REPO_ROOT" ${id_args[@]+"${id_args[@]}"} notes --ref=refs/notes/merge-gate add -f -m "merge-gate: PASS ${digest} ${tree_sha}" "$merged_sha" >/dev/null 2>&1
 }
 
 # fast_forward_base <old_sha> <new_sha> <label>: CAS fast-forward of refs/heads/BASE_REF.

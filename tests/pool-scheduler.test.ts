@@ -459,11 +459,16 @@ function initLocalAndRemoteRepo() {
   const remoteRepo = join(remoteHome, 'guardian-lab', 'repo')
   mkdirSync(dirname(remoteRepo), { recursive: true })
   git(localRepo, 'init', '-b', 'main')
+  git(localRepo, 'config', 'user.email', 'test@example.com')
+  git(localRepo, 'config', 'user.name', 'Test')
+  git(localRepo, 'config', 'core.hooksPath', '/dev/null')
   writeFileSync(join(localRepo, 'README.md'), 'hello\n')
   git(localRepo, 'add', 'README.md')
   git(localRepo, 'commit', '-m', 'init')
   const mainSha = git(localRepo, 'rev-parse', 'HEAD')
   execFileSync('git', ['clone', '--quiet', localRepo, remoteRepo], { encoding: 'utf8' })
+  git(remoteRepo, 'config', 'user.email', 'test@example.com')
+  git(remoteRepo, 'config', 'user.name', 'Test')
   return { localRepo, remoteHome, remoteRepo, mainSha }
 }
 
@@ -612,10 +617,10 @@ describe('pool-scheduler: remote PATH probe and remote-gate execution', () => {
 
     const stateDir = tmp()
     const traceFile = join(tmp(), 'merge-trace.log')
-    // Remote probe reports an idle 64-core box so pool-scheduler pick --job merge-gate selects kovo-worker-1.
+    // Remote probe reports a 100%-idle 64-core box so pool-scheduler pick --job merge-gate selects kovo-worker-1.
     const { sshPath, scpPath } = createFakeSshShims(remoteHome, {
       traceFile,
-      probeLine: '0.01 0.01 64 268435456 250000000 1 1 1 0',
+      probeLine: '0.00 0.00 64 268435456 268435456 1 1 1 0',
     })
     const baseEnv = {
       ...process.env,
