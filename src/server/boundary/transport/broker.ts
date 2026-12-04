@@ -70,7 +70,8 @@ import { createH1Transport } from './transports/h1.ts'
 import { createH2Transport } from './transports/h2.ts'
 import { createWsTransport } from './transports/ws.ts'
 import { bodyPreviewLimit, withAbort } from './wire-helpers.ts'
-import { isIdentitySessionCookieName } from './session-cookie-names.ts'
+import { forgetPersonaCookieJars, isBehavioralIdentityCookie, notePersonaCookieJar } from '../identity/cookie-ablation.ts'
+import type { PersonaCookieLedger } from '../identity/cookie-ablation.ts'
 import { err, ok, unwrapOrThrow, type BrokerRejection, type Result } from '../../core/fx/index.ts'
 export { websocketResultToExchange } from './wire-helpers.ts'
 
@@ -1200,7 +1201,9 @@ function parseSetCookies(headers: IncomingHttpHeaders): SetCookieSummary[] {
 function sessionCookiePolicy(headers: IncomingHttpHeaders): PublicObservation['sessionCookiePolicy'] | undefined {
   const cookies = parseSetCookies(headers)
   if (!cookies.length) return undefined
-  const sessionCookies = cookies.filter(c => /(?:^|\b)(?:sess|sid|auth|token|jwt|__session|__host-)/i.test(c.name))
+  // Behavioral, name-agnostic: a Set-Cookie is identity-bearing when its value is high-entropy or JWT-shaped.
+  const raw = ([] as string[]).concat(headers['set-cookie'] ?? [])
+  const sessionCookies = cookies.filter((_c, i) => isBehavioralIdentityCookie(raw[i]?.split(';', 1)[0]?.split('=').slice(1).join('=') ?? ''))
   if (!sessionCookies.length) return 'none'
   const allSecure = sessionCookies.every(c => c.secure)
   const allHttpOnly = sessionCookies.every(c => c.httpOnly)
@@ -2123,8 +2126,8 @@ export class RequestBroker implements BrokerPort {
   /** Per-run persona-scope mismatch diagnostics (cleared cleanly on `disposeRun`). */
   private readonly personaScopeMismatchesByRun = new Map<string, Array<{ origin: string; expected: string; observed: string; source: string }>>()
   private readonly personaScopeMismatchKeysByRun = new Map<string, Set<string>>()
-  /** Per-run map: origin\0cookieName\0valueHash → persona that first presented it (session ownership). */
-  private readonly personaSessionOwnersByRun = new Map<string, Map<string, string>>()
+  /** Per-run behavioral identity-cookie ledger (origin → persona → value digests; first presenter owns a session). */
+  private readonly personaSessionOwnersByRun = new Map<string, PersonaCookieLedger>()
   /** Per-run fail-closed redaction registries (never evict live-run secrets; cleared on `disposeRun`). */
   private readonly redactedSecretsByRun = new Map<string, Map<string, NamedSecret>>()
   /** Per-run lifecycle reference counts (`jarRefs` + `pinned`) for registered redaction secrets. */
@@ -2282,9 +2285,9 @@ export class RequestBroker implements BrokerPort {
   }
 
   /**
-   * Detect two personas riding one server-side session. The login-minted session cookie is the
-   * server's handle on one identity: if a second persona presents the same value for the same origin
-   * then at most one of them is served its declared scope. Returns true on a disagreement.
+   * Detect two personas riding one server-side session: a second persona presenting the same value of
+   * a behaviorally classified identity carrier (`IdentityCarrierSet`, never cookie names) on the same
+   * origin. At most one of them is served its declared scope. Returns true on a disagreement.
    */
   private notePersonaSessionSharing(input: {
     origin: string
@@ -2294,36 +2297,20 @@ export class RequestBroker implements BrokerPort {
     storage?: SecondOrderStore
   }): boolean {
     const runKey = normalizeRunKey(input.runId)
-    let owners = this.personaSessionOwnersByRun.get(runKey)
-    let shared = false
-    for (const [name, value] of input.cookies) {
-      if (!isIdentitySessionCookieName(name) || value.length < 8) continue
-      if (!owners) {
-        owners = new Map<string, string>()
-        this.personaSessionOwnersByRun.set(runKey, owners)
-      }
-      const key = `${input.origin}\0${name}\0${createHash('sha256').update(value).digest('hex').slice(0, 16)}`
-      const owner = owners.get(key)
-      if (owner === undefined) {
-        if (owners.size >= 4_096) {
-          const oldest = owners.keys().next().value
-          if (oldest !== undefined) owners.delete(oldest)
-        }
-        owners.set(key, input.persona)
-        continue
-      }
-      if (owner === input.persona) continue
-      shared = true
+    let ledger = this.personaSessionOwnersByRun.get(runKey)
+    if (!ledger) this.personaSessionOwnersByRun.set(runKey, ledger = new Map())
+    const shares = notePersonaCookieJar(ledger, input)
+    for (const share of shares) {
       this.notePersonaScopeMismatch({
         origin: input.origin,
         expected: input.persona,
-        observed: owner,
-        source: `vault_session:${name}`,
+        observed: share.observed,
+        source: `vault_session:${share.cookie}`,
         runId: runKey,
         ...(input.storage ? { storage: input.storage } : {}),
       })
     }
-    return shared
+    return shares.length > 0
   }
 
   /**
@@ -5293,9 +5280,7 @@ export class RequestBroker implements BrokerPort {
     const owners = this.personaSessionOwnersByRun.get(runKey)
     this.isolatedSessions.evictPersona(runKey, input.personaHandle)
     if (owners) {
-      for (const [fp, ownerPersona] of owners.entries()) {
-        if (ownerPersona === input.personaHandle) owners.delete(fp)
-      }
+      forgetPersonaCookieJars(owners, input.personaHandle)
       if (owners.size === 0) this.personaSessionOwnersByRun.delete(runKey)
     }
     let reminted = false

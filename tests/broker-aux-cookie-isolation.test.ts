@@ -13,7 +13,7 @@ import test, { describe } from 'node:test'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant, PublicAddress, RawHttpResponse } from '../src/server/boundary/transport/broker.ts'
-import { isIdentitySessionCookieName } from '../src/server/boundary/transport/session-cookie-names.ts'
+import { classifyIdentityCookies } from '../src/server/boundary/identity/cookie-ablation.ts'
 
 const origin = 'https://app.aux-cookie.example'
 const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }
@@ -68,18 +68,18 @@ async function runPair(cookieA: string, cookieB: string) {
 }
 
 describe('broker shared-session quarantine ignores auxiliary auth cookies', () => {
-  test('identity cookie names participate; auxiliary names never do', () => {
-    for (const name of [
-      'next-auth.session-token', '__Secure-next-auth.session-token', '__Secure-next-auth.session-token.0',
-      'authjs.session-token', 'sid', 'connect.sid', 'jwt', 'access_token', 'id_token', 'auth_token', 'rb_sid',
-    ]) assert.equal(isIdentitySessionCookieName(name), true, name)
-    for (const name of [
-      'next-auth.callback-url', '__Secure-next-auth.callback-url', 'next-auth.csrf-token', '__Host-next-auth.csrf-token',
-      'authjs.callback-url', 'authjs.csrf-token', 'authjs.pkce.code_verifier', 'next-auth.pkce.code_verifier',
-      'next-auth.state', 'authjs.nonce', 'sb-project-auth-token-code-verifier', '__clerk_redirect_url', 'auth_return_to',
-      'session_locale', 'auth_lang', 'session_theme', 'auth_consent', 'auth_provider', 'auth_error', 'XSRF-TOKEN', 'csrf_session',
-      'locale', '_ga', '_gid',
-    ]) assert.equal(isIdentitySessionCookieName(name), false, name)
+  test('shared auxiliary cookies classify as non-carriers next to distinct session tokens', () => {
+    const set = classifyIdentityCookies({
+      org_a_owner: `${sharedAux}; next-auth.session-token=session-token-for-org-a-0001`,
+      org_b_owner: `${sharedAux}; next-auth.session-token=session-token-for-org-b-0002`,
+    })
+    assert.deepEqual([...set.carriers], ['next-auth.session-token'])
+    assert.deepEqual(Object.fromEntries(set.auxiliary), {
+      'next-auth.callback-url': 'trivial_value',
+      'next-auth.csrf-token': 'uniform_with_distinct_witness',
+      'authjs.pkce.code_verifier': 'uniform_with_distinct_witness',
+      'locale': 'uniform_with_distinct_witness',
+    })
   })
 
   test('personas sharing aux cookies but holding distinct session tokens are not quarantined', async () => {
@@ -101,10 +101,13 @@ describe('broker shared-session quarantine ignores auxiliary auth cookies', () =
     assert.equal(first.status, 200, 'the first persona to use a session owns it')
     await assert.rejects(broker.executeHttp(request('org_b_owner'), grant, signal), /Persona scope mismatch/)
     const mismatches = broker.getPersonaScopeMismatches()
-    assert.equal(mismatches.length, 1)
+    assert.equal(mismatches.length, 1, 'one mismatch per persona pair')
+    // Identical jars: nothing tells the identities apart, so every non-trivial shared cookie is a
+    // fail-closed carrier; the source names one of them (never the trivial callback URL).
     assert.deepEqual(
-      { expected: mismatches[0]?.expected, observed: mismatches[0]?.observed, source: mismatches[0]?.source },
-      { expected: 'org_b_owner', observed: 'org_a_owner', source: 'vault_session:next-auth.session-token' },
+      { expected: mismatches[0]?.expected, observed: mismatches[0]?.observed },
+      { expected: 'org_b_owner', observed: 'org_a_owner' },
     )
+    assert.match(mismatches[0]?.source ?? '', /^vault_session:(?!next-auth\.callback-url$)/)
   })
 })
