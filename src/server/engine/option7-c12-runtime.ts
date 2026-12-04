@@ -11,6 +11,9 @@
  *     as branch progress, so rejected verdicts no longer reset the identical-action stall guard: an identical replay
  *     loop ends within `OPTION7_BRANCH_STALL_TURNS`. Ending the branch AT the trip (immediate frontier advance) is
  *     behavior-changing and stays default-OFF behind `KOVO_V12_VERDICT_GATE_HALT` until it clears the Layer-1/2 gate.
+ *     The gated set is {@link VERDICT_TOOL_NAMES} (the coordinator's `VERDICT_TOOLS` is the same constant); typed
+ *     `use_prove_hypothesis` redirects are never strikes; full-duplex hunter sessions get the same per-session economy; a
+ *     wire exchange on an already-rejected operation does not open a new evidence epoch.
  *   - `resolveBranchMaxTurns`: finite, workload-scaled per-branch turn ceiling (never `Infinity`); an explicit
  *     operator `maxTurnsPerBranch` is still honoured, clamped to the same hard ceiling.
  *   - `startStartupLanes` + {@link WorldEscrow}: Lane A (host-known reachability / principals / seed operations) and
@@ -18,15 +21,18 @@
  *     tenant plus {@link WORLD_READY_REQUIREMENT} into the run's escrow. By default the coordinator awaits Lane B
  *     before Turn 1 (identical ordering to the sequential path); `KOVO_V12_TWO_LANE_STARTUP=1` lets Turn-1 work
  *     proceed while Lane B runs, and investigator branches park on the escrow at zero turn penalty.
- *   - {@link CodeMemo}: run-shared, byte-bounded memo of handler source windows so repeated Lead Market passes over
- *     the same handler reuse one jailed read.
+ *   - {@link CodeMemo}: run-shared, byte-bounded memo of handler source windows and model-issued `read_source` /
+ *     `grep_source` results, so repeated Lead Market passes, branches, and hunters reuse one jailed read.
+ *   - `withTrailingLiveContext`: live world state + confirmed digest ride in ONE trailing ephemeral user message, so the
+ *     cached branch prefix is never rewritten (zero self-inflicted KV prefix drift).
  *
  * Everything recorded here is secret-free (operation templates, oracle classes, reason codes, counters).
  */
 import { resolveBranchMaxTurns } from '../run-safety-budgets.ts'
+import { applyLiveWorldStateAndDigest } from './confirmed-endpoint-ledger.ts'
 import { disposeCodeMemo, getOrCreateCodeMemo, type CodeMemo, type CodeMemoStats } from './code-memo.ts'
 import { startStartupLanes, type StartupLanesHandle, type StartupTimingMetrics } from './startup-lanes.ts'
-import { VerdictGate, type VerdictGateDecision, type VerdictGateStats, type VerdictGateTripRecord } from './verdict-gate.ts'
+import { normalizeVerdictOpKey, VerdictGate, type VerdictGateDecision, type VerdictGateStats, type VerdictGateTripRecord } from './verdict-gate.ts'
 import { disposeWorldEscrow, getOrCreateWorldEscrow, type WorldEscrow, type WorldEscrowOutcome, type WorldEscrowStats, type WorldRequirement } from './world-escrow.ts'
 
 /** Behavior-changing 2-lane startup (Turn 1 without awaiting the World Builder) stays default-OFF behind this flag. */
@@ -35,8 +41,13 @@ export const TWO_LANE_STARTUP_ENV = 'KOVO_V12_TWO_LANE_STARTUP'
 export const VERDICT_GATE_HALT_ENV = 'KOVO_V12_VERDICT_GATE_HALT'
 /** Requirement Lane B fulfills once the World Builder settled (branches park on it under 2-lane startup). */
 export const WORLD_READY_REQUIREMENT: WorldRequirement = Object.freeze({ kind: 'handle', id: 'world_builder' })
-/** Verdict tools whose `verified: false` outcomes are gated (mirrors the coordinator's `VERDICT_TOOLS`). */
-const GATED_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_chain', 'verify_corroborated', 'submit_verify_script', 'verify_claim', 'run_experiment', 'prove_boundary'])
+/**
+ * THE verdict-bearing tool set (compiled drafts, direct oracles, host-adjudicated proofs incl. `prove_hypothesis`): the
+ * coordinator's `VERDICT_TOOLS` accounting and the VerdictGate both consume this one constant, so they cannot drift.
+ */
+export const VERDICT_TOOL_NAMES: ReadonlySet<string> = new Set(['verify_chain', 'verify_corroborated', 'submit_verify_script', 'verify_claim', 'run_experiment', 'prove_boundary', 'prove_hypothesis'])
+/** A typed zero-wire tool redirect (`verify_chain` -> `prove_hypothesis`) is routing guidance, never a kernel reject or strike. */
+export const isVerdictRedirect = (out: Readonly<Record<string, unknown>>): boolean => out.reasonCode === 'use_prove_hypothesis' || out.errorCode === 'USE_PROVE_HYPOTHESIS'
 /** Snake-case reason-code head of a prose kernel reason (`victim_anchor_public_or_shared: ...`). */
 const REASON_CODE_HEAD_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?::[a-z0-9_]+)?/i
 /** Reason-code byte bound when a reject carries only prose (digits / exchange ids templated first). */
@@ -82,7 +93,7 @@ function reasonCodeOf(out: Readonly<Record<string, unknown>>): string {
 }
 
 function opKeyOf(input: VerdictSignalInput, out: Readonly<Record<string, unknown>>): string {
-  const a = input.args
+  const t = input.args.target, a = t && typeof t === 'object' && !Array.isArray(t) ? { ...(t as Record<string, unknown>), ...input.args } : input.args // prove_hypothesis: `target {origin, method, path}`
   const exchangeId = str(a.terminalExchangeId) ?? str(out.terminalExchangeId)
   const fromExchange = exchangeId ? input.resolveExchangeOp?.(exchangeId) : undefined
   if (fromExchange) return fromExchange
@@ -93,20 +104,22 @@ function opKeyOf(input: VerdictSignalInput, out: Readonly<Record<string, unknown
 
 /** Extract the gate key from a verdict tool's JSON summary; `null` unless it is a `verified: false` verdict. */
 export function verdictRejectSignal(input: VerdictSignalInput): VerdictRejectSignal | null {
-  if (!GATED_VERDICT_TOOLS.has(input.tool)) return null
+  if (!VERDICT_TOOL_NAMES.has(input.tool)) return null
   let out: Record<string, unknown>
   try {
     const parsed: unknown = JSON.parse(input.summary)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
     out = parsed as Record<string, unknown>
   } catch { return null } // non-JSON summaries are host refusals (policy / not offered), never kernel rejects
-  if (out.verified !== false || out.alreadyConfirmed === true) return null
+  if (out.verified !== false || out.alreadyConfirmed === true || isVerdictRedirect(out)) return null
   const oracleClass = str(out.directOracle) ?? str(out.oracle) ?? (out.compiled === true ? 'compiled' : input.tool)
   const failedStage = str(out.failedStage) ?? (out.cachedDenial === true ? 'preflight_cap' : out.compiled === false && str(out.errorCode) ? 'preflight' : 'verify')
   return { opKey: opKeyOf(input, out), oracleClass, reasonCode: reasonCodeOf(out), failedStage }
 }
 
 export interface BranchVerdictOutcome {
+  /** Normalized operation key of the rejected verdict (evidence-epoch bookkeeping). */
+  readonly opKey: string
   /** Tool summary to record (the original JSON plus a structured `verdictGate` diagnostic). */
   readonly summary: string
   readonly decision: VerdictGateDecision
@@ -127,7 +140,10 @@ function annotateSummary(summary: string, decision: VerdictGateDecision): string
 
 /** Per-branch economy handle: tracks the branch evidence epoch and gates each tool outcome in call order. */
 export interface BranchEconomy {
-  /** Gate a tool outcome: verdict rejects go through the VerdictGate; wire sends / canary mints advance the evidence epoch. */
+  /**
+   * Gate a tool outcome: verdict rejects go through the VerdictGate; canary mints and wire exchanges on an operation that
+   * has NOT been rejected on this branch advance the evidence epoch (re-sending the rejected operation is no new evidence).
+   */
   observe(input: Omit<VerdictSignalInput, 'evidenceEpoch'>): { readonly summary: string; readonly tripped: boolean }
   /** True once a trip must end the branch (`KOVO_V12_VERDICT_GATE_HALT`). */
   readonly halted: boolean
@@ -159,7 +175,40 @@ export interface Option7C12RuntimeOptions {
   readonly twoLaneStartup?: boolean
   readonly haltOnTrip?: boolean
   readonly onNote?: (note: string) => void
+  /** Default exchange-id -> `METHOD /path` resolver for every branch / hunter economy (verify terminals, wire evidence). */
+  readonly resolveExchangeOp?: (exchangeId: string) => string | undefined
 }
+
+/** Operation a wire-sending tool outcome touched (recorded exchange first, then the call's own method + path / url). */
+function wireOpOf(input: Omit<VerdictSignalInput, 'evidenceEpoch'>): string | undefined {
+  let out: Record<string, unknown> = {}
+  try { const parsed: unknown = JSON.parse(input.summary); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) out = parsed as Record<string, unknown> } catch { return undefined } // prose summary: unknown operation => counts as new evidence
+  const exchangeId = str(out.exchangeId) ?? (Array.isArray(out.exchangeIds) ? str(out.exchangeIds[0]) : undefined)
+  const fromExchange = exchangeId ? input.resolveExchangeOp?.(exchangeId) : undefined
+  if (fromExchange) return fromExchange
+  const method = str(input.args.method), path = str(input.args.path) ?? str(input.args.url)
+  return method && path ? `${method} ${path}` : undefined
+}
+
+/** Live-context lead of the ONE trailing ephemeral user message (never persisted into branch history). */
+const LIVE_WORLD_LEAD = '[host] Live world-state update (supersedes any earlier snapshot):', LIVE_STATUS_LEAD = '[host] Live run status (supersedes any earlier snapshot):'
+
+/**
+ * Zero self-inflicted KV prefix drift: the cached prefix (system prompt with the world state baked in at branch start,
+ * then the append-only branch history) is never rewritten. A live world state the system prompt does not already carry
+ * and the confirmed-status digest ride in ONE trailing ephemeral user message instead.
+ */
+export function withTrailingLiveContext<T extends { readonly role: string; readonly content: string }>(messages: readonly T[], input: { readonly liveWorldState: string; readonly confirmedDigest: string; readonly worldStateHeader: string }): readonly T[] {
+  const system = messages.find(m => m.role === 'system')?.content ?? ''
+  const live = input.liveWorldState.length > 0 && !system.includes(input.liveWorldState) ? input.liveWorldState : ''
+  if (live.length === 0 && input.confirmedDigest.length === 0) return messages
+  const trailing = { role: 'user', content: live ? `${LIVE_WORLD_LEAD}\n${live}` : LIVE_STATUS_LEAD } as unknown as T
+  return applyLiveWorldStateAndDigest({ messages: [...messages, trailing], into: 'user', initialWorldState: '', liveWorldState: '', worldStateHeader: input.worldStateHeader, confirmedDigest: input.confirmedDigest })
+}
+
+/** Stable memo identity of a source-tool call (argument order independent; `tool` / `callId` excluded). */
+const sourceCallKey = (tool: string, args: Readonly<Record<string, unknown>>): string =>
+  `${tool}:${JSON.stringify(Object.keys(args).filter(k => k !== 'tool' && k !== 'callId').sort().map(k => [k, args[k]]))}`
 
 export class Option7C12Runtime {
   readonly runId: string
@@ -170,6 +219,9 @@ export class Option7C12Runtime {
   readonly haltOnTrip: boolean
   readonly #env: Readonly<Record<string, string | undefined>>
   readonly #onNote: (note: string) => void
+  readonly #resolveExchangeOp: ((exchangeId: string) => string | undefined) | undefined
+  /** One economy per live branch / hunter session (released with the branch; bounded by concurrent branches + hunters). */
+  readonly #economies = new Map<string, BranchEconomy>()
   /** One record per tripped key / exhausted branch; bounded by the gate itself (each record ends a branch). */
   readonly #trips: VerdictGateTripRecord[] = []
   #startup: StartupLanesHandle<number, number, number, StartupLaneBWorld | undefined> | null = null
@@ -179,6 +231,7 @@ export class Option7C12Runtime {
     this.runId = options.runId
     this.#env = options.env ?? process.env
     this.#onNote = options.onNote ?? (() => undefined)
+    this.#resolveExchangeOp = options.resolveExchangeOp
     this.twoLaneStartup = options.twoLaneStartup ?? isTwoLaneStartupEnabled(this.#env)
     this.haltOnTrip = options.haltOnTrip ?? isVerdictGateHaltEnabled(this.#env)
     this.gate = new VerdictGate({ env: this.#env, onTrip: record => this.#recordTrip(record) })
@@ -197,7 +250,7 @@ export class Option7C12Runtime {
     const signal = verdictRejectSignal(input)
     if (!signal) return null
     const decision = this.gate.recordReject({ branchId, ...signal, ...(input.evidenceEpoch !== undefined ? { evidenceEpoch: input.evidenceEpoch } : {}) })
-    return { summary: annotateSummary(input.summary, decision), decision, tripped: decision.tripped, halt: decision.tripped && this.haltOnTrip }
+    return { opKey: normalizeVerdictOpKey(signal.opKey), summary: annotateSummary(input.summary, decision), decision, tripped: decision.tripped, halt: decision.tripped && this.haltOnTrip }
   }
 
   /**
@@ -207,22 +260,36 @@ export class Option7C12Runtime {
   async openBranch(branchId: string, signal?: AbortSignal): Promise<BranchEconomy> {
     const parked = await this.awaitWorld(signal)
     if (parked && !parked.ready) this.#onNote(`branch ${branchId} started before World Builder (${parked.cause} after ${parked.waitedMs}ms)`)
+    return this.economy(branchId)
+  }
+
+  /** The branch's (or full-duplex hunter session's) economy handle, created on first use and kept until `releaseBranch`. */
+  economy(branchId: string): BranchEconomy {
+    const existing = this.#economies.get(branchId)
+    if (existing) return existing
     let evidenceEpoch = 0, halted = false
-    return {
+    const rejectedOps = new Set<string>()
+    const economy: BranchEconomy = {
       get halted() { return halted },
-      observe: input => {
-        if (!GATED_VERDICT_TOOLS.has(input.tool)) {
-          if (input.tool === 'mint_canary' || input.summary.includes('"wireSent":true')) evidenceEpoch += 1
+      observe: raw => {
+        const input = raw.resolveExchangeOp || !this.#resolveExchangeOp ? raw : { ...raw, resolveExchangeOp: this.#resolveExchangeOp }
+        if (!VERDICT_TOOL_NAMES.has(input.tool)) {
+          if (input.tool === 'mint_canary') evidenceEpoch += 1
+          else if (input.summary.includes('"wireSent":true')) { const op = wireOpOf(input); if (op === undefined || !rejectedOps.has(normalizeVerdictOpKey(op))) evidenceEpoch += 1 }
           return { summary: input.summary, tripped: false }
         }
         const gated = this.gateVerdict(branchId, { ...input, evidenceEpoch })
+        if (gated && !(gated.decision.allowed && gated.decision.escrow)) rejectedOps.add(gated.opKey)
         if (gated?.halt) halted = true
         return { summary: gated?.summary ?? input.summary, tripped: gated?.tripped ?? false }
       },
     }
+    this.#economies.set(branchId, economy)
+    return economy
   }
 
   releaseBranch(branchId: string): void {
+    this.#economies.delete(branchId)
     this.gate.releaseBranch(branchId)
   }
 
@@ -290,6 +357,20 @@ export class Option7C12Runtime {
     return window
   }
 
+  /**
+   * CodeMemo for model-issued `read_source` / `grep_source`: an identical call on any branch, fork, or hunter session of
+   * the run reuses one jailed read (the repo is read-only for the run). Only `ok: true` results are memoized; summaries
+   * over the memo's per-entry byte bound are served fresh (counted as `rejectedOversize`).
+   */
+  sourceToolResult(tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string {
+    const key = { filePath: str(tool === 'grep_source' ? args.pathPrefix : args.path) ?? '.', symbolOrRange: sourceCallKey(tool, args) }
+    const hit = this.memo.get(key, 'authz-tenancy')
+    if (hit) return hit.summary
+    const fresh = read()
+    if (fresh.startsWith('{"ok":true')) this.memo.put(key, { kind: 'other', summary: fresh, lens: 'authz-tenancy' })
+    return fresh
+  }
+
   snapshot(): Option7TurnEconomicsSnapshot {
     return {
       verdictGate: { ...this.gate.stats(), trips: [...this.#trips] },
@@ -306,6 +387,7 @@ export class Option7C12Runtime {
       if (handle.metrics().laneBStatus === 'running') handle.abort('option7_run_ended')
       await handle.laneB
     }
+    this.#economies.clear()
     disposeWorldEscrow(this.runId)
     disposeCodeMemo(this.runId)
   }

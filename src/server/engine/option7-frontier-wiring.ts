@@ -232,6 +232,45 @@ async function drainUntilStopped(frontier: AssetFrontier, options: DrainAssetFro
   return frontier.snapshot()
 }
 
+/** Structured run event carrying the conservation-asserted asset-frontier coverage (both Option-7 paths). */
+export const ASSET_FRONTIER_EVENT = 'v9.option7.asset_frontier'
+
+export interface AssetFrontierPhaseOptions extends DrainAssetFrontierOptions {
+  readonly triage: AssetFrontierOptions['triage']
+  /**
+   * The Lead Market owns the triage wave: the frontier then holds ONLY the omitted tail, so the tail (and every operation
+   * it carries) is never silently skipped by the Lead Market return: it is dropped visibly at the legacy wave cap by
+   * default and drained through the asset-owner loop under `KOVO_FRONTIER_V2`.
+   */
+  readonly leadMarketOwnsWave?: boolean
+  readonly frontierV2?: boolean
+  readonly store?: AssetFrontierStoreOptions
+  readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
+}
+
+export interface AssetFrontierPhaseResult {
+  readonly snapshot: AssetFrontierSnapshot
+  /** Assets this phase accounts for in the run result (classic: wave, + tail under V2; Lead Market: the drained tail). */
+  readonly assets: readonly CrownJewelAsset[]
+}
+
+/** Secret-free `v9.option7.asset_frontier` detail (counters only: no asset ids, origins, or paths). */
+export function assetFrontierEventDetail(snapshot: AssetFrontierSnapshot, owner: 'asset_owner' | 'lead_market'): Record<string, unknown> {
+  return { owner, frontierV2: snapshot.frontierV2, focusedSelections: snapshot.focusedSelections, assets: frontierTelemetry(snapshot.assets), operations: frontierTelemetry(snapshot.operations) }
+}
+
+/** Build the run's asset frontier (durable `store` when wired), drain it, and emit `v9.option7.asset_frontier`. */
+export async function runAssetFrontierPhase(options: AssetFrontierPhaseOptions): Promise<AssetFrontierPhaseResult> {
+  const leadMarket = options.leadMarketOwnsWave === true
+  const frontier = new AssetFrontier({
+    triage: leadMarket ? { assets: [], omittedAssetCards: options.triage.omittedAssetCards } : options.triage,
+    ...(options.frontierV2 !== undefined ? { frontierV2: options.frontierV2 } : {}), ...(options.store ? { store: options.store } : {}),
+  })
+  const snapshot = await drainAssetFrontier(frontier, options), t = snapshot.assets.totals
+  options.onEvent?.(ASSET_FRONTIER_EVENT, `Asset frontier (${leadMarket ? 'lead_market tail' : 'asset_owner'}): ${t.probed}/${t.discovered} probed, ${t.queued} queued, ${t.droppedByArbitraryCap} dropped by cap`, assetFrontierEventDetail(snapshot, leadMarket ? 'lead_market' : 'asset_owner'))
+  return { snapshot, assets: frontier.frontierV2 ? frontier.allAssets() : leadMarket ? [] : options.triage.assets }
+}
+
 /** Legacy `maxSlots` count cap of the matrix planner (tail beyond the planned slots). */
 export const MATRIX_SLOT_CAP_ID = 'MATRIX_SWEEP_MAX_SLOTS'
 /** Visited slots the sweep could not route (no approved origin, quarantined host, or the org-delete safety skip). */
