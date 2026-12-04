@@ -26,7 +26,7 @@ import { renderCompiledDraftHint, renderForkDirective, renderWritePersonaRetryHi
 import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts'
 import type { ResourceIsolationLedger } from './resource-isolation.ts'
 import { redact, type NamedSecret } from '../redact.ts'
-import { buildDuplicateKeyJsonBody } from './tcp-race-barrier.ts'
+import { buildDuplicateKeyJsonBody } from './duplicate-key-json.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'

@@ -26,6 +26,7 @@
     "src/server/kernel/oracles/anti-abuse-parity.ts",
     "src/server/kernel/oracles/effect-typing.ts",
     "src/server/kernel/oracles/field-scope-rls.ts",
+    "src/server/kernel/oracles/identity-binding.ts",
     "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts",
     "src/server/kernel/oracles/intra-tenant-rbac.ts",
     "src/server/kernel/oracles/sca-corroborated-cve.ts",
@@ -162,6 +163,7 @@
       ],
       "reachableFrom": [
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/oracles/field-scope-rls.ts::evaluateFieldScopeRls",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
         "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
@@ -209,7 +211,8 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/kernel/fact-graph/builder.ts::buildEvidenceFactGraph",
-        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/oracles/field-scope-rls.ts::evaluateFieldScopeRls"
       ]
     },
     {
@@ -262,6 +265,7 @@
         "src/server/kernel/fact-graph/index.ts::re-export",
         "src/server/kernel/oracles/effect-typing.ts::re-export",
         "src/server/kernel/oracles/field-scope-rls.ts::re-export",
+        "src/server/kernel/oracles/identity-binding.ts::re-export",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::re-export",
         "src/server/kernel/oracles/sca-corroborated-cve.ts::re-export",
         "src/server/kernel/oracles/signed-url-upload-policy.ts::re-export",
@@ -361,6 +365,16 @@
       ],
       "matchedExports": [
         "evaluateFieldScopeRls"
+      ],
+      "reachableFrom": []
+    },
+    {
+      "file": "src/server/kernel/oracles/identity-binding.ts",
+      "reasons": [
+        "export_signature"
+      ],
+      "matchedExports": [
+        "evaluateIdentityBindingOracle"
       ],
       "reachableFrom": []
     },

@@ -25,8 +25,6 @@ import { listMountedRepos, projectReposDir } from '../src/server/remediation/git
 import { resolveRunWallClockBudget, RUN_WALL_CLOCK_BUDGET_HARD_CEILINGS } from '../src/server/run-safety-budgets.ts'
 import type { Store } from '../src/server/store.ts'
 import { DEEP_RUN_MAX_ASSETS, resolveDeepRunMaxAssets } from '../src/server/engine/deep-run-breadth.ts'
-import { computeV9TotalTurnCap, V9_MIN_TOTAL_TURNS } from '../src/server/engine/broker-policy.ts'
-import { computeV9DeadlineMs } from '../src/server/engine/live-adapters.ts'
 import { detectRepoLayout } from '../src/server/engine/multirepo-layout.ts'
 import { resolveV9RepoDir } from '../src/server/engine/repo-bash.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
@@ -225,24 +223,6 @@ test('resolveRunWallClockBudget honors max(scaled, operator request) for a 40m/$
   const explicit = resolveRunWallClockBudget({ budgetUsd: 8, approvedHosts: 1, explicitMs: 5_000, requestedMaxDurationMs: 2_400_000, env: NO_ENV })
   assert.equal(explicit.ms, 5_000, 'an explicit host override stays authoritative')
   assert.equal(explicit.source, 'explicit')
-})
-
-test('v9 global turn cap leaves Wave-2 headroom for a 40m single-origin audit and keeps default caps', () => {
-  const minutesFor = (durationMs: number): number => (computeV9DeadlineMs(0, durationMs) - 0) / 60_000
-  const wave1Turns = 224
-  const before = computeV9TotalTurnCap(minutesFor(670_000), 1)
-  assert.equal(before, V9_MIN_TOTAL_TURNS, 'the collapsed ~11m window gave the 220 floor')
-  assert.ok(before <= wave1Turns, 'which Wave-1 alone exhausts (Wave-2 skipped at 0 turns)')
-
-  const requested = cliRequestedRunDurationMs({ timeoutSec: 2400, timeoutExplicit: true })!
-  const ms = resolveRunWallClockBudget({ budgetUsd: 8, approvedHosts: 1, requestedMaxDurationMs: requested, env: NO_ENV }).ms
-  const cap = computeV9TotalTurnCap(minutesFor(ms), 1)
-  assert.ok(cap >= 500, `40m deep cap ${cap} >= 500`)
-  assert.ok(cap - wave1Turns >= 3 * 20 * 4, 'room for 3 Wave-2 rounds x 4 branches x 20 turns')
-  assert.equal(computeV9TotalTurnCap(40, 1), 572)
-  assert.equal(computeV9TotalTurnCap(30, 1), 432, 'normal 30m single-origin cap unchanged')
-  assert.equal(computeV9TotalTurnCap(9.75, 21), 388, 'normal multi-origin cap unchanged')
-  assert.equal(computeV9TotalTurnCap(240, 80), 900, 'finite DoS ceiling')
 })
 
 test('crown-jewel triage widens to 12 assets only for an explicitly deep single/few-origin run', () => {

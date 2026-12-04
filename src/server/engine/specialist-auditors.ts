@@ -135,16 +135,6 @@ export function resolveSpecialistModelPool(profiles: readonly ResolvedModelProfi
   return { role: 'reasoning', pool: reasoningPool, hasDedicatedReasoning: hasExplicitReasoning }
 }
 
-const VALID_ORACLES: ReadonlySet<string> = new Set([
-  'authz', 'oob', 'browser', 'redirect', 'state_conservation', 'crypto', 'injection', 'script_proof',
-])
-
-function normalizeOracle(raw: unknown, fallback: LeadOracleKind): LeadOracleKind {
-  return typeof raw === 'string' && VALID_ORACLES.has(raw.trim().toLowerCase())
-    ? (raw.trim().toLowerCase() as LeadOracleKind)
-    : fallback
-}
-
 function routeForObligation(ob: DataAccessObligation, routes: readonly GridRoute[]): GridRoute | undefined {
   const modelLower = ob.model.trim().toLowerCase()
   const symLower = ob.enclosingSymbol.trim().toLowerCase()
