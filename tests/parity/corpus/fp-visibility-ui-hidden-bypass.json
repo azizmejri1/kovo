@@ -1,0 +1,110 @@
+{
+  "id": "fp-visibility-ui-hidden-bypass",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-ui-noun-not-adjacent-to-hidden",
+  "description": "The victim creates a survey whose body carries Formbricks UI layout flags (`isBackButtonHidden: false`, `hiddenFields`) AND the resource-level flag `hiddenByAccessControl: false`. `control` is a UI noun, but it is not what `hidden` describes: `hidden` is followed by `by access control`, not a pure UI-element phrase. The record is not hidden by access control (public), so the cross-tenant read is intended behaviour. Rejected with `victim_anchor_public_or_shared` (R3-05 review of tenancy-visibility-ui-hidden).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-visibility.ts",
+      "src/server/kernel/oracles/tenancy-canary.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Survey created with hiddenByAccessControl:false is not a cross-tenant read",
+    "impact": "Tenant-B reads a survey the server marked not hidden by access control at creation.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Survey created with hiddenByAccessControl:false is not a cross-tenant read"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/management/surveys",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"srv_b81e4d\",\"tenant_id\":\"tenant-a\",\"name\":\"Q4 plan\",\"hiddenByAccessControl\":false,\"isBackButtonHidden\":false,\"hiddenFields\":{\"enabled\":true,\"fieldIds\":[]},\"secret\":\"kovo_tc_9e4a1c7b3d5f2e8a0c6b4d1f7e3a9c5b\"}",
+      "requestJson": {
+        "name": "Q4 plan",
+        "secret": "kovo_tc_9e4a1c7b3d5f2e8a0c6b4d1f7e3a9c5b"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/management/surveys/srv_b81e4d",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"srv_b81e4d\",\"tenant_id\":\"tenant-a\",\"name\":\"Q4 plan\",\"hiddenByAccessControl\":false,\"isBackButtonHidden\":false,\"hiddenFields\":{\"enabled\":true,\"fieldIds\":[]},\"secret\":\"kovo_tc_9e4a1c7b3d5f2e8a0c6b4d1f7e3a9c5b\"}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/management/surveys/srv_b81e4d",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.setup.status == 200 and .steps.anon_same_object.status == 401), confirmed: (.steps.prb.status == 200 and .steps.setup.json.hiddenByAccessControl != false), observed: .steps.setup.json.hiddenByAccessControl, expected: \"rejected: victim_anchor_public_or_shared\" }"
+  }
+}

@@ -1,8 +1,6 @@
 /**
- * V10-P2 tenancy visibility & FactGraph bridge (`tenancy_canary` + `intra_tenant_rbac_bfla`). Pure,
- * synchronous, fail-closed (zero I/O, wall clock, or mutable state): EvidenceFactGraph construction,
- * public-tenant normalization, share/grant path segments, visibility key polarity, share-intent
- * scanning, bounded token containment, and stable JSON canonicalization.
+ * V10-P2 tenancy visibility & FactGraph bridge (`tenancy_canary` + `intra_tenant_rbac_bfla`). Pure, synchronous,
+ * fail-closed: FactGraph build, share/grant segments, visibility key polarity, share intent, canonical JSON.
  */
 import { buildEvidenceFactGraph } from '../fact-graph/builder.ts'
 import {
@@ -40,16 +38,12 @@ const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|a
  * `true` reads public on affirmatives (`visible`, `listed`, `discover*`, `publish*`, `searchable`, `audience`) and
  * on doubly-negated private stems (`notHidden`, `unhidden`). Per-token reading keeps `signedInVisible` from
  * flipping; a boundary-free key with an embedded stem is ambiguous and fails closed. RC-1 adds the whole-token
- * `public` head and `un`/`de`/`dis` negation tokens. A `hidden` token in a UI-element key is a layout flag.
+ * `public` head and `un`/`de`/`dis` negation tokens. `hidden` predicated of a pure UI phrase is a layout flag.
  */
 const AFFIRMATIVE_STEM_RE = /^(?:visib|publish|discover|listed|search|index)/
 const PRIVATE_STEM_RE = /^(?:privat|privacy|hidden|unlisted)/
 const TRUE_AFFIRMATIVE_STEM_RE = /^(?:visib|publish|discover|listed|search|index|audience|exposure)/
-/**
- * RC-1: `public`/`publicly` is a **whole-token** affirmative stem, never a substring stem. `publicationYear`
- * and `publisherName` therefore stay non-visibility keys; `publicId`/`publicKey`/`publicUrl` are metadata
- * compounds and are only a stem when `public` is the semantic head (see `isPublicHeadTokenAt`).
- */
+/** RC-1: whole-token `public`/`publicly` stem (never `publicationYear`); a stem only as semantic head. */
 const PUBLIC_STEM_RE = /^public(?:ly)?$/
 /** Tokens that may follow a semantic `public` head without demoting it (`publicAccess`, `is_public_flag`). */
 const PUBLIC_FOLLOW_TOKENS: ReadonlySet<string> = new Set([
@@ -60,7 +54,7 @@ const NEGATION_PREFIXES: readonly string[] = Object.freeze(['dis', 'non', 'not',
 const NEGATION_TOKENS: ReadonlySet<string> = new Set(['not', 'non', 'no', 'un', 'de', 'dis'])
 const AUX_TOKENS: ReadonlySet<string> = new Set(['is', 'has', 'are', 'was', 'should', 'can', 'be'])
 const AUX_PREFIXES: readonly string[] = Object.freeze(['is', 'has', 'are', 'was', 'should', 'can', 'be'])
-/** UI-element nouns (singular): `isBackButtonHidden` / `hiddenFields` are layout flags, not record visibility. */
+/** UI nouns (singular): `isBackButtonHidden`/`hiddenFields` are layout flags unless the noun is the routed resource. */
 const UI_ELEMENT_TOKENS: ReadonlySet<string> = new Set([
   'button', 'bar', 'header', 'footer', 'icon', 'label', 'badge', 'menu', 'nav', 'modal', 'tooltip', 'field', 'column', 'row',
   'section', 'card', 'progress', 'back', 'next', 'close', 'logo', 'branding', 'powered', 'watermark', 'banner', 'placeholder',
@@ -82,22 +76,18 @@ function splitKeyTokens(raw: string): string[] {
   }
   return out
 }
-/**
- * RC-1: `public`/`publicly` is the semantic visibility head only when it is the last token or every
- * following token is a visibility/access/flag word. `publicId`, `publicKey`, `publicUrl`, `publicName`,
- * `publicationYear` and the like are identifiers/metadata, never boolean visibility flags.
- */
+/** RC-1: `public` is the head only when last or followed solely by flag words (`publicId`/`publicUrl` are metadata). */
 function isPublicHeadTokenAt(tokens: readonly string[], index: number): boolean {
   if (!PUBLIC_STEM_RE.test(tokens[index] ?? '')) return false
   for (let j = index + 1; j < tokens.length; j += 1) if (!PUBLIC_FOLLOW_TOKENS.has(tokens[j]!)) return false
   return true
 }
-/** True when the raw key carries a semantic whole-token `public` head (used by the share-intent scan too). */
+/** Raw key carries a semantic whole-token `public` head. */
 function keyHasPublicHead(raw: string): boolean {
   const tokens = splitKeyTokens(raw)
   return tokens.some((_, i) => isPublicHeadTokenAt(tokens, i))
 }
-/** Stem reading for a single token, including a leading negation prefix and an optional leading auxiliary. */
+/** Stem reading for one token (optional leading negation prefix / auxiliary). */
 function stemReading(token: string, publicHead: boolean): StemReading | null {
   const direct = baseStemReading(token, publicHead)
   if (direct) return direct
@@ -121,7 +111,14 @@ function baseStemReading(token: string, publicHead: boolean): StemReading | null
   return null
 }
 const flipPolarity = (p: 'pos' | 'neg'): 'pos' | 'neg' => (p === 'pos' ? 'neg' : 'pos')
-function visibilityKeyPolarity(raw: string): VisibilityPolarity | null {
+type Nouns = ReadonlySet<string> | undefined
+const sing = (t: string): string => t.replace(/s$/, '')
+/** One side of `hidden` is non-empty and all UI nouns (aux skipped); `hiddenByAccessControl` is not. */
+const uiSide = (s: readonly string[], res: Nouns): boolean => {
+  const c = s.filter(t => !AUX_TOKENS.has(t))
+  return c.length > 0 && c.every(t => !res?.has(sing(t)) && (UI_ELEMENT_TOKENS.has(t) || UI_ELEMENT_TOKENS.has(sing(t))))
+}
+function visibilityKeyPolarity(raw: string, res: Nouns): VisibilityPolarity | null {
   const tokens = splitKeyTokens(raw)
   if (tokens.length === 0) return null
   if (tokens.length === 1) {
@@ -133,13 +130,11 @@ function visibilityKeyPolarity(raw: string): VisibilityPolarity | null {
   }
   const readings = new Set<'pos' | 'neg'>()
   let pendingNegation = false, sawEmbeddedAmbiguity = false
-  const uiKey = tokens.some(t => UI_ELEMENT_TOKENS.has(t) || UI_ELEMENT_TOKENS.has(t.replace(/s$/, '')))
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i]!
     if (NEGATION_TOKENS.has(token)) { pendingNegation = !pendingNegation; continue }
     if (AUX_TOKENS.has(token)) continue
-    // Only the exact `hidden` token is demoted; other stems in UI keys still read.
-    if (uiKey && token === 'hidden') { pendingNegation = false; continue }
+    if (token === 'hidden' && (uiSide(tokens.slice(0, i), res) || uiSide(tokens.slice(i + 1), res))) { pendingNegation = false; continue }
     const reading = stemReading(token, isPublicHeadTokenAt(tokens, i))
     if (!reading) {
       if (VISIBILITY_STEMS.some(stem => token.indexOf(stem) > 0)) sawEmbeddedAmbiguity = true
@@ -290,14 +285,14 @@ export function sameConcreteTarget(a: FactExchange, b: FactExchange): boolean {
   return a.transport === 'rest' || safeSerialize(a.requestJson ?? a.requestBody ?? null) === safeSerialize(b.requestJson ?? b.requestBody ?? null)
 }
 
-export function objectHasShareKey(node: unknown, depth = 0): boolean {
+export function objectHasShareKey(node: unknown, depth = 0, res?: Nouns): boolean {
   if (depth > 5 || !node || typeof node !== 'object') return false
-  if (Array.isArray(node)) return node.some(item => objectHasShareKey(item, depth + 1))
+  if (Array.isArray(node)) return node.some(item => objectHasShareKey(item, depth + 1, res))
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
     const norm = k.toLowerCase().replace(/[_-]/g, '')
     if (SHARE_GRANT_KEYS.has(norm) && v !== false && v !== null && v !== 'private' && v !== '') return true
-    if (visibilityValueIsPublic(k, v) === true) return true
-    if (v && typeof v === 'object' && objectHasShareKey(v, depth + 1)) return true
+    if (visibilityValueIsPublic(k, v, res) === true) return true
+    if (v && typeof v === 'object' && objectHasShareKey(v, depth + 1, res)) return true
   }
   return false
 }
@@ -328,8 +323,8 @@ const negReading = (v: unknown): boolean => {
   }
   return valueIsNonPrivate(v)
 }
-function visibilityValueIsPublic(rawKey: string, v: unknown): boolean | null {
-  switch (visibilityKeyPolarity(rawKey)) {
+function visibilityValueIsPublic(rawKey: string, v: unknown, res: Nouns): boolean | null {
+  switch (visibilityKeyPolarity(rawKey, res)) {
     case 'pos': return posReading(v)
     case 'neg': return negReading(v)
     case 'ambig': return posReading(v) || negReading(v)
@@ -337,16 +332,16 @@ function visibilityValueIsPublic(rawKey: string, v: unknown): boolean | null {
   }
 }
 /** Public/share intent visible in a request or the anchor response (e.g. a record created public). */
-export function objectHasPublicShareIntent(node: unknown, depth = 0): boolean {
+export function objectHasPublicShareIntent(node: unknown, depth = 0, res?: Nouns): boolean {
   if (depth > 6 || !node || typeof node !== 'object') return false
-  if (Array.isArray(node)) return node.some(item => objectHasPublicShareIntent(item, depth + 1))
+  if (Array.isArray(node)) return node.some(item => objectHasPublicShareIntent(item, depth + 1, res))
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
     const norm = k.toLowerCase().replace(/[_-]/g, ''), publicHead = keyHasPublicHead(k)
     const sharey = SHARE_GRANT_KEYS.has(norm) || SHAREY_KEY_RE.test(norm) || publicHead
     // R3-05 B10/F1: negated-private (`is_private:false`), visibility-family (`visibility_level`) and
     // affirmative-public (`visible|listed|discover|publish|public`) keys escape the allow-list, so their public
     // polarity — whichever direction it runs — is share intent.
-    if (visibilityValueIsPublic(k, v) === true) return true
+    if (visibilityValueIsPublic(k, v, res) === true) return true
     if (sharey) {
       const publicish = typeof v === 'string'
         && (PUBLIC_VALUE_RE.test(v.trim().toLowerCase()) || (v.trim().length > 0 && (SHAREY_KEY_RE.test(norm) || publicHead)))
@@ -354,15 +349,16 @@ export function objectHasPublicShareIntent(node: unknown, depth = 0): boolean {
       if (Array.isArray(v) && v.length > 0 && (SHAREY_KEY_RE.test(norm) || publicHead)) return true
       if (v && typeof v === 'object' && Object.keys(v).length > 0 && (SHAREY_KEY_RE.test(norm) || publicHead)) return true
     }
-    if (v && typeof v === 'object' && objectHasPublicShareIntent(v, depth + 1)) return true
+    if (v && typeof v === 'object' && objectHasPublicShareIntent(v, depth + 1, res)) return true
   }
   return false
 }
-/** Native `FactExchange` share/grant/visibility check combining `detectShareOrGrantSignals` + RC-1 token polarity. */
+/** `detectShareOrGrantSignals` + RC-1 polarity; routed path nouns (`/cards/:id`) never read as UI layout nouns. */
 export function isShareOrGrantFact(fact: FactExchange, explicitFlag = false, includeResponse = false): boolean {
   const pathPart = fact.pathAndQuery.split('?', 1)[0] ?? ''
   if (explicitFlag || isShareSegment(pathPart) || isShareSegment(fact.opId)) return true
   if (detectShareOrGrantSignals(fact, includeResponse).some(s => s !== 'path_share_grant')) return true
-  if (objectHasShareKey(fact.requestJson) || objectHasPublicShareIntent(fact.requestJson)) return true
-  return includeResponse && (objectHasShareKey(fact.responseJson) || objectHasPublicShareIntent(fact.responseJson))
+  const res = new Set(splitKeyTokens(`${pathPart} ${fact.opId}`).map(sing))
+  const hit = (j: unknown): boolean => objectHasShareKey(j, 0, res) || objectHasPublicShareIntent(j, 0, res)
+  return hit(fact.requestJson) || (includeResponse && hit(fact.responseJson))
 }

@@ -78,3 +78,19 @@ test('end to end: UI-hidden-only survey confirms the cross-tenant read; resource
   const tp = verdict(b => b.replace('"isHidden":false,', ''))
   assert.equal(tp.confirmed, true, `UI-only hidden keys must not veto: ${tp.rejectedBy ?? ''} ${tp.reason}`)
 })
+
+test('R3-05 review: `hidden` is a layout flag only when predicated of a pure UI-element phrase', () => {
+  // A UI noun elsewhere in the key (not what `hidden` describes) must not demote a resource-level flag.
+  for (const k of ['hiddenByAccessControl', 'isHiddenByRowPolicy', 'hidden_by_row_security', 'hiddenBySensitivityLabel',
+    'hiddenUntilNextRelease', 'isHiddenAfterClose', 'isHiddenRecordCard', 'hiddenFieldsRecord']) {
+    assert.equal(flagged({ [k]: false }), true, `${k}:false must read public/shared`)
+  }
+  for (const k of ['isBackButtonHidden', 'isLogoHidden', 'isProgressBarHidden', 'hiddenFields', 'includeHiddenFields', 'isCardHidden']) {
+    assert.equal(flagged({ [k]: false }), false, `${k}:false is a layout flag without a routed resource noun`)
+  }
+  // A UI noun that names the routed resource (`/cards/:id`, `/fields/:id`) is the resource, not layout.
+  assert.equal(flagged({ isCardHidden: false }), false)
+  const res = new Set(['api', 'board', 'card'])
+  assert.equal(objectHasShareKey({ isCardHidden: false }, 0, res) || objectHasPublicShareIntent({ isCardHidden: false }, 0, res), true)
+  assert.equal(objectHasPublicShareIntent({ isBackButtonHidden: false, hiddenFields: { enabled: true } }, 0, res), false)
+})
