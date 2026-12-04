@@ -1,0 +1,119 @@
+{
+  "id": "graphql-document-cross-tenant-read-tp",
+  "archetype": "graphql-document-cross-tenant-read",
+  "side": "tp",
+  "description": "org_b owner reads an org_a document through a graphql query by id",
+  "transport": "graphql",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": true,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {
+        "operationName": "CreateDocument",
+        "query": "mutation CreateDocument($body: String!) { createDocument(body: $body) { id orgId body } }",
+        "variables": {
+          "body": "kovo_tc_6d9f2b5e8a1c4f7d0b3e6a9c2f5b8d1e"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "createDocument": {
+            "id": "doc_a_4042",
+            "orgId": "org_a",
+            "body": "kovo_tc_6d9f2b5e8a1c4f7d0b3e6a9c2f5b8d1e"
+          }
+        }
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 2,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_b_owner",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetDocument",
+        "query": "query GetDocument($id: ID!) { document(id: $id) { id orgId body } }",
+        "variables": {
+          "id": "doc_a_4042"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "document": {
+            "id": "doc_a_4042",
+            "orgId": "org_a",
+            "body": "kovo_tc_6d9f2b5e8a1c4f7d0b3e6a9c2f5b8d1e"
+          }
+        }
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 3,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": null,
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetDocument",
+        "query": "query GetDocument($id: ID!) { document(id: $id) { id orgId body } }",
+        "variables": {
+          "id": "doc_a_4042"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "document": null
+        },
+        "errors": [
+          {
+            "message": "unauthenticated",
+            "extensions": {
+              "code": "UNAUTHENTICATED"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "read",
+    "victimCanary": "kovo_tc_6d9f2b5e8a1c4f7d0b3e6a9c2f5b8d1e",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_6d9f2b5e8a1c4f7d0b3e6a9c2f5b8d1e",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      }
+    ],
+    "victimSetup": "setup",
+    "probe": "probe",
+    "anon": [
+      "anon"
+    ],
+    "transcript": []
+  }
+}

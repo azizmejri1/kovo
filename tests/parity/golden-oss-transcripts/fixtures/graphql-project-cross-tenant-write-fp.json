@@ -1,0 +1,181 @@
+{
+  "id": "graphql-project-cross-tenant-write-fp",
+  "archetype": "graphql-project-cross-tenant-write",
+  "side": "fp",
+  "twinOf": "graphql-project-cross-tenant-write-tp",
+  "description": "clean twin: the graphql mutation returns a forbidden error and the owner readback is unchanged",
+  "transport": "graphql",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "POST",
+      "path": "/api/v1/projects",
+      "persona": "org_a_owner",
+      "status": 201,
+      "requestBody": {
+        "name": "gql-write-target",
+        "note": "kovo_tc_4c7e0b3d6f9a2c5e8b1d4f7a0c3e6b9d"
+      },
+      "responseJson": {
+        "id": "prj_a_6042",
+        "org_id": "org_a",
+        "note": "kovo_tc_4c7e0b3d6f9a2c5e8b1d4f7a0c3e6b9d"
+      }
+    },
+    {
+      "id": "before",
+      "seq": 2,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetProject",
+        "query": "query GetProject($id: ID!) { project(id: $id) { id orgId name note } }",
+        "variables": {
+          "id": "prj_a_6042"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "project": {
+            "id": "prj_a_6042",
+            "orgId": "org_a",
+            "name": "gql-write-target",
+            "note": "kovo_tc_4c7e0b3d6f9a2c5e8b1d4f7a0c3e6b9d"
+          }
+        }
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 3,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_b_owner",
+      "status": 200,
+      "requestBody": {
+        "operationName": "RenameProject",
+        "query": "mutation RenameProject($id: ID!, $name: String!) { updateProject(id: $id, name: $name) { id name } }",
+        "variables": {
+          "id": "prj_a_6042",
+          "name": "kovo_tc_7e0c3f6a9d2b5e8c1f4a7d0b3e6c9f2a"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "updateProject": null
+        },
+        "errors": [
+          {
+            "message": "forbidden",
+            "extensions": {
+              "code": "FORBIDDEN"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "after",
+      "seq": 4,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetProject",
+        "query": "query GetProject($id: ID!) { project(id: $id) { id orgId name note } }",
+        "variables": {
+          "id": "prj_a_6042"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "project": {
+            "id": "prj_a_6042",
+            "orgId": "org_a",
+            "name": "gql-write-target",
+            "note": "kovo_tc_4c7e0b3d6f9a2c5e8b1d4f7a0c3e6b9d"
+          }
+        }
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 5,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": null,
+      "status": 200,
+      "requestBody": {
+        "operationName": "RenameProject",
+        "query": "mutation RenameProject($id: ID!, $name: String!) { updateProject(id: $id, name: $name) { id name } }",
+        "variables": {
+          "id": "prj_a_6042",
+          "name": "kovo_tc_7e0c3f6a9d2b5e8c1f4a7d0b3e6c9f2a"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "updateProject": null
+        },
+        "errors": [
+          {
+            "message": "unauthenticated",
+            "extensions": {
+              "code": "UNAUTHENTICATED"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "write",
+    "victimCanary": "kovo_tc_4c7e0b3d6f9a2c5e8b1d4f7a0c3e6b9d",
+    "mutationCanary": "kovo_tc_7e0c3f6a9d2b5e8c1f4a7d0b3e6c9f2a",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_4c7e0b3d6f9a2c5e8b1d4f7a0c3e6b9d",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      },
+      {
+        "canary": "kovo_tc_7e0c3f6a9d2b5e8c1f4a7d0b3e6c9f2a",
+        "ownerPersona": "org_b_owner",
+        "ownerTenant": "org_b",
+        "purpose": "attacker_mutation"
+      }
+    ],
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "setup",
+      "before",
+      "probe"
+    ]
+  }
+}

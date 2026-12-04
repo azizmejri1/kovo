@@ -317,7 +317,7 @@ export const BASELINE_TICKET_PREFIX_FILES: Readonly<Record<string, number>> = Ob
  * wave renames them. Remove an entry once its wave merges; its files then fall under
  * `BASELINE_TICKET_PREFIX_FILES` (regenerate with `--print-baseline`).
  */
-export const ACTIVE_WAVE_TICKET_PREFIXES: readonly string[] = Object.freeze(['t2', 'v10'])
+export const ACTIVE_WAVE_TICKET_PREFIXES: readonly string[] = Object.freeze(['t2', 'v10', 'v11'])
 
 /**
  * Monotone ceiling on total LOC pins (`src.split('\n').length` over `src/**` text) across test files.
