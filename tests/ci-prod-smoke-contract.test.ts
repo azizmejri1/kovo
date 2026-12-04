@@ -133,8 +133,8 @@ function runScript(args: readonly string[]) {
   })
 }
 
-test('verify.yml docker-and-boundaries builds the production Dockerfile and runs docker-prod-smoke.sh after the worker smoke', () => {
-  const steps = loadWorkflow(VERIFY_YML).jobs['docker-and-boundaries']?.steps ?? []
+test('verify.yml docker-smoke builds the production Dockerfile and runs docker-prod-smoke.sh after the worker smoke', () => {
+  const steps = loadWorkflow(VERIFY_YML).jobs['docker-smoke']?.steps ?? []
   const workerBuild = stepIndex(steps, isWorkerBuild, 'kovo-worker build')
   const workerSmoke = stepIndex(steps, s => s.run === 'bash scripts/docker-smoke.sh', 'docker-smoke.sh')
   const prodBuild = stepIndex(steps, isProdDockerfileBuild, 'production Dockerfile build')
@@ -214,7 +214,7 @@ test('verify.yml and release.yml lift the ubuntu-24.04 AppArmor userns restricti
   const isUsernsStep = (s: Step) => typeof s.run === 'string'
     && s.run.includes('if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then')
     && s.run.includes('sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0')
-  for (const [path, jobName] of [[VERIFY_YML, 'docker-and-boundaries'], [RELEASE_YML, 'candidate-smoke']] as const) {
+  for (const [path, jobName] of [[VERIFY_YML, 'docker-smoke'], [RELEASE_YML, 'candidate-smoke']] as const) {
     const job = loadWorkflow(path).jobs[jobName]
     assert.equal(job?.['runs-on'], 'ubuntu-24.04', `${jobName} runner drifted`)
     const steps = job?.steps ?? []

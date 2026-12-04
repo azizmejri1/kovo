@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hermetic, zero-LLM full-stack E2E smoke for the PRODUCTION `kovo` server image (~30–45s once images
-# exist). Shared by `.github/workflows/verify.yml` (docker-and-boundaries) and the pre-tag
+# exist). Shared by `.github/workflows/verify.yml` (docker-smoke) and the pre-tag
 # `candidate-smoke` job in `.github/workflows/release.yml`, so a broken container fails before any tag
 # or :latest move.
 #

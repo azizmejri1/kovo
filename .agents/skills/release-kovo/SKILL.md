@@ -41,7 +41,7 @@ Constants used below:
   `GET /`, CLI `--help`, and a `--rm` sibling worker spawned over the socket).
   A broken container image fails here — before the `release` approval opens,
   before any tag is pushed, and before `:latest` moves. The same script gates
-  every `main` push in `verify.yml` (`docker-and-boundaries`).
+  every `main` push in `verify.yml` (`docker-smoke`).
 - **Main-branch pre-smoke (`.github/workflows/candidate-smoke.yml`,
   `Candidate Container Smoke`):** runs the same `candidate-smoke` steps on
   every `main` push (and `workflow_dispatch`), with read-only `contents: read`
