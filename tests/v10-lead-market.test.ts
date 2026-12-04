@@ -398,7 +398,7 @@ test('5: source tools carry no consecutive/total cap; only identical zero-progre
     const toolResults: Array<Record<string, unknown>> = []
     await runOption7V9Engine({
       runId: 'run_v10_src_budget_reset',
-      leadMarketEnabled: false, // pins the classic investigator flow this scripted turn driver drives
+      leadMarketEnabled: false, worldBuilderEnabled: false, // pins the classic investigator flow this scripted turn driver drives
       routes: [{ routeKey: `${ORIGIN} POST /api/pay`, origin: ORIGIN, method: 'POST', pathTemplate: '/api/pay', authSchemes: ['cookie'], isMutation: true, isAuthInfra: false, authoritative: true }],
       principals: PRINCIPALS,
       allowedOrigins: [ORIGIN],

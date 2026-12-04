@@ -3,6 +3,7 @@
  * Protocol-agnostic (REST, tRPC, GraphQL, Next.js Server Actions, JSON-RPC) choreography invoked by `HostTranscriptAdjudicator`.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
+import { isDefaultOnFlagEnabled } from '../../core/fx/runtime-env.ts'
 import { resolveCanonicalArm, type HostExchangeFact, type HostFactLog } from '../../host-fact-log.ts'
 import { buildEvidenceFactGraph, type HostCanaryMintRecord, type IntraTenantRolePremise, type RawFactExchangeInput } from '../../kernel/index.ts'
 import { assessCapabilityDominance, buildCapabilityLattice } from '../../kernel/support/capability-lattice.ts'
@@ -15,9 +16,8 @@ import { findReusablePrivilegedControl, privilegedReplayWithConflictRetry } from
 import { probeBoundaryOverSender, type ProbeBoundaryOverSenderResult, type ProbeBoundarySpec } from './probe-boundary-macro.ts'
 
 export const KOVO_V11_CONTROL_CHOREOGRAPHY_ENV = 'KOVO_V11_CONTROL_CHOREOGRAPHY'
-export function isV11ControlChoreographyEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  return ['1', 'true', 'on', 'yes'].includes((env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV] ?? '').trim().toLowerCase())
-}
+/** Default-ON (Layer 1 + Layer 2 certified); `KOVO_V11_CONTROL_CHOREOGRAPHY=0|false|off|no` opts out. */
+export function isV11ControlChoreographyEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean { return isDefaultOnFlagEnabled(env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]) }
 
 export interface ChoreographRequest {
   readonly role: ExperimentArmRole; readonly origin: string; readonly method: string; readonly path: string

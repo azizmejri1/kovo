@@ -121,6 +121,7 @@ interface SeedOnlySeamFields {
   readonly runtimeServerActions?: Option7EngineDeps['runtimeServerActions']
   readonly v9RunCodeAudit?: ((signal: AbortSignal) => Promise<unknown>) | null
   readonly matrixSweepEnabled?: Option7EngineDeps['matrixSweepEnabled']
+  readonly worldBuilderEnabled?: Option7EngineDeps['worldBuilderEnabled']
   readonly policyLeads?: Option7EngineDeps['policyLeads']
   readonly sdlOperations?: Option7EngineDeps['sdlOperations']
   readonly browser?: Option7EngineDeps['browser']
@@ -128,14 +129,14 @@ interface SeedOnlySeamFields {
 
 /**
  * `--seed-surface-only` seam: just the seeded routes/leads (no white-box pre-pass, stored hypotheses, matrix sweep,
- * browser crawl, or policy/SDL route enrichment) and the background multi-lens hunters are settled at the turn driver
+ * Stage 0.5 World Builder, browser crawl, or policy/SDL route enrichment) and the background multi-lens hunters are settled at the turn driver
  * without an LLM call. Live probing, the corroborated verifier, and the kernel are the run's own, untouched.
  */
 export function seedSurfaceOnlySeam<S extends SeedOnlySeamFields>(seam: S, seed: AppliedSeedSurface): S {
   const driver = seam.v9TurnDriver!
   return {
     ...seam, routes: seed.routes, codeAuditHypotheses: [], workflowPlans: [], dataAccessObligations: [], runtimeServerActions: [],
-    v9RunCodeAudit: null, matrixSweepEnabled: false, policyLeads: [], sdlOperations: [], browser: null,
+    v9RunCodeAudit: null, matrixSweepEnabled: false, worldBuilderEnabled: false, policyLeads: [], sdlOperations: [], browser: null,
     v9TurnDriver: async req => {
       if (!req.asset.assetId.startsWith(HUNTER_ASSET_ID_PREFIX)) return driver(req)
       seed.gatedHunterTurns += 1

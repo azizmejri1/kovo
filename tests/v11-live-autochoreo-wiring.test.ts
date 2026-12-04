@@ -11,7 +11,7 @@
  *   2. Clean twins (redacted member read, public route, enforced 403) reject with 0 FP under the same wiring.
  *   3. `submit_verify_script` empty-transcript `claims_missing` re-judgement goes through the same choreography seam:
  *      vulnerable confirms, clean twin rejects (0 FP).
- *   4. `KOVO_V11_CONTROL_CHOREOGRAPHY` stays default-OFF (Live Public + UI Dogfood Gate): no v11 traffic is sent.
+ *   4. `KOVO_V11_CONTROL_CHOREOGRAPHY` is default-ON; the explicit `0` opt-out sends no v11 traffic.
  *   5. Seam primitives: route-catalog witness filtering, per-terminal dedupe, fail-closed broker refusals, run-stop propagation.
  */
 import assert from 'node:assert/strict'
@@ -264,9 +264,9 @@ test('3: submit_verify_script empty-transcript re-judgement routes through the s
   }
 })
 
-test('4: KOVO_V11_CONTROL_CHOREOGRAPHY stays default-OFF — the live seam sends zero v11 choreography traffic', async t => {
-  withChoreographyFlag(t, undefined)
-  assert.equal(isV11ControlChoreographyEnabled({}), false)
+test('4: KOVO_V11_CONTROL_CHOREOGRAPHY defaults ON; the explicit 0 opt-out makes the live seam send zero v11 choreography traffic', async t => {
+  withChoreographyFlag(t, '0')
+  assert.equal(isV11ControlChoreographyEnabled({}), true)
   assert.equal(isV11ControlChoreographyEnabled({ [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '0' }), false)
   assert.equal(isV11ControlChoreographyEnabled({ [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '1' }), true)
   const app = await startApp(t, 'vulnerable')
@@ -294,7 +294,7 @@ test('5: seam primitives — catalog witness filtering, per-terminal dedupe, fai
 
   const env = { [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '1' }
   const failing = (err: Error) => createLiveChoreographySeam({ transport: async () => { throw err }, recordedExchanges: [], env, isRunStop: e => e instanceof Error && e.name === 'BudgetExceededError' })
-  assert.equal(createLiveChoreographySeam({ transport: async () => { throw new Error('x') }, recordedExchanges: [], env: {}, isRunStop: () => false }).argsFor('ex_1', origin, 'intra_tenant_rbac_bfla'), null)
+  assert.equal(createLiveChoreographySeam({ transport: async () => { throw new Error('x') }, recordedExchanges: [], env: { [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '0' }, isRunStop: () => false }).argsFor('ex_1', origin, 'intra_tenant_rbac_bfla'), null)
   const seam = failing(Object.assign(new Error('origin_not_in_persona_allowlist'), { name: 'V9BrokerPolicyRejection' }))
   const args = seam.argsFor('ex_1', origin, 'intra_tenant_rbac_bfla')
   assert.ok(args)

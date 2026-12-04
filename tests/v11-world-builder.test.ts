@@ -6,7 +6,7 @@
  *   2. parent -> child -> grandchild canary DAG minting per test tenant (readback echoes each host-minted canary);
  *   3. derived API-key minting + `CredentialProvenanceStore` registration (`parentPersona -> derivedCredential`);
  *   4. unreachable preconditions surface typed, secret-free `precondition_unsynthesizable` diagnostics;
- *   5. black-box / absent-manifest no-op degradation, default-OFF engine flag, and clean-twin safety (the non-test
+ *   5. black-box / absent-manifest no-op degradation, default-ON engine flag (explicit `0` opt-out), and clean-twin safety (the non-test
  *      tenant is never read or mutated; every request is `arm: 'setup'` as a run test principal).
  */
 import assert from 'node:assert/strict'
@@ -275,7 +275,8 @@ test('black-box degradation: absent / empty manifest or no transport is a zero-r
   const noTransport = await materializeDomainState({ ...base, manifest: manifestFor(base.routes), transport: null })
   assert.equal(noTransport.skippedReason, 'no_transport')
   assert.equal(sent.length, 0)
-  assert.equal(isV11WorldBuilderEnabled({}), false, 'default-OFF'); assert.equal(isV11WorldBuilderEnabled({ KOVO_V11_WORLD_BUILDER: '1' }), true)
+  assert.equal(isV11WorldBuilderEnabled({}), true, 'default-ON'); assert.equal(isV11WorldBuilderEnabled({ KOVO_V11_WORLD_BUILDER: '1' }), true)
+  for (const v of ['0', 'false', 'off', 'no', ' OFF ']) assert.equal(isV11WorldBuilderEnabled({ KOVO_V11_WORLD_BUILDER: v }), false, `opt-out ${v}`)
 })
 
 // ---- Option 7 coordinator wiring ----------------------------------------------------------------------------------
@@ -319,7 +320,7 @@ test('coordinator: black-box scan degrades to no-op; flag OFF keeps the engine b
     const blackBox = await runEngine(app, { worldBuilderEnabled: true, whiteBox: false })
     assert.equal(blackBox.world?.skippedReason, 'no_manifest'); assert.equal(blackBox.setupSent.length, 0)
     assert.equal(blackBox.prompts.join('\n').includes('Materialized World'), false)
-    const off = await runEngine(app, { whiteBox: true })
+    const off = await runEngine(app, { worldBuilderEnabled: false, whiteBox: true })
     assert.equal(off.world, undefined); assert.equal(off.setupSent.length, 0)
   } finally { await app.close() }
 })

@@ -374,7 +374,7 @@ function buildOrgRepos(reposDir: string, origins: { auth: string; api: string })
 // ---------------------------------------------------------------------------------------------
 
 interface MockTurn { reasoning: string; text: string; calls: Array<{ name: string; arguments: Json }> }
-interface MockRequest { kind: 'wb_plan' | 'investigator' | 'other'; key: string; step: number; system: string; input: string }
+interface MockRequest { kind: 'wb_plan' | 'world_seeder' | 'investigator' | 'other'; key: string; step: number; system: string; input: string }
 interface MockModel { baseUrl: string; requests: MockRequest[]; close(): Promise<void> }
 
 function textOf(value: unknown): string {
@@ -404,7 +404,8 @@ async function startMockModel(script: (req: MockRequest) => MockTurn): Promise<M
       const input = textOf(body.input)
       const key = String(body.prompt_cache_key ?? '') || system
       // One-shot planner turns (including the JSON repair turn) belong to the `asset_whitebox_planner` session.
-      const kind: MockRequest['kind'] = tools.includes(PLANNER_TOOL) || key.includes(':asset_whitebox_plan') ? 'wb_plan' : tools.includes('"http_send"') ? 'investigator' : 'other'
+      // The default-ON Stage 0.5 Flash world seeder (KOVO_V11_WORLD_BUILDER) also offers http_send; keep its session apart from investigators.
+      const kind: MockRequest['kind'] = tools.includes(PLANNER_TOOL) || key.includes(':asset_whitebox_plan') ? 'wb_plan' : system.includes('Stage 0.5 World Seeder') ? 'world_seeder' : tools.includes('"http_send"') ? 'investigator' : 'other'
       const step = steps.get(key) ?? 0
       steps.set(key, step + 1)
       const mreq: MockRequest = { kind, key, step, system, input }
@@ -550,6 +551,7 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
         ],
       }
     }
+    if (req.kind === 'world_seeder') return { reasoning: 'No setup state to seed in this fixture.', text: 'Seeding settled.', calls: [{ name: 'complete', arguments: { summary: '{"tenants":[],"objects":[],"credentials":[]}' } }] }
     if (req.kind === 'investigator') return { reasoning: 'No differential signal remains on this asset.', text: 'Asset settled.', calls: [{ name: 'complete', arguments: { summary: 'org sweep settled' } }] }
     return { reasoning: 'Not a v9 investigator request.', text: '{}', calls: [] }
   })
@@ -644,7 +646,7 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   const kinds = events.map(e => e.kind)
   const byKind = (kind: string) => events.filter(e => e.kind === kind)
   const evTime = (kind: string): number => (storage!.client.prepare('SELECT MIN(created_at) AS t FROM events WHERE run_id = ? AND kind = ?').get(runId, kind) as { t: number | null }).t ?? NaN
-  t.diagnostic(`run ${finalRun.status} in ${runMs}ms; model requests=${mock.requests.length} (${['wb_plan', 'investigator', 'other'].map(k => `${k}=${mock.requests.filter(r => r.kind === k).length}`).join(' ')}); phase0=${evTime('phase0.completed') - runStart}ms`)
+  t.diagnostic(`run ${finalRun.status} in ${runMs}ms; model requests=${mock.requests.length} (${['wb_plan', 'world_seeder', 'investigator', 'other'].map(k => `${k}=${mock.requests.filter(r => r.kind === k).length}`).join(' ')}); phase0=${evTime('phase0.completed') - runStart}ms`)
   assert.equal(finalRun.status, 'complete', `run must complete, got ${finalRun.status}`)
   const completed = byKind('v9.option7.completed')[0]
   assert.ok(completed, `v9 Option 7 must run (default ON); events=${[...new Set(kinds)].join(',')}`)

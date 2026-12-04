@@ -11,7 +11,7 @@ import { discriminatingOrigin } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { obligationRouteFields } from './obligation-route-binding.ts'
 import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './probing-helpers.ts'
-import { isDefaultOnFlagEnabled } from './spend-controller.ts'
+import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
 import type {
   AppAuditUnit, CodeGuidedAuthState, CodeGuidedHypothesis, GuardAnomalySummary, ObligationLeadSummary, ScaLeadSummary, StaticRouteSummary, VerificationHint,
 } from './whitebox-app-auditor.ts'

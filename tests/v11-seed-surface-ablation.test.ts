@@ -253,6 +253,7 @@ test('engine: --seed-surface-only runs ONLY the seeded lead (T=0 Lead Market, no
   const completed = vuln.events.find(e => e.kind === 'v9.option7.completed')?.detail
   assert.ok(completed, 'engine completed')
   assert.equal(completed.matrixSweep, undefined, 'no matrix sweep')
+  assert.equal(vuln.events.some(e => e.kind === 'world_builder'), false, 'no Stage 0.5 World Builder (default-ON elsewhere)')
   assert.deepEqual(vuln.firstInvestigatorRoutes(), [`GET ${SEED_PATH}`], 'the first investigator turn is the seeded lead (Lead Market T=0)')
   assert.ok(vuln.wire.length > 0 && vuln.wire.every(w => w.startsWith(`GET ${SEED_PATH}`)), `only the seeded surface is probed: ${vuln.wire.join(' | ')}`)
   assert.ok(vuln.verifierCalls() >= 1, 'the claim went through the verifier')

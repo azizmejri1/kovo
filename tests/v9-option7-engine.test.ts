@@ -926,7 +926,7 @@ test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure tele
     writeFileSync(join(root, 'server.ts'), 'export const header = "x-sig"\n', 'utf8')
     let wbPrompt = ''
     const result = await runOption7V9Engine({
-      leadMarketEnabled: false,
+      leadMarketEnabled: false, worldBuilderEnabled: false,
       runId: 'run_v9_b4_tool_counts',
       routes: [routes[7]!],
       principals,
@@ -1983,7 +1983,7 @@ test('22: V9-C2 Turn-1 kickoff carries a compact, deduplicated Exact Known Route
     }
     const kickoffs: string[] = []
     await runOption7V9Engine({
-      leadMarketEnabled: false,
+      leadMarketEnabled: false, worldBuilderEnabled: false,
       runId: 'run_v9_c2_routes', allowedOrigins: [C2_PRIMARY, idp, billing, quiet], routes, principals: C2_PRINCIPALS,
       repoDir: jailRoot, precomputedAuthXRay, maxAssets: 1, maxTurnsPerBranch: 1,
       transport: async () => ({ status: 200, exchangeId: 'w_ok', bodyText: '{}' }),
@@ -2022,7 +2022,7 @@ test('23: v11 source tools carry no per-asset cap (retired 8 / 12) — only iden
       const byCall = new Map<string, Record<string, unknown>>()
       let kickoff = ''
       await runOption7V9Engine({
-        leadMarketEnabled: false,
+        leadMarketEnabled: false, worldBuilderEnabled: false,
         runId: `run_v9_c2_srccap_${withHypotheses ? 'wb' : 'plain'}`, allowedOrigins: [C2_PRIMARY],
         routes: [c2Route(C2_PRIMARY, 'POST', '/v1/payouts/:id/approve')], principals: C2_PRINCIPALS, repoDir: jailRoot,
         maxAssets: 1, maxTurnsPerBranch: 24, assetConcurrency: 1,
