@@ -1,7 +1,8 @@
 /**
  * Council 3 Phase 1 (S1 / S4 / S5) live-seam caps & wiring guards — fast (<5s), zero external network, scripted drivers.
  *
- *   S1  Flash Stage 0.5 seeder: no 6-turn micro-cap (20-turn ceiling + consecutive no-progress stall stop), and attested
+ *   S1  Flash Stage 0.5 seeder: a productive session runs to its run-safety-budgets turn ceiling (governed by the Stage 0.5
+ *       wall-clock cap, `world-builder-wall-clock-cap.test.ts`) + consecutive no-progress stall stop, and attested
  *       `appTenants` structurally backfill missing persona-grant `tenantRef`s (+ `unresolved` GridPrincipal tenants),
  *       fail-closed against configured tenant labels.
  *   S4  direct-oracle `verify_chain` cap: semantic rejects never brick an operation (any new exchange / canary mint
@@ -25,6 +26,7 @@ import {
 } from '../src/server/engine/multi-lens-hunters.ts'
 import { runOption7V9Engine, type EngineHttpRequest, type InvestigatorAction, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { WORLD_BUILDER_WALL_CLOCK_DEFAULTS } from '../src/server/run-safety-budgets.ts'
 
 const act = (a: Record<string, unknown>): InvestigatorAction => a as unknown as InvestigatorAction
 const ORIGIN = 'http://app.c3p1.test'
@@ -44,27 +46,27 @@ function seederTransport(orgOf: Readonly<Record<string, string>>): { transport: 
   return { transport, get sent() { return state.sent } }
 }
 
-test('S1: seeder ceiling is no longer a 6-turn micro-cap; a productive session keeps going past turn 6 and attests tenants', async () => {
-  assert.equal(FLASH_WORLD_SEEDER_MAX_TURNS, 20)
+test('S1: a productive session is never stall-stopped and runs to the budgeted turn ceiling, attesting tenants', async () => {
+  assert.equal(FLASH_WORLD_SEEDER_MAX_TURNS, WORLD_BUILDER_WALL_CLOCK_DEFAULTS.seederMaxTurns)
   assert.equal(FLASH_WORLD_SEEDER_STALL_TURNS, 3)
   const h = seederTransport({ alice: 'org_alpha_111', bob: 'org_beta_222' }), seen: number[] = []
   const res = await runFlashWorldSeeder({
     transport: h.transport, principals: [principal('alice', 'unresolved'), principal('bob', 'unresolved')], allowedOrigins: [ORIGIN], env: {},
-    // Slow but productive discovery: one distinct setup request per turn (turns 1..8), identity reads on turn 9, complete on 10.
+    // Slow but productive discovery: one distinct setup request per turn (turns 1..4), identity reads on turn 5, complete on 6.
     turnDriver: async req => {
       seen.push(req.turn)
-      if (req.turn <= 8) return [act({ tool: 'http_send', callId: `d${req.turn}`, principalId: 'alice', origin: ORIGIN, method: 'GET', path: `/api/discover/${req.turn}` })]
-      if (req.turn === 9) return ['alice', 'bob'].map(p => act({ tool: 'http_send', callId: `me_${p}`, principalId: p, origin: ORIGIN, method: 'GET', path: '/api/me' }))
+      if (req.turn <= 4) return [act({ tool: 'http_send', callId: `d${req.turn}`, principalId: 'alice', origin: ORIGIN, method: 'GET', path: `/api/discover/${req.turn}` })]
+      if (req.turn === 5) return ['alice', 'bob'].map(p => act({ tool: 'http_send', callId: `me_${p}`, principalId: p, origin: ORIGIN, method: 'GET', path: '/api/me' }))
       return [act({ tool: 'complete', callId: 'done', summary: '{"tenants":[],"objects":[],"credentials":[]}' })]
     },
   })
   assert.equal(res.status, 'seeded')
-  assert.equal(res.turnsUsed, 10, 'turn 6 no longer cuts a productive discovery run off')
-  assert.deepEqual(seen, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+  assert.equal(res.turnsUsed, FLASH_WORLD_SEEDER_MAX_TURNS, 'a productive discovery run uses the full turn ceiling')
+  assert.deepEqual(seen, [1, 2, 3, 4, 5, 6])
   assert.deepEqual(res.appTenants.map(t => [t.principalId, t.appTenantId]).sort(), [['alice', 'org_alpha_111'], ['bob', 'org_beta_222']])
 })
 
-test('S1: a stalled seeder (no new evidence) stops fast at the stall window, never burning the 20-turn ceiling', async () => {
+test('S1: a stalled seeder (no new evidence) stops fast at the stall window, never burning the turn ceiling', async () => {
   for (const variant of ['empty', 'identical'] as const) {
     const h = seederTransport({ alice: 'org_alpha_111' }), seen: Option7TurnRequest[] = []
     const res = await runFlashWorldSeeder({

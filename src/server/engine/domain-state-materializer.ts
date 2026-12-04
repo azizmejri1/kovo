@@ -24,8 +24,10 @@
  * claim against recorded exchanges and merges only attested state. Rail 1 stays the fast deterministic path.
  */
 import { createHash } from 'node:crypto'
+import { withAbort } from '../boundary/transport/wire-helpers.ts'
 import type { CredentialProvenanceStore, DerivedCredentialKind, DerivedCredentialTransport } from '../core/auth/credential-provenance.ts'
 import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
+import { resolveWorldBuilderWallClockCap, WORLD_BUILDER_WALL_CLOCK_STOP_REASON, type ResolvedWorldBuilderWallClockCap } from '../run-safety-budgets.ts'
 import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import { runFlashWorldSeeder, worldProvenanceKind, worldProvenanceTransport, type FlashWorldSeedResult, type FlashWorldSeederDeps } from './flash-world-seeder.ts'
 import type { DomainTopologyManifest } from './multi-lens-hunters.ts'
@@ -95,7 +97,13 @@ export interface MaterializedWorld {
   readonly setupExchanges: readonly WorldSetupExchange[]; readonly stopReason: string | null
   readonly appTenants: readonly WorldAppTenant[]
   /** Rail 2 outcome (absent => not invoked); `fault` is the sandbox `HelperFaultEvent` when the seeder degraded. */
-  readonly flashSeeder?: { readonly status: FlashWorldSeedResult['status']; readonly turnsUsed: number; readonly fault: FlashWorldSeedResult['fault'] }
+  readonly flashSeeder?: {
+    readonly status: FlashWorldSeedResult['status']; readonly turnsUsed: number; readonly fault: FlashWorldSeedResult['fault']
+    /** Present only when set: the seeder's own stop (e.g. `wall_clock_cap`) and LLM turns cut by the per-turn ceiling. */
+    readonly stopReason?: string; readonly turnTimeouts?: number
+  }
+  /** Stage 0.5 wall-clock cap telemetry (`stopReason: 'wall_clock_cap'` when it fired). */
+  readonly wallClock?: { readonly capMs: number; readonly elapsedMs: number; readonly source: ResolvedWorldBuilderWallClockCap['source'] }
 }
 /** Host-private credential handoff (vault adoption); never serialized into `MaterializedWorld`. */
 export interface WorldCredentialSecret {
@@ -114,6 +122,10 @@ export interface DomainStateMaterializerInput {
   readonly flashSeeder?: FlashWorldSeederDeps | null
   /** Shared persona object ledger; Rail 2 records attested victim objects (id + canary + read/mutate templates) here. */
   readonly personaLedger?: PersonaObjectLedger | null
+  /** Run wall clock still unspent at Stage 0.5 entry; scales the stage cap (`resolveWorldBuilderWallClockCap`). Absent => max cap. */
+  readonly remainingRunMs?: number
+  /** Explicit stage cap override (operator / tests), clamped by `WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS`. */
+  readonly wallClockCapMs?: number
 }
 
 const PARAM_SEG_RE = /^(?:\{[^}]+\}|:[A-Za-z_]\w*|\[[^\]]+\])$/
@@ -170,8 +182,24 @@ function credHeaders(cred: Cred | undefined): Record<string, string> {
 }
 
 /** Stage 0.5: materialize personas, canary child DAGs, and derived credential contexts for the run's test tenants. */
+/**
+ * Stage 0.5 runs under ONE hard wall-clock cap shared by Rail 1 and Rail 2: when it fires, in-flight setup sends and seeder
+ * LLM turns are abandoned (and aborted via their signal), the stage returns `stopReason: 'wall_clock_cap'` with whatever it
+ * already attested, and the scan moves on with the rest of its budget.
+ */
 export async function materializeDomainState(input: DomainStateMaterializerInput): Promise<MaterializedWorld> {
-  return new WorldBuilder(input).run()
+  const cap = resolveWorldBuilderWallClockCap({
+    ...(input.remainingRunMs !== undefined ? { remainingRunMs: input.remainingRunMs } : {}), ...(input.wallClockCapMs !== undefined ? { explicitCapMs: input.wallClockCapMs } : {}),
+  })
+  const startedAt = Date.now(), capCtrl = new AbortController()
+  const timer = setTimeout(() => capCtrl.abort(new Error(WORLD_BUILDER_WALL_CLOCK_STOP_REASON)), cap.capMs)
+  timer.unref?.()
+  try {
+    const world = await new WorldBuilder(input, cap, capCtrl.signal, startedAt + cap.capMs).run()
+    return { ...world, wallClock: { capMs: cap.capMs, elapsedMs: Date.now() - startedAt, source: cap.source } }
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 class WorldBuilder {
@@ -181,9 +209,11 @@ class WorldBuilder {
   private flash: MaterializedWorld['flashSeeder']
   private readonly shapes: Shape[]; private readonly origins: ReadonlySet<string>; private readonly testIds: ReadonlySet<string>
   private readonly actors = new Map<string, Actor>(); private readonly input: DomainStateMaterializerInput; private mutationEpoch = 0; private seq = 0
+  private readonly cap: ResolvedWorldBuilderWallClockCap; private readonly capSignal: AbortSignal; private readonly capDeadlineAt: number
 
-  constructor(input: DomainStateMaterializerInput) {
+  constructor(input: DomainStateMaterializerInput, cap: ResolvedWorldBuilderWallClockCap, capSignal: AbortSignal, capDeadlineAt: number) {
     this.input = input
+    this.cap = cap; this.capSignal = capSignal; this.capDeadlineAt = capDeadlineAt
     this.origins = new Set(input.allowedOrigins.map(o => o.trim().toLowerCase()))
     this.shapes = input.routes.filter(r => this.origins.has(r.origin.toLowerCase())).map(route => ({ route, segs: normalizePathTemplate(route.pathTemplate).split('/').filter(Boolean) }))
     const allow = new Set(input.testPrincipalIds ?? [])
@@ -227,10 +257,13 @@ class WorldBuilder {
       routes: this.shapes.map(s => s.route), missingTenantPrincipalIds: missing, provenance: this.input.provenance ?? null,
       personaLedger: this.input.personaLedger ?? null, ...(this.input.onCredential ? { onCredential: this.input.onCredential } : {}),
       ...(this.input.signal ? { signal: this.input.signal } : {}), ...(this.input.shouldStop ? { shouldStop: this.input.shouldStop } : {}),
+      capSignal: this.capSignal, turnTimeoutMs: this.cap.seederTurnTimeoutMs,
+      // Sandbox backstop: a session body that ignores the cap signal is abandoned `graceMs` after the stage cap.
+      timeoutMs: deps.timeoutMs ?? Math.max(1, this.capDeadlineAt - Date.now() + this.cap.graceMs),
     })
     for (const t of r.appTenants) if (!attested.has(t.principalId)) this.appTenants.push(t)
     this.dag.push(...r.canaryNodes); this.creds.push(...r.derivedCredentials); this.diags.push(...r.diagnostics); this.exchanges.push(...r.setupExchanges)
-    this.flash = { status: r.status, turnsUsed: r.turnsUsed, fault: r.fault }
+    this.flash = { status: r.status, turnsUsed: r.turnsUsed, fault: r.fault, ...(r.stopReason ? { stopReason: r.stopReason } : {}), ...(r.turnTimeouts ? { turnTimeouts: r.turnTimeouts } : {}) }
     return r.stopReason
   }
 
@@ -257,6 +290,7 @@ class WorldBuilder {
   /** Single setup send path: test principal + approved origin only, `arm: 'setup'`, identical-call stall refusal. */
   private async send(principalId: string, shape: Shape, path: string, opts: { body?: unknown; cred?: Cred } = {}): Promise<WorldSetupResponse | null> {
     if (this.input.signal?.aborted) throw new WorldStop('aborted')
+    if (this.capSignal.aborted) throw new WorldStop(WORLD_BUILDER_WALL_CLOCK_STOP_REASON)
     const stop = this.input.shouldStop?.() ?? null
     if (stop !== null) throw new WorldStop(stop)
     if (!this.testIds.has(principalId)) return null
@@ -265,10 +299,17 @@ class WorldBuilder {
     const sig = `${principalId}|${method}|${shape.route.origin}${path}|${credKey}|${body ?? ''}|${method === 'GET' ? this.mutationEpoch : ''}`
     if (this.sent.has(sig)) { this.diag('persona', `${method} ${shape.route.pathTemplate}`, 'identical_call_stall', { principalId }); return null }
     this.sent.add(sig)
-    const res = await this.input.transport!({
-      origin: shape.route.origin, method, path, principalId, arm: 'setup',
-      headers: { ...credHeaders(opts.cred), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, ...(body !== undefined ? { body } : {}),
-    })
+    const halt = this.input.signal ? AbortSignal.any([this.input.signal, this.capSignal]) : this.capSignal
+    let res: WorldSetupResponse
+    try { // a hung setup send never outlives the stage cap
+      res = await withAbort(this.input.transport!({
+        origin: shape.route.origin, method, path, principalId, arm: 'setup',
+        headers: { ...credHeaders(opts.cred), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, ...(body !== undefined ? { body } : {}),
+      }), halt)
+    } catch (err) {
+      if (halt.aborted) throw new WorldStop(this.input.signal?.aborted ? 'aborted' : WORLD_BUILDER_WALL_CLOCK_STOP_REASON)
+      throw err
+    }
     if (method !== 'GET' && ok2xx(res.status)) this.mutationEpoch += 1
     this.exchanges.push({ exchangeId: res.exchangeId, arm: 'setup', method, pathTemplate: shape.route.pathTemplate, principalId, status: res.status })
     return res

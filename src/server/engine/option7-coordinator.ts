@@ -97,7 +97,7 @@ export interface Option7FactRecord {
 }
 export interface Option7TurnRequest {
   readonly asset: CrownJewelAsset; readonly branchId: string; readonly turn: number
-  readonly messages: readonly ContextMessage[]; readonly toolNames: readonly string[]; readonly role?: 'tactical' | 'reasoning'
+  readonly messages: readonly ContextMessage[]; readonly toolNames: readonly string[]; readonly role?: 'tactical' | 'reasoning'; /** Stage-scoped abort (e.g. Stage 0.5 wall-clock cap): drivers cancel the in-flight call and resolve `[]`. */ readonly signal?: AbortSignal
 }
 export type Option7TurnDriver = (request: Option7TurnRequest) => Promise<readonly InvestigatorAction[]>
 export interface Option7VerifyRequest { readonly draft: CompiledReplayDraft; readonly asset: CrownJewelAsset; readonly invariant: SecurityInvariant; readonly replay: Option7HttpTransport }
@@ -754,7 +754,7 @@ class Option7Engine implements Option7ToolContext {
     try {
       this.worldResult = await materializeDomainState({
         manifest, routes: this.liveRoutes, principals: this.deps.principals, testPrincipalIds: this.allowedPrincipalIds(), allowedOrigins: this.allowedOrigins,
-        provenance: this.credentialProvenance, ...(this.deps.signal ? { signal: this.deps.signal } : {}), shouldStop: () => this.checkStopReason(), ...(this.deps.personaLedger ? { personaLedger: this.deps.personaLedger } : {}), // Rail 2 (Flash seeder, white-box like Stage 0.5 itself): the run's own driver, durably recorded, + the repo for read_source/grep_source
+        provenance: this.credentialProvenance, ...(finiteNum(this.deps.deadlineMs) !== undefined ? { remainingRunMs: this.deps.deadlineMs! - this.now() } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), shouldStop: () => this.checkStopReason(), ...(this.deps.personaLedger ? { personaLedger: this.deps.personaLedger } : {}), // Rail 2 (Flash seeder, white-box like Stage 0.5 itself): the run's own driver, durably recorded, + the repo for read_source/grep_source
         ...(this.hasSourceTools ? { flashSeeder: { turnDriver: this.recordedLeadMarketDriver(this.deps.turnDriver ?? (req => this.modelTurn(systemOf(req.messages), req.messages)), 'world_seeder'), repoDir: this.deps.repoDir! } } : {}),
         onCredential: s => { const cap = this.adoptWorldCredential(s); if (cap) adopted.push(`- capability cap:${cap} -> persona ${s.personaId} (owner ${s.ownerPrincipalId}, tenant ${s.tenantId})`); return cap }, // materializer binds `cap:<id>` on the provenance entry
         transport: async req => { // setup-arm traffic: host-private raw capture, never recorded as evidence exchanges
@@ -764,7 +764,7 @@ class Option7Engine implements Option7ToolContext {
     } catch (err) { if (isRunStopError(this, err)) throw err; this.notes.push(`world builder failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`); return }
     const w = this.worldResult, digest = renderMaterializedWorldDigest(w); this.worldDigest = digest && adopted.length > 0 ? `${digest}\n${adopted.join('\n')}` : digest
     const tenantFill = backfillAttestedAppTenants(w.appTenants, this.deps.personaGrants ?? (this.deps.verifier as { personaGrants?: ReadonlyMap<string, AppTenantPersonaGrant> }).personaGrants, this.deps.principals); if (tenantFill.backfilled.size + tenantFill.skipped.length > 0) this.notes.push(`world builder app-tenant backfill: ${tenantFill.backfilled.size} persona tenantRef(s) set${tenantFill.skipped.length ? `; skipped ${tenantFill.skipped.map(x => `${x.principalId}:${x.reason}`).join(', ')}` : ''}`)
-    const detail = { personas: w.personas.length, canaryNodes: w.canaryDag.length, derivedCredentials: w.derivedCredentials.length, appTenants: w.appTenants.length, appTenantsBackfilled: tenantFill.backfilled.size, unsynthesizable: w.diagnostics.length, setupRequests: w.setupExchanges.length, ...(w.skippedReason ? { skippedReason: w.skippedReason } : {}), ...(w.stopReason ? { stopReason: w.stopReason } : {}), ...(w.flashSeeder ? { flashSeederStatus: w.flashSeeder.status, flashSeederTurns: w.flashSeeder.turnsUsed, ...(w.flashSeeder.fault ? { flashSeederFault: w.flashSeeder.fault.reasonCode } : {}) } : {}) }
+    const detail = { personas: w.personas.length, canaryNodes: w.canaryDag.length, derivedCredentials: w.derivedCredentials.length, appTenants: w.appTenants.length, appTenantsBackfilled: tenantFill.backfilled.size, unsynthesizable: w.diagnostics.length, setupRequests: w.setupExchanges.length, ...(w.skippedReason ? { skippedReason: w.skippedReason } : {}), ...(w.stopReason ? { stopReason: w.stopReason } : {}), ...(w.flashSeeder ? { flashSeederStatus: w.flashSeeder.status, flashSeederTurns: w.flashSeeder.turnsUsed, ...(w.flashSeeder.fault ? { flashSeederFault: w.flashSeeder.fault.reasonCode } : {}), ...(w.flashSeeder.stopReason ? { flashSeederStopReason: w.flashSeeder.stopReason } : {}), ...(w.flashSeeder.turnTimeouts ? { flashSeederTurnTimeouts: w.flashSeeder.turnTimeouts } : {}) } : {}), ...(w.wallClock ? { wallClockCapMs: w.wallClock.capMs, elapsedMs: w.wallClock.elapsedMs } : {}) }
     this.notes.push(`world builder: ${Object.entries(detail).map(([k, v]) => `${k}=${v}`).join(' ')}`); this.deps.onEvent?.('world_builder', 'Stage 0.5 World Builder materialized setup state', detail)
   }
   private adoptWorldCredential(s: WorldCredentialSecret): string | null {

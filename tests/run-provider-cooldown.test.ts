@@ -343,3 +343,28 @@ test('every profile cooling: the turn still routes (fail-available) to the earli
     await h2.close()
   }
 })
+
+test('a stage-scoped request signal (Stage 0.5 wall-clock cap) cancels the in-flight call: [] fast, no failover, no circuit trip', async () => {
+  const stall = await startSilentStallServer()
+  const runId = `run-cooldown-${randomUUID()}`
+  const events: RecordedEvent[] = []
+  try {
+    const stalled = profile('openscale-fixture', stall.baseUrl, 400)
+    const driver = makeDriver(runId, [stalled], events)
+    const stage = new AbortController()
+    const startedAt = Date.now()
+    const pending = driver({ ...req('asset_world_seeder'), signal: stage.signal })
+    await delay(100)
+    stage.abort()
+    assert.deepEqual(await pending, [], 'an aborted stage turn resolves empty instead of waiting out the provider stall timer')
+    assert.ok(Date.now() - startedAt < 400, `cancelled before the 400ms stall timer (${Date.now() - startedAt}ms)`)
+    assert.equal(stall.calls(), 1, 'no retry hop after a stage abort')
+    assert.equal(events.filter(e => e.kind === 'v9.option7.provider_failover').length, 0)
+    assert.notEqual(runProviderCircuit(runId).getProviderState(stalled.id), 'OPEN', 'a stage abort is never recorded as a provider failure')
+    assert.deepEqual(await driver({ ...req('asset_world_seeder', 2), signal: stage.signal }), [], 'an already-aborted stage signal sends nothing')
+    assert.equal(stall.calls(), 1)
+  } finally {
+    runAllRunDisposers(runId)
+    await stall.close()
+  }
+})
