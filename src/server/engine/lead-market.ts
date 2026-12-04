@@ -13,6 +13,8 @@
  */
 import type { DataAccessObligation, DataAccessObligationKind } from '../discovery/audit/data-access-obligations.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
+import type { FrontierCoverageSnapshot } from './frontier-ledger.ts'
+import { leadFrontierCoverage, renderTopLeads } from './lead-frontier-coverage.ts'
 import { focusedWireHints, matchObligationRoute, resolveLeadWireRoute, routeLeadBinding } from './lead-operation-binding.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
@@ -22,12 +24,7 @@ import {
   type FrontierStoreOptions,
 } from '../storage/repos/frontier-store.ts'
 import type { SpendFrontierSnapshot } from './spend-controller.ts'
-import {
-  synthesizeWorkflowPlans,
-  workflowPlanToLeadInput,
-  type WorkflowPlan,
-  type WorkflowSynthesisInput,
-} from './workflow-synthesizer.ts'
+import { synthesizeWorkflowPlans, workflowPlanToLeadInput, type WorkflowPlan, type WorkflowSynthesisInput } from './workflow-synthesizer.ts'
 
 export const LEAD_ESCALATION_REJECT_THRESHOLD = 2
 /** High-confidence leads (`evidenceStrength >= 0.7`) escalate to Tier-2 after ONE compiled kernel reject (or a setup wall). */
@@ -119,7 +116,11 @@ export interface LeadMarketSnapshot {
   readonly totalEscalated: number
   readonly observationsRetained: number
   readonly truncatedCount: number
+  /** Highest-priority queued leads, byte-bounded (`renderTopLeads`); `topLeadsOmitted` queued leads did not fit the window. */
   readonly topLeads: ReadonlyArray<{ readonly id: string; readonly operationKey: string; readonly vulnClass: string; readonly priorityScore: number }>
+  readonly topLeadsOmitted: number
+  /** FrontierLedger coverage over every lead (conservation-asserted; `truncatedCount` = its `physicallyTruncated`). */
+  readonly coverage: FrontierCoverageSnapshot
 }
 
 const SEVERITY_WEIGHT_BY_CLASS: Readonly<Record<string, number>> = {
@@ -630,10 +631,11 @@ export class LeadMarket {
     let totalEscalated = 0
     for (const lead of this.leads()) if (lead.escalated) totalEscalated += 1
     const n = (status: ExecutableLeadStatus): number => this.frontier.count({ lane: LEAD_LANE, status })
+    const coverage = leadFrontierCoverage(this.leads(), { queued: n('queued'), inFlight: n('in_flight') })
     return {
       totalQueued: n('queued'), totalInFlight: n('in_flight'), totalConfirmed: n('confirmed'), totalRefuted: n('refuted'), totalEscalated,
-      observationsRetained: this.observationCount, truncatedCount: 0,
-      topLeads: this.listQueued().slice(0, 8).map(l => ({ id: l.id, operationKey: l.operationKey, vulnClass: l.vulnClass, priorityScore: l.priorityScore })),
+      observationsRetained: this.observationCount, truncatedCount: coverage.totals.physicallyTruncated, coverage,
+      ...renderTopLeads(this.listQueued().map(l => ({ id: l.id, operationKey: l.operationKey, vulnClass: l.vulnClass, priorityScore: l.priorityScore }))),
     }
   }
 
