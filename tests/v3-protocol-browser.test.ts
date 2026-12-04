@@ -21,25 +21,9 @@ import { browserSinkEnvelopeFromSteps } from '../src/server/verify/floor/floor-r
 import { RETIRED_LEGACY_SPEC_REASON, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-
-async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
-  const prev: Record<string, string | undefined> = {}
-  for (const [k, v] of Object.entries(vars)) {
-    prev[k] = process.env[k]
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
-}
 
 function makeLabGrant(origin: string, overrides: Partial<Grant> = {}): Grant {
   return {

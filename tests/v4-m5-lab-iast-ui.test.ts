@@ -12,29 +12,13 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { assertLocalLabAllowed, ingestLabTelemetry, LabRunner, parseAndSanitizeComposeYaml } from '../src/server/lab-runner.ts'
 import { listProjectPersonas } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const exec = promisify(execFile)
 
 const RAW_AWS = 'AKIAIOSFODNN7EXAMPLE'
 const RAW_STRIPE = 'sk_live_TESTFIXTURE000000000000000000'
 const RAW_JWT = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
-
-async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
-  const prev: Record<string, string | undefined> = {}
-  for (const [k, v] of Object.entries(vars)) {
-    prev[k] = process.env[k]
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
-}
 
 test('M5-1 compose & service sanitizer rejects unsafe directives, >6 services, and dangerous env keys before touching Docker', async t => {
   assert.throws(

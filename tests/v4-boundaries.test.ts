@@ -44,6 +44,7 @@ import type { ProbeDifferentialRequest } from '../src/server/surface-engine.ts'
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { loadSafeTemplates, parseSafeTemplateYaml, TemplateValidationError } from '../src/templates/loader.ts'
 import { createSuiteBMockRepo } from './v3-fullstack-lab/mock-repo.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const exec = promisify(execFile)
 const repoRootDir = resolve(new URL('..', import.meta.url).pathname)
@@ -193,23 +194,6 @@ function assertExportFn<T extends (...args: never[]) => unknown>(
   const candidate = mod[name]
   assert.equal(typeof candidate, 'function', `Expected function export "${name}" on ${moduleLabel}`)
   return candidate as T
-}
-
-async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
-  const prev: Record<string, string | undefined> = {}
-  for (const [k, v] of Object.entries(vars)) {
-    prev[k] = process.env[k]
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
 }
 
 async function startLoopbackServer(

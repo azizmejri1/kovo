@@ -54,6 +54,7 @@ import {
   verifyBatchApprovalBinding,
 } from '../src/server/tier3-approval.ts'
 import type { BatchTargetAuditEntry, BurstApprovalInstances } from '../src/server/tier3-approval.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const APP_ORIGIN = 'https://app.example.test'
 const PUBLIC_ADDR: PublicAddress = { address: '93.184.216.34', family: 4 }
@@ -98,23 +99,6 @@ function makeFakeRun(overrides: Partial<Run> = {}): Run {
     approvalPolicy: 'auto_review',
     ...overrides,
   } as Run
-}
-
-async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
-  const prev: Record<string, string | undefined> = {}
-  for (const [k, v] of Object.entries(vars)) {
-    prev[k] = process.env[k]
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
 }
 
 // ============================================================================
