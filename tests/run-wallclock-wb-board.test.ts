@@ -26,8 +26,8 @@ import {
   resolveWhiteBoxHypothesisCap,
 } from '../src/server/run-safety-budgets.ts'
 import { Store } from '../src/server/store.ts'
-import type { InvestigatorAction, Option7TurnDriver } from '../src/server/v9/option7-coordinator.ts'
-import { planWhiteBoxHypothesesDetailed } from '../src/server/v9/whitebox-planner.ts'
+import type { InvestigatorAction, Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
+import { planWhiteBoxHypothesesDetailed } from '../src/server/engine/whitebox-planner.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 const MIN = 60_000

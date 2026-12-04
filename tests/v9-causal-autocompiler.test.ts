@@ -1,5 +1,5 @@
 /**
- * Unit tests for V9-A4 Host Causal Chain Auto-Compiler (`src/server/v9/causal-autocompiler.ts`).
+ * Unit tests for V9-A4 Host Causal Chain Auto-Compiler (`src/server/engine/causal-autocompiler.ts`).
  *
  * Zero-network, deterministic differential-verification fixtures: every graph is a synthetic
  * benign target (no benchmark app names, routes, or literals). Conformance is asserted against
@@ -18,13 +18,13 @@ import {
   type CapabilityNodeRecord,
   type CausalChainCompileInput,
   type CompiledReplayDraft,
-} from '../src/server/v9/causal-autocompiler.ts'
+} from '../src/server/engine/causal-autocompiler.ts'
 import { httpChainReplaySpecSchema } from '../src/replay-spec.ts'
 import { causalEdgeBindingSchema } from '../src/server/composite-receipt.ts'
 import type { CausalEdgeBinding } from '../src/server/composite-receipt.ts'
 import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import { compileV9TraceScript } from '../src/server/v9/live-adapters.ts'
-import { matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
+import { compileV9TraceScript } from '../src/server/engine/live-adapters.ts'
+import { matchHostExchangeIds } from '../src/server/engine/option7-helpers.ts'
 
 type ValueBindingEdge = Extract<CausalEdgeBinding, { kind: 'value_binding' }>
 const valueBindingEdges = (edges: readonly CausalEdgeBinding[]): ValueBindingEdge[] =>

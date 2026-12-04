@@ -22,12 +22,12 @@ import { recordPhase0ExchangeInRunCatalog } from '../src/server/orchestration/pl
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { Store, type Assignment, type Run } from '../src/server/store.ts'
-import type { V9LiveMetrics, V9LiveSeamHost } from '../src/server/v9/live-adapters.ts'
-import { createV9LiveOracleHandlers, executeOracleToolAction, MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN, type Option7OracleHandlers } from '../src/server/v9/oracle-tool-handlers.ts'
-import type { CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
-import { openV9RunWorldState, releaseV9RunWorldState } from '../src/server/v9/run-world-state.ts'
-import { VERIFY_REJECT_CODE_RE } from '../src/server/v9/verify-reject-telemetry.ts'
-import { getRunWireCatalog } from '../src/server/v9/wire-template-catalog.ts'
+import type { V9LiveMetrics, V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9LiveOracleHandlers, executeOracleToolAction, type Option7OracleHandlers } from '../src/server/engine/oracle-tool-handlers.ts'
+import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import { openV9RunWorldState, releaseV9RunWorldState } from '../src/server/engine/run-world-state.ts'
+import { VERIFY_REJECT_CODE_RE } from '../src/server/engine/verify-reject-telemetry.ts'
+import { getRunWireCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
 
@@ -37,7 +37,7 @@ const ORIGIN = 'http://127.0.0.1:4810'
 const SECRET = 'sk-live-phase0-canary-7f3c9a21b4d8e6f0'
 const VALID_SCRIPT = 'export default async function (ctx) { const r = await ctx.http({ method: "GET", path: "/" }); ctx.expect.status(r, 200); return ctx.result({ title: "t" }) }'
 
-// Same acceptance logic as the dogfood scorecard (`scripts/oss-dogfood-vm.sh` enumCode): strict snake_case, no hex runs.
+// Same acceptance logic as the external OSS dogfood scorecard (`enumCode`): strict snake_case, no hex runs.
 const scorecardAccepts = (v: unknown): boolean => typeof v === 'string' && v.length <= 64 && VERIFY_REJECT_CODE_RE.test(v) && !/[0-9a-f]{16,}/.test(v)
 
 interface EventRow { kind: string; message: string; detail: Record<string, unknown> }
@@ -129,15 +129,21 @@ test('submit_verify_script: a kernel rejection from a stub worker emits enum-sha
   } finally { h.cleanup() }
 })
 
-test('submit_verify_script: the per-run submission cap rejects with its own budget codes', async () => {
+test('submit_verify_script: identical-script loop guard rejects duplicate failing scripts without arbitrary submission cap', async () => {
   const backend: WorkerBackend = { ...createStubWorkerBackend(), openSession: async () => { throw new Error('worker offline') } }
   const h = makeHarness({ backend })
   try {
-    for (let i = 0; i < MAX_VERIFY_SCRIPT_SUBMISSIONS_PER_RUN; i += 1) await h.handlers.submitVerifyScript!({ script: VALID_SCRIPT })
-    const res = await h.handlers.submitVerifyScript!({ script: VALID_SCRIPT })
-    assert.equal(res.errorCode, 'VERIFY_SCRIPT_CAP_REACHED')
-    assertLeakFreeReject(h.events.at(-1), 'script_submission_cap_reached')
-    assert.equal(h.events.at(-1)!.detail.rejectedBy, 'host_budget')
+    const first = await h.handlers.submitVerifyScript!({ script: VALID_SCRIPT })
+    assert.equal(first.confirmed, false)
+    // Submitting the exact same failing script triggers identical-script loop guard (not arbitrary count cap).
+    const dup = await h.handlers.submitVerifyScript!({ script: VALID_SCRIPT })
+    assert.equal(dup.errorCode, 'IDENTICAL_SCRIPT_LOOP')
+    assertLeakFreeReject(h.events.at(-1), 'identical_script_loop')
+    assert.equal(h.events.at(-1)!.detail.rejectedBy, 'host_loop_guard')
+    // Distinct modified scripts are NOT blocked by any arbitrary micro-cap.
+    const distinct = await h.handlers.submitVerifyScript!({ script: `${VALID_SCRIPT}\n// variant 2` })
+    assert.equal(distinct.confirmed, false)
+    assert.notEqual(distinct.errorCode, 'IDENTICAL_SCRIPT_LOOP')
     // Every rejection along the way was structured: the scorecard never sees `unclassified`.
     for (const row of h.events) assertLeakFreeReject(row)
   } finally { h.cleanup() }

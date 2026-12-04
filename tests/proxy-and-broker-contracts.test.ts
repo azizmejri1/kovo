@@ -40,8 +40,8 @@ import {
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { assignments, brokerExchanges } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import { isAuthBoundarySiblingLead, splitHighSignalOrigins } from '../src/server/v9/asset-origin-split.ts'
-import type { CodeAuditHypothesis } from '../src/server/v9/asset-triage.ts'
+import { isAuthBoundarySiblingLead, splitHighSignalOrigins } from '../src/server/engine/asset-origin-split.ts'
+import type { CodeAuditHypothesis } from '../src/server/engine/asset-triage.ts'
 import {
   callerAuthorizationCredentialTag,
   classifyBrokerDenialMessage,
@@ -58,29 +58,29 @@ import {
   V9_MIN_TOTAL_TURNS,
   V9_POLICY_DENIAL_STOP_THRESHOLD,
   V9BrokerPolicyRejection,
-} from '../src/server/v9/broker-policy.ts'
-import type { V9PolicyScope } from '../src/server/v9/broker-policy.ts'
-import { runOption7V9Engine } from '../src/server/v9/index.ts'
-import type { InvestigatorAction, Option7RunResult } from '../src/server/v9/index.ts'
-import { buildV9LiveSeam } from '../src/server/v9/live-adapters.ts'
-import type { V9LiveSeamHost } from '../src/server/v9/live-adapters.ts'
+} from '../src/server/engine/broker-policy.ts'
+import type { V9PolicyScope } from '../src/server/engine/broker-policy.ts'
+import { runOption7V9Engine } from '../src/server/engine/index.ts'
+import type { InvestigatorAction, Option7RunResult } from '../src/server/engine/index.ts'
+import { buildV9LiveSeam } from '../src/server/engine/live-adapters.ts'
+import type { V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
 import {
   assertV9BrokerAdmissible,
   v9OriginSweepTitle,
   v9PersonaOriginScope,
-} from '../src/server/v9/live-seam-helpers.ts'
-import type { Option7TurnRecord } from '../src/server/v9/live-transcript-writer.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
-import { buildDiscoveredCapabilities } from '../src/server/v9/option7-tools.ts'
+} from '../src/server/engine/live-seam-helpers.ts'
+import type { Option7TurnRecord } from '../src/server/engine/live-transcript-writer.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import { buildDiscoveredCapabilities } from '../src/server/engine/option7-tools.ts'
 import {
   callerProbeVariantCredentialTag,
   checkVerifyChainTerminalStatus,
   extractRateLimitResponseHeaders,
   hasCorroboratedModernSaasLead,
-} from '../src/server/v9/probing-helpers.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { ResourceIsolationLedger } from '../src/server/v9/resource-isolation.ts'
-import { buildDuplicateKeyJsonBody, executeSynchronizedRaceBurst } from '../src/server/v9/tcp-race-barrier.ts'
+} from '../src/server/engine/probing-helpers.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { ResourceIsolationLedger } from '../src/server/engine/resource-isolation.ts'
+import { buildDuplicateKeyJsonBody, executeSynchronizedRaceBurst } from '../src/server/engine/tcp-race-barrier.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -276,7 +276,7 @@ describe('broker-policy allowlist, header-ownership hints, and turn budget', () 
     assert.equal(isPolicyOnlySummary(JSON.stringify({ status: 200, wireSent: true })), false)
   })
 
-  test('3: global turn cap scales with origin count (21 hosts no longer starve Wave 2 at 136) and pure policy turns are credited back (bounded)', async () => {
+  test('3: global turn cap scales with origin count and pure policy turns are credited back against the explicit maxTotalTurns budget (bounded)', async () => {
     assert.equal(computeV9TotalTurnCap(9.75, 21), 388, '9.75m x 21 hosts: 136 + 252')
     assert.ok(computeV9TotalTurnCap(9.75, 21) > 136)
     assert.equal(computeV9TotalTurnCap(9.75, 1), V9_MIN_TOTAL_TURNS, 'single-origin short runs get the floor')
@@ -289,19 +289,16 @@ describe('broker-policy allowlist, header-ownership hints, and turn budget', () 
       assert.ok(cap >= Math.min(420, Math.floor(minutes * 14)) && cap <= V9_MAX_TOTAL_TURNS, `${minutes}m/${origins} -> ${cap}`)
     }
 
-    const hosts = Array.from({ length: 21 }, (_, i) => (i === 0 ? ACADEMY : i === 1 ? API : `https://h${i}.example.test`))
-    const wide = await runScenario({ origins: hosts, deadlineMinutes: 9.75, turnDriver: () => [{ tool: 'complete', summary: 'done' }] })
-    assert.equal(wide.result.wave2?.turnCap, 388, JSON.stringify(wide.result.wave2))
-
-    // 5 pure policy-rejection turns under an explicit cap of 3 are not charged; the same 5 turns on the wire are.
+    // 5 pure policy-rejection turns under an explicit budget of 3 are not charged; the same 5 turns on the wire are.
     const policyTurns = await runScenario({ maxTotalTurns: 3, turnDriver: turn => turn <= 5
       ? [{ tool: 'http_send', principalId: 'user-a', origin: API, method: 'GET', path: `/v1/users/${turn}` }] : [{ tool: 'complete', summary: 'done' }] })
     assert.equal(policyTurns.result.wave2?.policyOnlyTurns, 5)
-    assert.ok(!String(policyTurns.result.wave2?.skippedReason ?? '').includes('global turn cap'), JSON.stringify(policyTurns.result.wave2))
+    assert.ok(!policyTurns.result.notes.some(n => n.includes('maxTotalTurns budget')), JSON.stringify(policyTurns.result.notes))
     const wireTurns = await runScenario({ maxTotalTurns: 3, turnDriver: turn => turn <= 5
       ? [{ tool: 'http_send', principalId: 'anon', origin: API, method: 'POST', path: `/v1/users/${turn}`, body: '{}' }] : [{ tool: 'complete', summary: 'done' }] })
     assert.equal(wireTurns.result.wave2?.policyOnlyTurns, 0)
-    assert.match(String(wireTurns.result.wave2?.skippedReason), /global turn cap 3 reached/)
+    assert.ok(wireTurns.result.notes.some(n => n.includes('explicit maxTotalTurns budget 3 reached')), JSON.stringify(wireTurns.result.notes))
+    assert.ok(wireTurns.result.turnsExecuted <= 3 + 1, `charged wire turns stop at the explicit budget, got ${wireTurns.result.turnsExecuted}`)
     assert.ok(V9_MAX_POLICY_ONLY_TURN_CREDIT > 0 && Number.isFinite(V9_MAX_POLICY_ONLY_TURN_CREDIT), 'policy-turn credit stays finite')
   })
 

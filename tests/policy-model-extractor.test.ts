@@ -13,9 +13,9 @@ import test from 'node:test'
 import { bindServerActionsToPolicyLeads, extractPolicyModel, type NextServerActionBinding, type PolicyModel } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { buildHostRolePremisesFromPolicy } from '../src/server/verify/inline/live-tenancy-verifier.ts'
-import type { InvestigatorAction, Option7TurnDriver } from '../src/server/v9/option7-coordinator.ts'
-import { promoteDeterministicHypotheses, runShardedAppAudit } from '../src/server/v9/whitebox-app-auditor.ts'
-import { POLICY_LEADS_ENV } from '../src/server/v9/whitebox-deterministic-promotion.ts'
+import type { InvestigatorAction, Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
+import { promoteDeterministicHypotheses, runShardedAppAudit } from '../src/server/engine/whitebox-app-auditor.ts'
+import { POLICY_LEADS_ENV } from '../src/server/engine/whitebox-deterministic-promotion.ts'
 
 type Twin = 'vulnerable' | 'clean'
 type Files = Readonly<Record<string, string>>
@@ -334,7 +334,7 @@ test('lead cap is enforced with structured truncation telemetry', () => {
 
 // ---- mechanism kit (real twin apps) --------------------------------------------------------------------------
 
-const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
+const KIT = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins')
 
 test('mechanism kit: railforge (Rails before_action) and laradesk (Laravel Policy) twins', { skip: !existsSync(KIT) }, () => {
   for (const [app, symbol, route] of [['railforge', 'update_role', 'PATCH /memberships/:id/role'], ['laradesk', 'promote', 'POST /members/{member}/promote']] as const) {

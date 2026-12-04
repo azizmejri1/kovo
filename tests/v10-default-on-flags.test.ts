@@ -5,10 +5,10 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isV10MatrixSweepEnabled, KOVO_V10_MATRIX_SWEEP_ENV } from '../src/server/v9/matrix-sweep.ts'
-import { isBrowserDiscoveryEnabled, V9_BROWSER_DISCOVERY_ENV } from '../src/server/v9/repo-bash.ts'
-import { DEFAULT_ON_FLAG_OPT_OUT_VALUES, isDefaultOnFlagEnabled, isV10LeadMarketEnabled, KOVO_V10_LEAD_MARKET_ENV } from '../src/server/v9/spend-controller.ts'
-import { POLICY_LEADS_ENV, policyLeadsEnabled } from '../src/server/v9/whitebox-deterministic-promotion.ts'
+import { isV10MatrixSweepEnabled, KOVO_V10_MATRIX_SWEEP_ENV } from '../src/server/engine/matrix-sweep.ts'
+import { isBrowserDiscoveryEnabled, V9_BROWSER_DISCOVERY_ENV } from '../src/server/engine/repo-bash.ts'
+import { DEFAULT_ON_FLAG_OPT_OUT_VALUES, isDefaultOnFlagEnabled, isV10LeadMarketEnabled, KOVO_V10_LEAD_MARKET_ENV } from '../src/server/engine/spend-controller.ts'
+import { POLICY_LEADS_ENV, policyLeadsEnabled } from '../src/server/engine/whitebox-deterministic-promotion.ts'
 
 type Env = Readonly<Record<string, string | undefined>>
 const FLAGS: ReadonlyArray<{ readonly name: string; readonly read: (env: Env) => boolean }> = [

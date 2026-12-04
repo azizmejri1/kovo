@@ -4,16 +4,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { LeadMarket } from '../src/server/v9/lead-market.ts'
-import { PersonaObjectLedger } from '../src/server/v9/persona-object-ledger.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { WireTemplateCatalog } from '../src/server/v9/wire-template-catalog.ts'
+import { LeadMarket } from '../src/server/engine/lead-market.ts'
+import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import {
   DEFAULT_MAX_WORKFLOW_PLANS,
   synthesizeWorkflowPlans,
   workflowPlanToLeadInput,
   type RoleRestrictionPremise,
-} from '../src/server/v9/workflow-synthesizer.ts'
+} from '../src/server/engine/workflow-synthesizer.ts'
 
 const ORIGIN = 'https://app.example.test'
 

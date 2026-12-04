@@ -10,7 +10,8 @@
  *    sanitized value-level (`sanitizeConfigValue`): credential-bearing vars (`KOVO_EGRESS_PROXY`,
  *    `KOVO_AUTHORIZED_HEADERS`) and URL/JSON-shaped values persist only as credential-free summaries.
  *  - `appendLedgerRow(row, ledgerPath)` / `readLedgerRows(ledgerPath)` / `compareLedgerRows(a, b)`
- *    — append-only JSONL ledger at `benchmarks/results/ledger.jsonl` that refuses cross-version
+ *    — append-only JSONL ledger (gitignored local default `benchmarks/results/ledger.jsonl`; batch-boundary callers
+ *      pass an explicit `--ledger`) that refuses cross-version
  *    or cross-config comparisons.
  *  - `loadBurnedSeeds()` / `assertNoBurnedSeeds()` / `drawUnburnedHeldoutSeeds()` — enforces the
  *    committed `benchmarks/realistic-bench/BURNED_SEEDS` burn list and draws `n >= 3` fresh
@@ -1060,7 +1061,7 @@ function collectJsonlFiles(sourcePath: string): string[] {
 }
 
 /**
- * Promote validated per-run ledger rows into the committed ledger (`benchmarks/results/ledger.jsonl`).
+ * Promote validated per-run ledger rows into the append-only ledger (local default `benchmarks/results/ledger.jsonl`).
  * Idempotent: rows already present in the target ledger (same fingerprint) are skipped.
  */
 export function promoteLedgerRows(

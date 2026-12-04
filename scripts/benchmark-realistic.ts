@@ -9,7 +9,7 @@
 // This is the only realistic-bench scorer: the frozen procedural pipeline
 // (`benchmark-probes`/`benchmark-specs*`, `kovo-adapter`) was deleted in Benchmarks v2
 // Phase 1a. `--no-llm` is the deterministic product floor used by the inner loop
-// (`scripts/hillclimb-loop.sh`, `scripts/bench-slice.sh`, `scripts/regression-floor.sh`).
+// (`scripts/hillclimb-loop.sh`, `scripts/bench-slice.sh`, and the external benchmark regression floor).
 // The only benchmark inputs are `startRealisticApp`, `briefingFor`, `gradeRun` and
 // `renderScorecard`.
 //

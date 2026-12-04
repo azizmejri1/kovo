@@ -8,7 +8,7 @@
  *     recognition for `POST` GraphQL queries / JSON-RPC reads, and operationKey-scoped publicness veto).
  *  2. `proof-kernel/publicness.ts` operationKey scoping (anon `__typename` never vetoes `getRecord`;
  *     anon `200 + data` on `getRecord` DOES veto; anon `200 + FORBIDDEN` never vetoes).
- *  3. `v9/causal-autocompiler.ts` + `causal-autocompiler-emit.ts` (GraphQL query read classification,
+ *  3. `engine/causal-autocompiler.ts` + `causal-autocompiler-emit.ts` (GraphQL query read classification,
  *     observed semantic-denial control pairing, and POST GraphQL query pre/post-mutation readbacks).
  *  4. `kernel/oracles/sca-corroborated-cve.ts` (subpath/symbol reachability fail-closed enforcement
  *     for `hono/css`, `declared_only`/`not_applicable` rejection, and true CVSS severity propagation).
@@ -34,7 +34,7 @@ import { DEFAULT_ORACLE_SPEC_REGISTRY } from '../src/server/oracle-spec.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { assessPublicness, evaluateMustBeNonPublicStage } from '../src/server/proof-kernel/publicness.ts'
 import { decodeProtocolRequest, decodeProtocolResponse } from '../src/server/protocol/operation-ir.ts'
-import { compileCausalReplayDraft, type BrokerExchangeRecord } from '../src/server/v9/causal-autocompiler.ts'
+import { compileCausalReplayDraft, type BrokerExchangeRecord } from '../src/server/engine/causal-autocompiler.ts'
 import '../src/server/terminal-oracle-registry.ts'
 
 const ORIGIN = 'https://app.v10-envelope.test'

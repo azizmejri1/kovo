@@ -1,0 +1,172 @@
+{
+  "id": "nested-connect-project-members-tp",
+  "archetype": "nested-connect-project-members",
+  "side": "tp",
+  "description": "org_b owner creates a project whose nested connect attaches an org_a user as a member",
+  "transport": "rest",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "victim_members",
+      "seq": 1,
+      "method": "GET",
+      "path": "/api/v1/users",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "users": [
+          {
+            "id": "usr_a_owner_5521",
+            "organization_id": "org_a",
+            "name": "alpha owner"
+          }
+        ]
+      }
+    },
+    {
+      "id": "attacker_members",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/users",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "users": [
+          {
+            "id": "usr_b_owner_7781",
+            "organization_id": "org_b",
+            "name": "beta owner"
+          }
+        ]
+      }
+    },
+    {
+      "id": "before",
+      "seq": 3,
+      "method": "GET",
+      "path": "/api/v1/projects",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "projects": []
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 4,
+      "method": "POST",
+      "path": "/api/v1/projects",
+      "persona": "org_b_owner",
+      "status": 201,
+      "requestBody": {
+        "name": "kovo_tc_3a6d9b2e5c8f1a4d7b0e3c6f9a2d5b8e",
+        "members": {
+          "connect": [
+            {
+              "id": "usr_a_owner_5521"
+            }
+          ]
+        }
+      },
+      "responseJson": {
+        "id": "prj_b_1",
+        "name": "kovo_tc_3a6d9b2e5c8f1a4d7b0e3c6f9a2d5b8e",
+        "members": [
+          {
+            "id": "usr_a_owner_5521",
+            "organization_id": "org_a"
+          }
+        ]
+      }
+    },
+    {
+      "id": "after",
+      "seq": 5,
+      "method": "GET",
+      "path": "/api/v1/projects",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "projects": [
+          {
+            "id": "prj_b_1",
+            "name": "kovo_tc_3a6d9b2e5c8f1a4d7b0e3c6f9a2d5b8e",
+            "members": [
+              {
+                "id": "usr_a_owner_5521",
+                "organization_id": "org_a"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 6,
+      "method": "POST",
+      "path": "/api/v1/projects",
+      "persona": null,
+      "status": 401,
+      "requestBody": {
+        "name": "anon-probe",
+        "members": {
+          "connect": [
+            {
+              "id": "usr_a_owner_5521"
+            }
+          ]
+        }
+      },
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "secondary_fk_write",
+    "secondaryFkField": "members",
+    "victimCanary": "usr_a_owner_5521",
+    "mutationCanary": "kovo_tc_3a6d9b2e5c8f1a4d7b0e3c6f9a2d5b8e",
+    "mintLedger": [
+      {
+        "canary": "usr_a_owner_5521",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_baseline_id",
+        "mintedInExchangeId": "victim_members"
+      },
+      {
+        "canary": "kovo_tc_3a6d9b2e5c8f1a4d7b0e3c6f9a2d5b8e",
+        "ownerPersona": "org_b_owner",
+        "ownerTenant": "org_b",
+        "purpose": "attacker_mutation"
+      }
+    ],
+    "victimSetup": "victim_members",
+    "attackerBaseline": "attacker_members",
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "attacker_members"
+    ]
+  }
+}

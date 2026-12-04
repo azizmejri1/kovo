@@ -124,7 +124,7 @@ flowchart TD
   P0["Phase 0 Recon<br/>phase0-recon.ts, exec-recon-planner.ts"] --> PA
   subgraph PA["Phase A (blocking, budget-capped)"]
     SNAP["StaticWorkspaceSnapshot<br/>(one walk, zero model turns)"] --> CA["code_audit<br/>semantic-audit, program-graph,<br/>invariant-synthesizer"]
-    SNAP --> FL["--no-llm: Recall v10 matrix sweep<br/>v9-cutover-helper.ts + v9/matrix-sweep.ts"]
+    SNAP --> FL["--no-llm: Recall v10 matrix sweep<br/>v9-cutover-helper.ts + engine/matrix-sweep.ts"]
   end
   PA --> PB
   subgraph PB["Phase B (dynamic scheduler)"]
@@ -164,7 +164,7 @@ pure primitives in `frontier-scheduler.ts`:
 - 2-strike dead-end pruning and negative-edge memoization (target: ≤5% re-probe waste).
 
 > **Kill-v8 Stage 2:** the v8 Phase-B dispatch loop, chain planner, World-Graph planner rounds and specialist
-> worker loop were deleted; pure v9 Option 7 (`src/server/v9/`) owns every live run and `--no-llm` keeps the
+> worker loop were deleted; pure v9 Option 7 (`src/server/engine/`) owns every live run and `--no-llm` keeps the
 > deterministic floor. The remaining Phase-B primitives below are retained for the floor and Stage-3 cleanup.
 
 Typed `ChainHop` artifacts (`extractChainHops`) are mirrored into `CapabilityLedger`. When a specialist reaches its wall-clock

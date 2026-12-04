@@ -789,11 +789,10 @@ export async function runAgentScriptProof(params: AgentScriptProofParams): Promi
       transcript: server.transcript,
       async execute(candidate, signal) {
         const execution = await verify({
-          runtime: candidate.runtime,
-          code: candidate.code,
-          nonce: input.nonce,
+          runtime: candidate.runtime, code: candidate.code, nonce: input.nonce,
           ...(params.timeoutMs ? { timeoutMs: params.timeoutMs } : {}),
         }, signal)
+        await server.drainPending()
         const resObj = execution.result && typeof execution.result === 'object' && !Array.isArray(execution.result)
           ? execution.result as Record<string, unknown>
           : {}

@@ -11,13 +11,13 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { LeadMarket } from '../src/server/v9/lead-market.ts'
-import type { InvestigatorAction, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import type { GridPrincipal } from '../src/server/v9/proxy-grid.ts'
-import { POLICY_LEADS_ENV } from '../src/server/v9/whitebox-deterministic-promotion.ts'
-import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, type WhiteBoxPipelineResult } from '../src/server/v9/whitebox-pipeline.ts'
+import { LeadMarket } from '../src/server/engine/lead-market.ts'
+import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
+import { POLICY_LEADS_ENV } from '../src/server/engine/whitebox-deterministic-promotion.ts'
+import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, type WhiteBoxPipelineResult } from '../src/server/engine/whitebox-pipeline.ts'
 
-const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
+const KIT = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins')
 const ORIGIN = 'http://127.0.0.1:4310'
 const PERSONAS = ['anon', 'org_a_owner', 'org_a_member', 'org_b_owner'] as const
 const PRINCIPALS: readonly GridPrincipal[] = [
@@ -131,7 +131,8 @@ test('flag OFF (explicit KOVO_V10_POLICY_LEADS=0|false|off opt-out): zero policy
     const unset = await run(join(KIT, app, 'vulnerable'), {})
     const on = await run(join(KIT, app, 'vulnerable'), ON)
     assert.deepEqual(stable(unset), stable(on), `${app}: unset env equals explicit ON (default-ON)`)
-    assert.deepEqual(on.hypotheses.filter(h => h.rolePremise === undefined).map(h => h.id), off.hypotheses.map(h => h.id))
+    // v11: flag ON also adds premise-free guard-strength recall dossiers (same single policy pass, same flag).
+    assert.deepEqual(on.hypotheses.filter(h => h.rolePremise === undefined && !h.authCheck?.startsWith('guard strength')).map(h => h.id), off.hypotheses.map(h => h.id))
   }
 })
 

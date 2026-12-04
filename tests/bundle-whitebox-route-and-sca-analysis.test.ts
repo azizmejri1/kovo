@@ -14,27 +14,26 @@ import { describe, test } from 'node:test'
 import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
 import { crawlStateGraph, resolveSpaCrawlMaxPages } from '../src/server/discovery/providers/phase0-recon.ts'
-import type { CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
-import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout } from '../src/server/v9/multirepo-layout.ts'
-import type { SiblingGuardAnomaly, StaticRouteEntry, StaticRouteMatrix } from '../src/server/v9/multirepo-layout.ts'
-import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
-import { scanAndCorrelateAppSca } from '../src/server/v9/sca-config-correlator.ts'
+import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout } from '../src/server/engine/multirepo-layout.ts'
+import type { SiblingGuardAnomaly, StaticRouteEntry, StaticRouteMatrix } from '../src/server/engine/multirepo-layout.ts'
+import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
+import { scanAndCorrelateAppSca } from '../src/server/engine/sca-config-correlator.ts'
 import type {
   ScaAdvisoryEntry,
   ScaCorrelationResult,
   TrivyRunner,
   TrivyRunOutcome,
-} from '../src/server/v9/sca-config-correlator.ts'
-import { serializeTrivyRunner } from '../src/server/v9/sca-lockfile-scanner.ts'
-import { diffSiblingGuards } from '../src/server/v9/sibling-guard-diff.ts'
+} from '../src/server/engine/sca-config-correlator.ts'
+import { serializeTrivyRunner } from '../src/server/engine/sca-lockfile-scanner.ts'
+import { diffSiblingGuards } from '../src/server/engine/sibling-guard-diff.ts'
 import {
   MAX_SOURCE_CALLS_PER_ASSET,
-  WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET,
-} from '../src/server/v9/source-call-budgets.ts'
-import { executeReadSource, extractAuthXRayCodeSlices } from '../src/server/v9/source-tools.ts'
-import { buildStaticRouteMatrix } from '../src/server/v9/static-route-matrix.ts'
+} from '../src/server/engine/source-call-budgets.ts'
+import { executeReadSource, extractAuthXRayCodeSlices } from '../src/server/engine/source-tools.ts'
+import { buildStaticRouteMatrix } from '../src/server/engine/static-route-matrix.ts'
 import {
   discoverAppAuditUnits,
   hasWorkspaceMonorepoApps,
@@ -42,27 +41,27 @@ import {
   READ_APP_FILES_TOOL_NAME,
   resolveShardedAuditBudgets,
   runShardedAppAudit,
-} from '../src/server/v9/whitebox-app-auditor.ts'
+} from '../src/server/engine/whitebox-app-auditor.ts'
 import type {
   AppAuditUnit,
   CodeGuidedHypothesis,
   GuardAnomalySummary,
   ScaLeadSummary,
   StaticRouteSummary,
-} from '../src/server/v9/whitebox-app-auditor.ts'
+} from '../src/server/engine/whitebox-app-auditor.ts'
 import {
   AUDITOR_FOLLOWUP_TOOL_NAMES,
   extractFollowUpRequests,
   fulfillFollowUps,
-} from '../src/server/v9/whitebox-auditor-followups.ts'
-import { resolveShardedHypothesisCap } from '../src/server/v9/whitebox-hypothesis-selection.ts'
-import { runWhiteBoxPipeline, shouldShard } from '../src/server/v9/whitebox-pipeline.ts'
-import type { WhiteBoxStaticMatrixStats } from '../src/server/v9/whitebox-pipeline.ts'
-import { PLANNER_TOOL_NAME } from '../src/server/v9/whitebox-plan-json.ts'
-import { planWhiteBoxHypothesesDetailed } from '../src/server/v9/whitebox-planner.ts'
-import { resolveShardFilePath } from '../src/server/v9/whitebox-shard-paths.ts'
-import { collectAppUnitSourceFiles, hasServerActionDirective } from '../src/server/v9/whitebox-source-walk.ts'
-import { detectWorkspaceApps } from '../src/server/v9/workspace-apps.ts'
+} from '../src/server/engine/whitebox-auditor-followups.ts'
+import { resolveShardedHypothesisCap } from '../src/server/engine/whitebox-hypothesis-selection.ts'
+import { runWhiteBoxPipeline, shouldShard } from '../src/server/engine/whitebox-pipeline.ts'
+import type { WhiteBoxStaticMatrixStats } from '../src/server/engine/whitebox-pipeline.ts'
+import { PLANNER_TOOL_NAME } from '../src/server/engine/whitebox-plan-json.ts'
+import { planWhiteBoxHypothesesDetailed } from '../src/server/engine/whitebox-planner.ts'
+import { resolveShardFilePath } from '../src/server/engine/whitebox-shard-paths.ts'
+import { collectAppUnitSourceFiles, hasServerActionDirective } from '../src/server/engine/whitebox-source-walk.ts'
+import { detectWorkspaceApps } from '../src/server/engine/workspace-apps.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'
 
 // Consolidated from tests/v9-sca-config-correlator.test.ts.
@@ -1348,8 +1347,11 @@ describe('sharded white-box auditor', () => {
       assert.ok(promptsByApp.get('web')?.includes("'use server'"), 'full server action file must be packed intact')
       assert.ok(promptsByApp.get('cms')?.includes('CREATE POLICY open_read'), 'SQL migration must be packed intact')
       assert.ok(promptsByApp.get('agent')?.includes('Deploy Agent Skill'), 'agent skill .md must be packed intact')
-      assert.equal(res.hypotheses.length, 4)
-      assert.ok(res.hypotheses.every(h => h.evidenceSource === 'llm_audit' && h.verificationHint?.controlVsVariant))
+      // v11: guard-level recall dossiers (weakly guarded sensitive handlers, no role premise) ride alongside the shard dossiers.
+      const recall = res.hypotheses.filter(h => h.authCheck?.startsWith('guard strength'))
+      assert.ok(recall.every(h => h.evidenceSource === 'static_matrix' && h.rolePremise === undefined))
+      assert.equal(res.hypotheses.length - recall.length, 4)
+      assert.ok(res.hypotheses.filter(h => !recall.includes(h)).every(h => h.evidenceSource === 'llm_audit' && h.verificationHint?.controlVsVariant))
 
       // Tight org budget & maxAppShards emit explicit truncation telemetry while fair-sharing remaining apps
       const tight = await runShardedAppAudit({
@@ -1564,7 +1566,7 @@ describe('sharded white-box auditor', () => {
       // Failures are surfaced in telemetry, AND both deterministic leads survive cleanly
       assert.equal(res.appShardsSucceeded, 0)
       assert.equal(res.deterministicPromotedCount, 2)
-      assert.equal(res.hypotheses.length, 2)
+      assert.equal(res.hypotheses.filter(h => !h.authCheck?.startsWith('guard strength')).length, 2, 'v11 guard-level recall dossiers excluded')
       const diffHyp = res.hypotheses.find(h => h.evidenceSource === 'sibling_diff')!
       const scaHyp = res.hypotheses.find(h => h.evidenceSource === 'sca_config')!
       assert.equal(diffHyp.origin, 'https://web.example.test')
@@ -1974,11 +1976,11 @@ describe('white-box exploration mode and authenticated SPA capture', () => {
       assert.ok(registered.has(name), `${name} must be in OPTION7_PI_TOOLS or models.stream silently drops it`)
     }
     assert.deepEqual([...AUDITOR_FOLLOWUP_TOOL_NAMES].sort(), ['grep_source', 'read_app_files', 'read_source'])
-    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {} }).maxFollowUpTurns, 4, 'default 4 bounded follow-up turns')
-    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {}, maxFollowUpTurns: 50 }).maxFollowUpTurns, 6, 'hard ceiling')
+    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {} }).maxFollowUpTurns, 64, 'v11: stall-governed follow-ups; 64 is the transcript OOM backstop only')
+    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {}, maxFollowUpTurns: 500 }).maxFollowUpTurns, 64, 'OOM backstop')
+    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {}, maxFollowUpTurns: 3 }).maxFollowUpTurns, 3, 'operator override wins')
     assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: { KOVO_WB_AUDITOR_FOLLOWUP_TURNS: '0' } }).maxFollowUpTurns, 0)
     assert.equal(MAX_SOURCE_CALLS_PER_ASSET, 12)
-    assert.equal(WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET, 8)
   })
 
   test('Bug #2: grep_source follow-ups are jailed to the app root (traversal, absolute, symlink escape) and parse from JSON text', () => {

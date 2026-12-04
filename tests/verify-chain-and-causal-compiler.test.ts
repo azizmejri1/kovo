@@ -24,48 +24,48 @@ import { evaluateScaCorroboratedCve } from '../src/server/kernel/oracles/sca-cor
 import { redactHeaders } from '../src/server/redact.ts'
 import { compileTraceToKovoVerifyScript } from '../src/server/trace-proof-compiler.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant } from '../src/server/v9/asset-triage.ts'
-import { SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/v9/broker-policy.ts'
-import { isOwnerSetupHop, ownerSetupExchangeIds } from '../src/server/v9/causal-autocompiler-emit.ts'
-import { compileCausalReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
-import type { BrokerExchangeRecord, CompiledReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
-import { resolveSignedUrlHandlerFromRepo, selectScaFixedVersion } from '../src/server/v9/corroborated-verify.ts'
-import { runOption7V9Engine } from '../src/server/v9/index.ts'
-import type { InvestigatorAction } from '../src/server/v9/index.ts'
-import { compileV9TraceScript, vulnClassForInvariant } from '../src/server/v9/live-adapters.ts'
-import { interleaveFairShare } from '../src/server/v9/multirepo-layout.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant } from '../src/server/engine/asset-triage.ts'
+import { SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/engine/broker-policy.ts'
+import { isOwnerSetupHop, ownerSetupExchangeIds } from '../src/server/engine/causal-autocompiler-emit.ts'
+import { compileCausalReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
+import type { BrokerExchangeRecord, CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
+import { resolveSignedUrlHandlerFromRepo, selectScaFixedVersion } from '../src/server/engine/corroborated-verify.ts'
+import { runOption7V9Engine } from '../src/server/engine/index.ts'
+import type { InvestigatorAction } from '../src/server/engine/index.ts'
+import { compileV9TraceScript, vulnClassForInvariant } from '../src/server/engine/live-adapters.ts'
+import { interleaveFairShare } from '../src/server/engine/multirepo-layout.ts'
 import type {
   EngineHttpResponse,
   Option7TurnDriver,
   Option7Verifier,
   Option7VerifyRequest,
-} from '../src/server/v9/option7-coordinator.ts'
-import { matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
+} from '../src/server/engine/option7-coordinator.ts'
+import { matchHostExchangeIds } from '../src/server/engine/option7-helpers.ts'
 import {
   extractNextActionResponseCapture,
   MAX_NEXT_ACTION_RESPONSE_BODY_CHARS,
   renderVerifyCorroboratedReminder,
-} from '../src/server/v9/probing-helpers.ts'
-import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { CANONICAL_SYNTHETIC_SENTINEL_AUTHORIZATION, keepReplayHeader } from '../src/server/v9/replay-header-policy.ts'
+} from '../src/server/engine/probing-helpers.ts'
+import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { CANONICAL_SYNTHETIC_SENTINEL_AUTHORIZATION, keepReplayHeader } from '../src/server/engine/replay-header-policy.ts'
 import {
   DEFAULT_ORIGIN_QUEUE_KEY,
   OriginFifoQueue,
   serializeVerifierByOrigin,
   verifyDraftOriginKeys,
-} from '../src/server/v9/verify-origin-queue.ts'
+} from '../src/server/engine/verify-origin-queue.ts'
 import {
   scopeV9ScriptPersonas,
   scopeV9TraceInputs,
   V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST,
   V9_PERSONA_STRIPPED_ORIGIN_SCOPE,
   v9PersonaOriginScopesFromGrant,
-} from '../src/server/v9/verify-persona-scope.ts'
-import { parseCodeGuidedFields, promoteDeterministicHypotheses } from '../src/server/v9/whitebox-app-auditor.ts'
-import type { CodeGuidedHypothesis } from '../src/server/v9/whitebox-app-auditor.ts'
-import { extractHypothesesFromActions } from '../src/server/v9/whitebox-plan-json.ts'
-import { planWhiteBoxHypothesesDetailed } from '../src/server/v9/whitebox-planner.ts'
+} from '../src/server/engine/verify-persona-scope.ts'
+import { parseCodeGuidedFields, promoteDeterministicHypotheses } from '../src/server/engine/whitebox-app-auditor.ts'
+import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
+import { extractHypothesesFromActions } from '../src/server/engine/whitebox-plan-json.ts'
+import { planWhiteBoxHypothesesDetailed } from '../src/server/engine/whitebox-planner.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 // Consolidated from tests/v9-corroborated-sca-fixed-version.test.ts.

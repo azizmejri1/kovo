@@ -21,7 +21,7 @@ import type { DataAccessObligation, GraphqlSdlOperation } from '../src/server/di
 import type { MissingRoleGuardLead } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import type { MatrixTenancyCorroborationOutcome } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
-import { HostTimeoutBreaker } from '../src/server/v9/host-timeout-breaker.ts'
+import { HostTimeoutBreaker } from '../src/server/engine/host-timeout-breaker.ts'
 import {
   buildMatrixSweepPlan,
   executeMatrixSweep,
@@ -32,15 +32,15 @@ import {
   WireTemplateCatalog,
   type Option7FactRecord,
   type Option7HttpTransport,
-} from '../src/server/v9/index.ts'
-import { buildBrowserDiscoverySessionOptions, filterScopedBrowserCookies } from '../src/server/v9/browser-proxy-bridge.ts'
-import { isV10MatrixSweepEnabled, personasFromGridPrincipals } from '../src/server/v9/matrix-sweep.ts'
-import { buildPlausibleMutationBody, isPolicyBackedDomainMutationSlot, materializeMultiParamPath } from '../src/server/v9/matrix-sweep-protocol-slots.ts'
-import { runOption7MatrixSweepPipeline, seedAuthenticatedBaselines } from '../src/server/v9/matrix-sweep-confirm.ts'
-import { buildLiveOption7BrowserLaunch, buildV9LiveRepoBashAndBrowserSeam } from '../src/server/v9/repo-bash.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { executeLeadMarketSweep } from '../src/server/v9/specialist-auditors.ts'
-import type { WorkflowPlan } from '../src/server/v9/workflow-synthesizer.ts'
+} from '../src/server/engine/index.ts'
+import { buildBrowserDiscoverySessionOptions, filterScopedBrowserCookies } from '../src/server/engine/browser-proxy-bridge.ts'
+import { isV10MatrixSweepEnabled, personasFromGridPrincipals } from '../src/server/engine/matrix-sweep.ts'
+import { buildPlausibleMutationBody, isPolicyBackedDomainMutationSlot, materializeMultiParamPath } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
+import { runOption7MatrixSweepPipeline, seedAuthenticatedBaselines } from '../src/server/engine/matrix-sweep-confirm.ts'
+import { buildLiveOption7BrowserLaunch, buildV9LiveRepoBashAndBrowserSeam } from '../src/server/engine/repo-bash.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { executeLeadMarketSweep } from '../src/server/engine/specialist-auditors.ts'
+import type { WorkflowPlan } from '../src/server/engine/workflow-synthesizer.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
   { id: 'org-a:owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: true },
@@ -1399,7 +1399,7 @@ test('REST & tRPC cross_tenant_secondary_fk body-injection slots inject victim o
 
 test('Wave 7 Pass-1: normalizes bare ORM relation FKs (project->projectId, team->team_id) and wraps Rails params.require(:task) via repoDir (0 clean-twin FP)', async t => {
   const { join } = await import('node:path')
-  const railforgeRepo = join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/apps/railforge/vulnerable')
+  const railforgeRepo = join(import.meta.dirname, 'fixtures/mechanism-kit-twins/railforge/vulnerable')
   for (const mode of ['vulnerable', 'clean'] as const) {
     const wireLog: Array<{ path: string; status: number; body: Record<string, unknown> }> = []
     const server = createServer((req, res) => {

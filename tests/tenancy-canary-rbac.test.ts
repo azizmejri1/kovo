@@ -20,11 +20,11 @@ import {
   evaluateIntraTenantRbac, type IntraTenantRbacExchange, type IntraTenantRbacInput,
 } from '../src/server/kernel/oracles/intra-tenant-rbac.ts'
 import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
-import { PersonaObjectLedger, type PersonaObjectEntry } from '../src/server/v9/persona-object-ledger.ts'
-import { WireTemplateCatalog } from '../src/server/v9/wire-template-catalog.ts'
+import { PersonaObjectLedger, type PersonaObjectEntry } from '../src/server/engine/persona-object-ledger.ts'
+import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import {
   buildMatrixSweepPlan, isV10MatrixSweepEnabled, KOVO_V10_MATRIX_SWEEP_ENV,
-} from '../src/server/v9/matrix-sweep.ts'
+} from '../src/server/engine/matrix-sweep.ts'
 import type { DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
 
 // Host-minted, >=128-bit, non-degenerate canaries (32 hex chars after the prefix).

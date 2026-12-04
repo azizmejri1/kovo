@@ -112,7 +112,6 @@ export interface DynamicImportResolution {
 export const DYNAMIC_IMPORT_RESOLUTIONS: Readonly<Record<string, DynamicImportResolution>> = {
   'src/server/boundary/browser/launch.ts': { kind: 'bare', reason: 'loadPlaywrightChromium imports playwright-core / @playwright/test by name' },
   'scripts/qa-ui-crawler.ts': { kind: 'bare', reason: 'loadPlaywright imports @playwright/test / playwright-core / playwright by name' },
-  'scripts/qa-dogfood.ts': { kind: 'bare', reason: 'imports @playwright/test / playwright-core / playwright by name' },
   'tests/v4-tier-helpers.ts': { kind: 'callers', reason: 'loadV4Module(relPathFromRepoRoot): every caller passes a repo-path literal' },
   'scripts/run-static-checks.ts': { kind: 'scope', dirs: ['scripts'], reason: 'imports the scripts/check-*.ts named by the static-check spec' },
   'scripts/serve.ts': { kind: 'scope', dirs: ['src'], reason: 'imports the generated build/server bundle, compiled from src/ (vite ssr)' },

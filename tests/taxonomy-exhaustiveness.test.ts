@@ -25,8 +25,8 @@ import { owaspCategoryTitles } from '../src/report-summary.ts'
 import { categoryToOwaspCoverageCategory } from '../src/server/coverage-category.ts'
 import { DEFAULT_ORACLE_SPEC_REGISTRY } from '../src/server/oracle-spec.ts'
 import { canonicalRuleId } from '../src/server/sarif-export.ts'
-import { CORROBORATED_ORACLE_LABELS } from '../src/server/v9/corroborated-finding-copy.ts'
-import { kernelFindingVulnClass, UNAUTHENTICATED_PROOF_VULN_CLASS } from '../src/server/v9/finding-narrative.ts'
+import { CORROBORATED_ORACLE_LABELS } from '../src/server/engine/corroborated-finding-copy.ts'
+import { kernelFindingVulnClass, UNAUTHENTICATED_PROOF_VULN_CLASS } from '../src/server/engine/finding-narrative.ts'
 import { agentProofAttribution } from '../src/server/verify/inline/exec-verify.ts'
 import { CORROBORATED_GRADER_CATEGORY } from '../src/server/verify/inline/modern-saas-corroborator.ts'
 import {
@@ -64,12 +64,12 @@ function emittedClassLiterals(body: string): string[] {
 
 /** v9 kernel persist path: classes `vulnClassForInvariant` / the verifier fallback / `ownerSetupVulnClass` can emit. */
 function liveAdapterClasses(): string[] {
-  const live = src('src/server/v9/live-adapters.ts')
+  const live = src('src/server/engine/live-adapters.ts')
   const fromInvariant = emittedClassLiterals(functionBody(live, 'vulnClassForInvariant'))
     .filter(c => !['derived_crypto_binding', 'tenant_isolation', 'privilege_boundary', 'state_conservation', 'credential_revocation', 'trust_boundary_forgery', 'privileged_state_mutation'].includes(c))
   const fallback = /vulnClass = draft\.terminal\.impactTier === 'privileged_state_mutation' \? '([a-z_]+)' : '([a-z_]+)'/.exec(live)
   assert.ok(fallback, 'verifier temporal-revocation fallback literal not found')
-  const owner = /export function ownerSetupVulnClass\([^)]*\): ([^{]+)\{/.exec(src('src/server/v9/verify-persona-scope.ts'))
+  const owner = /export function ownerSetupVulnClass\([^)]*\): ([^{]+)\{/.exec(src('src/server/engine/verify-persona-scope.ts'))
   assert.ok(owner, 'ownerSetupVulnClass signature not found')
   const ownerClasses = [...owner[1]!.matchAll(/'([a-z_]+)'/g)].map(m => m[1]!)
   const all = [...new Set([...fromInvariant, fallback[1]!, fallback[2]!, ...ownerClasses, UNAUTHENTICATED_PROOF_VULN_CLASS])]
@@ -82,7 +82,7 @@ function liveAdapterClasses(): string[] {
 
 /** `ScaVulnClass` union members from the SCA lockfile scanner. */
 function scaVulnClasses(): string[] {
-  const m = /export type ScaVulnClass =([\s\S]*?)\n\n/.exec(src('src/server/v9/sca-lockfile-scanner.ts'))
+  const m = /export type ScaVulnClass =([\s\S]*?)\n\n/.exec(src('src/server/engine/sca-lockfile-scanner.ts'))
   assert.ok(m, 'ScaVulnClass union not found')
   const classes = [...m[1]!.matchAll(/'([a-z_]+)'/g)].map(x => x[1]!)
   assert.ok(classes.length >= 15 && classes.includes('dependency_vuln') && classes.includes('prototype_pollution'), `ScaVulnClass scan looks blind: ${classes.join(', ')}`)
@@ -138,7 +138,7 @@ describe('taxonomy exhaustiveness: zero unclassified fallbacks', () => {
   })
 
   it('finding-narrative keeps no unclassified-authz label workaround', () => {
-    assert.doesNotMatch(src('src/server/v9/finding-narrative.ts'), /UNCLASSIFIED_AUTHZ_LABELS/)
+    assert.doesNotMatch(src('src/server/engine/finding-narrative.ts'), /UNCLASSIFIED_AUTHZ_LABELS/)
   })
 
   it('corroborated grader-key categories project onto the oracle class OWASP cell (CLI mirror included)', () => {

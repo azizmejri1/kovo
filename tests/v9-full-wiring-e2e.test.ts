@@ -44,8 +44,8 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { buildV9LiveSeam, maybeRunV9Option7Engine } from '../src/server/v9/index.ts'
-import type { EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
+import { buildV9LiveSeam, maybeRunV9Option7Engine } from '../src/server/engine/index.ts'
+import type { EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import {
   HOSTS, HUB_SCA, ORG, REPOS, SENTINEL_BEARER, SPOOFED_CLIENT_IP, TWINS,
   seedFullWiringRepos, startFullWiringOrg, type FullWiringOrg, type HostKey,

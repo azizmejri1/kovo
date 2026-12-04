@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Regenerates verification metric tables from `benchmarks/results/ledger.jsonl`.
+ * Regenerates verification metric tables from a bench ledger (`--ledger`; local default `benchmarks/results/ledger.jsonl`).
  *
  * Fail-closed invariant (plans/claude_quality.md Item #2):
  *  - FAILS with `MixedLedgerVersionError` (CLI exit 1) if a single rendered table mixes

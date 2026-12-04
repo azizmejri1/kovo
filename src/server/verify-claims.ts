@@ -136,40 +136,28 @@ const OOB_ROLES: Readonly<StrMap> = { MINT: 'oob_mint', SUBSCRIBE: 'pending_oob'
 export class TranscriptStore {
   private readonly secret: Buffer
   readonly runId?: string
-  private readonly records = new Map<string, VerifyTranscriptRecord>()
-  private readonly bodies = new Map<string, string>()
-  private readonly requestBodies = new Map<string, string>()
-  private readonly compositeVerifications = new Map<string, TranscriptCompositeVerification>()
-  private seq = 0
+  private readonly records = new Map<string, VerifyTranscriptRecord>(); private readonly bodies = new Map<string, string>()
+  private readonly requestBodies = new Map<string, string>(); private readonly compositeVerifications = new Map<string, TranscriptCompositeVerification>()
+  private readonly inFlight = new Map<string, { id: string; method: string; pathAndQuery: string; origin?: string; startedAt: number }>()
+  private seq = 0; private inFlightSeq = 0
 
-  constructor(secret?: Buffer, opts?: { runId?: string }) {
-    this.secret = secret ?? randomBytes(32)
-    if (opts?.runId?.trim()) this.runId = opts.runId.trim()
-  }
+  constructor(secret?: Buffer, opts?: { runId?: string }) { this.secret = secret ?? randomBytes(32); if (opts?.runId?.trim()) this.runId = opts.runId.trim() }
 
   get size(): number { return this.records.size }
   private hmac(payload: string): string { return createHmac('sha256', this.secret).update(payload).digest('hex') }
   private sign(r: Omit<VerifyTranscriptRecord, 'signature'>): string { return this.hmac(JSON.stringify(r)) }
   private signComp(r: Omit<TranscriptCompositeVerification, 'signature'>): string { return this.hmac(`composite:${JSON.stringify(r)}`) }
 
-  recordCompositeVerification(
-    input: Omit<TranscriptCompositeVerification, 'verificationId' | 'seq' | 'signature'>,
-  ): TranscriptCompositeVerification {
-    this.seq += 1
-    const verificationId = `gc-${randomUUID()}`
-    const unsigned = { verificationId, seq: this.seq, ...input }
+  recordCompositeVerification(input: Omit<TranscriptCompositeVerification, 'verificationId' | 'seq' | 'signature'>): TranscriptCompositeVerification {
+    const verificationId = `gc-${randomUUID()}`, unsigned = { verificationId, seq: ++this.seq, ...input }
     const rec: TranscriptCompositeVerification = { ...unsigned, signature: this.signComp(unsigned) }
-    this.compositeVerifications.set(verificationId, rec)
-    return rec
+    this.compositeVerifications.set(verificationId, rec); return rec
   }
 
   getCompositeVerification(id: string): TranscriptCompositeVerification | undefined { return this.compositeVerifications.get(id) }
   listCompositeVerifications(): readonly TranscriptCompositeVerification[] { return [...this.compositeVerifications.values()] }
   latestCompositeVerification(): TranscriptCompositeVerification | undefined { return this.listCompositeVerifications().at(-1) }
-
-  private storeBody(map: Map<string, string>, id: string, raw: string | undefined): void {
-    if (isStr(raw) && raw.length > 0) map.set(id, raw.slice(0, MAX_RECORDED_BODY_BYTES))
-  }
+  private storeBody(map: Map<string, string>, id: string, raw: string | undefined): void { if (isStr(raw) && raw.length > 0) map.set(id, raw.slice(0, MAX_RECORDED_BODY_BYTES)) }
 
   record(
     input: Omit<VerifyTranscriptRecord, 'exchangeId' | 'seq' | 'signature'> & { body?: string; rawRequestBody?: string },
@@ -213,6 +201,12 @@ export class TranscriptStore {
   body(id: string): string | undefined { return this.bodies.get(id) }
   requestBody(id: string): string | undefined { return this.requestBodies.get(id) }
   list(): VerifyTranscriptRecord[] { return [...this.records.values()] }
+  beginInFlight(input: { method: string; pathAndQuery?: string; origin?: string; startedAt: number }): string {
+    const id = `inflight-${++this.inFlightSeq}`, entry = { id, method: input.method.toUpperCase(), pathAndQuery: input.pathAndQuery || '/', startedAt: Number.isFinite(input.startedAt) ? input.startedAt : 0 }
+    this.inFlight.set(id, input.origin ? { ...entry, origin: input.origin } : entry); return id
+  }
+  endInFlight(id: string): void { this.inFlight.delete(id) }
+  listInFlight(): ReadonlyArray<{ id: string; method: string; pathAndQuery: string; origin?: string; startedAt: number }> { return [...this.inFlight.values()] }
 
   summaries(): TranscriptSummary[] {
     return this.list().map(r => {
@@ -666,7 +660,8 @@ function toTranscriptStep(
     ...(json !== undefined ? { json } : {}), body: body ?? '',
     ...(requestJson !== undefined ? { requestJson } : {}),
     requestHeaders: req?.headers ?? null, responseHeaders: rec.response?.headers ?? null,
-    durationMs: rec.durationMs, ...(rec.seq !== undefined ? { seq: rec.seq } : {}),
+    durationMs: rec.durationMs, startedAt: rec.startedAt, endedAt: rec.startedAt + Math.max(0, rec.durationMs),
+    ...(rec.seq !== undefined ? { seq: rec.seq } : {}),
   } as ImpactStep & { seq: number }
 }
 
@@ -801,6 +796,29 @@ function evaluateMfaClaim(
   return mkCheck(claim, res.required && res.satisfied, res.reason, res.evidence)
 }
 
+function buildAllTranscriptSteps(store: TranscriptStore, opts: { factLog?: HostFactLog; defaultSameSite?: string | null }): ImpactStep[] {
+  const out: ImpactStep[] = [], seen = new Set<string>(), seqOf = (s: ImpactStep) => (s as unknown as { seq?: number }).seq
+  let maxSeq = 0
+  for (const fact of opts.factLog?.orderedExchanges() ?? []) {
+    if (fact.op && !isHttpOp(fact.op as VerifyExchangeOp) && fact.op !== 'browser') continue
+    const step = opts.factLog!.toImpactStep(fact.exchangeId), m = fact.op === 'browser' ? { method: 'BROWSER' } : {}
+    if (step) { maxSeq = Math.max(maxSeq, fact.seq); out.push({ ...step, ...m, seq: fact.seq } as ImpactStep & { seq: number }); seen.add(fact.exchangeId) }
+  }
+  for (const r of store.list()) {
+    if (seen.has(r.exchangeId) || !r.request || (!isHttpOp(r.op) && r.op !== 'browser')) continue
+    const s = toTranscriptStep(store, r.exchangeId, resolveCanonicalArm(r.request.sessionRole), opts), m = r.op === 'browser' ? { method: 'BROWSER' } : {}
+    if (!s) continue
+    const raw = seqOf(s), seq = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : ++maxSeq
+    maxSeq = Math.max(maxSeq, seq); out.push({ ...s, ...m, seq } as ImpactStep & { seq: number }); seen.add(r.exchangeId)
+  }
+  for (const f of store.listInFlight()) {
+    const route = f.pathAndQuery.split('?')[0].replace(/\/+$/, '').toLowerCase() || '/'
+    const actor: ActorIdentity = { handle: null, role: null, tenant: null, auth: 'unknown', sameSite: null }
+    out.push({ id: f.id, ...(f.origin ? { origin: f.origin } : {}), arm: 'probe', method: f.method, route, pathAndQuery: f.pathAndQuery, status: null, actor, startedAt: f.startedAt, endedAt: Number.MAX_SAFE_INTEGER, seq: ++maxSeq } as ImpactStep & { seq: number })
+  }
+  return out.sort((a, b) => (seqOf(a) ?? Number.MAX_SAFE_INTEGER) - (seqOf(b) ?? Number.MAX_SAFE_INTEGER))
+}
+
 function evaluateImpactClaim(
   store: TranscriptStore, claim: Extract<VerifyClaim, { kind: 'impact' }>, ctx: VerifyClaimContext,
 ): VerifyClaimCheck {
@@ -812,26 +830,21 @@ function evaluateImpactClaim(
     ...(claim.controlExchangeIds ?? []).map(id => [id, 'control'] as const), [claim.afterExchangeId, 'control'],
   ]
   const ids = entries.map(([id]) => id).filter((id): id is string => Boolean(id))
-  for (const id of ids) {
-    if (!requireAllowedRecord(store, ctx, id)) return failCheck(claim, `Unknown exchange ${id} for an impact claim.`)
-  }
+  for (const id of ids) if (!requireAllowedRecord(store, ctx, id)) return failCheck(claim, `Unknown exchange ${id} for an impact claim.`)
   const defaultSameSite = deriveRecordAuthMeta(store.get(claim.probeExchangeId), ids.map(id => store.get(id))).sameSite
-  const steps = buildSortedSteps(store, entries, { factLog: ctx.factLog, defaultSameSite })
+  const stepOpts = { factLog: ctx.factLog, defaultSameSite }
+  const steps = buildSortedSteps(store, entries, stepOpts)
   if ((claim.impactClass === 'injection' || claim.impactClass === 'markup') && steps.some(stepHasRedactedRequestPlane)) {
-    return failCheck(
-      claim,
-      `Kernel request plane contains a vault-scrubbed/redacted placeholder ([redacted...]); ` +
-        `anti-reflection for ${claim.impactClass} fails closed.`,
-      { rejectedBy: 'redacted_request_plane' },
-    )
+    return failCheck(claim,
+      `Kernel request plane contains a vault-scrubbed/redacted placeholder ([redacted...]); anti-reflection for ${claim.impactClass} fails closed.`,
+      { rejectedBy: 'redacted_request_plane' })
   }
   const probeRec = store.get(claim.probeExchangeId), derivedProbe = steps.find(s => s.arm === 'probe')
-  const derivedErr = DERIVED_BOUNDARY_IMPACTS.has(claim.impactClass) && derivedProbe
-    ? derivedCredentialClaimError(store, derivedProbe) : null
+  const derivedErr = DERIVED_BOUNDARY_IMPACTS.has(claim.impactClass) && derivedProbe ? derivedCredentialClaimError(store, derivedProbe) : null
   if (derivedErr) return failCheck(claim, derivedErr, { rejectedBy: 'derived_credential_requires_composite' })
   const res = assessImpactEvidence({
-    impactClass: claim.impactClass, steps, requiredRole: null, resourceTenant: null,
-    expectControlDenied: claim.expectControlDenied, oracleEvents: [],
+    impactClass: claim.impactClass, steps, allTranscriptSteps: buildAllTranscriptSteps(store, stepOpts),
+    requiredRole: null, resourceTenant: null, expectControlDenied: claim.expectControlDenied, oracleEvents: [],
     targetOrigin: probeRec?.request?.origin ?? null,
   })
   if (res.required && res.satisfied &&
@@ -1048,48 +1061,34 @@ function evaluateStructuralDiffClaim(
 }
 
 function verifyRaceConservation(
-  store: TranscriptStore,
-  claim: Extract<VerifyClaim, { kind: 'race' }>,
-  ctx: VerifyClaimContext,
-  records: readonly VerifyTranscriptRecord[],
-  baseObs: Record<string, unknown>,
+  store: TranscriptStore, claim: Extract<VerifyClaim, { kind: 'race' }>, ctx: VerifyClaimContext,
+  records: readonly VerifyTranscriptRecord[], baseObs: Record<string, unknown>,
 ): VerifyClaimCheck {
+  const rej = { ...baseObs, conservedBalanceConfirmed: false, rejectedBy: 'conserved_balance' }
   const refIds = [
-    claim.baselineExchangeId, claim.postExchangeId,
-    claim.serialPreExchangeId, claim.serialPostExchangeId,
+    claim.baselineExchangeId, claim.postExchangeId, claim.serialPreExchangeId, claim.serialPostExchangeId,
     ...(claim.serialExchangeIds ?? []),
   ].filter((id): id is string => typeof id === 'string' && id.length > 0)
   const missingRef = refIds.find(id => !requireAllowedRecord(store, ctx, id))
-  if (missingRef) {
-    return failCheck(claim, `Unknown or disallowed race conservation exchange ${missingRef}.`,
-      { ...baseObs, conservedBalanceConfirmed: false, rejectedBy: 'conserved_balance' })
-  }
+  if (missingRef) return failCheck(claim, `Unknown or disallowed race conservation exchange ${missingRef}.`, rej)
   const factLog = ctx.factLog ?? HostFactLog.fromTranscriptStore(store, ctx.runId ? { runId: ctx.runId } : undefined)
   const built = buildAgentScriptReceipt({
-    claims: [claim as unknown as Record<string, unknown>],
-    exchanges: [],
-    factLog,
-    origin: records[0]?.request?.origin ?? '',
-    title: ctx.title ?? 'race conserved_balance claim',
+    claims: [claim as unknown as Record<string, unknown>], exchanges: [], factLog,
+    origin: records[0]?.request?.origin ?? '', title: ctx.title ?? 'race conserved_balance claim',
     ...(ctx.runId ? { runId: ctx.runId } : {}),
   })
   if (!built) {
     return failCheck(claim,
       'race claim supplied incomplete or aliased conservation exchange references; baseline readback, ' +
-        '>=2 burst mutations, post-burst readback, and serial control are required.',
-      { ...baseObs, conservedBalanceConfirmed: false, rejectedBy: 'conserved_balance' })
+        '>=2 burst mutations, post-burst readback, and serial control are required.', rej)
   }
   const verdict = verifyReceipt(built.receipt, built.transcript)
   if (!verdict.confirmed) {
-    return failCheck(claim, `race conservation check rejected: ${verdict.reason}`, {
-      ...baseObs, conservedBalanceConfirmed: false, rejectedBy: 'conserved_balance',
-      failureCode: verdict.failureCode ?? null,
-    })
+    return failCheck(claim, `race conservation check rejected: ${verdict.reason}`, { ...rej, failureCode: verdict.failureCode ?? null })
   }
   return mkCheck(claim, true, verdict.reason, {
     ...baseObs, conservedBalanceConfirmed: true,
-    violationKind: verdict.evidence?.violationKind ?? null,
-    serialControlKind: verdict.evidence?.serialControlKind ?? null,
+    violationKind: verdict.evidence?.violationKind ?? null, serialControlKind: verdict.evidence?.serialControlKind ?? null,
   })
 }
 
@@ -1100,10 +1099,16 @@ function evaluateRaceClaim(
   if (claim.exchangeIds.length < 2 || claim.exchangeIds.length > 10) {
     return failCheck(claim, `race needs between 2 and 10 exchanges; got ${claim.exchangeIds.length}.`)
   }
-  if (claim.burstExchangeIds && claim.burstExchangeIds.length > 0) {
-    const idSet = new Set(claim.exchangeIds)
-    const extraId = claim.burstExchangeIds.find(id => !idSet.has(id))
-    if (extraId) return failCheck(claim, `race burstExchangeIds contains ${extraId} absent from exchangeIds.`)
+  if (claim.burstExchangeIds !== undefined) {
+    const rej = { conservedBalanceConfirmed: false, rejectedBy: 'conserved_balance' }
+    if (!Array.isArray(claim.burstExchangeIds)) return failCheck(claim, 'race burstExchangeIds must be an array of exchange IDs matching exchangeIds.', rej)
+    const idSet = new Set(claim.exchangeIds), burstSet = new Set(claim.burstExchangeIds)
+    const extraBurst = claim.burstExchangeIds.find(id => !idSet.has(id))
+    if (extraBurst) return failCheck(claim, `race burstExchangeIds contains ${extraBurst} absent from exchangeIds.`, rej)
+    const extraEx = claim.exchangeIds.find(id => !burstSet.has(id))
+    if (extraEx) {
+      return failCheck(claim, `race exchangeIds contains ${extraEx} absent from burstExchangeIds; burstExchangeIds must match exchangeIds exactly.`, rej)
+    }
   }
   const { records, missingId } = collectResponseRecords(store, ctx, claim.exchangeIds)
   if (missingId) return failCheck(claim, `Unknown or failed race exchange ${missingId}.`)

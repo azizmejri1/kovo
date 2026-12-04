@@ -27,6 +27,11 @@
 #             file forwards every flag into the `kovo` container (`KOVO_X: ${KOVO_X:-}`), because compose only
 #             passes host env through interpolation.
 #
+#   Kernel post-review backstop (every mode): `node scripts/check-kernel-review.ts --fail-on-pending --json` runs
+#             against this checkout; ANY open `Post-review: pending <review-id>` (no `Closes-post-review:` + concrete
+#             `Reviewed-by:` + rejecting FP corpus pin yet) fails the verdict closed, as does a missing/erroring checker.
+#             => { kernelPostReview: { checked, passed, openCount, open: [{ reviewId, commit, ageHours }], ... } }
+#
 #   --rescore <dir>  Re-score a previous run's artifact dir (its saved exit codes, TAP, and org-sim scorecard)
 #             without running anything — e.g. after a parser fix, or to re-check one layer.
 #
@@ -42,7 +47,7 @@
 # Only structured counters/booleans are emitted — never raw HTTP bodies, probe strings, or keys. Inspect the raw
 # TAP/org-sim artifacts with `node -e`, not by pasting them into a model.
 #
-# Exit: 0 every selected layer passed (or --dry-run), 1 a gate failed, 2 bad arguments, 3 missing prerequisites.
+# Exit: 0 every selected layer passed + 0 open kernel post-reviews (or --dry-run), 1 a gate failed, 2 bad arguments, 3 missing prerequisites.
 set -euo pipefail
 umask 077
 
@@ -50,7 +55,8 @@ readonly SCRIPT_NAME="verify-flip-gates"
 readonly SCHEMA="kovo.flip-gates.v1"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT
-# Flags gated by this runner. Keep in sync with OSS_FEATURE_FLAG_ALLOWLIST in scripts/oss-dogfood-vm.sh.
+# Flags gated by this runner. The external OSS dogfood VM harness (foundry) mirrors this list in its
+# OSS_FEATURE_FLAG_ALLOWLIST; update both when a flag is added or retired.
 readonly V10_FLAGS=(KOVO_V10_LEAD_MARKET KOVO_V10_MATRIX_SWEEP KOVO_V9_BROWSER_DISCOVERY)
 readonly L1_UNIT_SUITES=(tests/v9-phase0-and-multi-origin.test.ts tests/v9-durable-transcript.test.ts)
 readonly L1_E2E_SUITE="tests/ui/e2e-v9-realistic-blackbox.test.ts"
@@ -71,7 +77,7 @@ OUT_FILE=""
 
 log() { printf '[%s] %s\n' "$SCRIPT_NAME" "$*" >&2; }
 usage_error() { log "ERROR: $*"; log "Run with --help for usage."; exit 2; }
-usage() { sed -n '2,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,50p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -203,6 +209,20 @@ fi
 [[ "$EXECUTE" == 1 ]] && printf 'L1_RCS=%s\nL2_RC=%s\nL2_PREREQ=%s\nWITH_V10=%s\n' "$L1_RCS" "$L2_RC" "$L2_PREREQ" "$WITH_V10" >"$ART_DIR/exit-codes"
 
 # ------------------------------------------------------------------------------------------------
+# Kernel post-review backstop: no default-ON flip while any optimistic kernel merge is unreviewed.
+# Always evaluated against the current checkout (also under --dry-run / --rescore); fail-closed.
+# ------------------------------------------------------------------------------------------------
+KR_JSON=""
+KR_RC=""
+if [[ -f "$ROOT/scripts/check-kernel-review.ts" ]]; then
+  log "kernel post-review backstop: check-kernel-review.ts --fail-on-pending..."
+  KR_RC=0
+  KR_JSON="$(node "$ROOT/scripts/check-kernel-review.ts" --fail-on-pending --json --root "$ROOT" 2>/dev/null)" || KR_RC=$?
+else
+  log "kernel post-review backstop: scripts/check-kernel-review.ts missing (fails closed)"
+fi
+
+# ------------------------------------------------------------------------------------------------
 # Structured verdict
 # ------------------------------------------------------------------------------------------------
 summary_js() {
@@ -287,6 +307,18 @@ const topoChecks = t => t.error ? { ok: false, error: t.error } : {
   kovoOnSocketNet: t.kovoOnSocketNet,
 }
 const allTrue = o => !!o && !o.error && Object.values(o).every(v => v === true)
+function kernelPostReview() {
+  if (E.FG_KR_RC === '') return { checked: false, passed: false, openCount: null, open: [], error: 'checker_missing' }
+  let scan = null
+  try { scan = JSON.parse(E.FG_KR_JSON ?? '') } catch { scan = null }
+  if (!scan || !Array.isArray(scan.open)) return { checked: false, passed: false, openCount: null, open: [], error: `checker_exit_${E.FG_KR_RC}` }
+  const open = scan.open.map(e => ({ reviewId: String(e.reviewId), commit: String(e.commit).slice(0, 12), ageHours: Number(e.ageHours) }))
+  const errors = Array.isArray(scan.violations) ? scan.violations.map(short) : []
+  return {
+    checked: true, passed: E.FG_KR_RC === '0' && scan.ok === true && open.length === 0 && errors.length === 0,
+    openCount: open.length, open, closedCount: Array.isArray(scan.closed) ? scan.closed.length : null, window: short(scan.window), error: errors[0] ?? null,
+  }
+}
 const readmeChecks = topoChecks(readme), orgSimChecks = topoChecks(orgSim)
 const forwarded = orgSim.error ? [] : flags.filter(f => new RegExp(`^\\$\\{${f}(?::?-[^}]*)?\\}$`).test(String(orgSim.kovoEnv[f] ?? '')))
 const staticTopology = {
@@ -401,10 +433,11 @@ const result = {
     ...(runL2 ? { layer2: { commands: lines(E.FG_PLAN_L2), invariants: ['docker-proxy EXEC: "0"', 'no docker.sock on kovo', 'kovo-worker siblings spawned only through docker-proxy', 'Web-RPC scan reaches terminal complete'] } } : {}),
   },
   staticTopology,
+  kernelPostReview: kernelPostReview(),
   ...(runL1 ? { layer1: dry ? nullL1 : layer1() } : {}),
   ...(runL2 ? { layer2: dry ? { ...nullL2, v10FlagsForwarded: withV10 ? staticTopology.orgSimForwardsV10Flags : null } : layer2() } : {}),
 }
-result.passed = dry ? null : [runL1 && result.layer1, runL2 && result.layer2].filter(Boolean).every(l => l.passed === true)
+result.passed = dry ? null : result.kernelPostReview.passed === true && [runL1 && result.layer1, runL2 && result.layer2].filter(Boolean).every(l => l.passed === true)
 process.stdout.write(JSON.stringify(result) + '\n')
 EOF
 }
@@ -412,7 +445,7 @@ EOF
 SUMMARY="$(FG_ROOT="$ROOT" FG_ART="$ART_DIR" FG_SCHEMA="$SCHEMA" FG_DRY_RUN="$DRY_RUN" FG_RESCORE="$RESCORE" FG_WITH_V10="$WITH_V10" \
   FG_RUN_L1="$RUN_L1" FG_RUN_L2="$RUN_L2" FG_FLAGS="${V10_FLAGS[*]}" FG_FLAG_WIRING="$FLAG_WIRING" \
   FG_PLAN_L1="$PLAN_L1" FG_PLAN_L2="$PLAN_L2" FG_L1_UNITS="${L1_UNIT_SUITES[*]}" FG_L1_E2E="$L1_E2E_SUITE" FG_L1_RCS="$L1_RCS" \
-  FG_L2_RC="$L2_RC" FG_L2_PREREQ="$L2_PREREQ" FG_README_COMPOSE="$README_COMPOSE" FG_ORG_SIM_COMPOSE="$ORG_SIM_COMPOSE" \
+  FG_L2_RC="$L2_RC" FG_L2_PREREQ="$L2_PREREQ" FG_KR_RC="$KR_RC" FG_KR_JSON="$KR_JSON" FG_README_COMPOSE="$README_COMPOSE" FG_ORG_SIM_COMPOSE="$ORG_SIM_COMPOSE" \
   node --input-type=module - < <(summary_js))"
 
 printf '%s\n' "$SUMMARY"

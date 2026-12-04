@@ -404,7 +404,7 @@ test('W0-B.4b: Kernel-move verifier rejects operator/literal tweaks, retargets, 
   assert.deepEqual(demotion.demotions.map(d => [d.names[0], d.from, d.to]), [['isOverThreshold', [A], [C]]])
 })
 
-test('W0-B.4c: check-kernel-review exempts verified Kernel-move diffs and still requires cross-family review for tweaks/demotions', () => {
+test('W0-B.4c: check-kernel-review exempts verified Kernel-move diffs and still requires independent review for tweaks/demotions', () => {
   const msg = (extra = '') => `refactor(kernel): split helpers\n\nAuthor-model: anthropic-claude/claude-opus-5-5\nKernel-move: ARCH-W4-01\n${extra}`
   const ok = evaluateKernelReview({
     changedFiles: [A, B],
@@ -432,7 +432,7 @@ test('W0-B.4c: check-kernel-review exempts verified Kernel-move diffs and still 
   assert.equal(demotion.ok, false)
   assert.ok(demotion.violations.some(v => v.includes('[demotion]')))
 
-  // The full lane still works for demotions: different-family reviewer + newly added rejecting FP case.
+  // The full lane still works for demotions: concrete reviewer + newly added rejecting FP case.
   const corpusPath = 'tests/parity/corpus/w0b-demotion-bypass-fp.json'
   const reviewedDemotion = evaluateKernelReview({
     changedFiles: [A, C, corpusPath],

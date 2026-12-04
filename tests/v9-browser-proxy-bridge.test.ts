@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net'
 import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
-import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from '../src/server/v9/browser-proxy-bridge.ts'
+import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from '../src/server/engine/browser-proxy-bridge.ts'
 
 const AUTH_HEADER = 'x-authorized-scan'
 const AUTH_VALUE = 'kovo-qa-allowlist'

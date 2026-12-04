@@ -23,27 +23,27 @@ import type { NamedSecret } from '../redact.ts'
 import { cloneWorkerPersona } from '../session-isolation.ts'
 import type { Run, Store } from '../store.ts'
 import { persistMatrixTenancyFinding } from '../verify/inline/matrix-tenancy-corroborator.ts'
-import { stripNamedSecrets } from '../v9/corroborated-verify-helpers.ts'
-import { HostTimeoutBreaker, sendThroughHostBreaker } from '../v9/host-timeout-breaker.ts'
+import { stripNamedSecrets } from '../engine/corroborated-verify-helpers.ts'
+import { HostTimeoutBreaker, sendThroughHostBreaker } from '../engine/host-timeout-breaker.ts'
 import {
   buildV9LiveSeam, confirmMatrixSweepAnomalies, enrichMatrixSweepRoutes, executeMatrixSweep,
   formatMatrixSweepSummary, maybeRunV9Option7Engine,
   type MatrixSweepConfirmResult, type MatrixSweepResult, type MatrixSweepTransport, type V9CoverageRecorder, type V9LiveSeamHost,
-} from '../v9/index.ts'
-import { confirmPreSweepSecondaryFkObligations, seedAuthenticatedBaselines } from '../v9/matrix-sweep-confirm.ts'
-import { bootstrapV9Routes, buildV9Grant, computeV9DeadlineMs, resolveV9RepoDir, toBrokerRequest } from '../v9/live-adapters.ts'
-import { createV9CoverageLedger, markV9InvestigationPhase, recordV9OriginCoverage, seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9PersonaOriginScope, type V9PriorQuarantine } from '../v9/live-seam-helpers.ts'
-import { hydratePersonaLedgerFromStorage, PersonaObjectLedger } from '../v9/persona-object-ledger.ts'
-import { loadRuntimeServerActionsFromStorage, type RuntimeServerAction } from '../v9/probing-helpers.ts'
-import type { GridPersonaPrincipal, GridPrincipal } from '../v9/proxy-grid.ts'
-import { adoptV9RunWorldState, releaseV9RunWorldState } from '../v9/run-world-state.ts'
-import { diffOrmQueryScoping } from '../v9/sibling-guard-diff.ts'
-import { policyLeadsEnabled } from '../v9/whitebox-deterministic-promotion.ts'
-import type { WireTemplateCatalog } from '../v9/wire-template-catalog.ts'
+} from '../engine/index.ts'
+import { confirmPreSweepSecondaryFkObligations, seedAuthenticatedBaselines } from '../engine/matrix-sweep-confirm.ts'
+import { bootstrapV9Routes, buildV9Grant, computeV9DeadlineMs, resolveV9RepoDir, toBrokerRequest } from '../engine/live-adapters.ts'
+import { createV9CoverageLedger, markV9InvestigationPhase, recordV9OriginCoverage, seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9PersonaOriginScope, type V9PriorQuarantine } from '../engine/live-seam-helpers.ts'
+import { hydratePersonaLedgerFromStorage, PersonaObjectLedger } from '../engine/persona-object-ledger.ts'
+import { loadRuntimeServerActionsFromStorage, type RuntimeServerAction } from '../engine/probing-helpers.ts'
+import type { GridPersonaPrincipal, GridPrincipal } from '../engine/proxy-grid.ts'
+import { adoptV9RunWorldState, releaseV9RunWorldState } from '../engine/run-world-state.ts'
+import { diffOrmQueryScoping } from '../engine/sibling-guard-diff.ts'
+import { policyLeadsEnabled } from '../engine/whitebox-deterministic-promotion.ts'
+import type { WireTemplateCatalog } from '../engine/wire-template-catalog.ts'
 import { parseEnvPhaseBConcurrencyOverride } from './assignments/exec-dispatch.ts'
 import { scaleRunWorkerConcurrency, type ScaleRunWorkerConcurrencyInput } from './startup-parallel.ts'
 
-export { assertV9ModelConfigured } from '../v9/index.ts'
+export { assertV9ModelConfigured } from '../engine/index.ts'
 
 export interface MatrixNoLlmRunSummary {
   readonly sweep: MatrixSweepResult; readonly confirm: MatrixSweepConfirmResult; readonly probesSent: number; readonly confirmedPersisted: number

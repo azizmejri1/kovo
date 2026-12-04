@@ -33,6 +33,13 @@
  *    its OpenCode fallback prompt is prefixed with a read-only directive, and its registry
  *    entry is keyed `research:<dir>:<pid>` so it never shadows a writer stream's row.
  *
+ *  - Quiet output (token budget): the raw worker stream (claude `stream-json`, opencode stdout,
+ *    child stderr) goes to a log file OUTSIDE the repo (`$KOVO_DISPATCH_LOG_DIR`, default
+ *    `${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs/<branch>-<timestamp>.log`; `--log <path>`).
+ *    stdout gets only a compact (<= ~25 line) summary whose first line is machine-readable
+ *    (`[dispatch-worker] DONE status=... exit=... log=...`). `--stream` restores full passthrough.
+ *    The live watchdog inspects frames independently of where they are echoed.
+ *
  *  - Live status: real dispatches upsert `worker-registry.json` (running -> done |
  *    handoff | failed) and refresh the AUTO:LIVE block of `priorities.md` via
  *    `scripts/sync-priorities.mjs` (best-effort; never blocks or fails a dispatch).
@@ -46,7 +53,7 @@
 
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -75,6 +82,12 @@ export const INCREMENTAL_TSC_COMMAND = 'npx tsc --noEmit --incremental --tsBuild
 export const TIGHT_HEADROOM_LINES = 50
 /** Non-baselined files are reported once they are within this many lines of `maxFileLines`. */
 export const NEAR_LIMIT_LINES = 200
+/** Default worker-log subdirectory under `${KOVO_STATE_DIR:-~/.config/kovo}`. */
+export const WORKER_LOG_DIRNAME = 'worker-logs'
+/** Max chars / lines of the worker's final `result` text echoed in the stdout summary. */
+export const SUMMARY_RESULT_MAX_CHARS = 1500
+export const SUMMARY_MAX_LINES = 25
+export const SUMMARY_TRUNCATION_MARKER = '…(see log)'
 
 export const TIERS = Object.freeze(['standard', 'security-adjacent'])
 export const MODES = Object.freeze(['implement', 'review', 'research'])
@@ -111,10 +124,18 @@ Options:
                                        opencode -> write ${HANDOFF_FILENAME}, run
                                        opencode run -m ${OPENCODE_MODEL} --auto --archived <prompt>
                                        (default: handoff).
+  --log <path>                         Raw worker stream log file (default:
+                                       \$KOVO_DISPATCH_LOG_DIR or \${KOVO_STATE_DIR:-~/.config/kovo}/${WORKER_LOG_DIRNAME}/
+                                       <branch-or-worktree>-<timestamp>.log; always outside the repo).
+  --stream, --verbose                  Pass the raw claude stream-json / opencode output through to
+                                       stdout/stderr (pre-quiet behavior). Default: quiet — raw stream
+                                       goes to the log; stdout gets a <= ${SUMMARY_MAX_LINES}-line summary whose first line is
+                                       [dispatch-worker] DONE status=<clean|handoff|opencode|error> exit=<n> ... log=<path>
   --dry-run                            Print the JSON plan; spawn nothing, write nothing.
   -h, --help                           Show this help.
 
 Env overrides: KOVO_DISPATCH_CLAUDE_BIN, KOVO_DISPATCH_OPENCODE_BIN,
+KOVO_DISPATCH_LOG_DIR (worker log dir, default \${KOVO_STATE_DIR:-~/.config/kovo}/${WORKER_LOG_DIRNAME}),
 KOVO_DISPATCH_RESEARCH_HANDOFF_DIR (research-mode handoff dir, default $TMPDIR/${RESEARCH_HANDOFF_DIRNAME}),
 KOVO_DISPATCH_FAST_TEST_JOBS (worker KOVO_FAST_TEST_JOBS, default ${WORKER_FAST_TEST_JOBS}),
 KOVO_STATE_DIR (worker-registry.json + priorities.md dir, default ~/.config/kovo),
@@ -140,6 +161,8 @@ export const DEFAULT_OPTIONS = Object.freeze({
   dryRun: false,
   help: false,
   preamble: true,
+  stream: false,
+  log: undefined,
 })
 
 const VALUE_FLAGS = new Map([
@@ -150,6 +173,7 @@ const VALUE_FLAGS = new Map([
   ['--expected-model', 'expectedModel'],
   ['--mode', 'mode'],
   ['--fallback', 'fallback'],
+  ['--log', 'log'],
 ])
 
 function assertChoice(flag, value, choices) {
@@ -177,6 +201,10 @@ export function parseArgs(argv) {
     }
     if (raw === '--no-preamble') {
       opts.preamble = false
+      continue
+    }
+    if (raw === '--stream' || raw === '--verbose') {
+      opts.stream = true
       continue
     }
     const eq = raw.startsWith('--') ? raw.indexOf('=') : -1
@@ -222,6 +250,9 @@ export function validateOptions(input) {
   }
   if (opts.prompt !== undefined && (typeof opts.prompt !== 'string' || !opts.prompt.trim())) {
     throw new DispatchUsageError('--prompt must be non-empty')
+  }
+  if (opts.log !== undefined && (typeof opts.log !== 'string' || !opts.log.trim())) {
+    throw new DispatchUsageError('--log must be a non-empty path')
   }
   return opts
 }
@@ -511,6 +542,7 @@ export function createFrameInspector(expectedModel = DEFAULT_EXPECTED_MODEL) {
     fallbackCredit: null,
     sawResult: false,
     sawCleanResult: false,
+    resultText: null,
     violation: null,
   }
 
@@ -538,6 +570,7 @@ export function createFrameInspector(expectedModel = DEFAULT_EXPECTED_MODEL) {
 
     if (type === 'result') {
       state.sawResult = true
+      if (typeof frame.result === 'string') state.resultText = frame.result
       const stops = finiteNumber(frame.safety_stops) ?? finiteNumber(frame.usage?.safety_stops) ?? 0
       if (stops > 0) {
         state.safetyStops = stops
@@ -726,7 +759,115 @@ function writeLine(stream, text) {
   stream?.write?.(text.endsWith('\n') ? text : `${text}\n`)
 }
 
-function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stdout, stderr, signal }) {
+// ---------- Quiet output: worker log + compact summary ----------
+
+function compactTimestamp(now) {
+  return new Date(now).toISOString().replace(/[-:]/g, '').replace(/\.(\d{3})Z$/, '$1Z')
+}
+
+/**
+ * Where the raw worker stream is logged. `--log` wins, then `$KOVO_DISPATCH_LOG_DIR`, then
+ * `${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs/`. File name: `<branch-or-worktree>-<timestamp>.log`.
+ * Under `node --test` without an explicit state/log dir it falls back to `$TMPDIR` (hermetic).
+ */
+export function resolveWorkerLogPath({ opts = {}, worktree, branch = null, env = process.env, now = Date.now() } = {}) {
+  if (opts.log) return resolve(opts.log)
+  let dir = env?.KOVO_DISPATCH_LOG_DIR?.trim()
+  if (!dir) {
+    const hermetic = (env?.NODE_TEST_CONTEXT || process.env.NODE_TEST_CONTEXT) && !env?.KOVO_STATE_DIR
+    dir = hermetic ? join(tmpdir(), `kovo-${WORKER_LOG_DIRNAME}`) : join(kovoStateDir(env ?? {}), WORKER_LOG_DIRNAME)
+  }
+  const label = String(branch && branch !== 'HEAD' ? branch : basename(worktree ?? 'worker')).replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80) || 'worker'
+  return join(resolve(dir), `${label}-${compactTimestamp(now)}.log`)
+}
+
+/** Append-only synchronous log sink (owner-only). Never throws on write after a failed open. */
+export function createLogSink(path) {
+  let fd = null
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    fd = openSync(path, 'a', 0o600)
+  } catch {
+    fd = null
+  }
+  return {
+    path: fd === null ? null : path,
+    write(chunk) {
+      if (fd === null) return true
+      try {
+        writeSync(fd, typeof chunk === 'string' ? chunk : Buffer.from(chunk))
+      } catch {
+        // log is best-effort; the watchdog never depends on it
+      }
+      return true
+    },
+    close() {
+      if (fd !== null) {
+        try {
+          closeSync(fd)
+        } catch {
+          // already closed
+        }
+        fd = null
+      }
+    },
+  }
+}
+
+/** Write to every defined stream (passthrough + log). */
+function teeStreams(...streams) {
+  const targets = streams.filter(Boolean)
+  return { write: (chunk) => { for (const t of targets) t.write?.(chunk); return true } }
+}
+
+/** Keep the head of `text` within `maxChars` / `maxLines`, appending the `…(see log)` marker when cut. */
+export function truncateResultText(text, { maxChars = SUMMARY_RESULT_MAX_CHARS, maxLines = SUMMARY_MAX_LINES - 3 } = {}) {
+  const raw = String(text ?? '').replace(/\r\n?/g, '\n').trim()
+  if (!raw) return ''
+  let out = raw
+  let cut = false
+  const lines = out.split('\n')
+  if (lines.length > maxLines) {
+    out = lines.slice(0, Math.max(1, maxLines)).join('\n')
+    cut = true
+  }
+  if (out.length > maxChars) {
+    out = out.slice(0, maxChars)
+    cut = true
+  }
+  return cut ? `${out.trimEnd()}${SUMMARY_TRUNCATION_MARKER}` : out
+}
+
+/** Map a dispatch result to the summary status keyword. */
+export function summaryStatus(res) {
+  if (res.action === 'claude' && res.exitCode === 0) return 'clean'
+  if (res.action === 'handoff') return 'handoff'
+  if (res.action === 'handoff+opencode') return res.exitCode === HANDOFF_EXIT_CODE ? 'handoff' : 'opencode'
+  return 'error'
+}
+
+function formatDuration(ms) {
+  const s = Math.max(0, Math.round(ms / 1000))
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
+}
+
+/**
+ * The compact stdout summary (<= SUMMARY_MAX_LINES lines). Line 1 is machine-readable:
+ * `[dispatch-worker] DONE status=<clean|handoff|opencode|error> exit=<n> mode=<m> model=<..> branch=<b> head=<sha> dur=<d> log=<path>`.
+ */
+export function formatDispatchSummary({ res, mode, models = [], branch, head, durationMs = 0, logPath, resultText }) {
+  const one = (v) => String(v ?? '').replace(/\s+/g, '_') || '-'
+  const lines = [
+    `[dispatch-worker] DONE status=${summaryStatus(res)} exit=${res.exitCode} mode=${one(mode)} model=${models.length ? models.map(one).join(',') : 'none'} branch=${one(branch)} head=${one(head)} dur=${formatDuration(durationMs)} log=${logPath ?? '-'}`,
+  ]
+  if (res.handoffPath) lines.push(`handoff: ${res.handoffPath} reason=${String(res.reason ?? '').slice(0, 300)}`)
+  else if (res.reason && res.action !== 'claude') lines.push(`reason: ${String(res.reason).slice(0, 300)}`)
+  const body = truncateResultText(resultText, { maxLines: SUMMARY_MAX_LINES - lines.length - 1 })
+  if (body) lines.push('--- result ---', ...body.split('\n'))
+  return `${lines.slice(0, SUMMARY_MAX_LINES).join('\n')}\n`
+}
+
+function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput, signal }) {
   const inv = buildOpencodeInvocation({ worktree, prompt, mode, baseEnv: env, opencodeBin })
   writeLine(stderr, `[dispatch-worker] tertiary: ${inv.command} run -m ${OPENCODE_MODEL} --auto --archived <prompt> (cwd ${worktree})`)
   return new Promise((resolvePromise) => {
@@ -747,8 +888,11 @@ function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stdo
     }
     const onAbort = () => terminateChild(child)
     signal?.addEventListener?.('abort', onAbort, { once: true })
-    child.stdout?.on('data', (c) => stdout?.write?.(c))
-    child.stderr?.on('data', (c) => stderr?.write?.(c))
+    child.stdout?.on('data', (c) => {
+      rawOut?.write?.(c)
+      onOutput?.(c)
+    })
+    child.stderr?.on('data', (c) => rawErr?.write?.(c))
     child.on('error', (err) => {
       writeLine(stderr, `[dispatch-worker] opencode spawn failed (${err?.code ?? err?.message}); falling back to Gemini Neon handoff`)
       done(HANDOFF_EXIT_CODE)
@@ -760,7 +904,7 @@ function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stdo
   })
 }
 
-function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stdout, stderr, killGraceMs, signal }) {
+function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, rawOut, rawErr, killGraceMs, signal }) {
   const inv = buildClaudeInvocation({ mode: opts.mode, worktree, prompt, baseEnv: env, claudeBin })
   const parser = createStreamParser(opts.expectedModel)
   return new Promise((resolvePromise) => {
@@ -796,7 +940,7 @@ function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stdout, 
     child.stdin?.end?.(prompt)
     child.stdout?.on('data', (chunk) => {
       if (killed) return
-      stdout?.write?.(chunk)
+      rawOut?.write?.(chunk)
       const v = parser.push(chunk)
       if (v) {
         violation ??= v
@@ -804,7 +948,7 @@ function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stdout, 
         kill()
       }
     })
-    child.stderr?.on('data', (chunk) => stderr?.write?.(chunk))
+    child.stderr?.on('data', (chunk) => rawErr?.write?.(chunk))
     child.on('error', (err) => {
       violation ??= { reason: `claude-spawn-error:${err?.code ?? err?.message}` }
       finish({ violation, exitCode: null })
@@ -830,6 +974,8 @@ function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stdout, 
 /**
  * Run a dispatch. Returns `{ exitCode, action, reason?, handoffPath? }`.
  * deps: { claudeBin, opencodeBin, spawnImpl, stdout, stderr, env, killGraceMs, signal, onWorkerStart }
+ * Returns also `{ logPath, summary }` for real (non-dry-run) dispatches; `summary` is what was
+ * printed to stdout (quiet mode: the ONLY stdout output).
  * `onWorkerStart({ worktree, opts })` fires once a real (non-dry-run) worker lifecycle begins.
  */
 export async function runDispatch(options, deps = {}) {
@@ -873,6 +1019,25 @@ export async function runDispatch(options, deps = {}) {
     return { exitCode: 0, action: 'dry-run', plan }
   }
 
+  const startedAt = Date.now()
+  const branch = gitOut(worktree, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  const quiet = !opts.stream
+  const log = quiet || opts.log ? createLogSink(resolveWorkerLogPath({ opts, worktree, branch, env, now: startedAt })) : null
+  const rawOut = quiet ? log : teeStreams(stdout, log)
+  const rawErr = quiet ? log : teeStreams(stderr, log)
+  // Progress notes: stderr in --stream mode; quiet mode keeps stderr to start/violation/handoff lines.
+  const note = (text) => {
+    if (!quiet) writeLine(stderr, text)
+    log?.write(`${text}\n`)
+  }
+  writeLine(stderr, `[dispatch-worker] start tier=${opts.tier} mode=${opts.mode} model=${opts.expectedModel} log=${log?.path ?? '-'}${quiet ? '' : ' (stream)'}`)
+
+  let opencodeTail = ''
+  const captureOpencode = (chunk) => {
+    opencodeTail = `${opencodeTail}${String(chunk)}`.slice(-8000)
+  }
+  let claudeState = null
+
   const handoffBase = {
     tier: opts.tier,
     worktree,
@@ -886,54 +1051,80 @@ export async function runDispatch(options, deps = {}) {
     const handoffPath = writeHandoff(worktree, record, resolveHandoffPath({ mode: opts.mode, worktree, env }))
     writeLine(stderr, `[dispatch-worker] handoff written: ${handoffPath} (reason: ${record.reason})`)
     if (opts.fallback === 'opencode') {
-      const exitCode = await runOpencode({ worktree, prompt: workerPrompt, mode: opts.mode, env, opencodeBin, spawnImpl, stdout, stderr, signal: deps.signal })
+      const exitCode = await runOpencode({
+        worktree, prompt: workerPrompt, mode: opts.mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput: captureOpencode, signal: deps.signal,
+      })
       return { exitCode, action: 'handoff+opencode', reason: record.reason, handoffPath }
     }
-    writeLine(stderr, `[dispatch-worker] exit ${HANDOFF_EXIT_CODE}: coordinator should spawn a ${NEXT_TIER} worker on the preserved worktree`)
+    note(`[dispatch-worker] exit ${HANDOFF_EXIT_CODE}: coordinator should spawn a ${NEXT_TIER} worker on the preserved worktree`)
     return { exitCode: HANDOFF_EXIT_CODE, action: 'handoff', reason: record.reason, handoffPath }
   }
 
-  // Real (non-dry-run) worker lifecycle starts here; the CLI records it in worker-registry.json.
+  const lifecycle = async () => {
+    // Real (non-dry-run) worker lifecycle starts here; the CLI records it in worker-registry.json.
+    try {
+      deps.onWorkerStart?.({ worktree, opts })
+    } catch (err) {
+      writeLine(stderr, `[dispatch-worker] worker registry start hook failed: ${err?.message ?? err}`)
+    }
+
+    if (opts.tier === 'security-adjacent') {
+      return escalate(buildHandoffRecord({ ...handoffBase, reason: SECURITY_ADJACENT_REASON }))
+    }
+
+    const { violation, exitCode, state } = await runClaude({
+      worktree,
+      prompt: workerPrompt,
+      opts,
+      env,
+      claudeBin,
+      spawnImpl,
+      stderr,
+      rawOut,
+      rawErr,
+      killGraceMs,
+      signal: deps.signal,
+    })
+    claudeState = state
+    if (!violation) {
+      note(`[dispatch-worker] clean ${opts.expectedModel} session (models: ${state.detectedModels.join(', ') || 'none'})`)
+      return { exitCode: 0, action: 'claude' }
+    }
+    if (violation.reason === 'dispatcher-aborted') {
+      writeLine(stderr, '[dispatch-worker] aborted; worktree preserved, no handoff written')
+      return { exitCode: 130, action: 'aborted', reason: violation.reason }
+    }
+    return escalate(
+      buildHandoffRecord({
+        ...handoffBase,
+        reason: violation.reason,
+        detectedModels: state.detectedModels,
+        safetyStops: state.safetyStops,
+        fallbackCredit: state.fallbackCredit,
+        claudeExitCode: exitCode,
+      }),
+    )
+  }
+
+  let res
   try {
-    deps.onWorkerStart?.({ worktree, opts })
-  } catch (err) {
-    writeLine(stderr, `[dispatch-worker] worker registry start hook failed: ${err?.message ?? err}`)
+    res = await lifecycle()
+  } finally {
+    log?.close()
   }
-
-  if (opts.tier === 'security-adjacent') {
-    return escalate(buildHandoffRecord({ ...handoffBase, reason: SECURITY_ADJACENT_REASON }))
-  }
-
-  const { violation, exitCode, state } = await runClaude({
-    worktree,
-    prompt: workerPrompt,
-    opts,
-    env,
-    claudeBin,
-    spawnImpl,
-    stdout,
-    stderr,
-    killGraceMs,
-    signal: deps.signal,
+  const resultText = res.action === 'handoff+opencode' ? opencodeTail.trim() : claudeState?.resultText
+  const summary = formatDispatchSummary({
+    res,
+    mode: opts.mode,
+    models: claudeState?.detectedModels ?? (res.action === 'handoff+opencode' ? [OPENCODE_MODEL] : []),
+    branch,
+    head: gitOut(worktree, ['rev-parse', '--short', 'HEAD']),
+    durationMs: Date.now() - startedAt,
+    logPath: log?.path ?? null,
+    resultText,
   })
-  if (!violation) {
-    writeLine(stderr, `[dispatch-worker] clean ${opts.expectedModel} session (models: ${state.detectedModels.join(', ') || 'none'})`)
-    return { exitCode: 0, action: 'claude' }
-  }
-  if (violation.reason === 'dispatcher-aborted') {
-    writeLine(stderr, '[dispatch-worker] aborted; worktree preserved, no handoff written')
-    return { exitCode: 130, action: 'aborted', reason: violation.reason }
-  }
-  return escalate(
-    buildHandoffRecord({
-      ...handoffBase,
-      reason: violation.reason,
-      detectedModels: state.detectedModels,
-      safetyStops: state.safetyStops,
-      fallbackCredit: state.fallbackCredit,
-      claudeExitCode: exitCode,
-    }),
-  )
+  stdout.write(summary)
+  return { ...res, logPath: log?.path ?? null, summary }
 }
 
 // ---------------------------------------------------------------------------

@@ -8,8 +8,8 @@ description: >-
   (plan, lease, review summaries, merge, deploy), and routes every non-trivial
   task — implementation, tests, refactors, AND codebase research — through the
   3-tier triage ladder: Claude Code `opus` via scripts/dispatch-worker.mjs
-  (default), Gemini Neon (cyber-refusal / security-adjacent), OpenCode
-  (final fallback).
+  (default for ALL streams, including kernel / security-adjacent), Gemini Neon
+  (fallback ONLY on `exit 42` safety stops), OpenCode (final fallback).
 ---
 
 # Room Manager Skill
@@ -107,13 +107,21 @@ or forensics** — goes through the [triage ladder](#3-3-tier-room-triage-ladder
 
 ## 3. 3-Tier room triage ladder
 
-Every room routes every non-trivial task through this ladder. Classify each new
-task fresh; tiers are **never sticky across tasks**.
+Every room routes every non-trivial task through this ladder (**Opus-first**).
+Every new task starts at Tier 1; tiers are **never sticky across tasks**.
+
+| Route | When | Command |
+| :---- | :--- | :------ |
+| **Default — ALL streams** (incl. kernel / verifier / security-adjacent) | Always first | Claude Opus: `scripts/dispatch-worker.mjs --tier standard` |
+| **Fallback 1** | ONLY when a dispatch exits `42` (`safety_stops`) | Gemini Neon: `swarm(action="add", model="gemini-4-neon-high")` on the preserved worktree |
+| **Fallback 2 (final)** | ONLY when Neon hits a content-safety block | OpenCode (`--tier security-adjacent --fallback opencode`) |
+| **Independent kernel review (R3-05)** | Behavioral kernel diffs | Fresh Claude Opus session (`claude-opus-5-5`), `--mode review`; same-family allowed, different-family optional |
 
 ### Tier 1 — Default for EVERYTHING: Claude Code `opus`
 
-Implementation, tests, refactors, docs, **and** codebase research / forensics /
-architecture lookups / code review all start here: Claude Code pinned to
+Implementation, tests, refactors, docs, kernel / verifier / security-adjacent
+work, **and** codebase research / forensics / architecture lookups / code
+review all start here (`--tier standard`, the default): Claude Code pinned to
 `claude-opus-5-5`, dispatched only through
 `/home/omarchy-a2/guardian/scripts/dispatch-worker.mjs` (hard no-silent-fallback
 watchdog: kill-switch env vars, live model pinning, exit `42` +
@@ -129,7 +137,7 @@ node "$DISPATCH" --mode implement --worktree "$WT" --prompt-file "$BRIEF"
 # no scratch worktree (--safe-mode --tools "Read,Grep,Glob"; no velocity preamble)
 node "$DISPATCH" --mode research --worktree "$REPO" --prompt-file "$BRIEF"
 
-# Cross-family kernel review of a Gemini-authored diff (read-only)
+# Independent R3-05 kernel review in a FRESH Opus session (read-only)
 node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
 ```
 
@@ -140,16 +148,11 @@ node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
   `$TMPDIR/kovo-research-handoffs/`; the path is printed on stderr).
 - **Never** call `claude -p` directly and **never** pass `--fallback-model`.
 
-### Tier 2 — Cyber-refusal / security-sensitive: Gemini Neon (`gemini-4-neon-high`)
+### Tier 2 — Fallback ONLY on `exit 42`: Gemini Neon (`gemini-4-neon-high`)
 
-- **Pre-route (`--tier security-adjacent`)** known cyber-refusal modules straight
-  here to save refusal latency and tokens: the confirmation kernel
-  (`scripts/kernel-manifest.json`), `src/server/trace-proof-compiler.ts`,
-  `src/server/v9/causal-autocompiler*`, probe/oracle internals, and
-  exploit/replay forensics.
-  ```bash
-  node "$DISPATCH" --tier security-adjacent --worktree "$WT" --prompt-file "$BRIEF"   # exits 42
-  ```
+- **No pre-routing.** Kernel (`scripts/kernel-manifest.json`), verifier,
+  probe/oracle, and other security-adjacent streams start on Tier 1 Claude Opus
+  like everything else; do not dispatch `--tier security-adjacent` up front.
 - **Reactive escalation:** when ANY Tier 1 dispatch exits `42` with a
   `.kovo-handoff.json` (cyber refusal, `safety_stops > 0`, model downgrade),
   immediately escalate **that stream only** to Gemini Neon on the **exact same
@@ -161,8 +164,7 @@ node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
 
 ### Tier 3 — Final fallback: OpenCode (`opencode-go/deepseek-v4.1-flash`)
 
-- Triggered immediately when Tier 2 hits a content-safety filter block, or
-  directly for `truth/blueprint.ts` and raw truth/solver/corpus files:
+- Triggered ONLY when Tier 2 hits a content-safety filter block on that stream:
   ```bash
   node "$DISPATCH" --tier security-adjacent --fallback opencode --worktree "$WT" --prompt-file "$BRIEF"
   ```
@@ -173,30 +175,104 @@ node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
 - Full manual recipe: `coordinator/SKILL.md` *Content-Block Fallback: Delegate
   to OpenCode*.
 
-## 4. Symmetric R3-05 cross-family kernel review
+### Room host model: Neon Medium default, one-shot Neon High consults
 
-Per AGENTS.md *Independent kernel review lane (R3-05)*, the reviewer is always a
-different model family from the author:
+Same rule as `coordinator/SKILL.md` *Option 0*:
 
-- **Claude-authored kernel diffs → Gemini Neon reviewer** (`swarm(action="add",
-  model="gemini-4-neon-high", workspace="inherit")`).
-- **Gemini-authored kernel diffs → Claude Opus reviewer** via
-  `node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"`.
+- **Default model:** room hosts (and the coordinator) run on
+  **`gemini-4-neon-medium` ("Gemini 4 Neon (Medium)")**. Routine native
+  subagents (`invoke_subagent`) use `Model: inherit` (Neon Medium). **Never**
+  route routine native helpers to `flash` / `flash_lite` — native
+  conversation-side interactions stay on Neon.
+- **Routine native spawns omit `model`** (they inherit `gemini-4-neon-medium`).
+  Hardcode `model="gemini-4-neon-high"` ONLY for: (a) the one-shot High
+  consults below, (b) Tier 2 `exit 42` (`safety_stops`) fallback workers, and
+  (c) optional cross-family kernel reviews ([§4](#4-r3-05-independent-kernel-review-fresh-opus-session)).
+- **Escalate ONLY these to a one-shot Neon High consult**, via
+  `swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`, and
+  `swarm(action="kill")` that worker **immediately once it answers**:
+  - hourly architecture reviews;
+  - roadmap, priority, or backlog decisions;
+  - security-adjacent triage;
+  - design calls that are hard to reverse;
+  - anything the user marks "think hard".
+- **Why `swarm`, not `invoke_subagent` or a model switch:** `invoke_subagent`
+  cannot select `gemini-4-neon-high` (it only accepts
+  `inherit`/`flash`/`flash_lite`/`pro`). **Never** switch the room host itself
+  to High via `swarm(action="model")` — that re-reads the entire conversation
+  context at High.
+- **Consult brief rule:** the High consult starts fresh with zero conversation
+  history, so give it a **self-contained brief of <= ~30K tokens**: the
+  question, the options, constraints, key numbers, and the exact files or SHAs
+  involved. **Summaries only** — zero raw logs and zero raw benchmark JSON
+  dumps ([§6](#6-orchestration-cadence-consult-parallelize-pulse) *Hill-climb
+  consultation* rule 3). Triage the answer and log it in the ROADMAP consult
+  log as usual.
+
+## 4. R3-05 independent kernel review (fresh Opus session)
+
+Per AGENTS.md *Independent kernel review lane (R3-05)*, the reviewer is a
+**fresh, independent Claude Opus session (`claude-opus-5-5`)** that did not
+author the diff — same-family review is allowed (Opus may review Opus):
+
+- **Default (any author) → fresh Claude Opus reviewer** via
+  `node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"`
+  (new session; never reuse the author's session or transcript).
+- **Optional different-family reviewer:** Gemini Neon (`swarm(action="add",
+  model="gemini-4-neon-high", workspace="inherit")`) — also the reviewer if
+  the Opus review dispatch exits `42`.
+- The `Reviewed-by:` model ID must be concrete (e.g. `claude-opus-5-5`);
+  placeholders (`self`, `tbd`, bare `opus`) fail the gate closed.
 
 The reviewer authors the rejecting bypass corpus case and the merge range
 carries the `Reviewed-by:` trailer; `scripts/merge-stream.sh` enforces it.
+Under pace rule 2 (§6) the review may instead run **post-merge**: the kernel
+PR merges on `Post-review: pending <review-id>` and the Red-Blue loop later
+lands `Closes-post-review: <review-id>` + `Reviewed-by:` + the FP pin;
+`check-kernel-review.ts --fail-on-pending` blocks flips and releases until then.
 
 ## 5. Short tagged decisions
 
-- Ask the user with **one cohesive uppercase tag line** of self-contained,
-  mutually exclusive options, e.g. `TAG: a (...) | b (...) | c (...)`, natural
-  alphabetical order, `(Recommended)` inline.
-- Never split coupled knobs across two tags; use a second tag only for a
-  genuinely independent decision, and keep illustrative tags inside fenced code
-  blocks.
-- When a new question replaces an open card (or the user answered it in prose),
-  retire it in the same message: `SUPERSEDES: OLD-TAG` (or inline
-  `(supersedes OLD-TAG)`).
+Ask the user with **one cohesive `<pino-action>` XML card** — Pino parses it
+natively. The legacy `TAG: a (...) | b (...) | c (...)` line (with
+`(Recommended)` inline and `SUPERSEDES: OLD-TAG`) remains a fallback only.
+The examples below are illustrative, so they stay fenced; emit real cards
+unfenced.
+
+- **Choice:** self-contained, mutually exclusive options, natural alphabetical
+  keys, `recommended` on the recommended option.
+
+  ```xml
+  <pino-action tag="RELEASE" question="Ship channel?">
+    <option key="a" recommended>Prerelease only, keep :latest</option>
+    <option key="b">Promote to :latest</option>
+  </pino-action>
+  ```
+
+- **Supersede:** when a new card replaces an open one (or the user answered it
+  in prose), retire it in the same message with `supersedes="OLD-TAG"`.
+
+  ```xml
+  <pino-action tag="RELEASE-2" question="Ship channel?" supersedes="RELEASE">
+    <option key="a" recommended>Prerelease now, :latest after soak</option>
+    <option key="b">Hold the release</option>
+  </pino-action>
+  ```
+
+- **Link / command options:** `kind="link" url="..."` opens a URL;
+  `kind="command" cmd="..."` proposes a shell command for the user to run.
+
+  ```xml
+  <pino-action tag="MERGE" question="Merge agents/foo?">
+    <option key="a" recommended kind="command" cmd="scripts/merge-stream.sh agents/foo">Merge now</option>
+    <option key="b" kind="link" url="https://github.com/kovo-sh/kovo/pull/123">Review PR first</option>
+    <option key="c">Hold</option>
+  </pino-action>
+  ```
+
+- Never split coupled knobs across two cards; emit a second `<pino-action>`
+  block only for a genuinely independent decision, and keep illustrative cards
+  inside fenced code blocks.
 
 ## 6. Orchestration cadence: consult, parallelize, pulse
 
@@ -207,7 +283,7 @@ only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.
 ### Hill-climb consultation & push cadence
 
 1. **Consult after every major threshold AND at least hourly.** Thresholds: a recall move of ≥5 percentage points on any suite, a class milestone flip, a capability/release gate status change, or a merged stream that changes the funnel, precision, or worker reliability. While a batch is in flight, also check in at least once an hour even without a threshold. Load the `hillclimb-consult` skill and use its helper (`scripts/consult.sh`); the operator's review pane is `0:2.1` when it is running `agy`, otherwise discover the `agy` pane.
-2. **Ask for an architecture review, not just metrics.** Each hourly check-in must ask whether the design is still sound: unwired primitives accumulating beside live v5 code, dual paths, default-flip/deletion debt, LOC direction, safety invariants, and the realism-gate plan. Give the reviewer current metrics, what merged, what is unwired, and specific questions.
+2. **Ask for an architecture review, not just metrics.** Each hourly check-in must ask whether the design is still sound: unwired primitives accumulating beside live v5 code, dual paths, default-flip/deletion debt, LOC direction, safety invariants, and the realism-gate plan. Give the reviewer current metrics, what merged, what is unwired, and specific questions. The room host's own architecture reasoning for this review runs as a one-shot Neon High consult ([§3 *Room host model*](#room-host-model-neon-medium-default-one-shot-neon-high-consults)), never by switching the host to High.
 3. **The reviewer gets summaries, not raw data.** Send current metrics, what changed, per-class gaps, blockers, and specific questions. Explicitly state: do not re-read raw benchmark JSON/logs and do not re-run benchmarks unless the operator asks for a fresh independent measurement. Never include secrets.
 4. **Triage every recommendation.** Record accept/reject/defer with a reason and an owner stream, then log a short entry in the “Consult log” section of `plans/ROADMAP-v5.md`.
 5. **Commit and push after every meaningful progress.** This includes a benchmark metric change, a merged stream, a gate result, or a substantive fix. Use the keyring credential helper and never print or store the token:
@@ -223,7 +299,7 @@ only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.
 1. **Split before starting.** Enumerate the files a task touches and carve them into disjoint leases. If there are **two or more independent sets, launch two or more agents in separate worktrees immediately**. Serial execution is allowed only when edits share a file or a hard dependency exists — and the coordinator must state the reason.
 2. **One writer per file.** Use unique branches (`agents/<stream>`). Two streams must never edit the same file; if they must, split the file by section or serialize with an explicit handoff.
 3. **Checkpoint, don't run silent (enforced).** Every stream commits a WIP checkpoint within ~15 minutes or at each milestone. Commit code + typecheck + worker-gate first, then run long evals from committed code, posting a 3-line heartbeat every 15–20 minutes (SHA, step, partial metric). Any stream silent >25–30 minutes with a dirty tree is interrupted to checkpoint or split. A long-running stream with no commit is a process bug, not progress.
-4. **Merge as streams finish.** Do not batch merges behind the slowest stream; integrate each completed stream through `scripts/merge-stream.sh <branch>` and re-run the smoke floor.
+4. **Merge as streams finish.** Do not batch merges behind the slowest stream; integrate completed streams through `scripts/merge-stream.sh <branch>` — or, for several ready branches, one `merge-queue-daemon.mjs --once` merge train (pace rule 5) — and re-run the smoke floor.
 5. **Parallelize validation too.** Independent suites and benchmark legs (dev, held-out, agentic) run concurrently with isolated dirs. Use the smoke tier between tweaks; full matrices/gates only at batch boundaries.
 6. **Report the plan.** Before dispatching, state the parallel streams, their file leases, the merge order, and any serialization exception.
 7. **Feed the swarm from the backlog.** Keep `plans/STREAM-BACKLOG.md` current and maintain **≥3 active streams** whenever a `ready` task has a free lease. One stage per stream; split tasks touching >2 files or spanning >1 milestone. The pulse prints **UNDER-PARALLELIZED** when this is violated.
@@ -231,6 +307,47 @@ only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.
 9. **Interrupt dirty streams at 30 minutes.** A dirty tree with no commit for 30 minutes is an **ACTION CHECKPOINT/SPLIT**; park or split it rather than waiting.
 
 Read-only audits, compatibility analysis, docs, and verifier-only changes are usually parallelizable even when the main engine is busy — use them.
+
+### Standing pace rules (`PACE-RULES: a`)
+
+Operator-approved and permanent; they override any slower default above.
+
+1. **4–6 wide parallel waves & phase overlap.** Whenever independent work exists, default to `4–6`
+   disjoint streams in **one** `node scripts/run-batch.mjs` call. Never serialize Phase N+1 coding behind
+   Phase N certification. Keep kernel PRs micro-scoped (`<= 250–300` LOC of pure core) and separate from
+   non-kernel wiring PRs.
+2. **Optimistic post-merge kernel review (`Post-review: pending <review-id>`).** Merge a kernel PR once
+   `worker-gate` + parity corpus (`0` TP/FP regressions) + `tests/kernel-adversarial-fuzz.test.ts` pass,
+   carrying a concrete `Post-review: pending <review-id>` trailer (placeholders such as `tbd`/`none` fail
+   closed). Then immediately start async post-merge hardening (`scripts/kernel-redblue-loop.mjs`) to land
+   `Closes-post-review: <review-id>` + `Reviewed-by: <model-id> <bypass-case-id>` + a rejecting FP corpus
+   pin within 24h. `node scripts/check-kernel-review.ts --fail-on-pending` hard-blocks every default-ON flip
+   (`scripts/verify-flip-gates.sh`) and every `release-kovo` cut while any post-review is open; run
+   `--list-pending` to see the backlog with commit SHAs and ages.
+3. **Autonomous Red-Blue loop by default.** No manual turn-by-turn review ping-pong between coordinator,
+   author, and reviewer: run `scripts/kernel-redblue-loop.mjs` in the background and wake once, on
+   `APPROVED` or `exit 42`.
+4. **Local-image parallel KVM shadow cert.** Run dev OSS certification as an async background track with
+   `foundry/scripts/oss-dogfood-vm.sh --local-images --parallel-vms` (~10m). Reserve GHCR image pulls for
+   release cuts.
+5. **Batch merge train.** Merge a multi-branch wave in one
+   `node scripts/merge-queue-daemon.mjs --once --push --cleanup-worktrees --branches <b1>,<b2>,…` call,
+   not serial turn-by-turn `scripts/merge-stream.sh` runs. (Every branch still goes through the
+   merged-tree gate and the kernel review lane inside the daemon.)
+
+### Quiet wakeups & change-only updates
+
+1. **B1 — No-op wakeup → straight back to waiting.** If a wakeup has nothing to act on, the **only** call is `swarm_wait(since=<last_seq>)`: zero status write-ups, zero separate `read_board` turns, zero `manage_task` status polling. Never read the board in one turn and `swarm_wait` in the next — `swarm_wait` already returns the new messages when it wakes.
+2. **B2 — Update the user only when something changes.** Report **only** on a merge, a failure, a decision needed, an `exit 42` handoff, or something blocked on the user. If nothing changed, say nothing (the user can still ask "status?" at any time). This supersedes the pulse narration below: the pulse still runs and acts if needed, but produces **zero user output** when nothing is actionable or changed.
+3. **A1/A2 — Batch parallel dispatches & trust summary lines.** Start parallel dispatches as **one** background task with `node scripts/run-batch.mjs --job '<stream>=node scripts/dispatch-worker.mjs …' …` (`WaitMsBeforeAsync: 500`). Do **not** read worker or merge log files unless a job failed or handed off (`exit 42`); treat the `[dispatch-worker] DONE`, `[run-batch] DONE`, or `merge-stream:` summary line as the authoritative result.
+
+### Coordinator memory & 256K compaction
+
+Pino caps rooms at **256K context**, compacts with a structured handoff, and auto-writes `~/.config/kovo/rooms/<room>/history.md` (`<room>` = the room id Pino uses in its resume prompt).
+
+1. **M1 — `DECISION:` marker.** Whenever you make or accept a meaningful decision (architecture, routing, priority, an accept/reject/defer from a consult, or a standing preference from Will), write one line in your reply: `DECISION: <what> — <why>`. Pino extracts these lines into `history.md` so they survive compaction.
+2. **M2 — Recall before acting.** After a compaction, Pino sends a resume prompt: read `handoff.md` and the tail of `history.md` as it instructs. Whenever something from earlier seems relevant, or you are unsure what was decided or asked, run `node ~/dev-aux/priorities/bin/agy-recall.mjs --room <room> "<query>"` (searches the full transcript, including pre-compaction history) **before** acting or asking Will again.
+3. **M3 — Compaction handoff.** When Pino asks you to write a compaction handoff, write it right away and reply with exactly `HANDOFF-READY`.
 
 ### Parallel pulse (every ~30 minutes)
 
@@ -242,20 +359,37 @@ While a multi-stream batch is in flight:
    - P0 item unstarted on a free lease → launch that stream now;
    - P0 blocked only by a lease → park the holder and reclaim the file;
    - acceptance gate unmeasured → start the measurement;
-   - otherwise say “nothing actionable” and stop.
+   - otherwise stop with **zero user output** (B2) and go straight back to `swarm_wait` (B1).
 3. Do not invent work to fill the pulse. Silence is a valid result.
 4. The in-session reminder is a background `sleep 1800` timer that prints the pulse; relaunch it after each pulse. `consult.sh` stamps `~/.config/kovo/last-consult` (host-side state outside the repo), and the pulse prints **GEMINI CHECK-IN OVERDUE** when it is older than 60 minutes — that is the hard backstop; do not let a long benchmark batch hide it.
 
 ## Per-turn room checklist
 
 1. Room just started or renamed? → `swarm(action="title", ...)` first.
-2. Is this edit ≤ 2 files / ≤ ~30 mechanical lines? Otherwise → Tier 1 dispatch
-   (`--mode implement` or `--mode research`), or Tier 2 if pre-routed.
+2. Is this edit ≤ 2 files / ≤ ~30 mechanical lines? Otherwise → Tier 1 Claude
+   Opus dispatch (`--mode implement` or `--mode research`) — kernel and
+   security-adjacent work included; no pre-routing.
 3. Did any dispatch exit `42`? → escalate that stream only to Gemini Neon on the
    preserved worktree; a Neon content-safety block → OpenCode.
 4. Am I about to read raw logs/dumps/truth files or trace code inline? → stop
    and dispatch `--mode research` instead.
 5. Is a verified branch ready? → `scripts/merge-stream.sh` (guardian) or clean
    merge (dev-aux), push, deploy if needed.
+5b. Hourly architecture review, roadmap/priority/backlog decision,
+   security-adjacent triage, hard-to-reverse design call, or user "think
+   hard"? → one-shot Neon High consult (`swarm(action="add",
+   model="gemini-4-neon-high", workspace="inherit")`, <= ~30K-token
+   summaries-only brief), kill it once it answers; stay on
+   `gemini-4-neon-medium` otherwise (routine helpers `inherit`, never `flash`).
 6. Batch in flight? → pulse every ~30 min, consult at each threshold and at least
    hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse)).
+7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1);
+   tell the user only on a merge, failure, decision needed, `exit 42` handoff,
+   or user blocker (B2). Parallel dispatches → one `scripts/run-batch.mjs`
+   background task; trust its summary lines, skip log files unless a job failed
+   or exited `42` (A1/A2).
+8. Made or accepted a meaningful decision? → one `DECISION: <what> — <why>`
+   line (M1). Just resumed, or unsure what was decided/asked? → `handoff.md` +
+   `history.md` tail and/or `agy-recall.mjs --room <room> "<query>"` before
+   acting or re-asking Will (M2). Handoff requested? → write it, reply exactly
+   `HANDOFF-READY` (M3).

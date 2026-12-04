@@ -19,7 +19,7 @@ import { createRunScope, RunTombstonedError } from '../src/server/orchestration/
 import { deferRunCleanup, disposeRunScope, getOrCreateRunScope, liveRunScope } from '../src/server/run-disposers.ts'
 import { LinuxWorkerBackend, type WorkerBackend, type WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { Store } from '../src/server/store.ts'
-import { buildV9LiveRepoBashAndBrowserSeam } from '../src/server/v9/repo-bash.ts'
+import { buildV9LiveRepoBashAndBrowserSeam } from '../src/server/engine/repo-bash.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
 
 let seq = 0

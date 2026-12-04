@@ -3,7 +3,7 @@
  * V9 Static Prose-Regex Ban Gate (Wave B, Option 7).
  *
  * Fast (<2s), parser-only (`ts.createSourceFile`, no typechecker) AST scan over
- * `src/server/v9/` (or an explicit `--dir <path>` target) enforcing two invariants:
+ * `src/server/engine/` (or an explicit `--dir <path>` target) enforcing two invariants:
  *
  *   - `NO-DYNAMIC-REGEXP` — zero `new RegExp(...)` / `RegExp(...)` calls (dynamic regex
  *     construction ban; mirrors the WS-20 spirit with an absolute per-file cap of 0).
@@ -142,8 +142,8 @@ export function main(): number {
       i += 1
     }
   }
-  const repoRoot = existsSync(join(process.cwd(), 'src', 'server', 'v9')) ? process.cwd() : join(process.cwd(), '..')
-  const targetDir = dir !== undefined ? resolve(dir) : join(repoRoot, 'src', 'server', 'v9')
+  const repoRoot = existsSync(join(process.cwd(), 'src', 'server', 'engine')) ? process.cwd() : join(process.cwd(), '..')
+  const targetDir = dir !== undefined ? resolve(dir) : join(repoRoot, 'src', 'server', 'engine')
   if (!existsSync(targetDir) || !statSync(targetDir).isDirectory()) {
     console.error(`check-no-prose-regex: target directory not found: ${targetDir}`)
     return 2

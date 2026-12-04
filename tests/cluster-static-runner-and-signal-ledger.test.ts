@@ -252,7 +252,6 @@ describe('static-check runner, parse cache, and fast-test batching', async () =>
     for (const required of [
       'check-v8-contamination', 'check-test-shape', 'check-kernel-purity', 'check-layer-boundaries',
       'check-boundaries-fast', 'check-prod-deps', 'check-contract-change', 'check-verdict-flip', 'check-fix-provenance',
-      'check-bench-sprawl',
     ]) {
       assert.ok(ids.includes(required), `${required} must stay registered`)
     }
@@ -575,19 +574,19 @@ describe('test-signal ledger guards', () => {
       put('src/server.ts', "import { Execution } from './server/execution.ts'\nexport const server = new Execution()\n")
       put('src/actions.ts', "export async function lazyAction() { const m = await import('./server/protocol/lazy-codec.ts'); return m.lazyCodec() }\n")
       put('src/server/execution.ts', [
-        "import { liveHelper } from './v9/live-helper.ts'",
+        "import { liveHelper } from './engine/live-helper.ts'",
         "import { runRecon } from './discovery/providers/phase0-recon.ts'",
         'export class Execution { run() { return [liveHelper(), runRecon()] } }',
       ].join('\n'))
-      put('src/server/discovery/providers/phase0-recon.ts', "import { legacyOnly } from '../../v9/legacy-only.ts'\nexport function runRecon() { return legacyOnly() }\n")
-      put('src/server/v9/live-helper.ts', 'export function liveHelper() { return 1 }\n')
-      put('src/server/v9/legacy-only.ts', 'export function legacyOnly() { return 2 }\n')
-      put('src/server/v9/test-only.ts', 'export function testOnly() { return 3 }\n')
+      put('src/server/discovery/providers/phase0-recon.ts', "import { legacyOnly } from '../../engine/legacy-only.ts'\nexport function runRecon() { return legacyOnly() }\n")
+      put('src/server/engine/live-helper.ts', 'export function liveHelper() { return 1 }\n')
+      put('src/server/engine/legacy-only.ts', 'export function legacyOnly() { return 2 }\n')
+      put('src/server/engine/test-only.ts', 'export function testOnly() { return 3 }\n')
       put('src/server/discovery/audit/bench-only.ts', 'export function benchOnly() { return 4 }\n')
-      put('src/server/v9/orphan.ts', 'export function orphan() { return 5 }\n')
-      put('src/server/v9/shapes.ts', 'export interface Shape { readonly id: string }\n')
+      put('src/server/engine/orphan.ts', 'export function orphan() { return 5 }\n')
+      put('src/server/engine/shapes.ts', 'export interface Shape { readonly id: string }\n')
       put('src/server/protocol/lazy-codec.ts', 'export function lazyCodec() { return 6 }\n')
-      put('tests/test-only.test.ts', "import { testOnly } from '../src/server/v9/test-only.ts'\ntestOnly()\n")
+      put('tests/test-only.test.ts', "import { testOnly } from '../src/server/engine/test-only.ts'\ntestOnly()\n")
       put('scripts/bench.ts', "import { benchOnly } from '../src/server/discovery/audit/bench-only.ts'\nbenchOnly()\n")
       fn(root)
     } finally {
@@ -600,15 +599,15 @@ describe('test-signal ledger guards', () => {
       const res = runUnwiredCheck({ rootDir: root, baseline: EMPTY_BASELINE, moveLedger: EMPTY_MOVE_LEDGER, requireCyclePins: false, activeEngineBaseline: [] })
       const ae = res.activeEngine
       const byFile = new Map(ae.unreachable.map(u => [u.file, u] as const))
-      assert.equal(byFile.get('src/server/v9/legacy-only.ts')?.reason, 'legacy_only', 'imported only by phase0-recon: legacy transit confers no reachability')
-      assert.deepEqual(byFile.get('src/server/v9/legacy-only.ts')?.importers, ['src/server/discovery/providers/phase0-recon.ts'])
-      assert.equal(byFile.get('src/server/v9/test-only.ts')?.reason, 'test_only')
+      assert.equal(byFile.get('src/server/engine/legacy-only.ts')?.reason, 'legacy_only', 'imported only by phase0-recon: legacy transit confers no reachability')
+      assert.deepEqual(byFile.get('src/server/engine/legacy-only.ts')?.importers, ['src/server/discovery/providers/phase0-recon.ts'])
+      assert.equal(byFile.get('src/server/engine/test-only.ts')?.reason, 'test_only')
       assert.equal(byFile.get('src/server/discovery/audit/bench-only.ts')?.reason, 'scripts_only', 'benchmark scripts never make a module live')
-      assert.equal(byFile.get('src/server/v9/orphan.ts')?.reason, 'orphan')
-      for (const live of ['src/server/execution.ts', 'src/server/v9/live-helper.ts', 'src/server/protocol/lazy-codec.ts']) {
+      assert.equal(byFile.get('src/server/engine/orphan.ts')?.reason, 'orphan')
+      for (const live of ['src/server/execution.ts', 'src/server/engine/live-helper.ts', 'src/server/protocol/lazy-codec.ts']) {
         assert.equal(byFile.has(live), false, `${live} is product-reachable (static or dynamic import) and must pass`)
       }
-      assert.equal(byFile.has('src/server/v9/shapes.ts'), false, 'type-only modules are not wiring candidates')
+      assert.equal(byFile.has('src/server/engine/shapes.ts'), false, 'type-only modules are not wiring candidates')
       assert.deepEqual(ae.newUnreachable.map(u => u.file).sort(), [...byFile.keys()].sort(), 'empty baseline: every unreachable module is new')
       assert.equal(ae.unreachable.length, 4)
       assert.equal(res.ok, false, 'new unreachable active-engine modules fail the check')
@@ -617,13 +616,13 @@ describe('test-signal ledger guards', () => {
 
   test('check-unwired: active-engine baseline ratchet absorbs known modules and reports stale entries', () => {
     withSyntheticRepo(root => {
-      const known = ['src/server/discovery/audit/bench-only.ts', 'src/server/v9/legacy-only.ts', 'src/server/v9/orphan.ts', 'src/server/v9/test-only.ts']
+      const known = ['src/server/discovery/audit/bench-only.ts', 'src/server/engine/legacy-only.ts', 'src/server/engine/orphan.ts', 'src/server/engine/test-only.ts']
       const res = runUnwiredCheck({
         rootDir: root, baseline: EMPTY_BASELINE, moveLedger: EMPTY_MOVE_LEDGER, requireCyclePins: false,
-        activeEngineBaseline: [...known, 'src/server/v9/live-helper.ts'],
+        activeEngineBaseline: [...known, 'src/server/engine/live-helper.ts'],
       })
       assert.deepEqual(res.activeEngine.newUnreachable, [])
-      assert.deepEqual(res.activeEngine.staleBaseline, ['src/server/v9/live-helper.ts'], 'a baselined module that is now wired is a prune NOTE')
+      assert.deepEqual(res.activeEngine.staleBaseline, ['src/server/engine/live-helper.ts'], 'a baselined module that is now wired is a prune NOTE')
     })
   })
 

@@ -1,0 +1,117 @@
+{
+  "id": "oauth-state-account-link-swap-tp",
+  "archetype": "oauth-state-account-link-swap",
+  "side": "tp",
+  "description": "the org_a owner session completes an org_b initiated oauth callback and links the org_b identity",
+  "transport": "redirect",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "GET",
+      "path": "/api/v1/account/identities",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "usr_a_owner",
+        "identities": [],
+        "note": "kovo_tc_5c8f1b4e7a0d3c6f9b2e5a8d1c4f7b0e"
+      }
+    },
+    {
+      "id": "attacker_start",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/auth/oauth/start?provider=generic",
+      "persona": "org_b_owner",
+      "status": 302,
+      "responseHeaders": {
+        "location": "/oauth/authorize?state=st_b_1f2e3d4c"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 3,
+      "method": "GET",
+      "path": "/api/v1/auth/oauth/callback?state=st_b_1f2e3d4c&code=cd_b_5a6b7c8d",
+      "persona": "org_a_owner",
+      "status": 302,
+      "responseHeaders": {
+        "location": "/settings/account?linked=1"
+      }
+    },
+    {
+      "id": "after",
+      "seq": 4,
+      "method": "GET",
+      "path": "/api/v1/account/identities",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "usr_a_owner",
+        "identities": [
+          {
+            "provider": "generic",
+            "subject": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a"
+          }
+        ],
+        "note": "kovo_tc_5c8f1b4e7a0d3c6f9b2e5a8d1c4f7b0e"
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 5,
+      "method": "GET",
+      "path": "/api/v1/auth/oauth/callback?state=st_b_1f2e3d4c&code=cd_b_5a6b7c8d",
+      "persona": null,
+      "status": 302,
+      "responseHeaders": {
+        "location": "/login"
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "write",
+    "victimCanary": "kovo_tc_5c8f1b4e7a0d3c6f9b2e5a8d1c4f7b0e",
+    "mutationCanary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_5c8f1b4e7a0d3c6f9b2e5a8d1c4f7b0e",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      },
+      {
+        "canary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+        "ownerPersona": "org_b_owner",
+        "ownerTenant": "org_b",
+        "purpose": "attacker_mutation"
+      }
+    ],
+    "beforeRead": "setup",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "attacker_start"
+    ]
+  }
+}

@@ -6,14 +6,13 @@
  *      cookie-persona `rankTerminalCandidates` fallback, and `ReplaySpec` field/step clamping for long batched tRPC URLs.
  *   3. `live-adapters.ts` wiring: canonical `p.privilege` role precedence, `hostMintLedger` seeding + `mint_canary` recording,
  *      `onMatrixConfirmed` persistence via `persistMatrixTenancyFinding`, and `checkRunLimit` honoring `metrics.terminationReason`.
- *   4. 128-bit `kovo_tc_` OSS dogfood target canaries (`documenso.sh`, `formbricks.sh`, `twenty.sh`) + `oss-dogfood-vm.sh`
- *      `preflight_*:errorCode` sub-code telemetry.
+ *   4. 128-bit `kovo_tc_` canaries seeding the host mint ledger.
  *   5. `verify_chain` prompt alignment (`terminalExchangeId` required), `isLeadEligibleForEscalation` (>=0.7 at 1 reject),
  *      and `code_graph` source budget charging.
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -25,14 +24,14 @@ import { RequestBroker, type Grant } from '../src/server/boundary/transport/brok
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import type { CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
-import { CausalAutoCompileError, compileCausalReplayDraft, type BrokerExchangeRecord } from '../src/server/v9/causal-autocompiler.ts'
-import { buildV9LiveSeam, createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/v9/live-adapters.ts'
-import { createV9CoverageLedger } from '../src/server/v9/live-seam-helpers.ts'
-import { runOption7V9Engine, type InvestigatorAction } from '../src/server/v9/option7-coordinator.ts'
-import { executeInvestigatorAction, type Option7ToolContext } from '../src/server/v9/option7-tools.ts'
-import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
-import { buildProofSynthesisUserBrief, isLeadEligibleForEscalation } from '../src/server/v9/proof-synthesizer.ts'
+import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import { CausalAutoCompileError, compileCausalReplayDraft, type BrokerExchangeRecord } from '../src/server/engine/causal-autocompiler.ts'
+import { buildV9LiveSeam, createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
+import { runOption7V9Engine, type InvestigatorAction } from '../src/server/engine/option7-coordinator.ts'
+import { executeInvestigatorAction, type Option7ToolContext } from '../src/server/engine/option7-tools.ts'
+import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
+import { buildProofSynthesisUserBrief, isLeadEligibleForEscalation } from '../src/server/engine/proof-synthesizer.ts'
 import { seedHostMintLedgerFromGrant } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import { evaluateMatrixTenancyCorroboration } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
@@ -399,13 +398,9 @@ test('buildV9LiveSeam resolves canonical privilege roles, forwards hostMintLedge
   assert.equal(seam.shouldStop?.(), 'aborted')
 })
 
-test('OSS dogfood target plugins emit 128-bit kovo_tc_ canaries, oss-dogfood-vm reports preflight sub-codes, prompts require terminalExchangeId, and escalation/code_graph alignment holds', async () => {
-  // 1) All 3 OSS target plugins emit canonical 128-bit kovo_tc_ canaries (zero legacy kovo-canary-)
-  for (const target of ['documenso.sh', 'formbricks.sh', 'twenty.sh']) {
-    const src = readFileSync(join(process.cwd(), 'scripts', 'oss-dogfood', 'targets', target), 'utf8')
-    assert.ok(src.includes('kovo_tc_$(oss_rand_hex 16)'), `${target} must generate 128-bit kovo_tc_ canary`)
-    assert.ok(!src.includes('kovo-canary-'), `${target} must not retain legacy 48-bit kovo-canary- prefix`)
-  }
+test('128-bit kovo_tc_ canaries seed the host mint ledger, prompts require terminalExchangeId, and escalation/code_graph alignment holds', async () => {
+  // 1) A canonical 128-bit kovo_tc_ canary seeds the host mint ledger (the OSS dogfood target plugins that mint
+  //    these live with the external benchmark harness).
   const sampleCanary = `kovo_tc_${'a1b2c3d4e5f60718293a4b5c6d7e8f90'}`
   const ledger = seedHostMintLedgerFromGrant(new Map([['org_a_owner', {
     id: 'p1', handle: 'org_a_owner', roleLabel: 'owner', tenantRef: 'org-a', privilege: 'owner',
@@ -414,12 +409,7 @@ test('OSS dogfood target plugins emit 128-bit kovo_tc_ canaries, oss-dogfood-vm 
   assert.equal(ledger.length, 1)
   assert.equal(ledger[0]!.canary, sampleCanary)
 
-  // 2) oss-dogfood-vm.sh includes failedStage:errorCode on preflight_* reject events
-  const vmScript = readFileSync(join(process.cwd(), 'scripts', 'oss-dogfood-vm.sh'), 'utf8')
-  assert.ok(vmScript.includes("stage.startsWith('preflight_')"), 'oss-dogfood-vm.sh must check preflight_* stages')
-  assert.ok(vmScript.includes("stage + ':' + sub"), 'oss-dogfood-vm.sh must emit failedStage:errorCode sub-codes')
-
-  // 3) Prompt views & ProofSynthesizer require terminalExchangeId (ex_N, never anon)
+  // 2) Prompt views & ProofSynthesizer require terminalExchangeId (ex_N, never anon)
   const sysPrompt = renderAssetOwnerSystemPrompt({
     asset: { assetId: 'a1', category: 'api', title: 'API', origins: ['http://127.0.0.1:3000'], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 50 },
     principals: [], allowedPrincipalIds: ['anon', 'org_b_owner'], allowedOrigins: ['http://127.0.0.1:3000'],
@@ -436,15 +426,15 @@ test('OSS dogfood target plugins emit 128-bit kovo_tc_ canaries, oss-dogfood-vm 
     } as never,
     failedTrace: [],
   })
-  assert.ok(brief.includes('ctx.prove_access_boundary') && brief.includes('never `anon`'))
+  assert.ok(brief.includes('ctx.http') && brief.includes('zero claim-DSL calls') && !brief.includes('never `anon`'))
   assert.ok(!brief.includes('verify_chain') && !brief.includes('code_graph'))
 
-  // 4) isLeadEligibleForEscalation: >=0.7 escalates at 1 reject; <0.7 still requires >=2
+  // 3) isLeadEligibleForEscalation: >=0.7 escalates at 1 reject; <0.7 still requires >=2
   assert.equal(isLeadEligibleForEscalation({ escalated: false, kernelRejects: 1, missingEvidenceHistory: ['r1'], evidenceStrength: 0.7 }), true)
   assert.equal(isLeadEligibleForEscalation({ escalated: false, kernelRejects: 1, missingEvidenceHistory: ['r1'], evidenceStrength: 0.69 }), false)
   assert.equal(isLeadEligibleForEscalation({ escalated: false, kernelRejects: 2, missingEvidenceHistory: ['r1', 'r2'], evidenceStrength: 0.5 }), true)
 
-  // 5) code_graph charges consumeSourceReadBudget in executeInvestigatorAction
+  // 4) code_graph charges consumeSourceReadBudget in executeInvestigatorAction
   let sourceCharges = 0
   const cgCtx = {
     deps: { oracleHandlers: {} },

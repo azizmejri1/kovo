@@ -8,9 +8,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolveV9GlobalTurnBudget, V9_GLOBAL_TURN_BUDGET_DEFAULTS, V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS } from '../src/server/run-safety-budgets.ts'
-import { composeV9ShouldStop } from '../src/server/v9/index.ts'
-import { computeV9MaxGlobalTurns } from '../src/server/v9/live-turn-driver.ts'
-import { SpendController } from '../src/server/v9/spend-controller.ts'
+import { composeV9ShouldStop } from '../src/server/engine/index.ts'
+import { computeV9MaxGlobalTurns } from '../src/server/engine/live-turn-driver.ts'
+import { SpendController } from '../src/server/engine/spend-controller.ts'
 
 const MIN = 60_000
 

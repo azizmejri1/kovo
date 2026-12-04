@@ -1,10 +1,11 @@
-// @isolated: slow CI-shard and batch-boundary subprocess fixtures (~13s combined)
+// @isolated: slow CI-shard and ledger drift-gate subprocess fixtures
 /**
- * CI sharding, batch-boundary, ledger provenance, and TMPDIR tooling suite.
+ * CI sharding, benchmark credential isolation, ledger provenance, and TMPDIR tooling suite.
  *
- * Consolidates former per-ticket r3 gate/benchmark tooling files (fast-test shard layout, batch-boundary
- * credential and argument handling, ledger provenance/drift guards, tmpfs-safe TMPDIR defaults). Each former
- * file lives in its own `describe` block with its original cases and assertions unchanged.
+ * Consolidates former per-ticket r3 gate/benchmark tooling files (fast-test shard layout, gated-matrix
+ * credential handling, ledger provenance/drift guards, tmpfs-safe TMPDIR defaults). Each former file lives in its
+ * own `describe` block. The batch-boundary argument-validation and regression-floor vacuous-baseline cases moved
+ * to the external benchmark repo together with those scripts.
  */
 
 import assert from 'node:assert/strict'
@@ -26,15 +27,13 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import {
   appendLedgerRow,
   appendPerRunLedgerRow,
   computeEffectiveConfig,
   DEFAULT_PER_RUN_LEDGER_DIR,
-  EXPOSED_SEEDS_PATH,
   LEDGER_SCHEMA_VERSION,
-  loadExposedSeedState,
   perRunLedgerPath,
   promoteLedgerRows,
   readLedgerRows,
@@ -338,14 +337,11 @@ describe('CI fast-test sharding and verify.yml shard layout', () => {
 })
 
 // Consolidated from tests/r3-02-batch-boundary.test.ts.
-describe('batch-boundary credential resolution and argument validation', () => {
+describe('gated benchmark matrix credential resolution', () => {
   /**
-   * R3-02 batch-boundary real-run defect fixes:
-   *  1. Model credential resolution across nested `prepareIsolatedDataDir` + `benchmark-agentic-matrix.ts`
-   *     model-gate cell data dirs via read-only `KOVO_CREDENTIALS_DIR` (preserving M-15 anti-symlink hardening).
-   *  2. `scripts/batch-boundary.sh` early argument validation (`--apps`, `--modes`, `--verifier`, seeds) and
-   *     deferred `benchmarks/realistic-bench/EXPOSED_SEEDS.json` recording so certifying benchmark legs observe
-   *     a clean working tree (`dirty: false`) and failed pre-held-out runs do not self-dirty the repo.
+   * R3-02 batch-boundary real-run defect fixes (product side): model credential resolution across nested
+   * `prepareIsolatedDataDir` + `benchmark-agentic-matrix.ts` model-gate cell data dirs via read-only
+   * `KOVO_CREDENTIALS_DIR` (preserving M-15 anti-symlink hardening), plus loopback ModelGate egress.
    */
 
   const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -548,248 +544,6 @@ describe('batch-boundary credential resolution and argument validation', () => {
         () => prepareIsolatedDataDir({ sourceDataDir: gatedDir, targetDir: join(outDir, 'cell-3') }),
         (err: unknown) => err instanceof PreflightError && /symbolic link/i.test(err.message),
       )
-    })
-  })
-
-  // ============================================================================
-  // 2. batch-boundary.sh early arg validation & deferred EXPOSED_SEEDS.json write
-  // ============================================================================
-
-  function initBatchBoundaryTempRepo(t: { after: (fn: () => void) => void }): {
-    repoDir: string
-    gitSha: string
-    git: (args: string[]) => string
-  } {
-    const repoDir = makeTmpDir(t, 'r302-batch-boundary-repo-')
-    const git = (args: string[]) =>
-      execFileSync('git', args, {
-        cwd: repoDir,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          GIT_AUTHOR_NAME: 'Kovo Test',
-          GIT_AUTHOR_EMAIL: 'test@kovo.local',
-          GIT_COMMITTER_NAME: 'Kovo Test',
-          GIT_COMMITTER_EMAIL: 'test@kovo.local',
-        },
-      }).trim()
-
-    git(['init', '-b', 'main'])
-    writeFileSync(join(repoDir, '.gitignore'), '/.kovo/\n')
-    mkdirSync(join(repoDir, 'scripts'), { recursive: true })
-    mkdirSync(join(repoDir, 'benchmarks/realistic-bench'), { recursive: true })
-    writeFileSync(join(repoDir, 'benchmarks/realistic-bench/BURNED_SEEDS'), '# test\n')
-    writeFileSync(
-      join(repoDir, 'scripts/batch-boundary.sh'),
-      readFileSync(join(REPO_ROOT, 'scripts/batch-boundary.sh'), 'utf8'),
-    )
-    // Re-export real bench-ledger functions from the workspace checkout so EXPOSED_SEEDS.json and
-    // ledger promotion operate strictly inside `repoDir` (via `process.cwd()`).
-    const ledgerModuleUrl = pathToFileURL(join(REPO_ROOT, 'scripts/bench-ledger.ts')).href
-    writeFileSync(
-      join(repoDir, 'scripts/bench-ledger.ts'),
-      `export * from ${JSON.stringify(ledgerModuleUrl)}\n`,
-    )
-
-    // Stub matrix runner: verifies `git status --porcelain` during each leg, logs observed dirty state,
-    // optionally fails a named leg, and writes valid per-run ledger rows into KOVO_LEDGER_ROOT.
-    writeFileSync(
-      join(repoDir, 'scripts/benchmark-agentic-matrix.ts'),
-      `import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, writeFileSync, appendFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { appendPerRunLedgerRow, LEDGER_SCHEMA_VERSION, resolveGitState } from './bench-ledger.ts'
-
-const argv = process.argv.slice(2)
-const flag = (k) => {
-  const idx = argv.indexOf(k)
-  return idx >= 0 ? argv[idx + 1] : undefined
-}
-const noLlm = argv.includes('--no-llm')
-const certify = argv.includes('--certify')
-const outDir = flag('--out-dir')
-const seeds = (flag('--seeds') ?? '1').split(',').map(Number)
-const apps = (flag('--apps') ?? 'acme-saas').split(',')
-const mode = (flag('--modes') ?? 'grey-box').split(',')[0]
-const legName = outDir.split('/').pop()
-
-const gitState = resolveGitState(process.cwd())
-const exposedExists = existsSync(join(process.cwd(), 'benchmarks/realistic-bench/EXPOSED_SEEDS.json'))
-const traceFile = process.env.TEST_LEG_TRACE
-if (traceFile) {
-  appendFileSync(traceFile, JSON.stringify({ legName, dirty: gitState.dirty, exposedExists, seeds }) + '\\n')
-}
-if (process.env.TEST_FAIL_LEG && process.env.TEST_FAIL_LEG === legName) {
-  process.stderr.write('simulated failure in ' + legName + '\\n')
-  process.exit(1)
-}
-
-mkdirSync(outDir, { recursive: true })
-const ledgerRoot = process.env.KOVO_LEDGER_ROOT
-for (const app of apps) {
-  for (const seed of seeds) {
-    appendPerRunLedgerRow(
-      {
-        schemaVersion: LEDGER_SCHEMA_VERSION,
-        recordedAt: new Date().toISOString(),
-        suite: 'realistic-bench',
-        gitSha: gitState.gitSha,
-        dirty: gitState.dirty,
-        benchmarkVersion: 'a'.repeat(64),
-        effectiveConfigHash: 'b'.repeat(64),
-        app,
-        split: seed >= 1_000_000 ? 'held-out' : 'dev',
-        mode,
-        llm: noLlm ? 'deterministic-no-llm' : 'agentic',
-        seed,
-        repeat: 1,
-        certifying: certify && !gitState.dirty,
-        reportable: true,
-        status: 'VALID',
-        targets: 10,
-        confirmed: 5,
-        recall: 0.5,
-        rawPrecision: 1,
-        strictPrecision: 1,
-        precision: 1,
-        decoyFalsePositives: 0,
-        unmatchedFalsePositives: 0,
-        validUnplantedCount: 0,
-        costUsd: noLlm ? 0 : 0.1,
-        durationMs: 500,
-      },
-      { runsDir: ledgerRoot, runId: legName + '-' + app + '-' + seed, repoRoot: process.cwd() },
-    )
-  }
-}
-`,
-    )
-
-    git(['add', '.'])
-    git(['commit', '-m', 'init batch-boundary test repo'])
-    const gitSha = git(['rev-parse', '--short=12', 'HEAD'])
-    return { repoDir, gitSha, git }
-  }
-
-  describe('R3-02 batch-fix: scripts/batch-boundary.sh arg validation & deferred EXPOSED_SEEDS.json write', () => {
-    test('validates --apps, --modes, --verifier, and seeds before drawing or writing EXPOSED_SEEDS.json', (t) => {
-      const { repoDir, git } = initBatchBoundaryTempRepo(t)
-      const salt = 'test-heldout-salt-do-not-leak-0123456789abcdef'
-      const exposedFile = join(repoDir, EXPOSED_SEEDS_PATH)
-
-      const badCases: Array<{ args: string[]; pattern: RegExp }> = [
-        { args: ['--apps', 'not-an-app', '--data-dir', '/tmp/fake'], pattern: /unknown --apps value/i },
-        { args: ['--modes', 'ultra-box', '--data-dir', '/tmp/fake'], pattern: /unknown --modes value/i },
-        { args: ['--verifier', 'bogus', '--data-dir', '/tmp/fake'], pattern: /unknown --verifier value/i },
-        { args: ['--dev-seeds', 'abc', '--data-dir', '/tmp/fake'], pattern: /positive integer/i },
-        { args: ['--apps', 'acme-saas', '--modes', 'grey-box'], pattern: /require --data-dir or KOVO_DATA_DIR/i },
-      ]
-
-      for (const tc of badCases) {
-        const env: NodeJS.ProcessEnv = { ...process.env, KOVO_RB_HELDOUT_SALT: salt }
-        delete env.KOVO_DATA_DIR
-        const res = spawnSync('bash', ['scripts/batch-boundary.sh', ...tc.args], {
-          cwd: repoDir,
-          encoding: 'utf8',
-          env,
-        })
-        assert.equal(res.status, 2, `expected exit 2 for ${tc.args.join(' ')}, got ${res.status}: ${res.stderr}`)
-        assert.match(res.stderr, tc.pattern)
-        assert.equal(existsSync(exposedFile), false, `EXPOSED_SEEDS.json must NOT be written on arg error (${tc.args.join(' ')})`)
-        assert.equal(git(['status', '--porcelain']), '', 'working tree must remain clean after arg validation failure')
-      }
-    })
-
-    test('does not write EXPOSED_SEEDS.json if a dev leg fails, and keeps git clean during all 4 certifying legs before recording exposure', (t) => {
-      const { repoDir, gitSha, git } = initBatchBoundaryTempRepo(t)
-      const salt = 'test-heldout-salt-do-not-leak-fedcba9876543210'
-      const exposedFile = join(repoDir, EXPOSED_SEEDS_PATH)
-      const traceFile = join(repoDir, '.kovo/leg-trace.jsonl')
-      mkdirSync(join(repoDir, '.kovo'), { recursive: true })
-
-      // 1. Failing dev leg leaves working tree completely clean (EXPOSED_SEEDS.json NOT written)
-      const failRun = spawnSync(
-        'bash',
-        [
-          'scripts/batch-boundary.sh',
-          '--apps', 'acme-saas',
-          '--modes', 'grey-box',
-          '--data-dir', '/tmp/fake-data-dir',
-          '--skip-regression-floor',
-          '--skip-render',
-        ],
-        {
-          cwd: repoDir,
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            KOVO_RB_HELDOUT_SALT: salt,
-            TEST_LEG_TRACE: traceFile,
-            TEST_FAIL_LEG: 'dev-agentic',
-          },
-        },
-      )
-      assert.notEqual(failRun.status, 0, 'simulated dev-agentic failure must exit non-zero')
-      assert.equal(existsSync(exposedFile), false, 'EXPOSED_SEEDS.json must NOT be created when dev leg fails before held-out starts')
-      assert.equal(git(['status', '--porcelain']), '', 'repo must stay clean for immediate retry after dev leg failure')
-
-      // 2. Clean retry: all 4 legs run, observe dirty=false and no EXPOSED_SEEDS.json, then EXPOSED_SEEDS.json
-      //    is written AFTER held-out legs complete and certifying rows promote into ledger.jsonl!
-      rmSync(traceFile, { force: true })
-      const passRun = spawnSync(
-        'bash',
-        [
-          'scripts/batch-boundary.sh',
-          '--apps', 'acme-saas',
-          '--modes', 'grey-box',
-          '--data-dir', '/tmp/fake-data-dir',
-          '--skip-regression-floor',
-          '--skip-render',
-        ],
-        {
-          cwd: repoDir,
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            KOVO_RB_HELDOUT_SALT: salt,
-            TEST_LEG_TRACE: traceFile,
-          },
-        },
-      )
-      assert.equal(passRun.status, 0, `expected clean batch-boundary PASS:\nSTDOUT:\n${passRun.stdout}\nSTDERR:\n${passRun.stderr}`)
-
-      // Verify all 4 legs ran and EVERY leg saw dirty: false and EXPOSED_SEEDS.json absent
-      const legTraces = readFileSync(traceFile, 'utf8')
-        .trim()
-        .split('\n')
-        .map(line => JSON.parse(line) as { legName: string; dirty: boolean; exposedExists: boolean; seeds: number[] })
-      assert.deepEqual(
-        legTraces.map(x => x.legName),
-        ['dev-no-llm', 'dev-agentic', 'heldout-no-llm', 'heldout-agentic'],
-      )
-      for (const trace of legTraces) {
-        assert.equal(trace.dirty, false, `leg '${trace.legName}' must observe dirty: false`)
-        assert.equal(trace.exposedExists, false, `leg '${trace.legName}' must run before EXPOSED_SEEDS.json is written`)
-      }
-
-      // Verify EXPOSED_SEEDS.json WAS written after held-out legs completed, with exact drawn seeds
-      assert.equal(existsSync(exposedFile), true, 'EXPOSED_SEEDS.json must be written once held-out legs complete')
-      const state = loadExposedSeedState(EXPOSED_SEEDS_PATH, repoDir)
-      assert.equal(state.records.length, 1)
-      assert.equal(state.records[0]!.domain, 'certify')
-      assert.equal(state.records[0]!.gitSha, gitSha)
-      assert.deepEqual(state.records[0]!.seeds, legTraces[2]!.seeds)
-      assert.equal(state.records[0]!.seeds.length, 3)
-
-      // Verify certifying held-out rows promoted cleanly into benchmarks/results/ledger.jsonl
-      const promoted = readLedgerRows('benchmarks/results/ledger.jsonl', repoDir)
-      const heldoutCertifying = promoted.filter(r => r.split === 'held-out' && r.certifying && !r.dirty)
-      assert.equal(heldoutCertifying.length, 3, 'all 3 certifying held-out agentic rows must promote cleanly')
-
-      // Held-out salt never leaked anywhere
-      assert.equal(passRun.stdout.includes(salt), false, 'salt must never appear in stdout')
-      assert.equal(passRun.stderr.includes(salt), false, 'salt must never appear in stderr')
-      assert.equal(readFileSync(exposedFile, 'utf8').includes(salt), false, 'salt must never appear in EXPOSED_SEEDS.json')
     })
   })
 
@@ -1311,142 +1065,6 @@ test('rogue leak into benchmarks/results/runs', () => {
         failJson.ledgerDrift.some(entry => entry.includes('benchmarks/results/runs/')),
         `expected benchmarks/results/runs/ in ledgerDrift, got: ${JSON.stringify(failJson.ledgerDrift)}`,
       )
-    })
-  })
-
-  // ============================================================================
-  // 3. Vacuous Floor Baseline Guard (`scripts/regression-floor.sh`)
-  // ============================================================================
-
-  describe('R3-02 Step 3: regression-floor.sh refuses vacuous baselines', () => {
-    test('fails closed on null gitSha or empty confirmedIds (and on vacuous --write-baseline)', (t) => {
-      const dir = makeTmpDir(t, 'r302-floor-')
-      const actualPass = join(dir, 'actual-pass.json')
-      writeFileSync(
-        actualPass,
-        JSON.stringify({
-          gitSha: HEAD_SHA,
-          targetsTotal: 2,
-          confirmedCount: 2,
-          falsePositiveCount: 0,
-          perTarget: [
-            { id: 'acme-saas:42:site-01', vulnClass: 'sqli', isDecoy: false, outcome: 'confirmed' },
-            { id: 'acme-saas:42:site-02', vulnClass: 'bola', isDecoy: false, outcome: 'confirmed' },
-          ],
-        }),
-      )
-
-      // Case A: gitSha: null with populated confirmedIds -> FAIL
-      const nullShaBaseline = join(dir, 'null-sha.json')
-      writeFileSync(
-        nullShaBaseline,
-        JSON.stringify({
-          schemaVersion: 1,
-          suites: {
-            'realistic-no-llm': {
-              gitSha: null,
-              targetsTotal: 2,
-              confirmedCount: 2,
-              falsePositiveCount: 0,
-              confirmedIds: ['acme-saas:42:site-01', 'acme-saas:42:site-02'],
-            },
-          },
-        }),
-      )
-      const resNullSha = spawnSync(
-        'bash',
-        [
-          'scripts/regression-floor.sh',
-          '--skip-golden', '--skip-boundaries', '--with-floor',
-          '--baseline', nullShaBaseline,
-          '--actual-json', actualPass,
-        ],
-        { cwd: REPO_ROOT, encoding: 'utf8' },
-      )
-      assert.notEqual(resNullSha.status, 0, 'null gitSha baseline MUST fail closed')
-      assert.match(resNullSha.stderr, /missing or null gitSha/)
-
-      // Case B: valid gitSha with empty confirmedIds: [] -> FAIL
-      const emptyIdsBaseline = join(dir, 'empty-ids.json')
-      writeFileSync(
-        emptyIdsBaseline,
-        JSON.stringify({
-          schemaVersion: 1,
-          suites: {
-            'realistic-no-llm': {
-              gitSha: HEAD_SHA,
-              targetsTotal: 2,
-              confirmedCount: 2,
-              falsePositiveCount: 0,
-              confirmedIds: [],
-            },
-          },
-        }),
-      )
-      const resEmptyIds = spawnSync(
-        'bash',
-        [
-          'scripts/regression-floor.sh',
-          '--skip-golden', '--skip-boundaries', '--with-floor',
-          '--baseline', emptyIdsBaseline,
-          '--actual-json', actualPass,
-        ],
-        { cwd: REPO_ROOT, encoding: 'utf8' },
-      )
-      assert.notEqual(resEmptyIds.status, 0, 'empty confirmedIds baseline MUST fail closed')
-      assert.match(resEmptyIds.stderr, /empty confirmedIds/)
-
-      // Case C: --write-baseline refuses vacuous actual (null gitSha or empty confirmedIds)
-      const vacuousActual = join(dir, 'actual-vacuous.json')
-      writeFileSync(
-        vacuousActual,
-        JSON.stringify({
-          gitSha: null,
-          targetsTotal: 2,
-          confirmedCount: 0,
-          falsePositiveCount: 0,
-          perTarget: [],
-        }),
-      )
-      const resVacuousWrite = spawnSync(
-        'bash',
-        [
-          'scripts/regression-floor.sh',
-          '--skip-golden', '--skip-boundaries', '--with-floor',
-          '--baseline', join(dir, 'should-not-write.json'),
-          '--actual-json', vacuousActual,
-          '--write-baseline',
-        ],
-        { cwd: REPO_ROOT, encoding: 'utf8' },
-      )
-      assert.notEqual(resVacuousWrite.status, 0, '--write-baseline MUST refuse vacuous actual')
-      assert.equal(existsSync(join(dir, 'should-not-write.json')), false)
-
-      // Case D: Real baseline with non-null gitSha and non-empty confirmedIds PASSES
-      const realBaseline = join(dir, 'real.json')
-      const writeReal = spawnSync(
-        'bash',
-        [
-          'scripts/regression-floor.sh',
-          '--skip-golden', '--skip-boundaries', '--with-floor',
-          '--baseline', realBaseline,
-          '--actual-json', actualPass,
-          '--write-baseline',
-        ],
-        { cwd: REPO_ROOT, encoding: 'utf8' },
-      )
-      assert.equal(writeReal.status, 0, writeReal.stderr)
-      const checkReal = spawnSync(
-        'bash',
-        [
-          'scripts/regression-floor.sh',
-          '--skip-golden', '--skip-boundaries', '--with-floor',
-          '--baseline', realBaseline,
-          '--actual-json', actualPass,
-        ],
-        { cwd: REPO_ROOT, encoding: 'utf8' },
-      )
-      assert.equal(checkReal.status, 0, checkReal.stderr)
     })
   })
 

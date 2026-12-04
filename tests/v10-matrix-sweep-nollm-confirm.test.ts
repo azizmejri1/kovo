@@ -42,12 +42,12 @@ import {
   runOption7V9Engine,
   WireTemplateCatalog,
   type MatrixSweepTransport,
-} from '../src/server/v9/index.ts'
-import { runOption7MatrixSweepPipeline } from '../src/server/v9/matrix-sweep-confirm.ts'
-import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/v9/matrix-sweep-confirm-helpers.ts'
-import { buildNextActionHeaders } from '../src/server/v9/matrix-sweep-protocol-slots.ts'
+} from '../src/server/engine/index.ts'
+import { runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
+import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/engine/matrix-sweep-confirm-helpers.ts'
+import { buildNextActionHeaders } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
 import type { MatrixTenancyCorroborationOutcome, MatrixTenancyCorroborationRequest } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
   { id: 'org_a_owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: false },
@@ -337,7 +337,7 @@ test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Sto
         method, pathAndQuery: pathTemplate, testedClass: 'phase0', source: 'spa_crawl', status: 200,
       })
     }
-    const repoSource = join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/apps/edgekit', mode)
+    const repoSource = join(import.meta.dirname, 'fixtures/mechanism-kit-twins/edgekit', mode)
     const repoMount = join(projectReposDir(dir, approved.projectId), 'edgekit')
     const { cpSync } = await import('node:fs')
     cpSync(repoSource, repoMount, { recursive: true })
@@ -762,7 +762,7 @@ test('runOption7MatrixSweepPipeline: end-to-end REST & tRPC cross_tenant_seconda
 })
 
 test('Wave 7 end-to-end: strict Zod tRPC (bare FK project->projectId) + strict Rails params.require(:task) confirm via tenancy_canary (0 clean-twin FP)', async t => {
-  const railforgeRepo = join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/apps/railforge/vulnerable')
+  const railforgeRepo = join(import.meta.dirname, 'fixtures/mechanism-kit-twins/railforge/vulnerable')
   for (const mode of ['vulnerable', 'clean'] as const) {
     const actors: Record<string, Actor> = {
       [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', role: 'owner' },

@@ -29,7 +29,7 @@ import {
   matchConfirmedForVerifyChain,
   matchNonRecoverableRejectForVerifyChain,
   renderConfirmedStatusDigest,
-} from '../src/server/v9/confirmed-endpoint-ledger.ts'
+} from '../src/server/engine/confirmed-endpoint-ledger.ts'
 import {
   runOption7V9Engine,
   type EngineHttpRequest,
@@ -37,8 +37,8 @@ import {
   type InvestigatorAction,
   type Option7EngineDeps,
   type Option7TurnRequest,
-} from '../src/server/v9/option7-coordinator.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+} from '../src/server/engine/option7-coordinator.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import type { VerifyChainPreflightRejectEvent, VerifyChainPreflightSink } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 
 const ORIGIN = 'http://127.0.0.1:4666'

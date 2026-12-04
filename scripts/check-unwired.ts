@@ -26,7 +26,7 @@
  *      - Ledger-recorded pure re-export shims (`isPureReexportShim`) never contribute unwired exports,
  *        and are collapsed onto their canonical target when cycles are compared against the baseline.
  *   2d. Active-engine reachability (T2, Test-Suite v2 Move 4):
- *      - Every value-bearing, non-test module under `ACTIVE_ENGINE_ZONES` (`src/server/v9/`, `src/server/execution.ts`,
+ *      - Every value-bearing, non-test module under `ACTIVE_ENGINE_ZONES` (`src/server/engine/`, `src/server/execution.ts`,
  *        `src/server/protocol/`, `src/server/discovery/audit/`) must be reachable from a PRODUCT entrypoint over runtime
  *        static + dynamic imports WITHOUT transiting a `LEGACY_ENGINE_MODULES` file (`phase0-recon.ts`); imports from
  *        tests or benchmark scripts never make a module live.
@@ -288,7 +288,7 @@ export const REACHABILITY_ROOT_SYMBOLS: readonly string[] = ['src/server/executi
  * T2 active-engine reachability (Test-Suite v2 Move 4): every non-test, value-bearing module under these zones must be
  * reachable from a PRODUCT entrypoint without transiting a {@link LEGACY_ENGINE_MODULES} file. Directory zones end in `/`.
  */
-export const ACTIVE_ENGINE_ZONES: readonly string[] = ['src/server/v9/', 'src/server/execution.ts', 'src/server/protocol/', 'src/server/discovery/audit/']
+export const ACTIVE_ENGINE_ZONES: readonly string[] = ['src/server/engine/', 'src/server/execution.ts', 'src/server/protocol/', 'src/server/discovery/audit/']
 /** Legacy modules that do NOT confer active-engine reachability: the walk reaches them but never follows their imports. */
 export const LEGACY_ENGINE_MODULES: readonly string[] = ['src/server/discovery/providers/phase0-recon.ts']
 /**

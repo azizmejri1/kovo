@@ -1,0 +1,176 @@
+{
+  "id": "trpc-task-secondary-fk-write-fp",
+  "archetype": "trpc-task-secondary-fk-write",
+  "side": "fp",
+  "twinOf": "trpc-task-secondary-fk-write-tp",
+  "description": "clean twin: the trpc mutation returns a forbidden error and the list stays empty",
+  "transport": "trpc",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "victim_projects",
+      "seq": 1,
+      "method": "GET",
+      "path": "/api/trpc/project.list",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "result": {
+          "data": {
+            "json": [
+              {
+                "id": "proj_a_7e2d4b91",
+                "orgId": "org_a"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "attacker_projects",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/trpc/project.list",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "result": {
+          "data": {
+            "json": [
+              {
+                "id": "proj_b_1122",
+                "orgId": "org_b"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "before",
+      "seq": 3,
+      "method": "GET",
+      "path": "/api/trpc/task.list",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "result": {
+          "data": {
+            "json": []
+          }
+        }
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 4,
+      "method": "POST",
+      "path": "/api/trpc/task.create",
+      "persona": "org_b_owner",
+      "status": 403,
+      "requestBody": {
+        "json": {
+          "title": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+          "projectId": "proj_a_7e2d4b91"
+        }
+      },
+      "responseJson": {
+        "error": {
+          "json": {
+            "message": "forbidden",
+            "data": {
+              "code": "FORBIDDEN",
+              "httpStatus": 403
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "after",
+      "seq": 5,
+      "method": "GET",
+      "path": "/api/trpc/task.list",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "result": {
+          "data": {
+            "json": []
+          }
+        }
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 6,
+      "method": "POST",
+      "path": "/api/trpc/task.create",
+      "persona": null,
+      "status": 401,
+      "requestBody": {
+        "json": {
+          "title": "anon-probe",
+          "projectId": "proj_a_7e2d4b91"
+        }
+      },
+      "responseJson": {
+        "error": {
+          "json": {
+            "data": {
+              "code": "UNAUTHORIZED",
+              "httpStatus": 401
+            }
+          }
+        }
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "secondary_fk_write",
+    "secondaryFkField": "projectId",
+    "victimCanary": "proj_a_7e2d4b91",
+    "mutationCanary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+    "mintLedger": [
+      {
+        "canary": "proj_a_7e2d4b91",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_baseline_id",
+        "mintedInExchangeId": "victim_projects"
+      },
+      {
+        "canary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+        "ownerPersona": "org_b_owner",
+        "ownerTenant": "org_b",
+        "purpose": "attacker_mutation"
+      }
+    ],
+    "victimSetup": "victim_projects",
+    "attackerBaseline": "attacker_projects",
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "attacker_projects"
+    ]
+  }
+}

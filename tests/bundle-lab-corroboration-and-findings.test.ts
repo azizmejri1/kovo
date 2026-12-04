@@ -9,10 +9,9 @@
  */
 
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -90,15 +89,15 @@ import { DEFAULT_DEDUP_POLICY } from '../src/server/core/dedup/spi.ts'
 import { Store } from '../src/server/store.ts'
 import { compileTraceToKovoVerifyScript } from '../src/server/trace-proof-compiler.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import { SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/v9/broker-policy.ts'
-import { compileCausalReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
-import type { BrokerExchangeRecord, CompiledReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
+import { SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/engine/broker-policy.ts'
+import { compileCausalReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
+import type { BrokerExchangeRecord, CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
 import {
   corroboratedFindingCopy,
   corroboratedProofFields,
   handlerCodeLocation,
-} from '../src/server/v9/corroborated-finding-copy.ts'
-import { corroboratedVerifyEventParams } from '../src/server/v9/corroborated-verify-helpers.ts'
+} from '../src/server/engine/corroborated-finding-copy.ts'
+import { corroboratedVerifyEventParams } from '../src/server/engine/corroborated-verify-helpers.ts'
 import {
   captureV9ExchangeCustody,
   createV9CorroboratedVerifier,
@@ -106,8 +105,8 @@ import {
   executeVerifyCorroborated,
   normalizeScaLeadRoutePattern,
   resolveSignedUrlHandlerFromRepo,
-} from '../src/server/v9/corroborated-verify.ts'
-import type { HostExchangeCustodyMeta } from '../src/server/v9/corroborated-verify.ts'
+} from '../src/server/engine/corroborated-verify.ts'
+import type { HostExchangeCustodyMeta } from '../src/server/engine/corroborated-verify.ts'
 import {
   brokerExchangeRowInput,
   clampAtBoundary,
@@ -117,13 +116,13 @@ import {
   linkReceiptExchangeIds,
   replayTranscriptExchangesOf,
   sentenceCase,
-} from '../src/server/v9/finding-narrative.ts'
-import type { ReplayTranscriptExchange } from '../src/server/v9/finding-narrative.ts'
-import { injectWhiteBoxScaResults } from '../src/server/v9/index.ts'
-import { persistConfirmedKernelFinding } from '../src/server/v9/live-adapters.ts'
-import { createV9CoverageLedger } from '../src/server/v9/live-seam-helpers.ts'
-import type { EngineHttpRequest } from '../src/server/v9/option7-coordinator.ts'
-import type { ScaCandidateRoute, ScaCorrelationResult } from '../src/server/v9/sca-config-correlator.ts'
+} from '../src/server/engine/finding-narrative.ts'
+import type { ReplayTranscriptExchange } from '../src/server/engine/finding-narrative.ts'
+import { injectWhiteBoxScaResults } from '../src/server/engine/index.ts'
+import { persistConfirmedKernelFinding } from '../src/server/engine/live-adapters.ts'
+import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
+import type { EngineHttpRequest } from '../src/server/engine/option7-coordinator.ts'
+import type { ScaCandidateRoute, ScaCorrelationResult } from '../src/server/engine/sca-config-correlator.ts'
 import { agentProofAttribution } from '../src/server/verify/inline/exec-verify.ts'
 import { buildCorroboratedReplaySpec } from '../src/server/verify/inline/modern-saas-corroborator.ts'
 import type { ModernSaasCorroborationOutcome } from '../src/server/verify/inline/modern-saas-corroborator.ts'
@@ -925,7 +924,6 @@ describe('per-run ledger emission and scorer batch fixes', () => {
    *  2. Observed `run.effective_config` enforcement (never fabricating `effectiveConfig` from caller args;
    *     marking rows `INVALID` when observed config is absent).
    *  3. `waitForTerminal` fail-fast when `Execution.isStopped` flips true while a run is non-terminal.
-   *  4. `scripts/batch-boundary.sh --dry-run` dirty-tree guard, plan output, and salt non-leakage.
    */
 
   const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -1246,75 +1244,6 @@ describe('per-run ledger emission and scorer batch fixes', () => {
       })
       assert.equal(res.timedOut, false)
       assert.equal(res.status, 'stopped')
-    })
-  })
-
-  describe('R3-02b: scripts/batch-boundary.sh orchestration & guards', () => {
-    test('6. batch-boundary.sh refuses dirty trees without --allow-dirty, prints full plan on --dry-run, and never leaks held-out salt', (t) => {
-      const repoDir = makeTmpDir(t, 'r3-02b-batch-repo-')
-      const git = (args: string[]) =>
-        execFileSync('git', args, {
-          cwd: repoDir,
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            GIT_AUTHOR_NAME: 'Kovo Test',
-            GIT_AUTHOR_EMAIL: 'test@kovo.local',
-            GIT_COMMITTER_NAME: 'Kovo Test',
-            GIT_COMMITTER_EMAIL: 'test@kovo.local',
-          },
-        }).trim()
-
-      git(['init', '-b', 'main'])
-      mkdirSync(join(repoDir, 'scripts'), { recursive: true })
-      writeFileSync(join(repoDir, 'scripts/batch-boundary.sh'), readFileSync(join(REPO_ROOT, 'scripts/batch-boundary.sh'), 'utf8'))
-      writeFileSync(join(repoDir, 'scripts/render-verification-tables.ts'), '// stub\n')
-      git(['add', '.'])
-      git(['commit', '-m', 'init'])
-
-      const sentinelSalt = 'super-secret-test-salt-never-print-0123456789abcdef'
-
-      // (a) Clean repo --dry-run succeeds, marks certifying=true, and lists all orchestration steps
-      const cleanRes = spawnSync(
-        'bash',
-        ['scripts/batch-boundary.sh', '--dry-run', '--heldout-seeds', '1000101,1000102,1000103'],
-        {
-          cwd: repoDir,
-          encoding: 'utf8',
-          env: { ...process.env, KOVO_RB_HELDOUT_SALT: sentinelSalt },
-        },
-      )
-      assert.equal(cleanRes.status, 0, `expected clean --dry-run PASS: ${cleanRes.stderr}`)
-      assert.match(cleanRes.stdout, /certifying:\s+true/)
-      assert.match(cleanRes.stdout, /dev --no-llm:/)
-      assert.match(cleanRes.stdout, /dev agentic:/)
-      assert.match(cleanRes.stdout, /held-out --no-llm:/)
-      assert.match(cleanRes.stdout, /held-out agentic:/)
-      assert.match(cleanRes.stdout, /promoteLedgerRows:/)
-      assert.match(cleanRes.stdout, /regression-floor\.sh/)
-      assert.match(cleanRes.stdout, /render-verification-tables\.ts/)
-      assert.equal(cleanRes.stdout.includes(sentinelSalt), false, 'held-out salt MUST NEVER appear in stdout')
-      assert.equal(cleanRes.stderr.includes(sentinelSalt), false, 'held-out salt MUST NEVER appear in stderr')
-
-      // (b) Dirty tree without --allow-dirty fails closed even under --dry-run
-      writeFileSync(join(repoDir, 'dirty.txt'), 'uncommitted\n')
-      const dirtyFail = spawnSync(
-        'bash',
-        ['scripts/batch-boundary.sh', '--dry-run', '--heldout-seeds', '1000101,1000102,1000103'],
-        { cwd: repoDir, encoding: 'utf8' },
-      )
-      assert.notEqual(dirtyFail.status, 0, 'dirty tree without --allow-dirty MUST fail closed')
-      assert.match(dirtyFail.stderr, /dirty working tree/)
-
-      // (c) Dirty tree with --allow-dirty succeeds in non-certifying mode
-      const dirtyAllowed = spawnSync(
-        'bash',
-        ['scripts/batch-boundary.sh', '--dry-run', '--allow-dirty', '--heldout-seeds', '1000101,1000102,1000103'],
-        { cwd: repoDir, encoding: 'utf8' },
-      )
-      assert.equal(dirtyAllowed.status, 0, dirtyAllowed.stderr)
-      assert.match(dirtyAllowed.stdout, /dirty:\s+true/)
-      assert.match(dirtyAllowed.stdout, /certifying:\s+false/)
     })
   })
 })

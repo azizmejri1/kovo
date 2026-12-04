@@ -10,17 +10,17 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { LeadMarket, MAX_LEAD_DEEPENINGS } from '../src/server/v9/lead-market.ts'
-import type { InvestigatorAction, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import { escalateStuckLead } from '../src/server/v9/proof-synthesizer.ts'
-import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { buildClosedLoopSweepLeads, executeLeadMarketSweep, runSpecialistAuditors } from '../src/server/v9/specialist-auditors.ts'
-import { MAX_CLOSED_LOOP_PASSES, SpendController } from '../src/server/v9/spend-controller.ts'
-import { runWhiteBoxPipeline } from '../src/server/v9/whitebox-pipeline.ts'
+import { LeadMarket, MAX_LEAD_DEEPENINGS } from '../src/server/engine/lead-market.ts'
+import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import { escalateStuckLead } from '../src/server/engine/proof-synthesizer.ts'
+import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { buildUncoveredFrontierLeads, executeLeadMarketSweep, runSpecialistAuditors } from '../src/server/engine/specialist-auditors.ts'
+import { SpendController } from '../src/server/engine/spend-controller.ts'
+import { runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 
 const ORIGIN = 'http://127.0.0.1:4410'
-const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
+const KIT = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins')
 const PRINCIPALS: GridPrincipal[] = [
   { id: 'org_a_owner', tenantId: 'org_a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: true },
   { id: 'org_a_member', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: true },
@@ -34,30 +34,30 @@ const route = (method: string, pathTemplate: string): GridRoute => ({
 const ROUTES: GridRoute[] = Array.from({ length: 40 }, (_, i) => route(i % 2 === 0 ? 'GET' : 'POST', `/api/res${i}/:id${i === 7 ? '/webhook' : ''}`))
 const noOutcome = { confirmedDelta: 0, kernelRejectReasons: [] as string[], failedTrace: [] }
 
-test('Flash-only: reasoning draws on (and is charged to) the tactical pool; hybrid reasoning pool stays isolated', () => {
+test('v11: pool shares are attribution telemetry only — any pool may spend while the run-wide USD budget has headroom', () => {
   const flash = new SpendController({ budgetUsd: 8, hasReasoningPool: false })
-  assert.equal(flash.poolShares().reasoning, 0, 'Flash-only keeps the 0/90/10 share table')
-  assert.equal(flash.canSpendFromPool('reasoning', 0.02), true, 'Flash-only specialists / Tier-2 must not be starved by a $0 reasoning ceiling')
+  assert.equal(flash.poolShares().reasoning, 0, 'Flash-only keeps the 0/90/10 attribution table')
+  assert.equal(flash.canSpendFromPool('reasoning', 0.02), true, 'Flash-only hunters / Tier-2 are never starved by a $0 reasoning share')
   assert.equal(flash.fundingPool('reasoning'), 'tactical')
   flash.recordSpend('reasoning', 1.5, 3)
   const snap = flash.snapshot()
   assert.equal(snap.poolSpendUsd.reasoning, 0, 'no spend lands on the 0-USD reasoning pool')
   assert.equal(snap.poolSpendUsd.tactical, 1.5)
-  assert.equal(flash.poolRemainingUsd('tactical'), 7.2 - 1.5)
-  // Exhaust the tactical pool: reasoning now fails closed too (it never eats the closed-loop share).
-  flash.recordSpend('tactical', 5.7)
-  assert.equal(flash.canSpendFromPool('reasoning', 0.02), false)
+  // Over the tactical attribution share (7.2) but under the $8 operator budget: still allowed.
+  flash.recordSpend('tactical', 5.9)
+  assert.equal(flash.canSpendFromPool('reasoning', 0.02), true)
   assert.equal(flash.canSpendFromPool('closed_loop', 0.02), true)
+  flash.recordSpend('tactical', 0.6)
+  assert.equal(flash.canSpendFromPool('tactical', 0.02), false, 'only the run-wide operator budget is a hard ceiling')
 
   const hybrid = new SpendController({ budgetUsd: 10, hasReasoningPool: true })
   assert.equal(hybrid.fundingPool('reasoning'), 'reasoning')
   hybrid.recordSpend('reasoning', 3.5)
-  assert.equal(hybrid.canSpendFromPool('reasoning', 0.02), false, 'hybrid reasoning pool (35%) is still a hard ceiling')
-  assert.equal(hybrid.canSpendFromPool('tactical', 0.02), true)
+  assert.equal(hybrid.canSpendFromPool('reasoning', 0.02), true, 'the 35% reasoning share is no longer a premature halt')
   assert.equal(hybrid.snapshot().poolSpendUsd.reasoning, 3.5)
 })
 
-test('Flash-only: all 4 specialist auditors and Tier-2 ProofSynthesizer invoke the LLM (no 0-call starvation)', async () => {
+test('Flash-only: all 5 hunters and Tier-2 ProofSynthesizer invoke the LLM on the tactical pool (no 0-call starvation)', async () => {
   const roles: string[] = []
   const turnDriver = async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
     roles.push(req.role ?? 'unset')
@@ -65,8 +65,10 @@ test('Flash-only: all 4 specialist auditors and Tier-2 ProofSynthesizer invoke t
   }
   const spend = new SpendController({ budgetUsd: 8, hasReasoningPool: false })
   const res = await runSpecialistAuditors({ routes: ROUTES.slice(0, 4), principals: PRINCIPALS, allowedOrigins: [ORIGIN], turnDriver, spendController: spend })
-  assert.equal(res.summaries.length, 4)
-  assert.ok(res.summaries.every(s => s.llmInvoked), `every specialist must invoke the LLM on Flash-only, got ${JSON.stringify(res.summaries)}`)
+  assert.equal(res.summaries.length, 4, 'deterministic specialist seeds stay (zero-LLM floor)')
+  assert.equal(res.hunterSummaries.length, 5)
+  assert.ok(res.hunterSummaries.every(s => s.turns === 1 && s.stopReason === 'settled'), JSON.stringify(res.hunterSummaries))
+  assert.ok(roles.every(r => r === 'tactical'), `hunters are Flash-native, got ${JSON.stringify(roles)}`)
 
   const market = new LeadMarket()
   const lead = market.enqueue({ operationKey: 'GET /api/res0/:id', vulnClass: 'bola', targetOracle: 'authz' }).lead!
@@ -75,7 +77,7 @@ test('Flash-only: all 4 specialist auditors and Tier-2 ProofSynthesizer invoke t
     submitVerifyScript: async () => ({ confirmed: false, reason: 'n/a' }),
   })
   assert.notEqual(synth.reason, 'reasoning spend pool exhausted')
-  assert.equal(roles.length, 5, 'four specialist turns + one Tier-2 turn')
+  assert.equal(roles.length, 6, 'five hunter turns + one Tier-2 turn')
 })
 
 test('LeadMarket Wave-2 deepening: only high-signal unconfirmed leads reopen, at most MAX_LEAD_DEEPENINGS times', () => {
@@ -108,19 +110,17 @@ test('LeadMarket Wave-2 deepening: only high-signal unconfirmed leads reopen, at
   assert.equal(market.getLead(quiet)?.status, 'refuted')
 })
 
-test('closed-loop sweep frontier covers ALL routes across tenancy / RBAC / SSRF / injection / stateful classes', () => {
-  const leads = buildClosedLoopSweepLeads({ routes: [...ROUTES, ROUTES[0]!], principals: PRINCIPALS })
+test('uncovered-operation frontier: exactly one class-agnostic lead per untouched live operation (no Cartesian spray)', () => {
+  const leads = buildUncoveredFrontierLeads({ routes: [...ROUTES, ROUTES[0]!], principals: PRINCIPALS }, new Set())
   const ops = new Set(leads.map(l => l.operationKey))
-  assert.equal(ops.size, 40, 'every distinct route is swept (no slice(0, 16) micro-cap), duplicates collapsed')
-  const classes = new Set(leads.map(l => l.vulnClass))
-  for (const c of ['cross_tenant_data_access', 'bfla', 'privilege_escalation', 'ssrf', 'mass_assignment', 'injection']) assert.ok(classes.has(c), `missing ${c}`)
-  // Tier order: every tenancy lead precedes every RBAC / sink lead.
-  const lastTenancy = leads.map(l => l.vulnClass).lastIndexOf('cross_tenant_data_access')
-  const firstOther = leads.findIndex(l => l.vulnClass !== 'cross_tenant_data_access')
-  assert.ok(lastTenancy < firstOther)
+  assert.equal(ops.size, 40, 'every distinct route is on the frontier, duplicates collapsed')
+  assert.equal(leads.length, 40, 'one lead per operation (the retired sweep emitted up to 5 per route)')
+  assert.ok(leads.every(l => l.specialistId === 'wildcard_free_cook' && l.vulnClass === 'unclassified'))
+  const attempted = new Set(['GET /api/res0/:id', 'POST /api/res1/:id'])
+  assert.equal(buildUncoveredFrontierLeads({ routes: ROUTES, principals: PRINCIPALS }, attempted).length, 38, 'attempted operations leave the frontier')
 })
 
-test('executeLeadMarketSweep runs bounded multi-round closed loops, sweeps past 16 routes, and deepens each signal lead once', async () => {
+test('executeLeadMarketSweep works the frontier until exhausted, sweeps past 16 routes, and deepens each signal lead once', async () => {
   let nowMs = 0
   const runs = new Map<string, number>()
   const notes: string[] = []
@@ -134,8 +134,8 @@ test('executeLeadMarketSweep runs bounded multi-round closed loops, sweeps past 
       return { ...noOutcome, failedTrace: probed ? [{ exchangeId: `ex_${lead.id}`, method: 'GET', origin: ORIGIN, path: '/x', status: 200 }] : [] }
     },
   })
-  assert.ok(sweep.spend.closedLoopPasses >= 2, `expected multiple closed-loop passes, got ${sweep.spend.closedLoopPasses}`)
-  assert.ok(sweep.spend.closedLoopPasses <= MAX_CLOSED_LOOP_PASSES)
+  assert.ok(sweep.spend.closedLoopPasses >= 1, `expected closed-loop passes, got ${sweep.spend.closedLoopPasses}`)
+  assert.equal(sweep.spend.stopReason, 'frontier_provably_empty', 'v11 stops only on provable frontier exhaustion (budget left)')
   const executedOps = new Set(sweep.assets.map(a => a.routes[0]!.pathTemplate))
   assert.ok(executedOps.size > 16, `closed loop must sweep beyond the old 16-route cap, got ${executedOps.size}`)
   assert.ok([...runs.values()].every(n => n <= 1 + MAX_LEAD_DEEPENINGS), 'no lead runs more than once + one deepening')
@@ -143,25 +143,22 @@ test('executeLeadMarketSweep runs bounded multi-round closed loops, sweeps past 
   assert.ok(notes.some(n => n.includes('deepened')), JSON.stringify(notes.slice(-3)))
 })
 
-test('closed loop exits cleanly when a pass would add 0 leads, and honors the unbudgeted 2-pass default and abort', async () => {
+test('closed loop exits only on provable frontier exhaustion, budget, or abort (no pass cap, no spend-target halt)', async () => {
   const notes: string[] = []
   let executed = 0
-  await executeLeadMarketSweep({
+  const tiny = await executeLeadMarketSweep({
     routes: [route('GET', '/api/only/:id')], principals: PRINCIPALS, allowedOrigins: [ORIGIN], onNote: n => notes.push(n),
     runFocusedAsset: async () => { executed += 1; return noOutcome },
   })
   assert.ok(executed >= 1 && executed <= 4, `tiny catalog drains then stops, executed ${executed}`)
-  assert.ok(notes.some(n => n.includes('closed loop exhausted')), `0-new-lead pass must exit, got ${JSON.stringify(notes)}`)
-
-  assert.equal(new SpendController({}).maxClosedLoopPasses, 2, 'unbudgeted runs keep the conservative 2-pass default')
-  assert.equal(new SpendController({ budgetUsd: 8 }).maxClosedLoopPasses, 16, 'budgeted runs deepen across maxDynamicRounds()')
-  assert.equal(new SpendController({ budgetUsd: 500, maxClosedLoopPasses: 99 }).maxClosedLoopPasses, MAX_CLOSED_LOOP_PASSES)
+  assert.ok(notes.some(n => n.includes('frontier exhausted')), `0-new-work pass must exit, got ${JSON.stringify(notes)}`)
+  assert.equal(tiny.spend.stopReason, 'frontier_provably_empty')
 
   const unbudgeted = await executeLeadMarketSweep({
     routes: ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN], onNote: n => notes.push(n), runFocusedAsset: async () => noOutcome,
   })
-  assert.equal(unbudgeted.spend.closedLoopPasses, 2)
-  assert.ok(notes.some(n => n.includes('closed loop truncated at 2 pass(es)')), 'truncation is surfaced, never silent')
+  assert.equal(new Set(unbudgeted.assets.map(a => a.routes[0]?.pathTemplate)).size, 40, 'every live operation is worked (retired 2-pass truncation)')
+  assert.equal(unbudgeted.spend.stopReason, 'frontier_provably_empty')
 
   const ctrl = new AbortController()
   let afterAbort = 0
@@ -170,6 +167,7 @@ test('closed loop exits cleanly when a pass would add 0 leads, and honors the un
     runFocusedAsset: async () => { afterAbort += 1; ctrl.abort(); return noOutcome },
   })
   assert.equal(aborted.spend.closedLoopPasses, 0)
+  assert.equal(aborted.spend.stopReason, 'aborted')
   assert.ok(afterAbort <= 12, `abort stops the drain promptly (in-flight workers only), got ${afterAbort}`)
 
   let spent = 0
@@ -177,8 +175,9 @@ test('closed loop exits cleanly when a pass would add 0 leads, and honors the un
     routes: ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN], budgetUsd: 8, spentUsd: () => spent,
     runFocusedAsset: async () => { spent += 0.5; return noOutcome },
   })
-  assert.ok(spent <= 8 * 0.65 + 12 * 0.5, `USD target stops the loop (spent ${spent})`)
-  assert.equal(capped.spend.closedLoopPasses, 0)
+  assert.ok(spent > 8 * 0.65, `no premature 65% spend-target halt (spent ${spent})`)
+  assert.ok(spent <= 8 + 12 * 0.5, `the operator USD budget stops the loop (spent ${spent})`)
+  assert.equal(capped.spend.stopReason, 'budget_exhausted')
 })
 
 test('WhiteBox pipeline returns data-access obligations only when non-empty', { skip: !existsSync(KIT) }, async () => {

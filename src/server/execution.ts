@@ -57,7 +57,7 @@ import { joinScanStartRepoSync, prefetchScanStartRepoSync } from './orchestratio
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
 import { assertV9ModelConfigured, closeUnsettledV9Run, runV10MatrixNoLlmCutover, runV9Cutover } from './orchestration/v9-cutover-helper.ts'
-import { openV9RunWorldState, releaseV9RunWorldState } from './v9/run-world-state.ts'
+import { openV9RunWorldState, releaseV9RunWorldState } from './engine/run-world-state.ts'
 import { privateModelProfiles, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
 import { drainPendingOob, scheduleFinalReport, type OobDrainOptions, type OobDrainResult } from './orchestration/assignments/oob-drain.ts'
 import { generateAndReviewPatch } from './remediation/patch-workflow.ts'

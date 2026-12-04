@@ -1348,25 +1348,25 @@ export function verifyReceipt(
     }
   }
 
+  const transcriptOrder = new Map(entries.map((entry, idx) => [entry.exchangeId, idx]))
   if (rule === 'conserved_balance') {
-    const transcriptOrder = new Map(entries.map((entry, idx) => [entry.exchangeId, idx]))
     return verifyConservedBalanceReceipt(receipt, entriesById, transcriptOrder)
   }
-
   if (rule === 'auth_bypass') {
     return verifyAuthBypassReceipt(receipt, entriesById, entries)
   }
 
   // Impact rules: re-run the shared oracle model over the recorded steps.
   if (receipt.exchangeIds.length === 0) return reject(receipt, rule, 'An impact receipt needs at least one recorded exchange.')
-  const citedEntries = receipt.exchangeIds.map(id => entriesById.get(id)!)
+  const entryOrd = (e: ReceiptTranscriptEntry) => e.seq ?? ((transcriptOrder.get(e.exchangeId) ?? 0) + 1)
+  const citedEntries = receipt.exchangeIds.map(id => entriesById.get(id)!).sort((a, b) => entryOrd(a) - entryOrd(b))
   const steps = citedEntries.map(entry => entry.step)
-  // R2-C-9 / R3-C-3: Kernel request plane must NEVER contain redacted placeholders (`[redacted...]`
-  // or `[redacted:cap:...]`) on injection/markup checks (prevents anti-reflection bypass).
+  // R2-C-9 / R3-C-3: reject vault-scrubbed request plane on injection/markup.
+  // Prevents anti-reflection bypass.
   if ((impactClass === 'injection' || impactClass === 'markup') && citedEntries.some(entry => entryHasVaultScrubbedRequestPlane(entry))) {
     return reject(receipt, rule, `Kernel request plane contains a vault-scrubbed/redacted placeholder ([redacted...]); anti-reflection for ${impactClass} fails closed.`)
   }
-  // D2=B control-vs-probe origin parity: every cited control must share every cited probe's normalized origin (fail closed on mismatch/asymmetric/unparseable).
+  // D2=B: control-vs-probe origin parity.
   const originGap = citedEntries.filter(c => c.step.arm === 'control').flatMap(c => citedEntries.filter(p => p.step.arm === 'probe').map(p => evaluateOriginParity(c, p))).find(res => !res.ok)
   if (originGap && !originGap.ok) return reject(receipt, rule, `${originGap.rejectedBy}: ${originGap.reason}`)
   const statusOnly = assessStatusOnlyDivergence(steps)
@@ -1384,8 +1384,8 @@ export function verifyReceipt(
       'terminal_impact_unproven: probe response is only an intermediate job/handle/ack stub without substantive post-probe terminal impact.',
     )
   }
-  // Bind the receipt target to the mutating exchange the claim actually made: a GET used as a
-  // readback baseline must never become the finding's route for a write.
+  // Bind target to mutating probe (not GET readback).
+  // Prevents readback route substitution.
   const mutatingProbeEntry = citedEntries.find(entry =>
     entry.step.arm === 'probe' && stepMutatesState(entry.step) && entry.step.status !== null && entry.step.status >= 200 && entry.step.status < 300)
   const mutatingProbe = mutatingProbeEntry?.step
@@ -1399,8 +1399,8 @@ export function verifyReceipt(
       return reject(receipt, rule, `The receipt target method (${receipt.target.method}) is not the mutating probe method (${mutatingProbe.method}); a read used as evidence must not become the write's finding method.`)
     }
   }
-  // H-13: Enforce cross-site sendability for CSRF checks (pure cookie placement, SameSite=None
-  // defaulting unknown to Lax, simple Content-Type, no custom auth/CSRF headers or tokens).
+  // H-13: CSRF cross-site sendability.
+  // Unknown SameSite -> Lax.
   let hostDerivedCsrfSendable = false
   if (impactClass === 'csrf' && mutatingProbe) {
     const sendable = isCrossSiteSendableCsrfRequest(mutatingProbe, receipt.target.origin, mutatingProbeEntry)
@@ -1409,19 +1409,19 @@ export function verifyReceipt(
     }
     hostDerivedCsrfSendable = true
   }
-  const oracleEvents = [
-    ...(receipt.oracleEvents ?? []).filter(knownOracleEvent),
-    ...(hostDerivedCsrfSendable ? ['csrf_state_change'] : []),
-  ]
+  const oracleEvents = [...(receipt.oracleEvents ?? []).filter(knownOracleEvent), ...(hostDerivedCsrfSendable ? ['csrf_state_change'] : [])]
   const hostCredentialPatterns = impactClass === 'disclosure' ? HOST_DISCLOSURE_SECRET_PATTERNS : null
+  const winStep = (e: ReceiptTranscriptEntry): ImpactStep => ({
+    ...e.step, ...(e.op === 'browser' ? { method: 'BROWSER' } : {}), ...(e.seq !== undefined ? { seq: e.seq } : {}),
+    ...(e.startedAt !== undefined && e.step.startedAt === undefined ? { startedAt: e.startedAt } : {}),
+    ...(e.endedAt !== undefined && e.step.endedAt === undefined ? { endedAt: e.endedAt } : {}),
+  } as ImpactStep)
+  const allTranscriptSteps = entries.filter(e => !e.op || e.op === 'http' || e.op === 'http2' || e.op === 'race' || e.op === 'browser').map(winStep)
   const input: ImpactInput = {
-    impactClass: impactClass!,
-    steps,
+    impactClass: impactClass!, steps: citedEntries.map(winStep), allTranscriptSteps,
     requiredRole: deriveHostObservedRequiredRole(steps, impactClass, mutatingProbe, routeOf),
     resourceTenant: deriveHostObservedDeletionTenant(steps, mutatingProbe),
-    oracleEvents,
-    targetOrigin: receipt.target.origin,
-    credentialPatterns: hostCredentialPatterns,
+    oracleEvents, targetOrigin: receipt.target.origin, credentialPatterns: hostCredentialPatterns,
   }
   const assessment = assessImpactEvidence(input)
   if (!assessment.required) {
@@ -1440,9 +1440,9 @@ export function verifyReceipt(
       evidence: assessment.evidence,
     }
   }
-  // Defense-in-depth precision guard for read-only object-level BOLA/IDOR (CWE-639): a bare
-  // collection GET without an object identifier must carry explicit cross-tenant or foreign-owner
-  // disclosure evidence (never an inverted higher-role 401/403 vs lower-role own-collection 200).
+  // BOLA/IDOR: bare collection GET needs foreign disclosure.
+  // Rejects inverted role denial on own collection.
+  // Read-only access classes only.
   if (!mutatingProbe && /^(?:bola|idor|cross_tenant|cross_tenant_read)$/i.test(receipt.vulnClass)) {
     const readProbe = steps.find(step => step.arm === 'probe' && is2xxStatus(step.status))
     if (readProbe && !isObjectScopedRequest(readProbe)) {
@@ -1458,19 +1458,19 @@ export function verifyReceipt(
       }
     }
   }
-  // Defense-in-depth anon-control authz guard: when every denied control is unauthenticated (or
-  // strictly cross-tenant isolation) and there is no verified cross-tenant or role-differential
-  // boundary, an authenticated probe must prove foreign-tenant or foreign-owner data disclosure
-  // rather than merely proving the route enforces login alongside an authenticated 200 control.
+  // Anon-control authz guard: anon/isolation denials need foreign disclosure.
+  // Rejects login-only enforcement without foreign data.
+  // Applies to authz/bfla/disclosure.
+  // Requires identity or credential headers on denied controls.
   if (impactClass === 'authorization' || impactClass === 'bfla' || impactClass === 'disclosure') {
     const stepHasAuth = (s: ImpactStep): boolean =>
       Boolean(s.actor.handle) ||
       Boolean(s.actor.tenant) ||
       ['cookie', 'bearer', 'header'].includes(s.actor.auth) ||
       Boolean(headerValue(s.requestHeaders, 'authorization') || headerValue(s.requestHeaders, 'cookie'))
-    // A denied control qualifies as an authenticated peer denial only when it carries actual
-    // principal identity or credential headers (never an anonymous control with a default `auth`
-    // enum) AND targets the same route family as the probe.
+    // Authenticated peer denial needs principal/credential headers
+    // on matching route family.
+    // Ignores anonymous default auth enum.
     const controlHasIdentityAuth = (s: ImpactStep): boolean =>
       Boolean(s.actor.handle) ||
       Boolean(s.actor.tenant) ||

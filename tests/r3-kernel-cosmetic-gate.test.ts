@@ -5,7 +5,7 @@
  *   - `scripts/check-kernel-review.ts`
  *   - `scripts/check-contract-change.ts` (parity-gate + tunable constant rules)
  *   - `scripts/check-fix-provenance.ts`
- *   - `AGENTS.md` Claude Opus default & `Kernel-cosmetic:` policy
+ *   - `AGENTS.md` fresh-session Claude Opus default & `Kernel-cosmetic:` policy
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -271,9 +271,9 @@ test('Kernel-cosmetic: changing an if condition, regex, numeric threshold, or co
   }
 })
 
-test('AGENTS.md sets Claude Opus (claude-opus-5-5-high) as default kernel reviewer and documents Kernel-cosmetic:', () => {
+test('AGENTS.md sets a fresh Claude Opus session (claude-opus-5-5) as default kernel reviewer and documents Kernel-cosmetic:', () => {
   const agentsMd = readFileSync(join(REPO_ROOT, 'AGENTS.md'), 'utf8')
-  assert.match(agentsMd, /claude-opus-5-5-high/)
+  assert.match(agentsMd, /claude-opus-5-5/)
   assert.match(agentsMd, /Kernel-cosmetic:/)
   assert.match(agentsMd, /kernel-cosmetic-ast\.ts/)
 })

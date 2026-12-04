@@ -15,14 +15,14 @@ import { goGormAdapter, javaJpaAdapter, POLYGLOT_ORM_ADAPTERS, rubyActiveRecordA
 import { pythonDjangoSqlaAdapter } from '../src/server/discovery/audit/orm-adapters/python-django-sqla.ts'
 import { tsPrismaTypeormAdapter } from '../src/server/discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
 import { resolveObligationScaledHypothesisCap, resolveRepoBashPoolSize } from '../src/server/run-safety-budgets.ts'
-import { repoBashReadOnlyViolation, REPO_BASH_READONLY_COMMANDS } from '../src/server/v9/repo-bash.ts'
-import { diffOrmQueryScoping, type OrmAccessSite } from '../src/server/v9/sibling-guard-diff.ts'
-import { buildStaticRouteMatrix } from '../src/server/v9/static-route-matrix.ts'
-import { isValidatorCall } from '../src/server/v9/static-route-vocab.ts'
-import { buildFollowUpRule, fulfillFollowUps, mustTraceBeforeFinalize } from '../src/server/v9/whitebox-auditor-followups.ts'
-import { deduplicateAndSelectDossiers } from '../src/server/v9/whitebox-hypothesis-selection.ts'
-import type { CodeGuidedHypothesis } from '../src/server/v9/whitebox-app-auditor.ts'
-import { detectWorkspaceApps, workspaceDependencyClosure } from '../src/server/v9/workspace-apps.ts'
+import { repoBashReadOnlyViolation, REPO_BASH_READONLY_COMMANDS } from '../src/server/engine/repo-bash.ts'
+import { diffOrmQueryScoping, type OrmAccessSite } from '../src/server/engine/sibling-guard-diff.ts'
+import { buildStaticRouteMatrix } from '../src/server/engine/static-route-matrix.ts'
+import { isValidatorCall } from '../src/server/engine/static-route-vocab.ts'
+import { buildFollowUpRule, fulfillFollowUps, mustTraceBeforeFinalize } from '../src/server/engine/whitebox-auditor-followups.ts'
+import { deduplicateAndSelectDossiers } from '../src/server/engine/whitebox-hypothesis-selection.ts'
+import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
+import { detectWorkspaceApps, workspaceDependencyClosure } from '../src/server/engine/workspace-apps.ts'
 
 const ALL_ADAPTERS: readonly OrmObligationAdapter[] = [tsPrismaTypeormAdapter, pythonDjangoSqlaAdapter, ...POLYGLOT_ORM_ADAPTERS]
 
@@ -348,7 +348,7 @@ test('hypothesis cap scales with obligations up to the OOM ceiling and stays put
   assert.ok(huge.cap <= 150, 'hard OOM ceiling bounds the env override')
   assert.equal(huge.truncated, true)
   assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 30, obligationCount: 40, explicit: 12, env: {} }).cap, 30, 'explicit caps are never widened')
-  assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 30, obligationCount: 40, budgetUsd: 1, env: {} }).cap, 30, 'tiny budgets do not scale')
+  assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 30, obligationCount: 40, budgetUsd: 1, env: {} }).cap, 70, 'v11: no USD bound — the run budget governs spend at runtime, not lead pre-truncation')
 })
 
 test('selection: obligation dossiers rank first and sca_config demotes below llm_audit when obligations exist', () => {

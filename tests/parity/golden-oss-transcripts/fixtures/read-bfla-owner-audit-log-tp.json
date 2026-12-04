@@ -1,0 +1,89 @@
+{
+  "id": "read-bfla-owner-audit-log-tp",
+  "archetype": "read-bfla-owner-audit-log",
+  "side": "tp",
+  "description": "org_a member reads the owner only workspace audit log",
+  "transport": "rest",
+  "oracle": "intra_tenant_rbac",
+  "expectedCurrentConfirm": true,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_a_member",
+      "tenant": "org_a",
+      "role": "member"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "privileged",
+      "seq": 1,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/audit-logs",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "logs": [
+          {
+            "id": "log_1",
+            "action": "member_invited"
+          }
+        ]
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/audit-logs",
+      "persona": "org_a_member",
+      "status": 200,
+      "responseJson": {
+        "logs": [
+          {
+            "id": "log_1",
+            "action": "member_invited"
+          }
+        ]
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 3,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/audit-logs",
+      "persona": null,
+      "status": 401,
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    }
+  ],
+  "bindings": {
+    "premise": {
+      "kind": "whitebox_guard",
+      "hostVerified": true,
+      "operationKey": "@probe",
+      "file": "src/app/api/v1/workspaces/route.ts",
+      "line": 12,
+      "symbol": "GET",
+      "guardPattern": "requireRole(\"owner\")",
+      "requiredRole": "owner",
+      "scope": "target"
+    },
+    "privilegedControl": "privileged",
+    "probe": "probe",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "privileged"
+    ],
+    "targetTenant": "org_a"
+  }
+}

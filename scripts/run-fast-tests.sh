@@ -189,8 +189,9 @@ EXCLUDE_SPECS=(
   "ui-broken|tests/ui/ui-wave2c-resizer-graph.test.ts|pre-existing on main: imports src/**/*.tsx, which node --test cannot load (ERR_UNKNOWN_FILE_EXTENSION); never ran in CI — needs a .tsx loader or a .ts split before enabling"
   "ui-broken|tests/ui/e2e-findings-ux.test.ts|pre-existing on main: 'footer: Copy fix prompt' case fails (12/13 pass); per-case quarantine needs the QUARANTINE.json lease"
 
-  # batch-boundary-slow: Batch-boundary / regression-floor tier (run by scripts/regression-floor.sh)
-  "batch-boundary-slow|tests/v8-seam1-golden-e2e.test.ts|50s golden multi-hop E2E suite (run in scripts/regression-floor.sh)"
+  # golden-e2e-slow: 50s golden multi-hop E2E (run explicitly with `node --test tests/v8-seam1-golden-e2e.test.ts`;
+  # the external benchmark regression floor also drives it against this checkout)
+  "golden-e2e-slow|tests/v8-seam1-golden-e2e.test.ts|50s golden multi-hop E2E suite (run explicitly, never in the fast gate)"
 )
 
 # UI tier members that still live at top level (tier|file|reason): real-Chromium suites that run with
@@ -1157,8 +1158,8 @@ const tStart = Date.now()
 const results = []
 const preferredTmpRoot = process.env.TMPDIR || undefined
 
-// Snapshot benchmarks/results (including gitignored runs/) before fast tests execute so
-// any test that leaks ledger/result files into the real checkout fails the gate immediately (R3-02).
+// Snapshot benchmarks/results (the gitignored local default ledger root of scripts/bench-ledger.ts) before fast
+// tests execute so any test that leaks ledger/result files into the real checkout fails the gate immediately (R3-02).
 function snapshotBenchResultsState() {
   const statusLines = []
   try {

@@ -16,13 +16,13 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { extractPolicyModel, type MissingRoleGuardLead } from '../src/server/discovery/audit/policy-model-extractor.ts'
-import type { InvestigatorAction, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import type { RuntimeServerAction } from '../src/server/v9/probing-helpers.ts'
-import { runShardedAppAudit } from '../src/server/v9/whitebox-app-auditor.ts'
-import { POLICY_LEADS_ENV, promoteDeterministicHypotheses } from '../src/server/v9/whitebox-deterministic-promotion.ts'
-import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline } from '../src/server/v9/whitebox-pipeline.ts'
+import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import type { RuntimeServerAction } from '../src/server/engine/probing-helpers.ts'
+import { runShardedAppAudit } from '../src/server/engine/whitebox-app-auditor.ts'
+import { POLICY_LEADS_ENV, promoteDeterministicHypotheses } from '../src/server/engine/whitebox-deterministic-promotion.ts'
+import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 
-const KIT = join(import.meta.dirname, '..', 'benchmarks', 'mechanism-kit', 'apps')
+const KIT = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins')
 const ORIGIN = 'http://127.0.0.1:4310'
 const PERSONAS = ['anon', 'org_a_owner', 'org_a_member', 'org_b_owner'] as const
 const PLANNER_TOOL = 'submit_whitebox_hypotheses'

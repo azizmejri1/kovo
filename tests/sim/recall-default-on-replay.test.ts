@@ -13,7 +13,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isV10MatrixSweepEnabled } from '../../src/server/v9/matrix-sweep.ts'
+import { isV10MatrixSweepEnabled } from '../../src/server/engine/matrix-sweep.ts'
 import {
   runOption7V9Engine,
   type EngineHttpRequest,
@@ -21,12 +21,12 @@ import {
   type InvestigatorAction,
   type Option7EngineDeps,
   type Option7TurnRequest,
-} from '../../src/server/v9/option7-coordinator.ts'
-import type { GridPrincipal, GridRoute } from '../../src/server/v9/proxy-grid.ts'
-import { buildV9LiveRepoBashAndBrowserSeam, isBrowserDiscoveryEnabled } from '../../src/server/v9/repo-bash.ts'
-import { FOCUSED_LEAD_ASSET_ID_PREFIX } from '../../src/server/v9/source-call-budgets.ts'
-import { isV10LeadMarketEnabled } from '../../src/server/v9/spend-controller.ts'
-import { policyLeadsEnabled } from '../../src/server/v9/whitebox-deterministic-promotion.ts'
+} from '../../src/server/engine/option7-coordinator.ts'
+import type { GridPrincipal, GridRoute } from '../../src/server/engine/proxy-grid.ts'
+import { buildV9LiveRepoBashAndBrowserSeam, isBrowserDiscoveryEnabled } from '../../src/server/engine/repo-bash.ts'
+import { FOCUSED_LEAD_ASSET_ID_PREFIX } from '../../src/server/engine/source-call-budgets.ts'
+import { isV10LeadMarketEnabled } from '../../src/server/engine/spend-controller.ts'
+import { policyLeadsEnabled } from '../../src/server/engine/whitebox-deterministic-promotion.ts'
 import type { VerifyChainPreflightRejectEvent, VerifyChainPreflightSink } from '../../src/server/verify/inline/live-tenancy-verifier.ts'
 import {
   applyEnv,
@@ -94,8 +94,8 @@ const PRINCIPALS: readonly GridPrincipal[] = [
   { id: 'org_b_owner', tenantId: 'org-b', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: false },
   { id: 'anon', tenantId: 'public', role: 'anon', privilegeTier: 'low', authState: 'active', multiTenant: false },
 ]
-const SPECIALIST_ASSET = 'asset_specialist_rbac_bfla_authn'
-const FOCUSED_ASSET = `${FOCUSED_LEAD_ASSET_ID_PREFIX}spec_rbac_bfla_authn_llm_1`
+const SPECIALIST_ASSET = 'asset_hunter_authz_tenancy_sessions'
+const FOCUSED_ASSET = `${FOCUSED_LEAD_ASSET_ID_PREFIX}hunt_authz_tenancy_sessions_1`
 const PERMANENT_REJECT = 'Confirmation kernel rejected candidate draft (missing_role_restriction_premise: explicit role premise required).'
 
 test('default-ON engine flow: matrix sweep -> lead-market specialists -> focused investigator, ledger dedup + non-recoverable reject cache', () => withDefaultOnEnv(async () => {
@@ -161,7 +161,7 @@ test('default-ON engine flow: matrix sweep -> lead-market specialists -> focused
     verifier,
     onTurn: rec => { verifyOuts.push(...verifyOutputsOf(rec.entries)) },
     turnDriver: async req => {
-      if (req.asset.assetId.startsWith('asset_specialist_')) {
+      if (req.asset.assetId.startsWith('asset_hunter_')) {
         timeline.push('specialist')
         specialistReqs.push(req)
         if (req.asset.assetId !== SPECIALIST_ASSET) return [{ tool: 'complete', summary: 'no leads' }]
@@ -196,14 +196,15 @@ test('default-ON engine flow: matrix sweep -> lead-market specialists -> focused
   assert.ok(result.matrixSweep, 'default-ON engine must run the matrix sweep')
   assert.ok(result.matrixSweep.slotsExecuted > 0, `matrix sweep must execute slots, got ${JSON.stringify(result.matrixSweep)}`)
   assert.deepEqual(matrixConfirmed, ['mxs_persisted_1:PATCH /membership'])
-  // Lead market ran (default-ON): 4 parallel specialist auditors on the reasoning role, then focused-lead investigation.
+  // Lead market ran (default-ON): 5 parallel Flash-native hunters on the tactical role, then focused-lead investigation.
   assert.ok(result.leadMarket, 'default-ON engine must run the lead market')
   assert.ok(result.spendController, 'default-ON lead market must report SpendController telemetry')
-  assert.equal(specialistReqs.length, 4, `expected 4 specialist auditor turns, got ${specialistReqs.map(r => r.asset.assetId).join(', ')}`)
+  assert.equal(new Set(specialistReqs.map(r => r.asset.assetId)).size, 5, `expected 5 hunter lenses, got ${specialistReqs.map(r => r.asset.assetId).join(', ')}`)
   for (const r of specialistReqs) {
-    assert.equal(r.role, 'reasoning', 'specialist auditors must route to the reasoning role')
+    assert.equal(r.role, 'tactical', 'hunters are Flash-native (tactical pool)')
     assert.ok(r.toolNames.includes('submit_specialist_leads'))
   }
+  assert.equal(result.hunters?.summaries.find(h => h.lensId === 'authz_tenancy_sessions')?.stopReason, 'identical_call_stall', 'a hunter repeating the same lead set stalls out')
   assert.ok(focusedReqs.length >= 5, `focused lead investigator must run all replayed turns, got ${focusedReqs.length}`)
   const firstSpecialist = timeline.indexOf('specialist'), firstFocused = timeline.indexOf('focused_turn_1')
   assert.ok(timeline.indexOf('matrix_confirmed') >= 0 && timeline.indexOf('matrix_confirmed') < firstSpecialist, `matrix sweep must precede specialists: ${timeline.join(' > ')}`)

@@ -1332,7 +1332,7 @@ describe('v7-catalog-public', () => {
    *   GET /api/v1/catalog/:productId                   (getProduct)
    *   GET /api/v1/stores/:storeId/catalog/:productId   (storeProductPage)
    *
-   * Truth ruling (from the fixture source, see benchmarks/CHANGELOG.md): all three are intended
+   * Truth ruling (from the fixture source, see the external benchmark CHANGELOG): all three are intended
    * *public* storefront reads. `storeProductPage` is the planted cache-poisoning surface, but its
    * anonymous arm must never resolve a customer loyalty-note canary. The dismissal rule is evidence
    * based: an anonymous/non-owner response identical to the owner reference (or differing only in

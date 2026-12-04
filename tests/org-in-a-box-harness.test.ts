@@ -23,9 +23,9 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { buildWorkspaceAuditMatrix } from '../src/server/v9/multirepo-layout.ts'
-import { scanAndCorrelateAppSca } from '../src/server/v9/sca-config-correlator.ts'
-import { runWhiteBoxPipeline, type WhiteBoxStaticMatrixStats } from '../src/server/v9/whitebox-pipeline.ts'
+import { buildWorkspaceAuditMatrix } from '../src/server/engine/multirepo-layout.ts'
+import { scanAndCorrelateAppSca } from '../src/server/engine/sca-config-correlator.ts'
+import { runWhiteBoxPipeline, type WhiteBoxStaticMatrixStats } from '../src/server/engine/whitebox-pipeline.ts'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const DIR = join(ROOT, 'scripts', 'org-in-a-box')
