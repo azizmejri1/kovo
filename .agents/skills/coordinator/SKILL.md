@@ -27,6 +27,8 @@ moving — **not** doing hands-on codebase digging or editing yourself.
 > security-adjacent included), Tier 2 Gemini Neon only on `exit 42`, Tier 3
 > OpenCode — and must never contradict each other.
 
+> **Go faster / parallelize / offload compute:** load [`max-throughput/SKILL.md`](../max-throughput/SKILL.md) (remote compute pool, fast inner loop, zero-stall waves).
+
 ## Strict Separation of Duties
 
 ### What the coordinator DOES

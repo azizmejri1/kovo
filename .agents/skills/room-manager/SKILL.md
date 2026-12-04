@@ -280,6 +280,8 @@ Moved verbatim from `AGENTS.md` (which `agy` truncates near ~24 KB; `scripts/che
 caps it at 22 KB). These rules bind the room host / coordinator running a multi-stream batch; workers
 only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.md`.
 
+**Max throughput:** when the operator asks to go faster, parallelize, or offload compute, load [`max-throughput/SKILL.md`](../max-throughput/SKILL.md) (remote compute pool, 20× inner loop, zero-stall waves).
+
 ### Hill-climb consultation & push cadence
 
 1. **Consult after every major threshold AND at least hourly.** Thresholds: a recall move of ≥5 percentage points on any suite, a class milestone flip, a capability/release gate status change, or a merged stream that changes the funnel, precision, or worker reliability. While a batch is in flight, also check in at least once an hour even without a threshold. Load the `hillclimb-consult` skill and use its helper (`scripts/consult.sh`); the operator's review pane is `0:2.1` when it is running `agy`, otherwise discover the `agy` pane.
