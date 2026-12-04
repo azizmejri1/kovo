@@ -12,7 +12,7 @@
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { CredentialProvenanceStore } from '../../core/auth/credential-provenance.ts'
-import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
+import { HostFactLog, resolveCanonicalArm, type HostExchangeFact } from '../../host-fact-log.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { createKernel, type BoundKernel, type HostCanaryMintRecord, type IntraTenantRolePremise } from '../../kernel/index.ts'
 import type { ImpactStep } from '../../oracle-invariants.ts'
@@ -96,6 +96,7 @@ export type MissingFactSlot =
   | 'preflight_replay'
   | 'oast_callback'
   | 'browser_execution_witness'
+  | 'successful_probe'
 
 export interface AdjudicateTranscriptInput {
   readonly bugClass?: AdjudicatorBugClass
@@ -189,6 +190,7 @@ const MISSING_FACT_BY_CODE: Readonly<Record<string, MissingFactSlot>> = Object.f
   state_transition_binding: 'state_transition_control',
   economic_conservation: 'economic_conservation_readback',
   attacker_provenance: 'attacker_provenance_control',
+  probe_not_ok_or_empty_data: 'successful_probe',
 })
 
 const MISSING_FACT_RECOVERY: Readonly<Record<MissingFactSlot, string>> = Object.freeze({
@@ -208,6 +210,7 @@ const MISSING_FACT_RECOVERY: Readonly<Record<MissingFactSlot, string>> = Object.
   preflight_replay: 'Next step: ensure the required capability token (cap:capN), prerequisite write/state-change, or HMAC signature (hmac_sign) is applied cleanly in sequence on a fresh resource, then re-verify.',
   oast_callback: 'Next step: inject a host-minted canary URL/DNS host into the outbound sink and confirm the callback arrived before adjudicating.',
   browser_execution_witness: 'Next step: navigate to the rendering page via ctx.browser(...) and verify the injected sentinel executes in the DOM.',
+  successful_probe: 'Next step: the attacker probe was denied or returned no protected data, so this boundary held for that persona/object — probe a different object, operation, or persona pair instead of resubmitting the same reproducer.',
 })
 
 /** Extract a leading machine token (`foo_bar: ...`) or normalized code from structured oracle rejection reasons. */
@@ -404,6 +407,21 @@ function factCarriesToken(fact: HostExchangeFact, token: string): boolean {
   return Object.values(fact.requestHeaders).some(v => typeof v === 'string' && v.includes(token))
 }
 
+/** Single shared vuln-class-hint -> adjudicator bug-class classifier (`null` when the hint names no class). */
+export function bugClassFromVulnClassHint(vulnClassHint: string | null | undefined): Exclude<AdjudicatorBugClass, 'auto'> | null {
+  const hint = norm(vulnClassHint)
+  if (!hint) return null
+  if (hint.includes('ssrf') || hint.includes('xxe') || hint.includes('oob') || hint.includes('oast')) return 'ssrf_oast'
+  if (hint.includes('xss') || hint.includes('dom') || hint.includes('markup')) return 'xss_dom'
+  if (hint.includes('redirect')) return 'open_redirect'
+  if (hint.includes('race') || hint.includes('economic') || hint.includes('double_spend') || hint.includes('conservation')) return 'race_state'
+  if (hint.includes('sqli') || hint.includes('ssti') || hint.includes('cmdi') || hint.includes('traversal') || hint.includes('lfi') || hint.includes('injection')) return 'injection_file_read'
+  if (hint.includes('missing_auth') || hint.includes('unauth')) return 'authz_anon'
+  if (hint.includes('bfla') || hint.includes('rbac') || hint.includes('privilege')) return 'authz_rbac'
+  if (hint.includes('tenant') || hint.includes('bola') || hint.includes('idor')) return 'authz_tenancy'
+  return null
+}
+
 function inferClassFromTranscript(
   factLog: HostFactLog,
   exchanges: readonly RecordedRequestExchange[],
@@ -413,17 +431,8 @@ function inferClassFromTranscript(
   if (input.bugClass && input.bugClass !== 'auto') return input.bugClass
   if (input.oracleHint === 'tenancy_canary') return 'authz_tenancy'
   if (input.oracleHint === 'intra_tenant_rbac_bfla') return 'authz_rbac'
-  const hint = norm(input.vulnClassHint)
-  if (hint) {
-    if (hint.includes('ssrf') || hint.includes('xxe') || hint.includes('oob') || hint.includes('oast')) return 'ssrf_oast'
-    if (hint.includes('xss') || hint.includes('dom') || hint.includes('markup')) return 'xss_dom'
-    if (hint.includes('redirect')) return 'open_redirect'
-    if (hint.includes('race') || hint.includes('economic') || hint.includes('double_spend') || hint.includes('conservation')) return 'race_state'
-    if (hint.includes('sqli') || hint.includes('ssti') || hint.includes('cmdi') || hint.includes('traversal') || hint.includes('lfi') || hint.includes('injection')) return 'injection_file_read'
-    if (hint.includes('missing_auth') || hint.includes('unauth')) return 'authz_anon'
-    if (hint.includes('bfla') || hint.includes('rbac') || hint.includes('privilege')) return 'authz_rbac'
-    if (hint.includes('tenant') || hint.includes('bola') || hint.includes('idor')) return 'authz_tenancy'
-  }
+  const hinted = bugClassFromVulnClassHint(input.vulnClassHint)
+  if (hinted) return hinted
   if (factLog.listOobEvents().some(e => e.delivered && Boolean(e.token))) return 'ssrf_oast'
   if (factLog.listBrowserTraces().some(t => (t.sinks ?? []).length > 0)) return 'xss_dom'
   const ordered = factLog.orderedExchanges()
@@ -453,7 +462,12 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   const { exchanges, personas } = enrichRecordedExchangesWithProvenance(baseExchanges, input.credentialProvenance, input.personas)
   const factLog = hydratedFactLog ?? buildFactLogFromRecordedExchanges(exchanges, personas, input.policyContext?.signingKey)
   const ordered = factLog.orderedExchanges()
-  const termFact = (input.terminalExchangeId ? factLog.getExchange(input.terminalExchangeId) : undefined) ?? ordered[ordered.length - 1]
+  // Default terminal = the LAST host-recorded probe-arm exchange (unlabeled exchanges default to `probe`), so a
+  // reproducer that closes with a trailing anon/denied control still adjudicates its real attacker probe.
+  const termFact = (input.terminalExchangeId ? factLog.getExchange(input.terminalExchangeId) : undefined)
+    ?? [...ordered].reverse().find(f => resolveCanonicalArm(f.sessionRole, f.arm) === 'probe')
+    ?? ordered[ordered.length - 1]
+  const terminalExchangeId = input.terminalExchangeId ?? termFact?.exchangeId
   const decodedTerm = termFact
     ? decodeProtocolRequest({ origin: termFact.origin, method: termFact.method, path: termFact.pathAndQuery, headers: termFact.requestHeaders, ...(termFact.rawRequestBody !== null ? { body: termFact.rawRequestBody } : {}) })
     : null
@@ -461,7 +475,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   const operationKey = decodedTerm?.operationKey ?? null
   const policy: TerminalOraclePolicyContext = input.policyContext ?? {}
 
-  const bugClass = inferClassFromTranscript(factLog, exchanges, personas, input)
+  const bugClass = inferClassFromTranscript(factLog, exchanges, personas, { ...input, ...(terminalExchangeId ? { terminalExchangeId } : {}) })
 
   // 1) Cross-tenant / Intra-tenant RBAC across ALL 6 protocols (REST, GraphQL, tRPC, Next-Action, JSON-RPC, WS/form)
   if (bugClass === 'authz_tenancy' || bugClass === 'authz_rbac') {
@@ -471,7 +485,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
       ...(input.mode ? { mode: input.mode } : {}),
       recordedExchanges: exchanges,
       personas,
-      ...(input.terminalExchangeId ? { terminalExchangeId: input.terminalExchangeId } : {}),
+      ...(terminalExchangeId ? { terminalExchangeId } : {}),
       ...(input.ownerExchangeId ? { ownerExchangeId: input.ownerExchangeId } : {}),
       ...(input.controlExchangeId ? { controlExchangeId: input.controlExchangeId } : {}),
       ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}),
