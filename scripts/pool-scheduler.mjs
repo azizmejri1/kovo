@@ -39,15 +39,22 @@
  */
 
 import { execFile, spawn } from 'node:child_process'
-import { accessSync, constants as fsConstants, existsSync, readFileSync } from 'node:fs'
-import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os'
+import { randomBytes } from 'node:crypto'
+import { accessSync, constants as fsConstants, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 export const USAGE_EXIT_CODE = 2
 export const WAIT_EXIT_CODE = 3
+export const REMOTE_UNREACHABLE_EXIT_CODE = 75
 export const MIN_HEADROOM = 0.15
 export const DEFAULT_SSH_TIMEOUT_MS = 3000
+export const REMOTE_PATH_PREFIX = '$HOME/.local/bin:$HOME/.local/share/mise/shims'
+export const DEFAULT_REMOTE_REPO_DIR = '~/guardian-lab/repo'
+export const DEFAULT_GATE_CMD = 'bash scripts/worker-gate.sh'
+const REMOTE_OUT_SHA_MARKER = '__KOVO_REMOTE_OUT_SHA__='
+const REMOTE_PREFLIGHT_MARKER = '__KOVO_PREFLIGHT__='
 /** Remote probe hard kill = ssh timeout + this grace (ConnectTimeout only bounds the TCP connect). */
 export const SSH_KILL_GRACE_MS = 2000
 /** A job's predicted cost counts in full until load1 / MemAvailable catch up with it ... */
@@ -86,6 +93,47 @@ export const DEFAULT_POOL = Object.freeze([
 export class PoolConfigError extends Error {}
 
 const NODE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
+const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i
+const GIT_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
+const REMOTE_DIR_RE = /^(?:~\/|\/)[A-Za-z0-9._/@+-]+(?:\/[A-Za-z0-9._/@+-]+)*$/
+
+export function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`
+}
+
+export function validateRemoteRepoDir(dir) {
+  if (typeof dir !== 'string' || !REMOTE_DIR_RE.test(dir) || dir.split('/').includes('..')) {
+    throw new PoolConfigError(`invalid remote repo dir ${JSON.stringify(dir)} (must start with ~/ or / with safe path characters)`)
+  }
+  return dir
+}
+
+export function remotePathExpr(dir) {
+  const valid = validateRemoteRepoDir(dir)
+  return valid.startsWith('~/') ? `"$HOME"/${shellQuote(valid.slice(2))}` : shellQuote(valid)
+}
+
+export function validateBranchName(branch) {
+  if (
+    typeof branch !== 'string' ||
+    !GIT_BRANCH_RE.test(branch) ||
+    branch.includes('..') ||
+    branch.includes('//') ||
+    branch.endsWith('/') ||
+    branch.endsWith('.lock') ||
+    branch.startsWith('-')
+  ) {
+    throw new PoolConfigError(`invalid git branch name ${JSON.stringify(branch)}`)
+  }
+  return branch
+}
+
+export function validateSha(sha, label = 'sha') {
+  if (typeof sha !== 'string' || !GIT_SHA_RE.test(sha)) {
+    throw new PoolConfigError(`invalid ${label} ${JSON.stringify(sha)}`)
+  }
+  return sha
+}
 
 function normalizeNode(entry, i) {
   const raw = typeof entry === 'string' ? { name: entry.trim() } : entry
@@ -105,6 +153,7 @@ function normalizeNode(entry, i) {
   if (ram !== undefined && !(typeof ram === 'number' && ram >= 0)) {
     throw new PoolConfigError(`compute pool node "${raw.name}": reserveRamGb must be >= 0`)
   }
+  const repoDir = !local && raw.repoDir !== undefined ? validateRemoteRepoDir(raw.repoDir) : undefined
   return {
     name: raw.name,
     local,
@@ -112,6 +161,7 @@ function normalizeNode(entry, i) {
     interactive: typeof raw.interactive === 'boolean' ? raw.interactive : local,
     ...(ratio !== undefined ? { reserveCoresRatio: ratio } : {}),
     ...(ram !== undefined ? { reserveRamGb: ram } : {}),
+    ...(repoDir ? { repoDir } : {}),
   }
 }
 
@@ -246,6 +296,7 @@ export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
  */
 export const REMOTE_PROBE_SCRIPT = [
   'KOVO_POOL_PROBE=1',
+  `PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH`,
   'read l1 l5 _r < /proc/loadavg',
   'n=$(nproc)',
   "t=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)",
@@ -277,7 +328,7 @@ export function parseRemoteProbe(stdout) {
 }
 
 /** Run ssh with a hard timeout. Resolves { code, stdout, error } and never rejects. */
-export function sshExec(host, script, { sshTimeoutMs = DEFAULT_SSH_TIMEOUT_MS } = {}) {
+export function sshExec(host, script, { sshTimeoutMs = DEFAULT_SSH_TIMEOUT_MS, sshBin = process.env.KOVO_SSH_BIN || 'ssh' } = {}) {
   return new Promise((r) => {
     if (!NODE_NAME_RE.test(host)) {
       r({ code: null, stdout: '', error: 'invalid_host' })
@@ -286,7 +337,7 @@ export function sshExec(host, script, { sshTimeoutMs = DEFAULT_SSH_TIMEOUT_MS } 
     const connectSec = String(Math.max(1, Math.ceil(sshTimeoutMs / 1000)))
     let child
     try {
-      child = spawn('ssh', ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', host, script], { stdio: ['ignore', 'pipe', 'ignore'] })
+      child = spawn(sshBin, ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', host, script], { stdio: ['ignore', 'pipe', 'ignore'] })
     } catch (err) {
       r({ code: null, stdout: '', error: err?.code ?? 'spawn_failed' })
       return
@@ -444,21 +495,745 @@ export function inflightLoad(entries, { now = Date.now(), rampMs, residual } = {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Remote git-bundle execution (runRemoteGate + runRemoteJob)
+// ---------------------------------------------------------------------------------------------
+
+function execFilePromise(cmd, args, { cwd, env, timeoutMs } = {}) {
+  return new Promise((r) => {
+    execFile(cmd, args, { cwd, env, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (!err) {
+        r({ code: 0, stdout: stdout ?? '', stderr: stderr ?? '' })
+        return
+      }
+      const code = typeof err.code === 'number' ? err.code : null
+      r({ code, stdout: stdout ?? '', stderr: stderr ?? '', error: err.killed ? 'timeout' : String(err.code ?? err.message) })
+    })
+  })
+}
+
+function spawnStreamingPromise(cmd, args, { cwd, env, stdout, stderr, onStderrLine } = {}) {
+  return new Promise((r) => {
+    let child
+    try {
+      child = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      r({ code: null, error: err?.code ?? 'spawn_failed' })
+      return
+    }
+    let errBuf = ''
+    child.stdout?.on('data', (chunk) => stdout?.write?.(chunk))
+    child.stderr?.on('data', (chunk) => {
+      if (!onStderrLine) {
+        stderr?.write?.(chunk)
+        return
+      }
+      errBuf += chunk.toString('utf8')
+      let nl
+      while ((nl = errBuf.indexOf('\n')) !== -1) {
+        const line = errBuf.slice(0, nl)
+        errBuf = errBuf.slice(nl + 1)
+        if (!onStderrLine(line)) stderr?.write?.(`${line}\n`)
+      }
+    })
+    child.on('error', (err) => r({ code: null, error: err?.code ?? 'spawn_failed' }))
+    child.on('close', (code, sig) => {
+      if (onStderrLine && errBuf) {
+        if (!onStderrLine(errBuf)) stderr?.write?.(errBuf)
+      }
+      const exitCode = typeof code === 'number' ? code : 128 + (sig === 'SIGKILL' ? 9 : sig === 'SIGINT' ? 2 : 15)
+      r({ code: exitCode, error: exitCode === 0 ? undefined : `exit_${exitCode}` })
+    })
+  })
+}
+
+/** Build the remote preflight POSIX sh script (checks repo + existing commits + allocates 0700 temp dir). */
+export function buildRemotePreflightScript({ remoteRepoDir = DEFAULT_REMOTE_REPO_DIR, sha, baseSha } = {}) {
+  const repoExpr = remotePathExpr(remoteRepoDir)
+  const validSha = validateSha(sha, 'sha')
+  const validBase = baseSha ? validateSha(baseSha, 'baseSha') : null
+  return [
+    `PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH`,
+    `R=${repoExpr}`,
+    `if [ ! -d "$R/.git" ] && [ ! -f "$R/.git" ]; then echo ${shellQuote(`${REMOTE_PREFLIGHT_MARKER}NO_REPO`)}; exit 0; fi`,
+    `hs=0; git -C "$R" cat-file -e ${shellQuote(`${validSha}^{commit}`)} 2>/dev/null && hs=1`,
+    validBase
+      ? `hb=0; git -C "$R" cat-file -e ${shellQuote(`${validBase}^{commit}`)} 2>/dev/null && hb=1`
+      : 'hb=0',
+    'rh=$(git -C "$R" rev-parse --verify HEAD 2>/dev/null || echo none)',
+    'td=$(mktemp -d "${TMPDIR:-/tmp}/kovo-remote-XXXXXX") && chmod 700 "$td"',
+    `echo "${REMOTE_PREFLIGHT_MARKER}OK $hs $hb $rh $td"`,
+  ].join('; ')
+}
+
+const REMOTE_TMP_RE = /^\/[A-Za-z0-9._/@+-]+(?:\/[A-Za-z0-9._/@+-]+)*$/
+
+/** Parse stdout from buildRemotePreflightScript(). */
+export function parseRemotePreflight(stdout) {
+  const lines = String(stdout ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  const line = [...lines].reverse().find((l) => l.startsWith(REMOTE_PREFLIGHT_MARKER))
+  if (!line) return null
+  const payload = line.slice(REMOTE_PREFLIGHT_MARKER.length).trim()
+  if (payload === 'NO_REPO') return { ok: false, noRepo: true }
+  const parts = payload.split(/\s+/)
+  if (parts[0] !== 'OK' || parts.length < 5) return null
+  const hasSha = parts[1] === '1'
+  const hasBase = parts[2] === '1'
+  const remoteHead = GIT_SHA_RE.test(parts[3]) ? parts[3] : null
+  const remoteTmp = parts[4]
+  if (!REMOTE_TMP_RE.test(remoteTmp) || remoteTmp.split('/').includes('..')) return null
+  return { ok: true, noRepo: false, hasSha, hasBase, remoteHead, remoteTmp }
+}
+
+/** Build the POSIX sh script that unpacks a bundle (if transferred) and runs worker-gate in an isolated worktree. */
+export function buildRemoteGateScript({
+  remoteRepoDir = DEFAULT_REMOTE_REPO_DIR,
+  remoteTmp,
+  runId,
+  sha,
+  baseSha,
+  baseRef = 'main',
+  gateCmd = DEFAULT_GATE_CMD,
+  forceFullGate = false,
+  hasBundle = true,
+  hasBaseRef = false,
+} = {}) {
+  const repoExpr = remotePathExpr(remoteRepoDir)
+  const validSha = validateSha(sha, 'sha')
+  const validBase = baseSha ? validateSha(baseSha, 'baseSha') : ''
+  if (!REMOTE_TMP_RE.test(remoteTmp)) throw new PoolConfigError(`invalid remoteTmp ${JSON.stringify(remoteTmp)}`)
+  const transferRef = `refs/kovo-transfer/${runId}`
+  const baseTransferRef = `refs/kovo-transfer/${runId}-base`
+  const lines = [
+    'set -eu',
+    `PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH`,
+    `REMOTE_REPO=${repoExpr}`,
+    `REMOTE_TMP=${shellQuote(remoteTmp)}`,
+    'WT="$REMOTE_TMP/wt"',
+    `SHA=${shellQuote(validSha)}`,
+    `BASE_SHA=${shellQuote(validBase)}`,
+    'cleanup() {',
+    '  rc=$?',
+    '  git -C "$REMOTE_REPO" worktree remove --force "$WT" >/dev/null 2>&1 || rm -rf "$WT" >/dev/null 2>&1 || true',
+    '  git -C "$REMOTE_REPO" worktree prune >/dev/null 2>&1 || true',
+    `  git -C "$REMOTE_REPO" update-ref -d ${shellQuote(transferRef)} >/dev/null 2>&1 || true`,
+    `  git -C "$REMOTE_REPO" update-ref -d ${shellQuote(baseTransferRef)} >/dev/null 2>&1 || true`,
+    '  rm -rf "$REMOTE_TMP" >/dev/null 2>&1 || true',
+    '  exit "$rc"',
+    '}',
+    'trap cleanup EXIT',
+  ]
+  if (hasBundle) {
+    const refspecs = [shellQuote(`+${transferRef}:${transferRef}`)]
+    if (hasBaseRef) refspecs.push(shellQuote(`+${baseTransferRef}:${baseTransferRef}`))
+    lines.push(`git -C "$REMOTE_REPO" fetch --quiet --no-tags --force "$REMOTE_TMP/in.bundle" ${refspecs.join(' ')}`)
+  }
+  lines.push(
+    'git -C "$REMOTE_REPO" worktree add --quiet --detach "$WT" "$SHA"',
+    'if [ -e "$REMOTE_REPO/node_modules" ] && [ ! -e "$WT/node_modules" ] && [ ! -L "$WT/node_modules" ]; then ln -s "$REMOTE_REPO/node_modules" "$WT/node_modules"; fi',
+    'if [ -e "$REMOTE_REPO/worker/node_modules" ] && [ -d "$WT/worker" ] && [ ! -e "$WT/worker/node_modules" ] && [ ! -L "$WT/worker/node_modules" ]; then ln -s "$REMOTE_REPO/worker/node_modules" "$WT/worker/node_modules"; fi',
+    'if [ -f "$REMOTE_REPO/build/server/server.js" ] && [ -d "$REMOTE_REPO/build/client" ] && [ ! -e "$WT/build" ] && [ ! -L "$WT/build" ]; then',
+    '  if [ -z "$BASE_SHA" ] || [ "$SHA" = "$BASE_SHA" ] || ! git -C "$WT" diff --name-only "$BASE_SHA..$SHA" | grep -Eq \'^src/(components|routes|styles|root\\.tsx|app\\.css|entry\\.|findings-view)|^(vite|react-router|tsconfig)\\.config|^package\\.json\'; then',
+    '    ln -s "$REMOTE_REPO/build" "$WT/build"',
+    '  fi',
+    'fi',
+    'cd "$WT"',
+    ...(validBase ? [`export KOVO_CONTRACT_BASE=${shellQuote(validBase)}`, `export KOVO_GATE_BASE_REF=${shellQuote(validBase)}`] : []),
+    `export KOVO_MERGE_STREAM_BASE=${shellQuote(baseRef)}`,
+    ...(forceFullGate ? ['export KOVO_GATE_FULL=1'] : []),
+    `bash -c ${shellQuote(gateCmd)}`,
+  )
+  return lines.join('\n')
+}
+
+/** Build the POSIX sh script that runs a job in an isolated remote worktree and bundles any new commits on exit 0. */
+export function buildRemoteJobScript({
+  remoteRepoDir = DEFAULT_REMOTE_REPO_DIR,
+  remoteTmp,
+  runId,
+  baseSha,
+  branch,
+  cmd,
+  hasBundle = true,
+  poolEnv = {},
+} = {}) {
+  const repoExpr = remotePathExpr(remoteRepoDir)
+  const validBase = validateSha(baseSha, 'baseSha')
+  const validBranch = branch ? validateBranchName(branch) : ''
+  if (!REMOTE_TMP_RE.test(remoteTmp)) throw new PoolConfigError(`invalid remoteTmp ${JSON.stringify(remoteTmp)}`)
+  if (typeof cmd !== 'string' || !cmd.trim()) throw new PoolConfigError('remote job cmd must be non-empty')
+  const transferRef = `refs/kovo-transfer/${runId}`
+  const outRef = `refs/kovo-out/${runId}`
+  const jobBranch = `kovo-job-${runId}`
+  const envExports = Object.entries(poolEnv)
+    .filter(([k]) => /^[A-Z_][A-Z0-9_]*$/.test(k))
+    .map(([k, v]) => `export ${k}=${shellQuote(v)}`)
+  const lines = [
+    'set -eu',
+    `PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH`,
+    `REMOTE_REPO=${repoExpr}`,
+    `REMOTE_TMP=${shellQuote(remoteTmp)}`,
+    'WT="$REMOTE_TMP/wt"',
+    `BASE_SHA=${shellQuote(validBase)}`,
+    `TARGET_BRANCH=${shellQuote(validBranch)}`,
+    'KEEP_TMP=0',
+    'cleanup() {',
+    '  rc=$?',
+    '  git -C "$REMOTE_REPO" worktree remove --force "$WT" >/dev/null 2>&1 || rm -rf "$WT" >/dev/null 2>&1 || true',
+    '  git -C "$REMOTE_REPO" worktree prune >/dev/null 2>&1 || true',
+    `  git -C "$REMOTE_REPO" branch -D ${shellQuote(jobBranch)} >/dev/null 2>&1 || true`,
+    `  git -C "$REMOTE_REPO" update-ref -d ${shellQuote(transferRef)} >/dev/null 2>&1 || true`,
+    `  git -C "$REMOTE_REPO" update-ref -d ${shellQuote(outRef)} >/dev/null 2>&1 || true`,
+    '  rm -f "$REMOTE_TMP/in.bundle" >/dev/null 2>&1 || true',
+    '  if [ "$KEEP_TMP" != "1" ]; then rm -rf "$REMOTE_TMP" >/dev/null 2>&1 || true; fi',
+    '  exit "$rc"',
+    '}',
+    'trap cleanup EXIT',
+  ]
+  if (hasBundle) {
+    lines.push(`git -C "$REMOTE_REPO" fetch --quiet --no-tags --force "$REMOTE_TMP/in.bundle" ${shellQuote(`+${transferRef}:${transferRef}`)}`)
+  }
+  lines.push(
+    `git -C "$REMOTE_REPO" worktree add --quiet -B ${shellQuote(jobBranch)} "$WT" "$BASE_SHA"`,
+    'if [ -e "$REMOTE_REPO/node_modules" ] && [ ! -e "$WT/node_modules" ] && [ ! -L "$WT/node_modules" ]; then ln -s "$REMOTE_REPO/node_modules" "$WT/node_modules"; fi',
+    'if [ -e "$REMOTE_REPO/worker/node_modules" ] && [ -d "$WT/worker" ] && [ ! -e "$WT/worker/node_modules" ] && [ ! -L "$WT/worker/node_modules" ]; then ln -s "$REMOTE_REPO/worker/node_modules" "$WT/worker/node_modules"; fi',
+    ...envExports,
+    ...(validBranch ? [`export KOVO_REMOTE_BRANCH=${shellQuote(validBranch)}`] : []),
+    'set +e',
+    `(cd "$WT" && bash -c ${shellQuote(cmd)})`,
+    'cmd_rc=$?',
+    'set -e',
+    'if [ "$cmd_rc" -ne 0 ]; then exit "$cmd_rc"; fi',
+    'OUT_SHA=""',
+    'HEAD_SHA=$(git -C "$WT" rev-parse HEAD)',
+    'if [ "$HEAD_SHA" != "$BASE_SHA" ]; then',
+    '  OUT_SHA="$HEAD_SHA"',
+    'elif [ -n "$TARGET_BRANCH" ]; then',
+    '  BR_SHA=$(git -C "$REMOTE_REPO" rev-parse --verify "refs/heads/${TARGET_BRANCH}^{commit}" 2>/dev/null || true)',
+    '  if [ -n "$BR_SHA" ] && [ "$BR_SHA" != "$BASE_SHA" ]; then OUT_SHA="$BR_SHA"; fi',
+    'fi',
+    'if [ -n "$OUT_SHA" ]; then',
+    `  git -C "$REMOTE_REPO" update-ref ${shellQuote(outRef)} "$OUT_SHA"`,
+    '  if git -C "$REMOTE_REPO" merge-base --is-ancestor "$BASE_SHA" "$OUT_SHA" 2>/dev/null; then',
+    `    git -C "$REMOTE_REPO" bundle create "$REMOTE_TMP/out.bundle" "^$BASE_SHA" ${shellQuote(outRef)} >/dev/null 2>&1`,
+    '  else',
+    `    git -C "$REMOTE_REPO" bundle create "$REMOTE_TMP/out.bundle" ${shellQuote(outRef)} >/dev/null 2>&1`,
+    '  fi',
+    '  KEEP_TMP=1',
+    `  printf '%s%s\\n' ${shellQuote(REMOTE_OUT_SHA_MARKER)} "$OUT_SHA" >&2`,
+    'fi',
+  )
+  return lines.join('\n')
+}
+
+async function prepareAndShipBundle({
+  host,
+  repoDir,
+  sha,
+  baseSha,
+  preflight,
+  runId,
+  localTmp,
+  sshTimeoutMs,
+  sshBin,
+  scpBin,
+  execCmd,
+  env,
+}) {
+  const needSha = !preflight.hasSha
+  const needBase = Boolean(baseSha && baseSha !== sha && !preflight.hasBase)
+  if (!needSha && !needBase) return { hasBundle: false, hasBaseRef: false, bundleMode: 'none' }
+
+  const transferRef = `refs/kovo-transfer/${runId}`
+  const baseTransferRef = `refs/kovo-transfer/${runId}-base`
+  const bundlePath = join(localTmp, 'in.bundle')
+  const createdRefs = []
+  try {
+    const upd = await execCmd('git', ['-C', repoDir, 'update-ref', transferRef, sha], { env })
+    if (upd.code !== 0) return { error: 'bundle_failed', detail: upd.stderr || upd.error }
+    createdRefs.push(transferRef)
+
+    let includeBaseRef = false
+    if (needBase) {
+      const anc = await execCmd('git', ['-C', repoDir, 'merge-base', '--is-ancestor', baseSha, sha], { env })
+      if (anc.code !== 0) {
+        const ub = await execCmd('git', ['-C', repoDir, 'update-ref', baseTransferRef, baseSha], { env })
+        if (ub.code !== 0) return { error: 'bundle_failed', detail: ub.stderr || ub.error }
+        createdRefs.push(baseTransferRef)
+        includeBaseRef = true
+      }
+    }
+
+    let prereq = null
+    if (baseSha && baseSha !== sha && preflight.hasBase) {
+      const anc = await execCmd('git', ['-C', repoDir, 'merge-base', '--is-ancestor', baseSha, sha], { env })
+      if (anc.code === 0) prereq = baseSha
+    }
+    if (!prereq && preflight.remoteHead && preflight.remoteHead !== sha) {
+      const hasLocal = await execCmd('git', ['-C', repoDir, 'cat-file', '-e', `${preflight.remoteHead}^{commit}`], { env })
+      if (hasLocal.code === 0) {
+        const ancSha = await execCmd('git', ['-C', repoDir, 'merge-base', '--is-ancestor', preflight.remoteHead, sha], { env })
+        let baseOk = true
+        if (needBase) {
+          const ancBase = await execCmd('git', ['-C', repoDir, 'merge-base', '--is-ancestor', preflight.remoteHead, baseSha], { env })
+          baseOk = ancBase.code === 0
+        }
+        if (ancSha.code === 0 && baseOk) prereq = preflight.remoteHead
+      }
+    }
+
+    const bundleArgs = ['-C', repoDir, 'bundle', 'create', bundlePath]
+    if (prereq) bundleArgs.push(`^${prereq}`)
+    bundleArgs.push(transferRef)
+    if (includeBaseRef) bundleArgs.push(baseTransferRef)
+    const bRes = await execCmd('git', bundleArgs, { env })
+    if (bRes.code !== 0) return { error: 'bundle_failed', detail: bRes.stderr || bRes.error }
+
+    const connectSec = String(Math.max(1, Math.ceil(sshTimeoutMs / 1000)))
+    const scpRes = await execCmd(
+      scpBin,
+      ['-q', '-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', bundlePath, `${host}:${preflight.remoteTmp}/in.bundle`],
+      { env },
+    )
+    if (scpRes.code !== 0) {
+      await execCmd(
+        sshBin,
+        ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', host, `rm -rf ${shellQuote(preflight.remoteTmp)}`],
+        { env, timeoutMs: sshTimeoutMs + SSH_KILL_GRACE_MS },
+      )
+      return { error: 'scp_failed', detail: scpRes.stderr || scpRes.error }
+    }
+    return { hasBundle: true, hasBaseRef: includeBaseRef, bundleMode: prereq ? 'incremental' : 'full' }
+  } finally {
+    for (const ref of createdRefs) {
+      await execCmd('git', ['-C', repoDir, 'update-ref', '-d', ref], { env })
+    }
+  }
+}
+
+/**
+ * Ship a candidate commit to a remote host via git bundle + scp, run worker-gate in an isolated
+ * remote worktree under remoteRepoDir (default ~/guardian-lab/repo), and fail closed on non-zero
+ * gate exit. Returns fallbackLocal=true ONLY when SSH is unreachable or the remote repo is missing
+ * before the gate runs.
+ */
+export async function runRemoteGate({
+  host,
+  repoDir = process.cwd(),
+  remoteRepoDir,
+  branch,
+  sha,
+  baseSha,
+  baseRef = 'main',
+  gateCmd = DEFAULT_GATE_CMD,
+  forceFullGate = false,
+  sshTimeoutMs = DEFAULT_SSH_TIMEOUT_MS,
+  env = process.env,
+  stdout = process.stdout,
+  stderr = process.stderr,
+  deps = {},
+} = {}) {
+  if (typeof host !== 'string' || !NODE_NAME_RE.test(host)) {
+    throw new PoolConfigError(`invalid remote host ${JSON.stringify(host)}`)
+  }
+  const targetRepoDir = validateRemoteRepoDir(remoteRepoDir ?? env.KOVO_REMOTE_REPO_DIR ?? DEFAULT_REMOTE_REPO_DIR)
+  if (branch) validateBranchName(branch)
+  if (baseSha) validateSha(baseSha, 'baseSha')
+
+  const execCmd = deps.execFile ?? execFilePromise
+  const streamCmd = deps.spawnStreaming ?? spawnStreamingPromise
+  const sshBin = deps.sshBin ?? env.KOVO_SSH_BIN ?? 'ssh'
+  const scpBin = deps.scpBin ?? env.KOVO_SCP_BIN ?? 'scp'
+  const sshProbe = deps.sshExec ?? ((h, script, o) => sshExec(h, script, { ...o, sshBin }))
+
+  let targetSha = sha
+  if (!targetSha) {
+    const rev = await execCmd('git', ['-C', repoDir, 'rev-parse', '--verify', `${branch || 'HEAD'}^{commit}`], { env })
+    if (rev.code !== 0 || !rev.stdout.trim()) {
+      throw new PoolConfigError(`cannot resolve commit for ${branch || 'HEAD'} in ${repoDir}`)
+    }
+    targetSha = rev.stdout.trim()
+  }
+  validateSha(targetSha, 'sha')
+
+  const preflightRes = await sshProbe(host, buildRemotePreflightScript({ remoteRepoDir: targetRepoDir, sha: targetSha, baseSha }), { sshTimeoutMs })
+  const preflight = preflightRes.code === 0 ? parseRemotePreflight(preflightRes.stdout) : null
+  if (!preflight) {
+    return {
+      ok: false,
+      exitCode: REMOTE_UNREACHABLE_EXIT_CODE,
+      host,
+      sha: targetSha,
+      ...(baseSha ? { baseSha } : {}),
+      remoteRepoDir: targetRepoDir,
+      fallbackLocal: true,
+      reason: 'ssh_unreachable',
+      error: preflightRes.error ?? 'ssh_preflight_failed',
+    }
+  }
+  if (preflight.noRepo) {
+    return {
+      ok: false,
+      exitCode: REMOTE_UNREACHABLE_EXIT_CODE,
+      host,
+      sha: targetSha,
+      ...(baseSha ? { baseSha } : {}),
+      remoteRepoDir: targetRepoDir,
+      fallbackLocal: true,
+      reason: 'remote_repo_missing',
+      error: `remote repo not found at ${targetRepoDir}`,
+    }
+  }
+
+  const runId = deps.runId ?? `${Date.now()}-${process.pid}-${randomBytes(4).toString('hex')}`
+  const localTmp = mkdtempSync(join(tmpdir(), 'kovo-remote-gate-'))
+  try {
+    const shipped = await prepareAndShipBundle({
+      host,
+      repoDir,
+      sha: targetSha,
+      baseSha,
+      preflight,
+      runId,
+      localTmp,
+      sshTimeoutMs,
+      sshBin,
+      scpBin,
+      execCmd,
+      env,
+    })
+    if (shipped.error) {
+      return {
+        ok: false,
+        exitCode: shipped.error === 'scp_failed' ? REMOTE_UNREACHABLE_EXIT_CODE : 1,
+        host,
+        sha: targetSha,
+        ...(baseSha ? { baseSha } : {}),
+        remoteRepoDir: targetRepoDir,
+        fallbackLocal: shipped.error === 'scp_failed',
+        reason: shipped.error,
+        error: shipped.detail,
+      }
+    }
+
+    const connectSec = String(Math.max(1, Math.ceil(sshTimeoutMs / 1000)))
+    const gateScript = buildRemoteGateScript({
+      remoteRepoDir: targetRepoDir,
+      remoteTmp: preflight.remoteTmp,
+      runId,
+      sha: targetSha,
+      baseSha,
+      baseRef,
+      gateCmd,
+      forceFullGate,
+      hasBundle: shipped.hasBundle,
+      hasBaseRef: shipped.hasBaseRef,
+    })
+    const runRes = await streamCmd(
+      sshBin,
+      ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', host, gateScript],
+      { env, stdout, stderr },
+    )
+    if (runRes.code === 0) {
+      return {
+        ok: true,
+        exitCode: 0,
+        host,
+        sha: targetSha,
+        ...(baseSha ? { baseSha } : {}),
+        remoteRepoDir: targetRepoDir,
+        fallbackLocal: false,
+        reason: 'pass',
+        bundleMode: shipped.bundleMode,
+      }
+    }
+    // Fail-closed: never map an actual remote gate failure to REMOTE_UNREACHABLE_EXIT_CODE (75).
+    const gateExit = !runRes.code || runRes.code === REMOTE_UNREACHABLE_EXIT_CODE ? 1 : runRes.code
+    return {
+      ok: false,
+      exitCode: gateExit,
+      host,
+      sha: targetSha,
+      ...(baseSha ? { baseSha } : {}),
+      remoteRepoDir: targetRepoDir,
+      fallbackLocal: false,
+      reason: 'gate_failed',
+      bundleMode: shipped.bundleMode,
+      error: runRes.error,
+    }
+  } finally {
+    rmSync(localTmp, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Ship a local commit to a remote host via git bundle + scp, run `cmd` in an isolated worktree
+ * under remoteRepoDir, and on exit 0 pull back any new branch commit(s) via git bundle into local
+ * refs/heads/<branch>.
+ */
+export async function runRemoteJob({
+  host,
+  cmd,
+  repoDir = process.cwd(),
+  remoteRepoDir,
+  branch,
+  baseRef = 'HEAD',
+  jobName = 'remote-job',
+  jobKind = DEFAULT_JOB_KIND,
+  nodeName,
+  sshTimeoutMs = DEFAULT_SSH_TIMEOUT_MS,
+  env = process.env,
+  stdout = process.stdout,
+  stderr = process.stderr,
+  deps = {},
+} = {}) {
+  if (typeof host !== 'string' || !NODE_NAME_RE.test(host)) {
+    throw new PoolConfigError(`invalid remote host ${JSON.stringify(host)}`)
+  }
+  if (typeof cmd !== 'string' || !cmd.trim()) {
+    throw new PoolConfigError('remote-exec requires a non-empty --cmd')
+  }
+  const targetRepoDir = validateRemoteRepoDir(remoteRepoDir ?? env.KOVO_REMOTE_REPO_DIR ?? DEFAULT_REMOTE_REPO_DIR)
+  const destBranch = branch
+    ? validateBranchName(branch)
+    : validateBranchName(`kovo-remote/${String(jobName).replace(/[^A-Za-z0-9._-]/g, '_') || 'job'}`)
+
+  const execCmd = deps.execFile ?? execFilePromise
+  const streamCmd = deps.spawnStreaming ?? spawnStreamingPromise
+  const sshBin = deps.sshBin ?? env.KOVO_SSH_BIN ?? 'ssh'
+  const scpBin = deps.scpBin ?? env.KOVO_SCP_BIN ?? 'scp'
+  const sshProbe = deps.sshExec ?? ((h, script, o) => sshExec(h, script, { ...o, sshBin }))
+
+  const rev = await execCmd('git', ['-C', repoDir, 'rev-parse', '--verify', `${baseRef}^{commit}`], { env })
+  if (rev.code !== 0 || !rev.stdout.trim()) {
+    throw new PoolConfigError(`cannot resolve base commit for ${baseRef} in ${repoDir}`)
+  }
+  const baseSha = validateSha(rev.stdout.trim(), 'baseSha')
+
+  const preflightRes = await sshProbe(host, buildRemotePreflightScript({ remoteRepoDir: targetRepoDir, sha: baseSha }), { sshTimeoutMs })
+  const preflight = preflightRes.code === 0 ? parseRemotePreflight(preflightRes.stdout) : null
+  if (!preflight) {
+    return {
+      ok: false,
+      exitCode: REMOTE_UNREACHABLE_EXIT_CODE,
+      host,
+      baseSha,
+      remoteRepoDir: targetRepoDir,
+      fallbackLocal: true,
+      reason: 'ssh_unreachable',
+      error: preflightRes.error ?? 'ssh_preflight_failed',
+    }
+  }
+  if (preflight.noRepo) {
+    return {
+      ok: false,
+      exitCode: REMOTE_UNREACHABLE_EXIT_CODE,
+      host,
+      baseSha,
+      remoteRepoDir: targetRepoDir,
+      fallbackLocal: true,
+      reason: 'remote_repo_missing',
+      error: `remote repo not found at ${targetRepoDir}`,
+    }
+  }
+
+  const runId = deps.runId ?? `${Date.now()}-${process.pid}-${randomBytes(4).toString('hex')}`
+  const localTmp = mkdtempSync(join(tmpdir(), 'kovo-remote-job-'))
+  let remoteTmpKept = false
+  const connectSec = String(Math.max(1, Math.ceil(sshTimeoutMs / 1000)))
+  try {
+    const shipped = await prepareAndShipBundle({
+      host,
+      repoDir,
+      sha: baseSha,
+      preflight,
+      runId,
+      localTmp,
+      sshTimeoutMs,
+      sshBin,
+      scpBin,
+      execCmd,
+      env,
+    })
+    if (shipped.error) {
+      return {
+        ok: false,
+        exitCode: shipped.error === 'scp_failed' ? REMOTE_UNREACHABLE_EXIT_CODE : 1,
+        host,
+        baseSha,
+        remoteRepoDir: targetRepoDir,
+        fallbackLocal: shipped.error === 'scp_failed',
+        reason: shipped.error,
+        error: shipped.detail,
+      }
+    }
+
+    const poolEnv = {
+      KOVO_POOL_NODE: nodeName ?? host,
+      KOVO_POOL_HOST: host,
+      KOVO_POOL_REMOTE: '1',
+      KOVO_POOL_JOB_KIND: jobKind,
+    }
+    const jobScript = buildRemoteJobScript({
+      remoteRepoDir: targetRepoDir,
+      remoteTmp: preflight.remoteTmp,
+      runId,
+      baseSha,
+      branch: branch ?? undefined,
+      cmd,
+      hasBundle: shipped.hasBundle,
+      poolEnv,
+    })
+    let outSha = null
+    const runRes = await streamCmd(
+      sshBin,
+      ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', host, jobScript],
+      {
+        env,
+        stdout,
+        stderr,
+        onStderrLine: (line) => {
+          if (line.startsWith(REMOTE_OUT_SHA_MARKER)) {
+            const cand = line.slice(REMOTE_OUT_SHA_MARKER.length).trim()
+            if (GIT_SHA_RE.test(cand)) outSha = cand
+            return true
+          }
+          return false
+        },
+      },
+    )
+    if (runRes.code !== 0) {
+      const exitCode = !runRes.code || runRes.code === REMOTE_UNREACHABLE_EXIT_CODE ? 1 : runRes.code
+      return {
+        ok: false,
+        exitCode,
+        host,
+        baseSha,
+        remoteRepoDir: targetRepoDir,
+        fallbackLocal: false,
+        reason: 'job_failed',
+        bundleMode: shipped.bundleMode,
+        error: runRes.error,
+      }
+    }
+
+    if (!outSha) {
+      return {
+        ok: true,
+        exitCode: 0,
+        host,
+        baseSha,
+        remoteRepoDir: targetRepoDir,
+        fallbackLocal: false,
+        reason: 'pass',
+        bundleMode: shipped.bundleMode,
+      }
+    }
+
+    remoteTmpKept = true
+    const outBundle = join(localTmp, 'out.bundle')
+    const pullScp = await execCmd(
+      scpBin,
+      ['-q', '-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', `${host}:${preflight.remoteTmp}/out.bundle`, outBundle],
+      { env },
+    )
+    if (pullScp.code !== 0) {
+      stderr?.write?.(`[pool-scheduler] failed to scp output bundle from ${host}: ${pullScp.stderr || pullScp.error}\n`)
+      return {
+        ok: false,
+        exitCode: 1,
+        host,
+        baseSha,
+        remoteRepoDir: targetRepoDir,
+        fallbackLocal: false,
+        reason: 'pull_bundle_failed',
+        error: pullScp.stderr || pullScp.error,
+      }
+    }
+    const fetchRes = await execCmd(
+      'git',
+      ['-C', repoDir, 'fetch', '--quiet', '--no-tags', '--force', outBundle, `+refs/kovo-out/${runId}:refs/heads/${destBranch}`],
+      { env },
+    )
+    if (fetchRes.code !== 0) {
+      stderr?.write?.(`[pool-scheduler] failed to import remote branch ${destBranch} from bundle: ${fetchRes.stderr || fetchRes.error}\n`)
+      return {
+        ok: false,
+        exitCode: 1,
+        host,
+        baseSha,
+        remoteRepoDir: targetRepoDir,
+        fallbackLocal: false,
+        reason: 'pull_bundle_failed',
+        error: fetchRes.stderr || fetchRes.error,
+      }
+    }
+    stderr?.write?.(`[pool-scheduler] REMOTE_PULL host=${host} branch=${destBranch} sha=${outSha.slice(0, 8)}\n`)
+    return {
+      ok: true,
+      exitCode: 0,
+      host,
+      baseSha,
+      resultSha: outSha,
+      resultBranch: destBranch,
+      remoteRepoDir: targetRepoDir,
+      fallbackLocal: false,
+      reason: 'pass',
+      bundleMode: shipped.bundleMode,
+    }
+  } finally {
+    if (remoteTmpKept) {
+      await execCmd(
+        sshBin,
+        ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', host, `rm -rf ${shellQuote(preflight.remoteTmp)}`],
+        { env, timeoutMs: sshTimeoutMs + SSH_KILL_GRACE_MS },
+      )
+    }
+    rmSync(localTmp, { recursive: true, force: true })
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------------------------
 
 export const USAGE = `Usage:
   node scripts/pool-scheduler.mjs status [--json] [--ssh-timeout-ms <ms>]
   node scripts/pool-scheduler.mjs pick --job <kind> [--json] [--ssh-timeout-ms <ms>]
+  node scripts/pool-scheduler.mjs remote-gate --host <host> [--repo <dir>] [--remote-repo <dir>]
+      [--branch <ref>] [--sha <sha>] [--base-sha <sha>] [--base-ref <ref>] [--gate-cmd <cmd>] [--full] [--json]
+  node scripts/pool-scheduler.mjs remote-exec --host <host> --cmd <cmd> [--repo <dir>] [--remote-repo <dir>]
+      [--branch <ref>] [--base-ref <ref>] [--job-name <name>] [--job-kind <kind>] [--node-name <name>] [--json]
 
 Load-aware placement across the compute pool (KOVO_COMPUTE_POOL, else
 \${KOVO_STATE_DIR:-~/.config/kovo}/compute-pool.json, else local + kovo-worker-1).
 Job kinds: ${Object.keys(JOB_PROFILES).join(', ')}.
 pick exit: 0 placed, ${WAIT_EXIT_CODE} wait (pool saturated / no eligible node), ${USAGE_EXIT_CODE} usage error.
+remote-gate / remote-exec exit: 0 pass, ${REMOTE_UNREACHABLE_EXIT_CODE} ssh/repo unreachable (fallback), non-zero fail-closed.
 `
 
+const CLI_CMDS = new Set(['status', 'pick', 'remote-gate', 'remote-exec'])
+
 export function parseCliArgs(argv) {
-  const opts = { cmd: undefined, json: false, job: undefined, sshTimeoutMs: DEFAULT_SSH_TIMEOUT_MS, help: false }
+  const opts = {
+    cmd: undefined,
+    json: false,
+    job: undefined,
+    sshTimeoutMs: DEFAULT_SSH_TIMEOUT_MS,
+    help: false,
+    host: undefined,
+    repoDir: undefined,
+    remoteRepoDir: undefined,
+    branch: undefined,
+    sha: undefined,
+    baseSha: undefined,
+    baseRef: undefined,
+    gateCmd: undefined,
+    forceFullGate: false,
+    execCmd: undefined,
+    jobName: undefined,
+    jobKind: undefined,
+    nodeName: undefined,
+  }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const [flag, inline] = a.startsWith('--') && a.includes('=') ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)] : [a, undefined]
@@ -469,19 +1244,44 @@ export function parseCliArgs(argv) {
     }
     if (flag === '-h' || flag === '--help') opts.help = true
     else if (flag === '--json') opts.json = true
+    else if (flag === '--full') opts.forceFullGate = true
     else if (flag === '--job') opts.job = take()
+    else if (flag === '--host') opts.host = take()
+    else if (flag === '--repo') opts.repoDir = take()
+    else if (flag === '--remote-repo') opts.remoteRepoDir = take()
+    else if (flag === '--branch') opts.branch = take()
+    else if (flag === '--sha') opts.sha = take()
+    else if (flag === '--base-sha') opts.baseSha = take()
+    else if (flag === '--base-ref') opts.baseRef = take()
+    else if (flag === '--gate-cmd') opts.gateCmd = take()
+    else if (flag === '--cmd') opts.execCmd = take()
+    else if (flag === '--job-name') opts.jobName = take()
+    else if (flag === '--job-kind') opts.jobKind = take()
+    else if (flag === '--node-name') opts.nodeName = take()
     else if (flag === '--ssh-timeout-ms') {
       const v = take()
       if (!/^[1-9]\d{2,5}$/.test(v)) throw new PoolConfigError(`--ssh-timeout-ms must be 100..999999 (got "${v}")`)
       opts.sshTimeoutMs = Number(v)
-    } else if (!flag.startsWith('-') && !opts.cmd && (flag === 'status' || flag === 'pick')) opts.cmd = flag
+    } else if (!flag.startsWith('-') && !opts.cmd && CLI_CMDS.has(flag)) opts.cmd = flag
     else throw new PoolConfigError(flag.startsWith('-') ? `unknown option ${flag}` : `unexpected argument "${flag}"`)
   }
   if (opts.help) return opts
-  if (!opts.cmd) throw new PoolConfigError('expected a command: status | pick')
+  if (!opts.cmd) throw new PoolConfigError('expected a command: status | pick | remote-gate | remote-exec')
   if (opts.cmd === 'pick') {
     if (!opts.job) throw new PoolConfigError('pick requires --job <kind>')
     resolveProfile(opts.job)
+  } else if (opts.cmd === 'remote-gate') {
+    if (!opts.host || !NODE_NAME_RE.test(opts.host)) throw new PoolConfigError(`remote-gate requires a valid --host (got ${JSON.stringify(opts.host)})`)
+    if (opts.remoteRepoDir) validateRemoteRepoDir(opts.remoteRepoDir)
+    if (opts.sha) validateSha(opts.sha, 'sha')
+    if (opts.baseSha) validateSha(opts.baseSha, 'baseSha')
+    if (opts.branch) validateBranchName(opts.branch)
+  } else if (opts.cmd === 'remote-exec') {
+    if (!opts.host || !NODE_NAME_RE.test(opts.host)) throw new PoolConfigError(`remote-exec requires a valid --host (got ${JSON.stringify(opts.host)})`)
+    if (!opts.execCmd || !opts.execCmd.trim()) throw new PoolConfigError('remote-exec requires --cmd <shell command>')
+    if (opts.remoteRepoDir) validateRemoteRepoDir(opts.remoteRepoDir)
+    if (opts.branch) validateBranchName(opts.branch)
+    if (opts.jobKind) resolveProfile(opts.jobKind)
   }
   return opts
 }
@@ -525,7 +1325,9 @@ async function main() {
       process.stdout.write(USAGE)
       return
     }
-    nodes = loadPoolConfig()
+    if (opts.cmd === 'status' || opts.cmd === 'pick') {
+      nodes = loadPoolConfig()
+    }
   } catch (err) {
     if (err instanceof PoolConfigError) {
       process.stderr.write(`[pool-scheduler] error: ${err.message}\n\n${USAGE}`)
@@ -533,6 +1335,44 @@ async function main() {
       return
     }
     throw err
+  }
+  if (opts.cmd === 'remote-gate') {
+    const res = await runRemoteGate({
+      host: opts.host,
+      repoDir: opts.repoDir ? resolve(opts.repoDir) : process.cwd(),
+      remoteRepoDir: opts.remoteRepoDir,
+      branch: opts.branch,
+      sha: opts.sha,
+      baseSha: opts.baseSha,
+      baseRef: opts.baseRef,
+      gateCmd: opts.gateCmd,
+      forceFullGate: opts.forceFullGate,
+      sshTimeoutMs: opts.sshTimeoutMs,
+      stdout: opts.json ? process.stderr : process.stdout,
+      stderr: process.stderr,
+    })
+    if (opts.json) process.stdout.write(`${JSON.stringify(res)}\n`)
+    process.exitCode = res.exitCode
+    return
+  }
+  if (opts.cmd === 'remote-exec') {
+    const res = await runRemoteJob({
+      host: opts.host,
+      cmd: opts.execCmd,
+      repoDir: opts.repoDir ? resolve(opts.repoDir) : process.cwd(),
+      remoteRepoDir: opts.remoteRepoDir,
+      branch: opts.branch,
+      baseRef: opts.baseRef,
+      jobName: opts.jobName,
+      jobKind: opts.jobKind,
+      nodeName: opts.nodeName,
+      sshTimeoutMs: opts.sshTimeoutMs,
+      stdout: opts.json ? process.stderr : process.stdout,
+      stderr: process.stderr,
+    })
+    if (opts.json) process.stdout.write(`${JSON.stringify(res)}\n`)
+    process.exitCode = res.exitCode
+    return
   }
   const state = await probePool({ nodes, sshTimeoutMs: opts.sshTimeoutMs })
   if (opts.cmd === 'status') {

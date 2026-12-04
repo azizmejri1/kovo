@@ -23,9 +23,11 @@
  * node with the most live + predicted headroom; when every eligible node is saturated the batch
  * waits (admission backpressure) and re-probes every `--pool-poll-sec`. A batch with nothing running
  * always starts its next job (progress floor). Jobs run with KOVO_POOL_NODE / KOVO_POOL_HOST /
- * KOVO_POOL_REMOTE / KOVO_POOL_JOB_KIND in their env. Only a jobs-file entry with a `remoteCmd`
- * may be placed on a remote node; run-batch never builds SSH commands itself. `remoteCmd` owns the
- * secret-free transport (e.g. `foundry/scripts/remote-lab-exec.sh --host "$KOVO_POOL_HOST" ...`).
+ * KOVO_POOL_REMOTE / KOVO_POOL_JOB_KIND in their env. Remote placement uses either a job's explicit
+ * `remoteCmd`, or secret-free git-bundle SSH dispatch via `scripts/pool-scheduler.mjs remote-exec`
+ * (pulling back resulting branch commits via git bundle on exit 0) when a remote bundle target is
+ * configured (`--remote-bundle`, `--remote-repo-dir`, or per-job `remoteBundle`/`remoteBranch`/`remoteRepoDir`).
+ * Jobs without `remoteCmd` or a remote bundle target cleanly stay local.
  *
  * Zero dependencies. Exit code: 0 when every job exited 0; otherwise the first failing job's exit
  * code (in completion order); 42 when the only non-zero exits are 42 (dispatch-worker handoffs).
@@ -35,8 +37,22 @@ import { spawn } from 'node:child_process'
 import { closeSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { DEFAULT_JOB_KIND, JOB_PROFILES, PoolConfigError, inflightLoad, loadPoolConfig, probePool, selectNode } from './pool-scheduler.mjs'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  DEFAULT_JOB_KIND,
+  DEFAULT_REMOTE_REPO_DIR,
+  JOB_PROFILES,
+  PoolConfigError,
+  REMOTE_UNREACHABLE_EXIT_CODE,
+  inflightLoad,
+  loadPoolConfig,
+  probePool,
+  selectNode,
+  validateBranchName,
+  validateRemoteRepoDir,
+} from './pool-scheduler.mjs'
+
+const POOL_SCHEDULER_SCRIPT = fileURLToPath(new URL('./pool-scheduler.mjs', import.meta.url))
 
 export const HANDOFF_EXIT_CODE = 42
 export const USAGE_EXIT_CODE = 2
@@ -60,8 +76,14 @@ Run jobs in parallel; print ONE summary table when all are done (one coordinator
 
 Options:
   --job '<name>=<cmd>'   A job (bash -c <cmd>, cwd = current dir). Repeatable.
-  --jobs-file <path>     JSON array of {"name", "cmd", "cwd"?, "kind"?, "remoteCmd"?}. remoteCmd (run locally
-                         with KOVO_POOL_HOST set) is used instead of cmd when the pool places the job remotely.
+  --jobs-file <path>     JSON array of {"name", "cmd", "cwd"?, "kind"?, "remoteCmd"?, "remoteBundle"?,
+                         "remoteBranch"?, "remoteBaseRef"?, "remoteRepoDir"?, "repoDir"?}.
+                         remoteCmd (run locally with KOVO_POOL_HOST set) takes precedence on remote nodes;
+                         otherwise a remote bundle target dispatches via git bundle over SSH and pulls back
+                         resulting branch commits via git bundle on exit 0.
+  --remote-bundle        Enable git-bundle SSH dispatch for jobs without remoteCmd (uses KOVO_REMOTE_REPO_DIR
+                         or ${DEFAULT_REMOTE_REPO_DIR}).
+  --remote-repo-dir <d>  Remote repo dir for git-bundle SSH dispatch (implies --remote-bundle).
   --max-parallel <n>     Hard cap on concurrently running jobs. Passing it alone keeps the legacy
                          static mode (--pool off); combine with --pool auto to keep it as a ceiling.
   --pool <mode>          auto | local | remote | off. Default: auto when --max-parallel is omitted,
@@ -109,13 +131,74 @@ function addJob(jobs, job) {
   if (jobs.some((j) => j.name === job.name)) throw new BatchUsageError(`duplicate job name "${job.name}"`)
   if (job.kind !== undefined && !Object.hasOwn(JOB_PROFILES, job.kind)) throw new BatchUsageError(`job "${job.name}" has an unknown kind ${JSON.stringify(job.kind)}`)
   if (job.remoteCmd !== undefined && (typeof job.remoteCmd !== 'string' || !job.remoteCmd.trim())) throw new BatchUsageError(`job "${job.name}" has an empty remoteCmd`)
+  if (job.remoteBundle !== undefined && typeof job.remoteBundle !== 'boolean') throw new BatchUsageError(`job "${job.name}" has a non-boolean remoteBundle`)
+  if (job.remoteBranch !== undefined) {
+    try {
+      validateBranchName(job.remoteBranch)
+    } catch (err) {
+      throw new BatchUsageError(`job "${job.name}": ${err?.message ?? err}`)
+    }
+  }
+  if (job.remoteBaseRef !== undefined && (typeof job.remoteBaseRef !== 'string' || !job.remoteBaseRef.trim())) {
+    throw new BatchUsageError(`job "${job.name}" has an invalid remoteBaseRef`)
+  }
+  if (job.remoteRepoDir !== undefined) {
+    try {
+      validateRemoteRepoDir(job.remoteRepoDir)
+    } catch (err) {
+      throw new BatchUsageError(`job "${job.name}": ${err?.message ?? err}`)
+    }
+  }
+  if (job.repoDir !== undefined && (typeof job.repoDir !== 'string' || !job.repoDir.trim())) {
+    throw new BatchUsageError(`job "${job.name}" has an invalid repoDir`)
+  }
   jobs.push({
     name: job.name,
     cmd: job.cmd,
     ...(job.cwd ? { cwd: resolve(job.cwd) } : {}),
     ...(job.kind ? { kind: job.kind } : {}),
     ...(job.remoteCmd ? { remoteCmd: job.remoteCmd } : {}),
+    ...(job.remoteBundle !== undefined ? { remoteBundle: job.remoteBundle } : {}),
+    ...(job.remoteBranch ? { remoteBranch: job.remoteBranch } : {}),
+    ...(job.remoteBaseRef ? { remoteBaseRef: job.remoteBaseRef } : {}),
+    ...(job.remoteRepoDir ? { remoteRepoDir: job.remoteRepoDir } : {}),
+    ...(job.repoDir ? { repoDir: resolve(job.repoDir) } : {}),
   })
+}
+
+/**
+ * Resolve git-bundle SSH dispatch configuration for a job. Returns null when `remoteCmd` owns
+ * transport or no remote bundle target is configured (job stays local).
+ */
+export function resolveRemoteBundleConfig(job, opts = {}, env = process.env) {
+  if (job.remoteCmd) return null
+  if (job.remoteBundle === false) return null
+  const configured = Boolean(job.remoteBundle || job.remoteBranch || job.remoteRepoDir || opts.remoteBundle || opts.remoteRepoDir)
+  if (!configured) return null
+  return {
+    remoteRepoDir: job.remoteRepoDir ?? opts.remoteRepoDir ?? env.KOVO_REMOTE_REPO_DIR ?? DEFAULT_REMOTE_REPO_DIR,
+    ...(job.remoteBranch ? { branch: job.remoteBranch } : {}),
+    baseRef: job.remoteBaseRef ?? 'HEAD',
+    ...(job.repoDir || job.cwd ? { repoDir: job.repoDir ?? job.cwd } : {}),
+  }
+}
+
+/** Build argv for `node scripts/pool-scheduler.mjs remote-exec ...` for one remote-bundle job. */
+export function buildRemoteExecArgs(job, node, bundleCfg) {
+  const remoteRepoDir = bundleCfg.remoteRepoDir || node.repoDir || DEFAULT_REMOTE_REPO_DIR
+  return [
+    POOL_SCHEDULER_SCRIPT,
+    'remote-exec',
+    '--host', node.host ?? node.name,
+    '--repo', bundleCfg.repoDir ?? process.cwd(),
+    '--remote-repo', remoteRepoDir,
+    '--base-ref', bundleCfg.baseRef ?? 'HEAD',
+    '--job-name', job.name,
+    '--job-kind', job.kind ?? DEFAULT_JOB_KIND,
+    '--node-name', node.name,
+    ...(bundleCfg.branch ? ['--branch', bundleCfg.branch] : []),
+    '--cmd', job.cmd,
+  ]
 }
 
 /**
@@ -184,6 +267,19 @@ export function parseArgs(argv, { readFile = (p) => readFileSync(p, 'utf8'), env
         opts.poolPollSec = Number(v)
         break
       }
+      case '--remote-bundle':
+        opts.remoteBundle = true
+        break
+      case '--remote-repo-dir': {
+        const v = take()
+        try {
+          validateRemoteRepoDir(v)
+        } catch (err) {
+          throw new BatchUsageError(`--remote-repo-dir: ${err?.message ?? err}`)
+        }
+        opts.remoteRepoDir = v
+        break
+      }
       case '--log-dir':
         opts.logDir = take()
         break
@@ -228,8 +324,12 @@ export function parseArgs(argv, { readFile = (p) => readFileSync(p, 'utf8'), env
   if (opts.keepRunning && !opts.failFast) throw new BatchUsageError('--keep-running only applies with --fail-fast')
   opts.pool ??= maxParallelGiven || poolOffByEnv(env) ? 'off' : 'auto'
   if (opts.pool === 'remote') {
-    const local = opts.jobs.filter((j) => !j.remoteCmd).map((j) => j.name)
-    if (local.length) throw new BatchUsageError(`--pool remote needs a remoteCmd (jobs-file) for every job; missing: ${local.join(', ')}`)
+    const local = opts.jobs.filter((j) => !j.remoteCmd && !resolveRemoteBundleConfig(j, opts, env)).map((j) => j.name)
+    if (local.length) {
+      throw new BatchUsageError(
+        `--pool remote needs a remoteCmd or remote bundle target (--remote-bundle / --remote-repo-dir / remoteBranch) for every job; missing: ${local.join(', ')}`,
+      )
+    }
   }
   return opts
 }
@@ -365,19 +465,22 @@ export function poolJobEnv(node, kind) {
 
 /**
  * Pool planner for one batch: which nodes each job may use, plus a TTL-cached probe of the union.
- * Jobs without remoteCmd only see the local node (added implicitly when the registry omits it).
+ * Jobs without remoteCmd or a remote bundle target only see the local node.
  */
 export function createPoolPlanner(opts, mode, deps = {}) {
+  const plannerEnv = deps.env ?? process.env
   const registry = deps.poolNodes ?? loadPoolConfig({ env: deps.env })
   const localNode = registry.find((n) => n.local) ?? { name: 'local', local: true, interactive: true }
   const remotes = registry.filter((n) => !n.local)
   const probe = deps.probePool ?? ((nodes) => probePool({ nodes, sshTimeoutMs: deps.sshTimeoutMs }))
+  const remoteEligible = (job) => Boolean(job.remoteCmd || resolveRemoteBundleConfig(job, opts, plannerEnv))
   const nodesFor = (job) => {
-    if (mode === 'local' || !job.remoteCmd) return mode === 'remote' ? [] : [localNode]
+    if (mode === 'local' || !remoteEligible(job)) return mode === 'remote' ? [] : [localNode]
     return mode === 'remote' ? remotes : [localNode, ...remotes]
   }
   let cache
   return {
+    localNode,
     pollMs: deps.poolPollMs ?? (opts.poolPollSec ?? DEFAULT_POOL_POLL_SEC) * 1000,
     invalidate() {
       cache = undefined
@@ -562,13 +665,26 @@ export function runBatch(opts, deps = {}) {
 
     const start = (job, { node } = {}) => {
       job.state = 'running'
-      job.startedAt = Date.now()
-      let cmd = job.cmd
+      job.startedAt ??= Date.now()
+      let spawnCmd = 'bash'
+      let spawnArgs = ['-c', job.cmd]
       let jobEnv = env
+      job.remoteBundleDispatch = false
       if (node) {
         job.node = node.name
-        if (!node.local) cmd = job.remoteCmd
         jobEnv = { ...env, ...poolJobEnv(node, job.kind) }
+        if (!node.local) {
+          if (job.remoteCmd) {
+            spawnArgs = ['-c', job.remoteCmd]
+          } else {
+            const bundleCfg = resolveRemoteBundleConfig(job, opts, env)
+            if (bundleCfg) {
+              spawnCmd = process.execPath
+              spawnArgs = buildRemoteExecArgs(job, node, bundleCfg)
+              job.remoteBundleDispatch = true
+            }
+          }
+        }
       }
       let fd
       try {
@@ -588,7 +704,7 @@ export function runBatch(opts, deps = {}) {
         resolveClosed = r
       })
       try {
-        job.child = spawn('bash', ['-c', cmd], { cwd: job.cwd ?? process.cwd(), env: jobEnv, detached: true, stdio: ['ignore', fd, fd] })
+        job.child = spawn(spawnCmd, spawnArgs, { cwd: job.cwd ?? process.cwd(), env: jobEnv, detached: true, stdio: ['ignore', fd, fd] })
       } catch (err) {
         closeSync(fd)
         job.state = 'done'
@@ -621,6 +737,12 @@ export function runBatch(opts, deps = {}) {
         resolveClosed()
         if (job.state !== 'running') return // killed/detached after finish
         if (finished) return
+        if (!job.timedOut && job.remoteBundleDispatch && poolMode === 'auto' && code === REMOTE_UNREACHABLE_EXIT_CODE && !job.fellBackLocal && pool) {
+          job.fellBackLocal = true
+          stderr.write(`[run-batch] REMOTE_FALLBACK_LOCAL job=${job.name} host=${node?.host ?? node?.name ?? 'remote'} (ssh unreachable)\n`)
+          start(job, { node: pool.localNode })
+          return
+        }
         job.state = 'done'
         job.endedAt = Date.now()
         job.tail = readTail(job.logPath, 16384)

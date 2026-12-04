@@ -5,12 +5,14 @@
  */
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const MERGE_STREAM_SH = join(REPO_ROOT, 'scripts', 'merge-stream.sh')
 const pool = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'pool-scheduler.mjs')).href)
 const batch = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'run-batch.mjs')).href)
 
@@ -371,5 +373,329 @@ describe('run-batch --pool wiring', () => {
     assert.equal(r.exitCode, 0)
     const [a, b, c] = r.jobs as Array<{ startedAt: number; endedAt: number }>
     assert.ok(b.startedAt >= a.endedAt && c.startedAt >= b.endedAt)
+  })
+})
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  }).trim()
+}
+
+/** Create a fake ssh + scp pair that executes locally with HOME=<remoteHome> (zero network). */
+function createFakeSshShims(remoteHome: string, opts: { sshMode?: 'ok' | 'unreachable'; probeLine?: string; traceFile?: string } = {}) {
+  const binDir = tmp()
+  const sshPath = join(binDir, 'fake-ssh')
+  const scpPath = join(binDir, 'fake-scp')
+  const sshMode = opts.sshMode ?? 'ok'
+  const trace = opts.traceFile ?? ''
+  const probeLine = opts.probeLine ?? ''
+
+  const sshScript = `#!/usr/bin/env bash
+set -euo pipefail
+TRACE=${JSON.stringify(trace)}
+MODE=${JSON.stringify(sshMode)}
+PROBE_LINE=${JSON.stringify(probeLine)}
+REMOTE_HOME=${JSON.stringify(remoteHome)}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+HOST="$1"; shift
+SCRIPT="$*"
+if [[ -n "$TRACE" ]]; then printf 'ssh:%s\\n' "$HOST" >> "$TRACE"; fi
+if [[ "$MODE" == "unreachable" ]]; then
+  echo "ssh: connect to host $HOST: Connection refused" >&2
+  exit 255
+fi
+if [[ -n "$PROBE_LINE" && "$SCRIPT" == *"KOVO_POOL_PROBE=1"* ]]; then
+  printf '%s\\n' "$PROBE_LINE"
+  exit 0
+fi
+HOME="$REMOTE_HOME" /bin/sh -c "$SCRIPT"
+`
+  const scpScript = `#!/usr/bin/env bash
+set -euo pipefail
+TRACE=${JSON.stringify(trace)}
+MODE=${JSON.stringify(sshMode)}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) shift 2 ;;
+    -q) shift ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+SRC="$1"
+DST="$2"
+if [[ -n "$TRACE" ]]; then printf 'scp:%s->%s\\n' "$SRC" "$DST" >> "$TRACE"; fi
+if [[ "$MODE" == "unreachable" ]]; then exit 255; fi
+SRC_PATH="\${SRC#*:}"
+DST_PATH="\${DST#*:}"
+cp "$SRC_PATH" "$DST_PATH"
+`
+  writeFileSync(sshPath, sshScript)
+  writeFileSync(scpPath, scpScript)
+  chmodSync(sshPath, 0o755)
+  chmodSync(scpPath, 0o755)
+  return { sshPath, scpPath }
+}
+
+function initLocalAndRemoteRepo() {
+  const localRepo = tmp()
+  const remoteHome = tmp()
+  const remoteRepo = join(remoteHome, 'guardian-lab', 'repo')
+  mkdirSync(dirname(remoteRepo), { recursive: true })
+  git(localRepo, 'init', '-b', 'main')
+  git(localRepo, 'config', 'user.email', 'test@example.com')
+  git(localRepo, 'config', 'user.name', 'Test')
+  git(localRepo, 'config', 'core.hooksPath', '/dev/null')
+  writeFileSync(join(localRepo, 'README.md'), 'hello\n')
+  git(localRepo, 'add', 'README.md')
+  git(localRepo, 'commit', '-m', 'init')
+  const mainSha = git(localRepo, 'rev-parse', 'HEAD')
+  execFileSync('git', ['clone', '--quiet', localRepo, remoteRepo], { encoding: 'utf8' })
+  git(remoteRepo, 'config', 'user.email', 'test@example.com')
+  git(remoteRepo, 'config', 'user.name', 'Test')
+  return { localRepo, remoteHome, remoteRepo, mainSha }
+}
+
+describe('pool-scheduler: remote PATH probe and remote-gate execution', () => {
+  it('REMOTE_PROBE_SCRIPT prepends ~/.local/bin and mise shims to PATH and detects ~/.local/bin/claude', () => {
+    assert.ok(pool.REMOTE_PROBE_SCRIPT.includes('$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH'))
+    const fakeHomeWith = tmp()
+    mkdirSync(join(fakeHomeWith, '.local', 'bin'), { recursive: true })
+    const fakeClaude = join(fakeHomeWith, '.local', 'bin', 'claude')
+    writeFileSync(fakeClaude, '#!/bin/sh\nexit 0\n')
+    chmodSync(fakeClaude, 0o755)
+    const rWith = spawnSync('/bin/sh', ['-c', pool.REMOTE_PROBE_SCRIPT], {
+      encoding: 'utf8',
+      env: { HOME: fakeHomeWith, PATH: '/usr/bin:/bin' },
+    })
+    assert.equal(rWith.status, 0, rWith.stderr)
+    const parsedWith = pool.parseRemoteProbe(rWith.stdout)
+    assert.ok(parsedWith, `unparseable: ${rWith.stdout}`)
+    assert.equal(parsedWith.hasClaude, true)
+
+    const fakeHomeWithout = tmp()
+    const rWithout = spawnSync('/bin/sh', ['-c', pool.REMOTE_PROBE_SCRIPT], {
+      encoding: 'utf8',
+      env: { HOME: fakeHomeWithout, PATH: '/usr/bin:/bin' },
+    })
+    assert.equal(rWithout.status, 0, rWithout.stderr)
+    const parsedWithout = pool.parseRemoteProbe(rWithout.stdout)
+    assert.ok(parsedWithout)
+    assert.equal(parsedWithout.hasClaude, false)
+  })
+
+  it('validates remote repo dir, branch names, SHAs, and remote-gate/remote-exec CLI args', () => {
+    assert.equal(pool.remotePathExpr('~/guardian-lab/repo'), '"$HOME"/\'guardian-lab/repo\'')
+    assert.equal(pool.remotePathExpr('/srv/kovo/repo'), "'/srv/kovo/repo'")
+    for (const bad of ['relative/dir', '~/../etc', '/tmp/a;rm', '']) {
+      assert.throws(() => pool.validateRemoteRepoDir(bad), pool.PoolConfigError, bad)
+    }
+    for (const bad of ['-bad', 'a..b', 'a//b', 'a/', 'a.lock', 'bad name']) {
+      assert.throws(() => pool.validateBranchName(bad), pool.PoolConfigError, bad)
+    }
+    const rg = pool.parseCliArgs(['remote-gate', '--host', 'kovo-worker-1', '--branch', 'agents/foo', '--full'])
+    assert.deepEqual([rg.cmd, rg.host, rg.branch, rg.forceFullGate], ['remote-gate', 'kovo-worker-1', 'agents/foo', true])
+    const re = pool.parseCliArgs(['remote-exec', '--host', 'kovo-worker-1', '--cmd', 'echo hi', '--job-kind', 'coding-worker'])
+    assert.deepEqual([re.cmd, re.host, re.execCmd, re.jobKind], ['remote-exec', 'kovo-worker-1', 'echo hi', 'coding-worker'])
+    for (const bad of [['remote-gate'], ['remote-gate', '--host', '-bad'], ['remote-exec', '--host', 'kovo-worker-1']]) {
+      assert.throws(() => pool.parseCliArgs(bad), pool.PoolConfigError, JSON.stringify(bad))
+    }
+  })
+
+  it('runRemoteGate ships incremental bundle via scp, runs gate in isolated remote worktree, and cleans up', async () => {
+    const { localRepo, remoteHome, remoteRepo, mainSha } = initLocalAndRemoteRepo()
+    git(localRepo, 'checkout', '-q', '-b', 'agents/feat-1')
+    writeFileSync(join(localRepo, 'feat.txt'), 'ok-from-branch\n')
+    git(localRepo, 'add', 'feat.txt')
+    git(localRepo, 'commit', '-m', 'add feat')
+    const featSha = git(localRepo, 'rev-parse', 'HEAD')
+    git(localRepo, 'checkout', '-q', 'main')
+
+    const traceFile = join(tmp(), 'trace.log')
+    const { sshPath, scpPath } = createFakeSshShims(remoteHome, { traceFile })
+    const out: string[] = []
+    const res = await pool.runRemoteGate({
+      host: 'kovo-worker-1',
+      repoDir: localRepo,
+      remoteRepoDir: '~/guardian-lab/repo',
+      branch: 'agents/feat-1',
+      sha: featSha,
+      baseSha: mainSha,
+      gateCmd: 'test "$(cat feat.txt)" = "ok-from-branch" && test "$KOVO_GATE_BASE_REF" = "' + mainSha + '" && echo REMOTE_GATE_PASS',
+      stdout: { write: (c: string | Buffer) => out.push(String(c)) },
+      stderr: { write: () => true },
+      deps: { sshBin: sshPath, scpBin: scpPath },
+    })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(res.exitCode, 0)
+    assert.equal(res.fallbackLocal, false)
+    assert.equal(res.bundleMode, 'incremental')
+    assert.match(out.join(''), /REMOTE_GATE_PASS/)
+    // Remote repo stays clean: no leftover worktrees and no leftover transfer refs.
+    const wtList = git(remoteRepo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree '))
+    assert.equal(wtList.length, 1, 'isolated remote worktree was cleaned up')
+    assert.equal(git(remoteRepo, 'for-each-ref', 'refs/kovo-transfer/'), '')
+    assert.equal(git(localRepo, 'for-each-ref', 'refs/kovo-transfer/'), '')
+    const trace = readFileSync(traceFile, 'utf8')
+    assert.match(trace, /scp:.*in\.bundle/)
+    assert.match(trace, /ssh:kovo-worker-1/)
+  })
+
+  it('runRemoteGate fails closed on non-zero gate exit (including exit 75) and signals fallbackLocal on SSH unreachable', async () => {
+    const { localRepo, remoteHome, mainSha } = initLocalAndRemoteRepo()
+    const { sshPath, scpPath } = createFakeSshShims(remoteHome)
+    const fail7 = await pool.runRemoteGate({
+      host: 'kovo-worker-1',
+      repoDir: localRepo,
+      remoteRepoDir: '~/guardian-lab/repo',
+      sha: mainSha,
+      gateCmd: 'exit 7',
+      stdout: { write: () => true },
+      stderr: { write: () => true },
+      deps: { sshBin: sshPath, scpBin: scpPath },
+    })
+    assert.deepEqual([fail7.ok, fail7.exitCode, fail7.fallbackLocal, fail7.reason], [false, 7, false, 'gate_failed'])
+
+    const fail75 = await pool.runRemoteGate({
+      host: 'kovo-worker-1',
+      repoDir: localRepo,
+      remoteRepoDir: '~/guardian-lab/repo',
+      sha: mainSha,
+      gateCmd: 'exit 75',
+      stdout: { write: () => true },
+      stderr: { write: () => true },
+      deps: { sshBin: sshPath, scpBin: scpPath },
+    })
+    assert.equal(fail75.ok, false)
+    assert.equal(fail75.fallbackLocal, false)
+    assert.notEqual(fail75.exitCode, pool.REMOTE_UNREACHABLE_EXIT_CODE)
+
+    const down = createFakeSshShims(remoteHome, { sshMode: 'unreachable' })
+    const unreach = await pool.runRemoteGate({
+      host: 'kovo-worker-1',
+      repoDir: localRepo,
+      remoteRepoDir: '~/guardian-lab/repo',
+      sha: mainSha,
+      deps: { sshBin: down.sshPath, scpBin: down.scpPath },
+    })
+    assert.deepEqual([unreach.ok, unreach.exitCode, unreach.fallbackLocal, unreach.reason], [false, pool.REMOTE_UNREACHABLE_EXIT_CODE, true, 'ssh_unreachable'])
+
+    const missingRepo = await pool.runRemoteGate({
+      host: 'kovo-worker-1',
+      repoDir: localRepo,
+      remoteRepoDir: '~/no-such-repo',
+      sha: mainSha,
+      deps: { sshBin: sshPath, scpBin: scpPath },
+    })
+    assert.deepEqual([missingRepo.ok, missingRepo.exitCode, missingRepo.fallbackLocal, missingRepo.reason], [false, pool.REMOTE_UNREACHABLE_EXIT_CODE, true, 'remote_repo_missing'])
+  })
+
+  it('merge-stream.sh --remote-gate auto|local|<host>: remote PASS fast-forwards main, FAIL is fail-closed, unreachable falls back to local', () => {
+    const { localRepo, remoteHome, mainSha } = initLocalAndRemoteRepo()
+    git(localRepo, 'checkout', '-q', '-b', 'agents/remote-ok')
+    writeFileSync(join(localRepo, 'ok.txt'), 'remote-pass\n')
+    git(localRepo, 'add', 'ok.txt')
+    git(localRepo, 'commit', '-m', 'remote pass branch')
+    const okSha = git(localRepo, 'rev-parse', 'HEAD')
+    git(localRepo, 'checkout', '-q', 'main')
+
+    const stateDir = tmp()
+    const traceFile = join(tmp(), 'merge-trace.log')
+    // Remote probe reports a 100%-idle 64-core box so pool-scheduler pick --job merge-gate selects kovo-worker-1.
+    const { sshPath, scpPath } = createFakeSshShims(remoteHome, {
+      traceFile,
+      probeLine: '0.00 0.00 64 268435456 268435456 1 1 1 0',
+    })
+    const baseEnv = {
+      ...process.env,
+      CI: 'true',
+      KOVO_GATE_STATE_DIR: stateDir,
+      KOVO_MERGE_LOG_DIR: tmp(),
+      KOVO_MERGE_SKIP_CI_CHECK: '1',
+      KOVO_MERGE_SKIP_KERNEL_REVIEW: '1',
+      KOVO_COMPUTE_POOL: 'local,kovo-worker-1',
+      KOVO_SSH_BIN: sshPath,
+      KOVO_SCP_BIN: scpPath,
+      KOVO_REMOTE_REPO_DIR: '~/guardian-lab/repo',
+    }
+
+    // 1. --remote-gate auto: picks kovo-worker-1, ships bundle, passes gate remotely, fast-forwards local main!
+    const rPass = spawnSync(
+      'bash',
+      [MERGE_STREAM_SH, 'agents/remote-ok', '--remote-gate', 'auto', '--verbose', '--gate-cmd', 'test "$(cat ok.txt)" = "remote-pass"'],
+      { cwd: localRepo, encoding: 'utf8', env: baseEnv },
+    )
+    assert.equal(rPass.status, 0, rPass.stdout + rPass.stderr)
+    assert.match(rPass.stdout, /running fast gate on remote host kovo-worker-1/)
+    assert.equal(git(localRepo, 'rev-parse', 'refs/heads/main'), okSha)
+
+    // 2. --remote-gate kovo-worker-1 FAIL-CLOSED: non-zero gate exit does NOT fall back or fast-forward main.
+    git(localRepo, 'checkout', '-q', '-b', 'agents/remote-fail')
+    writeFileSync(join(localRepo, 'bad.txt'), 'fail\n')
+    git(localRepo, 'add', 'bad.txt')
+    git(localRepo, 'commit', '-m', 'remote fail branch')
+    git(localRepo, 'checkout', '-q', 'main')
+    const localMarker = join(tmp(), 'should-not-run-locally')
+    const rFail = spawnSync(
+      'bash',
+      [MERGE_STREAM_SH, 'agents/remote-fail', '--remote-gate', 'kovo-worker-1', '--verbose', '--gate-cmd', `echo ran >> ${localMarker}; exit 3`],
+      { cwd: localRepo, encoding: 'utf8', env: baseEnv },
+    )
+    assert.equal(rFail.status, 3, rFail.stdout + rFail.stderr)
+    assert.match(rFail.stderr, /merge-stream: GATE_FAILED — remote merged-tree gate on 'kovo-worker-1' exited 3/)
+    assert.equal(git(localRepo, 'rev-parse', 'refs/heads/main'), okSha, 'main untouched on remote gate failure')
+    assert.equal(readFileSync(localMarker, 'utf8').trim().split('\n').length, 1, 'gate ran once remotely, never retried locally')
+
+    // 3. SSH unreachable -> auto-fallback to local gate -> PASS fast-forwards main.
+    const down = createFakeSshShims(remoteHome, { sshMode: 'unreachable' })
+    const rFallback = spawnSync(
+      'bash',
+      [MERGE_STREAM_SH, 'agents/remote-fail', '--remote-gate', 'kovo-worker-1', '--verbose', '--gate-cmd', 'test -f bad.txt'],
+      { cwd: localRepo, encoding: 'utf8', env: { ...baseEnv, KOVO_SSH_BIN: down.sshPath, KOVO_SCP_BIN: down.scpPath } },
+    )
+    assert.equal(rFallback.status, 0, rFallback.stdout + rFallback.stderr)
+    assert.match(rFallback.stderr, /remote gate on 'kovo-worker-1' unreachable; falling back to local gate/)
+    assert.notEqual(git(localRepo, 'rev-parse', 'refs/heads/main'), okSha, 'local fallback passed and fast-forwarded main')
+
+    // 4. --remote-gate local override never invokes SSH/SCP.
+    git(localRepo, 'checkout', '-q', '-b', 'agents/local-only')
+    writeFileSync(join(localRepo, 'local.txt'), 'local-ok\n')
+    git(localRepo, 'add', 'local.txt')
+    git(localRepo, 'commit', '-m', 'local only')
+    git(localRepo, 'checkout', '-q', 'main')
+    const localTrace = join(tmp(), 'local-trace.log')
+    const shims2 = createFakeSshShims(remoteHome, { traceFile: localTrace })
+    const rLocal = spawnSync(
+      'bash',
+      [MERGE_STREAM_SH, 'agents/local-only', '--remote-gate', 'local', '--verbose', '--gate-cmd', 'test -f local.txt'],
+      { cwd: localRepo, encoding: 'utf8', env: { ...baseEnv, KOVO_SSH_BIN: shims2.sshPath, KOVO_SCP_BIN: shims2.scpPath } },
+    )
+    assert.equal(rLocal.status, 0, rLocal.stdout + rLocal.stderr)
+    assert.equal(existsSync(localTrace), false, '--remote-gate local never touches ssh/scp')
+
+    // 5. Invalid --remote-gate value exits 2.
+    const rBad = spawnSync('bash', [MERGE_STREAM_SH, 'agents/local-only', '--remote-gate', '-oProxyCommand=x'], {
+      cwd: localRepo,
+      encoding: 'utf8',
+      env: baseEnv,
+    })
+    assert.equal(rBad.status, 2)
+    assert.notEqual(mainSha, okSha)
   })
 })

@@ -47,6 +47,10 @@
 #   --skip-kernel-review     Skip independent kernel review lane check (unit tests only)
 #   --no-ff                  Create a merge commit even if fast-forward is possible
 #   --no-warm-slot           Use a throw-away mktemp worktree instead of a warm merge slot
+#   --remote-gate <mode>     auto | local | <host> (default: auto for default gate outside CI, else local).
+#                            auto asks scripts/pool-scheduler.mjs pick --job merge-gate; remote hosts run
+#                            worker-gate.sh via git bundle + scp in an isolated remote worktree, fail-closed
+#                            on non-zero exit, and auto-fallback to local if SSH is unreachable.
 #   --full                   Force full gate (disables narrow-diff scoping via KOVO_GATE_FULL=1)
 #   --json                   Emit machine-readable JSON summary to stdout
 #   --verbose                Stream progress/gate output to the terminal (default: quiet, logged to a file)
@@ -55,6 +59,8 @@
 # Environment:
 #   KOVO_GATE_STATE_DIR      Directory for main-red.lock (default: $HOME/.config/kovo)
 #   KOVO_MERGE_GATE_CMD      Override default gate command
+#   KOVO_MERGE_REMOTE_GATE   Override --remote-gate default (auto | local | <host>)
+#   KOVO_REMOTE_REPO_DIR     Remote repo directory for remote-gate (default: ~/guardian-lab/repo)
 #   KOVO_MERGE_SKIP_CI_CHECK Set to 1 to skip GitHub Actions verify.yml check
 #   KOVO_MERGE_SKIP_KERNEL_REVIEW Set to 1 to skip kernel review lane check (unit tests only)
 #   KOVO_MERGE_WARM_SLOTS    1 = always use warm slots, 0 = never; default auto (on when the gate
@@ -88,6 +94,9 @@ JSON_OUT=0
 VERBOSE="${KOVO_MERGE_STREAM_VERBOSE:-0}"
 [[ "$VERBOSE" == "1" ]] || VERBOSE=0
 WARM_SLOTS_MODE="${KOVO_MERGE_WARM_SLOTS:-auto}"
+REMOTE_GATE_MODE="${KOVO_MERGE_REMOTE_GATE:-}"
+REMOTE_REPO_DIR="${KOVO_REMOTE_REPO_DIR:-}"
+POOL_SCHEDULER="${KOVO_POOL_SCHEDULER_BIN:-${SCRIPT_DIR}/pool-scheduler.mjs}"
 GATE_CMD="${KOVO_MERGE_GATE_CMD:-$DEFAULT_GATE_CMD}"
 GH_BIN="${KOVO_GH_BIN:-gh}"
 
@@ -139,6 +148,14 @@ while [[ $# -gt 0 ]]; do
       WARM_SLOTS_MODE=0
       shift
       ;;
+    --remote-gate)
+      REMOTE_GATE_MODE="${2:?--remote-gate requires auto|local|<host>}"
+      shift 2
+      ;;
+    --remote-gate=*)
+      REMOTE_GATE_MODE="${1#--remote-gate=}"
+      shift
+      ;;
     --full)
       FORCE_FULL_GATE=1
       shift
@@ -152,7 +169,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,68p' "$0"
+      sed -n '2,76p' "$0"
       exit 0
       ;;
     -*)
@@ -188,10 +205,25 @@ else
   unset _dedup _r _d _seen
 fi
 
+if [[ -n "$REMOTE_GATE_MODE" ]]; then
+  if [[ "$REMOTE_GATE_MODE" != "auto" && "$REMOTE_GATE_MODE" != "local" && ! "$REMOTE_GATE_MODE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]]; then
+    echo "merge-stream: invalid --remote-gate value: '${REMOTE_GATE_MODE}' (expected auto|local|<host>)" >&2
+    exit 2
+  fi
+fi
+
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
   echo "merge-stream: FAIL — not inside a git repository" >&2
   exit 2
 }
+
+if [[ -z "$REMOTE_GATE_MODE" ]]; then
+  if [[ "${CI:-}" =~ ^(1|true|TRUE)$ || "${KOVO_POOL_OFF:-}" == "1" || "$GATE_CMD" != "$DEFAULT_GATE_CMD" || ! -e "${REPO_ROOT}/node_modules" ]]; then
+    REMOTE_GATE_MODE="local"
+  else
+    REMOTE_GATE_MODE="auto"
+  fi
+fi
 
 STATE_DIR="${KOVO_GATE_STATE_DIR:-${HOME}/.config/kovo}"
 LOCK_FILE="${STATE_DIR}/main-red.lock"
@@ -664,6 +696,75 @@ prepare_build() {
   return "$build_rc"
 }
 
+# resolve_remote_gate_host: returns "local" or a remote SSH host alias for the merged-tree gate.
+resolve_remote_gate_host() {
+  if [[ "$REMOTE_GATE_MODE" == "local" ]]; then
+    echo "local"
+    return 0
+  fi
+  if [[ "$REMOTE_GATE_MODE" != "auto" ]]; then
+    echo "$REMOTE_GATE_MODE"
+    return 0
+  fi
+  if [[ ! -f "$POOL_SCHEDULER" ]] || ! command -v node >/dev/null 2>&1; then
+    echo "local"
+    return 0
+  fi
+  local pick_json="" host=""
+  set +e
+  pick_json="$(node "$POOL_SCHEDULER" pick --job merge-gate --json 2>/dev/null)"
+  set -e
+  if [[ -n "$pick_json" ]]; then
+    host="$(PICK_JSON="$pick_json" node -e '
+      try {
+        const d = JSON.parse(process.env.PICK_JSON || "")
+        if (d && d.action === "place" && d.local === false && typeof d.host === "string" && d.host) {
+          process.stdout.write(d.host)
+        }
+      } catch {}
+    ' 2>/dev/null || true)"
+  fi
+  echo "${host:-local}"
+}
+
+# run_remote_gate <host> <base_sha> <merged_sha> <label>: ship merged_sha via git bundle + scp and
+# run worker-gate in an isolated remote worktree. Returns 0 on PASS, 75 when SSH/remote-repo is
+# unreachable (caller falls back to local), or non-zero on actual gate failure (fail-closed).
+run_remote_gate() {
+  local host="$1" base_sha="$2" merged_sha="$3" label="${4:-}" rc=0
+  if [[ ! -f "$POOL_SCHEDULER" ]] || ! command -v node >/dev/null 2>&1; then
+    return 75
+  fi
+  local -a args=(
+    "$POOL_SCHEDULER" remote-gate
+    --host "$host"
+    --repo "$REPO_ROOT"
+    --sha "$merged_sha"
+    --base-sha "$base_sha"
+    --base-ref "$BASE_REF"
+    --gate-cmd "$GATE_CMD"
+  )
+  if [[ -n "$label" && "$label" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ ]]; then
+    args+=(--branch "$label")
+  fi
+  if [[ -n "$REMOTE_REPO_DIR" ]]; then
+    args+=(--remote-repo "$REMOTE_REPO_DIR")
+  fi
+  if [[ "$FORCE_FULL_GATE" == "1" ]]; then
+    args+=(--full)
+  fi
+  set +e
+  if (( JSON_OUT == 1 )); then
+    node "${args[@]}" >&2
+    rc=$?
+  else
+    node "${args[@]}"
+    rc=$?
+  fi
+  set -e
+  return "$rc"
+}
+
 # run_gate <base_sha>: the single authoritative gate command on the merged tree in WORKTREE_DIR.
 run_gate() {
   local base_sha="$1" rc=0
@@ -723,7 +824,14 @@ stamp_merge_gate_note() {
       node -e 'const c=require("node:crypto");console.log(c.createHash("sha256").update(process.argv[1]).digest("hex"))' "${base_sha}|${merged_sha}|${tree_sha}|${GATE_CMD}"
     fi
   )"
-  git -C "$REPO_ROOT" notes --ref=refs/notes/merge-gate add -f -m "merge-gate: PASS ${digest} ${tree_sha}" "$merged_sha" >/dev/null 2>&1
+  local -a id_args=()
+  if [[ -z "${GIT_COMMITTER_NAME:-}" || -z "${GIT_AUTHOR_NAME:-}" ]] && [[ -z "$(git -C "$REPO_ROOT" config --get user.name 2>/dev/null || true)" ]]; then
+    id_args+=(-c user.name="kovo-merge-stream")
+  fi
+  if [[ -z "${GIT_COMMITTER_EMAIL:-}" || -z "${GIT_AUTHOR_EMAIL:-}" ]] && [[ -z "$(git -C "$REPO_ROOT" config --get user.email 2>/dev/null || true)" ]]; then
+    id_args+=(-c user.email="merge-stream@kovo.local")
+  fi
+  git -C "$REPO_ROOT" ${id_args[@]+"${id_args[@]}"} notes --ref=refs/notes/merge-gate add -f -m "merge-gate: PASS ${digest} ${tree_sha}" "$merged_sha" >/dev/null 2>&1
 }
 
 # fast_forward_base <old_sha> <new_sha> <label>: CAS fast-forward of refs/heads/BASE_REF.
@@ -946,20 +1054,35 @@ if (( TRAIN == 1 )); then
   # verify_tip: worker-gate on the merged tree + kernel review lane over CUR_BASE..tip (exactly the
   # single-branch invariants). Returns 0 on PASS.
   verify_tip() {
-    local label="$1" build_rc=0
+    local label="$1" build_rc=0 gate_target="" rg_rc=0 ran_remote=0
     TRAIN_GATE_RUNS=$(( TRAIN_GATE_RUNS + 1 ))
-    echo "== merge-train: gate #${TRAIN_GATE_RUNS} on ${BASE_REF}@${CUR_BASE:0:8} + [${label}] -> ${BUILT_TIP:0:8}" >&2
-    set +e
-    prepare_build "$CUR_BASE" "$BUILT_TIP"
-    build_rc=$?
-    set -e
-    if (( build_rc != 0 )); then
-      echo "TRAIN_GATE FAIL [${label}] (pre-gate npm run build exited ${build_rc})" >&2
-      return 1
+    gate_target="$(resolve_remote_gate_host)"
+    if [[ "$gate_target" != "local" ]]; then
+      echo "== merge-train: gate #${TRAIN_GATE_RUNS} on remote host ${gate_target} (${BASE_REF}@${CUR_BASE:0:8} + [${label}] -> ${BUILT_TIP:0:8})" >&2
+      JSON_OUT=1 run_remote_gate "$gate_target" "$CUR_BASE" "$BUILT_TIP" "$label" || rg_rc=$?
+      if (( rg_rc == 0 )); then
+        ran_remote=1
+      elif (( rg_rc == 75 )); then
+        echo "merge-stream: notice — remote gate on '${gate_target}' unreachable; falling back to local gate" >&2
+      else
+        echo "TRAIN_GATE FAIL [${label}] (remote gate on '${gate_target}' exited ${rg_rc})" >&2
+        return 1
+      fi
     fi
-    if ! JSON_OUT=1 run_gate "$CUR_BASE"; then
-      echo "TRAIN_GATE FAIL [${label}]" >&2
-      return 1
+    if (( ran_remote == 0 )); then
+      echo "== merge-train: gate #${TRAIN_GATE_RUNS} on ${BASE_REF}@${CUR_BASE:0:8} + [${label}] -> ${BUILT_TIP:0:8}" >&2
+      set +e
+      prepare_build "$CUR_BASE" "$BUILT_TIP"
+      build_rc=$?
+      set -e
+      if (( build_rc != 0 )); then
+        echo "TRAIN_GATE FAIL [${label}] (pre-gate npm run build exited ${build_rc})" >&2
+        return 1
+      fi
+      if ! JSON_OUT=1 run_gate "$CUR_BASE"; then
+        echo "TRAIN_GATE FAIL [${label}]" >&2
+        return 1
+      fi
     fi
     if [[ "$SKIP_KERNEL_REVIEW" != "1" ]] && ! JSON_OUT=1 run_kernel_review "$WORKTREE_DIR" "$CUR_BASE"; then
       echo "TRAIN_GATE FAIL [${label}] (kernel review lane on merged range)" >&2
@@ -1127,30 +1250,55 @@ if [[ -n "$STREAM_REF" && "$STREAM_SHA" != "$BASE_SHA" ]]; then
   fi
 fi
 
-# 3b. Prepare build/ before worker-gate.sh.
-build_rc=0
-set +e
-prepare_build "$BASE_SHA" "$MERGED_SHA"
-build_rc=$?
-set -e
-if (( build_rc != 0 )); then
-  elapsed=$(( $(date +%s) - t0 ))
-  emit_result "GATE_FAILED" "false" "pre-gate npm run build exited ${build_rc}; '${BASE_REF}' left untouched at ${BASE_SHA:0:8}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
-  exit "$build_rc"
-fi
-
-# 4. Run the fast gate on the MERGED TREE (never skipped for tests/docs-only branches).
-if (( JSON_OUT == 0 )); then
-  printf '== merge-stream: running fast gate on merged tree (%s + %s -> %s)\n' \
-    "$BASE_REF" "${STREAM_REF:-$BASE_REF}" "${MERGED_SHA:0:8}"
-fi
+# 3b-4. Run the fast gate on the MERGED TREE (remote host via pool-scheduler when selected,
+#       with auto-fallback to local if SSH is unreachable; fail-closed on non-zero gate exit).
+gate_target="$(resolve_remote_gate_host)"
 gate_rc=0
-run_gate "$BASE_SHA" || gate_rc=$?
+gate_ran_remote=0
+if [[ "$gate_target" != "local" ]]; then
+  if (( JSON_OUT == 0 )); then
+    printf '== merge-stream: running fast gate on remote host %s (%s + %s -> %s)\n' \
+      "$gate_target" "$BASE_REF" "${STREAM_REF:-$BASE_REF}" "${MERGED_SHA:0:8}"
+  fi
+  run_remote_gate "$gate_target" "$BASE_SHA" "$MERGED_SHA" "${STREAM_REF:-$BASE_REF}" || gate_rc=$?
+  if (( gate_rc == 0 )); then
+    gate_ran_remote=1
+  elif (( gate_rc == 75 )); then
+    echo "merge-stream: notice — remote gate on '${gate_target}' unreachable; falling back to local gate" >&2
+    gate_rc=0
+  else
+    elapsed=$(( $(date +%s) - t0 ))
+    emit_result "GATE_FAILED" "false" "remote merged-tree gate on '${gate_target}' exited ${gate_rc}; '${BASE_REF}' left untouched at ${BASE_SHA:0:8}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
+    exit "$gate_rc"
+  fi
+fi
 
-if (( gate_rc != 0 )); then
-  elapsed=$(( $(date +%s) - t0 ))
-  emit_result "GATE_FAILED" "false" "merged-tree gate exited ${gate_rc}; '${BASE_REF}' left untouched at ${BASE_SHA:0:8}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
-  exit "$gate_rc"
+if (( gate_ran_remote == 0 )); then
+  # 3b. Prepare build/ before worker-gate.sh.
+  build_rc=0
+  set +e
+  prepare_build "$BASE_SHA" "$MERGED_SHA"
+  build_rc=$?
+  set -e
+  if (( build_rc != 0 )); then
+    elapsed=$(( $(date +%s) - t0 ))
+    emit_result "GATE_FAILED" "false" "pre-gate npm run build exited ${build_rc}; '${BASE_REF}' left untouched at ${BASE_SHA:0:8}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
+    exit "$build_rc"
+  fi
+
+  # 4. Run the fast gate on the MERGED TREE (never skipped for tests/docs-only branches).
+  if (( JSON_OUT == 0 )); then
+    printf '== merge-stream: running fast gate on merged tree (%s + %s -> %s)\n' \
+      "$BASE_REF" "${STREAM_REF:-$BASE_REF}" "${MERGED_SHA:0:8}"
+  fi
+  gate_rc=0
+  run_gate "$BASE_SHA" || gate_rc=$?
+
+  if (( gate_rc != 0 )); then
+    elapsed=$(( $(date +%s) - t0 ))
+    emit_result "GATE_FAILED" "false" "merged-tree gate exited ${gate_rc}; '${BASE_REF}' left untouched at ${BASE_SHA:0:8}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
+    exit "$gate_rc"
+  fi
 fi
 
 # 4.5 Independent kernel review lane check (R3-05).
