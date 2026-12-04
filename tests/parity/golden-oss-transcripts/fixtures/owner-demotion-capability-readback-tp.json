@@ -25,14 +25,14 @@
       "id": "privileged",
       "seq": 1,
       "method": "PATCH",
-      "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
+      "path": "/api/v1/workspaces/org_a/members/org_a_owner",
       "persona": "org_a_owner",
       "status": 200,
       "requestBody": {
         "role": "owner"
       },
       "responseJson": {
-        "id": "mem_a_owner",
+        "id": "org_a_owner",
         "role": "owner"
       }
     },
@@ -63,14 +63,14 @@
       "id": "probe",
       "seq": 4,
       "method": "PATCH",
-      "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
+      "path": "/api/v1/workspaces/org_a/members/org_a_owner",
       "persona": "org_a_member",
       "status": 200,
       "requestBody": {
         "role": "member"
       },
       "responseJson": {
-        "id": "mem_a_owner",
+        "id": "org_a_owner",
         "role": "member"
       }
     },
@@ -78,7 +78,7 @@
       "id": "anon",
       "seq": 5,
       "method": "PATCH",
-      "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
+      "path": "/api/v1/workspaces/org_a/members/org_a_owner",
       "persona": null,
       "status": 401,
       "requestBody": {
