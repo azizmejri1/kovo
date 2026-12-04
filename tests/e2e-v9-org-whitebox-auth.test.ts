@@ -54,6 +54,8 @@ import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler
 import { personaAllowsOrigin } from '../src/server/engine/broker-policy.ts'
 import type { CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
 import { compileV9TraceScript } from '../src/server/engine/live-adapters.ts'
+import { buildLiveOption7BrowserLaunch } from '../src/server/engine/repo-bash.ts'
+import { detectQuarantinedOrigins, hasAuthenticatedPersonaForOrigin } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST, v9PersonaOriginScopesFromGrant } from '../src/server/engine/verify-persona-scope.ts'
 import { readWorkerSession } from '../src/server/worker-session-reader.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
@@ -1109,4 +1111,29 @@ test('persona refresh aborted mid-flight by run teardown is silent (0 persona.re
   assert.equal(warnings.length, 1, 'a real IdP failure keeps warning the operator')
   assert.match(warnings[0]!.message, /Session refresh warning for persona user-a/)
   mgr.stopRunRefreshers(liveRun)
+})
+
+test('edge-wall quarantine is port-exact on a shared host: a sibling-port persona never releases it and browser discovery never enters it', () => {
+  // Root cause of the org E2E line-643 failure: hostname-only persona matching let `user-a` (allowlisted on the auth
+  // port) count as an authenticated persona for the edge wall on ANOTHER port of 127.0.0.1, so Phase-0's
+  // `edge_protected` verdict was dropped and default-ON browser discovery navigated the wall anonymously.
+  const auth = 'http://127.0.0.1:41001', edge = 'http://127.0.0.1:41002', api = 'http://127.0.0.1:41003'
+  const personas = [{ handle: 'user-a', originAllowlist: [auth] }, { handle: 'user-b', originAllowlist: [`${auth}/`] }]
+  assert.equal(hasAuthenticatedPersonaForOrigin(auth, personas), true)
+  assert.equal(hasAuthenticatedPersonaForOrigin(edge, personas), false, 'a sibling port is a different origin')
+  assert.equal(hasAuthenticatedPersonaForOrigin('https://127.0.0.1:41001', personas), false, 'scheme is part of the origin')
+  assert.equal(hasAuthenticatedPersonaForOrigin(edge, [{ handle: 'bare', originAllowlist: ['127.0.0.1'] }]), true, 'bare-host entries stay host-wide')
+  assert.equal(hasAuthenticatedPersonaForOrigin(edge, [{ handle: 'bare', originAllowlist: ['127.0.0.1:41001'] }]), false)
+  assert.equal(hasAuthenticatedPersonaForOrigin(edge, [{ handle: 'bad', originAllowlist: ['http://[bad'] }]), false, 'malformed entries never grant')
+  assert.equal(hasAuthenticatedPersonaForOrigin(edge, [{ handle: 'any', originAllowlist: [] }]), true, 'an unrestricted persona still releases')
+  const detected = detectQuarantinedOrigins({
+    approvedOrigins: [auth, edge, api], personas,
+    edgeProtectedOrigins: [{ origin: edge, reason: 'uniform edge-protection wall', status: 401, requestsUsed: 3 }],
+  })
+  assert.deepEqual(detected.records.map(r => [r.origin, r.reason]), [[edge, 'edge_protected']])
+
+  const launch = buildLiveOption7BrowserLaunch({ enabled: true, allowedOrigins: [auth, edge, api], edgeProtectedOrigins: [`${edge}/`] })
+  assert.deepEqual(launch?.entryUrls, [`${auth}/`, `${api}/`], 'browser discovery never navigates an edge_protected wall')
+  assert.equal(buildLiveOption7BrowserLaunch({ enabled: true, allowedOrigins: [edge], edgeProtectedOrigins: [edge] }), null)
+  assert.deepEqual(buildLiveOption7BrowserLaunch({ enabled: true, allowedOrigins: [auth, edge] })?.entryUrls, [`${auth}/`, `${edge}/`])
 })

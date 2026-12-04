@@ -381,13 +381,19 @@ function resolveBrowserPersonaAuth(input: {
   }
 }
 
+const sameOrigin = (a: string, b: string): boolean => {
+  try { return new URL(a).origin === new URL(b).origin } catch { return false }
+}
+
 /**
  * Browser discovery launch for the Option 7 seam: `null` unless explicitly enabled and at least one http(s) origin is approved.
- * With the run's `originGuard`, origins already quarantined (e.g. Phase-0 timeout-proven dead hosts) never get an entry URL.
+ * With the run's `originGuard`, origins already quarantined (e.g. Phase-0 timeout-proven dead hosts) never get an entry URL;
+ * `edgeProtectedOrigins` (Phase-0 `edge_protected` 401 walls, never breaker-tripped) never get an anonymous entry navigation either.
  * When `tier >= 2` and `personas` includes a `victimOwner` with credentials/cookies/headers, attaches them + `personaLabel`.
  */
 export function buildLiveOption7BrowserLaunch(input: {
   readonly enabled: boolean; readonly allowedOrigins: readonly string[]; readonly originGuard?: BrowserOriginGuard
+  readonly edgeProtectedOrigins?: readonly string[]
   readonly tier?: number; readonly personas?: ReadonlyMap<string, ResolvedPersona>; readonly principals?: readonly GridPrincipal[]
   readonly personaLabel?: string; readonly extraHTTPHeaders?: Readonly<Record<string, string>>
   readonly cookies?: readonly BrowserAuthCookie[]; readonly initScript?: string; readonly secrets?: readonly NamedSecret[]
@@ -400,7 +406,8 @@ export function buildLiveOption7BrowserLaunch(input: {
       if ((url.protocol === 'http:' || url.protocol === 'https:') && !origins.includes(url.origin)) origins.push(url.origin)
     } catch { /* non-URL scope entries are not browsable */ }
   }
-  const browsable = origins.filter(o => !input.originGuard?.isQuarantined(o))
+  const edgeWalls = new Set(origins.filter(o => input.edgeProtectedOrigins?.some(e => sameOrigin(e, o))))
+  const browsable = origins.filter(o => !edgeWalls.has(o) && !input.originGuard?.isQuarantined(o))
   if (browsable.length === 0) return null
   const auth = resolveBrowserPersonaAuth({ ...input, browsable })
   return { allowedOrigins: origins, entryUrls: browsable.slice(0, MAX_BROWSER_ENTRY_URLS).map(o => `${o}/`), ...auth }
@@ -415,6 +422,8 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
   /** Run scope that adopts the `repo_bash` pool for LIFO teardown (in addition to the returned `closeRepoBash`). */
   readonly scope?: RunScope
   readonly browserDiscovery?: boolean; readonly allowedOrigins: readonly string[]; readonly onError?: (message: string) => void
+  /** Phase-0 `edge_protected` origins (C11-A): excluded from anonymous browser entry navigations. */
+  readonly edgeProtectedOrigins?: readonly string[]
   readonly tier?: number; readonly personas?: ReadonlyMap<string, ResolvedPersona>; readonly principals?: readonly GridPrincipal[]
   readonly secrets?: readonly NamedSecret[]
   /** The run's HTTP `HostTimeoutBreaker` (+ its `host.quarantined` hooks): browser navigations share its quarantine + hang budget. */
@@ -424,7 +433,8 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
   const originGuard = input.hostBreaker ? createBreakerBrowserOriginGuard(input.hostBreaker.breaker, input.hostBreaker.hooks) : undefined
   const browser = buildLiveOption7BrowserLaunch({
     enabled: input.browserDiscovery ?? isBrowserDiscoveryEnabled(input.env ?? process.env), allowedOrigins: input.allowedOrigins,
-    ...(originGuard ? { originGuard } : {}), ...(input.tier !== undefined ? { tier: input.tier } : {}),
+    ...(originGuard ? { originGuard } : {}), ...(input.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: input.edgeProtectedOrigins } : {}),
+    ...(input.tier !== undefined ? { tier: input.tier } : {}),
     ...(input.personas ? { personas: input.personas } : {}), ...(input.principals ? { principals: input.principals } : {}),
     ...(input.secrets ? { secrets: input.secrets } : {}),
   })
