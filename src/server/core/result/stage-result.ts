@@ -12,7 +12,7 @@
  *                 destructive step, refuse to export, keep the outbox row for retry, ...).
  *
  * `attempt()` wraps a thunk with an optional bounded transient-retry policy (e.g. SQLITE_BUSY) and
- * converts thrown errors into a structured, secret-free `StageFailure`. `RunCompletenessVerdict`
+ * converts thrown errors into a structured, secret-free `StageFailure`. `RunCompletenessReport`
  * aggregates many stage outcomes into one verdict so a run that silently skipped an advisory stage
  * can never claim to be complete.
  *
@@ -253,8 +253,8 @@ export function reportDegradedStages(
   return reported
 }
 
-/** Aggregated completeness verdict across every stage of a run / maintenance cycle. */
-export interface RunCompletenessVerdict {
+/** Aggregated completeness report across every stage of a run / maintenance cycle. */
+export interface RunCompletenessReport {
   /** `complete` only when every stage is `ok`. */
   readonly verdict: 'complete' | 'degraded' | 'faulted'
   readonly complete: boolean
@@ -266,7 +266,7 @@ export interface RunCompletenessVerdict {
   readonly degradedStages: readonly string[]
 }
 
-export function runCompletenessVerdict(results: Iterable<StageResult<unknown>>): RunCompletenessVerdict {
+export function buildRunCompletenessReport(results: Iterable<StageResult<unknown>>): RunCompletenessReport {
   const stages: Array<{ stage: string; status: StageResult<unknown>['status']; codes: string[] }> = []
   const failures: StageFailure[] = []
   const faultedStages: string[] = []

@@ -14,12 +14,12 @@
  *    consumes ONE transactional liveness snapshot (`repos/evidence-pins.ts`) that pins active-run
  *    evidence in `evidence_pins`. If ANY liveness query errors (SQLITE_BUSY after bounded retry,
  *    missing required table, corrupt reference JSON) the whole GC aborts with zero rows/files deleted
- *    and the report carries the `StageResult` fault plus a `RunCompletenessVerdict`.
+ *    and the report carries the `StageResult` fault plus a `RunCompletenessReport`.
  */
 import { lstatSync, readdirSync, rmdirSync, unlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { runCompletenessVerdict, stageFault, stageOk, unwrapStage, attempt } from '../core/result/stage-result.ts'
-import type { RunCompletenessVerdict, StageResult } from '../core/result/stage-result.ts'
+import { buildRunCompletenessReport, stageFault, stageOk, unwrapStage, attempt } from '../core/result/stage-result.ts'
+import type { RunCompletenessReport, StageResult } from '../core/result/stage-result.ts'
 import { isEligibleForArtifactTtlPurge } from '../run-status.ts'
 import { SqliteCanaryOutbox } from './repos/canary-outbox.ts'
 import { collectGcLivenessSnapshot } from './repos/evidence-pins.ts'
@@ -184,7 +184,7 @@ export interface StorageMaintenanceReport {
    */
   canaryOutbox: { observed: number; promoted: number; deadLetter: number; pruned: number } | null
   /** Aggregated per-stage verdict; `complete` only when every stage succeeded. */
-  completeness: RunCompletenessVerdict
+  completeness: RunCompletenessReport
 }
 
 function emptyOrphanSweepReport(): OrphanSweepReport {
@@ -918,7 +918,7 @@ export class StorageMaintenanceController {
         gcAborted,
         pins: liveness?.pins ?? { pinned: 0, released: 0, expired: 0 },
         canaryOutbox,
-        completeness: runCompletenessVerdict(stages),
+        completeness: buildRunCompletenessReport(stages),
       }
       this.latestReport = report
       return report

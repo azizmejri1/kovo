@@ -29,7 +29,7 @@ import {
   RedactionUnavailableError,
   reportDegradedStages,
   requireRedactionKeyring,
-  runCompletenessVerdict,
+  buildRunCompletenessReport,
   StageFaultError,
   stageOk,
 } from '../src/server/core/result/stage-result.ts'
@@ -351,7 +351,7 @@ test('C8-S5 StageResult algebra: attempt retries bounded SQLITE_BUSY, keyrings, 
 
   const degraded = degradeTo(nonTransient, [] as string[])
   assert.equal(degraded.status, 'degraded')
-  const verdict = runCompletenessVerdict([stageOk('a', 1), degraded])
+  const verdict = buildRunCompletenessReport([stageOk('a', 1), degraded])
   assert.equal(verdict.verdict, 'degraded')
   assert.equal(verdict.complete, false)
   assert.deepEqual(verdict.degradedStages, ['unit.hard'])
