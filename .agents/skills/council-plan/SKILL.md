@@ -39,6 +39,50 @@ proposals, all pinned by the `dispatch-worker.mjs` no-fallback watchdog.
 
 ---
 
+## Anti-Debt Protocol (canonical planning spec)
+
+Operator-approved (`ANTI-DEBT-PROTOCOL: a`). Clean blueprints decay in two ways
+during multi-stream execution. **Hollow wiring** is a primitive that is
+unit-tested against mocks but never reached from a real entrypoint. **Flag
+rot** is a default-OFF dual path left on `main`. Both come from edges that fall
+into the lease gap between two streams. This skill owns the planning
+artifacts. The execution lifecycle and exit gate live in [`room-manager` §6 *Anti-Debt Protocol execution*](../room-manager/SKILL.md#anti-debt-protocol-execution),
+and the full-speed dispatch pattern lives in [`max-throughput` §6](../max-throughput/SKILL.md#6-anti-debt-waves-at-full-speed).
+
+**1. Seam-Edge Table (mandatory in every seat proposal AND every blueprint).**
+
+| Edge ID | Producer (file:fn) | Consumer (file:fn) | Real Production Entrypoint (cli/execution/engine) | Live-Trace Counter > 0 Assertion | Owning Stream |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `E1` | `src/server/<dir>/a.ts:emitFoo` | `src/server/<dir>/b.ts:consumeFoo` | `execution` | `<counter>` `> 0` in the real loopback trace | `<wave>-foo-wiring` |
+
+- **One row per hop** that crosses a stream lease or a box in the architecture
+  diagram (call, event, persisted record, tool/schema/prompt contract).
+- **Exactly one owning stream per edge.** The owner writes the consumer-side
+  wiring and the live-trace assertion. `A/B`, `shared`, `tbd`, or a blank owner
+  is a defect. A cross-lease edge goes to one side (usually the consumer) or to
+  a dedicated wiring stream, and never stays in the gap.
+- **Trace to a real production entrypoint.** The entrypoint is `cli`
+  (`kovo-bench` / CLI command), `execution` (a real `Execution` run), or
+  `engine` (a default pipeline stage). A primitive that is reachable only from
+  unit tests or mocks is unwired, and the blueprint is incomplete.
+- **The live-trace assertion is a named counter or event** that the real
+  end-to-end loopback trace asserts `> 0`. A mocked unit assertion does not
+  count.
+
+**2. Legacy Dual Paths Deleted in Same Cutover (mandatory list).** Each legacy
+module, path, or flag the design replaces gets a row naming it, its deleting
+stream, and the cutover merge that removes it. The target is zero default-OFF
+pipeline feature flags on `main`. A "keep legacy behind a flag for now" row is
+a blueprint defect, not a phase.
+
+**3. Completeness check.** A blueprint is complete only when:
+- every diagram arrow that crosses a stream boundary has a Seam-Edge row;
+- every new primitive is a Producer in at least one row with a real entrypoint;
+- every owner is a named stream in the phase plan;
+- every replaced path has a deletion row.
+
+---
+
 ## Step-by-Step Procedure
 
 ### Step 1 — Write One Grounded, Shared Brief + 4 Lens Briefs
@@ -46,12 +90,13 @@ Create `<artifactDir>/scratch/council-brief-<slug>.md` (keep it **<= 120 lines**
 1. **The Problem & Empirical Baseline:** Exact observed symptoms, metrics, spend/latency/recall numbers, and why incremental tweaks failed.
 2. **Hard Invariants & Constraints:** Safety/zero-FP rules, review lanes, file-size/complexity budgets, and a **polyglot / anti-overfitting check** (state explicitly if the solution must generalize beyond one language, framework, or benchmark).
 3. **Key Codebase Anchors:** Repo-relative paths + key subsystems/directories to inspect read-only (never dump raw logs or massive files). Seats read the tree at the dispatcher's `HEAD`.
-4. **Forced Output Contract (all 4 seats answer the exact same 5 sections):**
+4. **Forced Output Contract (all 4 seats answer the exact same 6 sections):**
    - Root structural diagnosis (with exact `file:line` evidence)
    - Core paradigm shift & replacement architecture (with diagram)
    - Top 5–6 boldest concrete moves ranked by impact ÷ effort (**including exact legacy modules/hacks to DELETE**)
    - Phased rollout plan (Phase 1 immediate unblocks → Phase 2 core leap → Phase 3 moonshot)
    - Falsifiable milestone gates & held-out evaluation criteria
+   - **Seam-Edge Table + Legacy Dual Paths Deleted in Same Cutover** ([Anti-Debt Protocol](#anti-debt-protocol-canonical-planning-spec); paste its exact table header into the brief)
 5. **Filter-Hygiene Rule:** Frame the brief in neutral systems-engineering / defensive-QA / software-architecture terms — zero raw exploit strings, zero secrets, zero raw debug dumps — so every seat engages at full depth without spurious safety stops.
 
 Then write one prompt file per seat, `scratch/council-<slug>-<seat>.prompt.md`
@@ -153,10 +198,11 @@ Write `<artifactDir>/<slug>-architecture.md` with `ArtifactMetadata: { UserFacin
 6. **Top 5–6 Ranked Concrete Moves:** Exact modules to create/edit **AND** exact legacy paths/hacks to **delete** (striving for net complexity reduction), plus explicit safety/review gates.
 7. **Generalization & Anti-Overfitting Check:** Verify the design doesn't overindex on one language/framework/app, and define a held-out evaluation set.
 8. **Phased Rollout & Falsifiable Gates:** Phase 1 (quick structural unblocks), Phase 2 (core leap), Phase 3 (moonshot), each with hard numeric exit criteria.
+9. **Seam-Edge Table + Legacy Dual Paths Deleted in Same Cutover:** Merge and de-duplicate the seats' tables into one, resolving every owner conflict to a single stream from item 8. Then run the [completeness check](#anti-debt-protocol-canonical-planning-spec). Any gap means the blueprint is still a draft.
 
 ---
 
 ### Step 5 — Deliver Concisely to the User
 - Link the blueprint artifact (`file://`) and the 4 raw proposals (`scratch/`).
 - **Do NOT re-summarize the entire artifact** — highlight only the 2–3 sharpest convergent insights, any ground-truth surprises, and the key decision needed to start Phase 1.
-- Present one clean, unambiguous next-step choice (e.g., start Phase 1 parallel streams — dispatched as one `kovo-dispatch.mjs --batch` — adjust scope, or dig into a specific phase).
+- Present one clean, unambiguous next-step choice (e.g., start Phase 1 parallel streams — dispatched as one `kovo-dispatch.mjs --batch` whose streams are the Seam-Edge owners — adjust scope, or dig into a specific phase).
