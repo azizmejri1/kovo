@@ -1,25 +1,20 @@
 /**
- * Recall v11 Move 4a — K3 Observed Capability Lattice (pure confirmation-kernel core).
+ * Recall v11 Move 4a — K3 observed capability lattice (pure confirmation-kernel core).
  *
- * Orders principals by OBSERVED capability only — zero role-name tables, zero rank heuristics. Two principals
- * are compared solely on ONF-identical operations inside ONE tenant: same origin, canonical operation key,
- * concrete canonical target (path + sorted query) and canonical request-argument shape. Distinct auth states
- * of one user (e.g. pre/post step-up) are just distinct opaque principals ordered by the same evidence.
+ * Orders principals by OBSERVED capability only (no role-name tables or rank heuristics), comparing ONF-identical
+ * operations inside ONE tenant. Distinct auth states of one user are just distinct opaque principals.
+ *   - Denied: 401/403 (non-substantive) or a 2xx GraphQL envelope whose EVERY error is FORBIDDEN/UNAUTHENTICATED
+ *     with null data. 400/404/422/5xx and other typed errors are neutral.
+ *   - Success: 2xx + semantic `ok` + substantive, non-error body.
+ *   - Edge `p ≺ q`: >=1 stable witness cell (p only denied, q only succeeded) AND zero counter cells. Closure-cycle
+ *     principals are poisoned; inferred edges contradicted by a counter cell are dropped.
  *
- *   - Denial is strictly authorization: HTTP 401/403 (non-substantive) or a 2xx GraphQL envelope whose EVERY
- *     error carries `FORBIDDEN`/`UNAUTHENTICATED` with null data. 400/404/422/5xx and other typed errors are
- *     neutral (never a denial, never a success).
- *   - Success is 2xx + semantic `ok` + substantive, non-error body.
- *   - Edge `p ≺ q` needs >=1 stable witness cell (p only denied, q only succeeded, no replay disagreement) AND
- *     zero counter cells (p succeeded while q was denied, in any stability). Transitive closure follows; any
- *     principal on a closure cycle is poisoned and any inferred edge contradicted by a counter cell is dropped.
- *
- * Strictly pure and synchronous: no I/O, no clocks, no randomness, no module-level mutable state.
+ * Pure and synchronous: no I/O, clocks, randomness, or module-level mutable state.
  */
 import { isHttp2xx, isHttpAuthDenied } from '../fact-graph/predicates.ts'
 import type { FactExchange, FactPredicateOutcome } from '../fact-graph/types.ts'
 
-/** Minimal structural fact view (any `FactExchange` qualifies). `replayVerified: false` marks a replay disagreement. */
+/** Structural fact view; `replayVerified: false` marks a replay disagreement. */
 export type CapabilityFact = Pick<FactExchange,
   | 'exchangeId' | 'seq' | 'origin' | 'transport' | 'operationKey' | 'pathAndQuery' | 'isReadOperation' | 'canonicalActor' | 'tenant'
   | 'status' | 'semanticOutcome' | 'hasTypedDenialError' | 'isSubstantive' | 'requestJson' | 'requestBody' | 'responseJson'
@@ -29,7 +24,7 @@ type CapabilityOutcome = 'success' | 'denied' | 'neutral' | 'unstable'
 
 export interface TenantCapabilityLattice {
   readonly principals: readonly string[]
-  /** `edgeKey(p, q)` present iff `p ≺ q` (q strictly dominates p) after closure and fail-closed pruning. */
+  /** `edgeKey(p, q)` present iff `p ≺ q` after closure and fail-closed pruning. */
   readonly dominance: ReadonlySet<string>
 }
 export interface CapabilityLattice { readonly tenants: ReadonlyMap<string, TenantCapabilityLattice> }
@@ -67,7 +62,7 @@ function isGraphqlAuthzDenial(json: unknown): boolean {
   })
 }
 
-/** Strict outcome: only 401/403 or an all-authz GraphQL error envelope is `denied`; validation/not-found/5xx stay `neutral`. */
+/** Only 401/403 or an all-authz GraphQL envelope is `denied`. */
 function classifyCapabilityOutcome(f: CapabilityFact): CapabilityOutcome {
   if (f.replayVerified === false) return 'unstable'
   if (isHttpAuthDenied(f.status)) return f.isSubstantive ? 'neutral' : 'denied'
@@ -84,7 +79,7 @@ function argShape(node: unknown, depth = 0): string {
   return typeof node === 'string' ? 's' : typeof node === 'number' ? 'd' : typeof node === 'boolean' ? 'b' : '?'
 }
 
-/** Exact, order-canonical request VALUE encoding (sorted object keys, ordered arrays); `null` = too deep to key (fail closed). */
+/** Exact request value encoding (sorted keys); `null` = too deep (fail closed). */
 function canonValue(node: unknown, depth = 0): string | null {
   if (depth > MAX_VALUE_DEPTH) return null
   if (Array.isArray(node)) {
@@ -98,14 +93,14 @@ function canonValue(node: unknown, depth = 0): string | null {
   return node === undefined ? 'u' : JSON.stringify(node) ?? '?'
 }
 
-/** Split a request target; query pairs are percent-encoded before joining so `&`/`=` inside keys or values never collide. */
+/** Query pairs are percent-encoded so `&`/`=` inside keys or values never collide. */
 function splitTarget(pathAndQuery: string): { path: string; query: string } {
   const raw = pathAndQuery.split('#')[0] ?? '', qi = raw.indexOf('?')
   const pairs = qi >= 0 ? [...new URLSearchParams(raw.slice(qi + 1))].map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`) : []
   return { path: qi >= 0 ? raw.slice(0, qi) : raw, query: pairs.sort().join('&') }
 }
 
-/** Lossy-by-design normalized path (case, duplicate/trailing slashes, dot-segments) — used ONLY to widen guard/counter scope. */
+/** Lossy normalized path — ONLY widens guard/counter scope. */
 function looseTarget(pathAndQuery: string): string {
   const { path, query } = splitTarget(pathAndQuery), segs: string[] = []
   for (const seg of path.toLowerCase().split('/')) {
@@ -116,15 +111,15 @@ function looseTarget(pathAndQuery: string): string {
   return `/${segs.join('/')}?${query}`
 }
 
-/** Witness identity: byte-exact path + encoded query + exact request values. `null` when unkeyable (never a witness). */
+/** Witness identity: byte-exact target + request values; `null` = never a witness. */
 function exactKey(f: CapabilityFact): string | null {
   const body = f.requestJson !== undefined && f.requestJson !== null ? canonValue(f.requestJson) : JSON.stringify(f.requestBody ?? null)
   const { path, query } = splitTarget(f.pathAndQuery)
   return body === null ? null : [norm(f.origin), f.operationKey, `${path}?${query}`, body].join(SEP)
 }
-/** Guard identity: same concrete (loosely normalized) target + argument shape. */
+/** Guard identity: loose target + argument shape. */
 const targetKey = (f: CapabilityFact): string => [norm(f.origin), f.operationKey, looseTarget(f.pathAndQuery), argShape(f.requestJson)].join(SEP)
-/** Capability identity: operation template + argument shape, across ALL concrete objects (object ACLs are not role evidence). */
+/** Capability identity: operation + argument shape across ALL objects (object ACLs are not role evidence). */
 const opKey = (f: CapabilityFact): string => [norm(f.origin), f.operationKey, argShape(f.requestJson)].join(SEP)
 
 interface CellStats { s: number; d: number; u: number }
@@ -167,11 +162,11 @@ function buildTenantLattice(cells: TenantCells): TenantCapabilityLattice {
   const idx = new Map(principals.map((p, i) => [p, i] as const))
   const witness: boolean[][] = principals.map(() => new Array<boolean>(n).fill(false))
   const counter: boolean[][] = principals.map(() => new Array<boolean>(n).fill(false))
-  // Counter cells are operation-wide: p succeeding on ANY object of an operation where q was denied on ANY object.
+  // Counter cells are operation-wide (any object).
   for (const byActor of cells.op.values()) {
     for (const [p, sp] of byActor) for (const [q, sq] of byActor) if (p !== q && sp.s > 0 && sq.d > 0) counter[idx.get(p)!]![idx.get(q)!] = true
   }
-  // Witness: byte-identical request (p only denied, q only succeeded) AND operation-wide purity for both principals.
+  // Witness: byte-identical request AND operation-wide purity for both principals.
   for (const [exact, byActor] of cells.exact) {
     const opStats = cells.op.get(cells.exactOp.get(exact)!)!
     for (const [p, sp] of byActor) {
@@ -196,7 +191,7 @@ function buildTenantLattice(cells: TenantCells): TenantCapabilityLattice {
   return { principals: Object.freeze(principals), dominance }
 }
 
-/** Build the per-tenant observed capability lattice. Oversized inputs fail closed to an empty lattice. */
+/** Per-tenant lattice; oversized input fails closed to empty. */
 export function buildCapabilityLattice(facts: readonly CapabilityFact[]): CapabilityLattice {
   const tenants = new Map<string, TenantCapabilityLattice>()
   if (facts.length > MAX_LATTICE_FACTS) return { tenants }
@@ -204,7 +199,7 @@ export function buildCapabilityLattice(facts: readonly CapabilityFact[]): Capabi
   return { tenants }
 }
 
-/** True iff `superior` strictly dominates `inferior` (`inferior ≺ superior`) inside `tenant`. Never cross-tenant. */
+/** True iff `inferior ≺ superior` inside `tenant` (never cross-tenant). */
 export function assessCapabilityDominance(lattice: CapabilityLattice, tenant: string, inferior: string, superior: string): boolean {
   const p = norm(inferior), q = norm(superior), t = lattice.tenants.get(norm(tenant))
   return Boolean(t && p && q && p !== q && t.dominance.has(edgeKey(p, q)))
@@ -222,7 +217,7 @@ function collectLeaves(node: unknown, out: Set<string>, depth = 0): void {
   else if (typeof node === 'string' || typeof node === 'number') out.add(norm(String(node)))
 }
 
-/** True iff the exchange names `subject` as a whole path segment, query value, or request leaf value (exact, case-folded). */
+/** True iff `subject` is a whole path segment, query value, or request leaf (case-folded). */
 function referencesSubject(f: CapabilityFact, subject: string): boolean {
   if (!subject) return false
   const tokens = new Set<string>(), { path } = splitTarget(f.pathAndQuery)
@@ -233,14 +228,13 @@ function referencesSubject(f: CapabilityFact, subject: string): boolean {
   return tokens.has(subject) || tokens.has(norm(encodeURIComponent(subject)))
 }
 
-/** A non-read exchange that may have changed server state (anything but a clean 4xx rejection counts). */
+/** Non-read exchange that may have changed state (anything but a clean 4xx). */
 const mayHaveMutated = (f: CapabilityFact): boolean => !f.isReadOperation && !(typeof f.status === 'number' && f.status >= 400 && f.status < 500)
 
 /**
- * Owner-demotion / superior-subject guard. Confirms only when a strictly inferior actor (`actor ≺ target` on the
- * PRE-mutation lattice, same tenant, evidence newer than any prior privilege change to either principal) performed a
- * successful mutation that NAMES the target subject, after which the target lost an operation it had executed (byte-identical
- * request: before = success, after = 401/403) with no other state change in between. Self-targeting is always rejected.
+ * Owner-demotion guard: confirms only when a strictly inferior actor (pre-mutation lattice, same tenant, post-epoch
+ * evidence) made a successful mutation NAMING the target subject, after which the target lost a byte-identical
+ * operation (before = success, after = 401/403) with no intervening state change. Self-targeting is rejected.
  */
 export function evaluateSuperiorTargetMutation(input: SuperiorTargetMutationInput): FactPredicateOutcome {
   const a = norm(input.actor), t = norm(input.target)
@@ -277,7 +271,7 @@ export function evaluateSuperiorTargetMutation(input: SuperiorTargetMutationInpu
   }
   if (!referencesSubject(m, ts)) return fail('mutation_not_target_bound', 'mutation')
   if (input.facts.some(f => f !== m && f.seq > b.seq && f.seq < r.seq && mayHaveMutated(f))) return fail('intervening_mutation', 'capability_readback')
-  // Stale-epoch guard: lattice evidence older than any earlier state change naming either principal is discarded.
+  // Stale epoch: drop evidence predating any state change naming either principal.
   const epoch = Math.max(-Infinity, ...input.facts.filter(f => f !== m && f.seq < m.seq && mayHaveMutated(f)
     && (referencesSubject(f, as) || referencesSubject(f, ts))).map(f => f.seq))
   const lattice = buildCapabilityLattice(input.facts.filter(f => f.seq < m.seq && f.seq > epoch))
