@@ -1,5 +1,5 @@
 /**
- * Deep single/few-origin audit breadth: widens crown-jewel triage (`triageCrownJewelAssets` `maxAssets`) beyond the
+ * Deep single/few-origin audit breadth: widens crown-jewel triage (`triageCrownJewelAssetsDetailed` `maxAssets`) beyond the
  * default 8 only when the operator explicitly requested a deep run, and scales dynamically with the v10 Lead Market
  * + SpendController when `KOVO_V10_LEAD_MARKET` is enabled (retiring the static 12-card ceiling).
  */

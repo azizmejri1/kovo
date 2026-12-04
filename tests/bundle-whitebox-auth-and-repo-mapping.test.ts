@@ -33,7 +33,7 @@ import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { WorkerBackend, WorkerResult, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { isHighSignalHypothesis, MAX_SHARED_BUCKET_ORIGINS } from '../src/server/engine/asset-origin-split.ts'
-import { triageCrownJewelAssets } from '../src/server/engine/asset-triage.ts'
+import { triageCrownJewelAssets } from './helpers/triage-wave.ts'
 import type { CodeAuditHypothesis } from '../src/server/engine/asset-triage.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief } from '../src/server/engine/auth-xray.ts'
 import type { AuthGuardAsymmetryFinding, AuthXRayReport, ExtractedRoute } from '../src/server/engine/auth-xray.ts'

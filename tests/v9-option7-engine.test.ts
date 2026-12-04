@@ -33,7 +33,8 @@ import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
 import { attachRawCapture } from '../src/server/engine/option7-coordinator.ts'
 import { hasDuplicateJsonKey, matchHostExchangeIds } from '../src/server/engine/option7-helpers.ts'
 import { extractAuthXRayCodeSlices } from '../src/server/engine/source-tools.ts'
-import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, planWhiteBoxHypothesesDetailed, runOption7V9Engine, triageCrownJewelAssets, type WhiteBoxPlanInput } from '../src/server/engine/index.ts'
+import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, planWhiteBoxHypothesesDetailed, runOption7V9Engine, type WhiteBoxPlanInput } from '../src/server/engine/index.ts'
+import { triageCrownJewelAssets } from './helpers/triage-wave.ts'
 
 // Hypotheses-only view over the single planner entry point (the thin wrapper export was retired in WB-4).
 const planWhiteBoxHypotheses = async (input: WhiteBoxPlanInput) => [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]

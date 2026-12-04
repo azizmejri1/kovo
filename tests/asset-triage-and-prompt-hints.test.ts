@@ -44,7 +44,7 @@ import {
   MIN_DEDICATED_ORIGIN_SPLITS,
   splitHighSignalOrigins,
 } from '../src/server/engine/asset-origin-split.ts'
-import { triageCrownJewelAssets } from '../src/server/engine/asset-triage.ts'
+import { triageCrownJewelAssets } from './helpers/triage-wave.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
 import { SYNTHETIC_SENTINEL_HINT } from '../src/server/engine/broker-policy.ts'
 import { compileCausalReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
