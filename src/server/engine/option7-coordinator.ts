@@ -629,7 +629,7 @@ class Option7Engine implements Option7ToolContext {
       ...(input.consumedCapabilities && input.consumedCapabilities.length > 0 ? { consumedCapabilities: [...input.consumedCapabilities] } : {}),
       ...(input.mintedCapabilities && input.mintedCapabilities.length > 0 ? { mintedCapabilities: [...input.mintedCapabilities] } : {}),
       ...(input.derivedCryptoBindings && input.derivedCryptoBindings.length > 0 ? { derivedCryptoBindings: [...input.derivedCryptoBindings] } : {}),
-      ...(input.responseJson !== undefined ? { responseJson: input.responseJson } : {}), ...(input.isRaceBurst === true ? { isRaceBurst: true } : {}),
+      ...(input.responseJson !== undefined ? { responseJson: input.responseJson } : {}), ...(input.isRaceBurst === true ? { isRaceBurst: true } : {}), ...(input.hostExchangeId ? { hostExchangeId: input.hostExchangeId } : {}),
       ...(input.responseHeaders !== undefined ? { responseHeaders: { ...input.responseHeaders } } : {}), ...(input.responseBody !== undefined ? { responseBody: input.responseBody } : {}),
     })
     return exchangeId
