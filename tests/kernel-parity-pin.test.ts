@@ -319,6 +319,8 @@ interface IntraRbacPin {
   readbackMarker?: string
   readbackField?: string
   seq?: Readonly<Record<string, number>>
+  /** C10: broker `credentialFingerprint` per persona handle (models the broker principal fingerprint). */
+  fingerprints?: Readonly<Record<string, string>>
 }
 
 const RBAC_PREMISE_KEY_ROTATION = (operationKey: string): IntraTenantRolePremise => ({
@@ -587,6 +589,30 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
     },
     seq: { priv_ctrl: 1, before: 2, anon: 3, prb: 4, after: 5 },
   },
+  // C10 RBAC fortress: principal disjointness, fail-closed roles, and capability-bound sibling unlocks.
+  ...Object.fromEntries([
+    'c10-tp-rbac-distinct-principal-key-rotation', 'c10-fp-rbac-same-principal-credential', 'c10-fp-rbac-missing-principal-role',
+    'c10-fp-rbac-placeholder-probe-role', 'c10-fp-rbac-unauthenticated-endpoint', 'c10-fp-rbac-fingerprint-alias',
+  ].map(id => [id, {
+    targetTenant: 'tenant-a', privilegedControl: 'owner_rotate', before: 'before', after: 'after', anon: ['anon'],
+    readbackMarker: 'kovo_rb_c10f0e1d2c3b4a59687766554433221100', readbackField: 'label',
+    fingerprints: id.includes('alias') ? { owner_a: 'fp:shared', member_a: 'fp:shared' } : { owner_a: 'fp:owner-a', member_a: 'fp:member-a' },
+  } satisfies IntraRbacPin])),
+  'c10-tp-rbac-role-change-capability-unlock': {
+    targetTenant: 'tenant-a', privilegedControl: 'owner_ctrl', before: 'sib_before', after: 'sib_after', anon: ['anon'],
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/orgs/org-a/members/mem_a1',
+      effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
+    },
+  },
+  'c10-fp-rbac-unrelated-route-unlock': {
+    targetTenant: 'tenant-a', privilegedControl: 'owner_ctrl', before: 'sib_before', after: 'sib_after', anon: ['anon'],
+    premise: {
+      kind: 'whitebox_guard', hostVerified: true, operationKey: 'PATCH /api/orgs/org-a/settings',
+      file: 'src/app/api/orgs/[org]/settings/route.ts', line: 14, symbol: 'PATCH',
+      guardPattern: 'requireRole("owner")', requiredRole: 'owner', scope: 'target',
+    },
+  },
 }
 
 const parseQuery = (pathAndQuery: string): Record<string, string> => {
@@ -675,7 +701,10 @@ function tenancyVerdict(c: Case): Verdict & { rejectedBy?: string } {
 
 function intraRbacVerdict(c: Case): Verdict & { rejectedBy?: string } {
   const cfg = INTRA_RBAC_PINS[c.id]!
-  const exchanges = c.exchanges.map((ex, idx) => toIntraRbacExchange(c, ex, cfg.seq?.[ex.id] ?? idx + 1))
+  const exchanges = c.exchanges.map((ex, idx) => {
+    const fp = ex.persona ? cfg.fingerprints?.[ex.persona] : undefined
+    return { ...toIntraRbacExchange(c, ex, cfg.seq?.[ex.id] ?? idx + 1), ...(fp ? { credentialFingerprint: fp } : {}) }
+  })
   const byId = new Map(exchanges.map(ex => [ex.exchangeId, ex]))
   const probe = cfg.probe ? byId.get(cfg.probe)! : exchanges[c.exchanges.findIndex(ex => ex.arm === 'probe')]!
   const before = cfg.before ? byId.get(cfg.before) : undefined
@@ -967,6 +996,16 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-kern-enum-role-shared-account-id-subject-fp v10-w7-enum-selfpatch-wrong-subject-id-fp`,
   'intra_tenant_rbac_bfla/capability_unlock_credential_mismatch': `
     v10-kern-cap-unlock-401-credential-mismatch-fp`,
+  'intra_tenant_rbac_bfla/same_principal_credential_fingerprint': `
+    c10-fp-rbac-same-principal-credential c10-fp-rbac-fingerprint-alias`,
+  'intra_tenant_rbac_bfla/missing_principal_role': `
+    c10-fp-rbac-missing-principal-role`,
+  'intra_tenant_rbac_bfla/invalid_actor_attribution': `
+    c10-fp-rbac-placeholder-probe-role`,
+  'intra_tenant_rbac_bfla/public_operation_veto': `
+    c10-fp-rbac-unauthenticated-endpoint`,
+  'intra_tenant_rbac_bfla/capability_unlock_effect_unbound': `
+    c10-fp-rbac-unrelated-route-unlock`,
   'proof_receipt/auth_bypass': `
     mk-c4a-auth-bypass-404-control-fp`,
   'field_scope_rls/anon_public_veto': `
