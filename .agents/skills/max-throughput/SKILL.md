@@ -141,6 +141,9 @@ prove (AGENTS.md *Fast inner loop* + *Record & replay*):
   so the scheduler can spill them to the pool.
 - **Batch merge train:** `node scripts/merge-queue-daemon.mjs --once --push
   --cleanup-worktrees --branches <b1>,<b2>,…` — never serial turn-by-turn merges.
+- **Architectural multi-stream waves** follow the Anti-Debt pattern (§6):
+  seam owners in the manifest, `agents/<wave>-int` batch merges, seam audit
+  overlapped with certification.
 - **Overlap phases:** start Phase N+1 coding while Phase N certifies on the
   pool. Split kernel moves into micro-PRs (`<= 250–300` LOC pure core) separate
   from wiring PRs.
@@ -193,3 +196,36 @@ prove (AGENTS.md *Fast inner loop* + *Record & replay*):
   from aggregate counters or memory; start from the exact failing tuple.
 - Throughput never buys exemptions: kernel lane, flip gate, file leases, and
   secret hygiene apply unchanged on every node.
+
+## 6. Anti-Debt waves at full speed
+
+`ANTI-DEBT-PROTOCOL: a` runs inside the normal wave cadence (§3) and adds no
+serial step. The spec lives elsewhere: the Seam-Edge Table and the *Legacy
+Dual Paths Deleted* list are in
+[`council-plan`](../council-plan/SKILL.md#anti-debt-protocol-canonical-planning-spec),
+and the zero-flag lifecycle and 4-lens exit gate are in
+[`room-manager` §6](../room-manager/SKILL.md#anti-debt-protocol-execution).
+This section covers only how to run them fast.
+
+1. **Owners in the first manifest.** Every Seam-Edge row's *Owning Stream* is a
+   `stream` in the wave's single `kovo-dispatch.mjs --batch` manifest. That
+   stream's `promptFile` lists its owned Edge IDs, the live-trace counter it
+   must assert `> 0`, and the legacy paths it deletes. Manifest keys stay
+   `stream` / `promptFile` / `model` / `mode` / `out`. If an edge has no
+   stream in the manifest, the wave is not ready to launch.
+2. **Batch-merge, never serial.** Land finished streams in one call:
+   `node scripts/merge-batch.mjs <b1> <b2> … --base agents/<wave>-int --remote-gate auto`.
+   For single-stream work, drop `--base`; it defaults to `main`. Dispatch
+   int-branch waves **without** `--auto-merge`, because `--auto-merge` always
+   targets `main`.
+3. **Certify and audit in parallel.** Once the int tree is green, launch both
+   in the same turn:
+   - the live-trace loopback plus `scripts/verify-flip-gates.sh` Layer 1/2,
+     on `kovo-worker-1` through the pool (§1);
+   - the 4-lens seam-audit batch (2 `opus` + 2 `fable`, `--mode research`).
+
+   The ~3m audit finishes inside the certification wall-clock, so it costs
+   `0` extra time. Next-wave coding still overlaps both (§3).
+4. **Land and delete in one merge.** Merge the int branch onto `main` with
+   `merge-batch.mjs`, ON, with the legacy paths deleted. Then tick the plan's
+   Exit Gate in `priorities.md`.

@@ -441,6 +441,60 @@ Operator-approved and permanent; they override any slower default above.
    not serial turn-by-turn `scripts/merge-stream.sh` runs. (Every branch still goes through the
    merged-tree gate and the kernel review lane inside the daemon.)
 
+### Anti-Debt Protocol execution
+
+Operator-approved and permanent (`ANTI-DEBT-PROTOCOL: a`). The planning half
+(the Seam-Edge Table and the *Legacy Dual Paths Deleted in Same Cutover* list)
+is canonical in [`council-plan`](../council-plan/SKILL.md#anti-debt-protocol-canonical-planning-spec).
+This section is the execution lifecycle. The zero-slowdown dispatch pattern is
+in [`max-throughput` §6](../max-throughput/SKILL.md#6-anti-debt-waves-at-full-speed).
+
+**A. Zero Pipeline Feature Flags (`ZERO-FEATURE-FLAGS`).**
+
+1. **Single-stream change → ON on `main`.** It merges through the normal path
+   (`merge-stream.sh` / merge train). Never add a default-OFF pipeline flag
+   "to be safe".
+2. **Multi-stream architectural replacement → short-lived integration branch.**
+   Cut `agents/<wave>-int` from `main` when the wave starts, and merge the
+   wave's streams into it (`merge-batch.mjs --base agents/<wave>-int`). Before
+   it lands on `main`, the merged int tree must pass:
+   - a real end-to-end loopback trace that asserts every Seam-Edge row's live
+     counter is `> 0` from its real entrypoint (mocks don't count);
+   - Layer 1 + Layer 2 via `scripts/verify-flip-gates.sh` whenever the wave
+     touches an engine, planner, or pipeline stage (AGENTS.md *Live Public + UI
+     Dogfood Gate*).
+3. **Merge ON unconditionally, legacy deleted in the same merge.** The int
+   branch lands on `main` with every *Legacy Dual Paths Deleted* row removed in
+   the same merge. No default-OFF pipeline flag is left behind. A wave that
+   cannot pass item 2 stays on its int branch and gets fixed there. That is the
+   zero-flag equivalent of AGENTS.md's "stays default-OFF". It never lands
+   half-wired behind a flag. The R3-05 kernel lane and merged-tree gate still
+   apply to the int → `main` merge.
+4. **Enforcement:** `scripts/check-seam-reachability.ts` +
+   `scripts/pipeline-flags-baseline.json` **(planned — not in the tree yet;
+   dispatch a stream to build them)**. The baseline is a shrink-only ratchet of
+   the default-OFF pipeline flags still on `main`. Until it lands, lens 4 of
+   the exit gate below checks for leftover flags by hand.
+
+**B. Post-Wave 4-Lens Seam Audit Exit Gate.** A multi-stream milestone is not
+complete, and its `Exit Gate` in `priorities.md` is not ticked, until a
+read-only ~3-minute audit of the merged tree passes. Run it as ONE
+`node scripts/kovo-dispatch.mjs --batch <seam-audit.jobs.json>` call with four
+`"mode": "research"` jobs. Each prompt carries the merged SHA plus the
+blueprint's Seam-Edge Table and deletion list.
+
+| Lens | Model | Checks |
+| :--- | :--- | :--- |
+| 1. Tool / Schema / Prompt parity | `opus` | runtime ↔ JSON schema ↔ prompt/skill drift; `tests/sys-contract-canary.test.ts` covers every new selector/tool |
+| 2. Coordinator / State / Frontier wiring | `fable` | new state reaches the coordinator and frontier; no orphaned producers or consumers |
+| 3. Discovery / Broker / Ledger wiring | `opus` | discovery output reaches the broker and ledger; no `{}` or silent-`catch` erasure at seams |
+| 4. Persistence / Parity / Dead-Paths | `fable` | persisted to `kovo.sqlite`; agentic ⊇ `--no-llm` seam parity; unreachable primitives, surviving legacy paths, leftover pipeline flags |
+
+Each lens returns a `live | hollow | broken` verdict per Edge ID with
+`file:line` evidence. Any non-`live` edge or surviving legacy path is
+dispatched to that edge's **Owning Stream**, and the milestone stays open
+until a re-audit is all-`live` with zero leftover flags.
+
 ### Proactive Reflexes (Auto-Trigger Without Waiting to Be Asked)
 
 Operator-approved defaults; trigger automatically without pausing for permission:
@@ -525,6 +579,10 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
    hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse));
    auto-trigger the 7 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
    (pre-flight `pool-scheduler.mjs status`, fan out safe tracks, "Do all of the above" in non-exclusive `<pino-action>` cards, 60s `run_workflow` autopsy on `0` TP / `< 50%` recall / reject cluster `>= 10`, 2-strike architecture escalation, every audit ends in dispatched fixes or a card with a first-principles structural option, every `FOLLOW_THROUGH_DUE` plan in `priorities.md` advances to its next unblocked wave until its exit gate is `[x]`).
+6b. Multi-stream architectural wave? → it integrates on `agents/<wave>-int`,
+   lands ON with its legacy dual paths deleted in the same merge, and its
+   milestone closes only after the 4-lens seam audit is all-`live`
+   ([*Anti-Debt Protocol execution*](#anti-debt-protocol-execution)).
 7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1) —
    never while an autonomous lease is ACTIVE with 0 live workers (dispatch from `nextQueue` instead);
    tell the user only on a merge, failure, decision needed, `exit 42` handoff,
