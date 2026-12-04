@@ -612,7 +612,7 @@ run_gate() {
   return "$rc"
 }
 
-# run_kernel_review <dir> <base_sha>: independent different-model kernel review lane (R3-05) over
+# run_kernel_review <dir> <base_sha>: independent kernel review lane (R3-05) over
 # <base_sha>..HEAD of <dir>. Fast no-op on non-kernel ranges; fails closed on unreviewed kernel diffs.
 run_kernel_review() {
   local dir="$1" base_sha="$2" rc=0
@@ -1096,7 +1096,7 @@ if (( gate_rc != 0 )); then
   exit "$gate_rc"
 fi
 
-# 4.5 Independent different-model kernel review lane check (R3-05).
+# 4.5 Independent kernel review lane check (R3-05).
 #     Fast no-op (<50ms) on non-kernel streams; blocks unreviewed confirmation-kernel diffs
 #     unless --skip-kernel-review is explicitly passed (unit tests only).
 if [[ "$SKIP_KERNEL_REVIEW" != "1" && "$MERGED_SHA" != "$BASE_SHA" ]]; then

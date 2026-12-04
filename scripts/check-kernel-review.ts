@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Independent Different-Model Kernel Review Lane Gate (`R3-05`, plans/claude_quality_3.md §5).
+ * Independent Kernel Review Lane Gate (`R3-05`, plans/claude_quality_3.md §5).
  *
  * Inspects a commit range (`--base <ref>`, default `HEAD~1`) to determine whether any file in
  * the confirmation-kernel set is touched. Membership comes ONLY from `scripts/kernel-manifest.json`
@@ -11,13 +11,18 @@
  * When a confirmation-kernel file IS touched (and no valid operator-signed
  * `Expedited-kernel-fix: <operator-id> <reason>` override trailer is present):
  *   1. Requires a `Reviewed-by: <reviewer-model-id> <bypass-case-id>` trailer.
- *   2. Verifies `<reviewer-model-id>` is a valid non-placeholder model identifier belonging to a
- *      DIFFERENT model family from any `Author-model: <author-model-id>` trailer (or `--author-model`).
+ *   2. Verifies `<reviewer-model-id>` is a CONCRETE non-placeholder model identifier (known or
+ *      routed family token plus a version digit, e.g. `claude-opus-5-5`; bare family aliases like
+ *      `claude`/`opus`, template placeholders like `<reviewer-model-id>`, and `self`/`tbd` fail).
+ *      Operator policy (Opus-first): an independent FRESH-SESSION reviewer of the SAME model family
+ *      as the author (e.g. `claude-opus-5-5` reviewing `claude-opus-5-5`) is accepted; a
+ *      different-family reviewer is optional. `Author-model:` trailers are still parsed and the
+ *      PASS report flags same-family reviews for audit.
  *   3. Verifies `<bypass-case-id>` resolves to a rejecting FP corpus case
  *      (`tests/parity/corpus/*.json` with `expected.confirmed === false` and `side !== "tp"`)
  *      added or updated in the diff (or explicitly allowed via `--allow-case-id` in unit tests).
  *
- * AST-verified exemptions (no different-model review needed):
+ * AST-verified exemptions (no independent review needed):
  *   - `Kernel-cosmetic: <reason>` — comment/format/copy-only edits (`lib/kernel-cosmetic-ast.ts`);
  *   - `Kernel-move: <ticket>` — pure within-kernel / into-kernel top-level declaration moves verified
  *     by `lib/kernel-move-ast.ts`. Any behavioral edit or D5=B demotion (declaration leaving the
@@ -142,6 +147,8 @@ export interface KernelReviewEvalResult {
   authorModels: Array<{ modelId: string; family: string }>
   reviewedByTrailers: ReviewedByTrailer[]
   acceptedReview: ReviewedByTrailer | null
+  /** True when the accepted reviewer shares a model family with an `Author-model:` (allowed; audit flag). */
+  sameFamilyReview?: boolean
   bypassCase: BypassCaseValidation | null
   violations: string[]
   durationMs: number
@@ -245,7 +252,8 @@ function manifestFailureResult(err: unknown, sourceLabel: string, startedAt: num
 
 /**
  * Normalize a model identifier (e.g. `claude-opus-4-6`, `google/gemini-2.5-pro`, `opencode-glm-5`)
- * to its model family so same-family self-review is rejected.
+ * to its model family (`invalid` for empty/placeholder IDs). Used to flag same-family reviews in
+ * the audit report; same-family fresh-session review is allowed under the Opus-first policy.
  */
 export function extractModelFamily(modelId: string): string {
   const raw = modelId.trim().toLowerCase()
@@ -292,6 +300,24 @@ export function extractModelFamily(modelId: string): string {
   const withoutRouter = raw.replace(/^(?:openrouter|opencode|local|api)[/:_-]+/, '')
   const seg = withoutRouter.split(/[/_\-:.]+/).find(s => /[a-z]/.test(s))
   return seg && !PLACEHOLDER_MODEL_IDS.has(seg) ? seg : 'invalid'
+}
+
+const CONCRETE_MODEL_ID_RE = /^[a-z0-9][a-z0-9._:\/@[\]-]*$/
+
+/**
+ * A reviewer model ID is concrete when it is a well-formed identifier (no template brackets or
+ * prose), maps to a non-`invalid` family, and pins a version (contains a digit), e.g.
+ * `claude-opus-5-5`, `google/gemini-2.5-pro`, `opencode-glm-5`. Bare family aliases (`claude`,
+ * `opus`, `gemini`) and placeholders (`self`, `tbd`, `<reviewer-model-id>`) are NOT concrete.
+ * Human reviewers (`human:<id>` / `operator:<id>`) are concrete without a version digit.
+ */
+export function isConcreteReviewerModelId(modelId: string): boolean {
+  const raw = modelId.trim().toLowerCase()
+  if (!CONCRETE_MODEL_ID_RE.test(raw)) return false
+  const family = extractModelFamily(raw)
+  if (family === 'invalid') return false
+  if (family === 'human') return true
+  return /[0-9]/.test(raw)
 }
 
 export function parseReviewedByTrailers(commitMessages: string): {
@@ -625,7 +651,7 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
       )
     } else {
       violations.push(
-        `Confirmation-kernel diff (${kernelFilesTouched.join(', ')}) requires a different-model "Reviewed-by: <reviewer-model-id> <bypass-case-id>" trailer (or AST-verified "Kernel-cosmetic: <reason>" / operator-signed "Expedited-kernel-fix: <operator-id> <reason>").`,
+        `Confirmation-kernel diff (${kernelFilesTouched.join(', ')}) requires an independent "Reviewed-by: <reviewer-model-id> <bypass-case-id>" trailer (or AST-verified "Kernel-cosmetic: <reason>" / operator-signed "Expedited-kernel-fix: <operator-id> <reason>").`,
       )
     }
     violations.push(...kernelMoveFailures)
@@ -649,24 +675,15 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
   }
 
   const authorFamilies = new Set(authorModels.map(a => a.family).filter(f => f !== 'invalid'))
+  let sameFamilyReview = false
   let acceptedReview: ReviewedByTrailer | null = null
   let lastBypassValidation: BypassCaseValidation | null = null
   const candidateErrors: string[] = []
 
   for (const review of reviewedByTrailers) {
-    if (review.reviewerFamily === 'invalid') {
+    if (review.reviewerFamily === 'invalid' || !isConcreteReviewerModelId(review.reviewerModelId)) {
       candidateErrors.push(
-        `Reviewed-by reviewer model "${review.reviewerModelId}" is invalid or a placeholder; specify a concrete different-family model ID (e.g. claude-opus-4, opencode-glm-5).`,
-      )
-      continue
-    }
-    if (authorFamilies.has(review.reviewerFamily)) {
-      const matchedAuthors = authorModels
-        .filter(a => a.family === review.reviewerFamily)
-        .map(a => a.modelId)
-        .join(', ')
-      candidateErrors.push(
-        `Same-family review rejected: reviewer "${review.reviewerModelId}" (family: ${review.reviewerFamily}) matches author model (${matchedAuthors}). Kernel diffs require a different model family.`,
+        `Reviewed-by reviewer model "${review.reviewerModelId}" is invalid, a placeholder, or not a concrete versioned model ID; specify the concrete reviewer model ID (e.g. claude-opus-5-5, gemini-4-neon-high).`,
       )
       continue
     }
@@ -683,6 +700,7 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
       continue
     }
     acceptedReview = review
+    sameFamilyReview = authorFamilies.has(review.reviewerFamily)
     break
   }
 
@@ -703,6 +721,7 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
     authorModels,
     reviewedByTrailers,
     acceptedReview,
+    sameFamilyReview,
     bypassCase: lastBypassValidation,
     violations,
     durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
@@ -894,7 +913,7 @@ export function formatKernelReviewReport(result: KernelReviewEvalResult): string
     const bypassNote = result.bypassCase?.viaAllowList
       ? `${result.acceptedReview.bypassCaseId} (via --allow-case-id)`
       : `${result.acceptedReview.bypassCaseId} (${result.bypassCase?.corpusFile ?? 'corpus'})`
-    return `check-kernel-review [${result.sourceLabel}]: PASS (${result.kernelFilesTouched.length} kernel file(s) reviewed by ${result.acceptedReview.reviewerModelId} [${result.acceptedReview.reviewerFamily}], rejecting bypass case=${bypassNote}; ${result.durationMs}ms)`
+    return `check-kernel-review [${result.sourceLabel}]: PASS (${result.kernelFilesTouched.length} kernel file(s) reviewed by ${result.acceptedReview.reviewerModelId} [${result.acceptedReview.reviewerFamily}${result.sameFamilyReview ? ', same-family fresh session' : ''}], rejecting bypass case=${bypassNote}; ${result.durationMs}ms)`
   }
   const lines = [
     `check-kernel-review [${result.sourceLabel}]: FAIL (${result.kernelFilesTouched.length} confirmation-kernel file(s) touched: ${result.kernelFilesTouched.join(', ')}):`,
@@ -913,7 +932,7 @@ Usage:
 Options:
   --base <ref>             Base git ref to diff against HEAD (default: HEAD~1)
   --root <dir>             Repository root directory (default: repo root)
-  --author-model <id>      Author model ID for same-family comparison (also reads Author-model: trailers)
+  --author-model <id>      Author model ID (audit-only same-family flag; also reads Author-model: trailers)
   --allow-case-id <id>     Allow a specific bypass case ID without corpus file lookup (repeatable; unit tests)
   --commit-msg <text>      Override commit message text (for hooks / tests)
   --commit-msg-file <path> Read commit message text from file

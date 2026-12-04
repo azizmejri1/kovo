@@ -32,7 +32,9 @@ import {
   checkKernelReviewRepo,
   evaluateKernelReview,
   extractModelFamily,
+  formatKernelReviewReport,
   FALLBACK_CONFIRMATION_KERNEL_FILES,
+  isConcreteReviewerModelId,
   loadConfirmationKernelManifest,
 } from '../scripts/check-kernel-review.ts'
 import {
@@ -71,9 +73,10 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
    *  2. `scripts/check-kernel-review.ts`:
    *     - passes cleanly on non-kernel diffs;
    *     - loads `scripts/kernel-manifest.json` when present and falls back to the 20-file kernel set;
-   *     - rejects kernel diffs missing `Reviewed-by:`, citing a same-family reviewer, or citing a
-   *       missing / non-rejecting (TP) bypass corpus case;
-   *     - passes when a different-model `Reviewed-by:` + newly added rejecting FP corpus case
+   *     - rejects kernel diffs missing `Reviewed-by:`, citing a placeholder / non-concrete
+   *       reviewer model ID, or citing a missing / non-rejecting (TP) bypass corpus case;
+   *     - passes when a concrete `Reviewed-by:` (same-family fresh session allowed, e.g.
+   *       `claude-opus-5-5` reviewing `claude-opus-5-5`) + newly added rejecting FP corpus case
    *       (or `--allow-case-id` / `Expedited-kernel-fix:` override) is present.
    *  3. `scripts/merge-stream.sh` hook & `AGENTS.md` kernel-lane policy.
    */
@@ -286,10 +289,10 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
   })
 
   // ============================================================================
-  // 2. scripts/check-kernel-review.ts — Different-Model Kernel Review Lane
+  // 2. scripts/check-kernel-review.ts — Independent Kernel Review Lane
   // ============================================================================
 
-  test('R3-05.3: check-kernel-review passes on non-kernel diffs, enforces different-model reviewer + rejecting FP bypass case, and honors Expedited-kernel-fix override', (t) => {
+  test('R3-05.3: check-kernel-review passes on non-kernel diffs, enforces concrete reviewer (same-family fresh session allowed) + rejecting FP bypass case, and honors Expedited-kernel-fix override', (t) => {
     // Confirm 20-file canonical fallback list includes the R3-04 additions.
     assert.equal(FALLBACK_CONFIRMATION_KERNEL_FILES.length, 20)
     assert.ok(FALLBACK_CONFIRMATION_KERNEL_FILES.includes('src/server/terminal-oracle-registry.ts'))
@@ -302,6 +305,14 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
     assert.equal(extractModelFamily('google/gemini-2.5-pro'), 'google-gemini')
     assert.equal(extractModelFamily('opencode-glm-5'), 'zhipu-glm')
     assert.equal(extractModelFamily('self'), 'invalid')
+
+    // Concrete reviewer model IDs: versioned, non-placeholder, no template brackets / bare aliases.
+    for (const id of ['claude-opus-5-5', 'claude-opus-5-5-high', 'google/gemini-2.5-pro', 'opencode-glm-5', 'gemini-4-neon-high']) {
+      assert.equal(isConcreteReviewerModelId(id), true, `${id} should be concrete`)
+    }
+    for (const id of ['self', 'tbd', 'claude', 'opus', 'gemini', '<reviewer-model-id>', '<reviewer>']) {
+      assert.equal(isConcreteReviewerModelId(id), false, `${id} should NOT be concrete`)
+    }
 
     // 3a. Non-kernel diff -> PASS (not required)
     const nonKernel = evaluateKernelReview({
@@ -320,24 +331,43 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
     assert.equal(missingReview.required, true)
     assert.match(missingReview.violations[0] ?? '', /Reviewed-by/)
 
-    // 3c. Kernel diff citing SAME model family -> FAIL
+    // 3c. Opus-first policy: a concrete fresh-session SAME-family reviewer is ACCEPTED
+    //     (claude-opus-5-5 reviewing claude-opus-5-5), flagged for audit via sameFamilyReview.
     const corpusFpPath = 'tests/parity/corpus/r3-05-bypass-fp.json'
     const corpusFpMap = new Map([[corpusFpPath, makeBypassCorpusJson('r3-05-bypass-fp', false, 'fp')]])
-    const sameFamily = evaluateKernelReview({
-      changedFiles: ['src/server/oracle-invariants.ts', corpusFpPath],
-      addedOrModifiedCorpusFiles: [corpusFpPath],
-      corpusFileContents: corpusFpMap,
-      commitMessages: [
-        'fix(oracle): add boundary guard',
-        '',
-        'Author-model: gemini-2.5-pro',
-        'Reviewed-by: gemini-2.5-flash r3-05-bypass-fp',
-      ].join('\n'),
+    const kernelReview = (commitMessages: string, withCorpus = true) => evaluateKernelReview({
+      changedFiles: withCorpus ? ['src/server/oracle-invariants.ts', corpusFpPath] : ['src/server/oracle-invariants.ts'],
+      addedOrModifiedCorpusFiles: withCorpus ? [corpusFpPath] : [],
+      corpusFileContents: withCorpus ? corpusFpMap : new Map(),
+      commitMessages,
     })
-    assert.equal(sameFamily.ok, false)
-    assert.match(sameFamily.violations[0] ?? '', /Same-family review rejected/)
+    const opusMsg = (reviewer: string, caseId = 'r3-05-bypass-fp') =>
+      ['fix(oracle): add boundary guard', '', 'Author-model: claude-opus-5-5', `Reviewed-by: ${reviewer} ${caseId}`].join('\n')
+    const sameFamily = kernelReview(opusMsg('claude-opus-5-5'))
+    assert.equal(sameFamily.ok, true, sameFamily.violations.join('; '))
+    assert.equal(sameFamily.acceptedReview?.reviewerModelId, 'claude-opus-5-5')
+    assert.equal(sameFamily.sameFamilyReview, true)
+    assert.equal(sameFamily.bypassCase?.expectedConfirmed, false)
+    assert.match(formatKernelReviewReport(sameFamily), /same-family fresh session/)
 
-    // 3d. Kernel diff with different-model reviewer BUT missing bypass corpus file in diff -> FAIL
+    // 3c'. Same-family is allowed, but every other invariant stays fail-closed:
+    //      placeholder / bare-alias / template reviewer IDs -> FAIL
+    for (const reviewer of ['self', 'tbd', 'claude', 'opus', '<reviewer-model-id>']) {
+      const bad = kernelReview(opusMsg(reviewer))
+      assert.equal(bad.ok, false, `reviewer "${reviewer}" must be rejected`)
+      assert.equal(bad.acceptedReview, null)
+      assert.match(bad.violations.join('\n'), /invalid, a placeholder, or not a concrete versioned model ID/)
+    }
+    //      same-family concrete reviewer but missing rejecting bypass corpus case -> FAIL
+    const sameFamilyNoCase = kernelReview(opusMsg('claude-opus-5-5', 'r3-05-missing-fp'), false)
+    assert.equal(sameFamilyNoCase.ok, false)
+    assert.match(sameFamilyNoCase.violations[0] ?? '', /not found among newly added\/updated rejecting FP corpus cases/)
+    //      same-family author with no Reviewed-by at all -> FAIL
+    const sameFamilyUnreviewed = kernelReview('fix(oracle): add boundary guard\n\nAuthor-model: claude-opus-5-5\n')
+    assert.equal(sameFamilyUnreviewed.ok, false)
+    assert.match(sameFamilyUnreviewed.violations[0] ?? '', /Reviewed-by/)
+
+    // 3d. Kernel diff with concrete reviewer BUT missing bypass corpus file in diff -> FAIL
     const missingBypassCase = evaluateKernelReview({
       changedFiles: ['src/server/oracle-invariants.ts'],
       addedOrModifiedCorpusFiles: [],
@@ -368,7 +398,7 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
     assert.equal(nonRejectingCase.ok, false)
     assert.match(nonRejectingCase.violations[0] ?? '', /rejecting case/)
 
-    // 3f. Different-model reviewer + newly added rejecting FP corpus case -> PASS!
+    // 3f. Cross-family reviewer (optional) + newly added rejecting FP corpus case -> PASS!
     const validReview = evaluateKernelReview({
       changedFiles: ['src/server/oracle-invariants.ts', corpusFpPath],
       addedOrModifiedCorpusFiles: [corpusFpPath],
@@ -528,7 +558,7 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
     assert.equal(skippedDryRes.status, 0, `--skip-kernel-review dry-run failed: ${skippedDryRes.stderr}`)
     assert.equal(git('rev-parse', 'main'), baseSha)
 
-    // 5c. Properly reviewed kernel branch with different-model Reviewed-by + rejecting FP bypass case PASSES and fast-forwards main!
+    // 5c. Properly reviewed kernel branch with concrete Reviewed-by + rejecting FP bypass case PASSES and fast-forwards main!
     const passRes = runMerge(['feat/reviewed-kernel', '--base', 'main', '--skip-ci-check', '--gate-cmd', 'true', '--json'])
     assert.equal(passRes.status, 0, `reviewed kernel branch should pass merge-stream.sh: ${passRes.stderr}`)
     const passJson = JSON.parse(passRes.stdout) as { ok: boolean; status: string; newSha: string }
@@ -542,7 +572,9 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
     const agentsMd = readFileSync(join(REPO_ROOT, 'AGENTS.md'), 'utf8')
     assert.match(agentsMd, /## Independent kernel review lane \(R3-05\)/)
     assert.match(agentsMd, /ACTION MERGE NOW/)
-    assert.match(agentsMd, /different model family/i)
+    assert.match(agentsMd, /fresh[- ]session/i)
+    assert.match(agentsMd, /same[- ]family/i)
+    assert.match(agentsMd, /claude-opus-5-5/)
     assert.match(agentsMd, /raw diff/i)
     assert.match(agentsMd, /Verdict-flip:/)
     assert.match(agentsMd, /Expedited-kernel-fix:/)

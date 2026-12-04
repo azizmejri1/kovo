@@ -8,8 +8,8 @@ description: >-
   (plan, lease, review summaries, merge, deploy), and routes every non-trivial
   task — implementation, tests, refactors, AND codebase research — through the
   3-tier triage ladder: Claude Code `opus` via scripts/dispatch-worker.mjs
-  (default), Gemini Neon (cyber-refusal / security-adjacent), OpenCode
-  (final fallback).
+  (default for ALL streams, including kernel / security-adjacent), Gemini Neon
+  (fallback ONLY on `exit 42` safety stops), OpenCode (final fallback).
 ---
 
 # Room Manager Skill
@@ -107,13 +107,21 @@ or forensics** — goes through the [triage ladder](#3-3-tier-room-triage-ladder
 
 ## 3. 3-Tier room triage ladder
 
-Every room routes every non-trivial task through this ladder. Classify each new
-task fresh; tiers are **never sticky across tasks**.
+Every room routes every non-trivial task through this ladder (**Opus-first**).
+Every new task starts at Tier 1; tiers are **never sticky across tasks**.
+
+| Route | When | Command |
+| :---- | :--- | :------ |
+| **Default — ALL streams** (incl. kernel / verifier / security-adjacent) | Always first | Claude Opus: `scripts/dispatch-worker.mjs --tier standard` |
+| **Fallback 1** | ONLY when a dispatch exits `42` (`safety_stops`) | Gemini Neon: `swarm(action="add", model="gemini-4-neon-high")` on the preserved worktree |
+| **Fallback 2 (final)** | ONLY when Neon hits a content-safety block | OpenCode (`--tier security-adjacent --fallback opencode`) |
+| **Independent kernel review (R3-05)** | Behavioral kernel diffs | Fresh Claude Opus session (`claude-opus-5-5`), `--mode review`; same-family allowed, different-family optional |
 
 ### Tier 1 — Default for EVERYTHING: Claude Code `opus`
 
-Implementation, tests, refactors, docs, **and** codebase research / forensics /
-architecture lookups / code review all start here: Claude Code pinned to
+Implementation, tests, refactors, docs, kernel / verifier / security-adjacent
+work, **and** codebase research / forensics / architecture lookups / code
+review all start here (`--tier standard`, the default): Claude Code pinned to
 `claude-opus-5-5`, dispatched only through
 `/home/omarchy-a2/guardian/scripts/dispatch-worker.mjs` (hard no-silent-fallback
 watchdog: kill-switch env vars, live model pinning, exit `42` +
@@ -129,7 +137,7 @@ node "$DISPATCH" --mode implement --worktree "$WT" --prompt-file "$BRIEF"
 # no scratch worktree (--safe-mode --tools "Read,Grep,Glob"; no velocity preamble)
 node "$DISPATCH" --mode research --worktree "$REPO" --prompt-file "$BRIEF"
 
-# Cross-family kernel review of a Gemini-authored diff (read-only)
+# Independent R3-05 kernel review in a FRESH Opus session (read-only)
 node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
 ```
 
@@ -140,16 +148,11 @@ node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
   `$TMPDIR/kovo-research-handoffs/`; the path is printed on stderr).
 - **Never** call `claude -p` directly and **never** pass `--fallback-model`.
 
-### Tier 2 — Cyber-refusal / security-sensitive: Gemini Neon (`gemini-4-neon-high`)
+### Tier 2 — Fallback ONLY on `exit 42`: Gemini Neon (`gemini-4-neon-high`)
 
-- **Pre-route (`--tier security-adjacent`)** known cyber-refusal modules straight
-  here to save refusal latency and tokens: the confirmation kernel
-  (`scripts/kernel-manifest.json`), `src/server/trace-proof-compiler.ts`,
-  `src/server/engine/causal-autocompiler*`, probe/oracle internals, and
-  exploit/replay forensics.
-  ```bash
-  node "$DISPATCH" --tier security-adjacent --worktree "$WT" --prompt-file "$BRIEF"   # exits 42
-  ```
+- **No pre-routing.** Kernel (`scripts/kernel-manifest.json`), verifier,
+  probe/oracle, and other security-adjacent streams start on Tier 1 Claude Opus
+  like everything else; do not dispatch `--tier security-adjacent` up front.
 - **Reactive escalation:** when ANY Tier 1 dispatch exits `42` with a
   `.kovo-handoff.json` (cyber refusal, `safety_stops > 0`, model downgrade),
   immediately escalate **that stream only** to Gemini Neon on the **exact same
@@ -161,8 +164,7 @@ node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
 
 ### Tier 3 — Final fallback: OpenCode (`opencode-go/deepseek-v4.1-flash`)
 
-- Triggered immediately when Tier 2 hits a content-safety filter block, or
-  directly for `truth/blueprint.ts` and raw truth/solver/corpus files:
+- Triggered ONLY when Tier 2 hits a content-safety filter block on that stream:
   ```bash
   node "$DISPATCH" --tier security-adjacent --fallback opencode --worktree "$WT" --prompt-file "$BRIEF"
   ```
@@ -173,15 +175,20 @@ node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"
 - Full manual recipe: `coordinator/SKILL.md` *Content-Block Fallback: Delegate
   to OpenCode*.
 
-## 4. Symmetric R3-05 cross-family kernel review
+## 4. R3-05 independent kernel review (fresh Opus session)
 
-Per AGENTS.md *Independent kernel review lane (R3-05)*, the reviewer is always a
-different model family from the author:
+Per AGENTS.md *Independent kernel review lane (R3-05)*, the reviewer is a
+**fresh, independent Claude Opus session (`claude-opus-5-5`)** that did not
+author the diff — same-family review is allowed (Opus may review Opus):
 
-- **Claude-authored kernel diffs → Gemini Neon reviewer** (`swarm(action="add",
-  model="gemini-4-neon-high", workspace="inherit")`).
-- **Gemini-authored kernel diffs → Claude Opus reviewer** via
-  `node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"`.
+- **Default (any author) → fresh Claude Opus reviewer** via
+  `node "$DISPATCH" --mode review --worktree "$WT" --prompt-file "$BRIEF"`
+  (new session; never reuse the author's session or transcript).
+- **Optional different-family reviewer:** Gemini Neon (`swarm(action="add",
+  model="gemini-4-neon-high", workspace="inherit")`) — also the reviewer if
+  the Opus review dispatch exits `42`.
+- The `Reviewed-by:` model ID must be concrete (e.g. `claude-opus-5-5`);
+  placeholders (`self`, `tbd`, bare `opus`) fail the gate closed.
 
 The reviewer authors the rejecting bypass corpus case and the merge range
 carries the `Reviewed-by:` trailer; `scripts/merge-stream.sh` enforces it.
@@ -280,8 +287,9 @@ While a multi-stream batch is in flight:
 ## Per-turn room checklist
 
 1. Room just started or renamed? → `swarm(action="title", ...)` first.
-2. Is this edit ≤ 2 files / ≤ ~30 mechanical lines? Otherwise → Tier 1 dispatch
-   (`--mode implement` or `--mode research`), or Tier 2 if pre-routed.
+2. Is this edit ≤ 2 files / ≤ ~30 mechanical lines? Otherwise → Tier 1 Claude
+   Opus dispatch (`--mode implement` or `--mode research`) — kernel and
+   security-adjacent work included; no pre-routing.
 3. Did any dispatch exit `42`? → escalate that stream only to Gemini Neon on the
    preserved worktree; a Neon content-safety block → OpenCode.
 4. Am I about to read raw logs/dumps/truth files or trace code inline? → stop
