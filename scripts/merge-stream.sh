@@ -387,19 +387,24 @@ fi
 if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
   if command -v "$GH_BIN" >/dev/null 2>&1 || [[ -x "$GH_BIN" ]]; then
     set +e
-    ci_raw="$("$GH_BIN" run list --workflow verify.yml --branch "$BASE_REF" --limit 1 --json conclusion,status,databaseId 2>/dev/null)"
+    ci_raw="$("$GH_BIN" run list --workflow verify.yml --branch "$BASE_REF" --limit 10 --json conclusion,status,databaseId,headSha,createdAt 2>/dev/null)"
     ci_rc=$?
     set -e
     if (( ci_rc == 0 )) && [[ -n "$ci_raw" ]]; then
+      # Stale-SHA guard: judge the current HEAD's newest non-cancelled run when one exists, else the
+      # newest non-cancelled run overall. A queued/in_progress run for HEAD (or any newer commit)
+      # supersedes an older failed run, so main is never re-locked on an already-fixed commit.
       ci_parsed="$(node -e '
         try {
           const runs = JSON.parse(process.argv[1]);
-          if (Array.isArray(runs) && runs.length > 0) {
-            const r = runs[0] || {};
-            console.log(`${r.conclusion || ""}|${r.status || ""}|${r.databaseId || ""}`);
+          if (Array.isArray(runs)) {
+            const live = runs.filter((r) => r && r.conclusion !== "cancelled" && r.conclusion !== "skipped");
+            live.sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+            const r = live.find((x) => x.headSha && x.headSha === process.argv[2]) || live[0];
+            if (r) console.log(`${r.status === "completed" ? r.conclusion || "" : ""}|${r.status || ""}|${r.databaseId || ""}`);
           }
         } catch {}
-      ' "$ci_raw" 2>/dev/null || true)"
+      ' "$ci_raw" "$BASE_SHA" 2>/dev/null || true)"
       if [[ -n "$ci_parsed" ]]; then
         IFS='|' read -r ci_conclusion ci_status ci_run_id <<< "$ci_parsed"
         if [[ "$ci_conclusion" == "failure" ]]; then
