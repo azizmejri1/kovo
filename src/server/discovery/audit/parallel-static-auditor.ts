@@ -3,8 +3,10 @@
  *
  * Large monorepos expose hundreds of AST routes; the white-box pre-pass and per-asset prompts only ever see a small
  * slice of them. This auditor batches EVERY extracted handler + guard slice (~25 routes per batch), fans the batches
- * out to the tactical (fast) model in parallel under a hard estimated-USD cap, and reduces the per-batch verdicts into
- * a ranked Top-N of guard-anomaly leads (missing / weak / bypassed authz, ownership, or tenant guards).
+ * out to the tactical (fast) model in parallel, governed by the run's SpendController (`shouldStop`), the run abort signal,
+ * and an optional caller-supplied run-budget USD ceiling, and reduces the per-batch verdicts into a LOSSLESS ranked list of
+ * guard-anomaly leads (missing / weak / bypassed authz, ownership, or tenant guards): every validated route anomaly and
+ * every defective guard x every host-mapped route reaches the frontier (C7: no Top-N / mapped-route / guard-file cut).
  *
  * Safety properties:
  * - Slices are host-read (symlink-safe, repo-jailed) and stripped of comments and long string literals before they
@@ -60,8 +62,12 @@ export interface ParallelStaticAuditInput {
   readonly guardFiles?: readonly StaticAuditGuardFile[]
   /** Absent/null (or `noLlm`) => skipped cleanly with zero calls (`--no-llm` deterministic floor). */
   readonly llmCall?: StaticAuditLlmCall | null; readonly noLlm?: boolean
-  readonly batchSize?: number; readonly maxConcurrency?: number; readonly maxCostUsd?: number
-  readonly topN?: number; readonly minRoutes?: number; readonly maxRoutes?: number; readonly pricing?: StaticAuditPricing
+  readonly batchSize?: number; readonly maxConcurrency?: number
+  /** Optional run-budget USD ceiling (the caller's remaining spend); absent => unbounded, governed by `shouldStop` / `signal`. */
+  readonly maxCostUsd?: number
+  readonly minRoutes?: number; readonly maxRoutes?: number; readonly pricing?: StaticAuditPricing
+  /** Run SpendController stop rule, polled before every batch dispatch; a non-null reason stops dispatch (`truncated`). */
+  readonly shouldStop?: () => string | null | undefined
   readonly signal?: AbortSignal
   /** Structured, secret-free telemetry (counts only; no code, paths, or model text). */
   readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
@@ -82,8 +88,8 @@ export interface ParallelStaticAuditResult {
 
 export const STATIC_AUDITOR_ENV = 'KOVO_V11_STATIC_AUDITOR'
 export const STATIC_AUDIT_DEFAULTS = Object.freeze({
-  batchSize: 25, maxConcurrency: 8, maxCostUsd: 0.15, topN: 10, minRoutes: 5,
-  /** DoS ceiling on routes considered (the USD cap normally binds first: ~25 routes/batch at a few mills per batch). */
+  batchSize: 25, maxConcurrency: 8, minRoutes: 5,
+  /** DoS ceiling on routes considered (the run budget normally binds first: ~25 routes/batch at a few mills per batch). */
   maxRoutes: 2_000,
   /** Conservative fast-tier pricing used for the pre-dispatch budget reservation when the caller reports no cost. */
   pricing: { inputUsdPerMTok: 0.3, outputUsdPerMTok: 1.2 } as StaticAuditPricing,
@@ -283,13 +289,13 @@ function scoreAnomaly(route: StaticAuditRoute, vulnClass: StaticAuditVulnClass, 
   return (confidence === 'high' ? 1_000 : 0) + (VERB_RISK[route.method.toUpperCase()] ?? 0) + (PRIVILEGED_OP_RE.test(opText) ? 25 : 0) + CLASS_RISK[vulnClass]
 }
 
-/** Dedupe per (opId, vulnClass), rank, and keep one lead per operation for the Top-N. */
-export function rankStaticAuditAnomalies(anomalies: readonly StaticAuditAnomaly[], topN: number = STATIC_AUDIT_DEFAULTS.topN): { readonly all: StaticAuditAnomaly[]; readonly top: StaticAuditAnomaly[] } {
+/** Dedupe per (opId, vulnClass) and rank; `top` is the best lead per operation (every operation, no Top-N cut). */
+export function rankStaticAuditAnomalies(anomalies: readonly StaticAuditAnomaly[]): { readonly all: StaticAuditAnomaly[]; readonly top: StaticAuditAnomaly[] } {
   const byKey = new Map<string, StaticAuditAnomaly>()
   for (const a of anomalies) { const k = `${a.opId}\u0000${a.vulnClass}`, prev = byKey.get(k); if (!prev || a.score > prev.score) byKey.set(k, a) }
   const all = [...byKey.values()].sort((a, b) => b.score - a.score || (a.opId < b.opId ? -1 : a.opId > b.opId ? 1 : a.vulnClass < b.vulnClass ? -1 : 1))
   const seenOps = new Set<string>(), top: StaticAuditAnomaly[] = []
-  for (const a of all) { if (top.length >= topN) break; if (seenOps.has(a.opId)) continue; seenOps.add(a.opId); top.push(a) }
+  for (const a of all) { if (seenOps.has(a.opId)) continue; seenOps.add(a.opId); top.push(a) }
   return { all, top }
 }
 
@@ -316,9 +322,9 @@ export interface StaticAuditGuardCollection {
   readonly files: StaticAuditGuardFile[]; readonly observed: number; readonly scanned: number; readonly candidates: number; readonly enumerationCapped: boolean
 }
 
-/** Stage A ceilings (finite DoS bounds; the shared USD cap still binds the model spend). */
+/** Stage A per-file render / read bounds (bytes, lines, files scanned); the run SpendController governs the model spend. */
 const GUARD_AUDIT = Object.freeze({
-  maxFiles: 40, maxLines: 150, sliceMaxChars: 6_000, leadLines: 2, batchSize: 8, topN: 10, maxMappedRoutes: 3, leadPriority: 99,
+  maxLines: 150, sliceMaxChars: 6_000, leadLines: 2, batchSize: 8, leadPriority: 99,
   enumerateMax: 60_000, scanMaxFiles: 6_000, scanMaxBytes: 128 * 1024,
 })
 
@@ -385,7 +391,7 @@ export function extractStaticAuditGuardFile(rel: string, text: string): StaticAu
  * other sources are read backend lanes first, fair-share across workspace packages, so a huge client package that sorts
  * earlier can never starve the server package. Tests / stories / docs are excluded. Never throws.
  */
-export function collectStaticAuditGuardFiles(repoDir: string, opts: { readonly maxFiles?: number; readonly scanMaxFiles?: number } = {}): StaticAuditGuardCollection {
+export function collectStaticAuditGuardFiles(repoDir: string, opts: { readonly scanMaxFiles?: number } = {}): StaticAuditGuardCollection {
   const empty: StaticAuditGuardCollection = { files: [], observed: 0, scanned: 0, candidates: 0, enumerationCapped: false }
   let root: string
   try { root = realpathSync(repoDir) } catch { return empty }
@@ -412,8 +418,7 @@ export function collectStaticAuditGuardFiles(repoDir: string, opts: { readonly m
     if (guard) found.push(guard)
   }
   found.sort((a, b) => b.score - a.score || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0))
-  const maxFiles = clampInt(opts.maxFiles, 1, GUARD_AUDIT.maxFiles, GUARD_AUDIT.maxFiles)
-  return { files: found.slice(0, maxFiles), observed: enumerated.entries.length, scanned, candidates: found.length, enumerationCapped: enumerated.enumerationCapped }
+  return { files: found, observed: enumerated.entries.length, scanned, candidates: found.length, enumerationCapped: enumerated.enumerationCapped }
 }
 
 const GUARD_SYSTEM_PROMPT = [
@@ -477,25 +482,24 @@ export function parseStaticAuditGuardReply(text: string, batch: readonly StaticA
   return { anomalies, dropped }
 }
 
-/** Map a guard file to the audited routes whose guard list or handler window references one of its (non-generic) symbols. */
+/** Map a guard file to EVERY audited route whose guard list or handler window references one of its (non-generic) symbols. */
 function routesReferencingGuard(guard: { readonly file: string; readonly symbol: string }, symbols: readonly string[], routes: readonly StaticAuditRoute[]): StaticAuditGuardAnomaly['mappedRoutes'] {
   const names = [...new Set([guard.symbol, ...symbols].map(s => s.split('.').pop()!).filter(s => s.length > 2 && !GENERIC_GUARD_SYMBOLS.has(s.toLowerCase())))]
   if (names.length === 0) return []
   const out: StaticAuditGuardAnomaly['mappedRoutes'][number][] = []
   for (const r of routes) { // guard chains are expressions (`UseGuards(WorkspaceAuthGuard)`, `requireRole('admin')`): match identifiers inside them
-    if (out.length >= GUARD_AUDIT.maxMappedRoutes) break
     if (names.some(n => r.guards.some(g => containsIdentifier(g, n)) || containsIdentifier(r.codeSlice, n))) out.push({ opId: r.opId, method: r.method.toUpperCase(), path: r.path })
   }
   return out
 }
 
-/** Dedupe per (file, symbol), rank (confidence tier, class risk, defect), attach host-mapped routes; one lead per guard symbol. */
-export function rankStaticAuditGuardAnomalies(anomalies: readonly Omit<StaticAuditGuardAnomaly, 'mappedRoutes'>[], routes: readonly StaticAuditRoute[], topN: number = GUARD_AUDIT.topN, guardFiles: readonly StaticAuditGuardFile[] = []): StaticAuditGuardAnomaly[] {
+/** Dedupe per (file, symbol), rank (confidence tier, class risk, defect, then mapped-route fan-in), attach every host-mapped route. */
+export function rankStaticAuditGuardAnomalies(anomalies: readonly Omit<StaticAuditGuardAnomaly, 'mappedRoutes'>[], routes: readonly StaticAuditRoute[], guardFiles: readonly StaticAuditGuardFile[] = []): StaticAuditGuardAnomaly[] {
   const byKey = new Map<string, Omit<StaticAuditGuardAnomaly, 'mappedRoutes'>>()
   for (const a of anomalies) { const k = `${a.file}\u0000${a.symbol}`, prev = byKey.get(k); if (!prev || a.score > prev.score) byKey.set(k, a) }
   const symbolsOf = new Map(guardFiles.map(g => [g.file, g.symbols.filter(s => GUARD_CLASS_NAME_RE.test(s))] as const))
-  return [...byKey.values()].sort((a, b) => b.score - a.score || (a.file < b.file ? -1 : a.file > b.file ? 1 : a.symbol < b.symbol ? -1 : 1)).slice(0, topN)
-    .map(a => ({ ...a, mappedRoutes: routesReferencingGuard(a, symbolsOf.get(a.file) ?? [], routes) }))
+  return [...byKey.values()].map(a => ({ ...a, mappedRoutes: routesReferencingGuard(a, symbolsOf.get(a.file) ?? [], routes) }))
+    .sort((a, b) => b.score - a.score || b.mappedRoutes.length - a.mappedRoutes.length || (a.file < b.file ? -1 : a.file > b.file ? 1 : a.symbol < b.symbol ? -1 : 1))
 }
 
 /** Flagged guards become top-priority Turn-1 hypotheses: one per host-mapped route (or one unmapped file:line lead). */
@@ -504,14 +508,15 @@ export function staticAuditGuardLeadsToHypotheses(leads: readonly StaticAuditGua
   leads.forEach((g, rank) => {
     const check = `static guard audit: ${g.symbol} ${g.defect}: ${g.reason}`.slice(0, 220)
     const routes = g.mappedRoutes.length > 0 ? g.mappedRoutes : [null]
-    const refs = g.mappedRoutes.map(r => `${r.method} ${r.path}`).join(', ')
+    const fanIn = g.mappedRoutes.length
     routes.forEach((r, k) => {
       const summary = `Static guard-body audit (${g.confidence}, ${g.vulnClass}, ${g.defect}): ${g.symbol} at ${g.file}:${g.citedLine}${r ? ` guards ${r.method} ${r.path}` : ''} - ${g.reason}`.slice(0, 300)
       out.push({
         id: `static_guard_${rank + 1}_${k + 1}_${g.symbol.replace(/[^\w-]/g, '_').slice(0, 40)}`, ...(r ? { method: r.method, pathTemplate: r.path } : {}), routeOrAction: r ? `${r.method} ${r.path}` : `guard ${g.symbol}`,
         file: g.file, line: g.citedLine, category: g.vulnClass, ...(OWNERSHIP_CLASSES.has(g.vulnClass) ? { ownershipCheck: check } : { authCheck: check }),
         priority: GUARD_AUDIT.leadPriority, summary,
-        detail: `${summary} [guard lead #${rank + 1}; ${refs ? `referenced by ${refs}` : 'no audited route references it yet: grep its call sites'}; hypothesis only: verify live with a control vs. variant differential]`,
+        // Per-route leads (O(1) text each; never an O(K^2) cross-listing): every mapped route owns its own hypothesis.
+        detail: `${summary} [guard lead #${rank + 1}; ${fanIn > 0 ? `route ${k + 1} of ${fanIn} audited route(s) referencing this guard` : 'no audited route references it yet: grep its call sites'}; hypothesis only: verify live with a control vs. variant differential]`,
       })
     })
   })
@@ -525,14 +530,14 @@ const usd = (tokens: number, perMTok: number): number => (tokens * perMTok) / 1_
 const round6 = (v: number): number => Math.round(v * 1_000_000) / 1_000_000
 const clampInt = (v: number | undefined, lo: number, hi: number, dflt: number): number => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.floor(v))) : dflt)
 
-/** Map: parallel batched model audits under an estimated-USD cap (Stage A guard batches first). Reduce: closed-vocabulary validation + ranking. */
+/** Map: parallel batched model audits governed by the run stop rule (Stage A guard batches first). Reduce: closed-vocabulary validation + lossless ranking. */
 export async function runParallelStaticAuditor(input: ParallelStaticAuditInput): Promise<ParallelStaticAuditResult> {
   const D = STATIC_AUDIT_DEFAULTS
   const batchSize = clampInt(input.batchSize, 1, 100, D.batchSize), maxConcurrency = clampInt(input.maxConcurrency, 1, 32, D.maxConcurrency)
-  const maxCostUsd = typeof input.maxCostUsd === 'number' && Number.isFinite(input.maxCostUsd) && input.maxCostUsd >= 0 ? input.maxCostUsd : D.maxCostUsd
-  const topN = clampInt(input.topN, 1, 50, D.topN), minRoutes = clampInt(input.minRoutes, 1, 1_000, D.minRoutes), pricing = input.pricing ?? D.pricing
+  const maxCostUsd = typeof input.maxCostUsd === 'number' && Number.isFinite(input.maxCostUsd) && input.maxCostUsd >= 0 ? input.maxCostUsd : Number.POSITIVE_INFINITY
+  const minRoutes = clampInt(input.minRoutes, 1, 1_000, D.minRoutes), pricing = input.pricing ?? D.pricing
   const routes = input.routes.filter(r => r.codeSlice.trim().length > 0).slice(0, clampInt(input.maxRoutes, 1, 50_000, D.maxRoutes))
-  const guardFiles = (input.guardFiles ?? []).filter(g => g.codeSlice.trim().length > 0).slice(0, GUARD_AUDIT.maxFiles)
+  const guardFiles = (input.guardFiles ?? []).filter(g => g.codeSlice.trim().length > 0)
   const routesDropped = input.routes.length - routes.length
   const base = {
     routesAudited: 0, routesDropped, batchesPlanned: 0, batchesDispatched: 0, batchesFailed: 0, malformedBatches: 0, droppedAnomalies: 0, estimatedCostUsd: 0, anomalies: [], topLeads: [],
@@ -554,16 +559,19 @@ export async function runParallelStaticAuditor(input: ParallelStaticAuditInput):
   const guardBatchesPlanned = work.length
   for (let i = 0; i < auditRoutes.length; i += batchSize) work.push({ kind: 'route', batch: auditRoutes.slice(i, i + batchSize) })
   let committedUsd = 0, next = 0, dispatched = 0, guardDispatched = 0, failed = 0, malformed = 0, dropped = 0, audited = 0, guardAudited = 0
+  let stopReason: string | undefined
   const found: StaticAuditAnomaly[] = [], guardFound: Omit<StaticAuditGuardAnomaly, 'mappedRoutes'>[] = []
 
   const worker = async (): Promise<void> => {
     while (next < work.length) {
-      if (input.signal?.aborted) return
+      if (input.signal?.aborted) { stopReason ??= 'aborted'; return }
+      const stop = stopReason ?? (input.shouldStop?.() || undefined)
+      if (stop) { stopReason = stop; return }
       const batchIndex = next, item = work[batchIndex]!
       const system = item.kind === 'guard' ? GUARD_SYSTEM_PROMPT : SYSTEM_PROMPT, user = item.kind === 'guard' ? renderGuardBatch(item.batch) : renderBatch(item.batch)
       const inTok = estimateTokens(system.length + user.length)
       const reserve = usd(inTok, pricing.inputUsdPerMTok) + usd(D.reservedOutputTokens, pricing.outputUsdPerMTok)
-      if (committedUsd + reserve > maxCostUsd) return
+      if (committedUsd + reserve > maxCostUsd) { stopReason ??= 'run_budget_usd'; return }
       next += 1; committedUsd += reserve; dispatched += 1; if (item.kind === 'guard') guardDispatched += 1
       try {
         const reply = await llmCall({ batchIndex, system, user, temperature: 0 })
@@ -586,7 +594,7 @@ export async function runParallelStaticAuditor(input: ParallelStaticAuditInput):
   await Promise.all(Array.from({ length: Math.min(maxConcurrency, work.length) }, () => worker()))
   const truncated = next < work.length
 
-  const ranked = rankStaticAuditAnomalies(found, topN), guardLeads = rankStaticAuditGuardAnomalies(guardFound, routes, GUARD_AUDIT.topN, guardFiles)
+  const ranked = rankStaticAuditAnomalies(found), guardLeads = rankStaticAuditGuardAnomalies(guardFound, routes, guardFiles)
   const result: ParallelStaticAuditResult = {
     status: truncated ? 'truncated' : 'completed', routesAudited: audited, routesDropped,
     batchesPlanned: work.length, batchesDispatched: dispatched, batchesFailed: failed, malformedBatches: malformed,
@@ -597,11 +605,12 @@ export async function runParallelStaticAuditor(input: ParallelStaticAuditInput):
   const detail = {
     status: result.status, routes: routes.length, routesAudited: audited, routesDropped, batchesPlanned: work.length, batchesDispatched: dispatched,
     batchesFailed: failed, malformedBatches: malformed, droppedAnomalies: dropped, anomalies: ranked.all.length, topLeads: ranked.top.length,
-    highConfidenceLeads: ranked.top.filter(a => a.confidence === 'high').length, estimatedCostUsd: result.estimatedCostUsd, maxCostUsd,
+    highConfidenceLeads: ranked.top.filter(a => a.confidence === 'high').length, estimatedCostUsd: result.estimatedCostUsd, ...(Number.isFinite(maxCostUsd) ? { maxCostUsd } : {}),
     guardFiles: guardFiles.length, guardFilesAudited: guardAudited, guardBatchesDispatched: guardDispatched, guardLeads: guardLeads.length,
+    guardMappedRoutes: guardLeads.reduce((n, g) => n + g.mappedRoutes.length, 0), ...(truncated ? { stopReason: stopReason ?? 'aborted', batchesUnreached: work.length - next } : {}),
   }
-  if (truncated) input.onEvent?.('v11.static_auditor.truncated', `Parallel static auditor stopped after ${dispatched}/${work.length} batch(es) (USD cap ${maxCostUsd} or abort).`, detail)
-  input.onEvent?.('v11.static_auditor.completed', `Parallel static auditor flagged ${ranked.all.length} route and ${guardLeads.length} guard anomaly(ies); ${ranked.top.length + guardLeads.length} promoted to Turn-1 leads.`, detail)
+  if (truncated) input.onEvent?.('v11.static_auditor.truncated', `Parallel static auditor stopped after ${dispatched}/${work.length} batch(es) (${stopReason ?? 'aborted'}).`, detail)
+  input.onEvent?.('v11.static_auditor.completed', `Parallel static auditor flagged ${ranked.all.length} route and ${guardLeads.length} guard anomaly(ies); all promoted to frontier leads.`, detail)
   return result
 }
 
@@ -684,6 +693,8 @@ export interface StaticAuditPipelineInput {
   readonly authXRayRoutes?: readonly StaticAuditSourceRoute[] | null
   readonly llmCall?: StaticAuditLlmCall | null
   readonly signal?: AbortSignal
+  /** Run SpendController stop rule (see `ParallelStaticAuditInput.shouldStop`). */
+  readonly shouldStop?: () => string | null | undefined
   readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
   /** Test seam: defaults to the worker-isolated Program Graph (`loadProgramGraphAuditRoutes`). */
   readonly loadProgramRoutes?: (repoDir: string, signal?: AbortSignal) => Promise<readonly StaticAuditSourceRoute[]>
@@ -691,7 +702,7 @@ export interface StaticAuditPipelineInput {
 
 export interface StaticAuditPipelineResult {
   readonly status: StaticAuditStatus | 'failed'; readonly result: ParallelStaticAuditResult | null
-  /** Guard leads first (priority 99), then route leads: prepend to Turn-1 `codeAuditHypotheses`. */
+  /** Every guard lead x mapped route (priority 99), then every route anomaly: prepend to Turn-1 `codeAuditHypotheses`. */
   readonly hypotheses: StaticAuditHypothesis[]; readonly note: string
 }
 
@@ -718,15 +729,20 @@ export async function runStaticAuditPipeline(input: StaticAuditPipelineInput): P
     const routes = buildStaticAuditRoutes(repoDir, merged.routes)
     sourceCounts.sliceRoutes = routes.length
     const guards = collectStaticAuditGuardFiles(repoDir)
-    const result = await runParallelStaticAuditor({ routes, guardFiles: guards.files, llmCall: input.llmCall ?? null, ...(input.signal ? { signal: input.signal } : {}), ...(input.onEvent ? { onEvent: input.onEvent } : {}) })
-    const hypotheses = [...staticAuditGuardLeadsToHypotheses(result.guardLeads), ...staticAuditLeadsToHypotheses(result.topLeads)]
+    const result = await runParallelStaticAuditor({
+      routes, guardFiles: guards.files, llmCall: input.llmCall ?? null, ...(input.signal ? { signal: input.signal } : {}),
+      ...(input.shouldStop ? { shouldStop: input.shouldStop } : {}), ...(input.onEvent ? { onEvent: input.onEvent } : {}),
+    })
+    // Lossless: every validated (operation, vulnClass) anomaly becomes a lead (the frontier dedups and ranks; nothing is cut here).
+    const hypotheses = [...staticAuditGuardLeadsToHypotheses(result.guardLeads), ...staticAuditLeadsToHypotheses(result.anomalies)]
     const topLeadFiles = [...new Set([...result.guardLeads.map(g => g.file), ...result.topLeads.map(a => a.handlerFile)])].slice(0, 20)
     emit(result.status, {
       ...(result.skippedReason ? { skippedReason: result.skippedReason } : {}), ...(programGraphError ? { programGraphError } : {}),
       guardFilesCollected: guards.files.length, guardCandidates: guards.candidates, guardFilesScanned: guards.scanned, guardFilesAudited: result.guardFilesAudited,
       guardBatchesDispatched: result.guardBatchesDispatched, routeBatchesPlanned: result.routeBatchesPlanned, routeBatchesDispatched: result.routeBatchesDispatched,
       routesAudited: result.routesAudited, batchesFailed: result.batchesFailed, malformedBatches: result.malformedBatches,
-      topLeadsCount: result.guardLeads.length + result.topLeads.length, guardLeadsCount: result.guardLeads.length, routeLeadsCount: result.topLeads.length,
+      topLeadsCount: result.guardLeads.length + result.anomalies.length, guardLeadsCount: result.guardLeads.length, routeLeadsCount: result.anomalies.length,
+      hypothesesCount: hypotheses.length,
       topLeadFiles, estimatedCostUsd: result.estimatedCostUsd,
     })
     return { status: result.status, result, hypotheses, note: `static auditor ${result.status}: ${result.guardBatchesDispatched} guard + ${result.routeBatchesDispatched}/${result.routeBatchesPlanned} route batch(es) over ${routes.length} route(s) / ${guards.files.length} guard file(s), ${hypotheses.length} Turn-1 lead(s)` }
