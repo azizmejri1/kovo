@@ -1466,26 +1466,25 @@ function normalizeQuarantineProbePath(pathAndQuery: string | undefined): string 
   return base.startsWith('/') ? base : `/${base}`
 }
 
-/** True when at least one authenticated persona is permitted to access `origin`. */
+const SCHEMED_ORIGIN_RE = /^[a-z][a-z0-9+.-]*:\/\//i
+/** True when an authenticated persona may access `origin`; schemed allowlist entries must match the FULL origin (scheme+host+port). */
 export function hasAuthenticatedPersonaForOrigin(
   origin: string,
   personas?: ReadonlyArray<{ handle?: string; originAllowlist?: readonly string[] | null }>,
 ): boolean {
   if (!personas || personas.length === 0) return false
-  let targetHost = ''
-  try { targetHost = new URL(origin).hostname.toLowerCase() } catch { targetHost = origin.toLowerCase() }
+  let target: URL | null = null
+  try { target = new URL(origin) } catch { target = null }
+  const hostname = target?.hostname.toLowerCase() ?? origin.toLowerCase(), host = target?.host.toLowerCase() ?? hostname
   for (const persona of personas) {
     const allowlist = persona.originAllowlist
     if (!allowlist || allowlist.length === 0) return true
     for (const allowed of allowlist) {
-      const clean = allowed.trim()
+      const clean = allowed.trim(), bare = clean.toLowerCase()
       if (!clean) continue
-      if (clean === origin || clean.toLowerCase() === origin.toLowerCase()) return true
-      try {
-        if (new URL(clean).hostname.toLowerCase() === targetHost) return true
-      } catch {
-        if (clean.toLowerCase() === targetHost) return true
-      }
+      if (bare === origin.toLowerCase()) return true
+      if (!SCHEMED_ORIGIN_RE.test(clean)) { if (bare === (bare.includes(':') ? host : hostname)) return true; continue }
+      try { if (target && new URL(clean).origin === target.origin) return true } catch { /* malformed entry never grants */ }
     }
   }
   return false
