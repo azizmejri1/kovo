@@ -20,8 +20,10 @@
  * "no durable transcript was recorded".
  *
  * Phase-0's dead-host detection on the tarpit costs 3 sequential probe timeouts (`phase0-recon.ts`); the test lowers
- * the per-request timeout via `KOVO_PHASE0_REQUEST_TIMEOUT_MS` (production default 8s) to the broker's 1s floor, so the
- * floor is ~3s instead of ~24s. The v9 leg itself is sub-second because it inherits that verdict and never re-probes the host.
+ * the per-request timeout via `KOVO_PHASE0_REQUEST_TIMEOUT_MS` (production default 8s) to 2s, so the floor is ~6s instead
+ * of ~24s. The v9 leg inherits that verdict (pre-tripped breaker) and never re-dials the tarpit, so the v9 per-request
+ * budget (`KOVO_V9_HTTP_TIMEOUT_MS`) costs nothing on the tarpit; it also bounds v9 browser-discovery navigations of the
+ * HEALTHY origins (`createBreakerBrowserOriginGuard`), so it must leave room for a loaded 2-vCPU CI runner.
  * Diagnostics: `KOVO_L1_SHOT=<png>` overrides the screenshot path (default: inside the ephemeral data dir), `KOVO_L1_KEEP_DIR=1` keeps the data dir.
  */
 import assert from 'node:assert/strict'
@@ -42,6 +44,14 @@ import { readWorkerSession } from '../../src/server/worker-session-reader.ts'
 import { createApp } from '../app.ts'
 import { createStubWorkerBackend } from '../sim/flight-sim.ts'
 import { setupApprovedRun, stopExecution } from '../v4-tier-helpers.ts'
+
+// Healthy-vs-tarpit separation. The tarpit never replies, so ANY finite timeout quarantines it; these values only
+// trade wall-clock for headroom on the healthy in-process origins. A 1s v9 budget falsely quarantined the healthy SPA
+// origin under CPU contention: two Chromium navigations (document + /app.js + fetches) each > 1s = 2 consecutive
+// "timeouts" on a host that answered every request. Phase-0's 2s probe budget keeps the tarpit floor at 3 x 2s.
+const PHASE0_REQUEST_TIMEOUT_MS = 2_000
+const V9_HTTP_TIMEOUT_MS = 5_000
+const V9_MAX_CONSECUTIVE_TIMEOUTS = 2
 
 const SCREENSHOT_FILE = 'kovo-v9-workflow-durable-transcript-1280.png'
 const NO_TRANSCRIPT = 'no durable transcript was recorded'
@@ -257,9 +267,9 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_V9_ENGINE: undefined, // default-ON: no opt-in flag
-    KOVO_V9_HTTP_TIMEOUT_MS: '1000', KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS: '2',
+    KOVO_V9_HTTP_TIMEOUT_MS: String(V9_HTTP_TIMEOUT_MS), KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS: String(V9_MAX_CONSECUTIVE_TIMEOUTS),
     // Hermetic Phase-0 probe timeout (production default 8s): dead-host detection = 3 sequential timeouts on the tarpit.
-    KOVO_PHASE0_REQUEST_TIMEOUT_MS: '1000',
+    KOVO_PHASE0_REQUEST_TIMEOUT_MS: String(PHASE0_REQUEST_TIMEOUT_MS),
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined, KOVO_LLM_CASSETTE_PLAYBACK: undefined, KOVO_LLM_CASSETTE_RECORD: undefined,
   })
   // Launch Chromium for the UI leg concurrently with the engine leg (independent; awaited only after the run).
@@ -342,8 +352,8 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
   phase0Browser = (execution as unknown as { browser?: { close(): Promise<void> } }).browser
   execution.start()
   if (process.env.KOVO_L1_KEEP_DIR) t.diagnostic(`dataDir=${dataDir}`)
-  // Wait up to the asserted `runMs < 35_000` bound: the run has a ~3s fixed timer floor (Phase-0 dead-host
-  // detection = 3 sequential 1s probe timeouts on the tarpit) plus browser-crawl settles and CPU work that
+  // Wait up to the asserted `runMs < 35_000` bound: the run has a ~6s fixed timer floor (Phase-0 dead-host
+  // detection = 3 sequential 2s probe timeouts on the tarpit) plus browser-crawl settles and CPU work that
   // stretch under parallel load, so a shorter wait misreported a slow-but-bounded run as "got running".
   const finalRun = await waitForTerminal(storage, runId, 35_000)
   const runMs = Date.now() - runStart
@@ -377,9 +387,11 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
   for (const o of [app, waf, api]) assert.ok(exchanges.some(x => x.origin === o), `origin ${o} must be probed`)
   const facts = storage.client.prepare("SELECT origin, data FROM facts WHERE run_id = ?").all(runId) as Array<{ origin: string; data: string | null }>
   const coverage = new Map<string, string>()
+  const coverageTimeouts = new Map<string, number>()
   for (const f of facts) {
     const d = f.data ? JSON.parse(f.data) as Json : {}
     if (typeof d.v9OriginStatus === 'string') coverage.set(f.origin, d.v9OriginStatus)
+    if (typeof d.timeouts === 'number') coverageTimeouts.set(f.origin, d.timeouts)
   }
   t.diagnostic(`v9 coverage: ${[...coverage].map(([o, s]) => `${o}=${s}`).join(' ')}`)
   assert.equal(coverage.size, 4, 'v9 finalize must record coverage for all 4 origins, not one collapsed bucket')
@@ -392,6 +404,10 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
   assert.equal(new URL(String(quarantined[0]!.detail.origin)).origin, tarpit)
   assert.ok(Number(quarantined[0]!.detail.consecutiveTimeouts) >= 2, 'quarantine is backed by >= 2 consecutive timeouts')
   assert.ok(!quarantined.some(e => [app, waf, api].includes(String(e.detail.origin))), 'healthy origins are never quarantined')
+  // Timer-independent stall check: the tarpit's v9 breaker timeouts are exactly the ones seeded from Phase-0's dead-host
+  // verdict, i.e. v9 paid ZERO live timeouts on it (a re-dial would add >= 1 and cost >= V9_HTTP_TIMEOUT_MS).
+  assert.equal(quarantined[0]!.detail.source, 'phase0_dead_host', 'tarpit quarantine is inherited from Phase-0, not re-paid by v9')
+  assert.equal(coverageTimeouts.get(tarpit), V9_MAX_CONSECUTIVE_TIMEOUTS, 'v9 never re-dials the inherited-quarantined tarpit')
   assert.ok(v9LegMs < 6_000, `v9 must never stall on the tarpit (v9 leg took ${v9LegMs}ms)`)
   assert.ok(runMs < 35_000, `run must stay bounded, took ${runMs}ms`)
 
