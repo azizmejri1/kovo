@@ -112,8 +112,9 @@ import {
   scanTextForContamination,
 } from '../scripts/check-v8-contamination.ts'
 import { SECURITY_GUARD_ENTRY_REGISTRY } from '../scripts/check-security-optional.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import { expandOption7ToolNames, OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
 import { armOnlyPrincipalIdsOf, renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
+import { expandOption7ToolSurface, PROVE_HYPOTHESIS_CLASSES, PROVE_HYPOTHESIS_PI_TOOL, PROVE_HYPOTHESIS_PROMPT_RULE, PROVE_HYPOTHESIS_TOOL } from '../src/server/engine/option7-prove-hypothesis.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -1626,4 +1627,25 @@ test('Check 9: C5-P1 — http_send exposes arm, submit_specialist_leads exposes 
   assert.ok(!prompt.includes('read_source supports up to 250') && !prompt.includes('AT MOST 3-5 turns'), 'no read_source line-window / pacing drift against the 120-line tool schema')
   assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'read_source')!.description.includes('up to 120 numbered lines'))
   assert.ok(prompt.includes('read_source returns up to 120 numbered lines per call'))
+})
+
+test('Check 10: C11/C12 — prove_hypothesis schema <-> prompt rule parity and the static tool surface never offers an undeclared tool', () => {
+  const schema = PROVE_HYPOTHESIS_PI_TOOL.parameters as unknown as { readonly properties: Readonly<Record<string, unknown>>; readonly required: readonly string[] }
+  for (const key of Object.keys(schema.properties)) {
+    assert.ok(PROVE_HYPOTHESIS_PI_TOOL.description.includes(key), `prove_hypothesis description must name schema key ${key}`)
+    assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(key), `prove_hypothesis prompt rule must name schema key ${key}`)
+  }
+  for (const req of schema.required) assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(`"${req}"`), `prompt rule example must carry required key ${req}`)
+  for (const cls of PROVE_HYPOTHESIS_CLASSES) assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(cls) && PROVE_HYPOTHESIS_PI_TOOL.description.includes(cls), `hypothesisClass ${cls} documented`)
+  const registered = OPTION7_PI_TOOLS.find(t => t.name === PROVE_HYPOTHESIS_TOOL)
+  if (registered) assert.deepEqual(registered, PROVE_HYPOTHESIS_PI_TOOL, 'OPTION7_PI_TOOLS must register the adapter-owned prove_hypothesis declaration verbatim')
+  const declared = new Set(OPTION7_PI_TOOLS.map(t => t.name))
+  const proofTurn = ['http_send', 'verify_chain', 'submit_verify_script', 'complete']
+  for (const env of [{}, { KOVO_STATIC_TOOL_SURFACE: '1' }]) {
+    for (const t of expandOption7ToolSurface(proofTurn, env)) assert.ok(declared.has(t), `surface tool ${t} must be declared in OPTION7_PI_TOOLS`)
+  }
+  for (const t of expandOption7ToolSurface(proofTurn, { KOVO_STATIC_TOOL_SURFACE: '1', KOVO_PROVE_HYPOTHESIS_V1: '1' })) {
+    assert.ok(declared.has(t) || t === PROVE_HYPOTHESIS_TOOL, `flagged surface tool ${t} must be declared (prove_hypothesis rides on PROVE_HYPOTHESIS_PI_TOOL)`)
+  }
+  for (const t of [[], ['complete'], proofTurn, ['verify_chain'], ['submit_verify_script', 'complete']]) assert.deepEqual(expandOption7ToolSurface(t, {}), expandOption7ToolNames(t), 'default surface == live-turn-driver companion expansion')
 })
