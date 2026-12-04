@@ -10,10 +10,20 @@
  *  - DB-authoritative, symlink-safe orphan disk sweeper across `scratch/`, `artifacts/`, and
  *    `agent-sessions/` that never deletes active run dirs, live references, or in-flight files
  *    within the grace window.
+ *  - C8-S5 fail-closed GC: every destructive stage (TTL purge, operations retention, orphan sweep)
+ *    consumes ONE transactional liveness snapshot (`repos/evidence-pins.ts`) that pins active-run
+ *    evidence in `evidence_pins`. If ANY liveness query errors (SQLITE_BUSY after bounded retry,
+ *    missing required table, corrupt reference JSON) the whole GC aborts with zero rows/files deleted
+ *    and the report carries the `StageResult` fault plus a `RunCompletenessVerdict`.
  */
 import { lstatSync, readdirSync, rmdirSync, unlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { runCompletenessVerdict, stageFault, stageOk, unwrapStage, attempt } from '../core/result/stage-result.ts'
+import type { RunCompletenessVerdict, StageResult } from '../core/result/stage-result.ts'
 import { isEligibleForArtifactTtlPurge } from '../run-status.ts'
+import { SqliteCanaryOutbox } from './repos/canary-outbox.ts'
+import { collectGcLivenessSnapshot } from './repos/evidence-pins.ts'
+import type { GcLivenessSnapshot } from './repos/evidence-pins.ts'
 import { purgeExpiredArtifacts } from './artifact-ttl.ts'
 import type { ArtifactTtlPolicy, ArtifactTtlPurgeResult } from './artifact-ttl.ts'
 import { isSafePathSegment, tenantBlobSegment } from './store-session.ts'
@@ -164,6 +174,33 @@ export interface StorageMaintenanceReport {
   operations: OperationsPruneReport
   orphans: OrphanSweepReport
   errors: string[]
+  /** True when the liveness snapshot faulted and every destructive GC stage was skipped (0 deletions). */
+  gcAborted: boolean
+  /** Evidence pins written/released/expired by this cycle's liveness snapshot (zeros when aborted). */
+  pins: { pinned: number; released: number; expired: number }
+  /**
+   * Durable canary outbox backlog (`observed` = awaiting promotion, `deadLetter` = needs an operator)
+   * plus promoted rows pruned by retention this cycle. `null` when the outbox stage faulted.
+   */
+  canaryOutbox: { observed: number; promoted: number; deadLetter: number; pruned: number } | null
+  /** Aggregated per-stage verdict; `complete` only when every stage succeeded. */
+  completeness: RunCompletenessVerdict
+}
+
+function emptyOrphanSweepReport(): OrphanSweepReport {
+  return {
+    scratchFilesDeleted: 0,
+    scratchDirsRemoved: 0,
+    scratchBytesFreed: 0,
+    artifactFilesDeleted: 0,
+    artifactDirsRemoved: 0,
+    artifactBytesFreed: 0,
+    sessionFilesDeleted: 0,
+    sessionDirsRemoved: 0,
+    sessionBytesFreed: 0,
+    symlinksSkipped: 0,
+    skippedActiveRuns: 0,
+  }
 }
 
 const MAX_WALK_ENTRIES = 50_000
@@ -401,23 +438,46 @@ export class StorageMaintenanceController {
     return this.ttlPolicy === false ? false : { ...this.ttlPolicy }
   }
 
-  /** Resolve active runs from both in-memory `AppRuntime` and SQLite `runs.status = 'running'`. */
-  activeRunIds(): Set<string> {
-    const active = new Set<string>()
-    for (const id of this.getActiveRunIdsFn?.() ?? []) {
-      if (id) active.add(id)
-    }
-    try {
+  /**
+   * Resolve active runs from both in-memory `AppRuntime` and SQLite `runs.status = 'running'`.
+   * Fail-closed: a failed liveness query is a `fault`, never an empty (= "nothing active") set.
+   */
+  activeRunIdsResult(): StageResult<Set<string>> {
+    return attempt('gc.active_runs', () => {
+      const active = new Set<string>()
+      for (const id of this.getActiveRunIdsFn?.() ?? []) {
+        if (id) active.add(id)
+      }
       const rows = this.store.client.prepare(
         "SELECT id FROM runs WHERE status = 'running'",
       ).all() as Array<{ id: string }>
       for (const row of rows) {
         if (row.id) active.add(row.id)
       }
-    } catch {
-      // Store may already be closing or uninitialized.
-    }
-    return active
+      return active
+    }, { maxAttempts: 3 })
+  }
+
+  /** Throwing variant of `activeRunIdsResult()` (raises `StageFaultError` instead of returning `[]`). */
+  activeRunIds(): Set<string> {
+    return unwrapStage(this.activeRunIdsResult())
+  }
+
+  /**
+   * Take the authoritative, transactional GC liveness snapshot (pins active-run evidence in
+   * `evidence_pins`). Returns a `fault` when ANY liveness query fails; callers must delete nothing.
+   */
+  collectLiveness(options: { now?: number } = {}): StageResult<GcLivenessSnapshot> {
+    const flushed = attempt('gc.flush', () => this.store.flushNow())
+    if (flushed.status === 'fault') return stageFault('gc.liveness', flushed.failure)
+    return collectGcLivenessSnapshot(this.store.client, {
+      inMemoryActiveRunIds: this.getActiveRunIdsFn?.() ?? [],
+      isRunEligibleForGc: status => isEligibleForArtifactTtlPurge(status),
+      tenantSegment: tenantBlobSegment,
+      inWriteTransaction: fn => this.store.transaction(fn, { behavior: 'immediate' }),
+      maxBusyAttempts: 2,
+      now: options.now ?? this.nowFn(),
+    })
   }
 
   /**
@@ -427,7 +487,9 @@ export class StorageMaintenanceController {
    */
   runCheckpoint(options: { allowTruncate?: boolean } = {}): WalCheckpointReport {
     this.store.flushNow()
-    const activeRuns = this.activeRunIds().size
+    const active = this.activeRunIdsResult()
+    // Fail closed: if liveness is unknown, assume runs are active (non-blocking PASSIVE only).
+    const activeRuns = active.status === 'fault' ? Number.POSITIVE_INFINITY : active.value.size
     const useTruncate = Boolean(options.allowTruncate) && activeRuns === 0
     const mode: 'passive' | 'truncate' = useTruncate ? 'truncate' : 'passive'
     const pragma = useTruncate ? 'PRAGMA wal_checkpoint(TRUNCATE)' : 'PRAGMA wal_checkpoint(PASSIVE)'
@@ -446,7 +508,7 @@ export class StorageMaintenanceController {
       busy: Number(row?.busy ?? 0),
       log: Number(row?.log ?? 0),
       checkpointed: Number(row?.checkpointed ?? 0),
-      activeRuns,
+      activeRuns: Number.isFinite(activeRuns) ? activeRuns : -1,
       incrementalVacuumRan,
       incrementalVacuumPages: incrementalVacuumRan ? this.incrementalVacuumPages : 0,
     }
@@ -479,114 +541,39 @@ export class StorageMaintenanceController {
    * and respects `graceMs` so in-flight writes cannot be raced.
    */
   sweepOrphans(options: { graceMs?: number; now?: number } = {}): OrphanSweepReport {
-    this.store.flushNow()
+    return unwrapStage(this.sweepOrphansStage(options))
+  }
+
+  /**
+   * `StageResult` form of `sweepOrphans()`: returns a `fault` (with ZERO files deleted) when the
+   * liveness snapshot cannot be taken. Pass `liveness` to reuse a snapshot taken earlier in the cycle.
+   */
+  sweepOrphansStage(
+    options: { graceMs?: number; now?: number; liveness?: GcLivenessSnapshot } = {},
+  ): StageResult<OrphanSweepReport> {
     const now = options.now ?? this.nowFn()
-    const graceMs = Math.max(0, options.graceMs ?? this.orphanGraceMs)
+    let snapshot = options.liveness
+    if (!snapshot) {
+      const liveness = this.collectLiveness({ now })
+      if (liveness.status === 'fault') return stageFault('gc.orphans', liveness.failure)
+      snapshot = liveness.value
+    }
+    return stageOk('gc.orphans', this.sweepWithSnapshot(snapshot, now, options.graceMs))
+  }
+
+  private sweepWithSnapshot(snapshot: GcLivenessSnapshot, now: number, graceMsOverride?: number): OrphanSweepReport {
+    const graceMs = Math.max(0, graceMsOverride ?? this.orphanGraceMs)
     const cutoffMs = now - graceMs
-    const activeRuns = this.activeRunIds()
-
-    const report: OrphanSweepReport = {
-      scratchFilesDeleted: 0,
-      scratchDirsRemoved: 0,
-      scratchBytesFreed: 0,
-      artifactFilesDeleted: 0,
-      artifactDirsRemoved: 0,
-      artifactBytesFreed: 0,
-      sessionFilesDeleted: 0,
-      sessionDirsRemoved: 0,
-      sessionBytesFreed: 0,
-      symlinksSkipped: 0,
-      skippedActiveRuns: 0,
-    }
-
-    // Snapshot authoritative DB references before inspecting the filesystem.
-    const allRunRows = this.store.client.prepare('SELECT id, status FROM runs').all() as Array<{ id: string; status: string }>
-    const liveRunIds = new Set<string>(allRunRows.map(r => r.id))
-    const protectedRunIds = new Set<string>(activeRuns)
-    for (const row of allRunRows) {
-      if (row.id && !isEligibleForArtifactTtlPurge(row.status)) {
-        protectedRunIds.add(row.id)
-      }
-    }
-    const liveTenantSegments = new Set<string>(['default'])
-    try {
-      for (const row of this.store.client.prepare('SELECT DISTINCT tenant_id AS t FROM projects').all() as Array<{ t: string }>) {
-        if (row.t) liveTenantSegments.add(tenantBlobSegment(row.t))
-      }
-      for (const row of this.store.client.prepare('SELECT DISTINCT tenant_id AS t FROM runs').all() as Array<{ t: string }>) {
-        if (row.t) liveTenantSegments.add(tenantBlobSegment(row.t))
-      }
-    } catch { /* legacy schema without tenant_id */ }
-
-    const liveSessionIds = new Set<string>()
-    for (const row of this.store.client.prepare('SELECT DISTINCT session_id AS sid FROM assignments').all() as Array<{ sid: string | null }>) {
-      if (row.sid) liveSessionIds.add(row.sid)
-    }
-    try {
-      for (const row of this.store.client.prepare('SELECT DISTINCT session_id AS sid FROM board_members').all() as Array<{ sid: string | null }>) {
-        if (row.sid) liveSessionIds.add(row.sid)
-      }
-    } catch { /* legacy schema without board_members */ }
-
-    const activeSessionIds = new Set<string>()
-    if (protectedRunIds.size > 0) {
-      const placeholders = [...protectedRunIds].map(() => '?').join(', ')
-      for (const row of this.store.client.prepare(
-        `SELECT DISTINCT session_id AS sid FROM assignments WHERE run_id IN (${placeholders})`,
-      ).all(...protectedRunIds) as Array<{ sid: string | null }>) {
-        if (row.sid) activeSessionIds.add(row.sid)
-      }
-    }
-
-    const referencedArtifacts = new Set<string>()
-    const referencedBlobs = new Set<string>()
-    for (const row of this.store.client.prepare('SELECT id FROM evidence').all() as Array<{ id: string }>) {
-      if (row.id) referencedArtifacts.add(row.id)
-    }
-    for (const row of this.store.client.prepare(
-      `SELECT body_artifact_id AS aid FROM broker_exchanges WHERE body_artifact_id IS NOT NULL
-        UNION SELECT req_body_artifact_id FROM broker_exchanges WHERE req_body_artifact_id IS NOT NULL`,
-    ).all() as Array<{ aid: string }>) {
-      if (row.aid) {
-        referencedArtifacts.add(row.aid)
-        referencedBlobs.add(row.aid)
-      }
-    }
-    for (const [table, col] of [
-      ['replay_specs', 'proof_artifact_id'],
-      ['sast_runs', 'raw_artifact_id'],
-      ['lab_telemetry', 'artifact_id'],
-    ] as const) {
-      try {
-        for (const row of this.store.client.prepare(
-          `SELECT DISTINCT ${col} AS aid FROM ${table} WHERE ${col} IS NOT NULL`,
-        ).all() as Array<{ aid: string }>) {
-          if (row.aid) referencedArtifacts.add(row.aid)
-        }
-      } catch { /* optional table/column */ }
-    }
-    for (const query of [
-      'SELECT finding AS raw FROM findings',
-      'SELECT evidence_ids AS raw FROM retest_runs',
-      'SELECT evidence_ids AS raw FROM facts',
-    ] as const) {
-      try {
-        for (const row of this.store.client.prepare(query).all() as Array<{ raw: string | null }>) {
-          if (!row.raw) continue
-          try {
-            const parsed = JSON.parse(row.raw) as unknown
-            const list = Array.isArray(parsed)
-              ? parsed
-              : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { evidenceIds?: unknown }).evidenceIds))
-                ? (parsed as { evidenceIds: unknown[] }).evidenceIds
-                : []
-            for (const id of list) {
-              if (typeof id === 'string' && id.trim().length > 0) referencedArtifacts.add(id.trim())
-            }
-          } catch { /* ignore malformed legacy JSON */ }
-        }
-      } catch { /* optional table/column */ }
-    }
+    const report = emptyOrphanSweepReport()
+    const {
+      protectedRunIds,
+      liveRunIds,
+      liveTenantSegments,
+      liveSessionIds,
+      activeSessionIds,
+      referencedArtifacts,
+      referencedBlobs,
+    } = snapshot
 
     // 1. Sweep stale orphaned files & dirs under <dataDir>/scratch (and any extra scratchDirs).
     const scratchRoots = new Set<string>([join(this.dataDir, 'scratch'), ...this.scratchDirs.map(dir => resolve(dir))])
@@ -868,21 +855,11 @@ export class StorageMaintenanceController {
     this.inFlight = true
     const now = options.now ?? this.nowFn()
     const errors: string[] = []
+    const stages: Array<StageResult<unknown>> = []
     let ttl: ArtifactTtlPurgeResult | null = null
     let operations: OperationsPruneReport = { deleted: 0, cutoff: now, retentionMs: this.operationsRetentionMs }
-    let orphans: OrphanSweepReport = {
-      scratchFilesDeleted: 0,
-      scratchDirsRemoved: 0,
-      scratchBytesFreed: 0,
-      artifactFilesDeleted: 0,
-      artifactDirsRemoved: 0,
-      artifactBytesFreed: 0,
-      sessionFilesDeleted: 0,
-      sessionDirsRemoved: 0,
-      sessionBytesFreed: 0,
-      symlinksSkipped: 0,
-      skippedActiveRuns: 0,
-    }
+    let orphans: OrphanSweepReport = emptyOrphanSweepReport()
+    let canaryOutbox: StorageMaintenanceReport['canaryOutbox'] = null
     let checkpoint: WalCheckpointReport = {
       mode: 'passive',
       busy: 0,
@@ -892,41 +869,43 @@ export class StorageMaintenanceController {
       incrementalVacuumRan: false,
       incrementalVacuumPages: 0,
     }
+    const recordStage = <T>(result: StageResult<T>, label: string): T | undefined => {
+      stages.push(result)
+      if (result.status !== 'fault') return result.value
+      errors.push(`${label}: ${result.failure.code}: ${result.failure.message}`)
+      this.onError?.(label, result.failure)
+      return undefined
+    }
 
     try {
-      if (this.ttlPolicy !== false) {
-        try {
-          ttl = purgeExpiredArtifacts(this.store, {
-            ...this.ttlPolicy,
-            activeRunIds: this.activeRunIds(),
+      // 0. Fail-closed liveness snapshot: every destructive stage below depends on it.
+      const liveness = recordStage(this.collectLiveness({ now }), 'liveness')
+      const gcAborted = liveness === undefined
+
+      if (liveness) {
+        if (this.ttlPolicy !== false) {
+          const ttlPolicy = this.ttlPolicy
+          ttl = recordStage(attempt('gc.ttl', () => purgeExpiredArtifacts(this.store, {
+            ...ttlPolicy,
+            // Runs owning pinned evidence are skipped entirely by the TTL purge.
+            activeRunIds: new Set<string>([...liveness.activeRunIds, ...liveness.pinnedRunIds]),
             now,
-          })
-        } catch (error) {
-          errors.push(`ttl: ${error instanceof Error ? error.message : String(error)}`)
-          this.onError?.('ttl', error)
+          })), 'ttl') ?? null
+        }
+
+        operations = recordStage(attempt('gc.operations', () => this.pruneOperations({ now })), 'operations') ?? operations
+        orphans = recordStage(this.sweepOrphansStage({ now, graceMs: options.graceMs, liveness }), 'orphans') ?? orphans
+
+        // Canary outbox retention: only `promoted` rows age out; observed/dead-letter rows are kept.
+        const outbox = new SqliteCanaryOutbox(this.store.client, { now: () => now })
+        const pruned = recordStage(outbox.prunePromoted(this.operationsRetentionMs, now), 'canary_outbox_prune')
+        const counts = recordStage(outbox.counts(), 'canary_outbox_counts')
+        if (pruned !== undefined && counts) {
+          canaryOutbox = { observed: counts.observed, promoted: counts.promoted, deadLetter: counts.dead_letter, pruned }
         }
       }
 
-      try {
-        operations = this.pruneOperations({ now })
-      } catch (error) {
-        errors.push(`operations: ${error instanceof Error ? error.message : String(error)}`)
-        this.onError?.('operations', error)
-      }
-
-      try {
-        orphans = this.sweepOrphans({ now, graceMs: options.graceMs })
-      } catch (error) {
-        errors.push(`orphans: ${error instanceof Error ? error.message : String(error)}`)
-        this.onError?.('orphans', error)
-      }
-
-      try {
-        checkpoint = this.runCheckpoint({ allowTruncate: true })
-      } catch (error) {
-        errors.push(`checkpoint: ${error instanceof Error ? error.message : String(error)}`)
-        this.onError?.('checkpoint', error)
-      }
+      checkpoint = recordStage(attempt('gc.checkpoint', () => this.runCheckpoint({ allowTruncate: !gcAborted })), 'checkpoint') ?? checkpoint
 
       const report: StorageMaintenanceReport = {
         ranAt: new Date(now).toISOString(),
@@ -936,6 +915,10 @@ export class StorageMaintenanceController {
         operations,
         orphans,
         errors,
+        gcAborted,
+        pins: liveness?.pins ?? { pinned: 0, released: 0, expired: 0 },
+        canaryOutbox,
+        completeness: runCompletenessVerdict(stages),
       }
       this.latestReport = report
       return report

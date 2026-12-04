@@ -18,6 +18,7 @@ import { POLYGLOT_ORM_ADAPTERS } from '../discovery/audit/orm-adapters/polyglot-
 import { pythonDjangoSqlaAdapter } from '../discovery/audit/orm-adapters/python-django-sqla.ts'
 import { tsPrismaTypeormAdapter } from '../discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
 import { extractPolicyModel, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import { attempt, degradeTo, reportDegradedStages } from '../core/result/stage-result.ts'
 import { classifyPersonaMetadata } from '../persona-privilege.ts'
 import type { NamedSecret } from '../redact.ts'
 import { cloneWorkerPersona } from '../session-isolation.ts'
@@ -182,8 +183,11 @@ export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env
   try {
     let obligations: readonly DataAccessObligation[] = [], sdlOperations: readonly GraphqlSdlOperation[] = [], policyLeads: readonly MissingRoleGuardLead[] = []
     if (repoDir && !host.signal.aborted) {
-      try { const ob = collectDataAccessObligations(repoDir, { adapters: NOLLM_ORM_ADAPTERS, scopingDiff: diffOrmQueryScoping, env, signal: host.signal }); obligations = ob.obligations; sdlOperations = ob.sdlOperations } catch { /* advisory */ }
-      if (policyLeadsEnabled(env)) try { policyLeads = extractPolicyModel({ repoRoot: repoDir, env, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) }).missingGuardLeads } catch { /* advisory */ }
+      const obligationStage = degradeTo(attempt('v10.data_access_obligations', () => collectDataAccessObligations(repoDir, { adapters: NOLLM_ORM_ADAPTERS, scopingDiff: diffOrmQueryScoping, env, signal: host.signal })), null)
+      if (obligationStage.value) { obligations = obligationStage.value.obligations; sdlOperations = obligationStage.value.sdlOperations }
+      const policyStage = policyLeadsEnabled(env) ? degradeTo(attempt('v10.policy_model', () => extractPolicyModel({ repoRoot: repoDir, env, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) }).missingGuardLeads), []) : null
+      if (policyStage) policyLeads = policyStage.value
+      reportDegradedStages(policyStage ? [obligationStage, policyStage] : [obligationStage], (message, detail) => host.storage.event(run.id, 'v10.advisory_stage.degraded', message, { assignmentId: assignment.id, ...detail }))
     }
     const routes = enrichMatrixSweepRoutes({ baseRoutes: bootstrapV9Routes(host.storage, run), primaryOrigin, repoDir, obligations, policyLeads, sdlOperations })
     if (primaryOrigin && approvedOrigins.length > 0 && !host.signal.aborted) {

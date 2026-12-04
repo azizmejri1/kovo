@@ -35,6 +35,8 @@ import type {
   OobSubscriptionInput,
   OobUnsubscribeRunResult,
 } from '../../storage/oob-relay.ts'
+import { attempt, reportDegradedStages, stageFailureTelemetry, stageFault, stageOk } from '../../core/result/stage-result.ts'
+import type { StageFailure, StageResult } from '../../core/result/stage-result.ts'
 import { cancelOobDrainForRun } from '../../orchestration/assignments/oob-drain.ts'
 import { redact, redactHeaders } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
@@ -100,6 +102,45 @@ export interface SecondOrderStore {
     sourceOrigins?: string[]
     secrets?: readonly NamedSecret[]
   }): unknown
+}
+
+/** Outbox entry shape shared with `storage/repos/canary-outbox.ts` (structural, no storage import). */
+export interface CanaryOutboxEntryLike {
+  id: string
+  kind: 'oob_callback' | 'second_order_scan'
+  runId: string | null
+  payload: Record<string, unknown>
+  status: 'observed' | 'promoted' | 'dead_letter'
+}
+type OutboxDrainReport = { scanned: number; promoted: number; failed: number; deadLettered: number }
+
+/**
+ * C8-S5 durable canary outbox port (implemented by `SqliteCanaryOutbox`). Sightings are persisted as
+ * `observed` BEFORE promotion and only move to `promoted` once every promotion side effect succeeded;
+ * failures stay `observed` (retried on drain/restart) until dead-lettered.
+ */
+export interface CanaryOutboxPort {
+  observe(input: { kind: CanaryOutboxEntryLike['kind']; runId?: string | null; dedupeKey: string; payload: Record<string, unknown> }): StageResult<CanaryOutboxEntryLike>
+  markPromoted(id: string): StageResult<unknown>
+  recordFailure(id: string, failure: StageFailure): StageResult<CanaryOutboxEntryLike | null>
+  drain(promote: (entry: CanaryOutboxEntryLike) => StageResult<unknown>, options?: { runId?: string; limit?: number }): StageResult<OutboxDrainReport>
+}
+
+/** Bounded SQLITE_BUSY retry for every canary persistence step (replaces `catch { return [] }`). */
+const CANARY_BUSY_RETRY = { maxAttempts: 3, backoffMs: 5 } as const
+/** Storage object -> bound durable outbox (set by `CanaryBroker` for its default storage). */
+const secondOrderOutboxes = new WeakMap<object, CanaryOutboxPort>()
+/** Process-wide, secret-free degradation counters for canary promotion stages. */
+const canaryDegradation = { faults: 0, outboxUnavailable: 0, byCode: new Map<string, number>() }
+
+/** Count a canary stage failure and emit a structured `canary.stage_degraded` event. Never silent. */
+function reportCanaryStageFailure(storage: Store | SecondOrderStore | undefined, runId: string | null, result: StageResult<unknown>): void {
+  canaryDegradation.faults += 1
+  for (const f of stageFailureTelemetry(result).failures) canaryDegradation.byCode.set(f.code, (canaryDegradation.byCode.get(f.code) ?? 0) + 1)
+  reportDegradedStages([result], (message, detail) => {
+    if (!storage?.event) throw new Error('no canary event sink')
+    return storage.event(runId, 'canary.stage_degraded', message, { ...detail })
+  })
 }
 
 export interface CanaryListenerOptions {
@@ -507,14 +548,16 @@ function recordSecondOrderSurfaceFact(
   surfacedPersona: string | null,
   exchangeId: string | null,
   extra?: { mediaType?: string | null; surfaces?: SecondOrderSurface[] },
-) {
-  if (!storage.runDetail || !storage.addFact) return
-  try {
-    const detail = storage.runDetail(runId)
+): StageResult<'recorded' | 'skipped'> {
+  if (!storage.runDetail || !storage.addFact) return stageOk('canary.second_order_fact', 'skipped')
+  const runDetail = storage.runDetail
+  return attempt('canary.second_order_fact', (): 'recorded' | 'skipped' => {
+    const detail = runDetail.call(storage, runId)
     const assignment = (assignmentId
       ? detail.assignments.find(a => a.id === assignmentId)
       : undefined) ?? detail.assignments[0]
-    if (!detail?.run || !assignment) return
+    // A run without assignments legitimately has nowhere to record the fact (not a fault).
+    if (!detail?.run || !assignment) return 'skipped'
     const addFactFn = storage.addFact as unknown as (
       run: unknown,
       assignment: unknown,
@@ -552,9 +595,8 @@ function recordSecondOrderSurfaceFact(
       ...(exchangeId ? { exchangeIds: [exchangeId] } : {}),
       sourceOrigins: [canary.injectedOrigin, surfacedOrigin],
     })
-  } catch {
-    // Best-effort fact recording if DB closed or assignment missing.
-  }
+    return 'recorded'
+  }, CANARY_BUSY_RETRY)
 }
 
 export interface ScanSecondOrderInput {
@@ -617,7 +659,7 @@ function recordObservedSurface(
   const endpoint = normalizeSurfaceEndpoint(input.endpoint)
   const mediaType = input.mediaType?.trim().toLowerCase() || null
   const persona = input.persona?.trim() || null
-  const key = `${input.origin}|${endpoint}|${persona ?? ''}|${mediaType ?? ''}`
+  const key = surfaceKey(input)
   const isNew = !byKey.has(key)
   if (isNew) {
     if (byKey.size >= maxSurfacesPerCanary) {
@@ -634,6 +676,18 @@ function recordObservedSurface(
     })
   }
   return { isNew, surfaces: [...byKey.values()] }
+}
+
+function surfaceKey(input: ScanSecondOrderInput): string {
+  const endpoint = normalizeSurfaceEndpoint(input.endpoint)
+  const mediaType = input.mediaType?.trim().toLowerCase() || null
+  const persona = input.persona?.trim() || null
+  return `${input.origin}|${endpoint}|${persona ?? ''}|${mediaType ?? ''}`
+}
+
+/** Undo `recordObservedSurface` for a sighting whose promotion failed, so a retry is not deduped away. */
+function forgetObservedSurface(canaryId: string, input: ScanSecondOrderInput): void {
+  observedSecondOrderSurfaces.get(canaryId)?.delete(surfaceKey(input))
 }
 
 /** Test/diagnostic helper: drop in-memory surface tracking. */
@@ -666,20 +720,67 @@ export function scanSecondOrderMarkers(input: ScanSecondOrderInput): SecondOrder
   }
   const matches = input.text.match(secondOrderGlobalPattern)
   if (!matches || matches.length === 0) return []
-  const found = new Set(matches.map(m => m.toLowerCase()))
+  const found = [...new Set(matches.map(m => m.toLowerCase()))].sort()
+  return promoteSecondOrderScan(input, found, secondOrderOutboxes.get(input.storage) ?? null).records
+}
 
-  let known: SecondOrderCanaryRecord[] = []
-  try {
-    // Track every canary for the run, not only `planted`: a single early benign JSON echo used to
-    // move the row to `surfaced`, permanently blinding cross-persona/admin renders afterwards.
-    known = input.storage.listSecondOrderCanaries(input.runId)
-  } catch {
-    return []
+function secondOrderScanPayload(input: ScanSecondOrderInput, markers: readonly string[]): Record<string, unknown> {
+  const { runId = null, assignmentId = null, origin, endpoint, persona = null, mediaType = null, exchangeId = null } = input
+  return { runId, assignmentId, markers: [...markers], origin, endpoint, persona, mediaType, exchangeId }
+}
+
+/** Rebuild a second-order scan from its outbox payload (restart recovery); `null` when malformed. */
+function secondOrderScanFromPayload(p: Record<string, unknown>, storage: SecondOrderStore): { input: ScanSecondOrderInput; markers: string[] } | null {
+  const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null)
+  const [runId, origin, endpoint, assignmentId] = [str(p.runId), str(p.origin), str(p.endpoint), str(p.assignmentId)]
+  const markers = Array.isArray(p.markers) ? p.markers.filter((m): m is string => typeof m === 'string' && secondOrderPattern.test(m)).map(m => m.toLowerCase()) : []
+  if (!runId || !origin || !endpoint || markers.length === 0) return null
+  const input: ScanSecondOrderInput = { text: markers.join(' '), runId, origin, endpoint, persona: str(p.persona), mediaType: str(p.mediaType), exchangeId: str(p.exchangeId), storage }
+  return { markers, input: assignmentId ? { ...input, assignmentId } : input }
+}
+
+/**
+ * Promote one second-order sighting. With an outbox, the sighting is durably `observed` before any
+ * promotion write and only marked `promoted` once every candidate's surfaced-mark + fact succeeded.
+ * Restart recovery replays an existing entry with `outbox = null` (the drain owns its status).
+ */
+function promoteSecondOrderScan(
+  input: ScanSecondOrderInput,
+  markers: readonly string[],
+  outbox: CanaryOutboxPort | null,
+): { records: SecondOrderCanaryRecord[]; result: StageResult<number> } {
+  const storage = input.storage!
+  const runId = input.runId!
+  const found = new Set(markers)
+  const dedupeKey = `so:${runId}:${markers.join(',')}:${surfaceKey(input)}`
+  /** Durably observe the sighting; `skip` when an identical sighting was already promoted/dead-lettered. */
+  const observe = (): { id: string | null; skip: boolean } => {
+    if (!outbox) return { id: null, skip: false }
+    const observed = outbox.observe({ kind: 'second_order_scan', runId, dedupeKey, payload: secondOrderScanPayload(input, markers) })
+    if (observed.status === 'fault') {
+      // Outbox unavailable: still promote inline (never drop the sighting), but surface the fault.
+      canaryDegradation.outboxUnavailable += 1
+      reportCanaryStageFailure(storage, runId, observed)
+      return { id: null, skip: false }
+    }
+    return { id: observed.value.id, skip: observed.value.status !== 'observed' }
   }
-  if (known.length === 0) return []
 
-  const surfacedRecords: SecondOrderCanaryRecord[] = []
+  // Track every canary for the run, not only `planted`: a single early benign JSON echo used to
+  // move the row to `surfaced`, permanently blinding cross-persona/admin renders afterwards.
+  const listed = attempt('canary.second_order_list', () => storage.listSecondOrderCanaries(runId), CANARY_BUSY_RETRY)
+  if (listed.status === 'fault') {
+    // Fail closed: keep the raw sighting durable so restart recovery can re-promote it.
+    const entry = observe()
+    if (entry.id && !entry.skip && outbox) outbox.recordFailure(entry.id, listed.failure)
+    reportCanaryStageFailure(storage, runId, listed)
+    return { records: [], result: listed }
+  }
+  const known = listed.value
+  if (known.length === 0) return { records: [], result: stageOk('canary.second_order_scan', 0) }
+
   const bareEndpoint = input.endpoint.split('?')[0]
+  const candidates: Array<{ canary: SecondOrderCanaryRecord; surfaces: SecondOrderSurface[] }> = []
   for (const canary of known) {
     if (!found.has(canary.marker.toLowerCase())) continue
     if (canary.status === 'retired') continue
@@ -690,28 +791,35 @@ export function scanSecondOrderMarkers(input: ScanSecondOrderInput): SecondOrder
       // Benign self-echo (injecting persona viewing its own value) is not evidence of a surface.
       continue
     }
-
     const { isNew, surfaces } = recordObservedSurface(canary.id, input)
     if (!isNew) continue
+    candidates.push({ canary, surfaces })
+  }
+  if (candidates.length === 0) return { records: [], result: stageOk('canary.second_order_scan', 0) }
 
-    const isFirstSurface = canary.status === 'planted'
+  const entry = observe()
+  if (entry.skip) return { records: [], result: stageOk('canary.second_order_scan', 0) }
+  const entryId = entry.id
+  const surfacedRecords: SecondOrderCanaryRecord[] = []
+  let firstFault: StageResult<number> | null = null
+  for (const { canary, surfaces } of candidates) {
     let record: SecondOrderCanaryRecord = canary
-    if (isFirstSurface) {
-      try {
-        record = input.storage.markSecondOrderCanarySurfaced(canary.id, {
-          surfacedOrigin: input.origin,
-          surfacedEndpoint: input.endpoint,
-          surfacedPersona: input.persona ?? null,
-          surfacedExchangeId: input.exchangeId ?? null,
-          status: 'surfaced',
-        })
-      } catch {
-        // Best-effort update if DB closed concurrently; still record the surface fact.
-      }
+    let failed: StageResult<unknown> | null = null
+    if (canary.status === 'planted') {
+      const marked = attempt('canary.second_order_mark', () => storage.markSecondOrderCanarySurfaced(canary.id, {
+        surfacedOrigin: input.origin,
+        surfacedEndpoint: input.endpoint,
+        surfacedPersona: input.persona ?? null,
+        surfacedExchangeId: input.exchangeId ?? null,
+        status: 'surfaced',
+      }), CANARY_BUSY_RETRY)
+      if (marked.status === 'fault') failed = marked
+      else record = marked.value
     }
-    recordSecondOrderSurfaceFact(
-      input.storage,
-      input.runId,
+    // Still record the surface fact even when the status mark failed (evidence first), then retry.
+    const fact = recordSecondOrderSurfaceFact(
+      storage,
+      runId,
       input.assignmentId ?? canary.assignmentId,
       record,
       input.origin,
@@ -720,9 +828,28 @@ export function scanSecondOrderMarkers(input: ScanSecondOrderInput): SecondOrder
       input.exchangeId ?? null,
       { mediaType: input.mediaType ?? null, surfaces },
     )
+    if (fact.status === 'fault' && !failed) failed = fact
+    if (failed && failed.status === 'fault') {
+      forgetObservedSurface(canary.id, input)
+      firstFault ??= stageFault('canary.second_order_scan', failed.failure)
+    }
     surfacedRecords.push(record)
   }
-  return surfacedRecords
+
+  if (firstFault && firstFault.status === 'fault') {
+    if (entryId && outbox) outbox.recordFailure(entryId, firstFault.failure)
+    reportCanaryStageFailure(storage, runId, firstFault)
+    return { records: surfacedRecords, result: firstFault }
+  }
+  if (entryId && outbox) {
+    const marked = outbox.markPromoted(entryId)
+    if (marked.status === 'fault') reportCanaryStageFailure(storage, runId, marked)
+  }
+  return { records: surfacedRecords, result: stageOk('canary.second_order_scan', surfacedRecords.length) }
+}
+
+function toCorruptPayloadError(): Error & { stageCode: string } {
+  return Object.assign(new Error('Canary outbox payload is malformed.'), { stageCode: 'corrupt_reference' })
 }
 
 function formatHostForUrl(host: string): string {
@@ -788,9 +915,18 @@ export class CanaryBroker {
   private readonly minted = new Map<string, MintedMeta>()
   private readonly mintedSecondOrder = new Map<string, MintedSecondOrderMeta>()
   private readonly hitsByToken = new Map<string, CanaryHit[]>()
+  private readonly outbox: CanaryOutboxPort | null
+  private lastRecovery: StageResult<OutboxDrainReport> | null = null
 
   constructor(options: {
     storage?: Store | SecondOrderStore
+    /**
+     * C8-S5 durable canary outbox (e.g. `new SqliteCanaryOutbox(store.client)`). When set, every inbound
+     * OOB callback / second-order sighting is persisted as `observed` before promotion, and observed
+     * entries left by a crash are re-promoted on construction (`recoverOnStart`, default true).
+     */
+    outbox?: CanaryOutboxPort
+    recoverOutboxOnStart?: boolean
     dnsDomain?: string
     oobRelay?: OobRelay
     publicProfile?: OobPublicRelayConfig
@@ -807,6 +943,7 @@ export class CanaryBroker {
     maxAssignments?: number
   } = {}) {
     this.defaultStorage = options.storage
+    this.outbox = options.outbox ?? null
     this.now = options.now ?? (() => Date.now())
     this.publicProfileConfig = options.publicProfile
     this.publicBaseUrl = normalizePublicBaseUrl(
@@ -839,6 +976,111 @@ export class CanaryBroker {
         } catch { /* logging is best-effort */ }
       },
     })
+    if (this.outbox && this.defaultStorage) secondOrderOutboxes.set(this.defaultStorage, this.outbox)
+    if (this.outbox && options.recoverOutboxOnStart !== false) this.recoverOutbox()
+  }
+
+  /**
+   * Re-promote every `observed` outbox entry (crash/restart recovery, or a manual retry after a
+   * transient fault). Returns a `fault` only when the outbox itself cannot be read.
+   */
+  recoverOutbox(options: { runId?: string; limit?: number } = {}): StageResult<OutboxDrainReport> {
+    if (!this.outbox) return stageOk('canary.outbox_recover', { scanned: 0, promoted: 0, failed: 0, deadLettered: 0 })
+    const storage = this.defaultStorage
+    const result = this.outbox.drain(entry => {
+      if (entry.kind === 'oob_callback') return this.promoteOobPayload(entry.payload, storage)
+      if (!storage) return stageFault('canary.outbox_recover', new Error('no storage bound for second-order replay'))
+      const replay = secondOrderScanFromPayload(entry.payload, storage)
+      if (!replay) return stageFault('canary.outbox_recover', toCorruptPayloadError())
+      return promoteSecondOrderScan(replay.input, replay.markers, null).result
+    }, options)
+    if (result.status === 'fault') reportCanaryStageFailure(storage, options.runId ?? null, result)
+    this.lastRecovery = result
+    return result
+  }
+
+  /** Secret-free canary persistence telemetry: outbox recovery + process-wide degradation counters. */
+  canaryPersistenceTelemetry(): { outboxEnabled: boolean; lastRecovery: (OutboxDrainReport & { status: string }) | null; faults: number; outboxUnavailable: number; byCode: Record<string, number> } {
+    const rec = this.lastRecovery
+    const recovery = rec ? { status: rec.status, ...(rec.status === 'fault' ? { scanned: 0, promoted: 0, failed: 0, deadLettered: 0 } : rec.value) } : null
+    return { outboxEnabled: this.outbox !== null, lastRecovery: recovery, faults: canaryDegradation.faults, outboxUnavailable: canaryDegradation.outboxUnavailable, byCode: Object.fromEntries(canaryDegradation.byCode) }
+  }
+
+  /**
+   * Promote one OOB sighting: mark the `canaries` row triggered, scan second-order markers, and ingest
+   * into the durable OOB relay (idempotent on callback id). Any persistence fault is returned, never
+   * swallowed, so the outbox keeps the sighting for retry.
+   */
+  private promoteOobPayload(payload: Record<string, unknown>, fallbackStorage: Store | SecondOrderStore | undefined): StageResult<'promoted'> {
+    const hit = payload.hit as CanaryHit | undefined
+    if (!hit || typeof hit.token !== 'string') return stageFault('canary.promote_oob', toCorruptPayloadError())
+    const canaryId = typeof payload.canaryId === 'string' ? payload.canaryId : null
+    const canaryRunId = typeof payload.canaryRunId === 'string' ? payload.canaryRunId : null
+    const secondOrder = payload.secondOrder && typeof payload.secondOrder === 'object'
+      ? payload.secondOrder as { runId?: string; assignmentId?: string; id?: string }
+      : null
+    const storage = (canaryId ? this.minted.get(hit.token)?.storage : undefined)
+      ?? (secondOrder ? this.mintedSecondOrder.get(hit.token)?.storage : undefined)
+      ?? fallbackStorage
+
+    // Run every promotion step (each is idempotent) and report the first fault, so one failing
+    // sink never starves the others.
+    let firstFault: StageFailure | null = null
+    if (canaryId && isFullStore(storage)) {
+      const hits = Array.isArray(payload.hits) ? (payload.hits as CanaryHit[]).slice(-10) : [hit]
+      const updated = attempt('canary.promote_oob.canary_row', () => storage.db.update(canaries).set({
+        triggered: true,
+        triggerDetail: {
+          ...hit,
+          hitCount: typeof payload.hitCount === 'number' ? payload.hitCount : hits.length,
+          hits,
+        },
+        triggeredAt: hit.timestamp,
+      }).where(eq(canaries.id, canaryId)).run(), CANARY_BUSY_RETRY)
+      if (updated.status === 'fault') firstFault ??= updated.failure
+    }
+
+    if (secondOrder?.runId && storage) {
+      const surfacedOrigin = this.effectiveBaseUrl() ?? `https://${this.dnsDomain}`
+      const surfacedEndpoint = hit.protocol === 'dns'
+        ? `canary-dns:${hit.dnsHost ?? hit.path}`
+        : `canary-http:${hit.path}`
+      // Second-order promotion owns its own outbox entry and fault reporting.
+      scanSecondOrderMarkers({
+        text: hit.token,
+        runId: secondOrder.runId,
+        ...(secondOrder.assignmentId ? { assignmentId: secondOrder.assignmentId } : {}),
+        origin: surfacedOrigin,
+        endpoint: surfacedEndpoint,
+        persona: 'oob-callback',
+        storage,
+      })
+    }
+
+    // Durable async correlation: every delivered callback is persisted idempotently so a
+    // late delivery can promote a pending_oob subscription (and survive a restart).
+    const relayed = attempt('canary.promote_oob.relay', () => this.oobRelayInstance.recordCallback({
+      token: hit.token,
+      protocol: hit.protocol,
+      sourceIp: hit.remoteIp,
+      method: hit.method,
+      path: hit.path,
+      query: hit.query,
+      ...(hit.artifact ? { artifact: hit.artifact } : {}),
+      ...(canaryId && canaryRunId ? { runId: canaryRunId, canaryId } : {}),
+      ...(secondOrder?.runId ? {
+        runId: secondOrder.runId,
+        ...(secondOrder.assignmentId ? { assignmentId: secondOrder.assignmentId } : {}),
+        ...(secondOrder.id ? { canaryId: secondOrder.id } : {}),
+      } : {}),
+      receivedAt: hit.timestamp,
+      detail: {
+        userAgent: hit.userAgent,
+        ...(hit.bodyBytes !== undefined ? { bodyBytes: hit.bodyBytes } : {}),
+      },
+    }, { ipRateLimitAlreadyConsumed: true }), CANARY_BUSY_RETRY)
+    if (relayed.status === 'fault') firstFault ??= relayed.failure
+    return firstFault ? stageFault('canary.promote_oob', firstFault) : stageOk('canary.promote_oob', 'promoted')
   }
 
   /** Durable async OOB correlation surface for the verifier/executor. */
@@ -1452,66 +1694,51 @@ export class CanaryBroker {
     }
 
     const meta = this.minted.get(hit.token)
-    const storage = meta?.storage ?? this.defaultStorage
-    if (isFullStore(storage) && meta) {
-      try {
-        storage.db.update(canaries).set({
-          triggered: true,
-          triggerDetail: {
-            ...hit,
-            hitCount: list.length,
-            hits: list.slice(-10),
-          },
-          triggeredAt: hit.timestamp,
-        }).where(eq(canaries.id, meta.id)).run()
-      } catch {
-        // Best-effort persistence if DB is closed or token is in-memory only.
+    const secondOrderMeta = this.mintedSecondOrder.get(hit.token)
+    const storage = meta?.storage ?? secondOrderMeta?.storage ?? this.defaultStorage
+    const runId = meta?.runId ?? secondOrderMeta?.runId ?? null
+    const payload: Record<string, unknown> = {
+      hit,
+      hitCount: list.length,
+      hits: list.slice(-10),
+      ...(meta ? { canaryId: meta.id, canaryRunId: meta.runId } : {}),
+      ...(secondOrderMeta ? {
+        secondOrder: {
+          runId: secondOrderMeta.runId,
+          assignmentId: secondOrderMeta.assignmentId,
+          ...(secondOrderMeta.id ? { id: secondOrderMeta.id } : {}),
+        },
+      } : {}),
+    }
+
+    // Durable outbox first (observed), then promotion; a fault keeps the sighting for retry.
+    let entryId: string | null = null
+    if (this.outbox) {
+      const observed = this.outbox.observe({
+        kind: 'oob_callback',
+        runId,
+        dedupeKey: `oob:${hit.token}:${hit.protocol}:${hit.timestamp}:${hit.remoteIp}:${hit.method}:${hit.path}`,
+        payload,
+      })
+      if (observed.status === 'fault') {
+        canaryDegradation.outboxUnavailable += 1
+        reportCanaryStageFailure(storage, runId, observed)
+      } else if (observed.value.status !== 'observed') {
+        return
+      } else {
+        entryId = observed.value.id
       }
     }
 
-    const secondOrderMeta = this.mintedSecondOrder.get(hit.token)
-    const secondOrderStorage = secondOrderMeta?.storage ?? this.defaultStorage
-    if (secondOrderMeta && secondOrderStorage) {
-      const surfacedOrigin = this.effectiveBaseUrl() ?? `https://${this.dnsDomain}`
-      const surfacedEndpoint = hit.protocol === 'dns'
-        ? `canary-dns:${hit.dnsHost ?? hit.path}`
-        : `canary-http:${hit.path}`
-      scanSecondOrderMarkers({
-        text: hit.token,
-        runId: secondOrderMeta.runId,
-        assignmentId: secondOrderMeta.assignmentId,
-        origin: surfacedOrigin,
-        endpoint: surfacedEndpoint,
-        persona: 'oob-callback',
-        storage: secondOrderStorage,
-      })
+    const promoted = this.promoteOobPayload(payload, storage)
+    if (promoted.status === 'fault') {
+      if (entryId && this.outbox) this.outbox.recordFailure(entryId, promoted.failure)
+      reportCanaryStageFailure(storage, runId, promoted)
+      return
     }
-
-    // Durable async correlation: every delivered callback is persisted idempotently so a
-    // late delivery can promote a pending_oob subscription (and survive a restart).
-    try {
-      this.oobRelayInstance.recordCallback({
-        token: hit.token,
-        protocol: hit.protocol,
-        sourceIp: hit.remoteIp,
-        method: hit.method,
-        path: hit.path,
-        query: hit.query,
-        ...(hit.artifact ? { artifact: hit.artifact } : {}),
-        ...(meta ? { runId: meta.runId, canaryId: meta.id } : {}),
-        ...(secondOrderMeta ? {
-          runId: secondOrderMeta.runId,
-          assignmentId: secondOrderMeta.assignmentId,
-          ...(secondOrderMeta.id ? { canaryId: secondOrderMeta.id } : {}),
-        } : {}),
-        receivedAt: hit.timestamp,
-        detail: {
-          userAgent: hit.userAgent,
-          ...(hit.bodyBytes !== undefined ? { bodyBytes: hit.bodyBytes } : {}),
-        },
-      }, { ipRateLimitAlreadyConsumed: true })
-    } catch {
-      // Relay persistence is best-effort; in-memory hits remain authoritative for local checks.
+    if (entryId && this.outbox) {
+      const marked = this.outbox.markPromoted(entryId)
+      if (marked.status === 'fault') reportCanaryStageFailure(storage, runId, marked)
     }
   }
 
@@ -1690,13 +1917,12 @@ export class CanaryBroker {
 
     let row: typeof canaries.$inferSelect | undefined
     if (isFullStore(storage)) {
-      try {
-        row = runId
-          ? storage.db.select().from(canaries).where(and(eq(canaries.runId, runId), eq(canaries.token, normalized))).get()
-          : storage.db.select().from(canaries).where(eq(canaries.token, normalized)).get()
-      } catch {
-        row = undefined
-      }
+      const lookup = attempt('canary.check_row', () => runId
+        ? storage.db.select().from(canaries).where(and(eq(canaries.runId, runId), eq(canaries.token, normalized))).get()
+        : storage.db.select().from(canaries).where(eq(canaries.token, normalized)).get(), CANARY_BUSY_RETRY)
+      // Degrade to in-memory hits only, visibly (never an unreported "not found").
+      if (lookup.status === 'fault') reportCanaryStageFailure(storage, runId ?? null, lookup)
+      else row = lookup.value
     }
 
     const ownedByRequestedRun = !options?.runId
@@ -1707,17 +1933,17 @@ export class CanaryBroker {
 
     if (row && memHits.length > 0 && !row.triggered && isFullStore(storage)) {
       const latest = memHits[memHits.length - 1]
-      try {
-        storage!.db.update(canaries).set({
-          triggered: true,
-          triggerDetail: {
-            ...latest,
-            hitCount: memHits.length,
-            hits: memHits.slice(-10),
-          },
-          triggeredAt: latest.timestamp,
-        }).where(eq(canaries.id, row.id)).run()
-      } catch { /* ignore */ }
+      const rowId = row.id
+      const backfill = attempt('canary.check_backfill', () => storage.db.update(canaries).set({
+        triggered: true,
+        triggerDetail: {
+          ...latest,
+          hitCount: memHits.length,
+          hits: memHits.slice(-10),
+        },
+        triggeredAt: latest.timestamp,
+      }).where(eq(canaries.id, rowId)).run(), CANARY_BUSY_RETRY)
+      if (backfill.status === 'fault') reportCanaryStageFailure(storage, runId ?? null, backfill)
     }
 
     let hits = memHits

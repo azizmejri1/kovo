@@ -9,6 +9,7 @@ import { globalKillSwitch, KillSwitchTrippedError } from './kill-switch.ts'
 import type { GlobalKillSwitch } from './kill-switch.ts'
 import { detectSessionExpiry, PersonaAuthManager } from './boundary/auth/persona-auth.ts'
 import { personaSecrets, refreshPersonaSession, resolveRunPersonas } from './boundary/custody/vault.ts'
+import { loadKeyring, requireRedactionKeyring } from './core/result/stage-result.ts'
 import { redact } from './redact.ts'
 import type { NamedSecret } from './redact.ts'
 import * as tables from './storage/schema.ts'
@@ -204,13 +205,11 @@ export function readWorkerSession(storage: Store, runId: string, workerId: strin
     throw new Error('Worker assignment not found.')
   }
 
-  let secrets: NamedSecret[] = []
-  try {
-    const resolved = resolveRunPersonas(storage, run.projectId, run.approvedPersonaIds)
-    secrets = personaSecrets(resolved)
-  } catch {
-    secrets = []
-  }
+  // Fail closed: an empty keyring (no approved personas) is legitimate, but a keyring that failed to
+  // load throws `RedactionUnavailableError` — never render transcripts with `secrets = []`.
+  const secrets: NamedSecret[] = requireRedactionKeyring([
+    loadKeyring('persona_secrets', () => personaSecrets(resolveRunPersonas(storage, run.projectId, run.approvedPersonaIds))),
+  ], 'worker session transcript')
 
   const turns: WorkerSessionTurn[] = []
   const sessionPath = join(storage.directory, 'agent-sessions', `${assignment.sessionId}.sqlite`)

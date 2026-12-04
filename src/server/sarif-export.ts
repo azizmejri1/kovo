@@ -9,6 +9,7 @@ import type { CompositeProofReceipt } from './composite-receipt.ts'
 import { FindingCodec } from './core/dedup/finding-codec.ts'
 import { privateModelProfiles } from './runtime/llm/model-settings.ts'
 import { personaSecrets, resolveRunPersonas } from './boundary/custody/vault.ts'
+import { loadKeyring, requireRedactionKeyring } from './core/result/stage-result.ts'
 import {
   buildPortableCompositeReceiptRecord,
   extractStoreCompositeReceipts,
@@ -991,21 +992,17 @@ export function exportReportSarif(
   }
 
   // Gather ALL registered secrets (personas + model provider API keys + extraSecrets) so zero secrets leak!
-  const allSecrets: NamedSecret[] = [...extraSecrets]
-  try {
-    allSecrets.push(...personaSecrets(resolveRunPersonas(storage, run.projectId, run.approvedPersonaIds)))
-  } catch {
-    // Ignore missing persona files during offline export
-  }
-  try {
-    for (const profile of privateModelProfiles(storage)) {
-      if (profile.key) {
-        allSecrets.push({ value: profile.key, placeholder: '[redacted:model-key]' })
-      }
-    }
-  } catch {
-    // Ignore when no model profiles exist
-  }
+  // Fail closed: an EMPTY keyring (no personas / no model profiles) is legitimate, but a keyring that
+  // failed to LOAD throws `RedactionUnavailableError` instead of exporting with fewer secrets.
+  const allSecrets: NamedSecret[] = [
+    ...extraSecrets,
+    ...requireRedactionKeyring<NamedSecret>([
+      loadKeyring('persona_secrets', () => personaSecrets(resolveRunPersonas(storage, run.projectId, run.approvedPersonaIds))),
+      loadKeyring('model_keys', () => privateModelProfiles(storage)
+        .filter(profile => Boolean(profile.key))
+        .map(profile => ({ value: profile.key, placeholder: '[redacted:model-key]' }))),
+    ], 'SARIF export'),
+  ]
 
   const approvedOrigins = report
     ? report.body.scope.map(asset => asset.origin)

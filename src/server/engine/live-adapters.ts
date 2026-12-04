@@ -67,6 +67,7 @@ import type { ArmScopedPrincipalPolicy, EngineHttpRequest, EngineHttpResponse, N
   Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture } from './option7-coordinator.ts'
 import type { GridPersonaPrincipal, GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
+import { attempt, degradeTo, reportDegradedStages } from '../core/result/stage-result.ts'
 
 export { resolveV9RepoDir }
 export { buildV9Grant, V9_STATE_CHANGE_DENIAL_CODE, type V9CoverageEntry, type V9CoverageRecorder, type V9PriorQuarantine } from './live-seam-helpers.ts'
@@ -711,8 +712,11 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostRolePremises: IntraTenantRolePremise[] = [], runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
   let policyLeads: readonly MissingRoleGuardLead[] = [], diskSdlOperations: readonly GraphqlSdlOperation[] = []
   if (v9RepoDir && !host.signal.aborted) {
-    try { const pm = extractPolicyModel({ repoRoot: v9RepoDir, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) }); policyLeads = pm.missingGuardLeads; hostRolePremises.push(...buildHostRolePremisesFromPolicy(pm.rolePremises)) } catch { /* advisory */ }
-    try { diskSdlOperations = collectDataAccessObligations(v9RepoDir, { adapters: [], signal: host.signal }).sdlOperations } catch { /* advisory */ }
+    const policyStage = degradeTo(attempt('v9.policy_model', () => extractPolicyModel({ repoRoot: v9RepoDir, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) })), null)
+    if (policyStage.value) { policyLeads = policyStage.value.missingGuardLeads; hostRolePremises.push(...buildHostRolePremisesFromPolicy(policyStage.value.rolePremises)) }
+    const sdlStage = degradeTo(attempt('v9.data_access_obligations', () => collectDataAccessObligations(v9RepoDir, { adapters: [], signal: host.signal }).sdlOperations), [])
+    diskSdlOperations = sdlStage.value
+    reportDegradedStages([policyStage, sdlStage], (message, detail) => host.storage.event(run.id, 'v9.advisory_stage.degraded', message, { assignmentId: assignment.id, ...detail }))
   }
   const sdlOperations = mergeGraphqlSdlOperations(diskSdlOperations, runtimeCatalogs.sdlOperations)
   const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab'), hostMintLedger, hostRolePremises, credentialProvenance, confirmVeto: { turnDriver: baseTurnDriver } })
