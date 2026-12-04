@@ -18,6 +18,7 @@ import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
 import type { ConversationId, EntryId } from '@earendil-works/pi-durable'
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
 import { compileSecretMatcher, redactJsonValue, redactWithMatcher, type NamedSecret, type SecretMatcher } from '../redact.ts'
+import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 
 /** One executed tool action inside a completed investigator turn. */
 export interface Option7TurnEntry {
@@ -79,6 +80,45 @@ export function createTurnEmitter(
       onObserverError(`onTurn observer error on ${base.branchId} turn ${base.turn}: ${(err instanceof Error ? err.message : String(err)).slice(0, 140)}`)
     }
   }
+}
+
+/**
+ * Durable row for a turn whose driver threw (every provider failed / stalled after the request may already have been
+ * billed): the transcript says the turn failed — never a fabricated success, never a silent gap.
+ */
+export function failedTurnEntry(callId: string, err: unknown): Option7TurnEntry {
+  const detail = (err instanceof Error ? err.message : String(err)).slice(0, 200)
+  return toTurnEntry(callId, 'turn_error', {}, JSON.stringify({ ok: false, error: 'TURN_FAILED', detail }))
+}
+
+/**
+ * Durable-turn recorder for host pipelines that call an `Option7TurnDriver` outside the engine loop (the white-box
+ * pre-pass). Every served turn, and every turn whose driver throws, becomes exactly one transcript record, so
+ * `turnsUsed > 0 => durableTranscriptTurns > 0` holds even when the pre-pass consumes the run before the engine starts.
+ * Actions are recorded with a `handledBy` placeholder result (the pipeline consumes them; they are not executed tools).
+ */
+export function recordPipelineTurns(
+  driver: Option7TurnDriver,
+  opts: { readonly handledBy: string; readonly onTurn: ((record: Option7TurnRecord) => void) | undefined; readonly onObserverError?: (note: string) => void },
+): { readonly driver: Option7TurnDriver; turns(): number } {
+  let turns = 0, callSeq = 0
+  const emit = createTurnEmitter(() => opts.onTurn, note => opts.onObserverError?.(note))
+  const handled = JSON.stringify({ ok: true, handledBy: opts.handledBy })
+  const wrapped: Option7TurnDriver = async req => {
+    const base = { assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }
+    let actions: readonly InvestigatorAction[]
+    try { actions = await driver(req) } catch (err) {
+      emit({ ...base, turnsExecuted: ++turns, entries: [failedTurnEntry(`${opts.handledBy}_${++callSeq}`, err)] }, undefined)
+      throw err
+    }
+    const entries = actions.map(a => {
+      const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>
+      return toTurnEntry(callId ?? `${opts.handledBy}_${++callSeq}`, tool, args, handled)
+    })
+    emit({ ...base, turnsExecuted: ++turns, entries }, assistantOutputOf(actions) ?? { text: `[host] ${opts.handledBy} turn returned no tool calls.` })
+    return actions
+  }
+  return { driver: wrapped, turns: () => turns }
 }
 
 /** Per-string ceiling so a single huge response body or reasoning dump cannot bloat the session DB. */

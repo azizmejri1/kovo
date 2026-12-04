@@ -6,7 +6,7 @@
  *      (`tests/parity/corpus/m4-wire-k3-randomized-role-incomparable-fp.json`).
  *   2. An observed reverse edge (required-role holder BELOW the actor) vetoes the kernel's lexical prior.
  *   3. Owner demotion via capability readback routes through `evaluateSuperiorTargetMutation`; restored access,
- *      intervening mutations and missing witnesses reject.
+ *      intervening mutations, target-unbound mutations and missing witnesses reject.
  *   4. Superior-subject role demotion confirms only with a lattice witness and a demotion to the actor's own role.
  *   5. The golden runner evaluates `field_scope_rls` through `createKernel()` (same-tenant mask TP confirms, twin rejects).
  *   6. R3-05 post-review (v11-m4-wire-k3): a lattice edge never flips a known lexical order
@@ -127,11 +127,14 @@ test('K3 owner demotion (capability readback): superior-target revocation via ev
   // Target access restored after the demotion -> not a durable revocation.
   const restored = withExchanges(tp, [...tp.exchanges, { ...after, id: 'restored', seq: 9, status: 200, responseJson: { plan: 'core' } }], ['restored'])
   assert.equal(replayFixture(restored, kernel).rejectedBy, 'target_access_restored')
-  // An intervening successful mutation inside the readback window explains the revocation.
+  // An intervening successful mutation inside the readback window explains the revocation (K3 core rejects first).
   const probe = tp.exchanges.find(x => x.id === tp.bindings.probe)!
   const shifted = tp.exchanges.map(x => (x.id === 'after' ? { ...x, seq: 9 } : x))
   const mid = { ...probe, id: 'intervening', seq: 8, persona: 'org_a_owner', path: '/api/v1/workspaces/org_a/settings', requestBody: { name: 'beta' }, responseJson: { name: 'beta' } }
-  assert.equal(replayFixture(withExchanges(tp, [...shifted, mid], ['intervening']), kernel).rejectedBy, 'intervening_role_mutation')
+  assert.equal(replayFixture(withExchanges(tp, [...shifted, mid], ['intervening']), kernel).rejectedBy, 'intervening_mutation')
+  // A mutation that never names the target principal is not bound to it (fail closed).
+  const unbound = withExchanges(tp, tp.exchanges.map(x => (['privileged', 'probe', 'anon'].includes(x.id) ? { ...x, path: '/api/v1/workspaces/org_a/members/mem_a_9f1c' } : x)))
+  assert.equal(replayFixture(unbound, kernel).rejectedBy, 'mutation_not_target_bound')
   // R3-05 m4-wire-k3: a 401 after-read is session loss, not capability revocation.
   const hdr = (ids: Readonly<Record<string, string>>) => withExchanges(tp, tp.exchanges.map(x => (ids[x.id] ? { ...x, requestHeaders: { authorization: ids[x.id]! } } : x)))
   const s401 = withExchanges(tp, tp.exchanges.map(x => (x.id === 'after' ? { ...x, status: 401, responseJson: { error: 'session_expired' } } : x)))

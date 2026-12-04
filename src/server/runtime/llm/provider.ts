@@ -11,7 +11,7 @@ import { EgressDeniedError, EgressGateway } from '../../boundary/egress/gateway.
 import type { ResolvedModelProfile } from './model-settings.ts'
 import {
   providerOptionsFor,
-  resolveProfilePricing,
+  resolveBillingPricing,
   resolveProviderRuntimePolicy,
   type ProviderCallPurpose,
   type ProviderRuntimePolicy,
@@ -808,7 +808,7 @@ export function estimateCostUsd(
   outputTokens: number,
   cachedInputTokens = 0,
 ): number {
-  const pricing = resolveProfilePricing(profile)
+  const pricing = resolveBillingPricing(profile)
   const cached = Math.max(0, Math.min(inputTokens, cachedInputTokens))
   const uncached = Math.max(0, inputTokens - cached)
   return (
@@ -1291,7 +1291,7 @@ function makeFetch(
             let costEstimated = false
             let costSource: UsageCostSource = 'token_rates'
 
-            if (reportedCostUsd !== undefined) {
+            if (reportedCostUsd !== undefined && (reportedCostUsd > 0 || !hasReportedUsage)) { // a reported $0 beside billed tokens is "no price", not free
               costUsd = reportedCostUsd
               costEstimated = false
               costSource = 'provider_reported'

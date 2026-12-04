@@ -38,7 +38,7 @@ export type ProviderCallPurpose =
   | 'patch-reviewer'
   | 'connection'
 
-export type PricingSource = 'explicit' | 'default_flash' | 'conservative_fallback'
+export type PricingSource = 'explicit' | 'default_flash' | 'flash_family_zero_rate' | 'conservative_fallback'
 
 export interface ProfilePricingInput {
   model?: string
@@ -130,6 +130,15 @@ export function isDefaultFlashModel(model: string | undefined | null): boolean {
 }
 
 /**
+ * DeepSeek V4.1 Flash served under any provider's model alias, case-insensitive: vendor-prefixed or bare, any date
+ * suffix (`deepseek/deepseek-v4.1-flash-1017`, `DeepSeek-V4.1-Flash-1017`, `deepseek-v4.1-flash`, `<vendor>-dsv41flash-1017`).
+ */
+const FLASH_FAMILY_MODEL_RE = /(?:^|[/:_-])(?:deepseek[-_.]?v4[-_.]?1|dsv4[-_.]?1)[-_.]?flash(?:$|[-_.:@])/i
+export function isFlashFamilyModel(model: string | undefined | null): boolean {
+  return typeof model === 'string' && (isDefaultFlashModel(model) || FLASH_FAMILY_MODEL_RE.test(model.trim()))
+}
+
+/**
  * Resolve effective per-million-token pricing for a profile without EVER returning null or
  * silently falling back to cheap Flash rates on non-Flash models:
  *  - Explicit finite non-negative `inputCostPerMtok` & `outputCostPerMtok` are honored
@@ -178,6 +187,23 @@ export function resolveProfilePricing(profile?: ProfilePricingInput): ProfilePri
     cachedInputCostPerMtok: cachedRate,
     outputCostPerMtok: outputRate,
     source: 'conservative_fallback',
+  }
+}
+
+/**
+ * USD-accounting pricing (run spend, `SpendController`, token telemetry): `resolveProfilePricing`, except that an
+ * all-zero row (`input = output = 0`) on a recognized DeepSeek V4.1 Flash alias (flat-rate or unpriced custom-endpoint
+ * profiles) is billed at the published Flash token rates, so billed tokens never record `$0`
+ * spend and USD budgets stay enforceable. The stored / displayed profile rates are left untouched.
+ */
+export function resolveBillingPricing(profile?: ProfilePricingInput): ProfilePricingResolution {
+  const resolved = resolveProfilePricing(profile)
+  if (resolved.inputCostPerMtok !== 0 || resolved.outputCostPerMtok !== 0 || !isFlashFamilyModel(profile?.model)) return resolved
+  return {
+    inputCostPerMtok: DEFAULT_PROVIDER.inputCostPerMtok,
+    cachedInputCostPerMtok: DEFAULT_PROVIDER.cachedInputCostPerMtok,
+    outputCostPerMtok: DEFAULT_PROVIDER.outputCostPerMtok,
+    source: 'flash_family_zero_rate',
   }
 }
 

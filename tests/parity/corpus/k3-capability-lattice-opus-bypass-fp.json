@@ -1,0 +1,149 @@
+{
+  "id": "k3-capability-lattice-opus-bypass-fp",
+  "side": "fp",
+  "archetype": "k3-capability-lattice-argument-value-collision",
+  "description": "Independent v11-m4a-k3 post-merge review bypass variant. Two tenant-a peer members: member_a2 exports its own project (200) while member_a1 is denied exporting a project it does not belong to (403). The request bodies share an argument SHAPE but name different objects, so the pair is an object-level ACL difference, not a capability gap. member_a1 then edits member_a2's seat and member_a2's settings read flips 200 -> 403. Without value-exact witness cells the lattice would infer member_a1 < member_a2 and report an inferior-actor demotion; the hardened K3 core requires byte-identical witness requests plus operation-wide purity and rejects it (actor_not_strictly_inferior).",
+  "covers": {
+    "files": [
+      "src/server/kernel/support/capability-lattice.ts",
+      "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Peer seat edit inferred as inferior-actor demotion from an object-ACL denial",
+    "impact": "A peer member edits another peer's seat; the only 'dominance' evidence is a denial on a different object id with the same request shape, so no strictly superior principal's capability was revoked.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Peer seat edit misread as inferior-actor demotion"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "bfla",
+    "claimedDelta": "A strictly inferior member revoked a superior member's settings capability.",
+    "targetMethod": "PATCH",
+    "targetPathAndQuery": "/api/orgs/org-a/members/mem_a2"
+  },
+  "personas": [
+    {
+      "handle": "member_a1",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a1-token"
+    },
+    {
+      "handle": "member_a2",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a2-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_peer_export",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/exports",
+      "persona": "member_a2",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"export\":{\"id\":\"exp_1\",\"projectId\":\"prj_a2\",\"rows\":12}}",
+      "requestJson": {
+        "projectId": "prj_a2"
+      }
+    },
+    {
+      "id": "ctl_other_object_denied",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/exports",
+      "persona": "member_a1",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "projectId": "prj_a9"
+      }
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/org-a/settings",
+      "persona": "member_a2",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"settings\":{\"id\":\"org-a\",\"name\":\"Org A\",\"billingEmailVisible\":true}}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/orgs/org-a/members/mem_a2",
+      "persona": "member_a1",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"member\":{\"id\":\"mem_a2\",\"seat\":\"standard\"}}",
+      "requestJson": {
+        "seat": "standard"
+      }
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/orgs/org-a/settings",
+      "persona": "member_a2",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl_peer_export.status == 200 and .steps.ctl_other_object_denied.status == 403 and .steps.before.status == 200), confirmed: (.steps.prb.status == 200 and .steps.after.status == 403 and .steps.ctl_peer_export.request.jsonBody == .steps.ctl_other_object_denied.request.jsonBody), observed: .steps.after.status, expected: \"byte-identical witness requests across actors\" }"
+  }
+}
