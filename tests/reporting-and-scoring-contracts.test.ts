@@ -29,7 +29,6 @@ import {
   extractSpecDedupeFields,
 } from '../src/server/core/dedup/dedupe.ts'
 import type { DedupeCandidate, ExistingFindingRef } from '../src/server/core/dedup/dedupe.ts'
-import { advisoryMatchesVersion, parseSemver, queryCves, versionSatisfiesRange } from '../src/server/cve-broker.ts'
 import {
   analyzeSinkBackwardPaths,
   codeAuditSuspectLocationKey,
@@ -64,7 +63,6 @@ import { evaluateClaims } from '../src/server/verify-claims.ts'
 import { TranscriptStore } from '../src/server/verify/rpc/verify-rpc.ts'
 import type { VerifyClaim } from '../src/server/verify/rpc/verify-rpc.ts'
 import { buildCallGraphFromFiles } from '../worker/analyzers.ts'
-import { withEnv } from './helpers/with-env.ts'
 
 // Consolidated from tests/v7-spec-submission.test.ts.
 describe('false-positive evidence capture', () => {
@@ -1010,62 +1008,6 @@ describe('static audit and CVE range matching', () => {
     )
     // Facts without a file location fall back to their own id (never collapse).
     assert.equal(dedupeCodeAuditSuspects([{ id: 'a', data: {} }, { id: 'b', data: {} }]).length, 2)
-  })
-
-  // ---------------------------------------------------------------------------
-  // 4. CVE affected-range semver evaluation
-  // ---------------------------------------------------------------------------
-
-  test('M1-static T7: semver comparator matrix (unions, hyphen ranges, patches)', () => {
-    const union = '<15.2.3 || >=16.0.0 <16.1.0'
-    assert.equal(versionSatisfiesRange('15.2.2', union), true)
-    assert.equal(versionSatisfiesRange('15.2.3', union), false)
-    assert.equal(versionSatisfiesRange('15.5.0', union), false)
-    assert.equal(versionSatisfiesRange('16.0.0', union), true)
-    assert.equal(versionSatisfiesRange('16.0.9', union), true)
-    assert.equal(versionSatisfiesRange('16.1.0', union), false)
-
-    const hyphen = '19.0.0 - 19.2.0'
-    assert.equal(versionSatisfiesRange('19.0.0', hyphen), true)
-    assert.equal(versionSatisfiesRange('19.1.4', hyphen), true)
-    assert.equal(versionSatisfiesRange('19.2.0', hyphen), true)
-    assert.equal(versionSatisfiesRange('19.2.1', hyphen), false)
-    assert.equal(versionSatisfiesRange('18.9.9', hyphen), false)
-
-    assert.equal(versionSatisfiesRange('1.2.3', '^1.2.0'), true)
-    assert.equal(versionSatisfiesRange('2.0.0', '^1.2.0'), false)
-    assert.equal(versionSatisfiesRange('1.2.9', '~1.2.3'), true)
-    assert.equal(versionSatisfiesRange('1.3.0', '~1.2.3'), false)
-    assert.equal(versionSatisfiesRange('15.0.0-canary.1', '<15.2.3'), true)
-    assert.equal(versionSatisfiesRange('v14.2.20', '<14.2.25'), true)
-    assert.equal(parseSemver('not-a-version'), null)
-  })
-
-  test('M1-static T8: curated advisories respect affectedRange for patched versions', async () => {
-    await withEnv({ KOVO_OFFLINE: '1' }, async () => {
-      assert.deepEqual(await queryCves({ ecosystem: 'npm', package: 'next', version: '15.5.0' }), [])
-      assert.deepEqual(await queryCves({ ecosystem: 'npm', package: 'express', version: '5.1.0' }), [])
-
-      const nextPatchedLine = await queryCves({ ecosystem: 'npm', package: 'next', version: '14.2.20' })
-      assert.ok(nextPatchedLine.some(a => a.id === 'CVE-2025-29927'))
-      assert.ok(!nextPatchedLine.some(a => a.id === 'CVE-2024-46982'), '14.2.20 is patched for the cache-poisoning advisory')
-
-      const nextVulnerable = await queryCves({ ecosystem: 'npm', package: 'next', version: '14.2.5' })
-      assert.ok(nextVulnerable.some(a => a.id === 'CVE-2025-29927'))
-      assert.ok(nextVulnerable.some(a => a.id === 'CVE-2024-46982'))
-
-      assert.equal((await queryCves({ ecosystem: 'npm', package: 'vite', version: '6.2.2' })).length, 1)
-      assert.equal((await queryCves({ ecosystem: 'npm', package: 'vite', version: '6.2.3' })).length, 0)
-
-      const reactVulnerable = await queryCves({ ecosystem: 'npm', package: 'react', version: '19.1.0' })
-      assert.ok(reactVulnerable.some(a => a.id === 'CVE-2025-55182'))
-      assert.equal((await queryCves({ ecosystem: 'npm', package: 'react', version: '19.2.1' })).length, 0)
-
-      // Versionless lookups remain fingerprint-only and keep the curated corpus.
-      assert.ok((await queryCves({ ecosystem: 'npm', package: 'next' })).length >= 3)
-      assert.equal(advisoryMatchesVersion({ affectedRange: '<1.0.0' }, undefined), true)
-      assert.equal(advisoryMatchesVersion({ affectedRange: '<1.0.0' }, 'latest'), true)
-    })
   })
 })
 

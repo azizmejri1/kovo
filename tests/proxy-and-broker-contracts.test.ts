@@ -40,8 +40,8 @@ import {
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { assignments, brokerExchanges } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import { isAuthBoundarySiblingLead, splitHighSignalOrigins } from '../src/server/v9/asset-origin-split.ts'
-import type { CodeAuditHypothesis } from '../src/server/v9/asset-triage.ts'
+import { isAuthBoundarySiblingLead, splitHighSignalOrigins } from '../src/server/engine/asset-origin-split.ts'
+import type { CodeAuditHypothesis } from '../src/server/engine/asset-triage.ts'
 import {
   callerAuthorizationCredentialTag,
   classifyBrokerDenialMessage,
@@ -58,29 +58,29 @@ import {
   V9_MIN_TOTAL_TURNS,
   V9_POLICY_DENIAL_STOP_THRESHOLD,
   V9BrokerPolicyRejection,
-} from '../src/server/v9/broker-policy.ts'
-import type { V9PolicyScope } from '../src/server/v9/broker-policy.ts'
-import { runOption7V9Engine } from '../src/server/v9/index.ts'
-import type { InvestigatorAction, Option7RunResult } from '../src/server/v9/index.ts'
-import { buildV9LiveSeam } from '../src/server/v9/live-adapters.ts'
-import type { V9LiveSeamHost } from '../src/server/v9/live-adapters.ts'
+} from '../src/server/engine/broker-policy.ts'
+import type { V9PolicyScope } from '../src/server/engine/broker-policy.ts'
+import { runOption7V9Engine } from '../src/server/engine/index.ts'
+import type { InvestigatorAction, Option7RunResult } from '../src/server/engine/index.ts'
+import { buildV9LiveSeam } from '../src/server/engine/live-adapters.ts'
+import type { V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
 import {
   assertV9BrokerAdmissible,
   v9OriginSweepTitle,
   v9PersonaOriginScope,
-} from '../src/server/v9/live-seam-helpers.ts'
-import type { Option7TurnRecord } from '../src/server/v9/live-transcript-writer.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
-import { buildDiscoveredCapabilities } from '../src/server/v9/option7-tools.ts'
+} from '../src/server/engine/live-seam-helpers.ts'
+import type { Option7TurnRecord } from '../src/server/engine/live-transcript-writer.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import { buildDiscoveredCapabilities } from '../src/server/engine/option7-tools.ts'
 import {
   callerProbeVariantCredentialTag,
   checkVerifyChainTerminalStatus,
   extractRateLimitResponseHeaders,
   hasCorroboratedModernSaasLead,
-} from '../src/server/v9/probing-helpers.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { ResourceIsolationLedger } from '../src/server/v9/resource-isolation.ts'
-import { buildDuplicateKeyJsonBody, executeSynchronizedRaceBurst } from '../src/server/v9/tcp-race-barrier.ts'
+} from '../src/server/engine/probing-helpers.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { ResourceIsolationLedger } from '../src/server/engine/resource-isolation.ts'
+import { buildDuplicateKeyJsonBody, executeSynchronizedRaceBurst } from '../src/server/engine/tcp-race-barrier.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 

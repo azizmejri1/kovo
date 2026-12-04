@@ -29,7 +29,8 @@ import type {
 } from '../graph/program-graph.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { resolvePhase0RequestTimeoutMs } from './phase0-timeout.ts'
-import { createPhase0Semaphore, mapOriginsWithConcurrency, resolvePhase0BrowserConcurrency, resolvePhase0OriginConcurrency, runBoundedPool } from './phase0-concurrency.ts'
+import { createPhase0Semaphore, mapOriginsWithConcurrency, runBoundedPool } from './phase0-concurrency.ts'
+import { resolveTargetLoadPolicy } from '../../target-load-policy.ts'
 import { buildSoft404ProbePaths } from '../../boundary/browser/scoped-browser.ts'
 import type { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
 import {
@@ -4858,8 +4859,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
 
   // 2. Live Black-Box / Grey-Box Pass (100% through RequestBroker, bounded multi-host pool)
   const hostsTotal = normalizedOrigins.length
-  const originConcurrency = resolvePhase0OriginConcurrency()
-  const browserConcurrency = resolvePhase0BrowserConcurrency()
+  const { phase0OriginConcurrency: originConcurrency, phase0BrowserConcurrency: browserConcurrency } = resolveTargetLoadPolicy().lanes
   const browserSemaphore = createPhase0Semaphore(browserConcurrency)
   let hostsDone = 0
   let hostsStarted = 0
@@ -6445,7 +6445,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     }
 
     // 2e. Optional browser SPA crawl when caller supplies ScopedBrowser, origin served HTML, and
-    // budget remains. Bounded across live origins by `browserSemaphore` (`resolvePhase0BrowserConcurrency`)
+    // budget remains. Bounded across live origins by `browserSemaphore` (`resolveTargetLoadPolicy().lanes`)
     // and skipped automatically on dead/525/JSON-only/static origins with 0 HTML pages.
     const remainingForCrawl = perOriginCap - originUsed
     if (params.browser && !originHalted && !signal.aborted && remainingForCrawl >= 2 && grant.canRead(origin)) {

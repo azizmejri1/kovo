@@ -14,7 +14,6 @@ import { test } from 'node:test'
 import {
   createPhase0Semaphore,
   mapOriginsWithConcurrency,
-  resolvePhase0BrowserConcurrency,
   resolvePhase0OriginConcurrency,
 } from '../src/server/discovery/providers/phase0-concurrency.ts'
 import { discoverSubdomainsForOrigins, type SubdomainDnsResolver } from '../src/server/discovery/surface/subdomain-discovery.ts'
@@ -91,8 +90,8 @@ test('origin/browser lane resolvers clamp env and agree with the target-load pol
   assert.equal(resolvePhase0OriginConcurrency('0'), 6)
   assert.equal(resolvePhase0OriginConcurrency('3'), 3)
   assert.equal(resolvePhase0OriginConcurrency('99'), 12)
-  assert.equal(resolvePhase0BrowserConcurrency(undefined), 3)
-  assert.equal(resolvePhase0BrowserConcurrency('99'), 4)
+  assert.equal(resolveTargetLoadPolicy({ env: {} }).lanes.phase0BrowserConcurrency, 3)
+  assert.equal(resolveTargetLoadPolicy({ env: { KOVO_PHASE0_BROWSER_CONCURRENCY: '99' } }).lanes.phase0BrowserConcurrency, 4)
   for (const raw of [undefined, '1', '5', '12', '40']) {
     const env = raw === undefined ? {} : { KOVO_PHASE0_ORIGIN_CONCURRENCY: raw }
     assert.equal(resolveTargetLoadPolicy({ env }).lanes.phase0OriginConcurrency, resolvePhase0OriginConcurrency(raw))

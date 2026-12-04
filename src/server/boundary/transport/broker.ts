@@ -537,12 +537,6 @@ export type Grant = {
    */
   approvalLeases?: (origin: string, method: string, pathAndQuery: string, personaHandle?: string | null) => boolean
   /**
-   * @deprecated Never consulted for authorization. Tier-3 state changes are always authorized by
-   * `isStateChangeApproved`; a path-substring "idempotent POST" predicate must not skip approvals.
-   * Retained only for source compatibility with older grant builders.
-   */
-  isIdempotentPostAllowed?: (origin: string, pathAndQuery: string, body?: string) => boolean
-  /**
    * Exact-fingerprint Tier-3 authorization. The optional context carries the bytes/flags of the
    * precise request so auto-approvals cannot be replayed against a different path, persona, body,
    * or multipart/race/rce shape. Callers must not return true without matching that fingerprint.

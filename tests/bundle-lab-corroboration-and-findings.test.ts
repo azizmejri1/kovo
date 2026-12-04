@@ -90,15 +90,15 @@ import { DEFAULT_DEDUP_POLICY } from '../src/server/core/dedup/spi.ts'
 import { Store } from '../src/server/store.ts'
 import { compileTraceToKovoVerifyScript } from '../src/server/trace-proof-compiler.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import { SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/v9/broker-policy.ts'
-import { compileCausalReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
-import type { BrokerExchangeRecord, CompiledReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
+import { SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/engine/broker-policy.ts'
+import { compileCausalReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
+import type { BrokerExchangeRecord, CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
 import {
   corroboratedFindingCopy,
   corroboratedProofFields,
   handlerCodeLocation,
-} from '../src/server/v9/corroborated-finding-copy.ts'
-import { corroboratedVerifyEventParams } from '../src/server/v9/corroborated-verify-helpers.ts'
+} from '../src/server/engine/corroborated-finding-copy.ts'
+import { corroboratedVerifyEventParams } from '../src/server/engine/corroborated-verify-helpers.ts'
 import {
   captureV9ExchangeCustody,
   createV9CorroboratedVerifier,
@@ -106,8 +106,8 @@ import {
   executeVerifyCorroborated,
   normalizeScaLeadRoutePattern,
   resolveSignedUrlHandlerFromRepo,
-} from '../src/server/v9/corroborated-verify.ts'
-import type { HostExchangeCustodyMeta } from '../src/server/v9/corroborated-verify.ts'
+} from '../src/server/engine/corroborated-verify.ts'
+import type { HostExchangeCustodyMeta } from '../src/server/engine/corroborated-verify.ts'
 import {
   brokerExchangeRowInput,
   clampAtBoundary,
@@ -117,13 +117,13 @@ import {
   linkReceiptExchangeIds,
   replayTranscriptExchangesOf,
   sentenceCase,
-} from '../src/server/v9/finding-narrative.ts'
-import type { ReplayTranscriptExchange } from '../src/server/v9/finding-narrative.ts'
-import { injectWhiteBoxScaResults } from '../src/server/v9/index.ts'
-import { persistConfirmedKernelFinding } from '../src/server/v9/live-adapters.ts'
-import { createV9CoverageLedger } from '../src/server/v9/live-seam-helpers.ts'
-import type { EngineHttpRequest } from '../src/server/v9/option7-coordinator.ts'
-import type { ScaCandidateRoute, ScaCorrelationResult } from '../src/server/v9/sca-config-correlator.ts'
+} from '../src/server/engine/finding-narrative.ts'
+import type { ReplayTranscriptExchange } from '../src/server/engine/finding-narrative.ts'
+import { injectWhiteBoxScaResults } from '../src/server/engine/index.ts'
+import { persistConfirmedKernelFinding } from '../src/server/engine/live-adapters.ts'
+import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
+import type { EngineHttpRequest } from '../src/server/engine/option7-coordinator.ts'
+import type { ScaCandidateRoute, ScaCorrelationResult } from '../src/server/engine/sca-config-correlator.ts'
 import { agentProofAttribution } from '../src/server/verify/inline/exec-verify.ts'
 import { buildCorroboratedReplaySpec } from '../src/server/verify/inline/modern-saas-corroborator.ts'
 import type { ModernSaasCorroborationOutcome } from '../src/server/verify/inline/modern-saas-corroborator.ts'

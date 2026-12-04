@@ -5,7 +5,7 @@
  * v6-auth, v6-phase0-paging, v6-product-paging, v6-sdk-helpers, v6-verifier-harden, v6-verify-loop.
  */
 import assert from 'node:assert/strict'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import {
@@ -52,7 +52,6 @@ import {
   listEndpointsPaged,
   runPhase0Recon,
 } from '../src/server/discovery/providers/phase0-recon.ts'
-import { ENGINE_PROBE_CAP, probeSelectionMetrics, selectProbeCandidates } from '../src/server/execution.ts'
 import {
   alignClaimClass,
   assessAuthorizationImpact,
@@ -1153,7 +1152,7 @@ describe('v6-product-paging', () => {
     assert.equal(capped.length, 1, 'cap binding is logged once for the malformed spec')
   })
 
-  test('v6 probe selection considers all 6,000 rows before the intentional engine probe cap', t => {
+  test('v6 endpoint paging reads all 6,000 rows losslessly while an unpaged read still truncates', t => {
     const { store, runId } = makeStore(t, 'probe-selection')
     const total = 6000
     store.transaction(() => {
@@ -1176,103 +1175,9 @@ describe('v6-product-paging', () => {
 
     const rows = listEndpointsPaged(store, runId, { orderBy: 'risk' })
     assert.equal(rows.length, total + 1, 'paged read is lossless')
+    assert.ok(rows.some(row => row.pathTemplate === tailPath), 'the lowest-risk tail row survives paging')
     assert.equal(store.listEndpoints(runId, { orderBy: 'risk' }).length, 500,
       'a single unpaged read still truncates — selection must not depend on it')
-
-    const everything = selectProbeCandidates({
-      endpoints: rows,
-      probePlan: null,
-      cap: total + 1,
-      approvedOrigins: new Set([ORIGIN]),
-    })
-    assert.equal(everything.considered, total + 1, 'every row is considered before any cap applies')
-    assert.equal(everything.selected, total + 1, 'a larger cap can reach the last-ranked row')
-
-    const engine = selectProbeCandidates({
-      endpoints: rows,
-      probePlan: null,
-      cap: ENGINE_PROBE_CAP,
-      approvedOrigins: new Set([ORIGIN]),
-    })
-    assert.equal(engine.considered, total + 1)
-    assert.equal(engine.selected, ENGINE_PROBE_CAP)
-    assert.equal(engine.cap, ENGINE_PROBE_CAP)
-    assert.equal(engine.skippedStored, total + 1 - ENGINE_PROBE_CAP)
-    assert.deepEqual(probeSelectionMetrics(engine), {
-      probeCandidatesConsidered: total + 1,
-      probeSelected: ENGINE_PROBE_CAP,
-      probeCap: ENGINE_PROBE_CAP,
-      storedRows: total + 1,
-    })
-
-    const noDelete = selectProbeCandidates({
-      endpoints: rows,
-      probePlan: null,
-      cap: ENGINE_PROBE_CAP,
-      approvedOrigins: new Set([ORIGIN]),
-      excludeMethods: ['DELETE'],
-    })
-    const deleteRows = rows.filter(row => row.method === 'DELETE').length
-    assert.equal(noDelete.considered, total + 1 - deleteRows, 'DELETE exclusion is applied to the full surface')
-    assert.equal(noDelete.selected, ENGINE_PROBE_CAP)
-
-    // A plan sample naming a route that ranks last must win: tail rows are now reachable.
-    const plan = selectProbeCandidates({
-      endpoints: rows,
-      probePlan: { sample: [`GET ${tailPath}`] },
-      cap: ENGINE_PROBE_CAP,
-      approvedOrigins: new Set([ORIGIN]),
-    })
-    assert.equal(plan.usedPlan, true)
-    assert.equal(`${plan.targets[0]!.method} ${plan.targets[0]!.pathTemplate}`, `GET ${tailPath}`)
-    assert.equal(plan.selected, ENGINE_PROBE_CAP)
-
-    const digest = (selection: { targets: Array<{ method: string; pathTemplate: string }> }) =>
-      createHash('sha256')
-        .update(selection.targets.map(row => `${row.method.toUpperCase()} ${row.pathTemplate}`).join('\n'))
-        .digest('hex')
-    assert.equal(digest(engine), digest(selectProbeCandidates({
-      endpoints: [...rows].reverse(),
-      probePlan: null,
-      cap: ENGINE_PROBE_CAP,
-      approvedOrigins: new Set([ORIGIN]),
-    })), 'store arrival order does not change the selected set or rank order')
-
-    // Two independently-built stores with the same surface (and so different row ids) agree.
-    const other = makeStore(t, 'probe-selection-twin')
-    other.store.transaction(() => {
-      for (let i = total - 1; i >= 0; i -= 1) {
-        other.store.upsertEndpoint({
-          runId: other.runId,
-          origin: ORIGIN,
-          method: i % 5 === 0 ? 'DELETE' : i % 3 === 0 ? 'POST' : 'GET',
-          pathTemplate: `/api/v7/surface/route${i}`,
-          source: 'spa_crawl',
-          riskScore: i % 101,
-        })
-      }
-    })
-    other.store.upsertEndpoint({
-      runId: other.runId, origin: ORIGIN, method: 'GET', pathTemplate: tailPath, source: 'spa_crawl', riskScore: 0,
-    })
-    const twinRows = listEndpointsPaged(other.store, other.runId, { orderBy: 'risk' })
-    assert.equal(twinRows.length, total + 1)
-    assert.equal(digest(selectProbeCandidates({
-      endpoints: twinRows,
-      probePlan: null,
-      cap: ENGINE_PROBE_CAP,
-      approvedOrigins: new Set([ORIGIN]),
-    })), digest(engine), 'selection is deterministic across stores')
-
-    // Out-of-scope origins are filtered before ranking, not dropped after a cap.
-    const scoped = selectProbeCandidates({
-      endpoints: rows,
-      probePlan: null,
-      cap: ENGINE_PROBE_CAP,
-      approvedOrigins: new Set(['https://other.example']),
-    })
-    assert.equal(scoped.considered, 0)
-    assert.equal(scoped.selected, 0)
   })
 })
 
@@ -2317,7 +2222,6 @@ describe('v6-verifier-harden', () => {
       allowLocalLab: true,
       maxRpsPerOrigin: 100,
       canRead: candidate => candidate === origin,
-      isIdempotentPostAllowed: () => true,
       isStateChangeApproved: () => true,
       personas,
       audit: () => undefined,
@@ -3404,7 +3308,6 @@ describe('v6-verify-loop', () => {
       maxRpsPerOrigin: 100,
       personas,
       canRead: candidate => candidate === origin,
-      isIdempotentPostAllowed: () => true,
       isStateChangeApproved: () => true,
       audit: () => undefined,
     }

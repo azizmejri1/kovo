@@ -59,9 +59,10 @@ function flatServerFileCount(): number {
 describe('W4-D shim retirement', () => {
   test('the ledger still records every move, and no D3=A shim (ledger `from`) exists on disk', () => {
     // 77 W1-W4 sources, minus 4 pruned by kill-dead-tier-a whose canonical targets were deleted outright
-    // (exec-brokered-transport, agent-tool-registry, exploiter-tools, ptc-exploiter): the ledger schema has no
-    // tombstone kind and validateLedgerEntries requires every `to` to exist, so deleted-file moves cannot stay.
-    assert.ok(shimSources.length >= 73, `expected the W1-W4 ledger to stay intact, got ${shimSources.length} sources`)
+    // (exec-brokered-transport, agent-tool-registry, exploiter-tools, ptc-exploiter) and 1 pruned by Tier-B PR-N3
+    // (exec-floor-lane, the retired legacy `--no-llm` floor lane): the ledger schema has no tombstone kind and
+    // validateLedgerEntries requires every `to` to exist, so deleted-file moves cannot stay.
+    assert.ok(shimSources.length >= 72, `expected the W1-W4 ledger to stay intact, got ${shimSources.length} sources`)
     const present = shimSources.filter(p => existsSync(join(REPO_ROOT, p)))
     assert.equal(present.length, 0, `D3=A shims still on disk: ${present.join(', ')}`)
     for (const move of ledger.moves) {

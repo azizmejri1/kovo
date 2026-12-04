@@ -53,7 +53,6 @@ import type {
   HostSignedTranscript,
   HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { personaPicks } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import type { EnginePersona } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { actorFromPersona, assessImpactEvidence, resolvePersonaIdentity } from '../src/server/oracle-invariants.ts'
@@ -424,30 +423,19 @@ describe('R2-17 typed persona identity', () => {
     })
     assert.equal(opaqueUntypedResult.satisfied, false, 'untyped opaque personas without tenant/role must fail closed')
 
-    // 4. Deterministic engine & floorActorFor preserve 'owner' privilege and typed tenant with 0 fallbacks.
+    // 4. floorActorFor preserves 'owner' privilege and typed tenant with 0 fallbacks.
     const enginePersonas: EnginePersona[] = [
       { handle: 'acct_owner', roleLabel: 'Account One', privilege: 'owner', tenant: 'acme' },
       { handle: 'acct_viewer', roleLabel: 'Account Two', privilege: 'viewer', tenant: 'acme' },
       { handle: 'acct_other', roleLabel: 'Account Three', privilege: 'owner', tenant: 'beta' },
     ]
-    const picks = personaPicks(enginePersonas)
-    assert.equal(picks.owner?.handle, 'acct_owner')
-    assert.equal(picks.owner?.privilege, 'owner')
-    assert.equal(picks.lower?.handle, 'acct_viewer')
-    assert.equal(picks.crossTenant?.handle, 'acct_other')
     const floorActor = floorActorFor('acct_owner', enginePersonas)
     assert.equal(floorActor.role, 'owner')
     assert.equal(floorActor.tenant, 'acme')
     assert.equal(countLabelFallbacks(enginePersonas.map(p => ({ roleLabel: p.roleLabel, privilege: p.privilege ?? null, tenantRef: p.tenant ?? null }))), 0)
   })
 
-  test('R2-17: static & CLI guards confirm single resolver wiring across floor lane, patch workflow, UI, and bench writers', t => {
-    // exec-floor-lane uses resolvePersonaIdentity and has no local owner->member privilegeOf bug.
-    const floorLaneSrc = readRepo(resolveCanonicalPath('src/server/exec-floor-lane.ts', loadRepoMoveLedger(REPO_ROOT)))
-    assert.match(floorLaneSrc, /\bresolvePersonaIdentity\s*\(/)
-    assert.doesNotMatch(floorLaneSrc, /const\s+privilegeOf\s*=\s*\(roleLabel:\s*string\)/)
-    assert.doesNotMatch(floorLaneSrc, /owner\[-_ \]\?admin/)
-
+  test('R2-17: static & CLI guards confirm single resolver wiring across patch workflow, UI, and bench writers', t => {
     // patch-workflow uses resolvePersonaIdentity and never defaults unparsed roles to 'member'.
     const patchSrc = readRepo('src/server/remediation/patch-workflow.ts')
     assert.match(patchSrc, /\bresolvePersonaIdentity\s*\(/)

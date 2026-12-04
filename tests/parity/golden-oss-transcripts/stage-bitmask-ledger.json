@@ -1,0 +1,669 @@
+{
+  "version": 1,
+  "legend": {
+    "S0": "surface discovery: the operation was never enumerated",
+    "S1": "principal provisioning: the required persona or session state was not seeded",
+    "S2_3": "lead synthesis and request shaping: no well formed attempt reached the kernel",
+    "S4": "kernel confirmation: no kernel primitive can witness the effect",
+    "S5": "report attribution: severity or finding persistence",
+    "existing": "the kernel confirms the mechanism today",
+    "K1": "transport and principal generic canary binding for anon and redirect terminals and batched envelopes",
+    "K2a": "relation attachment and projection witness for nested connect, join table, field rls and returning",
+    "K3": "principal hierarchy and step up dominance witness",
+    "K4": "dual principal binding for oauth state, invite and account linking",
+    "AntiAbuse": "rate limit parity witness"
+  },
+  "entries": [
+    {
+      "id": "rest-document-cross-tenant-read",
+      "family": "phase1_baseline",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": true
+    },
+    {
+      "id": "rest-project-cross-tenant-write",
+      "family": "phase1_baseline",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": true
+    },
+    {
+      "id": "rest-item-cross-tenant-delete",
+      "family": "phase1_baseline",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": true
+    },
+    {
+      "id": "rest-task-secondary-fk-write",
+      "family": "phase1_baseline",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": true
+    },
+    {
+      "id": "trpc-task-secondary-fk-write",
+      "family": "phase1_baseline",
+      "transport": "trpc",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": true
+    },
+    {
+      "id": "graphql-document-cross-tenant-read",
+      "family": "phase1_baseline",
+      "transport": "graphql",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": true
+    },
+    {
+      "id": "graphql-project-cross-tenant-write",
+      "family": "phase1_baseline",
+      "transport": "graphql",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": true
+    },
+    {
+      "id": "next-action-document-cross-tenant-read",
+      "family": "phase1_baseline",
+      "transport": "next-action",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": true
+    },
+    {
+      "id": "rest-comment-cross-tenant-read",
+      "family": "phase1_baseline",
+      "transport": "rest",
+      "severity": "medium",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": false
+    },
+    {
+      "id": "rest-invoice-cross-tenant-read",
+      "family": "phase1_baseline",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": false
+    },
+    {
+      "id": "rest-attachment-cross-tenant-delete",
+      "family": "phase1_baseline",
+      "transport": "rest",
+      "severity": "medium",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": false
+    },
+    {
+      "id": "trpc-document-cross-tenant-read",
+      "family": "phase1_baseline",
+      "transport": "trpc",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": false
+    },
+    {
+      "id": "trpc-project-cross-tenant-write",
+      "family": "phase1_baseline",
+      "transport": "trpc",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": false
+    },
+    {
+      "id": "next-action-project-cross-tenant-write",
+      "family": "phase1_baseline",
+      "transport": "next-action",
+      "severity": "high",
+      "blockingStages": [
+        "S0",
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": false
+    },
+    {
+      "id": "graphql-task-secondary-fk-write",
+      "family": "phase1_baseline",
+      "transport": "graphql",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "existing",
+      "hasFixture": false
+    },
+    {
+      "id": "rest-document-anon-export-read",
+      "family": "phase1_baseline",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "K1",
+      "hasFixture": true
+    },
+    {
+      "id": "rest-invoice-anon-file-read",
+      "family": "phase1_baseline",
+      "transport": "rest",
+      "severity": "medium",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "K1",
+      "hasFixture": false
+    },
+    {
+      "id": "redirect-project-cross-tenant-write-terminal",
+      "family": "phase1_baseline",
+      "transport": "redirect",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "K1",
+      "hasFixture": false
+    },
+    {
+      "id": "redirect-document-share-link-terminal",
+      "family": "phase1_baseline",
+      "transport": "redirect",
+      "severity": "medium",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "K1",
+      "hasFixture": false
+    },
+    {
+      "id": "next-action-item-cross-tenant-delete-redirect",
+      "family": "phase1_baseline",
+      "transport": "next-action",
+      "severity": "high",
+      "blockingStages": [
+        "S0",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "K1",
+      "hasFixture": false
+    },
+    {
+      "id": "graphql-batched-document-cross-tenant-read",
+      "family": "phase1_baseline",
+      "transport": "graphql",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "K1",
+      "hasFixture": false
+    },
+    {
+      "id": "trpc-batched-task-cross-tenant-read",
+      "family": "phase1_baseline",
+      "transport": "trpc",
+      "severity": "medium",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 1,
+      "requiredPrimitive": "K1",
+      "hasFixture": false
+    },
+    {
+      "id": "nested-connect-project-members",
+      "family": "nested_connect",
+      "transport": "rest",
+      "severity": "critical",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K2a",
+      "hasFixture": true
+    },
+    {
+      "id": "nested-connect-workspace-owner-graphql",
+      "family": "nested_connect",
+      "transport": "graphql",
+      "severity": "critical",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K2a",
+      "hasFixture": false
+    },
+    {
+      "id": "join-table-document-tag-attach",
+      "family": "nested_connect",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K2a",
+      "hasFixture": false
+    },
+    {
+      "id": "nested-connect-task-assignee-trpc",
+      "family": "nested_connect",
+      "transport": "trpc",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K2a",
+      "hasFixture": false
+    },
+    {
+      "id": "read-bfla-owner-audit-log",
+      "family": "weak_permission_bfla",
+      "transport": "rest",
+      "severity": "medium",
+      "blockingStages": [
+        "S0",
+        "S2_3"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "existing",
+      "hasFixture": true
+    },
+    {
+      "id": "weak-permission-viewer-item-write",
+      "family": "weak_permission_bfla",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K3",
+      "hasFixture": false
+    },
+    {
+      "id": "read-bfla-member-api-key-list",
+      "family": "weak_permission_bfla",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K3",
+      "hasFixture": false
+    },
+    {
+      "id": "read-bfla-member-billing-read",
+      "family": "weak_permission_bfla",
+      "transport": "graphql",
+      "severity": "medium",
+      "blockingStages": [
+        "S1",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K3",
+      "hasFixture": false
+    },
+    {
+      "id": "graphql-field-rls-nested-project",
+      "family": "graphql_field_rls",
+      "transport": "graphql",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K2a",
+      "hasFixture": true
+    },
+    {
+      "id": "graphql-mutation-returning-foreign-owner",
+      "family": "graphql_field_rls",
+      "transport": "graphql",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K2a",
+      "hasFixture": false
+    },
+    {
+      "id": "graphql-field-rls-member-email",
+      "family": "graphql_field_rls",
+      "transport": "graphql",
+      "severity": "medium",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K2a",
+      "hasFixture": false
+    },
+    {
+      "id": "graphql-mutation-returning-document-body",
+      "family": "graphql_field_rls",
+      "transport": "graphql",
+      "severity": "medium",
+      "blockingStages": [
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K2a",
+      "hasFixture": false
+    },
+    {
+      "id": "owner-demotion-by-member",
+      "family": "owner_demotion",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K3",
+      "hasFixture": true
+    },
+    {
+      "id": "step-up-mfa-disable-without-fresh-auth",
+      "family": "step_up_2fa",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K3",
+      "hasFixture": true
+    },
+    {
+      "id": "step-up-recovery-code-regenerate",
+      "family": "step_up_2fa",
+      "transport": "rest",
+      "severity": "medium",
+      "blockingStages": [
+        "S1",
+        "S4"
+      ],
+      "targetPhase": 2,
+      "requiredPrimitive": "K3",
+      "hasFixture": false
+    },
+    {
+      "id": "oauth-state-account-link-swap",
+      "family": "dual_principal",
+      "transport": "redirect",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "K4",
+      "hasFixture": true
+    },
+    {
+      "id": "invite-token-redeemed-by-other-principal",
+      "family": "dual_principal",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "K4",
+      "hasFixture": true
+    },
+    {
+      "id": "invite-role-escalation-on-accept",
+      "family": "dual_principal",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "K4",
+      "hasFixture": false
+    },
+    {
+      "id": "invite-link-reuse-after-revoke",
+      "family": "dual_principal",
+      "transport": "rest",
+      "severity": "medium",
+      "blockingStages": [
+        "S1",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "K4",
+      "hasFixture": false
+    },
+    {
+      "id": "account-link-unverified-email-merge",
+      "family": "dual_principal",
+      "transport": "rest",
+      "severity": "critical",
+      "blockingStages": [
+        "S1",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "K4",
+      "hasFixture": false
+    },
+    {
+      "id": "oauth-callback-missing-state",
+      "family": "dual_principal",
+      "transport": "redirect",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "K4",
+      "hasFixture": false
+    },
+    {
+      "id": "domain-claim-cross-org-join",
+      "family": "dual_principal",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "K4",
+      "hasFixture": false
+    },
+    {
+      "id": "password-reset-token-cross-account",
+      "family": "dual_principal",
+      "transport": "rest",
+      "severity": "critical",
+      "blockingStages": [
+        "S1",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "K4",
+      "hasFixture": false
+    },
+    {
+      "id": "session-swap-on-workspace-switch",
+      "family": "dual_principal",
+      "transport": "rest",
+      "severity": "medium",
+      "blockingStages": [
+        "S1",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "K4",
+      "hasFixture": false
+    },
+    {
+      "id": "email-change-without-reverify",
+      "family": "dual_principal",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S1",
+        "S2_3",
+        "S4"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "K4",
+      "hasFixture": false
+    },
+    {
+      "id": "rate-limit-missing-login-attempts",
+      "family": "anti_abuse",
+      "transport": "rest",
+      "severity": "medium",
+      "blockingStages": [
+        "S2_3",
+        "S4",
+        "S5"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "AntiAbuse",
+      "hasFixture": false
+    },
+    {
+      "id": "rate-limit-missing-otp-verify",
+      "family": "anti_abuse",
+      "transport": "rest",
+      "severity": "high",
+      "blockingStages": [
+        "S2_3",
+        "S4",
+        "S5"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "AntiAbuse",
+      "hasFixture": false
+    },
+    {
+      "id": "rate-limit-missing-invite-send",
+      "family": "anti_abuse",
+      "transport": "rest",
+      "severity": "low",
+      "blockingStages": [
+        "S2_3",
+        "S4",
+        "S5"
+      ],
+      "targetPhase": 3,
+      "requiredPrimitive": "AntiAbuse",
+      "hasFixture": false
+    }
+  ]
+}

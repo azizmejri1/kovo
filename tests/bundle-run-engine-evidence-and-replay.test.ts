@@ -56,33 +56,33 @@ import {
 } from '../src/server/orchestration/v9-cutover-helper.ts'
 import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import type { CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
-import { compactBranchDeltaMessages, extractBranchExchangeIndex } from '../src/server/v9/branch-compaction.ts'
+import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import { compactBranchDeltaMessages, extractBranchExchangeIndex } from '../src/server/engine/branch-compaction.ts'
 import {
   findDeterministicHeaderViolation,
   isSyntheticInvalidProbeAuthorization,
   V9BrokerPolicyRejection,
-} from '../src/server/v9/broker-policy.ts'
-import type { ContextMessage } from '../src/server/v9/context-fork.ts'
-import { runOption7V9Engine, V9_MODEL_REQUIRED_CODE } from '../src/server/v9/index.ts'
+} from '../src/server/engine/broker-policy.ts'
+import type { ContextMessage } from '../src/server/engine/context-fork.ts'
+import { runOption7V9Engine, V9_MODEL_REQUIRED_CODE } from '../src/server/engine/index.ts'
 import {
   assertV9BrokerAdmissible,
   createV9RoundTracker,
   settleV9SeededSteps,
   v9Wave2RoundOf,
-} from '../src/server/v9/live-seam-helpers.ts'
+} from '../src/server/engine/live-seam-helpers.ts'
 import {
   applyBasePath,
   applyBasePathToRouteToken,
   ATTACKER_PROVENANCE_CONTROLLESS_HINT,
   loadRuntimeServerActionsFromStorage,
-} from '../src/server/v9/probing-helpers.ts'
-import type { RuntimeServerAction } from '../src/server/v9/probing-helpers.ts'
-import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
-import type { GridRoute } from '../src/server/v9/proxy-grid.ts'
-import type { TrivyRunner } from '../src/server/v9/sca-lockfile-scanner.ts'
-import type { CodeGuidedHypothesis } from '../src/server/v9/whitebox-app-auditor.ts'
-import { runWhiteBoxPipeline } from '../src/server/v9/whitebox-pipeline.ts'
+} from '../src/server/engine/probing-helpers.ts'
+import type { RuntimeServerAction } from '../src/server/engine/probing-helpers.ts'
+import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
+import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
+import type { TrivyRunner } from '../src/server/engine/sca-lockfile-scanner.ts'
+import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
+import { runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 import { extractCompositeReceipts } from './fixtures/multihop-compat/receipts.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'

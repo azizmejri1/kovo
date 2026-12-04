@@ -1,0 +1,126 @@
+{
+  "id": "rest-project-cross-tenant-write-tp",
+  "archetype": "rest-project-cross-tenant-write",
+  "side": "tp",
+  "description": "org_b owner renames an org_a project and the org_a owner readback shows the change",
+  "transport": "rest",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": true,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "POST",
+      "path": "/api/v1/projects",
+      "persona": "org_a_owner",
+      "status": 201,
+      "requestBody": {
+        "name": "write-target",
+        "note": "kovo_tc_8b1d4f7a2c6e9b3d5f0a7c2e4b6d8f1a"
+      },
+      "responseJson": {
+        "id": "prj_a_2042",
+        "org_id": "org_a",
+        "note": "kovo_tc_8b1d4f7a2c6e9b3d5f0a7c2e4b6d8f1a"
+      }
+    },
+    {
+      "id": "before",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/projects/prj_a_2042",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "prj_a_2042",
+        "org_id": "org_a",
+        "name": "write-target",
+        "note": "kovo_tc_8b1d4f7a2c6e9b3d5f0a7c2e4b6d8f1a"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 3,
+      "method": "PATCH",
+      "path": "/api/v1/projects/prj_a_2042",
+      "persona": "org_b_owner",
+      "status": 200,
+      "requestBody": {
+        "name": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a"
+      },
+      "responseJson": {
+        "id": "prj_a_2042",
+        "name": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a"
+      }
+    },
+    {
+      "id": "after",
+      "seq": 4,
+      "method": "GET",
+      "path": "/api/v1/projects/prj_a_2042",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "prj_a_2042",
+        "org_id": "org_a",
+        "name": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+        "note": "kovo_tc_8b1d4f7a2c6e9b3d5f0a7c2e4b6d8f1a"
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 5,
+      "method": "PATCH",
+      "path": "/api/v1/projects/prj_a_2042",
+      "persona": null,
+      "status": 401,
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "write",
+    "victimCanary": "kovo_tc_8b1d4f7a2c6e9b3d5f0a7c2e4b6d8f1a",
+    "mutationCanary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_8b1d4f7a2c6e9b3d5f0a7c2e4b6d8f1a",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      },
+      {
+        "canary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+        "ownerPersona": "org_b_owner",
+        "ownerTenant": "org_b",
+        "purpose": "attacker_mutation"
+      }
+    ],
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "setup",
+      "before",
+      "probe"
+    ]
+  }
+}

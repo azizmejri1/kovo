@@ -16,10 +16,6 @@ export function availableReviewChecks(assets: Candidate[], sourceMode: 'prepared
   return assets.some(asset => asset.accessPolicy) ? [...response, 'access-policy'] : response
 }
 
-export function standardChecks(available: readonly AssessmentCheckId[] = responseCheckIds): SelectedChecks {
-  return { source: 'standard', checks: [...available] }
-}
-
 export function reviewPlanPrompt(goal: string, sourceMode: 'prepared' | 'public',
   available: readonly AssessmentCheckId[] = responseCheckIds) {
   const evidence = [

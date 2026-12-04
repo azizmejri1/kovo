@@ -1412,13 +1412,14 @@ describe('W2-C runtime/tools and runtime/agent module moves', () => {
 describe('W3-C assignments pipeline and typed runner lanes', () => {
   /**
    * W3-C — Assignments pipeline: `AssignmentLedger`, `AssignmentPipeline`, typed
-   * `AssignmentRunner<K>` lanes over `RunScope`, plus the 5 D3=A ledger-tracked moves into
-   * `src/server/orchestration/assignments/`. Hermetic: no Docker, network, or database.
+   * `AssignmentRunner<K>` lanes over `RunScope`, plus the D3=A ledger-tracked moves into
+   * `src/server/orchestration/assignments/` (the moved `exec-floor-lane` was deleted with the legacy
+   * `--no-llm` floor lane in Tier-B PR-N3, retiring its ledger entry). Hermetic: no Docker, network, or database.
    */
 
   const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-  const MOVED = ['exec-dispatch', 'exec-worker-runner', 'exec-floor-lane', 'assignment-brief', 'oob-drain'] as const
+  const MOVED = ['exec-dispatch', 'exec-worker-runner', 'assignment-brief', 'oob-drain'] as const
 
   function plan(id: string, runId = 'run-a', kind: AssignmentKind = 'investigation'): AssignmentPlan {
     return { id, runId, kind }
@@ -1442,7 +1443,7 @@ describe('W3-C assignments pipeline and typed runner lanes', () => {
     }
   }
 
-  describe('1. Shim retirement (W4-D) for the 5 moved assignment modules', () => {
+  describe('1. Shim retirement (W4-D) for the 4 surviving moved assignment modules', () => {
     for (const name of MOVED) {
       test(`src/server/${name}.ts D3=A shim is retired and the canonical module carries the runtime exports`, async () => {
         assert.equal(existsSync(join(REPO_ROOT, 'src/server', `${name}.ts`)), false, `${name}: flat D3=A shim must be deleted after W4-D`)
@@ -1455,7 +1456,7 @@ describe('W3-C assignments pipeline and typed runner lanes', () => {
   })
 
   describe('2. Scoped W3-C move-ledger entries', () => {
-    test('exactly the 5 orchestration/assignments W3 moves, fingerprinted, resolvable, shim-expiring at W4-D', () => {
+    test('exactly the 4 surviving orchestration/assignments W3 moves, fingerprinted, resolvable, shim-expiring at W4-D', () => {
       const ledger = loadRepoMoveLedger(REPO_ROOT)
       const mine = ledger.moves.filter(m => m.wave === 'W3' && m.to.startsWith('src/server/orchestration/assignments/'))
       assert.deepEqual(

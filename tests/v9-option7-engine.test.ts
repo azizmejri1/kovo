@@ -13,7 +13,7 @@
  *      `CausalChainAutoCompiler` ReplaySpec -> `NegativeKnowledgeCache` 0ms short-circuit;
  *   4. Transport-boundary `assertPrincipalAllowed` blocking disallowed peer/dual personas;
  *   5. Live `fortress-clean` torture produces EXACTLY 0 confirmed findings;
- *   6. Static `scripts/check-no-prose-regex.ts` passes on `src/server/v9/` and fails on synthetic violations.
+ *   6. Static `scripts/check-no-prose-regex.ts` passes on `src/server/engine/` and fails on synthetic violations.
  */
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
@@ -29,16 +29,16 @@ import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clea
 import { runProseRegexCheck } from '../scripts/check-no-prose-regex.ts'
 import { redact } from '../src/server/redact.ts'
 import { compileTraceToKovoVerifyScript } from '../src/server/trace-proof-compiler.ts'
-import { analyzeRepoAuthXRay } from '../src/server/v9/auth-xray.ts'
-import { attachRawCapture } from '../src/server/v9/option7-coordinator.ts'
-import { hasDuplicateJsonKey, matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
-import { extractAuthXRayCodeSlices } from '../src/server/v9/source-tools.ts'
-import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, planWhiteBoxHypothesesDetailed, runOption7V9Engine, triageCrownJewelAssets, type WhiteBoxPlanInput } from '../src/server/v9/index.ts'
+import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
+import { attachRawCapture } from '../src/server/engine/option7-coordinator.ts'
+import { hasDuplicateJsonKey, matchHostExchangeIds } from '../src/server/engine/option7-helpers.ts'
+import { extractAuthXRayCodeSlices } from '../src/server/engine/source-tools.ts'
+import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, planWhiteBoxHypothesesDetailed, runOption7V9Engine, triageCrownJewelAssets, type WhiteBoxPlanInput } from '../src/server/engine/index.ts'
 
 // Hypotheses-only view over the single planner entry point (the thin wrapper export was retired in WB-4).
 const planWhiteBoxHypotheses = async (input: WhiteBoxPlanInput) => [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]
-import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7HttpTransport, Option7Verifier } from '../src/server/v9/index.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7HttpTransport, Option7Verifier } from '../src/server/engine/index.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { createMockResponsesServer } from './sim/mock-provider.ts'
 import type { MockReply, MockRequestContext } from './sim/mock-provider.ts'
 import { withEnv } from './helpers/with-env.ts'
@@ -537,9 +537,9 @@ test('5: EvidenceBus propagates cross-owner capability/unlock events without pro
   }
 })
 
-test('6: scripts/check-no-prose-regex.ts passes on src/server/v9/ and fails on synthetic prose-regex & dynamic RegExp violations', () => {
-  const realReport = runProseRegexCheck(join(REPO_ROOT, 'src', 'server', 'v9'))
-  assert.equal(realReport.ok, true, `expected 0 violations in src/server/v9/, got: ${JSON.stringify(realReport.violations)}`)
+test('6: scripts/check-no-prose-regex.ts passes on src/server/engine/ and fails on synthetic prose-regex & dynamic RegExp violations', () => {
+  const realReport = runProseRegexCheck(join(REPO_ROOT, 'src', 'server', 'engine'))
+  assert.equal(realReport.ok, true, `expected 0 violations in src/server/engine/, got: ${JSON.stringify(realReport.violations)}`)
   assert.ok(realReport.filesScanned >= 15, `expected >=15 v9 files scanned, got ${realReport.filesScanned}`)
 
   const scratchDir = mkdtempSync(join(tmpdir(), 'kovo-no-prose-regex-'))

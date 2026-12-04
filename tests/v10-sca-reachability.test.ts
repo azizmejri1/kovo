@@ -17,14 +17,14 @@ import test from 'node:test'
 import {
   classifyScaReachability, extractVulnerableSubpaths, scanAndCorrelateAppSca,
   type ScaAdvisoryEntry, type ScaCorrelatedLead,
-} from '../src/server/v9/sca-config-correlator.ts'
+} from '../src/server/engine/sca-config-correlator.ts'
 import {
   evaluateModernSaasCorroboration, normalizeScaAdvisorySeverity,
   type HostRecordedExchange, type HostScaLeadRecord, type ModernSaasCorroboratorHost,
 } from '../src/server/verify/inline/modern-saas-corroborator.ts'
-import { extractScaLeadsFromResults } from '../src/server/v9/corroborated-verify.ts'
-import { rankWave2Candidates, WAVE2_BOOST_WEIGHTS, wave2BoostOf, wave2WhiteboxSignal, type Wave2CandidateInput } from '../src/server/v9/wave2-priority.ts'
-import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
+import { extractScaLeadsFromResults } from '../src/server/engine/corroborated-verify.ts'
+import { rankWave2Candidates, WAVE2_BOOST_WEIGHTS, wave2BoostOf, wave2WhiteboxSignal, type Wave2CandidateInput } from '../src/server/engine/wave2-priority.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
 
 const put = (root: string, rel: string, content: string): void => {
   mkdirSync(dirname(join(root, rel)), { recursive: true })

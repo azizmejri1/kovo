@@ -1,7 +1,7 @@
 /**
  * Trusted Host Corroborator for V10 Matrix-Sweep Tenancy & Intra-Tenant RBAC Confirmation (layer `verify`).
  *
- * Bridges `src/server/v9/matrix-sweep-confirm.ts` (layer `v9`, which cannot value-import `kernel`) to the
+ * Bridges `src/server/engine/matrix-sweep-confirm.ts` (layer `v9`, which cannot value-import `kernel`) to the
  * ONE authoritative confirmation kernel (`createKernel().evaluateTenancyCanary` / `evaluateIntraTenantRbac`)
  * and persists kernel-confirmed verdicts strictly through `Store.createReplaySpec` + `Store.upsertChainFinding`
  * (zero direct DB writes, zero kernel bypasses). Every exchange cited in a receipt must come from real

@@ -27,7 +27,6 @@ import {
 } from '../src/server/boundary/transport/broker.ts'
 import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
-import { queryCves } from '../src/server/cve-broker.ts'
 import { cloneGithubRepos, listMountedRepos, projectReposDir, syncGithubRepos } from '../src/server/remediation/github-connector.ts'
 import {
   createProjectPersona,
@@ -709,18 +708,6 @@ test('enforces --network none intent container, NDJSON staging, all offline anal
 // ============================================================================
 
 test('correlates CVE-2025-29927 hypothesis, confirms vulnerable fixture, rules out edge-blocked, and rejects SPA catch-all', async () => {
-  const prevOffline = process.env.KOVO_OFFLINE
-  process.env.KOVO_OFFLINE = '1'
-  try {
-    const advisories = await queryCves({ ecosystem: 'npm', package: 'next', version: '14.2.20' })
-    const cve = advisories.find(a => a.id === 'CVE-2025-29927')
-    assert.ok(cve, 'Curated CVE-2025-29927 advisory must be returned for Next.js.')
-    assert.equal(cve.severity, 'critical')
-  } finally {
-    if (prevOffline === undefined) delete process.env.KOVO_OFFLINE
-    else process.env.KOVO_OFFLINE = prevOffline
-  }
-
   const backend = new LinuxWorkerBackend()
   const personas = new Map<string, ResolvedPersona>([
     ['member', {

@@ -2,10 +2,7 @@ import { createHash } from 'node:crypto'
 import { and, eq } from 'drizzle-orm'
 import {
   defaultWorkerConcurrency,
-  maxWorkerConcurrency,
-  type Candidate,
   type OwaspCategory,
-  type ThreatModelSummary,
 } from '../../../domain.ts'
 import { matchesMultiHopStepSignal, wallClockSettlementMs } from '../../runtime/agent/agent-prompts.ts'
 import {
@@ -22,8 +19,9 @@ import {
   type NegativeEdgeReason as LedgerNegativeEdgeReason,
 } from '../../capability-ledger.ts'
 import { isClosedRootViolationStep, normalizeEndpointTemplate } from '../../core/dedup/index.ts'
+import { resolveTargetLoadPolicy } from '../../target-load-policy.ts'
 import { registerRunDisposer } from '../../run-disposers.ts'; import type { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
-import { hasDynamicIdSegment, identifierFormsForRoute, intentFamily } from '../../discovery/detectors/deterministic-engine.ts'
+import { intentFamily } from '../../discovery/detectors/deterministic-engine.ts'
 import type { ExecCoordinatorTask } from '../exec-exchange.ts'
 import { classifyProviderFailure, type ProviderFailureError, type ProviderFailureKind } from '../../runtime/llm/provider.ts'
 import {
@@ -55,7 +53,6 @@ import {
   type CoordinatorFact,
 } from '../../graph-coordinator.ts'
 import type { LabTargetHandle } from '../../lab-runner.ts'
-import { selectRankedProbeTargets, type Phase0ProbePlanSummary } from '../frontier/probe-plan.ts'
 import type { ServiceOriginMapping } from '../../discovery/graph/program-graph.ts'
 import { resolveRunSafetyBudgets, type RunSafetyBudgets } from '../../run-safety-budgets.ts'
 import {
@@ -76,8 +73,6 @@ import {
 } from '../../store.ts'
 import { createAssignmentLedger, createAssignmentPipeline } from './index.ts'; import { hasActiveSourceAuditContext, isClosedOrRefutedAuditFact, isSingleRouteHrcStub } from '../planner/greybox-coverage.ts'
 
-export const ENGINE_PROBE_CAP = 220
-
 export interface ProbeSelection<T> {
   targets: T[]
   usedPlan: boolean
@@ -90,65 +85,6 @@ export interface ProbeSelection<T> {
   skippedStored: number
 }
 
-/**
- * Filter the losslessly paged surface to the in-scope routes and apply the ranked probe plan.
- * `endpoints` must come from a paged read of the full store: the selected cap bounds probes only,
- * so a route below a fixed page boundary can never be silently ignored during selection.
- */
-export function selectProbeCandidates<T extends {
-  origin: string
-  method: string
-  pathTemplate: string
-  riskScore?: number
-}>(input: {
-  endpoints: readonly T[]
-  probePlan: Phase0ProbePlanSummary | null | undefined
-  cap: number
-  approvedOrigins: ReadonlySet<string>
-  excludeMethods?: readonly string[]
-  planOnly?: boolean
-}): ProbeSelection<T> {
-  const excluded = new Set((input.excludeMethods ?? []).map(method => method.trim().toUpperCase()))
-  const considered = input.endpoints.filter(endpoint =>
-    input.approvedOrigins.has(endpoint.origin)
-    && !excluded.has(endpoint.method.trim().toUpperCase()))
-  const ranked = selectRankedProbeTargets(considered, input.probePlan, { cap: input.cap, planOnly: input.planOnly })
-  return {
-    targets: ranked.targets,
-    usedPlan: ranked.usedPlan,
-    storedRows: input.endpoints.length,
-    considered: considered.length,
-    selected: ranked.targets.length,
-    cap: Math.max(1, Math.round(input.cap)),
-    skippedStored: ranked.skippedStored,
-  }
-}
-
-/** Stable metric names for probe-selection events and artifacts. */
-export function probeSelectionMetrics(selection: Pick<ProbeSelection<unknown>, 'storedRows' | 'considered' | 'selected' | 'cap'>) {
-  return {
-    probeCandidatesConsidered: selection.considered,
-    probeSelected: selection.selected,
-    probeCap: selection.cap,
-    storedRows: selection.storedRows,
-  }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Realism #4 — Tier-A code-lead dispatch priority
-//
-// The engine ranks every candidate route by static risk and then takes a bounded prefix. On a
-// 2,500-route monorepo the generic generated routes (risk 83–95) fill that prefix and the
-// hypothesis-linked white-box sinks (hand-written GET sinks score lower) never reach the harvest.
-// A code lead is a Tier-A hypothesis, not a long-tail route: it must outrank generic schema-typed
-// routes for the probe prefix. This does not widen the cap; it only orders it.
-// ---------------------------------------------------------------------------------------------
-
-/** Risk floor applied to Program-Graph code-lead routes for the engine's bounded probe prefix. */
-export const CODE_LEAD_PRIORITY_RISK = 240
-/** Concrete identifier-form read targets derived per Tier-A code-lead object route. */
-export const CODE_LEAD_IDENTIFIER_FORMS_PER_ROUTE = 2
-
 export interface CodeLeadTarget {
   origin: string
   method: string
@@ -156,80 +92,6 @@ export interface CodeLeadTarget {
   riskScore: number
   source?: string
   params: Array<{ name: string; location: string }>
-}
-
-/**
- * Raise code-lead routes above generic routes for the engine's risk-ranked probe prefix.
- * Pure: only the risk score changes, identity and params are preserved.
- */
-export function prioritizeCodeLeadTargets<T extends { riskScore: number }>(targets: readonly T[]): T[] {
-  return targets.map(target => (
-    target.riskScore >= CODE_LEAD_PRIORITY_RISK
-      ? target
-      : { ...target, riskScore: CODE_LEAD_PRIORITY_RISK }
-  ))
-}
-
-/**
- * Derive bounded, concrete read targets for a code-lead object route.
- *
- * A white-box sink route such as `GET /<svc>/invoices/:id` has no readable collection on the
- * target, so the engine's harvester has no identifier to bind an authz read to. The target's own
- * declared tenants plus the route noun give a small, deterministic set of identifier forms
- * (`<noun>-<tenant>-<n>`), and a benign read of those forms seeds the engine's per-origin id pool.
- * Derived targets are read-only, deduped against the stored surface and capped; they add no proof
- * primitive and never bypass the differential verifier.
- */
-export function deriveCodeLeadIdentifierTargets(input: {
-  targets: readonly CodeLeadTarget[]
-  /** Tenant labels declared by the run's personas (e.g. `tenant-alpha`). */
-  tenants: readonly string[]
-  existing: readonly { origin: string; method: string; pathTemplate: string }[]
-  perRoute?: number
-}): CodeLeadTarget[] {
-  const perRoute = Math.max(0, Math.min(input.perRoute ?? CODE_LEAD_IDENTIFIER_FORMS_PER_ROUTE, 4))
-  if (perRoute === 0 || input.tenants.length === 0) return []
-  const seen = new Set(input.existing.map(route =>
-    `${route.origin}|${route.method.toUpperCase()}|${route.pathTemplate}`))
-  const out: CodeLeadTarget[] = []
-  for (const target of [...input.targets].sort((a, b) =>
-    a.pathTemplate.localeCompare(b.pathTemplate) || a.method.localeCompare(b.method))) {
-    if (target.method.toUpperCase() !== 'GET') continue
-    const template = target.pathTemplate.split('?')[0] || '/'
-    if (!hasDynamicIdSegment(template)) continue
-    const forms = identifierFormsForRoute(template, input.tenants).slice(0, perRoute)
-    for (const form of forms) {
-      const pathTemplate = template.replace(
-        /(?:\/:[A-Za-z_][A-Za-z0-9_]*|\/\{[A-Za-z0-9_]+\}|\/\[[^\]]+\])/,
-        `/${encodeURIComponent(form)}`,
-      )
-      if (pathTemplate === template) continue
-      const key = `${target.origin}|GET|${pathTemplate}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      out.push({
-        origin: target.origin,
-        method: 'GET',
-        pathTemplate,
-        riskScore: CODE_LEAD_PRIORITY_RISK,
-        source: 'program_graph',
-        params: [],
-      })
-    }
-  }
-  return out
-}
-
-/** Extract declared tenant labels from persona role labels (`member (tenant-alpha)`). */
-export function tenantLabelsFromRoleLabels(roleLabels: readonly string[]): string[] {
-  const labels = new Set<string>()
-  for (const label of roleLabels) {
-    const match = /\(([^()]+)\)\s*$/.exec(label)
-    if (!match) continue
-    const tenant = match[1]!.trim()
-    if (tenant.length >= 2 && tenant.length <= 48) labels.add(tenant)
-  }
-  return [...labels].sort()
 }
 
 export const hardChainStepsCeiling = 300
@@ -846,7 +708,7 @@ const CIRCUIT_OPEN_SKILL_TAG = 'kovo:circuit_open'
 /**
  * Single authoritative predicate (`R4-H-12`): true when every declared origin of `step` is
  * unavailable (origin-quarantined and/or circuit-open). Shared across `dispatchFrontierWave`,
- * `applyCrownJewelStepBudget`, `permanentlyBlockedStepIds`, `dispatchableReadySteps`,
+ * `permanentlyBlockedStepIds`, `dispatchableReadySteps`,
  * `hasActiveInvestigationSteps`, `passOneCoverageFor`, and `reconcileUnavailableOriginSteps`.
  */
 export function isStepOriginUnavailable(
@@ -1305,8 +1167,6 @@ export function circuitBreakAction(input: {
 
 /** At most this many det_lead upgrade assignments may be in flight concurrently. */
 export const DET_LEAD_CONCURRENT_CAP = 2
-/** Maximum initial priority for generic black-box recon steps when source repos are mounted. */
-export const WHITEBOX_BLACKBOX_CAP_PRIORITY = 65
 /**
  * v7 precision guard: a `(normalizedRoute, vulnClass)` pair may be re-investigated at most this
  * many times unless new chain-primitive/parent evidence unlocks another pass. Tail-scraping the
@@ -1402,13 +1262,9 @@ export type PhaseBPressureKind =
   | 'container_spawn_error'
   | 'container_pressure'
 
-/** Parse explicit operator env override (`KOVO_PHASE_B_CONCURRENCY` or `KOVO_WORKER_CONCURRENCY`). */
+/** Explicit operator env override (`KOVO_PHASE_B_CONCURRENCY` or `KOVO_WORKER_CONCURRENCY`) via `resolveTargetLoadPolicy().lanes` (DD-05). */
 export function parseEnvPhaseBConcurrencyOverride(env: NodeJS.ProcessEnv = process.env): number | undefined {
-  const raw = env.KOVO_PHASE_B_CONCURRENCY ?? env.KOVO_WORKER_CONCURRENCY
-  if (raw === undefined || raw.trim() === '') return undefined
-  const parsed = Number(raw.trim())
-  if (!Number.isFinite(parsed) || parsed <= 0) return undefined
-  return Math.max(1, Math.min(maxWorkerConcurrency, Math.floor(parsed)))
+  return resolveTargetLoadPolicy({ env }).lanes.phaseBConcurrencyOverride ?? undefined
 }
 
 export interface PhaseBConcurrencyControllerOptions {
@@ -1901,35 +1757,6 @@ export function isWhiteBoxStep(
     || /\bwhite[- ]box dataflow slice\b/i.test(text)
     || /\bmiddleware\/rbac policy diff\b|\brbac\/middleware policy diff\b|\bmissing_guard\b/i.test(text)
     || /\bprogram[- ]graph\b/i.test(text)
-}
-
-/**
- * Remove black-box-first priority overrides when repository source is mounted (`sourceDir` /
- * `mountedRepos`): white-box steps retain full priority, while generic black-box steps are capped
- * below white-box AST/RBAC/dataflow leads (`<= WHITEBOX_BLACKBOX_CAP_PRIORITY`).
- */
-export function prioritizeMountedSourceInitialSteps<T extends {
-  title: string
-  hypothesis?: string | null
-  skills?: readonly string[]
-  dependsOnFactIds?: readonly string[]
-  priority: number
-}>(
-  steps: readonly T[],
-  options: { sourceMounted: boolean; hasWhiteBoxSteps?: boolean; whiteBoxFactIds?: ReadonlySet<string> },
-): T[] {
-  if (!options.sourceMounted) return [...steps]
-  return steps
-    .map(step => {
-      if (isWhiteBoxStep(step, options.whiteBoxFactIds)) return step
-      return {
-        ...step,
-        priority: Math.min(step.priority, WHITEBOX_BLACKBOX_CAP_PRIORITY),
-      }
-    })
-    .sort((a, b) =>
-      Number(isWhiteBoxStep(b, options.whiteBoxFactIds)) - Number(isWhiteBoxStep(a, options.whiteBoxFactIds))
-      || b.priority - a.priority)
 }
 
 /** A det_lead upgrade is identified by its title/hypothesis contract, not by numeric priority. */
@@ -2669,51 +2496,6 @@ export function derivedResult(result: { exitStatus: number; result: string; stdo
   return JSON.stringify({ exitStatus: result.exitStatus, result: (result.result || result.stdout).slice(0, 1200) })
 }
 
-export const hostTierOrder: Record<HostTier, number> = {
-  crown_jewel: 0,
-  standard: 1,
-  low_value_static: 2,
-}
-
-export function classifyHostHeuristic(asset: Candidate): ThreatModelSummary {
-  const host = new URL(asset.origin).hostname.toLowerCase()
-  const tags: string[] = []
-  let riskTier: ThreatModelSummary['riskTier'] = 'medium'
-
-  if (/(?:auth|login|sso|oauth|clerk|account|accounts|academy|id|identity)/.test(host)) { tags.push('auth'); riskTier = 'critical' }
-  if (/(?:api|graphql|trpc|gateway|backend|cloud|app|dash|admin|portal)/.test(host)) { tags.push('api'); riskTier = riskTier === 'critical' ? 'critical' : 'high' }
-  if (/(?:upload|media|file|storage|cdn|asset|bucket|blob)/.test(host)) { tags.push('upload'); riskTier = riskTier === 'medium' ? 'high' : riskTier }
-  if (/(?:billing|pay|stripe|checkout|webhook|hook)/.test(host)) { tags.push('billing'); riskTier = 'critical' }
-  if (/(?:llm|ai|chat|engine|model|prompt|agent|proxy)/.test(host)) { tags.push('llm-proxy'); riskTier = 'critical' }
-  if (/(?:dev|stage|staging|debug|test|beta|preview|sandbox|sandpack|internal|bundler)/.test(host)) { tags.push('staging-debug'); riskTier = 'high' }
-  if (asset.dnsSource?.externalAliases?.length) { tags.push('external-cname') }
-  if (/(?:blog|docs|marketing|www|status|landing|static)/.test(host) && !tags.length) { tags.push('static'); riskTier = 'low' }
-  if (!tags.length) tags.push('web')
-
-  const hostTier = classifyHostTier(asset.origin, tags)
-  if (hostTier === 'crown_jewel' && !tags.includes('crown_jewel')) tags.unshift('crown_jewel')
-  if (hostTier === 'low_value_static' && !tags.includes('low_value_static')) tags.push('low_value_static')
-
-  return {
-    origin: asset.origin,
-    riskTier,
-    surfaceTags: tags,
-    rationale: `Heuristic surface ranking for ${host} (${hostTier}; ${tags.join(', ')}).`,
-  }
-}
-
-export function computeHostTiers(
-  approvedOrigins: readonly string[],
-  threatModel?: readonly ThreatModelSummary[],
-): Record<string, HostTier> {
-  const map: Record<string, HostTier> = {}
-  for (const origin of approvedOrigins) {
-    const entry = threatModel?.find(e => e.origin === origin)
-    map[origin] = classifyHostTier(origin, entry?.surfaceTags)
-  }
-  return map
-}
-
 // ============================================================================
 // Phase-B throughput: assignment budget + provider-stall accounting
 //
@@ -3113,143 +2895,6 @@ export function summarizeTurnLatencies(samples: readonly number[], stallMs = PRO
     stallTurns: clean.filter(ms => ms > stallMs).length,
     stallMs,
   }
-}
-
-export function applyCrownJewelStepBudget<T extends { title: string; priority: number; origins: string[] }>(
-  candidates: readonly T[],
-  hostTiers: Record<string, HostTier>,
-  existingSteps: readonly Pick<ChainStep, 'title' | 'sourceOrigins' | 'status'>[],
-  maxNewSteps: number,
-  options: {
-    quarantinedOrigins?: ReadonlySet<string>
-    maxOriginShare?: number
-  } = {},
-): T[] {
-  if (maxNewSteps <= 0 || !candidates.length) return []
-  const quarantined = options.quarantinedOrigins
-  const maxOriginShare = options.maxOriginShare ?? DEFAULT_MAX_ORIGIN_SHARE
-  const hasCrownJewel = Object.entries(hostTiers).some(([origin, tier]) =>
-    tier === 'crown_jewel' && !quarantined?.has(origin))
-  const existingTitles = new Set(existingSteps.map(s => s.title.trim().toLowerCase()))
-
-  const isPureStatic = (origins: readonly string[]) =>
-    origins.length > 0 && origins.every(o => (hostTiers[o] ?? classifyHostTier(o)) === 'low_value_static')
-  const hasCrownOrigin = (origins: readonly string[]) =>
-    origins.some(o => (hostTiers[o] ?? classifyHostTier(o)) === 'crown_jewel')
-  const isQuarantined = (origins: readonly string[]) =>
-    isStepOriginUnavailable({ origins }, quarantined)
-
-  const staticStepsByOrigin = new Map<string, number>()
-  const existingNonStaticCountsByOrigin = new Map<string, number>()
-  let existingActiveSteps = 0
-  let existingStaticSteps = 0
-  let existingNonStaticTotal = 0
-  for (const step of existingSteps) {
-    if (step.status === 'canceled' || step.status === 'tainted') continue
-    existingActiveSteps += 1
-    if (isPureStatic(step.sourceOrigins)) {
-      existingStaticSteps += 1
-      for (const o of step.sourceOrigins) {
-        staticStepsByOrigin.set(o, (staticStepsByOrigin.get(o) ?? 0) + 1)
-      }
-    } else {
-      existingNonStaticTotal += 1
-      const primary = step.sourceOrigins[0]
-      if (primary && !quarantined?.has(primary)) {
-        existingNonStaticCountsByOrigin.set(primary, (existingNonStaticCountsByOrigin.get(primary) ?? 0) + 1)
-      }
-    }
-  }
-
-  const normalized = candidates
-    .map(step => (quarantined && quarantined.size > 0
-      ? { ...step, origins: step.origins.filter(o => !quarantined.has(o)) }
-      : { ...step }))
-    .filter(step =>
-      step.origins.length > 0
-      && !isQuarantined(step.origins)
-      && !existingTitles.has(step.title.trim().toLowerCase()))
-    .map(step => {
-      if (!hasCrownJewel) return { ...step }
-      if (isPureStatic(step.origins)) {
-        return { ...step, priority: Math.min(step.priority, 35) }
-      }
-      if (hasCrownOrigin(step.origins)) {
-        return { ...step, priority: Math.min(100, Math.max(75, step.priority + 10)) }
-      }
-      return { ...step }
-    })
-
-  // Sort crown-jewel first, then standard, then low-value static; tie-break by priority descending
-  normalized.sort((a, b) => {
-    const tierA = hasCrownOrigin(a.origins) ? 0 : isPureStatic(a.origins) ? 2 : 1
-    const tierB = hasCrownOrigin(b.origins) ? 0 : isPureStatic(b.origins) ? 2 : 1
-    return tierA - tierB || b.priority - a.priority
-  })
-
-  // Dedupe candidate titles before fairness selection so duplicate titles cannot distort per-origin counts.
-  const dedupedNormalized: T[] = []
-  const seenCandidateTitles = new Set(existingTitles)
-  for (const step of normalized) {
-    const key = step.title.trim().toLowerCase()
-    if (seenCandidateTitles.has(key)) continue
-    seenCandidateTitles.add(key)
-    dedupedNormalized.push(step)
-  }
-
-  if (!hasCrownJewel) {
-    return enforcePerOriginFairness(dedupedNormalized, {
-      limit: maxNewSteps,
-      maxOriginShare,
-      existingCountsByOrigin: existingNonStaticCountsByOrigin,
-      existingTotal: existingNonStaticTotal,
-      originOf: step => step.origins[0],
-      quarantinedOrigins: quarantined,
-    })
-  }
-
-  const crownOrStandardPool = dedupedNormalized.filter(s => !isPureStatic(s.origins))
-  const staticPool = dedupedNormalized.filter(s => isPureStatic(s.origins))
-
-  // Target ~80% crown-jewel/standard allocation when crown-jewel hosts are present, while enforcing
-  // soft per-origin fairness (<= 50%) among multiple live non-static origins.
-  const projectedTotal = existingActiveSteps + Math.min(maxNewSteps, dedupedNormalized.length)
-  const maxTotalStaticSteps = Math.max(1, Math.floor(projectedTotal * 0.2))
-  const crownTargetSlots = crownOrStandardPool.length > 0
-    ? Math.max(1, Math.ceil(maxNewSteps * 0.8))
-    : 0
-
-  const selected = enforcePerOriginFairness(crownOrStandardPool, {
-    limit: maxNewSteps,
-    maxOriginShare,
-    existingCountsByOrigin: existingNonStaticCountsByOrigin,
-    existingTotal: existingNonStaticTotal,
-    originOf: step => step.origins[0],
-    quarantinedOrigins: quarantined,
-  })
-  const seenTitles = new Set([...existingTitles, ...selected.map(s => s.title.trim().toLowerCase())])
-
-  let staticAdded = 0
-  for (const step of staticPool) {
-    if (selected.length >= maxNewSteps) break
-    // Cap static marketing hosts to 1 fast step per origin and <= ~20% overall share
-    if (existingStaticSteps + staticAdded >= maxTotalStaticSteps) break
-    if (step.origins.some(o => (staticStepsByOrigin.get(o) ?? 0) >= 1)) continue
-    // Ensure we don't crowd out reserved crown-jewel capacity
-    if (crownTargetSlots > 0 && selected.length < maxNewSteps && staticAdded >= Math.max(1, maxNewSteps - crownTargetSlots) && crownOrStandardPool.length >= crownTargetSlots) {
-      break
-    }
-    const key = step.title.trim().toLowerCase()
-    if (seenTitles.has(key)) continue
-    seenTitles.add(key)
-    selected.push(step)
-    staticAdded += 1
-    for (const o of step.origins) {
-      staticStepsByOrigin.set(o, (staticStepsByOrigin.get(o) ?? 0) + 1)
-    }
-  }
-
-  return selected
 }
 
 function sinkCategoryAndSkills(sinkKind: string): { category: OwaspCategory; skills: string[] } {
@@ -3692,8 +3337,6 @@ export interface RunOrchestrationState {
   prePhase0SeededSteps: Map<string, boolean>
   programGraphLeadsSeeded: Set<string>
   circuitNotified: Set<string>
-  deterministicInFlight: Set<string>
-  deterministicCompleted: Set<string>
   agenticLaneCompleted: Set<string>
   emittedSealedHandleSets: Map<string, Set<string>>
   detLeadStepKeys: Set<string>
@@ -3715,8 +3358,6 @@ export function createRunOrchestrationState(runId: string): RunOrchestrationStat
     prePhase0SeededSteps: new Map(),
     programGraphLeadsSeeded: new Set(),
     circuitNotified: new Set(),
-    deterministicInFlight: new Set(),
-    deterministicCompleted: new Set(),
     agenticLaneCompleted: new Set(),
     emittedSealedHandleSets: new Map(),
     detLeadStepKeys: new Set(),

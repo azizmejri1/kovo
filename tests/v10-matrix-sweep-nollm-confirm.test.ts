@@ -10,8 +10,8 @@
  *   3. Full `runV10MatrixSweepNoLlm` runs with `profiles: []` (no LLM configured!), persists
  *      confirmed findings with valid `ReplaySpec` + `AgentScriptProofRecord` passing
  *      `storage.assertConfirmationEvidence(...)`, and records `0` findings on the clean twin.
- *   4. Opt-out guard (flag is default-ON): `runV10MatrixNoLlmCutover` is a no-op when `KOVO_V10_MATRIX_SWEEP` is
- *      `0|false|off`, and `runV10MatrixSweepNoLlm` fails closed when the flag is explicitly off.
+ *   4. Sole `--no-llm` path: the legacy deterministic floor lane is retired, so `KOVO_V10_MATRIX_SWEEP=0|false|off`
+ *      never turns `--no-llm` into a no-op; `runV10MatrixNoLlmCutover` still sweeps and confirms under an opt-out.
  *   5. Agentic `runOption7V9Engine` confirms deterministic matrix anomalies directly, removes them
  *      from `remainingLeads`, exposes the extended `toolCounts` keys, and emits aggregate
  *      `matrixSweep` / `leadMarket` / `spendController` counts on `v9.option7.completed`.
@@ -42,12 +42,12 @@ import {
   runOption7V9Engine,
   WireTemplateCatalog,
   type MatrixSweepTransport,
-} from '../src/server/v9/index.ts'
-import { runOption7MatrixSweepPipeline } from '../src/server/v9/matrix-sweep-confirm.ts'
-import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/v9/matrix-sweep-confirm-helpers.ts'
-import { buildNextActionHeaders } from '../src/server/v9/matrix-sweep-protocol-slots.ts'
+} from '../src/server/engine/index.ts'
+import { runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
+import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/engine/matrix-sweep-confirm-helpers.ts'
+import { buildNextActionHeaders } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
 import type { MatrixTenancyCorroborationOutcome, MatrixTenancyCorroborationRequest } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
   { id: 'org_a_owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: false },
@@ -296,7 +296,7 @@ test('confirmMatrixSweepAnomalies: confirms cross-tenant read, write, and intra-
   assert.equal(cleanConfirm.confirmed.length, 0, `clean twin must yield 0 confirmed findings, got ${JSON.stringify(cleanConfirm.confirmed.map(c => c.title))}`)
 })
 
-test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Store at $0 LLM (profiles=[]) and 0 FPs on clean twin', async t => {
+test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Store at $0 LLM (profiles=[]) and 0 FPs on clean twin; KOVO_V10_MATRIX_SWEEP=0 never disables --no-llm', async t => {
   const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
   process.env.KOVO_ALLOW_LOCAL_LAB = '1'
   t.after(() => {
@@ -304,9 +304,11 @@ test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Sto
     else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
   })
 
-  for (const mode of ['vulnerable', 'clean'] as const) {
+  // `cutover-opt-out` drives the production `--no-llm` entry point with the flag explicitly off: the matrix sweep is
+  // the sole `--no-llm` path, so the opt-out must NOT turn the run into a silent no-op.
+  for (const [mode, entry] of [['vulnerable', 'runner'], ['clean', 'runner'], ['vulnerable', 'cutover-opt-out']] as const) {
     const srv = await startMultiMechanismTwin(t, mode)
-    const dir = mkdtempSync(join(tmpdir(), `kovo-mxs-nollm-${mode}-`))
+    const dir = mkdtempSync(join(tmpdir(), `kovo-mxs-nollm-${mode}-${entry}-`))
     t.after(() => { rmSync(dir, { recursive: true, force: true }) })
     const storage = new Store(dir)
     t.after(() => storage.close())
@@ -340,22 +342,34 @@ test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Sto
     const { cpSync } = await import('node:fs')
     cpSync(repoSource, repoMount, { recursive: true })
 
-    const summary = await runV10MatrixSweepNoLlm(
-      {
-        storage, broker, personaAuth, canaryBroker,
-        maxDurationMs: 30_000, profiles: [], signal: new AbortController().signal,
-        permitted: () => true,
-      },
-      approved,
-      { [KOVO_V10_MATRIX_SWEEP_ENV]: '1', KOVO_V10_POLICY_LEADS: '1' },
-    )
+    const host = {
+      storage, broker, personaAuth, canaryBroker,
+      maxDurationMs: 30_000, profiles: [], signal: new AbortController().signal,
+      permitted: () => true,
+    }
+    let confirmedPersisted: number
+    if (entry === 'runner') {
+      const summary = await runV10MatrixSweepNoLlm(host, approved, { KOVO_V10_POLICY_LEADS: '1' })
+      confirmedPersisted = summary.confirmedPersisted
+    } else {
+      const prevFlag = process.env[KOVO_V10_MATRIX_SWEEP_ENV], prevPolicy = process.env.KOVO_V10_POLICY_LEADS
+      process.env[KOVO_V10_MATRIX_SWEEP_ENV] = '0'
+      process.env.KOVO_V10_POLICY_LEADS = '1'
+      try { await runV10MatrixNoLlmCutover(host, approved) } finally {
+        if (prevFlag === undefined) delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
+        else process.env[KOVO_V10_MATRIX_SWEEP_ENV] = prevFlag
+        if (prevPolicy === undefined) delete process.env.KOVO_V10_POLICY_LEADS
+        else process.env.KOVO_V10_POLICY_LEADS = prevPolicy
+      }
+      confirmedPersisted = storage.queryFindings(approved.id).filter(f => f.status === 'confirmed').length
+    }
 
     const finalRun = storage.run(approved.id)
     assert.equal(finalRun.status, 'complete')
     const findings = storage.queryFindings(approved.id)
     if (mode === 'vulnerable') {
-      assert.ok(summary.confirmedPersisted >= 2, `expected >= 2 confirmed findings at $0 LLM, got ${summary.confirmedPersisted}`)
-      assert.equal(findings.length, summary.confirmedPersisted)
+      assert.ok(confirmedPersisted >= 2, `expected >= 2 confirmed findings at $0 LLM via ${entry}, got ${confirmedPersisted}`)
+      assert.equal(findings.length, confirmedPersisted)
       for (const f of findings) {
         assert.equal(f.status, 'confirmed')
         assert.equal(f.verificationTier, 'runtime_confirmed')
@@ -366,27 +380,9 @@ test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Sto
         assert.equal(ev.backed, true)
       }
     } else {
-      assert.equal(summary.confirmedPersisted, 0, 'clean twin must persist 0 findings')
+      assert.equal(confirmedPersisted, 0, 'clean twin must persist 0 findings')
       assert.equal(findings.length, 0, 'clean twin must have 0 findings in Store')
     }
-  }
-})
-
-test('opt-out guard: runV10MatrixSweepNoLlm fails closed and runV10MatrixNoLlmCutover is a no-op when flag is explicitly 0/false/off', async () => {
-  const prev = process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-  process.env[KOVO_V10_MATRIX_SWEEP_ENV] = 'off'
-  try {
-    for (const optOut of ['0', 'false', 'off']) {
-      await assert.rejects(
-        runV10MatrixSweepNoLlm({} as never, {} as never, { [KOVO_V10_MATRIX_SWEEP_ENV]: optOut }),
-        /KOVO_V10_MATRIX_SWEEP=1/,
-      )
-    }
-    // runV10MatrixNoLlmCutover must return immediately without touching host when flag is off.
-    await runV10MatrixNoLlmCutover({} as never, {} as never)
-  } finally {
-    if (prev === undefined) delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-    else process.env[KOVO_V10_MATRIX_SWEEP_ENV] = prev
   }
 })
 

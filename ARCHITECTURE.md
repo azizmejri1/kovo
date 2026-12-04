@@ -124,7 +124,7 @@ flowchart TD
   P0["Phase 0 Recon<br/>phase0-recon.ts, exec-recon-planner.ts"] --> PA
   subgraph PA["Phase A (blocking, budget-capped)"]
     SNAP["StaticWorkspaceSnapshot<br/>(one walk, zero model turns)"] --> CA["code_audit<br/>semantic-audit, program-graph,<br/>invariant-synthesizer"]
-    SNAP --> FL["Deterministic floor<br/>exec-floor-lane.ts + deterministic-engine.ts"]
+    SNAP --> FL["--no-llm: Recall v10 matrix sweep<br/>v9-cutover-helper.ts + engine/matrix-sweep.ts"]
   end
   PA --> PB
   subgraph PB["Phase B (dynamic scheduler)"]
@@ -151,9 +151,10 @@ patterns, JS request shapes, tRPC procedures, OpenAPI/GraphQL specs and manifest
   The model spends zero turns on enumerating files.
 - The v8 Source-First Code Audit lane (`code_audit` suspects promoted into dispatchable leads) was deleted
   in Kill-v8 Stage 2; white-box source reasoning now happens inside the pure-v9 Option 7 engine.
-- `ExecFloorLane` runs the deterministic floor (`deterministic-engine.ts`, `floor-recipe-engine.ts`)
-  with no model. This is the `Execution --no-llm` product floor, and every agentic claim is
-  reported as an increment over it.
+- `--no-llm` (`Execution` `deterministicOnly`) runs the `$0`-LLM Recall v10 matrix sweep
+  (`runV10MatrixNoLlmCutover` in `v9-cutover-helper.ts`) with no model; it is the sole `--no-llm` path and the
+  product floor every agentic claim is reported against. The legacy `ExecFloorLane` / `runThreatModel` floor lane
+  was deleted in Tier-B PR-N3; `verify/floor/*` stays only to retest already-stored floor findings.
 
 **Phase B: dynamic multi-hop scheduler.** `FrontierWaveController` (`exec-dispatch.ts`) drives the
 pure primitives in `frontier-scheduler.ts`:
@@ -163,7 +164,7 @@ pure primitives in `frontier-scheduler.ts`:
 - 2-strike dead-end pruning and negative-edge memoization (target: ≤5% re-probe waste).
 
 > **Kill-v8 Stage 2:** the v8 Phase-B dispatch loop, chain planner, World-Graph planner rounds and specialist
-> worker loop were deleted; pure v9 Option 7 (`src/server/v9/`) owns every live run and `--no-llm` keeps the
+> worker loop were deleted; pure v9 Option 7 (`src/server/engine/`) owns every live run and `--no-llm` keeps the
 > deterministic floor. The remaining Phase-B primitives below are retained for the floor and Stage-3 cleanup.
 
 Typed `ChainHop` artifacts (`extractChainHops`) are mirrored into `CapabilityLedger`. When a specialist reaches its wall-clock
@@ -210,8 +211,7 @@ slices only (see `AGENTS.md`).
 | File | LOC | Role | Key symbols |
 |---|---:|---|---|
 | `src/server/execution.ts` | 4363 | Run lifecycle, phase sequencing, budgets, finalize | `Execution`, `execution`, `ExecutionCheckpoint`, `resolvePhaseAFloorWallClockMs` |
-| `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `planMultiTrialExpansion`, `selectProbeCandidates`, `resolvePhaseRequestBudgets`, `formatHopCheckpointForAssignment` |
-| `src/server/exec-floor-lane.ts` | 1383 | Phase A deterministic floor lane | `ExecFloorLane`, `ExecFloorLaneHost` |
+| `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `planMultiTrialExpansion`, `resolvePhaseRequestBudgets`, `formatHopCheckpointForAssignment` |
 | `src/server/exec-worker-runner.ts` | 50 | Terminal assignment handoff + persona-clone disposal (v5–v8 worker plumbing deleted in KILL-DEAD-ENGINE Tier A) | `ExecWorkerRunner`, `ExecWorkerHost` |
 | `src/server/exec-verify.ts` | 2769 | Bridges agent submissions to the proof kernel | `ExecVerifier`, `runAgentScriptProof`, `syncVerifyArtifactsToLedger`, `extractAgentProofTarget` |
 | `src/server/exec-recon-planner.ts` | 3730 | Phase 0 → lane/step planning, hop-checkpoint parsing | — |
@@ -225,11 +225,9 @@ slices only (see `AGENTS.md`).
 ```mermaid
 flowchart TD
   execution --> exec-worker-runner
-  execution --> exec-floor-lane
   execution --> exec-verify
   execution --> exec-dispatch
   execution --> exec-recon-planner
-  exec-floor-lane --> exec-dispatch
   exec-dispatch --> agent-session
   exec-dispatch --> frontier-scheduler
   exec-dispatch --> graph-coordinator
@@ -245,7 +243,7 @@ flowchart TD
 ```
 
 **Opinion.** `execution.ts` should own *sequencing and budgets* only. The `exec-*` split exists so that
-policy (`exec-dispatch`), lanes (`exec-floor-lane`), worker plumbing (`exec-worker-runner`) and the proof bridge
+policy (`exec-dispatch`), worker plumbing (`exec-worker-runner`) and the proof bridge
 (`exec-verify`) can be tested and owned separately. `frontier-scheduler.ts` is deliberately pure
 (it imports only `capability-ledger` types), so the scheduling math can be unit-tested deterministically.
 
@@ -436,14 +434,14 @@ Each row: the invariant, where it is enforced, and the failure it prevents.
 | Debt | Current state | Why it matters | Direction |
 |---|---|---|---|
 | **Dual receipt primitives** | `proof-receipt.ts` (1759 LOC, single-finding `ProofReceipt`) sits next to `composite-receipt.ts` (748 LOC). `singleReceiptToComposite` bridges them, and `composite-receipt` imports `proof-receipt` | Two confirmation vocabularies, and two places to get a rule subtly wrong | Make `CompositeProofReceipt` (hop count 1) the only primitive. Keep `verifyReceipt` as a thin adapter, then delete it |
-| **Legacy `DeclarativeReplaySpec` / `proof-tools.ts`** | `src/replay-spec.ts` (900) + `proof-tools.ts` (1319) are still referenced across `exec-*`, `agent-*` and `deterministic-engine.ts`. `assertNotRecipeWiredLegacyCall` guards recipe-wired classes | A second, less expressive proof path the model can fall back to | Route all agentic proofs through `kovo_verify` scripts. Keep declarative specs only as a floor-internal format, then retire |
+| **Legacy `DeclarativeReplaySpec` / `proof-tools.ts`** | `src/replay-spec.ts` (900) + `proof-tools.ts` (1319) are still referenced across `exec-*` and `agent-*` (the `deterministic-engine.ts` floor loop was retired in Tier-B PR-N4). `assertNotRecipeWiredLegacyCall` (recipe-wired class guard) is unit-tested only since that retirement | A second, less expressive proof path the model can fall back to | Route all agentic proofs through `kovo_verify` scripts. Keep declarative specs only as a floor-internal format, then retire |
 | **Python SDK** | `kovo_verify.py` (796) still in tree, and the `verify-prove-handlers.ts` header still names it | Parity tax on every new op | Delete it once the TS-only migration lands. No host change is needed |
 | **`verify-rpc.ts` size** | Still 2299 LOC after the 4-way split. It owns transport, injection, capability/crypto/async ops and composite verify | The trust boundary is the code we most want to be small and auditable | Extract capability/crypto/async handlers behind a `ProveHandlerHost`-style seam |
 | **`oracle-invariants` ↔ `v8-oracle-families` cycle** | A barrel re-export at the bottom of `oracle-invariants.ts` (~L2950) plus a value import back from `v8-oracle-families.ts` | ESM tolerates it, but load order becomes significant, and it is the one runtime cycle in the kernel | Move `ROLE_RANK` / `normalizeRole` into a pure `oracle-roles` leaf, or drop the barrel re-export |
 | **Static concurrency** | Worker concurrency is configured, not adaptive. The model gate in `benchmark-agentic-matrix.ts` has 429 AIMD, but the product scheduler doesn't | Under-uses headroom on fast providers, thrashes on slow ones | Dynamic AIMD on provider stall/429 signals inside `exec-dispatch` |
 | **`WarmWorkerPool` reuse** | Exists (`worker-backend.ts` ~L998). Reuse hit rate is reported in Phase B telemetry | Container cold-start is a large share of short assignments | Raise the hit rate (pre-warm per wave width) without sharing state across assignments |
 | **Phase A / Phase B overlap** | Phase A is blocking by design, to protect the floor and budget accounting | Wall-clock is idle for agents during the floor | Start Wave 1 on Phase-A-independent leads while keeping split request budgets |
-| **God-modules** | `execution.ts` 4.4k, `phase0-recon.ts` 5.8k, `deterministic-engine.ts` 5.6k, `broker.ts` 4.0k | Review cost. Merge conflicts across streams | Continue the `exec-*` / `store-*` / `verify-*` decomposition pattern: leaf-first, acyclic, one owner per file |
+| **God-modules** | `execution.ts` 4.4k, `phase0-recon.ts` 5.8k, `broker.ts` 4.0k | Review cost. Merge conflicts across streams | Continue the `exec-*` / `store-*` / `verify-*` decomposition pattern: leaf-first, acyclic, one owner per file |
 
 **Rule of thumb for new work.** New capability lands in `src/server/` and is scored through the real `Execution` path
 (`--no-llm` floor *and* agentic, dev *and* salted held-out). It confirms only through the host kernel.

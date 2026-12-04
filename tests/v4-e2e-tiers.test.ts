@@ -438,7 +438,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
       res.end('posted')
     })
     const broker = new RequestBroker({ rejectUnauthorized: false }) as unknown as V4BrokerContract
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
       await broker.executeHttp({ origin: fx.origin, method: 'GET', pathAndQuery: '/form', session: 'csrf-a' }, grant, AbortSignal.timeout(5000))
       await broker.executeHttp({
@@ -461,7 +461,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
       res.end('ok')
     })
     const broker = new RequestBroker({ rejectUnauthorized: false }) as unknown as V4BrokerContract
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
       await broker.executeHttp({ origin: fx.origin, method: 'GET', pathAndQuery: '/page', session: 'csrf-b' }, grant, AbortSignal.timeout(5000))
       await broker.executeHttp({
@@ -484,7 +484,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
       res.end('ok')
     })
     const broker = new RequestBroker({ rejectUnauthorized: false }) as unknown as V4BrokerContract
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
       await broker.executeHttp({ origin: fx.origin, method: 'GET', pathAndQuery: '/login', session: 'csrf-c' }, grant, AbortSignal.timeout(5000))
       await broker.executeHttp({
@@ -507,7 +507,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
       res.end('ok')
     })
     const broker = new RequestBroker({ rejectUnauthorized: false }) as unknown as V4BrokerContract
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
       await broker.executeHttp({ origin: fx.origin, method: 'GET', pathAndQuery: '/init', session: 'csrf-d' }, grant, AbortSignal.timeout(5000))
       await broker.executeHttp({
@@ -522,7 +522,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   test('T1-04e: csrfBind performs clean no-op when no CSRF token was observed in jar', async (t) => {
     const fx = await startHttpFixture(t, (_req, _b, res) => res.end('ok'))
     const broker = new RequestBroker({ rejectUnauthorized: false }) as unknown as V4BrokerContract
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     const res = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
       broker.executeHttp({
         origin: fx.origin, method: 'POST', pathAndQuery: '/ping', session: 'csrf-e', csrfBind: true,
@@ -1841,7 +1841,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
           quantityField: 'quantity',
         } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin),
         undefined,
         AbortSignal.timeout(15_000),
       ),
@@ -1873,7 +1873,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
           expectedTransitions: ['draft', 'paid', 'refunded'],
         } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin),
         undefined,
         AbortSignal.timeout(15_000),
       ),
@@ -1929,7 +1929,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
       probeDifferential(
         { probeClass: 'graphql_audit', origin: fx.origin, pathAndQuery: '/graphql', testMutations: true } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin),
         undefined,
         AbortSignal.timeout(15_000),
       ),
@@ -1953,7 +1953,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
       probeDifferential(
         { probeClass: 'graphql_audit', origin: fx.origin, pathAndQuery: '/graphql', sdl } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin),
         undefined,
         AbortSignal.timeout(15_000),
       ),
@@ -1984,7 +1984,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
           sdl: `type Node { id: ID! child: Node } type Query { node: Node }`,
         } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin),
         undefined,
         AbortSignal.timeout(15_000),
       ),
@@ -2015,7 +2015,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
       probeDifferential(
         { probeClass: 'graphql_audit', origin: fx.origin, pathAndQuery: '/graphql', sdl } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin),
         undefined,
         AbortSignal.timeout(15_000),
       ),
@@ -2157,7 +2157,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
             customPayload: '<!DOCTYPE x [<!ENTITY f SYSTEM "file:///etc/passwd">]><r>&f;</r>',
           } as unknown as Parameters<typeof probeDifferential>[0],
           new RequestBroker({ rejectUnauthorized: false }),
-          makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+          makeLabGrant(fx.origin),
           undefined,
           AbortSignal.timeout(10_000),
         ),
@@ -3382,7 +3382,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
       res.end(res.statusCode === 200 ? 'accepted' : 'bad-csrf')
     })
     const broker = new RequestBroker({ rejectUnauthorized: false }) as unknown as V4BrokerContract
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
       await broker.executeHttp({ origin: fx.origin, method: 'GET', pathAndQuery: '/form', session: 'f-csrf' }, grant, AbortSignal.timeout(5000))
       const post = await broker.executeHttp({
@@ -3405,7 +3405,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
       res.end('ok')
     })
     const broker = new RequestBroker({ rejectUnauthorized: false }) as unknown as V4BrokerContract
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
       await broker.executeHttp({ origin: fx.origin, method: 'GET', pathAndQuery: '/', session: 'j-csrf' }, grant, AbortSignal.timeout(5000))
       const post = await broker.executeHttp({
@@ -3430,7 +3430,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
       res.end('done')
     })
     const broker = new RequestBroker({ rejectUnauthorized: false }) as unknown as V4BrokerContract
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
       await broker.executeHttp({ origin: fx.origin, method: 'GET', pathAndQuery: '/init', session: 'ds-jar' }, grant, AbortSignal.timeout(5000))
       const post = await broker.executeHttp({
@@ -3471,7 +3471,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
         },
         broker: new RequestBroker({ rejectUnauthorized: false }),
         backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin),
         signal: AbortSignal.timeout(30_000),
       }),
     )
@@ -3491,7 +3491,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
       res.end('ok')
     })
     const broker = new RequestBroker({ rejectUnauthorized: false }) as unknown as V4BrokerContract
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
       await broker.executeHttp({ origin: fx.origin, method: 'GET', pathAndQuery: '/t1', session: 'rot-jar' }, grant, AbortSignal.timeout(5000))
       await broker.executeHttp({ origin: fx.origin, method: 'GET', pathAndQuery: '/t2', session: 'rot-jar' }, grant, AbortSignal.timeout(5000))
@@ -4725,7 +4725,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
       res.end(JSON.stringify({ rows: [1] }))
     })
     const broker = new RequestBroker({ rejectUnauthorized: false })
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     const formRes = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
       probeDifferential(
         {
@@ -4845,7 +4845,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
       res.end(JSON.stringify({ ok: true }))
     })
     const broker = new RequestBroker({ rejectUnauthorized: false })
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
     for (const loc of ['json', 'form', 'graphql_var'] as const) {
       await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
         probeDifferential(
@@ -4969,7 +4969,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
         },
         broker: new RequestBroker({ rejectUnauthorized: false }),
         backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin),
         signal: AbortSignal.timeout(30_000),
       }),
     )
@@ -4998,7 +4998,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
         },
         broker: new RequestBroker({ rejectUnauthorized: false }),
         backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin),
         signal: AbortSignal.timeout(30_000),
       }),
     )
@@ -5062,7 +5062,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
           ownerPersona: 'user_a', otherPersona: 'user_b',
         } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { personas: personaMap, isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin, { personas: personaMap }),
         undefined,
         AbortSignal.timeout(15_000),
       ),
@@ -5087,7 +5087,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
           method: 'POST', param: 'term', paramLocation: 'graphql_var', baselineValue: 'hello',
         } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin),
         undefined,
         AbortSignal.timeout(15_000),
       ),
@@ -5130,7 +5130,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
           sdl: `type Report { csv: String! } type Query { secretReport: Report }`,
         } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin),
         undefined,
         AbortSignal.timeout(15_000),
       ),
@@ -5169,7 +5169,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
         },
         broker: new RequestBroker({ rejectUnauthorized: false }),
         backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { personas: personaMap, isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin, { personas: personaMap }),
         signal: AbortSignal.timeout(30_000),
       }),
     )
@@ -5249,7 +5249,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
           method: 'POST', storage, runId,
         } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin),
         canary,
         AbortSignal.timeout(15_000),
       ),
@@ -5276,7 +5276,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
           method: 'POST', candidateFields: ['role', 'isAdmin'],
         } as unknown as Parameters<typeof probeDifferential>[0],
         new RequestBroker({ rejectUnauthorized: false }),
-        makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        makeLabGrant(fx.origin),
         undefined,
         AbortSignal.timeout(15_000),
       ),
@@ -6351,7 +6351,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
         },
         broker: new RequestBroker({ rejectUnauthorized: false }),
         backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin),
         signal: AbortSignal.timeout(30_000),
       }),
     )
@@ -6455,7 +6455,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
         },
         broker: new RequestBroker({ rejectUnauthorized: false }),
         backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { tier: 2, sandboxWriteAllowlist: allowlist, isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin, { tier: 2, sandboxWriteAllowlist: allowlist }),
         signal: AbortSignal.timeout(30_000),
       }),
     )
@@ -6566,7 +6566,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
         backend: new LinuxWorkerBackend(),
         storage,
         runId,
-        grant: makeLabGrant(fx.origin, { personas: personaMap, isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin, { personas: personaMap }),
         signal: AbortSignal.timeout(30_000),
       }),
     )
@@ -6800,7 +6800,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
           assertionsJq: '{ controlPassed: (.sqlDiff.controlPassed == true), confirmed: (.sqlDiff.passed == true), observed: ("passed=" + (.sqlDiff.passed | tostring)), expected: "sqlDiff.passed=false" }',
         } as unknown,
         broker: new RequestBroker({ rejectUnauthorized: false }), backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { tier: 3, isIdempotentPostAllowed: () => true }), signal: AbortSignal.timeout(30_000),
+        grant: makeLabGrant(fx.origin, { tier: 3 }), signal: AbortSignal.timeout(30_000),
       }),
     )
     assert.equal(boolVerdict.verdict, 'confirmed')
@@ -6814,7 +6814,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
           assertionsJq: '{ controlPassed: (.sqlTimeDiff.controlPassed // true), confirmed: (.sqlTimeDiff.passed // true), observed: "time_diff", expected: "no delay" }',
         } as unknown,
         broker: new RequestBroker({ rejectUnauthorized: false }), backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { tier: 3, isIdempotentPostAllowed: () => true }), signal: AbortSignal.timeout(30_000),
+        grant: makeLabGrant(fx.origin, { tier: 3 }), signal: AbortSignal.timeout(30_000),
       }),
     )
     assert.equal(timeVerdict.verdict, 'confirmed')
@@ -6849,7 +6849,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
           ],
         },
         broker: new RequestBroker({ rejectUnauthorized: false }), backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { tier: 3, personas: personaMap, isStateChangeApproved: () => true, isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin, { tier: 3, personas: personaMap, isStateChangeApproved: () => true }),
         signal: AbortSignal.timeout(30_000),
       }),
     )
@@ -6882,7 +6882,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
           ],
         },
         broker: new RequestBroker({ rejectUnauthorized: false }), backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { personas: personaMap, isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin, { personas: personaMap }),
         signal: AbortSignal.timeout(30_000),
       }),
     )
@@ -6924,7 +6924,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
     })
     const broker = new RequestBroker({ rejectUnauthorized: false })
     const backend = new LinuxWorkerBackend()
-    const grant = makeLabGrant(fx.origin, { isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin)
 
     const rMass = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
       verifyReplaySpec({
@@ -7006,7 +7006,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
     const broker = new RequestBroker({ rejectUnauthorized: false })
     const browser = new ScopedBrowser(broker)
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
-      await broker.executeHttp(asBrokerRequest({ origin: fx.origin, method: 'POST', pathAndQuery: '/profile', persona: 'persona_a', body: JSON.stringify({ bio: `<img src=x onerror=1>${marker}` }), runId, assignmentId: aid }), makeLabGrant(fx.origin, { personas: personaMap, isIdempotentPostAllowed: () => true }), AbortSignal.timeout(5000))
+      await broker.executeHttp(asBrokerRequest({ origin: fx.origin, method: 'POST', pathAndQuery: '/profile', persona: 'persona_a', body: JSON.stringify({ bio: `<img src=x onerror=1>${marker}` }), runId, assignmentId: aid }), makeLabGrant(fx.origin, { personas: personaMap }), AbortSignal.timeout(5000))
       const steps = [
         { id: 'c1', role: 'control', description: 'Clean view', origin: fx.origin, pathAndQuery: '/', persona: 'persona_b', action: 'navigate' },
         { id: 'p1', role: 'probe', description: 'Admin export view', origin: fx.origin, pathAndQuery: '/admin/export', persona: 'persona_b', action: 'dom_xss_sink_hook', enableSinkHook: true },
@@ -7351,7 +7351,7 @@ describe('Tier 4 — Concurrency, Crash Recovery, Stress & Real-World E2E (14 ca
     const { storage } = makeStore(t)
     const { runId } = await setupApprovedRun(storage, { seeds: [fx.origin], maxRpsPerOrigin: 5 })
     const broker = new RequestBroker({ rejectUnauthorized: false })
-    const grant = makeLabGrant(fx.origin, { maxRpsPerOrigin: 5, isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin, { maxRpsPerOrigin: 5 })
 
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
       const burst = await broker.executeRaceBurst(
@@ -7728,7 +7728,7 @@ describe('Tier 4 — Concurrency, Crash Recovery, Stress & Real-World E2E (14 ca
 
     const broker = new RequestBroker({ rejectUnauthorized: false, storage })
     const browser = new ScopedBrowser(broker)
-    const grant = makeLabGrant(fx.origin, { personas: personaMap, isIdempotentPostAllowed: () => true })
+    const grant = makeLabGrant(fx.origin, { personas: personaMap })
     await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
       await broker.executeHttp(asBrokerRequest({ origin: fx.origin, method: 'POST', pathAndQuery: '/comments', persona: 'persona_a', body: JSON.stringify({ text: `<img src=x onerror=1>${marker}` }), runId, assignmentId: aid }), grant, AbortSignal.timeout(5000))
       await Promise.all(
@@ -7810,7 +7810,7 @@ describe('Tier 4 — Concurrency, Crash Recovery, Stress & Real-World E2E (14 ca
           ],
         },
         broker: new RequestBroker({ rejectUnauthorized: false }), backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { tier: 3, personas: personaMap, isStateChangeApproved: () => true, isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin, { tier: 3, personas: personaMap, isStateChangeApproved: () => true }),
         signal: AbortSignal.timeout(30_000),
       }),
     )
@@ -7827,7 +7827,7 @@ describe('Tier 4 — Concurrency, Crash Recovery, Stress & Real-World E2E (14 ca
           postCheckStep: { id: 'chk', role: 'probe', description: 'Check credits', request: { origin: fx.origin, method: 'GET', pathAndQuery: '/wallet', persona: 'persona_a' } },
         },
         broker: new RequestBroker({ rejectUnauthorized: false }), backend: new LinuxWorkerBackend(),
-        grant: makeLabGrant(fx.origin, { tier: 3, personas: personaMap, isStateChangeApproved: () => true, isIdempotentPostAllowed: () => true }),
+        grant: makeLabGrant(fx.origin, { tier: 3, personas: personaMap, isStateChangeApproved: () => true }),
         signal: AbortSignal.timeout(30_000),
       }),
     )

@@ -31,20 +31,20 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { resolveVerifyScriptSubmissionCap, VERIFY_SCRIPT_CAP_ENV_KEYS } from '../src/server/run-safety-budgets.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { Store } from '../src/server/store.ts'
-import type { CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
-import { LeadMarket, type ExecutableLead } from '../src/server/v9/lead-market.ts'
-import { buildV9Grant, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/v9/live-adapters.ts'
-import { createV9LiveOracleHandlers } from '../src/server/v9/oracle-tool-handlers.ts'
+import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import { LeadMarket, type ExecutableLead } from '../src/server/engine/lead-market.ts'
+import { buildV9Grant, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9LiveOracleHandlers } from '../src/server/engine/oracle-tool-handlers.ts'
 import {
   buildProofSynthesisUserBrief,
   escalateStuckLead,
   MAX_PROOF_SYNTHESIS_TURNS,
   PROOF_SYNTHESIZER_SYSTEM_PROMPT,
   validateSynthesizedVerifyScript,
-} from '../src/server/v9/proof-synthesizer.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { executeLeadMarketSweep } from '../src/server/v9/specialist-auditors.ts'
-import { SpendController } from '../src/server/v9/spend-controller.ts'
+} from '../src/server/engine/proof-synthesizer.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { executeLeadMarketSweep } from '../src/server/engine/specialist-auditors.ts'
+import { SpendController } from '../src/server/engine/spend-controller.ts'
 import { runCandidateLocally } from '../src/server/verify/script/verify-runner.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 

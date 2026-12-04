@@ -1,14 +1,7 @@
-/**
- * Grey-box behavioral dossier and typed terminal outcome suite.
- *
- * Consolidates former per-ticket files (Stage-1 active behavioral recon dossier for grey-box runs,
- * CQ-5 typed terminal outcomes and loss accounting with frontier dead-end suppression).
- * Each former file lives in its own `describe` block with its original cases and assertions unchanged.
- */
 
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { type BrokerExchangeResult, type BrokerHttpRequest, type Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { type BrokerExchangeResult, type BrokerHttpRequest, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   BEHAV_DOSSIER_PROMPT_MAX_BYTES,
   type BehavioralDossierPersonaInput,
@@ -25,25 +18,18 @@ import {
   productAttributionBuckets,
   type ProductEventRecord,
 } from '../benchmarks/realistic-bench/grader/attribution.ts'
-import {
-  computeFloorClassQuotas,
-  type EngineEndpoint,
-  FLOOR_INTENT_PRIORITY,
-  runDeterministicEngine,
-  UNIFIED_FLOOR_CLASS_QUOTAS,
-} from '../src/server/discovery/detectors/deterministic-engine.ts'
+
 import {
   classifyWorkerErrorToStepStatus,
   dispatchableReadySteps,
   isTerminalChainStepStatus,
   permanentlyBlockedStepIds,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import type { ExecFloorLane } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
 import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution } from '../src/server/execution.ts'
 import { chainStepRetryableStatuses, chainStepTerminalStatuses } from '../src/server/storage/schema.ts'
 import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
@@ -703,7 +689,6 @@ describe('CQ-5 typed terminal outcomes and frontier dead-end suppression', () =>
   function internals(engine: Execution) {
     return engine as unknown as {
       reconPlanner: ExecReconPlanner
-      floorLane: ExecFloorLane
     }
   }
   // ============================================================================
@@ -765,87 +750,6 @@ describe('CQ-5 typed terminal outcomes and frontier dead-end suppression', () =>
       preconditionCapIds: ['cap:seed_pruned'],
     })
     assert.equal(suppressed.admitted, false, 'FrontierWaveController must suppress dead-end negative-edge branches')
-  })
-  // ============================================================================
-  // 6. Unified floor quota table, sqli-last ordering, byClassUnprobed & det_lead tail
-  // ============================================================================
-  test('CQ-5.4: floor quotas use single unified table (sqli last), emit byClassUnprobed + cappedOut, and persist det_lead tail', async t => {
-    // Verify SQLi stays strictly last for 5xx circuit-breaker safety
-    const sqliPriority = FLOOR_INTENT_PRIORITY.sqli
-    assert.ok(typeof sqliPriority === 'number')
-    for (const [cls, prio] of Object.entries(FLOOR_INTENT_PRIORITY)) {
-      if (cls === 'sqli') continue
-      assert.ok(prio > sqliPriority, `class ${cls} (${prio}) must outrank sqli (${sqliPriority}) for 5xx breaker safety`)
-    }
-    // Verify unified quota table has no split between formation and runtime execution
-    const deep = computeFloorClassQuotas({ maxRequests: 1000, maxHypotheses: 90, breadthFirst: false })
-    assert.ok(deep.quotas.xxe >= UNIFIED_FLOOR_CLASS_QUOTAS.xxe)
-    assert.ok(deep.quotas.race >= UNIFIED_FLOOR_CLASS_QUOTAS.race)
-    assert.ok(deep.quotas.ssrf >= UNIFIED_FLOOR_CLASS_QUOTAS.ssrf)
-    assert.ok(deep.quotas.auth_protocol >= UNIFIED_FLOOR_CLASS_QUOTAS.auth_protocol)
-    // Run deterministic engine with a tiny request budget so remaining hypotheses hit budget/cap tail
-    const endpoints: EngineEndpoint[] = [
-      {
-        id: 'ep-1', origin: ORIGIN, method: 'GET', pathTemplate: '/api/v1/search',
-        params: [{ name: 'q', location: 'query' }, { name: 'sort', location: 'query' }],
-        riskScore: 85, source: 'crawl',
-      },
-      {
-        id: 'ep-2', origin: ORIGIN, method: 'GET', pathTemplate: '/api/v1/redirect',
-        params: [{ name: 'next', location: 'query' }],
-        riskScore: 80, source: 'crawl',
-      },
-      {
-        id: 'ep-3', origin: ORIGIN, method: 'GET', pathTemplate: '/api/v1/files',
-        params: [{ name: 'file', location: 'query' }],
-        riskScore: 80, source: 'crawl',
-      },
-    ]
-    const broker = new RequestBroker({
-      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
-      transport: async () => ({ status: 200, headers: { 'content-type': 'application/json' }, body: '{"items":[]}' }),
-    })
-    const grant = makeLabGrant(ORIGIN, { tier: 2 })
-    const report = await runDeterministicEngine({
-      runId: 'run-tail-test',
-      assignmentId: 'asgn-tail-test',
-      signal: new AbortController().signal,
-      endpoints,
-      personas: [],
-      broker,
-      grant,
-      backend: stubBackend(),
-      tier: 2,
-      maxRequests: 14,
-      maxDurationMs: 10_000,
-      maxHypotheses: 30,
-      onConfirmed: () => null,
-    })
-    assert.equal(report.stoppedReason, 'budget')
-    assert.ok(report.unprobedTail.length > 0, 'unprobedTail must capture remaining hypotheses when floor stops early')
-    assert.ok(Object.keys(report.byClassUnprobed).length > 0, 'byClassUnprobed must report per-class unprobed counts')
-    assert.ok(
-      report.cappedOut.some(rec => rec.stage === 'budget' && rec.dropped > 0),
-      'cappedOut must emit structured { cap, stage, class, kept, dropped } records',
-    )
-    // Persist unprobed tail into Store as det_lead facts via ExecFloorLane
-    const { storage } = makeStore(t, 'kovo-cq5-tail-leads-')
-    const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
-    const asset = run.candidates.find(c => run.approved.includes(c.id))!
-    const worker = storage.makeWorker(run, 'investigation', asset, 'Floor', 'Floor pass', { sourceOrigins: [ORIGIN] })
-    const engine = new Execution(storage, { backend: stubBackend() })
-    t.after(() => engine.stop())
-    const { floorLane } = internals(engine)
-    const persisted = floorLane.persistUnprobedTailLeads({
-      run,
-      assignment: worker,
-      unprobedTail: report.unprobedTail,
-      secrets: [],
-    })
-    assert.ok(persisted > 0, 'persistUnprobedTailLeads must persist det_lead facts')
-    const tailFacts = storage.listFacts(runId, { includeTainted: false, limit: 100 })
-      .filter(f => f.data?.subkind === 'deterministic_engine_unprobed_tail' && f.data?.kind === 'det_lead')
-    assert.equal(tailFacts.length, persisted)
   })
   // ============================================================================
   // 7. Attribution funnel buckets (never_dispatched, route_hit_no_verify, verify_rejected, capped_out)

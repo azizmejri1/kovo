@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import test, { describe } from 'node:test'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
-import { runDeterministicEngine } from '../src/server/discovery/detectors/deterministic-engine.ts'
+
 import {
   TYPED_RECIPE_ASSERTION,
   authProtocolTier1Decision,
@@ -576,67 +576,5 @@ describe('Track D Cut 1: zero-jq Cut-3e runners via Track A2 Tier-1 primitives',
     const res = evaluateUniversalPrimitive('access_differential', { control: ctrl, variant: tampered, bindRoute: true, controlPrincipal: 'any', verifySignature: signer.verify })
     assert.equal(res.satisfied, false)
     assert.match(res.reason, /signature|tamper|invalid/i)
-  })
-})
-
-describe('Track D Cut 1: $0 fast-lane callers emit unified Verified Replay Specs with zero jq VM calls', () => {
-  test('deterministic-engine.ts verifies via floor recipes and emits Verified Replay Spec without invoking jq backend', async () => {
-    const personas = new Map([
-      ['owner_a', { handle: 'owner_a', roleLabel: 'Owner (org-a)', authKind: 'bearer' as const, originAllowlist: [ORIGIN], secret: 'tok-a', session: { headerName: 'Authorization', headerType: 'Bearer', value: 'tok-a' } }],
-      ['other_b', { handle: 'other_b', roleLabel: 'Member (org-b)', authKind: 'bearer' as const, originAllowlist: [ORIGIN], secret: 'tok-b', session: { headerName: 'Authorization', headerType: 'Bearer', value: 'tok-b' } }],
-    ])
-    const broker = new RequestBroker({
-      transport: async (url, _addr, _sig, opts) => {
-        const auth = String(opts?.headers?.authorization ?? opts?.headers?.Authorization ?? '')
-        if (url.pathname === '/api/invoices') {
-          const item = auth === 'Bearer tok-a'
-            ? { id: 'inv_1', tenant: 'org-a', owner: 'owner_a' }
-            : { id: 'inv_2', tenant: 'org-b', owner: 'other_b' }
-          return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify([item]) }
-        }
-        if (url.pathname === '/api/invoices/inv_1') {
-          return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: 'inv_1', tenant: 'org-a', total: 4200, owner: 'owner_a' }) }
-        }
-        return { status: 404, headers: { 'content-type': 'application/json' }, body: '{"error":"not_found"}' }
-      },
-    })
-    const confirmed: Array<{ spec: Record<string, unknown>; vulnClass: string; evidencePayload: Record<string, unknown> }> = []
-    const report = await runDeterministicEngine({
-      runId: 'run-d1-engine',
-      assignmentId: 'asg-d1-engine',
-      signal: AbortSignal.timeout(5_000),
-      endpoints: [
-        { id: 'ep-list', origin: ORIGIN, method: 'GET', pathTemplate: '/api/invoices', params: [], riskScore: 80, source: 'openapi' },
-        { id: 'ep-1', origin: ORIGIN, method: 'GET', pathTemplate: '/api/invoices/:id', params: [{ name: 'id', location: 'path' }], riskScore: 90, source: 'openapi' },
-      ],
-      personas: [
-        { handle: 'owner_a', roleLabel: 'Owner (org-a)', privilege: 'owner', tenant: 'org-a' },
-        { handle: 'other_b', roleLabel: 'Member (org-b)', privilege: 'member', tenant: 'org-b' },
-      ],
-      broker,
-      grant: makeLabGrant(ORIGIN, { tier: 2, personas: personas as never }),
-      backend: noJqBackend,
-      tier: 2,
-      maxRequests: 40,
-      maxDurationMs: 8_000,
-      probe: async (req) => req.probeClass === 'authz_matrix'
-        ? {
-            probeClass: 'authz_matrix', origin: ORIGIN, pathAndQuery: req.pathAndQuery, verdict: 'signal', requestsSent: 2, summary: 'cross-persona access',
-            anomalies: [{ type: 'unauthorized_access', resourceId: 'inv_1', actor: 'other_persona', method: 'GET', status: 200, similarityToOwner: 1 }],
-            details: { matrix: [{ resourceId: 'inv_1', actor: 'owner', status: 200, bodyBytes: 64, bodySha256: 'aaa', accessible: true }, { resourceId: 'inv_1', actor: 'other_persona', status: 200, bodyBytes: 64, similarityToOwner: 1, accessible: true }] },
-            exchangeIds: ['ex-probe-1'], stoppedReason: null, notes: [], durationMs: 5,
-          }
-        : { probeClass: req.probeClass, origin: ORIGIN, pathAndQuery: req.pathAndQuery, verdict: 'no_signal', requestsSent: 1, summary: 'none', anomalies: [], details: {}, exchangeIds: [], stoppedReason: null, notes: [], durationMs: 1 },
-      onConfirmed: input => {
-        confirmed.push({ spec: input.spec as unknown as Record<string, unknown>, vulnClass: input.vulnClass, evidencePayload: input.result.evidencePayload })
-        return 'finding-d1-1'
-      },
-    })
-
-    assert.equal(report.confirmed, 1, JSON.stringify(report))
-    assert.equal(confirmed.length, 1)
-    assert.equal(confirmed[0]!.spec.assertionsJq, TYPED_RECIPE_ASSERTION)
-    assert.equal((confirmed[0]!.spec.recipe as { recipeId?: string } | undefined)?.recipeId, 'access_boundary')
-    assert.ok((confirmed[0]!.evidencePayload.tier1Primitive as { primitive?: string } | undefined)?.primitive)
   })
 })

@@ -40,8 +40,8 @@ import {
   redact, redactForExport, redactHeaders, redactJsonValue, redactJsonValueForExport, redactProofReceiptDisplayText, redactSignedUrlQueryParams,
 } from '../src/server/redact.ts'
 import { buildSarifLog } from '../src/server/sarif-export.ts'
-import { corroboratedFindingCopy, corroboratedProofFields } from '../src/server/v9/corroborated-finding-copy.ts'
-import { brokerExchangeRowInput, composeKernelFindingNarrative } from '../src/server/v9/finding-narrative.ts'
+import { corroboratedFindingCopy, corroboratedProofFields } from '../src/server/engine/corroborated-finding-copy.ts'
+import { brokerExchangeRowInput, composeKernelFindingNarrative } from '../src/server/engine/finding-narrative.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 

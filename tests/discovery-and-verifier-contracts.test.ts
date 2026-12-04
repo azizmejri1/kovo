@@ -8,7 +8,6 @@
  */
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import { once } from 'node:events'
@@ -27,28 +26,10 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { evaluateScopeRequest, tenantTagForRun } from '../src/server/core/scope/policy.ts'
 import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
-import {
-  buildProbeRequest,
-  cleanupStagedEntities,
-  collapseRouteVariants,
-  enumerateHypotheses,
-  probeHypothesisMutates,
-  rankEndpoints,
-  rankEngineParams,
-  runDeterministicEngine,
-  stagingCleanupTarget,
-  stagingProbeTag,
-  tagStagingEntityBody,
-  tagStagingEntityForm,
-} from '../src/server/discovery/detectors/deterministic-engine.ts'
-import type {
-  EndpointHarvest,
-  EngineEndpoint,
-  EngineHypothesis,
-  EngineParam,
-} from '../src/server/discovery/detectors/deterministic-engine.ts'
-import { Execution, selectRankedProbeTargets } from '../src/server/execution.ts'
-import { graphLeadTargets } from '../src/server/graph-leads.ts'
+import { cleanupStagedEntities, stagingCleanupTarget } from '../src/server/discovery/detectors/deterministic-engine.ts'
+
+import { Execution } from '../src/server/execution.ts'
+
 import { analyzeXssReflection } from '../src/server/probes/xss.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
 import { causalFingerprints, TranscriptStore } from '../src/server/verify-claims.ts'
@@ -205,7 +186,6 @@ describe('reflection occurrence analysis', () => {
   const grant = (origin: string): Grant => ({
     origin, tier: 3, allowLocalLab: true, maxRpsPerOrigin: 200,
     canRead: o => o === origin,
-    isIdempotentPostAllowed: () => true,
     isStateChangeApproved: () => true,
     audit: () => undefined,
   })
@@ -285,135 +265,6 @@ describe('staging_isolated tagging contract', () => {
     return { id: `${method}:${pathTemplate}`, origin, method, pathTemplate, params: [], riskScore: 80, source: 'openapi' as const }
   }
 
-  function postHypothesis(pathAndQuery: string, jsonBody: Record<string, unknown>): EngineHypothesis {
-    return {
-      key: `mass_assignment|${pathAndQuery}`,
-      endpoint: endpoint('POST', pathAndQuery),
-      probeClass: 'mass_assignment',
-      intent: 'mass_assignment',
-      method: 'POST',
-      pathAndQuery,
-      jsonBody,
-      risk: 80,
-    }
-  }
-
-  test('v6 staging-tag: mutating probe carries the run tag on values and headers, and is authorized', () => {
-    const hyp = postHypothesis('/v1/checkout/start', { name: 'cart', title: 'probe', total: 249 })
-    assert.equal(probeHypothesisMutates(hyp), true)
-
-    const staging = stagingProbeTag({
-      environmentMode: 'staging_isolated',
-      entityTag: tenantTag,
-      runId,
-      method: hyp.method,
-      probeClass: hyp.probeClass,
-      pathAndQuery: hyp.pathAndQuery,
-      mutates: probeHypothesisMutates(hyp),
-      jsonBody: hyp.jsonBody,
-    })
-    assert.equal(staging.action, 'tag')
-    assert.equal(staging.headers?.['x-kovo-run-id'], runId)
-    assert.equal(staging.headers?.['x-kovo-tenant-tag'], tenantTag)
-    assert.equal(staging.jsonBody?.name, `${tenantTag}cart`)
-    assert.equal(staging.jsonBody?.title, `${tenantTag}probe`)
-    assert.equal(staging.jsonBody?.total, 249, 'numeric prices are never rewritten')
-
-    // The tagged request passes the unchanged scope policy; the same body without the tag is refused.
-    const request = buildProbeRequest(hyp, 20, { runId, assignmentId: 'asg-1' }, staging)
-    const allowed = evaluateScopeRequest(stagingPolicy(), {
-      origin,
-      method: 'POST',
-      pathAndQuery: request.pathAndQuery,
-      body: JSON.stringify(request.jsonBody),
-      headers: request.headers,
-    })
-    assert.equal(allowed.allowed, true, allowed.reason)
-    assert.equal(allowed.code, 'allowed')
-
-    const untagged = evaluateScopeRequest(stagingPolicy(), {
-      origin,
-      method: 'POST',
-      pathAndQuery: request.pathAndQuery,
-      body: JSON.stringify(hyp.jsonBody),
-    })
-    assert.equal(untagged.allowed, false)
-    assert.equal(untagged.code, 'staging_untagged_mutation', 'safety is unchanged: untagged writes stay refused')
-  })
-
-  test('v6 staging-tag: read-only probes and non-staging modes are never tagged', () => {
-    const getHyp: EngineHypothesis = {
-      key: 'authz|invoices',
-      endpoint: endpoint('GET', '/v1/invoices/:id'),
-      probeClass: 'authz_matrix',
-      intent: 'authz',
-      method: 'GET',
-      pathAndQuery: '/v1/invoices/{{id}}',
-      resourceIds: ['inv-alpha-1'],
-      risk: 90,
-    }
-    assert.equal(probeHypothesisMutates(getHyp), false)
-    const readOnly = stagingProbeTag({
-      environmentMode: 'staging_isolated',
-      entityTag: tenantTag,
-      runId,
-      method: getHyp.method,
-      probeClass: getHyp.probeClass,
-      pathAndQuery: getHyp.pathAndQuery,
-      mutates: probeHypothesisMutates(getHyp),
-    })
-    assert.equal(readOnly.action, 'none')
-    assert.equal(readOnly.reason, 'read_only')
-
-    for (const mode of ['prod_readonly', 'ephemeral_lab'] as const) {
-      const staging = stagingProbeTag({
-        environmentMode: mode,
-        entityTag: null,
-        runId,
-        method: 'POST',
-        probeClass: 'mass_assignment',
-        pathAndQuery: '/v1/checkout/start',
-        jsonBody: { name: 'cart' },
-      })
-      assert.equal(staging.action, 'none')
-      assert.equal(staging.reason, 'not_staging')
-    }
-  })
-
-  test('v6 staging-tag: an untaggable identity mutation is skipped instead of reaching the policy', () => {
-    for (const path of ['/login', '/api/session/token', '/accounts/password/reset']) {
-      const staging = stagingProbeTag({
-        environmentMode: 'staging_isolated',
-        entityTag: tenantTag,
-        runId,
-        method: 'POST',
-        probeClass: 'auth_protocol_audit',
-        pathAndQuery: path,
-        mutates: true,
-      })
-      assert.equal(staging.action, 'skip', `${path} must be skipped`)
-      assert.equal(staging.reason, 'pre_existing_identity')
-    }
-
-    // Missing run tag is also untaggable in staging: skip, never send an untagged mutation.
-    const missing = stagingProbeTag({
-      environmentMode: 'staging_isolated',
-      entityTag: null,
-      runId: null,
-      method: 'POST',
-      probeClass: 'mass_assignment',
-      pathAndQuery: '/v1/checkout/start',
-      mutates: true,
-    })
-    assert.equal(missing.action, 'skip')
-    assert.equal(missing.reason, 'missing_tag')
-
-    // The engine's counter records the skip; the uploaded body is not silently sent untagged.
-    const hyp = postHypothesis('/login', { email: 'alice@staging.example.invalid' })
-    const request = buildProbeRequest(hyp, 10, { runId: '', assignmentId: 'asg-1' })
-    assert.equal(request.headers, undefined, 'a skipped mutation builds no tag headers')
-  })
-
   test('v6 prod_readonly still refuses staging writes and ephemeral remains open', () => {
     const readonly = evaluateScopeRequest(
       stagingPolicy({ mode: 'prod_readonly', tenantTag: null }),
@@ -428,71 +279,6 @@ describe('staging_isolated tagging contract', () => {
     )
     assert.equal(ephemeral.allowed, true)
     assert.equal(ephemeral.code, 'allowed')
-  })
-
-  test('v6 staging-tag: entity taggers touch only benign string fields', () => {
-    const json = tagStagingEntityBody(
-      { name: 'n', email: 'a@example.invalid', memo: 'm', slug: 's', total: 3, id: 'inv-alpha-1', password: 'p' },
-      tenantTag,
-    )
-    assert.equal(json.name, `${tenantTag}n`)
-    assert.equal(json.email, `${tenantTag}a@example.invalid`)
-    assert.equal(json.memo, `${tenantTag}m`)
-    assert.equal(json.slug, `${tenantTag}s`)
-    assert.equal(json.total, 3)
-    assert.equal(json.id, 'inv-alpha-1', 'pre-existing owner-row identifiers are never rewritten')
-    assert.equal(json.password, 'p')
-
-    const form = tagStagingEntityForm({ name: 'n', price: '100' }, tenantTag)
-    assert.equal(form.name, `${tenantTag}n`)
-    assert.equal(form.price, '100')
-  })
-
-  test('v6 staging-tag: engine counts tagged vs skipped mutations and never sends the skipped probe', async () => {
-    const captured: Array<{ pathAndQuery: string; headers?: Record<string, string>; jsonBody?: Record<string, unknown> }> = []
-    const report = await runDeterministicEngine({
-      runId,
-      assignmentId: 'asg-1',
-      signal: new AbortController().signal,
-      endpoints: [
-        endpoint('POST', '/api/admin/orders'),
-        endpoint('POST', '/api/admin/login'),
-      ],
-      personas: [],
-      broker: {} as never,
-      grant: { tier: 3, canRead: () => true, audit: () => {}, scopePolicy: stagingPolicy() } as Grant,
-      backend: {} as never,
-      tier: 3,
-      maxRequests: 20,
-      maxDurationMs: 10_000,
-      environmentMode: 'staging_isolated',
-      entityTag: tenantTag,
-      probe: async req => {
-        captured.push({ pathAndQuery: req.pathAndQuery, headers: req.headers, jsonBody: req.jsonBody })
-        return {
-          probeClass: req.probeClass,
-          origin: req.origin,
-          pathAndQuery: req.pathAndQuery,
-          verdict: 'no_signal',
-          summary: 'no signal',
-          anomalies: [],
-          details: {},
-          requestsSent: 1,
-          exchangeIds: [],
-          stoppedReason: null,
-          notes: [],
-          durationMs: 1,
-        } as never
-      },
-      onConfirmed: () => null,
-    })
-    assert.ok(report.stagingTaggedMutations >= 1, 'the create-shaped mutation is tagged')
-    assert.equal(report.stagingUntaggedSkipped, 1, 'the login mutation is skipped locally')
-    assert.equal(captured.some(req => /\/login$/.test(req.pathAndQuery)), false, 'skipped probe never reaches the probe layer')
-    const orders = captured.find(req => req.pathAndQuery === '/api/admin/orders')
-    assert.ok(orders)
-    assert.equal(orders!.headers?.['x-kovo-tenant-tag'], tenantTag)
-    assert.equal(orders!.headers?.['x-kovo-run-id'], runId)
   })
 
   test('v6 staging-tag: cleanup falls back to the next in-scope origin when the label is mis-mapped', async () => {
@@ -949,152 +735,6 @@ describe('deterministic engine determinism contract', () => {
   function internals(execution: Execution): Internals {
     return execution as unknown as Internals
   }
-
-  function endpoint(overrides: Partial<EngineEndpoint> & Pick<EngineEndpoint, 'id' | 'method' | 'pathTemplate'>): EngineEndpoint {
-    return {
-      origin: 'http://127.0.0.1:4100',
-      params: [],
-      riskScore: 40,
-      ...overrides,
-    }
-  }
-
-  function permutations<T>(items: readonly T[]): T[][] {
-    return [[...items], [...items].reverse(), [...items].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))]
-  }
-
-  test('endpoint ranking is a total order independent of store arrival order', () => {
-    const endpoints: EngineEndpoint[] = [
-      endpoint({ id: 'e1', method: 'GET', pathTemplate: '/api/invoices' }),
-      endpoint({ id: 'e2', method: 'POST', pathTemplate: '/api/invoices' }),
-      endpoint({ id: 'e3', method: 'GET', pathTemplate: '/api/invoices' }),
-      endpoint({ id: 'e4', method: 'DELETE', pathTemplate: '/api/invoices' }),
-      endpoint({ id: 'e5', method: 'GET', pathTemplate: '/api/orders' }),
-    ]
-    const keys = permutations(endpoints).map(order =>
-      rankEndpoints(order).map(ep => `${ep.origin}|${ep.method.toUpperCase()}|${ep.pathTemplate}`))
-    assert.deepEqual(keys[1], keys[0])
-    assert.deepEqual(keys[2], keys[0])
-    assert.equal(keys[0].length, endpoints.length, 'no endpoint is dropped by ranking')
-  })
-
-  test('phase-0 probe-plan selection and route collapse never depend on input order', () => {
-    const endpoints: EngineEndpoint[] = [
-      endpoint({ id: 'a', method: 'GET', pathTemplate: '/api/items', riskScore: 50 }),
-      endpoint({ id: 'b', method: 'POST', pathTemplate: '/api/items', riskScore: 50 }),
-      endpoint({ id: 'c', method: 'GET', pathTemplate: '/api/items/:id', riskScore: 50 }),
-      endpoint({ id: 'd', method: 'GET', pathTemplate: '/api/items/:itemId', riskScore: 50 }),
-      endpoint({ id: 'e', method: 'GET', pathTemplate: '/api/users/:id', riskScore: 50 }),
-    ]
-    const plan = { totalRoutes: 5, sample: ['GET /api/items', 'GET /api/users/:id'] }
-    const selected = permutations(endpoints).map(order =>
-      selectRankedProbeTargets(order, plan, { cap: 3 }).targets.map(ep => `${ep.method} ${ep.pathTemplate}`))
-    assert.deepEqual(selected[1], selected[0])
-    assert.deepEqual(selected[2], selected[0])
-    assert.deepEqual(selected[0].slice(0, 2), ['GET /api/items', 'GET /api/users/:id'])
-    // Fill order is the canonical total order, never the caller's array order.
-    assert.deepEqual(selected[0][2], 'GET /api/items/:id')
-
-    const collapsed = permutations(endpoints).map(order =>
-      collapseRouteVariants(order).map(ep => `${ep.method} ${ep.pathTemplate}`).sort())
-    assert.deepEqual(collapsed[1], collapsed[0])
-    assert.deepEqual(collapsed[2], collapsed[0])
-  })
-
-  test('enumeration, persona pairs and harvested ids are canonical', () => {
-    const endpoints: EngineEndpoint[] = [
-      endpoint({
-        id: 'ep-invoice',
-        method: 'GET',
-        pathTemplate: '/api/invoices/:id',
-        riskScore: 55,
-        params: [{ name: 'id', location: 'path', declaredType: 'integer' }],
-      }),
-      endpoint({
-        id: 'ep-search',
-        method: 'GET',
-        pathTemplate: '/api/search',
-        riskScore: 45,
-        params: [
-          { name: 'q', location: 'query', declaredType: 'string' },
-          { name: 'sort', location: 'query', declaredType: 'string' },
-        ],
-      }),
-    ]
-    const harvests = new Map<string, EndpointHarvest>([
-      ['ep-invoice', {
-        ownerIds: ['10', '2', '7'],
-        otherIds: ['11', '3'],
-        fields: ['id', 'total', 'status'],
-        values: { total: ['42'], status: ['paid'] },
-        otherValues: {},
-        seedValues: ['invoice'],
-        activeQueryParams: [],
-        viewerIds: ['12', '4'],
-      }],
-      ['ep-search', {
-        ownerIds: [],
-        otherIds: [],
-        fields: [],
-        values: {},
-        otherValues: {},
-        seedValues: [],
-        activeQueryParams: ['q'],
-        viewerIds: [],
-      }],
-    ])
-    const personas = [
-      { handle: 'zara', roleLabel: 'member (beta)', privilege: 'member' as const, tenant: 'beta' },
-      { handle: 'alice', roleLabel: 'member (acme)', privilege: 'member' as const, tenant: 'acme' },
-      { handle: 'bob', roleLabel: 'viewer (acme)', privilege: 'viewer' as const, tenant: 'acme' },
-      { handle: 'root', roleLabel: 'admin', privilege: 'admin' as const },
-    ]
-    const run = (order: readonly EngineEndpoint[], harvestOrder: EndpointHarvest[]) => enumerateHypotheses(
-      rankEndpoints(collapseRouteVariants(order)),
-      new Map([
-        ['ep-invoice', harvestOrder[0]!],
-        ['ep-search', harvestOrder[1]!],
-      ]),
-      { tier: 3, personas: [...personas].reverse() },
-    ).map(hyp => ({
-      key: hyp.key,
-      probeClass: hyp.probeClass,
-      path: hyp.pathAndQuery,
-      owner: hyp.ownerPersona ?? null,
-      other: hyp.otherPersona ?? null,
-      ids: hyp.resourceIds ?? [],
-    }))
-
-    const a = run(endpoints, [...harvests.values()])
-    const b = run([...endpoints].reverse(), [...harvests.values()])
-    assert.deepEqual(b, a, 'permuted endpoint order produces the identical hypothesis set')
-    assert.ok(a.length > 0)
-    assert.ok(a.some(hyp => hyp.ids.length > 0), 'object-level hypotheses carry harvested ids')
-  })
-
-  test('parameter ranking is stable on equal scores', () => {
-    const params: EngineParam[] = [
-      { name: 'zeta', location: 'query', declaredType: 'string' },
-      { name: 'alpha', location: 'query', declaredType: 'string' },
-      { name: 'beta', location: 'query', declaredType: 'string' },
-    ]
-    const a = rankEngineParams(params).map(item => item.param.name)
-    const b = rankEngineParams([...params].reverse()).map(item => item.param.name)
-    assert.deepEqual(a, ['alpha', 'beta', 'zeta'])
-    assert.deepEqual(b, a)
-  })
-
-  test('program-graph leads are severity/identity ordered, not fact-row ordered', () => {
-    const facts = [
-      { origin: 'http://b.example', data: { kind: 'det_lead', source: 'program_graph', method: 'GET', endpoint: '/b', severity: 'medium' } },
-      { origin: 'http://a.example', data: { kind: 'det_lead', source: 'program_graph', method: 'POST', endpoint: '/z', severity: 'critical' } },
-      { origin: 'http://a.example', data: { kind: 'det_lead', source: 'program_graph', method: 'GET', endpoint: '/a', severity: 'high' } },
-    ]
-    const a = graphLeadTargets(facts).map(target => `${target.method} ${target.origin}${target.pathTemplate}`)
-    const b = graphLeadTargets([...facts].reverse()).map(target => `${target.method} ${target.origin}${target.pathTemplate}`)
-    assert.deepEqual(a, ['POST http://a.example/z', 'GET http://a.example/a', 'GET http://b.example/b'])
-    assert.deepEqual(b, a)
-  })
 
   test('floor summary metrics survive event-log pagination (deep floor emits >3k events)', async (t) => {
     const { storage } = makeStore(t)

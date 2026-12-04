@@ -14,10 +14,10 @@ import {
   DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS, POLICY_MODEL_SCAN_DEFAULTS, POLICY_MODEL_SCAN_ENV_KEYS, POLICY_MODEL_SCAN_HARD_CEILINGS,
   resolvePolicyModelScanBudget,
 } from '../src/server/run-safety-budgets.ts'
-import type { InvestigatorAction, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import type { CodeGuidedHypothesis } from '../src/server/v9/whitebox-app-auditor.ts'
-import { POLICY_LEADS_ENV } from '../src/server/v9/whitebox-deterministic-promotion.ts'
-import { runWhiteBoxPipeline, type WhiteBoxStaticMatrixStats } from '../src/server/v9/whitebox-pipeline.ts'
+import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
+import { POLICY_LEADS_ENV } from '../src/server/engine/whitebox-deterministic-promotion.ts'
+import { runWhiteBoxPipeline, type WhiteBoxStaticMatrixStats } from '../src/server/engine/whitebox-pipeline.ts'
 
 const ORIGIN = 'http://127.0.0.1:4300'
 const PLANNER_TOOL = 'submit_whitebox_hypotheses'

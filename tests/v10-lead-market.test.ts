@@ -11,22 +11,22 @@ import test from 'node:test'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import type { DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
-import { computeBudgetGovernedTurnCap, computeV9TotalTurnCap } from '../src/server/v9/broker-policy.ts'
-import { DEEP_RUN_MAX_ASSETS, resolveDeepRunMaxAssets, resolveLeadMarketBreadth } from '../src/server/v9/deep-run-breadth.ts'
-import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, leadEscalationRejectThreshold, MAX_LEAD_MARKET_CAPACITY } from '../src/server/v9/lead-market.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
-import { runOption7V9Engine, type InvestigatorAction, type Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
-import { escalateStuckLead, isLeadEligibleForEscalation, validateSynthesizedVerifyScript } from '../src/server/v9/proof-synthesizer.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+import { computeBudgetGovernedTurnCap, computeV9TotalTurnCap } from '../src/server/engine/broker-policy.ts'
+import { DEEP_RUN_MAX_ASSETS, resolveDeepRunMaxAssets, resolveLeadMarketBreadth } from '../src/server/engine/deep-run-breadth.ts'
+import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, leadEscalationRejectThreshold, MAX_LEAD_MARKET_CAPACITY } from '../src/server/engine/lead-market.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import { runOption7V9Engine, type InvestigatorAction, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import { escalateStuckLead, isLeadEligibleForEscalation, validateSynthesizedVerifyScript } from '../src/server/engine/proof-synthesizer.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import {
   consumeSourceCallSlot, createSourceCallBudgetState, FOCUSED_LEAD_SOURCE_CALLS_PER_BRANCH, FOCUSED_LEAD_TOTAL_SOURCE_CALLS_PER_BRANCH,
   isSourceCallTool, isSourceCallBudgetBlocked, MAX_SOURCE_CALLS_PER_ASSET, MAX_TOTAL_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress,
   resolveSourceCallBudgetLimits, setSourceCallBudgetLimit, SOURCE_CALL_TOOLS, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET,
-} from '../src/server/v9/source-call-budgets.ts'
+} from '../src/server/engine/source-call-budgets.ts'
 import {
   detectLeadSetupWall, EMPTY_BRANCH_EXHAUSTION_STREAK, executeLeadMarketSweep, resolveSpecialistModelPool, runSpecialistAuditors, SPECIALIST_AUDITORS,
-} from '../src/server/v9/specialist-auditors.ts'
-import { isV10LeadMarketEnabled, SpendController } from '../src/server/v9/spend-controller.ts'
+} from '../src/server/engine/specialist-auditors.ts'
+import { isV10LeadMarketEnabled, SpendController } from '../src/server/engine/spend-controller.ts'
 
 const ORIGIN = 'http://127.0.0.1:44100'
 const PRINCIPALS: GridPrincipal[] = [

@@ -1,7 +1,7 @@
 /**
  * V10 Phase 2 Live Tenancy-Canary & Intra-Tenant RBAC Verification Adapter (layer `verify`).
  *
- * Authorized `verify -> kernel` bridge invoked by `src/server/v9/live-adapters.ts` (`createV9KernelVerifier`).
+ * Authorized `verify -> kernel` bridge invoked by `src/server/engine/live-adapters.ts` (`createV9KernelVerifier`).
  * Constructs strict, host-derived `TenancyCanaryInput` / `IntraTenantRbacInput` exclusively from real
  * host-brokered `RecordedRequestExchange` records, `Grant` persona metadata, and host-minted canaries —
  * NEVER trusting LLM-supplied statuses, tenants, roles, or canary tokens — and evaluates them synchronously

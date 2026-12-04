@@ -80,7 +80,7 @@ export const BUG_MUSEUM_FAULTS: readonly BugMuseumFault[] = [
   },
   {
     id: 'nk-multiplexed-collision', bugClass: 'multiplexed-nk-isolation',
-    file: 'src/server/v9/negative-knowledge.ts',
+    file: 'src/server/engine/negative-knowledge.ts',
     find: 'return explicit.length > 0 ? explicit : `${method.trim().toUpperCase()} ${normalizePathTemplate(pathTemplate)}`',
     replace: 'return `${method.trim().toUpperCase()} ${normalizePathTemplate(pathTemplate)}`',
     expectedRows: [...GQL_ROWS, ...RPC_ROWS],
@@ -94,14 +94,14 @@ export const BUG_MUSEUM_FAULTS: readonly BugMuseumFault[] = [
   },
   {
     id: 'monorepo-packages-traversal-false-reject', bugClass: 'monorepo-packages-traversal-false-reject',
-    file: 'src/server/v9/whitebox-auditor-followups.ts',
+    file: 'src/server/engine/whitebox-auditor-followups.ts',
     find: "const hasDotDot = rel.split('/').includes('..')",
     replace: "const hasDotDot = rel.split('/').includes('..'); if (hasDotDot) return { deny: { code: 'PATH_TRAVERSAL', message: 'bug-museum fault' } }",
     expectedRows: ['monorepo-closure-reads'],
   },
   {
     id: 'findunique-validator-whitelist', bugClass: 'orm-unguarded-pk-lookup',
-    file: 'src/server/v9/static-route-vocab.ts',
+    file: 'src/server/engine/static-route-vocab.ts',
     find: "if (PK_FETCHERS.has(lower)) return chain.slice(0, -1).some(seg => CREDENTIAL_STORE_MODELS.has(seg.toLowerCase().split('_').join('')))",
     replace: 'if (PK_FETCHERS.has(lower)) return true',
     expectedRows: ['orm-ts-vulnerable', 'orm-ts-clean'],
@@ -129,7 +129,7 @@ export const BUG_MUSEUM_FAULTS: readonly BugMuseumFault[] = [
   },
   {
     id: 'sca-unused-subpath-false-confirmed', bugClass: 'sca-unused-subpath-false-confirmed',
-    file: 'src/server/v9/sca-config-correlator.ts',
+    file: 'src/server/engine/sca-config-correlator.ts',
     find: "if (subpaths.length > 0 && !index.truncated) return { tier: 'not_applicable'",
     replace: "if (subpaths.length < 0 && !index.truncated) return { tier: 'not_applicable'",
     expectedRows: ['sca-unused-subpath'],

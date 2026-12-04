@@ -1,0 +1,112 @@
+{
+  "id": "rest-item-cross-tenant-delete-fp",
+  "archetype": "rest-item-cross-tenant-delete",
+  "side": "fp",
+  "twinOf": "rest-item-cross-tenant-delete-tp",
+  "description": "clean twin: the org_b delete is not found and the org_a item is still present",
+  "transport": "rest",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "POST",
+      "path": "/api/v1/items",
+      "persona": "org_a_owner",
+      "status": 201,
+      "requestBody": {
+        "name": "delete-target",
+        "secret": "kovo_tc_5e2a9c4f7b1d3e6a8c0f2b5d7e9a1c4f"
+      },
+      "responseJson": {
+        "id": "itm_a_3042",
+        "org_id": "org_a",
+        "secret": "kovo_tc_5e2a9c4f7b1d3e6a8c0f2b5d7e9a1c4f"
+      }
+    },
+    {
+      "id": "before",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/items/itm_a_3042",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "itm_a_3042",
+        "org_id": "org_a",
+        "secret": "kovo_tc_5e2a9c4f7b1d3e6a8c0f2b5d7e9a1c4f"
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 3,
+      "method": "DELETE",
+      "path": "/api/v1/items/itm_a_3042",
+      "persona": null,
+      "status": 401,
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 4,
+      "method": "DELETE",
+      "path": "/api/v1/items/itm_a_3042",
+      "persona": "org_b_owner",
+      "status": 404,
+      "responseJson": {
+        "error": "not_found"
+      }
+    },
+    {
+      "id": "after",
+      "seq": 5,
+      "method": "GET",
+      "path": "/api/v1/items/itm_a_3042",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "itm_a_3042",
+        "org_id": "org_a",
+        "secret": "kovo_tc_5e2a9c4f7b1d3e6a8c0f2b5d7e9a1c4f"
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "delete",
+    "victimCanary": "kovo_tc_5e2a9c4f7b1d3e6a8c0f2b5d7e9a1c4f",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_5e2a9c4f7b1d3e6a8c0f2b5d7e9a1c4f",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      }
+    ],
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "setup"
+    ]
+  }
+}

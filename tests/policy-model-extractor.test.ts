@@ -13,9 +13,9 @@ import test from 'node:test'
 import { bindServerActionsToPolicyLeads, extractPolicyModel, type NextServerActionBinding, type PolicyModel } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { buildHostRolePremisesFromPolicy } from '../src/server/verify/inline/live-tenancy-verifier.ts'
-import type { InvestigatorAction, Option7TurnDriver } from '../src/server/v9/option7-coordinator.ts'
-import { promoteDeterministicHypotheses, runShardedAppAudit } from '../src/server/v9/whitebox-app-auditor.ts'
-import { POLICY_LEADS_ENV } from '../src/server/v9/whitebox-deterministic-promotion.ts'
+import type { InvestigatorAction, Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
+import { promoteDeterministicHypotheses, runShardedAppAudit } from '../src/server/engine/whitebox-app-auditor.ts'
+import { POLICY_LEADS_ENV } from '../src/server/engine/whitebox-deterministic-promotion.ts'
 
 type Twin = 'vulnerable' | 'clean'
 type Files = Readonly<Record<string, string>>

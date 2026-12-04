@@ -29,28 +29,23 @@ import {
 } from '../src/server/discovery/providers/phase0-recon.ts'
 import { Execution } from '../src/server/execution.ts'
 import type { InvariantHypothesis, SynthesizeInvariantsResult } from '../src/server/invariant-synthesizer.ts'
-import {
-  applyCrownJewelStepBudget,
-  detectQuarantinedOrigins,
-  dispatchFrontierWave,
-  enforcePerOriginFairness,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import { detectQuarantinedOrigins, dispatchFrontierWave, enforcePerOriginFairness } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import type { DispatchLaneStep } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { resolveRepoOriginAffinity } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { WorkerBackend, WorkerResult, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { isHighSignalHypothesis, MAX_SHARED_BUCKET_ORIGINS } from '../src/server/v9/asset-origin-split.ts'
-import { triageCrownJewelAssets } from '../src/server/v9/asset-triage.ts'
-import type { CodeAuditHypothesis } from '../src/server/v9/asset-triage.ts'
-import { analyzeRepoAuthXRay, renderAuthXRayBrief } from '../src/server/v9/auth-xray.ts'
-import type { AuthGuardAsymmetryFinding, AuthXRayReport, ExtractedRoute } from '../src/server/v9/auth-xray.ts'
-import type { CompiledReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
-import { maybeRunV9Option7Engine, runOption7V9Engine } from '../src/server/v9/index.ts'
-import type { V9Option7ExecutionSeam } from '../src/server/v9/index.ts'
-import type { Option7TurnRecord } from '../src/server/v9/live-transcript-writer.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/v9/live-turn-driver.ts'
-import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/v9/option7-coordinator.ts'
+import { isHighSignalHypothesis, MAX_SHARED_BUCKET_ORIGINS } from '../src/server/engine/asset-origin-split.ts'
+import { triageCrownJewelAssets } from '../src/server/engine/asset-triage.ts'
+import type { CodeAuditHypothesis } from '../src/server/engine/asset-triage.ts'
+import { analyzeRepoAuthXRay, renderAuthXRayBrief } from '../src/server/engine/auth-xray.ts'
+import type { AuthGuardAsymmetryFinding, AuthXRayReport, ExtractedRoute } from '../src/server/engine/auth-xray.ts'
+import type { CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
+import { maybeRunV9Option7Engine, runOption7V9Engine } from '../src/server/engine/index.ts'
+import type { V9Option7ExecutionSeam } from '../src/server/engine/index.ts'
+import type { Option7TurnRecord } from '../src/server/engine/live-transcript-writer.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import {
   ATTACKER_PROVENANCE_CONTROLLESS_HINT,
   checkControlLessVerifyCap,
@@ -60,8 +55,8 @@ import {
   isControlLessDraft,
   MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES,
   recordControlLessVerifyRejection,
-} from '../src/server/v9/probing-helpers.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
+} from '../src/server/engine/probing-helpers.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import {
   buildV9LiveRepoBashAndBrowserSeam,
   capRepoBashOutput,
@@ -73,12 +68,12 @@ import {
   REPO_BASH_TRUNCATION_MARKER,
   resolveRepoBashCwd,
   shellSingleQuote,
-} from '../src/server/v9/repo-bash.ts'
-import type { RepoBashExecutor, RepoBashRequest, RepoBashResult } from '../src/server/v9/repo-bash.ts'
-import { MAX_SOURCE_CALLS_PER_ASSET } from '../src/server/v9/source-call-budgets.ts'
-import type { AppAuditUnit, CodeGuidedHypothesis } from '../src/server/v9/whitebox-app-auditor.ts'
-import { bindHypothesisOrigins, runWhiteBoxPipeline } from '../src/server/v9/whitebox-pipeline.ts'
-import { PLANNER_TOOL_NAME } from '../src/server/v9/whitebox-plan-json.ts'
+} from '../src/server/engine/repo-bash.ts'
+import type { RepoBashExecutor, RepoBashRequest, RepoBashResult } from '../src/server/engine/repo-bash.ts'
+import { MAX_SOURCE_CALLS_PER_ASSET } from '../src/server/engine/source-call-budgets.ts'
+import type { AppAuditUnit, CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
+import { bindHypothesisOrigins, runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
+import { PLANNER_TOOL_NAME } from '../src/server/engine/whitebox-plan-json.ts'
 import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 
@@ -1061,44 +1056,6 @@ describe('repo to origin affinity and host quarantine', () => {
   })
 
   describe('P1 #4a: Per-Origin Soft Fairness / Concentration Guard (<= 50%)', () => {
-    test('applyCrownJewelStepBudget prevents origin[0] from monopolizing >50% of queued steps across live sibling origins', () => {
-      const origin0 = 'https://api-alpha.example'
-      const origin1 = 'https://api-beta.example'
-      const origin2 = 'https://api-gamma.example'
-
-      const candidates = [
-        // 8 higher-priority steps all on origin[0]
-        ...Array.from({ length: 8 }, (_, i) => ({
-          title: `Alpha route ${i + 1}`,
-          priority: 95 - i,
-          origins: [origin0],
-        })),
-        // 4 slightly lower-priority steps on sibling live origins
-        ...Array.from({ length: 4 }, (_, i) => ({
-          title: `Beta route ${i + 1}`,
-          priority: 82 - i,
-          origins: [origin1],
-        })),
-        ...Array.from({ length: 4 }, (_, i) => ({
-          title: `Gamma route ${i + 1}`,
-          priority: 80 - i,
-          origins: [origin2],
-        })),
-      ]
-
-      const hostTiers = {
-        [origin0]: 'crown_jewel' as const,
-        [origin1]: 'crown_jewel' as const,
-        [origin2]: 'standard' as const,
-      }
-
-      const selected = applyCrownJewelStepBudget(candidates, hostTiers, [], 8)
-      assert.equal(selected.length, 8)
-      const count0 = selected.filter(s => s.origins[0] === origin0).length
-      const countSiblings = selected.filter(s => s.origins[0] !== origin0).length
-      assert.ok(count0 <= 4, `origin[0] must not exceed 50% (4/8), got ${count0}/8`)
-      assert.ok(countSiblings >= 4, `sibling live origins must receive >= 50% (4/8), got ${countSiblings}/8`)
-    })
 
     test('dispatchFrontierWave enforces <=50% per-origin fairness with soft backfill', () => {
       const origin0 = 'https://app0.example'

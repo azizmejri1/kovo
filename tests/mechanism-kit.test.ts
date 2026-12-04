@@ -22,7 +22,7 @@ import { collectDataAccessObligations } from '../src/server/discovery/audit/data
 import { POLYGLOT_ORM_ADAPTERS } from '../src/server/discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
 import { pythonDjangoSqlaAdapter } from '../src/server/discovery/audit/orm-adapters/python-django-sqla.ts'
 import { tsPrismaTypeormAdapter } from '../src/server/discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
-import { diffOrmQueryScoping } from '../src/server/v9/sibling-guard-diff.ts'
+import { diffOrmQueryScoping } from '../src/server/engine/sibling-guard-diff.ts'
 
 const manifest = loadManifest()
 const HAS_RUBY = rubyAvailable()

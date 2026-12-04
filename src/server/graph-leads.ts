@@ -188,8 +188,6 @@ export function seedCodeToRuntimeLeads(
   return created
 }
 
-const SEVERITY_RISK: Record<string, number> = { critical: 98, high: 92, medium: 84, low: 70 }
-
 /**
  * Evidence fields a promoted deterministic lead must carry into its `det_lead` fact so the dispatcher
  * can prioritize (and brief) the upgrade without re-probing blindly. Structurally typed to avoid a
@@ -233,16 +231,6 @@ export function detLeadEvidenceFactFields(
   return fields
 }
 
-/** Severity bonus for a fact that already carries promotion evidence (dispatcher ranking input). */
-export function leadEvidenceRiskBonus(data?: Record<string, unknown>): number {
-  switch (data?.leadEvidenceKind) {
-    case 'near_miss': return 12
-    case 'denied_control': return 8
-    case 'data_delta': return 4
-    default: return 0
-  }
-}
-
 export interface GraphLeadTarget {
   origin: string
   method: string
@@ -250,40 +238,4 @@ export interface GraphLeadTarget {
   riskScore: number
   source: string
   params: Array<{ name: string; location: string }>
-}
-
-/**
- * Turn persisted Program-Graph `det_lead` facts into high-priority engine targets. The floor lane
- * probes these first (severity-ranked) without changing endpoint dedupe or engine invariants.
- */
-export function graphLeadTargets(
-  facts: readonly { origin: string; data?: Record<string, unknown> }[],
-): GraphLeadTarget[] {
-  const targets: GraphLeadTarget[] = []
-  const seen = new Set<string>()
-  for (const fact of facts) {
-    if (fact.data?.kind !== 'det_lead' || fact.data.source !== 'program_graph') continue
-    const method = typeof fact.data.method === 'string' ? fact.data.method.toUpperCase() : ''
-    const path = typeof fact.data.endpoint === 'string' ? fact.data.endpoint : ''
-    if (!method || !path.startsWith('/')) continue
-    const key = `${fact.origin}|${method}|${path}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    const severity = typeof fact.data.severity === 'string' ? fact.data.severity : 'medium'
-    targets.push({
-      origin: fact.origin,
-      method,
-      pathTemplate: path,
-      riskScore: (SEVERITY_RISK[severity] ?? 84) + leadEvidenceRiskBonus(fact.data),
-      source: 'program_graph',
-      params: [],
-    })
-  }
-  // Facts are listed in store row order (ties broken by random row ids); severity-ranked probes
-  // must not inherit that order. Severity first, then a total identity order.
-  return targets.sort((a, b) =>
-    b.riskScore - a.riskScore ||
-    a.origin.localeCompare(b.origin) ||
-    a.method.localeCompare(b.method) ||
-    a.pathTemplate.localeCompare(b.pathTemplate))
 }

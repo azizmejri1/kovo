@@ -95,6 +95,7 @@ function makeFixture(t: { after: (fn: () => void) => void }): string {
   write(root, 'tests/kernel-spine.test.ts', T(''))
   write(root, 'tests/path-parity.test.ts', T(''))
   write(root, 'tests/sim/v9-cassette-replay.test.ts', T(''))
+  write(root, 'tests/sim/recall-default-on-replay.test.ts', T(''))
   for (let i = 0; i < FILLERS; i++) {
     const hub = i < 13 ? "import { hub } from '../src/hub.ts'\nvoid hub" : ''
     write(root, `tests/filler-${String(i).padStart(2, '0')}.test.ts`, T(hub))
@@ -108,7 +109,7 @@ function scoped(root: string, changed: string[]): ImpactResult {
   return r
 }
 
-const ALWAYS_ON = ['tests/kernel-spine.test.ts', 'tests/path-parity.test.ts', 'tests/sim/v9-cassette-replay.test.ts']
+const ALWAYS_ON = ['tests/kernel-spine.test.ts', 'tests/path-parity.test.ts', 'tests/sim/recall-default-on-replay.test.ts', 'tests/sim/v9-cassette-replay.test.ts']
 
 describe('computeImpactedTests closure (hermetic fixture)', () => {
   test('transitive static imports select the importing suite (test -> a -> b -> changed c)', (t) => {
@@ -123,7 +124,7 @@ describe('computeImpactedTests closure (hermetic fixture)', () => {
     for (const never of ['tests/excluded.test.ts', 'tests/ui-pinned.test.ts', 'tests/comment-only.test.ts', 'tests/filler-00.test.ts']) {
       assert.equal(r.selectedTests.includes(never), false, `${never} must not be selected`)
     }
-    assert.equal(r.fastTestCount, 33)
+    assert.equal(r.fastTestCount, 34)
   })
 
   test('dynamic import(), barrel export * from, template-import prefix, and path-literal spawn edges', (t) => {
@@ -191,7 +192,7 @@ describe('computeImpactedTests fail-closed triggers', () => {
     const root = makeFixture(t)
     const r = computeImpactedTests(root, ['src/hub.ts'], { env: {} })
     assert.equal(r.mode, 'full')
-    assert.match(r.reason, /impacted closure 14\/33 .* exceeds 40%/)
+    assert.match(r.reason, /impacted closure 14\/34 .* exceeds 40%/)
     assert.equal(computeImpactedTests(root, ['src/hub.ts'], { env: {}, maxClosureRatio: 0.5 }).mode, 'scoped')
   })
 

@@ -29,17 +29,17 @@ import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import type { MissingRoleGuardLead } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import { buildV9Grant, createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/v9/live-adapters.ts'
-import { createV9CoverageLedger } from '../src/server/v9/live-seam-helpers.ts'
-import { confirmMatrixSweepAnomalies } from '../src/server/v9/matrix-sweep-confirm.ts'
-import type { MatrixSweepAnomaly, MatrixSweepTransport } from '../src/server/v9/matrix-sweep.ts'
+import { buildV9Grant, createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
+import { confirmMatrixSweepAnomalies } from '../src/server/engine/matrix-sweep-confirm.ts'
+import type { MatrixSweepAnomaly, MatrixSweepTransport } from '../src/server/engine/matrix-sweep.ts'
 import {
   attachRawCapture, runOption7V9Engine,
   type EngineHttpRequest, type EngineHttpResponse, type InvestigatorAction,
-} from '../src/server/v9/option7-coordinator.ts'
-import { PersonaObjectLedger } from '../src/server/v9/persona-object-ledger.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
-import { WireTemplateCatalog } from '../src/server/v9/wire-template-catalog.ts'
+} from '../src/server/engine/option7-coordinator.ts'
+import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import {
   evaluateLiveTenancyOrRbac, registerBaselineIdsFromExchange, selectSecondaryTenancyOracle,
   type HostCanaryMintRecord, type IntraTenantRolePremise,

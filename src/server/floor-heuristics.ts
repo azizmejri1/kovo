@@ -261,110 +261,6 @@ export function baseFields(
 export const PRIVILEGED_ACTION_RE =
   /(?:^|[/_.-])(?:admin|administrator|administration|internal|manage|management|staff|superuser|privileged|backoffice|permissions?|roles?|grants?|scopes?|impersonate|feature[-_]?flags?)(?:$|[/_.-])/i
 
-/** Read routes whose primary security property is credential/audit disclosure rather than body-equality BOLA. */
-export const SENSITIVE_READ_ROUTE_RE =
-  /(?:^|[/_.-])(?:tokens?|keys?|secrets?|audit|auditlog|activity|logs?|config|export|apikeys?|links?|integrations?)(?:$|[/_.-])/i
-
-/**
- * Route shapes that hand the caller a new acting identity/scope (impersonation, act-as, tenant
- * switch). Mutating probes on these routes can change the instrument's own session, so their
- * bodies are restricted to benign content fields and mass-assignment is not run there.
- */
-export const IDENTITY_ASSUMPTION_ROUTE_RE =
-  /(?:^|[/_.-])(?:impersonat\w*|act[-_]?as|sudo|assume[-_]?role|switch[-_]?(?:tenant|org|store|user|account)|sts)(?:$|[/_.-])/i
-
-/** Dynamic path-segment shapes shared by route normalization, readback inference, and replay. */
-export const DYNAMIC_ID_SEGMENT_RE =
-  /(?:\/:[A-Za-z_][A-Za-z0-9_]*|\/\{\{id\}\}|\/\{[A-Za-z0-9_]+\}|\/\[[^\]]+\])/
-export const PLACEHOLDER_SEGMENT_RE = /^(:[A-Za-z0-9_]+|\{[^}]+\}|\[[^\]]+\])$/
-
-export function hasDynamicIdSegment(path: string): boolean {
-  return DYNAMIC_ID_SEGMENT_RE.test(path.split('?')[0])
-}
-
-export function pathHasFileHint(path: string): boolean {
-  return /(?:^|[/_.-])(?:download|downloads|file|files|asset|assets|view|serve|log|logs|journal|journals|billing[-_]?docs?|document|documents|attachment|attachments|backup|backups|archive|archives)(?:$|[/_.-])/i.test(path)
-}
-
-export function pathHasUrlHint(path: string): boolean {
-  return /(?:^|[/_.-])(?:avatar|avatars|image|images|photo|photos|logo|logos|media|thumbnail|webhook|webhooks|hook|hooks|callback|callbacks|integration|integrations|connector|connectors|proxy|proxies|fetch|remote|link|links|manifest|manifests)(?:$|[/_.-])/i.test(path)
-}
-
-export function pathHasXmlHint(path: string): boolean {
-  return /(?:^|[/_.-])(?:xml|import|imports|soap|saml|sso|svg|rss|wsdl|manifest|manifests|feed|feeds|upload|uploads|parse|backup|backups|archive|archives)(?:$|[/_.-])/i.test(path)
-}
-
-export function pathHasTemplateHint(path: string): boolean {
-  return /(?:^|[/_.-])(?:render|preview|template|templates|layout|layouts|report|reports|docs?|pages?|email|emails|snippet|snippets)(?:$|[/_.-])/i.test(path)
-}
-
-/**
- * Search-surface vocabulary. Membership is tested against whole path segments and whole tokens
- * within a segment (split on `-`, `_`, `.`), never as a substring of a longer word. `catalog` is a
- * listing noun, not a search surface and deliberately absent: derived `catalog*` routes must not
- * spend the SQL-injection quota without evidence that they read a query.
- */
-const SEARCH_HINT_TOKENS: ReadonlySet<string> = new Set([
-  'search', 'searches', 'lookup', 'find', 'filter', 'query', 'queries', 'browse',
-])
-
-function pathSegmentsOf(path: string): string[] {
-  return (path.split('?')[0] || '/').split('/').filter(Boolean)
-}
-
-/** Match a resource noun or its simple plural against whole path segments, never a substring. */
-export function pathHasNounSegment(path: string, noun: string, lastOnly = false): boolean {
-  const segments = pathSegmentsOf(path)
-  const candidates = lastOnly ? segments.slice(-1) : segments
-  const lower = noun.toLowerCase()
-  return candidates.some(segment => {
-    const value = segment.toLowerCase()
-    return value === lower || value === `${lower}s`
-  })
-}
-
-function segmentTokens(segment: string): string[] {
-  return segment.toLowerCase().split(/[-_.]+/).filter(Boolean)
-}
-
-export function pathHasSearchHint(path: string): boolean {
-  return pathSegmentsOf(path).some(segment => segmentTokens(segment).some(token => SEARCH_HINT_TOKENS.has(token)))
-}
-
-/** A route whose shape says it runs an operator-supplied host/command probe. */
-export function pathHasCommandHint(path: string): boolean {
-  return /(?:^|[/_.-])(?:diag|diagnostics?|exec|execute|command|cmd|shell|ping|nslookup|lookup|resolve|whois|healthcheck|system)(?:$|[/_.-])/i.test(path)
-}
-
-export function pathHasPrivilegedHint(path: string): boolean {
-  return PRIVILEGED_ACTION_RE.test(path)
-}
-
-export function pathHasRedirectHint(path: string): boolean {
-  return /(?:^|[/_.-])(?:redirect|return|callback|continue|resume|sso|oauth|authorize|checkout|download|export|next)(?:$|[/_.-])/i.test(path)
-}
-
-/** Field names that select or change identity/scope rather than describing record content. */
-export function isIdentityAssignmentField(field: string): boolean {
-  const snake = field.replace(/[A-Z]/g, ch => '_' + ch.toLowerCase()).replace(/[-.]/g, '_')
-  return /^(?:is_?_?admin|admin|role|roles|permission|permissions|privilege|privileges|grant|level|tenant|tenant_id|org|org_id|store|store_id|team|team_id|account|account_id|owner|owner_id|scope|acting|act_as|workspace|workspace_id|user|user_id|actor|subject|email)$/.test(snake)
-}
-
-/** Drop identity/scope selectors from a probe body (shallow and nested object levels). */
-export function withoutIdentityFields(body: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  for (const [field, value] of Object.entries(body)) {
-    if (isIdentityAssignmentField(field)) continue
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
-      const nested = withoutIdentityFields(value as Record<string, unknown>)
-      if (Object.keys(nested).length > 0) out[field] = nested
-      continue
-    }
-    out[field] = value
-  }
-  return out
-}
-
 // ---------------------------------------------------------------------------------------------
 // Baseline write & privilege-escalation field classification
 // ---------------------------------------------------------------------------------------------
@@ -382,9 +278,6 @@ export const BASELINE_SELECTOR_FIELD_RE =
   /(?:^|[_-])(?:id|uuid|owner|tenant|org|team|role|roles|permissions?|email|password|token|secret|key|created|updated)(?:$|[_-])/i
 export const BASELINE_STATE_FIELD_RE =
   /^(?:status|state|stage|phase|payment_state|fulfil?lment_state|lifecycle|visibility|priority|archived?|active)$/i
-export const CONSERVED_BALANCE_FIELD_RE = /balance|available|remaining|stock|on_?hand|quantity|credits?|points?/i
-export const CONSERVED_ECHO_FIELD_RE = /transfer|debit|charge|amount|count|redeem|used|quantity|qty|reserved/i
-export const CONSERVED_AMOUNT_FIELD_RE = /^(?:item_?|line_?|requested_?|reserved_?|redeem_?)?(?:amount|value|quantity|qty|count|units|seats|credits|points|total|redeem)$/i
 
 // ---------------------------------------------------------------------------------------------
 // Safe identifier / field / persona guards

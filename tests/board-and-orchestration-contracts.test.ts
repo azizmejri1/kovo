@@ -28,29 +28,8 @@ import {
   WarmSpecialistController,
 } from '../src/server/board-tools.ts'
 import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from '../src/server/discovery/graph/program-graph.ts'
-import {
-  CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
-  CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
-  CODE_LEAD_IDENTIFIER_FORMS_PER_ROUTE,
-  CODE_LEAD_PRIORITY_RISK,
-  deriveCodeLeadIdentifierTargets,
-  evaluateDispatchStop,
-  Execution,
-  isMultiStepAssignment,
-  MULTI_STEP_ASSIGNMENT_MAX_TURNS,
-  MULTI_STEP_ASSIGNMENT_MIN_TURNS,
-  planAssignmentBudget,
-  prioritizeCodeLeadTargets,
-  REINVESTIGATION_CAP,
-  ReinvestigationGuard,
-  tenantLabelsFromRoleLabels,
-} from '../src/server/execution.ts'
-import {
-  codeToRuntimeLead,
-  DET_LEAD_CODE_SLICE_MAX_BYTES,
-  graphLeadTargets,
-  seedCodeToRuntimeLeads,
-} from '../src/server/graph-leads.ts'
+import { CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS, CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS, evaluateDispatchStop, Execution, isMultiStepAssignment, MULTI_STEP_ASSIGNMENT_MAX_TURNS, MULTI_STEP_ASSIGNMENT_MIN_TURNS, planAssignmentBudget, REINVESTIGATION_CAP, ReinvestigationGuard } from '../src/server/execution.ts'
+import { codeToRuntimeLead, DET_LEAD_CODE_SLICE_MAX_BYTES, seedCodeToRuntimeLeads } from '../src/server/graph-leads.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
@@ -594,10 +573,6 @@ describe('white-box brief slice and diminishing-returns precision guard', () => 
     )
 
     internals(execution).seedCodeToRuntimeLeads(run, assignment, [withSlice, withoutSlice])
-    const targets = graphLeadTargets(storage.listFacts(run.id, { includeTainted: false, limit: 40 }))
-    assert.equal(targets.length, 1, 'same route/method dedupes to one floor target')
-    assert.equal(targets[0].riskScore, 92, 'high severity keeps its floor risk score')
-    assert.deepEqual(targets[0].params, [])
   })
 
   test('seedCodeToRuntimeLeads remains usable as a pure helper', async t => {
@@ -730,14 +705,6 @@ describe('Tier-A multi-hop dispatch and proof grounding', () => {
     return execution as unknown as Record<string, any>
   }
 
-  function lead(
-    method: string,
-    pathTemplate: string,
-    riskScore = 83,
-  ): { origin: string; method: string; pathTemplate: string; riskScore: number; params: Array<{ name: string; location: string }> } {
-    return { origin: ORIGIN, method, pathTemplate, riskScore, params: [] }
-  }
-
   function adminSlice(): CodeDataflowSlice {
     return {
       route: ADMIN_ROUTE,
@@ -776,76 +743,6 @@ describe('Tier-A multi-hop dispatch and proof grounding', () => {
       codeSlice: adminSlice(),
     }
   }
-
-  // ============================================================================
-  // 1. Tier-A ordering: code leads outrank the generic surface
-  // ============================================================================
-
-  test('code-lead routes are raised above the generic risk prefix without mutating input', () => {
-    const billing = lead('GET', '/v2/billing/invoices/:id', 88)
-    const report = lead('GET', '/v2/reports/export', 80)
-    const alreadyHigh = lead('PATCH', '/v3/admin/users/:id', 300)
-    const input = [billing, report, alreadyHigh]
-
-    const prioritized = prioritizeCodeLeadTargets(input)
-
-    assert.equal(prioritized[2], alreadyHigh, 'a route already above the floor keeps its identity')
-    assert.equal(prioritized[0]!.riskScore, CODE_LEAD_PRIORITY_RISK)
-    assert.equal(prioritized[1]!.riskScore, CODE_LEAD_PRIORITY_RISK)
-    assert.equal(billing.riskScore, 88, 'input objects are never mutated')
-    assert.equal(prioritized[0]!.pathTemplate, billing.pathTemplate)
-    assert.equal(prioritized[0]!.method, 'GET')
-  })
-
-  // ============================================================================
-  // 2. Identifier-form reads for a collection-less object route
-  // ============================================================================
-
-  test('identifier-form targets are bounded, GET-only, tenant-derived and deduped', () => {
-    const targets = [
-      lead('GET', '/v2/billing/invoices/:id', CODE_LEAD_PRIORITY_RISK),
-      lead('GET', '/v2/reports/export', CODE_LEAD_PRIORITY_RISK),
-      lead('PATCH', '/v3/admin/users/:id', CODE_LEAD_PRIORITY_RISK),
-    ]
-    const derived = deriveCodeLeadIdentifierTargets({
-      targets,
-      tenants: ['tenant-alpha', 'tenant-beta'],
-      existing: [{ origin: ORIGIN, method: 'GET', pathTemplate: '/v2/health' }],
-    })
-
-    assert.equal(derived.length, CODE_LEAD_IDENTIFIER_FORMS_PER_ROUTE, 'one bounded form set per object route')
-    assert.deepEqual(derived.map(target => target.pathTemplate), [
-      '/v2/billing/invoices/inv-alpha-1',
-      '/v2/billing/invoices/inv-alpha-2',
-    ])
-    assert.ok(derived.every(target => target.method === 'GET'), 'only benign reads are derived')
-    assert.ok(derived.every(target => target.riskScore === CODE_LEAD_PRIORITY_RISK))
-    assert.ok(derived.every(target => target.source === 'program_graph'))
-    assert.ok(derived.every(target => target.params.length === 0), 'derived reads add no inferred params')
-
-    const deduped = deriveCodeLeadIdentifierTargets({
-      targets,
-      tenants: ['tenant-alpha', 'tenant-beta'],
-      existing: [derived[0]!],
-    })
-    assert.deepEqual(deduped.map(target => target.pathTemplate), ['/v2/billing/invoices/inv-alpha-2'])
-
-    assert.equal(deriveCodeLeadIdentifierTargets({ targets, tenants: [], existing: [] }).length, 0)
-    assert.equal(deriveCodeLeadIdentifierTargets({ targets, tenants: ['tenant-alpha'], existing: [], perRoute: 0 }).length, 0)
-  })
-
-  test('tenant labels are parsed from declared persona role labels', () => {
-    assert.deepEqual(
-      tenantLabelsFromRoleLabels([
-        'member (tenant-alpha)',
-        'admin (tenant-alpha)',
-        'member (tenant-beta)',
-        'service (no-tenant-label)',
-        'member',
-      ]),
-      ['no-tenant-label', 'tenant-alpha', 'tenant-beta'],
-    )
-  })
 
   // ============================================================================
   // 3. Brief proof obligation

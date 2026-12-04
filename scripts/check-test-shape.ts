@@ -187,7 +187,6 @@ export const BASELINE_SOURCE_TEXT_REGEX_ASSERTS: Readonly<Record<string, number>
   'tests/v4-m3-worker-sast-templates.test.ts': 8,
   'tests/v5-m1-wiring-correctness.test.ts': 15,
   'tests/v6-coordinator.test.ts': 1,
-  'tests/v6-floor.test.ts': 4,
   'tests/v7-confirm-consistency.test.ts': 3,
   'tests/v7-proofreceipt.test.ts': 9,
   'tests/v8-composite-receipt.test.ts': 2,
@@ -262,7 +261,6 @@ export const BASELINE_SOURCE_TEXT_PROBES: Readonly<Record<string, number>> = Obj
   'tests/v5-m1-wiring-correctness.test.ts': 12,
   'tests/v6-coordinator-wire.test.ts': 6,
   'tests/v6-coordinator.test.ts': 5,
-  'tests/v6-floor.test.ts': 2,
   'tests/v7-confirm-consistency.test.ts': 1,
   'tests/v7-proofreceipt.test.ts': 11,
   'tests/v7-subdomain-discovery.test.ts': 1,
@@ -319,7 +317,7 @@ export const BASELINE_TICKET_PREFIX_FILES: Readonly<Record<string, number>> = Ob
  * wave renames them. Remove an entry once its wave merges; its files then fall under
  * `BASELINE_TICKET_PREFIX_FILES` (regenerate with `--print-baseline`).
  */
-export const ACTIVE_WAVE_TICKET_PREFIXES: readonly string[] = Object.freeze(['t2', 'v10'])
+export const ACTIVE_WAVE_TICKET_PREFIXES: readonly string[] = Object.freeze(['t2', 'v10', 'v11'])
 
 /**
  * Monotone ceiling on total LOC pins (`src.split('\n').length` over `src/**` text) across test files.

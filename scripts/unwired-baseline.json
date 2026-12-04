@@ -48,8 +48,6 @@
     "src/server/discovery/audit/semantic-audit.ts::mineGitSecurityHistory",
     "src/server/discovery/audit/semantic-audit.ts::scoreAndBuildSuspects",
     "src/server/discovery/audit/semantic-audit.ts::validateRawRuleYaml",
-    "src/server/discovery/detectors/deterministic-engine.ts::endpointClassPairKey",
-    "src/server/discovery/detectors/deterministic-engine.ts::stepCoveredByConfirmedPairs",
     "src/server/discovery/graph/program-graph.ts::CODE_DATAFLOW_SLICE_EXPANDED_BYTES",
     "src/server/discovery/graph/program-graph.ts::attachCodeSlicesToHypotheses",
     "src/server/discovery/graph/program-graph.ts::describeGuardDiffs",
@@ -97,7 +95,6 @@
     "src/server/orchestration/assignments/exec-dispatch.ts::structuredCoverageRouteMethodKey",
     "src/server/orchestration/planner/exec-recon-planner.ts::plannerDedupeTupleKey",
     "src/server/orchestration/planner/greybox-coverage.ts::buildGreyBoxOperationPersonaCoverage",
-    "src/server/orchestration/planner/greybox-fanout-archetypes.ts::summarizeGreyBoxArchetypes",
     "src/server/orchestration/scope/active-clock.ts::getAssignmentClock",
     "src/server/probes/context.ts::surfaceParamLocations",
     "src/server/probes/injection.ts::pickGroundTerm",
@@ -150,19 +147,26 @@
     "src/server/storage/repos/findings.ts::floorEnvelopeTrustForFinding",
     "src/server/storage/store-session.ts::STORE_SCHEMA_VERSION",
     "src/server/storage/store-session.ts::uniqueArtifactRunDirs",
+    "src/server/surface-engine.ts::probeDifferential",
     "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
     "src/server/tier3-approval.ts::bindBatchApprovalDecision",
     "src/server/tier3-approval.ts::registerBatchStateChangeGrants",
     "src/server/unified-diff.ts::validateUnifiedDiff",
-    "src/server/v9/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
+    "src/server/engine/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
     "src/server/verify-claims.ts::VERIFY_RESULT_MARKER",
     "src/server/verify/floor/floor-recipe-engine.ts::buildReplayReceipt",
+    "src/server/verify/floor/floor-recipe-engine.ts::planFloorCandidates",
+    "src/server/verify/floor/floor-recipe-engine.ts::recipeSpecRecord",
+    "src/server/verify/floor/floor-recipe-engine.ts::recipeVerificationResult",
+    "src/server/verify/floor/floor-recipe-engine.ts::runPlannedRecipe",
+    "src/server/verify/floor/floor-recipe-engine.ts::runTypedFloorSpec",
     "src/server/verify/floor/floor-recipes.ts::FLOOR_RECIPE_IDS",
     "src/server/verify/floor/floor-recipes.ts::LEGACY_UNWIRED_SPECKINDS",
     "src/server/verify/floor/floor-recipes.ts::recipeForSpecKind",
     "src/server/verify/inline/exec-verify.ts::IMMUTABLE_CONFIRMED_FINDING_FIELDS",
     "src/server/verify/inline/exec-verify.ts::guardConfirmedFindingMutation",
     "src/server/verify/inline/exec-verify.ts::runV8AgentScriptProof",
+    "src/server/verify/replay/replay-verifier.ts::assertNotRecipeWiredLegacyCall",
     "src/server/verify/rpc/verify-rpc.ts::createLocalAttemptFactory",
     "src/server/verify/script/verify-runner.ts::getKovoVerifyAliasUsage",
     "src/server/verify/script/verify-runner.ts::recordKovoVerifyAliasUsage",
@@ -303,12 +307,6 @@
       "expires": "2026-12-16"
     },
     {
-      "key": "src/server/orchestration/planner/greybox-fanout-archetypes.ts::summarizeGreyBoxArchetypes",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
       "key": "src/server/proof-receipt.ts::safeRegexTest",
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
@@ -393,7 +391,13 @@
       "expires": "2026-12-16"
     },
     {
-      "key": "src/server/v9/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
+      "key": "src/server/surface-engine.ts::probeDifferential",
+      "owner": "tierb-trim-det-engine",
+      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/engine/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
       "owner": "bughunt-xhigh-batch-01",
       "ticket": "S02-V9-RACE-BURST-RAW-SOCKET-RETIRE",
       "expires": "2026-12-15"
@@ -405,10 +409,46 @@
       "expires": "2026-12-12"
     },
     {
+      "key": "src/server/verify/floor/floor-recipe-engine.ts::planFloorCandidates",
+      "owner": "tierb-trim-det-engine",
+      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/verify/floor/floor-recipe-engine.ts::recipeSpecRecord",
+      "owner": "tierb-trim-det-engine",
+      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/verify/floor/floor-recipe-engine.ts::recipeVerificationResult",
+      "owner": "tierb-trim-det-engine",
+      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/verify/floor/floor-recipe-engine.ts::runPlannedRecipe",
+      "owner": "tierb-trim-det-engine",
+      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/verify/floor/floor-recipe-engine.ts::runTypedFloorSpec",
+      "owner": "tierb-trim-det-engine",
+      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
       "key": "src/server/verify/inline/exec-verify.ts::guardConfirmedFindingMutation",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/verify/replay/replay-verifier.ts::assertNotRecipeWiredLegacyCall",
+      "owner": "tierb-trim-det-engine",
+      "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
+      "expires": "2026-12-17"
     },
     {
       "key": "src/server/verify/script/verify-runner.ts::recordKovoVerifyAliasUsage",

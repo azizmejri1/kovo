@@ -462,10 +462,6 @@ test('M1.1: Execution constructs broker/browser with the run store and hydrates 
   assert.ok(/storage: this\.storage,\s*canaryBroker: this\.canaryBroker,/.test(executionSource))
 })
 
-test('M1.2: second-order scanning covers response headers', () => {
-  assert.ok(/const headerText = Object\.entries\(res\.respHeaders \?\? \{\}\)/.test(executionSource), 'response headers must be scanned')
-})
-
 // ============================================================================
 // 1.5 Enriched inline feedback + bounded Phase-3 refinement
 // ============================================================================
@@ -777,11 +773,6 @@ test('M1 worker reliability: docker failures report the real cause and never the
 // ============================================================================
 // M4 hand-off wiring (templates, Stage-1 LLM, SCA CVEs, Patch Gate 6)
 // ============================================================================
-
-test('M4 wiring: dependency correlation iterates all parsed packages with curated-advisory annotation', () => {
-  assert.ok(!executionSource.includes('highSignalPkgs'), 'the JS-only high-signal allowlist must be gone')
-  assert.match(executionSource, /hasCuratedAdvisory\(dep\.ecosystem, dep\.package\)/)
-})
 
 test('M4 wiring: Patch Gate 6 passes labRetest with an authorized baseline caller', () => {
   assert.match(executionSource, /const labHandle = this\.getLabTargetHandle\(run\.id\)/)
