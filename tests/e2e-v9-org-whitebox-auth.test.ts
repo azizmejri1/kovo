@@ -97,6 +97,47 @@ async function listen(server: HttpServer | NetServer): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 }
 
+function listenOn(server: HttpServer | NetServer, port: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (err: Error): void => { server.off('listening', onListening); reject(err) }
+    const onListening = (): void => { server.off('error', onError); resolve() }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(port, '127.0.0.1')
+  })
+}
+
+/**
+ * Binds `servers` on strictly ascending loopback ports so their origins sort (as strings) in array order. The run orders
+ * approved candidates by origin and its primary origin (`approvedOrigins[0]`) absorbs the org's unattributed static repo
+ * routes, so random ephemeral ports made the primary origin (and whether the request budget held) a coin flip.
+ */
+async function listenAscending(servers: ReadonlyArray<HttpServer | NetServer>): Promise<string[]> {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const origins: string[] = []
+    try {
+      let floor = 0
+      for (const server of servers) {
+        if (floor === 0) await listenOn(server, 0)
+        else {
+          for (let port = floor + 1; ; port += 1) {
+            if (port > 65_535) throw new Error('loopback port range exhausted')
+            try { await listenOn(server, port); break } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw err }
+          }
+        }
+        floor = (server.address() as AddressInfo).port
+        origins.push(`http://127.0.0.1:${floor}`)
+      }
+      // Ports of different digit counts would not sort as strings: retry from a fresh ephemeral port.
+      if (origins.every((o, i) => i === 0 || origins[i - 1]! < o)) return origins
+    } catch (err) {
+      if (attempt === 7) throw err
+    }
+    await Promise.all(servers.filter(s => s.listening).map(s => new Promise<void>(resolve => s.close(() => resolve()))))
+  }
+  throw new Error('could not bind loopback servers on ascending ports')
+}
+
 const closeHttp = (server: HttpServer): Promise<void> => new Promise(resolve => { server.closeAllConnections(); server.close(() => resolve()) })
 
 function send(res: ServerResponse, status: number, type: string, body: string): void {
@@ -217,7 +258,8 @@ async function startOrg(sessions: Map<string, string>, opts: { loginUser?: strin
     socket.resume() // read and discard; never reply
   })
 
-  const [authOrigin, apiOrigin, tarpitOrigin, edgeOrigin] = await Promise.all([listen(auth), listen(api), listen(tarpit), listen(edge)])
+  // Origin sort order == seed order [api, tarpit, edge, auth]: the persona origin always sorts LAST (never the primary origin).
+  const [apiOrigin, tarpitOrigin, edgeOrigin, authOrigin] = await listenAscending([api, tarpit, edge, auth])
   return {
     auth: authOrigin!, api: apiOrigin!, tarpit: tarpitOrigin!, edge: edgeOrigin!, hits, login,
     async close() {
@@ -563,6 +605,9 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   })
 
   const before = storage.run(runId)
+  // Fixture precondition (deterministic origin order): the anonymous API host is the primary origin and the persona origin
+  // is last, so the org's unattributed monorepo routes never land on the persona origin's matrix sweep.
+  assert.deepEqual([...new Set(before.candidates.filter(c => before.approved.includes(c.id)).map(c => c.origin))], [api, tarpit, edge, auth], 'approved origins follow the pinned ascending-port order')
   assert.equal(new Set(before.candidates.filter(c => before.approved.includes(c.id)).map(c => c.origin)).size, 4, '4 approved origins')
   assert.equal(before.approvedPersonaIds.length, 2)
   assert.equal(runLabel(before.goal, before.label), 'Autonomous Scan', 'built-in Autonomous Scan goal renders as a concise run title')

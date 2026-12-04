@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
@@ -397,9 +397,17 @@ describe('static-check runner, parse cache, and fast-test batching', async () =>
   // 5. run-fast-tests.sh: case-level quarantine in batches, flag env, no silent retry
   // ============================================================================
 
-  function runFastRunner(args: string[]) {
-    const res = spawnSync('bash', [join(REPO_ROOT, 'scripts/run-fast-tests.sh'), '--suites-only', '--json', '--jobs', '2', ...args], {
-      cwd: REPO_ROOT,
+  // The runner treats its own checkout root (`cd "$(dirname BASH_SOURCE)/.."`, logical path) as `repoRoot` and fails `ok`
+  // on ANY `benchmarks/results` drift there. Under the parallel gate a sibling suite deliberately leaks a ledger file into
+  // the real checkout's `benchmarks/results/runs/`, which flipped these fixture runs to `ok: false`. Run the real script
+  // through a per-test shadow root (symlinked `scripts/` + `node_modules`) so the drift snapshot only sees this sandbox.
+  function runFastRunner(dir: string, args: string[]) {
+    const root = join(dir, 'shadow-root')
+    mkdirSync(root)
+    symlinkSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), 'dir')
+    symlinkSync(join(REPO_ROOT, 'node_modules'), join(root, 'node_modules'), 'dir')
+    const res = spawnSync('bash', [join(root, 'scripts/run-fast-tests.sh'), '--suites-only', '--json', '--jobs', '2', ...args], {
+      cwd: root,
       env: { ...process.env, KOVO_FAST_TEST_TIMINGS: '0' },
       encoding: 'utf8',
       timeout: 90_000,
@@ -437,7 +445,7 @@ describe('static-check runner, parse cache, and fast-test batching', async () =>
       maxQuarantinedCases: 1,
       entries: [{ file: 'tests/q-cases.test.ts', testName: 'known quarantined failure', ownerStream: 'triage-t2', reason: 'tracked', expires: '2026-12-10' }],
     }))
-    const res = runFastRunner(['--tests-dir', testsDir, '--quarantine', qPath, '--now', '2026-12-03'])
+    const res = runFastRunner(dir, ['--tests-dir', testsDir, '--quarantine', qPath, '--now', '2026-12-03'])
     assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
     const p = res.parsed!
     assert.equal(p.ok, true)
@@ -474,7 +482,7 @@ describe('static-check runner, parse cache, and fast-test batching', async () =>
     writeFileSync(join(testsDir, 'ok.test.ts'), PURE_SRC)
     const qPath = join(dir, 'QUARANTINE.json')
     writeFileSync(qPath, JSON.stringify({ version: 2, maxQuarantinedCases: 0, entries: [] }))
-    const res = runFastRunner(['--tests-dir', testsDir, '--quarantine', qPath])
+    const res = runFastRunner(dir, ['--tests-dir', testsDir, '--quarantine', qPath])
     assert.notEqual(res.status, 0, `a failing file must fail the run:\n${res.stdout}`)
     const p = res.parsed!
     assert.equal(p.ok, false)
