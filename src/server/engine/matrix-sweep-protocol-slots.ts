@@ -5,6 +5,7 @@
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { decodeProtocolRequest, type DecodedRequest } from '../protocol/operation-ir.ts'
+import { BidirectionalSlotCodec, type SlotNode, type SlotTree } from '../protocol/slot-codec.ts'
 import type { MatrixSweepHttpResponse, MatrixSweepIdSlot, MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
 import { getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, isMutatingActionName, mergeServerActions, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type ServerActionParamShape } from './next-action-hydrate.ts'
 import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
@@ -107,7 +108,6 @@ export function findLeafRouteEntry(pathTemplate: string, entries: readonly Perso
   }
   return undefined
 }
-
 /**
  * Replace ALL `:param`, `[param]`, `{param}` segments globally against `PersonaObjectLedger` entries.
  * Intermediate params MUST resolve from the ledger (returns `null` if missing — never leaks literal `[param]`).
@@ -131,7 +131,6 @@ export function materializeMultiParamPath(template: string, primaryId: string | 
     if (!primaryId) return `${pathOnly}${qs}`
     return pathOnly.endsWith(`/${primaryId}`) ? `${pathOnly}${qs}` : `${pathOnly.replace(/\/+$/, '')}/${encodeURIComponent(primaryId)}${qs}`
   }
-
   const usedIds = new Set<string>(); let cursor = 0, out = ''
   for (let i = 0; i < matches.length; i += 1) {
     const match = matches[i]!, isLeaf = i === matches.length - 1; out += pathOnly.slice(cursor, match.index); cursor = match.index + match.raw.length
@@ -211,7 +210,6 @@ function pickVictimEntry(entity: string, entries: readonly PersonaObjectEntry[],
   }
   return allowFallback ? (entries.find(e => PRIMARY_ID_KEYS.has(normKey(e.fieldName))) ?? entries[0]) : undefined
 }
-
 export interface PlanProtocolMatrixSlotsInput {
   readonly sdlOperations: readonly GraphqlSdlOperation[]; readonly routes: readonly GridRoute[]; readonly victimEntries: readonly PersonaObjectEntry[]; readonly victimTenant: string
   readonly crossAttacker: MatrixSweepPersona | undefined; readonly intraActor: MatrixSweepPersona | undefined; readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly obligations?: readonly DataAccessObligation[]
@@ -300,7 +298,6 @@ function collectProtocolSlotCandidates(input: ProtocolSlotSurfaceInput): Protoco
       pushIntra(`intra_tenant_role_premise:trpc:${parsed.procedure}`, { transport: dec.transport, method: 'POST', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, body: JSON.stringify(bodyObj) }, 'owner', `tRPC privileged mutation ${parsed.procedure}`, { ledgerMatch: Boolean(matched), idEvidence: victimEntries.length > 0, fanIn: fanOf(entity) })
     }
   }
-
   // Next.js Server Actions (`POST <pageRoute>` with `Next-Action: <id>` and `Accept: text/x-component`).
   const mergedServerActions = mergeServerActions(input.runtimeServerActions, input.discoveredServerActions, getDiscoveredServerActions(routes))
   const shapeByName = new Map<string, ServerActionParamShape>((input.serverActionShapes ?? getServerActionShapes(routes)).map(s => [s.actionName.toLowerCase(), s]))
@@ -354,7 +351,6 @@ function collectProtocolSlotCandidates(input: ProtocolSlotSurfaceInput): Protoco
       }, { ledgerMatch: Boolean(fkEntry), idEvidence: true, fanIn: fanOf(canonicalEntity(fkEntry?.entityKind ?? '')) })
     }
   }
-
   // REST & tRPC create mutations referencing a secondary FK (`projectId`, `team_id`, `teamId`, `organizationId`, etc.).
   if (crossAttacker && victimEntries.length > 0) {
     for (const r of sortedRoutes) {
@@ -412,7 +408,6 @@ function collectProtocolSlotCandidates(input: ProtocolSlotSurfaceInput): Protoco
   }
   return out
 }
-
 function leafEntityOfPath(pathTemplate: string): string {
   const parsedTrpc = parseTrpcRoute(pathTemplate)
   if (parsedTrpc) return canonicalEntity(parsedTrpc.router || graphqlEntityFromField(parsedTrpc.action))
@@ -483,12 +478,10 @@ export function buildProtocolSlotWireFallback(slot: MatrixSweepSlot, entries: re
   }
   return MUTATING_METHODS.has(method) && method !== 'DELETE' ? { path, bodyObj: buildPlausibleMutationBody(slot, entries) } : { path }
 }
-
 export interface GraphqlBaselineSeedSpec {
   readonly origin: string; readonly path: string; readonly field: string
   readonly operationKey: string; readonly body: string; readonly connectionRetryBody?: string; readonly prio: number
 }
-
 export function buildGraphqlBaselineSeedSpecs(sdlOperations: readonly GraphqlSdlOperation[], routes: readonly GridRoute[], allowedOrigins: ReadonlySet<string>): readonly GraphqlBaselineSeedSpec[] {
   if (sdlOperations.length === 0 || allowedOrigins.size === 0) return []
   const primaryByOrigin = new Map<string, string>(), metaByOrigin = new Map<string, string>()
@@ -566,7 +559,6 @@ function parentCollectionPath(pathTemplate: string): { path: string; entityKind:
   const parentSegs = segs.slice(0, -1), last = parentSegs[parentSegs.length - 1]!.toLowerCase()
   return parentSegs.some(s => PARAM_TOKEN_RE.test(s)) || GENERIC_SEG_RE.test(last) ? null : { path: `/${parentSegs.join('/')}`, entityKind: last.replace(/s$/, '') }
 }
-
 export function collectBaselineSeedCandidates(
   routes: readonly GridRoute[], allowed: ReadonlySet<string>, alreadySeeded: ReadonlySet<string>,
   victimLedgerKinds: ReadonlySet<string>, hasLedger: boolean,
@@ -592,192 +584,182 @@ export function collectBaselineSeedCandidates(
   candidates.sort((a, b) => a.prio - b.prio || a.path.localeCompare(b.path) || a.origin.localeCompare(b.origin))
   return { candidates, seen }
 }
-
-// V11 Protocol-Aware ID Slot Inference & Victim-ID Substitution (REST, tRPC, GraphQL, Next-Action)
+// V11/C8-S3 Protocol-Aware ID Slot Inference & Victim-ID Substitution via Bidirectional SlotTree Codec
+const PROTOCOL_SLOT_CODEC = new BidirectionalSlotCodec()
 const ID_SLOT_KEY_RE = /^(?:id|_id|uuid|guid|uid|cuid|ulid|[a-z][a-z0-9]*(?:Id|_id|Uuid|_uuid))$/
 const isPlainObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object' && !Array.isArray(v))
-const isSuperJsonEnv = (v: unknown): v is { json: unknown; meta?: unknown } => isPlainObj(v) && 'json' in v && Object.keys(v).every(k => k === 'json' || k === 'meta')
-const isBatchObj = (v: unknown): v is Record<string, unknown> => isPlainObj(v) && Object.keys(v).length > 0 && Object.keys(v).every(k => /^\d+$/.test(k))
-const decodeSegSafe = (s: string): string => { try { return decodeURIComponent(s) } catch { return s } }
 const parseJsonSafe = (raw?: string): unknown => { if (!raw) return undefined; const t = raw.trim(); if (!t) return undefined; try { return JSON.parse(t) } catch { return undefined } }
-
-function findFirstIdLeaf(node: unknown, opts: { wantVal?: string; wantKey?: string; ledgerIds?: ReadonlySet<string> }, depth = 0): { fieldName: string; value: string } | undefined {
-  if (depth > 6 || !isPlainObj(node)) return undefined
-  if (opts.wantVal) for (const [k, v] of Object.entries(node)) { if ((typeof v === 'string' || typeof v === 'number') && String(v) === opts.wantVal) return { fieldName: k, value: String(v) }; const sub = findFirstIdLeaf(v, opts, depth + 1); if (sub) return sub }
-  if (opts.ledgerIds?.size) for (const [k, v] of Object.entries(node)) { if ((typeof v === 'string' || typeof v === 'number') && opts.ledgerIds.has(String(v))) return { fieldName: k, value: String(v) }; const sub = findFirstIdLeaf(v, opts, depth + 1); if (sub) return sub }
-  if (opts.wantKey) for (const [k, v] of Object.entries(node)) { if (normKey(k) === normKey(opts.wantKey) && (typeof v === 'string' || typeof v === 'number') && String(v).trim()) return { fieldName: k, value: String(v) }; const sub = findFirstIdLeaf(v, opts, depth + 1); if (sub) return sub }
-  for (const [k, v] of Object.entries(node)) { if (ID_SLOT_KEY_RE.test(k) && (typeof v === 'string' || typeof v === 'number') && String(v).trim()) return { fieldName: k, value: String(v) }; const sub = findFirstIdLeaf(v, opts, depth + 1); if (sub) return sub }
+const leafLogicalName = (leaf: SlotNode): string => (typeof leaf.meta?.logicalFieldName === 'string' && leaf.meta.logicalFieldName ? leaf.meta.logicalFieldName : leaf.name)
+const isPatchableIdLeaf = (leaf: SlotNode): boolean => leaf.mutable && leaf.kind === 'scalar' && !leaf.meta?.flightSentinel && !leaf.meta?.flightControlPart
+const isScalarTextVal = (v: SlotNode['value']): v is string | number => typeof v === 'string' || typeof v === 'number'
+function findFirstIdLeafInSlots(leaves: readonly SlotNode[], opts: { wantVal?: string; wantKey?: string; ledgerIds?: ReadonlySet<string> }): { fieldName: string; value: string } | undefined {
+  if (opts.wantVal) for (const l of leaves) if (isScalarTextVal(l.value) && String(l.value) === opts.wantVal) return { fieldName: leafLogicalName(l), value: String(l.value) }
+  if (opts.ledgerIds?.size) for (const l of leaves) if (isScalarTextVal(l.value) && opts.ledgerIds.has(String(l.value))) return { fieldName: leafLogicalName(l), value: String(l.value) }
+  if (opts.wantKey) {
+    const wantNorm = normKey(opts.wantKey)
+    for (const l of leaves) if ((normKey(l.name) === wantNorm || normKey(leafLogicalName(l)) === wantNorm) && isScalarTextVal(l.value) && String(l.value).trim()) return { fieldName: leafLogicalName(l), value: String(l.value) }
+  }
+  for (const l of leaves) {
+    const logical = leafLogicalName(l)
+    if ((ID_SLOT_KEY_RE.test(l.name) || ID_SLOT_KEY_RE.test(logical)) && isScalarTextVal(l.value) && String(l.value).trim()) return { fieldName: logical, value: String(l.value) }
+  }
   return undefined
 }
-function replaceIdInRecord(node: Record<string, unknown>, fieldName: string, originalValue: string, victimId: string): boolean {
-  const walkExact = (cur: unknown, d: number): boolean => {
-    if (d > 6 || !isPlainObj(cur)) return false; let hit = false
-    for (const [k, v] of Object.entries(cur)) {
-      if ((typeof v === 'string' || typeof v === 'number') && String(v) === originalValue) { cur[k] = victimId; hit = true }
-      else if (isPlainObj(v) && walkExact(v, d + 1)) hit = true
+function selectPatchSlotPaths(leaves: readonly SlotNode[], fieldName: string, origVal: string): string[] {
+  if (origVal) {
+    const exact = leaves.filter(l => isScalarTextVal(l.value) && String(l.value) === origVal).map(l => l.path)
+    if (exact.length > 0) return exact
+  }
+  const pickPerGroup = (predicate: (l: SlotNode) => boolean): string[] => {
+    const picked: string[] = [], seenGroups = new Set<string>()
+    for (const l of leaves) {
+      if (!(isScalarTextVal(l.value) || l.value === null) || !predicate(l)) continue
+      const g = l.meta?.batchIndex !== undefined ? `batch:${String(l.meta.batchIndex)}` : 'single'
+      if (seenGroups.has(g)) continue
+      seenGroups.add(g); picked.push(l.path)
     }
-    return hit
+    return picked
   }
-  if (originalValue && walkExact(node, 0)) return true
-  const walkKey = (cur: unknown, matchFn: (k: string) => boolean, d: number): boolean => {
-    if (d > 6 || !isPlainObj(cur)) return false
-    for (const [k, v] of Object.entries(cur)) {
-      if (matchFn(k) && (typeof v === 'string' || typeof v === 'number' || v === null)) { cur[k] = victimId; return true }
-      if (isPlainObj(v) && walkKey(v, matchFn, d + 1)) return true
-    }
-    return false
+  if (fieldName) {
+    const wantNorm = normKey(fieldName)
+    const byKey = pickPerGroup(l => normKey(l.name) === wantNorm || normKey(leafLogicalName(l)) === wantNorm)
+    if (byKey.length > 0) return byKey
   }
-  return (fieldName ? walkKey(node, k => normKey(k) === normKey(fieldName), 0) : false) || walkKey(node, k => ID_SLOT_KEY_RE.test(k), 0)
+  return pickPerGroup(l => ID_SLOT_KEY_RE.test(l.name) || ID_SLOT_KEY_RE.test(leafLogicalName(l)))
 }
-function replaceTrpcPayload(node: unknown, fieldName: string, originalValue: string, victimId: string, allowInject: boolean): { ok: boolean; value: unknown } {
-  if (Array.isArray(node)) {
-    let hit = false; const next = node.map(item => { const r = replaceTrpcPayload(item, fieldName, originalValue, victimId, allowInject); if (r.ok) hit = true; return r.value })
-    return { ok: hit, value: next }
-  }
-  if (isBatchObj(node)) {
-    let hit = false; for (const k of Object.keys(node)) { const r = replaceTrpcPayload(node[k], fieldName, originalValue, victimId, allowInject); if (r.ok) { node[k] = r.value; hit = true } }
-    return { ok: hit, value: node }
-  }
-  if (isSuperJsonEnv(node)) {
-    const inner = replaceTrpcPayload(node.json, fieldName, originalValue, victimId, allowInject)
-    if (inner.ok) node.json = inner.value
-    return { ok: inner.ok, value: node }
-  }
-  if (typeof node === 'string' || typeof node === 'number') return (originalValue ? String(node) === originalValue : (fieldName === 'input' || allowInject)) ? { ok: true, value: victimId } : { ok: false, value: node }
-  if (isPlainObj(node)) {
-    if (replaceIdInRecord(node, fieldName, originalValue, victimId)) return { ok: true, value: node }
-    if (allowInject && fieldName && Object.keys(node).length === 0) { node[fieldName] = victimId; return { ok: true, value: node } }
-  }
-  return { ok: false, value: node }
+const applySlotPatches = (tree: SlotTree, slotPaths: readonly string[], victimId: string): SlotTree => slotPaths.reduce((next, p) => PROTOCOL_SLOT_CODEC.patchSlot(next, p, victimId), tree)
+function encodePatchedSub(tree: SlotTree, origBody: string | undefined): SubstituteVictimIdResult {
+  const encoded = PROTOCOL_SLOT_CODEC.encode(tree)
+  const body = encoded.body !== undefined ? encoded.body : origBody
+  return { ok: true, path: encoded.path, ...(body !== undefined ? { body } : {}), substituted: true }
 }
-
-/** Infer typed `MatrixSweepIdSlot` from protocol request metadata (`argSlots`, pathTemplate, tRPC/GraphQL/REST). */
+/** Infer typed `MatrixSweepIdSlot` from protocol request metadata (`argSlots`, pathTemplate, tRPC/GraphQL/REST/form/multipart/Next-Action). */
 export function inferIdSlotFromRequest(input: {
   readonly transport?: string; readonly method: string; readonly path: string; readonly pathTemplate?: string
-  readonly body?: string; readonly decoded?: DecodedRequest; readonly originalValue?: string; readonly fieldName?: string
+  readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly decoded?: DecodedRequest; readonly originalValue?: string; readonly fieldName?: string
   readonly victimEntries?: readonly PersonaObjectEntry[]
 }): MatrixSweepIdSlot | undefined {
-  const [pathOnly = '/', qs = ''] = input.path.split('?'), method = input.method.toUpperCase()
-  const transport = input.transport ?? input.decoded?.transport ?? (isTrpcPath(pathOnly) ? 'trpc' : (GQL_PATH_RE.test(pathOnly) || GQL_METADATA_PATH_RE.test(pathOnly)) ? 'graphql' : 'rest')
+  const [pathOnly = '/'] = input.path.split('?'), method = input.method.toUpperCase()
+  const transport = input.transport ?? input.decoded?.transport ?? (isTrpcPath(pathOnly) ? 'trpc' : (GQL_PATH_RE.test(pathOnly) || GQL_METADATA_PATH_RE.test(pathOnly)) ? 'graphql' : (headerCI(input.headers, 'next-action') ? 'next-action' : 'rest'))
   const ledgerIds = input.victimEntries?.length ? new Set(input.victimEntries.map(e => e.resourceId)) : undefined
   const want = { ...(input.originalValue ? { wantVal: input.originalValue } : {}), ...(input.fieldName ? { wantKey: input.fieldName } : {}), ...(ledgerIds ? { ledgerIds } : {}) }
+  const tree = PROTOCOL_SLOT_CODEC.decode({ method, path: input.path, ...(input.headers ? { headers: input.headers } : {}), ...(input.body !== undefined ? { body: input.body } : {}), transport, ...(input.pathTemplate ? { pathTemplate: input.pathTemplate } : {}) })
   if (transport === 'trpc' || isTrpcPath(pathOnly)) {
-    const raw = method === 'GET' ? parseJsonSafe(new URLSearchParams(qs).get('input') ?? undefined) : parseJsonSafe(input.body)
-    const unwrapped = isBatchObj(raw) ? raw['0'] : Array.isArray(raw) ? raw[0] : raw
-    const superjson = isSuperJsonEnv(unwrapped), inner = superjson ? unwrapped.json : unwrapped
-    const hit = findFirstIdLeaf(inner, want) ?? (typeof inner === 'string' && inner.trim() ? { fieldName: 'input', value: inner } : undefined)
-    if (hit) return { transport: 'trpc', location: method === 'GET' ? 'query' : 'body', fieldName: hit.fieldName, originalValue: hit.value, superjson }
-    return input.originalValue ? { transport: 'trpc', location: method === 'GET' ? 'query' : 'body', fieldName: input.fieldName || 'id', originalValue: input.originalValue, superjson } : undefined
+    const loc = method === 'GET' ? 'query' : 'body', superjson = Boolean(tree.framing.trpc?.superjson)
+    const trpcLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === loc && l.meta?.trpc === true && (l.meta?.batchIndex === undefined || String(l.meta.batchIndex) === '0'))
+    const hit = findFirstIdLeafInSlots(trpcLeaves, want) ?? (() => { const prim = trpcLeaves.find(l => l.name === 'input' && typeof l.value === 'string' && l.value.trim()); return prim ? { fieldName: 'input', value: String(prim.value) } : undefined })()
+    if (hit) return { transport: 'trpc', location: loc, fieldName: hit.fieldName, originalValue: hit.value, superjson }
+    return input.originalValue ? { transport: 'trpc', location: loc, fieldName: input.fieldName || 'id', originalValue: input.originalValue, superjson } : undefined
   }
   if (transport === 'graphql' || GQL_PATH_RE.test(pathOnly) || GQL_METADATA_PATH_RE.test(pathOnly)) {
-    const parsed = parseJsonSafe(input.body), env = Array.isArray(parsed) ? parsed[0] : parsed
-    const vars = isPlainObj(env) && isPlainObj(env.variables) ? env.variables : (method === 'GET' ? parseJsonSafe(new URLSearchParams(qs).get('variables') ?? undefined) : undefined)
-    const hit = findFirstIdLeaf(vars, want)
+    const varLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.meta?.graphqlVariable === true && (l.meta?.batchIndex === undefined || Number(l.meta.batchIndex) === 0))
+    const inlineLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.meta?.graphqlInlineArg === true && (l.meta?.batchIndex === undefined || Number(l.meta.batchIndex) === 0))
+    const hit = findFirstIdLeafInSlots(varLeaves, want) ?? findFirstIdLeafInSlots(inlineLeaves, want)
     if (hit) return { transport: 'graphql', location: method === 'GET' ? 'query' : 'body', fieldName: hit.fieldName, originalValue: hit.value }
     return input.originalValue ? { transport: 'graphql', location: 'body', fieldName: input.fieldName || 'id', originalValue: input.originalValue } : undefined
   }
-  const segs = pathOnly.split('/').filter(Boolean), tplSegs = input.pathTemplate ? (stripLeadingMethod(input.pathTemplate).split('?')[0] ?? '').split('/').filter(Boolean) : []
+  const pathLeaves = tree.leaves.filter(l => l.location === 'path')
   if (input.originalValue) {
-    for (let i = segs.length - 1; i >= 0; i -= 1) if (decodeSegSafe(segs[i]!) === input.originalValue) {
-      const m = tplSegs[i] ? PARAM_TOKEN_GLOBAL_RE.exec(tplSegs[i]!) : null; PARAM_TOKEN_GLOBAL_RE.lastIndex = 0
-      return { transport: 'rest', location: 'path', fieldName: m?.[1] ?? m?.[2] ?? m?.[3] ?? input.fieldName ?? 'id', originalValue: input.originalValue, pathSegmentIndex: i }
+    for (let i = pathLeaves.length - 1; i >= 0; i -= 1) {
+      const leaf = pathLeaves[i]!
+      if (String(leaf.value ?? '') === input.originalValue) {
+        const paramName = typeof leaf.meta?.paramName === 'string' ? leaf.meta.paramName : undefined
+        return { transport: 'rest', location: 'path', fieldName: paramName ?? input.fieldName ?? 'id', originalValue: input.originalValue, pathSegmentIndex: i }
+      }
     }
   }
-  if (tplSegs.length === segs.length) {
-    for (let i = tplSegs.length - 1; i >= 0; i -= 1) {
-      PARAM_TOKEN_GLOBAL_RE.lastIndex = 0; const m = PARAM_TOKEN_GLOBAL_RE.exec(tplSegs[i]!)
-      if (m) return { transport: 'rest', location: 'path', fieldName: m[1] ?? m[2] ?? m[3] ?? 'id', originalValue: decodeSegSafe(segs[i]!), pathSegmentIndex: i }
+  for (let i = pathLeaves.length - 1; i >= 0; i -= 1) {
+    const leaf = pathLeaves[i]!
+    if (leaf.meta?.isTemplateParam === true) {
+      return { transport: 'rest', location: 'path', fieldName: typeof leaf.meta.paramName === 'string' ? leaf.meta.paramName : 'id', originalValue: String(leaf.value ?? ''), pathSegmentIndex: i }
     }
   }
-  if (qs) {
-    const qObj: Record<string, string> = {}; for (const [k, v] of new URLSearchParams(qs)) qObj[k] = v
-    const hit = findFirstIdLeaf(qObj, want); if (hit) return { transport: 'rest', location: 'query', fieldName: hit.fieldName, originalValue: hit.value }
+  const queryLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === 'query')
+  if (queryLeaves.length > 0) {
+    const hit = findFirstIdLeafInSlots(queryLeaves, want)
+    if (hit) return { transport: 'rest', location: 'query', fieldName: hit.fieldName, originalValue: hit.value }
   }
-  const bHit = findFirstIdLeaf(parseJsonSafe(input.body), want)
+  const bodyLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === 'body')
+  const bHit = findFirstIdLeafInSlots(bodyLeaves, want)
   if (bHit) return { transport: transport === 'next-action' ? 'next-action' : 'rest', location: 'body', fieldName: bHit.fieldName, originalValue: bHit.value }
   return undefined
 }
-
 export interface SubstituteVictimIdInput {
   readonly method: string; readonly path: string; readonly headers?: Readonly<Record<string, string>>; readonly body?: string
   readonly transport?: string; readonly pathTemplate?: string; readonly idSlot?: MatrixSweepIdSlot; readonly victimId: string
 }
 export interface SubstituteVictimIdResult { readonly ok: boolean; readonly path: string; readonly body?: string; readonly substituted: boolean; readonly reason?: string }
-
-/** Protocol-aware victim ID substitution across tRPC (GET/POST + superjson/batch), GraphQL (recursive variables), Next-Action, and REST (exact path segment/query/body). */
+/** Protocol-aware victim ID substitution routed through `BidirectionalSlotCodec` across tRPC (GET/POST + SuperJSON/batch), GraphQL (JSON/raw), Next-Action (Flight array/multipart), and REST (path/query/JSON/form-urlencoded/multipart). */
 export function substituteVictimIdInRequest(input: SubstituteVictimIdInput): SubstituteVictimIdResult {
-  const qIdx = input.path.indexOf('?'), pathOnly = qIdx >= 0 ? input.path.slice(0, qIdx) : input.path, qs = qIdx >= 0 ? input.path.slice(qIdx) : ''
+  const qIdx = input.path.indexOf('?'), pathOnly = qIdx >= 0 ? input.path.slice(0, qIdx) : input.path
   const method = input.method.toUpperCase(), slot = input.idSlot, fieldName = slot?.fieldName ?? '', origVal = slot?.originalValue ?? ''
   const transport = input.transport ?? slot?.transport ?? (isTrpcPath(pathOnly) ? 'trpc' : (GQL_PATH_RE.test(pathOnly) || GQL_METADATA_PATH_RE.test(pathOnly)) ? 'graphql' : (headerCI(input.headers, 'next-action') ? 'next-action' : 'rest'))
   const fail = (reason: string): SubstituteVictimIdResult => ({ ok: false, path: input.path, ...(input.body !== undefined ? { body: input.body } : {}), substituted: false, reason })
-
+  const tree = PROTOCOL_SLOT_CODEC.decode({ method, path: input.path, ...(input.headers ? { headers: input.headers } : {}), ...(input.body !== undefined ? { body: input.body } : {}), transport, ...(input.pathTemplate ? { pathTemplate: input.pathTemplate } : {}) })
   if (transport === 'trpc' || isTrpcPath(pathOnly)) {
-    if (method === 'GET') {
-      const params = new URLSearchParams(qs.startsWith('?') ? qs.slice(1) : qs), rawIn = params.get('input'), parsed = parseJsonSafe(rawIn ?? undefined)
-      if (parsed === undefined) return fail('trpc_get_missing_input')
-      const res = replaceTrpcPayload(parsed, fieldName, origVal, input.victimId, Boolean(slot))
-      if (!res.ok) return fail('trpc_get_no_id_field')
-      params.set('input', JSON.stringify(res.value))
-      return { ok: true, path: `${pathOnly}?${params.toString()}`, ...(input.body !== undefined ? { body: input.body } : {}), substituted: true }
+    const loc = method === 'GET' ? 'query' : 'body'
+    if (method === 'GET' && !tree.framing.queryEntries.some(e => e.key === 'input' && e.jsonKind === 'trpc')) return fail('trpc_get_missing_input')
+    if (method !== 'GET' && tree.framing.jsonRoot === undefined) return fail('trpc_post_missing_body')
+    const trpcLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === loc && l.meta?.trpc === true)
+    let paths = selectPatchSlotPaths(trpcLeaves, fieldName, origVal)
+    if (paths.length === 0) {
+      const primLeaves = trpcLeaves.filter(l => l.name === 'input' && isScalarTextVal(l.value) && (origVal ? String(l.value) === origVal : (fieldName === 'input' || Boolean(slot))))
+      if (primLeaves.length > 0) paths = primLeaves.map(l => l.path)
     }
-    const parsed = parseJsonSafe(input.body); if (parsed === undefined) return fail('trpc_post_missing_body')
-    const res = replaceTrpcPayload(parsed, fieldName, origVal, input.victimId, Boolean(slot))
-    return res.ok ? { ok: true, path: input.path, body: JSON.stringify(res.value), substituted: true } : fail('trpc_post_no_id_field')
+    if (paths.length === 0 && Boolean(slot) && fieldName) {
+      const injectTargets: string[] = []
+      for (const n of tree.nodes.values()) {
+        if (n.location === loc && n.kind === 'object' && (n.children?.length ?? 0) === 0 && n.meta?.trpc === true && !n.meta?.batch) injectTargets.push(`${n.path}.${fieldName}`)
+      }
+      if (injectTargets.length > 0) paths = injectTargets
+    }
+    return paths.length > 0 ? encodePatchedSub(applySlotPatches(tree, paths, input.victimId), input.body) : fail(method === 'GET' ? 'trpc_get_no_id_field' : 'trpc_post_no_id_field')
   }
   if (transport === 'graphql' || GQL_PATH_RE.test(pathOnly) || GQL_METADATA_PATH_RE.test(pathOnly)) {
-    const parsed = parseJsonSafe(input.body)
-    if (parsed !== undefined) {
-      const envs = Array.isArray(parsed) ? parsed : [parsed]; let changed = false
-      for (const env of envs) {
-        if (!isPlainObj(env)) continue
-        if (isPlainObj(env.variables) && replaceIdInRecord(env.variables, fieldName, origVal, input.victimId)) { changed = true; continue }
-        if (typeof env.query === 'string' && origVal && env.query.includes(JSON.stringify(origVal))) { env.query = env.query.split(JSON.stringify(origVal)).join(JSON.stringify(input.victimId)); changed = true }
-      }
-      return changed ? { ok: true, path: input.path, body: JSON.stringify(parsed), substituted: true } : fail('graphql_no_id_variable')
-    }
-    if (method === 'GET' && qs) {
-      const params = new URLSearchParams(qs.slice(1)), vars = parseJsonSafe(params.get('variables') ?? undefined)
-      if (isPlainObj(vars) && replaceIdInRecord(vars, fieldName, origVal, input.victimId)) { params.set('variables', JSON.stringify(vars)); return { ok: true, path: `${pathOnly}?${params.toString()}`, substituted: true } }
-    }
-    return fail('graphql_missing_body')
+    const hasBody = tree.format === 'graphql-raw' ? Boolean(input.body?.trim()) : tree.framing.jsonRoot !== undefined
+    const hasGetGql = method === 'GET' && tree.leaves.some(l => l.location === 'query' && l.meta?.graphql === true)
+    if (!hasBody && !hasGetGql) return fail('graphql_missing_body')
+    const varLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.meta?.graphqlVariable === true)
+    const inlineLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.meta?.graphqlInlineArg === true)
+    let paths = selectPatchSlotPaths(varLeaves, fieldName, origVal)
+    if (paths.length === 0) paths = selectPatchSlotPaths(inlineLeaves, fieldName, origVal)
+    return paths.length > 0 ? encodePatchedSub(applySlotPatches(tree, paths, input.victimId), input.body) : fail('graphql_no_id_variable')
   }
   if (transport === 'next-action') {
-    const parsed = parseJsonSafe(input.body); let changed = false
-    if (Array.isArray(parsed)) {
-      for (let i = 0; i < parsed.length; i += 1) {
-        if ((typeof parsed[i] === 'string' || typeof parsed[i] === 'number') && origVal && String(parsed[i]) === origVal) { parsed[i] = input.victimId; changed = true }
-        else if (isPlainObj(parsed[i]) && replaceIdInRecord(parsed[i] as Record<string, unknown>, fieldName, origVal, input.victimId)) changed = true
-      }
-      if (!changed && slot) { const idx = parsed.findIndex(x => typeof x === 'string' && x.trim().length > 0); if (idx >= 0) { parsed[idx] = input.victimId; changed = true } }
-    } else if (isPlainObj(parsed)) changed = replaceIdInRecord(parsed, fieldName, origVal, input.victimId)
-    return changed ? { ok: true, path: input.path, body: JSON.stringify(parsed), substituted: true } : fail('next_action_no_id_slot')
-  }
-  const segs = pathOnly.split('/').filter(Boolean), tplSegs = input.pathTemplate ? (stripLeadingMethod(input.pathTemplate).split('?')[0] ?? '').split('/').filter(Boolean) : []
-  const replaceSeg = (idx: number): SubstituteVictimIdResult => { const next = [...segs]; next[idx] = encodeURIComponent(input.victimId); return { ok: true, path: `/${next.join('/')}${qs}`, ...(input.body !== undefined ? { body: input.body } : {}), substituted: true } }
-  if (slot?.location === 'path' && slot.pathSegmentIndex !== undefined && slot.pathSegmentIndex >= 0 && slot.pathSegmentIndex < segs.length) {
-    const idx = slot.pathSegmentIndex
-    if (!origVal || decodeSegSafe(segs[idx]!) === origVal || (tplSegs.length === segs.length && PARAM_TOKEN_RE.test(tplSegs[idx]!))) return replaceSeg(idx)
-  }
-  if (origVal) for (let i = segs.length - 1; i >= 0; i -= 1) if (decodeSegSafe(segs[i]!) === origVal) return replaceSeg(i)
-  if (tplSegs.length === segs.length) {
-    const pIdxs: number[] = []; for (let i = 0; i < tplSegs.length; i += 1) if (PARAM_TOKEN_RE.test(tplSegs[i]!)) pIdxs.push(i)
-    if (pIdxs.length > 0) {
-      const named = fieldName ? pIdxs.find(i => { PARAM_TOKEN_GLOBAL_RE.lastIndex = 0; const m = PARAM_TOKEN_GLOBAL_RE.exec(tplSegs[i]!); return Boolean(m && normKey(m[1] ?? m[2] ?? m[3] ?? '') === normKey(fieldName)) }) : undefined
-      return replaceSeg(named ?? pIdxs[pIdxs.length - 1]!)
+    const naLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === 'body')
+    let paths = selectPatchSlotPaths(naLeaves, fieldName, origVal)
+    if (paths.length === 0 && Boolean(slot)) {
+      const firstStr = naLeaves.find(l => typeof l.value === 'string' && l.value.trim().length > 0)
+      if (firstStr) paths = [firstStr.path]
     }
+    return paths.length > 0 ? encodePatchedSub(applySlotPatches(tree, paths, input.victimId), input.body) : fail('next_action_no_id_slot')
   }
-  if (qs) {
-    const params = new URLSearchParams(qs.slice(1)), entries = [...params.entries()]
-    const qHit = (origVal ? entries.find(([, v]) => v === origVal)?.[0] : undefined) ?? (fieldName ? entries.find(([k]) => normKey(k) === normKey(fieldName))?.[0] : undefined) ?? entries.find(([k]) => ID_SLOT_KEY_RE.test(k))?.[0]
-    if (qHit) { params.set(qHit, input.victimId); return { ok: true, path: `${pathOnly}?${params.toString()}`, ...(input.body !== undefined ? { body: input.body } : {}), substituted: true } }
+  const pathLeaves = tree.leaves.filter(l => l.location === 'path')
+  const patchPathIdx = (idx: number): SubstituteVictimIdResult => encodePatchedSub(PROTOCOL_SLOT_CODEC.patchSlot(tree, `path.${idx}`, input.victimId), input.body)
+  if (slot?.location === 'path' && slot.pathSegmentIndex !== undefined && slot.pathSegmentIndex >= 0 && slot.pathSegmentIndex < pathLeaves.length) {
+    const leaf = pathLeaves[slot.pathSegmentIndex]!
+    if (!origVal || String(leaf.value ?? '') === origVal || leaf.meta?.isTemplateParam === true) return patchPathIdx(slot.pathSegmentIndex)
   }
-  const parsedBody = parseJsonSafe(input.body)
-  if (isPlainObj(parsedBody) && replaceIdInRecord(parsedBody, fieldName, origVal, input.victimId)) return { ok: true, path: input.path, body: JSON.stringify(parsedBody), substituted: true }
+  if (origVal) for (let i = pathLeaves.length - 1; i >= 0; i -= 1) if (String(pathLeaves[i]!.value ?? '') === origVal) return patchPathIdx(i)
+  const tplParamIdxs = pathLeaves.filter(l => l.meta?.isTemplateParam === true).map(l => Number(l.meta!.pathSegmentIndex))
+  if (tplParamIdxs.length > 0) {
+    const named = fieldName ? tplParamIdxs.find(i => normKey(String(pathLeaves[i]!.meta?.paramName ?? '')) === normKey(fieldName)) : undefined
+    return patchPathIdx(named ?? tplParamIdxs[tplParamIdxs.length - 1]!)
+  }
+  const queryLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === 'query')
+  if (queryLeaves.length > 0) {
+    const qPaths = selectPatchSlotPaths(queryLeaves, fieldName, origVal)
+    if (qPaths.length > 0) return encodePatchedSub(PROTOCOL_SLOT_CODEC.patchSlot(tree, qPaths[0]!, input.victimId), input.body)
+  }
+  const bodyLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === 'body')
+  if (bodyLeaves.length > 0) {
+    const bPaths = selectPatchSlotPaths(bodyLeaves, fieldName, origVal)
+    if (bPaths.length > 0) return encodePatchedSub(applySlotPatches(tree, bPaths, input.victimId), input.body)
+  }
   const normSegs = decodeProtocolRequest({ method, path: input.path }).key.pathTemplate.split('/').filter(Boolean)
-  if (normSegs.length === segs.length) for (let i = normSegs.length - 1; i >= 0; i -= 1) if (PARAM_TOKEN_RE.test(normSegs[i]!)) return replaceSeg(i)
+  if (normSegs.length === pathLeaves.length) for (let i = normSegs.length - 1; i >= 0; i -= 1) if (PARAM_TOKEN_RE.test(normSegs[i]!)) return patchPathIdx(i)
   return fail('rest_no_id_slot')
 }
-
 export function extractGraphqlRootAndSelection(query: string): { readonly rootField: string; readonly selection: string; readonly rawSelection: string } | null {
   const m = /\{\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*\{([^{}]+)\}/.exec(query)
   return m ? { rootField: m[1]!, selection: m[2]!.trim().replace(/\s+/g, ' '), rawSelection: m[2]! } : null
