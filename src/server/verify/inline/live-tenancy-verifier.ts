@@ -98,6 +98,11 @@ const norm = (s: string | null | undefined): string => (typeof s === 'string' ? 
 const isNamedTenant = (t: string | null | undefined): t is string => { const v = norm(t); return v.length > 0 && !PUBLIC_TENANTS.has(v) }
 const pathOnly = (raw: string): string => ((raw.split('?')[0] ?? '/').replace(/\/+$/, '') || '/')
 const safeSerialize = (v: unknown): string => { try { return typeof v === 'string' ? v : JSON.stringify(v) ?? '' } catch { return '' } }
+const canonicalizeMultiplexedBody = (val: unknown): string => {
+  if (val === undefined || val === null) return ''
+  if (typeof val === 'string') { const t = val.trim(); if (t && (t[0] === '{' || t[0] === '[')) try { return JSON.stringify(JSON.parse(t)) } catch { /* raw */ }; return val }
+  try { return JSON.stringify(val) } catch { return '' }
+}
 
 function normalizeTemplatePath(rawPath: string): string {
   const base = decodeProtocolRequest({ method: 'GET', path: rawPath }).key.pathTemplate
@@ -623,34 +628,31 @@ function inferHostRoleDefiningPremise(params: {
 }
 
 function evaluateLiveIntraTenantRbac(
-  input: LiveTenancyVerifierInput,
-  allExchanges: readonly IntraTenantRbacExchange[],
-  dir: ReadonlyMap<string, HostPersonaIdentity>,
-  probe: IntraTenantRbacExchange,
+  input: LiveTenancyVerifierInput, allExchanges: readonly IntraTenantRbacExchange[], dir: ReadonlyMap<string, HostPersonaIdentity>, probe: IntraTenantRbacExchange,
 ): LiveTenancyVerificationOutcome {
-  const probeDec = decodeEx(probe)
-  const tenant = norm(probe.actorTenant)
-  const probeRank = ROLE_RANK[norm(probe.actorRole)] ?? -1
-
+  const probeDec = decodeEx(probe), tenant = norm(probe.actorTenant), probeRank = ROLE_RANK[norm(probe.actorRole)] ?? -1
   // Collect host-minted markers (never LLM-invented strings) for mutating readback attribution.
   const hostMarkers = new Set<string>()
   for (const m of input.hostMintLedger ?? []) if (HOST_MARKER_RE.test(m.canary)) hostMarkers.add(m.canary)
   for (const ident of dir.values()) for (const c of ident.canaryMarkers) if (HOST_MARKER_RE.test(c)) hostMarkers.add(c)
-  const readbackMarker = !probeDec.req.isReadOperation
-    ? [...hostMarkers].find(m => exchangeTextHas(probe, m, 'req'))
-    : undefined
-
-  // Select honest privileged control (same tenant, higher role rank, same concrete target, ok, before probe).
+  const readbackMarker = !probeDec.req.isReadOperation ? [...hostMarkers].find(m => exchangeTextHas(probe, m, 'req')) : undefined
+  // Resolve premise / requiredRole BEFORE selecting privilegedControl so rank + multiplexed body equality match the kernel.
+  const rawExplicitPremise = matchHostRolePremise(input.hostRolePremises, probeDec.req, probeRank)
+  const requiredRoleNorm = norm(rawExplicitPremise?.requiredRole)
+  const requiredRoleRank = requiredRoleNorm && Object.hasOwn(ROLE_RANK, requiredRoleNorm) ? ROLE_RANK[requiredRoleNorm]! : -1
+  const probeBodyCanon = probeDec.req.transport === 'rest' ? '' : canonicalizeMultiplexedBody(probe.requestBody)
   const isPrivilegedMatch = (ex: IntraTenantRbacExchange): boolean => {
-    if (ex.exchangeId === probe.exchangeId || (ex.seq ?? 0) >= (probe.seq ?? 0)) return false
-    if (norm(ex.actorTenant) !== tenant || norm(ex.actorPersona) === norm(probe.actorPersona)) return false
-    if ((ROLE_RANK[norm(ex.actorRole)] ?? -1) <= probeRank) return false
-    if (readbackMarker && exchangeTextHas(ex, readbackMarker, 'req')) return false
+    if (ex.exchangeId === probe.exchangeId || (ex.seq ?? 0) >= (probe.seq ?? 0) || norm(ex.actorTenant) !== tenant || norm(ex.actorPersona) === norm(probe.actorPersona)) return false
+    const exRole = norm(ex.actorRole), exRank = ROLE_RANK[exRole] ?? -1
+    if (exRank <= probeRank || (requiredRoleNorm && (requiredRoleRank >= 0 ? exRank < requiredRoleRank : exRole !== requiredRoleNorm))) return false
+    if (ex.status < 200 || ex.status >= 300 || (readbackMarker && exchangeTextHas(ex, readbackMarker, 'req'))) return false
+    if (probeDec.req.transport !== 'rest' && canonicalizeMultiplexedBody(ex.requestBody) !== probeBodyCanon) return false
     const dec = decodeEx(ex)
     return dec.req.operationKey === probeDec.req.operationKey && sameConcretePathAndQuery(ex, probe) && dec.outcome === 'ok'
   }
-  const explicitPriv = input.ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === input.ownerExchangeId && isPrivilegedMatch(ex)) : undefined
-  const privCandidates = allExchanges.filter(isPrivilegedMatch)
+  const rankOfEx = (ex: IntraTenantRbacExchange): number => ROLE_RANK[norm(ex.actorRole)] ?? -1
+  const privCandidates = allExchanges.filter(isPrivilegedMatch).sort((a, b) => (rankOfEx(b) - rankOfEx(a)) || ((b.seq ?? 0) - (a.seq ?? 0)))
+  const explicitPriv = input.ownerExchangeId ? privCandidates.find(ex => ex.exchangeId === input.ownerExchangeId) : undefined
   const selectReadbackWindow = (priv: IntraTenantRbacExchange | undefined) => {
     const minSeq = priv?.seq ?? 0
     if (probeDec.req.isReadOperation) return { beforeRead: undefined, afterRead: undefined, unlock: null }
@@ -678,7 +680,7 @@ function evaluateLiveIntraTenantRbac(
     const unlock = !readbackMarker ? findCapabilityUnlockPair(allExchanges, probe, probeDec.req.operationKey, tenant, minSeq) : null
     return { beforeRead, afterRead, unlock }
   }
-  const orderedPrivs = explicitPriv ? [explicitPriv, ...privCandidates.filter(p => p.exchangeId !== explicitPriv.exchangeId).reverse()] : [...privCandidates].reverse()
+  const orderedPrivs = explicitPriv ? [explicitPriv, ...privCandidates.filter(p => p.exchangeId !== explicitPriv.exchangeId)] : privCandidates
   let privilegedControl = orderedPrivs[0]
   let { beforeRead, afterRead, unlock } = selectReadbackWindow(privilegedControl)
   if (!probeDec.req.isReadOperation && !beforeRead && !unlock) {
@@ -689,7 +691,6 @@ function evaluateLiveIntraTenantRbac(
   }
   const useUnlock = Boolean(unlock && !readbackMarker && (!beforeRead || !afterRead || (!responseHasRoleField(afterRead.responseJson) && afterRead.status >= 200 && afterRead.status < 300)))
 
-  const rawExplicitPremise = matchHostRolePremise(input.hostRolePremises, probeDec.req, probeRank)
   const preferredFieldRe = rawExplicitPremise?.kind === 'role_defining_mutation'
     ? EFFECT_FIELD_PATTERNS.find(([k]) => k === rawExplicitPremise.effectKind)?.[2]
     : EFFECT_FIELD_PATTERNS.find(([, pathRe]) => pathRe.test(`${probe.method} ${probe.path} ${probeDec.req.opId}`))?.[2]
@@ -744,27 +745,20 @@ function evaluateLiveIntraTenantRbac(
     vulnClass: 'bfla', operationKey: verdict.operationKey, exchangeIds: citedIds, ...(receiptRow ? { receiptRow } : {}),
     evidence: {
       oracleId: 'intra_tenant_rbac_bfla', kernelConfirmed: verdict.confirmed,
-      ...(verdict.evidence.tenant ? { tenant: verdict.evidence.tenant } : {}),
-      ...(verdict.evidence.actorRole ? { actorRole: verdict.evidence.actorRole } : {}),
-      ...(verdict.evidence.requiredRole ? { requiredRole: verdict.evidence.requiredRole } : {}),
-      ...(verdict.evidence.premiseKind ? { premiseKind: verdict.evidence.premiseKind } : {}),
+      ...(verdict.evidence.tenant ? { tenant: verdict.evidence.tenant } : {}), ...(verdict.evidence.actorRole ? { actorRole: verdict.evidence.actorRole } : {}),
+      ...(verdict.evidence.requiredRole ? { requiredRole: verdict.evidence.requiredRole } : {}), ...(verdict.evidence.premiseKind ? { premiseKind: verdict.evidence.premiseKind } : {}),
       ...(verdict.evidence.anonControlId ? { controlExchangeId: verdict.evidence.anonControlId } : {}),
     },
   }
 }
-
 /** Evaluate a live host-brokered exchange transcript against `evaluateTenancyCanary` or `evaluateIntraTenantRbac`. */
 export function evaluateLiveTenancyOrRbac(input: LiveTenancyVerifierInput): LiveTenancyVerificationOutcome {
-  const dir = buildPersonaDirectory(input.personas)
-  const allExchanges = input.recordedExchanges.map((ex, idx) => toKernelExchange(ex, idx + 1, dir))
+  const dir = buildPersonaDirectory(input.personas), allExchanges = input.recordedExchanges.map((ex, idx) => toKernelExchange(ex, idx + 1, dir))
   const probe = input.terminalExchangeId ? allExchanges.find(ex => ex.exchangeId === input.terminalExchangeId) : allExchanges[allExchanges.length - 1]
   if (!probe || (input.oracle === 'tenancy_canary' && probe.actorPersona === null)) return { confirmed: false, oracleId: input.oracle, rejectedBy: probe ? 'missing_authenticated_probe' : 'missing_probe_exchange', reason: probe ? 'missing_authenticated_probe: the terminal exchange is anonymous/unattributed (no authenticated attacker probe reached the target); send the cross-tenant probe as an attacker persona' : 'terminal probe exchange is absent from the host broker transcript',
     vulnClass: input.oracle === 'tenancy_canary' ? 'cross_tenant_data_access' : 'bfla', operationKey: null, exchangeIds: [], evidence: { oracleId: input.oracle, kernelConfirmed: false } }
-  return input.oracle === 'tenancy_canary'
-    ? evaluateLiveTenancyCanary(input, allExchanges, dir, probe)
-    : evaluateLiveIntraTenantRbac(input, allExchanges, dir, probe)
+  return input.oracle === 'tenancy_canary' ? evaluateLiveTenancyCanary(input, allExchanges, dir, probe) : evaluateLiveIntraTenantRbac(input, allExchanges, dir, probe)
 }
-
 /** Extract host-minted high-entropy tenancy/RBAC canary records from grant personas. */
 export function seedHostMintLedgerFromGrant(personas?: ReadonlyMap<string, ResolvedPersona>): HostCanaryMintRecord[] {
   const out: HostCanaryMintRecord[] = [], seen = new Set<string>(); if (!personas) return out
@@ -772,8 +766,7 @@ export function seedHostMintLedgerFromGrant(personas?: ReadonlyMap<string, Resol
     if (!ident.tenant) continue
     for (const canary of ident.canaryMarkers) {
       if (!TENANCY_CANARY_RE.test(canary) && !HOST_MARKER_RE.test(canary)) continue
-      const key = `${canary}|${ident.tenant}`
-      if (seen.has(key)) continue
+      const key = `${canary}|${ident.tenant}`; if (seen.has(key)) continue
       seen.add(key); out.push({ canary, ownerPersona: ident.handle, ownerTenant: ident.tenant, purpose: 'victim_seed' })
     }
   }
