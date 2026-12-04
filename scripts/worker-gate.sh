@@ -104,6 +104,12 @@ static_checks_declare() {
   static_check "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
   static_check "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
   static_check "v9 no prose-regex & RegExp ratchet" node scripts/check-no-prose-regex.ts
+  # Semantic-regex / semantic-wordlist ban + per-file downward-only ratchet + identifier tombstones (<1.5s,
+  # parser-only over src/server). Exports main() (in-process runner). Registered only when the tree ships the
+  # ratchet (synthetic fixture mini-repos copy worker-gate.sh without it).
+  if [[ -f scripts/check-no-semantic-regex.ts && -f scripts/semantic-regex-ratchet.json ]]; then
+    static_check "semantic-regex & wordlist ban (monotonic ratchet, tombstones)" node scripts/check-no-semantic-regex.ts
+  fi
   static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
   # Bug-museum test-signal canary (~2s): injects each escaped-class fault into a scratch tree and
   # requires the finding ledger to flag its expected row (kill rate must stay N/N; baseline green).
