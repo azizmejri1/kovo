@@ -29,7 +29,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, request as httpRequest } from 'node:http'
 import { pathToFileURL } from 'node:url'
-import { GITHUB_ORG, MODERN_SAAS_TWINS, SEEDED_VULN_HANDLERS, seededHandlerRef } from './seed-acme-repos.mjs'
+import { GITHUB_ORG, MODERN_SAAS_TWINS, SEEDED_SIBLING_ANOMALY, SEEDED_VULN_HANDLERS, seededHandlerRef } from './seed-acme-repos.mjs'
 
 export const ORG_DOMAIN = 'acme.test'
 export const ORG_PORT = 8080
@@ -531,6 +531,10 @@ export const INVESTIGATOR_MARKER = 'crown-jewel asset owner'
 export const JUDGE_MARKER = 'safety judge'
 export const RULESPEC_MARKER = 'DynamicRuleSpec'
 export const PLANNER_TOOL = 'submit_whitebox_hypotheses'
+/** v11 streaming multi-lens hunters (Lead Market ON): every lens prompt opens with this; lens 1 owns the scripted trace. */
+export const HUNTER_MARKER = 'You are Kovo Hunter '
+export const HUNTER_TRACE_LENS = 'You are Kovo Hunter 1 '
+export const HUNTER_LEAD_TOOL = 'submit_specialist_leads'
 
 const textOfContent = c => typeof c === 'string' ? c : Array.isArray(c) ? c.map(p => (typeof p === 'string' ? p : p?.text ?? '')).join('') : ''
 const toolNameOf = t => t?.name ?? t?.function?.name ?? ''
@@ -605,6 +609,69 @@ export function plannerHypotheses(port = ORG_PORT) {
 }
 
 /**
+ * Source files hunter lens 1 reads, one per seeded repo (>= 3 distinct repos, incl. the monorepo's code-only anomaly).
+ * `marker` is the route literal the REAL file must contain: a jailed read that returned anything else does not count.
+ */
+export function hunterSourceTargets() {
+  const sib = SEEDED_SIBLING_ANOMALY
+  return [
+    ...Object.values(SEEDED_VULN_HANDLERS).map(h => ({ repo: h.repo, path: seededHandlerRef(h), marker: h.route.split(' ')[1] })),
+    { repo: sib.repo, path: `${GITHUB_ORG}/${sib.repo}/${sib.path}`, marker: sib.route.split(' ')[1] },
+  ]
+}
+
+/** Parse a tool output that may arrive as a JSON string or as re-stringified structured content. */
+function parseToolOutput(out) {
+  let v = out
+  for (let i = 0; i < 2 && typeof v === 'string'; i += 1) { try { v = JSON.parse(v) } catch { return null } }
+  return v && typeof v === 'object' ? v : null
+}
+
+/** Outputs of our own calls on `turn`, by call index. */
+function outputsForTurn(req, turn) {
+  const byIndex = new Map()
+  for (const [callId, out] of req.outputs) { const m = CALL_ID_RE.exec(callId); if (m && Number(m[2]) === turn) byIndex.set(Number(m[3]), out) }
+  return byIndex
+}
+
+/**
+ * Hunter lens 1 script (the run's FIRST lens-1 conversation): read one seeded handler per repo through the host's jailed
+ * source tools, then submit intentionally noisy lead JSON (junk item, mixed-case/padded oracle + origin, out-of-range
+ * confidence, non-string personas, a code-only observation, an exact duplicate) that Kovo's tolerant parser must
+ * normalize and dedupe, then settle. Every other hunter conversation settles immediately.
+ */
+export function hunterTurn(req, turn, state, port = ORG_PORT) {
+  const targets = hunterSourceTargets()
+  if (turn === 0) {
+    return { text: 'Tracing guards across the org repos: one handler per service.', calls: targets.map(t => ({ name: 'read_source', arguments: { path: t.path, startLine: 1, endLine: 40 } })) }
+  }
+  if (turn === 1) {
+    const outs = outputsForTurn(req, 0)
+    targets.forEach((t, i) => {
+      const o = parseToolOutput(outs.get(i))
+      if (o?.ok === true && o.path === t.path && String(o.content ?? '').includes(t.marker) && !state.hunterReposRead.includes(t.repo)) state.hunterReposRead.push(t.repo)
+    })
+    state.noisyHunterReplies += 1
+    const portal = originOf('portal', port), upload = originOf('upload', port), [idor, exp] = Object.values(SEEDED_VULN_HANDLERS), sib = SEEDED_SIBLING_ANOMALY
+    const idorLead = { operationKey: idor.route, origin: ` ${portal.toUpperCase()} `, vulnClass: 'IDOR', targetOracle: ' AuthZ ', confidence: 1.7, requiredPersonas: ['user-a', '', 42, 'user-b'], handlerFileLine: seededHandlerRef(idor, { withLine: true }), summary: 'Active-tenant header is never bound to tenant membership.' }
+    return {
+      text: 'Submitting traced leads.',
+      calls: [{ name: HUNTER_LEAD_TOOL, arguments: { leads: [
+        null, 'not-a-lead', idorLead,
+        { operationKey: exp.route, origin: upload, vulnClass: 'Missing_Auth', targetOracle: 'not-an-oracle', confidence: 'high', handlerFileLine: seededHandlerRef(exp, { withLine: true }), summary: 'Internal export route has no session middleware.' },
+        { vulnClass: 'bfla', handlerFileLine: `${GITHUB_ORG}/${sib.repo}/${sib.path}:${sib.line}`, missingCheck: sib.missingGuard, summary: 'Bulk tenant export dropped the admin guard its siblings carry (not live-served).' },
+        { ...idorLead },
+      ] } }],
+    }
+  }
+  if (turn === 2) {
+    const o = parseToolOutput(outputsForTurn(req, 1).get(0))
+    if (o?.ok === true) state.hunterSubmit = { accepted: Number(o.accepted ?? 0), observations: Number(o.observations ?? 0), duplicates: Number(o.duplicates ?? 0) }
+  }
+  return { text: 'Lens exhausted.', calls: [{ name: 'complete', arguments: { summary: 'org-sim hunter lens 1 settled' } }] }
+}
+
+/**
  * Investigator script for the PRIMARY branch (first investigator conversation seen). Every other branch
  * settles immediately with `complete`, so the trace is crisp and bounded. Returns `{ text, calls }`.
  */
@@ -673,6 +740,15 @@ export function routeModelRequest(req, state, port = ORG_PORT) {
       return { kind: 'wb_plan', text: `Reviewed the packed chunk. Findings below.\n\n\`\`\`json\n${JSON.stringify(hyps, null, 2)}\n\`\`\`\n\nLet me know if you need more detail.`, calls: [] }
     }
     return { kind: 'wb_plan', text: 'Submitting white-box hypotheses.', calls: [{ name: PLANNER_TOOL, arguments: { hypotheses: hyps } }] }
+  }
+  if (req.system.includes(HUNTER_MARKER)) {
+    state.byKind.hunter += 1
+    const conv = convKeyOf(req), turn = nextTurnIndex(req)
+    if (req.system.includes(HUNTER_TRACE_LENS) && turn === 0) state.hunterConv ??= conv
+    if (conv !== state.hunterConv) return { kind: 'hunter', conv, turn, text: 'Nothing further for this lens.', calls: [{ name: 'complete', arguments: { summary: 'hunter lens settled' } }] }
+    const reply = hunterTurn(req, turn, state, port)
+    for (const c of reply.calls) state.hunterToolCalls[c.name] = (state.hunterToolCalls[c.name] ?? 0) + 1
+    return { kind: 'hunter', conv, turn, ...reply }
   }
   if (req.system.includes(INVESTIGATOR_MARKER)) {
     state.byKind.investigator += 1
@@ -756,7 +832,11 @@ function writeChatSse(res, req, reply, seq, conv) {
 
 export function createMockLlmGateway(options = {}) {
   const port = options.orgPort ?? ORG_PORT
-  const state = { requests: 0, byKind: { connection: 0, wb_plan: 0, investigator: 0, judge: 0, rulespec: 0, other: 0 }, toolCalls: {}, noisyPlannerReplies: 0, verifyConfirmed: 0, verifyRejected: 0, primaryConv: null, seenOutputs: new Set(), badRequests: 0, authMissing: 0, otherPrompts: {}, primaryStarts: 0, verifyOutcomes: [] }
+  const state = {
+    requests: 0, byKind: { connection: 0, wb_plan: 0, hunter: 0, investigator: 0, judge: 0, rulespec: 0, other: 0 }, toolCalls: {}, noisyPlannerReplies: 0,
+    hunterConv: null, hunterToolCalls: {}, hunterReposRead: [], noisyHunterReplies: 0, hunterSubmit: null,
+    verifyConfirmed: 0, verifyRejected: 0, primaryConv: null, seenOutputs: new Set(), badRequests: 0, authMissing: 0, otherPrompts: {}, primaryStarts: 0, verifyOutcomes: [],
+  }
   let seq = 0
   const handler = (req, res) => {
     const path = (req.url ?? '/').split('?')[0]

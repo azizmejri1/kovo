@@ -563,7 +563,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
           codeAuditHypotheses: codeAuditHypothesesCount + hunterLeadsOf(result), codeAuditHypothesesPrePass: codeAuditHypothesesCount,
           ...(result.hunters ? {
             hunters: {
-              sessions: result.hunters.summaries.length, turns: result.hunters.summaries.reduce((n, s) => n + s.turns, 0),
+              sessions: result.hunters.summaries.length, turns: result.hunters.summaries.reduce((n, s) => n + s.turns, 0), sourceCalls: result.hunters.summaries.reduce((n, s) => n + s.sourceCalls, 0),
               leadsEmitted: hunterLeadsOf(result), leadsStreamed: result.hunters.leadsStreamed, skepticDropped: result.hunters.skepticDropped,
               ...(result.hunters.firstLeadMs !== undefined ? { firstLeadMs: result.hunters.firstLeadMs } : {}),
             },

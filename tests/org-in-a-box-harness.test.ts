@@ -26,6 +26,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildWorkspaceAuditMatrix } from '../src/server/engine/multirepo-layout.ts'
 import { scanAndCorrelateAppSca } from '../src/server/engine/sca-config-correlator.ts'
 import { runWhiteBoxPipeline, type WhiteBoxStaticMatrixStats } from '../src/server/engine/whitebox-pipeline.ts'
+import { runMultiLensHunters } from '../src/server/engine/multi-lens-hunters.ts'
+import type { InvestigatorAction, Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
+import { executeReadSource } from '../src/server/engine/source-tools.ts'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const DIR = join(ROOT, 'scripts', 'org-in-a-box')
@@ -39,7 +42,7 @@ interface OrgModule {
   USERS: Record<string, { email: string; password: string; tenant: string }>
   firstPartyOrigins(port?: number): string[]
   createAcmeOrg(): { handler: (req: unknown, res: unknown) => void; state: Json & { idorLeaks: number; exportLeaks: number; tarpitConnections: number; flakyFailures: number; unknownHost: number }; closeAll(): void }
-  createMockLlmGateway(o?: { orgPort?: number }): { handler: (req: unknown, res: unknown) => void; state: Json & { byKind: Record<string, number>; toolCalls: Record<string, number>; noisyPlannerReplies: number } }
+  createMockLlmGateway(o?: { orgPort?: number }): { handler: (req: unknown, res: unknown) => void; state: Json & { byKind: Record<string, number>; toolCalls: Record<string, number>; noisyPlannerReplies: number; hunterReposRead: string[]; hunterSubmit: Json | null } }
   normalizeModelRequest(body: Json, protocol: 'responses' | 'chat'): Json
   routeModelRequest(req: Json, state: Json): Reply
   plannerHypotheses(port?: number): Array<{ routes: string[]; sourceFiles: string[] }>
@@ -340,6 +343,82 @@ test('seeded monorepo: WB-1 splits 2 app units + sibling-guard anomaly, WB-2 rea
     assert.equal(stats?.mode, 'sharded_app')
     assert.equal(solo.planStats.appShardsTotal, 2)
     assert.ok(prompts.some(p => p.includes('## Sibling Guard Anomalies') && p.includes(path!)), 'admin shard sees the anomaly')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('hunters_stream white-box coverage: $0 pre-pass indexes >= 3 repos; real hunters read 3 repos + parse noisy leads; scorecard grades by mode', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orgsim-hunt-'))
+  const { whiteBoxCoverageCheck } = await load<{ whiteBoxCoverageCheck(i: Json, l: Json): [string, boolean, string] }>('whitebox-scorecard.mjs')
+  try {
+    seed.seedAcmeRepos(dir)
+    const llm = org.createMockLlmGateway().state
+    // The default v11 pre-pass: zero LLM calls, yet the WB-1 static matrix indexes routes in every route-bearing repo.
+    let matrix: WhiteBoxStaticMatrixStats | undefined
+    let prePassCalls = 0
+    const pre = await runWhiteBoxPipeline({
+      repoDir: dir, llmAudit: 'hunters', allowedOrigins: org.firstPartyOrigins(), allowedPersonas: ['user-a', 'user-b'], trivy: 'off',
+      turnDriver: async () => { prePassCalls += 1; return [] }, onMatrixStats: m => { matrix = m },
+    })
+    assert.equal(prePassCalls, 0, 'hunters-mode pre-pass makes zero LLM calls')
+    assert.equal(matrix?.mode, 'hunters_stream')
+    assert.equal(matrix?.reposDetected, seed.ALL_REPOS.length)
+    assert.equal(matrix?.reposIndexed, seed.ALL_REPOS.length - 2, 'every repo except the 2 code-only repos has indexed static routes')
+
+    // The REAL multi-lens hunter runner, driven by the twin's gateway router over Responses-shaped wire items
+    // (function_call / function_call_output keyed by the gateway's own call ids) and the REAL repo-jailed read_source.
+    const turnDriver: Option7TurnDriver = async req => {
+      const system = req.messages.filter(m => m.role === 'system').map(m => m.content).join('\n')
+      const input = req.messages.filter(m => m.role !== 'system').map(m => {
+        if (m.role === 'user') return { role: 'user', content: m.content }
+        if (m.role === 'assistant') { const a = JSON.parse(m.content) as { tool: string; arguments?: unknown }; return { type: 'function_call', call_id: m.name, name: a.tool, arguments: JSON.stringify(a.arguments ?? {}) } }
+        return { type: 'function_call_output', call_id: m.name, output: m.content }
+      })
+      const reply = org.routeModelRequest(org.normalizeModelRequest({ instructions: system, input, tools: req.toolNames.map(name => ({ name })) }, 'responses'), llm)
+      return reply.calls.map((c, i) => ({ ...c.arguments, tool: c.name, callId: `call_${reply.conv}_t${reply.turn ?? 0}_${i}` }) as unknown as InvestigatorAction)
+    }
+    const origins = org.firstPartyOrigins()
+    const route = (origin: string, path: string) => ({ routeKey: `GET ${path}`, origin, method: 'GET', pathTemplate: path, authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true })
+    const portal = origins.find(o => o.includes(PORTAL))!, upload = origins.find(o => o.includes(UPLOAD))!
+    const streamed: string[] = []
+    const hunt = await runMultiLensHunters({
+      routes: [route(portal, seed.SEEDED_VULN_HANDLERS.idor.route.split(' ')[1]!), route(upload, seed.SEEDED_VULN_HANDLERS.unauthExport.route.split(' ')[1]!)],
+      principals: ['user-a', 'user-b'].map(id => ({ id, tenantId: id, role: 'member', privilegeTier: 'low' as const, authState: 'active' as const, multiTenant: false })),
+      allowedOrigins: origins, codeAuditHypotheses: pre.hypotheses, turnDriver,
+      executeSourceTool: async (_s, action) => executeReadSource(dir, action as never), sourceToolNames: ['read_source'],
+      onLead: l => streamed.push(`${l.operationKey}|${l.targetOracle}|${l.origin}`),
+    })
+    assert.deepEqual([...llm.hunterReposRead].sort(), [seed.SEEDED_SIBLING_ANOMALY.repo, ...Object.values(seed.SEEDED_VULN_HANDLERS).map(h => h.repo)].sort(), 'lens 1 read the real handler in 3 distinct repos')
+    assert.deepEqual(llm.hunterSubmit, { accepted: 2, observations: 1, duplicates: 1 }, 'noisy lead JSON normalized + deduplicated')
+    assert.deepEqual(streamed.sort(), [`${seed.SEEDED_VULN_HANDLERS.unauthExport.route}|authz|${upload}`, `${seed.SEEDED_VULN_HANDLERS.idor.route}|authz|${portal}`].sort(), 'padded/mixed-case oracle + origin normalized; unknown oracle falls back')
+    const lens1 = hunt.leads.find(l => l.operationKey === seed.SEEDED_VULN_HANDLERS.idor.route)!
+    assert.equal(lens1.evidenceStrength, 1, 'out-of-range confidence clamped')
+    assert.deepEqual(lens1.requiredPersonas, ['user-a', 'user-b'], 'empty / non-string personas dropped')
+    assert.equal(llm.byKind.hunter, 3 + 4, 'lens 1 runs 3 scripted turns; every other lens settles at once')
+    assert.equal(llm.byKind.wb_plan, 0)
+
+    // Scorecard: inspect shaped like org-driver.mjs (wb_static_matrix + v9.option7.completed.hunters telemetry).
+    const sum = (k: 'turns' | 'sourceCalls' | 'leadsEmitted') => hunt.summaries.reduce((n, s) => n + s[k], 0)
+    const inspect = {
+      wbPlan: { present: true, auditMode: 'hunters_stream', packedFiles: 0, packedRepos: 0 }, wbMatrix: { mode: matrix!.mode, reposDetected: matrix!.reposDetected, reposIndexed: matrix!.reposIndexed },
+      v9: { codeAuditHypotheses: pre.hypotheses.length + sum('leadsEmitted'), hunters: { sessions: hunt.summaries.length, turns: sum('turns'), sourceCalls: sum('sourceCalls'), leadsEmitted: sum('leadsEmitted') } },
+    }
+    const llmState = JSON.parse(JSON.stringify(llm)) as Json
+    const [name, pass, detail] = whiteBoxCoverageCheck(inspect, llmState)
+    assert.ok(pass, detail)
+    assert.match(name, />= 3 repos/)
+    // Fail-closed: each hunters-mode leg is load-bearing, and neither mode passes on the other's evidence.
+    const fails = (i: Json, l: Json, why: string) => assert.equal(whiteBoxCoverageCheck(i, l)[1], false, why)
+    fails({ ...inspect, wbMatrix: { ...inspect.wbMatrix, reposIndexed: 2 } }, llmState, 'static index < 3 repos')
+    fails(inspect, { ...llmState, hunterReposRead: ['portal-web', 'upload-svc'] }, 'hunters read < 3 repos')
+    fails(inspect, { ...llmState, byKind: { ...llm.byKind, wb_plan: 1 } }, 'a blocking planner request in hunters mode')
+    fails(inspect, { ...llmState, hunterSubmit: { accepted: 2, observations: 1, duplicates: 0 } }, 'duplicate not deduplicated')
+    fails({ ...inspect, v9: { ...inspect.v9, hunters: { ...inspect.v9.hunters, leadsEmitted: 0 } } }, llmState, 'no hunter leads reached Kovo')
+    fails({ wbPlan: inspect.wbPlan, wbMatrix: { ...inspect.wbMatrix, mode: 'sharded_app' }, v9: inspect.v9 }, llmState, 'contradictory mode telemetry')
+    fails({ wbPlan: { present: false }, v9: inspect.v9 }, llmState, 'missing pre-pass telemetry')
+    fails({ wbPlan: { present: true, auditMode: 'sharded_app', packedRepos: 0 }, wbMatrix: { mode: 'sharded_app' }, v9: inspect.v9 }, llmState, 'classic mode cannot pass on hunter evidence')
+    assert.equal(whiteBoxCoverageCheck({ wbPlan: { auditMode: 'sharded_app', packedRepos: 3 }, wbMatrix: { mode: 'sharded_app' }, v9: { codeAuditHypotheses: 2 } }, { noisyPlannerReplies: 1 })[1], true, 'classic flow keeps the planner check')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

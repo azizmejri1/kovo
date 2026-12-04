@@ -60,6 +60,8 @@ export interface WhiteBoxStaticMatrixStats {
   /** `hunters_stream`: $0-LLM pass; the v11 multi-lens hunters own LLM white-box reasoning, streaming beside live verification. */
   readonly mode: 'sharded_app' | 'chunked' | 'hunters_stream'
   readonly appsTotal: number; readonly webApps: number; readonly desktopOrCliApps: number; readonly libraryApps: number
+  /** Multi-repo coverage: repo roots detected in the workspace / repos with >= 1 statically indexed auditable route. */
+  readonly reposDetected: number; readonly reposIndexed: number
   readonly staticRoutes: number; readonly staticRoutesForwarded: number; readonly siblingAnomalies: number
   readonly scaApps: number; readonly scaSkippedApps: number; readonly scaErrors: number
   readonly scaConfirmedLeads: number; readonly scaPlausibleLeads: number
@@ -731,6 +733,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   const matrixStats: WhiteBoxStaticMatrixStats = {
     mode: planned.auditMode === 'sharded_app' || planned.auditMode === 'hunters_stream' ? planned.auditMode : 'chunked',
     appsTotal: apps.length, webApps: apps.filter(a => isWebUnit(a.unit)).length,
+    reposDetected: layout.repos.length, reposIndexed: new Set(allRoutes.map(r => repoKeyOf.get(r.appId)).filter(Boolean)).size,
     desktopOrCliApps: countKind('desktop_or_cli'), libraryApps: countKind('library'),
     staticRoutes: allRoutes.length, staticRoutesForwarded: staticRoutes.length, siblingAnomalies: anomalies.length,
     scaApps: sca.scanned, scaSkippedApps: sca.skipped, scaErrors: sca.errors,
@@ -759,7 +762,8 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
 /** Human-readable one-liner for the `v9.option7.wb_static_matrix` run event (counts only). */
 export function describeWhiteBoxStaticMatrix(s: WhiteBoxStaticMatrixStats): string {
   return [
-    `White-box static matrix (${s.mode}): ${s.appsTotal} app unit(s) (${s.webApps} web/API/worker, ${s.desktopOrCliApps} desktop/CLI, ${s.libraryApps} library), `,
+    `White-box static matrix (${s.mode}): ${s.appsTotal} app unit(s) (${s.webApps} web/API/worker, ${s.desktopOrCliApps} desktop/CLI, ${s.libraryApps} library)`,
+    s.reposDetected > 0 ? ` across ${s.reposIndexed}/${s.reposDetected} indexed repo(s), ` : ', ',
     `${s.staticRoutes} static route(s), ${s.siblingAnomalies} sibling-guard anomaly(ies), `,
     `SCA x config ${s.scaConfirmedLeads} confirmed / ${s.scaPlausibleLeads} plausible lead(s) (trivy ${s.trivyStatus}${s.trivyErrors > 0 ? `, ${s.trivyErrors} app(s) failed` : ''}) in ${s.elapsedMs}ms`,
     s.deterministicAppended > 0 ? `; ${s.deterministicAppended} deterministic lead(s) promoted` : '',

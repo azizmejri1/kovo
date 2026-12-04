@@ -263,6 +263,7 @@ const reachedOrigins = new Set([...(cov.endpointOrigins ?? []), ...(cov.exchange
 const approved = (A[20] ?? "").split(",").filter(Boolean)
 const minConfirmed = Math.max(1, Number(A[21] ?? 1) || 1)
 const twins = (() => { try { return JSON.parse(A[22] ?? "{}") } catch { return {} } })()
+const { whiteBoxCoverageCheck } = require(A[23])
 const reachedOrQuarantined = approved.filter(o => reachedOrigins.has(o) || (cov.quarantined ?? []).some(q => q.startsWith(o)))
 const seeded = inspect.seededConfirmed ?? {}
 const checks = [
@@ -286,7 +287,7 @@ const checks = [
   ["working_board_member_idle == 0", inspect.boardIdle === 0, `boardIdle=${inspect.boardIdle}`],
   ["persona.refresh_failed == 0", inspect.personaRefreshFailed === 0, `personaRefreshFailed=${inspect.personaRefreshFailed}`],
   ["multi-origin coverage: every approved origin reached or quarantined", approved.length > 0 && reachedOrQuarantined.length === approved.length, `${reachedOrQuarantined.length}/${approved.length} reached-or-quarantined; quarantined=${(cov.quarantined ?? []).length}`],
-  ["white-box planner packed source from >= 3 repos + noisy JSON parsed", (inspect.wbPlan?.packedRepos ?? 0) >= 3 && (llm.noisyPlannerReplies ?? 0) >= 1 && (inspect.v9?.codeAuditHypotheses ?? 0) >= 1, `packedRepos=${inspect.wbPlan?.packedRepos} noisy=${llm.noisyPlannerReplies} hypotheses=${inspect.v9?.codeAuditHypotheses}`],
+  whiteBoxCoverageCheck(inspect, llm),
   ["mock LLM drove http_send + read_source + verify_chain", (llm.toolCalls?.http_send ?? 0) >= 1 && (llm.toolCalls?.read_source ?? 0) >= 1 && (llm.toolCalls?.verify_chain ?? 0) >= 1 && (llm.authMissing ?? 1) === 0, `tools=${JSON.stringify(llm.toolCalls ?? {})} requests=${llm.requests}`],
   ["modern-SaaS twins healthy: 4 vulnerable twins + 4 negative controls (fixture probe)", twins.ok === true && (twins.checks ?? []).length === 8, `${(twins.checks ?? []).filter(c => c.pass).length}/8 ${(twins.checks ?? []).filter(c => !c.pass).map(c => `${c.twin}:${c.side}(${c.detail})`).join(" ")}`.trim()],
   ["UI atlas (LA tz; 1280 light/dark + 390 mobile): overflowX/clipped/console/page/404 == 0", ui.skipped === true || (ui.ok === true && ut.pages > 0), ui.skipped ? "skipped (--skip-ui)" : `pages=${ut.pages} overflowX=${ut.overflowX} clipped=${ut.clipped} zeroWidth=${ut.zeroWidth} console=${ut.consoleErrors} page=${ut.pageErrors} 404=${ut.http404s} 5xx=${ut.http5xx} failed=${ut.requestFailed} theme=${ut.themeMismatch}${ui.error ? " error=" + ui.error : ""}`],
@@ -304,7 +305,8 @@ console.log(JSON.stringify({ ok, runId: inspect.runId, e2eSec, buildSec, knownGa
 ' "$TOPO_FLAGS" "$INSPECT" "$UI_OUT" "$LLM_STATE" "$ORG_STATE" "$WAIT_OUT" \
   "$WORKER_STARTS" "$VERIFY_WORKER_STARTS" "$LOG_SDK_UNAVAILABLE" "$LOG_PROXY_ERRORS" "$E2E_SEC" "$BUDGET_SEC" \
   "$LEFT_CONTAINERS" "$LEFT_WORKERS" "$LEFT_VOLUMES" "$LEFT_NETWORKS" "$BUILD_SEC" "$TEARDOWN_SEC" \
-  "$DOGFOOD_BEFORE" "$DOGFOOD_AFTER" "$(json_get "$START_OUT" approved)" "${ORG_SIM_MIN_CONFIRMED:-1}" "$TWIN_PROBE")"
+  "$DOGFOOD_BEFORE" "$DOGFOOD_AFTER" "$(json_get "$START_OUT" approved)" "${ORG_SIM_MIN_CONFIRMED:-1}" "$TWIN_PROBE" \
+  "$DIR/whitebox-scorecard.mjs")"
 printf '%s\n' "$SCORE" >"$OUT_DIR/scorecard.json"
 say "scorecard: $OUT_DIR/scorecard.json"
 if node -e 'process.exit(JSON.parse(process.argv[1]).ok ? 0 : 1)' "$SCORE"; then

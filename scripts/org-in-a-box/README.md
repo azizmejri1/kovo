@@ -112,8 +112,13 @@ The gateway always answers with SSE, for both `responses` and `chat/completions`
 non-streaming bodies. It routes each request by system-prompt marker:
 
 - **`kovo_connection`:** `{"status":"ready"}`. This is the live connection test that `saveModel` runs over Web-RPC.
-- **White-Box Verification Planner:** the first chunk is deliberately noisy (prose wrapped around fenced JSON);
-  later chunks return a structured `submit_whitebox_hypotheses` call.
+- **Multi-lens hunters (`You are Kovo Hunter N`, the default Lead Market ON flow):** the first lens-1 conversation
+  `read_source`s one seeded handler in each of 3 repos (`portal-web`, `upload-svc`, and the `customer-hub` monorepo).
+  It counts a repo only if the jailed read returned the real file containing its route. It then submits deliberately
+  noisy `submit_specialist_leads` JSON: junk items, padded mixed-case oracle and origin, out-of-range confidence,
+  non-string personas, a code-only observation, and an exact duplicate. Every other hunter conversation settles at once.
+- **White-Box Verification Planner (classic flow, Lead Market OFF only):** the first chunk is deliberately noisy (prose
+  wrapped around fenced JSON); later chunks return a structured `submit_whitebox_hypotheses` call.
 - **Investigator (the first asset only, run exactly once across Wave-2 re-opens):**
   1. `read_source` + `grep_source` + `http_send` to the directory, as `user-a`.
   2. The denied controls, recorded *before* the terminal: `user-a` without the header (403, the same-credential
@@ -164,7 +169,11 @@ The run must satisfy all of the following:
 - **Origin behavior:**
   - the tarpit is quarantined, `auth-vendor` is never selected or probed, and the flaky origin recovers;
   - every approved origin is reached or quarantined;
-  - the planner packs at least 3 repos, the noisy JSON is parsed, and at least 1 hypothesis is produced;
+  - white-box coverage of at least 3 repos, graded by the run's own audit mode (`whitebox-scorecard.mjs`). In
+    `hunters_stream` mode: zero planner requests, the static matrix indexes routes in at least 3 repos, the hunters
+    read at least 3 repos, the noisy lead JSON is normalized and deduplicated, and at least 1 hypothesis is produced.
+    In the classic flow: the planner packs at least 3 repos, the noisy JSON is parsed, and at least 1 hypothesis is
+    produced;
   - the mock LLM drove `http_send`, `read_source`, and `verify_chain` with a bearer key;
   - the modern-SaaS twin probe passes 8/8 (4 vulnerable twins and 4 negative controls behave as seeded).
 - **Transcripts:**
