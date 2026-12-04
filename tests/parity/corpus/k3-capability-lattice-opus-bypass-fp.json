@@ -26,7 +26,7 @@
     "title": "Peer seat edit misread as inferior-actor demotion"
   },
   "paths": {
-    "replay": false,
+    "replay": true,
     "floorReceipt": false,
     "evaluateClaims": false,
     "composite": false,
@@ -142,5 +142,8 @@
       },
       "body": "{\"error\":\"forbidden\"}"
     }
-  ]
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl_peer_export.status == 200 and .steps.ctl_other_object_denied.status == 403 and .steps.before.status == 200), confirmed: (.steps.prb.status == 200 and .steps.after.status == 403 and .steps.ctl_peer_export.request.jsonBody == .steps.ctl_other_object_denied.request.jsonBody), observed: .steps.after.status, expected: \"byte-identical witness requests across actors\" }"
+  }
 }
