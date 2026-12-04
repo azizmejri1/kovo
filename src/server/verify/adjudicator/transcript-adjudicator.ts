@@ -368,12 +368,12 @@ function receiptRowFromSingleHop(receipt: ProofReceipt, res: TerminalOracleResul
   }
 }
 
-function receiptRowFromRaceState(confirmed: boolean, vulnClass: string, anchor: HostExchangeFact | undefined, origin: string, exchangeIds: readonly string[], res: TerminalOracleResult, raceActionCount: number): ReplayProofReceiptRow | undefined {
-  if (!confirmed || !anchor) return undefined
+function receiptRowFromRaceState(vulnClass: string, anchor: HostExchangeFact | undefined, origin: string, exchangeIds: readonly string[], res: TerminalOracleResult, raceActionCount: number): ReplayProofReceiptRow | undefined {
+  if (!res.confirmed || !anchor) return undefined
   const observed = res.v8Decision?.subRule ? `${res.v8Decision.subRule}: ${res.reason}` : res.reason
   return {
     receipt: { vulnClass, target: { origin, method: anchor.method, pathAndQuery: anchor.pathAndQuery }, exchangeIds: [...exchangeIds], oobEventIds: [], browserTraceIds: [], claimedDelta: `Host-adjudicated ${vulnClass} conservation violation (${res.reason}) across ${raceActionCount} action exchange(s).` },
-    verification: { confirmed: true, vulnClass, rule: res.familyOrRule || 'economic_conservation', reason: res.reason, observed, expected: 'conserved balance/quantity invariant holds across concurrent or repeated state mutations' },
+    verification: { confirmed: res.confirmed, vulnClass, rule: res.familyOrRule || 'economic_conservation', reason: res.reason, observed, expected: 'conserved balance/quantity invariant holds across concurrent or repeated state mutations' },
   }
 }
 
@@ -589,7 +589,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
     const vulnClass = input.vulnClassHint?.trim() || 'economic_conservation'
     const exchangeIds = [...new Set([baseline?.exchangeId, ...actions.map(a => a.exchangeId), finalRb?.exchangeId].filter((x): x is string => Boolean(x)))]
     const anchor = actions[actions.length - 1] ?? finalRb ?? baseline ?? termFact
-    const row = receiptRowFromRaceState(res.confirmed, vulnClass, anchor, originOf(anchor) || originOf(finalRb) || originOf(baseline) || originOf(termFact), exchangeIds, res, actions.length)
+    const row = receiptRowFromRaceState(vulnClass, anchor, originOf(anchor) || originOf(finalRb) || originOf(baseline) || originOf(termFact), exchangeIds, res, actions.length)
     return {
       confirmed: res.confirmed, adjudicatorPath: 'v8_family_kernel', oracleId: 'economic_conservation',
       vulnClass, transport, operationKey,
