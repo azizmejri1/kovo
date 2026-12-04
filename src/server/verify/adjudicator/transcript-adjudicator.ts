@@ -12,6 +12,7 @@
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { CredentialProvenanceStore } from '../../core/auth/credential-provenance.ts'
+import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import { HostFactLog, resolveCanonicalArm, type HostExchangeFact } from '../../host-fact-log.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { createKernel, type BoundKernel, type HostCanaryMintRecord, type IntraTenantRolePremise } from '../../kernel/index.ts'
@@ -25,82 +26,54 @@ import {
   evaluateLiveTenancyOrRbac, selectSecondaryTenancyOracle,
   type LiveTenancyOracleId, type LiveTenancyVerifyMode,
 } from '../inline/live-tenancy-verifier.ts'
+import {
+  buildOpaqueRoleRbacClaim, choreographMissingControls, isV11ControlChoreographyEnabled,
+  KOVO_V11_CONTROL_CHOREOGRAPHY_ENV, mergePathAndQuery, runChoreographedAdjudication,
+  type ChoreographMissingControlsInput, type ChoreographMissingControlsResult, type ChoreographRequest,
+  type ChoreographResponse, type ChoreographSendAsPersona,
+} from '../inline/verify-auto-choreograph.ts'
 import { evaluateV11Claim, parseJsonSafe, type V11OracleClaim } from './v11-claim-adjudicator.ts'
 
+export { choreographMissingControls, isV11ControlChoreographyEnabled, KOVO_V11_CONTROL_CHOREOGRAPHY_ENV }
+export type {
+  ChoreographMissingControlsInput, ChoreographMissingControlsResult, ChoreographRequest, ChoreographResponse, ChoreographSendAsPersona,
+}
 export type {
   V11AntiAbuseParityClaim, V11FieldScopeRlsClaim, V11IdentityBindingClaim, V11IntraTenantRbacClaim, V11OracleClaim,
 } from './v11-claim-adjudicator.ts'
 
 export type AdjudicatorBugClass =
-  | 'authz_tenancy'
-  | 'authz_rbac'
-  | 'authz_anon'
-  | 'ssrf_oast'
-  | 'xss_dom'
-  | 'injection_file_read'
-  | 'open_redirect'
-  | 'race_state'
-  | 'auto'
+  | 'authz_tenancy' | 'authz_rbac' | 'authz_anon' | 'ssrf_oast' | 'xss_dom'
+  | 'injection_file_read' | 'open_redirect' | 'race_state' | 'auto'
 
 export type ExperimentArmRole =
-  | 'victim_setup'
-  | 'privileged_control'
-  | 'attacker_baseline'
-  | 'before_readback'
-  | 'probe'
-  | 'after_readback'
-  | 'anon_control'
-  | 'denied_control'
-  | 'oast_inject'
-  | 'browser_witness'
-  | 'race_burst'
+  | 'victim_setup' | 'privileged_control' | 'attacker_baseline' | 'before_readback' | 'probe'
+  | 'after_readback' | 'anon_control' | 'denied_control' | 'oast_inject' | 'browser_witness' | 'race_burst'
 
 /** Shared declarative probe arm (used identically by `--no-llm` and agentic so `agentic >= --no-llm` by construction). */
 export interface ExperimentArm {
-  readonly role: ExperimentArmRole
-  readonly origin: string
-  readonly method: string
-  readonly path: string
-  readonly query?: Readonly<Record<string, string>>
-  readonly headers?: Readonly<Record<string, string>>
-  readonly body?: string
-  readonly principalId?: string
-  readonly derivedCredentialId?: string
-  readonly raceCount?: number
-  readonly waitForSelector?: string
+  readonly role: ExperimentArmRole; readonly origin: string; readonly method: string; readonly path: string
+  readonly query?: Readonly<Record<string, string>>; readonly headers?: Readonly<Record<string, string>>
+  readonly body?: string; readonly principalId?: string; readonly derivedCredentialId?: string
+  readonly raceCount?: number; readonly waitForSelector?: string
 }
 
 export interface ExperimentPlan {
-  readonly bugClass: AdjudicatorBugClass
-  readonly origin: string
-  readonly operationKey?: string
-  readonly vulnClassHint?: string
-  readonly mode?: LiveTenancyVerifyMode
-  readonly arms: readonly ExperimentArm[]
+  readonly bugClass: AdjudicatorBugClass; readonly origin: string; readonly operationKey?: string
+  readonly vulnClassHint?: string; readonly mode?: LiveTenancyVerifyMode; readonly arms: readonly ExperimentArm[]
   /** Clean replay count required before confirming live experiments (default: 2). */
   readonly replayCount?: number
-  readonly hostMintLedger?: readonly HostCanaryMintRecord[]
-  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  readonly hostMintLedger?: readonly HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  readonly autoChoreograph?: boolean; readonly privilegedWitnessCandidates?: readonly ExperimentArm[]
+  readonly baselineCollectionCandidates?: readonly ExperimentArm[]
 }
 
 /** Typed missing-evidence slots replacing ad-hoc prose substring maps across tool/choreo layers. */
 export type MissingFactSlot =
-  | 'privileged_control'
-  | 'before_after_readback'
-  | 'anon_denied_control'
-  | 'victim_anchor'
-  | 'attacker_baseline'
-  | 'after_readback'
-  | 'denied_control'
-  | 'role_restriction_premise'
-  | 'role_mutation_effect'
-  | 'terminal_impact'
-  | 'state_transition_control'
-  | 'economic_conservation_readback'
-  | 'attacker_provenance_control'
-  | 'preflight_replay'
-  | 'oast_callback'
-  | 'browser_execution_witness'
+  | 'privileged_control' | 'before_after_readback' | 'anon_denied_control' | 'victim_anchor'
+  | 'attacker_baseline' | 'after_readback' | 'denied_control' | 'role_restriction_premise'
+  | 'role_mutation_effect' | 'terminal_impact' | 'state_transition_control' | 'economic_conservation_readback'
+  | 'attacker_provenance_control' | 'preflight_replay' | 'oast_callback' | 'browser_execution_witness'
   | 'successful_probe'
 
 export interface AdjudicateTranscriptInput {
@@ -141,9 +114,8 @@ export interface TranscriptAdjudicationOutcome {
   readonly exchangeIds: readonly string[]
   readonly oobEventIds: readonly string[]
   readonly browserTraceIds: readonly string[]
-  readonly receiptRow?: ReplayProofReceiptRow
-  readonly evidence: Readonly<Record<string, string | number | boolean>>
-  readonly replayVerifiedCount?: number
+  readonly receiptRow?: ReplayProofReceiptRow; readonly evidence: Readonly<Record<string, string | number | boolean>>
+  readonly replayVerifiedCount?: number; readonly autoChoreographed?: boolean; readonly choreographedSteps?: readonly string[]
 }
 
 export interface ExperimentBrokerTransport {
@@ -194,6 +166,7 @@ const MISSING_FACT_BY_CODE: Readonly<Record<string, MissingFactSlot>> = Object.f
   after_readback_precedes_probe: 'after_readback',
   missing_role_restriction_premise: 'role_restriction_premise',
   cross_tenant_denial_not_role_premise: 'role_restriction_premise',
+  actor_role_not_below_required: 'role_restriction_premise',
   role_mutation_requires_protected_effect: 'role_mutation_effect',
   terminal_impact_unproven: 'terminal_impact',
   state_transition_binding: 'state_transition_control',
@@ -231,7 +204,7 @@ const REASON_FALLBACK_SLOTS: ReadonlyArray<readonly [MissingFactSlot, readonly s
   ['terminal_impact', ['terminal_impact_unproven']],
   ['state_transition_control', ['state_transition_binding']],
   ['economic_conservation_readback', ['economic_conservation']],
-  ['role_restriction_premise', ['missing_role_restriction_premise', 'cross_tenant_denial_not_role_premise', 'explicit role premise']],
+  ['role_restriction_premise', ['missing_role_restriction_premise', 'cross_tenant_denial_not_role_premise', 'actor_role_not_below_required', 'explicit role premise']],
   ['privileged_control', ['missing_privileged_control', 'invalid_privileged_control', 'privileged_control_not_before_readback', 'honest privileged control', 'privileged_control']],
   ['before_after_readback', ['missing_state_readback', 'beforereadexchange', 'afterreadexchange', 'readback_sequence_invalid', 'before < probe < after', 'readback_marker_missing_or_weak', 'host-minted readbackmarker', 'readback_marker_not_submitted', 'readback_marker_provenance_tainted', 'also submitted the readbackmarker', 'missing_readback_field', 'readbackfield is required', 'readback_persona_mismatch', 'readback_operation_mismatch', 'enum_role_not_observed', 'missing_capability_unlock_pair']],
   ['anon_denied_control', ['missing_anon_denied_control', 'no_denied_anonymous_control', 'no denied anonymous control', 'missing_publicness_control', 'at least one anonymous same-operation exchange', 'missing_same_object_anon_control', 'anonymous control must hit the exact probed object', 'missing_same_operation_denied_control', 'missing_same_operation_anon_control', 'no denied/not_found same-object control']],
@@ -295,7 +268,7 @@ export function buildRecordedExchangesFromFactLog(
     })
     const persona = resolved?.effectivePersona ?? fact.actor ?? undefined
     const reqJson = parseJsonSafe(fact.rawRequestBody)
-    const respJson = parseJsonSafe(fact.rawResponseBody)
+    const respJson = parseJsonSafe(fact.rawResponseBody) ?? extractNextActionFlightData(fact.responseHeaders, fact.rawResponseBody, fact.origin)
     out.push({
       exchangeId: fact.exchangeId,
       origin: fact.origin,
@@ -491,6 +464,12 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
 
   // 1) Cross-tenant / Intra-tenant RBAC across ALL 6 protocols (REST, GraphQL, tRPC, Next-Action, JSON-RPC, WS/form)
   if (bugClass === 'authz_tenancy' || bugClass === 'authz_rbac') {
+    const opaqueClaim = bugClass === 'authz_rbac' ? buildOpaqueRoleRbacClaim({ factLog, ordered, termFact, operationKey, personas, ownerExchangeId: input.ownerExchangeId, hostRolePremises: input.hostRolePremises }) : null
+    if (opaqueClaim) {
+      const v = evaluateV11Claim(opaqueClaim, { kernel, factLog, personas, hostMintLedger: input.hostMintLedger, hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint })
+      const missingFact = v.confirmed ? null : classifyMissingFactSlot(v.oracleId, v.rejectedBy, v.reason)
+      return { ...v, transport: v.transport ?? transport, operationKey: v.operationKey ?? operationKey, missingFact, ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}) }
+    }
     const targetOracle: LiveTenancyOracleId = bugClass === 'authz_tenancy' ? 'tenancy_canary' : 'intra_tenant_rbac_bfla'
     const out = evaluateLiveTenancyOrRbac({
       oracle: targetOracle,
@@ -667,45 +646,61 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   }
 }
 
+export interface AdjudicateWithChoreographyInput extends AdjudicateTranscriptInput {
+  readonly sendAsPersona?: ChoreographSendAsPersona; readonly privilegedWitnessCandidates?: readonly ExperimentArm[]
+  readonly baselineCollectionCandidates?: readonly ExperimentArm[]; readonly maxChoreographExchanges?: number
+}
+
+/** Adjudicate a host transcript and auto-choreograph missing differential controls once on typed rejects. */
+export async function adjudicateTranscriptWithChoreography(input: AdjudicateWithChoreographyInput): Promise<TranscriptAdjudicationOutcome> {
+  const personas = input.personas ?? new Map<string, ResolvedPersona>()
+  const factLog = input.factLog
+    ?? (input.hostTranscript
+      ? HostFactLog.fromTranscript(input.hostTranscript, { ...(input.runId ? { runId: input.runId } : {}), ...(input.policyContext?.signingKey ? { signingKey: input.policyContext.signingKey } : {}) })
+      : buildFactLogFromRecordedExchanges(input.recordedExchanges ?? [], personas, input.policyContext?.signingKey))
+  return runChoreographedAdjudication({
+    baseInput: { ...input, factLog, recordedExchanges: undefined, personas }, factLog, personas, adjudicate: adjudicateTranscript,
+    sendAsPersona: input.sendAsPersona, privilegedWitnessCandidates: input.privilegedWitnessCandidates,
+    baselineCollectionCandidates: input.baselineCollectionCandidates, maxChoreographExchanges: input.maxChoreographExchanges,
+  })
+}
+
 /**
  * Execute a declarative `ExperimentPlan` through the brokered transport (shared by `--no-llm` and
  * agentic), replay cleanly `2×` on first-pass confirmation, and return the kernel-adjudicated verdict.
  */
 export async function executeExperimentPlan(params: {
-  readonly plan: ExperimentPlan
-  readonly transport: ExperimentBrokerTransport
-  readonly personas: ReadonlyMap<string, ResolvedPersona>
-  readonly credentialProvenance?: CredentialProvenanceStore | null
-  readonly policyContext?: TerminalOraclePolicyContext
-  readonly kernel?: BoundKernel
+  readonly plan: ExperimentPlan; readonly transport: ExperimentBrokerTransport; readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly credentialProvenance?: CredentialProvenanceStore | null; readonly policyContext?: TerminalOraclePolicyContext
+  readonly kernel?: BoundKernel; readonly autoChoreograph?: boolean
+  readonly privilegedWitnessCandidates?: readonly ExperimentArm[]; readonly baselineCollectionCandidates?: readonly ExperimentArm[]
 }): Promise<TranscriptAdjudicationOutcome> {
   const { plan, transport, personas } = params
   const replayCount = Math.max(1, Math.min(3, Math.floor(plan.replayCount ?? 2)))
+  const enableChoreo = params.autoChoreograph ?? plan.autoChoreograph ?? isV11ControlChoreographyEnabled()
+  const witnessCandidates = params.privilegedWitnessCandidates ?? plan.privilegedWitnessCandidates
+  const baselineCandidates = params.baselineCollectionCandidates ?? plan.baselineCollectionCandidates
   const runOnce = async (): Promise<TranscriptAdjudicationOutcome> => {
     const factLog = new HostFactLog(params.policyContext?.signingKey ? { signingKey: params.policyContext.signingKey } : {})
-    let terminalExchangeId: string | undefined
-    let ownerExchangeId: string | undefined
-    let controlExchangeId: string | undefined
+    let terminalExchangeId: string | undefined, ownerExchangeId: string | undefined, controlExchangeId: string | undefined
 
     for (const arm of plan.arms) {
       const resolvedProv = arm.derivedCredentialId ? params.credentialProvenance?.resolveLineage(arm.derivedCredentialId) : null
       const effectivePersona = arm.principalId ?? resolvedProv?.rootPersona ?? null
       const pRec = effectivePersona ? personas.get(effectivePersona) : undefined
       const factArm: ImpactStep['arm'] = arm.role === 'anon_control' || arm.role === 'denied_control' || arm.role === 'privileged_control' || arm.role === 'before_readback' || arm.role === 'after_readback'
-        ? 'control'
-        : arm.role === 'victim_setup' ? 'setup' : 'probe'
+        ? 'control' : arm.role === 'victim_setup' ? 'setup' : 'probe'
+      const pathAndQuery = mergePathAndQuery(arm.path, arm.query)
 
       if (arm.role === 'race_burst' && transport.sendRace) {
         const batchId = `race_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-        const burst = await transport.sendRace(arm)
-        for (const r of burst) {
+        for (const r of await transport.sendRace(arm)) {
           factLog.recordExchange({
-            exchangeId: r.exchangeId, origin: arm.origin, method: arm.method, pathAndQuery: arm.path,
-            status: r.status, requestHeaders: arm.headers ?? {}, rawRequestBody: arm.body ?? null,
-            responseHeaders: r.headers ?? {}, rawResponseBody: r.body ?? (r.json !== undefined ? JSON.stringify(r.json) : null),
-            actor: effectivePersona, ...(pRec?.tenantRef ? { actorTenant: pRec.tenantRef } : {}),
-            ...(pRec?.privilege ? { actorRole: pRec.privilege as HostExchangeFact['actorRole'] } : {}),
-            arm: 'probe', raceBatchId: batchId,
+            exchangeId: r.exchangeId, origin: arm.origin, method: arm.method, pathAndQuery, status: r.status,
+            requestHeaders: arm.headers ?? {}, rawRequestBody: arm.body ?? null, responseHeaders: r.headers ?? {},
+            rawResponseBody: r.body ?? (r.json !== undefined ? JSON.stringify(r.json) : null),
+            actor: isAnonActor(effectivePersona) ? null : effectivePersona, ...(pRec?.tenantRef ? { actorTenant: pRec.tenantRef } : {}),
+            ...(pRec?.privilege ? { actorRole: pRec.privilege as HostExchangeFact['actorRole'] } : {}), arm: 'probe', raceBatchId: batchId,
           })
           terminalExchangeId = r.exchangeId
         }
@@ -714,12 +709,11 @@ export async function executeExperimentPlan(params: {
 
       const res = await transport.sendHttp(arm)
       factLog.recordExchange({
-        exchangeId: res.exchangeId, origin: arm.origin, method: arm.method, pathAndQuery: arm.path,
-        status: res.status, requestHeaders: arm.headers ?? {}, rawRequestBody: arm.body ?? null,
-        responseHeaders: res.headers ?? {}, rawResponseBody: res.body ?? (res.json !== undefined ? JSON.stringify(res.json) : null),
-        actor: effectivePersona, ...(pRec?.tenantRef ? { actorTenant: pRec.tenantRef } : {}),
-        ...(pRec?.privilege ? { actorRole: pRec.privilege as HostExchangeFact['actorRole'] } : {}),
-        arm: factArm,
+        exchangeId: res.exchangeId, origin: arm.origin, method: arm.method, pathAndQuery, status: res.status,
+        requestHeaders: arm.headers ?? {}, rawRequestBody: arm.body ?? null, responseHeaders: res.headers ?? {},
+        rawResponseBody: res.body ?? (res.json !== undefined ? JSON.stringify(res.json) : null),
+        actor: isAnonActor(effectivePersona) ? null : effectivePersona, ...(pRec?.tenantRef ? { actorTenant: pRec.tenantRef } : {}),
+        ...(pRec?.privilege ? { actorRole: pRec.privilege as HostExchangeFact['actorRole'] } : {}), arm: factArm,
         ...(arm.derivedCredentialId ? { consumedCapabilities: [arm.derivedCredentialId] } : {}),
       })
       if (arm.role === 'probe' || arm.role === 'oast_inject') terminalExchangeId = res.exchangeId
@@ -727,20 +721,22 @@ export async function executeExperimentPlan(params: {
       if (arm.role === 'anon_control' || arm.role === 'denied_control') controlExchangeId = res.exchangeId
     }
 
-    return adjudicateTranscript({
-      bugClass: plan.bugClass,
-      ...(plan.mode ? { mode: plan.mode } : {}),
-      ...(plan.vulnClassHint ? { vulnClassHint: plan.vulnClassHint } : {}),
-      factLog,
-      personas,
-      ...(terminalExchangeId ? { terminalExchangeId } : {}),
-      ...(ownerExchangeId ? { ownerExchangeId } : {}),
-      ...(controlExchangeId ? { controlExchangeId } : {}),
-      ...(plan.hostMintLedger ? { hostMintLedger: plan.hostMintLedger } : {}),
-      ...(plan.hostRolePremises ? { hostRolePremises: plan.hostRolePremises } : {}),
-      credentialProvenance: params.credentialProvenance ?? null,
-      ...(params.policyContext ? { policyContext: params.policyContext } : {}),
-      ...(params.kernel ? { kernel: params.kernel } : {}),
+    const adjudicateInput: AdjudicateTranscriptInput = {
+      bugClass: plan.bugClass, ...(plan.mode ? { mode: plan.mode } : {}), ...(plan.vulnClassHint ? { vulnClassHint: plan.vulnClassHint } : {}),
+      factLog, personas, ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(ownerExchangeId ? { ownerExchangeId } : {}),
+      ...(controlExchangeId ? { controlExchangeId } : {}), ...(plan.hostMintLedger ? { hostMintLedger: plan.hostMintLedger } : {}),
+      ...(plan.hostRolePremises ? { hostRolePremises: plan.hostRolePremises } : {}), credentialProvenance: params.credentialProvenance ?? null,
+      ...(params.policyContext ? { policyContext: params.policyContext } : {}), ...(params.kernel ? { kernel: params.kernel } : {}),
+    }
+    if (!enableChoreo) return adjudicateTranscript(adjudicateInput)
+    return adjudicateTranscriptWithChoreography({
+      ...adjudicateInput,
+      sendAsPersona: (persona, req) => transport.sendHttp({
+        role: req.role, origin: req.origin, method: req.method, path: req.path, ...(req.query ? { query: req.query } : {}),
+        ...(req.headers ? { headers: req.headers } : {}), ...(req.body !== undefined ? { body: req.body } : {}), principalId: persona,
+      }),
+      ...(witnessCandidates ? { privilegedWitnessCandidates: witnessCandidates } : {}),
+      ...(baselineCandidates ? { baselineCollectionCandidates: baselineCandidates } : {}),
     })
   }
 
