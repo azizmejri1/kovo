@@ -10,7 +10,11 @@ description: >-
   lenses plus one morning `<pino-action>` card on anomaly. Playbook B is a
   weekly or post-milestone 6-slice vestigial code and dead-path sweep with
   grep-caller proof that feeds `~/.config/kovo/vestigial-ledger.md` and bounded
-  Tier-A deletion batches. Always yields to an active P0 recall/release wave.
+  Tier-A deletion batches. Playbooks C–G cover test-suite health, downward
+  baseline ratchets, prompt/runtime/skill drift, local + `kovo-worker-1` GC,
+  and warm-farm / `$0`-cassette freshness. Deep sweeps fan out broadly
+  (6–12 read-only Opus lenses, `run-batch.mjs --max-parallel 6`). Always
+  yields to an active P0 recall/release wave.
 ---
 
 # Hygiene, Vestigial Code Sweep & Productivity Retro
@@ -29,11 +33,48 @@ delegated, read-only by default, and leaves no trace in chat on green days.
 
 - **Daily trigger:** use a room-host timer at `0 6 * * *` local, for example
   `CronCreate` or the user's systemd timer. The prompt is "run hygiene-and-retro".
-- **Cadence:** Playbook A runs daily. Its deep 3-lens pass runs on an anomaly
-  or on the weekly Monday run. Playbook B runs on the Monday 06:00 run, or at
-  the next 06:00 after a milestone merge (release cut, P0 acceptance gate
-  flips green).
+- **Cadence:**
+
+  | Playbook | Daily 06:00 | Monday 06:00 / post-milestone |
+  | :--- | :--- | :--- |
+  | A — velocity retro | A1 check (~1s); lenses on anomaly | deep lens pass |
+  | B — vestigial sweep | — | 6+ slices |
+  | C — test suite health | C3 new-flake check | C1/C2/C4 full pass |
+  | D — downward ratchet | after any deletion merge | full pass |
+  | E — prompt ↔ runtime ↔ skill drift | — | full pass; also after any tool-schema / prompt merge |
+  | F — worktree / Docker / log GC | yes (local + `kovo-worker-1`) | yes |
+  | G — warm-farm & cassette freshness | yes | yes |
+
+  A milestone merge is a release cut or a P0 acceptance gate flipping green.
 - **On demand:** run the same steps. Step 0 still applies.
+
+## Broad fan-out rule (deep sweeps & audits)
+
+06:00 is off-peak and Opus quota is abundant. **Do not be shy about fanning
+out.** Whenever a playbook runs a deep sweep or audit (A4 deep pass, B, C
+full pass, E), launch **6–12 parallel read-only Claude Opus lenses** in one
+background batch, capped at 6 concurrent:
+
+```bash
+node scripts/run-batch.mjs --max-parallel 6 \
+  --job 'b-engine=node scripts/dispatch-worker.mjs --tier standard --mode research --prompt-file <brief>' \
+  --job 'e-drift-foundry=node scripts/dispatch-worker.mjs --tier standard --mode research --worktree ~/foundry --prompt-file <brief>' \
+  ...   # 6–12 jobs total
+```
+
+- **Cover all three layers:** `guardian` (`src/`, `scripts/`, `.agents/skills/`),
+  `foundry` (`~/foundry`, via `--worktree ~/foundry`), and test/CI
+  (`tests/`, `scripts/worker-gate.sh`, `scripts/run-fast-tests.sh`,
+  `.github/workflows/`). Split a playbook's scope into narrow lenses rather
+  than one broad lens. Narrow lenses return sharper, grep-provable rows.
+- **Combine playbooks.** When B, C, and E are all due, put their lenses in
+  one batch (for example 6 B slices, 2 C lenses, 3 E lenses = 11 jobs).
+- **Still bounded:** every lens is `--mode research` (read-only), gets a
+  narrow scope plus the structured metrics only, and returns a ≤30-line
+  structured table. No raw logs, bodies, test strings, or secrets
+  (AGENTS.md *Gemini Coding Guidelines*). `exit 42` follows the normal ladder.
+- **Step 0 still wins.** If a P0 or release wave is busy, the fan-out waits
+  for the next 06:00. Quota is abundant; merge bandwidth is not.
 
 ## 0. Busy / P0 guardrail (always first, ~1s)
 
@@ -136,7 +177,7 @@ one guard keeps recurring, it is a skill or brief gap. Route it to the
 
 ### A3. Green day: silent
 
-Append exactly **5 lines** to `~/.config/kovo/priorities.md` under a
+Append exactly **6 lines** to `~/.config/kovo/priorities.md` under a
 `## Hygiene retro log` heading **below** `<!-- AUTO:LIVE-END -->`. Create the
 heading if it is missing. Never write inside the AUTO:LIVE markers.
 
@@ -145,10 +186,11 @@ heading if it is missing. Never write inside the AUTO:LIVE markers.
   gate: runs=<n> pass=<n> static=<n> test=<n> flakes=<n> (<x>%)
   kernel post-review pending=0 · unwired-baseline delta=<d>
   transcript: <top 3 event types with counts, or "n/a">
+  hygiene: C2 isolated=<n>/<fast> · C3 flakes=<n> · D baselines=<unwired/size/catch deltas | n/a> · F local/w1 GC=<GB> · G farm=<up>/3 image=<fresh|stale> cassettes=<pass>/<n>
   next: <Playbook B due date | deferred (P0 busy)>
 ```
 
-Keep only the most recent 7 entries (35 lines) and trim older ones. **Post
+Keep only the most recent 7 entries (42 lines) and trim older ones. **Post
 nothing to chat** (room-manager B2: no change, no message).
 
 ### A4. Anomaly: 3 read-only lenses, auto-fix, one card
@@ -158,7 +200,7 @@ nothing to chat** (room-manager B2: no change, no message).
    brief. Do not paste logs into the brief.
 
    ```bash
-   node scripts/run-batch.mjs \
+   node scripts/run-batch.mjs --max-parallel 6 \
      --job 'retro-stragglers=node scripts/dispatch-worker.mjs --tier standard --mode research --prompt-file <brief-stragglers>' \
      --job 'retro-flakes=node scripts/dispatch-worker.mjs --tier standard --mode research --prompt-file <brief-flakes>' \
      --job 'retro-coord=node scripts/dispatch-worker.mjs --tier standard --mode research --prompt-file <brief-coord>'
@@ -198,7 +240,7 @@ nothing to chat** (room-manager B2: no change, no message).
    </pino-action>
    ```
 
-   Also append the 5-line log entry (status `ANOMALY`, anomaly list on
+   Also append the 6-line log entry (status `ANOMALY`, anomaly list on
    line 1).
 
 ## Playbook B — 6-slice vestigial code & dead-path sweep (weekly / post-milestone)
@@ -206,8 +248,10 @@ nothing to chat** (room-manager B2: no change, no message).
 Run Playbook B only when Step 0 reports not busy and `main` is green
 (`main-red.lock` clear, last merge-gate PASS).
 
-1. **Dispatch 6 parallel read-only Opus slices** (`--mode research`, one
-   `run-batch.mjs` batch). Each slice reads only its scope:
+1. **Dispatch 6–12 parallel read-only Opus slices** (`--mode research`, one
+   `run-batch.mjs --max-parallel 6` batch). Each slice reads only its scope.
+   Split a large slice (for example `engine` or `tests`) into two narrower
+   lenses, and add a `foundry` slice (`--worktree ~/foundry`) for `~/foundry/scripts/`:
 
    | Slice | Scope |
    | :--- | :--- |
@@ -254,14 +298,173 @@ Run Playbook B only when Step 0 reports not busy and `main` is green
    pure doc or flag removals with a guard. Any change to kernel or telemetry
    files is excluded from the batches and stays in the ledger (Step 0).
 
+## Playbook C — Test suite health (C3 daily; full pass weekly)
+
+Goal: keep the fast gate fast and trustworthy. **Never weaken a kernel,
+verdict, or `0`-FP assertion to make a test faster or greener.** Any
+`confirmed`/verdict flip or TP/FP fixture edit needs the R3-05 §4
+`Verdict-flip:` trailer and stays out of this playbook's batches.
+
+1. **C1 — Top-5 slowest fast tests (`>10s`).** Read the host timing history
+   (per-file ms, falls back to the checked-in seed):
+
+   ```bash
+   node -e 'const fs=require("fs"),os=require("os");const p=process.env.FAST_TEST_TIMINGS_PATH||os.homedir()+"/.cache/kovo/fast-test-timings.json";
+   const f=JSON.parse(fs.readFileSync(fs.existsSync(p)?p:"scripts/fast-test-timings.json","utf8")).files;
+   console.log(JSON.stringify(Object.entries(f).filter(([,ms])=>ms>1e4).sort((a,b)=>b[1]-a[1]).slice(0,5)))'
+   ```
+
+   Each `>10s` file gets one lens row `{file, ms, cost class (real sleep |
+   Chromium | cold tsc | serial fixture setup | fuzz iterations), proposed fix}`.
+   Fix the mechanism (inject clocks, share fixtures, shrink fuzz to a seeded
+   corpus with the full sweep in `sim-gate`), never the assertion.
+2. **C2 — Isolated vs batched census.** Run
+   `node scripts/lib/fast-test-batches.mjs --json` and log `fastFiles`,
+   `isolated`, `batched`, and the top 3 `byReason` counts. Flag any increase in
+   `isolated` against last week's log line. Propose batching for files that
+   are isolated only for `slow` or `global:*` reasons with a scoped,
+   self-restoring fix (one `agents/test-batch-<slug>` lease per file group).
+3. **C3 — New flakes within 24h (daily).** From merge logs, extract only
+   per-file failure names (`  FAIL tests/<file>.test.ts`) and pair each with a
+   same-branch PASS ≤20 min later, without printing anything else:
+
+   ```bash
+   node -e 'const fs=require("fs"),p=require("path"),os=require("os");const D=p.join(process.env.KOVO_STATE_DIR||p.join(os.homedir(),".config/kovo"),"merge-logs"),T0=Date.now()-864e5,c={};
+   for(const f of fs.readdirSync(D)){const st=fs.statSync(p.join(D,f));if(st.mtimeMs<T0)continue;
+   for(const m of fs.readFileSync(p.join(D,f),"utf8").matchAll(/^\s+FAIL (tests\/[\w./-]+\.test\.ts)/gm))c[m[1]]=(c[m[1]]||0)+1}
+   console.log(JSON.stringify(c))'
+   gh run list --workflow verify.yml --status failure --limit 20 --json databaseId,headBranch,createdAt,conclusion
+   ```
+
+   Any file not already on a fix branch or in `tests/QUARANTINE.json` goes to
+   the `merge/flakes` lens and the A4 step 2 auto-fix path (`tests/` only,
+   deterministic fix, no timeouts or retries).
+4. **C4 — Dead / never-run tests.** A lens lists `tests/**/*.test.ts` files
+   that no runner discovers (not in fast discovery, `sim-gate.sh`, the UI
+   suites, or a CI workflow), `QUARANTINE.json` entries past their expiry
+   (`bash scripts/run-fast-tests.sh --check-only --quarantine tests/QUARANTINE.json`),
+   and suites whose only cases are `skip`/`todo`. Rows go to the Playbook B
+   ledger as Tier C. A dead test that guards a kernel or `0`-FP property is
+   **re-wired**, never deleted.
+
+## Playbook D — Downward baseline ratchet (after deletions; weekly)
+
+Goal: repo complexity only goes down. After any deletion batch merges (and on
+the Monday run), tighten each baseline on one `agents/ratchet-<date>` branch:
+
+| Baseline | Tighten with | Proof it is tighter |
+| :--- | :--- | :--- |
+| `scripts/unwired-baseline.json` | `node scripts/check-unwired.ts --write-baseline` (removal-only) | entry count drops; `node scripts/check-unwired.ts` green |
+| `scripts/size-baseline.json` | `node scripts/check-function-growth.ts --write-baseline` (shrink-only) | `--baseline` green; no `prune-fail` |
+| `check-empty-catch.ts` `BASELINE_EMPTY_CATCH_BY_FILE` | lower each per-file count to the "retired" count `node scripts/check-empty-catch.ts` prints; drop zeroed keys | `BASELINE_EMPTY_CATCH_TOTAL` drops; check green |
+
+- **Removal-only.** Never raise a count or add an entry in this playbook. Any
+  growth needs a `Split-ticket:` / `--allow-add-with-ticket` path owned by the
+  feature stream, not hygiene.
+- Keep edits line-neutral where a file sits at a ledger fingerprint or size
+  cap (see the static-gate gotchas in memory). Record a moved file in
+  `scripts/path-moves.json` rather than dropping its baseline entry.
+- Log the before/after totals in the retro log line. Validate with
+  `bash scripts/worker-gate.sh --preflight` and merge via
+  `scripts/merge-stream.sh` only when the P0 queue is empty.
+
+## Playbook E — Prompt ↔ runtime ↔ skill drift audit (weekly; after schema/prompt merges)
+
+Goal: catch stale tool names, dead caps, and wrong descriptions before they
+waste scan budget. Run as **3–4 parallel read-only Opus lenses** (fan-out
+rule):
+
+| Lens | Source of truth (runtime) | Checked against |
+| :--- | :--- | :--- |
+| `tool-schemas` | tool names, params, and caps registered in `src/server/engine/live-turn-driver.ts` and the handlers it routes to | tool lists and examples in `src/server/engine/prompt-views.ts` and `src/server/runtime/agent/agent-prompts.ts` |
+| `prompts` | budgets and ceilings in `src/server/run-safety-budgets.ts`, receipt stages, RPC selectors | every numeric cap, stage name, and selector quoted in prompt text |
+| `skills` | the same runtime surfaces | `.agents/skills/*/SKILL.md` and `src/skills/*.md` (slice-only reads); script names and flags they cite (`ls scripts/`, `--help`) |
+| `foundry` (optional) | `~/foundry/scripts/*.sh` usage blocks | flags cited in guardian skills and AGENTS.md |
+
+- Each row is `{surface, file:line, drift class (stale tool name | removed
+  param | dead cap | wrong cap value | wrong description | missing tool),
+  runtime proof file:line}`. No prompt bodies in the return.
+- Fix drift by changing the prompt or skill to match the runtime, in one batch
+  that keeps `tests/sys-contract-canary.test.ts` green (AGENTS.md *Systemic
+  fixes* §3). Add a canary assertion when the drift class was not already
+  guarded.
+- Option 7 system prompts must stay byte-stable (prompt-stability gotchas in
+  memory). Drift there is a proposal in the morning card, not an auto-fix.
+
+## Playbook F — Local + `kovo-worker-1` worktree / Docker / log GC (daily)
+
+Goal: reclaim disk and remove stale state without ever touching live work.
+Dry-run first, print counts only, then delete.
+
+1. **Merged branches:** `git branch --merged main --list 'agents/*'` minus any
+   branch in `worker-registry.json` with `status: "running"` or a queued
+   merge. Delete with `git branch -d` (never `-D`).
+2. **Orphaned worktrees:** `git worktree prune`, then for each `/tmp/wt-*` in
+   `git worktree list`, remove it (`git worktree remove`, no `--force`) only
+   when its branch is merged or deleted, it has no uncommitted changes, and no
+   running worker owns it. Never touch `~/.cache/kovo/merge-slots/*`.
+3. **Logs older than 14 days:** `find ~/.config/kovo/{worker-logs,merge-logs,merge-queue-logs} -type f -mtime +14`
+   (count, then `-delete`). Run the A1 check first so the retro window never
+   loses data.
+4. **Docker:** `docker builder prune --filter until=168h -f` and
+   `docker image prune -f` (dangling only). Never prune volumes, the warm-farm
+   containers, or tagged `kovo*:local-dev` images.
+5. **`kovo-worker-1`:** run the same steps over BatchMode SSH
+   (`ssh -o BatchMode=yes -- kovo-worker-1 '<cmd>'`), extended through
+   `foundry/scripts/remote-lab-exec.sh` when a subcommand exists. Also clear
+   bundle/result `mktemp` dirs older than 14 days. Never delete under the
+   warm-farm dir (`~/warm-farm`) except via `warm-oss-farm.sh down --purge`.
+6. Log `{branchesDeleted, worktreesRemoved, logsDeleted, dockerReclaimedGB}`
+   per host in the retro log line. No card unless a step was refused
+   (dirty worktree, owner unknown).
+
+## Playbook G — Warm-farm & `$0`-cassette freshness (daily)
+
+Goal: the 2–3 min inner loop (AGENTS.md *Meta-process* §4, §6) is ready
+before anyone needs it.
+
+1. **Warm farm healthy:**
+   `bash scripts/warm-oss-farm.sh status --json` from the node's foundry
+   checkout (`ssh -o BatchMode=yes -- kovo-worker-1 …`).
+   Expect `documenso`, `formbricks`, and `twenty` all up and healthy. A down
+   or unhealthy target gets one `warm-oss-farm.sh up --targets <app>` retry,
+   then a `reset --target <app>`. A second failure goes on the card.
+2. **`kovo:local-dev` matches `origin/main`:** after `git fetch origin main`,
+   compare `docker image inspect kovo:local-dev --format '{{.Created}}'` on
+   `kovo-worker-1` with the newest `origin/main` commit touching `src/`,
+   `worker/`, `Dockerfile`, or `package*.json`
+   (`git log -1 --format=%cI origin/main -- src worker Dockerfile package.json package-lock.json`).
+   If the image is older, sync with `remote-lab-exec.sh --host kovo-worker-1 --sync-repo`
+   and rebuild through the `--local-images` path. Never pull GHCR images for
+   this (release cuts only).
+3. **Committed cassettes green in `$0` playback:**
+   `node --test tests/sim/v9-cassette-replay.test.ts tests/sim/recall-default-on-replay.test.ts`
+   (~3s, no network, no model calls), or the full `bash scripts/sim-gate.sh`.
+   A red replay means runtime drifted from a recorded cassette. Route it to
+   the `merge/flakes` lens as a deterministic regression (find the commit
+   range). Never re-record over it until the cause is known. Keep the
+   `<= 8` cassette / `<= 100 KB` bloat caps.
+4. Log `{farm: up/total, imageFresh, cassettes: pass/total}` in the retro log
+   line. Silent when all three are green.
+
 ## Exit checklist
 
 - [ ] Step 0 ran first. Heavy work was deferred if P0 or release was busy.
 - [ ] Metrics came only from the A1 structured check. No raw worker or merge
       logs entered context.
-- [ ] Green: 5 log lines and zero chat. Anomaly: 3 lenses, concrete flake
+- [ ] Green: 6 log lines and zero chat. Anomaly: 3 lenses, concrete flake
       fixes dispatched, exactly one card.
-- [ ] Sweep (if due): 6 slices, every candidate has grep proof, the ledger is
-      updated, and Tier-A batches are bounded and proposed (not auto-merged).
+- [ ] Sweep (if due): 6–12 slices, every candidate has grep proof, the ledger
+      is updated, and Tier-A batches are bounded and proposed (not auto-merged).
+- [ ] Deep sweeps fanned out broadly: 6–12 read-only Opus lenses via
+      `run-batch.mjs --max-parallel 6` across guardian, foundry, and test/CI.
+- [ ] C3 new-flake check ran. Weekly: C1 slow files, C2 census, C4 dead tests;
+      zero kernel or `0`-FP assertions weakened.
+- [ ] D: baselines only moved down (unwired, size, empty-catch).
+- [ ] E (if due): drift rows carry runtime proof; fixes keep
+      `sys-contract-canary` green.
+- [ ] F: GC dry-run counted first; nothing live, unmerged, dirty, or
+      merge-slot touched, locally or on `kovo-worker-1`.
+- [ ] G: farm, `kovo:local-dev` freshness, and cassette playback logged.
 - [ ] No kernel or telemetry edits. No pushes. `main` was touched only via
       `merge-stream.sh`.
