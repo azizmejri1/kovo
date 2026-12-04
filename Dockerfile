@@ -94,6 +94,7 @@ COPY --from=builder /app/src ./src
 COPY --from=builder /app/drizzle ./drizzle
 COPY --from=builder /app/worker/kovo_verify ./worker/kovo_verify
 COPY --from=builder /app/worker/analyzers.ts ./worker/analyzers.ts
+COPY --from=builder /app/worker/js-ast-api-explorer.ts ./worker/js-ast-api-explorer.ts
 # Runtime assets resolved via src/server/runtime/app-paths.ts (KOVO_APP_ROOT): the PTC client SDK
 # mounted into workers plus the worker wire-contract modules it and kovo_verify reference.
 COPY --from=builder /app/worker/ptc_client.ts ./worker/ptc_client.ts
