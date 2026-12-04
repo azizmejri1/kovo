@@ -32,9 +32,10 @@ import {
   type ChoreographMissingControlsInput, type ChoreographMissingControlsResult, type ChoreographRequest,
   type ChoreographResponse, type ChoreographSendAsPersona,
 } from '../inline/verify-auto-choreograph.ts'
+import { experimentActorFacts, planForReplayPass, ReplayCreatedObjectBinder } from './experiment-replay-pass.ts'
 import { evaluateV11Claim, parseJsonSafe, type V11OracleClaim } from './v11-claim-adjudicator.ts'
 
-export { choreographMissingControls, isV11ControlChoreographyEnabled, KOVO_V11_CONTROL_CHOREOGRAPHY_ENV }
+export { choreographMissingControls, isV11ControlChoreographyEnabled, KOVO_V11_CONTROL_CHOREOGRAPHY_ENV, mergePathAndQuery }
 export type {
   ChoreographMissingControlsInput, ChoreographMissingControlsResult, ChoreographRequest, ChoreographResponse, ChoreographSendAsPersona,
 }
@@ -689,20 +690,26 @@ export async function executeExperimentPlan(params: {
   readonly privilegedWitnessCandidates?: readonly ExperimentArm[]; readonly baselineCollectionCandidates?: readonly ExperimentArm[]
   readonly victimSeedCandidates?: readonly ExperimentArm[]
 }): Promise<TranscriptAdjudicationOutcome> {
-  const { plan, transport, personas } = params
-  const replayCount = Math.max(1, Math.min(3, Math.floor(plan.replayCount ?? 2)))
-  const enableChoreo = params.autoChoreograph ?? plan.autoChoreograph ?? isV11ControlChoreographyEnabled()
-  const witnessCandidates = params.privilegedWitnessCandidates ?? plan.privilegedWitnessCandidates
-  const baselineCandidates = params.baselineCollectionCandidates ?? plan.baselineCollectionCandidates
-  const victimSeedCandidates = params.victimSeedCandidates ?? plan.victimSeedCandidates
-  const runOnce = async (): Promise<TranscriptAdjudicationOutcome> => {
+  const { transport, personas } = params
+  const replayCount = Math.max(1, Math.min(3, Math.floor(params.plan.replayCount ?? 2)))
+  const enableChoreo = params.autoChoreograph ?? params.plan.autoChoreograph ?? isV11ControlChoreographyEnabled()
+  // Each pass mints + proves its OWN fresh canary on its OWN created object in its OWN fresh fact log (never a pass-1 anchor).
+  const createdObjects = new ReplayCreatedObjectBinder()
+  const runOnce = async (passIndex: number): Promise<TranscriptAdjudicationOutcome> => {
+    const plan = planForReplayPass({
+      ...params.plan, ...(params.privilegedWitnessCandidates ? { privilegedWitnessCandidates: params.privilegedWitnessCandidates } : {}),
+      ...(params.baselineCollectionCandidates ? { baselineCollectionCandidates: params.baselineCollectionCandidates } : {}),
+      ...(params.victimSeedCandidates ? { victimSeedCandidates: params.victimSeedCandidates } : {}),
+    }, passIndex, personas).plan
+    const witnessCandidates = plan.privilegedWitnessCandidates, baselineCandidates = plan.baselineCollectionCandidates, victimSeedCandidates = plan.victimSeedCandidates
     const factLog = new HostFactLog(params.policyContext?.signingKey ? { signingKey: params.policyContext.signingKey } : {})
     let terminalExchangeId: string | undefined, ownerExchangeId: string | undefined, controlExchangeId: string | undefined, seedExchangeId: string | undefined
-
-    for (const arm of plan.arms) {
+    const binder = createdObjects.forPass(passIndex, (plan.hostMintLedger ?? []).map(m => m.canary))
+    for (const plannedArm of plan.arms) {
+      const arm = binder.shape(plannedArm)
       const resolvedProv = arm.derivedCredentialId ? params.credentialProvenance?.resolveLineage(arm.derivedCredentialId) : null
       const effectivePersona = arm.principalId ?? resolvedProv?.rootPersona ?? null
-      const pRec = effectivePersona ? personas.get(effectivePersona) : undefined
+      const actorFacts = experimentActorFacts(isAnonActor(effectivePersona) ? null : effectivePersona, personas)
       const factArm: ImpactStep['arm'] = arm.role === 'anon_control' || arm.role === 'denied_control' || arm.role === 'privileged_control' || arm.role === 'before_readback' || arm.role === 'after_readback'
         ? 'control' : arm.role === 'victim_setup' ? 'setup' : 'probe'
       const pathAndQuery = mergePathAndQuery(arm.path, arm.query)
@@ -714,21 +721,19 @@ export async function executeExperimentPlan(params: {
             exchangeId: r.exchangeId, origin: arm.origin, method: arm.method, pathAndQuery, status: r.status,
             requestHeaders: arm.headers ?? {}, rawRequestBody: arm.body ?? null, responseHeaders: r.headers ?? {},
             rawResponseBody: r.body ?? (r.json !== undefined ? JSON.stringify(r.json) : null),
-            actor: isAnonActor(effectivePersona) ? null : effectivePersona, ...(pRec?.tenantRef ? { actorTenant: pRec.tenantRef } : {}),
-            ...(pRec?.privilege ? { actorRole: pRec.privilege as HostExchangeFact['actorRole'] } : {}), arm: 'probe', raceBatchId: batchId,
+            ...actorFacts, arm: 'probe', raceBatchId: batchId,
           })
           terminalExchangeId = r.exchangeId
         }
         continue
       }
 
-      const res = await transport.sendHttp(arm)
+      const res = await transport.sendHttp(arm), rawResponseBody = res.body ?? (res.json !== undefined ? JSON.stringify(res.json) : null)
+      binder.observe(arm, rawResponseBody)
       factLog.recordExchange({
         exchangeId: res.exchangeId, origin: arm.origin, method: arm.method, pathAndQuery, status: res.status,
-        requestHeaders: arm.headers ?? {}, rawRequestBody: arm.body ?? null, responseHeaders: res.headers ?? {},
-        rawResponseBody: res.body ?? (res.json !== undefined ? JSON.stringify(res.json) : null),
-        actor: isAnonActor(effectivePersona) ? null : effectivePersona, ...(pRec?.tenantRef ? { actorTenant: pRec.tenantRef } : {}),
-        ...(pRec?.privilege ? { actorRole: pRec.privilege as HostExchangeFact['actorRole'] } : {}), arm: factArm,
+        requestHeaders: arm.headers ?? {}, rawRequestBody: arm.body ?? null, responseHeaders: res.headers ?? {}, rawResponseBody,
+        ...actorFacts, arm: factArm,
         ...(arm.derivedCredentialId ? { consumedCapabilities: [arm.derivedCredentialId] } : {}),
       })
       if (arm.role === 'probe' || arm.role === 'oast_inject') terminalExchangeId = res.exchangeId
@@ -756,24 +761,16 @@ export async function executeExperimentPlan(params: {
     })
   }
 
-  let verifiedPasses = 0
-  let lastOutcome = await runOnce()
-  if (!lastOutcome.confirmed) return { ...lastOutcome, replayVerifiedCount: 0 }
-  verifiedPasses = 1
+  // The receipt stays anchored on pass 1 (the plan's own run-ledger mint); later passes only add independent replays.
+  const first = await runOnce(0)
+  if (!first.confirmed) return { ...first, replayVerifiedCount: 0 }
   for (let pass = 2; pass <= replayCount; pass += 1) {
-    const replayOutcome = await runOnce()
+    const replayOutcome = await runOnce(pass - 1)
     if (!replayOutcome.confirmed) {
-      return {
-        ...replayOutcome,
-        confirmed: false,
-        reason: `Clean replay pass ${pass}/${replayCount} did not reproduce (${replayOutcome.reason}).`,
-        replayVerifiedCount: verifiedPasses,
-      }
+      return { ...replayOutcome, confirmed: false, reason: `Clean replay pass ${pass}/${replayCount} did not reproduce (${replayOutcome.reason}).`, replayVerifiedCount: pass - 1 }
     }
-    verifiedPasses += 1
-    lastOutcome = replayOutcome
   }
-  return { ...lastOutcome, replayVerifiedCount: verifiedPasses }
+  return { ...first, replayVerifiedCount: replayCount }
 }
 
 /** True when an exchange represents a semantically usable terminal for direct adjudication (supports 2xx, 3xx, and denial-differential terminals). */

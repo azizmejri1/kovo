@@ -20,7 +20,7 @@ import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
 import type { AgentScriptProofRecord, Assignment, Run } from '../store.ts'
-import { adjudicateTranscript, executeExperimentPlan, type ExperimentPlan, type MissingFactSlot, type TranscriptAdjudicationOutcome, type V11OracleClaim } from '../verify/adjudicator/transcript-adjudicator.ts'
+import { adjudicateTranscriptWithChoreography, executeExperimentPlan, isV11ControlChoreographyEnabled, mergePathAndQuery, type ExperimentBrokerTransport, type ExperimentPlan, type MissingFactSlot, type TranscriptAdjudicationOutcome, type V11OracleClaim } from '../verify/adjudicator/transcript-adjudicator.ts'
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes, type ScriptProofAdjudication } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { withReproducerPrimitives } from '../verify/script/plain-reproducer-shim.ts'
@@ -352,25 +352,16 @@ function normalizeTargetUrl(
   return { ok: true, url: parsed.toString(), origin }
 }
 
-/** Shared `run_experiment` broker runner: every arm is a fresh brokered request as its persona (host credentials + CSRF bound), persisted and captured as a replay step. */
-function buildLiveExperimentRunner(deps: {
+/** Shared `run_experiment` / `verify_claim` choreography broker: every arm is a fresh brokered request as its persona (host credentials + CSRF bound), persisted and captured as a replay step. */
+function buildLiveExperimentTransport(deps: {
   readonly host: V9LiveSeamHost; readonly run: Run; readonly assignment: Assignment; readonly grant: Grant; readonly secrets: readonly NamedSecret[]; readonly metrics: V9LiveMetrics
-  readonly hostMintLedger?: readonly HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly credentialProvenance?: CredentialProvenanceStore | null
-}): (plan: ExperimentPlan, steps: ReplayTranscriptExchange[], recorded?: RecordedRequestExchange[]) => Promise<TranscriptAdjudicationOutcome> {
+}): (steps: ReplayTranscriptExchange[], recorded?: RecordedRequestExchange[]) => ExperimentBrokerTransport {
   const { host, run, assignment, grant, secrets, metrics } = deps
-  return (plan, steps, recorded) => executeExperimentPlan({
-    plan: {
-      ...plan,
-      ...(deps.hostMintLedger && !plan.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
-      ...(deps.hostRolePremises && !plan.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}),
-    },
-    personas: grant.personas ?? new Map(),
-    credentialProvenance: deps.credentialProvenance ?? null,
-    transport: {
+  return (steps, recorded) => ({
       async sendHttp(arm) {
         const p = arm.principalId && arm.principalId !== 'anon' && grant.personas?.has(arm.principalId) ? arm.principalId : undefined
         const res = await host.broker.executeHttp({
-          origin: arm.origin, method: arm.method.toUpperCase() as typeof httpMethods[number], pathAndQuery: arm.path, headers: { ...(arm.headers ?? {}) },
+          origin: arm.origin, method: arm.method.toUpperCase() as typeof httpMethods[number], pathAndQuery: mergePathAndQuery(arm.path, arm.query), headers: { ...(arm.headers ?? {}) },
           ...(arm.body !== undefined ? { body: arm.body } : {}), ...(p ? { persona: p, csrfBind: true } : {}),
           runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision, secrets,
         }, grant, host.signal)
@@ -386,11 +377,26 @@ function buildLiveExperimentRunner(deps: {
         recorded?.push({ exchangeId: saved.id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, ...(p ? { persona: p } : {}), ...(arm.body !== undefined ? { requestBody: arm.body } : {}), status: res.status, timestampMs: Date.now() })
         return { exchangeId: saved.id, status: res.status, headers: res.respHeaders, body: res.body }
       },
-    },
   })
 }
 const EXPERIMENT_CONTROL_ROLES: ReadonlySet<string> = new Set(['anon_control', 'denied_control', 'privileged_control', 'before_readback', 'after_readback', 'attacker_baseline'])
 const toHostStep = (ex: RecordedRequestExchange, probeId: string | undefined): ReplayTranscriptExchange => ({ exchangeId: ex.exchangeId, origin: ex.origin, method: ex.method, pathAndQuery: ex.pathAndQuery, status: ex.status, personaHandle: ex.persona ?? null, sessionRole: ex.exchangeId === probeId ? 'probe' : 'control' })
+/** `run_experiment` runner + `verify_claim` adjudicator sharing ONE host choreography seam (same live broker sender, same v11 env gate). */
+function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTransport>[0] & { readonly hostMintLedger?: HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly credentialProvenance?: CredentialProvenanceStore | null }) {
+  const brokerFor = buildLiveExperimentTransport(deps), personas = deps.grant.personas ?? new Map(), credentialProvenance = deps.credentialProvenance ?? null
+  const hostHints = { ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}), ...(deps.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}) }
+  return {
+    runExperiment: (plan: ExperimentPlan, steps: ReplayTranscriptExchange[], recorded: RecordedRequestExchange[]): Promise<TranscriptAdjudicationOutcome> => executeExperimentPlan({ plan: { ...hostHints, ...plan }, personas, credentialProvenance, transport: brokerFor(steps, recorded) }),
+    async adjudicateLiveClaim(claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<{ readonly out: TranscriptAdjudicationOutcome; readonly hostSteps: ReplayTranscriptExchange[] }> { // LIVE transcript; choreographed controls are brokered, persisted + cited like arms
+      bindHostMintsFromRecordedExchanges(deps.hostMintLedger, recorded, personas)
+      const choreoRecorded: RecordedRequestExchange[] = [], broker = brokerFor([], choreoRecorded)
+      const out = await adjudicateTranscriptWithChoreography({ v11Claim: claim, recordedExchanges: recorded, personas, ...(vulnClassHint ? { vulnClassHint } : {}), ...hostHints, credentialProvenance, ...(isV11ControlChoreographyEnabled() ? { sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }) } : {}) })
+      const all = [...recorded, ...choreoRecorded], cited = all.filter(ex => out.exchangeIds.includes(ex.exchangeId))
+      const probeId = out.receiptRow ? cited.findLast(ex => ex.pathAndQuery === out.receiptRow!.receipt.target.pathAndQuery)?.exchangeId : undefined
+      return { out, hostSteps: cited.map(ex => toHostStep(ex, probeId)) }
+    },
+  }
+}
 
 /** Build the live host-backed oracle tool handlers wired to `host.canaryBroker`, scoped browser, and `runAgentScriptProof`. */
 export function createV9LiveOracleHandlers(deps: {
@@ -572,13 +578,8 @@ export function createV9LiveOracleHandlers(deps: {
     try { host.storage.event(run.id, `v9.option7.${tool}`, `${tool} ${persisted ? 'confirmed' : 'rejected'} (${out.oracleId})`, { assignmentId: assignment.id, confirmed: Boolean(persisted), oracleId: out.oracleId, adjudicatorPath: out.adjudicatorPath, ...(persisted ? { findingId: persisted.findingId } : { rejectedBy: base.rejectedBy, missingFacts: base.missingFact ? [base.missingFact] : [] }) }) } catch { /* ignore if closed */ }
     return persisted ? { ...base, confirmed: Boolean(out.confirmed && persisted), findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass } : base
   }
-  const runExperiment = buildLiveExperimentRunner(deps)
-  const adjudicateClaim = async (claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<HostAdjudicatedToolOutcome> => {
-    bindHostMintsFromRecordedExchanges(deps.hostMintLedger, recorded, grant.personas ?? new Map())
-    const out = adjudicateTranscript({ v11Claim: claim, recordedExchanges: recorded, personas: grant.personas ?? new Map(), ...(vulnClassHint ? { vulnClassHint } : {}), ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}), ...(deps.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}), credentialProvenance: deps.credentialProvenance ?? null })
-    const probeId = out.receiptRow ? recorded.findLast(ex => out.exchangeIds.includes(ex.exchangeId) && ex.pathAndQuery === out.receiptRow!.receipt.target.pathAndQuery)?.exchangeId : undefined
-    return settleAdjudication('verify_claim', out, recorded.filter(ex => out.exchangeIds.includes(ex.exchangeId)).map(ex => toHostStep(ex, probeId)), vulnClassHint)
-  }
+  const { runExperiment, adjudicateLiveClaim } = buildLiveExperimentRunner(deps)
+  const adjudicateClaim = async (claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<HostAdjudicatedToolOutcome> => { const { out, hostSteps } = await adjudicateLiveClaim(claim, recorded, vulnClassHint); return settleAdjudication('verify_claim', out, hostSteps, vulnClassHint) }
 
   return {
     codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null }),

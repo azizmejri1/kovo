@@ -12,6 +12,7 @@
  * bytes plus a mint ledger re-derived from `hostMintLedger` (owner, tenant and mint order are host facts, never claimed).
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
+import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import {
   assertSynchronousVerdict, buildEvidenceFactGraph, evaluateAntiAbuseParity, type AntiAbuseExchange, type BoundKernel,
@@ -94,12 +95,21 @@ export interface V11ClaimOutcome {
 
 const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
 
-/** Parse a raw JSON object/array body; anything else (or malformed JSON) is `undefined`. */
+/** Next.js RSC Flight NDJSON row (`<hex id>:<payload>`); decoded only by the shared `extractNextActionFlightData` path. */
+const FLIGHT_ROW_LINE_RE = /^[0-9a-f]{1,8}:/i
+const FLIGHT_MEDIA: Readonly<Record<string, string>> = Object.freeze({ 'content-type': 'text/x-component' })
+
+/**
+ * Parse a raw JSON object/array body, or a clean RSC Flight NDJSON body (every non-empty line an `<id>:<payload>` row:
+ * its first data row, `undefined` on any error / auth-denial / redirect frame). Anything else is `undefined`.
+ */
 export function parseJsonSafe(raw: string | null | undefined): unknown {
   if (!raw) return undefined
   const t = raw.trim()
-  if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
-  try { return JSON.parse(t) } catch { return undefined }
+  if (!t) return undefined
+  if (t[0] === '{' || t[0] === '[') { try { return JSON.parse(t) } catch { return undefined } }
+  const rows = t.split(/\r?\n/).filter(l => l.trim().length > 0)
+  return rows.every(l => FLIGHT_ROW_LINE_RE.test(l)) ? extractNextActionFlightData(FLIGHT_MEDIA, t) : undefined
 }
 
 const PRIMARY_ID_KEYS: ReadonlySet<string> = new Set(['id', 'uuid', 'uid', 'objectid', 'nodeid'])
@@ -194,6 +204,31 @@ const SHARE_PATH_RE = /(?:^|[/._-])(?:shar(?:e[sd]?|ing)|grants?|permissions?|vi
 const SHARE_BODY_RE = /"(?:shar(?:e[sd]?|ed_?with)|grant(?:s|ees?)?|permissions?|collaborators?|invitees?|is_?public|public|visibility|acl)"\s*:/i
 const normTenant = (t: string | null | undefined): string | null => (norm(t) ? norm(t).replace(/_/g, '-') : null)
 
+/**
+ * Broker-injected transport / auth envelope headers: persona credentials, CSRF binding, same-origin `Origin`/`Referer`
+ * on authenticated mutations and framing. Semantic application headers (`content-type`, `trpc-accept`, `next-action`,
+ * `x-tenant-id`, ...) are never envelope.
+ */
+const ENVELOPE_HEADER_RE = /^(?:origin|referer|cookie|authorization|proxy-authorization|x-(?:csrf|xsrf)(?:-[a-z0-9-]+)?|content-length|host|user-agent|accept-encoding|connection)$/
+/** Canonical header bytes: lower-cased names, sorted (header order / name case never distinguish two requests). */
+function canonicalHeaderBytes(headers: Readonly<Record<string, string>>, keep: (name: string) => boolean = () => true): string {
+  const lines = Object.entries(headers).map(([k, v]) => `${k.trim().toLowerCase()}: ${v}`)
+  return lines.filter(l => keep(l.slice(0, l.indexOf(':')))).sort().join('\n')
+}
+
+/**
+ * Probe re-serialized without the broker envelope headers the anon control lacks. Only consulted after the raw-byte
+ * kernel run reached `anon_target_mismatch`, i.e. every custody / reflection veto already passed on the raw probe bytes;
+ * envelope headers the anon control DOES carry stay and must match byte-for-byte (an "anon" control carrying its own
+ * credential or Origin can never be aligned away).
+ */
+function envelopeAlignedFlowFacts(facts: readonly FlowCanaryFact[], probe: HostExchangeFact | undefined, anon: HostExchangeFact | undefined): FlowCanaryFact[] | null {
+  if (!probe || !anon) return null
+  const anonNames = new Set(Object.keys(anon.requestHeaders).map(k => k.trim().toLowerCase()))
+  const aligned = canonicalHeaderBytes(probe.requestHeaders, k => !ENVELOPE_HEADER_RE.test(k) || anonNames.has(k))
+  return facts.map(x => (x.exchangeId === probe.exchangeId ? { ...x, requestHeaderBytes: aligned } : x))
+}
+
 /** Host custody record of one signed exchange: every request header + body byte (vetoes only ever get stricter). */
 function toFlowFact(f: HostExchangeFact, personas: ReadonlyMap<string, ResolvedPersona>): FlowCanaryFact {
   const anonymous = !norm(f.actor) || norm(f.actor) === 'anon' || norm(f.actor) === 'anonymous'
@@ -204,7 +239,7 @@ function toFlowFact(f: HostExchangeFact, personas: ReadonlyMap<string, ResolvedP
   return {
     exchangeId: f.exchangeId, seq: f.seq, principalId: anonymous ? 'anonymous' : f.actor!, isAnonymous: anonymous,
     tenantId: anonymous ? null : normTenant(hostTenantOf(f, personas)), status: f.status ?? 0, requestTarget,
-    requestHeaderBytes: Object.entries(f.requestHeaders).map(([k, v]) => `${k}: ${v}`).join('\n'),
+    requestHeaderBytes: canonicalHeaderBytes(f.requestHeaders),
     requestBytes, responseBytes: f.rawResponseBody ?? '', ...(shareLike ? { shareGrant: { target: null } } : {}),
   }
 }
@@ -314,11 +349,15 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
   }
   if (claim.oracle === 'flow_canary') {
     const probeFact = get(claim.probeExchangeId)
-    const mintLedger = toFlowMintLedger(ctx.hostMintLedger, factLog)
-    const v = kernel.evaluateFlowCanary({
-      canary: claim.canary, mintLedger, factLog: factLog.orderedExchanges().map(f => toFlowFact(f, personas)),
+    const flowIn = {
+      canary: claim.canary, mintLedger: toFlowMintLedger(ctx.hostMintLedger, factLog),
       seedExchangeId: claim.seedExchangeId, probeExchangeId: claim.probeExchangeId, anonControlExchangeId: claim.anonControlExchangeId,
-    })
+    }
+    const facts = factLog.orderedExchanges().map(f => toFlowFact(f, personas))
+    const raw = kernel.evaluateFlowCanary({ ...flowIn, factLog: facts })
+    // Raw custody bytes stay authoritative; only an envelope-only anon/probe mismatch is re-judged envelope-aligned.
+    const aligned = raw.reasonCode === 'anon_target_mismatch' ? envelopeAlignedFlowFacts(facts, probeFact, get(claim.anonControlExchangeId)) : null
+    const v = aligned ? kernel.evaluateFlowCanary({ ...flowIn, factLog: aligned }) : raw
     const decoded = probeFact ? decodeProtocolRequest({
       origin: probeFact.origin, method: probeFact.method, path: probeFact.pathAndQuery, headers: probeFact.requestHeaders,
       ...(probeFact.rawRequestBody !== null ? { body: probeFact.rawRequestBody } : {}),
@@ -329,7 +368,7 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
       exchangeIds: [claim.seedExchangeId, claim.probeExchangeId, claim.anonControlExchangeId],
       observed: 'a cross-tenant principal read back the host-minted victim canary while the same request stayed dark to anonymous callers',
       expected: 'objects seeded by one tenant are never returned to a principal of another tenant',
-      evidence: { flowReasonCode: v.reasonCode, ...(v.missingFact ? { flowMissingFact: v.missingFact } : {}) },
+      evidence: { flowReasonCode: v.reasonCode, ...(v.missingFact ? { flowMissingFact: v.missingFact } : {}), ...(aligned ? { flowEnvelopeAligned: true } : {}) },
     })
   }
   if (claim.oracle === 'anti_abuse_parity') {
